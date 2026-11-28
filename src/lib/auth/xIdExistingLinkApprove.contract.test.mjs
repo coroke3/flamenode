@@ -82,14 +82,26 @@ test("X ID申請は同条件pendingを再利用し、競合後に正本を照合
   assert.doesNotMatch(action, /const siblingPendings/);
   assert.match(action, /findEquivalentPendingRequestId/);
   assert.match(action, /reconcileRequestPersistence/);
-  assert.match(
-    admin,
-    /eq\(xIdentityRequests\.id, sibling\.id\)[\s\S]*eq\(xIdentityRequests\.status, "pending"\)[\s\S]*expected\.push\(1\)/,
+  // The shared predicate now checks the entire before-image, not only ID/status.
+  // Keep the host's per-decision expected-one and audit alignment assertions.
+  const approval = admin.slice(
+    admin.indexOf("async function approveXIdLinkRequestOnce("),
+    admin.indexOf("export async function approveXIdLinkRequest("),
   );
   assert.match(
-    admin,
-    /eq\(xIdentityRequests\.id, request\.id\)[\s\S]*eq\(xIdentityRequests\.status, "pending"\)[\s\S]*expected\.push\(1\)/,
+    approval,
+    /\.set\(cancellation\.update\)\s*\.where\(pendingXIdRequestSnapshotCondition\(sibling\)\),\s*\);\s*expected\.push\(1\);\s*audits\.push\(cancellation\.audit\);/,
   );
+  assert.match(
+    approval,
+    /\.set\(approvalUpdate\)\s*\.where\(pendingXIdRequestSnapshotCondition\(request\)\),\s*\);\s*expected\.push\(1\);\s*audits\.push\(approvalAudit\);/,
+  );
+  const reviewCore = read("../../../packages/server-core/src/xid/linkRequestReview.ts");
+  const predicate = reviewCore.match(/export function pendingXIdRequestSnapshotCondition\([^]*?\n\}/)?.[0] ?? "";
+  assert.match(predicate, /return and\(/);
+  assert.match(predicate, /eq\(xIdentityRequests\.id, request\.id\)/);
+  assert.match(predicate, /eq\(xIdentityRequests\.status, "pending"\)/);
+  assert.match(predicate, /expectedRowCondition\(\{ expectedCurrent: request \}\)/);
   assert.match(action, /function revalidateXIdRequestPaths\(\)/);
   assert.match(action, /revalidateXIdRequestPaths\(\)/);
   assert.doesNotMatch(
