@@ -876,3 +876,48 @@ test("RH-025 Hono: rejected async response construction retains the fixed outage
     else delete globalThis.caches;
   }
 });
+
+test("RH-023/RH-025 Hono: failed response construction releases the unused R2 body without waiting", { timeout: 10000 }, async (t) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  Object.defineProperty(globalThis, "caches", { configurable: true, value: undefined });
+  t.mock.method(console, "error", () => {});
+  try {
+    for (const lane of ["public", "slot-public", "slot-private"]) {
+      for (const cancellation of ["normal", "throw", "reject", "pending"]) {
+        const isSlot = lane !== "public";
+        const isPrivate = lane === "slot-private";
+        const { env, calls } = bindings({
+          row: { ...validRow, slot_visibility_mode: isPrivate ? "anonymous" : "public_name" },
+          sessionUser: { id: "u_owner", xId: "x_owner", banned: false },
+        });
+        let cancels = 0;
+        const stream = new ReadableStream({
+          start(controller) { controller.enqueue(bytes); },
+          cancel() {
+            cancels++;
+            if (cancellation === "throw") throw new Error("fixture cleanup");
+            if (cancellation === "reject") return Promise.reject(new Error("fixture cleanup"));
+            if (cancellation === "pending") return new Promise(() => {});
+          },
+        });
+        env.BUCKET.get = async key => {
+          calls.objects.push(key);
+          return { size: bytes.byteLength, body: stream, httpEtag: '"fixture-secret\ninvalid"',
+            httpMetadata: { contentType: "image/png" } };
+        };
+        const path = isSlot ? "/api/media/slot-submission-icon/" + SLOT : validRow.creator_icon_url;
+        const res = await request(path, env, isPrivate ? { cookie: "__Secure-authjs.session-token=test-session" } : {});
+        const label = lane + "/" + cancellation;
+        assert.equal(res.status, 503, label);
+        assert.equal(res.headers.get("cache-control"), "no-store", label);
+        assert.equal(res.headers.get("retry-after"), "30", label);
+        assert.equal(await res.text(), isSlot ? "Media temporarily unavailable" : "Storage temporarily unavailable", label);
+        assert.equal(cancels, 1, label);
+        assert.deepEqual([calls.queries.length, calls.session, calls.objects.length], [isPrivate ? 2 : 1, isPrivate ? 1 : 0, 1], label);
+      }
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});

@@ -327,31 +327,39 @@ export async function servePublicMedia(
   }
   if (!obj) return mediaNotFoundResponse();
 
-  const contentType = normalizePublicMediaContentType(obj.httpMetadata?.contentType);
-  if (!contentType || !isPublicMediaObjectSafe({ size: obj.size, contentType })) {
-    await cancelR2BodyBestEffort(obj);
-    return mediaNotFoundResponse();
-  }
+  let response: Response;
+  try {
+    const contentType = normalizePublicMediaContentType(obj.httpMetadata?.contentType);
+    if (!contentType || !isPublicMediaObjectSafe({ size: obj.size, contentType })) {
+      await cancelR2BodyBestEffort(obj);
+      return mediaNotFoundResponse();
+    }
 
-  const headers = new Headers();
-  headers.set("content-type", contentType);
-  headers.set("etag", obj.httpEtag);
-  headers.set("cache-control", PUBLIC_MEDIA_CACHE_CONTROL);
-  headers.set("x-content-type-options", "nosniff");
-  if (
-    ifNoneMatch &&
-    ifNoneMatch.split(",").some((candidate) => {
-      const normalized = candidate.trim();
-      return normalized === "*" || normalized.replace(/^W\//, "") === obj.httpEtag;
-    })
-  ) {
-    // ACL・MIME・サイズ検証の後にだけ304を返す。非公開化後のcache bypassを防ぐ。
-    // 304ではR2 bodyをResponseへ渡さないため、明示的に接続資源を解放する。
-    await cancelR2BodyBestEffort(obj);
-    return new Response(null, { status: 304, headers });
-  }
+    const headers = new Headers();
+    headers.set("content-type", contentType);
+    headers.set("etag", obj.httpEtag);
+    headers.set("cache-control", PUBLIC_MEDIA_CACHE_CONTROL);
+    headers.set("x-content-type-options", "nosniff");
+    if (
+      ifNoneMatch &&
+      ifNoneMatch.split(",").some((candidate) => {
+        const normalized = candidate.trim();
+        return normalized === "*" || normalized.replace(/^W\//, "") === obj.httpEtag;
+      })
+    ) {
+      // ACL・MIME・サイズ検証の後にだけ304を返す。非公開化後のcache bypassを防ぐ。
+      // 304ではR2 bodyをResponseへ渡さないため、明示的に接続資源を解放する。
+      await cancelR2BodyBestEffort(obj);
+      return new Response(null, { status: 304, headers });
+    }
 
-  const response = new Response(obj.body, { headers });
+    response = new Response(obj.body, { headers });
+  } catch (error) {
+    // Header/response construction failed before ownership was transferred to the response.
+    // Do not await cancellation here: a pending cleanup must not delay the original failure.
+    void cancelR2BodyBestEffort(obj).catch(() => undefined);
+    throw error;
+  }
   if (cache && cacheKey) {
     try {
       const waitUntil = options?.waitUntil;

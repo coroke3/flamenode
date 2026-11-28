@@ -296,18 +296,26 @@ export async function serveSlotSubmissionIconRow(
   }
   if (!obj) return mediaNotFoundResponse();
 
-  const contentType = normalizePublicMediaContentType(obj.httpMetadata?.contentType);
-  if (!contentType || !isPublicMediaObjectSafe({ size: obj.size, contentType })) {
-    await cancelR2BodyBestEffort(obj);
-    return mediaNotFoundResponse();
-  }
+  let response: Response;
+  try {
+    const contentType = normalizePublicMediaContentType(obj.httpMetadata?.contentType);
+    if (!contentType || !isPublicMediaObjectSafe({ size: obj.size, contentType })) {
+      await cancelR2BodyBestEffort(obj);
+      return mediaNotFoundResponse();
+    }
 
-  const headers = new Headers();
-  headers.set("content-type", contentType);
-  headers.set("etag", obj.httpEtag);
-  headers.set("cache-control", cacheControl);
-  headers.set("x-content-type-options", "nosniff");
-  const response = new Response(obj.body, { headers });
+    const headers = new Headers();
+    headers.set("content-type", contentType);
+    headers.set("etag", obj.httpEtag);
+    headers.set("cache-control", cacheControl);
+    headers.set("x-content-type-options", "nosniff");
+    response = new Response(obj.body, { headers });
+  } catch (error) {
+    // Header/response construction failed before ownership was transferred to the response.
+    // Do not await cancellation here: a pending cleanup must not delay the original failure.
+    void cancelR2BodyBestEffort(obj).catch(() => undefined);
+    throw error;
+  }
   if (cache && cacheKey) {
     try {
       const cacheCopy = response.clone();

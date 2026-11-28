@@ -544,3 +544,35 @@ test("RH-025 CURRENT provider exceptions keep fixed outage log and response rece
     }
   }
 });
+
+test("RH-025 CURRENT: failed response construction releases the unused R2 body", { timeout: 10000 }, async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  Object.defineProperty(globalThis, "caches", { configurable: true, value: undefined });
+  try {
+    for (const mode of ["public_name", "anonymous"]) {
+      for (const cancellation of ["normal", "throw", "reject", "pending"]) {
+        let cancels = 0;
+        const body = new ReadableStream({
+          start(controller) { controller.enqueue(Uint8Array.of(1, 2, 3)); },
+          cancel() {
+            cancels++;
+            if (cancellation === "throw") throw new Error("fixture cleanup");
+            if (cancellation === "reject") return Promise.reject(new Error("fixture cleanup"));
+            if (cancellation === "pending") return new Promise(() => {});
+          },
+        });
+        await assert.rejects(requestIcon({
+          slotId: VALID_SLOT_ID, body, etag: '"bad\netag"',
+          row: { slot_status: "submitted", reserved_by_user_id: "user-1", slot_x_user_id: "x",
+            slot_visibility_mode: mode, event_visibility_status: "public",
+            creator_icon_url: "/api/media/video-icons/x/icon.webp" },
+          viewer: mode === "anonymous" ? { id: "user-1", active_x_user_id: "x" } : null,
+        }), TypeError);
+        assert.equal(cancels, 1, mode + "/" + cancellation);
+      }
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});

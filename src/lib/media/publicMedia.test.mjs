@@ -620,3 +620,20 @@ test("RH-023 CURRENT: rejected Cache API bodies are cancelled without delaying R
     else delete globalThis.caches;
   }
 });
+
+test("RH-023 CURRENT: failed response construction releases the unused R2 body", { timeout: 10000 }, async () => {
+  for (const cancellation of ["normal", "throw", "reject", "pending"]) {
+    let cancels = 0;
+    const body = new ReadableStream({
+      start(controller) { controller.enqueue(Uint8Array.of(1, 2, 3)); },
+      cancel() {
+        cancels++;
+        if (cancellation === "throw") throw new Error("fixture cleanup");
+        if (cancellation === "reject") return Promise.reject(new Error("fixture cleanup"));
+        if (cancellation === "pending") return new Promise(() => {});
+      },
+    });
+    await assert.rejects(requestMedia({ key: "video-icons/user/icon.webp", allowed: true, body, etag: '"bad\netag"' }), TypeError);
+    assert.equal(cancels, 1, cancellation);
+  }
+});
