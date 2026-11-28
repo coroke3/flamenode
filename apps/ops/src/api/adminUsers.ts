@@ -74,6 +74,19 @@ function validUserList(data: AdminUsersResponse, query: UsersQuery): boolean {
     row.active_holder_count >= 0 && row.active_holder_count <= row.linked_auth_user_count);
 }
 
+// Match the current Hono detail producer's independent LIMITs and exact
+// audit predicates. The two audit lists may legitimately share a row.
+function validUserDetail(data: AdminUserDetailResponse, id: string): boolean {
+  if (data.user.id !== id || data.xIds.length > LINKED_X_LIMIT ||
+      data.recentVideos.length > 20 || data.linkRequests.length > 10 ||
+      data.recentByOperator.length > 15 || data.recentOnUser.length > 15) return false;
+  if (!data.recentByOperator.every(row => row.actor_user_id === id) ||
+      !data.recentOnUser.every(row => row.target_id === id)) return false;
+  if (![data.likeCount, data.bookmarkCount].every(count => Number.isSafeInteger(count) && count >= 0)) return false;
+  // Hono's interaction query is empty without a nonempty active X identity.
+  return !!data.user.active_x_user_id || (data.likeCount === 0 && data.bookmarkCount === 0);
+}
+
 /** A malformed or misplaced 200 response must never be rendered as a privileged user list. */
 export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(path, init)) {
   return {
@@ -98,7 +111,7 @@ export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(pa
         "/api/admin-read/users/" + encodeURIComponent(id), signal);
       if (result.status !== "ok") return result;
       const parsed = AdminUserDetailResponseSchema.safeParse(result.data);
-      return parsed.success && parsed.data.user.id === id
+      return parsed.success && validUserDetail(parsed.data, id)
         ? { status: "ok", data: parsed.data } : { status: "unavailable" };
     },
     async getUsers(query: UsersQuery = {}, signal?: AbortSignal): Promise<UsersReadResult> {

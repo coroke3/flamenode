@@ -218,6 +218,62 @@ test("MIG-0731 U02: detail/edit receipts require exact ID and bounded unique lin
   }
 });
 
+test("MIG-0731 U02: detail receipts match Hono list limits, audit identity and interaction counts", async () => {
+  const user = detailFixture.user;
+  const audit = { id: "a1", created_at: 1700000000, table_name: "users",
+    operation: "UPDATE", actor_user_id: user.id, target_id: user.id };
+  const req = { id: "r1", requested_x_id: "x1", link_type: "new",
+    target_x_user_id: null, status: "pending", requested_at: 1700000000 };
+  const rows = (seed, length) => Array.from({length}, (_, i) => ({ ...seed, id: seed.id + "-" + i }));
+  const limits = [
+    ["xIds", detailFixture.xIds[0], 100],
+    ["recentVideos", detailFixture.recentVideos[0], 20],
+    ["linkRequests", req, 10],
+    ["recentByOperator", audit, 15],
+    ["recentOnUser", audit, 15],
+  ];
+  let calls = 0;
+  const read = async (body, expected) => {
+    const api = createAdminUsersApi(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/admin-read/users/u1");
+      assert.equal(init.method, "GET");
+      assert.equal(init.cache, "no-store");
+      return response(200, body);
+    });
+    const before = calls;
+    const result = await api.getUserDetail(user.id);
+    assert.equal(result.status, expected);
+    assert.equal(calls, before + 1);
+  };
+  for (const [key, seed, limit] of limits) {
+    for (const n of [0, 1, limit - 1, limit, limit + 1]) {
+      await read({ ...detailFixture, [key]: rows(seed, n) }, n <= limit ? "ok" : "unavailable");
+    }
+  }
+  // An audit can occur on both sides; unrelated actor/target on the other
+  // side is valid, and does not justify a cross-list deduplication.
+  await read({ ...detailFixture, recentByOperator: [audit], recentOnUser: [audit] }, "ok");
+  await read({ ...detailFixture,
+    recentByOperator: [{ ...audit, target_id: null }],
+    recentOnUser: [{ ...audit, actor_user_id: null }] }, "ok");
+  for (const wrong of [null, "", "other", "U1", "u1 "]) {
+    await read({ ...detailFixture, recentByOperator: [{ ...audit, actor_user_id: wrong }] }, "unavailable");
+    await read({ ...detailFixture, recentOnUser: [{ ...audit, target_id: wrong }] }, "unavailable");
+  }
+  for (const key of ["likeCount", "bookmarkCount"]) {
+    for (const n of [-1, 0, 1, 0.5, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1]) {
+      await read({ ...detailFixture, [key]: n }, Number.isSafeInteger(n) && n >= 0 ? "ok" : "unavailable");
+    }
+  }
+  for (const active of [null, "", "x1", "legacy X"]) {
+    for (const [likeCount, bookmarkCount] of [[0,0], [1,0], [0,1], [2,3]]) {
+      await read({ ...detailFixture, user: { ...user, active_x_user_id: active }, likeCount, bookmarkCount },
+        active || (likeCount === 0 && bookmarkCount === 0) ? "ok" : "unavailable");
+    }
+  }
+});
+
 test("MIG-0731 U02b: writes preserve exact Hono routes, JSON keys and fail-closed errors", async () => {
   const calls = [];
   const actions = createAdminUserEditMutations(async (path, init) => {
