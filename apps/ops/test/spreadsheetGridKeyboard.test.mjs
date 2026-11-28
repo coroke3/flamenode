@@ -702,7 +702,7 @@ test("MIG-0737 U01 captured paste bridge: retired, invalid and malformed inputs 
   }
 });
 
-const formatEvidenceBudget = { maxBytes: 64 * 1024, maxRows: 128, maxCells: 1024 };
+const formatEvidenceBudget = { maxBytes: 64 * 1024, maxRows: 128, maxCells: 1024, maxColumns: 128, maxHeaderComparisons: 4096 };
 
 test("MIG-0737 U01 clipboard format evidence: exact grids, raw inputs and CURRENT preview remain distinct", () => {
   const columns = [{ name: "id", pk: 1, editable: false }, { name: "title", pk: 0, editable: true },
@@ -830,8 +830,9 @@ test("MIG-0737 U01 clipboard evidence budgets bound raw UTF-8 and all grid copie
   const run = (limits, parser = parse, raw = capture, live = () => true) =>
     diagnoseCapturedSpreadsheetPaste(raw, parser, columns, focus, 4, true, live, limits);
   const bytes = Buffer.byteLength(capture.plain) + Buffer.byteLength(capture.html) +
+    columns.reduce((n, column) => n + Buffer.byteLength(column.name), 0) +
     4 * grid.flat().reduce((n, cell) => n + Buffer.byteLength(cell), 0);
-  const exact = { maxBytes: bytes, maxRows: 12, maxCells: 20 };
+  const exact = { maxBytes: bytes, maxRows: 12, maxCells: 20, maxColumns: 1, maxHeaderComparisons: 2 };
   const rawBytes = Buffer.byteLength(capture.plain) + Buffer.byteLength(capture.html);
   const before = planCapturedSpreadsheetPaste(capture, () => grid, columns, focus, 4, true, () => true);
   for (const key of ["maxBytes", "maxRows", "maxCells"]) {
@@ -866,4 +867,65 @@ test("MIG-0737 U01 clipboard evidence budgets bound raw UTF-8 and all grid copie
   Object.defineProperty(staleLine, 0, { get() { current = false; return "x".repeat(bytes + 1); } });
   assert.deepEqual(run(exact, () => ({ current: [staleLine], alternatives: [] }), capture, () => current), { kind: "retired" });
   assert.deepEqual(planCapturedSpreadsheetPaste(capture, () => grid, columns, focus, 4, true, () => true), before);
+});
+
+test("MIG-0737 U01 clipboard evidence bounds column metadata and header comparisons before projection", () => {
+  const capture = { kind: "captured", plain: "TITLE\ttitle\nA\tB", html: "" };
+  const columns = [{ name: "Title", pk: 0, editable: true }, { name: "title", pk: 0, editable: false },
+    { name: "日本😀", pk: 0, editable: true }];
+  const focus = { row: 0, col: 0 };
+  const grid = [["TITLE", "title"], ["A", "B"]];
+  const fixture = { current: grid, alternatives: [] };
+  const bytes = Buffer.byteLength(capture.plain) + columns.reduce((n, c) => n + Buffer.byteLength(c.name), 0) +
+    grid.flat().reduce((n, cell) => n + Buffer.byteLength(cell), 0);
+  const exact = { maxBytes: bytes, maxRows: 2, maxCells: 4, maxColumns: 3, maxHeaderComparisons: 6 };
+  const expected = planSpreadsheetClipboardPaste(capture.plain, grid, columns, focus, 2, true);
+  let calls = 0;
+  const parse = () => { calls++; return fixture; };
+  const run = (limits, cols = columns, parser = parse, live = () => true, at = focus) =>
+    diagnoseCapturedSpreadsheetPaste(capture, parser, cols, at, 2, true, live, limits);
+  for (const key of ["maxColumns", "maxHeaderComparisons", "maxBytes"]) {
+    for (const delta of [-1, 0, 1]) {
+      const actual = run({ ...exact, [key]: exact[key] + delta });
+      if (delta < 0) assert.deepEqual(actual, { kind: "budget-exceeded" }, key);
+      else {
+        assert.equal(actual.kind, "diagnosed", key);
+        assert.deepEqual(actual.preview, expected);
+        assert.equal(actual.preview.hasDuplicateTargets, true);
+      }
+    }
+  }
+  assert.equal(calls, 8, "column count over-budget rejects before parsing");
+  for (const key of ["maxColumns", "maxHeaderComparisons"]) {
+    for (const value of [0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, undefined, "10"]) {
+      assert.deepEqual(run({ ...exact, [key]: value }), { kind: "parse-failed" });
+    }
+  }
+  const huge = Array(1000000);
+  let reads = 0;
+  Object.defineProperty(huge, 0, { get() { reads++; throw Error("must not read"); } });
+  assert.deepEqual(run(exact, huge), { kind: "budget-exceeded" });
+  assert.equal(reads, 0);
+  assert.deepEqual(run({ ...exact, maxBytes: Buffer.byteLength(capture.plain) }, columns), { kind: "budget-exceeded" });
+  for (const malformed of [Array(1), [null], [{ name: 1, pk: 0, editable: true }],
+    [{ name: "title", pk: -1, editable: true }], [{ name: "title", pk: 0, editable: 1 }],
+    [{ name: "title", pk: 0, editable: true, generated: "yes" }]]) {
+    assert.deepEqual(run(exact, malformed), { kind: "parse-failed" });
+  }
+  assert.equal(calls, 8, "malformed/oversized metadata and invalid limits reject before parsing");
+  const mutable = columns.map(column => ({ ...column }));
+  const mutableFocus = { ...focus };
+  const stable = run(exact, mutable, () => {
+    mutable[0].name = "changed";
+    mutable.length = 1;
+    mutableFocus.col = 2;
+    return fixture;
+  }, () => true, mutableFocus);
+  assert.equal(stable.kind, "diagnosed");
+  assert.deepEqual(stable.preview, expected);
+  let live = true;
+  const retiring = [{ ...columns[0], get name() { live = false; return "Title"; } }];
+  assert.deepEqual(run(exact, retiring, parse, () => live), { kind: "retired" });
+  assert.equal(calls, 8, "retired column receipt does not invoke parser");
+  assert.deepEqual(planSpreadsheetClipboardPaste(capture.plain, grid, columns, focus, 2, true), expected);
 });
