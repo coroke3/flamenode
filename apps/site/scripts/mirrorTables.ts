@@ -34,6 +34,19 @@ export const MIRRORED_TABLES = [
 ] as const;
 
 export const DEFAULT_MIRROR_PAGE_SIZE = 300;
+const MIN_ROWID = BigInt("-9223372036854775808");
+const MAX_ROWID = BigInt("9223372036854775807");
+
+function parseMirrorRowid(value: unknown): bigint {
+  if (typeof value !== "string" || value.length > 20 || !/^(?:0|-?[1-9][0-9]{0,18})$/.test(value)) {
+    throw new Error("mirror: invalid rowid cursor");
+  }
+  const rowid = BigInt(value);
+  if (rowid.toString() !== value || rowid < MIN_ROWID || rowid > MAX_ROWID) {
+    throw new Error("mirror: invalid rowid cursor");
+  }
+  return rowid;
+}
 
 async function rows(db: MirrorSource, sql: string, ...values: unknown[]): Promise<Row[]> {
   const statement = db.prepare(sql).bind(...values) as { all(): Promise<{ results?: Row[] }> };
@@ -73,21 +86,30 @@ export async function mirrorTables(
     if (columns.length === 0) throw new Error(`mirror: table ${table} is not in the schema`);
     const quoted = columns.map((c) => `"${c}"`).join(", ");
     const insert = `INSERT OR REPLACE INTO "${table}" (${quoted}) VALUES (${columns.map(() => "?").join(", ")})`;
-    let after = -1;
+    // Transport the signed SQLite rowid as decimal text: JSON numbers cannot
+    // represent the entire 64-bit range. Include its minimum on the first page.
+    let after: bigint | null = null;
     for (;;) {
       const page = await rows(
         remote,
-        `SELECT rowid AS __rid, ${quoted} FROM "${table}" WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`,
-        after,
+        `SELECT CAST(rowid AS TEXT) AS __rid, ${quoted} FROM "${table}" WHERE rowid ${after === null ? ">=" : ">"} CAST(? AS INTEGER) ORDER BY rowid ASC LIMIT ?`,
+        (after ?? MIN_ROWID).toString(),
         pageSize,
       );
       report.statements += 1;
+      if (page.length > pageSize) throw new Error("mirror: page size exceeded");
+      // Validate the entire receipt before copying any of this page. A bad
+      // provider cursor must not silently skip rows or repeat a full page.
+      for (const row of page) {
+        const rowid = parseMirrorRowid(row.__rid);
+        if (after !== null && rowid <= after) throw new Error("mirror: rowid cursor did not advance");
+        after = rowid;
+      }
       for (const row of page) {
         await run(scratch, insert, ...columns.map((c) => row[c] ?? null));
         report.rows += 1;
       }
       if (page.length < pageSize) break;
-      after = Number(page[page.length - 1].__rid);
     }
   }
   return report;

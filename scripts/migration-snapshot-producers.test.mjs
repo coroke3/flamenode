@@ -872,6 +872,100 @@ test("MIG-0509 regression: positive mirror page sizes keep keyset paging and exa
   } finally { source.close(); }
 });
 
+test("MIG-0509 regression: mirror traverses signed 64-bit rowids without numeric rounding", async () => {
+  const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
+  const source = new DatabaseSync(":memory:");
+  source.exec("CREATE TABLE mirror_fixture (id TEXT PRIMARY KEY, label TEXT)");
+  const ids = ["-9223372036854775808", "-9007199254740993", "-1", "0", "1",
+    "9007199254740991", "9007199254740992", "9007199254740993", "9007199254740994", "9223372036854775807"];
+  const insert = source.prepare("INSERT INTO mirror_fixture(rowid,id,label) VALUES(CAST(? AS INTEGER),?,?)");
+  ids.forEach((rid,i) => insert.run(rid, "id-" + i, i % 2 ? "日本😀" : null));
+  const before = source.prepare("SELECT CAST(rowid AS TEXT) AS rid,id,label FROM mirror_fixture ORDER BY rowid").all();
+  try {
+    for (const pageSize of [1, 2, 3, 5, 10, 11, undefined, Number.MAX_SAFE_INTEGER]) {
+      const scratch = new DatabaseSync(":memory:");
+      try {
+        scratch.exec("CREATE TABLE mirror_fixture (id TEXT PRIMARY KEY, label TEXT)");
+        const log = [];
+        const counter = { n: 0 };
+        const remote = {
+          prepare(sql) {
+            let params = [];
+            const st = {
+              bind(...values) { params = values; return st; },
+              async all() {
+                log.push({ sql, params: [...params] });
+                // Exercise the same JSON number/string boundary as the REST adapter.
+                const results = JSON.parse(JSON.stringify(source.prepare(sql).all(...params)));
+                assert.ok(results.every(row => typeof row.__rid === "string"));
+                return { results };
+              },
+            };
+            return st;
+          },
+        };
+        const report = await mirrorTables(limitedDb(remote, counter, 200), d1(scratch), ["mirror_fixture"], pageSize);
+        const effective = pageSize ?? 300;
+        assert.deepEqual(report, { rows: ids.length, statements: Math.floor(ids.length / effective) + 1 });
+        assert.equal(counter.n, report.statements);
+        assert.equal(log.length, report.statements);
+        for (const [i, query] of log.entries()) {
+          assert.deepEqual(query.params, [i === 0 ? ids[0] : ids[i * effective - 1], effective]);
+          assert.ok(query.sql.includes(i === 0 ? "rowid >= CAST(? AS INTEGER)" : "rowid > CAST(? AS INTEGER)"));
+        }
+        assert.deepEqual(scratch.prepare("SELECT id,label FROM mirror_fixture ORDER BY id").all(),
+          source.prepare("SELECT id,label FROM mirror_fixture ORDER BY id").all());
+        assert.deepEqual(source.prepare("SELECT CAST(rowid AS TEXT) AS rid,id,label FROM mirror_fixture ORDER BY rowid").all(), before);
+      } finally { scratch.close(); }
+    }
+  } finally { source.close(); }
+});
+
+test("MIG-0509 regression: mirror rejects invalid or nonprogressing cursor receipts before copying the page", async () => {
+  const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
+  const source = new DatabaseSync(":memory:");
+  source.exec("CREATE TABLE mirror_fixture (id TEXT PRIMARY KEY, label TEXT); INSERT INTO mirror_fixture VALUES ('a','A'),('b','B'),('c','C'),('d','D')");
+  const invalid = [undefined, null, 0, 1n, "", "00", "-0", "+1", "01", "1.0", "1e0", "1\n", " 1",
+    "9223372036854775808", "-9223372036854775809", "1".repeat(10000)];
+  const cases = invalid.map(value => ({
+    mutate: rows => rows.map((row,i) => i === 1 ? { ...row, __rid: value } : row),
+    message: /invalid rowid cursor/, reads: 1, copied: 0,
+  }));
+  cases.push(
+    { mutate: rows => [rows[0], rows[0]], message: /cursor did not advance/, reads: 1, copied: 0 },
+    { mutate: rows => rows.reverse(), message: /cursor did not advance/, reads: 1, copied: 0 },
+    { mutate: rows => [...rows, rows[0]], message: /page size exceeded/, reads: 1, copied: 0 },
+    { mutate: (rows,reads) => reads === 2 ? rows.map((row,i) => i === 0 ? { ...row, __rid: "2" } : row) : rows,
+      message: /cursor did not advance/, reads: 2, copied: 2 },
+  );
+  try {
+    for (const fixture of cases) {
+      const scratch = new DatabaseSync(":memory:");
+      try {
+        scratch.exec("CREATE TABLE mirror_fixture (id TEXT PRIMARY KEY, label TEXT)");
+        let reads = 0;
+        const remote = {
+          prepare(sql) {
+            let params = [];
+            const st = {
+              bind(...values) { params = values; return st; },
+              async all() {
+                reads++;
+                assert.ok(reads <= 3, "invalid cursor must not repeat reads");
+                return { results: fixture.mutate(source.prepare(sql).all(...params), reads) };
+              },
+            };
+            return st;
+          },
+        };
+        await assert.rejects(mirrorTables(remote, d1(scratch), ["mirror_fixture"], 2), fixture.message);
+        assert.equal(reads, fixture.reads);
+        assert.equal(scratch.prepare("SELECT count(*) AS n FROM mirror_fixture").get().n, fixture.copied);
+      } finally { scratch.close(); }
+    }
+  } finally { source.close(); }
+});
+
 test("MIG-0509 regression: concurrent snapshot generations retain independent frozen clocks", async () => {
   const previousClock = Date.now;
   const makeDb = () => {
