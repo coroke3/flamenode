@@ -1,7 +1,7 @@
 import { and, eq, inArray, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import type { ServerCoreDb } from "../db.ts";
-import { eventStaff } from "@flamenode/db/schema";
+import { eventStaff, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
 import {
   countOwnerRoleLinksForXUser,
   getApprovedLinkedXUserIds,
@@ -934,7 +934,21 @@ export async function transferEventOwnership(args: {
     ? sql`1 = 1`
     : actorMayAssignOwnerSql(args);
 
-  await assertOperableOwnerX(args.db, afterTo.x_user_id);
+  // This transfer needs only the existence of an approved target owner link.
+  // Preserve the previous exact link predicates and wrapped failure provenance
+  // without materializing every linked auth user ID. The live batch guard below
+  // remains authoritative if eligibility changes after this bounded pre-read.
+  const targetOwnerLink = await ownershipPreparationRead(() => args.db
+    .select({ eligible: sql<number>`1` })
+    .from(xUserAccountLinks)
+    .innerJoin(xUsers, eq(xUsers.id, xUserAccountLinks.x_user_id))
+    .where(and(
+      eq(xUserAccountLinks.x_user_id, afterTo.x_user_id),
+      eq(xUserAccountLinks.link_role, "owner"),
+      eq(xUsers.approval_status, "approved"),
+    )!)
+    .limit(1));
+  if (targetOwnerLink.length === 0) throw new Error(OPERABLE_OWNER_ERROR);
 
   try {
     await mutateWithAudit(args.db, {

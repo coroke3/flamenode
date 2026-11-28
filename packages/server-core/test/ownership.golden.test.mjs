@@ -180,7 +180,14 @@ function staffWorld({ owners, beforeBatch }) {
       VALUES (?, 'evt-1', ?, ?, 'owner', 0, ?, ?)
     `).run(`staff-${index + 1}`, xUserId, xUserId, NOW, NOW);
   }
-  const stats = { batches: 0, batchFailureIndex: null, reads: 0 };
+  const stats = { batches: 0, batchFailureIndex: null, reads: 0, operableLinkReads: [] };
+  const noteRead = (text, rows) => {
+    if (/\bFROM\s+"x_user_account_links"/i.test(text) &&
+        /"x_user_account_links"\."link_role"\s*=\s*\?/i.test(text)) {
+      stats.operableLinkReads.push({ sql: text, count: rows.length });
+    }
+    return rows;
+  };
   const run = (text, params) => sqlite.prepare(text).all(...params).map((row) => ({ ...row }));
   const statement = (text, params) => ({
     __sql: text,
@@ -188,7 +195,7 @@ function staffWorld({ owners, beforeBatch }) {
     bind: (...values) => statement(text, values),
     async all() {
       stats.reads += 1;
-      return { results: run(text, params) };
+      return { results: noteRead(text, run(text, params)) };
     },
     async run() {
       return { results: run(text, params), success: true, meta: { changes: 0 } };
@@ -198,7 +205,7 @@ function staffWorld({ owners, beforeBatch }) {
       const prepared = sqlite.prepare(text);
       prepared.setReturnArrays(true);
       try {
-        return prepared.all(...params).map((row) => [...row]);
+        return noteRead(text, prepared.all(...params).map((row) => [...row]));
       } finally {
         prepared.setReturnArrays(false);
       }
@@ -409,6 +416,40 @@ test("SEC-933: unchanged same-second transfer commits both rows and two audit re
     assert.equal(staffRow(sqlite, "staff-2").public_role_label, "Reviewer");
     assert.equal(auditCount(sqlite), 2);
   } finally { sqlite.close(); }
+});
+
+test("SEC-933: transfer target owner-link pre-read returns only one constant row", async () => {
+  for (const [label, allowed] of [["many anchors", true], ["manager only", false], ["pending target", false]]) {
+    const { sqlite, db, stats } = transferWorld();
+    try {
+      const insert = sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_bob', ?, 'owner', ?, ?)");
+      for (let i = 0; i < 100; i++) insert.run("extra-anchor-" + i, NOW, NOW);
+      if (label === "manager only") {
+        sqlite.exec("UPDATE x_user_account_links SET link_role='manager' WHERE x_user_id='x_bob'");
+      } else if (label === "pending target") {
+        sqlite.exec("UPDATE x_users SET approval_status='pending' WHERE id='x_bob'");
+      }
+      const before = transferRawSnapshot(sqlite);
+      if (allowed) {
+        const receipt = await transferEventOwnership(transferArgs(db));
+        assert.ok(receipt.transferRunId, label);
+        assert.equal(stats.batches, 1, label);
+        assert.equal(auditCount(sqlite), 2, label);
+        assert.equal(staffRow(sqlite, "staff-2").permission_preset, "owner", label);
+      } else {
+        await assert.rejects(transferEventOwnership(transferArgs(db)),
+          error => error.message === "イベント代表者には、承認済みX IDとowner roleのaccount linkが必要です。", label);
+        assert.equal(stats.batches, 0, label);
+        assert.equal(auditCount(sqlite), 0, label);
+        assert.deepEqual(transferRawSnapshot(sqlite), before, label);
+      }
+      assert.equal(stats.operableLinkReads.length, 1, label);
+      const [targetRead] = stats.operableLinkReads;
+      assert.match(targetRead.sql, /^select\s+1\s+from\b/i, label);
+      assert.match(targetRead.sql, /\blimit\s+(?:\?|1)(?:\s|$)/i, label);
+      assert.equal(targetRead.count, allowed ? 1 : 0, label);
+    } finally { sqlite.close(); }
+  }
 });
 
 test("SEC-933: audited transfer rejects same-second stale snapshots and keeps the competing write", async () => {
