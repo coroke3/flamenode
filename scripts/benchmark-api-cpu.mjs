@@ -2809,6 +2809,11 @@ export function observeWorkerChild(child) {
   };
 }
 
+// Keep exactly the largest diagnostic tail used below, across cold restarts.
+export function appendWorkerLogTail(tail, chunk) {
+  return (tail + chunk).slice(-1500);
+}
+
 async function createWranglerTarget(plan, opts) {
   const require = createRequire(path.join(REPO_ROOT, "package.json"));
   const wranglerBin = path.join(path.dirname(require.resolve("wrangler/package.json")), "bin", "wrangler.js");
@@ -2868,8 +2873,8 @@ async function createWranglerTarget(plan, opts) {
   const startWorker = async () => {
     child = spawn(process.execPath, [wranglerBin, "dev", "--local", "--config", toml, "--persist-to", state, "--port", String(opts.port), "--ip", "127.0.0.1", "--inspector-port", String(opts.inspectorPort)], { cwd: workDir, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, WRANGLER_SEND_METRICS: "false" } });
     workerObservation = observeWorkerChild(child);
-    child.stdout?.on("data", (d) => { log += d; });
-    child.stderr?.on("data", (d) => { log += d; });
+    child.stdout?.on("data", (d) => { log = appendWorkerLogTail(log, d); });
+    child.stderr?.on("data", (d) => { log = appendWorkerLogTail(log, d); });
     await workerObservation.started;
     assertWorkerRunning();
   };
