@@ -533,7 +533,18 @@ activeXRoutes.post("/", limitXIdActionBody("SA-098"), async (c, next) => {
     await mutateWithAudit(c.get("db"), {
       mutationStatements: [
         c.get("db").run(sql`UPDATE "user" SET active_x_user_id = ${canonicalXId}
-          WHERE id = ${userId} AND (${expectedRowCondition({ expectedCurrent: before })})`),
+          WHERE id = ${userId} AND (${expectedRowCondition({ expectedCurrent: before })})
+            -- Recheck exact approved membership in the same UPDATE. The
+            -- strict audit actor-pair read precedes the batch; revocation
+            -- after that read must not leave an unlinked Active X selected.
+            AND EXISTS (
+              SELECT 1
+              FROM x_user_account_links AS selected_link
+              INNER JOIN x_users AS selected_x ON selected_x.id = selected_link.x_user_id
+              WHERE selected_link.auth_user_id = ${userId}
+                AND selected_link.x_user_id = ${canonicalXId}
+                AND selected_x.approval_status = 'approved'
+            )`),
       ],
       expectedMutationChanges: [1],
       preloaded: auditPreloaded(c),

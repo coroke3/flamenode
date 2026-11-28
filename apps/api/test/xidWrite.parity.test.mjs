@@ -519,6 +519,59 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("SEC-726: SA-098 update fences exact approved membership after audit preparation", async (t) => {
+    const cases = [
+      ["unchanged", "", true],
+      ["manager remains linked", "UPDATE x_user_account_links SET link_role='manager' WHERE auth_user_id='u_multi' AND x_user_id='x_free'", true],
+      ["selected link deleted", "DELETE FROM x_user_account_links WHERE auth_user_id='u_multi' AND x_user_id='x_free'", false],
+      ["selected X becomes pending", "UPDATE x_users SET approval_status='pending' WHERE id='x_free'", false],
+      ["other account owns selected X", "DELETE FROM x_user_account_links WHERE auth_user_id='u_multi' AND x_user_id='x_free'; INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES ('u_other','x_free','owner')", false],
+      ["competing user row", "UPDATE user SET name='Competing' WHERE id='u_multi'", false],
+    ];
+    for (const [label, change, allowed] of cases) {
+      await t.test(label, async () => {
+        const w = world();
+        const originalBatch = w.d1.batch.bind(w.d1);
+        let competing;
+        let calls = 0;
+        const readsBefore = w.d1.stats.reads;
+        w.d1.batch = async (statements) => {
+          calls++;
+          // The selected identity and strict audit actor pair have already
+          // been loaded. This competing write is outside the impending batch.
+          if (change) w.sqlite.exec(change);
+          competing = snapshot(w);
+          return originalBatch(statements);
+        };
+        const thaw = freeze(1600);
+        try {
+          const response = await runHono(w, "u_multi", "POST", "/api/xid/active", { x_user_id: "x_free" });
+          assert.equal(calls, 1, "reached mutation batch after preparation");
+          assert.equal(w.d1.stats.reads - readsBefore, 3, "no added pre-read");
+          assert.equal(w.d1.stats.batches, 1);
+          if (allowed) {
+            assert.equal(response.status, 200);
+            assert.equal(response.result.ok, true);
+            assert.equal(w.sqlite.prepare("SELECT active_x_user_id FROM user WHERE id='u_multi'").get().active_x_user_id, "x_free");
+            assert.equal(snapshot(w).audits.length, competing.audits.length + 1);
+          } else {
+            assert.equal(response.status, 500);
+            assert.deepEqual(response.result, { ok: false, message: "アクティブ X ID の変更に失敗しました。再読み込みしてお試しください。" });
+            assert.deepEqual(snapshot(w), competing, "competing commit retained, no new mutation or audit");
+            assert.equal(w.sqlite.prepare("SELECT active_x_user_id FROM user WHERE id='u_multi'").get().active_x_user_id, "x_m1");
+            if (label === "competing user row") {
+              assert.equal(w.sqlite.prepare("SELECT name FROM user WHERE id='u_multi'").get().name, "Competing");
+            }
+          }
+          assert.equal(w.bucket.ops.puts.length + w.bucket.ops.deletes.length, 0);
+        } finally {
+          thaw();
+          w.sqlite.close();
+        }
+      });
+    }
+  });
+
   test("SEC-726: a short approved alias to an oversized target is bounded in the SQL D1 row", async () => {
     const w = world();
     const unsafe = "🌀".repeat(129);
