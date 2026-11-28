@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { spawn, spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
-  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
+  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
@@ -752,11 +752,9 @@ test("MIG-0639 source receipt checks actual Git index flags in a disposable chec
   const must = args => { const r = git(args); assert.equal(r.status, 0, String(r.stderr)); };
   const file = "space and name.mjs";
   const original = "export const value = 1;\n";
-  const modified = "export const value = 2;\n";
-  const head = () => git(["rev-parse", "HEAD"]);
+  const modified = "export const value = 200;\n";
   const status = () => git(["status", "--porcelain=v1", "--untracked-files=normal"]);
-  const index = () => git(["ls-files", "-v", "-z", "--"], "buffer");
-  const observe = () => readBenchmarkSourceReceipt(head, status, index);
+  const observe = () => readBenchmarkCheckout(dir, env);
   try {
     must(["init", "-q", "--object-format=sha1"]);
     must(["config", "user.name", "Fixture"]);
@@ -798,6 +796,41 @@ test("MIG-0639 source receipt checks actual Git index flags in a disposable chec
     fs.writeFileSync(path.join(dir, file), modified);
     must(["add", "--", file]);
     assert.equal(observe().worktree, "dirty");
+    // POSIX-only executable fixture hook. It deliberately lies about changed
+    // paths. Keep both hook and marker inside .git, outside the worktree.
+    if (process.platform !== "win32") {
+      must(["reset", "--hard", "HEAD"]);
+      const hook = path.join(dir, ".git", "fixture-monitor");
+      const marker = path.join(dir, ".git", "monitor-called");
+      const indexPath = path.join(dir, ".git", "index");
+      fs.writeFileSync(hook, "#!/bin/sh\nprintf x >> .git/monitor-called\nprintf 'fixture-token\\0'\n", { mode: 0o755 });
+      must(["config", "core.fsmonitor", hook]);
+      must(["config", "core.fsmonitorHookVersion", "2"]);
+      must(["config", "core.untrackedCache", "true"]);
+      must(["status", "--porcelain=v1"]);
+      assert.ok(fs.existsSync(marker));
+      fs.unlinkSync(marker);
+      const observed = expected => {
+        const before = fs.readFileSync(indexPath);
+        assert.deepEqual(observe(), { ...baseline, worktree: expected });
+        assert.deepEqual(observe(), { ...baseline, worktree: expected });
+        assert.deepEqual(fs.readFileSync(indexPath), before);
+        assert.equal(fs.existsSync(marker), false);
+      };
+      observed("clean");
+      fs.writeFileSync(path.join(dir, file), modified);
+      // Prove the ordinary command really misses this change before checking
+      // the production receipt function on the same checkout.
+      assert.equal(status().stdout, "");
+      assert.ok(fs.existsSync(marker));
+      fs.unlinkSync(marker);
+      observed("dirty");
+      fs.writeFileSync(path.join(dir, file), original);
+      observed("clean");
+      fs.writeFileSync(path.join(dir, "untracked"), "x");
+      observed("dirty");
+      fs.unlinkSync(path.join(dir, "untracked"));
+    }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

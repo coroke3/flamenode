@@ -3702,16 +3702,19 @@ export function benchmarkReportProvenance(results, start, end, readVersion, requ
   return { commit, commitAtStart: start.commit, commitAtEnd: end.commit,
     worktreeAtStart: start.worktree, worktreeAtEnd: end.worktree, wrangler,
     reportProvenanceChecksPassed: provenanceFailures.length === 0, provenanceFailures,
-    sourceProvenanceScope: "HEAD, Git status and ordinary index tags observed at start/end; not immutable checkout proof" };
+    sourceProvenanceScope: "HEAD, Git status and ordinary index tags observed at start/end with FSMonitor/untracked cache bypassed; not immutable checkout proof" };
 }
 
-function readBenchmarkCheckout() {
+// Do not trust a stale FSMonitor hook or cached untracked inventory when
+// certifying the two bounded checkout observations. No config or index writes.
+export function readBenchmarkCheckout(cwd = REPO_ROOT, env = process.env) {
+  const git = (args, options = {}) => spawnSync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", ...args], {
+    ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd, env, ...options,
+  });
   return readBenchmarkSourceReceipt(
-    () => spawnSync("git", ["rev-parse", "HEAD"], { ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd: REPO_ROOT }),
-    () => spawnSync("git", ["status", "--porcelain=v1", "--untracked-files=normal"], { ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd: REPO_ROOT }),
-    () => spawnSync("git", ["ls-files", "-v", "-z", "--"], {
-      ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd: REPO_ROOT, encoding: "buffer", maxBuffer: BENCHMARK_INDEX_MAX_BYTES,
-    }),
+    () => git(["rev-parse", "HEAD"]),
+    () => git(["status", "--porcelain=v1", "--untracked-files=normal"]),
+    () => git(["ls-files", "-v", "-z", "--"], { encoding: "buffer", maxBuffer: BENCHMARK_INDEX_MAX_BYTES }),
   );
 }
 
