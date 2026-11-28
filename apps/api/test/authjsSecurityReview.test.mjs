@@ -114,34 +114,99 @@ if (runTestWithTsx(import.meta.url)) {
 
   function countD1Statements(d1) {
     const ops = [];
-    const wrapStmt = (sql, stmt) => ({
-      ...stmt,
-      bind(...args) {
-        const bound = stmt.bind(...args);
-        const record = () => {
-          ops.push(String(sql).trim().split(/\s+/)[0].toUpperCase());
-        };
-        return {
-          ...bound,
-          first: async (...rest) => { record(); return bound.first(...rest); },
-          all: async (...rest) => { record(); return bound.all(...rest); },
-          raw: async (...rest) => { record(); return bound.raw(...rest); },
-          run: async (...rest) => { record(); return bound.run(...rest); },
-        };
-      },
-    });
+    const receipts = [];
+    const unsupported = [];
+    const statements = new WeakMap();
+    function reject(reason) {
+      unsupported.push(reason);
+      throw new Error("unsupported D1 receipt shape: " + reason);
+    }
+    async function record(label, method, submittedStatements, invoke) {
+      ops.push(label);
+      const receipt = { method, submittedStatements, outcome: "pending" };
+      receipts.push(receipt);
+      try {
+        const result = await invoke();
+        receipt.outcome = "returned";
+        return result;
+      } catch (error) {
+        receipt.outcome = "threw";
+        throw error;
+      }
+    }
+    const wrapStmt = (sql, stmt) => {
+      // Keep the historical SQL-token labels for the existing fixed queries.
+      // They are not a general SQL read/write classifier or billed operation count.
+      const label = String(sql).trim().split(/\s+/)[0].toUpperCase();
+      const wrapped = {
+        ...stmt,
+        bind(...args) { return wrapStmt(sql, stmt.bind(...args)); },
+      };
+      for (const method of ["first", "all", "raw", "run"]) {
+        wrapped[method] = (...args) => record(label, method, 1, () => stmt[method](...args));
+      }
+      statements.set(wrapped, stmt);
+      return wrapped;
+    };
     return {
-      ops,
+      ops, receipts, unsupported,
       d1: {
         ...d1,
         prepare: (sql) => wrapStmt(sql, d1.prepare(sql)),
-        batch: async (list) => {
-          ops.push("BATCH");
-          return d1.batch(list);
+        async batch(list) {
+          if (!Array.isArray(list) || list.length === 0) reject("batch-empty-or-invalid");
+          const underlying = [];
+          for (let i = 0; i < list.length; i++) {
+            if (!Object.hasOwn(list, i) || !statements.has(list[i])) reject("batch-foreign-or-sparse");
+            underlying.push(statements.get(list[i]));
+          }
+          return record("BATCH", "batch", underlying.length, () => d1.batch(underlying));
         },
+        exec() { reject("exec"); },
       },
     };
   }
+
+  test("MIG-0804 U01: D1 receipts cover unbound/rebound execution and batch attempts", async (t) => {
+    const { d1, sqlite } = createHarness(t);
+    sqlite.exec("CREATE TABLE receipt_probe (id INTEGER PRIMARY KEY, value TEXT NOT NULL UNIQUE); INSERT INTO receipt_probe VALUES (1, 'a'), (2, 'b')");
+    const tracked = countD1Statements(d1);
+    const select = tracked.d1.prepare("SELECT value FROM receipt_probe ORDER BY id");
+    const lookup = tracked.d1.prepare("SELECT value FROM receipt_probe WHERE id = ?");
+    const rebound = lookup.bind(2).bind(1);
+    assert.deepEqual(tracked.receipts, []);
+    assert.equal(await select.first("value"), "a");
+    assert.deepEqual((await select.all()).results.map(row => row.value), ["a", "b"]);
+    assert.deepEqual(await select.raw(), [["a"], ["b"]]);
+    assert.equal(await rebound.first("value"), "a");
+    await tracked.d1.prepare("UPDATE receipt_probe SET value = 'c' WHERE id = 1").run();
+    const batch = await tracked.d1.batch([lookup.bind(1), lookup.bind(2)]);
+    assert.deepEqual(batch.map(row => row.results[0].value), ["c", "b"]);
+    await assert.rejects(tracked.d1.batch([
+      tracked.d1.prepare("UPDATE receipt_probe SET value = 'd' WHERE id = 1"),
+      tracked.d1.prepare("INSERT INTO receipt_probe VALUES (3, 'b')"),
+    ]));
+    await assert.rejects(tracked.d1.prepare("INSERT INTO receipt_probe VALUES (3, 'b')").run());
+    assert.deepEqual(sqlite.prepare("SELECT value FROM receipt_probe ORDER BY id").all().map(row => row.value), ["c", "b"]);
+    assert.deepEqual(tracked.ops, ["SELECT", "SELECT", "SELECT", "SELECT", "UPDATE", "BATCH", "BATCH", "INSERT"]);
+    assert.deepEqual(tracked.receipts, [
+      { method: "first", submittedStatements: 1, outcome: "returned" },
+      { method: "all", submittedStatements: 1, outcome: "returned" },
+      { method: "raw", submittedStatements: 1, outcome: "returned" },
+      { method: "first", submittedStatements: 1, outcome: "returned" },
+      { method: "run", submittedStatements: 1, outcome: "returned" },
+      { method: "batch", submittedStatements: 2, outcome: "returned" },
+      { method: "batch", submittedStatements: 2, outcome: "threw" },
+      { method: "run", submittedStatements: 1, outcome: "threw" },
+    ]);
+    await assert.rejects(tracked.d1.batch([]), /unsupported D1 receipt shape/);
+    await assert.rejects(tracked.d1.batch([d1.prepare("SELECT 1")]), /unsupported D1 receipt shape/);
+    await assert.rejects(tracked.d1.batch(new Array(1)), /unsupported D1 receipt shape/);
+    assert.throws(() => tracked.d1.exec("SELECT 1"), /unsupported D1 receipt shape/);
+    assert.deepEqual(tracked.unsupported, ["batch-empty-or-invalid", "batch-foreign-or-sparse", "batch-foreign-or-sparse", "exec"]);
+    assert.equal(tracked.receipts.length, 8);
+    assert.deepEqual(sqlite.prepare("SELECT value FROM receipt_probe ORDER BY id").all().map(row => row.value), ["c", "b"]);
+  });
 
   test("MIG-0804 U01: per-request D1 query counts across session, csrf, signout, and complete", async (t) => {
     const cookieName = BASELINE_COOKIES.sessionToken.name;
@@ -151,7 +216,11 @@ if (runTestWithTsx(import.meta.url)) {
     async function measure(fn) {
       const { d1, sqlite } = createHarness(t);
       const tracked = countD1Statements(d1);
-      const res = await fn(tracked.d1, sqlite);
+      const res = await fn(tracked.d1, sqlite, d1);
+      assert.deepEqual(tracked.unsupported, [], "unsupported D1 receipt invalidates the sample");
+      assert.equal(tracked.receipts.length, tracked.ops.length);
+      assert.ok(tracked.receipts.every(receipt => receipt.submittedStatements === 1 && receipt.method !== "batch" &&
+        receipt.outcome === "returned"), "expected one returned statement per recorded invocation");
       return { status: res.status, ops: tracked.ops };
     }
 
@@ -196,10 +265,13 @@ if (runTestWithTsx(import.meta.url)) {
       { status: 200, ops: [] },
     );
     assert.deepEqual(
-      await measure(async (d1) => {
+      await measure(async (d1, _sqlite, setupD1) => {
+        const setupApp = createUnmountedAuthRoutes(credentials(setupD1));
+        const csrf = await setupApp.request(`${origin}/api/auth/csrf`);
+        assert.equal(csrf.status, 200);
         const app = createUnmountedAuthRoutes(credentials(d1));
-        const csrf = await app.request(`${origin}/api/auth/csrf`);
         const csrfCookie = setCookies(csrf)[csrfName]?.value;
+        assert.ok(csrfCookie);
         return app.request(`${origin}/api/auth/signout`, {
           method: "POST",
           headers: {
@@ -212,11 +284,16 @@ if (runTestWithTsx(import.meta.url)) {
       { status: 302, ops: [] },
     );
     assert.deepEqual(
-      await measure(async (d1) => {
+      await measure(async (d1, _sqlite, setupD1) => {
+        const setupApp = createUnmountedAuthRoutes(credentials(setupD1));
+        const csrf = await setupApp.request(`${origin}/api/auth/csrf`);
+        assert.equal(csrf.status, 200);
         const app = createUnmountedAuthRoutes(credentials(d1));
-        const csrf = await app.request(`${origin}/api/auth/csrf`);
         const { csrfToken } = await csrf.json();
+        assert.equal(typeof csrfToken, "string");
+        assert.ok(csrfToken.length > 0);
         const csrfCookie = setCookies(csrf)[csrfName]?.value;
+        assert.ok(csrfCookie);
         return app.request(`${origin}/api/auth/signout`, {
           method: "POST",
           headers: {
