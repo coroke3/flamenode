@@ -75,7 +75,7 @@ test("MIG-0737 U02: SSR and default UI cannot write or disclose credential", asy
     await chooseFiles(ui, [file]);
     await click(ui, "サーバーでプレビュー");
     assert.equal(calls, 1);
-    assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, true);
     assert.match(ui.host.textContent, /プレビュー済み/);
     assert.doesNotMatch(ui.host.innerHTML, /private-token|private-hash/);
   } finally { await ui.cleanup(); }
@@ -98,7 +98,7 @@ test("MIG-0737 U02: opt-in cannot apply without explicit confirmation", async ()
     await click(ui, "確認して1ステップ反映");
     assert.equal(confirms, 1);
     assert.deepEqual(calls, ["preview"]);
-    assert.equal(ui.host.querySelectorAll("button")[1].disabled, false);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, false);
   } finally { await ui.cleanup(); }
 });
 
@@ -142,7 +142,7 @@ test("MIG-0737 U02: network loss after apply never auto-retries", async () => {
     await click(ui, "確認して1ステップ反映");
     assert.equal(calls, 2);
     assert.match(ui.host.textContent, /自動再送は行いません/);
-    assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, true);
   } finally { await ui.cleanup(); }
 });
 
@@ -152,9 +152,9 @@ test("MIG-0737 U02: file change invalidates preview and disables apply", async (
   try {
     await chooseFiles(ui, [file]);
     await click(ui, "サーバーでプレビュー");
-    assert.equal(ui.host.querySelectorAll("button")[1].disabled, false);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, false);
     await chooseFiles(ui, [new File(["x"], "different.json")]);
-    assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, true);
     assert.doesNotMatch(ui.host.textContent, /プレビュー済み/);
   } finally { await ui.cleanup(); }
 });
@@ -180,17 +180,23 @@ test("MIG-0737 U02: committed 409/503 shows saved progress and locks ordinary ap
       // Even a synthetic change dispatched to a disabled file input cannot clear
       // the same-session committed-progress fence or restore a preview credential.
       assert.equal(ui.host.querySelector('input[type="file"]').disabled, true);
+      assert.equal(ui.host.querySelector('input[aria-label="ファイルを追加"]').disabled, true);
+      assert.equal(ui.host.querySelector("[data-legacy-remove-file]").disabled, true);
+      await appendFiles(ui, [new File(["id"], "blocked-add.csv")]);
+      await React.act(async () => ui.host.querySelector("[data-legacy-remove-file]").click());
+      await flush();
+      assert.doesNotMatch(ui.host.textContent, /blocked-add\.csv/);
       assert.equal(ui.host.querySelector('input[name="range_start_0"]').disabled, true);
       await chooseFiles(ui, [new File(["id,title\n2,Beta"], "other.csv")]);
       assert.match(ui.host.textContent, /ステップ保存済み（進捗復旧中）/);
       assert.match(ui.host.textContent, /反映進捗: 6\/7/);
       assert.match(ui.host.textContent, /legacy\.csv/);
       assert.doesNotMatch(ui.host.textContent, /other\.csv/);
-      const previewButton = ui.host.querySelectorAll("button")[0];
+      const previewButton = ui.host.querySelector("[data-legacy-preview]");
       assert.equal(previewButton.disabled, true);
       await React.act(async () => previewButton.click());
       await flush();
-      const apply = ui.host.querySelectorAll("button")[1];
+      const apply = ui.host.querySelector("[data-legacy-apply]");
       assert.equal(apply.disabled, true);
       await React.act(async () => apply.click());
       await flush();
@@ -212,7 +218,7 @@ test("MIG-0737 U02: committed final step is recovery pending, not import complet
     assert.match(ui.host.textContent, /ステップ保存済み（進捗復旧中）/);
     assert.match(ui.host.textContent, /反映進捗: 7\/7/);
     assert.doesNotMatch(ui.host.textContent, /反映処理が終了|インポート完了/);
-    assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, true);
   } finally { await ui.cleanup(); }
 });
 
@@ -234,7 +240,7 @@ test("MIG-0737 U02: R2 progress failure preserves the latest committed step afte
     await click(ui, "続きの1ステップを承認して実行");
     assert.match(ui.host.textContent, /反映進捗: 6\/7/);
     assert.doesNotMatch(ui.host.textContent, /反映進捗: 5\/7|続きの1ステップを承認して実行/);
-    assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, true);
     assert.equal(applies, 2);
   } finally { await ui.cleanup(); }
 });
@@ -256,7 +262,7 @@ test("MIG-0737 U02: ordinary or invalid 409/503 never claims saved progress", as
       await click(ui, "確認して1ステップ反映");
       assert.match(ui.host.textContent, /反映結果を確認できません/);
       assert.doesNotMatch(ui.host.textContent, /ステップ保存済み|反映進捗/);
-      assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+      assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, true);
       assert.equal(applies, 1);
     } finally { await ui.cleanup(); }
   }
@@ -282,7 +288,7 @@ test("MIG-0737 U02: late committed progress cannot return after transport/sessio
     await React.act(async () => release(reply(503, committedPending)));
     await flush();
     assert.doesNotMatch(ui.host.textContent, /ステップ保存済み|反映進捗|プレビュー済み/);
-    assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, true);
     assert.equal(nextRequests, 0);
   } finally { await ui.cleanup(); }
 });
@@ -319,9 +325,9 @@ test("MIG-0737 U02: manual inclusive ranges preserve RH-002 repeated-file order 
     assert.deepEqual(form.getAll("files").map(f => f.name), ["legacy.csv", "second.csv"]);
     assert.deepEqual(["range_start_0", "range_end_0", "range_start_1", "range_end_1"].map(k => form.get(k)),
       ["1", "2", "", "3"]);
-    assert.equal(ui.host.querySelectorAll("button")[1].disabled, false);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, false);
     await changeRange(ui, "range_end_0", "4");
-    assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, true);
     assert.match(ui.host.textContent, /入力が変更されたため、プレビューをやり直してください/);
     assert.doesNotMatch(ui.host.textContent, /プレビュー済み（期限/);
     await click(ui, "サーバーでプレビュー");
@@ -337,14 +343,14 @@ test("MIG-0737 U02: invalid ranges cannot preview and new files reset old range 
     await chooseFiles(ui, [file]);
     await changeRange(ui, "range_start_0", "3");
     await changeRange(ui, "range_end_0", "2");
-    assert.equal(ui.host.querySelectorAll("button")[0].disabled, true);
-    assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+    assert.equal(ui.host.querySelector("[data-legacy-preview]").disabled, true);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, true);
     assert.match(ui.host.textContent, /終了位置は開始位置以上/);
     assert.equal(calls, 0);
     await changeRange(ui, "range_end_0", "0");
-    assert.equal(ui.host.querySelectorAll("button")[0].disabled, true);
+    assert.equal(ui.host.querySelector("[data-legacy-preview]").disabled, true);
     await changeRange(ui, "range_end_0", "4");
-    assert.equal(ui.host.querySelectorAll("button")[0].disabled, false);
+    assert.equal(ui.host.querySelector("[data-legacy-preview]").disabled, false);
     await chooseFiles(ui, [new File(["id"], "other.csv")]);
     assert.equal(ui.host.querySelector('input[name="range_start_0"]').value, "");
     assert.equal(ui.host.querySelector('input[name="range_end_0"]').value, "");
@@ -810,4 +816,113 @@ test("MIG-0737 U02: revoked write opt-in during confirmation blocks initial and 
       assert.doesNotMatch(ui.host.innerHTML, /private-token|private-hash/);
     } finally { await ui.cleanup(); }
   }
+});
+
+async function appendFiles(ui, files) {
+  const input = ui.host.querySelector('input[aria-label="ファイルを追加"]');
+  assert.ok(input);
+  Object.defineProperty(input, "files", { configurable: true, value: files });
+  await React.act(async () => input.dispatchEvent(new dom.window.Event("change", { bubbles: true })));
+  await flush();
+}
+
+async function removeFile(ui, index) {
+  const button = ui.host.querySelectorAll("[data-legacy-remove-file]")[index];
+  assert.ok(button);
+  assert.equal(button.disabled, false);
+  await React.act(async () => button.click());
+  await flush();
+}
+
+test("MIG-0737 U02: append and remove files preserve retained ranges and retire apply authority", async () => {
+  const first = new File(["id\n1"], "first.csv", { lastModified: 7 });
+  const duplicate = new File(["id\n2"], "first.csv", { lastModified: 7 });
+  const second = new File(["id\n2"], "second.csv", { lastModified: 8 });
+  const third = new File(["id\n3"], "third.csv", { lastModified: 9 });
+  const requests = [];
+  const ui = await mount({ allowApply: true, fetchFn: async (_, init) => {
+    requests.push(init.body); return reply(200, preview());
+  } });
+  try {
+    await chooseFiles(ui, [first, second]);
+    await changeRange(ui, "range_start_0", "1");
+    await changeRange(ui, "range_end_1", "2");
+    await click(ui, "サーバーでプレビュー");
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, false);
+    await appendFiles(ui, [duplicate, third, third]);
+    assert.equal(ui.host.querySelectorAll("[data-legacy-remove-file]").length, 3);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, true);
+    assert.doesNotMatch(ui.host.textContent, /プレビュー済み/);
+    assert.equal(ui.host.querySelector('input[name="range_start_0"]').value, "1");
+    assert.equal(ui.host.querySelector('input[name="range_end_1"]').value, "2");
+    assert.equal(ui.host.querySelector('input[name="range_start_2"]').value, "");
+    assert.equal(requests.length, 1);
+    await removeFile(ui, 0);
+    assert.equal(ui.host.querySelectorAll("[data-legacy-remove-file]").length, 2);
+    assert.equal(ui.host.querySelector('input[name="range_end_0"]').value, "2");
+    assert.equal(ui.host.querySelector('input[name="range_end_1"]').value, "");
+    await click(ui, "サーバーでプレビュー");
+    assert.deepEqual(requests[1].getAll("files").map(f => f.name), ["second.csv", "third.csv"]);
+    assert.deepEqual(["range_start_0", "range_end_0", "range_start_1", "range_end_1"].map(k => requests[1].get(k)), ["", "2", "", ""]);
+    await removeFile(ui, 0);
+    await removeFile(ui, 0);
+    assert.equal(ui.host.querySelector("[data-legacy-preview]").disabled, true);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, true);
+    assert.equal(requests.length, 2);
+  } finally { await ui.cleanup(); }
+});
+
+test("MIG-0737 U02: append and remove remap only retained confirmed chunk records", async () => {
+  const small = new File(["id\n1"], "small.csv");
+  const large = new File(["id\n" + Array.from({ length: 501 }, (_, i) => i).join("\n")], "large.csv");
+  const third = new File(["id\n1"], "third.csv");
+  const requests = [];
+  const ui = await mount({ allowApply: true, confirmApply: () => true, fetchFn: async (_, init) => {
+    requests.push(init.body.get("mode"));
+    if (init.body.get("mode") === "preview") return reply(200, { ...preview(), file_ranges: [
+      { fileName: small.name, sourceRows: 1, startRow: 1, endRow: 1, selectedRows: 1 },
+      { fileName: large.name, sourceRows: 501, startRow: 1, endRow: 250, selectedRows: 250 },
+    ] });
+    return reply(200, { ok: true, mode: "apply", plan_hash: "private-hash", continuation_required: false,
+      result: { complete: true }, progress: { stage: "complete", index: 0, completed: 2, total: 2 } });
+  } });
+  try {
+    await chooseFiles(ui, [small, large]);
+    await click(ui, "先頭250行を入力");
+    await click(ui, "サーバーでプレビュー");
+    await click(ui, "確認して1ステップ反映");
+    assert.match(ui.host.querySelector("[data-legacy-completed-chunks]").textContent, /1\/3/);
+    await appendFiles(ui, [third]);
+    assert.match(ui.host.querySelector("[data-legacy-completed-chunks]").textContent, /1\/3/);
+    await removeFile(ui, 0);
+    assert.match(ui.host.querySelector("[data-legacy-completed-chunks]").textContent, /1\/3/);
+    assert.equal(ui.host.querySelector('input[name="range_start_0"]').value, "1");
+    assert.equal(ui.host.querySelector('input[name="range_end_0"]').value, "250");
+    await removeFile(ui, 0);
+    assert.equal(ui.host.querySelector("[data-legacy-completed-chunks]"), null);
+    assert.deepEqual(requests, ["preview", "apply"]);
+  } finally { await ui.cleanup(); }
+});
+
+test("MIG-0737 U02: incremental selection shares estimate cap and retires stale reads", async () => {
+  let release, reads = 0, secondReads = 0, oversizedReads = 0;
+  const slow = new File(["id"], "slow.csv");
+  Object.defineProperty(slow, "text", { value: () => ++reads === 1
+    ? new Promise(resolve => { release = resolve; }) : Promise.resolve("id\n1") });
+  const second = new File(["id"], "second.csv");
+  Object.defineProperty(second, "text", { value: async () => { secondReads++; return "id\n2"; } });
+  const oversized = new File([new Uint8Array(2 * 1024 * 1024 + 1)], "oversized.csv");
+  Object.defineProperty(oversized, "text", { value: async () => { oversizedReads++; return "id\n3"; } });
+  const ui = await mount();
+  try {
+    await chooseFiles(ui, [slow, second]);
+    await appendFiles(ui, [oversized]);
+    await React.act(async () => release("id\n" + "1\n".repeat(500)));
+    await flush();
+    assert.deepEqual([reads, secondReads, oversizedReads], [1, 0, 0]);
+    assert.doesNotMatch(ui.host.textContent, /推定 500 行/);
+    await removeFile(ui, 2);
+    assert.deepEqual([reads, secondReads, oversizedReads], [2, 1, 0]);
+    assert.equal((ui.host.textContent.match(/推定 1 行/g) ?? []).length, 2);
+  } finally { await ui.cleanup(); }
 });

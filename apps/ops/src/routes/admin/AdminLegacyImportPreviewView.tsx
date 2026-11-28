@@ -195,6 +195,38 @@ function recordCompletedChunks(current: CompletedChunkStarts, entries: ReadonlyA
   return next;
 }
 
+type FileSelectionEntry = { file: File; previousIndex: number | null };
+
+// CURRENT identifies a repeated selection by name, size and lastModified.
+// Only append deduplicates; retained files keep their exact prior indexes.
+function appendFileEntries(files: ReadonlyArray<File>, incoming: ReadonlyArray<File>): FileSelectionEntry[] {
+  const key = (file: File) => `${file.name}\u0000${file.size}\u0000${file.lastModified}`;
+  const seen = new Set(files.map(key));
+  const entries: FileSelectionEntry[] = files.map((file, previousIndex) => ({ file, previousIndex }));
+  for (const file of incoming) {
+    const id = key(file);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    entries.push({ file, previousIndex: null });
+  }
+  return entries;
+}
+
+function remapFileSelection(entries: ReadonlyArray<FileSelectionEntry>, ranges: ReadonlyArray<FileRange>,
+  completed: CompletedChunkStarts, pages: ReadonlyMap<number, number>) {
+  const nextCompleted = new Map<number, Set<number>>();
+  const nextPages = new Map<number, number>();
+  const nextRanges = entries.map(({ previousIndex }, index) => {
+    if (previousIndex === null) return { start: "", end: "" };
+    const done = completed.get(previousIndex);
+    const page = pages.get(previousIndex);
+    if (done) nextCompleted.set(index, done);
+    if (page !== undefined) nextPages.set(index, page);
+    return ranges[previousIndex] ?? { start: "", end: "" };
+  });
+  return { ranges: nextRanges, completed: nextCompleted, pages: nextPages };
+}
+
 /** MIG-0737 U02: isolated legacy-import shell.
  * Not routed, apply OFF by default until MIG-0645, MIG-0726 and independent review.
  * CURRENT's progressive apply/recovery/session persistence are not yet ported.
@@ -305,16 +337,17 @@ export function AdminLegacyImportPreviewView({
     };
   }, [fetchFn]);
 
-  function chooseFiles(list: FileList | null): void {
-    // A same-session file replacement must not discard confirmed committed progress.
+  function changeSelection(entries: ReadonlyArray<FileSelectionEntry>): void {
+    // A same-session selection edit must not discard confirmed committed progress.
     if (busy || active.current || !trusted || recoveryPending || !liveForm()) return;
     reset();
     clearMappings();
-    setCompletedChunks(new Map());
-    setChunkPages(new Map());
-    const selected = list ? Array.from(list) : [];
+    const next = remapFileSelection(entries, ranges, completedChunks, chunkPages);
+    setCompletedChunks(next.completed);
+    setChunkPages(next.pages);
+    const selected = entries.map(entry => entry.file);
     setFiles(selected);
-    setRanges(selected.map(() => ({ start: "", end: "" })));
+    setRanges(next.ranges);
     const epoch = ++estimateEpoch.current;
     const live = () => epoch === estimateEpoch.current && activeFetch.current === fetchFn;
     const admitted = canEstimateFiles(selected);
@@ -335,6 +368,21 @@ export function AdminLegacyImportPreviewView({
         setEstimatedRows(current => live() ? current.map((value, i) => i === index ? rows : value) : current);
       }
     })();
+  }
+
+  function chooseFiles(list: FileList | null): void {
+    changeSelection(Array.from(list ?? [], file => ({ file, previousIndex: null })));
+  }
+
+  function appendFiles(list: FileList | null): void {
+    if (!list?.length) return;
+    changeSelection(appendFileEntries(files, Array.from(list)));
+  }
+
+  function removeFile(index: number): void {
+    if (!Number.isSafeInteger(index) || index < 0 || index >= files.length) return;
+    changeSelection(files.map((file, previousIndex) => ({ file, previousIndex }))
+      .filter(entry => entry.previousIndex !== index));
   }
 
   function chooseChunkSize(next: number): void {
@@ -527,10 +575,20 @@ export function AdminLegacyImportPreviewView({
       <h2>旧形式インポート</h2>
       <p>旧JSON・CSV・TSVを現行DB正本に変換します。プレビューが完了するまで反映できません。</p>
       <p>現行の複数ステップ自動再開・進捗復旧・セッション再開は移行準備中です。</p>
-      <label>インポートファイル
+      <label>インポートファイル（入れ替え）
         <input type="file" multiple accept=".json,.csv,.tsv,application/json,text/csv,text/tab-separated-values"
-          disabled={busy || !trusted || recoveryPending} onChange={(event) => chooseFiles(event.currentTarget.files)} />
+          disabled={busy || !trusted || recoveryPending} onChange={(event) => {
+            chooseFiles(event.currentTarget.files);
+            event.currentTarget.value = "";
+          }} />
       </label>
+      {trusted && files.length > 0 ? <label>ファイルを追加
+        <input type="file" multiple aria-label="ファイルを追加" accept=".json,.csv,.tsv,application/json,text/csv,text/tab-separated-values"
+          disabled={busy || recoveryPending} onChange={event => {
+            appendFiles(event.currentTarget.files);
+            event.currentTarget.value = "";
+          }} />
+      </label> : null}
       {trusted && files.length > 0 ? <label>提案チャンクサイズ（行）
         <select aria-label="提案チャンクサイズ" value={chunkSize} disabled={busy || recoveryPending}
           onChange={event => chooseChunkSize(Number(event.currentTarget.value))}>
@@ -553,6 +611,8 @@ export function AdminLegacyImportPreviewView({
         return (
         <li key={i}>
           {file.name}（{file.size} bytes）
+          <button type="button" data-legacy-remove-file aria-label={`${file.name}を削除`}
+            disabled={busy || !trusted || recoveryPending} onClick={() => removeFile(i)}>削除</button>
           {trusted ? <p>{count === undefined ? "行数を推定中…" : count === null ?
             "行数を推定できませんでした" : `推定 ${count.toLocaleString()} 行`}</p> : null}
           <label>開始位置（1始まり）
@@ -638,7 +698,7 @@ export function AdminLegacyImportPreviewView({
           {invalidMapping ? <p role="alert">質問文Qを1〜120文字で入力し、重複や指定数・容量の上限を確認してください。</p> : null}
         </section>
       ) : null}
-      <button type="button" disabled={busy || !trusted || recoveryPending || invalidRange || invalidMapping || files.length === 0}
+      <button type="button" data-legacy-preview disabled={busy || !trusted || recoveryPending || invalidRange || invalidMapping || files.length === 0}
         onClick={() => void runPreview()}>サーバーでプレビュー</button>
       {currentPreview ? (
         <section aria-label="旧形式プレビュー結果">
@@ -655,7 +715,7 @@ export function AdminLegacyImportPreviewView({
         <p role="status">反映進捗: {progress.completed}/{progress.total}</p>
       ) : null}
       {trusted && message ? <p role="status">{message}</p> : null}
-      <button type="button" disabled={!canApply}
+      <button type="button" data-legacy-apply disabled={!canApply}
         onClick={() => void runApply()}>
         {continuationRequired ? "続きの1ステップを承認して実行" : "確認して1ステップ反映"}
       </button>
