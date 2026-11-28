@@ -11,7 +11,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
-  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
+  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
 async function loadReplayWorker(generation, script, body) {
@@ -4501,6 +4501,26 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
     timeDeltas: [0],
   }), { busyMs: 0, maxDeltaMs: 0 }, "a finite zero delta is structurally valid");
 
+  // Structurally valid receipts may still supply no actual sampled time.
+  // A positive idle-only delta is evidence, and must not be rejected.
+  assert.deepEqual(summarizeMeasuredCpuProfile(validProfile), { busyMs: 5, maxDeltaMs: 3 });
+  for (const interval of [0, 1, 1000, 1_000_000]) {
+    for (const samples of [[1], [2], [1, 2, 1]]) {
+      const zeroOnly = { ...validProfile, startTime: 0, endTime: interval,
+        samples, timeDeltas: samples.map(() => 0) };
+      assert.deepEqual(summarizeCpuProfile(zeroOnly), { busyMs: 0, maxDeltaMs: 0 });
+      assert.throws(() => summarizeMeasuredCpuProfile(zeroOnly), /no positive sampled time/);
+    }
+  }
+  for (const interval of [1, 1000, 1_000_000]) {
+    for (const [samples, timeDeltas] of [[[1], [1]], [[2], [1]], [[2, 1, 2], [0, 1, 0]]]) {
+      const positive = { ...validProfile, startTime: 0, endTime: interval, samples, timeDeltas };
+      assert.deepEqual(summarizeMeasuredCpuProfile(positive), summarizeCpuProfile(positive));
+    }
+  }
+  assert.throws(() => summarizeMeasuredCpuProfile({ ...validProfile, timeDeltas: [0, -1, 0] }),
+    /malformed profile/, "structural validation runs before measurement eligibility");
+
   for (const reply of [
     null, [], {}, { id: 0, result: {} }, { id: 1, error: { code: -32000 } },
     { id: 1 }, { id: 1, result: null }, { id: 1, result: [] }, { id: 1, result: "ok" },
@@ -4572,8 +4592,13 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
   const request = source.indexOf('const res = await fetchWithDeadline(base + spec.path, {', start);
   const body = source.indexOf('const buf = await res.arrayBuffer();', request);
   const stop = source.indexOf('const stopResult = requireInspectorResult(await call("Profiler.stop"), "Profiler.stop");', body);
+  const sampled = source.indexOf("const profileSummary = summarizeMeasuredCpuProfile(stopResult.profile);", stop);
+  const quantum = source.indexOf("if (countQuantum && profileSummary.maxDeltaMs > quantumMs)", sampled);
+  const receipt = source.indexOf("cpuMs: profileSummary.busyMs", quantum);
   assert.ok(runStart >= 0 && start > runStart && request > start && body > request && stop > body,
     "the complete measured request body must be enclosed by validated Profiler start/stop");
+  assert.ok(sampled > stop && quantum > sampled && receipt > quantum,
+    "positive sampled-time eligibility precedes quantum and measured CPU publication");
 });
 
 test("MIG-0639: inspector commands are connection-scoped and fail closed on transport faults", async () => {

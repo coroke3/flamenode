@@ -348,7 +348,8 @@ export function requireInspectorResult(reply, method) {
 /**
  * Convert one complete V8 CPUProfile into busy milliseconds and the largest
  * non-idle sample quantum. Validate every node/sample/delta before returning,
- * so malformed or unsampled profiles can never become a numeric zero.
+ * so malformed profiles cannot become a numeric zero. Measurement eligibility
+ * additionally requires positive observed sampled time (see below).
  */
 export function summarizeCpuProfile(profile) {
   const invalid = () => { throw new Error("CPU profiler returned malformed profile"); };
@@ -389,6 +390,19 @@ export function summarizeCpuProfile(profile) {
     }
   }
   return { busyMs, maxDeltaMs };
+}
+
+/** Measurement eligibility, separate from structural profile decoding. */
+export function summarizeMeasuredCpuProfile(profile) {
+  const summary = summarizeCpuProfile(profile);
+  // A nonempty vector with only zero deltas establishes no sampled time,
+  // even when the reported wall interval is positive. Abort the campaign
+  // rather than treating missing evidence as a zero-cost request.
+  // Positive idle-only sampling remains a valid zero-busy observation.
+  if (!profile.timeDeltas.some((deltaUs) => deltaUs > 0)) {
+    throw new Error("CPU profiler returned no positive sampled time");
+  }
+  return summary;
 }
 
 /** Number of rows delivered to application code; NOT Cloudflare D1 billed rows_read. */
@@ -3206,7 +3220,7 @@ async function createWranglerTarget(plan, opts) {
       : requests.accept(res, "measured benchmark request", `b${build}`);
     const buf = await res.arrayBuffer();
     const stopResult = requireInspectorResult(await call("Profiler.stop"), "Profiler.stop");
-    const profileSummary = summarizeCpuProfile(stopResult.profile);
+    const profileSummary = summarizeMeasuredCpuProfile(stopResult.profile);
     // Publish the sampling quantum only after the entire profile has validated.
     if (countQuantum && profileSummary.maxDeltaMs > quantumMs) quantumMs = profileSummary.maxDeltaMs;
     // Receipt retrieval and large raw-value hashing are deliberately AFTER Profiler.stop.
