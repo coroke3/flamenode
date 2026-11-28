@@ -1597,3 +1597,127 @@ test("SEC-798: overlapping waitUntil bookkeeping retains request-local bindings"
   ]);
   assert.deepEqual(violations, []);
 });
+
+// Actual local Workerd request lifetimes + KV, with an injected OpenNext context
+// adapter and a host-controlled service binding. No remote resources or CPU claim.
+test("SEC-798: local Workerd waitUntil retains originating request KV after response", { timeout: 60_000 }, async () => {
+  // Miniflare is pinned by the existing Wrangler dependency in package-lock.json.
+  const { Miniflare } = await import("miniflare");
+  const worker = [
+    'import { AsyncLocalStorage } from "node:async_hooks";',
+    'const active = new AsyncLocalStorage();',
+    'const trace = [], violations = [];',
+    'const Date = { now: () => 60000 };', // deterministic observation window only
+    'function getCloudflareContext() { return { ctx: active.getStore()?.ctx }; }',
+    'function getOperationModeKv() { const state = active.getStore();',
+    '  if (!state) { violations.push("missing binding context"); return undefined; }',
+    '  trace.push([state.id, "binding"]); return state.kv; }',
+    program,
+    'export default { async fetch(request, env, ctx) {',
+    '  const route = new URL(request.url).pathname;',
+    '  if (route === "/receipt") return Response.json({ trace, violations });',
+    '  if (route !== "/A" && route !== "/B") return new Response("unknown", {status: 404});',
+    '  const id = route.slice(1), state = { id };',
+    '  const observe = action => { trace.push([id, action]);',
+    '    if (active.getStore() !== state) violations.push(id + ":" + action); };',
+    '  state.ctx = { waitUntil(lifetime) {',
+    '    if (this !== state.ctx) violations.push(id + ":receiver");',
+    '    ctx.waitUntil(lifetime); observe("registered");',
+    '    lifetime.then(() => observe("settled"), () => observe("rejected"));',
+    '  } };',
+    '  const binding = env.KV;',
+    '  state.kv = {',
+    '    async get(key) { observe("get:" + key); const value = await binding.get(key);',
+    '      if (id === "A" && key === degradedCircuitOpenKey()) {',
+    '        observe("paused"); const gate = await env.GATE.fetch("https://gate.invalid/hold");',
+    '        if (!gate.ok) throw Error("host gate failed"); await gate.text(); observe("resumed");',
+    '      } return value; },',
+    '    async put(key, value, options) { observe("put:" + key + ":" + value);',
+    '      await binding.put(key, value, options); observe("ack:" + key); },',
+    '    async delete(key) { observe("unexpected-delete:" + key); await binding.delete(key); }',
+    '  };',
+    '  return active.run(state, async () => {',
+    '    if (id === "A") { recordDegradedCircuitR2MissBestEffort(); return new Response("scheduled"); }',
+    '    recordDegradedCircuitR2HitBestEffort();',
+    '    return Response.json({ open: await isDegradedD1CircuitOpen() });',
+    '  });',
+    '} };',
+  ].join("\n");
+  let release, entered;
+  const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  let calls = 0;
+  const mf = new Miniflare({
+    modules: true, script: worker,
+    compatibilityDate: "2025-10-01", compatibilityFlags: ["nodejs_compat"],
+    kvNamespaces: ["KV"],
+    serviceBindings: { GATE: async request => {
+      calls++;
+      assert.equal(new URL(request.url).pathname, "/hold");
+      entered();
+      await gate;
+      return new Response("release");
+    } },
+  });
+  const within = async (promise, label, ms = 10_000) => {
+    let timeout;
+    try {
+      return await Promise.race([promise, new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(Error("local Workerd timeout: " + label)), ms);
+      })]);
+    } finally { clearTimeout(timeout); }
+  };
+  const openKey = "public:degraded_circuit:open";
+  const missKey = "public:degraded_circuit:miss:1";
+  const dispatch = async route => {
+    const res = await within(mf.dispatchFetch("http://localhost/" + route), route);
+    assert.equal(res.status, 200, route);
+    return res;
+  };
+  const receipt = async () => (await dispatch("receipt")).json();
+  async function untilSettled(id) {
+    const deadline = Date.now() + 10_000;
+    do {
+      const observed = await receipt();
+      if (observed.trace.some(([who, action]) => who === id && action === "settled")) return observed;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    } while (Date.now() < deadline);
+    assert.fail("registered lifetime did not settle: " + id);
+  }
+  const events = (r, id) => r.trace.filter(([who]) => who === id).map(([, event]) => event);
+  try {
+    const kv = await within(mf.getKVNamespace("KV"), "get local KV");
+    assert.equal(await within(kv.get(openKey), "initial OPEN"), null);
+    assert.equal(await within(kv.get(missKey), "initial counter"), null);
+    // A's response must return before its registered background work finishes.
+    const a = await dispatch("A");
+    assert.equal(await a.text(), "scheduled");
+    await within(started, "A reached service gate");
+    assert.equal(calls, 1);
+    const b = await dispatch("B");
+    assert.deepEqual(await b.json(), { open: false });
+    const pending = await untilSettled("B");
+    assert.deepEqual(events(pending, "A"), ["registered", "binding", "get:" + openKey, "paused"]);
+    const bEvents = events(pending, "B");
+    assert.equal(bEvents[0], "registered");
+    assert.equal(bEvents.filter(x => x === "binding").length, 2);
+    assert.equal(bEvents.filter(x => x === "get:" + openKey).length, 1);
+    assert.equal(bEvents.filter(x => x === "settled").length, 1);
+    assert.ok(bEvents.indexOf("binding") < bEvents.indexOf("get:" + openKey));
+    assert.ok(bEvents.every(x => ["registered", "binding", "get:" + openKey, "settled"].includes(x)));
+    assert.deepEqual(pending.violations, []);
+    assert.equal(await within(kv.get(missKey), "counter before release"), null);
+    release();
+    const done = await untilSettled("A");
+    assert.deepEqual(events(done, "A"), ["registered", "binding", "get:" + openKey,
+      "paused", "resumed", "get:" + missKey, "put:" + missKey + ":1", "ack:" + missKey, "settled"]);
+    assert.deepEqual(events(done, "B"), bEvents);
+    assert.deepEqual(done.violations, []);
+    assert.equal(calls, 1);
+    assert.equal(await within(kv.get(missKey), "acknowledged counter"), "1");
+    assert.equal(await within(kv.get(openKey), "OPEN remains absent"), null);
+  } finally {
+    release();
+    await within(mf.dispose(), "dispose", 15_000);
+  }
+});
