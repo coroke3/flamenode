@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import {
   createStrictD1TraceReplay, createStrictD1TraceRecorder,
   createStrictJobInputRecorder, createStrictJobInputReplay,
+  captureStrictScoreDiagnostic, replayStrictScoreDiagnostic,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample,
 } from "./benchmark-background-cpu.mjs";
@@ -1480,4 +1481,85 @@ test("MIG-0610 T00b2: terminal invocation seal blocks delayed D1 and logical inp
   } });
   assert.throws(() => reentrant.inputs.now(), /invalidated/);
   assert.throws(() => reentrant.assertSealed(), /incomplete or failed/);
+});
+
+test("MIG-0610 T00b2: restricted score diagnostic captures and replays exact result and effects", async () => {
+  const sql = "UPDATE videos SET score = 1 WHERE id IN (SELECT id FROM videos LIMIT ?3)";
+  const nowMs = 1760000000123;
+  const identity = kind => ({ kind, nowMs, expectedSql: sql });
+  const makeDb = count => {
+    const calls = [];
+    const db = {
+      prepare(query) { return { bind(...args) {
+        return { async run() { calls.push([query, ...args]); return { success: true, results: [], meta: { changes: count } }; } };
+      } }; },
+      async batch() { throw Error("unexpected batch"); },
+      async exec() { throw Error("unexpected exec"); },
+    };
+    return { db, calls };
+  };
+  const invoke = async (env, ctx, inputs) => {
+    const changes = (await env.DB.prepare(sql).bind(Math.floor(inputs.now() / 1000), 259200, 150).run()).meta.changes;
+    return { processed: changes, failed: 0, skipped: changes ? 0 : 1, external_api_calls: 0,
+      d1_changes: changes, retry_count: 0, quota_stopped: false, quota_stop_reason: null };
+  };
+  for (const [kind, count] of [["normal", 1], ["limit", 150], ["invalid", 0]]) {
+    const fixture = makeDb(count);
+    const capture = await captureStrictScoreDiagnostic({ ...identity(kind), db: fixture.db, invoke });
+    const args = { ...identity(kind), capture, invoke };
+    assert.deepEqual(fixture.calls, [[sql, 1760000000, 259200, 150]]);
+    assert.equal(capture.trace.length, 1);
+    assert.deepEqual(capture.inputs, [{ kind: "now", value: nowMs }]);
+    assert.deepEqual(await replayStrictScoreDiagnostic(args), capture.result);
+    assert.equal(fixture.calls.length, 1);
+    for (const key of Object.keys(capture.result)) {
+      const malformed = structuredClone(capture);
+      malformed.result[key] = "changed";
+      await assert.rejects(replayStrictScoreDiagnostic({ ...args, capture: malformed }), /output mismatch/);
+      await assert.rejects(replayStrictScoreDiagnostic({ ...args, invoke: async (...ports) => {
+        const result = await invoke(...ports); result[key] = "changed"; return result;
+      } }), /output mismatch/);
+    }
+    for (const [mutate, pattern] of [
+      [r => { r.kind = "unknown"; }, /identity mismatch/],
+      [r => { r.nowMs++; }, /identity mismatch/],
+      [r => { r.trace = []; }, /requires one/],
+      [r => { r.inputs = []; }, /requires one/],
+      [r => { r.inputs[0].value++; }, /logical input mismatch/],
+      [r => { r.trace[0].request.binds[0][1]++; }, /request mismatch/],
+      [r => { r.trace[0].request.sql += " "; }, /request mismatch/],
+      [r => { r.trace[0].result.meta.changes++; }, /change receipt mismatch/],
+      [r => { delete r.trace[0].result.meta; }, /invalid D1 trace data|change receipt/],
+    ]) {
+      const malformed = structuredClone(capture);
+      mutate(malformed);
+      let invoked = false;
+      await assert.rejects(replayStrictScoreDiagnostic({ ...args, capture: malformed, invoke: async () => {
+        invoked = true; return capture.result;
+      } }), pattern);
+      assert.equal(invoked, false);
+    }
+    for (const effect of [
+      (env, ctx) => env.KV, (env, ctx) => env.R2,
+      (env, ctx) => ctx.waitUntil(Promise.resolve()), (env, ctx) => ctx.passThroughOnException(),
+      (env, ctx, inputs) => inputs.random(),
+      (env, ctx, inputs) => inputs.randomUUID(),
+    ]) {
+      const wrapped = async (...ports) => {
+        const result = await invoke(...ports);
+        try { effect(...ports); } catch {}
+        return result;
+      };
+      await assert.rejects(captureStrictScoreDiagnostic({ ...identity(kind), db: makeDb(count).db, invoke: wrapped }),
+        /effect invalidated|incomplete or failed/);
+      await assert.rejects(replayStrictScoreDiagnostic({ ...args, invoke: wrapped }),
+        /effect invalidated|invalidated/);
+    }
+    await assert.rejects(replayStrictScoreDiagnostic({ ...args, invoke: async () => capture.result }), /unconsumed/);
+    await assert.rejects(captureStrictScoreDiagnostic({ ...identity(kind), db: makeDb(count).db,
+      invoke: async () => capture.result }), /requires one/);
+  }
+  await assert.rejects(captureStrictScoreDiagnostic({ ...identity("other"), db: makeDb(1).db, invoke }), /unsupported score/);
+  await assert.rejects(captureStrictScoreDiagnostic({ ...identity("normal"), expectedSql: "SELECT 1", db: makeDb(1).db, invoke }), /identity/);
+  await assert.rejects(captureStrictScoreDiagnostic({ ...identity("normal"), db: makeDb(0).db, invoke }), /output mismatch/);
 });

@@ -1072,6 +1072,120 @@ export function createStrictJobInputReplay(tape) {
   });
 }
 
+// Score-recalc is the deliberately narrow first T00b2 execution pair:
+// one logical clock read, one D1 UPDATE, no other effects. The caller must
+// supply a seeded LOCAL target, the pinned source SQL and an invocation
+// using explicit logical input ports. This diagnostic does not run the
+// profiler, seed/verify persisted state, or establish a native CPU verdict.
+function expectedScoreResult(kind) {
+  if (!["normal", "limit", "invalid"].includes(kind)) throw Error("unsupported score diagnostic kind");
+  const processed = kind === "normal" ? 1 : kind === "limit" ? 150 : 0;
+  return { processed, failed: 0, skipped: processed ? 0 : 1,
+    external_api_calls: 0, d1_changes: processed, retry_count: 0,
+    quota_stopped: false, quota_stop_reason: null };
+}
+function assertScoreResult(kind, result) {
+  const expected = expectedScoreResult(kind);
+  measureD1TracePart(result);
+  if (!result || ![Object.prototype, null].includes(Object.getPrototypeOf(result)) ||
+      Reflect.ownKeys(result).length !== Object.keys(expected).length ||
+      Object.keys(expected).some(key => !Object.is(d1TraceOwnValue(result, key), expected[key])))
+    throw Error("score diagnostic output mismatch");
+}
+function assertScoreFixtureIdentity(kind, nowMs, expectedSql) {
+  expectedScoreResult(kind);
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8640000000000000 ||
+      typeof expectedSql !== "string" || !/^UPDATE videos\s/.test(expectedSql))
+    throw Error("invalid score diagnostic identity");
+  d1TraceTextBytes(expectedSql);
+}
+function assertScoreCapture(capture, kind, nowMs, expectedSql) {
+  assertScoreFixtureIdentity(kind, nowMs, expectedSql);
+  measureD1TracePart(capture, D1_TRACE_TOTAL_BUDGET);
+  if (!capture || ![Object.prototype, null].includes(Object.getPrototypeOf(capture)) ||
+      Reflect.ownKeys(capture).length !== 5 ||
+      d1TraceOwnValue(capture, "kind") !== kind ||
+      d1TraceOwnValue(capture, "nowMs") !== nowMs)
+    throw Error("score diagnostic capture identity mismatch");
+  assertScoreResult(kind, d1TraceOwnValue(capture, "result"));
+  const trace = d1TraceOwnValue(capture, "trace");
+  const inputs = d1TraceOwnValue(capture, "inputs");
+  validateD1TraceInput(trace, D1_TRACE_SETTLEMENT_MODE);
+  if (trace.length !== 1 || !Array.isArray(inputs) || inputs.length !== 1 ||
+      Reflect.ownKeys(inputs).length !== 2)
+    throw Error("score diagnostic requires one D1 run and one time input");
+  const input = d1TraceOwnValue(inputs, "0");
+  if (!input || ![Object.prototype, null].includes(Object.getPrototypeOf(input)) ||
+      Reflect.ownKeys(input).length !== 2 ||
+      d1TraceOwnValue(input, "kind") !== "now" || d1TraceOwnValue(input, "value") !== nowMs)
+    throw Error("score diagnostic logical input mismatch");
+  const entry = trace[0];
+  const request = { op: "run", sql: expectedSql,
+    binds: [["num", Math.floor(nowMs / 1000)], ["num", 259200], ["num", 150]], args: [] };
+  if (JSON.stringify(entry.request) !== JSON.stringify(request))
+    throw Error("score diagnostic D1 request mismatch");
+  validateD1TraceResult(request, entry.result);
+  const meta = d1TraceOwnValue(entry.result, "meta");
+  if (!meta || d1TraceOwnValue(meta, "changes") !== expectedScoreResult(kind).processed)
+    throw Error("score diagnostic D1 change receipt mismatch");
+}
+function strictScoreScope(db) {
+  let invalid = false;
+  const unsupported = () => { invalid = true; throw Error("unsupported score diagnostic effect"); };
+  const guard = target => new Proxy(Object.freeze(target), {
+    get(target, key) { if (!Object.hasOwn(target, key)) return unsupported(); return target[key]; },
+    set: unsupported, defineProperty: unsupported, deleteProperty: unsupported,
+    setPrototypeOf: unsupported,
+  });
+  return {
+    env: guard({ DB: db }),
+    ctx: guard({ waitUntil: unsupported, passThroughOnException: unsupported }),
+    assertClean() { if (invalid) throw Error("score diagnostic effect invalidated"); },
+  };
+}
+/** Unprofiled capture of a single restricted job invocation. */
+export async function captureStrictScoreDiagnostic({ db, kind, nowMs, expectedSql, invoke }) {
+  assertScoreFixtureIdentity(kind, nowMs, expectedSql);
+  if (typeof invoke !== "function") throw Error("missing score diagnostic invocation");
+  const d1 = createStrictD1TraceRecorder(db);
+  const unavailable = () => { throw Error("unsupported score diagnostic input"); };
+  const inputs = createStrictJobInputRecorder({ now: () => nowMs, random: unavailable, randomUUID: unavailable });
+  const scope = strictScoreScope(d1.db);
+  try {
+    const result = await invoke(scope.env, scope.ctx, inputs.inputs);
+    scope.assertClean();
+    assertScoreResult(kind, result);
+    const receipt = { kind, nowMs, result: structuredClone(result), trace: d1.seal(), inputs: inputs.seal() };
+    assertScoreCapture(receipt, kind, nowMs, expectedSql);
+    d1.assertSealed(); inputs.assertSealed(); scope.assertClean();
+    return receipt;
+  } catch (error) {
+    d1.abort(); inputs.abort();
+    throw error;
+  }
+}
+/** Replay the restricted invocation without any real D1 binding. */
+export async function replayStrictScoreDiagnostic({ capture, kind, nowMs, expectedSql, invoke }) {
+  if (typeof invoke !== "function") throw Error("missing score diagnostic invocation");
+  assertScoreCapture(capture, kind, nowMs, expectedSql);
+  const receipt = structuredClone(capture);
+  assertScoreCapture(receipt, kind, nowMs, expectedSql);
+  const d1 = createStrictD1TraceReplay(receipt.trace);
+  const inputs = createStrictJobInputReplay(receipt.inputs);
+  const scope = strictScoreScope(d1.db);
+  try {
+    const result = await invoke(scope.env, scope.ctx, inputs.inputs);
+    scope.assertClean();
+    assertScoreResult(kind, result);
+    d1.seal(); inputs.seal();
+    d1.assertSealed(); inputs.assertSealed(); scope.assertClean();
+    return structuredClone(result);
+  } catch (error) {
+    d1.abort(); inputs.abort();
+    throw error;
+  }
+}
+
 export function parseArgs(args) {
   const opts = { dryRun: false, run: false, samples: MIN_SAMPLES, coldSamples: MIN_SAMPLES,
     warmup: 10, port: 8789, inspectorPort: 9240, out: null, probe: false, only: null };
