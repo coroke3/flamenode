@@ -51,13 +51,19 @@ export type AuditAuditApi = AuditMutations & {
   list: (query: AuditListQuery, signal?: AbortSignal) => Promise<OpsResult<AdminAuditListResponse>>;
   payload: (id: string, field: AuditPayloadField, signal?: AbortSignal) => Promise<OpsResult<string | null>>;
 };
+const PAYLOAD_CHUNK_CHARS = 12_000;
 const MAX_PAYLOAD_CHARS = 1_000_000;
 const MAX_PAYLOAD_CHUNKS = 100;
 
 export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(input, init)): AuditAuditApi {
   return {
-    detail(id,signal) {
-      return getValidated(fetchFn,"/api/admin-read/audit/" + encodeURIComponent(id), AdminAuditDetailResponseSchema, signal);
+    async detail(id,signal) {
+      const result = await getValidated<AdminAuditDetailResponse>(fetchFn,
+        "/api/admin-read/audit/" + encodeURIComponent(id), AdminAuditDetailResponseSchema, signal);
+      if (result.status !== "ok") return result;
+      // The detail query selects a single exact audit ID. Never associate another
+      // row's metadata or restore eligibility with the requested payload.
+      return id && result.data.row.id === id ? result : { status: "unavailable" };
     },
     runs(signal) {
       return getValidated(fetchFn,"/api/admin-read/audit/restore",AdminAuditRestoreResponseSchema,signal);
@@ -97,7 +103,6 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       let offset = 0;
       let total: number | null = null;
       let body = "";
-      let receivedChars = 0; // D1 length/substr counts Unicode code points, not JS UTF-16 units.
       for (let n = 0; n < MAX_PAYLOAD_CHUNKS; n++) {
         if (signal?.aborted) return { status: "unavailable" };
         const result = await getJson<unknown>(fetchFn, path + "?offset=" + offset, signal);
@@ -108,20 +113,23 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
         if (!decoded.success) return { status: "unavailable" };
         const chunk = decoded.data;
         if (chunk.field !== field || chunk.offset !== offset ||
-            chunk.total > MAX_PAYLOAD_CHARS || chunk.total < 0 ||
-            (total !== null && total !== chunk.total) ||
-            Array.from(chunk.chunk).length > 12_000) return { status: "unavailable" };
-        total = chunk.total;
-        body += chunk.chunk;
-        receivedChars += Array.from(chunk.chunk).length;
-        if (receivedChars > total) return { status: "unavailable" };
-        if (chunk.nextOffset === null) {
-          return receivedChars === total ? { status: "ok", data: body } : { status: "unavailable" };
-        }
-        if (chunk.nextOffset <= offset || chunk.nextOffset !== receivedChars || !chunk.chunk.length) {
+            !Number.isSafeInteger(chunk.total) || chunk.total > MAX_PAYLOAD_CHARS ||
+            chunk.total < offset || (total !== null && total !== chunk.total)) {
           return { status: "unavailable" };
         }
-        offset = chunk.nextOffset;
+        // The Hono reader uses a fixed 12,000-code-point SQLite substr window.
+        // Reject short intermediate chunks and contradictory continuation
+        // receipts before scheduling another privileged GET.
+        const size = Math.min(PAYLOAD_CHUNK_CHARS, chunk.total - offset);
+        const end = offset + size;
+        const nextOffset = end < chunk.total ? end : null;
+        if (Array.from(chunk.chunk).length !== size || chunk.nextOffset !== nextOffset) {
+          return { status: "unavailable" };
+        }
+        total = chunk.total;
+        body += chunk.chunk;
+        if (nextOffset === null) return { status: "ok", data: body };
+        offset = nextOffset;
       }
       return { status: "unavailable" };
     },

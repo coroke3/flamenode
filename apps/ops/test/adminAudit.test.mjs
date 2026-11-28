@@ -116,6 +116,47 @@ test("MIG-0733 U01: null, repeated nextOffset and abort fail closed", async()=>{
     .payload("a","before",ac.signal)).status,"unavailable");
 });
 
+test("MIG-0733 U01: require exact bounded payload windows and continuation receipts", async () => {
+  const read = async (receipts, expected, count) => {
+    const offsets = [];
+    const api = createAdminAuditApi(async url => {
+      const offset = Number(new URL(url, "https://test.invalid").searchParams.get("offset"));
+      offsets.push(offset);
+      const receipt = receipts[offsets.length - 1];
+      assert.ok(receipt, "unexpected extra GET");
+      return new Response(JSON.stringify(receipt), { status: 200 });
+    });
+    assert.deepEqual(await api.payload("a", "before"), expected);
+    assert.deepEqual(offsets, count === 1 ? [0] : [0, 12000]);
+  };
+  const receipt = (total, offset, chunk, nextOffset) => ({ field: "before", total, offset, chunk, nextOffset });
+  const unavailable = { status: "unavailable" };
+  const page = "😀".repeat(12000);
+  const ok = data => ({ status: "ok", data });
+  await read([receipt(0, 0, "", null)], ok(""), 1);
+  await read([receipt(1, 0, "😀", null)], ok("😀"), 1);
+  await read([receipt(12000, 0, page, null)], ok(page), 1);
+  await read([receipt(12001, 0, page, 12000), receipt(12001, 12000, "尾", null)], ok(page + "尾"), 2);
+  for (const invalid of [
+    receipt(-1, 0, "", null),
+    receipt(1.5, 0, "a", null),
+    receipt(1000001, 0, page, 12000),
+    receipt(12001, 0, "a", 1),
+    receipt(12001, 0, page, null),
+    receipt(12000, 0, page, 12000),
+    receipt(1, 0, "ab", null),
+    receipt(12001, 0, page + "x", 12001),
+    { ...receipt(1, 0, "a", null), field: "after" },
+    receipt(1, 1, "a", null),
+  ]) await read([invalid], unavailable, 1);
+  for (const invalid of [
+    receipt(12002, 12000, "ab", null),
+    receipt(12001, 12000, "", null),
+    receipt(12001, 12000, "a", 12001),
+    receipt(12001, 0, "a", null),
+  ]) await read([receipt(12001, 0, page, 12000), invalid], unavailable, 2);
+});
+
 test("MIG-0733 U01: all three views retain count, identity and diff affordance; truncated warning",()=>{
   const api={list:async()=>({status:"unavailable"}),payload:async()=>({status:"ok",data:"{}"})};
   for(const view of ["table","timeline","cards"]){
@@ -205,6 +246,19 @@ test("MIG-0733 U02/U03: detail, restore run and audit settings endpoints use val
   const invalid=createAdminAuditApi(async()=>new Response(JSON.stringify({rows:[]}),{status:200}));
   assert.equal((await invalid.detail("a")).status,"unavailable");
   assert.equal((await invalid.settings()).status,"unavailable");
+});
+
+test("MIG-0733 U02: audit detail must match the exact requested ID before payload reads", async () => {
+  const read = (id, body) => createAdminAuditApi(async url => {
+    assert.equal(url, "/api/admin-read/audit/" + encodeURIComponent(id));
+    return new Response(JSON.stringify(body), { status: 200 });
+  }).detail(id);
+  assert.deepEqual(await read("aud-1", detailFixture), { status: "ok", data: detailFixture });
+  assert.deepEqual(await read("another", detailFixture), { status: "unavailable" });
+  assert.deepEqual(await read("aud-1", { ...detailFixture, row: { ...detailFixture.row, id: "" } }),
+    { status: "unavailable" });
+  const encoded = { ...detailFixture, row: { ...detailFixture.row, id: "audit/日本語" } };
+  assert.deepEqual(await read(encoded.row.id, encoded), { status: "ok", data: encoded });
 });
 
 test("MIG-0733 T04: restore confirmation mismatch never sends a request; exact JSON key parity",async()=>{
