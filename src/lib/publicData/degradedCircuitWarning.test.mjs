@@ -1151,4 +1151,42 @@ function registerTests(test, equal, runtime) {
 
 }
 
+
+function registerDeadlineTests(test, equal, runtime) {
+  for (const age of [0, 30000, 89000]) {
+    for (const delta of [-1, 0, 1]) {
+      for (const present of [false, true]) {
+        test("SEC-798: aged OPEN receipt never extends original close deadline/" + age + "/" + delta + "/" + present, async () => {
+          const f = createFixture(runtime);
+          await f.miss(f.now());
+          f.tick(age);
+          await f.hit(); await f.hit();
+          const gate = f.pause("get", f.openKey);
+          const closing = f.hit();
+          await gate.started;
+          f.tick(90000 - age + delta);
+          f.replaceRemoteMarker(present);
+          gate.resume(); await closing;
+          const expired = delta >= 0;
+          equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length, expired ? 0 : 1);
+          equal(f.values.has(f.openKey), expired && present);
+          equal(f.snapshot().closeInFlight,false);
+          equal(f.rateViolations.length,0);
+          if (expired) {
+            equal(await f.isOpen(), present);
+            if (present) {
+              await f.hit(); await f.hit();
+              equal(f.values.has(f.openKey),true);
+              await f.hit();
+              equal(f.values.has(f.openKey),false);
+              equal(f.rateViolations.length,0);
+            }
+          }
+        });
+      }
+    }
+  }
+}
+
 registerTests(test, assert.equal, runtime);
+registerDeadlineTests(test, assert.equal, runtime);

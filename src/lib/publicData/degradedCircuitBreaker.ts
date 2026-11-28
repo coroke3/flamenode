@@ -591,6 +591,7 @@ async function closeCircuitIfReady(
   hitCloseInFlight = true;
   const repairAtStart = openRepair;
   const missRevisionAtStart = recoveryMissRevision;
+  const observedOpenUntil = localCircuitState.open ? localCircuitState.openUntil : null;
   try {
     localCircuitState.lastKvProbeAt = now;
     const revision = circuitRevision;
@@ -609,6 +610,11 @@ async function closeCircuitIfReady(
     }
     const hitStreak = localCircuitState.hitStreak;
     markCircuitOpen(now);
+    // A GET receipt does not renew the already-observed OPEN generation's
+    // deadline. Its marker may expire or be replaced while the read awaits.
+    if (observedOpenUntil !== null) {
+      localCircuitState.openUntil = Math.min(localCircuitState.openUntil, observedOpenUntil);
+    }
     localCircuitState.hitStreak = hitStreak;
 
     const streakKey = degradedCircuitHitStreakKey();
