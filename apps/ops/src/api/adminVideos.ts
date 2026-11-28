@@ -87,8 +87,14 @@ export async function loadAdminVideos(
     value.paging.pageSize === ADMIN_VIDEO_PAGE_SIZE &&
     Number.isSafeInteger(value.paging.total) && value.paging.total >= 0 &&
     value.videos.length <= ADMIN_VIDEO_PAGE_SIZE &&
-    value.videos.length <= value.paging.total &&
-    new Set(value.videos.map(video => video.id)).size === value.videos.length;
+    // COUNT and LIMIT/OFFSET are from the same Hono page statement.
+    // A late or out-of-range page cannot contain more than its remaining rows.
+    value.videos.length <= Math.max(0, value.paging.total -
+      (filters.page - 1) * ADMIN_VIDEO_PAGE_SIZE) &&
+    new Set(value.videos.map(video => video.id)).size === value.videos.length &&
+    value.videos.every(video => video.review === undefined ||
+      (Number.isSafeInteger(video.review.required_unanswered_count) &&
+        video.review.required_unanswered_count >= 0));
   const firstPaging = data.eventOptionsPaging;
   if (!validScope(data) || data.events.length > 100 ||
       new Set(data.events.map(event => event.id)).size !== data.events.length ||
