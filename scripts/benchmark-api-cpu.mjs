@@ -3126,6 +3126,16 @@ export async function runScenario(target, sc, opts, state, samples = [], warmups
         const measuredRecord = recordSample ? await target.record(spec) : null;
         const primed = await target.run(spec, primeRecord);
         if (primed.status !== 200) throw new Error(`RH-013 ${kind} prime returned ${primed.status}`);
+        // A successful HTTP status alone cannot certify that the prime executed
+        // the recorded request. Reject a bad prime before using its body as the
+        // reference, even when this is a discarded warmup. The prime may be a
+        // cache MISS; only the measured request has mode.expectCache.
+        if (primed.replayStatusMismatch !== false || primed.replayRowsMismatch !== false
+          || primed.responseBodyMismatch === true || primed.bodyReuseMismatch === true
+          || !Number.isFinite(primed.cpuMs) || primed.cpuMs < 0
+          || (mode.verifyBodyReuse && !(typeof primed.bodyHash === "string" && /^[a-f0-9]{64}$/.test(primed.bodyHash)))) {
+          throw new Error(`RH-013 ${kind} invalid prime evidence`);
+        }
         if (!recordSample) return;
         // A 1.1s gap guarantees generated_at advances while staying inside the
         // 15s isolate-cache TTL; byte-identical output proves realtime reuse.

@@ -1025,6 +1025,66 @@ test("MIG-0639: generic standard warmup receipts gate measured budget without co
   assert.equal(route.agg.verdict, "STOP_WARMUP");
 });
 
+test("MIG-0639 RH-013: bad prime evidence stops both discarded and measured named warm paths", async () => {
+  const digest = "a".repeat(64);
+  const opts = { warmup: 1, samples: 1 };
+  const run = async (kind, at = -1, fault = {}) => {
+    const events = [], rows = [], warmups = [];
+    let namedCalls = 0;
+    const mode = { path: "/named", expectCache: kind === "scheduled-warm" ? "HIT" : "BYPASS", verifyBodyReuse: true };
+    const sc = { kinds: Object.fromEntries(WARM_KINDS.map(k => [k, () => ({ path: "/standard", expect: [200] })])),
+      warmModes: { [kind]: mode } };
+    const target = {
+      supportsCacheApi: true, exec: async () => {},
+      clearCache: async () => { events.push("clear"); },
+      reload: async () => { events.push("reload"); },
+      record: async spec => { if (spec.path === "/named") events.push("record"); return { path: spec.path }; },
+      run: async (spec, rec) => {
+        assert.equal(rec.path, spec.path);
+        if (spec.path === "/standard") return { status: 200, cpuMs: 1 };
+        const index = namedCalls++;
+        events.push("run");
+        return { status: 200, cpuMs: index < 2 ? 99 : 1, replayStatusMismatch: false, replayRowsMismatch: false,
+          cacheState: index < 2 && kind === "scheduled-warm" ? "MISS" : mode.expectCache, bodyHash: digest,
+          ...(at === index ? fault : {}) };
+      },
+    };
+    let error = null;
+    try { await runScenario(target, sc, opts, { tagSeq: 0 }, rows, warmups); }
+    catch (e) { error = e; }
+    return { events, rows, warmups, namedCalls, error };
+  };
+  for (const kind of ["scheduled-warm", "realtime-warm"]) {
+    const reset = kind === "scheduled-warm" ? "clear" : "reload";
+    for (const at of [0, 1]) {
+      for (const fault of [{ status: 503 }, { replayStatusMismatch: true }, { replayRowsMismatch: true },
+        { replayStatusMismatch: undefined }, { replayRowsMismatch: undefined },
+        { responseBodyMismatch: true }, { bodyReuseMismatch: true }, { cpuMs: NaN }, { cpuMs: -1 },
+        { cpuMs: Infinity }, { bodyHash: undefined }, { bodyHash: "not-a-hash" }]) {
+        const r = await run(kind, at, fault);
+        assert.match(r.error?.message ?? "", /RH-013 .* (prime returned 503|invalid prime evidence)/);
+        assert.equal(r.namedCalls, at + 1, "never issue another request after the bad prime");
+        assert.equal(r.rows.length, 3, "only standard measured rows exist");
+        assert.equal(r.warmups.length, 3, "standard warmup destination unchanged");
+        assert.deepEqual(r.events, at === 0 ? [reset, "record", "run"] :
+          [reset, "record", "run", reset, "record", "record", "run"]);
+      }
+    }
+    const healthy = await run(kind);
+    assert.equal(healthy.error, null);
+    assert.equal(healthy.namedCalls, 3);
+    assert.deepEqual(healthy.events, [reset, "record", "run", reset, "record", "record", "run", "run"]);
+    assert.equal(healthy.rows.length, 4);
+    assert.equal(healthy.rows[3].kind, kind);
+    assert.equal(healthy.rows[3].cpuMs, 1, "discarded prime CPU never becomes measured CPU");
+    assert.equal(healthy.rows[3].unexpected, false);
+    assert.ok([...healthy.rows, ...healthy.warmups].every(row => !Object.hasOwn(row, "bodyHash")), "generic named path does not retain response digests");
+    const changedBody = await run(kind, 2, { bodyHash: "b".repeat(64) });
+    assert.equal(changedBody.error, null);
+    assert.equal(changedBody.rows[3].unexpected, true, "measured body reuse mismatch still rejected");
+  }
+});
+
 test("MIG-0639 RH-013: scheduled/realtime warm maximum is budgeted and both modes are required", () => {
   const rows = (ms, kind) => Array.from({ length: MIN_SAMPLES },
     () => ({ kind, cpuMs: ms, status: 200 }));
