@@ -9,6 +9,7 @@ import { drizzle } from "drizzle-orm/d1";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import * as schema from "@flamenode/db/schema";
 import {
+  assertActorMayAssignOwner,
   deleteEventStaffWithProtection,
   transferEventOwnership,
   LAST_OWNER_ERROR,
@@ -179,19 +180,21 @@ function staffWorld({ owners, beforeBatch }) {
       VALUES (?, 'evt-1', ?, ?, 'owner', 0, ?, ?)
     `).run(`staff-${index + 1}`, xUserId, xUserId, NOW, NOW);
   }
-  const stats = { batches: 0, batchFailureIndex: null };
+  const stats = { batches: 0, batchFailureIndex: null, reads: 0 };
   const run = (text, params) => sqlite.prepare(text).all(...params).map((row) => ({ ...row }));
   const statement = (text, params) => ({
     __sql: text,
     __params: params,
     bind: (...values) => statement(text, values),
     async all() {
+      stats.reads += 1;
       return { results: run(text, params) };
     },
     async run() {
       return { results: run(text, params), success: true, meta: { changes: 0 } };
     },
     async raw() {
+      stats.reads += 1;
       const prepared = sqlite.prepare(text);
       prepared.setReturnArrays(true);
       try {
@@ -288,7 +291,62 @@ function transferWorld(beforeBatch) {
 
 const transferArgs = (db) => ({
   db, eventId: "evt-1", fromStaffId: "staff-1", toStaffId: "staff-2",
-  actorUserId: "admin-1", reason: "SEC-933 regression", confirmText: "TRANSFER evt-1", now: NOW,
+  actorUserId: "admin-1", isSiteAdmin: true,
+  reason: "SEC-933 regression", confirmText: "TRANSFER evt-1", now: NOW,
+});
+
+test("SEC-933: actor admission is one coherent read and preserves manager-link semantics", async () => {
+  const { sqlite, db, stats } = transferWorld();
+  try {
+    // CURRENT permits an actor's approved manager link to an operable event
+    // owner; the owner-role anchor belongs to the X identity, not the actor.
+    sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_alice', 'admin-1', 'manager', ?, ?)").run(NOW, NOW);
+    let before = stats.reads;
+    await assertActorMayAssignOwner({ db, eventId: "evt-1", actorUserId: "admin-1", isSiteAdmin: false });
+    assert.equal(stats.reads - before, 1, "one coherent SQL statement replaces the split owner/link reads");
+
+    // A manager actor-link alone is insufficient when the X identity loses
+    // its separate operable owner-role anchor.
+    sqlite.prepare("DELETE FROM x_user_account_links WHERE x_user_id='x_alice' AND auth_user_id='u_x_alice' AND link_role='owner'").run();
+    before = stats.reads;
+    await assert.rejects(
+      assertActorMayAssignOwner({ db, eventId: "evt-1", actorUserId: "admin-1", isSiteAdmin: false }),
+      error => error.message === "代表権限を付与できるのはイベント代表者または管理者だけです。",
+    );
+    assert.equal(stats.reads - before, 1);
+
+    before = stats.reads;
+    await assertActorMayAssignOwner({ db, eventId: "evt-1", actorUserId: "admin-1", isSiteAdmin: true });
+    assert.equal(stats.reads - before, 0, "site-admin bypass remains query-free");
+  } finally { sqlite.close(); }
+});
+
+test("SEC-933: transfer final batch fences revocation of the actor's third-owner link", async () => {
+  let competingLinks;
+  const { sqlite, db, stats } = transferWorld(s => {
+    s.exec("DELETE FROM x_user_account_links WHERE x_user_id='x_charlie' AND auth_user_id='admin-1'");
+    competingLinks = s.prepare("SELECT * FROM x_user_account_links ORDER BY x_user_id, auth_user_id").all();
+  });
+  try {
+    sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status) VALUES ('x_charlie', 'Charlie', 'approved')").run();
+    sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_charlie', 'u_x_charlie', 'owner', ?, ?)").run(NOW, NOW);
+    sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_charlie', 'admin-1', 'manager', ?, ?)").run(NOW, NOW);
+    sqlite.prepare("INSERT INTO event_staff (id, event_id, x_user_id, display_name, permission_preset, is_public, created_at, updated_at) VALUES ('staff-3', 'evt-1', 'x_charlie', 'Charlie', 'owner', 0, ?, ?)").run(NOW, NOW);
+
+    // The coherent pre-admission succeeds. The synthetic competing revoke is
+    // committed immediately before the D1 batch, so only the final-batch
+    // actor predicate can prevent an unauthorized transfer.
+    await assertActorMayAssignOwner({ db, eventId: "evt-1", actorUserId: "admin-1", isSiteAdmin: false });
+    const before = transferRawSnapshot(sqlite);
+    await assert.rejects(
+      transferEventOwnership({ ...transferArgs(db), isSiteAdmin: false }),
+      error => error.message === "event ownership transfer mutation failed" && Boolean(error.cause),
+    );
+    assert.equal(stats.batches, 1);
+    assert.deepEqual(transferRawSnapshot(sqlite), before);
+    assert.deepEqual(sqlite.prepare("SELECT * FROM x_user_account_links ORDER BY x_user_id, auth_user_id").all(), competingLinks);
+    assert.equal(auditCount(sqlite), 0);
+  } finally { sqlite.close(); }
 });
 
 test("SEC-933: unchanged same-second transfer commits both rows and two audit records", async () => {

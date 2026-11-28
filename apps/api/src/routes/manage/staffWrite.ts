@@ -346,14 +346,11 @@ export function registerStaffWriteRoutes(app: Hono<AppEnv>): void {
     const access = await permitted(c);
     if (access instanceof Response) return access;
     try {
-      await assertActorMayAssignOwner({
-        db: c.get("db"), eventId: access.eventId,
-        actorUserId: access.user.id, isSiteAdmin: access.user.role === "admin",
-      });
       await transferEventOwnership({
         db: c.get("db"), eventId: access.eventId,
         fromStaffId: parsed.data.from_staff_id, toStaffId: parsed.data.to_staff_id,
-        actorUserId: access.user.id, reason: parsed.data.reason,
+        actorUserId: access.user.id, isSiteAdmin: access.user.role === "admin",
+        reason: parsed.data.reason,
         confirmText: parsed.data.confirm_text,
         selfConfirmText: parsed.data.self_confirm_text,
       });

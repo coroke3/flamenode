@@ -243,6 +243,47 @@ export async function validateEventStaffUniqueness(args: {
   });
 }
 
+/**
+ * One-statement coherent actor admission. Actor link_role is intentionally
+ * unrestricted (CURRENT semantics); operability separately requires an
+ * approved X identity and an owner-role anchor. Compare exact TEXT bytes:
+ * malformed/BLOB/NUL identities must not alias through JS replacement decode.
+ */
+function actorMayAssignOwnerSql(args: {
+  eventId: string;
+  actorUserId: string;
+}): SQL {
+  return sql`EXISTS (
+    SELECT 1
+    FROM event_staff AS actor_owner
+    INNER JOIN x_users AS actor_xu
+      ON actor_xu.id COLLATE BINARY = actor_owner.x_user_id COLLATE BINARY
+    INNER JOIN x_user_account_links AS actor_link
+      ON actor_link.x_user_id COLLATE BINARY = actor_xu.id COLLATE BINARY
+    WHERE actor_owner.event_id = ${args.eventId}
+      AND actor_owner.permission_preset = 'owner'
+      AND typeof(actor_owner.x_user_id) = 'text'
+      AND instr(actor_owner.x_user_id, char(0)) = 0
+      AND typeof(actor_xu.id) = 'text'
+      AND instr(actor_xu.id, char(0)) = 0
+      AND actor_xu.approval_status = 'approved'
+      AND typeof(actor_link.x_user_id) = 'text'
+      AND instr(actor_link.x_user_id, char(0)) = 0
+      AND typeof(actor_link.auth_user_id) = 'text'
+      AND instr(actor_link.auth_user_id, char(0)) = 0
+      AND actor_link.auth_user_id COLLATE BINARY = ${args.actorUserId} COLLATE BINARY
+      AND EXISTS (
+        SELECT 1
+        FROM x_user_account_links AS operable_owner_link
+        WHERE operable_owner_link.x_user_id COLLATE BINARY = actor_xu.id COLLATE BINARY
+          AND typeof(operable_owner_link.x_user_id) = 'text'
+          AND instr(operable_owner_link.x_user_id, char(0)) = 0
+          AND typeof(operable_owner_link.link_role) = 'text'
+          AND operable_owner_link.link_role = 'owner'
+      )
+  )`;
+}
+
 export async function assertActorMayAssignOwner(args: {
   db: ServerCoreDb;
   eventId: string;
@@ -250,17 +291,14 @@ export async function assertActorMayAssignOwner(args: {
   isSiteAdmin: boolean;
 }): Promise<void> {
   if (args.isSiteAdmin) return;
-  const [owners, linkedXIds] = await Promise.all([
-    getEventOwners(args.db, args.eventId),
-    getApprovedXIdsForUser(args.db, args.actorUserId),
-  ]);
-  const isOwner = owners.some((owner) =>
-    isActorTargetingSelf({
-      target: asOwnershipRow(owner),
-      linkedXIds,
-    }),
-  );
-  if (!isOwner) {
+  const rows = await ownershipPreparationRead(() => args.db
+    .select({
+      eligible: sql<number>`CASE WHEN ${actorMayAssignOwnerSql(args)} THEN 1 ELSE 0 END`,
+    })
+    .from(eventStaff)
+    .where(eq(eventStaff.event_id, args.eventId))
+    .limit(1));
+  if (rows[0]?.eligible !== 1) {
     throw new Error("代表権限を付与できるのはイベント代表者または管理者だけです。");
   }
 }
@@ -831,12 +869,19 @@ export async function transferEventOwnership(args: {
   fromStaffId: string;
   toStaffId: string;
   actorUserId: string;
+  isSiteAdmin: boolean;
   reason: string;
   confirmText: string;
   selfConfirmText?: string | null;
   context?: string | null;
   now?: number;
 }): Promise<{ transferRunId: string }> {
+  // Own the coherent pre-admission check here so both Hono and Next adapters
+  // use exactly one statement and cannot accidentally omit it.
+  await assertActorMayAssignOwner({
+    db: args.db, eventId: args.eventId, actorUserId: args.actorUserId,
+    isSiteAdmin: args.isSiteAdmin,
+  });
   const rows = await ownershipPreparationRead(() => args.db
     .select()
     .from(eventStaff)
@@ -885,6 +930,9 @@ export async function transferEventOwnership(args: {
     updated_at: now,
   };
   const context = args.context ?? `ownership-transfer:${transferRunId}`;
+  const actorEligibility = args.isSiteAdmin
+    ? sql`1 = 1`
+    : actorMayAssignOwnerSql(args);
 
   await assertOperableOwnerX(args.db, afterTo.x_user_id);
 
@@ -904,6 +952,8 @@ export async function transferEventOwnership(args: {
             AND self_link.x_user_id = ${from!.x_user_id}
             AND self_xu.approval_status = 'approved'
         ) = ${actorIsFrom ? 1 : 0}
+        -- Recheck current actor eligibility in the same atomic batch.
+        AND ${actorEligibility}
       `))],
       mutationStatements: [args.db.run(sql`
         UPDATE event_staff
