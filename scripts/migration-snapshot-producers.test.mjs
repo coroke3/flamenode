@@ -885,7 +885,9 @@ test("MIG-0509 regression: all migrated mirror tables admit the exact signed-row
     const shapes = new Map();
     const expected = new Map();
     let totalRows = 0, totalPages = 0;
-    const pageSize = 300;
+    // Force real continuation pages on the populated migrated fixture. Default-size
+    // behavior remains covered by the preceding page-size and REST CLI regressions.
+    const pageSize = 5;
     for (const table of MIRRORED_TABLES) {
       const meta = tables.find(row => row.schema === "main" && row.name === table);
       assert.ok(meta, table);
@@ -894,7 +896,10 @@ test("MIG-0509 regression: all migrated mirror tables admit the exact signed-row
       const columns = source.prepare('PRAGMA table_info("' + table + '")').all();
       assert.deepEqual(scratch.prepare('PRAGMA table_info("' + table + '")').all(), columns);
       assert.ok(columns.length > 0, table);
-      assert.ok(columns.every(col => !/^(rowid|_rowid_|oid|__rid)$/i.test(col.name)), table + ": shadowed cursor");
+      // table_info omits generated/hidden columns, including a possible rowid alias.
+      const allColumns = source.prepare('PRAGMA table_xinfo("' + table + '")').all();
+      assert.deepEqual(scratch.prepare('PRAGMA table_xinfo("' + table + '")').all(), allColumns);
+      assert.ok(allColumns.every(col => !/^(rowid|_rowid_|oid|__rid)$/i.test(col.name)), table + ": shadowed cursor");
       const quoted = columns.map(col => '"' + col.name + '"').join(", ");
       const prefix = "SELECT CAST(rowid AS TEXT) AS __rid, " + quoted + ' FROM "' + table + '" WHERE rowid ';
       const start = prefix + ">= CAST(? AS INTEGER) ORDER BY rowid ASC LIMIT ?";
@@ -938,6 +943,10 @@ test("MIG-0509 regression: all migrated mirror tables admit the exact signed-row
     assert.equal(counter.n, totalPages);
     assert.equal(log.length, totalPages);
     assert.deepEqual(log.filter(q => q.initial).map(q => q.table), [...MIRRORED_TABLES]);
+    assert.ok(log.some(q => !q.initial && q.table === "videos"), "seeded videos must exercise actual REST continuation");
+    for (const [table, rows] of expected) {
+      assert.equal(log.filter(q => q.table === table && !q.initial).length, Math.floor(rows.length / pageSize), table + ": continuation receipts");
+    }
     for (const [table, quoted] of schemas) {
       const sql = "SELECT " + quoted + ' FROM "' + table + '"';
       const rowBytes = db => db.prepare(sql).all().map(row => JSON.stringify(row)).sort();
