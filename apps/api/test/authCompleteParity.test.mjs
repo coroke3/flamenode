@@ -52,7 +52,7 @@ if (runTestWithTsx(import.meta.url)) {
   });
 
   const failureSentinel = "PRIVATE_AUTH_COMPLETE_D1_FAILURE";
-  function sessionFailure(d1, mode, afterCommit = false) {
+  function sessionFailure(d1, mode, afterCommit = false, scope) {
     const fault = { enabled: true, count: 0, commits: 0 };
     const reject = () => {
       fault.count++;
@@ -76,14 +76,14 @@ if (runTestWithTsx(import.meta.url)) {
               return Object.fromEntries([
                 ...Object.entries(bound),
                 ...["first", "all", "raw", "run"].map((method) => [method, async (...args) => {
-                  if (fault.enabled && blocked) {
-                    if (!afterCommit) reject();
-                    // Distinct from a pre-execution fault: the native adapter
-                    // completes the write before its acknowledgement is lost.
-                    const result = await bound[method](...args);
-                    fault.commits++;
+                  if (fault.enabled && blocked && (!scope || params.includes(scope.token))) {
+                    if (afterCommit) {
+                      // The native adapter completes the write before its acknowledgement is lost.
+                      await bound[method](...args);
+                      fault.commits++;
+                    }
+                    if (scope?.beforeReject) await scope.beforeReject();
                     reject();
-                    return result;
                   }
                   return bound[method](...args);
                 }]),
@@ -308,6 +308,102 @@ if (runTestWithTsx(import.meta.url)) {
       if (mode === "update") assert.equal(setCookies(recovered)[BASELINE_COOKIES.sessionToken.name]?.value, token);
       assert.doesNotMatch(await response.text(), /PRIVATE_AUTH_COMPLETE|AdapterError|SessionTokenError/);
     });
+  }
+
+  for (const [mode, afterCommit] of [["read", false], ["update", false], ["update", true], ["delete", true]]) {
+    for (const peer of ["noX", "banned"]) {
+      for (const pauseAt of ["provider", "retry-wait"]) {
+        test(`U02: overlapping auth completion ${mode}/${afterCommit ? "lost ACK" : "outage"} with ${peer} at ${pauseAt}`, { timeout: 15000 }, async (t) => {
+          const { d1, sqlite } = createHarness(t);
+          const token = SESSIONS.valid.sessionToken;
+          const peerToken = SESSIONS[peer].sessionToken;
+          const expiry = Date.now() + (mode === "delete" ? -1 : 2) * 86_400_000;
+          sqlite.prepare('UPDATE "session" SET expires = ? WHERE "sessionToken" = ?').run(expiry, token);
+          sqlite.prepare('UPDATE "session" SET expires = ? WHERE "sessionToken" = ?').run(Date.now() + 30 * 86_400_000, peerToken);
+          const snapshot = () => sqlite.prepare('SELECT * FROM "session" WHERE "sessionToken" = ?').get(token);
+          const peerRows = () => sqlite.prepare('SELECT * FROM "session" WHERE "sessionToken" <> ? ORDER BY "sessionToken"').all(token);
+          const before = snapshot();
+          const beforePeers = peerRows();
+          const entered = Promise.withResolvers();
+          const release = Promise.withResolvers();
+          let paused = false;
+          const pause = async () => {
+            if (paused) return;
+            paused = true;
+            entered.resolve();
+            await release.promise;
+          };
+          const injected = sessionFailure(d1, mode, afterCommit, {
+            token,
+            beforeReject: pauseAt === "provider" ? pause : undefined,
+          });
+          const waits = [];
+          const app = createUnmountedAuthCompleteRoutes(input(injected.d1), async (ms) => {
+            waits.push(ms);
+            if (pauseAt === "retry-wait") await pause();
+          });
+          const request = (sessionToken, next) => app.request(origin + "/auth/complete?next=" + encodeURIComponent(next), {
+            headers: { cookie: BASELINE_COOKIES.sessionToken.name + "=" + sessionToken },
+          });
+          const assertOwnCookie = (response, ownToken, otherToken) => {
+            const family = response.headers.getSetCookie().filter(line => line.split("=")[0].startsWith(BASELINE_COOKIES.sessionToken.name));
+            assert.equal(family.length, 1);
+            assert.equal(setCookies(response)[BASELINE_COOKIES.sessionToken.name]?.value, ownToken);
+            assert.ok(!response.headers.getSetCookie().some(line => line.includes(otherToken)));
+          };
+          const assertPeer = (response) => {
+            assert.equal(response.status, 303);
+            assertUncachedAuthRedirect(response);
+            assert.equal(locationPath(response), peer === "banned" ? "/entry?error=AccessDenied" : "/dashboard");
+            assertOwnCookie(response, peerToken, token);
+            assert.deepEqual(peerRows(), beforePeers);
+          };
+          const pending = request(token, "/manage");
+          let response;
+          try {
+            await Promise.race([entered.promise, pending.then(() => {
+              throw new Error("auth completion settled before the selected interleaving point");
+            })]);
+            if (afterCommit) {
+              assert.equal(injected.fault.commits, 1);
+              if (mode === "delete") assert.equal(snapshot(), undefined);
+              else assert.ok(snapshot().expires > expiry);
+            } else {
+              assert.deepEqual(snapshot(), before);
+            }
+            // The same Hono router and D1 binding serve B while A is parked.
+            // B must complete before A is released, not inherit A's error or cookies.
+            assertPeer(await request(peerToken, "/dashboard"));
+            assert.deepEqual(peerRows(), beforePeers);
+          } finally {
+            release.resolve();
+            response = await pending;
+          }
+          assert.equal(response.status, 303);
+          assertUncachedAuthRedirect(response);
+          assert.equal(injected.fault.commits, afterCommit ? 1 : 0);
+          assert.equal(injected.fault.count, afterCommit ? 1 : 4);
+          if (mode === "update" && afterCommit) {
+            assert.equal(locationPath(response), "/manage");
+            assertOwnCookie(response, token, peerToken);
+            assert.deepEqual(waits, [80]);
+            assert.ok(snapshot().expires > expiry);
+          } else {
+            assert.equal(locationPath(response), "/entry?error=auth_temporarily_unavailable");
+            assert.deepEqual(response.headers.getSetCookie(), []);
+            assert.deepEqual(waits, [80, 160, 320]);
+            if (mode === "delete") assert.equal(snapshot(), undefined);
+            else assert.deepEqual(snapshot(), before);
+          }
+          assert.doesNotMatch(await response.text(), /PRIVATE_AUTH_COMPLETE|AdapterError|SessionTokenError/);
+          const after = snapshot();
+          assertPeer(await request(peerToken, "/dashboard"));
+          assert.deepEqual(snapshot(), after);
+          assert.deepEqual(peerRows(), beforePeers);
+          assert.equal(injected.fault.count, afterCommit ? 1 : 4);
+        });
+      }
+    }
   }
 
   test("U02: auth completion recovers within the same retry sequence and forwards only healthy cookies", async (t) => {
