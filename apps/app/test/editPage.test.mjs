@@ -132,7 +132,7 @@ test("options aggregate cursors 0, 1 and 101 in order, including an empty page a
     })],
     [1, options({
       truncated: true, nextOffset: 101, customAnswers: { "z:text": "same", toString: ["own answer"] },
-      stagePermissionAnswers: "later stage value", softwareSuggestions: ["later software"],
+      stagePermissionAnswers: null, softwareSuggestions: ["later software"],
       iconCandidates: ["later icon"], channelCandidates: ["later channel"],
     })],
     [101, options({
@@ -220,6 +220,39 @@ test("duplicate event IDs and conflicting answer values fail closed on any page"
     });
     assert.deepEqual(await api.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal), { status: "unavailable" });
     assert.deepEqual(offsets, second ? [0, 1] : [0]);
+  }
+});
+
+test("options reject observed stage-answer drift on any continuation before publishing", async () => {
+  const stage = (value, label = "Stage") => JSON.stringify({ version: 1, answers: [{ id: "stage_permission", label, value }] });
+  const values = [null, stage("yes"), stage("no"), stage("yes", "変更")];
+  for (const first of values) {
+    for (const middle of values) {
+      for (const last of values) {
+        const pages = [
+          options({ eventOptions: [eventOption("first")], stagePermissionAnswers: first, truncated: true, nextOffset: 1 }),
+          options({ stagePermissionAnswers: middle, truncated: true, nextOffset: 2, softwareSuggestions: ["later"] }),
+          options({ eventOptions: [eventOption("last")], stagePermissionAnswers: last }),
+        ];
+        const offsets = [];
+        const api = createVideoEditApi(async (path) => {
+          const offset = offsetOf(path);
+          offsets.push(offset);
+          return json(pages[offset]);
+        });
+        const result = await api.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal);
+        if (first !== middle || first !== last) {
+          assert.deepEqual(result, { status: "unavailable" });
+          assert.deepEqual(offsets, first !== middle ? [0, 1] : [0, 1, 2]);
+        } else {
+          assert.equal(result.status, "ok");
+          assert.equal(result.data.stagePermissionAnswers, first);
+          assert.deepEqual(result.data.eventOptions.map(event => event.id), ["first", "last"]);
+          assert.deepEqual(result.data.softwareSuggestions, []);
+          assert.deepEqual(offsets, [0, 1, 2]);
+        }
+      }
+    }
   }
 });
 
@@ -366,6 +399,7 @@ test("a failing options continuation suppresses private data and preserves disti
     [() => json({ kind: "no_access" }), /画面の表示中に問題が発生しました/],
     [() => json({ error: "unavailable" }, 503), /画面の表示中に問題が発生しました/],
     [() => json(options({ customAnswersTruncated: true, truncated: true, nextOffset: 2 })), /画面の表示中に問題が発生しました/],
+    [() => json(options({ stagePermissionAnswers: '{"version":1,"answers":[{"id":"stage_permission","label":"Stage","value":"yes"}]}', truncated: true, nextOffset: 2 })), /画面の表示中に問題が発生しました/],
   ];
   const calls = [];
   const make = (reply) => createVideoEditApi(async (path) => {

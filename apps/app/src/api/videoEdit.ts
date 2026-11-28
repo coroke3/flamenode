@@ -99,8 +99,11 @@ async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { read
     const page = result.data;
     if (page.kind !== "ready" || page.customAnswersTruncated || page.attachedOptionsTruncated ||
         page.readScope !== scope.readScope ||
-        (firstPage !== undefined && page.optionsSnapshotAt !== firstPage.optionsSnapshotAt)) return UNAVAILABLE;
+        (firstPage !== undefined && (page.optionsSnapshotAt !== firstPage.optionsSnapshotAt ||
+          page.stagePermissionAnswers !== firstPage.stagePermissionAnswers))) return UNAVAILABLE;
 
+    // The stage answers are a repeated edit snapshot, not optional suggestions. Reject observed
+    // drift before accumulating; this is not a writer-complete generation or atomic snapshot.
     firstPage ??= page;
     optionsSnapshotAt ??= page.optionsSnapshotAt;
     for (const event of page.eventOptions) {
