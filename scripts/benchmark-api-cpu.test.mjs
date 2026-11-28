@@ -952,6 +952,79 @@ test("MIG-0639: Node proxy, non-Linux, sim, partial and cold-skip never report f
   assert.equal(baselineFail[0].agg.verdict,"STOP_BASELINE","preserve stricter baseline STOP");
 });
 
+test("MIG-0639: generic standard warmup receipts gate measured budget without contributing CPU", async () => {
+  const opts = { samples: MIN_SAMPLES, warmup: 10, coldSamples: MIN_SAMPLES };
+  const env = { ...opts, mode: "wrangler", d1: "replay", platform: "linux" };
+  const scenario = { kinds: Object.fromEntries(WARM_KINDS.map(kind => [kind, () => ({
+    kind, expect: [kind === "invalid" ? 400 : 200], expectCache: "HIT", expectPlaylist: {},
+  })])) };
+  async function measure(id, faultAt = -1, fault = {}) {
+    let calls = 0;
+    const target = {
+      record: async () => null,
+      run: async spec => ({
+        status: spec.expect[0], cpuMs: 1, bytes: 1, cacheState: "HIT", responseBodyMismatch: false,
+        ...(calls++ === faultAt ? fault : {}),
+      }),
+    };
+    const standardWarmupReceipts = [];
+    const samples = await runScenario(target, scenario, opts, { tagSeq: 0 }, [], standardWarmupReceipts);
+    assert.equal(calls, 3 * (opts.warmup + opts.samples));
+    assert.equal(samples.length, 3 * opts.samples);
+    assert.equal(standardWarmupReceipts.length, 3 * opts.warmup);
+    assert.ok([...samples, ...standardWarmupReceipts].every(row => !Object.hasOwn(row, "bodyHash")));
+    samples.push(...Array.from({ length: opts.coldSamples }, () => ({
+      kind: "cold", cpuMs: 100, status: 200, unexpected: false, isFirstIsolateRequest: true,
+    })));
+    return { id, runtimeClass: "S2", samples, standardWarmupReceipts };
+  }
+  const apply = (base, route) => {
+    const rows = [base, route];
+    const baseline = applyBudgetVerdicts(rows, { resolutionMs: .1, standardWarmupCount: opts.warmup });
+    assert.equal(enforceCpuMeasurementEnvironment(rows, env).eligible, true);
+    assert.equal(baseline.noiseFloorMs, 1);
+    assert.equal(route.agg.overallMax, 1);
+    return baseline;
+  };
+  for (const fault of [{ status: 503 }, { replayStatusMismatch: true },
+    { replayRowsMismatch: true }, { bodyReuseMismatch: true }, { responseBodyMismatch: true },
+    { responseBodyMismatch: undefined }, { cacheState: "MISS" }, { cpuMs: NaN },
+    { cpuMs: -1 }, { cpuMs: Infinity }]) {
+    for (let kind = 0; kind < 3; kind++) for (const id of ["BASELINE", "RH-020"]) {
+      const at = kind * (opts.warmup + opts.samples);
+      const base = await measure("BASELINE", id === "BASELINE" ? at : -1, fault);
+      const route = await measure("RH-020", id === "RH-020" ? at : -1, fault);
+      const baseline = apply(base, route);
+      assert.equal(base.agg.standardWarmupEvidence.valid, id !== "BASELINE");
+      assert.equal(route.agg.standardWarmupEvidence.valid, id !== "RH-020");
+      assert.equal(baseline.quietBaseline, id !== "BASELINE");
+      assert.equal(route.agg.verdict, id === "BASELINE" ? "STOP_BASELINE" : "STOP_SAMPLES");
+    }
+  }
+  const base = await measure("BASELINE", 0, { cpuMs: 99 });
+  const route = await measure("RH-020", 0, { cpuMs: 99 });
+  assert.equal(apply(base, route).quietBaseline, true);
+  assert.equal(route.agg.verdict, "PASS");
+  assert.equal(base.agg.standardWarmupEvidence.receipts[0].cpuMs, 99);
+  assert.equal(route.agg.standardWarmupEvidence.receipts[20].status, 400);
+  const good = route.standardWarmupReceipts;
+  for (const receipts of [undefined, [], good.slice(1), [...good, good[0]],
+    Array(good.length), [good[10], ...good.slice(1)], [{ ...good[0], unexpected: undefined }, ...good.slice(1)]]) {
+    route.standardWarmupReceipts = receipts;
+    assert.equal(apply(base, route).quietBaseline, true);
+    assert.equal(route.agg.standardWarmupEvidence.valid, false);
+    assert.equal(route.agg.verdict, "STOP_SAMPLES");
+  }
+  // With no requested warmups an empty receipt is valid, but the existing
+  // environment gate still refuses a formal run below ten warmups.
+  base.standardWarmupReceipts = [];
+  route.standardWarmupReceipts = [];
+  applyBudgetVerdicts([base, route], { resolutionMs: .1, standardWarmupCount: 0 });
+  assert.equal(base.agg.standardWarmupEvidence.valid, true);
+  assert.equal(enforceCpuMeasurementEnvironment([base, route], { ...env, warmup: 0 }).stopReason, "STOP_WARMUP");
+  assert.equal(route.agg.verdict, "STOP_WARMUP");
+});
+
 test("MIG-0639 RH-013: scheduled/realtime warm maximum is budgeted and both modes are required", () => {
   const rows = (ms, kind) => Array.from({ length: MIN_SAMPLES },
     () => ({ kind, cpuMs: ms, status: 200 }));
