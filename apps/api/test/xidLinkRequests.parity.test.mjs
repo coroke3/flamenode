@@ -628,7 +628,7 @@ test("SA-091 candidate execution replans once and reconciles ambiguous commits w
         },
       });
       const labels = [];
-      let wakeLoads = 0;
+      const wakeReceipts = [];
       const outbox = (route, recipientUserId, type, dedupeKey, payload) => ({
         statement: db.insert(notificationOutbox).values({
           id: "retry-" + route, recipient_user_id: recipientUserId, type,
@@ -660,9 +660,10 @@ test("SA-091 candidate execution replans once and reconciles ambiguous commits w
             outbox("channel", actorUserId, "discord_webhook", dedupeKey, template),
         }),
         loadWakeHost: async () => {
-          wakeLoads++;
-          assert.equal(readRequest().status, "rejected");
-          assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 2);
+          wakeReceipts.push({
+            status: readRequest()?.status,
+            outbox: sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n,
+          });
           return { readEnv: () => ({ QUEUE_DISPATCH_ENABLED: "0" }), readWaitUntil: () => null, readKv: () => null };
         },
       });
@@ -671,7 +672,8 @@ test("SA-091 candidate execution replans once and reconciles ambiguous commits w
       if (scenario.message) assert.equal(outcome.body.message, scenario.message, scenario.name);
       assert.equal(labels.length, scenario.attempts, scenario.name);
       assert.equal(native.stats.batches, scenario.batches, scenario.name);
-      assert.equal(wakeLoads, scenario.wake, scenario.name);
+      // Wake callbacks are best-effort: assert the observed receipt outside.
+      assert.deepEqual(wakeReceipts, scenario.wake ? [{ status: "rejected", outbox: 2 }] : [], scenario.name);
       const audits = sqlite.prepare("SELECT * FROM audit_logs WHERE table_name='x_identity_requests' AND target_id='retry-fixture'").all();
       const notices = sqlite.prepare("SELECT * FROM notification_outbox ORDER BY delivery_route").all();
       assert.equal(audits.length, scenario.audit, scenario.name);
