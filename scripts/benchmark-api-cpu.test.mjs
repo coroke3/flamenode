@@ -1674,7 +1674,10 @@ test("MIG-0639: native worker spawn receipt retains startup and later process er
         await waitForChildExit(child);
         assert.equal(child.exitCode, code);
         assert.throws(() => observed.assertRunning(), /not running/);
-        assert.doesNotThrow(observed.assertNoError);
+        assert.throws(observed.assertNoError, /unexpected exit/);
+        observed.beginStop();
+        observed.beginStop();
+        assert.throws(observed.assertNoError, /unexpected exit/);
       } finally {
         if (child.exitCode === null && child.signalCode === null) {
           child.kill("SIGKILL");
@@ -1697,6 +1700,7 @@ test("MIG-0639: native worker spawn receipt retains startup and later process er
           assert.throws(() => observed.assertRunning(), error => error === late);
         }
         const stop = async () => {
+          observed.beginStop();
           child.kill("SIGKILL");
           await waitForChildExit(child);
           if (stage === "after-exit") child.emit("error", late);
@@ -1705,6 +1709,7 @@ test("MIG-0639: native worker spawn receipt retains startup and later process er
         if (stage === "healthy") await close();
         else await assert.rejects(close(), error => error === late);
         assert.ok(child.signalCode !== null || child.exitCode !== null);
+        observed.beginStop(); // repeated cleanup must not poison a healthy stop
         if (stage === "healthy") assert.doesNotThrow(observed.assertNoError);
         else assert.throws(observed.assertNoError, error => error === late);
       } finally {
@@ -1718,6 +1723,36 @@ test("MIG-0639: native worker spawn receipt retains startup and later process er
     fs.rmSync(workspace, { recursive: true, force: true });
   }
   assert.equal(fs.existsSync(workspace), false);
+});
+
+test("MIG-0639: unexpected worker exit cannot certify successful cleanup", async () => {
+  for (const signal of ["SIGTERM", "SIGKILL"]) {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    const observed = observeWorkerChild(child);
+    try {
+      await observed.started;
+      assert.doesNotThrow(() => observed.assertRunning());
+      child.kill(signal); // not requested by benchmark teardown
+      await waitForChildExit(child);
+      assert.equal(child.signalCode, signal);
+      let failure;
+      assert.throws(observed.assertNoError, error => {
+        failure = error;
+        return error.message.includes("unexpected exit") && error.message.includes(signal);
+      });
+      observed.beginStop();
+      observed.beginStop();
+      let removed = false;
+      await assert.rejects(closeBenchmarkResources(observed.assertNoError, () => { removed = true; }), error => error === failure);
+      assert.equal(removed, true);
+      assert.throws(() => observed.assertRunning(), error => error === failure);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await waitForChildExit(child);
+      }
+    }
+  }
 });
 
 test("MIG-0639: Wrangler pre-spawn workspace rollback preserves the setup failure", async () => {

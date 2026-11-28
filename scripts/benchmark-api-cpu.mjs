@@ -2811,6 +2811,13 @@ export async function prepareWranglerWorkspace(mig, makeWorkDir, initialize,
 // Keep the error listener for the child's lifetime, including after spawn.
 export function observeWorkerChild(child) {
   let failure;
+  let stopping = false;
+  const unexpectedExit = (code, signal) => {
+    failure ??= new Error(`wrangler dev is not running: unexpected exit (code=${code}, signal=${signal})`);
+  };
+  child.once("exit", (code, signal) => {
+    if (!stopping) unexpectedExit(code, signal);
+  });
   const started = new Promise((resolve, reject) => {
     const onSpawn = () => resolve();
     child.once("spawn", onSpawn);
@@ -2826,6 +2833,14 @@ export function observeWorkerChild(child) {
   return {
     started,
     assertNoError,
+    beginStop() {
+      if (stopping) return;
+      // The exit fields may be set before a listener observes the event.
+      if (child.exitCode !== null || child.signalCode !== null) {
+        unexpectedExit(child.exitCode, child.signalCode);
+      }
+      stopping = true;
+    },
     assertRunning() {
       assertNoError();
       if (!child.pid || child.exitCode !== null || child.signalCode !== null) {
@@ -2905,6 +2920,7 @@ async function createWranglerTarget(plan, opts) {
     assertWorkerRunning();
   };
   const stopWorker = () => closeBenchmarkResources(async () => {
+    workerObservation?.beginStop();
     if (inspectorSession) {
       inspectorSession.close(new Error("benchmark worker stopping"));
       inspectorSession = null;
