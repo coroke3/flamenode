@@ -321,6 +321,54 @@ test("SEC-933: actor admission is one coherent read and preserves manager-link s
   } finally { sqlite.close(); }
 });
 
+test("SEC-933: coherent actor admission preserves exact TEXT identity and operability", async () => {
+  // Disposable migrated SQLite; FK enforcement is disabled by staffWorld so
+  // deliberately noncanonical historical storage can be characterized.
+  const remap = (x) =>
+    "UPDATE event_staff SET x_user_id=" + x + " WHERE id='staff-1'; " +
+    "UPDATE x_users SET id=" + x + " WHERE id='x_alice'; " +
+    "UPDATE x_user_account_links SET x_user_id=" + x + " WHERE x_user_id='x_alice'";
+  const scenarios = [
+    ["actor link absent", "DELETE FROM x_user_account_links WHERE auth_user_id='admin-1'", false],
+    ["owner anchor demoted", "UPDATE x_user_account_links SET link_role='manager' WHERE auth_user_id='u_x_alice'", false],
+    ["pending X", "UPDATE x_users SET approval_status='pending' WHERE id='x_alice'", false],
+    ["imported X", "UPDATE x_users SET approval_status='imported' WHERE id='x_alice'", false],
+    ["staff demoted", "UPDATE event_staff SET permission_preset='manager' WHERE id='staff-1'", false],
+    ["other event", "UPDATE event_staff SET event_id='evt-2' WHERE id='staff-1'", false],
+    ["actor case mismatch", "UPDATE x_user_account_links SET auth_user_id='Admin-1' WHERE auth_user_id='admin-1'", false],
+    ["X case mismatch", "UPDATE x_user_account_links SET x_user_id='X_ALICE' WHERE auth_user_id='admin-1'", false],
+    ["actor BLOB", "UPDATE x_user_account_links SET auth_user_id=CAST('admin-1' AS BLOB) WHERE auth_user_id='admin-1'", false],
+    ["actor NUL", "UPDATE x_user_account_links SET auth_user_id='admin-1'||char(0)||'tail' WHERE auth_user_id='admin-1'", false, "admin-1\0tail"],
+    ["X BLOB", remap("X'785F616C696365'"), false],
+    ["X NUL", remap("'x_alice'||char(0)||'tail'"), false],
+    ["valid Unicode X", remap("'x_\u03b1\u00e9'"), true],
+    ["distinct malformed X", remap("CAST(X'7880' AS TEXT)") +
+      "; INSERT INTO x_users (id,x_name,approval_status) VALUES(CAST(X'7881' AS TEXT),'Other','approved'); UPDATE x_user_account_links SET x_user_id=CAST(X'7881' AS TEXT) WHERE auth_user_id='admin-1'", false],
+    ["literal replacement versus malformed X", remap("CAST(X'7880' AS TEXT)") +
+      "; INSERT INTO x_users (id,x_name,approval_status) VALUES(CAST(X'78EFBFBD' AS TEXT),'Other','approved'); UPDATE x_user_account_links SET x_user_id=CAST(X'78EFBFBD' AS TEXT) WHERE auth_user_id='admin-1'", false],
+  ];
+  for (const [label, mutation, allowed, actorUserId = "admin-1"] of scenarios) {
+    const { sqlite, db, stats } = staffWorld({ owners: ["x_alice"] });
+    try {
+      sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_alice', 'admin-1', 'manager', ?, ?)").run(NOW, NOW);
+      sqlite.exec(mutation);
+      const before = transferRawSnapshot(sqlite);
+      const reads = stats.reads;
+      const args = { db, eventId: "evt-1", actorUserId, isSiteAdmin: false };
+      if (allowed) {
+        await assertActorMayAssignOwner(args);
+      } else {
+        await assert.rejects(assertActorMayAssignOwner(args),
+          error => error.message === "代表権限を付与できるのはイベント代表者または管理者だけです。", label);
+      }
+      assert.equal(stats.reads - reads, 1, label);
+      assert.equal(stats.batches, 0, label);
+      assert.equal(auditCount(sqlite), 0, label);
+      assert.deepEqual(transferRawSnapshot(sqlite), before, label);
+    } finally { sqlite.close(); }
+  }
+});
+
 test("SEC-933: transfer final batch fences revocation of the actor's third-owner link", async () => {
   let competingLinks;
   const { sqlite, db, stats } = transferWorld(s => {
