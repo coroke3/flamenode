@@ -45,5 +45,14 @@ export async function GET(
       headers: UNAVAILABLE_HEADERS,
     });
   }
-  return servePublicMedia(env, rawKey, request);
+  try {
+    return await servePublicMedia(env, rawKey, request);
+  } catch {
+    // Keep provider errors and request identifiers out of diagnostics.
+    try { console.error("[public-media] media read failed"); } catch {}
+    return new Response("Storage temporarily unavailable", {
+      status: 503,
+      headers: UNAVAILABLE_HEADERS,
+    });
+  }
 }

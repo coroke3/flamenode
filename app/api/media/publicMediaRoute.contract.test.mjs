@@ -24,3 +24,9 @@ test("RH-025: Next slot icon outer failure has fixed safe diagnostics and outage
   assert.doesNotMatch(slotSource, /console\.error\("\[slot-submission-icon\] media read failed",/);
   assert.match(slotSource, /const UNAVAILABLE_HEADERS = \{\s*"Cache-Control": "no-store",\s*"Retry-After": "30",/);
 });
+
+test("RH-023: Next public media delegate rejection stays within the fixed outage boundary", () => {
+  assert.match(source, /try \{\s*return await servePublicMedia\(env, rawKey, request\);\s*\} catch \{\s*\/\/[^\n]*\n\s*try \{ console\.error\("\[public-media\] media read failed"\); \} catch \{\}\s*return new Response\("Storage temporarily unavailable", \{\s*status: 503,\s*headers: UNAVAILABLE_HEADERS,\s*\}\);/);
+  assert.doesNotMatch(source, /console\.error\("\[public-media\] media read failed",/);
+  assert.match(source, /const UNAVAILABLE_HEADERS = \{\s*"Cache-Control": "no-store",\s*"Retry-After": "30",/);
+});
