@@ -428,7 +428,7 @@ test("MIG-0610 T00a: strict D1 trace replay preserves SQL/binds, returns cloned 
       { sql: "UPDATE q SET n = ?", binds: [["num", 2]] },
       { sql: "INSERT INTO q (blob) VALUES (?)", binds: [["bytes", [0, 255]]] },
     ] }, result: [{ success: true, meta: { changes: 1 } }, { success: true, meta: { changes: 1 } }] },
-    { settlement: "serial-v1", request: { op: "exec", sql: "PRAGMA foreign_keys=ON" }, result: { count: 0 } },
+    { settlement: "serial-v1", request: { op: "exec", sql: "PRAGMA foreign_keys=ON" }, result: { count: 0, duration: 0 } },
   ];
   const replay = createStrictD1TraceReplay(trace);
   const first = await replay.db.prepare("SELECT ? AS value").bind("abc").first();
@@ -439,7 +439,7 @@ test("MIG-0610 T00a: strict D1 trace replay preserves SQL/binds, returns cloned 
     replay.db.prepare("UPDATE q SET n = ?").bind(2),
     replay.db.prepare("INSERT INTO q (blob) VALUES (?)").bind(new Uint8Array([0, 255])),
   ]), [{ success: true, meta: { changes: 1 } }, { success: true, meta: { changes: 1 } }]);
-  assert.deepEqual(await replay.db.exec("PRAGMA foreign_keys=ON"), { count: 0 });
+  assert.deepEqual(await replay.db.exec("PRAGMA foreign_keys=ON"), { count: 0, duration: 0 });
   assert.equal(replay.consumed(), 3);
   replay.assertExhausted();
 });
@@ -494,7 +494,7 @@ test("MIG-0610 T00b1: real DB recording round-trips a seeded multi-operation job
       const a = await stmts[0].run(), b = await stmts[1].run();
       return [a, b];
     },
-    async exec(sql) { calls.push(["exec", sql]); return { count: 1 }; },
+    async exec(sql) { calls.push(["exec", sql]); return { count: 1, duration: 0.1 }; },
   };
   const recorder = createStrictD1TraceRecorder(realDb);
   const first = await recorder.db.prepare("SELECT * FROM foo WHERE id=?").bind(3).first();
@@ -506,7 +506,7 @@ test("MIG-0610 T00b1: real DB recording round-trips a seeded multi-operation job
     recorder.db.prepare("INSERT INTO foo(id) VALUES(?)").bind(4),
   ]);
   assert.equal(changes[0].meta.changes, 1);
-  assert.deepEqual(await recorder.db.exec("SELECT 1"), { count: 1 });
+  assert.deepEqual(await recorder.db.exec("SELECT 1"), { count: 1, duration: 0.1 });
   const trace = recorder.snapshot();
   assert.deepEqual(trace.map(x => x.request.op), ["first", "all", "batch", "exec"]);
   assert.deepEqual(calls.map(x => x[0]), ["first", "all", "run", "run", "exec"]);
@@ -517,7 +517,7 @@ test("MIG-0610 T00b1: real DB recording round-trips a seeded multi-operation job
     replay.db.prepare("UPDATE foo SET id=?").bind(3),
     replay.db.prepare("INSERT INTO foo(id) VALUES(?)").bind(4),
   ]), changes);
-  assert.deepEqual(await replay.db.exec("SELECT 1"), { count: 1 });
+  assert.deepEqual(await replay.db.exec("SELECT 1"), { count: 1, duration: 0.1 });
   replay.assertExhausted();
   trace[0].result.count = 999;
   assert.equal(recorder.snapshot()[0].result.count, 2, "snapshots must not expose internal trace");
@@ -814,11 +814,11 @@ test("MIG-0610 T00: unsuccessful or malformed D1 result receipts invalidate reco
     ? db.batch([db.prepare(one.sql), db.prepare(two.sql)])
     : db.prepare(one.sql)[op]();
   const ok = { success: true, results: [], meta: { changes: 0 } };
-  const validFirst = { settlement: "serial-v1", request: { op: "first", ...one, args: [] }, result: 1 };
+  const validFirst = { settlement: "serial-v1", request: { op: "first", ...one, args: [] }, result: { value: 1 } };
   let calls = 0;
   const makeProvider = result => ({
     prepare: () => ({
-      async first() { calls++; return 1; },
+      async first() { calls++; return { value: 1 }; },
       async all() { calls++; return result; },
       async run() { calls++; return result; },
     }),
@@ -859,6 +859,84 @@ test("MIG-0610 T00: unsuccessful or malformed D1 result receipts invalidate reco
     assert.throws(() => rec.snapshot(), /incomplete or failed/);
   }
   assert.equal(getterCalls, 0, "receipt validation does not invoke accessors");
+
+  // Method-specific invalid envelopes, independent of the success flag.
+  // A rejected receipt poisons either mode before it can be accepted as a
+  // completed trace. A caught mismatch must not be mistaken for a valid job.
+  const methodCases = [
+    ["first", [], undefined], ["first", [], false], ["first", [], 7],
+    ["first", [], []], ["first", ["v"], {}], ["first", ["v"], [256]],
+    ["first", ["v"], [-1]], ["first", ["v"], [1.5]], ["first", ["v"], new Array(1)],
+    ["raw", [], {}], ["raw", [], [1]], ["raw", [], [[1], [1, 2]]],
+    ["raw", [], [[], ,]], ["raw", [], [[,]]], ["raw", [], [[undefined]]],
+    ["raw", [{ columnNames: true }], [[1], [2]]],
+    ["all", [], { success: true, results: [1] }],
+    ["all", [], { success: true, results: [null] }],
+    ["all", [], { success: true, results: new Array(1) }],
+    ["run", [], { success: true, results: [[]] }],
+    ["run", [], { success: true, meta: false }],
+    ["run", [], { success: true, meta: { changes: -1 } }],
+    ["run", [], { success: true, meta: { rows_read: "1" } }],
+    ["run", [], { success: true, meta: { rows_written: 1.5 } }],
+    ["run", [], { success: true, meta: { duration: -1 } }],
+    ["batch", [], [ok, { success: true, results: [false] }]],
+    ["exec", [], null], ["exec", [], {}], ["exec", [], { count: 1 }],
+    ["exec", [], { count: -1, duration: 1 }],
+    ["exec", [], { count: 1.5, duration: 1 }],
+    ["exec", [], { count: 1, duration: "1" }],
+    ["exec", [], { count: 1, duration: -1 }],
+    ["exec", [], { count: 1, duration: 0, error: "failed" }],
+  ];
+  const methodRequest = (op, args) => op === "exec" ? { op, sql: one.sql }
+    : op === "batch" ? requestFor(op) : { op, ...one, args };
+  const methodInvoke = (db, op, args) => op === "exec" ? db.exec(one.sql)
+    : op === "batch" ? invoke(db, op) : db.prepare(one.sql)[op](...args);
+  const methodProvider = result => ({
+    prepare: () => Object.fromEntries(["first", "raw", "all", "run"].map(op => [
+      op, async () => { calls++; return result; },
+    ])),
+    batch: async () => { calls++; return result; },
+    exec: async () => { calls++; return result; },
+  });
+  for (const settlementMode of ["serial-v1", "causal-v2"]) {
+    const mode = { settlementMode };
+    const entry = (op, args, result) => ({
+      settlement: settlementMode, request: methodRequest(op, args), result,
+      ...(settlementMode === "causal-v2" ? { dispatchOrder: 0, settlementOrder: 1 } : {}),
+    });
+    for (const [op, args, result] of methodCases) {
+      const rec = createStrictD1TraceRecorder(methodProvider(result), mode);
+      const before = calls;
+      await assert.rejects(async () => methodInvoke(rec.db, op, args), /invalid or unsuccessful D1 trace result/);
+      assert.equal(calls, before + 1);
+      assert.throws(() => rec.snapshot(), /incomplete or failed/);
+      // Constructor rejects unsupported graph data; ordinary malformed
+      // envelopes are rejected by the matched operation, before consumption.
+      const replay = createStrictD1TraceReplay([entry(op, args, result)], mode);
+      await assert.rejects(async () => methodInvoke(replay.db, op, args), /invalid or unsuccessful D1 trace result/);
+      assert.equal(replay.consumed(), 0);
+      assert.throws(() => replay.assertExhausted(), /invalidated/);
+    }
+    for (const [op, args, result] of [
+      ["first", [], null], ["first", [], { v: null, other: "value" }],
+      ["first", ["v"], null], ["first", ["v"], 0], ["first", ["v"], ""],
+      ["first", ["v"], [0, 255]], ["first", ["v"], new Uint8Array([0, 255])],
+      ["first", ["v"], new ArrayBuffer(0)],
+      ["raw", [], []], ["raw", [{ columnNames: true }], []],
+      ["raw", [{ columnNames: true }], [["v"]]],
+      ["raw", [{ columnNames: true }], [["v", "w"], [null, 0]]],
+      ["raw", [], [[null, "x"], [1, "y"]]],
+      ["exec", [], { count: 0, duration: 0 }],
+      ["exec", [], { count: 2, duration: 0.125 }],
+      ["run", [], { success: true, meta: { changes: 0, rows_read: 2, rows_written: 0, duration: 0.125 } }],
+    ]) {
+      const rec = createStrictD1TraceRecorder(methodProvider(result), mode);
+      assert.deepEqual(await methodInvoke(rec.db, op, args), result);
+      const replay = createStrictD1TraceReplay(rec.snapshot(), mode);
+      assert.deepEqual(await methodInvoke(replay.db, op, args), result);
+      replay.assertExhausted();
+    }
+  }
   for (const [op, result] of [["all", ok], ["run", ok], ["run", { success: true, meta: { changes: 1 } }],
     ["batch", [ok, { success: true, meta: { changes: 1 } }]]]) {
     const rec = createStrictD1TraceRecorder(makeProvider(result));
@@ -995,8 +1073,8 @@ test("MIG-0610 T00: trace admission bounds text, binary, request/result and cumu
   const cycle = {}; cycle.self = cycle;
   const accessor = { get row() { getters++; return 1; } };
   const deep = Array.from({ length: 34 }).reduce(x => ({ child: x }), 1);
-  const badResults = [tooLong, tooUtf8, oversized,
-    new Uint8Array(new ArrayBuffer(256 * 1024 + 1), 0, 1), cycle, accessor, deep, new Array(65537)];
+  const badResults = [{ value: tooLong }, { value: tooUtf8 }, { values: oversized },
+    { value: new Uint8Array(new ArrayBuffer(256 * 1024 + 1), 0, 1) }, cycle, accessor, deep, { values: new Array(65537) }];
   for (const result of badResults) {
     const rec = createStrictD1TraceRecorder(provider(result));
     const before = calls;
@@ -1012,7 +1090,7 @@ test("MIG-0610 T00: trace admission bounds text, binary, request/result and cumu
   assert.equal(getters, 0);
 
   // Each part fits, but repeated entries exceed the shared session budget.
-  const block = Array(8).fill(large);
+  const block = Object.fromEntries(Array.from({ length: 8 }, (_, i) => ["column" + i, large]));
   const rec = createStrictD1TraceRecorder(provider(block));
   for (let i = 0; i < 8; i++) await rec.db.prepare(sql).first();
   assert.equal(rec.snapshot().length, 8);
@@ -1027,7 +1105,7 @@ test("MIG-0610 T00: trace admission bounds text, binary, request/result and cumu
     assert.deepEqual(await r.db.prepare(sql).bind(value).first(), { ok: true });
     r.assertExhausted();
   }
-  const zero = new Uint8Array(0);
+  const zero = { value: new Uint8Array(0) };
   const good = createStrictD1TraceRecorder(provider(zero));
   assert.deepEqual(await good.db.prepare(sql).first(), zero);
   const replay = createStrictD1TraceReplay(good.snapshot());

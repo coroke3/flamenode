@@ -557,8 +557,9 @@ function strictD1BatchStatements(statements, descriptors, message) {
   return wrapped;
 }
 
-// D1 all/run and batch are successful only with positive result receipts.
-// HTTP/Promise fulfillment alone is not evidence of completed database work.
+// D1 responses are bounded separately by measureD1TracePart. Validate the
+// method-specific envelope without coercion, getters or invented provider data.
+// The local synthetic diagnostic still does not certify native D1 receipt parity.
 function validateD1TraceResult(request, result) {
   const fail = () => { throw Error("invalid or unsuccessful D1 trace result"); };
   const ownValue = (obj, key) => {
@@ -566,21 +567,73 @@ function validateD1TraceResult(request, result) {
     if (!d || !Object.hasOwn(d, "value")) return fail();
     return d.value;
   };
-  const receipt = (value, requireRows = false) => {
-    if (value === null || typeof value !== "object" || Array.isArray(value) ||
-        ![Object.prototype, null].includes(Object.getPrototypeOf(value)) ||
-        ownValue(value, "success") !== true) return fail();
+  const isRecord = value => value !== null && typeof value === "object" &&
+    !Array.isArray(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+  const denseArray = (value, visit) => {
+    if (!Array.isArray(value)) return fail();
+    if (value.length > D1_TRACE_MAX_ITEMS) throw Error("D1 trace byte budget exceeded");
+    for (let i = 0; i < value.length; i++) visit(ownValue(value, String(i)), i);
+  };
+  const noError = value => {
     const error = Object.getOwnPropertyDescriptor(value, "error");
     if (error && (!Object.hasOwn(error, "value") || error.value != null)) return fail();
+  };
+  const nonnegativeNumber = value => typeof value === "number" && Number.isFinite(value) && value >= 0;
+  const nonnegativeInteger = value => Number.isSafeInteger(value) && value >= 0;
+  const receipt = (value, requireRows = false) => {
+    if (!isRecord(value) || ownValue(value, "success") !== true) return fail();
+    noError(value);
     if (requireRows || Object.hasOwn(value, "results")) {
-      if (!Array.isArray(ownValue(value, "results"))) return fail();
+      denseArray(ownValue(value, "results"), row => { if (!isRecord(row)) fail(); });
+    }
+    // Validate known counters if present, while leaving provider-specific
+    // metadata intact. No defaults or fabricated success fields.
+    if (Object.hasOwn(value, "meta")) {
+      const meta = ownValue(value, "meta");
+      if (!isRecord(meta)) return fail();
+      for (const key of ["changes", "rows_read", "rows_written"]) {
+        if (Object.hasOwn(meta, key) && !nonnegativeInteger(ownValue(meta, key))) return fail();
+      }
+      if (Object.hasOwn(meta, "duration") && !nonnegativeNumber(ownValue(meta, "duration"))) return fail();
     }
   };
   if (request.op === "all" || request.op === "run") {
     receipt(result, request.op === "all");
   } else if (request.op === "batch") {
     if (!Array.isArray(result) || result.length !== request.statements.length) return fail();
-    for (let i = 0; i < request.statements.length; i++) receipt(ownValue(result, String(i)));
+    denseArray(result, value => receipt(value));
+  } else if (request.op === "first") {
+    // No column argument: a row or null. A named column: a scalar or
+    // binary value (D1 blobs may be represented as byte arrays/views).
+    if (request.args.length === 0) {
+      if (result !== null && !isRecord(result)) return fail();
+    } else if (result !== null && typeof result !== "string" &&
+        !(typeof result === "number" && Number.isFinite(result)) &&
+        typeof result !== "boolean" &&
+        !(result instanceof Uint8Array) && !(result instanceof ArrayBuffer)) {
+      denseArray(result, byte => {
+        if (!Number.isInteger(byte) || byte < 0 || byte > 255) fail();
+      });
+    }
+  } else if (request.op === "raw") {
+    // Allow an empty result. Nonempty rows must be rectangular; a requested
+    // column-name row consists of strings. Never silently fill sparse cells.
+    let width;
+    denseArray(result, (row, index) => {
+      if (!Array.isArray(row)) return fail();
+      if (width === undefined) width = row.length;
+      if (width !== row.length) return fail();
+      denseArray(row, cell => {
+        if (index === 0 && request.args[0]?.columnNames === true && typeof cell !== "string") fail();
+        if (cell === undefined) fail();
+      });
+    });
+  } else if (request.op === "exec") {
+    if (!isRecord(result) || !nonnegativeInteger(ownValue(result, "count")) ||
+        !nonnegativeNumber(ownValue(result, "duration"))) return fail();
+    noError(result);
+  } else {
+    fail();
   }
 }
 
