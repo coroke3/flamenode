@@ -11,7 +11,7 @@ import {
 process.env.TSX_TSCONFIG_PATH ??= fileURLToPath(new URL("../../../tsconfig.json", import.meta.url));
 
 if (runTestWithTsx(import.meta.url)) {
-  const { createHarness, setCookies } = await loadAuthBaseline();
+  const { createHarness, setCookies, buildAuthConfig } = await loadAuthBaseline();
   const { buildUnmountedAuthConfig } = await import("../src/auth/authjs.ts");
   const { createUnmountedAuthRoutes } = await import("../src/routes/auth.ts");
   const { createUnmountedAuthCompleteRoutes } = await import("../src/routes/authComplete.ts");
@@ -206,6 +206,69 @@ if (runTestWithTsx(import.meta.url)) {
     assert.deepEqual(tracked.unsupported, ["batch-empty-or-invalid", "batch-foreign-or-sparse", "batch-foreign-or-sparse", "exec"]);
     assert.equal(tracked.receipts.length, 8);
     assert.deepEqual(sqlite.prepare("SELECT value FROM receipt_probe ORDER BY id").all().map(row => row.value), ["c", "b"]);
+  });
+
+  test("MIG-0804 U01: inherited user adapter lifecycle preserves canonical X ownership and request history", async (t) => {
+    const subject = "mig0804-lifecycle-user", peer = "mig0804-lifecycle-peer";
+    const targetX = "mig0804-lifecycle-x", peerX = "mig0804-lifecycle-peer-x";
+    const snapshots = sqlite => Object.fromEntries([
+      ["user", "id"], ["account", "provider, providerAccountId"], ["session", "sessionToken"],
+      ["x_users", "id"], ["x_identity_requests", "id"], ["x_user_account_links", "x_user_id, auth_user_id"],
+      ["event_staff", "id"],
+    ].map(([table, order]) => [table, sqlite.prepare(`SELECT * FROM "${table}" ORDER BY ${order}`).all().map(row => ({ ...row }))]));
+    for (const runtime of ["CURRENT", "TARGET"]) {
+      for (const restriction of [null, "pending", "approved", "rejected"]) {
+        const label = `${runtime}/${restriction ?? "unrestricted"}`;
+        const { sqlite, d1 } = createHarness(t);
+        sqlite.exec(`
+          INSERT INTO "user" (id, name, email, image, discord_id, role, is_banned, active_x_user_id)
+          VALUES ('${subject}', 'Before', 'lifecycle@example.invalid', 'https://example.invalid/before', 'mig0804-discord', 'admin', 1, '${targetX}'),
+                 ('${peer}', 'Peer', 'lifecycle-peer@example.invalid', NULL, 'mig0804-peer-discord', 'user', 0, '${peerX}');
+          INSERT INTO x_users (id, x_name) VALUES ('${targetX}', 'Owner X'), ('${peerX}', 'Peer X');
+          INSERT INTO "account" ("userId", type, provider, "providerAccountId")
+          VALUES ('${subject}', 'oauth', 'discord', 'mig0804-discord'), ('${peer}', 'oauth', 'discord', 'mig0804-peer-discord');
+          INSERT INTO "session" ("sessionToken", "userId", expires)
+          VALUES ('mig0804-session-a', '${subject}', 10), ('mig0804-session-b', '${subject}', 20), ('mig0804-session-peer', '${peer}', 30);
+          INSERT INTO x_user_account_links (x_user_id, auth_user_id) VALUES ('${targetX}', '${subject}'), ('${peerX}', '${peer}');
+          INSERT INTO x_identity_requests (id, request_type, requested_by_auth_user_id, requested_x_id, status, requested_at, updated_at, decided_by_auth_user_id, decided_at)
+          VALUES ('mig0804-peer-request', 'existing_link', '${peer}', '${targetX}', 'approved', 1, 2, '${subject}', 2);
+          INSERT INTO events (id, title) VALUES ('mig0804-lifecycle-event', 'Lifecycle fixture');
+          INSERT INTO event_staff (id, event_id, x_user_id, display_name, permission_preset, approved_by_auth_user_id)
+          VALUES ('mig0804-owner', 'mig0804-lifecycle-event', '${targetX}', 'Owner X', 'owner', '${subject}');
+        `);
+        if (restriction) sqlite.prepare(`INSERT INTO x_identity_requests
+          (id, request_type, requested_by_auth_user_id, requested_x_id, status, requested_at, updated_at)
+          VALUES ('mig0804-subject-request', 'existing_link', ?, ?, ?, 1, 2)`).run(subject, targetX, restriction);
+        const config = runtime === "CURRENT" ? await buildAuthConfig() : buildUnmountedAuthConfig(credentials(d1));
+        const adapter = config.adapter;
+        assert.equal(typeof adapter?.updateUser, "function", label);
+        assert.equal(typeof adapter?.deleteUser, "function", label);
+        const before = snapshots(sqlite);
+        const result = await adapter.updateUser({ id: subject, name: "After", image: "https://example.invalid/after" });
+        assert.equal(result.id, subject, label);
+        assert.equal(result.name, "After", label);
+        assert.equal(result.image, "https://example.invalid/after", label);
+        const updated = structuredClone(before);
+        const updatedUser = updated.user.find(row => row.id === subject);
+        updatedUser.name = "After";
+        updatedUser.image = "https://example.invalid/after";
+        assert.deepEqual(snapshots(sqlite), updated, `${label}: profile-only update`);
+        if (restriction) {
+          await assert.rejects(() => adapter.deleteUser(subject), `${label}: requested-by history must restrict deletion`);
+          assert.deepEqual(snapshots(sqlite), updated, `${label}: no partial deletion or nulling`);
+        } else {
+          await adapter.deleteUser(subject);
+          updated.user = updated.user.filter(row => row.id !== subject);
+          updated.account = updated.account.filter(row => row.userId !== subject);
+          updated.session = updated.session.filter(row => row.userId !== subject);
+          updated.x_user_account_links = updated.x_user_account_links.filter(row => row.auth_user_id !== subject);
+          updated.x_identity_requests.find(row => row.id === "mig0804-peer-request").decided_by_auth_user_id = null;
+          updated.event_staff.find(row => row.id === "mig0804-owner").approved_by_auth_user_id = null;
+          assert.deepEqual(snapshots(sqlite), updated, `${label}: cascade only user-owned rows and preserve X owner`);
+        }
+        assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), [], label);
+      }
+    }
   });
 
   // Validate semantic success on the same request as the D1 receipt.
