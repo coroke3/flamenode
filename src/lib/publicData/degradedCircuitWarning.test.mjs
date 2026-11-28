@@ -1070,6 +1070,85 @@ function registerTests(test, equal, runtime) {
     }
   }
 
+
+  for (const phase of ["get","wait","delete"]) {
+    for (const [count,freshHits] of [[19,0],[20,0],[20,3]]) {
+      test("SEC-798: fresh threshold during expired OPEN close/" + phase + "/" + count + "/" + freshHits, async () => {
+        const f = make();
+        await f.miss(f.now());
+        await f.hit(); await f.hit();
+        if (phase === "delete") f.tick(1000);
+        const gate = f.pause(phase,f.openKey);
+        const closing = f.hit();
+        await gate.started;
+        f.tick(120000);
+        const activeKey = "public:degraded_circuit:miss:" + Math.floor(f.now()/60000);
+        const before = f.writes.length;
+        for (let i=0;i<count;i++) await f.miss(f.now());
+        if (count === 19) f.failNextOpenGet();
+        const during = await f.isOpen();
+        const pending = f.snapshot().pending;
+        const stage = f.snapshot().stage;
+        for (let i=0;i<freshHits;i++) await f.hit();
+        const writesBefore = f.writes.length;
+        gate.resume(); await closing;
+        equal(during,count === 20);
+        equal(pending,count);
+        equal(stage,count === 20 ? "marker" : null);
+        equal(writesBefore,before);
+        equal(f.snapshot().pending,count);
+        equal(f.writes.filter(x=>x[1]===activeKey).length,0);
+        if (count === 20) {
+          equal(f.snapshot().stage,null);
+          equal(f.snapshot().open,freshHits < 3);
+          equal(f.values.has(f.openKey),freshHits < 3);
+          equal(f.writes.filter(x=>x[0]==="put"&&x[1]===f.openKey).length,freshHits < 3 ? 2 : 1);
+          equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.hitKey).length,1);
+          equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length,phase === "delete" ? 1 : 0);
+        } else {
+          f.failNextOpenGet();
+          equal(await f.isOpen(),false);
+          equal(f.writes.filter(x=>x[0]==="put"&&x[1]===f.openKey).length,1);
+        }
+        equal(f.values.get(f.missKey),"20");
+        equal(f.rateViolations.length,0);
+      });
+    }
+  }
+  for (const rejected of [false,true]) {
+    test("SEC-798: expired counter flush marker PUT cannot replace fresh threshold/" + rejected, async () => {
+      const f = make({initial:0,fault:rejected ? "marker" : null});
+      f.replaceRemoteMarker(true);
+      equal(await f.isOpen(),true);
+      f.replaceRemoteMarker(false);
+      f.seed({bucket:1,observed:1,pending:1,lastFlushAt:-Infinity});
+      const gate = f.pause("put",f.openKey);
+      const flushing = f.miss(f.now());
+      await gate.started;
+      f.tick(120000);
+      const activeKey = "public:degraded_circuit:miss:3";
+      for (let i=0;i<20;i++) await f.miss(f.now());
+      equal(await f.isOpen(),true);
+      equal(f.snapshot().stage,"marker");
+      equal(f.snapshot().pending,20);
+      equal(f.writes.length,1);
+      const revision = f.snapshot().revision;
+      f.failNextOpenGet();
+      gate.resume(); await flushing;
+      equal(f.snapshot().revision,revision);
+      equal(f.snapshot().stage,"marker");
+      equal(f.snapshot().pending,20);
+      equal(f.values.get(f.missKey),"0");
+      f.tick(1000); await f.miss(f.now());
+      equal(f.values.get(activeKey),"20");
+      equal(f.snapshot().pending,0);
+      equal(f.values.get(f.openKey),"1");
+      equal(f.writes.filter(x=>x[0]==="put"&&x[1]===f.openKey).length,rejected ? 2 : 1);
+      equal(f.writes.filter(x=>x[0]==="put"&&x[1]===activeKey).length,1);
+      equal(f.rateViolations.length,0);
+    });
+  }
+
 }
 
 registerTests(test, assert.equal, runtime);

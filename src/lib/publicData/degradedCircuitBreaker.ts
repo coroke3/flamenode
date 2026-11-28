@@ -485,10 +485,10 @@ export async function recordDegradedCircuitR2Miss(
     missAccumulator.pending += 1;
     // Counter flushes already fence marker receipts by generation and the
     // active bucket; the new local threshold need not wait for their I/O.
-    // Marker repair and close remain serialized by their own locks.
+    // Close receipts are generation-fenced too; marker/close I/O remains serialized.
     const expiredReplaceableOpen = localCircuitState.open &&
       nowMs >= localCircuitState.openUntil && Date.now() >= localCircuitState.openUntil &&
-      !openRepairInFlight && !hitCloseInFlight;
+      !openRepairInFlight;
     if (
       missAccumulator.observed >= DEGRADED_CIRCUIT_MISS_THRESHOLD &&
       (!localCircuitState.open || expiredReplaceableOpen)
