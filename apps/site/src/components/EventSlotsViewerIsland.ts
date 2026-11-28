@@ -1,6 +1,11 @@
 import * as React from "react";
 import { flushSync } from "react-dom";
 import { ACTIVE_X_CHANGED_EVENT } from "../../../../src/lib/client/activeXSwitchEvents.ts";
+import { normalizeXId, isCanonicalXId } from "../../../../src/lib/utils/xid.ts";
+import {
+  readPersistedSlotDisplayName,
+  persistSlotDisplayName,
+} from "../../../../src/lib/slots/slotDisplayNameStorage.ts";
 import {
   runSlotMutation,
   releaseSlot,
@@ -526,15 +531,28 @@ export type SlotNameFormIntent =
       slots: readonly SlotNameFormRow[]; eventMaxSlots: number; effectiveMaxSlots: number;
       slotGapSec: number; operatorOverrideAllowed: boolean; canReserve: boolean;
       viewerXId: string | null; consecutiveGuidance: string; reservationLimitMessage?: string }
-  | { operation: "merge"; gapSlotId: string; operatorOverrideRequired: boolean };
+  | { operation: "merge"; gapSlotId: string; operatorOverrideRequired: boolean; defaultName?: string };
 
 type SlotNameSubmission =
   | { kind: "stale" }
   | { kind: "invalid"; message: string }
   | { kind: "submitted"; result: Promise<SlotMutationHostResult> };
 
+type SlotNamePreferenceStorage = Pick<Storage, "getItem" | "setItem">;
+
+// Only touch localStorage inside the shared helper's try/catch, never during
+// render or module initialization. An unavailable browser store is harmless.
+const browserSlotNamePreferenceStorage: SlotNamePreferenceStorage = {
+  getItem: key => typeof window === "undefined" ? null : window.localStorage.getItem(key),
+  setItem: (key, value) => {
+    if (typeof window !== "undefined") window.localStorage.setItem(key, value);
+  },
+};
+
 export interface SlotNameForm {
   intent: SlotNameFormIntent;
+  /** Read only on an explicit open, under the still-current private receipt. */
+  readInitialDisplayName: () => string;
   isCurrent: () => boolean;
   cancel: () => void;
   submit: (displayName: string, reserveCount: string, runMutation: SlotMutationRunner,
@@ -546,6 +564,7 @@ export function createSlotNameForm(
   intent: SlotNameFormIntent,
   canPost: boolean,
   captureMutationReceipt: ViewerSlotsState<ViewerSlotBase>["captureMutationReceipt"],
+  preferenceStorage: SlotNamePreferenceStorage = browserSlotNamePreferenceStorage,
 ): SlotNameForm | null {
   const receipt = captureMutationReceipt();
   if (!receipt) return null;
@@ -554,11 +573,23 @@ export function createSlotNameForm(
   const snapshot = intent.operation === "reserve"
     ? Object.freeze({ ...intent, slots: Object.freeze(intent.slots.map(row => Object.freeze({ ...row }))) })
     : Object.freeze({ ...intent });
+  // CURRENT stores by normalized X handle; malformed/unassigned handles
+  // must not become persistence keys. The merge default is the left row's
+  // display name supplied by the authorized parent, never a saved X name.
+  const normalized = snapshot.operation === "reserve" ? normalizeXId(snapshot.viewerXId) : "";
+  const preferenceXId = isCanonicalXId(normalized) ? normalized : "";
   let consumed = false;
   const isCurrent = () => !consumed && receipt();
   return {
     intent: snapshot,
     isCurrent,
+    readInitialDisplayName: () => {
+      if (!isCurrent()) return "";
+      const name = snapshot.operation === "merge" ? snapshot.defaultName ?? ""
+        : readPersistedSlotDisplayName(preferenceXId, key => preferenceStorage.getItem(key));
+      // Do not expose a name read across synchronous scope retirement.
+      return isCurrent() ? name : "";
+    },
     cancel: () => { consumed = true; },
     submit: (displayName, reserveCount, runMutation, onOutcome, fetcher = fetch) => {
       if (!isCurrent()) return { kind: "stale" };
@@ -581,10 +612,19 @@ export function createSlotNameForm(
         consumed = true;
         return { kind: "submitted", result: runMutation(
           { operation: "reserve", requestedCount: count, canPost },
-          () => reserveSlot(eventId, snapshot.slotId, {
-            display_name: name, consecutive_count: count,
-            ...(selection.operatorOverrideRequired ? { operator_override: true } : {}),
-          }, fetcher), onOutcome) };
+          () => {
+            // Persist only on the host-admitted reserve attempt, not a busy
+            // refusal or invalid/canceled form. The host owns dispatch and
+            // validates its receipt; the original opening receipt owns the key.
+            if (receipt()) {
+              persistSlotDisplayName(preferenceXId, name,
+                (key, value) => preferenceStorage.setItem(key, value));
+            }
+            return reserveSlot(eventId, snapshot.slotId, {
+              display_name: name, consecutive_count: count,
+              ...(selection.operatorOverrideRequired ? { operator_override: true } : {}),
+            }, fetcher);
+          }, onOutcome) };
       }
       consumed = true;
       return { kind: "submitted", result: runMutation(

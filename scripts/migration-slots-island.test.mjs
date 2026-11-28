@@ -1822,3 +1822,73 @@ test("U03r unmounted reserve and merge forms render CURRENT selection guidance a
   assert.equal(render({ form: null }), "");
   assert.equal(effects, 0);
 });
+
+
+test("U03s reserve-name preference is scoped to the original current X receipt; merge never touches storage", async () => {
+  const { createSlotNameForm } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const values = new Map([
+    ["fn:lastSlotDisplayName:v2:x:alice", "Alice name"],
+    ["fn:lastSlotDisplayName:v2:x:bob", "Bob name"],
+    ["fn:lastSlotDisplayName", "legacy name"],
+  ]);
+  const reads = [], writes = [];
+  const store = {
+    getItem(key) { reads.push(key); return values.get(key) ?? null; },
+    setItem(key, value) { writes.push([key, value]); values.set(key, value); },
+  };
+  const srv = server(403, { ok: false, reason: "forbidden" });
+  const run = async (_presentation, mutate) => {
+    await mutate();
+    return { kind: "settled" };
+  };
+  const intent = { operation: "reserve", slotId: "s", slotLabel: "#1",
+    slots: [{ id: "s", status: "available", start_time: null, sort_order: 1, label: "#1" }],
+    eventMaxSlots: 1, effectiveMaxSlots: 1, slotGapSec: 900, operatorOverrideAllowed: false,
+    canReserve: true, viewerXId: " @ALICE ", consecutiveGuidance: "" };
+  let receiptCurrent = true;
+  const capture = () => () => receiptCurrent;
+  const open = (viewerXId, customStore = store) =>
+    createSlotNameForm("e", { ...intent, viewerXId }, true, capture, customStore);
+  const a = open(" @ALICE ");
+  assert.deepEqual(reads, [], "opening controller is not a storage read");
+  assert.equal(a.readInitialDisplayName(), "Alice name");
+  assert.deepEqual(reads, ["fn:lastSlotDisplayName:v2:x:alice"]);
+  assert.equal(a.submit(" ", "1", run, undefined, srv.fetcher).kind, "invalid");
+  assert.deepEqual(writes, []);
+  const submitted = a.submit("  New Alice  ", "1", run, undefined, srv.fetcher);
+  await submitted.result;
+  assert.deepEqual(writes, [["fn:lastSlotDisplayName:v2:x:alice", "New Alice"]]);
+  assert.equal(srv.calls.length, 1, "a server denial still records the explicit attempted name");
+  assert.equal(a.readInitialDisplayName(), "", "consumed dialog cannot expose cached name");
+  assert.equal(open("Alice").readInitialDisplayName(), "New Alice");
+  assert.equal(open("Bob").readInitialDisplayName(), "Bob name");
+  const before = [reads.length, writes.length];
+  for (const invalid of [null, "", " @@@ ", "bad/name", "a".repeat(21)]) {
+    const noX = open(invalid);
+    assert.equal(noX.readInitialDisplayName(), "");
+    await noX.submit("Discord name", "1", run, undefined, srv.fetcher).result;
+  }
+  const merge = createSlotNameForm("e", { operation: "merge", gapSlotId: "g",
+    defaultName: "Left reservation", operatorOverrideRequired: false }, true, capture, store);
+  assert.equal(merge.readInitialDisplayName(), "Left reservation");
+  await merge.submit("Merged name", "1", run, undefined, srv.fetcher).result;
+  const busy = open("alice");
+  await busy.submit("Not admitted", "1", async () => ({ kind: "busy" }), undefined, srv.fetcher).result;
+  const retired = open("alice");
+  receiptCurrent = false;
+  assert.equal(retired.readInitialDisplayName(), "");
+  assert.equal(retired.submit("Old name", "1", run, undefined, srv.fetcher).kind, "stale");
+  assert.deepEqual([reads.length, writes.length], before);
+  receiptCurrent = true;
+  const retiredDuringRead = open("alice", { getItem() { receiptCurrent = false; return "stale secret"; },
+    setItem() { assert.fail("retired storage write"); } });
+  assert.equal(retiredDuringRead.readInitialDisplayName(), "");
+  receiptCurrent = true;
+  const unavailable = open("alice", { getItem() { throw Error("disabled"); }, setItem() { throw Error("quota"); } });
+  assert.equal(unavailable.readInitialDisplayName(), "");
+  const n = srv.calls.length;
+  await unavailable.submit("Still usable", "1", run, undefined, srv.fetcher).result;
+  assert.equal(srv.calls.length, n + 1);
+  assert.equal(values.get("fn:lastSlotDisplayName"), "legacy name");
+  assert.equal(values.get("fn:lastSlotDisplayName:v2:x:bob"), "Bob name");
+});
