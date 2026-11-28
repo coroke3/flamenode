@@ -601,6 +601,45 @@ test("SEC-933: transfer reuses canonical same-request audit receipts and falls b
       }
     }
   }
+  // Guard-time receipt and late authoritative fallback intentionally differ
+  // when profile or audit settings change after admission. Exercise that
+  // boundary separately from unchanged-profile equality and failure controls.
+  for (const [label, actorPreload, expectedName] of [
+    ["guard actor", { [ADMIN.id]: actorJson }, "Admin"],
+    ["late actor fallback", null, "Changed after admission"],
+  ]) {
+    const s = setup({ actorPreload });
+    try {
+      seedTarget(s);
+      let interleaved = false;
+      const prepare = s.db.prepare;
+      s.db.prepare = (sql) => {
+        // The admin skips coherent actor admission. This staff-pair read
+        // occurs after CostGuard has already stored its settings receipt.
+        if (!interleaved && transferRead(sql)) {
+          interleaved = true;
+          s.sqlite.prepare('UPDATE "user" SET name = ? WHERE id = ?').run("Changed after admission", ADMIN.id);
+          s.sqlite.exec("UPDATE system_settings SET audit_long_retention_days=30, audit_max_payload_bytes=1 WHERE id='default'");
+        }
+        return prepare(sql);
+      };
+      const result = await s.send("POST", "/owner-transfer", transfer);
+      assert.equal(result.status, 200, label + ": " + await result.clone().text());
+      assert.deepEqual(await result.json(), { ok: true, pendingPublicReflection: true }, label);
+      assert.equal(interleaved, true, label);
+      const audits = s.sqlite.prepare("SELECT actor_user_id, actor_snapshot_json, expires_at, created_at, before_json, after_json FROM audit_logs WHERE table_name='event_staff' ORDER BY target_id").all();
+      assert.equal(audits.length, 2, label);
+      for (const audit of audits) {
+        assert.equal(audit.actor_user_id, ADMIN.id, label);
+        assert.equal(audit.actor_snapshot_json, JSON.stringify({ ...JSON.parse(actorJson), discord_name: expectedName }), label);
+        assert.equal(audit.expires_at - audit.created_at, 365 * 86400, label + " guard settings");
+        assert.notEqual(audit.before_json, null, label + " guard payload cap");
+        assert.notEqual(audit.after_json, null, label + " guard payload cap");
+      }
+    } finally {
+      s.sqlite.close();
+    }
+  }
   const failing = setup({ actorPreload: null, fault: { match: actorQuery, error: new Error(CANARY) } });
   try {
     seedTarget(failing);
