@@ -445,6 +445,75 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const versions=(await all('SELECT version FROM u04q_user_history UNION ALL SELECT version FROM u04q_x_history ORDER BY version')).map(r=>r.version);",
     "  return {initial,empty,checks,afterMulti,noop,rollback,versions,final:await seq(),metrics:{rowsRead:firstMeta.rows_read??null,rowsWritten:firstMeta.rows_written??null},productionRowsScanned:0};",
     "}",
+    "async function probeLegacyActorImport(db) {",
+    "  const max = Number.MAX_SAFE_INTEGER;",
+    "  const names = ['u04l_seq','u04l_user_history','u04l_x','u04l_x_history','u04l_queue','u04l_audit'];",
+    "  const batch = async entries => {",
+    "    const result = await db.batch(entries.map(([sql,...params]) => params.length ? db.prepare(sql).bind(...params) : db.prepare(sql)));",
+    "    if (result.length !== entries.length || result.some(r=>r.success !== true)) throw Error('legacy fixture batch failed');",
+    "    return result;",
+    "  };",
+    "  const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);",
+    "  const check = (ok,label) => { if (!ok) throw Error('legacy actor import: '+label); };",
+    "  const snapshot = async () => (await batch(names.map(t=>['SELECT * FROM '+t+' ORDER BY 1']))).map(r=>r.results);",
+    "  const count = expected => ['SELECT CASE WHEN changes() = ? THEN 1 ELSE json_extract(\\'not-valid-json\\', \\'$\\') END',expected];",
+    "  const cases = [];",
+    "  for (const size of [1,2,40]) for (const processing of [false,true]) for (const mode of ['baseline','protected','exhausted','wrong-queue-count','late-audit']) {",
+    "    const protectedMode = mode !== 'baseline';",
+    "    const start = mode === 'exhausted' ? max-size+1 : max-size;",
+    "    const label = [size,processing,mode].join('/');",
+    "    const rows = Array.from({length:size},(_,i)=>({id:'x'+String(i).padStart(2,'0'),x_name:'name-'+i,icon_url:i%2?'https://fixture.invalid/'+i:null,youtube_channel_url:null,other_social_links:'[]'}));",
+    "    const ids = rows.map(r=>r.id);",
+    "    const setup = [...names.slice().reverse().map(t=>['DROP TABLE IF EXISTS '+t]),",
+    "      ['CREATE TABLE u04l_seq(id INTEGER PRIMARY KEY CHECK(id=1), n INTEGER NOT NULL CHECK(typeof(n)=\\'integer\\' AND n BETWEEN 0 AND '+max+'))'],",
+    "      ['INSERT INTO u04l_seq VALUES(1,?)',start],",
+    "      ['CREATE TABLE u04l_user_history(version INTEGER PRIMARY KEY,id TEXT,name TEXT)'],",
+    "      [\"INSERT INTO u04l_user_history VALUES(1,'user','retained')\"],",
+    "      ['CREATE TABLE u04l_x(id TEXT PRIMARY KEY NOT NULL,x_name TEXT NOT NULL,icon_url TEXT,profile_text TEXT,portfolio_contact TEXT,youtube_channel_url TEXT,other_social_links TEXT,creative_start_date TEXT,approval_status TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 0)'],",
+    "      ['CREATE TABLE u04l_x_history(version INTEGER PRIMARY KEY,id TEXT,x_name TEXT,icon_url TEXT)'],",
+    "      [\"INSERT INTO u04l_x(id,x_name,approval_status,version) VALUES('existing','retained','approved',2)\"],",
+    "      [\"INSERT INTO u04l_x_history VALUES(2,'existing','retained',NULL)\"],",
+    "      ['CREATE TABLE u04l_queue(id TEXT PRIMARY KEY,target_type TEXT,target_id TEXT,reason TEXT,priority TEXT,status TEXT,attempt_count INTEGER,requested_by_user_id TEXT,created_at INTEGER,updated_at INTEGER,lease TEXT)'],",
+    "      [\"CREATE UNIQUE INDEX u04l_queue_active ON u04l_queue(target_type,target_id) WHERE status IN ('pending','processing')\"],",
+    "      ['CREATE TABLE u04l_audit(id TEXT PRIMARY KEY,ids TEXT NOT NULL)'],",
+    "    ];",
+    "    if (processing) setup.push([\"INSERT INTO u04l_queue VALUES('original','users_index','global','video_visibility_update','high','processing',3,'prior',10,200,'lease-original')\"]);",
+    "    if (mode === 'late-audit') setup.push([\"INSERT INTO u04l_audit VALUES('audit','[]')\"]);",
+    "    if (protectedMode) setup.push(",
+    "      [\"CREATE TRIGGER u04l_seq_increment BEFORE UPDATE ON u04l_seq WHEN NEW.id IS NOT OLD.id OR typeof(NEW.n)<>'integer' OR OLD.n>=9007199254740991 OR NEW.n IS NOT OLD.n+1 BEGIN SELECT RAISE(ABORT,'SEQ_INCREMENT_REQUIRED'); END\"],",
+    "      [\"CREATE TRIGGER u04l_seq_no_insert BEFORE INSERT ON u04l_seq BEGIN SELECT RAISE(ABORT,'SEQ_INSERT_FORBIDDEN'); END\"],",
+    "      [\"CREATE TRIGGER u04l_seq_no_delete BEFORE DELETE ON u04l_seq BEGIN SELECT RAISE(ABORT,'SEQ_DELETE_FORBIDDEN'); END\"],",
+    "      [\"CREATE TRIGGER u04l_x_insert AFTER INSERT ON u04l_x BEGIN SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM u04l_seq WHERE id=1 AND n>=0 AND n<9007199254740991) THEN RAISE(ABORT,'ACTOR_VERSION_UNAVAILABLE') END; SELECT CASE WHEN (SELECT n FROM u04l_seq WHERE id=1)<MAX(COALESCE((SELECT MAX(version) FROM u04l_user_history),0),COALESCE((SELECT MAX(version) FROM u04l_x_history),0)) THEN RAISE(ABORT,'VERSION_REGRESSION') END; UPDATE u04l_seq SET n=n+1 WHERE id=1; SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'SEQ_WRITE_FAILED') END; UPDATE u04l_x SET version=(SELECT n FROM u04l_seq WHERE id=1) WHERE id=NEW.id; SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'POINTER_WRITE_FAILED') END; INSERT INTO u04l_x_history SELECT version,id,x_name,icon_url FROM u04l_x WHERE id=NEW.id; SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'HISTORY_WRITE_FAILED') END; END\"]);",
+    "    await batch(setup);",
+    "    const before = await snapshot();",
+    "    const insert = [\"INSERT INTO u04l_x(id,x_name,icon_url,profile_text,portfolio_contact,youtube_channel_url,other_social_links,creative_start_date,approval_status) SELECT json_extract(value,'$.id'),json_extract(value,'$.x_name'),json_extract(value,'$.icon_url'),NULL,NULL,json_extract(value,'$.youtube_channel_url'),json_extract(value,'$.other_social_links'),NULL,'imported' FROM json_each(?)\",JSON.stringify(rows)];",
+    "    const queue = [\"INSERT INTO u04l_queue(id,target_type,target_id,reason,priority,status,attempt_count,requested_by_user_id,created_at,updated_at) SELECT json_extract(incoming.value,'$.id'),json_extract(incoming.value,'$.target_type'),json_extract(incoming.value,'$.target_id'),json_extract(incoming.value,'$.reason'),json_extract(incoming.value,'$.priority'),'pending',0,?,?,? FROM json_each(?) AS incoming WHERE 1=1 ON CONFLICT(target_type,target_id) WHERE status IN ('pending','processing') DO UPDATE SET reason=CASE WHEN u04l_queue.reason='video_visibility_update' AND excluded.reason<>'video_visibility_update' THEN u04l_queue.reason ELSE excluded.reason END,priority=CASE WHEN u04l_queue.priority='high' OR excluded.priority='high' THEN 'high' WHEN u04l_queue.priority='normal' OR excluded.priority='normal' THEN 'normal' ELSE 'low' END,requested_by_user_id=excluded.requested_by_user_id,updated_at=MAX(u04l_queue.updated_at+1,excluded.updated_at)\",'actor',100,100,JSON.stringify([{id:'new-queue',target_type:'users_index',target_id:'global',reason:'legacy_import_x_users',priority:'low'}])];",
+    "    let result, failure;",
+    "    try { result = await batch([insert,count(size),queue,count(mode==='wrong-queue-count'?2:1),['INSERT INTO u04l_audit VALUES(?,?)','audit',JSON.stringify(ids)],count(1)]); }",
+    "    catch (e) { failure=String(e?.message??e); }",
+    "    const after = await snapshot();",
+    "    if (!['baseline','protected'].includes(mode)) {",
+    "      const expectedError = mode==='exhausted'?'ACTOR_VERSION_UNAVAILABLE':mode==='wrong-queue-count'?'malformed JSON':'UNIQUE constraint failed';",
+    "      check(failure?.includes(expectedError),label+' expected failure');",
+    "      check(same(before,after),label+' full rollback');",
+    "      cases.push({size,processing,mode,rolledBack:true});",
+    "      continue;",
+    "    }",
+    "    check(!failure,label+' successful batch');",
+    "    check(after[0][0].n===(protectedMode?max:start) && same(after[1],before[1]),label+' allocator and user history');",
+    "    check(same(after[2].filter(r=>r.id==='existing'),before[2]),label+' existing actor');",
+    "    const added=after[2].filter(r=>r.id!=='existing');",
+    "    check(added.length===size && added.every((r,i)=>r.id===rows[i].id&&r.x_name===rows[i].x_name&&r.icon_url===rows[i].icon_url&&r.approval_status==='imported'&&r.other_social_links==='[]'&&r.profile_text===null&&r.portfolio_contact===null&&r.youtube_channel_url===null&&r.creative_start_date===null&&r.version===(protectedMode?start+i+1:0)),label+' exact actor rows');",
+    "    const expectedHistory=before[3].concat(protectedMode?added.map(r=>({version:r.version,id:r.id,x_name:r.x_name,icon_url:r.icon_url})):[]);",
+    "    check(same(after[3],expectedHistory),label+' exact history');",
+    "    check(after[4].length===1&&same(after[4][0],processing?{...before[4][0],requested_by_user_id:'actor',updated_at:201}:{id:'new-queue',target_type:'users_index',target_id:'global',reason:'legacy_import_x_users',priority:'low',status:'pending',attempt_count:0,requested_by_user_id:'actor',created_at:100,updated_at:100,lease:null}),label+' queue lease and priority');",
+    "    check(same(after[5],[{id:'audit',ids:JSON.stringify(ids)}]),label+' audit ids');",
+    "    const metrics=[0,2,4].map(i=>({rowsRead:result[i].meta?.rows_read,rowsWritten:result[i].meta?.rows_written}));",
+    "    check(metrics.every(m=>Number.isSafeInteger(m.rowsRead)&&m.rowsRead>=0&&Number.isSafeInteger(m.rowsWritten)&&m.rowsWritten>0),label+' D1 metrics');",
+    "    cases.push({size,processing,mode,metrics});",
+    "  }",
+    "  return {cases,productionRowsScanned:0};",
+    "}",
     "async function probe(db) {",
     "  await run(db, 'CREATE TABLE IF NOT EXISTS u04a_user (id TEXT PRIMARY KEY, discord_id TEXT, name TEXT, active_x_user_id TEXT, image TEXT, actor_snapshot_version INTEGER NOT NULL DEFAULT 0)');",
     "  await run(db, 'CREATE TABLE IF NOT EXISTS u04a_x_users (id TEXT PRIMARY KEY, x_name TEXT NOT NULL, icon_url TEXT, approval_status TEXT NOT NULL DEFAULT \\'pending\\', actor_snapshot_version INTEGER NOT NULL DEFAULT 0)');",
@@ -833,6 +902,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const revisionIntegrity = await probeRevisionIntegrity(db);",
     "  const bulkAllocator = await probeBulkAllocator(db);",
     "  const protectedSequence = await probeProtectedSequence(db);",
+    "  const legacyActorImport = await probeLegacyActorImport(db);",
     "  // Exhaustion is terminal for this disposable fixture. Explicit RAISE(ABORT)",
     "  // must not be weakened by an outer OR IGNORE or OR FAIL statement.",
     "  const allocatorOut = [];",
@@ -854,7 +924,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const missingFailed = await batchFailed([db.prepare(\"UPDATE OR IGNORE u04a_x_users SET x_name='after-missing' WHERE id='u04a-x'\")]);",
     "  const missing = { failed: missingFailed, versions: await getVersions(), name: (await all(db, sourceSql, ['admin-1']))[0]?.x_name, rows: (await all(db, 'SELECT n FROM u04a_actor_sequence')).length };",
     "  const allocator = { fractionalRejected, oldVersions, atMaxSeq, maxToken, allocatorOut, overflowBatch, missing };",
-    "return { cases: casesOut, blobCanonicalJson: blobCase?.sourceJson ?? null, blobJson1FixtureMatches, json1, json1Error, staleChanges, staleCount, rollbackFailed, rollbackCount, abandonedCount, successRef, fenceOut, positive, interleaving, interleavingFence, interleavingFailure, interleavingFailureFence, immutableHistory, immutableHistoryFailureOut, immutableHistoryLifecycle, cleanupRace: { noFk: cleanupNoFk, fk: cleanupFk }, reader, leaseLifecycle, leaseOrphan, leaseExpiry, lateRollback, allocator, metrics, backfill, pendingBackfill, pendingScale, revisionIntegrity, bulkAllocator, protectedSequence };",
+    "return { cases: casesOut, blobCanonicalJson: blobCase?.sourceJson ?? null, blobJson1FixtureMatches, json1, json1Error, staleChanges, staleCount, rollbackFailed, rollbackCount, abandonedCount, successRef, fenceOut, positive, interleaving, interleavingFence, interleavingFailure, interleavingFailureFence, immutableHistory, immutableHistoryFailureOut, immutableHistoryLifecycle, cleanupRace: { noFk: cleanupNoFk, fk: cleanupFk }, reader, leaseLifecycle, leaseOrphan, leaseExpiry, lateRollback, allocator, metrics, backfill, pendingBackfill, pendingScale, revisionIntegrity, bulkAllocator, protectedSequence, legacyActorImport };",
     "}",
     "export default {",
     "  async fetch(request, env) {",
@@ -1120,6 +1190,19 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     assert.equal(protectedSequence.productionRowsScanned, 0);
     assert.ok(Number.isSafeInteger(protectedSequence.metrics.rowsRead) && protectedSequence.metrics.rowsRead >= 0);
     assert.ok(Number.isSafeInteger(protectedSequence.metrics.rowsWritten) && protectedSequence.metrics.rowsWritten > 0);
+    const legacyActorImport = body.legacyActorImport;
+    console.log('U04L_LEGACY_ACTOR_IMPORT ' + JSON.stringify(legacyActorImport));
+    assert.equal(legacyActorImport.productionRowsScanned, 0);
+    assert.equal(legacyActorImport.cases.length, 30);
+    assert.equal(new Set(legacyActorImport.cases.map(c=>[c.size,c.processing,c.mode].join('/'))).size, 30);
+    assert.equal(legacyActorImport.cases.filter(c=>c.rolledBack === true).length, 18);
+    assert.equal(legacyActorImport.cases.filter(c=>c.metrics?.length === 3).length, 12);
+    for (const c of legacyActorImport.cases.filter(c=>c.metrics)) {
+      for (const m of c.metrics) {
+        assert.ok(Number.isSafeInteger(m.rowsRead) && m.rowsRead >= 0);
+        assert.ok(Number.isSafeInteger(m.rowsWritten) && m.rowsWritten > 0);
+      }
+    }
     const allocator = body.allocator;
     assert.equal(allocator.fractionalRejected, true);
     assert.equal(allocator.atMaxSeq, Number.MAX_SAFE_INTEGER);
