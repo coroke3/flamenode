@@ -826,8 +826,9 @@ export function AdminSpreadsheetEditableGrid({
       if (value != null && value !== "") entries.push([c.name, value]);
     }
     const row = Object.fromEntries(entries);
-    if (Object.keys(row).length === 0 ||
-        primaryKeys.some(c => !Object.hasOwn(row, c))) {
+    // CURRENT rejects a whitespace-only PK before POST; reuse the same
+    // complete, nonblank own-key check as edit/delete without trimming values.
+    if (!primaryKey(row, primaryKeys)) {
       setNotice("追加する行の主キーを入力してください。");
       return;
     }

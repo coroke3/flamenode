@@ -123,6 +123,14 @@ test("MIG-0737 U01: row insert requires PK, never includes readonly secret colum
     await click(ui, "追加を保存");
     assert.equal(requests.length, 0);
     assert.match(ui.host.textContent, /主キーを入力/);
+    for (const blank of [" ", "\t", "\u3000", "\u00a0"]) {
+      await input(ui, "id", blank);
+      await click(ui, "追加を保存");
+      assert.equal(requests.length, 0, "whitespace-only PK must not reach POST");
+      assert.equal(refresh, 0);
+      assert.match(ui.host.textContent, /主キーを入力/);
+      assert.equal(ui.host.querySelector('[aria-label="新規行フォーム"] input').value, blank);
+    }
     await input(ui, "id", "v2");
     await click(ui, "追加を保存");
     assert.equal(refresh, 1);
@@ -699,6 +707,13 @@ test("MIG-0737 U01 insert wire: only own entered columns, complete composite key
       assert.equal(sent.length, 0, "missing own PK must stop before transport");
       assert.equal(refreshes, 0);
       assert.match(ui.host.textContent, /主キーを入力/);
+      for (const blank of ["  ", "\u3000", "\u00a0"]) {
+        await input(ui, special, blank);
+        await click(ui, "追加を保存");
+        assert.equal(sent.length, 0);
+        assert.equal(refreshes, 0);
+        assert.match(ui.host.textContent, /主キーを入力/);
+      }
       await input(ui, special, "  日本語😀  ");
       if (keys[0] === "id") await input(ui, optional, "optional entered");
       await click(ui, "追加を保存");
