@@ -339,6 +339,34 @@ export const JOBS = Object.freeze([
 export const jobById = id => JOBS.find(j => j.id === id);
 
 
+// Canonicalize method arguments before recording AND forwarding. Never let
+// a getter or custom serialization diverge from what the provider sees.
+function canonicalD1TraceMethodArgs(method, args) {
+  if (method === "all" || method === "run") {
+    if (args.length !== 0) throw Error("unsupported D1 trace method arguments");
+    return [];
+  }
+  if ((method !== "first" && method !== "raw") || args.length > 1)
+    throw Error("unsupported D1 trace method arguments");
+  const value = args[0];
+  if (value === undefined) return [];
+  if (method === "first") {
+    if (typeof value !== "string") throw Error("unsupported D1 first column");
+    return [value];
+  }
+  if (!value || typeof value !== "object" ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(value)))
+    throw Error("unsupported D1 raw options");
+  if (Reflect.ownKeys(value).some(key => key !== "columnNames"))
+    throw Error("unsupported D1 raw options");
+  const desc = Object.getOwnPropertyDescriptor(value, "columnNames");
+  if (!desc) return [{}];
+  if (!Object.hasOwn(desc, "value") ||
+      (desc.value !== undefined && typeof desc.value !== "boolean"))
+    throw Error("unsupported D1 raw columnNames");
+  return [desc.value === undefined ? {} : { columnNames: desc.value }];
+}
+
 /**
  * MIG-0610 T00a: strict, deterministic D1 trace replay primitive.
  * A caller must record traces from the SAME seeded synthetic job independently.
@@ -357,6 +385,10 @@ export function createStrictD1TraceReplay(trace) {
   let cursor = 0;
   let invalid = false;
   const reject = message => { invalid = true; throw Error(message); };
+  const guard = fn => {
+    try { return fn(); }
+    catch (error) { invalid = true; throw error; }
+  };
   const stmtMark = Symbol("D1 replay prepared");
   const normalized = value => {
     if (value === null) return ["null"];
@@ -367,9 +399,9 @@ export function createStrictD1TraceReplay(trace) {
     if (value instanceof ArrayBuffer) return ["bytes", [...new Uint8Array(value)]];
     return reject("unsupported D1 replay bind type");
   };
-  const binds = values => values.map(normalized);
+  const binds = values => guard(() => values.map(normalized));
   const encoded = value => JSON.stringify(value);
-  const step = signature => {
+  const step = signature => guard(() => {
     if (invalid) return reject("D1 replay previously invalidated");
     const item = trace[cursor];
     if (!item || !Object.hasOwn(item, "result") ||
@@ -378,20 +410,19 @@ export function createStrictD1TraceReplay(trace) {
     }
     cursor++;
     // No trace result may be mutated by a consumer and reused as a future response.
-    try { return structuredClone(item.result); }
-    catch (error) { invalid = true; throw error; }
-  };
+    return structuredClone(item.result);
+  });
   const prepared = (sql, values = []) => {
     if (typeof sql !== "string" || !sql) return reject("invalid D1 replay SQL");
     const desc = { sql, binds: binds(values) };
-    const invoke = (method, args = []) => Promise.resolve(step({ op: method, ...desc, args }));
+    const invoke = (method, args) => guard(() => Promise.resolve(step({ op: method, ...desc, args: canonicalD1TraceMethodArgs(method, args) })));
     const stmt = {
       [stmtMark]: desc,
       bind(...args) { return prepared(sql, args); },
-      first: column => invoke("first", column === undefined ? [] : [column]),
-      all: () => invoke("all"),
-      run: () => invoke("run"),
-      raw: options => invoke("raw", options === undefined ? [] : [options]),
+      first: (...args) => invoke("first", args),
+      all: (...args) => invoke("all", args),
+      run: (...args) => invoke("run", args),
+      raw: (...args) => invoke("raw", args),
     };
     return Object.freeze(stmt);
   };
@@ -436,6 +467,11 @@ export function createStrictD1TraceRecorder(realDb) {
   let pending = 0;
   let failed = false;
   const invalidate = message => { failed = true; throw Error(message); };
+  const guard = fn => {
+    if (failed) return invalidate("D1 trace recording already invalid");
+    try { return fn(); }
+    catch (error) { failed = true; throw error; }
+  };
   const normalized = value => {
     if (value === null) return ["null"];
     if (typeof value === "string") return ["str", value];
@@ -477,25 +513,27 @@ export function createStrictD1TraceRecorder(realDb) {
       throw error;
     });
   };
-  const prepared = (sql, args, original) => {
+  const prepared = (sql, binds, original) => {
     if (typeof sql !== "string" || !sql) return invalidate("invalid D1 replay SQL");
-    const descriptor = { sql, binds: args.map(normalized) };
-    const invoke = (method, methodArgs = []) => {
+    const descriptor = { sql, binds };
+    const invoke = (method, args) => guard(() => {
+      const methodArgs = canonicalD1TraceMethodArgs(method, args);
       if (typeof original[method] !== "function") return invalidate("unsupported D1 trace method " + method);
       return record({ op: method, ...descriptor, args: methodArgs },
         () => original[method](...methodArgs));
-    };
+    });
     return Object.freeze({
       [stmtMark]: { descriptor, original },
       bind(...values) {
-        values.map(normalized); // reject unsupported values before real DB I/O
-        try { return prepared(sql, values, original.bind(...values)); }
-        catch (error) { failed = true; throw error; }
+        return guard(() => {
+          const binds = values.map(normalized); // reject before provider I/O
+          return prepared(sql, binds, original.bind(...values));
+        });
       },
-      first(column) { return invoke("first", column === undefined ? [] : [column]); },
-      all() { return invoke("all"); },
-      run() { return invoke("run"); },
-      raw(options) { return invoke("raw", options === undefined ? [] : [options]); },
+      first(...args) { return invoke("first", args); },
+      all(...args) { return invoke("all", args); },
+      run(...args) { return invoke("run", args); },
+      raw(...args) { return invoke("raw", args); },
     });
   };
   const db = Object.freeze({

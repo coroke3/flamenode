@@ -595,6 +595,67 @@ test("MIG-0610 T00: caught mismatch permanently invalidates replay and recorded 
   assert.equal(recorder.snapshot().length, 1);
   try { recorder.db.batch([{}]); } catch { /* job may swallow the exception */ }
   assert.throws(() => recorder.snapshot(), /incomplete or failed/);
+
+  // Catching an argument/signature exception must never leave a valid trace.
+  const rawEntry = { request: { op: "raw", sql: "SELECT 1", binds: [], args: [{ columnNames: true }] }, result: [["value"], [1]] };
+  const cyclic = {}; cyclic.self = cyclic;
+  let hookCalls = 0;
+  const probes = [
+    db => db.prepare("SELECT 1").raw(cyclic),
+    db => db.prepare("SELECT 1").raw({ columnNames: 1n }),
+    db => db.prepare("SELECT 1").raw({ get columnNames() { hookCalls++; throw Error("getter"); } }),
+    db => db.prepare("SELECT 1").raw({ get columnNames() { hookCalls++; return true; } }),
+    db => db.prepare("SELECT 1").raw({ columnNames: false, toJSON() { hookCalls++; return { columnNames: true }; } }),
+    db => db.prepare("SELECT 1").raw({ columnNames: true, [Symbol("extra")]: true }),
+    db => db.prepare("SELECT 1").raw(true),
+    db => db.prepare("SELECT 1").raw({ columnNames: true }, {}),
+    db => db.prepare("SELECT 1").first(null),
+    db => db.prepare("SELECT 1").all(1),
+    db => db.prepare("SELECT 1").run(1),
+    db => { const b = new ArrayBuffer(1); structuredClone(b,{transfer:[b]}); return db.prepare("SELECT 1").bind(b).raw({columnNames:true}); },
+    db => { const b = new ArrayBuffer(1), v = new Uint8Array(b); structuredClone(b,{transfer:[b]}); return db.prepare("SELECT 1").bind(v).raw({columnNames:true}); },
+  ];
+  let providerCalls = 0;
+  const statement = {
+    bind() { providerCalls++; return this; },
+    first(column) { providerCalls++; return Promise.resolve(column ?? { value: 1 }); },
+    all() { providerCalls++; return Promise.resolve({ success: true, results: [] }); },
+    run() { providerCalls++; return Promise.resolve({ success: true }); },
+    raw(options) { providerCalls++; return Promise.resolve(options?.columnNames ? [["value"],[1]] : [[1]]); },
+  };
+  const provider = { prepare: () => statement, batch: async () => [], exec: async () => ({}) };
+  for (const probe of probes) {
+    const r = createStrictD1TraceReplay([rawEntry]);
+    await assert.rejects(async () => probe(r.db));
+    assert.equal(r.consumed(), 0);
+    await assert.rejects(async () => r.db.prepare("SELECT 1").raw({ columnNames: true }), /invalidated/);
+    assert.throws(() => r.assertExhausted(), /invalidated/);
+    const rec = createStrictD1TraceRecorder(provider);
+    const before = providerCalls;
+    await assert.rejects(async () => probe(rec.db));
+    assert.equal(providerCalls, before, "invalid args must not reach provider");
+    await assert.rejects(async () => rec.db.prepare("SELECT 1").raw({columnNames:true}), /already invalid/);
+    assert.throws(() => rec.snapshot(), /incomplete or failed/);
+  }
+  assert.equal(hookCalls, 0);
+  const poison = { ...rawEntry, request: { ...rawEntry.request, args: [cyclic] } };
+  const invalidTrace = createStrictD1TraceReplay([poison]);
+  await assert.rejects(async () => invalidTrace.db.prepare("SELECT 1").raw({columnNames:true}));
+  assert.throws(() => invalidTrace.assertExhausted(), /invalidated/);
+  for (const options of [undefined, {}, { columnNames: undefined }, {columnNames:false}, {columnNames:true}, Object.assign(Object.create(null),{columnNames:true})]) {
+    const rec = createStrictD1TraceRecorder(provider);
+    const actual = await rec.db.prepare("SELECT 1").raw(options);
+    const roundTrip = createStrictD1TraceReplay(rec.snapshot());
+    assert.deepEqual(await roundTrip.db.prepare("SELECT 1").raw(options), actual);
+    roundTrip.assertExhausted();
+  }
+  for (const column of [undefined, "value", ""]) {
+    const rec = createStrictD1TraceRecorder(provider);
+    const actual = await rec.db.prepare("SELECT 1").first(column);
+    const roundTrip = createStrictD1TraceReplay(rec.snapshot());
+    assert.deepEqual(await roundTrip.db.prepare("SELECT 1").first(column), actual);
+    roundTrip.assertExhausted();
+  }
 });
 
 test("MIG-0610 T00 replay snapshots caller trace before any measured operations", async () => {
