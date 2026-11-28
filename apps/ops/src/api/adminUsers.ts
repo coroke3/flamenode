@@ -40,7 +40,41 @@ export function usersListPath(query: UsersQuery = {}): string {
   return "/api/admin-read/users?" + params.toString();
 }
 
-/** A malformed 200 response must never be rendered as a privileged user list. */
+const USER_PAGE_SIZE = 50;
+const LINKED_X_LIMIT = 100;
+
+/** Match the Hono clampPage contract, including safe SQLite OFFSET. */
+function expectedUsersPage(rawPage: string | null | undefined): number {
+  const raw = Number(rawPage || "1");
+  const candidate = Math.floor(raw);
+  const offset = (candidate - 1) * USER_PAGE_SIZE;
+  return Number.isFinite(raw) && raw >= 1 && Number.isSafeInteger(candidate) &&
+    Number.isSafeInteger(offset) && offset >= 0 ? candidate : 1;
+}
+
+function validUserList(data: AdminUsersResponse, query: UsersQuery): boolean {
+  const view = normalizeUsersTab(query.view);
+  const q = view === "permissions" ? "" : query.q || "";
+  const status = view === "discord" ? query.status || "" : "";
+  const page = expectedUsersPage(view === "permissions" ? null : query.page);
+  if (data.view !== view || data.q !== q || data.status !== status ||
+      data.paging.page !== page || data.paging.pageSize !== USER_PAGE_SIZE ||
+      !Number.isSafeInteger(data.paging.total) || data.paging.total < 0) return false;
+  // Each view has a distinct result namespace. COUNT and rows share one
+  // Hono statement, so a late page cannot exceed its remaining capacity.
+  if (view !== "discord" && data.users.length !== 0 ||
+      view !== "xid" && data.xUsers.length !== 0 ||
+      view === "permissions" && data.paging.total !== 0) return false;
+  const rows = view === "discord" ? data.users : data.xUsers;
+  if (rows.length > USER_PAGE_SIZE ||
+      rows.length > Math.max(0, data.paging.total - (page - 1) * USER_PAGE_SIZE) ||
+      rows.some(row => !row.id) || new Set(rows.map(row => row.id)).size !== rows.length) return false;
+  return data.xUsers.every(row => Number.isSafeInteger(row.linked_auth_user_count) &&
+    Number.isSafeInteger(row.active_holder_count) && row.linked_auth_user_count >= 0 &&
+    row.active_holder_count >= 0 && row.active_holder_count <= row.linked_auth_user_count);
+}
+
+/** A malformed or misplaced 200 response must never be rendered as a privileged user list. */
 export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(path, init)) {
   return {
     async getUserEdit(id: string, signal?: AbortSignal): Promise<OpsResult<AdminUserEditResponse>> {
@@ -49,7 +83,14 @@ export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(pa
         "/api/admin-read/users/" + encodeURIComponent(id) + "/edit", signal);
       if (result.status !== "ok") return result;
       const parsed = AdminUserEditResponseSchema.safeParse(result.data);
-      return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
+      if (!parsed.success || parsed.data.user.id !== id) return { status: "unavailable" };
+      const { xUserIds, truncated } = parsed.data;
+      if (xUserIds.length > LINKED_X_LIMIT ||
+          (truncated && xUserIds.length !== LINKED_X_LIMIT) ||
+          xUserIds.some(x => !x) || new Set(xUserIds).size !== xUserIds.length) {
+        return { status: "unavailable" };
+      }
+      return { status: "ok", data: parsed.data };
     },
     async getUserDetail(id: string, signal?: AbortSignal): Promise<OpsResult<AdminUserDetailResponse>> {
       if (!id) return { status: "notFound" };
@@ -57,7 +98,8 @@ export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(pa
         "/api/admin-read/users/" + encodeURIComponent(id), signal);
       if (result.status !== "ok") return result;
       const parsed = AdminUserDetailResponseSchema.safeParse(result.data);
-      return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
+      return parsed.success && parsed.data.user.id === id
+        ? { status: "ok", data: parsed.data } : { status: "unavailable" };
     },
     async getUsers(query: UsersQuery = {}, signal?: AbortSignal): Promise<UsersReadResult> {
       if (normalizeUsersTab(query.view) === "links") {
@@ -66,7 +108,8 @@ export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(pa
       const result = await getJson<unknown>(fetchFn, usersListPath(query), signal);
       if (result.status !== "ok") return result;
       const parsed = AdminUsersResponseSchema.safeParse(result.data);
-      return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
+      return parsed.success && validUserList(parsed.data, query)
+        ? { status: "ok", data: parsed.data } : { status: "unavailable" };
     },
   };
 }

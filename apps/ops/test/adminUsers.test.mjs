@@ -65,6 +65,42 @@ test("MIG-0731 U01: GET validates untrusted response and rejects malformed/denie
   assert.deepEqual(await denied.getUsers({}), { status: "anonymous" });
 });
 
+test("MIG-0731 U01: list receipts match the exact Hono view, search and page capacity", async () => {
+  const read = (body, query) => createAdminUsersApi(async () => response(200, body)).getUsers(query);
+  const query = { q: "test", status: "admin", page: "3.8" };
+  const base = { ...fixture, status: "admin", paging: { page: 3, pageSize: 50, total: 101 } };
+  const rows = n => Array.from({ length: n }, (_, i) => ({ ...fixture.users[0], id: "u-" + i }));
+  assert.equal((await read(base, query)).status, "ok");
+  for (const patch of [
+    { view: "permissions" }, { q: "other" }, { status: "" },
+    { paging: { ...base.paging, page: 2 } },
+    { paging: { ...base.paging, pageSize: 100 } },
+    { paging: { ...base.paging, total: 100 } },
+    { paging: { ...base.paging, total: 101.5 } },
+    { paging: { ...base.paging, total: Number.MAX_SAFE_INTEGER + 1 } },
+    { users: rows(2) },
+    { paging: { ...base.paging, total: 151 }, users: rows(51) },
+    { paging: { ...base.paging, total: 150 }, users: [base.users[0], base.users[0]] },
+    { users: [{ ...base.users[0], id: "" }] },
+  ]) assert.deepEqual(await read({ ...base, ...patch }, query), { status: "unavailable" });
+  assert.equal((await read({ ...base, users: [], paging: { ...base.paging, total: 99 } }, query)).status, "ok");
+  assert.equal((await read(fixture, { q: "test", page: "9999999999999999999" })).status, "ok");
+  const permissions = { ...fixture, view: "permissions", q: "", users: [], paging: { page: 1, pageSize: 50, total: 0 } };
+  assert.equal((await read(permissions, { view: "permissions", q: "ignored", status: "ignored", page: "9" })).status, "ok");
+  assert.deepEqual(await read({ ...permissions, users: fixture.users }, { view: "permissions" }), { status: "unavailable" });
+  const x = { id: "x1", x_name: "X", icon_url: null, approval_status: "approved",
+    primary_auth_user_id: null, primary_auth_user_name: null, linked_auth_user_count: 2, active_holder_count: 1 };
+  const xid = { ...fixture, view: "xid", users: [], xUsers: [x] };
+  assert.equal((await read(xid, { view: "xid", q: "test", status: "ignored" })).status, "ok");
+  assert.deepEqual(await read({ ...xid, users: fixture.users }, { view: "xid", q: "test" }), { status: "unavailable" });
+  for (const patch of [{ linked_auth_user_count: -1 }, { active_holder_count: 0.5 },
+    { active_holder_count: 3 }, { linked_auth_user_count: Number.MAX_SAFE_INTEGER + 1 }]) {
+    assert.deepEqual(await read({ ...xid, xUsers: [{ ...x, ...patch }] }, { view: "xid", q: "test" }),
+      { status: "unavailable" });
+  }
+  assert.deepEqual(await read({ ...fixture, xUsers: [x] }, { q: "test" }), { status: "unavailable" });
+});
+
 test("MIG-0731 U01: permissions preserve repeated checkbox keys as JSON arrays", () => {
   assert.deepEqual(permissionsPayload(new Set(["members", "title"]), new Set(["chapters"])), {
     default_editable_fields: ["title", "members"],
@@ -98,11 +134,11 @@ test("MIG-0731 U02a: detail GET uses authorized no-store API and rejects malform
   const seen = [];
   const api = createAdminUsersApi(async (path, init) => {
     seen.push({ path, init });
-    return response(200, detailFixture);
+    return response(200, { ...detailFixture, user: { ...detailFixture.user, id: "u/1" } });
   });
   const result = await api.getUserDetail("u/1");
   assert.equal(result.status, "ok");
-  assert.equal(result.data.user.id, "u1");
+  assert.equal(result.data.user.id, "u/1");
   assert.equal(seen[0].path, "/api/admin-read/users/u%2F1");
   assert.equal(seen[0].init.credentials, "same-origin");
   assert.equal(seen[0].init.cache, "no-store");
@@ -140,7 +176,7 @@ test("MIG-0731 U02b: authorized edit DTO GET is fail-closed and no-store", async
   };
   const calls = [];
   const api = createAdminUsersApi(async (path, init) => {
-    calls.push({ path, init }); return response(200, edit);
+    calls.push({ path, init }); return response(200, { ...edit, user: { ...edit.user, id: "user/1" } });
   });
   const result = await api.getUserEdit("user/1");
   assert.equal(result.status, "ok");
@@ -161,6 +197,27 @@ test("MIG-0731 U02b: authorized edit DTO GET is fail-closed and no-store", async
     assert.ok(markup.includes(label), label);
   }
 });
+test("MIG-0731 U02: detail/edit receipts require exact ID and bounded unique linked X IDs", async () => {
+  const read = (body) => createAdminUsersApi(async () => response(200, body));
+  for (const id of ["other", "U1", "u1 "]) {
+    assert.deepEqual(await read(detailFixture).getUserDetail(id), { status: "unavailable" });
+  }
+  assert.equal((await read(detailFixture).getUserDetail("u1")).status, "ok");
+  const base = { user: { id: "u1", name: "Tester", role: "user", is_banned: 0,
+    can_create_events: 1, is_notification_enabled: 1 }, xUserIds: ["x1"], truncated: false };
+  for (const id of ["other", "U1", "u1 "]) {
+    assert.deepEqual(await read(base).getUserEdit(id), { status: "unavailable" });
+  }
+  const ids = Array.from({ length: 100 }, (_, i) => "x-" + i);
+  for (const patch of [{ xUserIds: [] }, { xUserIds: ids }, { xUserIds: ids, truncated: true }]) {
+    assert.equal((await read({ ...base, ...patch }).getUserEdit("u1")).status, "ok");
+  }
+  for (const patch of [{ xUserIds: [...ids, "extra"] }, { xUserIds: ["x1", "x1"] },
+    { xUserIds: [""] }, { truncated: true }, { xUserIds: [], truncated: true }]) {
+    assert.deepEqual(await read({ ...base, ...patch }).getUserEdit("u1"), { status: "unavailable" });
+  }
+});
+
 test("MIG-0731 U02b: writes preserve exact Hono routes, JSON keys and fail-closed errors", async () => {
   const calls = [];
   const actions = createAdminUserEditMutations(async (path, init) => {
