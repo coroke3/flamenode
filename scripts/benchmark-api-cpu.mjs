@@ -2492,6 +2492,8 @@ const INSPECTOR_COMMAND_TIMEOUT_MS = 10_000;
 const INSPECTOR_DISCOVERY_TIMEOUT_MS = 5_000;
 const BENCHMARK_REQUEST_TIMEOUT_MS = 30_000;
 const WORKER_EXIT_TIMEOUT_MS = 10_000;
+// Report provenance commands run outside measured requests; a failed child cannot erase the receipts.
+const DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS = { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 };
 
 export async function fetchWithDeadline(url, init = {}, options = {}) {
   const timeoutMs = options.timeoutMs ?? BENCHMARK_REQUEST_TIMEOUT_MS;
@@ -2997,6 +2999,7 @@ async function createWranglerTarget(plan, opts) {
     cpuSource: `V8 sampling profiler (${SAMPLING_US}us interval, non-idle samples) attached to wrangler dev --local (workerd) via inspector; local D1/R2 SIMULATOR CPU INCLUDED (--d1 sim); local, not production`,
     supportsCold: true,
     ...(opts.operationModeKv === true ? {
+      diagnosticToolVersionReceipt: () => spawnSync(process.execPath, [wranglerBin, "--version"], DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS),
       seedOperationModeKv: async (fixture, { reset = true } = {}) => {
         const response = await post("/__bench/operation-mode-kv-seed?reset=" + (reset ? "1" : "0"), fixture.raw, "PUT");
         requireBenchmarkControl(response, "operation-mode-kv-seed");
@@ -3060,8 +3063,7 @@ async function createWranglerTarget(plan, opts) {
 // --------------------------------------------------------------------- runner
 function tag(prefix, n) { return `${prefix}${n.toString(36)}`; }
 
-export async function runScenario(target, sc, opts, state) {
-  const samples = [];
+export async function runScenario(target, sc, opts, state, samples = []) {
   const note = (kind, spec, r, cpuMs) => samples.push({
     kind, cpuMs, status: r.status, bytes: r.bytes, d1: r.d1, d1RowsReturned: r.d1RowsReturned, d1PerQueryRows: r.d1PerQueryRows, cacheState: r.cacheState ?? null,
     unexpected: !spec.expect.includes(r.status) || r.replayStatusMismatch === true || r.replayRowsMismatch === true || (spec.expectCache != null && r.cacheState !== spec.expectCache) || r.bodyReuseMismatch === true || r.responseBodyMismatch === true || (hasResponseExpectation(spec) && r.responseBodyMismatch !== false),
@@ -3223,55 +3225,71 @@ export async function collectOperationModeKvSamples(target, fixture, opts, { clo
     }
     return !sample.unexpected;
   };
-  let lastWarmBuild = null;
-  let previousAnchor = null;
-  for (let i = 0; i < opts.warmup + opts.samples; i++) {
-    const warmup = i < opts.warmup;
-    const seed = await target.seedOperationModeKv(fixture, { reset: true });
-    const start = clock();
-    const miss = await target.run(spec);
-    const missComplete = clock();
-    // Between rounds: previous expiry receipt GET, seed PUT, then miss GET.
-    // A reset of the ordinal or a build change must not pass as warm evidence.
-    const seedValid = seed?.reset === true && buildValid(seed)
-      && Number.isSafeInteger(seed.requestOrdinal) && seed.requestOrdinal > 0;
-    const continuous = seedValid && buildValid(miss)
-      && miss.workerBuild === seed.workerBuild
-      && miss.requestOrdinal === seed.requestOrdinal + 1
-      && (previousAnchor === null || (seed.workerBuild === previousAnchor.workerBuild
-        && seed.requestOrdinal === previousAnchor.requestOrdinal + 2));
-    if (!accept(makeSample("miss", miss, seed, continuous), warmup)) return finish("STOP_RECEIPT");
-    lastWarmBuild = miss.workerBuild;
-    const hit = await target.run(spec);
-    const hitElapsed = clock() - start;
-    if (!accept(makeSample("hit", hit, seed, follows(miss, hit) && Number.isFinite(hitElapsed) && hitElapsed >= 0 && hitElapsed < 30_000, hitElapsed), warmup)) return finish("STOP_RECEIPT");
-    // No reset, seed or reload between hit and expiry. Wait real elapsed time;
-    // an early timer, restart or hidden request cannot count as expiry.
-    await pause(31_000);
-    const elapsed = clock() - missComplete;
-    const expired = await target.run(spec);
-    if (!accept(makeSample("expiry", expired, seed, follows(hit, expired) && Number.isFinite(elapsed) && elapsed >= 30_000, elapsed), warmup)) return finish("STOP_RECEIPT");
-    previousAnchor = expired;
-  }
-  if (!opts.skipCold) {
-    for (let i = 0; i < opts.coldSamples; i++) {
-      const seed = await target.seedOperationModeKv(fixture, { reset: false });
-      const seedContinuous = seed?.reset === false && buildValid(seed)
-        && Number.isSafeInteger(seed.requestOrdinal) && seed.requestOrdinal > 0
-        && previousAnchor !== null && seed.workerBuild === previousAnchor.workerBuild
-        && seed.requestOrdinal === previousAnchor.requestOrdinal + 2;
-      const result = await target.runFirstRequest(spec, null);
-      const fresh = seedContinuous && buildValid(result) && result.workerBuild !== seed.workerBuild
-        && result.workerBuild !== lastWarmBuild
-        && result.coldGeneration === result.workerBuild && !generations.has(result.workerBuild)
-        && result.isFirstIsolateRequest === true && result.requestOrdinal === 1
-        && Number.isSafeInteger(result.coldProcessId) && result.coldProcessId > 0;
-      if (fresh) generations.add(result.workerBuild);
-      if (!accept(makeSample("cold", result, seed, fresh), false)) return finish("STOP_COLD");
-      previousAnchor = result;
+  // The report keeps only bounded stage metadata, never exception text or a
+  // fabricated receipt for the failed request. A broken run is not retried.
+  let stage = "warm-seed", round = 0;
+  try {
+    let lastWarmBuild = null;
+    let previousAnchor = null;
+    for (let i = 0; i < opts.warmup + opts.samples; i++) {
+      round = i;
+      const warmup = i < opts.warmup;
+      stage = "warm-seed";
+      const seed = await target.seedOperationModeKv(fixture, { reset: true });
+      const start = clock();
+      stage = "warm-miss";
+      const miss = await target.run(spec);
+      const missComplete = clock();
+      // Between rounds: previous expiry receipt GET, seed PUT, then miss GET.
+      // A reset of the ordinal or a build change must not pass as warm evidence.
+      const seedValid = seed?.reset === true && buildValid(seed)
+        && Number.isSafeInteger(seed.requestOrdinal) && seed.requestOrdinal > 0;
+      const continuous = seedValid && buildValid(miss)
+        && miss.workerBuild === seed.workerBuild
+        && miss.requestOrdinal === seed.requestOrdinal + 1
+        && (previousAnchor === null || (seed.workerBuild === previousAnchor.workerBuild
+          && seed.requestOrdinal === previousAnchor.requestOrdinal + 2));
+      if (!accept(makeSample("miss", miss, seed, continuous), warmup)) return finish("STOP_RECEIPT");
+      lastWarmBuild = miss.workerBuild;
+      stage = "warm-hit";
+      const hit = await target.run(spec);
+      const hitElapsed = clock() - start;
+      if (!accept(makeSample("hit", hit, seed, follows(miss, hit) && Number.isFinite(hitElapsed) && hitElapsed >= 0 && hitElapsed < 30_000, hitElapsed), warmup)) return finish("STOP_RECEIPT");
+      // No reset, seed or reload between hit and expiry. Wait real elapsed time;
+      // an early timer, restart or hidden request cannot count as expiry.
+      stage = "warm-expiry-wait";
+      await pause(31_000);
+      const elapsed = clock() - missComplete;
+      stage = "warm-expiry";
+      const expired = await target.run(spec);
+      if (!accept(makeSample("expiry", expired, seed, follows(hit, expired) && Number.isFinite(elapsed) && elapsed >= 30_000, elapsed), warmup)) return finish("STOP_RECEIPT");
+      previousAnchor = expired;
     }
+    if (!opts.skipCold) {
+      for (let i = 0; i < opts.coldSamples; i++) {
+        round = i;
+        stage = "cold-seed";
+        const seed = await target.seedOperationModeKv(fixture, { reset: false });
+        const seedContinuous = seed?.reset === false && buildValid(seed)
+          && Number.isSafeInteger(seed.requestOrdinal) && seed.requestOrdinal > 0
+          && previousAnchor !== null && seed.workerBuild === previousAnchor.workerBuild
+          && seed.requestOrdinal === previousAnchor.requestOrdinal + 2;
+        stage = "cold-request";
+        const result = await target.runFirstRequest(spec, null);
+        const fresh = seedContinuous && buildValid(result) && result.workerBuild !== seed.workerBuild
+          && result.workerBuild !== lastWarmBuild
+          && result.coldGeneration === result.workerBuild && !generations.has(result.workerBuild)
+          && result.isFirstIsolateRequest === true && result.requestOrdinal === 1
+          && Number.isSafeInteger(result.coldProcessId) && result.coldProcessId > 0;
+        if (fresh) generations.add(result.workerBuild);
+        if (!accept(makeSample("cold", result, seed, fresh), false)) return finish("STOP_COLD");
+        previousAnchor = result;
+      }
+    }
+    return finish(null);
+  } catch {
+    return { ...finish("STOP_EXCEPTION"), failure: { stage, round } };
   }
-  return finish(null);
 }
 
 export function operationModeKvBaseline(samples, expected, resolutionMs) {
@@ -3310,6 +3328,68 @@ export function summarizeOperationModeKvDiagnostic(collected, pre, post, opts, r
   return { kinds, warmMax, upper, verdict, migrationAcceptance: false, productionAcceptance: false };
 }
 
+// Keep completed rows reachable when a request or cleanup throws. This is
+// a local diagnostic receipt, not a claim that the target was healthy.
+export async function runOperationModeKvDiagnostic(target, baseline, fixture, opts, timing) {
+  const state = { tagSeq: 0 };
+  const preRows = [], postRows = [];
+  let collected = { samples: [], warmupFailures: [], warmupReceipts: [], stopReason: null };
+  let stage = "pre-baseline";
+  try {
+    await runScenario(target, baseline, opts, state, preRows);
+    if (!operationModeKvBaseline(preRows, opts.samples, target.resolutionMs).quiet) {
+      collected.stopReason = "STOP_BASELINE";
+    } else {
+      stage = "collect";
+      collected = await collectOperationModeKvSamples(target, fixture, opts, timing);
+      // A broken transport/collector must not start another request.
+      if (collected.stopReason !== "STOP_EXCEPTION") {
+        stage = "post-baseline";
+        await runScenario(target, baseline, opts, state, postRows);
+      }
+    }
+  } catch {
+    collected.stopReason ||= "STOP_EXCEPTION";
+    collected.cliFailure = { stage };
+  } finally {
+    try { await target.close(); }
+    catch {
+      collected.stopReason ||= "STOP_EXCEPTION";
+      collected.cleanupFailed = true;
+    }
+  }
+  // Apply the final observed profiler resolution to both baselines.
+  const pre = operationModeKvBaseline(preRows, opts.samples, target.resolutionMs);
+  const post = postRows.length ? operationModeKvBaseline(postRows, opts.samples, target.resolutionMs) : null;
+  return { collected, baseline: { pre, post, preRows, postRows } };
+}
+
+function readOperationModeKvCommand(run, valid) {
+  try {
+    const r = run();
+    if (r?.error || r?.status !== 0 || r.signal !== null || typeof r.stdout !== "string") return null;
+    const value = r.stdout.trim();
+    return valid(value) ? value : null;
+  } catch { return null; }
+}
+
+export function readOperationModeKvCommit(run) {
+  return readOperationModeKvCommand(run, value => /^[a-f0-9]{40}$/.test(value));
+}
+
+export function operationModeKvReportProvenance(collected, commitAtStart, readCommit, readVersion) {
+  const commit = readOperationModeKvCommit(readCommit);
+  const wrangler = readOperationModeKvCommand(readVersion, value => value.length > 0 && Buffer.byteLength(value, "utf8") <= 64 * 1024);
+  const provenanceFailures = [];
+  if (commitAtStart === null) provenanceFailures.push("git-start");
+  if (commit === null) provenanceFailures.push("git-end");
+  if (commitAtStart !== null && commit !== null && commitAtStart !== commit) provenanceFailures.push("git-head-changed");
+  if (wrangler === null) provenanceFailures.push("wrangler-version");
+  // Preserve an earlier measurement/cleanup STOP; retain the completed rows.
+  if (provenanceFailures.length) collected.stopReason ||= "STOP_PROVENANCE";
+  return { commit, commitAtStart, wrangler, provenanceFailures };
+}
+
 async function runOperationModeKvCli(plan, opts) {
   const fixture = buildOperationModeMirrorFixture(opts.operationModeKvCase);
   const label = "LOCAL NATIVE KV DIAGNOSTIC ONLY — NOT MIG-0639 / PRODUCTION ACCEPTANCE";
@@ -3319,33 +3399,21 @@ async function runOperationModeKvCli(plan, opts) {
       coldSamples: opts.skipCold ? 0 : opts.coldSamples, expiryWaitMs: 31000 }, null, 2));
     return;
   }
+  const readCommit = () => spawnSync("git", ["rev-parse", "HEAD"], { ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd: REPO_ROOT });
+  const commitAtStart = readOperationModeKvCommit(readCommit);
   const scannerPath = path.join(REPO_ROOT, "apps/api/src/routes/live/operationMode.ts");
   const scannerBlobSha = assertOperationModeScannerSource(fs.readFileSync(scannerPath));
+  const baselineScenario = buildScenarios(plan).find(s => s.id === "BASELINE");
   const target = await createWranglerTarget(plan, opts);
-  const baseline = buildScenarios(plan).find(s => s.id === "BASELINE");
-  const state = { tagSeq: 0 };
-  let pre = null, post = null;
-  let collected = { samples: [], warmupFailures: [], warmupReceipts: [], stopReason: null };
-  let preRows = [], postRows = [];
-  try {
-    preRows = await runScenario(target, baseline, opts, state);
-    pre = operationModeKvBaseline(preRows, opts.samples, target.resolutionMs);
-    if (!pre.quiet) collected.stopReason = "STOP_BASELINE";
-    else {
-      collected = await collectOperationModeKvSamples(target, fixture, opts);
-      postRows = await runScenario(target, baseline, opts, state);
-      // Final observed profiler resolution applies to BOTH baselines.
-      pre = operationModeKvBaseline(preRows, opts.samples, target.resolutionMs);
-      post = operationModeKvBaseline(postRows, opts.samples, target.resolutionMs);
-    }
-  } finally { await target.close(); }
-  const summary = summarizeOperationModeKvDiagnostic(collected, pre, post, opts, target.resolutionMs, process.platform);
-  const report = { meta: { label, workload, operationModeScannerBlobSha: scannerBlobSha, commit: spawnSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).stdout.trim(),
-    platform: process.platform, node: process.version, wrangler: target.toolVersions?.() ?? null, cpuSource: target.cpuSource,
+  const { collected, baseline } = await runOperationModeKvDiagnostic(target, baselineScenario, fixture, opts);
+  const provenance = operationModeKvReportProvenance(collected, commitAtStart, readCommit, target.diagnosticToolVersionReceipt);
+  const summary = summarizeOperationModeKvDiagnostic(collected, baseline.pre, baseline.post, opts, target.resolutionMs, process.platform);
+  const report = { meta: { label, workload, operationModeScannerBlobSha: scannerBlobSha, ...provenance,
+    platform: process.platform, node: process.version, cpuSource: target.cpuSource,
     resolutionMs: target.resolutionMs, calibration: target.calibration, samplesPerPhase: opts.samples,
     warmupDiscarded: opts.warmup, coldSamplesRequested: opts.skipCold ? 0 : opts.coldSamples,
     expiryWaitMs: 31000, localNativeKv: true, migrationAcceptance: false, productionAcceptance: false },
-    baseline: { pre, post, preRows, postRows }, summary, ...collected };
+    baseline, summary, ...collected };
   console.log(JSON.stringify(report, null, 2));
   if (opts.out) fs.writeFileSync(opts.out, JSON.stringify(report, null, 2));
   if (summary.verdict !== "LOCAL_DIAGNOSTIC_WITHIN_S2") process.exitCode = 2;

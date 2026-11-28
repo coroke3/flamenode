@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
-  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic,
+  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, createReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
@@ -178,8 +178,11 @@ test("MIG-0639 native KV runner separates reset miss, warm hit, elapsed expiry a
   const fixture = buildOperationModeMirrorFixture("malformed-tail:65537");
   const body = JSON.stringify(fixture.expected), sha = "a".repeat(64);
   const opts = { samples: 2, warmup: 1, coldSamples: 2, skipCold: false };
-  function fake({ early = false, bad = null, discontinuity = null, atRound = 2 } = {}) {
+  function fake({ early = false, bad = null, discontinuity = null, atRound = 2, fault = null, baselineAt = null, closeFail = false } = {}) {
     let t = 0, build = 0, ordinal = 0, phase = 0, seeds = 0, round = 0;
+    let coldRound = -1, baselineRuns = 0, closes = 0;
+    const fail = () => { throw new Error("synthetic private exception marker"); };
+    const maybeFail = (stage, i) => { if (fault?.stage === stage && fault.round === i) fail(); };
     const make = kind => {
       ordinal += 1;
       const n = ordinal;
@@ -208,23 +211,36 @@ test("MIG-0639 native KV runner separates reset miss, warm hit, elapsed expiry a
             if (discontinuity === "jump") ordinal += 9;
           }
         }
+        if (!reset) coldRound++;
+        maybeFail(reset ? "warm-seed" : "cold-seed", reset ? round - 1 : coldRound);
         ordinal++; seeds++;
         const seed = { bytes: fixture.bytes, sha256: sha, reset, workerBuild: "b" + build, requestOrdinal: ordinal };
         if (bad === "seed-build" || (!reset && bad === "cold-seed-build")) seed.workerBuild = "";
         if (bad === "seed-ordinal" || (!reset && bad === "cold-seed-ordinal")) seed.requestOrdinal = 0;
         return seed;
       },
-      run: async () => {
+      record: async () => null,
+      close: async () => { closes++; if (closeFail) fail(); },
+      run: async spec => {
+        if (!spec.operationModeKv) {
+          if (++baselineRuns === baselineAt) fail();
+          ordinal++;
+          return { status: 200, bytes: 1, cpuMs: 1 };
+        }
         const kind = ["miss", "hit", "expiry"][phase++];
+        maybeFail("warm-" + kind, round - 1);
         return make(kind);
       },
       runFirstRequest: async () => {
+        maybeFail("cold-request", coldRound);
         build++; ordinal = 0;
         const result = make("miss");
         return { ...result, coldGeneration: result.workerBuild, coldProcessId: build, isFirstIsolateRequest: bad !== "cold" };
       },
     };
-    return { target, clock: () => t, pause: async ms => { t += early ? 100 : ms; }, seeds: () => seeds };
+    target.resolutionMs = .1;
+    return { target, clock: () => t, pause: async ms => { maybeFail("warm-expiry-wait", round - 1); t += early ? 100 : ms; },
+      seeds: () => seeds, baselineRuns: () => baselineRuns, closes: () => closes };
   }
   const m = fake();
   const out = await collectOperationModeKvSamples(m.target, fixture, opts, m);
@@ -291,6 +307,108 @@ test("MIG-0639 native KV runner separates reset miss, warm hit, elapsed expiry a
       }
     }
   }
+  // Preserve real completed receipts, never a fake receipt for the failed call.
+  const faults = [];
+  for (let round = 0; round < 3; round++) {
+    for (const [stage, completed] of [["warm-seed",0],["warm-miss",0],["warm-hit",1],["warm-expiry-wait",2],["warm-expiry",2]]) {
+      faults.push({ stage, round, completed: 3 * round + completed });
+    }
+  }
+  for (let round = 0; round < 2; round++) {
+    for (const stage of ["cold-seed","cold-request"]) faults.push({ stage, round, completed: 9 + round });
+  }
+  const baseline = { kinds: Object.fromEntries(["normal","limit","invalid"].map(k => [k, () => ({ expect: [200] })])) };
+  for (const { stage, round, completed } of faults) {
+    const f = fake({ fault: { stage, round } });
+    const result = await runOperationModeKvDiagnostic(f.target, baseline, fixture, opts, f);
+    const r = result.collected;
+    assert.equal(r.stopReason, "STOP_EXCEPTION");
+    assert.deepEqual(r.failure, { stage, round });
+    assert.equal(r.warmupReceipts.length, Math.min(3, completed));
+    assert.equal(r.samples.length, Math.max(0, completed - 3));
+    assert.equal(r.warmupFailures.length, 0);
+    assert.equal(f.baselineRuns(), 9, "no post-baseline on broken collector");
+    assert.equal(f.closes(), 1);
+    assert.equal(result.baseline.preRows.length, 6);
+    assert.equal(result.baseline.post, null);
+    const saved = JSON.parse(JSON.stringify(result));
+    assert.equal(JSON.stringify(saved).includes("synthetic private exception marker"), false);
+    for (const row of [...saved.collected.warmupReceipts, ...saved.collected.samples]) {
+      const e = { ...row, ...row.receipt };
+      assert.equal(operationModeKvEvidenceMismatch(fixture, row.seed, e, row.requestOrdinal, row.kind), false);
+      assert.equal(operationModeBannerReceiptMismatch(fixture, e, row.kind === "cold" ? "miss" : row.kind), false);
+    }
+    const summary = summarizeOperationModeKvDiagnostic(r, result.baseline.pre, result.baseline.post, opts, .1, "linux");
+    assert.equal(summary.verdict, "STOP_EXCEPTION");
+    assert.equal(summary.migrationAcceptance, false);
+    assert.equal(summary.productionAcceptance, false);
+  }
+  const normal = fake(), normalReport = await runOperationModeKvDiagnostic(normal.target, baseline, fixture, opts, normal);
+  assert.equal(normalReport.collected.stopReason, null);
+  assert.equal(normalReport.baseline.pre.quiet, true);
+  assert.equal(normalReport.baseline.post.quiet, true);
+  assert.equal(normalReport.baseline.preRows.length, 6);
+  assert.equal(normalReport.baseline.postRows.length, 6);
+  assert.equal(normalReport.collected.samples.length, 8);
+  assert.equal(normalReport.collected.warmupReceipts.length, 3);
+  assert.equal(normal.closes(), 1);
+  for (const baselineAt of [1,2,3,4,9,10,11,12,13,18]) {
+    const f = fake({ baselineAt, closeFail: true });
+    const result = await runOperationModeKvDiagnostic(f.target, baseline, fixture, opts, f);
+    const pre = baselineAt <= 9;
+    const completed = (baselineAt - 1) % 9;
+    const retained = Math.floor(completed / 3) * 2 + Math.max(0, completed % 3 - 1);
+    assert.equal(result.collected.stopReason, "STOP_EXCEPTION");
+    assert.deepEqual(result.collected.cliFailure, { stage: pre ? "pre-baseline" : "post-baseline" });
+    assert.equal(result.collected.cleanupFailed, true);
+    assert.equal(result.baseline.preRows.length, pre ? retained : 6);
+    assert.equal(result.baseline.postRows.length, pre ? 0 : retained);
+    assert.equal(result.collected.samples.length, pre ? 0 : 8);
+    assert.equal(f.closes(), 1);
+  }
+  for (const [input, stop] of [[{bad:"miss",closeFail:true},"STOP_RECEIPT"],[{bad:"cold",closeFail:true},"STOP_COLD"],[{closeFail:true},"STOP_EXCEPTION"]]) {
+    const f = fake(input), result = await runOperationModeKvDiagnostic(f.target, baseline, fixture, opts, f);
+    assert.equal(result.collected.stopReason, stop);
+    assert.equal(result.collected.cleanupFailed, true);
+    assert.equal(result.baseline.postRows.length, 6);
+    assert.equal(f.closes(), 1);
+  }
+
+});
+
+test("MIG-0639 native KV report provenance preserves completed receipts and fails closed", () => {
+  const sha = "a".repeat(40), other = "b".repeat(40);
+  const ok = stdout => () => ({ status: 0, signal: null, stdout });
+  const good = ok(sha + "\n"), version = ok("4.0.0\n");
+  const samples = [{ kind: "miss", cpuMs: 1 }];
+  for (const [head, readHead, readVersion, expected, prior] of [
+    [sha, good, version, [], null],
+    [null, good, version, ["git-start"], null],
+    [sha, ok(other), version, ["git-head-changed"], null],
+    [sha, ok(""), version, ["git-end"], null],
+    [sha, ok("not-a-sha"), version, ["git-end"], null],
+    [sha, () => ({ status: 1, signal: null, stdout: sha }), version, ["git-end"], null],
+    [sha, () => ({ status: null, signal: "SIGKILL", stdout: sha }), version, ["git-end"], null],
+    [sha, () => { throw Error("private git error"); }, version, ["git-end"], null],
+    [sha, good, () => ({ status: null, signal: null, stdout: null, error: Error("private spawn error") }), ["wrangler-version"], null],
+    [sha, good, ok(" "), ["wrangler-version"], null],
+    [sha, good, ok("x".repeat(65537)), ["wrangler-version"], null],
+    [null, ok("bad"), () => { throw Error("private version error"); }, ["git-start", "git-end", "wrangler-version"], "STOP_RECEIPT"],
+  ]) {
+    const collected = { samples, warmupFailures: [], stopReason: prior };
+    const receipt = operationModeKvReportProvenance(collected, head, readHead, readVersion);
+    assert.deepEqual(receipt.provenanceFailures, expected);
+    assert.equal(collected.stopReason, prior ?? (expected.length ? "STOP_PROVENANCE" : null));
+    assert.equal(collected.samples, samples);
+    assert.equal(JSON.stringify(receipt).includes("private"), false);
+    assert.equal(receipt.commitAtStart, head);
+  }
+  // Real subprocess status, output and timeout, not just fabricated spawn receipts.
+  const child = (code, timeout = 5000) => () => spawnSync(process.execPath, ["-e", code], { encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 64 * 1024 });
+  assert.equal(readOperationModeKvCommit(child(`console.log(${JSON.stringify(sha)})`)), sha);
+  assert.equal(readOperationModeKvCommit(child(`console.log(${JSON.stringify(sha)}); process.exitCode=1`)), null);
+  assert.equal(readOperationModeKvCommit(child(`console.log(${JSON.stringify(sha)}); setInterval(()=>{},1000)`, 500)), null);
+  assert.equal(readOperationModeKvCommit(child(`process.stdout.write('x'.repeat(100000))`)), null);
 });
 
 test("MIG-0639 native KV diagnostic requires both quiet baselines, complete phases and cold provenance, never global acceptance", () => {
@@ -308,6 +426,11 @@ test("MIG-0639 native KV diagnostic requires both quiet baselines, complete phas
   assert.equal(result().verdict, "LOCAL_DIAGNOSTIC_WITHIN_S2");
   assert.equal(result().migrationAcceptance, false);
   assert.equal(result().productionAcceptance, false);
+  const incompleteProvenance = { ...collected };
+  const receipt = operationModeKvReportProvenance(incompleteProvenance, null, () => ({ status: 0, signal: null, stdout: "a".repeat(40) }), () => ({ status: 0, signal: null, stdout: "4.0.0" }));
+  assert.deepEqual(receipt.provenanceFailures, ["git-start"]);
+  assert.equal(result(incompleteProvenance).verdict, "STOP_PROVENANCE");
+  assert.equal(result(incompleteProvenance).kinds.miss.count, 50);
   assert.equal(result(collected, quiet, { quiet: false }).verdict, "STOP_BASELINE");
   assert.equal(result(collected, quiet, quiet, opts, 5).verdict, "LOCAL_DIAGNOSTIC_NOT_WITHIN_S2");
   assert.equal(result(collected, quiet, quiet, { ...opts, warmup: 9 }).verdict, "STOP_SAMPLES");
