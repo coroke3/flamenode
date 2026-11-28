@@ -722,6 +722,53 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("S2 budget: audit payload out-of-range offsets cannot wrap the SQLite substr start", async () => {
+    const id = "a-payload-offset-bound";
+    const values = { before: "abcdef", after: "あ🚀z".repeat(4_001), inverse: "" };
+    ins("audit_logs", {
+      id, table_name: "huge", target_id: "offset-bound", operation: "UPDATE",
+      actor_user_id: "u_carol", created_at: T0 + 9002,
+      before_json: values.before, after_json: values.after, inverse_patch_json: values.inverse,
+    });
+    try {
+      for (const [field, value] of Object.entries(values)) {
+        const chars = [...value];
+        for (const offset of new Set([0, 1, 9_999, 10_000, chars.length, chars.length + 1,
+          2_147_483_646, 2_147_483_647, 2_147_483_648,
+          4_294_967_293, 4_294_967_294, 4_294_967_295, 4_294_967_296, 4_294_967_297,
+          8_589_934_591, Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER])) {
+          const d1 = createD1(sqlite);
+          const prepare = d1.prepare;
+          const starts = [];
+          d1.prepare = sql => {
+            const stmt = prepare(sql);
+            if (sql.includes(" AS total, substr(")) {
+              const bind = stmt.bind;
+              stmt.bind = (...args) => { starts.push(args[0]); return bind(...args); };
+            }
+            return stmt;
+          };
+          const r = await call("/api/admin-read/audit/" + id + "/payload/" + field + "?offset=" + offset, ADMIN, { d1 });
+          assert.equal(r.status, 200, field + ":" + offset);
+          assert.equal(r.headers.get("cache-control"), "private, no-store");
+          assert.equal(r.stats.statements, 2);
+          assert.equal(r.stats.writes, 0);
+          // Assert the bind independently of the local SQLite version: newer
+          // engines can already return empty for a large start.
+          assert.deepEqual(starts, [Math.min(offset, 2_147_483_646) + 1]);
+          assert.deepEqual(r.body, {
+            field, total: chars.length, offset,
+            chunk: chars.slice(offset, offset + 10_000).join(""),
+            nextOffset: chars.length - offset > 10_000 ? offset + 10_000 : null,
+          });
+          assert.ok(Buffer.byteLength(r.text, "utf8") <= 64 * 1024);
+        }
+      }
+    } finally {
+      sqlite.prepare("DELETE FROM audit_logs WHERE id = ?").run(id);
+    }
+  });
+
   test("T02 audit restore history equals CURRENT (newest first, join to audit target, missing log -> null)", async () => {
     const r = await get("/audit/restore");
     assert.deepEqual(r.body, await refAuditRestore());
