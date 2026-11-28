@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
-import { MemoryRouter, useNavigate } from "react-router-dom";
+import { MemoryRouter, matchRoutes, useNavigate } from "react-router-dom";
 import { JSDOM } from "jsdom";
 import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, getAdminDeepHealthCandidate, getAdminIntegrityCandidate, hasCompleteHealthResults } from "../.test-dist/apps/ops/src/api/adminDiagnostics.js";
 import { AdminHealth, AdminHealthView } from "../.test-dist/apps/ops/src/routes/admin/AdminHealth.js";
@@ -12,6 +12,7 @@ import { AdminSecurity, AdminSecurityView } from "../.test-dist/apps/ops/src/rou
 import { AdminWorkers, AdminWorkersView } from "../.test-dist/apps/ops/src/routes/admin/AdminWorkers.js";
 import { AdminIntegrity, AdminIntegrityView, integrityAuditIssueHref } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
 import { DiagnosticStatusResults, normalizeDiagnosticFilter } from "../.test-dist/apps/ops/src/routes/admin/DiagnosticStatusResults.js";
+import { OpsLink } from "../.test-dist/apps/ops/src/components/shared/OpsLink.js";
 
 const h = (type, props, ...children) => React.createElement(type, props, ...children);
 const render = (element, path = "/admin/health") =>
@@ -2079,5 +2080,54 @@ test("MIG-0736 U03b staged audit issue links bind the destination to the issue i
   }
   for (const check of ["videos_creator_x_missing", "staff_missing_subject_ids", "", "__proto__"]) {
     assert.equal(integrityAuditIssueHref(check, { id: "a", adminHref: prefix + "a" }), undefined);
+  }
+});
+
+test("MIG-0736 U03b staged audit links resolve to the exact detail route parameter", () => {
+  // Mirror #467's pinned route paths without importing another owner's router.
+  // Real matchRoutes and OpsLink/MemoryRouter, not URL-only path splitting.
+  const routes = [{ path: "/admin", children: [
+    { path: "audit", id: "list" },
+    { path: "audit/restore", id: "restore" },
+    { path: "audit/settings", id: "settings" },
+    { path: "audit/:id", id: "detail" },
+  ] }];
+  const checkIds = ["audit_videos_orphan", "audit_events_orphan", "audit_x_users_orphan"];
+  const ids = [
+    "normal", "0", "a-b_c.0", "f58eaa88-6bc5-4e41-8ba8-c9d78df29df7",
+    "a?b", "a#b", "a/b", "a//b", "a\\b", "a%b", "a%3Fb", "%2e%2e",
+    "a b", "日本語", "\u{1f600}", "e\u0301", "...", "../users", "//elsewhere.invalid",
+  ];
+  const prefix = "/admin/audit/";
+  const accepted = checkIds.flatMap(checkId => ids.map(id => ({
+    id, href: integrityAuditIssueHref(checkId, { id, adminHref: prefix + id }),
+  })));
+  const dom = new JSDOM(render(h(React.Fragment, null,
+    ...accepted.map(({ href }, index) => {
+      assert.equal(typeof href, "string");
+      return h(OpsLink, { key: index, href }, "audit detail");
+    }),
+  )));
+  try {
+    const links = [...dom.window.document.querySelectorAll("a")];
+    assert.equal(links.length, accepted.length);
+    for (const [index, { id, href }] of accepted.entries()) {
+      const renderedHref = links[index].getAttribute("href");
+      assert.equal(renderedHref, href, "OpsLink must preserve the encoded path");
+      const match = matchRoutes(routes, renderedHref)?.at(-1);
+      assert.equal(match?.route.id, "detail", id);
+      assert.equal(match?.params.id, id, "router parameter must equal the persisted ID");
+      // Mirrors the existing audit client path; actual Hono decode is a separate gate.
+      assert.equal("/api/admin-read/audit/" + encodeURIComponent(match.params.id),
+        "/api/admin-read/audit/" + encodeURIComponent(id));
+    }
+  } finally {
+    dom.window.close();
+  }
+  for (const [id, route] of [["restore", "restore"], ["RESTORE", "restore"], ["settings", "settings"], ["SETTINGS", "settings"]]) {
+    assert.equal(matchRoutes(routes, prefix + id)?.at(-1)?.route.id, route);
+    for (const checkId of checkIds) {
+      assert.equal(integrityAuditIssueHref(checkId, { id, adminHref: prefix + id }), undefined);
+    }
   }
 });
