@@ -11,7 +11,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
-  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
+  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
 async function loadReplayWorker(generation, script, body) {
@@ -3281,6 +3281,30 @@ test("MIG-0639: S4 measures the expected session state and exactly one D1 lookup
   } finally { await target.close(); }
   assert.equal(sessionResponseMismatch({}, bytes("unavailable"), null, null), false);
   assert.equal(sessionResponseMismatch({ expectSessionState: "unavailable" }, bytes("unavailable"), 1, [0]), true);
+
+  // Check exact wire values without relying on numeric conversions that
+  // could hide missing aggregate counts or noncanonical simulator receipts.
+  for (const [state, count] of [["user", "1"], ["none", "0"]]) {
+    const spec = { expectSessionState: state };
+    const valid = { "x-bench-d1": "1", "x-bench-query-rows": count, "x-bench-returned-rows": count };
+    assert.equal(sessionTransportReceiptMismatch(spec, new Headers(valid)), false);
+    for (const [name, value] of Object.entries(valid)) {
+      for (const wrong of [null, "", " ", "+" + value, "0" + value, value + ".0",
+        value + "e0", "0x" + value, value + ",", "," + value, value + "," + value,
+        String(1 - Number(value)), "9007199254740993"]) {
+        const headers = new Headers(valid);
+        if (wrong === null) headers.delete(name); else headers.set(name, wrong);
+        assert.equal(sessionTransportReceiptMismatch(spec, headers), true, name + ":" + wrong);
+      }
+      const duplicate = new Headers(valid);
+      duplicate.append(name, value);
+      assert.equal(sessionTransportReceiptMismatch(spec, duplicate), true);
+    }
+  }
+  assert.equal(sessionTransportReceiptMismatch({}, new Headers()), false);
+  assert.equal(sessionTransportReceiptMismatch({ expectSessionState: "unavailable" }, new Headers({
+    "x-bench-d1": "1", "x-bench-query-rows": "0", "x-bench-returned-rows": "0"
+  })), true);
 
   // A missing or wrong receipt must invalidate a nominal HTTP 200, in every
   // generic measurement phase, including discarded warmups and cold samples.

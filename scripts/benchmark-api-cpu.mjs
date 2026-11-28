@@ -1190,6 +1190,17 @@ export function sessionResponseMismatch(spec, body, d1, rows) {
   return count === null || d1 !== 1 || !Array.isArray(rows) || rows.length !== 1 || rows[0] !== count
     || !Buffer.from(body).equals(Buffer.from(JSON.stringify({ state: expected })));
 }
+// Workerd's HTTP evidence is a separate wire receipt. Number() and the
+// generic vector parser accept alternate encodings; S4 needs the exact
+// counting-wrapper values, including its aggregate returned-row header.
+export function sessionTransportReceiptMismatch(spec, headers) {
+  const expected = spec.expectSessionState;
+  if (expected == null) return false;
+  const count = expected === "user" ? "1" : expected === "none" ? "0" : null;
+  return count === null || headers.get("x-bench-d1") !== "1"
+    || headers.get("x-bench-query-rows") !== count
+    || headers.get("x-bench-returned-rows") !== count;
+}
 function hasResponseExpectation(spec) {
   return spec.expectNoop === true || spec.expectPlaylist != null || spec.expectTemplates != null || spec.expectSessionState != null;
 }
@@ -3282,7 +3293,7 @@ async function createWranglerTarget(plan, opts) {
       replayRowsMismatch: rec ? replayEvidenceMismatch(rec, res.headers) : false,
       cacheState: res.headers.get("x-flamenode-cache"),
       bodyHash: createHash("sha256").update(Buffer.from(buf)).digest("hex"),
-      ...(hasResponseExpectation(spec) ? { responseBodyMismatch: benchmarkResponseMismatch(spec, buf, res.headers, d1, rows) || (rec != null && rec.responseBodyMismatch !== false) } : {}),
+      ...(hasResponseExpectation(spec) ? { responseBodyMismatch: benchmarkResponseMismatch(spec, buf, res.headers, d1, rows) || sessionTransportReceiptMismatch(spec, res.headers) || (rec != null && rec.responseBodyMismatch !== false) } : {}),
       cpuMs: profileSummary.busyMs,
       replayStatusMismatch: rec ? rec.status !== res.status : false,
       isFirstIsolateRequest: firstBuild !== null
