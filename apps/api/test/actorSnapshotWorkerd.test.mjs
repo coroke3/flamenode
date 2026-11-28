@@ -521,7 +521,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const snapshot = async () => (await batch(names.map(t=>['SELECT * FROM '+t+' ORDER BY 1']))).map(r=>r.results);",
     "  const count = expected => ['SELECT CASE WHEN changes() = ? THEN 1 ELSE json_extract(\\'not-valid-json\\', \\'$\\') END',expected];",
     "  const cases = [];",
-    "  for (const size of [1,2,40]) for (const processing of [false,true]) for (const mode of ['baseline','protected','exhausted','wrong-queue-count','late-audit']) {",
+    "  for (const size of [1,2,40]) for (const processing of [false,true]) for (const mode of ['baseline','protected','exhausted','wrong-actor-count','wrong-queue-count','late-audit']) {",
     "    const protectedMode = mode !== 'baseline';",
     "    const start = mode === 'exhausted' ? max-size+1 : max-size;",
     "    const label = [size,processing,mode].join('/');",
@@ -552,11 +552,11 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "    const insert = [\"INSERT INTO u04l_x(id,x_name,icon_url,profile_text,portfolio_contact,youtube_channel_url,other_social_links,creative_start_date,approval_status) SELECT json_extract(value,'$.id'),json_extract(value,'$.x_name'),json_extract(value,'$.icon_url'),NULL,NULL,json_extract(value,'$.youtube_channel_url'),json_extract(value,'$.other_social_links'),NULL,'imported' FROM json_each(?)\",JSON.stringify(rows)];",
     "    const queue = [\"INSERT INTO u04l_queue(id,target_type,target_id,reason,priority,status,attempt_count,requested_by_user_id,created_at,updated_at) SELECT json_extract(incoming.value,'$.id'),json_extract(incoming.value,'$.target_type'),json_extract(incoming.value,'$.target_id'),json_extract(incoming.value,'$.reason'),json_extract(incoming.value,'$.priority'),'pending',0,?,?,? FROM json_each(?) AS incoming WHERE 1=1 ON CONFLICT(target_type,target_id) WHERE status IN ('pending','processing') DO UPDATE SET reason=CASE WHEN u04l_queue.reason='video_visibility_update' AND excluded.reason<>'video_visibility_update' THEN u04l_queue.reason ELSE excluded.reason END,priority=CASE WHEN u04l_queue.priority='high' OR excluded.priority='high' THEN 'high' WHEN u04l_queue.priority='normal' OR excluded.priority='normal' THEN 'normal' ELSE 'low' END,requested_by_user_id=excluded.requested_by_user_id,updated_at=MAX(u04l_queue.updated_at+1,excluded.updated_at)\",'actor',100,100,JSON.stringify([{id:'new-queue',target_type:'users_index',target_id:'global',reason:'legacy_import_x_users',priority:'low'}])];",
     "    let result, failure;",
-    "    try { result = await batch([insert,count(size),queue,count(mode==='wrong-queue-count'?2:1),['INSERT INTO u04l_audit VALUES(?,?)','audit',JSON.stringify(ids)],count(1)]); }",
+    "    try { result = await batch([insert,count(mode==='wrong-actor-count'?size+1:size),queue,count(mode==='wrong-queue-count'?2:1),['INSERT INTO u04l_audit VALUES(?,?)','audit',JSON.stringify(ids)],count(1)]); }",
     "    catch (e) { failure=String(e?.message??e); }",
     "    const after = await snapshot();",
     "    if (!['baseline','protected'].includes(mode)) {",
-    "      const expectedError = mode==='exhausted'?'ACTOR_VERSION_UNAVAILABLE':mode==='wrong-queue-count'?'malformed JSON':'UNIQUE constraint failed';",
+    "      const expectedError = mode==='exhausted'?'ACTOR_VERSION_UNAVAILABLE':['wrong-actor-count','wrong-queue-count'].includes(mode)?'malformed JSON':'UNIQUE constraint failed';",
     "      check(failure?.includes(expectedError),label+' expected failure');",
     "      check(same(before,after),label+' full rollback');",
     "      cases.push({size,processing,mode,rolledBack:true});",
@@ -1519,9 +1519,10 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     const legacyActorImport = body.legacyActorImport;
     console.log('U04L_LEGACY_ACTOR_IMPORT ' + JSON.stringify(legacyActorImport));
     assert.equal(legacyActorImport.productionRowsScanned, 0);
-    assert.equal(legacyActorImport.cases.length, 30);
-    assert.equal(new Set(legacyActorImport.cases.map(c=>[c.size,c.processing,c.mode].join('/'))).size, 30);
-    assert.equal(legacyActorImport.cases.filter(c=>c.rolledBack === true).length, 18);
+    assert.equal(legacyActorImport.cases.length, 36);
+    assert.equal(new Set(legacyActorImport.cases.map(c=>[c.size,c.processing,c.mode].join('/'))).size, 36);
+    assert.equal(legacyActorImport.cases.filter(c=>c.rolledBack === true).length, 24);
+    assert.equal(legacyActorImport.cases.filter(c=>c.mode === 'wrong-actor-count' && c.rolledBack === true).length, 6);
     assert.equal(legacyActorImport.cases.filter(c=>c.metrics?.length === 3).length, 12);
     for (const c of legacyActorImport.cases.filter(c=>c.metrics)) {
       for (const m of c.metrics) {
