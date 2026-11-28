@@ -421,13 +421,13 @@ test("U02: the wrapper source embeds a literal import() per declared module so w
 
 test("MIG-0610 T00a: strict D1 trace replay preserves SQL/binds, returns cloned rows and exhausts trace", async () => {
   const trace = [
-    { request: { op: "first", sql: "SELECT ? AS value", binds: [["str", "abc"]], args: [] },
+    { settlement: "serial-v1", request: { op: "first", sql: "SELECT ? AS value", binds: [["str", "abc"]], args: [] },
       result: { value: "abc" } },
-    { request: { op: "batch", statements: [
+    { settlement: "serial-v1", request: { op: "batch", statements: [
       { sql: "UPDATE q SET n = ?", binds: [["num", 2]] },
       { sql: "INSERT INTO q (blob) VALUES (?)", binds: [["bytes", [0, 255]]] },
     ] }, result: [{ success: true, meta: { changes: 1 } }, { success: true, meta: { changes: 1 } }] },
-    { request: { op: "exec", sql: "PRAGMA foreign_keys=ON" }, result: { count: 0 } },
+    { settlement: "serial-v1", request: { op: "exec", sql: "PRAGMA foreign_keys=ON" }, result: { count: 0 } },
   ];
   const replay = createStrictD1TraceReplay(trace);
   const first = await replay.db.prepare("SELECT ? AS value").bind("abc").first();
@@ -444,7 +444,7 @@ test("MIG-0610 T00a: strict D1 trace replay preserves SQL/binds, returns cloned 
 });
 
 test("MIG-0610 T00a: D1 replay rejects tampered SQL/binds/operation, missing batch and unused work", async () => {
-  const entry = { request: { op: "first", sql: "SELECT ?", binds: [["num", 1]], args: [] }, result: { x: 1 } };
+  const entry = { settlement: "serial-v1", request: { op: "first", sql: "SELECT ?", binds: [["num", 1]], args: [] }, result: { x: 1 } };
   for (const invoke of [
     db => db.prepare("SELECT 2").bind(1).first(),
     db => db.prepare("SELECT ?").bind(2).first(),
@@ -460,7 +460,7 @@ test("MIG-0610 T00a: D1 replay rejects tampered SQL/binds/operation, missing bat
   assert.deepEqual(await replay.db.prepare("SELECT ?").bind(1).first(), { x: 1 });
   await assert.rejects(async () => replay.db.prepare("SELECT ?").bind(1).first(), /mismatch/);
   assert.throws(() => replay.assertExhausted(), /D1 replay invalidated/);
-  const missingResult = createStrictD1TraceReplay([{ request: entry.request }]);
+  const missingResult = createStrictD1TraceReplay([{ settlement: "serial-v1", request: entry.request }]);
   await assert.rejects(async () => missingResult.db.prepare("SELECT ?").bind(1).first(), /mismatch/);
 });
 
@@ -559,30 +559,77 @@ test("MIG-0610 T00b1: in-flight, rejected, unsupported, and tampered recordings 
   assert.throws(() => createStrictD1TraceRecorder({}), /invalid/);
 });
 
-test("MIG-0610 T00b1: trace order follows D1 call dispatch even if responses settle out of order", async () => {
-  const resolves = [];
-  const db = {
-    prepare: sql => ({ all: () => new Promise(resolve => resolves.push([sql, resolve])) }),
-    batch: async () => [],
-    exec: async () => ({}),
+test("MIG-0610 T00b2: serial trace refuses overlapping record/replay dispatch and legacy traces", async () => {
+  const entry = sql => ({ settlement: "serial-v1", request: { op: "all", sql, binds: [], args: [] },
+    result: { success: true, results: [{ sql }] } });
+  const first = entry("SELECT 1");
+  const second = entry("SELECT 2");
+  const { settlement: _mode, ...legacy } = first;
+  assert.throws(() => createStrictD1TraceReplay([legacy]), /invalid D1 replay trace/);
+  assert.throws(() => createStrictD1TraceReplay([{ ...first, settlement: "parallel-v1" }]), /invalid D1 replay trace/);
+  const makeProvider = () => {
+    const calls = [], resolves = [];
+    const deferred = sql => {
+      calls.push(sql);
+      return new Promise(resolve => resolves.push(resolve));
+    };
+    const db = {
+      prepare: sql => ({
+        first: () => deferred(sql),
+        all: () => deferred(sql),
+        run: () => deferred(sql),
+        raw: () => deferred(sql),
+      }),
+      batch: () => deferred("batch"),
+      exec: sql => deferred(sql),
+    };
+    return { db, calls, resolves };
   };
-  const recorder = createStrictD1TraceRecorder(db);
+  for (const op of ["first", "all", "run", "raw", "batch", "exec"]) {
+    const invoke = db => op === "batch" ? db.batch([db.prepare("SELECT 2")])
+      : op === "exec" ? db.exec("SELECT 2") : db.prepare("SELECT 2")[op]();
+    const provider = makeProvider();
+    const recorder = createStrictD1TraceRecorder(provider.db);
+    const a = recorder.db.prepare("SELECT 1").all();
+    assert.throws(() => recorder.snapshot(), /incomplete/);
+    await assert.rejects(async () => invoke(recorder.db), /overlap/);
+    assert.deepEqual(provider.calls, ["SELECT 1"], "second call is never sent to provider");
+    provider.resolves[0](first.result);
+    assert.deepEqual(await a, first.result);
+    assert.throws(() => recorder.snapshot(), /incomplete or failed/);
+    await assert.rejects(async () => recorder.db.prepare("SELECT 2").all(), /already invalid/);
+    assert.deepEqual(provider.calls, ["SELECT 1"]);
+
+    const replay = createStrictD1TraceReplay([first, second]);
+    const b = replay.db.prepare("SELECT 1").all();
+    assert.throws(() => replay.assertExhausted(), /incomplete/);
+    // Invoke synchronously in the same turn before awaiting the rejection.
+    await assert.rejects(async () => invoke(replay.db), /overlap/);
+    assert.deepEqual(await b, first.result);
+    assert.equal(replay.consumed(), 1, "overlap never consumes a second receipt");
+    assert.throws(() => replay.assertExhausted(), /invalidated/);
+    await assert.rejects(async () => replay.db.prepare("SELECT 2").all(), /invalidated/);
+  }
+
+  const provider = makeProvider();
+  const recorder = createStrictD1TraceRecorder(provider.db);
   const a = recorder.db.prepare("SELECT 1").all();
+  provider.resolves[0](first.result);
+  assert.deepEqual(await a, first.result);
   const b = recorder.db.prepare("SELECT 2").all();
-  assert.throws(() => recorder.snapshot(), /incomplete/);
-  resolves[1][1]({ success: true, results: [2] });
-  resolves[0][1]({ success: true, results: [1] });
-  await Promise.all([a, b]);
-  const trace = recorder.snapshot();
-  assert.deepEqual(trace.map(t => t.request.sql), ["SELECT 1", "SELECT 2"]);
-  const replay = createStrictD1TraceReplay(trace);
-  assert.deepEqual(await replay.db.prepare("SELECT 1").all(), { success: true, results: [1] });
-  assert.deepEqual(await replay.db.prepare("SELECT 2").all(), { success: true, results: [2] });
+  provider.resolves[1](second.result);
+  assert.deepEqual(await b, second.result);
+  assert.deepEqual(recorder.snapshot(), [first, second]);
+  const replay = createStrictD1TraceReplay(recorder.snapshot());
+  assert.deepEqual(await replay.db.prepare("SELECT 1").all(), first.result);
+  const last = replay.db.prepare("SELECT 2").all();
+  assert.throws(() => replay.assertExhausted(), /incomplete/);
+  assert.deepEqual(await last, second.result);
   replay.assertExhausted();
 });
 
 test("MIG-0610 T00: caught mismatch permanently invalidates replay and recorded trace", async () => {
-  const trace = [{ request: { op: "first", sql: "SELECT ?", binds: [["num", 1]], args: [] }, result: { x: 1 } }];
+  const trace = [{ settlement: "serial-v1", request: { op: "first", sql: "SELECT ?", binds: [["num", 1]], args: [] }, result: { x: 1 } }];
   const replay = createStrictD1TraceReplay(trace);
   await assert.rejects(async () => replay.db.prepare("SELECT ?").bind(2).first(), /mismatch/);
   await assert.rejects(async () => replay.db.prepare("SELECT ?").bind(1).first(), /previously invalidated/);
@@ -597,7 +644,7 @@ test("MIG-0610 T00: caught mismatch permanently invalidates replay and recorded 
   assert.throws(() => recorder.snapshot(), /incomplete or failed/);
 
   // Catching an argument/signature exception must never leave a valid trace.
-  const rawEntry = { request: { op: "raw", sql: "SELECT 1", binds: [], args: [{ columnNames: true }] }, result: [["value"], [1]] };
+  const rawEntry = { settlement: "serial-v1", request: { op: "raw", sql: "SELECT 1", binds: [], args: [{ columnNames: true }] }, result: [["value"], [1]] };
   const cyclic = {}; cyclic.self = cyclic;
   let hookCalls = 0;
   const probes = [
@@ -657,15 +704,15 @@ test("MIG-0610 T00: caught mismatch permanently invalidates replay and recorded 
 });
 
 test("MIG-0610 T00 replay snapshots caller trace before any measured operations", async () => {
-  const trace = [{ request: { op: "first", sql: "SELECT ? AS n",
+  const trace = [{ settlement: "serial-v1", request: { op: "first", sql: "SELECT ? AS n",
     binds: [["num", 2]], args: [] }, result: { n: 2 } }];
   const replay = createStrictD1TraceReplay(trace);
   trace[0].request.sql = "SELECT 99";
   trace[0].result.n = 99;
-  trace.push({ request: { op: "exec", sql: "DROP TABLE fixture" }, result: {} });
+  trace.push({ settlement: "serial-v1", request: { op: "exec", sql: "DROP TABLE fixture" }, result: {} });
   assert.deepEqual(await replay.db.prepare("SELECT ? AS n").bind(2).first(), { n: 2 });
   replay.assertExhausted();
-  const hostile = [{ request: { op: "first", sql: "SELECT 1", binds: [], args: [] },
+  const hostile = [{ settlement: "serial-v1", request: { op: "first", sql: "SELECT 1", binds: [], args: [] },
     result: { value: 1, nonCloneable() {} } }];
   assert.throws(() => createStrictD1TraceReplay(hostile), /invalid D1 replay trace/);
 });
@@ -685,9 +732,9 @@ test("MIG-0610 T00: prepared statement identity is private and malformed batches
   };
   const one = { sql: "SELECT 1", binds: [] };
   const two = { sql: "SELECT 2", binds: [] };
-  const batchEntry = { request: { op: "batch", statements: [one, two, one] },
+  const batchEntry = { settlement: "serial-v1", request: { op: "batch", statements: [one, two, one] },
     result: [{ success: true, sql: one.sql }, { success: true, sql: two.sql }, { success: true, sql: one.sql }] };
-  const firstEntry = { request: { op: "first", ...one, args: [] }, result: { sql: one.sql } };
+  const firstEntry = { settlement: "serial-v1", request: { op: "first", ...one, args: [] }, result: { sql: one.sql } };
 
   const replay = createStrictD1TraceReplay([firstEntry]);
   const wrong = replay.db.prepare(two.sql);
@@ -766,7 +813,7 @@ test("MIG-0610 T00: unsuccessful or malformed D1 result receipts invalidate reco
     ? db.batch([db.prepare(one.sql), db.prepare(two.sql)])
     : db.prepare(one.sql)[op]();
   const ok = { success: true, results: [], meta: { changes: 0 } };
-  const validFirst = { request: { op: "first", ...one, args: [] }, result: 1 };
+  const validFirst = { settlement: "serial-v1", request: { op: "first", ...one, args: [] }, result: 1 };
   let calls = 0;
   const makeProvider = result => ({
     prepare: () => ({
@@ -795,7 +842,7 @@ test("MIG-0610 T00: unsuccessful or malformed D1 result receipts invalidate reco
     await assert.rejects(async () => rec.db.prepare(one.sql).first(), /already invalid/);
     assert.equal(calls, before + 1, "invalid recording must not dispatch again");
 
-    const replay = createStrictD1TraceReplay([{ request: requestFor(op), result }, validFirst]);
+    const replay = createStrictD1TraceReplay([{ settlement: "serial-v1", request: requestFor(op), result }, validFirst]);
     await assert.rejects(async () => invoke(replay.db, op), /invalid or unsuccessful D1 trace result/);
     assert.equal(replay.consumed(), 0);
     await assert.rejects(async () => replay.db.prepare(one.sql).first(), /invalidated/);
@@ -957,9 +1004,9 @@ test("MIG-0610 T00: trace admission bounds text, binary, request/result and cumu
     assert.throws(() => rec.snapshot(), /incomplete or failed/);
     await assert.rejects(async () => rec.db.prepare(sql).first(), /already invalid/);
     assert.equal(calls, before + 1);
-    assert.throws(() => createStrictD1TraceReplay([{ request, result }]), /invalid D1 replay trace/);
+    assert.throws(() => createStrictD1TraceReplay([{ settlement: "serial-v1", request, result }]), /invalid D1 replay trace/);
   }
-  const inputAccessor = [{ request, get result() { getters++; return 1; } }];
+  const inputAccessor = [{ settlement: "serial-v1", request, get result() { getters++; return 1; } }];
   assert.throws(() => createStrictD1TraceReplay(inputAccessor), /invalid D1 replay trace/);
   assert.equal(getters, 0);
 
@@ -970,7 +1017,7 @@ test("MIG-0610 T00: trace admission bounds text, binary, request/result and cumu
   assert.equal(rec.snapshot().length, 8);
   await assert.rejects(async () => rec.db.prepare(sql).first(), /byte budget/);
   assert.throws(() => rec.snapshot(), /incomplete or failed/);
-  assert.throws(() => createStrictD1TraceReplay(Array(9).fill({ request, result: block })), /byte budget/);
+  assert.throws(() => createStrictD1TraceReplay(Array(9).fill({ settlement: "serial-v1", request, result: block })), /byte budget/);
 
   for (const value of [exactUtf8, "😀".repeat(65536), new Uint8Array(65536), new ArrayBuffer(65536)]) {
     const rec = createStrictD1TraceRecorder(provider({ ok: true }));

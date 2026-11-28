@@ -352,6 +352,9 @@ const D1_TRACE_TEXT_LIMIT = 256 * 1024;
 const D1_TRACE_BINARY_BIND_LIMIT = 64 * 1024;
 const D1_TRACE_MAX_ITEMS = 65536;
 const D1_TRACE_ENTRY_OVERHEAD = 128;
+// The first safe replay mode certifies only non-overlapping D1 calls.
+// Unversioned older captures could have been recorded with concurrent I/O.
+const D1_TRACE_SETTLEMENT_MODE = "serial-v1";
 function d1TraceTextBytes(value) {
   if (value.length > D1_TRACE_TEXT_LIMIT) throw Error("D1 trace byte budget exceeded");
   let n = 0;
@@ -436,8 +439,10 @@ function validateD1TraceInput(trace) {
   for (let i = 0; i < length; i++) {
     const entry = d1TraceOwnValue(trace, String(i));
     if (!entry || ![Object.prototype, null].includes(Object.getPrototypeOf(entry)) ||
-        Reflect.ownKeys(entry).some(key => key !== "request" && key !== "result"))
+        Reflect.ownKeys(entry).some(key => !["request", "result", "settlement"].includes(key)))
       throw Error("invalid D1 replay trace");
+    if (d1TraceOwnValue(entry, "settlement") !== D1_TRACE_SETTLEMENT_MODE)
+      throw Error("invalid D1 replay trace: unsupported settlement mode");
     total += D1_TRACE_ENTRY_OVERHEAD + measureD1TracePart(d1TraceOwnValue(entry, "request"));
     if (Object.hasOwn(entry, "result")) total += measureD1TracePart(d1TraceOwnValue(entry, "result"));
     if (total > D1_TRACE_TOTAL_BUDGET) throw Error("D1 trace byte budget exceeded");
@@ -570,6 +575,7 @@ export function createStrictD1TraceReplay(trace) {
   trace = immutableInput;
   let cursor = 0;
   let invalid = false;
+  let pending = false;
   const reject = message => { invalid = true; throw Error(message); };
   const guard = fn => {
     try { return fn(); }
@@ -592,13 +598,27 @@ export function createStrictD1TraceReplay(trace) {
     cursor++;
     return result;
   });
+  // Hold the in-flight gate until the returned promise is fulfilled. A second
+  // call in the same turn must not silently convert a serial capture to a race.
+  const dispatch = signature => guard(() => {
+    if (invalid) return reject("D1 replay previously invalidated");
+    if (pending) return reject("D1 replay overlap");
+    pending = true;
+    let result;
+    try { result = step(signature); }
+    catch (error) { pending = false; throw error; }
+    return Promise.resolve().then(() => {
+      pending = false;
+      return result;
+    });
+  });
   const prepared = (sql, values = []) => {
     if (typeof sql !== "string" || !sql) return reject("invalid D1 replay SQL");
     const desc = guard(() => {
       d1TraceTextBytes(sql);
       return { sql, binds: binds(values) };
     });
-    const invoke = (method, args) => guard(() => Promise.resolve(step({ op: method, ...desc, args: canonicalD1TraceMethodArgs(method, args) })));
+    const invoke = (method, args) => guard(() => dispatch({ op: method, ...desc, args: canonicalD1TraceMethodArgs(method, args) }));
     const stmt = Object.freeze({
       bind(...args) { return prepared(sql, args); },
       first: (...args) => invoke("first", args),
@@ -613,11 +633,11 @@ export function createStrictD1TraceReplay(trace) {
     prepare: sql => prepared(sql),
     batch: statements => guard(() => {
       const wrapped = strictD1BatchStatements(statements, descriptors, "invalid D1 replay batch");
-      return Promise.resolve(step({ op: "batch", statements: wrapped }));
+      return dispatch({ op: "batch", statements: wrapped });
     }),
     exec: sql => {
       if (typeof sql !== "string" || !sql) return reject("invalid D1 replay exec SQL");
-      return Promise.resolve(step({ op: "exec", sql }));
+      return dispatch({ op: "exec", sql });
     },
   });
   return Object.freeze({
@@ -625,6 +645,7 @@ export function createStrictD1TraceReplay(trace) {
     consumed: () => cursor,
     assertExhausted() {
       if (invalid) throw Error("D1 replay invalidated");
+      if (pending) throw Error("incomplete D1 replay");
       if (cursor !== trace.length) return reject("unconsumed D1 replay trace: " + (trace.length - cursor));
     },
   });
@@ -635,7 +656,8 @@ export function createStrictD1TraceReplay(trace) {
  * MIG-0610 T00b1: record D1 calls only around a previously seeded job.
  * This adapter is intentionally NOT wired into the benchmark runner yet.
  * A trace is usable only after every operation has succeeded and settled.
- * Dispatch order is reserved before awaiting DB I/O (including parallel calls).
+ * Serial-only diagnostic mode: overlapping D1 calls permanently invalidate the
+ * recording. A dispatch-order array alone cannot reproduce settlement races.
  */
 export function createStrictD1TraceRecorder(realDb) {
   if (!realDb || typeof realDb.prepare !== "function" ||
@@ -659,11 +681,12 @@ export function createStrictD1TraceRecorder(realDb) {
   };
   const record = (request, call) => {
     if (failed) throw Error("D1 trace recording already invalid");
+    if (pending !== 0) return invalidate("D1 trace recording overlap");
     if (trace.length >= 2000) return invalidate("D1 trace recording exhausted");
     let entry;
     try {
       reserve(D1_TRACE_ENTRY_OVERHEAD + measureD1TracePart(request));
-      entry = { request: structuredClone(request) };
+      entry = { settlement: D1_TRACE_SETTLEMENT_MODE, request: structuredClone(request) };
     } catch (error) { failed = true; throw error; }
     trace.push(entry);
     pending++;
