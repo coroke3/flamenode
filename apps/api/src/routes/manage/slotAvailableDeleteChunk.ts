@@ -105,7 +105,17 @@ slotAvailableDeleteChunkRoutes.post("/delete-available-chunk", costGuardMiddlewa
       pendingPublicReflection: queue.statements.length > 0,
     }, 200);
   } catch (error) {
-    console.error("[MIG-0656] SA-059 one-chunk deletion failed");
-    return c.json({ ok: false, message: WRITE_FAILED }, isWriteConflict(error) ? 409 : 503);
+    let conflict = false;
+    try {
+      conflict = isWriteConflict(error);
+    } catch {
+      // Hostile error inspection must not replace the fixed unavailable response.
+    }
+    try {
+      console.error("[MIG-0656] SA-059 one-chunk deletion failed");
+    } catch {
+      // A failing diagnostic sink must not replace the fixed fail-closed response.
+    }
+    return c.json({ ok: false, message: WRITE_FAILED }, conflict ? 409 : 503);
   }
 });

@@ -5,6 +5,12 @@ import { readFileSync } from "node:fs";
 import { Hono } from "hono";
 import { manageRoutes } from "../src/routes/manage/index.ts";
 import { createAdminD1, seedBase } from "./helpers/sqliteD1.mjs";
+import { SLOT_GENERATE_CHUNK_SCOPE_SQL } from "../src/routes/manage/slotGeneratedChunk.ts";
+import { SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL } from "../src/routes/manage/slotAvailableDeleteChunkSnapshot.ts";
+import { SLOT_BATCH_WRITE_SNAPSHOT_SQL } from "../src/routes/manage/slotWriteScopedRead.ts";
+import { SLOT_BATCH_RELEASE_SNAPSHOT_SQL } from "../src/routes/manage/slotWriteGroupSnapshot.ts";
+import { SLOT_SINGLE_RELEASE_SNAPSHOT_SQL } from "../src/routes/manage/slotSingleReleaseSnapshot.ts";
+
 
 const SITE = "https://app.flamenode.example";
 const CANDIDATES = [
@@ -261,4 +267,78 @@ test("MIG-0656 main reconciliation: preserve MIG-0654 staff write routes, dual c
   assert.match(barrel, /export \* from "\.\/slotAdminWrite\.ts"/);
   assert.match(index, /manageRoutes\.route\("\/events\/:id\/slots", slotBatchAvailableDeleteRoutes\)/);
   assert.match(index, /manageRoutes\.route\("\/events\/:id\/slots", slotSubmittedDangerRoutes\)/);
+});
+
+test("MIG-0656: SA-058 through SA-064 scoped read failures keep fixed private responses even if diagnostics fail", async () => {
+  const cases = [
+    ["POST", "/generate-chunk", { mode: "count", count: 1, start_index: 1 },
+      SLOT_GENERATE_CHUNK_SCOPE_SQL, "枠の生成", "[MIG-0656] SA-058 generated chunk failed"],
+    ["POST", "/delete-available-chunk", undefined,
+      SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL, "空き枠の削除", "[MIG-0656] SA-059 one-chunk deletion failed"],
+    ["DELETE", "/a", undefined,
+      SLOT_BATCH_WRITE_SNAPSHOT_SQL, "枠の削除", "[MIG-0656] slot batch available delete failed"],
+    ["POST", "/batch-delete", { slot_ids: ["a"] },
+      SLOT_BATCH_WRITE_SNAPSHOT_SQL, "枠の削除", "[MIG-0656] slot batch available delete failed"],
+    ["POST", "/batch-release", { slot_ids: ["a"] },
+      SLOT_BATCH_RELEASE_SNAPSHOT_SQL, "予約枠の解放", "[MIG-0656] batch reserved release failed"],
+    ["PATCH", "/labels", { slot_ids: ["a"], label: "ok" },
+      SLOT_BATCH_WRITE_SNAPSHOT_SQL, "枠の更新", "[MIG-0656] slot labels update failed"],
+    ["POST", "/a/release", undefined,
+      SLOT_SINGLE_RELEASE_SNAPSHOT_SQL, "予約枠の解放", "[MIG-0656] single reserved release failed"],
+  ];
+  const faults = [
+    [() => new Error("provider private-canary"), 503],
+    [() => new Error("malformed JSON: private-canary"), 409],
+    [() => new Error("UNIQUE constraint failed: private-canary"), 409],
+    [() => new Proxy(new Error("private-canary"), {
+      getPrototypeOf() { throw new Error("private-canary"); },
+    }), 503],
+    [() => new Proxy(new Error("private-canary"), {
+      get(target, key, receiver) {
+        if (key === "message") throw new Error("private-canary");
+        return Reflect.get(target, key, receiver);
+      },
+    }), 503],
+  ];
+  for (const [method, suffix, body, snapshotSql, prefix, diagnostic] of cases) {
+    for (const [fault, status] of faults) {
+      for (const sinkThrows of [false, true]) {
+        const h = realAuthHarness();
+        const originalError = console.error;
+        const originalPrepare = h.db.prepare;
+        let injected = 0, diagnostics = [];
+        try {
+          h.db.prepare = (sql) => {
+            if (sql === snapshotSql) { injected++; throw fault(); }
+            return originalPrepare(sql);
+          };
+          console.error = (...args) => {
+            if (args[0] !== diagnostic) return originalError.apply(console, args);
+            diagnostics.push(args);
+            if (sinkThrows) throw new Error("diagnostic private-canary");
+          };
+          const app = new Hono();
+          app.route("/api/manage", manageRoutes);
+          const res = await app.request(SITE + "/api/manage/events/ev-1/slots" + suffix, {
+            method,
+            headers: { Origin: SITE, Cookie: "__Secure-authjs.session-token=" + h.token,
+              ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          }, { DB: h.db, NEXT_PUBLIC_SITE_URL: SITE });
+          assert.equal(injected, 1, method + " " + suffix + ": reached scoped read");
+          assert.equal(res.status, status, method + " " + suffix);
+          assert.equal(res.headers.get("Cache-Control"), "private, no-store");
+          assert.deepEqual(await res.json(), {
+            ok: false, message: prefix + "に失敗しました。再読み込み後にお試しください。",
+          });
+          assert.deepEqual(diagnostics, [[diagnostic]]);
+          assert.deepEqual(h.effects(), { batches: 0, audits: 0, queue: 0 });
+        } finally {
+          console.error = originalError;
+          h.db.prepare = originalPrepare;
+          h.sqlite.close();
+        }
+      }
+    }
+  }
 });
