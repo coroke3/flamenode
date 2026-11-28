@@ -1352,3 +1352,66 @@ test("SEC-933: parent SA-034 transfer accounts for both batches and preserves po
     }
   }
 });
+
+
+// SEC-933: pin the transfer read/validation order before considering a
+// consolidated preparation read. A fault in a later read must not supersede
+// an already-determined domain denial. Exercise prepare and raw rejection.
+test("SEC-933: transfer preserves validation precedence over later provider read failures", async () => {
+  const approvedLinkRead = (statement) =>
+    /FROM\s+"x_user_account_links"/i.test(statement) &&
+    /"x_users"\."approval_status"\s*=\s*\?/i.test(statement);
+  const targetOwnerRead = (statement) =>
+    approvedLinkRead(statement) &&
+    /"x_user_account_links"\."link_role"\s*=\s*\?/i.test(statement);
+  const selfLinkRead = (statement) =>
+    approvedLinkRead(statement) && !targetOwnerRead(statement) &&
+    /"x_user_account_links"\."auth_user_id"\s*=\s*\?/i.test(statement);
+  const wrongTransfer = "確認のため「TRANSFER ev-1」と入力してください。";
+  const missingTarget = "移譲先は同じイベントに登録済みのスタッフを選択してください。";
+  const wrongSelf = "確認のため「SELF CHANGE ev-1」と入力してください。";
+  for (const user of [ADMIN, MEMBER]) {
+    for (const readMethod of [undefined, "raw"]) {
+      for (const [phase, match] of [["self", selfLinkRead], ["target", targetOwnerRead]]) {
+        for (const scenario of ["wrong-transfer", "missing-target", "wrong-self", "valid"]) {
+          const label = [user.role, readMethod ?? "prepare", phase, scenario].join("/");
+          const s = setup({ user, fault: { match, readMethod, error: new Error(wrongSelf) } });
+          try {
+            s.sqlite.exec("INSERT INTO x_users (id,x_name,approval_status) VALUES ('target_x','Target','approved');" +
+              "INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES ('admin-1','target_x','owner');");
+            if (scenario !== "missing-target") s.sqlite.exec(
+              "INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,is_public,created_at,updated_at) " +
+              "VALUES ('s-target','ev-1','target_x','Target','reviewer',0,1,1)"
+            );
+            const before = s.before();
+            const rowsBefore = s.sqlite.prepare("SELECT * FROM event_staff ORDER BY id").all();
+            const markerBefore = s.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all();
+            const body = { ...transfer,
+              confirm_text: scenario === "wrong-transfer" ? "TRANSFER other" : transfer.confirm_text,
+              self_confirm_text: scenario === "wrong-self" ? "SELF CHANGE other" : transfer.self_confirm_text,
+            };
+            const expectedMessage = scenario === "wrong-transfer" ? wrongTransfer :
+              scenario === "missing-target" ? missingTarget :
+              scenario === "wrong-self" && phase === "target" ? wrongSelf : GENERIC;
+            const reachesFault = expectedMessage === GENERIC;
+            await withThrowingDiagnostics(async ({ errors, warningArgs }) => {
+              const res = await s.send("POST", "/owner-transfer", body);
+              assert.equal(res.status, reachesFault ? 503 : 409, label);
+              assert.equal(res.headers.get("cache-control"), "private, no-store", label);
+              assert.deepEqual(await res.json(), { ok: false, message: expectedMessage }, label);
+              assert.deepEqual(errors, reachesFault ? [["[MIG-0654] owner transfer unavailable"]] : [], label);
+              assert.deepEqual(warningArgs, [], label);
+            });
+            assert.equal(s.receipt.readFaults, reachesFault ? 1 : 0, label);
+            assert.equal(s.stats.batches, 0, label);
+            assert.deepEqual(s.before(), before, label);
+            assert.deepEqual(s.sqlite.prepare("SELECT * FROM event_staff ORDER BY id").all(), rowsBefore, label);
+            assert.deepEqual(s.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all(), markerBefore, label);
+          } finally {
+            s.sqlite.close();
+          }
+        }
+      }
+    }
+  }
+});
