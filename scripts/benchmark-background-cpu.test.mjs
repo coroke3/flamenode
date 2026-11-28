@@ -2112,3 +2112,45 @@ test("MIG-0610 T00b2: CLI render drains a backpressured stdout pipe before exit"
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("MIG-0610: offline report cannot label incomplete or inconsistent CPU evidence PASS", () => {
+  const kinds = ["normal", "limit", "invalid", "cold"];
+  const row = () => ({ id: "receipt", worker: "sync", noiseMs: 0.1, validMeasure: true,
+    summary: { overallMax: 1, resolutionMs: 0.1, verdict: "PASS", kinds: Object.fromEntries(kinds.map(k => [k,
+      { n: 50, p50: 0.5, p95: 0.9, max: 1, unexpectedStatus: 0, maxD1Statements: 1 }])) } });
+  const report = (r, extra = {}) => ({ samples: 50, coldSamples: 50, jobs: [r], triggers: [], ...extra });
+  const verdict = (r, expected, extra) => {
+    const md = renderMarkdown(report(r, extra));
+    assert.ok(md.includes("**" + expected + "**"), md);
+    if (expected !== "PASS") assert.ok(!md.includes("**PASS**"), md);
+  };
+  verdict(row(), "PASS");
+  for (const kind of kinds) {
+    for (const n of [0, 49, 51]) {
+      const r = row(); r.summary.kinds[kind].n = n;
+      verdict(r, n < 50 ? "NOT_MEASURED" : "INVALID");
+    }
+    const missing = row(); delete missing.summary.kinds[kind]; verdict(missing, "NOT_MEASURED");
+    for (const fields of [{ unexpectedStatus: 1 }, { max: -1 }, { max: Infinity }, { p95: 2 },
+      { p50: null }, { maxD1Statements: -1 }, { meetsMinSamples: false }]) {
+      const r = row(); Object.assign(r.summary.kinds[kind], fields); verdict(r, "INVALID");
+    }
+  }
+  for (const fields of [{ overallMax: 20 }, { overallMax: -1 }, { verdict: "INVALID" },
+    { verdict: "FAIL" }, { resolutionMs: -1 }, { noiseMs: 9 }]) {
+    const r = row(); Object.assign(r.summary, fields); verdict(r, "INVALID");
+  }
+  for (const fields of [{ validMeasure: false }, { validMeasure: "true" }, { noiseMs: -1 },
+    { firstInvalidSample: { stage: "warmup" } }]) {
+    const r = row(); Object.assign(r, fields); verdict(r, "INVALID");
+  }
+  const legacy = row(); delete legacy.summary.resolutionMs; verdict(legacy, "NOT_MEASURED");
+  verdict(row(), "NOT_MEASURED", { samples: 51 });
+  verdict(row(), "INVALID", { coldSamples: 49 });
+  const slow = row(); slow.summary.kinds.limit.max = 20; slow.summary.overallMax = 20; slow.summary.verdict = "FAIL";
+  verdict(slow, "FAIL");
+  const coarse = row(); coarse.summary.resolutionMs = 7; coarse.summary.verdict = "INCONCLUSIVE";
+  verdict(coarse, "INCONCLUSIVE");
+  verdict(row(), "PASS", { kinds: ["normal"] }); // presentation metadata cannot hide required kinds
+  assert.ok(renderMarkdown(report(row(), { kinds: ["normal"] })).includes("| cold |"));
+});

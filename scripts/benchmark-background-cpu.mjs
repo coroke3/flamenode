@@ -2039,27 +2039,56 @@ export function d1SimulatorCost(calibration = []) {
   const mean = key => per.reduce((sum, x) => sum + x[key], 0) / per.length;
   return { perStatementMs: mean("read"), requestOverheadMs: mean("overhead") };
 }
+// A persisted report is diagnostic data, not an independently trusted CPU receipt.
+function backgroundReportRowVerdict(row, report) {
+  if (row?.validMeasure !== true || row.firstInvalidSample != null) return "INVALID";
+  const summary = row.summary;
+  if (!summary || !Number.isFinite(row.noiseMs) || row.noiseMs < 0 ||
+      (summary.noiseMs !== undefined && summary.noiseMs !== row.noiseMs)) return "INVALID";
+  if (summary.verdict === "INVALID") return "INVALID";
+  if (summary.resolutionMs === undefined || summary.resolutionMs === null) return "NOT_MEASURED";
+  if (!Number.isFinite(summary.resolutionMs) || summary.resolutionMs < 0.1) return "INVALID";
+  const maxima = [];
+  for (const kind of ["normal", "limit", "invalid", "cold"]) {
+    const receipt = summary.kinds?.[kind];
+    const requested = (kind === "cold" ? report.coldSamples : report.samples) ?? MIN_SAMPLES;
+    if (!Number.isSafeInteger(requested) || requested < MIN_SAMPLES) return "INVALID";
+    if (!receipt) return "NOT_MEASURED";
+    if (!Number.isSafeInteger(receipt.n) || receipt.n < 0 ||
+        receipt.unexpectedStatus !== 0) return "INVALID";
+    if (receipt.n < requested) return "NOT_MEASURED";
+    if ((kind === "cold" ? report.coldSamples : report.samples) != null && receipt.n !== requested) return "INVALID";
+    if (![receipt.p50, receipt.p95, receipt.max].every(v => Number.isFinite(v) && v >= 0) ||
+        receipt.p50 > receipt.p95 || receipt.p95 > receipt.max ||
+        !Number.isSafeInteger(receipt.maxD1Statements) || receipt.maxD1Statements < 0 ||
+        receipt.meetsMinSamples === false) return "INVALID";
+    maxima.push(receipt.max);
+  }
+  if (summary.overallMax !== Math.max(...maxima)) return "INVALID";
+  const verdict = backgroundVerdict(summary.overallMax, row.noiseMs, summary.resolutionMs);
+  if (summary.verdict !== undefined && summary.verdict !== verdict) return "INVALID";
+  return verdict;
+}
+
 /** Markdown for BACKGROUND_CPU.md (U03) from a report produced by --run --out. */
 export function renderMarkdown(report) {
-  const kinds = report.kinds ?? ["normal", "limit", "invalid", "cold"];
+  const kinds = ["normal", "limit", "invalid", "cold"];
   const rows = [...(report.jobs ?? []), ...(report.triggers ?? [])];
   const sim = d1SimulatorCost(report.calibration);
   const lines = [];
   lines.push("| Job | kind | n | p50 (ms) | p95 (ms) | max (ms) | unexpected | max D1 stmts |");
   lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |");
   for (const r of rows) for (const kind of kinds) {
-    const k = r.summary.kinds[kind];
-    lines.push("| `" + r.id + "` | " + kind + " | " + k.n + " | " + fmt(k.p50) + " | " + fmt(k.p95) + " | " + fmt(k.max) + " | " + k.unexpectedStatus + " | " + k.maxD1Statements + " |");
+    const k = r.summary?.kinds?.[kind] ?? {};
+    lines.push("| `" + r.id + "` | " + kind + " | " + (k.n ?? "-") + " | " + fmt(k.p50) + " | " + fmt(k.p95) + " | " + fmt(k.max) + " | " + (k.unexpectedStatus ?? "-") + " | " + (k.maxD1Statements ?? "-") + " |");
   }
   lines.push("");
   lines.push("| Job | worker | limit (items) | baseline max / noise (ms) | 1-item max (ms) | overall max (ms) | verdict | cap = floor(7 / 1-item max) |");
   lines.push("| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |");
   for (const r of rows) {
-    const one = r.summary.kinds.normal.max, overall = r.summary.overallMax;
-    const resolution = r.summary.resolutionMs;
-    const knownResolution = Number.isFinite(resolution) && resolution >= 0.1;
-    const verdict = !r.validMeasure ? "INVALID" : !knownResolution ? "NOT_MEASURED" : backgroundVerdict(overall, r.noiseMs, resolution);
-    const cap = r.validMeasure && knownResolution && overall != null && overall >= BUDGET_MS ? limitRecommendation(one) : null;
+    const one = r.summary?.kinds?.normal?.max, overall = r.summary?.overallMax;
+    const verdict = backgroundReportRowVerdict(r, report);
+    const cap = !["INVALID", "NOT_MEASURED"].includes(verdict) && overall >= BUDGET_MS ? limitRecommendation(one) : null;
     lines.push("| `" + r.id + "` | " + r.worker + " | " + (r.limitItems ?? "-") + " | " + fmt(r.noiseMs) + " | " + fmt(one) + " | " + fmt(overall) + " | **" + verdict + "** | " + (cap == null ? "-" : cap) + " |");
   }
   if (sim) {
