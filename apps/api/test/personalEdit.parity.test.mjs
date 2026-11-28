@@ -965,14 +965,14 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(response.body, { error: "unavailable" });
       readOnly(response);
     };
-    const complete = (response) => {
+    const complete = (response, lastKey = "stage_permission_99") => {
       assert.equal(response.status, 200);
       assert.equal(response.body.kind, "ready");
       const option = response.body.eventOptions.find((row) => row.id === event);
       assert.ok(option);
       const stage = JSON.parse(option.video_form_settings_json).stage_permissions;
       assert.equal(stage.length, 100);
-      assert.equal(stage[99].id, "stage_permission_99");
+      assert.equal(stage[99].id, lastKey);
       assert.equal(stage[99].enabled, true);
       assert.equal(stage[99].required, true);
       readOnly(response);
@@ -986,8 +986,16 @@ if (runUnderRootTsx(import.meta.url)) {
       for (const [i, key] of ["stageXpermission_0", "STAGE_PERMISSION_0", "stage_permissionX"].entries()) {
         addQuestion.run("u-stage-impostor-" + i, event, key, i, 0, 0);
       }
+      for (let i = 0; i < 128; i++) {
+        addQuestion.run("u-stage-noise-" + i, event, "aaa_other_" + i, i, 0, 0);
+      }
       complete(await call(request, "tok-alice"));
       addLast();
+      denied(await call(request, "tok-alice"));
+      // Both branches of the indexed probe contribute to the same limit. With no exact key, 100 prefix rows still fit.
+      sqlite.prepare("DELETE FROM event_custom_questions WHERE id = 'u-stage-0'").run();
+      complete(await call(request, "tok-alice"), "stage_permission_last");
+      addQuestion.run("u-stage-0", event, "stage_permission", 0, 0, 1);
       denied(await call(request, "tok-alice"));
       const stranger = await call(formUrl("ed-none"), "tok-bob");
       assert.equal(stranger.status, 200);

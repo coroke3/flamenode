@@ -7,6 +7,8 @@ import {
   groupCustomQuestions,
   stageSettingsJsonByEvent,
   STAGE_PERMISSION_KEY_SQL,
+  STAGE_PERMISSION_QUESTION_KEY,
+  STAGE_PERMISSION_KEY_PREFIX,
   type CustomQuestionRow,
   type StageQuestionRow,
 } from "../entry/customQuestions.ts";
@@ -39,6 +41,8 @@ const MAX_STAGE_ANSWER_ROWS = 4;
 export const MAX_FORM_CUSTOM_ANSWERS = 100;
 /** Attached events listed with the options (CURRENT: unbounded). One extra sentinel row detects overflow. */
 const MAX_FORM_ATTACHED_EVENTS = 100;
+// BINARY index order: the underscore ending the canonical prefix is immediately before 0x60.
+const STAGE_PERMISSION_PREFIX_END = STAGE_PERMISSION_QUESTION_KEY + "\x60";
 /**
  * Every arm is bounded: access arms 204 (video 1, vevent 100, staff 100, mine 1, pol 2) + accepting 100 + attached 100
  * + questions 200 + stage settings 200 + answers 101 + stage question / answer rows 10 + software 160 + icon 49 + channel 49 + two overflow receipts.
@@ -120,10 +124,16 @@ function formExtra() {
       stage.sql,
       // The shared stage arm intentionally returns at most 100 rows per event. Probe only the existence
       // of the next row in the same option set and statement; never silently expose a partial settings list.
+      // Use disjoint exact-key and prefix-range scans on the existing (event_id, question_key) BINARY index.
+      // A residual substr() filter on the whole event would scan arbitrarily many unrelated questions.
       `SELECT 'stage_overflow' AS k, json_object('truncated', EXISTS (
          SELECT 1 FROM opt e WHERE EXISTS (
            SELECT 1 FROM event_custom_questions
-           WHERE event_id = e.id AND ${STAGE_PERMISSION_KEY_SQL}
+           WHERE event_id = e.id AND question_key = '${STAGE_PERMISSION_QUESTION_KEY}'
+           UNION ALL
+           SELECT 1 FROM event_custom_questions
+           WHERE event_id = e.id AND question_key >= '${STAGE_PERMISSION_KEY_PREFIX}'
+             AND question_key < '${STAGE_PERMISSION_PREFIX_END}'
            LIMIT 1 OFFSET ${MAX_STAGE_QUESTIONS_PER_EVENT}))) AS j`,
       // initialCustomAnswers: the video's answers to the active general questions of the option events
       `SELECT 'ans' AS k, json_object('event_id', q.event_id, 'question_key', q.question_key, 'answer_text', q.answer_text, 'answer_json', q.answer_json) AS j FROM (
