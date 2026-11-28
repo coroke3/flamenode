@@ -3326,6 +3326,7 @@ PRをrevert。`apps/api` に route が増えるだけで、本番 Route・D1・�
 - `apps/api/src/middleware/writeOrigin.ts`
 - `apps/api/src/middleware/costGuard.ts`
 - `apps/api/test/adminGuards.test.mjs`
+- `packages/server-core/src/audit/settings.ts` (MIG-0689 bounded authoritative read projection only; first owner retained)
 - `apps/api/test/adminAudit.current.parity.test.mjs` (exact shared-admission read-count compatibility only; first owner retained)
 - `apps/api/test/auditCopyGolden.test.mjs` (exact shared-admission read-count compatibility only; first owner retained)
 - `apps/api/test/videoChapters.test.mjs` (exact shared-admission read-count compatibility only; first owner retained)
@@ -3343,6 +3344,8 @@ PRをrevert。`apps/api` に route が増えるだけで、本番 Route・D1・�
 - **U01 joined admission snapshot:** after Origin and session resolution, join the user ToS/actor/active-X projection with the unique `system_settings.id='default'` row. Successful request uses one fresh request-local admission read. No global/cross-request authorization cache.
 - **U02 failure provenance:** on joined-query failure, retry canonical ToS first; preserve `503 db_unavailable` if it fails. Only after identity succeeds, retry CostGuard independently; preserve `503 cost_guard_blocked` if that read fails. Missing settings row remains `maintenance_mode`, not unauthenticated. Active-X is checked only after CostGuard.
 - **U03 dependent-route acceptance:** coordinate with resource owners and verify actual full route read/bind/batch accounting; this task's shared read reduction is not itself S3 acceptance. For existing consumer suites, the 2026-11-27 [Lead scope decision](https://github.com/coroke3/flamenode/pull/901#issuecomment-7213469681) and [#523 coordination](https://github.com/coroke3/flamenode/pull/523#issuecomment-7213468788) reserve the four non-conflicting exact-count test-only paths. Three additional suites are proposed only with the reviewed historical checkpoint reconciliation (MIG-0643 state synchronization to existing merged DONE; MIG-0604 release of completed SA-036 test path, BLOCKED unchanged). Adoption requires explicit Lead resolution and live-ownership recheck; no resource handlers or historical golden fixture edits, no assertion weakening, no first-owner transfer. The predecessor exact CI established only the expected one-read delta; final CI and real route acceptance remain mandatory.
+
+- **U04 bounded audit settings fallback:** read exactly the five audit setting columns in `getAuditLogSettings`; preserve raw values, defaults, fallback failure/credit and full write-side before/after snapshot. Do not claim a raw audit-field or actor bound. Verify mounted regression on exact HEAD; shared first owner retained.
 
 #### Test cases
 | ID | Input/operation | Expected |
@@ -3369,7 +3372,7 @@ npm run check:project-docs
 #### Ledger updates
 - Add MIG-0689 to `STATUS.md` as IN_PROGRESS, dependent only on MIG-0602.
 - Add this Work Order and the MIG-0689 task card.
-- Append MIG-0689 evidence only to its shared middleware and four reserved and three conditionally reconciled test compatibility rows in `FILE_MIGRATION_MATRIX.md`; preserve historical first owners, states and every unrelated row.
+- Append MIG-0689 evidence only to its shared middleware, scoped authoritative audit settings read, and reserved/conditionally reconciled test compatibility rows in `FILE_MIGRATION_MATRIX.md`; preserve historical first owners, states and every unrelated row.
 
 #### DONE checklist
 - [ ] Exact-head `migration-contract` and `migration-workspaces` both PASS.
