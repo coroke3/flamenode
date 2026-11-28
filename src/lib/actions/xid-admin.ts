@@ -1211,28 +1211,21 @@ async function rejectXIdLinkRequestOnce(
   }
 
   const now = Math.floor(Date.now() / 1000);
-  const reviewRequestType = request.request_type;
   const mutation = await prepareXIdLinkRejectionMutation(db, {
     request,
     actorUserId: operatorAuthUserId,
     actorXUserId: operatorActorXUserId,
     reason,
     now,
-    buildDm: async () => {
-      const rejectedXIdLabel =
-        request.requested_x_id ?? request.source_x_user_id ?? "不明";
+    buildDm: async ({ recipientUserId, type, template, dedupeKey }) => {
       const { buildXIdRejectedNotification } = await import(
         "@/lib/notifications/templates/xid"
       );
       return buildNotificationOutboxStatement(db, {
-        recipientUserId: request.requested_by_auth_user_id,
-        type: "x_id_rejected",
-        payload: buildXIdRejectedNotification({
-          requestedXId: request.requested_x_id ?? rejectedXIdLabel,
-          requestId: request.id,
-          reason: reason || null,
-        }),
-        dedupeKey: `xid_rejected:${request.id}`,
+        recipientUserId,
+        type,
+        payload: buildXIdRejectedNotification(template),
+        dedupeKey,
       });
     },
     loadChannel: async () => {
@@ -1248,27 +1241,14 @@ async function rejectXIdLinkRequestOnce(
       );
       return {
         resolveActor: (userId) => resolveNotificationActor(db, userId),
-        build: (requester, operatorActor) => {
-          const rejectXIdLabel =
-            request.requested_x_id ?? request.source_x_user_id ?? "不明";
-          return buildOpsChannelWebhookStatement(db, {
-            target: "account",
-            threadName: buildXIdRejectThreadName(rejectXIdLabel, requester),
-            actorUserId: operatorAuthUserId,
-            payload: buildChannelXIdRejectedNotification({
-              requestId: request.id,
-              requestType: reviewRequestType,
-              requestedXId: request.requested_x_id,
-              sourceXUserId: request.source_x_user_id,
-              targetXUserId: request.target_x_user_id,
-              requester,
-              operator: operatorActor,
-              reason: reason || null,
-              rejectedAt: now,
-            }),
-            dedupeKey: `xid_reject_webhook:${request.id}`,
-          });
-        },
+        build: ({ target, threadXId, actorUserId, template, dedupeKey }) =>
+          buildOpsChannelWebhookStatement(db, {
+            target,
+            threadName: buildXIdRejectThreadName(threadXId, template.requester),
+            actorUserId,
+            payload: buildChannelXIdRejectedNotification(template),
+            dedupeKey,
+          }),
       };
     },
   });

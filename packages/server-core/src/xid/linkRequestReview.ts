@@ -392,33 +392,90 @@ export async function prepareXIdReviewNotifications(input: {
   return { notification, channelNotification };
 }
 
+type RejectionRequest = typeof xIdentityRequests.$inferSelect;
+type RejectionDmInput = {
+  recipientUserId: string;
+  type: "x_id_rejected";
+  template: { requestedXId: string; requestId: string; reason: string | null };
+  dedupeKey: string;
+};
+type RejectionChannelInput = {
+  target: "account";
+  threadXId: string;
+  actorUserId: string;
+  template: {
+    requestId: string;
+    requestType: Exclude<RejectionRequest["request_type"], "merge" | "revert_merge">;
+    requestedXId: string | null;
+    sourceXUserId: string | null;
+    targetXUserId: string | null;
+    requester: NotificationActor | null;
+    operator: NotificationActor | null;
+    reason: string | null;
+    rejectedAt: number;
+  };
+  dedupeKey: string;
+};
+
 /**
  * SA-091: prepare the complete decision/audit/outbox batch for either host.
  * Call only after host authorization, request lookup and pending/type checks.
- * Notification factories stay host-owned (lazy imports, payload, dedupe and
- * transport). The caller commits the returned input once using its own
- * mutateWithAudit adapter; this service never executes SQL or wakes a Queue.
+ * The shared service owns the CURRENT notification arguments and dedupe keys;
+ * hosts retain lazy template rendering, transport, and the atomic commit/wake.
+ * This service never executes SQL or wakes a Queue.
  */
 export async function prepareXIdLinkRejectionMutation(
   db: ServerCoreDb,
   input: {
-    request: typeof xIdentityRequests.$inferSelect;
+    request: RejectionRequest;
     actorUserId: string;
     actorXUserId: string | null;
     reason: string;
     now: number;
-    buildDm: () => Promise<ReviewNotificationStatement | null>;
-    loadChannel: () => Promise<Omit<ReviewNotificationChannel, "overlayRequester">>;
+    buildDm: (input: RejectionDmInput) => Promise<ReviewNotificationStatement | null>;
+    loadChannel: () => Promise<{
+      resolveActor: ReviewNotificationChannel["resolveActor"];
+      build: (input: RejectionChannelInput) => Promise<ReviewNotificationStatement | null>;
+    }>;
   },
 ): Promise<AtomicAuditMutationInput> {
   const { request, actorUserId, actorXUserId, reason, now } = input;
+  const requestType = request.request_type;
+  if (request.status !== "pending" || requestType === "merge" || requestType === "revert_merge") {
+    throw new Error("Invalid link-request rejection plan");
+  }
+  const xidLabel = request.requested_x_id ?? request.source_x_user_id ?? "不明";
   const { notification, channelNotification } = await prepareXIdReviewNotifications({
     requesterUserId: request.requested_by_auth_user_id,
     operatorUserId: actorUserId,
-    buildDm: input.buildDm,
+    buildDm: () => input.buildDm({
+      recipientUserId: request.requested_by_auth_user_id,
+      type: "x_id_rejected",
+      template: { requestedXId: xidLabel, requestId: request.id, reason: reason || null },
+      dedupeKey: `xid_rejected:${request.id}`,
+    }),
     loadChannel: async () => {
       const channel = await input.loadChannel();
-      return { resolveActor: channel.resolveActor, build: channel.build };
+      return {
+        resolveActor: channel.resolveActor,
+        build: (requester, operator) => channel.build({
+          target: "account",
+          threadXId: xidLabel,
+          actorUserId,
+          template: {
+            requestId: request.id,
+            requestType,
+            requestedXId: request.requested_x_id,
+            sourceXUserId: request.source_x_user_id,
+            targetXUserId: request.target_x_user_id,
+            requester,
+            operator,
+            reason: reason || null,
+            rejectedAt: now,
+          },
+          dedupeKey: `xid_reject_webhook:${request.id}`,
+        }),
+      };
     },
   });
   const notificationStatements: BatchItem<"sqlite">[] = [];

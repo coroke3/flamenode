@@ -948,12 +948,22 @@ test("SA-090/091 notification preparation stops at the original failed boundary"
 });
 
 test("SA-091 shared mutation preparation matches CURRENT plan, notification order and wake policy", async () => {
-  for (const requestType of ["new_link", "existing_link", "alias"]) {
+  // The last three inputs exercise CURRENT nullish (not truthy) label fallback.
+  for (const [requestType, requestedXId, sourceXUserId, targetXUserId] of [
+    ["new_link", "candidate", null, null],
+    ["existing_link", "candidate", null, "target"],
+    ["alias", "候補@everyone", null, "target"],
+    ["alias", null, "source", "target"],
+    ["new_link", null, null, null],
+    ["existing_link", "", "source", "target"],
+  ]) {
     for (const actorXUserId of [null, "reviewer-x"]) {
       for (const reason of ["", "manual decision"]) {
         for (const hasDm of [false, true]) {
           for (const hasChannel of [false, true]) {
-            const row = { ...request, request_type: requestType };
+            const row = { ...request, request_type: requestType, requested_x_id: requestedXId,
+              source_x_user_id: sourceXUserId, target_x_user_id: targetXUserId };
+            const label = requestedXId ?? sourceXUserId ?? "不明";
             const calls = [];
             const dm = { fixture: "dm", then() { assert.fail("raw DM statement awaited"); } };
             const channel = { fixture: "channel", then() { assert.fail("raw channel statement awaited"); } };
@@ -961,7 +971,16 @@ test("SA-091 shared mutation preparation matches CURRENT plan, notification orde
             const reviewer = { userId: "reviewer" };
             const input = {
               request: row, actorUserId: "reviewer", actorXUserId, reason, now: 20,
-              buildDm: async () => { calls.push("dm"); return hasDm ? { statement: dm } : null; },
+              buildDm: async (args) => {
+                calls.push("dm");
+                assert.deepEqual(args, {
+                  recipientUserId: row.requested_by_auth_user_id,
+                  type: "x_id_rejected",
+                  template: { requestedXId: label, requestId: row.id, reason: reason || null },
+                  dedupeKey: `xid_rejected:${row.id}`,
+                });
+                return hasDm ? { statement: dm } : null;
+              },
               loadChannel: async () => {
                 calls.push("load");
                 return {
@@ -969,10 +988,18 @@ test("SA-091 shared mutation preparation matches CURRENT plan, notification orde
                     calls.push(id);
                     return id === row.requested_by_auth_user_id ? actor : reviewer;
                   },
-                  build: async (requester, operator) => {
+                  build: async (args) => {
                     calls.push("channel");
-                    assert.strictEqual(requester, actor);
-                    assert.strictEqual(operator, reviewer);
+                    assert.deepEqual(args, {
+                      target: "account", threadXId: label, actorUserId: "reviewer",
+                      template: {
+                        requestId: row.id, requestType, requestedXId, sourceXUserId, targetXUserId,
+                        requester: actor, operator: reviewer, reason: reason || null, rejectedAt: 20,
+                      },
+                      dedupeKey: `xid_reject_webhook:${row.id}`,
+                    });
+                    assert.strictEqual(args.template.requester, actor);
+                    assert.strictEqual(args.template.operator, reviewer);
                     return hasChannel ? { statement: channel } : null;
                   },
                 };
@@ -1001,6 +1028,16 @@ test("SA-091 shared mutation preparation matches CURRENT plan, notification orde
 });
 
 test("SA-091 shared mutation preparation fails at the original notification boundary without a plan", async () => {
+  for (const invalid of [
+    { status: "approved" }, { request_type: "merge" }, { request_type: "revert_merge" },
+  ]) {
+    await assert.rejects(prepareXIdLinkRejectionMutation({}, {
+      request: { ...request, ...invalid }, actorUserId: "reviewer", actorXUserId: null,
+      reason: "", now: 20,
+      buildDm: async () => { assert.fail("invalid plan must not build DM"); },
+      loadChannel: async () => { assert.fail("invalid plan must not load channel"); },
+    }), /Invalid link-request rejection plan/);
+  }
   const phases = ["dm", "load", "applicant", "reviewer", "channel"];
   for (const phase of phases) {
     const calls = [];
