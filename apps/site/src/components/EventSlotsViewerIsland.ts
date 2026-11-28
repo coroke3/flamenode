@@ -3,6 +3,8 @@ import { flushSync } from "react-dom";
 import { ACTIVE_X_CHANGED_EVENT } from "../../../../src/lib/client/activeXSwitchEvents.ts";
 import {
   runSlotMutation,
+  releaseSlot,
+  extendSlot,
   type SlotMutationOutcome,
   type SlotMutationPresentation,
 } from "../lib/slotReservation.ts";
@@ -348,6 +350,158 @@ export interface ViewerSlotsHostState<T extends ViewerSlotBase> extends ViewerSl
     mutate: SlotMutationAction,
     onOutcome?: SlotMutationOutcomeHandler,
   ) => Promise<SlotMutationHostResult>;
+}
+
+
+/** U03q: a confirmation captures the committed viewer at the time it opens.
+ * Caller must discard the dialog with the viewer UI on scope retirement.
+ * Neither opening nor canceling a confirmation performs a network request.
+ */
+export type SlotGroupConfirmationIntent =
+  | { operation: "release"; slotId: string; group?: {
+      slotLabel: string; size: number; position: number;
+    } }
+  | { operation: "extend"; slotId: string; direction: "backward" | "forward";
+      operatorOverrideRequired: boolean };
+
+type SlotMutationRunner = ViewerSlotsHostState<ViewerSlotBase>["runMutation"];
+
+export interface SlotGroupConfirmation {
+  title: string;
+  paragraphs: readonly string[];
+  confirmLabel: string;
+  tone: "danger" | "default";
+  isCurrent: () => boolean;
+  cancel: () => void;
+  submit: (
+    runMutation: SlotMutationRunner,
+    onOutcome?: SlotMutationOutcomeHandler,
+    fetcher?: typeof fetch,
+  ) => Promise<SlotMutationHostResult>;
+}
+
+export function createSlotGroupConfirmation(
+  eventId: string,
+  intent: SlotGroupConfirmationIntent,
+  canPost: boolean,
+  captureMutationReceipt: ViewerSlotsState<ViewerSlotBase>["captureMutationReceipt"],
+): SlotGroupConfirmation | null {
+  const receipt = captureMutationReceipt();
+  if (!receipt) return null;
+  let consumed = false;
+  // Snapshot the concrete slot/edge, direction and override when opening.
+  // Never rebuild an old dialog's POST from a successor viewer's props.
+  const slotId = intent.slotId;
+  const release = intent.operation === "release";
+  const direction = intent.operation === "extend" ? intent.direction : null;
+  const override = intent.operation === "extend" && intent.operatorOverrideRequired;
+  const backward = direction === "backward";
+  const group = intent.operation === "release" ? intent.group : undefined;
+  const paragraphs = release
+    ? group
+      ? [
+          `${group.slotLabel} の枠を解放しますか？`,
+          `この枠は連続${group.size}枠の${group.position}枠目です。解放後は必要に応じて前後の枠が別の連続枠に分かれます。`,
+        ]
+      : ["この枠を解放します。よろしいですか?"]
+    : [backward
+        ? "自分のグループに前方の空き枠を 1 つ追加します。"
+        : "自分のグループに後方の空き枠を 1 つ追加します。"];
+  const isCurrent = () => !consumed && receipt();
+  return {
+    title: release ? "枠を解放しますか?"
+      : backward ? "前の枠を追加しますか?" : "後ろの枠を追加しますか?",
+    paragraphs,
+    confirmLabel: release ? "解放する" : "追加する",
+    tone: release ? "danger" : "default",
+    isCurrent,
+    cancel: () => { consumed = true; },
+    submit: async (runMutation, onOutcome, fetcher = fetch) => {
+      if (!isCurrent()) return { kind: "stale" };
+      consumed = true;
+      // Host also validates its own current receipt and single-flight guard.
+      // No retry even if the first submission is busy or its outcome ambiguous.
+      if (direction === null) {
+        return runMutation({ operation: "release" },
+          () => releaseSlot(eventId, slotId, fetcher), onOutcome);
+      }
+      return runMutation({ operation: "extend", canPost },
+        () => extendSlot(eventId, slotId, {
+          direction,
+          ...(override ? { operator_override: true } : {}),
+        }, fetcher), onOutcome);
+    },
+  };
+}
+
+/** Unmounted presentation candidate. CSS/native modal and parent-scope
+ * integration remain U03 acceptance work; this is not enabled on a route.
+ */
+export function SlotGroupConfirmationDialog({
+  confirmation,
+  busy = false,
+  runMutation,
+  onDismiss,
+  onSubmitted,
+  onOutcome,
+}: {
+  confirmation: SlotGroupConfirmation | null;
+  busy?: boolean;
+  runMutation: SlotMutationRunner;
+  onDismiss: () => void;
+  onSubmitted: (result: Promise<SlotMutationHostResult>) => void;
+  onOutcome?: SlotMutationOutcomeHandler;
+}): React.ReactElement | null {
+  const titleId = React.useId();
+  const messageId = React.useId();
+  const cancel = React.useCallback(() => {
+    if (busy || !confirmation) return;
+    confirmation.cancel();
+    onDismiss();
+  }, [busy, confirmation, onDismiss]);
+  React.useEffect(() => {
+    if (!confirmation || typeof document === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") cancel();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [confirmation, cancel]);
+  if (!confirmation) return null;
+  const confirm = () => {
+    if (busy) return;
+    // A retired or already consumed receipt closes without another POST.
+    if (!confirmation.isCurrent()) {
+      onDismiss();
+      return;
+    }
+    const result = confirmation.submit(runMutation, onOutcome);
+    onDismiss();
+    onSubmitted(result);
+  };
+  return React.createElement("div", {
+    className: "slot-confirm-backdrop", role: "presentation",
+    onClick: (event: React.MouseEvent<HTMLDivElement>) => {
+      if (event.target === event.currentTarget) cancel();
+    },
+  }, React.createElement("div", {
+    className: "slot-confirm-dialog", role: "alertdialog", "aria-modal": true,
+    "aria-labelledby": titleId, "aria-describedby": messageId,
+  },
+    React.createElement("p", { id: titleId }, confirmation.title),
+    React.createElement("div", { id: messageId },
+      confirmation.paragraphs.map((paragraph, i) =>
+        React.createElement("p", { key: i }, paragraph))),
+    React.createElement("div", null,
+      React.createElement("button", {
+        type: "button", className: "fn-btn fn-btn-ghost", disabled: busy, onClick: cancel,
+      }, "キャンセル"),
+      React.createElement("button", {
+        type: "button", disabled: busy, autoFocus: true, onClick: confirm,
+        className: confirmation.tone === "danger" ? "fn-btn fn-btn-danger" : "fn-btn fn-btn-primary",
+      }, busy ? "処理中…" : confirmation.confirmLabel),
+    ),
+  ));
 }
 
 const NO_PUBLIC_REFRESH = () => Promise.resolve(false);

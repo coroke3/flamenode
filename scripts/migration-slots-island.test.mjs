@@ -1623,3 +1623,100 @@ test("U03p CURRENT reserve dialog count, preview, and operator warning preserve 
     for (const row of model.reservePreviewSlots) assert.ok(rows.includes(row), name + ": preserve row identity");
   }
 });
+
+
+test("U03q release/extend confirmation snapshots the original receipt and sends at most one POST", async () => {
+  const { createSlotGroupConfirmation } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const srv = server(200, { ok: true });
+  const presentations = [];
+  let hostCalls = 0;
+  const run = async (presentation, mutate) => {
+    hostCalls += 1;
+    presentations.push(presentation);
+    await mutate();
+    return { kind: "busy" }; // The receipt is consumed even if the host reports busy.
+  };
+  let valid = true;
+  const capture = () => () => valid;
+  assert.equal(createSlotGroupConfirmation("e", { operation: "release", slotId: "s" }, true, () => null), null);
+  const group = createSlotGroupConfirmation("my/event", {
+    operation: "release", slotId: "slot?#", group: { slotLabel: "12:00", size: 3, position: 2 },
+  }, true, capture);
+  assert.equal(group.title, "枠を解放しますか?");
+  assert.equal(group.confirmLabel, "解放する");
+  assert.equal(group.tone, "danger");
+  assert.deepEqual(group.paragraphs, [
+    "12:00 の枠を解放しますか？",
+    "この枠は連続3枠の2枠目です。解放後は必要に応じて前後の枠が別の連続枠に分かれます。",
+  ]);
+  assert.equal(srv.calls.length, 0);
+  assert.equal((await group.submit(run, undefined, srv.fetcher)).kind, "busy");
+  assert.equal((await group.submit(run, undefined, srv.fetcher)).kind, "stale");
+  assertPost(srv.calls[0], "/api/events/my%2Fevent/slots/slot%3F%23/release", undefined);
+  assert.deepEqual(presentations[0], { operation: "release" });
+  assert.equal(hostCalls, 1);
+
+  const intent = { operation: "extend", slotId: "edge", direction: "backward", operatorOverrideRequired: true };
+  const back = createSlotGroupConfirmation("e", intent, false, capture);
+  assert.equal(back.title, "前の枠を追加しますか?");
+  assert.deepEqual(back.paragraphs, ["自分のグループに前方の空き枠を 1 つ追加します。"]);
+  intent.slotId = "other";
+  intent.direction = "forward";
+  intent.operatorOverrideRequired = false;
+  await back.submit(run, undefined, srv.fetcher);
+  assertPost(srv.calls[1], "/api/events/e/slots/edge/extend", {
+    direction: "backward", operator_override: true,
+  });
+  assert.deepEqual(presentations[1], { operation: "extend", canPost: false });
+
+  const forward = createSlotGroupConfirmation("e", intent, true, capture);
+  assert.equal(forward.title, "後ろの枠を追加しますか?");
+  assert.equal(forward.confirmLabel, "追加する");
+  assert.equal(forward.tone, "default");
+  assert.deepEqual(forward.paragraphs, ["自分のグループに後方の空き枠を 1 つ追加します。"]);
+  await forward.submit(run, undefined, srv.fetcher);
+  assertPost(srv.calls[2], "/api/events/e/slots/other/extend", { direction: "forward" });
+  assert.deepEqual(presentations[2], { operation: "extend", canPost: true });
+
+  const canceled = createSlotGroupConfirmation("e", { operation: "release", slotId: "s" }, true, capture);
+  assert.deepEqual(canceled.paragraphs, ["この枠を解放します。よろしいですか?"]);
+  canceled.cancel();
+  assert.equal(canceled.isCurrent(), false);
+  assert.equal((await canceled.submit(run, undefined, srv.fetcher)).kind, "stale");
+  const stale = createSlotGroupConfirmation("e", intent, true, capture);
+  valid = false;
+  assert.equal((await stale.submit(run, undefined, srv.fetcher)).kind, "stale");
+  assert.equal(hostCalls, 3);
+  assert.equal(srv.calls.length, 3, "cancel and stale confirmation never dispatch");
+});
+
+test("U03q unmounted confirmation presentation exposes accessible labels and cancel/confirm controls", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { createSlotGroupConfirmation, SlotGroupConfirmationDialog } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  let calls = 0;
+  const props = {
+    confirmation: createSlotGroupConfirmation("e", {
+      operation: "extend", slotId: "s", direction: "forward", operatorOverrideRequired: false,
+    }, true, () => () => true),
+    runMutation: async () => { calls += 1; return { kind: "busy" }; },
+    onDismiss: () => { calls += 1; },
+    onSubmitted: () => { calls += 1; },
+  };
+  const html = renderToStaticMarkup(React.createElement(SlotGroupConfirmationDialog, props));
+  assert.match(html, /role="alertdialog"/);
+  assert.match(html, /aria-modal="true"/);
+  assert.match(html, /aria-labelledby=/);
+  assert.match(html, /aria-describedby=/);
+  assert.match(html, /後ろの枠を追加しますか/);
+  assert.match(html, /キャンセル/);
+  assert.match(html, /追加する/);
+  const busyHtml = renderToStaticMarkup(React.createElement(SlotGroupConfirmationDialog, { ...props, busy: true }));
+  assert.equal((busyHtml.match(/disabled=""/g) ?? []).length, 2);
+  assert.match(busyHtml, /処理中/);
+  assert.equal(renderToStaticMarkup(React.createElement(SlotGroupConfirmationDialog, {
+    ...props, confirmation: null,
+  })), "");
+  assert.equal(calls, 0, "rendering the candidate never sends or dismisses");
+});
