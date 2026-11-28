@@ -894,6 +894,15 @@ export async function transferEventOwnership(args: {
         WHERE event_id = ${args.eventId}
           AND id IN (${args.fromStaffId}, ${args.toStaffId})
           AND (${transferSnapshotMatches(from!)} OR ${transferSnapshotMatches(to!)})) = 2
+      -- The self-confirmation decision must still describe the source X ID
+      -- at the mutation boundary, including approved links of either role.
+      AND EXISTS (
+        SELECT 1 FROM x_user_account_links AS self_link
+        INNER JOIN x_users AS self_xu ON self_xu.id = self_link.x_user_id
+        WHERE self_link.auth_user_id = ${args.actorUserId}
+          AND self_link.x_user_id = ${from!.x_user_id}
+          AND self_xu.approval_status = 'approved'
+      ) = ${actorIsFrom ? 1 : 0}
     `))],
     mutationStatements: [args.db.run(sql`
       UPDATE event_staff

@@ -335,3 +335,45 @@ test("SEC-933: audited transfer rejects same-second stale snapshots and keeps th
     } finally { sqlite.close(); }
   }
 });
+
+test("SEC-933: transfer self-confirmation decision is fenced within the same atomic batch", async () => {
+  const addSourceLink = (role) => "INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_alice', 'admin-1', '" + role + "', " + NOW + ", " + NOW + ")";
+  const cases = [
+    ["new manager self link", false, addSourceLink("manager"), false],
+    ["new owner self link", false, addSourceLink("owner"), false],
+    ["removed self link", true, "DELETE FROM x_user_account_links WHERE x_user_id='x_alice' AND auth_user_id='admin-1'", false],
+    ["revoked self approval", true, "UPDATE x_users SET approval_status='pending' WHERE id='x_alice'", false],
+    ["same self, different role", true, "UPDATE x_user_account_links SET link_role='owner' WHERE x_user_id='x_alice' AND auth_user_id='admin-1'", true],
+    ["unrelated target link", false, "INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_bob', 'admin-1', 'manager', " + NOW + ", " + NOW + ")", true],
+    ["unchanged confirmed self", true, "SELECT 1", true],
+  ];
+  const links = (sqlite) => sqlite.prepare("SELECT * FROM x_user_account_links ORDER BY x_user_id, auth_user_id").all();
+  const approvals = (sqlite) => sqlite.prepare("SELECT id, approval_status FROM x_users ORDER BY id").all();
+  for (const [name, initiallySelf, competingSql, commits] of cases) {
+    let competingLinks, competingApprovals, competingStaff;
+    const { sqlite, db, stats } = transferWorld((s) => {
+      s.exec(competingSql);
+      competingLinks = links(s);
+      competingApprovals = approvals(s);
+      competingStaff = transferRawSnapshot(s);
+    });
+    try {
+      if (initiallySelf) sqlite.exec(addSourceLink("manager"));
+      const args = { ...transferArgs(db), selfConfirmText: initiallySelf ? "SELF CHANGE evt-1" : null };
+      if (commits) {
+        const result = await transferEventOwnership(args);
+        assert.ok(result.transferRunId, name);
+        assert.equal(staffRow(sqlite, "staff-1").permission_preset, "manager", name);
+        assert.equal(staffRow(sqlite, "staff-2").permission_preset, "owner", name);
+      } else {
+        await assert.rejects(transferEventOwnership(args), name);
+        assert.deepEqual(transferRawSnapshot(sqlite), competingStaff, name);
+        assert.equal(staffRow(sqlite, "staff-1").permission_preset, "owner", name);
+      }
+      assert.equal(stats.batches, 1, name);
+      assert.deepEqual(links(sqlite), competingLinks, name);
+      assert.deepEqual(approvals(sqlite), competingApprovals, name);
+      assert.equal(auditCount(sqlite), commits ? 2 : 0, name);
+    } finally { sqlite.close(); }
+  }
+});
