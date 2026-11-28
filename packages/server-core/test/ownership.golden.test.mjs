@@ -479,3 +479,59 @@ test("SEC-933: late audit INSERT abort or silent omission rolls back both owners
     }
   }
 });
+
+test("SEC-933: initial non-round-trippable legacy staff values cannot produce an audited transfer", async () => {
+  // Corrupt values exist before the first read, not as a competing write.
+  // Neither read rejection nor atomic assertion failure may modify the
+  // original stored bytes or add an audit.
+  const fixtures = [
+    ["invalid UTF-8 name", "display_name=CAST(X'426F6280' AS TEXT)", false],
+    ["name BLOB", "display_name=CAST(display_name AS BLOB)", false],
+    ["invalid Unicode scalar label", "public_role_label=CAST(X'EDA080' AS TEXT)", false],
+    ["invalid UTF-8 custom JSON", "custom_permission_keys_json=CAST(X'5BFF5D' AS TEXT)", false],
+    ["REAL public flag", "is_public=1.5", false],
+    ["REAL approval time", "approved_at=1.5", false],
+    ["unsafe creation time", "created_at=9007199254740993", false],
+    ["unsafe update time", "updated_at=-9007199254740993", false],
+    ["literal replacement character", "display_name=CAST(X'426F62EFBFBD' AS TEXT)", true],
+    ["valid supplementary Unicode label", "public_role_label='日本🚀'", true],
+    ["raw whitespace JSON", "custom_permission_keys_json=' [ ] '", true],
+    ["nullable approval time", "approved_at=NULL", true],
+    ["integer public flag", "is_public=0", true],
+  ];
+  const ids = ["staff-1", "staff-2"];
+  for (const id of ids) {
+    for (const [label, assignment, valid] of fixtures) {
+      const name = id + " " + label;
+      const { sqlite, db, stats } = transferWorld();
+      try {
+        sqlite.prepare("UPDATE event_staff SET " + assignment + " WHERE id=?").run(id);
+        const rawBefore = transferRawSnapshot(sqlite);
+        const args = { ...transferArgs(db), now: NOW + 1 };
+        if (!valid) {
+          await assert.rejects(transferEventOwnership(args), name);
+          assert.ok(stats.batches <= 1, name + " no implicit retry");
+          // Unsafe int64 can fail in the native D1 adapter before the batch.
+          // Do not read a full unsafe integer row merely to check rollback.
+          assert.deepEqual(transferRawSnapshot(sqlite), rawBefore, name);
+          assert.equal(sqlite.prepare("SELECT permission_preset FROM event_staff WHERE id='staff-1'").get().permission_preset, "owner", name);
+          assert.equal(auditCount(sqlite), 0, name);
+        } else {
+          const before = ids.map(staffId => ({ ...staffRow(sqlite, staffId) }));
+          const receipt = await transferEventOwnership(args);
+          assert.ok(receipt.transferRunId, name);
+          assert.equal(stats.batches, 1, name);
+          const expected = before.map((row, i) => ({
+            ...row, permission_preset: i === 0 ? "manager" : "owner",
+            custom_permission_keys_json: null, updated_at: NOW + 1,
+          }));
+          assert.deepEqual(ids.map(staffId => ({ ...staffRow(sqlite, staffId) })), expected, name);
+          const audits = sqlite.prepare("SELECT target_id, before_json, after_json FROM audit_logs ORDER BY target_id").all();
+          assert.deepEqual(audits.map(a => a.target_id), ids, name);
+          assert.deepEqual(audits.map(a => JSON.parse(a.before_json)), before, name);
+          assert.deepEqual(audits.map(a => JSON.parse(a.after_json)), expected, name);
+        }
+      } finally { sqlite.close(); }
+    }
+  }
+});
