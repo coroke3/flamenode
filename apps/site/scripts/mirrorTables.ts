@@ -59,6 +59,9 @@ export async function mirrorTables(
   tables: readonly string[] = MIRRORED_TABLES,
   pageSize: number = DEFAULT_MIRROR_PAGE_SIZE,
 ): Promise<MirrorReport> {
+  if (!Number.isSafeInteger(pageSize) || pageSize < 1) {
+    throw new RangeError("mirror pageSize must be a positive safe integer");
+  }
   const report: MirrorReport = { statements: 0, rows: 0 };
   // Tables are filled one after the other, in any order; the source already satisfied its own constraints.
   await run(scratch, "PRAGMA foreign_keys = OFF");

@@ -338,6 +338,18 @@ export async function produceSnapshots(input: ProduceInput): Promise<ProduceResu
       (!Number.isSafeInteger(input.nowSec) || input.nowSec < 0 || input.nowSec > maxDateUnixSec)) {
     throw new RangeError("snapshot nowSec must be a nonnegative integer within JavaScript Date range");
   }
+  // Reject invalid programmatic batching options before entering the queue or
+  // touching the source/scratch DB. The standalone helpers also guard their inputs.
+  if (input.mode === "batched") {
+    if (input.creatorsPerQuery !== undefined &&
+        (!Number.isSafeInteger(input.creatorsPerQuery) || input.creatorsPerQuery < 1)) {
+      throw new RangeError("creatorsPerQuery must be a positive safe integer");
+    }
+    if (input.mirrorPageSize !== undefined &&
+        (!Number.isSafeInteger(input.mirrorPageSize) || input.mirrorPageSize < 1)) {
+      throw new RangeError("mirrorPageSize must be a positive safe integer");
+    }
+  }
   const previous = snapshotProducerTail;
   let release!: () => void;
   snapshotProducerTail = new Promise<void>((resolve) => { release = resolve; });

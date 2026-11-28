@@ -102,6 +102,9 @@ export async function readUserObjects(
   generatedAt: number,
   creatorsPerQuery: number = DEFAULT_CREATORS_PER_QUERY,
 ): Promise<Map<string, unknown>> {
+  if (!Number.isSafeInteger(creatorsPerQuery) || creatorsPerQuery < 1) {
+    throw new RangeError("creatorsPerQuery must be a positive safe integer");
+  }
   const objects = new Map<string, unknown>();
 
   const profiles = new Map<string, Row>();

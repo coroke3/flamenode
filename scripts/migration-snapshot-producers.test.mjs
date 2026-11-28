@@ -746,6 +746,54 @@ test("MIG-0509 regression: batched snapshot budget cannot be disabled by invalid
   assert.equal(attemptedReads, 0, "invalid caps must be rejected before remote D1 activity");
 });
 
+test("MIG-0509 regression: invalid programmatic batching sizes fail before any database activity", async () => {
+  const { readUserObjects } = await import("../apps/site/scripts/batchedUserReader.ts");
+  const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
+  let remoteCalls = 0, scratchCalls = 0;
+  const db = { prepare() { remoteCalls++; throw new Error("unexpected remote read"); } };
+  const scratch = { prepare() { scratchCalls++; throw new Error("unexpected scratch access"); } };
+  for (const invalid of [0, -1, -0.5, 1.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, null, "1"]) {
+    for (const [key, message] of [
+      ["creatorsPerQuery", /creatorsPerQuery must be a positive safe integer/],
+      ["mirrorPageSize", /mirrorPageSize must be a positive safe integer/],
+    ]) {
+      await assert.rejects(
+        produceSnapshots({ db, scratch, mode: "batched", generation: "invalid-size", [key]: invalid }),
+        { name: "RangeError", message },
+        key + "=" + String(invalid),
+      );
+    }
+    await assert.rejects(readUserObjects(db, ["creator_a"], NOW, invalid),
+      { name: "RangeError", message: /creatorsPerQuery must be a positive safe integer/ });
+    await assert.rejects(mirrorTables(db, scratch, ["events"], invalid),
+      { name: "RangeError", message: /mirror pageSize must be a positive safe integer/ });
+  }
+  assert.equal(remoteCalls, 0);
+  assert.equal(scratchCalls, 0);
+});
+
+test("MIG-0509 regression: positive mirror page sizes keep keyset paging and exact rows", async () => {
+  const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
+  const source = new DatabaseSync(":memory:");
+  source.exec("CREATE TABLE mirror_fixture (id INTEGER PRIMARY KEY, label TEXT); INSERT INTO mirror_fixture VALUES (1,'a'),(4,'b'),(9,'c'),(20,'d'),(30,'e')");
+  try {
+    for (const pageSize of [1, 2, 5, 6, undefined]) {
+      const scratch = new DatabaseSync(":memory:");
+      try {
+        scratch.exec("CREATE TABLE mirror_fixture (id INTEGER PRIMARY KEY, label TEXT)");
+        const log = [];
+        const report = await mirrorTables(readOnly(source, log), d1(scratch), ["mirror_fixture"], pageSize);
+        const effective = pageSize ?? 300;
+        assert.equal(report.rows, 5);
+        assert.equal(report.statements, Math.floor(5 / effective) + 1);
+        assert.equal(log.length, report.statements);
+        assert.deepEqual(scratch.prepare("SELECT * FROM mirror_fixture ORDER BY id").all(),
+          source.prepare("SELECT * FROM mirror_fixture ORDER BY id").all());
+      } finally { scratch.close(); }
+    }
+  } finally { source.close(); }
+});
+
 test("MIG-0509 regression: concurrent snapshot generations retain independent frozen clocks", async () => {
   const previousClock = Date.now;
   const makeDb = () => {
