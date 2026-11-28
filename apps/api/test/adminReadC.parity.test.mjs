@@ -372,15 +372,57 @@ if (runUnderRootTsx(import.meta.url)) {
   test("T01 videos/[id]: a surface over 64 KiB is truncated instead of failing with 503", async () => {
     const base = sqlite.prepare("SELECT * FROM videos WHERE id = 'av-overflow'").get();
     insert(sqlite, "videos", { ...base, id: "av-huge", youtube_video_id: null });
-    for (let i = 0; i < 3; i += 1) {
-      insert(sqlite, "video_members", { id: `vm-huge-${i}`, video_id: "av-huge", name: "N".repeat(30_000), is_public_member: 1, order_index: i, can_edit: 0 });
+    insert(sqlite, "video_members", { id: "vm-huge-0", video_id: "av-huge", name: "N", is_public_member: 1, order_index: 0, can_edit: 0 });
+    const setName = sqlite.prepare("UPDATE video_members SET name = ? WHERE id = ?");
+    // Derive the byte overhead from the same SQLite JSON projection, not from JS length.
+    const projection = sqlite.prepare("SELECT json_group_array(json_object('name', name, 'role', role, 'x_user_id', x_user_id, 'is_public_member', is_public_member)) AS surface FROM video_members WHERE video_id = ?");
+    const overhead = Buffer.byteLength(projection.get("av-huge").surface) - 1;
+    const limit = 64 * 1024;
+    for (const unit of ["N", "é", "あ", "🚀"]) {
+      for (const size of [limit - 1, limit, limit + 1]) {
+        const padding = size - overhead;
+        const width = Buffer.byteLength(unit);
+        const name = unit.repeat(Math.floor(padding / width)) + "N".repeat(padding % width);
+        setName.run(name, "vm-huge-0");
+        const projected = projection.get("av-huge").surface;
+        assert.equal(Buffer.byteLength(projected), size);
+        // Observe the real data statement, not only a separately reconstructed projection.
+        const baseD1 = createD1(sqlite);
+        const receipts = [];
+        const d1 = {
+          ...baseD1,
+          prepare(sql) {
+            const stmt = baseD1.prepare(sql);
+            if (!sql.includes(") q) AS members,")) return stmt;
+            return {
+              ...stmt,
+              bind(...params) {
+                const bound = stmt.bind(...params);
+                return {
+                  ...bound,
+                  async first() {
+                    const row = await bound.first();
+                    receipts.push(row?.members);
+                    return row;
+                  },
+                };
+              },
+            };
+          },
+        };
+        const res = await call("/videos/av-huge", "tok-root", { d1 });
+        assert.deepEqual(receipts, [projected], "actual detail SQL surface");
+        assert.equal(Buffer.byteLength(receipts[0]), size);
+        assert.equal(res.status, 200);
+        const validated = AdminVideoDetailResponseSchema.parse(res.body);
+        assert.equal(validated.truncated, size > limit);
+        assert.deepEqual(validated.video.members.map((member) => member.name), size > limit ? [] : [name]);
+        assert.equal(validated.video.id, "av-huge");
+        assert.equal(res.headers.get("cache-control"), "private, no-store");
+        assert.equal(res.stats.statements, 3);
+        assert.equal(res.stats.writes, 0);
+      }
     }
-    const res = await call("/videos/av-huge", "tok-root");
-    assert.equal(res.status, 200);
-    const validated = AdminVideoDetailResponseSchema.parse(res.body);
-    assert.equal(validated.truncated, true);
-    assert.deepEqual(validated.video.members, []);
-    assert.equal(validated.video.id, "av-huge");
   });
 
   test("T01 users/[id]/edit: linked X IDs are capped at 100 with truncated; none gives []", async () => {

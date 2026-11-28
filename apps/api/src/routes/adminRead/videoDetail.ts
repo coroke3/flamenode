@@ -3,7 +3,7 @@ import type { AdminVideoDetailResponse, AdminVideoModerationCase } from "@flamen
 import { formatChapterTime } from "@flamenode/domain/video";
 import type { AppEnv } from "../../env.ts";
 import { stagePermissionJson, reviewSummarySql, type StageQuestion } from "../../lib/videoReviewSummaries.ts";
-import { MAX_JSON_COLUMN_BYTES, parseJsonColumn } from "../personal/context.ts";
+import { isJsonColumnWithinBytes, parseJsonColumn } from "../personal/context.ts";
 
 // CURRENT: app/(admin)/admin/videos/[id]/page.tsx + src/lib/admin/videoReviewDetail.ts (fetchVideoReviewDetail)
 // + src/lib/admin/videoReviewAnswer.ts (formatVideoReviewAnswer) + videoModerationCases query.
@@ -14,8 +14,10 @@ const MODERATION_CASES_LIMIT = 20;
 
 /** Work Order U01: a surface over 100 rows or 64 KiB is reported as `truncated` instead of failing the page. */
 function parseSurface<T>(value: unknown): { items: T[]; truncated: boolean } {
-  if (typeof value === "string" && value.length > MAX_JSON_COLUMN_BYTES) return { items: [], truncated: true };
-  const items = parseJsonColumn<T[]>(value, []) ?? [];
+  if (value == null) return { items: [], truncated: false };
+  if (typeof value !== "string") throw new Error("json_column_invalid");
+  if (!isJsonColumnWithinBytes(value)) return { items: [], truncated: true };
+  const items = (JSON.parse(value) as T[] | null) ?? [];
   return { items: items.slice(0, MAX_DETAIL_ROWS), truncated: items.length > MAX_DETAIL_ROWS };
 }
 
