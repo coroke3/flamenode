@@ -7,7 +7,7 @@ import {
   notificationCenterPath, readManageNotifications,
 } from "../.test-dist/apps/ops/src/api/manageNotifications.js";
 import {
-  ManageNotificationsBody, manageNotificationsRedirect,
+  ManageNotificationsBody, manageNotificationsRedirect, notificationTypePresentation, previewPayload,
 } from "../.test-dist/apps/ops/src/routes/manage/ManageNotifications.js";
 
 const fixture = {
@@ -204,6 +204,48 @@ test("MIG-0725 U02: CURRENT category, severity and delivery badges remain distin
   }
   assert.match(render({ ...fixture, notifications: [makeRow("video_approved")] }), /fn-badge-accent/, "sent status");
   assert.match(render({ ...fixture, notifications: [makeRow("video_approved", "processing")] }), /fn-badge-warning/, "processing status");
+});
+
+test("MIG-0725 U02: CURRENT trims notification display type but not severity and preserves payload first line", () => {
+  for (const [type, category, label, badge] of [
+    ["video_voided", "作品", "作品について確認があります", "fn-badge-danger"],
+    [" video_voided ", "作品", "作品について確認があります", "fn-badge-soft"],
+    ["\t slot_deadline_reminder\n", "枠", "投稿締切が近づいています", "fn-badge-soft"],
+    ["　welcome_account　", "システム", "アカウント作成のお知らせ", "fn-badge-soft"],
+    ["event_updated", "イベント", "event updated", "fn-badge-soft"],
+    [" constructor ", "その他", "constructor", "fn-badge-soft"],
+    [" __proto__ ", "その他", "  proto  ", "fn-badge-soft"],
+    ["  ", "その他", "", "fn-badge-soft"],
+  ]) {
+    assert.deepEqual(notificationTypePresentation(type), { category, label, badge });
+  }
+  for (const [content, expected] of [
+    ["  first  \n  second  ", "first  "],
+    [" \n\tfirst\r\nsecond ", "first\r"],
+    ["a".repeat(80) + " \nsecond", "a".repeat(80) + "…"],
+    ["日本語\n続き", "日本語"],
+    ["—", null], ["　—　", null], ["—\nsecond", "—"], [" \n\t ", null],
+    ["😀".repeat(41), "😀".repeat(40) + "…"],
+  ]) assert.equal(previewPayload(JSON.stringify({ content })), expected);
+  for (const invalid of ["", "{", "null", "[]", "true", "{}", '{"content":1}']) {
+    assert.equal(previewPayload(invalid), null);
+  }
+  const row = {
+    id: "parity", type: " video_voided ", status: "sent",
+    payload_json: JSON.stringify({ content: "  <b>通知</b>  \nsecond" }),
+    attempt_count: 0, last_error: null, dedupe_key: null, recipient_user_id: "user1",
+    event_id: "a/b", created_at: 1700000000,
+    recipient: { userName: "投稿者", discordId: "123", notificationsEnabled: false },
+  };
+  const html = render({ ...fixture, notifications: [row] });
+  assert.match(html, /fn-badge-soft">作品<\/span>/);
+  assert.match(html, /作品について確認があります/);
+  assert.match(html, /discord_id: 123/);
+  assert.match(html, /通知OFF/);
+  assert.match(html, /data-testid="notification-payload-preview">&lt;b&gt;通知&lt;\/b&gt;  <\/div>/);
+  assert.doesNotMatch(html, /<b>通知<\/b>|second/);
+  const empty = render({ ...fixture, notifications: [{ ...row, payload_json: '{"content":"—"}' }] });
+  assert.doesNotMatch(empty, /notification-payload-preview/);
 });
 
 test("MIG-0725 U02: CURRENT notification failure guidance and translated error parity", () => {

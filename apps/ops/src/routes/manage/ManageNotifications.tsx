@@ -248,13 +248,16 @@ function translateNotificationError(
 
 
 /** A payload can contain user-generated content. Never render it as HTML. */
-function previewPayload(payloadJson: string): string | null {
+export function previewPayload(payloadJson: string): string | null {
   try {
     const payload: unknown = JSON.parse(payloadJson);
     if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return null;
-    const content = (payload as Record<string, unknown>).content;
-    if (typeof content !== "string") return null;
-    const firstLine = content.split("\n").find((line) => line.trim())?.trim() ?? "";
+    const value = (payload as Record<string, unknown>).content;
+    if (typeof value !== "string") return null;
+    const content = value.trim();
+    // CURRENT trims the whole content, not each line, and suppresses its empty-content sentinel.
+    if (!content || content === "—") return null;
+    const firstLine = content.split("\n").find((line) => line.trim()) ?? "";
     return firstLine.length > 80 ? firstLine.slice(0, 80) + "…" : firstLine || null;
   } catch {
     return null;
@@ -284,23 +287,31 @@ function NotificationDate({ unixSeconds }: { unixSeconds: number }): React.React
   </>;
 }
 
-function NotificationSummary({ row }: { row: ManageNotificationWithRecipient }): React.ReactElement {
-  const status = row.status ?? "";
-  const category = row.type.startsWith("video_") ? "作品"
-    : row.type.startsWith("slot_") ? "枠"
-    : row.type.startsWith("x_id_") ? "X ID"
-    : row.type.startsWith("chapter_") ? "チャプター"
-    : row.type.startsWith("moderation_") ? "モデレーション"
-    : row.type.startsWith("announcement_") ? "お知らせ"
-    : row.type.startsWith("event_") ? "イベント"
-    : row.type.startsWith("ops_") || row.type === "discord_webhook" || row.type === "welcome_account"
+/** CURRENT trims display type/category, but severity is keyed by the raw type. */
+export function notificationTypePresentation(type: string): { category: string; label: string; badge: string } {
+  const key = type.trim();
+  const category = key.startsWith("video_") ? "作品"
+    : key.startsWith("slot_") ? "枠"
+    : key.startsWith("x_id_") ? "X ID"
+    : key.startsWith("chapter_") ? "チャプター"
+    : key.startsWith("moderation_") ? "モデレーション"
+    : key.startsWith("announcement_") ? "お知らせ"
+    : key.startsWith("event_") ? "イベント"
+    : key.startsWith("ops_") || key === "discord_webhook" || key === "welcome_account"
       ? "システム" : "その他";
   // Match CURRENT's high-severity notification categories, not a generic soft badge.
-  const critical = row.type === "video_voided" || row.type === "ops_youtube_playlist_sync_failed";
+  const critical = type === "video_voided" || type === "ops_youtube_playlist_sync_failed";
   const warning = new Set([
     "slot_force_released", "slot_submission_released", "x_id_rejected",
     "moderation_created", "slot_deadline_reminder", "ops_youtube_quota_deferred",
-  ]).has(row.type);
+  ]).has(type);
+  return { category, label: ownLabel(TYPE_LABELS, key) ?? key.replaceAll("_", " "),
+    badge: critical ? "fn-badge-danger" : warning ? "fn-badge-warning" : "fn-badge-soft" };
+}
+
+function NotificationSummary({ row }: { row: ManageNotificationWithRecipient }): React.ReactElement {
+  const status = row.status ?? "";
+  const { category, label, badge } = notificationTypePresentation(row.type);
   const recipient = row.recipient;
   const destination = recipient?.userName
     ? recipient.discordId ? recipient.userName + " (" + recipient.discordId + ")" : recipient.userName
@@ -317,11 +328,14 @@ function NotificationSummary({ row }: { row: ManageNotificationWithRecipient }):
         <span className={"fn-badge " + (TERMINAL_FAILURES.has(status) ? "fn-badge-danger" : status === "processing" ? "fn-badge-warning" : status === "sent" ? "fn-badge-accent" : "fn-badge-soft")}>
           {ownLabel(STATUS_LABELS, status) ?? (status || "不明")}
         </span>{" "}
-        <span className={"fn-badge " + (critical ? "fn-badge-danger" : warning ? "fn-badge-warning" : "fn-badge-soft")}>{category}</span>{" "}
-        <strong>{ownLabel(TYPE_LABELS, row.type) ?? row.type.replaceAll("_", " ")}</strong>
+        <span className={"fn-badge " + badge}>{category}</span>{" "}
+        <strong>{label}</strong>
       </div>
-      <div className="fn-td-muted">宛先: {destination}{recipient?.notificationsEnabled === false ? "（通知OFF）" : ""}</div>
-      {preview ? <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{preview}</div> : null}
+      <div className="fn-td-muted">宛先: {destination}
+        {recipient?.discordId ? <span style={{ marginLeft: 6, fontFamily: "monospace" }}>discord_id: {recipient.discordId}</span> : null}
+        {recipient?.notificationsEnabled === false ? "（通知OFF）" : ""}
+      </div>
+      {preview ? <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }} data-testid="notification-payload-preview">{preview}</div> : null}
       {showGuidance && guidance ? (
         <div className="fn-surface-panel" role="status" data-testid="notification-failure-guidance">
           <strong>{guidance.summary}</strong>
