@@ -834,6 +834,97 @@ test("MIG-0737 U01 insert wire: untouched and cleared fields keep explicit blank
   } finally { await ui.cleanup(); }
 });
 
+test("MIG-0737 U01 duplicate form: clear composite keys, copy eligible scalars, require explicit save", async () => {
+  const data = { ...fixture("videos", "editable", 1, [
+    { id: "source-id", part: "source-part", title: "  日本語😀  ", count: 0, active: false, nullable: null,
+      secret: "••••••••", derived: "derived", literal: "••••••••" },
+  ]), primaryKeys: ["id", "part"], columns: [
+    columns[0], { name: "part", type: "TEXT", editable: false, pk: 2, notNull: true }, columns[1],
+    { name: "count", type: "INTEGER", editable: true, pk: 0, notNull: true },
+    { name: "active", type: "INTEGER", editable: true, pk: 0, notNull: true },
+    { name: "nullable", type: "TEXT", editable: true, pk: 0, notNull: false },
+    columns[2], { name: "derived", type: "TEXT", editable: true, pk: 0, generated: true, notNull: false },
+    { name: "literal", type: "TEXT", editable: true, pk: 0, notNull: false },
+  ] };
+  const sent = [];
+  let refreshes = 0;
+  const props = { data, allowMutations: true, onRefresh: () => { refreshes++; },
+    fetchFn: async (_, init) => { sent.push({ method: init.method, body: JSON.parse(init.body) }); return json(200, { ok: true }); } };
+  const ui = await mount(props);
+  const form = () => ui.host.querySelector('[aria-label="新規行フォーム"]');
+  const values = () => [...form().querySelectorAll("input")].map(el => el.value);
+  const duplicate = () => ui.host.querySelector('button[aria-label="1行を複製"]');
+  try {
+    await click(ui, "1行を複製");
+    assert.deepEqual([...form().querySelectorAll("label")].map(el => el.textContent),
+      ["id", "part", "title", "count", "active", "nullable", "literal"]);
+    assert.deepEqual(values(), ["", "", "  日本語😀  ", "0", "false", "", "••••••••"]);
+    assert.equal(duplicate().disabled, true);
+    assert.match(ui.host.textContent, /行を複製: PK を確認してから追加してください/);
+    assert.equal(sent.length, 0);
+    await click(ui, "追加を保存");
+    await input(ui, "id", "new-id");
+    await click(ui, "追加を保存");
+    assert.equal(sent.length, 0, "all new PK components are required");
+    await input(ui, "part", "new-part");
+    await click(ui, "行を追加");
+    assert.equal(form(), null);
+    await click(ui, "行を追加");
+    assert.ok(values().every(v => v === ""), "blank reopen must not retain copied values");
+    assert.equal(sent.length, 0);
+    await click(ui, "行を追加");
+    await click(ui, "1行を複製");
+    await input(ui, "id", "new-id");
+    await input(ui, "part", "new-part");
+    await click(ui, "追加を保存");
+    assert.deepEqual(sent, [{ method: "POST", body: { table: "videos", row: {
+      id: "new-id", part: "new-part", title: "  日本語😀  ", count: "0", active: "false", nullable: "", literal: "••••••••",
+    } } }]);
+    assert.equal(refreshes, 1);
+    assert.equal(form(), null);
+  } finally { await ui.cleanup(); }
+});
+
+test("MIG-0737 U01 duplicate form: refuse incomplete metadata and preserve active drafts", async () => {
+  const original = fixture();
+  const props = { data: original, allowMutations: true, onRefresh: () => { assert.fail("unexpected refresh"); },
+    fetchFn: async () => { assert.fail("unexpected write"); } };
+  const ui = await mount(props);
+  const form = () => ui.host.querySelector('[aria-label="新規行フォーム"]');
+  const duplicate = () => ui.host.querySelector('button[aria-label="1行を複製"]');
+  try {
+    await click(ui, "行を追加");
+    await input(ui, "id", "keep-me");
+    assert.equal(duplicate().disabled, true);
+    assert.equal(form().querySelector("input").value, "keep-me");
+    await click(ui, "行を追加");
+    await click(ui, "1行 title を編集");
+    assert.equal(duplicate().disabled, true);
+    await click(ui, "キャンセル");
+    for (const changed of [
+      { ...original, primaryKeys: ["id", "title"] },
+      { ...original, columns: original.columns.map(c => c.name === "id" ? { ...c, pk: 2 } : c) },
+      { ...original, rows: [{ id: "v1", secret: "masked" }] },
+      { ...original, rows: [{ id: "v1", title: { unsupported: true } }] },
+      { ...original, rows: [Object.assign(Object.create({ title: "inherited" }), { id: "v1" })] },
+    ]) {
+      await ui.render({ ...props, data: changed });
+      if (!duplicate().disabled) await click(ui, "1行を複製");
+      assert.equal(form(), null);
+    }
+    await ui.render({ ...props, data: original });
+    await click(ui, "1行を複製");
+    assert.ok(form());
+    await ui.render({ ...props, data: fixture("videos", "readonly") });
+    assert.equal(form(), null);
+    assert.equal(duplicate(), null);
+    await ui.render(props);
+    assert.equal(form(), null, "authority restoration cannot revive copied draft");
+    await ui.render({ ...props, allowMutations: false });
+    assert.equal(duplicate(), null);
+  } finally { await ui.cleanup(); }
+});
+
 test("MIG-0737 U01 insert wire: explicit blanks, complete composite keys, lossless special names", async () => {
   // Synthetic Grid boundary metadata, not actual registered D1 column names.
   for (const keys of [["__proto__", "id"], ["id", "__proto__"], ["constructor", "id"], ["toString", "id"]]) {

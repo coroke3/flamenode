@@ -11,6 +11,7 @@ import {
 /** MIG-0737 U01: isolated RH-004/005/006 edit surface. NOT ROUTED until backend merge gates. */
 type Change = { table: string; page: number; pk: Record<string, string>; column: string; before: string | null; after: string | null };
 type History = { key: string; undo: Change[]; redo: Change[] };
+type InsertSession = { scope: string; kind?: "duplicate" };
 type CellSelection = {
   id: number; rowIndex: number; column: string; value: string; key: string;
   pk: Record<string, string>; before: string | null; invalidated?: boolean;
@@ -54,6 +55,36 @@ function primaryKey(row: Record<string, unknown>, columns: string[]): Record<str
   }
   return Object.fromEntries(parts);
 }
+// RH-003 supplies editability from the same registry used to mask secret columns.
+// Do not infer a secret from its display glyphs or import the API's registry into Ops.
+function duplicateInsertDraft(
+  row: Record<string, unknown>,
+  columns: AdminSpreadsheetPageResponse["columns"],
+  primaryKeys: string[],
+): Record<string, string> | null {
+  const names = new Set(columns.map(c => c.name));
+  const keys = columns.filter(c => c.pk > 0).sort((a, b) => a.pk - b.pk);
+  if (names.size !== columns.length || columns.some(c => !Number.isInteger(c.pk) || c.pk < 0) ||
+      !primaryKeys.length || keys.length !== primaryKeys.length ||
+      keys.some((c, i) => c.generated || c.pk !== i + 1 || c.name !== primaryKeys[i]) ||
+      !primaryKey(row, primaryKeys)) return null;
+
+  const entries: Array<[string, string]> = [];
+  for (const c of columns) {
+    if (c.generated || (c.pk === 0 && !c.editable)) continue;
+    if (c.pk > 0) {
+      entries.push([c.name, ""]);
+      continue;
+    }
+    // A partial/malformed read must not become a new row with invented values.
+    if (!Object.hasOwn(row, c.name)) return null;
+    const value = row[c.name];
+    if (value !== null && typeof value !== "string" && typeof value !== "boolean" &&
+        !(typeof value === "number" && Number.isFinite(value))) return null;
+    entries.push([c.name, cellValue(value)]);
+  }
+  return Object.fromEntries(entries);
+}
 function statusMessage(code: string): string {
   if (code === "anonymous") return "ログインし直してください。";
   if (code === "forbidden") return "編集権限がありません。";
@@ -87,8 +118,8 @@ export function AdminSpreadsheetEditableGrid({
   const [findOpen, setFindOpen] = React.useState(false);
   const [findQuery, setFindQuery] = React.useState("");
   const [findHint, setFindHint] = React.useState<string | null>(null);
-  const [insertSession, setInsertSession] = React.useState<{ scope: string } | null>(null);
-  const liveInsertSession = React.useRef<{ scope: string } | null>(null);
+  const [insertSession, setInsertSession] = React.useState<InsertSession | null>(null);
+  const liveInsertSession = React.useRef<InsertSession | null>(null);
   const [insertDraft, setInsertDraft] = React.useState<Record<string, string>>({});
   const [notice, setNotice] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
@@ -831,7 +862,7 @@ export function AdminSpreadsheetEditableGrid({
   }
 
   // A closed/replaced form loses its receipt synchronously, before React commits.
-  function replaceInsertSession(next: { scope: string } | null): void {
+  function replaceInsertSession(next: InsertSession | null): void {
     liveInsertSession.current = next;
     setInsertSession(next);
   }
@@ -851,13 +882,28 @@ export function AdminSpreadsheetEditableGrid({
     setNotice(null);
   }
 
+  function openDuplicateForm(rowIndex: number): void {
+    if (!canMutate || inFlight.current !== null || !isCurrent() || displayedPage.current !== data ||
+        liveInsertSession.current !== null || liveSelection.current !== null) return;
+    const row = rows[rowIndex];
+    if (!row) return;
+    const draft = duplicateInsertDraft(row, columns, primaryKeys);
+    if (!draft) {
+      setNotice("複製する行の内容を再読み込みして確認してください。");
+      return;
+    }
+    setInsertDraft(draft);
+    replaceInsertSession({ scope: insertScope, kind: "duplicate" });
+    setNotice("行を複製: PK を確認してから追加してください");
+  }
+
   function changeInsertDraft(column: string, value: string): void {
     if (!isLiveInsertSession()) return;
     setInsertDraft(d => ({ ...d, [column]: value }));
   }
 
   async function addRow(): Promise<void> {
-    if (!isLiveInsertSession()) return;
+    if (!isLiveInsertSession() || (insertSession?.kind === "duplicate" && liveSelection.current !== null)) return;
     const entries: Array<[string, string]> = [];
     for (const c of insertColumns) {
       if (!Object.hasOwn(insertDraft, c.name)) continue;
@@ -1049,7 +1095,8 @@ export function AdminSpreadsheetEditableGrid({
                 onChange={e => changeInsertDraft(c.name, e.target.value)} />
             </label>
           ))}
-          <button type="button" disabled={!canMutate} onClick={() => void addRow()}>追加を保存</button>
+          <button type="button" disabled={!canMutate || (insertSession?.kind === "duplicate" && currentSelection !== null)}
+            onClick={() => void addRow()}>追加を保存</button>
         </div>
       ) : null}
       <p>矢印キーで移動、Shift＋矢印で範囲選択、Ctrl/Cmd＋Aで全体選択、Shift＋Spaceで行選択、Ctrl/Cmd＋Spaceで列選択、Ctrl/Cmd＋CでTSVコピー、Enterで下へ移動、F2または編集ボタンで編集、文字キーで入力を開始できます。</p>
@@ -1247,6 +1294,9 @@ export function AdminSpreadsheetEditableGrid({
                   )}</td>
                 );
               })}<td>
+                {editable ? <button type="button" disabled={!canMutate || insertOpen || currentSelection !== null ||
+                  !primaryKey(row, primaryKeys)} aria-label={String(ri + 1) + "行を複製"}
+                  onClick={() => openDuplicateForm(ri)}>複製</button> : null}
                 <button type="button" disabled={!canMutate || !primaryKey(row, primaryKeys)}
                   aria-label={String(ri + 1) + "行を削除"} onClick={() => void removeRow(ri)}>削除</button>
               </td></tr>
