@@ -772,6 +772,84 @@ test("MIG-0509 regression: invalid programmatic batching sizes fail before any d
   assert.equal(scratchCalls, 0);
 });
 
+test("MIG-0509 regression: creator batches respect 100 binds and preserve snapshot bytes", async () => {
+  const { readUserObjects } = await import("../apps/site/scripts/batchedUserReader.ts");
+  const makeSource = () => {
+    const sqlite = migrated();
+    seed(sqlite);
+    const insert = sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status, profile_text) VALUES (?, ?, ?, ?)");
+    for (let i = 0; i < 99; i++) {
+      const id = "bound_" + String(i).padStart(3, "0");
+      insert.run(id, id, "approved", "Profile " + id);
+    }
+    for (const id of ["bound_rejected_a", "bound_rejected_b"]) insert.run(id, id, "rejected", "Not public");
+    const columns = sqlite.prepare("PRAGMA table_info(x_users)").all().map(c => c.name);
+    for (const col of ["created_at", "updated_at"]) {
+      if (columns.includes(col)) sqlite.exec("UPDATE x_users SET " + col + " = " + NOW);
+    }
+    return sqlite;
+  };
+  const bounded = (sqlite, log) => ({
+    prepare(sql) {
+      assert.match(sql, /^\s*(SELECT|WITH)\b/i);
+      assert.doesNotMatch(sql, /static_artifacts|static_rebuild_queue/i);
+      let params = [];
+      const st = {
+        bind(...values) { params = values; return st; },
+        async all() {
+          log.push({ sql, params: [...params] });
+          assert.ok(params.length <= 100, "D1 bind limit: " + params.length);
+          return { results: sqlite.prepare(sql).all(...params) };
+        },
+      };
+      return st;
+    },
+  });
+  const ids = Array.from({ length: 99 }, (_, i) => "bound_" + String(i).padStart(3, "0"));
+  // Put actual own/collab records on either side of the 99-ID boundary.
+  const listable = [...ids.slice(0, 98), "creator_a", "creator_b", ids[98]];
+  const sqlite = makeSource();
+  const oracleDb = makeSource();
+  try {
+    for (const count of [99, 100, 101]) {
+      for (const sparse of [false, true]) {
+        const selected = listable.slice(0, count);
+        const input = sparse
+          ? ["bound_rejected_a", ...selected.slice(0, 50), "bound_rejected_b", ...selected.slice(50)]
+          : selected;
+        const expected = await readUserObjects(bounded(sqlite, []), input, NOW, 25);
+        assert.ok(expected.has("users/creator_a.json"));
+        assert.ok(expected.has("users/creator_a/works/2.json"));
+        assert.ok(!expected.has("users/bound_rejected_a.json"));
+        if (count >= 100) assert.ok(expected.has("users/creator_b.json"));
+        for (const size of [99, 100, 101, Number.MAX_SAFE_INTEGER]) {
+          const log = [];
+          const actual = await readUserObjects(bounded(sqlite, log), input, NOW, size);
+          assert.equal(JSON.stringify([...actual]), JSON.stringify([...expected]), "count=" + count + " sparse=" + sparse + " size=" + size);
+          assert.equal(log.length, Math.ceil(input.length / 90) + 2 * Math.ceil(count / 99));
+          const ranked = log.filter(q => q.sql.includes("fn_rank <= ?"));
+          assert.equal(ranked.length, 2 * Math.ceil(count / 99));
+          assert.deepEqual(ranked.map(q => q.params.length), count === 99 ? [100, 100] : [100, 100, count - 98, count - 98]);
+        }
+      }
+    }
+    const oracle = await produceSnapshots({ db: d1(oracleDb), generation: "bound-gen", nowSec: NOW, trending: TRENDING });
+    const log = [];
+    const batched = await produceSnapshots({
+      db: bounded(sqlite, log), mode: "batched", creatorsPerQuery: Number.MAX_SAFE_INTEGER,
+      generation: "bound-gen", nowSec: NOW, trending: TRENDING,
+    });
+    assert.equal(batched.report.creators, 101);
+    assert.equal(batched.report.d1Statements, log.length);
+    assert.ok(log.length <= 200);
+    assert.deepEqual(batched.snapshots, oracle.snapshots);
+    assert.deepEqual(batched.manifest, oracle.manifest);
+  } finally {
+    sqlite.close();
+    oracleDb.close();
+  }
+});
+
 test("MIG-0509 regression: positive mirror page sizes keep keyset paging and exact rows", async () => {
   const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
   const source = new DatabaseSync(":memory:");

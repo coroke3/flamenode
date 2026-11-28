@@ -23,6 +23,8 @@ export interface ReadOnlyDb {
 /** Creators per set-based query. 25 creators x at most 120 rows keeps a response near 1 MB. */
 export const DEFAULT_CREATORS_PER_QUERY = 25;
 const PROFILE_CHUNK = 90;
+// D1 permits 100 bound parameters per statement. Each ranked query also binds its row limit.
+const MAX_CREATORS_PER_QUERY = 99;
 
 // Copied from workers/json-generator/rebuild.ts (STATIC_USER_PROFILE_VIDEO_SELECT / STATIC_USER_COLLAB_VIDEO_SELECT).
 const PROFILE_VIDEO_SELECT = `
@@ -120,7 +122,7 @@ export async function readUserObjects(
   }
   const listable = ids.filter((id) => profiles.has(id));
 
-  for (const chunk of chunks(listable, creatorsPerQuery)) {
+  for (const chunk of chunks(listable, Math.min(creatorsPerQuery, MAX_CREATORS_PER_QUERY))) {
     const own = groupBy(
       await all(
         db,
