@@ -73,6 +73,41 @@ test("U02a: reject malformed, mismatched, duplicate, excessive and inconsistent 
   assert.equal((await createXIdMergesApi(async () => json(200, inconsistent)).get("requests", "mg1")).status, "unavailable");
 });
 
+test("U02a: refuse ambiguous impact keys, preview IDs, flags and unsafe aggregate counts", async () => {
+  const impact = merge.impact[0];
+  const video = merge.preview[0];
+  const valid = {
+    ...merge,
+    impact: [impact, { key: "slots.x_user_id", label: "予約枠", count: 0 }],
+    preview: [video, { ...video, id: "vid/2", creator_change: 0, member_rows: 1 }],
+  };
+  const variants = [
+    { ...merge, impact: [impact, { ...impact, count: 0 }] },
+    { ...merge, impact: [{ ...impact, key: "" }] },
+    { ...merge, impact: [
+      { ...impact, count: Number.MAX_SAFE_INTEGER },
+      { key: "slots.x_user_id", label: "予約枠", count: 1 },
+    ] },
+    { ...merge, preview: [video, { ...video, title: "conflicting duplicate" }] },
+    { ...merge, preview: [{ ...video, id: "" }] },
+    { ...merge, preview: [{ ...video, creator_change: 2 }] },
+    { ...merge, preview: [{ ...video, creator_change: 0.5 }] },
+    { ...merge, preview: [{ ...video, member_rows: -1 }] },
+  ];
+  for (const row of variants) {
+    const api = createXIdMergesApi(async () => json(200, { ...requests, requests: [row] }));
+    assert.equal((await api.get("requests", "mg1")).status, "unavailable");
+  }
+  for (const row of [valid, {
+    ...valid,
+    impact: [{ ...impact, count: Number.MAX_SAFE_INTEGER }],
+    preview: [],
+  }]) {
+    const api = createXIdMergesApi(async () => json(200, { ...requests, requests: [row] }));
+    assert.equal((await api.get("requests", "mg1")).status, "ok");
+  }
+});
+
 test("U02a: SSR tables show bounded impact preview but never expose restore JSON or enable mutations", () => {
   const html = renderToStaticMarkup(React.createElement(MemoryRouter, null,
     React.createElement(AdminXIdMergesContent, { data: requests })));

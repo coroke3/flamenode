@@ -35,9 +35,24 @@ export function validXMergeSnapshot(data: AdminXIdMergesResponse, view: XMergeVi
     const eligible = row.id === selected && !!row.source_x_user_id &&
       (row.status === "pending" || row.status === "approved");
     if (!eligible && (row.impact.length !== 0 || row.preview.length !== 0)) return false;
-    if (!row.impact.every(item => validCount(item.count)) ||
-        !row.preview.every(item => [item.creator_change, item.member_rows, item.chapter_rows,
-          item.slot_rows, item.interaction_rows, item.moderation_rows].every(validCount))) return false;
+    // The server's fixed impact keys and grouped video IDs are unique.
+    // Refuse duplicates rather than rendering an inflated summary or ambiguous React rows.
+    const impactKeys = new Set<string>();
+    let total = 0;
+    for (const item of row.impact) {
+      if (!item.key || impactKeys.has(item.key) || !validCount(item.count)) return false;
+      impactKeys.add(item.key);
+      total += item.count;
+      if (!Number.isSafeInteger(total)) return false;
+    }
+    const previewIds = new Set<string>();
+    for (const item of row.preview) {
+      if (!item.id || previewIds.has(item.id) ||
+          (item.creator_change !== 0 && item.creator_change !== 1) ||
+          ![item.member_rows, item.chapter_rows, item.slot_rows,
+            item.interaction_rows, item.moderation_rows].every(validCount)) return false;
+      previewIds.add(item.id);
+    }
   }
   if (new Set(data.reverts.map(row => row.id)).size !== data.reverts.length) return false;
   return data.reverts.every(row => !!row.id);
