@@ -231,6 +231,17 @@ test("form-options traversal binds every page to the edit-page scope and rejects
   const attachedOverflow = createVideoEditApi(async () => json(options({ attachedOptionsTruncated: true, truncated: true, nextOffset: 1 })));
   assert.deepEqual(await attachedOverflow.getFormOptions("video-1", "normal", READ_SCOPE, signal), { status: "unavailable" });
 
+  const overflowOffsets = [];
+  const lateOverflow = createVideoEditApi(async (path) => {
+    const offset = offsetOf(path);
+    overflowOffsets.push(offset);
+    return json(offset === 0
+      ? options({ eventOptions: [eventOption("first")], truncated: true, nextOffset: 1 })
+      : options({ attachedOptionsTruncated: true, eventOptions: [eventOption("second")], truncated: true, nextOffset: 2 }));
+  });
+  assert.deepEqual(await lateOverflow.getFormOptions("video-1", "normal", READ_SCOPE, signal), { status: "unavailable" });
+  assert.deepEqual(overflowOffsets, [0, 1], "late attachment overflow must discard partial traversal and stop fetching");
+
   const paths = [];
   const changedContinuation = createVideoEditApi(async (path) => {
     paths.push(path);

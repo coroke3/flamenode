@@ -889,6 +889,11 @@ if (runUnderRootTsx(import.meta.url)) {
       sqlite.prepare("INSERT INTO events (id, title, visibility_status, allow_user_video_event_links) VALUES (?, ?, 'private', 0)")
         .run(id, `Attached ${id}`);
     }
+    // Force a genuine continuation of the same first-page receipt, even with a small base fixture.
+    for (let i = 0; i < 101; i += 1) {
+      sqlite.prepare("INSERT INTO events (id, title, visibility_status, allow_user_video_event_links, entry_start_time) VALUES (?, ?, 'public', 1, 1)")
+        .run(`uattpage${String(i).padStart(3, "0")}`, "Accepting " + i);
+    }
     const setAttachedCount = (count) => {
       sqlite.prepare("DELETE FROM video_events WHERE video_id = 'ed-own1'").run();
       sqlite.prepare("UPDATE videos SET primary_event_id = NULL WHERE id = 'ed-own1'").run();
@@ -903,12 +908,30 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(exactly100.body.attachedOptionsTruncated, false);
       assert.equal(exactly100.body.eventOptions.filter((option) => ids.includes(option.id)).length, 100);
       assert.match(exactly100.body.readScope, /^[a-f0-9]{64}$/);
-      const later = await call(formUrl("ed-own1", undefined, 100, exactly100.body.readScope, exactly100.body.optionsSnapshotAt), "tok-alice");
+      assert.equal(exactly100.body.truncated, true);
+      assert.ok(exactly100.body.nextOffset > 0);
+      const continuation = formUrl("ed-own1", undefined, exactly100.body.nextOffset,
+        exactly100.body.readScope, exactly100.body.optionsSnapshotAt);
+      const later = await call(continuation, "tok-alice");
       assert.equal(later.status, 200);
       assert.equal(later.body.attachedOptionsTruncated, false);
       assert.equal(later.body.readScope, exactly100.body.readScope);
 
-      setAttachedCount(101);
+      assert.equal(later.body.eventOptions.some((option) => ids.includes(option.id)), false);
+      // Synthetic legacy boundary: add an attachment sorted past the first 100 loaded IDs.
+      // Do not update the video version; the capped scope alone cannot detect this drift.
+      const version = sqlite.prepare("SELECT updated_at FROM videos WHERE id = 'ed-own1'").get().updated_at;
+      sqlite.prepare("INSERT INTO video_events (video_id, event_id) VALUES ('ed-own1', ?)").run(ids[100]);
+      assert.equal(sqlite.prepare("SELECT updated_at FROM videos WHERE id = 'ed-own1'").get().updated_at, version);
+      const overflowLater = await call(continuation, "tok-alice");
+      assert.equal(overflowLater.status, 200);
+      assert.equal(overflowLater.body.readScope, exactly100.body.readScope);
+      assert.equal(overflowLater.body.attachedOptionsTruncated, true);
+      assert.deepEqual(overflowLater.body.eventOptions, later.body.eventOptions);
+      assert.equal(overflowLater.body.eventOptions.some((option) => ids.includes(option.id)), false);
+      assert.equal(overflowLater.headers.get("cache-control"), "private, no-store");
+      assert.ok(overflowLater.stats.statements <= 3);
+      EditFormOptionsResponseSchema.parse(overflowLater.body);
       const moreThan100 = await call(formUrl("ed-own1"), "tok-alice");
       assert.equal(moreThan100.status, 200);
       assert.equal(moreThan100.body.attachedOptionsTruncated, true);

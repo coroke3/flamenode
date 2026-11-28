@@ -77,7 +77,7 @@ const optionObject = (alias: string) =>
 /**
  * The form-only part of the data statement (see editStatementSql("form")).
  * acc = acceptingEntriesWhere(now) AND allow_user_video_event_links = 1 (CURRENT has no ORDER BY; id makes the page deterministic).
- * att_probe = up to 101 attached events (video_events + primary), whatever their status; att returns the first 100 only.
+ * att_probe = up to 101 attached event IDs on every page, whatever their status; att returns the first 100 DTOs on page zero only.
  * stq = CURRENT readStagePermissionCustomAnswers' stage questions of the attached events (limit 4 + 1 to detect the throw).
  */
 function formExtra() {
@@ -97,11 +97,15 @@ function formExtra() {
         ORDER BY events.id
         LIMIT ${ENTRY_PAGE_ROWS} OFFSET ?4),
       att_probe AS (
-        SELECT ${OPTION_COLUMNS} FROM events
-        WHERE ?4 = 0 AND events.id IN (SELECT event_id FROM ev)
+        SELECT events.id FROM events
+        WHERE events.id IN (SELECT event_id FROM ev)
         ORDER BY events.id
         LIMIT ${MAX_FORM_ATTACHED_EVENTS + 1}),
-      att AS (SELECT * FROM att_probe LIMIT ${MAX_FORM_ATTACHED_EVENTS}),
+      att AS (
+        SELECT ${OPTION_COLUMNS} FROM events
+        WHERE ?4 = 0 AND events.id IN (
+          SELECT id FROM att_probe ORDER BY id LIMIT ${MAX_FORM_ATTACHED_EVENTS})
+        ORDER BY events.id),
       opt AS (SELECT id FROM acc UNION SELECT id FROM att),
       stq AS (
         SELECT id, event_id, question_key, label, sort_order, is_active FROM event_custom_questions
@@ -251,7 +255,7 @@ export const personalEditFormOptionsRoutes = new Hono<AppEnv>().get("/:id/form-o
   if (overflowRows.length !== 1 || (overflowRows[0].truncated !== 0 && overflowRows[0].truncated !== 1)) {
     throw new Error("form_attached_overflow_invalid");
   }
-  const attachedOptionsTruncated = offset === 0 && overflowRows[0].truncated === 1;
+  const attachedOptionsTruncated = overflowRows[0].truncated === 1;
 
   const accepting = armOf<OptionRow>(arms, "acc");
   // ALL attached events come first on page 0 (so a byte cut never drops them), each exactly once. Accepting rows that are

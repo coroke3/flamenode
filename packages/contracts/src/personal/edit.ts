@@ -220,8 +220,8 @@ export const EditPermissionsResponseSchema = z.discriminatedUnion("kind", [
  * The first page also returns `optionsSnapshotAt`, a server-selected Unix-second timestamp used for every accepting-event time
  * predicate; the SPA reuses it unchanged on continuation pages. This prevents time-window membership from shifting between OFFSET
  * pages, but does not freeze mutable event/question/answer rows or claim an atomic D1 snapshot. `attachedOptionsTruncated` is authoritative
- * on page zero only; it is true when a 101st attached event
- * exists, while the API still returns at most 100 attached options. The SPA must reject that incomplete first page.
+ * on every page; it is true when a 101st attached event exists. The API still returns at most 100 attached options, only on page zero.
+ * The SPA must reject the entire traversal if any page reports overflow.
  * `stagePermissionAnswers`, `softwareSuggestions`, `iconCandidates` and `channelCandidates` are authoritative on the FIRST page
  * (offset 0) only (later pages repeat them; ignore). `customAnswers` of a page covers that page's events (including stray answers on
  * accepting events beyond the first 100), so the SPA merges `customAnswers` by key across ALL pages; `customAnswersTruncated` is per page.
@@ -235,7 +235,7 @@ export const EditFormOptionsResponseSchema = z.discriminatedUnion("kind", [
     readScope: z.string().regex(/^[a-f0-9]{64}$/),
     /** Server-selected Unix-second accepting-event time anchor from page zero; reused by all continuation pages. */
     optionsSnapshotAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
-    /** True only on page zero when the attached-event sentinel found more than 100 attached events. */
+    /** True on any page when the attached-event sentinel found more than 100 attached events. */
     attachedOptionsTruncated: z.boolean(),
     eventOptions: z.array(SlottedEventOptionSchema),
     truncated: z.boolean(),
