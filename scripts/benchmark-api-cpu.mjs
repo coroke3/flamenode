@@ -502,9 +502,12 @@ export function enforceCpuMeasurementEnvironment(results, {
   else if (d1 !== "replay") stopReason = "STOP_D1_SIM";
   else if (only != null) stopReason = "STOP_PARTIAL";
   else if (warmup < 10) stopReason = "STOP_WARMUP";
-  else if (skipCold || coldSamples < MIN_SAMPLES
+  // Every requested cold observation must be present and independently
+  // verified. A qualifying subset must not hide missing or unverified rows.
+  else if (skipCold || !Number.isSafeInteger(coldSamples) || coldSamples < MIN_SAMPLES
     || !results.every((r) => r.agg?.kinds?.cold?.meetsMinSamples === true
-      && r.agg.kinds.cold.verifiedIsolateStarts >= MIN_SAMPLES
+      && r.agg.kinds.cold.n === coldSamples
+      && r.agg.kinds.cold.verifiedIsolateStarts === coldSamples
       && r.agg.kinds.cold.unexpectedStatus === 0)) {
     stopReason = "STOP_COLD";
   }

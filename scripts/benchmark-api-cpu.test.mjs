@@ -1106,6 +1106,48 @@ test("MIG-0639: Node proxy, non-Linux, sim, partial and cold-skip never report f
   assert.equal(baselineFail[0].agg.verdict,"STOP_BASELINE","preserve stricter baseline STOP");
 });
 
+test("MIG-0639: every requested cold observation must be present and verified", () => {
+  const warm = WARM_KINDS.flatMap(kind =>
+    Array.from({ length: MIN_SAMPLES }, () => ({ kind, cpuMs: 0.5, status: 200, unexpected: false })));
+  const cold = (count, verified = true) => Array.from({ length: count }, () => ({
+    kind: "cold", cpuMs: 10, status: 200, unexpected: false, isFirstIsolateRequest: verified,
+  }));
+  const options = { mode: "wrangler", d1: "replay", platform: "linux", only: null, skipCold: false, warmup: 10 };
+  for (const requested of [MIN_SAMPLES, MIN_SAMPLES + 1, 2 * MIN_SAMPLES]) {
+    for (const affectedId of ["RH-020", "BASELINE"]) {
+      for (const shape of ["exact", "missing", "extra", "unverified", "extra-unverified", "invalid-cpu", "unexpected"]) {
+        const results = ["RH-020", "BASELINE"].map(id => ({ id, runtimeClass: "S2", samples: [...warm, ...cold(requested)] }));
+        const affected = results.find(r => r.id === affectedId);
+        if (shape === "missing") affected.samples.pop();
+        if (shape === "extra") affected.samples.push(...cold(1));
+        if (shape === "unverified") affected.samples.at(-1).isFirstIsolateRequest = false;
+        if (shape === "extra-unverified") affected.samples.push(...cold(1, false));
+        if (shape === "invalid-cpu") affected.samples.at(-1).cpuMs = NaN;
+        if (shape === "unexpected") affected.samples.at(-1).unexpected = true;
+        applyBudgetVerdicts(results, { resolutionMs: 0 });
+        assert.equal(results[0].agg.verdict, "PASS", "warm arithmetic remains independent of cold");
+        const rows = affected.samples.filter(row => row.kind === "cold");
+        const gate = enforceCpuMeasurementEnvironment(results, { ...options, coldSamples: requested });
+        const eligible = shape === "exact";
+        assert.deepEqual(gate, { eligible, stopReason: eligible ? null : "STOP_COLD" });
+        assert.equal(results[0].agg.verdict, eligible ? "PASS" : "STOP_COLD");
+        assert.equal(results[1].agg.verdict, "NOISE_FLOOR");
+        assert.equal(affected.agg.kinds.cold.n, rows.length - (shape === "invalid-cpu" ? 1 : 0));
+        assert.equal(affected.agg.kinds.cold.verifiedIsolateStarts, rows.filter(row => row.isFirstIsolateRequest === true).length);
+        assert.equal(affected.agg.kinds.cold.coldStarts.length, rows.length);
+        assert.equal(affected.samples.filter(row => row.kind === "cold").length, rows.length);
+        assert.equal(affected.agg.overallMax, 0.5);
+      }
+    }
+  }
+  for (const requested of [NaN, Infinity, MIN_SAMPLES + 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const results = ["RH-020", "BASELINE"].map(id => ({ id, runtimeClass: "S2", samples: [...warm, ...cold(MIN_SAMPLES)] }));
+    applyBudgetVerdicts(results, { resolutionMs: 0 });
+    assert.deepEqual(enforceCpuMeasurementEnvironment(results, { ...options, coldSamples: requested }),
+      { eligible: false, stopReason: "STOP_COLD" });
+  }
+});
+
 test("MIG-0639: generic standard warmup receipts gate measured budget without contributing CPU", async () => {
   const opts = { samples: MIN_SAMPLES, warmup: 10, coldSamples: MIN_SAMPLES };
   const env = { ...opts, mode: "wrangler", d1: "replay", platform: "linux" };
