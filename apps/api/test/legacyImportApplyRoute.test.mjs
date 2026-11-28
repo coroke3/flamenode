@@ -2745,3 +2745,83 @@ test("MIG-0645 U02p Hono: audit receipt INSERT failure rolls back the complete S
     sqlite.close();
   }
 });
+
+test("MIG-0645 U02bc: real-session guard denials leave the same ready preview untouched", async () => {
+  const fixture = previewBucket();
+  const { bucket } = fixture;
+  const { request, sqlite, d1Budget, getD1ApplyCalls } = setup({
+    bucket, settings: "maintenance", captureD1Budget: true, realSession: true,
+    applyStep: legacyImportD1ApplyStep,
+  });
+  try {
+    extendLegacyImportUserSchema(sqlite);
+    sqlite.exec('CREATE TABLE "session" ("sessionToken" TEXT PRIMARY KEY, "userId" TEXT, expires INTEGER)');
+    const expiry = Date.now() + 3600_000;
+    sqlite.prepare('INSERT INTO "session" ("sessionToken", "userId", expires) VALUES (?, ?, ?)')
+      .run("valid-session-token", ADMIN.id, expiry);
+    const { form } = await createApplyCredential(bucket, ADMIN.id, questionPlan(1));
+    const initial = fixture.record(), initialWrites = fixture.writes();
+    assert.equal(initial.status, "ready");
+    assert.equal(initial.progress.stage, "system_user");
+
+    // Observe calls, not secrets or object keys. All denied requests must stop
+    // before even reading the already-valid preview credential from R2.
+    const calls = { get: 0, put: 0, delete: 0 };
+    for (const method of ["get", "put", "delete"]) {
+      const original = bucket[method].bind(bucket);
+      bucket[method] = async (...args) => {
+        calls[method]++;
+        return original(...args);
+      };
+    }
+    const scenarios = [
+      { name: "origin before identity", origin: "https://untrusted.example", token: "valid-session-token", expires: expiry,
+        banned: 1, tos: 0, role: "user", status: 403, reason: "invalid_origin", reads: 0 },
+      { name: "expired session", token: "valid-session-token", expires: 1,
+        banned: 1, tos: 0, role: "user", status: 401, reason: "unauthenticated", reads: 1 },
+      { name: "unknown session", token: "other-session-token", expires: expiry,
+        banned: 1, tos: 0, role: "user", status: 401, reason: "unauthenticated", reads: 1 },
+      { name: "ban precedes ToS and role", token: "valid-session-token", expires: expiry,
+        banned: 1, tos: 0, role: "user", status: 403, reason: "banned", reads: 2 },
+      { name: "ToS precedes role", token: "valid-session-token", expires: expiry,
+        banned: 0, tos: 0, role: "user", status: 403, reason: "tos_required", reads: 2 },
+      { name: "role precedes maintenance", token: "valid-session-token", expires: expiry,
+        banned: 0, tos: 1, role: "user", status: 403, reason: "forbidden", reads: 2 },
+      { name: "maintenance after identity", token: "valid-session-token", expires: expiry,
+        banned: 0, tos: 1, role: "admin", status: 503, reason: "maintenance_mode", reads: 3 },
+    ];
+    for (const scenario of scenarios) {
+      sqlite.prepare('UPDATE "session" SET "sessionToken" = ?, expires = ? WHERE "userId" = ?')
+        .run(scenario.token, scenario.expires, ADMIN.id);
+      sqlite.prepare('UPDATE "user" SET is_banned = ?, is_tos_accepted = ?, role = ? WHERE id = ?')
+        .run(scenario.banned, scenario.tos, scenario.role, ADMIN.id);
+      const mark = d1Budget.mark();
+      const denied = await request(form(), scenario.origin ?? SITE);
+      assert.equal(denied.status, scenario.status, scenario.name + ": HTTP status");
+      const body = await denied.json();
+      assert.equal(body.ok, false, scenario.name);
+      assert.equal(body.reason, scenario.reason, scenario.name + ": precedence");
+      assert.equal(denied.headers.get("cache-control"), "private, no-store");
+      d1Budget.assertSince(mark, scenario.name, scenario.reads, 0);
+      assert.deepEqual(calls, { get: 0, put: 0, delete: 0 }, scenario.name + ": R2 calls");
+      assert.equal(fixture.writes(), initialWrites);
+      assert.deepEqual(fixture.record(), initial, scenario.name + ": preview unchanged");
+      assert.equal(getD1ApplyCalls(), 0);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 0);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 0);
+    }
+
+    // The same cookie and same preview can proceed only after all gates pass.
+    sqlite.prepare("UPDATE system_settings SET operation_mode = 'normal' WHERE id = 'default'").run();
+    const mark = d1Budget.mark();
+    const accepted = await request(form());
+    assert.equal(accepted.status, 200, JSON.stringify(await accepted.clone().json()));
+    assert.equal((await accepted.json()).progress.stage, "x_users");
+    d1Budget.assertSince(mark, "authorized recovery (current four-read characterization)", 4, 1);
+    assert.equal(getD1ApplyCalls(), 1);
+    assert.ok(calls.get > 0 && calls.put > 0);
+    assert.equal(fixture.record().progress.stage, "x_users");
+  } finally {
+    sqlite.close();
+  }
+});
