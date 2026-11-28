@@ -107,6 +107,7 @@ async function putOpenMarkerIfNeeded(
 ): Promise<number | null> {
   const key = degradedCircuitOpenKey();
   const revision = circuitRevision;
+  const observedOpenUntil = localCircuitState.open ? localCircuitState.openUntil : null;
   // A flush that observed OPEN locally may have earned hits since its first
   // marker GET. Keep those hits if we actually refresh the same generation.
   // Ordinary OPEN repair retains its existing hit-preservation behavior.
@@ -132,6 +133,10 @@ async function putOpenMarkerIfNeeded(
   if (firstMarker === "1") {
     openMarkerKnown = true;
     markOpenFromReceipt(nowMs);
+    // A positive GET is not a fresh TTL-bearing PUT receipt.
+    if (observedOpenUntil !== null) {
+      localCircuitState.openUntil = Math.min(localCircuitState.openUntil, observedOpenUntil);
+    }
     return null;
   }
 
@@ -155,6 +160,10 @@ async function putOpenMarkerIfNeeded(
   if (secondMarker === "1") {
     openMarkerKnown = true;
     markOpenFromReceipt(nowMs);
+    // A positive GET is not a fresh TTL-bearing PUT receipt.
+    if (observedOpenUntil !== null) {
+      localCircuitState.openUntil = Math.min(localCircuitState.openUntil, observedOpenUntil);
+    }
     return null;
   }
   const writeStartedAt = Date.now();
@@ -341,7 +350,11 @@ async function flushMissCount(
     if (remoteOpen) {
       // The miss resets hits from before this read, but not hits earned
       // against the same unexpired OPEN while its marker read was pending.
+      const observedOpenUntil = wasOpen ? localCircuitState.openUntil : null;
       markCircuitOpen(nowMs, wasOpen && Date.now() < localCircuitState.openUntil);
+      if (observedOpenUntil !== null) {
+        localCircuitState.openUntil = Math.min(localCircuitState.openUntil, observedOpenUntil);
+      }
     } else if (localCircuitState.open && nowMs < localCircuitState.openUntil) {
       await putOpenMarkerIfNeeded(kv, nowMs, localCircuitState.openUntil, wasOpen);
     } else {

@@ -1188,5 +1188,84 @@ function registerDeadlineTests(test, equal, runtime) {
   }
 }
 
+
+function registerKnownMarkerDeadlineTests(test, equal, runtime) {
+  const openDeletes = f => f.writes.filter(x => x[0] === "delete" && x[1] === f.openKey).length;
+  for (const path of ["first-get", "second-get", "put"]) {
+    for (const age of [1000, 60000, 89000]) {
+      for (const delta of [-1, 0, 1]) {
+        test("SEC-798: marker repair preserves known deadline only for GET/" + path + "/" + age + "/" + delta, async () => {
+          let f, retrying = false, markerReads = 0;
+          const wrapped = (get, ...args) => runtime(() => {
+            const kv = get();
+            return { ...kv, async get(key) {
+              if (retrying && key === f.openKey && ++markerReads === 2 && path === "second-get") {
+                f.replaceRemoteMarker(true);
+              }
+              return kv.get(key);
+            }};
+          }, ...args);
+          f = createFixture(wrapped, {fault:"marker"});
+          const deadline = f.now() + 90000;
+          await f.miss(f.now());
+          equal(f.snapshot().stage, "marker");
+          f.tick(age);
+          if (path === "first-get") f.replaceRemoteMarker(true);
+          retrying = true;
+          await f.miss(f.now());
+          retrying = false;
+          equal(markerReads, path === "first-get" ? 1 : 2);
+          equal(f.snapshot().stage, null);
+          equal(f.snapshot().pending, 0);
+          equal(f.values.get(f.missKey), "20");
+          f.tick(deadline - f.now() - 1);
+          await f.hit(); await f.hit();
+          f.tick(delta + 1);
+          f.replaceRemoteMarker(true);
+          await f.hit();
+          const closes = path === "put" || delta < 0;
+          equal(openDeletes(f), closes ? 1 : 0);
+          equal(f.values.has(f.openKey), !closes);
+          equal(f.rateViolations.length, 0);
+        });
+      }
+    }
+  }
+  for (const op of ["counter-put", "open-get"]) {
+    for (const age of [60000, 89000]) {
+      for (const delta of [-1, 0, 1]) {
+        for (const present of [false, true]) {
+          for (const hits of [0, 2, 3]) {
+            test("SEC-798: miss flush retains known OPEN deadline/" + op + "/" + age + "/" + delta + "/" + present + "/" + hits, async () => {
+              const f = createFixture(runtime, {initial:0});
+              f.replaceRemoteMarker(true);
+              equal(await f.isOpen(), true);
+              const deadline = f.now() + 90000;
+              f.tick(age);
+              const bucket = Math.floor(f.now() / 60000);
+              const counterKey = "public:degraded_circuit:miss:" + bucket;
+              f.seed({bucket, observed:1, pending:1, lastFlushAt:-Infinity});
+              const gate = op === "counter-put" ? f.pause("put", counterKey) : f.pause("get", f.openKey);
+              const flushing = f.miss(f.now());
+              await gate.started;
+              for (let i = 0; i < hits; i++) await f.hit();
+              f.tick(deadline - f.now() + delta);
+              f.replaceRemoteMarker(present);
+              gate.resume(); await flushing;
+              const closes = delta < 0 && present && hits === 3;
+              equal(openDeletes(f), closes ? 1 : 0);
+              equal(f.values.has(f.openKey), present && !closes);
+              equal(f.values.get(counterKey), "1");
+              equal(f.snapshot().pending, 0);
+              equal(f.rateViolations.length, 0);
+            });
+          }
+        }
+      }
+    }
+  }
+}
+
 registerTests(test, assert.equal, runtime);
 registerDeadlineTests(test, assert.equal, runtime);
+registerKnownMarkerDeadlineTests(test, assert.equal, runtime);
