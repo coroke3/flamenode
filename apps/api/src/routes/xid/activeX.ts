@@ -277,7 +277,9 @@ async function loadSelectedIdentity(
        INNER JOIN x_users x ON x.id = l.x_user_id
        CROSS JOIN bounded_resolved r
        WHERE l.auth_user_id = u.id
-         AND lower(trim(ltrim(trim(l.x_user_id), '@'))) = r.canonical_id
+         -- CURRENT getLinkedXUserForAuthUser requires the exact canonical link ID.
+         -- Normalization resolves the identity; it must not broaden account membership.
+         AND l.x_user_id = r.canonical_id
        LIMIT 1) AS linked_approval_status
     FROM "user" u
     LEFT JOIN x_users active_x ON active_x.id = u.active_x_user_id

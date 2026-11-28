@@ -395,6 +395,67 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("SEC-726: resolved identity requires the exact canonical auth-user link", async () => {
+    const canonical = "sec726_link_probe";
+    const alias = "sec726_link_alias";
+    for (const raw of [canonical, canonical.toUpperCase(), "@" + canonical,
+      " " + canonical + " ", "@@" + canonical.toUpperCase()]) {
+      for (const viaAlias of raw === canonical ? [false] : [false, true]) {
+        const label = JSON.stringify({ raw, viaAlias });
+        const w = world();
+        try {
+          insert(w.sqlite, "x_users", { id: raw, x_name: "Link probe", approval_status: "approved" });
+          insert(w.sqlite, "x_user_account_links", {
+            x_user_id: raw, auth_user_id: "u_multi", link_role: "manager",
+          });
+          if (viaAlias) insert(w.sqlite, "x_user_aliases", { alias_x_id: alias, x_user_id: raw });
+          // A normalized-equal legacy selection must not turn a noncanonical
+          // membership row into an exact canonical link, even on a no-op.
+          w.sqlite.prepare('UPDATE "user" SET active_x_user_id = ? WHERE id = ?')
+            .run(raw, "u_multi");
+          const requested = viaAlias ? alias : canonical;
+          const before = snapshot(w);
+          const legacy = await runCurrent(w, "u_multi", current.setActiveXId, [["x_user_id", requested]]);
+          const expected = raw === canonical
+            ? { ok: true, message: "すでにこの X ID がアクティブです。" }
+            : { ok: false, message: "この X ID は現在のアカウントに紐づいていません。" };
+          assert.deepEqual(legacy.result, expected, label + " CURRENT exact membership");
+          assert.equal(legacy.wakes, 0, label);
+          assert.deepEqual(snapshot(w), before, label + " CURRENT no writes");
+          const reads = w.d1.stats.reads, batches = w.d1.stats.batches;
+          let received;
+          const prepare = w.d1.prepare.bind(w.d1);
+          w.d1.prepare = (statement) => {
+            const stmt = prepare(statement);
+            if (!statement.includes("AS linked_approval_status")) return stmt;
+            const bind = stmt.bind.bind(stmt);
+            stmt.bind = (...args) => {
+              const bound = bind(...args);
+              const first = bound.first.bind(bound);
+              bound.first = async () => {
+                received = await first();
+                return received;
+              };
+              return bound;
+            };
+            return stmt;
+          };
+          const response = await runHono(w, "u_multi", "POST", "/api/xid/active", { x_user_id: requested });
+          assert.equal(received?.resolved_x_user_id, canonical, label + " identity resolves");
+          assert.equal(received?.linked_approval_status, raw === canonical ? "approved" : null, label);
+          assert.equal(response.status, raw === canonical ? 200 : 403, label);
+          assert.deepEqual(response.result, legacy.result, label + " parity");
+          assert.equal(w.d1.stats.reads - reads, 2, label + " session + identity");
+          assert.equal(w.d1.stats.batches - batches, 0, label + " no mutation/audit");
+          assert.deepEqual(snapshot(w), before, label + " no stored state change");
+          assert.equal(w.bucket.ops.puts.length + w.bucket.ops.deletes.length, 0, label);
+        } finally {
+          w.sqlite.close();
+        }
+      }
+    }
+  });
+
   test("SEC-726: a short approved alias to an oversized target is bounded in the SQL D1 row", async () => {
     const w = world();
     const unsafe = "🌀".repeat(129);
