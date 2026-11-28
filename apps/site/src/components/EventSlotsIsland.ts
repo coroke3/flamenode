@@ -34,13 +34,23 @@ export function EventSlotsIsland(props: EventSlotsIslandProps): React.ReactEleme
 
 function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): React.ReactElement {
   const [now, setNow] = React.useState(builtAt);
-  const [phase, setPhase] = React.useState<SlotsLivePhase>("loading");
-  const [live, setLive] = React.useState<LiveSlots | null>(null);
-  const [stalePublicNotice, setStalePublicNotice] = React.useState(false);
-  // A restored page needs a new public baseline before any private viewer.
+  // Scope the complete public/private baseline to this exact detail object. A
+  // same-event replacement can change visibility while retaining slot IDs;
+  // old RH-020 names/statuses must not paint the replacement detail.
   const baselineScope = React.useMemo(() => ({ detail }), [detail]);
-  const [viewerBaseline, setViewerBaseline] = React.useState<typeof baselineScope | null>(null);
-  const viewerReady = viewerBaseline === baselineScope;
+  type ScopedPublicSnapshot = {
+    scope: typeof baselineScope;
+    phase: SlotsLivePhase;
+    live: LiveSlots | null;
+    stalePublicNotice: boolean;
+    viewerReady: boolean;
+  };
+  const [publicSnapshot, setPublicSnapshot] = React.useState<ScopedPublicSnapshot | null>(null);
+  const currentPublicSnapshot = publicSnapshot?.scope === baselineScope ? publicSnapshot : null;
+  const phase = currentPublicSnapshot?.phase ?? "loading";
+  const live = currentPublicSnapshot?.live ?? null;
+  const stalePublicNotice = currentPublicSnapshot?.stalePublicNotice ?? false;
+  const viewerReady = currentPublicSnapshot?.viewerReady ?? false;
   const pageSuspended = React.useRef(false);
   // RH-014 is a snapshot of per-viewer ownership, NOT a permanent claim for
   // a slot ID. A subsequent RH-020 success can mean that the slot was released
@@ -60,6 +70,25 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
     // First successful read after an earlier failure must also invalidate
     // RH-014 fetched during that failed initial poll.
     let hasSettledPublicRead = false;
+    const updateSnapshot = (
+      patch:
+        | Partial<Omit<ScopedPublicSnapshot, "scope">>
+        | ((current: ScopedPublicSnapshot) => Partial<Omit<ScopedPublicSnapshot, "scope">>),
+    ) => {
+      setPublicSnapshot((current) => {
+        const base: ScopedPublicSnapshot = current?.scope === baselineScope
+          ? current
+          : {
+              scope: baselineScope,
+              phase: "loading",
+              live: null,
+              stalePublicNotice: false,
+              viewerReady: false,
+            };
+        const next = typeof patch === "function" ? patch(base) : patch;
+        return { ...base, ...next, scope: baselineScope };
+      });
+    };
     const load = async (refreshViewerOnSuccess = true): Promise<boolean> => {
       if (pageSuspended.current || controller.signal.aborted) return false;
       const request = ++latestRequest;
@@ -82,7 +111,7 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
       let result: LiveSlots | null;
       try {
         result = await Promise.race([
-          fetchLiveSlots(detail.event.id, requestController.signal),
+          fetchLiveSlots(baselineScope.detail.event.id, requestController.signal),
           deadline,
         ]);
       } catch {
@@ -94,10 +123,12 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
       }
       if (controller.signal.aborted || pageSuspended.current || request !== latestRequest) return false;
       if (result) {
-        setLive(result);
-        setPhase("ready");
-        setStalePublicNotice(false);
-        setViewerBaseline(baselineScope);
+        updateSnapshot({
+          live: result,
+          phase: "ready",
+          stalePublicNotice: false,
+          viewerReady: true,
+        });
         // A first *completed* public read does not duplicate RH-014.
         // Success after ANY preceding completed attempt (including 503) must
         // invalidate that prior identity snapshot before showing ownership.
@@ -108,9 +139,11 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
         // A failed *refresh* preserves the last successfully fetched grid, but
         // must not imply that these slot names/states were just revalidated.
         // Initial RH-020 failures keep their existing unavailable notice.
-        setStalePublicNotice(true);
+        updateSnapshot((current) => ({
+          stalePublicNotice: true,
+          phase: current.phase === "ready" ? "ready" : "unavailable",
+        }));
         hasSettledPublicRead = true;
-        setPhase((current) => (current === "ready" ? current : "unavailable"));
         return false;
       }
     };
@@ -119,10 +152,9 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
     const retireBaseline = () => {
       latestRequest++;
       activeRequestController?.abort();
-      setViewerBaseline(null);
-      // Keep the previous public grid, explicitly marked stale; never retain
-      // its private Viewer while awaiting the restored RH-020 baseline.
-      setStalePublicNotice(true);
+      // BFCache retains the same detail scope, so its last public grid may
+      // remain visible as stale; only the private viewer is retired.
+      updateSnapshot({ viewerReady: false, stalePublicNotice: true });
     };
     const onPageHide = (event: PageTransitionEvent) => {
       if (!event.persisted) return;
