@@ -577,6 +577,71 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  }",
     "  return {cases,productionRowsScanned:0};",
     "}",
+    "async function probeRetentionFanout(db) {",
+    "  const batch = async entries => {",
+    "    const results = await db.batch(entries.map(([sql,...args]) => args.length ? db.prepare(sql).bind(...args) : db.prepare(sql)));",
+    "    if (results.length!==entries.length || results.some(r=>r.success!==true)) throw Error('retention fixture batch failed');",
+    "    return results;",
+    "  };",
+    "  const check=(ok,label)=>{if(!ok)throw Error('retention fanout: '+label);};",
+    "  const cases=[],groups=[];",
+    "  for(const population of [16,4096]) for(const skew of [false,true]) {",
+    "    const p='u04gc_'+population+'_'+Number(skew), u=p+'_u',x=p+'_x',r=p+'_refs',l=p+'_leases',f=p+'_fail';",
+    "    const seed='WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i+1<?) ';",
+    "    const ns=[{h:u+'_history',a:u+'_live',col:'user_version',offset:0,idx:'u'}, {h:x+'_history',a:x+'_live',col:'x_version',offset:100000,idx:'x'}];",
+    "    const schema=ns.flatMap(({h,a,idx,offset})=>[",
+    "      ['CREATE TABLE '+h+'(version INTEGER PRIMARY KEY,payload TEXT NOT NULL)'],",
+    "      ['CREATE TABLE '+a+'(id TEXT PRIMARY KEY,version INTEGER NOT NULL)'],",
+    "      ['CREATE INDEX '+p+'_live_'+idx+' ON '+a+'(version)'],",
+    "      ['INSERT INTO '+h+' VALUES(?,\\'free\\'),(?,\\'current\\'),(?,\\'durable\\'),(?,\\'leased\\')',offset+1,offset+2,offset+3,offset+4],",
+    "      ['INSERT INTO '+a+' VALUES(\\'current\\',?)',offset+2],",
+    "      [seed+'INSERT INTO '+h+' SELECT ?+i,\\'unrelated\\' FROM n',2*population,offset+100],",
+    "    ]);",
+    "    await batch([...schema,",
+    "      ['CREATE TABLE '+r+'(id TEXT PRIMARY KEY,user_version INTEGER NOT NULL REFERENCES '+ns[0].h+'(version),x_version INTEGER NOT NULL REFERENCES '+ns[1].h+'(version))'],",
+    "      ['CREATE TABLE '+l+'(id TEXT PRIMARY KEY,user_version INTEGER NOT NULL,x_version INTEGER NOT NULL,expires_at INTEGER)'],",
+    "      ...ns.flatMap(({col,idx})=>[['CREATE INDEX '+p+'_ref_'+idx+' ON '+r+'('+col+')'],['CREATE INDEX '+p+'_lease_'+idx+' ON '+l+'('+col+',expires_at)']]),",
+    "      [seed+'INSERT INTO '+r+' SELECT \\'other-\\'||i,100+'+(skew?'0':'i')+',100100+'+(skew?'0':'i')+' FROM n',population],",
+    "      [seed+'INSERT INTO '+l+' SELECT \\'other-\\'||i,'+(100+population)+'+'+(skew?'0':'i')+','+(100100+population)+'+'+(skew?'0':'i')+',NULL FROM n',population],",
+    "      ['CREATE TABLE '+f+'(n INTEGER CHECK(n=1))'],",
+    "    ]);",
+    "    const baseline=await batch([['SELECT COUNT(*) AS n FROM '+r],['SELECT COUNT(*) AS n FROM '+l],['PRAGMA foreign_keys']]);",
+    "    check(baseline[0].results[0].n===population&&baseline[1].results[0].n===population,'seed counts');",
+    "    check(baseline[2].results[0].foreign_keys===1,'foreign keys enabled');",
+    "    let analyzed='not-attempted';",
+    "    for(const phase of ['before','after']) {",
+    "      if(phase==='after') {",
+    "        try {await batch([r,l,...ns.map(a=>a.a)].map(t=>['ANALYZE '+t])); analyzed='supported';}",
+    "        catch(e) {",
+    "          if(!/not authorized|not supported|unsupported|prohibited|not allowed|authorization denied/i.test(String(e?.message??e)))throw e;",
+    "          analyzed='unavailable'; break;",
+    "        }",
+    "      }",
+    "      for(const {h,a,col,offset,idx} of ns) for(const [state,n,forced] of [['free',1,false],['free',1,true],['current',2,false],['durable',100,false],['leased',100+population,false]]) {",
+    "        const version=offset+n, hint=k=>forced?' INDEXED BY '+p+'_'+k+'_'+idx:'';",
+    "        const sql='DELETE FROM '+h+' WHERE version=? AND NOT EXISTS (SELECT 1 FROM '+a+' a'+hint('live')+' WHERE a.version='+h+'.version) AND NOT EXISTS (SELECT 1 FROM '+r+' r'+hint('ref')+' WHERE r.'+col+'='+h+'.version) AND NOT EXISTS (SELECT 1 FROM '+l+' l'+hint('lease')+' WHERE l.'+col+'='+h+'.version AND (l.expires_at IS NULL OR l.expires_at>?))';",
+    "        const expected=state==='free'?1:0;",
+    "        const result=await batch([['EXPLAIN QUERY PLAN '+sql,version,100],[sql,version,100],['SELECT COUNT(*) AS n FROM '+h+' WHERE version=?',version],...(expected?[['INSERT INTO '+h+' VALUES(?,\\'free\\')',version]]:[])]);",
+    "        const meta=result[1].meta??{}, plan=result[0].results.map(row=>row.detail);",
+    "        check(meta.changes===expected&&result[2].results[0].n===1-expected,'delete semantics '+state);",
+    "        check(Number.isSafeInteger(meta.rows_read)&&meta.rows_read>=0&&Number.isSafeInteger(meta.rows_written)&&meta.rows_written>=0,'metadata');",
+    "        check(plan.length>0&&plan.every(s=>typeof s==='string'&&s.length>0),'plan');",
+    "        cases.push({population,skew,phase,namespace:idx,state,forced,changes:meta.changes,rowsRead:meta.rows_read,rowsWritten:meta.rows_written,scan:plan.filter(s=>/\\bSCAN\\b/.test(s)),plan});",
+    "      }",
+    "    }",
+    "    for(const {h,offset} of ns) {",
+    "      const v=offset+1; let rejected=false;",
+    "      try {await batch([['DELETE FROM '+h+' WHERE version=?',v],['INSERT INTO '+f+' VALUES(0)']]);}",
+    "      catch(e){rejected=/CHECK constraint failed/i.test(String(e?.message??e));}",
+    "      const after=await batch([['SELECT payload FROM '+h+' WHERE version=?',v]]);",
+    "      check(rejected&&after[0].results[0]?.payload==='free','late rollback');",
+    "    }",
+    "    const integrity=await batch([['PRAGMA foreign_key_check('+r+')'],['SELECT COUNT(*) AS n FROM '+r],['SELECT COUNT(*) AS n FROM '+l]]);",
+    "    check(integrity[0].results.length===0&&integrity[1].results[0].n===population&&integrity[2].results[0].n===population,'retained refs and leases');",
+    "    groups.push({population,skew,analyzed,rollback:true,integrity:true});",
+    "  }",
+    "  return {cases,groups,productionRowsScanned:0};",
+    "}",
     "async function probe(db) {",
     "  await run(db, 'CREATE TABLE IF NOT EXISTS u04a_user (id TEXT PRIMARY KEY, discord_id TEXT, name TEXT, active_x_user_id TEXT, image TEXT, actor_snapshot_version INTEGER NOT NULL DEFAULT 0)');",
     "  await run(db, 'CREATE TABLE IF NOT EXISTS u04a_x_users (id TEXT PRIMARY KEY, x_name TEXT NOT NULL, icon_url TEXT, approval_status TEXT NOT NULL DEFAULT \\'pending\\', actor_snapshot_version INTEGER NOT NULL DEFAULT 0)');",
@@ -967,6 +1032,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const protectedSequence = await probeProtectedSequence(db);",
     "  const legacyActorImport = await probeLegacyActorImport(db);",
     "  const authReturning = await probeAuthReturning(db);",
+    "  const retentionFanout = await probeRetentionFanout(db);",
     "  // Exhaustion is terminal for this disposable fixture. Explicit RAISE(ABORT)",
     "  // must not be weakened by an outer OR IGNORE or OR FAIL statement.",
     "  const allocatorOut = [];",
@@ -988,7 +1054,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const missingFailed = await batchFailed([db.prepare(\"UPDATE OR IGNORE u04a_x_users SET x_name='after-missing' WHERE id='u04a-x'\")]);",
     "  const missing = { failed: missingFailed, versions: await getVersions(), name: (await all(db, sourceSql, ['admin-1']))[0]?.x_name, rows: (await all(db, 'SELECT n FROM u04a_actor_sequence')).length };",
     "  const allocator = { fractionalRejected, oldVersions, atMaxSeq, maxToken, allocatorOut, overflowBatch, missing };",
-    "return { cases: casesOut, blobCanonicalJson: blobCase?.sourceJson ?? null, blobJson1FixtureMatches, json1, json1Error, staleChanges, staleCount, rollbackFailed, rollbackCount, abandonedCount, successRef, fenceOut, positive, interleaving, interleavingFence, interleavingFailure, interleavingFailureFence, immutableHistory, immutableHistoryFailureOut, immutableHistoryLifecycle, cleanupRace: { noFk: cleanupNoFk, fk: cleanupFk }, reader, leaseLifecycle, leaseOrphan, leaseExpiry, lateRollback, allocator, metrics, backfill, pendingBackfill, pendingScale, revisionIntegrity, bulkAllocator, protectedSequence, legacyActorImport, authReturning };",
+    "return { cases: casesOut, blobCanonicalJson: blobCase?.sourceJson ?? null, blobJson1FixtureMatches, json1, json1Error, staleChanges, staleCount, rollbackFailed, rollbackCount, abandonedCount, successRef, fenceOut, positive, interleaving, interleavingFence, interleavingFailure, interleavingFailureFence, immutableHistory, immutableHistoryFailureOut, immutableHistoryLifecycle, cleanupRace: { noFk: cleanupNoFk, fk: cleanupFk }, reader, leaseLifecycle, leaseOrphan, leaseExpiry, lateRollback, allocator, metrics, backfill, pendingBackfill, pendingScale, revisionIntegrity, bulkAllocator, protectedSequence, legacyActorImport, authReturning, retentionFanout };",
     "}",
     "export default {",
     "  async fetch(request, env) {",
@@ -1274,6 +1340,24 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
       historyFk,createReturned:0,createPersisted:1,updateReturned:1,updatePersisted:2,
       afterRecreate:3,oldReceiptRetained:!historyFk,restricted:true,
     })));
+    const retentionFanout = body.retentionFanout;
+    console.log('U04GC_RETENTION_FANOUT ' + JSON.stringify(retentionFanout));
+    assert.equal(retentionFanout.productionRowsScanned, 0);
+    assert.deepEqual(retentionFanout.groups.map(g=>[g.population,g.skew]), [[16,false],[16,true],[4096,false],[4096,true]]);
+    for (const g of retentionFanout.groups) {
+      assert.ok(['supported','unavailable'].includes(g.analyzed));
+      assert.equal(g.rollback,true);
+      assert.equal(g.integrity,true);
+      const cases=retentionFanout.cases.filter(c=>c.population===g.population&&c.skew===g.skew);
+      assert.equal(cases.length,g.analyzed==='supported'?20:10);
+      for(const phase of g.analyzed==='supported'?['before','after']:['before']) {
+        for(const namespace of ['u','x']) {
+          const rows=cases.filter(c=>c.phase===phase&&c.namespace===namespace);
+          assert.deepEqual(rows.map(c=>[c.state,c.forced,c.changes]), [['free',false,1],['free',true,1],['current',false,0],['durable',false,0],['leased',false,0]]);
+        }
+      }
+      assert.ok(cases.every(c=>Number.isSafeInteger(c.rowsRead)&&c.rowsRead>=0&&Number.isSafeInteger(c.rowsWritten)&&c.rowsWritten>=0&&Array.isArray(c.scan)&&c.plan.length>0));
+    }
     const allocator = body.allocator;
     assert.equal(allocator.fractionalRejected, true);
     assert.equal(allocator.atMaxSeq, Number.MAX_SAFE_INTEGER);
