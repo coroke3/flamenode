@@ -1896,30 +1896,56 @@ export function validateJobSample(job, kind, status, responseText) {
 }
 const d1Of = text => { try { return Number(JSON.parse(text).d1) || 0; } catch { return 0; } };
 
-async function measureJobs(target, w, opts, noiseMs, baselineResolutionMs, results) {
+function validBackgroundReceipt(r) {
+  return r != null && typeof r.responseText === "string"
+    && Number.isSafeInteger(r.bytes) && r.bytes === r.responseText.length
+    && Number.isFinite(r.cpuMs) && r.cpuMs >= 0
+    && Number.isFinite(r.resolutionMs) && r.resolutionMs >= 0.1;
+}
+
+// No-op and D1 calibration routes both return exactly the literal "ok".
+export async function measureOkSamples(target, spec, warmup, samples, label) {
+  const rows = [];
+  for (const [stage, count] of [["warmup", warmup], ["measured", samples]]) {
+    for (let i = 0; i < count; i++) {
+      const r = await target.run(spec);
+      if (!validBackgroundReceipt(r) || r.status !== 200 || r.responseText !== "ok" || r.bytes !== 2)
+        throw new Error("invalid " + label + " " + stage + " receipt");
+      if (stage === "measured") rows.push(r);
+    }
+  }
+  return rows;
+}
+
+export async function measureJobs(target, w, opts, noiseMs, baselineResolutionMs, results) {
   for (const job of JOBS.filter(j => !j.golden && j.worker === w.id && (!opts.only || opts.only.includes(j.id)))) {
     progress("job " + job.id + " (" + w.id + ")");
     const rows = [];
+    let firstBad = null;
     const sample = async (kind, kindLabel = kind, reload = false) => {
       const spec = { path: "/__bench/job?job=" + job.id + "&kind=" + kind, body: "{}" };
       if (reload) await target.reload();
       await target.seed(job.seed(kind));
       const r = await target.run(spec);
       return { kind: kindLabel, cpuMs: r.cpuMs, resolutionMs: r.resolutionMs, status: r.status, bytes: r.bytes, d1: d1Of(r.responseText),
-        unexpected: !validateJobSample(job, kind, r.status, r.responseText), text: r.responseText };
+        unexpected: !validBackgroundReceipt(r) || !validateJobSample(job, kind, r.status, r.responseText), text: r.responseText };
+    };
+    const accept = (row, stage) => {
+      if (row.unexpected && !firstBad) firstBad = { kind: row.kind, stage, status: row.status,
+        body: typeof row.text === "string" ? row.text.slice(0, 500) : "" };
+      if (stage !== "warmup") rows.push(row);
     };
     for (const kind of ["normal", "limit", "invalid"]) {
       progress("  " + job.id + " " + kind);
-      for (let i = 0; i < opts.warmup; i++) await sample(kind);
-      for (let i = 0; i < opts.samples; i++) rows.push(await sample(kind));
+      for (let i = 0; i < opts.warmup; i++) accept(await sample(kind), "warmup");
+      for (let i = 0; i < opts.samples; i++) accept(await sample(kind), "measured");
     }
     progress("  " + job.id + " cold");
-    for (let i = 0; i < opts.coldSamples; i++) rows.push(await sample("normal", "cold", true));
-    const firstBad = rows.find(r => r.unexpected);
+    for (let i = 0; i < opts.coldSamples; i++) accept(await sample("normal", "cold", true), "cold");
+    const summary = aggregateBackgroundSamples(rows, noiseMs, baselineResolutionMs);
+    if (firstBad) summary.verdict = "INVALID";
     results.push({ id: job.id, worker: w.id, label: job.label, limitItems: job.limit, noiseMs,
-      summary: aggregateBackgroundSamples(rows, noiseMs, baselineResolutionMs),
-      validMeasure: !firstBad,
-      firstInvalidSample: firstBad ? { kind: firstBad.kind, status: firstBad.status, body: firstBad.text.slice(0, 500) } : null });
+      summary, validMeasure: !firstBad, firstInvalidSample: firstBad });
   }
 }
 
@@ -2004,17 +2030,15 @@ export async function main(args) {
     progress("worker " + w.id);
     const target = await localTarget(w, opts);
     try {
-      const baseline = [];
-      for (let i = 0; i < opts.warmup; i++) await target.run({ path: "/__bench/noop", body: "{}" });
-      for (let i = 0; i < (opts.probe ? 3 : opts.samples); i++) baseline.push(await target.run({ path: "/__bench/noop", body: "{}" }));
+      const baseline = await measureOkSamples(target, { path: "/__bench/noop", body: "{}" },
+        opts.warmup, opts.probe ? 3 : opts.samples, "baseline");
       const noiseMs = summarize(baseline.map(r => r.cpuMs)).max ?? 0;
       const baselineResolutionMs = baseline.reduce((max, r) => Math.max(max, r.resolutionMs), 0.1);
       if (!opts.probe) {
         for (const n of [1, 17]) {
-          const runs = [];
-          for (let i = 0; i < opts.warmup; i++) await target.run({ path: "/__bench/d1?n=" + n, body: "{}" });
-          for (let i = 0; i < 30; i++) runs.push((await target.run({ path: "/__bench/d1?n=" + n, body: "{}" })).cpuMs);
-          const st = summarize(runs);
+          const runs = await measureOkSamples(target, { path: "/__bench/d1?n=" + n, body: "{}" },
+            opts.warmup, 30, "D1 calibration");
+          const st = summarize(runs.map(r => r.cpuMs));
           calibration.push({ worker: w.id, route: "d1-trivial-reads", n, p50: st.p50, max: st.max });
         }
       }

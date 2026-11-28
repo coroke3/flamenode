@@ -12,7 +12,7 @@ import {
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource,
-  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample,
+  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples,
 } from "./benchmark-background-cpu.mjs";
 import { judge, summarize, MIN_SAMPLES } from "./benchmark-api-cpu.mjs";
 
@@ -1763,4 +1763,99 @@ test("MIG-0610 T00b2: score host pair verifies independent persisted fixture sta
   assert.equal(parseArgs(["--score-diagnostic","--port","8810","--out","report.json"]).port,8810);
   for(const args of [["--run"],["--dry-run"],["--probe"],["--only","score-recalc"],["--samples","50"],["--render","x"],["--remote"],["--port","80"]])
     assert.throws(()=>parseArgs(["--score-diagnostic",...args]),/score diagnostic|Unsupported|invalid local port/);
+});
+
+
+test("MIG-0610 T00b2: named-job warmup receipt failures invalidate the report without changing measured maxima", async () => {
+  const options = { only: ["score-recalc"], warmup: 2, samples: 2, coldSamples: 1 };
+  const faultVariants = [
+    r => ({ ...r, status: 503 }),
+    r => ({ ...r, responseText: "{", bytes: 1 }),
+    r => ({ ...r, responseText: JSON.stringify({ ok: true, outbound: 1 }), bytes: 24 }),
+    r => ({ ...r, responseText: "{}", bytes: 2 }),
+    r => { const body = JSON.parse(r.responseText); body.result.processed = 999;
+      const responseText = JSON.stringify(body); return { ...r, responseText, bytes: responseText.length }; },
+    r => ({ ...r, cpuMs: -1 }),
+    r => ({ ...r, cpuMs: NaN }),
+    r => ({ ...r, resolutionMs: 0 }),
+    r => ({ ...r, resolutionMs: NaN }),
+    r => ({ ...r, bytes: r.bytes + 1 }),
+  ];
+  const run = async (badIndex = -1, alter = r => r) => {
+    let calls = 0, seeds = 0, reloads = 0;
+    const target = {
+      async seed() { seeds++; },
+      async reload() { reloads++; },
+      async run(spec) {
+        const kind = /kind=([^&]+)/.exec(spec.path)[1];
+        const responseText = JSON.stringify({ ok: true, outbound: 0, d1: 1, result: {
+          failed: 0, processed: kind === "limit" ? 150 : kind === "invalid" ? 0 : 1, skipped: kind === "invalid" ? 1 : 0,
+        } });
+        const index = calls++;
+        const r = { status: 200, responseText, bytes: responseText.length, cpuMs: index < 12 && index % 4 < 2 ? 99 : 1, resolutionMs: 0.1 };
+        return index === badIndex ? alter(r) : r;
+      },
+    };
+    const results = [];
+    await measureJobs(target, { id: "sync" }, options, 0, 0.1, results);
+    assert.equal(calls, 13);
+    assert.equal(seeds, 13);
+    assert.equal(reloads, 1);
+    assert.equal(results.length, 1);
+    const result = results[0];
+    assert.equal(result.summary.overallMax, 1);
+    assert.equal(result.summary.kinds.normal.n, 2);
+    assert.equal(result.summary.kinds.limit.n, 2);
+    assert.equal(result.summary.kinds.invalid.n, 2);
+    assert.equal(result.summary.kinds.cold.n, 1);
+    return result;
+  };
+  const healthy = await run();
+  assert.equal(healthy.validMeasure, true);
+  assert.equal(healthy.firstInvalidSample, null);
+  assert.equal(healthy.summary.verdict, "PASS");
+  for (const [kind, offset] of [["normal", 0], ["limit", 4], ["invalid", 8]]) {
+    for (const index of [offset, offset + 1]) for (const alter of faultVariants) {
+      const result = await run(index, alter);
+      assert.equal(result.validMeasure, false);
+      assert.equal(result.summary.verdict, "INVALID");
+      assert.equal(result.firstInvalidSample.stage, "warmup");
+      assert.equal(result.firstInvalidSample.kind, kind);
+    }
+  }
+  const measured = await run(2, r => ({ ...r, status: 503 }));
+  assert.equal(measured.validMeasure, false);
+  assert.equal(measured.summary.verdict, "INVALID");
+  assert.equal(measured.firstInvalidSample.stage, "measured");
+  const cold = await run(12, r => ({ ...r, status: 503 }));
+  assert.equal(cold.validMeasure, false);
+  assert.equal(cold.summary.verdict, "INVALID");
+  assert.equal(cold.firstInvalidSample.stage, "cold");
+});
+
+test("MIG-0610 T00b2: baseline and D1 calibration reject every invalid ok receipt before continuing", async () => {
+  const good = { status: 200, responseText: "ok", bytes: 2, cpuMs: 1, resolutionMs: 0.1 };
+  for (const [label, path] of [["baseline", "/__bench/noop"], ["D1 calibration", "/__bench/d1?n=17"]]) {
+    const spec = { path, body: "{}" };
+    const run = async (badIndex, alter) => {
+      let calls = 0;
+      const target = { async run(actual) { assert.equal(actual, spec); const i = calls++;
+        const row = { ...good, cpuMs: i < 2 ? 99 : 1 };
+        return i === badIndex ? alter(row) : row; } };
+      if (badIndex >= 0) {
+        await assert.rejects(measureOkSamples(target, spec, 2, 3, label),
+          new RegExp("invalid " + label + " " + (badIndex < 2 ? "warmup" : "measured") + " receipt"));
+        assert.equal(calls, badIndex + 1);
+      } else {
+        const rows = await measureOkSamples(target, spec, 2, 3, label);
+        assert.deepEqual(rows.map(r => r.cpuMs), [1, 1, 1]);
+        assert.equal(calls, 5);
+      }
+    };
+    await run(-1, r => r);
+    for (const i of [0, 1, 2, 4]) for (const delta of [
+      { status: 503 }, { responseText: "no" }, { bytes: 3 }, { cpuMs: NaN }, { cpuMs: -1 },
+      { resolutionMs: 0 }, { resolutionMs: NaN }, { responseText: null },
+    ]) await run(i, r => ({ ...r, ...delta }));
+  }
 });
