@@ -106,14 +106,15 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
              slots.reserved_x_id_snapshot AS reserved_x_id_snapshot
            FROM slots WHERE slots.id = ? AND ${owner.sql} LIMIT 1
          ),
-         go AS (SELECT 1 AS v FROM slot WHERE status = 'reserved'),
+         -- Form-only arms must not precede the CURRENT early redirect/404 boundary.
          ev AS (
            SELECT events.id AS id, events.title AS title, events.slot_part_gap_minutes AS slot_part_gap_minutes,
              events.parts_json AS parts_json, events.youtube_description_template AS youtube_description_template,
              events.required_video_fields_json AS required_video_fields_json
-           FROM events WHERE events.id = (SELECT event_id FROM slot) LIMIT 1
+           FROM events WHERE events.id = (SELECT event_id FROM slot WHERE status = 'reserved') LIMIT 1
          ),
-         ax AS (SELECT NULLIF(COALESCE((SELECT x_user_id FROM slot), ?), '') AS id),
+         go AS (SELECT 1 AS v FROM ev),
+         ax AS (SELECT NULLIF(COALESCE((SELECT x_user_id FROM slot), ?), '') AS id FROM go),
          acc AS (
            SELECT events.id AS id, events.title AS title, events.parts_json AS parts_json,
              events.youtube_description_template AS youtube_description_template,
@@ -147,6 +148,7 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
              AND slots.event_id = (SELECT event_id FROM slot)
              AND slots.reservation_group_id = (SELECT reservation_group_id FROM slot)
              AND (SELECT reservation_group_id FROM slot) <> ''
+           HAVING EXISTS (SELECT 1 FROM go)
          UNION ALL
          ${activeXArm()}
          UNION ALL
@@ -162,6 +164,7 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
              SELECT 1 FROM event_custom_questions WHERE event_id = e.id AND question_key >= '${STAGE_PERMISSION_KEY_PREFIX}'
                AND question_key < '${STAGE_PERMISSION_PREFIX_END}'
              LIMIT 1 OFFSET ${MAX_STAGE_QUESTIONS_PER_EVENT}))) AS j
+         WHERE EXISTS (SELECT 1 FROM go)
          UNION ALL
          ${questions.sql}
          UNION ALL

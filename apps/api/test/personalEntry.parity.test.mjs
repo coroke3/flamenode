@@ -423,6 +423,89 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.ok(seen.has("404") && seen.has("ready") && seen.has("redirect:entry") && seen.has("redirect:dashboard"), [...seen].join());
   });
 
+  test("S2 bounds: slotted early redirects and 404 never admit unrelated form data", async () => {
+    const basePath = "/api/personal/entry/slotted?slot=";
+    const early = ["sl-sub", "sl-sub-novid", "sl-avail", "sl-noevent", "sl-bob", "sl-foreign-sub", "sl-other-x", "nope"];
+    const readySlot = "sl-notime";
+    async function observedCall(slot, offset) {
+      const base = createD1(sqlite);
+      const observed = [];
+      const d1 = {
+        ...base,
+        prepare(sql) {
+          const stmt = base.prepare(sql);
+          if (!sql.includes("SELECT 'slot' AS k")) return stmt;
+          return {
+            ...stmt,
+            bind(...params) {
+              const bound = stmt.bind(...params);
+              return {
+                ...bound,
+                async all() {
+                  const result = await bound.all();
+                  observed.push(result.results);
+                  return result;
+                },
+              };
+            },
+          };
+        },
+      };
+      const res = await call(basePath + slot + "&offset=" + offset, "tok-alice", { d1 });
+      assert.equal(res.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: res.stats.statements, batches: res.stats.batches, writes: res.stats.writes },
+        { statements: 3, batches: 0, writes: 0 });
+      assert.ok(res.stats.maxBinds <= 100);
+      assert.ok(Buffer.byteLength(res.text) <= 64 * 1024);
+      assert.equal(observed.length, 1);
+      return { res, rows: observed[0] };
+    }
+    const assertEarly = async () => {
+      for (const slot of early) {
+        const expected = await refSlotted("alice", slot);
+        for (const offset of [0, 100]) {
+          const { res, rows } = await observedCall(slot, offset);
+          assert.equal(res.status, expected.status === 404 ? 404 : 200, slot);
+          assert.deepEqual(res.body, expected.status === 404 ? { error: "not_found" } : canon(expected), slot);
+          // The missing-event case still needs its slot projection to produce 404.
+          assert.deepEqual(rows.map(row => row.k), expected.status === 404 && slot !== "sl-noevent" ? [] : ["slot"], slot);
+        }
+      }
+    };
+    const baseline = (await observedCall(readySlot, 0)).res;
+    assert.equal(baseline.status, 200);
+    assert.deepEqual(baseline.body, canon(await refSlotted("alice", readySlot)));
+    await assertEarly();
+    for (const [shape, unit] of [["event", "a"], ["event", "日"], ["stage", "a"], ["stage", "日"], ["profile", "a"], ["profile", "日"]]) {
+      sqlite.exec("SAVEPOINT slotted_early_forms");
+      try {
+        const large = unit.repeat(unit === "a" ? 70000 : 30000);
+        if (shape === "event") {
+          sqlite.prepare("UPDATE events SET youtube_description_template = ? WHERE id IN ('e_open1','e_open2')").run(large);
+        } else if (shape === "profile") {
+          sqlite.prepare("UPDATE x_users SET profile_text = ? WHERE id = 'alice_x'").run(large);
+        } else {
+          const add = sqlite.prepare("INSERT INTO event_custom_questions (id,event_id,question_key,label,description,is_active,required,sort_order) VALUES (?,?,?,?,?,?,?,?)");
+          for (let i = 0; i < 100; i++) {
+            add.run("early_stage_" + i, "e_open2", "stage_permission_early_" + i, "Stage", unit.repeat(unit === "a" ? 1000 : 400), 1, 1, i);
+          }
+        }
+        await assertEarly();
+        // The real reserved form must still enforce its existing JSON/response limits.
+        const { res, rows } = await observedCall(readySlot, 0);
+        assert.equal(res.status, 503, shape + ":" + unit);
+        assert.deepEqual(res.body, { error: "unavailable" });
+        const kind = shape === "event" ? "ev" : shape === "profile" ? "x" : "stage";
+        assert.ok(rows.some(row => row.k === kind && Buffer.byteLength(row.j) > 64 * 1024), shape);
+      } finally {
+        sqlite.exec("ROLLBACK TO slotted_early_forms; RELEASE slotted_early_forms");
+      }
+    }
+    const recovered = (await observedCall(readySlot, 0)).res;
+    assert.equal(recovered.status, 200);
+    assert.deepEqual(recovered.body, baseline.body);
+  });
+
   test("T05 slotted: group span, part, stage settings, custom questions and candidates (alice / sl-g1)", async () => {
     const { body } = await call("/api/personal/entry/slotted?slot=sl-g1", "tok-alice");
     assert.equal(body.kind, "ready");
