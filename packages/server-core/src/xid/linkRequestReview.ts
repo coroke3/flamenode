@@ -7,9 +7,9 @@ import {
   processedXIdRequestMessage,
 } from "@flamenode/domain/xid";
 import type { ServerCoreDb } from "../db.ts";
-import { formatOpsActorSection, resolveNotificationActor, type NotificationActor } from "../notifications/actor.ts";
+import { formatOpsActorSection, type NotificationActor } from "../notifications/actor.ts";
 import { escapeDiscordMention, type DiscordBlock } from "../notifications/discordText.ts";
-import { buildOpsChannelWebhookStatement } from "../notifications/opsOutbox.ts";
+import { assertValidWebhookPayload, sanitizeDiscordThreadName } from "../notifications/xidRequestChannel.ts";
 import { mutateWithAudit, type AtomicAuditMutationInput } from "../audit/mutate.ts";
 import type { QueueWakeHostLoader } from "../ports.ts";
 import { expectedRowCondition } from "../audit/expectedRowCondition.ts";
@@ -622,18 +622,48 @@ function rejectionThreadName(xid: string, actor: NotificationActor | null): stri
   return `[X ID却下] @${xid} / ${label}`;
 }
 
+type RejectionNotificationActorRow = NotificationActor & {
+  enabled: number | null;
+  activeDedupe: number;
+};
+
+function rejectionOutboxStatement(db: ServerCoreDb, input: {
+  recipientUserId: string | null;
+  type: "x_id_rejected" | "discord_webhook";
+  payloadJson: string;
+  deliveryRoute: "dm" | "channel";
+  dedupeKey: string | null;
+}): ReviewNotificationStatement {
+  const row: typeof notificationOutbox.$inferSelect = {
+    id: crypto.randomUUID(), recipient_user_id: input.recipientUserId, type: input.type,
+    payload_json: input.payloadJson, delivery_route: input.deliveryRoute, correlation_id: null,
+    status: "pending", attempt_count: 0, processing_started_at: null,
+    lease_token: null, lease_expires_at: null, next_attempt_at: null,
+    last_error: null, processed_at: null, event_id: null, dedupe_key: input.dedupeKey,
+    created_at: Math.floor(Date.now() / 1000),
+  };
+  return { statement: db.insert(notificationOutbox).values(row).onConflictDoNothing() };
+}
+
 /**
- * Actual SA-091 notification preparation for the candidate Hono host.
- * Mirror CURRENT validation, active-dedupe and recipient opt-out order for
- * DM; channel uses the existing forced webhook builder. Only deferred SQL
- * is returned. Origin is explicit; production mount/authority/S3 gates remain.
+ * SA-091 candidate: one bounded read per notification preparation attempt.
+ * Re-read recipients, preferences, actor labels and active dedupe together on
+ * every new buildDm call; the channel consumes only that attempt's snapshot.
+ * Match CURRENT exact actor lookup and trimmed enqueue recipient lookup, which
+ * are distinct operations. No stale memoization across attempts or requests.
+ * Neither a suppressed DM nor an existing channel dedupe suppresses the
+ * forced channel statement. The existing partial unique index still arbitrates
+ * concurrent dedupe inserts. This is not yet the entire endpoint S3 budget.
  */
 export function createXIdLinkRejectionNotificationPorts(
   db: ServerCoreDb,
   origin: RejectionNotificationOrigin,
+  actorUserId: string,
 ): Pick<RejectionPreparation, "buildDm" | "loadChannel"> {
+  let snapshot: ReadonlyMap<string, RejectionNotificationActorRow> | null = null;
   return {
     buildDm: async (input) => {
+      snapshot = null;
       const payload = rejectionDmPayload(input.template, origin);
       const payloadJson = JSON.stringify(payload);
       if (new TextEncoder().encode(payloadJson).byteLength > 8 * 1024) {
@@ -643,39 +673,60 @@ export function createXIdLinkRejectionNotificationPorts(
         throw new Error("通知 payload が不正です: payload.content は 2000 文字以内にしてください");
       }
       const dedupeKey = input.dedupeKey.trim() || null;
-      if (dedupeKey) {
-        const existing = await db.select({ id: notificationOutbox.id }).from(notificationOutbox)
-          .where(and(eq(notificationOutbox.dedupe_key, dedupeKey),
-            inArray(notificationOutbox.status, ["pending", "processing", "sent"]))).limit(1);
-        if (existing.length) return null;
-      }
       const candidate = input.recipientUserId.trim();
-      if (!candidate) return null;
-      const recipient = (
-        await db.select({ id: users.id, enabled: users.is_notification_enabled })
-          .from(users).where(eq(users.id, candidate)).limit(1)
-      )[0];
-      if (!recipient || recipient.enabled === 0) return null;
-      const row: typeof notificationOutbox.$inferSelect = {
-        id: crypto.randomUUID(), recipient_user_id: recipient.id, type: input.type,
-        payload_json: payloadJson, delivery_route: "dm", correlation_id: null,
-        status: "pending", attempt_count: 0, processing_started_at: null,
-        lease_token: null, lease_expires_at: null, next_attempt_at: null,
-        last_error: null, processed_at: null, event_id: null, dedupe_key: dedupeKey,
-        created_at: Math.floor(Date.now() / 1000),
-      };
-      return { statement: db.insert(notificationOutbox).values(row).onConflictDoNothing() };
+      const ids = [...new Set([input.recipientUserId, candidate, actorUserId, actorUserId.trim()].filter(Boolean))];
+      const rows = await db.select({
+        userId: users.id,
+        discordId: users.discord_id,
+        discordName: users.name,
+        activeXId: users.active_x_user_id,
+        activeXName: xUsers.x_name,
+        enabled: users.is_notification_enabled,
+        activeDedupe: sql<number>`EXISTS (
+          SELECT 1 FROM ${notificationOutbox}
+          WHERE ${notificationOutbox.dedupe_key} = ${dedupeKey}
+          AND ${notificationOutbox.status} IN ('pending', 'processing', 'sent')
+        )`,
+      }).from(users).leftJoin(xUsers, eq(xUsers.id, users.active_x_user_id))
+        .where(inArray(users.id, ids)).limit(ids.length);
+      snapshot = new Map(rows.map((row) => [row.userId, row]));
+      const recipient = snapshot.get(candidate);
+      if (!recipient || recipient.enabled === 0 || recipient.activeDedupe === 1) return null;
+      return rejectionOutboxStatement(db, {
+        recipientUserId: recipient.userId, type: input.type, payloadJson,
+        deliveryRoute: "dm", dedupeKey,
+      });
     },
-    loadChannel: async () => ({
-      resolveActor: (userId) => resolveNotificationActor(db, userId),
-      build: (input) => buildOpsChannelWebhookStatement(db, {
-        target: input.target,
-        actorUserId: input.actorUserId,
-        threadName: rejectionThreadName(input.threadXId, input.template.requester),
-        payload: rejectionChannelPayload(input.template, origin),
-        dedupeKey: input.dedupeKey,
-      }),
-    }),
+    loadChannel: async () => {
+      if (!snapshot) throw new Error("X ID rejection notification snapshot unavailable");
+      const rows = snapshot;
+      const actor = (userId: string): NotificationActor | null => {
+        const row = rows.get(userId);
+        return row ? {
+          userId: row.userId, discordId: row.discordId, discordName: row.discordName,
+          activeXId: row.activeXId, activeXName: row.activeXName,
+        } : null;
+      };
+      return {
+        resolveActor: async (userId) => actor(userId),
+        build: async (input) => {
+          if (input.actorUserId !== actorUserId) throw new Error("X ID rejection notification actor mismatch");
+          const payload = {
+            ...rejectionChannelPayload(input.template, origin),
+            webhook_target: input.target,
+            thread_name: sanitizeDiscordThreadName(
+              rejectionThreadName(input.threadXId, input.template.requester), `[通知] ${input.target}`,
+            ),
+          };
+          assertValidWebhookPayload("discord_webhook", payload);
+          return rejectionOutboxStatement(db, {
+            recipientUserId: rows.get(actorUserId.trim())?.userId ?? null,
+            type: "discord_webhook", payloadJson: JSON.stringify(payload),
+            deliveryRoute: "channel", dedupeKey: input.dedupeKey.trim() || null,
+          });
+        },
+      };
+    },
   };
 }
 

@@ -741,10 +741,29 @@ test("SA-091 actual candidate notification ports preserve DM preference, dedupe,
       const reason = scenario.emptyReason ? "" : "要確認 @everyone <@123>";
       const ports = createXIdLinkRejectionNotificationPorts(db, {
         siteUrl: scenario.invalidOrigin ? origin + "/unexpected" : origin,
-      });
+      }, "u_admin");
+      const readReceipts = [];
+      let attemptStart;
+      const measuredPorts = {
+        buildDm: async (input) => {
+          attemptStart = d1.stats.reads;
+          return ports.buildDm(input);
+        },
+        loadChannel: async () => {
+          const channel = await ports.loadChannel();
+          return {
+            resolveActor: channel.resolveActor,
+            build: async (input) => {
+              const statement = await channel.build(input);
+              readReceipts.push(d1.stats.reads - attemptStart);
+              return statement;
+            },
+          };
+        },
+      };
       const observedWake = [];
       const outcome = await executeXIdLinkRejection(db, {
-        ...ports, requestId: "notice-fixture", actorUserId: "u_admin", actorXUserId: null,
+        ...measuredPorts, requestId: "notice-fixture", actorUserId: "u_admin", actorXUserId: null,
         reason, now: () => 20,
         loadWakeHost: async () => {
           observedWake.push(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='notice-fixture'").get()?.status);
@@ -759,12 +778,14 @@ test("SA-091 actual candidate notification ports preserve DM preference, dedupe,
         assert.deepEqual(rows, beforeOutbox, scenario.name);
         assert.equal(audits.length, 0, scenario.name);
         assert.deepEqual(observedWake, [], scenario.name);
+        assert.deepEqual(readReceipts, scenario.invalidOrigin ? [] : [1], scenario.name);
         continue;
       }
       assert.equal(outcome.status, 200, scenario.name);
       assert.equal(audits.length, 1, scenario.name);
       assert.equal(d1.stats.batches, 1, scenario.name);
       assert.deepEqual(observedWake, ["rejected"], scenario.name);
+      assert.deepEqual(readReceipts, [1], scenario.name + " notification preparation read budget");
       const dm = rows.find((r) => r.delivery_route === "dm");
       const channel = rows.find((r) => r.delivery_route === "channel");
       assert.equal(rows.length, scenario.dm || scenario.existingDm ? 2 : 1, scenario.name);
@@ -811,5 +832,49 @@ test("SA-091 actual candidate notification ports preserve DM preference, dedupe,
     } finally {
       sqlite.close();
     }
+  }
+});
+
+test("SA-091 one-read notification snapshot is renewed on retry and never executes deferred statements", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const ports = createXIdLinkRejectionNotificationPorts(db, { siteUrl: "https://app.flamenode.example" }, "u_admin");
+    const prepareDm = () => ports.buildDm({
+      recipientUserId: "u_other", type: "x_id_rejected",
+      template: { requestedXId: "candidate", requestId: "snapshot", reason: null },
+      dedupeKey: "xid_rejected:snapshot",
+    });
+    const before = d1.stats.reads;
+    assert.ok(await prepareDm());
+    const first = await ports.loadChannel();
+    assert.equal((await first.resolveActor("u_other")).discordName, "u_other");
+    assert.equal((await first.resolveActor("u_admin")).discordName, "u_admin");
+    assert.equal(d1.stats.reads - before, 1);
+    sqlite.exec("UPDATE user SET is_notification_enabled=0, name='new requester' WHERE id='u_other'");
+    sqlite.exec("UPDATE user SET name='new operator' WHERE id='u_admin'");
+    assert.equal(await prepareDm(), null);
+    const second = await ports.loadChannel();
+    assert.equal((await second.resolveActor("u_other")).discordName, "new requester");
+    assert.equal((await second.resolveActor("u_admin")).discordName, "new operator");
+    assert.equal((await first.resolveActor("u_other")).discordName, "u_other");
+    assert.equal(d1.stats.reads - before, 2);
+    const channel = await second.build({
+      target: "account", threadXId: "candidate", actorUserId: "u_admin",
+      template: {
+        requestId: "snapshot", requestType: "new_link", requestedXId: "candidate",
+        sourceXUserId: null, targetXUserId: null, requester: await second.resolveActor("u_other"),
+        operator: await second.resolveActor("u_admin"), reason: null, rejectedAt: 20,
+      },
+      dedupeKey: "xid_reject_webhook:snapshot",
+    });
+    assert.ok(channel.statement);
+    assert.equal(d1.stats.reads - before, 2);
+    assert.equal(d1.stats.batches, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM notification_outbox").get().count, 0);
+  } finally {
+    sqlite.close();
   }
 });
