@@ -14,7 +14,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { buildXIdRequestApprovalAudit, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "@flamenode/server-core/xid/linkRequestReview";
+import { planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "@flamenode/server-core/xid/linkRequestReview";
 import { canManageXIdLinkRequests } from "@/lib/auth/ownership";
 import { writeGuard } from "@/lib/auth/writeGuard";
 import type { DB } from "@/lib/db/client";
@@ -39,7 +39,7 @@ import {
   resolveCanonicalXUserResolutions,
 } from "@/lib/auth/xIdentity";
 import { isApprovedLinkedXUser } from "@/lib/auth/approvedX";
-import { validateXIdentityRequestShape, buildXIdentityDecisionFields } from "@/lib/auth/xIdentityRequestCore";
+import { validateXIdentityRequestShape } from "@/lib/auth/xIdentityRequestCore";
 import {
   buildStaticRebuildQueueBatch,
   STATIC_REBUILD_BULK_UPSERT_ROWS,
@@ -692,11 +692,6 @@ async function approveXIdLinkRequestOnce(
   const requestedAuthUserId = request.requested_by_auth_user_id;
   const submittedXUserId = normalizeXId(request.requested_x_id);
   const now = Math.floor(Date.now() / 1000);
-  const decisionFields = buildXIdentityDecisionFields({
-    decidedByAuthUserId: operatorAuthUserId,
-    decisionReason: "X ID申請を承認",
-    decidedAt: now,
-  });
   const statements: BatchItem<"sqlite">[] = [];
   const expected: Array<number | null> = [];
   const audits: WriteAuditLogInput[] = [];
@@ -866,27 +861,12 @@ async function approveXIdLinkRequestOnce(
     }
   }
 
-  const approvalUpdate = {
-    status: "approved" as const,
-    slot_bind_status: "pending" as const,
-    slot_bind_updated_at: now,
-    updated_at: now,
-    ...decisionFields,
-  };
-  const approvalAudit = buildXIdRequestApprovalAudit({
-    request,
-    update: approvalUpdate,
-    actorUserId: operatorAuthUserId,
-    actorXUserId: operatorActorXUserId,
+  const approvalPlan = planXIdLinkRequestApprovalDecision(db, {
+    request, actorUserId: operatorAuthUserId, actorXUserId: operatorActorXUserId, now,
   });
-  statements.push(
-    db
-      .update(xIdentityRequests)
-      .set(approvalUpdate)
-      .where(pendingXIdRequestSnapshotCondition(request)),
-  );
-  expected.push(1);
-  audits.push(approvalAudit);
+  statements.push(approvalPlan.statement);
+  expected.push(approvalPlan.expectedChanges);
+  audits.push(approvalPlan.audit);
 
   const reviewRequestType = request.request_type;
   const approvedSubmittedXId = submittedXUserId;

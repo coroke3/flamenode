@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { drizzle } from "drizzle-orm/d1";
 import { and, eq, getTableColumns } from "drizzle-orm";
-import { buildXIdRequestApprovalAudit, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
+import { planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { assertChanges } from "../src/audit/mutate.ts";
 import { users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
@@ -745,9 +745,12 @@ test("SA-090 final approval audit preserves the full CURRENT row and committed s
           slot_bind_attempt_count: attempts, slot_bind_updated_at: attempts ? 9 : null,
         });
         assert.deepEqual(Object.keys(row).sort(), Object.keys(getTableColumns(xIdentityRequests)).sort());
-        const audit = buildXIdRequestApprovalAudit({
-          request: row, update, actorUserId: "reviewer", actorXUserId,
+        const plan = planXIdLinkRequestApprovalDecision(db, {
+          request: row, actorUserId: "reviewer", actorXUserId, now: 20,
         });
+        assert.equal(plan.expectedChanges, 1);
+        assert.deepEqual(plan.update, update);
+        const audit = plan.audit;
         assert.deepEqual(audit, {
           table_name: "x_identity_requests", target_id: row.id, operation: "UPDATE",
           before: { ...row }, after: { ...row, ...update },
@@ -756,9 +759,13 @@ test("SA-090 final approval audit preserves the full CURRENT row and committed s
         });
         assert.notStrictEqual(audit.before, row);
         assert.notStrictEqual(audit.after, row);
-        const query = db.update(xIdentityRequests).set(update)
-          .where(pendingXIdRequestSnapshotCondition(row))
-          .toSQL();
+        assert.throws(() => planXIdLinkRequestApprovalDecision(db, {
+          request: { ...row, status: "approved" }, actorUserId: "reviewer", actorXUserId, now: 20,
+        }), /Invalid link-request approval plan/);
+        assert.throws(() => planXIdLinkRequestApprovalDecision(db, {
+          request: { ...row, request_type: "merge" }, actorUserId: "reviewer", actorXUserId, now: 20,
+        }), /Invalid link-request approval plan/);
+        const query = plan.statement.toSQL();
         const sqlite = new DatabaseSync(":memory:");
         try {
           sqlite.exec(`CREATE TABLE x_identity_requests (

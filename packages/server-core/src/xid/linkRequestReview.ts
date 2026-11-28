@@ -329,7 +329,7 @@ export function planXIdSiblingCancellation(input: {
  * The host still owns the literal approved/pending-slot update, decision
  * metadata, full pending-snapshot CAS, expected-one assertion and batch ordering.
  */
-export function buildXIdRequestApprovalAudit(input: {
+function buildXIdRequestApprovalAudit(input: {
   request: typeof xIdentityRequests.$inferSelect;
   update: ReturnType<typeof buildXIdentityDecisionFields> & {
     status: "approved";
@@ -354,6 +354,38 @@ export function buildXIdRequestApprovalAudit(input: {
     retention_class: "long_audit",
   };
 }
+
+/** SA-090 approval decision: shared pending-snapshot CAS and exact audit plan.
+ * Hosts keep request reads, permission checks, notification/static rebuild ports,
+ * slot orchestration, atomic commit and post-commit effects. */
+export function planXIdLinkRequestApprovalDecision(
+  db: ServerCoreDb,
+  input: {
+    request: typeof xIdentityRequests.$inferSelect;
+    actorUserId: string;
+    actorXUserId: string | null;
+    now: number;
+  },
+) {
+  const { request, actorUserId, actorXUserId, now } = input;
+  if (request.status !== "pending" || request.request_type === "merge" || request.request_type === "revert_merge") {
+    throw new Error("Invalid link-request approval plan");
+  }
+  const update = {
+    status: "approved" as const,
+    slot_bind_status: "pending" as const,
+    slot_bind_updated_at: now,
+    updated_at: now,
+    ...buildXIdentityDecisionFields({ decidedByAuthUserId: actorUserId, decisionReason: "X ID申請を承認", decidedAt: now }),
+  };
+  return {
+    statement: db.update(xIdentityRequests).set(update).where(pendingXIdRequestSnapshotCondition(request)),
+    expectedChanges: 1 as const,
+    update,
+    audit: buildXIdRequestApprovalAudit({ request, update, actorUserId, actorXUserId }),
+  };
+}
+
 
 type ReviewNotificationStatement = Readonly<{ statement: BatchItem<"sqlite"> }>;
 
