@@ -1549,10 +1549,11 @@ if (runUnderRootTsx(import.meta.url)) {
       reservation_group_id: prefix + key, reserved_by_user_id: owner, x_user_id: x,
       updated_at: T0,
     });
-    const measure = async () => {
+    const measure = async (denied = false) => {
       const d1 = createD1(sqlite);
       const prepare = d1.prepare;
       const projected = [];
+      const projectedIds = [];
       const sqls = [];
       d1.prepare = statement => {
         if (!/WITH\s+mixed\s+AS\s+MATERIALIZED/i.test(statement)) return prepare(statement);
@@ -1562,12 +1563,15 @@ if (runUnderRootTsx(import.meta.url)) {
           bind: (...args) => wrap(stmt.bind(...args)),
           async raw(options) {
             const rows = await stmt.raw(options);
-            projected.push(options?.columnNames ? rows.length - 1 : rows.length);
+            const values = options?.columnNames ? rows.slice(1) : rows;
+            projected.push(values.length);
+            projectedIds.push(values.map(row => row[0]));
             return rows;
           },
           async all() {
             const result = await stmt.all();
             projected.push(result.results.length);
+            projectedIds.push(result.results.map(row => row.reservation_group_id));
             return result;
           },
         });
@@ -1575,14 +1579,20 @@ if (runUnderRootTsx(import.meta.url)) {
       };
       const receipt = await call(endpoint, ADMIN, { d1 });
       const legacy = await runHealthCheckById(refDb, "reservation_group_user_mix");
-      assert.equal(receipt.status, 200, receipt.text.slice(0, 160));
-      assert.deepEqual(receipt.body, { status: "all", results: [legacy], error: null });
+      assert.equal(receipt.status, denied ? 503 : 200, receipt.text.slice(0, 160));
+      if (denied) {
+        assert.deepEqual(receipt.body, { error: "unavailable" });
+        assert.deepEqual(projectedIds, [Array(Math.min(legacy.count, 5)).fill(null)]);
+        assert.doesNotMatch(receipt.text, /mig0626-bound-/);
+      } else {
+        assert.deepEqual(receipt.body, { status: "all", results: [legacy], error: null });
+      }
       assert.equal(receipt.headers.get("cache-control"), "private, no-store");
       assert.equal(receipt.stats.statements, 2);
       assert.equal(receipt.stats.writes, 0);
       assert.ok(Buffer.byteLength(receipt.text) <= 64 * 1024);
       assert.equal(sqls.length, 1);
-      assert.match(sqls[0], /LIMIT 5/i);
+      assert.match(sqls[0], /\bLIMIT\s+(?:\?|5)(?!\d)/i);
       assert.deepEqual(projected, [Math.min(legacy.count, 5)]);
       return legacy.count;
     };
@@ -1601,6 +1611,23 @@ if (runUnderRootTsx(import.meta.url)) {
         add(key, "b", i % 2 ? "u_alice" : "u_bob", i % 2 ? xIds[1] : xIds[0], "ev2");
         if ([0, 4, 5, 119].includes(i)) assert.equal(await measure(), initial + i + 1);
       }
+      // Both groups sort before the ordinary fixture IDs. The first fits
+      // the aggregate ceiling; the second alone is also below it, but
+      // together they exceed it. No selected identifier may cross D1 then.
+      const addBounded = (key, group) => {
+        for (const [suffix, owner] of [["a", "u_alice"], ["b", "u_bob"]]) {
+          ins("slots", {
+            id: prefix + "bound-" + key + "-" + suffix,
+            event_id: "ev1", status: "reserved",
+            reservation_group_id: group, reserved_by_user_id: owner,
+            x_user_id: xIds[0], updated_at: T0,
+          });
+        }
+      };
+      addBounded("one", "!mig0626-bound-a-" + "あ".repeat(2000));
+      assert.equal(await measure(), initial + 121);
+      addBounded("two", "!mig0626-bound-b-" + "a".repeat(5000));
+      assert.equal(await measure(true), initial + 122);
     } finally {
       sqlite.prepare("DELETE FROM slots WHERE substr(id, 1, ?) = ?").run(prefix.length, prefix);
     }

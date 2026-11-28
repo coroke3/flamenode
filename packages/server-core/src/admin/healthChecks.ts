@@ -388,10 +388,15 @@ function diagnosticNonNegativeSafeInteger(value: unknown): number {
   return parsed;
 }
 
+const RESERVATION_GROUP_DIAGNOSTIC_MAX_SAMPLES = 5;
+// Draft conservative aggregate ceiling: even six JSON escape bytes per
+// decoded byte leave room for the fixed 64 KiB response envelope.
+const RESERVATION_GROUP_DIAGNOSTIC_MAX_SAMPLE_BYTES = 10_000;
+
 /**
  * U06 Hono-only bounded transfer for the existing mixed-reservation-group
  * diagnosis. Keep CURRENT's Next helper as the independent legacy reference.
- * Count all matching groups, return only the five displayed IDs.
+ * Count all matching groups; refuse the entire selected sample if oversized.
  */
 export async function runBoundedReservationGroupUserMixCandidate(db: AnyDb): Promise<HealthCheckResult> {
   const rows = await db.all(sql`
@@ -402,27 +407,48 @@ export async function runBoundedReservationGroupUserMixCandidate(db: AnyDb): Pro
       GROUP BY reservation_group_id
       HAVING COUNT(DISTINCT reserved_by_user_id) > 1
         OR COUNT(DISTINCT x_user_id) > 1
+    ), selected AS MATERIALIZED (
+      SELECT reservation_group_id FROM mixed
+      ORDER BY reservation_group_id
+      LIMIT ${RESERVATION_GROUP_DIAGNOSTIC_MAX_SAMPLES}
+    ), bounds AS MATERIALIZED (
+      SELECT CASE WHEN COALESCE(SUM(length(CAST(reservation_group_id AS BLOB))), 0) <= ${RESERVATION_GROUP_DIAGNOSTIC_MAX_SAMPLE_BYTES}
+        AND COALESCE(MIN(typeof(reservation_group_id) = 'text'), 1) = 1
+        THEN 1 ELSE 0 END AS sample_ok
+      FROM selected
     )
-    SELECT reservation_group_id,
-           (SELECT COUNT(*) FROM mixed) AS total_count
-    FROM mixed
-    ORDER BY reservation_group_id
-    LIMIT 5
-  `);
+    SELECT CASE WHEN bounds.sample_ok = 1 THEN selected.reservation_group_id END AS reservation_group_id,
+           (SELECT COUNT(*) FROM mixed) AS total_count,
+           bounds.sample_ok
+    FROM selected CROSS JOIN bounds
+    ORDER BY selected.reservation_group_id
+  `) as unknown[];
   const count = rows.length === 0
     ? 0
     : diagnosticNonNegativeSafeInteger(readDiagnosticRowField(rows[0], 1, "total_count"));
-  if (rows.length !== Math.min(count, 5)) {
+  if (rows.length !== Math.min(count, RESERVATION_GROUP_DIAGNOSTIC_MAX_SAMPLES)) {
     throw new Error("invalid reservation-group diagnostic sample count");
   }
-  const samples = rows.map((row) => {
-    const group = readDiagnosticRowField(row, 0, "reservation_group_id");
-    if (typeof group !== "string" ||
-        diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 1, "total_count")) !== count) {
-      throw new Error("invalid reservation-group diagnostic row");
+  let remainingBytes = RESERVATION_GROUP_DIAGNOSTIC_MAX_SAMPLE_BYTES;
+  const encoder = new TextEncoder();
+  const samples: string[] = [];
+  for (const row of rows) {
+    if (diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 1, "total_count")) !== count ||
+        diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 2, "sample_ok")) !== 1) {
+      throw new Error("invalid or oversized reservation-group diagnostic sample");
     }
-    return group;
-  });
+    const group = readDiagnosticRowField(row, 0, "reservation_group_id");
+    // Bound the provider-decoded representation as well as stored SQL bytes.
+    // Reject before allocation if the code units already exceed the remainder.
+    if (typeof group !== "string" || group.length > remainingBytes) {
+      throw new Error("invalid or oversized reservation-group diagnostic identifier");
+    }
+    remainingBytes -= encoder.encode(group).byteLength;
+    if (remainingBytes < 0) {
+      throw new Error("oversized reservation-group diagnostic identifier");
+    }
+    samples.push(group);
+  }
   return {
     id: "reservation_group_user_mix",
     label: "reservation_group_id 内に別ユーザー混在",
