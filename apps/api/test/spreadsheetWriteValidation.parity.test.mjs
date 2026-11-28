@@ -2716,6 +2716,10 @@ test("MIG-0638 U01b: atomic CRUD composer commits mutation, audit and Queue toge
     seedBase(sqlite);
     sqlite.exec("CREATE TABLE slots (id TEXT PRIMARY KEY NOT NULL, title TEXT, count INTEGER)");
     const db = drizzle(fixture.db);
+    // A future last_hook_at makes the monotonic generation check deterministic.
+    const hookGeneration = 8_000_000_000_000;
+    sqlite.prepare("UPDATE public_build_state SET last_hook_at = ? WHERE id = 1").run(hookGeneration);
+    const buildGeneration = () => sqlite.prepare("SELECT requested_at FROM public_build_state WHERE id = 1").get()?.requested_at;
     const columns = [
       { name: "id", type: "TEXT", pk: 1, notNull: true },
       { name: "title", type: "TEXT", pk: 0, notNull: false },
@@ -2739,12 +2743,14 @@ test("MIG-0638 U01b: atomic CRUD composer commits mutation, audit and Queue toge
       { id: "slot-1", title: "initial", count: "3" }, "admin-1");
     const prepared = await planSpreadsheetAtomicAuditedCrud(db, ctx, insert, options("event-create"));
     assert.equal(stats.batches, 0, "planner must not execute a D1 batch");
-    assert.equal(prepared.mutationStatements.length, 2, "one CRUD and one queued rebuild");
-    assert.deepEqual(prepared.expectedMutationChanges, [1, 1]);
+    assert.equal(prepared.mutationStatements.length, 3, "CRUD, queued rebuild and public build generation");
+    assert.deepEqual(prepared.expectedMutationChanges, [1, 1, 1]);
+    assert.equal(buildGeneration(), 0, "planning must not mark a public build");
     assert.equal(prepared.audits.length, 1);
     assert.equal(prepared.staticRebuildWakeSource, "admin");
     assert.ok(planAtomicAuditMutationBudget(prepared).withinLimit);
     await mutateWithAudit(db, prepared, wakeHost);
+    assert.equal(buildGeneration(), hookGeneration + 1);
     assert.equal(sqlite.prepare("SELECT title FROM slots WHERE id = ?").get("slot-1").title, "initial");
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 1);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 1);
@@ -2759,6 +2765,7 @@ test("MIG-0638 U01b: atomic CRUD composer commits mutation, audit and Queue toge
       { title: "updated" }, "admin-1");
     const updated = await planSpreadsheetAtomicAuditedCrud(db, ctx, update, options("event-update"));
     await mutateWithAudit(db, updated, wakeHost);
+    assert.equal(buildGeneration(), hookGeneration + 2);
     assert.equal(sqlite.prepare('SELECT title FROM slots WHERE id = ?').get("slot-1").title, "updated");
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 2);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 2);
@@ -2769,6 +2776,7 @@ test("MIG-0638 U01b: atomic CRUD composer commits mutation, audit and Queue toge
       { title: "stale-overwrite" }, "admin-1");
     const stalePrepared = await planSpreadsheetAtomicAuditedCrud(db, ctx, stale, options("event-stale"));
     await assert.rejects(() => mutateWithAudit(db, stalePrepared, wakeHost));
+    assert.equal(buildGeneration(), hookGeneration + 2, "stale CAS rolls back the build generation");
     assert.equal(sqlite.prepare('SELECT title FROM slots WHERE id = ?').get("slot-1").title, "updated");
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 2);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 2);
@@ -2815,6 +2823,21 @@ test("MIG-0638 U01b: atomic CRUD composer commits mutation, audit and Queue toge
     const deletion = buildSpreadsheetAuditedDelete(ctx, { id: "slot-1" }, deleteBefore, "admin-1");
     const deleted = await planSpreadsheetAtomicAuditedCrud(db, ctx, deletion, options("event-delete"));
     await mutateWithAudit(db, deleted, wakeHost);
+    assert.equal(buildGeneration(), hookGeneration + 3);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM slots").get().n, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 3);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 3);
+
+    // Missing singleton must fail the exact-one generation mark and roll
+    // back the preceding CRUD and Queue writes, not merely skip the mark.
+    sqlite.exec("DELETE FROM public_build_state WHERE id = 1");
+    const missingMarkInsert = buildSpreadsheetAuditedInsert(ctx,
+      { id: "missing-mark", title: "must-roll-back", count: "1" }, "admin-1");
+    const missingMark = await planSpreadsheetAtomicAuditedCrud(db, ctx,
+      missingMarkInsert, options("missing-mark"));
+    assert.deepEqual(missingMark.expectedMutationChanges, [1, 1, 1]);
+    await assert.rejects(() => mutateWithAudit(db, missingMark, wakeHost));
+    assert.equal(buildGeneration(), undefined);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM slots").get().n, 0);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 3);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 3);
@@ -2999,6 +3022,9 @@ test("MIG-0638 U02: nonce, multi-row import, strict audit and rebuild Queue are 
       columns, columnNames: columns.map(c => c.name),
     };
     const db = drizzle(fixture.db);
+    const hookGeneration = 8_000_000_000_000;
+    sqlite.prepare("UPDATE public_build_state SET last_hook_at = ? WHERE id = 1").run(hookGeneration);
+    const buildGeneration = () => sqlite.prepare("SELECT requested_at FROM public_build_state WHERE id = 1").get().requested_at;
     const claimsFor = (nonce, mode = "insert") => ({
       version: 1, nonce, operatorUserId: "admin-1", table: "slots", mode,
       columns: ctx.columnNames, primaryKeys: ctx.primaryKeys,
@@ -3025,11 +3051,13 @@ test("MIG-0638 U02: nonce, multi-row import, strict audit and rebuild Queue are 
     const batch = await planSpreadsheetAtomicAuditedImport(db, ctx, planned,
       claims, options("batch-success"));
     assert.equal(stats.batches, 0, "composer is unmounted and cannot execute D1");
-    assert.deepEqual(batch.expectedMutationChanges, [1, 1, 1, 1]);
+    assert.deepEqual(batch.expectedMutationChanges, [1, 1, 1, 1, 1]);
+    assert.equal(buildGeneration(), 0, "planning must not mark a public build");
     assert.equal(batch.audits.length, 3, "nonce plus two row audits");
     assert.equal(batch.staticRebuildWakeSource, "admin");
     assert.ok(planAtomicAuditMutationBudget(batch).withinLimit);
     await mutateWithAudit(db, batch, wakeHost);
+    assert.equal(buildGeneration(), hookGeneration + 1);
     // node:sqlite returns null-prototype row records, unlike plain fixtures.
     // Convert the row containers only; keep the database values unmodified.
     assert.deepEqual(sqlite.prepare("SELECT id, title FROM slots ORDER BY id")
@@ -3045,6 +3073,7 @@ test("MIG-0638 U02: nonce, multi-row import, strict audit and rebuild Queue are 
     // A replay first tries to consume the already-used nonce (changes=0).
     // It must roll back every later DML and the audit/Queue statements.
     await assert.rejects(() => mutateWithAudit(db, batch, wakeHost));
+    assert.equal(buildGeneration(), hookGeneration + 1, "nonce replay must not mark a build");
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM slots").get().n, 2);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 3);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 1);
@@ -3060,6 +3089,7 @@ test("MIG-0638 U02: nonce, multi-row import, strict audit and rebuild Queue are 
     const conflictBatch = await planSpreadsheetAtomicAuditedImport(db, ctx,
       attempt, conflicting, options("batch-conflict"));
     await assert.rejects(() => mutateWithAudit(db, conflictBatch, wakeHost));
+    assert.equal(buildGeneration(), hookGeneration + 1, "row conflict rolls back the build mark");
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM slots WHERE id='c'").get().n, 0);
     assert.equal(sqlite.prepare(
       "SELECT consumed_at FROM spreadsheet_import_runs WHERE nonce = ?"
@@ -3081,6 +3111,7 @@ test("MIG-0638 U02: nonce, multi-row import, strict audit and rebuild Queue are 
     assert.deepEqual(skippedBatch.expectedMutationChanges, [1]);
     assert.equal(skippedBatch.staticRebuildWakeSource, undefined);
     await mutateWithAudit(db, skippedBatch);
+    assert.equal(buildGeneration(), hookGeneration + 1, "nonce-only no-op does not invalidate public builds");
     assert.equal(sqlite.prepare(
       "SELECT consumed_at FROM spreadsheet_import_runs WHERE nonce = ?"
     ).get(skippedClaims.nonce).consumed_at, 1100);
@@ -3217,8 +3248,9 @@ test("MIG-0638 U02: nonce, multi-row import, strict audit and rebuild Queue are 
     const validUpsert = await planSpreadsheetAtomicAuditedImport(
       db, ctx, changed, freshClaims, options("actual-update"),
     );
-    assert.deepEqual(validUpsert.expectedMutationChanges, [1, 1, 1]);
+    assert.deepEqual(validUpsert.expectedMutationChanges, [1, 1, 1, 1]);
     await mutateWithAudit(db, validUpsert, wakeHost);
+    assert.equal(buildGeneration(), hookGeneration + 2);
     assert.equal(sqlite.prepare("SELECT title FROM slots WHERE id='a'").get().title, "updated");
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 6);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 2);
@@ -3314,7 +3346,7 @@ test("MIG-0638 U02: signed import preview is verified before D1 reads and atomic
     assert.equal(forbiddenReads, 0, "INSERT with no FK requires no pre-read");
     assert.deepEqual(first.result, { inserted: 1, updated: 0, skipped: 0 });
     assert.equal(stats.batches, 0, "signed preflight is read-only");
-    assert.deepEqual(first.atomic.expectedMutationChanges, [1, 1, 1]);
+    assert.deepEqual(first.atomic.expectedMutationChanges, [1, 1, 1, 1]);
     await mutateWithAudit(db, first.atomic, wakeHost);
     assert.equal(sqlite.prepare("SELECT title FROM slots WHERE id='a'").get().title,
       "signed-first");
@@ -3337,7 +3369,7 @@ test("MIG-0638 U02: signed import preview is verified before D1 reads and atomic
       }),
     );
     assert.deepEqual(second.result, { inserted: 0, updated: 1, skipped: 0 });
-    assert.deepEqual(second.atomic.expectedMutationChanges, [1, 1, 1]);
+    assert.deepEqual(second.atomic.expectedMutationChanges, [1, 1, 1, 1]);
     await mutateWithAudit(db, second.atomic, wakeHost);
     assert.equal(sqlite.prepare("SELECT title FROM slots WHERE id='a'").get().title,
       "signed-updated");
@@ -3436,7 +3468,7 @@ test("MIG-0638 U02: signed import rejects missing effective/default FKs before n
     );
     assert.equal(stats.batches, 0, "preflight is read-only");
     assert.deepEqual(accepted.result, { inserted: 1, updated: 0, skipped: 0 });
-    assert.deepEqual(accepted.atomic.expectedMutationChanges, [1, 1, 1]);
+    assert.deepEqual(accepted.atomic.expectedMutationChanges, [1, 1, 1, 1]);
     await mutateWithAudit(db, accepted.atomic, wakeHost);
     assert.equal(sqlite.prepare("SELECT event_ref FROM slots WHERE id = ?")
       .get("new").event_ref, "missing");
@@ -3471,6 +3503,7 @@ test("MIG-0638 U02: signed import rejects missing effective/default FKs before n
       opts("upsert", validUpsertRows, validUpsert.token, 1201),
     );
     assert.deepEqual(updated.result, { inserted: 0, updated: 1, skipped: 0 });
+    assert.deepEqual(updated.atomic.expectedMutationChanges, [1, 1, 1, 1]);
     await mutateWithAudit(db, updated.atomic, wakeHost);
     assert.equal(sqlite.prepare("SELECT event_ref FROM slots WHERE id = ?")
       .get("new").event_ref, "other");
