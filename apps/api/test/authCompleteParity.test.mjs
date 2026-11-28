@@ -52,8 +52,8 @@ if (runTestWithTsx(import.meta.url)) {
   });
 
   const failureSentinel = "PRIVATE_AUTH_COMPLETE_D1_FAILURE";
-  function sessionFailure(d1, mode) {
-    const fault = { enabled: true, count: 0 };
+  function sessionFailure(d1, mode, afterCommit = false) {
+    const fault = { enabled: true, count: 0, commits: 0 };
     const reject = () => {
       fault.count++;
       throw new Error(failureSentinel);
@@ -76,7 +76,15 @@ if (runTestWithTsx(import.meta.url)) {
               return Object.fromEntries([
                 ...Object.entries(bound),
                 ...["first", "all", "raw", "run"].map((method) => [method, async (...args) => {
-                  if (fault.enabled && blocked) reject();
+                  if (fault.enabled && blocked) {
+                    if (!afterCommit) reject();
+                    // Distinct from a pre-execution fault: the native adapter
+                    // completes the write before its acknowledgement is lost.
+                    const result = await bound[method](...args);
+                    fault.commits++;
+                    reject();
+                    return result;
+                  }
                   return bound[method](...args);
                 }]),
               ]);
@@ -246,6 +254,59 @@ if (runTestWithTsx(import.meta.url)) {
         assert.equal(setCookies(recovered)[BASELINE_COOKIES.sessionToken.name]?.value, token);
         assert.ok(snapshot().expires > expiry, "healthy renewal still extends the database session");
       }
+    });
+  }
+
+  for (const mode of ["update", "delete"]) {
+    test(`U02: auth completion ${mode} commit followed by lost ACK preserves retry and cookie boundaries`, async (t) => {
+      const { d1, sqlite } = createHarness(t);
+      const token = SESSIONS.valid.sessionToken;
+      const expiry = Date.now() + (mode === "delete" ? -1 : 2) * 86_400_000;
+      sqlite.prepare('UPDATE "session" SET expires = ? WHERE "sessionToken" = ?').run(expiry, token);
+      const snapshot = () => sqlite.prepare('SELECT * FROM "session" WHERE "sessionToken" = ?').get(token);
+      const peerRows = () => sqlite.prepare('SELECT * FROM "session" WHERE "sessionToken" <> ? ORDER BY "sessionToken"').all(token);
+      const beforePeers = peerRows();
+      const injected = sessionFailure(d1, mode, true);
+      const waits = [];
+      const app = createUnmountedAuthCompleteRoutes(input(injected.d1), async (ms) => { waits.push(ms); });
+      const request = () => app.request(origin + "/auth/complete?next=%2Fmanage", {
+        headers: { cookie: BASELINE_COOKIES.sessionToken.name + "=" + token },
+      });
+      const response = await request();
+      assert.equal(response.status, 303);
+      assertUncachedAuthRedirect(response);
+      assert.equal(injected.fault.commits, 1, "one native provider write completed before the lost acknowledgement");
+      assert.equal(injected.fault.count, 1, "healthy subsequent reads must not reissue that write in this fixture");
+      assert.deepEqual(peerRows(), beforePeers);
+      if (mode === "update") {
+        assert.equal(locationPath(response), "/manage");
+        assert.deepEqual(waits, [80]);
+        assert.ok(snapshot().expires > expiry, "the renewal really committed before the injected error");
+        const family = response.headers.getSetCookie().filter(line => line.split("=")[0].startsWith(BASELINE_COOKIES.sessionToken.name));
+        assert.equal(family.length, 1, "only the later healthy session result supplies a session cookie");
+        assert.equal(setCookies(response)[BASELINE_COOKIES.sessionToken.name]?.value, token);
+      } else {
+        assert.equal(locationPath(response), "/entry?error=auth_temporarily_unavailable");
+        assert.deepEqual(waits, [80, 160, 320]);
+        assert.equal(snapshot(), undefined, "expiry deletion really committed before the injected error");
+        assert.equal(response.headers.getSetCookie().length, 0, "mixed error/missing sequence must not forward a cookie");
+      }
+      // A new request can trust its own healthy observation; it must not
+      // inherit the previous monitor flag, replay a delete or renew again.
+      const committed = snapshot();
+      injected.fault.enabled = false;
+      waits.length = 0;
+      const recovered = await request();
+      assert.equal(recovered.status, 303);
+      assertUncachedAuthRedirect(recovered);
+      assert.equal(locationPath(recovered), mode === "delete" ? "/entry" : "/manage");
+      assert.deepEqual(waits, mode === "delete" ? [80, 160, 320] : []);
+      assert.deepEqual(snapshot(), committed);
+      assert.deepEqual(peerRows(), beforePeers);
+      assert.equal(injected.fault.count, 1);
+      assert.equal(injected.fault.commits, 1);
+      if (mode === "update") assert.equal(setCookies(recovered)[BASELINE_COOKIES.sessionToken.name]?.value, token);
+      assert.doesNotMatch(await response.text(), /PRIVATE_AUTH_COMPLETE|AdapterError|SessionTokenError/);
     });
   }
 
