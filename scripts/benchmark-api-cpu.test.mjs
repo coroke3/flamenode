@@ -4606,22 +4606,52 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
 
   // Structurally valid receipts may still supply no actual sampled time.
   // A positive idle-only delta is evidence, and must not be rejected.
-  assert.deepEqual(summarizeMeasuredCpuProfile(validProfile), { busyMs: 5, maxDeltaMs: 3 });
+  assert.deepEqual(summarizeMeasuredCpuProfile(validProfile, 100),
+    { busyMs: 5, maxDeltaMs: 3, unsampledTailMs: 0, resolutionMs: 3 });
   for (const interval of [0, 1, 1000, 1_000_000]) {
     for (const samples of [[1], [2], [1, 2, 1]]) {
       const zeroOnly = { ...validProfile, startTime: 0, endTime: interval,
         samples, timeDeltas: samples.map(() => 0) };
       assert.deepEqual(summarizeCpuProfile(zeroOnly), { busyMs: 0, maxDeltaMs: 0 });
-      assert.throws(() => summarizeMeasuredCpuProfile(zeroOnly), /no positive sampled time/);
+      assert.throws(() => summarizeMeasuredCpuProfile(zeroOnly, 100), /no positive sampled time/);
     }
   }
   for (const interval of [1, 1000, 1_000_000]) {
     for (const [samples, timeDeltas] of [[[1], [1]], [[2], [1]], [[2, 1, 2], [0, 1, 0]]]) {
       const positive = { ...validProfile, startTime: 0, endTime: interval, samples, timeDeltas };
-      assert.deepEqual(summarizeMeasuredCpuProfile(positive), summarizeCpuProfile(positive));
+      const sampled = summarizeCpuProfile(positive);
+      const unsampledTailMs = (interval - 1) / 1000;
+      for (const samplingUs of [1, 100, 500, 1000, 2000]) {
+        assert.deepEqual(summarizeMeasuredCpuProfile(positive, samplingUs), {
+          ...sampled, unsampledTailMs,
+          resolutionMs: Math.max(samplingUs / 1000, sampled.maxDeltaMs) + unsampledTailMs,
+        });
+      }
     }
   }
-  assert.throws(() => summarizeMeasuredCpuProfile({ ...validProfile, timeDeltas: [0, -1, 0] }),
+  for (const samplingUs of [undefined, null, 0, -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "100"]) {
+    assert.throws(() => summarizeMeasuredCpuProfile(validProfile, samplingUs), /invalid sampling interval/);
+  }
+  // A positive idle sample does not prove a long, uncovered tail was idle.
+  // Even with zero busy CPU, all three budgets must account for that uncertainty.
+  for (const [budgetMs, kind] of [[2, "le"], [7, "lt"], [8, "lt"]]) {
+    const profile = { ...validProfile, startTime: 0, endTime: 1000 + budgetMs * 1000,
+      samples: [1], timeDeltas: [1000] };
+    const measured = summarizeMeasuredCpuProfile(profile, 100);
+    assert.equal(measured.busyMs, 0);
+    assert.equal(measured.unsampledTailMs, budgetMs);
+    assert.equal(judge(measured.busyMs, budgetMs, { resolutionMs: 0.1, kind }), "PASS");
+    assert.equal(judge(measured.busyMs, budgetMs, { resolutionMs: measured.resolutionMs, kind }), "INCONCLUSIVE");
+  }
+  // The uncovered tail adds to, not substitutes for, the requested interval
+  // and observed non-idle quantum; retain exact arithmetic near safe bounds.
+  assert.deepEqual(summarizeMeasuredCpuProfile({ ...validProfile,
+    endTime: validProfile.endTime + 1000 }, 5000),
+    { busyMs: 5, maxDeltaMs: 3, unsampledTailMs: 1, resolutionMs: 6 });
+  assert.deepEqual(summarizeMeasuredCpuProfile({ ...validProfile,
+    startTime: Number.MAX_SAFE_INTEGER - 10_001, endTime: Number.MAX_SAFE_INTEGER }, 100),
+    { busyMs: 5, maxDeltaMs: 3, unsampledTailMs: 0.001, resolutionMs: 3.001 });
+  assert.throws(() => summarizeMeasuredCpuProfile({ ...validProfile, timeDeltas: [0, -1, 0] }, 100),
     /malformed profile/, "structural validation runs before measurement eligibility");
 
   for (const reply of [
@@ -4695,13 +4725,13 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
   const request = source.indexOf('const res = await fetchWithDeadline(base + spec.path, {', start);
   const body = source.indexOf('const buf = await res.arrayBuffer();', request);
   const stop = source.indexOf('const stopResult = requireInspectorResult(await call("Profiler.stop"), "Profiler.stop");', body);
-  const sampled = source.indexOf("const profileSummary = summarizeMeasuredCpuProfile(stopResult.profile);", stop);
-  const quantum = source.indexOf("if (countQuantum && profileSummary.maxDeltaMs > quantumMs)", sampled);
+  const sampled = source.indexOf("const profileSummary = summarizeMeasuredCpuProfile(stopResult.profile, SAMPLING_US);", stop);
+  const quantum = source.indexOf("if (countQuantum && profileSummary.resolutionMs > quantumMs) quantumMs = profileSummary.resolutionMs;", sampled);
   const receipt = source.indexOf("cpuMs: profileSummary.busyMs", quantum);
   assert.ok(runStart >= 0 && start > runStart && request > start && body > request && stop > body,
     "the complete measured request body must be enclosed by validated Profiler start/stop");
   assert.ok(sampled > stop && quantum > sampled && receipt > quantum,
-    "positive sampled-time eligibility precedes quantum and measured CPU publication");
+    "positive sampled-time eligibility and uncovered-tail uncertainty precede resolution and measured CPU publication");
 });
 
 test("MIG-0639: inspector commands are connection-scoped and fail closed on transport faults", async () => {

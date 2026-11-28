@@ -393,16 +393,21 @@ export function summarizeCpuProfile(profile) {
 }
 
 /** Measurement eligibility, separate from structural profile decoding. */
-export function summarizeMeasuredCpuProfile(profile) {
+export function summarizeMeasuredCpuProfile(profile, samplingUs) {
   const summary = summarizeCpuProfile(profile);
-  // A nonempty vector with only zero deltas establishes no sampled time,
-  // even when the reported wall interval is positive. Abort the campaign
-  // rather than treating missing evidence as a zero-cost request.
-  // Positive idle-only sampling remains a valid zero-busy observation.
-  if (!profile.timeDeltas.some((deltaUs) => deltaUs > 0)) {
-    throw new Error("CPU profiler returned no positive sampled time");
+  if (!Number.isSafeInteger(samplingUs) || samplingUs < 1) {
+    throw new Error("CPU profiler returned invalid sampling interval");
   }
-  return summary;
+  // Structural validation already proves the exact integer delta sum fits
+  // inside the safe-integer profile lifetime. Zero observed time is not evidence.
+  const sampledUs = profile.timeDeltas.reduce((sum, deltaUs) => sum + deltaUs, 0);
+  if (sampledUs === 0) throw new Error("CPU profiler returned no positive sampled time");
+  // Stopping between samples leaves an explicit unsampled tail. It is not
+  // known busy time, but neither can we certify it as idle. Add its full
+  // duration to the existing sampling uncertainty, without inventing CPU.
+  const unsampledTailMs = (profile.endTime - profile.startTime - sampledUs) / 1000;
+  return { ...summary, unsampledTailMs,
+    resolutionMs: Math.max(samplingUs / 1000, summary.maxDeltaMs) + unsampledTailMs };
 }
 
 /** Number of rows delivered to application code; NOT Cloudflare D1 billed rows_read. */
@@ -3229,9 +3234,10 @@ async function createWranglerTarget(plan, opts) {
   };
   await connect();
 
-  // The sampler on this host does not tick every SAMPLING_US: one non-idle sample can carry
-  // a multi-ms delta. The largest single non-idle delta seen in real measurements is the
-  // honest resolution of every number below (used by judge()).
+  // The sampler on this host does not tick every SAMPLING_US. Retain the
+  // largest per-profile sampling uncertainty (requested interval or largest
+  // observed non-idle delta, plus the uncovered tail) across measured requests.
+  // This is conservative under the existing sampling model, not proof of actual CPU.
   let quantumMs = SAMPLING_US / 1000;
   let countQuantum = false;
   let scriptSeq = 0;
@@ -3260,9 +3266,9 @@ async function createWranglerTarget(plan, opts) {
       : requests.accept(res, "measured benchmark request", `b${build}`);
     const buf = await res.arrayBuffer();
     const stopResult = requireInspectorResult(await call("Profiler.stop"), "Profiler.stop");
-    const profileSummary = summarizeMeasuredCpuProfile(stopResult.profile);
-    // Publish the sampling quantum only after the entire profile has validated.
-    if (countQuantum && profileSummary.maxDeltaMs > quantumMs) quantumMs = profileSummary.maxDeltaMs;
+    const profileSummary = summarizeMeasuredCpuProfile(stopResult.profile, SAMPLING_US);
+    // Publish the sampling uncertainty only after the entire profile has validated.
+    if (countQuantum && profileSummary.resolutionMs > quantumMs) quantumMs = profileSummary.resolutionMs;
     // Receipt retrieval and large raw-value hashing are deliberately AFTER Profiler.stop.
     let nativeKv = null;
     if (spec.operationModeKv === true) {
