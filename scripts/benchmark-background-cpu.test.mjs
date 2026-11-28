@@ -2042,7 +2042,7 @@ test("MIG-0610 T00b2: report receipt persists before exit and full G18 must matc
             const json = JSON.stringify(report, null, 2);
             assert.equal(status, expected);
             assert.deepEqual(events, out ? [["write", out, json], ["log", json]] : [["log", json]]);
-            assert.deepEqual(JSON.parse(events.at(-1)[1]), report);
+            assert.deepEqual(JSON.parse(events.at(-1)[1]), JSON.parse(before));
             assert.equal(JSON.stringify(report), before);
           }
         }
