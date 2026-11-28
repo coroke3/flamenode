@@ -583,14 +583,15 @@ async function closeCircuitIfReady(
     // A miss may have established a newer local threshold while this hit
     // awaited KV. Do not clear that repair from a stale closed receipt.
     if (revision !== circuitRevision) return;
+    // A new miss after this probe began invalidates the earned close, even
+    // if the remote marker is absent. Do not discard an unfinished local
+    // OPEN repair on an observation that predates the latest miss.
+    // Three fresh hits can earn the bounded follow-up probe.
+    if (missRevisionAtStart !== recoveryMissRevision) return;
     if (remoteOpen !== "1") {
       markCircuitClosed(now);
       return;
     }
-
-    // A new miss after this probe began invalidates the earned close. If
-    // three fresh hits arrive meanwhile, the bounded follow-up probes again.
-    if (missRevisionAtStart !== recoveryMissRevision) return;
     const hitStreak = localCircuitState.hitStreak;
     markCircuitOpen(now);
     localCircuitState.hitStreak = hitStreak;

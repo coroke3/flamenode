@@ -894,6 +894,35 @@ function registerTests(test, equal, runtime) {
     }
   }
 
+  for (const freshHits of [0,1,2,3]) {
+    test("SEC-798: stale absent marker cannot close after an intervening miss/" + freshHits, async () => {
+      const f = make({fault:"marker"});
+      await f.miss(f.now());
+      equal(f.snapshot().stage,"marker");
+      equal(f.values.get(f.missKey),"20");
+      await f.hit(); await f.hit();
+      const pause = f.pause("get", f.openKey);
+      const closing = f.hit();
+      await pause.started;
+      await f.miss(f.now());
+      for (let i=0;i<freshHits;i++) await f.hit();
+      const reads = f.reads.length;
+      pause.resume(); await closing;
+      equal(f.snapshot().open,freshHits < 3);
+      equal(f.snapshot().stage,freshHits < 3 ? "marker" : null);
+      equal(f.reads.length-reads,freshHits === 3 ? 1 : 0);
+      equal(f.values.get(f.missKey),"20");
+      equal(f.writes.filter(x=>x[0]==="put"&&x[1]===f.missKey).length,1);
+      equal(f.values.has(f.openKey),false);
+      if (freshHits < 3) {
+        for (let i=freshHits;i<3;i++) await f.hit();
+        equal(f.snapshot().open,false);
+        equal(f.snapshot().stage,null);
+      }
+      equal(f.rateViolations.length,0);
+    });
+  }
+
 }
 
 registerTests(test, assert.equal, runtime);
