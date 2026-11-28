@@ -266,7 +266,7 @@ test("SA-090/091 T08 middleware carries the exact authorizing X identity and den
 
 import { notificationOutbox } from "@flamenode/db/schema";
 import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
-import { executeXIdLinkRejection, planXIdLinkRejection } from "@flamenode/server-core/xid/linkRequestReview";
+import { createXIdLinkRejectionNotificationPorts, executeXIdLinkRejection, planXIdLinkRejection } from "@flamenode/server-core/xid/linkRequestReview";
 
 // Exercise the actual shared plan and atomic audit implementation against the
 // migrated schema. These are deliberately synthetic outbox envelopes: payload
@@ -694,6 +694,120 @@ test("SA-091 candidate execution replans once and reconciles ambiguous commits w
         assert.equal(readRequest()?.status, expectedStatus, scenario.name);
       }
       assert.deepEqual(sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='unrelated-retry'").get(), other, scenario.name);
+    } finally {
+      sqlite.close();
+    }
+  }
+});
+
+test("SA-091 actual candidate notification ports preserve DM preference, dedupe, payload and forced channel atomicity", async () => {
+  const cases = [
+    { name: "both notifications", dm: true },
+    { name: "DM disabled, forced channel remains", disabled: true },
+    { name: "active DM pending", existingDm: "pending" },
+    { name: "active DM sent", existingDm: "sent" },
+    { name: "active DM processing", existingDm: "processing" },
+    { name: "existing channel, DM still prepared", existingChannel: true, dm: true },
+    { name: "empty reason defaults", dm: true, emptyReason: true },
+    { name: "invalid site", invalidOrigin: true },
+    { name: "late audit failure", dm: true, auditFault: true },
+  ];
+  for (const scenario of cases) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      sqlite.exec("UPDATE system_settings SET audit_max_payload_bytes = 90000 WHERE id = 'default'");
+      if (scenario.disabled) sqlite.exec("UPDATE user SET is_notification_enabled=0 WHERE id IN ('u_other','u_admin')");
+      insert(sqlite, "x_identity_requests", {
+        id: "notice-fixture", request_type: "new_link", requested_by_auth_user_id: "u_other",
+        requested_x_id: "candidate", status: "pending", requested_at: 10, updated_at: 10,
+      });
+      if (scenario.existingDm) insert(sqlite, "notification_outbox", {
+        id: "original-dm", recipient_user_id: "u_other", type: "x_id_rejected",
+        payload_json: '{"content":"original dm"}', delivery_route: "dm",
+        dedupe_key: "xid_rejected:notice-fixture", status: scenario.existingDm, created_at: 1,
+      });
+      if (scenario.existingChannel) insert(sqlite, "notification_outbox", {
+        id: "original-channel", recipient_user_id: "u_admin", type: "discord_webhook",
+        payload_json: '{"content":"original channel"}', delivery_route: "channel",
+        dedupe_key: "xid_reject_webhook:notice-fixture", status: "pending", created_at: 1,
+      });
+      if (scenario.auditFault) sqlite.exec("CREATE TRIGGER reject_audit BEFORE INSERT ON audit_logs WHEN NEW.target_id='notice-fixture' BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END");
+      const before = sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='notice-fixture'").get();
+      const beforeOutbox = sqlite.prepare("SELECT * FROM notification_outbox ORDER BY id").all();
+      const d1 = atomicD1(sqlite);
+      const db = drizzle(d1);
+      const origin = "https://app.flamenode.example";
+      const reason = scenario.emptyReason ? "" : "要確認 @everyone <@123>";
+      const ports = createXIdLinkRejectionNotificationPorts(db, {
+        siteUrl: scenario.invalidOrigin ? origin + "/unexpected" : origin,
+      });
+      const observedWake = [];
+      const outcome = await executeXIdLinkRejection(db, {
+        ...ports, requestId: "notice-fixture", actorUserId: "u_admin", actorXUserId: null,
+        reason, now: () => 20,
+        loadWakeHost: async () => {
+          observedWake.push(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='notice-fixture'").get()?.status);
+          return { readEnv: () => ({ QUEUE_DISPATCH_ENABLED: "0" }), readWaitUntil: () => null, readKv: () => null };
+        },
+      });
+      const rows = sqlite.prepare("SELECT * FROM notification_outbox ORDER BY delivery_route,id").all();
+      const audits = sqlite.prepare("SELECT * FROM audit_logs WHERE table_name='x_identity_requests' AND target_id='notice-fixture'").all();
+      if (scenario.invalidOrigin || scenario.auditFault) {
+        assert.equal(outcome.status, 503, scenario.name);
+        assert.deepEqual(sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='notice-fixture'").get(), before, scenario.name);
+        assert.deepEqual(rows, beforeOutbox, scenario.name);
+        assert.equal(audits.length, 0, scenario.name);
+        assert.deepEqual(observedWake, [], scenario.name);
+        continue;
+      }
+      assert.equal(outcome.status, 200, scenario.name);
+      assert.equal(audits.length, 1, scenario.name);
+      assert.equal(d1.stats.batches, 1, scenario.name);
+      assert.deepEqual(observedWake, ["rejected"], scenario.name);
+      const dm = rows.find((r) => r.delivery_route === "dm");
+      const channel = rows.find((r) => r.delivery_route === "channel");
+      assert.equal(rows.length, scenario.dm || scenario.existingDm ? 2 : 1, scenario.name);
+      if (scenario.existingDm) {
+        assert.deepEqual(dm, beforeOutbox[0], scenario.name);
+      } else if (scenario.dm) {
+        assert.equal(dm.type, "x_id_rejected", scenario.name);
+        assert.equal(dm.recipient_user_id, "u_other", scenario.name);
+        assert.equal(dm.dedupe_key, "xid_rejected:notice-fixture", scenario.name);
+        const payload = JSON.parse(dm.payload_json);
+        assert.deepEqual(Object.keys(payload), ["content", "url"], scenario.name);
+        assert.equal(payload.url, origin + "/dashboard/settings", scenario.name);
+        assert.ok(payload.content.includes("申請いただいた X ID @\u200bcandidate の連携は承認されませんでした。"), scenario.name);
+        assert.ok(payload.content.includes(scenario.emptyReason ? "理由の詳細は運営側で確認中です。" : reason), scenario.name);
+        assert.ok(payload.content.includes("X ID 設定を開く\n" + payload.url), scenario.name);
+      } else assert.equal(dm, undefined, scenario.name);
+      if (scenario.existingChannel) {
+        assert.deepEqual(channel, beforeOutbox[0], scenario.name);
+      } else {
+        assert.equal(channel.type, "discord_webhook", scenario.name);
+        assert.equal(channel.recipient_user_id, "u_admin", scenario.name);
+        assert.equal(channel.dedupe_key, "xid_reject_webhook:notice-fixture", scenario.name);
+        const payload = JSON.parse(channel.payload_json);
+        assert.deepEqual(Object.keys(payload), ["content", "allowed_mentions", "url", "webhook_target", "thread_name"], scenario.name);
+        assert.deepEqual(payload.allowed_mentions, { parse: [] }, scenario.name);
+        assert.equal(payload.url, "/admin/x-link-requests", scenario.name);
+        assert.equal(payload.webhook_target, "account", scenario.name);
+        assert.equal(payload.thread_name, "[X ID却下] @candidate / @x_other", scenario.name);
+        assert.ok(payload.content.includes("■ 申請者\n\nActive X: name_x_other (@\u200bx_other)"), scenario.name);
+        assert.ok(payload.content.includes("■ 処理者\n\nActive X: name_x_admin (@\u200bx_admin)"), scenario.name);
+        assert.ok(payload.content.includes("申請種別: 新規 X ID 連携"), scenario.name);
+        assert.ok(payload.content.includes(scenario.emptyReason ? "理由の入力なし" : "要確認 @\u200beveryone \\<@\u200b123\\>"), scenario.name);
+        assert.ok(payload.content.includes("X ID 申請管理を開く\n" + origin + payload.url), scenario.name);
+      }
+      assert.equal(JSON.parse(audits[0].after_json).decision_reason, reason || "X ID申請を却下", scenario.name);
+      const replay = await executeXIdLinkRejection(db, {
+        ...ports, requestId: "notice-fixture", actorUserId: "u_admin", actorXUserId: null,
+        reason: "changed", loadWakeHost: async () => { observedWake.push("unexpected"); throw new Error("unexpected wake"); },
+      });
+      assert.equal(replay.status, 200, scenario.name);
+      assert.deepEqual(sqlite.prepare("SELECT * FROM notification_outbox ORDER BY delivery_route,id").all(), rows, scenario.name);
+      assert.equal(d1.stats.batches, 1, scenario.name);
+      assert.deepEqual(observedWake, ["rejected"], scenario.name);
     } finally {
       sqlite.close();
     }

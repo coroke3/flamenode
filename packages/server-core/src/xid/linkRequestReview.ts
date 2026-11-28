@@ -1,13 +1,15 @@
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
-import { users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
+import { notificationOutbox, users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
 import {
   buildXIdentityDecisionFields,
   isRetryableXIdMutationError,
   processedXIdRequestMessage,
 } from "@flamenode/domain/xid";
 import type { ServerCoreDb } from "../db.ts";
-import type { NotificationActor } from "../notifications/actor.ts";
+import { formatOpsActorSection, resolveNotificationActor, type NotificationActor } from "../notifications/actor.ts";
+import { escapeDiscordMention, type DiscordBlock } from "../notifications/discordText.ts";
+import { buildOpsChannelWebhookStatement } from "../notifications/opsOutbox.ts";
 import { mutateWithAudit, type AtomicAuditMutationInput } from "../audit/mutate.ts";
 import type { QueueWakeHostLoader } from "../ports.ts";
 import { expectedRowCondition } from "../audit/expectedRowCondition.ts";
@@ -530,6 +532,150 @@ export async function prepareXIdLinkRejectionMutation(
       request, actorUserId, actorXUserId, reason, now, notificationStatements,
     }),
     notificationWakeSource: notification || channelNotification ? "admin" : undefined,
+  };
+}
+
+
+type RejectionNotificationOrigin = {
+  siteUrl: string | null | undefined;
+  allowLocalPreview?: boolean;
+};
+
+/** Fixed CURRENT notification destinations; never derive origin from the request. */
+function rejectionNotificationUrl(path: "/dashboard/settings" | "/admin/x-link-requests", config: RejectionNotificationOrigin): string {
+  const raw = config.siteUrl?.trim();
+  if (!raw) throw new Error("NEXT_PUBLIC_SITE_URL_MISSING");
+  let url: URL;
+  try { url = new URL(raw); } catch { throw new Error("NEXT_PUBLIC_SITE_URL_INVALID_ORIGIN"); }
+  if (
+    (url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password ||
+    (url.pathname !== "/" && url.pathname !== "") || url.search || url.hash
+  ) throw new Error("NEXT_PUBLIC_SITE_URL_INVALID_ORIGIN");
+  if (!config.allowLocalPreview && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+    throw new Error("NEXT_PUBLIC_SITE_URL_LOCALHOST_FORBIDDEN");
+  }
+  return new URL(path, url.origin).href;
+}
+
+function rejectionNotificationBlocks(blocks: DiscordBlock[]): string {
+  const sections: string[] = [];
+  for (const block of blocks) {
+    const lines = block.lines.filter((line): line is string => typeof line === "string" && line.trim().length > 0);
+    if (block.heading) sections.push(block.heading);
+    if (lines.length) sections.push(lines.join("\n"));
+  }
+  return sections.join("\n\n");
+}
+
+function rejectionXLabel(value: string | null | undefined): string {
+  return value ? escapeDiscordMention(`@${value}`) : "（指定なし）";
+}
+
+function rejectionDmPayload(args: RejectionDmInput["template"], origin: RejectionNotificationOrigin) {
+  const url = rejectionNotificationUrl("/dashboard/settings", origin);
+  const content = rejectionNotificationBlocks([
+    { heading: "【FlameNode】X ID 連携申請が却下されました", lines: [
+      `申請いただいた X ID ${rejectionXLabel(args.requestedXId)} の連携は承認されませんでした。`,
+      "内容を修正して再申請するか、別の X ID で申請し直してください。",
+    ] },
+    { heading: "■ 却下理由", lines: [
+      args.reason?.trim() || "理由の詳細は運営側で確認中です。不明な点は運営 Discord までお問い合わせください。",
+    ] },
+    { heading: "■ 次に行うこと", lines: [
+      "X ID 設定画面から申請内容を確認し、必要に応じて再申請してください。",
+      `X ID 設定を開く\n${url}`,
+    ] },
+    { heading: "■ 参考", lines: [`申請 ID: ${args.requestId}`] },
+  ]);
+  return { content, url };
+}
+
+function rejectionChannelPayload(args: RejectionChannelInput["template"], origin: RejectionNotificationOrigin) {
+  const labels = { new_link: "新規 X ID 連携", existing_link: "既存 X ID 連携", alias: "X ID 別名追加" };
+  const url = "/admin/x-link-requests";
+  const at = new Date(args.rejectedAt * 1000).toLocaleString("ja-JP", {
+    timeZone: "Asia/Tokyo", year: "numeric", month: "numeric", day: "numeric",
+    hour: "2-digit", minute: "2-digit", hour12: false,
+  });
+  const content = rejectionNotificationBlocks([
+    { heading: "【運営通知】X ID 申請を却下しました", lines: [] },
+    formatOpsActorSection(args.requester, "■ 申請者"),
+    formatOpsActorSection(args.operator, "■ 処理者"),
+    { heading: "■ 申請", lines: [
+      `申請種別: ${labels[args.requestType]}`,
+      `申請 X ID: ${rejectionXLabel(args.requestedXId)}`,
+      args.sourceXUserId ? `統合元 X ID: ${rejectionXLabel(args.sourceXUserId)}` : null,
+      args.targetXUserId ? `統合先 X ID: ${rejectionXLabel(args.targetXUserId)}` : null,
+      `申請 ID: ${escapeDiscordMention(args.requestId)}`,
+      `処理時刻（日本時間）: ${at}`,
+    ] },
+    { heading: "■ 結果", lines: ["却下"] },
+    { heading: "■ 却下理由", lines: [args.reason?.trim() ? escapeDiscordMention(args.reason.trim()) : "理由の入力なし"] },
+    { heading: "■ 確認", lines: [`X ID 申請管理を開く\n${rejectionNotificationUrl(url, origin)}`] },
+  ]);
+  return { content, allowed_mentions: { parse: [] }, url };
+}
+
+function rejectionThreadName(xid: string, actor: NotificationActor | null): string {
+  const id = actor?.activeXId?.trim();
+  const label = id ? `@${id}` : actor?.activeXName?.trim() || actor?.discordName?.trim() || actor?.userId || "不明";
+  return `[X ID却下] @${xid} / ${label}`;
+}
+
+/**
+ * Actual SA-091 notification preparation for the candidate Hono host.
+ * Mirror CURRENT validation, active-dedupe and recipient opt-out order for
+ * DM; channel uses the existing forced webhook builder. Only deferred SQL
+ * is returned. Origin is explicit; production mount/authority/S3 gates remain.
+ */
+export function createXIdLinkRejectionNotificationPorts(
+  db: ServerCoreDb,
+  origin: RejectionNotificationOrigin,
+): Pick<RejectionPreparation, "buildDm" | "loadChannel"> {
+  return {
+    buildDm: async (input) => {
+      const payload = rejectionDmPayload(input.template, origin);
+      const payloadJson = JSON.stringify(payload);
+      if (new TextEncoder().encode(payloadJson).byteLength > 8 * 1024) {
+        throw new Error("通知 payload が不正です: payload が 8192 バイトを超えています");
+      }
+      if (payload.content.length > 2000) {
+        throw new Error("通知 payload が不正です: payload.content は 2000 文字以内にしてください");
+      }
+      const dedupeKey = input.dedupeKey.trim() || null;
+      if (dedupeKey) {
+        const existing = await db.select({ id: notificationOutbox.id }).from(notificationOutbox)
+          .where(and(eq(notificationOutbox.dedupe_key, dedupeKey),
+            inArray(notificationOutbox.status, ["pending", "processing", "sent"]))).limit(1);
+        if (existing.length) return null;
+      }
+      const candidate = input.recipientUserId.trim();
+      if (!candidate) return null;
+      const recipient = (
+        await db.select({ id: users.id, enabled: users.is_notification_enabled })
+          .from(users).where(eq(users.id, candidate)).limit(1)
+      )[0];
+      if (!recipient || recipient.enabled === 0) return null;
+      const row: typeof notificationOutbox.$inferSelect = {
+        id: crypto.randomUUID(), recipient_user_id: recipient.id, type: input.type,
+        payload_json: payloadJson, delivery_route: "dm", correlation_id: null,
+        status: "pending", attempt_count: 0, processing_started_at: null,
+        lease_token: null, lease_expires_at: null, next_attempt_at: null,
+        last_error: null, processed_at: null, event_id: null, dedupe_key: dedupeKey,
+        created_at: Math.floor(Date.now() / 1000),
+      };
+      return { statement: db.insert(notificationOutbox).values(row).onConflictDoNothing() };
+    },
+    loadChannel: async () => ({
+      resolveActor: (userId) => resolveNotificationActor(db, userId),
+      build: (input) => buildOpsChannelWebhookStatement(db, {
+        target: input.target,
+        actorUserId: input.actorUserId,
+        threadName: rejectionThreadName(input.threadXId, input.template.requester),
+        payload: rejectionChannelPayload(input.template, origin),
+        dedupeKey: input.dedupeKey,
+      }),
+    }),
   };
 }
 
