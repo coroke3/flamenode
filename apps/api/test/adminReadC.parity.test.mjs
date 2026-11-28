@@ -63,10 +63,12 @@ if (runUnderRootTsx(import.meta.url)) {
       { method: options.method ?? "GET", headers },
       { DB: d1, AUTH_SECRET: SECRET },
     );
+    const bytes = new Uint8Array(await res.arrayBuffer());
     return {
       status: res.status,
       headers: res.headers,
-      body: parseBody(await res.text()),
+      body: parseBody(Buffer.from(bytes).toString("utf8")),
+      bodyBytes: bytes.byteLength,
       stats: d1.stats,
     };
   }
@@ -499,6 +501,116 @@ if (runUnderRootTsx(import.meta.url)) {
     for (const label of ["Look 0", "Look 1", "Look 2"]) {
       assert.ok(res.body.video.customAnswers.some((answer) => answer.label === label), label);
     }
+  });
+
+  test("#924 characterization: X-ID remaps amplify admin video detail beyond individually bounded JSON", async () => {
+    const limit = 64 * 1024;
+    const videoId = "av-924-xmerge";
+    const path = "/videos/" + videoId;
+    const xids = Array.from({ length: 4 }, (_, i) => "probe924_x" + i);
+    const readMembers = sqlite.prepare("SELECT id, x_user_id FROM video_members WHERE video_id = ? ORDER BY order_index, id");
+    const readChapters = sqlite.prepare("SELECT id, x_user_id, chapter_label FROM video_chapters WHERE video_id = ? ORDER BY chapter_time, id");
+    const mergeChapters = sqlite.prepare("UPDATE video_chapters SET x_user_id = ?, updated_at = ? WHERE x_user_id = ?");
+    const mergeMembers = sqlite.prepare("UPDATE video_members SET x_user_id = ? WHERE x_user_id = ?");
+    const receipts = [];
+
+    // Characterization of a known open aggregate-output gap, NOT an S2 acceptance test.
+    // Reproduce the two CURRENT X-ID merge table updates on synthetic IDs only.
+    // Do not call the mutation API or infer a successful full merge from this fixture.
+    for (const [kind, unit] of [["ascii", "a"], ["cjk", "\u65e5"]]) {
+      sqlite.exec("SAVEPOINT issue924_xmerge");
+      try {
+        const base = sqlite.prepare("SELECT * FROM videos WHERE id = 'av-overflow'").get();
+        insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
+        for (let i = 0; i < xids.length; i++) {
+          insert(sqlite, "x_users", { id: xids[i], x_name: "Probe " + i, approval_status: "approved" });
+          insert(sqlite, "video_members", { id: "vm-924-" + i, video_id: videoId, x_user_id: xids[i], name: "Member " + i, is_public_member: 1, order_index: i, can_edit: 0 });
+          for (let j = 0; j < 25; j++) {
+            insert(sqlite, "video_chapters", { id: "vc-924-" + i + "-" + j, video_id: videoId, x_user_id: xids[i], chapter_time: i * 25 + j, chapter_label: unit.repeat(120), created_at: T0, updated_at: T0 });
+          }
+        }
+        insert(sqlite, "video_members", { id: "vm-924-unlinked", video_id: videoId, name: "Unlinked member", is_public_member: 1, order_index: 4, can_edit: 0 });
+        const originalMembers = readMembers.all(videoId);
+        const originalChapters = readChapters.all(videoId);
+        for (const [token, status] of [[null, 401], ["tok-alice", 403]]) {
+          const denied = await call(path, token);
+          assert.equal(denied.status, status);
+          assert.equal(denied.headers.get("cache-control"), "private, no-store");
+          assert.ok(!Object.hasOwn(denied.body, "video"));
+          assert.equal(denied.stats.writes, 0);
+        }
+        let previousBodyBytes = 0;
+        for (let stage = 0; stage <= 3; stage++) {
+          if (stage > 0) {
+            assert.equal(mergeChapters.run(xids[0], T0 + stage, xids[stage]).changes, 25);
+            assert.equal(mergeMembers.run(xids[0], xids[stage]).changes, 1);
+          }
+          const captured = [];
+          const baseD1 = createD1(sqlite);
+          const d1 = {
+            ...baseD1,
+            prepare(sql) {
+              const stmt = baseD1.prepare(sql);
+              if (!sql.includes(") q) AS members,") || !sql.includes(") q) AS chapters,")) return stmt;
+              return {
+                ...stmt,
+                bind(...params) {
+                  const bound = stmt.bind(...params);
+                  return {
+                    ...bound,
+                    async first() {
+                      const row = await bound.first();
+                      captured.push({ members: row?.members, chapters: row?.chapters });
+                      return row;
+                    },
+                  };
+                },
+              };
+            },
+          };
+          const beforeMembers = readMembers.all(videoId);
+          const beforeChapters = readChapters.all(videoId);
+          const res = await call(path, "tok-root", { d1 });
+          assert.equal(res.status, 200);
+          assert.equal(res.headers.get("cache-control"), "private, no-store");
+          assert.equal(res.stats.statements, 3);
+          assert.equal(res.stats.writes, 0);
+          assert.equal(res.stats.batches, 0);
+          assert.ok(res.stats.maxBinds <= 100);
+          assert.equal(captured.length, 1);
+          const memberBytes = Buffer.byteLength(captured[0].members);
+          const chapterBytes = Buffer.byteLength(captured[0].chapters);
+          assert.ok(memberBytes + chapterBytes <= limit, "two decoded projection columns, not total D1 wire bytes");
+          assert.equal(JSON.parse(captured[0].members).length, 5);
+          assert.equal(JSON.parse(captured[0].chapters).length, 100);
+          const validated = AdminVideoDetailResponseSchema.parse(res.body);
+          const current = await fetchVideoReviewDetail(refDb, videoId);
+          assert.ok(current);
+          assert.deepEqual(validated.video.members, canon(current.members));
+          assert.equal(validated.video.id, videoId);
+          assert.equal(validated.video.members.length, 5);
+          assert.equal(validated.video.members[4].chapters, null);
+          assert.equal(validated.video.members.filter(m => m.x_user_id === xids[0]).length, stage + 1);
+          assert.deepEqual(beforeMembers.map(m => m.id), originalMembers.map(m => m.id));
+          assert.deepEqual(beforeChapters.map(ch => ch.id), originalChapters.map(ch => ch.id));
+          assert.deepEqual(readMembers.all(videoId), beforeMembers);
+          assert.deepEqual(readChapters.all(videoId), beforeChapters);
+          assert.equal(validated.truncated, false, "current per-surface flag; aggregate disposition remains open");
+          assert.ok(res.bodyBytes > previousBodyBytes);
+          previousBodyBytes = res.bodyBytes;
+          assert.equal(res.bodyBytes > limit, kind === "cjk" && stage >= 2,
+            "known aggregate overflow characterization; update when the output contract is fixed");
+          receipts.push({ kind, stage, memberBytes, chapterBytes, responseBytes: res.bodyBytes, truncated: validated.truncated });
+        }
+      } finally {
+        sqlite.exec("ROLLBACK TO issue924_xmerge; RELEASE issue924_xmerge");
+      }
+      assert.equal(readMembers.all(videoId).length, 0);
+      assert.equal(readChapters.all(videoId).length, 0);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM x_users WHERE id LIKE 'probe924_%'").get().n, 0);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM videos WHERE id = ?").get(videoId).n, 0);
+    }
+    console.log("[SEC-924] ADMIN_DETAIL_XMERGE_CHARACTERIZATION", JSON.stringify(receipts));
   });
 
   test("#924: shared context and Entry/Edit arm JSON enforce exact UTF-8 byte limits", async () => {
