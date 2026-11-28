@@ -1415,3 +1415,106 @@ test("SEC-933: transfer preserves validation precedence over later provider read
     }
   }
 });
+
+
+// SEC-933 / MIG-0689: the capped active-X receipt is not a complete
+// self-link set, and a per-event check cannot replace the global sentinel.
+test("SEC-933: transfer preserves full approved links and global staff sentinel", async () => {
+  const { manageRoutes } = await import("../src/routes/manage/index.ts");
+  for (const user of [ADMIN, MEMBER]) {
+    for (const scenario of ["linked-over-100", "staff-100", "staff-101"]) {
+      const label = user.role + "/" + scenario;
+      const s = setup({ user });
+      try {
+        s.sqlite.prepare('UPDATE "user" SET role=?, active_x_user_id=NULL WHERE id=?').run(user.role, user.id);
+        s.sqlite.exec('CREATE TABLE "session" ("sessionToken" TEXT PRIMARY KEY, "userId" TEXT, expires INTEGER)');
+        s.sqlite.prepare('INSERT INTO "session" VALUES (?,?,?)')
+          .run("sec933-admission-bound-session", user.id, Date.now() + 60_000);
+        s.sqlite.exec(
+          "INSERT INTO x_users (id,x_name,approval_status) VALUES ('target_x','Target','approved');" +
+          "INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES ('admin-1','target_x','owner');" +
+          "INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,is_public,created_at,updated_at) " +
+          "VALUES ('s-target','ev-1','target_x','Target','reviewer',0,1,1)"
+        );
+        if (scenario === "linked-over-100") {
+          const insertX = s.sqlite.prepare("INSERT INTO x_users (id,x_name,approval_status) VALUES (?,?,'approved')");
+          const insertLink = s.sqlite.prepare("INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES (?,?,?)");
+          for (let i = 0; i < 105; i++) {
+            const id = "extra_" + String(i).padStart(3, "0");
+            insertX.run(id, id);
+            insertLink.run(user.id, id, "owner");
+          }
+          const links = "FROM x_user_account_links l INNER JOIN x_users ax ON ax.id=l.x_user_id " +
+            "WHERE l.auth_user_id=? AND ax.approval_status='approved'";
+          const complete = s.sqlite.prepare("SELECT DISTINCT l.x_user_id " + links).all(user.id).map(row => row.x_user_id);
+          const bounded = new Set(s.sqlite.prepare("SELECT DISTINCT l.x_user_id " + links + " LIMIT 100")
+            .all(user.id).map(row => row.x_user_id));
+          const source = complete.find(id => !bounded.has(id) && id !== "target_x");
+          assert.equal(complete.length, 107, label);
+          assert.equal(bounded.size, 100, label);
+          assert.ok(source, label);
+          // Choose an omitted ID, not a presumed order for LIMIT without ORDER BY.
+          s.sqlite.prepare("UPDATE event_staff SET x_user_id=? WHERE id='s-owner'").run(source);
+          assert.equal(s.count("event_staff"), 2, label);
+        } else {
+          const total = scenario === "staff-100" ? 100 : 101;
+          const insertStaff = s.sqlite.prepare(
+            "INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,is_public,created_at,updated_at) " +
+            "VALUES (?,?,'owner_x','Other owner','owner',0,1,1)"
+          );
+          for (let i = 0; i < total - 2; i++) {
+            const other = "other-" + i;
+            seedEvent(s.sqlite, { id: other });
+            insertStaff.run("s-" + other, other);
+          }
+          assert.equal(s.count("event_staff"), total, label);
+        }
+        const rows = () => s.sqlite.prepare("SELECT * FROM event_staff ORDER BY id").all();
+        const marker = () => s.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all();
+        const before = rows();
+        const markerBefore = marker();
+        const send = (body) => manageRoutes.request("https://example.test/events/ev-1/owner-transfer", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://example.test",
+            cookie: "__Secure-authjs.session-token=sec933-admission-bound-session",
+          },
+          body: JSON.stringify(body),
+        }, { DB: s.db, NEXT_PUBLIC_SITE_URL: "https://example.test" });
+        const unchanged = () => {
+          assert.equal(s.stats.batches, 0, label);
+          assert.equal(s.count("audit_logs"), 0, label);
+          assert.equal(s.count("static_rebuild_queue"), 0, label);
+          assert.deepEqual(rows(), before, label);
+          assert.deepEqual(marker(), markerBefore, label);
+        };
+        if (scenario === "linked-over-100") {
+          const denial = await send({ ...transfer, self_confirm_text: "SELF CHANGE other" });
+          assert.equal(denial.status, 409, label);
+          assert.equal(denial.headers.get("cache-control"), "private, no-store", label);
+          assert.deepEqual(await denial.json(), { ok: false, message: "確認のため「SELF CHANGE ev-1」と入力してください。" }, label);
+          unchanged();
+        }
+        const result = await send(transfer);
+        assert.equal(result.headers.get("cache-control"), "private, no-store", label);
+        if (scenario === "staff-101" && user.role !== "admin") {
+          assert.equal(result.status, 503, label);
+          assert.deepEqual(await result.json(), { ok: false, message: GENERIC }, label);
+          unchanged();
+        } else {
+          assert.equal(result.status, 200, label);
+          assert.deepEqual(await result.json(), { ok: true, pendingPublicReflection: true }, label);
+          assert.equal(s.stats.batches, 2, label);
+          assert.equal(s.count("audit_logs"), 2, label);
+          assert.equal(s.count("static_rebuild_queue"), 4, label);
+          assert.deepEqual(s.sqlite.prepare("SELECT id,permission_preset FROM event_staff WHERE event_id='ev-1' ORDER BY id").all()
+            .map(({ id, permission_preset }) => [id, permission_preset]), [["s-owner", "manager"], ["s-target", "owner"]], label);
+          assert.deepEqual(rows().filter(row => row.event_id !== "ev-1"), before.filter(row => row.event_id !== "ev-1"), label);
+        }
+      } finally {
+        s.sqlite.close();
+      }
+    }
+  }
+});
