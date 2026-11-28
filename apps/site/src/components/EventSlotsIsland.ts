@@ -38,7 +38,9 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
   const [live, setLive] = React.useState<LiveSlots | null>(null);
   const [stalePublicNotice, setStalePublicNotice] = React.useState(false);
   // A restored page needs a new public baseline before any private viewer.
-  const [viewerReady, setViewerReady] = React.useState(false);
+  const baselineScope = React.useMemo(() => ({ detail }), [detail]);
+  const [viewerBaseline, setViewerBaseline] = React.useState<typeof baselineScope | null>(null);
+  const viewerReady = viewerBaseline === baselineScope;
   const pageSuspended = React.useRef(false);
   // RH-014 is a snapshot of per-viewer ownership, NOT a permanent claim for
   // a slot ID. A subsequent RH-020 success can mean that the slot was released
@@ -95,7 +97,7 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
         setLive(result);
         setPhase("ready");
         setStalePublicNotice(false);
-        setViewerReady(true);
+        setViewerBaseline(baselineScope);
         // A first *completed* public read does not duplicate RH-014.
         // Success after ANY preceding completed attempt (including 503) must
         // invalidate that prior identity snapshot before showing ownership.
@@ -117,7 +119,7 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
     const retireBaseline = () => {
       latestRequest++;
       activeRequestController?.abort();
-      setViewerReady(false);
+      setViewerBaseline(null);
       // Keep the previous public grid, explicitly marked stale; never retain
       // its private Viewer while awaiting the restored RH-020 baseline.
       setStalePublicNotice(true);
@@ -145,7 +147,7 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
       if (publicRefreshRef.current === refreshPublicRequest) publicRefreshRef.current = null;
       window.clearInterval(timer);
     };
-  }, [detail]);
+  }, [baselineScope]);
   const model = React.useMemo(() => buildEventSlotsModel(detail, now, phase, live), [detail, now, phase, live]);
   // U03a: private RH-014 read is mounted only for hydration notices; write controls
   // and private slot names remain unmounted until approved MIG-0657 + U03b/U04.
@@ -200,7 +202,7 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
             return React.createElement(EventSlotsView, { model: displayedModel });
           },
         )
-      : React.createElement(EventSlotsView, { model: stalePublicNotice && phase === "ready"
+      : React.createElement(EventSlotsView, { model: (stalePublicNotice || !viewerReady) && phase === "ready"
           ? { ...model, stalePublicNotice: true } : model }),
   );}
 

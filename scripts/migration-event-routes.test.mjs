@@ -1519,6 +1519,82 @@ test("MIG-0514 U03n: BFCache parent requires a fresh public baseline before remo
   }
 });
 
+test("MIG-0514: same-event detail replacement retires private admission until a fresh public baseline", { skip: skipUi }, async () => {
+  const detailA = detailOf("autumn-collab-2026");
+  const detailB = { ...detailA, event: { ...detailA.event, title: "Same event, new detail" } };
+  const detailC = { ...detailA, event: { ...detailA.event, title: "Same event, retry detail" } };
+  const props = detail => ({ detail, builtAt: NOW });
+  const oldFetch = globalThis.fetch;
+  const publicReads = [], privateReads = [];
+  globalThis.fetch = (url, init) => new Promise(resolve => {
+    (String(url).endsWith("/viewer-overlay") ? privateReads : publicReads).push({ resolve, signal: init.signal });
+  });
+  const publicResult = (request, name) => request.resolve({ ok: true, json: async () => ({ slots: [
+    { id: "s1", status: "reserved", display_name: name },
+    { id: "s2", status: "available" }, { id: "s3", status: "available" }, { id: "s4", status: "available" },
+  ] }) });
+  const privateResult = (request, owned, notice) => request.resolve({ ok: true, json: async () => ({
+    loggedIn: true, authUnavailable: false, isBanned: false, needsTermsAcceptance: false,
+    canReserveSlot: true, canPost: true, operatorOverrideAllowed: false, viewerXId: null, viewerXIdNotice: notice,
+    slots: [{ id: "s1", viewer_relation: owned ? "unassigned" : "none", is_owned_by_viewer: owned }],
+  }) });
+  const container = mount();
+  let root;
+  try {
+    await act(async () => { root = createRoot(container); root.render(h(EventSlotsIsland, props(detailA))); });
+    assert.equal(publicReads.length, 1);
+    assert.equal(privateReads.length, 0);
+    await act(async () => publicResult(publicReads[0], "old public slot"));
+    await settle();
+    assert.equal(privateReads.length, 1);
+    await act(async () => privateResult(privateReads[0], true, "old viewer notice"));
+    await settle();
+    assert.equal(container.querySelectorAll(".sl.mine").length, 1);
+    assert.ok(text(container).includes("old viewer notice"));
+
+    await act(async () => root.render(h(EventSlotsIsland, props(detailB))));
+    assert.equal(publicReads.length, 2);
+    assert.equal(privateReads.length, 1, "detail replacement must not start RH-014 before RH-020");
+    assert.equal(container.querySelectorAll(".sl.mine").length, 0);
+    assert.ok(!text(container).includes("old viewer notice"));
+    assert.ok(text(container).includes("前回取得した枠情報"));
+
+    // Return to the exact prior object: a historical receipt cannot admit RH-014.
+    await act(async () => root.render(h(EventSlotsIsland, props(detailA))));
+    assert.equal(publicReads.length, 3);
+    assert.equal(publicReads[1].signal.aborted, true);
+    assert.equal(privateReads.length, 1);
+    await act(async () => publicResult(publicReads[1], "late B public slot"));
+    await settle();
+    assert.ok(!text(container).includes("late B public slot"));
+    assert.equal(privateReads.length, 1);
+    await act(async () => publicReads[2].resolve({ ok: false, status: 503 }));
+    await settle();
+    assert.equal(privateReads.length, 1);
+    assert.equal(container.querySelectorAll(".sl.mine").length, 0);
+    assert.ok(text(container).includes("前回取得した枠情報"));
+
+    await act(async () => root.render(h(EventSlotsIsland, props(detailC))));
+    assert.equal(publicReads.length, 4);
+    assert.equal(privateReads.length, 1);
+    await act(async () => publicResult(publicReads[3], "new public slot"));
+    await settle();
+    assert.equal(privateReads.length, 2);
+    assert.ok(text(container).includes("new public slot"));
+    assert.equal(container.querySelectorAll(".sl.mine").length, 0);
+    await act(async () => privateResult(privateReads[1], false, "new viewer notice"));
+    await settle();
+    assert.ok(text(container).includes("new viewer notice"));
+    assert.ok(!text(container).includes("old viewer notice"));
+    assert.equal(container.querySelectorAll(".sl.mine").length, 0);
+    assert.equal(container.querySelectorAll("button").length, 0);
+  } finally {
+    if (root) await act(async () => root.unmount());
+    globalThis.fetch = oldFetch;
+    container.remove();
+  }
+});
+
 test("Island /event/[id]/release: list on the server, mode follows the URL hash like CURRENT", { skip: skipUi }, async () => {
   const model = buildEventReleaseModel(data.releases.get("autumn-collab-2026"));
   dom.reconfigure({ url: "https://flamenode.net/event/autumn-collab-2026/release" });
