@@ -968,9 +968,9 @@ export function buildScenarios(ctx, { includePending = false, includeEventPlayli
     {
       id: "S4", title: "session resolution (cookie -> session -> user, 1 D1 read)", runtimeClass: "S4",
       kinds: {
-        normal: () => ({ method: "GET", path: "/__bench/session", headers: { cookie: ADMIN_COOKIE }, expect: [200] }),
-        limit: () => ({ method: "GET", path: "/__bench/session", headers: { cookie: `${Array.from({ length: 20 }, (_, n) => `c${n}=${"v".repeat(150)}`).join("; ")}; ${ADMIN_COOKIE}` }, expect: [200] }),
-        invalid: () => ({ method: "GET", path: "/__bench/session", headers: { cookie: "authjs.session-token=no-such-token" }, expect: [200] }),
+        normal: () => ({ method: "GET", path: "/__bench/session", headers: { cookie: ADMIN_COOKIE }, expect: [200], expectSessionState: "user" }),
+        limit: () => ({ method: "GET", path: "/__bench/session", headers: { cookie: `${Array.from({ length: 20 }, (_, n) => `c${n}=${"v".repeat(150)}`).join("; ")}; ${ADMIN_COOKIE}` }, expect: [200], expectSessionState: "user" }),
+        invalid: () => ({ method: "GET", path: "/__bench/session", headers: { cookie: "authjs.session-token=no-such-token" }, expect: [200], expectSessionState: "none" }),
       },
     },
     {
@@ -1161,11 +1161,20 @@ export function noopResponseMismatch(spec, body, d1, rows) {
   return bytes.length !== 2 || bytes[0] !== 111 || bytes[1] !== 107 ||
     d1 !== 0 || !Array.isArray(rows) || rows.length !== 0;
 }
+// S4's harness endpoint always returns HTTP 200, including unavailable and
+// anonymous sessions. Validate the actual state and one D1 lookup after timing.
+export function sessionResponseMismatch(spec, body, d1, rows) {
+  const expected = spec.expectSessionState;
+  if (expected == null) return false;
+  const count = expected === "user" ? 1 : expected === "none" ? 0 : null;
+  return count === null || d1 !== 1 || !Array.isArray(rows) || rows.length !== 1 || rows[0] !== count
+    || !Buffer.from(body).equals(Buffer.from(JSON.stringify({ state: expected })));
+}
 function hasResponseExpectation(spec) {
-  return spec.expectNoop === true || spec.expectPlaylist != null || spec.expectTemplates != null;
+  return spec.expectNoop === true || spec.expectPlaylist != null || spec.expectTemplates != null || spec.expectSessionState != null;
 }
 function benchmarkResponseMismatch(spec, body, headers, d1, rows) {
-  return noopResponseMismatch(spec, body, d1, rows) || playlistResponseMismatch(spec, body) || templateResponseMismatch(spec, body, headers, d1, rows);
+  return noopResponseMismatch(spec, body, d1, rows) || playlistResponseMismatch(spec, body) || templateResponseMismatch(spec, body, headers, d1, rows) || sessionResponseMismatch(spec, body, d1, rows);
 }
 
 const tplRow = (id) => ({ sql: `INSERT INTO event_templates (id, name, settings_json, created_by_user_id, created_at, updated_at) VALUES (?, 'bench tpl', '{}', 'bench-admin', 10, 10)`, params: [id] });
