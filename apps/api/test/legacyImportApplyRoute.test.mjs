@@ -1154,6 +1154,45 @@ test("MIG-0645 U02x Hono: empty x_users stage writes only its durable marker", a
 });
 
 
+test("MIG-0645 U02x Hono: missing public build singleton rolls back X-user Queue and audit", async () => {
+  const { bucket, record } = previewBucket();
+  const plan = normalizeLegacyFiles([], {
+    eventVisibility: "private", videoVisibility: "private", now: 1700000000,
+  });
+  plan.xUsers.push({ id: "legacy_x_missing_mark", x_name: "New creator",
+    icon_url: null, youtube_channel_url: null, other_social_links: null });
+  const { form } = await createApplyCredential(bucket, ADMIN.id, plan);
+  const wakes = [];
+  const { request, sqlite, stats } = setup({
+    bucket, applyStep: legacyImportD1ApplyStep,
+    bindings: { QUEUE_DISPATCH_ENABLED: "1", STATIC_REBUILD_WAKE_QUEUE: {
+      send: async (message) => { wakes.push(message); },
+    } },
+  });
+  extendLegacyImportUserSchema(sqlite);
+  try {
+    const systemUser = await request(form());
+    assert.equal(systemUser.status, 200);
+    assert.equal((await systemUser.json()).progress.stage, "x_users");
+    const auditsBefore = sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n;
+    const batchesBefore = stats.batches;
+    sqlite.exec("DELETE FROM public_build_state WHERE id = 1");
+    const refused = await request(form());
+    assert.equal(refused.status, 409, JSON.stringify(await refused.clone().json()));
+    const body = await refused.json();
+    assert.notEqual(body.committed, true);
+    assert.equal(stats.batches, batchesBefore + 1, "attempted one atomic batch");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM x_users WHERE id = ?").get("legacy_x_missing_mark").n, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, auditsBefore);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM public_build_state").get().n, 0);
+    assert.equal(wakes.length, 0);
+    assert.equal(record().progress.stage, "x_users");
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("MIG-0645 U02ac Hono: software catalog mutation, audit receipt and R2 CAS replay are atomic", async () => {
   const { bucket, record } = previewBucket({ failAdvanceOnce: true, failAdvanceStage: "events" });
   const plan = normalizeLegacyFiles([], {
@@ -1353,16 +1392,21 @@ test("MIG-0645 U02ad Hono: event, owner staff, rebuild targets and audit receipt
   extendLegacyImportUserSchema(sqlite);
   extendLegacyImportSoftwareSchema(sqlite);
   extendLegacyImportEventSchema(sqlite);
+  const hookGeneration = 8_000_000_000_000;
+  sqlite.prepare("UPDATE public_build_state SET last_hook_at = ? WHERE id = 1").run(hookGeneration);
+  const buildGeneration = () => sqlite.prepare("SELECT requested_at FROM public_build_state WHERE id = 1").get().requested_at;
 
   try {
     const systemUser = await request(form());
     assert.equal(systemUser.status, 200, JSON.stringify(await systemUser.clone().json()));
     assert.equal((await systemUser.json()).progress.stage, "x_users");
+    assert.equal(buildGeneration(), 0, "marker-only principal does not mark a build");
 
     const xUsers = await request(form());
     assert.equal(xUsers.status, 200, JSON.stringify(await xUsers.clone().json()));
     assert.equal((await xUsers.json()).progress.stage, "softwares");
     assert.equal(wakeMessages.length, 1, "X-user D1 commit sends one static rebuild wake");
+    assert.equal(buildGeneration(), hookGeneration + 1, "X-user Queue mutation advances the generation past last hook");
     assert.deepEqual(
       { kind: wakeMessages[0].kind, source: wakeMessages[0].source },
       { kind: "static_rebuild_available", source: "import" },
@@ -1371,6 +1415,7 @@ test("MIG-0645 U02ad Hono: event, owner staff, rebuild targets and audit receipt
     const emptySoftwares = await request(form());
     assert.equal(emptySoftwares.status, 200, JSON.stringify(await emptySoftwares.clone().json()));
     assert.equal((await emptySoftwares.json()).progress.stage, "events");
+    assert.equal(buildGeneration(), hookGeneration + 1, "empty software stage does not mark a build");
 
     const failedAdvance = await request(form());
     assert.equal(failedAdvance.status, 503, JSON.stringify(await failedAdvance.clone().json()));
@@ -1380,6 +1425,7 @@ test("MIG-0645 U02ad Hono: event, owner staff, rebuild targets and audit receipt
     assert.equal(pending.requires_repreview, false);
     assert.equal(pending.progress.stage, "custom_questions");
     assert.equal(pending.result.created.events, 1);
+    assert.equal(buildGeneration(), hookGeneration + 2, "event batch advances the generation even if R2 advance fails");
     assert.equal(wakeMessages.length, 2, "event D1 commit sends one additional wake before the R2 progress CAS");
     assert.deepEqual(wakeMessages.map(({ kind, source }) => ({ kind, source })), [
       { kind: "static_rebuild_available", source: "import" },
@@ -1445,6 +1491,7 @@ test("MIG-0645 U02ad Hono: event, owner staff, rebuild targets and audit receipt
     assert.equal(recovered.result.created.events, 1);
     assert.equal(record().progress.stage, "custom_questions");
     assert.equal(wakeMessages.length, 2, "durable receipt replay does not send a duplicate wake");
+    assert.equal(buildGeneration(), hookGeneration + 2, "receipt replay does not request a second build");
     assert.equal(stats.reads, 15, "durable receipt replay adds one combined event snapshot read");
     assert.equal(stats.batches, 4, "receipt replay never duplicates event, staff, queue or audit writes");
     assert.equal(getD1ApplyCalls(), 5);
@@ -2071,11 +2118,16 @@ test("MIG-0645 U02al Hono: new video rows, provenance, queue and receipt are ato
     assert.equal(questionResponse.status, 200, JSON.stringify(await questionResponse.clone().json()));
     assert.equal((await questionResponse.json()).progress.stage, "videos");
     sqlite.prepare("UPDATE x_users SET profile_text = ? WHERE id = ?").run("Fallback profile", "creator-video");
+    const hookGeneration = 8_000_000_000_000;
+    sqlite.prepare("UPDATE public_build_state SET last_hook_at = ? WHERE id = 1").run(hookGeneration);
+    const buildGeneration = () => sqlite.prepare("SELECT requested_at FROM public_build_state WHERE id = 1").get().requested_at;
+    const buildBeforeVideo = buildGeneration();
     const wakesBefore = wakes.length;
     const queueBefore = sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n;
     race = true;
     const failed = await request(form());
     assert.equal(failed.status, 409, "changed question definition refuses the batch");
+    assert.equal(buildGeneration(), buildBeforeVideo, "snapshot race must not mark a build");
     for (const table of ["videos", "video_events", "video_members", "video_chapters", "video_softwares", "video_youtube_metadata", "video_custom_answers"]) {
       assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM " + table).get().n, 0);
     }
@@ -2088,6 +2140,7 @@ test("MIG-0645 U02al Hono: new video rows, provenance, queue and receipt are ato
     creatorRace = true;
     const staleCreator = await request(form());
     assert.equal(staleCreator.status, 409, "creator snapshot race refuses the atomic batch");
+    assert.equal(buildGeneration(), buildBeforeVideo, "creator race must not mark a build");
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM videos").get().n, 0);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE table_name = 'videos'").get().n, 0);
     assert.equal(wakes.length, wakesBefore);
@@ -2102,6 +2155,7 @@ test("MIG-0645 U02al Hono: new video rows, provenance, queue and receipt are ato
     assert.equal(pendingBody.kind, "committed_progress_pending");
     assert.equal(pendingBody.progress.stage, "complete");
     assert.equal(pendingBody.result.created.videos, 1);
+    assert.equal(buildGeneration(), hookGeneration + 1, "video creation advances the build generation");
     d1Budget.assertSince(createBudgetMark, "video creation", 3, 1);
     assert.equal(stats.reads - readsBefore, 3, "creator/catalog share the receipt and video-ID query");
     assert.equal(stats.batches, batchesBefore + 1);
@@ -2136,6 +2190,7 @@ test("MIG-0645 U02al Hono: new video rows, provenance, queue and receipt are ato
     assert.equal(replay.status, 200, JSON.stringify(await replay.clone().json()));
     assert.equal((await replay.json()).result.created.videos, 1);
     d1Budget.assertSince(createReplayBudgetMark, "video creation receipt replay", 3, 0);
+    assert.equal(buildGeneration(), hookGeneration + 1);
     assert.equal(stats.reads - replayReads, 3);
     assert.equal(stats.batches, batchesBefore + 1);
     assert.equal(wakes.length, wakesBefore + 2);
@@ -2463,9 +2518,11 @@ test("MIG-0645 U02al Hono: new video rows, provenance, queue and receipt are ato
     sqlite.prepare("DELETE FROM audit_logs WHERE id = ?").run("replacement-read-competing-proof");
     extraProofRows = 0;
 
+    const buildBeforeReplace = buildGeneration();
     replacementRace = true;
     const refused = await request(replacement.form());
     assert.equal(refused.status, 409, "concurrent unmanaged edit must refuse replacement");
+    assert.equal(buildGeneration(), buildBeforeReplace);
     assert.equal(sqlite.prepare("SELECT title FROM videos WHERE id = ?").get(video.id).title, "New video");
     assert.equal(sqlite.prepare("SELECT answer_text FROM video_custom_answers WHERE video_id = ?").get(video.id).answer_text, "Answer");
     assert.equal(wakes.length, beforeReplaceWakes);
@@ -2481,6 +2538,7 @@ test("MIG-0645 U02al Hono: new video rows, provenance, queue and receipt are ato
     const result = await accepted.json();
     assert.equal(result.kind, "committed_progress_pending");
     assert.equal(result.result.replaced.videos, 1);
+    assert.equal(buildGeneration(), buildBeforeReplace + 1, "replacement advances build generation exactly once");
     assert.equal(result.result.complete, true);
     assert.equal(stats.batches - beforeReplace, 1);
     assert.equal(stats.reads - beforeReplaceReads, 3, "receipt, support, entity and answer proofs share one D1 read");
@@ -2512,6 +2570,7 @@ test("MIG-0645 U02al Hono: new video rows, provenance, queue and receipt are ato
     const recovered = await request(replacement.form());
     assert.equal(recovered.status, 200, JSON.stringify(await recovered.clone().json()));
     d1Budget.assertSince(replacementReplayBudgetMark, "private replacement receipt replay", 3, 0);
+    assert.equal(buildGeneration(), buildBeforeReplace + 1);
     const recoveredBody = await recovered.json();
     assert.equal(recoveredBody.result.replaced.videos, 1);
     assert.equal(recoveredBody.result.complete, true);

@@ -1217,6 +1217,17 @@ function legacyImportRebuildQueueId(stepTargetId: string, targetIndex: number): 
   return "legacy_import_" + stepTargetId.replaceAll(":", "_") + "_" + targetIndex;
 }
 
+// MIG-0516: the import's deterministic Queue IDs and conflict policy are
+// retained. Record the public-build generation in that same audited batch,
+// including its exact-one change assertion; no additional pre-read.
+function legacyImportPublicBuildMark(db: ServerCoreDb) {
+  return db.run(sql`
+    UPDATE public_build_state
+    SET requested_at = MAX(requested_at + 1, last_hook_at + 1, ${Date.now()})
+    WHERE id = 1
+  `);
+}
+
 function parseJsonRecord(raw: unknown, message: string): Record<string, unknown> {
   if (typeof raw !== "string") return fixedFailure(message);
   try {
@@ -2075,8 +2086,9 @@ export async function legacyImportD1ApplyStep(
             requested_by_user_id = excluded.requested_by_user_id,
             updated_at = MAX(static_rebuild_queue.updated_at + 1, excluded.updated_at)
         `),
+        legacyImportPublicBuildMark(input.db),
       ],
-      expectedMutationChanges: [missing.length, 1],
+      expectedMutationChanges: [missing.length, 1, 1],
       audits: [
         {
           table_name: "x_users_import_batch",
@@ -2393,8 +2405,9 @@ export async function legacyImportD1ApplyStep(
             requested_by_user_id = excluded.requested_by_user_id,
             updated_at = MAX(static_rebuild_queue.updated_at + 1, excluded.updated_at)
         `),
+        legacyImportPublicBuildMark(input.db),
       ],
-      expectedMutationChanges: [1, ...(beforeEvent && beforeStaff.length > 0 ? [beforeStaff.length] : []), nextStaff.length, queueRows.length],
+      expectedMutationChanges: [1, ...(beforeEvent && beforeStaff.length > 0 ? [beforeStaff.length] : []), nextStaff.length, queueRows.length, 1],
       audits: [
         {
           table_name: "events",
@@ -2862,8 +2875,8 @@ export async function legacyImportD1ApplyStep(
             ...(replacement ? [buildLegacyVideoReplacementAssertion(input.db, replacement)] : []),
             ...(answerChanges?.proofs.length ? [buildLegacyAnswerReplacementAssertion(input.db, answerChanges)] : []),
           ],
-          mutationStatements: [...mutationPlan.map((entry) => entry.statement), queueMutation],
-          expectedMutationChanges: [...mutationPlan.map((entry) => entry.count), queueRows.length],
+          mutationStatements: [...mutationPlan.map((entry) => entry.statement), queueMutation, legacyImportPublicBuildMark(input.db)],
+          expectedMutationChanges: [...mutationPlan.map((entry) => entry.count), queueRows.length, 1],
           audits: [
             {
               table_name: "videos", target_id: video.id, operation: replacement ? "UPDATE" as const : "CREATE" as const,
