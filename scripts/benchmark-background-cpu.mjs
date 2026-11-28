@@ -1223,9 +1223,10 @@ export function parseArgs(args) {
   if (opts.probe && !opts.run) throw Error("--probe requires --run");
   if (opts.probe && opts.only === null) throw Error("--probe requires explicit --only measured jobs");
   if (opts.only !== null) {
+    // Empty IDs take precedence over duplicates, including "," and ",,".
+    if (opts.only.some(id => !id)) throw Error("--only requires nonempty measured job IDs");
     if (new Set(opts.only).size !== opts.only.length) throw Error("--only requires unique measured job IDs");
     for (const id of opts.only) {
-      if (!id) throw Error("--only requires nonempty measured job IDs");
       const job = jobById(id);
       if (!job) throw Error("unknown job: " + id);
       if (job.golden) throw Error("--only requires measured job IDs, not golden-only: " + id);

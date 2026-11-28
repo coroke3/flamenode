@@ -50,9 +50,17 @@ test("dry-run and run are explicitly exclusive, remote is rejected, each kind ha
   assert.throws(()=>parseArgs(["--run","--port","8789","--inspector-port","8789"]),/invalid local port/);
   assert.throws(()=>parseArgs([]),/exactly one/);
   assert.throws(()=>parseArgs(["--run","--dry-run"]),/exactly one/);
-  for (const selection of [",", ",score-recalc", "score-recalc,", "score-recalc,,cache-cleanup", "g18-golden", "score-recalc,g18-golden"]) {
-    assert.throws(() => parseArgs(["--run", "--only", selection]), /--only requires/);
-    assert.throws(() => parseArgs(["--run", "--probe", "--only", selection]), /--only requires/);
+  for (const mode of [["--dry-run"], ["--run"], ["--run", "--probe"]]) {
+    for (const selection of [",", ",,", ",score-recalc", "score-recalc,", "score-recalc,,cache-cleanup",
+      ",score-recalc,", "score-recalc,,score-recalc"]) {
+      assert.throws(() => parseArgs([...mode, "--only", selection]), /--only requires nonempty measured job IDs/);
+    }
+    for (const selection of ["score-recalc,score-recalc", "cache-cleanup,score-recalc,cache-cleanup"]) {
+      assert.throws(() => parseArgs([...mode, "--only", selection]), /--only requires unique measured job IDs/);
+    }
+    for (const selection of ["g18-golden", "score-recalc,g18-golden"]) {
+      assert.throws(() => parseArgs([...mode, "--only", selection]), /--only requires measured job IDs, not golden-only/);
+    }
   }
   assert.throws(() => parseArgs(["--run", "--probe"]), /--probe requires explicit --only/);
   assert.throws(() => parseArgs(["--run", "--only", "unknown-job"]), /unknown job/);
