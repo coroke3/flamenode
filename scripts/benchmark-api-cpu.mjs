@@ -2719,6 +2719,18 @@ export function requireBenchmarkControl(response, operation) {
   }
 }
 
+// Both independent resources must be released, even when the first close
+// fails. Preserve the first failure if both fail (including non-Error throws).
+export async function closeBenchmarkResources(first, second) {
+  try {
+    await first();
+  } catch (error) {
+    try { await second(); } catch {}
+    throw error;
+  }
+  await second();
+}
+
 async function createWranglerTarget(plan, opts) {
   const require = createRequire(path.join(REPO_ROOT, "package.json"));
   const wranglerBin = path.join(path.dirname(require.resolve("wrangler/package.json")), "bin", "wrangler.js");
@@ -2796,17 +2808,10 @@ async function createWranglerTarget(plan, opts) {
       }
     }
   };
-  const cleanup = async () => {
-    let stopError = null;
-    try { await stopWorker(); } catch (error) { stopError = error; }
+  const cleanup = () => closeBenchmarkResources(stopWorker, async () => {
     await sleep(1500);
-    try {
-      fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 300 });
-    } catch (error) {
-      try { console.error("warning: could not remove benchmark work directory: " + (error?.code ?? "unknown")); } catch {}
-    }
-    if (stopError) throw stopError;
-  };
+    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 300 });
+  });
 
   const ping = async () => {
     try {
@@ -3212,10 +3217,7 @@ export function createReplayTarget(inproc, wr) {
     setR2: inproc.setR2,
     record: (spec) => inproc.recordForReplay(spec),
     recordFirstRequest: inproc.recordFirstRequest,
-    close: async () => {
-      // Always release the SQLite recorder, even if workerd shutdown rejects.
-      try { await wr.close(); } finally { await inproc.close(); }
-    },
+    close: () => closeBenchmarkResources(() => wr.close(), () => inproc.close()),
   };
 }
 

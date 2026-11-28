@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
-  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance, finalizeBenchmarkCleanup,
+  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, createReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
@@ -1368,6 +1368,39 @@ test("MIG-0639: replay target preserves live workerd CPU profiler quantum", asyn
   const direct = [{ id: "route", agg: { verdict: "PASS" } }];
   assert.equal(await finalizeBenchmarkCleanup({ close() { throw Error("private direct error"); } }, direct), true);
   assert.equal(direct[0].agg.verdict, "STOP_EXCEPTION");
+  // The real Workerd cleanup uses this same two-resource primitive for
+  // process exit followed by temporary-directory deletion.
+  for (const firstFault of [null, Error("stop failed"), "non-Error stop failure"]) {
+    for (const secondFault of [null, Error("remove failed"), "non-Error remove failure"]) {
+      for (const asyncClose of [false, true]) {
+        const calls = [];
+        const make = (name, fault) => {
+          const close = () => { calls.push(name); if (fault !== null) throw fault; };
+          return asyncClose ? async () => close() : close;
+        };
+        const expected = firstFault ?? secondFault;
+        let caught = false;
+        try {
+          await closeBenchmarkResources(make("stop", firstFault), make("remove", secondFault));
+        } catch (error) {
+          caught = true;
+          assert.equal(error, expected);
+        }
+        assert.equal(caught, expected !== null);
+        assert.deepEqual(calls, ["stop", "remove"]);
+      }
+    }
+  }
+  // A falsy thrown value is still a failure, and the second rejection must
+  // not replace the original cause.
+  let nullCaught = false;
+  try {
+    await closeBenchmarkResources(() => { throw null; }, () => { throw Error("secondary"); });
+  } catch (error) {
+    nullCaught = true;
+    assert.equal(error, null);
+  }
+  assert.equal(nullCaught, true);
 });
 
 test("MIG-0639: strict quiet BASELINE includes profiler sampling resolution", () => {
