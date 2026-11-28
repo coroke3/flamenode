@@ -63,12 +63,31 @@ if (runUnderRootTsx(import.meta.url)) {
       { method: options.method ?? "GET", headers },
       { DB: d1, AUTH_SECRET: SECRET },
     );
-    const bytes = new Uint8Array(await res.arrayBuffer());
+    const statsAtHeaders = { ...d1.stats };
+    const chunkBytes = [];
+    let bytes;
+    if (options.observeChunks && res.body) {
+      const reader = res.body.getReader();
+      const chunks = [];
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) break;
+        chunkBytes.push(next.value.byteLength);
+        chunks.push(next.value);
+      }
+      bytes = Buffer.concat(chunks);
+    } else {
+      bytes = Buffer.from(await res.arrayBuffer());
+    }
+    const bodyText = bytes.toString("utf8");
     return {
       status: res.status,
       headers: res.headers,
-      body: parseBody(Buffer.from(bytes).toString("utf8")),
+      body: parseBody(bodyText),
+      bodyText,
       bodyBytes: bytes.byteLength,
+      chunkBytes,
+      statsAtHeaders,
       stats: d1.stats,
     };
   }
@@ -568,7 +587,7 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.ok(!Object.hasOwn(denied.body, "initialMembers"));
           assert.equal(denied.stats.writes, 0);
         }
-        const res = await call(path, "tok-root");
+        const res = await call(path, "tok-root", { observeChunks: true });
         assert.equal(res.headers.get("cache-control"), "private, no-store");
         assert.equal(res.stats.statements, 3);
         assert.equal(res.stats.writes, 0);
@@ -577,6 +596,14 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.deepEqual(storedMembers.all(videoId), beforeMembers);
         assert.deepEqual(storedChapters.all(videoId), beforeChapters);
         assert.equal(res.status, 200, `${kind}: valid complete edit snapshot must not become unavailable`);
+        assert.match(res.headers.get("content-type"), /^application\/json(?:;|$)/i);
+        assert.equal(res.bodyText, JSON.stringify(res.body), "exact JSON wire representation");
+        assert.deepEqual(res.stats, res.statsAtHeaders, "no D1 work after headers");
+        assert.ok(res.chunkBytes.length > 0);
+        assert.ok(res.chunkBytes.every(n => n > 0 && n <= limit), "bounded encoded chunks");
+        assert.equal(res.chunkBytes.reduce((sum, n) => sum + n, 0), res.bodyBytes);
+        assert.equal(res.bodyBytes > limit, aggregateOver, "complete snapshot retains aggregate size");
+        if (res.bodyBytes > limit) assert.ok(res.chunkBytes.length > 1, "oversized output must be streamed");
         const validated = AdminVideoMembersResponseSchema.parse(res.body);
         assert.equal(validated.video.id, videoId);
         assert.deepEqual(validated.initialMembers, expected, `${kind}: no partial replacement snapshot`);
@@ -656,8 +683,15 @@ if (runUnderRootTsx(import.meta.url)) {
           };
           const beforeMembers = readMembers.all(videoId);
           const beforeChapters = readChapters.all(videoId);
-          const res = await call(path, "tok-root", { d1 });
+          const res = await call(path, "tok-root", { d1, observeChunks: true });
           assert.equal(res.status, 200);
+          assert.match(res.headers.get("content-type"), /^application\/json(?:;|$)/i);
+          assert.equal(res.bodyText, JSON.stringify(res.body), "exact JSON wire representation");
+          assert.deepEqual(res.stats, res.statsAtHeaders, "no D1 work after headers");
+          assert.ok(res.chunkBytes.length > 0);
+          assert.ok(res.chunkBytes.every(n => n > 0 && n <= limit), "bounded encoded chunks");
+          assert.equal(res.chunkBytes.reduce((sum, n) => sum + n, 0), res.bodyBytes);
+          if (res.bodyBytes > limit) assert.ok(res.chunkBytes.length > 1, "oversized output must be streamed");
           assert.equal(res.headers.get("cache-control"), "private, no-store");
           assert.equal(res.stats.statements, 3);
           assert.equal(res.stats.writes, 0);
@@ -687,6 +721,28 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(res.bodyBytes > limit, kind === "cjk" && stage >= 2,
             "known aggregate overflow characterization; update when the output contract is fixed");
           receipts.push({ kind, stage, memberBytes, chapterBytes, responseBytes: res.bodyBytes, truncated: validated.truncated });
+          if (kind === "cjk" && stage === 3) {
+            const cancelD1 = createD1(sqlite);
+            const cancelled = await app.request("/api/admin-read" + path,
+              { method: "GET", headers: cookie("tok-root") },
+              { DB: cancelD1, AUTH_SECRET: SECRET });
+            assert.equal(cancelled.status, 200);
+            assert.equal(cancelled.headers.get("cache-control"), "private, no-store");
+            const beforeCancel = { ...cancelD1.stats };
+            assert.equal(beforeCancel.statements, 3);
+            assert.equal(beforeCancel.writes, 0);
+            assert.equal(beforeCancel.batches, 0);
+            const reader = cancelled.body.getReader();
+            try {
+              const first = await reader.read();
+              assert.equal(first.done, false);
+              assert.ok(first.value.byteLength > 0 && first.value.byteLength <= limit);
+            } finally {
+              await reader.cancel("fixture cancelled after first chunk");
+            }
+            assert.equal((await reader.read()).done, true);
+            assert.deepEqual(cancelD1.stats, beforeCancel, "no provider reads or writes after headers/cancel");
+          }
         }
       } finally {
         sqlite.exec("ROLLBACK TO issue924_xmerge; RELEASE issue924_xmerge");

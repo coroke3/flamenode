@@ -4,6 +4,7 @@ import { formatChapterTime } from "@flamenode/domain/video";
 import type { AppEnv } from "../../env.ts";
 import { stagePermissionJson, reviewSummarySql, type StageQuestion } from "../../lib/videoReviewSummaries.ts";
 import { isJsonColumnWithinBytes, parseJsonColumn } from "../personal/context.ts";
+import { adminReadJsonBody } from "./jsonBody.ts";
 
 // CURRENT: app/(admin)/admin/videos/[id]/page.tsx + src/lib/admin/videoReviewDetail.ts (fetchVideoReviewDetail)
 // + src/lib/admin/videoReviewAnswer.ts (formatVideoReviewAnswer) + videoModerationCases query.
@@ -215,5 +216,5 @@ export const adminVideoDetailRoutes = new Hono<AppEnv>().get("/:id", async (c) =
     truncated,
   };
 
-  return c.json(body);
+  return c.body(adminReadJsonBody(body), 200, { "Content-Type": "application/json; charset=UTF-8" });
 });

@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import type { AdminVideoMembersResponse, AdminVideoMemberInput } from "@flamenode/contracts";
 import type { AppEnv } from "../../env.ts";
+import { adminReadJsonBody } from "./jsonBody.ts";
 
 // CURRENT: app/(admin)/admin/videos/[id]/members/page.tsx.
 // D1: S2 budget <= 3 statements incl. session: statement 1 for video row, statement 2 for members with correlated chapters.
@@ -112,5 +113,5 @@ export const adminVideoMembersRoutes = new Hono<AppEnv>().get("/:id/members", as
     initialMembers,
   };
 
-  return c.json(body);
+  return c.body(adminReadJsonBody(body), 200, { "Content-Type": "application/json; charset=UTF-8" });
 });
