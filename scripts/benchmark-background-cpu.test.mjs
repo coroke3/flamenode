@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +10,7 @@ import {
   createStrictJobInputRecorder, createStrictJobInputReplay,
   captureStrictScoreDiagnostic, replayStrictScoreDiagnostic, scoreDiagnosticJobSource,
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
+  terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample,
 } from "./benchmark-background-cpu.mjs";
@@ -1563,6 +1564,23 @@ test("MIG-0610 T00b2: restricted score diagnostic captures and replays exact res
   await assert.rejects(captureStrictScoreDiagnostic({ ...identity("other"), db: makeDb(1).db, invoke }), /unsupported score/);
   await assert.rejects(captureStrictScoreDiagnostic({ ...identity("normal"), expectedSql: "SELECT 1", db: makeDb(1).db, invoke }), /identity/);
   await assert.rejects(captureStrictScoreDiagnostic({ ...identity("normal"), db: makeDb(0).db, invoke }), /output mismatch/);
+});
+
+test("MIG-0610 T00b2: score diagnostic migration supervises a native Linux process group", { skip: process.platform !== "linux" }, async () => {
+  await runScoreDiagnosticMigration(process.execPath, ["-e", "process.exit(0)"]);
+  await assert.rejects(runScoreDiagnosticMigration(process.execPath, ["-e", "process.exit(9)"]), /migration failed/);
+  await assert.rejects(runScoreDiagnosticMigration("/nonexistent/flamenode-score-test-executable", []), /spawn failed/);
+  await assert.rejects(runScoreDiagnosticMigration(process.execPath, ["-e", "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"], {timeoutMs:250}), /timed out/);
+  for (const timeoutMs of [0, -1, Infinity, 120001])
+    await assert.rejects(runScoreDiagnosticMigration(process.execPath, ["-e", "process.exit(0)"], {timeoutMs}), /invalid.*deadline/);
+  const child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], {detached:true,stdio:"ignore"});
+  try {
+    await new Promise((resolve,reject)=>{child.once("spawn",resolve);child.once("error",reject);});
+    const exit = new Promise(resolve=>child.once("exit",(code,signal)=>resolve({code,signal})));
+    await terminateScoreDiagnosticGroup(child);
+    assert.deepEqual(await exit,{code:null,signal:"SIGKILL"});
+    assert.throws(()=>process.kill(-child.pid,0),{code:"ESRCH"});
+  } finally { await terminateScoreDiagnosticGroup(child); }
 });
 
 test("MIG-0610 T00b2: score diagnostic wire reads bound actual UTF-8 bytes and cancel overflow", async () => {

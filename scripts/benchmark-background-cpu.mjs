@@ -1696,6 +1696,44 @@ function kill(child) {
   else { try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); } }
 }
 
+export async function terminateScoreDiagnosticGroup(child, timeoutMs = 5000) {
+  if (!child?.pid) return;
+  if (process.platform !== "linux" || !Number.isSafeInteger(child.pid) || child.pid <= 1
+      || !Number.isFinite(timeoutMs) || timeoutMs <= 0) throw Error("invalid score diagnostic process group");
+  try { process.kill(-child.pid, "SIGKILL"); }
+  catch (error) { if (error.code !== "ESRCH") throw error; }
+  const deadline = performance.now() + timeoutMs;
+  while (true) {
+    try { process.kill(-child.pid, 0); }
+    catch (error) { if (error.code === "ESRCH") return; throw error; }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw Error("score diagnostic target process group still present");
+    await sleep(Math.min(50, remaining));
+  }
+}
+
+export async function runScoreDiagnosticMigration(command, args, { cwd, timeoutMs = 120000 } = {}) {
+  if (process.platform !== "linux" || !Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 120000)
+    throw Error("invalid score diagnostic migration deadline");
+  const child = spawn(command, args, { cwd, detached: true, stdio: "ignore",
+    env: { ...process.env, WRANGLER_SEND_METRICS: "false" } });
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error("score diagnostic migration timed out")), timeoutMs);
+      // Keep the error handler installed after timeout so a late spawn error is handled.
+      child.once("error", () => { clearTimeout(timer); reject(Error("score diagnostic migration spawn failed")); });
+      child.once("exit", (code, signal) => {
+        clearTimeout(timer);
+        if (code === 0 && signal === null) resolve();
+        else reject(Error("score diagnostic migration failed"));
+      });
+    });
+  } finally {
+    // Even a successful parent exit is insufficient if its process group survives.
+    await terminateScoreDiagnosticGroup(child);
+  }
+}
+
 async function localTarget(worker, opts) {
   const require = createRequire(path.join(ROOT,"package.json"));
   const wranglerBin = path.join(path.dirname(require.resolve("wrangler/package.json")), "bin", "wrangler.js");
@@ -1704,27 +1742,19 @@ async function localTarget(worker, opts) {
   const buildTag=opts.scoreDiagnostic?randomUUID():"b0";
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "fn-background-bench-"));
   const state = path.join(workDir, "state");
-  const mig = await materializeD1CompatibleMigrations(path.join(ROOT,"migrations"));
+  let mig = opts.scoreDiagnostic ? null : await materializeD1CompatibleMigrations(path.join(ROOT,"migrations"));
   const toml = path.join(workDir, "wrangler.toml");
   const workerPath = path.join(workDir, "worker.mjs");
-  let child, socket, seq = 0, log = "", build = 0;
+  let child, socket, seq = 0, log = "", build = 0, spawnFailed = false;
   const pending = new Map();
   const cleanup = async () => {
     try { socket?.terminate(); } catch { /* ignore */ }
-    if(opts.scoreDiagnostic && child?.pid) {
-      // Linux-only: kill the dedicated group even if its parent exited.
-      // Failure to verify group disappearance invalidates the diagnostic.
-      try{process.kill(-child.pid,"SIGKILL");}catch(error){if(error.code!=="ESRCH")throw error;}
-      let gone=false;
-      for(let i=0;i<100;i++) {
-        try{process.kill(-child.pid,0);}catch(error){if(error.code==="ESRCH"){gone=true;break;}throw error;}
-        await sleep(50);
-      }
-      if(!gone)throw Error("score diagnostic target process group still present");
-    }else{kill(child);await sleep(1000);}
+    if(opts.scoreDiagnostic) await terminateScoreDiagnosticGroup(child);
+    else{kill(child);await sleep(1000);}
     fs.rmSync(workDir, {recursive:true, force:true, maxRetries:10, retryDelay:300});
   };
   try {
+    if (!mig) mig = await materializeD1CompatibleMigrations(path.join(ROOT,"migrations"));
     fs.writeFileSync(workerPath, wrapperSource(worker.entry, ROOT, JOBS.filter(j => j.worker === worker.id), buildTag, scoreSource));
     fs.writeFileSync(toml, [
       'name = "flamenode-background-bench-local"',
@@ -1739,22 +1769,31 @@ async function localTarget(worker, opts) {
       "[[kv_namespaces]]", 'binding = "KV"', 'id = "00000000-0000-0000-0000-000000000000"',
     ].join("\n"));
     progress("migrations apply (" + worker.id + ")");
-    const apply = spawnSync(process.execPath, [wranglerBin,"d1","migrations","apply","flamenode_db",
-      "--local","--config",toml,"--persist-to",state],
-      {cwd:workDir, encoding:"utf8", timeout:120000});
-    if (apply.status !== 0) throw Error("local D1 migration failed: "+String(apply.stderr).slice(-500));
+    const migrationArgs = [wranglerBin,"d1","migrations","apply","flamenode_db",
+      "--local","--config",toml,"--persist-to",state];
+    if (opts.scoreDiagnostic) {
+      await runScoreDiagnosticMigration(process.execPath, migrationArgs, {cwd:workDir});
+    } else {
+      const apply = spawnSync(process.execPath, migrationArgs, {cwd:workDir, encoding:"utf8", timeout:120000});
+      if (apply.status !== 0) throw Error("local D1 migration failed: "+String(apply.stderr).slice(-500));
+    }
     const base = "http://127.0.0.1:" + opts.port;
     child = spawn(process.execPath, [wranglerBin,"dev","--local","--config",toml,
       "--persist-to",state,"--port",String(opts.port),"--ip","127.0.0.1",
       "--inspector-port",String(opts.inspectorPort)], {
       cwd:workDir, env:{...process.env,WRANGLER_SEND_METRICS:"false"},stdio:["ignore","pipe","pipe"],detached:process.platform!=="win32" });
-    child.stdout.on("data", d => {log+=d.toString().slice(-400);});
-    child.stderr.on("data", d => {log+=d.toString().slice(-400);});
+    if (opts.scoreDiagnostic) child.on("error", () => { spawnFailed = true; });
+    const logChunk = d => {
+      log += d.toString().slice(-400);
+      if (opts.scoreDiagnostic) log = log.slice(-2000);
+    };
+    child.stdout.on("data", logChunk);
+    child.stderr.on("data", logChunk);
     progress("wrangler dev start (" + worker.id + ")");
     let ready = false;
     const startupDeadline=performance.now()+60000;
     for(let n=0;n<300;n++){
-      if(opts.scoreDiagnostic&&(performance.now()>=startupDeadline||child.exitCode!==null||child.signalCode!==null))break;
+      if(opts.scoreDiagnostic&&(spawnFailed||performance.now()>=startupDeadline||child.exitCode!==null||child.signalCode!==null))break;
       try{
         if(opts.scoreDiagnostic){
           const remaining=Math.max(1,Math.min(1000,Math.floor(startupDeadline-performance.now())));
@@ -1766,10 +1805,10 @@ async function localTarget(worker, opts) {
       if(ready)break;
       await sleep(150);
     }
-    if (!ready) throw Error("localhost Wrangler startup failed: "+log.slice(-500));
+    if (!ready || (opts.scoreDiagnostic && spawnFailed)) throw Error(opts.scoreDiagnostic ? "score diagnostic target startup failed" : "localhost Wrangler startup failed: "+log.slice(-500));
     if(opts.scoreDiagnostic){
       const request=async(route,body)=>{
-        if(child.exitCode!==null||child.signalCode!==null)throw Error("score diagnostic target exited");
+        if(spawnFailed||child.exitCode!==null||child.signalCode!==null)throw Error("score diagnostic target exited");
         const r=await fetch(base+route,{method:"POST",body,headers:{"content-type":"application/json"},
           signal:AbortSignal.timeout(30000),redirect:"error"});
         if(!r.ok){void r.body?.cancel().catch(() => {});throw Error("score diagnostic request failed: "+r.status);}
@@ -1841,7 +1880,7 @@ async function localTarget(worker, opts) {
     await cleanup();
     throw error;
   } finally {
-    fs.rmSync(mig.workspace,{recursive:true,force:true});
+    if (mig) fs.rmSync(mig.workspace,{recursive:true,force:true});
   }
 }
 /** A job sample is valid only if the real job ran its seeded input (see each job's check()). */
