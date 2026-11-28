@@ -1690,7 +1690,8 @@ export function cpuFromProfile(profile, initialResolutionMs = 0.1) {
   // No positive sampled time is missing measurement evidence, not zero CPU.
   // Positive idle-only sampling still supplies a valid zero-busy receipt.
   if (remainingUs === durationUs) throw new Error("CPU profiler returned no positive sampled time");
-  return {cpuMs, resolutionMs};
+  // An unobserved tail is uncertainty, not measured busy CPU.
+  return {cpuMs, resolutionMs: resolutionMs + remainingUs / 1000};
 }
 // Never substitute nominal sampler resolution for the observed largest
 // non-idle quantum. Validate before aggregate() can filter bad measurements.

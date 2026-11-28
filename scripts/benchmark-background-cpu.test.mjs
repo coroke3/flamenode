@@ -119,13 +119,13 @@ test("T04 budget compares max against 8ms with API judge's noise and resolution 
   assert.equal(limitRecommendation(0),null);
 });
 
-test("workerd V8 sampling ignores idle and counts actual busy-sample resolution", () => {
+test("workerd V8 sampling ignores idle and includes unsampled tail in resolution", () => {
   const {cpuMs,resolutionMs}=cpuFromProfile({
     nodes:[{id:1,callFrame:{functionName:"worker"}},{id:2,callFrame:{functionName:"(idle)"}}],
     startTime: 100, endTime: 1300, samples:[1,2,1],timeDeltas:[100,300,700],
   },0.1);
   assert.ok(Math.abs(cpuMs-0.8) < 1e-9);
-  assert.equal(resolutionMs,0.7);
+  assert.equal(resolutionMs,0.7 + 0.1);
   const valid = { nodes: [{ id: 1, callFrame: { functionName: "work" } },
     { id: 2, callFrame: { functionName: "(idle)" } }], startTime: 10, endTime: 510, samples: [1,2], timeDeltas: [100,300] };
   for (const invalid of [null, {}, {...valid,samples:[],timeDeltas:[]},
@@ -143,7 +143,7 @@ test("workerd V8 sampling ignores idle and counts actual busy-sample resolution"
   ]) assert.throws(() => cpuFromProfile(invalid), /malformed CPU profile/);
   for (const invalid of [-1,NaN,Infinity,"0.1"]) assert.throws(() => cpuFromProfile(valid, invalid), /malformed CPU profile/);
   assert.deepEqual(cpuFromProfile({...valid,endTime:100010,samples:[2],timeDeltas:[100000]}), {cpuMs:0,resolutionMs:0.1});
-  assert.deepEqual(cpuFromProfile({...valid,startTime:Number.MAX_SAFE_INTEGER-500,endTime:Number.MAX_SAFE_INTEGER}), {cpuMs:0.1,resolutionMs:0.1});
+  assert.deepEqual(cpuFromProfile({...valid,startTime:Number.MAX_SAFE_INTEGER-500,endTime:Number.MAX_SAFE_INTEGER}), {cpuMs:0.1,resolutionMs:0.1 + 0.1});
   for (const duration of [0, 1, 1000, Number.MAX_SAFE_INTEGER]) {
     for (const samples of [[1], [2], [1,2,1]]) {
       assert.throws(() => cpuFromProfile({...valid,startTime:0,endTime:duration,samples,timeDeltas:samples.map(()=>0)}),
@@ -151,8 +151,8 @@ test("workerd V8 sampling ignores idle and counts actual busy-sample resolution"
     }
   }
   for (const floor of [0,0.1,0.5,2]) {
-    assert.deepEqual(cpuFromProfile({...valid,samples:[1,2,1],timeDeltas:[0,1,0]},floor), {cpuMs:0,resolutionMs:floor});
-    assert.deepEqual(cpuFromProfile({...valid,samples:[2,1,2],timeDeltas:[0,1,0]},floor), {cpuMs:0.001,resolutionMs:Math.max(floor,0.001)});
+    assert.deepEqual(cpuFromProfile({...valid,samples:[1,2,1],timeDeltas:[0,1,0]},floor), {cpuMs:0,resolutionMs:floor + 0.499});
+    assert.deepEqual(cpuFromProfile({...valid,samples:[2,1,2],timeDeltas:[0,1,0]},floor), {cpuMs:0.001,resolutionMs:Math.max(floor,0.001) + 0.499});
   }
   for (const reply of [null,{}, {id:1,error:{},result:{}},{id:1,result:null},{id:1,result:[]},{id:"1",result:{}}])
     assert.throws(() => requireBackgroundInspectorResult(reply,"Profiler.start"), /invalid inspector receipt/);
@@ -165,6 +165,29 @@ test("workerd V8 sampling ignores idle and counts actual busy-sample resolution"
   const fast = rows.map(r=>({...r,cpuMs:1,resolutionMs:0.1}));
   assert.equal(aggregateBackgroundSamples(fast,0.1,0.1).verdict,"PASS");
   assert.equal(aggregateBackgroundSamples(fast,0.1,7).verdict,"INCONCLUSIVE");
+  const idleTail = cpuFromProfile({...valid,endTime:10010,samples:[2],timeDeltas:[100]});
+  assert.deepEqual(idleTail, {cpuMs:0,resolutionMs:0.1 + 9.9});
+  const tailRows = fast.map((r,i)=>i===0 ? {...r,...idleTail} : r);
+  const tailSummary = aggregateBackgroundSamples(tailRows,0.1,0.1);
+  assert.equal(tailSummary.resolutionMs,10);
+  assert.equal(tailSummary.overallMax,1);
+  assert.equal(tailSummary.verdict,"INCONCLUSIVE");
+  assert.equal(aggregateBackgroundSamples(fast,0.1,idleTail.resolutionMs).verdict,"INCONCLUSIVE");
+  const nearProfile = {...valid,endTime:8010,samples:Array(78).fill(1),timeDeltas:Array(78).fill(100)};
+  const near = cpuFromProfile(nearProfile);
+  const zeroTail = cpuFromProfile({...nearProfile,endTime:7810});
+  assert.ok(Math.abs(near.cpuMs - 7.8) < 1e-9);
+  assert.equal(near.cpuMs,zeroTail.cpuMs);
+  assert.equal(near.resolutionMs,0.1 + 0.2);
+  assert.equal(zeroTail.resolutionMs,0.1);
+  for (const kind of ["normal","limit","invalid","cold"]) {
+    const withReceipt = receipt => fast.map((r,i)=>i===fast.findIndex(row=>row.kind===kind) ? {...r,...receipt} : r);
+    assert.equal(aggregateBackgroundSamples(withReceipt(zeroTail),0.1,0.1).verdict,"PASS");
+    const summary = aggregateBackgroundSamples(withReceipt(near),0.1,0.1);
+    assert.equal(summary.overallMax,near.cpuMs);
+    assert.equal(summary.kinds[kind].max,near.cpuMs);
+    assert.equal(summary.verdict,"INCONCLUSIVE");
+  }
   for (const broken of [{cpuMs:NaN},{cpuMs:-1},{resolutionMs:NaN},{resolutionMs:0}])
     assert.throws(() => aggregateBackgroundSamples([...fast,{...fast[0],...broken}],0.1,0.1), /invalid background measurement receipt/);
   assert.throws(() => aggregateBackgroundSamples(fast,0.1,NaN), /invalid background measurement receipt/);
