@@ -81,6 +81,11 @@ export async function loadAdminVideos(
   const data = parsed.data;
   // Privileged lists must belong to the exact search scope. The event offset
   // changes only option rows, NEVER the private video result or its paging.
+  // Match adminRead/videos.ts GROUPS and STATUSES: a response echo alone
+  // cannot establish that each row belongs to the requested status group.
+  // Unfiltered legacy status values and optional review metadata stay valid.
+  const expectedRowStatus = filters.status === "review" ? "pending"
+    : filters.status === "closed" ? "voided" : filters.status;
   const validScope = (value: AdminVideosResponse): boolean =>
     value.q === filters.q && value.status === filters.status &&
     value.event === filters.event && value.paging.page === filters.page &&
@@ -92,9 +97,11 @@ export async function loadAdminVideos(
     value.videos.length <= Math.max(0, value.paging.total -
       (filters.page - 1) * ADMIN_VIDEO_PAGE_SIZE) &&
     new Set(value.videos.map(video => video.id)).size === value.videos.length &&
-    value.videos.every(video => video.review === undefined ||
-      (Number.isSafeInteger(video.review.required_unanswered_count) &&
-        video.review.required_unanswered_count >= 0));
+    value.videos.every(video =>
+      (!expectedRowStatus || video.status === expectedRowStatus) &&
+      (video.review === undefined ||
+        (Number.isSafeInteger(video.review.required_unanswered_count) &&
+          video.review.required_unanswered_count >= 0)));
   const firstPaging = data.eventOptionsPaging;
   if (!validScope(data) || data.events.length > 100 ||
       new Set(data.events.map(event => event.id)).size !== data.events.length ||

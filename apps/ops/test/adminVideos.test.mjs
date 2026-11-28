@@ -185,6 +185,52 @@ test("MIG-0729 U01: remaining-page bound and safe review counts apply to both ev
   assert.equal(calls, 2);
 });
 
+test("MIG-0729 U01: each video must belong to the echoed visibility filter", async () => {
+  const statuses = ["pending", "public", "private", "voided", "legacy", "", "PUBLIC"];
+  for (const [filter, expected] of [
+    ["review", "pending"], ["pending", "pending"], ["public", "public"],
+    ["private", "private"], ["closed", "voided"], ["voided", "voided"],
+    ["", null], ["all", null], ["constructor", null],
+  ]) {
+    const search = "?status=" + encodeURIComponent(filter);
+    for (const status of statuses) {
+      let calls = 0;
+      const body = { ...fixture, q: "", status: expected === null ? "" : filter, event: "",
+        paging: { page: 1, pageSize: 50, total: 1 },
+        videos: [{ ...fixture.videos[0], status, review: undefined }],
+        reviewSummaries: "not_requested" };
+      const result = await loadAdminVideos(async () => { calls++; return json(body); }, search);
+      assert.equal(result.status, expected === null || status === expected ? "ok" : "unavailable",
+        filter + ":" + status);
+      assert.equal(calls, 1);
+    }
+  }
+  // Reject the whole mixed list rather than dropping the row and leaving
+  // misleading totals or enabling the extra event-options fetch.
+  const search = "?status=review";
+  const first = { ...fixture, q: "", event: "",
+    paging: { page: 1, pageSize: 50, total: 2 },
+    videos: [fixture.videos[0]],
+    events: Array.from({ length: 100 }, (_, i) => ({ id: "event-" + i, title: "Event " + i })),
+    eventOptionsPaging: { offset: 0, hasMore: true } };
+  const mixed = [fixture.videos[0], { ...fixture.videos[0], id: "wrong", status: "private" }];
+  let calls = 0;
+  assert.deepEqual(await loadAdminVideos(async () => { calls++; return json({ ...first, videos: mixed }); }, search),
+    { status: "unavailable" });
+  assert.equal(calls, 1);
+  calls = 0;
+  const second = { ...first, events: [{ id: "event-100", title: "Event 100" }],
+    eventOptionsPaging: { offset: 100, hasMore: false } };
+  assert.deepEqual(await loadAdminVideos(async () => json(++calls === 1
+    ? first : { ...second, videos: mixed }), search), { status: "unavailable" });
+  assert.equal(calls, 2);
+  calls = 0;
+  const valid = await loadAdminVideos(async () => json(++calls === 1 ? first : second), search);
+  assert.equal(valid.status, "ok");
+  assert.equal(valid.data.events.length, 101);
+  assert.equal(calls, 2);
+});
+
 test("MIG-0729 U01: invalid private response fails closed, including malformed paging", async () => {
   assert.deepEqual(await loadAdminVideos(async () => json({ ...fixture, videos: "not-an-array" }), ""),
     { status: "unavailable" });
