@@ -134,6 +134,13 @@ async function readBoundedErrorJson(response: Response, signal?: AbortSignal): P
   }
 }
 
+// Unconsumed responses may retain a live stream. Cleanup is best-effort and
+// must never delay or replace the authoritative HTTP/abort classification.
+function discardResponseBody(response: Response): void {
+  try { void response.body?.cancel().catch(() => undefined); }
+  catch { /* A cleanup failure cannot change the request result. */ }
+}
+
 async function submit(
   fetchFn: OpsFetch,
   form: FormData,
@@ -149,15 +156,23 @@ async function submit(
       signal,
       // No content-type: browser generates the FormData multipart boundary.
     });
-    if (signal?.aborted) return { status: "unavailable" };
-    if (response.status === 401) return { status: "anonymous" };
-    if (response.status === 403) return { status: "forbidden" };
-    if (response.status === 404) return { status: "notFound" };
-    if (response.status === 501) return { status: "unsupported" };
+    if (signal?.aborted) {
+      discardResponseBody(response);
+      return { status: "unavailable" };
+    }
     const mode = form.get("mode");
     const knownError = (mode === "apply" && (response.status === 409 || response.status === 503)) ||
       (mode === "preview" && (response.status === 413 || response.status === 422));
-    if (response.status !== 200 && !knownError) return { status: "unavailable" };
+    if (response.status !== 200 && !knownError) {
+      discardResponseBody(response);
+      switch (response.status) {
+        case 401: return { status: "anonymous" };
+        case 403: return { status: "forbidden" };
+        case 404: return { status: "notFound" };
+        case 501: return { status: "unsupported" };
+        default: return { status: "unavailable" };
+      }
+    }
     const parsed: unknown = response.status === 200
       ? await response.json()
       : await readBoundedErrorJson(response, signal);

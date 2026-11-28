@@ -543,3 +543,60 @@ test("MIG-0737 U02: error receipt UTF-8 splits and byte-limit cleanup remain fai
     }
   }
 });
+
+test("MIG-0737 U02: ignored and late-aborted response bodies are discarded without changing outcomes", { timeout: 5000 }, async () => {
+  const statuses = { 401: "anonymous", 403: "forbidden", 404: "notFound", 501: "unsupported" };
+  for (const mode of ["preview", "apply"]) {
+    const invoke = async (response, controller, lateAbort = false) => {
+      let calls = 0;
+      const fetchFn = async (_, init) => {
+        calls++;
+        assert.equal(init.body.get("mode"), mode);
+        assert.equal(init.signal, controller.signal);
+        if (lateAbort) controller.abort();
+        return response;
+      };
+      const out = mode === "preview"
+        ? await previewLegacyImport(fetchFn, new FormData(), [file], [], controller.signal, now)
+        : await applyLegacyImportStep(fetchFn, credential, now, controller.signal);
+      assert.equal(calls, 1);
+      return out;
+    };
+    const ignored = [401, 403, 404, 501, 400, 423, 429, 500,
+      ...(mode === "preview" ? [409, 503] : [413, 422])];
+    for (const lateAbort of [false, true]) {
+      for (const code of lateAbort ? [200, 403, mode === "preview" ? 422 : 409] : ignored) {
+        for (const cleanup of ["resolve", "reject", "pending"]) {
+          let pulls = 0, cancelled = 0;
+          const stream = new ReadableStream({
+            pull(c) { pulls++; c.close(); },
+            cancel() {
+              cancelled++;
+              if (cleanup === "reject") return Promise.reject(new Error("cancel failed"));
+              if (cleanup === "pending") return new Promise(() => {});
+            },
+          }, { highWaterMark: 0 });
+          const response = new Response(stream, { status: code });
+          const out = await invoke(response, new AbortController(), lateAbort);
+          assert.deepEqual(out, { status: lateAbort ? "unavailable" : statuses[code] ?? "unavailable" });
+          assert.equal(cancelled, 1);
+          assert.equal(pulls, 0);
+          assert.equal(response.body.locked, false);
+        }
+      }
+    }
+    for (const code of [204, 401]) {
+      assert.deepEqual(await invoke(new Response(null, { status: code }), new AbortController()),
+        { status: statuses[code] ?? "unavailable" });
+    }
+    const locked = new Response(new ReadableStream({}, { highWaterMark: 0 }), { status: 403 });
+    const reader = locked.body.getReader();
+    try {
+      assert.deepEqual(await invoke(locked, new AbortController()), { status: "forbidden" });
+      assert.equal(locked.body.locked, true);
+    } finally { reader.releaseLock(); }
+    const throwing = new Response(new ReadableStream({}, { highWaterMark: 0 }), { status: 403 });
+    Object.defineProperty(throwing.body, "cancel", { value() { throw new Error("cleanup failed"); } });
+    assert.deepEqual(await invoke(throwing, new AbortController()), { status: "forbidden" });
+  }
+});
