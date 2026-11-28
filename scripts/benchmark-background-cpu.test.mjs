@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,7 +13,7 @@ import {
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource,
-  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples,
+  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden,
 } from "./benchmark-background-cpu.mjs";
 import { judge, summarize, MIN_SAMPLES } from "./benchmark-api-cpu.mjs";
 
@@ -1858,4 +1859,54 @@ test("MIG-0610 T00b2: baseline and D1 calibration reject every invalid ok receip
       { resolutionMs: 0 }, { resolutionMs: NaN }, { responseText: null },
     ]) await run(i, r => ({ ...r, ...delta }));
   }
+});
+
+test("MIG-0610 T00b2: G18 golden distinguishes repeatability from baseline and validates both receipts", async () => {
+  const expected = "6073f44d80fceb3e694ee68b1574b219cb07ec82942b0136ba8cbc7dc66fcc3d";
+  const ids = [46, 59, 6, 49, 57, 29, 28, 42, 26, 48, 54, 11, 47, 52, 12, 38, 50, 9, 2, 8]
+    .map(i => "g18-video-" + String(i).padStart(2, "0"));
+  const enqueue = { target_type: "top_nostalgic", target_id: "global", reason: "nostalgic_daily_shuffle", priority: "normal" };
+  const makeResult = (selected = ids) => {
+    const payload = { seed: 609, now: 1760000000, selectionDay: "2025-10-09", isNew: true, ids: selected, enqueue };
+    return { added: 1, hash: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
+      selectionDay: payload.selectionDay, ids: selected, enqueue };
+  };
+  const good = makeResult();
+  assert.equal(good.hash, expected);
+  const changed = makeResult([...ids].reverse());
+  assert.notEqual(changed.hash, expected);
+  const receipt = result => {
+    const responseText = JSON.stringify({ ok: true, outbound: 0, d1: 1, result });
+    return { status: 200, responseText, bytes: responseText.length, cpuMs: 1, resolutionMs: 0.1 };
+  };
+  const run = async (rows, deterministic, matchesBaseline) => {
+    const calls = [];
+    const actual = await measureG18Golden({
+      async seed(spec) { assert.equal(spec.kv["static:top_nostalgic_shuffle_day"], null); calls.push("seed"); },
+      async run(spec) {
+        assert.deepEqual(spec, { path: "/__bench/job?job=g18-golden&kind=normal", body: "{}" });
+        calls.push("run"); return rows[calls.length / 2 - 1];
+      },
+    });
+    assert.deepEqual(calls, ["seed", "run", "seed", "run"]);
+    assert.equal(actual.deterministic, deterministic);
+    assert.equal(actual.matchesBaseline, matchesBaseline);
+    assert.equal(actual.expectedHash, expected);
+    return actual;
+  };
+  assert.equal((await run([receipt(good), receipt(good)], true, true)).hash, expected);
+  assert.equal((await run([receipt(changed), receipt(changed)], true, false)).hash, changed.hash);
+  await run([receipt(good), receipt(changed)], false, false);
+  const faults = [
+    { ...receipt(good), status: 503 }, { ...receipt(good), bytes: 0 },
+    { ...receipt(good), responseText: "{", bytes: 1 }, { ...receipt(good), cpuMs: NaN },
+    { ...receipt(good), resolutionMs: 0 },
+    receipt({ ...good, hash: "f".repeat(64) }), receipt({ ...changed, hash: expected }),
+    receipt({ ...good, ids: "x".repeat(20) }), receipt({ ...good, ids: Array(20).fill(ids[0]) }),
+    receipt({ ...good, ids: [...ids.slice(0, 19), "g18-video-99"] }),
+    receipt({ ...good, selectionDay: "2025-10-10" }), receipt({ ...good, enqueue: null }),
+    receipt({ ...good, enqueue: { ...enqueue, priority: "high" } }), receipt({ ...good, added: 0 }),
+  ];
+  for (const fault of faults) for (const rows of [[fault, receipt(good)], [receipt(good), fault], [fault, fault]])
+    await run(rows, false, false);
 });

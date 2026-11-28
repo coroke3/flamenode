@@ -1903,6 +1903,39 @@ function validBackgroundReceipt(r) {
     && Number.isFinite(r.resolutionMs) && r.resolutionMs >= 0.1;
 }
 
+export const G18_BASELINE_HASH = "6073f44d80fceb3e694ee68b1574b219cb07ec82942b0136ba8cbc7dc66fcc3d";
+
+function validG18GoldenResult(result) {
+  if (!result || result.selectionDay !== "2025-10-09" || !Array.isArray(result.ids)
+    || result.ids.length !== 20 || new Set(result.ids).size !== 20
+    || result.ids.some(id => typeof id !== "string" || !/^g18-video-(?:0[1-9]|[1-5][0-9]|60)$/.test(id))
+    || result.enqueue?.target_type !== "top_nostalgic" || result.enqueue?.target_id !== "global"
+    || result.enqueue?.reason !== "nostalgic_daily_shuffle" || result.enqueue?.priority !== "normal"
+    || typeof result.hash !== "string") return false;
+  // The fixed fixture always starts without a previous selection. Recompute the
+  // digest from the returned payload, not just two identical hash strings.
+  const payload = JSON.stringify({ seed: 609, now: 1760000000, selectionDay: result.selectionDay,
+    isNew: true, ids: result.ids, enqueue: result.enqueue });
+  return result.hash === createHash("sha256").update(payload).digest("hex");
+}
+
+export async function measureG18Golden(target) {
+  const golden = jobById("g18-golden"), runs = [];
+  for (let i = 0; i < 2; i++) {
+    await target.seed(golden.seed("normal"));
+    const r = await target.run({ path: "/__bench/job?job=g18-golden&kind=normal", body: "{}" });
+    const result = validBackgroundReceipt(r) && validateJobSample(golden, "normal", r.status, r.responseText)
+      ? JSON.parse(r.responseText).result : null;
+    runs.push(validG18GoldenResult(result) ? result : null);
+  }
+  const deterministic = Boolean(runs[0] && runs[1] && runs[0].hash === runs[1].hash);
+  // Reproducible but changed output is not the recorded T01b baseline.
+  const matchesBaseline = deterministic && runs[0].hash === G18_BASELINE_HASH;
+  return deterministic
+    ? { ...runs[0], runs: 2, deterministic, matchesBaseline, expectedHash: G18_BASELINE_HASH, seed: 609, nowSec: 1760000000 }
+    : { deterministic, matchesBaseline, expectedHash: G18_BASELINE_HASH, runs };
+}
+
 // No-op and D1 calibration routes both return exactly the literal "ok".
 export async function measureOkSamples(target, spec, warmup, samples, label) {
   const rows = [];
@@ -2084,15 +2117,7 @@ export async function main(args) {
         }
       }
       await measureJobs(target, w, opts, noiseMs, baselineResolutionMs, jobResults);
-      if (w.id === "content" && !opts.only) {
-        const golden = jobById("g18-golden"), runs = [];
-        for (let i = 0; i < 2; i++) {
-          await target.seed(golden.seed("normal"));
-          const r = await target.run({ path: "/__bench/job?job=g18-golden&kind=normal", body: "{}" });
-          runs.push(validateJobSample(golden, "normal", r.status, r.responseText) ? JSON.parse(r.responseText).result : null);
-        }
-        g18 = runs[0] && runs[1] && runs[0].hash === runs[1].hash ? { ...runs[0], runs: 2, deterministic: true, seed: 609, nowSec: 1760000000 } : { deterministic: false, runs };
-      }
+      if (w.id === "content" && !opts.only) g18 = await measureG18Golden(target);
     } finally { await target.cleanup(); }
   }
   if (opts.probe) return;
