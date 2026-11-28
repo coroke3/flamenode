@@ -800,6 +800,86 @@ test("SEC-558: rejected read-only statements do not inflate the remote statement
   assert.equal(counter.n, 1, "unsafe statements must also leave the remote statement counter unchanged");
 });
 
+test("SEC-558: snapshot read budget counts executions, not preparations or reused binds", async () => {
+  const { openD1HttpReader } = await import("../apps/site/scripts/readPublicData.ts");
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec("CREATE TABLE budget_fixture (id INTEGER PRIMARY KEY); INSERT INTO budget_fixture VALUES (1), (2)");
+    const before = sqlite.prepare("SELECT total_changes() AS n").get().n;
+    const log = [];
+    const reader = openD1HttpReader({
+      accountId: "a".repeat(32), databaseId: "b".repeat(32), token: "fixture-token", maxStatements: 200,
+      fetchFn: async (_url, init) => {
+        const { sql, params } = JSON.parse(init.body);
+        log.push({ sql, params });
+        const results = sqlite.prepare(sql).all(...params);
+        return new Response(JSON.stringify({ success: true, result: [{ success: true, results }] }));
+      },
+    });
+    const counter = { n: 0 };
+    const guarded = limitedDb(reader.db, counter, 3);
+    const sql = "SELECT id FROM budget_fixture WHERE id = ?";
+    const original = guarded.prepare(sql).bind(1);
+    const rebound = original.bind(2);
+    guarded.prepare("SELECT 1").bind();
+    assert.equal(counter.n, 0);
+    assert.equal(reader.statements(), 0);
+    assert.deepEqual(log, []);
+    const results = await Promise.allSettled([original.all(), rebound.all(), original.all(), rebound.all()]);
+    assert.deepEqual(results.slice(0, 3).map(r => r.status === "fulfilled" ? r.value.results : null), [[{ id: 1 }], [{ id: 2 }], [{ id: 1 }]]);
+    assert.equal(results[3].status, "rejected");
+    assert.match(String(results[3].reason), /request budget of 3 statements exceeded/);
+    assert.deepEqual(log, [1, 2, 1].map(id => ({ sql, params: [id] })));
+    assert.equal(counter.n, 3);
+    assert.equal(reader.statements(), 3);
+    await assert.rejects(original.all(), /request budget of 3 statements exceeded/);
+    assert.throws(() => guarded.prepare("SELECT 2"), /request budget of 3 statements exceeded/);
+    assert.equal(log.length, 3);
+    assert.equal(counter.n, 3);
+    assert.equal(reader.statements(), 3);
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, before);
+    assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check, "ok");
+  } finally { sqlite.close(); }
+});
+
+test("SEC-558: terminal budget accounts failed reads and leaves local tracking available", async () => {
+  const { openD1HttpReader } = await import("../apps/site/scripts/readPublicData.ts");
+  const scratch = new DatabaseSync(":memory:");
+  try {
+    scratch.exec("CREATE TABLE static_artifacts (id INTEGER PRIMARY KEY); INSERT INTO static_artifacts VALUES (7)");
+    const log = [];
+    const reader = openD1HttpReader({
+      accountId: "a".repeat(32), databaseId: "b".repeat(32), token: "fixture-token", maxStatements: 200,
+      fetchFn: async (_url, init) => {
+        const query = JSON.parse(init.body);
+        log.push(query);
+        if (log.length === 1) throw new Error("synthetic network failure");
+        return new Response(JSON.stringify({ success: true, result: [{ success: true, results: [{ id: query.params[0] }] }] }));
+      },
+    });
+    const counter = { n: 0 };
+    const routed = overlayDb(limitedDb(reader.db, counter, 2), d1(scratch));
+    const read = routed.prepare("SELECT ? AS id");
+    read.bind(1);
+    await assert.rejects(read.first(), /D1 API request failed/);
+    assert.equal(counter.n, 1);
+    assert.equal(reader.statements(), 1);
+    assert.deepEqual(await read.bind(2).first(), { id: 2 });
+    assert.equal(counter.n, 2);
+    assert.equal(reader.statements(), 2);
+    await assert.rejects(read.all(), /request budget of 2 statements exceeded/);
+    assert.throws(() => routed.prepare("SELECT 3"), /request budget of 2 statements exceeded/);
+    assert.deepEqual(log, [1, 2].map(id => ({ sql: "SELECT ? AS id", params: [id] })));
+    assert.equal((await routed.prepare("SELECT id FROM static_artifacts").bind().all()).results[0].id, 7);
+    await routed.prepare("UPDATE static_artifacts SET id=? WHERE id=?").bind(8, 7).run();
+    assert.equal(scratch.prepare("SELECT id FROM static_artifacts").get().id, 8);
+    assert.equal(counter.n, 2);
+    assert.equal(reader.statements(), 2);
+    assert.equal(log.length, 2);
+    assert.equal(scratch.prepare("PRAGMA quick_check").get().quick_check, "ok");
+  } finally { scratch.close(); }
+});
+
 test("MIG-0509 regression: batched snapshot budget cannot be disabled by invalid numbers", async () => {
   // Reject at entry, before touching a D1 reader or opening the local scratch DB.
   let attemptedReads = 0;

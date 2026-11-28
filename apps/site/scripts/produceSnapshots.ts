@@ -175,17 +175,33 @@ function countingDb(db: D1Like, counter: { n: number }): D1Like {
 /** Fixed part of a batched run is about 45 statements; creators add about 3 per `creatorsPerQuery` plus profile chunks. */
 export const DEFAULT_MAX_REMOTE_STATEMENTS = MAX_D1_HTTP_STATEMENTS_OVERRIDE;
 
-/** Counts statements sent to the read-only reader, refuses anything that is not a single SELECT/WITH and enforces the cap. */
+/** Counts terminal read attempts, refuses anything that is not a single SELECT/WITH and enforces the cap. */
 export function limitedDb(db: D1Like, counter: { n: number }, max: number): D1Like {
+  const assertBudget = () => {
+    if (counter.n >= max) throw new Error(`read-only reader: request budget of ${max} statements exceeded`);
+  };
+  type ReadStatement = {
+    bind(...values: unknown[]): ReadStatement;
+    all(): Promise<{ results?: unknown[] }>;
+  };
   return {
     prepare(sql: string) {
       if (!isReadOnlyStatement(sql)) {
         throw new Error("read-only reader: only a single SELECT/WITH may reach the database");
       }
-      // A rejected preparation must not count as a statement sent to the DB.
-      if (counter.n >= max) throw new Error(`read-only reader: request budget of ${max} statements exceeded`);
-      counter.n += 1;
-      return db.prepare(sql);
+      assertBudget();
+      const statement = (params: unknown[] = []): ReadStatement => ({
+        bind: (...values) => statement(values),
+        async all() {
+          // Preparing or binding is not a send. Reserve one attempt before the
+          // underlying call, including on repeated and concurrent executions.
+          assertBudget();
+          counter.n += 1;
+          const bound = db.prepare(sql).bind(...params) as { all(): Promise<{ results?: unknown[] }> };
+          return bound.all();
+        },
+      });
+      return statement();
     },
   };
 }
