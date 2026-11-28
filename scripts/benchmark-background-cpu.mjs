@@ -6,6 +6,7 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1268,10 +1269,115 @@ export const SYNTHETIC_RESPONDER = `(url, init) => {
  * Ephemeral Worker generated as a file. It imports the entry only after
  * assigning fetch's fail-closed trap, and only exposes localhost bench routes.
  */
-export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0") {
+// T00b2 restricted local-only score diagnostic. Do not alter production
+// imports or global Date. Fail closed on any drift in the pinned job source.
+const SCORE_DIAGNOSTIC_SOURCE_BLOB = "c4294048c025b42e441e6543b709b20ff91c7ad6";
+export function scoreDiagnosticJobSource(source, rootDir = ROOT) {
+  if (typeof source !== "string") throw Error("missing score diagnostic source");
+  const bytes = Buffer.from(source, "utf8");
+  const blob = createHash("sha1").update("blob " + bytes.length + "\0").update(bytes).digest("hex");
+  if (blob !== SCORE_DIAGNOSTIC_SOURCE_BLOB) throw Error("score diagnostic source drift");
+  const signature = "export async function recalcScoreBatch(\n  env: Env,\n  signal?: AbortSignal,\n): Promise<ScoreBatchResult> {";
+  const start = source.indexOf(signature);
+  if (start < 0 || source.indexOf(signature, start + 1) !== -1)
+    throw Error("score diagnostic signature drift");
+  const body = source.slice(start + signature.length);
+  const clock = "Math.floor(Date.now() / 1000)";
+  if (body.split(clock).length !== 2) throw Error("score diagnostic clock drift");
+  const sql = body.match(/\x60(UPDATE videos[\s\S]*?)\x60/);
+  if (!sql) throw Error("score diagnostic SQL drift");
+  const resolve = p => JSON.stringify(path.join(rootDir, p).replaceAll("\\", "/"));
+  return {
+    sql: sql[1],
+    // Actual pinned function body; only signature and its single logical
+    // clock expression are rewritten. Native imports and abort guard remain.
+    source: [
+      "import { safeErrorSummary } from " + resolve("workers/shared/safeLog.ts") + ";",
+      "import { abortGuard } from " + resolve("workers/shared/abort.ts") + ";",
+      'const throwIfAborted = abortGuard("score recalculation aborted");',
+      "const SCORE_FORCE_REFRESH_SEC = 72 * 60 * 60;",
+      "const SCORE_RECALC_BATCH_SIZE = 150;",
+      "async function scoreDiagnosticJob(env, _ctx, inputs) {",
+      "  const signal = undefined;",
+      body.replace(clock, "Math.floor(inputs.now() / 1000)"),
+    ].join("\n"),
+  };
+}
+// The Worker must not import this Node-only benchmark entry. Serialize the
+// same explicitly enumerated helper functions and data, not a second adapter.
+function scoreDiagnosticPrelude(jobSource, rootDir) {
+  const job = scoreDiagnosticJobSource(jobSource, rootDir);
+  const constants = { D1_TRACE_TOTAL_BUDGET, D1_TRACE_PART_BUDGET, D1_TRACE_TEXT_LIMIT,
+    D1_TRACE_BINARY_BIND_LIMIT, D1_TRACE_MAX_ITEMS, D1_TRACE_ENTRY_OVERHEAD,
+    D1_TRACE_SETTLEMENT_MODE, D1_TRACE_CAUSAL_MODE, JOB_INPUT_TAPE_LIMIT, JOB_INPUT_KINDS };
+  const functions = [
+    requireD1SettlementMode, d1TraceTextBytes, d1TraceOwnValue, d1TraceBufferBytes,
+    measureD1TracePart, validateD1TraceInput, canonicalD1TraceBind, canonicalD1TraceBinds,
+    canonicalD1TraceMethodArgs, strictD1BatchStatements, validateD1TraceResult,
+    createStrictD1TraceReplay, createStrictD1TraceRecorder, validateJobInput, jobInputPorts,
+    createStrictJobInputRecorder, createStrictJobInputReplay, expectedScoreResult,
+    assertScoreResult, assertScoreFixtureIdentity, assertScoreCapture, strictScoreScope,
+    captureStrictScoreDiagnostic, replayStrictScoreDiagnostic, scoreDiagnosticWireJson,
+  ];
+  return [
+    job.source,
+    ...Object.entries(constants).map(([key, value]) => "const " + key + " = " + JSON.stringify(value) + ";"),
+    ...functions.map(fn => fn.toString()),
+    "const scoreDiagnosticSql = " + JSON.stringify(job.sql) + ";",
+    "let scoreDiagnosticBusy = false;",
+  ].join("\n");
+}
+// A trace may contain binary or undefined in the generic adapter. This
+// diagnostic uses JSON over localhost; reject lossy wire values explicitly.
+function scoreDiagnosticWireJson(value) {
+  measureD1TracePart(value, D1_TRACE_TOTAL_BUDGET);
+  const visit = v => {
+    if (v === null || typeof v === "string" || typeof v === "boolean") return;
+    if (typeof v === "number" && Number.isFinite(v) && !Object.is(v, -0)) return;
+    if (!v || typeof v !== "object") throw Error("non-JSON score diagnostic value");
+    if (Array.isArray(v)) {
+      if (Reflect.ownKeys(v).length !== v.length + 1) throw Error("non-JSON score diagnostic array");
+      for (let i = 0; i < v.length; i++) visit(d1TraceOwnValue(v, String(i)));
+      return;
+    }
+    if (![Object.prototype, null].includes(Object.getPrototypeOf(v))) throw Error("non-JSON score diagnostic object");
+    for (const key of Reflect.ownKeys(v)) {
+      const descriptor = Object.getOwnPropertyDescriptor(v, key);
+      if (typeof key !== "string" || !descriptor?.enumerable) throw Error("non-JSON score diagnostic key");
+      visit(d1TraceOwnValue(v, key));
+    }
+  };
+  visit(value);
+  const text = JSON.stringify(value);
+  if (text.length > D1_TRACE_PART_BUDGET) throw Error("score diagnostic wire budget exceeded");
+  return text;
+}
+const SCORE_DIAGNOSTIC_ROUTE = [
+  "  if (url.pathname === '/__bench/score-diagnostic' && req.method === 'POST') {",
+  "    if (scoreDiagnosticBusy) return Response.json({ok:false, reason:'diagnostic_busy'}, {status:409});",
+  "    scoreDiagnosticBusy = true;",
+  "    const before = outbound, beforeSyn = synthetic;",
+  "    try {",
+  "      const text = await req.text();",
+  "      if (text.length > D1_TRACE_PART_BUDGET) throw Error('diagnostic request too large');",
+  "      const input = JSON.parse(text);",
+  "      const { mode, kind, nowMs, capture } = input;",
+  "      const keys = mode === 'capture' ? ['mode','kind','nowMs'] : mode === 'replay' ? ['mode','kind','nowMs','capture'] : [];",
+  "      if (!keys.length || !input || Object.keys(input).length !== keys.length || keys.some(k => !Object.hasOwn(input,k))) throw Error('diagnostic request shape');",
+  "      const spec = {kind, nowMs, expectedSql:scoreDiagnosticSql, invoke:scoreDiagnosticJob};",
+  "      const value = mode === 'capture' ? await captureStrictScoreDiagnostic({...spec,db:env.DB}) : await replayStrictScoreDiagnostic({...spec,capture});",
+  "      if (outbound !== before || synthetic !== beforeSyn) throw Error('diagnostic external effect');",
+  "      return new Response(scoreDiagnosticWireJson({ok:true,verdict:'NOT_MEASURED',mode,value}), {headers:{'content-type':'application/json'}});",
+  "    } catch { return Response.json({ok:false,verdict:'NOT_MEASURED',reason:'score_diagnostic_failed'}, {status:422}); }",
+  "    finally { scoreDiagnosticBusy = false; }",
+  "  }",
+];
+
+export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0", scoreSource = null) {
   const fullPath = path.join(rootDir, entry).replaceAll("\\", "/");
   return [
     "// LOCAL BENCH ONLY - MIG-0609",
+    ...(scoreSource === null ? [] : [scoreDiagnosticPrelude(scoreSource, rootDir)]),
     "let outbound = 0, synthetic = 0, activeJob = null;",
     "const syntheticResponse = " + SYNTHETIC_RESPONDER + ";",
     "globalThis.fetch = async (input, init) => {",
@@ -1343,6 +1449,7 @@ export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0")
     "    try { const spec = await req.json(); await seedEnv(env, spec); return Response.json({ ok: true }); }",
     "    catch (e) { return Response.json({ ok: false, reason: 'seed_failed', error: String(e?.message ?? e).slice(0, 300) }, { status: 500 }); }",
     "  }",
+    ...(scoreSource === null ? [] : SCORE_DIAGNOSTIC_ROUTE),
     "  if (url.pathname === '/__bench/job' && req.method === 'POST') {",
     "    const id = url.searchParams.get('job') ?? '';",
     "    const runner = JOB_RUNNERS[id];",

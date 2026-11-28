@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 import {
   createStrictD1TraceReplay, createStrictD1TraceRecorder,
   createStrictJobInputRecorder, createStrictJobInputReplay,
-  captureStrictScoreDiagnostic, replayStrictScoreDiagnostic,
+  captureStrictScoreDiagnostic, replayStrictScoreDiagnostic, scoreDiagnosticJobSource,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample,
 } from "./benchmark-background-cpu.mjs";
@@ -1562,4 +1562,72 @@ test("MIG-0610 T00b2: restricted score diagnostic captures and replays exact res
   await assert.rejects(captureStrictScoreDiagnostic({ ...identity("other"), db: makeDb(1).db, invoke }), /unsupported score/);
   await assert.rejects(captureStrictScoreDiagnostic({ ...identity("normal"), expectedSql: "SELECT 1", db: makeDb(1).db, invoke }), /identity/);
   await assert.rejects(captureStrictScoreDiagnostic({ ...identity("normal"), db: makeDb(0).db, invoke }), /output mismatch/);
+});
+
+test("MIG-0610 T00b2: generated local score diagnostic route runs the pinned job body", async () => {
+  const pinned = read("workers/score-recalc/index.ts");
+  assert.throws(() => scoreDiagnosticJobSource(pinned + "\n", REPO), /source drift/);
+  const job = scoreDiagnosticJobSource(pinned, REPO);
+  assert.equal(job.source.includes("Math.floor(inputs.now() / 1000)"), true);
+  assert.equal(job.source.includes("Date.now()"), false);
+  assert.equal(wrapperSource("workers/sync-jobs/index.ts", REPO).includes("/__bench/score-diagnostic"), false);
+  const generated = wrapperSource("workers/sync-jobs/index.ts", REPO, [], "b0", pinned);
+  assert.equal(generated.includes("/__bench/score-diagnostic"), true);
+  // Execute the generated Worker module with synthetic provider and explicit
+  // substitutes for the two TS imports. Production dependencies are not
+  // edited. Restore global fetch after the local wrapper test.
+  const imports = generated.match(/^import .*;$/gm);
+  assert.equal(imports.length, 2);
+  const factory = new Function("safeErrorSummary", "abortGuard",
+    generated.replace(/^import .*;$/gm, "").replace("export default {", "return {"));
+  const originalFetch = globalThis.fetch, originalNow = Date.now;
+  const worker = factory(() => "fixture error", () => signal => {
+    if (signal?.aborted) throw Error("aborted");
+  });
+  try {
+    const nowMs = 1760000000123;
+    const send = (input, env) => worker.fetch(new Request("http://localhost/__bench/score-diagnostic",
+      { method: "POST", body: JSON.stringify(input) }), env, {});
+    for (const [kind, changes] of [["normal", 1], ["limit", 150], ["invalid", 0]]) {
+      const calls = [];
+      const provider = { prepare(sql) { return { bind(...args) { return { async run() {
+        calls.push([sql, ...args]); return { success: true, results: [], meta: { changes } };
+      } }; } }; }, batch: async () => [], exec: async () => ({ count: 0, duration: 0 }) };
+      const cap = await send({mode:"capture",kind,nowMs},{DB:provider});
+      assert.equal(cap.status, 200);
+      const captured = await cap.json();
+      assert.equal(captured.verdict, "NOT_MEASURED");
+      assert.equal(captured.value.result.processed, changes);
+      assert.deepEqual(calls, [[job.sql, 1760000000, 259200, 150]]);
+      const replay = await send({mode:"replay",kind,nowMs,capture:captured.value},
+        {get DB() { throw Error("replay must not access provider"); }});
+      assert.equal(replay.status, 200);
+      const body = await replay.json();
+      assert.deepEqual(body.value, captured.value.result);
+      assert.equal(body.verdict, "NOT_MEASURED");
+      assert.equal(calls.length, 1);
+      const bad = structuredClone(captured.value); bad.trace[0].request.sql += " ";
+      for (const input of [
+        {mode:"replay",kind,nowMs,capture:bad},
+        {mode:"replay",kind,nowMs:nowMs+1,capture:captured.value},
+        {mode:"capture",kind,nowMs,capture:captured.value},
+        {mode:"unknown",kind,nowMs},
+      ]) assert.equal((await send(input,{DB:provider})).status, 422);
+      assert.equal(calls.length, 1);
+      const binaryProvider = { ...provider, prepare() { return { bind() { return { async run() {
+        return {success:true,results:[],meta:{changes,extra:new Uint8Array([1])}};
+      } }; } }; } };
+      assert.equal((await send({mode:"capture",kind,nowMs},{DB:binaryProvider})).status, 422);
+    }
+    // Rejected provider/late request does not permanently hold the route lock.
+    let release;
+    const provider = { prepare() { return { bind() { return { run() { return new Promise(r => { release = r; }); } }; } }; },
+      batch: async () => [], exec: async () => ({count:0,duration:0}) };
+    const pending = send({mode:"capture",kind:"normal",nowMs},{DB:provider});
+    while (!release) await Promise.resolve();
+    assert.equal((await send({mode:"capture",kind:"normal",nowMs},{DB:provider})).status, 409);
+    release({success:true,results:[],meta:{changes:1}});
+    assert.equal((await pending).status, 200);
+    assert.equal(Date.now, originalNow);
+  } finally { globalThis.fetch = originalFetch; }
 });
