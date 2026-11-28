@@ -429,11 +429,22 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  // CHARACTERIZATION ONLY. #892 is unresolved; these assertions reproduce
-  // the current defect, not an acceptable response contract. Invert the
-  // 200/304 expectations to fixed 503/no-store/no-ETag with the approved
-  // identity repair, preserving T16 and the embedded-event fence control.
-  test("MIG-0627 U02d PREP T17: KNOWN GAP #892 - wrong public event identity can return 200 and 304", async (t) => {
+  // A correct request for B with the identical B artifact yields the actual
+  // body-derived validator that the old wrong-A response would have carried.
+  // Obtain it without relying on the now-forbidden response or hardcoding a hash.
+  async function otherEventTag(h, wrong, path, sort) {
+    const id = wrong.event.id;
+    await h.storage.put(path === "base" ? `events/${id}/base.v1.json` : `events/${id}.json`, wrong);
+    const control = await h.query("Tokyo", { event: id, sort });
+    assert.equal(control.response.status, 200);
+    assert.deepEqual(control.payload.items.map((item) => item.primary_event_id), [id]);
+    const tag = control.response.headers.get("ETag");
+    assert.ok(tag);
+    h.reads.length = 0;
+    return tag;
+  }
+
+  test("MIG-0627 U02d T17: #892 wrong selected event rejects unconditional and conditional requests", async (t) => {
     const wrongId = "evt-other";
     for (const path of ["base", "composed"]) {
       for (const sort of ["new", "old", "score"]) {
@@ -443,21 +454,15 @@ if (runUnderRootTsx(import.meta.url)) {
         wrong.event = { ...wrong.event, id: wrongId };
         await h.storage.put(path === "base" ? baseKey : composedKey, wrong);
         const params = { event: eventId, sort };
-        const first = await h.query("Tokyo", params);
-        assert.equal(first.response.status, 200, "KNOWN GAP: wrong event returned");
-        assert.deepEqual(first.payload.items.map((item) => item.primary_event_id), [wrongId]);
-        const etag = first.response.headers.get("ETag");
-        assert.ok(etag);
-        assert.match(first.response.headers.get("Cache-Control") ?? "", /^public,/);
-        for (const tag of [etag, "*"]) {
-          const revalidated = await h.query("Tokyo", params, { "If-None-Match": tag });
-          assert.equal(revalidated.response.status, 304, "KNOWN GAP: wrong event revalidated");
-          assert.equal(revalidated.payload, null);
+        const etag = await otherEventTag(h, wrong, path, sort);
+        assertIdentityUnavailable(await h.query("Tokyo", params));
+        for (const tag of [etag, '"unrelated-validator"', "*"]) {
+          assertIdentityUnavailable(await h.query("Tokyo", params, { "If-None-Match": tag }));
         }
         const reads = path === "base"
           ? [identityVisibilityKey, baseKey]
           : [identityVisibilityKey, baseKey, identityVisibilityKey, composedKey];
-        assert.deepEqual(h.reads, [...reads, ...reads, ...reads]);
+        assert.deepEqual(h.reads, [...reads, ...reads, ...reads, ...reads]);
         await seedIdentityManifest(h.storage, wrongId);
         for (const tag of [etag, "*"]) {
           h.reads.length = 0;
@@ -470,11 +475,8 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
 
-  // #892 characterization only. A present wrong-ID base must not become
-  // acceptable merely because an otherwise usable composed artifact exists.
-  // Once the owner-approved identity fix lands, invert the wrong-base
-  // 200/304 expectations below to assertIdentityUnavailable without fallback.
-  test("MIG-0627 U02d PREP T18: KNOWN GAP #892 - wrong base takes precedence over matching composed", async (t) => {
+  // A successfully selected wrong base is rejected without a new fallback.
+  test("MIG-0627 U02d T18: #892 wrong selected base fails closed despite matching composed", async (t) => {
     for (const sort of ["new", "old", "score"]) {
       const h = harness(t, "enforce");
       await seedIdentityManifest(h.storage);
@@ -497,26 +499,18 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(good304.payload, null, sort);
       assert.deepEqual(h.reads, composedReads, sort);
 
-      // Both keys now exist. The current bug returns the other event instead
-      // of refusing it; the previous valid composed ETag does not match.
+      // Both keys now exist. Neither valid composed nor historical wrong
+      // response validators can turn selected identity corruption into success.
       const wrongId = "evt-other";
       const wrong = eventPayload([{ ...tokyoEventVideo, score: 1 }]);
       wrong.event = { ...wrong.event, id: wrongId };
       await h.storage.put(baseKey, wrong);
-      h.reads.length = 0;
-      const bad = await h.query("Tokyo", params, { "If-None-Match": goodTag });
-      assert.equal(bad.response.status, 200, "KNOWN GAP: wrong base returned");
-      assert.deepEqual(bad.payload.items.map((item) => [item.id, item.primary_event_id]),
-        [[tokyoEventVideo.id, wrongId]], sort);
-      const badTag = bad.response.headers.get("ETag");
-      assert.ok(badTag, sort);
+      const badTag = await otherEventTag(h, wrong, "base", sort);
       assert.notEqual(badTag, goodTag, sort);
-      assert.deepEqual(h.reads, baseReads, sort);
-      for (const tag of [badTag, "*"]) {
+      for (const tag of [null, goodTag, badTag, "*"]) {
         h.reads.length = 0;
-        const bad304 = await h.query("Tokyo", params, { "If-None-Match": tag });
-        assert.equal(bad304.response.status, 304, "KNOWN GAP: wrong base revalidated");
-        assert.equal(bad304.payload, null, sort);
+        assertIdentityUnavailable(await h.query("Tokyo", params,
+          tag === null ? {} : { "If-None-Match": tag }));
         assert.deepEqual(h.reads, baseReads, sort);
       }
 
@@ -535,12 +529,9 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
 
-  // #892 decision boundary, characterization only: visibility filtering
-  // rejects a fenced/nonpublic embedded event before the list route sees
-  // its identity. A matching composed artifact may then still be returned.
-  // The owner must choose whether to retain this fallback or refuse present
-  // identity corruption before filtering. Neither is approved by this test.
-  test("MIG-0627 U02d PREP T19: KNOWN GAP #892 - rejected wrong base and matching composed fallback", async (t) => {
+  // Preserve the existing fallback when visibility filtering rejects the
+  // base before list projection; this is not strict raw-artifact refusal.
+  test("MIG-0627 U02d T19: #892 visibility-rejected base retains matching composed fallback", async (t) => {
     const wrongId = "evt-other";
     for (const sort of ["new", "old", "score"]) {
       const h = harness(t, "enforce");
@@ -559,22 +550,18 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(goodTag);
       assert.deepEqual(h.reads, composedReads, sort);
 
-      // Obtain the wrong historical ETag while the embedded event is public.
+      // Obtain the historical wrong-body ETag from a correct B request.
       const wrong = eventPayload([{ ...tokyoEventVideo, score: 1 }]);
       wrong.event = { ...wrong.event, id: wrongId };
       await h.storage.put(baseKey, wrong);
-      h.reads.length = 0;
-      const bad = await h.query("Tokyo", params);
-      assert.equal(bad.response.status, 200, "KNOWN GAP: wrong base returned");
-      assert.deepEqual(bad.payload.items.map((item) => item.primary_event_id), [wrongId]);
-      const badTag = bad.response.headers.get("ETag");
-      assert.ok(badTag);
+      const badTag = await otherEventTag(h, wrong, "base", sort);
       assert.notEqual(badTag, goodTag);
+      assertIdentityUnavailable(await h.query("Tokyo", params));
       assert.deepEqual(h.reads, baseReads, sort);
 
       // Both artifacts still exist. Filtering the embedded B makes the
       // current snapshot result non-ok, so matching A is retried. This
-      // characterizes existing fallback, not acceptance of that policy.
+      // verifies the selected narrow projection-guard contract.
       for (const rejection of ["embedded-fenced", "embedded-nonpublic"]) {
         await seedIdentityManifest(h.storage, rejection === "embedded-fenced" ? wrongId : null);
         await h.storage.put(baseKey, {
@@ -611,11 +598,9 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
 
-  // #892 characterization only: identity must be validated before projection
-  // even when zero items hide the embedded event ID. Equal response-body
-  // ETags are expected here; the eventual fix must reject the bad artifact,
-  // not salt the ETag or remove correct empty/page-past-end responses.
-  test("MIG-0627 U02d PREP T20: KNOWN GAP #892 - empty results conceal wrong event identity and share ETags", async (t) => {
+  // Validate identity even when zero items would hide it. Preserve the
+  // correct empty and page-past-end body and its normal validator.
+  test("MIG-0627 U02d T20: #892 wrong empty projection cannot share a valid ETag", async (t) => {
     const cases = [
       { label: "empty-pool", rows: [], query: "Tokyo", page: "1", total: 0 },
       { label: "unmatched-query", rows: [{ ...tokyoEventVideo, score: 1 }], query: "zz-no-match-zz", page: "1", total: 0 },
@@ -649,21 +634,15 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(valid304.payload, null, where);
           assert.deepEqual(h.reads, reads, where);
 
-          // Only the artifact's event identity differs; the empty DTO is
-          // byte-equivalent, so a body-derived validator cannot detect it.
+          // Only the artifact identity differs. A body-derived validator
+          // alone cannot distinguish the otherwise identical empty projection.
           await h.storage.put(key, { ...good, event: { ...good.event, id: "evt-other" } });
           h.reads.length = 0;
-          const wrong = await h.query(query, params);
-          assert.equal(wrong.response.status, 200, "KNOWN GAP: " + where);
-          assert.deepEqual(wrong.payload, expected, where);
-          assert.equal(wrong.response.headers.get("ETag"), tag, where);
+          assertIdentityUnavailable(await h.query(query, params));
           assert.deepEqual(h.reads, reads, where);
           for (const conditional of [tag, "*"]) {
             h.reads.length = 0;
-            const revalidated = await h.query(query, params, { "If-None-Match": conditional });
-            assert.equal(revalidated.response.status, 304, "KNOWN GAP: " + where);
-            assert.equal(revalidated.payload, null, where);
-            assert.equal(revalidated.response.headers.get("ETag"), tag, where);
+            assertIdentityUnavailable(await h.query(query, params, { "If-None-Match": conditional }));
             assert.deepEqual(h.reads, reads, where);
           }
 
@@ -675,6 +654,25 @@ if (runUnderRootTsx(import.meta.url)) {
             assertIdentityUnavailable(await h.query(query, params, { "If-None-Match": conditional }));
             assert.deepEqual(h.reads, [identityVisibilityKey, identityVisibilityKey], where);
           }
+          assertNoD1(h);
+        }
+      }
+    }
+  });
+
+  test("MIG-0627 U02d T21: #892 selected stored identity must match without coercion or trimming", async (t) => {
+    for (const path of ["base", "composed"]) {
+      for (const sort of ["new", "old", "score"]) {
+        for (const invalidId of [null, undefined, 123, "", " " + eventId, eventId + " "]) {
+          // No visibility prefilter: exercise the actual list projection guard.
+          const h = harness(t, "off");
+          const key = path === "base" ? baseKey : composedKey;
+          const wrong = eventPayload([{ ...tokyoEventVideo, score: 1 }]);
+          wrong.event = { ...wrong.event, id: invalidId };
+          await h.storage.put(key, wrong);
+          if (path === "base") await h.storage.put(composedKey, eventPayload([{ ...composedVideo, score: 1 }]));
+          assertIdentityUnavailable(await h.query("Tokyo", { event: eventId, sort }, { "If-None-Match": "*" }));
+          assert.deepEqual(h.reads, path === "base" ? [baseKey] : [baseKey, composedKey]);
           assertNoD1(h);
         }
       }
