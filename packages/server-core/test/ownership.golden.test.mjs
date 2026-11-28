@@ -557,3 +557,74 @@ test("SEC-933: initial non-round-trippable legacy staff values cannot produce an
     }
   }
 });
+
+test("SEC-933: transfer audit payload limit is per entry and preserves existing overflow metadata", async () => {
+  // Characterize the existing shared audit retention policy, not a new
+  // acceptance rule: an over-limit payload still has a strict audit row.
+  // Synthetic legacy names intentionally exceed normal input field bounds.
+  const ids = ["staff-1", "staff-2"];
+  const encodings = [["ASCII", "a"], ["Japanese", "日"], ["supplementary", "🚀"], ["escaped", '"\\\n']];
+  const encoder = new TextEncoder();
+  const bytes = (before, after) => encoder.encode(JSON.stringify(before)).byteLength
+    + encoder.encode(JSON.stringify(after)).byteLength;
+  for (const [encoding, chunk] of encodings) {
+    for (const affected of [0, 1]) {
+      for (const delta of [-1, 0, 1]) {
+        const label = encoding + " / " + ids[affected] + " / cap delta " + delta;
+        const { sqlite, db, stats } = transferWorld();
+        try {
+          sqlite.prepare("UPDATE event_staff SET display_name=? WHERE id=?").run(chunk.repeat(20000), ids[affected]);
+          const before = ids.map(id => ({ ...staffRow(sqlite, id) }));
+          const now = NOW + 1;
+          const expected = before.map((row, i) => ({
+            ...row, permission_preset: i === 0 ? "manager" : "owner",
+            custom_permission_keys_json: null, updated_at: now,
+          }));
+          const sizes = before.map((row, i) => bytes(row, expected[i]));
+          const cap = sizes[affected] + delta;
+          assert.ok(sizes[1 - affected] < cap, label + " independent unaffected entry");
+          const settingsUpdate = sqlite.prepare("UPDATE system_settings SET audit_max_payload_bytes=? WHERE id='default'").run(cap);
+          assert.equal(settingsUpdate.changes, 1, label + " real settings row");
+          const args = { ...transferArgs(db), now };
+          const receipt = await transferEventOwnership(args);
+          assert.ok(receipt.transferRunId, label);
+          assert.equal(stats.batches, 1, label);
+          assert.equal(stats.batchFailureIndex, null, label);
+          assert.deepEqual(ids.map(id => ({ ...staffRow(sqlite, id) })), expected, label);
+          const audits = sqlite.prepare(
+            "SELECT table_name, target_id, operation, before_json, after_json, changed_keys_json, inverse_patch_json, payload_size_bytes, restore_status, restore_unavailable_reason_code, restore_unavailable_message, actor_user_id, reason, context, retention_class, restore_strategy FROM audit_logs ORDER BY target_id"
+          ).all();
+          assert.deepEqual(audits.map(audit => audit.target_id), ids, label);
+          for (let i = 0; i < audits.length; i++) {
+            const audit = audits[i];
+            const omitted = i === affected && delta < 0;
+            assert.equal(audit.table_name, "event_staff", label);
+            assert.equal(audit.operation, "UPDATE", label);
+            assert.equal(audit.actor_user_id, args.actorUserId, label);
+            assert.equal(audit.reason, args.reason, label);
+            assert.equal(audit.context, "ownership-transfer:" + receipt.transferRunId, label);
+            assert.equal(audit.retention_class, "long_audit", label);
+            assert.equal(audit.restore_strategy, "update_before", label);
+            assert.equal(audit.payload_size_bytes, sizes[i], label);
+            if (omitted) {
+              assert.deepEqual([audit.before_json, audit.after_json, audit.changed_keys_json, audit.inverse_patch_json], [null, null, null, null], label);
+              assert.equal(audit.restore_status, "not_restorable", label);
+              assert.equal(audit.restore_unavailable_reason_code, "payload_exceeded", label);
+              assert.ok(audit.restore_unavailable_message, label);
+            } else {
+              assert.deepEqual(JSON.parse(audit.before_json), before[i], label);
+              assert.deepEqual(JSON.parse(audit.after_json), expected[i], label);
+              assert.deepEqual(JSON.parse(audit.changed_keys_json), ["permission_preset", "updated_at"], label);
+              assert.deepEqual(JSON.parse(audit.inverse_patch_json), {
+                permission_preset: before[i].permission_preset, updated_at: before[i].updated_at,
+              }, label);
+              assert.equal(audit.restore_status, "restorable", label);
+              assert.equal(audit.restore_unavailable_reason_code, null, label);
+              assert.equal(audit.restore_unavailable_message, null, label);
+            }
+          }
+        } finally { sqlite.close(); }
+      }
+    }
+  }
+});
