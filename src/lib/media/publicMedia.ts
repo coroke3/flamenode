@@ -197,6 +197,18 @@ export function getMediaByteCacheKey(
 export function clearPublicMediaAccessCacheForTest(): void {}
 
 /** Called only AFTER the request's fresh D1 visibility check. Cached bytes are not authorization. */
+/** Discard only an unused, unlocked Cache API body. Never wait on a tee sibling. */
+export function discardUnusedCacheResponseBody(response: Response | null | undefined): void {
+  try {
+    const body = response?.body;
+    if (body && !body.locked && !response.bodyUsed) {
+      void body.cancel().catch(() => undefined);
+    }
+  } catch {
+    // Cache body cleanup is best effort, not an authorization or origin error.
+  }
+}
+
 async function getCachedPublicMediaResponse(
   request: Request,
   rawKey: string,
@@ -206,8 +218,9 @@ async function getCachedPublicMediaResponse(
   const cacheKey = getMediaByteCacheKey(request, rawKey, "public");
   if (!cache || !cacheKey) return null;
 
+  let cached: Response | null | undefined;
   try {
-    const cached = await cache.match(cacheKey);
+    cached = await cache.match(cacheKey);
     if (!cached || cached.status !== 200) return null;
     // Cache API holds untrusted response metadata from older releases.
     // Only approved image bytes may be reused; response headers are recreated.
@@ -272,6 +285,8 @@ async function getCachedPublicMediaResponse(
   } catch {
     // Cache miss / lookup error, continue to D1/R2 on the origin path.
     return null;
+  } finally {
+    discardUnusedCacheResponseBody(cached);
   }
 }
 

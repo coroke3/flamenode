@@ -651,3 +651,99 @@ test("RH-023/RH-025: Hono isolates exact R2 keys and separate cache namespaces",
     else delete globalThis.caches;
   }
 });
+
+test("RH-023 Hono: rejected Cache API bodies are cancelled without delaying R2 fallback", { timeout: 10000 }, async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let cached;
+  let cancels = 0;
+  let matches = 0;
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: { default: {
+      async match() { matches++; return cached; },
+      async put(_key, response) { await response.arrayBuffer(); },
+    } },
+  });
+  try {
+    const invalid = [
+      { status: 302, headers: { "content-type": "image/png", etag: '"old"' } },
+      { status: 200, headers: { "content-type": "text/html", etag: '"old"' } },
+      { status: 200, headers: { "content-type": "image/png" } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-length": "bogus" } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-length": "5242881" } },
+    ];
+    for (const init of invalid) {
+      for (const mode of ["ok", "throw", "reject", "pending"]) {
+        cancels = 0;
+        matches = 0;
+        cached = new Response(new ReadableStream({
+          cancel() {
+            cancels++;
+            if (mode === "throw") throw new Error("fixture cancellation");
+            if (mode === "reject") return Promise.reject(new Error("fixture cancellation"));
+            if (mode === "pending") return new Promise(() => {});
+          },
+        }), init);
+        const { env, calls } = bindings();
+        const response = await request("/api/media/video-icons/owner/icon.png", env);
+        assert.deepEqual([calls.queries.length, calls.objects.length], [1, 1]);
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("content-type"), "image/png");
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        assert.deepEqual([...new Uint8Array(await response.arrayBuffer())], [...bytes]);
+        assert.equal(matches, 1);
+        assert.equal(cancels, 1, `${init.status}/${mode}: discard exactly once`);
+      }
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});
+
+test("RH-025 Hono: rejected Cache API bodies are cancelled without delaying R2 fallback", { timeout: 10000 }, async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let cached;
+  let cancels = 0;
+  let matches = 0;
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: { default: {
+      async match() { matches++; return cached; },
+      async put(_key, response) { await response.arrayBuffer(); },
+    } },
+  });
+  try {
+    const invalid = [
+      { status: 302, headers: { "content-type": "image/png", etag: '"old"' } },
+      { status: 200, headers: { "content-type": "text/html", etag: '"old"' } },
+      { status: 200, headers: { "content-type": "image/png" } },
+    ];
+    for (const init of invalid) {
+      for (const mode of ["ok", "throw", "reject", "pending"]) {
+        cancels = 0;
+        matches = 0;
+        cached = new Response(new ReadableStream({
+          cancel() {
+            cancels++;
+            if (mode === "throw") throw new Error("fixture cancellation");
+            if (mode === "reject") return Promise.reject(new Error("fixture cancellation"));
+            if (mode === "pending") return new Promise(() => {});
+          },
+        }), init);
+        const { env, calls } = bindings();
+        const response = await request(`/api/media/slot-submission-icon/${SLOT}`, env);
+        assert.deepEqual([calls.queries.length, calls.objects.length], [1, 1]);
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("content-type"), "image/png");
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        assert.deepEqual([...new Uint8Array(await response.arrayBuffer())], [...bytes]);
+        assert.equal(matches, 1);
+        assert.equal(cancels, 1, `${init.status}/${mode}: discard exactly once`);
+      }
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});

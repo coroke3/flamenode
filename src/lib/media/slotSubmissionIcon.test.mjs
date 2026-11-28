@@ -451,3 +451,53 @@ test("RH-025: distinct stored R2 keys cannot share public slot bytes after revoc
     else delete globalThis.caches;
   }
 });
+
+test("RH-025 CURRENT: rejected Cache API bodies are cancelled without delaying R2 fallback", { timeout: 10000 }, async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let cached;
+  let cancels = 0;
+  let matches = 0;
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: { default: {
+      async match() { matches++; return cached; },
+      async put(_key, response) { await response.arrayBuffer(); },
+    } },
+  });
+  try {
+    const invalid = [
+      { status: 302, headers: { "content-type": "image/png", etag: '"old"' } },
+      { status: 200, headers: { "content-type": "text/html", etag: '"old"' } },
+      { status: 200, headers: { "content-type": "image/png" } },
+    ];
+    for (const init of invalid) {
+      for (const mode of ["ok", "throw", "reject", "pending"]) {
+        cancels = 0;
+        matches = 0;
+        cached = new Response(new ReadableStream({
+          cancel() {
+            cancels++;
+            if (mode === "throw") throw new Error("fixture cancellation");
+            if (mode === "reject") return Promise.reject(new Error("fixture cancellation"));
+            if (mode === "pending") return new Promise(() => {});
+          },
+        }), init);
+        const { response, state } = await requestIcon({ slotId: VALID_SLOT_ID, viewer: null, row: {
+          slot_status: "submitted", reserved_by_user_id: "user-1", slot_x_user_id: "x",
+          slot_visibility_mode: "public_name", event_visibility_status: "public",
+          creator_icon_url: "/api/media/video-icons/x/icon.webp",
+        } });
+        assert.deepEqual([state.prepares, state.gets], [1, 1]);
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("content-type"), "image/webp");
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        assert.deepEqual([...new Uint8Array(await response.arrayBuffer())], [1, 2, 3]);
+        assert.equal(matches, 1);
+        assert.equal(cancels, 1, `${init.status}/${mode}: discard exactly once`);
+      }
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});

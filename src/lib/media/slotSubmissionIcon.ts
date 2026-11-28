@@ -8,6 +8,7 @@ import {
 import {
   getPublicMediaNamespace,
   getMediaByteCacheKey,
+  discardUnusedCacheResponseBody,
   isPublicMediaObjectSafe,
   MAX_PUBLIC_MEDIA_BYTES,
   normalizePublicMediaContentType,
@@ -235,8 +236,9 @@ export async function serveSlotSubmissionIconRow(
   const cacheKey = cache ? getMediaByteCacheKey(request, r2Key, "slot") : null;
 
   if (cache && cacheKey) {
+    let hit: Response | null | undefined;
     try {
-      const hit = await cache.match(cacheKey);
+      hit = await cache.match(cacheKey);
       if (hit?.status === 200 && hit.body) {
         // Cache API metadata is untrusted. Rebuild only the public image headers,
         // and enforce the same streamed byte ceiling as the origin media route.
@@ -282,6 +284,8 @@ export async function serveSlotSubmissionIconRow(
       }
     } catch {
       // cache match failed (best effort)
+    } finally {
+      discardUnusedCacheResponseBody(hit);
     }
   }
 
