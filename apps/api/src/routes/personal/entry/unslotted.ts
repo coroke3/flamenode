@@ -47,6 +47,35 @@ function normalizeUnslottedEventQuery(raw: unknown): string {
   return bounded.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "�");
 }
 
+// Explicit compatibility mode for the future entry consumer. Keep the existing
+// wider offset API when the scope is absent. Do not treat this as a snapshot
+// or authority token across requests.
+const CURRENT_UNSLOTTED_PREFIX_ROWS = 120;
+
+function parseUnslottedPage(params: URLSearchParams, defaultOffset: string | undefined) {
+  const scopes = params.getAll("event_scope");
+  if (scopes.length === 0) {
+    return { currentPrefix: false, offset: parseOffset(defaultOffset), limit: ENTRY_PAGE_ROWS };
+  }
+  if (scopes.length !== 1 || scopes[0] !== "current-prefix") return null;
+  const offsets = params.getAll("offset");
+  const raw = offsets[0] ?? "0";
+  // Scoped continuation accepts one canonical nonnegative safe integer only.
+  if (offsets.length > 1 || raw.length > 16 || !/^(0|[1-9][0-9]*)$/.test(raw) ||
+    !Number.isSafeInteger(Number(raw))) return null;
+  const offset = parseOffset(raw);
+  return { currentPrefix: true, offset, limit: Math.min(ENTRY_PAGE_ROWS, Math.max(0, CURRENT_UNSLOTTED_PREFIX_ROWS - offset)) };
+}
+
+function unslottedContinuation(page: NonNullable<ReturnType<typeof parseUnslottedPage>>, count: number, emitted: number, cut: boolean) {
+  const next = page.offset + emitted;
+  if (page.currentPrefix && cut && emitted === 0) throw new Error("entry_response_too_large");
+  const truncated = page.currentPrefix
+    ? next < CURRENT_UNSLOTTED_PREFIX_ROWS && (cut || (page.limit > 0 && count >= page.limit))
+    : count >= ENTRY_PAGE_ROWS || cut;
+  return { truncated, nextOffset: truncated ? nextOffsetOf(next) : null };
+}
+
 interface UnslottedEventRow {
   id: string;
   title: string;
@@ -65,10 +94,13 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
   const user = ctx.user;
   const activeX = user.active_x_user_id;
   // Preserve repeated keys instead of letting scalar query access pick one.
-  const eventQueries = new URL(c.req.url).searchParams.getAll("event_q");
+  const params = new URL(c.req.url).searchParams;
+  const eventQueries = params.getAll("event_q");
   const eventQuery = normalizeUnslottedEventQuery(eventQueries.length === 1 ? eventQueries[0] : undefined);
   const now = Math.floor(Date.now() / 1000);
-  const offset = parseOffset(c.req.query("offset"));
+  const page = parseUnslottedPage(params, c.req.query("offset"));
+  if (!page) return c.json({ error: "invalid_query" }, 400);
+  const { offset, limit } = page;
 
   const questions = customQuestionArm("ev");
   // unslottedEventEligibilityWhere(now) + the optional title/id LIKE filter (CURRENT does not escape % and _).
@@ -85,7 +117,7 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
              AND (events.allow_unslotted_posts = 1 OR (events.end_time IS NOT NULL AND events.end_time <= ?))
              AND (? = '' OR events.title LIKE ? OR events.id LIKE ?)
            ORDER BY events.end_time DESC, events.start_time DESC, events.id ASC
-           LIMIT ${ENTRY_PAGE_ROWS} OFFSET ?
+           LIMIT ? OFFSET ?
          )
          ${activeXArm()}
          UNION ALL
@@ -101,7 +133,7 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
          UNION ALL
          ${candidateArms()}`,
       )
-      .bind(activeX, now, eventQuery, `%${eventQuery}%`, `%${eventQuery}%`, offset),
+      .bind(activeX, now, eventQuery, `%${eventQuery}%`, `%${eventQuery}%`, limit, offset),
   );
 
   const xRow = armOne<ActiveXRow>(arms, "x");
@@ -139,12 +171,11 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
     allOptions,
     MAX_RESPONSE_BYTES - jsonBytes({ ...rest, eventOptions: [], truncated: true, nextOffset: 1000 }),
   );
-  const truncated = events.length >= ENTRY_PAGE_ROWS || fit.cut;
+  const continuation = unslottedContinuation(page, events.length, fit.items.length, fit.cut);
   const body: UnslottedEntryResponse = {
     ...rest,
     eventOptions: fit.items,
-    truncated,
-    nextOffset: truncated ? nextOffsetOf(offset + fit.items.length) : null,
+    ...continuation,
   };
   assertResponseBytes(body);
   return c.json(body);

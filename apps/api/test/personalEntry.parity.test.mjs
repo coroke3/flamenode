@@ -654,6 +654,77 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("U01b: explicit unslotted CURRENT prefix caps question reads before validation", async () => {
+    const prefix = "u01prefix_";
+    const ids = Array.from({ length: 130 }, (_, i) => prefix + String(i).padStart(3, "0"));
+    const wider = "/api/personal/entry/unslotted?event_q=U01prefix";
+    const scoped = wider + "&event_scope=current-prefix";
+    const addQuestion = (event, i) => sqlite.prepare(
+      "INSERT INTO event_custom_questions (id,event_id,question_key,label,is_active,sort_order) VALUES (?,?,?,?,?,?)"
+    ).run(event + "-q-" + i, event, "q_" + i, "fixture", 1, i);
+    const check = (r, status = 200, statements = 3) => {
+      assert.equal(r.status, status);
+      assert.equal(r.headers.get("cache-control"), "private, no-store");
+      assert.equal(r.headers.get("set-cookie"), null);
+      assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes }, { statements, batches: 0, writes: 0 });
+      assert.ok(r.stats.maxBinds <= 100);
+      assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
+    };
+    try {
+      for (const id of ids) insertEvent(id, { title: "U01prefix " + id, allow_unslotted_posts: 1,
+        start_time: NOW + 700000, end_time: NOW + 800000 });
+      // Default contract still exposes all 130; ties use event ID ASC.
+      const inventory = await allPages(wider, "tok-alice", "eventOptions");
+      assert.deepEqual(inventory.ids, ids);
+      for (let i = 0; i < 19; i++) addQuestion(ids[120], i);
+      const over = await call(wider + "&offset=100", "tok-alice");
+      check(over, 503);
+      assert.deepEqual(over.body, { error: "unavailable" });
+      for (const offset of [0, 99, 100, 119, 120, 121, 99999]) {
+        const r = await call(scoped + "&offset=" + offset, "tok-alice");
+        check(r);
+        const expected = ids.slice(Math.min(offset, 120), Math.min(offset + 100, 120));
+        assert.deepEqual(r.body.eventOptions.map(o => o.id), expected);
+        assert.equal(r.body.truncated, offset + expected.length < 120);
+        assert.equal(r.body.nextOffset, offset + expected.length < 120 ? offset + expected.length : null);
+      }
+      assert.deepEqual((await allPages(scoped, "tok-alice", "eventOptions")).ids, ids.slice(0, 120));
+      // Repeated, ambiguous, invalid or unbounded scoped inputs cannot select the wider page.
+      for (const suffix of ["&event_scope=current-prefix", "&event_scope=", "&offset=1&offset=2",
+        "&offset=-1", "&offset=1.5", "&offset=abc", "&offset=", "&offset=01", "&offset=1e2",
+        "&offset=9007199254740992", "&offset=%201"]) {
+        const r = await call(scoped + suffix, "tok-alice");
+        check(r, 400, 2);
+        assert.deepEqual(r.body, { error: "invalid_query" });
+      }
+      for (const scope of ["", "unknown"]) {
+        const r = await call(wider + "&event_scope=" + scope, "tok-alice");
+        check(r, 400, 2);
+      }
+      // The visible prefix still enforces the per-event question limit.
+      for (let i = 0; i < 19; i++) addQuestion(ids[119], i);
+      const inside = await call(scoped + "&offset=100", "tok-alice");
+      check(inside, 503);
+      sqlite.prepare("DELETE FROM event_custom_questions WHERE event_id = ?").run(ids[119]);
+      const recovered = await call(scoped + "&offset=100", "tok-alice");
+      check(recovered);
+      assert.deepEqual(recovered.body.eventOptions.map(o => o.id), ids.slice(100, 120));
+      // Oversized pages advance by emitted count, not SQL page size, and stop at 120.
+      sqlite.prepare("UPDATE events SET youtube_description_template = ? WHERE id LIKE ?").run("x".repeat(9000), prefix + "%");
+      const cut = await allPages(scoped, "tok-alice", "eventOptions");
+      assert.deepEqual(cut.ids, ids.slice(0, 120));
+      assert.ok(cut.pages.length > 2);
+      assert.equal(cut.pages[0].nextOffset, cut.pages[0].eventOptions.length);
+      assert.deepEqual([cut.pages.at(-1).truncated, cut.pages.at(-1).nextOffset], [false, null]);
+      sqlite.prepare("UPDATE events SET youtube_description_template = ? WHERE id = ?").run("x".repeat(65536), ids[0]);
+      check(await call(scoped, "tok-alice"), 503);
+    } finally {
+      sqlite.prepare("DELETE FROM event_custom_questions WHERE event_id LIKE ?").run(prefix + "%");
+      dropEvents(prefix);
+    }
+  });
+
   test("S2 bounds: at the offset clamp (900) a full page reports truncated with nextOffset null and never repeats a page", async () => {
     try {
       sqlite.exec("BEGIN");
