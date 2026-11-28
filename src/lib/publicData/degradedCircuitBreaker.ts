@@ -452,6 +452,12 @@ export async function recordDegradedCircuitR2Miss(
       // observation predating the current local OPEN cannot break its streak.
       localCircuitState.hitStreak = 0;
       recoveryMissRevision += 1;
+    } else if (!localCircuitState.open && hitCloseInFlight &&
+      nowMs >= localCircuitState.lastKvProbeAt) {
+      // A cold hit may be discovering an already OPEN remote marker.
+      // A subsequent miss invalidates that provisional hit, even before
+      // we know the probe result. Keep the discovery receipt usable.
+      localCircuitState.hitStreak = 0;
     }
     if (openRepair) {
       const wasOpen = localCircuitState.open && nowMs < localCircuitState.openUntil;

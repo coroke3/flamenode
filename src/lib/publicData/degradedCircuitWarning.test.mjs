@@ -923,6 +923,65 @@ function registerTests(test, equal, runtime) {
     });
   }
 
+  for (const duringHits of [0,2]) {
+    test("SEC-798: miss during first OPEN discovery invalidates provisional hit/" + duringHits, async () => {
+      const f = make({initial:0});
+      f.replaceRemoteMarker(true);
+      const pause = f.pause("get",f.openKey);
+      const discovering = f.hit();
+      await pause.started;
+      const before = f.reads.length;
+      await f.miss(f.now());
+      for (let i=0;i<duringHits;i++) await f.hit();
+      equal(f.reads.length,before);
+      pause.resume(); await discovering;
+      equal(f.snapshot().open,true);
+      equal(f.snapshot().pending,1);
+      await f.hit(); await f.hit();
+      equal(f.values.has(f.openKey),true);
+      equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length,0);
+      await f.hit();
+      equal(f.snapshot().open,false);
+      equal(f.values.has(f.openKey),false);
+      equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length,1);
+      equal(f.rateViolations.length,0);
+    });
+  }
+  for (const staleMiss of [false,true]) {
+    test("SEC-798: cold discovery preserves an uninterrupted provisional hit/" + staleMiss, async () => {
+      const f = make({initial:0});
+      const old = f.now();
+      f.tick(1000);
+      f.replaceRemoteMarker(true);
+      const pause = f.pause("get",f.openKey);
+      const discovering = f.hit();
+      await pause.started;
+      if (staleMiss) await f.miss(old);
+      pause.resume(); await discovering;
+      equal(f.snapshot().open,true);
+      await f.hit();
+      equal(f.values.has(f.openKey),true);
+      await f.hit();
+      equal(f.values.has(f.openKey),false);
+      equal(f.rateViolations.length,0);
+    });
+  }
+  test("SEC-798: cold missing-marker discovery with intervening miss retains pending count", async () => {
+    const f = make({initial:0});
+    const pause = f.pause("get",f.openKey);
+    const discovering = f.hit();
+    await pause.started;
+    await f.miss(f.now());
+    pause.resume(); await discovering;
+    equal(f.snapshot().open,false);
+    equal(f.snapshot().pending,1);
+    equal(f.values.has(f.openKey),false);
+    f.tick(1000); await f.miss(f.now());
+    equal(f.values.get(f.missKey),"2");
+    equal(f.snapshot().pending,0);
+    equal(f.rateViolations.length,0);
+  });
+
 }
 
 registerTests(test, assert.equal, runtime);
