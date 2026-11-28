@@ -1518,3 +1518,58 @@ test("SEC-933: transfer preserves full approved links and global staff sentinel"
     }
   }
 });
+
+// SEC-933: node:sqlite TEXT decoding can alias a canonical source handle
+// through a distinct legacy link with an embedded NUL. Preserve confirmation
+// and exact final batch rejection until a legacy-identity policy is accepted.
+test("SEC-933: transfer preserves confirmation and CAS for decoded legacy link aliases", async () => {
+  for (const user of [ADMIN, MEMBER]) {
+    for (const linkRole of ["owner", "manager"]) {
+      for (const suffix of ["00", "0061", "00ff"]) {
+        const label = user.role + "/" + linkRole + "/" + suffix;
+        const s = setup({ user });
+        try {
+          const alias = Buffer.from("6f776e65725f78" + suffix, "hex");
+          s.sqlite.exec(`
+            INSERT INTO "user" (id,name,role,is_banned) VALUES ('other-account','Other','user',0);
+            UPDATE x_user_account_links SET auth_user_id='other-account' WHERE x_user_id='owner_x';
+            INSERT INTO x_users (id,x_name,approval_status) VALUES ('anchor_x','Anchor','approved'),('target_x','Target','approved');
+            INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES ('admin-1','anchor_x','owner'),('other-account','target_x','owner');
+            INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,is_public,created_at,updated_at)
+              VALUES ('s-anchor','ev-1','anchor_x','Anchor','owner',0,1,1),('s-target','ev-1','target_x','Target','reviewer',0,1,1);
+          `);
+          s.sqlite.prepare("INSERT INTO x_users (id,x_name,approval_status) VALUES (CAST(? AS TEXT),'Legacy','approved')").run(alias);
+          s.sqlite.prepare("INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES (?,CAST(? AS TEXT),?)").run(user.id, alias, linkRole);
+          assert.equal(s.sqlite.prepare("SELECT count(*) AS n FROM x_user_account_links WHERE auth_user_id=? AND x_user_id='owner_x'").get(user.id).n, 0, label);
+          assert.ok((await getApprovedXIdsForUser(drizzle(s.db, { schema }), user.id)).includes("owner_x"), label);
+          const before = s.before();
+          const staff = () => s.sqlite.prepare("SELECT * FROM event_staff ORDER BY id").all();
+          const markers = () => s.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all();
+          const staffBefore = staff();
+          const markersBefore = markers();
+          const unchanged = () => {
+            assert.deepEqual(s.before(), before, label);
+            assert.deepEqual(staff(), staffBefore, label);
+            assert.deepEqual(markers(), markersBefore, label);
+          };
+          const denied = await s.send("POST", "/owner-transfer", { ...transfer, self_confirm_text: "SELF CHANGE other" });
+          assert.equal(denied.status, 409, label);
+          assert.equal(denied.headers.get("cache-control"), "private, no-store", label);
+          assert.deepEqual(await denied.json(), { ok: false, message: "確認のため「SELF CHANGE ev-1」と入力してください。" }, label);
+          assert.equal(s.stats.batches, 0, label);
+          unchanged();
+          // Even correct confirmation cannot turn decoded membership into raw
+          // membership at the authoritative same-batch self-link assertion.
+          const result = await s.send("POST", "/owner-transfer", transfer);
+          assert.equal(result.status, 503, label);
+          assert.equal(result.headers.get("cache-control"), "private, no-store", label);
+          assert.deepEqual(await result.json(), { ok: false, message: GENERIC }, label);
+          assert.equal(s.stats.batches, 1, label);
+          unchanged();
+        } finally {
+          s.sqlite.close();
+        }
+      }
+    }
+  }
+});
