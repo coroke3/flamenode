@@ -40,7 +40,8 @@ export function pageEventIds(video: VideoRow, videoEventIds: readonly string[]):
 
 /**
  * A deterministic continuation guard, not an authorization token or an atomic D1 snapshot.
- * It binds the authenticated/active-X identity, video version, resolved access flags and ordered loaded event IDs.
+ * It binds the authenticated/active-X identity, video version, resolved access flags, exact normal-mode fields,
+ * first-YouTube-attach exception and ordered loaded event IDs. It does not freeze mutable form-option data.
  * Event titles are deliberately excluded: the form-options access projection does not load them.
  */
 export async function editReadScopeOf(args: {
@@ -49,10 +50,14 @@ export async function editReadScopeOf(args: {
   video: Pick<VideoRow, "id" | "updated_at">;
   access: EditAccess;
   eventIds: readonly string[];
+  generalFields: ReadonlySet<GeneralEditableFieldKey> | undefined;
+  allowInitialYoutubeAttach: boolean;
 }): Promise<string> {
   const { access } = args;
   const payload = JSON.stringify({
-    version: 1,
+    version: 2,
+    generalFields: args.generalFields === undefined ? null : [...args.generalFields].sort(),
+    allowInitialYoutubeAttach: args.allowInitialYoutubeAttach,
     userId: args.userId,
     activeXId: args.activeXId,
     video: [args.video.id, args.video.updated_at],

@@ -259,6 +259,8 @@ export const personalEditFormOptionsRoutes = new Hono<AppEnv>().get("/:id/form-o
     video,
     access: decision.access,
     eventIds,
+    generalFields: decision.generalFields,
+    allowInitialYoutubeAttach: decision.allowInitialYoutubeAttach,
   });
   if (offset > 0) {
     const requestedScopes = c.req.queries("readScope");

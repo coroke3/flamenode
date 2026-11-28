@@ -881,6 +881,62 @@ if (runUnderRootTsx(import.meta.url)) {
     );
   });
 
+  test("U01b2a read scope distinguishes effective fields inside one unchanged permission section", async () => {
+    const fixtures = [
+      {
+        videoId: "ed-own1",
+        get: () => sqlite.prepare("SELECT user_video_edit_permission_keys_json AS policy FROM events WHERE id = 'ee1'").get().policy,
+        set: value => sqlite.prepare("UPDATE events SET user_video_edit_permission_keys_json = ? WHERE id = 'ee1'").run(value),
+      },
+      {
+        videoId: "ed-own-ee3",
+        get: () => sqlite.prepare("SELECT default_editable_fields AS policy FROM system_settings WHERE id = 'default'").get().policy,
+        set: value => sqlite.prepare("UPDATE system_settings SET default_editable_fields = ? WHERE id = 'default'").run(value),
+      },
+    ];
+    for (const fixture of fixtures) {
+      const original = fixture.get();
+      const page = () => call(url(fixture.videoId, ""), "tok-alice");
+      const first = () => call(formUrl(fixture.videoId), "tok-alice");
+      const next = snapshot => call(formUrl(fixture.videoId, undefined, 100, snapshot.readScope, snapshot.optionsSnapshotAt), "tok-alice");
+      try {
+        fixture.set("title,music");
+        const before = await page();
+        const beforeOptions = await first();
+        assert.equal(before.status, 200, fixture.videoId);
+        assert.equal(before.body.kind, "edit");
+        assert.equal(beforeOptions.body.kind, "ready");
+        assert.equal(before.body.readScope, beforeOptions.body.readScope);
+
+        // Reordering a policy's equivalent effective field set is not a new scope.
+        fixture.set("music,title");
+        const reordered = await page();
+        assert.equal(reordered.body.readScope, before.body.readScope);
+        assert.equal((await next(beforeOptions.body)).status, 200);
+
+        // The basics permission stays true even when title is removed and part is granted.
+        fixture.set("part,music");
+        const after = await page();
+        const afterOptions = await first();
+        assert.equal(after.status, 200);
+        assert.equal(after.body.kind, "edit");
+        assert.deepEqual(after.body.access, before.body.access);
+        assert.notDeepEqual(after.body.disabledFields, before.body.disabledFields);
+        assert.notEqual(after.body.readScope, before.body.readScope);
+        assert.equal(after.body.readScope, afterOptions.body.readScope);
+        const stale = await next(beforeOptions.body);
+        assert.equal(stale.status, 409);
+        assert.deepEqual(stale.body, { error: "read_scope_changed" });
+        assert.equal(stale.headers.get("cache-control"), "private, no-store");
+        const fresh = await next(afterOptions.body);
+        assert.equal(fresh.status, 200);
+        assert.equal(fresh.body.readScope, after.body.readScope);
+      } finally {
+        fixture.set(original);
+      }
+    }
+  });
+
   test("U01b2a attached-event sentinel distinguishes exactly 100 from 101 and never returns more than 100", async () => {
     const originalPrimary = sqlite.prepare("SELECT primary_event_id FROM videos WHERE id = 'ed-own1'").get().primary_event_id;
     const originalLinks = sqlite.prepare("SELECT event_id FROM video_events WHERE video_id = 'ed-own1' ORDER BY event_id").all().map((row) => row.event_id);

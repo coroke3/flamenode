@@ -61,6 +61,8 @@ export const personalEditPageRoutes = new Hono<AppEnv>().get("/:id", async (c) =
     video,
     access,
     eventIds,
+    generalFields: decision.generalFields,
+    allowInitialYoutubeAttach: decision.allowInitialYoutubeAttach,
   });
   const s = access.sections;
   const disabledSections = [
