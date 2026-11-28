@@ -6,7 +6,7 @@ import { runUnderRootTsx } from "./support/personalHarness.mjs";
 // while a stale, complete event playlist is fetched from R2. This is a
 // synthetic fake-R2 regression, not a workerd CPU / colo-consistency result.
 if (runUnderRootTsx(import.meta.url)) {
-  const { loadPublicSnapshot } = await import("../src/lib/publicSnapshot.ts");
+  const { loadPublicSnapshot, revalidatePublicSnapshotManifest } = await import("../src/lib/publicSnapshot.ts");
   const manifestKey = "visibility/blocked-entities.v1.json";
   const playlistKey = "events/evt-1/playlist.v1.json";
   const videoKey = "videos/vid-safe.json";
@@ -49,11 +49,14 @@ if (runUnderRootTsx(import.meta.url)) {
         if (key === manifestKey) {
           if (mode === "missing-initial") return null;
           const value = manifest();
-          return { etag: currentEtag, size: Buffer.byteLength(value), text: async () => value };
+          return { etag: mode === "initial-empty-etag" ? "" : currentEtag, size: Buffer.byteLength(value), text: async () => value };
         }
         if (key === videoKey) {
           return { size: Buffer.byteLength(JSON.stringify(videoDetail)),
-            json: async () => structuredClone(videoDetail) };
+            json: async () => {
+              if (mode === "video-race") currentEtag = '"manifest-v2"';
+              return structuredClone(videoDetail);
+            } };
         }
         if (key === playlistKey) {
           if (mode === "race") currentEtag = '"manifest-v2"';
@@ -146,6 +149,68 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.deepEqual(slots.calls, ["GET " + manifestKey, "GET " + slotsKey]);
   });
 
+
+
+  test("SEC-712 epoch: enforce video receipt is the initial manifest ETag, without another read", async () => {
+    for (const guardModeRaw of ["enforce", "observe", "off"]) {
+      const h = fixture();
+      const result = await loadPublicSnapshot({ bucket: h.bucket, key: videoKey,
+        targetType: "video", guardModeRaw });
+      assert.equal(result.kind, "ok");
+      assert.deepEqual(result.data, videoDetail);
+      assert.equal(Object.hasOwn(result, "manifestEtag"), guardModeRaw === "enforce");
+      assert.equal(result.manifestEtag, guardModeRaw === "enforce" ? '"manifest-v1"' : undefined);
+      assert.deepEqual(h.calls, guardModeRaw === "off"
+        ? ["GET " + videoKey] : ["GET " + manifestKey, "GET " + videoKey]);
+      assert.equal(Object.hasOwn(result.data, "manifestEtag"), false);
+    }
+  });
+
+  test("SEC-712 epoch: composed consumer can reject a changed primary snapshot epoch", async () => {
+    for (const mode of ["normal", "video-race", "post-error", "post-missing", "post-empty-etag"]) {
+      const h = fixture();
+      h.setMode(mode);
+      const result = await loadPublicSnapshot({ bucket: h.bucket, key: videoKey,
+        targetType: "video", guardModeRaw: "enforce" });
+      assert.equal(result.kind, "ok", mode);
+      assert.equal(result.manifestEtag, '"manifest-v1"', mode);
+      assert.equal(await revalidatePublicSnapshotManifest(h.bucket, result.manifestEtag),
+        mode === "normal", mode);
+      assert.deepEqual(h.calls, ["GET " + manifestKey, "GET " + videoKey, "HEAD " + manifestKey]);
+    }
+  });
+
+  test("SEC-712 epoch: unavailable or denied snapshots never carry an admission receipt", async () => {
+    for (const mode of ["missing-initial", "initial-empty-etag", "post-error", "race"]) {
+      const h = fixture();
+      h.setMode(mode);
+      assert.deepEqual(await loadPublicSnapshot(options(h.bucket)), { kind: "unavailable" });
+    }
+    const h = fixture();
+    h.setBlockedEvent(true);
+    assert.deepEqual(await loadPublicSnapshot(options(h.bucket)), { kind: "not_found" });
+    h.clear();
+    for (const etag of [undefined, null, ""]) {
+      assert.equal(await revalidatePublicSnapshotManifest(h.bucket, etag), false);
+    }
+    assert.equal(await revalidatePublicSnapshotManifest(undefined, '"manifest-v1"'), false);
+    assert.deepEqual(h.calls, []);
+  });
+
+  test("SEC-712 epoch: bounded GET-only revalidation is never skipped", async () => {
+    const h = fixture();
+    const bucket = { get: key => h.bucket.get(key) };
+    const result = await loadPublicSnapshot({ bucket, key: videoKey,
+      targetType: "video", guardModeRaw: "enforce" });
+    assert.equal(result.kind, "ok");
+    assert.equal(await revalidatePublicSnapshotManifest(bucket, result.manifestEtag), true);
+    h.setEtag('"manifest-v2"');
+    assert.equal(await revalidatePublicSnapshotManifest(bucket, result.manifestEtag), false);
+    h.setMode("missing-initial");
+    assert.equal(await revalidatePublicSnapshotManifest(bucket, result.manifestEtag), false);
+    assert.deepEqual(h.calls, ["GET " + manifestKey, "GET " + videoKey,
+      "GET " + manifestKey, "GET " + manifestKey, "GET " + manifestKey]);
+  });
 
   test("SEC-712 mounted Hono route: a mid-read video revocation never reaches playlistItems", async (t) => {
     // Exercise the actual GET /api/videos/:id/viewer-overlay response boundary,

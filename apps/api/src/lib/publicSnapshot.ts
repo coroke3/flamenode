@@ -20,7 +20,7 @@ export function resolveGuardMode(raw?: string | null): PublicVisibilityGuardMode
 }
 
 export type SnapshotReadResult =
-  | { kind: "ok"; data: unknown }
+  | { kind: "ok"; data: unknown; manifestEtag?: string }
   | { kind: "not_found" }
   | { kind: "unavailable" };
 
@@ -50,6 +50,22 @@ export async function readBoundedR2Json(
   }
 }
 
+/** Request-local admission epoch, not a cached manifest or cross-object CAS. */
+export async function revalidatePublicSnapshotManifest(
+  bucket: R2Bucket | undefined,
+  manifestEtag: string | null | undefined,
+): Promise<boolean> {
+  if (!bucket || typeof manifestEtag !== "string" || !manifestEtag) return false;
+  try {
+    const latestEtag = typeof bucket.head === "function"
+      ? (await bucket.head(PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY))?.etag ?? null
+      : (await readVisibilityManifestObject(bucket)).etag;
+    return latestEtag === manifestEtag;
+  } catch {
+    return false;
+  }
+}
+
 export async function loadPublicSnapshot(options: {
   bucket?: R2Bucket;
   key: string;
@@ -75,7 +91,7 @@ export async function loadPublicSnapshot(options: {
     try {
       const manifestResult = await readVisibilityManifestObject(bucket);
       if (guardMode === "enforce") {
-        if (!manifestResult.etag) {
+        if (typeof manifestResult.etag !== "string" || !manifestResult.etag) {
           return { kind: "unavailable" };
         }
         initialManifestEtag = manifestResult.etag;
@@ -105,20 +121,9 @@ export async function loadPublicSnapshot(options: {
   const isPublicEventPlaylist =
     targetType === "event_slots" &&
     /^events\/[A-Za-z0-9_-]{1,64}\/playlist\.v1\.json$/.test(key);
-  if (guardMode === "enforce" && isPublicEventPlaylist) {
-    try {
-      const latestEtag = typeof bucket.head === "function"
-        ? (await bucket.head(PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY))?.etag ?? null
-        : (await readVisibilityManifestObject(bucket)).etag;
-      if (!initialManifestEtag || !latestEtag ||
-          latestEtag !== initialManifestEtag) {
-        // An R2 mutation, missing manifest or unverifiable ETag is a hard
-        // deny; the initial blocked-video context can no longer be trusted.
-        return { kind: "unavailable" };
-      }
-    } catch {
-      return { kind: "unavailable" };
-    }
+  if (guardMode === "enforce" && isPublicEventPlaylist &&
+      !(await revalidatePublicSnapshotManifest(bucket, initialManifestEtag))) {
+    return { kind: "unavailable" };
   }
 
   const filtered = filterPublicArtifactPayload(
@@ -144,5 +149,9 @@ export async function loadPublicSnapshot(options: {
     }
   }
 
-  return { kind: "ok", data: filtered };
+  // Internal receipt only; consumers must revalidate before committing a
+  // composed response. Never put the manifest ETag into the public DTO.
+  return initialManifestEtag === null
+    ? { kind: "ok", data: filtered }
+    : { kind: "ok", data: filtered, manifestEtag: initialManifestEtag };
 }
