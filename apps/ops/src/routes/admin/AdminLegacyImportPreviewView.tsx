@@ -230,6 +230,9 @@ export function AdminLegacyImportPreviewView({
   const active = React.useRef(false);
   const activeFetch = React.useRef(fetchFn);
   activeFetch.current = fetchFn;
+  // Confirmation may synchronously change the host's current write opt-in.
+  const activeAllowApply = React.useRef(allowApply);
+  activeAllowApply.current = allowApply;
   const [source, setSource] = React.useState<OpsFetch>(() => fetchFn);
 
   // Do not render a preview or apply control from a prior transport / session,
@@ -453,10 +456,10 @@ export function AdminLegacyImportPreviewView({
   }
 
   async function runApply(): Promise<void> {
-    if (!canApply || active.current || !credential || !liveForm()) return;
+    if (!canApply || !activeAllowApply.current || active.current || !credential || !liveForm()) return;
     if (!confirmApply("プレビュー済みの旧形式データをDB正本へ反映します。続行しますか？")) return;
     // Confirmation is a callback boundary; never use a retired form receipt.
-    if (!liveForm() || active.current) return;
+    if (!liveForm() || !activeAllowApply.current || active.current) return;
     const issued = credential;
     if (issued.expiresAt <= Math.floor(Date.now() / 1000)) {
       setCredential(null);

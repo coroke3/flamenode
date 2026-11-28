@@ -13,6 +13,7 @@ for (const key of ["window", "document", "navigator", "HTMLElement", "Node"]) {
 }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const { createRoot } = await import("react-dom/client");
+const { flushSync } = await import("react-dom");
 const expires = () => Math.floor(Date.now() / 1000) + 3600;
 const preview = () => ({
   ok: true, mode: "preview", preview_token: "private-token",
@@ -42,7 +43,8 @@ async function mount(props = {}) {
     await flush();
   };
   await render(props);
-  return { host, render, cleanup: async () => {
+  const renderSync = (next) => flushSync(() => root.render(React.createElement(AdminLegacyImportPreviewView, next)));
+  return { host, render, renderSync, cleanup: async () => {
     await React.act(async () => root.unmount());
     host.remove();
   }};
@@ -728,6 +730,41 @@ test("MIG-0737 U02: mismatched or incomplete 200 continuation cannot reissue app
       assert.equal([...ui.host.querySelectorAll("button")].find(el =>
         el.textContent.trim() === "確認して1ステップ反映").disabled, true);
       assert.doesNotMatch(ui.host.innerHTML, /private-hash|other-plan|private-token/);
+    } finally { await ui.cleanup(); }
+  }
+});
+
+
+test("MIG-0737 U02: revoked write opt-in during confirmation blocks initial and continuation POST", async () => {
+  for (const continuation of [false, true]) {
+    const requests = [];
+    let revoke = false;
+    let confirmations = 0;
+    let ui;
+    const fn = async (_, init) => {
+      const mode = init.body.get("mode");
+      requests.push(mode);
+      return reply(200, mode === "preview" ? preview() : step);
+    };
+    const confirmApply = () => {
+      confirmations++;
+      if (revoke) ui.renderSync({ fetchFn: fn, allowApply: false, confirmApply });
+      return true;
+    };
+    ui = await mount({ fetchFn: fn, allowApply: true, confirmApply });
+    try {
+      await chooseFiles(ui, [file]);
+      await click(ui, "サーバーでプレビュー");
+      if (continuation) await click(ui, "確認して1ステップ反映");
+      revoke = true;
+      const label = continuation ? "続きの1ステップを承認して実行" : "確認して1ステップ反映";
+      await click(ui, label);
+      assert.deepEqual(requests, continuation ? ["preview", "apply"] : ["preview"]);
+      assert.equal(confirmations, continuation ? 2 : 1);
+      assert.match(ui.host.textContent, /書き込み操作は移行ゲート未完了/);
+      assert.equal([...ui.host.querySelectorAll("button")].find(el =>
+        el.textContent.trim() === label).disabled, true);
+      assert.doesNotMatch(ui.host.innerHTML, /private-token|private-hash/);
     } finally { await ui.cleanup(); }
   }
 });
