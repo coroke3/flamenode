@@ -208,15 +208,67 @@ if (runTestWithTsx(import.meta.url)) {
     assert.deepEqual(sqlite.prepare("SELECT value FROM receipt_probe ORDER BY id").all().map(row => row.value), ["c", "b"]);
   });
 
+  // Validate semantic success on the same request as the D1 receipt.
+  // Direct SQLite snapshots are fixture verification, not application D1 reads.
+  async function assertU01Outcome(res, before, after, expected) {
+    const sessionCookie = () => setCookies(res)[BASELINE_COOKIES.sessionToken.name];
+    if (expected.kind === "session") {
+      assert.equal((await res.json())?.user?.id ?? null, expected.userId ?? null);
+      if (expected.userId) assert.equal(sessionCookie()?.value, SESSIONS.valid.sessionToken);
+    } else if (expected.kind === "csrf") {
+      const body = await res.json();
+      assert.equal(typeof body?.csrfToken, "string");
+      assert.ok(body.csrfToken.length > 0);
+      assert.ok(setCookies(res)[BASELINE_COOKIES.csrfToken.name]?.value);
+    } else if (expected.kind === "complete") {
+      const location = res.headers.get("location");
+      assert.ok(location);
+      const target = new URL(location, origin);
+      assert.equal(target.origin, origin);
+      assert.equal(target.pathname + target.search + target.hash, expected.destination);
+      assert.match(res.headers.get("cache-control") ?? "", /\bprivate\b/i);
+      assert.match(res.headers.get("cache-control") ?? "", /\bno-store\b/i);
+      assert.match(res.headers.get("vary") ?? "", /(?:^|,)\s*cookie\s*(?:,|$)/i);
+      if (expected.destination === "/dashboard") assert.equal(sessionCookie()?.value, SESSIONS.valid.sessionToken);
+    } else if (expected.kind === "signout") {
+      if (expected.change === "delete") {
+        assert.equal(sessionCookie()?.value, "");
+        assert.equal(sessionCookie()?.attributes["max-age"], "0");
+      }
+    } else {
+      assert.fail("unknown U01 outcome kind");
+    }
+    if (expected.change === "delete") {
+      assert.ok(before.some(row => row.sessionToken === expected.token));
+      assert.deepEqual(after, before.filter(row => row.sessionToken !== expected.token),
+        "only the targeted session may be deleted");
+    } else if (expected.change === "renew") {
+      const previous = before.find(row => row.sessionToken === expected.token);
+      const renewed = after.find(row => row.sessionToken === expected.token);
+      assert.ok(previous && renewed);
+      assert.ok(Number.isFinite(renewed.expires) && renewed.expires > previous.expires,
+        "renewal must actually extend the persisted expiry");
+      assert.deepEqual(after, before.map(row => row.sessionToken === expected.token
+        ? { ...row, expires: renewed.expires } : row), "only the targeted expiry may change");
+    } else {
+      assert.deepEqual(after, before, "read/denial must not change persisted sessions");
+    }
+  }
+
   test("MIG-0804 U01: per-request D1 query counts across session, csrf, signout, and complete", async (t) => {
     const cookieName = BASELINE_COOKIES.sessionToken.name;
     const csrfName = BASELINE_COOKIES.csrfToken.name;
     const validCookie = `${cookieName}=${SESSIONS.valid.sessionToken}`;
 
-    async function measure(fn) {
+    async function measure(fn, expected, prepare = () => {}) {
       const { d1, sqlite } = createHarness(t);
+      prepare(sqlite);
+      const snapshot = () => sqlite.prepare('SELECT * FROM "session" ORDER BY "sessionToken"').all()
+        .map(row => ({ ...row }));
+      const before = snapshot();
       const tracked = countD1Statements(d1);
       const res = await fn(tracked.d1, sqlite, d1);
+      await assertU01Outcome(res, before, snapshot(), expected);
       assert.deepEqual(tracked.unsupported, [], "unsupported D1 receipt invalidates the sample");
       assert.equal(tracked.receipts.length, tracked.ops.length);
       assert.ok(tracked.receipts.every(receipt => receipt.submittedStatements === 1 && receipt.method !== "batch" &&
@@ -225,43 +277,45 @@ if (runTestWithTsx(import.meta.url)) {
     }
 
     assert.deepEqual(
-      await measure((d1) => createUnmountedAuthRoutes(credentials(d1)).request(`${origin}/api/auth/session`)),
+      await measure((d1) => createUnmountedAuthRoutes(credentials(d1)).request(`${origin}/api/auth/session`), { kind: "session" }),
       { status: 200, ops: [] },
     );
     assert.deepEqual(
       await measure((d1) => createUnmountedAuthRoutes(credentials(d1)).request(`${origin}/api/auth/session`, {
         headers: { cookie: `${cookieName}=${SESSIONS.deletedToken}` },
-      })),
+      }), { kind: "session" }),
       { status: 200, ops: ["SELECT"] },
     );
     assert.deepEqual(
       await measure((d1) => createUnmountedAuthRoutes(credentials(d1)).request(`${origin}/api/auth/session`, {
         headers: { cookie: `${cookieName}=${SESSIONS.expired.sessionToken}` },
-      })),
+      }), { kind: "session", change: "delete", token: SESSIONS.expired.sessionToken }),
       { status: 200, ops: ["SELECT", "DELETE"] },
     );
     assert.deepEqual(
-      await measure((d1, sqlite) => {
-        sqlite.prepare('UPDATE "session" SET expires = ? WHERE "sessionToken" = ?')
-          .run(Date.now() + 29.9 * 86_400_000, SESSIONS.valid.sessionToken);
+      await measure((d1) => {
         return createUnmountedAuthRoutes(credentials(d1)).request(`${origin}/api/auth/session`, {
           headers: { cookie: validCookie },
         });
+      }, { kind: "session", userId: SESSIONS.valid.userId }, sqlite => {
+        sqlite.prepare('UPDATE "session" SET expires = ? WHERE "sessionToken" = ?')
+          .run(Date.now() + 29.9 * 86_400_000, SESSIONS.valid.sessionToken);
       }),
       { status: 200, ops: ["SELECT"] },
     );
     assert.deepEqual(
-      await measure((d1, sqlite) => {
-        sqlite.prepare('UPDATE "session" SET expires = ? WHERE "sessionToken" = ?')
-          .run(Date.now() + 2 * 86_400_000, SESSIONS.valid.sessionToken);
+      await measure((d1) => {
         return createUnmountedAuthRoutes(credentials(d1)).request(`${origin}/api/auth/session`, {
           headers: { cookie: validCookie },
         });
+      }, { kind: "session", userId: SESSIONS.valid.userId, change: "renew", token: SESSIONS.valid.sessionToken }, sqlite => {
+        sqlite.prepare('UPDATE "session" SET expires = ? WHERE "sessionToken" = ?')
+          .run(Date.now() + 2 * 86_400_000, SESSIONS.valid.sessionToken);
       }),
       { status: 200, ops: ["SELECT", "UPDATE"] },
     );
     assert.deepEqual(
-      await measure((d1) => createUnmountedAuthRoutes(credentials(d1)).request(`${origin}/api/auth/csrf`)),
+      await measure((d1) => createUnmountedAuthRoutes(credentials(d1)).request(`${origin}/api/auth/csrf`), { kind: "csrf" }),
       { status: 200, ops: [] },
     );
     assert.deepEqual(
@@ -280,7 +334,7 @@ if (runTestWithTsx(import.meta.url)) {
           },
           body: new URLSearchParams({ csrfToken: "invalid-csrf-token" }),
         });
-      }),
+      }, { kind: "signout" }),
       { status: 302, ops: [] },
     );
     assert.deepEqual(
@@ -302,17 +356,18 @@ if (runTestWithTsx(import.meta.url)) {
           },
           body: new URLSearchParams({ csrfToken }),
         });
-      }),
+      }, { kind: "signout", change: "delete", token: SESSIONS.valid.sessionToken }),
       { status: 302, ops: ["DELETE"] },
     );
     assert.deepEqual(
-      await measure((d1, sqlite) => {
-        sqlite.prepare('UPDATE "session" SET expires = ? WHERE "sessionToken" = ?')
-          .run(Date.now() + 29.9 * 86_400_000, SESSIONS.valid.sessionToken);
+      await measure((d1) => {
         return createUnmountedAuthCompleteRoutes(credentials(d1), async () => {}).request(
           `${origin}/auth/complete?next=%2Fdashboard`,
           { headers: { cookie: validCookie } },
         );
+      }, { kind: "complete", destination: "/dashboard" }, sqlite => {
+        sqlite.prepare('UPDATE "session" SET expires = ? WHERE "sessionToken" = ?')
+          .run(Date.now() + 29.9 * 86_400_000, SESSIONS.valid.sessionToken);
       }),
       { status: 303, ops: ["SELECT"] },
     );
@@ -320,7 +375,7 @@ if (runTestWithTsx(import.meta.url)) {
       await measure((d1) => createUnmountedAuthCompleteRoutes(credentials(d1), async () => {}).request(
         `${origin}/auth/complete?next=%2Fdashboard`,
         { headers: { cookie: `${cookieName}=${SESSIONS.deletedToken}` } },
-      )),
+      ), { kind: "complete", destination: "/entry" }),
       { status: 303, ops: ["SELECT", "SELECT", "SELECT", "SELECT"] },
     );
   });
