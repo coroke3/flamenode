@@ -185,8 +185,8 @@ const XID_USER_SQL_PROJECTION = XID_USER_COLUMN_ORDER.map((name) => {
 const XID_ACTOR_ICON_OMITTED_SQL = `CASE WHEN typeof(active_x."icon_url") = 'text'
   AND length(CAST(active_x."icon_url" AS BLOB)) > ${EXTRA_TEXT_CAPS.actorXIconUrl}
   AND typeof(u."active_x_user_id") = 'text'
-  AND CAST(u."active_x_user_id" AS BLOB) = CAST((SELECT canonical_id FROM bounded_resolved) AS BLOB)
-  AND CAST((SELECT direct_id FROM facts) AS BLOB) = CAST((SELECT canonical_id FROM bounded_resolved) AS BLOB)
+  AND CAST(u."active_x_user_id" AS BLOB) = CAST(r.canonical_id AS BLOB)
+  AND CAST(r.direct_id AS BLOB) = CAST(r.canonical_id AS BLOB)
   THEN 1 ELSE 0 END`;
 const XID_INVALID_SNAPSHOT_SQL = [
   ...XID_USER_TEXT_COLUMNS.map(([name, bytes]) =>
@@ -276,7 +276,7 @@ async function loadSelectedIdentity(
       LIMIT ${XID_RESOLUTION_PROOF_MAX_VALUES + 1}
     ),
     ${XID_RESOLUTION_PROOF_STAGES_SQL},
-    resolution_scope AS (
+    resolution_scope AS MATERIALIZED (
       SELECT CASE WHEN ? = 1 AND (SELECT COUNT(*) FROM resolution_proof_inputs) <= ${XID_RESOLUTION_PROOF_MAX_VALUES}
         THEN CASE WHEN NOT EXISTS (
           SELECT 1 FROM resolution_proof_stage_4 WHERE (${XID_RESOLUTION_PROOF_SQL}) = 0
@@ -285,27 +285,35 @@ async function loadSelectedIdentity(
     ),
     direct_matches AS (
       SELECT normalized_id, approval_status FROM direct_candidates
-      WHERE (SELECT exact_scope FROM resolution_scope) = 0
+      CROSS JOIN resolution_scope scope
+      WHERE scope.exact_scope = 0
         OR ${asciiFinalResolutionSql("raw_id")} = normalized_id
     ),
     alias_matches AS (
-      SELECT CASE WHEN (SELECT exact_scope FROM resolution_scope) = 1
+      SELECT CASE WHEN scope.exact_scope = 1
         THEN ${asciiFinalResolutionSql("raw_target_id")} ELSE target_id END AS target_id,
         target_status
       FROM alias_candidates
-      WHERE (SELECT exact_scope FROM resolution_scope) = 0
+      CROSS JOIN resolution_scope scope
+      WHERE scope.exact_scope = 0
         OR ${asciiFinalResolutionSql("raw_alias_id")} = normalized_alias_id
     ),
+    -- Aggregate each candidate relation once. MIN is consumed only for a
+    -- unique direct match or one distinct valid alias target; ambiguity still
+    -- fails closed. Avoid repeated scalar expansion of the proof CTE chain.
     facts AS (
-      SELECT
-        (SELECT COUNT(*) FROM direct_matches) AS direct_count,
-        (SELECT normalized_id FROM direct_matches LIMIT 1) AS direct_id,
-        (SELECT approval_status FROM direct_matches LIMIT 1) AS direct_status,
-        (SELECT COUNT(*) FROM alias_matches) AS alias_count,
-        (SELECT COUNT(DISTINCT target_id) FROM alias_matches) AS alias_target_count,
-        (SELECT COUNT(*) FROM alias_matches WHERE target_id IS NULL OR
-          (target_status IS NULL OR target_status NOT IN ('pending','approved','imported'))) AS invalid_alias_count,
-        (SELECT target_id FROM alias_matches LIMIT 1) AS alias_target_id
+      SELECT direct.*, aliases.*
+      FROM (
+        SELECT COUNT(*) AS direct_count, MIN(normalized_id) AS direct_id,
+          MIN(approval_status) AS direct_status FROM direct_matches
+      ) direct
+      CROSS JOIN (
+        SELECT COUNT(*) AS alias_count,
+          COUNT(DISTINCT target_id) AS alias_target_count,
+          COUNT(CASE WHEN target_id IS NULL OR target_status IS NULL OR
+            target_status NOT IN ('pending','approved','imported') THEN 1 END) AS invalid_alias_count,
+          MIN(target_id) AS alias_target_id FROM alias_matches
+      ) aliases
     ),
     resolved AS (
       SELECT CASE
@@ -317,17 +325,17 @@ async function loadSelectedIdentity(
           THEN NULL ELSE alias_target_id END
         WHEN direct_count = 1 AND direct_status IN ('pending','approved','imported')
         THEN direct_id ELSE NULL
-      END AS canonical_id
+      END AS canonical_id, direct_id
       FROM facts
     ),
     -- SEC-726: even a short alias may resolve to a huge legacy ID. Bound in SQL.
-    bounded_resolved AS (
+    bounded_resolved AS MATERIALIZED (
       SELECT CASE WHEN canonical_id IS NOT NULL
         AND typeof(canonical_id) = 'text'
         AND instr(canonical_id, char(0)) = 0
         AND length(canonical_id) BETWEEN 1 AND ${MAX_SELECTED_LEGACY_X_CODEPOINTS}
         AND length(CAST(canonical_id AS BLOB)) <= ${MAX_SELECTED_LEGACY_X_UTF8_BYTES}
-      THEN canonical_id ELSE NULL END AS canonical_id
+      THEN canonical_id ELSE NULL END AS canonical_id, direct_id
       FROM resolved
     )
     SELECT
@@ -347,17 +355,17 @@ async function loadSelectedIdentity(
       ${guardedNumericExpr('settings."audit_long_retention_days"')} AS cg_audit_long_retention_days,
       ${guardedNumericExpr('settings."audit_max_payload_bytes"')} AS cg_audit_max_payload_bytes,
       ${guardedNumericExpr('settings."audit_compact_after_days"')} AS cg_audit_compact_after_days,
-      (SELECT canonical_id FROM bounded_resolved) AS resolved_x_user_id,
+      r.canonical_id AS resolved_x_user_id,
       (SELECT ${guardedTextExpr('x."approval_status"', EXTRA_TEXT_CAPS.linkedApprovalStatus)}
        FROM x_user_account_links l
        INNER JOIN x_users x ON x.id = l.x_user_id
-       CROSS JOIN bounded_resolved r
        WHERE l.auth_user_id = u.id
          -- CURRENT getLinkedXUserForAuthUser requires the exact canonical link ID.
          -- Normalization resolves the identity; it must not broaden account membership.
          AND l.x_user_id = r.canonical_id
        LIMIT 1) AS linked_approval_status
     FROM "user" u
+    CROSS JOIN bounded_resolved r
     LEFT JOIN x_users active_x ON active_x.id = u.active_x_user_id
     LEFT JOIN system_settings settings ON settings.id = 'default'
     WHERE u.id = ? LIMIT 1
