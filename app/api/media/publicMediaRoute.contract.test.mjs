@@ -15,3 +15,12 @@ test("RH-023: Next invalid-key 404 does not cache denial after publication", () 
   assert.match(source, /if \(!isValidPublicMediaKey\(rawKey\)\)\s*\{[\s\S]*?status: 404,[\s\S]*?"Cache-Control": "no-store"/);
   assert.match(source, /"X-Content-Type-Options": "nosniff"/);
 });
+
+test("RH-025: Next slot icon outer failure has fixed safe diagnostics and outage response", async () => {
+  const slotSource = await readFile(new URL("./slot-submission-icon/[slotId]/route.ts", import.meta.url), "utf8");
+  assert.match(slotSource, /return await serveSlotSubmissionIconRow\(env, probe\.row, null, request\)/);
+  assert.match(slotSource, /return await serveSlotSubmissionIconRow\(env, probe\.row, viewer, request\)/);
+  assert.match(slotSource, /\} catch \{\s*\/\/[^\n]*\n\s*try \{ console\.error\("\[slot-submission-icon\] media read failed"\); \} catch \{\}\s*return new Response\("Media temporarily unavailable", \{\s*status: 503,\s*headers: UNAVAILABLE_HEADERS,\s*\}\);/);
+  assert.doesNotMatch(slotSource, /console\.error\("\[slot-submission-icon\] media read failed",/);
+  assert.match(slotSource, /const UNAVAILABLE_HEADERS = \{\s*"Cache-Control": "no-store",\s*"Retry-After": "30",/);
+});

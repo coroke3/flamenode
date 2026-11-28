@@ -85,11 +85,9 @@ export async function GET(
     }
 
     return await serveSlotSubmissionIconRow(env, probe.row, viewer, request);
-  } catch (error) {
-    console.error("[slot-submission-icon] media read failed", {
-      slotId,
-      error,
-    });
+  } catch {
+    // Keep provider errors and private request identifiers out of diagnostics.
+    try { console.error("[slot-submission-icon] media read failed"); } catch {}
     return new Response("Media temporarily unavailable", {
       status: 503,
       headers: UNAVAILABLE_HEADERS,
