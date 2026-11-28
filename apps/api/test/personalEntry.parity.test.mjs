@@ -783,6 +783,79 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("S2 bounds: continuation question arms exclude the fixed slot event", async () => {
+    const fixed = "zz_u01bcq_fixed";
+    const tail = "zz_u01bcq_tail";
+    const slot = "sl-u01bcq";
+    const path = `/api/personal/entry/slotted?slot=${slot}`;
+    const addQuestion = (event, key, active, order) => {
+      sqlite.prepare("INSERT INTO event_custom_questions (id,event_id,question_key,label,is_active,sort_order) VALUES (?,?,?,?,?,?)")
+        .run(`${event}-${key}`, event, key, key, active, order);
+    };
+    const assertReadBudget = (r) => {
+      assert.equal(r.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+      assert.ok(r.stats.maxBinds <= 100);
+      assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
+    };
+    try {
+      insertEvent(fixed, { entry_start_time: NOW - 9000, entry_end_time: NOW - 500, allow_user_video_event_links: 1 });
+      insertEvent(tail, { entry_start_time: NOW - 1000, entry_end_time: NOW + 6000, allow_user_video_event_links: 1 });
+      sqlite.prepare("INSERT INTO slots (id,event_id,status,reserved_by_user_id,x_user_id,start_time,sort_order) VALUES (?,?,?,?,?,?,?)")
+        .run(slot, fixed, "reserved", "u_alice", "alice_x", NOW + 100000, 0);
+      const inventory = await allPages(path, "tok-alice", "eventOptions");
+      const accepting = inventory.ids.filter((id) => id !== fixed);
+      assert.equal(inventory.ids.filter((id) => id === fixed).length, 1);
+      assert.equal(accepting.at(-1), tail);
+      addQuestion(fixed, "fixed_q", 1, 0);
+      const tailKeys = Array.from({ length: 18 }, (_, i) => `q_${String(i).padStart(2, "0")}`);
+      tailKeys.forEach((key, i) => addQuestion(tail, key, 1, i));
+      for (const event of [fixed, tail]) {
+        addQuestion(event, "stage_permission", 0, 30);
+        addQuestion(event, "inactive_q", 0, 31);
+      }
+      const first = await call(path, "tok-alice");
+      assert.equal(first.status, 200);
+      const fixedOption = first.body.eventOptions.find((o) => o.id === fixed);
+      assert.deepEqual(fixedOption.custom_questions.map((q) => q.question_key), ["fixed_q"]);
+      assert.deepEqual(JSON.parse(fixedOption.video_form_settings_json).stage_permissions.map((p) => [p.id, p.enabled]), [["stage_permission", false]]);
+      assertReadBudget(first);
+      const continuation = `${path}&offset=${accepting.length - 1}`;
+      const last = await call(continuation, "tok-alice");
+      assert.equal(last.status, 200);
+      assert.deepEqual(last.body.eventOptions.map((o) => o.id), [tail]);
+      assert.deepEqual(last.body.eventOptions[0].custom_questions.map((q) => q.question_key), tailKeys);
+      assert.deepEqual(JSON.parse(last.body.eventOptions[0].video_form_settings_json).stage_permissions.map((p) => [p.id, p.enabled]), [["stage_permission", false]]);
+      assert.deepEqual([last.body.truncated, last.body.nextOffset], [false, null]);
+      assertReadBudget(last);
+      // Even an over-limit fixed event is irrelevant to an empty continuation.
+      for (let i = 1; i < 19; i++) addQuestion(fixed, `fixed_extra_${i}`, 1, i);
+      const empty = await call(`${path}&offset=${accepting.length}`, "tok-alice");
+      assert.equal(empty.status, 200);
+      assert.deepEqual([empty.body.eventOptions, empty.body.truncated, empty.body.nextOffset], [[], false, null]);
+      assertReadBudget(empty);
+      const initialOverflow = await call(path, "tok-alice");
+      assert.equal(initialOverflow.status, 503);
+      assert.deepEqual(initialOverflow.body, { error: "unavailable" });
+      assertReadBudget(initialOverflow);
+      // A visible event still enforces the original per-event cap.
+      addQuestion(tail, "tail_overflow", 1, 19);
+      const overflow = await call(continuation, "tok-alice");
+      assert.equal(overflow.status, 503);
+      assert.deepEqual(overflow.body, { error: "unavailable" });
+      assertReadBudget(overflow);
+      sqlite.prepare("DELETE FROM event_custom_questions WHERE event_id = ? AND question_key = ?").run(tail, "tail_overflow");
+      const recovered = await call(continuation, "tok-alice");
+      assert.equal(recovered.status, 200);
+      assert.deepEqual(recovered.body.eventOptions[0].custom_questions.map((q) => q.question_key), tailKeys);
+      assertReadBudget(recovered);
+    } finally {
+      sqlite.prepare("DELETE FROM event_custom_questions WHERE event_id IN (?,?)").run(fixed, tail);
+      sqlite.prepare("DELETE FROM slots WHERE id = ?").run(slot);
+      sqlite.prepare("DELETE FROM events WHERE id IN (?,?)").run(fixed, tail);
+    }
+  });
+
   test("S2 bounds: an in-page fixed slot event cut by the byte envelope fails closed", async () => {
     const preceding = "a_pgcut_first";
     const fixed = "a_pgcut_fixed";

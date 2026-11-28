@@ -126,7 +126,7 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
            ORDER BY events.id
            LIMIT ${ENTRY_PAGE_ROWS} OFFSET ?
          ),
-         opt_ids AS (SELECT id FROM acc UNION SELECT id FROM ev),
+         opt_ids AS (SELECT id FROM acc UNION SELECT id FROM ev WHERE ? = 0),
          ${SLOT_PART_CTES}
          SELECT 'slot' AS k, json_object('id', slot.id, 'event_id', slot.event_id, 'status', slot.status,
              'video_id', slot.video_id, 'x_user_id', slot.x_user_id, 'start_time', slot.start_time,
@@ -158,7 +158,7 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
          UNION ALL
          ${candidateArms()}`,
       )
-      .bind(slotId, ...owner.params, activeXId, now, now, now, offset, offset),
+      .bind(slotId, ...owner.params, activeXId, now, now, now, offset, offset, offset),
   );
 
   const slot = armOne<SlotRow>(arms, "slot");
