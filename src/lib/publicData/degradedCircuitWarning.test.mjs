@@ -1404,3 +1404,67 @@ registerDeadlineTests(test, assert.equal, runtime);
 registerKnownMarkerDeadlineTests(test, assert.equal, runtime);
 registerExpiredRepairHandoffTests(test, assert.equal, runtime);
 registerKnownMarkerSharedKvTests(test, assert.equal, runtime);
+
+// SEC-798: exercise the public best-effort entry points, not just their
+// directly awaited bookkeeping helpers. No real provider is contacted.
+test("SEC-798: waitUntil registration owns bookkeeping before first KV access", async () => {
+  for (const kind of ["miss", "hit"]) {
+    for (const mode of ["success", "get-reject", "throw-before", "throw-after", "context-throw", "missing", "non-function"]) {
+      const label = kind + "/" + mode;
+      const trace = [], lifetimes = [];
+      let release, reads = 0, writes = 0;
+      const gate = new Promise(resolve => { release = resolve; });
+      const context = {
+        waitUntil(promise) {
+          assert.equal(this, context, label);
+          trace.push("register");
+          if (mode === "throw-before") throw new Error("registration failed");
+          lifetimes.push(promise);
+          if (mode === "throw-after") throw new Error("registration failed after capture");
+        },
+      };
+      const kv = {
+        async get() {
+          reads++;
+          await gate;
+          if (mode === "get-reject") throw new Error("KV unavailable");
+          return null;
+        },
+        async put() { writes++; },
+        async delete() { assert.fail("unexpected delete: " + label); },
+      };
+      const api = runInNewContext(program + `
+        ;({ miss: recordDegradedCircuitR2MissBestEffort,
+            hit: recordDegradedCircuitR2HitBestEffort })
+      `, {
+        getCloudflareContext() {
+          if (mode === "context-throw") throw new Error("context unavailable");
+          if (mode === "missing") return {};
+          if (mode === "non-function") return { ctx: { waitUntil: 1 } };
+          return { ctx: context };
+        },
+        getOperationModeKv() { trace.push("binding"); return kv; },
+        Date: { now: () => 60000 },
+        setTimeout: () => assert.fail("unexpected timer: " + label),
+        console: { warn: () => assert.fail("unexpected warning: " + label) },
+      });
+      const result = api[kind]();
+      assert.equal(result, undefined, label);
+      const accepted = mode === "success" || mode === "get-reject";
+      assert.deepEqual(trace, accepted ? ["register", "binding"] :
+        mode.startsWith("throw-") ? ["register"] : [], label);
+      assert.equal(reads, accepted ? 1 : 0, label);
+      assert.equal(writes, 0, label);
+      assert.equal(lifetimes.length, accepted || mode === "throw-after" ? 1 : 0, label);
+      let settled = 0;
+      for (const lifetime of lifetimes) lifetime.then(() => settled++);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(settled, mode === "throw-after" ? 1 : 0, label);
+      release();
+      await Promise.all(lifetimes);
+      assert.equal(settled, lifetimes.length, label);
+      assert.equal(reads, accepted ? (kind === "miss" && mode === "success" ? 2 : 1) : 0, label);
+      assert.equal(writes, kind === "miss" && mode === "success" ? 1 : 0, label);
+    }
+  }
+});

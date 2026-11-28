@@ -236,16 +236,22 @@ function resolveWaitUntil(): ((promise: Promise<unknown>) => void) | null {
 
 function scheduleCircuitBookkeeping(taskFactory: () => Promise<void>): void {
   const waitUntil = resolveWaitUntil();
-  // Best-effort circuit telemetry must never create an untracked Promise.
-  // Direct async helpers remain available for tests/callers that explicitly
-  // need to await completion.
   if (!waitUntil) return;
+
+  // Register the lifetime before starting I/O. A rejected registration must
+  // not leave the first bookkeeping task detached from its request.
+  let finish: () => void = () => {};
+  const lifetime = new Promise<void>((resolve) => {
+    finish = () => resolve();
+  });
   try {
-    const task = taskFactory().catch(() => undefined);
-    waitUntil(task);
+    waitUntil(lifetime);
+    // Still start synchronously after registration, preserving the observation
+    // order and request-local context before the first await in the task.
+    void taskFactory().then(finish, finish);
   } catch {
-    // A local/runtime shim may reject waitUntil registration. Do not start a
-    // second detached I/O task here.
+    // Resolve a lifetime that may already have been registered before a throw.
+    finish();
   }
 }
 
