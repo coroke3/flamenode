@@ -741,16 +741,56 @@ export function validateSample(spec, status, responseText) {
   if (body.retried !== 0 || body.acked !== spec.count) return false;
   return spec.path.includes("kind=invalid") ? body.d1 === 0 : body.d1 > 0;
 }
+export function requireBackgroundInspectorResult(reply, method) {
+  if (!reply || typeof reply !== "object" || Array.isArray(reply)
+    || !Number.isSafeInteger(reply.id) || reply.id < 1 || reply.error !== undefined
+    || !reply.result || typeof reply.result !== "object" || Array.isArray(reply.result)) {
+    throw new Error("invalid inspector receipt: " + method);
+  }
+  return reply.result;
+}
 export function cpuFromProfile(profile, initialResolutionMs = 0.1) {
-  const names = new Map(profile.nodes.map(n => [n.id, n.callFrame.functionName]));
+  const invalid = () => { throw new Error("malformed CPU profile"); };
+  if (!Number.isFinite(initialResolutionMs) || initialResolutionMs < 0
+    || !profile || typeof profile !== "object" || Array.isArray(profile)
+    || !Array.isArray(profile.nodes) || !Array.isArray(profile.samples)
+    || !Array.isArray(profile.timeDeltas) || profile.samples.length === 0
+    || profile.samples.length !== profile.timeDeltas.length) invalid();
+  const names = new Map();
+  for (const n of profile.nodes) {
+    if (!n || typeof n !== "object" || Array.isArray(n)
+      || !Number.isSafeInteger(n.id) || n.id < 1 || names.has(n.id)
+      || !n.callFrame || typeof n.callFrame !== "object" || Array.isArray(n.callFrame)
+      || typeof n.callFrame.functionName !== "string") invalid();
+    names.set(n.id, n.callFrame.functionName);
+  }
   let cpuMs = 0, resolutionMs = initialResolutionMs;
-  profile.samples.forEach((id, i) => {
-    if (names.get(id) === "(idle)") return;
-    const ms = profile.timeDeltas[i] / 1000;
+  for (let i = 0; i < profile.samples.length; i++) {
+    const id = profile.samples[i], us = profile.timeDeltas[i];
+    if (!Number.isSafeInteger(id) || !names.has(id)
+      || !Number.isFinite(us) || us < 0) invalid();
+    if (names.get(id) === "(idle)") continue;
+    const ms = us / 1000;
     cpuMs += ms;
+    if (!Number.isFinite(cpuMs)) invalid();
     resolutionMs = Math.max(resolutionMs, ms);
-  });
+  }
   return {cpuMs, resolutionMs};
+}
+// Never substitute nominal sampler resolution for the observed largest
+// non-idle quantum. Validate before aggregate() can filter bad measurements.
+export function aggregateBackgroundSamples(rows, noiseMs, baselineResolutionMs) {
+  if (!Number.isFinite(noiseMs) || noiseMs < 0
+    || !Number.isFinite(baselineResolutionMs) || baselineResolutionMs < 0.1
+    || !rows.length || rows.some(r => !Number.isFinite(r.cpuMs) || r.cpuMs < 0
+      || !Number.isFinite(r.resolutionMs) || r.resolutionMs < 0.1)) {
+    throw new Error("invalid background measurement receipt");
+  }
+  const resolutionMs = rows.reduce((max, r) => Math.max(max, r.resolutionMs), baselineResolutionMs);
+  const summary = aggregate(rows, { runtimeClass: "S3", resolutionMs, noiseMs });
+  // Keep the pre-existing all-kind maximum and D-14-1 verdict. This does
+  // not claim the native replay, warm-only or quiet-host acceptance gates.
+  return { ...summary, resolutionMs, verdict: backgroundVerdict(summary.overallMax, noiseMs, resolutionMs) };
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const T0 = Date.now();
@@ -830,9 +870,8 @@ async function localTarget(worker, opts) {
             const data=JSON.parse(raw.toString()), cb=pending.get(data.id);
             if(cb) {pending.delete(data.id);cb(data);}
           });
-          const enabled=await call("Profiler.enable",{},8000);
-          if (enabled.error) throw Error(JSON.stringify(enabled.error));
-          await call("Profiler.setSamplingInterval",{interval:100},8000);
+          requireBackgroundInspectorResult(await call("Profiler.enable",{},8000), "Profiler.enable");
+          requireBackgroundInspectorResult(await call("Profiler.setSamplingInterval",{interval:100},8000), "Profiler.setSamplingInterval");
           return;
         } catch {try {socket?.terminate();} catch { /* ignore */ } await sleep(300);}
       }
@@ -842,15 +881,13 @@ async function localTarget(worker, opts) {
     await connect();
     progress("inspector connected");
     const run=async(spec)=>{
-      const started=await call("Profiler.start");
-      if (started.error) throw Error("V8 sampling start failed: "+JSON.stringify(started.error));
+      requireBackgroundInspectorResult(await call("Profiler.start"), "Profiler.start");
       const r=await fetch(base+spec.path,{method:"POST",body:spec.body,
         headers:{"content-type":"application/json"},signal:AbortSignal.timeout(120000)});
       const responseText=await r.text();
-      const result=await call("Profiler.stop");
-      if (result.error || !result.result?.profile) throw Error("V8 sampling failed: "+JSON.stringify(result).slice(0,300));
+      const result=requireBackgroundInspectorResult(await call("Profiler.stop"), "Profiler.stop");
       return {status:r.status, bytes:responseText.length, responseText,
-        ...cpuFromProfile(result.result.profile)};
+        ...cpuFromProfile(result.profile)};
     };
     const reload=async()=>{
       build++;
@@ -887,7 +924,7 @@ export function validateJobSample(job, kind, status, responseText) {
 }
 const d1Of = text => { try { return Number(JSON.parse(text).d1) || 0; } catch { return 0; } };
 
-async function measureJobs(target, w, opts, noiseMs, results) {
+async function measureJobs(target, w, opts, noiseMs, baselineResolutionMs, results) {
   for (const job of JOBS.filter(j => !j.golden && j.worker === w.id && (!opts.only || opts.only.includes(j.id)))) {
     progress("job " + job.id + " (" + w.id + ")");
     const rows = [];
@@ -896,7 +933,7 @@ async function measureJobs(target, w, opts, noiseMs, results) {
       if (reload) await target.reload();
       await target.seed(job.seed(kind));
       const r = await target.run(spec);
-      return { kind: kindLabel, cpuMs: r.cpuMs, status: r.status, bytes: r.bytes, d1: d1Of(r.responseText),
+      return { kind: kindLabel, cpuMs: r.cpuMs, resolutionMs: r.resolutionMs, status: r.status, bytes: r.bytes, d1: d1Of(r.responseText),
         unexpected: !validateJobSample(job, kind, r.status, r.responseText), text: r.responseText };
     };
     for (const kind of ["normal", "limit", "invalid"]) {
@@ -908,7 +945,7 @@ async function measureJobs(target, w, opts, noiseMs, results) {
     for (let i = 0; i < opts.coldSamples; i++) rows.push(await sample("normal", "cold", true));
     const firstBad = rows.find(r => r.unexpected);
     results.push({ id: job.id, worker: w.id, label: job.label, limitItems: job.limit, noiseMs,
-      summary: aggregate(rows, { runtimeClass: "S3", resolutionMs: 0.1, noiseMs }),
+      summary: aggregateBackgroundSamples(rows, noiseMs, baselineResolutionMs),
       validMeasure: !firstBad,
       firstInvalidSample: firstBad ? { kind: firstBad.kind, status: firstBad.status, body: firstBad.text.slice(0, 500) } : null });
   }
@@ -946,8 +983,10 @@ export function renderMarkdown(report) {
   lines.push("| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |");
   for (const r of rows) {
     const one = r.summary.kinds.normal.max, overall = r.summary.overallMax;
-    const verdict = r.validMeasure ? backgroundVerdict(overall, r.noiseMs, 0.1) : "INVALID";
-    const cap = r.validMeasure && overall != null && overall >= BUDGET_MS ? limitRecommendation(one) : null;
+    const resolution = r.summary.resolutionMs;
+    const knownResolution = Number.isFinite(resolution) && resolution >= 0.1;
+    const verdict = !r.validMeasure ? "INVALID" : !knownResolution ? "NOT_MEASURED" : backgroundVerdict(overall, r.noiseMs, resolution);
+    const cap = r.validMeasure && knownResolution && overall != null && overall >= BUDGET_MS ? limitRecommendation(one) : null;
     lines.push("| `" + r.id + "` | " + r.worker + " | " + (r.limitItems ?? "-") + " | " + fmt(r.noiseMs) + " | " + fmt(one) + " | " + fmt(overall) + " | **" + verdict + "** | " + (cap == null ? "-" : cap) + " |");
   }
   if (sim) {
@@ -984,8 +1023,9 @@ export async function main(args) {
     try {
       const baseline = [];
       for (let i = 0; i < opts.warmup; i++) await target.run({ path: "/__bench/noop", body: "{}" });
-      for (let i = 0; i < (opts.probe ? 3 : opts.samples); i++) baseline.push((await target.run({ path: "/__bench/noop", body: "{}" })).cpuMs);
-      const noiseMs = summarize(baseline).max ?? 0;
+      for (let i = 0; i < (opts.probe ? 3 : opts.samples); i++) baseline.push(await target.run({ path: "/__bench/noop", body: "{}" }));
+      const noiseMs = summarize(baseline.map(r => r.cpuMs)).max ?? 0;
+      const baselineResolutionMs = baseline.reduce((max, r) => Math.max(max, r.resolutionMs), 0.1);
       if (!opts.probe) {
         for (const n of [1, 17]) {
           const runs = [];
@@ -1017,7 +1057,7 @@ export async function main(args) {
             for (let i = 0; i < opts.warmup; i++) await target.run(spec);
             for (let i = 0; i < opts.samples; i++) {
               const r = await target.run(spec);
-              rows.get(s.id).push({ kind, cpuMs: r.cpuMs, status: r.status,
+              rows.get(s.id).push({ kind, cpuMs: r.cpuMs, resolutionMs: r.resolutionMs, status: r.status,
                 bytes: r.bytes, d1: d1Of(r.responseText), unexpected: !validateSample(spec, r.status, r.responseText) });
             }
           }
@@ -1027,16 +1067,16 @@ export async function main(args) {
             await target.reload();
             const spec = seedForKind(s, "normal");
             const r = await target.run(spec);
-            rows.get(s.id).push({ kind: "cold", cpuMs: r.cpuMs, status: r.status,
+            rows.get(s.id).push({ kind: "cold", cpuMs: r.cpuMs, resolutionMs: r.resolutionMs, status: r.status,
               bytes: r.bytes, d1: d1Of(r.responseText), unexpected: !validateSample(spec, r.status, r.responseText) });
           }
         }
         for (const [id, samples] of rows) {
-          results.push({ id, worker: w.id, noiseMs, summary: aggregate(samples, { runtimeClass: "S3", resolutionMs: 0.1, noiseMs }),
+          results.push({ id, worker: w.id, noiseMs, summary: aggregateBackgroundSamples(samples, noiseMs, baselineResolutionMs),
             validMeasure: samples.every(s => !s.unexpected) });
         }
       }
-      await measureJobs(target, w, opts, noiseMs, jobResults);
+      await measureJobs(target, w, opts, noiseMs, baselineResolutionMs, jobResults);
       if (w.id === "content" && !opts.only) {
         const golden = jobById("g18-golden"), runs = [];
         for (let i = 0; i < 2; i++) {

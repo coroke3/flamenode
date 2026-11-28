@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 import {
   createStrictD1TraceReplay, createStrictD1TraceRecorder,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource,
-  judgeBackground, limitRecommendation, cpuFromProfile, validateSample,
+  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample,
 } from "./benchmark-background-cpu.mjs";
 import { judge, summarize, MIN_SAMPLES } from "./benchmark-api-cpu.mjs";
 
@@ -96,6 +96,32 @@ test("workerd V8 sampling ignores idle and counts actual busy-sample resolution"
   },0.1);
   assert.ok(Math.abs(cpuMs-0.8) < 1e-9);
   assert.equal(resolutionMs,0.7);
+  const valid = { nodes: [{ id: 1, callFrame: { functionName: "work" } },
+    { id: 2, callFrame: { functionName: "(idle)" } }], samples: [1,2], timeDeltas: [100,300] };
+  for (const invalid of [null, {}, {...valid,samples:[],timeDeltas:[]},
+    {...valid,samples:[99,2]}, {...valid,samples:["1",2]},
+    {...valid,timeDeltas:[100]}, {...valid,timeDeltas:[100,NaN]},
+    {...valid,timeDeltas:[100,-1]}, {...valid,timeDeltas:["100",300]},
+    {...valid,nodes:[...valid.nodes,valid.nodes[0]]},
+    {...valid,nodes:[{id:1,callFrame:{}},valid.nodes[1]]},
+    {...valid,nodes:[{id:0,callFrame:{functionName:"work"}},valid.nodes[1]]},
+  ]) assert.throws(() => cpuFromProfile(invalid), /malformed CPU profile/);
+  for (const invalid of [-1,NaN,Infinity,"0.1"]) assert.throws(() => cpuFromProfile(valid, invalid), /malformed CPU profile/);
+  assert.deepEqual(cpuFromProfile({...valid,samples:[2],timeDeltas:[100000]}), {cpuMs:0,resolutionMs:0.1});
+  for (const reply of [null,{}, {id:1,error:{},result:{}},{id:1,result:null},{id:1,result:[]},{id:"1",result:{}}])
+    assert.throws(() => requireBackgroundInspectorResult(reply,"Profiler.start"), /invalid inspector receipt/);
+  assert.deepEqual(requireBackgroundInspectorResult({id:1,result:{}},"Profiler.start"), {});
+  const rows = Array.from({length:200}, (_,i) => ({kind:["normal","limit","invalid","cold"][i%4],
+    cpuMs:6, resolutionMs:3, status:200, bytes:10, d1:0, unexpected:false}));
+  const summary = aggregateBackgroundSamples(rows, 0.1, 0.1);
+  assert.equal(summary.resolutionMs,3);
+  assert.equal(summary.verdict,"INCONCLUSIVE");
+  const fast = rows.map(r=>({...r,cpuMs:1,resolutionMs:0.1}));
+  assert.equal(aggregateBackgroundSamples(fast,0.1,0.1).verdict,"PASS");
+  assert.equal(aggregateBackgroundSamples(fast,0.1,7).verdict,"INCONCLUSIVE");
+  for (const broken of [{cpuMs:NaN},{cpuMs:-1},{resolutionMs:NaN},{resolutionMs:0}])
+    assert.throws(() => aggregateBackgroundSamples([...fast,{...fast[0],...broken}],0.1,0.1), /invalid background measurement receipt/);
+  assert.throws(() => aggregateBackgroundSamples(fast,0.1,NaN), /invalid background measurement receipt/);
 });
 
 /** Loads the generated wrapper around a stub entry; counts calls reaching the REAL fetch. */
@@ -361,7 +387,7 @@ test("D-14-1 verdict: max is judged against 8 ms and a noisy baseline makes 4-12
 
 test("U03 renderMarkdown prints per-kind p50/p95/max and the cap only for jobs over budget", () => {
   const kind = max => ({ n: 50, p50: max / 2, p95: max * 0.9, max, unexpectedStatus: 0, maxD1Statements: 7 });
-  const summary = (o, n, l, i, c) => ({ overallMax: o, kinds: { normal: kind(n), limit: kind(l), invalid: kind(i), cold: kind(c) } });
+  const summary = (o, n, l, i, c, resolutionMs=0.1) => ({ overallMax: o, resolutionMs, kinds: { normal: kind(n), limit: kind(l), invalid: kind(i), cold: kind(c) } });
   const report = {
     kinds: ["normal", "limit", "invalid", "cold"],
     jobs: [
@@ -376,6 +402,11 @@ test("U03 renderMarkdown prints per-kind p50/p95/max and the cap only for jobs o
   assert.match(md, /\| `slow` \| sync \| 100 \| 0\.40 \| 2\.00 \| 20\.00 \| \*\*FAIL\*\* \| 3 \|/);
   assert.match(md, /\| `fast` \| fast \| 6 \| 0\.40 \| 1\.00 \| 3\.00 \| \*\*PASS\*\* \| - \|/);
   assert.match(md, /\*\*INVALID\*\*/);
+  const coarse = {...report.jobs[1], summary: summary(6,1,6,1,2,3)};
+  assert.match(renderMarkdown({...report,jobs:[coarse]}), /\*\*INCONCLUSIVE\*\*/);
+  const legacy = {...report.jobs[1], summary:{...report.jobs[1].summary}};
+  delete legacy.summary.resolutionMs;
+  assert.match(renderMarkdown({...report,jobs:[legacy]}), /\*\*NOT_MEASURED\*\*/);
 });
 
 test("U02: the wrapper source embeds a literal import() per declared module so wrangler bundles it", () => {
