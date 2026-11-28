@@ -7,10 +7,10 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
-  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace,
+  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
@@ -1612,6 +1612,112 @@ test("MIG-0639: replay target preserves live workerd CPU profiler quantum", asyn
     assert.equal(error, null);
   }
   assert.equal(nullCaught, true);
+});
+
+test("MIG-0639: worker diagnostic log tail stays bounded across output and restarts", async () => {
+  let full = "", tail = "";
+  let observations = 0;
+  const append = chunk => {
+    full += chunk;
+    tail = appendWorkerLogTail(tail, chunk);
+    assert.ok(tail.length <= 1500);
+    assert.equal(tail, full.slice(-1500));
+    assert.equal(tail.slice(-1000), full.slice(-1000));
+    observations++;
+  };
+  for (const chunk of ["", "a".repeat(999), "b".repeat(501), "c", "d".repeat(1600),
+    "\ud83d", "\ude00", Buffer.from([0xe3, 0x81]), Buffer.from([0x82]),
+    Buffer.from("\u65e5\u672c\u8a9e"), "e".repeat(1499), "\ud83d\ude00"]) append(chunk);
+  for (let i = 0; i < 128; i++) {
+    append(Buffer.from(`build-${i}\n` + "o".repeat(4096)));
+    append(Buffer.from(`stderr-${i}\n` + "e".repeat(3072)));
+  }
+  for (let i = 0; i < 2; i++) {
+    const child = spawn(process.execPath, ["-e", `process.stdout.write('x'.repeat(262144)); process.stderr.write('y'.repeat(262144)); process.stdout.write('done-${i}\\n');`], { stdio: ["ignore", "pipe", "pipe"] });
+    child.stdout.on("data", append);
+    child.stderr.on("data", append);
+    await new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code, signal) => {
+        try { assert.equal(code, 0); assert.equal(signal, null); resolve(); } catch (error) { reject(error); }
+      });
+    });
+  }
+  assert.ok(full.length > 1_000_000);
+  assert.equal(tail.length, 1500);
+  assert.ok(observations > 268);
+  console.log(`observations=${observations} assertions=${observations * 3 + 7} total_units=${full.length} retained_units=${tail.length}`);
+});
+
+test("MIG-0639: native worker spawn receipt retains startup and later process errors", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-bench-spawn-test-"));
+  try {
+    for (const [command, cwd] of [[process.execPath, path.join(workspace, "missing-cwd")],
+      [path.join(workspace, "missing-executable"), workspace]]) {
+      const child = spawn(command, ["-e", "process.exit(0)"], { cwd, stdio: "ignore" });
+      const observed = observeWorkerChild(child);
+      let failure;
+      await assert.rejects(observed.started, error => {
+        failure = error;
+        return error.code === "ENOENT";
+      });
+      assert.equal(child.pid, undefined);
+      assert.throws(() => observed.assertRunning(), error => error === failure);
+      assert.throws(observed.assertNoError, error => error === failure);
+    }
+    for (const code of [0, 7]) {
+      const child = spawn(process.execPath, ["-e", `process.exit(${code})`], { cwd: workspace, stdio: "ignore" });
+      const observed = observeWorkerChild(child);
+      try {
+        await observed.started;
+        assert.ok(child.pid > 0);
+        await waitForChildExit(child);
+        assert.equal(child.exitCode, code);
+        assert.throws(() => observed.assertRunning(), /not running/);
+        assert.doesNotThrow(observed.assertNoError);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+          await waitForChildExit(child);
+        }
+      }
+    }
+    for (const stage of ["healthy", "before-stop", "after-exit"]) {
+      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: workspace, stdio: "ignore" });
+      const observed = observeWorkerChild(child);
+      const late = new Error("late process error");
+      try {
+        await observed.started;
+        assert.doesNotThrow(() => observed.assertRunning());
+        assert.doesNotThrow(observed.assertNoError);
+        // Inject a late process event; actual acquisition/termination is native.
+        if (stage === "before-stop") {
+          child.emit("error", late);
+          child.emit("error", new Error("secondary process error"));
+          assert.throws(() => observed.assertRunning(), error => error === late);
+        }
+        const stop = async () => {
+          child.kill("SIGKILL");
+          await waitForChildExit(child);
+          if (stage === "after-exit") child.emit("error", late);
+        };
+        const close = () => closeBenchmarkResources(stop, observed.assertNoError);
+        if (stage === "healthy") await close();
+        else await assert.rejects(close(), error => error === late);
+        assert.ok(child.signalCode !== null || child.exitCode !== null);
+        if (stage === "healthy") assert.doesNotThrow(observed.assertNoError);
+        else assert.throws(observed.assertNoError, error => error === late);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+          await waitForChildExit(child);
+        }
+      }
+    }
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+  assert.equal(fs.existsSync(workspace), false);
 });
 
 test("MIG-0639: Wrangler pre-spawn workspace rollback preserves the setup failure", async () => {
