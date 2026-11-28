@@ -456,6 +456,62 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  // CURRENT SQL candidate selection and final JS normalization are separate.
+  // These cases require identical final authorization, not just a matching
+  // SQL-normalized ID. Every approved case is an exact direct no-op so the
+  // regression does not also depend on the separate alias-write semantics.
+  test("SEC-726: SQL candidate selection preserves CURRENT final identity decisions", async (t) => {
+    const canonical = "sec726_norm_target";
+    const alias = "sec726_norm_alias";
+    const other = "sec726_norm_other";
+    const cases = [
+      { name: "exact direct", ids: [canonical], aliases: [], request: canonical, active: canonical, linked: true, ok: true },
+      { name: "post-prefix-space direct candidate", ids: [canonical, "@ " + canonical], aliases: [], request: canonical, active: canonical, linked: true, ok: true },
+      { name: "post-prefix-space alias ignored beside direct", ids: [canonical, other], aliases: [["@ " + canonical, other]], request: canonical, active: canonical, linked: true, ok: true },
+      { name: "post-prefix-space alias alone", ids: [canonical], aliases: [["@ " + alias, canonical]], request: alias, active: canonical, linked: true, ok: false },
+      { name: "multiple-at post-prefix-space alias", ids: [canonical], aliases: [["@@ " + alias, canonical]], request: alias, active: canonical, linked: true, ok: false },
+      { name: "joined alias target is ambiguous after JS normalization", ids: [canonical, "@ " + canonical], aliases: [[alias, canonical]], request: alias, active: canonical, linked: true, ok: false },
+      { name: "exact account membership still required", ids: [canonical], aliases: [["@ " + alias, canonical]], request: alias, active: "x_free", linked: false, ok: false },
+      { name: "absent alias", ids: [canonical], aliases: [], request: alias, active: canonical, linked: true, ok: false },
+    ];
+    for (const fixture of cases) {
+      await t.test(fixture.name, async () => {
+        const w = world();
+        try {
+          for (const id of fixture.ids) {
+            insert(w.sqlite, "x_users", { id, x_name: "Normalization probe", approval_status: "approved" });
+          }
+          for (const [aliasId, targetId] of fixture.aliases) {
+            insert(w.sqlite, "x_user_aliases", { alias_x_id: aliasId, x_user_id: targetId });
+          }
+          if (fixture.linked) insert(w.sqlite, "x_user_account_links", {
+            x_user_id: canonical, auth_user_id: "u_multi", link_role: "manager",
+          });
+          w.sqlite.prepare('UPDATE "user" SET active_x_user_id = ? WHERE id = ?').run(fixture.active, "u_multi");
+          assert.deepEqual(w.sqlite.prepare("PRAGMA foreign_key_check").all(), []);
+          const before = snapshot(w);
+          const expected = fixture.ok
+            ? { ok: true, message: "すでにこの X ID がアクティブです。" }
+            : { ok: false, message: "この X ID は現在のアカウントに紐づいていません。" };
+          const legacy = await runCurrent(w, "u_multi", current.setActiveXId, [["x_user_id", fixture.request]]);
+          assert.deepEqual(legacy.result, expected, "CURRENT final resolution");
+          assert.equal(legacy.wakes, 0);
+          assert.deepEqual(snapshot(w), before, "CURRENT no mutation");
+          const reads = w.d1.stats.reads, batches = w.d1.stats.batches;
+          const response = await runHono(w, "u_multi", "POST", "/api/xid/active", { x_user_id: fixture.request });
+          assert.equal(w.d1.stats.reads - reads, 2, "session + identity");
+          assert.equal(w.d1.stats.batches - batches, 0, "no mutation or audit batch");
+          assert.deepEqual(snapshot(w), before, "no user/identity/audit/queue changes");
+          assert.equal(w.bucket.ops.puts.length + w.bucket.ops.deletes.length, 0);
+          assert.equal(response.status, fixture.ok ? 200 : 403, "TARGET status parity");
+          assert.deepEqual(response.result, expected, "TARGET result parity");
+        } finally {
+          w.sqlite.close();
+        }
+      });
+    }
+  });
+
   test("SEC-726: a short approved alias to an oversized target is bounded in the SQL D1 row", async () => {
     const w = world();
     const unsafe = "🌀".repeat(129);
