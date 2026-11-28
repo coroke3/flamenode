@@ -508,7 +508,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  }",
     "  return {cases,productionRowsScanned:0};",
     "}",
-    "async function probeLegacyActorImport(db) {",
+    "async function probeLegacyActorImport(db, folded = false) {",
     "  const max = Number.MAX_SAFE_INTEGER;",
     "  const names = ['u04l_seq','u04l_user_history','u04l_x','u04l_x_history','u04l_queue','u04l_audit'];",
     "  const batch = async entries => {",
@@ -521,15 +521,16 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const snapshot = async () => (await batch(names.map(t=>['SELECT * FROM '+t+' ORDER BY 1']))).map(r=>r.results);",
     "  const count = expected => ['SELECT CASE WHEN changes() = ? THEN 1 ELSE json_extract(\\'not-valid-json\\', \\'$\\') END',expected];",
     "  const cases = [];",
-    "  for (const size of [1,2,40]) for (const processing of [false,true]) for (const mode of ['baseline','protected','exhausted','wrong-actor-count','wrong-queue-count','late-audit']) {",
+    "  const modes = folded ? ['protected','exhausted','wrong-actor-count','wrong-queue-count','late-audit','missing','regressed'] : ['baseline','protected','exhausted','wrong-actor-count','wrong-queue-count','late-audit'];",
+    "  for (const size of [1,2,40]) for (const processing of [false,true]) for (const mode of modes) {",
     "    const protectedMode = mode !== 'baseline';",
-    "    const start = mode === 'exhausted' ? max-size+1 : max-size;",
+    "    const start = mode === 'regressed' ? 0 : mode === 'exhausted' ? max-size+1 : max-size;",
     "    const label = [size,processing,mode].join('/');",
     "    const rows = Array.from({length:size},(_,i)=>({id:'x'+String(i).padStart(2,'0'),x_name:'name-'+i,icon_url:i%2?'https://fixture.invalid/'+i:null,youtube_channel_url:null,other_social_links:'[]'}));",
     "    const ids = rows.map(r=>r.id);",
     "    const setup = [...names.slice().reverse().map(t=>['DROP TABLE IF EXISTS '+t]),",
     "      ['CREATE TABLE u04l_seq(id INTEGER PRIMARY KEY CHECK(id=1), n INTEGER NOT NULL CHECK(typeof(n)=\\'integer\\' AND n BETWEEN 0 AND '+max+'))'],",
-    "      ['INSERT INTO u04l_seq VALUES(1,?)',start],",
+    "      ...(mode === 'missing' ? [] : [['INSERT INTO u04l_seq VALUES(1,?)',start]]),",
     "      ['CREATE TABLE u04l_user_history(version INTEGER PRIMARY KEY,id TEXT,name TEXT)'],",
     "      [\"INSERT INTO u04l_user_history VALUES(1,'user','retained')\"],",
     "      ['CREATE TABLE u04l_x(id TEXT PRIMARY KEY NOT NULL,x_name TEXT NOT NULL,icon_url TEXT,profile_text TEXT,portfolio_contact TEXT,youtube_channel_url TEXT,other_social_links TEXT,creative_start_date TEXT,approval_status TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 0)'],",
@@ -542,11 +543,13 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "    ];",
     "    if (processing) setup.push([\"INSERT INTO u04l_queue VALUES('original','users_index','global','video_visibility_update','high','processing',3,'prior',10,200,'lease-original')\"]);",
     "    if (mode === 'late-audit') setup.push([\"INSERT INTO u04l_audit VALUES('audit','[]')\"]);",
+    "    // Compare a conditional allocator UPDATE, retaining the same failure classification.",
+    "    const allocation = folded ? \"UPDATE u04l_seq SET n=n+1 WHERE id=1 AND typeof(n)='integer' AND n>=0 AND n<9007199254740991 AND n>=MAX(COALESCE((SELECT MAX(version) FROM u04l_user_history),0),COALESCE((SELECT MAX(version) FROM u04l_x_history),0)); SELECT CASE WHEN changes()<>1 THEN CASE WHEN NOT EXISTS(SELECT 1 FROM u04l_seq WHERE id=1 AND typeof(n)='integer' AND n>=0 AND n<9007199254740991) THEN RAISE(ABORT,'ACTOR_VERSION_UNAVAILABLE') WHEN (SELECT n FROM u04l_seq WHERE id=1)<MAX(COALESCE((SELECT MAX(version) FROM u04l_user_history),0),COALESCE((SELECT MAX(version) FROM u04l_x_history),0)) THEN RAISE(ABORT,'VERSION_REGRESSION') ELSE RAISE(ABORT,'SEQ_WRITE_FAILED') END END;\" : \"SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM u04l_seq WHERE id=1 AND n>=0 AND n<9007199254740991) THEN RAISE(ABORT,'ACTOR_VERSION_UNAVAILABLE') END; SELECT CASE WHEN (SELECT n FROM u04l_seq WHERE id=1)<MAX(COALESCE((SELECT MAX(version) FROM u04l_user_history),0),COALESCE((SELECT MAX(version) FROM u04l_x_history),0)) THEN RAISE(ABORT,'VERSION_REGRESSION') END; UPDATE u04l_seq SET n=n+1 WHERE id=1; SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'SEQ_WRITE_FAILED') END;\";",
     "    if (protectedMode) setup.push(",
     "      [\"CREATE TRIGGER u04l_seq_increment BEFORE UPDATE ON u04l_seq WHEN NEW.id IS NOT OLD.id OR typeof(NEW.n)<>'integer' OR OLD.n>=9007199254740991 OR NEW.n IS NOT OLD.n+1 BEGIN SELECT RAISE(ABORT,'SEQ_INCREMENT_REQUIRED'); END\"],",
     "      [\"CREATE TRIGGER u04l_seq_no_insert BEFORE INSERT ON u04l_seq BEGIN SELECT RAISE(ABORT,'SEQ_INSERT_FORBIDDEN'); END\"],",
     "      [\"CREATE TRIGGER u04l_seq_no_delete BEFORE DELETE ON u04l_seq BEGIN SELECT RAISE(ABORT,'SEQ_DELETE_FORBIDDEN'); END\"],",
-    "      [\"CREATE TRIGGER u04l_x_insert AFTER INSERT ON u04l_x BEGIN SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM u04l_seq WHERE id=1 AND n>=0 AND n<9007199254740991) THEN RAISE(ABORT,'ACTOR_VERSION_UNAVAILABLE') END; SELECT CASE WHEN (SELECT n FROM u04l_seq WHERE id=1)<MAX(COALESCE((SELECT MAX(version) FROM u04l_user_history),0),COALESCE((SELECT MAX(version) FROM u04l_x_history),0)) THEN RAISE(ABORT,'VERSION_REGRESSION') END; UPDATE u04l_seq SET n=n+1 WHERE id=1; SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'SEQ_WRITE_FAILED') END; UPDATE u04l_x SET version=(SELECT n FROM u04l_seq WHERE id=1) WHERE id=NEW.id; SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'POINTER_WRITE_FAILED') END; INSERT INTO u04l_x_history SELECT version,id,x_name,icon_url FROM u04l_x WHERE id=NEW.id; SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'HISTORY_WRITE_FAILED') END; END\"]);",
+    "      [\"CREATE TRIGGER u04l_x_insert AFTER INSERT ON u04l_x BEGIN \"+allocation+\" UPDATE u04l_x SET version=(SELECT n FROM u04l_seq WHERE id=1) WHERE id=NEW.id; SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'POINTER_WRITE_FAILED') END; INSERT INTO u04l_x_history SELECT version,id,x_name,icon_url FROM u04l_x WHERE id=NEW.id; SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'HISTORY_WRITE_FAILED') END; END\"]);",
     "    await batch(setup);",
     "    const before = await snapshot();",
     "    const insert = [\"INSERT INTO u04l_x(id,x_name,icon_url,profile_text,portfolio_contact,youtube_channel_url,other_social_links,creative_start_date,approval_status) SELECT json_extract(value,'$.id'),json_extract(value,'$.x_name'),json_extract(value,'$.icon_url'),NULL,NULL,json_extract(value,'$.youtube_channel_url'),json_extract(value,'$.other_social_links'),NULL,'imported' FROM json_each(?)\",JSON.stringify(rows)];",
@@ -556,7 +559,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "    catch (e) { failure=String(e?.message??e); }",
     "    const after = await snapshot();",
     "    if (!['baseline','protected'].includes(mode)) {",
-    "      const expectedError = mode==='exhausted'?'ACTOR_VERSION_UNAVAILABLE':['wrong-actor-count','wrong-queue-count'].includes(mode)?'malformed JSON':'UNIQUE constraint failed';",
+    "      const expectedError = ['exhausted','missing'].includes(mode)?'ACTOR_VERSION_UNAVAILABLE':mode==='regressed'?'VERSION_REGRESSION':['wrong-actor-count','wrong-queue-count'].includes(mode)?'malformed JSON':'UNIQUE constraint failed';",
     "      check(failure?.includes(expectedError),label+' expected failure');",
     "      check(same(before,after),label+' full rollback');",
     "      cases.push({size,processing,mode,rolledBack:true});",
@@ -1224,6 +1227,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const bulkAllocator = await probeBulkAllocator(db);",
     "  const protectedSequence = await probeProtectedSequence(db);",
     "  const legacyActorImport = await probeLegacyActorImport(db);",
+    "  const foldedAllocator = await probeLegacyActorImport(db, true);",
     "  const authReturning = await probeAuthReturning(db);",
     "  const retentionFanout = await probeRetentionFanout(db);",
     "  const nullableHistoryRef = await probeNullableHistoryRef(db);",
@@ -1250,7 +1254,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const missingFailed = await batchFailed([db.prepare(\"UPDATE OR IGNORE u04a_x_users SET x_name='after-missing' WHERE id='u04a-x'\")]);",
     "  const missing = { failed: missingFailed, versions: await getVersions(), name: (await all(db, sourceSql, ['admin-1']))[0]?.x_name, rows: (await all(db, 'SELECT n FROM u04a_actor_sequence')).length };",
     "  const allocator = { fractionalRejected, oldVersions, atMaxSeq, maxToken, allocatorOut, overflowBatch, missing };",
-    "return { cases: casesOut, blobCanonicalJson: blobCase?.sourceJson ?? null, blobJson1FixtureMatches, json1, json1Error, staleChanges, staleCount, rollbackFailed, rollbackCount, abandonedCount, successRef, fenceOut, positive, interleaving, interleavingFence, interleavingFailure, interleavingFailureFence, immutableHistory, immutableHistoryFailureOut, immutableHistoryLifecycle, cleanupRace: { noFk: cleanupNoFk, fk: cleanupFk }, reader, leaseLifecycle, leaseOrphan, leaseExpiry, lateRollback, allocator, metrics, backfill, pendingBackfill, pendingScale, revisionIntegrity, bulkAllocator, protectedSequence, legacyActorImport, authReturning, retentionFanout, nullableHistoryRef, actorReadEnvelope, rawActorChunks };",
+    "return { cases: casesOut, blobCanonicalJson: blobCase?.sourceJson ?? null, blobJson1FixtureMatches, json1, json1Error, staleChanges, staleCount, rollbackFailed, rollbackCount, abandonedCount, successRef, fenceOut, positive, interleaving, interleavingFence, interleavingFailure, interleavingFailureFence, immutableHistory, immutableHistoryFailureOut, immutableHistoryLifecycle, cleanupRace: { noFk: cleanupNoFk, fk: cleanupFk }, reader, leaseLifecycle, leaseOrphan, leaseExpiry, lateRollback, allocator, metrics, backfill, pendingBackfill, pendingScale, revisionIntegrity, bulkAllocator, protectedSequence, legacyActorImport, foldedAllocator, authReturning, retentionFanout, nullableHistoryRef, actorReadEnvelope, rawActorChunks };",
     "}",
     "export default {",
     "  async fetch(request, env) {",
@@ -1528,6 +1532,24 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
       for (const m of c.metrics) {
         assert.ok(Number.isSafeInteger(m.rowsRead) && m.rowsRead >= 0);
         assert.ok(Number.isSafeInteger(m.rowsWritten) && m.rowsWritten > 0);
+      }
+    }
+    const foldedAllocator = body.foldedAllocator;
+    console.log('U04FG_FOLDED_ALLOCATOR ' + JSON.stringify(foldedAllocator));
+    assert.equal(foldedAllocator.productionRowsScanned, 0);
+    assert.equal(foldedAllocator.cases.length, 42);
+    assert.equal(new Set(foldedAllocator.cases.map(c=>[c.size,c.processing,c.mode].join('/'))).size, 42);
+    assert.equal(foldedAllocator.cases.filter(c=>c.rolledBack === true).length, 36);
+    assert.equal(foldedAllocator.cases.filter(c=>c.metrics?.length === 3).length, 6);
+    for (const mode of ['exhausted','missing','regressed','wrong-actor-count','wrong-queue-count','late-audit']) {
+      assert.equal(foldedAllocator.cases.filter(c=>c.mode===mode && c.rolledBack===true).length, 6);
+    }
+    for (const c of foldedAllocator.cases.filter(c=>c.metrics)) {
+      const original = legacyActorImport.cases.find(o=>o.mode==='protected' && o.size===c.size && o.processing===c.processing);
+      assert.ok(original);
+      for (const m of c.metrics) {
+        assert.ok(Number.isSafeInteger(m.rowsRead) && m.rowsRead>=0);
+        assert.ok(Number.isSafeInteger(m.rowsWritten) && m.rowsWritten>0);
       }
     }
     const authReturning = body.authReturning;
