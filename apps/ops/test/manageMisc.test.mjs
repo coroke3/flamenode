@@ -70,6 +70,47 @@ test("MIG-0725 U02 T03: inaccessible event 404 remains 404 and no data leaks", a
   assert.deepEqual(invalid, { status: "unavailable" });
 });
 
+test("MIG-0725 U02: reject wrong notification scope and inconsistent bounded receipts", async () => {
+  const row = {
+    id: "n1", type: "video_submitted", status: "dead_letter", payload_json: "{}",
+    attempt_count: 2, last_error: null, dedupe_key: null, recipient_user_id: null,
+    event_id: "a/b", created_at: 1700000000, recipient: null,
+  };
+  const base = { ...fixture, notifFilter: "video", statusFilter: "failed", failedCount: 1, notifications: [row] };
+  const query = "event=%20a%2Fb%20&notif=video&status=%20failed%20";
+  const read = (data, q = query) => readManageNotifications(async () => response(200, data), new URLSearchParams(q));
+  const unavailable = { status: "unavailable" };
+  const rows = n => Array.from({ length: n }, (_, i) => ({ ...row, id: "n-" + i }));
+  assert.equal((await read(base)).status, "ok");
+  assert.equal((await read({ ...base, notifications: rows(50), failedCount: 50 })).status, "ok");
+  assert.equal((await read({ ...base, notifications: [], failedCount: 0, schemaMissing: true })).status, "ok");
+  for (const patch of [
+    { eventFilter: "other" }, { notifFilter: "all" }, { statusFilter: "sent" },
+    { notifications: [{ ...row, event_id: "other" }] },
+    { notifications: [{ ...row, event_id: "A/B" }] },
+    { notifications: [{ ...row, event_id: null }] },
+    { notifications: [{ ...row, id: "" }] },
+    { notifications: [row, row], failedCount: 2 },
+    { notifications: rows(51), failedCount: 51 },
+    { schemaMissing: true }, { failedCount: 0 }, { failedCount: -1 }, { failedCount: 1.5 },
+    { notifications: [{ ...row, status: "sent" }], failedCount: 0 },
+  ]) assert.deepEqual(await read({ ...base, ...patch }), unavailable);
+  for (const status of ["pending", "processing", "sent", "cancelled"]) {
+    const data = { ...base, statusFilter: status, failedCount: 0, notifications: [{ ...row, status }] };
+    const q = "event=a%2Fb&notif=video&status=" + status;
+    assert.equal((await read(data, q)).status, "ok");
+    assert.deepEqual(await read({ ...data, notifications: [row], failedCount: 1 }, q), unavailable);
+  }
+  // Hono preserves unknown trimmed status values, and defaults unknown notif
+  // values to all. Do not narrow legacy statuses or infer scope from sidebar.
+  const unfiltered = { ...base, eventFilter: "", notifFilter: "all", statusFilter: "legacy",
+    notifications: [{ ...row, event_id: "outside-sidebar", status: null }], failedCount: 0 };
+  assert.equal((await read(unfiltered, "notif=unknown&status=%20legacy%20")).status, "ok");
+  assert.deepEqual(await read({ ...unfiltered, notifications: [{ ...row, event_id: null }], failedCount: 1 },
+    "notif=unknown&status=legacy"), unavailable);
+  assert.equal((await read({ ...base, notifications: [{ ...row, status: "failed" }] })).status, "ok");
+});
+
 test("MIG-0725 U02 T04: filter select and event deep link are rendered safely", () => {
   const html = render({
     ...fixture, notifications: [{

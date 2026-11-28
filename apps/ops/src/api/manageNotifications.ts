@@ -1,5 +1,6 @@
 import { ManageNotificationCenterResponseSchema, type ManageNotificationCenterResponse } from "@flamenode/contracts";
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+import { isTerminalNotificationFailure } from "@flamenode/domain/admin";
 
 /**
  * MIG-0725 U02: CURRENT GET-form parameters, including empty values, are the
@@ -14,6 +15,29 @@ export function notificationCenterPath(search: URLSearchParams): string {
   return "/api/manage/notifications" + (suffix ? "?" + suffix : "");
 }
 
+/** Hono echoes normalized filters and reads at most 50 matching outbox rows.
+ * The event-title/sidebar projection is independently capped at 100, so it is
+ * not a complete authorization allowlist for an unfiltered notification read.
+ */
+function validNotificationReceipt(data: ManageNotificationCenterResponse, search: URLSearchParams): boolean {
+  const event = (search.get("event") ?? "").trim();
+  const rawNotif = search.get("notif");
+  const notif = rawNotif === "video" || rawNotif === "x_id" || rawNotif === "slot" ||
+    rawNotif === "chapter" || rawNotif === "other" ? rawNotif : "all";
+  const status = (search.get("status") ?? "").trim();
+  if (data.eventFilter !== event || data.notifFilter !== notif || data.statusFilter !== status) return false;
+  const rows = data.notifications;
+  if (rows.length > 50 || (data.schemaMissing && rows.length !== 0) ||
+      rows.some(row => !row.id || row.event_id === null || (event !== "" && row.event_id !== event)) ||
+      new Set(rows.map(row => row.id)).size !== rows.length) return false;
+  if (data.failedCount !== rows.filter(row => isTerminalNotificationFailure(row.status)).length) return false;
+  if (status === "failed") return rows.every(row => isTerminalNotificationFailure(row.status));
+  if (status === "pending" || status === "processing" || status === "sent" || status === "cancelled") {
+    return rows.every(row => row.status === status);
+  }
+  return true;
+}
+
 export async function readManageNotifications(
   fetchFn: OpsFetch,
   search: URLSearchParams,
@@ -22,6 +46,7 @@ export async function readManageNotifications(
   const result = await getJson<unknown>(fetchFn, notificationCenterPath(search), signal);
   if (result.status !== "ok") return result;
   const parsed = ManageNotificationCenterResponseSchema.safeParse(result.data);
-  // A malformed 200 must not expose partial protected data or masquerade as empty.
-  return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
+  // A schema-valid but misplaced or contradictory receipt is also unavailable.
+  return parsed.success && validNotificationReceipt(parsed.data, search)
+    ? { status: "ok", data: parsed.data } : { status: "unavailable" };
 }
