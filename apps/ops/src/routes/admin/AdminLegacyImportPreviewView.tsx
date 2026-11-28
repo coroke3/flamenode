@@ -112,6 +112,37 @@ function nextSuggestedRange(
   return next <= sourceRows ? { startRow: next, endRow: Math.min(next + chunkSize - 1, sourceRows) } : null;
 }
 
+const CHUNK_PAGE_SIZE = 20;
+
+type SuggestedChunkPage = {
+  index: number;
+  pageCount: number;
+  total: number;
+  ranges: SuggestedRange[];
+};
+
+// Preserve access to every CURRENT suggested range without allocating or
+// rendering the complete list. Bounds are inclusive and the final page may
+// have fewer entries. Page changes are presentation-only, not form edits.
+function suggestedChunkPage(sourceRows: number, chunkSize: number, requestedPage: number): SuggestedChunkPage | null {
+  if (!Number.isSafeInteger(sourceRows) || sourceRows <= chunkSize || !CHUNK_SIZES.includes(chunkSize)) return null;
+  const total = Math.floor((sourceRows - 1) / chunkSize) + 1;
+  const pageCount = Math.floor((total - 1) / CHUNK_PAGE_SIZE) + 1;
+  const index = Number.isSafeInteger(requestedPage) ? Math.max(0, Math.min(requestedPage, pageCount - 1)) : 0;
+  const offset = index * CHUNK_PAGE_SIZE;
+  const ranges: SuggestedRange[] = [];
+  for (let i = offset; i < Math.min(total, offset + CHUNK_PAGE_SIZE); i++) {
+    const startRow = i * chunkSize + 1;
+    const endRow = startRow + Math.min(chunkSize - 1, sourceRows - startRow);
+    ranges.push({ startRow, endRow });
+  }
+  return { index, pageCount, total, ranges };
+}
+
+function pageForChunkStart(startRow: number, chunkSize: number): number {
+  return Math.floor(Math.floor((startRow - 1) / chunkSize) / CHUNK_PAGE_SIZE);
+}
+
 type CompletedChunkStarts = Map<number, Set<number>>;
 
 function isCompletedPlan(step: LegacyImportStep, planHash: string): boolean {
@@ -165,7 +196,7 @@ function recordCompletedChunks(current: CompletedChunkStarts, entries: ReadonlyA
 
 /** MIG-0737 U02: isolated legacy-import shell.
  * Not routed, apply OFF by default until MIG-0645, MIG-0726 and independent review.
- * CURRENT's full chunk list, next-range banner and progressive apply are not yet ported.
+ * CURRENT's progressive apply/recovery/session persistence are not yet ported.
  */
 export function AdminLegacyImportPreviewView({
   fetchFn = fetch,
@@ -181,6 +212,7 @@ export function AdminLegacyImportPreviewView({
   const [estimatedRows, setEstimatedRows] = React.useState<Array<number | null | undefined>>([]);
   const [chunkSize, setChunkSize] = React.useState(250);
   const [completedChunks, setCompletedChunks] = React.useState<CompletedChunkStarts>(() => new Map());
+  const [chunkPages, setChunkPages] = React.useState<Map<number, number>>(() => new Map());
   const estimateEpoch = React.useRef(0);
   const [credential, setCredential] = React.useState<LegacyPreviewCredential | null>(null);
   const [preview, setPreview] = React.useState<LegacyImportPreview | null>(null);
@@ -258,6 +290,7 @@ export function AdminLegacyImportPreviewView({
     setRanges([]);
     setEstimatedRows([]);
     setCompletedChunks(new Map());
+    setChunkPages(new Map());
     estimateEpoch.current += 1;
     // React treats function values as updaters; wrap the fetch transport in a thunk.
     setSource(() => fetchFn);
@@ -274,6 +307,7 @@ export function AdminLegacyImportPreviewView({
     reset();
     clearMappings();
     setCompletedChunks(new Map());
+    setChunkPages(new Map());
     const selected = list ? Array.from(list) : [];
     setFiles(selected);
     setRanges(selected.map(() => ({ start: "", end: "" })));
@@ -305,7 +339,17 @@ export function AdminLegacyImportPreviewView({
     reset();
     setChunkSize(next);
     setCompletedChunks(new Map());
+    setChunkPages(new Map());
     if (hadPreview) setMessage("入力が変更されたため、プレビューをやり直してください。");
+  }
+
+  function chooseChunkPage(index: number, requestedPage: number): void {
+    if (!trusted || !liveForm() || busy || active.current || recoveryPending) return;
+    const count = estimatedRows[index];
+    if (typeof count !== "number") return;
+    const page = suggestedChunkPage(count, chunkSize, requestedPage);
+    if (!page) return;
+    setChunkPages(current => new Map(current).set(index, page.index));
   }
 
   function applySuggestedRange(index: number, range: SuggestedRange): void {
@@ -316,6 +360,7 @@ export function AdminLegacyImportPreviewView({
     reset();
     setRanges(current => current.map((value, i) => i === index ?
       { start: String(range.startRow), end: String(range.endRow) } : value));
+    setChunkPages(current => new Map(current).set(index, pageForChunkStart(range.startRow, chunkSize)));
     setMessage("入力が変更されたため、プレビューをやり直してください。");
   }
 
@@ -466,11 +511,18 @@ export function AdminLegacyImportPreviewView({
     }
   }
 
+  // Derive the completion notice only from the currently displayed successful
+  // plan and confirmed range records; editing the form clears applyStatus.
+  const completedNoticeEntries = currentApplyStatus?.status === "ok" && currentPreview &&
+    isCompletedPlan(currentApplyStatus.data, currentPreview.plan_hash)
+    ? completedChunkEntries({ files, ranges, estimatedRows, previewRanges: currentPreview.file_ranges, chunkSize })
+    : [];
+
   return (
     <section aria-label="旧形式インポート">
       <h2>旧形式インポート</h2>
       <p>旧JSON・CSV・TSVを現行DB正本に変換します。プレビューが完了するまで反映できません。</p>
-      <p>現行の全チャンク一覧・完了後バナー・複数ステップ自動再開は移行準備中です。</p>
+      <p>現行の複数ステップ自動再開・進捗復旧・セッション再開は移行準備中です。</p>
       <label>インポートファイル
         <input type="file" multiple accept=".json,.csv,.tsv,application/json,text/csv,text/tab-separated-values"
           disabled={busy || !trusted || recoveryPending} onChange={(event) => chooseFiles(event.currentTarget.files)} />
@@ -486,9 +538,14 @@ export function AdminLegacyImportPreviewView({
         const first = typeof count === "number" && count > chunkSize ? { startRow: 1, endRow: chunkSize } : null;
         const completed = trusted ? completedChunks.get(i) ?? new Set<number>() : new Set<number>();
         const next = typeof count === "number" ? nextSuggestedRange(count, chunkSize, ranges[i] ?? { start: "", end: "" }, completed) : null;
-        const selectedStart = Number(ranges[i]?.start);
-        const selectedComplete = typeof count === "number" && completed.has(selectedStart) &&
-          Number(ranges[i]?.end) === Math.min(selectedStart + chunkSize - 1, count);
+        const inputRange = ranges[i] ?? { start: "", end: "" };
+        const selectedStart = inputRange.start.trim() ? Number(inputRange.start) : 1;
+        const selectedEnd = inputRange.end.trim() ? Number(inputRange.end) : count;
+        const selectedComplete = typeof count === "number" && validRange(inputRange) && completed.has(selectedStart) &&
+          selectedEnd === Math.min(selectedStart + chunkSize - 1, count);
+        const page = typeof count === "number" ? suggestedChunkPage(count, chunkSize, chunkPages.get(i) ?? 0) : null;
+        const showCompletionNotice = !busy && selectedComplete &&
+          completedNoticeEntries.some(([index, start]) => index === i && start === selectedStart);
         return (
         <li key={i}>
           {file.name}（{file.size} bytes）
@@ -514,6 +571,33 @@ export function AdminLegacyImportPreviewView({
               onClick={() => applySuggestedRange(i, first)}>先頭{chunkSize}行を入力</button>
             <button type="button" disabled={busy || !trusted || recoveryPending || !next}
               onClick={() => { if (next) applySuggestedRange(i, next); }}>次のチャンクを入力</button>
+            {page ? <section aria-label={`${file.name}の提案チャンク一覧`} data-legacy-chunk-page>
+              <p>チャンク一覧 {page.index + 1}/{page.pageCount}ページ（全{page.total.toLocaleString()}件）</p>
+              {page.pageCount > 1 ? <div>
+                <button type="button" disabled={busy || recoveryPending || page.index === 0}
+                  onClick={() => chooseChunkPage(i, page.index - 1)}>前の一覧ページ</button>
+                <button type="button" disabled={busy || recoveryPending || page.index + 1 >= page.pageCount}
+                  onClick={() => chooseChunkPage(i, page.index + 1)}>次の一覧ページ</button>
+              </div> : null}
+              <ul>{page.ranges.map(range => {
+                const selected = validRange(inputRange) && selectedStart === range.startRow && selectedEnd === range.endRow;
+                const done = completed.has(range.startRow);
+                return <li key={range.startRow} data-legacy-chunk-row
+                  aria-current={selected ? "true" : undefined}>
+                  <span>{range.startRow.toLocaleString()}〜{range.endRow.toLocaleString()}行</span>
+                  {done ? <span data-legacy-chunk-done> 完了</span> : null}
+                  <button type="button" disabled={busy || recoveryPending}
+                    aria-label={`${range.startRow}〜${range.endRow}行を入力`}
+                    onClick={() => applySuggestedRange(i, range)}>この範囲を入力</button>
+                </li>;
+              })}</ul>
+            </section> : null}
+            {showCompletionNotice ? <div role="status" data-legacy-chunk-completion-notice>
+              <p>チャンクの反映完了を確認しました。{next ? `次の提案範囲は${next.startRow}〜${next.endRow}行です。` :
+                "これより後ろに未完了の提案範囲はありません。"}</p>
+              {next ? <button type="button" disabled={busy || recoveryPending}
+                onClick={() => applySuggestedRange(i, next)}>完了後の次の範囲を入力</button> : null}
+            </div> : null}
           </div> : null}
         </li>
         );

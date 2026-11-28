@@ -620,3 +620,86 @@ test("MIG-0737 U02: unbound, incomplete and ambiguous receipts cannot mark a chu
     } finally { await ui.cleanup(); }
   }
 });
+
+
+test("MIG-0737 U02: chunk list pages are bounded and browsing preserves the current preview", async () => {
+  const large = new File(["id\n" + "1\n".repeat(10001)], "paged.csv");
+  const requests = [];
+  const ui = await mount({ allowApply: true, confirmApply: () => true, fetchFn: async (_, init) => {
+    requests.push(init.body);
+    return reply(200, preview());
+  } });
+  const rows = () => [...ui.host.querySelectorAll("[data-legacy-chunk-row]")];
+  const getRange = () => ["range_start_0", "range_end_0"].map(name => ui.host.querySelector('input[name="' + name + '"]').value);
+  try {
+    await chooseFiles(ui, [large]);
+    assert.equal(rows().length, 20);
+    assert.match(rows()[0].textContent, /1〜250行/);
+    await click(ui, "先頭250行を入力");
+    await click(ui, "サーバーでプレビュー");
+    await click(ui, "次の一覧ページ");
+    assert.equal(rows().length, 20);
+    assert.equal(requests.length, 1);
+    assert.equal(buttonNamed(ui, "確認して1ステップ反映").disabled, false);
+    assert.deepEqual(getRange(), ["1", "250"]);
+    await click(ui, "次の一覧ページ");
+    assert.equal(rows().length, 1);
+    assert.equal(buttonNamed(ui, "次の一覧ページ").disabled, true);
+    assert.equal(rows()[0].querySelector("button").getAttribute("aria-label"), "10001〜10001行を入力");
+    await React.act(async () => rows()[0].querySelector("button").click());
+    await flush();
+    assert.deepEqual(getRange(), ["10001", "10001"]);
+    assert.equal(rows()[0].getAttribute("aria-current"), "true");
+    assert.equal(buttonNamed(ui, "確認して1ステップ反映").disabled, true);
+    assert.equal(requests.length, 1);
+    await click(ui, "前の一覧ページ");
+    assert.equal(rows().length, 20);
+    await click(ui, "先頭250行を入力");
+    assert.equal(rows()[0].getAttribute("aria-current"), "true");
+    assert.equal(buttonNamed(ui, "前の一覧ページ").disabled, true);
+    await chooseFiles(ui, [large]);
+    assert.equal(buttonNamed(ui, "前の一覧ページ").disabled, true);
+    assert.equal(requests.length, 1);
+  } finally { await ui.cleanup(); }
+});
+
+test("MIG-0737 U02: confirmed completion notice selects next range only on explicit click", async () => {
+  const large = new File(["id\n" + "1\n".repeat(251)], "notice.csv");
+  const requests = [];
+  const ui = await mount({ allowApply: true, confirmApply: () => true, fetchFn: async (_, init) => {
+    requests.push(init.body);
+    if (init.body.get("mode") === "preview") {
+      const startRow = Number(init.body.get("range_start_0"));
+      const endRow = Number(init.body.get("range_end_0"));
+      return reply(200, { ...preview(), file_ranges: [{
+        fileName: large.name, sourceRows: 251, startRow, endRow, selectedRows: endRow - startRow + 1,
+      }] });
+    }
+    return reply(200, { ok: true, mode: "apply", plan_hash: "private-hash", continuation_required: false,
+      result: { complete: true }, progress: { stage: "complete", index: 0, completed: 1, total: 1 } });
+  } });
+  const notice = () => ui.host.querySelector("[data-legacy-chunk-completion-notice]");
+  try {
+    await chooseFiles(ui, [large]);
+    await click(ui, "先頭250行を入力");
+    await click(ui, "サーバーでプレビュー");
+    assert.equal(notice(), null);
+    await click(ui, "確認して1ステップ反映");
+    assert.match(notice().textContent, /251〜251行/);
+    assert.equal(ui.host.querySelectorAll("[data-legacy-chunk-done]").length, 1);
+    assert.equal(requests.length, 2);
+    await click(ui, "完了後の次の範囲を入力");
+    assert.equal(notice(), null);
+    assert.equal(ui.host.querySelector('input[name="range_start_0"]').value, "251");
+    assert.equal(ui.host.querySelector('input[name="range_end_0"]').value, "251");
+    assert.equal(buttonNamed(ui, "確認して1ステップ反映").disabled, true);
+    assert.equal(requests.length, 2);
+    await click(ui, "サーバーでプレビュー");
+    await click(ui, "確認して1ステップ反映");
+    assert.match(notice().textContent, /これより後ろに未完了の提案範囲はありません/);
+    assert.equal(notice().querySelector("button"), null);
+    assert.equal(ui.host.querySelectorAll("[data-legacy-chunk-done]").length, 2);
+    assert.equal(requests.length, 4);
+    assert.doesNotMatch(ui.host.innerHTML, /private-token|private-hash/);
+  } finally { await ui.cleanup(); }
+});
