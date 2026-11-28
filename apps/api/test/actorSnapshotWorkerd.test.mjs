@@ -854,6 +854,56 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  check((await query('PRAGMA foreign_key_check('+r+')')).length===0,'integrity');",
     "  return {cases:all.length,pages,legacyPageBytes,inlineCount,refCount,lookupCount,rawCap,pageSize,productionRowsScanned:0};",
     "}",
+    "async function probeOperatorEnvelope(db) {",
+    "  // Disposable copy of the CURRENT operator join and row-only byte budget.",
+    "  // Do not select an overflow policy or change the public response contract.",
+    "  const u='u04op_u',x='u04op_x',rowLimit=48*1024,wireLimit=64*1024;",
+    "  const bytes=v=>new TextEncoder().encode(JSON.stringify(v)).byteLength;",
+    "  let checks=0;",
+    "  const check=(ok,label)=>{checks++;if(!ok)throw Error('operator envelope: '+label);};",
+    "  const batch=async entries=>{",
+    "    const rs=await db.batch(entries.map(([sql,...args])=>args.length?db.prepare(sql).bind(...args):db.prepare(sql)));",
+    "    check(rs.length===entries.length&&rs.every(r=>r.success===true),'batch');return rs;",
+    "  };",
+    "  const query=async(sql,...args)=>(await batch([[sql,...args]]))[0].results;",
+    "  await batch([[`CREATE TABLE ${u}(id TEXT PRIMARY KEY,name TEXT,active_x_user_id TEXT)`],[`CREATE TABLE ${x}(id TEXT PRIMARY KEY,x_name TEXT NOT NULL)`],[`CREATE INDEX ${x}_lower_id ON ${x}(lower(id))`]]);",
+    "  const variants=Array.from({length:16},(_,i)=>Array.from('abcd',(c,j)=>i&(1<<j)?c.toUpperCase():c).join(''));",
+    "  const cases=[",
+    "    {label:'ordinary',users:[['a','Name','a-x'],['b',null,'missing-x']],xs:[['a-x','X']],actors:['a','b'],operators:2,overflow:false},",
+    "    {label:'deleted',users:[],xs:[],actors:['deleted'],operators:0,overflow:false},",
+    "    {label:'duplicate-actor',users:[['a','Name',null]],xs:[],actors:['a','a','a'],operators:1,overflow:false},",
+    "    {label:'wide-user',users:[['a','n'.repeat(70000),null]],xs:[],actors:['a'],operators:1,overflow:true},",
+    "    {label:'escaped-x',users:[['a','Name','a-x']],xs:[['a-x','\\u0001'.repeat(12000)]],actors:['a'],operators:1,overflow:true},",
+    "    {label:'case-fanout',users:[['a','Name','abcd']],xs:variants.map(id=>[id,'x'.repeat(4500)]),actors:['a'],operators:16,overflow:true},",
+    "    {label:'aggregate',users:Array.from({length:4},(_,i)=>['a'+i,'n'.repeat(18000),null]),xs:[],actors:['a0','a1','a2','a3'],operators:4,overflow:true},",
+    "    {label:'combined',users:[['a','n'.repeat(20000),null]],xs:[],actors:['a'],reason:'r'.repeat(46000),operators:1,overflow:true},",
+    "    {label:'unicode-user',users:[['a','\\u{1f642}'.repeat(17000),null]],xs:[],actors:['a'],operators:1,overflow:true},",
+    "  ];",
+    "  const results=[];",
+    "  for(const spec of cases){",
+    "    await batch([[`DELETE FROM ${u}`],[`DELETE FROM ${x}`],...spec.users.map(row=>[`INSERT INTO ${u} VALUES(?,?,?)`,...row]),...spec.xs.map(row=>[`INSERT INTO ${x} VALUES(?,?)`,...row])]);",
+    "    const candidates=spec.actors.map((id,i)=>({id:'audit-'+i,table_name:'events',target_id:'event',operation:'UPDATE',changed_keys_json:'[]',actor_user_id:id,actor_x_user_id:null,actor_snapshot_json:'{}',reason:spec.reason??null,context:null,retention_class:'normal',restore_strategy:'none',restore_status:'not_restorable',restore_unavailable_reason_code:null,restore_unavailable_message:null,payload_size_bytes:0,expires_at:null,created_at:1,payload:{before:null,after:null,inverse:null}}));",
+    "    let used=0;const rows=[];",
+    "    for(const row of candidates){const size=bytes(row);if(used+size>rowLimit)break;used+=size;rows.push(row);}",
+    "    const actorIds=Array.from(new Set(rows.map(row=>row.actor_user_id).filter(Boolean)));",
+    "    const operators=actorIds.length?await query(`SELECT u.id AS id,u.name AS name,u.active_x_user_id AS active_x_user_id,x.x_name AS x_name FROM ${u} u LEFT JOIN ${x} x ON lower(x.id)=lower(u.active_x_user_id) WHERE u.id IN (SELECT CAST(value AS TEXT) FROM json_each(?))`,JSON.stringify(actorIds)):[];",
+    "    const expected=spec.users.filter(row=>actorIds.includes(row[0])).flatMap(([id,name,active])=>{",
+    "      const matches=spec.xs.filter(([xid])=>active!==null&&xid.toLowerCase()===active.toLowerCase());",
+    "      return (matches.length?matches:[[null,null]]).map(([,x_name])=>({id,name,active_x_user_id:active,x_name}));",
+    "    });",
+    "    const key=row=>JSON.stringify([row.id,row.name,row.active_x_user_id,row.x_name]);",
+    "    check(JSON.stringify(operators.map(key).sort())===JSON.stringify(expected.map(key).sort()),spec.label+' exact operator multiset');",
+    "    const body={limit:50,truncated:rows.length<candidates.length,rows,operators};",
+    "    const wireBytes=bytes(body),rowOnlyBytes=bytes({...body,operators:[]}),operatorBytes=bytes(operators);",
+    "    check(rows.length===candidates.length&&!body.truncated&&used<=rowLimit,spec.label+' row budget');",
+    "    check(rowOnlyBytes<=wireLimit,spec.label+' empty-operator control');",
+    "    check(operators.length===spec.operators,spec.label+' operator count');",
+    "    check((wireBytes>wireLimit)===spec.overflow,spec.label+' full response classification');",
+    "    if(spec.label==='combined')check(operatorBytes<wireLimit&&rowOnlyBytes<wireLimit&&wireBytes>wireLimit,'combined overflow');",
+    "    results.push({label:spec.label,actors:actorIds.length,operators:operators.length,rowOnlyBytes,operatorBytes,wireBytes,overflow:wireBytes>wireLimit});",
+    "  }",
+    "  return {cases:results,overflows:results.filter(c=>c.overflow).length,checks,productionRowsScanned:0};",
+    "}",
     "async function probeBoundedActorReference(db) {",
     "  // Isolated feasibility fixture only: production audit IDs, authorization,",
     "  // allocator/retention and cursor contracts remain separate decisions.",
@@ -1531,6 +1581,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const boundedActorList = await probeBoundedActorList(db);",
     "  const boundedActorReference = await probeBoundedActorReference(db);",
     "  const immutableActorReference = await probeImmutableActorReference(db);",
+    "  const operatorEnvelope = await probeOperatorEnvelope(db);",
     "  // Exhaustion is terminal for this disposable fixture. Explicit RAISE(ABORT)",
     "  // must not be weakened by an outer OR IGNORE or OR FAIL statement.",
     "  const allocatorOut = [];",
@@ -1552,7 +1603,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const missingFailed = await batchFailed([db.prepare(\"UPDATE OR IGNORE u04a_x_users SET x_name='after-missing' WHERE id='u04a-x'\")]);",
     "  const missing = { failed: missingFailed, versions: await getVersions(), name: (await all(db, sourceSql, ['admin-1']))[0]?.x_name, rows: (await all(db, 'SELECT n FROM u04a_actor_sequence')).length };",
     "  const allocator = { fractionalRejected, oldVersions, atMaxSeq, maxToken, allocatorOut, overflowBatch, missing };",
-    "return { cases: casesOut, blobCanonicalJson: blobCase?.sourceJson ?? null, blobJson1FixtureMatches, json1, json1Error, staleChanges, staleCount, rollbackFailed, rollbackCount, abandonedCount, successRef, fenceOut, positive, interleaving, interleavingFence, interleavingFailure, interleavingFailureFence, immutableHistory, immutableHistoryFailureOut, immutableHistoryLifecycle, cleanupRace: { noFk: cleanupNoFk, fk: cleanupFk }, reader, leaseLifecycle, leaseOrphan, leaseExpiry, lateRollback, allocator, metrics, backfill, pendingBackfill, pendingScale, revisionIntegrity, bulkAllocator, protectedSequence, legacyActorImport, foldedAllocator, authReturning, retentionFanout, nullableHistoryRef, actorReadEnvelope, rawActorChunks, boundedActorList, boundedActorReference, immutableActorReference };",
+    "return { cases: casesOut, blobCanonicalJson: blobCase?.sourceJson ?? null, blobJson1FixtureMatches, json1, json1Error, staleChanges, staleCount, rollbackFailed, rollbackCount, abandonedCount, successRef, fenceOut, positive, interleaving, interleavingFence, interleavingFailure, interleavingFailureFence, immutableHistory, immutableHistoryFailureOut, immutableHistoryLifecycle, cleanupRace: { noFk: cleanupNoFk, fk: cleanupFk }, reader, leaseLifecycle, leaseOrphan, leaseExpiry, lateRollback, allocator, metrics, backfill, pendingBackfill, pendingScale, revisionIntegrity, bulkAllocator, protectedSequence, legacyActorImport, foldedAllocator, authReturning, retentionFanout, nullableHistoryRef, actorReadEnvelope, rawActorChunks, boundedActorList, boundedActorReference, immutableActorReference, operatorEnvelope };",
     "}",
     "export default {",
     "  async fetch(request, env) {",
@@ -1931,6 +1982,17 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     assert.equal(boundedActorReference.foreignKeyCheck,true);
     assert.equal(boundedActorReference.exactFinalState,true);
     assert.equal(boundedActorReference.checks,83);
+    const operatorEnvelope = body.operatorEnvelope;
+    console.log('U04OP_OPERATOR_ENVELOPE ' + JSON.stringify(operatorEnvelope));
+    assert.equal(operatorEnvelope.productionRowsScanned,0);
+    assert.equal(operatorEnvelope.checks,65);
+    assert.equal(operatorEnvelope.overflows,6);
+    assert.deepEqual(operatorEnvelope.cases.map(c=>c.label),['ordinary','deleted','duplicate-actor','wide-user','escaped-x','case-fanout','aggregate','combined','unicode-user']);
+    assert.deepEqual(operatorEnvelope.cases.map(c=>c.operators),[2,0,1,1,1,16,4,1,1]);
+    assert.deepEqual(operatorEnvelope.cases.map(c=>c.overflow),[false,false,false,true,true,true,true,true,true]);
+    assert.ok(operatorEnvelope.cases.every(c=>c.rowOnlyBytes<=64*1024&&c.overflow===(c.wireBytes>64*1024)));
+    assert.equal(operatorEnvelope.cases.find(c=>c.label==='case-fanout').actors,1);
+    assert.ok(operatorEnvelope.cases.find(c=>c.label==='combined').operatorBytes<64*1024);
     const immutableActorReference = body.immutableActorReference;
     console.log('U04BI_IMMUTABLE_ACTOR_REFERENCE ' + JSON.stringify(immutableActorReference));
     assert.deepEqual(immutableActorReference.cases,['retired id','retired maximum','live id','new id duplicate audit','implicit id','future gap','payload update','rekey','upsert audit','allocator replace','allocator delete','allocator rewind','allocator gap','late failure']);
