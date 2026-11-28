@@ -152,6 +152,52 @@ test("MIG-0737 U01: row insert requires PK, never includes readonly secret colum
   } finally { await ui.cleanup(); }
 });
 
+test("MIG-0737 U01 insert form: closing and reopening retires old same-turn Save and input", async () => {
+  const sent = [];
+  let refreshes = 0;
+  const ui = await mount({ data: fixture(), allowMutations: true, onRefresh: () => { refreshes++; },
+    fetchFn: async (_, init) => { sent.push({ method: init.method, body: JSON.parse(init.body) }); return json(200, { ok: true }); } });
+  const form = () => ui.host.querySelector('[aria-label="新規行フォーム"]');
+  const button = label => [...ui.host.querySelectorAll("button")].find(b => b.textContent.trim() === label);
+  try {
+    for (const reopen of [false, true]) {
+      await click(ui, "行を追加");
+      await input(ui, "id", "abandoned-id");
+      await input(ui, "title", "abandoned title");
+      const retiredSave = button("追加を保存");
+      const retiredInput = form().querySelector("input");
+      const toggle = button("行を追加");
+      assert.ok(retiredSave && retiredInput && toggle);
+      assert.equal(retiredSave.disabled, false);
+      const setValue = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value").set;
+      await React.act(async () => {
+        toggle.click();
+        if (reopen) toggle.click();
+        setValue.call(retiredInput, "retired-id");
+        retiredInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+        retiredSave.click();
+      });
+      await flush();
+      assert.equal(sent.length, 0, "retired Save cannot submit the previous PK");
+      assert.equal(refreshes, 0);
+      if (!reopen) await click(ui, "行を追加");
+      assert.deepEqual([...form().querySelectorAll("input")].map(el => el.value), ["", ""]);
+      await click(ui, "追加を保存");
+      assert.equal(sent.length, 0, "reopened blank form still requires a new PK");
+      assert.match(ui.host.textContent, /主キーを入力/);
+      await click(ui, "行を追加");
+      assert.equal(form(), null);
+    }
+    await click(ui, "行を追加");
+    await input(ui, "id", "fresh-id");
+    await input(ui, "title", "fresh title");
+    await click(ui, "追加を保存");
+    assert.deepEqual(sent, [{ method: "POST", body: { table: "videos", row: { id: "fresh-id", title: "fresh title" } } }]);
+    assert.equal(refreshes, 1);
+    assert.equal(form(), null);
+  } finally { await ui.cleanup(); }
+});
+
 test("MIG-0737 U01: DELETE requires explicit confirmation, no retry, clears undo", async () => {
   let confirmed = false;
   let calls = 0;

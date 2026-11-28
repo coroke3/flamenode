@@ -87,7 +87,9 @@ export function AdminSpreadsheetEditableGrid({
   const [findOpen, setFindOpen] = React.useState(false);
   const [findQuery, setFindQuery] = React.useState("");
   const [findHint, setFindHint] = React.useState<string | null>(null);
-  const [insertOpen, setInsertOpen] = React.useState(false);
+  const [insertSession, setInsertSession] = React.useState<object | null>(null);
+  const liveInsertSession = React.useRef<object | null>(null);
+  const insertOpen = insertSession !== null;
   const [insertDraft, setInsertDraft] = React.useState<Record<string, string>>({});
   const [notice, setNotice] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
@@ -204,7 +206,7 @@ export function AdminSpreadsheetEditableGrid({
       setFindHint(null);
       // CURRENT returns keyboard focus to the reset grid after a context replacement.
       (tableRef.current?.querySelector<HTMLTableCellElement>('[data-grid-cell="0:0"]') ?? tableRef.current)?.focus();
-      setInsertOpen(false);
+      replaceInsertSession(null);
       setInsertDraft({});
       setBusy(false);
       setNotice(null);
@@ -817,8 +819,32 @@ export function AdminSpreadsheetEditableGrid({
     }
   }
 
+  // A closed/replaced form loses its receipt synchronously, before React commits.
+  function replaceInsertSession(next: object | null): void {
+    liveInsertSession.current = next;
+    setInsertSession(next);
+  }
+
+  function isLiveInsertSession(): boolean {
+    return canMutate && insertSession !== null && liveInsertSession.current === insertSession &&
+      inFlight.current === null && isCurrent() && displayedPage.current === data;
+  }
+
+  function toggleInsertForm(): void {
+    if (!canMutate || primaryKeys.length === 0 || inFlight.current !== null ||
+        !isCurrent() || displayedPage.current !== data) return;
+    setInsertDraft({});
+    replaceInsertSession(liveInsertSession.current === null ? {} : null);
+    setNotice(null);
+  }
+
+  function changeInsertDraft(column: string, value: string): void {
+    if (!isLiveInsertSession()) return;
+    setInsertDraft(d => ({ ...d, [column]: value }));
+  }
+
   async function addRow(): Promise<void> {
-    if (!canMutate || !insertOpen) return;
+    if (!isLiveInsertSession()) return;
     const entries: Array<[string, string]> = [];
     for (const c of insertColumns) {
       if (!Object.hasOwn(insertDraft, c.name)) continue;
@@ -834,7 +860,7 @@ export function AdminSpreadsheetEditableGrid({
     }
     const ok = await runMutation(signal => insertSpreadsheetRow(fetchFn, { table: def.table, row }, signal));
     if (ok) {
-      setInsertOpen(false);
+      replaceInsertSession(null);
       setInsertDraft({});
       setHistory({ key, undo: [], redo: [] });
       setCellEdit(null);
@@ -1000,14 +1026,14 @@ export function AdminSpreadsheetEditableGrid({
         <button type="button" disabled={!canMutate || safeHistory.redo.length === 0}
           onClick={() => void replay("redo")}>やり直す</button>
         <button type="button" disabled={!canMutate || primaryKeys.length === 0}
-          onClick={() => { setInsertDraft({}); setInsertOpen(v => !v); setNotice(null); }}>行を追加</button>
+          onClick={toggleInsertForm}>行を追加</button>
       </div>
       {insertOpen && editable && !identityChanged ? (
         <div aria-label="新規行フォーム">
           {insertColumns.map(c => (
             <label key={c.name}>{c.name}
               <input type="text" value={Object.hasOwn(insertDraft, c.name) ? insertDraft[c.name] : ""} disabled={busy}
-                onChange={e => setInsertDraft(d => ({ ...d, [c.name]: e.target.value }))} />
+                onChange={e => changeInsertDraft(c.name, e.target.value)} />
             </label>
           ))}
           <button type="button" disabled={!canMutate} onClick={() => void addRow()}>追加を保存</button>
