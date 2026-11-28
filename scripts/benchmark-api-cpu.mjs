@@ -197,7 +197,7 @@ export function assertOperationModeScannerSource(content, expectedSha = EXPECTED
 }
 
 
-export function benchmarkControlProvenance(response, operation, expectedBuild = null) {
+export function benchmarkControlProvenance(response, operation, expectedBuild = null, expectedOrdinal = null) {
   const headers = response?.headers;
   const workerBuild = headers?.get?.("x-bench-build");
   const ordinalText = headers?.get?.("x-bench-request");
@@ -211,6 +211,9 @@ export function benchmarkControlProvenance(response, operation, expectedBuild = 
   }
   if (expectedBuild !== null && workerBuild !== expectedBuild) {
     throw new Error("benchmark " + operation + " unexpected worker generation");
+  }
+  if (expectedOrdinal !== null && requestOrdinal !== expectedOrdinal) {
+    throw new Error("benchmark " + operation + " discontinuous worker request ordinal");
   }
   return { workerBuild, requestOrdinal };
 }
@@ -2961,12 +2964,20 @@ async function createWranglerTarget(plan, opts) {
     workerObservation?.assertNoError();
   });
 
+  let lastRequestOrdinal = 0;
+  const acceptRequest = (response, operation, cold = false) => {
+    // An explicit cold start has a separate first-request evidence gate.
+    // Retain that diagnostic, while every ordinary request must be consecutive.
+    const receipt = benchmarkControlProvenance(response, operation, `b${build}`, cold ? null : lastRequestOrdinal + 1);
+    lastRequestOrdinal = receipt.requestOrdinal;
+    return receipt;
+  };
   const ping = async () => {
     try {
       const response = await fetchWithDeadline(base + "/__bench/ping", {}, {
         timeoutMs: 2_000, label: "worker readiness ping",
       });
-      return response.ok ? response.headers.get("x-bench-build") : null;
+      return response.ok ? benchmarkControlProvenance(response, "readiness ping") : null;
     } catch { return null; }
   };
   const waitBuild = async (want, ms = 60000) => {
@@ -2978,7 +2989,10 @@ async function createWranglerTarget(plan, opts) {
       assertWorkerRunning();
       const observedBuild = await ping();
       assertWorkerRunning();
-      if (observedBuild === want) return;
+      if (observedBuild?.workerBuild === want) {
+        lastRequestOrdinal = observedBuild.requestOrdinal;
+        return;
+      }
       await sleep(150);
     }
     throw new Error("wrangler dev did not serve build " + want + " within " + ms + "ms. Log tail:\\n" + log.slice(-1500));
@@ -2999,7 +3013,7 @@ async function createWranglerTarget(plan, opts) {
     });
     assertWorkerRunning();
     // A successful control response must belong to the currently selected build.
-    if (response.ok) benchmarkControlProvenance(response, "control " + method + " " + p, `b${build}`);
+    if (response.ok) acceptRequest(response, "control " + method + " " + p);
     return response;
   };
   try {
@@ -3104,7 +3118,7 @@ async function createWranglerTarget(plan, opts) {
     }, {
       timeoutMs: BENCHMARK_REQUEST_TIMEOUT_MS, label: "measured benchmark request",
     });
-    const requestProvenance = benchmarkControlProvenance(res, "measured benchmark request", `b${build}`);
+    const requestProvenance = acceptRequest(res, "measured benchmark request", firstBuild !== null);
     const buf = await res.arrayBuffer();
     const stopResult = requireInspectorResult(await call("Profiler.stop"), "Profiler.stop");
     const profileSummary = summarizeCpuProfile(stopResult.profile);

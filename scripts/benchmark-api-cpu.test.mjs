@@ -79,6 +79,13 @@ test("MIG-0639: benchmark control provenance requires canonical Worker build and
       assert.throws(() => benchmarkControlProvenance(good, operation, expected), /unexpected worker generation/);
     }
   }
+  // A canonical same-build receipt can still be from a reset or an extra request.
+  assert.deepEqual(benchmarkControlProvenance(good, "measure", "b7", 7), { workerBuild: "b7", requestOrdinal: 7 });
+  for (const operation of ["control POST /__bench/script", "measured benchmark request"]) {
+    for (const expected of [1, 6, 8, 99, Number.MAX_SAFE_INTEGER]) {
+      assert.throws(() => benchmarkControlProvenance(good, operation, "b7", expected), /discontinuous worker request ordinal/);
+    }
+  }
   const invalid = [
     { "x-bench-request": "1" },
     { "x-bench-build": "", "x-bench-request": "1" },
