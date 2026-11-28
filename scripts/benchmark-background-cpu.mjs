@@ -2146,5 +2146,6 @@ export async function main(args) {
   const reportExitCode = emitBackgroundReport(report, opts);
   if (reportExitCode !== 0) process.exitCode = reportExitCode;
 }
+// Let Node drain stdout/stderr after the awaited cleanup; forced exit can truncate reports.
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url)
-  main(process.argv.slice(2)).then(() => process.exit(process.exitCode ?? 0)).catch(e => { console.error(e); process.exit(1); });
+  main(process.argv.slice(2)).catch(e => { console.error(e); process.exitCode = 1; });

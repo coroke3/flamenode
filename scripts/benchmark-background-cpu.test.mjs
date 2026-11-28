@@ -13,7 +13,7 @@ import {
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource,
-  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport,
+  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown,
 } from "./benchmark-background-cpu.mjs";
 import { judge, summarize, MIN_SAMPLES } from "./benchmark-api-cpu.mjs";
 
@@ -2044,4 +2044,45 @@ test("MIG-0610 T00b2: report receipt persists before exit and full G18 must matc
     { only: null, out: "report.json" }, () => { throw Error("fixture output failure"); },
     json => events.push(json)), /fixture output failure/);
   assert.deepEqual(events, []);
+});
+
+test("MIG-0610 T00b2: CLI render drains a backpressured stdout pipe before exit", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-background-render-"));
+  const kinds = ["normal", "limit", "invalid", "cold"];
+  const sample = { n: 50, p50: 1, p95: 1, max: 1, unexpectedStatus: 0, maxD1Statements: 1 };
+  const report = { kinds, triggers: [], jobs: Array.from({ length: 6000 }, (_, i) => ({
+    id: "fixture-job-" + i, worker: "content", limitItems: 1, noiseMs: 0.1, validMeasure: false,
+    summary: { kinds: Object.fromEntries(kinds.map(kind => [kind, sample])), overallMax: 1, resolutionMs: 0.1 },
+  })) };
+  const filename = path.join(dir, "report.json");
+  let child, timer;
+  try {
+    fs.writeFileSync(filename, JSON.stringify(report));
+    const expected = renderMarkdown(report) + "\n";
+    assert.ok(Buffer.byteLength(expected) > 1024 * 1024);
+    child = spawn(process.execPath, ["scripts/benchmark-background-cpu.mjs", "--render", filename],
+      { stdio: ["ignore", "pipe", "pipe"] });
+    const closed = new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+    timer = setTimeout(() => child.kill("SIGKILL"), 15000);
+    const errors = [];
+    child.stderr.on("data", chunk => errors.push(chunk));
+    // Wait until output starts, then deliberately leave the pipe backpressured.
+    // The process must not exit before all pending output reaches the reader.
+    await Promise.race([new Promise(resolve => child.stdout.once("readable", resolve)), closed]);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const chunks = [];
+    for await (const chunk of child.stdout) chunks.push(chunk);
+    assert.deepEqual(await closed, { code: 0, signal: null });
+    assert.equal(Buffer.concat(errors).toString("utf8"), "");
+    const actual = Buffer.concat(chunks).toString("utf8");
+    assert.equal(actual.length, expected.length, "render output was truncated");
+    assert.equal(createHash("sha256").update(actual).digest("hex"), createHash("sha256").update(expected).digest("hex"));
+  } finally {
+    clearTimeout(timer);
+    if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
