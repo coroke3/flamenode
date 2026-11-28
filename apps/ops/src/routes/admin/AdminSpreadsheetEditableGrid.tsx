@@ -844,8 +844,10 @@ export function AdminSpreadsheetEditableGrid({
   function toggleInsertForm(): void {
     if (!canMutate || primaryKeys.length === 0 || inFlight.current !== null ||
         !isCurrent() || displayedPage.current !== data) return;
-    setInsertDraft({});
-    replaceInsertSession(liveInsertSession.current?.scope === insertScope ? null : { scope: insertScope });
+    const opening = liveInsertSession.current?.scope !== insertScope;
+    // CURRENT submits every eligible field in a blank form, including empty strings.
+    setInsertDraft(opening ? Object.fromEntries(insertColumns.map(c => [c.name, ""])) : {});
+    replaceInsertSession(opening ? { scope: insertScope } : null);
     setNotice(null);
   }
 
@@ -860,7 +862,7 @@ export function AdminSpreadsheetEditableGrid({
     for (const c of insertColumns) {
       if (!Object.hasOwn(insertDraft, c.name)) continue;
       const value = insertDraft[c.name];
-      if (value != null && value !== "") entries.push([c.name, value]);
+      if (value != null) entries.push([c.name, value]);
     }
     const row = Object.fromEntries(entries);
     // CURRENT rejects a whitespace-only PK before POST; reuse the same

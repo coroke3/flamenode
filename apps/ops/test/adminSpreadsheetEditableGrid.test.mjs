@@ -785,7 +785,56 @@ test("MIG-0737 U01 PK wire: own composite components survive PATCH, Undo, Redo a
   }
 });
 
-test("MIG-0737 U01 insert wire: only own entered columns, complete composite keys, lossless special names", async () => {
+test("MIG-0737 U01 insert wire: untouched and cleared fields keep explicit blank strings", async () => {
+  // Synthetic transport fixture with registered software_catalog column shapes.
+  // The actual backend decides whether explicit blanks are valid.
+  const data = { ...fixture("software_catalog", "editable", 1, []), columns: [
+    columns[0],
+    { name: "name", type: "TEXT", editable: true, pk: 0, notNull: true },
+    { name: "normalized_name", type: "TEXT", editable: true, pk: 0, notNull: true },
+    { name: "category", type: "TEXT", editable: true, pk: 0, notNull: false },
+    { name: "usage_count", type: "INTEGER", editable: true, pk: 0, notNull: true, defaultValue: "0" },
+    { name: "generated", type: "TEXT", editable: true, pk: 0, generated: true, notNull: false },
+    columns[2],
+  ] };
+  const sent = [];
+  let refreshes = 0;
+  const ui = await mount({ data, allowMutations: true, onRefresh: () => { refreshes++; },
+    fetchFn: async (_, init) => {
+      const body = JSON.parse(init.body);
+      sent.push({ method: init.method, body });
+      return body.row.usage_count === "" ? json(400, { error: "invalid_integer" }) : json(200, { ok: true });
+    } });
+  try {
+    await click(ui, "行を追加");
+    const form = () => ui.host.querySelector('[aria-label="新規行フォーム"]');
+    assert.deepEqual([...form().querySelectorAll("label")].map(el => el.textContent),
+      ["id", "name", "normalized_name", "category", "usage_count"]);
+    assert.deepEqual([...form().querySelectorAll("input")].map(el => el.value), ["", "", "", "", ""]);
+    await input(ui, "id", "catalog-1");
+    await input(ui, "name", "Editor");
+    await input(ui, "normalized_name", "editor");
+    await input(ui, "category", "temporary");
+    await input(ui, "category", "");
+    assert.equal(sent.length, 0);
+    await click(ui, "追加を保存");
+    const row = { id: "catalog-1", name: "Editor", normalized_name: "editor", category: "", usage_count: "" };
+    assert.deepEqual(sent, [{ method: "POST", body: { table: "software_catalog", row } }]);
+    assert.equal(refreshes, 0);
+    assert.deepEqual([...form().querySelectorAll("input")].map(el => el.value),
+      ["catalog-1", "Editor", "editor", "", ""], "validation rejection retains draft");
+    await input(ui, "usage_count", "0");
+    await click(ui, "追加を保存");
+    assert.deepEqual(sent, [
+      { method: "POST", body: { table: "software_catalog", row } },
+      { method: "POST", body: { table: "software_catalog", row: { ...row, usage_count: "0" } } },
+    ]);
+    assert.equal(refreshes, 1);
+    assert.equal(form(), null);
+  } finally { await ui.cleanup(); }
+});
+
+test("MIG-0737 U01 insert wire: explicit blanks, complete composite keys, lossless special names", async () => {
   // Synthetic Grid boundary metadata, not actual registered D1 column names.
   for (const keys of [["__proto__", "id"], ["id", "__proto__"], ["constructor", "id"], ["toString", "id"]]) {
     const special = keys.find(name => name !== "id");
@@ -829,10 +878,11 @@ test("MIG-0737 U01 insert wire: only own entered columns, complete composite key
       if (keys[0] === "id") await input(ui, optional, "optional entered");
       await click(ui, "追加を保存");
       const expected = Object.fromEntries([["id", "001"], [special, "  日本語😀  "], ["title", "new title"],
-        ...(keys[0] === "id" ? [[optional, "optional entered"]] : [])]);
+        [optional, keys[0] === "id" ? "optional entered" : ""]]);
       assert.deepEqual(sent, [{ method: "POST", body: { table: "videos", row: expected } }]);
       assert.ok(Object.hasOwn(sent[0].body.row, special));
-      assert.equal(Object.hasOwn(sent[0].body.row, optional), keys[0] === "id");
+      assert.ok(Object.hasOwn(sent[0].body.row, optional));
+      assert.equal(sent[0].body.row[optional], keys[0] === "id" ? "optional entered" : "");
       assert.equal(refreshes, 1);
       assert.equal(ui.host.querySelector('[aria-label="新規行フォーム"]'), null);
     } finally { await ui.cleanup(); }
