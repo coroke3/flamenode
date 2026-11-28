@@ -37,12 +37,49 @@ export function videoVisibilityBadgeClass(status: string): string {
   if (status === "voided") return "fn-badge-danger";
   return "fn-badge-soft";
 }
+// CURRENT src/lib/youtube/id.ts: raw IDs and supported legacy URL forms.
+// Keep the parser private to the shared review module pending D-17-6 consumer integration.
+const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+function extractYoutubeId(input: string | null | undefined): string | null {
+  if (!input) return null;
+  const trimmed = input.trim();
+  if (YOUTUBE_ID_RE.test(trimmed)) return trimmed;
+
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    const host = url.hostname.toLowerCase().replace(/^www\./, "");
+    if (host === "youtu.be") {
+      const id = url.pathname.split("/").filter(Boolean)[0];
+      return id && YOUTUBE_ID_RE.test(id) ? id : null;
+    }
+    if (host === "youtube.com" || host.endsWith(".youtube.com")) {
+      const v = url.searchParams.get("v");
+      if (v && YOUTUBE_ID_RE.test(v)) return v;
+      // /shorts/ID, /embed/ID, /live/ID
+      const parts = url.pathname.split("/").filter(Boolean);
+      const idx = parts.findIndex((p) =>
+        ["shorts", "embed", "live", "v"].includes(p),
+      );
+      if (idx >= 0 && parts[idx + 1] && YOUTUBE_ID_RE.test(parts[idx + 1])) {
+        return parts[idx + 1];
+      }
+    }
+  } catch {
+    /* not a URL */
+  }
+  return null;
+}
 export function youtubeThumbUrl(id: string | null | undefined, size: "default" | "maxresdefault"): string {
-  const trimmed = id?.trim() ?? "";
-  return /^[A-Za-z0-9_-]{11}$/.test(trimmed) ? `/api/youtube-thumbnail/${trimmed}/${size}` : "";
+  const youtubeId = extractYoutubeId(id);
+  return youtubeId ? `/api/youtube-thumbnail/${youtubeId}/${size}` : "";
+}
+function encodeYoutubeIdComponent(id: string): string {
+  const encoded = encodeURIComponent(id.replace(/[\uD800-\uDFFF]/g, "\uFFFD"));
+  return encoded === "." || encoded === ".." ? "_" : encoded;
 }
 export function youtubeWatchUrl(id: string): string {
-  return `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`;
+  return `https://www.youtube.com/watch?v=${encodeYoutubeIdComponent(id)}`;
 }
 const formatter = new Intl.DateTimeFormat("ja-JP", {
   timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit",

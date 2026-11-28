@@ -10,7 +10,7 @@ import { VideoReviewQuickApproveButton } from "../.test-dist/apps/ops/src/compon
 import { VideoApproveActions } from "../.test-dist/apps/ops/src/components/videoReview/VideoApproveActions.js";
 import { VideoReviewDetailPanel } from "../.test-dist/apps/ops/src/components/videoReview/VideoReviewDetailPanel.js";
 import { VideoStatusForm, ADMIN_STATUS_VALUES, MANAGE_STATUS_VALUES } from "../.test-dist/apps/ops/src/components/videoReview/VideoStatusForm.js";
-import { formatRelative, youtubeThumbUrl } from "../.test-dist/apps/ops/src/components/videoReview/shared.js";
+import { formatRelative, youtubeThumbUrl, youtubeWatchUrl } from "../.test-dist/apps/ops/src/components/videoReview/shared.js";
 
 const h = (type, props, ...children) => React.createElement(type, props, ...children);
 const SSR = element => renderToStaticMarkup(h(MemoryRouter, { initialEntries: ["/manage"] }, element));
@@ -57,6 +57,63 @@ test("MIG-0724 U01: review detail retains read-only answers, private-member indi
   assert.match(urlLess, /未設定（動画情報のみ公開できます/);
   assert.doesNotMatch(urlLess, /watch\?v=/);
   assert.equal(formatRelative(NaN), "");
+});
+
+test("MIG-0724 U01: CURRENT legacy YouTube URL and malformed ID rendering parity", () => {
+  const id = "AbCdEfGhI12";
+  const supported = [
+    id, "  " + id + "  ", "https://youtu.be/" + id + "?t=3",
+    "http://www.youtube.com/watch?v=" + id,
+    "https://m.youtube.com/shorts/" + id, "https://youtube.com/embed/" + id,
+    "https://youtube.com/live/" + id, "https://youtube.com/v/" + id,
+  ];
+  const malformed = [
+    "https://youtube.com.evil.test/watch?v=" + id,
+    "https://evil.test/youtu.be/" + id, "ftp://youtube.com/watch?v=" + id,
+    "//youtube.com/watch?v=" + id, "https://youtu.be/short",
+    "a&b#c", ".", "..", "\uD800", "\uDC00", "😀",
+  ];
+  for (const raw of supported) {
+    assert.equal(youtubeThumbUrl(raw, "default"), "/api/youtube-thumbnail/" + id + "/default");
+    assert.equal(youtubeThumbUrl(raw, "maxresdefault"), "/api/youtube-thumbnail/" + id + "/maxresdefault");
+  }
+  for (const raw of [...malformed, null, undefined, "", " "]) {
+    assert.equal(youtubeThumbUrl(raw, "default"), "");
+  }
+  assert.equal(youtubeWatchUrl("."), "https://www.youtube.com/watch?v=_");
+  assert.equal(youtubeWatchUrl(".."), "https://www.youtube.com/watch?v=_");
+  assert.equal(youtubeWatchUrl("a&b#c"), "https://www.youtube.com/watch?v=a%26b%23c");
+  assert.equal(youtubeWatchUrl("\uD800"), "https://www.youtube.com/watch?v=%EF%BF%BD");
+  assert.equal(youtubeWatchUrl("😀"), "https://www.youtube.com/watch?v=%EF%BF%BD%EF%BF%BD");
+  const detail = { ...sample(), creator_name: "作者", creator_x_user_id: "creator",
+    music: null, credit: null, intro_comment: null, highlights: null, production_story: null,
+    stagePermission: null, software_label: null, event_ids: ["e1"], customAnswers: [], members: [] };
+  for (const raw of [...supported, ...malformed, null, " "]) {
+    const queueHtml = SSR(h(VideoReviewQueueTable, {
+      rows: [sample({ youtube_video_id: raw })], reviewHref: v => "/manage/events/e1/videos/" + v,
+      contentHref: v => "/dashboard/edit/" + v,
+    }));
+    const panelHtml = SSR(h(VideoReviewDetailPanel, { video: { ...detail, youtube_video_id: raw }, statusForm: null }));
+    const qdom = new JSDOM(queueHtml), pdom = new JSDOM(panelHtml);
+    try {
+      const queue = qdom.window.document, panel = pdom.window.document;
+      const valid = supported.includes(raw);
+      assert.equal(queue.querySelector("img")?.getAttribute("src"), valid ? "/api/youtube-thumbnail/" + id + "/default" : undefined);
+      assert.equal(panel.querySelector("img")?.getAttribute("src"), valid ? "/api/youtube-thumbnail/" + id + "/maxresdefault" : undefined);
+      const link = panel.querySelector('a[href^="https://www.youtube.com/watch?v="]');
+      const trimmed = raw?.trim() || null;
+      assert.equal(link?.getAttribute("href"), trimmed ? youtubeWatchUrl(trimmed) : undefined);
+      if (link) {
+        assert.equal(link.getAttribute("target"), "_blank");
+        assert.equal(link.getAttribute("rel"), "noopener noreferrer");
+        // Only one fixed-host query parameter; legacy text must remain encoded.
+        const url = new URL(link.getAttribute("href"));
+        assert.equal(url.origin, "https://www.youtube.com");
+        assert.deepEqual([...url.searchParams.keys()], ["v"]);
+        assert.equal(url.hash, "");
+      }
+    } finally { qdom.window.close(); pdom.window.close(); }
+  }
 });
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://flamenode.test/manage" });

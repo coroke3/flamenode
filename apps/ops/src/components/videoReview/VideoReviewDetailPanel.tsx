@@ -53,7 +53,7 @@ export function VideoReviewDetailPanel({
           {videoVisibilityLabel(video.visibility_status)}
         </span>} />
         <Field label="作者" value={`${video.creator_name}${video.creator_x_user_id ? ` (@${video.creator_x_user_id})` : ""}`} />
-        <Field label="YouTube ID" value={thumb && youtubeVideoId
+        <Field label="YouTube ID" value={youtubeVideoId
           ? <a href={youtubeWatchUrl(youtubeVideoId)} target="_blank" rel="noopener noreferrer">{youtubeVideoId}</a>
           : "なし"} />
         <Field label="楽曲" value={video.music ?? "—"} />
