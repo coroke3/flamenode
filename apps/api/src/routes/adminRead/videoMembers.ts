@@ -1,39 +1,81 @@
 import { Hono } from "hono";
 import type { AdminVideoMembersResponse, AdminVideoMemberInput } from "@flamenode/contracts";
+import { extractVideoMemberIdFromChapterId } from "@flamenode/domain/video";
 import type { AppEnv } from "../../env.ts";
 import { adminReadJsonBody } from "./jsonBody.ts";
 
 // CURRENT: app/(admin)/admin/videos/[id]/members/page.tsx.
-// D1: S2 budget <= 3 statements incl. session: statement 1 for video row, statement 2 for members with correlated chapters.
-// CURRENT MAX_VIDEO_MEMBERS = 100. If members > 100, return 404 (CURRENT notFound()).
+// Session + at most two data statements. The final statement returns the complete
+// video/member/chapter snapshot. Never use a partial snapshot for replacement saves.
 const MAX_VIDEO_MEMBERS = 100;
+const MAX_MEMBER_ID_JSON_BYTES = 64 * 1024;
 
-// Only the complete participant editor has this legacy exception candidate.
-// Do not reuse for bounded JSON columns, or truncate notes before replacement.
-const MAX_LEGACY_CHAPTER_JSON_CODE_UNITS = 64 * 1024;
-
-/** Preserve the pre-#924 member-editor boundary pending the D-12 exception review. */
-function parseMemberChapters(value: unknown): Array<{ time: number; label: string; note: string }> {
-  if (value == null) return [];
-  if (typeof value !== "string" || value.length > MAX_LEGACY_CHAPTER_JSON_CODE_UNITS) {
-    throw new Error("json_column_invalid");
-  }
-  return (JSON.parse(value) as Array<{ time: number; label: string; note: string }> | null) ?? [];
-}
-
-interface RawMemberRow {
+interface SnapshotRow {
+  k: number;
   id: string;
   name: string;
+  youtube_video_id: string | null;
+  collaboration_type: string | null;
+  x_user_id: string | null;
   role: string | null;
   comment: string | null;
   order_index: number;
   can_edit: number;
   is_public_member: number;
-  x_user_id: string | null;
-  chapters: string | null;
+  chapter_time: number;
+  note: string | null;
 }
 
-/** CURRENT formatMemberChapterTime (src/lib/video/memberInput.ts:58); no clamping, unlike domain formatChapterTime. */
+const chosen = `chosen AS MATERIALIZED (
+  SELECT m.id,m.name,m.x_user_id,m.role,m.comment,m.order_index,m.can_edit,m.is_public_member
+  FROM video_members m INNER JOIN videos v ON v.id=m.video_id
+  WHERE m.video_id=(SELECT video_id FROM params) AND m.is_public_member=1
+  ORDER BY m.order_index,m.id LIMIT ${MAX_VIDEO_MEMBERS + 1})`;
+const metadata = `SELECT 0 AS k,v.id,v.title AS name,v.youtube_video_id,v.collaboration_type,
+    NULL AS x_user_id,NULL AS role,NULL AS comment,NULL AS order_index,NULL AS can_edit,
+    NULL AS is_public_member,NULL AS chapter_time,NULL AS note
+  FROM videos v WHERE v.id=(SELECT video_id FROM params)
+  UNION ALL
+  SELECT 1,id,name,NULL,NULL,x_user_id,role,comment,order_index,can_edit,is_public_member,NULL,NULL FROM chosen`;
+const firstSql = `WITH params AS (SELECT ? AS video_id), ${chosen} ${metadata} ORDER BY k,order_index,chapter_time,id`;
+// Use decoded IDs from the first result exactly as CURRENT does. EXISTS selects
+// each stored chapter once, including when multiple raw prefixes match. Re-read
+// metadata in the same statement; the decoded ordered membership is checked below.
+const finalSql = `WITH params AS (SELECT ? AS video_id, ? AS ids_json), ${chosen} ${metadata}
+  UNION ALL
+  SELECT 2,c.id,c.chapter_label,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,c.chapter_time,c.note
+  FROM video_chapters c WHERE c.video_id=(SELECT video_id FROM params)
+    AND EXISTS (SELECT 1 FROM videos WHERE id=(SELECT video_id FROM params))
+    AND (SELECT count(*) FROM chosen)<=${MAX_VIDEO_MEMBERS}
+    AND EXISTS (SELECT 1 FROM json_each((SELECT ids_json FROM params)) m
+      WHERE instr(c.id,CAST(m.value AS TEXT)||':member:')=1
+         OR instr(c.id,CAST(m.value AS TEXT)||':legacy:')=1)
+  ORDER BY k,order_index,chapter_time,id`;
+
+function memberIds(rows: readonly SnapshotRow[]): string[] {
+  return rows.filter(row => row.k === 1).map(row => {
+    if (typeof row.id !== "string") throw new Error("member_id_invalid");
+    return row.id;
+  });
+}
+
+// Bound each stringify before calling it, then the complete JSON bind. This
+// conservative receipt limit is a proposed guard, not a new storage-ID policy.
+function memberIdsJson(ids: readonly string[]): string {
+  let budget = MAX_MEMBER_ID_JSON_BYTES - 2;
+  const encoder = new TextEncoder();
+  const fragments: string[] = [];
+  for (const id of ids) {
+    if (2 + 6 * id.length > MAX_MEMBER_ID_JSON_BYTES) throw new Error("member_ids_too_large");
+    const fragment = JSON.stringify(id);
+    budget -= encoder.encode(fragment).byteLength + (fragments.length ? 1 : 0);
+    if (budget < 0) throw new Error("member_ids_too_large");
+    fragments.push(fragment);
+  }
+  return `[${fragments.join(",")}]`;
+}
+
+/** CURRENT formatMemberChapterTime (src/lib/video/memberInput.ts:58). */
 function formatMemberChapterTime(seconds: number): string {
   const minutes = Math.floor(seconds / 60);
   const secs = seconds % 60;
@@ -43,75 +85,34 @@ function formatMemberChapterTime(seconds: number): string {
 export const adminVideoMembersRoutes = new Hono<AppEnv>().get("/:id/members", async (c) => {
   const videoId = c.req.param("id");
   const db = c.env.DB;
-
-  // Statement 1: video row
-  const video = await db
-    .prepare(
-      `SELECT id, title, youtube_video_id, collaboration_type
-       FROM videos
-       WHERE id = ?
-       LIMIT 1`,
-    )
-    .bind(videoId)
-    .first<{
-      id: string;
-      title: string;
-      youtube_video_id: string | null;
-      collaboration_type: string | null;
-    }>();
-
+  const { results: first } = await db.prepare(firstSql).bind(videoId).all<SnapshotRow>();
+  if (!first.some(row => row.k === 0)) return c.json({ error: "Not Found" }, 404);
+  if (first.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);
+  const ids = memberIds(first);
+  const { results: final } = await db.prepare(finalSql).bind(videoId, memberIdsJson(ids)).all<SnapshotRow>();
+  const video = final.find(row => row.k === 0);
   if (!video) return c.json({ error: "Not Found" }, 404);
-
-  // Statement 2: public members with correlated chapters
-  const { results: memberRows } = await db
-    .prepare(
-      `SELECT m.id AS id, m.name AS name, m.role AS role, m.comment AS comment,
-         m.order_index AS order_index, m.can_edit AS can_edit, m.is_public_member AS is_public_member,
-         m.x_user_id AS x_user_id,
-         (SELECT json_group_array(json_object('time', ch.chapter_time, 'label', ch.chapter_label, 'note', ch.note)) FROM (
-            SELECT c.chapter_time AS chapter_time, c.chapter_label AS chapter_label, coalesce(c.note, '') AS note
-            FROM video_chapters c
-            WHERE c.video_id = m.video_id
-              AND (instr(c.id, m.id || ':member:') = 1 OR instr(c.id, m.id || ':legacy:') = 1)
-            ORDER BY c.chapter_time ASC, c.id ASC
-         ) ch) AS chapters
-       FROM video_members m
-       WHERE m.video_id = ? AND m.is_public_member = 1
-       ORDER BY m.order_index ASC, m.id ASC
-       LIMIT ?`,
-    )
-    .bind(videoId, MAX_VIDEO_MEMBERS + 1)
-    .all<RawMemberRow>();
-
-  if (memberRows.length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);
-
-  const initialMembers: AdminVideoMemberInput[] = memberRows.map((member) => {
-    const rawChapters = parseMemberChapters(member.chapters);
-    return {
-      name: member.name,
-      x_user_id: member.x_user_id ?? "",
-      role: member.role ?? "",
-      comment: member.comment ?? "",
-      order_index: member.order_index,
-      can_edit: member.can_edit,
-      is_public_member: member.is_public_member,
-      chapters: rawChapters.map((ch) => ({
-        time: formatMemberChapterTime(ch.time),
-        label: ch.label,
-        note: ch.note ?? "",
-      })),
-    };
-  });
-
+  if (final.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);
+  const finalIds = memberIds(final);
+  if (ids.length !== finalIds.length || ids.some((id,i) => id !== finalIds[i])) {
+    throw new Error("member_snapshot_changed");
+  }
+  const chapters = new Map<string, NonNullable<AdminVideoMemberInput["chapters"]>>();
+  for (const id of finalIds) chapters.set(id, []);
+  for (const row of final) {
+    if (row.k !== 2) continue;
+    if (typeof row.id !== "string") throw new Error("chapter_id_invalid");
+    const id = extractVideoMemberIdFromChapterId(row.id);
+    if (id) chapters.get(id)?.push({ time: formatMemberChapterTime(row.chapter_time), label: row.name, note: row.note ?? "" });
+  }
+  const initialMembers: AdminVideoMemberInput[] = final.filter(row => row.k === 1).map(row => ({
+    name: row.name, x_user_id: row.x_user_id ?? "", role: row.role ?? "", comment: row.comment ?? "",
+    order_index: row.order_index, can_edit: row.can_edit, is_public_member: row.is_public_member,
+    chapters: chapters.get(row.id)!,
+  }));
   const body: AdminVideoMembersResponse = {
-    video: {
-      id: video.id,
-      title: video.title,
-      youtube_video_id: video.youtube_video_id,
-      collaboration_type: video.collaboration_type,
-    },
+    video: { id: video.id, title: video.name, youtube_video_id: video.youtube_video_id, collaboration_type: video.collaboration_type },
     initialMembers,
   };
-
   return c.body(adminReadJsonBody(body), 200, { "Content-Type": "application/json; charset=UTF-8" });
 });

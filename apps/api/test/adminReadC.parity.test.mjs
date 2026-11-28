@@ -237,6 +237,102 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.ok(!validated.initialMembers.some((m) => m.name === "Hidden Member"));
   });
 
+  test("#924 compatibility: managed chapters follow CURRENT decoded member identity, not every matching prefix", async () => {
+    const videoId = "av-pending-1";
+    const extraMembers = [
+      ["vm-1:member:child", "Nested public"],
+      [" vm-1", "Leading whitespace"],
+      ["vm-1 ", "Trailing whitespace"],
+      ["vm-hidden:member:child", "Nested under hidden"],
+      ["\uFEFFvm-1", "BOM prefix"],
+    ];
+    const extraChapters = [
+      ["vm-1:member:child:legacy:nested", "nested marker", 411],
+      [" vm-1:legacy:edge", "leading marker", 411],
+      ["vm-1 :member:edge", "trailing marker", 411],
+      ["vm-hidden:member:child:member:orphan", "hidden owner marker", 412],
+      ["\uFEFFvm-1:member:edge", "BOM marker", 411],
+      ["vm-1:member;not-managed", "not managed", 410],
+    ];
+    sqlite.exec("SAVEPOINT member_identity_parity");
+    try {
+      for (const [i, [id, name]] of extraMembers.entries()) {
+        insert(sqlite, "video_members", { id, video_id: videoId, name, order_index: 20 + i, is_public_member: 1 });
+      }
+      for (const [id, label, time] of extraChapters) {
+        insert(sqlite, "video_chapters", { id, video_id: videoId, chapter_time: time, chapter_label: label,
+          note: "note " + label, created_at: T0, updated_at: T0 });
+      }
+      const currentMembers = sqlite.prepare("SELECT * FROM video_members WHERE video_id = ? AND is_public_member = 1 ORDER BY order_index, id LIMIT 101").all(videoId);
+      const memberIds = currentMembers.map(row => row.id);
+      // The existing T01 oracle selects all video chapters; the actual CURRENT page prefilters
+      // by matching prefixes, then decodes the earliest positive marker and trims the member ID.
+      const currentChapters = sqlite.prepare("SELECT id,chapter_time,chapter_label,note FROM video_chapters WHERE video_id = ? AND EXISTS (SELECT 1 FROM json_each(?) AS member_ids WHERE instr(video_chapters.id, CAST(member_ids.value AS TEXT) || ':legacy:') = 1 OR instr(video_chapters.id, CAST(member_ids.value AS TEXT) || ':member:') = 1) ORDER BY chapter_time,id")
+        .all(videoId, JSON.stringify(memberIds));
+      const byId = new Map(currentMembers.map(row => [row.id, []]));
+      for (const chapter of currentChapters) {
+        const owner = extractVideoMemberIdFromChapterId(chapter.id);
+        if (owner && byId.has(owner)) byId.get(owner).push({
+          time: formatMemberChapterTime(chapter.chapter_time), label: chapter.chapter_label, note: chapter.note ?? "",
+        });
+      }
+      const expected = currentMembers.map(row => ({
+        name: row.name, x_user_id: row.x_user_id ?? "", role: row.role ?? "", comment: row.comment ?? "",
+        order_index: row.order_index, can_edit: row.can_edit, is_public_member: row.is_public_member, chapters: byId.get(row.id),
+      }));
+      assert.equal(expected.length, 7);
+      assert.deepEqual(expected[0].chapters.slice(2).map(ch => ch.label), ["leading marker", "trailing marker", "nested marker", "BOM marker"]);
+      for (const row of expected.slice(2)) assert.deepEqual(row.chapters, [], row.name);
+      const result = await call("/videos/" + videoId + "/members", "tok-root");
+      assert.equal(result.status, 200);
+      assert.equal(result.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: result.stats.statements, batches: result.stats.batches, writes: result.stats.writes },
+        { statements: 3, batches: 0, writes: 0 });
+      assert.deepEqual(AdminVideoMembersResponseSchema.parse(result.body).initialMembers, canon(expected));
+    } finally {
+      sqlite.exec("ROLLBACK TO member_identity_parity; RELEASE member_identity_parity");
+    }
+  });
+
+  test("#924 complete member snapshot rechecks decoded membership and uses final metadata", async () => {
+    const path = "/videos/av-pending-1/members";
+    for (const drift of [false, true]) {
+      sqlite.exec("SAVEPOINT member_snapshot_drift");
+      try {
+        const d1 = createD1(sqlite);
+        const prepare = d1.prepare;
+        let mutations = 0;
+        d1.prepare = (sql) => {
+          if (sql.includes("AS ids_json")) {
+            mutations++;
+            if (drift) sqlite.prepare("UPDATE video_members SET is_public_member=0 WHERE id='vm-1'").run();
+            else {
+              sqlite.prepare("UPDATE video_members SET name='Final name' WHERE id='vm-1'").run();
+              sqlite.prepare("UPDATE video_chapters SET note='Final note' WHERE id='vm-1:member:ch1'").run();
+            }
+          }
+          return prepare(sql);
+        };
+        const result = await call(path, "tok-root", { d1 });
+        assert.equal(mutations, 1);
+        assert.equal(result.stats.statements, 3);
+        assert.equal(result.stats.writes, 0);
+        assert.equal(result.headers.get("cache-control"), "private, no-store");
+        if (drift) {
+          assert.equal(result.status, 503);
+          assert.deepEqual(result.body, { error: "unavailable" });
+        } else {
+          assert.equal(result.status, 200);
+          const value = AdminVideoMembersResponseSchema.parse(result.body);
+          assert.equal(value.initialMembers[0].name, "Final name");
+          assert.equal(value.initialMembers[0].chapters[0].note, "Final note");
+        }
+      } finally {
+        sqlite.exec("ROLLBACK TO member_snapshot_drift; RELEASE member_snapshot_drift");
+      }
+    }
+  });
+
   test("T01 users/[id]/edit: equals CURRENT AdminUserEditPage logic", async () => {
     const userId = "u_alice";
     const res = await call(`/users/${userId}/edit`, "tok-root");
