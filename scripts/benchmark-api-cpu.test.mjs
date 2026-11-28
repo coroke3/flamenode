@@ -11,7 +11,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
-  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
+  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
 async function loadReplayWorker(generation, script, body) {
@@ -3061,6 +3061,36 @@ test("MIG-0639: template body/row evidence is mandatory even for successful warm
     assert.deepEqual(warm.map(sample => sample.unexpected), [check !== false, check !== false, false]);
     const cold = await runCold(target, [sc], { coldSamples: 1 });
     assert.equal(cold.get(sc.id)[0].unexpected, check !== false);
+  }
+});
+
+test("MIG-0639: exact no-op baseline bytes and zero D1 evidence are required for warmup, warm and cold", async () => {
+  const sc = buildScenarios({ adminToken: "t" }).find(s => s.id === "BASELINE");
+  for (const kind of ["normal", "limit", "invalid"]) assert.equal(sc.kinds[kind]().expectNoop, true);
+  const bytes = value => new TextEncoder().encode(value).buffer;
+  const fixtures = [
+    ["ok", 0, [], false], ["NO", 0, [], true], ["ok\n", 0, [], true],
+    ["", 0, [], true], ["ok", 1, [0], true], ["ok", null, [], true],
+    ["ok", 0, undefined, true], ["ok", 0, [0], true], ["ok", "0", [], true],
+  ];
+  for (const [body, d1, rows, bad] of fixtures) {
+    assert.equal(noopResponseMismatch(sc.kinds.normal(), bytes(body), d1, rows), bad);
+    assert.equal(noopResponseMismatch({}, bytes(body), d1, rows), false);
+    const target = {
+      record: async () => null, reload: async () => {},
+      run: async spec => ({ status: 200, cpuMs: 1, bytes: bytes(body).byteLength, d1,
+        responseBodyMismatch: noopResponseMismatch(spec, bytes(body), d1, rows) }),
+    };
+    const warmups = [];
+    const warm = await runScenario(target, sc, { warmup: 1, samples: 1 }, { tagSeq: 0 }, [], warmups);
+    assert.deepEqual(warm.map(row => row.unexpected), [bad, bad, bad]);
+    assert.deepEqual(warmups.map(row => row.unexpected), [bad, bad, bad]);
+    assert.equal((await runCold(target, [sc], { coldSamples: 1 })).get(sc.id)[0].unexpected, bad);
+    for (const missing of [undefined, null]) {
+      const absent = { ...target, run: async () => ({ status: 200, cpuMs: 1, bytes: 2, d1: 0, responseBodyMismatch: missing }) };
+      assert.equal((await runScenario(absent, sc, { warmup: 0, samples: 1 }, { tagSeq: 0 })).every(row => row.unexpected), true);
+      assert.equal((await runCold(absent, [sc], { coldSamples: 1 })).get(sc.id)[0].unexpected, true);
+    }
   }
 });
 

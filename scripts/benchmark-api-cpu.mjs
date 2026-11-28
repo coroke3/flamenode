@@ -902,9 +902,9 @@ export function buildScenarios(ctx, { includePending = false, includeEventPlayli
       id: "BASELINE", title: "no-op worker route (harness/runtime floor, not a budget item)", runtimeClass: "S2",
       baseline: true,
       kinds: {
-        normal: () => ({ method: "GET", path: "/__bench/noop", expect: [200] }),
-        limit: () => ({ method: "GET", path: "/__bench/noop", expect: [200] }),
-        invalid: () => ({ method: "GET", path: "/__bench/noop", expect: [200] }),
+        normal: () => ({ method: "GET", path: "/__bench/noop", expect: [200], expectNoop: true }),
+        limit: () => ({ method: "GET", path: "/__bench/noop", expect: [200], expectNoop: true }),
+        invalid: () => ({ method: "GET", path: "/__bench/noop", expect: [200], expectNoop: true }),
       },
     },
   ];
@@ -1078,11 +1078,19 @@ export function templateResponseMismatch(spec, body, headers, d1, rows) {
   return !Buffer.from(body).equals(Buffer.from(JSON.stringify(expected)));
 }
 
+// The quiet baseline must exercise the actual no-op route, not merely
+// return HTTP 200. Check its exact bytes and absence of D1 execution.
+export function noopResponseMismatch(spec, body, d1, rows) {
+  if (spec.expectNoop !== true) return false;
+  const bytes = new Uint8Array(body);
+  return bytes.length !== 2 || bytes[0] !== 111 || bytes[1] !== 107 ||
+    d1 !== 0 || !Array.isArray(rows) || rows.length !== 0;
+}
 function hasResponseExpectation(spec) {
-  return spec.expectPlaylist != null || spec.expectTemplates != null;
+  return spec.expectNoop === true || spec.expectPlaylist != null || spec.expectTemplates != null;
 }
 function benchmarkResponseMismatch(spec, body, headers, d1, rows) {
-  return playlistResponseMismatch(spec, body) || templateResponseMismatch(spec, body, headers, d1, rows);
+  return noopResponseMismatch(spec, body, d1, rows) || playlistResponseMismatch(spec, body) || templateResponseMismatch(spec, body, headers, d1, rows);
 }
 
 const tplRow = (id) => ({ sql: `INSERT INTO event_templates (id, name, settings_json, created_by_user_id, created_at, updated_at) VALUES (?, 'bench tpl', '{}', 'bench-admin', 10, 10)`, params: [id] });
