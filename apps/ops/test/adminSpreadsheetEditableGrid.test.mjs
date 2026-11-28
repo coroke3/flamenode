@@ -605,3 +605,63 @@ for (const scenario of [
     } finally { await ui.cleanup(); }
   });
 }
+
+test("MIG-0737 U01 PK wire: own composite components survive PATCH, Undo, Redo and DELETE", async () => {
+  // Synthetic key names at the Grid boundary, not a claim that the registered
+  // D1 schema has such columns or that the read route attests unmasked keys.
+  for (const primaryKeys of [["__proto__", "id"], ["id", "__proto__"], ["constructor", "id"], ["toJSON", "id"]]) {
+    const [special] = primaryKeys.filter(name => name !== "id");
+    const pk = Object.fromEntries(primaryKeys.map(name => [name, name === "id" ? "001" : "  日本語😀  "]));
+    const row = JSON.parse(JSON.stringify({ ...pk, title: "before" }));
+    const data = {
+      ...fixture("videos", "editable", 1, [row]),
+      primaryKeys,
+      columns: [...primaryKeys.map((name, index) => ({ name, type: "TEXT", editable: false, pk: index + 1, notNull: true })), columns[1]],
+    };
+    const sent = [];
+    let refreshes = 0, confirms = 0;
+    const ui = await mount({
+      data, allowMutations: true, onRefresh: () => { refreshes++; },
+      confirmDelete: () => { confirms++; return true; },
+      fetchFn: async (_, init) => {
+        sent.push({ method: init.method, body: JSON.parse(init.body) });
+        return json(200, { ok: true });
+      },
+    });
+    try {
+      await click(ui, "1行 title を編集");
+      await input(ui, "title を編集", "after");
+      await click(ui, "セルを保存");
+      await click(ui, "元に戻す");
+      await click(ui, "やり直す");
+      await click(ui, "1行を削除");
+      assert.deepEqual(sent.map(entry => entry.method), ["PATCH", "PATCH", "PATCH", "DELETE"]);
+      assert.deepEqual(sent.slice(0, 3).map(entry => entry.body.value), ["after", "before", "after"]);
+      for (const { method, body } of sent) {
+        assert.equal(body.table, "videos");
+        assert.deepEqual(body.primaryKey, pk);
+        assert.ok(Object.hasOwn(body.primaryKey, special));
+        assert.equal(body.primaryKey[special], "  日本語😀  ");
+        if (method === "PATCH") assert.equal(body.column, "title");
+      }
+      assert.equal(confirms, 1);
+      assert.equal(refreshes, 4);
+    } finally { await ui.cleanup(); }
+  }
+  for (const [name, row] of [
+    ["constructor", { title: "missing" }],
+    ["toString", { title: "missing" }],
+    ["id", Object.assign(Object.create({ id: "inherited-only" }), { title: "missing" })],
+  ]) {
+    const data = { ...fixture("videos", "editable", 1, [row]), primaryKeys: [name],
+      columns: [{ name, type: "TEXT", pk: 1, editable: false, notNull: true }, columns[1]] };
+    let calls = 0;
+    const ui = await mount({ data, allowMutations: true, onRefresh: () => {},
+      fetchFn: async () => { calls++; return json(200, { ok: true }); } });
+    try {
+      assert.equal(ui.host.querySelectorAll('button[aria-label="1行 title を編集"]').length, 0);
+      assert.equal(ui.host.querySelector('button[aria-label="1行を削除"]').disabled, true);
+      assert.equal(calls, 0);
+    } finally { await ui.cleanup(); }
+  }
+});

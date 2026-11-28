@@ -43,13 +43,16 @@ function cellValue(raw: unknown): string {
 }
 function primaryKey(row: Record<string, unknown>, columns: string[]): Record<string, string> | null {
   if (!columns.length) return null;
-  const pk: Record<string, string> = {};
+  const parts: Array<[string, string]> = [];
   for (const column of columns) {
+    // A JSON row must supply every key component itself. Preserve even names
+    // such as __proto__ as ordinary own properties of the outgoing payload.
+    if (!Object.hasOwn(row, column)) return null;
     const value = row[column];
     if (value == null || typeof value === "object" || String(value).trim() === "") return null;
-    pk[column] = String(value);
+    parts.push([column, String(value)]);
   }
-  return pk;
+  return Object.fromEntries(parts);
 }
 function statusMessage(code: string): string {
   if (code === "anonymous") return "ログインし直してください。";
