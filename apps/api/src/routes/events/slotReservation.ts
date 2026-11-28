@@ -385,16 +385,17 @@ export function createSlotReservationRoutes(
       const slotId = (c.req.param("slotId") ?? "").trim();
       if (!eventId || !slotId) return fail(c, 400, "入力エラー");
 
-      const input = await readAdminJsonBody(c.req.raw);
-      if (input.kind === "too_large") return fail(c, 413, BODY_TOO_LARGE_MESSAGE);
-      if (input.kind !== "ok") return fail(c, 400, "入力エラー");
-
-      const parsed = SlotReserveBodySchema.safeParse(input.value);
-      if (!parsed.success) {
-        return fail(c, 400, parsed.error.issues[0]?.message ?? "入力エラー");
-      }
-
+      // Body-stream failures belong to the same fixed private failure boundary.
       try {
+        const input = await readAdminJsonBody(c.req.raw);
+        if (input.kind === "too_large") return fail(c, 413, BODY_TOO_LARGE_MESSAGE);
+        if (input.kind !== "ok") return fail(c, 400, "入力エラー");
+
+        const parsed = SlotReserveBodySchema.safeParse(input.value);
+        if (!parsed.success) {
+          return fail(c, 400, parsed.error.issues[0]?.message ?? "入力エラー");
+        }
+
         return respond(
           c,
           await reserveSlotCore(c.env.DB, c.get("db"), mutationContext(c), {
@@ -420,16 +421,17 @@ export function createSlotReservationRoutes(
       if (!slotId) return fail(c, 400, "slot_id が必要です。");
       if (!eventId) return fail(c, 400, "入力エラー");
 
-      const input = await readOptionalJsonBody(c.req.raw);
-      if (input.kind === "too_large") return fail(c, 413, BODY_TOO_LARGE_MESSAGE);
-      if (input.kind !== "ok") return fail(c, 400, "入力エラー");
-
-      const parsed = SlotReleaseBodySchema.safeParse(input.value);
-      if (!parsed.success) {
-        return fail(c, 400, parsed.error.issues[0]?.message ?? "入力エラー");
-      }
-
+      // Body-stream failures belong to the same fixed private failure boundary.
       try {
+        const input = await readOptionalJsonBody(c.req.raw);
+        if (input.kind === "too_large") return fail(c, 413, BODY_TOO_LARGE_MESSAGE);
+        if (input.kind !== "ok") return fail(c, 400, "入力エラー");
+
+        const parsed = SlotReleaseBodySchema.safeParse(input.value);
+        if (!parsed.success) {
+          return fail(c, 400, parsed.error.issues[0]?.message ?? "入力エラー");
+        }
+
         return respond(
           c,
           await releaseSlotCore(c.env.DB, c.get("db"), mutationContext(c), { eventId, slotId }),
@@ -448,16 +450,17 @@ export function createSlotReservationRoutes(
       const slotId = (c.req.param("slotId") ?? "").trim();
       if (!eventId || !slotId) return fail(c, 400, "入力エラー");
 
-      const input = await readAdminJsonBody(c.req.raw);
-      if (input.kind === "too_large") return fail(c, 413, BODY_TOO_LARGE_MESSAGE);
-      if (input.kind !== "ok") return fail(c, 400, "入力エラー");
-
-      const parsed = SlotExtendBodySchema.safeParse(input.value);
-      if (!parsed.success) {
-        return fail(c, 400, parsed.error.issues[0]?.message ?? "入力エラー");
-      }
-
+      // Body-stream failures belong to the same fixed private failure boundary.
       try {
+        const input = await readAdminJsonBody(c.req.raw);
+        if (input.kind === "too_large") return fail(c, 413, BODY_TOO_LARGE_MESSAGE);
+        if (input.kind !== "ok") return fail(c, 400, "入力エラー");
+
+        const parsed = SlotExtendBodySchema.safeParse(input.value);
+        if (!parsed.success) {
+          return fail(c, 400, parsed.error.issues[0]?.message ?? "入力エラー");
+        }
+
         return respond(
           c,
           await extendSlotGroupCore(c.env.DB, c.get("db"), mutationContext(c), {
@@ -480,16 +483,17 @@ export function createSlotReservationRoutes(
       const eventId = (c.req.param("eventId") ?? "").trim();
       if (!eventId) return fail(c, 400, "入力エラー");
 
-      const input = await readAdminJsonBody(c.req.raw);
-      if (input.kind === "too_large") return fail(c, 413, BODY_TOO_LARGE_MESSAGE);
-      if (input.kind !== "ok") return fail(c, 400, "入力エラー");
-
-      const parsed = SlotMergeBodySchema.safeParse(input.value);
-      if (!parsed.success) {
-        return fail(c, 400, parsed.error.issues[0]?.message ?? "入力エラー");
-      }
-
+      // Body-stream failures belong to the same fixed private failure boundary.
       try {
+        const input = await readAdminJsonBody(c.req.raw);
+        if (input.kind === "too_large") return fail(c, 413, BODY_TOO_LARGE_MESSAGE);
+        if (input.kind !== "ok") return fail(c, 400, "入力エラー");
+
+        const parsed = SlotMergeBodySchema.safeParse(input.value);
+        if (!parsed.success) {
+          return fail(c, 400, parsed.error.issues[0]?.message ?? "入力エラー");
+        }
+
         return respond(
           c,
           await mergeSlotGroupsCore(c.env.DB, c.get("db"), mutationContext(c), {

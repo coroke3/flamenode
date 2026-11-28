@@ -2681,4 +2681,77 @@ if (runUnderRootTsx(import.meta.url)) {
       }
     });
   }
+
+  test("MIG-0657: request body stream faults stay inside all four private route failure boundaries", async () => {
+    const operations = [
+      ["reserve", "/api/events/ev1/slots/s20/reserve"],
+      ["release", "/api/events/ev1/slots/s20/release"],
+      ["extend", "/api/events/ev1/slots/s20/extend"],
+      ["merge", "/api/events/ev1/slot-groups/merge"],
+    ];
+    for (const [operation, path] of operations) {
+      for (const faultPhase of ["first", "after-valid-prefix", "locked"]) {
+        for (const sinkFails of [false, true]) {
+          const w = world();
+          insert(w.sqlite, "session", {
+            sessionToken: "slot-body-fault", userId: "u_owner",
+            expires: NOW_SEC * 1000 + 60000,
+          });
+          const before = state(w);
+          const originalError = console.error;
+          const thaw = freeze();
+          let pulls = 0, lock, captured = [];
+          try {
+            const marker = "SLOT_BODY_PRIVATE_FIXTURE";
+            const body = new ReadableStream({
+              pull(controller) {
+                pulls++;
+                if (faultPhase === "after-valid-prefix" && pulls === 1) {
+                  controller.enqueue(new TextEncoder().encode(JSON.stringify(
+                    operation === "release" ? {} : {
+                      display_name: "No write", direction: "forward", gap_slot_id: "s20",
+                    },
+                  )));
+                } else {
+                  controller.error(new Error(marker));
+                }
+              },
+            }, { highWaterMark: 0 });
+            const request = new Request(SITE + path, {
+              method: "POST", duplex: "half", body,
+              headers: {
+                Origin: SITE, cookie: "__Secure-authjs.session-token=slot-body-fault",
+                "content-type": "application/json",
+              },
+            });
+            if (faultPhase === "locked") lock = request.body.getReader();
+            console.error = (...args) => {
+              captured.push(args);
+              if (sinkFails) throw new Error(marker);
+            };
+            const response = await app.request(request, undefined, {
+              DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE,
+            });
+            const label = operation + "/" + faultPhase + "/" + sinkFails;
+            assert.equal(response.status, 503, label);
+            assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+            assert.deepEqual(await response.json(), {
+              ok: false,
+              message: "枠の状態が変更されたか、安全な保存を完了できませんでした。画面を更新してもう一度お試しください。",
+            }, label);
+            assert.equal(pulls, faultPhase === "locked" ? 0 : faultPhase === "first" ? 1 : 2, label);
+            assert.deepEqual(captured, [["[slot-reservation] " + operation + " failed"]], label);
+            assert.equal(w.d1.stats.reads, 2, label + " only session and fused gate");
+            assert.equal(w.d1.stats.batches, 0, label);
+            assert.deepEqual(state(w), before, label + " no mutation or projection effects");
+          } finally {
+            lock?.releaseLock();
+            console.error = originalError;
+            thaw();
+            w.sqlite.close();
+          }
+        }
+      }
+    }
+  });
 }
