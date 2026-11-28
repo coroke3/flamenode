@@ -1000,7 +1000,7 @@ export function AdminSpreadsheetEditableGrid({
         <button type="button" disabled={!canMutate || safeHistory.redo.length === 0}
           onClick={() => void replay("redo")}>やり直す</button>
         <button type="button" disabled={!canMutate || primaryKeys.length === 0}
-          onClick={() => { setInsertOpen(v => !v); setNotice(null); }}>行を追加</button>
+          onClick={() => { setInsertDraft({}); setInsertOpen(v => !v); setNotice(null); }}>行を追加</button>
       </div>
       {insertOpen && editable && !identityChanged ? (
         <div aria-label="新規行フォーム">

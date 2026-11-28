@@ -119,6 +119,17 @@ test("MIG-0737 U01: row insert requires PK, never includes readonly secret colum
   try {
     await click(ui, "行を追加");
     assert.equal(ui.host.querySelectorAll('[aria-label="新規行フォーム"] input').length, 2);
+    // Closing an unsaved blank-row form and reopening it must not reuse its PK.
+    await input(ui, "id", "abandoned-id");
+    await input(ui, "title", "abandoned title");
+    assert.deepEqual([...ui.host.querySelectorAll('[aria-label="新規行フォーム"] input')].map(el => el.value),
+      ["abandoned-id", "abandoned title"]);
+    await click(ui, "行を追加");
+    assert.equal(ui.host.querySelector('[aria-label="新規行フォーム"]'), null);
+    await click(ui, "行を追加");
+    assert.deepEqual([...ui.host.querySelectorAll('[aria-label="新規行フォーム"] input')].map(el => el.value), ["", ""]);
+    assert.equal(requests.length, 0);
+    assert.equal(refresh, 0);
     await input(ui, "title", "New row");
     await click(ui, "追加を保存");
     assert.equal(requests.length, 0);
