@@ -251,12 +251,14 @@ export async function getAdminDeepHealthCandidate(
     );
     if (receipt.status !== "ok" || isInvalidDiagnosticReceipt(receipt.data)) return receipt;
     const { status, error, results: rows } = receipt.data;
-    // The two pinned #505 per-ID candidates produce an atomic count/sample
-    // receipt. Do not impose this equality on legacy independent reads.
+    // The pinned #505 mixed-group, Auth-like, slot-pair and retention checks
+    // return count and sample from one SQL receipt (retention settings are
+    // separate). Do not impose this equality on legacy independent reads.
     // Recheck this staged contract when MIG-0626 is integrated.
     if (status !== "all" || error !== null || rows.length !== 1 ||
         rows[0].id !== id || !isConsistentHealthResult(rows[0]) ||
-        ((id === "reservation_group_user_mix" || id === "like_count_drift") &&
+        ((id === "reservation_group_user_mix" || id === "like_count_drift" ||
+          id === "slot_duplicate_start_time" || id === "audit_logs_retention_candidates") &&
           rows[0].samples.length !== Math.min(rows[0].count, 5))) {
       return invalidReceipt();
     }

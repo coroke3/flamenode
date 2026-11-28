@@ -1989,7 +1989,8 @@ test("MIG-0736 U03a: health sample bounds apply to complete receipts and serial 
     for (const n of [0, 1, 5, 6]) {
       const changed = deepResults.map((item, i) => i === index
         ? { ...item, samples: Array.from({length: n}, (_, k) => "sample:" + k) } : item);
-      const atomic = row.id === "reservation_group_user_mix" || row.id === "like_count_drift";
+      const atomic = ["reservation_group_user_mix", "like_count_drift", "slot_duplicate_start_time",
+        "audit_logs_retention_candidates"].includes(row.id);
       const allowed = n <= 5 && (!fixedZero.has(row.id) || n === 0) &&
         (!atomic || n === Math.min(row.count, 5));
       const called = [];
@@ -2006,14 +2007,15 @@ test("MIG-0736 U03a: health sample bounds apply to complete receipts and serial 
     }
   }
 
-  // These two selected producers return exactly min(count, 5) samples.
+  // The four selected #505 producers return exactly min(count, 5) samples.
   // Complete legacy receipts retain independent count/sample semantics.
-  for (const id of ["reservation_group_user_mix", "like_count_drift"]) {
+  for (const id of ["reservation_group_user_mix", "like_count_drift",
+    "slot_duplicate_start_time", "audit_logs_retention_candidates"]) {
     const index = deepIds.indexOf(id);
     for (const count of [0, 1, 2, 5, 6, 50, Number.MAX_SAFE_INTEGER]) {
       for (let n = 0; n <= 6; n++) {
         const changed = deepResults.map((row, i) => i === index
-          ? { ...row, count, status: count === 0 ? "ok" : "warn",
+          ? { ...row, count, status: count === 0 ? "ok" : id === "audit_logs_retention_candidates" ? "info" : "warn",
               samples: Array.from({length: n}, (_, k) => "sample:" + k) } : row);
         const allowed = n === Math.min(count, 5);
         assert.equal(hasCompleteHealthResults(changed, true), n <= 5,
