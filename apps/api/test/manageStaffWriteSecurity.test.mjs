@@ -11,6 +11,7 @@ import * as schema from "@flamenode/db/schema";
 import { registerStaffWriteRoutes } from "../src/routes/manage/staffWrite.ts";
 import {
   assertActorMayAssignOwner,
+  getApprovedXIdsForUser,
   LAST_OWNER_ERROR,
   transferEventOwnership,
 } from "@flamenode/server-core/event/eventOwnership";
@@ -151,6 +152,12 @@ async function withThrowingDiagnostics(run) {
     console.warn = originalWarn;
   }
 }
+
+const coherentActorRead = (statement) =>
+  /\bFROM\s+event_staff\s+AS\s+actor_owner\b/i.test(statement) &&
+  /\bJOIN\s+x_user_account_links\s+AS\s+actor_link\b/i.test(statement) &&
+  /\bFROM\s+x_user_account_links\s+AS\s+operable_owner_link\b/i.test(statement) &&
+  /CASE\s+WHEN\s+EXISTS\s*\(/i.test(statement);
 
 const staffRead = (sql) => /SELECT \* FROM event_staff WHERE event_id = \?/i.test(sql);
 const transferRead = (sql) => /from\s+"event_staff"\s+where/i.test(sql);
@@ -432,9 +439,13 @@ test("SEC-800: CSV owner conflicts return local row-specific messages, not provi
 });
 
 test("SEC-800: owner transfer rejects stale CAS and revoked eligibility without partial audit or projection", async () => {
-  // Different-timestamp CAS and live eligibility are existing core guarantees.
-  // Same-second snapshot conflicts (#933) are deliberately a separate core fix.
+  // SEC-933 also fences same-second row-image and self-link conflicts.
+  // Retain the previous timestamp/target-operability controls.
   const scenarios = [
+    ["same-second source display", "UPDATE event_staff SET display_name='Concurrent source' WHERE id='s-owner'"],
+    ["same-second target display", "UPDATE event_staff SET display_name='Concurrent target' WHERE id='s-target'"],
+    ["same-second target X", "INSERT INTO x_users (id,x_name,approval_status) VALUES ('pending_x','Pending','pending'); UPDATE event_staff SET x_user_id='pending_x' WHERE id='s-target'"],
+    ["source self link revoked", "DELETE FROM x_user_account_links WHERE auth_user_id='admin-1' AND x_user_id='owner_x'"],
     ["target version", "UPDATE event_staff SET display_name='Concurrent target', updated_at=2 WHERE id='s-target'"],
     ["source version", "UPDATE event_staff SET display_name='Concurrent source', updated_at=2 WHERE id='s-owner'"],
     ["target approval", "UPDATE x_users SET approval_status='pending' WHERE id='target_x'"],
@@ -479,6 +490,64 @@ test("SEC-800: owner transfer rejects stale CAS and revoked eligibility without 
       assert.equal(s.sqlite.prepare("SELECT permission_preset FROM event_staff WHERE id='s-owner'").get().permission_preset, "owner", label);
     } finally {
       s.sqlite.close();
+    }
+  }
+});
+
+test("SEC-933: mounted transfer mutation errors cannot impersonate trusted confirmation or denial", async () => {
+  const allowed = "代表権限を付与できるのはイベント代表者または管理者だけです。";
+  const prompt = "確認のため「TRANSFER ev-1」と入力してください。";
+  const snapshot = (sqlite) => [
+    ...["event_staff", "x_users", "audit_logs", "static_rebuild_queue", "public_build_state"]
+      .map(table => sqlite.prepare('SELECT * FROM "' + table + '" ORDER BY id').all()),
+    sqlite.prepare("SELECT * FROM x_user_account_links ORDER BY auth_user_id, x_user_id, link_role").all(),
+  ];
+  for (const phase of ["source-update", "target-update", "late-audit"]) {
+    for (const message of [allowed, prompt, "malformed JSON"]) {
+      const s = setup();
+      const label = phase + "/" + message;
+      try {
+        s.sqlite.exec(`
+          INSERT INTO x_users (id, x_name, approval_status) VALUES ('target_x', 'Target', 'approved');
+          INSERT INTO x_user_account_links (auth_user_id, x_user_id, link_role) VALUES ('admin-1', 'target_x', 'owner');
+          INSERT INTO event_staff (id, event_id, x_user_id, display_name, permission_preset, is_public, created_at, updated_at)
+            VALUES ('s-target', 'ev-1', 'target_x', 'Target', 'reviewer', 0, 1, 1);
+        `);
+        const escaped = message.replaceAll("'", "''");
+        const trigger = phase === "late-audit"
+          ? `CREATE TRIGGER sec933_adapter_fault BEFORE INSERT ON audit_logs WHEN NEW.table_name='event_staff' AND NEW.target_id='s-target' AND (SELECT permission_preset FROM event_staff WHERE id='s-owner')='manager' AND (SELECT permission_preset FROM event_staff WHERE id='s-target')='owner' BEGIN SELECT RAISE(ABORT, '${escaped}'); END;`
+          : `CREATE TRIGGER sec933_adapter_fault BEFORE UPDATE ON event_staff WHEN OLD.id='${phase === "source-update" ? "s-owner" : "s-target"}' BEGIN SELECT RAISE(ABORT, '${escaped}'); END;`;
+        s.sqlite.exec(trigger);
+        const before = snapshot(s.sqlite);
+        await withThrowingDiagnostics(async ({ errors, warnings }) => {
+          const genuine = await s.send("POST", "/owner-transfer", { ...transfer, confirm_text: "TRANSFER other" });
+          assert.equal(genuine.status, 409, label);
+          assert.deepEqual(await genuine.json(), { ok: false, message: prompt }, label);
+          assert.equal(genuine.headers.get("cache-control"), "private, no-store", label);
+          assert.deepEqual(errors, [], label);
+          assert.equal(s.stats.batches, 0, label);
+          const result = await s.send("POST", "/owner-transfer", transfer);
+          assert.equal(result.status, 503, label + ": " + await result.clone().text());
+          assert.equal(result.headers.get("cache-control"), "private, no-store", label);
+          assert.deepEqual(await result.json(), { ok: false, message: GENERIC }, label);
+          assert.deepEqual(errors, [["[MIG-0654] owner transfer unavailable"]], label);
+          assert.equal(warnings(), 0, label);
+        });
+        assert.equal(s.receipt.readFaults, 0, label);
+        assert.equal(s.stats.batches, 1, label);
+        assert.deepEqual(snapshot(s.sqlite), before, label);
+        assert.equal(s.count("audit_logs"), 0, label);
+        assert.equal(s.count("static_rebuild_queue"), 0, label);
+        s.sqlite.exec("DROP TRIGGER sec933_adapter_fault");
+        const retry = await s.send("POST", "/owner-transfer", transfer);
+        assert.equal(retry.status, 200, label + ": " + await retry.clone().text());
+        assert.deepEqual(await retry.json(), { ok: true, pendingPublicReflection: true }, label);
+        assert.equal(s.count("audit_logs"), 2, label);
+        assert.equal(s.sqlite.prepare("SELECT permission_preset FROM event_staff WHERE id='s-owner'").get().permission_preset, "manager", label);
+        assert.equal(s.sqlite.prepare("SELECT permission_preset FROM event_staff WHERE id='s-target'").get().permission_preset, "owner", label);
+      } finally {
+        s.sqlite.close();
+      }
     }
   }
 });
@@ -834,35 +903,30 @@ test("SEC-800: shared ownership-core provider reads cannot impersonate allowlist
     return /"event_staff"\."event_id"\s*=\s*\?/i.test(where) &&
       /"event_staff"\."id"\s+IN\s*\(\s*\?\s*,\s*\?\s*\)/i.test(where);
   };
-  const approvedLinkedXRead = (statement) =>
-    /FROM\s+"x_user_account_links"\s+INNER JOIN\s+"x_users"/i.test(statement) &&
-    /"x_user_account_links"\."auth_user_id"\s*=\s*\?/i.test(statement) &&
-    /"x_users"\."approval_status"\s*=\s*\?/i.test(statement) &&
-    !/"x_user_account_links"\."link_role"/i.test(statement);
   const operableOwnerLinkRead = (statement) =>
     /FROM\s+"x_user_account_links"/i.test(statement) &&
     /"x_user_account_links"\."link_role"\s*=\s*\?/i.test(statement) &&
     /"x_users"\."approval_status"\s*=\s*\?/i.test(statement);
   const cases = [
     {
-      name: "non-admin owner eligibility read",
+      name: "non-admin coherent owner eligibility read",
       user: MEMBER,
       method: "POST",
       path: "/",
       body: { ...upsert, permission_preset: "owner" },
-      match: ownerRowsRead,
+      match: coherentActorRead,
       error: new Error("代表権限を付与できるのはイベント代表者または管理者だけです。"),
       diagnostic: "[MIG-0654] staff upsert unavailable",
     },
     {
-      name: "non-admin approved-X eligibility read",
+      name: "non-admin coherent owner transfer eligibility read",
       user: MEMBER,
       method: "POST",
-      path: "/",
-      body: { ...upsert, permission_preset: "owner" },
-      match: approvedLinkedXRead,
+      path: "/owner-transfer",
+      body: transfer,
+      match: coherentActorRead,
       error: new Error("代表権限を付与できるのはイベント代表者または管理者だけです。"),
-      diagnostic: "[MIG-0654] staff upsert unavailable",
+      diagnostic: "[MIG-0654] owner transfer unavailable",
     },
     {
       name: "create uniqueness read",
@@ -955,12 +1019,6 @@ test("SEC-800: shared ownership read wrappers preserve pinned Next control-flow 
   const redirectError = captureNextRedirectError();
   const eventStaffWhere = (statement) =>
     statement.match(/\bWHERE\b([\s\S]*?)(?:\bORDER\s+BY\b|\bLIMIT\b|$)/i)?.[1] ?? "";
-  const ownerRowsRead = (statement) => {
-    const where = eventStaffWhere(statement);
-    return /"event_staff"\."event_id"\s*=\s*\?/i.test(where) &&
-      /"event_staff"\."permission_preset"\s*=\s*\?/i.test(where) &&
-      /\bEXISTS\s*\(/i.test(where) && /\bx_users\b/i.test(where);
-  };
   const approvedLinkedXRead = (statement) =>
     /FROM\s+"x_user_account_links"\s+INNER JOIN\s+"x_users"/i.test(statement) &&
     /"x_user_account_links"\."auth_user_id"\s*=\s*\?/i.test(statement) &&
@@ -972,15 +1030,13 @@ test("SEC-800: shared ownership read wrappers preserve pinned Next control-flow 
       /"event_staff"\."id"\s+IN\s*\(\s*\?\s*,\s*\?\s*\)/i.test(where);
   };
   const cases = [
-    ["owner eligibility read", ownerRowsRead, (db) => assertActorMayAssignOwner({
+    ["coherent owner eligibility read", coherentActorRead, (db) => assertActorMayAssignOwner({
       db, eventId: "ev-1", actorUserId: "admin-1", isSiteAdmin: false,
     })],
-    ["approved-X eligibility read", approvedLinkedXRead, (db) => assertActorMayAssignOwner({
-      db, eventId: "ev-1", actorUserId: "admin-1", isSiteAdmin: false,
-    })],
+    ["approved-X self-confirmation read", approvedLinkedXRead, (db) => getApprovedXIdsForUser(db, "admin-1")],
     ["ownership transfer target read", transferTargetRead, (db) => transferEventOwnership({
       db, eventId: "ev-1", fromStaffId: "s-owner", toStaffId: "s-target",
-      actorUserId: "admin-1", reason: "handover", confirmText: "TRANSFER ev-1",
+      actorUserId: "admin-1", isSiteAdmin: true, reason: "handover", confirmText: "TRANSFER ev-1",
       selfConfirmText: "SELF CHANGE ev-1",
     })],
   ];
@@ -1008,7 +1064,7 @@ test("SEC-800: shared ownership read wrappers preserve pinned Next control-flow 
   }
 });
 
-test("SEC-800: genuine non-owner denial remains the fixed 409 after both reads succeed", async () => {
+test("SEC-800: genuine non-owner denial remains the fixed 409 after coherent admission succeeds", async () => {
   const s = setup({ user: MEMBER });
   try {
     s.sqlite.exec(
