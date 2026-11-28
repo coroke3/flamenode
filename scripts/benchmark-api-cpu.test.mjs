@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources,
-  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, createReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
+  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
 async function loadReplayWorker(generation, script, body) {
@@ -1401,6 +1401,68 @@ test("MIG-0639: replay target preserves live workerd CPU profiler quantum", asyn
     assert.equal(error, null);
   }
   assert.equal(nullCaught, true);
+});
+
+test("MIG-0639: replay acquisition failure releases already opened targets", async () => {
+  // The in-process resource is a real SQLite handle, not just a close counter.
+  for (const stage of ["recorder", "workerd", "assembly", "success"]) {
+    for (const closeFails of [false, true]) {
+      const calls = [];
+      let db;
+      const startupError = Error("startup " + stage);
+      const openInproc = async () => {
+        calls.push("open recorder");
+        if (stage === "recorder") throw startupError;
+        db = new DatabaseSync(":memory:");
+        return {
+          close() {
+            calls.push("close recorder");
+            db.close();
+            if (closeFails) throw Error("recorder rollback");
+          },
+        };
+      };
+      const openWrangler = async () => {
+        calls.push("open workerd");
+        if (stage === "workerd") throw startupError;
+        return {
+          get cpuSource() {
+            if (stage === "assembly") throw startupError;
+            return "local D1/R2 SIMULATOR CPU INCLUDED (--d1 sim)";
+          },
+          close() {
+            calls.push("close workerd");
+            if (closeFails) throw Error("workerd rollback");
+          },
+        };
+      };
+      if (stage === "success") {
+        const target = await openReplayTarget(openInproc, openWrangler);
+        assert.deepEqual(calls, ["open recorder", "open workerd"]);
+        assert.equal(db.prepare("SELECT 1 AS n").get().n, 1);
+        if (closeFails) await assert.rejects(target.close(), /workerd rollback/);
+        else await target.close();
+      } else {
+        await assert.rejects(openReplayTarget(openInproc, openWrangler), error => error === startupError);
+      }
+      assert.deepEqual(calls, stage === "recorder" ? ["open recorder"]
+        : stage === "workerd" ? ["open recorder", "open workerd", "close recorder"]
+        : ["open recorder", "open workerd", "close workerd", "close recorder"]);
+      if (db) assert.throws(() => db.prepare("SELECT 1"), /database is not open/i);
+    }
+  }
+  // A synchronous non-Error startup throw must retain its exact identity
+  // when the acquired recorder's rollback throws too.
+  let caught = false, rollbackCalls = 0;
+  try {
+    await openReplayTarget(() => ({ close() { rollbackCalls++; throw Error("rollback"); } }),
+      () => { throw null; });
+  } catch (error) {
+    caught = true;
+    assert.equal(error, null);
+  }
+  assert.equal(caught, true);
+  assert.equal(rollbackCalls, 1);
 });
 
 test("MIG-0639: strict quiet BASELINE includes profiler sampling resolution", () => {

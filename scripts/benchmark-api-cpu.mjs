@@ -3221,6 +3221,24 @@ export function createReplayTarget(inproc, wr) {
   };
 }
 
+// Acquire the recorder first. A failed second acquisition (or adapter
+// assembly) must release any targets already returned by their factories.
+export async function openReplayTarget(openInproc, openWrangler) {
+  const inproc = await openInproc();
+  let wr;
+  try {
+    wr = await openWrangler();
+    return createReplayTarget(inproc, wr);
+  } catch (error) {
+    try {
+      if (wr) await closeBenchmarkResources(() => wr.close(), () => inproc.close());
+      else await inproc.close();
+    } catch {}
+    // Preserve the startup failure even if rollback itself fails.
+    throw error;
+  }
+}
+
 export async function collectOperationModeKvSamples(target, fixture, opts, { clock = () => performance.now(), pause = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
   const spec = { method: "GET", path: "/api/operation-mode/banner", expect: [200], operationModeKv: true };
   const samples = [], warmupFailures = [], warmupReceipts = [], generations = new Set();
@@ -3548,7 +3566,7 @@ export async function main(argv) {
   let target;
   if (opts.mode === "inproc") target = await createInprocTarget(plan);
   else if (opts.d1 === "sim") target = await createWranglerTarget(plan, opts);
-  else target = createReplayTarget(await createInprocTarget(plan), await createWranglerTarget(plan, opts));
+  else target = await openReplayTarget(() => createInprocTarget(plan), () => createWranglerTarget(plan, opts));
   const startedAt = new Date().toISOString();
   const results = [];
   let baselineEvidence = null;
