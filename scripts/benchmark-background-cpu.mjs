@@ -355,6 +355,13 @@ const D1_TRACE_ENTRY_OVERHEAD = 128;
 // The first safe replay mode certifies only non-overlapping D1 calls.
 // Unversioned older captures could have been recorded with concurrent I/O.
 const D1_TRACE_SETTLEMENT_MODE = "serial-v1";
+// Experimental D1-only causal tape. This preserves recorded D1 dispatch and
+// fulfillment order, not scheduling relative to KV/R2/fetch or host timing.
+const D1_TRACE_CAUSAL_MODE = "causal-v2";
+function requireD1SettlementMode(mode) {
+  if (mode !== D1_TRACE_SETTLEMENT_MODE && mode !== D1_TRACE_CAUSAL_MODE)
+    throw Error("invalid D1 replay trace: unsupported settlement mode");
+}
 function d1TraceTextBytes(value) {
   if (value.length > D1_TRACE_TEXT_LIMIT) throw Error("D1 trace byte budget exceeded");
   let n = 0;
@@ -430,23 +437,44 @@ function measureD1TracePart(value, limit = D1_TRACE_PART_BUDGET) {
   visit(value, 0);
   return bytes;
 }
-function validateD1TraceInput(trace) {
+function validateD1TraceInput(trace, settlementMode) {
+  requireD1SettlementMode(settlementMode);
+  const causal = settlementMode === D1_TRACE_CAUSAL_MODE;
   if (!Array.isArray(trace)) throw Error("invalid D1 replay trace");
   const length = d1TraceOwnValue(trace, "length");
   if (length > 2000) throw Error("invalid D1 replay trace");
   if (Reflect.ownKeys(trace).length !== length + 1) throw Error("invalid D1 replay trace");
   let total = 0;
+  const events = causal ? Array(length * 2) : null;
+  let lastDispatch = -1;
+  const allowedKeys = causal
+    ? ["request", "result", "settlement", "dispatchOrder", "settlementOrder"]
+    : ["request", "result", "settlement"];
   for (let i = 0; i < length; i++) {
     const entry = d1TraceOwnValue(trace, String(i));
     if (!entry || ![Object.prototype, null].includes(Object.getPrototypeOf(entry)) ||
-        Reflect.ownKeys(entry).some(key => !["request", "result", "settlement"].includes(key)))
+        Reflect.ownKeys(entry).some(key => !allowedKeys.includes(key)))
       throw Error("invalid D1 replay trace");
-    if (d1TraceOwnValue(entry, "settlement") !== D1_TRACE_SETTLEMENT_MODE)
+    if (d1TraceOwnValue(entry, "settlement") !== settlementMode)
       throw Error("invalid D1 replay trace: unsupported settlement mode");
+    if (causal) {
+      const dispatch = d1TraceOwnValue(entry, "dispatchOrder");
+      const settle = d1TraceOwnValue(entry, "settlementOrder");
+      if (!Number.isSafeInteger(dispatch) || !Number.isSafeInteger(settle) ||
+          dispatch <= lastDispatch || settle <= dispatch || settle >= events.length ||
+          events[dispatch] !== undefined || events[settle] !== undefined ||
+          !Object.hasOwn(entry, "result"))
+        throw Error("invalid D1 causal event order");
+      events[dispatch] = { kind: "dispatch", index: i };
+      events[settle] = { kind: "settle", index: i };
+      lastDispatch = dispatch;
+    }
     total += D1_TRACE_ENTRY_OVERHEAD + measureD1TracePart(d1TraceOwnValue(entry, "request"));
     if (Object.hasOwn(entry, "result")) total += measureD1TracePart(d1TraceOwnValue(entry, "result"));
     if (total > D1_TRACE_TOTAL_BUDGET) throw Error("D1 trace byte budget exceeded");
   }
+  // Two unique, in-range events per entry imply a complete event permutation.
+  return events;
 }
 
 function canonicalD1TraceBind(value) {
@@ -563,23 +591,35 @@ function validateD1TraceResult(request, result) {
  * Unsupported D1 operations, altered SQL/binds/method order, missing or surplus
  * trace steps and batch boundary changes must never produce a valid sample.
  */
-export function createStrictD1TraceReplay(trace) {
+export function createStrictD1TraceReplay(trace, { settlementMode = D1_TRACE_SETTLEMENT_MODE } = {}) {
+  requireD1SettlementMode(settlementMode);
+  const causal = settlementMode === D1_TRACE_CAUSAL_MODE;
   // Admit a bounded data graph BEFORE cloning (including accessor/cycle checks).
   // Validate the clone again; only the private bounded copy is ever replayed.
-  let immutableInput;
+  let immutableInput, events;
   try {
-    validateD1TraceInput(trace);
+    validateD1TraceInput(trace, settlementMode);
     immutableInput = structuredClone(trace);
-    validateD1TraceInput(immutableInput);
+    events = validateD1TraceInput(immutableInput, settlementMode);
   } catch (error) { throw Error("invalid D1 replay trace: " + error.message); }
   trace = immutableInput;
   let cursor = 0;
   let invalid = false;
   let pending = false;
-  const reject = message => { invalid = true; throw Error(message); };
+  const causalPending = new Map();
+  let eventCursor = 0;
+  let settlementScheduled = false;
+  const poison = error => {
+    invalid = true;
+    if (causal) {
+      for (const receipt of causalPending.values()) receipt.reject(error);
+      causalPending.clear();
+    }
+  };
+  const reject = message => { const error = Error(message); poison(error); throw error; };
   const guard = fn => {
     try { return fn(); }
-    catch (error) { invalid = true; throw error; }
+    catch (error) { poison(error); throw error; }
   };
   const descriptors = new WeakMap();
   const binds = values => guard(() => canonicalD1TraceBinds(values).map(value => value.signature));
@@ -598,10 +638,45 @@ export function createStrictD1TraceReplay(trace) {
     cursor++;
     return result;
   });
-  // Hold the in-flight gate until the returned promise is fulfilled. A second
-  // call in the same turn must not silently convert a serial capture to a race.
+  // Release consecutive recorded settlements together, stopping at the next
+  // required dispatch. Never fulfill a receipt ahead of its captured event.
+  // A caller awaiting a receipt that needs an absent future dispatch must be
+  // terminated by the outer benchmark watchdog (abort rejects pending calls).
+  const scheduleCausalSettlements = () => {
+    if (settlementScheduled || invalid || events[eventCursor]?.kind !== "settle") return;
+    settlementScheduled = true;
+    Promise.resolve().then(() => {
+      settlementScheduled = false;
+      if (invalid) return;
+      while (events[eventCursor]?.kind === "settle") {
+        const { index } = events[eventCursor];
+        const receipt = causalPending.get(index);
+        if (!receipt) {
+          poison(Error("D1 causal settlement without pending dispatch"));
+          return;
+        }
+        eventCursor++;
+        causalPending.delete(index);
+        receipt.resolve(receipt.result);
+      }
+    });
+  };
+  // The default mode keeps its in-flight gate; causal mode is explicit and
+  // checks both dispatch order and the intervening recorded settlements.
   const dispatch = signature => guard(() => {
     if (invalid) return reject("D1 replay previously invalidated");
+    if (causal) {
+      const event = events[eventCursor];
+      if (event?.kind !== "dispatch" || event.index !== cursor)
+        return reject("D1 causal replay dispatch out of order");
+      const index = cursor;
+      const result = step(signature);
+      eventCursor++;
+      const promise = new Promise((resolve, reject) =>
+        causalPending.set(index, { resolve, reject, result }));
+      scheduleCausalSettlements();
+      return promise;
+    }
     if (pending) return reject("D1 replay overlap");
     pending = true;
     let result;
@@ -643,10 +718,12 @@ export function createStrictD1TraceReplay(trace) {
   return Object.freeze({
     db,
     consumed: () => cursor,
+    abort() { poison(Error("D1 replay aborted")); },
     assertExhausted() {
       if (invalid) throw Error("D1 replay invalidated");
-      if (pending) throw Error("incomplete D1 replay");
+      if (pending || causalPending.size !== 0) throw Error("incomplete D1 replay");
       if (cursor !== trace.length) return reject("unconsumed D1 replay trace: " + (trace.length - cursor));
+      if (causal && eventCursor !== events.length) return reject("unconsumed D1 causal events");
     },
   });
 }
@@ -656,10 +733,13 @@ export function createStrictD1TraceReplay(trace) {
  * MIG-0610 T00b1: record D1 calls only around a previously seeded job.
  * This adapter is intentionally NOT wired into the benchmark runner yet.
  * A trace is usable only after every operation has succeeded and settled.
- * Serial-only diagnostic mode: overlapping D1 calls permanently invalidate the
- * recording. A dispatch-order array alone cannot reproduce settlement races.
+ * Serial mode rejects overlap. Explicit causal-v2 records a bounded pair of
+ * dispatch/settlement ordinals per successful operation. Neither mode proves
+ * ordering relative to other bindings or timing equivalence.
  */
-export function createStrictD1TraceRecorder(realDb) {
+export function createStrictD1TraceRecorder(realDb, { settlementMode = D1_TRACE_SETTLEMENT_MODE } = {}) {
+  requireD1SettlementMode(settlementMode);
+  const causal = settlementMode === D1_TRACE_CAUSAL_MODE;
   if (!realDb || typeof realDb.prepare !== "function" ||
       typeof realDb.batch !== "function" || typeof realDb.exec !== "function") {
     throw Error("invalid D1 trace recording database");
@@ -669,6 +749,7 @@ export function createStrictD1TraceRecorder(realDb) {
   let pending = 0;
   let failed = false;
   let traceBytes = 0;
+  let eventOrder = 0;
   const reserve = bytes => {
     if (traceBytes + bytes > D1_TRACE_TOTAL_BUDGET) throw Error("D1 trace byte budget exceeded");
     traceBytes += bytes;
@@ -681,12 +762,13 @@ export function createStrictD1TraceRecorder(realDb) {
   };
   const record = (request, call) => {
     if (failed) throw Error("D1 trace recording already invalid");
-    if (pending !== 0) return invalidate("D1 trace recording overlap");
+    if (!causal && pending !== 0) return invalidate("D1 trace recording overlap");
     if (trace.length >= 2000) return invalidate("D1 trace recording exhausted");
     let entry;
     try {
       reserve(D1_TRACE_ENTRY_OVERHEAD + measureD1TracePart(request));
-      entry = { settlement: D1_TRACE_SETTLEMENT_MODE, request: structuredClone(request) };
+      entry = { settlement: settlementMode, request: structuredClone(request) };
+      if (causal) entry.dispatchOrder = eventOrder++;
     } catch (error) { failed = true; throw error; }
     trace.push(entry);
     pending++;
@@ -706,6 +788,7 @@ export function createStrictD1TraceRecorder(realDb) {
         reserve(Math.max(bytes, measureD1TracePart(savedResult)));
         validateD1TraceResult(entry.request, savedResult);
         entry.result = savedResult;
+        if (causal) entry.settlementOrder = eventOrder++;
         return result;
       } catch (error) {
         failed = true;
@@ -771,6 +854,7 @@ export function createStrictD1TraceRecorder(realDb) {
       if (failed || pending !== 0 || trace.some(t => !Object.hasOwn(t, "result"))) {
         throw Error("incomplete or failed D1 trace recording");
       }
+      if (causal) validateD1TraceInput(trace, settlementMode);
       return structuredClone(trace);
     },
   });

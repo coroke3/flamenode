@@ -1144,3 +1144,99 @@ test("MIG-0610 T00: malformed, duplicate, oversized and failed invocation input 
   empty.assertExhausted();
   assert.throws(() => empty.inputs.now(), /mismatch/);
 });
+
+test("MIG-0610 T00b2: opt-in causal D1 tape preserves reverse settlement and dependent dispatch", async () => {
+  const options = { settlementMode: "causal-v2" };
+  const calls = [], pending = new Map();
+  let notifyThird;
+  const thirdDispatched = new Promise(resolve => { notifyThird = resolve; });
+  const provider = {
+    prepare: sql => ({ all() {
+      calls.push(sql);
+      const result = new Promise((resolve, reject) => pending.set(sql, { resolve, reject }));
+      if (sql === "C") notifyThird();
+      return result;
+    } }),
+    batch: async () => [],
+    exec: async () => ({ count: 1 }),
+  };
+  const receipt = sql => ({ success: true, results: [{ sql }] });
+  async function workload(db) {
+    const a = db.prepare("A").all();
+    const b = db.prepare("B").all();
+    const winner = await Promise.race([a, b]);
+    const c = db.prepare("C").all();
+    return { winner, all: await Promise.all([a, b, c]) };
+  }
+  const recorder = createStrictD1TraceRecorder(provider, options);
+  const captured = workload(recorder.db);
+  assert.deepEqual(calls, ["A", "B"]);
+  assert.throws(() => recorder.snapshot(), /incomplete/);
+  pending.get("B").resolve(receipt("B"));
+  await thirdDispatched;
+  assert.deepEqual(calls, ["A", "B", "C"]);
+  pending.get("C").resolve(receipt("C"));
+  pending.get("A").resolve(receipt("A"));
+  const expected = await captured;
+  assert.deepEqual(expected.winner, receipt("B"));
+  const trace = recorder.snapshot();
+  assert.deepEqual(trace.map(e => [e.dispatchOrder, e.settlementOrder]), [[0, 5], [1, 2], [3, 4]]);
+  assert.throws(() => createStrictD1TraceReplay(trace), /unsupported settlement mode|invalid D1 replay trace/);
+  const replay = createStrictD1TraceReplay(trace, options);
+  trace[0].result.results[0].sql = "changed";
+  assert.deepEqual(await workload(replay.db), expected);
+  assert.equal(replay.consumed(), 3);
+  replay.assertExhausted();
+
+  const original = recorder.snapshot();
+  const premature = createStrictD1TraceReplay(original, options);
+  const a = premature.db.prepare("A").all();
+  const b = premature.db.prepare("B").all();
+  const failed = Promise.allSettled([a, b]);
+  assert.throws(() => premature.db.prepare("C").all(), /dispatch out of order/);
+  assert.deepEqual((await failed).map(x => x.status), ["rejected", "rejected"]);
+  assert.equal(premature.consumed(), 2);
+  assert.throws(() => premature.assertExhausted(), /invalidated/);
+
+  const wrong = createStrictD1TraceReplay(original, options);
+  const waiting = wrong.db.prepare("A").all();
+  const rejected = assert.rejects(waiting, /mismatch/);
+  assert.throws(() => wrong.db.prepare("not B").all(), /mismatch/);
+  await rejected;
+  assert.throws(() => wrong.assertExhausted(), /invalidated/);
+
+  const incomplete = createStrictD1TraceReplay(original, options);
+  const hung = incomplete.db.prepare("A").all();
+  const aborted = assert.rejects(hung, /aborted/);
+  assert.throws(() => incomplete.assertExhausted(), /incomplete/);
+  incomplete.abort();
+  await aborted;
+  assert.throws(() => incomplete.assertExhausted(), /invalidated/);
+
+  for (const corrupt of [
+    x => { x[0].settlementOrder = x[1].settlementOrder; },
+    x => { x[0].dispatchOrder = -1; },
+    x => { x[1].settlementOrder = 6; },
+    x => { x[1].settlementOrder = 0; },
+    x => { x[2].dispatchOrder = 0; },
+    x => { x[1].settlement = "serial-v1"; },
+    x => { delete x[1].result; },
+    x => { x[1].settlementOrder = 2.5; },
+  ]) {
+    const bad = recorder.snapshot();
+    corrupt(bad);
+    assert.throws(() => createStrictD1TraceReplay(bad, options), /invalid D1 replay trace/);
+  }
+
+  const failedRecorder = createStrictD1TraceRecorder(provider, options);
+  const goodCall = failedRecorder.db.prepare("ok").all();
+  const badCall = failedRecorder.db.prepare("bad").all();
+  const failure = assert.rejects(badCall, /provider failed/);
+  pending.get("bad").reject(Error("provider failed"));
+  await failure;
+  pending.get("ok").resolve(receipt("ok"));
+  await goodCall;
+  assert.throws(() => failedRecorder.snapshot(), /incomplete or failed/);
+  assert.throws(() => failedRecorder.db.prepare("again"), /already invalid/);
+  assert.throws(() => createStrictD1TraceRecorder(provider, { settlementMode: "unknown" }), /unsupported settlement mode/);
+});
