@@ -3702,7 +3702,7 @@ export function benchmarkReportProvenance(results, start, end, readVersion, requ
   return { commit, commitAtStart: start.commit, commitAtEnd: end.commit,
     worktreeAtStart: start.worktree, worktreeAtEnd: end.worktree, wrangler,
     reportProvenanceChecksPassed: provenanceFailures.length === 0, provenanceFailures,
-    sourceProvenanceScope: "HEAD, Git status and ordinary index tags observed at start/end after checkout-root and Git redirect checks, with FSMonitor/untracked cache bypassed; not immutable checkout proof" };
+    sourceProvenanceScope: "HEAD, Git status and ordinary index tags observed at start/end after checkout-root, Git redirect and replacement-ref checks, with FSMonitor/untracked cache bypassed; not immutable checkout proof" };
 }
 
 // Do not trust a stale FSMonitor hook or cached untracked inventory when
@@ -3718,7 +3718,7 @@ export function readBenchmarkCheckout(cwd = REPO_ROOT, env = process.env) {
     "GIT_SHALLOW_FILE", "GIT_IMPLICIT_WORK_TREE", "GIT_QUARANTINE_PATH",
   ]);
   if (Object.keys(env).some(key => redirects.has(key.toUpperCase()))) return unknown;
-  const git = (args, options = {}) => spawnSync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", ...args], {
+  const git = (args, options = {}) => spawnSync("git", ["--no-replace-objects", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", ...args], {
     ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd, env, ...options,
   });
   try {
@@ -3732,6 +3732,11 @@ export function readBenchmarkCheckout(cwd = REPO_ROOT, env = process.env) {
     const rootPath = rootBytes.toString("utf8");
     if (!Buffer.from(rootPath, "utf8").equals(rootBytes) || !path.isAbsolute(rootPath)) return unknown;
     if (fs.realpathSync.native(rootPath) !== fs.realpathSync.native(cwd)) return unknown;
+    // A replacement can change the tree behind the reported HEAD without
+    // making the replacement-aware status or ordinary index tags dirty.
+    const replacements = git(["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/"], { encoding: "buffer" });
+    if (replacements?.error || replacements?.status !== 0 || replacements.signal !== null ||
+      !Buffer.isBuffer(replacements.stdout) || replacements.stdout.length !== 0) return unknown;
   } catch { return unknown; }
   return readBenchmarkSourceReceipt(
     () => git(["rev-parse", "HEAD"]),

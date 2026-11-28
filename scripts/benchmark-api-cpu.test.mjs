@@ -834,7 +834,7 @@ test("MIG-0639 source receipt checks actual Git index flags in a disposable chec
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("MIG-0639 source receipt rejects redirected Git checkout context", () => {
+test("MIG-0639 source receipt rejects redirected Git checkout context and replacement refs", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-root-receipt-"));
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
   env.GIT_CONFIG_NOSYSTEM = "1";
@@ -910,6 +910,60 @@ test("MIG-0639 source receipt rejects redirected Git checkout context", () => {
     fs.writeFileSync(path.join(primary, file), "export const measured = 1;\n");
     assert.deepEqual(readBenchmarkCheckout(primary, env), baseline);
     assert.deepEqual(readBenchmarkCheckout(linked, env), baseline);
+
+    // Even ordinary index tags and a stable HEAD can describe a replacement
+    // tree instead of the measured commit's original source bytes.
+    const original = baseline.commit;
+    const originalText = "export const measured = 1;\n";
+    const replacementText = "export const measured = 99;\n";
+    fs.writeFileSync(path.join(primary, file), replacementText);
+    must(primary, ["add", "--", file]);
+    must(primary, ["commit", "-qm", "replacement fixture"]);
+    const replacement = must(primary, ["rev-parse", "HEAD"]).trim();
+    must(primary, ["checkout", "--detach", original]);
+    const originalTree = must(primary, ["rev-parse", original + "^{tree}"]).trim();
+    const replacementTree = must(primary, ["rev-parse", replacement + "^{tree}"]).trim();
+    const originalBlob = must(primary, ["rev-parse", original + ":" + file]).trim();
+    const replacementBlob = must(primary, ["rev-parse", replacement + ":" + file]).trim();
+    for (const [kind, from, to] of [
+      ["commit", original, replacement], ["tree", originalTree, replacementTree],
+      ["blob", originalBlob, replacementBlob], ["unused", replacement, original],
+    ]) {
+      must(primary, ["replace", from, to]);
+      try {
+        must(primary, ["reset", "--hard", original]);
+        if (kind === "blob") {
+          fs.unlinkSync(path.join(primary, file));
+          must(primary, ["checkout-index", "--", file]);
+        }
+        assert.equal(must(primary, ["rev-parse", "HEAD"]).trim(), original, kind);
+        assert.equal(must(primary, ["--no-replace-objects", "show", original + ":" + file]), originalText, kind);
+        assert.equal(fs.readFileSync(path.join(primary, file), "utf8"), kind === "unused" ? originalText : replacementText, kind);
+        if (kind === "commit" || kind === "tree") {
+          assert.equal(must(primary, status), "", kind);
+          assert.equal(must(primary, ["ls-files", "-v", "--", file]).trim(), "H " + file, kind);
+        }
+        observed({});
+        observed({ GIT_NO_REPLACE_OBJECTS: "1" });
+        assert.deepEqual(readBenchmarkCheckout(linked, env), unknown, kind);
+        const results = [
+          { id: "BASELINE", agg: { verdict: "PASS" } },
+          { id: "X", agg: { verdict: "PASS" } },
+          { id: "Y", agg: { verdict: "FAIL_CPU" } },
+        ];
+        const receipt = readBenchmarkCheckout(primary, env);
+        const report = benchmarkReportProvenance(results, receipt, receipt, () => null, false);
+        assert.equal(report.commit, null, kind);
+        assert.equal(report.reportProvenanceChecksPassed, false, kind);
+        assert.deepEqual(results.map(r => r.agg.verdict), ["PASS", "STOP_PROVENANCE", "FAIL_CPU"], kind);
+      } finally {
+        must(primary, ["replace", "-d", from]);
+        must(primary, ["reset", "--hard", original]);
+        fs.writeFileSync(path.join(primary, file), originalText);
+      }
+      assert.deepEqual(readBenchmarkCheckout(primary, env), baseline, kind);
+      assert.deepEqual(readBenchmarkCheckout(linked, env), baseline, kind);
+    }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
