@@ -208,6 +208,12 @@ Use stronger reasoning/review for architecture, DB, auth, permissions, security,
 
 Migration writes by lightweight models (Haiku / Luna / Flash) are limited to MIG tasks whose Work Order (`### MIG-XXXX:` in the phase spec) declares `Model: small` and `Readiness: READY_FOR_SMALL_MODEL`; select them with `npm run migration:next -- --model small` and follow `docs/migration/IMPLEMENTATION_RUNBOOK.md` exactly. First verify all live open PRs via `gh` or GitHub MCP; when `gh` is unavailable use verified `--open-pr-branches`, never `--offline` for new-task claims. Writing or refining Work Orders, reviewing other agents' PRs, high-risk merges and Phase Gates stay with a stronger model or a human; a lightweight model may get a fresh-context higher-tier review and prepare its PR for reviewed squash merge (runbook E/F); **eligible agents merge after the final-head gates pass, without per-PR human approval**.
 
+### Bottleneck-avoidance & throughput rules
+
+- **Approved higher-tier models & quota fallback**: `Gemini 4 Neon (High)` (`gemini-4-neon-high`) is an approved higher-tier model (alongside Claude Opus / GPT-6 / Gemini 4 Carbon & Argon) for Lead reviews, high-risk reviews, Phase Gates, and `Model: lead` tasks. Switch models immediately on quota exhaustion rather than stalling active lanes.
+- **Avoid `FILE_MIGRATION_MATRIX.md` & CI thrash**: Do not push doc-only/ledger-only checkpoints while an identical-code CI run is still running unless fixing a CI failure or resolving a conflict. When multiple Ready/approved PRs overlap on `docs/migration/FILE_MIGRATION_MATRIX.md`, serialize final `origin/main` syncs and squash-merges (`merge 1 -> sync remaining -> merge next`) rather than syncing all PRs concurrently against a stale `main`.
+- **Promote & merge unblockable Ready/bugfix PRs promptly**: Security/bugfix PRs that do not touch `STATUS.md` and have no remaining runtime CPU/browser gate must be marked Ready (`gh pr ready`) and squash-merged as soon as exact-HEAD dual CI and independent `APPROVE` pass.
+
 Stop/escalate when:
 
 - CURRENT/TARGET is ambiguous
@@ -239,7 +245,7 @@ npm run check:public-api-contract
 
 `npm run check:project-docs` validates migration task/function/UX/source-map/adapter/Git-policy consistency through `scripts/check-migration-docs.mjs`.
 
-Migration gates may require additional CPU/build/visibility/auth/UI measurements defined in `docs/migration/README.md`.
+Migration gates may require additional CPU/build/visibility/auth/UI measurements defined in `docs/migration/README.md`. On Windows or noisy local hosts (`7–12ms` baseline floor), do not use local `wrangler` CPU timings for `ZERO_1102` gates; instead trigger the opt-in Linux `workerd` workflow (`gh workflow run migration-docs-check.yml --ref <branch> -f run_api_benchmark=true -f benchmark_only="<SCENARIO_IDS>,BASELINE" -f benchmark_samples=50`) with at least one non-`BASELINE` scenario ID and `benchmark_samples` in `50..100` (local `workerd` only; no `--remote`, no deploy, no secrets).
 
 ## Completion report
 
