@@ -2067,6 +2067,16 @@ function wranglerVersion() {
   return spawnSync(process.execPath, [bin, "--version"], { encoding: "utf8" }).stdout.trim();
 }
 
+// Retain the diagnostic report even if its execution receipt is not eligible.
+// G18 repeatability alone is not parity with the recorded golden baseline.
+export function emitBackgroundReport(report, opts, writeFile = fs.writeFileSync, log = console.log) {
+  const json = JSON.stringify(report, null, 2);
+  if (opts.out) writeFile(opts.out, json);
+  log(json);
+  return [...report.triggers, ...report.jobs].some(r => !r.validMeasure) ||
+    (!opts.only && (report.g18?.deterministic !== true || report.g18?.matchesBaseline !== true)) ? 2 : 0;
+}
+
 export async function main(args) {
   const opts = parseArgs(args), scenarios = plan();
   if(opts.scoreDiagnostic){
@@ -2133,9 +2143,8 @@ export async function main(args) {
   note: "triggers[] = idle cron end-to-end (no due work); jobs[] = U02 named per-job fixtures incl. the 3 queue consumers; calibration[] = local D1 simulator cost per trivial read",
   kinds: ["normal", "limit", "invalid", "cold"], minSamples: MIN_SAMPLES, samples: opts.samples, coldSamples: opts.coldSamples,
   triggers: results, jobs: jobResults, g18, calibration };
-  if (opts.out) fs.writeFileSync(opts.out, JSON.stringify(report, null, 2));
-  console.log(JSON.stringify(report, null, 2));
-  if ([...results, ...jobResults].some(r => !r.validMeasure) || (!opts.only && g18?.deterministic !== true)) process.exitCode = 2;
+  const reportExitCode = emitBackgroundReport(report, opts);
+  if (reportExitCode !== 0) process.exitCode = reportExitCode;
 }
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url)
   main(process.argv.slice(2)).then(() => process.exit(process.exitCode ?? 0)).catch(e => { console.error(e); process.exit(1); });

@@ -13,7 +13,7 @@ import {
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource,
-  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers,
+  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport,
 } from "./benchmark-background-cpu.mjs";
 import { judge, summarize, MIN_SAMPLES } from "./benchmark-api-cpu.mjs";
 
@@ -1999,4 +1999,49 @@ test("MIG-0610 T00b2: scheduled trigger receipts gate warmup, measured and cold 
   assert.equal(first.firstInvalidSample.status, 503);
   assert.equal(first.summary.kinds.limit.unexpectedStatus, 1);
   assert.equal(first.summary.kinds.cold.unexpectedStatus, 1);
+});
+
+test("MIG-0610 T00b2: report receipt persists before exit and full G18 must match baseline", () => {
+  const golden = { deterministic: true, matchesBaseline: true };
+  const g18Cases = [
+    [golden, true],
+    [{ deterministic: true, matchesBaseline: false }, false],
+    [{ deterministic: false, matchesBaseline: true }, false],
+    [{ deterministic: true }, false],
+    [{ deterministic: true, matchesBaseline: "true" }, false],
+    [{ deterministic: 1, matchesBaseline: true }, false],
+    [{ deterministic: true, matchesBaseline: null }, false],
+    [null, false],
+  ];
+  for (const [g18, eligible] of g18Cases) {
+    for (const only of [null, ["G01"]]) {
+      for (const validTrigger of [true, false]) {
+        for (const validJob of [true, false]) {
+          for (const out of [undefined, "report.json"]) {
+            const report = {
+              label: "LOCAL ONLY - NOT PRODUCTION", g18,
+              triggers: [{ id: "fast.scheduled", validMeasure: validTrigger }],
+              jobs: [{ id: "G01", validMeasure: validJob }],
+            };
+            const expected = validTrigger && validJob && (only || eligible) ? 0 : 2;
+            const before = JSON.stringify(report);
+            const events = [];
+            const status = emitBackgroundReport(report, { only, out },
+              (filename, json) => events.push(["write", filename, json]),
+              json => events.push(["log", json]));
+            const json = JSON.stringify(report, null, 2);
+            assert.equal(status, expected);
+            assert.deepEqual(events, out ? [["write", out, json], ["log", json]] : [["log", json]]);
+            assert.deepEqual(JSON.parse(events.at(-1)[1]), report);
+            assert.equal(JSON.stringify(report), before);
+          }
+        }
+      }
+    }
+  }
+  const events = [];
+  assert.throws(() => emitBackgroundReport({ g18: golden, triggers: [], jobs: [] },
+    { only: null, out: "report.json" }, () => { throw Error("fixture output failure"); },
+    json => events.push(json)), /fixture output failure/);
+  assert.deepEqual(events, []);
 });
