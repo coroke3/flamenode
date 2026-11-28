@@ -6,11 +6,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, matchRoutes, useNavigate } from "react-router-dom";
 import { JSDOM } from "jsdom";
-import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, getAdminDeepHealthCandidate, getAdminIntegrityCandidate, hasCompleteHealthResults } from "../.test-dist/apps/ops/src/api/adminDiagnostics.js";
+import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, getAdminDeepHealthCandidate, getAdminIntegrityCandidate, hasCompleteHealthResults, hasCompleteIntegrityResults } from "../.test-dist/apps/ops/src/api/adminDiagnostics.js";
 import { AdminHealth, AdminHealthView } from "../.test-dist/apps/ops/src/routes/admin/AdminHealth.js";
 import { AdminSecurity, AdminSecurityView } from "../.test-dist/apps/ops/src/routes/admin/AdminSecurity.js";
 import { AdminWorkers, AdminWorkersView } from "../.test-dist/apps/ops/src/routes/admin/AdminWorkers.js";
-import { AdminIntegrity, AdminIntegrityView, integrityAuditIssueHref, integrityDirectIssueHref, IntegrityResultsPreview, summarizeIntegrityResults } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
+import { AdminIntegrity, AdminIntegrityView, AdminIntegrityCandidate, AdminIntegrityCandidateView, integrityAuditIssueHref, integrityDirectIssueHref, IntegrityResultsPreview, summarizeIntegrityResults } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
 import { DiagnosticStatusResults, normalizeDiagnosticFilter } from "../.test-dist/apps/ops/src/routes/admin/DiagnosticStatusResults.js";
 import { OpsLink } from "../.test-dist/apps/ops/src/components/shared/OpsLink.js";
 
@@ -2259,4 +2259,194 @@ test("MIG-0736 U03b staged integrity destinations bind only direct producer iden
   }
   assert.equal(Object.values(groups).flat().length + deferred.length, 36);
   assert.equal(new Set([...Object.values(groups).flat(), ...deferred]).size, 36);
+});
+
+const integrityCandidateIds = ["videos_primary_event_missing_event","videos_primary_event_not_in_video_events","videos_creator_x_missing","videos_invalid_visibility_status","events_invalid_visibility_status","events_public_api_non_public","video_events_orphan_video","video_events_orphan_event","video_events_duplicate","video_members_orphan_video","video_members_x_user_missing","video_members_invalid_edit_grant","video_members_private_display_risk","slots_orphan_event","slots_orphan_video","slots_submitted_without_video","slots_available_with_video","slots_available_with_reservation_metadata","slots_group_mixed_status","slots_reserved_without_owner","slots_group_mixed_owner","slots_group_mixed_x_identity","slots_submitted_group_mixed_video","slots_duplicate_start_time","derived_missing_youtube_metadata","derived_orphan_youtube_metadata","audit_videos_orphan","audit_events_orphan","audit_x_users_orphan","staff_missing_subject_ids","staff_custom_without_keys","staff_non_custom_with_custom_json","staff_owner_missing_permissions","staff_manager_has_dangerous_permissions","staff_custom_json_invalid","staff_duplicate_x_per_event"];
+const integrityCandidateRow = (id, count = 0, marker = "candidate-fixture") => {
+  const samples = Math.min(count, id === "slots_duplicate_start_time" ? 5 : 50);
+  return { id, count, moreCount: count - samples, title: marker, area: "fixture",
+    severity: "warning", description: "description", recommendation: "recommendation",
+    issues: Array.from({ length: samples }, (_, i) => ({ id: String(i), title: "issue", description: marker })) };
+};
+const integrityCandidateBase = () => integrityCandidateIds.slice(0, 29).map(id => integrityCandidateRow(id));
+test("MIG-0736 U03b complete integrity presentation requires the ordered base catalog and consistent optional rows", () => {
+  const base = integrityCandidateBase();
+  const staff = integrityCandidateIds.slice(29).map(id => integrityCandidateRow(id, 1));
+  for (let mask = 0; mask < 128; mask++) {
+    const rows = [...base, ...staff.filter((_, i) => mask & (1 << i))];
+    assert.equal(hasCompleteIntegrityResults(Object.freeze(rows)), true);
+    for (let i = 0; i < base.length; i++) {
+      assert.equal(hasCompleteIntegrityResults(rows.filter((_, j) => i !== j)), false);
+    }
+    assert.equal(hasCompleteIntegrityResults([...rows, rows[0]]), false);
+    assert.equal(hasCompleteIntegrityResults([{ ...rows[0], id: "unknown" }, ...rows.slice(1)]), false);
+    assert.equal(hasCompleteIntegrityResults([rows[1], rows[0], ...rows.slice(2)]), false);
+    if (rows.length > 29) {
+      assert.equal(hasCompleteIntegrityResults([...rows.slice(0, 29), integrityCandidateRow(rows[29].id), ...rows.slice(30)]), false);
+    }
+  }
+  const full = [...base, ...staff];
+  for (let i = 0; i < full.length; i++) {
+    const row = full[i];
+    for (const bad of [
+      { ...row, count: -1 }, { ...row, count: NaN }, { ...row, count: 0.5 },
+      { ...row, count: Number.MAX_SAFE_INTEGER + 1 }, { ...row, moreCount: 1.5 },
+      { ...row, moreCount: row.moreCount + 1 }, { ...row, issues: [...row.issues, {}] },
+    ]) {
+      assert.equal(hasCompleteIntegrityResults(full.map((x, j) => i === j ? bad : x)), false);
+    }
+    const count = Number.MAX_SAFE_INTEGER;
+    const valid = integrityCandidateRow(row.id, count);
+    assert.equal(hasCompleteIntegrityResults(full.map((x, j) => i === j ? valid : x)), true);
+  }
+  assert.equal(hasCompleteIntegrityResults([]), false);
+  assert.equal(hasCompleteIntegrityResults([...base, staff[1], staff[0]]), false);
+});
+
+test("MIG-0736 U03b staged integrity run view never presents a partial or failed collection", () => {
+  const base = integrityCandidateBase();
+  const cases = [
+    [{ status: "loading" }, "読み込み中…"],
+    [{ status: "anonymous" }, "ログインが必要です。"],
+    [{ status: "forbidden" }, "閲覧権限がありません。"],
+    [{ status: "notFound" }, "閲覧権限がありません。"],
+    [{ status: "unsupported" }, "DB整合性診断は現在利用できません。"],
+    [{ status: "unavailable" }, "診断結果を取得できませんでした。"],
+    [{ status: "ok", data: { diagnosticError: "invalid_receipt" } }, "診断結果を取得できませんでした。"],
+    [{ status: "ok", data: { ran: false, results: [] } }, "診断結果を取得できませんでした。"],
+    [{ status: "ok", data: { ran: true, results: base.slice(0, -1) } }, "診断結果を取得できませんでした。"],
+  ];
+  for (const [data, message] of cases) {
+    const dom = new JSDOM(render(h(AdminIntegrityCandidateView, { data, shouldRun: true, onRefresh() {} })));
+    try {
+      const doc = dom.window.document;
+      assert.ok(doc.body.textContent.includes(message));
+      assert.equal(doc.querySelectorAll('[aria-label="診断集計"], article, pre').length, 0);
+      assert.doesNotMatch(doc.body.textContent, /candidate-fixture|問題なし/);
+    } finally { dom.window.close(); }
+  }
+  const data = { status: "ok", data: { ran: true, results: base } };
+  for (const shouldRun of [false, true]) {
+    const dom = new JSDOM(render(h(AdminIntegrityCandidateView, { data, shouldRun, onRefresh() {} })));
+    try {
+      const doc = dom.window.document;
+      assert.equal(doc.querySelectorAll('[aria-label="診断集計"] strong').length, shouldRun ? 4 : 0);
+      assert.equal(doc.querySelectorAll("article").length, shouldRun ? 29 : 0);
+      assert.equal(doc.querySelectorAll("button").length > 0, shouldRun);
+      assert.equal(doc.body.textContent.includes("candidate-fixture"), shouldRun);
+    } finally { dom.window.close(); }
+  }
+});
+
+test("MIG-0736 U03b staged integrity controller runs serially only on explicit action and clears old results on rerun", async () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://flamenode.test" });
+  const keys = ["window", "document", "navigator", "HTMLElement", "Node", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"];
+  const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  const path = "/admin/health/integrity";
+  const prefix = "/api/admin-read/ops/integrity";
+  const catalog = { ran: false, results: [], checkIds: integrityCandidateIds };
+  // Fixture schema only: the canonical future Zod schema is not on main yet.
+  const schema = { safeParse(value) {
+    return value && typeof value.ran === "boolean" && Array.isArray(value.results)
+      ? { success: true, data: value } : { success: false };
+  } };
+  try {
+    for (const key of keys) Object.defineProperty(globalThis, key, {
+      configurable: true,
+      value: key === "IS_REACT_ACT_ENVIRONMENT" ? true
+        : key === "ResizeObserver" ? class { observe() {} disconnect() {} } : dom.window[key],
+    });
+    const target = dom.window.document.createElement("div");
+    dom.window.document.body.append(target);
+    const root = createRoot(target);
+    let mounted = true;
+    let navigate, held, mode = "success", active = 0, maxActive = 0;
+    const calls = [];
+    const fetchFn = async (url, init) => {
+      calls.push({ url, init });
+      assert.equal(init.method, "GET");
+      assert.equal(init.credentials, "same-origin");
+      assert.equal(init.cache, "no-store");
+      active++; maxActive = Math.max(maxActive, active);
+      try {
+        const id = url.slice(prefix.length + 1);
+        if (mode === "holdLast" && id === integrityCandidateIds.at(-1)) {
+          return await new Promise(resolve => { held = { resolve, signal: init.signal }; });
+        }
+        if (mode === "deny" && url === prefix + "?run=1") return response(403, {});
+        if (url === prefix + "?run=1") return response(200, catalog);
+        assert.ok(integrityCandidateIds.includes(id), url);
+        return response(200, { ran: true, results: id.startsWith("staff_") ? [] : [integrityCandidateRow(id, 1)] });
+      } finally { active--; }
+    };
+    function Harness() {
+      navigate = useNavigate();
+      return h(AdminIntegrityCandidate, { schema, fetchFn });
+    }
+    const go = async to => { await React.act(async () => { navigate(to); }); };
+    const refresh = async () => {
+      const button = [...target.querySelectorAll("button")].find(x => x.textContent.trim() === "最新状態で再チェック");
+      assert.ok(button);
+      await React.act(async () => { button.click(); });
+    };
+    const noResults = () => {
+      assert.equal(target.querySelectorAll('[aria-label="診断集計"], article, pre').length, 0);
+      assert.doesNotMatch(target.textContent, /candidate-fixture|問題なし/);
+    };
+    try {
+      await React.act(async () => { root.render(h(MemoryRouter, { initialEntries: [path] }, h(Harness))); });
+      assert.equal(calls.length, 0);
+      noResults();
+      await go(path + "?run=1&run=1");
+      assert.equal(calls.length, 0);
+      noResults();
+      await go(path + "?run=1");
+      assert.equal(calls.length, 37);
+      assert.deepEqual(calls.map(x => x.url), [prefix + "?run=1", ...integrityCandidateIds.map(id => prefix + "/" + id)]);
+      assert.equal(maxActive, 1);
+      assert.equal(target.querySelectorAll("article").length, 29);
+      assert.match(target.textContent, /candidate-fixture/);
+      mode = "holdLast";
+      await refresh();
+      assert.equal(calls.length, 74);
+      assert.ok(held);
+      noResults();
+      assert.match(target.textContent, /読み込み中…/);
+      await React.act(async () => { held.resolve(response(503, {})); });
+      noResults();
+      assert.match(target.textContent, /診断結果を取得できませんでした/);
+      mode = "success";
+      await refresh();
+      assert.equal(calls.length, 111);
+      assert.equal(target.querySelectorAll("article").length, 29);
+      mode = "holdLast";
+      await refresh();
+      const obsolete = held;
+      noResults();
+      mode = "deny";
+      await refresh();
+      assert.equal(obsolete.signal.aborted, true);
+      noResults();
+      assert.match(target.textContent, /閲覧権限がありません/);
+      await React.act(async () => { obsolete.resolve(response(200, { ran: true, results: [] })); });
+      noResults();
+      assert.match(target.textContent, /閲覧権限がありません/);
+      const total = calls.length;
+      await go(path);
+      assert.equal(calls.length, total);
+      noResults();
+      await React.act(async () => root.unmount());
+      mounted = false;
+    } finally {
+      if (mounted) await React.act(async () => root.unmount());
+      target.remove();
+    }
+  } finally {
+    for (const key of keys) {
+      const descriptor = previous.get(key);
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    dom.window.close();
+  }
 });

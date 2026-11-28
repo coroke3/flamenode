@@ -279,10 +279,14 @@ type IntegrityCandidateRow = {
   moreCount: number;
 };
 
-type IntegrityCandidateResponse<R extends IntegrityCandidateRow> = {
+export type IntegrityCandidateResponse<R extends IntegrityCandidateRow> = {
   ran: boolean;
   results: R[];
   checkIds?: string[];
+};
+
+export type IntegrityCandidateSchema<R extends IntegrityCandidateRow> = {
+  safeParse(value: unknown): { success: true; data: IntegrityCandidateResponse<R> } | { success: false };
 };
 
 const INTEGRITY_CHECK_IDS = [
@@ -329,9 +333,32 @@ const INTEGRITY_CHECK_IDS = [
 // All return up to 50 samples except slots_duplicate_start_time (5).
 const INTEGRITY_OPTIONAL_IDS = new Set<string>(INTEGRITY_CHECK_IDS.filter(id => id.startsWith("staff_")));
 
+function isConsistentIntegrityRow(row: IntegrityCandidateRow, id: string): boolean {
+  const sampleLimit = id === "slots_duplicate_start_time" ? 5 : 50;
+  return row.id === id && Number.isSafeInteger(row.count) && row.count >= 0 &&
+    (!INTEGRITY_OPTIONAL_IDS.has(id) || row.count > 0) && Number.isSafeInteger(row.moreCount) &&
+    row.issues.length === Math.min(row.count, sampleLimit) &&
+    row.moreCount === row.count - row.issues.length;
+}
+
+/** The collector emits every base check in order; staff zero rows are omitted. */
+export function hasCompleteIntegrityResults(results: readonly IntegrityCandidateRow[]): boolean {
+  let index = 0;
+  for (const id of INTEGRITY_CHECK_IDS) {
+    const row = results[index];
+    if (row?.id !== id) {
+      if (!INTEGRITY_OPTIONAL_IDS.has(id)) return false;
+      continue;
+    }
+    if (!isConsistentIntegrityRow(row, id)) return false;
+    index++;
+  }
+  return index === results.length;
+}
+
 export async function getAdminIntegrityCandidate<R extends IntegrityCandidateRow>(
   fetchFn: OpsFetch,
-  schema: { safeParse(value: unknown): { success: true; data: IntegrityCandidateResponse<R> } | { success: false } },
+  schema: IntegrityCandidateSchema<R>,
   signal?: AbortSignal,
 ): Promise<OpsResult<DiagnosticReceipt<IntegrityCandidateResponse<R>>>> {
   const invalidReceipt = (): OpsResult<DiagnosticReceipt<IntegrityCandidateResponse<R>>> =>
@@ -370,11 +397,7 @@ export async function getAdminIntegrityCandidate<R extends IntegrityCandidateRow
       continue;
     }
     const row = rows[0];
-    const sampleLimit = id === "slots_duplicate_start_time" ? 5 : 50;
-    if (row.id !== id || !Number.isSafeInteger(row.count) || row.count < 0 ||
-        (optional && row.count === 0) || !Number.isSafeInteger(row.moreCount) ||
-        row.issues.length !== Math.min(row.count, sampleLimit) ||
-        row.moreCount !== row.count - row.issues.length) {
+    if (!isConsistentIntegrityRow(row, id)) {
       return invalidReceipt();
     }
     results.push(row);

@@ -3,7 +3,11 @@ import * as React from "react";
 import { useSearchParams } from "react-router-dom";
 import type { AdminIntegrityResponse } from "@flamenode/contracts";
 import type { OpsFetch } from "../../api/read.js";
-import { getAdminIntegrity } from "../../api/adminDiagnostics.js";
+import {
+  getAdminIntegrity, getAdminIntegrityCandidate, hasCompleteIntegrityResults,
+  isInvalidDiagnosticReceipt, type DiagnosticReceipt, type IntegrityCandidateResponse,
+  type IntegrityCandidateSchema,
+} from "../../api/adminDiagnostics.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { AdminSectionTabs } from "../../components/shared/AdminSectionTabs.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
@@ -173,11 +177,10 @@ export function IntegrityResultsPreview({ results }: {
   </>;
 }
 
-/** Deliberately does not invent check results: the current Hono run=1 still returns 501. */
-export function AdminIntegrityView({ data, shouldRun, onRefresh }: {
-  data: OpsDataState<AdminIntegrityResponse>;
+function IntegrityPageFrame({ shouldRun, onRefresh, children }: {
   shouldRun: boolean;
   onRefresh: () => void;
+  children: React.ReactNode;
 }): React.ReactElement {
   return (
     <div>
@@ -201,7 +204,22 @@ export function AdminIntegrityView({ data, shouldRun, onRefresh }: {
             <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm"
               onClick={onRefresh}>最新状態で再チェック</button>
           </div>
-          {data.status === "loading" ? <p role="status">読み込み中…</p>
+          {children}
+        </>
+      )}
+    </div>
+  );
+}
+
+
+/** Deliberately does not invent check results: the current Hono run=1 still returns 501. */
+export function AdminIntegrityView({ data, shouldRun, onRefresh }: {
+  data: OpsDataState<AdminIntegrityResponse>;
+  shouldRun: boolean;
+  onRefresh: () => void;
+}): React.ReactElement {
+  return <IntegrityPageFrame shouldRun={shouldRun} onRefresh={onRefresh}>
+{data.status === "loading" ? <p role="status">読み込み中…</p>
             : data.status === "unavailable" ? (
               <div role="alert" className="fn-card" style={{ marginTop: 18, borderColor: "var(--accent-danger)" }}>
                 <strong style={{ color: "var(--accent-danger)" }}>エラー</strong>
@@ -217,10 +235,56 @@ export function AdminIntegrityView({ data, shouldRun, onRefresh }: {
                   : "診断結果を取得できませんでした。"}
             </p>
           )}
-        </>
-      )}
-    </div>
+  </IntegrityPageFrame>;
+}
+
+type IntegrityRunReceipt = DiagnosticReceipt<IntegrityCandidateResponse<IntegrityPresentationRow>>;
+
+/** Future-schema preview only; no actual route is registered here. */
+export function AdminIntegrityCandidateView({ data, shouldRun, onRefresh }: {
+  data: OpsDataState<IntegrityRunReceipt>;
+  shouldRun: boolean;
+  onRefresh: () => void;
+}): React.ReactElement {
+  return <IntegrityPageFrame shouldRun={shouldRun} onRefresh={onRefresh}>
+    {data.status === "loading" ? <p role="status">読み込み中…</p>
+      : data.status === "ok" && !isInvalidDiagnosticReceipt(data.data) &&
+          data.data.ran && hasCompleteIntegrityResults(data.data.results)
+        ? <IntegrityResultsPreview results={data.data.results} />
+        : <div role="alert" className="fn-card" style={{ marginTop: 18, borderColor: "var(--accent-danger)" }}>
+          <strong style={{ color: "var(--accent-danger)" }}>エラー</strong>
+          <p style={{ marginBottom: 0 }}>
+            {data.status === "unsupported" ? "DB整合性診断は現在利用できません。"
+              : data.status === "anonymous" ? "ログインが必要です。"
+              : data.status === "forbidden" || data.status === "notFound" ? "閲覧権限がありません。"
+              : "診断結果を取得できませんでした。"}
+          </p>
+        </div>}
+  </IntegrityPageFrame>;
+}
+
+/**
+ * MIG-0736 U03b staged controller. The merged canonical schema must be
+ * supplied by its future route; no main-era schema substitution or mount.
+ * Explicit reruns use a new read key, hiding the preceding complete receipt
+ * before the new collection starts, even if a transient request fails.
+ */
+export function AdminIntegrityCandidate({ schema, fetchFn = fetch }: {
+  schema: IntegrityCandidateSchema<IntegrityPresentationRow>;
+  fetchFn?: OpsFetch;
+}): React.ReactElement {
+  const [params] = useSearchParams();
+  const [generation, setGeneration] = React.useState(0);
+  const run = params.getAll("run");
+  const shouldRun = run.length === 1 && run[0] === "1";
+  const data = useApiResult<IntegrityRunReceipt>(
+    (signal) => shouldRun
+      ? getAdminIntegrityCandidate(fetchFn, schema, signal)
+      : Promise.resolve({ status: "ok", data: { ran: false, results: [] } }),
+    shouldRun ? `admin-integrity-candidate:run:${generation}` : "admin-integrity-candidate:idle",
   );
+  return <AdminIntegrityCandidateView data={data} shouldRun={shouldRun}
+    onRefresh={() => setGeneration(key => key + 1)} />;
 }
 
 export function AdminIntegrity({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {
