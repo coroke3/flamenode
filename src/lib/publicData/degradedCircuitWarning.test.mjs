@@ -1021,6 +1021,55 @@ function registerTests(test, equal, runtime) {
     equal(f.rateViolations.length,0);
   });
 
+
+  for (const phase of ["marker-get","counter-get","counter-put","counter-reject"]) {
+    for (const count of [19,20]) {
+      test("SEC-798: fresh threshold during expired OPEN counter flush/" + phase + "/" + count, async () => {
+        const f = make({initial:0,fault:phase === "counter-reject" ? "counter" : null});
+        f.replaceRemoteMarker(true);
+        equal(await f.isOpen(),true);
+        f.seed({bucket:1,observed:1,pending:1,lastFlushAt:-Infinity});
+        const gate = f.pause(phase.endsWith("get") ? "get" : "put",
+          phase === "marker-get" ? f.openKey : f.missKey);
+        const flushing = f.miss(f.now());
+        await gate.started;
+        f.tick(120000);
+        const activeKey = "public:degraded_circuit:miss:3";
+        const oldWrites = f.writes.length;
+        for (let i=0;i<count;i++) await f.miss(f.now());
+        f.failNextOpenGet();
+        const during = await f.isOpen();
+        const pendingBefore = f.snapshot().pending;
+        const stageBefore = f.snapshot().stage;
+        const writesBefore = f.writes.length;
+        gate.resume(); await flushing;
+        equal(during,count === 20);
+        equal(pendingBefore,count);
+        equal(stageBefore,count === 20 ? "marker" : null);
+        equal(writesBefore,oldWrites);
+        equal(f.values.get(f.missKey),phase === "counter-put" ? "1" : "0");
+        equal(f.snapshot().pending,count);
+        equal(f.writes.filter(x=>x[1]===activeKey).length,0);
+        if (count === 20) {
+          equal(await f.isOpen(),true);
+          equal(f.snapshot().stage,"marker");
+          f.tick(1000); await f.miss(f.now());
+          equal(f.values.get(f.openKey),"1");
+          equal(f.values.get(activeKey),"20");
+          equal(f.snapshot().pending,0);
+          equal(f.snapshot().stage,null);
+          equal(f.writes.filter(x=>x[0]==="put"&&x[1]===f.openKey).length,1);
+          equal(f.writes.filter(x=>x[0]==="put"&&x[1]===activeKey).length,1);
+        } else {
+          f.failNextOpenGet();
+          equal(await f.isOpen(),false);
+          equal(f.writes.filter(x=>x[1]===f.openKey).length,0);
+        }
+        equal(f.rateViolations.length,0);
+      });
+    }
+  }
+
 }
 
 registerTests(test, assert.equal, runtime);

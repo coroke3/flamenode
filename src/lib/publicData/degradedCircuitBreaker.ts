@@ -483,16 +483,19 @@ export async function recordDegradedCircuitR2Miss(
     }
     missAccumulator.observed += 1;
     missAccumulator.pending += 1;
-    const expiredQuiescentOpen = localCircuitState.open &&
+    // Counter flushes already fence marker receipts by generation and the
+    // active bucket; the new local threshold need not wait for their I/O.
+    // Marker repair and close remain serialized by their own locks.
+    const expiredReplaceableOpen = localCircuitState.open &&
       nowMs >= localCircuitState.openUntil && Date.now() >= localCircuitState.openUntil &&
-      !openRepairInFlight && !hitCloseInFlight && !missFlushInFlight;
+      !openRepairInFlight && !hitCloseInFlight;
     if (
       missAccumulator.observed >= DEGRADED_CIRCUIT_MISS_THRESHOLD &&
-      (!localCircuitState.open || expiredQuiescentOpen)
+      (!localCircuitState.open || expiredReplaceableOpen)
     ) {
       // A new observation window can earn OPEN even if KV was unavailable
       // throughout the old generation's expiry. Its marker knowledge is stale.
-      if (expiredQuiescentOpen) openMarkerKnown = false;
+      if (expiredReplaceableOpen) openMarkerKnown = false;
       // Local observation is a fast fail-closed guard. KV only propagates the
       // open marker to other isolates; no request awaits a prior request's I/O.
       beginOpenRepair(nowMs, null);
