@@ -1,10 +1,15 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
-import { buildXIdentityDecisionFields } from "@flamenode/domain/xid";
+import {
+  buildXIdentityDecisionFields,
+  isRetryableXIdMutationError,
+  processedXIdRequestMessage,
+} from "@flamenode/domain/xid";
 import type { ServerCoreDb } from "../db.ts";
 import type { NotificationActor } from "../notifications/actor.ts";
-import type { AtomicAuditMutationInput } from "../audit/mutate.ts";
+import { mutateWithAudit, type AtomicAuditMutationInput } from "../audit/mutate.ts";
+import type { QueueWakeHostLoader } from "../ports.ts";
 import { expectedRowCondition } from "../audit/expectedRowCondition.ts";
 
 /** Recheck the exact pending request used to prepare a decision and its audit. */
@@ -526,6 +531,87 @@ export async function prepareXIdLinkRejectionMutation(
     }),
     notificationWakeSource: notification || channelNotification ? "admin" : undefined,
   };
+}
+
+export type XIdLinkRejectionOutcome = {
+  status: 200 | 404 | 409 | 503;
+  body: { ok: boolean; message: string };
+};
+
+type RejectionPreparation = Parameters<typeof prepareXIdLinkRejectionMutation>[1];
+type RejectionExecution = Pick<RejectionPreparation, "actorUserId" | "actorXUserId" | "reason" | "buildDm" | "loadChannel"> & {
+  requestId: string;
+  preloaded?: AtomicAuditMutationInput["preloaded"];
+  loadWakeHost: QueueWakeHostLoader;
+  now?: () => number;
+};
+
+function rejectedOutcome(status: XIdLinkRejectionOutcome["status"], message: string): XIdLinkRejectionOutcome {
+  return { status, body: { ok: status === 200, message } };
+}
+
+function alreadyProcessedRejection(status: RejectionRequest["status"]): XIdLinkRejectionOutcome {
+  const result = processedXIdRequestMessage(status, "reject");
+  return { status: result.ok ? 200 : 409, body: result };
+}
+
+/**
+ * SA-091 execution candidate, after the host's write/review authorization and
+ * canonical input parsing. The caller must provide trusted actor evidence,
+ * deferred outbox builders and its own post-commit wake host.
+ * CURRENT's two-attempt decision/reconciliation order is preserved: a fresh
+ * full row is selected on every attempt, the failed batch is reconciled before
+ * retrying, and a terminal receipt is never used to run a second mutation.
+ * No Next revalidation or HTTP route registration belongs here.
+ */
+export async function executeXIdLinkRejection(
+  db: ServerCoreDb,
+  input: RejectionExecution,
+): Promise<XIdLinkRejectionOutcome> {
+  const { requestId, actorUserId, actorXUserId, reason } = input;
+  const missing = () => rejectedOutcome(404, "申請が見つかりません。");
+  const unavailable = () => rejectedOutcome(503, "更新が競合したか、監査記録に失敗しました。再読み込みしてお試しください。");
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const request = (
+        await db.select().from(xIdentityRequests).where(eq(xIdentityRequests.id, requestId)).limit(1)
+      )[0];
+      if (!request) return missing();
+      if (request.status !== "pending") return alreadyProcessedRejection(request.status);
+      if (request.request_type === "merge" || request.request_type === "revert_merge") {
+        return rejectedOutcome(409, "統合・差し戻し申請は X ID 統合管理で処理してください。");
+      }
+      const now = input.now ? input.now() : Math.floor(Date.now() / 1000);
+      const mutation = await prepareXIdLinkRejectionMutation(db, {
+        request, actorUserId, actorXUserId, reason, now,
+        buildDm: input.buildDm, loadChannel: input.loadChannel,
+      });
+      await mutateWithAudit(db, { ...mutation, preloaded: input.preloaded }, input.loadWakeHost);
+      return rejectedOutcome(200, "却下しました。");
+    } catch (error) {
+      try {
+        const current = (
+          await db.select({ status: xIdentityRequests.status }).from(xIdentityRequests)
+            .where(eq(xIdentityRequests.id, requestId)).limit(1)
+        )[0];
+        if (!current) return missing();
+        if (current.status !== "pending") return alreadyProcessedRejection(current.status);
+      } catch {
+        // The next attempt still performs a fresh full-row lookup. Never use
+        // an old plan or infer that a failed response means a failed commit.
+        try { console.error("[xid-review] rejection reconciliation failed"); } catch {
+          // Diagnostics cannot replace a controlled result.
+        }
+      }
+      if (attempt === 0 && isRetryableXIdMutationError(error)) continue;
+      try { console.error("[xid-review] rejection mutation failed"); } catch {
+        // Never expose a provider exception, even via diagnostic failure.
+      }
+      return unavailable();
+    }
+  }
+  return unavailable();
 }
 
 /** SA-090 slot-bind start marker: preserve CURRENT's attempt/timestamp CAS and

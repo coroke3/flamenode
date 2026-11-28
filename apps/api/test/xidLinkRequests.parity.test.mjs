@@ -266,7 +266,7 @@ test("SA-090/091 T08 middleware carries the exact authorizing X identity and den
 
 import { notificationOutbox } from "@flamenode/db/schema";
 import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
-import { planXIdLinkRejection } from "@flamenode/server-core/xid/linkRequestReview";
+import { executeXIdLinkRejection, planXIdLinkRejection } from "@flamenode/server-core/xid/linkRequestReview";
 
 // Exercise the actual shared plan and atomic audit implementation against the
 // migrated schema. These are deliberately synthetic outbox envelopes: payload
@@ -455,19 +455,25 @@ test("SA-091 authorization evidence reaches persisted audit without trusting act
           assert.strictEqual(executionDb, db);
           assert.equal(input.requestId, "actor-fixture");
           assert.equal(input.reason, "actor fixture");
-          const { actorUserId, actorXUserId } = input;
-          const plan = planXIdLinkRejection(executionDb, {
-            request: { ...readRequest() }, actorUserId, actorXUserId,
-            reason: input.reason, now: 20,
-            notificationStatements: [executionDb.insert(notificationOutbox).values({
-              id: "actor-outbox", recipient_user_id: actorUserId,
-              type: "discord_webhook", payload_json: JSON.stringify({ operatorUserId: actorUserId }),
-              delivery_route: "channel", status: "pending", created_at: 20,
-              dedupe_key: "actor-fixture:channel",
-            }).onConflictDoNothing()],
+          return executeXIdLinkRejection(executionDb, {
+            ...input, now: () => 20,
+            buildDm: async () => null,
+            loadChannel: async () => ({
+              resolveActor: async () => null,
+              build: async ({ actorUserId, dedupeKey }) => ({
+                statement: executionDb.insert(notificationOutbox).values({
+                  id: "actor-outbox", recipient_user_id: actorUserId,
+                  type: "discord_webhook", payload_json: JSON.stringify({ operatorUserId: actorUserId }),
+                  delivery_route: "channel", status: "pending", created_at: 20,
+                  dedupe_key: dedupeKey,
+                }).onConflictDoNothing(),
+              }),
+            }),
+            loadWakeHost: async () => ({
+              readEnv: () => ({ QUEUE_DISPATCH_ENABLED: "0" }),
+              readWaitUntil: () => null, readKv: () => null,
+            }),
           });
-          await mutateWithAudit(executionDb, plan);
-          return { status: 200, body: { ok: true } };
         },
       ));
       const response = await app.request("/link-requests/actor-fixture/reject", {
@@ -487,7 +493,7 @@ test("SA-091 authorization evidence reaches persisted audit without trusting act
         assert.equal(outbox.length, 0, scenario.name);
       } else {
         assert.equal(response.status, 200, scenario.name);
-        assert.deepEqual(await response.json(), { ok: true }, scenario.name);
+        assert.deepEqual(await response.json(), { ok: true, message: "却下しました。" }, scenario.name);
         assert.equal(handlerCalls, 1, scenario.name);
         assert.equal(d1.stats.batches, 1, scenario.name);
         const after = readRequest();
@@ -578,5 +584,116 @@ test("SA-091 unmounted transport enforces guard, body limits, path and closed in
     assert.doesNotMatch(JSON.stringify(logs), new RegExp(canary));
   } finally {
     console.error = diagnostic;
+  }
+});
+
+test("SA-091 candidate execution replans once and reconciles ambiguous commits without duplicate side effects", async () => {
+  const cases = [
+    { name: "normal", status: 200, message: "却下しました。", attempts: 1, batches: 1, audit: 1, outbox: 2, wake: 1 },
+    { name: "already rejected", initial: "rejected", status: 200, message: "この申請はすでに却下済みです。", attempts: 0, batches: 0, audit: 0, outbox: 0, wake: 0 },
+    { name: "already approved", initial: "approved", status: 409, attempts: 0, batches: 0, audit: 0, outbox: 0, wake: 0 },
+    { name: "missing before attempt", initial: "missing", status: 404, attempts: 0, batches: 0, audit: 0, outbox: 0, wake: 0 },
+    { name: "changed pending snapshot", race: "changed", status: 200, message: "却下しました。", attempts: 2, batches: 2, audit: 1, outbox: 2, wake: 1 },
+    { name: "concurrent approval", race: "approved", status: 409, attempts: 1, batches: 1, audit: 0, outbox: 0, wake: 0 },
+    { name: "concurrent deletion", race: "deleted", status: 404, attempts: 1, batches: 1, audit: 0, outbox: 0, wake: 0 },
+    { name: "lost committed response", fault: "after-commit", status: 200, message: "この申請はすでに却下済みです。", attempts: 1, batches: 1, audit: 1, outbox: 2, wake: 0 },
+    { name: "retryable precommit error twice", fault: "before-commit", status: 503, attempts: 2, batches: 0, audit: 0, outbox: 0, wake: 0 },
+  ];
+  for (const scenario of cases) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      sqlite.exec("UPDATE system_settings SET audit_max_payload_bytes = 90000 WHERE id = 'default'");
+      if (scenario.initial !== "missing") {
+        insert(sqlite, "x_identity_requests", {
+          id: "retry-fixture", request_type: "new_link",
+          requested_by_auth_user_id: "u_other", requested_x_id: "candidate",
+          status: scenario.initial ?? "pending", requested_at: 10, updated_at: 10,
+        });
+      }
+      insert(sqlite, "x_identity_requests", {
+        id: "unrelated-retry", request_type: "new_link", requested_by_auth_user_id: "u_other",
+        requested_x_id: "other", status: "pending", requested_at: 10, updated_at: 10,
+      });
+      const readRequest = () => sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='retry-fixture'").get();
+      const other = sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='unrelated-retry'").get();
+      const native = atomicD1(sqlite);
+      const db = drizzle({
+        ...native,
+        async batch(statements) {
+          if (scenario.fault === "before-commit") throw new Error("Network connection lost.");
+          const result = await native.batch(statements);
+          if (scenario.fault === "after-commit") throw new Error("Network connection lost.");
+          return result;
+        },
+      });
+      const labels = [];
+      let wakeLoads = 0;
+      const outbox = (route, recipientUserId, type, dedupeKey, payload) => ({
+        statement: db.insert(notificationOutbox).values({
+          id: "retry-" + route, recipient_user_id: recipientUserId, type,
+          payload_json: JSON.stringify(payload), delivery_route: route,
+          status: "pending", created_at: 20, dedupe_key: dedupeKey,
+        }).onConflictDoNothing(),
+      });
+      const outcome = await executeXIdLinkRejection(db, {
+        requestId: "retry-fixture", actorUserId: "u_admin", actorXUserId: null,
+        reason: "manual decision", now: () => 20,
+        buildDm: async ({ recipientUserId, type, template, dedupeKey }) => {
+          labels.push(template.requestedXId);
+          // Inject another writer after the selected snapshot, before the
+          // actual prepared CAS. The second attempt must not reuse that plan.
+          if (labels.length === 1) {
+            if (scenario.race === "changed") {
+              sqlite.exec("UPDATE x_identity_requests SET requested_x_id='new-candidate',updated_at=11 WHERE id='retry-fixture'");
+            } else if (scenario.race === "approved") {
+              sqlite.exec("UPDATE x_identity_requests SET status='approved',updated_at=11 WHERE id='retry-fixture'");
+            } else if (scenario.race === "deleted") {
+              sqlite.exec("DELETE FROM x_identity_requests WHERE id='retry-fixture'");
+            }
+          }
+          return outbox("dm", recipientUserId, type, dedupeKey, template);
+        },
+        loadChannel: async () => ({
+          resolveActor: async () => null,
+          build: async ({ actorUserId, dedupeKey, template }) =>
+            outbox("channel", actorUserId, "discord_webhook", dedupeKey, template),
+        }),
+        loadWakeHost: async () => {
+          wakeLoads++;
+          assert.equal(readRequest().status, "rejected");
+          assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 2);
+          return { readEnv: () => ({ QUEUE_DISPATCH_ENABLED: "0" }), readWaitUntil: () => null, readKv: () => null };
+        },
+      });
+      assert.equal(outcome.status, scenario.status, scenario.name);
+      assert.equal(outcome.body.ok, scenario.status === 200, scenario.name);
+      if (scenario.message) assert.equal(outcome.body.message, scenario.message, scenario.name);
+      assert.equal(labels.length, scenario.attempts, scenario.name);
+      assert.equal(native.stats.batches, scenario.batches, scenario.name);
+      assert.equal(wakeLoads, scenario.wake, scenario.name);
+      const audits = sqlite.prepare("SELECT * FROM audit_logs WHERE table_name='x_identity_requests' AND target_id='retry-fixture'").all();
+      const notices = sqlite.prepare("SELECT * FROM notification_outbox ORDER BY delivery_route").all();
+      assert.equal(audits.length, scenario.audit, scenario.name);
+      assert.equal(notices.length, scenario.outbox, scenario.name);
+      if (scenario.audit) {
+        const expectedLabel = scenario.race === "changed" ? "new-candidate" : "candidate";
+        if (scenario.race === "changed") assert.deepEqual(labels, ["candidate", "new-candidate"], scenario.name);
+        assert.equal(readRequest().status, "rejected", scenario.name);
+        assert.equal(readRequest().requested_x_id, expectedLabel, scenario.name);
+        assert.equal(JSON.parse(audits[0].before_json).requested_x_id, expectedLabel, scenario.name);
+        assert.equal(JSON.parse(audits[0].after_json).requested_x_id, expectedLabel, scenario.name);
+        assert.deepEqual(notices.map(n => n.dedupe_key), ["xid_reject_webhook:retry-fixture", "xid_rejected:retry-fixture"], scenario.name);
+        assert.equal(JSON.parse(notices[0].payload_json).requestedXId, expectedLabel, scenario.name);
+        assert.equal(JSON.parse(notices[1].payload_json).requestedXId, expectedLabel, scenario.name);
+      } else {
+        const expectedStatus = scenario.race === "deleted" || scenario.initial === "missing" ? undefined
+          : scenario.race === "approved" ? "approved" : scenario.initial ?? "pending";
+        assert.equal(readRequest()?.status, expectedStatus, scenario.name);
+      }
+      assert.deepEqual(sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='unrelated-retry'").get(), other, scenario.name);
+    } finally {
+      sqlite.close();
+    }
   }
 });
