@@ -892,12 +892,23 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "      const actor=role+'-legacy-'+hex;",
     "      seeds.push([\"INSERT INTO \"+l+\" VALUES(CAST(X'\"+hex+\"' AS TEXT),?,?)\",actor,role]);",
     "      specs.push({actor,hex,count:1});",
+    "      // Force a separate canonical target even if the actual decoder yields a noncanonical ID.",
+    "      const canonicalTargets={'4142004344':'AB','414200':'AB','410042':'A','5F00':'_','616200FF':'ab','EFBBBF4142':'AB','4142FF':'AB'};",
+    "      specs.push({actor,hex,target:canonicalTargets[hex]??'A',caseId:'canonical-'+hex,count:1,expected:1});",
     "    }",
     "  }",
     "  for(const role of ['owner','manager']){",
     "    const actor=role+'-mixed';",
     "    seeds.push([\"INSERT INTO \"+l+\" SELECT id,?,? FROM \"+x+\" WHERE approval_status='approved' AND id<>'sec_other'\",actor,role]);",
     "    specs.push({actor,target:'sec_0000',count:1513,expected:14},{actor,target:'sec_absent',count:1513,expected:13});",
+    "  }",
+    "  // Seed after the original mixed actors: keep their previous 1513-row oracle unchanged.",
+    "  seeds.push([\"WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<1499) INSERT INTO \"+x+\" SELECT printf('legacy-%04d',i),'approved' FROM n\"]);",
+    "  for(const role of ['owner','manager']){",
+    "    const actor=role+'-all-legacy',plus=actor+'-plus';",
+    "    for(const who of [actor,plus])seeds.push([\"INSERT INTO \"+l+\" SELECT id,?,? FROM \"+x+\" WHERE id GLOB 'legacy-[0-9][0-9][0-9][0-9]'\",who,role]);",
+    "    seeds.push([\"INSERT INTO \"+l+\" VALUES('sec_0000',?,?)\",plus,role]);",
+    "    specs.push({actor,target:'sec_0000',count:1500,expected:1500},{actor:plus,target:'sec_0000',count:1501,expected:1501});",
     "  }",
     "  await grouped(seeds);",
     "  const base='SELECT a.x_user_id FROM '+l+' a INNER JOIN '+x+\" b ON b.id=a.x_user_id WHERE a.auth_user_id=? AND b.approval_status='approved'\";",
@@ -914,21 +925,22 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "    const before=ids(full);",
     "    check(before.length===spec.count,spec.actor+' oracle count');",
     "    check(before.every(v=>typeof v==='string'),spec.actor+' TEXT result');",
-    "    const target=spec.hex?before[0]:spec.target;",
+    "    const target=spec.target??before[0];",
     "    const use=eligible(target);",
     "    const [filtered,raw]=use?await batch([[projection,spec.actor,target],[exact,spec.actor,target]]):[full,null];",
     "    const after=ids(filtered);",
     "    check(after.includes(target)===before.includes(target),spec.actor+' decoded membership');",
     "    check(after.length<=before.length,spec.actor+' projection count');",
     "    if(spec.expected!==undefined)check(after.length===spec.expected,spec.actor+' ordinary result count');",
-    "    if(spec.hex)check(after.includes(target),spec.actor+' alias-only retained');",
+    "    if(spec.hex&&!spec.caseId)check(after.includes(target),spec.actor+' alias-only retained');",
+    "    if(spec.caseId)check(use,spec.actor+' forced canonical comparison');",
     "    if(!use)check(filtered===full,spec.actor+' full fallback');",
-    "    receipts.push({actor:spec.actor,caseId:spec.hex??spec.target,hex:spec.hex??null,eligible:use,full:before.length,filtered:after.length,rawAlias:raw!==null&&before.includes(target)&&!ids(raw).includes(target),fullBytes:bytes(full),filteredBytes:bytes(filtered),fullRowsRead:metric(full),filteredRowsRead:metric(filtered)});",
+    "    receipts.push({actor:spec.actor,caseId:spec.caseId??spec.hex??spec.target,hex:spec.hex??null,eligible:use,full:before.length,filtered:after.length,rawAlias:raw!==null&&before.includes(target)&&!ids(raw).includes(target),fullBytes:bytes(full),filteredBytes:bytes(filtered),fullRowsRead:metric(full),filteredRowsRead:metric(filtered)});",
     "  }",
     "  const [fk,quick]=await batch([['PRAGMA foreign_key_check('+l+')'],['PRAGMA quick_check']]);",
     "  check(fk.results.length===0,'foreign keys');",
     "  check(quick.results.length===1&&Object.values(quick.results[0])[0]==='ok','quick check');",
-    "  check(receipts.length===48,'case count');",
+    "  check(receipts.length===78,'case count');",
     "  return {receipts,checks,aliases:receipts.filter(r=>r.rawAlias).length,productionRowsScanned:0};",
     "}",
     "async function probeOperatorEnvelope(db) {",
@@ -2063,13 +2075,20 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     const lateSelfLinks = body.lateSelfLinks;
     console.log('U04SL_LATE_SELF_LINKS ' + JSON.stringify(lateSelfLinks));
     assert.equal(lateSelfLinks.productionRowsScanned,0);
-    assert.equal(lateSelfLinks.receipts.length,48);
-    assert.equal(new Set(lateSelfLinks.receipts.map(r=>r.actor+'/'+r.caseId)).size,48);
+    assert.equal(lateSelfLinks.receipts.length,78);
+    assert.equal(new Set(lateSelfLinks.receipts.map(r=>r.actor+'/'+r.caseId)).size,78);
     assert.ok(lateSelfLinks.receipts.every(r=>r.filtered<=r.full&&r.filteredBytes<=r.fullBytes));
     assert.equal(lateSelfLinks.receipts.filter(r=>r.full===1500&&r.filtered===1).length,4);
     assert.deepEqual(lateSelfLinks.receipts.filter(r=>r.actor.endsWith('-mixed')).map(r=>r.filtered),[14,13,14,13]);
-    assert.equal(lateSelfLinks.receipts.filter(r=>r.hex!==null).length,26);
+    assert.equal(lateSelfLinks.receipts.filter(r=>r.hex!==null).length,52);
     assert.ok(lateSelfLinks.receipts.filter(r=>r.hex!==null).every(r=>r.full===1&&r.filtered===1));
+    const canonicalCases=lateSelfLinks.receipts.filter(r=>r.caseId.startsWith('canonical-'));
+    assert.equal(canonicalCases.length,26);
+    assert.ok(canonicalCases.every(r=>r.eligible));
+    const allLegacy=lateSelfLinks.receipts.filter(r=>r.actor.includes('-all-legacy'));
+    assert.deepEqual(allLegacy.map(r=>r.full),[1500,1501,1500,1501]);
+    assert.ok(allLegacy.every(r=>r.eligible&&r.full===r.filtered&&r.fullBytes===r.filteredBytes));
+    console.log('U04SL_PROJECTION_SUMMARY ' + JSON.stringify({cases:lateSelfLinks.receipts.length,checks:lateSelfLinks.checks,aliases:lateSelfLinks.aliases,forcedCanonical:canonicalCases.length,forcedAliases:canonicalCases.filter(r=>r.rawAlias).length,allLegacy,productionRowsScanned:lateSelfLinks.productionRowsScanned}));
     assert.equal(lateSelfLinks.aliases,lateSelfLinks.receipts.filter(r=>r.rawAlias).length);
     assert.ok(lateSelfLinks.receipts.every(r=>[r.fullRowsRead,r.filteredRowsRead].every(n=>n===null||(Number.isSafeInteger(n)&&n>=0))));
     const operatorEnvelope = body.operatorEnvelope;
