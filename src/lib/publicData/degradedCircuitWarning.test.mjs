@@ -18,7 +18,8 @@ function runtime(getOperationModeKv, Date, setTimeout, console) {
       isOpen: isDegradedD1CircuitOpen,
       seed: s => { missAccumulator = s; },
       snapshot: () => ({ pending: missAccumulator?.pending, open: localCircuitState.open,
-        known: openMarkerKnown, stage: openRepair?.stage ?? null, inflight: openRepairInFlight }),
+        known: openMarkerKnown, stage: openRepair?.stage ?? null, inflight: openRepairInFlight,
+        revision: circuitRevision, closeInFlight: hitCloseInFlight }),
     })
   `, { getOperationModeKv, Date, setTimeout, console });
 }
@@ -95,6 +96,11 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
   return { ...api, values, writes, warnings, writeTimes, rateViolations, openKey, hitKey, missKey,
     get: key => kv.get(key),
     tick(ms) { now += ms; }, now: () => now,
+    replaceRemoteMarker(present) {
+      // Model a provider-side change without a local revision or local write.
+      if (present) { values.set(openKey, "1"); expirations.set(openKey, now + 90000); }
+      else { values.delete(openKey); expirations.delete(openKey); }
+    },
     pauseMarker() { return this.pause("put", openKey); },
     pause(op, key) {
       gatedOp = op; gatedKey = key;
@@ -602,6 +608,40 @@ function registerTests(test, equal, runtime) {
         equal(f.writes.filter(x=>x[0]==="put"&&x[1]===f.openKey).length, newerHits === 0 ? 2 : 1);
         equal(f.rateViolations.length, 0);
       });
+    }
+  }
+  for (const phase of ["get", "wait"]) {
+    for (const elapsed of [89999, 90000, 90001, 180000]) {
+      for (const freshMarker of [false, true]) {
+        test("SEC-798: close deadline without newer local revision (" + phase + "/" + elapsed + "/" + freshMarker + ")", async () => {
+          const f = make();
+          await f.miss(f.now());
+          await f.hit(); await f.hit();
+          const startedAt = f.now();
+          const pause = f.pause(phase, f.openKey);
+          const closing = f.hit();
+          await pause.started;
+          const revision = f.snapshot().revision;
+          // The existing fixture's paused timer advances the remaining 1s
+          // write interval when resumed; no local probe/transition is run.
+          f.tick(elapsed - (phase === "wait" ? 1000 : 0));
+          f.replaceRemoteMarker(freshMarker);
+          pause.resume(); await closing;
+          const expired = elapsed >= 90000;
+          equal(f.now() - startedAt, elapsed);
+          equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length, expired ? 0 : 1);
+          equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.hitKey).length, expired ? 1 : 2);
+          equal(f.snapshot().closeInFlight, false);
+          equal(f.rateViolations.length, 0);
+          // This local deadline fence is not a cross-isolate CAS; a
+          // replacement before the deadline remains best-effort.
+          equal(f.values.has(f.openKey), expired && freshMarker);
+          if (expired) {
+            equal(f.snapshot().revision, revision + (phase === "get" ? 1 : 0));
+            equal(await f.isOpen(), freshMarker);
+          }
+        });
+      }
     }
   }
   for (const markerPhase of ["existing GET", "missing GET", "missing PUT"]) {

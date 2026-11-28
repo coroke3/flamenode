@@ -593,7 +593,7 @@ async function closeCircuitIfReady(
     await waitForKvWriteSlot(openKey);
     // The old OPEN may expire while waiting for the write slot. Do not
     // delete a marker on behalf of a superseded local transition.
-    if (closeRevision !== circuitRevision) return;
+    if (closeRevision !== circuitRevision || Date.now() >= localCircuitState.openUntil) return;
     lastKvWriteAttemptAt.set(openKey, Date.now());
     await kv.delete(openKey);
     if (closeRevision !== circuitRevision) {
