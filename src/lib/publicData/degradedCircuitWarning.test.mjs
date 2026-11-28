@@ -1737,13 +1737,13 @@ test("SEC-798: local Workerd failure receipts keep retry accounting", { timeout:
       })]);
     } finally { clearTimeout(timer); }
   };
-  for (const fault of ["counter", "marker", "cleanup"]) {
+  for (const fault of ["counter", "marker", "cleanup", "marker-delayed"]) {
     const worker = [
       'import { AsyncLocalStorage } from "node:async_hooks";',
       'const fault = ' + JSON.stringify(fault) + ';',
-      "\nconst trace = [], violations = [];\nlet now = 60000;\nconst Date = { now: () => now };\nconst active = new AsyncLocalStorage();\nfunction getCloudflareContext() { return { ctx: active.getStore()?.ctx }; }\nfunction getOperationModeKv() {\n  const state = active.getStore();\n  if (!state) { violations.push(\"missing binding context\"); return undefined; }\n  return state.kv;\n}\n",
+      "\nconst trace = [], violations = [];\nlet now = 60000;\nlet aCounterAck = false, delayedGet = false;\nconst Date = { now: () => now };\nconst active = new AsyncLocalStorage();\nconst setTimeout = (fn, ms) => {\n  const state = active.getStore();\n  trace.push([state?.id, \"wait-start\", null, ms, now]);\n  if (!state) violations.push(\"missing timer context\");\n  return globalThis.setTimeout(() => {\n    now += ms;\n    trace.push([active.getStore()?.id, \"wait-end\", null, ms, now]);\n    if (active.getStore() !== state) violations.push((state?.id ?? \"unknown\") + \":timer-context\");\n    fn();\n  }, ms);\n};\nfunction getCloudflareContext() { return { ctx: active.getStore()?.ctx }; }\nfunction getOperationModeKv() {\n  const state = active.getStore();\n  if (!state) { violations.push(\"missing binding context\"); return undefined; }\n  return state.kv;\n}\n",
       program,
-      "\nexport default { async fetch(request, env, ctx) {\n  const route = new URL(request.url).pathname;\n  if (route === \"/receipt\") return Response.json({ trace, violations });\n  if (![\"/A\", \"/B\", \"/C\", \"/D\"].includes(route)) return new Response(\"unknown\", { status: 404 });\n  if (route === \"/C\") now = 60999;\n  if (route === \"/D\") now = 61000;\n  const id = route.slice(1), state = { id };\n  const observe = (action, key = null, value = null) => {\n    trace.push([id, action, key, value, now]);\n    if (active.getStore() !== state) violations.push(id + \":\" + action);\n  };\n  state.ctx = { waitUntil(lifetime) {\n    if (this !== state.ctx) violations.push(id + \":receiver\");\n    ctx.waitUntil(lifetime); observe(\"registered\");\n    lifetime.then(() => observe(\"settled\"), () => observe(\"rejected\"));\n  } };\n  const binding = env.KV;\n  const fail = async (key) => {\n    observe(\"paused\", key);\n    const gate = await env.GATE.fetch(\"https://gate.invalid/hold\");\n    if (!gate.ok) throw Error(\"host gate failed\");\n    await gate.text();\n    observe(\"injected-failure\", key);\n    throw Error(\"injected pre-mutation failure\");\n  };\n  state.kv = {\n    async get(key) { observe(\"get\", key); return binding.get(key); },\n    async put(key, value, options) {\n      observe(\"put\", key, value);\n      if (id === \"A\" && ((fault === \"counter\" && key === degradedCircuitMissKey(1)) ||\n        (fault === \"marker\" && key === degradedCircuitOpenKey()))) await fail(key);\n      await binding.put(key, value, options); observe(\"ack-put\", key, value);\n    },\n    async delete(key) {\n      observe(\"delete\", key);\n      if (id === \"A\" && fault === \"cleanup\" && key === degradedCircuitHitStreakKey()) await fail(key);\n      await binding.delete(key); observe(\"ack-delete\", key);\n    },\n  };\n  return active.run(state, async () => {\n    if (id === \"B\") {\n      recordDegradedCircuitR2HitBestEffort();\n      return Response.json({ open: await isDegradedD1CircuitOpen() });\n    }\n    recordDegradedCircuitR2MissBestEffort();\n    return new Response(\"scheduled\");\n  });\n} };\n",
+      "\nexport default { async fetch(request, env, ctx) {\n  const route = new URL(request.url).pathname;\n  if (route === \"/receipt\") return Response.json({ trace, violations });\n  if (![\"/A\", \"/B\", \"/C\", \"/D\"].includes(route)) return new Response(\"unknown\", { status: 404 });\n  if (route === \"/C\") now = 60999;\n  if (route === \"/D\") now = 61000;\n  const id = route.slice(1), state = { id };\n  const observe = (action, key = null, value = null) => {\n    trace.push([id, action, key, value, now]);\n    if (active.getStore() !== state) violations.push(id + \":\" + action);\n  };\n  state.ctx = { waitUntil(lifetime) {\n    if (this !== state.ctx) violations.push(id + \":receiver\");\n    ctx.waitUntil(lifetime); observe(\"registered\");\n    lifetime.then(() => observe(\"settled\"), () => observe(\"rejected\"));\n  } };\n  const binding = env.KV;\n  const fail = async (key) => {\n    observe(\"paused\", key);\n    const gate = await env.GATE.fetch(\"https://gate.invalid/hold\");\n    if (!gate.ok) throw Error(\"host gate failed\");\n    await gate.text();\n    observe(\"injected-failure\", key);\n    throw Error(\"injected pre-mutation failure\");\n  };\n  state.kv = {\n    async get(key) {\n      if (id === \"A\" && fault === \"marker-delayed\" && aCounterAck &&\n          !delayedGet && key === degradedCircuitOpenKey()) {\n        delayedGet = true; now += 250;\n      }\n      observe(\"get\", key); return binding.get(key);\n    },\n    async put(key, value, options) {\n      observe(\"put\", key, value);\n      if (id === \"A\" && ((fault === \"counter\" && key === degradedCircuitMissKey(1)) ||\n        ((fault === \"marker\" || fault === \"marker-delayed\") && key === degradedCircuitOpenKey()))) await fail(key);\n      await binding.put(key, value, options); observe(\"ack-put\", key, value);\n      if (id === \"A\" && key === degradedCircuitMissKey(1)) aCounterAck = true;\n    },\n    async delete(key) {\n      observe(\"delete\", key);\n      if (id === \"A\" && fault === \"cleanup\" && key === degradedCircuitHitStreakKey()) await fail(key);\n      await binding.delete(key); observe(\"ack-delete\", key);\n    },\n  };\n  return active.run(state, async () => {\n    if (id === \"B\") {\n      recordDegradedCircuitR2HitBestEffort();\n      return Response.json({ open: await isDegradedD1CircuitOpen() });\n    }\n    recordDegradedCircuitR2MissBestEffort();\n    return new Response(\"scheduled\");\n  });\n} };\n",
     ].join("\n");
     let release, entered;
     const gate = new Promise(resolve => { release = resolve; });
@@ -1806,9 +1806,25 @@ test("SEC-798: local Workerd failure receipts keep retry accounting", { timeout:
       const done = await settled("D");
       const writes = writeEvents(done);
       assert.equal(writes.filter(([, , key]) => key === missKey).length, fault === "counter" ? 2 : 1);
-      assert.equal(writes.filter(([, , key]) => key === openKey).length, fault === "counter" ? 0 : fault === "marker" ? 2 : 1);
+      assert.equal(writes.filter(([, , key]) => key === openKey).length, fault === "counter" ? 0 : (fault === "marker" || fault === "marker-delayed") ? 2 : 1);
       assert.equal(writes.filter(([, , key]) => key === streakKey).length, fault === "counter" ? 0 : fault === "cleanup" ? 2 : 1);
-      assert.ok(writes.slice(before.length).every(([id, , , , at]) => id === "D" && at === 61000));
+      const delayed = fault === "marker-delayed";
+      const retryAt = delayed ? 61250 : 61000;
+      assert.ok(writes.slice(before.length).every(([id, , , , at]) => id === "D" && at === retryAt));
+      const waits = done.trace.filter(([, event]) => event === "wait-start" || event === "wait-end");
+      assert.deepEqual(waits, delayed ? [
+        ["D", "wait-start", null, 250, 61000],
+        ["D", "wait-end", null, 250, 61250],
+      ] : [], fault + ": positive rate-slot wait and request context");
+      if (delayed) {
+        assert.deepEqual(writes.filter(([, , key]) => key === openKey), [
+          ["A", "put", openKey, "1", 60250],
+          ["D", "put", openKey, "1", 61250],
+        ]);
+        assert.deepEqual(done.trace.filter(([, event, key]) => event === "ack-put" && key === openKey), [
+          ["D", "ack-put", openKey, "1", 61250],
+        ]);
+      }
       const acks = done.trace.filter(([, action]) => action === "ack-put" || action === "ack-delete");
       assert.deepEqual(acks.filter(([, , key]) => key === missKey).map(([, , , value]) => value),
         [fault === "counter" ? "3" : "20"]);
