@@ -51,7 +51,9 @@ export type AuditAuditApi = AuditMutations & {
   list: (query: AuditListQuery, signal?: AbortSignal) => Promise<OpsResult<AdminAuditListResponse>>;
   payload: (id: string, field: AuditPayloadField, signal?: AbortSignal) => Promise<OpsResult<string | null>>;
 };
+// Fixed wire windows in CURRENT and the staged MIG-0626 reader, respectively.
 const PAYLOAD_CHUNK_CHARS = 12_000;
+const MIG_0626_PAYLOAD_CHUNK_CHARS = 10_000;
 const MAX_PAYLOAD_CHARS = 1_000_000;
 const MAX_PAYLOAD_CHUNKS = 100;
 
@@ -102,6 +104,7 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       const path = "/api/admin-read/audit/" + encodeURIComponent(id) + "/payload/" + field;
       let offset = 0;
       let total: number | null = null;
+      let pageSize: number | null = null;
       let body = "";
       for (let n = 0; n < MAX_PAYLOAD_CHUNKS; n++) {
         if (signal?.aborted) return { status: "unavailable" };
@@ -117,13 +120,18 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
             chunk.total < offset || (total !== null && total !== chunk.total)) {
           return { status: "unavailable" };
         }
-        // The Hono reader uses a fixed 12,000-code-point SQLite substr window.
-        // Reject short intermediate chunks and contradictory continuation
-        // receipts before scheduling another privileged GET.
-        const size = Math.min(PAYLOAD_CHUNK_CHARS, chunk.total - offset);
+        // CURRENT uses 12,000; MIG-0626 uses 10,000. Accept only a known
+        // fixed nonfinal window and keep its width for this entire read.
+        const actual = Array.from(chunk.chunk).length;
+        const remaining = chunk.total - offset;
+        if (pageSize === null && chunk.nextOffset !== null) {
+          if (actual !== MIG_0626_PAYLOAD_CHUNK_CHARS && actual !== PAYLOAD_CHUNK_CHARS) return { status: "unavailable" };
+          pageSize = actual;
+        }
+        const size = Math.min(pageSize ?? PAYLOAD_CHUNK_CHARS, remaining);
         const end = offset + size;
         const nextOffset = end < chunk.total ? end : null;
-        if (Array.from(chunk.chunk).length !== size || chunk.nextOffset !== nextOffset) {
+        if (actual !== size || chunk.nextOffset !== nextOffset) {
           return { status: "unavailable" };
         }
         total = chunk.total;

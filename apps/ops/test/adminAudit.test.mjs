@@ -157,6 +157,51 @@ test("MIG-0733 U01: require exact bounded payload windows and continuation recei
   ]) await read([receipt(12001, 0, page, 12000), invalid], unavailable, 2);
 });
 
+test("MIG-0733 U01: MIG-0626 10000-point windows and CURRENT 12000-point windows remain compatible", async () => {
+  for (const width of [10000, 12000]) {
+    for (const [field, total] of [["before", 10001], ["after", 12001], ["inverse", 24001], ["before", 1000000], ["after", 1000001]]) {
+      const offsets = [];
+      const api = createAdminAuditApi(async (url, init) => {
+        const path = new URL(url, "https://test.invalid");
+        assert.equal(path.pathname, "/api/admin-read/audit/a%2Fb/payload/" + field);
+        assert.equal(init.method, "GET");
+        assert.equal(init.cache, "no-store");
+        assert.equal(init.credentials, "same-origin");
+        const offset = Number(path.searchParams.get("offset"));
+        offsets.push(offset);
+        const size = Math.min(width, total - offset);
+        return new Response(JSON.stringify({ field, total, offset, chunk: "😀".repeat(size),
+          nextOffset: offset + size < total ? offset + size : null }), { status: 200 });
+      });
+      const result = await api.payload("a/b", field);
+      if (total > 1000000) {
+        assert.deepEqual(result, { status: "unavailable" });
+        assert.deepEqual(offsets, [0]);
+      } else {
+        assert.deepEqual(result, { status: "ok", data: "😀".repeat(total) });
+        assert.deepEqual(offsets, Array.from({ length: Math.ceil(total / width) }, (_, i) => i * width));
+        assert.ok(offsets.length <= 100);
+      }
+    }
+    for (const [secondSize, secondNext] of [[width === 10000 ? 12000 : 10000, "next"], [width - 1, "next"], [width + 1, "next"], [width, null], [width, "wrong"]]) {
+      const offsets = [];
+      const total = 36001;
+      const api = createAdminAuditApi(async url => {
+        const offset = Number(new URL(url, "https://test.invalid").searchParams.get("offset"));
+        offsets.push(offset);
+        assert.ok(offsets.length <= 2);
+        const size = offset === 0 ? width : secondSize;
+        const nextOffset = offset === 0 ? width : secondNext === "next" ? offset + size :
+          secondNext === "wrong" ? offset + size + 1 : null;
+        return new Response(JSON.stringify({ field: "before", total, offset, chunk: "a".repeat(size),
+          nextOffset }), { status: 200 });
+      });
+      assert.deepEqual(await api.payload("a", "before"), { status: "unavailable" });
+      assert.deepEqual(offsets, [0, width]);
+    }
+  }
+});
+
 test("MIG-0733 U01: all three views retain count, identity and diff affordance; truncated warning",()=>{
   const api={list:async()=>({status:"unavailable"}),payload:async()=>({status:"ok",data:"{}"})};
   for(const view of ["table","timeline","cards"]){
