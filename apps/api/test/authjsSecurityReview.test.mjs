@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { runTestWithTsx } from "../../../src/lib/testing/runTestWithTsx.mjs";
 import { loadAuthBaseline } from "../../../src/lib/auth/authBaselineHarness.mjs";
 import {
-  AUTH_BASELINE_ENV, BASELINE_COOKIES, SESSIONS,
+  AUTH_BASELINE_ENV, BASELINE_COOKIES, SESSIONS, USERS,
 } from "../../../src/lib/auth/authBaseline.fixture.mjs";
 
 process.env.TSX_TSCONFIG_PATH ??= fileURLToPath(new URL("../../../tsconfig.json", import.meta.url));
@@ -212,14 +212,39 @@ if (runTestWithTsx(import.meta.url)) {
   // Direct SQLite snapshots are fixture verification, not application D1 reads.
   async function assertU01Outcome(res, before, after, expected) {
     const sessionCookie = () => setCookies(res)[BASELINE_COOKIES.sessionToken.name];
+    const cookieShape = cookie => {
+      assert.ok(cookie);
+      const { expires, ...attributes } = cookie.attributes;
+      return { attributes, hasExpires: expires !== undefined };
+    };
     if (expected.kind === "session") {
-      assert.equal((await res.json())?.user?.id ?? null, expected.userId ?? null);
-      if (expected.userId) assert.equal(sessionCookie()?.value, SESSIONS.valid.sessionToken);
+      const body = await res.json();
+      if (expected.userId) {
+        assert.equal(body?.user?.id, expected.userId);
+        assert.deepEqual({
+          role: body.user.role,
+          is_banned: body.user.is_banned,
+          active_x_user_id: body.user.active_x_user_id,
+        }, {
+          role: USERS.valid.role,
+          is_banned: USERS.valid.is_banned,
+          active_x_user_id: USERS.valid.active_x_user_id,
+        });
+        assert.equal(sessionCookie()?.value, SESSIONS.valid.sessionToken);
+        assert.deepEqual(cookieShape(sessionCookie()), BASELINE_COOKIES.sessionToken.observedOnRead);
+      } else if (expected.exactNull) {
+        assert.equal(body, null);
+        if (expected.change === "delete") assert.equal(sessionCookie()?.value, "");
+      } else {
+        assert.equal(body?.user?.id ?? null, null);
+      }
     } else if (expected.kind === "csrf") {
       const body = await res.json();
       assert.equal(typeof body?.csrfToken, "string");
       assert.ok(body.csrfToken.length > 0);
-      assert.ok(setCookies(res)[BASELINE_COOKIES.csrfToken.name]?.value);
+      const csrfCookie = setCookies(res)[BASELINE_COOKIES.csrfToken.name];
+      assert.ok(csrfCookie?.value);
+      assert.deepEqual(cookieShape(csrfCookie), BASELINE_COOKIES.csrfToken.observed);
     } else if (expected.kind === "complete") {
       const location = res.headers.get("location");
       assert.ok(location);
@@ -233,7 +258,7 @@ if (runTestWithTsx(import.meta.url)) {
     } else if (expected.kind === "signout") {
       if (expected.change === "delete") {
         assert.equal(sessionCookie()?.value, "");
-        assert.equal(sessionCookie()?.attributes["max-age"], "0");
+        assert.deepEqual(cookieShape(sessionCookie()), BASELINE_COOKIES.sessionToken.observedOnSignOut);
       }
     } else {
       assert.fail("unknown U01 outcome kind");
@@ -283,13 +308,13 @@ if (runTestWithTsx(import.meta.url)) {
     assert.deepEqual(
       await measure((d1) => createUnmountedAuthRoutes(credentials(d1)).request(`${origin}/api/auth/session`, {
         headers: { cookie: `${cookieName}=${SESSIONS.deletedToken}` },
-      }), { kind: "session" }),
+      }), { kind: "session", exactNull: true }),
       { status: 200, ops: ["SELECT"] },
     );
     assert.deepEqual(
       await measure((d1) => createUnmountedAuthRoutes(credentials(d1)).request(`${origin}/api/auth/session`, {
         headers: { cookie: `${cookieName}=${SESSIONS.expired.sessionToken}` },
-      }), { kind: "session", change: "delete", token: SESSIONS.expired.sessionToken }),
+      }), { kind: "session", exactNull: true, change: "delete", token: SESSIONS.expired.sessionToken }),
       { status: 200, ops: ["SELECT", "DELETE"] },
     );
     assert.deepEqual(
