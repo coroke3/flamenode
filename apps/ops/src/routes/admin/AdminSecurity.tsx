@@ -32,8 +32,16 @@ function hasCompleteSecurityResults(results: AdminSecurityResponse["results"]): 
   if (results.length !== SECURITY_CHECK_IDS.length) return false;
   const ids = new Set(results.map(result => result.id));
   if (!SECURITY_CHECK_IDS.every(id => ids.has(id))) return false;
-  return results.every(({ id, status, count }) => {
+  return results.every(({ id, status, count, samples }) => {
     if (!Number.isSafeInteger(count) || count < 0) return false;
+    // CURRENT and Hono expose at most five samples. The count-only and static
+    // checks never expose samples, including the OAuth token count check.
+    // Do not infer sample cardinality from count across producer snapshots.
+    if (samples.length > 5) return false;
+    if (samples.length !== 0 && (
+      id === "access_token_not_null" || id === "custom_page_dangerous_html" ||
+      id === "public_api_leak" || id === "notification_table_mismatch"
+    )) return false;
     switch (id) {
       case "access_token_not_null":
       case "rejected_xid_active":

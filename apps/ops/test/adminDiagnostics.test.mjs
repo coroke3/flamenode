@@ -435,6 +435,33 @@ test("MIG-0736 security rejects contradictory count/status even with all ten IDs
   assert.match(await view(withRow(7, 2, "info")), /セキュリティ WARN はありません/);
 });
 
+test("MIG-0736 security sample bounds preserve count-only and static checks", async () => {
+  const fixedZero = new Set(["access_token_not_null", "custom_page_dangerous_html",
+    "public_api_leak", "notification_table_mismatch"]);
+  for (const [index, row] of securityResults.entries()) {
+    for (const n of [0, 1, 5, 6]) {
+      const rows = securityResults.map((item, i) => i === index
+        ? { ...item, samples: Array.from({ length: n }, (_, k) => "sample-bound-canary:" + k) } : item);
+      const data = await getAdminSecurity(async () => response(200, {
+        status: "all", ran: true, results: rows, error: null,
+      }), true);
+      assert.equal(data.status, "ok");
+      const html = render(h(AdminSecurityView, {
+        data, shouldRun: true, initialFilter: "all", onRefresh: () => {},
+      }), "/admin/security?run=1");
+      const context = row.id + ":" + n;
+      if (n <= 5 && (!fixedZero.has(row.id) || n === 0)) {
+        assert.match(html, /セキュリティ WARN 1 件/, context);
+        assert.match(html, /状態フィルタ/, context);
+      } else {
+        assert.match(html, /診断結果を取得できませんでした/, context);
+        assert.doesNotMatch(html, /WARN はありません|状態フィルタ|<table|sample-bound-canary/, context);
+        assert.match(html, /最新状態を再チェック/, context);
+      }
+    }
+  }
+});
+
 test("U02a worker monitoring fetches one guarded no-store snapshot with cancellation signal", async () => {
   const calls = [];
   const controller = new AbortController();
