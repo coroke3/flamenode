@@ -834,6 +834,85 @@ test("MIG-0639 source receipt checks actual Git index flags in a disposable chec
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("MIG-0639 source receipt rejects redirected Git checkout context", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-root-receipt-"));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = os.devNull;
+  const primary = path.join(dir, process.platform === "win32" ? "measured checkout" : "measured checkout ");
+  const linked = path.join(dir, "linked checkout");
+  const other = path.join(dir, "other checkout");
+  const git = (cwd, args, extra = {}) => spawnSync("git", args, {
+    cwd, env: { ...env, ...extra }, encoding: "utf8", timeout: 10000, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
+  });
+  const must = (cwd, args, extra = {}) => {
+    const r = git(cwd, args, extra);
+    assert.equal(r.status, 0, String(r.stderr));
+    return r.stdout;
+  };
+  const file = "folder/measured.mjs";
+  const init = (cwd, content) => {
+    fs.mkdirSync(path.join(cwd, "folder"), { recursive: true });
+    must(cwd, ["init", "-q", "--object-format=sha1"]);
+    must(cwd, ["config", "user.name", "Fixture"]);
+    must(cwd, ["config", "user.email", "fixture@example.invalid"]);
+    must(cwd, ["config", "commit.gpgsign", "false"]);
+    must(cwd, ["config", "core.autocrlf", "false"]);
+    fs.writeFileSync(path.join(cwd, file), content);
+    must(cwd, ["add", "--", "."]);
+    must(cwd, ["commit", "-qm", "fixture"]);
+  };
+  const unknown = { commit: null, worktree: "unknown" };
+  try {
+    init(primary, "export const measured = 1;\n");
+    init(other, "export const measured = 99;\n");
+    const baseline = readBenchmarkCheckout(primary, env);
+    assert.match(baseline.commit, /^[a-f0-9]{40}$/);
+    assert.equal(baseline.worktree, "clean");
+    must(primary, ["worktree", "add", "--detach", linked, "HEAD"]);
+    assert.deepEqual(readBenchmarkCheckout(linked, env), baseline);
+    assert.deepEqual(readBenchmarkCheckout(path.join(primary, "folder"), env), unknown);
+    if (process.platform !== "win32") {
+      const alias = path.join(dir, "root alias");
+      fs.symlinkSync(primary, alias, "dir");
+      assert.deepEqual(readBenchmarkCheckout(alias, env), baseline);
+    }
+    fs.writeFileSync(path.join(primary, file), "export const measured = 200;\n");
+    assert.deepEqual(readBenchmarkCheckout(primary, env), { ...baseline, worktree: "dirty" });
+    const alternateTree = { GIT_WORK_TREE: linked };
+    const alternateRepo = { GIT_DIR: path.join(other, ".git"), GIT_WORK_TREE: other };
+    const status = ["status", "--porcelain=v1", "--untracked-files=normal"];
+    // These ordinary Git commands inspect the other trees, not measured bytes.
+    assert.equal(must(primary, status, alternateTree), "");
+    assert.equal(must(primary, ["rev-parse", "HEAD"], alternateTree).trim(), baseline.commit);
+    assert.equal(must(primary, status, alternateRepo), "");
+    assert.notEqual(must(primary, ["rev-parse", "HEAD"], alternateRepo).trim(), baseline.commit);
+    const index = path.join(primary, ".git", "index");
+    const observed = extra => {
+      const before = fs.readFileSync(index);
+      assert.deepEqual(readBenchmarkCheckout(primary, { ...env, ...extra }), unknown);
+      assert.deepEqual(readBenchmarkCheckout(primary, { ...env, ...extra }), unknown);
+      assert.deepEqual(fs.readFileSync(index), before);
+    };
+    observed(alternateTree);
+    observed(alternateRepo);
+    for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+      "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE",
+      "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_IMPLICIT_WORK_TREE", "GIT_QUARANTINE_PATH", "git_work_tree"]) {
+      observed({ [key]: "" });
+    }
+    must(primary, ["config", "--local", "core.worktree", linked]);
+    try {
+      assert.equal(must(primary, status), "");
+      observed({});
+    } finally { must(primary, ["config", "--local", "--unset", "core.worktree"]); }
+    assert.deepEqual(readBenchmarkCheckout(primary, env), { ...baseline, worktree: "dirty" });
+    fs.writeFileSync(path.join(primary, file), "export const measured = 1;\n");
+    assert.deepEqual(readBenchmarkCheckout(primary, env), baseline);
+    assert.deepEqual(readBenchmarkCheckout(linked, env), baseline);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("MIG-0639 native KV diagnostic requires both quiet baselines, complete phases and cold provenance, never global acceptance", () => {
   const base = Array.from({ length: 150 }, (_, i) => ({ kind: ["normal","limit","invalid"][i % 3], cpuMs: 1, status: 200, unexpected: false,
     bytes: 2, bodyHash: createHash("sha256").update("ok").digest("hex"), d1: 0, d1RowsReturned: 0, d1PerQueryRows: [] }));

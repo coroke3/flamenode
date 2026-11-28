@@ -3702,15 +3702,37 @@ export function benchmarkReportProvenance(results, start, end, readVersion, requ
   return { commit, commitAtStart: start.commit, commitAtEnd: end.commit,
     worktreeAtStart: start.worktree, worktreeAtEnd: end.worktree, wrangler,
     reportProvenanceChecksPassed: provenanceFailures.length === 0, provenanceFailures,
-    sourceProvenanceScope: "HEAD, Git status and ordinary index tags observed at start/end with FSMonitor/untracked cache bypassed; not immutable checkout proof" };
+    sourceProvenanceScope: "HEAD, Git status and ordinary index tags observed at start/end after checkout-root and Git redirect checks, with FSMonitor/untracked cache bypassed; not immutable checkout proof" };
 }
 
 // Do not trust a stale FSMonitor hook or cached untracked inventory when
 // certifying the two bounded checkout observations. No config or index writes.
 export function readBenchmarkCheckout(cwd = REPO_ROOT, env = process.env) {
+  const unknown = { commit: null, worktree: "unknown" };
+  // Do not let inherited repository, index or object-store overrides certify
+  // a different checkout. This is deliberately fail-closed, not env mutation.
+  const redirects = new Set([
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE", "GIT_IMPLICIT_WORK_TREE", "GIT_QUARANTINE_PATH",
+  ]);
+  if (Object.keys(env).some(key => redirects.has(key.toUpperCase()))) return unknown;
   const git = (args, options = {}) => spawnSync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", ...args], {
     ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd, env, ...options,
   });
+  try {
+    const root = git(["rev-parse", "--show-toplevel"], { encoding: "buffer" });
+    if (root?.error || root?.status !== 0 || root.signal !== null || !Buffer.isBuffer(root.stdout)) return unknown;
+    // Strip only Git's line terminator, not whitespace belonging to a path.
+    const bytes = root.stdout;
+    if (bytes.length < 2 || bytes[bytes.length - 1] !== 10) return unknown;
+    const end = process.platform === "win32" && bytes[bytes.length - 2] === 13 ? bytes.length - 2 : bytes.length - 1;
+    const rootBytes = bytes.subarray(0, end);
+    const rootPath = rootBytes.toString("utf8");
+    if (!Buffer.from(rootPath, "utf8").equals(rootBytes) || !path.isAbsolute(rootPath)) return unknown;
+    if (fs.realpathSync.native(rootPath) !== fs.realpathSync.native(cwd)) return unknown;
+  } catch { return unknown; }
   return readBenchmarkSourceReceipt(
     () => git(["rev-parse", "HEAD"]),
     () => git(["status", "--porcelain=v1", "--untracked-files=normal"]),
