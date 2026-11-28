@@ -11,7 +11,7 @@ import { spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace,
-  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
+  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
 async function loadReplayWorker(generation, script, body) {
@@ -693,6 +693,82 @@ test("local migrated D1 records per-query result rows and carries them into repl
   } finally {
     await target.close();
   }
+});
+
+test("MIG-0639: cold recorder closes exactly once and preserves the original failure", async () => {
+  const plan = { adminToken: "synthetic" };
+  const spec = { setup: ["warm setup"] };
+  const fixture = { r2: "default", r2Objects: { extra: "object" }, coldSetup: ["cold setup"] };
+  for (const stage of ["open", "default", "extra", "seed", "record", "ordinal", "success"]) {
+    for (const closeFault of [false, true]) {
+      const calls = [];
+      const primary = Error("primary " + stage);
+      const secondary = Error("close failure");
+      const target = {
+        requestOrdinal: stage === "ordinal" ? 2 : 1,
+        setR2: async (body, key) => {
+          calls.push(key === undefined ? "default" : "extra");
+          assert.equal(body, key === undefined ? "default" : "object");
+          if (stage === calls.at(-1)) throw primary;
+        },
+        exec: async setup => {
+          calls.push("seed");
+          assert.equal(setup, fixture.coldSetup);
+          if (stage === "seed") throw primary;
+        },
+        recordForReplay: async request => {
+          calls.push("record");
+          assert.equal(request, spec);
+          if (stage === "record") throw primary;
+          return { rows: 7 };
+        },
+        close: async () => {
+          calls.push("close");
+          if (closeFault) throw secondary;
+        },
+      };
+      const open = async input => {
+        calls.push("open");
+        assert.equal(input, plan);
+        if (stage === "open") throw primary;
+        return target;
+      };
+      const operation = recordColdRecorderResult(open, { plan, spec, fixture }, 17);
+      if (stage === "success" && !closeFault) {
+        assert.deepEqual(await operation, { rows: 7, coldRecorder: { threadId: 17, requestOrdinal: 1 } });
+      } else {
+        await assert.rejects(operation, error => stage === "ordinal" ? error.message === "bench cold recorder was already used" :
+          error === (stage === "success" ? secondary : primary));
+      }
+      const prefix = ["open", "default", "extra", "seed", "record"];
+      const stop = prefix.includes(stage) ? prefix.indexOf(stage) + 1 : prefix.length;
+      assert.deepEqual(calls, [...prefix.slice(0, stop), ...(stage === "open" ? [] : ["close"])]);
+    }
+  }
+  for (const fixture of [undefined, {}]) {
+    let closed = 0;
+    const target = {
+      requestOrdinal: 1,
+      exec: async setup => assert.equal(setup, spec.setup),
+      recordForReplay: async () => ({ rows: 1 }),
+      close: () => { closed++; },
+    };
+    assert.equal((await recordColdRecorderResult(() => target, { plan, spec, fixture }, 2)).rows, 1);
+    assert.equal(closed, 1);
+  }
+  let caught = false;
+  let closed = 0;
+  try {
+    await recordColdRecorderResult(() => ({
+      recordForReplay() { throw null; },
+      close() { closed++; throw Error("secondary"); },
+    }), { plan, spec: {} }, 1);
+  } catch (error) {
+    caught = true;
+    assert.equal(error, null);
+  }
+  assert.equal(caught, true);
+  assert.equal(closed, 1);
 });
 
 test("MIG-0639: cold recorder has a fresh application module graph after parent warm requests", async () => {

@@ -1976,27 +1976,37 @@ async function recordFreshColdRequest(plan, spec, fixture) {
   }
 }
 
-async function runColdRecorderWorker() {
-  let target;
+// Close the acquired recorder exactly once, before a successful receipt can
+// escape. Rollback failure must not replace the original recording failure.
+export async function recordColdRecorderResult(openTarget, data, recorderThreadId) {
+  const target = await openTarget(data.plan);
+  let record;
   try {
-    target = await createInprocTarget(workerData.plan);
-    const { fixture, spec } = workerData;
+    const { fixture, spec } = data;
     if (fixture?.r2 !== undefined) await target.setR2(fixture.r2);
     for (const [key, body] of Object.entries(fixture?.r2Objects ?? {})) await target.setR2(body, key);
     // A scenario may omit its already-applied warm seed from later specs.
     // coldSetup is its complete replacement for the new recorder database.
     const setup = fixture?.coldSetup ?? spec.setup;
     if (setup) await target.exec(setup);
-    const record = await target.recordForReplay(spec);
+    record = await target.recordForReplay(spec);
     if (target.requestOrdinal !== 1) throw new Error("bench cold recorder was already used");
-    record.coldRecorder = { threadId, requestOrdinal: target.requestOrdinal };
-    await target.close();
-    target = null;
+    record.coldRecorder = { threadId: recorderThreadId, requestOrdinal: target.requestOrdinal };
+  } catch (error) {
+    try { await target.close(); } catch {}
+    throw error;
+  }
+  await target.close();
+  return record;
+}
+
+async function runColdRecorderWorker() {
+  try {
+    const record = await recordColdRecorderResult(createInprocTarget, workerData, threadId);
     parentPort.postMessage({ ok: true, record });
   } catch (error) {
     parentPort.postMessage({ ok: false, error: error?.message ?? "unknown recorder error" });
   } finally {
-    if (target) await target.close();
     parentPort.close();
   }
 }
