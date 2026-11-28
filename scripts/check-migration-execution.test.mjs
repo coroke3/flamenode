@@ -510,15 +510,18 @@ test("benchmark dispatch validates exact scenario IDs before measurement", { ski
   // the registry's padded ID / runtime class / title format for selected IDs.
   const stub = `node() {
     if [[ " $* " == *" --dry-run "* ]]; then
+      printf 'DRY_RUN_ARG=%s\\n' "$@" >&2
+      case "\${TEST_DRY_RUN_RESULT:-ok}" in fail) return 17;; empty) return 0;; esac
       local requested="\${!#}"
       case ",$requested," in *,RH-018,*) printf '%s\\n' '  RH-018   S2  GET /api/health';; esac
       case ",$requested," in *,RH-017,*) printf '%s\\n' '  RH-017   S2  GET /api/health/deep';; esac
       printf '%s\\n' '  BASELINE S2  no-op worker route (harness/runtime floor, not a budget item)'
     else
       printf '%s\\n' BENCHMARK_INVOKED
+      printf 'BENCHMARK_ARG=%s\\n' "$@"
     fi
   }`;
-  for (const [only, samples, error] of [
+  for (const [only, samples, error, skipCold = "false", dryRunResult = "ok", expectedStatus = error ? 1 : 0] of [
     ["no-op", "50", /unknown scenario ID: no-op/],
     ["RH-018,S2", "50", /unknown scenario ID: S2/],
     ["RH-018,unknown", "50", /unknown scenario ID: unknown/],
@@ -527,6 +530,14 @@ test("benchmark dispatch validates exact scenario IDs before measurement", { ski
     ["RH-018,,RH-017", "50", /comma-separated scenario IDs/],
     ["RH-018", "49", /Invalid benchmark_samples/],
     ["RH-018", "101", /Invalid benchmark_samples/],
+    ["RH-01", "50", /unknown scenario ID: RH-01/],
+    ["RH-0180", "50", /unknown scenario ID: RH-0180/],
+    ["RH-018.*", "50", /comma-separated scenario IDs/],
+    ["RH-018", "50", /Invalid benchmark_skip_cold/, "yes"],
+    ["RH-018", "50", /unknown scenario ID: RH-018/, "false", "empty"],
+    ["RH-018", "50", null, "false", "fail", 17],
+    ["RH-018", "50", null, "true"],
+    ["RH-018", "", null, ""],
     ["RH-018", "50", null],
     ["BASELINE,RH-018", "100", null],
     ["RH-018, RH-017", "75", null],
@@ -535,16 +546,23 @@ test("benchmark dispatch validates exact scenario IDs before measurement", { ski
     const result = spawnSync("bash", ["-c", `${stub}\n${run}`], {
       encoding: "utf8",
       env: { ...process.env, BENCHMARK_ONLY: only, BENCHMARK_SAMPLES: samples,
-        BENCHMARK_SKIP_COLD: "false", RUNNER_TEMP: "/tmp" },
+        BENCHMARK_SKIP_COLD: skipCold, TEST_DRY_RUN_RESULT: dryRunResult, RUNNER_TEMP: "/tmp" },
     });
-    const label = `only=${JSON.stringify(only)} samples=${samples}`;
+    const label = `only=${JSON.stringify(only)} samples=${samples} skipCold=${skipCold} dryRun=${dryRunResult}`;
     assert.ifError(result.error);
-    assert.equal(result.status, error ? 1 : 0, `${label}: ${result.stderr}`);
-    if (error) {
-      assert.match(result.stderr, error, label);
+    assert.equal(result.status, expectedStatus, `${label}: ${result.stderr}`);
+    if (expectedStatus !== 0) {
+      if (error) assert.match(result.stderr, error, label);
       assert.doesNotMatch(result.stdout, /BENCHMARK_INVOKED/, label);
     } else {
       assert.match(result.stdout, /BENCHMARK_INVOKED/, label);
+      const args = result.stdout.split("\n").filter(line => line.startsWith("BENCHMARK_ARG=")).map(line => line.slice("BENCHMARK_ARG=".length));
+      const selected = only.replaceAll(" ", "");
+      assert.deepEqual(args, ["scripts/benchmark-api-cpu.mjs", "--mode", "wrangler", "--samples", samples || "50",
+        ...(selected ? ["--only", selected] : []), ...(skipCold === "true" ? ["--skip-cold"] : []),
+        "--out", "/tmp/api-cpu-benchmark.json"], label);
+      const dryArgs = result.stderr.split("\n").filter(line => line.startsWith("DRY_RUN_ARG=")).map(line => line.slice("DRY_RUN_ARG=".length));
+      assert.deepEqual(dryArgs, selected ? ["scripts/benchmark-api-cpu.mjs", "--dry-run", "--samples", samples || "50", "--only", selected] : [], label);
     }
   }
 });
