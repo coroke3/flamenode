@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import React from "react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, matchRoutes } from "react-router-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM, VirtualConsole } from "jsdom";
@@ -208,13 +208,108 @@ test("U02a: selected impact preserves CURRENT table detail, zero counts, work ID
   assert.match(zero, /作品への直接参照はありません/);
 });
 
+test("MIG-0732 U02a: server-issued IDs retain exact link identity or render a non-link", () => {
+  // The three destinations have different identity contracts; do not
+  // reject otherwise readable rows or use an impact-specific cap for audit.
+  const cases = [
+    ["mg2", true, true, true],
+    ["a/b+%&=?#", true, true, true],
+    ["日本語😀", true, true, true],
+    ["a".repeat(128), true, true, true],
+    ["a".repeat(129), false, true, true],
+    ["😀".repeat(64), true, true, true],
+    ["😀".repeat(65), false, true, true],
+    [" leading", false, false, true],
+    ["trailing\u3000", false, false, true],
+    [" \t", false, false, false],
+    ["\ud800", false, false, false],
+    ["x\udfff", false, false, false],
+    ["a".repeat(127) + "\ud800", false, false, false],
+    [".", true, true, false],
+    ["..", true, true, false],
+    ["a%2Fb", true, true, false],
+    ["a%2fb", true, true, false],
+    ["a%252Fb", true, true, true],
+    ["a\u0000b", true, true, false],
+    ["a\u007fb", true, true, false],
+  ];
+  const render = data => {
+    const html = renderToStaticMarkup(React.createElement(MemoryRouter, null,
+      React.createElement(AdminXIdMergesContent, { data })));
+    assert.doesNotMatch(html, /name="confirm"|restore_snapshot_json/);
+    return new JSDOM(html, { url: "https://flamenode.test/admin/x-id-merges" });
+  };
+  const link = (row, label) => [...row.querySelectorAll("a")].find(a => a.textContent === label);
+  const checkAudit = (row, id, eligible) => {
+    const a = link(row, "監査");
+    assert.equal(!!a, eligible);
+    if (eligible) {
+      const url = new URL(a.href);
+      assert.equal(url.pathname, "/admin/audit");
+      assert.deepEqual([...url.searchParams.keys()], ["table", "record"]);
+      assert.equal(url.searchParams.get("table"), "x_identity_requests");
+      assert.equal(url.searchParams.get("record"), id);
+    } else assert.match(row.textContent, /監査リンクを表示できません/);
+  };
+  const requestDom = render({ ...requests, selectedImpactId: "", requests: cases.map(([id]) =>
+    ({ ...merge, id, impact: [], preview: [] })) });
+  try {
+    const rows = [...requestDom.window.document.querySelectorAll("tbody tr")];
+    assert.equal(rows.length, cases.length);
+    for (let i = 0; i < cases.length; i++) {
+      const [id, impactEligible, auditEligible] = cases[i];
+      const a = link(rows[i], "影響範囲を確認");
+      assert.equal(!!a, impactEligible);
+      if (impactEligible) {
+        const url = new URL(a.href);
+        assert.equal(url.pathname, "/admin/x-id-merges");
+        assert.deepEqual([...url.searchParams.keys()], ["impact"]);
+        assert.equal(url.searchParams.get("impact"), id);
+        assert.equal(url.searchParams.get("impact").trim().slice(0,128), id);
+      } else assert.match(rows[i].textContent, /影響範囲リンクを表示できません/);
+      checkAudit(rows[i], id, auditEligible);
+      assert.match(rows[i].textContent, /@alice.*@bob/);
+    }
+  } finally { requestDom.window.close(); }
+  const revertDom = render({ ...reverts, reverts: cases.map(([id]) => ({ ...revert, id })) });
+  try {
+    const rows = [...revertDom.window.document.querySelectorAll("tbody tr")];
+    assert.equal(rows.length, cases.length);
+    for (let i = 0; i < cases.length; i++) {
+      const [id,,auditEligible] = cases[i];
+      checkAudit(rows[i], id, auditEligible);
+      assert.match(rows[i].textContent, /復元情報あり/);
+    }
+  } finally { revertDom.window.close(); }
+  const previewDom = render({ ...requests, requests: [{ ...merge, preview: cases.map(([id],i) =>
+    ({ ...merge.preview[0], id, title: "Work " + i })) }] });
+  try {
+    const rows = [...previewDom.window.document.querySelectorAll('section[aria-label="統合前の確認"] tbody tr')];
+    assert.equal(rows.length, cases.length);
+    for (let i = 0; i < cases.length; i++) {
+      const [id,,,videoEligible] = cases[i];
+      const a = link(rows[i], "Work " + i);
+      assert.equal(!!a, videoEligible);
+      assert.ok(rows[i].textContent.includes("Work " + i));
+      if (videoEligible) {
+        const url = new URL(a.href);
+        assert.equal(url.pathname, "/admin/videos/" + encodeURIComponent(id));
+        // Check the router's parameter decoding, not registration/mount of the target route.
+        const matches = matchRoutes([{ path: "/admin/videos/:id" }], url.pathname);
+        assert.equal(matches?.[0].params.id, id);
+      } else assert.match(rows[i].textContent, /作品リンクを表示できません/);
+    }
+  } finally { previewDom.window.close(); }
+});
+
 test("MIG-0732 U02a: explicit authorization loss clears mounted X merge data on refresh and navigation", async () => {
   const privateLabel = "PRIVATE_MERGE_PREVIEW";
   const privateSnapshot = {
     ...requests,
     requests: [{
       ...merge, source_name: privateLabel,
-      preview: [{ ...merge.preview[0], title: privateLabel + "_VIDEO" }],
+      preview: [{ ...merge.preview[0], title: privateLabel + "_VIDEO" },
+        { ...merge.preview[0], id: "\ud800", title: privateLabel + "_UNLINKABLE" }],
     }],
   };
   // JSDOM does not implement full-document location.assign; the route still
@@ -284,6 +379,9 @@ test("MIG-0732 U02a: explicit authorization loss clears mounted X merge data on 
       response = () => json(200, privateSnapshot);
       await render(0);
       assert.match(target.textContent, /PRIVATE_MERGE_PREVIEW_VIDEO/);
+      assert.match(target.textContent, /PRIVATE_MERGE_PREVIEW_UNLINKABLE/);
+      assert.match(target.textContent, /作品リンクを表示できません/);
+      assert.ok(![...target.querySelectorAll("a")].some(a => a.textContent === privateLabel + "_UNLINKABLE"));
       assert.ok(observedTables.size > 0, "mounted merge tables register scroll observers");
       response = () => json(503, {});
       await render(1);

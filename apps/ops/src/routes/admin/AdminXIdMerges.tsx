@@ -15,8 +15,28 @@ function time(value: number | null): string {
     ? new Date(value * 1000).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })
     : "—";
 }
-function mergePath(id: string): string {
-  return "/admin/x-id-merges?impact=" + encodeURIComponent(id);
+// Do not silently normalize a persisted ID into a different destination.
+function mergePath(id: string): string | undefined {
+  if (!id || id !== id.trim() || id.length > 128) return undefined;
+  try { return "/admin/x-id-merges?impact=" + encodeURIComponent(id); }
+  catch { return undefined; }
+}
+function auditPath(id: string): string | undefined {
+  if (!id || id !== id.trim()) return undefined;
+  try { return "/admin/audit?table=x_identity_requests&record=" + encodeURIComponent(id); }
+  catch { return undefined; }
+}
+function videoPath(id: string): string | undefined {
+  // Dot segments and literal encoded slashes cannot reliably preserve router identity.
+  if (!id || id === "." || id === ".." || /%2f/i.test(id) || /[\u0000-\u001f\u007f]/.test(id)) return undefined;
+  try { return "/admin/videos/" + encodeURIComponent(id); }
+  catch { return undefined; }
+}
+function MergeAuditLink({ id }: { id: string }): React.ReactElement {
+  const href = auditPath(id);
+  return href
+    ? <OpsLink href={href} className="fn-btn fn-btn-ghost fn-btn-sm">監査</OpsLink>
+    : <span className="fn-muted fn-text-sm">監査リンクを表示できません</span>;
 }
 export function AdminXIdMerges(): React.ReactElement {
   const [params] = useSearchParams();
@@ -91,9 +111,11 @@ function MergeImpactPreview({ row }: { row: AdminXMergeRequestRow }): React.Reac
             item.interaction_rows > 0 ? "リアクション " + item.interaction_rows : "",
             item.moderation_rows > 0 ? "審査案件 " + item.moderation_rows : "",
           ].filter(Boolean);
+          const href = videoPath(item.id);
           return <tr key={item.id}>
             <td>
-              <OpsLink href={"/admin/videos/" + encodeURIComponent(item.id)}>{item.title || item.id}</OpsLink>
+              {href ? <OpsLink href={href}>{item.title || item.id}</OpsLink> :
+                <><span>{item.title || item.id}</span><div className="fn-muted fn-text-sm">作品リンクを表示できません</div></>}
               <div className="fn-muted" style={{ fontSize: 11 }}>{item.id}</div>
             </td>
             <td>{changes.length ? changes.join(" / ") : "関連参照"}</td>
@@ -112,12 +134,14 @@ function MergeRequestList({ data }: { data: AdminXIdMergesResponse }): React.Rea
       <tbody>{data.requests.map(row => {
         const canPreview = !!row.source_x_user_id && (row.status === "pending" || row.status === "approved");
         const changedImpact = row.impact.filter(item => item.count > 0);
+        const previewHref = canPreview && row.id !== data.selectedImpactId ? mergePath(row.id) : undefined;
         return <tr key={row.id}>
           <td><span className="fn-badge">{row.status}</span></td>
           <td><div>@{row.source_x_user_id ?? "?"} → @{row.target_x_user_id ?? "?"}</div>
             <span className="fn-muted fn-text-sm">{row.source_name ?? "?"} → {row.target_name ?? "?"}</span></td>
           <td>{canPreview && row.id !== data.selectedImpactId ?
-            <OpsLink href={mergePath(row.id)} className="fn-btn fn-btn-ghost fn-btn-sm">影響範囲を確認</OpsLink> :
+            (previewHref ? <OpsLink href={previewHref} className="fn-btn fn-btn-ghost fn-btn-sm">影響範囲を確認</OpsLink> :
+              <span className="fn-muted fn-text-sm">影響範囲リンクを表示できません</span>) :
             row.impact.length ? <details>
               <summary>{row.impact.reduce((sum, item) => sum + item.count, 0).toLocaleString()} 行 / {changedImpact.length ? changedImpact.map(item => `${item.label}: ${item.count}`).join(" / ") : "影響行はありません。"}</summary>
               <ul style={{ margin: "6px 0 0", paddingLeft: 16, fontSize: 12 }}>
@@ -128,7 +152,7 @@ function MergeRequestList({ data }: { data: AdminXIdMergesResponse }): React.Rea
             {row.status === "done" && row.revert_deadline_at ? <div className="fn-muted fn-text-sm">差し戻し期限: {time(row.revert_deadline_at)}</div> : null}
           </td>
           <td>{time(row.updated_at)}</td>
-          <td><OpsLink href={"/admin/audit?table=x_identity_requests&record=" + encodeURIComponent(row.id)} className="fn-btn fn-btn-ghost fn-btn-sm">監査</OpsLink></td>
+          <td><MergeAuditLink id={row.id} /></td>
         </tr>;
       })}
       {!data.requests.length ? <tr><td colSpan={5}>統合申請はありません。</td></tr> : null}
@@ -146,7 +170,7 @@ function MergeRevertList({ data }: { data: AdminXIdMergesResponse }): React.Reac
           <td className="fn-mono">{row.parent_request_id ?? "—"}</td>
           <td>{time(row.revert_deadline_at)}{row.revert_deadline_at != null && row.revert_deadline_at < data.now ? "（期限切れ）" : ""}</td>
           <td>{row.has_restore_snapshot ? "復元情報あり" : "復元情報なし"}</td>
-          <td><OpsLink href={"/admin/audit?table=x_identity_requests&record=" + encodeURIComponent(row.id)} className="fn-btn fn-btn-ghost fn-btn-sm">監査</OpsLink></td>
+          <td><MergeAuditLink id={row.id} /></td>
         </tr>
       )}
       {!data.reverts.length ? <tr><td colSpan={5}>差し戻し申請はありません。</td></tr> : null}
