@@ -140,14 +140,42 @@ export function planLegacyImportVideoCacheInvalidation(input: LegacyImportVideoC
   const {
     videoId, beforeYoutubeId, afterYoutubeId, beforeEventIds, afterEventIds, remainingCacheCalls,
   } = input;
-  const validId = (id: unknown): id is string => typeof id === "string" && id.length > 0;
+  // Cache keys must be encodable without replacing an identifier's spelling.
+  // Keep the scan compatible with the ES2022 library target.
+  const validId = (id: unknown): id is string => {
+    if (typeof id !== "string" || id.length === 0 || id.length > MAX_LEGACY_IMPORT_STEP_BYTES) return false;
+    for (let i = 0; i < id.length; i++) {
+      const unit = id.charCodeAt(i);
+      if (unit >= 0xd800 && unit <= 0xdbff) {
+        if (++i >= id.length) return false;
+        const low = id.charCodeAt(i);
+        if (low < 0xdc00 || low > 0xdfff) return false;
+      } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+        return false;
+      }
+    }
+    return true;
+  };
   const maxEvents = MAX_LEGACY_VIDEO_EVENTS_PER_VIDEO + 1; // primary plus relations
+  // Array.every skips holes; collect only the validated own indexed values.
+  // Do not depend on an input array's iterator when building the deletion set.
+  const collectEventIds = (ids: unknown): string[] | null => {
+    if (!Array.isArray(ids) || ids.length > maxEvents) return null;
+    const out: string[] = [];
+    for (let i = 0; i < ids.length; i++) {
+      if (!Object.prototype.hasOwnProperty.call(ids, i)) return null;
+      const id: unknown = ids[i];
+      if (!validId(id)) return null;
+      out.push(id);
+    }
+    return out;
+  };
+  const beforeIds = collectEventIds(beforeEventIds);
+  const afterIds = collectEventIds(afterEventIds);
   if (!validId(videoId) ||
       (beforeYoutubeId !== null && !validId(beforeYoutubeId)) ||
       (afterYoutubeId !== null && !validId(afterYoutubeId)) ||
-      !Array.isArray(beforeEventIds) || !Array.isArray(afterEventIds) ||
-      beforeEventIds.length > maxEvents || afterEventIds.length > maxEvents ||
-      !beforeEventIds.every(validId) || !afterEventIds.every(validId) ||
+      beforeIds === null || afterIds === null ||
       !Number.isSafeInteger(remainingCacheCalls) || remainingCacheCalls < 0 ||
       remainingCacheCalls > LEGACY_IMPORT_CACHE_API_MAX_CALLS ||
       new TextEncoder().encode(JSON.stringify(input)).byteLength > MAX_LEGACY_IMPORT_STEP_BYTES) {
@@ -155,7 +183,7 @@ export function planLegacyImportVideoCacheInvalidation(input: LegacyImportVideoC
   }
   const videoIds = [...new Set([videoId, beforeYoutubeId, afterYoutubeId]
     .filter((id): id is string => id !== null))];
-  const eventIds = [...new Set([...beforeEventIds, ...afterEventIds])];
+  const eventIds = [...new Set([...beforeIds, ...afterIds])];
   const keys = [...new Set([
     ...videoIds.map((id) => `videos/${id}.json`),
     ...eventIds.flatMap(eventSnapshotCacheKeys),

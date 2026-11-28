@@ -676,6 +676,84 @@ test("MIG-0645 U02at video cache budget: exact 50, one above, existing call cons
   assert.equal(deletes, 50, "rejected or unexecuted plans never delete");
 });
 
+test("MIG-0645 U02at cache plan rejects unencodable IDs and non-own event slots before effects", async () => {
+  const fixture = manifestBucket();
+  const deleted = [];
+  const effects = createLegacyImportEventEffects(fixture.bucket, () => ({
+    async delete(url) { deleted.push(url); return true; },
+  }));
+  const base = {
+    videoId: "video-1", beforeYoutubeId: null, afterYoutubeId: null,
+    beforeEventIds: [], afterEventIds: [], remainingCacheCalls: 50,
+  };
+  const atLocations = (id) => [
+    { ...base, videoId: id },
+    { ...base, beforeYoutubeId: id },
+    { ...base, afterYoutubeId: id },
+    { ...base, beforeEventIds: [id] },
+    { ...base, afterEventIds: [id] },
+  ];
+  const invalid = (input) => {
+    assert.throws(() => planLegacyImportVideoCacheInvalidation(input), /^Error: legacy_import_video_cache_plan_invalid$/);
+    assert.throws(() => effects.prepareVideoCacheInvalidation(input), /^Error: legacy_import_video_cache_plan_invalid$/);
+  };
+  for (const id of ["\ud800", "\udfff", "\ud800A", "A\udc00", "\ud800\ud800", "\udc00\ud800", "\ud83d\ude00\ud800", "\udfff\ud83d\ude00"]) {
+    for (const input of atLocations(id)) invalid(input);
+  }
+  const inherited = new Array(1);
+  Object.setPrototypeOf(inherited, Object.assign(Object.create(Array.prototype), { 0: "inherited" }));
+  for (const ids of [new Array(1), [, "tail"], ["head", ,], ["head", , "tail"], inherited]) {
+    invalid({ ...base, beforeEventIds: ids });
+    invalid({ ...base, afterEventIds: ids });
+  }
+  assert.deepEqual(deleted, []);
+  assert.equal(fixture.reads(), 0);
+  assert.equal(fixture.attempts.length, 0);
+
+  // Valid values keep their exact spelling and all keys remain representable.
+  for (const id of ["ascii", "é", "𠮷", "😀", "e\u0301", "\ufffd", "a\u0000b", "a/b?#%", "undefined", "constructor", "__proto__", " a ", "a:b"]) {
+    const inputs = atLocations(id);
+    for (let i = 0; i < inputs.length; i++) {
+      const input = inputs[i];
+      const plan = planLegacyImportVideoCacheInvalidation(input);
+      const expected = i === 0
+        ? ["videos/" + id + ".json"]
+        : i <= 2
+          ? ["videos/video-1.json", "videos/" + id + ".json"]
+          : ["videos/video-1.json", eventComposedObjectKey(id), eventBaseObjectKey(id), eventSlotsObjectKey(id), eventReleaseObjectKey(id)];
+      assert.deepEqual(plan.keys, expected);
+      assert.equal(plan.requiredDeletes, expected.length);
+      assert.equal(plan.fitsBudget, true);
+      assert.doesNotThrow(() => plan.keys.map(publicJsonCacheUrl));
+      assert.equal(effects.prepareVideoCacheInvalidation(input).status, "ready");
+    }
+  }
+  const misleading = ["actual"];
+  Object.defineProperty(misleading, Symbol.iterator, {
+    value: function* () { yield "fabricated"; },
+  });
+  const indexedPlan = planLegacyImportVideoCacheInvalidation({ ...base, beforeEventIds: misleading });
+  assert.deepEqual(indexedPlan.keys, [
+    "videos/video-1.json", eventComposedObjectKey("actual"), eventBaseObjectKey("actual"),
+    eventSlotsObjectKey("actual"), eventReleaseObjectKey("actual"),
+  ]);
+
+  const events = Array.from({ length: 12 }, (_, i) => "event-" + i);
+  for (const [aliases, count, fit] of [
+    [[null, null], 49, true], [["old", null], 50, true], [["old", "new"], 51, false],
+  ]) {
+    const input = { ...base, beforeYoutubeId: aliases[0], afterYoutubeId: aliases[1], beforeEventIds: events };
+    const plan = planLegacyImportVideoCacheInvalidation(input);
+    assert.equal(plan.requiredDeletes, count);
+    assert.equal(plan.keys.length, count);
+    assert.equal(plan.fitsBudget, fit);
+    assert.equal(effects.prepareVideoCacheInvalidation(input).status, fit ? "ready" : "blocked");
+  }
+  assert.deepEqual(deleted, []);
+  assert.equal(fixture.reads(), 0);
+  assert.equal(fixture.attempts.length, 0);
+});
+
 test("MIG-0645 U02 apply Hono: authenticated request DB and owner reach exactly one step, then R2 advances", async () => {
   const { bucket, record } = previewBucket();
   const { credential, form } = await createApplyCredential(bucket);
