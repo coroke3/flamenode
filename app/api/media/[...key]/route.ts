@@ -31,9 +31,13 @@ export async function GET(
     env = getEnv();
   } catch (error) {
     if (!(error instanceof CloudflareBindingsUnavailableError)) throw error;
-    console.error("[public-media] runtime bindings unavailable", {
-      missing: error.missing,
-    });
+    try {
+      console.error("[public-media] runtime bindings unavailable", {
+        missing: error.missing,
+      });
+    } catch {
+      // Diagnostics must not replace the fixed binding-outage response.
+    }
     return new Response("Storage temporarily unavailable", {
       status: 503,
       headers: UNAVAILABLE_HEADERS,

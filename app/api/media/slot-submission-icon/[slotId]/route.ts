@@ -40,9 +40,13 @@ export async function GET(
     env = getEnv();
   } catch (error) {
     if (!(error instanceof CloudflareBindingsUnavailableError)) throw error;
-    console.error("[slot-submission-icon] runtime bindings unavailable", {
-      missing: error.missing,
-    });
+    try {
+      console.error("[slot-submission-icon] runtime bindings unavailable", {
+        missing: error.missing,
+      });
+    } catch {
+      // Diagnostics must not replace the fixed binding-outage response.
+    }
     return new Response("Media access check unavailable", {
       status: 503,
       headers: UNAVAILABLE_HEADERS,
