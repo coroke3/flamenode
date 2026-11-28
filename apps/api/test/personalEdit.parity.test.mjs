@@ -947,6 +947,108 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("U01b2: stage option overflow fails closed on the affected page, including inactive legacy rows", async () => {
+    const event = "zzstage-overflow";
+    const addEvent = sqlite.prepare("INSERT INTO events (id, title, visibility_status, allow_user_video_event_links, entry_start_time) VALUES (?, ?, 'public', 1, 1)");
+    const addQuestion = sqlite.prepare("INSERT INTO event_custom_questions (id, event_id, question_key, label, sort_order, is_active, required) VALUES (?, ?, ?, 'Stage', ?, ?, ?)");
+    const removeLast = sqlite.prepare("DELETE FROM event_custom_questions WHERE id = 'u-stage-last'");
+    const addLast = () => addQuestion.run("u-stage-last", event, "stage_permission_last", 100, 1, 1);
+    const request = formUrl("ed-own1");
+    const readOnly = (response) => {
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: response.stats.statements, batches: response.stats.batches, writes: response.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+      assert.ok(response.stats.maxBinds <= 4);
+      assert.ok(Buffer.byteLength(response.text) <= 64 * 1024);
+    };
+    const denied = (response) => {
+      assert.equal(response.status, 503);
+      assert.deepEqual(response.body, { error: "unavailable" });
+      readOnly(response);
+    };
+    const complete = (response) => {
+      assert.equal(response.status, 200);
+      assert.equal(response.body.kind, "ready");
+      const option = response.body.eventOptions.find((row) => row.id === event);
+      assert.ok(option);
+      const stage = JSON.parse(option.video_form_settings_json).stage_permissions;
+      assert.equal(stage.length, 100);
+      assert.equal(stage[99].id, "stage_permission_99");
+      assert.equal(stage[99].enabled, true);
+      assert.equal(stage[99].required, true);
+      readOnly(response);
+    };
+    addEvent.run(event, "Legacy stage options");
+    try {
+      for (let i = 0; i < 100; i++) {
+        addQuestion.run("u-stage-" + i, event, i === 0 ? "stage_permission" : "stage_permission_" + i, i, i === 99 ? 1 : 0, 1);
+      }
+      // These are not canonical stage keys. Keep them inactive so they are not general question candidates.
+      for (const [i, key] of ["stageXpermission_0", "STAGE_PERMISSION_0", "stage_permissionX"].entries()) {
+        addQuestion.run("u-stage-impostor-" + i, event, key, i, 0, 0);
+      }
+      complete(await call(request, "tok-alice"));
+      addLast();
+      denied(await call(request, "tok-alice"));
+      const stranger = await call(formUrl("ed-none"), "tok-bob");
+      assert.equal(stranger.status, 200);
+      assert.deepEqual(stranger.body, { kind: "no_access" });
+      assert.equal((await call(formUrl("no-such-video"), "tok-alice")).status, 404);
+
+      // On continuation, only the selected option set is examined. The late event must not poison page zero,
+      // but its required field must never disappear from a successful later page.
+      for (let i = 0; i < 101; i++) addEvent.run("zstagepage" + String(i).padStart(3, "0"), "Page");
+      const first = await call(request, "tok-alice");
+      assert.equal(first.status, 200);
+      assert.equal(first.body.truncated, true);
+      assert.equal(first.body.nextOffset, 100);
+      assert.equal(first.body.eventOptions.some((row) => row.id === event), false);
+      readOnly(first);
+      const next = formUrl("ed-own1", undefined, first.body.nextOffset, first.body.readScope, first.body.optionsSnapshotAt);
+      denied(await call(next, "tok-alice"));
+      removeLast.run();
+      complete(await call(next, "tok-alice"));
+
+      // A missing, duplicate or invalid scalar receipt cannot be treated as a complete list.
+      for (const fault of ["missing", "duplicate", "string", "invalid", "null"]) {
+        const d1 = createD1(sqlite);
+        const prepare = d1.prepare;
+        let intercepted = 0;
+        d1.prepare = (sql) => {
+          const statement = prepare(sql);
+          if (!sql.includes("'stage_overflow' AS k")) return statement;
+          const bind = statement.bind;
+          return {
+            ...statement,
+            bind(...values) {
+              const bound = bind(...values);
+              return {
+                ...bound,
+                async all() {
+                  const result = await bound.all();
+                  const receipt = result.results.filter(row => row.k === "stage_overflow");
+                  assert.equal(receipt.length, 1);
+                  assert.deepEqual(JSON.parse(receipt[0].j), { truncated: 0 });
+                  intercepted++;
+                  const results = result.results.filter(row => row.k !== "stage_overflow");
+                  if (fault === "duplicate") results.push(receipt[0], receipt[0]);
+                  if (fault === "string") results.push({ k: "stage_overflow", j: '{"truncated":"0"}' });
+                  if (fault === "invalid") results.push({ k: "stage_overflow", j: '{"truncated":2}' });
+                  if (fault === "null") results.push({ k: "stage_overflow", j: "null" });
+                  return { ...result, results };
+                },
+              };
+            },
+          };
+        };
+        denied(await call(next, "tok-alice", { d1 }));
+        assert.equal(intercepted, 1, fault);
+      }
+    } finally {
+      sqlite.prepare("DELETE FROM event_custom_questions WHERE event_id = ?").run(event);
+      sqlite.prepare("DELETE FROM events WHERE id = ? OR id LIKE 'zstagepage%'").run(event);
+    }
+  });
+
   test("read-only: no D1 write and no cookie on any edit endpoint; response summary (informational)", () => {
     const summary = Object.fromEntries(
       Object.entries(stats).map(([endpoint, list]) => [

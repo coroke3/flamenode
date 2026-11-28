@@ -22,7 +22,7 @@ import {
   takeWithinBytes,
   type ArmRows,
 } from "../entry/rows.ts";
-import { candidateArms, customQuestionArm, softwareArms, stageQuestionArm } from "../entry/sql.ts";
+import { candidateArms, customQuestionArm, MAX_STAGE_QUESTIONS_PER_EVENT, softwareArms, stageQuestionArm } from "../entry/sql.ts";
 import { buildAccessContext, decideEditPage, editReadScopeOf, normalizePrivilegeMode, pageEventIds } from "./access.ts";
 import { approvedIdsJson, editDataOf, editStatementSql, parseDataRows, type VideoRow } from "./data.ts";
 
@@ -41,9 +41,9 @@ export const MAX_FORM_CUSTOM_ANSWERS = 100;
 const MAX_FORM_ATTACHED_EVENTS = 100;
 /**
  * Every arm is bounded: access arms 204 (video 1, vevent 100, staff 100, mine 1, pol 2) + accepting 100 + attached 100
- * + questions 200 + stage settings 200 + answers 101 + stage question / answer rows 10 + software 160 + icon 49 + channel 49 + one overflow receipt.
+ * + questions 200 + stage settings 200 + answers 101 + stage question / answer rows 10 + software 160 + icon 49 + channel 49 + two overflow receipts.
  */
-const MAX_FORM_ROWS = 1201;
+const MAX_FORM_ROWS = 1202;
 
 interface OptionRow {
   id: string;
@@ -118,6 +118,13 @@ function formExtra() {
       `SELECT 'att_overflow' AS k, json_object('truncated', EXISTS (SELECT 1 FROM att_probe LIMIT 1 OFFSET ${MAX_FORM_ATTACHED_EVENTS})) AS j`,
       questions.sql,
       stage.sql,
+      // The shared stage arm intentionally returns at most 100 rows per event. Probe only the existence
+      // of the next row in the same option set and statement; never silently expose a partial settings list.
+      `SELECT 'stage_overflow' AS k, json_object('truncated', EXISTS (
+         SELECT 1 FROM opt e WHERE EXISTS (
+           SELECT 1 FROM event_custom_questions
+           WHERE event_id = e.id AND ${STAGE_PERMISSION_KEY_SQL}
+           LIMIT 1 OFFSET ${MAX_STAGE_QUESTIONS_PER_EVENT}))) AS j`,
       // initialCustomAnswers: the video's answers to the active general questions of the option events
       `SELECT 'ans' AS k, json_object('event_id', q.event_id, 'question_key', q.question_key, 'answer_text', q.answer_text, 'answer_json', q.answer_json) AS j FROM (
          SELECT a.event_id AS event_id, c.question_key AS question_key, a.answer_text AS answer_text, a.answer_json AS answer_json
@@ -256,6 +263,12 @@ export const personalEditFormOptionsRoutes = new Hono<AppEnv>().get("/:id/form-o
     throw new Error("form_attached_overflow_invalid");
   }
   const attachedOptionsTruncated = overflowRows[0].truncated === 1;
+
+  const stageOverflow = armOf<{ truncated: number }>(arms, "stage_overflow");
+  if (stageOverflow.length !== 1 || (stageOverflow[0]?.truncated !== 0 && stageOverflow[0]?.truncated !== 1)) {
+    throw new Error("form_stage_overflow_invalid");
+  }
+  if (stageOverflow[0].truncated === 1) throw new Error("form_stage_options_read_limit_exceeded");
 
   const accepting = armOf<OptionRow>(arms, "acc");
   // ALL attached events come first on page 0 (so a byte cut never drops them), each exactly once. Accepting rows that are
