@@ -223,16 +223,26 @@ const REVERT_PARENT_TRIM_CHARS =
   "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003" +
   "\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
 
+// A raw SQLite key may decode to a different JS string (legacy malformed UTF-8).
+// Fuse only losslessly printable ASCII keys. For other storage, retain CURRENT's
+// exact post-decode parent lookup after the authoritative child checks.
+const REVERT_PARENT_PAIR_KEY_SAFE_SQL = `typeof(child.parent_request_id) = 'text'
+  AND child.parent_request_id NOT GLOB '*[^ -~]*'
+  AND length(CAST(child.parent_request_id AS BLOB)) = length(child.parent_request_id)
+  AND instr(child.parent_request_id, char(0)) = 0`;
+
 const REVERT_REQUEST_PAIR_SQL = `WITH requested_revert AS (
   ${X_IDENTITY_REQUEST_SELECT_SQL}
 )
-SELECT 'request' AS row_kind, requested_revert.* FROM requested_revert
+SELECT 'request' AS row_kind,
+  CASE WHEN ${REVERT_PARENT_PAIR_KEY_SAFE_SQL} THEN 1 ELSE 0 END AS pair_key_safe,
+  child.* FROM requested_revert AS child
 UNION ALL
-SELECT 'parent' AS row_kind, ${X_IDENTITY_REQUEST_COLUMNS.map((column) => `parent.${column}`).join(", ")}
+SELECT 'parent' AS row_kind, 1 AS pair_key_safe, ${X_IDENTITY_REQUEST_COLUMNS.map((column) => `parent.${column}`).join(", ")}
 FROM requested_revert AS child
 JOIN x_identity_requests AS parent ON parent.id = child.parent_request_id
 WHERE child.request_type = 'revert_merge'
-  AND typeof(child.parent_request_id) = 'text'
+  AND (${REVERT_PARENT_PAIR_KEY_SAFE_SQL})
   AND trim(child.parent_request_id, ?) <> ''
   AND (
     typeof(child.revert_deadline_at) = 'integer'
@@ -245,7 +255,16 @@ WHERE child.request_type = 'revert_merge'
   AND child.revert_deadline_at >= ?
 LIMIT 2`;
 
-type RevertRequestPairRow = MergeRequestRow & { row_kind: "request" | "parent" };
+type RevertRequestPairRow = MergeRequestRow & {
+  row_kind: "request" | "parent";
+  pair_key_safe: 0 | 1;
+};
+
+type RevertRequestPair = {
+  request: MergeRequestRow | null;
+  parentRequest: MergeRequestRow | null;
+  parentKeySafe: boolean;
+};
 
 function unavailableReceipt(): Error {
   return new Error("x_identity_receipt_unavailable");
@@ -292,20 +311,29 @@ function snapshotXIdentityRequestRow(candidate: unknown): MergeRequestRow {
 function snapshotRevertRequestPair(
   result: unknown,
   id: string,
-): { request: MergeRequestRow | null; parentRequest: MergeRequestRow | null } {
+): RevertRequestPair {
   let request: MergeRequestRow | null = null;
   let parentRequest: MergeRequestRow | null = null;
+  let parentKeySafe = false;
   for (const candidate of snapshotReceiptRows(result)) {
     const kind = ownReceiptValue(candidate, "row_kind");
+    const keySafe = ownReceiptValue(candidate, "pair_key_safe");
+    if (keySafe !== 0 && keySafe !== 1) throw unavailableReceipt();
     const row = snapshotXIdentityRequestRow(candidate);
-    if (kind === "request" && request === null && row.id === id) request = row;
-    else if (kind === "parent" && parentRequest === null) parentRequest = row;
-    else throw unavailableReceipt();
+    if (kind === "request" && request === null && row.id === id) {
+      request = row;
+      parentKeySafe = keySafe === 1;
+    } else if (kind === "parent" && parentRequest === null && keySafe === 1) {
+      parentRequest = row;
+    } else throw unavailableReceipt();
   }
-  if (parentRequest && (!request || parentRequest.id !== request.parent_request_id)) {
+  if (parentKeySafe && (typeof request?.parent_request_id !== "string" || /[^ -~]/.test(request.parent_request_id))) {
     throw unavailableReceipt();
   }
-  return { request, parentRequest };
+  if (parentRequest && (!request || !parentKeySafe || parentRequest.id !== request.parent_request_id)) {
+    throw unavailableReceipt();
+  }
+  return { request, parentRequest, parentKeySafe };
 }
 
 function snapshotSingleRequest(candidate: unknown, id: string): MergeRequestRow | null {
@@ -332,7 +360,7 @@ async function loadRevertRequestPair(
   rawDb: D1Database,
   id: string,
   lookupStartedAt: number,
-): Promise<{ request: MergeRequestRow | null; parentRequest: MergeRequestRow | null }> {
+): Promise<RevertRequestPair> {
   // Separate tagged rows avoid wrapping two legacy snapshots in a single
   // potentially oversized D1 string. Each row retains the existing projection.
   const result = await rawDb.prepare(REVERT_REQUEST_PAIR_SQL)
@@ -554,7 +582,7 @@ adminXIdMergeRoutes.post("/reverts/:id/approve", async (c) => {
   if (confirm !== "REVERT") return fail(c, 400, "確認文字列 REVERT が必要です。");
 
   const lookupStartedAt = Math.floor(Date.now() / 1000);
-  const { request, parentRequest: preloadedParent } = await loadRevertRequestPair(
+  const { request, parentRequest: preloadedParent, parentKeySafe } = await loadRevertRequestPair(
     c.env.DB, id, lookupStartedAt,
   );
   if (!request || request.request_type !== "revert_merge") {
@@ -575,9 +603,10 @@ adminXIdMergeRoutes.post("/reverts/:id/approve", async (c) => {
 
   // A backwards wall-clock adjustment can make a row valid at the
   // authoritative post-read deadline check even if SQL skipped its parent.
-  // Retain the original lookup in that exceptional case, not a false 404.
+  // Retain the original lookup in that exceptional case, and for raw keys
+  // whose decoded spelling is not proven lossless by the paired SQL receipt.
   const parentRequest = preloadedParent ?? (
-    request.revert_deadline_at !== null && request.revert_deadline_at < lookupStartedAt
+    !parentKeySafe || (request.revert_deadline_at !== null && request.revert_deadline_at < lookupStartedAt)
       ? await loadXIdentityRequest(c.env.DB, request.parent_request_id!)
       : null
   );

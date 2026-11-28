@@ -655,6 +655,64 @@ if (runUnderRootTsx(import.meta.url)) {
     hon.sqlite.close();
   });
 
+  test("MIG-0644 SA-097 parent lookup preserves the decoded CURRENT key", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const rawIds = [
+      ["ASCII", Buffer.from("pair-ascii"), true],
+      ["Unicode", Buffer.from("pair-日本"), false],
+      ["BOM", Buffer.from("\ufeffpair-bom"), false],
+      ["malformed", Buffer.from([112, 97, 105, 114, 45, 255, 120]), false],
+      ["truncated", Buffer.from([112, 97, 105, 114, 45, 226, 130]), false],
+      ["NUL", Buffer.from([112, 97, 105, 114, 45, 0, 120]), false],
+    ];
+    for (const [label, raw, keySafe] of rawIds) {
+      for (const decoy of [false, true]) {
+        const cur = createSide(), hon = createSide();
+        try {
+          let decodedKey, sameBytes;
+          for (const side of [cur, hon]) {
+            side.sqlite.prepare("INSERT INTO x_identity_requests (id, request_type, requested_by_auth_user_id, source_x_user_id, target_x_user_id, restore_snapshot_json, status, requested_at, updated_at) VALUES (CAST(? AS TEXT), 'merge', 'u_root', 'alice_x', 'orph_x', '{}', 'done', ?, ?)")
+              .run(raw, now, now);
+            side.sqlite.prepare("INSERT INTO x_identity_requests (id, request_type, requested_by_auth_user_id, parent_request_id, revert_deadline_at, status, requested_at, updated_at) VALUES ('pair-child', 'revert_merge', 'u_root', CAST(? AS TEXT), ?, 'pending', ?, ?)")
+              .run(raw, now + 3600, now, now);
+            const key = side.sqlite.prepare("SELECT parent_request_id FROM x_identity_requests WHERE id='pair-child'").get().parent_request_id;
+            const identical = Buffer.from(key, "utf8").equals(raw);
+            if (decodedKey === undefined) { decodedKey = key; sameBytes = identical; }
+            else { assert.equal(key, decodedKey); assert.equal(identical, sameBytes); }
+            if (decoy && !identical) {
+              insert(side.sqlite, "x_identity_requests", {
+                id: key, request_type: "merge", requested_by_auth_user_id: "u_root",
+                source_x_user_id: "alice_x", target_x_user_id: "orph_x",
+                status: "done", requested_at: now, updated_at: now,
+              });
+            }
+          }
+          const state = side => ({
+            requests: side.sqlite.prepare("SELECT hex(CAST(id AS BLOB)) AS key, hex(CAST(parent_request_id AS BLOB)) AS parent, restore_snapshot_json, status, updated_at FROM x_identity_requests ORDER BY id").all(),
+            audits: side.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n,
+            bucket: [...side.bucket.store.entries()], wakes: [...side.queueWakes],
+            writes: side.d1.stats.writes, batches: side.d1.stats.batches,
+          });
+          const before = state(hon), beforeCurrent = state(cur);
+          const expected = await runCurrentAction(cur, current.approveXIdMergeRevert, { id: "pair-child", confirm: "REVERT" });
+          const reads = hon.d1.stats.reads;
+          const actual = await callHono(hon, "/reverts/pair-child/approve", { confirm: "REVERT" });
+          assert.equal(expected.ok, false, label);
+          assert.equal(actual.status, sameBytes ? 409 : decoy ? 400 : 404, label);
+          assert.equal(actual.body.ok, false, label);
+          assert.equal(actual.body.message, expected.message, label);
+          assert.equal(actual.headers.get("cache-control"), "private, no-store", label);
+          assert.equal(hon.d1.stats.reads - reads, keySafe ? 4 : 5, label + " only uncertain keys need fallback");
+          assert.deepEqual(state(hon), before, label);
+          assert.deepEqual(state(cur), beforeCurrent, label);
+        } finally {
+          cur.sqlite.close();
+          hon.sqlite.close();
+        }
+      }
+    }
+  });
+
   test("MIG-0644 SA-097 paired lookup provider failure preserves private 503", async () => {
     const side = createSide();
     const originalPrepare = side.d1.prepare;
@@ -713,6 +771,16 @@ if (runUnderRootTsx(import.meta.url)) {
       (r, child, parent) => ({ ...r, results: [parent] }),
       (r, child, parent) => ({ ...r, results: [{ ...child, id: "other" }, parent] }),
       (r, child, parent) => ({ ...r, results: [child, { ...parent, id: "other" }] }),
+      (r, child, parent) => ({ ...r, results: [{ ...child, pair_key_safe: 0 }, parent] }),
+      (r, child, parent) => ({ ...r, results: [child, { ...parent, pair_key_safe: 0 }] }),
+      (r, child, parent) => ({ ...r, results: [{ ...child, pair_key_safe: "1" }, parent] }),
+      (r, child, parent) => {
+        const { pair_key_safe, ...partial } = child;
+        return { ...r, results: [partial, parent] };
+      },
+      (r, child, parent) => ({ ...r, results: [Object.defineProperty({ ...child }, "pair_key_safe", {
+        get() { getterCalls += 1; throw new Error("PAIR_CANARY"); },
+      }), parent] }),
       (r, child, parent) => {
         const { restore_snapshot_json, ...partial } = parent;
         return { ...r, results: [child, partial] };
