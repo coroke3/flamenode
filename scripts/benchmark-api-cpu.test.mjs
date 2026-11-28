@@ -2110,6 +2110,38 @@ test("parseArgs defaults to wrangler/replay with >= 50 samples and rejects junk"
   assert.throws(() => parseArgs(["--d1"]), /requires a value/);
 });
 
+test("MIG-0639: numeric CLI preflight rejects unsafe counts and invalid local endpoints", () => {
+  const options = ["--samples", "--cold-samples", "--warmup", "--port", "--inspector-port", "--sampling-us"];
+  for (const flag of options) for (const value of ["9007199254740992", "9007199254740993", "1e30", "-1", "1.5", "NaN", "Infinity"]) {
+    assert.throws(() => parseArgs([flag, value]), /non-negative safe integer/, flag + "/" + value);
+  }
+  for (const flag of ["--port", "--inspector-port"]) for (const value of ["0", "65536", "1000000"]) {
+    assert.throws(() => parseArgs([flag, value]), /distinct local ports/, flag + "/" + value);
+  }
+  assert.throws(() => parseArgs(["--port", "9239"]), /distinct local ports/);
+  assert.throws(() => parseArgs(["--inspector-port", "8788"]), /distinct local ports/);
+  assert.throws(() => parseArgs(["--port", "65535", "--inspector-port", "65535"]), /distinct local ports/);
+  assert.throws(() => parseArgs(["--sampling-us", "0"]), /must be positive/);
+  for (const [port, inspector] of [[1, 65535], [65535, 1], [8788, 9239]]) {
+    const result = parseArgs(["--port", String(port), "--inspector-port", String(inspector), "--sampling-us", "1"]);
+    assert.equal(result.port, port);
+    assert.equal(result.inspectorPort, inspector);
+    assert.equal(result.samplingUs, 1);
+  }
+  for (const value of [0, 1, 49, 50, 100, Number.MAX_SAFE_INTEGER]) {
+    const args = ["--samples", String(value), "--cold-samples", String(value), "--warmup", String(value)];
+    const result = parseArgs(args);
+    assert.equal(result.samples, value);
+    assert.equal(result.coldSamples, value);
+    assert.equal(result.warmup, value);
+  }
+  const kv = ["--mode", "wrangler", "--d1", "sim", "--operation-mode-kv", "canonical"];
+  assert.throws(() => parseArgs([...kv, "--port", "0"]), /distinct local ports/);
+  assert.throws(() => parseArgs([...kv, "--sampling-us", "0"]), /must be positive/);
+  assert.throws(() => parseArgs([...kv, "--samples", "0"]), /nonzero samples/);
+  assert.equal(parseArgs([...kv, "--samples", "1", "--warmup", "0", "--skip-cold"]).warmup, 0);
+});
+
 test("MIG-0639: benchmark plan rejects unknown ids and invalid inventory before acquisition", () => {
   const rows = Object.freeze(["RH-013", "RH-020", "S4", "RH-031-PLAYLIST", "BASELINE"].map(id => Object.freeze({ id })));
   const ids = value => value.map(row => row.id);
@@ -2191,6 +2223,22 @@ test("MIG-0639: CLI dry-run selects the exact real inventory and rejects invalid
     assert.deepEqual(ids(child.stdout), expected);
     assert.match(child.stdout, /^dry-run: mode=wrangler samples=1 /);
     assert.match(child.stdout, /aggregation self-check \(synthetic, NOT a measurement\)/);
+  }
+  const large = run("--samples", String(Number.MAX_SAFE_INTEGER), "--only", "BASELINE");
+  assert.equal(large.status, 0, large.stderr);
+  assert.equal(large.stderr, "");
+  assert.deepEqual(ids(large.stdout), ["BASELINE"]);
+  assert.match(large.stdout, /aggregation self-check \(synthetic, NOT a measurement\): max=6.5 verdict=INCONCLUSIVE/);
+  for (const [args, expected] of [
+    [["--port", "0"], /distinct local ports/],
+    [["--port", "9239"], /distinct local ports/],
+    [["--sampling-us", "0"], /must be positive/],
+    [["--samples", "9007199254740992"], /non-negative safe integer/],
+  ]) {
+    const child = run(...args);
+    assert.equal(child.status, 1);
+    assert.equal(child.stdout, "");
+    assert.match(child.stderr, expected);
   }
   for (const value of ["RH-999", "RH-013,RH-999", "RH-031-PLAYLIST,RH-999", "", "RH-013,", ",RH-013", "RH-013,,RH-020", "rh-013", "BASELINE,unknown"]) {
     const child = run("--only", value);

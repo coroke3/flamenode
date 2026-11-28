@@ -590,8 +590,13 @@ export function parseArgs(argv) {
   if (!["replay", "sim"].includes(out.d1)) throw new Error("--d1 must be replay|sim");
   if (!["wrangler", "inproc"].includes(out.mode)) throw new Error(`--mode must be wrangler|inproc`);
   for (const k of ["samples", "coldSamples", "warmup", "port", "inspectorPort", "samplingUs"]) {
-    if (!Number.isInteger(out[k]) || out[k] < 0) throw new Error(`--${k} must be a non-negative integer`);
+    if (!Number.isSafeInteger(out[k]) || out[k] < 0) throw new Error(`--${k} must be a non-negative safe integer`);
   }
+  if (out.port < 1 || out.port > 65535 || out.inspectorPort < 1 || out.inspectorPort > 65535
+    || out.port === out.inspectorPort) {
+    throw new Error("--port and --inspector-port must be distinct local ports in 1..65535");
+  }
+  if (out.samplingUs < 1) throw new Error("--sampling-us must be positive");
   if (out.operationModeKv) {
     if (!operationModeMirrorFixtureCases().includes(out.operationModeKvCase)) throw new Error("unknown --operation-mode-kv workload");
     if (out.mode !== "wrangler" || out.d1 !== "sim" || out.only !== null || out.includePending) {
@@ -3723,7 +3728,9 @@ export async function main(argv) {
   }), opts.only);
 
   if (opts.dryRun) {
-    const fake = Array.from({ length: opts.samples }, (_, i) => ({ kind: "normal", cpuMs: (i % 7) + 0.5, status: 200, bytes: 10, d1: 2, unexpected: false }));
+    // This repeats seven synthetic values; the printed maximum and verdict
+    // are unchanged above MIN_SAMPLES. Never allocate a campaign-sized array.
+    const fake = Array.from({ length: Math.min(opts.samples, MIN_SAMPLES) }, (_, i) => ({ kind: "normal", cpuMs: (i % 7) + 0.5, status: 200, bytes: 10, d1: 2, unexpected: false }));
     const agg = aggregate(fake, { runtimeClass: "S2", resolutionMs: 1 });
     console.log(`dry-run: mode=${opts.mode} samples=${opts.samples} warmup=${opts.warmup} cold=${opts.skipCold ? "skipped" : opts.coldSamples}`);
     for (const s of scenarios) console.log(`  ${s.id.padEnd(8)} ${s.runtimeClass}  ${s.title}`);
