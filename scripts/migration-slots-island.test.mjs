@@ -2042,3 +2042,60 @@ test("U03u group action candidates use committed full groups and canonical priva
   assert.equal(run({ slots: times, slotId: "l" }).forward, null);
   assert.deepEqual(rows.map(r => r.id), ["before", "l1", "l2", "gap", "r", "after"]);
 });
+
+
+test("U03v action rows require complete raw RH-014 identity and a matching nontruncated RH-020 layout", async () => {
+  const { parseSlotViewerOverlay, buildSlotActionRows } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const flags = {
+    loggedIn: true, authUnavailable: false, isBanned: false, needsTermsAcceptance: false,
+    canReserveSlot: true, canPost: true, operatorOverrideAllowed: false, viewerXId: "creator", viewerXIdNotice: null,
+  };
+  const layout = [1, 2, 3].map(n => ({ id: String(n), start_time: null, sort_order: n }));
+  const live = { truncated: false, slots: [
+    { id: "1", status: "reserved" }, { id: "2", status: "available" }, { id: "3", status: "reserved" },
+  ] };
+  const owner = { id: "1", display_name: "Private", reserved_x_id: "creator", group_key: "viewer-group-1",
+    x_user_id: "actor", viewer_relation: "active", is_owned_by_viewer: true };
+  const other = { ...owner, id: "3", group_key: "viewer-group-2" };
+  const parse = slots => parseSlotViewerOverlay({ ...flags, slots });
+  const overlay = parse([owner, other]);
+  const base = { layout, live, overlay, publicReadCurrent: true, canManageOwnSlots: true, visibilityMode: "anonymous" };
+  const build = changes => buildSlotActionRows({ ...base, ...changes });
+  const rows = build({});
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].x_user_id, "actor");
+  assert.equal(rows[0].group_key, "viewer-group-1");
+  assert.equal(rows[1].is_owned_by_viewer, false);
+  assert.equal(rows[1].status, "available");
+  assert.equal(rows[2].reserved_x_id, "creator");
+  for (const visibilityMode of ["public_name", null, undefined, "unknown"]) assert.equal(build({ visibilityMode }), null);
+  assert.equal(build({ visibilityMode: "hidden" }).length, 3);
+  for (const changes of [
+    { publicReadCurrent: false }, { canManageOwnSlots: false }, { live: null },
+    { live: { ...live, truncated: true } }, { live: { ...live, slots: live.slots.slice(0, 2) } },
+    { live: { ...live, slots: [...live.slots, live.slots[0]] } },
+    { layout: [...layout, layout[0]] }, { layout: layout.slice(0, 2) },
+    { overlay: { ...overlay, loggedIn: false } }, { overlay: { ...overlay, authUnavailable: true } },
+    { overlay: { ...overlay, isBanned: true } }, { overlay: { ...overlay, needsTermsAcceptance: true } },
+    { overlay: parse([owner, { ...other, id: "unknown" }]) },
+    { overlay: parse([owner, { ...other, id: "2" }]) },
+    { overlay: parse([owner, owner, other]) },
+  ]) assert.equal(build(changes), null);
+  for (const field of ["x_user_id", "reserved_x_id", "group_key", "display_name"]) {
+    const missing = { ...owner };
+    delete missing[field];
+    const malformed = parse([missing, other]);
+    assert.equal(malformed.slots[0].is_owned_by_viewer, true, "legacy read badge stays unchanged");
+    assert.equal(malformed.actionRowsComplete, false);
+    assert.equal(build({ overlay: malformed }), null);
+  }
+  for (const invalid of ["", " ", 123, undefined, null]) {
+    assert.equal(build({ overlay: parse([{ ...owner, x_user_id: invalid }, other]) }), null);
+  }
+  const unassigned = { ...owner, x_user_id: null, reserved_x_id: null, viewer_relation: "unassigned" };
+  assert.equal(build({ overlay: parse([unassigned, { ...unassigned, id: "3" }]) })[0].x_user_id, null);
+  const { actionRowsComplete: _evidence, ...unproven } = overlay;
+  assert.equal(build({ overlay: unproven }), null);
+  assert.equal(parse([owner, { id: "other", viewer_relation: "bad" }]).actionRowsComplete, false);
+});

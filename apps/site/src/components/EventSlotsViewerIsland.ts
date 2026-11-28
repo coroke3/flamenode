@@ -13,6 +13,7 @@ import {
   reserveSlot,
   mergeSlotGroup,
   deriveSlotReserveSelection,
+  type deriveSlotGroupActions,
   type SlotMutationOutcome,
   type SlotMutationPresentation,
 } from "../lib/slotReservation.ts";
@@ -20,6 +21,15 @@ import type {
   SlotViewerOverlayDto,
   SlotViewerOverlaySlot,
 } from "../../../../src/lib/slots/slotViewerOverlayCore.ts";
+
+import type { LiveSlots } from "../lib/liveSlots.ts";
+import type { SlotLayoutRow } from "../lib/eventDetail.ts";
+
+/** Browser-local action evidence, never part of the server DTO. The read-only
+ * owner badge retains its existing tolerant parser; future writes require the
+ * complete private payload rather than normalized missing fields.
+ */
+type SlotViewerOverlaySnapshot = SlotViewerOverlayDto & { actionRowsComplete?: boolean };
 
 /**
  * MIG-0514 U01: private viewer overlay for the public slot page.
@@ -78,8 +88,24 @@ function parseSlot(value: unknown): SlotViewerOverlaySlot | null {
   };
 }
 
+
+/** Check action-critical fields before nullableString erases missing values. */
+function hasCompleteSlotActionIdentity(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  for (const field of ["display_name", "reserved_x_id", "group_key", "x_user_id"]) {
+    if (!Object.hasOwn(row, field)) return false;
+    const v = row[field];
+    if (v !== null && (typeof v !== "string" || (field !== "display_name" && !v.trim()))) return false;
+  }
+  // A real unassigned owner is explicitly null. Do not synthesize null from
+  // missing/empty/malformed evidence or from a different actor's public name.
+  return row.viewer_relation === "active" ? typeof row.x_user_id === "string"
+    : row.x_user_id === null;
+}
+
 /** Exact CURRENT shape checks for privilege booleans; invalid payload fails closed. */
-export function parseSlotViewerOverlay(value: unknown): SlotViewerOverlayDto | null {
+export function parseSlotViewerOverlay(value: unknown): SlotViewerOverlaySnapshot | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const row = value as Record<string, unknown>;
   const flags = ["loggedIn", "authUnavailable", "isBanned", "needsTermsAcceptance", "canReserveSlot", "canPost", "operatorOverrideAllowed"] as const;
@@ -90,7 +116,9 @@ export function parseSlotViewerOverlay(value: unknown): SlotViewerOverlayDto | n
   const parsedSlots: SlotViewerOverlaySlot[] = [];
   const seenIds = new Set<string>();
   const ambiguousIds = new Set<string>();
+  let actionRowsComplete = true;
   for (const rawSlot of row.slots) {
+    if (!hasCompleteSlotActionIdentity(rawSlot)) actionRowsComplete = false;
     if (rawSlot && typeof rawSlot === "object" && !Array.isArray(rawSlot)) {
       const id = (rawSlot as Record<string, unknown>).id;
       if (typeof id === "string" && id.length > 0) {
@@ -100,6 +128,7 @@ export function parseSlotViewerOverlay(value: unknown): SlotViewerOverlayDto | n
     }
     const slot = parseSlot(rawSlot);
     if (slot) parsedSlots.push(slot);
+    else actionRowsComplete = false;
   }
   // RH-020 public rows remain authoritative for every ambiguous private ID.
   return {
@@ -113,6 +142,7 @@ export function parseSlotViewerOverlay(value: unknown): SlotViewerOverlayDto | n
     viewerXId: nullableString(row.viewerXId),
     viewerXIdNotice: nullableString(row.viewerXIdNotice),
     slots: parsedSlots.filter((slot) => !ambiguousIds.has(slot.id)),
+    actionRowsComplete: actionRowsComplete && ambiguousIds.size === 0,
   };
 }
 
@@ -122,7 +152,7 @@ export async function fetchSlotViewerOverlay(
   signal?: AbortSignal,
   fetcher: typeof fetch = fetch,
   timeoutMs = SLOT_VIEWER_OVERLAY_TIMEOUT_MS,
-): Promise<SlotViewerOverlayDto> {
+): Promise<SlotViewerOverlaySnapshot> {
   if (signal?.aborted) return unavailableSlotViewerOverlay();
   const controller = new AbortController();
   // AbortSignal is advisory: a custom fetch or response.json() may never
@@ -139,7 +169,7 @@ export async function fetchSlotViewerOverlay(
   const timeout = setTimeout(abort, timeoutMs);
   try {
     const result = await Promise.race([
-      (async (): Promise<SlotViewerOverlayDto> => {
+      (async (): Promise<SlotViewerOverlaySnapshot> => {
         const response = await fetcher(`/api/events/${encodeURIComponent(eventId)}/slots/viewer-overlay`, {
           cache: "no-store",
           credentials: "same-origin",
@@ -206,8 +236,58 @@ export function mergeViewerSlotOverlay<T extends ViewerSlotBase>(
   });
 }
 
+
+/** U03v: a write-control candidate must not treat a partial RH-020 read, an
+ * incomplete RH-014 actor DTO, or an unknown public-name group as canonical.
+ * CURRENT public_name group IDs come from page SSR, not RH-014 or RH-020.
+ * Until an approved source supplies that authority, return null for that
+ * mode (and unknown modes). This adapter is unmounted; the caller must
+ * establish matching event/read epoch and current receipt before using it.
+ */
+export function buildSlotActionRows(args: {
+  layout: readonly SlotLayoutRow[];
+  live: LiveSlots | null;
+  overlay: SlotViewerOverlaySnapshot;
+  publicReadCurrent: boolean;
+  canManageOwnSlots: boolean;
+  visibilityMode: string | null | undefined;
+}): Parameters<typeof deriveSlotGroupActions>[0]["slots"] | null {
+  const { layout, live, overlay, publicReadCurrent, canManageOwnSlots, visibilityMode } = args;
+  if (!publicReadCurrent || !canManageOwnSlots || !live || live.truncated !== false ||
+      overlay.actionRowsComplete !== true || !overlay.loggedIn || overlay.authUnavailable ||
+      overlay.isBanned || overlay.needsTermsAcceptance ||
+      (visibilityMode !== "anonymous" && visibilityMode !== "hidden")) return null;
+  const layoutIds = new Set(layout.map(row => row.id));
+  const liveById = new Map(live.slots.map(row => [row.id, row] as const));
+  const privateById = new Map(overlay.slots.map(row => [row.id, row] as const));
+  if (layoutIds.size !== layout.length || liveById.size !== live.slots.length ||
+      liveById.size !== layoutIds.size || privateById.size !== overlay.slots.length ||
+      layout.some(row => !row.id || !liveById.has(row.id))) return null;
+  for (const row of overlay.slots) {
+    const publicRow = liveById.get(row.id);
+    // RH-014 only contains this account's reservation rows. An unknown ID
+    // or an overlay reservation on an available public slot signals drift.
+    if (!publicRow || publicRow.status === "available") return null;
+  }
+  return layout.map(row => {
+    const publicRow = liveById.get(row.id)!;
+    const privateRow = privateById.get(row.id);
+    return {
+      ...row,
+      slot_label: null,
+      status: publicRow.status,
+      display_name: privateRow?.display_name ?? publicRow.display_name ?? null,
+      reserved_x_id: privateRow?.reserved_x_id ?? null,
+      x_user_id: privateRow?.x_user_id ?? null,
+      group_key: privateRow?.group_key ?? null,
+      is_owned_by_viewer: privateRow?.is_owned_by_viewer ?? false,
+      viewer_relation: privateRow?.viewer_relation ?? "none",
+    };
+  });
+}
+
 export interface ViewerSlotsState<T extends ViewerSlotBase> {
-  overlay: SlotViewerOverlayDto;
+  overlay: SlotViewerOverlaySnapshot;
   loading: boolean;
   slots: ViewerSlot<T>[];
   canTakeSlot: boolean;
@@ -223,7 +303,7 @@ export function useEventSlotsViewer<T extends ViewerSlotBase>(
   accepting: boolean,
 ): ViewerSlotsState<T> {
   const [overlayState, setOverlayState] = React.useState<{
-    value: SlotViewerOverlayDto;
+    value: SlotViewerOverlaySnapshot;
     baseSlots: readonly T[] | null;
     eventId: string | null;
     scope: object | null;
