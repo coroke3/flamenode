@@ -828,3 +828,81 @@ test("SEC-933: transfer mutation failures retain cause without reflecting truste
     assert.equal(auditCount(sqlite), 0);
   } finally { sqlite.close(); }
 });
+
+// SEC-933 feasibility only. Preserve the late JS membership decision, including
+// legacy decoded TEXT. Neither this projection nor a new ID policy is deployed.
+test("SEC-933: guarded late self-link projection retains decoded membership", () => {
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec(`
+      PRAGMA foreign_keys=ON;
+      CREATE TABLE x_users(id TEXT PRIMARY KEY, approval_status TEXT);
+      CREATE TABLE x_user_account_links(x_user_id TEXT NOT NULL REFERENCES x_users(id),
+        auth_user_id TEXT NOT NULL, link_role TEXT NOT NULL, PRIMARY KEY(x_user_id,auth_user_id));
+      CREATE INDEX by_auth ON x_user_account_links(auth_user_id,link_role,x_user_id);
+    `);
+    const addX = sqlite.prepare("INSERT OR IGNORE INTO x_users VALUES(CAST(? AS TEXT),?)");
+    const addLink = sqlite.prepare("INSERT INTO x_user_account_links VALUES(CAST(? AS TEXT),?,?)");
+    const add = (actor, raw, role, approval = "approved") => {
+      addX.run(raw, approval);
+      addLink.run(raw, actor, role);
+    };
+    const base = "SELECT l.x_user_id FROM x_user_account_links l INNER JOIN x_users x ON x.id=l.x_user_id " +
+      "WHERE l.auth_user_id=? AND x.approval_status='approved'";
+    const ordinary = "(typeof(l.x_user_id)='text' AND length(CAST(l.x_user_id AS BLOB))=length(l.x_user_id) " +
+      "AND l.x_user_id NOT GLOB '*[^a-zA-Z0-9_]*')";
+    const projected = base + " AND (CAST(l.x_user_id AS BLOB)=CAST(? AS BLOB) OR NOT " + ordinary + ")";
+    const full = sqlite.prepare(base);
+    const filtered = sqlite.prepare(projected);
+    const rawOnly = sqlite.prepare(base + " AND CAST(l.x_user_id AS BLOB)=CAST(? AS BLOB)");
+    const eligible = id => typeof id === "string" && id.length >= 1 && id.length <= 15 && !/[^a-zA-Z0-9_]/.test(id);
+    const ids = rows => rows.map(row => row.x_user_id);
+    let comparisons = 0, aliases = 0;
+    const compare = (actor, target, label) => {
+      const before = ids(full.all(actor));
+      const after = eligible(target) ? ids(filtered.all(actor,target)) : before;
+      assert.equal(after.includes(target), before.includes(target), label);
+      assert.ok(after.length <= before.length, label);
+      if (!eligible(target)) assert.deepEqual(after,before,label);
+      comparisons++;
+      return { before, after };
+    };
+    const targetCases = ["id_0000","id_0099","id_0100","id_1499","absent","rejected","pending","imported","ID_0000","a".repeat(15),"a".repeat(16),"AB","ab","A","_","",null,"\uFFFD","\uFEFFAB","AB\0CD","\u{1f642}","\ud800"];
+    for (const role of ["owner","manager"]) {
+      for (const count of [0,1,100,101,1500]) {
+        const actor = role + "-" + count;
+        for (let i=0;i<count;i++) add(actor,"id_"+String(i).padStart(4,"0"),role);
+        for (const approval of ["rejected","pending","imported"]) add(actor,approval,role,approval);
+        // The opposite-role link of another actor cannot affect membership.
+        add(actor+"-other","absent",role === "owner" ? "manager" : "owner");
+        for (const target of targetCases) compare(actor,target,actor+"/"+String(target));
+        const {before,after}=compare(actor,"id_0000",actor+"/receipt");
+        assert.equal(before.length,count,actor);
+        assert.equal(after.length,count===0?0:1,actor);
+      }
+    }
+    const legacy = ["4142004344","414200","410042","5F00","616200FF","C181","E08181","F0808181",
+      "80","FF","EFBBBF4142","4142FF","F09F9982","E697A5","EFBFBD","00"];
+    for (const role of ["owner","manager"]) {
+      for (const hex of legacy) {
+        // Alias-only cases: no exact ordinary match can mask a lost decoded match.
+        const actor = role + "-legacy-" + hex;
+        add(actor,Buffer.from(hex,"hex"),role);
+        const before = ids(full.all(actor));
+        assert.equal(before.length,1,actor);
+        for (const target of [...targetCases,...before]) {
+          const {after}=compare(actor,target,actor+"/"+String(target));
+          if (eligible(target)&&before.includes(target)&&!ids(rawOnly.all(actor,target)).includes(target)) {
+            assert.ok(after.includes(target),actor+" decoded alias retained");
+            aliases++;
+          }
+        }
+      }
+    }
+    // No assertion on provider-specific alias count: the native decoder is the oracle.
+    assert.equal(comparisons,966);
+    assert.equal(sqlite.prepare("PRAGMA integrity_check").get().integrity_check,"ok");
+    assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(),[]);
+    console.log("SEC933_LATE_LINK_PROJECTION "+JSON.stringify({comparisons,aliases,normalBefore:1500,normalAfter:1}));
+  } finally { sqlite.close(); }
+});
