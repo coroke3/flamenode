@@ -212,7 +212,7 @@ test("Queue plan uses the canonical wake kind per worker", () => {
 // U02 named per-job fixtures
 // ---------------------------------------------------------------------------------------------
 import {
-  JOBS, RESET_TABLES, SYNTHETIC_RESPONDER, backgroundVerdict, gen, jobById, renderMarkdown, validateJobSample,
+  JOBS, RESET_TABLES, SYNTHETIC_RESPONDER, backgroundVerdict, gen, jobById, validateJobSample,
 } from "./benchmark-background-cpu.mjs";
 
 const MEASURED = JOBS.filter(j => !j.golden);
@@ -1892,6 +1892,14 @@ test("MIG-0610 T00b2: G18 golden distinguishes repeatability from baseline and v
     assert.equal(actual.deterministic, deterministic);
     assert.equal(actual.matchesBaseline, matchesBaseline);
     assert.equal(actual.expectedHash, expected);
+    // The actual golden receipt must drive the full-campaign report gate.
+    for (const only of [null, ["daily-top-enqueue"]]) {
+      const report = { triggers: [], jobs: [], g18: actual };
+      const output = [];
+      assert.equal(emitBackgroundReport(report, { only }, () => assert.fail("unexpected write"), json => output.push(json)),
+        only || matchesBaseline ? 0 : 2);
+      assert.deepEqual(output, [JSON.stringify(report, null, 2)]);
+    }
     return actual;
   };
   assert.equal((await run([receipt(good), receipt(good)], true, true)).hash, expected);
@@ -2011,7 +2019,9 @@ test("MIG-0610 T00b2: report receipt persists before exit and full G18 must matc
     [{ deterministic: true, matchesBaseline: "true" }, false],
     [{ deterministic: 1, matchesBaseline: true }, false],
     [{ deterministic: true, matchesBaseline: null }, false],
+    [{ matchesBaseline: true }, false],
     [null, false],
+    [undefined, false],
   ];
   for (const [g18, eligible] of g18Cases) {
     for (const only of [null, ["G01"]]) {
