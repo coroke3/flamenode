@@ -75,6 +75,26 @@ test("MIG-0731 U03a: unmounted display includes overdue + escaped private note, 
   assert.doesNotMatch(markup, /\/api\/admin\/moderation/);
 });
 
+
+test("MIG-0731 U03a: CURRENT deadline JST and open/terminal badge parity", () => {
+  const boundary = Date.UTC(2023, 11, 31, 15, 0, 0) / 1000;
+  for (const status of ["open", "resolved", "rejected", "expired", "cancelled"]) {
+    for (const due_at of [null, 0, boundary - 1, boundary, boundary + 1]) {
+      const row = { ...fixture.cases[0], status, due_at, locked_until: boundary };
+      const markup = renderToStaticMarkup(React.createElement(AdminModerationContent, {
+        data: { ...fixture, now: boundary, cases: [row] },
+        filters: { type: "all", status: "open", overdue: false },
+      }));
+      const overdue = status === "open" && due_at !== null && due_at < boundary;
+      const badge = overdue ? "fn-badge-danger" : status === "open" ? "fn-badge-warning" : "fn-badge-soft";
+      assert.ok(markup.includes('class="fn-badge ' + badge + '"'), status + "/" + due_at);
+      assert.ok(markup.includes("lock: 2024/01/01 00:00"));
+      const due = !due_at ? "-" : due_at < boundary ? "2023/12/31 23:59" : "2024/01/01 00:00";
+      assert.ok(markup.includes("due: " + due), status + "/" + due_at);
+    }
+  }
+});
+
 test("MIG-0731 U03a: CURRENT filter auto-submits the exact GET form", () => {
   let submitted = 0;
   requestModerationFilterSubmit({ requestSubmit() { submitted++; } });

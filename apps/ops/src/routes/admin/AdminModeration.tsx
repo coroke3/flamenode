@@ -15,10 +15,16 @@ const navigateOnDenial = (destination: string): void => window.location.assign(d
 const typeOptions = ["all", "x_reapply", "void", "duplicate", "rights", "operator"] as const;
 const statusOptions = ["all", "open", "resolved", "rejected", "expired", "cancelled"] as const;
 
+// CURRENT formatUnix displays deadlines in JST regardless of the host zone.
+const moderationDateFormatter = new Intl.DateTimeFormat("ja-JP", {
+  timeZone: "Asia/Tokyo",
+  year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit",
+});
 function formatSeconds(value: number | null): string {
-  if (value === null) return "—";
+  if (!value) return "-";
   const date = new Date(value * 1000);
-  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString("ja-JP");
+  return Number.isNaN(date.getTime()) ? "-" : moderationDateFormatter.format(date);
 }
 
 /** CURRENT AutoSubmitSelect / AutoSubmitCheckbox parity for GET filters. */
@@ -94,7 +100,7 @@ export function AdminModerationContent({ data, filters, onSaved, onAccessRevoked
         <tbody>{data.cases.map((row) => {
           const overdue = row.status === "open" && row.due_at !== null && row.due_at < data.now;
           return <tr key={row.id}>
-            <td><span className={overdue ? "fn-badge fn-badge-danger" : "fn-badge"}>
+            <td><span className={"fn-badge " + (overdue ? "fn-badge-danger" : row.status === "open" ? "fn-badge-warning" : "fn-badge-soft")}>
               {row.status}</span><small style={{ display: "block" }}>attempt {row.attempt_count}</small></td>
             <td><a href={"/admin/videos/" + encodeURIComponent(row.video_id)}>
               {row.video_title ?? row.video_id}</a>
