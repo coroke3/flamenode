@@ -1982,3 +1982,63 @@ test("U03t name-dialog parent closes merge and never reapplies late results to r
   session.retire();
   assert.equal(state, null);
 });
+
+
+test("U03u group action candidates use committed full groups and canonical private actor IDs", async () => {
+  const { deriveSlotGroupActions } = await import("../apps/site/src/lib/slotReservation.ts");
+  const row = (id, n, status = "available", group_key = null, extra = {}) => ({
+    id, slot_label: "#" + n, start_time: null, sort_order: n, status,
+    group_key, display_name: status === "reserved" ? "Creator" : null,
+    is_owned_by_viewer: status === "reserved", viewer_relation: status === "reserved" ? "active" : "none",
+    reserved_x_id: status === "reserved" ? "x" : null,
+    x_user_id: status === "reserved" ? "actor" : null, ...extra,
+  });
+  const rows = [row("before", 1), row("l1", 2, "reserved", "left"),
+    row("l2", 3, "reserved", "left"), row("gap", 4),
+    row("r", 5, "reserved", "right"), row("after", 6)];
+  const args = { slots: rows, slotId: "l2", canManageOwnSlots: true, publicReadCurrent: true,
+    eventMaxSlots: 3, effectiveMaxSlots: 5, slotGapSec: 900,
+    operatorOverrideAllowed: true, canReserve: true };
+  const empty = { release: null, backward: null, forward: null, merge: null };
+  const run = (changes = {}) => deriveSlotGroupActions({ ...args, ...changes });
+  assert.deepEqual(run(), {
+    release: { slotId: "l2", groupSize: 2, groupPosition: 2, isGroup: true },
+    backward: { slotId: "l1", direction: "backward", operatorOverrideRequired: false },
+    forward: { slotId: "l2", direction: "forward", operatorOverrideRequired: false },
+    merge: null,
+  });
+  assert.deepEqual(run({ slotId: "gap" }).merge, {
+    ok: true, gapSlotId: "gap", defaultName: "Creator", operatorOverrideRequired: true,
+  });
+  assert.deepEqual(run({ slotId: "gap", effectiveMaxSlots: 3 }).merge, {
+    ok: false, overflowMessage: "結合すると4枠となり、イベント上限3枠を超えます",
+  });
+  assert.equal(run({ effectiveMaxSlots: 2 }).forward, null);
+  assert.equal(run({ canReserve: false }).backward.operatorOverrideRequired, true);
+  assert.deepEqual(run({ canManageOwnSlots: false }), empty);
+  assert.deepEqual(run({ publicReadCurrent: false }), empty);
+  assert.deepEqual(run({ slots: [...rows, rows[0]] }), empty);
+  for (const changed of [
+    { x_user_id: "different" }, { x_user_id: undefined }, { reserved_x_id: "different" },
+    { is_owned_by_viewer: false, viewer_relation: "account_other" }, { status: "submitted" },
+    { sort_order: 7 },
+  ]) {
+    assert.equal(run({ slotId: "gap", slots: rows.map(r => r.id === "r" ? { ...r, ...changed } : r) }).merge, null);
+  }
+  const partial = rows.map(r => r.id === "l1" ? { ...r, is_owned_by_viewer: false, viewer_relation: "account_other" } : r);
+  assert.deepEqual(run({ slots: partial }), empty);
+  assert.equal(run({ slotId: "gap", slots: partial }).merge, null);
+  const mixedStatus = rows.map(r => r.id === "l1" ? { ...r, status: "submitted" } : r);
+  assert.deepEqual(run({ slots: mixedStatus }), empty);
+  assert.equal(run({ slotId: "gap", slots: mixedStatus }).merge, null);
+  const nullActors = rows.map(r => r.status === "reserved" ? { ...r, x_user_id: null, reserved_x_id: null, viewer_relation: "unassigned" } : r);
+  assert.equal(run({ slotId: "gap", slots: nullActors }).merge.ok, true);
+  // JST midnight and timed/untimed boundaries cannot be crossed.
+  const midnight = Date.UTC(2026, 10, 29, 15, 0, 0) / 1000;
+  const times = [row("l", 1, "reserved", null, { start_time: midnight - 60 }),
+    row("gap", 2, "available", null, { start_time: midnight }),
+    row("r", 3, "reserved", null, { start_time: midnight + 60 })];
+  assert.equal(run({ slots: times, slotId: "gap" }).merge, null);
+  assert.equal(run({ slots: times, slotId: "l" }).forward, null);
+  assert.deepEqual(rows.map(r => r.id), ["before", "l1", "l2", "gap", "r", "after"]);
+});

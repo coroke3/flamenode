@@ -8,6 +8,9 @@ import { countContiguousAvailableForward } from "../../../../src/lib/slots/conti
 import {
   areSlotsInSamePart,
   sortSlotsChronologically,
+  annotateReservationGroups,
+  type SlotBase,
+  type SlotAnnotatedRow,
 } from "../../../../src/lib/utils/slotGroupingCore.ts";
 
 export interface SlotReservationResult {
@@ -177,6 +180,96 @@ export function deriveSlotReserveSelection<T extends {
     countOptions: Array.from({ length: Math.max(1, reserveMaxCount) }, (_, i) => i + 1),
     operatorOverrideRequired: operatorOverrideAllowed && (!canReserve || count > eventMaxSlots),
   };
+}
+
+
+/** U03u: action candidates for a complete, current public/private slot
+ * snapshot. RH-014 supplies the canonical owner-only x_user_id (including
+ * explicit null); never synthesize it from public labels or profile IDs.
+ * The caller must establish snapshot provenance. This is NOT authorization,
+ * and does not mount a control or replace the mutation receipt/server gate.
+ */
+type SlotActionRow = SlotBase & {
+  x_user_id: string | null;
+  viewer_relation: NonNullable<SlotBase["viewer_relation"]>;
+};
+type SlotExtensionCandidate = {
+  slotId: string;
+  direction: "backward" | "forward";
+  operatorOverrideRequired: boolean;
+};
+type SlotMergeCandidate =
+  | { ok: true; gapSlotId: string; defaultName: string; operatorOverrideRequired: boolean }
+  | { ok: false; overflowMessage: string };
+type SlotActionCandidates = {
+  release: { slotId: string; groupSize: number; groupPosition: number; isGroup: boolean } | null;
+  backward: SlotExtensionCandidate | null;
+  forward: SlotExtensionCandidate | null;
+  merge: SlotMergeCandidate | null;
+};
+
+export function deriveSlotGroupActions(args: {
+  slots: readonly SlotActionRow[];
+  slotId: string;
+  canManageOwnSlots: boolean;
+  publicReadCurrent: boolean;
+  eventMaxSlots: number;
+  effectiveMaxSlots: number;
+  slotGapSec: number;
+  operatorOverrideAllowed: boolean;
+  canReserve: boolean;
+}): SlotActionCandidates {
+  const { slots, slotId, canManageOwnSlots, publicReadCurrent, eventMaxSlots,
+    effectiveMaxSlots, slotGapSec, operatorOverrideAllowed, canReserve } = args;
+  const result: SlotActionCandidates = { release: null, backward: null, forward: null, merge: null };
+  if (!canManageOwnSlots || !publicReadCurrent || new Set(slots.map(row => row.id)).size !== slots.length) return result;
+  const ordered = sortSlotsChronologically([...slots]);
+  const annotated = annotateReservationGroups(ordered);
+  const byId = new Map(annotated.map(row => [row.id, row] as const));
+  const targetIndex = ordered.findIndex(row => row.id === slotId);
+  const target = annotated[targetIndex];
+  if (!target || target.integrity_error !== null) return result;
+  const isOperable = (row: SlotAnnotatedRow | undefined) => row?.status === "reserved" &&
+    row.is_owned_by_viewer && row.integrity_error === null &&
+    (row.viewer_relation === "active" || row.viewer_relation === "unassigned");
+  const override = (size: number) => operatorOverrideAllowed && (!canReserve || size > eventMaxSlots);
+  if (isOperable(target)) {
+    result.release = { slotId, groupSize: target.group_size,
+      groupPosition: target.group_position, isGroup: target.is_group };
+    if (target.group_size >= effectiveMaxSlots) return result;
+    for (const direction of ["backward", "forward"] as const) {
+      const edgeId = direction === "backward" ? target.group_first_slot_id : target.group_last_slot_id;
+      const edgeIndex = ordered.findIndex(row => row.id === edgeId);
+      if (edgeIndex < 0) continue;
+      const edge = ordered[edgeIndex];
+      const neighbor = ordered[edgeIndex + (direction === "backward" ? -1 : 1)];
+      if (!neighbor || neighbor.status !== "available" ||
+          byId.get(neighbor.id)?.integrity_error !== null) continue;
+      const contiguous = direction === "backward"
+        ? areSlotsInSamePart(neighbor, edge, slotGapSec)
+        : areSlotsInSamePart(edge, neighbor, slotGapSec);
+      if (contiguous) result[direction] = { slotId: edgeId, direction,
+        operatorOverrideRequired: override(target.group_size + 1) };
+    }
+    return result;
+  }
+  if (target.status !== "available") return result;
+  const left = ordered[targetIndex - 1];
+  const right = ordered[targetIndex + 1];
+  const gap = ordered[targetIndex];
+  if (!left || !right || !isOperable(byId.get(left.id)) || !isOperable(byId.get(right.id))) return result;
+  // Treat undefined as missing canonical evidence, never as a null actor.
+  if (left.x_user_id === undefined || right.x_user_id === undefined ||
+      (left.reserved_x_id ?? null) !== (right.reserved_x_id ?? null) ||
+      left.x_user_id !== right.x_user_id ||
+      !areSlotsInSamePart(left, gap, slotGapSec) ||
+      !areSlotsInSamePart(gap, right, slotGapSec)) return result;
+  const total = byId.get(left.id)!.group_size + 1 + byId.get(right.id)!.group_size;
+  result.merge = total > effectiveMaxSlots
+    ? { ok: false, overflowMessage: `結合すると${total}枠となり、イベント上限${eventMaxSlots}枠を超えます` }
+    : { ok: true, gapSlotId: slotId, defaultName: left.display_name ?? "",
+        operatorOverrideRequired: override(total) };
+  return result;
 }
 
 /** U03 presentation only; do not mount mutation controls before the U04 schema gate. */
