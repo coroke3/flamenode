@@ -12,7 +12,7 @@ import {
   captureStrictScoreDiagnostic, replayStrictScoreDiagnostic, scoreDiagnosticJobSource,
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
-  WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource,
+  WORKERS, JOBS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource, backgroundCampaignReceipt,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown,
 } from "./benchmark-background-cpu.mjs";
 import { judge, summarize, MIN_SAMPLES } from "./benchmark-api-cpu.mjs";
@@ -56,6 +56,7 @@ test("dry-run and run are explicitly exclusive, remote is rejected, each kind ha
   }
   assert.throws(() => parseArgs(["--run", "--probe"]), /--probe requires explicit --only/);
   assert.throws(() => parseArgs(["--run", "--only", "unknown-job"]), /unknown job/);
+  assert.throws(() => parseArgs(["--run", "--only", "score-recalc,score-recalc"]), /unique measured job IDs/);
   assert.deepEqual(parseArgs(["--run", "--only", "score-recalc,cache-cleanup"]).only, ["score-recalc", "cache-cleanup"]);
   assert.deepEqual(parseArgs(["--run", "--probe", "--only", "score-recalc"]).only, ["score-recalc"]);
   assert.equal(parseArgs(["--run"]).only, null);
@@ -1910,10 +1911,10 @@ test("MIG-0610 T00b2: G18 golden distinguishes repeatability from baseline and v
     assert.equal(actual.expectedHash, expected);
     // The actual golden receipt must drive the full-campaign report gate.
     for (const only of [null, ["daily-top-enqueue"]]) {
-      const report = { triggers: [], jobs: [], g18: actual };
+      const report = campaignFixture(only, only === null ? actual : null);
       const output = [];
       assert.equal(emitBackgroundReport(report, { only }, () => assert.fail("unexpected write"), json => output.push(json)),
-        only || matchesBaseline ? 0 : 2);
+        only || (deterministic && matchesBaseline) ? 0 : 2);
       assert.deepEqual(output, [JSON.stringify(report, null, 2)]);
     }
     return actual;
@@ -2025,6 +2026,17 @@ test("MIG-0610 T00b2: scheduled trigger receipts gate warmup, measured and cold 
   assert.equal(first.summary.kinds.cold.unexpectedStatus, 1);
 });
 
+function campaignFixture(only = null, g18 = only === null ? { deterministic: true, matchesBaseline: true } : null) {
+  const row = ({ id, worker }) => ({ id, worker, noiseMs: 0.1, validMeasure: true, firstInvalidSample: null,
+    summary: { overallMax: 1, resolutionMs: 0.1, verdict: "PASS",
+      kinds: Object.fromEntries(["normal", "limit", "invalid", "cold"].map(kind => [kind,
+        { n: 50, p50: 0.5, p95: 0.9, max: 1, unexpectedStatus: 0, maxD1Statements: 1 }])) } });
+  return { label: "LOCAL ONLY - NOT PRODUCTION", samples: 50, coldSamples: 50,
+    campaign: { only }, g18,
+    triggers: only === null ? plan().filter(s => s.kind === "scheduled").map(row) : [],
+    jobs: JOBS.filter(j => !j.golden && (only === null || only.includes(j.id))).map(row) };
+}
+
 test("MIG-0610 T00b2: report receipt persists before exit and full G18 must match baseline", () => {
   const golden = { deterministic: true, matchesBaseline: true };
   const g18Cases = [
@@ -2040,15 +2052,18 @@ test("MIG-0610 T00b2: report receipt persists before exit and full G18 must matc
     [undefined, false],
   ];
   for (const [g18, eligible] of g18Cases) {
-    for (const only of [null, ["G01"]]) {
+    for (const only of [null, ["score-recalc"]]) {
       for (const validTrigger of [true, false]) {
         for (const validJob of [true, false]) {
           for (const out of [undefined, "report.json"]) {
-            const report = {
-              label: "LOCAL ONLY - NOT PRODUCTION", g18,
-              triggers: [{ id: "fast.scheduled", validMeasure: validTrigger }],
-              jobs: [{ id: "G01", validMeasure: validJob }],
-            };
+            const report = campaignFixture(only);
+            // Assignment, rather than a default parameter, preserves the undefined case.
+            report.g18 = only === null ? g18 : null;
+            if (!validTrigger) {
+              if (only === null) report.triggers[0].validMeasure = false;
+              else report.triggers.push(campaignFixture().triggers[0]);
+            }
+            if (!validJob) report.jobs[0].validMeasure = false;
             const expected = validTrigger && validJob && (only || eligible) ? 0 : 2;
             const before = JSON.stringify(report);
             const events = [];
@@ -2066,10 +2081,71 @@ test("MIG-0610 T00b2: report receipt persists before exit and full G18 must matc
     }
   }
   const events = [];
-  assert.throws(() => emitBackgroundReport({ g18: golden, triggers: [], jobs: [] },
+  assert.throws(() => emitBackgroundReport(campaignFixture(),
     { only: null, out: "report.json" }, () => { throw Error("fixture output failure"); },
     json => events.push(json)), /fixture output failure/);
   assert.deepEqual(events, []);
+});
+
+test("MIG-0610: campaign receipt requires exact scope, inventory and row evidence without conflating execution and CPU PASS", () => {
+  const check = (report, expected, only = report.campaign?.only) => {
+    assert.equal(backgroundCampaignReceipt(report), expected);
+    const status = emitBackgroundReport(report, { only }, () => assert.fail("unexpected write"), () => {});
+    assert.equal(status, expected === "FULL" || expected === "PARTIAL" ? 0 : 2);
+    assert.ok(renderMarkdown(report).startsWith("Campaign receipt: " + expected + " "));
+  };
+  const full = campaignFixture();
+  assert.equal(full.jobs.length, JOBS.filter(j => !j.golden).length);
+  assert.equal(full.triggers.length, plan().filter(s => s.kind === "scheduled").length);
+  check(full, "FULL");
+  check(campaignFixture(["score-recalc", "cache-cleanup"]), "PARTIAL");
+  const slow = campaignFixture(["score-recalc"]);
+  slow.jobs[0].summary.kinds.limit.max = 20;
+  slow.jobs[0].summary.overallMax = 20;
+  slow.jobs[0].summary.verdict = "FAIL";
+  check(slow, "PARTIAL");
+  assert.ok(renderMarkdown(slow).includes("**FAIL**"));
+
+  for (const change of [
+    r => { r.jobs = []; },
+    r => { r.jobs.pop(); },
+    r => { r.triggers.pop(); },
+    r => { r.jobs.push(r.jobs[0]); },
+    r => { r.jobs[1] = r.jobs[0]; },
+    r => { r.triggers[1] = r.triggers[0]; },
+    r => { r.jobs[0].id = "unknown-job"; },
+    r => { r.jobs[0].id = "g18-golden"; },
+    r => { r.jobs[0].worker = "unknown-worker"; },
+    r => { r.triggers[0].id = r.triggers[0].worker + ".queue"; },
+    r => { delete r.jobs[0].summary.kinds.cold; },
+    r => { r.jobs[0].summary.kinds.limit.n = 49; },
+    r => { r.jobs[0].summary.kinds.invalid.unexpectedStatus = 1; },
+    r => { delete r.samples; },
+    r => { r.coldSamples = 49; },
+    r => { r.campaign.only = []; },
+    r => { r.campaign.only = ["score-recalc", "score-recalc"]; },
+    r => { r.campaign.only = ["g18-golden"]; },
+    r => { r.campaign.only = ["unknown-job"]; },
+    r => { r.campaign = null; },
+    r => { r.campaign = {}; },
+  ]) {
+    const r = campaignFixture(); change(r); check(r, "INVALID");
+  }
+  for (const change of [
+    r => { r.jobs[0] = campaignFixture(["audit-cleanup"]).jobs[0]; },
+    r => { r.jobs.push(campaignFixture(["audit-cleanup"]).jobs[0]); },
+    r => { r.triggers.push(campaignFixture().triggers[0]); },
+    r => { r.g18 = { deterministic: true, matchesBaseline: true }; },
+  ]) {
+    const r = campaignFixture(["score-recalc"]); change(r); check(r, "INVALID");
+  }
+  const legacy = campaignFixture(); delete legacy.campaign;
+  check(legacy, "LEGACY", null);
+  assert.equal(emitBackgroundReport(full, { only: ["score-recalc"] }, () => {}, () => {}), 2);
+  const partial = campaignFixture(["score-recalc", "cache-cleanup"]);
+  assert.equal(emitBackgroundReport(partial, { only: ["cache-cleanup", "score-recalc"] }, () => {}, () => {}), 0);
+  assert.equal(emitBackgroundReport(partial, { only: ["score-recalc", "audit-cleanup"] }, () => {}, () => {}), 2);
+  assert.equal(emitBackgroundReport(partial, { only: ["score-recalc", "score-recalc"] }, () => {}, () => {}), 2);
 });
 
 test("MIG-0610 T00b2: CLI render drains a backpressured stdout pipe before exit", async () => {

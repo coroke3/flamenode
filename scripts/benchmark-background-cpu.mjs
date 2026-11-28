@@ -1223,6 +1223,7 @@ export function parseArgs(args) {
   if (opts.probe && !opts.run) throw Error("--probe requires --run");
   if (opts.probe && opts.only === null) throw Error("--probe requires explicit --only measured jobs");
   if (opts.only !== null) {
+    if (new Set(opts.only).size !== opts.only.length) throw Error("--only requires unique measured job IDs");
     for (const id of opts.only) {
       if (!id) throw Error("--only requires nonempty measured job IDs");
       const job = jobById(id);
@@ -2073,12 +2074,43 @@ function backgroundReportRowVerdict(row, report) {
   return verdict;
 }
 
+// Scope is explicit in a new report; historical reports remain diagnostic.
+// FULL/PARTIAL means complete execution evidence for that scope, not CPU PASS.
+export function backgroundCampaignReceipt(report) {
+  if (report?.campaign === undefined) return "LEGACY";
+  const only = report.campaign?.only;
+  if (only !== null && (!Array.isArray(only) || only.length === 0 ||
+      new Set(only).size !== only.length ||
+      only.some(id => typeof id !== "string" || !jobById(id) || jobById(id).golden))) return "INVALID";
+  if (!Number.isSafeInteger(report.samples) || report.samples < MIN_SAMPLES ||
+      !Number.isSafeInteger(report.coldSamples) || report.coldSamples < MIN_SAMPLES) return "INVALID";
+  const jobs = JOBS.filter(j => !j.golden && (only === null || only.includes(j.id)));
+  const triggers = only === null ? plan().filter(s => s.kind === "scheduled") : [];
+  const matches = (actual, expected) => {
+    if (!Array.isArray(actual) || actual.length !== expected.length) return false;
+    const remaining = new Map(expected.map(r => [r.id, r.worker]));
+    for (const row of actual) {
+      if (!row || !remaining.has(row.id) || remaining.get(row.id) !== row.worker ||
+          ["INVALID", "NOT_MEASURED"].includes(backgroundReportRowVerdict(row, report))) return false;
+      remaining.delete(row.id);
+    }
+    return remaining.size === 0;
+  };
+  if (!matches(report.jobs, jobs) || !matches(report.triggers, triggers)) return "INVALID";
+  if (only === null) {
+    return report.g18?.deterministic === true && report.g18?.matchesBaseline === true ? "FULL" : "INVALID";
+  }
+  return report.g18 == null ? "PARTIAL" : "INVALID";
+}
+
 /** Markdown for BACKGROUND_CPU.md (U03) from a report produced by --run --out. */
 export function renderMarkdown(report) {
   const kinds = ["normal", "limit", "invalid", "cold"];
   const rows = [...(report.jobs ?? []), ...(report.triggers ?? [])];
   const sim = d1SimulatorCost(report.calibration);
   const lines = [];
+  lines.push("Campaign receipt: " + backgroundCampaignReceipt(report) +
+    " (scope/receipt completeness only; row CPU verdicts are diagnostic, not acceptance).", "");
   lines.push("| Job | kind | n | p50 (ms) | p95 (ms) | max (ms) | unexpected | max D1 stmts |");
   lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |");
   for (const r of rows) for (const kind of kinds) {
@@ -2113,8 +2145,13 @@ export function emitBackgroundReport(report, opts, writeFile = fs.writeFileSync,
   const json = JSON.stringify(report, null, 2);
   if (opts.out) writeFile(opts.out, json);
   log(json);
-  return [...report.triggers, ...report.jobs].some(r => !r.validMeasure) ||
-    (!opts.only && (report.g18?.deterministic !== true || report.g18?.matchesBaseline !== true)) ? 2 : 0;
+  const receipt = backgroundCampaignReceipt(report);
+  const declared = report.campaign?.only;
+  const scopeMatches = opts.only === null ? declared === null :
+    Array.isArray(opts.only) && Array.isArray(declared) &&
+    new Set(opts.only).size === opts.only.length &&
+    opts.only.length === declared.length && opts.only.every(id => declared.includes(id));
+  return scopeMatches && (receipt === "FULL" || receipt === "PARTIAL") ? 0 : 2;
 }
 
 export async function main(args) {
@@ -2182,7 +2219,7 @@ export async function main(args) {
     cpu: os.cpus()[0]?.model ?? "unknown", cpuCount: os.cpus().length, wrangler: wranglerVersion() },
   note: "triggers[] = idle cron end-to-end (no due work); jobs[] = U02 named per-job fixtures incl. the 3 queue consumers; calibration[] = local D1 simulator cost per trivial read",
   kinds: ["normal", "limit", "invalid", "cold"], minSamples: MIN_SAMPLES, samples: opts.samples, coldSamples: opts.coldSamples,
-  triggers: results, jobs: jobResults, g18, calibration };
+  campaign: { only: opts.only }, triggers: results, jobs: jobResults, g18, calibration };
   const reportExitCode = emitBackgroundReport(report, opts);
   if (reportExitCode !== 0) process.exitCode = reportExitCode;
 }
