@@ -1668,7 +1668,8 @@ test("MIG-0610 T00b2: generated local score diagnostic route runs the pinned job
       assert.equal((await send({mode:"capture",kind,nowMs},{DB:binaryProvider})).status, 422);
     }
     // Oversized or malformed request bodies are rejected before provider access.
-    const noDb = { get DB() { throw Error("unexpected provider access"); } };
+    let providerReads = 0;
+    const noDb = { get DB() { providerReads++; throw Error("unexpected provider access"); } };
     for (const [route, body] of [
       ["/__bench/score-diagnostic", "x".repeat(2 * 1024 * 1024 + 1)],
       ["/__bench/score-diagnostic", Uint8Array.of(0xff)],
@@ -1676,6 +1677,7 @@ test("MIG-0610 T00b2: generated local score diagnostic route runs the pinned job
     ]) {
       const rejected = await worker.fetch(new Request("http://localhost" + route, {method:"POST",body}), noDb, {});
       assert.equal(rejected.status, 422);
+      assert.equal(providerReads, 0);
     }
     // Rejected provider/late request does not permanently hold the route lock.
     let release;
