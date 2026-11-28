@@ -1,6 +1,9 @@
 import { and, eq, getTableColumns, inArray, isNull, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
-import { notificationOutbox, users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
+import { eventStaff, notificationOutbox, users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
+import { resolveStaffPermissionKeys } from "@flamenode/domain/auth/permissions/resolver";
+import type { SessionUserLike } from "@flamenode/domain/video";
+import { resolveXIdLinkRequestAuthorization, type XAuthorizationEvidence } from "../auth/ownership.ts";
 import {
   buildXIdentityDecisionFields,
   isRetryableXIdMutationError,
@@ -746,6 +749,60 @@ function createRejectionNotificationPorts(
 
 /** Explicit ECMAScript trim set, not SQLite's default ASCII-space-only trim. */
 const REJECTION_TRIM_CHARS = "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+
+
+/**
+ * Candidate-only staff authority fast path. Bound the number of rows delivered
+ * to JS and the size of each permission payload. If the bound is exceeded,
+ * use the canonical resolver rather than infer denial or select a different X
+ * from a truncated set. This compatibility fallback does not meet S3 and must
+ * be resolved before mount. No authorization or strict audit check is skipped.
+ */
+const MAX_XID_REVIEW_AUTHORIZATION_ROWS = 128;
+const MAX_XID_REVIEW_PERMISSION_BYTES = 8192;
+
+export async function resolveXIdLinkRequestAuthorizationCandidate(
+  db: ServerCoreDb,
+  user: SessionUserLike,
+): Promise<XAuthorizationEvidence> {
+  if (user.role === "admin") return { allowed: true, actorXUserId: null };
+
+  const rows = await db.selectDistinct({
+    x_user_id: eventStaff.x_user_id,
+    permission_preset: eventStaff.permission_preset,
+    custom_permission_keys_json: sql<string | null>`CASE
+      WHEN ${eventStaff.permission_preset} = 'custom'
+      AND length(CAST(${eventStaff.custom_permission_keys_json} AS BLOB)) <= ${MAX_XID_REVIEW_PERMISSION_BYTES}
+      THEN ${eventStaff.custom_permission_keys_json}
+      ELSE NULL END`,
+    oversized: sql<number>`CASE
+      WHEN ${eventStaff.permission_preset} = 'custom'
+      AND length(CAST(${eventStaff.custom_permission_keys_json} AS BLOB)) > ${MAX_XID_REVIEW_PERMISSION_BYTES}
+      THEN 1 ELSE 0 END`,
+  }).from(eventStaff)
+    .where(sql`${eventStaff.x_user_id} IN (
+      SELECT trim(${xUserAccountLinks.x_user_id}, ${REJECTION_TRIM_CHARS})
+      FROM ${xUserAccountLinks}
+      INNER JOIN ${xUsers} ON ${xUsers.id} = ${xUserAccountLinks.x_user_id}
+      WHERE ${xUserAccountLinks.auth_user_id} = ${user.id}
+        AND ${xUsers.approval_status} = 'approved'
+        AND trim(${xUserAccountLinks.x_user_id}, ${REJECTION_TRIM_CHARS}) <> ''
+    )`)
+    .limit(MAX_XID_REVIEW_AUTHORIZATION_ROWS + 1);
+
+  if (rows.length > MAX_XID_REVIEW_AUTHORIZATION_ROWS || rows.some((row) => row.oversized === 1)) {
+    return resolveXIdLinkRequestAuthorization(db, user);
+  }
+  // Same domain resolver and selected-X precedence as CURRENT. The complete
+  // DISTINCT projection retains all different permission rows for each X.
+  const ids = Array.from(new Set(rows
+    .filter((row) => resolveStaffPermissionKeys(row).has("xid.link_requests"))
+    .map((row) => row.x_user_id.trim()).filter(Boolean)))
+    .sort((left, right) => left.localeCompare(right));
+  const preferred = user.active_x_user_id?.trim() || null;
+  const actorXUserId = preferred && ids.includes(preferred) ? preferred : ids[0] ?? null;
+  return { allowed: actorXUserId !== null, actorXUserId };
+}
 
 /**
  * Candidate combined decision/notification read. The indexed request row is

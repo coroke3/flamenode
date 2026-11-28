@@ -269,7 +269,7 @@ test("SA-090/091 T08 middleware carries the exact authorizing X identity and den
 
 import { notificationOutbox } from "@flamenode/db/schema";
 import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
-import { createXIdLinkRejectionNotificationPorts, createXIdLinkRejectionSnapshotPorts, executeXIdLinkRejection, planXIdLinkRejection } from "@flamenode/server-core/xid/linkRequestReview";
+import { createXIdLinkRejectionNotificationPorts, createXIdLinkRejectionSnapshotPorts, executeXIdLinkRejection, planXIdLinkRejection, resolveXIdLinkRequestAuthorizationCandidate } from "@flamenode/server-core/xid/linkRequestReview";
 
 // Exercise the actual shared plan and atomic audit implementation against the
 // migrated schema. These are deliberately synthetic outbox envelopes: payload
@@ -905,13 +905,13 @@ test("SA-091 guarded host compares legacy and combined real-cookie guards, audit
     { name: "already approved", user: "u_admin", status: 409, reads: 4, initial: "approved" },
   ];
   for (const scenario of cases.flatMap((item) => [
-    { ...item, name: item.name + " (legacy guard)", combined: false, reads: item.reads - (item.commit ? 1 : 0) },
+    { ...item, name: item.name + " (legacy guard)", combined: false, reads: item.reads - (item.commit ? 1 : 0) - (["u_multi", "u_other"].includes(item.user) ? 1 : 0) },
     {
       ...item,
       name: item.name + " (combined guard)",
       combined: true,
       // Only paths that used the separate CostGuard read save one SELECT.
-      reads: (item.reads >= 3 ? item.reads - 1 : item.reads) - (item.commit ? 1 : 0),
+      reads: (item.reads >= 3 ? item.reads - 1 : item.reads) - (item.commit ? 1 : 0) - (["u_multi", "u_other"].includes(item.user) ? 1 : 0),
     },
   ])) {
     const sqlite = createSqlite();
@@ -1127,6 +1127,64 @@ test("SA-091 combined request snapshot preserves the full request and renews not
     assert.equal(d1.stats.batches, 0);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 0);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE target_id='joined-fixture'").get().n, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SA-091 bounded staff authority fast path matches canonical resolver and preserves overflow compatibility", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const check = async (user, expected, expectedReads) => {
+      const canonical = await authorizeXIdLinkRequestReview(db, user);
+      const before = d1.stats.reads;
+      const candidate = await resolveXIdLinkRequestAuthorizationCandidate(db, user);
+      assert.deepEqual(candidate, { allowed: canonical.allowed, actorXUserId: canonical.actorXUserId });
+      assert.deepEqual(candidate, expected);
+      assert.equal(d1.stats.reads - before, expectedReads);
+    };
+    const user = (id, active_x_user_id, role = "user") => ({ id, role, active_x_user_id });
+    const denied = { allowed: false, actorXUserId: null };
+    const staff = { allowed: true, actorXUserId: "x_staff" };
+    await check(user("u_admin", "x_admin", "admin"), { allowed: true, actorXUserId: null }, 0);
+    await check(user("u_nox", null), denied, 1);
+    await check(user("u_other", "x_other"), denied, 1);
+    await check(user("u_pend", "x_pend"), denied, 1);
+    insert(sqlite, "event_staff", {
+      id: "fast-reviewer", event_id: "ev2", x_user_id: "x_staff",
+      display_name: "reviewer", permission_preset: "xid_reviewer",
+    });
+    await check(user("u_staff", "x_staff"), staff, 1);
+    await check(user("u_multi", "x_m1"), staff, 1);
+    insert(sqlite, "event_staff", {
+      id: "fast-custom", event_id: "ev1", x_user_id: "x_m1",
+      display_name: "custom", permission_preset: "custom",
+      custom_permission_keys_json: '["xid.link_requests", null, "unrecognized"]',
+    });
+    await check(user("u_multi", " x_m1 "), { allowed: true, actorXUserId: "x_m1" }, 1);
+    await check(user("u_multi", null), { allowed: true, actorXUserId: "x_m1" }, 1);
+    sqlite.prepare("UPDATE event_staff SET custom_permission_keys_json=? WHERE id='fast-custom'").run("{invalid");
+    await check(user("u_multi", "x_m1"), staff, 1);
+    sqlite.prepare("UPDATE event_staff SET custom_permission_keys_json=? WHERE id='fast-custom'").run('["xid.link_requests"]' + " ".repeat(8192));
+    await check(user("u_multi", "x_m1"), { allowed: true, actorXUserId: "x_m1" }, 3);
+    sqlite.prepare("UPDATE event_staff SET custom_permission_keys_json=? WHERE id='fast-custom'").run('["xid.link_requests"]');
+    // 129 distinct permission projections: retain exact canonical behavior,
+    // not the selected actor from a truncated subset.
+    for (let i = 0; i < 129; i++) {
+      insert(sqlite, "events", { id: "overflow-" + i, title: "Overflow " + i });
+      insert(sqlite, "event_staff", {
+        id: "overflow-staff-" + i, event_id: "overflow-" + i, x_user_id: "x_staff",
+        display_name: "custom", permission_preset: "custom",
+        custom_permission_keys_json: JSON.stringify(["xid.link_requests", "fixture-" + i]),
+      });
+    }
+    await check(user("u_multi", "x_m1"), { allowed: true, actorXUserId: "x_m1" }, 3);
+    sqlite.exec("DELETE FROM x_user_account_links WHERE auth_user_id='u_multi' AND x_user_id='x_m1'");
+    await check(user("u_multi", "x_m1"), staff, 3);
+    assert.equal(d1.stats.batches, 0);
   } finally {
     sqlite.close();
   }

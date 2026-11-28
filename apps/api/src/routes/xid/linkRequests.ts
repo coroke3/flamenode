@@ -7,6 +7,7 @@ import type { QueueWakeHost } from "@flamenode/server-core/ports";
 import {
   createXIdLinkRejectionSnapshotPorts,
   executeXIdLinkRejection,
+  resolveXIdLinkRequestAuthorizationCandidate,
 } from "@flamenode/server-core/xid/linkRequestReview";
 import type { SessionUserLike } from "@flamenode/domain/video";
 import {
@@ -57,15 +58,22 @@ export async function authorizeXIdLinkRequestReview(
  * are already established. Store the authorizing X identity for the mutation's
  * audit actor; never infer it later from an untrusted request field.
  */
-export const xidLinkRequestReviewAuthorizationMiddleware: MiddlewareHandler<AppEnv> =
-  async (c, next) => {
+type XIdReviewAuthorityResolver = (db: ServerCoreDb, user: SessionUserLike) => Promise<XAuthorizationEvidence>;
+
+function createReviewAuthorizationMiddleware(
+  resolve: XIdReviewAuthorityResolver,
+): MiddlewareHandler<AppEnv> {
+  return async (c, next) => {
     const user = c.get("user");
     if (!user) {
       return c.json({ ok: false, message: "ログインが必要です。" }, 401);
     }
     let evidence: XIdLinkReviewAuthorization;
     try {
-      evidence = await authorizeXIdLinkRequestReview(c.get("db"), user);
+      const result = await resolve(c.get("db"), user);
+      evidence = result.allowed
+        ? { allowed: true, actorXUserId: result.actorXUserId }
+        : { allowed: false, actorXUserId: null, message: "X ID 申請を処理する権限がありません。" };
     } catch {
       // D1/provider exceptions can contain SQL, credentials and request data.
       // The authorization boundary must never serialize the raw exception.
@@ -84,6 +92,13 @@ export const xidLinkRequestReviewAuthorizationMiddleware: MiddlewareHandler<AppE
     // this catch must handle authorization only, not disguise later errors.
     await next();
   };
+}
+
+export const xidLinkRequestReviewAuthorizationMiddleware =
+  createReviewAuthorizationMiddleware(resolveXIdLinkRequestAuthorization);
+
+const xidLinkRequestReviewCandidateAuthorizationMiddleware =
+  createReviewAuthorizationMiddleware(resolveXIdLinkRequestAuthorizationCandidate);
 
 type XIdLinkRejectionOutcome = {
   status: 200 | 404 | 409 | 503;
@@ -113,6 +128,14 @@ export function createXIdLinkRejectionRoutes(
   guard: MiddlewareHandler<AppEnv>,
   execute: XIdLinkRejectionExecutor,
 ): Hono<AppEnv> {
+  return createRejectionRoutes(guard, execute, xidLinkRequestReviewAuthorizationMiddleware);
+}
+
+function createRejectionRoutes(
+  guard: MiddlewareHandler<AppEnv>,
+  execute: XIdLinkRejectionExecutor,
+  authorization: MiddlewareHandler<AppEnv>,
+): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
   routes.post(
     "/link-requests/:requestId/reject",
@@ -121,7 +144,7 @@ export function createXIdLinkRejectionRoutes(
       await next();
     },
     guard,
-    xidLinkRequestReviewAuthorizationMiddleware,
+    authorization,
     async (c) => {
       const user = c.get("user");
       if (!user) return c.json({ ok: false, message: "ログインが必要です。" }, 401);
@@ -179,7 +202,7 @@ export function createXIdLinkRejectionHostRoutes(
   guard: MiddlewareHandler<AppEnv>,
   loadWakeHost: (context: Context<AppEnv>) => Promise<QueueWakeHost>,
 ): Hono<AppEnv> {
-  return createXIdLinkRejectionRoutes(guard, (db, input, c) =>
+  return createRejectionRoutes(guard, (db, input, c) =>
     executeXIdLinkRejection(db, {
       ...input,
       ...createXIdLinkRejectionSnapshotPorts(db, {
@@ -187,7 +210,7 @@ export function createXIdLinkRejectionHostRoutes(
         allowLocalPreview: c.env.FLAMENODE_LOCAL_PREVIEW === "1",
       }, input.actorUserId),
       loadWakeHost: () => loadWakeHost(c),
-    }),
+    }), xidLinkRequestReviewCandidateAuthorizationMiddleware,
   );
 }
 
