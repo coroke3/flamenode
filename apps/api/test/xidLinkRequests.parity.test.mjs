@@ -893,7 +893,7 @@ test("SA-091 guarded host real cookie reaches audit/outboxes and wakes only afte
     { name: "wake loader failure after commit", user: "u_admin", status: 200, actor: null, reads: 5, commit: true, loaderFault: true },
     { name: "missing cookie", status: 401, reads: 0 },
     { name: "foreign origin", user: "u_admin", status: 403, reads: 0, crossOrigin: true },
-    { name: "banned session", user: "u_admin", status: 403, reads: 1, banned: true },
+    { name: "banned session", user: "u_admin", status: 403, reads: 2, banned: true },
     { name: "TOS not accepted", user: "u_admin", status: 403, reads: 2, tos: false },
     { name: "CostGuard blocked", user: "u_admin", status: 503, reads: 3, maintenance: true },
     { name: "staff without review permission", user: "u_other", status: 403, reads: 5 },
