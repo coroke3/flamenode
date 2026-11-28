@@ -3,6 +3,8 @@ import test from "node:test";
 import {
   readVisibilityManifestObject,
   putVisibilityManifestWithCas,
+  normalizePublicVisibilityBlockedEntitiesManifest,
+  releaseBlockedEntityInManifest,
 } from "./publicVisibilityManifest.ts";
 
 const manifest = {
@@ -229,5 +231,51 @@ test("manifest CAS never retries with invalid readback ETags and can recover on 
     assert.deepEqual(receipts, [expected, expected, { etagMatches: "etag-2" }]);
     assert.equal(gets, 2);
     assert.equal(mutates, 1);
+  }
+});
+
+test("first-create CAS merge preserves existing conflicting fence tokens", async () => {
+  for (const type of ["video", "event", "event_group", "x_user"]) {
+    for (const reverse of [false, true]) {
+      for (const sameToken of [false, true]) {
+        const first = { entity_type: type, entity_id: "Existing", fence_token: "a", blocked_at: 100 };
+        const second = { ...first, entity_id: type === "x_user" ? "existing" : "Existing",
+          fence_token: sameToken ? "a" : "b", blocked_at: 101 };
+        const entries = reverse ? [second, first] : [first, second];
+        const latest = { ...manifest, revision: 3, entities: entries };
+        const addition = { entity_type: "video", entity_id: "new", fence_token: "new", blocked_at: 102 };
+        const candidate = { ...manifest, entities: [addition] };
+        const receipts = [];
+        let gets = 0;
+        let stored;
+        await putVisibilityManifestWithCas({
+          async get() { gets += 1; return { etag: "latest", text: async () => JSON.stringify(latest) }; },
+          async put(_key, body, options) {
+            if (options.onlyIf instanceof Headers) {
+              receipts.push(options.onlyIf.get("if-none-match"));
+              return null;
+            }
+            receipts.push(options.onlyIf);
+            assert.deepEqual(options.onlyIf, { etagMatches: "latest" });
+            stored = JSON.parse(body);
+            return {};
+          },
+        }, candidate, null);
+        assert.equal(gets, 1);
+        assert.deepEqual(receipts, ["*", { etagMatches: "latest" }]);
+        assert.deepEqual(stored.entities, [
+          ...normalizePublicVisibilityBlockedEntitiesManifest(latest).entities, addition,
+        ]);
+        assert.equal(stored.revision, 4);
+        if (sameToken) {
+          assert.deepEqual(releaseBlockedEntityInManifest(stored, type, first.entity_id, "a", 103).entities,
+            [addition]);
+        } else {
+          for (const entry of entries) {
+            assert.equal(releaseBlockedEntityInManifest(stored, type, entry.entity_id, entry.fence_token, 103), null);
+          }
+        }
+      }
+    }
   }
 });
