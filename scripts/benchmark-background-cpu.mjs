@@ -1691,9 +1691,12 @@ export function aggregateBackgroundSamples(rows, noiseMs, baselineResolutionMs) 
   }
   const resolutionMs = rows.reduce((max, r) => Math.max(max, r.resolutionMs), baselineResolutionMs);
   const summary = aggregate(rows, { runtimeClass: "S3", resolutionMs, noiseMs });
-  // Keep the pre-existing all-kind maximum and D-14-1 verdict. This does
-  // not claim the native replay, warm-only or quiet-host acceptance gates.
-  return { ...summary, resolutionMs, verdict: backgroundVerdict(summary.overallMax, noiseMs, resolutionMs) };
+  // Background D-09/D-14-1 uses all four measured kinds, including cold.
+  // The shared API aggregate may intentionally exclude cold from its own maximum.
+  const maxima = ["normal", "limit", "invalid", "cold"]
+    .map(kind => summary.kinds[kind]?.max).filter(max => max != null);
+  const overallMax = maxima.length ? Math.max(...maxima) : null;
+  return { ...summary, overallMax, resolutionMs, verdict: backgroundVerdict(overallMax, noiseMs, resolutionMs) };
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const T0 = Date.now();

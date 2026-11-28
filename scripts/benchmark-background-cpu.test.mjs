@@ -2154,3 +2154,25 @@ test("MIG-0610: offline report cannot label incomplete or inconsistent CPU evide
   verdict(row(), "PASS", { kinds: ["normal"] }); // presentation metadata cannot hide required kinds
   assert.ok(renderMarkdown(report(row(), { kinds: ["normal"] })).includes("| cold |"));
 });
+
+test("MIG-0610: background maximum retains all four kinds independently of the shared API aggregate", () => {
+  const kinds = ["normal", "limit", "invalid", "cold"];
+  for (const dominant of kinds) for (const peak of [1, 7.95, 8.1, 20]) {
+    for (const noise of [0.1, 4.5]) for (const resolution of [0.1, 0.5]) {
+      const rows = kinds.flatMap(kind => Array.from({length: 50}, (_, i) => ({
+        kind, cpuMs: kind === dominant && i === 49 ? peak : 1,
+        resolutionMs: resolution, status: 200, bytes: 10, d1: 0, unexpected: false,
+      })));
+      const summary = aggregateBackgroundSamples(rows, noise, resolution);
+      assert.equal(summary.overallMax, peak);
+      assert.equal(summary.kinds[dominant].max, peak);
+      assert.equal(summary.verdict, backgroundVerdict(peak, noise, resolution));
+      const report = { samples: 50, coldSamples: 50, triggers: [],
+        jobs: [{ id: "fixture", worker: "sync", noiseMs: noise, validMeasure: true, summary }] };
+      assert.ok(renderMarkdown(report).includes("**" + summary.verdict + "**"));
+    }
+  }
+  const cold = [{kind: "cold", cpuMs: 20, resolutionMs: 0.1, status: 200, unexpected: false}];
+  assert.equal(aggregateBackgroundSamples(cold, 0.1, 0.1).overallMax, 20);
+  assert.equal(aggregateBackgroundSamples(cold, 0.1, 0.1).verdict, "FAIL");
+});
