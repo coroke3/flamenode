@@ -888,72 +888,78 @@ export async function transferEventOwnership(args: {
 
   await assertOperableOwnerX(args.db, afterTo.x_user_id);
 
-  await mutateWithAudit(args.db, {
-    preMutationAssertions: [args.db.run(assertCondition(sql`
-      (SELECT COUNT(*) FROM event_staff
+  try {
+    await mutateWithAudit(args.db, {
+      preMutationAssertions: [args.db.run(assertCondition(sql`
+        (SELECT COUNT(*) FROM event_staff
+          WHERE event_id = ${args.eventId}
+            AND id IN (${args.fromStaffId}, ${args.toStaffId})
+            AND (${transferSnapshotMatches(from!)} OR ${transferSnapshotMatches(to!)})) = 2
+        -- The self-confirmation decision must still describe the source X ID
+        -- at the mutation boundary, including approved links of either role.
+        AND EXISTS (
+          SELECT 1 FROM x_user_account_links AS self_link
+          INNER JOIN x_users AS self_xu ON self_xu.id = self_link.x_user_id
+          WHERE self_link.auth_user_id = ${args.actorUserId}
+            AND self_link.x_user_id = ${from!.x_user_id}
+            AND self_xu.approval_status = 'approved'
+        ) = ${actorIsFrom ? 1 : 0}
+      `))],
+      mutationStatements: [args.db.run(sql`
+        UPDATE event_staff
+        SET permission_preset = CASE
+              WHEN id = ${args.toStaffId} THEN 'owner'
+              WHEN id = ${args.fromStaffId} THEN 'manager'
+              ELSE permission_preset
+            END,
+            custom_permission_keys_json = CASE
+              WHEN id IN (${args.toStaffId}, ${args.fromStaffId}) THEN NULL
+              ELSE custom_permission_keys_json
+            END,
+            updated_at = ${now}
         WHERE event_id = ${args.eventId}
           AND id IN (${args.fromStaffId}, ${args.toStaffId})
-          AND (${transferSnapshotMatches(from!)} OR ${transferSnapshotMatches(to!)})) = 2
-      -- The self-confirmation decision must still describe the source X ID
-      -- at the mutation boundary, including approved links of either role.
-      AND EXISTS (
-        SELECT 1 FROM x_user_account_links AS self_link
-        INNER JOIN x_users AS self_xu ON self_xu.id = self_link.x_user_id
-        WHERE self_link.auth_user_id = ${args.actorUserId}
-          AND self_link.x_user_id = ${from!.x_user_id}
-          AND self_xu.approval_status = 'approved'
-      ) = ${actorIsFrom ? 1 : 0}
-    `))],
-    mutationStatements: [args.db.run(sql`
-      UPDATE event_staff
-      SET permission_preset = CASE
-            WHEN id = ${args.toStaffId} THEN 'owner'
-            WHEN id = ${args.fromStaffId} THEN 'manager'
-            ELSE permission_preset
-          END,
-          custom_permission_keys_json = CASE
-            WHEN id IN (${args.toStaffId}, ${args.fromStaffId}) THEN NULL
-            ELSE custom_permission_keys_json
-          END,
-          updated_at = ${now}
-      WHERE event_id = ${args.eventId}
-        AND id IN (${args.fromStaffId}, ${args.toStaffId})
-        AND (SELECT permission_preset FROM event_staff WHERE id = ${args.fromStaffId} AND event_id = ${args.eventId}) = 'owner'
-        AND (SELECT updated_at FROM event_staff WHERE id = ${args.fromStaffId} AND event_id = ${args.eventId}) = ${from!.updated_at}
-        AND (SELECT updated_at FROM event_staff WHERE id = ${args.toStaffId} AND event_id = ${args.eventId}) = ${to!.updated_at}
-        AND (SELECT COUNT(*) FROM event_staff WHERE event_id = ${args.eventId} AND id IN (${args.fromStaffId}, ${args.toStaffId})) = 2
-        AND ${operableOwnerXSql(afterTo.x_user_id)}
-    `)],
-    expectedMutationChanges: 2,
-    audits: [
-      {
-        table_name: "event_staff",
-        target_id: afterFrom.id,
-        operation: "UPDATE",
-        before: snapshot(from!),
-        after: snapshot(afterFrom),
-        actor_user_id: args.actorUserId,
-        reason: args.reason,
-        context,
-        retention_class: "long_audit",
-        restore_strategy: "update_before",
-        strict: true,
-      },
-      {
-        table_name: "event_staff",
-        target_id: afterTo.id,
-        operation: "UPDATE",
-        before: snapshot(to!),
-        after: snapshot(afterTo),
-        actor_user_id: args.actorUserId,
-        reason: args.reason,
-        context,
-        retention_class: "long_audit",
-        restore_strategy: "update_before",
-        strict: true,
-      },
-    ],
-  });
+          AND (SELECT permission_preset FROM event_staff WHERE id = ${args.fromStaffId} AND event_id = ${args.eventId}) = 'owner'
+          AND (SELECT updated_at FROM event_staff WHERE id = ${args.fromStaffId} AND event_id = ${args.eventId}) = ${from!.updated_at}
+          AND (SELECT updated_at FROM event_staff WHERE id = ${args.toStaffId} AND event_id = ${args.eventId}) = ${to!.updated_at}
+          AND (SELECT COUNT(*) FROM event_staff WHERE event_id = ${args.eventId} AND id IN (${args.fromStaffId}, ${args.toStaffId})) = 2
+          AND ${operableOwnerXSql(afterTo.x_user_id)}
+      `)],
+      expectedMutationChanges: 2,
+      audits: [
+        {
+          table_name: "event_staff",
+          target_id: afterFrom.id,
+          operation: "UPDATE",
+          before: snapshot(from!),
+          after: snapshot(afterFrom),
+          actor_user_id: args.actorUserId,
+          reason: args.reason,
+          context,
+          retention_class: "long_audit",
+          restore_strategy: "update_before",
+          strict: true,
+        },
+        {
+          table_name: "event_staff",
+          target_id: afterTo.id,
+          operation: "UPDATE",
+          before: snapshot(to!),
+          after: snapshot(afterTo),
+          actor_user_id: args.actorUserId,
+          reason: args.reason,
+          context,
+          retention_class: "long_audit",
+          restore_strategy: "update_before",
+          strict: true,
+        },
+      ],
+    });
+  } catch (cause) {
+    // Mutation failures are not trusted domain-input validation errors.
+    // Preserve the cause for diagnostics and CURRENT unstable_rethrow.
+    throw new Error("event ownership transfer mutation failed", { cause });
+  }
 
   return { transferRunId };
 }

@@ -628,3 +628,56 @@ test("SEC-933: transfer audit payload limit is per entry and preserves existing 
     }
   }
 });
+
+test("SEC-933: transfer mutation failures retain cause without reflecting trusted denial text", async () => {
+  const allowed = "代表権限を付与できるのはイベント代表者または管理者だけです。";
+  const prompt = "確認のため「TRANSFER evt-1」と入力してください。";
+  const hasCause = (error, predicate) => {
+    assert.equal(error.message, "event ownership transfer mutation failed");
+    const seen = new Set();
+    for (let current = error.cause; current && !seen.has(current); current = current.cause) {
+      seen.add(current);
+      if (predicate(current)) return true;
+    }
+    return false;
+  };
+  for (const message of [allowed, prompt, "malformed JSON"]) {
+    const provider = new Error(message);
+    let inject = true;
+    const { sqlite, db, stats } = transferWorld(() => { if (inject) throw provider; });
+    try {
+      const before = transferRawSnapshot(sqlite);
+      const args = transferArgs(db);
+      await assert.rejects(transferEventOwnership(args), error => hasCause(error, cause => cause === provider));
+      assert.equal(stats.batches, 1);
+      assert.deepEqual(transferRawSnapshot(sqlite), before);
+      assert.equal(auditCount(sqlite), 0);
+      await assert.rejects(transferEventOwnership({ ...args, confirmText: "wrong" }),
+        error => error.message === prompt);
+      assert.equal(stats.batches, 1);
+      inject = false;
+      const result = await transferEventOwnership(args);
+      assert.ok(result.transferRunId);
+      assert.equal(stats.batches, 2);
+      assert.equal(auditCount(sqlite), 2);
+      assert.equal(staffRow(sqlite, "staff-1").permission_preset, "manager");
+      assert.equal(staffRow(sqlite, "staff-2").permission_preset, "owner");
+    } finally { sqlite.close(); }
+  }
+  const { sqlite, db, stats } = transferWorld();
+  try {
+    const before = transferRawSnapshot(sqlite);
+    sqlite.exec(`
+      CREATE TRIGGER sec933_colliding_audit_error BEFORE INSERT ON audit_logs
+      WHEN NEW.table_name='event_staff' AND NEW.target_id='staff-2'
+        AND (SELECT permission_preset FROM event_staff WHERE id='staff-1')='manager'
+        AND (SELECT permission_preset FROM event_staff WHERE id='staff-2')='owner'
+      BEGIN SELECT RAISE(ABORT, '${allowed}'); END;
+    `);
+    await assert.rejects(transferEventOwnership(transferArgs(db)),
+      error => hasCause(error, cause => String(cause.message).includes(allowed)));
+    assert.equal(stats.batches, 1);
+    assert.deepEqual(transferRawSnapshot(sqlite), before);
+    assert.equal(auditCount(sqlite), 0);
+  } finally { sqlite.close(); }
+});
