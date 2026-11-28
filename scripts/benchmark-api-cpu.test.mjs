@@ -145,6 +145,76 @@ test("MIG-0639: Worker stamps control responses with monotonically increasing pr
   const second = await worker.fetch(new Request("http://bench.local/__bench/noop"), {}, {});
   assert.deepEqual(benchmarkControlProvenance(second, "noop"), { workerBuild: "control-provenance", requestOrdinal: 2 });
 });
+test("MIG-0639: generated Worker gaps cannot certify ordinary requests after overlapping or failed controls", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalIdentity = globalThis.__flamenodeBenchIdentity;
+  try {
+    for (const overlaps of [1, 2, 4]) {
+      const build = "ordinal-overlap-" + overlaps;
+      const worker = await loadReplayWorker(build, null, 'return new Response("unused");');
+      const tracker = createBenchmarkRequestTracker();
+      const call = (route, init, env = {}) =>
+        worker.fetch(new Request("http://bench.local" + route, init), env, {});
+      const first = await call("/__bench/ping");
+      assert.deepEqual(tracker.anchor(first, "readiness", build), { workerBuild: build, requestOrdinal: 1 });
+      assert.deepEqual(tracker.accept(await call("/__bench/noop"), "measure", build), { workerBuild: build, requestOrdinal: 2 });
+      let release, enter;
+      const held = new Promise(resolve => { release = resolve; });
+      const entered = new Promise(resolve => { enter = resolve; });
+      const pending = call("/__bench/r2", { method: "PUT", body: "fixture" }, {
+        BUCKET: { async put() { enter(); await held; } },
+      });
+      const rejected = assert.rejects(pending, /concurrent worker request/);
+      try {
+        await Promise.race([entered, rejected.then(() => { throw Error("control ended before entering barrier"); })]);
+        for (let i = 0; i < overlaps; i++) {
+          await assert.rejects(call("/__bench/noop"), /concurrent worker request/);
+        }
+      } finally {
+        release();
+        await rejected;
+      }
+      const gap = await call("/__bench/ping");
+      assert.equal(gap.status, 200);
+      assert.equal(gap.headers.get("x-bench-request"), String(4 + overlaps));
+      assert.throws(() => tracker.accept(gap, "control", build), /discontinuous worker request ordinal/);
+      const later = await call("/__bench/noop");
+      assert.equal(later.headers.get("x-bench-request"), String(5 + overlaps));
+      assert.throws(() => tracker.accept(later, "measure", build), /discontinuous worker request ordinal/);
+
+      // Only an explicit new readiness anchor can certify the replacement.
+      const nextBuild = build + "-replacement";
+      const replacement = await loadReplayWorker(nextBuild, null, 'return new Response("unused");');
+      const next = await replacement.fetch(new Request("http://bench.local/__bench/ping"), {}, {});
+      assert.throws(() => tracker.accept(next, "measure", nextBuild), /missing worker generation anchor/);
+      assert.deepEqual(tracker.anchor(next, "readiness", nextBuild), { workerBuild: nextBuild, requestOrdinal: 1 });
+      const good = await replacement.fetch(new Request("http://bench.local/__bench/noop"), {}, {});
+      assert.deepEqual(tracker.accept(good, "measure", nextBuild), { workerBuild: nextBuild, requestOrdinal: 2 });
+      assert.throws(() => tracker.accept(gap, "measure", nextBuild), /unexpected worker generation/);
+    }
+
+    const build = "ordinal-failed-registration";
+    const worker = await loadReplayWorker(build, null, 'return new Response("unused");');
+    const tracker = createBenchmarkRequestTracker();
+    const call = (route, init) => worker.fetch(new Request("http://bench.local" + route, init), {}, {});
+    tracker.anchor(await call("/__bench/ping"), "readiness", build);
+    const rejected = await call("/__bench/script", { method: "POST", body: "not JSON" });
+    assert.equal(rejected.status, 400);
+    assert.equal(rejected.headers.get("x-bench-request"), "2");
+    // The host must not consume a failed control as an accepted measurement.
+    const gap = await call("/__bench/noop");
+    assert.equal(gap.headers.get("x-bench-request"), "3");
+    assert.throws(() => tracker.accept(gap, "measure", build), /discontinuous worker request ordinal/);
+    const later = await call("/__bench/noop");
+    assert.equal(later.headers.get("x-bench-request"), "4");
+    assert.throws(() => tracker.accept(later, "measure", build), /discontinuous worker request ordinal/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalIdentity === undefined) delete globalThis.__flamenodeBenchIdentity;
+    else globalThis.__flamenodeBenchIdentity = originalIdentity;
+  }
+});
+
 test("MIG-0639 / #918 native KV diagnostic transport: seed, exact read receipt, cache hit, failure and isolation", async () => {
   const sha256 = async raw => createHash("sha256").update(raw, "utf8").digest("hex");
   const fixture = buildOperationModeMirrorFixture("malformed-tail:65537");
