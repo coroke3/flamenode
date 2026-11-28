@@ -819,13 +819,15 @@ export function AdminSpreadsheetEditableGrid({
 
   async function addRow(): Promise<void> {
     if (!canMutate || !insertOpen) return;
-    const row: Record<string, string> = {};
+    const entries: Array<[string, string]> = [];
     for (const c of insertColumns) {
+      if (!Object.hasOwn(insertDraft, c.name)) continue;
       const value = insertDraft[c.name];
-      if (value != null && value !== "") row[c.name] = value;
+      if (value != null && value !== "") entries.push([c.name, value]);
     }
+    const row = Object.fromEntries(entries);
     if (Object.keys(row).length === 0 ||
-        primaryKeys.some(c => !(c in row))) {
+        primaryKeys.some(c => !Object.hasOwn(row, c))) {
       setNotice("追加する行の主キーを入力してください。");
       return;
     }
@@ -1003,7 +1005,7 @@ export function AdminSpreadsheetEditableGrid({
         <div aria-label="新規行フォーム">
           {insertColumns.map(c => (
             <label key={c.name}>{c.name}
-              <input type="text" value={insertDraft[c.name] ?? ""} disabled={busy}
+              <input type="text" value={Object.hasOwn(insertDraft, c.name) ? insertDraft[c.name] : ""} disabled={busy}
                 onChange={e => setInsertDraft(d => ({ ...d, [c.name]: e.target.value }))} />
             </label>
           ))}

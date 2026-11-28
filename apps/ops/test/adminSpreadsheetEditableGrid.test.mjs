@@ -665,3 +665,50 @@ test("MIG-0737 U01 PK wire: own composite components survive PATCH, Undo, Redo a
     } finally { await ui.cleanup(); }
   }
 });
+
+test("MIG-0737 U01 insert wire: only own entered columns, complete composite keys, lossless special names", async () => {
+  // Synthetic Grid boundary metadata, not actual registered D1 column names.
+  for (const keys of [["__proto__", "id"], ["id", "__proto__"], ["constructor", "id"], ["toString", "id"]]) {
+    const special = keys.find(name => name !== "id");
+    const optional = special === "constructor" ? "hasOwnProperty" : "constructor";
+    const data = {
+      ...fixture("videos", "editable", 1, []), primaryKeys: keys,
+      columns: [
+        ...keys.map((name, i) => ({ name, type: "TEXT", editable: false, pk: i + 1, notNull: true })),
+        columns[1], columns[2],
+        { name: optional, type: "TEXT", editable: true, pk: 0, notNull: false },
+        { name: "generated", type: "TEXT", editable: true, pk: 0, generated: true, notNull: false },
+      ],
+    };
+    const sent = [];
+    let refreshes = 0;
+    const ui = await mount({ data, allowMutations: true, onRefresh: () => { refreshes++; },
+      fetchFn: async (_, init) => {
+        sent.push({ method: init.method, body: JSON.parse(init.body) });
+        return json(200, { ok: true });
+      } });
+    try {
+      await click(ui, "行を追加");
+      const form = ui.host.querySelector('[aria-label="新規行フォーム"]');
+      assert.ok(form);
+      assert.deepEqual([...form.querySelectorAll("label")].map(label => label.textContent), [...keys, "title", optional]);
+      assert.ok([...form.querySelectorAll("input")].every(el => el.value === ""), "untouched prototype-named fields start blank");
+      await input(ui, "id", "001");
+      await input(ui, "title", "new title");
+      await click(ui, "追加を保存");
+      assert.equal(sent.length, 0, "missing own PK must stop before transport");
+      assert.equal(refreshes, 0);
+      assert.match(ui.host.textContent, /主キーを入力/);
+      await input(ui, special, "  日本語😀  ");
+      if (keys[0] === "id") await input(ui, optional, "optional entered");
+      await click(ui, "追加を保存");
+      const expected = Object.fromEntries([["id", "001"], [special, "  日本語😀  "], ["title", "new title"],
+        ...(keys[0] === "id" ? [[optional, "optional entered"]] : [])]);
+      assert.deepEqual(sent, [{ method: "POST", body: { table: "videos", row: expected } }]);
+      assert.ok(Object.hasOwn(sent[0].body.row, special));
+      assert.equal(Object.hasOwn(sent[0].body.row, optional), keys[0] === "id");
+      assert.equal(refreshes, 1);
+      assert.equal(ui.host.querySelector('[aria-label="新規行フォーム"]'), null);
+    } finally { await ui.cleanup(); }
+  }
+});
