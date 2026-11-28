@@ -501,3 +501,46 @@ test("RH-025 CURRENT: rejected Cache API bodies are cancelled without delaying R
     else delete globalThis.caches;
   }
 });
+
+
+test("RH-025 CURRENT provider exceptions keep fixed outage log and response receipts", async (t) => {
+  const payloads = [
+    new Error("fixture-secret-sql SELECT private_column", { cause: new Error("fixture-secret-cause") }),
+    { message: "fixture-secret-binding", token: "fixture-secret-token" },
+    "fixture-secret-string",
+    null,
+  ];
+  const logs = [];
+  t.mock.method(console, "error", (...args) => { logs.push(args); });
+  for (const failure of payloads) {
+    for (const stage of ["D1", "R2"]) {
+      logs.length = 0;
+      let prepares = 0, gets = 0;
+      const env = {
+        DB: { prepare(sql) {
+          prepares++;
+          assert.equal(sql, SLOT_SUBMISSION_ICON_LOOKUP_SQL);
+          return { bind() { return { async first() {
+            if (stage === "D1") throw failure;
+            return {
+              slot_status: "submitted", reserved_by_user_id: "user-1", slot_x_user_id: "x",
+              slot_visibility_mode: "public_name", event_visibility_status: "public",
+              creator_icon_url: "/api/media/video-icons/x/icon.webp",
+            };
+          } }; } };
+        } },
+        BUCKET: { async get() { gets++; throw failure; } },
+      };
+      const response = await serveSlotSubmissionIcon(env, VALID_SLOT_ID, null);
+      assert.equal(response.status, 503);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(response.headers.get("retry-after"), "30");
+      assert.equal(await response.text(), stage === "D1" ? "Media access check unavailable" : "Media storage unavailable");
+      assert.deepEqual([prepares, gets], [1, stage === "D1" ? 0 : 1]);
+      const marker = stage === "D1" ? "D1 lookup failed" : "R2 read failed";
+      assert.deepEqual(logs.filter(args => typeof args[0] === "string" &&
+        args[0].startsWith("[slot-submission-icon]")), [["[slot-submission-icon] " + marker]]);
+      assert.ok(!logs.some(args => args.length > 1 && args.slice(1).includes(failure)));
+    }
+  }
+});

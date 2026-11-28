@@ -747,3 +747,41 @@ test("RH-025 Hono: rejected Cache API bodies are cancelled without delaying R2 f
     else delete globalThis.caches;
   }
 });
+
+
+test("RH-025 Hono provider exceptions keep fixed outage log and response receipts", async (t) => {
+  const payloads = [
+    new Error("fixture-secret-sql SELECT private_column", { cause: new Error("fixture-secret-cause") }),
+    { message: "fixture-secret-binding", token: "fixture-secret-token" },
+    "fixture-secret-string",
+    null,
+  ];
+  const logs = [];
+  t.mock.method(console, "error", (...args) => { logs.push(args); });
+  for (const failure of payloads) {
+    for (const stage of ["D1", "R2"]) {
+      logs.length = 0;
+      const { env, calls } = bindings();
+      env.DB.prepare = function(sql) {
+        calls.queries.push(sql);
+        assert.equal(sql, SLOT_SUBMISSION_ICON_LOOKUP_SQL);
+        return { bind() { return { async first() {
+          if (stage === "D1") throw failure;
+          return validRow;
+        } }; } };
+      };
+      env.BUCKET.get = async key => { calls.objects.push(key); throw failure; };
+      const response = await request("/api/media/slot-submission-icon/" + SLOT, env);
+      const prepares = calls.queries.length, gets = calls.objects.length;
+      assert.equal(response.status, 503);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(response.headers.get("retry-after"), "30");
+      assert.equal(await response.text(), stage === "D1" ? "Media access check unavailable" : "Media storage unavailable");
+      assert.deepEqual([prepares, gets], [1, stage === "D1" ? 0 : 1]);
+      const marker = stage === "D1" ? "D1 lookup failed" : "R2 read failed";
+      assert.deepEqual(logs.filter(args => typeof args[0] === "string" &&
+        args[0].startsWith("[slot-submission-icon]")), [["[slot-submission-icon] " + marker]]);
+      assert.ok(!logs.some(args => args.length > 1 && args.slice(1).includes(failure)));
+    }
+  }
+});
