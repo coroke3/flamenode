@@ -119,3 +119,59 @@ export function planSpreadsheetGridPaste(
   }
   return cells;
 }
+
+type ClipboardPastePlan = {
+  kind: "invalid" | "empty" | "readonly" | "scalar" | "tabular" | "no-target";
+  cells: PasteCell[];
+  hasDuplicateTargets: boolean;
+};
+
+/**
+ * CURRENT scalar/tabular ingress projection, given the already parsed
+ * plain/HTML grid from the future shared parser. No Clipboard API, editor,
+ * HTTP or write authority. Duplicate targets remain in their original order
+ * for parity diagnostics; the caller must not treat this plan as dispatchable.
+ */
+export function planSpreadsheetClipboardPaste(
+  plain: string,
+  parsedGrid: ReadonlyArray<ReadonlyArray<string>>,
+  columns: ReadonlyArray<PasteColumn>,
+  focus: GridCell,
+  rowCount: number,
+  tableEditable: boolean,
+): ClipboardPastePlan {
+  const empty = (kind: ClipboardPastePlan["kind"]): ClipboardPastePlan =>
+    ({ kind, cells: [], hasDuplicateTargets: false });
+  if (!tableEditable || !Number.isSafeInteger(rowCount) || rowCount < 1 ||
+      columns.length === 0 || !Number.isSafeInteger(focus.row) ||
+      !Number.isSafeInteger(focus.col)) return empty("invalid");
+  const origin = {
+    row: Math.min(Math.max(0, focus.row), rowCount - 1),
+    col: Math.min(Math.max(0, focus.col), columns.length - 1),
+  };
+  const tabular = plain.includes("\t") ||
+    plain.split(/\r?\n/).filter(line => line.length > 0).length > 1 ||
+    parsedGrid.length > 1 || (parsedGrid[0]?.length ?? 0) > 1;
+  if (!tabular) {
+    const trimmed = plain.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+    if (!trimmed) return empty("empty");
+    const column = columns[origin.col];
+    if (!column.editable || column.pk !== 0 || column.generated) return empty("readonly");
+    return {
+      kind: "scalar",
+      cells: [{ rowIndex: origin.row, column: column.name,
+        value: trimmed.toUpperCase() === "NULL" ? null : trimmed }],
+      hasDuplicateTargets: false,
+    };
+  }
+  const cells = planSpreadsheetGridPaste(parsedGrid, columns, origin, rowCount, tableEditable);
+  if (cells.length === 0) return empty("no-target");
+  const seen = new Set<string>();
+  let hasDuplicateTargets = false;
+  for (const cell of cells) {
+    const key = JSON.stringify([cell.rowIndex, cell.column]);
+    if (seen.has(key)) hasDuplicateTargets = true;
+    seen.add(key);
+  }
+  return { kind: "tabular", cells, hasDuplicateTargets };
+}

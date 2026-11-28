@@ -4,6 +4,7 @@ import {
   moveSpreadsheetFocus,
   copySpreadsheetSelection,
   planSpreadsheetGridPaste,
+  planSpreadsheetClipboardPaste,
 } from "../.test-dist/apps/ops/src/routes/admin/spreadsheetGridKeyboard.js";
 
 test("MIG-0737 U01: arrow/home/end navigation clamps to visible grid", () => {
@@ -224,4 +225,82 @@ test("MIG-0737 U01 paste plan: empty/readonly/invalid coordinates produce no pla
   assert.deepEqual(planSpreadsheetGridPaste(grid, columns, focus, 2, true),
     [{ rowIndex: 0, column: "title", value: "  untouched  " }]);
   assert.equal(JSON.stringify([columns, grid, focus]), before);
+});
+
+test("MIG-0737 U01 clipboard ingress: scalar preserves literal text rather than treating one parsed cell as a header", () => {
+  const focus = { row: 1, col: 1 };
+  for (const [plain, parsed, expected] of [
+    ["  title  ", [["  title  "]], "title"],
+    ['"a,b"', [["a,b"]], '"a,b"'],
+    ["  NuLl  ", [["  NuLl  "]], null],
+    ["  日本語 🚀  ", [["  日本語 🚀  "]], "日本語 🚀"],
+    ["0", [["0"]], "0"],
+    [" a\n", [[" a"]], "a"],
+  ]) {
+    assert.deepEqual(planSpreadsheetClipboardPaste(plain, parsed, pasteColumns, focus, 3, true),
+      { kind: "scalar", cells: [{ rowIndex: 1, column: "title", value: expected }], hasDuplicateTargets: false });
+  }
+  for (const [plain, parsed] of [["", []], ["  ", []], ["", [["HTML-only scalar"]]], ["\r\n", []]]) {
+    assert.deepEqual(planSpreadsheetClipboardPaste(plain, parsed, pasteColumns, focus, 3, true),
+      { kind: "empty", cells: [], hasDuplicateTargets: false });
+  }
+});
+
+test("MIG-0737 U01 clipboard ingress: parsed HTML/CSV/TSV and line separators use the existing tabular planner", () => {
+  const focus = { row: 1, col: 1 };
+  for (const [plain, parsed] of [
+    ["a,b", [["a", "b"]]],
+    ["a\tb", [["a", "b"]]],
+    ["a\rb", [["a"], ["b"]]],
+    ["a\nb", [["a"], ["b"]]],
+    ["a\r\nb", [["a"], ["b"]]],
+    ["", [["title", "note"], ["  a  ", "NULL"]]],
+    ["plain fallback", [["title", "note"], ["  a  ", "NULL"]]],
+    ['"a\tb"', [["a\tb"]]],
+    ['"a\nb"', [["a\nb"]]],
+    ["note,title\n\nx,y", [["note", "title"], ["x", "y"]]],
+  ]) {
+    assert.deepEqual(planSpreadsheetClipboardPaste(plain, parsed, pasteColumns, focus, 3, true),
+      { kind: "tabular", cells: planSpreadsheetGridPaste(parsed, pasteColumns, focus, 3, true), hasDuplicateTargets: false });
+  }
+  assert.deepEqual(planSpreadsheetClipboardPaste("", [["title", "note"], ["  a  ", "NULL"]], pasteColumns, focus, 3, true),
+    { kind: "tabular", cells: [
+      { rowIndex: 1, column: "title", value: "  a  " }, { rowIndex: 1, column: "note", value: null },
+    ], hasDuplicateTargets: false });
+});
+
+test("MIG-0737 U01 clipboard ingress: duplicate destinations are identified without silently deduplicating or changing order", () => {
+  const parsed = Object.freeze([Object.freeze(["TITLE", "note", " title "]),
+    Object.freeze(["first", "middle", "second"]), Object.freeze(["third", "other", "fourth"])]);
+  const columns = Object.freeze(pasteColumns.map(column => Object.freeze({ ...column })));
+  const focus = Object.freeze({ row: 0, col: 4 });
+  const before = JSON.stringify([parsed, columns, focus]);
+  const plan = planSpreadsheetClipboardPaste("", parsed, columns, focus, 2, true);
+  assert.deepEqual(plan, { kind: "tabular", cells: [
+    { rowIndex: 0, column: "title", value: "first" }, { rowIndex: 0, column: "note", value: "middle" },
+    { rowIndex: 0, column: "title", value: "second" }, { rowIndex: 1, column: "title", value: "third" },
+    { rowIndex: 1, column: "note", value: "other" }, { rowIndex: 1, column: "title", value: "fourth" },
+  ], hasDuplicateTargets: true });
+  assert.equal(planSpreadsheetClipboardPaste("", [["title"], ["same"], ["same"]], columns, focus, 2, true).hasDuplicateTargets, false);
+  assert.equal(planSpreadsheetClipboardPaste("", [["id", "id", "title"], ["1", "2", "x"]], columns, focus, 2, true).hasDuplicateTargets, false);
+  assert.equal(JSON.stringify([parsed, columns, focus]), before);
+});
+
+test("MIG-0737 U01 clipboard ingress: no writes are planned for invalid, immutable, or unavailable destinations", () => {
+  const empty = kind => ({ kind, cells: [], hasDuplicateTargets: false });
+  for (const col of [0, 3, 4]) {
+    assert.deepEqual(planSpreadsheetClipboardPaste("x", [["x"]], pasteColumns, { row: 0, col }, 2, true), empty("readonly"));
+  }
+  for (const count of [0, -1, 1.5, NaN, Infinity]) {
+    assert.deepEqual(planSpreadsheetClipboardPaste("x", [["x"]], pasteColumns, { row: 0, col: 1 }, count, true), empty("invalid"));
+  }
+  for (const focus of [{ row: NaN, col: 1 }, { row: 0, col: Infinity }, { row: 1.5, col: 0 }]) {
+    assert.deepEqual(planSpreadsheetClipboardPaste("x", [["x"]], pasteColumns, focus, 2, true), empty("invalid"));
+  }
+  assert.deepEqual(planSpreadsheetClipboardPaste("x", [["x"]], [], { row: 0, col: 0 }, 2, true), empty("invalid"));
+  assert.deepEqual(planSpreadsheetClipboardPaste("x", [["x"]], pasteColumns, { row: 0, col: 1 }, 2, false), empty("invalid"));
+  assert.deepEqual(planSpreadsheetClipboardPaste("\t", [], pasteColumns, { row: 0, col: 1 }, 2, true), empty("no-target"));
+  assert.deepEqual(planSpreadsheetClipboardPaste("id,derived\nx,y", [["id", "derived"], ["x", "y"]], pasteColumns, { row: 0, col: 1 }, 2, true), empty("no-target"));
+  assert.deepEqual(planSpreadsheetClipboardPaste("x", [["x"]], pasteColumns, { row: -8, col: 2 }, 2, true),
+    { kind: "scalar", cells: [{ rowIndex: 0, column: "note", value: "x" }], hasDuplicateTargets: false });
 });
