@@ -152,13 +152,24 @@ export const adminVideoDetailRoutes = new Hono<AppEnv>().get("/:id", async (c) =
 
   const truncated = [eventIds, questions, members, chapters, software].some((surface) => surface.truncated);
 
-  const chaptersByXUserId = new Map<string, string[]>();
+  const chaptersByXUserId = new Map<string, { labels: string[]; joined?: string }>();
   for (const chapter of chapters.items) {
     if (!chapter.x_user_id) continue;
-    const labels = chaptersByXUserId.get(chapter.x_user_id) ?? [];
-    labels.push(`${formatChapterTime(chapter.chapter_time)} ${chapter.chapter_label}`);
-    chaptersByXUserId.set(chapter.x_user_id, labels);
+    let group = chaptersByXUserId.get(chapter.x_user_id);
+    if (!group) {
+      group = { labels: [] };
+      chaptersByXUserId.set(chapter.x_user_id, group);
+    }
+    group.labels.push(`${formatChapterTime(chapter.chapter_time)} ${chapter.chapter_label}`);
   }
+  // CURRENT repeats the same chapter text for members sharing an X ID.
+  // Cache only requested strings; keep every member and every response byte.
+  const chapterText = (xUserId: string | null): string | null => {
+    if (!xUserId) return null;
+    const group = chaptersByXUserId.get(xUserId);
+    if (!group) return null;
+    return (group.joined ??= group.labels.join(", "));
+  };
 
   const openCaseCount = moderationCases.filter((item) => item.status === "open").length;
   const openVoidCaseId =
@@ -194,7 +205,7 @@ export const adminVideoDetailRoutes = new Hono<AppEnv>().get("/:id", async (c) =
         role: member.role,
         x_user_id: member.x_user_id,
         is_public_member: member.is_public_member === 1,
-        chapters: member.x_user_id ? (chaptersByXUserId.get(member.x_user_id)?.join(", ") ?? null) : null,
+        chapters: chapterText(member.x_user_id),
       })),
     },
     moderationCases,
