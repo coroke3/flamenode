@@ -1202,3 +1202,153 @@ test("SEC-800: genuine non-owner denial remains the fixed 409 after coherent adm
     s.sqlite.close();
   }
 });
+
+
+// SEC-933: measure the complete authenticated SA-034 path, not just the
+// directly mounted staff handler. Preserve the distinct postcommit projection
+// failure boundary established by MIG-0654/MIG-0516. A passing fixture is
+// not S3 acceptance (pre-reads and batches are reported, not waived).
+test("SEC-933: parent SA-034 transfer accounts for both batches and preserves postcommit projection failure", async (t) => {
+  const { manageRoutes } = await import("../src/routes/manage/index.ts");
+  for (const user of [ADMIN, MEMBER]) {
+    for (const scenario of ["normal", "missing-marker", "marker-abort", "queue-abort", "wrong-confirm", "stale-cas"]) {
+      const label = user.role + "/" + scenario;
+      const s = setup({
+        user,
+        beforeTransferBatch: scenario === "stale-cas"
+          ? (sqlite) => sqlite.exec("UPDATE event_staff SET display_name='Concurrent target' WHERE id='s-target'")
+          : undefined,
+      });
+      try {
+        // setup() uses a synthetic direct-route context; explicitly seed the
+        // real session/role consumed by the parent middleware instead.
+        s.sqlite.prepare('UPDATE "user" SET role=? WHERE id=?').run(user.role, user.id);
+        s.sqlite.exec('CREATE TABLE "session" ("sessionToken" TEXT PRIMARY KEY, "userId" TEXT, expires INTEGER)');
+        s.sqlite.prepare('INSERT INTO "session" VALUES (?,?,?)')
+          .run("sec933-transfer-session", user.id, Date.now() + 60_000);
+        s.sqlite.exec(
+          "INSERT INTO x_users (id,x_name,approval_status) VALUES ('target_x','Target','approved');" +
+          "INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES ('admin-1','target_x','owner');" +
+          "INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,is_public,created_at,updated_at) " +
+          "VALUES ('s-target','ev-1','target_x','Target','reviewer',0,1,1)"
+        );
+        if (scenario === "missing-marker") s.sqlite.exec("DELETE FROM public_build_state WHERE id=1");
+        if (scenario === "marker-abort") s.sqlite.exec(
+          "CREATE TRIGGER sec933_marker_abort BEFORE UPDATE ON public_build_state BEGIN SELECT RAISE(ABORT,'synthetic marker failure'); END"
+        );
+        if (scenario === "queue-abort") s.sqlite.exec(
+          "CREATE TRIGGER sec933_queue_abort BEFORE INSERT ON static_rebuild_queue BEGIN SELECT RAISE(ABORT,'synthetic queue failure'); END"
+        );
+        const marker = () => s.sqlite.prepare("SELECT * FROM public_build_state WHERE id=1").get() ?? null;
+        const markerBefore = marker();
+        const roles = () => s.sqlite.prepare("SELECT id,permission_preset FROM event_staff ORDER BY id").all()
+          .map(({ id, permission_preset }) => [id, permission_preset]);
+        const oldRoles = [["s-owner","owner"],["s-target","reviewer"]];
+        const calls = [];
+        // Same logical D1 tracing contract as the existing parent SA-032
+        // fixture. Count executions, not prepare() calls.
+        const binding = {
+          prepare(sql) {
+            const statement = s.db.prepare(sql);
+            return {
+              bind(...params) {
+                const bound = statement.bind(...params);
+                const wrapped = { ...bound };
+                for (const method of ["first","all","raw","run"]) {
+                  wrapped[method] = async (...args) => {
+                    calls.push({ kind: "statement", method, sql, binds: params.length });
+                    return bound[method](...args);
+                  };
+                }
+                return wrapped;
+              },
+            };
+          },
+          async batch(statements) {
+            calls.push({ kind: "batch", statements: statements.map((statement) => ({
+              sql: statement._sql, binds: statement._params.length,
+            })) });
+            return s.db.batch(statements);
+          },
+        };
+        await withThrowingDiagnostics(async ({ errors, warningArgs }) => {
+          const result = await manageRoutes.request("https://example.test/events/ev-1/owner-transfer", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              origin: "https://example.test",
+              cookie: "__Secure-authjs.session-token=sec933-transfer-session",
+            },
+            body: JSON.stringify(scenario === "wrong-confirm"
+              ? { ...transfer, confirm_text: "TRANSFER other" } : transfer),
+          }, { DB: binding, NEXT_PUBLIC_SITE_URL: "https://example.test" });
+          const body = await result.json();
+          assert.equal(result.headers.get("cache-control"), "private, no-store", label);
+          const batches = calls.filter((call) => call.kind === "batch");
+          const direct = calls.filter((call) => call.kind === "statement");
+          const firstBatch = calls.findIndex((call) => call.kind === "batch");
+          const pre = firstBatch < 0 ? direct : calls.slice(0, firstBatch);
+          const total = direct.length + batches.reduce((n, batch) => n + batch.statements.length, 0);
+          assert.ok(pre.some((call) => call.kind === "statement" && call.sql.includes('FROM "session"')), label);
+          assert.ok(pre.some((call) => call.kind === "statement" && call.sql.includes("terms_reaccept_required")), label);
+          assert.ok(pre.some((call) => call.kind === "statement" && call.sql.includes("operation_mode")), label);
+          assert.equal(direct.length, s.stats.reads + direct.filter((call) => call.method === "run").length, label);
+          assert.equal(batches.length, s.stats.batches, label);
+          assert.equal(total, direct.length + s.stats.batchStatements, label);
+          assert.ok(total <= 50, label + ": D1 hard statement ceiling");
+          for (const statement of [...direct, ...batches.flatMap((batch) => batch.statements)]) {
+            assert.ok(statement.binds <= 100, label + ": D1 bind ceiling");
+          }
+          t.diagnostic(label + ": preReads=" + pre.length + ", direct=" + direct.length +
+            ", batches=" + (batches.map((batch) => batch.statements.length).join("+") || "none") +
+            ", total=" + total + ", status=" + result.status);
+          if (scenario === "wrong-confirm" || scenario === "stale-cas") {
+            assert.equal(result.status, scenario === "wrong-confirm" ? 409 : 503, label + ": " + JSON.stringify(body));
+            assert.equal(body.ok, false, label);
+            if (scenario === "stale-cas") {
+              assert.deepEqual(body, { ok: false, message: GENERIC }, label);
+              assert.deepEqual(errors, [["[MIG-0654] owner transfer unavailable"]], label);
+              assert.equal(s.receipt.transferInterleavings, 1, label);
+              assert.equal(s.sqlite.prepare("SELECT display_name FROM event_staff WHERE id='s-target'").get().display_name,
+                "Concurrent target", label);
+            } else assert.deepEqual(errors, [], label);
+            assert.equal(batches.length, scenario === "wrong-confirm" ? 0 : 1, label);
+            assert.deepEqual(roles(), oldRoles, label);
+            assert.equal(s.count("audit_logs"), 0, label);
+            assert.equal(s.count("static_rebuild_queue"), 0, label);
+            assert.deepEqual(marker(), markerBefore, label);
+            assert.deepEqual(warningArgs, [], label);
+          } else {
+            assert.equal(result.status, 200, label + ": " + JSON.stringify(body));
+            assert.deepEqual(body, { ok: true, pendingPublicReflection: true }, label);
+            assert.equal(batches.length, 2, label + ": separate strict and best-effort batches");
+            const [mutation, projection] = batches;
+            assert.ok(mutation.statements.some((statement) => /UPDATE\s+event_staff\s+SET\s+permission_preset\s*=\s*CASE/i.test(statement.sql)), label);
+            assert.ok(mutation.statements.some((statement) => /INSERT INTO\s+"?audit_logs/i.test(statement.sql)), label);
+            assert.equal(projection.statements.length, 3, label);
+            assert.match(projection.statements[0].sql, /INSERT INTO static_rebuild_queue/, label);
+            assert.match(projection.statements[1].sql, /UPDATE public_build_state/, label);
+            assert.match(projection.statements[2].sql, /WHEN changes\(\) = \? THEN 1/, label);
+            assert.deepEqual(roles(), [["s-owner","manager"],["s-target","owner"]], label);
+            const audits = s.sqlite.prepare("SELECT target_id,actor_user_id FROM audit_logs WHERE table_name='event_staff' ORDER BY target_id").all()
+              .map(({ target_id, actor_user_id }) => [target_id, actor_user_id]);
+            assert.deepEqual(audits, [["s-owner",user.id],["s-target",user.id]], label);
+            assert.equal(s.count("audit_logs"), 2, label);
+            assert.deepEqual(errors, [], label);
+            if (scenario === "normal") {
+              assert.equal(s.count("static_rebuild_queue"), 4, label);
+              assert.ok(marker().requested_at > markerBefore.requested_at, label);
+              assert.deepEqual(warningArgs, [], label);
+            } else {
+              assert.equal(s.count("static_rebuild_queue"), 0, label + ": entire projection batch rolls back");
+              assert.deepEqual(marker(), markerBefore, label);
+              assert.deepEqual(warningArgs, [["[static-rebuild]", "bulk_enqueue_failed"]], label);
+            }
+          }
+        });
+      } finally {
+        s.sqlite.close();
+      }
+    }
+  }
+});
