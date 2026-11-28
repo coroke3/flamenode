@@ -37,6 +37,101 @@ export function integrityAuditIssueHref(
   }
 }
 
+/** Presentation-only subset of the pinned MIG-0626 result, not a runtime DTO schema. */
+type IntegrityPresentationRow = {
+  id: string;
+  title: string;
+  area: string;
+  severity: "danger" | "warning" | "info";
+  description: string;
+  count: number;
+  issues: readonly { id: string; title: string; description: string }[];
+  moreCount: number;
+  recommendation: string;
+  sqlPreview?: string;
+};
+
+/** Caller supplies a complete validated collection; never round the sum of safe counts. */
+export function summarizeIntegrityResults(results: readonly Pick<IntegrityPresentationRow, "severity" | "count">[]) {
+  if (results.length === 0) return null;
+  let issueCount = BigInt(0);
+  const bySeverity = { danger: 0, warning: 0, info: 0 };
+  for (const result of results) {
+    if (!Number.isSafeInteger(result.count) || result.count < 0) return null;
+    issueCount += BigInt(result.count);
+    if (result.count > 0) bySeverity[result.severity]++;
+  }
+  return { issueCount: issueCount.toString(), ...bySeverity };
+}
+
+const integritySeverity = {
+  danger: { label: "危険", badge: "fn-badge-danger", color: "var(--accent-danger)" },
+  warning: { label: "警告", badge: "fn-badge-warning", color: "var(--accent-warning)" },
+  info: { label: "確認", badge: "fn-badge-soft", color: "var(--border-subtle)" },
+} as const;
+
+/** U03b preparation: no mounted caller until MIG-0626 and route acceptance. */
+export function IntegrityResultsPreview({ results }: {
+  results: readonly IntegrityPresentationRow[];
+}): React.ReactElement {
+  const summary = summarizeIntegrityResults(results);
+  if (summary === null) return <p role="alert">診断結果を取得できませんでした。</p>;
+  const metrics = [
+    { label: "総検出件数", value: summary.issueCount, color: "var(--text-primary)" },
+    { label: "危険チェック", value: summary.danger, color: "var(--accent-danger)" },
+    { label: "警告チェック", value: summary.warning, color: "var(--accent-warning)" },
+    { label: "確認チェック", value: summary.info, color: "var(--text-primary)" },
+  ];
+  return <>
+    <section aria-label="診断集計" style={{ marginTop: 16, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 8 }}>
+      {metrics.map(metric => <div key={metric.label} className="fn-card" style={{ padding: "12px 14px" }}>
+        <div className="fn-muted" style={{ fontSize: 11 }}>{metric.label}</div>
+        <strong style={{ display: "block", marginTop: 4, fontSize: 24, color: metric.color, overflowWrap: "anywhere" }}>{metric.value}</strong>
+      </div>)}
+    </section>
+    <section aria-label="診断詳細" style={{ marginTop: 20, display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 420px), 1fr))", gap: 14 }}>
+      {results.map(result => {
+        const severity = integritySeverity[result.severity];
+        return <article key={result.id} className="fn-card" style={{ display: "grid", gap: 12, minWidth: 0, borderColor: result.count > 0 ? severity.color : "var(--border-subtle)" }}>
+          <header style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
+            <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
+                <span className={`fn-badge ${severity.badge}`}>{severity.label}</span>
+                <span className="fn-badge fn-badge-soft">{result.area}</span>
+              </div>
+              <h2 style={{ margin: 0, fontSize: 15 }}>{result.title}</h2>
+              <p className="fn-muted" style={{ margin: "4px 0 0", fontSize: 12, lineHeight: 1.65 }}>{result.description}</p>
+            </div>
+            <div style={{ minWidth: 0, maxWidth: "45%", textAlign: "right", fontVariantNumeric: "tabular-nums", overflowWrap: "anywhere" }}>
+              <strong style={{ fontSize: 22 }}>{result.count}</strong>
+              <div className="fn-muted" style={{ fontSize: 11 }}>件</div>
+            </div>
+          </header>
+          {result.count === 0 ? <p role="status" style={{ margin: 0, padding: "10px 12px", background: "var(--accent-success-soft, #dcfce7)", color: "var(--accent-success, #166534)", borderRadius: "var(--radius-sm)", fontWeight: 700 }}>問題なし</p> :
+            <div style={{ display: "grid", gap: 8, padding: 10, border: "1px solid var(--border-subtle)", borderRadius: "var(--radius-sm)", background: "var(--bg-elevated)", overflowWrap: "anywhere" }}>
+              {result.issues.map((issue, index) => <div key={`${index}:${issue.id}`} style={{ display: "grid", gap: 4, paddingBottom: 8, borderBottom: "1px solid var(--border-subtle)" }}>
+                <strong style={{ fontSize: 13 }}>{issue.title || issue.id}</strong>
+                <span className="fn-muted" style={{ fontFamily: "monospace", fontSize: 11 }}>{issue.id}</span>
+                <p style={{ margin: 0, fontSize: 12 }}>{issue.description}</p>
+                {/* Navigation stays deferred until the accepted producer and router are re-pinned. */}
+              </div>)}
+              {result.moreCount > 0 && <p className="fn-muted" style={{ margin: 0, fontSize: 12 }}>他 {result.moreCount} 件あります。表示は最大{result.id === "slots_duplicate_start_time" ? 5 : 50}件です。</p>}
+            </div>}
+          <section style={{ display: "grid", gap: 6, fontSize: 12, lineHeight: 1.65, overflowWrap: "anywhere" }}>
+            <strong>推奨対応</strong>
+            <p style={{ margin: 0 }}>{result.recommendation}</p>
+            {result.sqlPreview && <details>
+              <summary>修復SQLプレビュー（この画面では実行されません）</summary>
+              <p className="fn-muted" style={{ fontSize: 11 }}>この画面は読み取り専用です。修復SQLは確認用プレビューであり、ここから実行することはできません。</p>
+              <pre style={{ marginTop: 6, padding: 10, overflow: "auto", whiteSpace: "pre-wrap", border: "1px solid var(--border-subtle)", borderRadius: "var(--radius-sm)", fontSize: 11 }}>{result.sqlPreview}</pre>
+            </details>}
+          </section>
+        </article>;
+      })}
+    </section>
+  </>;
+}
+
 /** Deliberately does not invent check results: the current Hono run=1 still returns 501. */
 export function AdminIntegrityView({ data, shouldRun, onRefresh }: {
   data: OpsDataState<AdminIntegrityResponse>;

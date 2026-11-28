@@ -10,7 +10,7 @@ import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, g
 import { AdminHealth, AdminHealthView } from "../.test-dist/apps/ops/src/routes/admin/AdminHealth.js";
 import { AdminSecurity, AdminSecurityView } from "../.test-dist/apps/ops/src/routes/admin/AdminSecurity.js";
 import { AdminWorkers, AdminWorkersView } from "../.test-dist/apps/ops/src/routes/admin/AdminWorkers.js";
-import { AdminIntegrity, AdminIntegrityView, integrityAuditIssueHref } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
+import { AdminIntegrity, AdminIntegrityView, integrityAuditIssueHref, IntegrityResultsPreview, summarizeIntegrityResults } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
 import { DiagnosticStatusResults, normalizeDiagnosticFilter } from "../.test-dist/apps/ops/src/routes/admin/DiagnosticStatusResults.js";
 import { OpsLink } from "../.test-dist/apps/ops/src/components/shared/OpsLink.js";
 
@@ -2130,4 +2130,68 @@ test("MIG-0736 U03b staged audit links resolve to the exact detail route paramet
       assert.equal(integrityAuditIssueHref(checkId, { id, adminHref: prefix + id }), undefined);
     }
   }
+});
+
+test("MIG-0736 U03b staged integrity summary preserves exact aggregate counts and check severities", () => {
+  const counts = [0, 1, 2, 5, 50, 51, 1000, Number.MAX_SAFE_INTEGER];
+  for (const danger of counts) for (const warning of counts) for (const info of counts) {
+    const rows = Object.freeze([
+      Object.freeze({ severity: "danger", count: danger }),
+      Object.freeze({ severity: "warning", count: warning }),
+      Object.freeze({ severity: "info", count: info }),
+    ]);
+    assert.deepEqual(summarizeIntegrityResults(rows), {
+      issueCount: (BigInt(danger) + BigInt(warning) + BigInt(info)).toString(),
+      danger: danger > 0 ? 1 : 0, warning: warning > 0 ? 1 : 0, info: info > 0 ? 1 : 0,
+    });
+  }
+  for (const count of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(summarizeIntegrityResults([{ severity: "danger", count }]), null);
+  }
+  assert.equal(summarizeIntegrityResults([]), null);
+  const max = Number.MAX_SAFE_INTEGER;
+  assert.deepEqual(summarizeIntegrityResults(Array.from({ length: 36 }, () => ({ severity: "danger", count: max }))), {
+    issueCount: (36n * BigInt(max)).toString(), danger: 36, warning: 0, info: 0,
+  });
+});
+
+test("MIG-0736 U03b staged integrity cards retain read-only evidence and exact bounded sample counts", () => {
+  const sample = (n) => Array.from({ length: n }, (_, i) => Object.freeze({
+    id: "duplicate", title: i === 0 ? "" : "sample " + i,
+    description: "<script>untrusted text</script>",
+    adminHref: "javascript:alert(1)", publicHref: "https://example.invalid/",
+  }));
+  const common = { area: "slots", description: "description", recommendation: "recommendation" };
+  const rows = [
+    { ...common, id: "slots_duplicate_start_time", title: "pair", severity: "warning",
+      count: 7, issues: sample(5), moreCount: 2, sqlPreview: "<script>SQL text only</script>" },
+    { ...common, id: "audit_events_orphan", title: "audit", severity: "danger",
+      count: 52, issues: sample(50), moreCount: 2 },
+    { ...common, id: "zero", title: "clear", severity: "info", count: 0, issues: [], moreCount: 0 },
+  ];
+  const dom = new JSDOM(render(h(IntegrityResultsPreview, { results: rows })));
+  try {
+    const doc = dom.window.document;
+    const metrics = [...doc.querySelectorAll('[aria-label="診断集計"] strong')].map(x => x.textContent);
+    assert.deepEqual(metrics, ["59", "1", "1", "0"]);
+    const cards = [...doc.querySelectorAll('[aria-label="診断詳細"] article')];
+    assert.equal(cards.length, 3);
+    assert.deepEqual(cards.map(x => x.querySelector("h2")?.textContent), ["pair", "audit", "clear"]);
+    assert.equal(cards[0].querySelectorAll("span.fn-muted").length, 5);
+    assert.equal(cards[1].querySelectorAll("span.fn-muted").length, 50);
+    assert.ok(cards[0].textContent.includes("他 2 件あります。表示は最大5件です。"));
+    assert.ok(cards[1].textContent.includes("他 2 件あります。表示は最大50件です。"));
+    assert.ok(cards[0].textContent.includes("<script>untrusted text</script>"));
+    assert.equal(cards[0].querySelector("pre")?.textContent, "<script>SQL text only</script>");
+    assert.equal(cards[0].querySelector("details")?.hasAttribute("open"), false);
+    assert.equal(cards[2].querySelector('[role="status"]')?.textContent, "問題なし");
+    assert.equal(doc.querySelectorAll("a, button, script, form, iframe").length, 0);
+    assert.equal(doc.querySelectorAll("pre").length, 1);
+    assert.equal(doc.querySelectorAll('[role="status"]').length, 1);
+  } finally { dom.window.close(); }
+  const invalid = new JSDOM(render(h(IntegrityResultsPreview, { results: [] })));
+  try {
+    assert.equal(invalid.window.document.querySelector('[role="alert"]')?.textContent, "診断結果を取得できませんでした。");
+    assert.equal(invalid.window.document.querySelectorAll("article, [role='status']").length, 0);
+  } finally { invalid.window.close(); }
 });
