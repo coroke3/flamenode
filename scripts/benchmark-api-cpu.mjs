@@ -3063,8 +3063,8 @@ async function createWranglerTarget(plan, opts) {
 // --------------------------------------------------------------------- runner
 function tag(prefix, n) { return `${prefix}${n.toString(36)}`; }
 
-export async function runScenario(target, sc, opts, state, samples = []) {
-  const note = (kind, spec, r, cpuMs) => samples.push({
+export async function runScenario(target, sc, opts, state, samples = [], warmups = null) {
+  const note = (kind, spec, r, cpuMs, destination = samples) => destination.push({
     kind, cpuMs, status: r.status, bytes: r.bytes, d1: r.d1, d1RowsReturned: r.d1RowsReturned, d1PerQueryRows: r.d1PerQueryRows, cacheState: r.cacheState ?? null,
     unexpected: !spec.expect.includes(r.status) || r.replayStatusMismatch === true || r.replayRowsMismatch === true || (spec.expectCache != null && r.cacheState !== spec.expectCache) || r.bodyReuseMismatch === true || r.responseBodyMismatch === true || (hasResponseExpectation(spec) && r.responseBodyMismatch !== false),
   });
@@ -3078,7 +3078,8 @@ export async function runScenario(target, sc, opts, state, samples = []) {
       const spec = make(i, `${runTag}w`);
       if (spec.setup) await target.exec(spec.setup);
       if (spec.clearCache) await target.clearCache?.();
-      await target.run(spec, await target.record(spec));
+      const r = await target.run(spec, await target.record(spec));
+      if (warmups) note(kind, spec, r, r.cpuMs, warmups);
     }
     for (let i = 0; i < opts.samples; i += 1) {
       const spec = make(i, runTag);
@@ -3339,12 +3340,20 @@ export function summarizeOperationModeKvDiagnostic(collected, pre, post, opts, r
 // a local diagnostic receipt, not a claim that the target was healthy.
 export async function runOperationModeKvDiagnostic(target, baseline, fixture, opts, timing) {
   const state = { tagSeq: 0 };
-  const preRows = [], postRows = [];
+  const preRows = [], postRows = [], preWarmups = [], postWarmups = [];
+  const withWarmup = (rows, warmups, resolution) => {
+    const measured = operationModeKvBaseline(rows, opts.samples, resolution);
+    const warmup = operationModeKvBaseline(warmups, opts.warmup, resolution);
+    const valid = Object.values(warmup.kinds).every(k => k.count === opts.warmup
+      && k.n === opts.warmup && k.unexpected === 0);
+    // Validate warmup receipts without folding discarded CPU into measured noise.
+    return { ...measured, warmup: { ...warmup, valid }, quiet: measured.quiet && valid };
+  };
   let collected = { samples: [], warmupFailures: [], warmupReceipts: [], stopReason: null };
   let stage = "pre-baseline";
   try {
-    await runScenario(target, baseline, opts, state, preRows);
-    if (!operationModeKvBaseline(preRows, opts.samples, target.resolutionMs).quiet) {
+    await runScenario(target, baseline, opts, state, preRows, preWarmups);
+    if (!withWarmup(preRows, preWarmups, target.resolutionMs).quiet) {
       collected.stopReason = "STOP_BASELINE";
     } else {
       stage = "collect";
@@ -3352,7 +3361,7 @@ export async function runOperationModeKvDiagnostic(target, baseline, fixture, op
       // A broken transport/collector must not start another request.
       if (collected.stopReason !== "STOP_EXCEPTION") {
         stage = "post-baseline";
-        await runScenario(target, baseline, opts, state, postRows);
+        await runScenario(target, baseline, opts, state, postRows, postWarmups);
       }
     }
   } catch {
@@ -3366,9 +3375,9 @@ export async function runOperationModeKvDiagnostic(target, baseline, fixture, op
     }
   }
   // Apply the final observed profiler resolution to both baselines.
-  const pre = operationModeKvBaseline(preRows, opts.samples, target.resolutionMs);
-  const post = postRows.length ? operationModeKvBaseline(postRows, opts.samples, target.resolutionMs) : null;
-  return { collected, baseline: { pre, post, preRows, postRows } };
+  const pre = withWarmup(preRows, preWarmups, target.resolutionMs);
+  const post = postRows.length || postWarmups.length ? withWarmup(postRows, postWarmups, target.resolutionMs) : null;
+  return { collected, baseline: { pre, post, preRows, postRows, preWarmups, postWarmups } };
 }
 
 function readOperationModeKvCommand(run, valid) {

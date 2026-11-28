@@ -178,7 +178,7 @@ test("MIG-0639 native KV runner separates reset miss, warm hit, elapsed expiry a
   const fixture = buildOperationModeMirrorFixture("malformed-tail:65537");
   const body = JSON.stringify(fixture.expected), sha = "a".repeat(64);
   const opts = { samples: 2, warmup: 1, coldSamples: 2, skipCold: false };
-  function fake({ early = false, bad = null, discontinuity = null, atRound = 2, fault = null, baselineAt = null, closeFail = false } = {}) {
+  function fake({ early = false, bad = null, discontinuity = null, atRound = 2, fault = null, baselineAt = null, closeFail = false, badBaselineAt = null, badBaseline = null } = {}) {
     let t = 0, build = 0, ordinal = 0, phase = 0, seeds = 0, round = 0;
     let coldRound = -1, baselineRuns = 0, closes = 0;
     const fail = () => { throw new Error("synthetic private exception marker"); };
@@ -225,7 +225,7 @@ test("MIG-0639 native KV runner separates reset miss, warm hit, elapsed expiry a
         if (!spec.operationModeKv) {
           if (++baselineRuns === baselineAt) fail();
           ordinal++;
-          return { status: 200, bytes: 1, cpuMs: 1 };
+          return { status: 200, bytes: 1, cpuMs: 1, ...(baselineRuns === badBaselineAt ? badBaseline : {}) };
         }
         const kind = ["miss", "hit", "expiry"][phase++];
         maybeFail("warm-" + kind, round - 1);
@@ -365,10 +365,56 @@ test("MIG-0639 native KV runner separates reset miss, warm hit, elapsed expiry a
   assert.equal(receipt.collected.samples.length, 200);
   assert.equal(receipt.baseline.preRows.length, 150);
   assert.equal(receipt.baseline.postRows.length, 150);
+  assert.equal(receipt.baseline.preWarmups.length, 30);
+  assert.equal(receipt.baseline.postWarmups.length, 30);
+  assert.equal(receipt.baseline.pre.warmup.valid, true);
+  assert.equal(receipt.baseline.post.warmup.valid, true);
   assert.equal(complete.closes(), 1);
   assert.equal(summarizeReport(receipt.collected).verdict, "LOCAL_DIAGNOSTIC_WITHIN_S2");
   assert.equal(summarizeReport({ ...receipt.collected, warmupReceipts: [] }).verdict, "STOP_RECEIPT");
   assert.equal(summarizeReport({ ...receipt.collected, warmupReceipts: receipt.collected.warmupReceipts.slice(1) }).verdict, "STOP_RECEIPT");
+  // Baseline warmups are evidence, not measured noise. A returned fault
+  // must not disappear merely because all subsequent measurements succeed.
+  const perKind = completeOpts.warmup + completeOpts.samples;
+  for (const stage of ["pre", "post"]) {
+    for (let kind = 0; kind < 3; kind++) {
+      const first = (stage === "post" ? 3 * perKind : 0) + kind * perKind + 1;
+      for (const badBaseline of [{ status: 503 }, { replayStatusMismatch: true },
+        { replayRowsMismatch: true }, { responseBodyMismatch: true }, { cpuMs: NaN }]) {
+        const f = fake({ badBaselineAt: first, badBaseline });
+        const report = await runOperationModeKvDiagnostic(f.target, baseline, fixture, completeOpts, f);
+        const b = report.baseline[stage];
+        const rows = report.baseline[stage === "pre" ? "preWarmups" : "postWarmups"];
+        assert.equal(rows.length, 30);
+        assert.equal(b.warmup.valid, false);
+        assert.equal(b.quiet, false);
+        assert.equal(b.max, 1);
+        assert.equal(report.collected.samples.length, stage === "pre" ? 0 : 200);
+        assert.equal(summarizeOperationModeKvDiagnostic(report.collected, report.baseline.pre,
+          report.baseline.post, completeOpts, .1, "linux").verdict, "STOP_BASELINE");
+        assert.equal(f.closes(), 1);
+      }
+      // A measured 503 still fails without falsely invalidating the warmups.
+      const f = fake({ badBaselineAt: first + completeOpts.warmup, badBaseline: { status: 503 } });
+      const report = await runOperationModeKvDiagnostic(f.target, baseline, fixture, completeOpts, f);
+      assert.equal(report.baseline[stage].warmup.valid, true);
+      assert.equal(report.baseline[stage].quiet, false);
+      assert.equal(summarizeOperationModeKvDiagnostic(report.collected, report.baseline.pre,
+        report.baseline.post, completeOpts, .1, "linux").verdict, "STOP_BASELINE");
+    }
+  }
+  const slowWarmup = fake({ badBaselineAt: 1, badBaseline: { cpuMs: 50 } });
+  const slow = await runOperationModeKvDiagnostic(slowWarmup.target, baseline, fixture, completeOpts, slowWarmup);
+  assert.equal(slow.baseline.pre.warmup.max, 50);
+  assert.equal(slow.baseline.pre.warmup.valid, true);
+  assert.equal(slow.baseline.pre.max, 1);
+  assert.equal(slow.baseline.pre.quiet, true);
+  assert.equal(summarizeOperationModeKvDiagnostic(slow.collected, slow.baseline.pre,
+    slow.baseline.post, completeOpts, .1, "linux").verdict, "LOCAL_DIAGNOSTIC_WITHIN_S2");
+  const generic = fake();
+  const genericRows = await runScenario(generic.target, baseline, opts, { tagSeq: 0 });
+  assert.equal(genericRows.length, 6);
+  assert.equal(generic.baselineRuns(), 9);
   for (const baselineAt of [1,2,3,4,9,10,11,12,13,18]) {
     const f = fake({ baselineAt, closeFail: true });
     const result = await runOperationModeKvDiagnostic(f.target, baseline, fixture, opts, f);
@@ -380,6 +426,9 @@ test("MIG-0639 native KV runner separates reset miss, warm hit, elapsed expiry a
     assert.equal(result.collected.cleanupFailed, true);
     assert.equal(result.baseline.preRows.length, pre ? retained : 6);
     assert.equal(result.baseline.postRows.length, pre ? 0 : retained);
+    const retainedWarmups = Math.floor(completed / 3) + (completed % 3 > 0 ? 1 : 0);
+    assert.equal(result.baseline.preWarmups.length, pre ? retainedWarmups : 3);
+    assert.equal(result.baseline.postWarmups.length, pre ? 0 : retainedWarmups);
     assert.equal(result.collected.samples.length, pre ? 0 : 8);
     assert.equal(f.closes(), 1);
   }
