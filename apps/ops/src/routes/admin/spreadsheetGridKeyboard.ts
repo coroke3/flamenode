@@ -258,3 +258,72 @@ export function inspectSpreadsheetPasteDestinations(
   }
   return { kind: "visible-wire-unique-only", matchedCells: cells.length };
 }
+
+type RangeMutationPlan = { kind: "invalid" | "no-target" | "planned"; cells: PasteCell[] };
+
+/**
+ * Pure CURRENT clear/fill-down projection. Cut may reuse a clear plan only
+ * after a separately verified clipboard receipt. Never dispatch these cells
+ * directly: inspect visible destinations and establish live authority, PK
+ * provenance, atomicity, server identity/CAS and budget before a bulk write.
+ */
+export function planSpreadsheetRangeMutation(
+  action: "clear" | "fillDown",
+  rows: ReadonlyArray<Record<string, unknown>>,
+  columns: ReadonlyArray<PasteColumn>,
+  anchor: GridCell,
+  focus: GridCell,
+  tableEditable: boolean,
+): RangeMutationPlan {
+  const stop = (kind: "invalid" | "no-target"): RangeMutationPlan => ({ kind, cells: [] });
+  if (!tableEditable || rows.length === 0 || columns.length === 0) return stop("no-target");
+  const valid = (p: GridCell) => Number.isSafeInteger(p.row) && Number.isSafeInteger(p.col) &&
+    p.row >= 0 && p.row < rows.length && p.col >= 0 && p.col < columns.length;
+  if (!valid(anchor) || !valid(focus)) return stop("invalid");
+  const names = new Set<string>();
+  for (const column of columns) {
+    if (typeof column.name !== "string" || !column.name.trim() || column.name.includes("\0") ||
+        /[\uD800-\uDFFF]/u.test(column.name) || names.has(column.name.toLowerCase()) ||
+        !Number.isSafeInteger(column.pk) || column.pk < 0) return stop("invalid");
+    names.add(column.name.toLowerCase());
+  }
+  const r0 = Math.min(anchor.row, focus.row), r1 = Math.max(anchor.row, focus.row);
+  const c0 = Math.min(anchor.col, focus.col), c1 = Math.max(anchor.col, focus.col);
+  const eligible = (c: PasteColumn) => c.pk === 0 && c.editable === true && !c.generated;
+  const ownCell = (r: number, c: PasteColumn) => {
+    const row = rows[r];
+    return !!row && typeof row === "object" && !Array.isArray(row) && Object.hasOwn(row, c.name);
+  };
+  const cells: PasteCell[] = [];
+  if (action === "clear") {
+    // CURRENT clear is row-major.
+    for (let r = r0; r <= r1; r++) {
+      for (let i = c0; i <= c1; i++) {
+        const c = columns[i];
+        if (!eligible(c)) continue;
+        if (!ownCell(r, c)) return stop("invalid");
+        cells.push({ rowIndex: r, column: c.name, value: null });
+      }
+    }
+  } else if (action === "fillDown") {
+    // CURRENT fill is column-major, with the top visible row as the source.
+    if (r1 === r0) return stop("no-target");
+    for (let i = c0; i <= c1; i++) {
+      const c = columns[i];
+      if (!eligible(c)) continue;
+      if (!ownCell(r0, c)) return stop("invalid");
+      const raw = rows[r0][c.name];
+      if (raw !== null && typeof raw !== "string" && typeof raw !== "boolean" &&
+          !(typeof raw === "number" && Number.isFinite(raw))) return stop("invalid");
+      // Unlike paste, fill copies the display value, including literal NULL and whitespace.
+      const value = raw === null || raw === "" ? null : String(raw);
+      for (let r = r0 + 1; r <= r1; r++) {
+        if (!ownCell(r, c)) return stop("invalid");
+        cells.push({ rowIndex: r, column: c.name, value });
+      }
+    }
+  } else {
+    return stop("invalid");
+  }
+  return cells.length ? { kind: "planned", cells } : stop("no-target");
+}

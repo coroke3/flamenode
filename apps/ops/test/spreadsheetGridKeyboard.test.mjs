@@ -6,6 +6,7 @@ import {
   planSpreadsheetGridPaste,
   planSpreadsheetClipboardPaste,
   inspectSpreadsheetPasteDestinations,
+  planSpreadsheetRangeMutation,
 } from "../.test-dist/apps/ops/src/routes/admin/spreadsheetGridKeyboard.js";
 
 test("MIG-0737 U01: arrow/home/end navigation clamps to visible grid", () => {
@@ -457,4 +458,75 @@ test("MIG-0737 U01 paste destination diagnostic: refuses non-scalar Unicode keys
   assert.deepEqual(inspectSpreadsheetPasteDestinations(rows, identityColumns, identityKeys,
     [identityCell, { ...identityCell, rowIndex: 1 }], true, identityKeys),
     { kind: "visible-wire-unique-only", matchedCells: 2 });
+});
+
+test("MIG-0737 U01 range plan: CURRENT clear row-major, fill column-major, reverse bounds and exact source values", () => {
+  const cols = [
+    { name: "id", pk: 1, editable: false },
+    { name: "title", pk: 0, editable: true },
+    { name: "secret", pk: 0, editable: false },
+    { name: "note", pk: 0, editable: true },
+    { name: "derived", pk: 0, editable: true, generated: true },
+  ];
+  const rows = [
+    { id: "1", title: " NULL ", secret: "masked", note: "", derived: "g" },
+    { id: "2", title: "two", secret: "masked", note: "two", derived: "g" },
+    { id: "3", title: "three", secret: "masked", note: "three", derived: "g" },
+  ];
+  const before = JSON.stringify([rows, cols]);
+  const anchor = { row: 2, col: 4 }, focus = { row: 0, col: 0 };
+  const clear = planSpreadsheetRangeMutation("clear", rows, cols, anchor, focus, true);
+  assert.deepEqual(clear, { kind: "planned", cells: [0, 1, 2].flatMap(rowIndex =>
+    ["title", "note"].map(column => ({ rowIndex, column, value: null }))) });
+  const fill = planSpreadsheetRangeMutation("fillDown", rows, cols, anchor, focus, true);
+  assert.deepEqual(fill, { kind: "planned", cells: [
+    { rowIndex: 1, column: "title", value: " NULL " }, { rowIndex: 2, column: "title", value: " NULL " },
+    { rowIndex: 1, column: "note", value: null }, { rowIndex: 2, column: "note", value: null },
+  ] });
+  assert.deepEqual(planSpreadsheetRangeMutation("fillDown", rows, cols, focus, anchor, true), fill);
+  assert.equal(JSON.stringify([rows, cols]), before);
+  assert.deepEqual(inspectSpreadsheetPasteDestinations(rows, cols, ["id"], fill.cells, true),
+    { kind: "unproved-key-visibility", matchedCells: 0 });
+  assert.deepEqual(inspectSpreadsheetPasteDestinations(rows, cols, ["id"], fill.cells, true, ["id"]),
+    { kind: "visible-wire-unique-only", matchedCells: 4 });
+  for (const value of [0, false, "NULL", " ", "  日本語😀  ", null, ""]) {
+    const r = [{ id: "1", title: value }, { id: "2", title: "old" }];
+    assert.deepEqual(planSpreadsheetRangeMutation("fillDown", r, cols.slice(0, 2), { row: 0, col: 1 }, { row: 1, col: 1 }, true),
+      { kind: "planned", cells: [{ rowIndex: 1, column: "title", value: value === null || value === "" ? null : String(value) }] });
+  }
+});
+
+test("MIG-0737 U01 range plan: invalid coordinates/metadata/rows deny the complete plan without partial cells", () => {
+  const cols = [{ name: "id", pk: 1, editable: false }, { name: "title", pk: 0, editable: true }, { name: "note", pk: 0, editable: true }];
+  const rows = [{ id: "1", title: "source", note: "source note" }, { id: "2", title: "dest", note: "dest note" }];
+  const start = { row: 0, col: 0 }, end = { row: 1, col: 2 };
+  const invalid = { kind: "invalid", cells: [] }, none = { kind: "no-target", cells: [] };
+  for (const action of ["clear", "fillDown"]) {
+    assert.deepEqual(planSpreadsheetRangeMutation(action, rows, cols, start, end, false), none);
+    assert.deepEqual(planSpreadsheetRangeMutation(action, rows, cols, start, { row: 1, col: 0 }, true), none);
+    for (const focus of [{ row: -1, col: 1 }, { row: 0, col: 3 }, { row: 2, col: 1 }, { row: 0.5, col: 1 }, { row: 1, col: NaN }]) {
+      assert.deepEqual(planSpreadsheetRangeMutation(action, rows, cols, start, focus, true), invalid);
+    }
+    for (const metadata of [[...cols, { name: "TITLE", pk: 0, editable: true }],
+      [...cols, { name: "bad\0name", pk: 0, editable: true }], [...cols, { name: "bad", pk: -1, editable: true }]]) {
+      assert.deepEqual(planSpreadsheetRangeMutation(action, rows, metadata, start, end, true), invalid);
+    }
+    for (const row of [{ id: "2", title: "dest" }, Object.assign(Object.create({ note: "inherited" }), { id: "2", title: "dest" })]) {
+      assert.deepEqual(planSpreadsheetRangeMutation(action, [rows[0], row], cols, start, end, true), invalid);
+    }
+  }
+  assert.deepEqual(planSpreadsheetRangeMutation("fillDown", rows, cols, start, { row: 0, col: 2 }, true), none);
+  for (const value of [undefined, NaN, Infinity, {}, [], true]) {
+    const data = [{ ...rows[0], note: value }, rows[1]];
+    const result = planSpreadsheetRangeMutation("fillDown", data, cols, start, end, true);
+    if (value === true) assert.equal(result.cells.at(-1).value, "true");
+    else assert.deepEqual(result, invalid);
+  }
+  const special = Object.fromEntries([["id", "1"], ["__proto__", "literal"], ["constructor", "other"]]);
+  const target = Object.fromEntries([["id", "2"], ["__proto__", "dest"], ["constructor", "dest"]]);
+  const specialCols = [{ name: "id", pk: 1, editable: false },
+    { name: "__proto__", pk: 0, editable: true }, { name: "constructor", pk: 0, editable: true }];
+  assert.deepEqual(planSpreadsheetRangeMutation("fillDown", [special, target], specialCols, start, end, true),
+    { kind: "planned", cells: [{ rowIndex: 1, column: "__proto__", value: "literal" },
+      { rowIndex: 1, column: "constructor", value: "other" }] });
 });
