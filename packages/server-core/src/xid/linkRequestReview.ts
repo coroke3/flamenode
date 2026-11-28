@@ -552,3 +552,62 @@ export function planXIdSlotBindAttempt(
     ],
   };
 }
+
+/** SA-090 slot-bind completion: the CAS must use the calling binder's token,
+ * not a fresh token from the pre-read. The host retains its idempotent complete
+ * and missing/non-approved early returns and commits this plan atomically. */
+export function planXIdSlotBindComplete(
+  db: ServerCoreDb,
+  input: {
+    current: typeof xIdentityRequests.$inferSelect;
+    expectedSlotBindUpdatedAt: number | null;
+    expectedSlotBindAttemptCount: number;
+    actorUserId: string;
+    actorXUserId: string | null;
+    update: { slot_bind_status: "complete"; slot_bind_updated_at: number };
+  },
+): AtomicAuditMutationInput {
+  const { current, expectedSlotBindUpdatedAt, expectedSlotBindAttemptCount, actorUserId, actorXUserId, update } = input;
+  if (current.status !== "approved" || current.slot_bind_status !== "pending") {
+    throw new Error("Invalid slot-bind completion plan");
+  }
+  const slotBindVersionCondition =
+    expectedSlotBindUpdatedAt === null
+      ? isNull(xIdentityRequests.slot_bind_updated_at)
+      : eq(xIdentityRequests.slot_bind_updated_at, expectedSlotBindUpdatedAt);
+  const after = { ...current, ...update };
+  return {
+    mutationStatements: [
+      db
+        .update(xIdentityRequests)
+        .set(update)
+        .where(
+          and(
+            eq(xIdentityRequests.id, current.id),
+            eq(xIdentityRequests.status, "approved"),
+            eq(xIdentityRequests.slot_bind_status, "pending"),
+            eq(
+              xIdentityRequests.slot_bind_attempt_count,
+              expectedSlotBindAttemptCount,
+            ),
+            slotBindVersionCondition,
+          )!,
+        ),
+    ],
+    expectedMutationChanges: [1],
+    audits: [
+      {
+        table_name: "x_identity_requests",
+        target_id: current.id,
+        operation: "UPDATE",
+        before: { ...current },
+        after,
+        actor_user_id: actorUserId,
+        actor_x_user_id: actorXUserId,
+        reason: "承認済みX IDの予約枠bindを完了",
+        context: "x-identity-request:slot-bind",
+        retention_class: "normal",
+      },
+    ],
+  };
+}

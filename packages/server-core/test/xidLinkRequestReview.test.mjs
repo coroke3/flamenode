@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { drizzle } from "drizzle-orm/d1";
 import { and, eq, getTableColumns } from "drizzle-orm";
-import { buildXIdRequestApprovalAudit, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, planXIdSlotBindAttempt, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
+import { buildXIdRequestApprovalAudit, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { assertChanges } from "../src/audit/mutate.ts";
 import { users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
@@ -1146,6 +1146,106 @@ test("SA-090 slot-bind attempt preserves CURRENT marker CAS, audit, and rollback
         current: { ...request, status: "approved", slot_bind_status: "pending", ...invalid },
         actorUserId: "reviewer", actorXUserId: null, now: 20,
       }), /Invalid slot-bind attempt plan/);
+    }
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SA-090 slot-bind completion uses the caller token, not a newly read token", () => {
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec(`
+      CREATE TABLE x_identity_requests (
+        id TEXT PRIMARY KEY, status TEXT NOT NULL, slot_bind_status TEXT NOT NULL,
+        slot_bind_attempt_count INTEGER NOT NULL, slot_bind_updated_at INTEGER
+      );
+      CREATE TABLE marker_audit (receipt TEXT NOT NULL);
+    `);
+    for (const timestamp of [null, 0, 15, 20]) {
+      for (const count of [0, 1, 5]) {
+        for (const actorXUserId of [null, "reviewer-x"]) {
+          const update = { slot_bind_status: "complete", slot_bind_updated_at: 20 };
+          for (const stale of [false, true]) {
+            const current = { ...request, status: "approved", slot_bind_status: "pending",
+              slot_bind_attempt_count: count + Number(stale),
+              slot_bind_updated_at: stale ? 20 : timestamp };
+            const plan = planXIdSlotBindComplete(db, {
+              current, expectedSlotBindUpdatedAt: timestamp, expectedSlotBindAttemptCount: count,
+              actorUserId: "reviewer", actorXUserId, update,
+            });
+            assert.deepEqual(plan.expectedMutationChanges, [1]);
+            assert.equal(plan.mutationStatements.length, 1);
+            assert.deepEqual(plan.audits, [{
+              table_name: "x_identity_requests", target_id: current.id, operation: "UPDATE",
+              before: current, after: { ...current, ...update },
+              actor_user_id: "reviewer", actor_x_user_id: actorXUserId,
+              reason: "承認済みX IDの予約枠bindを完了",
+              context: "x-identity-request:slot-bind", retention_class: "normal",
+            }]);
+            assert.notStrictEqual(plan.audits[0].before, current);
+            assert.equal(plan.notificationWakeSource, undefined);
+            assert.equal(plan.staticRebuildWakeSource, undefined);
+            assert.equal(current.slot_bind_status, "pending");
+            const query = plan.mutationStatements[0].toSQL();
+            const check = new SQLiteSyncDialect().sqlToQuery(assertChanges(1));
+            const scenarios = stale ? [
+              ["caller-stale-after-new-attempt", current.id, "approved", "pending",
+                current.slot_bind_attempt_count, current.slot_bind_updated_at, false],
+            ] : [
+              ["match", current.id, "approved", "pending", count, timestamp, true],
+              ["wrong-id", "other", "approved", "pending", count, timestamp, false],
+              ["status", current.id, "rejected", "pending", count, timestamp, false],
+              ["complete", current.id, "approved", "complete", count, timestamp, false],
+              ["count", current.id, "approved", "pending", count + 1, timestamp, false],
+              ["timestamp", current.id, "approved", "pending", count, timestamp === null ? 0 : null, false],
+              ["same-second-other-attempt", current.id, "approved", "pending", count + 1, 20, false],
+              ["audit-fault", current.id, "approved", "pending", count, timestamp, true],
+              ["missing", null, "approved", "pending", count, timestamp, false],
+            ];
+            for (const [label, id, status, bindStatus, actualCount, actualTimestamp, matches] of scenarios) {
+              sqlite.exec("DELETE FROM x_identity_requests; DELETE FROM marker_audit;");
+              if (id !== null) {
+                sqlite.prepare("INSERT INTO x_identity_requests VALUES (?, ?, ?, ?, ?)")
+                  .run(id, status, bindStatus, actualCount, actualTimestamp);
+              }
+              const before = sqlite.prepare("SELECT * FROM x_identity_requests").all();
+              sqlite.exec("BEGIN");
+              const changes = sqlite.prepare(query.sql).run(...query.params).changes;
+              assert.equal(Number(changes), Number(matches), label);
+              const committed = matches && label !== "audit-fault";
+              if (committed) {
+                sqlite.prepare(check.sql).get(...check.params);
+                sqlite.prepare("INSERT INTO marker_audit VALUES (?)").run(JSON.stringify(plan.audits[0]));
+                sqlite.exec("COMMIT");
+                const row = sqlite.prepare("SELECT * FROM x_identity_requests").get();
+                assert.equal(row.slot_bind_status, "complete");
+                assert.equal(row.slot_bind_attempt_count, count, "completion must not increment attempt count");
+                assert.equal(row.slot_bind_updated_at, 20);
+                assert.equal(Number(sqlite.prepare(query.sql).run(...query.params).changes), 0, "old marker cannot replay");
+              } else {
+                if (matches) {
+                  sqlite.prepare(check.sql).get(...check.params);
+                  assert.throws(() => sqlite.prepare("INSERT INTO marker_audit VALUES (NULL)").run(), label);
+                } else {
+                  assert.throws(() => sqlite.prepare(check.sql).get(...check.params), label);
+                }
+                sqlite.exec("ROLLBACK");
+                assert.deepEqual(sqlite.prepare("SELECT * FROM x_identity_requests").all(), before, label);
+              }
+              assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM marker_audit").get().n, Number(committed), label);
+            }
+          }
+        }
+      }
+    }
+    for (const invalid of [{ status: "pending" }, { slot_bind_status: "complete" }]) {
+      assert.throws(() => planXIdSlotBindComplete(db, {
+        current: { ...request, status: "approved", slot_bind_status: "pending", ...invalid },
+        expectedSlotBindUpdatedAt: null, expectedSlotBindAttemptCount: 0,
+        actorUserId: "reviewer", actorXUserId: null,
+        update: { slot_bind_status: "complete", slot_bind_updated_at: 20 },
+      }), /Invalid slot-bind completion plan/);
     }
   } finally {
     sqlite.close();
