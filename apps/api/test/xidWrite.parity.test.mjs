@@ -473,6 +473,13 @@ if (runUnderRootTsx(import.meta.url)) {
       { name: "joined alias target is ambiguous after JS normalization", ids: [canonical, "@ " + canonical], aliases: [[alias, canonical]], request: alias, active: canonical, linked: true, ok: false },
       { name: "exact account membership still required", ids: [canonical], aliases: [["@ " + alias, canonical]], request: alias, active: "x_free", linked: false, ok: false },
       { name: "absent alias", ids: [canonical], aliases: [], request: alias, active: canonical, linked: true, ok: false },
+      // SQL discovery still uses the legacy expression; the final JS
+      // decision recognizes these leading whitespace spellings of a target.
+      ...["\t", "\u00a0", "\ufeff"].flatMap((space, i) => [
+        { name: "direct plus whitespace target " + i, ids: [canonical, space + canonical], aliases: [[canonical, space + canonical]], request: canonical, active: canonical, linked: true, ok: true },
+        { name: "multiple alias rows same JS target " + i, ids: [canonical, space + canonical], aliases: [[canonical, canonical], [canonical, space + canonical]], request: canonical, active: canonical, linked: true, ok: true },
+      ]),
+      { name: "multiple different targets", ids: [canonical, other], aliases: [[canonical, canonical], [canonical, other]], request: canonical, active: canonical, linked: true, ok: false },
     ];
     for (const fixture of cases) {
       await t.test(fixture.name, async () => {

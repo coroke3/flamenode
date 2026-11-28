@@ -37,6 +37,35 @@ const MUTATION_FAILED = "アクティブ X ID の変更に失敗しました。�
 const MAX_SELECTED_LEGACY_X_CODEPOINTS = 128;
 const MAX_SELECTED_LEGACY_X_UTF8_BYTES = 512;
 
+// CURRENT's SQL candidate discovery is intentionally different from its
+// final JS trim -> remove leading @ -> lowercase decision. For a bounded
+// group of ASCII handle characters and ECMAScript whitespace we can prove
+// the latter exactly in SQL, without adding a D1 statement or raw-ID DTO.
+// This is a proof scope, NOT a new limit on accepted legacy identities.
+// Unproved groups keep the existing resolver pending broader parity work.
+const XID_RESOLUTION_PROOF_MAX_VALUES = 32;
+const XID_RESOLUTION_PROOF_MAX_BYTES = 512;
+const XID_JS_TRIM_CODEPOINTS = [
+  9, 10, 11, 12, 13, 32, 160, 5760,
+  8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202,
+  8232, 8233, 8239, 8287, 12288, 65279,
+] as const;
+const XID_JS_TRIM_SQL = `char(${XID_JS_TRIM_CODEPOINTS.join(",")})`;
+function asciiFinalResolutionSql(column: string): string {
+  return `lower(ltrim(trim(${column}, ${XID_JS_TRIM_SQL}), '@'))`;
+}
+// Check actual TEXT bytes: remove only the exact UTF-8 whitespace sequences
+// with binary replace, then require ASCII handle/prefix/whitespace bytes.
+// This avoids treating a malformed encoding as a supported Unicode spelling.
+const XID_RESOLUTION_ASCII_PART_SQL = XID_JS_TRIM_CODEPOINTS.slice(6)
+  .reduce<string>((expr, codepoint) => `replace(${expr}, char(${codepoint}), '')`, "value");
+const XID_RESOLUTION_PROOF_SQL = `CASE WHEN typeof(value) <> 'text'
+  OR instr(value, char(0)) <> 0
+  OR length(CAST(value AS BLOB)) > ${XID_RESOLUTION_PROOF_MAX_BYTES} THEN 0
+  ELSE CASE WHEN length(CAST(${XID_RESOLUTION_ASCII_PART_SQL} AS BLOB)) = length(${XID_RESOLUTION_ASCII_PART_SQL})
+    AND ${XID_RESOLUTION_ASCII_PART_SQL} NOT GLOB ('*[^a-zA-Z0-9_@' || char(9,10,11,12,13,32) || ']*')
+    THEN 1 ELSE 0 END END`;
+
 function isSessionSafeSelectedXId(value: string): boolean {
   if (!value || value.includes("\0")) return false;
   let codepoints = 0;
@@ -205,20 +234,49 @@ async function loadSelectedIdentity(
   // @flamenode/domain/xid#decideCanonicalXUserResolution, in one D1 read.
   const row = await db.prepare(`
     ${TERMS_REACCEPT_REQUIRED_CTE_SQL},
-    direct_matches AS (
-      SELECT lower(trim(ltrim(trim(id), '@'))) AS normalized_id,
+    direct_candidates AS (
+      SELECT id AS raw_id, lower(trim(ltrim(trim(id), '@'))) AS normalized_id,
              approval_status
       FROM x_users
       WHERE lower(trim(ltrim(trim(id), '@'))) = ?
     ),
-    alias_matches AS (
-      SELECT lower(trim(ltrim(trim(target.id), '@'))) AS target_id,
+    alias_candidates AS (
+      SELECT a.alias_x_id AS raw_alias_id,
+             lower(trim(ltrim(trim(a.alias_x_id), '@'))) AS normalized_alias_id,
+             target.id AS raw_target_id,
+             lower(trim(ltrim(trim(target.id), '@'))) AS target_id,
              target.approval_status AS target_status
       FROM x_user_aliases a
       LEFT JOIN x_users target
         ON lower(trim(ltrim(trim(target.id), '@'))) =
            lower(trim(ltrim(trim(a.x_user_id), '@')))
       WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) = ?
+    ),
+    resolution_proof_inputs AS (
+      SELECT raw_id AS value FROM direct_candidates
+      UNION ALL SELECT raw_alias_id FROM alias_candidates
+      UNION ALL SELECT raw_target_id FROM alias_candidates WHERE raw_target_id IS NOT NULL
+      LIMIT ${XID_RESOLUTION_PROOF_MAX_VALUES + 1}
+    ),
+    resolution_scope AS (
+      SELECT CASE WHEN ? = 1 AND (SELECT COUNT(*) FROM resolution_proof_inputs) <= ${XID_RESOLUTION_PROOF_MAX_VALUES}
+        THEN CASE WHEN NOT EXISTS (
+          SELECT 1 FROM resolution_proof_inputs WHERE (${XID_RESOLUTION_PROOF_SQL}) = 0
+        ) THEN 1 ELSE 0 END
+        ELSE 0 END AS exact_scope
+    ),
+    direct_matches AS (
+      SELECT normalized_id, approval_status FROM direct_candidates
+      WHERE (SELECT exact_scope FROM resolution_scope) = 0
+        OR ${asciiFinalResolutionSql("raw_id")} = normalized_id
+    ),
+    alias_matches AS (
+      SELECT CASE WHEN (SELECT exact_scope FROM resolution_scope) = 1
+        THEN ${asciiFinalResolutionSql("raw_target_id")} ELSE target_id END AS target_id,
+        target_status
+      FROM alias_candidates
+      WHERE (SELECT exact_scope FROM resolution_scope) = 0
+        OR ${asciiFinalResolutionSql("raw_alias_id")} = normalized_alias_id
     ),
     facts AS (
       SELECT
@@ -285,7 +343,8 @@ async function loadSelectedIdentity(
     LEFT JOIN x_users active_x ON active_x.id = u.active_x_user_id
     LEFT JOIN system_settings settings ON settings.id = 'default'
     WHERE u.id = ? LIMIT 1
-  `).bind(requestedXId, requestedXId, authUserId).first<RawUserRow>();
+  `).bind(requestedXId, requestedXId,
+    Number(requestedXId.length > 0 && !/[^a-z0-9_]/.test(requestedXId)), authUserId).first<RawUserRow>();
 
   if (!row) return null;
   const {
