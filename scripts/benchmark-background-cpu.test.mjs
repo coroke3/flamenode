@@ -1841,6 +1841,40 @@ test("MIG-0610 T00b2: named-job warmup receipt failures invalidate the report wi
       assert.equal(result.firstInvalidSample.kind, kind);
     }
   }
+  // A successful job result is not a valid sample without its D1 count.
+  const d1Receipt = (r, value) => {
+    const body = JSON.parse(r.responseText);
+    body.d1 = value;
+    const responseText = JSON.stringify(body);
+    return { ...r, responseText, bytes: responseText.length };
+  };
+  for (const [kind, index, stage] of [
+    ["normal", 1, "warmup"], ["limit", 5, "warmup"], ["invalid", 9, "warmup"],
+    ["normal", 3, "measured"], ["limit", 7, "measured"], ["invalid", 11, "measured"],
+    ["cold", 12, "cold"],
+  ]) {
+    for (const value of [undefined, null, false, true, "", "2", "oops", [], [2], {}, -1,
+      0.5, Number.MAX_SAFE_INTEGER + 1]) {
+      const result = await run(index, r => d1Receipt(r, value));
+      assert.equal(result.validMeasure, false);
+      assert.equal(result.summary.verdict, "INVALID");
+      assert.equal(result.firstInvalidSample.stage, stage);
+      assert.equal(result.firstInvalidSample.kind, kind);
+      assert.equal(result.summary.kinds[kind].unexpectedStatus, stage === "warmup" ? 0 : 1);
+      const body = JSON.parse(result.firstInvalidSample.body);
+      if (value === undefined) assert.equal(Object.hasOwn(body, "d1"), false);
+      else assert.deepEqual(body.d1, value);
+    }
+    for (const value of [0, 3, Number.MAX_SAFE_INTEGER]) {
+      const result = await run(index, r => d1Receipt(r, value));
+      assert.equal(result.validMeasure, true);
+      assert.equal(result.firstInvalidSample, null);
+      assert.equal(result.summary.verdict, "PASS");
+      assert.equal(result.summary.kinds[kind].unexpectedStatus, 0);
+      assert.equal(result.summary.kinds[kind].maxD1Statements,
+        stage === "warmup" ? 1 : kind === "cold" ? value : Math.max(1, value));
+    }
+  }
   const measured = await run(2, r => ({ ...r, status: 503 }));
   assert.equal(measured.validMeasure, false);
   assert.equal(measured.summary.verdict, "INVALID");

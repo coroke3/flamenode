@@ -1903,10 +1903,17 @@ export function validateJobSample(job, kind, status, responseText) {
   if (status !== 200) return false;
   let body;
   try { body = JSON.parse(responseText); } catch { return false; }
-  if (body?.ok !== true || body.outbound !== 0) return false;
+  if (body?.ok !== true || body.outbound !== 0 ||
+      !Number.isSafeInteger(body.d1) || body.d1 < 0) return false;
   try { return job.check(kind, body.result) === true; } catch { return false; }
 }
-const d1Of = text => { try { return Number(JSON.parse(text).d1) || 0; } catch { return 0; } };
+// Preserve an unknown/invalid D1 receipt; the validator marks the sample invalid.
+const d1Of = text => {
+  try {
+    const count = JSON.parse(text)?.d1;
+    return Number.isSafeInteger(count) && count >= 0 ? count : null;
+  } catch { return null; }
+};
 
 function validBackgroundReceipt(r) {
   return r != null && typeof r.responseText === "string"
