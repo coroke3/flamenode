@@ -368,6 +368,25 @@ function ActiveXNotice({ activeXUserId, manageStaffXUserIds }: Pick<
   );
 }
 
+/** Do not generate a link whose path segment cannot represent the stored ID. */
+function notificationEventHref(id: string): string | null {
+  if (!id || id === "." || id === "..") return null;
+  try { return "/manage/events/" + encodeURIComponent(id); }
+  catch { return null; }
+}
+
+function NotificationEventLink({ id, titles }: {
+  id: string | null;
+  titles: ManageNotificationCenterResponse["eventTitles"];
+}): React.ReactElement {
+  if (!id) return <>—</>;
+  const label = ownLabel(titles, id)?.slice(0, 24) ?? id.slice(0, 8) + "…";
+  const href = notificationEventHref(id);
+  return href ? <a href={href}>{label}</a> : (
+    <><span>{label}</span><div className="fn-td-muted">イベントリンクを表示できません</div></>
+  );
+}
+
 /** U02 presentation: the Hono response has already passed schema validation. */
 export function ManageNotificationsBody({ data, search, change }: {
   data: ManageNotificationCenterResponse;
@@ -432,11 +451,7 @@ export function ManageNotificationsBody({ data, search, change }: {
                   <td className="manage-notification-date-cell">
                     <NotificationDate unixSeconds={row.created_at} />
                   </td>
-                  <td>{row.event_id ? (
-                    <a href={"/manage/events/" + encodeURIComponent(row.event_id)}>
-                      {ownLabel(data.eventTitles, row.event_id)?.slice(0, 24) ?? row.event_id.slice(0, 8) + "…"}
-                    </a>
-                  ) : "—"}</td>
+                  <td><NotificationEventLink id={row.event_id} titles={data.eventTitles} /></td>
                 </tr>
               ))}
             </tbody>

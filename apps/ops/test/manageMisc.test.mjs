@@ -130,6 +130,37 @@ test("MIG-0725 U02 T04: filter select and event deep link are rendered safely", 
   assert.doesNotMatch(html, /<script>/);
 });
 
+test("MIG-0725 U02: notification event links preserve representable IDs and retain rows for invalid segments", () => {
+  const row = {
+    id: "notification-link", type: "video_submitted", status: "sent",
+    payload_json: "{}", attempt_count: 0, last_error: null, dedupe_key: null,
+    recipient_user_id: null, event_id: "a/b", created_at: 1700000000, recipient: null,
+  };
+  const withId = (id) => render({
+    ...fixture, notifications: [{ ...row, event_id: id }],
+    eventTitles: Object.fromEntries([[id, "対象イベント"]]),
+  });
+  for (const id of ["a/b", "日本語", "a?b#c", "...", "%2e", "😀"]) {
+    const html = withId(id);
+    assert.ok(html.includes('href="/manage/events/' + encodeURIComponent(id) + '"'), id);
+    assert.match(html, /対象イベント/);
+    assert.doesNotMatch(html, /イベントリンクを表示できません/);
+  }
+  for (const id of [".", "..", "\ud800", "\udfff", "x\ud800", "x\udfff"]) {
+    const html = withId(id);
+    assert.doesNotMatch(html, /href="\/manage\/events\//);
+    assert.match(html, /対象イベント/);
+    assert.match(html, /イベントリンクを表示できません/);
+    assert.match(html, /作品を受け付けました/);
+  }
+  for (const id of ["", null]) {
+    const html = withId(id);
+    assert.doesNotMatch(html, /href="\/manage\/events\//);
+    assert.doesNotMatch(html, /イベントリンクを表示できません/);
+    assert.match(html, /作品を受け付けました/);
+  }
+});
+
 test("MIG-0725 U02: admin event selector hidden, 50-row empty state and schema warning", () => {
   const html = render({
     ...fixture, isAdmin: true, managedEvents: [], schemaMissing: true,
