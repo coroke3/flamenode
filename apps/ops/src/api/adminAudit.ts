@@ -49,7 +49,7 @@ import { auditListApiPath, type AuditListQuery } from "../lib/auditListQuery.js"
 export type AuditPayloadField = "before" | "after" | "inverse";
 export type AuditAuditApi = AuditMutations & {
   list: (query: AuditListQuery, signal?: AbortSignal) => Promise<OpsResult<AdminAuditListResponse>>;
-  payload: (id: string, field: AuditPayloadField, signal?: AbortSignal) => Promise<OpsResult<string | null>>;
+  payload: (id: string, field: AuditPayloadField, signal?: AbortSignal, expectedTotal?: number) => Promise<OpsResult<string | null>>;
 };
 // Fixed wire windows in CURRENT and the staged MIG-0626 reader, respectively.
 const PAYLOAD_CHUNK_CHARS = 12_000;
@@ -100,17 +100,25 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       const parsed = AdminAuditListResponseSchema.safeParse(result.data);
       return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
     },
-    async payload(id, field, signal) {
+    async payload(id, field, signal, expectedTotal) {
+      // Detail metadata is a separate receipt. Pin its non-null code-point
+      // length before the first GET; list previews may omit that expectation.
+      if (expectedTotal !== undefined && (!Number.isSafeInteger(expectedTotal) ||
+          expectedTotal < 0 || expectedTotal > MAX_PAYLOAD_CHARS)) {
+        return { status: "unavailable" };
+      }
       const path = "/api/admin-read/audit/" + encodeURIComponent(id) + "/payload/" + field;
       let offset = 0;
-      let total: number | null = null;
+      let total: number | null = expectedTotal ?? null;
       let pageSize: number | null = null;
       let body = "";
       for (let n = 0; n < MAX_PAYLOAD_CHUNKS; n++) {
         if (signal?.aborted) return { status: "unavailable" };
         const result = await getJson<unknown>(fetchFn, path + "?offset=" + offset, signal);
         // SQL NULL is represented as 404 by the source API, not as an empty JSON string.
-        if (result.status === "notFound" && n === 0) return { status: "ok", data: null };
+        if (result.status === "notFound" && n === 0) {
+          return expectedTotal === undefined ? { status: "ok", data: null } : { status: "unavailable" };
+        }
         if (result.status !== "ok") return result;
         const decoded = AdminAuditPayloadChunkResponseSchema.safeParse(result.data);
         if (!decoded.success) return { status: "unavailable" };

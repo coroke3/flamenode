@@ -64,8 +64,9 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
     const controller=new AbortController();setPayload({status:"loading"});
     // The detail screen displays all three raw fields; list view does not.
     const read=async(field:"before"|"after"|"inverse")=>{
-      if(detail.payload[field]===null)return {status:"ok" as const,data:null};
-      const fetched=await api.payload(id,field,controller.signal);
+      const expectedTotal=detail.payload[field];
+      if(expectedTotal===null)return {status:"ok" as const,data:null};
+      const fetched=await api.payload(id,field,controller.signal,expectedTotal);
       // A non-null length and a missing payload is an inconsistency, not valid SQL NULL.
       return fetched.status==="ok" && fetched.data===null
         ? {status:"unavailable" as const} : fetched;

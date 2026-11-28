@@ -202,6 +202,46 @@ test("MIG-0733 U01: MIG-0626 10000-point windows and CURRENT 12000-point windows
   }
 });
 
+
+test("MIG-0733 U02: pin detail payload code-point length before the first bounded GET", async () => {
+  for (const width of [10000, 12000]) for (const field of ["before","after","inverse"]) {
+    for (const expected of [0,1,9999,10000,12001,24001]) {
+      for (const actual of new Set([Math.max(0, expected-1),expected,expected+1])) {
+        const offsets = [];
+        const api = createAdminAuditApi(async (url, init) => {
+          const path = new URL(url, "https://test.invalid");
+          assert.equal(path.pathname, "/api/admin-read/audit/a%2Fb/payload/" + field);
+          assert.equal(init.method, "GET");
+          assert.equal(init.cache, "no-store");
+          const offset = Number(path.searchParams.get("offset"));
+          offsets.push(offset);
+          const size = Math.min(width, actual-offset);
+          return new Response(JSON.stringify({field,total:actual,offset,chunk:"😀".repeat(size),
+            nextOffset:offset+size<actual?offset+size:null}),{status:200});
+        });
+        const result = await api.payload("a/b",field,undefined,expected);
+        assert.deepEqual(result,actual===expected?{status:"ok",data:"😀".repeat(actual)}:{status:"unavailable"});
+        assert.deepEqual(offsets,actual===expected?Array.from({length:Math.max(1,Math.ceil(actual/width))},(_,i)=>i*width):[0]);
+      }
+    }
+  }
+  for (const invalid of [-1,0.5,NaN,Infinity,1000001,Number.MAX_SAFE_INTEGER]) {
+    let calls=0;
+    const api=createAdminAuditApi(async()=>{calls++;throw Error("unexpected GET");});
+    assert.deepEqual(await api.payload("a","before",undefined,invalid),{status:"unavailable"});
+    assert.equal(calls,0);
+  }
+  for(const [status,expected] of [[404,"unavailable"],[401,"anonymous"],[403,"forbidden"],[503,"unavailable"]]){
+    let calls=0;
+    const api=createAdminAuditApi(async()=>{calls++;return new Response(null,{status});});
+    assert.deepEqual(await api.payload("a","before",undefined,0),{status:expected});
+    assert.equal(calls,1);
+  }
+  const ac=new AbortController();ac.abort();
+  assert.deepEqual(await createAdminAuditApi(async()=>{throw Error("unexpected GET");})
+    .payload("a","before",ac.signal,1),{status:"unavailable"});
+});
+
 test("MIG-0733 U01: all three views retain count, identity and diff affordance; truncated warning",()=>{
   const api={list:async()=>({status:"unavailable"}),payload:async()=>({status:"ok",data:"{}"})};
   for(const view of ["table","timeline","cards"]){
@@ -304,6 +344,54 @@ test("MIG-0733 U02: audit detail must match the exact requested ID before payloa
     { status: "unavailable" });
   const encoded = { ...detailFixture, row: { ...detailFixture.row, id: "audit/日本語" } };
   assert.deepEqual(await read(encoded.row.id, encoded), { status: "ok", data: encoded });
+});
+
+
+test("MIG-0733 U02: mismatched detail payload receipt keeps mounted restore and diff unavailable", async () => {
+  const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit/aud-1"});
+  const globals=Object.fromEntries(["window","document","navigator","HTMLElement","Node","MouseEvent"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT=true;
+  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  let root,target;
+  try{
+    for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
+    for(const scenario of [
+      {expected:1,actual:1,status:200,ok:true,calls:1},
+      {expected:0,actual:0,status:200,ok:true,calls:1},
+      {expected:1,actual:12001,status:200,ok:false,calls:1},
+      {expected:12001,actual:1,status:200,ok:false,calls:1},
+      {expected:1,actual:1,status:403,ok:false,calls:1},
+      {expected:1,actual:1,status:404,ok:false,calls:1},
+      {expected:1000001,actual:1,status:200,ok:false,calls:0},
+      {expected:null,actual:0,status:200,ok:true,calls:0},
+    ]){
+      const calls=[];
+      const api=createAdminAuditApi(async(url,init)=>{
+        calls.push(url);
+        assert.equal(url,"/api/admin-read/audit/aud-1/payload/before?offset=0");
+        assert.equal(init.method,"GET");
+        if(scenario.status!==200)return new Response(null,{status:scenario.status});
+        const size=Math.min(10000,scenario.actual);
+        return new Response(JSON.stringify({field:"before",total:scenario.actual,offset:0,
+          chunk:"😀".repeat(size),nextOffset:size<scenario.actual?size:null}),{status:200});
+      });
+      const state={status:"ok",data:{...detailFixture,payload:{before:scenario.expected,after:null,inverse:null}}};
+      target=document.createElement("div");document.body.append(target);root=createRoot(target);
+      await React.act(async()=>root.render(React.createElement(AuditDetailContent,{id:"aud-1",state,api,allowRestore:true})));
+      assert.equal(calls.length,scenario.calls);
+      const diff=[...target.querySelectorAll("button")].find(x=>x.textContent==="差分");
+      assert.equal(Boolean(diff),scenario.ok);
+      assert.equal(target.textContent.includes("JSONの取得に失敗しました"),!scenario.ok);
+      assert.equal(target.textContent.includes("確認テキスト:"),scenario.ok);
+      if(!scenario.ok)assert.doesNotMatch(target.textContent,/😀/);
+      await React.act(async()=>root.unmount());root=undefined;target.remove();target=undefined;
+    }
+  }finally{
+    if(root)await React.act(async()=>root.unmount());
+    target?.remove();
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
 });
 
 test("MIG-0733 T04: restore confirmation mismatch never sends a request; exact JSON key parity",async()=>{
