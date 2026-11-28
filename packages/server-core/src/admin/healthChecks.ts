@@ -389,6 +389,50 @@ function diagnosticNonNegativeSafeInteger(value: unknown): number {
 }
 
 /**
+ * U06 Hono-only bounded transfer for the existing mixed-reservation-group
+ * diagnosis. Keep CURRENT's Next helper as the independent legacy reference.
+ * Count all matching groups, return only the five displayed IDs.
+ */
+export async function runBoundedReservationGroupUserMixCandidate(db: AnyDb): Promise<HealthCheckResult> {
+  const rows = await db.all(sql`
+    WITH mixed AS MATERIALIZED (
+      SELECT reservation_group_id
+      FROM ${slotsTable}
+      WHERE reservation_group_id IS NOT NULL
+      GROUP BY reservation_group_id
+      HAVING COUNT(DISTINCT reserved_by_user_id) > 1
+        OR COUNT(DISTINCT x_user_id) > 1
+    )
+    SELECT reservation_group_id,
+           (SELECT COUNT(*) FROM mixed) AS total_count
+    FROM mixed
+    ORDER BY reservation_group_id
+    LIMIT 5
+  `);
+  const count = rows.length === 0
+    ? 0
+    : diagnosticNonNegativeSafeInteger(readDiagnosticRowField(rows[0], 1, "total_count"));
+  if (rows.length !== Math.min(count, 5)) {
+    throw new Error("invalid reservation-group diagnostic sample count");
+  }
+  const samples = rows.map((row) => {
+    const group = readDiagnosticRowField(row, 0, "reservation_group_id");
+    if (typeof group !== "string" ||
+        diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 1, "total_count")) !== count) {
+      throw new Error("invalid reservation-group diagnostic row");
+    }
+    return group;
+  });
+  return {
+    id: "reservation_group_user_mix",
+    label: "reservation_group_id 内に別ユーザー混在",
+    status: count === 0 ? "ok" : "warn",
+    count,
+    samples,
+  };
+}
+
+/**
  * Lead-scoped U06 candidate for the Hono per-check route only.
  * CURRENT Next compatibility helpers continue to use checkLikeCountDrift()
  * until the changed Auth-authority receipt receives independent review.

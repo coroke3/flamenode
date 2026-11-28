@@ -14,7 +14,7 @@ import type {
 } from "@flamenode/contracts";
 import { derivePlaylistSyncHealth } from "./playlistHealth.ts";
 import { INTEGRITY_CHECK_IDS, runIntegrityCheckById } from "@flamenode/server-core/admin/integrityChecks";
-import { HEALTH_CHECK_IDS, runAuthLikeCountDriftCandidate, runHealthCheckById } from "@flamenode/server-core/admin/healthChecks";
+import { HEALTH_CHECK_IDS, runAuthLikeCountDriftCandidate, runBoundedReservationGroupUserMixCandidate, runHealthCheckById } from "@flamenode/server-core/admin/healthChecks";
 import { dbMiddleware } from "../../middleware/db.ts";
 import { loadWorkerMonitoring } from "./workerMonitoring.ts";
 import {
@@ -407,7 +407,9 @@ adminOpsRoutes.get("/health/checks/:checkId", dbMiddleware, async (c) => {
   // The shared Next compatibility bridge remains on the legacy CURRENT receipt pending independent review.
   const result = id === "like_count_drift"
     ? await runAuthLikeCountDriftCandidate(c.get("db"))
-    : await runHealthCheckById(c.get("db"), id);
+    : id === "reservation_group_user_mix"
+      ? await runBoundedReservationGroupUserMixCandidate(c.get("db"))
+      : await runHealthCheckById(c.get("db"), id);
   const body: AdminHealthResponse = { status: "all", results: result ? [result] : [], error: null };
   if (!diagnosticResponseFits(body)) {
     return c.json({ error: "unavailable" }, 503);

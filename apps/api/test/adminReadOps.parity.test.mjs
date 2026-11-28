@@ -1538,6 +1538,74 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.doesNotMatch(failed.text, /secret-internal/);
   });
 
+  test("MIG-0626 U06: mixed reservation groups retain full count and five-row D1 transfer", async () => {
+    const { runHealthCheckById } = await import("@flamenode/server-core/admin/healthChecks");
+    const prefix = "mig0626-mixed-group-";
+    const endpoint = "/api/admin-read/ops/health/checks/reservation_group_user_mix";
+    const xIds = sqlite.prepare("SELECT id FROM x_users ORDER BY id LIMIT 2").all().map(r => r.id);
+    assert.equal(xIds.length, 2);
+    const add = (key, suffix, owner, x, event) => ins("slots", {
+      id: prefix + key + "-" + suffix, event_id: event, status: "reserved",
+      reservation_group_id: prefix + key, reserved_by_user_id: owner, x_user_id: x,
+      updated_at: T0,
+    });
+    const measure = async () => {
+      const d1 = createD1(sqlite);
+      const prepare = d1.prepare;
+      const projected = [];
+      const sqls = [];
+      d1.prepare = statement => {
+        if (!/WITH\s+mixed\s+AS\s+MATERIALIZED/i.test(statement)) return prepare(statement);
+        sqls.push(statement);
+        const wrap = stmt => ({
+          ...stmt,
+          bind: (...args) => wrap(stmt.bind(...args)),
+          async raw(options) {
+            const rows = await stmt.raw(options);
+            projected.push(options?.columnNames ? rows.length - 1 : rows.length);
+            return rows;
+          },
+          async all() {
+            const result = await stmt.all();
+            projected.push(result.results.length);
+            return result;
+          },
+        });
+        return wrap(prepare(statement));
+      };
+      const receipt = await call(endpoint, ADMIN, { d1 });
+      const legacy = await runHealthCheckById(refDb, "reservation_group_user_mix");
+      assert.equal(receipt.status, 200, receipt.text.slice(0, 160));
+      assert.deepEqual(receipt.body, { status: "all", results: [legacy], error: null });
+      assert.equal(receipt.headers.get("cache-control"), "private, no-store");
+      assert.equal(receipt.stats.statements, 2);
+      assert.equal(receipt.stats.writes, 0);
+      assert.ok(Buffer.byteLength(receipt.text) <= 64 * 1024);
+      assert.equal(sqls.length, 1);
+      assert.match(sqls[0], /LIMIT 5/i);
+      assert.deepEqual(projected, [Math.min(legacy.count, 5)]);
+      return legacy.count;
+    };
+    try {
+      const initial = await measure();
+      // NULL is ignored by COUNT(DISTINCT); same identity and cross-event
+      // group membership retain CURRENT's exact semantics.
+      add("same", "a", "u_alice", xIds[0], "ev1");
+      add("same", "b", "u_alice", xIds[0], "ev2");
+      add("null", "a", null, null, "ev1");
+      add("null", "b", "u_alice", xIds[0], "ev2");
+      assert.equal(await measure(), initial);
+      for (let i = 0; i < 120; i++) {
+        const key = String(i).padStart(3, "0");
+        add(key, "a", "u_alice", xIds[0], "ev1");
+        add(key, "b", i % 2 ? "u_alice" : "u_bob", i % 2 ? xIds[1] : xIds[0], "ev2");
+        if ([0, 4, 5, 119].includes(i)) assert.equal(await measure(), initial + i + 1);
+      }
+    } finally {
+      sqlite.prepare("DELETE FROM slots WHERE substr(id, 1, ?) = ?").run(prefix.length, prefix);
+    }
+  });
+
   test("MIG-0626 U06: preserve the legacy X receipt separately and verify the Auth-authority Hono candidate", async () => {
     const { runHealthCheckById } = await import("@flamenode/server-core/admin/healthChecks");
     const endpoint = "/api/admin-read/ops/health/checks/like_count_drift";
