@@ -915,6 +915,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const ordinary=\"(typeof(a.x_user_id)='text' AND length(CAST(a.x_user_id AS BLOB))=length(a.x_user_id) AND a.x_user_id NOT GLOB '*[^a-zA-Z0-9_]*')\";",
     "  const exact=base+' AND CAST(a.x_user_id AS BLOB)=CAST(? AS BLOB)';",
     "  const projection=base+' AND (CAST(a.x_user_id AS BLOB)=CAST(? AS BLOB) OR NOT '+ordinary+')';",
+    "  const alternative=base+\" AND (a.x_user_id = ? COLLATE BINARY OR typeof(a.x_user_id)<>'text' OR a.x_user_id GLOB '*[^a-zA-Z0-9_]*' OR length(CAST(a.x_user_id AS BLOB))<>length(a.x_user_id))\";",
     "  const eligible=id=>typeof id==='string'&&id.length>=1&&id.length<=15&&!/[^a-zA-Z0-9_]/.test(id);",
     "  const ids=r=>r.results.map(row=>row.x_user_id);",
     "  const bytes=r=>new TextEncoder().encode(JSON.stringify({results:r.results})).byteLength;",
@@ -927,15 +928,19 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "    check(before.every(v=>typeof v==='string'),spec.actor+' TEXT result');",
     "    const target=spec.target??before[0];",
     "    const use=eligible(target);",
-    "    const [filtered,raw]=use?await batch([[projection,spec.actor,target],[exact,spec.actor,target]]):[full,null];",
-    "    const after=ids(filtered);",
+    "    const [filtered,raw,optimized]=use?await batch([[projection,spec.actor,target],[exact,spec.actor,target],[alternative,spec.actor,target]]):[full,null,full];",
+    "    const after=ids(filtered), opt=ids(optimized);",
+    "    check(JSON.stringify([...opt].sort())===JSON.stringify([...after].sort()),spec.actor+' reordered decoded multiset');",
+    "    check(opt.includes(target)===before.includes(target),spec.actor+' reordered decoded membership');",
+    "    check(bytes(optimized)===bytes(filtered),spec.actor+' reordered envelope bytes');",
+    "    if(!use)check(optimized===full,spec.actor+' reordered full fallback');",
     "    check(after.includes(target)===before.includes(target),spec.actor+' decoded membership');",
     "    check(after.length<=before.length,spec.actor+' projection count');",
     "    if(spec.expected!==undefined)check(after.length===spec.expected,spec.actor+' ordinary result count');",
     "    if(spec.hex&&!spec.caseId)check(after.includes(target),spec.actor+' alias-only retained');",
     "    if(spec.caseId)check(use,spec.actor+' forced canonical comparison');",
     "    if(!use)check(filtered===full,spec.actor+' full fallback');",
-    "    receipts.push({actor:spec.actor,caseId:spec.caseId??spec.hex??spec.target,hex:spec.hex??null,eligible:use,full:before.length,filtered:after.length,rawAlias:raw!==null&&before.includes(target)&&!ids(raw).includes(target),fullBytes:bytes(full),filteredBytes:bytes(filtered),fullRowsRead:metric(full),filteredRowsRead:metric(filtered)});",
+    "    receipts.push({actor:spec.actor,caseId:spec.caseId??spec.hex??spec.target,hex:spec.hex??null,eligible:use,full:before.length,filtered:after.length,rawAlias:raw!==null&&before.includes(target)&&!ids(raw).includes(target),fullBytes:bytes(full),filteredBytes:bytes(filtered),fullRowsRead:metric(full),filteredRowsRead:metric(filtered),optimized:opt.length,optimizedBytes:bytes(optimized),optimizedRowsRead:metric(optimized)});",
     "  }",
     "  const [fk,quick]=await batch([['PRAGMA foreign_key_check('+l+')'],['PRAGMA quick_check']]);",
     "  check(fk.results.length===0,'foreign keys');",
@@ -2090,7 +2095,11 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     assert.ok(allLegacy.every(r=>r.eligible&&r.full===r.filtered&&r.fullBytes===r.filteredBytes));
     console.log('U04SL_PROJECTION_SUMMARY ' + JSON.stringify({cases:lateSelfLinks.receipts.length,checks:lateSelfLinks.checks,aliases:lateSelfLinks.aliases,forcedCanonical:canonicalCases.length,forcedAliases:canonicalCases.filter(r=>r.rawAlias).length,allLegacy,productionRowsScanned:lateSelfLinks.productionRowsScanned}));
     assert.equal(lateSelfLinks.aliases,lateSelfLinks.receipts.filter(r=>r.rawAlias).length);
-    assert.ok(lateSelfLinks.receipts.every(r=>[r.fullRowsRead,r.filteredRowsRead].every(n=>n===null||(Number.isSafeInteger(n)&&n>=0))));
+    assert.ok(lateSelfLinks.receipts.every(r=>r.optimized===r.filtered&&r.optimizedBytes===r.filteredBytes));
+    assert.ok(lateSelfLinks.receipts.every(r=>[r.fullRowsRead,r.filteredRowsRead,r.optimizedRowsRead].every(n=>n===null||(Number.isSafeInteger(n)&&n>=0))));
+    const comparison=lateSelfLinks.receipts.filter(r=>r.eligible);
+    const measured=comparison.filter(r=>r.filteredRowsRead!==null&&r.optimizedRowsRead!==null);
+    console.log('U04SL_REORDERED_PROJECTION ' + JSON.stringify({cases:lateSelfLinks.receipts.length,eligible:comparison.length,checks:lateSelfLinks.checks,comparedRowsRead:measured.length,lower:measured.filter(r=>r.optimizedRowsRead<r.filteredRowsRead).length,equal:measured.filter(r=>r.optimizedRowsRead===r.filteredRowsRead).length,higher:measured.filter(r=>r.optimizedRowsRead>r.filteredRowsRead).length,scale:comparison.filter(r=>r.full>=1500).map(r=>({actor:r.actor,caseId:r.caseId,full:r.full,filtered:r.filtered,optimized:r.optimized,fullRowsRead:r.fullRowsRead,filteredRowsRead:r.filteredRowsRead,optimizedRowsRead:r.optimizedRowsRead,filteredBytes:r.filteredBytes,optimizedBytes:r.optimizedBytes})),productionRowsScanned:lateSelfLinks.productionRowsScanned}));
     const operatorEnvelope = body.operatorEnvelope;
     console.log('U04OP_OPERATOR_ENVELOPE ' + JSON.stringify(operatorEnvelope));
     assert.equal(operatorEnvelope.productionRowsScanned,0);
