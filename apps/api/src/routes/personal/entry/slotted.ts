@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import type { SlottedEntryResponse, SlottedEventOption } from "@flamenode/contracts";
 import type { AppEnv } from "../../../env.ts";
 import { loadPersonalContext } from "../context.ts";
-import { groupCustomQuestions, stageSettingsJsonByEvent, type CustomQuestionRow, type StageQuestionRow } from "./customQuestions.ts";
+import { groupCustomQuestions, stageSettingsJsonByEvent, STAGE_PERMISSION_QUESTION_KEY, STAGE_PERMISSION_KEY_PREFIX, type CustomQuestionRow, type StageQuestionRow } from "./customQuestions.ts";
 import {
   approvedXRows,
   channelCandidatesOf,
@@ -30,6 +30,7 @@ import {
   activeXArm,
   candidateArms,
   customQuestionArm,
+  MAX_STAGE_QUESTIONS_PER_EVENT,
   softwareArms,
   stageQuestionArm,
 } from "./sql.ts";
@@ -61,6 +62,9 @@ interface EventOptionRow {
   required_video_fields_json: string | null;
   slot_part_gap_minutes?: number | null;
 }
+
+// BINARY key range: the underscore at the end of the canonical prefix precedes ASCII 0x60.
+const STAGE_PERMISSION_PREFIX_END = STAGE_PERMISSION_QUESTION_KEY + "\x60";
 
 const optionObject = (alias: string) =>
   `json_object('id', ${alias}.id, 'title', ${alias}.title, 'parts_json', ${alias}.parts_json,
@@ -150,6 +154,15 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
          UNION ALL
          ${stage.sql}
          UNION ALL
+         -- Check the 101st stage row in the same page, using disjoint event/key index seeks.
+         SELECT 'stage_overflow' AS k, json_object('truncated', EXISTS (
+           SELECT 1 FROM opt_ids e WHERE EXISTS (
+             SELECT 1 FROM event_custom_questions WHERE event_id = e.id AND question_key = '${STAGE_PERMISSION_QUESTION_KEY}'
+             UNION ALL
+             SELECT 1 FROM event_custom_questions WHERE event_id = e.id AND question_key >= '${STAGE_PERMISSION_KEY_PREFIX}'
+               AND question_key < '${STAGE_PERMISSION_PREFIX_END}'
+             LIMIT 1 OFFSET ${MAX_STAGE_QUESTIONS_PER_EVENT}))) AS j
+         UNION ALL
          ${questions.sql}
          UNION ALL
          SELECT 'pidx' AS k, json_object('idx', pn.idx) AS j FROM pn WHERE pn.id = (SELECT id FROM slot)
@@ -205,6 +218,13 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
   // the first accepting page (or is not eligible), pin it once at the front.
   const prependSlotEvent = offset === 0 && !accepting.some((option) => option.id === ev.id);
   const rawEventOptions = prependSlotEvent ? [slotEventOption, ...accepting] : accepting;
+  // A partial stage-settings list can silently omit a required question. Retain the existing bound
+  // and reject an incomplete page after the existing slot/access checks, never a successful partial form.
+  const stageOverflow = armOf<{ truncated: number }>(arms, "stage_overflow");
+  if (stageOverflow.length !== 1 || (stageOverflow[0]?.truncated !== 0 && stageOverflow[0]?.truncated !== 1)) {
+    throw new Error("slotted_entry_stage_overflow_invalid");
+  }
+  if (stageOverflow[0].truncated === 1) throw new Error("slotted_entry_stage_options_read_limit_exceeded");
   const stageRows = nestedRows<StageQuestionRow>(arms, "stage");
   const stageSettings = stageSettingsJsonByEvent(stageRows);
   const questionsByEvent = groupCustomQuestions(

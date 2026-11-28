@@ -927,6 +927,84 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("S2 bounds: slotted stage settings are complete or fail closed on the affected page", async () => {
+    const fixed = "zz_stage_bound_fixed", tail = "zz_stage_bound_tail", slot = "sl-stage-bound";
+    const path = `/api/personal/entry/slotted?slot=${slot}`;
+    const add = sqlite.prepare("INSERT INTO event_custom_questions (id,event_id,question_key,label,is_active,required,sort_order) VALUES (?,?,?,?,?,?,?)");
+    const question = (event, key, order, active = 0) =>
+      add.run(event + ":" + key, event, key, "Stage", active, active, order);
+    const remove = (event, key) => sqlite.prepare("DELETE FROM event_custom_questions WHERE event_id=? AND question_key=?").run(event, key);
+    const budget = (r) => {
+      assert.equal(r.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+      assert.ok(r.stats.maxBinds <= 100);
+      assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
+    };
+    const complete = (r, event, key) => {
+      assert.equal(r.status, 200);
+      assert.equal(r.body.kind, "ready");
+      const option = r.body.eventOptions.find(o => o.id === event);
+      assert.ok(option);
+      const fields = JSON.parse(option.video_form_settings_json).stage_permissions;
+      assert.equal(fields.length, 100);
+      assert.equal(fields.at(-1).id, key);
+      assert.equal(fields.at(-1).enabled, true);
+      assert.equal(fields.at(-1).required, true);
+      budget(r);
+    };
+    const denied = (r) => {
+      assert.equal(r.status, 503);
+      assert.deepEqual(r.body, { error: "unavailable" });
+      budget(r);
+    };
+    try {
+      insertEvent(fixed, { entry_start_time: NOW - 9000, entry_end_time: NOW - 500, allow_user_video_event_links: 1 });
+      insertEvent(tail, { entry_start_time: NOW - 1000, entry_end_time: NOW + 6000, allow_user_video_event_links: 1 });
+      sqlite.prepare("INSERT INTO slots (id,event_id,status,reserved_by_user_id,x_user_id,start_time,sort_order) VALUES (?,?,?,?,?,?,?)")
+        .run(slot, fixed, "reserved", "u_alice", "alice_x", NOW + 100000, 0);
+      const inventory = await allPages(path, "tok-alice", "eventOptions");
+      const accepting = inventory.ids.filter(id => id !== fixed);
+      assert.equal(accepting.at(-1), tail);
+      const continuation = `${path}&offset=${accepting.length - 1}`;
+      for (const event of [fixed, tail]) {
+        question(event, "stage_permission", 0);
+        for (let i = 1; i < 100; i++) question(event, "stage_permission_" + i, i, i === 99 ? 1 : 0);
+        for (const [i, key] of ["stageXpermission_0", "STAGE_PERMISSION_0", "stage_permissionX", "stage_permission`"].entries()) {
+          question(event, key, i);
+        }
+        for (let i = 0; i < 128; i++) question(event, "aaa_noise_" + i, i);
+      }
+      complete(await call(path, "tok-alice"), fixed, "stage_permission_99");
+      complete(await call(continuation, "tok-alice"), tail, "stage_permission_99");
+
+      question(fixed, "stage_permission_last", 100, 1);
+      denied(await call(path, "tok-alice"));
+      // The excluded fixed event is irrelevant to a later page, including an empty continuation.
+      complete(await call(continuation, "tok-alice"), tail, "stage_permission_99");
+      const empty = await call(`${path}&offset=${accepting.length}`, "tok-alice");
+      assert.equal(empty.status, 200);
+      assert.deepEqual([empty.body.eventOptions, empty.body.truncated, empty.body.nextOffset], [[], false, null]);
+      budget(empty);
+      assert.equal((await call(path, "tok-bob")).status, 404);
+
+      // The exact key and prefix range share one cap; 100 prefix-only rows are admitted.
+      remove(fixed, "stage_permission");
+      complete(await call(path, "tok-alice"), fixed, "stage_permission_last");
+      question(fixed, "stage_permission", 0);
+      denied(await call(path, "tok-alice"));
+      remove(fixed, "stage_permission_last");
+
+      question(tail, "stage_permission_last", 100, 1);
+      denied(await call(continuation, "tok-alice"));
+      remove(tail, "stage_permission_last");
+      complete(await call(continuation, "tok-alice"), tail, "stage_permission_99");
+    } finally {
+      sqlite.prepare("DELETE FROM event_custom_questions WHERE event_id IN (?,?)").run(fixed, tail);
+      sqlite.prepare("DELETE FROM slots WHERE id=?").run(slot);
+      sqlite.prepare("DELETE FROM events WHERE id IN (?,?)").run(fixed, tail);
+    }
+  });
+
   test("S2 bounds: an in-page fixed slot event cut by the byte envelope fails closed", async () => {
     const preceding = "a_pgcut_first";
     const fixed = "a_pgcut_fixed";
