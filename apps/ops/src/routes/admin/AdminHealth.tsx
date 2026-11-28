@@ -3,7 +3,7 @@ import * as React from "react";
 import { useSearchParams } from "react-router-dom";
 import type { AdminHealthResponse } from "@flamenode/contracts";
 import type { OpsFetch, OpsResult } from "../../api/read.js";
-import { getAdminHealth, hasCompleteHealthResults, isInvalidDiagnosticReceipt, type DiagnosticReceipt } from "../../api/adminDiagnostics.js";
+import { getAdminHealth, getAdminDeepHealthCandidate, hasCompleteHealthResults, isInvalidDiagnosticReceipt, type DiagnosticReceipt } from "../../api/adminDiagnostics.js";
 import { AdminSectionTabs } from "../../components/shared/AdminSectionTabs.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
@@ -11,12 +11,14 @@ import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { DiagnosticErrorNotice, DiagnosticStatusResults, normalizeDiagnosticFilter, type DiagnosticFilter } from "./DiagnosticStatusResults.js";
 
 export function AdminHealthView({
-  data, fullRun, initialFilter, onRefresh,
+  data, fullRun, initialFilter, onRefresh, retryUnavailable = false,
 }: {
   data: OpsDataState<DiagnosticReceipt<AdminHealthResponse>>;
   fullRun: boolean;
   initialFilter: DiagnosticFilter;
   onRefresh: () => void;
+  /** A staged, explicitly restarted full collection has no fresh result on transport failure. */
+  retryUnavailable?: boolean;
 }): React.ReactElement {
   return (
     <div>
@@ -53,8 +55,9 @@ export function AdminHealthView({
           </DiagnosticErrorNotice>
           {/* A schema-valid but incomplete 200 is also a rejected receipt.
               Keep the staged empty deep catalog distinct from a failed run. */}
-          {data.status === "ok" && (isInvalidDiagnosticReceipt(data.data) ||
-            (data.data.error === null && (!fullRun || data.data.results.length > 0))) ? (
+          {((retryUnavailable && fullRun && data.status === "unavailable") ||
+            (data.status === "ok" && (isInvalidDiagnosticReceipt(data.data) ||
+              (data.data.error === null && (!fullRun || data.data.results.length > 0))))) ? (
             <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={onRefresh}>
               最新状態を再チェック
             </button>
@@ -65,7 +68,7 @@ export function AdminHealthView({
   );
 }
 
-export function AdminHealth({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {
+function AdminHealthPage({ fetchFn, candidateDeep }: { fetchFn: OpsFetch; candidateDeep: boolean }): React.ReactElement {
   const [params] = useSearchParams();
   const [refreshKey, setRefreshKey] = React.useState(0);
   // CURRENT Next searchParams supplies arrays for duplicate keys; only a
@@ -76,11 +79,26 @@ export function AdminHealth({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.
   const fullRun = (deep.length === 1 && deep[0] === "1") ||
     (run.length === 1 && run[0] === "1");
   const initialFilter = normalizeDiagnosticFilter(status.length === 1 ? status[0] : null);
+  // Only the staged serial full-run path discards all previous results on
+  // explicit refresh. Operational reads keep the existing same-key semantics.
+  const stagedDeep = candidateDeep && fullRun;
   const data = useApiResult(
-    (signal) => getAdminHealth(fetchFn, fullRun, signal),
-    fullRun ? "admin-health:deep" : "admin-health:operational",
-    refreshKey,
+    (signal) => stagedDeep
+      ? getAdminDeepHealthCandidate(fetchFn, signal)
+      : getAdminHealth(fetchFn, fullRun, signal),
+    stagedDeep ? `admin-health:candidate-deep:${refreshKey}`
+      : fullRun ? "admin-health:deep" : "admin-health:operational",
+    stagedDeep ? 0 : refreshKey,
   );
   return <AdminHealthView data={data} fullRun={fullRun} initialFilter={initialFilter}
-    onRefresh={() => setRefreshKey((key) => key + 1)} />;
+    retryUnavailable={stagedDeep} onRefresh={() => setRefreshKey((key) => key + 1)} />;
+}
+
+export function AdminHealth({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {
+  return <AdminHealthPage fetchFn={fetchFn} candidateDeep={false} />;
+}
+
+/** MIG-0736 U03a staged controller; not a registered route before MIG-0626 acceptance. */
+export function AdminHealthCandidate({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {
+  return <AdminHealthPage fetchFn={fetchFn} candidateDeep />;
 }

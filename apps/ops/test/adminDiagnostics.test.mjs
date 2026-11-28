@@ -7,7 +7,7 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter, matchRoutes, useNavigate } from "react-router-dom";
 import { JSDOM } from "jsdom";
 import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, getAdminDeepHealthCandidate, getAdminIntegrityCandidate, hasCompleteHealthResults, hasCompleteIntegrityResults } from "../.test-dist/apps/ops/src/api/adminDiagnostics.js";
-import { AdminHealth, AdminHealthView } from "../.test-dist/apps/ops/src/routes/admin/AdminHealth.js";
+import { AdminHealth, AdminHealthView, AdminHealthCandidate } from "../.test-dist/apps/ops/src/routes/admin/AdminHealth.js";
 import { AdminSecurity, AdminSecurityView } from "../.test-dist/apps/ops/src/routes/admin/AdminSecurity.js";
 import { AdminWorkers, AdminWorkersView } from "../.test-dist/apps/ops/src/routes/admin/AdminWorkers.js";
 import { AdminIntegrity, AdminIntegrityView, AdminIntegrityCandidate, AdminIntegrityCandidateView, integrityAuditIssueHref, integrityDirectIssueHref, IntegrityResultsPreview, summarizeIntegrityResults } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
@@ -2439,6 +2439,119 @@ test("MIG-0736 U03b staged integrity controller runs serially only on explicit a
       mounted = false;
     } finally {
       if (mounted) await React.act(async () => root.unmount());
+      target.remove();
+    }
+  } finally {
+    for (const key of keys) {
+      const descriptor = previous.get(key);
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    dom.window.close();
+  }
+});
+
+test("MIG-0736 U03a staged deep health controller collects complete receipts only on an explicit run", async () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://flamenode.test" });
+  const keys = ["window", "document", "navigator", "HTMLElement", "Node", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"];
+  const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  const path = "/admin/health";
+  const prefix = "/api/admin-read/ops/health";
+  const deepPaths = [prefix + "?deep=1", ...deepIds.map(id => prefix + "/checks/" + id)];
+  const calls = [];
+  let navigate, held, mode = "success", active = 0, maxActive = 0, marker = "deep-first";
+  const fetchFn = async (url, init) => {
+    calls.push(url);
+    assert.equal(init.method, "GET");
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.cache, "no-store");
+    active++; maxActive = Math.max(maxActive, active);
+    try {
+      if (url === prefix) return response(200, { status: "all", error: null, results: operationalResults });
+      if (url === prefix + "?deep=1") return response(200, { status: "all", error: null, results: [], checkIds: deepIds });
+      const i = deepPaths.indexOf(url) - 1;
+      assert.ok(i >= 0, url);
+      if (i === deepResults.length - 1) {
+        if (mode === "holdLast") return await new Promise(resolve => { held = { resolve, signal: init.signal }; });
+        if (mode === "denyLast") return response(403, {});
+      }
+      return response(200, { status: "all", error: null, results: [{ ...deepResults[i], label: marker + " " + deepResults[i].id }] });
+    } finally { active--; }
+  };
+  try {
+    for (const key of keys) Object.defineProperty(globalThis, key, {
+      configurable: true, value: key === "IS_REACT_ACT_ENVIRONMENT" ? true
+        : key === "ResizeObserver" ? class { observe() {} disconnect() {} } : dom.window[key],
+    });
+    const target = dom.window.document.createElement("div");
+    dom.window.document.body.append(target);
+    const root = createRoot(target);
+    function Harness() {
+      navigate = useNavigate();
+      return h(AdminHealthCandidate, { fetchFn });
+    }
+    const go = async to => { await React.act(async () => { navigate(to); }); };
+    const refresh = async () => {
+      const button = [...target.querySelectorAll("button")].find(x => x.textContent.trim() === "最新状態を再チェック");
+      assert.ok(button);
+      await React.act(async () => { button.click(); });
+    };
+    const noResults = () => {
+      assert.equal(target.querySelector("table"), null);
+      assert.doesNotMatch(target.textContent, /deep-first|deep-fresh|WARN はありません/);
+    };
+    try {
+      await React.act(async () => { root.render(h(MemoryRouter, { initialEntries: [path] }, h(Harness))); });
+      assert.deepEqual(calls, [prefix]);
+      assert.equal(target.querySelectorAll("tbody tr").length, 5);
+      await go(path + "?deep=1&deep=1&run=1&run=1");
+      assert.deepEqual(calls, [prefix]);
+      await go(path + "?deep=1&deep=1&run=1");
+      assert.deepEqual(calls, [prefix, ...deepPaths]);
+      assert.equal(maxActive, 1);
+      assert.equal(target.querySelectorAll("tbody tr").length, 22);
+      assert.match(target.textContent, /deep-first/);
+      const afterFirst = calls.length;
+      await go(path + "?run=1&status=warn");
+      assert.equal(calls.length, afterFirst);
+      assert.equal(target.querySelectorAll("tbody tr").length, 1);
+      await go(path + "?deep=1&status=warn&status=warn");
+      assert.equal(calls.length, afterFirst);
+      assert.equal(target.querySelectorAll("tbody tr").length, 22);
+      mode = "holdLast";
+      await refresh();
+      assert.deepEqual(calls.slice(afterFirst), deepPaths);
+      assert.ok(held);
+      noResults();
+      assert.match(target.textContent, /読み込み中/);
+      await React.act(async () => { held.resolve(response(503, {})); });
+      noResults();
+      assert.match(target.textContent, /診断結果を取得できませんでした/);
+      mode = "success"; marker = "deep-fresh";
+      await refresh();
+      assert.deepEqual(calls.slice(afterFirst + deepPaths.length), deepPaths);
+      assert.equal(target.querySelectorAll("tbody tr").length, 22);
+      assert.match(target.textContent, /deep-fresh/);
+      mode = "holdLast";
+      await refresh();
+      const obsolete = held;
+      noResults();
+      await go(path);
+      assert.equal(obsolete.signal.aborted, true);
+      assert.equal(calls.at(-1), prefix);
+      assert.equal(target.querySelectorAll("tbody tr").length, 5);
+      await React.act(async () => { obsolete.resolve(response(200, { status: "all", error: null, results: [deepResults.at(-1)] })); });
+      assert.equal(target.querySelectorAll("tbody tr").length, 5);
+      assert.doesNotMatch(target.textContent, /deep-first|deep-fresh/);
+      mode = "denyLast";
+      const beforeDeny = calls.length;
+      await go(path + "?deep=1");
+      assert.deepEqual(calls.slice(beforeDeny), deepPaths);
+      noResults();
+      assert.match(target.textContent, /閲覧権限がありません/);
+      assert.doesNotMatch(target.textContent, /最新状態を再チェック/);
+    } finally {
+      await React.act(async () => root.unmount());
       target.remove();
     }
   } finally {
