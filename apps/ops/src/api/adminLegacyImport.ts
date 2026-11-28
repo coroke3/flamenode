@@ -236,7 +236,14 @@ export async function previewLegacyImport(
       candidates: rejected.data.video_custom_field_candidates } : { status: "unavailable" };
   }
   const checked = previewSchema.safeParse(result.data.body);
-  return checked.success && checked.data.expires_at > nowSeconds
+  // Only a coherent preview success may grant a new apply credential.
+  // An apply/continuation receipt or a plan with errors is not a preview.
+  return checked.success && checked.data.mode === "preview" &&
+    checked.data.continuation_required !== true &&
+    (checked.data.errors?.length ?? 0) === 0 &&
+    (checked.data.summary?.errors ?? 0) === 0 &&
+    Number.isSafeInteger(checked.data.expires_at) &&
+    checked.data.expires_at > nowSeconds
     ? { status: "ok", data: checked.data }
     : { status: "unavailable" };
 }

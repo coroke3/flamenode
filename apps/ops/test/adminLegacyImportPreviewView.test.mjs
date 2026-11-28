@@ -708,6 +708,43 @@ test("MIG-0737 U02: confirmed completion notice selects next range only on expli
 });
 
 
+test("MIG-0737 U02: incoherent preview receipts cannot enable or restore apply", async () => {
+  for (const patch of [
+    { mode: undefined }, { mode: "apply" }, { continuation_required: true },
+    { errors: ["private-error-canary"] }, { summary: { errors: 1 } },
+    { expires_at: Number.MAX_SAFE_INTEGER + 1 },
+  ]) {
+    for (const withPrior of [false, true]) {
+      const requests = [];
+      let reject = !withPrior;
+      let confirmations = 0;
+      const ui = await mount({ allowApply: true, confirmApply: () => { confirmations++; return true; },
+        fetchFn: async (_, init) => {
+          requests.push(init.body.get("mode"));
+          return reply(200, reject ? { ...preview(), ...patch,
+            preview_token: "forged-token", plan_hash: "forged-hash" } : preview());
+        } });
+      try {
+        await chooseFiles(ui, [file]);
+        if (withPrior) {
+          await click(ui, "サーバーでプレビュー");
+          assert.equal(buttonNamed(ui, "確認して1ステップ反映").disabled, false);
+          reject = true;
+        }
+        await click(ui, "サーバーでプレビュー");
+        const apply = buttonNamed(ui, "確認して1ステップ反映");
+        assert.equal(apply.disabled, true);
+        await React.act(async () => apply.click());
+        await flush();
+        assert.equal(confirmations, 0);
+        assert.deepEqual(requests, withPrior ? ["preview", "preview"] : ["preview"]);
+        assert.match(ui.host.textContent, /プレビューに失敗しました/);
+        assert.doesNotMatch(ui.host.innerHTML, /forged-token|forged-hash|private-token|private-hash|private-error-canary/);
+      } finally { await ui.cleanup(); }
+    }
+  }
+});
+
 test("MIG-0737 U02: mismatched or incomplete 200 continuation cannot reissue apply control", async () => {
   for (const patch of [
     { plan_hash: "other-plan" }, { plan_hash: undefined }, { mode: "preview" },

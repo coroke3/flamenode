@@ -118,6 +118,40 @@ test("MIG-0737 U02: malformed server preview or expired token is rejected", asyn
     new FormData(), [file], [], undefined, now)).status, "unavailable");
 });
 
+test("MIG-0737 U02: only coherent preview receipts grant apply credentials", async () => {
+  const invalid = [
+    { mode: undefined }, { mode: "apply" },
+    { continuation_required: true },
+    { errors: ["private-error-canary"] }, { summary: { errors: 1 } },
+    { summary: { errors: -1 } }, { summary: { errors: 0.5 } },
+    { expires_at: Number.MAX_SAFE_INTEGER + 1 }, { expires_at: now + 0.5 },
+    { expires_at: now }, { expires_at: now - 1 },
+    { errors: [], summary: { errors: 1 }, continuation_required: false },
+  ];
+  const valid = [
+    {},
+    { errors: [], summary: { errors: 0, warnings: 1 }, warnings: ["notice"], continuation_required: false },
+    { summary: { inputRows: 1 }, requires_field_mapping: true, video_custom_field_candidates: [{ source_key: "field", non_empty_rows: 1 }] },
+    { expires_at: now + 1 },
+  ];
+  for (const [patch, accepted] of [...invalid.map(x => [x, false]), ...valid.map(x => [x, true])]) {
+    const body = { ...preview, ...patch };
+    let calls = 0;
+    const out = await previewLegacyImport(async (_, init) => {
+      calls++;
+      assert.equal(init.body.get("mode"), "preview");
+      return json(200, body);
+    }, new FormData(), [file], [], undefined, now);
+    assert.equal(calls, 1);
+    if (accepted) {
+      assert.equal(out.status, "ok", JSON.stringify(patch));
+      assert.deepEqual(out.data, body);
+    } else {
+      assert.deepEqual(out, { status: "unavailable" }, JSON.stringify(patch));
+    }
+  }
+});
+
 test("MIG-0737 U02: non-2xx/auth failures never treated as successful preview or apply", async () => {
   const cases = [[401, "anonymous"], [403, "forbidden"], [404, "notFound"],
     [409, "unavailable"], [423, "unavailable"], [501, "unsupported"], [503, "unavailable"]];
