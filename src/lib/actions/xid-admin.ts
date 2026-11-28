@@ -39,7 +39,7 @@ import {
   resolveCanonicalXUserResolutions,
 } from "@/lib/auth/xIdentity";
 import { isApprovedLinkedXUser } from "@/lib/auth/approvedX";
-import { validateXIdentityRequestShape } from "@/lib/auth/xIdentityRequestCore";
+import { validateXIdentityRequestShape, buildXIdentityDecisionFields } from "@/lib/auth/xIdentityRequestCore";
 import {
   buildStaticRebuildQueueBatch,
   STATIC_REBUILD_BULK_UPSERT_ROWS,
@@ -692,6 +692,11 @@ async function approveXIdLinkRequestOnce(
   const requestedAuthUserId = request.requested_by_auth_user_id;
   const submittedXUserId = normalizeXId(request.requested_x_id);
   const now = Math.floor(Date.now() / 1000);
+  const decisionFields = buildXIdentityDecisionFields({
+    decidedByAuthUserId: operatorAuthUserId,
+    decisionReason: "X ID申請を承認",
+    decidedAt: now,
+  });
   const statements: BatchItem<"sqlite">[] = [];
   const expected: Array<number | null> = [];
   const audits: WriteAuditLogInput[] = [];
@@ -861,8 +866,18 @@ async function approveXIdLinkRequestOnce(
     }
   }
 
+  const approvalUpdate = {
+    status: "approved" as const,
+    slot_bind_status: "pending" as const,
+    slot_bind_updated_at: now,
+    updated_at: now,
+    ...decisionFields,
+  };
   const approvalPlan = planXIdLinkRequestApprovalDecision(db, {
-    request, actorUserId: operatorAuthUserId, actorXUserId: operatorActorXUserId, now,
+    request,
+    actorUserId: operatorAuthUserId,
+    actorXUserId: operatorActorXUserId,
+    update: approvalUpdate,
   });
   statements.push(approvalPlan.statement);
   expected.push(approvalPlan.expectedChanges);

@@ -746,7 +746,7 @@ test("SA-090 final approval audit preserves the full CURRENT row and committed s
         });
         assert.deepEqual(Object.keys(row).sort(), Object.keys(getTableColumns(xIdentityRequests)).sort());
         const plan = planXIdLinkRequestApprovalDecision(db, {
-          request: row, actorUserId: "reviewer", actorXUserId, now: 20,
+          request: row, actorUserId: "reviewer", actorXUserId, update,
         });
         assert.equal(plan.expectedChanges, 1);
         assert.deepEqual(plan.update, update);
@@ -760,11 +760,21 @@ test("SA-090 final approval audit preserves the full CURRENT row and committed s
         assert.notStrictEqual(audit.before, row);
         assert.notStrictEqual(audit.after, row);
         assert.throws(() => planXIdLinkRequestApprovalDecision(db, {
-          request: { ...row, status: "approved" }, actorUserId: "reviewer", actorXUserId, now: 20,
+          request: { ...row, status: "approved" }, actorUserId: "reviewer", actorXUserId, update,
         }), /Invalid link-request approval plan/);
         assert.throws(() => planXIdLinkRequestApprovalDecision(db, {
-          request: { ...row, request_type: "merge" }, actorUserId: "reviewer", actorXUserId, now: 20,
+          request: { ...row, request_type: "merge" }, actorUserId: "reviewer", actorXUserId, update,
         }), /Invalid link-request approval plan/);
+        for (const mismatch of [
+          { status: "rejected" }, { slot_bind_status: "complete" },
+          { decided_by_auth_user_id: "other" }, { decision_reason: "other" },
+          { decided_at: 21 }, { slot_bind_updated_at: 21 }, { updated_at: 21 },
+        ]) {
+          assert.throws(() => planXIdLinkRequestApprovalDecision(db, {
+            request: row, actorUserId: "reviewer", actorXUserId,
+            update: { ...update, ...mismatch },
+          }), /Invalid link-request approval update/);
+        }
         const query = plan.statement.toSQL();
         const sqlite = new DatabaseSync(":memory:");
         try {

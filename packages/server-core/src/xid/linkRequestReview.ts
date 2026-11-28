@@ -329,14 +329,16 @@ export function planXIdSiblingCancellation(input: {
  * The host still owns the literal approved/pending-slot update, decision
  * metadata, full pending-snapshot CAS, expected-one assertion and batch ordering.
  */
+type ApprovalDecisionUpdate = ReturnType<typeof buildXIdentityDecisionFields> & {
+  status: "approved";
+  slot_bind_status: "pending";
+  slot_bind_updated_at: number;
+  updated_at: number;
+};
+
 function buildXIdRequestApprovalAudit(input: {
   request: typeof xIdentityRequests.$inferSelect;
-  update: ReturnType<typeof buildXIdentityDecisionFields> & {
-    status: "approved";
-    slot_bind_status: "pending";
-    slot_bind_updated_at: number;
-    updated_at: number;
-  };
+  update: ApprovalDecisionUpdate;
   actorUserId: string;
   actorXUserId: string | null;
 }): AtomicAuditMutationInput["audits"][number] {
@@ -364,20 +366,25 @@ export function planXIdLinkRequestApprovalDecision(
     request: typeof xIdentityRequests.$inferSelect;
     actorUserId: string;
     actorXUserId: string | null;
-    now: number;
+    update: ApprovalDecisionUpdate;
   },
 ) {
-  const { request, actorUserId, actorXUserId, now } = input;
+  const { request, actorUserId, actorXUserId, update } = input;
   if (request.status !== "pending" || request.request_type === "merge" || request.request_type === "revert_merge") {
     throw new Error("Invalid link-request approval plan");
   }
-  const update = {
-    status: "approved" as const,
-    slot_bind_status: "pending" as const,
-    slot_bind_updated_at: now,
-    updated_at: now,
-    ...buildXIdentityDecisionFields({ decidedByAuthUserId: actorUserId, decisionReason: "X ID申請を承認", decidedAt: now }),
-  };
+  // Both hosts supply the complete decision update. Reject a mismatched
+  // decision/audit actor or slot-bind receipt before building any SQL.
+  if (
+    update.status !== "approved" ||
+    update.slot_bind_status !== "pending" ||
+    update.decided_by_auth_user_id !== actorUserId ||
+    update.decision_reason !== "X ID申請を承認" ||
+    update.decided_at !== update.updated_at ||
+    update.slot_bind_updated_at !== update.updated_at
+  ) {
+    throw new Error("Invalid link-request approval update");
+  }
   return {
     statement: db.update(xIdentityRequests).set(update).where(pendingXIdRequestSnapshotCondition(request)),
     expectedChanges: 1 as const,
