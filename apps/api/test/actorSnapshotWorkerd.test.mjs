@@ -395,6 +395,56 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  }",
     "  return {cases,controls,productionRowsScanned:0};",
     "}",
+    "async function probeProtectedSequence(db) {",
+    "  const run = async (sql) => { const r = await db.prepare(sql).run(); if (!r.success) throw Error('run failed'); return r.meta; };",
+    "  const all = async (sql) => { const r = await db.prepare(sql).all(); if (!r.success) throw Error('read failed'); return r.results; };",
+    "  await run(\"CREATE TABLE u04q_seq(id INTEGER PRIMARY KEY CHECK(id=1), n INTEGER NOT NULL CHECK(typeof(n)='integer' AND n BETWEEN 0 AND 9007199254740991))\");",
+    "  await run('INSERT INTO u04q_seq VALUES(1,0)');",
+    "  await run(\"CREATE TRIGGER u04q_no_insert BEFORE INSERT ON u04q_seq BEGIN SELECT RAISE(ABORT,'SEQ_INSERT_FORBIDDEN'); END\");",
+    "  await run(\"CREATE TRIGGER u04q_no_delete BEFORE DELETE ON u04q_seq BEGIN SELECT RAISE(ABORT,'SEQ_DELETE_FORBIDDEN'); END\");",
+    "  await run(\"CREATE TRIGGER u04q_increment BEFORE UPDATE ON u04q_seq WHEN NEW.id IS NOT OLD.id OR typeof(NEW.n)<>'integer' OR OLD.n<0 OR OLD.n>=9007199254740991 OR NEW.n IS NOT OLD.n+1 BEGIN SELECT RAISE(ABORT,'SEQ_INCREMENT_REQUIRED'); END\");",
+    "  for (const t of ['u04q_user','u04q_x']) {",
+    "    await run('CREATE TABLE '+t+'(id TEXT PRIMARY KEY NOT NULL, secondary TEXT UNIQUE, payload TEXT)');",
+    "    await run('CREATE TABLE '+t+'_history(version INTEGER PRIMARY KEY CHECK(version>0), id TEXT, payload TEXT)');",
+    "    for (const [kind,event,when] of [['insert','INSERT',''],['update','UPDATE OF id,payload',' WHEN OLD.id IS NOT NEW.id OR OLD.payload IS NOT NEW.payload']]) {",
+    "      await run('CREATE TRIGGER '+t+'_'+kind+' AFTER '+event+' ON '+t+when+\" BEGIN SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM u04q_seq WHERE id=1 AND n>=0 AND n<9007199254740991) THEN RAISE(ABORT,'SEQ_UNAVAILABLE') END; UPDATE u04q_seq SET n=n+1 WHERE id=1; SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'SEQ_WRITE_FAILED') END; INSERT INTO \"+t+\"_history SELECT n,NEW.id,NEW.payload FROM u04q_seq WHERE id=1; SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'HISTORY_WRITE_FAILED') END; END\");",
+    "    }",
+    "  }",
+    "  const seq = async () => (await all('SELECT n FROM u04q_seq'))[0]?.n;",
+    "  const snapshot = async () => JSON.stringify(await Promise.all(['u04q_seq','u04q_user','u04q_x','u04q_user_history','u04q_x_history'].map(t=>all('SELECT * FROM '+t+' ORDER BY 1'))));",
+    "  await run(\"INSERT INTO u04q_user VALUES('a','s1','old')\");",
+    "  await run(\"INSERT INTO u04q_x VALUES('x','s2','old')\");",
+    "  const initial = await seq();",
+    "  await db.batch(['DELETE FROM u04q_user','DELETE FROM u04q_x','DELETE FROM u04q_user_history','DELETE FROM u04q_x_history'].map(s=>db.prepare(s)));",
+    "  const empty = (await all('SELECT (SELECT COUNT(*) FROM u04q_user_history)+(SELECT COUNT(*) FROM u04q_x_history) AS n'))[0].n===0;",
+    "  const checks=[];",
+    "  for (const policy of ['', 'OR IGNORE','OR REPLACE','OR ABORT','OR FAIL','OR ROLLBACK']) {",
+    "    for (const [sql,expected] of [[`UPDATE ${policy} u04q_seq SET n=0`,'SEQ_INCREMENT_REQUIRED'],[`UPDATE ${policy} u04q_seq SET n=n+2`,'SEQ_INCREMENT_REQUIRED'],[`INSERT ${policy} INTO u04q_seq VALUES(1,0)`,'SEQ_INSERT_FORBIDDEN']]) {",
+    "      const before=await snapshot(); let rejected=false;",
+    "      try { await run(sql); } catch(e) { rejected=String(e?.message??e).includes(expected); }",
+    "      checks.push([rejected,before===await snapshot()]);",
+    "    }",
+    "  }",
+    "  for (const [sql,expected] of [['DELETE FROM u04q_seq','SEQ_DELETE_FORBIDDEN'],['INSERT INTO u04q_seq VALUES(1,0) ON CONFLICT(id) DO UPDATE SET n=excluded.n','SEQ_INSERT_FORBIDDEN']]) {",
+    "    const before=await snapshot(); let rejected=false;",
+    "    try { await run(sql); } catch(e) { rejected=String(e?.message??e).includes(expected); }",
+    "    checks.push([rejected,before===await snapshot()]);",
+    "  }",
+    "  const firstMeta=await run(\"INSERT INTO u04q_user VALUES('a','s1','new'),('b','s2','newb')\");",
+    "  const afterMulti=await seq();",
+    "  await run(\"INSERT OR REPLACE INTO u04q_user VALUES('c','s2','replace')\");",
+    "  await run(\"INSERT INTO u04q_x VALUES('x','s3','new')\");",
+    "  await run(\"INSERT INTO u04q_x VALUES('x','s3','changed') ON CONFLICT(id) DO UPDATE SET payload=excluded.payload\");",
+    "  const beforeNoop=await snapshot();",
+    "  await run(\"UPDATE u04q_x SET payload=payload WHERE id='x'\");",
+    "  const noop=beforeNoop===await snapshot();",
+    "  await run('CREATE TABLE u04q_failure(n INTEGER CHECK(n=1))');",
+    "  const beforeRollback=await snapshot(); let batchFailed=false;",
+    "  try { await db.batch([db.prepare(\"UPDATE u04q_x SET payload='rollback' WHERE id='x'\"),db.prepare('INSERT INTO u04q_failure VALUES(0)')]); } catch { batchFailed=true; }",
+    "  const rollback=batchFailed&&beforeRollback===await snapshot();",
+    "  const versions=(await all('SELECT version FROM u04q_user_history UNION ALL SELECT version FROM u04q_x_history ORDER BY version')).map(r=>r.version);",
+    "  return {initial,empty,checks,afterMulti,noop,rollback,versions,final:await seq(),metrics:{rowsRead:firstMeta.rows_read??null,rowsWritten:firstMeta.rows_written??null},productionRowsScanned:0};",
+    "}",
     "async function probe(db) {",
     "  await run(db, 'CREATE TABLE IF NOT EXISTS u04a_user (id TEXT PRIMARY KEY, discord_id TEXT, name TEXT, active_x_user_id TEXT, image TEXT, actor_snapshot_version INTEGER NOT NULL DEFAULT 0)');",
     "  await run(db, 'CREATE TABLE IF NOT EXISTS u04a_x_users (id TEXT PRIMARY KEY, x_name TEXT NOT NULL, icon_url TEXT, approval_status TEXT NOT NULL DEFAULT \\'pending\\', actor_snapshot_version INTEGER NOT NULL DEFAULT 0)');",
@@ -782,6 +832,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const pendingScale = await probePendingBackfillScale(db);",
     "  const revisionIntegrity = await probeRevisionIntegrity(db);",
     "  const bulkAllocator = await probeBulkAllocator(db);",
+    "  const protectedSequence = await probeProtectedSequence(db);",
     "  // Exhaustion is terminal for this disposable fixture. Explicit RAISE(ABORT)",
     "  // must not be weakened by an outer OR IGNORE or OR FAIL statement.",
     "  const allocatorOut = [];",
@@ -803,7 +854,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const missingFailed = await batchFailed([db.prepare(\"UPDATE OR IGNORE u04a_x_users SET x_name='after-missing' WHERE id='u04a-x'\")]);",
     "  const missing = { failed: missingFailed, versions: await getVersions(), name: (await all(db, sourceSql, ['admin-1']))[0]?.x_name, rows: (await all(db, 'SELECT n FROM u04a_actor_sequence')).length };",
     "  const allocator = { fractionalRejected, oldVersions, atMaxSeq, maxToken, allocatorOut, overflowBatch, missing };",
-    "return { cases: casesOut, blobCanonicalJson: blobCase?.sourceJson ?? null, blobJson1FixtureMatches, json1, json1Error, staleChanges, staleCount, rollbackFailed, rollbackCount, abandonedCount, successRef, fenceOut, positive, interleaving, interleavingFence, interleavingFailure, interleavingFailureFence, immutableHistory, immutableHistoryFailureOut, immutableHistoryLifecycle, cleanupRace: { noFk: cleanupNoFk, fk: cleanupFk }, reader, leaseLifecycle, leaseOrphan, leaseExpiry, lateRollback, allocator, metrics, backfill, pendingBackfill, pendingScale, revisionIntegrity, bulkAllocator };",
+    "return { cases: casesOut, blobCanonicalJson: blobCase?.sourceJson ?? null, blobJson1FixtureMatches, json1, json1Error, staleChanges, staleCount, rollbackFailed, rollbackCount, abandonedCount, successRef, fenceOut, positive, interleaving, interleavingFence, interleavingFailure, interleavingFailureFence, immutableHistory, immutableHistoryFailureOut, immutableHistoryLifecycle, cleanupRace: { noFk: cleanupNoFk, fk: cleanupFk }, reader, leaseLifecycle, leaseOrphan, leaseExpiry, lateRollback, allocator, metrics, backfill, pendingBackfill, pendingScale, revisionIntegrity, bulkAllocator, protectedSequence };",
     "}",
     "export default {",
     "  async fetch(request, env) {",
@@ -1052,6 +1103,23 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
       {table:'u04bulk_user',ignore:true,noop:true},
       {table:'u04bulk_x',ignore:true,noop:true},
     ]);
+    const protectedSequence = body.protectedSequence;
+    console.log('U04Q_PROTECTED_SEQUENCE ' + JSON.stringify(protectedSequence));
+    assert.equal(protectedSequence.checks.length, 20);
+    for (const [rejected, unchanged] of protectedSequence.checks) {
+      assert.equal(rejected, true);
+      assert.equal(unchanged, true);
+    }
+    assert.equal(protectedSequence.initial, 2);
+    assert.equal(protectedSequence.empty, true);
+    assert.equal(protectedSequence.afterMulti, 4);
+    assert.equal(protectedSequence.noop, true);
+    assert.equal(protectedSequence.rollback, true);
+    assert.deepEqual(protectedSequence.versions, [3,4,5,6,7]);
+    assert.equal(protectedSequence.final, 7);
+    assert.equal(protectedSequence.productionRowsScanned, 0);
+    assert.ok(Number.isSafeInteger(protectedSequence.metrics.rowsRead) && protectedSequence.metrics.rowsRead >= 0);
+    assert.ok(Number.isSafeInteger(protectedSequence.metrics.rowsWritten) && protectedSequence.metrics.rowsWritten > 0);
     const allocator = body.allocator;
     assert.equal(allocator.fractionalRejected, true);
     assert.equal(allocator.atMaxSeq, Number.MAX_SAFE_INTEGER);
