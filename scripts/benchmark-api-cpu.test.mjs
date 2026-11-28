@@ -602,7 +602,7 @@ test("MIG-0639 native KV report provenance preserves completed receipts and fail
   const timeout = () => ({ status: null, signal: "SIGKILL", stdout: sha });
   const throwing = () => { throw Error("private git error"); };
   const spawnError = () => ({ status: null, signal: null, stdout: null, error: Error("private spawn error") });
-  const observe = (head = good, status = clean) => readBenchmarkSourceReceipt(head, status);
+  const observe = (head = good, status = clean) => readBenchmarkSourceReceipt(head, status, ok(Buffer.from("H fixture\0")));
   const valid = observe();
   const samples = [{ kind: "miss", cpuMs: 1 }];
   for (const [start, end, readVersion, expected, prior] of [
@@ -659,7 +659,7 @@ test("MIG-0639 generic report provenance retains diagnostics and rejects invalid
   const timeout = () => ({ status: null, signal: "SIGKILL", stdout: sha });
   const throwing = () => { throw Error("private subprocess detail"); };
   const spawnError = () => ({ status: null, signal: null, stdout: null, error: Error("private error") });
-  const observe = (head, status = clean) => readBenchmarkSourceReceipt(head, status);
+  const observe = (head, status = clean) => readBenchmarkSourceReceipt(head, status, ok(Buffer.from("H fixture\0")));
   const valid = observe(good);
   assert.deepEqual(valid, { commit: sha, worktree: "clean" });
   for (const bad of [invalid, ok(""), failed, timeout, throwing, spawnError]) {
@@ -702,6 +702,103 @@ test("MIG-0639 generic report provenance retains diagnostics and rejects invalid
       assert.equal(results[i].agg.verdict, expected.length && verdicts[i] === "PASS" ? "STOP_PROVENANCE" : verdicts[i]);
     }
   }
+});
+
+test("MIG-0639 source receipt rejects hidden tracked changes and malformed index evidence", () => {
+  const sha = "a".repeat(40);
+  const ok = stdout => () => ({ status: 0, signal: null, stdout });
+  const clean = ok(""), head = ok(sha), version = ok("4.0.0");
+  const ordinary = ok(Buffer.from("H file with spaces\0H line\nbreak\0H trailing \0"));
+  const good = readBenchmarkSourceReceipt(head, clean, ordinary);
+  assert.deepEqual(good, { commit: sha, worktree: "clean" });
+  // Filename bytes are opaque, including non-UTF-8 and line breaks.
+  assert.deepEqual(readBenchmarkSourceReceipt(head, clean, ok(Buffer.from([72, 32, 255, 10, 0]))), good);
+  const invalid = [undefined, () => { throw Error("private index error"); },
+    () => ({ status: 1, signal: null, stdout: Buffer.from("H a\0") }),
+    () => ({ status: null, signal: "SIGKILL", stdout: Buffer.from("H a\0") }),
+    () => ({ status: 0, signal: null, error: Error("private error"), stdout: Buffer.from("H a\0") }),
+    ok("H a\0"), ok(Buffer.alloc(0)), ok(Buffer.from("H a")), ok(Buffer.from("H \0")),
+    ok(Buffer.from("Hxa\0")), ok(Buffer.from("H a\0\0")), ok(Buffer.from("h a\0")),
+    ok(Buffer.from("S a\0")), ok(Buffer.from("s a\0")), ok(Buffer.from("M a\0")),
+    ok(Buffer.from("H a\0s private-file\0")), ok(Buffer.alloc(4 * 1024 * 1024 + 1, 65))];
+  for (const readIndex of invalid) {
+    const bad = readBenchmarkSourceReceipt(head, clean, readIndex);
+    assert.deepEqual(bad, { commit: sha, worktree: "unknown" });
+    for (const [start, end, failure] of [[bad, good, "git-status-start"], [good, bad, "git-status-end"]]) {
+      const results = [{ id: "RH", agg: { verdict: "PASS" } }, { id: "other", agg: { verdict: "FAIL" } }];
+      const report = benchmarkReportProvenance(results, start, end, version, true);
+      assert.deepEqual(report.provenanceFailures, [failure]);
+      assert.equal(report.reportProvenanceChecksPassed, false);
+      assert.equal(report.commit, null);
+      assert.equal(results[0].agg.verdict, "STOP_PROVENANCE");
+      assert.equal(results[1].agg.verdict, "FAIL");
+      assert.equal(JSON.stringify(report).includes("private"), false);
+      const collected = { samples: [{ cpuMs: 1 }], stopReason: null };
+      operationModeKvReportProvenance(collected, start, end, version);
+      assert.equal(collected.stopReason, "STOP_PROVENANCE");
+      assert.deepEqual(collected.samples, [{ cpuMs: 1 }]);
+    }
+  }
+  assert.equal(readBenchmarkSourceReceipt(head, ok(" M a\n"), () => assert.fail("dirty need not read index")).worktree, "dirty");
+  assert.equal(readBenchmarkSourceReceipt(head, () => { throw Error("status"); }, ordinary).worktree, "unknown");
+});
+
+test("MIG-0639 source receipt checks actual Git index flags in a disposable checkout", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-index-receipt-"));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = os.devNull;
+  const git = (args, encoding = "utf8") => spawnSync("git", args, { cwd: dir, env, encoding, timeout: 10000, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024 });
+  const must = args => { const r = git(args); assert.equal(r.status, 0, String(r.stderr)); };
+  const file = "space and name.mjs";
+  const original = "export const value = 1;\n";
+  const modified = "export const value = 2;\n";
+  const head = () => git(["rev-parse", "HEAD"]);
+  const status = () => git(["status", "--porcelain=v1", "--untracked-files=normal"]);
+  const index = () => git(["ls-files", "-v", "-z", "--"], "buffer");
+  const observe = () => readBenchmarkSourceReceipt(head, status, index);
+  try {
+    must(["init", "-q", "--object-format=sha1"]);
+    must(["config", "user.name", "Fixture"]);
+    must(["config", "user.email", "fixture@example.invalid"]);
+    must(["config", "commit.gpgsign", "false"]);
+    must(["config", "core.autocrlf", "false"]);
+    must(["config", "core.ignoreStat", "false"]);
+    fs.writeFileSync(path.join(dir, file), original);
+    // Windows disallows line breaks in filenames; raw framing is covered above.
+    if (process.platform !== "win32") fs.writeFileSync(path.join(dir, "line\nbreak"), "x");
+    must(["add", "--", "."]);
+    must(["commit", "-qm", "fixture"]);
+    const baseline = observe();
+    assert.match(baseline.commit, /^[a-f0-9]{40}$/);
+    assert.equal(baseline.worktree, "clean");
+    for (const flags of [[], ["--assume-unchanged"], ["--skip-worktree"], ["--assume-unchanged", "--skip-worktree"]]) {
+      for (const change of [false, true]) {
+        must(["update-index", "--no-assume-unchanged", "--", file]);
+        must(["update-index", "--no-skip-worktree", "--", file]);
+        fs.writeFileSync(path.join(dir, file), original);
+        must(["update-index", "--refresh"]);
+        for (const flag of flags) must(["update-index", flag, "--", file]);
+        if (change) fs.writeFileSync(path.join(dir, file), modified);
+        const before = observe(), after = observe();
+        assert.deepEqual(before, after);
+        assert.equal(before.commit, baseline.commit);
+        assert.equal(status().stdout === "", flags.length > 0 || !change);
+        assert.equal(before.worktree, flags.length ? "unknown" : change ? "dirty" : "clean");
+      }
+    }
+    must(["update-index", "--no-assume-unchanged", "--", file]);
+    must(["update-index", "--no-skip-worktree", "--", file]);
+    fs.writeFileSync(path.join(dir, file), original);
+    must(["update-index", "--refresh"]);
+    assert.deepEqual(observe(), baseline);
+    fs.writeFileSync(path.join(dir, "untracked"), "x");
+    assert.equal(observe().worktree, "dirty");
+    fs.unlinkSync(path.join(dir, "untracked"));
+    fs.writeFileSync(path.join(dir, file), modified);
+    must(["add", "--", file]);
+    assert.equal(observe().worktree, "dirty");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("MIG-0639 native KV diagnostic requires both quiet baselines, complete phases and cold provenance, never global acceptance", () => {

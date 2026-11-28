@@ -3652,11 +3652,33 @@ export function operationModeKvReportProvenance(collected, start, end, readVersi
   return provenance;
 }
 
+const BENCHMARK_INDEX_MAX_BYTES = 4 * 1024 * 1024;
+
+// A clean porcelain status alone can miss modified assume-unchanged or
+// skip-worktree entries. Read raw NUL-delimited index tags; do not decode
+// filenames or export them. Only ordinary cached (H) entries qualify.
+function benchmarkIndexIsOrdinary(readIndex) {
+  try {
+    const r = readIndex();
+    if (r?.error || r?.status !== 0 || r.signal !== null || !Buffer.isBuffer(r.stdout)) return false;
+    const bytes = r.stdout;
+    if (bytes.length === 0 || bytes.length > BENCHMARK_INDEX_MAX_BYTES) return false;
+    for (let offset = 0; offset < bytes.length;) {
+      const end = bytes.indexOf(0, offset);
+      if (end < offset + 3 || bytes[offset] !== 72 || bytes[offset + 1] !== 32) return false;
+      offset = end + 1;
+    }
+    return true;
+  } catch { return false; }
+}
+
 // These are two bounded observations, not proof of an immutable checkout.
-export function readBenchmarkSourceReceipt(readCommit, readStatus) {
+export function readBenchmarkSourceReceipt(readCommit, readStatus, readIndex) {
   const commit = readOperationModeKvCommit(readCommit);
   const status = readOperationModeKvCommand(readStatus, () => true);
-  return { commit, worktree: status === null ? "unknown" : status === "" ? "clean" : "dirty" };
+  const worktree = status === null ? "unknown" : status !== "" ? "dirty"
+    : benchmarkIndexIsOrdinary(readIndex) ? "clean" : "unknown";
+  return { commit, worktree };
 }
 
 export function benchmarkReportProvenance(results, start, end, readVersion, requireVersion) {
@@ -3680,13 +3702,16 @@ export function benchmarkReportProvenance(results, start, end, readVersion, requ
   return { commit, commitAtStart: start.commit, commitAtEnd: end.commit,
     worktreeAtStart: start.worktree, worktreeAtEnd: end.worktree, wrangler,
     reportProvenanceChecksPassed: provenanceFailures.length === 0, provenanceFailures,
-    sourceProvenanceScope: "HEAD and Git status observed at start/end; not immutable checkout proof" };
+    sourceProvenanceScope: "HEAD, Git status and ordinary index tags observed at start/end; not immutable checkout proof" };
 }
 
 function readBenchmarkCheckout() {
   return readBenchmarkSourceReceipt(
     () => spawnSync("git", ["rev-parse", "HEAD"], { ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd: REPO_ROOT }),
     () => spawnSync("git", ["status", "--porcelain=v1", "--untracked-files=normal"], { ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd: REPO_ROOT }),
+    () => spawnSync("git", ["ls-files", "-v", "-z", "--"], {
+      ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd: REPO_ROOT, encoding: "buffer", maxBuffer: BENCHMARK_INDEX_MAX_BYTES,
+    }),
   );
 }
 
