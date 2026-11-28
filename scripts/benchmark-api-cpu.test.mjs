@@ -1044,6 +1044,74 @@ test("D1 returned-row proxy counts first/all/raw/batch and preserves per-query s
   assert.match(md, /D1 execution requests/);
   assert.match(md, /not completed physical DB operations or billed D1 usage/);
   assert.match(md, /\| 1\/3\/4\/8 \|/);
+  const kinds = ["normal", "limit", "invalid", "cold", "scheduled-warm", "realtime-warm"];
+  const max = Number.MAX_SAFE_INTEGER;
+  const valid = { d1RowsReturned: 4, d1PerQueryRows: [1, 3] };
+  const zero = { d1RowsReturned: 0, d1PerQueryRows: [] };
+  const coverage = (samples, completeSamples, missingSamples, invalidSamples, totalOverflow = false) =>
+    ({ samples, completeSamples, missingSamples, invalidSamples, totalOverflow });
+  const cases = [
+    { label: "all valid", values: [valid, zero], expected: { min: 0, median: 0, max: 4, total: 4 }, counts: coverage(2, 2, 0, 0) },
+    { label: "zero is known", values: [zero, zero], expected: { min: 0, median: 0, max: 0, total: 0 }, counts: coverage(2, 2, 0, 0) },
+    { label: "exact max", values: [{ d1RowsReturned: max, d1PerQueryRows: [max - 1, 1] }, zero],
+      expected: { min: 0, median: 0, max, total: max }, counts: coverage(2, 2, 0, 0) },
+    { label: "cross-sample overflow", values: [{ d1RowsReturned: max, d1PerQueryRows: [max] }, valid],
+      expected: null, counts: coverage(2, 2, 0, 0, true) },
+    ...[{}, { d1RowsReturned: null, d1PerQueryRows: [12] }, { d1RowsReturned: 4 },
+      { d1RowsReturned: 4, d1PerQueryRows: null }].map(values => ({
+        label: "missing", values: [valid, values], expected: null, counts: coverage(2, 1, 1, 0),
+      })),
+    ...[
+      { d1RowsReturned: -1, d1PerQueryRows: [0] },
+      { d1RowsReturned: NaN, d1PerQueryRows: [0] },
+      { d1RowsReturned: Infinity, d1PerQueryRows: [0] },
+      { d1RowsReturned: 1.5, d1PerQueryRows: [1, 0.5] },
+      { d1RowsReturned: max + 1, d1PerQueryRows: [max, 1] },
+      { d1RowsReturned: "4", d1PerQueryRows: [4] },
+      { d1RowsReturned: 4, d1PerQueryRows: "4" },
+      { d1RowsReturned: 4, d1PerQueryRows: [3] },
+      { d1RowsReturned: 4, d1PerQueryRows: [4, -1] },
+      { d1RowsReturned: 4, d1PerQueryRows: [4, NaN] },
+      { d1RowsReturned: 4, d1PerQueryRows: [4, Infinity] },
+      { d1RowsReturned: 4, d1PerQueryRows: [3.5, 0.5] },
+      { d1RowsReturned: 4, d1PerQueryRows: [4, ,] },
+      { d1RowsReturned: max, d1PerQueryRows: [max, 1] },
+      { d1RowsReturned: 4, d1PerQueryRows: [4, null] },
+      { d1RowsReturned: 4, d1PerQueryRows: { 0: 4, length: 1 } },
+    ].map(values => ({
+      label: "invalid", values: [valid, values], expected: null, counts: coverage(2, 1, 0, 1),
+    })),
+    { label: "mixed", values: [valid, {}, { d1RowsReturned: 1, d1PerQueryRows: [] }],
+      expected: null, counts: coverage(3, 1, 1, 1) },
+  ];
+  for (const kind of kinds) {
+    for (const c of cases) {
+      const rows = c.values.map((v, i) => ({ kind, cpuMs: i + 1, d1: 1,
+        unexpected: i === 1, ...v }));
+      const agg = aggregate(rows, { runtimeClass: "S2", resolutionMs: 0.1 });
+      const k = agg.kinds[kind];
+      assert.deepEqual(k.d1RowsReturned, c.expected, kind + " " + c.label);
+      assert.deepEqual(k.d1ReturnedRowsCoverage, c.counts, kind + " " + c.label);
+      assert.equal(k.n, rows.length);
+      assert.equal(k.max, rows.length);
+      assert.equal(k.unexpectedStatus, 1);
+      assert.equal(agg.overallMax, kind === "cold" ? null : rows.length);
+      assert.equal(agg.coldMax, kind === "cold" ? rows.length : null);
+      for (const [i, row] of rows.entries())
+        assert.equal(k.d1PerQueryRowsBySample[i], row.d1PerQueryRows ?? null);
+      const rendered = renderMarkdown([{ id: "fixture", title: c.label, runtimeClass: "S2", agg }],
+        { digits: 2, label: "test only" });
+      const line = rendered.split("\n").find(s => s.includes(" | " + kind + " | "));
+      assert.ok(line);
+      const cells = line.split("|").map(s => s.trim());
+      assert.equal(cells[10], c.expected ? [c.expected.min, c.expected.median,
+        c.expected.max, c.expected.total].join("/") : "-");
+      assert.match(rendered, /d1ReturnedRowsCoverage/);
+    }
+  }
+  const empty = aggregate([], { runtimeClass: "S2", resolutionMs: 0.1 }).kinds.normal;
+  assert.equal(empty.d1RowsReturned, null);
+  assert.deepEqual(empty.d1ReturnedRowsCoverage, coverage(0, 0, 0, 0));
 });
 
 test("MIG-0639 SA-105: replay recording captures real multipart upload and R2 cleanup results", async () => {

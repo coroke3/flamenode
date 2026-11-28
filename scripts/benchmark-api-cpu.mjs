@@ -395,6 +395,48 @@ export function returnedRows(mode, value) {
   return Array.isArray(value?.results) ? value.results.length : 0;
 }
 
+// Only summarize a complete, internally consistent population. Counts are
+// application-visible result rows, not physical or billed D1 reads.
+function returnedRowEvidence(rows) {
+  const coverage = { samples: rows.length, completeSamples: 0, missingSamples: 0,
+    invalidSamples: 0, totalOverflow: false };
+  const counts = [];
+  let total = 0;
+  const validCount = value => Number.isSafeInteger(value) && value >= 0;
+  for (const row of rows) {
+    const count = row.d1RowsReturned, vector = row.d1PerQueryRows;
+    if (count == null || vector == null) {
+      coverage.missingSamples += 1;
+      continue;
+    }
+    let valid = validCount(count) && Array.isArray(vector);
+    let sum = 0;
+    if (valid) for (let i = 0; i < vector.length; i++) {
+      if (!Object.hasOwn(vector, i) || !validCount(vector[i]) ||
+          vector[i] > Number.MAX_SAFE_INTEGER - sum) {
+        valid = false;
+        break;
+      }
+      sum += vector[i];
+    }
+    if (!valid || sum !== count) {
+      coverage.invalidSamples += 1;
+      continue;
+    }
+    coverage.completeSamples += 1;
+    counts.push(count);
+    if (count > Number.MAX_SAFE_INTEGER - total) coverage.totalOverflow = true;
+    else if (!coverage.totalOverflow) total += count;
+  }
+  const complete = counts.length > 0 && counts.length === rows.length && !coverage.totalOverflow;
+  if (complete) counts.sort((a, b) => a - b);
+  return {
+    d1RowsReturned: complete ? { min: counts[0], median: percentile(counts, 50),
+      max: counts[counts.length - 1], total } : null,
+    d1ReturnedRowsCoverage: coverage,
+  };
+}
+
 /** Group raw samples {kind, cpuMs, status, bytes, d1, d1RowsReturned, d1PerQueryRows} into per-kind summaries. */
 export function aggregate(samples, { runtimeClass, resolutionMs, noiseMs = 0 }) {
   const budget = BUDGETS_MS[runtimeClass];
@@ -423,15 +465,7 @@ export function aggregate(samples, { runtimeClass, resolutionMs, noiseMs = 0 }) 
       })) : undefined,
       maxBytes: rows.reduce((m, r) => Math.max(m, r.bytes ?? 0), 0),
       maxD1Statements: rows.reduce((m, r) => Math.max(m, r.d1 ?? 0), 0),
-      // Returned-result proxy; missing counts stay unknown, never become zero.
-      d1RowsReturned: (() => {
-        const counts = rows.map((r) => r.d1RowsReturned)
-          .filter((v) => Number.isSafeInteger(v) && v >= 0).sort((a, b) => a - b);
-        return counts.length ? {
-          min: counts[0], median: percentile(counts, 50),
-          max: counts[counts.length - 1], total: counts.reduce((a, b) => a + b, 0),
-        } : null;
-      })(),
+      ...returnedRowEvidence(rows),
       d1PerQueryRowsBySample: rows.map((r) => r.d1PerQueryRows ?? null),
     };
   }
@@ -652,7 +686,7 @@ export function renderMarkdown(results, { digits, label }) {
       );
     }
   }
-  lines.push("", "D1 execution requests (JSON maxD1Statements): prepare/bind/rebind count 0; each first/all/run/raw attempt counts 1; batch counts submitted entries, including failed batches. These are not completed physical DB operations or billed D1 usage. Returned rows are an application-visible proxy, not D1 rows_read.", "");
+  lines.push("", "D1 execution requests (JSON maxD1Statements): prepare/bind/rebind count 0; each first/all/run/raw attempt counts 1; batch counts submitted entries, including failed batches. These are not completed physical DB operations or billed D1 usage. Returned rows are an application-visible proxy, not D1 rows_read. A dash means no complete, consistent, safely summable population; see JSON d1ReturnedRowsCoverage for sample counts.", "");
   lines.push("Cold provenance: fresh local processes attest their generation and first request ordinal; inspect JSON agg.kinds.cold.coldStarts and verifiedIsolateStarts. Unverified post-reload targets remain diagnostics. LOCAL evidence does not replace separately authorized nonproduction Worker/tail cpuTime under ZERO_1102 §5.", "");
   lines.push(`Warm-only budget verdict by max (${label}); cold shown separately (never judged):`, "");
   lines.push(`| scenario | class | budget | warm max (ms) | cold max (ms) | verdict |`, `| --- | --- | --- | ---: | ---: | --- |`);
