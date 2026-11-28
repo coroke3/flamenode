@@ -463,3 +463,67 @@ test("MIG-0737 U02: malformed candidate metadata denies preview and overflow nev
     } finally { await ui.cleanup(); }
   }
 });
+
+
+test("MIG-0737 U02: estimated chunk options set inclusive ranges, retire credentials and never auto-submit", async () => {
+  const file = new File(["id,title\n" + Array.from({ length: 251 }, (_, i) => i + ",row").join("\n")], "large.csv");
+  const calls = [];
+  const ui = await mount({ allowApply: true, confirmApply: () => true, fetchFn: async (_, init) => {
+    calls.push(init.body);
+    return reply(200, preview());
+  } });
+  const getRange = () => ["range_start_0", "range_end_0"].map(name => ui.host.querySelector('input[name="' + name + '"]').value);
+  try {
+    await chooseFiles(ui, [file]);
+    await flush();
+    assert.match(ui.host.textContent, /推定 251 行/);
+    const size = ui.host.querySelector('select[aria-label="提案チャンクサイズ"]');
+    assert.deepEqual([...size.options].map(o => o.value), ["50", "100", "150", "250"]);
+    await click(ui, "サーバーでプレビュー");
+    assert.equal(buttonNamed(ui, "確認して1ステップ反映").disabled, false);
+    await click(ui, "先頭250行を入力");
+    assert.deepEqual(getRange(), ["1", "250"]);
+    assert.equal(buttonNamed(ui, "確認して1ステップ反映").disabled, true);
+    assert.equal(calls.length, 1);
+    await click(ui, "次のチャンクを入力");
+    assert.deepEqual(getRange(), ["251", "251"]);
+    assert.equal(buttonNamed(ui, "次のチャンクを入力").disabled, true);
+    await React.act(async () => {
+      size.value = "100";
+      size.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    });
+    await flush();
+    assert.deepEqual(getRange(), ["251", "251"], "size change preserves manual range");
+    await click(ui, "先頭100行を入力");
+    await click(ui, "次のチャンクを入力");
+    assert.deepEqual(getRange(), ["101", "200"]);
+    assert.equal(calls.length, 1);
+    await click(ui, "サーバーでプレビュー");
+    assert.deepEqual([calls[1].get("range_start_0"), calls[1].get("range_end_0")], ["101", "200"]);
+  } finally { await ui.cleanup(); }
+});
+
+test("MIG-0737 U02: retiring file selection stops stale row estimates and later file reads; oversized files not decoded", async () => {
+  let release, secondReads = 0, oversizedReads = 0, calls = 0;
+  const slow = new File(["id"], "slow.csv");
+  Object.defineProperty(slow, "text", { value: () => new Promise(resolve => { release = resolve; }) });
+  const second = new File(["id"], "second.csv");
+  Object.defineProperty(second, "text", { value: async () => { secondReads++; return "id\n1"; } });
+  const oversized = new File([new Uint8Array(2 * 1024 * 1024 + 1)], "large.csv");
+  Object.defineProperty(oversized, "text", { value: async () => { oversizedReads++; return "id\n1"; } });
+  const ui = await mount({ fetchFn: async () => { calls++; return reply(200, preview()); } });
+  try {
+    await chooseFiles(ui, [slow, second]);
+    await chooseFiles(ui, [new File(["id\n1"], "fresh.csv")]);
+    await React.act(async () => release("id\n" + "1\n".repeat(500)));
+    await flush();
+    assert.equal(secondReads, 0);
+    assert.match(ui.host.textContent, /推定 1 行/);
+    assert.doesNotMatch(ui.host.textContent, /推定 500 行/);
+    assert.equal(ui.host.querySelector("[data-legacy-chunk-suggestions]"), null);
+    await chooseFiles(ui, [oversized]);
+    assert.equal(oversizedReads, 0);
+    assert.match(ui.host.textContent, /行数を推定できませんでした/);
+    assert.equal(calls, 0);
+  } finally { await ui.cleanup(); }
+});

@@ -48,9 +48,69 @@ function validRange({ start, end }: FileRange): boolean {
   return valid(start) && valid(end) && (!start.trim() || !end.trim() || Number(start) <= Number(end));
 }
 
+// RH-002 CURRENT file envelope and chunk options; provisional until MIG-0645.
+const CHUNK_SIZES = [50, 100, 150, 250];
+function canEstimateFiles(files: ReadonlyArray<Pick<File, "size">>): boolean {
+  if (files.length > 20) return false;
+  let total = 0;
+  for (const file of files) {
+    if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > 2 * 1024 * 1024) return false;
+    total += file.size;
+    if (total > 4 * 1024 * 1024) return false;
+  }
+  return true;
+}
+
+function estimateJsonSourceRows(text: string): number {
+  const parsed: unknown = JSON.parse(text);
+  if (Array.isArray(parsed)) return parsed.length;
+  if (parsed && typeof parsed === "object") {
+    let largest = 0;
+    for (const value of Object.values(parsed)) {
+      if (Array.isArray(value) && value.length > largest) largest = value.length;
+    }
+    return largest;
+  }
+  return 0;
+}
+
+function estimateDelimitedSourceRows(text: string): number {
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter(line => line.trim() !== "");
+  return Math.max(0, lines.length - 1);
+}
+
+function estimateSourceRows(name: string, text: string): number | null {
+  try {
+    if (/\.json$/i.test(name)) return estimateJsonSourceRows(text);
+    if (/\.(csv|tsv)$/i.test(name)) return estimateDelimitedSourceRows(text);
+    try {
+      return estimateJsonSourceRows(text);
+    } catch {
+      return estimateDelimitedSourceRows(text);
+    }
+  } catch {
+    return null;
+  }
+}
+
+type SuggestedRange = { startRow: number; endRow: number };
+
+// CURRENT first/next rule without allocating a range for every chunk.
+// These are estimates only; the server validates actual rows.
+function nextSuggestedRange(sourceRows: number, chunkSize: number, range: FileRange): SuggestedRange | null {
+  if (!Number.isSafeInteger(sourceRows) || sourceRows <= chunkSize || !CHUNK_SIZES.includes(chunkSize)) return null;
+  const start = range.start.trim() ? Number(range.start) : 1;
+  const end = range.end.trim() ? Number(range.end) : sourceRows;
+  const valid = Boolean(range.start.trim() || range.end.trim()) && validRange(range) &&
+    start <= sourceRows && end <= sourceRows;
+  // CURRENT picks the first chunk whose start is greater than the current start.
+  const next = valid ? (Math.floor((start - 1) / chunkSize) + 1) * chunkSize + 1 : 1;
+  return next <= sourceRows ? { startRow: next, endRow: Math.min(next + chunkSize - 1, sourceRows) } : null;
+}
+
 /** MIG-0737 U02: isolated legacy-import shell.
  * Not routed, apply OFF by default until MIG-0645, MIG-0726 and independent review.
- * CURRENT's chunk suggestions/progressive apply are not yet ported.
+ * CURRENT's full chunk list/completion tracking/progressive apply are not yet ported.
  */
 export function AdminLegacyImportPreviewView({
   fetchFn = fetch,
@@ -63,6 +123,9 @@ export function AdminLegacyImportPreviewView({
 }): React.ReactElement {
   const [files, setFiles] = React.useState<File[]>([]);
   const [ranges, setRanges] = React.useState<FileRange[]>([]);
+  const [estimatedRows, setEstimatedRows] = React.useState<Array<number | null | undefined>>([]);
+  const [chunkSize, setChunkSize] = React.useState(250);
+  const estimateEpoch = React.useRef(0);
   const [credential, setCredential] = React.useState<LegacyPreviewCredential | null>(null);
   const [preview, setPreview] = React.useState<LegacyImportPreview | null>(null);
   const [fieldCandidates, setFieldCandidates] = React.useState<FieldCandidate[]>([]);
@@ -137,10 +200,13 @@ export function AdminLegacyImportPreviewView({
     clearMappings();
     setFiles([]);
     setRanges([]);
+    setEstimatedRows([]);
+    estimateEpoch.current += 1;
     // React treats function values as updaters; wrap the fetch transport in a thunk.
     setSource(() => fetchFn);
     return () => {
       generation.current += 1;
+      estimateEpoch.current += 1;
       controller.current?.abort();
     };
   }, [fetchFn]);
@@ -153,6 +219,45 @@ export function AdminLegacyImportPreviewView({
     const selected = list ? Array.from(list) : [];
     setFiles(selected);
     setRanges(selected.map(() => ({ start: "", end: "" })));
+    const epoch = ++estimateEpoch.current;
+    const live = () => epoch === estimateEpoch.current && activeFetch.current === fetchFn;
+    const admitted = canEstimateFiles(selected);
+    setEstimatedRows(selected.map(() => admitted ? undefined : null));
+    if (!admitted) return;
+    // Retiring a selection cannot cancel File.text(), but must stop later reads/parse.
+    void (async () => {
+      for (const [index, file] of selected.entries()) {
+        if (!live()) return;
+        let rows: number | null = null;
+        try {
+          const text = await file.text();
+          if (!live()) return;
+          rows = estimateSourceRows(file.name, text);
+        } catch {
+          if (!live()) return;
+        }
+        setEstimatedRows(current => live() ? current.map((value, i) => i === index ? rows : value) : current);
+      }
+    })();
+  }
+
+  function chooseChunkSize(next: number): void {
+    if (busy || active.current || !trusted || recoveryPending || !liveForm() || !CHUNK_SIZES.includes(next) || next === chunkSize) return;
+    const hadPreview = currentPreview !== null;
+    reset();
+    setChunkSize(next);
+    if (hadPreview) setMessage("入力が変更されたため、プレビューをやり直してください。");
+  }
+
+  function applySuggestedRange(index: number, range: SuggestedRange): void {
+    const count = estimatedRows[index];
+    if (busy || active.current || !trusted || recoveryPending || !liveForm() ||
+        typeof count !== "number" || range.startRow < 1 || range.endRow > count ||
+        range.startRow > range.endRow || !Number.isSafeInteger(range.startRow) || !Number.isSafeInteger(range.endRow)) return;
+    reset();
+    setRanges(current => current.map((value, i) => i === index ?
+      { start: String(range.startRow), end: String(range.endRow) } : value));
+    setMessage("入力が変更されたため、プレビューをやり直してください。");
   }
 
   function changeRange(index: number, field: keyof FileRange, value: string): void {
@@ -300,14 +405,26 @@ export function AdminLegacyImportPreviewView({
     <section aria-label="旧形式インポート">
       <h2>旧形式インポート</h2>
       <p>旧JSON・CSV・TSVを現行DB正本に変換します。プレビューが完了するまで反映できません。</p>
-      <p>現行のチャンク提案・複数ステップ自動再開は移行準備中です。</p>
+      <p>現行の全チャンク一覧・完了管理・複数ステップ自動再開は移行準備中です。</p>
       <label>インポートファイル
         <input type="file" multiple accept=".json,.csv,.tsv,application/json,text/csv,text/tab-separated-values"
           disabled={busy || !trusted || recoveryPending} onChange={(event) => chooseFiles(event.currentTarget.files)} />
       </label>
-      {files.length > 0 ? <ul>{files.map((file, i) => (
+      {trusted && files.length > 0 ? <label>提案チャンクサイズ（行）
+        <select aria-label="提案チャンクサイズ" value={chunkSize} disabled={busy || recoveryPending}
+          onChange={event => chooseChunkSize(Number(event.currentTarget.value))}>
+          {CHUNK_SIZES.map(size => <option key={size} value={size}>{size}行ごと{size === 250 ? "（上限）" : ""}</option>)}
+        </select>
+      </label> : null}
+      {files.length > 0 ? <ul>{files.map((file, i) => {
+        const count = trusted ? estimatedRows[i] : undefined;
+        const first = typeof count === "number" && count > chunkSize ? { startRow: 1, endRow: chunkSize } : null;
+        const next = typeof count === "number" ? nextSuggestedRange(count, chunkSize, ranges[i] ?? { start: "", end: "" }) : null;
+        return (
         <li key={i}>
           {file.name}（{file.size} bytes）
+          {trusted ? <p>{count === undefined ? "行数を推定中…" : count === null ?
+            "行数を推定できませんでした" : `推定 ${count.toLocaleString()} 行`}</p> : null}
           <label>開始位置（1始まり）
             <input type="number" name={`range_start_${i}`} min={1} step={1}
               inputMode="numeric" placeholder="先頭" aria-label={`${file.name}の開始位置`}
@@ -320,8 +437,16 @@ export function AdminLegacyImportPreviewView({
               value={ranges[i]?.end ?? ""} disabled={busy || !trusted || recoveryPending}
               onChange={event => changeRange(i, "end", event.currentTarget.value)} />
           </label>
+          {first ? <div data-legacy-chunk-suggestions>
+            <p>提案範囲は推定です。各チャンクの反映完了を確認してから次の範囲をプレビューしてください。</p>
+            <button type="button" disabled={busy || !trusted || recoveryPending}
+              onClick={() => applySuggestedRange(i, first)}>先頭{chunkSize}行を入力</button>
+            <button type="button" disabled={busy || !trusted || recoveryPending || !next}
+              onClick={() => { if (next) applySuggestedRange(i, next); }}>次のチャンクを入力</button>
+          </div> : null}
         </li>
-      ))}</ul> : null}
+        );
+      })}</ul> : null}
       {invalidRange ? <p role="alert">範囲は1以上の整数で、終了位置は開始位置以上にしてください。空欄は先頭または末尾を意味します。</p> : null}
       {trusted && mappingOverflow ? <p role="status">追加列が50件を超えています。マッピングする場合は範囲を狭めて再プレビューしてください。</p> : null}
       {trusted && fieldCandidates.length > 0 ? (
