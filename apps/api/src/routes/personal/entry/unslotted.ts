@@ -33,6 +33,20 @@ import { activeXArm, candidateArms, customQuestionArm, softwareArms } from "./sq
 // `truncated` + `nextOffset`) + their questions).
 export const MAX_EVENT_QUERY_LENGTH = 100;
 
+// Keep this boundary in parity with the CURRENT query helper; the API workspace
+// cannot depend on src/lib. The mounted parity suite imports the CURRENT helper.
+function normalizeUnslottedEventQuery(raw: unknown): string {
+  // Next.js searchParams may be string[] when the URL repeats event_q.
+  // Ignore ambiguous keys rather than throwing on .trim() or guessing a value.
+  if (typeof raw !== "string") return "";
+  const clipped = raw.trim().slice(0, MAX_EVENT_QUERY_LENGTH);
+  // Prevent a 100 UTF-16-unit truncation from emitting an orphan high surrogate.
+  const bounded = /[\uD800-\uDBFF]$/.test(clipped) ? clipped.slice(0, -1) : clipped;
+  // Replace malformed UTF-16 that was already present in the incoming query.
+  // Preserve valid surrogate pairs, including whole emoji at the boundary.
+  return bounded.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "�");
+}
+
 interface UnslottedEventRow {
   id: string;
   title: string;
@@ -50,7 +64,9 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
   if (!ctx) return c.json({ error: "Unauthorized" }, 401);
   const user = ctx.user;
   const activeX = user.active_x_user_id;
-  const eventQuery = (c.req.query("event_q") ?? "").trim().slice(0, MAX_EVENT_QUERY_LENGTH);
+  // Preserve repeated keys instead of letting scalar query access pick one.
+  const eventQueries = new URL(c.req.url).searchParams.getAll("event_q");
+  const eventQuery = normalizeUnslottedEventQuery(eventQueries.length === 1 ? eventQueries[0] : undefined);
   const now = Math.floor(Date.now() / 1000);
   const offset = parseOffset(c.req.query("offset"));
 

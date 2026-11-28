@@ -32,6 +32,7 @@ if (runUnderRootTsx(import.meta.url)) {
   const { getYoutubeChannelCandidates } = await import("../../../src/lib/db/youtubeChannelCandidates.ts");
   const { getUsedSoftwareSuggestions } = await import("../../../src/lib/db/videoFormSuggestions.ts");
   const { unslottedEventEligibilityWhere } = await import("../../../src/lib/video/resolveUnslottedEventSyncTarget.ts");
+  const { normalizeUnslottedEventQuery } = await import("../../../src/lib/video/unslottedEventQuery.ts");
   const { fetchActiveCustomQuestionsForEvents } = await import("../../../src/lib/video/customQuestionAnswers.ts");
   const { loadStagePermissionFormSettingsJsonByEvents } = await import("../../../src/lib/video/stagePermissionQuestions.ts");
   const { resolvePartFromSlot } = await import("../../../src/lib/video/slotPart.ts");
@@ -276,7 +277,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const user = await refUser(name);
     const db = refDb;
     const activeX = user.active_x_user_id;
-    const eventQuery = (rawQuery ?? "").trim().slice(0, 100);
+    const eventQuery = normalizeUnslottedEventQuery(rawQuery);
     const now = Math.floor(Date.now() / 1000);
     const xRow = activeX ? (await db.select().from(S.xUsers).where(eq(S.xUsers.id, activeX)).limit(1))[0] : null;
     const xIdOptions = await db
@@ -480,6 +481,30 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.deepEqual(r.body, await refUnslotted(name, q), `${name} ${q}`);
         assert.equal(r.headers.get("cache-control"), "private, no-store");
       }
+    }
+  });
+
+  test("T04b unslotted: repeated query keys and UTF-16 boundaries match the actual CURRENT helper", async () => {
+    const cases = [
+      ["event_q=Alpha&event_q=Beta", ["Alpha", "Beta"], ""],
+      ["event_q=Alpha&event_q=Alpha", ["Alpha", "Alpha"], ""],
+      ["event_q=Alpha&event%5Fq=Beta", ["Alpha", "Beta"], ""],
+      ["event_q=&event_q=Alpha", ["", "Alpha"], ""],
+      ["event_q=" + encodeURIComponent("x".repeat(99) + "😀"), "x".repeat(99) + "😀", "x".repeat(99)],
+      ["event_q=" + encodeURIComponent("x".repeat(98) + "😀"), "x".repeat(98) + "😀", "x".repeat(98) + "😀"],
+      ["event_q=" + encodeURIComponent("  %_  "), "  %_  ", "%_"],
+      ["event_q=" + encodeURIComponent("  Alpha  "), "  Alpha  ", "Alpha"],
+    ];
+    for (const [search, raw, expected] of cases) {
+      const r = await call("/api/personal/entry/unslotted?" + search, "tok-alice");
+      assert.equal(normalizeUnslottedEventQuery(raw), expected, search);
+      assert.equal(r.status, 200, search);
+      assert.equal(r.body.eventQuery, expected, search);
+      assert.deepEqual(r.body, await refUnslotted("alice", raw), search);
+      assert.equal(r.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+      assert.ok(r.stats.maxBinds <= 100);
+      assert.ok(Buffer.byteLength(r.text, "utf8") <= 64 * 1024);
     }
   });
 
