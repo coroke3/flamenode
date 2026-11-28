@@ -785,3 +785,94 @@ test("RH-025 Hono provider exceptions keep fixed outage log and response receipt
     }
   }
 });
+
+
+test("RH-025 Hono: rejected async response construction retains the fixed outage boundary", async (t) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let matches = 0, writes = 0, sinkThrows = false;
+  const logs = [];
+  t.mock.method(console, "error", (...args) => {
+    logs.push(args);
+    if (sinkThrows) throw new Error("fixture diagnostic unavailable");
+  });
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: { default: {
+      async match() { matches++; return null; },
+      async put(_key, response) { writes++; await response.arrayBuffer(); },
+    } },
+  });
+  const path = "/api/media/slot-submission-icon/" + SLOT;
+  try {
+    for (const mode of ["public_name", "anonymous"]) {
+      for (const shape of ["invalid-location", "invalid-etag", "valid-location", "valid-etag"]) {
+        for (const brokenSink of [false, true]) {
+          matches = 0; writes = 0; logs.length = 0; sinkThrows = brokenSink;
+          const isPublic = mode === "public_name";
+          const isLocation = shape.endsWith("location");
+          const malformed = shape.startsWith("invalid");
+          const location = malformed
+            ? "https://example.invalid/fixture-secret-location\nnext"
+            : "https://example.invalid/fixture%0Anext";
+          const etag = malformed ? '"fixture-secret-etag\nnext"' : '"fixture-valid-etag"';
+          const { env, calls } = bindings({
+            row: { ...validRow, slot_visibility_mode: mode,
+              creator_icon_url: isLocation ? location : validRow.creator_icon_url },
+            sessionUser: { id: "u_owner", xId: "other-x", banned: false },
+          });
+          env.BUCKET.get = async key => {
+            calls.objects.push(key);
+            return { size: bytes.byteLength, body: bytes, httpEtag: etag,
+              httpMetadata: { contentType: "image/png" } };
+          };
+          const response = await request(path, env, isPublic ? {} : {
+            cookie: "__Secure-authjs.session-token=test-session",
+          });
+          const label = mode + "/" + shape + "/" + brokenSink;
+          assert.equal(response.status, malformed ? 503 : isLocation ? 302 : 200, label);
+          assert.deepEqual([calls.queries.length, calls.session, calls.objects.length],
+            [isPublic ? 1 : 2, isPublic ? 0 : 1, isLocation ? 0 : 1], label);
+          assert.equal(matches, isPublic && !isLocation ? 1 : 0, label);
+          assert.equal(writes, isPublic && shape === "valid-etag" ? 1 : 0, label);
+          if (malformed) {
+            assert.equal(response.headers.get("cache-control"), "no-store", label);
+            assert.equal(response.headers.get("retry-after"), "30", label);
+            assert.equal(response.headers.get("location"), null, label);
+            assert.equal(await response.text(), "Media temporarily unavailable", label);
+            assert.deepEqual(logs.filter(args => String(args[0]).startsWith("[slot-submission-icon]")),
+              [["[slot-submission-icon] media read failed"]], label);
+            assert.ok(!JSON.stringify(logs).includes("fixture-secret"), label);
+          } else if (isLocation) {
+            assert.equal(response.headers.get("location"), location, label);
+          } else {
+            assert.equal(response.headers.get("etag"), etag, label);
+            assert.deepEqual(new Uint8Array(await response.arrayBuffer()), bytes, label);
+          }
+        }
+      }
+    }
+
+    sinkThrows = false;
+    for (const viewer of [null, { id: "u_other", xId: "other-x", banned: false },
+      { id: "u_owner", xId: "x_owner", banned: true }]) {
+      matches = 0; writes = 0; logs.length = 0;
+      const { env, calls } = bindings({
+        row: { ...validRow, slot_visibility_mode: "anonymous",
+          creator_icon_url: "https://example.invalid/fixture-secret-location\nnext" },
+        sessionUser: viewer,
+      });
+      const response = await request(path, env, viewer ? {
+        cookie: "__Secure-authjs.session-token=test-session",
+      } : {});
+      assert.equal(response.status, 404);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.deepEqual([calls.queries.length, calls.session, calls.objects.length, matches, writes],
+        [viewer ? 2 : 1, viewer ? 1 : 0, 0, 0, 0]);
+      assert.equal(response.headers.get("location"), null);
+      assert.deepEqual(logs.filter(args => String(args[0]).startsWith("[slot-submission-icon]")), []);
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});

@@ -89,7 +89,7 @@ mediaRoutes.get("/slot-submission-icon/:slotId", async (c) => {
     if (probe.kind === "not_found") return notFound(true);
     const options = { waitUntil: executionWaitUntil(c) };
     if (probe.kind === "public") {
-      return serveSlotSubmissionIconRow({ BUCKET }, probe.row, null, c.req.raw, options);
+      return await serveSlotSubmissionIconRow({ BUCKET }, probe.row, null, c.req.raw, options);
     }
 
     // Auth.js is loaded only when D1 says the submitted slot needs a viewer.
@@ -110,9 +110,10 @@ mediaRoutes.get("/slot-submission-icon/:slotId", async (c) => {
         throw error;
       }
     }
-    return serveSlotSubmissionIconRow({ BUCKET }, probe.row, viewer, c.req.raw, options);
+    return await serveSlotSubmissionIconRow({ BUCKET }, probe.row, viewer, c.req.raw, options);
   } catch {
-    console.error("[slot-submission-icon] media read failed");
+    // Diagnostics must not replace the fixed private failure response.
+    try { console.error("[slot-submission-icon] media read failed"); } catch {}
     return unavailable("Media temporarily unavailable");
   }
 });
