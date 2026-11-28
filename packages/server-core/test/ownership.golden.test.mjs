@@ -179,7 +179,7 @@ function staffWorld({ owners, beforeBatch }) {
       VALUES (?, 'evt-1', ?, ?, 'owner', 0, ?, ?)
     `).run(`staff-${index + 1}`, xUserId, xUserId, NOW, NOW);
   }
-  const stats = { batches: 0 };
+  const stats = { batches: 0, batchFailureIndex: null };
   const run = (text, params) => sqlite.prepare(text).all(...params).map((row) => ({ ...row }));
   const statement = (text, params) => ({
     __sql: text,
@@ -208,7 +208,14 @@ function staffWorld({ owners, beforeBatch }) {
       beforeBatch?.(sqlite);
       sqlite.exec("BEGIN");
       try {
-        const results = statements.map((s) => ({ results: run(s.__sql, s.__params) }));
+        const results = statements.map((s, index) => {
+          try {
+            return { results: run(s.__sql, s.__params) };
+          } catch (error) {
+            stats.batchFailureIndex = index;
+            throw error;
+          }
+        });
         sqlite.exec("COMMIT");
         return results;
       } catch (error) {
@@ -489,6 +496,7 @@ test("SEC-933: initial non-round-trippable legacy staff values cannot produce an
     ["name BLOB", "display_name=CAST(display_name AS BLOB)", false],
     ["invalid Unicode scalar label", "public_role_label=CAST(X'EDA080' AS TEXT)", false],
     ["invalid UTF-8 custom JSON", "custom_permission_keys_json=CAST(X'5BFF5D' AS TEXT)", false],
+    ["NUL suffix lost by native SQLite reader", "display_name=display_name||char(0)||'x'", false],
     ["REAL public flag", "is_public=1.5", false],
     ["REAL approval time", "approved_at=1.5", false],
     ["unsafe creation time", "created_at=9007199254740993", false],
@@ -509,9 +517,23 @@ test("SEC-933: initial non-round-trippable legacy staff values cannot produce an
         const rawBefore = transferRawSnapshot(sqlite);
         const args = { ...transferArgs(db), now: NOW + 1 };
         if (!valid) {
-          await assert.rejects(transferEventOwnership(args), name);
-          assert.ok(stats.batches <= 1, name + " no implicit retry");
-          // Unsafe int64 can fail in the native D1 adapter before the batch.
+          // This is the native node:sqlite fixture, not an assertion about
+          // how the remote D1 decoder represents malformed legacy values.
+          const readFailure = label === "unsafe creation time" || label === "unsafe update time";
+          await assert.rejects(transferEventOwnership(args), (error) => {
+            if (readFailure && (error.name !== "EventOwnershipPreparationReadError" ||
+                error.message !== "event ownership preparation read failed")) return false;
+            const seen = new Set();
+            for (let current = error; current && !seen.has(current); current = current.cause) {
+              seen.add(current);
+              if (readFailure && current.code === "ERR_OUT_OF_RANGE") return true;
+              if (!readFailure && current.code === "ERR_SQLITE_ERROR" &&
+                  current.message === "malformed JSON") return true;
+            }
+            return false;
+          }, name);
+          assert.equal(stats.batches, readFailure ? 0 : 1, name + " exact rejection stage, no implicit retry");
+          assert.equal(stats.batchFailureIndex, readFailure ? null : 0, name + " pre-mutation assertion");
           // Do not read a full unsafe integer row merely to check rollback.
           assert.deepEqual(transferRawSnapshot(sqlite), rawBefore, name);
           assert.equal(sqlite.prepare("SELECT permission_preset FROM event_staff WHERE id='staff-1'").get().permission_preset, "owner", name);
