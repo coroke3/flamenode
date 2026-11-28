@@ -3066,6 +3066,8 @@ function tag(prefix, n) { return `${prefix}${n.toString(36)}`; }
 export async function runScenario(target, sc, opts, state, samples = [], warmups = null) {
   const note = (kind, spec, r, cpuMs, destination = samples) => destination.push({
     kind, cpuMs, status: r.status, bytes: r.bytes, d1: r.d1, d1RowsReturned: r.d1RowsReturned, d1PerQueryRows: r.d1PerQueryRows, cacheState: r.cacheState ?? null,
+    // Only the native diagnostic opts into retaining the discarded baseline receipts.
+    ...(warmups !== null ? { bodyHash: r.bodyHash ?? null } : {}),
     unexpected: !spec.expect.includes(r.status) || r.replayStatusMismatch === true || r.replayRowsMismatch === true || (spec.expectCache != null && r.cacheState !== spec.expectCache) || r.bodyReuseMismatch === true || r.responseBodyMismatch === true || (hasResponseExpectation(spec) && r.responseBodyMismatch !== false),
   });
   for (const kind of ["normal", "limit", "invalid"]) {
@@ -3293,12 +3295,18 @@ export async function collectOperationModeKvSamples(target, fixture, opts, { clo
   }
 }
 
+// The native no-op route returns exactly "ok"; keep its digest, not raw bodies.
+// D1 metadata is observational: the early no-op route has no returned-row header.
+const OPERATION_MODE_KV_BASELINE_BODY_SHA256 = createHash("sha256").update("ok", "utf8").digest("hex");
 export function operationModeKvBaseline(samples, expected, resolutionMs) {
   const kinds = {};
   for (const kind of ["normal", "limit", "invalid"]) {
     const rows = samples.filter(r => r.kind === kind);
     kinds[kind] = { ...summarize(rows.map(r => r.cpuMs)), count: rows.length,
-      unexpected: rows.filter(r => r.unexpected !== false || r.status !== 200).length };
+      unexpected: rows.filter(r => r.unexpected !== false || r.status !== 200
+        || r.bytes !== 2 || r.bodyHash !== OPERATION_MODE_KV_BASELINE_BODY_SHA256
+        || r.d1 !== 0 || (r.d1RowsReturned !== null && r.d1RowsReturned !== 0)
+        || !Array.isArray(r.d1PerQueryRows) || r.d1PerQueryRows.length !== 0).length };
   }
   const valid = Object.values(kinds).every(r => r.count === expected && r.n === expected && r.unexpected === 0);
   const max = valid && expected > 0 ? Math.max(...Object.values(kinds).map(r => r.max)) : null;

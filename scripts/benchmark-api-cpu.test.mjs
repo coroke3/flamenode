@@ -225,7 +225,8 @@ test("MIG-0639 native KV runner separates reset miss, warm hit, elapsed expiry a
         if (!spec.operationModeKv) {
           if (++baselineRuns === baselineAt) fail();
           ordinal++;
-          return { status: 200, bytes: 1, cpuMs: 1, ...(baselineRuns === badBaselineAt ? badBaseline : {}) };
+          return { status: 200, bytes: 2, cpuMs: 1, bodyHash: createHash("sha256").update("ok").digest("hex"),
+            d1: 0, d1RowsReturned: null, d1PerQueryRows: [], ...(baselineRuns === badBaselineAt ? badBaseline : {}) };
         }
         const kind = ["miss", "hit", "expiry"][phase++];
         maybeFail("warm-" + kind, round - 1);
@@ -403,6 +404,33 @@ test("MIG-0639 native KV runner separates reset miss, warm hit, elapsed expiry a
         report.baseline.post, completeOpts, .1, "linux").verdict, "STOP_BASELINE");
     }
   }
+  // A 200 from a different response is not a no-op CPU noise receipt.
+  // Missing D1 metadata is not an observed zero statement count.
+  const noopHash = createHash("sha256").update("ok").digest("hex");
+  for (const key of ["preRows", "postRows", "preWarmups", "postWarmups"]) {
+    assert.ok(receipt.baseline[key].every(row => row.bodyHash === noopHash && row.bytes === 2
+      && row.d1 === 0 && row.d1RowsReturned === null && row.d1PerQueryRows.length === 0));
+  }
+  for (const stage of ["pre", "post"]) {
+    for (let kind = 0; kind < 3; kind++) {
+      const first = (stage === "post" ? 3 * perKind : 0) + kind * perKind + 1;
+      for (const warmup of [true, false]) {
+        for (const badBaseline of [{ bytes: 3 }, { bodyHash: "a".repeat(64) }, { bodyHash: undefined },
+          { d1: 1 }, { d1: undefined }, { d1RowsReturned: 1 }, { d1RowsReturned: undefined },
+          { d1PerQueryRows: [0] }, { d1PerQueryRows: undefined }]) {
+          const f = fake({ badBaselineAt: first + (warmup ? 0 : completeOpts.warmup), badBaseline });
+          const report = await runOperationModeKvDiagnostic(f.target, baseline, fixture, completeOpts, f);
+          const b = report.baseline[stage];
+          assert.equal(b.quiet, false);
+          assert.equal(b.warmup.valid, !warmup);
+          assert.equal(report.collected.samples.length, stage === "pre" ? 0 : 200);
+          assert.equal(summarizeOperationModeKvDiagnostic(report.collected, report.baseline.pre,
+            report.baseline.post, completeOpts, .1, "linux").verdict, "STOP_BASELINE");
+          assert.equal(f.closes(), 1);
+        }
+      }
+    }
+  }
   const slowWarmup = fake({ badBaselineAt: 1, badBaseline: { cpuMs: 50 } });
   const slow = await runOperationModeKvDiagnostic(slowWarmup.target, baseline, fixture, completeOpts, slowWarmup);
   assert.equal(slow.baseline.pre.warmup.max, 50);
@@ -414,6 +442,7 @@ test("MIG-0639 native KV runner separates reset miss, warm hit, elapsed expiry a
   const generic = fake();
   const genericRows = await runScenario(generic.target, baseline, opts, { tagSeq: 0 });
   assert.equal(genericRows.length, 6);
+  assert.ok(genericRows.every(row => !Object.hasOwn(row, "bodyHash")));
   assert.equal(generic.baselineRuns(), 9);
   for (const baselineAt of [1,2,3,4,9,10,11,12,13,18]) {
     const f = fake({ baselineAt, closeFail: true });
@@ -478,7 +507,8 @@ test("MIG-0639 native KV report provenance preserves completed receipts and fail
 });
 
 test("MIG-0639 native KV diagnostic requires both quiet baselines, complete phases and cold provenance, never global acceptance", () => {
-  const base = Array.from({ length: 150 }, (_, i) => ({ kind: ["normal","limit","invalid"][i % 3], cpuMs: 1, status: 200, unexpected: false }));
+  const base = Array.from({ length: 150 }, (_, i) => ({ kind: ["normal","limit","invalid"][i % 3], cpuMs: 1, status: 200, unexpected: false,
+    bytes: 2, bodyHash: createHash("sha256").update("ok").digest("hex"), d1: 0, d1RowsReturned: 0, d1PerQueryRows: [] }));
   const quiet = operationModeKvBaseline(base, 50, .1);
   assert.equal(quiet.quiet, true);
   assert.equal(operationModeKvBaseline(base, 50, 3).quiet, false);
