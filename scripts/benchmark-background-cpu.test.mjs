@@ -9,7 +9,7 @@ import {
   createStrictD1TraceReplay, createStrictD1TraceRecorder,
   createStrictJobInputRecorder, createStrictJobInputReplay,
   captureStrictScoreDiagnostic, replayStrictScoreDiagnostic, scoreDiagnosticJobSource,
-  scoreDiagnosticExpectedState, runScoreDiagnosticPair,
+  scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample,
 } from "./benchmark-background-cpu.mjs";
@@ -1565,6 +1565,47 @@ test("MIG-0610 T00b2: restricted score diagnostic captures and replays exact res
   await assert.rejects(captureStrictScoreDiagnostic({ ...identity("normal"), db: makeDb(0).db, invoke }), /output mismatch/);
 });
 
+test("MIG-0610 T00b2: score diagnostic wire reads bound actual UTF-8 bytes and cancel overflow", async () => {
+  const encode = s => new TextEncoder().encode(s);
+  const multibyte = encode("a\u96ea\ud83d\ude00");
+  const make = chunks => {
+    let cancelled = 0, pulled = 0;
+    const body = new ReadableStream({
+      pull(controller) {
+        if (pulled < chunks.length) controller.enqueue(chunks[pulled++]);
+        else controller.close();
+      },
+      cancel() { cancelled++; },
+    }, { highWaterMark: 0 });
+    return { body, cancelled: () => cancelled, pulled: () => pulled };
+  };
+  for (let split = 0; split <= multibyte.length; split++) {
+    const source = make([multibyte.slice(0, split), multibyte.slice(split)]);
+    assert.equal(await readScoreDiagnosticText(source, multibyte.length), "a\u96ea\ud83d\ude00");
+    assert.equal(source.cancelled(), 0);
+    assert.equal(source.body.locked, false);
+  }
+  const overflow = make([encode("a"), encode("\u96ea"), encode("\ud83d\ude00"), encode("never read")]);
+  await assert.rejects(readScoreDiagnosticText(overflow, 7), /wire budget exceeded/);
+  assert.equal(overflow.pulled(), 3);
+  assert.equal(overflow.cancelled(), 1);
+  assert.equal(overflow.body.locked, false);
+  for (const chunks of [[Uint8Array.of(0xff)], [Uint8Array.of(0xe9, 0x9b)], [Uint8Array.of(0xc0, 0xaf)]]) {
+    const invalid = make(chunks);
+    await assert.rejects(readScoreDiagnosticText(invalid, 8));
+    assert.equal(invalid.body.locked, false);
+  }
+  const exact = "x".repeat(2 * 1024 * 1024);
+  assert.equal((await readScoreDiagnosticText(new Response(exact))).length, exact.length);
+  await assert.rejects(readScoreDiagnosticText(new Response(exact + "x")), /wire budget exceeded/);
+  assert.equal(await readScoreDiagnosticText(new Response(null), 0), "");
+  assert.equal(await readScoreDiagnosticText(new Request("http://localhost/", { method: "POST", body: "normal" }), 7), "normal");
+  for (const bad of [-1, 1.5, Infinity, 2 * 1024 * 1024 + 1]) await assert.rejects(readScoreDiagnosticText(new Response(""), bad), /invalid.*budget/);
+  const broken = new ReadableStream({ pull(controller) { controller.error(Error("transport failure")); } });
+  await assert.rejects(readScoreDiagnosticText({ body: broken }, 8), /transport failure/);
+  assert.equal(broken.locked, false);
+});
+
 test("MIG-0610 T00b2: generated local score diagnostic route runs the pinned job body", async () => {
   const pinned = read("workers/score-recalc/index.ts");
   assert.throws(() => scoreDiagnosticJobSource(pinned + "\n", REPO), /source drift/);
@@ -1578,6 +1619,8 @@ test("MIG-0610 T00b2: generated local score diagnostic route runs the pinned job
   assert.equal(generated.includes("/__bench/score-state"), true);
   assert.equal(generated.includes("/__bench/job"), false);
   assert.equal(generated.includes("/__bench/scheduled"), false);
+  assert.equal(generated.includes("await readScoreDiagnosticText(req)"), true);
+  assert.equal(generated.includes("await readScoreDiagnosticText(req,7)"), true);
   // Execute the generated Worker module with synthetic provider and explicit
   // substitutes for the two TS imports. Production dependencies are not
   // edited. Restore global fetch after the local wrapper test.
@@ -1623,6 +1666,16 @@ test("MIG-0610 T00b2: generated local score diagnostic route runs the pinned job
         return {success:true,results:[],meta:{changes,extra:new Uint8Array([1])}};
       } }; } }; } };
       assert.equal((await send({mode:"capture",kind,nowMs},{DB:binaryProvider})).status, 422);
+    }
+    // Oversized or malformed request bodies are rejected before provider access.
+    const noDb = { get DB() { throw Error("unexpected provider access"); } };
+    for (const [route, body] of [
+      ["/__bench/score-diagnostic", "x".repeat(2 * 1024 * 1024 + 1)],
+      ["/__bench/score-diagnostic", Uint8Array.of(0xff)],
+      ["/__bench/score-seed", "invalid!"],
+    ]) {
+      const rejected = await worker.fetch(new Request("http://localhost" + route, {method:"POST",body}), noDb, {});
+      assert.equal(rejected.status, 422);
     }
     // Rejected provider/late request does not permanently hold the route lock.
     let release;

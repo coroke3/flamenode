@@ -1326,7 +1326,7 @@ function scoreDiagnosticPrelude(jobSource, rootDir) {
     createStrictD1TraceReplay, createStrictD1TraceRecorder, validateJobInput, jobInputPorts,
     createStrictJobInputRecorder, createStrictJobInputReplay, expectedScoreResult,
     assertScoreResult, assertScoreFixtureIdentity, assertScoreCapture, strictScoreScope,
-    captureStrictScoreDiagnostic, replayStrictScoreDiagnostic, scoreDiagnosticWireJson,
+    captureStrictScoreDiagnostic, replayStrictScoreDiagnostic, scoreDiagnosticWireJson, readScoreDiagnosticText,
   ];
   return [
     job.source,
@@ -1336,6 +1336,30 @@ function scoreDiagnosticPrelude(jobSource, rootDir) {
     "let scoreDiagnosticBusy = false;",
   ].join("\n");
 }
+export async function readScoreDiagnosticText(message, maxBytes = D1_TRACE_PART_BUDGET) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > D1_TRACE_PART_BUDGET) throw Error("invalid score diagnostic wire budget");
+  if (!message.body) return "";
+  const reader = message.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let bytes = 0, text = "", complete = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!(value instanceof Uint8Array) || value.byteLength > maxBytes - bytes) throw Error("score diagnostic wire budget exceeded");
+      bytes += value.byteLength;
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    complete = true;
+    return text;
+  } finally {
+    // Do not await a producer's cancellation acknowledgement on a failed read.
+    if (!complete) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 // A trace may contain binary or undefined in the generic adapter. This
 // diagnostic uses JSON over localhost; reject lossy wire values explicitly.
 function scoreDiagnosticWireJson(value) {
@@ -1358,7 +1382,7 @@ function scoreDiagnosticWireJson(value) {
   };
   visit(value);
   const text = JSON.stringify(value);
-  if (text.length > D1_TRACE_PART_BUDGET) throw Error("score diagnostic wire budget exceeded");
+  if (text.length > D1_TRACE_PART_BUDGET || new TextEncoder().encode(text).byteLength > D1_TRACE_PART_BUDGET) throw Error("score diagnostic wire budget exceeded");
   return text;
 }
 const SCORE_DIAGNOSTIC_ROUTE = [
@@ -1367,8 +1391,7 @@ const SCORE_DIAGNOSTIC_ROUTE = [
   "    scoreDiagnosticBusy = true;",
   "    const before = outbound, beforeSyn = synthetic;",
   "    try {",
-  "      const text = await req.text();",
-  "      if (text.length > D1_TRACE_PART_BUDGET) throw Error('diagnostic request too large');",
+  "      const text = await readScoreDiagnosticText(req);",
   "      const input = JSON.parse(text);",
   "      const { mode, kind, nowMs, capture } = input;",
   "      const keys = mode === 'capture' ? ['mode','kind','nowMs'] : mode === 'replay' ? ['mode','kind','nowMs','capture'] : [];",
@@ -1460,7 +1483,7 @@ function scoreDiagnosticWrapperSource(scoreSource,rootDir,buildTag) {
     "    if(scoreDiagnosticBusy) return Response.json({ok:false},{status:409});",
     "    scoreDiagnosticBusy=true;",
     "    try {",
-    "      const kind=await req.text();if(!Object.hasOwn(scoreSeeds,kind))throw Error('invalid fixture');",
+    "      const kind=await readScoreDiagnosticText(req,7);if(!Object.hasOwn(scoreSeeds,kind))throw Error('invalid fixture');",
     "      const spec=scoreSeeds[kind];",
     "      for(const t of spec.clearTables){const r=await env.DB.prepare('DELETE FROM '+JSON.stringify(t)).run();if(r.success!==true)throw Error('seed delete failed');}",
     "      for(let i=0;i<spec.sql.length;i+=40){const chunk=spec.sql.slice(i,i+40);const r=await env.DB.batch(chunk.map(([q,...b])=>env.DB.prepare(q).bind(...b)));if(!Array.isArray(r)||r.length!==chunk.length||r.some(x=>x.success!==true))throw Error('seed batch failed');}",
@@ -1736,7 +1759,8 @@ async function localTarget(worker, opts) {
         if(opts.scoreDiagnostic){
           const remaining=Math.max(1,Math.min(1000,Math.floor(startupDeadline-performance.now())));
           const r=await fetch(base+"/__bench/build",{signal:AbortSignal.timeout(remaining),redirect:"error"});
-          ready=r.ok&&await r.text()===buildTag;
+          ready=r.ok&&await readScoreDiagnosticText(r,36)===buildTag;
+          if (!r.ok) void r.body?.cancel().catch(() => {});
         }else ready=(await fetch(base+"/__bench/ping",{signal:AbortSignal.timeout(5000)})).ok;
       }catch{/* local startup */}
       if(ready)break;
@@ -1748,8 +1772,8 @@ async function localTarget(worker, opts) {
         if(child.exitCode!==null||child.signalCode!==null)throw Error("score diagnostic target exited");
         const r=await fetch(base+route,{method:"POST",body,headers:{"content-type":"application/json"},
           signal:AbortSignal.timeout(30000),redirect:"error"});
-        const text=await r.text();
-        if(!r.ok||text.length>D1_TRACE_PART_BUDGET)throw Error("score diagnostic request failed: "+r.status);
+        if(!r.ok){void r.body?.cancel().catch(() => {});throw Error("score diagnostic request failed: "+r.status);}
+        const text=await readScoreDiagnosticText(r);
         const value=JSON.parse(text);
         if(value?.ok!==true)throw Error("score diagnostic response failed");
         return value;
