@@ -12,6 +12,11 @@ import {
 type Change = { table: string; page: number; pk: Record<string, string>; column: string; before: string | null; after: string | null };
 type History = { key: string; undo: Change[]; redo: Change[] };
 type InsertSession = { scope: string; kind?: "duplicate" };
+type GridContextMenu = {
+  data: AdminSpreadsheetPageResponse; key: string; target: GridCell;
+  anchor: GridCell; focus: GridCell; x: number; y: number;
+};
+type ContextMenuAction = "edit" | "copy" | "cut" | "paste" | "clear" | "fillDown" | "insertRow" | "duplicateRow" | "deleteRow";
 type CellSelection = {
   id: number; rowIndex: number; column: string; value: string; key: string;
   pk: Record<string, string>; before: string | null; invalidated?: boolean;
@@ -121,6 +126,9 @@ export function AdminSpreadsheetEditableGrid({
   const [insertSession, setInsertSession] = React.useState<InsertSession | null>(null);
   const liveInsertSession = React.useRef<InsertSession | null>(null);
   const [insertDraft, setInsertDraft] = React.useState<Record<string, string>>({});
+  const [contextMenu, setContextMenu] = React.useState<GridContextMenu | null>(null);
+  const liveContextMenu = React.useRef<GridContextMenu | null>(null);
+  const contextMenuRef = React.useRef<HTMLDivElement>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [history, setHistory] = React.useState<History>({ key: "", undo: [], redo: [] });
@@ -178,6 +186,10 @@ export function AdminSpreadsheetEditableGrid({
   const visibleAnchor = boundCellToPage(anchorCell);
   const visibleFocus = boundCellToPage(focusedCell);
   const focusedColumn = identityChanged ? undefined : columns[visibleFocus.col];
+  const contextMenuOpen = contextMenu !== null && contextMenu.data === data && contextMenu.key === key &&
+    !identityChanged && currentSelection === null &&
+    contextMenu.anchor.row === visibleAnchor.row && contextMenu.anchor.col === visibleAnchor.col &&
+    contextMenu.focus.row === visibleFocus.row && contextMenu.focus.col === visibleFocus.col;
   const stats = computeSelectionStats();
   // CURRENT formula bar shares the guarded cell draft; blur and bulk clipboard writes remain unported.
   const focusedRow = identityChanged ? undefined : rows[visibleFocus.row];
@@ -255,6 +267,34 @@ export function AdminSpreadsheetEditableGrid({
     }
     return () => inFlight.current?.abort();
   }, [fetchFn, def.table, page, allowMutations]);
+
+  // A menu is a receipt for one displayed page and selection, not just a row index.
+  React.useLayoutEffect(() => {
+    if (contextMenu && !contextMenuOpen) dismissContextMenu(contextMenu);
+  }, [contextMenu, contextMenuOpen]);
+  React.useEffect(() => {
+    if (!contextMenu || !contextMenuOpen) return;
+    const doc = contextMenuRef.current?.ownerDocument;
+    if (!doc) return;
+    const onMouse = (event: MouseEvent) => {
+      if (!contextMenuRef.current?.contains(event.target as Node)) dismissContextMenu(contextMenu);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      const ownedFocus = contextMenuRef.current?.contains(doc.activeElement);
+      if (ownedFocus && isLiveContextMenu(contextMenu)) {
+        event.preventDefault();
+        tableRef.current?.querySelector<HTMLElement>(`[data-grid-cell="${contextMenu.focus.row}:${contextMenu.focus.col}"]`)?.focus();
+      }
+      dismissContextMenu(contextMenu);
+    };
+    doc.addEventListener("mousedown", onMouse);
+    doc.addEventListener("keydown", onKey);
+    return () => {
+      doc.removeEventListener("mousedown", onMouse);
+      doc.removeEventListener("keydown", onKey);
+    };
+  }, [contextMenu, contextMenuOpen, data, key, visibleAnchor.row, visibleAnchor.col, visibleFocus.row, visibleFocus.col]);
 
   // Keep the live draft and rendered conflict latch in sync, including after A→B→A refreshes.
   React.useEffect(() => {
@@ -928,14 +968,105 @@ export function AdminSpreadsheetEditableGrid({
 
   async function removeRow(index: number): Promise<void> {
     const row = rows[index];
-    if (!canMutate || !row) return;
+    if (!canMutate || !row || !isCurrent() || displayedPage.current !== data || inFlight.current !== null) return;
     const pk = primaryKey(row, primaryKeys);
     if (!pk) { setNotice("主キーが不足しているため削除できません。"); return; }
     if (!confirmDelete("選択した行を削除します。元に戻せません。続行しますか？")) return;
+    if (!isCurrent() || displayedPage.current !== data || inFlight.current !== null) return;
     const ok = await runMutation(signal => deleteSpreadsheetRow(fetchFn, { table: def.table, primaryKey: pk }, signal));
     if (ok) {
       setCellEdit(null);
       setHistory({ key, undo: [], redo: [] });
+    }
+  }
+
+  function dismissContextMenu(receipt: GridContextMenu): void {
+    if (liveContextMenu.current !== receipt) return;
+    liveContextMenu.current = null;
+    setContextMenu(null);
+  }
+
+  function isLiveContextMenu(receipt: GridContextMenu): boolean {
+    return contextMenuOpen && contextMenu === receipt && liveContextMenu.current === receipt &&
+      isCurrent() && displayedPage.current === data && receipt.data === data &&
+      liveSelection.current === null && !formulaNavigationPending.current &&
+      !(inFlight.current !== null && historyInFlight.current === inFlight.current);
+  }
+
+  function openContextMenu(event: React.MouseEvent<HTMLTableCellElement>, row: number, col: number): void {
+    // The data surface owns right click; nested buttons and text inputs retain native menus.
+    if (event.target !== event.currentTarget &&
+        !(event.target instanceof HTMLElement && event.target.parentElement === event.currentTarget &&
+          event.target.hasAttribute("data-grid-cell-content"))) return;
+    event.preventDefault();
+    if (!canSelectWithPointer() || displayedPage.current !== data || formulaNavigationPending.current ||
+        (inFlight.current !== null && historyInFlight.current === inFlight.current) ||
+        !rows[row] || !columns[col]) return;
+    const target = { row, col };
+    const inside = row >= Math.min(visibleAnchor.row, visibleFocus.row) && row <= Math.max(visibleAnchor.row, visibleFocus.row) &&
+      col >= Math.min(visibleAnchor.col, visibleFocus.col) && col <= Math.max(visibleAnchor.col, visibleFocus.col);
+    const anchor = inside ? visibleAnchor : target;
+    const focus = inside ? visibleFocus : target;
+    if (!inside) {
+      setAnchorCell(anchor);
+      focusGridCell(focus);
+    }
+    const view = event.currentTarget.ownerDocument.defaultView;
+    if (!view) return;
+    const receipt: GridContextMenu = { data, key, target, anchor, focus,
+      x: Math.max(8, Math.min(event.clientX, view.innerWidth - 220)),
+      y: Math.max(8, Math.min(event.clientY, view.innerHeight - 320)) };
+    liveContextMenu.current = receipt;
+    setContextMenu(receipt);
+  }
+
+  const menuCanWrite = contextMenuOpen && canMutate && !insertOpen;
+  const menuRow = contextMenu ? rows[contextMenu.target.row] : undefined;
+  const menuFocusRow = contextMenu ? rows[contextMenu.focus.row] : undefined;
+  const menuFocusColumn = contextMenu ? columns[contextMenu.focus.col] : undefined;
+  const menuItems: Array<{ id: ContextMenuAction; label: string; disabled?: boolean }> = [
+    { id: "edit", label: "編集 (F2)", disabled: !menuCanWrite || !menuFocusRow || !menuFocusColumn ||
+      !menuFocusColumn.editable || menuFocusColumn.pk !== 0 || menuFocusColumn.generated === true ||
+      !primaryKey(menuFocusRow, primaryKeys) },
+    { id: "copy", label: "コピー (Ctrl+C)" },
+    // Native multi-cell writes remain unavailable until their atomic API and UI gates are met.
+    { id: "cut", label: "切り取り (Ctrl+X)", disabled: true },
+    { id: "paste", label: "貼り付け (Ctrl+V)", disabled: true },
+    { id: "clear", label: "クリア (Delete)", disabled: true },
+    { id: "fillDown", label: "下にフィル (Ctrl+D)", disabled: true },
+    { id: "insertRow", label: "下に行を挿入…", disabled: !menuCanWrite || !menuRow || !primaryKeys.length },
+    { id: "duplicateRow", label: "行を複製して挿入…", disabled: !menuCanWrite || !menuRow || !primaryKey(menuRow, primaryKeys) },
+    { id: "deleteRow", label: "行を削除", disabled: !menuCanWrite || !menuRow || !primaryKey(menuRow, primaryKeys) },
+  ];
+
+  function runContextMenuAction(receipt: GridContextMenu, action: ContextMenuAction): void {
+    if (!isLiveContextMenu(receipt)) return;
+    const item = menuItems.find(i => i.id === action);
+    if (!item || item.disabled) return;
+    if (action !== "copy" && (!canMutate || inFlight.current !== null || liveInsertSession.current !== null)) return;
+    dismissContextMenu(receipt);
+    switch (action) {
+      case "edit":
+        startCellEdit(receipt.focus.row, receipt.focus.col);
+        break;
+      case "copy": {
+        // Use a stable grid element (not the disappearing menu) for the existing clipboard fallback.
+        const origin = tableRef.current?.querySelector<HTMLElement>(`[data-grid-cell="${receipt.focus.row}:${receipt.focus.col}"]`);
+        if (origin?.isConnected) {
+          origin.focus();
+          void copyRange(origin);
+        }
+        break;
+      }
+      case "insertRow":
+        toggleInsertForm();
+        break;
+      case "duplicateRow":
+        openDuplicateForm(receipt.target.row);
+        break;
+      case "deleteRow":
+        void removeRow(receipt.target.row);
+        break;
     }
   }
 
@@ -1199,7 +1330,8 @@ export function AdminSpreadsheetEditableGrid({
           <tbody>
             {rows.map((row, ri) => (
               <tr key={ri}>
-                <th scope="row" data-grid-row-header={ri} title="クリックで行選択"
+                <th scope="row" data-grid-row-header={ri} title="クリックで行選択 · 右クリックでメニュー"
+                  onContextMenu={event => openContextMenu(event, ri, 0)}
                   aria-disabled={!canSelectHeaders} style={{ userSelect: "none" }}
                   onMouseDown={(event) => {
                     event.preventDefault();
@@ -1251,6 +1383,7 @@ export function AdminSpreadsheetEditableGrid({
                       else setFocusedCell(position);
                       event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
                     }}
+                    onContextMenu={event => openContextMenu(event, ri, columns.indexOf(c))}
                     onDoubleClick={(event) => handleCellDoubleClick(event, ri, columns.indexOf(c))}
                     onKeyDown={(event) => handleGridKey(event, ri, columns.indexOf(c))}>{editing && currentSelection ? (
                     <label>{c.name} を編集
@@ -1304,6 +1437,18 @@ export function AdminSpreadsheetEditableGrid({
           </tbody>
         </table>
       </div>
+      {contextMenu && contextMenuOpen ? (
+        <div ref={contextMenuRef} role="menu" aria-label="スプレッドシート操作"
+          style={{ position: "fixed", left: contextMenu.x, top: contextMenu.y, zIndex: 30,
+            background: "var(--bg-base, #fff)", color: "var(--text-primary)", border: "1px solid var(--border-subtle, #dadce0)",
+            padding: 4, minWidth: 200, maxHeight: "calc(100vh - 16px)", overflowY: "auto", boxShadow: "0 4px 12px #0003" }}>
+          {menuItems.map(item => (
+            <button key={item.id} type="button" role="menuitem" disabled={item.disabled}
+              style={{ display: "block", width: "100%", textAlign: "left" }}
+              onClick={() => runContextMenuAction(contextMenu, item.id)}>{item.label}</button>
+          ))}
+        </div>
+      ) : null}
       <div data-spreadsheet-grid-status="">
         <span>{stats.cells > 1 ? `${stats.cells} セル · 入力 ${stats.filled}` : focusedColumn
           ? `${focusedColumn.type}${focusedColumn.notNull ? " · 必須" : ""}${focusedColumn.pk > 0 ? " · PK" : ""}` : ""}</span>

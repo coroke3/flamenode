@@ -834,6 +834,121 @@ test("MIG-0737 U01 insert wire: untouched and cleared fields keep explicit blank
   } finally { await ui.cleanup(); }
 });
 
+test("MIG-0737 U01 context menu: preserve selected range and distinguish focus from clicked row", async () => {
+  const data = fixture("videos", "editable", 1, [
+    { id: "v1", title: "one", secret: "••••" }, { id: "v2", title: "two", secret: "••••" },
+  ]);
+  const sent = [];
+  let prompts = 0;
+  let confirmed = false;
+  const clipboard = [];
+  const descriptor = Object.getOwnPropertyDescriptor(dom.window.navigator, "clipboard");
+  Object.defineProperty(dom.window.navigator, "clipboard", { configurable: true, value: { writeText: async text => { clipboard.push(text); } } });
+  const props = { data, allowMutations: true, onRefresh: () => {},
+    confirmDelete: () => { prompts++; return confirmed; },
+    fetchFn: async (_, init) => { sent.push({ method: init.method, body: JSON.parse(init.body) }); return json(200, { ok: true }); } };
+  const ui = await mount(props);
+  const menu = () => ui.host.querySelector('[role="menu"]');
+  const cell = (r, c) => ui.host.querySelector('[data-grid-cell="' + r + ':' + c + '"]');
+  const open = async node => {
+    await React.act(async () => node.dispatchEvent(new dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 50, clientY: 60, button: 2 })));
+    await flush();
+    assert.ok(menu());
+  };
+  const item = label => [...menu().querySelectorAll('[role="menuitem"]')].find(b => b.textContent === label);
+  try {
+    await React.act(async () => cell(1, 1).dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true, cancelable: true })));
+    await open(cell(0, 0));
+    assert.equal(ui.host.querySelectorAll('[data-grid-cell][aria-selected="true"]').length, 6);
+    for (const label of ["切り取り (Ctrl+X)", "貼り付け (Ctrl+V)", "クリア (Delete)", "下にフィル (Ctrl+D)"]) assert.equal(item(label).disabled, true);
+    await click(ui, "コピー (Ctrl+C)");
+    assert.deepEqual(clipboard, ["v1\tone\t••••\nv2\ttwo\t••••"]);
+    assert.equal(menu(), null);
+    await open(cell(0, 0));
+    await click(ui, "行を複製して挿入…");
+    const form = () => ui.host.querySelector('[aria-label="新規行フォーム"]');
+    assert.deepEqual([...form().querySelectorAll("input")].map(el => el.value), ["", "one"]);
+    assert.equal(sent.length, 0);
+    await click(ui, "行を追加");
+    await open(ui.host.querySelector('[data-grid-row-header="1"]'));
+    await click(ui, "下に行を挿入…");
+    assert.deepEqual([...form().querySelectorAll("input")].map(el => el.value), ["", ""]);
+    await click(ui, "行を追加");
+    await open(cell(0, 0));
+    await click(ui, "行を削除");
+    assert.equal(prompts, 1);
+    assert.deepEqual(sent, []);
+    confirmed = true;
+    await open(cell(1, 0));
+    await click(ui, "行を削除");
+    assert.equal(prompts, 2);
+    assert.deepEqual(sent, [{ method: "DELETE", body: { table: "videos", primaryKey: { id: "v2" } } }]);
+    // Outside the current rectangle, right click selects exactly its clicked cell.
+    await React.act(async () => cell(0, 1).dispatchEvent(new dom.window.MouseEvent("mousedown", { button: 0, bubbles: true, cancelable: true })));
+    await open(cell(1, 1));
+    assert.equal(ui.host.querySelectorAll('[data-grid-cell][aria-selected="true"]').length, 1);
+    assert.equal(item("編集 (F2)").disabled, false);
+    await click(ui, "編集 (F2)");
+    assert.equal(cell(1, 1).querySelector("input").value, "two");
+    await click(ui, "キャンセル");
+  } finally {
+    await ui.cleanup();
+    if (descriptor) Object.defineProperty(dom.window.navigator, "clipboard", descriptor);
+    else delete dom.window.navigator.clipboard;
+  }
+});
+
+test("MIG-0737 U01 context menu: dismiss stale receipts, child controls and readonly writes", async () => {
+  const data = fixture();
+  const props = { data, allowMutations: true, onRefresh: () => { assert.fail("unexpected refresh"); },
+    fetchFn: async () => { assert.fail("unexpected write"); } };
+  const ui = await mount(props);
+  const menu = () => ui.host.querySelector('[role="menu"]');
+  const cell = () => ui.host.querySelector('[data-grid-cell="0:1"]');
+  const open = async node => {
+    await React.act(async () => node.dispatchEvent(new dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 })));
+    await flush();
+  };
+  const duplicate = () => [...menu().querySelectorAll("button")].find(b => b.textContent === "行を複製して挿入…");
+  try {
+    await open(cell().querySelector("button"));
+    assert.equal(menu(), null, "child buttons keep their native context menu");
+    await open(cell());
+    const old = duplicate();
+    await React.act(async () => {
+      old.focus();
+      old.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      old.click();
+    });
+    assert.equal(menu(), null);
+    assert.equal(ui.host.querySelector('[aria-label="新規行フォーム"]'), null);
+    assert.equal(document.activeElement, cell());
+    await open(cell());
+    const retired = duplicate();
+    await React.act(async () => {
+      document.body.dispatchEvent(new dom.window.MouseEvent("mousedown", { bubbles: true }));
+      retired.click();
+    });
+    assert.equal(menu(), null);
+    assert.equal(ui.host.querySelector('[aria-label="新規行フォーム"]'), null);
+    await open(cell());
+    const stale = duplicate();
+    await ui.render({ ...props, data: { ...data, rows: [{ id: "v2", title: "new", secret: "••••" }] } });
+    assert.equal(menu(), null);
+    await ui.render(props);
+    await React.act(async () => stale.click());
+    assert.equal(menu(), null);
+    assert.equal(ui.host.querySelector('[aria-label="新規行フォーム"]'), null);
+    await open(cell());
+    await ui.render({ ...props, allowMutations: false });
+    assert.equal(menu(), null);
+    await open(cell());
+    assert.deepEqual([...menu().querySelectorAll("button")].filter(b => !b.disabled).map(b => b.textContent), ["コピー (Ctrl+C)"]);
+    await React.act(async () => document.body.dispatchEvent(new dom.window.MouseEvent("mousedown", { bubbles: true })));
+    assert.equal(menu(), null);
+  } finally { await ui.cleanup(); }
+});
+
 test("MIG-0737 U01 duplicate form: clear composite keys, copy eligible scalars, require explicit save", async () => {
   const data = { ...fixture("videos", "editable", 1, [
     { id: "source-id", part: "source-part", title: "  日本語😀  ", count: 0, active: false, nullable: null,
