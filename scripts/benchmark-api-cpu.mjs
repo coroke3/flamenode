@@ -3323,7 +3323,14 @@ export function summarizeOperationModeKvDiagnostic(collected, pre, post, opts, r
   if (!verdict && platform !== "linux") verdict = "STOP_PLATFORM";
   if (!verdict && (opts.samples < MIN_SAMPLES || opts.warmup < 10 || !warm.every(k => k.count === opts.samples && k.n === opts.samples && k.unexpected === 0))) verdict = "STOP_SAMPLES";
   if (!verdict && (opts.skipCold || opts.coldSamples < MIN_SAMPLES || kinds.cold.count !== opts.coldSamples || kinds.cold.n !== opts.coldSamples || kinds.cold.verifiedStarts !== opts.coldSamples || kinds.cold.unexpected !== 0)) verdict = "STOP_COLD";
-  if (!verdict && collected.warmupFailures.length) verdict = "STOP_RECEIPT";
+  // Warmup count is an input, not evidence that the discarded requests ran.
+  // Require the complete ordered miss/hit/expiry receipts before accepting a run.
+  const warmupReceipts = collected.warmupReceipts;
+  if (!verdict && (!Array.isArray(collected.warmupFailures) || collected.warmupFailures.length !== 0
+    || !Array.isArray(warmupReceipts) || warmupReceipts.length !== opts.warmup * 3
+    || !Array.from(warmupReceipts).every((row, index) => row?.kind === phases[index % 3]
+      && row.unexpected === false && row.status === 200 && row.provenanceValid === true
+      && Number.isFinite(row.cpuMs) && row.cpuMs >= 0))) verdict = "STOP_RECEIPT";
   if (!verdict) verdict = upper !== null && upper < 7 ? "LOCAL_DIAGNOSTIC_WITHIN_S2" : "LOCAL_DIAGNOSTIC_NOT_WITHIN_S2";
   return { kinds, warmMax, upper, verdict, migrationAcceptance: false, productionAcceptance: false };
 }

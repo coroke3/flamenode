@@ -352,6 +352,23 @@ test("MIG-0639 native KV runner separates reset miss, warm hit, elapsed expiry a
   assert.equal(normalReport.collected.samples.length, 8);
   assert.equal(normalReport.collected.warmupReceipts.length, 3);
   assert.equal(normal.closes(), 1);
+  // A complete simulated campaign must pass through the actual collector and
+  // summary, not just a fabricated array with the declared warmup count.
+  const completeOpts = { samples: 50, warmup: 10, coldSamples: 50, skipCold: false };
+  const complete = fake();
+  const completeReport = await runOperationModeKvDiagnostic(complete.target, baseline, fixture, completeOpts, complete);
+  const receipt = JSON.parse(JSON.stringify(completeReport));
+  const summarizeReport = collected => summarizeOperationModeKvDiagnostic(collected, receipt.baseline.pre,
+    receipt.baseline.post, completeOpts, .1, "linux");
+  assert.equal(receipt.collected.stopReason, null);
+  assert.equal(receipt.collected.warmupReceipts.length, 30);
+  assert.equal(receipt.collected.samples.length, 200);
+  assert.equal(receipt.baseline.preRows.length, 150);
+  assert.equal(receipt.baseline.postRows.length, 150);
+  assert.equal(complete.closes(), 1);
+  assert.equal(summarizeReport(receipt.collected).verdict, "LOCAL_DIAGNOSTIC_WITHIN_S2");
+  assert.equal(summarizeReport({ ...receipt.collected, warmupReceipts: [] }).verdict, "STOP_RECEIPT");
+  assert.equal(summarizeReport({ ...receipt.collected, warmupReceipts: receipt.collected.warmupReceipts.slice(1) }).verdict, "STOP_RECEIPT");
   for (const baselineAt of [1,2,3,4,9,10,11,12,13,18]) {
     const f = fake({ baselineAt, closeFail: true });
     const result = await runOperationModeKvDiagnostic(f.target, baseline, fixture, opts, f);
@@ -419,7 +436,11 @@ test("MIG-0639 native KV diagnostic requires both quiet baselines, complete phas
   assert.equal(operationModeKvBaseline(base.slice(1), 50, .1).quiet, false);
   const samples = Array.from({ length: 200 }, (_, i) => ({ kind: ["miss","hit","expiry","cold"][i % 4],
     cpuMs: 2, bytes: 31, kvGets: i % 4 === 1 ? 0 : 1, unexpected: false, isFirstIsolateRequest: i % 4 === 3 }));
-  const collected = { samples, warmupFailures: [], stopReason: null };
+  const warmupReceipts = Array.from({ length: 30 }, (_, i) => ({
+    kind: ["miss", "hit", "expiry"][i % 3], cpuMs: 1, status: 200,
+    unexpected: false, provenanceValid: true,
+  }));
+  const collected = { samples, warmupReceipts, warmupFailures: [], stopReason: null };
   const opts = { samples: 50, warmup: 10, coldSamples: 50, skipCold: false };
   const result = (c = collected, pre = quiet, post = quiet, o = opts, res = .1, platform = "linux") =>
     summarizeOperationModeKvDiagnostic(c, pre, post, o, res, platform);
@@ -438,6 +459,21 @@ test("MIG-0639 native KV diagnostic requires both quiet baselines, complete phas
   assert.equal(result({ ...collected, samples: samples.slice(0, -1) }).verdict, "STOP_COLD");
   assert.equal(result({ ...collected, samples: samples.slice(1) }).verdict, "STOP_SAMPLES");
   assert.equal(result(collected, quiet, quiet, opts, .1, "win32").verdict, "STOP_PLATFORM");
+  const changedWarmup = patch => warmupReceipts.map((row, i) => i === 0 ? { ...row, ...patch } : row);
+  for (const receipts of [
+    undefined, null, [], warmupReceipts.slice(1), [...warmupReceipts, warmupReceipts[0]],
+    [warmupReceipts[1], warmupReceipts[0], ...warmupReceipts.slice(2)],
+    Array(30), changedWarmup({ kind: "cold" }), changedWarmup({ unexpected: true }),
+    changedWarmup({ unexpected: undefined }), changedWarmup({ provenanceValid: false }),
+    changedWarmup({ status: 503 }), changedWarmup({ cpuMs: NaN }), changedWarmup({ cpuMs: -1 }),
+    changedWarmup({ cpuMs: null }), changedWarmup({ cpuMs: "1" }),
+  ]) {
+    assert.equal(result({ ...collected, warmupReceipts: receipts }).verdict, "STOP_RECEIPT");
+  }
+  assert.equal(result({ ...collected, warmupFailures: undefined }).verdict, "STOP_RECEIPT");
+  assert.equal(result({ ...collected, warmupFailures: [warmupReceipts[0]] }).verdict, "STOP_RECEIPT");
+  assert.equal(result({ ...collected, warmupReceipts: [], stopReason: "STOP_EXCEPTION" }).verdict, "STOP_EXCEPTION");
+  assert.equal(result(JSON.parse(JSON.stringify(collected))).verdict, "LOCAL_DIAGNOSTIC_WITHIN_S2");
 });
 
 test("D1 returned-row proxy counts first/all/raw/batch and preserves per-query sample evidence", () => {
