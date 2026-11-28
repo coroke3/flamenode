@@ -2104,7 +2104,7 @@ test("U03v action rows require complete raw RH-014 identity and a matching nontr
 test("U03w mounted name dialog retires on Active X switch and BFCache; late denial cannot overwrite successor", async () => {
   const React = (await import("react")).default;
   const { JSDOM } = await import("jsdom");
-  const { EventSlotsViewerIsland, useSlotNameDialog } =
+  const { EventSlotsViewerIsland, useSlotNameDialog, useSlotGroupConfirmation } =
     await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
   const { ACTIVE_X_CHANGED_EVENT } = await import("../src/lib/client/activeXSwitchEvents.ts");
   const dom = new JSDOM("<!doctype html><div id='root'></div>", {
@@ -2144,13 +2144,14 @@ test("U03w mounted name dialog retires on Active X switch and BFCache; late deni
     eventMaxSlots: 1, effectiveMaxSlots: 1, slotGapSec: 900,
     operatorOverrideAllowed: false, canReserve: true, viewerXId: "untrusted", consecutiveGuidance: "" };
   const baseSlots = [{ id: "s" }];
-  let committed;
+  let committed, committedGroup;
   const onOutcome = outcome => outcomes.push(outcome);
   const refreshPublic = async () => { publicReads++; return true; };
   function DialogHarness({ viewer }) {
     const nameDialog = useSlotNameDialog("e", viewer, onOutcome, storage);
-    React.useLayoutEffect(() => { committed = nameDialog; }, [nameDialog]);
-    return React.createElement(React.Fragment, null, nameDialog.dialog);
+    const groupDialog = useSlotGroupConfirmation("e", viewer, onOutcome);
+    React.useLayoutEffect(() => { committed = nameDialog; committedGroup = groupDialog; }, [nameDialog, groupDialog]);
+    return React.createElement(React.Fragment, null, nameDialog.dialog, groupDialog.dialog);
   }
   function Harness() {
     return React.createElement(EventSlotsViewerIsland, {
@@ -2174,6 +2175,7 @@ test("U03w mounted name dialog retires on Active X switch and BFCache; late deni
     await React.act(async () => root.render(React.createElement(Harness)));
     assert.equal(gets.length, 1);
     await React.act(async () => assert.equal(committed.open(intent), false, "pending viewer cannot open"));
+    await React.act(async () => assert.equal(committedGroup.open({ operation: "release", slotId: "s" }), false));
     await settleGet(0, "Alice");
     await React.act(async () => assert.equal(committed.open(intent), true));
     const oldOpen = committed.open;
@@ -2224,6 +2226,72 @@ test("U03w mounted name dialog retires on Active X switch and BFCache; late deni
       "fn:lastSlotDisplayName:v2:x:bob",
     ]);
     assert.equal(posts.length, 1, "no replay across viewer switch or BFCache");
+
+    // U03x: the release/extend parent uses the same committed viewer scope.
+    // Synthetic intents exercise lifecycle only, not canonical group admission.
+    await React.act(async () => form().querySelector("button[type='button']").click());
+    const groupDialog = () => dom.window.document.querySelector("[role='alertdialog']");
+    const groupConfirm = () => Array.from(groupDialog().querySelectorAll("button")).at(-1).click();
+    const release = { operation: "release", slotId: "s",
+      group: { slotLabel: "Bob old group", size: 2, position: 1 } };
+    const extend = { operation: "extend", slotId: "s", direction: "forward", operatorOverrideRequired: false };
+    await React.act(async () => assert.equal(committedGroup.open(release), true));
+    assert.match(groupDialog().textContent, /Bob old group/);
+    assert.equal(posts.length, 1, "open does not submit");
+    // Replacing a confirmation retires the prior one. Escape is cancel only.
+    await React.act(async () => assert.equal(committedGroup.open(extend), true));
+    assert.doesNotMatch(groupDialog().textContent, /Bob old group/);
+    await React.act(async () => dom.window.document.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape" })));
+    assert.equal(groupDialog(), null);
+    assert.equal(posts.length, 1);
+    await React.act(async () => assert.equal(committedGroup.open(release), true));
+    const oldGroupOpen = committedGroup.open;
+    await React.act(async () => groupConfirm());
+    assert.equal(groupDialog(), null, "CURRENT closes on confirm before result");
+    assert.equal(posts.length, 2);
+    assertPost(posts[1], "/api/events/e/slots/s/release", undefined);
+    await React.act(async () => dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT)));
+    assert.equal(groupDialog(), null);
+    assert.equal(gets.length, 4);
+    await React.act(async () => assert.equal(oldGroupOpen(release), false));
+    await settleGet(3, "Alice");
+    await React.act(async () => assert.equal(committedGroup.open(extend), true));
+    assert.match(groupDialog().textContent, /後ろの枠/);
+    await React.act(async () => {
+      posts[1].resolve({ ok: false, status: 403, json: async () => ({
+        ok: false, message: "Bob old denial", reason: "forbidden",
+      }) });
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.match(groupDialog().textContent, /後ろの枠/);
+    assert.doesNotMatch(groupDialog().textContent, /Bob old denial|Bob old group/);
+    assert.equal(outcomes.length, 0);
+    assert.equal(publicReads, 0);
+    const beforeGroupFreeze = committedGroup.open;
+    await React.act(async () => page("pagehide"));
+    assert.equal(groupDialog(), null);
+    assert.equal(gets.length, 4);
+    await React.act(async () => assert.equal(beforeGroupFreeze(release), false));
+    await React.act(async () => page("pageshow"));
+    assert.equal(gets.length, 5);
+    await settleGet(4, "Alice");
+    assert.equal(groupDialog(), null, "restoration never reopens a confirmation");
+    await React.act(async () => assert.equal(committedGroup.open(extend), true));
+    await React.act(async () => groupConfirm());
+    assert.equal(groupDialog(), null);
+    assert.equal(posts.length, 3);
+    assertPost(posts[2], "/api/events/e/slots/s/extend", { direction: "forward" });
+    await React.act(async () => {
+      posts[2].resolve({ ok: false, status: 403, json: async () => ({
+        ok: false, message: "current denial", reason: "forbidden",
+      }) });
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.equal(groupDialog(), null);
+    assert.equal(outcomes.length, 1, "current typed denial is presented by the host");
+    assert.equal(publicReads, 0);
+    assert.equal(gets.length, 5);
+    assert.equal(posts.length, 3, "no implicit retry or replay");
   } finally {
     await React.act(async () => root.unmount());
     globalThis.fetch = previousFetch;

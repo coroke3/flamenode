@@ -593,6 +593,61 @@ export function SlotGroupConfirmationDialog({
 }
 
 
+/** U03x: CURRENT closes release/extend confirmations at confirmation, cancel
+ * or viewer retirement. This adapter is not mounted on a public route.
+ * The caller must supply an intent derived from canonical group authority.
+ */
+export function useSlotGroupConfirmation<T extends ViewerSlotBase>(
+  eventId: string,
+  viewer: ViewerSlotsHostState<T>,
+  onOutcome?: SlotMutationOutcomeHandler,
+) {
+  const { captureMutationReceipt, canManageOwnSlots, runMutation } = viewer;
+  const { canPost } = viewer.overlay;
+  const scope = React.useMemo(() => ({}),
+    [eventId, captureMutationReceipt, canManageOwnSlots, canPost]);
+  const active = React.useRef<{ scope: object; confirmation: SlotGroupConfirmation | null } | null>(null);
+  const [snapshot, setSnapshot] = React.useState<{
+    scope: object; confirmation: SlotGroupConfirmation;
+  } | null>(null);
+  React.useLayoutEffect(() => {
+    const committed = { scope, confirmation: null as SlotGroupConfirmation | null };
+    active.current = committed;
+    setSnapshot(null);
+    return () => {
+      committed.confirmation?.cancel();
+      if (active.current === committed) active.current = null;
+    };
+  }, [scope]);
+  const open = React.useCallback((intent: SlotGroupConfirmationIntent) => {
+    const committed = active.current;
+    if (committed?.scope !== scope || !canManageOwnSlots) return false;
+    const confirmation = createSlotGroupConfirmation(eventId, intent, canPost, captureMutationReceipt);
+    if (!confirmation) return false;
+    committed.confirmation?.cancel();
+    committed.confirmation = confirmation;
+    setSnapshot({ scope, confirmation });
+    return true;
+  }, [scope, canManageOwnSlots, eventId, canPost, captureMutationReceipt]);
+  // Hide a retired confirmation on the first successor render, before layout
+  // cleanup. A stale dismiss callback must not clear a replacement dialog.
+  const confirmation = canManageOwnSlots && snapshot?.scope === scope ? snapshot.confirmation : null;
+  const dialog = confirmation ? React.createElement(SlotGroupConfirmationDialog, {
+    confirmation, runMutation, onOutcome,
+    onDismiss: () => {
+      const committed = active.current;
+      if (committed?.scope !== scope || committed.confirmation !== confirmation) return;
+      confirmation.cancel();
+      committed.confirmation = null;
+      setSnapshot(null);
+    },
+    // The host owns result presentation and reconciliation. CURRENT closes
+    // immediately; never reopen or replay after a late result or rejection.
+    onSubmitted: result => { void result.catch(() => {}); },
+  }) : null;
+  return { open, dialog };
+}
+
 /** U03r: controlled reserve/merge form candidate. A dialog belongs to the
  * viewer receipt that opened it, not whichever viewer clicks confirm later.
  * The caller must retire the form together with that private UI; never mount
