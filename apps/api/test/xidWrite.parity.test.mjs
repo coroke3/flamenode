@@ -572,6 +572,63 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("SEC-726: proof whitespace replacement cannot splice malformed UTF-8", async () => {
+    const w = world();
+    try {
+      w.sqlite.prepare('UPDATE "user" SET active_x_user_id = ? WHERE id = ?').run("x_free", "u_multi");
+      const before = snapshot(w);
+      const reads = w.d1.stats.reads, batches = w.d1.stats.batches;
+      let query = null;
+      const prepare = w.d1.prepare.bind(w.d1);
+      w.d1.prepare = (sql) => {
+        if (sql.includes("resolution_scope AS (")) query = sql;
+        return prepare(sql);
+      };
+      const response = await runHono(w, "u_multi", "POST", "/api/xid/active", { x_user_id: "x_free" });
+      assert.equal(response.status, 200);
+      assert.equal(response.result.ok, true);
+      assert.equal(w.d1.stats.reads - reads, 2);
+      assert.equal(w.d1.stats.batches - batches, 0);
+      assert.deepEqual(snapshot(w), before);
+      assert.equal(typeof query, "string");
+      // Execute the actual route's proof CTE, substituting only its candidate
+      // input so malformed TEXT bytes never have to cross the JS/D1 boundary.
+      const start = query.indexOf("resolution_scope AS (");
+      const end = query.indexOf("direct_matches AS (", start);
+      assert.ok(start >= 0 && end > start);
+      const scopeCte = query.slice(start, end).trim().replace(/,$/, "");
+      const proof = w.sqlite.prepare("WITH resolution_proof_inputs(value) AS (VALUES (CAST(? AS TEXT))), " +
+        scopeCte + " SELECT exact_scope FROM resolution_scope");
+      const spaces = Array.from("\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff",
+        space => Buffer.from(space));
+      const fatal = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+      let spliceCases = 0;
+      for (let i = 1; i < spaces.length; i++) {
+        for (let j = 0; j < i; j++) {
+          for (let split = 1; split < spaces[i].length; split++) {
+            const raw = Buffer.concat([spaces[i].subarray(0, split), spaces[j],
+              spaces[i].subarray(split), Buffer.from("alpha")]);
+            assert.throws(() => fatal.decode(raw), TypeError);
+            assert.equal(proof.get(raw, 1).exact_scope, 0, raw.toString("hex"));
+            spliceCases++;
+          }
+        }
+      }
+      assert.equal(spliceCases, 342);
+      for (const space of spaces) {
+        const raw = Buffer.concat([space, Buffer.from("@alpha"), space]);
+        assert.equal(proof.get(raw, 1).exact_scope, 1);
+      }
+      assert.equal(proof.get(Buffer.from("alpha"), 1).exact_scope, 1);
+      assert.equal(proof.get(Buffer.from("alpha"), 0).exact_scope, 0);
+      assert.equal(proof.get(Buffer.from("a\0b"), 1).exact_scope, 0);
+      assert.equal(proof.get(Buffer.alloc(512, 97), 1).exact_scope, 1);
+      assert.equal(proof.get(Buffer.alloc(513, 97), 1).exact_scope, 0);
+    } finally {
+      w.sqlite.close();
+    }
+  });
+
   test("SEC-726: a short approved alias to an oversized target is bounded in the SQL D1 row", async () => {
     const w = world();
     const unsafe = "🌀".repeat(129);

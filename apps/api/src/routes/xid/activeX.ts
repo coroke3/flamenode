@@ -54,11 +54,12 @@ const XID_JS_TRIM_SQL = `char(${XID_JS_TRIM_CODEPOINTS.join(",")})`;
 function asciiFinalResolutionSql(column: string): string {
   return `lower(ltrim(trim(${column}, ${XID_JS_TRIM_SQL}), '@'))`;
 }
-// Check actual TEXT bytes: remove only the exact UTF-8 whitespace sequences
-// with binary replace, then require ASCII handle/prefix/whitespace bytes.
-// This avoids treating a malformed encoding as a supported Unicode spelling.
+// Check actual TEXT bytes: replace each exact UTF-8 whitespace sequence
+// with an ASCII space, then require ASCII handle/prefix/whitespace bytes.
+// Keep a separator: deleting a sequence can splice malformed UTF-8 fragments
+// into a different whitespace sequence that a later replacement would hide.
 const XID_RESOLUTION_ASCII_PART_SQL = XID_JS_TRIM_CODEPOINTS.slice(6)
-  .reduce<string>((expr, codepoint) => `replace(${expr}, char(${codepoint}), '')`, "value");
+  .reduce<string>((expr, codepoint) => `replace(${expr}, char(${codepoint}), ' ')`, "value");
 const XID_RESOLUTION_PROOF_SQL = `CASE WHEN typeof(value) <> 'text'
   OR instr(value, char(0)) <> 0
   OR length(CAST(value AS BLOB)) > ${XID_RESOLUTION_PROOF_MAX_BYTES} THEN 0
