@@ -1,12 +1,24 @@
 import { Hono } from "hono";
 import type { AdminVideoMembersResponse, AdminVideoMemberInput } from "@flamenode/contracts";
 import type { AppEnv } from "../../env.ts";
-import { parseJsonColumn } from "../personal/context.ts";
 
 // CURRENT: app/(admin)/admin/videos/[id]/members/page.tsx.
 // D1: S2 budget <= 3 statements incl. session: statement 1 for video row, statement 2 for members with correlated chapters.
 // CURRENT MAX_VIDEO_MEMBERS = 100. If members > 100, return 404 (CURRENT notFound()).
 const MAX_VIDEO_MEMBERS = 100;
+
+// Only the complete participant editor has this legacy exception candidate.
+// Do not reuse for bounded JSON columns, or truncate notes before replacement.
+const MAX_LEGACY_CHAPTER_JSON_CODE_UNITS = 64 * 1024;
+
+/** Preserve the pre-#924 member-editor boundary pending the D-12 exception review. */
+function parseMemberChapters(value: unknown): Array<{ time: number; label: string; note: string }> {
+  if (value == null) return [];
+  if (typeof value !== "string" || value.length > MAX_LEGACY_CHAPTER_JSON_CODE_UNITS) {
+    throw new Error("json_column_invalid");
+  }
+  return (JSON.parse(value) as Array<{ time: number; label: string; note: string }> | null) ?? [];
+}
 
 interface RawMemberRow {
   id: string;
@@ -73,7 +85,7 @@ export const adminVideoMembersRoutes = new Hono<AppEnv>().get("/:id/members", as
   if (memberRows.length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);
 
   const initialMembers: AdminVideoMemberInput[] = memberRows.map((member) => {
-    const rawChapters = parseJsonColumn<Array<{ time: number; label: string; note: string }>>(member.chapters, []) ?? [];
+    const rawChapters = parseMemberChapters(member.chapters);
     return {
       name: member.name,
       x_user_id: member.x_user_id ?? "",
