@@ -765,20 +765,36 @@ export function createXIdLinkRejectionSnapshotPorts(
   loadRequest: (requestId: string) => Promise<RejectionRequest | null>;
 } {
   let pending: { request: RejectionRequest; actors: RejectionNotificationActorRow[] } | null = null;
+  let channelReady = false;
   const ports = createRejectionNotificationPorts(db, origin, actorUserId, async (input, dedupeKey) => {
     const current = pending;
     pending = null;
     if (
       !current || current.request.id !== input.template.requestId ||
       current.request.requested_by_auth_user_id !== input.recipientUserId ||
+      (current.request.requested_x_id ?? current.request.source_x_user_id ?? "不明") !== input.template.requestedXId ||
       dedupeKey !== (`xid_rejected:${current.request.id}`.trim() || null)
     ) throw new Error("X ID rejection attempt receipt mismatch");
     return current.actors;
   });
   return {
-    ...ports,
+    buildDm: async (input) => {
+      channelReady = false;
+      try {
+        const result = await ports.buildDm(input);
+        channelReady = true;
+        return result;
+      } finally {
+        pending = null;
+      }
+    },
+    loadChannel: async () => {
+      if (!channelReady) throw new Error("X ID rejection notification snapshot unavailable");
+      return ports.loadChannel();
+    },
     loadRequest: async (requestId) => {
       pending = null;
+      channelReady = false;
       const rows = await db.select({
         request: getTableColumns(xIdentityRequests),
         actorId: users.id,

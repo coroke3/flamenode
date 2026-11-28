@@ -1087,36 +1087,43 @@ test("SA-091 combined request snapshot preserves the full request and renews not
     const d1 = atomicD1(sqlite);
     const db = drizzle(d1);
     const ports = createXIdLinkRejectionSnapshotPorts(db, { siteUrl: "https://app.flamenode.example" }, "u_admin");
-    const dm = () => ports.buildDm({
+    const dm = (requestedXId = "candidate") => ports.buildDm({
       recipientUserId: "u_other", type: "x_id_rejected",
-      template: { requestedXId: "candidate", requestId: "joined-fixture", reason: null },
+      template: { requestedXId, requestId: "joined-fixture", reason: null },
       dedupeKey: "xid_rejected:joined-fixture",
     });
     const first = await ports.loadRequest("joined-fixture");
     assert.deepEqual(first, { ...sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='joined-fixture'").get() });
     assert.equal(d1.stats.reads, 1);
+    await assert.rejects(ports.loadChannel(), /snapshot unavailable/);
     assert.ok(await dm());
     const firstChannel = await ports.loadChannel();
     assert.equal((await firstChannel.resolveActor("u_other")).discordName, "u_other");
     assert.equal(d1.stats.reads, 1);
     await assert.rejects(dm(), /attempt receipt mismatch/);
+    await assert.rejects(ports.loadChannel(), /snapshot unavailable/);
     sqlite.exec("UPDATE user SET is_notification_enabled=0, name='fresh requester' WHERE id='u_other'");
     sqlite.exec("UPDATE x_identity_requests SET requested_x_id='new_label', updated_at=11 WHERE id='joined-fixture'");
     const second = await ports.loadRequest("joined-fixture");
     assert.equal(second.requested_x_id, "new_label");
     assert.equal(second.updated_at, 11);
-    assert.equal(await dm(), null);
+    await assert.rejects(ports.loadChannel(), /snapshot unavailable/);
+    await assert.rejects(dm(), /attempt receipt mismatch/);
+    await assert.rejects(ports.loadChannel(), /snapshot unavailable/);
+    await ports.loadRequest("joined-fixture");
+    assert.equal(await dm("new_label"), null);
     const secondChannel = await ports.loadChannel();
     assert.equal((await secondChannel.resolveActor("u_other")).discordName, "fresh requester");
     assert.equal((await firstChannel.resolveActor("u_other")).discordName, "u_other");
-    assert.equal(d1.stats.reads, 2);
+    assert.equal(d1.stats.reads, 3);
     assert.equal(await ports.loadRequest("missing"), null);
+    await assert.rejects(ports.loadChannel(), /snapshot unavailable/);
     await assert.rejects(dm(), /attempt receipt mismatch/);
     sqlite.exec("UPDATE x_identity_requests SET status='approved' WHERE id='joined-fixture'");
     const terminal = await ports.loadRequest("joined-fixture");
     assert.equal(terminal.status, "approved");
     await assert.rejects(dm(), /attempt receipt mismatch/);
-    assert.equal(d1.stats.reads, 4);
+    assert.equal(d1.stats.reads, 5);
     assert.equal(d1.stats.batches, 0);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 0);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE target_id='joined-fixture'").get().n, 0);
