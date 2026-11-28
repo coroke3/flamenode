@@ -1,6 +1,6 @@
 /** MIG-0737 U01: pure keyboard navigation and TSV selection for the Ops admin grid.
  * CURRENT reference: spreadsheetGridUtils.ts moveCell/copySelectionAsTsv.
- * No mutation, clipboard API, or external calls happen in this module.
+ * No mutation or direct browser calls; clipboard capture uses an injected reader.
  */
 export type GridCell = { row: number; col: number };
 
@@ -326,4 +326,69 @@ export function planSpreadsheetRangeMutation(
     return stop("invalid");
   }
   return cells.length ? { kind: "planned", cells } : stop("no-target");
+}
+
+type ClipboardFormat = "text/plain" | "text/html";
+type ClipboardItemReader = {
+  readonly types: ReadonlyArray<string>;
+  getType(type: ClipboardFormat): Promise<{ text(): Promise<string> }>;
+};
+type SpreadsheetClipboardReader = {
+  read?(): Promise<ReadonlyArray<ClipboardItemReader>>;
+  readText?(): Promise<string>;
+};
+type ClipboardCapture =
+  | { kind: "captured"; plain: string; html: string }
+  | { kind: "empty" | "unavailable" | "retired" };
+
+/**
+ * Capture raw CURRENT clipboard inputs without importing a second parser.
+ * The caller supplies a receipt predicate for the displayed page, selection,
+ * authority and operation. A stale completion never starts a fallback read.
+ * This helper does not parse, mutate, render, retry writes or authorize paste.
+ * An in-flight browser permission prompt cannot be cancelled by this helper.
+ */
+export async function captureSpreadsheetClipboard(
+  reader: SpreadsheetClipboardReader | null,
+  isCurrent: () => boolean,
+): Promise<ClipboardCapture> {
+  if (!isCurrent()) return { kind: "retired" };
+  if (!reader) return { kind: "unavailable" };
+
+  if (reader.read) {
+    try {
+      const items = await reader.read();
+      if (!isCurrent()) return { kind: "retired" };
+      let plain = "", html = "";
+      for (const item of items) {
+        // CURRENT takes the last occurrence of each MIME type. Keep these
+        // as raw inputs; parser selection and live destination gates follow.
+        for (const type of ["text/plain", "text/html"] as const) {
+          if (!item.types.includes(type)) continue;
+          if (!isCurrent()) return { kind: "retired" };
+          const blob = await item.getType(type);
+          if (!isCurrent()) return { kind: "retired" };
+          const value = await blob.text();
+          if (!isCurrent()) return { kind: "retired" };
+          if (type === "text/plain") plain = value;
+          else html = value;
+        }
+      }
+      if (!isCurrent()) return { kind: "retired" };
+      if (plain.trim() || html.trim()) return { kind: "captured", plain, html };
+    } catch {
+      // Discard partial rich input, as CURRENT does on a rich read failure.
+      if (!isCurrent()) return { kind: "retired" };
+    }
+  }
+
+  if (!isCurrent()) return { kind: "retired" };
+  if (!reader.readText) return { kind: "unavailable" };
+  try {
+    const plain = await reader.readText();
+    if (!isCurrent()) return { kind: "retired" };
+    return plain.trim() ? { kind: "captured", plain, html: "" } : { kind: "empty" };
+  } catch {
+    return { kind: isCurrent() ? "unavailable" : "retired" };
+  }
 }

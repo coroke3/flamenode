@@ -7,6 +7,7 @@ import {
   planSpreadsheetClipboardPaste,
   inspectSpreadsheetPasteDestinations,
   planSpreadsheetRangeMutation,
+  captureSpreadsheetClipboard,
 } from "../.test-dist/apps/ops/src/routes/admin/spreadsheetGridKeyboard.js";
 
 test("MIG-0737 U01: arrow/home/end navigation clamps to visible grid", () => {
@@ -529,4 +530,75 @@ test("MIG-0737 U01 range plan: invalid coordinates/metadata/rows deny the comple
   assert.deepEqual(planSpreadsheetRangeMutation("fillDown", [special, target], specialCols, start, end, true),
     { kind: "planned", cells: [{ rowIndex: 1, column: "__proto__", value: "literal" },
       { rowIndex: 1, column: "constructor", value: "other" }] });
+});
+
+test("MIG-0737 U01 clipboard capture: rich MIME order, lossless text, fallback and empty result", async () => {
+  const calls = [];
+  const item = (values) => ({ types: Object.keys(values), async getType(type) {
+    calls.push("get:" + type);
+    return { async text() { calls.push("text:" + type); return values[type]; } };
+  } });
+  const reader = { async read() { calls.push("read"); return [
+    item({ "text/html": "<table>first</table>", "text/plain": "old", "image/png": "ignored" }),
+    item({ "text/plain": "\uFEFF  日本語😀\tNULL\r\n" }),
+  ]; }, async readText() { calls.push("fallback"); return "unused"; } };
+  assert.deepEqual(await captureSpreadsheetClipboard(reader, () => true),
+    { kind: "captured", plain: "\uFEFF  日本語😀\tNULL\r\n", html: "<table>first</table>" });
+  assert.deepEqual(calls, ["read", "get:text/plain", "text:text/plain", "get:text/html", "text:text/html",
+    "get:text/plain", "text:text/plain"]);
+  calls.length = 0;
+  assert.deepEqual(await captureSpreadsheetClipboard({
+    async read() { return [item({ "text/html": "<table><tr><td>A</td></tr></table>" })]; },
+    async readText() { assert.fail("HTML-only content should not fall back"); },
+  }, () => true), { kind: "captured", plain: "", html: "<table><tr><td>A</td></tr></table>" });
+  for (const read of [
+    async () => [],
+    async () => [item({ "text/plain": "  ", "text/html": "\n" })],
+    async () => { throw Error("permission"); },
+    async () => [item({ "text/plain": "partial" }), { types: ["text/html"], async getType() { throw Error("blob"); } }],
+    async () => [{ types: ["text/plain"], async getType() { return { async text() { throw Error("text"); } }; } }],
+  ]) {
+    let fallback = 0;
+    assert.deepEqual(await captureSpreadsheetClipboard({ read, async readText() { fallback++; return " \tnew\r\n"; } }, () => true),
+      { kind: "captured", plain: " \tnew\r\n", html: "" });
+    assert.equal(fallback, 1);
+  }
+  assert.deepEqual(await captureSpreadsheetClipboard({ async readText() { return "  "; } }, () => true), { kind: "empty" });
+  assert.deepEqual(await captureSpreadsheetClipboard({ async readText() { throw Error("denied"); } }, () => true), { kind: "unavailable" });
+  assert.deepEqual(await captureSpreadsheetClipboard(null, () => true), { kind: "unavailable" });
+  assert.deepEqual(await captureSpreadsheetClipboard({}, () => true), { kind: "unavailable" });
+});
+
+test("MIG-0737 U01 clipboard capture: receipt retirement at every async boundary suppresses fallback and raw result", async () => {
+  for (const stage of ["read", "plain:get", "plain:text", "html:get", "html:text", "fallback"]) {
+    for (const reject of [false, true]) {
+      const calls = [];
+      let active = true, release, fail;
+      let entered;
+      const reached = new Promise(resolve => { entered = resolve; });
+      const hold = (label, value) => {
+        calls.push(label);
+        if (label !== stage) return Promise.resolve(value);
+        entered();
+        return new Promise((resolve, reject) => { release = () => resolve(value); fail = () => reject(Error("retired read")); });
+      };
+      const reader = { read: () => hold("read", stage === "fallback" ? [] : [{
+        types: ["text/plain", "text/html"],
+        getType(type) {
+          const name = type === "text/plain" ? "plain" : "html";
+          return hold(name + ":get", { text: () => hold(name + ":text", name + " data") });
+        },
+      }]), readText: () => hold("fallback", "fallback data") };
+      const pending = captureSpreadsheetClipboard(reader, () => active);
+      await reached;
+      active = false;
+      if (reject) fail(); else release();
+      assert.deepEqual(await pending, { kind: "retired" });
+      assert.equal(calls.at(-1), stage, "no later MIME or fallback call");
+    }
+  }
+  assert.deepEqual(await captureSpreadsheetClipboard({
+    async read() { assert.fail("retired receipt must not read"); },
+    async readText() { assert.fail("retired receipt must not fall back"); },
+  }, () => false), { kind: "retired" });
 });
