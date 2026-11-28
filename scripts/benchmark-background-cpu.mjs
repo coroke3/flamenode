@@ -341,6 +341,27 @@ export const jobById = id => JOBS.find(j => j.id === id);
 
 // Canonicalize method arguments before recording AND forwarding. Never let
 // a getter or custom serialization diverge from what the provider sees.
+// Snapshot binary binds once, and forward the same bytes used in the trace.
+// A deferred provider must never see later caller mutations or a forged iterator.
+function canonicalD1TraceBind(value) {
+  if (value === null) return { signature: ["null"], forwarded: value };
+  if (typeof value === "string") return { signature: ["str", value], forwarded: value };
+  if (typeof value === "boolean") return { signature: ["bool", value], forwarded: value };
+  if (typeof value === "number" && Number.isFinite(value))
+    return { signature: ["num", value], forwarded: value };
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
+    const asBuffer = value instanceof ArrayBuffer;
+    const buffer = asBuffer ? value : Object.getOwnPropertyDescriptor(
+      Object.getPrototypeOf(Uint8Array.prototype), "buffer").get.call(value);
+    // Check the intrinsic brand, rejecting shared memory (no stable snapshot)
+    // and forged/proxied buffer objects. The typed-array copy also rejects detachment.
+    Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get.call(buffer);
+    const bytes = new Uint8Array(asBuffer ? new Uint8Array(value) : value);
+    return { signature: ["bytes", [...bytes]], forwarded: asBuffer ? bytes.buffer : bytes };
+  }
+  throw Error("unsupported D1 replay bind type");
+}
+
 function canonicalD1TraceMethodArgs(method, args) {
   if (method === "all" || method === "run") {
     if (args.length !== 0) throw Error("unsupported D1 trace method arguments");
@@ -434,16 +455,7 @@ export function createStrictD1TraceReplay(trace) {
     catch (error) { invalid = true; throw error; }
   };
   const descriptors = new WeakMap();
-  const normalized = value => {
-    if (value === null) return ["null"];
-    if (typeof value === "string") return ["str", value];
-    if (typeof value === "boolean") return ["bool", value];
-    if (typeof value === "number" && Number.isFinite(value)) return ["num", value];
-    if (value instanceof Uint8Array) return ["bytes", [...value]];
-    if (value instanceof ArrayBuffer) return ["bytes", [...new Uint8Array(value)]];
-    return reject("unsupported D1 replay bind type");
-  };
-  const binds = values => guard(() => values.map(normalized));
+  const binds = values => guard(() => values.map(value => canonicalD1TraceBind(value).signature));
   const encoded = value => JSON.stringify(value);
   const step = signature => guard(() => {
     if (invalid) return reject("D1 replay previously invalidated");
@@ -515,15 +527,6 @@ export function createStrictD1TraceRecorder(realDb) {
     try { return fn(); }
     catch (error) { failed = true; throw error; }
   };
-  const normalized = value => {
-    if (value === null) return ["null"];
-    if (typeof value === "string") return ["str", value];
-    if (typeof value === "boolean") return ["bool", value];
-    if (typeof value === "number" && Number.isFinite(value)) return ["num", value];
-    if (value instanceof Uint8Array) return ["bytes", [...value]];
-    if (value instanceof ArrayBuffer) return ["bytes", [...new Uint8Array(value)]];
-    return invalidate("unsupported D1 replay bind type");
-  };
   const record = (request, call) => {
     if (failed) throw Error("D1 trace recording already invalid");
     if (trace.length >= 2000) return invalidate("D1 trace recording exhausted");
@@ -571,8 +574,9 @@ export function createStrictD1TraceRecorder(realDb) {
     const stmt = Object.freeze({
       bind(...values) {
         return guard(() => {
-          const binds = values.map(normalized); // reject before provider I/O
-          return prepared(sql, binds, original.bind(...values));
+          const canonical = values.map(canonicalD1TraceBind); // reject before provider I/O
+          const binds = canonical.map(value => value.signature);
+          return prepared(sql, binds, original.bind(...canonical.map(value => value.forwarded)));
         });
       },
       first(...args) { return invoke("first", args); },

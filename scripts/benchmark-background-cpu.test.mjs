@@ -822,3 +822,85 @@ test("MIG-0610 T00: unsuccessful or malformed D1 result receipts invalidate reco
     replay.assertExhausted();
   }
 });
+
+
+test("MIG-0610 T00: binary binds snapshot exact bytes and never forward caller-owned storage", async () => {
+  const received = [];
+  const bytes = value => Array.from(value instanceof ArrayBuffer ? new Uint8Array(value) : value);
+  const statement = (sql, values = []) => ({
+    bind(...args) { received.push(args); return statement(sql, args); },
+    async first() { return { bytes: bytes(values[0]) }; },
+    async run() { return { success: true, results: [{ bytes: bytes(values[0]) }] }; },
+  });
+  const provider = { prepare: sql => statement(sql),
+    async batch(stmts) { return Promise.all(stmts.map(s => s.run())); },
+    async exec() { return {}; },
+  };
+  const sql = "SELECT ?";
+  const make = [
+    () => new Uint8Array([0, 255, 37]),
+    () => new Uint8Array([91, 0, 255, 37, 92]).subarray(1, 4),
+    () => new Uint8Array([0, 255, 37]).buffer,
+  ];
+  const want = [0, 255, 37];
+  for (const makeValue of make) {
+    for (const method of ["first", "batch"]) {
+      const value = makeValue();
+      const rec = createStrictD1TraceRecorder(provider);
+      const s = rec.db.prepare(sql).bind(value);
+      const forwarded = received.at(-1)[0];
+      assert.equal(forwarded === value, false, "provider gets isolated storage");
+      assert.equal(forwarded instanceof ArrayBuffer, value instanceof ArrayBuffer);
+      assert.deepEqual(bytes(forwarded), want);
+      (value instanceof ArrayBuffer ? new Uint8Array(value) : value).fill(99);
+      const invoke = (db, stmt) => method === "first" ? stmt.first() : db.batch([stmt]);
+      const expected = method === "first" ? { bytes: want } : [{ success: true, results: [{ bytes: want }] }];
+      assert.deepEqual(await invoke(rec.db, s), expected);
+      const trace = rec.snapshot();
+      const signature = method === "first" ? trace[0].request.binds : trace[0].request.statements[0].binds;
+      assert.deepEqual(signature, [["bytes", want]]);
+      const replay = createStrictD1TraceReplay(trace);
+      const input = makeValue();
+      const prepared = replay.db.prepare(sql).bind(input);
+      (input instanceof ArrayBuffer ? new Uint8Array(input) : input).fill(17);
+      assert.deepEqual(await invoke(replay.db, prepared), expected);
+      replay.assertExhausted();
+    }
+  }
+
+  let iteratorCalls = 0;
+  const forged = new Uint8Array(want);
+  forged[Symbol.iterator] = function* () { iteratorCalls++; yield 9; };
+  // A caller-defined iterator is not the bytes a D1 BLOB actually contains.
+  const rec = createStrictD1TraceRecorder(provider);
+  assert.deepEqual(await rec.db.prepare(sql).bind(forged).first(), { bytes: want });
+  assert.deepEqual(rec.snapshot()[0].request.binds, [["bytes", want]]);
+  const replay = createStrictD1TraceReplay(rec.snapshot());
+  assert.deepEqual(await replay.db.prepare(sql).bind(forged).first(), { bytes: want });
+  replay.assertExhausted();
+  assert.equal(iteratorCalls, 0);
+
+  for (const value of [new Uint8Array(0), new ArrayBuffer(0)]) {
+    const rec = createStrictD1TraceRecorder(provider);
+    assert.deepEqual(await rec.db.prepare(sql).bind(value).first(), { bytes: [] });
+    const replay = createStrictD1TraceReplay(rec.snapshot());
+    assert.deepEqual(await replay.db.prepare(sql).bind(value).first(), { bytes: [] });
+    replay.assertExhausted();
+  }
+
+  const bad = [new Proxy(new Uint8Array([1]), {}), new Proxy(new ArrayBuffer(1), {}),
+    Object.create(Uint8Array.prototype), Object.create(ArrayBuffer.prototype)];
+  if (typeof SharedArrayBuffer === "function") {
+    bad.push(new Uint8Array(new SharedArrayBuffer(1)));
+  }
+  for (const value of bad) {
+    const before = received.length;
+    const rec = createStrictD1TraceRecorder(provider);
+    assert.throws(() => rec.db.prepare(sql).bind(value));
+    assert.equal(received.length, before, "invalid binary must not reach provider bind");
+    assert.throws(() => rec.snapshot(), /incomplete or failed/);
+    const r = createStrictD1TraceReplay([]);
+    assert.throws(() => r.db.prepare(sql).bind(value));
+    assert.throws(() => r.assertExhausted(), /invalidated/);
+  }
+});
