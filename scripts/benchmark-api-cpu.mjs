@@ -353,6 +353,8 @@ export function requireInspectorResult(reply, method) {
 export function summarizeCpuProfile(profile) {
   const invalid = () => { throw new Error("CPU profiler returned malformed profile"); };
   if (!profile || typeof profile !== "object" || Array.isArray(profile)
+    || !Number.isSafeInteger(profile.startTime) || profile.startTime < 0
+    || !Number.isSafeInteger(profile.endTime) || profile.endTime < profile.startTime
     || !Array.isArray(profile.nodes) || !Array.isArray(profile.samples)
     || !Array.isArray(profile.timeDeltas) || profile.samples.length === 0
     || profile.samples.length !== profile.timeDeltas.length) invalid();
@@ -368,11 +370,15 @@ export function summarizeCpuProfile(profile) {
 
   let busyMs = 0;
   let maxDeltaMs = 0;
+  // CDP timestamps/deltas are microseconds. A trailing unsampled interval is
+  // allowed, but the received deltas must never exceed the profile lifetime.
+  let remainingUs = profile.endTime - profile.startTime;
   for (let i = 0; i < profile.samples.length; i += 1) {
     const sampleId = profile.samples[i];
     const deltaUs = profile.timeDeltas[i];
     if (!Number.isSafeInteger(sampleId) || sampleId < 1 || !functionById.has(sampleId)
-      || typeof deltaUs !== "number" || !Number.isFinite(deltaUs) || deltaUs < 0) invalid();
+      || !Number.isSafeInteger(deltaUs) || deltaUs < 0 || deltaUs > remainingUs) invalid();
+    remainingUs -= deltaUs;
     const deltaMs = deltaUs / 1000;
     if (!Number.isFinite(deltaMs)) invalid();
     // Validate idle deltas too; only non-idle work contributes to busy time/resolution.

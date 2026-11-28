@@ -4478,6 +4478,7 @@ test("MIG-0639: ordered GET/playlist/HEAD replay preserves changed or missing ET
 test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () => {
   assert.deepEqual(requireInspectorResult({ id: 1, result: {} }, "Profiler.start"), {});
   const validProfile = {
+    startTime: 100, endTime: 10_100,
     nodes: [
       { id: 1, callFrame: { functionName: "(idle)" } },
       { id: 2, callFrame: { functionName: "handler" } },
@@ -4488,11 +4489,13 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
   const stopped = requireInspectorResult({ id: 2, result: { profile: validProfile } }, "Profiler.stop");
   assert.deepEqual(summarizeCpuProfile(stopped.profile), { busyMs: 5, maxDeltaMs: 3 });
   assert.deepEqual(summarizeCpuProfile({
+    startTime: 0, endTime: 1100,
     nodes: [{ id: 1, callFrame: { functionName: "(idle)" } }],
     samples: [1],
     timeDeltas: [1000],
   }), { busyMs: 0, maxDeltaMs: 0 }, "a complete idle-only profile remains a valid zero-work receipt");
   assert.deepEqual(summarizeCpuProfile({
+    startTime: 100, endTime: 100,
     nodes: [{ id: 1, callFrame: { functionName: "handler" } }],
     samples: [1],
     timeDeltas: [0],
@@ -4532,9 +4535,31 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
     },
   ];
   for (const profile of invalidProfiles) {
-    assert.throws(() => summarizeCpuProfile(profile), /CPU profiler returned malformed profile/);
+    const receipt = profile === null ? null : { startTime: 100, endTime: 10_100, ...profile };
+    assert.throws(() => summarizeCpuProfile(receipt), /CPU profiler returned malformed profile/);
+  }
+  // CDP may stop between samples. Preserve busy-time math and the valid
+  // trailing interval; do not accept an impossible total, even if idle.
+  for (const gap of [0, 1, 1000, 100_000]) {
+    assert.deepEqual(summarizeCpuProfile({ ...validProfile, endTime: validProfile.endTime + gap }),
+      { busyMs: 5, maxDeltaMs: 3 });
+  }
+  assert.deepEqual(summarizeCpuProfile({ ...validProfile,
+    startTime: Number.MAX_SAFE_INTEGER - 10_000, endTime: Number.MAX_SAFE_INTEGER,
+  }), { busyMs: 5, maxDeltaMs: 3 });
+  for (const fault of [
+    { startTime: undefined }, { endTime: undefined }, { startTime: null }, { endTime: null },
+    { startTime: "100" }, { endTime: "10100" }, { startTime: NaN }, { endTime: Infinity },
+    { startTime: -1 }, { endTime: -1 }, { startTime: 100.5 }, { endTime: 10100.5 },
+    { endTime: Number.MAX_SAFE_INTEGER + 1 }, { startTime: 10_101 },
+    { endTime: 10_099 }, { endTime: 100 },
+    { timeDeltas: [10_001, 0, 0] }, { timeDeltas: [5000, 2000.5, 2999] },
+    { timeDeltas: [5000, 2000, Number.MAX_SAFE_INTEGER + 1] },
+  ]) {
+    assert.throws(() => summarizeCpuProfile({ ...validProfile, ...fault }), /CPU profiler returned malformed profile/);
   }
   const overflowProfile = {
+    startTime: 0, endTime: Number.MAX_SAFE_INTEGER,
     nodes: [node],
     samples: Array(1100).fill(1),
     timeDeltas: Array(1100).fill(Number.MAX_VALUE),
