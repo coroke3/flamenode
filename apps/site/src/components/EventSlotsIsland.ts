@@ -1,4 +1,5 @@
 import React from "react";
+import { flushSync } from "react-dom";
 import { EventSlotsView, type EventSlotsViewModel } from "@flamenode/ui";
 import type { EventIslandDetail } from "../lib/eventDetail.ts";
 import { buildEventSlotsModel, type SlotsLivePhase } from "../lib/eventSlots.ts";
@@ -36,6 +37,9 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
   const [phase, setPhase] = React.useState<SlotsLivePhase>("loading");
   const [live, setLive] = React.useState<LiveSlots | null>(null);
   const [stalePublicNotice, setStalePublicNotice] = React.useState(false);
+  // A restored page needs a new public baseline before any private viewer.
+  const [viewerReady, setViewerReady] = React.useState(false);
+  const pageSuspended = React.useRef(false);
   // RH-014 is a snapshot of per-viewer ownership, NOT a permanent claim for
   // a slot ID. A subsequent RH-020 success can mean that the slot was released
   // and reserved by another account without changing the public layout.
@@ -55,6 +59,7 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
     // RH-014 fetched during that failed initial poll.
     let hasSettledPublicRead = false;
     const load = async (refreshViewerOnSuccess = true): Promise<boolean> => {
+      if (pageSuspended.current || controller.signal.aborted) return false;
       const request = ++latestRequest;
       activeRequestController?.abort();
       setNow(Math.floor(Date.now() / 1000));
@@ -85,11 +90,12 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
         controller.signal.removeEventListener("abort", abortOnUnmount);
         if (activeRequestController === requestController) activeRequestController = null;
       }
-      if (controller.signal.aborted || request !== latestRequest) return false;
+      if (controller.signal.aborted || pageSuspended.current || request !== latestRequest) return false;
       if (result) {
         setLive(result);
         setPhase("ready");
         setStalePublicNotice(false);
+        setViewerReady(true);
         // A first *completed* public read does not duplicate RH-014.
         // Success after ANY preceding completed attempt (including 503) must
         // invalidate that prior identity snapshot before showing ownership.
@@ -108,9 +114,32 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
     };
     const refreshPublicRequest = () => load(false);
     publicRefreshRef.current = refreshPublicRequest;
+    const retireBaseline = () => {
+      latestRequest++;
+      activeRequestController?.abort();
+      setViewerReady(false);
+      // Keep the previous public grid, explicitly marked stale; never retain
+      // its private Viewer while awaiting the restored RH-020 baseline.
+      setStalePublicNotice(true);
+    };
+    const onPageHide = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      pageSuspended.current = true;
+      flushSync(retireBaseline);
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      pageSuspended.current = false;
+      flushSync(retireBaseline);
+      void load();
+    };
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
     void load();
     const timer = window.setInterval(() => void load(), REFRESH_MS);
     return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
       controller.abort();
       activeRequestController?.abort();
       if (publicRefreshRef.current === refreshPublicRequest) publicRefreshRef.current = null;
@@ -131,7 +160,7 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
   return React.createElement(
     IslandWrapper,
     null,
-    phase === "ready"
+    phase === "ready" && viewerReady
       ? React.createElement(
           EventSlotsViewerIsland,
           {
@@ -171,7 +200,8 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
             return React.createElement(EventSlotsView, { model: displayedModel });
           },
         )
-      : React.createElement(EventSlotsView, { model }),
+      : React.createElement(EventSlotsView, { model: stalePublicNotice && phase === "ready"
+          ? { ...model, stalePublicNotice: true } : model }),
   );}
 
 export default EventSlotsIsland;

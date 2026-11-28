@@ -1410,6 +1410,115 @@ test("MIG-0514 U03b: reused Island never leaks previous event slots or private o
   }
 });
 
+
+test("MIG-0514 U03n: BFCache parent requires a fresh public baseline before remounting RH-014", { skip: skipUi }, async () => {
+  const detail = detailOf("autumn-collab-2026");
+  const props = { detail, builtAt: NOW };
+  const oldFetch = globalThis.fetch, oldInterval = dom.window.setInterval, oldClear = dom.window.clearInterval;
+  const timerId = 79_518;
+  let poll = null;
+  dom.window.setInterval = function (fn, delay, ...args) {
+    if (delay === 30_000) { poll = () => fn(...args); return timerId; }
+    return oldInterval.call(this, fn, delay, ...args);
+  };
+  dom.window.clearInterval = function (id) {
+    if (id === timerId) return;
+    return oldClear.call(this, id);
+  };
+  const publicReads = [], privateReads = [];
+  globalThis.fetch = (url, init) => new Promise(resolve => {
+    (String(url).endsWith("/viewer-overlay") ? privateReads : publicReads).push({resolve, signal:init.signal});
+  });
+  const transition = (type, persisted) => {
+    const event = new dom.window.Event(type);
+    Object.defineProperty(event, "persisted", {value:persisted});
+    dom.window.dispatchEvent(event);
+  };
+  const resolvePublic = (request, name) => request.resolve({ok:true,json:async()=>({slots:[
+    {id:"s1",status:"reserved",display_name:name},
+    {id:"s2",status:"available"},{id:"s3",status:"available"},{id:"s4",status:"available"}
+  ]})});
+  const resolvePrivate = (request, owned, notice) => request.resolve({ok:true,json:async()=>({
+    loggedIn:true,authUnavailable:false,isBanned:false,needsTermsAcceptance:false,
+    canReserveSlot:true,canPost:true,operatorOverrideAllowed:false,viewerXId:null,viewerXIdNotice:notice,
+    slots:[{id:"s1",viewer_relation:owned?"unassigned":"none",is_owned_by_viewer:owned}]
+  })});
+  const container = mount();
+  let root;
+  try {
+    await act(async()=>{root=createRoot(container);root.render(h(EventSlotsIsland,props));});
+    assert.equal(publicReads.length,1);
+    assert.equal(privateReads.length,0);
+    // No child exists yet: pagehide must still fence the first public response.
+    await act(async()=>{transition("pagehide",true);assert.equal(publicReads[0].signal.aborted,true);});
+    await act(async()=>resolvePublic(publicReads[0],"期限切れの公開枠"));
+    await settle();
+    await act(async()=>poll());
+    assert.equal(publicReads.length,1);
+    assert.equal(privateReads.length,0);
+    assert.ok(!text(container).includes("期限切れの公開枠"));
+    await act(async()=>transition("pageshow",true));
+    assert.equal(publicReads.length,2);
+    assert.equal(privateReads.length,0);
+    await act(async()=>resolvePublic(publicReads[1],"旧公開枠"));
+    await settle();
+    assert.equal(privateReads.length,1);
+    await act(async()=>resolvePrivate(privateReads[0],true,"旧利用者通知"));
+    await settle();
+    assert.equal(container.querySelectorAll(".sl.mine").length,1);
+    assert.ok(text(container).includes("旧利用者通知"));
+    await act(async()=>{transition("pagehide",false);transition("pageshow",false);});
+    assert.equal(publicReads.length,2);
+    assert.equal(privateReads.length,1);
+    assert.equal(container.querySelectorAll(".sl.mine").length,1);
+    // With a mounted child, suspend the public poll as well as the private UI.
+    await act(async()=>poll());
+    assert.equal(publicReads.length,3);
+    await act(async()=>{
+      transition("pagehide",true);
+      assert.equal(publicReads[2].signal.aborted,true);
+      assert.equal(container.querySelectorAll(".sl.mine").length,0);
+      assert.ok(!text(container).includes("旧利用者通知"));
+      assert.ok(text(container).includes("前回取得した枠情報"));
+    });
+    await act(async()=>resolvePublic(publicReads[2],"遅延した公開枠"));
+    await settle();
+    await act(async()=>poll());
+    assert.equal(publicReads.length,3);
+    assert.equal(privateReads.length,1);
+    assert.ok(!text(container).includes("遅延した公開枠"));
+    await act(async()=>transition("pageshow",true));
+    assert.equal(publicReads.length,4);
+    assert.equal(privateReads.length,1);
+    await act(async()=>publicReads[3].resolve({ok:false,status:503}));
+    await settle();
+    assert.equal(privateReads.length,1,"failed restored baseline cannot remount private viewer");
+    assert.equal(container.querySelectorAll(".sl.mine").length,0);
+    assert.ok(text(container).includes("旧公開枠"));
+    assert.ok(text(container).includes("前回取得した枠情報"));
+    await act(async()=>poll());
+    assert.equal(publicReads.length,5);
+    await act(async()=>resolvePublic(publicReads[4],"新公開枠"));
+    await settle();
+    assert.equal(privateReads.length,2);
+    assert.ok(text(container).includes("新公開枠"));
+    assert.ok(!text(container).includes("旧公開枠"));
+    assert.equal(container.querySelectorAll(".sl.mine").length,0);
+    await act(async()=>resolvePrivate(privateReads[1],false,"新利用者通知"));
+    await settle();
+    assert.ok(text(container).includes("新利用者通知"));
+    assert.equal(container.querySelectorAll(".sl.mine").length,0);
+    assert.equal(container.querySelectorAll("button").length,0);
+    await act(async()=>root.render(null));
+    transition("pageshow",true);
+    assert.equal(publicReads.length,5);
+  } finally {
+    if(root) await act(async()=>root.unmount());
+    globalThis.fetch=oldFetch;dom.window.setInterval=oldInterval;dom.window.clearInterval=oldClear;
+    container.remove();
+  }
+});
+
 test("Island /event/[id]/release: list on the server, mode follows the URL hash like CURRENT", { skip: skipUi }, async () => {
   const model = buildEventReleaseModel(data.releases.get("autumn-collab-2026"));
   dom.reconfigure({ url: "https://flamenode.net/event/autumn-collab-2026/release" });
