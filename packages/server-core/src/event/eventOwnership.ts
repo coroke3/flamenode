@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import type { ServerCoreDb } from "../db.ts";
 import { eventStaff } from "@flamenode/db/schema";
@@ -6,7 +6,7 @@ import {
   countOwnerRoleLinksForXUser,
   getApprovedLinkedXUserIds,
 } from "../auth/approvedX.ts";
-import { mutateWithAudit } from "../audit/mutate.ts";
+import { assertCondition, mutateWithAudit } from "../audit/mutate.ts";
 import type { WriteAuditLogInput } from "../audit/types.ts";
 import { generateId } from "../id.ts";
 import {
@@ -795,6 +795,36 @@ export async function buildReplaceEventStaffWithProtection(args: {
   return { afterRows, mutationStatements, expectedMutationChanges, audits };
 }
 
+// SEC-933 transfer-only candidate: compare the audited before-image in the
+// same atomic batch, before either row is modified. Raw TEXT byte equality
+// prevents a decoded or collation-equal value from standing in for a different
+// stored snapshot. Non-round-trippable legacy values fail closed.
+function transferSnapshotMatches(row: EventStaffRow): SQL {
+  const textMatch = (column: SQLWrapper, value: unknown): SQL =>
+    value === null ? sql`${column} IS NULL` :
+      typeof value === "string"
+        ? sql`typeof(${column}) = 'text' AND CAST(${column} AS BLOB) = CAST(${value} AS BLOB)`
+        : sql`0 = 1`;
+  const integerMatch = (column: SQLWrapper, value: unknown): SQL =>
+    value === null ? sql`${column} IS NULL` :
+      typeof value === "number" && Number.isSafeInteger(value)
+        ? sql`typeof(${column}) = 'integer' AND ${column} IS ${value}`
+        : sql`0 = 1`;
+  return sql`(${sql.join([
+    textMatch(eventStaff.id, row.id),
+    textMatch(eventStaff.event_id, row.event_id),
+    textMatch(eventStaff.x_user_id, row.x_user_id),
+    textMatch(eventStaff.display_name, row.display_name),
+    textMatch(eventStaff.permission_preset, row.permission_preset),
+    textMatch(eventStaff.custom_permission_keys_json, row.custom_permission_keys_json),
+    integerMatch(eventStaff.is_public, row.is_public),
+    textMatch(eventStaff.public_role_label, row.public_role_label),
+    textMatch(eventStaff.approved_by_auth_user_id, row.approved_by_auth_user_id),
+    integerMatch(eventStaff.approved_at, row.approved_at),
+    integerMatch(eventStaff.created_at, row.created_at),
+    integerMatch(eventStaff.updated_at, row.updated_at),
+  ], sql` AND `)})`;
+}
 export async function transferEventOwnership(args: {
   db: ServerCoreDb;
   eventId: string;
@@ -859,6 +889,12 @@ export async function transferEventOwnership(args: {
   await assertOperableOwnerX(args.db, afterTo.x_user_id);
 
   await mutateWithAudit(args.db, {
+    preMutationAssertions: [args.db.run(assertCondition(sql`
+      (SELECT COUNT(*) FROM event_staff
+        WHERE event_id = ${args.eventId}
+          AND id IN (${args.fromStaffId}, ${args.toStaffId})
+          AND (${transferSnapshotMatches(from!)} OR ${transferSnapshotMatches(to!)})) = 2
+    `))],
     mutationStatements: [args.db.run(sql`
       UPDATE event_staff
       SET permission_preset = CASE

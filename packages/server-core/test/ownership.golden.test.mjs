@@ -10,6 +10,7 @@ import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import * as schema from "@flamenode/db/schema";
 import {
   deleteEventStaffWithProtection,
+  transferEventOwnership,
   LAST_OWNER_ERROR,
   operableOwnerXSql,
   remainingOperableEventOwnerSql,
@@ -256,4 +257,81 @@ test("T01: SQL guard rejects removing the last owner when the other owner vanish
   assert.equal(stats.batches, 1);
   assert.ok(staffRow(sqlite, "staff-1"), "last owner row must survive");
   assert.equal(auditCount(sqlite), 0);
+});
+
+// SEC-933: actual shared core + migrated SQLite via the existing Drizzle D1
+// harness. The competing write happens immediately before the atomic batch.
+const transferRawSnapshot = (sqlite) => {
+  const fields = ["id", "event_id", "x_user_id", "display_name", "permission_preset",
+    "custom_permission_keys_json", "is_public", "public_role_label",
+    "approved_by_auth_user_id", "approved_at", "created_at", "updated_at"];
+  const projection = fields.flatMap((field) => [
+    "typeof(" + field + ") AS " + field + "_type",
+    "hex(CAST(" + field + " AS BLOB)) AS " + field + "_bytes",
+  ]).join(", ");
+  return sqlite.prepare("SELECT " + projection + " FROM event_staff ORDER BY id").all();
+};
+
+function transferWorld(beforeBatch) {
+  const world = staffWorld({ owners: ["x_alice", "x_bob"], beforeBatch });
+  world.sqlite.exec("UPDATE event_staff SET permission_preset='reviewer', is_public=1, public_role_label='Reviewer', approved_by_auth_user_id='admin-1', approved_at=" + NOW + " WHERE id='staff-2'");
+  world.sqlite.exec("INSERT INTO x_users (id, x_name, approval_status) VALUES ('x_pending','Pending','pending')");
+  return world;
+}
+
+const transferArgs = (db) => ({
+  db, eventId: "evt-1", fromStaffId: "staff-1", toStaffId: "staff-2",
+  actorUserId: "admin-1", reason: "SEC-933 regression", confirmText: "TRANSFER evt-1", now: NOW,
+});
+
+test("SEC-933: unchanged same-second transfer commits both rows and two audit records", async () => {
+  const { sqlite, db, stats } = transferWorld();
+  try {
+    const receipt = await transferEventOwnership(transferArgs(db));
+    assert.ok(receipt.transferRunId);
+    assert.equal(stats.batches, 1);
+    assert.equal(staffRow(sqlite, "staff-1").permission_preset, "manager");
+    assert.equal(staffRow(sqlite, "staff-2").permission_preset, "owner");
+    assert.equal(staffRow(sqlite, "staff-2").x_user_id, "x_bob");
+    assert.equal(staffRow(sqlite, "staff-2").public_role_label, "Reviewer");
+    assert.equal(auditCount(sqlite), 2);
+  } finally { sqlite.close(); }
+});
+
+test("SEC-933: audited transfer rejects same-second stale snapshots and keeps the competing write", async () => {
+  const cases = [
+    ["target X", "UPDATE event_staff SET x_user_id='x_pending' WHERE id='staff-2'"],
+    ["target name", "UPDATE event_staff SET display_name='BOB' WHERE id='staff-2'"],
+    ["source name", "UPDATE event_staff SET display_name='ALICE' WHERE id='staff-1'"],
+    ["target preset", "UPDATE event_staff SET permission_preset='custom' WHERE id='staff-2'"],
+    ["custom null vs empty", "UPDATE event_staff SET custom_permission_keys_json='' WHERE id='staff-2'"],
+    ["public flag", "UPDATE event_staff SET is_public=0 WHERE id='staff-2'"],
+    ["public label", "UPDATE event_staff SET public_role_label=NULL WHERE id='staff-2'"],
+    ["approver", "UPDATE event_staff SET approved_by_auth_user_id=NULL WHERE id='staff-2'"],
+    ["approval time", "UPDATE event_staff SET approved_at=approved_at+1 WHERE id='staff-2'"],
+    ["creation time", "UPDATE event_staff SET created_at=created_at-1 WHERE id='staff-2'"],
+    ["same-byte BLOB", "UPDATE event_staff SET display_name=CAST(display_name AS BLOB) WHERE id='staff-2'"],
+    ["malformed TEXT", "UPDATE event_staff SET display_name=CAST(X'426F6280' AS TEXT) WHERE id='staff-2'"],
+    ["NUL suffix", "UPDATE event_staff SET display_name=display_name||char(0)||'x' WHERE id='staff-2'"],
+    ["REAL numeric", "UPDATE event_staff SET is_public=1.5 WHERE id='staff-2'"],
+    ["later timestamp", "UPDATE event_staff SET updated_at=updated_at+1 WHERE id='staff-2'"],
+    ["deleted target", "DELETE FROM event_staff WHERE id='staff-2'"],
+    ["revoked target", "UPDATE x_users SET approval_status='pending' WHERE id='x_bob'"],
+    ["removed owner link", "DELETE FROM x_user_account_links WHERE x_user_id='x_bob'"],
+  ];
+  for (const [name, competingSql] of cases) {
+    let competingSnapshot;
+    const { sqlite, db, stats } = transferWorld((s) => {
+      s.exec(competingSql);
+      competingSnapshot = transferRawSnapshot(s);
+    });
+    try {
+      await assert.rejects(transferEventOwnership(transferArgs(db)), name);
+      assert.equal(stats.batches, 1, name);
+      assert.ok(competingSnapshot, name);
+      assert.deepEqual(transferRawSnapshot(sqlite), competingSnapshot, name);
+      assert.equal(staffRow(sqlite, "staff-1").permission_preset, "owner", name);
+      assert.equal(auditCount(sqlite), 0, name);
+    } finally { sqlite.close(); }
+  }
 });
