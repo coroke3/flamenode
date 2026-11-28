@@ -31,7 +31,7 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
   const hitKey = "public:degraded_circuit:hit_streak";
   const missKey = "public:degraded_circuit:miss:1";
   const values = new Map([[missKey, String(initial)], [hitKey, "2"]]);
-  const writes = [], warnings = [], writeTimes = [], rateViolations = [];
+  const writes = [], warnings = [], writeTimes = [], rateViolations = [], reads = [];
   const expirations = new Map();
   let gate = null;
   let gatedOp = null, gatedKey = null;
@@ -57,6 +57,7 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
   }
   const kv = {
     async get(key) {
+      reads.push(key);
       if (now >= (expirations.get(key) ?? Infinity)) values.delete(key);
       const value = values.get(key) ?? null;
       await pauseIfSelected("get", key);
@@ -93,7 +94,7 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
     }, {
       warn(message) { warnings.push(JSON.parse(message)); if (badLogger) throw new Error("logger"); },
     });
-  return { ...api, values, writes, warnings, writeTimes, rateViolations, openKey, hitKey, missKey,
+  return { ...api, values, writes, warnings, writeTimes, rateViolations, reads, openKey, hitKey, missKey,
     get: key => kv.get(key),
     tick(ms) { now += ms; }, now: () => now,
     replaceRemoteMarker(present) {
@@ -756,6 +757,100 @@ function registerTests(test, equal, runtime) {
     equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length, 1);
     equal(f.rateViolations.length, 0);
   });
+  for (const observations of ["HHH", "HHMH", "HMHH", "HMHMH"]) {
+    test("SEC-798: strict consecutive recovery " + observations, async () => {
+      const f = make({initial:0});
+      f.values.set(f.openKey, "1");
+      equal(await f.isOpen(), true);
+      let streak = 0;
+      for (const observation of observations) {
+        if (observation === "H") { await f.hit(); streak += 1; }
+        else {
+          const beforeReads = f.reads.length, beforeWrites = f.writes.length;
+          await f.miss(f.now()); streak = 0;
+          equal(f.reads.length, beforeReads);
+          equal(f.writes.length, beforeWrites);
+        }
+        equal(f.values.has(f.openKey), streak < 3);
+      }
+      if (streak < 3) {
+        for (let i = streak; i < 3; i++) await f.hit();
+      }
+      equal(f.values.has(f.openKey), false);
+      equal(f.rateViolations.length, 0);
+    });
+  }
+  for (const op of ["get", "put"]) {
+    test("SEC-798: later miss breaks recovery during counter " + op, async () => {
+      const f = make({initial:0});
+      f.values.set(f.openKey, "1");
+      equal(await f.isOpen(), true);
+      f.seed({bucket:1,observed:1,pending:1,lastFlushAt:-Infinity});
+      const pause = f.pause(op, op === "get" ? f.openKey : f.missKey);
+      const flushing = f.miss(f.now());
+      await pause.started;
+      await f.hit(); await f.hit(); await f.miss(f.now()); await f.hit();
+      pause.resume(); await flushing;
+      equal(f.values.has(f.openKey), true);
+      equal(f.values.get(f.missKey), "1");
+      await f.hit();
+      equal(f.values.has(f.openKey), true);
+      await f.hit();
+      equal(f.values.has(f.openKey), false);
+      equal(f.rateViolations.length, 0);
+    });
+    test("SEC-798: later miss breaks recovery during marker repair " + op, async () => {
+      const f = make({fault:"marker"});
+      await f.miss(f.now());
+      f.tick(1000);
+      const pause = f.pause(op, f.openKey);
+      const repairing = f.miss(f.now());
+      await pause.started;
+      await f.hit(); await f.hit(); await f.miss(f.now()); await f.hit();
+      pause.resume(); await repairing;
+      equal(f.values.has(f.openKey), true);
+      await f.hit();
+      equal(f.values.has(f.openKey), true);
+      await f.hit();
+      equal(f.values.has(f.openKey), false);
+      equal(f.rateViolations.length, 0);
+    });
+  }
+  for (const phase of ["get", "wait"]) {
+    for (const postMissHits of [0,1,3]) {
+      test("SEC-798: miss invalidates close " + phase + "/" + postMissHits, async () => {
+        const f = make();
+        await f.miss(f.now());
+        await f.hit(); await f.hit();
+        const pause = f.pause(phase, f.openKey);
+        const closing = f.hit();
+        await pause.started;
+        await f.miss(f.now());
+        for (let i=0;i<postMissHits;i++) await f.hit();
+        pause.resume(); await closing;
+        equal(f.values.has(f.openKey), postMissHits < 3);
+        equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length, postMissHits === 3 ? 1 : 0);
+        if (postMissHits < 3) {
+          for (let i=postMissHits;i<3;i++) await f.hit();
+        }
+        equal(f.values.has(f.openKey), false);
+        equal(f.rateViolations.length, 0);
+      });
+    }
+  }
+  test("SEC-798: delayed observation before current OPEN cannot reset recovery", async () => {
+    const f = make({initial:0});
+    const old = f.now();
+    f.tick(1000);
+    f.values.set(f.openKey,"1");
+    equal(await f.isOpen(),true);
+    await f.hit(); await f.hit();
+    await f.miss(old);
+    await f.hit();
+    equal(f.values.has(f.openKey),false);
+    equal(f.rateViolations.length,0);
+  });
+
 }
 
 registerTests(test, assert.equal, runtime);

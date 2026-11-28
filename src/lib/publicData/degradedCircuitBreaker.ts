@@ -53,6 +53,10 @@ let openRepairInFlight = false;
 let hitCloseInFlight = false;
 // Reject stale probe receipts after a newer local transition.
 let circuitRevision = 0;
+// OPEN recovery is isolate-local. A valid intervening miss invalidates an
+// earned close without invalidating the independently acknowledged miss counter.
+let recoveryMissRevision = 0;
+let openSince = 0;
 
 let localCircuitState: {
   open: boolean;
@@ -68,6 +72,7 @@ let localCircuitState: {
 
 function markCircuitOpen(nowMs: number, preserveHits = false): void {
   circuitRevision += 1;
+  if (!localCircuitState.open || nowMs >= localCircuitState.openUntil) openSince = nowMs;
   localCircuitState.open = true;
   localCircuitState.openUntil = nowMs + DEGRADED_CIRCUIT_OPEN_TTL_SEC * 1_000;
   if (!preserveHits) localCircuitState.hitStreak = 0;
@@ -76,6 +81,7 @@ function markCircuitOpen(nowMs: number, preserveHits = false): void {
 function markCircuitClosed(nowMs: number): void {
   circuitRevision += 1;
   localCircuitState.open = false;
+  openSince = 0;
   localCircuitState.openUntil = 0;
   localCircuitState.hitStreak = 0;
   localCircuitState.lastKvProbeAt = nowMs;
@@ -97,7 +103,7 @@ async function putOpenMarkerIfNeeded(
   kv: KVNamespace,
   nowMs: number,
   expiresAt = Number.POSITIVE_INFINITY,
-  priorHitStreak?: number,
+  preserveOpenHits = false,
 ): Promise<number | null> {
   const key = degradedCircuitOpenKey();
   const revision = circuitRevision;
@@ -105,11 +111,9 @@ async function putOpenMarkerIfNeeded(
   // marker GET. Keep those hits if we actually refresh the same generation.
   // Ordinary OPEN repair retains its existing hit-preservation behavior.
   const markOpenFromReceipt = (at: number): void => {
-    const earnedHits = priorHitStreak === undefined
-      ? null
-      : Math.max(0, localCircuitState.hitStreak - priorHitStreak);
-    markCircuitOpen(at, openRepair !== null);
-    if (earnedHits !== null) localCircuitState.hitStreak = earnedHits;
+    // The observed miss reset the streak synchronously before I/O. Preserve
+    // only the current streak, including a later miss's own reset.
+    markCircuitOpen(at, openRepair !== null || preserveOpenHits);
   };
   if (Date.now() >= expiresAt || revision !== circuitRevision) {
     throw new Error("degraded circuit repair expired");
@@ -328,7 +332,6 @@ async function flushMissCount(
   acknowledge: () => void,
 ): Promise<void> {
   const readRevision = circuitRevision;
-  const priorHitStreak = localCircuitState.hitStreak;
   const wasOpen = localCircuitState.open && nowMs < localCircuitState.openUntil;
   const remoteOpen = (await kv.get(degradedCircuitOpenKey())) === "1";
   if (currentDegradedCircuitMinuteBucket(Date.now()) !== bucket) return;
@@ -338,13 +341,9 @@ async function flushMissCount(
     if (remoteOpen) {
       // The miss resets hits from before this read, but not hits earned
       // against the same unexpired OPEN while its marker read was pending.
-      const earnedHits = wasOpen && Date.now() < localCircuitState.openUntil
-        ? Math.max(0, localCircuitState.hitStreak - priorHitStreak)
-        : 0;
-      markCircuitOpen(nowMs);
-      localCircuitState.hitStreak = earnedHits;
+      markCircuitOpen(nowMs, wasOpen && Date.now() < localCircuitState.openUntil);
     } else if (localCircuitState.open && nowMs < localCircuitState.openUntil) {
-      await putOpenMarkerIfNeeded(kv, nowMs, localCircuitState.openUntil, priorHitStreak);
+      await putOpenMarkerIfNeeded(kv, nowMs, localCircuitState.openUntil, wasOpen);
     } else {
       markCircuitClosed(nowMs);
     }
@@ -446,6 +445,14 @@ export async function recordDegradedCircuitR2Miss(
     // A queued waitUntil callback can arrive after its observation window.
     // Expire it rather than replacing a newer bucket or reviving old counts.
     if (bucket !== currentDegradedCircuitMinuteBucket(Date.now())) return;
+    if (localCircuitState.open && nowMs >= openSince &&
+      nowMs < localCircuitState.openUntil &&
+      (Date.now() < localCircuitState.openUntil || openRepairInFlight)) {
+      // Reset before any await, even when no counter flush is due. A delayed
+      // observation predating the current local OPEN cannot break its streak.
+      localCircuitState.hitStreak = 0;
+      recoveryMissRevision += 1;
+    }
     if (openRepair) {
       const wasOpen = localCircuitState.open && nowMs < localCircuitState.openUntil;
       await reconcileOpenRepair(kv, nowMs);
@@ -513,6 +520,8 @@ export function resetDegradedCircuitBookkeepingForTests(): void {
   openRepairInFlight = false;
   hitCloseInFlight = false;
   circuitRevision = 0;
+  recoveryMissRevision = 0;
+  openSince = 0;
   localCircuitState = {
     open: false,
     openUntil: 0,
@@ -566,6 +575,7 @@ async function closeCircuitIfReady(
   if (openRepairInFlight || hitCloseInFlight || missFlushInFlight) return;
   hitCloseInFlight = true;
   const repairAtStart = openRepair;
+  const missRevisionAtStart = recoveryMissRevision;
   try {
     localCircuitState.lastKvProbeAt = now;
     const revision = circuitRevision;
@@ -578,9 +588,12 @@ async function closeCircuitIfReady(
       return;
     }
 
+    // A new miss after this probe began invalidates the earned close. If
+    // three fresh hits arrive meanwhile, the bounded follow-up probes again.
+    if (missRevisionAtStart !== recoveryMissRevision) return;
     const hitStreak = localCircuitState.hitStreak;
     markCircuitOpen(now);
-    localCircuitState.hitStreak = Math.max(hitStreak, 1);
+    localCircuitState.hitStreak = hitStreak;
 
     const streakKey = degradedCircuitHitStreakKey();
     const nextStreak = localCircuitState.hitStreak;
@@ -593,7 +606,8 @@ async function closeCircuitIfReady(
     await waitForKvWriteSlot(openKey);
     // The old OPEN may expire while waiting for the write slot. Do not
     // delete a marker on behalf of a superseded local transition.
-    if (closeRevision !== circuitRevision || Date.now() >= localCircuitState.openUntil) return;
+    if (closeRevision !== circuitRevision || missRevisionAtStart !== recoveryMissRevision ||
+      Date.now() >= localCircuitState.openUntil) return;
     lastKvWriteAttemptAt.set(openKey, Date.now());
     await kv.delete(openKey);
     if (closeRevision !== circuitRevision) {
@@ -628,6 +642,12 @@ async function closeCircuitIfReady(
         // Bound the follow-up to avoid looping on further overlapping repairs.
         await closeCircuitIfReady(kv, Date.now(), false);
       }
+    }
+    if (allowNewerRepairFollowup && missRevisionAtStart !== recoveryMissRevision &&
+      localCircuitState.open && Date.now() < localCircuitState.openUntil &&
+      shouldCloseDegradedCircuit(localCircuitState.hitStreak)) {
+      // One fresh recheck only, never cancel an already-started DELETE.
+      await closeCircuitIfReady(kv, Date.now(), false);
     }
   }
 }
