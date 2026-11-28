@@ -483,10 +483,16 @@ export async function recordDegradedCircuitR2Miss(
     }
     missAccumulator.observed += 1;
     missAccumulator.pending += 1;
+    const expiredQuiescentOpen = localCircuitState.open &&
+      nowMs >= localCircuitState.openUntil && Date.now() >= localCircuitState.openUntil &&
+      !openRepairInFlight && !hitCloseInFlight && !missFlushInFlight;
     if (
       missAccumulator.observed >= DEGRADED_CIRCUIT_MISS_THRESHOLD &&
-      !localCircuitState.open
+      (!localCircuitState.open || expiredQuiescentOpen)
     ) {
+      // A new observation window can earn OPEN even if KV was unavailable
+      // throughout the old generation's expiry. Its marker knowledge is stale.
+      if (expiredQuiescentOpen) openMarkerKnown = false;
       // Local observation is a fast fail-closed guard. KV only propagates the
       // open marker to other isolates; no request awaits a prior request's I/O.
       beginOpenRepair(nowMs, null);

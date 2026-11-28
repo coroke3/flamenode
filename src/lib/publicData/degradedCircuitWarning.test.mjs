@@ -217,6 +217,45 @@ function registerTests(test, equal, runtime) {
     equal(f.snapshot().open, false);
     equal(f.values.get("public:degraded_circuit:miss:2"), "1");
   });
+  for (const prior of ["cold", "acknowledged", "failed-marker"]) {
+    test("SEC-798: fresh local threshold during OPEN GET failure/" + prior, async () => {
+      const f = make({initial:prior === "cold" ? 0 : 19, fault:prior === "failed-marker" ? "marker" : null});
+      if (prior !== "cold") {
+        await f.miss(f.now());
+        equal(await f.isOpen(), true);
+        f.tick(120000);
+      }
+      const writesBefore = f.writes.length;
+      const oldCounter = f.values.get(f.missKey);
+      const bucket = Math.floor(f.now()/60000);
+      for (let i=0; i<19; i++) {
+        f.failNextOpenGet();
+        await f.miss(f.now());
+        f.tick(1000);
+      }
+      f.failNextOpenGet();
+      equal(await f.isOpen(), false);
+      equal(f.snapshot().pending, 19);
+      const readsBeforeThreshold = f.reads.length;
+      f.failNextOpenGet();
+      await f.miss(f.now());
+      equal(await f.isOpen(), true);
+      equal(f.snapshot().stage, "marker");
+      equal(f.snapshot().known, false);
+      equal(f.snapshot().pending, 20);
+      equal(f.reads.length - readsBeforeThreshold, 1);
+      equal(f.writes.length, writesBefore);
+      equal(f.values.get(f.missKey), oldCounter);
+      f.tick(1000);
+      await f.miss(f.now());
+      equal(f.values.get(f.openKey), "1");
+      equal(f.values.get("public:degraded_circuit:miss:" + bucket), "20");
+      equal(f.snapshot().stage, null);
+      equal(f.snapshot().pending, 0);
+      equal(f.writes.filter(x=>x[0]==="put"&&x[1]===f.openKey).length, prior === "cold" ? 1 : 2);
+      equal(f.rateViolations.length, 0);
+    });
+  }
   test("SEC-798: acknowledged marker subsequently absent is not reopened by cleanup", async () => {
     const f = make({fault:"cleanup"});
     await f.miss(f.now());
