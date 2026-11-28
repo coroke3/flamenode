@@ -14,7 +14,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { buildXIdRequestApprovalAudit, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "@flamenode/server-core/xid/linkRequestReview";
+import { buildXIdRequestApprovalAudit, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, planXIdSlotBindAttempt, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "@flamenode/server-core/xid/linkRequestReview";
 import { canManageXIdLinkRequests } from "@/lib/auth/ownership";
 import { writeGuard } from "@/lib/auth/writeGuard";
 import type { DB } from "@/lib/db/client";
@@ -307,52 +307,12 @@ async function markSlotBindAttempt(args: {
   }
 
   const now = Math.floor(Date.now() / 1000);
-  const slotBindVersionCondition =
-    current.slot_bind_updated_at === null
-      ? isNull(xIdentityRequests.slot_bind_updated_at)
-      : eq(xIdentityRequests.slot_bind_updated_at, current.slot_bind_updated_at);
-  const after = {
-    ...current,
-    slot_bind_attempt_count: current.slot_bind_attempt_count + 1,
-    slot_bind_updated_at: now,
-  };
-  await mutateWithAudit(args.db, {
-    mutationStatements: [
-      args.db
-        .update(xIdentityRequests)
-        .set({
-          slot_bind_attempt_count: sql`${xIdentityRequests.slot_bind_attempt_count} + 1`,
-          slot_bind_updated_at: now,
-        })
-        .where(
-          and(
-            eq(xIdentityRequests.id, current.id),
-            eq(xIdentityRequests.status, "approved"),
-            eq(xIdentityRequests.slot_bind_status, "pending"),
-            eq(
-              xIdentityRequests.slot_bind_attempt_count,
-              current.slot_bind_attempt_count,
-            ),
-            slotBindVersionCondition,
-          )!,
-        ),
-    ],
-    expectedMutationChanges: [1],
-    audits: [
-      {
-        table_name: "x_identity_requests",
-        target_id: current.id,
-        operation: "UPDATE",
-        before: { ...current },
-        after,
-        actor_user_id: args.actorUserId,
-        actor_x_user_id: args.actorXUserId,
-        reason: "承認済みX IDの予約枠bindを開始",
-        context: "x-identity-request:slot-bind",
-        retention_class: "normal",
-      },
-    ],
-  });
+  await mutateWithAudit(args.db, planXIdSlotBindAttempt(args.db, {
+    current,
+    actorUserId: args.actorUserId,
+    actorXUserId: args.actorXUserId,
+    now,
+  }));
   return {
     updatedAt: now,
     attemptCount: current.slot_bind_attempt_count + 1,

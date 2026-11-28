@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
 import { buildXIdentityDecisionFields } from "@flamenode/domain/xid";
@@ -486,5 +486,69 @@ export async function prepareXIdLinkRejectionMutation(
       request, actorUserId, actorXUserId, reason, now, notificationStatements,
     }),
     notificationWakeSource: notification || channelNotification ? "admin" : undefined,
+  };
+}
+
+/** SA-090 slot-bind start marker: preserve CURRENT's attempt/timestamp CAS and
+ * complete audit snapshots. Authorization, pre-read, atomic commit and recovery
+ * remain with the host. Do not consume the next binder's token or touch slots. */
+export function planXIdSlotBindAttempt(
+  db: ServerCoreDb,
+  input: {
+    current: typeof xIdentityRequests.$inferSelect;
+    actorUserId: string;
+    actorXUserId: string | null;
+    now: number;
+  },
+): AtomicAuditMutationInput {
+  const { current, actorUserId, actorXUserId, now } = input;
+  if (current.status !== "approved" || current.slot_bind_status !== "pending") {
+    throw new Error("Invalid slot-bind attempt plan");
+  }
+  const slotBindVersionCondition =
+    current.slot_bind_updated_at === null
+      ? isNull(xIdentityRequests.slot_bind_updated_at)
+      : eq(xIdentityRequests.slot_bind_updated_at, current.slot_bind_updated_at);
+  const after = {
+    ...current,
+    slot_bind_attempt_count: current.slot_bind_attempt_count + 1,
+    slot_bind_updated_at: now,
+  };
+  return {
+    mutationStatements: [
+      db
+        .update(xIdentityRequests)
+        .set({
+          slot_bind_attempt_count: sql`${xIdentityRequests.slot_bind_attempt_count} + 1`,
+          slot_bind_updated_at: now,
+        })
+        .where(
+          and(
+            eq(xIdentityRequests.id, current.id),
+            eq(xIdentityRequests.status, "approved"),
+            eq(xIdentityRequests.slot_bind_status, "pending"),
+            eq(
+              xIdentityRequests.slot_bind_attempt_count,
+              current.slot_bind_attempt_count,
+            ),
+            slotBindVersionCondition,
+          )!,
+        ),
+    ],
+    expectedMutationChanges: [1],
+    audits: [
+      {
+        table_name: "x_identity_requests",
+        target_id: current.id,
+        operation: "UPDATE",
+        before: { ...current },
+        after,
+        actor_user_id: actorUserId,
+        actor_x_user_id: actorXUserId,
+        reason: "承認済みX IDの予約枠bindを開始",
+        context: "x-identity-request:slot-bind",
+        retention_class: "normal",
+      },
+    ],
   };
 }
