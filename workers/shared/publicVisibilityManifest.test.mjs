@@ -162,3 +162,72 @@ test("concurrent first upserts merge both blocked entities after create CAS loss
     ["video-a", "video-b"],
   );
 });
+
+test("manifest CAS rejects invalid initial ETags before any bucket operation", async () => {
+  for (const etag of ["", " ", "\t\r\n", "\u00a0", "\ufeff", false, 0, NaN, {}, [], 42]) {
+    let calls = 0;
+    const bucket = {
+      async get() { calls += 1; return null; },
+      async put() { calls += 1; return {}; },
+    };
+    await assert.rejects(
+      () => putVisibilityManifestWithCas(bucket, manifest, etag),
+      /public_visibility_manifest_precondition_failed/,
+    );
+    assert.equal(calls, 0);
+  }
+});
+
+test("manifest CAS retains exact valid tokens and distinct create/unconditional modes", async () => {
+  for (const etag of [undefined, null, "etag-1", " opaque ", '"quoted"']) {
+    const receipts = [];
+    await putVisibilityManifestWithCas({
+      async put(_key, _body, options) { receipts.push(options); return {}; },
+    }, manifest, etag);
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].httpMetadata.cacheControl, "no-store");
+    if (etag === null) {
+      assert.equal(receipts[0].onlyIf.get("if-none-match"), "*");
+    } else {
+      assert.deepEqual(receipts[0].onlyIf, etag === undefined ? undefined : { etagMatches: etag });
+    }
+  }
+});
+
+test("manifest CAS never retries with invalid readback ETags and can recover on valid readback", async () => {
+  const invalid = ["", " ", "\t\r\n", "\u00a0", "\ufeff", undefined, null, false, 0, NaN, {}, [], 42];
+  const receipt = (options) => options.onlyIf instanceof Headers
+    ? options.onlyIf.get("if-none-match") : options.onlyIf;
+  for (const initial of [null, "etag-1"]) {
+    const expected = initial === null ? "*" : { etagMatches: initial };
+    for (const etag of invalid) {
+      let gets = 0;
+      let mutates = 0;
+      const receipts = [];
+      const bucket = {
+        async get() { gets += 1; return { etag, text: async () => JSON.stringify(manifest) }; },
+        async put(_key, _body, options) { receipts.push(receipt(options)); return null; },
+      };
+      await assert.rejects(
+        () => putVisibilityManifestWithCas(bucket, manifest, initial, (latest) => { mutates += 1; return latest; }),
+        /public_visibility_manifest_precondition_failed/,
+      );
+      assert.deepEqual(receipts, [expected, expected, expected]);
+      assert.equal(gets, 3);
+      assert.equal(mutates, 0);
+    }
+    const receipts = [];
+    let gets = 0;
+    let mutates = 0;
+    const bucket = {
+      async get() {
+        return { etag: ++gets === 1 ? " " : "etag-2", text: async () => JSON.stringify(manifest) };
+      },
+      async put(_key, _body, options) { receipts.push(receipt(options)); return receipts.length === 3 ? {} : null; },
+    };
+    await putVisibilityManifestWithCas(bucket, manifest, initial, (latest) => { mutates += 1; return latest; });
+    assert.deepEqual(receipts, [expected, expected, { etagMatches: "etag-2" }]);
+    assert.equal(gets, 2);
+    assert.equal(mutates, 1);
+  }
+});
