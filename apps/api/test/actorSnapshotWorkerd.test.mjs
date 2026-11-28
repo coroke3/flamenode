@@ -706,6 +706,66 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  check((await query('PRAGMA foreign_key_check')).length===0,'integrity');",
     "  return {cases,wrongPairFkAccepted:true,falseAbsenceFkAccepted:true,guardedAcquisition:true,productionRowsScanned:0};",
     "}",
+    "async function probeActorReadEnvelope(db) {",
+    "  const u='u04re_user_history', x='u04re_x_history', r='u04re_refs';",
+    "  const limit=48*1024, enc=new TextEncoder();",
+    "  const bytes=v=>enc.encode(v).byteLength;",
+    "  const batch=async entries=>{",
+    "    const result=await db.batch(entries.map(([sql,...args])=>args.length?db.prepare(sql).bind(...args):db.prepare(sql)));",
+    "    if(result.length!==entries.length||result.some(row=>row.success!==true))throw Error('actor reader envelope batch failed');",
+    "    return result;",
+    "  };",
+    "  const query=async(sql,...args)=>(await batch([[sql,...args]]))[0].results;",
+    "  const check=(ok,label)=>{if(!ok)throw Error('actor reader envelope: '+label);};",
+    "  const actor=row=>({discord_id:row.discord_id??null,discord_name:row.discord_name??null,x_user_id:row.active_x_user_id??null,x_name:row.x_name??null,icon_url:row.x_icon_url||row.user_image||null});",
+    "  const join=' FROM '+r+' r JOIN '+u+' u ON u.version=r.user_version LEFT JOIN '+x+' x ON x.version=r.x_version AND x.id=u.active_x_user_id';",
+    "  const detailSql='SELECT u.discord_id,u.name AS discord_name,u.active_x_user_id,u.image AS user_image,x.x_name,x.icon_url AS x_icon_url,length(CAST(u.name AS BLOB)) AS stored_name_bytes'+join+' WHERE r.id=?';",
+    "  const listSql='SELECT r.id AS actor_ref_id,u.name AS discord_name,u.active_x_user_id AS x_user_id,x.x_name AS x_name'+join;",
+    "  await batch([",
+    "    ['CREATE TABLE '+u+'(version INTEGER PRIMARY KEY,discord_id TEXT,name TEXT,active_x_user_id TEXT,image TEXT)'],",
+    "    ['CREATE TABLE '+x+'(version INTEGER PRIMARY KEY,id TEXT,x_name TEXT,icon_url TEXT)'],",
+    "    ['CREATE TABLE '+r+'(id TEXT PRIMARY KEY,user_version INTEGER NOT NULL REFERENCES '+u+'(version),x_version INTEGER REFERENCES '+x+'(version))'],",
+    "  ]);",
+    "  const cases=[];",
+    "  const specs=[",
+    "    ['ordinary','Name','x','X name','icon',false],",
+    "    ['wide-user-name','n'.repeat(limit),'x','X name','icon',true],",
+    "    ['wide-x-name','Name','x','x'.repeat(limit),'icon',true],",
+    "    ['wide-dangling-id','Name','i'.repeat(limit),null,'icon',true],",
+    "    ['wide-icon','Name','x','X name','\\u{1f642}'.repeat(20000),false],",
+    "    ['escaped-unicode','\"\\\\\\n\\t\\u2028\\u{1f642}'.repeat(7000),'x','X name','icon',true],",
+    "    ['nul-unicode','before\\u0000'+'\\u{1f642}'.repeat(20000),'x','X name','icon',null],",
+    "    ...Array.from({length:4},(_,i)=>['page-'+i,'p'.repeat(14000),'x','X name','icon',false]),",
+    "  ];",
+    "  for(let i=0;i<specs.length;i++) {",
+    "    const [id,name,active,xName,image,overflow]=specs[i],v=i+1,xv=xName===null?null:100+v;",
+    "    await batch([['INSERT INTO '+u+' VALUES(?,?,?,?,?)',v,'d',name,active,image],...(xv===null?[]:[['INSERT INTO '+x+' VALUES(?,?,?,NULL)',xv,active,xName]]),['INSERT INTO '+r+' VALUES(?,?,?)',id,v,xv]]);",
+    "    const row=(await query(detailSql,id))[0],canonical=JSON.stringify(actor(row));",
+    "    const listRow=(await query(listSql+' WHERE r.id=?',id))[0];",
+    "    check(typeof row.discord_name==='string'&&row.stored_name_bytes===bytes(name),'raw seed bytes '+id);",
+    "    check(listRow.discord_name===row.discord_name&&listRow.x_user_id===row.active_x_user_id&&listRow.x_name===row.x_name,'decoder parity '+id);",
+    "    const listBytes=bytes(JSON.stringify({rows:[listRow],operators:[]}));",
+    "    if(overflow!==null)check((listBytes>limit)===overflow,'list overflow '+id);",
+    "    const points=Array.from(canonical), chunks=[];",
+    "    for(let offset=0;offset<points.length;offset+=12000){",
+    "      const chunk=points.slice(offset,offset+12000).join('');",
+    "      const item={offset,total:points.length,chunk,nextOffset:offset+12000<points.length?offset+12000:null};",
+    "      const wire=JSON.stringify(item),decoded=JSON.parse(wire);",
+    "      check(bytes(wire)<=limit&&decoded.chunk===chunk,'serialized detail bound '+id);",
+    "      check(decoded.offset===offset&&decoded.total===points.length&&decoded.nextOffset===item.nextOffset,'offset '+id);",
+    "      chunks.push({decoded,wireBytes:bytes(wire),payloadBytes:bytes(chunk)});",
+    "    }",
+    "    check(chunks.map(c=>c.decoded.chunk).join('')===canonical,'exact decoded JSON '+id);",
+    "    cases.push({id,listBytes,overflow:listBytes>limit,storedNameBytes:row.stored_name_bytes,decodedNameBytes:bytes(row.discord_name),canonicalBytes:bytes(canonical),chunkCount:chunks.length,maxChunkBytes:Math.max(...chunks.map(c=>c.payloadBytes)),maxWireBytes:Math.max(...chunks.map(c=>c.wireBytes))});",
+    "  }",
+    "  const page=await query(listSql+\" WHERE r.id LIKE 'page-%' ORDER BY r.id\");",
+    "  const pageBytes=bytes(JSON.stringify({rows:page,operators:[]}));",
+    "  check(page.length===4&&pageBytes>limit&&cases.filter(c=>c.id.startsWith('page-')).every(c=>!c.overflow),'aggregate list overflow');",
+    "  const full='a'.repeat(limit), wire=JSON.stringify({offset:0,total:limit,chunk:full,nextOffset:null});",
+    "  check(bytes(full)===limit&&bytes(wire)>limit,'payload-only accounting negative control');",
+    "  check((await query('PRAGMA foreign_key_check('+r+')')).length===0,'integrity');",
+    "  return {cases,pageBytes,payloadOnlyBytes:bytes(full),payloadOnlyWireBytes:bytes(wire),productionRowsScanned:0};",
+    "}",
     "async function probe(db) {",
     "  await run(db, 'CREATE TABLE IF NOT EXISTS u04a_user (id TEXT PRIMARY KEY, discord_id TEXT, name TEXT, active_x_user_id TEXT, image TEXT, actor_snapshot_version INTEGER NOT NULL DEFAULT 0)');",
     "  await run(db, 'CREATE TABLE IF NOT EXISTS u04a_x_users (id TEXT PRIMARY KEY, x_name TEXT NOT NULL, icon_url TEXT, approval_status TEXT NOT NULL DEFAULT \\'pending\\', actor_snapshot_version INTEGER NOT NULL DEFAULT 0)');",
@@ -1098,6 +1158,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const authReturning = await probeAuthReturning(db);",
     "  const retentionFanout = await probeRetentionFanout(db);",
     "  const nullableHistoryRef = await probeNullableHistoryRef(db);",
+    "  const actorReadEnvelope = await probeActorReadEnvelope(db);",
     "  // Exhaustion is terminal for this disposable fixture. Explicit RAISE(ABORT)",
     "  // must not be weakened by an outer OR IGNORE or OR FAIL statement.",
     "  const allocatorOut = [];",
@@ -1119,7 +1180,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const missingFailed = await batchFailed([db.prepare(\"UPDATE OR IGNORE u04a_x_users SET x_name='after-missing' WHERE id='u04a-x'\")]);",
     "  const missing = { failed: missingFailed, versions: await getVersions(), name: (await all(db, sourceSql, ['admin-1']))[0]?.x_name, rows: (await all(db, 'SELECT n FROM u04a_actor_sequence')).length };",
     "  const allocator = { fractionalRejected, oldVersions, atMaxSeq, maxToken, allocatorOut, overflowBatch, missing };",
-    "return { cases: casesOut, blobCanonicalJson: blobCase?.sourceJson ?? null, blobJson1FixtureMatches, json1, json1Error, staleChanges, staleCount, rollbackFailed, rollbackCount, abandonedCount, successRef, fenceOut, positive, interleaving, interleavingFence, interleavingFailure, interleavingFailureFence, immutableHistory, immutableHistoryFailureOut, immutableHistoryLifecycle, cleanupRace: { noFk: cleanupNoFk, fk: cleanupFk }, reader, leaseLifecycle, leaseOrphan, leaseExpiry, lateRollback, allocator, metrics, backfill, pendingBackfill, pendingScale, revisionIntegrity, bulkAllocator, protectedSequence, legacyActorImport, authReturning, retentionFanout, nullableHistoryRef };",
+    "return { cases: casesOut, blobCanonicalJson: blobCase?.sourceJson ?? null, blobJson1FixtureMatches, json1, json1Error, staleChanges, staleCount, rollbackFailed, rollbackCount, abandonedCount, successRef, fenceOut, positive, interleaving, interleavingFence, interleavingFailure, interleavingFailureFence, immutableHistory, immutableHistoryFailureOut, immutableHistoryLifecycle, cleanupRace: { noFk: cleanupNoFk, fk: cleanupFk }, reader, leaseLifecycle, leaseOrphan, leaseExpiry, lateRollback, allocator, metrics, backfill, pendingBackfill, pendingScale, revisionIntegrity, bulkAllocator, protectedSequence, legacyActorImport, authReturning, retentionFanout, nullableHistoryRef, actorReadEnvelope };",
     "}",
     "export default {",
     "  async fetch(request, env) {",
@@ -1436,6 +1497,16 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     assert.equal(nullableHistoryRef.wrongPairFkAccepted,true);
     assert.equal(nullableHistoryRef.falseAbsenceFkAccepted,true);
     assert.equal(nullableHistoryRef.guardedAcquisition,true);
+    const actorReadEnvelope = body.actorReadEnvelope;
+    console.log('U04RE_ACTOR_READ_ENVELOPE ' + JSON.stringify(actorReadEnvelope));
+    assert.equal(actorReadEnvelope.productionRowsScanned,0);
+    assert.deepEqual(actorReadEnvelope.cases.map(c=>c.id), ['ordinary','wide-user-name','wide-x-name','wide-dangling-id','wide-icon','escaped-unicode','nul-unicode','page-0','page-1','page-2','page-3']);
+    assert.deepEqual(actorReadEnvelope.cases.filter(c=>c.overflow&&c.id!=='nul-unicode').map(c=>c.id), ['wide-user-name','wide-x-name','wide-dangling-id','escaped-unicode']);
+    assert.ok(actorReadEnvelope.cases.every(c=>c.maxWireBytes<=48*1024&&c.maxWireBytes>=c.maxChunkBytes&&c.chunkCount>0));
+    assert.equal(actorReadEnvelope.cases.find(c=>c.id==='nul-unicode').storedNameBytes,80007);
+    assert.ok(actorReadEnvelope.pageBytes>48*1024);
+    assert.equal(actorReadEnvelope.payloadOnlyBytes,48*1024);
+    assert.ok(actorReadEnvelope.payloadOnlyWireBytes>48*1024);
     const allocator = body.allocator;
     assert.equal(allocator.fractionalRejected, true);
     assert.equal(allocator.atMaxSeq, Number.MAX_SAFE_INTEGER);
