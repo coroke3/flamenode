@@ -377,3 +377,50 @@ test("SEC-933: transfer self-confirmation decision is fenced within the same ato
     } finally { sqlite.close(); }
   }
 });
+
+test("SEC-933: complete before/after audit snapshots preserve every admitted staff field", async () => {
+  for (const now of [NOW, NOW + 1]) {
+    const { sqlite, db, stats } = transferWorld();
+    try {
+      // Include non-ASCII text, nullable and populated fields, and raw JSON text.
+      // The target custom permissions are cleared on successful ownership transfer.
+      sqlite.prepare("UPDATE event_staff SET display_name=?, public_role_label=? WHERE id='staff-1'")
+        .run("代表者𠮷", "");
+      sqlite.prepare("UPDATE event_staff SET display_name=?, permission_preset='custom', custom_permission_keys_json=? WHERE id='staff-2'")
+        .run("移譲先é", '["event.basic", "video.basics"]');
+      const ids = ["staff-1", "staff-2"];
+      const before = ids.map((id) => ({ ...staffRow(sqlite, id) }));
+      const expected = before.map((row, i) => ({
+        ...row, permission_preset: i === 0 ? "manager" : "owner",
+        custom_permission_keys_json: null, updated_at: now,
+      }));
+      const args = { ...transferArgs(db), now };
+      const receipt = await transferEventOwnership(args);
+      assert.ok(receipt.transferRunId);
+      assert.equal(stats.batches, 1);
+      assert.deepEqual(ids.map((id) => ({ ...staffRow(sqlite, id) })), expected);
+      const audits = sqlite.prepare(
+        "SELECT table_name, target_id, operation, before_json, after_json, changed_keys_json, inverse_patch_json, actor_user_id, reason, context, retention_class, restore_strategy FROM audit_logs ORDER BY target_id"
+      ).all();
+      assert.equal(audits.length, 2);
+      for (let i = 0; i < audits.length; i++) {
+        const audit = audits[i];
+        assert.equal(audit.table_name, "event_staff");
+        assert.equal(audit.target_id, ids[i]);
+        assert.equal(audit.operation, "UPDATE");
+        assert.equal(audit.actor_user_id, args.actorUserId);
+        assert.equal(audit.reason, args.reason);
+        assert.equal(audit.context, "ownership-transfer:" + receipt.transferRunId);
+        assert.equal(audit.retention_class, "long_audit");
+        assert.equal(audit.restore_strategy, "update_before");
+        assert.deepEqual(JSON.parse(audit.before_json), before[i]);
+        assert.deepEqual(JSON.parse(audit.after_json), expected[i]);
+        const keys = ["permission_preset"];
+        if (i === 1) keys.push("custom_permission_keys_json");
+        if (now !== NOW) keys.push("updated_at");
+        assert.deepEqual(JSON.parse(audit.changed_keys_json), keys);
+        assert.deepEqual(JSON.parse(audit.inverse_patch_json), Object.fromEntries(keys.map((key) => [key, before[i][key]])));
+      }
+    } finally { sqlite.close(); }
+  }
+});
