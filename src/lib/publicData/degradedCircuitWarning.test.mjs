@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
@@ -86,8 +87,16 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
         faults.shift();
         throw new Error("synthetic DELETE failure");
       }
+      if (faults[0] === "open-delete-before" && key === openKey) {
+        faults.shift();
+        throw new Error("synthetic OPEN DELETE rejected before mutation");
+      }
       values.delete(key);
       expirations.delete(key);
+      if (faults[0] === "open-delete-after" && key === openKey) {
+        faults.shift();
+        throw new Error("synthetic OPEN DELETE rejected after mutation");
+      }
     },
   };
   const api = runtime(() => kv, { now: () => now },
@@ -883,6 +892,48 @@ function registerTests(test, equal, runtime) {
       });
     }
   }
+  // A miss invalidates an unissued close; it cannot retract an already issued
+  // provider DELETE. Characterize both acknowledgement-ambiguity outcomes.
+  for (const outcome of ["acknowledged", "open-delete-before", "open-delete-after"]) {
+    for (const freshHits of [0, 1, 2, 3]) {
+      for (const badLogger of [false, true]) {
+        test("SEC-798: issued OPEN DELETE receipt/" + outcome + "/" + freshHits + "/" + badLogger, async () => {
+          const f = make({ fault: outcome === "acknowledged" ? null : outcome, badLogger });
+          await f.miss(f.now());
+          equal(f.values.get(f.openKey), "1");
+          equal(f.values.get(f.missKey), "20");
+          await f.hit(); await f.hit();
+          const paused = f.pause("delete", f.openKey);
+          const closing = f.hit();
+          await paused.started;
+          equal(f.snapshot().closeInFlight, true);
+          await f.miss(f.now());
+          for (let i = 0; i < freshHits; i++) await f.hit();
+          equal(f.values.get(f.openKey), "1");
+          paused.resume(); await closing;
+          const stillOpen = outcome !== "acknowledged" && freshHits < 3;
+          const deletes = () => f.writes.filter(x => x[0] === "delete" && x[1] === f.openKey).length;
+          equal(f.snapshot().open, stillOpen);
+          equal(f.snapshot().closeInFlight, false);
+          equal(f.values.has(f.openKey), stillOpen && outcome === "open-delete-before");
+          equal(deletes(), outcome === "open-delete-before" && freshHits === 3 ? 2 : 1);
+          if (stillOpen) {
+            for (let i = freshHits; i < 3; i++) {
+              equal(f.snapshot().open, true);
+              await f.hit();
+            }
+          }
+          equal(f.snapshot().open, false);
+          equal(f.values.has(f.openKey), false);
+          equal(deletes(), outcome === "open-delete-before" ? 2 : 1);
+          equal(f.values.get(f.missKey), "20");
+          equal(f.writes.filter(x => x[0] === "put" && x[1] === f.missKey).length, 1);
+          equal(f.writes.filter(x => x[0] === "put" && x[1] === f.openKey).length, 1);
+          equal(f.rateViolations.length, 0);
+        });
+      }
+    }
+  }
   test("SEC-798: delayed observation before current OPEN cannot reset recovery", async () => {
     const f = make({initial:0});
     const old = f.now();
@@ -1467,4 +1518,82 @@ test("SEC-798: waitUntil registration owns bookkeeping before first KV access", 
       assert.equal(writes, kind === "miss" && mode === "success" ? 1 : 0, label);
     }
   }
+});
+
+test("SEC-798: overlapping waitUntil bookkeeping retains request-local bindings", async () => {
+  const active = new AsyncLocalStorage();
+  const openKey = "public:degraded_circuit:open";
+  const missKey = "public:degraded_circuit:miss:1";
+  const trace = [], violations = [];
+  let release, reached;
+  const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { reached = resolve; });
+  function request(name) {
+    const state = { name, lifetimes: [] };
+    function observe(action) {
+      trace.push([name, action]);
+      if (active.getStore() !== state) violations.push([name, action]);
+    }
+    state.ctx = {
+      waitUntil(promise) {
+        observe("register");
+        if (this !== state.ctx) violations.push([name, "receiver"]);
+        state.lifetimes.push(promise);
+      },
+    };
+    state.kv = {
+      async get(key) {
+        observe("get:" + key);
+        if (name === "A" && key === openKey) {
+          reached();
+          await gate;
+          observe("resume:" + key);
+        }
+        return null;
+      },
+      async put(key, value) { observe("put:" + key + ":" + value); },
+      async delete(key) { observe("unexpected-delete:" + key); },
+    };
+    return state;
+  }
+  const a = request("A"), b = request("B");
+  const api = runInNewContext(program + `
+    ;({ miss: recordDegradedCircuitR2MissBestEffort,
+        hit: recordDegradedCircuitR2HitBestEffort,
+        isOpen: isDegradedD1CircuitOpen })
+  `, {
+    getCloudflareContext() { return { ctx: active.getStore()?.ctx }; },
+    getOperationModeKv() {
+      const state = active.getStore();
+      trace.push([state?.name, "binding"]);
+      if (!state) violations.push(["missing", "binding"]);
+      return state?.kv;
+    },
+    Date: { now: () => 60000 },
+    setTimeout: () => assert.fail("unexpected timer"),
+    console: { warn: () => assert.fail("unexpected warning") },
+  });
+  try {
+    active.run(a, () => api.miss());
+    await started;
+    assert.equal(await active.run(b, async () => {
+      api.hit();
+      return api.isOpen();
+    }), false);
+    await Promise.all(b.lifetimes);
+    assert.equal(a.lifetimes.length, 1);
+    assert.equal(b.lifetimes.length, 1);
+    assert.deepEqual(trace, [
+      ["A", "register"], ["A", "binding"], ["A", "get:" + openKey],
+      ["B", "register"], ["B", "binding"], ["B", "binding"], ["B", "get:" + openKey],
+    ]);
+  } finally {
+    release();
+    await Promise.all(a.lifetimes);
+    await Promise.all(b.lifetimes);
+  }
+  assert.deepEqual(trace.slice(7), [
+    ["A", "resume:" + openKey], ["A", "get:" + missKey], ["A", "put:" + missKey + ":1"],
+  ]);
+  assert.deepEqual(violations, []);
 });
