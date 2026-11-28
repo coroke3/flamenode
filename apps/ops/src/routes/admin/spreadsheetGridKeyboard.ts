@@ -392,3 +392,70 @@ export async function captureSpreadsheetClipboard(
     return { kind: isCurrent() ? "unavailable" : "retired" };
   }
 }
+
+/** Read native event data synchronously, while the browser still owns the
+ * DataTransfer. Call only for grid-owned paste, not native editor inputs.
+ * The caller retains preventDefault/selection/authority ownership.
+ */
+export function captureSpreadsheetDataTransfer(
+  reader: { getData(type: ClipboardFormat): string } | null,
+  isCurrent: () => boolean,
+): ClipboardCapture {
+  if (!isCurrent()) return { kind: "retired" };
+  if (!reader) return { kind: "unavailable" };
+  try {
+    const plain = reader.getData("text/plain");
+    if (!isCurrent()) return { kind: "retired" };
+    const html = reader.getData("text/html");
+    if (!isCurrent()) return { kind: "retired" };
+    return plain || html ? { kind: "captured", plain, html } : { kind: "empty" };
+  } catch {
+    return { kind: isCurrent() ? "unavailable" : "retired" };
+  }
+}
+
+type CapturedPastePlan =
+  | { kind: "not-captured"; capture: "empty" | "unavailable" | "retired" }
+  | { kind: "retired" | "invalid" | "parse-failed" }
+  | { kind: "planned"; plan: ClipboardPastePlan };
+
+/**
+ * Compose raw capture with the future single shared CURRENT parser.
+ * No HTML interpretation, browser event ownership, or write authorization
+ * here. A successful result is still just a preview, including duplicate
+ * targets and empty/no-target plans. The caller must supply a live receipt,
+ * a trusted parser and a verified destination snapshot before dispatch.
+ */
+export function planCapturedSpreadsheetPaste(
+  capture: ClipboardCapture,
+  parse: (plain: string, html: string) => ReadonlyArray<ReadonlyArray<string>>,
+  columns: ReadonlyArray<PasteColumn>,
+  focus: GridCell,
+  rowCount: number,
+  tableEditable: boolean,
+  isCurrent: () => boolean,
+): CapturedPastePlan {
+  if (!isCurrent()) return { kind: "retired" };
+  if (capture.kind !== "captured") return { kind: "not-captured", capture: capture.kind };
+  // Never clamp a delayed ingress receipt to a different visible destination.
+  if (!tableEditable || !Number.isSafeInteger(rowCount) || rowCount < 1 ||
+      !Number.isSafeInteger(focus.row) || !Number.isSafeInteger(focus.col) ||
+      focus.row < 0 || focus.row >= rowCount || focus.col < 0 || focus.col >= columns.length) {
+    return { kind: "invalid" };
+  }
+  try {
+    const grid = parse(capture.plain, capture.html);
+    if (!isCurrent()) return { kind: "retired" };
+    if (!Array.isArray(grid)) return { kind: "parse-failed" };
+    for (const line of grid) {
+      if (!Array.isArray(line)) return { kind: "parse-failed" };
+      for (let i = 0; i < line.length; i++) {
+        if (!Object.hasOwn(line, i) || typeof line[i] !== "string") return { kind: "parse-failed" };
+      }
+    }
+    const plan = planSpreadsheetClipboardPaste(capture.plain, grid, columns, focus, rowCount, tableEditable);
+    return isCurrent() ? { kind: "planned", plan } : { kind: "retired" };
+  } catch {
+    return { kind: isCurrent() ? "parse-failed" : "retired" };
+  }
+}

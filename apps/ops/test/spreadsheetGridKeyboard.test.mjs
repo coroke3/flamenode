@@ -8,6 +8,8 @@ import {
   inspectSpreadsheetPasteDestinations,
   planSpreadsheetRangeMutation,
   captureSpreadsheetClipboard,
+  captureSpreadsheetDataTransfer,
+  planCapturedSpreadsheetPaste,
 } from "../.test-dist/apps/ops/src/routes/admin/spreadsheetGridKeyboard.js";
 
 test("MIG-0737 U01: arrow/home/end navigation clamps to visible grid", () => {
@@ -601,4 +603,100 @@ test("MIG-0737 U01 clipboard capture: receipt retirement at every async boundary
     async read() { assert.fail("retired receipt must not read"); },
     async readText() { assert.fail("retired receipt must not fall back"); },
   }, () => false), { kind: "retired" });
+});
+
+test("MIG-0737 U01 native clipboard capture: both raw formats, no read after retirement", () => {
+  const calls = [];
+  let live = true;
+  const raw = { "text/plain": "\uFEFF  日本語😀\tNULL\r\n", "text/html": "<table><tr><td>A</td></tr></table>" };
+  const reader = { getData(type) { calls.push(type); return raw[type]; } };
+  assert.deepEqual(captureSpreadsheetDataTransfer(reader, () => live),
+    { kind: "captured", plain: raw["text/plain"], html: raw["text/html"] });
+  assert.deepEqual(calls, ["text/plain", "text/html"]);
+  calls.length = 0;
+  live = false;
+  assert.deepEqual(captureSpreadsheetDataTransfer(reader, () => live), { kind: "retired" });
+  assert.deepEqual(calls, []);
+  live = true;
+  const retire = { getData(type) { calls.push(type); live = false; return "retired"; } };
+  assert.deepEqual(captureSpreadsheetDataTransfer(retire, () => live), { kind: "retired" });
+  assert.deepEqual(calls, ["text/plain"]);
+  for (const retireOnError of [false, true]) {
+    live = true;
+    const broken = { getData(type) {
+      if (type === "text/plain") return "partial";
+      if (retireOnError) live = false;
+      throw Error("unavailable");
+    } };
+    assert.deepEqual(captureSpreadsheetDataTransfer(broken, () => live),
+      { kind: retireOnError ? "retired" : "unavailable" });
+  }
+  assert.deepEqual(captureSpreadsheetDataTransfer(null, () => true), { kind: "unavailable" });
+  assert.deepEqual(captureSpreadsheetDataTransfer({ getData: () => "" }, () => true), { kind: "empty" });
+  assert.deepEqual(captureSpreadsheetDataTransfer({ getData: type => type === "text/plain" ? " " : "" }, () => true),
+    { kind: "captured", plain: " ", html: "" });
+});
+
+test("MIG-0737 U01 captured paste bridge: shared parser called once, exact projection, no authority or duplicate concealment", () => {
+  const cols = [{ name: "id", pk: 1, editable: false }, { name: "title", pk: 0, editable: true },
+    { name: "note", pk: 0, editable: true }, { name: "secret", pk: 0, editable: false },
+    { name: "derived", pk: 0, editable: true, generated: true }];
+  const cases = [
+    { plain: " NULL ", html: "", grid: [[" NULL "]] },
+    { plain: "  raw  ", html: "", grid: [["  raw  "]] },
+    { plain: "", html: "<table>mock</table>", grid: [["title", "note"], ["日本語😀", " NULL "]] },
+    { plain: "TITLE\ttitle\tsecret\tderived\nA\tB\tC\tD", html: "", grid: [["TITLE", "title", "secret", "derived"], ["A", "B", "C", "D"]] },
+    { plain: " \t ", html: "", grid: [[" ", " "]] },
+    { plain: " ", html: "", grid: [] },
+  ];
+  for (const { plain, html, grid } of cases) {
+    const capture = Object.freeze({ kind: "captured", plain, html });
+    const before = JSON.stringify([capture, cols, grid]);
+    for (const row of [0, 1]) for (const col of [0, 1, 2, 3, 4]) {
+      const focus = { row, col };
+      let calls = 0;
+      const result = planCapturedSpreadsheetPaste(capture, (p, h) => {
+        calls++;
+        assert.deepEqual([p, h], [plain, html]);
+        return grid;
+      }, cols, focus, 2, true, () => true);
+      assert.deepEqual(result, { kind: "planned", plan: planSpreadsheetClipboardPaste(plain, grid, cols, focus, 2, true) });
+      assert.equal(calls, 1);
+      assert.equal(JSON.stringify([capture, cols, grid]), before);
+    }
+  }
+  const duplicate = planCapturedSpreadsheetPaste({ kind: "captured", plain: "title\tTITLE\nA\tB", html: "" },
+    () => [["title", "TITLE"], ["A", "B"]], cols, { row: 0, col: 1 }, 2, true, () => true);
+  assert.equal(duplicate.kind, "planned");
+  assert.equal(duplicate.plan.hasDuplicateTargets, true);
+  assert.deepEqual(inspectSpreadsheetPasteDestinations([{ id: "1", title: "old" }], cols, ["id"], duplicate.plan.cells, true, ["id"]),
+    { kind: "duplicate-destination", matchedCells: 0 });
+});
+
+test("MIG-0737 U01 captured paste bridge: retired, invalid and malformed inputs never produce a plan", () => {
+  const cols = [{ name: "id", pk: 1, editable: false }, { name: "title", pk: 0, editable: true }];
+  const raw = { kind: "captured", plain: "A", html: "" }, focus = { row: 0, col: 1 };
+  const forbidden = () => assert.fail("parser should not be called");
+  for (const kind of ["empty", "unavailable", "retired"]) {
+    assert.deepEqual(planCapturedSpreadsheetPaste({ kind }, forbidden, cols, focus, 1, true, () => true), { kind: "not-captured", capture: kind });
+  }
+  assert.deepEqual(planCapturedSpreadsheetPaste(raw, forbidden, cols, focus, 1, true, () => false), { kind: "retired" });
+  assert.deepEqual(planCapturedSpreadsheetPaste(raw, forbidden, cols, focus, 1, false, () => true), { kind: "invalid" });
+  for (const f of [{ row: -1, col: 1 }, { row: 1, col: 1 }, { row: 0, col: 2 }, { row: 0, col: -1 },
+    { row: 0.5, col: 1 }, { row: 0, col: NaN }]) {
+    assert.deepEqual(planCapturedSpreadsheetPaste(raw, forbidden, cols, f, 1, true, () => true), { kind: "invalid" });
+  }
+  for (const grid of [null, {}, ["A"], [[null]], [[1]], [[{}]], [Array(1)]]) {
+    assert.deepEqual(planCapturedSpreadsheetPaste(raw, () => grid, cols, focus, 1, true, () => true), { kind: "parse-failed" });
+  }
+  assert.deepEqual(planCapturedSpreadsheetPaste(raw, () => { throw Error("parser"); }, cols, focus, 1, true, () => true),
+    { kind: "parse-failed" });
+  for (const reject of [false, true]) {
+    let live = true;
+    assert.deepEqual(planCapturedSpreadsheetPaste(raw, () => {
+      live = false;
+      if (reject) throw Error("retired");
+      return [["A"]];
+    }, cols, focus, 1, true, () => live), { kind: "retired" });
+  }
 });
