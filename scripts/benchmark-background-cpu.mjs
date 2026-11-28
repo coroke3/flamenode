@@ -1632,7 +1632,7 @@ export function validateSample(spec, status, responseText) {
   let body;
   try { body = JSON.parse(responseText); } catch { return false; }
   if (body?.ok !== true || body.outbound !== 0) return false;
-  if (!spec.path.startsWith("/__bench/queue")) return Number.isInteger(body.d1);
+  if (!spec.path.startsWith("/__bench/queue")) return Number.isSafeInteger(body.d1) && body.d1 >= 0;
   if (body.retried !== 0 || body.acked !== spec.count) return false;
   return spec.path.includes("kind=invalid") ? body.d1 === 0 : body.d1 > 0;
 }
@@ -1950,6 +1950,40 @@ export async function measureOkSamples(target, spec, warmup, samples, label) {
   return rows;
 }
 
+export async function measureScheduledTriggers(target, w, scenarios, opts, noiseMs, baselineResolutionMs, results) {
+  const scenariosForWorker = scenarios.filter(s => s.worker === w.id && s.kind === "scheduled");
+  progress("generic trigger probes (" + w.id + ")");
+  const rows = new Map(scenariosForWorker.map(s => [s.id, []]));
+  const invalid = new Map();
+  const accept = (s, spec, r, kind, stage) => {
+    const unexpected = !validBackgroundReceipt(r) || !validateSample(spec, r.status, r.responseText);
+    if (unexpected && !invalid.has(s.id)) invalid.set(s.id, { kind, stage, status: r?.status ?? null,
+      body: typeof r?.responseText === "string" ? r.responseText.slice(0, 500) : "" });
+    if (stage !== "warmup") rows.get(s.id).push({ kind, cpuMs: r?.cpuMs, resolutionMs: r?.resolutionMs,
+      status: r?.status, bytes: r?.bytes, d1: d1Of(r?.responseText), unexpected });
+  };
+  for (const s of scenariosForWorker) {
+    for (const kind of ["normal", "limit", "invalid"]) {
+      const spec = seedForKind(s, kind);
+      for (let i = 0; i < opts.warmup; i++) accept(s, spec, await target.run(spec), kind, "warmup");
+      for (let i = 0; i < opts.samples; i++) accept(s, spec, await target.run(spec), kind, "measured");
+    }
+  }
+  for (let i = 0; i < opts.coldSamples; i++) {
+    for (const s of scenariosForWorker) {
+      await target.reload();
+      const spec = seedForKind(s, "normal");
+      accept(s, spec, await target.run(spec), "cold", "cold");
+    }
+  }
+  for (const [id, samples] of rows) {
+    const summary = aggregateBackgroundSamples(samples, noiseMs, baselineResolutionMs);
+    const firstInvalidSample = invalid.get(id) ?? null;
+    if (firstInvalidSample) summary.verdict = "INVALID";
+    results.push({ id, worker: w.id, noiseMs, summary, validMeasure: !firstInvalidSample, firstInvalidSample });
+  }
+}
+
 export async function measureJobs(target, w, opts, noiseMs, baselineResolutionMs, results) {
   for (const job of JOBS.filter(j => !j.golden && j.worker === w.id && (!opts.only || opts.only.includes(j.id)))) {
     progress("job " + job.id + " (" + w.id + ")");
@@ -2087,35 +2121,7 @@ export async function main(args) {
         }
         continue;
       }
-      if (!opts.only) {
-        const scenariosForWorker = scenarios.filter(s => s.worker === w.id && s.kind === "scheduled");
-        progress("generic trigger probes (" + w.id + ")");
-        const rows = new Map(scenariosForWorker.map(s => [s.id, []]));
-        for (const s of scenariosForWorker) {
-          for (const kind of ["normal", "limit", "invalid"]) {
-            const spec = seedForKind(s, kind);
-            for (let i = 0; i < opts.warmup; i++) await target.run(spec);
-            for (let i = 0; i < opts.samples; i++) {
-              const r = await target.run(spec);
-              rows.get(s.id).push({ kind, cpuMs: r.cpuMs, resolutionMs: r.resolutionMs, status: r.status,
-                bytes: r.bytes, d1: d1Of(r.responseText), unexpected: !validateSample(spec, r.status, r.responseText) });
-            }
-          }
-        }
-        for (let i = 0; i < opts.coldSamples; i++) {
-          for (const s of scenariosForWorker) {
-            await target.reload();
-            const spec = seedForKind(s, "normal");
-            const r = await target.run(spec);
-            rows.get(s.id).push({ kind: "cold", cpuMs: r.cpuMs, resolutionMs: r.resolutionMs, status: r.status,
-              bytes: r.bytes, d1: d1Of(r.responseText), unexpected: !validateSample(spec, r.status, r.responseText) });
-          }
-        }
-        for (const [id, samples] of rows) {
-          results.push({ id, worker: w.id, noiseMs, summary: aggregateBackgroundSamples(samples, noiseMs, baselineResolutionMs),
-            validMeasure: samples.every(s => !s.unexpected) });
-        }
-      }
+      if (!opts.only) await measureScheduledTriggers(target, w, scenarios, opts, noiseMs, baselineResolutionMs, results);
       await measureJobs(target, w, opts, noiseMs, baselineResolutionMs, jobResults);
       if (w.id === "content" && !opts.only) g18 = await measureG18Golden(target);
     } finally { await target.cleanup(); }

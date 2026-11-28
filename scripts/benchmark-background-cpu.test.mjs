@@ -13,7 +13,7 @@ import {
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource,
-  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden,
+  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers,
 } from "./benchmark-background-cpu.mjs";
 import { judge, summarize, MIN_SAMPLES } from "./benchmark-api-cpu.mjs";
 
@@ -1909,4 +1909,94 @@ test("MIG-0610 T00b2: G18 golden distinguishes repeatability from baseline and v
   ];
   for (const fault of faults) for (const rows of [[fault, receipt(good)], [receipt(good), fault], [fault, fault]])
     await run(rows, false, false);
+});
+
+test("MIG-0610 T00b2: scheduled trigger receipts gate warmup, measured and cold evidence", async () => {
+  const opts = { warmup: 10, samples: 50, coldSamples: 50 };
+  const make = () => {
+    const responseText = JSON.stringify({ ok: true, outbound: 0, d1: 1 });
+    return { status: 200, responseText, bytes: responseText.length, cpuMs: 1, resolutionMs: 0.1 };
+  };
+  const withBody = (r, delta) => {
+    const responseText = JSON.stringify({ ...JSON.parse(r.responseText), ...delta });
+    return { ...r, responseText, bytes: responseText.length };
+  };
+  const faults = [
+    ["status", r => ({ ...r, status: 503 })],
+    ["json", r => ({ ...r, responseText: "{", bytes: 1 })],
+    ["outbound", r => withBody(r, { outbound: 1 })],
+    ["missing d1", r => withBody(r, { d1: undefined })],
+    ["negative d1", r => withBody(r, { d1: -1 })],
+    ["fractional d1", r => withBody(r, { d1: 0.5 })],
+    ["unsafe d1", r => withBody(r, { d1: Number.MAX_SAFE_INTEGER + 1 })],
+    ["string d1", r => withBody(r, { d1: "1" })],
+    ["length mismatch", r => ({ ...r, bytes: r.bytes + 1 })],
+    ["missing length", r => ({ ...r, bytes: undefined })],
+    ["negative cpu", r => ({ ...r, cpuMs: -1 }), true],
+    ["nan cpu", r => ({ ...r, cpuMs: NaN }), true],
+    ["zero resolution", r => ({ ...r, resolutionMs: 0 }), true],
+    ["nan resolution", r => ({ ...r, resolutionMs: NaN }), true],
+    ["null receipt", () => null, true],
+  ];
+  const run = async (w, indexes = [], alter = r => r, throws = false) => {
+    let calls = 0, reloads = 0;
+    const events = [], results = [];
+    const target = {
+      async run(spec) {
+        const i = calls++;
+        const kind = i < 180 ? ["normal", "limit", "invalid"][Math.floor(i / 60)] : "normal";
+        assert.deepEqual(spec, seedForKind(plan().find(s => s.worker === w.id && s.kind === "scheduled"), kind));
+        events.push("run");
+        const r = make();
+        if (i < 180 && i % 60 < 10) { r.cpuMs = 99; r.resolutionMs = 20; }
+        return indexes.includes(i) ? alter(r) : r;
+      },
+      async reload() { reloads++; events.push("reload"); },
+    };
+    const execution = measureScheduledTriggers(target, w, plan(), opts, 0.2, 0.1, results);
+    if (throws) {
+      await assert.rejects(execution, /invalid background measurement receipt/);
+      assert.equal(results.length, 0);
+      return null;
+    }
+    await execution;
+    assert.equal(calls, 230);
+    assert.equal(reloads, 50);
+    assert.deepEqual(events, [...Array(180).fill("run"), ...Array.from({ length: 50 }, () => ["reload", "run"]).flat()]);
+    assert.equal(results.length, 1);
+    const result = results[0];
+    assert.equal(result.id, w.id + ".scheduled");
+    assert.equal(result.summary.overallMax, 1);
+    assert.equal(result.summary.resolutionMs, 0.1);
+    for (const kind of ["normal", "limit", "invalid", "cold"]) assert.equal(result.summary.kinds[kind].n, 50);
+    return result;
+  };
+  for (const w of WORKERS) {
+    const result = await run(w);
+    assert.equal(result.validMeasure, true);
+    assert.equal(result.summary.verdict, "PASS");
+    assert.equal(result.firstInvalidSample, null);
+  }
+  for (const [kind, stage, index] of [
+    ["normal", "warmup", 9], ["limit", "warmup", 69], ["invalid", "warmup", 129],
+    ["normal", "measured", 10], ["limit", "measured", 70], ["invalid", "measured", 130],
+    ["cold", "cold", 180],
+  ]) {
+    for (const [label, alter, badMetrics] of faults) {
+      const throws = stage !== "warmup" && !!badMetrics;
+      const result = await run(WORKERS[0], [index], alter, throws);
+      if (throws) continue;
+      assert.equal(result.validMeasure, false, label);
+      assert.equal(result.summary.verdict, "INVALID", label);
+      assert.equal(result.firstInvalidSample.kind, kind, label);
+      assert.equal(result.firstInvalidSample.stage, stage, label);
+      assert.equal(result.summary.kinds[kind].unexpectedStatus, stage === "warmup" ? 0 : 1, label);
+    }
+  }
+  const first = await run(WORKERS[0], [9, 70, 180], r => ({ ...r, status: 503 }));
+  assert.equal(first.firstInvalidSample.kind, "normal");
+  assert.equal(first.firstInvalidSample.stage, "warmup");
+  assert.equal(first.firstInvalidSample.status, 503);
+  assert.equal(first.summary.kinds.limit.unexpectedStatus, 1);
+  assert.equal(first.summary.kinds.cold.unexpectedStatus, 1);
 });
