@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, useNavigate } from "react-router-dom";
 import { JSDOM } from "jsdom";
-import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity } from "../.test-dist/apps/ops/src/api/adminDiagnostics.js";
+import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, getAdminDeepHealthCandidate } from "../.test-dist/apps/ops/src/api/adminDiagnostics.js";
 import { AdminHealth, AdminHealthView } from "../.test-dist/apps/ops/src/routes/admin/AdminHealth.js";
 import { AdminSecurity, AdminSecurityView } from "../.test-dist/apps/ops/src/routes/admin/AdminSecurity.js";
 import { AdminWorkers, AdminWorkersView } from "../.test-dist/apps/ops/src/routes/admin/AdminWorkers.js";
@@ -1683,5 +1683,99 @@ test("MIG-0736 invalid 200 replaces old diagnosis and explicit same-key retry re
       else delete globalThis[key];
     }
     dom.window.close();
+  }
+});
+
+test("U03a staged deep-health collector requires exact catalog and serial same-ID receipts", async () => {
+  const catalog = { status: "all", error: null, results: [], checkIds: deepIds.slice().reverse() };
+  const paths = ["/api/admin-read/ops/health?deep=1", ...deepIds.map(id => "/api/admin-read/ops/health/checks/" + id)];
+  const valid = row => ({ status: "all", error: null, results: [row] });
+  const invalid = { status: "ok", data: { diagnosticError: "invalid_receipt" } };
+  const controller = new AbortController();
+  const calls = [];
+  let active = 0;
+  let maxActive = 0;
+  const collect = await getAdminDeepHealthCandidate(async (path, init) => {
+    const index = calls.length;
+    calls.push(path);
+    assert.equal(init.signal, controller.signal);
+    assert.equal(init.method, "GET");
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.cache, "no-store");
+    active++;
+    maxActive = Math.max(maxActive, active);
+    await Promise.resolve();
+    active--;
+    return response(200, index === 0 ? catalog : valid(deepResults[index - 1]));
+  }, controller.signal);
+  assert.deepEqual(calls, paths);
+  assert.equal(maxActive, 1);
+  assert.deepEqual(collect, { status: "ok", data: { status: "all", error: null, results: deepResults } });
+  for (const bad of [
+    { ...catalog, checkIds: undefined }, { ...catalog, checkIds: [] },
+    { ...catalog, checkIds: deepIds.slice(1) },
+    { ...catalog, checkIds: [...deepIds.slice(1), deepIds[1]] },
+    { ...catalog, checkIds: [...deepIds.slice(1), "../security?run=1"] },
+    { ...catalog, checkIds: [...deepIds, "unexpected"] },
+    { ...catalog, results: [deepResults[0]] },
+    { ...catalog, error: "query_failed" }, { ...catalog, status: "warn" },
+  ]) {
+    let count = 0;
+    assert.deepEqual(await getAdminDeepHealthCandidate(async path => {
+      count++;
+      assert.equal(path, paths[0]);
+      return response(200, bad);
+    }), invalid);
+    assert.equal(count, 1, "no check may run from a rejected catalog");
+  }
+  for (const [status, expected] of [
+    [401, { status: "anonymous" }], [403, { status: "forbidden" }],
+    [404, { status: "notFound" }], [501, { status: "unsupported" }],
+    [503, { status: "unavailable" }],
+  ]) {
+    for (const index of [0, 1, 12, 22]) {
+      const called = [];
+      const result = await getAdminDeepHealthCandidate(async path => {
+        const i = called.length;
+        called.push(path);
+        return i === index ? response(status, {}) : response(200, i === 0 ? catalog : valid(deepResults[i - 1]));
+      });
+      assert.deepEqual(result, expected);
+      assert.deepEqual(called, paths.slice(0, index + 1));
+    }
+  }
+  for (const index of [1, 12, 22]) {
+    const row = deepResults[index - 1];
+    for (const makeBad of [
+      () => response(200, valid({ ...row, id: "wrong" })),
+      () => response(200, { ...valid(row), results: [] }),
+      () => response(200, { ...valid(row), results: [row, row] }),
+      () => response(200, valid({ ...row, count: -1 })),
+      () => response(200, { ...valid(row), error: "query_failed" }),
+      () => response(200, { ...valid(row), status: "warn" }),
+      () => new Response("{", { status: 200 }),
+    ]) {
+      const called = [];
+      const result = await getAdminDeepHealthCandidate(async path => {
+        const i = called.length;
+        called.push(path);
+        return i === index ? makeBad() : response(200, i === 0 ? catalog : valid(deepResults[i - 1]));
+      });
+      assert.deepEqual(result, invalid);
+      assert.deepEqual(called, paths.slice(0, index + 1), "no later fetch after malformed receipt");
+    }
+  }
+  for (const stopAt of [-1, 0, 1, 12, 22]) {
+    const aborted = new AbortController();
+    const called = [];
+    if (stopAt === -1) aborted.abort();
+    const result = await getAdminDeepHealthCandidate(async path => {
+      const i = called.length;
+      called.push(path);
+      if (i === stopAt) aborted.abort();
+      return response(200, i === 0 ? catalog : valid(deepResults[i - 1]));
+    }, aborted.signal);
+    assert.deepEqual(result, { status: "unavailable" });
+    assert.deepEqual(called, paths.slice(0, stopAt + 1));
   }
 });

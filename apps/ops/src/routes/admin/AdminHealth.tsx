@@ -3,93 +3,12 @@ import * as React from "react";
 import { useSearchParams } from "react-router-dom";
 import type { AdminHealthResponse } from "@flamenode/contracts";
 import type { OpsFetch, OpsResult } from "../../api/read.js";
-import { getAdminHealth, isInvalidDiagnosticReceipt, type DiagnosticReceipt } from "../../api/adminDiagnostics.js";
+import { getAdminHealth, hasCompleteHealthResults, isInvalidDiagnosticReceipt, type DiagnosticReceipt } from "../../api/adminDiagnostics.js";
 import { AdminSectionTabs } from "../../components/shared/AdminSectionTabs.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { DiagnosticErrorNotice, DiagnosticStatusResults, normalizeDiagnosticFilter, type DiagnosticFilter } from "./DiagnosticStatusResults.js";
-
-// CURRENT runOperationalHealthChecks and Hono GET /ops/health return these five
-// identities. A valid DTO with missing, duplicate or unexpected rows is not
-// a complete operational diagnosis, even when its HTTP status is 200.
-const OPERATIONAL_CHECK_IDS = [
-  "system_settings_single_row",
-  "notification_processing_stuck",
-  "notification_failed_volume",
-  "open_moderation_cases_overdue",
-  "x_id_merge_pending_stale",
-] as const;
-
-// CURRENT runHealthChecks returns all 22 identities. Until U03 assembles the
-// authorized per-ID receipts, a nonempty subset is not proof of a completed run.
-const FULL_CHECK_IDS = [
-  "system_settings_single_row",
-  "primary_event_sync",
-  "orphan_event_ref",
-  "orphan_video_ref",
-  "available_slot_with_video",
-  "submitted_slot_without_video",
-  "reservation_group_user_mix",
-  "public_video_without_youtube_id",
-  "voided_video_visible",
-  "slot_duplicate_start_time",
-  "like_count_drift",
-  "video_statistics_columns",
-  "missing_video_youtube_metadata",
-  "videos_outro_comment_legacy",
-  "chapter_non_chapter_marker",
-  "orphan_video_member",
-  "notification_processing_stuck",
-  "notification_failed_volume",
-  "open_moderation_cases_overdue",
-  "public_api_event_flag",
-  "x_id_merge_pending_stale",
-  "audit_logs_retention_candidates",
-] as const;
-
-// Keep CURRENT count-to-status rules for both the operational and full views.
-// Never expose a reassuring summary for missing or contradictory results.
-function hasCompleteHealthResults(results: AdminHealthResponse["results"], fullRun: boolean): boolean {
-  const expectedIds = fullRun ? FULL_CHECK_IDS : OPERATIONAL_CHECK_IDS;
-  if (results.length !== expectedIds.length) return false;
-  const ids = new Set(results.map(result => result.id));
-  if (!expectedIds.every(id => ids.has(id))) return false;
-  return results.every(({ id, status, count }) => {
-    if (!Number.isSafeInteger(count) || count < 0) return false;
-    switch (id) {
-      case "system_settings_single_row":
-        return status === (count === 1 ? "ok" : "warn");
-      case "notification_failed_volume":
-        return status === (count >= 20 ? "warn" : count > 0 ? "info" : "ok");
-      case "public_video_without_youtube_id":
-      case "videos_outro_comment_legacy":
-      case "audit_logs_retention_candidates":
-        return status === (count === 0 ? "ok" : "info");
-      case "video_statistics_columns":
-      case "chapter_non_chapter_marker":
-      case "public_api_event_flag":
-        return status === "ok" && count === 0;
-      case "primary_event_sync":
-      case "orphan_event_ref":
-      case "orphan_video_ref":
-      case "available_slot_with_video":
-      case "submitted_slot_without_video":
-      case "reservation_group_user_mix":
-      case "voided_video_visible":
-      case "slot_duplicate_start_time":
-      case "like_count_drift":
-      case "missing_video_youtube_metadata":
-      case "orphan_video_member":
-      case "notification_processing_stuck":
-      case "open_moderation_cases_overdue":
-      case "x_id_merge_pending_stale":
-        return status === (count === 0 ? "ok" : "warn");
-      default:
-        return false;
-    }
-  });
-}
 
 export function AdminHealthView({
   data, fullRun, initialFilter, onRefresh,
