@@ -95,7 +95,8 @@ export function AdminSpreadsheetEditableGrid({
   const editorRef = React.useRef<HTMLInputElement>(null);
   // A formula-only navigation can change the target before React commits its new endpoint.
   const formulaNavigationPending = React.useRef(false);
-  const rangeCopyReceipt = React.useRef<object | null>(null);
+  // Range and inline-editor copies share the latest initiated operation.
+  const clipboardCopyReceipt = React.useRef<object | null>(null);
   // A deferred fallback is a new clipboard operation, not merely an old receipt.
   const rangeCopyScope = React.useRef({ data, anchorCell, focusedCell });
   if (rangeCopyScope.current.data !== data || rangeCopyScope.current.anchorCell !== anchorCell ||
@@ -535,8 +536,8 @@ export function AdminSpreadsheetEditableGrid({
     const copyScope = rangeCopyScope.current;
     const copyDraft = liveSelection.current;
     const receipt = {};
-    rangeCopyReceipt.current = receipt;
-    const ownsReceipt = () => rangeCopyReceipt.current === receipt &&
+    clipboardCopyReceipt.current = receipt;
+    const ownsReceipt = () => clipboardCopyReceipt.current === receipt &&
       previousContext.current === copyContext && tableRef.current === table && isCurrent();
     const canFallback = () => ownsReceipt() && rangeCopyScope.current === copyScope &&
       displayedPage.current === data && liveSelection.current === copyDraft && !copyDraft?.invalidated &&
@@ -598,13 +599,16 @@ export function AdminSpreadsheetEditableGrid({
       isCurrent() && displayedPage.current === data && editorRef.current === input &&
       input.isConnected && !input.disabled;
     if (!isLive()) return;
+    const receipt = {};
+    clipboardCopyReceipt.current = receipt;
+    const ownsCopy = () => clipboardCopyReceipt.current === receipt && isLive();
     try {
       await navigator.clipboard.writeText(draft.value);
       return;
     } catch {
       // CURRENT falls back to a temporary textarea. Never retry a retired or changed draft.
     }
-    if (!isLive() || doc.activeElement !== input || typeof doc.execCommand !== "function") return;
+    if (!ownsCopy() || doc.activeElement !== input || typeof doc.execCommand !== "function") return;
     const start = input.selectionStart;
     const end = input.selectionEnd;
     const direction = input.selectionDirection;
@@ -617,17 +621,19 @@ export function AdminSpreadsheetEditableGrid({
       doc.body.appendChild(textarea);
       textarea.focus();
       // Focus/select can synchronously hand control to another element. Never copy its selection.
-      if (!isLive() || doc.activeElement !== textarea) return;
+      if (!ownsCopy() || doc.activeElement !== textarea) return;
       textarea.select();
-      if (isLive() && doc.activeElement === textarea) doc.execCommand("copy");
+      if (ownsCopy() && doc.activeElement === textarea) doc.execCommand("copy");
     } catch {
       // Like CURRENT, the editor shortcut has no success/failure notice.
     } finally {
       const restore = doc.activeElement === textarea || doc.activeElement === input;
       textarea.remove();
-      if (restore && isLive()) {
+      if (restore && ownsCopy()) {
         input.focus();
-        if (start !== null && end !== null) input.setSelectionRange(start, end, direction ?? "none");
+        if (ownsCopy() && doc.activeElement === input && start !== null && end !== null) {
+          input.setSelectionRange(start, end, direction ?? "none");
+        }
       }
     }
   }

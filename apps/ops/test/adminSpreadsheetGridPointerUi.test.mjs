@@ -2752,3 +2752,57 @@ test("MIG-0737 U01 range copy fallback: live formula draft remains unsaved and i
     if (previousExec) Object.defineProperty(document, "execCommand", previousExec); else delete document.execCommand;
   }
 });
+
+test("MIG-0737 U01 clipboard receipt: formula and editor copies retire each other's deferred fallback", async () => {
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const previousExec = Object.getOwnPropertyDescriptor(document, "execCommand");
+  try {
+    for (const [first, second] of [["formula", "editor"], ["editor", "formula"], ["editor", "editor"]]) {
+      for (const newerOutcome of ["resolve", "reject"]) for (const olderOutcome of ["resolve", "reject"]) {
+        const pending = [], fallback = [];
+        Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+          writeText: value => new Promise((resolve, reject) => pending.push({ value, resolve, reject })),
+        } });
+        Object.defineProperty(document, "execCommand", { configurable: true, value: command => {
+          assert.equal(command, "copy");
+          assert.equal(document.activeElement.tagName, "TEXTAREA");
+          fallback.push(document.activeElement.value);
+          return true;
+        } });
+        const ui = await mount({ allowMutations: true });
+        try {
+          await select(ui, "0:1");
+          const formula = formulaInput(ui);
+          await React.act(async () => formula.focus());
+          await setInput(formula, "Unsaved");
+          const inline = cell(ui, "0:1").querySelector("input");
+          assert.ok(inline);
+          const origins = { formula, editor: inline };
+          const text = { formula: "Alpha", editor: "Unsaved" };
+          await React.act(async () => origins[first].focus());
+          assert.equal((await key(origins[first], "c", { ctrlKey: true })).defaultPrevented, true);
+          await React.act(async () => origins[second].focus());
+          assert.equal((await key(origins[second], "c", { metaKey: true })).defaultPrevented, true);
+          assert.deepEqual(pending.map(entry => entry.value), [text[first], text[second]]);
+          await React.act(async () => newerOutcome === "resolve" ? pending[1].resolve() : pending[1].reject(Error("new denial")));
+          assert.deepEqual(fallback, newerOutcome === "reject" ? [text[second]] : []);
+          const before = ui.host.querySelector("[data-spreadsheet-formula-status]").textContent;
+          await React.act(async () => origins[first].focus());
+          origins[first].setSelectionRange(1, 3, "backward");
+          await React.act(async () => olderOutcome === "resolve" ? pending[0].resolve() : pending[0].reject(Error("old denial")));
+          assert.deepEqual(fallback, newerOutcome === "reject" ? [text[second]] : [], first + " -> " + second);
+          assert.equal(ui.host.querySelector("[data-spreadsheet-formula-status]").textContent, before);
+          assert.equal(document.activeElement, origins[first]);
+          assert.deepEqual([origins[first].selectionStart, origins[first].selectionEnd, origins[first].selectionDirection], [1, 3, "backward"]);
+          assert.equal(formula.value, "Unsaved");
+          assert.equal(inline.value, "Unsaved");
+          assert.equal(document.querySelectorAll("textarea").length, 0);
+          assertNoEffects(ui);
+        } finally { await ui.cleanup(); }
+      }
+    }
+  } finally {
+    if (previous) Object.defineProperty(navigator, "clipboard", previous); else delete navigator.clipboard;
+    if (previousExec) Object.defineProperty(document, "execCommand", previousExec); else delete document.execCommand;
+  }
+});
