@@ -7,6 +7,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   createStrictD1TraceReplay, createStrictD1TraceRecorder,
+  createStrictJobInputRecorder, createStrictJobInputReplay,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample,
 } from "./benchmark-background-cpu.mjs";
@@ -1032,4 +1033,114 @@ test("MIG-0610 T00: trace admission bounds text, binary, request/result and cumu
   const replay = createStrictD1TraceReplay(good.snapshot());
   assert.deepEqual(await replay.db.prepare(sql).first(), zero);
   replay.assertExhausted();
+});
+
+
+test("MIG-0610 T00: invocation input tape preserves exact logical time, UUID and random order", async () => {
+  const ids = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"];
+  const times = [1760000000000, 1760000001001];
+  let n = 0, u = 0, m = 0, calls = 0;
+  const recorder = createStrictJobInputRecorder({
+    now: () => { calls++; return times[n++]; },
+    randomUUID: () => { calls++; return ids[u++]; },
+    random: () => { calls++; return [0, 0.875][m++]; },
+  });
+  const request = "SELECT ?";
+  const deferredProvider = {
+    prepare: sql => ({
+      bind(...values) { return { first: async () => ({ sql, values }) }; },
+    }),
+    batch: async () => [], exec: async () => ({}),
+  };
+  // Synthetic consumer uses the explicit ports rather than global clock patches.
+  const run = async (db, inputs) => {
+    const now = inputs.now();
+    const uuid = inputs.randomUUID();
+    const first = await db.prepare(request).bind(now, uuid, inputs.random()).first();
+    const second = await db.prepare(request).bind(inputs.now(), inputs.randomUUID(), inputs.random()).first();
+    return [first, second];
+  };
+  const d1 = createStrictD1TraceRecorder(deferredProvider);
+  const result = await run(d1.db, recorder.inputs);
+  assert.equal(calls, 6);
+  const tape = recorder.snapshot();
+  assert.deepEqual(tape.map(e => e.kind), ["now", "randomUUID", "random", "now", "randomUUID", "random"]);
+  const copy = createStrictJobInputReplay(tape);
+  tape[0].value = 0;
+  tape.reverse();
+  assert.equal(recorder.snapshot()[0].value, times[0]);
+  const replayD1 = createStrictD1TraceReplay(d1.snapshot());
+  assert.deepEqual(await run(replayD1.db, copy.inputs), result);
+  copy.assertExhausted();
+  replayD1.assertExhausted();
+  assert.equal(calls, 6, "replay never calls live input ports");
+  assert.equal(copy.consumed(), 6);
+  const secondReplay = createStrictJobInputReplay(recorder.snapshot());
+  const secondD1 = createStrictD1TraceReplay(d1.snapshot());
+  assert.deepEqual(await run(secondD1.db, secondReplay.inputs), result);
+  secondReplay.assertExhausted(); secondD1.assertExhausted();
+
+  for (const act of [
+    r => r.inputs.randomUUID(),
+    r => { r.inputs.now(); r.inputs.random(); },
+    r => r.assertExhausted(),
+    r => { for (const e of recorder.snapshot()) r.inputs[e.kind](); r.inputs.now(); },
+  ]) {
+    const r = createStrictJobInputReplay(recorder.snapshot());
+    assert.throws(() => act(r), /mismatch|unconsumed/);
+    assert.throws(() => r.assertExhausted(), /invalidated/);
+    assert.throws(() => r.inputs.now(), /invalidated/);
+  }
+});
+
+test("MIG-0610 T00: malformed, duplicate, oversized and failed invocation input tapes fail closed", () => {
+  const good = { kind: "randomUUID", value: "00000000-0000-4000-8000-000000000001" };
+  const now = { kind: "now", value: 1760000000000 };
+  let getters = 0;
+  const accessor = { kind: "now", get value() { getters++; return 1; } };
+  const index = [now]; Object.defineProperty(index, "0", { get() { getters++; return now; } });
+  const extra = [now]; extra.extra = 1;
+  const bad = [null, {}, [null], [now, ,], [good, good], [accessor], index, extra,
+    [{ ...now, extra: 1 }], [{ kind: "unknown", value: 1 }], [{ kind: "now", value: -1 }],
+    [{ kind: "now", value: NaN }], [{ kind: "now", value: 0.1 }],
+    [{ kind: "now", value: 8640000000000001 }],
+    [{ kind: "random", value: 1 }], [{ kind: "random", value: -0.1 }],
+    [{ kind: "random", value: Infinity }], [{ kind: "random", value: "0.5" }],
+    [{ kind: "randomUUID", value: "00000000-0000-1000-8000-000000000001" }],
+    [{ kind: "randomUUID", value: "bad" }], Array(16385).fill(now)];
+  for (const tape of bad) assert.throws(() => createStrictJobInputReplay(tape), /invalid job input tape/);
+  assert.equal(getters, 0);
+  const ports = { now: () => 1, randomUUID: () => good.value, random: () => 0.5 };
+  assert.throws(() => createStrictJobInputRecorder({ now: () => 1 }), /invalid job input ports/);
+  for (const [kind, fn] of [
+    ["now", () => { throw Error("source failed"); }], ["now", () => -1],
+    ["randomUUID", () => "not-uuid"], ["random", () => Promise.resolve(0.5)], ["random", () => 1],
+  ]) {
+    const rec = createStrictJobInputRecorder({ ...ports, [kind]: fn });
+    assert.throws(() => rec.inputs[kind]());
+    assert.throws(() => rec.snapshot(), /incomplete or failed/);
+    assert.throws(() => rec.inputs.now(), /invalidated/);
+  }
+  const dup = createStrictJobInputRecorder(ports);
+  assert.equal(dup.inputs.randomUUID(), good.value);
+  assert.throws(() => dup.inputs.randomUUID(), /invalid job input/);
+  assert.throws(() => dup.snapshot(), /incomplete or failed/);
+  const limit = createStrictJobInputRecorder(ports);
+  for (let i = 0; i < 16384; i++) limit.inputs.now();
+  assert.equal(limit.snapshot().length, 16384);
+  const valid = createStrictJobInputReplay(limit.snapshot());
+  for (let i = 0; i < 16384; i++) valid.inputs.now();
+  valid.assertExhausted();
+  assert.throws(() => limit.inputs.now(), /limit/);
+  assert.throws(() => limit.snapshot(), /incomplete or failed/);
+  let reentrant;
+  reentrant = createStrictJobInputRecorder({ ...ports, now() {
+    try { reentrant.inputs.random(); } catch { /* caller must not recover validity */ }
+    return 1;
+  } });
+  assert.throws(() => reentrant.inputs.now(), /invalidated/);
+  assert.throws(() => reentrant.snapshot(), /incomplete or failed/);
+  const empty = createStrictJobInputReplay([]);
+  empty.assertExhausted();
+  assert.throws(() => empty.inputs.now(), /mismatch/);
 });

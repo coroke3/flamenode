@@ -776,6 +776,97 @@ export function createStrictD1TraceRecorder(realDb) {
   });
 }
 
+// Invocation-scoped logical inputs for a future seeded D1 record/replay pair.
+// Never patch global Date/crypto/Math here: real profiler clocks, deadlines,
+// cancellation, other requests and job concurrency must remain independent.
+const JOB_INPUT_TAPE_LIMIT = 16384;
+const JOB_INPUT_KINDS = ["now", "randomUUID", "random"];
+function validateJobInput(kind, value, uuids) {
+  if (kind === "now" && Number.isSafeInteger(value) && value >= 0 && value <= 8640000000000000) return;
+  if (kind === "random" && typeof value === "number" && Number.isFinite(value) && value >= 0 && value < 1) return;
+  if (kind === "randomUUID" && typeof value === "string" &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value) &&
+      !uuids.has(value)) {
+    uuids.add(value);
+    return;
+  }
+  throw Error("invalid job input tape value: " + kind);
+}
+function jobInputPorts(call) {
+  return Object.freeze({
+    now: () => call("now"),
+    randomUUID: () => call("randomUUID"),
+    random: () => call("random"),
+  });
+}
+/** Explicit synchronous input ports; each invocation gets a fresh recorder. */
+export function createStrictJobInputRecorder(ports) {
+  if (!ports || JOB_INPUT_KINDS.some(kind => typeof ports[kind] !== "function"))
+    throw Error("invalid job input ports");
+  const entries = [], uuids = new Set();
+  let failed = false, pending = false;
+  const invalidate = message => { failed = true; throw Error(message); };
+  const inputs = jobInputPorts(kind => {
+    if (failed) return invalidate("job input recording invalidated");
+    if (pending || entries.length >= JOB_INPUT_TAPE_LIMIT)
+      return invalidate("job input recording overlap or limit");
+    pending = true;
+    try {
+      const value = ports[kind]();
+      validateJobInput(kind, value, uuids);
+      if (failed) return invalidate("job input recording invalidated");
+      entries.push({ kind, value });
+      return value;
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally { pending = false; }
+  });
+  return Object.freeze({
+    inputs,
+    snapshot() {
+      if (failed || pending) throw Error("incomplete or failed job input recording");
+      return entries.map(entry => ({ ...entry }));
+    },
+  });
+}
+/** A replay has its own immutable, bounded tape and exact global call order. */
+export function createStrictJobInputReplay(tape) {
+  const entries = [];
+  try {
+    if (!Array.isArray(tape)) throw Error("expected array");
+    const length = d1TraceOwnValue(tape, "length");
+    if (length > JOB_INPUT_TAPE_LIMIT || Reflect.ownKeys(tape).length !== length + 1)
+      throw Error("invalid tape length");
+    const uuids = new Set();
+    for (let i = 0; i < length; i++) {
+      const entry = d1TraceOwnValue(tape, String(i));
+      if (!entry || ![Object.prototype, null].includes(Object.getPrototypeOf(entry)) ||
+          Reflect.ownKeys(entry).length !== 2) throw Error("invalid tape entry");
+      const kind = d1TraceOwnValue(entry, "kind"), value = d1TraceOwnValue(entry, "value");
+      validateJobInput(kind, value, uuids);
+      entries.push({ kind, value });
+    }
+  } catch (error) { throw Error("invalid job input tape: " + error.message); }
+  let cursor = 0, failed = false;
+  const invalidate = message => { failed = true; throw Error(message); };
+  const inputs = jobInputPorts(kind => {
+    if (failed) return invalidate("job input replay invalidated");
+    const entry = entries[cursor];
+    if (!entry || entry.kind !== kind) return invalidate("job input tape mismatch at step " + cursor);
+    cursor++;
+    return entry.value;
+  });
+  return Object.freeze({
+    inputs,
+    consumed: () => cursor,
+    assertExhausted() {
+      if (failed) throw Error("job input replay invalidated");
+      if (cursor !== entries.length) return invalidate("unconsumed job input tape");
+    },
+  });
+}
+
 export function parseArgs(args) {
   const opts = { dryRun: false, run: false, samples: MIN_SAMPLES, coldSamples: MIN_SAMPLES,
     warmup: 10, port: 8789, inspectorPort: 9240, out: null, probe: false, only: null };
