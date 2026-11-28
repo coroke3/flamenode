@@ -632,21 +632,17 @@ async function closeCircuitIfReady(
     // Best effort only.
   } finally {
     hitCloseInFlight = false;
-    if (openRepair && localCircuitState.open) {
-      if (!shouldCloseDegradedCircuit(localCircuitState.hitStreak)) {
-        await attemptOpenRepair(kv, Date.now());
-      } else if (allowNewerRepairFollowup && openRepair !== repairAtStart &&
-        Date.now() < localCircuitState.openUntil) {
-        // A newer OPEN accrued its own three hits while this close was busy.
-        // Use one fresh probe after releasing the old lock, not its stale read.
-        // Bound the follow-up to avoid looping on further overlapping repairs.
-        await closeCircuitIfReady(kv, Date.now(), false);
-      }
+    if (openRepair && localCircuitState.open &&
+      !shouldCloseDegradedCircuit(localCircuitState.hitStreak)) {
+      await attemptOpenRepair(kv, Date.now());
     }
-    if (allowNewerRepairFollowup && missRevisionAtStart !== recoveryMissRevision &&
-      localCircuitState.open && Date.now() < localCircuitState.openUntil &&
-      shouldCloseDegradedCircuit(localCircuitState.hitStreak)) {
-      // One fresh recheck only, never cancel an already-started DELETE.
+    if (allowNewerRepairFollowup && localCircuitState.open &&
+      Date.now() < localCircuitState.openUntil &&
+      shouldCloseDegradedCircuit(localCircuitState.hitStreak) &&
+      ((openRepair && openRepair !== repairAtStart) ||
+        missRevisionAtStart !== recoveryMissRevision)) {
+      // A newer repair and an intervening miss can both earn a fresh recheck.
+      // Consume the same single follow-up budget, even if that recheck fails.
       await closeCircuitIfReady(kv, Date.now(), false);
     }
   }

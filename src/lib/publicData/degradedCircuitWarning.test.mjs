@@ -58,6 +58,10 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
   const kv = {
     async get(key) {
       reads.push(key);
+      if (faults[0] === "open-get" && key === openKey) {
+        faults.shift();
+        throw new Error("synthetic OPEN GET failure");
+      }
       if (now >= (expirations.get(key) ?? Infinity)) values.delete(key);
       const value = values.get(key) ?? null;
       await pauseIfSelected("get", key);
@@ -96,6 +100,7 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
     });
   return { ...api, values, writes, warnings, writeTimes, rateViolations, reads, openKey, hitKey, missKey,
     get: key => kv.get(key),
+    failNextOpenGet() { faults.push("open-get"); },
     tick(ms) { now += ms; }, now: () => now,
     replaceRemoteMarker(present) {
       // Model a provider-side change without a local revision or local write.
@@ -850,6 +855,44 @@ function registerTests(test, equal, runtime) {
     equal(f.values.has(f.openKey),false);
     equal(f.rateViolations.length,0);
   });
+
+  for (const fail of [false,true]) {
+    for (const freshHits of [2,3]) {
+      test("SEC-798: shared newer-repair and miss recheck budget " + fail + "/" + freshHits, async () => {
+        const f = make({initial:0});
+        f.seed({bucket:1,observed:19,pending:0,lastFlushAt:-Infinity});
+        const pause = f.pause("get", f.openKey);
+        const hitting = f.hit();
+        await pause.started;
+        await f.miss(f.now());
+        equal(f.snapshot().stage,"marker");
+        await f.hit(); await f.hit();
+        await f.miss(f.now());
+        for (let i=0;i<freshHits;i++) await f.hit();
+        if (fail) f.failNextOpenGet();
+        const before = f.reads.length;
+        pause.resume(); await hitting;
+        if (freshHits === 3) {
+          equal(f.reads.length-before,1);
+          equal(f.snapshot().open,fail);
+          equal(f.snapshot().stage,fail ? "marker" : null);
+          if (fail) {
+            await f.hit();
+            equal(f.snapshot().open,false);
+            equal(f.snapshot().stage,null);
+          }
+        } else {
+          // The still-unearned close must not run; unfinished marker repair
+          // can be attempted, including a best-effort failure.
+          equal(f.snapshot().open,true);
+          equal(f.reads.length-before <= 2,true);
+          if (fail) equal(f.snapshot().stage,"marker");
+        }
+        equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length,0);
+        equal(f.rateViolations.length,0);
+      });
+    }
+  }
 
 }
 
