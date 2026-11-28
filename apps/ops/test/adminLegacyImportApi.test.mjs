@@ -451,6 +451,7 @@ test("MIG-0737 U02: only a coherent matching apply receipt may renew continuatio
     { plan_hash: undefined }, { plan_hash: "other-plan" },
     { mode: undefined }, { mode: "preview" },
     { kind: "committed_progress_pending" },
+    { errors: ["private-error-canary"] }, { errors: [""] },
     { expires_at: undefined }, { expires_at: now }, { expires_at: now - 1 },
     { expires_at: Number.MAX_SAFE_INTEGER + 1 },
     { progress: undefined }, { progress: { stage: "unknown", index: 0, completed: 1, total: 2 } },
@@ -471,9 +472,11 @@ test("MIG-0737 U02: only a coherent matching apply receipt may renew continuatio
     assert.deepEqual(out, { status: "unavailable" }, JSON.stringify(patch));
     assert.equal(requests, 1, "invalid response must not trigger another POST");
   }
-  const out = await applyLegacyImportStep(async () => json(200, result), credential, now);
-  assert.equal(out.status, "ok");
-  assert.deepEqual(out.data, result);
+  for (const accepted of [result, { ...result, errors: [], warnings: ["notice"] }]) {
+    const out = await applyLegacyImportStep(async () => json(200, accepted), credential, now);
+    assert.equal(out.status, "ok");
+    assert.deepEqual(out.data, accepted);
+  }
 });
 
 

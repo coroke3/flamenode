@@ -286,7 +286,7 @@ export async function applyLegacyImportStep(
       const progress = recoveryProgressSchema.safeParse(checked.data.progress);
       const step = z.object({ complete: z.literal(false) }).safeParse(checked.data.result);
       if (checked.data.mode !== "apply" || checked.data.plan_hash !== credential.planHash ||
-          checked.data.kind === "committed_progress_pending" ||
+          checked.data.kind === "committed_progress_pending" || (checked.data.errors?.length ?? 0) !== 0 ||
           checked.data.expires_at === undefined || !Number.isSafeInteger(checked.data.expires_at) ||
           checked.data.expires_at <= nowSeconds || !progress.success ||
           progress.data.stage === "complete" || !step.success) return { status: "unavailable" };

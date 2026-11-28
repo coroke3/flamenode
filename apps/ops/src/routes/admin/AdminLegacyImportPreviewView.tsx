@@ -148,7 +148,8 @@ type CompletedChunkStarts = Map<number, Set<number>>;
 function isCompletedPlan(step: LegacyImportStep, planHash: string): boolean {
   const result = step.result;
   const progress = step.progress;
-  return step.plan_hash === planHash && step.continuation_required === false &&
+  return step.mode === "apply" && step.plan_hash === planHash && step.continuation_required === false &&
+    step.kind !== "committed_progress_pending" && (step.errors?.length ?? 0) === 0 &&
     typeof result === "object" && result !== null && "complete" in result && result.complete === true &&
     progress !== undefined && progress.stage === "complete" && progress.index === 0 &&
     Number.isSafeInteger(progress.total) && progress.total >= 0 && progress.completed === progress.total;

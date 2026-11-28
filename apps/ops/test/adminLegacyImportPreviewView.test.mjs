@@ -591,6 +591,11 @@ test("MIG-0737 U02: unbound, incomplete and ambiguous receipts cannot mark a chu
   const variants = [
     { fileRanges: [receipt], response: { ...done, plan_hash: "other-hash" } },
     { fileRanges: [receipt], response: { ...done, plan_hash: undefined } },
+    { fileRanges: [receipt], response: { ...done, mode: undefined } },
+    { fileRanges: [receipt], response: { ...done, mode: "preview" } },
+    { fileRanges: [receipt], response: { ...done, kind: "committed_progress_pending" } },
+    { fileRanges: [receipt], response: { ...done, errors: ["private-error-canary"] } },
+    { fileRanges: [receipt], response: { ...done, errors: [""] } },
     { fileRanges: [receipt], response: { ...done, result: { complete: false } } },
     { fileRanges: [receipt], response: { ...done, progress: { stage: "complete", index: 0, completed: 1, total: 2 } } },
     { fileRanges: [receipt], response: { ...done, continuation_required: true } },
@@ -748,6 +753,7 @@ test("MIG-0737 U02: incoherent preview receipts cannot enable or restore apply",
 test("MIG-0737 U02: mismatched or incomplete 200 continuation cannot reissue apply control", async () => {
   for (const patch of [
     { plan_hash: "other-plan" }, { plan_hash: undefined }, { mode: "preview" },
+    { errors: ["private-error-canary"] }, { errors: [""] },
     { result: { complete: true } }, { expires_at: undefined },
     { progress: { stage: "complete", index: 0, completed: 2, total: 2 } },
   ]) {
@@ -766,7 +772,7 @@ test("MIG-0737 U02: mismatched or incomplete 200 continuation cannot reissue app
       assert.doesNotMatch(ui.host.textContent, /続きの1ステップを承認して実行/);
       assert.equal([...ui.host.querySelectorAll("button")].find(el =>
         el.textContent.trim() === "確認して1ステップ反映").disabled, true);
-      assert.doesNotMatch(ui.host.innerHTML, /private-hash|other-plan|private-token/);
+      assert.doesNotMatch(ui.host.innerHTML, /private-hash|other-plan|private-token|private-error-canary/);
     } finally { await ui.cleanup(); }
   }
 });
