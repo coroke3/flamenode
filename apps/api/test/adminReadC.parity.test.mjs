@@ -333,6 +333,62 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("#924 member identity receipt uses exact bounded JSON bytes and minimal first projection", async () => {
+    const videoId = "av-924-id-bound";
+    const path = "/videos/" + videoId + "/members";
+    for (const [unit, exact] of [["a", 65532], ["日", 21844], ["😀", 16383], ["\\", 32766], ["\u0001", 10922]]) {
+      for (const extra of [0, 1]) {
+        sqlite.exec("SAVEPOINT member_id_bound");
+        try {
+          const id = unit.repeat(exact + extra);
+          const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
+          insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
+          insert(sqlite, "video_members", { id, video_id: videoId, name: "Bound", comment: "final only",
+            order_index: 0, is_public_member: 1, can_edit: 0 });
+          const expectedBind = JSON.stringify([id]);
+          assert.equal(Buffer.byteLength(expectedBind) <= 64 * 1024, extra === 0);
+          const d1 = createD1(sqlite);
+          const prepare = d1.prepare;
+          let firstRows;
+          const finalBinds = [];
+          d1.prepare = sql => {
+            const stmt = prepare(sql);
+            return { ...stmt, bind(...args) {
+              const bound = stmt.bind(...args);
+              if (sql.includes("AS ids_json")) finalBinds.push(args[1]);
+              return { ...bound, async all() {
+                const result = await bound.all();
+                if (sql.includes("chosenIds AS MATERIALIZED")) firstRows = result.results;
+                return result;
+              }};
+            }};
+          };
+          const res = await call(path, "tok-root", { d1 });
+          assert.deepEqual(firstRows.map(row => Object.keys(row).sort()), [["id","k","order_index"],["id","k","order_index"]]);
+          assert.equal(res.stats.writes, 0);
+          assert.equal(res.stats.batches, 0);
+          assert.equal(res.headers.get("cache-control"), "private, no-store");
+          if (extra === 0) {
+            assert.equal(res.status, 200);
+            assert.deepEqual(finalBinds, [expectedBind]);
+            assert.equal(res.stats.statements, 3);
+            const parsed = AdminVideoMembersResponseSchema.parse(res.body);
+            assert.equal(parsed.initialMembers.length, 1);
+            assert.equal(parsed.initialMembers[0].comment, "final only");
+            assert.deepEqual(parsed.initialMembers[0].chapters, []);
+          } else {
+            assert.equal(res.status, 503);
+            assert.deepEqual(res.body, { error: "unavailable" });
+            assert.deepEqual(finalBinds, []);
+            assert.equal(res.stats.statements, 2);
+          }
+        } finally {
+          sqlite.exec("ROLLBACK TO member_id_bound; RELEASE member_id_bound");
+        }
+      }
+    }
+  });
+
   test("T01 users/[id]/edit: equals CURRENT AdminUserEditPage logic", async () => {
     const userId = "u_alice";
     const res = await call(`/users/${userId}/edit`, "tok-root");

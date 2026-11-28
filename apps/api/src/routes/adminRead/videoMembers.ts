@@ -37,7 +37,18 @@ const metadata = `SELECT 0 AS k,v.id,v.title AS name,v.youtube_video_id,v.collab
   FROM videos v WHERE v.id=(SELECT video_id FROM params)
   UNION ALL
   SELECT 1,id,name,NULL,NULL,x_user_id,role,comment,order_index,can_edit,is_public_member,NULL,NULL FROM chosen`;
-const firstSql = `WITH params AS (SELECT ? AS video_id), ${chosen} ${metadata} ORDER BY k,order_index,chapter_time,id`;
+// The first receipt needs only decoded identities and ordering; avoid transferring
+// titles, notes and member metadata twice. The final statement owns all values.
+interface IdentityRow {
+  k: number;
+  id: string;
+}
+const firstSql = `WITH params AS (SELECT ? AS video_id), chosenIds AS MATERIALIZED (
+  SELECT m.id,m.order_index FROM video_members m INNER JOIN videos v ON v.id=m.video_id
+  WHERE m.video_id=(SELECT video_id FROM params) AND m.is_public_member=1
+  ORDER BY m.order_index,m.id LIMIT ${MAX_VIDEO_MEMBERS + 1})
+  SELECT 0 AS k,v.id,NULL AS order_index FROM videos v WHERE v.id=(SELECT video_id FROM params)
+  UNION ALL SELECT 1,id,order_index FROM chosenIds ORDER BY k,order_index,id`;
 // Use decoded IDs from the first result exactly as CURRENT does. EXISTS selects
 // each stored chapter once, including when multiple raw prefixes match. Re-read
 // metadata in the same statement; the decoded ordered membership is checked below.
@@ -52,27 +63,39 @@ const finalSql = `WITH params AS (SELECT ? AS video_id, ? AS ids_json), ${chosen
          OR instr(c.id,CAST(m.value AS TEXT)||':legacy:')=1)
   ORDER BY k,order_index,chapter_time,id`;
 
-function memberIds(rows: readonly SnapshotRow[]): string[] {
+function memberIds(rows: readonly IdentityRow[]): string[] {
   return rows.filter(row => row.k === 1).map(row => {
     if (typeof row.id !== "string") throw new Error("member_id_invalid");
     return row.id;
   });
 }
 
-// Bound each stringify before calling it, then the complete JSON bind. This
-// conservative receipt limit is a proposed guard, not a new storage-ID policy.
+// The usual short IDs fit by a conservative upper bound. Only near the
+// budget do we count exact JSON UTF-8 bytes, including escapes and surrogate
+// pairs, before one bounded stringify. No whole oversized JSON allocation.
 function memberIdsJson(ids: readonly string[]): string {
-  let budget = MAX_MEMBER_ID_JSON_BYTES - 2;
-  const encoder = new TextEncoder();
-  const fragments: string[] = [];
+  const punctuation = 2 + Math.max(0, ids.length - 1) + 2 * ids.length;
+  let upper = punctuation;
+  for (const id of ids) upper += 6 * id.length;
+  if (upper <= MAX_MEMBER_ID_JSON_BYTES) return JSON.stringify(ids);
+  let remaining = MAX_MEMBER_ID_JSON_BYTES - punctuation;
   for (const id of ids) {
-    if (2 + 6 * id.length > MAX_MEMBER_ID_JSON_BYTES) throw new Error("member_ids_too_large");
-    const fragment = JSON.stringify(id);
-    budget -= encoder.encode(fragment).byteLength + (fragments.length ? 1 : 0);
-    if (budget < 0) throw new Error("member_ids_too_large");
-    fragments.push(fragment);
+    if (id.length > remaining) throw new Error("member_ids_too_large");
+    for (let i = 0; i < id.length; i++) {
+      const code = id.charCodeAt(i);
+      if (code === 0x22 || code === 0x5c || code === 8 || code === 9 || code === 10 || code === 12 || code === 13) remaining -= 2;
+      else if (code < 0x20) remaining -= 6;
+      else if (code < 0x80) remaining--;
+      else if (code < 0x800) remaining -= 2;
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < id.length && id.charCodeAt(i + 1) >= 0xdc00 && id.charCodeAt(i + 1) <= 0xdfff) {
+        remaining -= 4;
+        i++;
+      } else if (code >= 0xd800 && code <= 0xdfff) remaining -= 6;
+      else remaining -= 3;
+      if (remaining < 0) throw new Error("member_ids_too_large");
+    }
   }
-  return `[${fragments.join(",")}]`;
+  return JSON.stringify(ids);
 }
 
 /** CURRENT formatMemberChapterTime (src/lib/video/memberInput.ts:58). */
@@ -85,7 +108,7 @@ function formatMemberChapterTime(seconds: number): string {
 export const adminVideoMembersRoutes = new Hono<AppEnv>().get("/:id/members", async (c) => {
   const videoId = c.req.param("id");
   const db = c.env.DB;
-  const { results: first } = await db.prepare(firstSql).bind(videoId).all<SnapshotRow>();
+  const { results: first } = await db.prepare(firstSql).bind(videoId).all<IdentityRow>();
   if (!first.some(row => row.k === 0)) return c.json({ error: "Not Found" }, 404);
   if (first.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);
   const ids = memberIds(first);
