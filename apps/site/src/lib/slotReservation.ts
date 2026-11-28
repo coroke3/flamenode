@@ -54,6 +54,32 @@ function parseResult(value: unknown): SlotReservationResult {
   if (typeof result.ok !== "boolean") {
     throw new TypeError("Invalid slot reservation response: missing ok");
   }
+  // U03y: preserve CURRENT's optional success fields until U04 can import
+  // the merged MIG-0657 schema, but never pass malformed present fields
+  // into feedback, navigation or reconciliation. A corrupt response after
+  // a possibly committed POST is a communication error, not a typed denial.
+  if (result.ok) {
+    if (result.slotId !== undefined && typeof result.slotId !== "string") {
+      throw new TypeError("Invalid slot reservation response: slotId");
+    }
+    for (const key of ["slotCount", "groupSize"] as const) {
+      const count = result[key];
+      if (count !== undefined &&
+          (typeof count !== "number" || !Number.isSafeInteger(count) || count <= 0)) {
+        throw new TypeError(`Invalid slot reservation response: ${key}`);
+      }
+    }
+    if (result.pendingPublicReflection !== undefined &&
+        typeof result.pendingPublicReflection !== "boolean") {
+      throw new TypeError("Invalid slot reservation response: pendingPublicReflection");
+    }
+  } else {
+    for (const key of ["message", "reason"] as const) {
+      if (result[key] !== undefined && typeof result[key] !== "string") {
+        throw new TypeError(`Invalid slot reservation response: ${key}`);
+      }
+    }
+  }
   return value as SlotReservationResult;
 }
 

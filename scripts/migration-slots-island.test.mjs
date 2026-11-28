@@ -171,6 +171,78 @@ test("U03d SA-065..068 reject undecodable or contradictory HTTP results without 
   }
 });
 
+test("U03y SA-065..068 malformed present feedback fields are ambiguous, not success or typed denial", async () => {
+  const malformed = [];
+  for (const value of [null, 7, {}, []]) {
+    malformed.push([200, { ok: true, slotId: value }]);
+  }
+  for (const key of ["slotCount", "groupSize"]) {
+    for (const value of [null, "2", true, 0, -1, 1.5, 9007199254740992, {}, []]) {
+      malformed.push([200, { ok: true, [key]: value }]);
+    }
+  }
+  for (const value of [null, "false", 1, {}, []]) {
+    malformed.push([200, { ok: true, pendingPublicReflection: value }]);
+  }
+  for (const key of ["message", "reason"]) {
+    for (const value of [null, 1, true, {}, []]) {
+      malformed.push([403, { ok: false, [key]: value }]);
+      malformed.push([409, { ok: false, [key]: value }]);
+    }
+  }
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    for (const [status, body] of malformed) {
+      let requests = 0;
+      const fetcher = async () => {
+        requests++;
+        return Response.json(body, { status });
+      };
+      await assert.rejects(mutate(fetcher), TypeError, id);
+      assert.equal(requests, 1);
+      const result = await runSlotMutation(settlementPresentations[index],
+        () => mutate(fetcher), () => settlementPath);
+      assert.equal(result.kind, "communication-error", id);
+      assert.equal(result.refresh, true, "read-only reconciliation is required");
+      assert.equal(requests, 2, "one call per explicit attempt, never a retry");
+    }
+    // JSON number overflow is possible on a wire even though JSON.stringify
+    // converts nonfinite JS values to null.
+    for (const key of ["slotCount", "groupSize"]) {
+      let requests = 0;
+      const result = await runSlotMutation(settlementPresentations[index],
+        () => mutate(async () => {
+          requests++;
+          return new Response(`{"ok":true,"${key}":1e400}`, { status: 200 });
+        }), () => settlementPath);
+      assert.equal(result.kind, "communication-error");
+      assert.equal(result.refresh, true);
+      assert.equal(requests, 1);
+    }
+  }
+});
+
+test("U03y provisional optional fields and unknown additive fields retain CURRENT compatibility", async () => {
+  const cases = [
+    [200, { ok: true }],
+    [200, { ok: true, slotId: "s", slotCount: 1, groupSize: 2, pendingPublicReflection: false }],
+    [200, { ok: true, pendingPublicReflection: true, future_field: { version: 2 } }],
+    [403, { ok: false }],
+    [403, { ok: false, message: "", reason: "" }],
+    [409, { ok: false, message: "先に確保されました", future_field: ["new"] }],
+  ];
+  for (const [id, mutate] of slotMutationCalls) {
+    for (const [status, body] of cases) {
+      let requests = 0;
+      const actual = await mutate(async () => {
+        requests++;
+        return Response.json(body, { status });
+      });
+      assert.deepEqual(actual, { status, result: body }, id);
+      assert.equal(requests, 1);
+    }
+  }
+});
+
 // A real loopback server is necessary: a fake fetch sees only one invocation
 // even when Fetch internally follows a redirect and sends another request.
 for (const [id, mutate] of slotMutationCalls) {
