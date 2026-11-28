@@ -1,7 +1,7 @@
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import type { AppEnv } from "../../env.ts";
 import { sessionMiddleware } from "../../auth/session.ts";
-import { loadPublicSnapshot } from "../../lib/publicSnapshot.ts";
+import { loadPublicSnapshot, resolveGuardMode, revalidatePublicSnapshotManifest } from "../../lib/publicSnapshot.ts";
 import { isLiveApiEnabled, resolvePublicOperationMode } from "../live/operationMode.ts";
 import { normalizeStaticVideoDetail } from "@flamenode/server-core/publicData/videoDetailCore";
 import {
@@ -182,7 +182,11 @@ function emptyOverlay(args?: {
  * The playlist and one-row editor projection are optional; private chapters
  * and permission facts are not. Never truncate a PUT-ready chapter note.
  */
-function boundedOverlayResponse(c: Context<AppEnv>, body: VideoViewerOverlayDto): Response {
+async function boundedOverlayResponse(
+  c: Context<AppEnv>,
+  body: VideoViewerOverlayDto,
+  verifyAdmission: (() => Promise<boolean>) | null,
+): Promise<Response> {
   const encode = (dto: VideoViewerOverlayDto) => JSON.stringify(dto);
   // Every UTF-16 code unit needs at least one UTF-8 byte (surrogate pairs
   // need four bytes for two units). Reject obviously oversized JSON before
@@ -263,6 +267,11 @@ function boundedOverlayResponse(c: Context<AppEnv>, body: VideoViewerOverlayDto)
         return c.json({ error: "viewer_overlay_unavailable" }, 503, UNAVAILABLE_HEADERS);
       }
     }
+  }
+  // Serialize and enforce the byte ceiling before the final admission check.
+  // Every successful/degraded response uses the same initial video epoch.
+  if (verifyAdmission && !(await verifyAdmission())) {
+    return c.json({ error: "viewer_overlay_unavailable" }, 503, UNAVAILABLE_HEADERS);
   }
   return c.body(json, 200, {
     ...PRIVATE_HEADERS,
@@ -352,6 +361,14 @@ export function createVideoViewerOverlayRoutes(
       return c.json({ error: "video_not_found" }, 404, PRIVATE_HEADERS);
     }
 
+    // Admission belongs to the primary video snapshot, not the later playlist
+    // snapshot. A missing receipt in enforce mode is never an allowed fallback.
+    const verifyAdmission = resolveGuardMode(c.env.PUBLIC_VISIBILITY_GUARD_MODE) === "enforce"
+      ? () => revalidatePublicSnapshotManifest(c.env.BUCKET, snapshot.manifestEtag)
+      : null;
+    const finalizeOverlay = (body: VideoViewerOverlayDto) =>
+      boundedOverlayResponse(c, body, verifyAdmission);
+
     // An editor lookup is one user-selected D1 row, not a playlist view.
     // Skip the unrelated event-playlist R2 read and any large playlist DTO.
     // Duplicate query keys are ambiguous and never grant a targeted edit.
@@ -377,12 +394,12 @@ export function createVideoViewerOverlayRoutes(
 
     const operationMode = await resolvePublicOperationMode(c.env, { allowD1: false });
     if (!isLiveApiEnabled(operationMode)) {
-      return boundedOverlayResponse(c, emptyOverlay(publicPlaylist));
+      return finalizeOverlay(emptyOverlay(publicPlaylist));
     }
 
     await resolveSession(c, async () => {});
     if (c.get("sessionState") === "unavailable") {
-      return boundedOverlayResponse(c, {
+      return finalizeOverlay({
         ...emptyOverlay(publicPlaylist),
         authUnavailable: true,
       });
@@ -390,13 +407,13 @@ export function createVideoViewerOverlayRoutes(
 
     const viewer = c.get("user");
     if (!viewer) {
-      return boundedOverlayResponse(c, emptyOverlay(publicPlaylist));
+      return finalizeOverlay(emptyOverlay(publicPlaylist));
     }
 
     // CURRENT getCurrentUserContext: the user row (terms) and the approved linked X ids are read for
     // every signed-in viewer, banned included; a failed read is "auth unavailable" (signed out shape).
     const authUnavailable = () =>
-      boundedOverlayResponse(c, { ...emptyOverlay(publicPlaylist), authUnavailable: true });
+      finalizeOverlay({ ...emptyOverlay(publicPlaylist), authUnavailable: true });
     if (!c.env.DB) return authUnavailable();
 
     let degraded: Pick<
@@ -450,7 +467,7 @@ SELECT
         return authUnavailable();
       }
       // CURRENT: a session whose user row is gone is signed out.
-      if (!row1?.user_json) return boundedOverlayResponse(c, emptyOverlay(publicPlaylist));
+      if (!row1?.user_json) return finalizeOverlay(emptyOverlay(publicPlaylist));
 
       const userData = JSON.parse(row1.user_json) as Record<string, unknown>;
       const isTosAccepted = userData.is_tos_accepted === 1;
@@ -482,7 +499,7 @@ SELECT
       const viewerCanWriteChapters = viewerXApproved && isTosAccepted && !termsReacceptRequired && viewer.is_banned !== 1;
 
       if (viewer.is_banned === 1) {
-        return boundedOverlayResponse(c, {
+        return finalizeOverlay({
           ...emptyOverlay(publicPlaylist),
           loggedIn: true,
           isBanned: true,
@@ -708,13 +725,13 @@ SELECT
       // Notes must be complete when offered for PUT. If the response would
       // exceed S2's 64KiB limit, fail closed instead of truncating any note,
       // returning a partially usable editor, or serializing an oversized body.
-      return boundedOverlayResponse(c, result);
+      return finalizeOverlay(result);
     } catch {
       // The degraded response is intentionally stable regardless of provider detail.
       logViewerOverlayProviderError("db read");
       if (!degraded) return authUnavailable();
       // CURRENT: the viewer is known, the overlay read failed.
-      return boundedOverlayResponse(c, {
+      return finalizeOverlay({
         ...emptyOverlay(publicPlaylist),
         loggedIn: true,
         authUnavailable: true,

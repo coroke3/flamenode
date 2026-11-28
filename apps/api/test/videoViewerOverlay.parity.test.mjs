@@ -327,6 +327,154 @@ if (runUnderRootTsx(import.meta.url)) {
     return { sqlite, d1, db, bucket, kv, env, pubRef };
   }
 
+
+  test("SEC-712 RH-031: primary visibility epoch gates every successful response branch", async () => {
+    const manifestKey = "visibility/blocked-entities.v1.json";
+    const videoKey = "videos/vid-pub.json";
+    const playlistKey = "events/evt-1/playlist.v1.json";
+    const branches = [
+      { name: "static", staticOnly: true, playlist: true, reads: 0 },
+      { name: "anonymous", playlist: true, reads: 0 },
+      { name: "authenticated", token: "tok-alice", playlist: true, reads: 3 },
+      { name: "banned", token: "tok-banned", reads: 2 },
+      { name: "editor", token: "tok-alice", editor: true, reads: 3 },
+      { name: "first-db-failure", token: "tok-alice", failure: "'approved_x_ids'", reads: 3 },
+      { name: "second-db-failure", token: "tok-alice", failure: "AS chapters_json", reads: 3 },
+    ];
+    for (const branch of branches) {
+      for (const scenario of ["stable", "primary-race", "head-error", "head-missing", "head-empty"]) {
+        const { env, bucket, d1, sqlite } = setupTestEnv();
+        try {
+          env.PUBLIC_VISIBILITY_GUARD_MODE = "enforce";
+          if (branch.staticOnly) env.FORCE_STATIC_ONLY = "1";
+          let epoch = '"epoch-1"';
+          const setManifest = (entityId = null) => {
+            epoch = entityId ? '"epoch-2"' : '"epoch-1"';
+            const data = JSON.stringify({ schema_version: 1, revision: entityId ? 2 : 1,
+              generated_at: 1700000000, entities: entityId ? [{ entity_type: "video",
+                entity_id: entityId, fence_token: "fence-2", blocked_at: 1700000001 }] : [] });
+            bucket.setRaw(manifestKey, { data, etag: epoch });
+          };
+          setManifest();
+          const trace = [];
+          const get = bucket.get.bind(bucket);
+          bucket.get = async key => {
+            trace.push("GET " + key);
+            const object = await get(key);
+            if (key !== videoKey || !object || scenario !== "primary-race") return object;
+            return { ...object, async json() {
+              const value = await object.json();
+              setManifest("vid-pub");
+              return value;
+            }};
+          };
+          let heads = 0;
+          bucket.head = async key => {
+            trace.push("HEAD " + key);
+            assert.equal(key, manifestKey);
+            heads += 1;
+            // The playlist's own check is not the primary admission check.
+            const final = heads === (branch.playlist ? 2 : 1);
+            if (final && scenario === "head-error") throw new Error("synthetic HEAD error");
+            if (final && scenario === "head-missing") return null;
+            if (final && scenario === "head-empty") return { etag: "" };
+            return { etag: epoch };
+          };
+          if (branch.failure) {
+            const prepare = env.DB.prepare.bind(env.DB);
+            env.DB.prepare = sql => {
+              if (String(sql).includes(branch.failure)) throw new Error("synthetic D1 failure");
+              return prepare(sql);
+            };
+          }
+          const query = branch.playlist ? "?playlist=evt-1"
+            : branch.editor ? "?editChapterId=chap-pub&playlist=evt-1" : "";
+          const response = await app.request("/api/videos/vid-pub/viewer-overlay" + query,
+            branch.token ? { headers: { cookie: "authjs.session-token=" + branch.token } } : {}, env);
+          const text = await response.text();
+          const label = branch.name + "/" + scenario;
+          assert.equal(response.status, scenario === "stable" ? 200 : 503, label);
+          assert.equal(response.headers.get("Cache-Control"), "private, no-store, no-cache, must-revalidate", label);
+          assert.equal(response.headers.get("Pragma"), "no-cache", label);
+          assert.ok(Buffer.byteLength(text) <= 64 * 1024, label);
+          assert.equal(trace.filter(x => x === "GET " + videoKey).length, 1, label);
+          assert.equal(trace.filter(x => x === "GET " + playlistKey).length, branch.playlist ? 1 : 0, label);
+          assert.equal(heads, branch.playlist ? 2 : 1, label);
+          assert.equal(trace.at(-1), "HEAD " + manifestKey, label);
+          assert.ok(d1.stats.statements <= branch.reads, label);
+          assert.equal(d1.stats.writes, 0, label);
+          if (scenario === "stable") {
+            const dto = JSON.parse(text);
+            assert.equal(VideoViewerOverlayResponseSchema.safeParse(dto).success, true, label);
+            assert.equal(Object.hasOwn(dto, "manifestEtag"), false, label);
+            if (branch.editor) assert.deepEqual(dto.editablePublicChapters.map(c => c.id), ["chap-pub"], label);
+            if (branch.name === "authenticated") assert.equal(dto.privateChapters.length, 1, label);
+            if (branch.name === "banned") assert.equal(dto.isBanned, true, label);
+            if (branch.failure) assert.equal(dto.authUnavailable, true, label);
+          } else {
+            assert.equal(response.headers.get("Retry-After"), "3", label);
+            assert.deepEqual(JSON.parse(text), { error: "viewer_overlay_unavailable" }, label);
+          }
+        } finally {
+          sqlite.close();
+        }
+      }
+    }
+  });
+
+  test("SEC-712 RH-031: playlist-time epoch drift fails closed and pre-admission fence skips D1", async () => {
+    for (const scenario of ["before-primary", "during-playlist-primary", "during-playlist-other", "stable-other"]) {
+      const { env, bucket, d1, sqlite } = setupTestEnv();
+      try {
+        const manifestKey = "visibility/blocked-entities.v1.json";
+        const videoKey = "videos/vid-pub.json";
+        const playlistKey = "events/evt-1/playlist.v1.json";
+        env.PUBLIC_VISIBILITY_GUARD_MODE = "enforce";
+        env.FORCE_STATIC_ONLY = "1";
+        let epoch = '"epoch-1"';
+        const setManifest = (id, revision) => {
+          epoch = '"epoch-' + revision + '"';
+          bucket.setRaw(manifestKey, { etag: epoch, data: JSON.stringify({
+            schema_version: 1, revision, generated_at: 1700000000,
+            entities: id ? [{ entity_type: "video", entity_id: id,
+              fence_token: "fence-1", blocked_at: 1700000000 }] : [],
+          }) });
+        };
+        setManifest(scenario === "before-primary" ? "vid-pub" : scenario === "stable-other" ? "vid-other" : null, 1);
+        const trace = [];
+        const get = bucket.get.bind(bucket);
+        bucket.get = async key => {
+          trace.push("GET " + key);
+          const obj = await get(key);
+          if (key !== playlistKey || !obj || !scenario.startsWith("during-playlist")) return obj;
+          return { ...obj, async json() {
+            const result = await obj.json();
+            setManifest(scenario.endsWith("primary") ? "vid-pub" : "vid-other", 2);
+            return result;
+          }};
+        };
+        bucket.head = async key => { trace.push("HEAD " + key); return { etag: epoch }; };
+        const response = await app.request("/api/videos/vid-pub/viewer-overlay?playlist=evt-1", {}, env);
+        const dto = await response.json();
+        assert.equal(response.status, scenario === "before-primary" ? 404 : scenario === "stable-other" ? 200 : 503, scenario);
+        assert.equal(d1.stats.statements, 0, scenario);
+        assert.equal(d1.stats.writes, 0, scenario);
+        if (scenario === "before-primary") {
+          assert.deepEqual(trace, ["GET " + manifestKey, "GET " + videoKey]);
+          assert.deepEqual(dto, { error: "video_not_found" });
+        } else {
+          assert.equal(trace.filter(x => x === "HEAD " + manifestKey).length, 2, scenario);
+          if (scenario === "stable-other") {
+            assert.deepEqual(dto.playlistItems, []);
+            assert.equal(Object.hasOwn(dto, "manifestEtag"), false);
+          } else {
+            assert.deepEqual(dto, { error: "viewer_overlay_unavailable" }, scenario);
+          }
+        }
+      } finally { sqlite.close(); }
+    }
+  });
+
   test("T06: RH-031 unauthenticated returns loggedIn: false and empty overlay", async () => {
     const { env, d1 } = setupTestEnv();
     d1.stats.statements = 0;
