@@ -198,6 +198,60 @@ test("MIG-0737 U01 insert form: closing and reopening retires old same-turn Save
   } finally { await ui.cleanup(); }
 });
 
+test("MIG-0737 U01 insert form: mode and eligible schema changes retire abandoned drafts", async () => {
+  const original = fixture();
+  const copy = data => ({ ...data, def: { ...data.def }, columns: data.columns.map(c => ({ ...c })),
+    primaryKeys: [...data.primaryKeys], rows: data.rows.map(row => ({ ...row })) });
+  const cases = [
+    ["readonly", { ...original, def: { ...original.def, mode: "readonly" } }],
+    ["PK change", { ...original, primaryKeys: ["title"],
+      columns: original.columns.map(c => ({ ...c, pk: c.name === "title" ? 1 : 0 })) }],
+    ["column readonly", { ...original, columns: original.columns.map(c => c.name === "title" ? { ...c, editable: false } : c) }],
+    ["column generated", { ...original, columns: original.columns.map(c => c.name === "title" ? { ...c, generated: true } : c) }],
+    ["column type", { ...original, columns: original.columns.map(c => c.name === "title" ? { ...c, type: "INTEGER" } : c) }],
+    ["column default", { ...original, columns: original.columns.map(c => c.name === "title" ? { ...c, defaultValue: "'new'" } : c) }],
+    ["column nullability", { ...original, columns: original.columns.map(c => c.name === "title" ? { ...c, notNull: true } : c) }],
+    ["column enum", { ...original, columns: original.columns.map(c => c.name === "title" ? { ...c, enumValues: ["a", "b"] } : c) }],
+  ];
+  const sent = [];
+  let refreshes = 0;
+  const props = { data: original, allowMutations: true, onRefresh: () => { refreshes++; },
+    fetchFn: async (_, init) => { sent.push({ method: init.method, body: JSON.parse(init.body) }); return json(200, { ok: true }); } };
+  const ui = await mount(props);
+  const form = () => ui.host.querySelector('[aria-label="新規行フォーム"]');
+  const values = () => [...form().querySelectorAll("input")].map(el => el.value);
+  try {
+    for (const [label, changed] of cases) {
+      await click(ui, "行を追加");
+      await input(ui, "id", "abandoned-id");
+      await input(ui, "title", "abandoned title");
+      await ui.render({ ...props, data: copy(original) });
+      assert.deepEqual(values(), ["abandoned-id", "abandoned title"], label + ": unchanged schema retains draft");
+      const staleSave = [...form().querySelectorAll("button")].find(b => b.textContent.trim() === "追加を保存");
+      await ui.render({ ...props, data: changed });
+      assert.equal(form(), null, label + ": changed schema closes form");
+      await ui.render({ ...props, data: copy(original) });
+      assert.equal(form(), null, label + ": returning schema must not revive form");
+      await React.act(async () => staleSave.click());
+      await flush();
+      assert.equal(sent.length, 0);
+      assert.equal(refreshes, 0);
+      await click(ui, "行を追加");
+      assert.deepEqual(values(), ["", ""]);
+      await click(ui, "追加を保存");
+      assert.equal(sent.length, 0, label + ": fresh key required");
+      await click(ui, "行を追加");
+    }
+    await click(ui, "行を追加");
+    await input(ui, "id", "fresh-id");
+    await input(ui, "title", "fresh title");
+    await click(ui, "追加を保存");
+    assert.deepEqual(sent, [{ method: "POST", body: { table: "videos", row: { id: "fresh-id", title: "fresh title" } } }]);
+    assert.equal(refreshes, 1);
+    assert.equal(form(), null);
+  } finally { await ui.cleanup(); }
+});
+
 test("MIG-0737 U01: DELETE requires explicit confirmation, no retry, clears undo", async () => {
   let confirmed = false;
   let calls = 0;

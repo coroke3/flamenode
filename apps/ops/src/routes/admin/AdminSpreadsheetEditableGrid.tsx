@@ -87,9 +87,8 @@ export function AdminSpreadsheetEditableGrid({
   const [findOpen, setFindOpen] = React.useState(false);
   const [findQuery, setFindQuery] = React.useState("");
   const [findHint, setFindHint] = React.useState<string | null>(null);
-  const [insertSession, setInsertSession] = React.useState<object | null>(null);
-  const liveInsertSession = React.useRef<object | null>(null);
-  const insertOpen = insertSession !== null;
+  const [insertSession, setInsertSession] = React.useState<{ scope: string } | null>(null);
+  const liveInsertSession = React.useRef<{ scope: string } | null>(null);
   const [insertDraft, setInsertDraft] = React.useState<Record<string, string>>({});
   const [notice, setNotice] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
@@ -187,6 +186,18 @@ export function AdminSpreadsheetEditableGrid({
     };
   }, []);
   const insertColumns = columns.filter(c => !c.generated && (c.pk > 0 || c.editable));
+  // A same-page refresh with identical insert metadata may retain the draft.
+  // A changed write mode, PK or eligible schema requires a fresh explicit form.
+  const insertScope = JSON.stringify([def.mode, primaryKeys, insertColumns.map(c =>
+    [c.name, c.pk, c.editable, c.type, c.notNull, c.defaultValue ?? null, c.enumValues ?? null])]);
+  const insertOpen = insertSession !== null && insertSession.scope === insertScope;
+  React.useLayoutEffect(() => {
+    const receipt = liveInsertSession.current;
+    if (!receipt || receipt.scope === insertScope) return;
+    liveInsertSession.current = null;
+    setInsertSession(null);
+    setInsertDraft({});
+  }, [insertScope]);
 
   React.useEffect(() => {
     const old = previousContext.current;
@@ -820,13 +831,13 @@ export function AdminSpreadsheetEditableGrid({
   }
 
   // A closed/replaced form loses its receipt synchronously, before React commits.
-  function replaceInsertSession(next: object | null): void {
+  function replaceInsertSession(next: { scope: string } | null): void {
     liveInsertSession.current = next;
     setInsertSession(next);
   }
 
   function isLiveInsertSession(): boolean {
-    return canMutate && insertSession !== null && liveInsertSession.current === insertSession &&
+    return canMutate && insertOpen && liveInsertSession.current === insertSession &&
       inFlight.current === null && isCurrent() && displayedPage.current === data;
   }
 
@@ -834,7 +845,7 @@ export function AdminSpreadsheetEditableGrid({
     if (!canMutate || primaryKeys.length === 0 || inFlight.current !== null ||
         !isCurrent() || displayedPage.current !== data) return;
     setInsertDraft({});
-    replaceInsertSession(liveInsertSession.current === null ? {} : null);
+    replaceInsertSession(liveInsertSession.current?.scope === insertScope ? null : { scope: insertScope });
     setNotice(null);
   }
 
