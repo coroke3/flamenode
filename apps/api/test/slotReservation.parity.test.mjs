@@ -666,6 +666,17 @@ if (runUnderRootTsx(import.meta.url)) {
     ["TEXT in a numeric slot field", w =>
       w.sqlite.prepare('UPDATE slots SET version = ? WHERE id = ?')
         .run("x".repeat(180_000), "s01"), "anchor_json"],
+    ...[Infinity, -Infinity].flatMap(value => [
+      ["nonfinite event cap " + value, w =>
+        w.sqlite.prepare('UPDATE events SET max_slots_per_video = ? WHERE id = ?')
+          .run(value, "ev1"), "event_json"],
+      ["nonfinite anchor version " + value, w =>
+        w.sqlite.prepare('UPDATE slots SET version = ? WHERE id = ?')
+          .run(value, "s01"), "anchor_json"],
+      ["nonfinite neighbor version " + value, w =>
+        w.sqlite.prepare('UPDATE slots SET version = ? WHERE id = ?')
+          .run(value, "s02"), "neighbors_json"],
+    ]),
   ]) {
     test("SEC #716: unsafe " + description + " is rejected before first D1 JSON", async () => {
       const w = world();
@@ -681,6 +692,43 @@ if (runUnderRootTsx(import.meta.url)) {
     });
   }
 
+
+  test("SEC #716: near-maximum REAL follows the actual JSON1 numeric boundary", async () => {
+    // SQLite versions can format these finite values differently. Use the actual
+    // stored-column JSON1 token as the reference, not just Number.isFinite(input).
+    for (const value of [1e308, -1e308, Number.MAX_VALUE, -Number.MAX_VALUE]) {
+      const w = world();
+      w.sqlite.prepare("UPDATE events SET entry_end_time = ? WHERE id = 'ev1'").run(NOW_SEC - 1);
+      w.sqlite.prepare("UPDATE slots SET version = ? WHERE id = 's01'").run(value);
+      const rawReference = w.sqlite.prepare(
+        "SELECT json_object('version', version) AS raw FROM slots WHERE id = 's01'",
+      ).get().raw;
+      const decoded = JSON.parse(rawReference).version;
+      if (!Number.isFinite(decoded)) {
+        await expectMalformedReservationRejected(w, "u_owner", raw => {
+          assert.deepEqual(JSON.parse(raw.anchor_json), { __invalid_projection: 1 });
+        });
+      } else {
+        const watched = watchReserveFirstD1Row(w, raw => {
+          assert.equal(JSON.parse(raw.anchor_json).version, decoded);
+        });
+        const before = state(w);
+        const batches = w.d1.stats.batches;
+        const reads = w.d1.stats.reads;
+        const response = await runHono(w, "u_owner", "reserve", {
+          eventId: "ev1", slot_id: "s01", display_name: "Safe", consecutive_count: 1,
+        });
+        watched();
+        assert.equal(response.status, 409);
+        assert.deepEqual(response.result, { ok: false, message: "受付中ではないため枠を確保できません。" });
+        assert.equal(response.cacheControl, "private, no-store");
+        assert.equal(response.wakes.length, 0);
+        assert.equal(w.d1.stats.batches, batches);
+        assert.ok(w.d1.stats.reads - reads <= 3);
+        assert.deepEqual(state(w), before);
+      }
+    }
+  });
 
   test("SEC #716: D1 wire JSON double-escaping stays under 64KiB", async () => {
     const w = world();
@@ -1807,6 +1855,8 @@ if (runUnderRootTsx(import.meta.url)) {
         ["legacy\u0000label", false],
         ["x".repeat(180_000), true],
         ["legacy\u0000label", true],
+        [Infinity, false],
+        [-Infinity, true],
       ]) {
         const w = world();
         const group = {
@@ -1820,7 +1870,8 @@ if (runUnderRootTsx(import.meta.url)) {
         }
         insert(w.sqlite, "slots", {
           id: "tie_Z", event_id: "ev1", start_time: NOW_SEC + 1100,
-          sort_order: 0, status: "available", slot_label: label, updated_at: 100, version: 1,
+          sort_order: 0, status: "available", slot_label: typeof label === "string" ? label : "Numeric boundary",
+          updated_at: 100, version: typeof label === "number" ? label : 1,
         });
         const token = "s3-tied-fallback-session";
         insert(w.sqlite, "session", {
@@ -1846,7 +1897,7 @@ if (runUnderRootTsx(import.meta.url)) {
               if (isFallback) {
                 fallbackReads++;
                 assert.deepEqual(JSON.parse(row.neighbor_json), { __invalid_projection: 1 });
-                assert.equal(row.neighbor_json.includes(label), false);
+                if (typeof label === "string") assert.equal(row.neighbor_json.includes(label), false);
                 return row;
               }
               snapshotReads++;
@@ -1854,7 +1905,7 @@ if (runUnderRootTsx(import.meta.url)) {
               const alternate = JSON.parse(row.alternate_neighbors_json)
                 .find(entry => entry.edge_id === edgeId);
               assert.deepEqual(alternate, { edge_id: edgeId, neighbor: null, invalid_neighbor: 1 });
-              assert.equal(row.alternate_neighbors_json.includes(label), false);
+              if (typeof label === "string") assert.equal(row.alternate_neighbors_json.includes(label), false);
               // Inject omission at the D1 boundary to exercise the retained
               // fallback independently of the exact aggregate wire threshold.
               return omitAlternates ? { ...row, alternate_neighbors_json: null } : row;
@@ -1905,7 +1956,8 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
   test("SEC #716: an invalid unselected tied neighbor does not poison an occupied edge", async () => {
-    for (const direction of ["forward", "backward"]) {
+    for (const [direction, invalid] of ["forward", "backward"].flatMap(direction =>
+      ["x".repeat(180_000), Infinity, -Infinity].map(invalid => [direction, invalid]))) {
       const w = world();
       const group = {
         event_id: "ev1", start_time: NOW_SEC + 1100, sort_order: 0,
@@ -1918,7 +1970,8 @@ if (runUnderRootTsx(import.meta.url)) {
       insert(w.sqlite, "slots", {
         id: direction === "forward" ? "tie_AZ" : "tie_az",
         event_id: "ev1", start_time: NOW_SEC + 1100, sort_order: 0,
-        status: "available", slot_label: "x".repeat(180_000), updated_at: 100, version: 1,
+        status: "available", slot_label: typeof invalid === "string" ? invalid : "Numeric boundary",
+        updated_at: 100, version: typeof invalid === "number" ? invalid : 1,
       });
       const token = "s3-unselected-invalid-neighbor";
       insert(w.sqlite, "session", {

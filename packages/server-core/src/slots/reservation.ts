@@ -125,7 +125,13 @@ const MAX_SLOT_STATUS_BYTES = 32;
 const MAX_FIRST_D1_SNAPSHOT_BYTES = 58 * 1024;
 
 function invalidSqlNumber(expr: string): string {
-  return `(typeof(${expr}) NOT IN ('integer', 'real', 'null'))`;
+  // JSON1 can round even a finite binary64 near its upper limit to a token
+  // that JSON.parse decodes as Infinity. Inspect the bounded numeric JSON
+  // representation only at extreme REAL magnitudes, before the row is built.
+  return `(typeof(${expr}) NOT IN ('integer', 'real', 'null') OR
+    CASE WHEN typeof(${expr}) = 'real' AND (${expr} > 1e308 OR ${expr} < -1e308)
+      THEN CAST(json_quote(${expr}) AS REAL) NOT BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308
+      ELSE 0 END)`;
 }
 
 function invalidJsonSnapshot(snapshot: object): boolean {
