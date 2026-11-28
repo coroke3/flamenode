@@ -156,7 +156,8 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(r.stats.writes, 0, `${path}: GET must not write`);
     assert.ok(r.stats.maxBinds <= 100, `${path}: ${r.stats.maxBinds} binds`);
     assert.ok(r.stats.statements <= 3, `${path}: ${r.stats.statements} D1 statements (ZERO_1102 S2 allows 3 incl. the session lookup)`);
-    assert.ok(r.text.length <= 64 * 1024, `${path}: ${r.text.length} bytes > 64 KiB`);
+    const wireBytes = Buffer.byteLength(r.text, "utf8");
+    assert.ok(wireBytes <= 64 * 1024, `${path}: ${wireBytes} bytes > 64 KiB`);
     return r;
   };
 
@@ -407,7 +408,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const r = await call(`/api/admin-read/audit/${id}/payload/${field}?offset=${offset}`, ADMIN);
       if (r.status === 404) return null;
       assert.equal(r.status, 200);
-      assert.ok(r.text.length <= 64 * 1024, "chunk response <= 64 KiB");
+      assert.ok(Buffer.byteLength(r.text, "utf8") <= 64 * 1024, "chunk response <= 64 KiB UTF-8");
       assert.equal(r.stats.statements, 2);
       assert.equal(r.stats.writes, 0);
       text += r.body.chunk;
@@ -687,6 +688,38 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal((await call("/api/admin-read/audit/a-huge/payload/bogus", ADMIN)).status, 404);
     assert.equal((await call("/api/admin-read/audit/nope/payload/before", ADMIN)).status, 404);
     assert.equal((await call("/api/admin-read/audit/a-huge/payload/before", "tok-alice")).status, 403);
+  });
+
+  test("S2 budget: audit payload chunks include JSON escape bytes and recover legacy TEXT exactly", async () => {
+    // Legacy stored TEXT need not be well-formed JSON. Do not parse, sanitize,
+    // truncate, or advance the SQLite character offset past omitted content.
+    const id = "a-escaped-chunk-budget";
+    const values = {
+      before: "\u0001".repeat(12_001),
+      after: "\u001f".repeat(10_000) + "🚀".repeat(2_001),
+      inverse: ('\u0002"\\あ🚀').repeat(3_000),
+    };
+    ins("audit_logs", {
+      id, table_name: "huge", target_id: "escaped", operation: "UPDATE",
+      actor_user_id: "u_carol", created_at: T0 + 9001,
+      before_json: values.before, after_json: values.after, inverse_patch_json: values.inverse,
+    });
+    try {
+      for (const [field, value] of Object.entries(values)) {
+        const first = await call("/api/admin-read/audit/" + id + "/payload/" + field + "?offset=0", ADMIN);
+        assert.equal(first.status, 200, field);
+        assert.equal(first.headers.get("cache-control"), "private, no-store", field);
+        assert.equal(first.stats.statements, 2, field);
+        assert.equal(first.stats.writes, 0, field);
+        assert.ok(Buffer.byteLength(first.text, "utf8") <= 64 * 1024, field);
+        assert.equal(first.body.total, [...value].length, field);
+        assert.equal(first.body.chunk, [...value].slice(0, 10_000).join(""), field);
+        assert.equal(first.body.nextOffset, 10_000, field);
+        assert.equal(await readPayload(id, field), value, field + " exact round trip");
+      }
+    } finally {
+      sqlite.prepare("DELETE FROM audit_logs WHERE id = ?").run(id);
+    }
   });
 
   test("T02 audit restore history equals CURRENT (newest first, join to audit target, missing log -> null)", async () => {
@@ -1113,7 +1146,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(r.status, 200);
       assert.equal(r.stats.statements, 3, "session + 2 (CURRENT 5)");
       assert.equal(r.stats.writes, 0);
-      assert.ok(r.text.length <= 64 * 1024);
+      assert.ok(Buffer.byteLength(r.text, "utf8") <= 64 * 1024);
       const { sharedInputs, ...rest } = r.body;
       return { rest, sharedInputs };
     };

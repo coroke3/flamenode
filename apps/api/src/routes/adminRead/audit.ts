@@ -209,10 +209,11 @@ adminAuditRoutes.get("/:id", async (c) => {
 });
 
 // ---- GET /audit/:id/payload/:field?offset=N (before_json / after_json / inverse_patch_json in bounded chunks) ----
-// D1: session + 1 statement. substr/length count characters, so a chunk is at most 12,000 characters
-// (<= 48 KB even at 4 bytes/char) and the response stays under 64 KiB with its envelope.
+// D1: session + 1 statement. SQLite substr/length count characters. JSON string escaping
+// can use six UTF-8 bytes per character (e.g. U+0001), not just four. Cap decoded TEXT
+// chunks at 10,000 characters (60,000 escaped bytes + the bounded response envelope).
 const PAYLOAD_COLUMNS = { before: "before_json", after: "after_json", inverse: "inverse_patch_json" } as const;
-const PAYLOAD_CHUNK_CHARS = 12_000;
+const PAYLOAD_CHUNK_CHARS = 10_000;
 
 adminAuditRoutes.get("/:id/payload/:field", async (c) => {
   const field = c.req.param("field") as keyof typeof PAYLOAD_COLUMNS;
