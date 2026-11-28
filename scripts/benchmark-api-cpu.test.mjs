@@ -4,13 +4,14 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources,
-  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
+  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
 async function loadReplayWorker(generation, script, body) {
@@ -1401,6 +1402,60 @@ test("MIG-0639: replay target preserves live workerd CPU profiler quantum", asyn
     assert.equal(error, null);
   }
   assert.equal(nullCaught, true);
+});
+
+test("MIG-0639: inproc initialization failure rolls back acquired database and migration workspace", async () => {
+  for (const stage of ["open", "sql", "remove", "build", "success"]) {
+    for (const closeFault of [false, true]) {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "bench-inproc-rollback-"));
+      let db;
+      let buildCalls = 0;
+      let closeCalls = 0;
+      const initialError = Error("initial " + stage);
+      const workspace = path.join(root, "migrations");
+      try {
+        fs.mkdirSync(workspace);
+        fs.writeFileSync(path.join(workspace, "01.sql"), "CREATE TABLE t (id INTEGER PRIMARY KEY);");
+        fs.writeFileSync(path.join(workspace, "02.sql"), stage === "sql" ? "INVALID SQL;" : "INSERT INTO t VALUES (7);");
+        fs.writeFileSync(path.join(workspace, "ignore.txt"), "INVALID SQL;");
+        const blocker = path.join(root, "blocker");
+        fs.writeFileSync(blocker, "file");
+        const mig = { workspace: stage === "remove" ? path.join(blocker, "child") : workspace, outputDir: workspace };
+        const open = () => {
+          if (stage === "open") throw initialError;
+          db = new DatabaseSync(":memory:");
+          const close = db.close.bind(db);
+          db.close = () => { closeCalls++; close(); if (closeFault) throw Error("rollback close"); };
+          return db;
+        };
+        const build = async sqlite => {
+          buildCalls++;
+          assert.equal(sqlite, db);
+          assert.equal(sqlite.prepare("SELECT id FROM t").get().id, 7);
+          assert.equal(fs.existsSync(workspace), false);
+          if (stage === "build") throw initialError;
+          return { close: () => sqlite.close() };
+        };
+        if (stage === "success") {
+          const target = await openInprocBenchmarkTarget(mig, open, build);
+          assert.equal(closeCalls, 0);
+          if (closeFault) assert.throws(() => target.close(), /rollback close/);
+          else target.close();
+        } else {
+          await assert.rejects(openInprocBenchmarkTarget(mig, open, build), error =>
+            stage === "open" || stage === "build" ? error === initialError :
+              stage === "sql" ? /syntax error/i.test(error.message) : error.code === "ENOTDIR");
+        }
+        assert.equal(buildCalls, stage === "build" || stage === "success" ? 1 : 0);
+        assert.equal(closeCalls, stage === "open" ? 0 : 1);
+        if (db) assert.throws(() => db.prepare("SELECT 1"), /database is not open/i);
+        assert.equal(fs.existsSync(workspace), stage === "remove");
+      } finally {
+        try { db?.close(); } catch {}
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }
+  }
 });
 
 test("MIG-0639: replay acquisition failure releases already opened targets", async () => {

@@ -2002,15 +2002,36 @@ async function runColdRecorderWorker() {
 }
 
 // ------------------------------------------------------------ target: inproc
+// Roll back locally acquired resources if initialization never returns a
+// target to its caller. Preserve the original setup failure on rollback.
+export async function openInprocBenchmarkTarget(mig, openDatabase, buildTarget) {
+  let sqlite;
+  let workspaceRemoved = false;
+  try {
+    sqlite = openDatabase();
+    for (const f of fs.readdirSync(mig.outputDir).filter((n) => n.endsWith(".sql")).sort()) {
+      sqlite.exec(fs.readFileSync(path.join(mig.outputDir, f), "utf8"));
+    }
+    fs.rmSync(mig.workspace, { recursive: true, force: true });
+    workspaceRemoved = true;
+    return await buildTarget(sqlite);
+  } catch (error) {
+    try {
+      await closeBenchmarkResources(() => sqlite?.close(), () => {
+        if (!workspaceRemoved) fs.rmSync(mig.workspace, { recursive: true, force: true });
+      });
+    } catch {}
+    throw error;
+  }
+}
+
 export async function createInprocTarget(plan) {
   const { DatabaseSync } = await import("node:sqlite");
   const mig = await materializeMigrations();
-  const sqlite = new DatabaseSync(":memory:");
-  for (const f of fs.readdirSync(mig.outputDir).filter((n) => n.endsWith(".sql")).sort()) {
-    sqlite.exec(fs.readFileSync(path.join(mig.outputDir, f), "utf8"));
-  }
-  fs.rmSync(mig.workspace, { recursive: true, force: true });
+  return openInprocBenchmarkTarget(mig, () => new DatabaseSync(":memory:"), sqlite => buildInprocTarget(plan, sqlite));
+}
 
+async function buildInprocTarget(plan, sqlite) {
   let stmts = 0;
   let requestOrdinal = 0;
   let d1RowsReturned = 0;
