@@ -671,3 +671,88 @@ test("MIG-0610 T00 replay snapshots caller trace before any measured operations"
     result: { value: 1, nonCloneable() {} } }];
   assert.throws(() => createStrictD1TraceReplay(hostile), /invalid D1 replay trace/);
 });
+
+
+test("MIG-0610 T00: prepared statement identity is private and malformed batches poison both adapters", async () => {
+  const providerCalls = [];
+  const provider = {
+    prepare: sql => ({
+      async first() { providerCalls.push(sql); return { sql }; },
+    }),
+    async batch(stmts) {
+      providerCalls.push("batch");
+      return Promise.all(stmts.map(s => s.first()));
+    },
+    async exec() { return {}; },
+  };
+  const one = { sql: "SELECT 1", binds: [] };
+  const two = { sql: "SELECT 2", binds: [] };
+  const batchEntry = { request: { op: "batch", statements: [one, two, one] },
+    result: [{ sql: one.sql }, { sql: two.sql }, { sql: one.sql }] };
+  const firstEntry = { request: { op: "first", ...one, args: [] }, result: { sql: one.sql } };
+
+  const replay = createStrictD1TraceReplay([firstEntry]);
+  const wrong = replay.db.prepare(two.sql);
+  assert.equal(Object.getOwnPropertySymbols(wrong).length, 0, "no exposed SQL descriptor");
+  assert.equal(Object.isFrozen(wrong), true);
+  await assert.rejects(async () => wrong.first(), /mismatch/);
+  assert.throws(() => replay.assertExhausted(), /invalidated/);
+
+  const recorder = createStrictD1TraceRecorder(provider);
+  const stmt = recorder.db.prepare(two.sql);
+  assert.equal(Object.getOwnPropertySymbols(stmt).length, 0, "no exposed provider statement");
+  assert.equal(Object.isFrozen(stmt), true);
+  assert.deepEqual(await stmt.first(), { sql: two.sql });
+  assert.equal(recorder.snapshot()[0].request.sql, two.sql);
+
+  let getterCalls = 0;
+  const badBatches = [
+    (db, foreign) => [foreign, db.prepare(two.sql), db.prepare(one.sql)],
+    db => [Object.assign({}, db.prepare(one.sql)), db.prepare(two.sql), db.prepare(one.sql)],
+    db => [db.prepare(one.sql), , db.prepare(one.sql)],
+    db => {
+      const a = [db.prepare(one.sql), db.prepare(two.sql), db.prepare(one.sql)];
+      Object.defineProperty(a, "0", { get() { getterCalls++; throw Error("getter"); } });
+      return a;
+    },
+    db => {
+      const a = Proxy.revocable([db.prepare(one.sql)], {});
+      a.revoke();
+      return a.proxy;
+    },
+    db => {
+      const a = [db.prepare(one.sql), db.prepare(two.sql), db.prepare(one.sql)];
+      return new Proxy(a, { getOwnPropertyDescriptor() { throw Error("proxy"); } });
+    },
+  ];
+  for (const bad of badBatches) {
+    const r = createStrictD1TraceReplay([batchEntry]);
+    const other = createStrictD1TraceReplay([batchEntry]);
+    await assert.rejects(async () => r.db.batch(bad(r.db, other.db.prepare(one.sql))));
+    assert.equal(r.consumed(), 0);
+    await assert.rejects(async () => r.db.batch([r.db.prepare(one.sql), r.db.prepare(two.sql), r.db.prepare(one.sql)]), /invalidated/);
+    assert.throws(() => r.assertExhausted(), /invalidated/);
+    const rec = createStrictD1TraceRecorder(provider);
+    const otherRec = createStrictD1TraceRecorder(provider);
+    const before = providerCalls.length;
+    await assert.rejects(async () => rec.db.batch(bad(rec.db, otherRec.db.prepare(one.sql))));
+    assert.equal(providerCalls.length, before, "invalid batch never reaches provider");
+    await assert.rejects(async () => rec.db.batch([rec.db.prepare(one.sql)]), /already invalid/);
+    assert.throws(() => rec.snapshot(), /incomplete or failed/);
+  }
+  assert.equal(getterCalls, 0, "do not invoke caller array accessors");
+
+  // The actual own data indices, not a caller's .some/.map, define a batch.
+  const ordered = db => {
+    const first = db.prepare(one.sql);
+    const a = [first, db.prepare(two.sql), first];
+    a.some = a.map = () => { throw Error("caller array method"); };
+    return a;
+  };
+  const good = createStrictD1TraceRecorder(provider);
+  assert.deepEqual(await good.db.batch(ordered(good.db)), batchEntry.result);
+  assert.deepEqual(good.snapshot(), [batchEntry]);
+  const roundTrip = createStrictD1TraceReplay(good.snapshot());
+  assert.deepEqual(await roundTrip.db.batch(ordered(roundTrip.db)), batchEntry.result);
+  roundTrip.assertExhausted();
+});

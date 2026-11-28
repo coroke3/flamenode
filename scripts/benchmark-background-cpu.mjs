@@ -367,6 +367,23 @@ function canonicalD1TraceMethodArgs(method, args) {
   return [desc.value === undefined ? {} : { columnNames: desc.value }];
 }
 
+// Only statements actually returned by this adapter may enter a batch.
+// Own data indices avoid holes/accessors and caller-overridden array methods.
+function strictD1BatchStatements(statements, descriptors, message) {
+  if (!Array.isArray(statements)) throw Error(message);
+  const length = Object.getOwnPropertyDescriptor(statements, "length")?.value;
+  if (!Number.isSafeInteger(length) || length <= 0) throw Error(message);
+  const wrapped = [];
+  for (let i = 0; i < length; i++) {
+    const property = Object.getOwnPropertyDescriptor(statements, String(i));
+    const descriptor = property && Object.hasOwn(property, "value")
+      ? descriptors.get(property.value) : undefined;
+    if (!descriptor) throw Error(message);
+    wrapped.push(descriptor);
+  }
+  return wrapped;
+}
+
 /**
  * MIG-0610 T00a: strict, deterministic D1 trace replay primitive.
  * A caller must record traces from the SAME seeded synthetic job independently.
@@ -389,7 +406,7 @@ export function createStrictD1TraceReplay(trace) {
     try { return fn(); }
     catch (error) { invalid = true; throw error; }
   };
-  const stmtMark = Symbol("D1 replay prepared");
+  const descriptors = new WeakMap();
   const normalized = value => {
     if (value === null) return ["null"];
     if (typeof value === "string") return ["str", value];
@@ -416,25 +433,22 @@ export function createStrictD1TraceReplay(trace) {
     if (typeof sql !== "string" || !sql) return reject("invalid D1 replay SQL");
     const desc = { sql, binds: binds(values) };
     const invoke = (method, args) => guard(() => Promise.resolve(step({ op: method, ...desc, args: canonicalD1TraceMethodArgs(method, args) })));
-    const stmt = {
-      [stmtMark]: desc,
+    const stmt = Object.freeze({
       bind(...args) { return prepared(sql, args); },
       first: (...args) => invoke("first", args),
       all: (...args) => invoke("all", args),
       run: (...args) => invoke("run", args),
       raw: (...args) => invoke("raw", args),
-    };
-    return Object.freeze(stmt);
+    });
+    descriptors.set(stmt, desc);
+    return stmt;
   };
   const db = Object.freeze({
     prepare: sql => prepared(sql),
-    batch: statements => {
-      if (!Array.isArray(statements) || statements.length === 0 ||
-          statements.some(s => !s || !s[stmtMark])) return reject("invalid D1 replay batch");
-      return Promise.resolve(step({
-        op: "batch", statements: statements.map(s => s[stmtMark]),
-      }));
-    },
+    batch: statements => guard(() => {
+      const wrapped = strictD1BatchStatements(statements, descriptors, "invalid D1 replay batch");
+      return Promise.resolve(step({ op: "batch", statements: wrapped }));
+    }),
     exec: sql => {
       if (typeof sql !== "string" || !sql) return reject("invalid D1 replay exec SQL");
       return Promise.resolve(step({ op: "exec", sql }));
@@ -463,7 +477,7 @@ export function createStrictD1TraceRecorder(realDb) {
     throw Error("invalid D1 trace recording database");
   }
   const trace = [];
-  const stmtMark = Symbol("D1 trace original statement");
+  const descriptors = new WeakMap();
   let pending = 0;
   let failed = false;
   const invalidate = message => { failed = true; throw Error(message); };
@@ -522,8 +536,7 @@ export function createStrictD1TraceRecorder(realDb) {
       return record({ op: method, ...descriptor, args: methodArgs },
         () => original[method](...methodArgs));
     });
-    return Object.freeze({
-      [stmtMark]: { descriptor, original },
+    const stmt = Object.freeze({
       bind(...values) {
         return guard(() => {
           const binds = values.map(normalized); // reject before provider I/O
@@ -535,6 +548,8 @@ export function createStrictD1TraceRecorder(realDb) {
       run(...args) { return invoke("run", args); },
       raw(...args) { return invoke("raw", args); },
     });
+    descriptors.set(stmt, { descriptor, original });
+    return stmt;
   };
   const db = Object.freeze({
     prepare(sql) {
@@ -543,11 +558,11 @@ export function createStrictD1TraceRecorder(realDb) {
       catch (error) { failed = true; throw error; }
     },
     batch(statements) {
-      if (!Array.isArray(statements) || statements.length === 0 ||
-          statements.some(s => !s?.[stmtMark])) return invalidate("invalid D1 trace batch");
-      const wrapped = statements.map(s => s[stmtMark]);
-      return record({ op: "batch", statements: wrapped.map(s => s.descriptor) },
-        () => realDb.batch(wrapped.map(s => s.original)));
+      return guard(() => {
+        const wrapped = strictD1BatchStatements(statements, descriptors, "invalid D1 trace batch");
+        return record({ op: "batch", statements: wrapped.map(s => s.descriptor) },
+          () => realDb.batch(wrapped.map(s => s.original)));
+      });
     },
     exec(sql) {
       if (typeof sql !== "string" || !sql) return invalidate("invalid D1 replay exec SQL");
