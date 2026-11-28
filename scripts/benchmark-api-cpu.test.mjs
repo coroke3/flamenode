@@ -1751,7 +1751,7 @@ test("MIG-0639 RH-013: bad prime evidence stops both discarded and measured name
         const index = namedCalls++;
         events.push("run");
         return { status: 200, cpuMs: index < 2 ? 99 : 1, replayStatusMismatch: false, replayRowsMismatch: false,
-          cacheState: index < 2 && kind === "scheduled-warm" ? "MISS" : mode.expectCache, bodyHash: digest,
+          cacheState: index % 2 === 0 && kind === "scheduled-warm" ? "MISS" : mode.expectCache, bodyHash: digest,
           ...(at === index ? fault : {}) };
       },
     };
@@ -1762,7 +1762,7 @@ test("MIG-0639 RH-013: bad prime evidence stops both discarded and measured name
   };
   for (const kind of ["scheduled-warm", "realtime-warm"]) {
     const reset = kind === "scheduled-warm" ? "clear" : "reload";
-    for (const at of [0, 1]) {
+    for (const at of [0, 2]) {
       for (const fault of [{ status: 503 }, { replayStatusMismatch: true }, { replayRowsMismatch: true },
         { replayStatusMismatch: undefined }, { replayRowsMismatch: undefined },
         { responseBodyMismatch: true }, { bodyReuseMismatch: true }, { cpuMs: NaN }, { cpuMs: -1 },
@@ -1771,21 +1771,51 @@ test("MIG-0639 RH-013: bad prime evidence stops both discarded and measured name
         assert.match(r.error?.message ?? "", /RH-013 .* (prime returned 503|invalid prime evidence)/);
         assert.equal(r.namedCalls, at + 1, "never issue another request after the bad prime");
         assert.equal(r.rows.length, 3, "only standard measured rows exist");
-        assert.equal(r.warmups.length, 3, "standard warmup destination unchanged");
-        assert.deepEqual(r.events, at === 0 ? [reset, "record", "run"] :
-          [reset, "record", "run", reset, "record", "record", "run"]);
+        assert.equal(r.warmups.length, at === 0 ? 3 : 4, "retain only completed warmup receipts");
+        assert.deepEqual(r.events, at === 0 ? [reset, "record", "record", "run"] :
+          [reset, "record", "record", "run", "run", reset, "record", "record", "run"]);
       }
     }
     const healthy = await run(kind);
     assert.equal(healthy.error, null);
-    assert.equal(healthy.namedCalls, 3);
-    assert.deepEqual(healthy.events, [reset, "record", "run", reset, "record", "record", "run", "run"]);
+    assert.equal(healthy.namedCalls, 4);
+    assert.deepEqual(healthy.events, [reset, "record", "record", "run", "run", reset, "record", "record", "run", "run"]);
     assert.equal(healthy.rows.length, 4);
     assert.equal(healthy.rows[3].kind, kind);
     assert.equal(healthy.rows[3].cpuMs, 1, "discarded prime CPU never becomes measured CPU");
     assert.equal(healthy.rows[3].unexpected, false);
     assert.ok([...healthy.rows, ...healthy.warmups].every(row => !Object.hasOwn(row, "bodyHash")), "generic named path does not retain response digests");
-    const changedBody = await run(kind, 2, { bodyHash: "b".repeat(64) });
+    assert.equal(healthy.warmups.length, 4);
+    assert.equal(healthy.warmups[3].kind, kind);
+    assert.equal(healthy.warmups[3].cpuMs, 99, "discarded reuse path remains diagnostic only");
+    assert.equal(healthy.warmups[3].unexpected, false);
+    const complete = (kinds) => kinds.flatMap(k => Array.from({length: MIN_SAMPLES}, () =>
+      ({kind:k, cpuMs:1, status:200, unexpected:false})));
+    const verdict = (receipts) => {
+      const baseline = {id:"BASELINE", runtimeClass:"S2", samples:complete(WARM_KINDS),
+        standardWarmupReceipts:healthy.warmups.slice(0, 3)};
+      const route = {id:"RH-013", runtimeClass:"S2", expectedWarmKinds:[kind],
+        samples:complete([...WARM_KINDS, kind]), standardWarmupReceipts:receipts};
+      applyBudgetVerdicts([baseline, route], {resolutionMs:.1, standardWarmupCount:1, measuredCount:MIN_SAMPLES});
+      assert.equal(route.agg.overallMax, 1);
+      return route.agg.verdict;
+    };
+    assert.equal(verdict(healthy.warmups), "PASS");
+    for (const receipts of [healthy.warmups.slice(0,3), [...healthy.warmups, healthy.warmups[3]],
+      [healthy.warmups[3], ...healthy.warmups.slice(0,3)], Array(4),
+      [...healthy.warmups.slice(0,3), {...healthy.warmups[3], unexpected:undefined}]]) {
+      assert.equal(verdict(receipts), "STOP_SAMPLES");
+    }
+    for (const fault of [{status:503}, {bodyHash:"b".repeat(64)}, {cpuMs:NaN}, {cacheState:"MISS"},
+      {replayStatusMismatch:true}, {replayRowsMismatch:true}, {responseBodyMismatch:true},
+      {bodyReuseMismatch:true}]) {
+      const discarded = await run(kind, 1, fault);
+      assert.equal(discarded.error, null);
+      assert.equal(discarded.namedCalls, 4);
+      assert.equal(discarded.rows[3].unexpected, false, "measured pair remains healthy");
+      assert.equal(verdict(discarded.warmups), "STOP_SAMPLES", "bad discarded named receipt cannot certify the run");
+    }
+    const changedBody = await run(kind, 3, { bodyHash: "b".repeat(64) });
     assert.equal(changedBody.error, null);
     assert.equal(changedBody.rows[3].unexpected, true, "measured body reuse mismatch still rejected");
   }

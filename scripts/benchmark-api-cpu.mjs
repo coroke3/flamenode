@@ -461,17 +461,17 @@ export function aggregate(samples, { runtimeClass, resolutionMs, noiseMs = 0 }) 
  * This is local evidence only, not Cloudflare production CPU accounting.
  */
 // Discard warmup CPU from budget math, not from response/evidence validation.
-function standardWarmupEvidence(receipts, expected) {
+function standardWarmupEvidence(receipts, expected, requiredKinds = WARM_KINDS) {
   const input = Array.isArray(receipts) ? Array.from(receipts) : [];
   const rows = input.map(row => ({
-    kind: WARM_KINDS.includes(row?.kind) ? row.kind : null,
+    kind: requiredKinds.includes(row?.kind) ? row.kind : null,
     status: Number.isInteger(row?.status) && row.status >= 100 && row.status <= 599 ? row.status : null,
     cpuMs: Number.isFinite(row?.cpuMs) && row.cpuMs >= 0 ? row.cpuMs : null,
     unexpected: typeof row?.unexpected === "boolean" ? row.unexpected : null,
   }));
   const valid = Number.isSafeInteger(expected) && expected >= 0
-    && Array.isArray(receipts) && rows.length === expected * WARM_KINDS.length
-    && rows.every((row, i) => row.kind === WARM_KINDS[Math.floor(i / expected)]
+    && Array.isArray(receipts) && rows.length === expected * requiredKinds.length
+    && rows.every((row, i) => row.kind === requiredKinds[Math.floor(i / expected)]
       && row.status !== null && row.cpuMs !== null && row.unexpected === false);
   return { expectedPerKind: expected, valid, receipts: rows };
 }
@@ -496,7 +496,8 @@ export function applyBudgetVerdicts(results, { resolutionMs, standardWarmupCount
     && Number.isFinite(resolutionMs) && resolutionMs >= 0
     ? noiseFloorMs + resolutionMs : null;
   const warmupEvidence = new Map(standardWarmupCount === null ? [] : results.map(r =>
-    [r, standardWarmupEvidence(r.standardWarmupReceipts, standardWarmupCount)]));
+    [r, standardWarmupEvidence(r.standardWarmupReceipts, standardWarmupCount,
+      [...new Set([...WARM_KINDS, ...(r.expectedWarmKinds ?? [])])])]));
   const quietBaseline = baselineUpperBoundMs !== null
     && (standardWarmupCount === null || warmupEvidence.get(baseline)?.valid === true)
     && baselineUpperBoundMs < QUIET_BASELINE_MAX_MS
@@ -3309,7 +3310,7 @@ export async function runScenario(target, sc, opts, state, samples = [], warmups
   }
   if (target.supportsCacheApi && sc.warmModes) {
     for (const [kind, mode] of Object.entries(sc.warmModes)) {
-      const measure = async (sampleIndex, recordSample) => {
+      const measure = async (sampleIndex, destination) => {
         const spec = { method: "GET", path: mode.path, headers: rh013Ip(), expect: [200], expectCache: mode.expectCache };
         if (sampleIndex === 0) {
           const seed = rh013Seed();
@@ -3319,7 +3320,7 @@ export async function runScenario(target, sc, opts, state, samples = [], warmups
         else await target.reload(); // realtime micro-cache is isolate-local
         // Capture replay scripts before priming so the measured request follows immediately.
         const primeRecord = await target.record(spec);
-        const measuredRecord = recordSample ? await target.record(spec) : null;
+        const measuredRecord = await target.record(spec);
         const primed = await target.run(spec, primeRecord);
         if (primed.status !== 200) throw new Error(`RH-013 ${kind} prime returned ${primed.status}`);
         // A successful HTTP status alone cannot certify that the prime executed
@@ -3332,18 +3333,18 @@ export async function runScenario(target, sc, opts, state, samples = [], warmups
           || (mode.verifyBodyReuse && !(typeof primed.bodyHash === "string" && /^[a-f0-9]{64}$/.test(primed.bodyHash)))) {
           throw new Error(`RH-013 ${kind} invalid prime evidence`);
         }
-        if (!recordSample) return;
+        // A discarded pair must exercise the same named reuse path as a sample.
         // A 1.1s gap guarantees generated_at advances while staying inside the
         // 15s isolate-cache TTL; byte-identical output proves realtime reuse.
         await sleep(kind === "scheduled-warm" ? 25 : 1100);
         const measured = await target.run(spec, measuredRecord);
-        if (mode.verifyBodyReuse) measured.bodyReuseMismatch = measured.bodyHash !== primed.bodyHash;
-        note(kind, spec, measured, measured.cpuMs);
+        if (mode.verifyBodyReuse) measured.bodyReuseMismatch = measured.bodyReuseMismatch === true || measured.bodyHash !== primed.bodyHash;
+        if (destination) note(kind, spec, measured, measured.cpuMs, destination);
       };
-      for (let i = 0; i < opts.warmup; i += 1) await measure(i, false);
+      for (let i = 0; i < opts.warmup; i += 1) await measure(i, warmups);
       for (let i = 0; i < opts.samples; i += 1) {
         process.stderr.write(`measuring RH-013 ${kind} ${i + 1}/${opts.samples}\\r`);
-        await measure(i + opts.warmup, true);
+        await measure(i + opts.warmup, samples);
       }
       process.stderr.write("\\n");
     }
