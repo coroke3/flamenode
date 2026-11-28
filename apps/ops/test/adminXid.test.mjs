@@ -38,6 +38,46 @@ test("MIG-0732 U01: read fails closed for malformed and unavailable response", a
   assert.deepEqual(await createXidLinkRequestsApi(async () => json(503, {})).get(),
     { status: "unavailable" });
 });
+test("MIG-0732 U01: bounded read rejects ambiguous request and audit snapshots", async () => {
+  const rejected = {
+    id: "rejected-1", requested_x_id: null, requested_by_auth_user_id: "auth-1",
+    request_type: "alias", requested_at: 1_700_000_000,
+  };
+  const audit = {
+    id: pending.id, table_name: "x_identity_requests", operation: "UPDATE",
+    target_id: pending.id, created_at: 1_700_000_000,
+    changedKeys: ["", "a", "b", "c", "d", "e"],
+  };
+  const fixture = {
+    pending: Array.from({ length: 100 }, (_, i) => ({ ...pending, id: "p-" + i })),
+    recentRejected: Array.from({ length: 10 }, (_, i) => ({ ...rejected, id: "r-" + i })),
+    recentAudit: Array.from({ length: 30 }, (_, i) => ({ ...audit, id: "a-" + i })),
+  };
+  const variants = [
+    { ...fixture, pending: [...fixture.pending, pending] },
+    { ...fixture, recentRejected: [...fixture.recentRejected, rejected] },
+    { ...fixture, recentAudit: [...fixture.recentAudit, audit] },
+    { ...body, pending: [pending, { ...pending }] },
+    { ...body, recentRejected: [rejected, { ...rejected }] },
+    { ...body, recentRejected: [{ ...rejected, id: pending.id }] },
+    { ...body, pending: [{ ...pending, id: "" }] },
+    { ...body, recentRejected: [{ ...rejected, id: "" }] },
+    { ...body, recentAudit: [audit, { ...audit }] },
+    { ...body, recentAudit: [{ ...audit, id: "" }] },
+    { ...body, recentAudit: [{ ...audit, changedKeys: [...audit.changedKeys, "f"] }] },
+    { ...body, recentAudit: [{ ...audit, changedKeys: ["a", "a"] }] },
+  ];
+  for (const value of variants) {
+    assert.deepEqual(await createXidLinkRequestsApi(async () => json(200, value)).get(),
+      { status: "unavailable" });
+  }
+  for (const value of [fixture, { pending: [], recentRejected: [], recentAudit: [] },
+    { ...body, recentRejected: [rejected], recentAudit: [audit] }]) {
+    assert.deepEqual(await createXidLinkRequestsApi(async () => json(200, value)).get(),
+      { status: "ok", data: value });
+  }
+});
+
 test("MIG-0732 U01: mutations fail closed by default; enabled client preserves request ID and trimmed reason", async () => {
   const calls = [];
   const mockFetch = async (path, init) => {

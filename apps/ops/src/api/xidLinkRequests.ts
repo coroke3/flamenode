@@ -12,7 +12,20 @@ export function createXidLinkRequestsApi(fetchFn: OpsFetch, enableMutations = fa
       const response = await getJson<unknown>(fetchFn, "/api/admin-read/x-link-requests", signal);
       if (response.status !== "ok") return response;
       const parsed = AdminXLinkRequestsResponseSchema.safeParse(response.data);
-      return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
+      if (!parsed.success) return { status: "unavailable" };
+      const { pending, recentRejected, recentAudit } = parsed.data;
+      // Match CURRENT and Hono list limits and unique primary-key rows.
+      // Request IDs share a namespace; audit IDs are independent.
+      const requestIds = [...pending, ...recentRejected].map(row => row.id);
+      const auditIds = recentAudit.map(row => row.id);
+      if (pending.length > 100 || recentRejected.length > 10 || recentAudit.length > 30 ||
+          requestIds.some(id => !id) || new Set(requestIds).size !== requestIds.length ||
+          auditIds.some(id => !id) || new Set(auditIds).size !== auditIds.length ||
+          recentAudit.some(row => row.changedKeys.length > 6 ||
+            new Set(row.changedKeys).size !== row.changedKeys.length)) {
+        return { status: "unavailable" };
+      }
+      return { status: "ok", data: parsed.data };
     },
     approve(id: string): Promise<OpsWriteResult<LinkRequestMutationResult>> {
       if (!enableMutations) return Promise.resolve({ status: "unavailable" });
