@@ -327,6 +327,14 @@ if (runTestWithTsx(import.meta.url)) {
       assert.equal(target.origin, origin, "signout redirect must stay on configured origin");
       const denied = target.pathname === "/entry" && target.searchParams.has("error");
       assert.equal(denied, expected.change !== "delete", "signout redirect must reflect the CSRF outcome");
+      // The fixed measured signout sends a single short session cookie, not chunks.
+      // setCookies() collapses duplicate names; inspect the raw receipt as well.
+      const sessionFamily = res.headers.getSetCookie().filter(line => {
+        const name = line.split(";", 1)[0].split("=", 1)[0].trim();
+        return name.startsWith(BASELINE_COOKIES.sessionToken.name);
+      });
+      assert.equal(sessionFamily.length, expected.change === "delete" ? 1 : 0,
+        "signout must clear exactly one session cookie on success and none on CSRF denial");
       if (expected.change === "delete") {
         assert.equal(sessionCookie()?.value, "");
         assert.deepEqual(cookieShape(sessionCookie()), BASELINE_COOKIES.sessionToken.observedOnSignOut);
@@ -368,10 +376,12 @@ if (runTestWithTsx(import.meta.url)) {
     const token = SESSIONS.valid.sessionToken;
     const before = [{ sessionToken: token, expires: 100 }, { sessionToken: "peer", expires: 200 }];
     const cleared = `${BASELINE_COOKIES.sessionToken.name}=; Max-Age=0; HttpOnly; Path=/; SameSite=Lax; Secure`;
-    const response = (location, remove) => {
+    const response = (location, remove, extraCookies = [], afterClear = false) => {
       const headers = new Headers();
       if (location !== null) headers.set("location", location);
+      if (!afterClear) for (const cookie of extraCookies) headers.append("set-cookie", cookie);
       if (remove) headers.append("set-cookie", cleared);
+      if (afterClear) for (const cookie of extraCookies) headers.append("set-cookie", cookie);
       return new Response(null, { status: 302, headers });
     };
     const denied = { kind: "signout" };
@@ -399,6 +409,33 @@ if (runTestWithTsx(import.meta.url)) {
     }
     await assert.rejects(() => assertU01Outcome(response("/dashboard", true), before, before, success));
     await assert.rejects(() => assertU01Outcome(response("/entry?error=MissingCSRF", false), before, [], denied));
+    const name = BASELINE_COOKIES.sessionToken.name;
+    const unexpectedSessionCookies = [
+      cleared,
+      `${name}=replacement; Path=/; Secure`,
+      `${name}.0=chunk; Path=/; Secure`,
+      `${name}.1=; Max-Age=0; Path=/; Secure`,
+      `${name}-legacy=x; Path=/; Secure`,
+      `${name}=; Max-Age=0; Path=/entry; Secure`,
+      `${name}=x; Path=/; Domain=flamenode.example; Secure`,
+    ];
+    for (const cookie of unexpectedSessionCookies) {
+      await assert.rejects(() => assertU01Outcome(
+        response("/entry?error=MissingCSRF", false, [cookie]), before, before, denied),
+        /signout must clear exactly one session cookie/);
+      for (const afterClear of [false, true]) {
+        await assert.rejects(() => assertU01Outcome(
+          response("/dashboard", true, [cookie], afterClear), before, before.slice(1), success),
+          /signout must clear exactly one session cookie/);
+      }
+    }
+    // Auth.js may also emit CSRF/callback cookies; do not reject unrelated names.
+    const unrelated = [
+      "__Host-authjs.csrf-token=proof; Path=/; Secure",
+      "__Secure-authjs.callback-url=https%3A%2F%2Fflamenode.example; Path=/; Secure",
+    ];
+    await assertU01Outcome(response("/entry?error=MissingCSRF", false, unrelated), before, before, denied);
+    await assertU01Outcome(response("/dashboard", true, unrelated), before, before.slice(1), success);
   });
 
   test("MIG-0804 U01: per-request D1 query counts across session, csrf, signout, and complete", async (t) => {
