@@ -424,3 +424,43 @@ test("SEC-933: complete before/after audit snapshots preserve every admitted sta
     } finally { sqlite.close(); }
   }
 });
+
+test("SEC-933: audit INSERT failure after both ownership changes rolls back and permits an explicit retry", async () => {
+  for (const targetId of ["staff-1", "staff-2"]) {
+    const { sqlite, db, stats } = transferWorld();
+    try {
+      const before = transferRawSnapshot(sqlite);
+      // Only abort if the transfer UPDATE already changed both rows in this
+      // transaction. An earlier validation/assertion failure is not a pass.
+      sqlite.exec(`
+        CREATE TRIGGER sec933_reject_transfer_audit BEFORE INSERT ON audit_logs
+        WHEN NEW.table_name = 'event_staff' AND NEW.target_id = '${targetId}'
+          AND (SELECT permission_preset FROM event_staff WHERE id='staff-1') = 'manager'
+          AND (SELECT permission_preset FROM event_staff WHERE id='staff-2') = 'owner'
+        BEGIN SELECT RAISE(ABORT, 'SEC933 audit insert after transfer'); END;
+      `);
+      const args = { ...transferArgs(db), now: NOW + 1 };
+      await assert.rejects(transferEventOwnership(args), (error) => {
+        const seen = new Set();
+        for (let current = error; current && !seen.has(current); current = current.cause) {
+          seen.add(current);
+          if (String(current.message).includes("SEC933 audit insert after transfer")) return true;
+        }
+        return false;
+      }, targetId);
+      assert.equal(stats.batches, 1, targetId);
+      assert.deepEqual(transferRawSnapshot(sqlite), before, targetId);
+      assert.equal(auditCount(sqlite), 0, targetId);
+
+      sqlite.exec("DROP TRIGGER sec933_reject_transfer_audit");
+      const receipt = await transferEventOwnership(args);
+      assert.ok(receipt.transferRunId, targetId);
+      assert.equal(stats.batches, 2, targetId);
+      assert.equal(staffRow(sqlite, "staff-1").permission_preset, "manager", targetId);
+      assert.equal(staffRow(sqlite, "staff-2").permission_preset, "owner", targetId);
+      assert.equal(staffRow(sqlite, "staff-1").updated_at, NOW + 1, targetId);
+      assert.equal(staffRow(sqlite, "staff-2").updated_at, NOW + 1, targetId);
+      assert.equal(auditCount(sqlite), 2, targetId);
+    } finally { sqlite.close(); }
+  }
+});
