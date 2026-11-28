@@ -414,3 +414,47 @@ test("MIG-0737 U01 paste destination diagnostic: retains plan order, refuses dup
     identityColumns, identityKeys, [{ ...identityCell }, { ...identityCell, rowIndex: 1 }], true, identityKeys),
     { kind: "visible-wire-unique-only", matchedCells: 2 });
 });
+
+test("MIG-0737 U01 paste destination diagnostic: refuses non-scalar Unicode keys without normalizing valid spelling", () => {
+  const malformed = ["\ud800", "\udfff", "\ud800a", "a\udc00", "\ud800\ud800",
+    "\udc00\ud800", "\ud83d\ude00\ud800", "\udc00\ud83d\ude00"];
+  for (const value of malformed) {
+    for (const key of identityKeys) {
+      for (const index of [0, 1]) {
+        const rows = identityRows.map((row, i) => i === index ? { ...row, [key]: value } : row);
+        assert.deepEqual(inspectSpreadsheetPasteDestinations(rows, identityColumns, identityKeys, [identityCell], true, identityKeys),
+          identityStop("unproved-row-identity"));
+      }
+      const rows = [
+        { ...identityRows[0], team: "same", id: "same", [key]: value },
+        { ...identityRows[1], team: "same", id: "same", [key]: value.replace(/[\uD800-\uDFFF]/gu, "\ufffd") },
+      ];
+      assert.deepEqual(inspectSpreadsheetPasteDestinations(rows, identityColumns, identityKeys, [identityCell], true, identityKeys),
+        identityStop("unproved-row-identity"));
+    }
+    for (const key of identityKeys) {
+      const columns = identityColumns.map(column => column.name === key ? { ...column, name: value } : column);
+      const keys = identityKeys.map(name => name === key ? value : name);
+      const rows = identityRows.map(row => ({ ...row, [value]: row[key] }));
+      assert.deepEqual(inspectSpreadsheetPasteDestinations(rows, columns, keys, [identityCell], true, keys),
+        identityStop("unproved-key-metadata"));
+    }
+  }
+  for (const value of ["\ufffd", "\ud83d\ude00", "\ud800\udc00", "x\ud83d\ude00y", "e\u0301", "\u00e9", "日本語"]) {
+    for (const key of identityKeys) {
+      const rows = [{ ...identityRows[0], [key]: value }, identityRows[1]];
+      assert.deepEqual(inspectSpreadsheetPasteDestinations(rows, identityColumns, identityKeys, [identityCell], true, identityKeys),
+        { kind: "visible-wire-unique-only", matchedCells: 1 });
+    }
+    const columns = identityColumns.map(column => column.name === "team" ? { ...column, name: value } : column);
+    const keys = [value, "id"];
+    const rows = identityRows.map(row => ({ ...row, [value]: row.team }));
+    assert.deepEqual(inspectSpreadsheetPasteDestinations(rows, columns, keys, [identityCell], true, keys),
+      { kind: "visible-wire-unique-only", matchedCells: 1 });
+  }
+  const rows = [{ ...identityRows[0], team: "e\u0301", id: "same" },
+    { ...identityRows[1], team: "\u00e9", id: "same" }];
+  assert.deepEqual(inspectSpreadsheetPasteDestinations(rows, identityColumns, identityKeys,
+    [identityCell, { ...identityCell, rowIndex: 1 }], true, identityKeys),
+    { kind: "visible-wire-unique-only", matchedCells: 2 });
+});

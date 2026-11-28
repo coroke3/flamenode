@@ -206,7 +206,8 @@ export function inspectSpreadsheetPasteDestinations(
   const names = new Set<string>();
   for (const column of columns) {
     if (typeof column.name !== "string" || !column.name.trim() ||
-        column.name.includes("\0") || !Number.isSafeInteger(column.pk) || column.pk < 0 ||
+        column.name.includes("\0") || /[\uD800-\uDFFF]/u.test(column.name) ||
+        !Number.isSafeInteger(column.pk) || column.pk < 0 ||
         names.has(column.name.toLowerCase())) return stop("unproved-key-metadata");
     names.add(column.name.toLowerCase());
   }
@@ -230,7 +231,11 @@ export function inspectSpreadsheetPasteDestinations(
         return stop("unproved-row-identity");
       }
       const text = String(value);
-      if (!text.trim() || text.includes("\0")) return stop("unproved-row-identity");
+      // A JSON-escaped lone surrogate can become U+FFFD at the SQLite TEXT
+      // binding boundary. Unicode mode preserves valid supplementary pairs.
+      if (!text.trim() || text.includes("\0") || /[\uD800-\uDFFF]/u.test(text)) {
+        return stop("unproved-row-identity");
+      }
       parts.push(text);
     }
     const identity = JSON.stringify(parts);
