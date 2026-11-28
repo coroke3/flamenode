@@ -449,7 +449,16 @@ function standardWarmupEvidence(receipts, expected) {
   return { expectedPerKind: expected, valid, receipts: rows };
 }
 
-export function applyBudgetVerdicts(results, { resolutionMs, standardWarmupCount = null }) {
+// A CLI campaign declares its measured count per kind. A qualifying subset
+// (or an accidental extra sample) must not certify that complete campaign.
+// Pure arithmetic callers without a requested count retain the minimum gate.
+function completeWarmKind(row, measuredCount) {
+  return row?.meetsMinSamples === true && row.unexpectedStatus === 0
+    && (measuredCount === null || (Number.isSafeInteger(measuredCount)
+      && measuredCount >= MIN_SAMPLES && row.n === measuredCount));
+}
+
+export function applyBudgetVerdicts(results, { resolutionMs, standardWarmupCount = null, measuredCount = null }) {
   const baseline = results.find((r) => r.id === "BASELINE");
   const baseAgg = baseline ? aggregate(baseline.samples, { runtimeClass: "S2", resolutionMs }) : null;
   const noiseFloorMs = baseAgg?.overallMax ?? null;
@@ -464,7 +473,7 @@ export function applyBudgetVerdicts(results, { resolutionMs, standardWarmupCount
   const quietBaseline = baselineUpperBoundMs !== null
     && (standardWarmupCount === null || warmupEvidence.get(baseline)?.valid === true)
     && baselineUpperBoundMs < QUIET_BASELINE_MAX_MS
-    && WARM_KINDS.every((kind) => baseAgg.kinds[kind].meetsMinSamples && baseAgg.kinds[kind].unexpectedStatus === 0);
+    && WARM_KINDS.every((kind) => completeWarmKind(baseAgg.kinds[kind], measuredCount));
 
   for (const r of results) {
     r.agg = aggregate(r.samples, {
@@ -478,8 +487,7 @@ export function applyBudgetVerdicts(results, { resolutionMs, standardWarmupCount
     } else if ((standardWarmupCount !== null && !warmupEvidence.get(r)?.valid) || ![...new Set([
       ...WARM_KINDS, ...(r.expectedWarmKinds ?? []),
       ...Object.keys(r.agg.kinds).filter((kind) => kind !== "cold"),
-    ])].every((kind) => r.agg.kinds[kind]?.meetsMinSamples
-      && r.agg.kinds[kind]?.unexpectedStatus === 0)) {
+    ])].every((kind) => completeWarmKind(r.agg.kinds[kind], measuredCount))) {
       // Missing/unhealthy RH-013 special warm mode must NEVER become a PASS.
       r.agg.verdict = "STOP_SAMPLES";
     }
@@ -3727,7 +3735,9 @@ export async function main(argv) {
       const cold = await runCold(target, scenarios, opts);
       for (const r of results) r.samples.push(...cold.get(r.id));
     }
-    baselineEvidence = applyBudgetVerdicts(results, { resolutionMs: target.resolutionMs, standardWarmupCount: opts.warmup });
+    baselineEvidence = applyBudgetVerdicts(results, {
+      resolutionMs: target.resolutionMs, standardWarmupCount: opts.warmup, measuredCount: opts.samples,
+    });
     environmentEvidence = enforceCpuMeasurementEnvironment(results, { ...opts, platform: process.platform });
   } finally {
     cleanupFailed = await finalizeBenchmarkCleanup(target, results);

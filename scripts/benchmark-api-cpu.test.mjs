@@ -1219,6 +1219,63 @@ test("MIG-0639: cold receipt identities must be consistent across all scenarios 
   }
 });
 
+test("MIG-0639: declared measured warm counts must be complete for every required kind", () => {
+  const namedKinds = ["scheduled-warm", "realtime-warm"];
+  const required = [...WARM_KINDS, ...namedKinds];
+  const makeResults = count => ["RH-013", "RH-020", "BASELINE"].map((id, i) => ({
+    id, runtimeClass: "S2", expectedWarmKinds: id === "RH-013" ? namedKinds : [],
+    samples: (id === "RH-013" ? required : WARM_KINDS).flatMap(kind =>
+      Array.from({ length: count }, () => ({ kind, cpuMs: 0.5, status: 200, unexpected: false })))
+      .concat(hypotheticalColdSamples(MIN_SAMPLES, i * MIN_SAMPLES + 1, { cpuMs: 100 })),
+  }));
+  const env = { mode: "wrangler", d1: "replay", platform: "linux", only: null, skipCold: false, coldSamples: MIN_SAMPLES, warmup: 10 };
+  for (const requested of [MIN_SAMPLES, MIN_SAMPLES + 1, 2 * MIN_SAMPLES]) {
+    for (const affectedId of ["RH-013", "RH-020", "BASELINE"]) {
+      for (const kind of affectedId === "RH-013" ? required : WARM_KINDS) {
+        for (const shape of ["exact", "missing", "extra", "absent", "invalid", "unexpected"]) {
+          const results = makeResults(requested);
+          const affected = results.find(r => r.id === affectedId);
+          const index = affected.samples.findIndex(row => row.kind === kind);
+          if (shape === "missing") affected.samples.splice(index, 1);
+          if (shape === "extra") affected.samples.push({ ...affected.samples[index] });
+          if (shape === "absent") affected.samples = affected.samples.filter(row => row.kind !== kind);
+          if (shape === "invalid") affected.samples[index].cpuMs = NaN;
+          if (shape === "unexpected") affected.samples[index].unexpected = true;
+          const evidence = applyBudgetVerdicts(results, { resolutionMs: 0, measuredCount: requested });
+          const valid = shape === "exact";
+          assert.equal(evidence.quietBaseline, valid || affectedId !== "BASELINE", affectedId + "/" + kind + "/" + shape);
+          for (const r of results) {
+            const expected = r.id === "BASELINE" ? "NOISE_FLOOR" :
+              !valid && affectedId === "BASELINE" ? "STOP_BASELINE" :
+              !valid && r.id === affectedId ? "STOP_SAMPLES" : "PASS";
+            assert.equal(r.agg.verdict, expected, affectedId + "/" + kind + "/" + shape);
+            assert.equal(r.agg.overallMax, 0.5);
+            assert.equal(r.agg.coldMax, 100);
+            assert.equal(r.agg.kinds.cold.n, MIN_SAMPLES);
+          }
+          assert.equal(affected.agg.kinds[kind]?.n ?? 0,
+            shape === "absent" ? 0 : requested + (shape === "extra" ? 1 : shape === "missing" || shape === "invalid" ? -1 : 0));
+          assert.deepEqual(enforceCpuMeasurementEnvironment(results, env), { eligible: true, stopReason: null });
+          assert.equal(results[0].agg.verdict, !valid && affectedId === "BASELINE" ? "STOP_BASELINE" :
+            !valid && affectedId === "RH-013" ? "STOP_SAMPLES" : "PASS");
+          assert.equal(results[1].agg.verdict, !valid && affectedId === "BASELINE" ? "STOP_BASELINE" :
+            !valid && affectedId === "RH-020" ? "STOP_SAMPLES" : "PASS");
+        }
+      }
+    }
+  }
+  for (const count of [0, MIN_SAMPLES - 1, NaN, Infinity, MIN_SAMPLES + 0.5, Number.MAX_SAFE_INTEGER + 1, "50"]) {
+    const rows = makeResults(MIN_SAMPLES);
+    assert.equal(applyBudgetVerdicts(rows, { resolutionMs: 0, measuredCount: count }).quietBaseline, false);
+    assert.equal(rows[0].agg.verdict, "STOP_BASELINE");
+    assert.equal(rows[1].agg.verdict, "STOP_BASELINE");
+  }
+  const legacy = makeResults(MIN_SAMPLES + 1);
+  assert.equal(applyBudgetVerdicts(legacy, { resolutionMs: 0 }).quietBaseline, true);
+  assert.equal(legacy[0].agg.verdict, "PASS", "minimum-only arithmetic caller retains its contract");
+  assert.equal(legacy[1].agg.verdict, "PASS");
+});
+
 test("MIG-0639: generic standard warmup receipts gate measured budget without contributing CPU", async () => {
   const opts = { samples: MIN_SAMPLES, warmup: 10, coldSamples: MIN_SAMPLES };
   const env = { ...opts, mode: "wrangler", d1: "replay", platform: "linux" };
