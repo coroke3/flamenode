@@ -343,9 +343,113 @@ export const jobById = id => JOBS.find(j => j.id === id);
 // a getter or custom serialization diverge from what the provider sees.
 // Snapshot binary binds once, and forward the same bytes used in the trace.
 // A deferred provider must never see later caller mutations or a forged iterator.
+// Local diagnostic admission policy, NOT a production D1 or wire-size limit.
+// Charge UTF-8 text/binary bytes plus conservative per-value/container overhead.
+// The measured harness must reject, not truncate, an oversized trace.
+const D1_TRACE_TOTAL_BUDGET = 16 * 1024 * 1024;
+const D1_TRACE_PART_BUDGET = 2 * 1024 * 1024;
+const D1_TRACE_TEXT_LIMIT = 256 * 1024;
+const D1_TRACE_BINARY_BIND_LIMIT = 64 * 1024;
+const D1_TRACE_MAX_ITEMS = 65536;
+const D1_TRACE_ENTRY_OVERHEAD = 128;
+function d1TraceTextBytes(value) {
+  if (value.length > D1_TRACE_TEXT_LIMIT) throw Error("D1 trace byte budget exceeded");
+  let n = 0;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 0x80) n++;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < value.length &&
+        value.charCodeAt(i + 1) >= 0xdc00 && value.charCodeAt(i + 1) <= 0xdfff) { n += 4; i++; }
+    else n += 3;
+    if (n > D1_TRACE_TEXT_LIMIT) throw Error("D1 trace byte budget exceeded");
+  }
+  return n;
+}
+function d1TraceOwnValue(obj, key) {
+  const d = Object.getOwnPropertyDescriptor(obj, key);
+  if (!d || !Object.hasOwn(d, "value")) throw Error("invalid D1 trace data");
+  return d.value;
+}
+function d1TraceBufferBytes(buffer) {
+  const n = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get.call(buffer);
+  new Uint8Array(buffer, 0, 0); // reject detached storage without copying it
+  return n;
+}
+function measureD1TracePart(value, limit = D1_TRACE_PART_BUDGET) {
+  let bytes = 0;
+  const active = new Set();
+  const charge = n => {
+    bytes += n;
+    if (bytes > limit) throw Error("D1 trace byte budget exceeded");
+  };
+  const visit = (v, depth) => {
+    if (depth > 32) throw Error("invalid D1 trace data: nesting");
+    charge(16);
+    if (v == null || typeof v === "boolean") return;
+    if (typeof v === "number" && Number.isFinite(v)) return;
+    if (typeof v === "string") { charge(d1TraceTextBytes(v)); return; }
+    if (typeof v !== "object") throw Error("invalid D1 trace data");
+    if (v instanceof Uint8Array || v instanceof ArrayBuffer) {
+      const buffer = v instanceof ArrayBuffer ? v : Object.getOwnPropertyDescriptor(
+        Object.getPrototypeOf(Uint8Array.prototype), "buffer").get.call(v);
+      // structuredClone copies a typed view's entire backing buffer.
+      const n = d1TraceBufferBytes(buffer);
+      if (n > D1_TRACE_TEXT_LIMIT) throw Error("D1 trace byte budget exceeded");
+      charge(n);
+      return;
+    }
+    if (active.has(v)) throw Error("invalid D1 trace data: cycle");
+    if (!Array.isArray(v) && ![Object.prototype, null].includes(Object.getPrototypeOf(v)))
+      throw Error("invalid D1 trace data");
+    active.add(v);
+    if (Array.isArray(v)) {
+      const length = d1TraceOwnValue(v, "length");
+      if (length > D1_TRACE_MAX_ITEMS) throw Error("D1 trace byte budget exceeded");
+      charge(length * 8);
+      for (const key of Reflect.ownKeys(v)) {
+        if (key === "length") continue;
+        if (typeof key !== "string" || !/^(0|[1-9][0-9]*)$/.test(key) ||
+            Number(key) >= length) throw Error("invalid D1 trace array property");
+        visit(d1TraceOwnValue(v, key), depth + 1);
+      }
+    } else {
+      const keys = Reflect.ownKeys(v);
+      if (keys.length > D1_TRACE_MAX_ITEMS) throw Error("D1 trace byte budget exceeded");
+      for (const key of keys) {
+        if (typeof key !== "string") throw Error("invalid D1 trace data");
+        charge(16 + d1TraceTextBytes(key));
+        visit(d1TraceOwnValue(v, key), depth + 1);
+      }
+    }
+    active.delete(v);
+  };
+  visit(value, 0);
+  return bytes;
+}
+function validateD1TraceInput(trace) {
+  if (!Array.isArray(trace)) throw Error("invalid D1 replay trace");
+  const length = d1TraceOwnValue(trace, "length");
+  if (length > 2000) throw Error("invalid D1 replay trace");
+  if (Reflect.ownKeys(trace).length !== length + 1) throw Error("invalid D1 replay trace");
+  let total = 0;
+  for (let i = 0; i < length; i++) {
+    const entry = d1TraceOwnValue(trace, String(i));
+    if (!entry || ![Object.prototype, null].includes(Object.getPrototypeOf(entry)) ||
+        Reflect.ownKeys(entry).some(key => key !== "request" && key !== "result"))
+      throw Error("invalid D1 replay trace");
+    total += D1_TRACE_ENTRY_OVERHEAD + measureD1TracePart(d1TraceOwnValue(entry, "request"));
+    if (Object.hasOwn(entry, "result")) total += measureD1TracePart(d1TraceOwnValue(entry, "result"));
+    if (total > D1_TRACE_TOTAL_BUDGET) throw Error("D1 trace byte budget exceeded");
+  }
+}
+
 function canonicalD1TraceBind(value) {
   if (value === null) return { signature: ["null"], forwarded: value };
-  if (typeof value === "string") return { signature: ["str", value], forwarded: value };
+  if (typeof value === "string") {
+    d1TraceTextBytes(value);
+    return { signature: ["str", value], forwarded: value };
+  }
   if (typeof value === "boolean") return { signature: ["bool", value], forwarded: value };
   if (typeof value === "number" && Number.isFinite(value))
     return { signature: ["num", value], forwarded: value };
@@ -355,11 +459,26 @@ function canonicalD1TraceBind(value) {
       Object.getPrototypeOf(Uint8Array.prototype), "buffer").get.call(value);
     // Check the intrinsic brand, rejecting shared memory (no stable snapshot)
     // and forged/proxied buffer objects. The typed-array copy also rejects detachment.
-    Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get.call(buffer);
+    const bufferBytes = d1TraceBufferBytes(buffer);
+    const length = asBuffer ? bufferBytes : Object.getOwnPropertyDescriptor(
+      Object.getPrototypeOf(Uint8Array.prototype), "byteLength").get.call(value);
+    if (length > D1_TRACE_BINARY_BIND_LIMIT) throw Error("D1 trace byte budget exceeded");
     const bytes = new Uint8Array(asBuffer ? new Uint8Array(value) : value);
     return { signature: ["bytes", [...bytes]], forwarded: asBuffer ? bytes.buffer : bytes };
   }
   throw Error("unsupported D1 replay bind type");
+}
+
+function canonicalD1TraceBinds(values) {
+  if (values.length > D1_TRACE_MAX_ITEMS) throw Error("D1 trace byte budget exceeded");
+  const canonical = [];
+  let remaining = D1_TRACE_PART_BUDGET;
+  for (const value of values) {
+    const item = canonicalD1TraceBind(value);
+    remaining -= measureD1TracePart(item.signature, remaining);
+    canonical.push(item);
+  }
+  return canonical;
 }
 
 function canonicalD1TraceMethodArgs(method, args) {
@@ -393,7 +512,7 @@ function canonicalD1TraceMethodArgs(method, args) {
 function strictD1BatchStatements(statements, descriptors, message) {
   if (!Array.isArray(statements)) throw Error(message);
   const length = Object.getOwnPropertyDescriptor(statements, "length")?.value;
-  if (!Number.isSafeInteger(length) || length <= 0) throw Error(message);
+  if (!Number.isSafeInteger(length) || length <= 0 || length > 2000) throw Error(message);
   const wrapped = [];
   for (let i = 0; i < length; i++) {
     const property = Object.getOwnPropertyDescriptor(statements, String(i));
@@ -440,12 +559,14 @@ function validateD1TraceResult(request, result) {
  * trace steps and batch boundary changes must never produce a valid sample.
  */
 export function createStrictD1TraceReplay(trace) {
-  if (!Array.isArray(trace) || trace.length > 2000) throw Error("invalid D1 replay trace");
-  // Never read the caller-owned trace during a measured replay. Otherwise a
-  // mutation after construction can silently change expected SQL or results.
+  // Admit a bounded data graph BEFORE cloning (including accessor/cycle checks).
+  // Validate the clone again; only the private bounded copy is ever replayed.
   let immutableInput;
-  try { immutableInput = structuredClone(trace); }
-  catch { throw Error("invalid D1 replay trace"); }
+  try {
+    validateD1TraceInput(trace);
+    immutableInput = structuredClone(trace);
+    validateD1TraceInput(immutableInput);
+  } catch (error) { throw Error("invalid D1 replay trace: " + error.message); }
   trace = immutableInput;
   let cursor = 0;
   let invalid = false;
@@ -455,10 +576,11 @@ export function createStrictD1TraceReplay(trace) {
     catch (error) { invalid = true; throw error; }
   };
   const descriptors = new WeakMap();
-  const binds = values => guard(() => values.map(value => canonicalD1TraceBind(value).signature));
+  const binds = values => guard(() => canonicalD1TraceBinds(values).map(value => value.signature));
   const encoded = value => JSON.stringify(value);
   const step = signature => guard(() => {
     if (invalid) return reject("D1 replay previously invalidated");
+    measureD1TracePart(signature);
     const item = trace[cursor];
     if (!item || !Object.hasOwn(item, "result") ||
         encoded(item.request) !== encoded(signature)) {
@@ -472,7 +594,10 @@ export function createStrictD1TraceReplay(trace) {
   });
   const prepared = (sql, values = []) => {
     if (typeof sql !== "string" || !sql) return reject("invalid D1 replay SQL");
-    const desc = { sql, binds: binds(values) };
+    const desc = guard(() => {
+      d1TraceTextBytes(sql);
+      return { sql, binds: binds(values) };
+    });
     const invoke = (method, args) => guard(() => Promise.resolve(step({ op: method, ...desc, args: canonicalD1TraceMethodArgs(method, args) })));
     const stmt = Object.freeze({
       bind(...args) { return prepared(sql, args); },
@@ -521,6 +646,11 @@ export function createStrictD1TraceRecorder(realDb) {
   const descriptors = new WeakMap();
   let pending = 0;
   let failed = false;
+  let traceBytes = 0;
+  const reserve = bytes => {
+    if (traceBytes + bytes > D1_TRACE_TOTAL_BUDGET) throw Error("D1 trace byte budget exceeded");
+    traceBytes += bytes;
+  };
   const invalidate = message => { failed = true; throw Error(message); };
   const guard = fn => {
     if (failed) return invalidate("D1 trace recording already invalid");
@@ -531,8 +661,10 @@ export function createStrictD1TraceRecorder(realDb) {
     if (failed) throw Error("D1 trace recording already invalid");
     if (trace.length >= 2000) return invalidate("D1 trace recording exhausted");
     let entry;
-    try { entry = { request: structuredClone(request) }; }
-    catch (error) { failed = true; throw error; }
+    try {
+      reserve(D1_TRACE_ENTRY_OVERHEAD + measureD1TracePart(request));
+      entry = { request: structuredClone(request) };
+    } catch (error) { failed = true; throw error; }
     trace.push(entry);
     pending++;
     let operation;
@@ -546,7 +678,9 @@ export function createStrictD1TraceRecorder(realDb) {
     return Promise.resolve(operation).then(result => {
       try {
         validateD1TraceResult(entry.request, result);
+        const bytes = measureD1TracePart(result, Math.min(D1_TRACE_PART_BUDGET, D1_TRACE_TOTAL_BUDGET - traceBytes));
         const savedResult = structuredClone(result);
+        reserve(Math.max(bytes, measureD1TracePart(savedResult)));
         validateD1TraceResult(entry.request, savedResult);
         entry.result = savedResult;
         return result;
@@ -574,8 +708,9 @@ export function createStrictD1TraceRecorder(realDb) {
     const stmt = Object.freeze({
       bind(...values) {
         return guard(() => {
-          const canonical = values.map(canonicalD1TraceBind); // reject before provider I/O
+          const canonical = canonicalD1TraceBinds(values); // reject before provider I/O
           const binds = canonical.map(value => value.signature);
+          measureD1TracePart({ sql, binds });
           return prepared(sql, binds, original.bind(...canonical.map(value => value.forwarded)));
         });
       },
@@ -590,8 +725,10 @@ export function createStrictD1TraceRecorder(realDb) {
   const db = Object.freeze({
     prepare(sql) {
       if (typeof sql !== "string" || !sql) return invalidate("invalid D1 replay SQL");
-      try { return prepared(sql, [], realDb.prepare(sql)); }
-      catch (error) { failed = true; throw error; }
+      return guard(() => {
+        d1TraceTextBytes(sql);
+        return prepared(sql, [], realDb.prepare(sql));
+      });
     },
     batch(statements) {
       return guard(() => {

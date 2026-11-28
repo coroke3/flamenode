@@ -639,9 +639,7 @@ test("MIG-0610 T00: caught mismatch permanently invalidates replay and recorded 
   }
   assert.equal(hookCalls, 0);
   const poison = { ...rawEntry, request: { ...rawEntry.request, args: [cyclic] } };
-  const invalidTrace = createStrictD1TraceReplay([poison]);
-  await assert.rejects(async () => invalidTrace.db.prepare("SELECT 1").raw({columnNames:true}));
-  assert.throws(() => invalidTrace.assertExhausted(), /invalidated/);
+  assert.throws(() => createStrictD1TraceReplay([poison]), /invalid D1 replay trace/);
   for (const options of [undefined, {}, { columnNames: undefined }, {columnNames:false}, {columnNames:true}, Object.assign(Object.create(null),{columnNames:true})]) {
     const rec = createStrictD1TraceRecorder(provider);
     const actual = await rec.db.prepare("SELECT 1").raw(options);
@@ -903,4 +901,88 @@ test("MIG-0610 T00: binary binds snapshot exact bytes and never forward caller-o
     assert.throws(() => r.db.prepare(sql).bind(value));
     assert.throws(() => r.assertExhausted(), /invalidated/);
   }
+});
+
+
+test("MIG-0610 T00: trace admission bounds text, binary, request/result and cumulative size before copying", async () => {
+  const sql = "SELECT ?";
+  const request = { op: "first", sql, binds: [], args: [] };
+  const tooLong = "a".repeat(256 * 1024 + 1);
+  const exactUtf8 = "あ".repeat(87381) + "x"; // 262144 UTF-8 bytes
+  const tooUtf8 = exactUtf8 + "x";
+  const large = "x".repeat(240 * 1024);
+  const oversized = Array(9).fill(large);
+  let prepares = 0, binds = 0, calls = 0, getters = 0;
+  const provider = result => ({
+    prepare() {
+      prepares++;
+      return {
+        bind() { binds++; return this; },
+        async first() { calls++; return result; },
+      };
+    },
+    async batch() { calls++; return []; },
+    async exec() { calls++; return {}; },
+  });
+  for (const badSql of [tooLong, tooUtf8]) {
+    const rec = createStrictD1TraceRecorder(provider(1));
+    const before = prepares;
+    assert.throws(() => rec.db.prepare(badSql), /byte budget/);
+    assert.equal(prepares, before);
+    assert.throws(() => rec.snapshot(), /incomplete or failed/);
+    const r = createStrictD1TraceReplay([]);
+    assert.throws(() => r.db.prepare(badSql), /byte budget/);
+    assert.throws(() => r.assertExhausted(), /invalidated/);
+  }
+  for (const values of [[tooLong], [tooUtf8], [new Uint8Array(65537)], [new ArrayBuffer(65537)], oversized]) {
+    const rec = createStrictD1TraceRecorder(provider(1));
+    const before = binds;
+    assert.throws(() => rec.db.prepare(sql).bind(...values), /byte budget/);
+    assert.equal(binds, before);
+    assert.throws(() => rec.snapshot(), /incomplete or failed/);
+    const r = createStrictD1TraceReplay([]);
+    assert.throws(() => r.db.prepare(sql).bind(...values), /byte budget/);
+    assert.throws(() => r.assertExhausted(), /invalidated/);
+  }
+  const cycle = {}; cycle.self = cycle;
+  const accessor = { get row() { getters++; return 1; } };
+  const deep = Array.from({ length: 34 }).reduce(x => ({ child: x }), 1);
+  const badResults = [tooLong, tooUtf8, oversized,
+    new Uint8Array(new ArrayBuffer(256 * 1024 + 1), 0, 1), cycle, accessor, deep, new Array(65537)];
+  for (const result of badResults) {
+    const rec = createStrictD1TraceRecorder(provider(result));
+    const before = calls;
+    await assert.rejects(async () => rec.db.prepare(sql).first(), /byte budget|invalid D1 trace data/);
+    assert.equal(calls, before + 1);
+    assert.throws(() => rec.snapshot(), /incomplete or failed/);
+    await assert.rejects(async () => rec.db.prepare(sql).first(), /already invalid/);
+    assert.equal(calls, before + 1);
+    assert.throws(() => createStrictD1TraceReplay([{ request, result }]), /invalid D1 replay trace/);
+  }
+  const inputAccessor = [{ request, get result() { getters++; return 1; } }];
+  assert.throws(() => createStrictD1TraceReplay(inputAccessor), /invalid D1 replay trace/);
+  assert.equal(getters, 0);
+
+  // Each part fits, but repeated entries exceed the shared session budget.
+  const block = Array(8).fill(large);
+  const rec = createStrictD1TraceRecorder(provider(block));
+  for (let i = 0; i < 8; i++) await rec.db.prepare(sql).first();
+  assert.equal(rec.snapshot().length, 8);
+  await assert.rejects(async () => rec.db.prepare(sql).first(), /byte budget/);
+  assert.throws(() => rec.snapshot(), /incomplete or failed/);
+  assert.throws(() => createStrictD1TraceReplay(Array(9).fill({ request, result: block })), /byte budget/);
+
+  for (const value of [exactUtf8, "😀".repeat(65536), new Uint8Array(65536), new ArrayBuffer(65536)]) {
+    const rec = createStrictD1TraceRecorder(provider({ ok: true }));
+    assert.deepEqual(await rec.db.prepare(sql).bind(value).first(), { ok: true });
+    const r = createStrictD1TraceReplay(rec.snapshot());
+    assert.deepEqual(await r.db.prepare(sql).bind(value).first(), { ok: true });
+    r.assertExhausted();
+  }
+  const zero = new Uint8Array(0);
+  const good = createStrictD1TraceRecorder(provider(zero));
+  assert.deepEqual(await good.db.prepare(sql).first(), zero);
+  const replay = createStrictD1TraceReplay(good.snapshot());
+  assert.deepEqual(await replay.db.prepare(sql).first(), zero);
+  replay.assertExhausted();
 });
