@@ -253,3 +253,120 @@ export async function getAdminDeepHealthCandidate(
   return { status: "ok", data: { status: "all", results, error: null } };
 }
 
+/**
+ * MIG-0736 U03b preparation against the pinned #505 per-ID integrity API.
+ * The future caller supplies the canonical merged AdminIntegrityResponseSchema;
+ * main's pre-run-only schema is intentionally NOT replaced in this branch.
+ * No mounted caller, schema fork, or new dependency.
+ */
+type IntegrityCandidateRow = {
+  id: string;
+  count: number;
+  issues: readonly unknown[];
+  moreCount: number;
+};
+
+type IntegrityCandidateResponse<R extends IntegrityCandidateRow> = {
+  ran: boolean;
+  results: R[];
+  checkIds?: string[];
+};
+
+const INTEGRITY_CHECK_IDS = [
+  "videos_primary_event_missing_event",
+  "videos_primary_event_not_in_video_events",
+  "videos_creator_x_missing",
+  "videos_invalid_visibility_status",
+  "events_invalid_visibility_status",
+  "events_public_api_non_public",
+  "video_events_orphan_video",
+  "video_events_orphan_event",
+  "video_events_duplicate",
+  "video_members_orphan_video",
+  "video_members_x_user_missing",
+  "video_members_invalid_edit_grant",
+  "video_members_private_display_risk",
+  "slots_orphan_event",
+  "slots_orphan_video",
+  "slots_submitted_without_video",
+  "slots_available_with_video",
+  "slots_available_with_reservation_metadata",
+  "slots_group_mixed_status",
+  "slots_reserved_without_owner",
+  "slots_group_mixed_owner",
+  "slots_group_mixed_x_identity",
+  "slots_submitted_group_mixed_video",
+  "slots_duplicate_start_time",
+  "derived_missing_youtube_metadata",
+  "derived_orphan_youtube_metadata",
+  "audit_videos_orphan",
+  "audit_events_orphan",
+  "audit_x_users_orphan",
+  "staff_missing_subject_ids",
+  "staff_custom_without_keys",
+  "staff_non_custom_with_custom_json",
+  "staff_owner_missing_permissions",
+  "staff_manager_has_dangerous_permissions",
+  "staff_custom_json_invalid",
+  "staff_duplicate_x_per_event"
+] as const;
+
+// The base SQL checks always return a row, including count=0. The seven
+// permission/staff checks intentionally omit zero findings (empty results).
+// All return up to 50 samples except slots_duplicate_start_time (5).
+const INTEGRITY_OPTIONAL_IDS = new Set<string>(INTEGRITY_CHECK_IDS.filter(id => id.startsWith("staff_")));
+
+export async function getAdminIntegrityCandidate<R extends IntegrityCandidateRow>(
+  fetchFn: OpsFetch,
+  schema: { safeParse(value: unknown): { success: true; data: IntegrityCandidateResponse<R> } | { success: false } },
+  signal?: AbortSignal,
+): Promise<OpsResult<DiagnosticReceipt<IntegrityCandidateResponse<R>>>> {
+  const invalidReceipt = (): OpsResult<DiagnosticReceipt<IntegrityCandidateResponse<R>>> =>
+    ({ status: "ok", data: { diagnosticError: "invalid_receipt" } });
+  if (signal?.aborted) return { status: "unavailable" };
+
+  const catalog = await validatedDiagnosticRead<IntegrityCandidateResponse<R>>(
+    fetchFn, "/api/admin-read/ops/integrity?run=1", {
+      safeParse(value: unknown) {
+        const parsed = schema.safeParse(value);
+        if (!parsed.success) return parsed;
+        const { ran, results, checkIds } = parsed.data;
+        if (ran || results.length !== 0 || !Array.isArray(checkIds) ||
+            checkIds.length !== INTEGRITY_CHECK_IDS.length ||
+            !INTEGRITY_CHECK_IDS.every(id => checkIds.includes(id))) {
+          return { success: false as const };
+        }
+        return parsed;
+      },
+    }, signal,
+  );
+  if (catalog.status !== "ok" || isInvalidDiagnosticReceipt(catalog.data)) return catalog;
+
+  const results: R[] = [];
+  for (const id of INTEGRITY_CHECK_IDS) {
+    if (signal?.aborted) return { status: "unavailable" };
+    const receipt = await validatedDiagnosticRead(
+      fetchFn, `/api/admin-read/ops/integrity/${encodeURIComponent(id)}`, schema, signal,
+    );
+    if (receipt.status !== "ok" || isInvalidDiagnosticReceipt(receipt.data)) return receipt;
+    const { ran, results: rows } = receipt.data;
+    if (!ran || rows.length > 1) return invalidReceipt();
+    const optional = INTEGRITY_OPTIONAL_IDS.has(id);
+    if (rows.length === 0) {
+      if (!optional) return invalidReceipt();
+      continue;
+    }
+    const row = rows[0];
+    const sampleLimit = id === "slots_duplicate_start_time" ? 5 : 50;
+    if (row.id !== id || !Number.isSafeInteger(row.count) || row.count < 0 ||
+        (optional && row.count === 0) || !Number.isSafeInteger(row.moreCount) ||
+        row.issues.length !== Math.min(row.count, sampleLimit) ||
+        row.moreCount !== row.count - row.issues.length) {
+      return invalidReceipt();
+    }
+    results.push(row);
+  }
+  if (signal?.aborted) return { status: "unavailable" };
+  return { status: "ok", data: { ran: true, results } };
+}
+

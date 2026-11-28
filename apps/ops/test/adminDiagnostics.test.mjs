@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, useNavigate } from "react-router-dom";
 import { JSDOM } from "jsdom";
-import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, getAdminDeepHealthCandidate } from "../.test-dist/apps/ops/src/api/adminDiagnostics.js";
+import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, getAdminDeepHealthCandidate, getAdminIntegrityCandidate } from "../.test-dist/apps/ops/src/api/adminDiagnostics.js";
 import { AdminHealth, AdminHealthView } from "../.test-dist/apps/ops/src/routes/admin/AdminHealth.js";
 import { AdminSecurity, AdminSecurityView } from "../.test-dist/apps/ops/src/routes/admin/AdminSecurity.js";
 import { AdminWorkers, AdminWorkersView } from "../.test-dist/apps/ops/src/routes/admin/AdminWorkers.js";
@@ -1778,4 +1778,164 @@ test("U03a staged deep-health collector requires exact catalog and serial same-I
     assert.deepEqual(result, { status: "unavailable" });
     assert.deepEqual(called, paths.slice(0, stopAt + 1));
   }
+});
+
+test("U03b staged integrity collector preserves zero-finding omission and exact selected receipts", async () => {
+  const ids = [
+    "videos_primary_event_missing_event",
+    "videos_primary_event_not_in_video_events",
+    "videos_creator_x_missing",
+    "videos_invalid_visibility_status",
+    "events_invalid_visibility_status",
+    "events_public_api_non_public",
+    "video_events_orphan_video",
+    "video_events_orphan_event",
+    "video_events_duplicate",
+    "video_members_orphan_video",
+    "video_members_x_user_missing",
+    "video_members_invalid_edit_grant",
+    "video_members_private_display_risk",
+    "slots_orphan_event",
+    "slots_orphan_video",
+    "slots_submitted_without_video",
+    "slots_available_with_video",
+    "slots_available_with_reservation_metadata",
+    "slots_group_mixed_status",
+    "slots_reserved_without_owner",
+    "slots_group_mixed_owner",
+    "slots_group_mixed_x_identity",
+    "slots_submitted_group_mixed_video",
+    "slots_duplicate_start_time",
+    "derived_missing_youtube_metadata",
+    "derived_orphan_youtube_metadata",
+    "audit_videos_orphan",
+    "audit_events_orphan",
+    "audit_x_users_orphan",
+    "staff_missing_subject_ids",
+    "staff_custom_without_keys",
+    "staff_non_custom_with_custom_json",
+    "staff_owner_missing_permissions",
+    "staff_manager_has_dangerous_permissions",
+    "staff_custom_json_invalid",
+    "staff_duplicate_x_per_event"
+  ];
+  const optional = id => id.startsWith("staff_");
+  const sampleLimit = id => id === "slots_duplicate_start_time" ? 5 : 50;
+  const makeRow = (id, count) => ({
+    id, title: "fixture", area: "fixture", severity: "warning",
+    description: "fixture", count, recommendation: "fixture",
+    issues: Array.from({ length: Math.min(count, sampleLimit(id)) }, (_, i) => ({
+      id: String(i), title: "sample", description: "fixture",
+    })),
+    moreCount: count - Math.min(count, sampleLimit(id)),
+  });
+  // A fixture decoder for the pinned upstream schema port; actual merged
+  // AdminIntegrityResponseSchema/Zod integration remains an explicit gate.
+  const schema = { safeParse(value) {
+    if (!value || typeof value.ran !== "boolean" || !Array.isArray(value.results) ||
+        (value.checkIds !== undefined && (!Array.isArray(value.checkIds) ||
+          value.checkIds.some(id => typeof id !== "string"))) ||
+        value.results.some(row => !row || typeof row.id !== "string" ||
+          !Number.isInteger(row.count) || row.count < 0 ||
+          !Number.isInteger(row.moreCount) || row.moreCount < 0 ||
+          !Array.isArray(row.issues))) return { success: false };
+    return { success: true, data: value };
+  } };
+  const catalog = { ran: false, results: [], checkIds: ids.slice().reverse() };
+  const paths = ["/api/admin-read/ops/integrity?run=1", ...ids.map(id => "/api/admin-read/ops/integrity/" + id)];
+  const receipt = rows => ({ ran: true, results: rows });
+  const cleanRows = ids.map(id => optional(id) ? [] : [makeRow(id, 0)]);
+  const dirtyRows = ids.map(id => [makeRow(id, sampleLimit(id) + 1)]);
+  const invalid = { status: "ok", data: { diagnosticError: "invalid_receipt" } };
+  const controller = new AbortController();
+  for (const rowSets of [cleanRows, dirtyRows]) {
+    const called = [];
+    let active = 0, maxActive = 0;
+    const actual = await getAdminIntegrityCandidate(async (path, init) => {
+      const i = called.length;
+      called.push(path);
+      assert.equal(init.signal, controller.signal);
+      assert.equal(init.method, "GET");
+      assert.equal(init.credentials, "same-origin");
+      assert.equal(init.cache, "no-store");
+      active++; maxActive = Math.max(maxActive, active);
+      await Promise.resolve();
+      active--;
+      return response(200, i === 0 ? catalog : receipt(rowSets[i - 1]));
+    }, schema, controller.signal);
+    assert.deepEqual(called, paths);
+    assert.equal(maxActive, 1);
+    assert.deepEqual(actual, { status: "ok", data: receipt(rowSets.flat()) });
+  }
+  // Mixed healthy/dirty staff results and nonzero base rows are never synthesized.
+  const mixed = dirtyRows.map((rows, i) => i % 2 ? cleanRows[i] : rows);
+  const run = async (override, signal, rows = dirtyRows) => {
+    const called = [];
+    const result = await getAdminIntegrityCandidate(async (path, init) => {
+      const i = called.length;
+      called.push(path);
+      return override?.(i, init) ?? response(200, i === 0 ? catalog : receipt(rows[i - 1]));
+    }, schema, signal);
+    return { called, result };
+  };
+  assert.deepEqual(await run(undefined, undefined, mixed), {
+    called: paths, result: { status: "ok", data: receipt(mixed.flat()) },
+  });
+  for (const bad of [
+    { ...catalog, checkIds: undefined }, { ...catalog, checkIds: [] },
+    { ...catalog, checkIds: ids.slice(1) },
+    { ...catalog, checkIds: [...ids.slice(1), ids[1]] },
+    { ...catalog, checkIds: [...ids.slice(1), "../security?run=1"] },
+    { ...catalog, checkIds: [...ids, "unknown"] },
+    { ...catalog, results: [dirtyRows[0][0]] }, { ...catalog, ran: true },
+  ]) {
+    assert.deepEqual(await run(i => i === 0 ? response(200, bad) : undefined), {
+      called: paths.slice(0, 1), result: invalid,
+    });
+  }
+  for (const [index, id] of ids.entries()) {
+    const step = index + 1;
+    const row = dirtyRows[index][0];
+    const missing = await run(i => i === step ? response(200, receipt([])) : undefined);
+    assert.deepEqual(missing, optional(id) ? {
+      called: paths, result: { status: "ok", data: receipt(dirtyRows.filter((_, i) => i !== index).flat()) },
+    } : { called: paths.slice(0, step + 1), result: invalid });
+    for (const bad of [
+      { ran: false, results: [row] },
+      receipt([{ ...row, id: "unexpected" }]), receipt([row, row]),
+      receipt([{ ...row, count: -1 }]),
+      receipt([{ ...row, count: Number.MAX_SAFE_INTEGER + 1 }]),
+      receipt([{ ...row, moreCount: row.moreCount + 1 }]),
+      receipt([{ ...row, moreCount: Number.MAX_SAFE_INTEGER + 1 }]),
+      receipt([{ ...row, issues: row.issues.slice(1), moreCount: row.moreCount + 1 }]),
+      receipt([{ ...row, issues: [...row.issues, row.issues[0]], moreCount: 0 }]),
+      ...(optional(id) ? [receipt([makeRow(id, 0)])] : []),
+    ]) {
+      assert.deepEqual(await run(i => i === step ? response(200, bad) : undefined), {
+        called: paths.slice(0, step + 1), result: invalid,
+      });
+    }
+  }
+  for (const [status, expected] of [
+    [401, { status: "anonymous" }], [403, { status: "forbidden" }],
+    [404, { status: "notFound" }], [501, { status: "unsupported" }],
+    [503, { status: "unavailable" }],
+  ]) {
+    for (const step of [0, 1, 19, 36]) {
+      assert.deepEqual(await run(i => i === step ? response(status, {}) : undefined), {
+        called: paths.slice(0, step + 1), result: expected,
+      });
+    }
+  }
+  for (const step of [0, 1, 19, 36]) {
+    assert.deepEqual(await run(i => i === step ? new Response("{", { status: 200 }) : undefined), {
+      called: paths.slice(0, step + 1), result: invalid,
+    });
+    const aborted = new AbortController();
+    const actual = await run(i => { if (i === step) aborted.abort(); }, aborted.signal);
+    assert.deepEqual(actual, { called: paths.slice(0, step + 1), result: { status: "unavailable" } });
+  }
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.deepEqual(await run(undefined, aborted.signal), { called: [], result: { status: "unavailable" } });
 });
