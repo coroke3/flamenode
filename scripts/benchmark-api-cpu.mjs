@@ -2781,6 +2781,34 @@ export async function prepareWranglerWorkspace(mig, makeWorkDir, initialize,
   }
 }
 
+// Observe native process creation without warming the worker application.
+// Keep the error listener for the child's lifetime, including after spawn.
+export function observeWorkerChild(child) {
+  let failure;
+  const started = new Promise((resolve, reject) => {
+    const onSpawn = () => resolve();
+    child.once("spawn", onSpawn);
+    child.on("error", error => {
+      failure ??= error;
+      child.removeListener("spawn", onSpawn);
+      reject(failure);
+    });
+  });
+  const assertNoError = () => {
+    if (failure) throw failure;
+  };
+  return {
+    started,
+    assertNoError,
+    assertRunning() {
+      assertNoError();
+      if (!child.pid || child.exitCode !== null || child.signalCode !== null) {
+        throw new Error("wrangler dev is not running");
+      }
+    },
+  };
+}
+
 async function createWranglerTarget(plan, opts) {
   const require = createRequire(path.join(REPO_ROOT, "package.json"));
   const wranglerBin = path.join(path.dirname(require.resolve("wrangler/package.json")), "bin", "wrangler.js");
@@ -2834,20 +2862,24 @@ async function createWranglerTarget(plan, opts) {
     });
 
   const base = `http://127.0.0.1:${opts.port}`;
-  let child, ws = null, inspectorSession = null;
+  let child, workerObservation, ws = null, inspectorSession = null;
   let log = "";
-  const startWorker = () => {
+  const assertWorkerRunning = () => workerObservation.assertRunning();
+  const startWorker = async () => {
     child = spawn(process.execPath, [wranglerBin, "dev", "--local", "--config", toml, "--persist-to", state, "--port", String(opts.port), "--ip", "127.0.0.1", "--inspector-port", String(opts.inspectorPort)], { cwd: workDir, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, WRANGLER_SEND_METRICS: "false" } });
-    child.stdout.on("data", (d) => { log += d; });
-    child.stderr.on("data", (d) => { log += d; });
+    workerObservation = observeWorkerChild(child);
+    child.stdout?.on("data", (d) => { log += d; });
+    child.stderr?.on("data", (d) => { log += d; });
+    await workerObservation.started;
+    assertWorkerRunning();
   };
-  const stopWorker = async () => {
+  const stopWorker = () => closeBenchmarkResources(async () => {
     if (inspectorSession) {
       inspectorSession.close(new Error("benchmark worker stopping"));
       inspectorSession = null;
     }
     try { ws?.terminate(); } catch { /* already closed */ }
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
     const exited = waitForChildExit(child, { timeoutMs: WORKER_EXIT_TIMEOUT_MS });
     killTree(child);
     try {
@@ -2859,10 +2891,11 @@ async function createWranglerTarget(plan, opts) {
         throw new Error("benchmark worker did not exit after forced termination");
       }
     }
-  };
+  }, () => workerObservation?.assertNoError());
   const cleanup = () => closeBenchmarkResources(stopWorker, async () => {
     await sleep(1500);
     fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 300 });
+    workerObservation?.assertNoError();
   });
 
   const ping = async () => {
@@ -2879,23 +2912,31 @@ async function createWranglerTarget(plan, opts) {
       if (child && (child.exitCode !== null || child.signalCode !== null)) {
         throw new Error("wrangler dev exited before serving build " + want + ". Log tail:\\n" + log.slice(-1500));
       }
-      if ((await ping()) === want) return;
+      assertWorkerRunning();
+      const observedBuild = await ping();
+      assertWorkerRunning();
+      if (observedBuild === want) return;
       await sleep(150);
     }
     throw new Error("wrangler dev did not serve build " + want + " within " + ms + "ms. Log tail:\\n" + log.slice(-1500));
   };
 
   try {
-    startWorker();
+    await startWorker();
     await waitBuild("b0");
   } catch (error) {
     try { await cleanup(); } catch {}
     throw error;
   }
 
-  const post = (p, body, method = "POST") => fetchWithDeadline(base + p, { method, body }, {
-    timeoutMs: BENCHMARK_REQUEST_TIMEOUT_MS, label: "benchmark control " + method + " " + p,
-  });
+  const post = async (p, body, method = "POST") => {
+    assertWorkerRunning();
+    const response = await fetchWithDeadline(base + p, { method, body }, {
+      timeoutMs: BENCHMARK_REQUEST_TIMEOUT_MS, label: "benchmark control " + method + " " + p,
+    });
+    assertWorkerRunning();
+    return response;
+  };
   try {
   const exec = async (list) => {
     for (let i = 0; i < list.length; i += 40) {
@@ -2926,6 +2967,7 @@ async function createWranglerTarget(plan, opts) {
     const deadline = Date.now() + 60_000;
     let lastError = null;
     while (Date.now() < deadline) {
+      assertWorkerRunning();
       let sock = null;
       try {
         const remaining = deadline - Date.now();
@@ -2954,6 +2996,7 @@ async function createWranglerTarget(plan, opts) {
           await call("Profiler.setSamplingInterval", { interval: SAMPLING_US }),
           "Profiler.setSamplingInterval",
         );
+        assertWorkerRunning();
         return;
       } catch (error) {
         lastError = error;
@@ -2979,6 +3022,7 @@ async function createWranglerTarget(plan, opts) {
   let countQuantum = false;
   let scriptSeq = 0;
   const run = async (spec, rec = null, firstBuild = null) => {
+    assertWorkerRunning();
     if (spec.operationModeKv === true && (opts.operationModeKv !== true || rec !== null ||
       spec.path !== "/api/operation-mode/banner" || spec.method !== "GET")) throw new Error("bench native KV request must use the local non-replay banner lane");
     const headers = benchmarkRequestHeaders(spec);
@@ -3020,6 +3064,7 @@ async function createWranglerTarget(plan, opts) {
     }
     const d1 = nativeKv ? nativeKv.d1 : res.headers.has("x-bench-d1") ? Number(res.headers.get("x-bench-d1")) : rec ? null : 0;
     const rows = (res.headers.get("x-bench-query-rows") || "").split(",").filter(Boolean).map(Number);
+    assertWorkerRunning();
     return {
       status: res.status, bytes: buf.byteLength,
       ...(nativeKv ? { nativeKv, workerBuild: requestProvenance.workerBuild } : {}),
@@ -3103,13 +3148,13 @@ async function createWranglerTarget(plan, opts) {
     record: async () => null,
     run,
     runFirstRequest: async (spec, rec) => {
-      await stopWorker();
-      const generation = `b${++build}`;
-      fs.writeFileSync(workerPath, workerSource(generation, rec?.script ?? null, { operationModeKv: opts.operationModeKv === true }));
-      startWorker(); // New workerd process, not merely reset counters or a hot reload.
-      // The first fetch creates workerd's execution context. Inspector attach
-      // must not warm it with a ping, script upload or Runtime.evaluate probe.
       try {
+        await stopWorker();
+        const generation = `b${++build}`;
+        fs.writeFileSync(workerPath, workerSource(generation, rec?.script ?? null, { operationModeKv: opts.operationModeKv === true }));
+        await startWorker(); // Await process creation, not an application request.
+        // The first fetch creates workerd's execution context. Inspector attach
+        // must not warm it with a ping, script upload or Runtime.evaluate probe.
         await connect();
         return { ...await run(spec, rec, generation), coldProcessId: child.pid };
       } catch (error) {
@@ -3118,9 +3163,9 @@ async function createWranglerTarget(plan, opts) {
       }
     },
     reload: async () => {
-      build += 1;
-      fs.writeFileSync(workerPath, workerSource("b" + build, null, { operationModeKv: opts.operationModeKv === true }));
       try {
+        build += 1;
+        fs.writeFileSync(workerPath, workerSource("b" + build, null, { operationModeKv: opts.operationModeKv === true }));
         await waitBuild("b" + build);
         await connect();
       } catch (error) {
