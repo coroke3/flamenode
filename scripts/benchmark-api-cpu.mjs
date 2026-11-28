@@ -433,7 +433,23 @@ export function aggregate(samples, { runtimeClass, resolutionMs, noiseMs = 0 }) 
  * each warm kind. Cold startup never changes the warm noise or budget verdict.
  * This is local evidence only, not Cloudflare production CPU accounting.
  */
-export function applyBudgetVerdicts(results, { resolutionMs }) {
+// Discard warmup CPU from budget math, not from response/evidence validation.
+function standardWarmupEvidence(receipts, expected) {
+  const input = Array.isArray(receipts) ? Array.from(receipts) : [];
+  const rows = input.map(row => ({
+    kind: WARM_KINDS.includes(row?.kind) ? row.kind : null,
+    status: Number.isInteger(row?.status) && row.status >= 100 && row.status <= 599 ? row.status : null,
+    cpuMs: Number.isFinite(row?.cpuMs) && row.cpuMs >= 0 ? row.cpuMs : null,
+    unexpected: typeof row?.unexpected === "boolean" ? row.unexpected : null,
+  }));
+  const valid = Number.isSafeInteger(expected) && expected >= 0
+    && Array.isArray(receipts) && rows.length === expected * WARM_KINDS.length
+    && rows.every((row, i) => row.kind === WARM_KINDS[Math.floor(i / expected)]
+      && row.status !== null && row.cpuMs !== null && row.unexpected === false);
+  return { expectedPerKind: expected, valid, receipts: rows };
+}
+
+export function applyBudgetVerdicts(results, { resolutionMs, standardWarmupCount = null }) {
   const baseline = results.find((r) => r.id === "BASELINE");
   const baseAgg = baseline ? aggregate(baseline.samples, { runtimeClass: "S2", resolutionMs }) : null;
   const noiseFloorMs = baseAgg?.overallMax ?? null;
@@ -443,7 +459,10 @@ export function applyBudgetVerdicts(results, { resolutionMs }) {
   const baselineUpperBoundMs = noiseFloorMs !== null
     && Number.isFinite(resolutionMs) && resolutionMs >= 0
     ? noiseFloorMs + resolutionMs : null;
+  const warmupEvidence = new Map(standardWarmupCount === null ? [] : results.map(r =>
+    [r, standardWarmupEvidence(r.standardWarmupReceipts, standardWarmupCount)]));
   const quietBaseline = baselineUpperBoundMs !== null
+    && (standardWarmupCount === null || warmupEvidence.get(baseline)?.valid === true)
     && baselineUpperBoundMs < QUIET_BASELINE_MAX_MS
     && WARM_KINDS.every((kind) => baseAgg.kinds[kind].meetsMinSamples && baseAgg.kinds[kind].unexpectedStatus === 0);
 
@@ -451,11 +470,12 @@ export function applyBudgetVerdicts(results, { resolutionMs }) {
     r.agg = aggregate(r.samples, {
       runtimeClass: r.runtimeClass, resolutionMs, noiseMs: noiseFloorMs ?? 0,
     });
+    if (standardWarmupCount !== null) r.agg.standardWarmupEvidence = warmupEvidence.get(r);
     if (r.id === "BASELINE") {
       r.agg.verdict = "NOISE_FLOOR";
     } else if (!quietBaseline) {
       r.agg.verdict = "STOP_BASELINE";
-    } else if (![...new Set([
+    } else if ((standardWarmupCount !== null && !warmupEvidence.get(r)?.valid) || ![...new Set([
       ...WARM_KINDS, ...(r.expectedWarmKinds ?? []),
       ...Object.keys(r.agg.kinds).filter((kind) => kind !== "cold"),
     ])].every((kind) => r.agg.kinds[kind]?.meetsMinSamples
@@ -3464,9 +3484,10 @@ export async function main(argv) {
     const state = { tagSeq: 0 };
     for (const sc of scenarios) {
       process.stderr.write(`measuring ${sc.id} ...\n`);
-      const samples = await runScenario(target, sc, opts, state);
+      const standardWarmupReceipts = [];
+      const samples = await runScenario(target, sc, opts, state, [], standardWarmupReceipts);
       results.push({
-        id: sc.id, title: sc.title, runtimeClass: sc.runtimeClass, samples,
+        id: sc.id, title: sc.title, runtimeClass: sc.runtimeClass, samples, standardWarmupReceipts,
         expectedWarmKinds: Object.keys(sc.warmModes ?? {}),
       });
     }
@@ -3474,7 +3495,7 @@ export async function main(argv) {
       const cold = await runCold(target, scenarios, opts);
       for (const r of results) r.samples.push(...cold.get(r.id));
     }
-    baselineEvidence = applyBudgetVerdicts(results, { resolutionMs: target.resolutionMs });
+    baselineEvidence = applyBudgetVerdicts(results, { resolutionMs: target.resolutionMs, standardWarmupCount: opts.warmup });
     environmentEvidence = enforceCpuMeasurementEnvironment(results, { ...opts, platform: process.platform });
   } finally {
     try { await target.close(); } catch (e) { console.error(`warning: target close failed: ${e.message}`); }
@@ -3492,6 +3513,7 @@ export async function main(argv) {
     baselineColdMaxMs: baselineEvidence?.baselineColdMaxMs ?? null,
     baselineUpperBoundMs: baselineEvidence?.baselineUpperBoundMs ?? null,
     quietBaseline: baselineEvidence?.quietBaseline ?? false,
+    invalidStandardWarmupScenarios: results.filter(r => !r.agg.standardWarmupEvidence.valid).map(r => r.id),
     measurementEnvironmentEligible: environmentEvidence?.eligible ?? false,
     measurementEnvironmentStopReason: environmentEvidence?.stopReason ?? null,
     requiredWarmBaselineUnderMs: QUIET_BASELINE_MAX_MS,
@@ -3501,6 +3523,10 @@ export async function main(argv) {
   console.log(`# ${meta.label}\n\n${json(meta)}\n\n${md}`);
   if (opts.out) {
     fs.writeFileSync(opts.out, json({ meta, results: results.map(({ id, title, runtimeClass, agg }) => ({ id, title, runtimeClass, agg })) }, null, 2));
+  }
+  if (meta.invalidStandardWarmupScenarios.length) {
+    console.error("WARNING: standard warmup evidence invalid; see invalidStandardWarmupScenarios and JSON standardWarmupEvidence.");
+    process.exitCode = 2;
   }
   if (results.some((r) => Object.values(r.agg.kinds).some((k) => k.unexpectedStatus > 0))) {
     console.error("WARNING: some samples returned an unexpected HTTP status; those CPU numbers are not trustworthy (see 'unexpected status' column).");
