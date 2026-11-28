@@ -10,7 +10,7 @@ import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, g
 import { AdminHealth, AdminHealthView } from "../.test-dist/apps/ops/src/routes/admin/AdminHealth.js";
 import { AdminSecurity, AdminSecurityView } from "../.test-dist/apps/ops/src/routes/admin/AdminSecurity.js";
 import { AdminWorkers, AdminWorkersView } from "../.test-dist/apps/ops/src/routes/admin/AdminWorkers.js";
-import { AdminIntegrity, AdminIntegrityView, integrityAuditIssueHref, IntegrityResultsPreview, summarizeIntegrityResults } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
+import { AdminIntegrity, AdminIntegrityView, integrityAuditIssueHref, integrityDirectIssueHref, IntegrityResultsPreview, summarizeIntegrityResults } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
 import { DiagnosticStatusResults, normalizeDiagnosticFilter } from "../.test-dist/apps/ops/src/routes/admin/DiagnosticStatusResults.js";
 import { OpsLink } from "../.test-dist/apps/ops/src/components/shared/OpsLink.js";
 
@@ -2194,4 +2194,69 @@ test("MIG-0736 U03b staged integrity cards retain read-only evidence and exact b
     assert.equal(invalid.window.document.querySelector('[role="alert"]')?.textContent, "診断結果を取得できませんでした。");
     assert.equal(invalid.window.document.querySelectorAll("article, [role='status']").length, 0);
   } finally { invalid.window.close(); }
+});
+
+test("MIG-0736 U03b staged integrity destinations bind only direct producer identities", () => {
+  const groups = {
+    "/admin/videos/": ["videos_primary_event_missing_event", "videos_primary_event_not_in_video_events",
+      "videos_creator_x_missing", "videos_invalid_visibility_status", "derived_missing_youtube_metadata"],
+    "/manage/events/": ["events_invalid_visibility_status", "events_public_api_non_public"],
+    "/admin/audit/": ["audit_videos_orphan", "audit_events_orphan", "audit_x_users_orphan"],
+  };
+  const deferred = ["video_events_orphan_video", "video_events_orphan_event", "video_events_duplicate",
+    "video_members_orphan_video", "video_members_x_user_missing", "video_members_invalid_edit_grant",
+    "video_members_private_display_risk", "slots_orphan_event", "slots_orphan_video",
+    "slots_submitted_without_video", "slots_available_with_video", "slots_available_with_reservation_metadata",
+    "slots_group_mixed_status", "slots_reserved_without_owner", "slots_group_mixed_owner",
+    "slots_group_mixed_x_identity", "slots_submitted_group_mixed_video", "slots_duplicate_start_time",
+    "derived_orphan_youtube_metadata", "staff_missing_subject_ids", "staff_custom_without_keys",
+    "staff_non_custom_with_custom_json", "staff_owner_missing_permissions",
+    "staff_manager_has_dangerous_permissions", "staff_custom_json_invalid", "staff_duplicate_x_per_event"];
+  const valid = ["a", "0", "f58eaa88-6bc5-4e41-8ba8-c9d78df29df7", "a?b", "a#b", "a/b",
+    "a//b", "a\\b", "a%b", "a%3Fb", "%2e%2e", "a b", "日本語", "\u{1f600}", "e\u0301",
+    "...", "../users", "//elsewhere.invalid", "new", "templates"];
+  const invalid = ["", ".", "..", "%2F", "a%2fb", "a\u0000b", "a\nb", "a\tb", "a\u007fb",
+    "\ud800", "\udfff"];
+  for (const [prefix, ids] of Object.entries(groups)) for (const checkId of ids) {
+    for (const id of valid) {
+      const expected = prefix + encodeURIComponent(id);
+      for (const supplied of new Set([expected, prefix + id])) {
+        const issue = Object.freeze({ id, adminHref: supplied });
+        const actual = integrityDirectIssueHref(checkId, issue);
+        assert.equal(actual, prefix === "/admin/audit/" || supplied === expected ? expected : undefined);
+        if (actual) {
+          const url = new URL(actual, "https://example.invalid");
+          assert.equal(url.origin, "https://example.invalid");
+          assert.equal(url.search, "");
+          assert.equal(url.hash, "");
+          assert.equal(url.pathname.split("/").length, 4);
+          assert.equal(decodeURIComponent(url.pathname.slice(prefix.length)), id);
+        }
+        assert.equal(issue.adminHref, supplied);
+      }
+      for (const adminHref of [undefined, "", prefix + "wrong", expected + "?x=1", expected + "#x",
+        "https://example.invalid" + expected, "//example.invalid" + expected,
+        "/admin/audit/unrelated", "/manage/events/wrong/staff", "javascript:alert(1)"]) {
+        assert.equal(integrityDirectIssueHref(checkId, { id, adminHref }), undefined);
+      }
+    }
+    for (const id of invalid) {
+      let canonical;
+      try { canonical = prefix + encodeURIComponent(id); } catch { /* unrepresentable */ }
+      for (const adminHref of [undefined, prefix + id, canonical]) {
+        assert.equal(integrityDirectIssueHref(checkId, { id, adminHref }), undefined);
+      }
+    }
+    if (prefix === "/admin/audit/") for (const id of ["restore", "RESTORE", "settings", "SETTINGS"]) {
+      assert.equal(integrityDirectIssueHref(checkId, { id, adminHref: prefix + id }), undefined);
+    }
+  }
+  for (const checkId of [...deferred, "unknown", "__proto__", "constructor"]) {
+    for (const adminHref of [undefined, "/admin/videos/a", "/manage/events/a",
+      "/manage/events/a/staff", "/admin/audit/a"]) {
+      assert.equal(integrityDirectIssueHref(checkId, { id: "a", adminHref }), undefined);
+    }
+  }
+  assert.equal(Object.values(groups).flat().length + deferred.length, 36);
+  assert.equal(new Set([...Object.values(groups).flat(), ...deferred]).size, 36);
 });

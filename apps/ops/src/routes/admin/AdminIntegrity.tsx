@@ -37,6 +37,47 @@ export function integrityAuditIssueHref(
   }
 }
 
+/**
+ * Staged direct-identity destinations only. Related-row IDs are not target IDs;
+ * do not infer targets from descriptions or colon-joined diagnostic IDs.
+ * A returned path is not proof that the target route has been mounted.
+ */
+export function integrityDirectIssueHref(
+  checkId: string,
+  issue: { id: string; adminHref?: string },
+): string | undefined {
+  let prefix: string;
+  switch (checkId) {
+    case "audit_videos_orphan":
+    case "audit_events_orphan":
+    case "audit_x_users_orphan":
+      return integrityAuditIssueHref(checkId, issue);
+    case "videos_primary_event_missing_event":
+    case "videos_primary_event_not_in_video_events":
+    case "videos_creator_x_missing":
+    case "videos_invalid_visibility_status":
+    case "derived_missing_youtube_metadata":
+      prefix = "/admin/videos/";
+      break;
+    case "events_invalid_visibility_status":
+    case "events_public_api_non_public":
+      prefix = "/manage/events/";
+      break;
+    default:
+      return undefined;
+  }
+  const { id, adminHref } = issue;
+  // Preserve diagnostic evidence when a path segment cannot round-trip.
+  if (!id || id === "." || id === ".." || /%2f/i.test(id) ||
+      /[\u0000-\u001f\u007f]/.test(id)) return undefined;
+  try {
+    const canonical = prefix + encodeURIComponent(id);
+    return adminHref === canonical ? canonical : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Presentation-only subset of the pinned MIG-0626 result, not a runtime DTO schema. */
 type IntegrityPresentationRow = {
   id: string;
