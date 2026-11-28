@@ -94,9 +94,14 @@ test("X ID申請は同条件pendingを再利用し、競合後に正本を照合
   );
   assert.match(
     approval,
-    /\.set\(approvalUpdate\)\s*\.where\(pendingXIdRequestSnapshotCondition\(request\)\),\s*\);\s*expected\.push\(1\);\s*audits\.push\(approvalAudit\);/,
+    /const approvalPlan = planXIdLinkRequestApprovalDecision\(db, \{[\s\S]*?actorXUserId: operatorActorXUserId,[\s\S]*?\}\);\s*statements\.push\(approvalPlan\.statement\);\s*expected\.push\(approvalPlan\.expectedChanges\);\s*audits\.push\(approvalPlan\.audit\);/,
   );
   const reviewCore = read("../../../packages/server-core/src/xid/linkRequestReview.ts");
+  const approvalPlanner = reviewCore.match(/export function planXIdLinkRequestApprovalDecision\([^]*?\n\}/)?.[0] ?? "";
+  assert.match(approvalPlanner, /request\.status !== "pending"/);
+  assert.match(approvalPlanner, /request\.request_type === "merge"/);
+  assert.match(approvalPlanner, /pendingXIdRequestSnapshotCondition\(request\)/);
+  assert.match(approvalPlanner, /buildXIdRequestApprovalAudit/);
   const predicate = reviewCore.match(/export function pendingXIdRequestSnapshotCondition\([^]*?\n\}/)?.[0] ?? "";
   assert.match(predicate, /return and\(/);
   assert.match(predicate, /eq\(xIdentityRequests\.id, request\.id\)/);
