@@ -97,6 +97,43 @@ async function read<T>(fetchFn: FetchLike, target: string, signal?: AbortSignal)
   }
 }
 
+// U01b: initial Entry reads belong to the active request cycle. In particular,
+// an aborted 401/403/404 must not become a decision for a newer route/identity.
+// A schema-valid body is still not proof of current authority or page continuity.
+async function readInitialEntry<T>(
+  fetchFn: FetchLike, target: string, signal: AbortSignal | undefined,
+  parse: (value: unknown) => { success: true; data: T } | { success: false },
+  allowNotFound: boolean,
+): Promise<ApiResult<T> | { status: "not_found" }> {
+  const unavailable = { status: "unavailable" } as const;
+  if (signal?.aborted) return unavailable;
+  try {
+    const response = await fetchFn(target, {
+      method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
+      headers: { accept: "application/json" }, signal,
+    });
+    if (signal?.aborted || response.redirected) return unavailable;
+    if (response.status === 401) return { status: "anonymous" };
+    if (response.status === 403) return { status: "banned" };
+    if (response.status !== 200 && !(allowNotFound && response.status === 404)) return unavailable;
+    const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    if (mime !== "application/json") return unavailable;
+
+    const body: unknown = await response.json();
+    if (signal?.aborted) return unavailable;
+    if (response.status === 404) {
+      return body !== null && typeof body === "object" && "error" in body &&
+        Object.keys(body).length === 1 && Object.keys(body)[0] === "error" && body.error === "not_found"
+        ? { status: "not_found" } : unavailable;
+    }
+    const parsed = parse(body);
+    if (signal?.aborted) return unavailable;
+    return parsed.success ? { status: "ok", data: parsed.data } : unavailable;
+  } catch {
+    return unavailable;
+  }
+}
+
 export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(input, init)): PersonalApi {
   return {
     xidRequests: createXidRequestsApi(fetchFn),
@@ -110,36 +147,12 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
     getSettings: (q, signal) =>
       read(fetchFn, url("settings", { tab: q.tab, x: q.x, onboarding: q.onboarding }), signal),
     getOnboarding: (signal) => read(fetchFn, url("onboarding"), signal),
-    async getSlottedEntry(slot, signal) {
-      let response: Response;
-      try {
-        response = await fetchFn(url("entry/slotted", { slot }), {
-          method: "GET", credentials: "same-origin", cache: "no-store",
-          headers: { accept: "application/json" }, signal,
-        });
-      } catch {
-        return { status: "unavailable" };
-      }
-      if (response.status === 401) return { status: "anonymous" };
-      if (response.status === 403) return { status: "banned" };
-      if (response.status !== 200 && response.status !== 404) return { status: "unavailable" };
-      try {
-        const body: unknown = await response.json();
-        if (response.status === 404) {
-          return body !== null && typeof body === "object" && "error" in body && body.error === "not_found"
-            ? { status: "not_found" } : { status: "unavailable" };
-        }
-        const parsed = SlottedEntryResponseSchema.safeParse(body);
-        return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
-      } catch {
-        return { status: "unavailable" };
-      }
-    },
+    getSlottedEntry: (slot, signal) =>
+      readInitialEntry(fetchFn, url("entry/slotted", { slot }), signal, SlottedEntryResponseSchema.safeParse, true),
     async getUnslottedEntry(eventQuery, signal) {
-      const result = await read<unknown>(fetchFn, url("entry/unslotted", { event_q: eventQuery }), signal);
-      if (result.status !== "ok") return result;
-      const parsed = UnslottedEntryResponseSchema.safeParse(result.data);
-      return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
+      const result = await readInitialEntry(fetchFn, url("entry/unslotted", { event_q: eventQuery }), signal,
+        UnslottedEntryResponseSchema.safeParse, false);
+      return result.status === "not_found" ? { status: "unavailable" } : result;
     },
     async getEntryIndex(signal, offset) {
       const result = await read<unknown>(fetchFn, url("entry", { offset: offset == null ? undefined : String(offset) }), signal);

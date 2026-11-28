@@ -14,8 +14,8 @@ const valid = () => ({
   truncated: false, nextOffset: null,
 });
 
-function respond(status, data) {
-  return { status, json: async () => data };
+function respond(status, data, mime = "application/json; charset=UTF-8", redirected = false) {
+  return { status, redirected, headers: { get: name => name === "content-type" ? mime : null }, json: async () => data };
 }
 
 test("U01: the entry index is a same-origin, no-store GET with a validated DTO", async () => {
@@ -115,7 +115,7 @@ test("MIG-0716 U01a: both initial GETs encode only the named query and preserve 
       assert.equal(parsed.searchParams.has("offset"), false);
       if (value) assert.match(target, /%2F100%25\+%2B\+%3F%26offset%3D900/);
       else assert.equal(target, `/api/personal/entry/${path}`);
-      assert.deepEqual(init, { method: "GET", credentials: "same-origin", cache: "no-store", headers: { accept: "application/json" }, signal });
+      assert.deepEqual(init, { method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error", headers: { accept: "application/json" }, signal });
     }
   }
 });
@@ -149,7 +149,7 @@ test("MIG-0716 U01a: only canonical slotted404 is not_found; unrelated reads and
       assert.equal(calls, 1);
     }
     for (const status of [200, 404]) {
-      const api = createPersonalApi(async () => ({ status, json: async () => { throw new SyntaxError("not JSON"); } }));
+      const api = createPersonalApi(async () => ({ ...respond(status, null), json: async () => { throw new SyntaxError("not JSON"); } }));
       assert.deepEqual(await api[method]("id"), { status: "unavailable" });
     }
     assert.deepEqual(await createPersonalApi(async () => { throw new TypeError("offline"); })[method]("id"), { status: "unavailable" });
@@ -162,4 +162,84 @@ test("MIG-0716 U01a: only canonical slotted404 is not_found; unrelated reads and
   const api = createPersonalApi(async () => respond(404, { error: "not_found" }));
   assert.deepEqual(await api.getDashboard(), { status: "unavailable" }, "generic read must not acquire the new slotted exception");
   assert.deepEqual(await api.getEntryIndex(), { status: "unavailable" });
+});
+
+test("MIG-0716 U01b: initial entry accepts JSON only and never follows an HTTP redirect", async () => {
+  for (const [method, fixture] of [["getSlottedEntry", slottedRead], ["getUnslottedEntry", unslottedRead]]) {
+    const valid = fixture();
+    for (const mime of ["application/json", "Application/JSON; charset=UTF-8"]) {
+      assert.deepEqual(await createPersonalApi(async () => respond(200, valid, mime))[method]("id"), { status: "ok", data: valid });
+    }
+    for (const mime of [null, "", "text/html", "application/problem+json", "application/jsonp"]) {
+      for (const status of [200, 404]) {
+        let reads = 0;
+        const api = createPersonalApi(async () => ({
+          ...respond(status, null, mime), json: async () => { reads++; return status === 200 ? valid : { error: "not_found" }; },
+        }));
+        assert.deepEqual(await api[method]("id"), { status: "unavailable" });
+        assert.equal(reads, 0, "never parse a non-JSON response");
+      }
+    }
+    for (const status of [200, 401, 403, 404]) {
+      let reads = 0;
+      const api = createPersonalApi(async (target, init) => {
+        assert.equal(init.redirect, "error");
+        return { ...respond(status, null, "application/json", true), json: async () => { reads++; return valid; } };
+      });
+      assert.deepEqual(await api[method]("id"), { status: "unavailable" });
+      assert.equal(reads, 0);
+    }
+  }
+  for (const payload of [{ error: "not_found", extra: "unexpected" }, { error: "not_found", redirect: "/entry" }, ["not_found"]]) {
+    assert.deepEqual(await createPersonalApi(async () => respond(404, payload)).getSlottedEntry("id"), { status: "unavailable" });
+  }
+  assert.deepEqual(await createPersonalApi(async () => respond(404, { error: "not_found" })).getSlottedEntry("id"), { status: "not_found" });
+  const dtoRedirect = { kind: "redirect", to: "/entry" };
+  assert.deepEqual(await createPersonalApi(async () => respond(200, dtoRedirect)).getSlottedEntry("id"), { status: "ok", data: dtoRedirect });
+});
+
+test("MIG-0716 U01b: aborted initial entry cycles cannot publish a late result", async () => {
+  for (const [method, fixture] of [["getSlottedEntry", slottedRead], ["getUnslottedEntry", unslottedRead]]) {
+    const old = new AbortController();
+    old.abort();
+    let calls = 0;
+    const api = createPersonalApi(async () => { calls++; return respond(200, fixture()); });
+    assert.deepEqual(await api[method]("id", old.signal), { status: "unavailable" });
+    assert.equal(calls, 0);
+    for (const status of [200, 401, 403, 404, 503]) {
+      const controller = new AbortController();
+      let finishFetch, reads = 0;
+      const deferred = new Promise(resolve => { finishFetch = resolve; });
+      let requestCount = 0;
+      const client = createPersonalApi(async (target, init) => {
+        requestCount++;
+        assert.equal(init.signal, controller.signal);
+        return deferred;
+      });
+      const pending = client[method]("id", controller.signal);
+      assert.equal(requestCount, 1);
+      controller.abort();
+      finishFetch({ ...respond(status, null), json: async () => { reads++; return status === 404 ? { error: "not_found" } : fixture(); } });
+      assert.deepEqual(await pending, { status: "unavailable" });
+      assert.equal(reads, 0, "the superseded response is not parsed");
+    }
+    for (const status of method === "getSlottedEntry" ? [200, 404] : [200]) {
+      const controller = new AbortController();
+      let releaseBody, started;
+      const entered = new Promise(resolve => { started = resolve; });
+      const body = new Promise(resolve => { releaseBody = resolve; });
+      let calls = 0;
+      const client = createPersonalApi(async () => {
+        if (++calls === 1) return { ...respond(status, null), json: () => { started(); return body; } };
+        return respond(200, fixture());
+      });
+      const pending = client[method]("id", controller.signal);
+      await entered;
+      controller.abort();
+      releaseBody(status === 404 ? { error: "not_found" } : fixture());
+      assert.deepEqual(await pending, { status: "unavailable" });
+      assert.deepEqual(await client[method]("id", new AbortController().signal), { status: "ok", data: fixture() });
+      assert.equal(calls, 2, "the next independent request is healthy");
+    }
+  }
 });
