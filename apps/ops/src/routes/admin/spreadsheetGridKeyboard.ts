@@ -460,6 +460,44 @@ export function planCapturedSpreadsheetPaste(
   }
 }
 
+export type ClipboardEvidenceBudget = {
+  maxBytes: number;
+  maxRows: number;
+  maxCells: number;
+};
+
+// Bound diagnostic duplication, including equivalent alternatives. These are
+// caller-supplied diagnostic limits, not CURRENT parser or write limits.
+function createClipboardEvidenceBudget(limits: ClipboardEvidenceBudget, exceeded: () => never) {
+  let { maxBytes: bytes, maxRows: rows, maxCells: cells } = limits;
+  if (![bytes, rows, cells].every(value => Number.isSafeInteger(value) && value > 0)) {
+    throw new Error("clipboard_format_evidence_invalid");
+  }
+  const chargeText = (value: string) => {
+    // UTF-8 uses at least one byte per UTF-16 code unit. Count without
+    // allocating an encoded copy; isolated surrogates encode as U+FFFD.
+    if (value.length > bytes) exceeded();
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i);
+      let size = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : 3;
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+        const next = value.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) { size = 4; i++; }
+      }
+      if (size > bytes) exceeded();
+      bytes -= size;
+    }
+  };
+  const validCount = (count: number) => {
+    if (!Number.isSafeInteger(count) || count < 0) throw new Error("clipboard_format_evidence_invalid");
+  };
+  return {
+    chargeText,
+    chargeRows(count: number) { validCount(count); if (count > rows) exceeded(); rows -= count; },
+    chargeCells(count: number) { validCount(count); if (count > cells) exceeded(); cells -= count; },
+  };
+}
+
 type ClipboardEvidenceFormat = "plain-tsv" | "plain-csv" | "html";
 type ClipboardEvidenceInput = {
   current: ReadonlyArray<ReadonlyArray<string>>;
@@ -474,6 +512,7 @@ type ClipboardEvidenceGroup = {
 };
 type CapturedPasteEvidence =
   | Exclude<CapturedPastePlan, { kind: "planned" }>
+  | { kind: "budget-exceeded" }
   | {
       kind: "diagnosed";
       raw: { plain: string; html: string };
@@ -487,6 +526,9 @@ type CapturedPasteEvidence =
  * Keep CURRENT's preview unchanged. Even agreement is not format provenance,
  * destination identity, authority, or permission to dispatch any write.
  * Never infer alternatives, pick a winner, or re-read the clipboard here.
+ * A budget-exceeded result provides no diagnostic or dispatchable preview;
+ * the separate CURRENT preview path is unchanged. Parser allocation itself
+ * must be bounded by the future integration, not by this post-parse check.
  */
 export function diagnoseCapturedSpreadsheetPaste(
   capture: ClipboardCapture,
@@ -496,6 +538,7 @@ export function diagnoseCapturedSpreadsheetPaste(
   rowCount: number,
   tableEditable: boolean,
   isCurrent: () => boolean,
+  limits: ClipboardEvidenceBudget,
 ): CapturedPasteEvidence {
   if (!isCurrent()) return { kind: "retired" };
   const stable = capture.kind === "captured"
@@ -503,19 +546,29 @@ export function diagnoseCapturedSpreadsheetPaste(
     : capture;
   const evidence: { groups?: ClipboardEvidenceGroup[]; compared?: boolean } = {};
   const fail = () => { throw new Error("clipboard_format_evidence_invalid"); };
+  let budgetExceeded = false;
+  const exceeded = (): never => {
+    budgetExceeded = true;
+    throw new Error("clipboard_format_evidence_budget");
+  };
   // Snapshot dense own indexed strings, not the parser's array iterator.
-  const copyGrid = (value: unknown): string[][] => {
+  const copyGrid = (value: unknown, budget: ReturnType<typeof createClipboardEvidenceBudget>): string[][] => {
     if (!Array.isArray(value)) throw new Error("clipboard_format_evidence_invalid");
+    const rowLength = value.length;
+    budget.chargeRows(rowLength);
     const grid: string[][] = [];
-    for (let r = 0; r < value.length; r++) {
+    for (let r = 0; r < rowLength; r++) {
       if (!Object.hasOwn(value, r)) fail();
       const line: unknown = value[r];
       if (!Array.isArray(line)) throw new Error("clipboard_format_evidence_invalid");
+      const cellLength = line.length;
+      budget.chargeCells(cellLength);
       const cells: string[] = [];
-      for (let c = 0; c < line.length; c++) {
+      for (let c = 0; c < cellLength; c++) {
         if (!Object.hasOwn(line, c)) fail();
         const cell: unknown = line[c];
         if (typeof cell !== "string") throw new Error("clipboard_format_evidence_invalid");
+        budget.chargeText(cell);
         cells.push(cell);
       }
       grid.push(cells);
@@ -528,17 +581,22 @@ export function diagnoseCapturedSpreadsheetPaste(
 
   const projected = planCapturedSpreadsheetPaste(stable, (plain, html) => {
     if (typeof plain !== "string" || typeof html !== "string") fail();
+    const budget = createClipboardEvidenceBudget(limits, exceeded);
+    budget.chargeText(plain);
+    budget.chargeText(html);
     const result = parse(plain, html);
     if (!isCurrent()) return [];
     if (!result || typeof result !== "object" ||
         !Object.hasOwn(result, "current") || !Object.hasOwn(result, "alternatives")) fail();
-    const current = copyGrid(result.current);
+    const current = copyGrid(result.current, budget);
     const alternatives = result.alternatives;
     // At most one explicit grid per known format; no inferred parser result.
-    if (!Array.isArray(alternatives) || alternatives.length > 3) fail();
+    if (!Array.isArray(alternatives)) fail();
+    const alternativeCount = alternatives.length;
+    if (!Number.isSafeInteger(alternativeCount) || alternativeCount < 0 || alternativeCount > 3) fail();
     const groups: ClipboardEvidenceGroup[] = [{ formats: ["current"], grid: current }];
     const seen = new Set<ClipboardEvidenceFormat>();
-    for (let i = 0; i < alternatives.length; i++) {
+    for (let i = 0; i < alternativeCount; i++) {
       if (!isCurrent()) return [];
       if (!Object.hasOwn(alternatives, i)) fail();
       const entry = alternatives[i];
@@ -548,18 +606,20 @@ export function diagnoseCapturedSpreadsheetPaste(
       if ((format !== "plain-tsv" && format !== "plain-csv" && format !== "html") ||
           seen.has(format) || !(format === "html" ? html.length : plain.length)) fail();
       seen.add(format);
-      const grid = copyGrid(entry.grid);
+      const grid = copyGrid(entry.grid, budget);
       const existing = groups.find(group => sameGrid(group.grid, grid));
       if (existing) existing.formats.push(format);
       else groups.push({ formats: [format], grid });
     }
     if (!isCurrent()) return [];
     evidence.groups = groups;
-    evidence.compared = alternatives.length > 0;
+    evidence.compared = alternativeCount > 0;
     return current;
   }, columns, focus, rowCount, tableEditable, isCurrent);
 
-  if (projected.kind !== "planned") return projected;
+  if (projected.kind !== "planned") {
+    return projected.kind === "parse-failed" && budgetExceeded ? { kind: "budget-exceeded" } : projected;
+  }
   if (!isCurrent()) return { kind: "retired" };
   if (stable.kind !== "captured" || !evidence.groups) return { kind: "parse-failed" };
   return {

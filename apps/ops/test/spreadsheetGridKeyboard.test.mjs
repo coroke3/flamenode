@@ -702,6 +702,8 @@ test("MIG-0737 U01 captured paste bridge: retired, invalid and malformed inputs 
   }
 });
 
+const formatEvidenceBudget = { maxBytes: 64 * 1024, maxRows: 128, maxCells: 1024 };
+
 test("MIG-0737 U01 clipboard format evidence: exact grids, raw inputs and CURRENT preview remain distinct", () => {
   const columns = [{ name: "id", pk: 1, editable: false }, { name: "title", pk: 0, editable: true },
     { name: "note", pk: 0, editable: true }, { name: "extra", pk: 0, editable: true }];
@@ -734,7 +736,7 @@ test("MIG-0737 U01 clipboard format evidence: exact grids, raw inputs and CURREN
         calls++;
         assert.deepEqual([plain, html], [fixture.plain, fixture.html]);
         return fixture;
-      }, columns, focus, 2, true, () => true);
+      }, columns, focus, 2, true, () => true, formatEvidenceBudget);
       assert.equal(actual.kind, "diagnosed");
       assert.equal(calls, 1);
       assert.deepEqual(actual.raw, { plain: fixture.plain, html: fixture.html });
@@ -752,7 +754,7 @@ test("MIG-0737 U01 clipboard format evidence: exact grids, raw inputs and CURREN
   }
   const duplicate = cases[5];
   const result = diagnoseCapturedSpreadsheetPaste({ kind: "captured", plain: duplicate.plain, html: duplicate.html },
-    () => duplicate, columns, { row: 0, col: 1 }, 2, true, () => true);
+    () => duplicate, columns, { row: 0, col: 1 }, 2, true, () => true, formatEvidenceBudget);
   assert.equal(result.preview.hasDuplicateTargets, true);
   assert.equal(result.comparison, "ambiguous");
 });
@@ -762,7 +764,7 @@ test("MIG-0737 U01 clipboard format evidence: malformed grids and stale receipts
   const capture = { kind: "captured", plain: "x", html: "<table>x</table>" };
   const focus = { row: 0, col: 0 };
   const run = (parse, live = () => true, raw = capture, at = focus, editable = true) =>
-    diagnoseCapturedSpreadsheetPaste(raw, parse, columns, at, 1, editable, live);
+    diagnoseCapturedSpreadsheetPaste(raw, parse, columns, at, 1, editable, live, formatEvidenceBudget);
   let unexpectedCalls = 0;
   const forbidden = () => { unexpectedCalls++; throw Error("unexpected parser call"); };
   assert.deepEqual(run(forbidden, () => false), { kind: "retired" });
@@ -813,4 +815,55 @@ test("MIG-0737 U01 clipboard format evidence: malformed grids and stale receipts
     { formats: ["current"], grid: [["x"]] }, { formats: ["html"], grid: [["y"]] },
   ]);
   assert.deepEqual(result.raw, { plain: "x", html: "<table>x</table>" });
+});
+
+test("MIG-0737 U01 clipboard evidence budgets bound raw UTF-8 and all grid copies without changing CURRENT preview", () => {
+  const columns = [{ name: "title", pk: 0, editable: true }];
+  const focus = { row: 0, col: 0 };
+  const capture = { kind: "captured", plain: "日本語", html: "<b>😀</b>" };
+  const grid = [["\ud800", ""], [], ["😀", "\u07ff", "\u0800"]];
+  const fixture = { current: grid, alternatives: [
+    { format: "plain-tsv", grid }, { format: "plain-csv", grid }, { format: "html", grid },
+  ] };
+  let calls = 0;
+  const parse = () => { calls++; return fixture; };
+  const run = (limits, parser = parse, raw = capture, live = () => true) =>
+    diagnoseCapturedSpreadsheetPaste(raw, parser, columns, focus, 4, true, live, limits);
+  const bytes = Buffer.byteLength(capture.plain) + Buffer.byteLength(capture.html) +
+    4 * grid.flat().reduce((n, cell) => n + Buffer.byteLength(cell), 0);
+  const exact = { maxBytes: bytes, maxRows: 12, maxCells: 20 };
+  const rawBytes = Buffer.byteLength(capture.plain) + Buffer.byteLength(capture.html);
+  const before = planCapturedSpreadsheetPaste(capture, () => grid, columns, focus, 4, true, () => true);
+  for (const key of ["maxBytes", "maxRows", "maxCells"]) {
+    for (const delta of [-1, 0, 1]) {
+      const actual = run({ ...exact, [key]: exact[key] + delta });
+      if (delta < 0) assert.deepEqual(actual, { kind: "budget-exceeded" }, key);
+      else {
+        assert.equal(actual.kind, "diagnosed", key);
+        assert.equal(actual.comparison, "agree");
+        assert.deepEqual(actual.preview, before.plan);
+        assert.deepEqual(actual.interpretations, [{ formats: ["current", "plain-tsv", "plain-csv", "html"], grid }]);
+      }
+    }
+  }
+  assert.equal(calls, 9);
+  assert.deepEqual(run({ ...exact, maxBytes: rawBytes - 1 }), { kind: "budget-exceeded" });
+  assert.equal(calls, 9, "raw over-budget must not invoke parser");
+  for (const key of ["maxBytes", "maxRows", "maxCells"]) {
+    for (const value of [0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, undefined, "10"]) {
+      assert.deepEqual(run({ ...exact, [key]: value }), { kind: "parse-failed" });
+    }
+  }
+  assert.equal(calls, 9, "invalid budget must not invoke parser");
+  let touched = 0;
+  const huge = Array(1000000);
+  Object.defineProperty(huge, 0, { get() { touched++; throw Error("must not read"); } });
+  assert.deepEqual(run(exact, () => ({ current: huge, alternatives: [] })), { kind: "budget-exceeded" });
+  assert.deepEqual(run(exact, () => ({ current: [huge], alternatives: [] })), { kind: "budget-exceeded" });
+  assert.equal(touched, 0, "reject row and cell counts before iterating");
+  let current = true;
+  const staleLine = [""];
+  Object.defineProperty(staleLine, 0, { get() { current = false; return "x".repeat(bytes + 1); } });
+  assert.deepEqual(run(exact, () => ({ current: [staleLine], alternatives: [] }), capture, () => current), { kind: "retired" });
+  assert.deepEqual(planCapturedSpreadsheetPaste(capture, () => grid, columns, focus, 4, true, () => true), before);
 });
