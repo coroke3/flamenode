@@ -93,3 +93,10 @@ test("createFreeVideo creates pending metadata with no generic existing-row read
   assert.equal((block.match(/notificationWakeSource = "web"/g) ?? []).length, 3);
   assert.doesNotMatch(block, /expectedChanges\.push\(1\)|INSERT OR IGNORE\s+INTO/i);
 });
+
+
+test("createFreeVideo folds linked event eligibility into strict new-video INSERT only", () => {
+  assert.match(source, /eventId\s*\? buildFreeVideoInsertPlan\(db, videoAfter, userId, now\)\s*:\s*buildFreeVideoInsertPlan\(db, videoAfter, userId\)/);
+  assert.doesNotMatch(source, /buildUnslottedEventEligibilityAssertionPlan/);
+  assert.equal((source.match(/executeVideoAtomicWritePlan\(db,/g) ?? []).length, 1);
+});

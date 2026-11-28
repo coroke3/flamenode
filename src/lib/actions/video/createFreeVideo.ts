@@ -31,7 +31,6 @@ import { normalizeSocialLinksForStorage } from "@/lib/socialLinks";
 import { buildReplaceVideoMembersPlan } from "@/lib/video/replaceVideoMembers";
 import {
   UnslottedEventSyncError,
-  buildUnslottedEventEligibilityAssertionPlan,
   buildUnslottedVideoEventPlan,
   parseUnslottedEventIdFromForm,
   resolveUnslottedEventIdForNewVideo,
@@ -196,14 +195,13 @@ export async function createFreeVideo(formData: FormData): Promise<VideoActionRe
   const wakeSentKinds = new Set<QueueWakeKind>();
   try {
     const plan = emptyVideoAtomicWritePlan();
+    // Keep the batch-time event eligibility check inside the strict video
+    // INSERT for linked submissions. A zero-row INSERT fails changes()=1.
     appendVideoAtomicWritePlan(
       plan,
-      buildUnslottedEventEligibilityAssertionPlan(db, eventId, now),
-    );
-
-    appendVideoAtomicWritePlan(
-      plan,
-      buildFreeVideoInsertPlan(db, videoAfter, userId),
+      eventId
+        ? buildFreeVideoInsertPlan(db, videoAfter, userId, now)
+        : buildFreeVideoInsertPlan(db, videoAfter, userId),
     );
 
     appendVideoAtomicWritePlan(

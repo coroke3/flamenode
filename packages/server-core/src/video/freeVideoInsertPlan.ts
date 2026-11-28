@@ -1,4 +1,6 @@
-import { videos, videoYoutubeMetadata } from "@flamenode/db/schema";
+import { getTableColumns, sql } from "drizzle-orm";
+import { events, videos, videoYoutubeMetadata } from "@flamenode/db/schema";
+import { unslottedEventEligibilityWhere } from "./unslottedEventEligibility.ts";
 import type { ServerCoreDb } from "../db.ts";
 import type { UnslottedVideoAtomicPlan } from "./unslottedEventPlans.ts";
 
@@ -11,9 +13,40 @@ export function buildFreeVideoInsertPlan(
   db: ServerCoreDb,
   videoAfter: typeof videos.$inferSelect,
   actorUserId: string,
+  eligibilityAt?: number,
 ): UnslottedVideoAtomicPlan {
+  let statement: UnslottedVideoAtomicPlan["statements"][number];
+  if (eligibilityAt !== undefined) {
+    // CURRENT linked creation previously ran the same event predicate in a
+    // standalone SELECT immediately before the strict video INSERT. Fuse
+    // these without changing the stronger Hono assertion/snapshot contract.
+    const eventId = videoAfter.primary_event_id;
+    if (!eventId || !Number.isSafeInteger(eligibilityAt) || eligibilityAt < 0) {
+      throw new Error("free_video_eligible_insert_arguments_invalid");
+    }
+    // Every canonical video column is a scalar SQLite text/integer/real value.
+    // Derive column identifiers from the trusted schema, not input keys; fail
+    // closed on a partial/new shape instead of silently using column defaults.
+    const columns = getTableColumns(videos);
+    const keys = Object.keys(columns) as (keyof typeof columns)[];
+    if (Object.keys(videoAfter).length !== keys.length ||
+        keys.some(key => !Object.hasOwn(videoAfter, key) || videoAfter[key] === undefined)) {
+      throw new Error("free_video_eligible_insert_row_shape_invalid");
+    }
+    statement = db.run(sql`
+      INSERT INTO ${videos} (${sql.join(keys.map(key => sql.identifier(columns[key].name)), sql`, `)})
+      SELECT ${sql.join(keys.map(key => sql`${videoAfter[key]}`), sql`, `)}
+      WHERE EXISTS (
+        SELECT 1 FROM ${events}
+        WHERE ${events.id} = ${eventId}
+          AND ${unslottedEventEligibilityWhere(eligibilityAt)}
+      )
+    `);
+  } else {
+    statement = db.insert(videos).values(videoAfter);
+  }
   return {
-    statements: [db.insert(videos).values(videoAfter)],
+    statements: [statement],
     expectedChanges: [1],
     audits: [{
       table_name: "videos",

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
+import { createSqlite, insert } from "../../../apps/api/test/support/personalHarness.mjs";
+import { assertChanges } from "../src/audit/mutate.ts";
 import { videos, videoYoutubeMetadata } from "@flamenode/db/schema";
 import { buildFreeVideoInsertPlan, buildFreeVideoYoutubeMetadataInsertPlan } from "@flamenode/server-core/video/freeVideoInsertPlan";
 import { buildFreeVideoRow } from "@flamenode/server-core/video/freeVideoRow";
@@ -102,4 +105,63 @@ test("MIG-0651 U02: new YouTube pending metadata is one prepared INSERT and stri
     { videoId: "v:1", actorUserId: "auth-user", now: -1 },
   ]) assert.throws(() => buildFreeVideoYoutubeMetadataInsertPlan(db, input), /metadata_plan_invalid/);
   assert.equal(count, 1, "invalid arguments produce no DB statement");
+});
+
+
+test("MIG-0651 CURRENT linked INSERT: same event eligibility and strict rollback with one fewer statement", () => {
+  const dialect = new SQLiteSyncDialect();
+  const eventId = "ev:1";
+  const now = args.now;
+  for (const [visibility, allowed, end, accepted] of [
+    ["public", 1, now + 1, true],
+    ["public", 0, now - 1, true],
+    ["public", 0, now, true],
+    ["public", 0, now + 1, false],
+    ["public", 0, null, false],
+    ["private", 1, now - 1, false],
+    [null, 0, null, false],
+  ]) {
+    const sqlite = createSqlite();
+    try {
+      insert(sqlite, "user", { id: args.userId });
+      insert(sqlite, "x_users", { id: args.activeX, x_name: "Artist", approval_status: "approved" });
+      if (visibility !== null) insert(sqlite, "events", {
+        id: eventId, title: "Event", visibility_status: visibility,
+        allow_unslotted_posts: allowed, end_time: end,
+      });
+      const row = buildFreeVideoRow({ ...args, data: { ...args.data, title: "bound ' title 日" } });
+      const db = { run: expr => ({ expr }) };
+      const plan = buildFreeVideoInsertPlan(db, row, args.userId, now);
+      assert.deepEqual(plan.expectedChanges, [1]);
+      assert.equal(plan.statements.length, 1);
+      assert.deepEqual(plan.audits[0].after, row);
+      const compiled = dialect.sqlToQuery(plan.statements[0].expr);
+      const check = dialect.sqlToQuery(assertChanges(1));
+      assert.ok(compiled.params.length <= 100);
+      assert.ok(compiled.params.includes(row.title));
+      assert.ok(!compiled.sql.includes(row.title));
+      sqlite.exec("BEGIN");
+      try {
+        sqlite.prepare(compiled.sql).run(...compiled.params);
+        if (!accepted) {
+          assert.throws(() => sqlite.prepare(check.sql).get(...check.params), /malformed JSON/i);
+          sqlite.exec("ROLLBACK");
+          assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM videos").get().n, 0);
+        } else {
+          sqlite.prepare(check.sql).get(...check.params);
+          sqlite.exec("COMMIT");
+          assert.deepEqual({ ...sqlite.prepare("SELECT * FROM videos WHERE id=?").get(row.id) }, row);
+        }
+      } catch (error) {
+        if (sqlite.isTransaction) sqlite.exec("ROLLBACK");
+        throw error;
+      }
+    } finally { sqlite.close(); }
+  }
+  const db = { run() { throw Error("invalid arguments must not prepare SQL"); } };
+  const row = buildFreeVideoRow(args);
+  assert.throws(() => buildFreeVideoInsertPlan(db, { ...row, primary_event_id: null }, args.userId, now), /arguments_invalid/);
+  assert.throws(() => buildFreeVideoInsertPlan(db, row, args.userId, NaN), /arguments_invalid/);
+  const { title, ...partial } = row;
+  assert.throws(() => buildFreeVideoInsertPlan(db, partial, args.userId, now), /row_shape_invalid/);
 });

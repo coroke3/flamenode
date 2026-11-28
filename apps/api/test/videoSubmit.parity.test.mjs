@@ -571,6 +571,40 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("T03a CURRENT: linked event closes at batch edge; fused INSERT fails closed and compensates icon", async () => {
+    const w = seedWorld();
+    const priorBatch = w.d1.batch.bind(w.d1);
+    const before = snapshotDb(w.sqlite);
+    const markerBefore = w.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all();
+    let attempted = 0;
+    w.d1.batch = async statements => {
+      attempted++;
+      w.sqlite.prepare("UPDATE events SET allow_unslotted_posts=0 WHERE id='ev_open'").run();
+      const videoInserts = statements.filter(s => /^\s*insert\s+into\s+["`]?videos["`]?\s*\(/i.test(s.__sql));
+      assert.equal(videoInserts.length, 1);
+      assert.match(videoInserts[0].__sql, /WHERE EXISTS/i);
+      return priorBatch(statements);
+    };
+    const thaw = freezeClockAndUuids();
+    try {
+      const fd = baseForm({ eventId: "ev_open" });
+      fd.set("music", "Song");
+      fd.set("custom_answer:ev_open:reason", "Answer");
+      fd.set("icon_mode", "upload");
+      fd.set("icon_file", new File([buildPng()], "icon.png", { type: "image/png" }));
+      const current = await runCurrentCreateFreeVideo(w, "u_owner", fd);
+      assert.equal(current.result.ok, false);
+      assert.equal(attempted, 1);
+      assert.equal(w.d1.stats.batches, 1);
+      assert.deepEqual(snapshotDb(w.sqlite), before);
+      assert.deepEqual(w.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all(), markerBefore);
+      assert.equal(w.bucket.puts.length, 1);
+      assert.deepEqual(w.bucket.deletes, [w.bucket.puts[0].key]);
+      assert.equal(w.bucket.objects.size, 0);
+      assert.deepEqual(current.wakes, []);
+    } finally { thaw(); w.sqlite.close(); }
+  });
+
   test("T03b: differential parity vs CURRENT createFreeVideo for linked event + collab + alias + chapters + software + custom answers + R2 PNG icon", async () => {
     const wCurrent = seedWorld();
     const wHono = seedWorld();
