@@ -35,13 +35,7 @@ export function mapAuditSettings(
 /** system_settings.audit_* だけを監査設定の正本として読む。 */
 export async function getAuditLogSettings(db: ServerCoreDb): Promise<AuditLogSettings> {
   const row = await db
-    .select({
-      audit_normal_retention_days: systemSettings.audit_normal_retention_days,
-      audit_restorable_retention_days: systemSettings.audit_restorable_retention_days,
-      audit_long_retention_days: systemSettings.audit_long_retention_days,
-      audit_max_payload_bytes: systemSettings.audit_max_payload_bytes,
-      audit_compact_after_days: systemSettings.audit_compact_after_days,
-    })
+    .select()
     .from(systemSettings)
     .where(eq(systemSettings.id, SETTINGS_ID))
     .get();
