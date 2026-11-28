@@ -73,3 +73,23 @@ test("createFreeVideo は eventIds 決定後・保存前にイベント必須項
     /loadUnionRequiredVideoFields\(db, eventIds\)/,
   );
 });
+
+
+test("createFreeVideo creates pending metadata with no generic existing-row read and coalesces admitted outbox rows", () => {
+  const videoInsert = source.indexOf("buildFreeVideoInsertPlan(db, videoAfter, userId)");
+  const metadata = source.indexOf("buildFreeVideoYoutubeMetadataInsertPlan(db, {");
+  assert.ok(videoInsert >= 0 && metadata > videoInsert);
+  assert.doesNotMatch(source, /buildVideoDerivedRowsPlan/);
+  const notification = source.indexOf("const notification = await buildNotificationOutboxStatement");
+  const channel = source.indexOf("const channelNotification = await buildVideoRegisteredChannelStatement");
+  const fused = source.indexOf("if (notification && channelNotification)");
+  const queue = source.indexOf("const queueTargets = buildFreeVideoRebuildTargets");
+  assert.ok(notification >= 0 && channel > notification && fused > channel && queue > fused);
+  const block = source.slice(fused, queue);
+  assert.match(block, /db\.insert\(notificationOutbox\)\s*\.values\(\[notification\.row, channelNotification\.row\]\)\s*\.onConflictDoNothing\(\)/);
+  assert.match(block, /else if \(notification\) \{\s*plan\.statements\.push\(notification\.statement\)/);
+  assert.match(block, /else if \(channelNotification\) \{\s*plan\.statements\.push\(channelNotification\.statement\)/);
+  assert.equal((block.match(/plan\.expectedChanges\.push\(null\)/g) ?? []).length, 3);
+  assert.equal((block.match(/notificationWakeSource = "web"/g) ?? []).length, 3);
+  assert.doesNotMatch(block, /expectedChanges\.push\(1\)|INSERT OR IGNORE\s+INTO/i);
+});

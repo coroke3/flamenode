@@ -6,7 +6,7 @@ import { eq } from "drizzle-orm";
 import { writeGuard } from "@/lib/auth/writeGuard";
 import { validateActiveXSnapshot } from "@/lib/auth/activeXSnapshotCore";
 import { runPostCommitBestEffort } from "@/lib/audit/postCommit";
-import { events } from "@/lib/db/schema";
+import { events, notificationOutbox } from "@/lib/db/schema";
 import { buildReplaceVideoSoftwarePlan } from "@/lib/db/software";
 import { snapshotYoutubeChannelUrl } from "@/lib/db/youtubeChannelCandidates";
 import { buildNotificationOutboxStatement } from "@/lib/notifications/enqueue";
@@ -14,7 +14,7 @@ import { buildFreeVideoSubmittedNotification } from "@/lib/notifications/templat
 import { buildStaticRebuildQueueBatch } from "@/lib/staticRebuild/enqueue";
 import { buildFreeVideoRebuildTargets } from "@flamenode/server-core/video/freeVideoRebuildTargets";
 import { buildFreeVideoRow } from "@flamenode/server-core/video/freeVideoRow";
-import { buildFreeVideoInsertPlan } from "@flamenode/server-core/video/freeVideoInsertPlan";
+import { buildFreeVideoInsertPlan, buildFreeVideoYoutubeMetadataInsertPlan } from "@flamenode/server-core/video/freeVideoInsertPlan";
 import { markPendingPublicReflection } from "@/lib/staticRebuild/publicReflectionNotice";
 import { sendYoutubeSyncPendingWakeBestEffort } from "@/lib/queues/youtubeSyncWake";
 import type { QueueWakeKind } from "@/lib/queues/wakeBudget";
@@ -40,7 +40,6 @@ import {
   validateCustomAnswersForEvents,
   validateVideoMemberSubmission,
 } from "@/lib/video/submissionValidation";
-import { buildVideoDerivedRowsPlan } from "@/lib/video/syncVideoEvents";
 import { checkYoutubeVideoDuplicate } from "@/lib/video/slotPart";
 import type { VideoActionResult } from "@/lib/video/types";
 import { parseVideoForm } from "@/lib/video/videoFormSchema";
@@ -209,9 +208,10 @@ export async function createFreeVideo(formData: FormData): Promise<VideoActionRe
 
     appendVideoAtomicWritePlan(
       plan,
-      await buildVideoDerivedRowsPlan(db, {
+      // The preceding strict video INSERT is the fresh-parent fence.
+      // A new video must create its metadata, never replace an existing row.
+      buildFreeVideoYoutubeMetadataInsertPlan(db, {
         videoId,
-        youtubeVideoId: youtubeId,
         now,
         actorUserId: userId,
       }),
@@ -261,11 +261,6 @@ export async function createFreeVideo(formData: FormData): Promise<VideoActionRe
       eventId,
     });
     let notificationWakeSource: "web" | undefined;
-    if (notification) {
-      plan.statements.push(notification.statement);
-      plan.expectedChanges.push(null);
-      notificationWakeSource = "web";
-    }
     const { buildVideoRegisteredChannelStatement } = await import(
       "@/lib/notifications/videoRegisteredChannel"
     );
@@ -288,7 +283,23 @@ export async function createFreeVideo(formData: FormData): Promise<VideoActionRe
       eventTitle,
       creatorDisplayName: parsed.data.display_name,
     });
-    if (channelNotification) {
+    // The builders already performed their distinct DM opt-in/dedupe and
+    // forced channel admission checks and generated the exact row envelopes.
+    // Reuse those rows in one multi-value INSERT (34 binds at most); do not
+    // use INSERT OR IGNORE, which would hide non-unique constraint failures.
+    if (notification && channelNotification) {
+      plan.statements.push(
+        db.insert(notificationOutbox)
+          .values([notification.row, channelNotification.row])
+          .onConflictDoNothing(),
+      );
+      plan.expectedChanges.push(null);
+      notificationWakeSource = "web";
+    } else if (notification) {
+      plan.statements.push(notification.statement);
+      plan.expectedChanges.push(null);
+      notificationWakeSource = "web";
+    } else if (channelNotification) {
       plan.statements.push(channelNotification.statement);
       plan.expectedChanges.push(null);
       notificationWakeSource = "web";

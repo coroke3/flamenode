@@ -539,6 +539,38 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("T03a CURRENT: admitted DM and channel use one atomic outbox INSERT; metadata needs no existing-row read", async () => {
+    for (const enabled of [0, 1]) {
+      const w = seedWorld();
+      const submitted = [];
+      const priorBatch = w.d1.batch.bind(w.d1);
+      w.sqlite.prepare("UPDATE user SET is_notification_enabled=? WHERE id='u_owner'").run(enabled);
+      w.d1.batch = async (statements) => {
+        submitted.push(...statements);
+        return priorBatch(statements);
+      };
+      const thaw = freezeClockAndUuids();
+      try {
+        const current = await runCurrentCreateFreeVideo(w, "u_owner", baseForm());
+        assert.equal(current.result.ok, true, JSON.stringify(current.atomicFailure));
+        assert.equal(w.d1.stats.batches, 1);
+        const inserts = submitted.filter(s => /^\s*insert\s+into\s+["`]?notification_outbox["`]?\s*\(/i.test(s.__sql));
+        assert.equal(inserts.length, 1, "one outbox write even with two admitted rows");
+        assert.ok(inserts[0].__params.length <= 100);
+        const rows = w.sqlite.prepare("SELECT type,delivery_route FROM notification_outbox ORDER BY delivery_route").all()
+          .map(row => [row.type, row.delivery_route]);
+        assert.deepEqual(rows, enabled
+          ? [["discord_webhook", "channel"], ["video_submitted", "dm"]]
+          : [["discord_webhook", "channel"]]);
+        assert.equal(w.sqlite.prepare("SELECT COUNT(*) n FROM video_youtube_metadata WHERE sync_status='pending'").get().n, 1);
+        assert.ok(current.wakes.some(wake => wake.kind === "notification"));
+      } finally {
+        thaw();
+        w.sqlite.close();
+      }
+    }
+  });
+
   test("T03b: differential parity vs CURRENT createFreeVideo for linked event + collab + alias + chapters + software + custom answers + R2 PNG icon", async () => {
     const wCurrent = seedWorld();
     const wHono = seedWorld();
