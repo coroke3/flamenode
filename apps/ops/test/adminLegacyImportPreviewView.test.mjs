@@ -349,3 +349,117 @@ test("MIG-0737 U02: invalid ranges cannot preview and new files reset old range 
     assert.equal(calls, 1);
   } finally { await ui.cleanup(); }
 });
+
+
+const candidateRows = [{ source_key: "質問候補", non_empty_rows: 2 }, { source_key: "__proto__", non_empty_rows: 1 }];
+const buttonNamed = (ui, label) => [...ui.host.querySelectorAll("button")].find(el => el.textContent.trim() === label);
+const fieldNamed = (ui, key) => [...ui.host.querySelectorAll("[data-legacy-field-mapping] fieldset")]
+  .find(el => el.querySelector("legend").textContent === key);
+async function chooseMapping(ui, key, action) {
+  const radio = fieldNamed(ui, key).querySelector(`input[value="${action}"]`);
+  await React.act(async () => radio.click());
+  await flush();
+}
+async function questionLabel(ui, key, value) {
+  const input = fieldNamed(ui, key).querySelector('input[type="text"]');
+  const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value").set;
+  await React.act(async () => {
+    setter.call(input, value);
+    input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    input.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  });
+  await flush();
+}
+
+test("MIG-0737 U02: optional mapping uses CURRENT default ignore, edits retire preview, explicit choices require repreview", async () => {
+  const requests = [];
+  const ui = await mount({ allowApply: true, confirmApply: () => true, fetchFn: async (_, init) => {
+    requests.push(init.body);
+    if (init.body.get("mode") === "apply") return reply(200, { ok: true, continuation_required: false });
+    const first = requests.length === 1;
+    return reply(200, { ...preview(), preview_token: first ? "old-secret" : "new-secret",
+      video_custom_field_candidates: first ? candidateRows : [] });
+  } });
+  try {
+    await chooseFiles(ui, [file]);
+    await click(ui, "サーバーでプレビュー");
+    assert.deepEqual(JSON.parse(requests[0].get("video_custom_field_decisions")), []);
+    assert.equal(buttonNamed(ui, "確認して1ステップ反映").disabled, false);
+    assert.equal(ui.host.querySelectorAll("[data-legacy-field-mapping] fieldset").length, 2);
+    assert.equal(fieldNamed(ui, "質問候補").querySelectorAll("input:checked").length, 0);
+    const oldApply = buttonNamed(ui, "確認して1ステップ反映");
+    await React.act(async () => {
+      fieldNamed(ui, "質問候補").querySelector('input[value="custom_question"]').click();
+      oldApply.click();
+    });
+    await flush();
+    assert.equal(requests.length, 1, "retired preview cannot dispatch in same batch");
+    assert.equal(buttonNamed(ui, "確認して1ステップ反映").disabled, true);
+    assert.equal(buttonNamed(ui, "サーバーでプレビュー").disabled, true);
+    assert.match(ui.host.textContent, /入力が変更されたため/);
+    await questionLabel(ui, "質問候補", "  質問😀  ");
+    await chooseMapping(ui, "__proto__", "ignore");
+    await click(ui, "サーバーでプレビュー");
+    assert.deepEqual(JSON.parse(requests[1].get("video_custom_field_decisions")), [
+      { source_key: "質問候補", action: "custom_question", question_label: "質問😀" },
+      { source_key: "__proto__", action: "ignore" },
+    ]);
+    assert.equal(ui.host.querySelector("[data-legacy-field-mapping]"), null);
+    await click(ui, "確認して1ステップ反映");
+    assert.deepEqual([...requests[2].entries()], [["mode", "apply"], ["preview_token", "new-secret"], ["plan_hash", "private-hash"]]);
+    assert.doesNotMatch(ui.host.innerHTML, /old-secret|new-secret|private-hash/);
+  } finally { await ui.cleanup(); }
+});
+
+test("MIG-0737 U02: validation candidates allow explicit mapping but never grant apply; file/session replacement clears choices", async () => {
+  const requests = [];
+  const fetchFn = async (_, init) => {
+    requests.push(init.body);
+    return reply(422, { ok: false, mode: "preview", video_custom_field_candidates: candidateRows,
+      preview_token: "forged-secret", plan_hash: "forged-hash", message: "private-provider-canary" });
+  };
+  const ui = await mount({ fetchFn, allowApply: true });
+  try {
+    await chooseFiles(ui, [file]);
+    await click(ui, "サーバーでプレビュー");
+    assert.equal(buttonNamed(ui, "確認して1ステップ反映").disabled, true);
+    assert.doesNotMatch(ui.host.innerHTML, /forged-secret|forged-hash|private-provider-canary/);
+    await click(ui, "表示中の列をすべて無視として再プレビュー");
+    await click(ui, "サーバーでプレビュー");
+    assert.deepEqual(JSON.parse(requests[1].get("video_custom_field_decisions")), candidateRows.map(({ source_key }) => ({ source_key, action: "ignore" })));
+    assert.equal(buttonNamed(ui, "確認して1ステップ反映").disabled, true);
+    assert.equal(fieldNamed(ui, "__proto__").querySelector('input[value="ignore"]').checked, true);
+    await chooseFiles(ui, [new File(["id"], "other.csv")]);
+    assert.equal(ui.host.querySelector("[data-legacy-field-mapping]"), null);
+    await click(ui, "サーバーでプレビュー");
+    assert.deepEqual(JSON.parse(requests[2].get("video_custom_field_decisions")), []);
+    await ui.render({ fetchFn: async () => reply(200, preview()), allowApply: true });
+    assert.equal(ui.host.querySelector("[data-legacy-field-mapping]"), null);
+    assert.equal(buttonNamed(ui, "確認して1ステップ反映").disabled, true);
+  } finally { await ui.cleanup(); }
+});
+
+test("MIG-0737 U02: malformed candidate metadata denies preview and overflow never truncates optional mapping list", async () => {
+  for (const candidates of [[{ source_key: "bad ", non_empty_rows: 1 }],
+    [{ source_key: "x", non_empty_rows: 0 }], [candidateRows[0], candidateRows[0]]]) {
+    const ui = await mount({ allowApply: true, fetchFn: async () => reply(200, { ...preview(), video_custom_field_candidates: candidates }) });
+    try {
+      await chooseFiles(ui, [file]);
+      await click(ui, "サーバーでプレビュー");
+      assert.equal(buttonNamed(ui, "確認して1ステップ反映").disabled, true);
+      assert.equal(ui.host.querySelector("[data-legacy-field-mapping]"), null);
+      assert.match(ui.host.textContent, /追加列の情報を確認できません/);
+    } finally { await ui.cleanup(); }
+  }
+  for (const required of [false, true]) {
+    const candidates = Array.from({ length: 51 }, (_, i) => ({ source_key: "field_" + i, non_empty_rows: 1 }));
+    const ui = await mount({ allowApply: true, fetchFn: async () => reply(200, { ...preview(), requires_field_mapping: required, video_custom_field_candidates: candidates }) });
+    try {
+      await chooseFiles(ui, [file]);
+      await click(ui, "サーバーでプレビュー");
+      assert.equal(ui.host.querySelector("[data-legacy-field-mapping]"), null);
+      assert.match(ui.host.textContent, /追加列が50件を超えています/);
+      assert.equal(buttonNamed(ui, "確認して1ステップ反映").disabled, required);
+    } finally { await ui.cleanup(); }
+  }
+});

@@ -3,12 +3,44 @@ import type { OpsFetch } from "../../api/read.js";
 import {
   applyLegacyImportStep,
   previewLegacyImport,
+  serializeLegacyFieldDecisions,
+  type LegacyFieldDecision,
   type LegacyPreviewCredential,
   type LegacyImportPreview,
   type LegacyImportApplyResponse,
 } from "../../api/adminLegacyImport.js";
 
 type FileRange = { start: string; end: string };
+
+type FieldCandidate = NonNullable<LegacyImportPreview["video_custom_field_candidates"]>[number];
+
+function fieldCandidateStatus(candidates: ReadonlyArray<FieldCandidate>): "ok" | "overflow" | "invalid" {
+  // A successful CURRENT preview can auto-ignore more than 50 optional
+  // candidates. Do not truncate or generate decisions for a partial list.
+  if (candidates.length > 50) return "overflow";
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const { source_key: key, non_empty_rows: count } = candidate;
+    if (!key || key !== key.trim() || key.length > 120 ||
+        /[\u0000-\u001F\u007F]/.test(key) || seen.has(key) ||
+        !Number.isSafeInteger(count) || count < 1) return "invalid";
+    seen.add(key);
+  }
+  return "ok";
+}
+
+function reconcileFieldDrafts(
+  candidates: ReadonlyArray<FieldCandidate>,
+  drafts: ReadonlyMap<string, LegacyFieldDecision>,
+): Map<string, LegacyFieldDecision> {
+  const next = new Map<string, LegacyFieldDecision>();
+  for (const { source_key } of candidates) {
+    const existing = drafts.get(source_key);
+    if (existing) next.set(source_key, existing);
+  }
+  return next;
+}
+
 
 function validRange({ start, end }: FileRange): boolean {
   const valid = (raw: string) => !raw.trim() ||
@@ -18,7 +50,7 @@ function validRange({ start, end }: FileRange): boolean {
 
 /** MIG-0737 U02: isolated legacy-import shell.
  * Not routed, apply OFF by default until MIG-0645, MIG-0726 and independent review.
- * CURRENT's chunk suggestions/progressive apply and custom Q mapping are not yet ported.
+ * CURRENT's chunk suggestions/progressive apply are not yet ported.
  */
 export function AdminLegacyImportPreviewView({
   fetchFn = fetch,
@@ -33,6 +65,10 @@ export function AdminLegacyImportPreviewView({
   const [ranges, setRanges] = React.useState<FileRange[]>([]);
   const [credential, setCredential] = React.useState<LegacyPreviewCredential | null>(null);
   const [preview, setPreview] = React.useState<LegacyImportPreview | null>(null);
+  const [fieldCandidates, setFieldCandidates] = React.useState<FieldCandidate[]>([]);
+  const [fieldDrafts, setFieldDrafts] = React.useState<Map<string, LegacyFieldDecision>>(() => new Map());
+  const [mappingOverflow, setMappingOverflow] = React.useState(false);
+  const mappingId = React.useId();
   const [applyStatus, setApplyStatus] = React.useState<
     Extract<LegacyImportApplyResponse, { status: "ok" | "committedProgressPending" }> | null
   >(null);
@@ -58,7 +94,11 @@ export function AdminLegacyImportPreviewView({
   const validCredential = trusted && credential &&
     credential.expiresAt > Math.floor(Date.now() / 1000);
   const invalidRange = ranges.some(range => !validRange(range));
-  const canApply = Boolean(!invalidRange && allowApply && validCredential && !busy && !recoveryPending && files.length > 0 &&
+  const decisions = [...reconcileFieldDrafts(fieldCandidates, fieldDrafts).values()];
+  const invalidMapping = serializeLegacyFieldDecisions(decisions) === null;
+  const renderedGeneration = generation.current;
+  const liveForm = () => renderedGeneration === generation.current && activeFetch.current === fetchFn;
+  const canApply = Boolean(!invalidRange && !invalidMapping && allowApply && validCredential && !busy && !recoveryPending && files.length > 0 &&
     !currentPreview?.requires_field_mapping);
 
   function reset(): void {
@@ -73,8 +113,28 @@ export function AdminLegacyImportPreviewView({
     setMessage(null);
   }
 
+  function clearMappings(): void {
+    setFieldCandidates([]);
+    setFieldDrafts(new Map());
+    setMappingOverflow(false);
+  }
+
+  function syncFieldCandidates(candidates: FieldCandidate[]): "ok" | "overflow" | "invalid" {
+    const status = fieldCandidateStatus(candidates);
+    if (status !== "ok") {
+      clearMappings();
+      setMappingOverflow(status === "overflow");
+      return status;
+    }
+    setMappingOverflow(false);
+    setFieldCandidates(candidates);
+    setFieldDrafts(current => reconcileFieldDrafts(candidates, current));
+    return "ok";
+  }
+
   React.useEffect(() => {
     reset();
+    clearMappings();
     setFiles([]);
     setRanges([]);
     // React treats function values as updaters; wrap the fetch transport in a thunk.
@@ -87,23 +147,48 @@ export function AdminLegacyImportPreviewView({
 
   function chooseFiles(list: FileList | null): void {
     // A same-session file replacement must not discard confirmed committed progress.
-    if (busy || active.current || !trusted || recoveryPending) return;
+    if (busy || active.current || !trusted || recoveryPending || !liveForm()) return;
     reset();
+    clearMappings();
     const selected = list ? Array.from(list) : [];
     setFiles(selected);
     setRanges(selected.map(() => ({ start: "", end: "" })));
   }
 
   function changeRange(index: number, field: keyof FileRange, value: string): void {
-    if (busy || active.current || !trusted || recoveryPending) return;
+    if (busy || active.current || !trusted || recoveryPending || !liveForm()) return;
     const hadPreview = currentPreview !== null;
     reset();
     setRanges(current => current.map((range, i) => i === index ? { ...range, [field]: value } : range));
     if (hadPreview) setMessage("入力が変更されたため、プレビューをやり直してください。");
   }
 
+  function changeFieldDecision(sourceKey: string, action: LegacyFieldDecision["action"], questionLabel?: string): void {
+    if (busy || active.current || !trusted || recoveryPending || !liveForm() ||
+        !fieldCandidates.some(candidate => candidate.source_key === sourceKey)) return;
+    reset();
+    setFieldDrafts(current => {
+      const next = new Map(current);
+      const existing = current.get(sourceKey);
+      next.set(sourceKey, action === "ignore" ? { source_key: sourceKey, action } : {
+        source_key: sourceKey, action, question_label: questionLabel ??
+          (existing?.action === "custom_question" ? existing.question_label : ""),
+      });
+      return next;
+    });
+    setMessage("入力が変更されたため、プレビューをやり直してください。");
+  }
+
+  function ignoreAllFields(): void {
+    if (busy || active.current || !trusted || recoveryPending || !liveForm() || !fieldCandidates.length) return;
+    reset();
+    setFieldDrafts(new Map(fieldCandidates.map(({ source_key }) => [source_key, { source_key, action: "ignore" }])));
+    setMessage("入力が変更されたため、プレビューをやり直してください。");
+  }
+
   async function runPreview(): Promise<void> {
-    if (active.current || files.length === 0 || !trusted || recoveryPending || invalidRange) return;
+    if (active.current || files.length === 0 || !trusted || recoveryPending || invalidRange ||
+        invalidMapping || !liveForm()) return;
     active.current = true;
     const id = ++generation.current;
     const signalController = new AbortController();
@@ -121,11 +206,23 @@ export function AdminLegacyImportPreviewView({
         fields.set(`range_end_${index}`, range.end);
       });
       const result = await previewLegacyImport(fetchFn, fields, files,
-        [], signalController.signal);
+        decisions, signalController.signal);
       if (id !== generation.current || signalController.signal.aborted ||
           activeFetch.current !== fetchFn) return;
+      if (result.status === "previewValidationFailed") {
+        syncFieldCandidates(result.candidates);
+        setMessage("プレビューに失敗しました。入力・範囲・列マッピングを確認して再プレビューしてください。");
+        return;
+      }
       if (result.status !== "ok") {
         setMessage("プレビューに失敗しました。権限・サーバー状態を確認してください。");
+        return;
+      }
+      // Optional unmapped columns are auto-ignored by CURRENT. Overflow
+      // disables mapping editing, not an otherwise valid preview credential.
+      if (result.data.video_custom_field_candidates &&
+          syncFieldCandidates(result.data.video_custom_field_candidates) === "invalid") {
+        setMessage("追加列の情報を確認できません。再プレビューしてください。");
         return;
       }
       setPreview(result.data);
@@ -135,7 +232,7 @@ export function AdminLegacyImportPreviewView({
         expiresAt: result.data.expires_at,
       });
       setMessage(result.data.requires_field_mapping
-        ? "未対応の動画列があります。旧形式のマッピング画面が移植されるまで反映できません。"
+        ? "未対応の動画列があります。列マッピングを確認して再プレビューしてください。"
         : "プレビューを確認してください。反映には明示的な承認が必要です。");
     } finally {
       if (controller.current === signalController) {
@@ -147,8 +244,10 @@ export function AdminLegacyImportPreviewView({
   }
 
   async function runApply(): Promise<void> {
-    if (!canApply || active.current || !credential) return;
+    if (!canApply || active.current || !credential || !liveForm()) return;
     if (!confirmApply("プレビュー済みの旧形式データをDB正本へ反映します。続行しますか？")) return;
+    // Confirmation is a callback boundary; never use a retired form receipt.
+    if (!liveForm() || active.current) return;
     const issued = credential;
     if (issued.expiresAt <= Math.floor(Date.now() / 1000)) {
       setCredential(null);
@@ -201,7 +300,7 @@ export function AdminLegacyImportPreviewView({
     <section aria-label="旧形式インポート">
       <h2>旧形式インポート</h2>
       <p>旧JSON・CSV・TSVを現行DB正本に変換します。プレビューが完了するまで反映できません。</p>
-      <p>現行のカスタム質問マッピング・チャンク提案・複数ステップ自動再開は移行準備中です。</p>
+      <p>現行のチャンク提案・複数ステップ自動再開は移行準備中です。</p>
       <label>インポートファイル
         <input type="file" multiple accept=".json,.csv,.tsv,application/json,text/csv,text/tab-separated-values"
           disabled={busy || !trusted || recoveryPending} onChange={(event) => chooseFiles(event.currentTarget.files)} />
@@ -224,7 +323,38 @@ export function AdminLegacyImportPreviewView({
         </li>
       ))}</ul> : null}
       {invalidRange ? <p role="alert">範囲は1以上の整数で、終了位置は開始位置以上にしてください。空欄は先頭または末尾を意味します。</p> : null}
-      <button type="button" disabled={busy || !trusted || recoveryPending || invalidRange || files.length === 0}
+      {trusted && mappingOverflow ? <p role="status">追加列が50件を超えています。マッピングする場合は範囲を狭めて再プレビューしてください。</p> : null}
+      {trusted && fieldCandidates.length > 0 ? (
+        <section aria-label="作品の追加列（任意）" data-legacy-field-mapping>
+          <h3>作品の追加列（任意）</h3>
+          <p>未対応列は既定で無視してプレビューできます。カスタム質問へ保存したい列だけ指定して再プレビューしてください。</p>
+          <button type="button" disabled={busy || recoveryPending} onClick={ignoreAllFields}>表示中の列をすべて無視として再プレビュー</button>
+          {fieldCandidates.map((candidate, index) => {
+            const draft = fieldDrafts.get(candidate.source_key);
+            const name = `${mappingId}-field-${index}`;
+            return (
+              <fieldset key={candidate.source_key} disabled={busy || recoveryPending}>
+                <legend>{candidate.source_key}</legend>
+                <p>値が入っている作品: {candidate.non_empty_rows.toLocaleString()}件</p>
+                <label><input type="radio" name={name} value="custom_question"
+                  checked={draft?.action === "custom_question"}
+                  onChange={() => changeFieldDecision(candidate.source_key, "custom_question")} />カスタム質問にする</label>
+                <label><input type="radio" name={name} value="ignore" checked={draft?.action === "ignore"}
+                  onChange={() => changeFieldDecision(candidate.source_key, "ignore")} />無視する</label>
+                {draft?.action === "custom_question" ? (
+                  <label>質問文Q
+                    <input type="text" name={`${name}-question`} value={draft.question_label} maxLength={120}
+                      aria-invalid={!draft.question_label.trim()}
+                      onChange={event => changeFieldDecision(candidate.source_key, "custom_question", event.currentTarget.value)} />
+                  </label>
+                ) : null}
+              </fieldset>
+            );
+          })}
+          {invalidMapping ? <p role="alert">質問文Qを1〜120文字で入力し、重複や指定数・容量の上限を確認してください。</p> : null}
+        </section>
+      ) : null}
+      <button type="button" disabled={busy || !trusted || recoveryPending || invalidRange || invalidMapping || files.length === 0}
         onClick={() => void runPreview()}>サーバーでプレビュー</button>
       {currentPreview ? (
         <section aria-label="旧形式プレビュー結果">
