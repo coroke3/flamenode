@@ -64,7 +64,8 @@ END`;
 // ASCII characters cannot occur anywhere in an ECMAScript numeric string,
 // and x/X/o/O can occur at most once (as a radix prefix). Map only those
 // provably nonnumeric strings to a fixed nonnumeric marker. Otherwise strip
-// ASCII edge whitespace. For a fully validated ASCII unsigned radix literal,
+// ECMAScript edge whitespace (including Unicode space separators and BOM).
+// For a fully validated ASCII unsigned radix literal,
 // dropping leading zeroes preserves its Number value. A significant length
 // above 256 hex / 342 octal / 1024 binary digits proves overflow to Infinity.
 // Shorter literals keep all significant digits, including rounding boundaries.
@@ -80,7 +81,7 @@ export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
     THEN '!'
     ELSE (
       WITH trimmed(v) AS MATERIALIZED (
-        SELECT trim(s."cost_guard_exception_until", char(9,10,11,12,13,32))
+        SELECT trim(s."cost_guard_exception_until", char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279))
       ), radix(v, prefix, digits) AS MATERIALIZED (
         SELECT v, lower(substr(v,1,2)), substr(v,3) FROM trimmed
       )

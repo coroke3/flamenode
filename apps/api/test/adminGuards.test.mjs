@@ -286,6 +286,7 @@ test("MIG-0689: joined feature-list receipts stay bounded and preserve CostGuard
     "x".repeat(180_000),
     "garbage".repeat(30_000),
   ];
+  const unicodeExpiryPad = "\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff".repeat(900);
   const radixExpiries = new Map([
     ["0x" + "F".repeat(18_000), "Infinity"],
     ["0O" + "7".repeat(18_000), "Infinity"],
@@ -295,6 +296,9 @@ test("MIG-0689: joined feature-list receipts stay bounded and preserve CostGuard
     ["0X" + "0".repeat(18_000), "0x0"],
     // Keep exact significant digits near the finite/overflow rounding boundary.
     ["0x" + "0".repeat(18_000) + "F".repeat(256), "0x" + "F".repeat(256)],
+    [unicodeExpiryPad + "0xFFFFFFFF" + unicodeExpiryPad, "0xFFFFFFFF"],
+    [unicodeExpiryPad + "0x1" + unicodeExpiryPad, "0x1"],
+    ["0x" + "F".repeat(18_000) + "\u00a0", "Infinity"],
   ]);
   const cases = [
     ["normal", null, null, null],
@@ -328,8 +332,10 @@ test("MIG-0689: joined feature-list receipts stay bounded and preserve CostGuard
     ...impossibleExpiries.map((expiry) => ["maintenance", null, expiry, allow]),
     // Strict ASCII radix literals retain the exact JS Number value.
     ...Array.from(radixExpiries.keys(), (expiry) => ["maintenance", null, expiry, allow]),
-    // Ambiguous Unicode whitespace is deliberately left on the old path.
-    ["maintenance", malformed, "0x" + "F".repeat(18_000) + "\u00a0", allow],
+    // Non-ECMAScript whitespace must not be silently removed.
+    ["maintenance", malformed, "0x" + "F".repeat(18_000) + "\u0085", allow],
+    ["maintenance", malformed, "0x" + "F".repeat(18_000) + "\u180e", allow],
+    ["maintenance", malformed, "0x" + "F".repeat(18_000) + "\u200b", allow],
     ["maintenance", malformed, expiryPad + "+Infinity" + expiryPad, allow],
   ];
   // Empty means zero bytes, even under a non-binary column collation.
