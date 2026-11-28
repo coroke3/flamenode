@@ -465,6 +465,98 @@ export async function runBoundedReservationGroupUserMixCandidate(db: AnyDb): Pro
   };
 }
 
+
+const SLOT_PAIR_DIAGNOSTIC_MAX_SAMPLES = 5;
+// Provisional candidate-only cap, matching the existing mixed-group
+// conservative escape-byte allowance. Not an accepted availability policy.
+const SLOT_PAIR_DIAGNOSTIC_MAX_SAMPLE_BYTES = 10_000;
+
+/**
+ * U06 staged alternative for the Hono per-check route. Keep the existing
+ * CURRENT shared health/integrity helpers and route unchanged until actual
+ * dense AND sparse Workerd/provider measurements and review select a plan.
+ * Each left ID contributes its later IDs minus its later same nonnull-group
+ * IDs; five eligible left IDs suffice for the first five ordered pairs.
+ */
+export async function runBoundedSlotDuplicateStartTimeCandidate(db: AnyDb): Promise<HealthCheckResult> {
+  const rows = await db.all(sql`
+    WITH suffixes AS MATERIALIZED (
+      SELECT id,event_id,start_time,reservation_group_id,
+        COUNT(*) OVER (PARTITION BY event_id,start_time ORDER BY id
+          ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS after_count,
+        COUNT(*) OVER (PARTITION BY event_id,start_time,reservation_group_id ORDER BY id
+          ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS same_after_count
+      FROM ${slotsTable} WHERE start_time IS NOT NULL
+    ), scored AS MATERIALIZED (
+      SELECT id,event_id,start_time,reservation_group_id,
+        after_count-CASE WHEN reservation_group_id IS NULL THEN 0 ELSE same_after_count END AS pairs
+      FROM suffixes
+    ), summary AS MATERIALIZED (
+      SELECT COALESCE(SUM(pairs),0) AS total_count FROM scored
+    ), first_left AS MATERIALIZED (
+      SELECT id,event_id,start_time,reservation_group_id FROM scored WHERE pairs>0
+      ORDER BY event_id,start_time,id LIMIT ${SLOT_PAIR_DIAGNOSTIC_MAX_SAMPLES}
+    ), selected AS MATERIALIZED (
+      SELECT s1.id AS left_id,s2.id AS right_id,s1.event_id,s1.start_time
+      FROM first_left s1 CROSS JOIN ${slotsTable} s2
+      WHERE s2.event_id=s1.event_id AND s2.start_time=s1.start_time AND s1.id<s2.id
+        AND (s1.reservation_group_id IS NULL OR s2.reservation_group_id IS NULL
+          OR s1.reservation_group_id<>s2.reservation_group_id)
+      ORDER BY s1.event_id,s1.start_time,s1.id,s2.id LIMIT ${SLOT_PAIR_DIAGNOSTIC_MAX_SAMPLES}
+    ), bounds AS MATERIALIZED (
+      SELECT CASE WHEN COALESCE(SUM(length(CAST(left_id AS BLOB))+length(CAST(right_id AS BLOB))),0)
+          <= ${SLOT_PAIR_DIAGNOSTIC_MAX_SAMPLE_BYTES}
+        AND COALESCE(MIN(typeof(left_id)='text' AND typeof(right_id)='text'),1)=1
+        THEN 1 ELSE 0 END AS sample_ok FROM selected
+    )
+    SELECT CASE WHEN bounds.sample_ok=1 THEN selected.left_id END AS left_id,
+           CASE WHEN bounds.sample_ok=1 THEN selected.right_id END AS right_id,
+           summary.total_count,bounds.sample_ok
+    FROM summary CROSS JOIN bounds LEFT JOIN selected ON 1=1
+    ORDER BY selected.event_id,selected.start_time,selected.left_id,selected.right_id
+  `) as unknown[];
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new Error("missing slot-pair diagnostic receipt");
+  }
+  const count = diagnosticNonNegativeSafeInteger(readDiagnosticRowField(rows[0], 2, "total_count"));
+  if (rows.length !== Math.max(1, Math.min(count, SLOT_PAIR_DIAGNOSTIC_MAX_SAMPLES))) {
+    throw new Error("invalid slot-pair diagnostic sample count");
+  }
+  let remainingBytes = SLOT_PAIR_DIAGNOSTIC_MAX_SAMPLE_BYTES;
+  const encoder = new TextEncoder();
+  const samples: string[] = [];
+  for (const row of rows) {
+    if (diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 2, "total_count")) !== count ||
+        diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 3, "sample_ok")) !== 1) {
+      throw new Error("invalid or oversized slot-pair diagnostic sample");
+    }
+    const left = readDiagnosticRowField(row, 0, "left_id");
+    const right = readDiagnosticRowField(row, 1, "right_id");
+    if (count === 0) {
+      if (left !== null || right !== null) throw new Error("invalid empty slot-pair diagnostic receipt");
+      continue;
+    }
+    for (const id of [left, right]) {
+      if (typeof id !== "string" || id.length > remainingBytes) {
+        throw new Error("invalid or oversized slot-pair diagnostic identifier");
+      }
+      remainingBytes -= encoder.encode(id).byteLength;
+      if (remainingBytes < 0) throw new Error("oversized slot-pair diagnostic identifier");
+    }
+    samples.push(`${left} / ${right}`);
+  }
+  return {
+    id: "slot_duplicate_start_time",
+    label: "同一開始時刻の別枠",
+    status: count === 0 ? "ok" : "warn",
+    count,
+    samples,
+    note: count > 0
+      ? "同一 event 内に同じ開始時刻で、reservation_group_id が異なる枠ペアがあります。"
+      : undefined,
+  };
+}
+
 /**
  * Lead-scoped U06 candidate for the Hono per-check route only.
  * CURRENT Next compatibility helpers continue to use checkLikeCountDrift()

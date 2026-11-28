@@ -1639,6 +1639,114 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0626 U06 staged slot-pair candidate preserves exact count and ordered samples", async () => {
+    const { runBoundedSlotDuplicateStartTimeCandidate, runHealthCheckById } = await import("@flamenode/server-core/admin/healthChecks");
+    const { drizzle: d1Drizzle } = await import("drizzle-orm/d1");
+    const fixture = createSqlite();
+    try {
+      for (const id of ["pair-e1", "pair-e2"]) insert(fixture, "events", { id, title: id, updated_at: T0 });
+      const add = (id, event_id, start_time, reservation_group_id) => insert(fixture, "slots", {
+        id, event_id, start_time, reservation_group_id, status: "available", updated_at: T0,
+      });
+      const measure = async (expectedCount, oversized = false) => {
+        const d1 = createD1(fixture);
+        const db = d1Drizzle(d1);
+        const before = d1.stats.statements;
+        if (oversized) {
+          await assert.rejects(() => runBoundedSlotDuplicateStartTimeCandidate(db), /slot-pair diagnostic/);
+        } else {
+          const result = await runBoundedSlotDuplicateStartTimeCandidate(db);
+          assert.equal(result.count, expectedCount);
+          assert.equal(result.samples.length, Math.min(expectedCount, 5));
+          assert.equal(result.status, expectedCount === 0 ? "ok" : "warn");
+          const expected = fixture.prepare(`
+            SELECT s1.id AS a,s2.id AS b FROM slots s1 CROSS JOIN slots s2
+            WHERE s1.start_time IS NOT NULL AND s2.start_time=s1.start_time
+              AND s2.event_id=s1.event_id AND s1.id<s2.id
+              AND (s1.reservation_group_id IS NULL OR s2.reservation_group_id IS NULL
+                OR s1.reservation_group_id<>s2.reservation_group_id)
+            ORDER BY s1.event_id,s1.start_time,s1.id,s2.id LIMIT 5
+          `).all().map(row => row.a + " / " + row.b);
+          assert.deepEqual(result.samples, expected);
+          assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 64 * 1024);
+          assert.deepEqual(result, await runHealthCheckById(db, "slot_duplicate_start_time"));
+        }
+        assert.equal(d1.stats.statements - before, oversized ? 1 : 2, "one candidate statement plus one legacy reference for positive controls");
+        assert.equal(d1.stats.writes, 0);
+      };
+      await measure(0);
+      add("a", "pair-e1", 10, "same");
+      add("b", "pair-e1", 10, "same");
+      add("c", "pair-e1", null, null);
+      add("d", "pair-e2", 10, null);
+      await measure(0);
+      add("e", "pair-e1", 10, null);
+      await measure(2);
+      add("f", "pair-e1", 10, null);
+      await measure(5);
+      add("g", "pair-e1", 10, "different");
+      await measure(9);
+      fixture.exec("DELETE FROM slots");
+      for (let i = 0; i < 1500; i++) add("s" + String(i).padStart(4, "0"), "pair-e1", 100, "g" + i);
+      await measure(1500 * 1499 / 2);
+      fixture.exec("DELETE FROM slots");
+      for (let i = 0; i < 150; i++) add("s" + String(i).padStart(3, "0"), "pair-e1", Math.floor(i / 3), "g" + i);
+      await measure(150);
+      fixture.exec("DELETE FROM slots");
+      add("あ".repeat(1666) + "a", "pair-e1", 100, null);
+      add("あ".repeat(1666) + "b", "pair-e1", 100, null);
+      await measure(1);
+      add("!oversized" + "a".repeat(10000), "pair-e1", 100, null);
+      await measure(3, true);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  test("MIG-0626 U06 staged slot-pair receipt rejects missing, inconsistent and oversized samples", async () => {
+    const { runBoundedSlotDuplicateStartTimeCandidate } = await import("@flamenode/server-core/admin/healthChecks");
+    const keys = ["left_id", "right_id", "total_count", "sample_ok"];
+    const row = (left = "a", right = "b", count = 1, ok = 1) => [left, right, count, ok];
+    const cases = [
+      [[[null, null, 0, 1]], true],
+      [[row()], true],
+      [[row("a", "b", "2"), row("a", "c", "2")], true],
+      [Array.from({ length: 5 }, (_, i) => row("a", "b" + i, Number.MAX_SAFE_INTEGER)), true],
+      [[row("あ".repeat(1666) + "a", "あ".repeat(1666) + "b")], true],
+      [[], false],
+      [[row("a", "b", 2)], false],
+      [[row("a", "b", 2), row("a", "c", 3)], false],
+      [[row("a", "b", 0)], false],
+      [[[null, null, 0, 0]], false],
+      [[[null, null, 1, 1]], false],
+      [[row("a", "b", "9007199254740992")], false],
+      [[row("a", "b", "01")], false],
+      [[row("a", "b", 1, 0)], false],
+      [[row("a", "b", 1, 2)], false],
+      [[row(7, "b")], false],
+      [[row("a".repeat(5001), "b".repeat(5000))], false],
+      [[row("あ".repeat(1667), "い".repeat(1667))], false],
+      [[row("a", "b", 1), row("a", "c", 1)], false],
+      [[[null, null, 0]], false],
+    ];
+    for (const [arrays, accepted] of cases) {
+      for (const named of [false, true]) {
+        const rows = named ? arrays.map(values => Object.fromEntries(values.map((v, i) => [keys[i], v]))) : arrays;
+        let calls = 0;
+        const db = { all: async () => { calls++; return rows; } };
+        if (accepted) {
+          const result = await runBoundedSlotDuplicateStartTimeCandidate(db);
+          assert.equal(result.count, Number(arrays[0][2]));
+          assert.equal(result.samples.length, Math.min(result.count, 5));
+        } else {
+          await assert.rejects(() => runBoundedSlotDuplicateStartTimeCandidate(db), /diagnostic/);
+        }
+        assert.equal(calls, 1);
+      }
+    }
+  });
+
   test("MIG-0626 U06: preserve the legacy X receipt separately and verify the Auth-authority Hono candidate", async () => {
     const { runHealthCheckById } = await import("@flamenode/server-core/admin/healthChecks");
     const endpoint = "/api/admin-read/ops/health/checks/like_count_drift";
