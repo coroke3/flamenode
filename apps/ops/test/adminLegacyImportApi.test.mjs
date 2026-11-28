@@ -475,3 +475,71 @@ test("MIG-0737 U02: only a coherent matching apply receipt may renew continuatio
   assert.equal(out.status, "ok");
   assert.deepEqual(out.data, result);
 });
+
+
+test("MIG-0737 U02: error receipt UTF-8 splits and byte-limit cleanup remain fail closed", { timeout: 5000 }, async () => {
+  const encoder = new TextEncoder();
+  const marker = "😀";
+  const markerBytes = encoder.encode(marker);
+  const candidates = [{ source_key: "field_" + marker, non_empty_rows: 1 }];
+  for (const code of [413, 422, 409, 503]) {
+    const isPreview = code === 413 || code === 422;
+    const body = isPreview
+      ? { ok: false, mode: "preview", video_custom_field_candidates: candidates }
+      : { ...committedPending, private_provider_detail: marker };
+    const expected = isPreview
+      ? { status: "previewValidationFailed", httpStatus: code, candidates }
+      : { status: "committedProgressPending", progress: committedPending.progress };
+    const bytes = encoder.encode(JSON.stringify(body));
+    const at = bytes.findIndex((value, index) => value === markerBytes[0] &&
+      markerBytes.every((part, offset) => bytes[index + offset] === part));
+    assert.ok(at >= 0);
+    const invoke = async (response) => {
+      let calls = 0;
+      const fetchFn = async (_, init) => {
+        calls++;
+        assert.equal(init.body.get("mode"), isPreview ? "preview" : "apply");
+        return response;
+      };
+      const out = isPreview
+        ? await previewLegacyImport(fetchFn, new FormData(), [file], [], undefined, now)
+        : await applyLegacyImportStep(fetchFn, credential, now);
+      assert.equal(calls, 1);
+      assert.equal(response.body.locked, false);
+      return out;
+    };
+    for (const split of [1, 2, 3]) {
+      for (const delta of [-1, 0, 1]) {
+        const padding = encoder.encode(" ".repeat(64 * 1024 + delta - bytes.length));
+        const chunks = [bytes.slice(0, at + split), bytes.slice(at + split), padding];
+        let cancelled = 0;
+        const stream = new ReadableStream({
+          pull(controller) {
+            if (chunks.length) controller.enqueue(chunks.shift());
+            else if (delta <= 0) controller.close();
+          },
+          cancel() {
+            cancelled++;
+            // A rejected or never-settling provider cancellation must not block denial.
+            if (split === 2) return Promise.reject(new Error("cancel failed"));
+            if (split === 3) return new Promise(() => {});
+          },
+        }, { highWaterMark: 0 });
+        const response = new Response(stream, { status: code, headers: { "content-length": "1" } });
+        assert.deepEqual(await invoke(response), delta <= 0 ? expected : { status: "unavailable" });
+        assert.equal(cancelled, delta > 0 ? 1 : 0);
+      }
+    }
+    // Fatal decoder must reject incomplete final code points, not parse a partial JSON prefix.
+    for (const malformed of [[0xf0, 0x9f], [0xe3, 0x81], [0xed, 0xa0, 0x80]]) {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(bytes);
+          controller.enqueue(new Uint8Array(malformed));
+          controller.close();
+        },
+      });
+      assert.deepEqual(await invoke(new Response(stream, { status: code })), { status: "unavailable" });
+    }
+  }
+});
