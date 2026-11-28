@@ -217,6 +217,27 @@ export function benchmarkControlProvenance(response, operation, expectedBuild = 
   }
   return { workerBuild, requestOrdinal };
 }
+/** A local serial transport must establish a fresh readiness/cold anchor
+ * before certifying ordinary requests. Invalid receipts never advance it. */
+export function createBenchmarkRequestTracker() {
+  let lastBuild = null;
+  let lastOrdinal = 0;
+  const record = (response, operation, expectedBuild, reanchor) => {
+    if (!reanchor && lastBuild !== expectedBuild) {
+      throw new Error("benchmark " + operation + " missing worker generation anchor");
+    }
+    const receipt = benchmarkControlProvenance(response, operation, expectedBuild,
+      reanchor ? null : lastOrdinal + 1);
+    lastBuild = receipt.workerBuild;
+    lastOrdinal = receipt.requestOrdinal;
+    return receipt;
+  };
+  return {
+    anchor: (response, operation, expectedBuild) => record(response, operation, expectedBuild, true),
+    accept: (response, operation, expectedBuild) => record(response, operation, expectedBuild, false),
+  };
+}
+
 export function operationModeKvEvidenceMismatch(fixture, seed, evidence, ordinal, phase) {
   if (!["miss", "hit", "expiry", "cold"].includes(phase)) return true;
   const gets = phase === "hit" ? 0 : 1;
@@ -2964,20 +2985,13 @@ async function createWranglerTarget(plan, opts) {
     workerObservation?.assertNoError();
   });
 
-  let lastRequestOrdinal = 0;
-  const acceptRequest = (response, operation, cold = false) => {
-    // An explicit cold start has a separate first-request evidence gate.
-    // Retain that diagnostic, while every ordinary request must be consecutive.
-    const receipt = benchmarkControlProvenance(response, operation, `b${build}`, cold ? null : lastRequestOrdinal + 1);
-    lastRequestOrdinal = receipt.requestOrdinal;
-    return receipt;
-  };
-  const ping = async () => {
+  const requests = createBenchmarkRequestTracker();
+  const ping = async (want) => {
     try {
       const response = await fetchWithDeadline(base + "/__bench/ping", {}, {
         timeoutMs: 2_000, label: "worker readiness ping",
       });
-      return response.ok ? benchmarkControlProvenance(response, "readiness ping") : null;
+      return response.ok ? requests.anchor(response, "readiness ping", want) : null;
     } catch { return null; }
   };
   const waitBuild = async (want, ms = 60000) => {
@@ -2987,12 +3001,9 @@ async function createWranglerTarget(plan, opts) {
         throw new Error("wrangler dev exited before serving build " + want + ". Log tail:\\n" + log.slice(-1500));
       }
       assertWorkerRunning();
-      const observedBuild = await ping();
+      const observedBuild = await ping(want);
       assertWorkerRunning();
-      if (observedBuild?.workerBuild === want) {
-        lastRequestOrdinal = observedBuild.requestOrdinal;
-        return;
-      }
+      if (observedBuild?.workerBuild === want) return;
       await sleep(150);
     }
     throw new Error("wrangler dev did not serve build " + want + " within " + ms + "ms. Log tail:\\n" + log.slice(-1500));
@@ -3013,7 +3024,7 @@ async function createWranglerTarget(plan, opts) {
     });
     assertWorkerRunning();
     // A successful control response must belong to the currently selected build.
-    if (response.ok) acceptRequest(response, "control " + method + " " + p);
+    if (response.ok) requests.accept(response, "control " + method + " " + p, `b${build}`);
     return response;
   };
   try {
@@ -3118,7 +3129,11 @@ async function createWranglerTarget(plan, opts) {
     }, {
       timeoutMs: BENCHMARK_REQUEST_TIMEOUT_MS, label: "measured benchmark request",
     });
-    const requestProvenance = acceptRequest(res, "measured benchmark request", firstBuild !== null);
+    // Explicit cold starts retain the independent first-request diagnostic,
+    // while ordinary measurements require an established consecutive anchor.
+    const requestProvenance = firstBuild !== null
+      ? requests.anchor(res, "measured benchmark request", `b${build}`)
+      : requests.accept(res, "measured benchmark request", `b${build}`);
     const buf = await res.arrayBuffer();
     const stopResult = requireInspectorResult(await call("Profiler.stop"), "Profiler.stop");
     const profileSummary = summarizeCpuProfile(stopResult.profile);

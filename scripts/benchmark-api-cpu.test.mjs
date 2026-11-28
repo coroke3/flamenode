@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { spawn, spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
-  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
+  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
@@ -99,6 +99,43 @@ test("MIG-0639: benchmark control provenance requires canonical Worker build and
   for (const headers of invalid) {
     assert.throws(() => benchmarkControlProvenance(new Response("ok", { headers }), "seed"), /canonical worker provenance/);
   }
+});
+
+test("MIG-0639: worker request tracker requires a fresh anchor and retains it across invalid receipts", () => {
+  const tracker = createBenchmarkRequestTracker();
+  const response = (build, ordinal) => new Response("ok", {
+    headers: { "x-bench-build": build, "x-bench-request": String(ordinal) },
+  });
+  const accept = (build, ordinal, expected = build) =>
+    tracker.accept(response(build, ordinal), "measure", expected);
+  const anchor = (build, ordinal, expected = build) =>
+    tracker.anchor(response(build, ordinal), "readiness", expected);
+  assert.throws(() => accept("b0", 1), /missing worker generation anchor/);
+  assert.throws(() => anchor("b9", 7, "b0"), /unexpected worker generation/);
+  assert.throws(() => anchor("b0", 0), /canonical worker provenance/);
+  assert.throws(() => accept("b0", 1), /missing worker generation anchor/);
+  assert.deepEqual(anchor("b0", 5), { workerBuild: "b0", requestOrdinal: 5 });
+  for (const ordinal of [1, 4, 5, 7, 20]) {
+    assert.throws(() => accept("b0", ordinal), /discontinuous worker request ordinal/);
+  }
+  assert.throws(() => accept("b1", 6, "b0"), /unexpected worker generation/);
+  assert.throws(() => accept("b1", 6), /missing worker generation anchor/);
+  assert.throws(() => anchor("b9", 2, "b1"), /unexpected worker generation/);
+  assert.deepEqual(accept("b0", 6), { workerBuild: "b0", requestOrdinal: 6 });
+  assert.throws(() => accept("b1", 7), /missing worker generation anchor/);
+  assert.deepEqual(anchor("b1", 3), { workerBuild: "b1", requestOrdinal: 3 });
+  assert.throws(() => accept("b0", 7), /missing worker generation anchor/);
+  assert.deepEqual(accept("b1", 4), { workerBuild: "b1", requestOrdinal: 4 });
+  // A cold receipt can be retained even with ordinal >1, so the separate
+  // cold-acceptance gate can report the actual failed first-fetch evidence.
+  assert.deepEqual(anchor("b2", 2), { workerBuild: "b2", requestOrdinal: 2 });
+  assert.throws(() => accept("b2", 2), /discontinuous worker request ordinal/);
+  assert.deepEqual(accept("b2", 3), { workerBuild: "b2", requestOrdinal: 3 });
+  const separate = createBenchmarkRequestTracker();
+  assert.throws(() => separate.accept(response("b2", 4), "measure", "b2"), /missing worker generation anchor/);
+  assert.deepEqual(accept("b2", 4), { workerBuild: "b2", requestOrdinal: 4 });
+  assert.deepEqual(anchor("b3", Number.MAX_SAFE_INTEGER), { workerBuild: "b3", requestOrdinal: Number.MAX_SAFE_INTEGER });
+  assert.throws(() => accept("b3", Number.MAX_SAFE_INTEGER), /discontinuous worker request ordinal/);
 });
 
 test("MIG-0639: Worker stamps control responses with monotonically increasing provenance", async () => {
