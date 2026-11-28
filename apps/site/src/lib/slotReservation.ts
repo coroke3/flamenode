@@ -4,6 +4,11 @@
  */
 
 import { getGuardRedirectPath } from "./guardRedirect.ts";
+import { countContiguousAvailableForward } from "../../../../src/lib/slots/contiguousAvailable.ts";
+import {
+  areSlotsInSamePart,
+  sortSlotsChronologically,
+} from "../../../../src/lib/utils/slotGroupingCore.ts";
 
 export interface SlotReservationResult {
   ok: boolean;
@@ -121,6 +126,57 @@ export function mergeSlotGroup(
     display_name: input.display_name,
     ...(input.operator_override === undefined ? {} : { operator_override: input.operator_override }),
   }, fetcher);
+}
+
+/** U03p reservation-dialog selection; not an authority check or a mounted control.
+ * The host supplies the CURRENT-normalized event/effective caps and canReserve
+ * (event acceptance), not the viewer's separate canTakeSlot flag.
+ */
+export function deriveSlotReserveSelection<T extends {
+  id: string;
+  status: string;
+  start_time: number | null;
+  sort_order?: number | null;
+}>(args: {
+  slots: T[];
+  anchorId: string;
+  reserveCount: string;
+  eventMaxSlots: number;
+  effectiveMaxSlots: number;
+  slotGapSec: number;
+  operatorOverrideAllowed: boolean;
+  canReserve: boolean;
+}) {
+  const { slots, anchorId, reserveCount, eventMaxSlots, effectiveMaxSlots,
+    slotGapSec, operatorOverrideAllowed, canReserve } = args;
+  const reserveMaxCount = countContiguousAvailableForward({
+    slots, anchorId, eventMax: effectiveMaxSlots, gapSec: slotGapSec,
+  });
+  const count = Number(reserveCount);
+  const reservePreviewSlots: T[] = [];
+  if (Number.isFinite(count) && count >= 2) {
+    const ordered = sortSlotsChronologically(slots);
+    const anchorIndex = ordered.findIndex((slot) => slot.id === anchorId);
+    if (anchorIndex >= 0) {
+      reservePreviewSlots.push(ordered[anchorIndex]);
+      for (let i = anchorIndex + 1; i < ordered.length && reservePreviewSlots.length < count; i++) {
+        const previous = ordered[i - 1];
+        const current = ordered[i];
+        if (current.status !== "available") break;
+        if (!areSlotsInSamePart(previous, current, slotGapSec)) break;
+        reservePreviewSlots.push(current);
+      }
+    }
+  }
+  return {
+    reserveMaxCount,
+    reservePreviewSlots,
+    // CURRENT clamps the selection in an effect after the maximum changes.
+    nextReserveCount: Number.isFinite(count) && count > reserveMaxCount
+      ? String(reserveMaxCount) : reserveCount,
+    countOptions: Array.from({ length: Math.max(1, reserveMaxCount) }, (_, i) => i + 1),
+    operatorOverrideRequired: operatorOverrideAllowed && (!canReserve || count > eventMaxSlots),
+  };
 }
 
 /** U03 presentation only; do not mount mutation controls before the U04 schema gate. */

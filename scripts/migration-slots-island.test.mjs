@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import {
   reserveSlot, releaseSlot, extendSlot, mergeSlotGroup, describeSlotMutationResult, runSlotMutation,
+  deriveSlotReserveSelection,
 } from "../apps/site/src/lib/slotReservation.ts";
 
 function server(status, body) {
@@ -1574,5 +1575,51 @@ test("U03k host serializes mutations and reconciles only a committed current vie
       else delete globalThis[key];
     }
     dom.window.close();
+  }
+});
+
+test("U03p CURRENT reserve dialog count, preview, and operator warning preserve slot-part boundaries", () => {
+  const slot = (id, order, status = "available", start = null) =>
+    ({ id, sort_order: order, start_time: start, status });
+  const base = {
+    anchorId: "a", reserveCount: "3", eventMaxSlots: 2, effectiveMaxSlots: 4,
+    slotGapSec: 900, operatorOverrideAllowed: true, canReserve: true,
+  };
+  const cases = [
+    { name: "untimed order and reserved stop", rows: [slot("c", 3, "reserved"), slot("b", 2), slot("a", 1)],
+      expected: [2, ["a", "b"], "2", [1, 2], true] },
+    { name: "missing ordinal", rows: [slot("a", 1), slot("b", 3)],
+      expected: [1, ["a"], "1", [1], true] },
+    { name: "submitted neighbor", rows: [slot("a", 1), slot("b", 2, "submitted"), slot("c", 3)],
+      expected: [1, ["a"], "1", [1], true] },
+    { name: "effective cap separate from preview", rows: [slot("d", 4), slot("b", 2), slot("a", 1), slot("c", 3)],
+      args: { effectiveMaxSlots: 2 }, expected: [2, ["a", "b", "c"], "2", [1, 2], true] },
+    { name: "operator before acceptance", rows: [slot("a", 1), slot("b", 2)],
+      args: { reserveCount: "1", canReserve: false }, expected: [2, [], "1", [1, 2], true] },
+    { name: "ordinary user no override", rows: [slot("a", 1), slot("b", 2)],
+      args: { operatorOverrideAllowed: false }, expected: [2, ["a", "b"], "2", [1, 2], false] },
+    { name: "nonfinite selection", rows: [slot("a", 1), slot("b", 2)],
+      args: { reserveCount: "NaN" }, expected: [2, [], "NaN", [1, 2], false] },
+    { name: "missing anchor", rows: [slot("b", 2), slot("c", 3)],
+      expected: [0, [], "0", [1], true] },
+    { name: "anchor no longer available", rows: [slot("a", 1, "reserved"), slot("b", 2)],
+      expected: [0, ["a", "b"], "0", [1], true] },
+    { name: "timed part threshold inclusive", rows: [slot("a", 1, "available", 0), slot("b", 2, "available", 900), slot("c", 3, "available", 1801)],
+      expected: [2, ["a", "b"], "2", [1, 2], true] },
+    { name: "JST midnight cannot join even with short gap",
+      rows: [slot("a", 1, "available", 53999), slot("b", 2, "available", 54000)],
+      expected: [1, ["a"], "1", [1], true] },
+    { name: "timed and untimed cannot join", rows: [slot("a", 1, "available", 0), slot("b", 2)],
+      expected: [1, ["a"], "1", [1], true] },
+  ];
+  for (const { name, rows, args, expected } of cases) {
+    const original = rows.slice();
+    const model = deriveSlotReserveSelection({ ...base, ...args, slots: rows });
+    assert.deepEqual([
+      model.reserveMaxCount, model.reservePreviewSlots.map(row => row.id),
+      model.nextReserveCount, model.countOptions, model.operatorOverrideRequired,
+    ], expected, name);
+    assert.deepEqual(rows, original, name + ": do not reorder public rows in place");
+    for (const row of model.reservePreviewSlots) assert.ok(rows.includes(row), name + ": preserve row identity");
   }
 });
