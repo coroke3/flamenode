@@ -1203,7 +1203,7 @@ export function parseArgs(args) {
     else if (arg === "--out") opts.out = value();
     else if (arg === "--probe") opts.probe = true;
     else if (arg === "--render") opts.render = value();
-    else if (arg === "--only") opts.only = value().split(",").filter(Boolean);
+    else if (arg === "--only") opts.only = value().split(",");
     else throw Error("Unsupported argument (remote options prohibited): " + arg);
   }
   if (opts.scoreDiagnostic) {
@@ -1221,7 +1221,15 @@ export function parseArgs(args) {
     if (!Number.isInteger(opts[k]) || opts[k] < 0) throw Error(k + " must be a non-negative integer");
   if (!opts.probe && (opts.samples < MIN_SAMPLES || opts.coldSamples < MIN_SAMPLES)) throw Error("50+ samples per kind required");
   if (opts.probe && !opts.run) throw Error("--probe requires --run");
-  if (opts.only) for (const id of opts.only) if (!jobById(id)) throw Error("unknown job: " + id);
+  if (opts.probe && opts.only === null) throw Error("--probe requires explicit --only measured jobs");
+  if (opts.only !== null) {
+    for (const id of opts.only) {
+      if (!id) throw Error("--only requires nonempty measured job IDs");
+      const job = jobById(id);
+      if (!job) throw Error("unknown job: " + id);
+      if (job.golden) throw Error("--only requires measured job IDs, not golden-only: " + id);
+    }
+  }
   if (opts.port < 1024 || opts.port > 65535 || opts.inspectorPort < 1024 ||
       opts.inspectorPort > 65535 || opts.port === opts.inspectorPort) throw Error("invalid local port");
   return opts;

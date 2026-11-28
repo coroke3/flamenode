@@ -50,6 +50,22 @@ test("dry-run and run are explicitly exclusive, remote is rejected, each kind ha
   assert.throws(()=>parseArgs(["--run","--port","8789","--inspector-port","8789"]),/invalid local port/);
   assert.throws(()=>parseArgs([]),/exactly one/);
   assert.throws(()=>parseArgs(["--run","--dry-run"]),/exactly one/);
+  for (const selection of [",", ",score-recalc", "score-recalc,", "score-recalc,,cache-cleanup", "g18-golden", "score-recalc,g18-golden"]) {
+    assert.throws(() => parseArgs(["--run", "--only", selection]), /--only requires/);
+    assert.throws(() => parseArgs(["--run", "--probe", "--only", selection]), /--only requires/);
+  }
+  assert.throws(() => parseArgs(["--run", "--probe"]), /--probe requires explicit --only/);
+  assert.throws(() => parseArgs(["--run", "--only", "unknown-job"]), /unknown job/);
+  assert.deepEqual(parseArgs(["--run", "--only", "score-recalc,cache-cleanup"]).only, ["score-recalc", "cache-cleanup"]);
+  assert.deepEqual(parseArgs(["--run", "--probe", "--only", "score-recalc"]).only, ["score-recalc"]);
+  assert.equal(parseArgs(["--run"]).only, null);
+  assert.equal(parseArgs(["--score-diagnostic"]).scoreDiagnostic, true);
+  // Empty selection previously exited 0 without opening a target or measuring a job.
+  const empty = spawnSync(process.execPath, ["scripts/benchmark-background-cpu.mjs", "--run", "--only", ","],
+    { cwd: process.cwd(), encoding: "utf8", timeout: 10_000 });
+  assert.equal(empty.status, 1, empty.stderr);
+  assert.match(empty.stderr, /--only requires nonempty measured job IDs/);
+  assert.equal(empty.stdout, "");
 });
 
 test("T05 external fetch trap precedes importing the worker; unknown outbound requests fail-closed", () => {
