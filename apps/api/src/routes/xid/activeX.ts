@@ -54,18 +54,34 @@ const XID_JS_TRIM_SQL = `char(${XID_JS_TRIM_CODEPOINTS.join(",")})`;
 function asciiFinalResolutionSql(column: string): string {
   return `lower(ltrim(trim(${column}, ${XID_JS_TRIM_SQL}), '@'))`;
 }
-// Check actual TEXT bytes: replace each exact UTF-8 whitespace sequence
-// with an ASCII space, then require ASCII handle/prefix/whitespace bytes.
-// Keep a separator: deleting a sequence can splice malformed UTF-8 fragments
-// into a different whitespace sequence that a later replacement would hide.
-const XID_RESOLUTION_ASCII_PART_SQL = XID_JS_TRIM_CODEPOINTS.slice(6)
-  .reduce<string>((expr, codepoint) => `replace(${expr}, char(${codepoint}), ' ')`, "value");
-const XID_RESOLUTION_PROOF_SQL = `CASE WHEN typeof(value) <> 'text'
+// Keep the proof's raw input guard and the exact ECMAScript whitespace
+// alphabet. Use bounded materialized stages instead of three repeated
+// 19-deep replacement expressions in the full selected-identity SELECT.
+// Keep an ASCII separator so malformed bytes cannot splice into whitespace.
+// ASCII inputs skip the replacements; unsupported inputs keep the previous
+// resolver's behavior rather than acquiring a new authorization policy.
+function asciiProofSql(column: string): string {
+  return `length(CAST(${column} AS BLOB)) = length(${column})
+    AND ${column} NOT GLOB ('*[^a-zA-Z0-9_@' || char(9,10,11,12,13,32) || ']*')`;
+}
+const XID_RESOLUTION_RAW_INVALID_SQL = `typeof(value) <> 'text'
   OR instr(value, char(0)) <> 0
-  OR length(CAST(value AS BLOB)) > ${XID_RESOLUTION_PROOF_MAX_BYTES} THEN 0
-  ELSE CASE WHEN length(CAST(${XID_RESOLUTION_ASCII_PART_SQL} AS BLOB)) = length(${XID_RESOLUTION_ASCII_PART_SQL})
-    AND ${XID_RESOLUTION_ASCII_PART_SQL} NOT GLOB ('*[^a-zA-Z0-9_@' || char(9,10,11,12,13,32) || ']*')
-    THEN 1 ELSE 0 END END`;
+  OR length(CAST(value AS BLOB)) > ${XID_RESOLUTION_PROOF_MAX_BYTES}`;
+const XID_RESOLUTION_PROOF_STAGES_SQL = Array.from({ length: 4 }, (_, i) => {
+  const part = XID_JS_TRIM_CODEPOINTS.slice(6 + i * 5, 6 + (i + 1) * 5)
+    .reduce<string>((expr, codepoint) => `replace(${expr}, char(${codepoint}), ' ')`, "value");
+  const projection = i === 0
+    ? `CASE WHEN ${XID_RESOLUTION_RAW_INVALID_SQL} THEN NULL
+        WHEN ${asciiProofSql("value")} THEN value ELSE ${part} END AS value,
+        CASE WHEN ${XID_RESOLUTION_RAW_INVALID_SQL} THEN 0
+        WHEN ${asciiProofSql("value")} THEN 1 ELSE 0 END AS ascii_ok`
+    : `CASE WHEN ascii_ok = 1 THEN value ELSE ${part} END AS value, ascii_ok`;
+  return `resolution_proof_stage_${i + 1} AS MATERIALIZED (
+    SELECT ${projection} FROM ${i === 0 ? "resolution_proof_inputs" : `resolution_proof_stage_${i}`}
+  )`;
+}).join(",\n");
+const XID_RESOLUTION_PROOF_SQL = `CASE WHEN value IS NULL THEN 0
+  WHEN ascii_ok = 1 THEN 1 WHEN ${asciiProofSql("value")} THEN 1 ELSE 0 END`;
 
 function isSessionSafeSelectedXId(value: string): boolean {
   if (!value || value.includes("\0")) return false;
@@ -259,10 +275,11 @@ async function loadSelectedIdentity(
       UNION ALL SELECT raw_target_id FROM alias_candidates WHERE raw_target_id IS NOT NULL
       LIMIT ${XID_RESOLUTION_PROOF_MAX_VALUES + 1}
     ),
+    ${XID_RESOLUTION_PROOF_STAGES_SQL},
     resolution_scope AS (
       SELECT CASE WHEN ? = 1 AND (SELECT COUNT(*) FROM resolution_proof_inputs) <= ${XID_RESOLUTION_PROOF_MAX_VALUES}
         THEN CASE WHEN NOT EXISTS (
-          SELECT 1 FROM resolution_proof_inputs WHERE (${XID_RESOLUTION_PROOF_SQL}) = 0
+          SELECT 1 FROM resolution_proof_stage_4 WHERE (${XID_RESOLUTION_PROOF_SQL}) = 0
         ) THEN 1 ELSE 0 END
         ELSE 0 END AS exact_scope
     ),

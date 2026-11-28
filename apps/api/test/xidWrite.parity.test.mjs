@@ -579,12 +579,35 @@ if (runUnderRootTsx(import.meta.url)) {
       const before = snapshot(w);
       const reads = w.d1.stats.reads, batches = w.d1.stats.batches;
       let query = null;
+      let identityError = null;
+      let identityBinds = null;
       const prepare = w.d1.prepare.bind(w.d1);
       w.d1.prepare = (sql) => {
-        if (sql.includes("resolution_scope AS (")) query = sql;
-        return prepare(sql);
+        if (!sql.includes("resolution_scope AS (")) return prepare(sql);
+        query = sql;
+        // Synthetic migrated-schema fixture only. The production handler
+        // intentionally returns a fixed private error rather than DB text.
+        try {
+          const statement = prepare(sql);
+          const bind = statement.bind.bind(statement);
+          statement.bind = (...values) => {
+            identityBinds = values.length;
+            try {
+              const bound = bind(...values);
+              const first = bound.first.bind(bound);
+              bound.first = async (...args) => {
+                try { return await first(...args); }
+                catch (error) { identityError = error; throw error; }
+              };
+              return bound;
+            } catch (error) { identityError = error; throw error; }
+          };
+          return statement;
+        } catch (error) { identityError = error; throw error; }
       };
       const response = await runHono(w, "u_multi", "POST", "/api/xid/active", { x_user_id: "x_free" });
+      assert.ifError(identityError);
+      assert.equal(identityBinds, 4, "complete selected-identity statement bind arity");
       assert.equal(response.status, 200);
       assert.equal(response.result.ok, true);
       assert.equal(w.d1.stats.reads - reads, 2);
@@ -593,7 +616,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(typeof query, "string");
       // Execute the actual route's proof CTE, substituting only its candidate
       // input so malformed TEXT bytes never have to cross the JS/D1 boundary.
-      const start = query.indexOf("resolution_scope AS (");
+      const start = query.indexOf("resolution_proof_stage_1 AS MATERIALIZED (");
       const end = query.indexOf("direct_matches AS (", start);
       assert.ok(start >= 0 && end > start);
       const scopeCte = query.slice(start, end).trim().replace(/,$/, "");
