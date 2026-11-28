@@ -53,7 +53,12 @@ if (runTestWithTsx(import.meta.url)) {
   test("MIG-0804 U02 T02: spoofed Host headers cannot redirect or set cookies for another origin", async (t) => {
     async function readSession(extraHeaders = {}) {
       // Separate identical fixtures keep sliding renewal from changing the baseline.
-      const { d1 } = createHarness(t);
+      // The user table defaults created_at to unixepoch(); pin the synthetic
+      // row so a second boundary cannot masquerade as a Host-header difference.
+      const { d1, sqlite } = createHarness(t);
+      const createdAt = 1_700_000_000;
+      assert.equal(sqlite.prepare('UPDATE "user" SET created_at = ? WHERE id = ?')
+        .run(createdAt, USERS.valid.id).changes, 1);
       const app = createUnmountedAuthRoutes(credentials(d1));
       const res = await app.request(origin + "/api/auth/session", {
         headers: {
@@ -64,6 +69,7 @@ if (runTestWithTsx(import.meta.url)) {
       assert.equal(res.status, 200, "the valid session must actually resolve");
       const body = await res.json();
       assert.equal(body?.user?.id, SESSIONS.valid.userId);
+      assert.equal(body.user.created_at, createdAt);
       const redirect = res.headers.get("location");
       if (redirect) assert.equal(new URL(redirect, origin).origin, origin);
       const rawCookies = res.headers.getSetCookie().join("\n").toLowerCase();
@@ -296,11 +302,11 @@ if (runTestWithTsx(import.meta.url)) {
         });
         assert.equal(sessionCookie()?.value, SESSIONS.valid.sessionToken);
         assert.deepEqual(cookieShape(sessionCookie()), BASELINE_COOKIES.sessionToken.observedOnRead);
-      } else if (expected.exactNull) {
+      } else {
+        // CURRENT missing/unknown/expired sessions return JSON null, not a
+        // partial user or arbitrary payload with no id.
         assert.equal(body, null);
         if (expected.change === "delete") assert.equal(sessionCookie()?.value, "");
-      } else {
-        assert.equal(body?.user?.id ?? null, null);
       }
     } else if (expected.kind === "csrf") {
       const body = await res.json();
@@ -438,6 +444,19 @@ if (runTestWithTsx(import.meta.url)) {
     await assertU01Outcome(response("/dashboard", true, unrelated), before, before.slice(1), success);
   });
 
+  test("MIG-0804 U01: measured anonymous session must be exact null", async () => {
+    const before = [{ sessionToken: SESSIONS.valid.sessionToken, expires: 100 }];
+    const expected = { kind: "session" };
+    await assertU01Outcome(Response.json(null), before, before, expected);
+    for (const body of [{}, [], false, true, 0, 1, "", "anonymous",
+      { user: null }, { user: {} }, { user: { id: null } },
+      { user: { role: "admin" } }, { user: { id: "" } },
+      { user: { id: SESSIONS.valid.userId } }, { error: "unavailable" }]) {
+      await assert.rejects(() => assertU01Outcome(Response.json(body), before, before, expected));
+    }
+    await assert.rejects(() => assertU01Outcome(Response.json(null), before, [], expected));
+  });
+
   test("MIG-0804 U01: per-request D1 query counts across session, csrf, signout, and complete", async (t) => {
     const cookieName = BASELINE_COOKIES.sessionToken.name;
     const csrfName = BASELINE_COOKIES.csrfToken.name;
@@ -482,13 +501,13 @@ if (runTestWithTsx(import.meta.url)) {
     assert.deepEqual(
       await measure((d1) => createUnmountedAuthRoutes(credentials(d1)).request(`${origin}/api/auth/session`, {
         headers: { cookie: `${cookieName}=${SESSIONS.deletedToken}` },
-      }), { kind: "session", exactNull: true }),
+      }), { kind: "session" }),
       { status: 200, ops: ["SELECT"] },
     );
     assert.deepEqual(
       await measure((d1) => createUnmountedAuthRoutes(credentials(d1)).request(`${origin}/api/auth/session`, {
         headers: { cookie: `${cookieName}=${SESSIONS.expired.sessionToken}` },
-      }), { kind: "session", exactNull: true, change: "delete", token: SESSIONS.expired.sessionToken }),
+      }), { kind: "session", change: "delete", token: SESSIONS.expired.sessionToken }),
       { status: 200, ops: ["SELECT", "DELETE"] },
     );
     assert.deepEqual(
