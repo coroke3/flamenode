@@ -18,7 +18,8 @@ const preview = () => ({
   ok: true, mode: "preview", preview_token: "private-token",
   plan_hash: "private-hash", expires_at: expires(), warnings: ["注意"],
 });
-const step = { ok: true, continuation_required: true,
+const step = { ok: true, mode: "apply", continuation_required: true,
+  plan_hash: "private-hash", expires_at: expires(), result: { complete: false },
   progress: { stage: "events", index: 1, completed: 1, total: 2 } };
 const committedPending = {
   ok: false, committed: true, kind: "committed_progress_pending", retryable: true,
@@ -702,4 +703,31 @@ test("MIG-0737 U02: confirmed completion notice selects next range only on expli
     assert.equal(requests.length, 4);
     assert.doesNotMatch(ui.host.innerHTML, /private-token|private-hash/);
   } finally { await ui.cleanup(); }
+});
+
+
+test("MIG-0737 U02: mismatched or incomplete 200 continuation cannot reissue apply control", async () => {
+  for (const patch of [
+    { plan_hash: "other-plan" }, { plan_hash: undefined }, { mode: "preview" },
+    { result: { complete: true } }, { expires_at: undefined },
+    { progress: { stage: "complete", index: 0, completed: 2, total: 2 } },
+  ]) {
+    const requests = [];
+    const ui = await mount({ allowApply: true, confirmApply: () => true,
+      fetchFn: async (_, init) => {
+        requests.push(init.body.get("mode"));
+        return reply(200, init.body.get("mode") === "preview" ? preview() : { ...step, ...patch });
+      } });
+    try {
+      await chooseFiles(ui, [file]);
+      await click(ui, "サーバーでプレビュー");
+      await click(ui, "確認して1ステップ反映");
+      assert.deepEqual(requests, ["preview", "apply"]);
+      assert.match(ui.host.textContent, /自動再送は行いません/);
+      assert.doesNotMatch(ui.host.textContent, /続きの1ステップを承認して実行/);
+      assert.equal([...ui.host.querySelectorAll("button")].find(el =>
+        el.textContent.trim() === "確認して1ステップ反映").disabled, true);
+      assert.doesNotMatch(ui.host.innerHTML, /private-hash|other-plan|private-token/);
+    } finally { await ui.cleanup(); }
+  }
 });

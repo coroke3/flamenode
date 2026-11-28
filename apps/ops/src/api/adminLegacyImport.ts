@@ -257,7 +257,19 @@ export async function applyLegacyImportStep(
   if (result.status !== "ok") return result;
   if (result.data.httpStatus === 200) {
     const checked = applySchema.safeParse(result.data.body);
-    return checked.success ? { status: "ok", data: checked.data } : { status: "unavailable" };
+    if (!checked.success) return { status: "unavailable" };
+    // Only a coherent, current-plan continuation receipt can reissue apply
+    // authority. Terminal legacy receipts remain presentation-only as before.
+    if (checked.data.continuation_required === true) {
+      const progress = recoveryProgressSchema.safeParse(checked.data.progress);
+      const step = z.object({ complete: z.literal(false) }).safeParse(checked.data.result);
+      if (checked.data.mode !== "apply" || checked.data.plan_hash !== credential.planHash ||
+          checked.data.kind === "committed_progress_pending" ||
+          checked.data.expires_at === undefined || !Number.isSafeInteger(checked.data.expires_at) ||
+          checked.data.expires_at <= nowSeconds || !progress.success ||
+          progress.data.stage === "complete" || !step.success) return { status: "unavailable" };
+    }
+    return { status: "ok", data: checked.data };
   }
   const recovery = committedPendingSchema.safeParse(result.data.body);
   if (!recovery.success || recovery.data.plan_hash !== credential.planHash) return { status: "unavailable" };

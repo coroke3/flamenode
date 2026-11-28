@@ -15,6 +15,7 @@ const preview = {
 const credential = { token: preview.preview_token, planHash: preview.plan_hash,
   expiresAt: preview.expires_at };
 const result = { ok: true, mode: "apply", continuation_required: true,
+  plan_hash: credential.planHash, expires_at: now + 3600, result: { complete: false },
   progress: { stage: "events", index: 1, completed: 1, total: 2 } };
 const json = (status, body) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -408,4 +409,35 @@ test("MIG-0737 U02: success receipt retains optional CURRENT plan hash for compl
     assert.equal(result.data.plan_hash, plan_hash);
   }
   assert.deepEqual(await applyLegacyImportStep(async () => json(200, { ...done, plan_hash: "" }), credential, now), { status: "unavailable" });
+});
+
+
+test("MIG-0737 U02: only a coherent matching apply receipt may renew continuation", async () => {
+  const cases = [
+    { plan_hash: undefined }, { plan_hash: "other-plan" },
+    { mode: undefined }, { mode: "preview" },
+    { kind: "committed_progress_pending" },
+    { expires_at: undefined }, { expires_at: now }, { expires_at: now - 1 },
+    { expires_at: Number.MAX_SAFE_INTEGER + 1 },
+    { progress: undefined }, { progress: { stage: "unknown", index: 0, completed: 1, total: 2 } },
+    { progress: { stage: "complete", index: 0, completed: 2, total: 2 } },
+    { progress: { stage: "events", index: 2, completed: 1, total: 2 } },
+    { progress: { stage: "events", index: 0, completed: 2, total: 2 } },
+    { progress: { stage: "events", index: 0, completed: 0, total: 0 } },
+    { result: undefined }, { result: null }, { result: [] },
+    { result: { complete: true } }, { result: { complete: "false" } },
+  ];
+  for (const patch of cases) {
+    let requests = 0;
+    const out = await applyLegacyImportStep(async (_, init) => {
+      requests++;
+      assert.equal(init.body.get("plan_hash"), credential.planHash);
+      return json(200, { ...result, ...patch });
+    }, credential, now);
+    assert.deepEqual(out, { status: "unavailable" }, JSON.stringify(patch));
+    assert.equal(requests, 1, "invalid response must not trigger another POST");
+  }
+  const out = await applyLegacyImportStep(async () => json(200, result), credential, now);
+  assert.equal(out.status, "ok");
+  assert.deepEqual(out.data, result);
 });
