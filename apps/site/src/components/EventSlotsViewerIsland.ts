@@ -754,6 +754,191 @@ export function SlotNameFormDialog({
   ));
 }
 
+
+/** U03t: private parent state, scoped to ONE committed mutation receipt.
+ * Forms stay unmounted on public routes. A successor receipt starts empty;
+ * browser storage remains the only cross-receipt name preference.
+ */
+interface SlotNameDialogState {
+  form: SlotNameForm;
+  displayName: string;
+  reserveCount: string;
+  error: string | null;
+  busy: boolean;
+}
+
+export function createSlotNameDialogSession(
+  eventId: string,
+  viewerXId: string | null,
+  canPost: boolean,
+  canTakeSlot: boolean,
+  receipt: () => boolean,
+  publish: (state: SlotNameDialogState | null) => void,
+  storage: SlotNamePreferenceStorage = browserSlotNamePreferenceStorage,
+) {
+  let retired = false;
+  let state: SlotNameDialogState | null = null;
+  let saved: { key: string; value: string } | null = null;
+  const current = () => !retired && receipt();
+  const update = (next: SlotNameDialogState | null) => {
+    state = next;
+    publish(next);
+  };
+  // CURRENT retains the attempted name in React memory when localStorage
+  // fails. Keep that fallback on this receipt only, never on null-X or merge.
+  const preference: SlotNamePreferenceStorage = {
+    getItem: key => {
+      if (!current()) return null;
+      return saved?.key === key ? saved.value : storage.getItem(key);
+    },
+    setItem: (key, value) => {
+      if (!current()) return;
+      saved = { key, value };
+      storage.setItem(key, value);
+    },
+  };
+  const create = (intent: SlotNameFormIntent) =>
+    current() && (intent.operation !== "reserve" || canTakeSlot)
+      ? createSlotNameForm(eventId, intent.operation === "reserve" ? {
+          ...intent, viewerXId,
+        } : intent, canPost, () => current() ? current : null, preference)
+      : null;
+  const owns = (form: SlotNameForm) => current() && state?.form === form;
+  const clear = () => {
+    state?.form.cancel();
+    update(null);
+  };
+  return {
+    open(intent: SlotNameFormIntent): boolean {
+      if (!current() || state?.busy) return false;
+      const form = create(intent);
+      if (!form) return false;
+      const displayName = form.readInitialDisplayName();
+      if (!current()) { form.cancel(); return false; }
+      state?.form.cancel();
+      update({ form, displayName, reserveCount: "1", error: null, busy: false });
+      return true;
+    },
+    setName(form: SlotNameForm, displayName: string) {
+      if (owns(form) && state && !state.busy) update({ ...state, displayName, error: null });
+    },
+    setCount(form: SlotNameForm, reserveCount: string) {
+      if (!owns(form) || !state || state.busy || form.intent.operation !== "reserve") return;
+      const intent = form.intent;
+      const selection = deriveSlotReserveSelection({
+        ...intent, slots: [...intent.slots], anchorId: intent.slotId, reserveCount,
+      });
+      update({ ...state, reserveCount: selection.nextReserveCount, error: null });
+    },
+    setError(form: SlotNameForm, error: string) {
+      if (owns(form) && state && !state.busy) update({ ...state, error });
+    },
+    dismiss(form: SlotNameForm) {
+      if (owns(form) && state && !state.busy) clear();
+    },
+    observe(form: SlotNameForm, result: Promise<SlotMutationHostResult>) {
+      // Merge closes at confirmation in CURRENT. Reserve remains busy until
+      // settlement; a non-refresh typed denial permits a NEW explicit attempt.
+      if (owns(form) && state && !state.busy) {
+        if (form.intent.operation === "merge") clear();
+        else update({ ...state, busy: true, error: null });
+      }
+      void result.then(settled => {
+        if (!owns(form) || !state || !state.busy) return;
+        const retry = settled.kind === "busy" ||
+          (settled.kind === "settled" && settled.isCurrent() &&
+            settled.outcome.kind === "failure" && !settled.outcome.refresh);
+        if (!retry) { clear(); return; }
+        const next = create(form.intent);
+        if (!next) { clear(); return; }
+        // A fresh controller may submit only when the user presses again.
+        // No implicit retry, refresh or replay of the consumed form.
+        update({ ...state, form: next, busy: false, error: settled.kind === "busy"
+          ? "処理中です。時間をおいてもう一度お試しください。"
+          : settled.kind === "settled" && settled.outcome.kind === "failure"
+            ? settled.outcome.message : null });
+      }, () => {
+        // An unexpected host rejection has no safe automatic retry.
+        if (owns(form)) clear();
+      });
+    },
+    retire() {
+      retired = true;
+      saved = null;
+      state?.form.cancel();
+      state = null;
+      publish(null);
+    },
+  };
+}
+
+/** Unmounted parent adapter for the future slot action UI. Open only from an
+ * explicit committed user event, never from render or an effect. The scope
+ * comparison hides private state on the first successor render, before cleanup.
+ */
+export function useSlotNameDialog<T extends ViewerSlotBase>(
+  eventId: string,
+  viewer: ViewerSlotsHostState<T>,
+  onOutcome?: SlotMutationOutcomeHandler,
+  storage: SlotNamePreferenceStorage = browserSlotNamePreferenceStorage,
+) {
+  const { captureMutationReceipt, canTakeSlot, canManageOwnSlots, runMutation } = viewer;
+  const { viewerXId, canPost } = viewer.overlay;
+  const scope = React.useMemo(() => ({}),
+    [eventId, captureMutationReceipt, canTakeSlot, canManageOwnSlots, viewerXId, canPost, storage]);
+  const activeScope = React.useRef<object | null>(null);
+  const sessionRef = React.useRef<ReturnType<typeof createSlotNameDialogSession> | null>(null);
+  const [snapshot, setSnapshot] = React.useState<{
+    scope: object; state: SlotNameDialogState | null;
+  } | null>(null);
+  React.useLayoutEffect(() => {
+    activeScope.current = scope;
+    setSnapshot(null);
+    return () => {
+      if (activeScope.current !== scope) return;
+      activeScope.current = null;
+      const previous = sessionRef.current;
+      sessionRef.current = null;
+      previous?.retire();
+    };
+  }, [scope]);
+  const open = React.useCallback((intent: SlotNameFormIntent) => {
+    if (activeScope.current !== scope || !canManageOwnSlots) return false;
+    if (!sessionRef.current) {
+      const receipt = captureMutationReceipt();
+      if (!receipt) return false;
+      sessionRef.current = createSlotNameDialogSession(
+        eventId, viewerXId, canPost, canTakeSlot, receipt, state => {
+          if (activeScope.current === scope) setSnapshot({ scope, state });
+        }, storage);
+    }
+    return sessionRef.current.open(intent);
+  }, [scope, canManageOwnSlots, captureMutationReceipt, eventId, viewerXId, canPost, canTakeSlot, storage]);
+  const state = canManageOwnSlots && snapshot?.scope === scope ? snapshot.state : null;
+  // Do not dereference mutable session state from the render path. Every
+  // event uses the captured form and the still-current committed scope.
+  const withSession = (action: (session: NonNullable<typeof sessionRef.current>) => void) => {
+    if (activeScope.current === scope && sessionRef.current) action(sessionRef.current);
+  };
+  const dialog = state ? React.createElement(SlotNameFormDialog, {
+    ...state, runMutation, onOutcome,
+    onNameChange: value => withSession(session => session.setName(state.form, value)),
+    onCountChange: value => withSession(session => session.setCount(state.form, value)),
+    onInvalid: message => withSession(session => session.setError(state.form, message)),
+    onDismiss: () => withSession(session => session.dismiss(state.form)),
+    onSubmitted: result => {
+      // Even if the scope retired synchronously during dispatch, consume
+      // a rejection without applying old dialog state to the new scope.
+      if (activeScope.current !== scope || !sessionRef.current) {
+        void result.catch(() => {});
+        return;
+      }
+      sessionRef.current.observe(state.form, result);
+    },
+  }) : null;
+  return { open, dialog };
+}
+
 const NO_PUBLIC_REFRESH = () => Promise.resolve(false);
 
 /** Host-level wrapper; U03k exposes a receipt-scoped single-flight mutation host. */

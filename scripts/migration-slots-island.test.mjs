@@ -1892,3 +1892,93 @@ test("U03s reserve-name preference is scoped to the original current X receipt; 
   assert.equal(values.get("fn:lastSlotDisplayName"), "legacy name");
   assert.equal(values.get("fn:lastSlotDisplayName:v2:x:bob"), "Bob name");
 });
+
+
+test("U03t name-dialog parent retains same-receipt memory and requires explicit retry", async () => {
+  const { createSlotNameDialogSession } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const intent = { operation: "reserve", slotId: "s", slotLabel: "#1",
+    slots: [{ id: "s", status: "available", start_time: null, sort_order: 1, label: "#1" }],
+    eventMaxSlots: 1, effectiveMaxSlots: 1, slotGapSec: 900, operatorOverrideAllowed: false,
+    canReserve: true, viewerXId: "wrong", consecutiveGuidance: "" };
+  let active = true, state = null;
+  const writes = [], reads = [];
+  const store = { getItem(key) { reads.push(key); throw Error("unavailable"); },
+    setItem(key, value) { writes.push([key, value]); throw Error("quota"); } };
+  const session = createSlotNameDialogSession("e", "Alice", false, true, () => active, next => { state = next; }, store);
+  const srv = server(403, { ok: false });
+  const denial = { kind: "settled", isCurrent: () => active,
+    outcome: { kind: "failure", refresh: false, message: "拒否", reason: undefined } };
+  let posts = 0;
+  const run = async (_presentation, mutate) => { posts++; await mutate(); return denial; };
+  assert.equal(session.open(intent), true);
+  assert.equal(state.displayName, "");
+  const first = state.form;
+  assert.equal(first.intent.viewerXId, "Alice");
+  session.setName(first, "  creator  ");
+  session.setCount(first, "9");
+  assert.equal(state.reserveCount, "1");
+  const submitted = first.submit(state.displayName, state.reserveCount, run, undefined, srv.fetcher);
+  session.observe(first, submitted.result);
+  assert.equal(state.busy, true);
+  assert.equal(session.open(intent), false);
+  session.dismiss(first);
+  assert.equal(state.form, first, "busy dismiss ignored");
+  await submitted.result;
+  await Promise.resolve();
+  assert.notEqual(state.form, first);
+  assert.equal(state.busy, false);
+  assert.equal(state.error, "拒否");
+  assert.equal(state.displayName, "  creator  ");
+  assert.equal(posts, 1, "typed denial does not replay");
+  assert.equal(first.submit("again", "1", run, undefined, srv.fetcher).kind, "stale");
+  session.dismiss(state.form);
+  assert.equal(state, null);
+  assert.equal(session.open(intent), true);
+  assert.equal(state.displayName, "creator", "same receipt memory survives quota failure");
+  assert.deepEqual(writes, [["fn:lastSlotDisplayName:v2:x:alice", "creator"]]);
+  assert.deepEqual(reads, ["fn:lastSlotDisplayName:v2:x:alice"]);
+  const pending = state.form;
+  let settle;
+  const promise = new Promise(resolve => { settle = resolve; });
+  session.observe(pending, promise);
+  active = false;
+  session.retire();
+  settle(denial);
+  await promise;
+  await Promise.resolve();
+  assert.equal(state, null);
+  assert.equal(session.open(intent), false);
+  const successor = createSlotNameDialogSession("e", "Alice", false, true, () => true, next => { state = next; }, store);
+  successor.open(intent);
+  assert.equal(state.displayName, "", "new receipt cannot revive old in-memory name");
+  assert.equal(posts, 1);
+  const forbidden = createSlotNameDialogSession("e", "Alice", false, false, () => true, () => assert.fail("unexpected publish"), store);
+  assert.equal(forbidden.open(intent), false);
+});
+
+test("U03t name-dialog parent closes merge and never reapplies late results to replacement forms", async () => {
+  const { createSlotNameDialogSession } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  let state = null;
+  const session = createSlotNameDialogSession("e", null, true, true, () => true, next => { state = next; }, {
+    getItem() { assert.fail("no storage"); }, setItem() { assert.fail("no storage"); },
+  });
+  const merge = { operation: "merge", gapSlotId: "g", defaultName: "Left", operatorOverrideRequired: false };
+  session.open(merge);
+  const old = state.form;
+  assert.equal(state.displayName, "Left");
+  let complete;
+  const result = new Promise(resolve => { complete = resolve; });
+  session.observe(old, result);
+  assert.equal(state, null, "CURRENT merge closes immediately");
+  session.open({ ...merge, gapSlotId: "next", defaultName: "New left" });
+  const replacement = state;
+  complete({ kind: "busy" });
+  await result;
+  await Promise.resolve();
+  assert.equal(state, replacement);
+  session.setName(old, "wrong");
+  session.dismiss(old);
+  assert.equal(state, replacement);
+  session.retire();
+  assert.equal(state, null);
+});
