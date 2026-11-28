@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
-  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance,
+  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance, finalizeBenchmarkCleanup,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, createReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
@@ -1340,6 +1340,34 @@ test("MIG-0639: replay target preserves live workerd CPU profiler quantum", asyn
   await replay.close();
   assert.equal(closedWr, true);
   assert.equal(closedInproc, true);
+  // Teardown order and evidence must hold on both independent failure paths.
+  for (const failWr of [false, true]) {
+    for (const failSqlite of [false, true]) {
+      const calls = [];
+      const fail = failWr || failSqlite;
+      const replayWithFault = createReplayTarget(
+        { ...inproc, close: async () => { calls.push("sqlite"); if (failSqlite) throw Error("private SQLite error"); } },
+        { ...wr, close: async () => { calls.push("workerd"); if (failWr) throw Error("private workerd error"); } },
+      );
+      const rows = [{ kind: "normal", cpuMs: 1 }];
+      const verdicts = ["NOISE_FLOOR", "PASS", "FAIL", "INCONCLUSIVE", "STOP_BASELINE", "STOP_SAMPLES", "STOP_COLD"];
+      const results = verdicts.map((verdict, i) => ({ id: i === 0 ? "BASELINE" : "RH-" + i, samples: rows, agg: { verdict, overallMax: 1 } }));
+      results.push({ id: "partial", samples: rows });
+      assert.equal(await finalizeBenchmarkCleanup(replayWithFault, results), fail);
+      assert.deepEqual(calls, ["workerd", "sqlite"]);
+      for (let i = 0; i < verdicts.length; i++) {
+        assert.equal(results[i].samples, rows);
+        assert.equal(results[i].agg.overallMax, 1);
+        assert.equal(results[i].agg.verdict, fail && verdicts[i] === "PASS" ? "STOP_EXCEPTION" : verdicts[i]);
+      }
+      assert.equal(results[verdicts.length].agg, undefined);
+      assert.equal(JSON.stringify(results).includes("private"), false);
+    }
+  }
+  // A synchronous close failure must also reject an otherwise successful run.
+  const direct = [{ id: "route", agg: { verdict: "PASS" } }];
+  assert.equal(await finalizeBenchmarkCleanup({ close() { throw Error("private direct error"); } }, direct), true);
+  assert.equal(direct[0].agg.verdict, "STOP_EXCEPTION");
 });
 
 test("MIG-0639: strict quiet BASELINE includes profiler sampling resolution", () => {

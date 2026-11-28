@@ -3212,7 +3212,10 @@ export function createReplayTarget(inproc, wr) {
     setR2: inproc.setR2,
     record: (spec) => inproc.recordForReplay(spec),
     recordFirstRequest: inproc.recordFirstRequest,
-    close: async () => { await wr.close(); await inproc.close(); },
+    close: async () => {
+      // Always release the SQLite recorder, even if workerd shutdown rejects.
+      try { await wr.close(); } finally { await inproc.close(); }
+    },
   };
 }
 
@@ -3504,6 +3507,20 @@ async function runOperationModeKvCli(plan, opts) {
   if (summary.verdict !== "LOCAL_DIAGNOSTIC_WITHIN_S2") process.exitCode = 2;
 }
 
+// Failed teardown cannot certify a complete measurement run. Preserve completed
+// observations and stronger existing negative verdicts, without exporting errors.
+export async function finalizeBenchmarkCleanup(target, results) {
+  try {
+    await target.close();
+    return false;
+  } catch {
+    for (const r of results) {
+      if (r.id !== "BASELINE" && r.agg?.verdict === "PASS") r.agg.verdict = "STOP_EXCEPTION";
+    }
+    return true;
+  }
+}
+
 export async function main(argv) {
   const opts = parseArgs(argv);
   const plan = { adminToken: `bench-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}` };
@@ -3534,6 +3551,7 @@ export async function main(argv) {
   const results = [];
   let baselineEvidence = null;
   let environmentEvidence = null;
+  let cleanupFailed = false;
   try {
     const state = { tagSeq: 0 };
     for (const sc of scenarios) {
@@ -3552,7 +3570,7 @@ export async function main(argv) {
     baselineEvidence = applyBudgetVerdicts(results, { resolutionMs: target.resolutionMs, standardWarmupCount: opts.warmup });
     environmentEvidence = enforceCpuMeasurementEnvironment(results, { ...opts, platform: process.platform });
   } finally {
-    try { await target.close(); } catch (e) { console.error(`warning: target close failed: ${e.message}`); }
+    cleanupFailed = await finalizeBenchmarkCleanup(target, results);
   }
 
   const provenance = benchmarkReportProvenance(results, sourceAtStart, readSource(),
@@ -3562,6 +3580,7 @@ export async function main(argv) {
     startedAt, mode: target.name === "wrangler" ? `wrangler (--d1 ${opts.d1})` : target.name, cpuSource: target.cpuSource,
     node: process.version, platform: `${process.platform}/${os.arch()}`,
     ...provenance,
+    cleanupFailed,
     samplesPerKind: opts.samples, coldSamples: target.supportsCold && !opts.skipCold ? opts.coldSamples : 0, warmupDiscarded: opts.warmup,
     resolutionMs: target.resolutionMs,
     noiseFloorMs: baselineEvidence?.noiseFloorMs ?? null, // Warm-only BASELINE, not cold-inclusive.
@@ -3578,6 +3597,10 @@ export async function main(argv) {
   console.log(`# ${meta.label}\n\n${json(meta)}\n\n${md}`);
   if (opts.out) {
     fs.writeFileSync(opts.out, json({ meta, results: results.map(({ id, title, runtimeClass, agg }) => ({ id, title, runtimeClass, agg })) }, null, 2));
+  }
+  if (meta.cleanupFailed) {
+    console.error("WARNING: benchmark target cleanup failed. Results are diagnostic only.");
+    process.exitCode = 2;
   }
   if (!meta.reportProvenanceChecksPassed) {
     console.error("WARNING: report provenance invalid; see provenanceFailures. Results are diagnostic only.");
