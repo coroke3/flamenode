@@ -854,6 +854,80 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  check((await query('PRAGMA foreign_key_check('+r+')')).length===0,'integrity');",
     "  return {cases:all.length,pages,legacyPageBytes,inlineCount,refCount,lookupCount,rawCap,pageSize,productionRowsScanned:0};",
     "}",
+    "async function probeBoundedActorReference(db) {",
+    "  // Isolated feasibility fixture only: production audit IDs, authorization,",
+    "  // allocator/retention and cursor contracts remain separate decisions.",
+    "  const legacy='u04br_legacy', stable='u04br_stable', grants='u04br_grants';",
+    "  const enc=new TextEncoder(), limit=48*1024, chunkSize=4096;",
+    "  let checks=0;",
+    "  const check=(ok,label)=>{checks++;if(!ok)throw Error('bounded actor reference: '+label);};",
+    "  const batch=async entries=>{",
+    "    const rs=await db.batch(entries.map(([sql,...args])=>args.length?db.prepare(sql).bind(...args):db.prepare(sql)));",
+    "    check(rs.length===entries.length&&rs.every(r=>r.success===true),'batch receipt');return rs;",
+    "  };",
+    "  const query=async(sql,...args)=>(await batch([[sql,...args]]))[0].results;",
+    "  await batch([",
+    "    ['CREATE TABLE '+legacy+'(id TEXT PRIMARY KEY,uv INTEGER NOT NULL,xv INTEGER)'],",
+    "    ['CREATE TABLE '+stable+'(seq INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL,uv INTEGER NOT NULL,xv INTEGER,payload TEXT)'],",
+    "    ['CREATE TABLE '+grants+'(principal TEXT NOT NULL,scope TEXT NOT NULL,PRIMARY KEY(principal,scope))'],",
+    "    ['INSERT INTO '+legacy+' VALUES(?,?,?)','original',1,2],",
+    "    ['INSERT INTO '+grants+' VALUES(?,?)','reader-a','scope-a'],",
+    "    ['INSERT INTO '+grants+' VALUES(?,?)','reader-b','scope-b'],",
+    "  ]);",
+    "  const old=(await query('SELECT rowid AS seq,uv,xv FROM '+legacy))[0];",
+    "  await batch([['DELETE FROM '+legacy],['INSERT INTO '+legacy+' VALUES(?,?,?)','replacement',1,2]]);",
+    "  const reused=await query('SELECT id FROM '+legacy+' WHERE rowid=? AND uv=? AND xv IS ?',old.seq,old.uv,old.xv);",
+    "  check(reused.length===1&&reused[0].id==='replacement','ordinary rowid reuse counterexample');",
+    "  const payload='\\ufeffa\\u0000'+('\\u{1f642}\\u65e5').repeat(3000),raw=enc.encode(payload);",
+    "  await batch([",
+    "    ['INSERT INTO '+stable+'(scope,uv,xv,payload) VALUES(?,?,?,?)','scope-a',1,2,payload],",
+    "    ['INSERT INTO '+stable+'(scope,uv,xv,payload) VALUES(?,?,?,?)','scope-b',1,2,'other scope'],",
+    "    ['INSERT INTO '+stable+'(scope,uv,xv,payload) VALUES(?,?,?,?)','scope-a',3,null,'null version'],",
+    "  ]);",
+    "  const receipts=await query('SELECT seq,scope,uv,xv FROM '+stable+' ORDER BY seq');",
+    "  check(receipts.length===3,'fixture receipt count');",
+    "  const [a,b,n]=receipts;",
+    "  const safeVersion=v=>Number.isSafeInteger(v)&&v>0;",
+    "  const read=async(principal,ref,offset)=>{",
+    "    if(!safeVersion(ref.seq)||!safeVersion(ref.uv)||(ref.xv!==null&&!safeVersion(ref.xv))||!Number.isSafeInteger(offset)||offset<0)return [];",
+    "    return query('SELECT length(CAST(payload AS BLOB)) AS total,hex(substr(CAST(payload AS BLOB),?,?)) AS hex FROM '+stable+' s WHERE s.seq=? AND s.scope=? AND s.uv=? AND s.xv IS ? AND EXISTS(SELECT 1 FROM '+grants+' g WHERE g.principal=? AND g.scope=s.scope) AND ?<length(CAST(payload AS BLOB))',offset+1,chunkSize,ref.seq,ref.scope,ref.uv,ref.xv,principal,offset);",
+    "  };",
+    "  const cases=[];",
+    "  for(const [label,principal,ref,offset,allowed] of [",
+    "    ['exact','reader-a',a,0,true],['other-principal','reader-b',a,0,false],",
+    "    ['unknown-principal','unknown',a,0,false],['other-scope-row','reader-a',b,0,false],",
+    "    ['forged-scope','reader-b',{...a,scope:'scope-b'},0,false],",
+    "    ['wrong-user-version','reader-a',{...a,uv:3},0,false],",
+    "    ['wrong-x-version','reader-a',{...a,xv:4},0,false],",
+    "    ['wrong-null-version','reader-a',{...a,xv:null},0,false],",
+    "    ['exact-null','reader-a',n,0,true],['null-to-number','reader-a',{...n,xv:2},0,false],",
+    "    ['at-end','reader-a',a,raw.length,false],['past-end','reader-a',a,raw.length+1,false],",
+    "    ['negative-offset','reader-a',a,-1,false],['fractional-offset','reader-a',a,0.5,false],",
+    "    ['unsafe-seq','reader-a',{...a,seq:Number.MAX_SAFE_INTEGER+1},0,false],",
+    "  ]){",
+    "    const rows=await read(principal,ref,offset);check(rows.length===(allowed?1:0),label);cases.push([label,rows.length]);",
+    "  }",
+    "  let offset=0,hex='',reads=0,maxWireBytes=0;",
+    "  while(offset<raw.length){",
+    "    const rows=await read('reader-a',a,offset);check(rows.length===1,'chunk receipt');",
+    "    const row=rows[0],n=row.hex.length/2;",
+    "    check(row.total===raw.length&&n===Math.min(chunkSize,raw.length-offset),'exact chunk size');",
+    "    check(/^(?:[0-9A-F]{2})+$/.test(row.hex),'hex shape');",
+    "    const next=offset+n,wireBytes=enc.encode(JSON.stringify({ref:a,offset,total:row.total,hex:row.hex,nextOffset:next<row.total?next:null})).byteLength;",
+    "    check(wireBytes<=limit,'chunk envelope');hex+=row.hex;maxWireBytes=Math.max(maxWireBytes,wireBytes);reads++;offset=next;",
+    "  }",
+    "  check(hex===Array.from(raw,b=>b.toString(16).padStart(2,'0')).join('').toUpperCase(),'lossless raw recovery');",
+    "  await batch([['DELETE FROM '+grants+' WHERE principal=? AND scope=?','reader-a','scope-a']]);",
+    "  const revoked=await read('reader-a',a,chunkSize);check(revoked.length===0,'recheck grant each continuation');",
+    "  await batch([['INSERT INTO '+grants+' VALUES(?,?)','reader-a','scope-a'],['DELETE FROM '+stable+' WHERE seq IN (?,?)',a.seq,n.seq],['INSERT INTO '+stable+'(scope,uv,xv,payload) VALUES(?,?,?,?)','scope-a',1,2,'replacement']]);",
+    "  const replacement=(await query('SELECT seq,scope,uv,xv FROM '+stable+' WHERE scope=? AND uv=? AND xv IS ?','scope-a',1,2))[0];",
+    "  check(replacement.seq>a.seq&&replacement.seq>n.seq,'trusted allocator does not reuse deleted sequence');",
+    "  check((await read('reader-a',a,0)).length===0,'deleted stable receipt cannot retarget');",
+    "  check((await read('reader-a',n,0)).length===0,'deleted maximum receipt stays unavailable');",
+    "  check((await read('reader-a',replacement,0)).length===1,'new receipt works');",
+    "  check((await query('PRAGMA integrity_check')).every(r=>Object.values(r).includes('ok')),'integrity');",
+    "  return {cases,legacyReused:true,revoked:true,staleRejected:true,rawBytes:raw.length,reads,maxWireBytes,checks,productionRowsScanned:0};",
+    "}",
     "async function probeRawActorChunks(db) {",
     "  const t='u04rc_history', encoder=new TextEncoder(), limit=48*1024;",
     "  const batch=async entries=>{",
@@ -1319,6 +1393,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const actorReadEnvelope = await probeActorReadEnvelope(db);",
     "  const rawActorChunks = await probeRawActorChunks(db);",
     "  const boundedActorList = await probeBoundedActorList(db);",
+    "  const boundedActorReference = await probeBoundedActorReference(db);",
     "  // Exhaustion is terminal for this disposable fixture. Explicit RAISE(ABORT)",
     "  // must not be weakened by an outer OR IGNORE or OR FAIL statement.",
     "  const allocatorOut = [];",
@@ -1340,7 +1415,7 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  const missingFailed = await batchFailed([db.prepare(\"UPDATE OR IGNORE u04a_x_users SET x_name='after-missing' WHERE id='u04a-x'\")]);",
     "  const missing = { failed: missingFailed, versions: await getVersions(), name: (await all(db, sourceSql, ['admin-1']))[0]?.x_name, rows: (await all(db, 'SELECT n FROM u04a_actor_sequence')).length };",
     "  const allocator = { fractionalRejected, oldVersions, atMaxSeq, maxToken, allocatorOut, overflowBatch, missing };",
-    "return { cases: casesOut, blobCanonicalJson: blobCase?.sourceJson ?? null, blobJson1FixtureMatches, json1, json1Error, staleChanges, staleCount, rollbackFailed, rollbackCount, abandonedCount, successRef, fenceOut, positive, interleaving, interleavingFence, interleavingFailure, interleavingFailureFence, immutableHistory, immutableHistoryFailureOut, immutableHistoryLifecycle, cleanupRace: { noFk: cleanupNoFk, fk: cleanupFk }, reader, leaseLifecycle, leaseOrphan, leaseExpiry, lateRollback, allocator, metrics, backfill, pendingBackfill, pendingScale, revisionIntegrity, bulkAllocator, protectedSequence, legacyActorImport, foldedAllocator, authReturning, retentionFanout, nullableHistoryRef, actorReadEnvelope, rawActorChunks, boundedActorList };",
+    "return { cases: casesOut, blobCanonicalJson: blobCase?.sourceJson ?? null, blobJson1FixtureMatches, json1, json1Error, staleChanges, staleCount, rollbackFailed, rollbackCount, abandonedCount, successRef, fenceOut, positive, interleaving, interleavingFence, interleavingFailure, interleavingFailureFence, immutableHistory, immutableHistoryFailureOut, immutableHistoryLifecycle, cleanupRace: { noFk: cleanupNoFk, fk: cleanupFk }, reader, leaseLifecycle, leaseOrphan, leaseExpiry, lateRollback, allocator, metrics, backfill, pendingBackfill, pendingScale, revisionIntegrity, bulkAllocator, protectedSequence, legacyActorImport, foldedAllocator, authReturning, retentionFanout, nullableHistoryRef, actorReadEnvelope, rawActorChunks, boundedActorList, boundedActorReference };",
     "}",
     "export default {",
     "  async fetch(request, env) {",
@@ -1702,6 +1777,20 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     assert.equal(boundedActorList.pages.reduce((n,p)=>n+p.count,0),22);
     assert.ok(boundedActorList.legacyPageBytes>48*1024);
     assert.ok(boundedActorList.pages.every(p=>p.count>0&&p.count<=4&&Number.isSafeInteger(p.wireBytes)&&p.wireBytes<=48*1024&&Number.isSafeInteger(p.providerBytes)&&p.providerBytes<=48*1024));
+
+    const boundedActorReference = body.boundedActorReference;
+    console.log('U04BR_SCOPED_ACTOR_REFERENCE ' + JSON.stringify(boundedActorReference));
+    assert.equal(boundedActorReference.productionRowsScanned,0);
+    assert.equal(boundedActorReference.legacyReused,true);
+    assert.equal(boundedActorReference.revoked,true);
+    assert.equal(boundedActorReference.staleRejected,true);
+    assert.equal(boundedActorReference.cases.length,15);
+    assert.deepEqual(boundedActorReference.cases.filter(c=>c[1]===1).map(c=>c[0]),['exact','exact-null']);
+    assert.ok(boundedActorReference.cases.every(c=>c[1]===0||c[1]===1));
+    assert.equal(boundedActorReference.rawBytes,21005);
+    assert.equal(boundedActorReference.reads,6);
+    assert.ok(boundedActorReference.maxWireBytes<=48*1024);
+    assert.equal(boundedActorReference.checks,80);
 
     assert.equal(rawActorChunks.cases.length,24);
     assert.equal(new Set(rawActorChunks.cases.map(c=>c.id+'/'+c.size)).size,24);
