@@ -10,6 +10,7 @@ import {
   captureSpreadsheetClipboard,
   captureSpreadsheetDataTransfer,
   planCapturedSpreadsheetPaste,
+  diagnoseCapturedSpreadsheetPaste,
 } from "../.test-dist/apps/ops/src/routes/admin/spreadsheetGridKeyboard.js";
 
 test("MIG-0737 U01: arrow/home/end navigation clamps to visible grid", () => {
@@ -699,4 +700,117 @@ test("MIG-0737 U01 captured paste bridge: retired, invalid and malformed inputs 
       return [["A"]];
     }, cols, focus, 1, true, () => live), { kind: "retired" });
   }
+});
+
+test("MIG-0737 U01 clipboard format evidence: exact grids, raw inputs and CURRENT preview remain distinct", () => {
+  const columns = [{ name: "id", pk: 1, editable: false }, { name: "title", pk: 0, editable: true },
+    { name: "note", pk: 0, editable: true }, { name: "extra", pk: 0, editable: true }];
+  const cases = [
+    { plain: "a,b\tc", html: "", current: [["a", "b\tc"]],
+      alternatives: [{ format: "plain-tsv", grid: [["a,b", "c"]] }, { format: "plain-csv", grid: [["a", "b\tc"]] }] },
+    { plain: "a,b,c\td", html: "", current: [["a", "b", "c\td"]],
+      alternatives: [{ format: "plain-tsv", grid: [["a,b,c", "d"]] }, { format: "plain-csv", grid: [["a", "b", "c\td"]] }] },
+    { plain: "A\tB", html: "<table>different</table>", current: [["A", "B"]],
+      alternatives: [{ format: "plain-tsv", grid: [["A", "B"]] }, { format: "html", grid: [["B", "A"]] }] },
+    { plain: "\uFEFFA\r\n\r\nB\r\n", html: "", current: [["A"], ["B"]],
+      alternatives: [{ format: "plain-tsv", grid: [["\uFEFFA"], [""], ["B"], [""]] }] },
+    { plain: "\"A\r\nB\"\tC", html: "", current: [["A\nB", "C"]],
+      alternatives: [{ format: "plain-tsv", grid: [["A\r\nB", "C"]] }] },
+    { plain: "title\tTITLE\nA\tB", html: "<table>dup</table>", current: [["title", "TITLE"], ["A", "B"]],
+      alternatives: [{ format: "plain-tsv", grid: [["title", "TITLE"], ["A", "B"]] }, { format: "html", grid: [["A", "B"]] }] },
+    { plain: "x", html: "", current: [["x"]], alternatives: [] },
+    { plain: "x", html: "<table>x</table>", current: [["x"]],
+      alternatives: [{ format: "plain-tsv", grid: [["x"]] }, { format: "plain-csv", grid: [["x"]] }, { format: "html", grid: [["x"]] }] },
+    { plain: "\n", html: "", current: [], alternatives: [{ format: "plain-tsv", grid: [[]] }] },
+    { plain: "A\tB", html: "", current: [["A", "B"]], alternatives: [{ format: "plain-tsv", grid: [["A"], ["B"]] }] },
+  ];
+  for (const fixture of cases) {
+    for (const row of [0, 1]) for (const col of [0, 1, 2, 3]) {
+      const capture = Object.freeze({ kind: "captured", plain: fixture.plain, html: fixture.html });
+      const focus = { row, col };
+      const before = JSON.stringify(fixture);
+      let calls = 0;
+      const actual = diagnoseCapturedSpreadsheetPaste(capture, (plain, html) => {
+        calls++;
+        assert.deepEqual([plain, html], [fixture.plain, fixture.html]);
+        return fixture;
+      }, columns, focus, 2, true, () => true);
+      assert.equal(actual.kind, "diagnosed");
+      assert.equal(calls, 1);
+      assert.deepEqual(actual.raw, { plain: fixture.plain, html: fixture.html });
+      assert.deepEqual(actual.preview, planSpreadsheetClipboardPaste(fixture.plain, fixture.current, columns, focus, 2, true));
+      const expected = new Map();
+      for (const item of [{ format: "current", grid: fixture.current }, ...fixture.alternatives]) {
+        const key = JSON.stringify(item.grid);
+        if (!expected.has(key)) expected.set(key, { formats: [], grid: item.grid });
+        expected.get(key).formats.push(item.format);
+      }
+      assert.deepEqual(actual.interpretations, [...expected.values()]);
+      assert.equal(actual.comparison, !fixture.alternatives.length ? "uncompared" : expected.size === 1 ? "agree" : "ambiguous");
+      assert.equal(JSON.stringify(fixture), before);
+    }
+  }
+  const duplicate = cases[5];
+  const result = diagnoseCapturedSpreadsheetPaste({ kind: "captured", plain: duplicate.plain, html: duplicate.html },
+    () => duplicate, columns, { row: 0, col: 1 }, 2, true, () => true);
+  assert.equal(result.preview.hasDuplicateTargets, true);
+  assert.equal(result.comparison, "ambiguous");
+});
+
+test("MIG-0737 U01 clipboard format evidence: malformed grids and stale receipts cannot produce diagnostics", () => {
+  const columns = [{ name: "title", pk: 0, editable: true }];
+  const capture = { kind: "captured", plain: "x", html: "<table>x</table>" };
+  const focus = { row: 0, col: 0 };
+  const run = (parse, live = () => true, raw = capture, at = focus, editable = true) =>
+    diagnoseCapturedSpreadsheetPaste(raw, parse, columns, at, 1, editable, live);
+  let unexpectedCalls = 0;
+  const forbidden = () => { unexpectedCalls++; throw Error("unexpected parser call"); };
+  assert.deepEqual(run(forbidden, () => false), { kind: "retired" });
+  assert.deepEqual(run(forbidden, () => true, { kind: "empty" }), { kind: "not-captured", capture: "empty" });
+  assert.deepEqual(run(forbidden, () => true, capture, { row: 1, col: 0 }), { kind: "invalid" });
+  assert.deepEqual(run(forbidden, () => true, capture, focus, false), { kind: "invalid" });
+  assert.equal(unexpectedCalls, 0);
+  const current = [["x"]];
+  const alternative = { format: "plain-tsv", grid: [["x"]] };
+  const inherited = Array(1);
+  Object.setPrototypeOf(inherited, Object.assign(Object.create(Array.prototype), { 0: ["x"] }));
+  for (const result of [null, {}, { current }, { current: null, alternatives: [] },
+    { current: Array(1), alternatives: [] }, { current: inherited, alternatives: [] },
+    { current: [Array(1)], alternatives: [] }, { current: [[1]], alternatives: [] },
+    { current, alternatives: null }, { current, alternatives: Array(1) },
+    { current, alternatives: [null] }, { current, alternatives: [{ format: "guess", grid: current }] },
+    { current, alternatives: [alternative, alternative] },
+    { current, alternatives: Array(4).fill(alternative) },
+    { current, alternatives: [{ format: "html", grid: [Array(1)] }] },
+    { current, alternatives: [{ format: "html", grid: [["x", null]] }] },
+    { current, alternatives: [{ format: "html" }] },
+    { current, alternatives: [Object.create(alternative)] }]) {
+    assert.deepEqual(run(() => result), { kind: "parse-failed" });
+  }
+  assert.deepEqual(run(() => ({ current, alternatives: [{ format: "html", grid: current }] }),
+    () => true, { kind: "captured", plain: "x", html: "" }), { kind: "parse-failed" });
+  assert.deepEqual(run(() => ({ current, alternatives: [alternative] }),
+    () => true, { kind: "captured", plain: "", html: "<table>x</table>" }), { kind: "parse-failed" });
+  assert.deepEqual(run(() => { throw Error("bad parser"); }), { kind: "parse-failed" });
+  let live = true;
+  assert.deepEqual(run(() => { live = false; return { current, alternatives: [alternative] }; }, () => live), { kind: "retired" });
+  live = true;
+  const late = { format: "plain-tsv", get grid() { live = false; return [["x"]]; } };
+  assert.deepEqual(run(() => ({ current, alternatives: [late] }), () => live), { kind: "retired" });
+
+  const first = ["x"];
+  Object.defineProperty(first, Symbol.iterator, { value: function* () { yield "invented"; } });
+  const grid = [first];
+  Object.defineProperty(grid, Symbol.iterator, { value: function* () { yield ["invented"]; } });
+  const altGrid = [["y"]];
+  const raw = { ...capture };
+  const result = run(() => ({ current: grid, alternatives: [{ format: "html", grid: altGrid }] }), () => true, raw);
+  first[0] = "changed";
+  altGrid[0][0] = "changed";
+  raw.plain = "changed";
+  assert.equal(result.kind, "diagnosed");
+  assert.deepEqual(result.interpretations, [
+    { formats: ["current"], grid: [["x"]] }, { formats: ["html"], grid: [["y"]] },
+  ]);
+  assert.deepEqual(result.raw, { plain: "x", html: "<table>x</table>" });
 });

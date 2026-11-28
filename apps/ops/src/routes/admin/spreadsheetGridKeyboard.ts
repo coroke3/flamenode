@@ -459,3 +459,114 @@ export function planCapturedSpreadsheetPaste(
     return { kind: isCurrent() ? "parse-failed" : "retired" };
   }
 }
+
+type ClipboardEvidenceFormat = "plain-tsv" | "plain-csv" | "html";
+type ClipboardEvidenceInput = {
+  current: ReadonlyArray<ReadonlyArray<string>>;
+  alternatives: ReadonlyArray<{
+    format: ClipboardEvidenceFormat;
+    grid: ReadonlyArray<ReadonlyArray<string>>;
+  }>;
+};
+type ClipboardEvidenceGroup = {
+  formats: Array<"current" | ClipboardEvidenceFormat>;
+  grid: string[][];
+};
+type CapturedPasteEvidence =
+  | Exclude<CapturedPastePlan, { kind: "planned" }>
+  | {
+      kind: "diagnosed";
+      raw: { plain: string; html: string };
+      preview: ClipboardPastePlan;
+      comparison: "uncompared" | "agree" | "ambiguous";
+      interpretations: ClipboardEvidenceGroup[];
+    };
+
+/**
+ * Record explicit alternative interpretations from the trusted shared parser.
+ * Keep CURRENT's preview unchanged. Even agreement is not format provenance,
+ * destination identity, authority, or permission to dispatch any write.
+ * Never infer alternatives, pick a winner, or re-read the clipboard here.
+ */
+export function diagnoseCapturedSpreadsheetPaste(
+  capture: ClipboardCapture,
+  parse: (plain: string, html: string) => ClipboardEvidenceInput,
+  columns: ReadonlyArray<PasteColumn>,
+  focus: GridCell,
+  rowCount: number,
+  tableEditable: boolean,
+  isCurrent: () => boolean,
+): CapturedPasteEvidence {
+  if (!isCurrent()) return { kind: "retired" };
+  const stable = capture.kind === "captured"
+    ? { kind: "captured" as const, plain: capture.plain, html: capture.html }
+    : capture;
+  const evidence: { groups?: ClipboardEvidenceGroup[]; compared?: boolean } = {};
+  const fail = () => { throw new Error("clipboard_format_evidence_invalid"); };
+  // Snapshot dense own indexed strings, not the parser's array iterator.
+  const copyGrid = (value: unknown): string[][] => {
+    if (!Array.isArray(value)) throw new Error("clipboard_format_evidence_invalid");
+    const grid: string[][] = [];
+    for (let r = 0; r < value.length; r++) {
+      if (!Object.hasOwn(value, r)) fail();
+      const line: unknown = value[r];
+      if (!Array.isArray(line)) throw new Error("clipboard_format_evidence_invalid");
+      const cells: string[] = [];
+      for (let c = 0; c < line.length; c++) {
+        if (!Object.hasOwn(line, c)) fail();
+        const cell: unknown = line[c];
+        if (typeof cell !== "string") throw new Error("clipboard_format_evidence_invalid");
+        cells.push(cell);
+      }
+      grid.push(cells);
+    }
+    return grid;
+  };
+  const sameGrid = (a: string[][], b: string[][]): boolean =>
+    a.length === b.length && a.every((line, r) =>
+      line.length === b[r].length && line.every((cell, c) => cell === b[r][c]));
+
+  const projected = planCapturedSpreadsheetPaste(stable, (plain, html) => {
+    if (typeof plain !== "string" || typeof html !== "string") fail();
+    const result = parse(plain, html);
+    if (!isCurrent()) return [];
+    if (!result || typeof result !== "object" ||
+        !Object.hasOwn(result, "current") || !Object.hasOwn(result, "alternatives")) fail();
+    const current = copyGrid(result.current);
+    const alternatives = result.alternatives;
+    // At most one explicit grid per known format; no inferred parser result.
+    if (!Array.isArray(alternatives) || alternatives.length > 3) fail();
+    const groups: ClipboardEvidenceGroup[] = [{ formats: ["current"], grid: current }];
+    const seen = new Set<ClipboardEvidenceFormat>();
+    for (let i = 0; i < alternatives.length; i++) {
+      if (!isCurrent()) return [];
+      if (!Object.hasOwn(alternatives, i)) fail();
+      const entry = alternatives[i];
+      if (!entry || typeof entry !== "object" ||
+          !Object.hasOwn(entry, "format") || !Object.hasOwn(entry, "grid")) fail();
+      const format = entry.format;
+      if ((format !== "plain-tsv" && format !== "plain-csv" && format !== "html") ||
+          seen.has(format) || !(format === "html" ? html.length : plain.length)) fail();
+      seen.add(format);
+      const grid = copyGrid(entry.grid);
+      const existing = groups.find(group => sameGrid(group.grid, grid));
+      if (existing) existing.formats.push(format);
+      else groups.push({ formats: [format], grid });
+    }
+    if (!isCurrent()) return [];
+    evidence.groups = groups;
+    evidence.compared = alternatives.length > 0;
+    return current;
+  }, columns, focus, rowCount, tableEditable, isCurrent);
+
+  if (projected.kind !== "planned") return projected;
+  if (!isCurrent()) return { kind: "retired" };
+  if (stable.kind !== "captured" || !evidence.groups) return { kind: "parse-failed" };
+  return {
+    kind: "diagnosed",
+    raw: { plain: stable.plain, html: stable.html },
+    preview: projected.plan,
+    comparison: !evidence.compared ? "uncompared" : evidence.groups.length === 1 ? "agree" : "ambiguous",
+    interpretations: evidence.groups,
+  };
+}
