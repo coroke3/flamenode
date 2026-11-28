@@ -752,11 +752,10 @@ const REJECTION_TRIM_CHARS = "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u
 
 
 /**
- * Candidate-only staff authority fast path. Bound the number of rows delivered
- * to JS and the size of each permission payload. If the bound is exceeded,
- * use the canonical resolver rather than infer denial or select a different X
- * from a truncated set. This compatibility fallback does not meet S3 and must
- * be resolved before mount. No authorization or strict audit check is skipped.
+ * Candidate-only staff authority fast path. Bounds are eligibility checks,
+ * never authorization limits. Any nonordinary storage or overflow delegates
+ * to the canonical decoded membership and permission resolver. The fallback
+ * does not meet S3 and must be resolved before mount.
  */
 const MAX_XID_REVIEW_AUTHORIZATION_ROWS = 128;
 const MAX_XID_REVIEW_PERMISSION_BYTES = 8192;
@@ -770,30 +769,62 @@ type XIdReviewAuthorityRow = {
   oversized: number;
 };
 
-/** Reusable bounded query; explicit aliases permit a host to embed its SQL. */
+/** Return exactly one nullable payload. NULL is fallback, [] is an empty safe set. */
 export function createXIdLinkReviewAuthorityQuery(db: ServerCoreDb, userId: string) {
-  return db.selectDistinct({
-    x_user_id: eventStaff.x_user_id,
-    permission_preset: eventStaff.permission_preset,
-    custom_permission_keys_json: sql<string | null>`CASE
-      WHEN ${eventStaff.permission_preset} = 'custom'
-      AND length(CAST(${eventStaff.custom_permission_keys_json} AS BLOB)) <= ${MAX_XID_REVIEW_PERMISSION_BYTES}
-      THEN ${eventStaff.custom_permission_keys_json}
-      ELSE NULL END`.as("custom_permission_keys_json"),
-    oversized: sql<number>`CASE
-      WHEN ${eventStaff.permission_preset} = 'custom'
-      AND length(CAST(${eventStaff.custom_permission_keys_json} AS BLOB)) > ${MAX_XID_REVIEW_PERMISSION_BYTES}
-      THEN 1 ELSE 0 END`.as("oversized"),
-  }).from(eventStaff)
-    .where(sql`${eventStaff.x_user_id} IN (
-      SELECT trim(${xUserAccountLinks.x_user_id}, ${REJECTION_TRIM_CHARS})
-      FROM ${xUserAccountLinks}
-      INNER JOIN ${xUsers} ON ${xUsers.id} = ${xUserAccountLinks.x_user_id}
-      WHERE ${xUserAccountLinks.auth_user_id} = ${userId}
-        AND ${xUsers.approval_status} = 'approved'
-        AND trim(${xUserAccountLinks.x_user_id}, ${REJECTION_TRIM_CHARS}) <> ''
-    )`)
-    .limit(MAX_XID_REVIEW_AUTHORIZATION_ROWS + 1);
+  // SQL trim is not equivalent to trimming a provider-decoded TEXT value.
+  // Fast membership therefore requires raw ordinary ASCII for every approved
+  // linked ID. Legacy values (including valid whitespace IDs) are not denied.
+  // Reject BLOB/unsafe text before invoking SQLite JSON constructors.
+  const customTextOk = sql`typeof(s.custom_permission_keys_json)='text'
+    AND length(CAST(s.custom_permission_keys_json AS BLOB)) <= ${MAX_XID_REVIEW_PERMISSION_BYTES}
+    AND length(CAST(s.custom_permission_keys_json AS BLOB))=length(s.custom_permission_keys_json)
+    AND instr(CAST(s.custom_permission_keys_json AS BLOB),X'00')=0
+    AND s.custom_permission_keys_json NOT GLOB '*[^ -~]*'`;
+  return db.select({ payload: sql<string | null>`payload` }).from(sql`(
+    WITH linked AS MATERIALIZED (
+      SELECT l.x_user_id AS id FROM ${xUserAccountLinks} AS l
+      INNER JOIN ${xUsers} AS x ON x.id=l.x_user_id
+      WHERE l.auth_user_id=${userId} AND x.approval_status='approved'
+      LIMIT ${MAX_XID_REVIEW_AUTHORIZATION_ROWS + 1}
+    ), link_gate AS MATERIALIZED (
+      SELECT COUNT(*) <= ${MAX_XID_REVIEW_AUTHORIZATION_ROWS} AND COALESCE(MIN(CASE
+        WHEN typeof(id)='text' AND length(id) BETWEEN 1 AND 15
+          AND length(CAST(id AS BLOB))=length(id)
+          AND instr(CAST(id AS BLOB),X'00')=0 AND id NOT GLOB '*[^a-zA-Z0-9_]*'
+        THEN 1 ELSE 0 END),1)=1 AS ok FROM linked
+    ), staff_rows AS MATERIALIZED (
+      SELECT DISTINCT s.x_user_id AS x_user_id,
+        CASE WHEN typeof(s.permission_preset)='text'
+          AND length(CAST(s.permission_preset AS BLOB))<=32
+          AND length(CAST(s.permission_preset AS BLOB))=length(s.permission_preset)
+          AND instr(CAST(s.permission_preset AS BLOB),X'00')=0
+          AND s.permission_preset NOT GLOB '*[^a-z_]*'
+          THEN s.permission_preset ELSE NULL END AS permission_preset,
+        CASE WHEN s.permission_preset='custom' COLLATE BINARY AND ${customTextOk}
+          THEN s.custom_permission_keys_json ELSE NULL END AS custom_permission_keys_json,
+        CASE WHEN s.permission_preset='custom' COLLATE BINARY AND s.custom_permission_keys_json IS NOT NULL
+          THEN length(CAST(s.custom_permission_keys_json AS BLOB)) ELSE 0 END AS custom_bytes,
+        CASE WHEN s.permission_preset='custom' COLLATE BINARY AND s.custom_permission_keys_json IS NOT NULL
+          AND NOT (${customTextOk}) THEN 1 ELSE 0 END AS oversized
+      FROM link_gate g CROSS JOIN linked l CROSS JOIN ${eventStaff} AS s
+      WHERE g.ok=1 AND s.x_user_id=l.id COLLATE BINARY
+      LIMIT ${MAX_XID_REVIEW_AUTHORIZATION_ROWS + 1}
+    ), staff_gate AS MATERIALIZED (
+      SELECT COUNT(*) <= ${MAX_XID_REVIEW_AUTHORIZATION_ROWS} AND COALESCE(MIN(CASE
+        WHEN permission_preset IS NOT NULL AND oversized=0 THEN 1 ELSE 0 END),1)=1
+        AND COALESCE(SUM(custom_bytes),0) <= ${MAX_XID_REVIEW_PERMISSION_BYTES} AS ok
+      FROM staff_rows
+    ), authority_payload AS MATERIALIZED (
+      SELECT CASE WHEN l.ok=1 AND s.ok=1 THEN (
+        SELECT json_group_array(json_object(
+          'x_user_id', x_user_id, 'permission_preset', permission_preset,
+          'custom_permission_keys_json', custom_permission_keys_json, 'oversized', 0
+        )) FROM staff_rows
+      ) ELSE NULL END AS payload FROM link_gate l CROSS JOIN staff_gate s
+    )
+    SELECT CASE WHEN length(CAST(payload AS BLOB)) <= ${MAX_XID_REVIEW_AUTHORIZATION_RECEIPT_BYTES}
+      THEN payload ELSE NULL END AS payload FROM authority_payload
+  ) AS review_authority_receipt`);
 }
 
 function resolveXIdReviewAuthorityRows(
@@ -846,7 +877,8 @@ export async function resolveXIdLinkRequestAuthorizationCandidate(
 ): Promise<XAuthorizationEvidence> {
   if (user.role === "admin") return { allowed: true, actorXUserId: null };
   const rows = await createXIdLinkReviewAuthorityQuery(db, user.id);
-  return resolveXIdReviewAuthorityRows(user, rows) ??
+  if (rows.length !== 1) throw new Error("Invalid X ID review authority row count");
+  return resolveXIdLinkReviewAuthorityReceipt(user, rows[0].payload) ??
     resolveXIdLinkRequestAuthorization(db, user);
 }
 

@@ -269,7 +269,7 @@ test("SA-090/091 T08 middleware carries the exact authorizing X identity and den
 
 import { notificationOutbox } from "@flamenode/db/schema";
 import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
-import { createXIdLinkRejectionNotificationPorts, createXIdLinkRejectionSnapshotPorts, executeXIdLinkRejection, planXIdLinkRejection, resolveXIdLinkRequestAuthorizationCandidate, resolveXIdLinkReviewAuthorityReceipt } from "@flamenode/server-core/xid/linkRequestReview";
+import { createXIdLinkRejectionNotificationPorts, createXIdLinkRejectionSnapshotPorts, createXIdLinkReviewAuthorityQuery, executeXIdLinkRejection, planXIdLinkRejection, resolveXIdLinkRequestAuthorizationCandidate, resolveXIdLinkReviewAuthorityReceipt } from "@flamenode/server-core/xid/linkRequestReview";
 
 // Exercise the actual shared plan and atomic audit implementation against the
 // migrated schema. These are deliberately synthetic outbox envelopes: payload
@@ -1246,5 +1246,111 @@ test("SA-091 combined guard aggregate overflow falls back to full canonical auth
     assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='overflow-request'").get().status, "rejected");
   } finally {
     sqlite.close();
+  }
+});
+
+test("SA-091 authority receipt gates raw legacy links and JSON storage before aggregation", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const user = { id: "u_multi", role: "user", active_x_user_id: "x_m1" };
+    insert(sqlite, "event_staff", {
+      id: "legacy-guard-staff", event_id: "ev2", x_user_id: "x_m1",
+      display_name: "Fixture", permission_preset: "custom", custom_permission_keys_json: '["xid.link_requests"]',
+    });
+    const raw = async () => {
+      const rows = await createXIdLinkReviewAuthorityQuery(db, user.id);
+      assert.equal(rows.length, 1);
+      return rows[0].payload;
+    };
+    const parity = async (fallback) => {
+      const payload = await raw();
+      assert.equal(payload === null, fallback);
+      const canonical = await authorizeXIdLinkRequestReview(db, user);
+      const before = d1.stats.reads;
+      assert.deepEqual(await resolveXIdLinkRequestAuthorizationCandidate(db, user),
+        { allowed: canonical.allowed, actorXUserId: canonical.actorXUserId });
+      assert.equal(d1.stats.reads - before, fallback ? 3 : 1);
+    };
+    const putCustom = (value) => sqlite.prepare("UPDATE event_staff SET custom_permission_keys_json=? WHERE id='legacy-guard-staff'").run(value);
+    await parity(false);
+    for (const bytes of [8191, 8192, 8193]) {
+      const base = '["xid.link_requests"]';
+      putCustom(base + " ".repeat(bytes - base.length));
+      await parity(bytes > 8192);
+    }
+    for (const bad of [Buffer.from('["xid.link_requests"]'), '["xid.link_requests","é"]', '["xid.link_requests"]\u0000']) {
+      putCustom(bad);
+      await parity(true);
+    }
+    putCustom('["xid.link_requests"]');
+    // Preserve legacy semantics even for identifiers the native adapter
+    // decodes differently: compare with actual canonical resolver, not a
+    // hard-coded interpretation of invalid UTF-8 or embedded NUL.
+    for (const hex of ["20786d", "786d007461696c", "786dff", "efbbbf786d"]) {
+      sqlite.exec("INSERT INTO x_users(id,x_name,approval_status) VALUES(CAST(X'" + hex + "' AS TEXT),'fixture','approved')");
+      sqlite.exec("INSERT INTO x_user_account_links(auth_user_id,x_user_id) VALUES('u_multi',CAST(X'" + hex + "' AS TEXT))");
+      await parity(true);
+      sqlite.exec("DELETE FROM x_user_account_links WHERE auth_user_id='u_multi' AND CAST(x_user_id AS BLOB)=X'" + hex + "'");
+      sqlite.exec("DELETE FROM x_users WHERE CAST(id AS BLOB)=X'" + hex + "'");
+    }
+    await parity(false);
+    assert.equal(d1.stats.batches, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SA-091 unsafe custom BLOB cannot supersede earlier combined identity/CostGuard denial", async () => {
+  for (const scenario of ["banned", "terms", "maintenance"]) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      insert(sqlite, "session", { sessionToken: "tok_legacy_gate", userId: "u_multi", expires: Date.now() + 3600000 });
+      insert(sqlite, "event_staff", {
+        id: "unsafe-custom", event_id: "ev2", x_user_id: "x_m1",
+        display_name: "Fixture", permission_preset: "custom",
+        custom_permission_keys_json: '["xid.link_requests"]',
+      });
+      sqlite.prepare("UPDATE event_staff SET custom_permission_keys_json=? WHERE id='unsafe-custom'").run(Buffer.from('["xid.link_requests"]'));
+      if (scenario === "banned") sqlite.exec("UPDATE user SET is_banned=1 WHERE id='u_multi'");
+      if (scenario === "terms") sqlite.exec("UPDATE user SET is_tos_accepted=0 WHERE id='u_multi'");
+      if (scenario === "maintenance") sqlite.exec("UPDATE system_settings SET operation_mode='maintenance' WHERE id='default'");
+      insert(sqlite, "x_identity_requests", {
+        id: "legacy-gate-request", request_type: "new_link", requested_by_auth_user_id: "u_owner",
+        requested_x_id: "candidate", status: "pending", requested_at: 10, updated_at: 10,
+      });
+      const results = [];
+      for (const combined of [false, true]) {
+        const d1 = atomicD1(sqlite);
+        const app = new Hono();
+        let wakes = 0;
+        app.route("/api/xid", createXIdLinkRejectionHostRoutes(
+          combined ? createXIdLinkRejectionCombinedGuard() : xidWriteStack(), async () => {
+            wakes++;
+            throw new Error("unexpected wake");
+          },
+        ));
+        const site = "https://app.flamenode.example";
+        const response = await app.request(site + "/api/xid/link-requests/legacy-gate-request/reject", {
+          method: "POST", headers: { Origin: site, Cookie: "__Secure-authjs.session-token=tok_legacy_gate", "Content-Type": "application/json" },
+          body: "{}",
+        }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
+        assert.equal(response.status, scenario === "maintenance" ? 503 : 403, scenario);
+        assert.equal(response.headers.get("cache-control"), "private, no-store");
+        results.push(await response.json());
+        assert.equal(d1.stats.reads, combined ? 2 : scenario === "maintenance" ? 3 : 2);
+        assert.equal(d1.stats.batches, 0);
+        assert.equal(wakes, 0);
+      }
+      assert.deepEqual(results[1], results[0], scenario + ": preserve earlier denial body");
+      assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='legacy-gate-request'").get().status, "pending");
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE target_id='legacy-gate-request'").get().n, 0);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 0);
+    } finally {
+      sqlite.close();
+    }
   }
 });

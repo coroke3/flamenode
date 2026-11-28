@@ -7,7 +7,6 @@ import type { QueueWakeHost } from "@flamenode/server-core/ports";
 import {
   createXIdLinkRejectionSnapshotPorts,
   createXIdLinkReviewAuthorityQuery,
-  MAX_XID_REVIEW_AUTHORIZATION_RECEIPT_BYTES,
   resolveXIdLinkReviewAuthorityReceipt,
   executeXIdLinkRejection,
   resolveXIdLinkRequestAuthorizationCandidate,
@@ -268,21 +267,13 @@ export function createXIdLinkRejectionCombinedGuard(
         // before transport, including JSON escaping overhead, not just row count.
         const authority = user.role === "admin"
           ? null : createXIdLinkReviewAuthorityQuery(c.get("db"), user.id).toSQL();
+        // The shared query already materializes and gates the raw projection
+        // before JSON construction, returning a nullable bounded payload.
         const authorityCtes = authority ? `,
-          review_authority_rows AS (${authority.sql}),
-          review_authority_payload AS (
-            SELECT json_group_array(json_object(
-              'x_user_id', x_user_id,
-              'permission_preset', permission_preset,
-              'custom_permission_keys_json', custom_permission_keys_json,
-              'oversized', oversized
-            )) AS payload FROM review_authority_rows
-          )` : "";
+          review_authority_payload AS MATERIALIZED (${authority.sql})` : "";
         const authorityColumn = authority
-          ? "(SELECT CASE WHEN length(CAST(payload AS BLOB)) <= ? THEN payload ELSE NULL END FROM review_authority_payload)"
-          : "'[]'";
-        const params = authority
-          ? [...authority.params, MAX_XID_REVIEW_AUTHORIZATION_RECEIPT_BYTES, user.id] : [user.id];
+          ? "(SELECT payload FROM review_authority_payload)" : "'[]'";
+        const params = authority ? [...authority.params, user.id] : [user.id];
         const row = await rawD1.prepare(`
           ${TERMS_REACCEPT_REQUIRED_CTE_SQL}${authorityCtes}
           SELECT ${XID_GUARD_COLUMNS_SQL}, ${authorityColumn} AS _review_authority_json
