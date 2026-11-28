@@ -197,7 +197,7 @@ export function assertOperationModeScannerSource(content, expectedSha = EXPECTED
 }
 
 
-export function benchmarkControlProvenance(response, operation) {
+export function benchmarkControlProvenance(response, operation, expectedBuild = null) {
   const headers = response?.headers;
   const workerBuild = headers?.get?.("x-bench-build");
   const ordinalText = headers?.get?.("x-bench-request");
@@ -208,6 +208,9 @@ export function benchmarkControlProvenance(response, operation) {
   const requestOrdinal = Number(ordinalText);
   if (!Number.isSafeInteger(requestOrdinal) || requestOrdinal < 1 || String(requestOrdinal) !== ordinalText) {
     throw new Error("benchmark " + operation + " missing canonical worker provenance");
+  }
+  if (expectedBuild !== null && workerBuild !== expectedBuild) {
+    throw new Error("benchmark " + operation + " unexpected worker generation");
   }
   return { workerBuild, requestOrdinal };
 }
@@ -2995,6 +2998,8 @@ async function createWranglerTarget(plan, opts) {
       timeoutMs: BENCHMARK_REQUEST_TIMEOUT_MS, label: "benchmark control " + method + " " + p,
     });
     assertWorkerRunning();
+    // A successful control response must belong to the currently selected build.
+    if (response.ok) benchmarkControlProvenance(response, "control " + method + " " + p, `b${build}`);
     return response;
   };
   try {
@@ -3099,7 +3104,7 @@ async function createWranglerTarget(plan, opts) {
     }, {
       timeoutMs: BENCHMARK_REQUEST_TIMEOUT_MS, label: "measured benchmark request",
     });
-    const requestProvenance = benchmarkControlProvenance(res, "measured benchmark request");
+    const requestProvenance = benchmarkControlProvenance(res, "measured benchmark request", `b${build}`);
     const buf = await res.arrayBuffer();
     const stopResult = requireInspectorResult(await call("Profiler.stop"), "Profiler.stop");
     const profileSummary = summarizeCpuProfile(stopResult.profile);

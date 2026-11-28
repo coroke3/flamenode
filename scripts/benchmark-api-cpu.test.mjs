@@ -72,6 +72,13 @@ test("MIG-0639 / #918: lazy operation-mode KV workload catalog has exact UTF-8 s
 test("MIG-0639: benchmark control provenance requires canonical Worker build and request ordinal", () => {
   const good = new Response("ok", { headers: { "x-bench-build": "b7", "x-bench-request": "7" } });
   assert.deepEqual(benchmarkControlProvenance(good, "seed"), { workerBuild: "b7", requestOrdinal: 7 });
+  assert.deepEqual(benchmarkControlProvenance(good, "seed", "b7"), { workerBuild: "b7", requestOrdinal: 7 });
+  // Canonical but stale/future generations must not certify control or measured requests.
+  for (const operation of ["control PUT /__bench/r2", "control POST /__bench/script", "measured benchmark request"]) {
+    for (const expected of ["b6", "b8", "b0"]) {
+      assert.throws(() => benchmarkControlProvenance(good, operation, expected), /unexpected worker generation/);
+    }
+  }
   const invalid = [
     { "x-bench-request": "1" },
     { "x-bench-build": "", "x-bench-request": "1" },
