@@ -4,7 +4,8 @@
  * Read-only and aggregate-only: never emit user IDs, selected X IDs, or tokens.
  *
  * LOCAL:  node scripts/check-sec-726-active-x.mjs --database=<local-sqlite-path>
- * REMOTE: node scripts/check-sec-726-active-x.mjs --remote
+ * REMOTE: FLAMENODE_D1_DATABASE_ID=<uuid> node scripts/check-sec-726-active-x.mjs --remote
+ * CLOUDFLARE_D1_DATABASE_ID is the existing fallback environment variable.
  * Remote access needs separately authorized read-only D1 preflight credentials;
  * this script does not authorize or initiate any production migration/repair.
  *
@@ -17,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import process from "node:process";
 import { DatabaseSync } from "node:sqlite";
 import {
-  assertRemoteD1Configured,
+  readEnvD1DatabaseId,
   runRemoteD1File,
 } from "./remote-d1-utils.mjs";
 
@@ -42,7 +43,12 @@ function parseMode(args) {
 function inspect(mode) {
   if (!fs.existsSync(SQL_PATH)) throw new Error("SEC-726 aggregate SQL file is missing.");
   if (mode.remote) {
-    assertRemoteD1Configured(SCRIPT, ROOT);
+    // A cutover receipt must target the explicit UUID, not an implicit name
+    // or the first database_id found in an unrelated/commented config entry.
+    const target = readEnvD1DatabaseId();
+    if (!target || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(target)) {
+      throw new Error("Explicit D1 database UUID required for preflight.");
+    }
     return runRemoteD1File(SQL_PATH, {
       scriptName: SCRIPT, root: ROOT, redactFailureDetails: true,
       requireSuccessfulSingleStatement: true,

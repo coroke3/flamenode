@@ -167,7 +167,7 @@ test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and a
     const env = {
       ...process.env, SEC726_CAPTURE: capture,
       NODE_NO_WARNINGS: "1",
-      FLAMENODE_D1_DATABASE_ID: "", CLOUDFLARE_D1_DATABASE_ID: "",
+      FLAMENODE_D1_DATABASE_ID: "11111111-1111-4111-8111-111111111111", CLOUDFLARE_D1_DATABASE_ID: "",
     };
     const result = spawnSync(process.execPath, [SCRIPT, "--remote"], {
       cwd: dir, env, encoding: "utf8",
@@ -176,7 +176,7 @@ test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and a
     assert.match(result.stdout, /unsafe_selected_legacy_ids=0/);
     const args = JSON.parse(fs.readFileSync(capture, "utf8"));
     assert.deepEqual(args.slice(0, 6),
-      ["d1", "execute", "flamenode_db", "--remote", "--json", "--command"]);
+      ["d1", "execute", env.FLAMENODE_D1_DATABASE_ID, "--remote", "--json", "--command"]);
     assert.match(args[6], /^SELECT COUNT\(\*\) AS unsafe_selected_legacy_ids/);
     assert.doesNotMatch(args[6], /\b(?:UPDATE|DELETE|INSERT|DROP|ALTER|PRAGMA)\b/i);
     // Malformed aggregate output ("  ") must not silently coerce to zero.
@@ -241,14 +241,47 @@ test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and a
       assert.equal(result.status, expected);
       assert.match(result.stdout, /unsafe_selected_legacy_ids=/);
     }
-    fs.rmSync(capture);
-    fs.writeFileSync(path.join(dir, "wrangler.toml"),
-      'database_id = "00000000-0000-0000-0000-000000000000"\n');
-    const noTarget = spawnSync(process.execPath, [SCRIPT, "--remote"], {
-      cwd: dir, env, encoding: "utf8",
-    });
-    assert.equal(noTarget.status, 2);
-    assert.equal(fs.existsSync(capture), false, "placeholder prevents remote invocation");
+    // A config-only existence check is not proof of the actual database
+    // target: it may match a comment or a different D1 binding. Require the
+    // explicitly selected UUID even if the config contains a real-looking ID.
+    const id = env.FLAMENODE_D1_DATABASE_ID;
+    const placeholder = '[[d1_databases]]\nbinding = "DB"\ndatabase_name = "flamenode_db"\ndatabase_id = "00000000-0000-0000-0000-000000000000"\n';
+    const configured = placeholder.replace("00000000-0000-0000-0000-000000000000", id);
+    const unrelated = '[[d1_databases]]\nbinding = "OTHER"\ndatabase_name = "other_db"\ndatabase_id = "' + id + '"\n' + placeholder;
+    for (const [label, config, primary, fallback] of [
+      ["placeholder", placeholder, "", ""],
+      ["configured name alone", configured, "", ""],
+      ["comment before placeholder", '# database_id = "' + id + '"\n' + placeholder, "", ""],
+      ["unrelated binding", unrelated, "", ""],
+      ["database name as ID", configured, "flamenode_db", ""],
+      ["option-shaped ID", configured, "--config", ""],
+      ["truncated UUID", configured, id.slice(0, -1), ""],
+      ["placeholder env", configured, "00000000-0000-0000-0000-000000000000", ""],
+      ["invalid preferred env", configured, "not-a-uuid", id],
+    ]) {
+      fs.rmSync(capture, { force: true });
+      fs.writeFileSync(path.join(dir, "wrangler.toml"), config);
+      const noTarget = spawnSync(process.execPath, [SCRIPT, "--remote"], {
+        cwd: dir, env: { ...env, FLAMENODE_D1_DATABASE_ID: primary, CLOUDFLARE_D1_DATABASE_ID: fallback }, encoding: "utf8",
+      });
+      assert.equal(noTarget.status, 2, label);
+      assert.equal(noTarget.stdout, "", label);
+      assert.equal(noTarget.stderr, "[check:sec-726-active-x] BLOCKED: unable to verify selected identity safety.\n", label);
+      assert.equal(fs.existsSync(capture), false, label);
+    }
+    fs.writeFileSync(path.join(dir, "wrangler.toml"), placeholder);
+    for (const [primary, fallback, expected] of [
+      ["", id, id],
+      ["  " + id + "  ", "", id],
+      [id, "22222222-2222-4222-8222-222222222222", id],
+    ]) {
+      fs.rmSync(capture, { force: true });
+      const selected = spawnSync(process.execPath, [SCRIPT, "--remote"], {
+        cwd: dir, env: { ...env, FLAMENODE_D1_DATABASE_ID: primary, CLOUDFLARE_D1_DATABASE_ID: fallback }, encoding: "utf8",
+      });
+      assert.equal(selected.status, 0, selected.stderr);
+      assert.equal(JSON.parse(fs.readFileSync(capture, "utf8"))[2], expected);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
