@@ -46,6 +46,53 @@ test("U02a: authorized GET query, normalized view, no-store and strict expected 
   assert.equal(xMergeReadPath("requests", "a/b"), "/api/admin-read/x-id-merges?impact=a%2Fb");
 });
 
+test("U02a: bounded impact transport preserves CURRENT trim-before-slice and exact response echo", async () => {
+  const prefix = "/api/admin-read/x-id-merges";
+  const inputs = [
+    "", "  ", " mg1 ", "a/b+%&=?#", "日本語",
+    "a".repeat(127) + "😀", "a".repeat(128) + "😀",
+    "a".repeat(127) + " " + " ".repeat(500) + "😀",
+    "a".repeat(126) + "\u3000\tz", "😀".repeat(63) + "a😀",
+    "\u0000" + "a".repeat(126) + "😀",
+  ];
+  for (const impact of inputs) {
+    const expected = impact.trim().slice(0, 128);
+    const path = xMergeReadPath("requests", impact);
+    assert.ok(path);
+    const url = new URL(path, "https://flamenode.test");
+    assert.equal(url.pathname, prefix);
+    assert.deepEqual([...url.searchParams.keys()], expected ? ["impact"] : []);
+    const wire = url.searchParams.get("impact") ?? "";
+    assert.ok(wire.length <= 130);
+    assert.equal(wire.trim().slice(0, 128), expected);
+    for (const echo of [expected, expected + "x"]) {
+      let calls = 0;
+      const api = createXIdMergesApi(async (actual, init) => {
+        calls++;
+        assert.equal(actual, path);
+        assert.equal(init.method, "GET");
+        assert.equal(init.cache, "no-store");
+        return json(200, { ...requests, requests: [], selectedImpactId: echo });
+      });
+      assert.equal((await api.get("requests", impact)).status, echo === expected ? "ok" : "unavailable");
+      assert.equal(calls, 1);
+    }
+  }
+  for (const invalid of ["\ud800", "\udfff", "x\ud800", "\ud800x", "a".repeat(200) + "\ud800"]) {
+    let calls = 0;
+    const api = createXIdMergesApi(async path => {
+      calls++;
+      assert.equal(path, prefix + "?view=reverts");
+      return json(200, reverts);
+    });
+    assert.equal(xMergeReadPath("requests", invalid), null);
+    assert.equal((await api.get("requests", invalid)).status, "unavailable");
+    assert.equal(calls, 0);
+    assert.equal((await api.get("reverts", invalid)).status, "ok");
+    assert.equal(calls, 1);
+  }
+});
+
 test("U02a: reject malformed, mismatched, duplicate, excessive and inconsistent snapshots", async () => {
   const bad = [
     { ...requests, view: "reverts" },

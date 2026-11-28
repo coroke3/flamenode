@@ -21,11 +21,11 @@ function mergePath(id: string): string {
 export function AdminXIdMerges(): React.ReactElement {
   const [params] = useSearchParams();
   const view: XMergeView = params.get("view") === "reverts" ? "reverts" : "requests";
-  const impact = view === "requests" ? (params.get("impact") ?? "").trim().slice(0, 128) : "";
+  const impact = view === "requests" ? params.get("impact") ?? "" : "";
   const [refreshKey, setRefreshKey] = React.useState(0);
   const api = React.useMemo(() => createXIdMergesApi((input, init) => fetch(input, init)), []);
   const read = React.useCallback((signal: AbortSignal) => api.get(view, impact, signal), [api, view, impact]);
-  const result = useApiResult(read, xMergeReadPath(view, impact), refreshKey);
+  const result = useApiResult(read, xMergeReadPath(view, impact) ?? "invalid-x-merge-impact", refreshKey);
   React.useEffect(() => {
     if (result.status === "anonymous") window.location.assign("/entry");
     if (result.status === "forbidden") window.location.assign("/dashboard");

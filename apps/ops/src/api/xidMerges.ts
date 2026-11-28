@@ -6,11 +6,28 @@ export type XMergeView = "requests" | "reverts";
 export const X_MERGE_LIMITS = { requests: 50, reverts: 100, preview: 51 } as const;
 const READ_PATH = "/api/admin-read/x-id-merges";
 
-/** Match the Hono reader's clamp, never allow arbitrary query keys or IDs. */
-export function xMergeReadPath(view: XMergeView, impact = ""): string {
-  if (view === "reverts") return READ_PATH + "?view=reverts";
-  const selected = impact.trim().slice(0, 128);
-  return selected ? READ_PATH + "?impact=" + encodeURIComponent(selected) : READ_PATH;
+type XMergeReadPlan = { path: string; selected: string };
+
+/** Preserve CURRENT trim-before-slice while transporting only well-formed UTF-16. */
+function planXMergeRead(view: XMergeView, impact: string): XMergeReadPlan | null {
+  if (view === "reverts") return { path: READ_PATH + "?view=reverts", selected: "" };
+  if (/[\uD800-\uDFFF]/u.test(impact)) return null;
+  const trimmed = impact.trim();
+  const selected = trimmed.slice(0, 128);
+  if (!selected) return { path: READ_PATH, selected };
+  // Include only enough of the suffix to keep the server's single clamp exact.
+  let wire = selected;
+  if (/[\uD800-\uDBFF]$/.test(selected)) {
+    wire += trimmed.charAt(128);
+  } else if (selected.trimEnd() !== selected) {
+    const tail = trimmed.slice(128).trimStart();
+    wire += tail.slice(0, /^[\uD800-\uDBFF]/.test(tail) ? 2 : 1);
+  }
+  return { path: READ_PATH + "?impact=" + encodeURIComponent(wire), selected };
+}
+
+export function xMergeReadPath(view: XMergeView, impact = ""): string | null {
+  return planXMergeRead(view, impact)?.path ?? null;
 }
 
 function validCount(value: number): boolean {
@@ -19,7 +36,9 @@ function validCount(value: number): boolean {
 
 /** Check API-level identifiers and bounds before rendering protected admin data. */
 export function validXMergeSnapshot(data: AdminXIdMergesResponse, view: XMergeView, impact: string): boolean {
-  const selected = view === "requests" ? impact.trim().slice(0, 128) : "";
+  const plan = planXMergeRead(view, impact);
+  if (!plan) return false;
+  const { selected } = plan;
   if (data.view !== view || data.selectedImpactId !== selected ||
       data.requests.length > X_MERGE_LIMITS.requests ||
       data.reverts.length > X_MERGE_LIMITS.reverts ||
@@ -61,7 +80,9 @@ export function validXMergeSnapshot(data: AdminXIdMergesResponse, view: XMergeVi
 export function createXIdMergesApi(fetchFn: OpsFetch) {
   return {
     async get(view: XMergeView, impact = "", signal?: AbortSignal): Promise<OpsResult<AdminXIdMergesResponse>> {
-      const response = await getJson<unknown>(fetchFn, xMergeReadPath(view, impact), signal);
+      const path = xMergeReadPath(view, impact);
+      if (path === null) return { status: "unavailable" };
+      const response = await getJson<unknown>(fetchFn, path, signal);
       if (response.status !== "ok") return response;
       const parsed = AdminXIdMergesResponseSchema.safeParse(response.data);
       if (!parsed.success || !validXMergeSnapshot(parsed.data, view, impact)) {
