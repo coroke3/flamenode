@@ -159,7 +159,8 @@ test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and a
       'if (mode === "nonzero") { process.stdout.write("PRIVATE_STDOUT_selected_identity\\n"); process.exit(7); }',
       'if (mode === "malformed-json") { process.stdout.write("[PRIVATE_STDOUT_selected_identity"); process.exit(0); }',
       'const count = process.env.SEC726_MALFORMED === "1" ? "  " : 0;',
-      'process.stdout.write(JSON.stringify([{results:[{unsafe_selected_legacy_ids:count}]}]));',
+      'const receipt = process.env.SEC726_RECEIPT_JSON;',
+      'process.stdout.write(receipt ?? JSON.stringify([{success:true,results:[{unsafe_selected_legacy_ids:count}]}]));',
     ].join("\n"));
     fs.writeFileSync(path.join(dir, "wrangler.toml"),
       'database_id = "11111111-1111-4111-8111-111111111111"\n');
@@ -201,6 +202,45 @@ test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and a
     assert.equal(noisySuccess.status, 0);
     assert.equal(noisySuccess.stdout, result.stdout, "successful aggregate output stays unchanged");
     assert.equal(noisySuccess.stderr, "", "successful child stderr must not disclose provider details");
+    // A plausible count is not a positive execution receipt. Neither a
+    // failed statement nor a second/summary result may release cutover.
+    const aggregate = (n) => ({ unsafe_selected_legacy_ids: n });
+    const receipt = (n, extra = {}) => ({ success: true, results: [aggregate(n)], ...extra });
+    const invalidReceipts = [
+      [receipt(0, { success: false })],
+      [{ results: [aggregate(0)] }],
+      [receipt(0, { success: "true" })],
+      [receipt(0, { success: 1 })],
+      [receipt(0, { success: null })],
+      [receipt(0, { error: "PRIVATE_PROVIDER_DETAIL" })],
+      [receipt(0, { errors: [{ message: "PRIVATE_PROVIDER_DETAIL" }] })],
+      [receipt(0, { errors: false })],
+      [receipt(0), receipt(2)],
+      [receipt(0), receipt(0, { success: false })],
+      [receipt(0), {}],
+      [{ success: true, results: [{ "Total queries executed": 1 }, aggregate(0)] }],
+    ];
+    for (const response of invalidReceipts) {
+      const failed = spawnSync(process.execPath, [SCRIPT, "--remote"], {
+        cwd: dir, env: { ...env, SEC726_RECEIPT_JSON: JSON.stringify(response) }, encoding: "utf8",
+      });
+      assert.equal(failed.status, 2);
+      assert.equal(failed.stdout, "");
+      assert.equal(failed.stderr,
+        "[check:sec-726-active-x] BLOCKED: unable to verify selected identity safety.\n");
+      assert.doesNotMatch(failed.stdout + failed.stderr, /PRIVATE_PROVIDER_DETAIL/);
+    }
+    for (const [response, expected] of [
+      [[receipt(0)], 0], [[receipt("0")], 0], [[receipt(3)], 1],
+      [[receipt("7")], 1], [[receipt(0, { errors: [] })], 0],
+      [[receipt(0, { error: null })], 0],
+    ]) {
+      const result = spawnSync(process.execPath, [SCRIPT, "--remote"], {
+        cwd: dir, env: { ...env, SEC726_RECEIPT_JSON: JSON.stringify(response) }, encoding: "utf8",
+      });
+      assert.equal(result.status, expected);
+      assert.match(result.stdout, /unsafe_selected_legacy_ids=/);
+    }
     fs.rmSync(capture);
     fs.writeFileSync(path.join(dir, "wrangler.toml"),
       'database_id = "00000000-0000-0000-0000-000000000000"\n');
