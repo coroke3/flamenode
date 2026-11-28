@@ -7,6 +7,16 @@ import type { NotificationActor } from "../notifications/actor.ts";
 import type { AtomicAuditMutationInput } from "../audit/mutate.ts";
 import { expectedRowCondition } from "../audit/expectedRowCondition.ts";
 
+/** Recheck the exact pending request used to prepare a decision and its audit. */
+export function pendingXIdRequestSnapshotCondition(request: typeof xIdentityRequests.$inferSelect) {
+  return and(
+    eq(xIdentityRequests.id, request.id),
+    eq(xIdentityRequests.status, "pending"),
+    // A pending row can still change, including through FK SET NULL.
+    expectedRowCondition({ expectedCurrent: request }),
+  )!;
+}
+
 /**
  * SA-091 rejection: pending-status and full before-image CAS with strict
  * atomic audit input. Hosts authorize and read the request first, then build the optional
@@ -43,13 +53,7 @@ export function planXIdLinkRejection(
   return {
     mutationStatements: [
       db.update(xIdentityRequests).set(update).where(
-        and(
-          eq(xIdentityRequests.id, request.id),
-          eq(xIdentityRequests.status, "pending"),
-          // A pending row may still change (for example a target FK is
-          // SET NULL). Never commit a decision/outbox from a stale snapshot.
-          expectedRowCondition({ expectedCurrent: request }),
-        )!,
+        pendingXIdRequestSnapshotCondition(request),
       ),
       ...notificationStatements,
     ],
@@ -284,7 +288,7 @@ export function planXIdAccountLinkInsert(
 /**
  * SA-090 duplicate pending request cancellation: share the exact decision
  * fields and strict audit snapshot. The host retains its sibling selection,
- * pending-status CAS, expected-one assertion and atomic batch ordering.
+ * full pending-snapshot CAS, expected-one assertion and atomic batch ordering.
  */
 export function planXIdSiblingCancellation(input: {
   sibling: typeof xIdentityRequests.$inferSelect;
@@ -323,7 +327,7 @@ export function planXIdSiblingCancellation(input: {
 /**
  * SA-090 final request approval: share the strict full-row audit snapshot.
  * The host still owns the literal approved/pending-slot update, decision
- * metadata, pending-status CAS, expected-one assertion and batch ordering.
+ * metadata, full pending-snapshot CAS, expected-one assertion and batch ordering.
  */
 export function buildXIdRequestApprovalAudit(input: {
   request: typeof xIdentityRequests.$inferSelect;

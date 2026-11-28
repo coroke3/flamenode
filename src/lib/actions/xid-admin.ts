@@ -14,7 +14,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { buildXIdRequestApprovalAudit, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "@flamenode/server-core/xid/linkRequestReview";
+import { buildXIdRequestApprovalAudit, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "@flamenode/server-core/xid/linkRequestReview";
 import { canManageXIdLinkRequests } from "@/lib/auth/ownership";
 import { writeGuard } from "@/lib/auth/writeGuard";
 import type { DB } from "@/lib/db/client";
@@ -933,12 +933,7 @@ async function approveXIdLinkRequestOnce(
         db
           .update(xIdentityRequests)
           .set(cancellation.update)
-          .where(
-            and(
-              eq(xIdentityRequests.id, sibling.id),
-              eq(xIdentityRequests.status, "pending"),
-            )!,
-          ),
+          .where(pendingXIdRequestSnapshotCondition(sibling)),
       );
       expected.push(1);
       audits.push(cancellation.audit);
@@ -962,12 +957,7 @@ async function approveXIdLinkRequestOnce(
     db
       .update(xIdentityRequests)
       .set(approvalUpdate)
-      .where(
-        and(
-          eq(xIdentityRequests.id, request.id),
-          eq(xIdentityRequests.status, "pending"),
-        )!,
-      ),
+      .where(pendingXIdRequestSnapshotCondition(request)),
   );
   expected.push(1);
   audits.push(approvalAudit);

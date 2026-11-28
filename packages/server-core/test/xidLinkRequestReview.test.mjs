@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { drizzle } from "drizzle-orm/d1";
 import { and, eq, getTableColumns } from "drizzle-orm";
-import { buildXIdRequestApprovalAudit, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
+import { buildXIdRequestApprovalAudit, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { assertChanges } from "../src/audit/mutate.ts";
 import { users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
@@ -591,10 +591,10 @@ test("SA-090 sibling cancellation preserves CURRENT decision fields and exact au
   }
 });
 
-test("SA-090 sibling cancellation keeps the host pending CAS and rolls back on a late sibling conflict", () => {
+test("SA-090 sibling cancellation pending-status baseline rolls back on a late sibling conflict", () => {
   const siblings = ["sibling-a", "sibling-b"].map(id => ({ ...request, id }));
-  // The host retains the literal ID/pending predicate and expected-one
-  // assertion. Compile its exact update shape using the shared decision fields.
+  // Minimal historical ID/pending baseline for terminal-status conflicts.
+  // The full host snapshot predicate is exercised by the additional test below.
   const queries = siblings.map(sibling => db.update(xIdentityRequests)
     .set(siblingCancellation(sibling, null).update)
     .where(and(eq(xIdentityRequests.id, sibling.id), eq(xIdentityRequests.status, "pending")))
@@ -654,7 +654,7 @@ test("SA-090 sibling cancellation rolls back when the final request pending CAS 
     .set(siblingCancellation(sibling, null).update)
     .where(and(eq(xIdentityRequests.id, sibling.id), eq(xIdentityRequests.status, "pending")))
     .toSQL());
-  // Compile the still host-owned final request CAS exactly as CURRENT.
+  // Historical minimal pending-status baseline; full snapshot test below.
   const finalQuery = db.update(xIdentityRequests).set({
     status: "approved",
     slot_bind_status: "pending",
@@ -757,7 +757,7 @@ test("SA-090 final approval audit preserves the full CURRENT row and committed s
         assert.notStrictEqual(audit.before, row);
         assert.notStrictEqual(audit.after, row);
         const query = db.update(xIdentityRequests).set(update)
-          .where(and(eq(xIdentityRequests.id, row.id), eq(xIdentityRequests.status, "pending")))
+          .where(pendingXIdRequestSnapshotCondition(row))
           .toSQL();
         const sqlite = new DatabaseSync(":memory:");
         try {
@@ -784,6 +784,93 @@ test("SA-090 final approval audit preserves the full CURRENT row and committed s
           assert.throws(() => sqlite.prepare(check.sql).get(...check.params));
           sqlite.exec("ROLLBACK");
           assert.deepEqual({ ...sqlite.prepare("SELECT * FROM x_identity_requests WHERE id=?").get(row.id) }, audit.after);
+        } finally { sqlite.close(); }
+      }
+    }
+  }
+});
+
+
+test("SA-090 approval and sibling cancellation share full pending-snapshot CAS; late failure rolls back", () => {
+  const row = {
+    ...request, request_type: "alias", source_x_user_id: null, target_x_user_id: "target",
+    parent_request_id: null, restore_snapshot_json: null, revert_deadline_at: null,
+    slot_bind_status: "complete", slot_bind_attempt_count: 0, slot_bind_updated_at: null,
+    requested_at: 9,
+  };
+  assert.deepEqual(Object.keys(row).sort(), Object.keys(getTableColumns(xIdentityRequests)).sort());
+  const changes = {
+    id: "changed-id", request_type: "new_link", requested_by_auth_user_id: "other",
+    requested_x_id: "changed", source_x_user_id: "other", target_x_user_id: "other",
+    parent_request_id: "parent", restore_snapshot_json: "{}", revert_deadline_at: 40,
+    status: "rejected", decision_reason: "changed", decided_by_auth_user_id: "other",
+    decided_at: 40, slot_bind_status: "pending", slot_bind_attempt_count: 1,
+    slot_bind_updated_at: 40, requested_at: 40, updated_at: 40,
+  };
+  assert.deepEqual(Object.keys(changes).sort(), Object.keys(row).sort());
+  const cases = [
+    ["unchanged", null], ["target FK set null", "DELETE FROM x_users WHERE id='target'"],
+    ["deleted", "DELETE FROM x_identity_requests"],
+    ...Object.entries(changes).map(([key, value]) => [key, { key, value }]),
+  ];
+  for (const action of ["approve", "cancel"]) {
+    const update = action === "approve" ? {
+      status: "approved", slot_bind_status: "pending", slot_bind_updated_at: 20,
+      updated_at: 20, decision_reason: "X ID申請を承認",
+      decided_by_auth_user_id: "reviewer", decided_at: 20,
+    } : siblingCancellation(row, null).update;
+    const query = db.update(xIdentityRequests).set(update)
+      .where(pendingXIdRequestSnapshotCondition(row)).toSQL();
+    const check = new SQLiteSyncDialect().sqlToQuery(assertChanges(1));
+    assert.ok(query.params.length <= 100);
+    for (const [label, race] of cases) {
+      for (const lateFailure of [false, true]) {
+        const sqlite = new DatabaseSync(":memory:", { enableForeignKeyConstraints: true });
+        try {
+          sqlite.exec(`CREATE TABLE x_users(id TEXT PRIMARY KEY);
+            INSERT INTO x_users VALUES ('target'),('other');
+            CREATE TABLE x_identity_requests (
+              id TEXT PRIMARY KEY, request_type TEXT NOT NULL, requested_by_auth_user_id TEXT NOT NULL,
+              requested_x_id TEXT, source_x_user_id TEXT REFERENCES x_users(id) ON DELETE SET NULL,
+              target_x_user_id TEXT REFERENCES x_users(id) ON DELETE SET NULL,
+              parent_request_id TEXT, restore_snapshot_json TEXT, revert_deadline_at INTEGER,
+              status TEXT NOT NULL, decision_reason TEXT, decided_by_auth_user_id TEXT, decided_at INTEGER,
+              slot_bind_status TEXT NOT NULL, slot_bind_attempt_count INTEGER NOT NULL, slot_bind_updated_at INTEGER,
+              requested_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE side_effect(n INTEGER);
+            CREATE TABLE outbox(n INTEGER);
+            CREATE TABLE audit(n INTEGER);`);
+          const keys = Object.keys(row);
+          sqlite.prepare("INSERT INTO x_identity_requests (" + keys.join(",") + ") VALUES (" +
+            keys.map(() => "?").join(",") + ")").run(...keys.map(key => row[key]));
+          if (typeof race === "string") sqlite.exec(race);
+          else if (race) sqlite.prepare('UPDATE x_identity_requests SET "' + race.key + '"=?').run(race.value);
+          if (lateFailure) sqlite.exec("CREATE TRIGGER fail_audit BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT,'late failure'); END");
+          const read = () => sqlite.prepare("SELECT * FROM x_identity_requests").all();
+          const before = read();
+          sqlite.exec("BEGIN; INSERT INTO side_effect VALUES(1)");
+          const changed = Number(sqlite.prepare(query.sql).run(...query.params).changes);
+          assert.equal(changed, race === null ? 1 : 0, action + "/" + label);
+          const assertOne = () => sqlite.prepare(check.sql).get(...check.params);
+          if (race !== null) {
+            assert.throws(assertOne);
+            sqlite.exec("ROLLBACK");
+          } else {
+            assert.doesNotThrow(assertOne);
+            sqlite.exec("INSERT INTO outbox VALUES(1)");
+            if (lateFailure) {
+              assert.throws(() => sqlite.exec("INSERT INTO audit VALUES(1)"));
+              sqlite.exec("ROLLBACK");
+            } else sqlite.exec("INSERT INTO audit VALUES(1); COMMIT");
+          }
+          const committed = race === null && !lateFailure;
+          for (const table of ["side_effect", "outbox", "audit"]) {
+            assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM " + table).get().n, Number(committed), label);
+          }
+          if (committed) assert.deepEqual({ ...read()[0] }, { ...row, ...update }, label);
+          else assert.deepEqual(read(), before, label);
+          assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
         } finally { sqlite.close(); }
       }
     }
