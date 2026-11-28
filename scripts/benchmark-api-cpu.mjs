@@ -3506,17 +3506,11 @@ export function readOperationModeKvCommit(run) {
   return readOperationModeKvCommand(run, value => /^[a-f0-9]{40}$/.test(value));
 }
 
-export function operationModeKvReportProvenance(collected, commitAtStart, readCommit, readVersion) {
-  const commit = readOperationModeKvCommit(readCommit);
-  const wrangler = readOperationModeKvCommand(readVersion, value => value.length > 0 && Buffer.byteLength(value, "utf8") <= 64 * 1024);
-  const provenanceFailures = [];
-  if (commitAtStart === null) provenanceFailures.push("git-start");
-  if (commit === null) provenanceFailures.push("git-end");
-  if (commitAtStart !== null && commit !== null && commitAtStart !== commit) provenanceFailures.push("git-head-changed");
-  if (wrangler === null) provenanceFailures.push("wrangler-version");
+export function operationModeKvReportProvenance(collected, start, end, readVersion) {
+  const provenance = benchmarkReportProvenance([], start, end, readVersion, true);
   // Preserve an earlier measurement/cleanup STOP; retain the completed rows.
-  if (provenanceFailures.length) collected.stopReason ||= "STOP_PROVENANCE";
-  return { commit, commitAtStart, wrangler, provenanceFailures };
+  if (!provenance.reportProvenanceChecksPassed) collected.stopReason ||= "STOP_PROVENANCE";
+  return provenance;
 }
 
 // These are two bounded observations, not proof of an immutable checkout.
@@ -3550,6 +3544,13 @@ export function benchmarkReportProvenance(results, start, end, readVersion, requ
     sourceProvenanceScope: "HEAD and Git status observed at start/end; not immutable checkout proof" };
 }
 
+function readBenchmarkCheckout() {
+  return readBenchmarkSourceReceipt(
+    () => spawnSync("git", ["rev-parse", "HEAD"], { ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd: REPO_ROOT }),
+    () => spawnSync("git", ["status", "--porcelain=v1", "--untracked-files=normal"], { ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd: REPO_ROOT }),
+  );
+}
+
 async function runOperationModeKvCli(plan, opts) {
   const fixture = buildOperationModeMirrorFixture(opts.operationModeKvCase);
   const label = "LOCAL NATIVE KV DIAGNOSTIC ONLY — NOT MIG-0639 / PRODUCTION ACCEPTANCE";
@@ -3559,14 +3560,13 @@ async function runOperationModeKvCli(plan, opts) {
       coldSamples: opts.skipCold ? 0 : opts.coldSamples, expiryWaitMs: 31000 }, null, 2));
     return;
   }
-  const readCommit = () => spawnSync("git", ["rev-parse", "HEAD"], { ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd: REPO_ROOT });
-  const commitAtStart = readOperationModeKvCommit(readCommit);
+  const sourceAtStart = readBenchmarkCheckout();
   const scannerPath = path.join(REPO_ROOT, "apps/api/src/routes/live/operationMode.ts");
   const scannerBlobSha = assertOperationModeScannerSource(fs.readFileSync(scannerPath));
   const baselineScenario = buildScenarios(plan).find(s => s.id === "BASELINE");
   const target = await createWranglerTarget(plan, opts);
   const { collected, baseline } = await runOperationModeKvDiagnostic(target, baselineScenario, fixture, opts);
-  const provenance = operationModeKvReportProvenance(collected, commitAtStart, readCommit, target.diagnosticToolVersionReceipt);
+  const provenance = operationModeKvReportProvenance(collected, sourceAtStart, readBenchmarkCheckout(), target.diagnosticToolVersionReceipt);
   const summary = summarizeOperationModeKvDiagnostic(collected, baseline.pre, baseline.post, opts, target.resolutionMs, process.platform);
   const report = { meta: { label, workload, operationModeScannerBlobSha: scannerBlobSha, ...provenance,
     platform: process.platform, node: process.version, cpuSource: target.cpuSource,
@@ -3610,11 +3610,7 @@ export async function main(argv) {
     return;
   }
 
-  const readSource = () => readBenchmarkSourceReceipt(
-    () => spawnSync("git", ["rev-parse", "HEAD"], { ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd: REPO_ROOT }),
-    () => spawnSync("git", ["status", "--porcelain=v1", "--untracked-files=normal"], { ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd: REPO_ROOT }),
-  );
-  const sourceAtStart = readSource();
+  const sourceAtStart = readBenchmarkCheckout();
   let target;
   if (opts.mode === "inproc") target = await createInprocTarget(plan);
   else if (opts.d1 === "sim") target = await createWranglerTarget(plan, opts);
@@ -3645,7 +3641,7 @@ export async function main(argv) {
     cleanupFailed = await finalizeBenchmarkCleanup(target, results);
   }
 
-  const provenance = benchmarkReportProvenance(results, sourceAtStart, readSource(),
+  const provenance = benchmarkReportProvenance(results, sourceAtStart, readBenchmarkCheckout(),
     () => target.diagnosticToolVersionReceipt(), target.name === "wrangler");
   const meta = {
     label: "LOCAL MEASUREMENT - NOT A PRODUCTION VALUE",

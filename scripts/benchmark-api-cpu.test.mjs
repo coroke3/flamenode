@@ -475,29 +475,51 @@ test("MIG-0639 native KV runner separates reset miss, warm hit, elapsed expiry a
 test("MIG-0639 native KV report provenance preserves completed receipts and fails closed", () => {
   const sha = "a".repeat(40), other = "b".repeat(40);
   const ok = stdout => () => ({ status: 0, signal: null, stdout });
-  const good = ok(sha + "\n"), version = ok("4.0.0\n");
+  const good = ok(sha + "\n"), version = ok("4.0.0\n"), clean = ok("");
+  const dirty = ok(" M private-path\n?? private-new-file\n");
+  const failed = () => ({ status: 1, signal: null, stdout: sha });
+  const timeout = () => ({ status: null, signal: "SIGKILL", stdout: sha });
+  const throwing = () => { throw Error("private git error"); };
+  const spawnError = () => ({ status: null, signal: null, stdout: null, error: Error("private spawn error") });
+  const observe = (head = good, status = clean) => readBenchmarkSourceReceipt(head, status);
+  const valid = observe();
   const samples = [{ kind: "miss", cpuMs: 1 }];
-  for (const [head, readHead, readVersion, expected, prior] of [
-    [sha, good, version, [], null],
-    [null, good, version, ["git-start"], null],
-    [sha, ok(other), version, ["git-head-changed"], null],
-    [sha, ok(""), version, ["git-end"], null],
-    [sha, ok("not-a-sha"), version, ["git-end"], null],
-    [sha, () => ({ status: 1, signal: null, stdout: sha }), version, ["git-end"], null],
-    [sha, () => ({ status: null, signal: "SIGKILL", stdout: sha }), version, ["git-end"], null],
-    [sha, () => { throw Error("private git error"); }, version, ["git-end"], null],
-    [sha, good, () => ({ status: null, signal: null, stdout: null, error: Error("private spawn error") }), ["wrangler-version"], null],
-    [sha, good, ok(" "), ["wrangler-version"], null],
-    [sha, good, ok("x".repeat(65537)), ["wrangler-version"], null],
-    [null, ok("bad"), () => { throw Error("private version error"); }, ["git-start", "git-end", "wrangler-version"], "STOP_RECEIPT"],
+  for (const [start, end, readVersion, expected, prior] of [
+    [valid, valid, version, [], null],
+    [observe(ok("")), valid, version, ["git-start"], null],
+    [valid, observe(ok(other)), version, ["git-head-changed"], null],
+    [valid, observe(ok("")), version, ["git-end"], null],
+    [valid, observe(ok("not-a-sha")), version, ["git-end"], null],
+    [valid, observe(failed), version, ["git-end"], null],
+    [valid, observe(timeout), version, ["git-end"], null],
+    [valid, observe(throwing), version, ["git-end"], null],
+    [valid, valid, spawnError, ["wrangler-version"], null],
+    [valid, valid, ok(" "), ["wrangler-version"], null],
+    [valid, valid, ok("x".repeat(65537)), ["wrangler-version"], null],
+    [observe(ok("")), observe(ok("bad")), throwing, ["git-start", "git-end", "wrangler-version"], "STOP_RECEIPT"],
+    [observe(good, dirty), valid, version, ["git-dirty-start"], null],
+    [valid, observe(good, dirty), version, ["git-dirty-end"], null],
+    [observe(good, dirty), observe(good, dirty), version, ["git-dirty-start", "git-dirty-end"], "STOP_COLD"],
+    [observe(good, failed), observe(good, timeout), version, ["git-status-start", "git-status-end"], null],
+    [observe(good, throwing), observe(good, spawnError), version, ["git-status-start", "git-status-end"], "STOP_BASELINE"],
+    [observe(spawnError, dirty), observe(ok("bad"), timeout), spawnError,
+      ["git-start", "git-end", "git-dirty-start", "git-status-end", "wrangler-version"], "STOP_EXCEPTION"],
   ]) {
-    const collected = { samples, warmupFailures: [], stopReason: prior };
-    const receipt = operationModeKvReportProvenance(collected, head, readHead, readVersion);
+    const warmupReceipts = [{ kind: "hit", cpuMs: 2 }];
+    const collected = { samples, warmupReceipts, warmupFailures: [], stopReason: prior };
+    const receipt = operationModeKvReportProvenance(collected, start, end, readVersion);
     assert.deepEqual(receipt.provenanceFailures, expected);
+    assert.equal(receipt.reportProvenanceChecksPassed, expected.length === 0);
     assert.equal(collected.stopReason, prior ?? (expected.length ? "STOP_PROVENANCE" : null));
     assert.equal(collected.samples, samples);
+    assert.equal(collected.warmupReceipts, warmupReceipts);
     assert.equal(JSON.stringify(receipt).includes("private"), false);
-    assert.equal(receipt.commitAtStart, head);
+    assert.equal(receipt.commit, expected.some(x => x.startsWith("git-")) ? null : sha);
+    assert.equal(receipt.commitAtStart, start.commit);
+    assert.equal(receipt.commitAtEnd, end.commit);
+    assert.equal(receipt.worktreeAtStart, start.worktree);
+    assert.equal(receipt.worktreeAtEnd, end.worktree);
+    assert.equal(receipt.wrangler, expected.includes("wrangler-version") ? null : "4.0.0");
   }
   // Real subprocess status, output and timeout, not just fabricated spawn receipts.
   const child = (code, timeout = 5000) => () => spawnSync(process.execPath, ["-e", code], { encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 64 * 1024 });
@@ -582,7 +604,8 @@ test("MIG-0639 native KV diagnostic requires both quiet baselines, complete phas
   assert.equal(result().migrationAcceptance, false);
   assert.equal(result().productionAcceptance, false);
   const incompleteProvenance = { ...collected };
-  const receipt = operationModeKvReportProvenance(incompleteProvenance, null, () => ({ status: 0, signal: null, stdout: "a".repeat(40) }), () => ({ status: 0, signal: null, stdout: "4.0.0" }));
+  const receipt = operationModeKvReportProvenance(incompleteProvenance, { commit: null, worktree: "clean" },
+    { commit: "a".repeat(40), worktree: "clean" }, () => ({ status: 0, signal: null, stdout: "4.0.0" }));
   assert.deepEqual(receipt.provenanceFailures, ["git-start"]);
   assert.equal(result(incompleteProvenance).verdict, "STOP_PROVENANCE");
   assert.equal(result(incompleteProvenance).kinds.miss.count, 50);
