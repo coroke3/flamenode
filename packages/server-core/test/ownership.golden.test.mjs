@@ -425,42 +425,57 @@ test("SEC-933: complete before/after audit snapshots preserve every admitted sta
   }
 });
 
-test("SEC-933: audit INSERT failure after both ownership changes rolls back and permits an explicit retry", async () => {
+test("SEC-933: late audit INSERT abort or silent omission rolls back both ownership changes and permits an explicit retry", async () => {
   for (const targetId of ["staff-1", "staff-2"]) {
-    const { sqlite, db, stats } = transferWorld();
-    try {
-      const before = transferRawSnapshot(sqlite);
-      // Only abort if the transfer UPDATE already changed both rows in this
-      // transaction. An earlier validation/assertion failure is not a pass.
-      sqlite.exec(`
-        CREATE TRIGGER sec933_reject_transfer_audit BEFORE INSERT ON audit_logs
-        WHEN NEW.table_name = 'event_staff' AND NEW.target_id = '${targetId}'
-          AND (SELECT permission_preset FROM event_staff WHERE id='staff-1') = 'manager'
-          AND (SELECT permission_preset FROM event_staff WHERE id='staff-2') = 'owner'
-        BEGIN SELECT RAISE(ABORT, 'SEC933 audit insert after transfer'); END;
-      `);
-      const args = { ...transferArgs(db), now: NOW + 1 };
-      await assert.rejects(transferEventOwnership(args), (error) => {
-        const seen = new Set();
-        for (let current = error; current && !seen.has(current); current = current.cause) {
-          seen.add(current);
-          if (String(current.message).includes("SEC933 audit insert after transfer")) return true;
-        }
-        return false;
-      }, targetId);
-      assert.equal(stats.batches, 1, targetId);
-      assert.deepEqual(transferRawSnapshot(sqlite), before, targetId);
-      assert.equal(auditCount(sqlite), 0, targetId);
+    for (const mode of ["abort", "ignore"]) {
+      const name = targetId + " " + mode;
+      const { sqlite, db, stats } = transferWorld();
+      try {
+        const before = transferRawSnapshot(sqlite);
+        const ignoredOrAborted = [];
+        sqlite.function("sec933_mark_audit_fault", (id) => {
+          ignoredOrAborted.push(id);
+          return null;
+        });
+        // Reach the fault only after both staff rows changed inside the batch.
+        // IGNORE does not throw: the subsequent audit completeness assertion
+        // must detect the missing entry and roll back the entire transaction.
+        const fault = mode === "abort"
+          ? "RAISE(ABORT, 'SEC933 audit insert after transfer')"
+          : "RAISE(IGNORE)";
+        sqlite.exec(`
+          CREATE TRIGGER sec933_reject_transfer_audit BEFORE INSERT ON audit_logs
+          WHEN NEW.table_name = 'event_staff' AND NEW.target_id = '${targetId}'
+            AND (SELECT permission_preset FROM event_staff WHERE id='staff-1') = 'manager'
+            AND (SELECT permission_preset FROM event_staff WHERE id='staff-2') = 'owner'
+          BEGIN SELECT sec933_mark_audit_fault(NEW.target_id); SELECT ${fault}; END;
+        `);
+        const expectedError = mode === "abort" ? "SEC933 audit insert after transfer" : "malformed JSON";
+        const args = { ...transferArgs(db), now: NOW + 1 };
+        await assert.rejects(transferEventOwnership(args), (error) => {
+          const seen = new Set();
+          for (let current = error; current && !seen.has(current); current = current.cause) {
+            seen.add(current);
+            if (String(current.message).includes(expectedError)) return true;
+          }
+          return false;
+        }, name);
+        assert.deepEqual(ignoredOrAborted, [targetId], name);
+        assert.equal(stats.batches, 1, name);
+        assert.deepEqual(transferRawSnapshot(sqlite), before, name);
+        assert.equal(auditCount(sqlite), 0, name);
 
-      sqlite.exec("DROP TRIGGER sec933_reject_transfer_audit");
-      const receipt = await transferEventOwnership(args);
-      assert.ok(receipt.transferRunId, targetId);
-      assert.equal(stats.batches, 2, targetId);
-      assert.equal(staffRow(sqlite, "staff-1").permission_preset, "manager", targetId);
-      assert.equal(staffRow(sqlite, "staff-2").permission_preset, "owner", targetId);
-      assert.equal(staffRow(sqlite, "staff-1").updated_at, NOW + 1, targetId);
-      assert.equal(staffRow(sqlite, "staff-2").updated_at, NOW + 1, targetId);
-      assert.equal(auditCount(sqlite), 2, targetId);
-    } finally { sqlite.close(); }
+        sqlite.exec("DROP TRIGGER sec933_reject_transfer_audit");
+        const receipt = await transferEventOwnership(args);
+        assert.ok(receipt.transferRunId, name);
+        assert.equal(stats.batches, 2, name);
+        assert.equal(staffRow(sqlite, "staff-1").permission_preset, "manager", name);
+        assert.equal(staffRow(sqlite, "staff-2").permission_preset, "owner", name);
+        assert.equal(staffRow(sqlite, "staff-1").updated_at, NOW + 1, name);
+        assert.equal(staffRow(sqlite, "staff-2").updated_at, NOW + 1, name);
+        assert.equal(auditCount(sqlite), 2, name);
+        assert.deepEqual(ignoredOrAborted, [targetId], name);
+      } finally { sqlite.close(); }
+    }
   }
 });
