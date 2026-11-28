@@ -216,6 +216,9 @@ FROM x_identity_requests WHERE id = ? LIMIT 1`;
 // SQL eligibility is only a projection optimization. The domain shape and
 // deadline checks below remain authoritative. Match String.trim whitespace,
 // including legacy Unicode spaces, without normalizing the actual parent ID.
+// SQLite INTEGER affinity can retain finite integral REAL values outside int64.
+// Match the existing JS Number.isInteger deadline contract for those values too;
+// CAST alone would saturate at int64 and miss them. Reject fractional and infinite REALs.
 const REVERT_PARENT_TRIM_CHARS =
   "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003" +
   "\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
@@ -231,7 +234,13 @@ JOIN x_identity_requests AS parent ON parent.id = child.parent_request_id
 WHERE child.request_type = 'revert_merge'
   AND typeof(child.parent_request_id) = 'text'
   AND trim(child.parent_request_id, ?) <> ''
-  AND typeof(child.revert_deadline_at) = 'integer'
+  AND (
+    typeof(child.revert_deadline_at) = 'integer'
+    OR (typeof(child.revert_deadline_at) = 'real'
+      AND child.revert_deadline_at <= 1.7976931348623157e308
+      AND (child.revert_deadline_at >= 9223372036854775808.0
+        OR child.revert_deadline_at = CAST(child.revert_deadline_at AS INTEGER)))
+  )
   AND child.revert_deadline_at > 0
   AND child.revert_deadline_at >= ?
 LIMIT 2`;

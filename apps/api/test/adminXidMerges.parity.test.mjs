@@ -588,6 +588,11 @@ if (runUnderRootTsx(import.meta.url)) {
       row("blank-id", { parent_request_id: "\u00a0\ufeff\u2003\t" }),
       row("bad-deadline", { revert_deadline_at: 0 }),
       row("fractional-deadline", { revert_deadline_at: NOW + 0.5 }),
+      // INTEGER affinity permits finite integral REALs outside signed int64.
+      // CURRENT Number.isInteger admits them, so parent lookup must not skip them.
+      row("real-deadline-empty", { revert_deadline_at: 2 ** 63 }),
+      row("real-deadline-invalid-snapshot", { revert_deadline_at: Number.MAX_VALUE, parent_request_id: "parent-bad" }),
+      row("real-deadline-missing-parent", { revert_deadline_at: 1e40, parent_request_id: "missing-parent" }),
       row("expired", { parent_request_id: "missing-parent", revert_deadline_at: NOW - 5 }),
       row("missing-parent-child", { parent_request_id: "missing-parent" }),
       row("empty-parent-child"),
@@ -598,6 +603,11 @@ if (runUnderRootTsx(import.meta.url)) {
     ];
     for (const side of [cur, hon]) {
       for (const record of records) insert(side.sqlite, "x_identity_requests", record);
+      for (const id of ["real-deadline-empty", "real-deadline-invalid-snapshot", "real-deadline-missing-parent"]) {
+        const stored = side.sqlite.prepare("SELECT typeof(revert_deadline_at) AS storage, revert_deadline_at AS deadline FROM x_identity_requests WHERE id = ?").get(id);
+        assert.equal(stored.storage, "real", id);
+        assert.equal(Number.isInteger(stored.deadline), true, id);
+      }
       // Canonical migration 0043 rejects a revert without a parent ID.
       // Explicitly simulate that one corrupt legacy row in the isolated fixture,
       // rather than disabling constraints for otherwise valid test data.
@@ -615,6 +625,8 @@ if (runUnderRootTsx(import.meta.url)) {
     const cases = [
       ["absent", 404], ["wrong-kind", 404], ["missing-id", 400],
       ["blank-id", 400], ["bad-deadline", 400], ["fractional-deadline", 400],
+      ["real-deadline-empty", 400], ["real-deadline-invalid-snapshot", 409],
+      ["real-deadline-missing-parent", 404],
       ["expired", 400], ["missing-parent-child", 404], ["empty-parent-child", 400],
       ["invalid-snapshot", 409], ["parent-not-done", 409], ["self-parent", 409],
       ["invalid-child-status", 409],
