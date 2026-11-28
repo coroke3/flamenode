@@ -503,6 +503,92 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("#924 acceptance: participant editor receives every CURRENT-valid multilingual chapter note", async () => {
+    const { parseVideoMemberInputs, normalizeMemberChapters } = await import("../../../src/lib/video/memberInputs.ts");
+    const limit = 64 * 1024;
+    const videoId = "av-924-member-notes";
+    const path = `/videos/${videoId}/members`;
+    const projection = sqlite.prepare(`SELECT json_group_array(json_object('time', q.chapter_time, 'label', q.chapter_label, 'note', q.note)) AS chapters FROM (
+      SELECT c.chapter_time, c.chapter_label, coalesce(c.note, '') AS note FROM video_chapters c
+      WHERE c.video_id = ? AND (instr(c.id, ? || ':member:') = 1 OR instr(c.id, ? || ':legacy:') = 1)
+      ORDER BY c.chapter_time, c.id
+    ) q`);
+    const storedMembers = sqlite.prepare("SELECT * FROM video_members WHERE video_id = ? ORDER BY order_index, id");
+    const storedChapters = sqlite.prepare("SELECT * FROM video_chapters WHERE video_id = ? ORDER BY chapter_time, id");
+    // This is a positive acceptance test, not approval of the existing 503.
+    // It must land together with a fix or a reviewed complete-snapshot contract.
+    for (const [kind, unit, noteUnits, count, perColumnOver, aggregateOver] of [
+      ["ascii", "a", 1000, 1, false, false],
+      ["cjk aggregate", "\u65e5", 500, 2, false, true],
+      ["cjk single", "\u65e5", 1000, 1, true, true],
+    ]) {
+      sqlite.exec("SAVEPOINT issue924_member_notes");
+      try {
+        const base = sqlite.prepare("SELECT * FROM videos WHERE id = 'av-overflow'").get();
+        insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
+        const input = Array.from({ length: count }, (_, i) => ({
+          name: `Probe ${i}`, x_user_id: ["alice_x", "orph_x"][i], role: "Illustrator", comment: "",
+          chapters: Array.from({ length: 30 }, (_, j) => ({
+            time: `${j}:00`, label: unit.repeat(118) + String(j).padStart(2, "0"),
+            note: unit.repeat(noteUnits - 2) + String(j).padStart(2, "0"),
+          })),
+        }));
+        const parsed = parseVideoMemberInputs(JSON.stringify(input), true);
+        assert.equal(parsed.ok, true, kind);
+        assert.deepEqual(parsed.members, input);
+        const expected = [];
+        const sizes = [];
+        for (const [i, member] of parsed.members.entries()) {
+          const id = `vm-924-note-${i}`;
+          const normalized = normalizeMemberChapters(member, i);
+          assert.equal(normalized.ok, true);
+          insert(sqlite, "video_members", { id, video_id: videoId, name: member.name, x_user_id: member.x_user_id, role: member.role, comment: member.comment, is_public_member: 1, order_index: i, can_edit: i });
+          for (const [j, ch] of Array.from(normalized.chapters.entries()).reverse()) {
+            insert(sqlite, "video_chapters", { id: `${id}:${j % 2 ? "legacy" : "member"}:${j}`, video_id: videoId, x_user_id: member.x_user_id, chapter_time: ch.time_seconds, chapter_label: ch.label, note: ch.note, created_at: T0, updated_at: T0 });
+          }
+          const raw = projection.get(videoId, id, id).chapters;
+          assert.ok(raw.length <= limit, "predecessor UTF-16 guard accepts the fixture");
+          const actual = JSON.parse(raw).map(ch => ({ time: formatMemberChapterTime(ch.time), label: ch.label, note: ch.note }));
+          assert.deepEqual(actual, member.chapters);
+          sizes.push(Buffer.byteLength(raw));
+          expected.push({ ...member, order_index: i, can_edit: i, is_public_member: 1 });
+        }
+        assert.equal(sizes.some(n => n > limit), perColumnOver);
+        assert.equal(sizes.reduce((sum, n) => sum + n, 0) > limit, aggregateOver);
+        insert(sqlite, "video_members", { id: "vm-924-note-hidden", video_id: videoId, name: "Hidden", is_public_member: 0, order_index: 99, can_edit: 1 });
+        for (const [id, vid] of [["vm-924-note-hidden:member:0", videoId], ["vc-924-note-unmanaged", videoId], ["vm-924-note-0:member:foreign", "av-pending-1"]]) {
+          insert(sqlite, "video_chapters", { id, video_id: vid, chapter_time: 0, chapter_label: "excluded", note: "excluded", created_at: T0, updated_at: T0 });
+        }
+        const beforeMembers = storedMembers.all(videoId);
+        const beforeChapters = storedChapters.all(videoId);
+        for (const [token, status] of [[null, 401], ["tok-alice", 403]]) {
+          const denied = await call(path, token);
+          assert.equal(denied.status, status);
+          assert.equal(denied.headers.get("cache-control"), "private, no-store");
+          assert.ok(!Object.hasOwn(denied.body, "initialMembers"));
+          assert.equal(denied.stats.writes, 0);
+        }
+        const res = await call(path, "tok-root");
+        assert.equal(res.headers.get("cache-control"), "private, no-store");
+        assert.equal(res.stats.statements, 3);
+        assert.equal(res.stats.writes, 0);
+        assert.equal(res.stats.batches, 0);
+        assert.ok(res.stats.maxBinds <= 100);
+        assert.deepEqual(storedMembers.all(videoId), beforeMembers);
+        assert.deepEqual(storedChapters.all(videoId), beforeChapters);
+        assert.equal(res.status, 200, `${kind}: valid complete edit snapshot must not become unavailable`);
+        const validated = AdminVideoMembersResponseSchema.parse(res.body);
+        assert.equal(validated.video.id, videoId);
+        assert.deepEqual(validated.initialMembers, expected, `${kind}: no partial replacement snapshot`);
+      } finally {
+        sqlite.exec("ROLLBACK TO issue924_member_notes; RELEASE issue924_member_notes");
+      }
+      assert.equal(storedMembers.all(videoId).length, 0);
+      assert.equal(storedChapters.all(videoId).length, 0);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM video_chapters WHERE id = 'vm-924-note-0:member:foreign'").get().n, 0);
+    }
+  });
+
   test("#924 characterization: X-ID remaps amplify admin video detail beyond individually bounded JSON", async () => {
     const limit = 64 * 1024;
     const videoId = "av-924-xmerge";
