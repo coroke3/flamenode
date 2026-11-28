@@ -1721,3 +1721,109 @@ test("SEC-798: local Workerd waitUntil retains originating request KV after resp
     await within(mf.dispose(), "dispose", 15_000);
   }
 });
+
+// Test-only pre-mutation fault injection around actual local KV and waitUntil.
+// An advancing observation clock keeps retries in the same minute.
+test("SEC-798: local Workerd failure receipts keep retry accounting", { timeout: 90_000 }, async () => {
+  const { Miniflare } = await import("miniflare");
+  const missKey = "public:degraded_circuit:miss:1";
+  const openKey = "public:degraded_circuit:open";
+  const streakKey = "public:degraded_circuit:hit_streak";
+  const within = async (promise, label, ms = 10_000) => {
+    let timer;
+    try {
+      return await Promise.race([promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Error("local Workerd timeout: " + label)), ms);
+      })]);
+    } finally { clearTimeout(timer); }
+  };
+  for (const fault of ["counter", "marker", "cleanup"]) {
+    const worker = [
+      'import { AsyncLocalStorage } from "node:async_hooks";',
+      'const fault = ' + JSON.stringify(fault) + ';',
+      "\nconst trace = [], violations = [];\nlet now = 60000;\nconst Date = { now: () => now };\nconst active = new AsyncLocalStorage();\nfunction getCloudflareContext() { return { ctx: active.getStore()?.ctx }; }\nfunction getOperationModeKv() {\n  const state = active.getStore();\n  if (!state) { violations.push(\"missing binding context\"); return undefined; }\n  return state.kv;\n}\n",
+      program,
+      "\nexport default { async fetch(request, env, ctx) {\n  const route = new URL(request.url).pathname;\n  if (route === \"/receipt\") return Response.json({ trace, violations });\n  if (![\"/A\", \"/B\", \"/C\", \"/D\"].includes(route)) return new Response(\"unknown\", { status: 404 });\n  if (route === \"/C\") now = 60999;\n  if (route === \"/D\") now = 61000;\n  const id = route.slice(1), state = { id };\n  const observe = (action, key = null, value = null) => {\n    trace.push([id, action, key, value, now]);\n    if (active.getStore() !== state) violations.push(id + \":\" + action);\n  };\n  state.ctx = { waitUntil(lifetime) {\n    if (this !== state.ctx) violations.push(id + \":receiver\");\n    ctx.waitUntil(lifetime); observe(\"registered\");\n    lifetime.then(() => observe(\"settled\"), () => observe(\"rejected\"));\n  } };\n  const binding = env.KV;\n  const fail = async (key) => {\n    observe(\"paused\", key);\n    const gate = await env.GATE.fetch(\"https://gate.invalid/hold\");\n    if (!gate.ok) throw Error(\"host gate failed\");\n    await gate.text();\n    observe(\"injected-failure\", key);\n    throw Error(\"injected pre-mutation failure\");\n  };\n  state.kv = {\n    async get(key) { observe(\"get\", key); return binding.get(key); },\n    async put(key, value, options) {\n      observe(\"put\", key, value);\n      if (id === \"A\" && ((fault === \"counter\" && key === degradedCircuitMissKey(1)) ||\n        (fault === \"marker\" && key === degradedCircuitOpenKey()))) await fail(key);\n      await binding.put(key, value, options); observe(\"ack-put\", key, value);\n    },\n    async delete(key) {\n      observe(\"delete\", key);\n      if (id === \"A\" && fault === \"cleanup\" && key === degradedCircuitHitStreakKey()) await fail(key);\n      await binding.delete(key); observe(\"ack-delete\", key);\n    },\n  };\n  return active.run(state, async () => {\n    if (id === \"B\") {\n      recordDegradedCircuitR2HitBestEffort();\n      return Response.json({ open: await isDegradedD1CircuitOpen() });\n    }\n    recordDegradedCircuitR2MissBestEffort();\n    return new Response(\"scheduled\");\n  });\n} };\n",
+    ].join("\n");
+    let release, entered;
+    const gate = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { entered = resolve; });
+    let calls = 0;
+    const mf = new Miniflare({
+      modules: true, script: worker,
+      compatibilityDate: "2025-10-01", compatibilityFlags: ["nodejs_compat"],
+      kvNamespaces: ["KV"],
+      serviceBindings: { GATE: async request => {
+        calls++;
+        assert.equal(new URL(request.url).pathname, "/hold");
+        entered(); await gate; return new Response("release");
+      } },
+    });
+    const dispatch = async route => {
+      const res = await within(mf.dispatchFetch("http://localhost/" + route), fault + "/" + route);
+      assert.equal(res.status, 200, fault + "/" + route);
+      return res;
+    };
+    const receipt = async () => (await dispatch("receipt")).json();
+    const settled = async id => {
+      const deadline = Date.now() + 10_000;
+      do {
+        const observed = await receipt();
+        if (observed.trace.some(([who, event]) => who === id && event === "settled")) return observed;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      } while (Date.now() < deadline);
+      assert.fail(fault + ": lifetime did not settle: " + id);
+    };
+    const writeEvents = ({ trace }) => trace.filter(([, event]) => event === "put" || event === "delete");
+    try {
+      const kv = await within(mf.getKVNamespace("KV"), fault + "/namespace");
+      const read = key => within(kv.get(key), fault + "/read " + key);
+      if (fault !== "counter") {
+        await within(kv.put(missKey, "19"), fault + "/seed counter");
+        await within(kv.put(streakKey, "2"), fault + "/seed streak");
+        // Allow real elapsed time as well as the deterministic in-worker clock.
+        await new Promise(resolve => setTimeout(resolve, 1100));
+      }
+      assert.equal(await read(openKey), null);
+      assert.equal(await (await dispatch("A")).text(), "scheduled");
+      await within(started, fault + "/A reached gate");
+      assert.equal(calls, 1);
+      assert.deepEqual(await (await dispatch("B")).json(), { open: fault !== "counter" });
+      const pending = await settled("B");
+      assert.ok(pending.trace.some(([id, event]) => id === "A" && event === "paused"));
+      assert.ok(!pending.trace.some(([id, event]) => id === "A" && event === "settled"));
+      assert.deepEqual(pending.violations, []);
+      release();
+      const failed = await settled("A");
+      assert.equal(failed.trace.filter(([id, event]) => id === "A" && event === "injected-failure").length, 1);
+      assert.equal(await read(missKey), fault === "counter" ? null : "20");
+      assert.equal(await read(openKey), fault === "cleanup" ? "1" : null);
+      const before = writeEvents(failed);
+      assert.equal(await (await dispatch("C")).text(), "scheduled");
+      const early = await settled("C");
+      assert.deepEqual(writeEvents(early), before, fault + ": no retry at 999ms");
+      assert.equal(await (await dispatch("D")).text(), "scheduled");
+      const done = await settled("D");
+      const writes = writeEvents(done);
+      assert.equal(writes.filter(([, , key]) => key === missKey).length, fault === "counter" ? 2 : 1);
+      assert.equal(writes.filter(([, , key]) => key === openKey).length, fault === "counter" ? 0 : fault === "marker" ? 2 : 1);
+      assert.equal(writes.filter(([, , key]) => key === streakKey).length, fault === "counter" ? 0 : fault === "cleanup" ? 2 : 1);
+      assert.ok(writes.slice(before.length).every(([id, , , , at]) => id === "D" && at === 61000));
+      const acks = done.trace.filter(([, action]) => action === "ack-put" || action === "ack-delete");
+      assert.deepEqual(acks.filter(([, , key]) => key === missKey).map(([, , , value]) => value),
+        [fault === "counter" ? "3" : "20"]);
+      assert.equal(await read(missKey), fault === "counter" ? "3" : "20");
+      assert.equal(await read(openKey), fault === "counter" ? null : "1");
+      assert.equal(await read(streakKey), null);
+      for (const id of ["A", "B", "C", "D"]) {
+        assert.equal(done.trace.filter(([who, event]) => who === id && event === "registered").length, 1);
+        assert.equal(done.trace.filter(([who, event]) => who === id && event === "settled").length, 1);
+      }
+      assert.ok(!done.trace.some(([, event]) => event === "rejected"));
+      assert.deepEqual(done.violations, []);
+      assert.equal(calls, 1);
+    } finally {
+      release(); await within(mf.dispose(), fault + "/dispose", 15_000);
+    }
+  }
+});
