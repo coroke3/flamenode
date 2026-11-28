@@ -48,6 +48,9 @@ const previewValidationSchema = z.object({
 const applySchema = z.object({
   ok: z.literal(true),
   mode: z.enum(["preview", "apply"]).optional(),
+  // CURRENT includes the plan hash on completion; keep it for receipt binding,
+  // never display it. Older provisional fixtures may omit it.
+  plan_hash: z.string().min(1).optional(),
   continuation_required: z.boolean().optional(),
   committed: z.boolean().optional(),
   kind: z.string().optional(),

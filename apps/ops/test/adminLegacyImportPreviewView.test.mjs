@@ -527,3 +527,96 @@ test("MIG-0737 U02: retiring file selection stops stale row estimates and later 
     assert.equal(calls, 0);
   } finally { await ui.cleanup(); }
 });
+
+
+test("MIG-0737 U02: confirmed complete chunk skips only recorded ranges, never sends next request", async () => {
+  const large = new File(["id,title\n" + Array.from({ length: 501 }, (_, i) => i + ",row").join("\n")], "chunks.csv");
+  const requests = [];
+  let range, applyCount = 0;
+  const ui = await mount({ allowApply: true, confirmApply: () => true, fetchFn: async (_, init) => {
+    requests.push(init.body);
+    if (init.body.get("mode") === "preview") {
+      const startRow = Number(init.body.get("range_start_0"));
+      const endRow = Number(init.body.get("range_end_0"));
+      range = { fileName: large.name, sourceRows: 501, startRow, endRow, selectedRows: endRow - startRow + 1 };
+      return reply(200, { ...preview(), file_ranges: [range] });
+    }
+    applyCount++;
+    return applyCount === 1 ? reply(200, step) : reply(200, {
+      ok: true, mode: "apply", plan_hash: "private-hash", continuation_required: false,
+      result: { complete: true }, progress: { stage: "complete", index: 0, completed: 2, total: 2 },
+    });
+  } });
+  const completeCount = () => ui.host.querySelector("[data-legacy-completed-chunks]").textContent;
+  const getRange = () => ["range_start_0", "range_end_0"].map(name => ui.host.querySelector('input[name="' + name + '"]').value);
+  try {
+    await chooseFiles(ui, [large]);
+    await click(ui, "先頭250行を入力");
+    await click(ui, "次のチャンクを入力");
+    assert.deepEqual(getRange(), ["251", "500"]);
+    await click(ui, "サーバーでプレビュー");
+    await click(ui, "確認して1ステップ反映");
+    assert.match(completeCount(), /0\/3/);
+    await click(ui, "続きの1ステップを承認して実行");
+    assert.match(completeCount(), /1\/3/);
+    assert.match(ui.host.textContent, /この範囲は反映完了済み/);
+    assert.equal(requests.length, 3);
+    await click(ui, "先頭250行を入力");
+    await click(ui, "次のチャンクを入力");
+    assert.deepEqual(getRange(), ["501", "501"]);
+    assert.equal(requests.length, 3);
+    assert.equal(buttonNamed(ui, "確認して1ステップ反映").disabled, true);
+    await click(ui, "サーバーでプレビュー");
+    await click(ui, "確認して1ステップ反映");
+    assert.match(completeCount(), /2\/3/);
+    assert.doesNotMatch(ui.host.innerHTML, /private-token|private-hash/);
+    const select = ui.host.querySelector('select[aria-label="提案チャンクサイズ"]');
+    await React.act(async () => { select.value = "100"; select.dispatchEvent(new dom.window.Event("change", { bubbles: true })); });
+    await flush();
+    assert.match(completeCount(), /0\/6/);
+    assert.deepEqual(getRange(), ["501", "501"]);
+    await chooseFiles(ui, [new File([await large.text()], "chunks.csv")]);
+    assert.match(completeCount(), /0\/6/);
+  } finally { await ui.cleanup(); }
+});
+
+test("MIG-0737 U02: unbound, incomplete and ambiguous receipts cannot mark a chunk complete", async () => {
+  const large = new File(["id\n" + "1\n".repeat(251)], "chunks.csv");
+  const receipt = { fileName: large.name, sourceRows: 251, startRow: 1, endRow: 250, selectedRows: 250 };
+  const done = { ok: true, mode: "apply", plan_hash: "private-hash", continuation_required: false,
+    result: { complete: true }, progress: { stage: "complete", index: 0, completed: 2, total: 2 } };
+  const variants = [
+    { fileRanges: [receipt], response: { ...done, plan_hash: "other-hash" } },
+    { fileRanges: [receipt], response: { ...done, plan_hash: undefined } },
+    { fileRanges: [receipt], response: { ...done, result: { complete: false } } },
+    { fileRanges: [receipt], response: { ...done, progress: { stage: "complete", index: 0, completed: 1, total: 2 } } },
+    { fileRanges: [receipt], response: { ...done, continuation_required: true } },
+    { fileRanges: undefined, response: done },
+    { fileRanges: [{ ...receipt, sourceRows: 252 }], response: done },
+    { fileRanges: [{ ...receipt, selectedRows: 249 }], response: done },
+    { fileRanges: [{ ...receipt, startRow: 2, selectedRows: 249 }], response: done },
+    { fileRanges: [{ ...receipt, fileName: "other.csv" }], response: done },
+    { fileRanges: [receipt, receipt], response: done, files: [large, large] },
+    { fileRanges: [receipt], response: committedPending, status: 503 },
+  ];
+  for (const v of variants) {
+    const ui = await mount({ allowApply: true, confirmApply: () => true, fetchFn: async (_, init) =>
+      init.body.get("mode") === "preview"
+        ? reply(200, { ...preview(), file_ranges: v.fileRanges })
+        : reply(v.status ?? 200, v.response) });
+    try {
+      await chooseFiles(ui, v.files ?? [large]);
+      if (v.files) {
+        await changeRange(ui, "range_start_0", "1");
+        await changeRange(ui, "range_end_0", "250");
+      } else {
+        await click(ui, "先頭250行を入力");
+      }
+      await click(ui, "サーバーでプレビュー");
+      await click(ui, "確認して1ステップ反映");
+      for (const el of ui.host.querySelectorAll("[data-legacy-completed-chunks]")) assert.match(el.textContent, /0\/2/);
+      assert.doesNotMatch(ui.host.textContent, /この範囲は反映完了済み/);
+      assert.doesNotMatch(ui.host.innerHTML, /other-hash|private-hash|private-token/);
+    } finally { await ui.cleanup(); }
+  }
+});

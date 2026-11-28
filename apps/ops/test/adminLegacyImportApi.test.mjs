@@ -397,3 +397,15 @@ test("MIG-0737 U02: mapping decisions enforce CURRENT count, source keys, labels
   assert.equal(good.status, "ok");
   assert.equal(calls, 1);
 });
+
+
+test("MIG-0737 U02: success receipt retains optional CURRENT plan hash for completion binding", async () => {
+  const done = { ok: true, mode: "apply", continuation_required: false,
+    result: { complete: true }, progress: { stage: "complete", index: 0, completed: 1, total: 1 } };
+  for (const plan_hash of [credential.planHash, "other-plan", undefined]) {
+    const result = await applyLegacyImportStep(async () => json(200, { ...done, plan_hash }), credential, now);
+    assert.equal(result.status, "ok");
+    assert.equal(result.data.plan_hash, plan_hash);
+  }
+  assert.deepEqual(await applyLegacyImportStep(async () => json(200, { ...done, plan_hash: "" }), credential, now), { status: "unavailable" });
+});

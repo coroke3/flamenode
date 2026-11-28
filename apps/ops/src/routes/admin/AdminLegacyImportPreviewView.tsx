@@ -8,6 +8,7 @@ import {
   type LegacyPreviewCredential,
   type LegacyImportPreview,
   type LegacyImportApplyResponse,
+  type LegacyImportStep,
 } from "../../api/adminLegacyImport.js";
 
 type FileRange = { start: string; end: string };
@@ -97,20 +98,74 @@ type SuggestedRange = { startRow: number; endRow: number };
 
 // CURRENT first/next rule without allocating a range for every chunk.
 // These are estimates only; the server validates actual rows.
-function nextSuggestedRange(sourceRows: number, chunkSize: number, range: FileRange): SuggestedRange | null {
+function nextSuggestedRange(
+  sourceRows: number, chunkSize: number, range: FileRange, completed: ReadonlySet<number>,
+): SuggestedRange | null {
   if (!Number.isSafeInteger(sourceRows) || sourceRows <= chunkSize || !CHUNK_SIZES.includes(chunkSize)) return null;
   const start = range.start.trim() ? Number(range.start) : 1;
   const end = range.end.trim() ? Number(range.end) : sourceRows;
   const valid = Boolean(range.start.trim() || range.end.trim()) && validRange(range) &&
     start <= sourceRows && end <= sourceRows;
   // CURRENT picks the first chunk whose start is greater than the current start.
-  const next = valid ? (Math.floor((start - 1) / chunkSize) + 1) * chunkSize + 1 : 1;
+  let next = valid ? (Math.floor((start - 1) / chunkSize) + 1) * chunkSize + 1 : 1;
+  while (next <= sourceRows && completed.has(next)) next += chunkSize;
   return next <= sourceRows ? { startRow: next, endRow: Math.min(next + chunkSize - 1, sourceRows) } : null;
+}
+
+type CompletedChunkStarts = Map<number, Set<number>>;
+
+function isCompletedPlan(step: LegacyImportStep, planHash: string): boolean {
+  const result = step.result;
+  const progress = step.progress;
+  return step.plan_hash === planHash && step.continuation_required === false &&
+    typeof result === "object" && result !== null && "complete" in result && result.complete === true &&
+    progress !== undefined && progress.stage === "complete" && progress.index === 0 &&
+    Number.isSafeInteger(progress.total) && progress.total >= 0 && progress.completed === progress.total;
+}
+
+// Only record server-confirmed ranges from the current preview. Do not
+// infer completed rows from an estimate, a file name alone, or manual input.
+function completedChunkEntries({
+  files, ranges, estimatedRows, previewRanges, chunkSize,
+}: {
+  files: ReadonlyArray<Pick<File, "name">>;
+  ranges: ReadonlyArray<FileRange>;
+  estimatedRows: ReadonlyArray<number | null | undefined>;
+  previewRanges: LegacyImportPreview["file_ranges"];
+  chunkSize: number;
+}): Array<[number, number]> {
+  if (!previewRanges || files.length > 20 || previewRanges.length !== files.length ||
+      new Set(files.map(file => file.name)).size !== files.length || !CHUNK_SIZES.includes(chunkSize)) return [];
+  const entries: Array<[number, number]> = [];
+  for (const [index, receipt] of previewRanges.entries()) {
+    const rows = estimatedRows[index];
+    const input = ranges[index];
+    const { startRow: start, endRow: end, sourceRows, selectedRows, fileName } = receipt;
+    if (typeof rows !== "number" || !Number.isSafeInteger(rows) || rows <= chunkSize ||
+        rows !== sourceRows || fileName !== files[index].name || !input || !validRange(input) ||
+        !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || start > rows ||
+        start !== (input.start.trim() ? Number(input.start) : 1) ||
+        end !== (input.end.trim() ? Number(input.end) : rows) ||
+        (start - 1) % chunkSize !== 0 || end !== Math.min(start + chunkSize - 1, rows) ||
+        selectedRows !== end - start + 1) continue;
+    entries.push([index, start]);
+  }
+  return entries;
+}
+
+function recordCompletedChunks(current: CompletedChunkStarts, entries: ReadonlyArray<readonly [number, number]>): CompletedChunkStarts {
+  const next = new Map(current);
+  for (const [index, start] of entries) {
+    const completed = new Set(next.get(index));
+    completed.add(start);
+    next.set(index, completed);
+  }
+  return next;
 }
 
 /** MIG-0737 U02: isolated legacy-import shell.
  * Not routed, apply OFF by default until MIG-0645, MIG-0726 and independent review.
- * CURRENT's full chunk list/completion tracking/progressive apply are not yet ported.
+ * CURRENT's full chunk list, next-range banner and progressive apply are not yet ported.
  */
 export function AdminLegacyImportPreviewView({
   fetchFn = fetch,
@@ -125,6 +180,7 @@ export function AdminLegacyImportPreviewView({
   const [ranges, setRanges] = React.useState<FileRange[]>([]);
   const [estimatedRows, setEstimatedRows] = React.useState<Array<number | null | undefined>>([]);
   const [chunkSize, setChunkSize] = React.useState(250);
+  const [completedChunks, setCompletedChunks] = React.useState<CompletedChunkStarts>(() => new Map());
   const estimateEpoch = React.useRef(0);
   const [credential, setCredential] = React.useState<LegacyPreviewCredential | null>(null);
   const [preview, setPreview] = React.useState<LegacyImportPreview | null>(null);
@@ -201,6 +257,7 @@ export function AdminLegacyImportPreviewView({
     setFiles([]);
     setRanges([]);
     setEstimatedRows([]);
+    setCompletedChunks(new Map());
     estimateEpoch.current += 1;
     // React treats function values as updaters; wrap the fetch transport in a thunk.
     setSource(() => fetchFn);
@@ -216,6 +273,7 @@ export function AdminLegacyImportPreviewView({
     if (busy || active.current || !trusted || recoveryPending || !liveForm()) return;
     reset();
     clearMappings();
+    setCompletedChunks(new Map());
     const selected = list ? Array.from(list) : [];
     setFiles(selected);
     setRanges(selected.map(() => ({ start: "", end: "" })));
@@ -246,6 +304,7 @@ export function AdminLegacyImportPreviewView({
     const hadPreview = currentPreview !== null;
     reset();
     setChunkSize(next);
+    setCompletedChunks(new Map());
     if (hadPreview) setMessage("入力が変更されたため、プレビューをやり直してください。");
   }
 
@@ -390,6 +449,12 @@ export function AdminLegacyImportPreviewView({
         });
         setMessage("1ステップが完了しました。続きは内容を確認して再度承認してください。");
       } else {
+        if (isCompletedPlan(result.data, issued.planHash)) {
+          const entries = completedChunkEntries({
+            files, ranges, estimatedRows, previewRanges: currentPreview?.file_ranges, chunkSize,
+          });
+          if (entries.length) setCompletedChunks(current => recordCompletedChunks(current, entries));
+        }
         setMessage("反映処理が終了しました。結果と公開反映を確認してください。");
       }
     } finally {
@@ -405,7 +470,7 @@ export function AdminLegacyImportPreviewView({
     <section aria-label="旧形式インポート">
       <h2>旧形式インポート</h2>
       <p>旧JSON・CSV・TSVを現行DB正本に変換します。プレビューが完了するまで反映できません。</p>
-      <p>現行の全チャンク一覧・完了管理・複数ステップ自動再開は移行準備中です。</p>
+      <p>現行の全チャンク一覧・完了後バナー・複数ステップ自動再開は移行準備中です。</p>
       <label>インポートファイル
         <input type="file" multiple accept=".json,.csv,.tsv,application/json,text/csv,text/tab-separated-values"
           disabled={busy || !trusted || recoveryPending} onChange={(event) => chooseFiles(event.currentTarget.files)} />
@@ -419,7 +484,11 @@ export function AdminLegacyImportPreviewView({
       {files.length > 0 ? <ul>{files.map((file, i) => {
         const count = trusted ? estimatedRows[i] : undefined;
         const first = typeof count === "number" && count > chunkSize ? { startRow: 1, endRow: chunkSize } : null;
-        const next = typeof count === "number" ? nextSuggestedRange(count, chunkSize, ranges[i] ?? { start: "", end: "" }) : null;
+        const completed = trusted ? completedChunks.get(i) ?? new Set<number>() : new Set<number>();
+        const next = typeof count === "number" ? nextSuggestedRange(count, chunkSize, ranges[i] ?? { start: "", end: "" }, completed) : null;
+        const selectedStart = Number(ranges[i]?.start);
+        const selectedComplete = typeof count === "number" && completed.has(selectedStart) &&
+          Number(ranges[i]?.end) === Math.min(selectedStart + chunkSize - 1, count);
         return (
         <li key={i}>
           {file.name}（{file.size} bytes）
@@ -439,6 +508,8 @@ export function AdminLegacyImportPreviewView({
           </label>
           {first ? <div data-legacy-chunk-suggestions>
             <p>提案範囲は推定です。各チャンクの反映完了を確認してから次の範囲をプレビューしてください。</p>
+            <p data-legacy-completed-chunks>完了チャンク: {completed.size}/{typeof count === "number" ? Math.ceil(count / chunkSize) : 0}</p>
+            {selectedComplete ? <p role="status">この範囲は反映完了済みです。</p> : null}
             <button type="button" disabled={busy || !trusted || recoveryPending}
               onClick={() => applySuggestedRange(i, first)}>先頭{chunkSize}行を入力</button>
             <button type="button" disabled={busy || !trusted || recoveryPending || !next}
