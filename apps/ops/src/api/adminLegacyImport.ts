@@ -165,22 +165,55 @@ async function submit(
   }
 }
 
+export type LegacyFieldDecision =
+  | { source_key: string; action: "ignore" }
+  | { source_key: string; action: "custom_question"; question_label: string };
+
+// RH-002's request envelope and normalize.ts validation, not DB authority.
+// Do not mirror the server's canonical-column registry or event/answer limits.
+export function serializeLegacyFieldDecisions(decisions: ReadonlyArray<LegacyFieldDecision>): string | null {
+  if (!Array.isArray(decisions) || decisions.length > 50) return null;
+  const seen = new Set<string>();
+  const labels = new Set<string>();
+  const wire: LegacyFieldDecision[] = [];
+  for (let i = 0; i < decisions.length; i++) {
+    if (!Object.hasOwn(decisions, i)) return null;
+    const decision = decisions[i];
+    if (!decision || typeof decision !== "object" || Array.isArray(decision)) return null;
+    const { source_key: key, action } = decision;
+    if (typeof key !== "string" || !key || key !== key.trim() ||
+        key.length > 120 || /[\u0000-\u001F\u007F]/.test(key) || seen.has(key)) return null;
+    seen.add(key);
+    if (action === "ignore") {
+      if (Object.keys(decision).some(k => k !== "source_key" && k !== "action")) return null;
+      wire.push({ source_key: key, action });
+    } else if (action === "custom_question") {
+      if (Object.keys(decision).some(k => k !== "source_key" && k !== "action" && k !== "question_label")) return null;
+      if (typeof decision.question_label !== "string") return null;
+      const label = decision.question_label.trim();
+      if (!label || label.length > 120 || labels.has(label) || labels.size >= 18) return null;
+      labels.add(label);
+      // CURRENT's UI sends the trimmed question label.
+      wire.push({ source_key: key, action, question_label: label });
+    } else {
+      return null;
+    }
+  }
+  const json = JSON.stringify(wire);
+  return new TextEncoder().encode(json).byteLength <= 16 * 1024 ? json : null;
+}
+
 export async function previewLegacyImport(
   fetchFn: OpsFetch,
   fields: FormData,
   files: ReadonlyArray<File>,
-  decisions: ReadonlyArray<
-    { source_key: string; action: "ignore" } |
-    { source_key: string; action: "custom_question"; question_label: string }
-  > = [],
+  decisions: ReadonlyArray<LegacyFieldDecision> = [],
   signal?: AbortSignal,
   nowSeconds: number = Math.floor(Date.now() / 1000),
 ): Promise<LegacyImportPreviewResponse> {
-  if (files.length < 1 || files.some(f => !f.name || f.size < 0) ||
-    decisions.some(d => !d.source_key.trim() ||
-      (d.action === "custom_question" && (!d.question_label.trim() || d.question_label.length > 120)))) {
-    return { status: "unavailable" };
-  }
+  if (files.length < 1 || files.some(f => !f.name || f.size < 0)) return { status: "unavailable" };
+  const serializedDecisions = serializeLegacyFieldDecisions(decisions);
+  if (serializedDecisions === null) return { status: "unavailable" };
   const form = new FormData();
   // Preserve CURRENT form options without accidentally replaying stale preview credentials.
   for (const [key, value] of fields.entries()) {
@@ -190,7 +223,7 @@ export async function previewLegacyImport(
     }
   }
   form.set("mode", "preview");
-  form.set("video_custom_field_decisions", JSON.stringify(decisions));
+  form.set("video_custom_field_decisions", serializedDecisions);
   for (const file of files) form.append("files", file);
   const result = await submit(fetchFn, form, signal);
   if (result.status !== "ok") return result;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  previewLegacyImport, applyLegacyImportStep,
+  previewLegacyImport, applyLegacyImportStep, serializeLegacyFieldDecisions,
 } from "../.test-dist/apps/ops/src/api/adminLegacyImport.js";
 
 const now = 1_800_000_000;
@@ -345,4 +345,55 @@ test("MIG-0737 U02: validation error bodies retain the 64 KiB stream bound and a
   controller.abort();
   assert.deepEqual(await pending, { status: "unavailable" });
   assert.equal(cancelled, true);
+});
+
+test("MIG-0737 U02: mapping decisions enforce CURRENT count, source keys, labels and UTF-8 envelope", async () => {
+  const ignored = source_key => ({ source_key, action: "ignore" });
+  const custom = (source_key, question_label) => ({ source_key, action: "custom_question", question_label });
+  assert.equal(serializeLegacyFieldDecisions([]), "[]");
+  const fifty = Array.from({ length: 50 }, (_, i) => ignored("field_" + i));
+  assert.deepEqual(JSON.parse(serializeLegacyFieldDecisions(fifty)), fifty);
+  const eighteen = Array.from({ length: 18 }, (_, i) => custom("field_" + i, "質問" + i));
+  assert.deepEqual(JSON.parse(serializeLegacyFieldDecisions(eighteen)), eighteen);
+  assert.deepEqual(JSON.parse(serializeLegacyFieldDecisions([custom("__proto__", "  質問😀  "), ignored("constructor")])),
+    [custom("__proto__", "質問😀"), ignored("constructor")]);
+  const dense = Array.from({ length: 50 }, (_, i) => ignored(i + "日".repeat(117)));
+  const byteCount = values => Buffer.byteLength(JSON.stringify(values));
+  // Build a valid 50-item envelope at the exact byte boundary using mixed ASCII and Japanese.
+  const exact = fifty.map((_, i) => ignored(i + "_" + "a".repeat(110)));
+  for (let i = 0; byteCount(exact) < 16384; i++) {
+    const item = exact[i % exact.length];
+    if (item.source_key.includes("a")) item.source_key = item.source_key.replace("a", "é");
+    else if (item.source_key.includes("é") && byteCount(exact) < 16384) item.source_key = item.source_key.replace("é", "日");
+    else throw Error("fixture exhausted");
+  }
+  assert.equal(byteCount(exact), 16384);
+  assert.deepEqual(JSON.parse(serializeLegacyFieldDecisions(exact)), exact);
+  const over = exact.map((d, i) => i === 0 ? { ...d, source_key: d.source_key + "x" } : d);
+  assert.equal(byteCount(over), 16385);
+  const invalid = [
+    [...fifty, ignored("extra")], [...eighteen, custom("extra", "19")],
+    [ignored("dup"), custom("dup", "different")],
+    [custom("a", "same"), custom("b", " same ")],
+    [ignored("")], [ignored(" x")], [ignored("x ")], [ignored("a\u0000b")],
+    [ignored("a\u007fb")], [ignored("x".repeat(121))], [custom("a", "  ")],
+    [custom("a", "日".repeat(121))], [custom("a", 5)], [{ source_key: "x", action: "guess" }],
+    [{ ...ignored("a"), question_label: "not allowed" }], [{ ...custom("a", "q"), extra: true }],
+    [null], Array(1), dense, over,
+  ];
+  let calls = 0;
+  const fetchFn = async () => { calls++; return json(200, preview); };
+  for (const values of invalid) {
+    assert.equal(serializeLegacyFieldDecisions(values), null, JSON.stringify(values).slice(0, 100));
+    assert.deepEqual(await previewLegacyImport(fetchFn, new FormData(), [file], values, undefined, now),
+      { status: "unavailable" });
+  }
+  assert.equal(calls, 0, "invalid decisions must not reach RH-002");
+  const good = await previewLegacyImport(async (_, init) => {
+    calls++;
+    assert.deepEqual(JSON.parse(init.body.get("video_custom_field_decisions")), [custom("a", "質問")]);
+    return json(200, preview);
+  }, new FormData(), [file], [custom("a", " 質問 ")], undefined, now);
+  assert.equal(good.status, "ok");
+  assert.equal(calls, 1);
 });
