@@ -2099,3 +2099,139 @@ test("U03v action rows require complete raw RH-014 identity and a matching nontr
   assert.equal(build({ overlay: unproven }), null);
   assert.equal(parse([owner, { id: "other", viewer_relation: "bad" }]).actionRowsComplete, false);
 });
+
+
+test("U03w mounted name dialog retires on Active X switch and BFCache; late denial cannot overwrite successor", async () => {
+  const React = (await import("react")).default;
+  const { JSDOM } = await import("jsdom");
+  const { EventSlotsViewerIsland, useSlotNameDialog } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const { ACTIVE_X_CHANGED_EVENT } = await import("../src/lib/client/activeXSwitchEvents.ts");
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", {
+    url: "https://flamenode.net/event/e/slots",
+  });
+  const domKeys = ["window", "document", "navigator", "HTMLElement", "Node"];
+  const previousDom = new Map(domKeys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of domKeys) Object.defineProperty(globalThis, key, {
+    configurable: true, writable: true, value: dom.window[key],
+  });
+  const previousFetch = globalThis.fetch;
+  const previousAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const { createRoot } = await import("react-dom/client");
+  const gets = [], posts = [], writes = [], reads = [], outcomes = [];
+  let publicReads = 0;
+  const values = new Map([
+    ["fn:lastSlotDisplayName:v2:x:alice", "Alice private preference"],
+    ["fn:lastSlotDisplayName:v2:x:bob", "Bob private preference"],
+  ]);
+  const storage = {
+    getItem(key) { reads.push(key); return values.get(key) ?? null; },
+    setItem(key, value) { writes.push([key, value]); throw Error("quota"); },
+  };
+  globalThis.fetch = async (url, init) => new Promise(resolve => {
+    const call = { url, init, resolve };
+    if (init?.method === "POST") posts.push(call);
+    else gets.push(call);
+  });
+  const makeOverlay = viewerXId => ({
+    loggedIn: true, authUnavailable: false, isBanned: false, needsTermsAcceptance: false,
+    canReserveSlot: true, canPost: true, operatorOverrideAllowed: false,
+    viewerXId, viewerXIdNotice: null, slots: [],
+  });
+  const slots = [{ id: "s", status: "available", start_time: null, sort_order: 1, label: "#1" }];
+  const intent = { operation: "reserve", slotId: "s", slotLabel: "#1", slots,
+    eventMaxSlots: 1, effectiveMaxSlots: 1, slotGapSec: 900,
+    operatorOverrideAllowed: false, canReserve: true, viewerXId: "untrusted", consecutiveGuidance: "" };
+  const baseSlots = [{ id: "s" }];
+  let committed;
+  const onOutcome = outcome => outcomes.push(outcome);
+  const refreshPublic = async () => { publicReads++; return true; };
+  function DialogHarness({ viewer }) {
+    const nameDialog = useSlotNameDialog("e", viewer, onOutcome, storage);
+    React.useLayoutEffect(() => { committed = nameDialog; }, [nameDialog]);
+    return React.createElement(React.Fragment, null, nameDialog.dialog);
+  }
+  function Harness() {
+    return React.createElement(EventSlotsViewerIsland, {
+      eventId: "e", baseSlots, accepting: true, eventStatus: "open", refreshPublic,
+    }, viewer => React.createElement(DialogHarness, { viewer }));
+  }
+  const root = createRoot(dom.window.document.getElementById("root"));
+  const settleGet = (index, viewerXId) => React.act(async () => {
+    gets[index].resolve({ ok: true, status: 200, json: async () => makeOverlay(viewerXId) });
+    await new Promise(resolve => setTimeout(resolve, 10));
+  });
+  const form = () => dom.window.document.querySelector("form[role='dialog']");
+  const name = () => form()?.querySelector("input")?.value;
+  const submit = () => form().dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+  const page = (type) => {
+    const event = new dom.window.Event(type);
+    Object.defineProperty(event, "persisted", { value: true });
+    dom.window.dispatchEvent(event);
+  };
+  try {
+    await React.act(async () => root.render(React.createElement(Harness)));
+    assert.equal(gets.length, 1);
+    await React.act(async () => assert.equal(committed.open(intent), false, "pending viewer cannot open"));
+    await settleGet(0, "Alice");
+    await React.act(async () => assert.equal(committed.open(intent), true));
+    const oldOpen = committed.open;
+    assert.equal(name(), "Alice private preference");
+    assert.equal(posts.length, 0);
+    await React.act(async () => submit());
+    assert.equal(posts.length, 1);
+    assertPost(posts[0], "/api/events/e/slots/s/reserve", {
+      display_name: "Alice private preference", consecutive_count: 1,
+    });
+    assert.equal(form().querySelector("button[type='submit']").disabled, true);
+    assert.deepEqual(writes, [["fn:lastSlotDisplayName:v2:x:alice", "Alice private preference"]]);
+    // An Active X change retires the old receipt while the POST is unresolved.
+    await React.act(async () => dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT)));
+    assert.equal(form(), null);
+    assert.equal(gets.length, 2);
+    await React.act(async () => assert.equal(oldOpen(intent), false));
+    await settleGet(1, "Bob");
+    await React.act(async () => assert.equal(committed.open(intent), true));
+    assert.equal(name(), "Bob private preference");
+    await React.act(async () => {
+      posts[0].resolve({ ok: false, status: 403, json: async () => ({
+        ok: false, message: "Alice old denial", reason: "forbidden",
+      }) });
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.equal(name(), "Bob private preference");
+    assert.doesNotMatch(form().textContent, /Alice old denial|Alice private preference/);
+    assert.equal(outcomes.length, 0, "stale typed denial must not publish");
+    assert.equal(publicReads, 0, "non-refresh denial does not reconcile");
+    assert.equal(gets.length, 2);
+    assert.equal(posts.length, 1);
+    const beforeFreeze = committed.open;
+    await React.act(async () => page("pagehide"));
+    assert.equal(form(), null);
+    assert.equal(gets.length, 2, "frozen document must not fetch");
+    await React.act(async () => assert.equal(beforeFreeze(intent), false));
+    await React.act(async () => page("pageshow"));
+    assert.equal(gets.length, 3);
+    assert.equal(form(), null);
+    await settleGet(2, "Bob");
+    assert.equal(form(), null, "restoration never reopens a private dialog automatically");
+    await React.act(async () => assert.equal(committed.open(intent), true));
+    assert.equal(name(), "Bob private preference");
+    assert.deepEqual(reads, [
+      "fn:lastSlotDisplayName:v2:x:alice",
+      "fn:lastSlotDisplayName:v2:x:bob",
+      "fn:lastSlotDisplayName:v2:x:bob",
+    ]);
+    assert.equal(posts.length, 1, "no replay across viewer switch or BFCache");
+  } finally {
+    await React.act(async () => root.unmount());
+    globalThis.fetch = previousFetch;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousAct;
+    for (const [key, descriptor] of previousDom) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    dom.window.close();
+  }
+});
