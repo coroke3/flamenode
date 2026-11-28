@@ -11,7 +11,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
-  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
+  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
 async function loadReplayWorker(generation, script, body) {
@@ -2108,6 +2108,61 @@ test("parseArgs defaults to wrangler/replay with >= 50 samples and rejects junk"
   assert.throws(() => parseArgs(["--remote"]), /Unsupported/);
   assert.throws(() => parseArgs(["--samples", "-1"]), /non-negative/);
   assert.throws(() => parseArgs(["--d1"]), /requires a value/);
+});
+
+test("MIG-0639: benchmark plan rejects unknown ids and invalid inventory before acquisition", () => {
+  const rows = Object.freeze(["RH-013", "RH-020", "S4", "RH-031-PLAYLIST", "BASELINE"].map(id => Object.freeze({ id })));
+  const ids = value => value.map(row => row.id);
+  assert.equal(selectBenchmarkScenarios(rows), rows);
+  assert.deepEqual(ids(selectBenchmarkScenarios(rows, null)), ids(rows));
+  for (const [only, expected] of [
+    [["RH-013"], ["RH-013", "BASELINE"]],
+    [["RH-020", "RH-013"], ["RH-013", "RH-020", "BASELINE"]],
+    [["RH-020", "RH-020"], ["RH-020", "BASELINE"]],
+    [["BASELINE"], ["BASELINE"]],
+    [["RH-031-PLAYLIST"], ["RH-031-PLAYLIST", "BASELINE"]],
+    [["S4", "BASELINE"], ["S4", "BASELINE"]],
+  ]) {
+    const result = selectBenchmarkScenarios(rows, only);
+    assert.deepEqual(ids(result), expected);
+    for (const row of result) assert.equal(row, rows.find(original => original.id === row.id));
+    assert.equal(new Set(ids(result)).size, result.length);
+    assert.equal(result.at(-1).id, "BASELINE");
+  }
+  for (const value of ["RH-999", "RH-013,RH-999", "", "RH-013,", ",RH-013",
+    "RH-013,,RH-020", "rh-013", "RH-013, RH-020", "BASELINE,unknown"]) {
+    const parsed = parseArgs(["--dry-run", "--only", value]);
+    assert.equal(parsed.dryRun, true);
+    assert.throws(() => selectBenchmarkScenarios(rows, parsed.only), /unknown --only scenario id/);
+  }
+  for (const only of [[], "RH-013", false]) {
+    assert.throws(() => selectBenchmarkScenarios(rows, only), /--only requires scenario ids/);
+  }
+  for (const invalid of [[...rows, rows[0]], [...rows, rows.at(-1)], [...rows, { id: "" }], [...rows, { id: 3 }], [...rows, null]]) {
+    for (const only of [null, ["RH-013"]]) {
+      assert.throws(() => selectBenchmarkScenarios(invalid, only), /invalid or duplicate benchmark scenario id/);
+    }
+  }
+  for (const invalid of [[], rows.slice(0, -1)]) {
+    for (const only of [null, ["RH-013"]]) {
+      assert.throws(() => selectBenchmarkScenarios(invalid, only), /requires BASELINE/);
+    }
+  }
+  assert.deepEqual(ids(rows), ["RH-013", "RH-020", "S4", "RH-031-PLAYLIST", "BASELINE"]);
+});
+
+test("MIG-0639: real inventory selection keeps diagnostic variant explicit", () => {
+  const plan = { adminToken: "t" };
+  const standard = buildScenarios(plan);
+  assert.equal(selectBenchmarkScenarios(standard), standard);
+  assert.equal(standard.length, 155);
+  assert.throws(() => selectBenchmarkScenarios(standard, ["RH-031-PLAYLIST"]), /unknown --only scenario id/);
+  const diagnostic = buildScenarios(plan, { includeEventPlaylist: true });
+  assert.deepEqual(selectBenchmarkScenarios(diagnostic, ["RH-031-PLAYLIST"]).map(s => s.id),
+    ["RH-031-PLAYLIST", "BASELINE"]);
+  assert.deepEqual(selectBenchmarkScenarios(standard, ["RH-013", "S4"]).map(s => s.id),
+    ["RH-013", "S4", "BASELINE"]);
+  assert.throws(() => selectBenchmarkScenarios(standard, ["RH-013", "RH-999"]), /unknown --only scenario id/);
 });
 
 test("scenarios cover the measurable endpoints, three request kinds each, with expected statuses", () => {

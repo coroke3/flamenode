@@ -3693,13 +3693,34 @@ export async function finalizeBenchmarkCleanup(target, results) {
   }
 }
 
+// Validate the plan before acquiring a target or emitting a dry-run receipt.
+export function selectBenchmarkScenarios(scenarios, only = null) {
+  const ids = new Set();
+  for (const scenario of scenarios) {
+    const id = scenario?.id;
+    if (typeof id !== "string" || id.length === 0 || ids.has(id)) {
+      throw new Error("invalid or duplicate benchmark scenario id");
+    }
+    ids.add(id);
+  }
+  if (!ids.has("BASELINE")) throw new Error("benchmark plan requires BASELINE");
+  if (only === null) return scenarios;
+  if (!Array.isArray(only) || only.length === 0) throw new Error("--only requires scenario ids");
+  for (const id of only) {
+    if (!ids.has(id)) throw new Error(`unknown --only scenario id: ${JSON.stringify(id)}`);
+  }
+  // Keep inventory order, one entry per id and the mandatory local baseline.
+  const selected = new Set(only);
+  return scenarios.filter(scenario => selected.has(scenario.id) || scenario.id === "BASELINE");
+}
+
 export async function main(argv) {
   const opts = parseArgs(argv);
   const plan = { adminToken: `bench-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}` };
   if (opts.operationModeKv) return runOperationModeKvCli(plan, opts);
-  const scenarios = buildScenarios(plan, { includePending: opts.includePending,
+  const scenarios = selectBenchmarkScenarios(buildScenarios(plan, { includePending: opts.includePending,
     includeEventPlaylist: opts.only?.includes("RH-031-PLAYLIST") === true,
-  }).filter((s) => !opts.only || opts.only.includes(s.id) || s.id === "BASELINE");
+  }), opts.only);
 
   if (opts.dryRun) {
     const fake = Array.from({ length: opts.samples }, (_, i) => ({ kind: "normal", cpuMs: (i % 7) + 0.5, status: 200, bytes: 10, d1: 2, unexpected: false }));
