@@ -872,8 +872,9 @@ test("MIG-0509 regression: positive mirror page sizes keep keyset paging and exa
   } finally { source.close(); }
 });
 
-test("MIG-0509 regression: mirror traverses signed 64-bit rowids without numeric rounding", async () => {
+test("MIG-0509 regression: mirror traverses signed 64-bit rowids through the D1 REST reader", async () => {
   const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
+  const { openD1HttpReader, isReadOnlyStatement } = await import("../apps/site/scripts/readPublicData.ts");
   const source = new DatabaseSync(":memory:");
   source.exec("CREATE TABLE mirror_fixture (id TEXT PRIMARY KEY, label TEXT)");
   const ids = ["-9223372036854775808", "-9007199254740993", "-1", "0", "1",
@@ -881,6 +882,28 @@ test("MIG-0509 regression: mirror traverses signed 64-bit rowids without numeric
   const insert = source.prepare("INSERT INTO mirror_fixture(rowid,id,label) VALUES(CAST(? AS INTEGER),?,?)");
   ids.forEach((rid,i) => insert.run(rid, "id-" + i, i % 2 ? "日本😀" : null));
   const before = source.prepare("SELECT CAST(rowid AS TEXT) AS rid,id,label FROM mirror_fixture ORDER BY rowid").all();
+  const expected = source.prepare("SELECT id,label FROM mirror_fixture ORDER BY id").all();
+  const openReader = (log, maxStatements = 200, mutate) => openD1HttpReader({
+    accountId: "a".repeat(32), databaseId: "b".repeat(32), token: "fixture-token", maxStatements,
+    fetchFn: async (url, init) => {
+      assert.equal(url, "https://api.cloudflare.com/client/v4/accounts/" + "a".repeat(32) + "/d1/database/" + "b".repeat(32) + "/query");
+      assert.equal(init.method, "POST");
+      assert.equal(init.headers.Authorization, "Bearer fixture-token");
+      assert.equal(init.headers["Content-Type"], "application/json");
+      assert.ok(init.signal instanceof AbortSignal);
+      const { sql, params } = JSON.parse(init.body);
+      log.push({ sql, params });
+      assert.ok(isReadOnlyStatement(sql));
+      assert.equal(params.length, 2);
+      assert.equal(typeof params[0], "string");
+      assert.equal(typeof params[1], "number");
+      const results = source.prepare(sql).all(...params);
+      assert.ok(results.every(row => typeof row.__rid === "string"));
+      return new Response(JSON.stringify({
+        success: true, result: [{ success: true, results: mutate ? mutate(results, log.length) : results }],
+      }), { status: 200 });
+    },
+  });
   try {
     for (const pageSize of [1, 2, 3, 5, 10, 11, undefined, Number.MAX_SAFE_INTEGER]) {
       const scratch = new DatabaseSync(":memory:");
@@ -888,36 +911,41 @@ test("MIG-0509 regression: mirror traverses signed 64-bit rowids without numeric
         scratch.exec("CREATE TABLE mirror_fixture (id TEXT PRIMARY KEY, label TEXT)");
         const log = [];
         const counter = { n: 0 };
-        const remote = {
-          prepare(sql) {
-            let params = [];
-            const st = {
-              bind(...values) { params = values; return st; },
-              async all() {
-                log.push({ sql, params: [...params] });
-                // Exercise the same JSON number/string boundary as the REST adapter.
-                const results = JSON.parse(JSON.stringify(source.prepare(sql).all(...params)));
-                assert.ok(results.every(row => typeof row.__rid === "string"));
-                return { results };
-              },
-            };
-            return st;
-          },
-        };
-        const report = await mirrorTables(limitedDb(remote, counter, 200), d1(scratch), ["mirror_fixture"], pageSize);
+        const reader = openReader(log);
+        const report = await mirrorTables(limitedDb(reader.db, counter, 200), d1(scratch), ["mirror_fixture"], pageSize);
         const effective = pageSize ?? 300;
         assert.deepEqual(report, { rows: ids.length, statements: Math.floor(ids.length / effective) + 1 });
+        assert.equal(reader.statements(), report.statements);
         assert.equal(counter.n, report.statements);
         assert.equal(log.length, report.statements);
         for (const [i, query] of log.entries()) {
           assert.deepEqual(query.params, [i === 0 ? ids[0] : ids[i * effective - 1], effective]);
           assert.ok(query.sql.includes(i === 0 ? "rowid >= CAST(? AS INTEGER)" : "rowid > CAST(? AS INTEGER)"));
         }
-        assert.deepEqual(scratch.prepare("SELECT id,label FROM mirror_fixture ORDER BY id").all(),
-          source.prepare("SELECT id,label FROM mirror_fixture ORDER BY id").all());
+        assert.deepEqual(scratch.prepare("SELECT id,label FROM mirror_fixture ORDER BY id").all(), expected);
+        assert.deepEqual(source.prepare("SELECT CAST(rowid AS TEXT) AS rid,id,label FROM mirror_fixture ORDER BY rowid").all(), before);
+        assert.equal(scratch.prepare("PRAGMA quick_check").get().quick_check, "ok");
+      } finally { scratch.close(); }
+    }
+    for (const [httpCap, outerCap, message, mutate] of [
+      [2, 200, /D1 API mode exceeded 2 statements/, null],
+      [200, 2, /read-only reader: request budget of 2 statements exceeded/, null],
+      [200, 200, /mirror: invalid rowid cursor/, (rows,n) => n === 2 ? rows.map(row => ({ ...row, __rid: Number(row.__rid) })) : rows],
+      [200, 200, /mirror: rowid cursor did not advance/, (rows,n) => n === 2 ? rows.map(row => ({ ...row, __rid: ids[0] })) : rows],
+    ]) {
+      const scratch = new DatabaseSync(":memory:");
+      try {
+        scratch.exec("CREATE TABLE mirror_fixture (id TEXT PRIMARY KEY, label TEXT)");
+        const log = [];
+        const reader = openReader(log, httpCap, mutate);
+        await assert.rejects(mirrorTables(limitedDb(reader.db, { n: 0 }, outerCap), d1(scratch), ["mirror_fixture"], 1), message);
+        assert.equal(reader.statements(), 2);
+        assert.equal(log.length, 2, "no further HTTP request after a budget or receipt failure");
+        assert.deepEqual(scratch.prepare("SELECT id,label FROM mirror_fixture ORDER BY id").all(), expected.slice(0, mutate ? 1 : 2));
         assert.deepEqual(source.prepare("SELECT CAST(rowid AS TEXT) AS rid,id,label FROM mirror_fixture ORDER BY rowid").all(), before);
       } finally { scratch.close(); }
     }
+    assert.equal(source.prepare("PRAGMA quick_check").get().quick_check, "ok");
   } finally { source.close(); }
 });
 
