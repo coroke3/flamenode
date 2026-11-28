@@ -5,6 +5,9 @@ import {
   runSlotMutation,
   releaseSlot,
   extendSlot,
+  reserveSlot,
+  mergeSlotGroup,
+  deriveSlotReserveSelection,
   type SlotMutationOutcome,
   type SlotMutationPresentation,
 } from "../lib/slotReservation.ts";
@@ -500,6 +503,213 @@ export function SlotGroupConfirmationDialog({
         type: "button", disabled: busy, autoFocus: true, onClick: confirm,
         className: confirmation.tone === "danger" ? "fn-btn fn-btn-danger" : "fn-btn fn-btn-primary",
       }, busy ? "処理中…" : confirmation.confirmLabel),
+    ),
+  ));
+}
+
+
+/** U03r: controlled reserve/merge form candidate. A dialog belongs to the
+ * viewer receipt that opened it, not whichever viewer clicks confirm later.
+ * The caller must retire the form together with that private UI; never mount
+ * this until canonical MIG-0657 and native browser acceptance are complete.
+ */
+type SlotNameFormRow = {
+  id: string;
+  status: string;
+  start_time: number | null;
+  sort_order?: number | null;
+  label: string;
+};
+
+export type SlotNameFormIntent =
+  | { operation: "reserve"; slotId: string; slotLabel: string;
+      slots: readonly SlotNameFormRow[]; eventMaxSlots: number; effectiveMaxSlots: number;
+      slotGapSec: number; operatorOverrideAllowed: boolean; canReserve: boolean;
+      viewerXId: string | null; consecutiveGuidance: string; reservationLimitMessage?: string }
+  | { operation: "merge"; gapSlotId: string; operatorOverrideRequired: boolean };
+
+type SlotNameSubmission =
+  | { kind: "stale" }
+  | { kind: "invalid"; message: string }
+  | { kind: "submitted"; result: Promise<SlotMutationHostResult> };
+
+export interface SlotNameForm {
+  intent: SlotNameFormIntent;
+  isCurrent: () => boolean;
+  cancel: () => void;
+  submit: (displayName: string, reserveCount: string, runMutation: SlotMutationRunner,
+    onOutcome?: SlotMutationOutcomeHandler, fetcher?: typeof fetch) => SlotNameSubmission;
+}
+
+export function createSlotNameForm(
+  eventId: string,
+  intent: SlotNameFormIntent,
+  canPost: boolean,
+  captureMutationReceipt: ViewerSlotsState<ViewerSlotBase>["captureMutationReceipt"],
+): SlotNameForm | null {
+  const receipt = captureMutationReceipt();
+  if (!receipt) return null;
+  // Keep both the rendered form and the submission tied to the same opening
+  // snapshot. Later public/identity updates require a fresh receipt/form.
+  const snapshot = intent.operation === "reserve"
+    ? Object.freeze({ ...intent, slots: Object.freeze(intent.slots.map(row => Object.freeze({ ...row }))) })
+    : Object.freeze({ ...intent });
+  let consumed = false;
+  const isCurrent = () => !consumed && receipt();
+  return {
+    intent: snapshot,
+    isCurrent,
+    cancel: () => { consumed = true; },
+    submit: (displayName, reserveCount, runMutation, onOutcome, fetcher = fetch) => {
+      if (!isCurrent()) return { kind: "stale" };
+      const name = displayName.trim();
+      if (!name || name.length > 80) {
+        return { kind: "invalid", message: !name
+          ? "表示名・団体名を入力してください。"
+          : "表示名・団体名は80文字以内で入力してください。" };
+      }
+      if (snapshot.operation === "reserve") {
+        const count = Number(reserveCount);
+        const selection = deriveSlotReserveSelection({
+          ...snapshot, slots: [...snapshot.slots], anchorId: snapshot.slotId, reserveCount,
+        });
+        // A stale/missing anchor has max=0 despite the CURRENT placeholder
+        // option. Never send 0, fractional, nonfinite or out-of-range counts.
+        if (!Number.isSafeInteger(count) || count < 1 || count > selection.reserveMaxCount) {
+          return { kind: "invalid", message: "取得する枠数を確認してください。" };
+        }
+        consumed = true;
+        return { kind: "submitted", result: runMutation(
+          { operation: "reserve", requestedCount: count, canPost },
+          () => reserveSlot(eventId, snapshot.slotId, {
+            display_name: name, consecutive_count: count,
+            ...(selection.operatorOverrideRequired ? { operator_override: true } : {}),
+          }, fetcher), onOutcome) };
+      }
+      consumed = true;
+      return { kind: "submitted", result: runMutation(
+        { operation: "merge", canPost },
+        () => mergeSlotGroup(eventId, {
+          gap_slot_id: snapshot.gapSlotId, display_name: name,
+          ...(snapshot.operatorOverrideRequired ? { operator_override: true } : {}),
+        }, fetcher), onOutcome) };
+    },
+  };
+}
+
+/** Controlled candidate: parent owns input lifetime, saved-name preference,
+ * result feedback and stale-dialog dismissal. No route imports this yet.
+ */
+export function SlotNameFormDialog({
+  form, displayName, reserveCount, busy = false, error, runMutation,
+  onNameChange, onCountChange, onInvalid, onDismiss, onSubmitted, onOutcome,
+}: {
+  form: SlotNameForm | null;
+  displayName: string;
+  reserveCount: string;
+  busy?: boolean;
+  error?: string | null;
+  runMutation: SlotMutationRunner;
+  onNameChange: (value: string) => void;
+  onCountChange: (value: string) => void;
+  onInvalid: (message: string) => void;
+  onDismiss: () => void;
+  onSubmitted: (result: Promise<SlotMutationHostResult>) => void;
+  onOutcome?: SlotMutationOutcomeHandler;
+}): React.ReactElement | null {
+  const titleId = React.useId();
+  const nameId = React.useId();
+  const countId = React.useId();
+  const errorId = React.useId();
+  if (!form) return null;
+  const intent = form.intent;
+  const reserve = intent.operation === "reserve";
+  const selection = intent.operation === "reserve" ? deriveSlotReserveSelection({
+    ...intent, slots: [...intent.slots], anchorId: intent.slotId, reserveCount,
+  }) : null;
+  const cancel = () => {
+    if (busy) return;
+    form.cancel();
+    onDismiss();
+  };
+  const submit = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (busy) return;
+    const result = form.submit(displayName, reserveCount, runMutation, onOutcome);
+    if (result.kind === "invalid") onInvalid(result.message);
+    else if (result.kind === "stale") onDismiss();
+    else {
+      // The parent decides success/failure presentation and whether to open
+      // a new explicit attempt. Do not replay a consumed submission.
+      onSubmitted(result.result);
+    }
+  };
+  const hints: React.ReactNode[] = [];
+  if (intent.operation === "reserve" && selection) {
+    const count = Number(reserveCount);
+    if (intent.effectiveMaxSlots > 1) {
+      hints.push(React.createElement("div", { key: "count" },
+        React.createElement("label", { className: "fn-label", htmlFor: countId }, "取得する枠数"),
+        React.createElement("select", {
+          id: countId, className: "fn-select", value: reserveCount, disabled: busy,
+          onChange: (event: React.ChangeEvent<HTMLSelectElement>) => onCountChange(event.target.value),
+        }, selection.countOptions.map(n => React.createElement("option", { key: n, value: n },
+          n === 1 ? "単枠で確保" : `${n}枠連続で確保`))),
+        React.createElement("p", null, intent.consecutiveGuidance, ` 連続上限は ${intent.eventMaxSlots} 枠です。`),
+        count >= 2 ? React.createElement("p", null,
+          React.createElement("strong", null, "この選択は1作品分です。"),
+          " 別作品を投稿する場合は、作品ごとに別の枠を確保してください。") : null,
+        selection.operatorOverrideRequired ? React.createElement("p", { role: "alert" },
+          "運営権限による例外操作です。募集開始前、またはイベント設定上限を超えて確保します。") : null,
+        count >= 2 && selection.reservePreviewSlots.length >= 2
+          ? React.createElement("p", null, count >= 4
+            ? `取得予定 ${selection.reservePreviewSlots[0].label} … · ${reserveCount}枠`
+            : `取得予定: ${selection.reservePreviewSlots.map(row => row.label).join("、")}`)
+          : null,
+      ));
+    }
+    hints.push(
+      React.createElement("p", { key: "name" }, "取得名義: ",
+        React.createElement("strong", null, displayName.trim() || "未入力")),
+      intent.viewerXId && intent.reservationLimitMessage
+        ? React.createElement("p", { key: "limit" }, intent.reservationLimitMessage) : null,
+      React.createElement("p", { key: "viewer" }, intent.viewerXId
+        ? React.createElement(React.Fragment, null, "取得 X ID: ",
+            React.createElement("strong", null, "@" + intent.viewerXId))
+        : "Discord のみの参加です。枠確保は可能ですが、作品投稿には X ID の申請が必要です。"),
+    );
+  }
+  return React.createElement("div", {
+    className: reserve ? "slot-reserve-backdrop" : "slot-merge-backdrop", role: "presentation",
+    onClick: (event: React.MouseEvent<HTMLDivElement>) => {
+      if (event.target === event.currentTarget) cancel();
+    },
+  }, React.createElement("form", {
+    className: reserve ? "slot-reserve-dialog" : "slot-merge-dialog",
+    role: reserve ? "dialog" : "alertdialog", "aria-modal": true, "aria-labelledby": titleId,
+    "aria-describedby": error ? errorId : undefined, onSubmit: submit,
+  },
+    React.createElement("p", { id: titleId }, reserve ? "枠を確保" : "ここを埋めて結合しますか?"),
+    React.createElement("p", null, intent.operation === "reserve" ? intent.slotLabel
+      : "空き枠を確保して左右の枠を 1 グループに結合します。表示名を確認してください。"),
+    React.createElement("label", { className: "fn-label", htmlFor: nameId }, "表示名・団体名"),
+    React.createElement("input", {
+      id: nameId, type: "text", className: "fn-input", value: displayName, required: true,
+      maxLength: 80, disabled: busy, autoFocus: reserve,
+      placeholder: reserve ? "例: FlameNode制作部" : "表示名・団体名",
+      onChange: (event: React.ChangeEvent<HTMLInputElement>) => onNameChange(event.target.value),
+    }),
+    ...hints,
+    error ? React.createElement("p", { id: errorId, role: "alert" }, error) : null,
+    React.createElement("div", null,
+      React.createElement("button", {
+        type: "button", className: "fn-btn fn-btn-ghost", onClick: cancel, disabled: busy,
+      }, "キャンセル"),
+      React.createElement("button", {
+        type: "submit", className: "fn-btn fn-btn-primary",
+        disabled: busy || !displayName.trim() || (selection !== null && selection.reserveMaxCount === 0),
+        "aria-busy": busy, autoFocus: !reserve,
+      }, reserve ? busy ? "確保中..." : "確保する" : "結合する"),
     ),
   ));
 }

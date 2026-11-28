@@ -1720,3 +1720,105 @@ test("U03q unmounted confirmation presentation exposes accessible labels and can
   })), "");
   assert.equal(calls, 0, "rendering the candidate never sends or dismisses");
 });
+
+
+test("U03r reserve and merge name forms retain the opening receipt and validate one explicit submission", async () => {
+  const { createSlotNameForm } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const srv = server(200, { ok: true });
+  let hostCalls = 0;
+  const presentations = [];
+  const run = async (presentation, mutate) => {
+    hostCalls += 1;
+    presentations.push(presentation);
+    await mutate();
+    return { kind: "busy" };
+  };
+  let current = true;
+  const capture = () => () => current;
+  const slots = [
+    { id: "s", status: "available", start_time: null, sort_order: 1, label: "#1" },
+    { id: "t", status: "available", start_time: null, sort_order: 2, label: "#2" },
+    { id: "u", status: "reserved", start_time: null, sort_order: 3, label: "#3" },
+  ];
+  const intent = { operation: "reserve", slotId: "s", slotLabel: "#1", slots,
+    eventMaxSlots: 1, effectiveMaxSlots: 4, slotGapSec: 900, operatorOverrideAllowed: true,
+    canReserve: true, viewerXId: "viewer", consecutiveGuidance: "連続枠の案内" };
+  assert.equal(createSlotNameForm("e", intent, true, () => null), null);
+  const form = createSlotNameForm("event/one", intent, false, capture);
+  slots[1].status = "reserved";
+  intent.slotId = "changed";
+  intent.operatorOverrideAllowed = false;
+  for (const [name, count] of [[" ", "1"], ["a".repeat(81), "1"], ["name", "0"],
+    ["name", "3"], ["name", "1.5"], ["name", "Infinity"], ["name", "NaN"]]) {
+    assert.equal(form.submit(name, count, run, undefined, srv.fetcher).kind, "invalid");
+    assert.equal(form.isCurrent(), true);
+  }
+  assert.equal(hostCalls, 0);
+  const submitted = form.submit("  制作者  ", "2", run, undefined, srv.fetcher);
+  assert.equal(submitted.kind, "submitted");
+  assert.equal(form.submit("other", "1", run, undefined, srv.fetcher).kind, "stale");
+  assert.equal((await submitted.result).kind, "busy");
+  assertPost(srv.calls[0], "/api/events/event%2Fone/slots/s/reserve", {
+    display_name: "制作者", consecutive_count: 2, operator_override: true,
+  });
+  assert.deepEqual(presentations[0], { operation: "reserve", requestedCount: 2, canPost: false });
+  const mergeIntent = { operation: "merge", gapSlotId: "gap?#", operatorOverrideRequired: false };
+  const merge = createSlotNameForm("e", mergeIntent, true, capture);
+  mergeIntent.gapSlotId = "changed";
+  mergeIntent.operatorOverrideRequired = true;
+  assert.equal(merge.submit("", "ignored", run, undefined, srv.fetcher).kind, "invalid");
+  const merged = merge.submit(" name ", "ignored", run, undefined, srv.fetcher);
+  assert.equal(merged.kind, "submitted");
+  await merged.result;
+  assertPost(srv.calls[1], "/api/events/e/slot-groups/merge", {
+    gap_slot_id: "gap?#", display_name: "name",
+  });
+  assert.deepEqual(presentations[1], { operation: "merge", canPost: true });
+  const canceled = createSlotNameForm("e", mergeIntent, true, capture);
+  canceled.cancel();
+  assert.equal(canceled.submit("name", "1", run, undefined, srv.fetcher).kind, "stale");
+  const retired = createSlotNameForm("e", mergeIntent, true, capture);
+  current = false;
+  assert.equal(retired.submit("name", "1", run, undefined, srv.fetcher).kind, "stale");
+  assert.equal(hostCalls, 2);
+  assert.equal(srv.calls.length, 2);
+});
+
+test("U03r unmounted reserve and merge forms render CURRENT selection guidance and accessible fields", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { createSlotNameForm, SlotNameFormDialog } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  let effects = 0;
+  const noop = () => { effects += 1; };
+  const intent = { operation: "reserve", slotId: "s", slotLabel: "#1",
+    slots: [1, 2, 3].map(n => ({ id: n === 1 ? "s" : String(n), label: "#" + n,
+      status: "available", start_time: null, sort_order: n })),
+    eventMaxSlots: 2, effectiveMaxSlots: 3, slotGapSec: 900, operatorOverrideAllowed: true,
+    canReserve: true, viewerXId: "creator", consecutiveGuidance: "連続枠の案内",
+    reservationLimitMessage: "予約上限の案内" };
+  const base = {
+    form: createSlotNameForm("e", intent, true, () => () => true),
+    displayName: "制作者", reserveCount: "3", runMutation: async () => { effects += 1; return { kind: "busy" }; },
+    onNameChange: noop, onCountChange: noop, onInvalid: noop, onDismiss: noop, onSubmitted: noop,
+  };
+  const render = props => renderToStaticMarkup(React.createElement(SlotNameFormDialog, { ...base, ...props }));
+  const html = render({});
+  for (const word of ["枠を確保", "表示名・団体名", "取得する枠数", "3枠連続で確保",
+    "この選択は1作品分です", "運営権限による例外操作", "取得予定:", "取得 X ID", "@creator",
+    "予約上限の案内", "確保する", "キャンセル"]) assert.ok(html.includes(word), word);
+  assert.match(html, /role="dialog"/);
+  assert.match(html, /aria-labelledby=/);
+  assert.match(html, /maxLength="80"/i);
+  assert.match(render({ busy: true }), /確保中/);
+  assert.match(render({ error: "確認してください" }), /role="alert"[^>]*>確認してください/);
+  const merge = createSlotNameForm("e", { operation: "merge", gapSlotId: "g", operatorOverrideRequired: true },
+    false, () => () => true);
+  const mergedHtml = render({ form: merge });
+  assert.match(mergedHtml, /role="alertdialog"/);
+  assert.match(mergedHtml, /ここを埋めて結合しますか/);
+  assert.match(mergedHtml, /結合する/);
+  assert.doesNotMatch(mergedHtml, /取得する枠数|取得 X ID/);
+  assert.equal(render({ form: null }), "");
+  assert.equal(effects, 0);
+});
