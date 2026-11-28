@@ -500,4 +500,51 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(res.body.video.customAnswers.some((answer) => answer.label === label), label);
     }
   });
+
+  test("#924: shared context and Entry/Edit arm JSON enforce exact UTF-8 byte limits", async () => {
+    const { parseJsonColumn, isJsonColumnWithinBytes } = await import("../src/routes/personal/context.ts");
+    const { loadArmRows, MAX_DATA_ROWS } = await import("../src/routes/personal/entry/rows.ts");
+    const { parseDataRows } = await import("../src/routes/personal/edit/data.ts");
+    const limit = 64 * 1024;
+    const row = (j) => ({ k: "probe", j });
+    const statement = (j) => ({ all: async () => ({ results: [row(j)] }) });
+    const realParse = JSON.parse;
+    for (const unit of ["x", "é", "あ", "🚀", "\\u0000", '\\"', "\\\\"]) {
+      for (const size of [limit - 1, limit, limit + 1]) {
+        const padding = size - Buffer.byteLength('{"v":""}');
+        const width = Buffer.byteLength(unit);
+        const raw = '{"v":"' + unit.repeat(Math.floor(padding / width)) + "x".repeat(padding % width) + '"}';
+        assert.equal(Buffer.byteLength(raw), size);
+        assert.equal(isJsonColumnWithinBytes(raw), size <= limit);
+        if (size <= limit) {
+          const expected = realParse(raw);
+          assert.deepEqual(parseJsonColumn(raw, null), expected);
+          assert.deepEqual((await loadArmRows(statement(raw))).get("probe"), [expected]);
+          assert.deepEqual(parseDataRows([row(raw)], 1).get("probe"), [expected]);
+        } else {
+          assert.throws(() => parseJsonColumn(raw, null), /json_column_invalid/);
+          await assert.rejects(loadArmRows(statement(raw)), /json_column_invalid/);
+          assert.throws(() => parseDataRows([row(raw)], 1), /json_column_invalid/);
+        }
+      }
+    }
+    const fallback = [];
+    for (const j of [null, undefined]) {
+      assert.equal(parseJsonColumn(j, fallback), fallback);
+      await assert.rejects(loadArmRows(statement(j)), /json_column_invalid/);
+      assert.throws(() => parseDataRows([row(j)], 1), /json_column_invalid/);
+    }
+    for (const j of [123, {}, [], true, "x".repeat(limit + 1)]) {
+      assert.throws(() => parseJsonColumn(j, null), /json_column_invalid/);
+      await assert.rejects(loadArmRows(statement(j)), /json_column_invalid/);
+      assert.throws(() => parseDataRows([row(j)], 1), /json_column_invalid/);
+    }
+    for (const j of ["", "{bad-json", '{"v":"\u0000"}']) {
+      assert.throws(() => parseJsonColumn(j, null), SyntaxError);
+      await assert.rejects(loadArmRows(statement(j)), SyntaxError);
+      assert.throws(() => parseDataRows([row(j)], 1), SyntaxError);
+    }
+    await assert.rejects(loadArmRows({ all: async () => ({ results: Array(MAX_DATA_ROWS + 1).fill(row("{}")) }) }), /entry_rows_exceeded/);
+    assert.throws(() => parseDataRows([row("{}"), row("{}")], 1), /edit_rows_exceeded/);
+  });
 }
