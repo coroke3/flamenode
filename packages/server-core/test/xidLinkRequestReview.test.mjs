@@ -765,6 +765,9 @@ test("SA-090 final approval audit preserves the full CURRENT row and committed s
         assert.throws(() => planXIdLinkRequestApprovalDecision(db, {
           request: { ...row, request_type: "merge" }, actorUserId: "reviewer", actorXUserId, update,
         }), /Invalid link-request approval plan/);
+        assert.throws(() => planXIdLinkRequestApprovalDecision(db, {
+          request: { ...row, request_type: "revert_merge" }, actorUserId: "reviewer", actorXUserId, update,
+        }), /Invalid link-request approval plan/);
         for (const mismatch of [
           { status: "rejected" }, { slot_bind_status: "complete" },
           { decided_by_auth_user_id: "other" }, { decision_reason: "other" },
@@ -836,9 +839,22 @@ test("SA-090 approval and sibling cancellation share full pending-snapshot CAS; 
       updated_at: 20, decision_reason: "X ID申請を承認",
       decided_by_auth_user_id: "reviewer", decided_at: 20,
     } : siblingCancellation(row, null).update;
-    const query = db.update(xIdentityRequests).set(update)
-      .where(pendingXIdRequestSnapshotCondition(row)).toSQL();
-    const check = new SQLiteSyncDialect().sqlToQuery(assertChanges(1));
+    // Exercise the actual shared approval planner, not a separately built UPDATE.
+    const approval = action === "approve" ? planXIdLinkRequestApprovalDecision(db, {
+      request: row, actorUserId: "reviewer", actorXUserId: "reviewer-x", update,
+    }) : null;
+    if (approval) {
+      assert.equal(approval.expectedChanges, 1);
+      assert.deepEqual(approval.update, update);
+      assert.deepEqual(approval.audit.before, { ...row });
+      assert.deepEqual(approval.audit.after, { ...row, ...update });
+      assert.equal(approval.audit.actor_user_id, "reviewer");
+      assert.equal(approval.audit.actor_x_user_id, "reviewer-x");
+    }
+    const statement = approval ? approval.statement : db.update(xIdentityRequests).set(update)
+      .where(pendingXIdRequestSnapshotCondition(row));
+    const query = statement.toSQL();
+    const check = new SQLiteSyncDialect().sqlToQuery(assertChanges(approval?.expectedChanges ?? 1));
     assert.ok(query.params.length <= 100);
     for (const [label, race] of cases) {
       for (const lateFailure of [false, true]) {
@@ -857,7 +873,8 @@ test("SA-090 approval and sibling cancellation share full pending-snapshot CAS; 
             );
             CREATE TABLE side_effect(n INTEGER);
             CREATE TABLE outbox(n INTEGER);
-            CREATE TABLE audit(n INTEGER);`);
+            CREATE TABLE audit(n INTEGER, before_json TEXT, after_json TEXT,
+               actor_user_id TEXT, actor_x_user_id TEXT);`);
           const keys = Object.keys(row);
           sqlite.prepare("INSERT INTO x_identity_requests (" + keys.join(",") + ") VALUES (" +
             keys.map(() => "?").join(",") + ")").run(...keys.map(key => row[key]));
@@ -876,17 +893,34 @@ test("SA-090 approval and sibling cancellation share full pending-snapshot CAS; 
           } else {
             assert.doesNotThrow(assertOne);
             sqlite.exec("INSERT INTO outbox VALUES(1)");
+            const writeAudit = () => approval
+              ? sqlite.prepare("INSERT INTO audit(n,before_json,after_json,actor_user_id,actor_x_user_id) VALUES(1,?,?,?,?)")
+                .run(JSON.stringify(approval.audit.before), JSON.stringify(approval.audit.after),
+                  approval.audit.actor_user_id, approval.audit.actor_x_user_id)
+              : sqlite.exec("INSERT INTO audit(n) VALUES(1)");
             if (lateFailure) {
-              assert.throws(() => sqlite.exec("INSERT INTO audit VALUES(1)"));
+              assert.throws(writeAudit);
               sqlite.exec("ROLLBACK");
-            } else sqlite.exec("INSERT INTO audit VALUES(1); COMMIT");
+            } else {
+              writeAudit();
+              sqlite.exec("COMMIT");
+            }
           }
           const committed = race === null && !lateFailure;
           for (const table of ["side_effect", "outbox", "audit"]) {
             assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM " + table).get().n, Number(committed), label);
           }
-          if (committed) assert.deepEqual({ ...read()[0] }, { ...row, ...update }, label);
-          else assert.deepEqual(read(), before, label);
+          if (committed) {
+            assert.deepEqual({ ...read()[0] }, { ...row, ...update }, label);
+            if (approval) {
+              const audit = sqlite.prepare("SELECT * FROM audit").get();
+              assert.deepEqual(JSON.parse(audit.before_json), { ...row }, label);
+              assert.deepEqual(JSON.parse(audit.after_json), { ...row, ...update }, label);
+              assert.deepEqual(JSON.parse(audit.after_json), { ...read()[0] }, label);
+              assert.equal(audit.actor_user_id, "reviewer", label);
+              assert.equal(audit.actor_x_user_id, "reviewer-x", label);
+            }
+          } else assert.deepEqual(read(), before, label);
           assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
         } finally { sqlite.close(); }
       }
