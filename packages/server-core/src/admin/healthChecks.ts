@@ -420,13 +420,16 @@ export async function runBoundedReservationGroupUserMixCandidate(db: AnyDb): Pro
     SELECT CASE WHEN bounds.sample_ok = 1 THEN selected.reservation_group_id END AS reservation_group_id,
            (SELECT COUNT(*) FROM mixed) AS total_count,
            bounds.sample_ok
-    FROM selected CROSS JOIN bounds
+    -- Keep one explicit count/validity receipt even when no groups match.
+    FROM bounds LEFT JOIN selected ON 1 = 1
     ORDER BY selected.reservation_group_id
   `) as unknown[];
-  const count = rows.length === 0
-    ? 0
-    : diagnosticNonNegativeSafeInteger(readDiagnosticRowField(rows[0], 1, "total_count"));
-  if (rows.length !== Math.min(count, RESERVATION_GROUP_DIAGNOSTIC_MAX_SAMPLES)) {
+  // An empty provider response is not evidence of zero matching groups.
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new Error("missing reservation-group diagnostic receipt");
+  }
+  const count = diagnosticNonNegativeSafeInteger(readDiagnosticRowField(rows[0], 1, "total_count"));
+  if (rows.length !== Math.max(1, Math.min(count, RESERVATION_GROUP_DIAGNOSTIC_MAX_SAMPLES))) {
     throw new Error("invalid reservation-group diagnostic sample count");
   }
   let remainingBytes = RESERVATION_GROUP_DIAGNOSTIC_MAX_SAMPLE_BYTES;
@@ -438,6 +441,10 @@ export async function runBoundedReservationGroupUserMixCandidate(db: AnyDb): Pro
       throw new Error("invalid or oversized reservation-group diagnostic sample");
     }
     const group = readDiagnosticRowField(row, 0, "reservation_group_id");
+    if (count === 0) {
+      if (group !== null) throw new Error("invalid empty reservation-group diagnostic receipt");
+      continue;
+    }
     // Bound the provider-decoded representation as well as stored SQL bytes.
     // Reject before allocation if the code units already exceed the remainder.
     if (typeof group !== "string" || group.length > remainingBytes) {

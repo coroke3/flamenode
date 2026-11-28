@@ -1549,7 +1549,8 @@ if (runUnderRootTsx(import.meta.url)) {
       reservation_group_id: prefix + key, reserved_by_user_id: owner, x_user_id: x,
       updated_at: T0,
     });
-    const measure = async (denied = false) => {
+    const measure = async (oversized = false, dropReceipt = false) => {
+      const denied = oversized || dropReceipt;
       const d1 = createD1(sqlite);
       const prepare = d1.prepare;
       const projected = [];
@@ -1566,13 +1567,13 @@ if (runUnderRootTsx(import.meta.url)) {
             const values = options?.columnNames ? rows.slice(1) : rows;
             projected.push(values.length);
             projectedIds.push(values.map(row => row[0]));
-            return rows;
+            return dropReceipt ? (options?.columnNames ? rows.slice(0, 1) : []) : rows;
           },
           async all() {
             const result = await stmt.all();
             projected.push(result.results.length);
             projectedIds.push(result.results.map(row => row.reservation_group_id));
-            return result;
+            return dropReceipt ? { ...result, results: [] } : result;
           },
         });
         return wrap(prepare(statement));
@@ -1582,10 +1583,11 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(receipt.status, denied ? 503 : 200, receipt.text.slice(0, 160));
       if (denied) {
         assert.deepEqual(receipt.body, { error: "unavailable" });
-        assert.deepEqual(projectedIds, [Array(Math.min(legacy.count, 5)).fill(null)]);
+        if (oversized) assert.deepEqual(projectedIds, [Array(Math.min(legacy.count, 5)).fill(null)]);
         assert.doesNotMatch(receipt.text, /mig0626-bound-/);
       } else {
         assert.deepEqual(receipt.body, { status: "all", results: [legacy], error: null });
+        if (legacy.count === 0) assert.deepEqual(projectedIds, [[null]]);
       }
       assert.equal(receipt.headers.get("cache-control"), "private, no-store");
       assert.equal(receipt.stats.statements, 2);
@@ -1593,11 +1595,14 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(Buffer.byteLength(receipt.text) <= 64 * 1024);
       assert.equal(sqls.length, 1);
       assert.match(sqls[0], /\bLIMIT\s+(?:\?|5)(?!\d)/i);
-      assert.deepEqual(projected, [Math.min(legacy.count, 5)]);
+      assert.deepEqual(projected, [Math.max(1, Math.min(legacy.count, 5))]);
       return legacy.count;
     };
     try {
       const initial = await measure();
+      // A missing result is not a valid zero-count receipt (nor a valid
+      // positive-count receipt). Keep the existing fixed 503 boundary.
+      assert.equal(await measure(false, true), initial);
       // NULL is ignored by COUNT(DISTINCT); same identity and cross-event
       // group membership retain CURRENT's exact semantics.
       add("same", "a", "u_alice", xIds[0], "ev1");
@@ -1610,6 +1615,7 @@ if (runUnderRootTsx(import.meta.url)) {
         add(key, "a", "u_alice", xIds[0], "ev1");
         add(key, "b", i % 2 ? "u_alice" : "u_bob", i % 2 ? xIds[1] : xIds[0], "ev2");
         if ([0, 4, 5, 119].includes(i)) assert.equal(await measure(), initial + i + 1);
+        if (i === 0) assert.equal(await measure(false, true), initial + 1);
       }
       // Both groups sort before the ordinary fixture IDs. The first fits
       // the aggregate ceiling; the second alone is also below it, but
