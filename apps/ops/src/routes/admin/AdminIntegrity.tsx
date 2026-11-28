@@ -9,6 +9,34 @@ import { AdminSectionTabs } from "../../components/shared/AdminSectionTabs.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 
+/**
+ * U03b staged audit-issue navigation only. Use the returned href as evidence
+ * of the intended destination, not as an arbitrary navigation target.
+ * Recheck the actual router and accepted #505 contract before mounting.
+ */
+export function integrityAuditIssueHref(
+  checkId: string,
+  issue: { id: string; adminHref?: string },
+): string | undefined {
+  if (checkId !== "audit_videos_orphan" && checkId !== "audit_events_orphan" &&
+      checkId !== "audit_x_users_orphan") return undefined;
+  const { id, adminHref } = issue;
+  // Static audit routes and URL dot-segment normalization cannot identify a
+  // detail row. Literal encoded slashes and controls need real router parity
+  // evidence before being linked; keep their diagnostic rows visible.
+  if (!id || id === "." || id === ".." || /^(restore|settings)$/i.test(id) ||
+      /%2f/i.test(id) || /[\u0000-\u001f\u007f]/.test(id)) return undefined;
+  try {
+    const prefix = "/admin/audit/";
+    const canonical = prefix + encodeURIComponent(id);
+    if (adminHref !== prefix + id && adminHref !== canonical) return undefined;
+    return canonical;
+  } catch {
+    // encodeURIComponent rejects isolated UTF-16 surrogates.
+    return undefined;
+  }
+}
+
 /** Deliberately does not invent check results: the current Hono run=1 still returns 501. */
 export function AdminIntegrityView({ data, shouldRun, onRefresh }: {
   data: OpsDataState<AdminIntegrityResponse>;

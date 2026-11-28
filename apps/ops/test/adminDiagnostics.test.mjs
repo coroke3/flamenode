@@ -10,7 +10,7 @@ import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, g
 import { AdminHealth, AdminHealthView } from "../.test-dist/apps/ops/src/routes/admin/AdminHealth.js";
 import { AdminSecurity, AdminSecurityView } from "../.test-dist/apps/ops/src/routes/admin/AdminSecurity.js";
 import { AdminWorkers, AdminWorkersView } from "../.test-dist/apps/ops/src/routes/admin/AdminWorkers.js";
-import { AdminIntegrity, AdminIntegrityView } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
+import { AdminIntegrity, AdminIntegrityView, integrityAuditIssueHref } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
 import { DiagnosticStatusResults, normalizeDiagnosticFilter } from "../.test-dist/apps/ops/src/routes/admin/DiagnosticStatusResults.js";
 
 const h = (type, props, ...children) => React.createElement(type, props, ...children);
@@ -2032,5 +2032,52 @@ test("MIG-0736 U03a: health sample bounds apply to complete receipts and serial 
           "incoherent atomic receipt must stop before any later check");
       }
     }
+  }
+});
+
+test("MIG-0736 U03b staged audit issue links bind the destination to the issue identity", () => {
+  const checks = ["audit_videos_orphan", "audit_events_orphan", "audit_x_users_orphan"];
+  const prefix = "/admin/audit/";
+  const validIds = [
+    "a", "0", "a-b_c.0", "f58eaa88-6bc5-4e41-8ba8-c9d78df29df7",
+    "a?b", "a#b", "a/b", "a//b", "a\\b", "a%b", "a%3Fb", "%2e%2e",
+    "a b", "日本語", "\u{1f600}", "e\u0301", "...", "../users", "//elsewhere.invalid",
+  ];
+  const noLinkIds = [
+    "", ".", "..", "restore", "Restore", "settings", "SETTINGS",
+    "a%2Fb", "a%2fb", "%2F", "a\u0000b", "a\nb", "a\tb", "a\u007fb", "\ud800", "\udfff",
+  ];
+  for (const check of checks) {
+    for (const id of validIds) {
+      const canonical = prefix + encodeURIComponent(id);
+      for (const adminHref of [prefix + id, canonical]) {
+        const issue = Object.freeze({ id, adminHref, title: "keep diagnostic", description: "read only" });
+        const href = integrityAuditIssueHref(check, issue);
+        assert.equal(href, canonical, check + ":" + id);
+        const url = new URL(href, "https://example.invalid");
+        assert.equal(url.origin, "https://example.invalid");
+        assert.equal(url.search, "");
+        assert.equal(url.hash, "");
+        assert.equal(url.pathname.split("/").length, 4);
+        assert.equal(decodeURIComponent(url.pathname.slice(prefix.length)), id);
+        assert.equal(issue.adminHref, adminHref, "do not modify diagnostic evidence");
+        assert.equal(issue.title, "keep diagnostic");
+      }
+      for (const adminHref of [undefined, "", "/admin/audit/unrelated", "/admin/audit/restore",
+        "/manage/events/a", "//elsewhere.invalid/a", "https://elsewhere.invalid/a",
+        "javascript:alert(1)", canonical + "?offset=1", canonical + "#fragment"]) {
+        assert.equal(integrityAuditIssueHref(check, { id, adminHref }), undefined);
+      }
+    }
+    for (const id of noLinkIds) {
+      let canonical;
+      try { canonical = prefix + encodeURIComponent(id); } catch { /* unrepresentable */ }
+      for (const adminHref of [undefined, prefix + id, canonical]) {
+        assert.equal(integrityAuditIssueHref(check, { id, adminHref }), undefined, JSON.stringify(id));
+      }
+    }
+  }
+  for (const check of ["videos_creator_x_missing", "staff_missing_subject_ids", "", "__proto__"]) {
+    assert.equal(integrityAuditIssueHref(check, { id: "a", adminHref: prefix + "a" }), undefined);
   }
 });
