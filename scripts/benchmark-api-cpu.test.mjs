@@ -3220,6 +3220,29 @@ test("MIG-0639: S4 measures the expected session state and exactly one D1 lookup
   const plan = { adminToken: "session-fixtures" };
   const sc = buildScenarios(plan).find(s => s.id === "S4");
   const kinds = ["normal", "limit", "invalid"];
+  // Pin the inclusive bounds and the missing-token shape independently of the
+  // parser/response oracle. The measured fixtures below execute the actual
+  // session middleware in the in-process target and recorder.
+  const prefix = "authjs.session-token";
+  const parts = kind => sc.kinds[kind](0, "session-bound").headers.cookie.split("; ").map(cookie => cookie.split("="));
+  const limit = parts("limit");
+  const limitNames = limit.filter(([name]) => name.startsWith(prefix));
+  assert.equal(limit.length, 148);
+  assert.equal(limitNames.length, 128);
+  assert.equal(new Set(limitNames.map(([name]) => name)).size, 128);
+  assert.equal(limitNames.filter(([, value]) => value === "").length, 127);
+  assert.deepEqual(limitNames.at(-1), parts("normal")[0]);
+  const invalid = parts("invalid");
+  assert.equal(invalid.length, 128);
+  assert.ok(invalid.every(([name]) => name.startsWith(prefix)));
+  assert.equal(new Set(invalid.map(([name]) => name)).size, 128);
+  const chunks = invalid.filter(([, value]) => value !== "");
+  assert.equal(chunks.length, 64);
+  assert.deepEqual(chunks.map(([name]) => name), Array.from({ length: 64 }, (_, n) => prefix + "." + (63 - n)));
+  assert.ok(chunks.every(([, value]) => value.startsWith("%3") && decodeURIComponent(value).length === 64));
+  const decoded = chunks.slice().reverse().map(([, value]) => decodeURIComponent(value)).join("");
+  assert.equal(decoded.length, 4096);
+  assert.equal(decoded, Array.from({ length: 64 }, (_, n) => String(n).padStart(2, "0") + "x".repeat(62)).join(""));
   const target = await createInprocTarget(plan);
   const bytes = state => Buffer.from(JSON.stringify({ state }));
   try {

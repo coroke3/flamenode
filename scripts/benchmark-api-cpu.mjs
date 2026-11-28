@@ -746,6 +746,26 @@ export function renderMarkdown(results, { digits, label }) {
 const SITE_URL = "https://bench.flamenode.invalid";
 const SESSION_TOKEN = "bench-admin-session-token";
 const ADMIN_COOKIE = `authjs.session-token=${SESSION_TOKEN}`;
+
+// Keep the ordinary token and unrelated-cookie stress in S4 limit, but also
+// reach the inclusive prefix-name bound (one real cookie plus 127 empty names).
+function s4LimitCookie() {
+  const empty = Array.from({ length: 127 }, (_, n) => `authjs.session-token.empty.${n}=`);
+  const unrelated = Array.from({ length: 20 }, (_, n) => `c${n}=${"v".repeat(150)}`);
+  return [...unrelated, ...empty, ADMIN_COOKIE].join("; ");
+}
+
+// A non-existent token at all three inclusive parser bounds: 128 names,
+// 64 nonempty chunks, 4096 decoded UTF-16 units. Reverse chunk order and
+// percent-encode one digit per chunk. No synthetic authenticated row is seeded.
+function s4MissingCookie() {
+  const chunks = Array.from({ length: 64 }, (_, n) => {
+    const chunk = String(n).padStart(2, "0") + "x".repeat(62);
+    return `authjs.session-token.${n}=%3${chunk[0]}${chunk.slice(1)}`;
+  }).reverse();
+  const empty = Array.from({ length: 64 }, (_, n) => `authjs.session-token.empty.${n}=`);
+  return [...chunks, ...empty].join("; ");
+}
 const STATS_KEY = "top/sections/stats.v1.json";
 const BENCH_ETAG = "bench-etag";
 // Bench-only upstream image stub: media proxy scenarios must never reach the network.
@@ -969,8 +989,8 @@ export function buildScenarios(ctx, { includePending = false, includeEventPlayli
       id: "S4", title: "session resolution (cookie -> session -> user, 1 D1 read)", runtimeClass: "S4",
       kinds: {
         normal: () => ({ method: "GET", path: "/__bench/session", headers: { cookie: ADMIN_COOKIE }, expect: [200], expectSessionState: "user" }),
-        limit: () => ({ method: "GET", path: "/__bench/session", headers: { cookie: `${Array.from({ length: 20 }, (_, n) => `c${n}=${"v".repeat(150)}`).join("; ")}; ${ADMIN_COOKIE}` }, expect: [200], expectSessionState: "user" }),
-        invalid: () => ({ method: "GET", path: "/__bench/session", headers: { cookie: "authjs.session-token=no-such-token" }, expect: [200], expectSessionState: "none" }),
+        limit: () => ({ method: "GET", path: "/__bench/session", headers: { cookie: s4LimitCookie() }, expect: [200], expectSessionState: "user" }),
+        invalid: () => ({ method: "GET", path: "/__bench/session", headers: { cookie: s4MissingCookie() }, expect: [200], expectSessionState: "none" }),
       },
     },
     {
