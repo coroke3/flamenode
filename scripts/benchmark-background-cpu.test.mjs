@@ -122,22 +122,38 @@ test("T04 budget compares max against 8ms with API judge's noise and resolution 
 test("workerd V8 sampling ignores idle and counts actual busy-sample resolution", () => {
   const {cpuMs,resolutionMs}=cpuFromProfile({
     nodes:[{id:1,callFrame:{functionName:"worker"}},{id:2,callFrame:{functionName:"(idle)"}}],
-    samples:[1,2,1],timeDeltas:[100,300,700],
+    startTime: 100, endTime: 1300, samples:[1,2,1],timeDeltas:[100,300,700],
   },0.1);
   assert.ok(Math.abs(cpuMs-0.8) < 1e-9);
   assert.equal(resolutionMs,0.7);
   const valid = { nodes: [{ id: 1, callFrame: { functionName: "work" } },
-    { id: 2, callFrame: { functionName: "(idle)" } }], samples: [1,2], timeDeltas: [100,300] };
+    { id: 2, callFrame: { functionName: "(idle)" } }], startTime: 10, endTime: 510, samples: [1,2], timeDeltas: [100,300] };
   for (const invalid of [null, {}, {...valid,samples:[],timeDeltas:[]},
     {...valid,samples:[99,2]}, {...valid,samples:["1",2]},
     {...valid,timeDeltas:[100]}, {...valid,timeDeltas:[100,NaN]},
     {...valid,timeDeltas:[100,-1]}, {...valid,timeDeltas:["100",300]},
+    {...valid,startTime:undefined}, {...valid,endTime:undefined},
+    {...valid,startTime:-1}, {...valid,endTime:9}, {...valid,startTime:0.5},
+    {...valid,endTime:Infinity}, {...valid,endTime:Number.MAX_SAFE_INTEGER+1},
+    {...valid,timeDeltas:[100,401]}, {...valid,timeDeltas:[501,0]},
+    {...valid,timeDeltas:[100,300.5]}, {...valid,timeDeltas:[100,Number.MAX_SAFE_INTEGER+1]},
     {...valid,nodes:[...valid.nodes,valid.nodes[0]]},
     {...valid,nodes:[{id:1,callFrame:{}},valid.nodes[1]]},
     {...valid,nodes:[{id:0,callFrame:{functionName:"work"}},valid.nodes[1]]},
   ]) assert.throws(() => cpuFromProfile(invalid), /malformed CPU profile/);
   for (const invalid of [-1,NaN,Infinity,"0.1"]) assert.throws(() => cpuFromProfile(valid, invalid), /malformed CPU profile/);
-  assert.deepEqual(cpuFromProfile({...valid,samples:[2],timeDeltas:[100000]}), {cpuMs:0,resolutionMs:0.1});
+  assert.deepEqual(cpuFromProfile({...valid,endTime:100010,samples:[2],timeDeltas:[100000]}), {cpuMs:0,resolutionMs:0.1});
+  assert.deepEqual(cpuFromProfile({...valid,startTime:Number.MAX_SAFE_INTEGER-500,endTime:Number.MAX_SAFE_INTEGER}), {cpuMs:0.1,resolutionMs:0.1});
+  for (const duration of [0, 1, 1000, Number.MAX_SAFE_INTEGER]) {
+    for (const samples of [[1], [2], [1,2,1]]) {
+      assert.throws(() => cpuFromProfile({...valid,startTime:0,endTime:duration,samples,timeDeltas:samples.map(()=>0)}),
+        /no positive sampled time/);
+    }
+  }
+  for (const floor of [0,0.1,0.5,2]) {
+    assert.deepEqual(cpuFromProfile({...valid,samples:[1,2,1],timeDeltas:[0,1,0]},floor), {cpuMs:0,resolutionMs:floor});
+    assert.deepEqual(cpuFromProfile({...valid,samples:[2,1,2],timeDeltas:[0,1,0]},floor), {cpuMs:0.001,resolutionMs:Math.max(floor,0.001)});
+  }
   for (const reply of [null,{}, {id:1,error:{},result:{}},{id:1,result:null},{id:1,result:[]},{id:"1",result:{}}])
     assert.throws(() => requireBackgroundInspectorResult(reply,"Profiler.start"), /invalid inspector receipt/);
   assert.deepEqual(requireBackgroundInspectorResult({id:1,result:{}},"Profiler.start"), {});

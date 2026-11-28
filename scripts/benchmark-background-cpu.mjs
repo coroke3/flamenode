@@ -1658,6 +1658,8 @@ export function cpuFromProfile(profile, initialResolutionMs = 0.1) {
   const invalid = () => { throw new Error("malformed CPU profile"); };
   if (!Number.isFinite(initialResolutionMs) || initialResolutionMs < 0
     || !profile || typeof profile !== "object" || Array.isArray(profile)
+    || !Number.isSafeInteger(profile.startTime) || profile.startTime < 0
+    || !Number.isSafeInteger(profile.endTime) || profile.endTime < profile.startTime
     || !Array.isArray(profile.nodes) || !Array.isArray(profile.samples)
     || !Array.isArray(profile.timeDeltas) || profile.samples.length === 0
     || profile.samples.length !== profile.timeDeltas.length) invalid();
@@ -1670,16 +1672,24 @@ export function cpuFromProfile(profile, initialResolutionMs = 0.1) {
     names.set(n.id, n.callFrame.functionName);
   }
   let cpuMs = 0, resolutionMs = initialResolutionMs;
+  // CDP clock endpoints and sample deltas are microseconds. A trailing
+  // unsampled interval is allowed, but even idle deltas must fit the clock.
+  const durationUs = profile.endTime - profile.startTime;
+  let remainingUs = durationUs;
   for (let i = 0; i < profile.samples.length; i++) {
     const id = profile.samples[i], us = profile.timeDeltas[i];
     if (!Number.isSafeInteger(id) || !names.has(id)
-      || !Number.isFinite(us) || us < 0) invalid();
+      || !Number.isSafeInteger(us) || us < 0 || us > remainingUs) invalid();
+    remainingUs -= us;
     if (names.get(id) === "(idle)") continue;
     const ms = us / 1000;
     cpuMs += ms;
     if (!Number.isFinite(cpuMs)) invalid();
     resolutionMs = Math.max(resolutionMs, ms);
   }
+  // No positive sampled time is missing measurement evidence, not zero CPU.
+  // Positive idle-only sampling still supplies a valid zero-busy receipt.
+  if (remainingUs === durationUs) throw new Error("CPU profiler returned no positive sampled time");
   return {cpuMs, resolutionMs};
 }
 // Never substitute nominal sampler resolution for the observed largest
