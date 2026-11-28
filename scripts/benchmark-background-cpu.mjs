@@ -1817,6 +1817,9 @@ async function localTarget(worker, opts) {
         if(value?.ok!==true)throw Error("score diagnostic response failed");
         return value;
       };
+      // If removal fails, the outer catch must still terminate the live target.
+      fs.rmSync(mig.workspace,{recursive:true,force:true});
+      mig = null;
       return {scoreSeed:async kind=>{await request("/__bench/score-seed",kind);},
         scoreState:async()=> (await request("/__bench/score-state","{}")).rows,
         scoreRequest:input=>request("/__bench/score-diagnostic",scoreDiagnosticWireJson(input)),cleanup};
