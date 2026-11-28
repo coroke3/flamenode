@@ -872,6 +872,87 @@ test("MIG-0509 regression: positive mirror page sizes keep keyset paging and exa
   } finally { source.close(); }
 });
 
+test("MIG-0509 regression: all migrated mirror tables admit the exact signed-rowid SQL families", async () => {
+  const { mirrorTables, MIRRORED_TABLES } = await import("../apps/site/scripts/mirrorTables.ts");
+  const { openD1HttpReader, isReadOnlyStatement } = await import("../apps/site/scripts/readPublicData.ts");
+  const source = migrated(), scratch = migrated();
+  try {
+    seed(source);
+    const min = "-9223372036854775808";
+    const sourceChanges = source.prepare("SELECT total_changes() AS n").get().n;
+    const tables = source.prepare("PRAGMA table_list").all();
+    const schemas = new Map();
+    const shapes = new Map();
+    const expected = new Map();
+    let totalRows = 0, totalPages = 0;
+    const pageSize = 300;
+    for (const table of MIRRORED_TABLES) {
+      const meta = tables.find(row => row.schema === "main" && row.name === table);
+      assert.ok(meta, table);
+      assert.equal(meta.type, "table", table);
+      assert.equal(meta.wr, 0, table + ": WITHOUT ROWID is unsupported");
+      const columns = source.prepare('PRAGMA table_info("' + table + '")').all();
+      assert.deepEqual(scratch.prepare('PRAGMA table_info("' + table + '")').all(), columns);
+      assert.ok(columns.length > 0, table);
+      assert.ok(columns.every(col => !/^(rowid|_rowid_|oid|__rid)$/i.test(col.name)), table + ": shadowed cursor");
+      const quoted = columns.map(col => '"' + col.name + '"').join(", ");
+      const prefix = "SELECT CAST(rowid AS TEXT) AS __rid, " + quoted + ' FROM "' + table + '" WHERE rowid ';
+      const start = prefix + ">= CAST(? AS INTEGER) ORDER BY rowid ASC LIMIT ?";
+      const next = prefix + "> CAST(? AS INTEGER) ORDER BY rowid ASC LIMIT ?";
+      schemas.set(table, quoted);
+      shapes.set(start, { table, initial: true });
+      shapes.set(next, { table, initial: false });
+      for (const sql of [start, next]) {
+        assert.ok(isReadOnlyStatement(sql), sql);
+        // Exercise both operators even if the fixture table is empty.
+        assert.ok(source.prepare(sql).all(min, 1).every(row => typeof row.__rid === "string"));
+      }
+      const read = source.prepare("SELECT " + quoted + ' FROM "' + table + '"').all();
+      expected.set(table, read.map(row => JSON.stringify(row)).sort());
+      totalRows += read.length;
+      totalPages += Math.floor(read.length / pageSize) + 1;
+    }
+    assert.equal(schemas.size, 15);
+    assert.equal(shapes.size, 30);
+    assert.ok(totalPages <= 200, "fixture exceeds build-only remote budget");
+    const log = [], last = new Map();
+    const reader = openD1HttpReader({
+      accountId: "a".repeat(32), databaseId: "b".repeat(32), token: "fixture-token", maxStatements: 200,
+      fetchFn: async (_url, init) => {
+        const { sql, params } = JSON.parse(init.body);
+        const shape = shapes.get(sql);
+        assert.ok(shape, "unexpected mirror SQL: " + sql);
+        assert.deepEqual(params, [last.get(shape.table) ?? min, pageSize]);
+        assert.equal(shape.initial, !last.has(shape.table));
+        const results = source.prepare(sql).all(...params);
+        assert.ok(results.every(row => typeof row.__rid === "string"));
+        if (results.length > 0) last.set(shape.table, results.at(-1).__rid);
+        log.push({ table: shape.table, initial: shape.initial });
+        return new Response(JSON.stringify({ success: true, result: [{ success: true, results }] }), { status: 200 });
+      },
+    });
+    const counter = { n: 0 };
+    const report = await mirrorTables(limitedDb(reader.db, counter, 200), d1(scratch), undefined, pageSize);
+    assert.deepEqual(report, { rows: totalRows, statements: totalPages });
+    assert.equal(reader.statements(), totalPages);
+    assert.equal(counter.n, totalPages);
+    assert.equal(log.length, totalPages);
+    assert.deepEqual(log.filter(q => q.initial).map(q => q.table), [...MIRRORED_TABLES]);
+    for (const [table, quoted] of schemas) {
+      const sql = "SELECT " + quoted + ' FROM "' + table + '"';
+      const rowBytes = db => db.prepare(sql).all().map(row => JSON.stringify(row)).sort();
+      assert.deepEqual(rowBytes(scratch), expected.get(table), table);
+      assert.deepEqual(rowBytes(source), expected.get(table), table + ": source changed");
+    }
+    assert.equal(source.prepare("SELECT total_changes() AS n").get().n, sourceChanges);
+    assert.equal(source.prepare("PRAGMA quick_check").get().quick_check, "ok");
+    assert.equal(scratch.prepare("PRAGMA quick_check").get().quick_check, "ok");
+  } finally {
+    scratch.close();
+    source.close();
+  }
+});
+
 test("MIG-0509 regression: mirror traverses signed 64-bit rowids through the D1 REST reader", async () => {
   const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
   const { openD1HttpReader, isReadOnlyStatement } = await import("../apps/site/scripts/readPublicData.ts");
