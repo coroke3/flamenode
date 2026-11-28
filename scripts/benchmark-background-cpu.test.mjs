@@ -1318,3 +1318,166 @@ test("MIG-0610 T00b2: opt-in causal D1 tape preserves reverse settlement and dep
   assert.throws(() => failedRecorder.db.prepare("again"), /already invalid/);
   assert.throws(() => createStrictD1TraceRecorder(provider, { settlementMode: "unknown" }), /unsupported settlement mode/);
 });
+
+test("MIG-0610 T00b2: terminal invocation seal blocks delayed D1 and logical input use", async () => {
+  const sql = "UPDATE fixture SET touched=1";
+  const receipt = { success: true, results: [], meta: { changes: 1 } };
+  const makeProvider = () => {
+    const calls = [];
+    let resolve;
+    const db = {
+      prepare(query) {
+        calls.push("prepare");
+        return {
+          bind() { calls.push("bind"); return this; },
+          run() { calls.push("run"); return new Promise(r => { resolve = r; }); },
+        };
+      },
+      async batch() { calls.push("batch"); return [receipt]; },
+      async exec() { calls.push("exec"); return { count: 1, duration: 1 }; },
+    };
+    return { db, calls, finish: () => resolve(receipt) };
+  };
+  for (const settlementMode of ["serial-v1", "causal-v2"]) {
+    const opts = { settlementMode };
+    const p = makeProvider(), rec = createStrictD1TraceRecorder(p.db, opts);
+    const stmt = rec.db.prepare(sql);
+    const pending = stmt.run();
+    assert.throws(() => rec.snapshot(), /incomplete/);
+    p.finish();
+    assert.deepEqual(await pending, receipt);
+    const tape = rec.seal();
+    rec.assertSealed();
+    assert.deepEqual(rec.snapshot(), tape);
+    assert.deepEqual(rec.seal(), tape);
+    tape[0].result.meta.changes = 99;
+    assert.equal(rec.snapshot()[0].result.meta.changes, 1);
+    const replay = createStrictD1TraceReplay(rec.snapshot(), opts);
+    const prepared = replay.db.prepare(sql);
+    assert.deepEqual(await prepared.run(), receipt);
+    replay.seal();
+    replay.assertSealed();
+    replay.seal();
+    assert.equal(replay.consumed(), 1);
+    // Reproduce a queued late operation without permitting any real dispatch.
+    let release;
+    const barrier = new Promise(r => { release = r; });
+    const late = barrier.then(() => stmt.run());
+    const refused = assert.rejects(late, /sealed or aborted/);
+    release();
+    await refused;
+    assert.deepEqual(p.calls, ["prepare", "run"]);
+    assert.throws(() => rec.assertSealed(), /incomplete or failed/);
+    assert.throws(() => rec.snapshot(), /incomplete or failed/);
+    assert.throws(() => prepared.run(), /sealed or aborted/);
+    assert.equal(replay.consumed(), 1);
+    assert.throws(() => replay.assertSealed(), /invalidated/);
+
+    // Test each late API independently, including handles made before close.
+    for (const invoke of [
+      db => db.prepare(sql), (_db, st) => st.bind(1),
+      (_db, st) => st.run(), (db, st) => db.batch([st]),
+      db => db.exec(sql),
+    ]) {
+      const provider = makeProvider(), r = createStrictD1TraceRecorder(provider.db, opts);
+      const st = r.db.prepare(sql);
+      assert.deepEqual(r.seal(), []);
+      r.assertSealed();
+      const callsBefore = provider.calls.slice();
+      await assert.rejects(async () => invoke(r.db, st), /sealed or aborted/);
+      assert.deepEqual(provider.calls, callsBefore);
+      assert.throws(() => r.assertSealed(), /incomplete or failed/);
+      const rr = createStrictD1TraceReplay([], opts);
+      const rst = rr.db.prepare(sql);
+      rr.seal();
+      await assert.rejects(async () => invoke(rr.db, rst), /sealed or aborted/);
+      assert.equal(rr.consumed(), 0);
+      assert.throws(() => rr.assertSealed(), /invalidated/);
+    }
+
+    // Sealing before settlement is terminal. Late completion is not evidence
+    // of cancellation or rollback: the provider had already received a write.
+    for (const operation of ["seal", "abort"]) {
+      const provider = makeProvider(), r = createStrictD1TraceRecorder(provider.db, opts);
+      const running = r.db.prepare(sql).run();
+      const rejection = assert.rejects(running, /aborted before settlement/);
+      if (operation === "seal") assert.throws(() => r.seal(), /incomplete/);
+      else r.abort();
+      provider.finish();
+      await rejection;
+      assert.deepEqual(provider.calls, ["prepare", "run"]);
+      assert.throws(() => r.seal(), /incomplete or failed/);
+      assert.throws(() => r.assertSealed(), /incomplete or failed/);
+      const goodTape = recTrace(settlementMode);
+      const rp = createStrictD1TraceReplay(goodTape, opts);
+      const inFlight = rp.db.prepare(sql).run();
+      const replayRejection = assert.rejects(inFlight, /incomplete|aborted/);
+      if (operation === "seal") assert.throws(() => rp.seal(), /incomplete/);
+      else rp.abort();
+      await replayRejection;
+      assert.throws(() => rp.assertSealed(), /invalidated/);
+      assert.throws(() => rp.db.prepare(sql), /sealed or aborted/);
+    }
+    const unconsumed = createStrictD1TraceReplay(recTrace(settlementMode), opts);
+    assert.throws(() => unconsumed.seal(), /unconsumed/);
+    assert.throws(() => unconsumed.assertSealed(), /invalidated/);
+    assert.throws(() => unconsumed.db.prepare(sql), /sealed or aborted/);
+    const open = createStrictD1TraceRecorder(makeProvider().db, opts);
+    assert.throws(() => open.assertSealed(), /not sealed/);
+    assert.throws(() => open.seal(), /incomplete or failed/);
+    const openReplay = createStrictD1TraceReplay([], opts);
+    assert.throws(() => openReplay.assertSealed(), /not sealed/);
+    assert.throws(() => openReplay.seal(), /invalidated/);
+  }
+  function recTrace(settlement) {
+    return [{
+      settlement, request: { op: "run", sql, binds: [], args: [] }, result: receipt,
+      ...(settlement === "causal-v2" ? { dispatchOrder: 0, settlementOrder: 1 } : {}),
+    }];
+  }
+
+  let clockCalls = 0;
+  const ports = { now: () => { clockCalls++; return 1760000000000; },
+    random: () => 0.5, randomUUID: () => "12345678-1234-4234-8234-123456789abc" };
+  const inputs = createStrictJobInputRecorder(ports);
+  assert.equal(inputs.inputs.now(), 1760000000000);
+  const inputTape = inputs.seal();
+  inputs.assertSealed();
+  assert.deepEqual(inputs.seal(), inputTape);
+  const logicalReplay = createStrictJobInputReplay(inputTape);
+  assert.equal(logicalReplay.inputs.now(), 1760000000000);
+  logicalReplay.seal();
+  logicalReplay.assertSealed();
+  assert.throws(() => inputs.inputs.now(), /sealed or aborted/);
+  assert.equal(clockCalls, 1);
+  assert.throws(() => inputs.assertSealed(), /incomplete or failed/);
+  assert.throws(() => logicalReplay.inputs.now(), /sealed or aborted/);
+  assert.equal(logicalReplay.consumed(), 1);
+  assert.throws(() => logicalReplay.assertSealed(), /invalidated/);
+  const remaining = createStrictJobInputReplay(inputTape);
+  assert.throws(() => remaining.seal(), /unconsumed/);
+  assert.throws(() => remaining.assertSealed(), /invalidated/);
+  const aborted = createStrictJobInputRecorder(ports);
+  aborted.abort();
+  assert.throws(() => aborted.inputs.now(), /invalidated/);
+  assert.throws(() => aborted.seal(), /incomplete or failed/);
+  const abortedReplay = createStrictJobInputReplay(inputTape);
+  abortedReplay.abort();
+  assert.throws(() => abortedReplay.inputs.now(), /invalidated/);
+  assert.throws(() => abortedReplay.assertSealed(), /invalidated/);
+  const unsealed = createStrictJobInputRecorder(ports);
+  assert.throws(() => unsealed.assertSealed(), /not sealed/);
+  assert.throws(() => unsealed.seal(), /incomplete or failed/);
+  const unsealedReplay = createStrictJobInputReplay([]);
+  assert.throws(() => unsealedReplay.assertSealed(), /not sealed/);
+  assert.throws(() => unsealedReplay.seal(), /invalidated/);
+
+  // Closing from inside a logical provider callback must poison the outer call.
+  let reentrant;
+  reentrant = createStrictJobInputRecorder({ ...ports, now() {
+    assert.throws(() => reentrant.seal(), /incomplete/);
+    return 1760000000000;
+  } });
+  assert.throws(() => reentrant.inputs.now(), /invalidated/);
+  assert.throws(() => reentrant.assertSealed(), /incomplete or failed/);
+});

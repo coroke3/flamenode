@@ -658,6 +658,7 @@ export function createStrictD1TraceReplay(trace, { settlementMode = D1_TRACE_SET
   trace = immutableInput;
   let cursor = 0;
   let invalid = false;
+  let closed = false;
   let pending = false;
   const causalPending = new Map();
   let eventCursor = 0;
@@ -671,6 +672,7 @@ export function createStrictD1TraceReplay(trace, { settlementMode = D1_TRACE_SET
   };
   const reject = message => { const error = Error(message); poison(error); throw error; };
   const guard = fn => {
+    if (closed) return reject("D1 replay sealed or aborted");
     try { return fn(); }
     catch (error) { poison(error); throw error; }
   };
@@ -737,6 +739,7 @@ export function createStrictD1TraceReplay(trace, { settlementMode = D1_TRACE_SET
     catch (error) { pending = false; throw error; }
     return Promise.resolve().then(() => {
       pending = false;
+      if (closed) return reject("D1 replay aborted before settlement");
       return result;
     });
   });
@@ -768,15 +771,26 @@ export function createStrictD1TraceReplay(trace, { settlementMode = D1_TRACE_SET
       return dispatch({ op: "exec", sql });
     },
   });
+  const assertExhausted = () => {
+    if (invalid) throw Error("D1 replay invalidated");
+    if (pending || causalPending.size !== 0) throw Error("incomplete D1 replay");
+    if (cursor !== trace.length) return reject("unconsumed D1 replay trace: " + (trace.length - cursor));
+    if (causal && eventCursor !== events.length) return reject("unconsumed D1 causal events");
+  };
   return Object.freeze({
     db,
     consumed: () => cursor,
-    abort() { poison(Error("D1 replay aborted")); },
-    assertExhausted() {
-      if (invalid) throw Error("D1 replay invalidated");
-      if (pending || causalPending.size !== 0) throw Error("incomplete D1 replay");
-      if (cursor !== trace.length) return reject("unconsumed D1 replay trace: " + (trace.length - cursor));
-      if (causal && eventCursor !== events.length) return reject("unconsumed D1 causal events");
+    abort() { closed = true; poison(Error("D1 replay aborted")); },
+    // Exhaustion is a diagnostic observation, not an invocation boundary.
+    assertExhausted,
+    seal() {
+      closed = true;
+      try { assertExhausted(); }
+      catch (error) { poison(error); throw error; }
+    },
+    assertSealed() {
+      if (!closed) return reject("D1 replay not sealed");
+      assertExhausted();
     },
   });
 }
@@ -801,6 +815,7 @@ export function createStrictD1TraceRecorder(realDb, { settlementMode = D1_TRACE_
   const descriptors = new WeakMap();
   let pending = 0;
   let failed = false;
+  let closed = false;
   let traceBytes = 0;
   let eventOrder = 0;
   const reserve = bytes => {
@@ -810,11 +825,13 @@ export function createStrictD1TraceRecorder(realDb, { settlementMode = D1_TRACE_
   const invalidate = message => { failed = true; throw Error(message); };
   const guard = fn => {
     if (failed) return invalidate("D1 trace recording already invalid");
+    if (closed) return invalidate("D1 trace recording sealed or aborted");
     try { return fn(); }
     catch (error) { failed = true; throw error; }
   };
   const record = (request, call) => {
     if (failed) throw Error("D1 trace recording already invalid");
+    if (closed) return invalidate("D1 trace recording sealed or aborted");
     if (!causal && pending !== 0) return invalidate("D1 trace recording overlap");
     if (trace.length >= 2000) return invalidate("D1 trace recording exhausted");
     let entry;
@@ -835,6 +852,9 @@ export function createStrictD1TraceRecorder(realDb, { settlementMode = D1_TRACE_
     }
     return Promise.resolve(operation).then(result => {
       try {
+        // A provider already dispatched may finish after abort. It cannot be
+        // cancelled or rolled back by this adapter; never admit its receipt.
+        if (closed) return invalidate("D1 trace recording aborted before settlement");
         validateD1TraceResult(entry.request, result);
         const bytes = measureD1TracePart(result, Math.min(D1_TRACE_PART_BUDGET, D1_TRACE_TOTAL_BUDGET - traceBytes));
         const savedResult = structuredClone(result);
@@ -901,18 +921,40 @@ export function createStrictD1TraceRecorder(realDb, { settlementMode = D1_TRACE_
       return record({ op: "exec", sql }, () => realDb.exec(sql));
     },
   });
+  const assertComplete = () => {
+    if (failed || pending !== 0 || trace.some(t => !Object.hasOwn(t, "result"))) {
+      throw Error("incomplete or failed D1 trace recording");
+    }
+  };
+  const snapshot = () => {
+    assertComplete();
+    if (causal) validateD1TraceInput(trace, settlementMode);
+    return structuredClone(trace);
+  };
   return Object.freeze({
     db,
-    snapshot() {
-      if (failed || pending !== 0 || trace.some(t => !Object.hasOwn(t, "result"))) {
-        throw Error("incomplete or failed D1 trace recording");
-      }
-      if (causal) validateD1TraceInput(trace, settlementMode);
-      return structuredClone(trace);
+    // Nonterminal diagnostic copy; the runner must explicitly seal.
+    snapshot,
+    seal() {
+      // Close admission first, even if the final receipt cannot be accepted.
+      closed = true;
+      try { return snapshot(); }
+      catch (error) { failed = true; throw error; }
+    },
+    abort() { closed = true; failed = true; },
+    assertSealed() {
+      if (!closed) return invalidate("D1 trace recording not sealed");
+      assertComplete();
     },
   });
 }
 
+// Invocation boundary: seal only after all supported work has settled. A
+// caught post-seal operation poisons the adapter, but cannot retroactively
+// retract a previously exported receipt. The runner must isolate each job,
+// track waitUntil work and terminate/discard timed-out targets before accepting
+// a sample; abort is not cancellation of already-dispatched provider effects.
+//
 // Invocation-scoped logical inputs for a future seeded D1 record/replay pair.
 // Never patch global Date/crypto/Math here: real profiler clocks, deadlines,
 // cancellation, other requests and job concurrency must remain independent.
@@ -941,10 +983,11 @@ export function createStrictJobInputRecorder(ports) {
   if (!ports || JOB_INPUT_KINDS.some(kind => typeof ports[kind] !== "function"))
     throw Error("invalid job input ports");
   const entries = [], uuids = new Set();
-  let failed = false, pending = false;
+  let failed = false, pending = false, closed = false;
   const invalidate = message => { failed = true; throw Error(message); };
   const inputs = jobInputPorts(kind => {
     if (failed) return invalidate("job input recording invalidated");
+    if (closed) return invalidate("job input recording sealed or aborted");
     if (pending || entries.length >= JOB_INPUT_TAPE_LIMIT)
       return invalidate("job input recording overlap or limit");
     pending = true;
@@ -959,11 +1002,25 @@ export function createStrictJobInputRecorder(ports) {
       throw error;
     } finally { pending = false; }
   });
+  const assertComplete = () => {
+    if (failed || pending) throw Error("incomplete or failed job input recording");
+  };
+  const snapshot = () => {
+    assertComplete();
+    return entries.map(entry => ({ ...entry }));
+  };
   return Object.freeze({
     inputs,
-    snapshot() {
-      if (failed || pending) throw Error("incomplete or failed job input recording");
-      return entries.map(entry => ({ ...entry }));
+    snapshot,
+    seal() {
+      closed = true;
+      try { return snapshot(); }
+      catch (error) { failed = true; throw error; }
+    },
+    abort() { closed = true; failed = true; },
+    assertSealed() {
+      if (!closed) return invalidate("job input recording not sealed");
+      assertComplete();
     },
   });
 }
@@ -985,21 +1042,32 @@ export function createStrictJobInputReplay(tape) {
       entries.push({ kind, value });
     }
   } catch (error) { throw Error("invalid job input tape: " + error.message); }
-  let cursor = 0, failed = false;
+  let cursor = 0, failed = false, closed = false;
   const invalidate = message => { failed = true; throw Error(message); };
   const inputs = jobInputPorts(kind => {
     if (failed) return invalidate("job input replay invalidated");
+    if (closed) return invalidate("job input replay sealed or aborted");
     const entry = entries[cursor];
     if (!entry || entry.kind !== kind) return invalidate("job input tape mismatch at step " + cursor);
     cursor++;
     return entry.value;
   });
+  const assertExhausted = () => {
+    if (failed) throw Error("job input replay invalidated");
+    if (cursor !== entries.length) return invalidate("unconsumed job input tape");
+  };
   return Object.freeze({
     inputs,
     consumed: () => cursor,
-    assertExhausted() {
-      if (failed) throw Error("job input replay invalidated");
-      if (cursor !== entries.length) return invalidate("unconsumed job input tape");
+    assertExhausted,
+    seal() {
+      closed = true;
+      assertExhausted();
+    },
+    abort() { closed = true; failed = true; },
+    assertSealed() {
+      if (!closed) return invalidate("job input replay not sealed");
+      assertExhausted();
     },
   });
 }
