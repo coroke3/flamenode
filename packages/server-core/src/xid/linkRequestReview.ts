@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, isNull, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { notificationOutbox, users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
 import {
@@ -660,6 +660,33 @@ export function createXIdLinkRejectionNotificationPorts(
   origin: RejectionNotificationOrigin,
   actorUserId: string,
 ): Pick<RejectionPreparation, "buildDm" | "loadChannel"> {
+  return createRejectionNotificationPorts(db, origin, actorUserId, async (input, dedupeKey, candidate) => {
+    const ids = [...new Set([input.recipientUserId, candidate, actorUserId, actorUserId.trim()].filter(Boolean))];
+    return db.select({
+      userId: users.id,
+      discordId: users.discord_id,
+      discordName: users.name,
+      activeXId: users.active_x_user_id,
+      activeXName: xUsers.x_name,
+      enabled: users.is_notification_enabled,
+      activeDedupe: sql<number>`EXISTS (
+        SELECT 1 FROM ${notificationOutbox}
+        WHERE ${notificationOutbox.dedupe_key} = ${dedupeKey}
+        AND ${notificationOutbox.status} IN ('pending', 'processing', 'sent')
+      )`,
+    }).from(users).leftJoin(xUsers, eq(xUsers.id, users.active_x_user_id))
+      .where(inArray(users.id, ids)).limit(ids.length);
+  });
+}
+
+function createRejectionNotificationPorts(
+  db: ServerCoreDb,
+  origin: RejectionNotificationOrigin,
+  actorUserId: string,
+  loadActorRows: (
+    input: RejectionDmInput, dedupeKey: string | null, candidate: string,
+  ) => Promise<readonly RejectionNotificationActorRow[]>,
+): Pick<RejectionPreparation, "buildDm" | "loadChannel"> {
   let snapshot: ReadonlyMap<string, RejectionNotificationActorRow> | null = null;
   return {
     buildDm: async (input) => {
@@ -674,21 +701,7 @@ export function createXIdLinkRejectionNotificationPorts(
       }
       const dedupeKey = input.dedupeKey.trim() || null;
       const candidate = input.recipientUserId.trim();
-      const ids = [...new Set([input.recipientUserId, candidate, actorUserId, actorUserId.trim()].filter(Boolean))];
-      const rows = await db.select({
-        userId: users.id,
-        discordId: users.discord_id,
-        discordName: users.name,
-        activeXId: users.active_x_user_id,
-        activeXName: xUsers.x_name,
-        enabled: users.is_notification_enabled,
-        activeDedupe: sql<number>`EXISTS (
-          SELECT 1 FROM ${notificationOutbox}
-          WHERE ${notificationOutbox.dedupe_key} = ${dedupeKey}
-          AND ${notificationOutbox.status} IN ('pending', 'processing', 'sent')
-        )`,
-      }).from(users).leftJoin(xUsers, eq(xUsers.id, users.active_x_user_id))
-        .where(inArray(users.id, ids)).limit(ids.length);
+      const rows = await loadActorRows(input, dedupeKey, candidate);
       snapshot = new Map(rows.map((row) => [row.userId, row]));
       const recipient = snapshot.get(candidate);
       if (!recipient || recipient.enabled === 0 || recipient.activeDedupe === 1) return null;
@@ -730,6 +743,85 @@ export function createXIdLinkRejectionNotificationPorts(
   };
 }
 
+
+/** Explicit ECMAScript trim set, not SQLite's default ASCII-space-only trim. */
+const REJECTION_TRIM_CHARS = "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+
+/**
+ * Candidate combined decision/notification read. The indexed request row is
+ * the driver; at most four exact/trimmed user IDs may join it. Missing actors
+ * must never turn a present request into a missing one. Terminal/merge rows
+ * do not join notification actors. The complete typed request is preserved for
+ * the full before-image CAS and audit, not reconstructed from selected fields.
+ * Each fresh attempt invalidates the previous receipt; the notification
+ * builder may consume a matching receipt exactly once. No permission or
+ * strict actor-X check is replaced by this notification data.
+ */
+export function createXIdLinkRejectionSnapshotPorts(
+  db: ServerCoreDb,
+  origin: RejectionNotificationOrigin,
+  actorUserId: string,
+): Pick<RejectionExecution, "loadRequest" | "buildDm" | "loadChannel"> & {
+  loadRequest: (requestId: string) => Promise<RejectionRequest | null>;
+} {
+  let pending: { request: RejectionRequest; actors: RejectionNotificationActorRow[] } | null = null;
+  const ports = createRejectionNotificationPorts(db, origin, actorUserId, async (input, dedupeKey) => {
+    const current = pending;
+    pending = null;
+    if (
+      !current || current.request.id !== input.template.requestId ||
+      current.request.requested_by_auth_user_id !== input.recipientUserId ||
+      dedupeKey !== (`xid_rejected:${current.request.id}`.trim() || null)
+    ) throw new Error("X ID rejection attempt receipt mismatch");
+    return current.actors;
+  });
+  return {
+    ...ports,
+    loadRequest: async (requestId) => {
+      pending = null;
+      const rows = await db.select({
+        request: getTableColumns(xIdentityRequests),
+        actorId: users.id,
+        discordId: users.discord_id,
+        discordName: users.name,
+        activeXId: users.active_x_user_id,
+        activeXName: xUsers.x_name,
+        enabled: users.is_notification_enabled,
+        activeDedupe: sql<number>`EXISTS (
+          SELECT 1 FROM ${notificationOutbox}
+          WHERE ${notificationOutbox.dedupe_key} =
+            trim('xid_rejected:' || ${xIdentityRequests.id}, ${REJECTION_TRIM_CHARS})
+          AND ${notificationOutbox.status} IN ('pending', 'processing', 'sent')
+        )`,
+      }).from(xIdentityRequests)
+        .leftJoin(users, and(
+          eq(xIdentityRequests.status, "pending"),
+          sql`${xIdentityRequests.request_type} NOT IN ('merge', 'revert_merge')`,
+          sql`${users.id} <> '' AND ${users.id} IN (
+            ${xIdentityRequests.requested_by_auth_user_id},
+            trim(${xIdentityRequests.requested_by_auth_user_id}, ${REJECTION_TRIM_CHARS}),
+            ${actorUserId}, ${actorUserId.trim()}
+          )`,
+        )!)
+        .leftJoin(xUsers, eq(xUsers.id, users.active_x_user_id))
+        .where(eq(xIdentityRequests.id, requestId)).limit(4);
+      const request = rows[0]?.request;
+      if (!request) return null;
+      if (request.status === "pending" && request.request_type !== "merge" && request.request_type !== "revert_merge") {
+        pending = {
+          request,
+          actors: rows.flatMap((row) => row.actorId === null ? [] : [{
+            userId: row.actorId, discordId: row.discordId, discordName: row.discordName,
+            activeXId: row.activeXId, activeXName: row.activeXName,
+            enabled: row.enabled, activeDedupe: row.activeDedupe,
+          }]),
+        };
+      }
+      return request;
+    },
+  };
+}
+
 export type XIdLinkRejectionOutcome = {
   status: 200 | 404 | 409 | 503;
   body: { ok: boolean; message: string };
@@ -738,6 +830,8 @@ export type XIdLinkRejectionOutcome = {
 type RejectionPreparation = Parameters<typeof prepareXIdLinkRejectionMutation>[1];
 type RejectionExecution = Pick<RejectionPreparation, "actorUserId" | "actorXUserId" | "reason" | "buildDm" | "loadChannel"> & {
   requestId: string;
+  /** Optional combined read owned by the per-request host ports. */
+  loadRequest?: (requestId: string) => Promise<RejectionRequest | null>;
   preloaded?: AtomicAuditMutationInput["preloaded"];
   loadWakeHost: QueueWakeHostLoader;
   now?: () => number;
@@ -771,10 +865,11 @@ export async function executeXIdLinkRejection(
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const request = (
-        await db.select().from(xIdentityRequests).where(eq(xIdentityRequests.id, requestId)).limit(1)
-      )[0];
+      const request = input.loadRequest
+        ? await input.loadRequest(requestId)
+        : (await db.select().from(xIdentityRequests).where(eq(xIdentityRequests.id, requestId)).limit(1))[0];
       if (!request) return missing();
+      if (request.id !== requestId) throw new Error("X ID rejection request receipt mismatch");
       if (request.status !== "pending") return alreadyProcessedRejection(request.status);
       if (request.request_type === "merge" || request.request_type === "revert_merge") {
         return rejectedOutcome(409, "統合・差し戻し申請は X ID 統合管理で処理してください。");

@@ -269,7 +269,7 @@ test("SA-090/091 T08 middleware carries the exact authorizing X identity and den
 
 import { notificationOutbox } from "@flamenode/db/schema";
 import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
-import { createXIdLinkRejectionNotificationPorts, executeXIdLinkRejection, planXIdLinkRejection } from "@flamenode/server-core/xid/linkRequestReview";
+import { createXIdLinkRejectionNotificationPorts, createXIdLinkRejectionSnapshotPorts, executeXIdLinkRejection, planXIdLinkRejection } from "@flamenode/server-core/xid/linkRequestReview";
 
 // Exercise the actual shared plan and atomic audit implementation against the
 // migrated schema. These are deliberately synthetic outbox envelopes: payload
@@ -905,13 +905,13 @@ test("SA-091 guarded host compares legacy and combined real-cookie guards, audit
     { name: "already approved", user: "u_admin", status: 409, reads: 4, initial: "approved" },
   ];
   for (const scenario of cases.flatMap((item) => [
-    { ...item, name: item.name + " (legacy guard)", combined: false },
+    { ...item, name: item.name + " (legacy guard)", combined: false, reads: item.reads - (item.commit ? 1 : 0) },
     {
       ...item,
       name: item.name + " (combined guard)",
       combined: true,
       // Only paths that used the separate CostGuard read save one SELECT.
-      reads: item.reads >= 3 ? item.reads - 1 : item.reads,
+      reads: (item.reads >= 3 ? item.reads - 1 : item.reads) - (item.commit ? 1 : 0),
     },
   ])) {
     const sqlite = createSqlite();
@@ -1071,6 +1071,55 @@ test("SA-091 combined guard fails closed on provider error before authority, inp
     assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='guard-fault'").get().status, "pending");
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 0);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE table_name='x_identity_requests' AND target_id='guard-fault'").get().n, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SA-091 combined request snapshot preserves the full request and renews notification receipt on every attempt", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "x_identity_requests", {
+      id: "joined-fixture", request_type: "new_link", requested_by_auth_user_id: "u_other",
+      requested_x_id: "candidate", status: "pending", requested_at: 10, updated_at: 10,
+    });
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const ports = createXIdLinkRejectionSnapshotPorts(db, { siteUrl: "https://app.flamenode.example" }, "u_admin");
+    const dm = () => ports.buildDm({
+      recipientUserId: "u_other", type: "x_id_rejected",
+      template: { requestedXId: "candidate", requestId: "joined-fixture", reason: null },
+      dedupeKey: "xid_rejected:joined-fixture",
+    });
+    const first = await ports.loadRequest("joined-fixture");
+    assert.deepEqual(first, { ...sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='joined-fixture'").get() });
+    assert.equal(d1.stats.reads, 1);
+    assert.ok(await dm());
+    const firstChannel = await ports.loadChannel();
+    assert.equal((await firstChannel.resolveActor("u_other")).discordName, "u_other");
+    assert.equal(d1.stats.reads, 1);
+    await assert.rejects(dm(), /attempt receipt mismatch/);
+    sqlite.exec("UPDATE user SET is_notification_enabled=0, name='fresh requester' WHERE id='u_other'");
+    sqlite.exec("UPDATE x_identity_requests SET requested_x_id='new_label', updated_at=11 WHERE id='joined-fixture'");
+    const second = await ports.loadRequest("joined-fixture");
+    assert.equal(second.requested_x_id, "new_label");
+    assert.equal(second.updated_at, 11);
+    assert.equal(await dm(), null);
+    const secondChannel = await ports.loadChannel();
+    assert.equal((await secondChannel.resolveActor("u_other")).discordName, "fresh requester");
+    assert.equal((await firstChannel.resolveActor("u_other")).discordName, "u_other");
+    assert.equal(d1.stats.reads, 2);
+    assert.equal(await ports.loadRequest("missing"), null);
+    await assert.rejects(dm(), /attempt receipt mismatch/);
+    sqlite.exec("UPDATE x_identity_requests SET status='approved' WHERE id='joined-fixture'");
+    const terminal = await ports.loadRequest("joined-fixture");
+    assert.equal(terminal.status, "approved");
+    await assert.rejects(dm(), /attempt receipt mismatch/);
+    assert.equal(d1.stats.reads, 4);
+    assert.equal(d1.stats.batches, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE target_id='joined-fixture'").get().n, 0);
   } finally {
     sqlite.close();
   }

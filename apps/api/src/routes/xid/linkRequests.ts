@@ -5,7 +5,7 @@ import {
 import type { ServerCoreDb } from "@flamenode/server-core/db";
 import type { QueueWakeHost } from "@flamenode/server-core/ports";
 import {
-  createXIdLinkRejectionNotificationPorts,
+  createXIdLinkRejectionSnapshotPorts,
   executeXIdLinkRejection,
 } from "@flamenode/server-core/xid/linkRequestReview";
 import type { SessionUserLike } from "@flamenode/domain/video";
@@ -182,7 +182,7 @@ export function createXIdLinkRejectionHostRoutes(
   return createXIdLinkRejectionRoutes(guard, (db, input, c) =>
     executeXIdLinkRejection(db, {
       ...input,
-      ...createXIdLinkRejectionNotificationPorts(db, {
+      ...createXIdLinkRejectionSnapshotPorts(db, {
         siteUrl: c.env.NEXT_PUBLIC_SITE_URL,
         allowLocalPreview: c.env.FLAMENODE_LOCAL_PREVIEW === "1",
       }, input.actorUserId),
