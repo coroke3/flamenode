@@ -4,7 +4,13 @@ import {
 } from "@flamenode/server-core/auth/ownership";
 import type { ServerCoreDb } from "@flamenode/server-core/db";
 import type { SessionUserLike } from "@flamenode/domain/video";
-import type { MiddlewareHandler } from "hono";
+import {
+  XIdLinkReviewRequestIdSchema,
+  XIdLinkRejectBodySchema,
+  type XIdLinkReviewResult,
+} from "@flamenode/contracts";
+import { Hono, type MiddlewareHandler } from "hono";
+import { auditPreloaded, BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "../admin/body.ts";
 import type { AppEnv } from "../../env.ts";
 
 export type XIdLinkReviewAuthorization =
@@ -63,3 +69,83 @@ export const xidLinkRequestReviewAuthorizationMiddleware: MiddlewareHandler<AppE
     // this catch must handle authorization only, not disguise later errors.
     await next();
   };
+
+type XIdLinkRejectionOutcome = {
+  status: 200 | 404 | 409 | 503;
+  body: XIdLinkReviewResult;
+};
+
+type XIdLinkRejectionExecutor = (
+  db: ServerCoreDb,
+  input: {
+    requestId: string;
+    reason: string;
+    actorUserId: string;
+    actorXUserId: string | null;
+    preloaded: ReturnType<typeof auditPreloaded>;
+  },
+) => Promise<XIdLinkRejectionOutcome>;
+
+/**
+ * SA-091 unmounted transport candidate. Require the existing write stack and
+ * the review-specific authorization before parsing or executing a mutation.
+ * The host executor must implement CURRENT decision/CAS/reconciliation and
+ * notification semantics; it is not provided or registered by this adapter.
+ * HTTP domain outcomes and S3 budget remain subject to pre-mount acceptance.
+ */
+export function createXIdLinkRejectionRoutes(
+  guard: MiddlewareHandler<AppEnv>,
+  execute: XIdLinkRejectionExecutor,
+): Hono<AppEnv> {
+  const routes = new Hono<AppEnv>();
+  routes.post(
+    "/link-requests/:requestId/reject",
+    async (c, next) => {
+      c.header("Cache-Control", "private, no-store");
+      await next();
+    },
+    guard,
+    xidLinkRequestReviewAuthorizationMiddleware,
+    async (c) => {
+      const user = c.get("user");
+      if (!user) return c.json({ ok: false, message: "ログインが必要です。" }, 401);
+      const actorXUserId = c.get("xidLinkRequestActorXUserId");
+      // Null is explicit administrator evidence; an unset value is not.
+      if (actorXUserId !== null && (typeof actorXUserId !== "string" || !actorXUserId)) {
+        return c.json({ ok: false, message: "時間をおいて再試行してください。" }, 503);
+      }
+      const requestId = XIdLinkReviewRequestIdSchema.safeParse(c.req.param("requestId"));
+      if (!requestId.success) {
+        return c.json({ ok: false, message: "申請 ID がありません。" }, 400);
+      }
+      try {
+        const raw = await readAdminJsonBody(c.req.raw);
+        if (raw.kind === "too_large") {
+          return c.json({ ok: false, message: BODY_TOO_LARGE_MESSAGE }, 413);
+        }
+        if (raw.kind !== "ok") {
+          return c.json({ ok: false, message: "不正なリクエストです。" }, 400);
+        }
+        const body = XIdLinkRejectBodySchema.safeParse(raw.value);
+        if (!body.success) {
+          return c.json({ ok: false, message: "不正なリクエストです。" }, 400);
+        }
+        const outcome = await execute(c.get("db"), {
+          requestId: requestId.data,
+          reason: body.data.reason,
+          actorUserId: user.id,
+          actorXUserId,
+          preloaded: auditPreloaded(c),
+        });
+        return c.json(outcome.body, outcome.status);
+      } catch {
+        // This boundary never serializes the provider's SQL or error details.
+        try { console.error("[xid] rejection execution failed"); } catch {
+          // A diagnostic sink cannot replace the controlled response.
+        }
+        return c.json({ ok: false, message: "時間をおいて再試行してください。" }, 503);
+      }
+    },
+  );
+  return routes;
+}
