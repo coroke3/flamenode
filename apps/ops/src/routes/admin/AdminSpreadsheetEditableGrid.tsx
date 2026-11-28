@@ -96,6 +96,13 @@ export function AdminSpreadsheetEditableGrid({
   // A formula-only navigation can change the target before React commits its new endpoint.
   const formulaNavigationPending = React.useRef(false);
   const rangeCopyReceipt = React.useRef<object | null>(null);
+  // A deferred fallback is a new clipboard operation, not merely an old receipt.
+  const rangeCopyScope = React.useRef({ data, anchorCell, focusedCell });
+  if (rangeCopyScope.current.data !== data || rangeCopyScope.current.anchorCell !== anchorCell ||
+      rangeCopyScope.current.focusedCell !== focusedCell) {
+    rangeCopyScope.current = { data, anchorCell, focusedCell };
+  }
+  const restoringRangeCopyFocus = React.useRef(false);
   const focusedGridElement = React.useRef<HTMLElement | null>(null);
   const displayedPage = React.useRef(data);
   displayedPage.current = data;
@@ -308,7 +315,7 @@ export function AdminSpreadsheetEditableGrid({
     if (mod && event.key === "c") {
       event.preventDefault();
       // The previous rectangle is no longer authoritative until navigation commits.
-      if (!formulaNavigationPending.current && isCurrent() && displayedPage.current === data) void copyRange();
+      if (!formulaNavigationPending.current && isCurrent() && displayedPage.current === data) void copyRange(event.currentTarget);
       return;
     }
     // CURRENT cancels the draft before requesting Undo/Redo, even with empty history.
@@ -515,28 +522,72 @@ export function AdminSpreadsheetEditableGrid({
     });
   }
 
-  async function copyRange(): Promise<void> {
+  async function copyRange(origin: HTMLElement): Promise<void> {
     if (identityChanged || !isCurrent() || displayedPage.current !== data ||
         rows.length === 0 || columns.length === 0) return;
     const text = copySpreadsheetSelection(rows, columns, visibleAnchor, visibleFocus);
     const table = tableRef.current;
     // The nonempty dimensions and bounded endpoints above establish a selection.
-    // A valid empty single cell serializes to ""; copy it instead of retaining old clipboard text.
+    // A valid empty single cell serializes to "" rather than retaining old clipboard text.
     if (!table) return;
-    // A clipboard write cannot be revoked once dispatched. Fence only its receipt:
-    // an A -> B -> A context return or a newer copy must not revive an obsolete notice.
+    const doc = origin.ownerDocument;
     const copyContext = previousContext.current;
+    const copyScope = rangeCopyScope.current;
+    const copyDraft = liveSelection.current;
     const receipt = {};
     rangeCopyReceipt.current = receipt;
     const ownsReceipt = () => rangeCopyReceipt.current === receipt &&
       previousContext.current === copyContext && tableRef.current === table && isCurrent();
+    const canFallback = () => ownsReceipt() && rangeCopyScope.current === copyScope &&
+      displayedPage.current === data && liveSelection.current === copyDraft && !copyDraft?.invalidated &&
+      !formulaNavigationPending.current && origin.isConnected;
     try {
       if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable");
       await navigator.clipboard.writeText(text);
       if (ownsReceipt()) setNotice("選択範囲をコピーしました。");
+      return;
     } catch {
-      if (ownsReceipt()) setNotice("クリップボードへのコピーが許可されていません。");
+      // CURRENT's temporary textarea fallback must never replay a retired selection.
     }
+    let copied = false;
+    if (canFallback() && doc.activeElement === origin && typeof doc.execCommand === "function") {
+      const input = origin.tagName === "INPUT" ? origin as HTMLInputElement : null;
+      const start = input?.selectionStart ?? null;
+      const end = input?.selectionEnd ?? null;
+      const direction = input?.selectionDirection;
+      const textarea = doc.createElement("textarea");
+      textarea.value = text;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.left = "-9999px";
+      try {
+        doc.body.appendChild(textarea);
+        textarea.focus();
+        if (canFallback() && doc.activeElement === textarea) {
+          textarea.select();
+          if (canFallback() && doc.activeElement === textarea) copied = doc.execCommand("copy");
+        }
+      } catch {
+        // Permission denial or unsupported legacy clipboard command.
+      } finally {
+        const restore = doc.activeElement === textarea || doc.activeElement === origin;
+        textarea.remove();
+        if (restore && canFallback()) {
+          restoringRangeCopyFocus.current = true;
+          try {
+            origin.focus({ preventScroll: true });
+            if (input && doc.activeElement === input && canFallback() && start !== null && end !== null) {
+              input.setSelectionRange(start, end, direction ?? "none");
+            }
+          } catch {
+            // Clipboard result is independent of best-effort focus restoration.
+          } finally {
+            restoringRangeCopyFocus.current = false;
+          }
+        }
+      }
+    }
+    if (ownsReceipt()) setNotice(copied ? "選択範囲をコピーしました。" : "クリップボードへのコピーが許可されていません。");
   }
 
   async function copyEditorValue(editId: number, input: HTMLInputElement): Promise<void> {
@@ -717,7 +768,7 @@ export function AdminSpreadsheetEditableGrid({
           currentSelection !== null || liveSelection.current !== null || historyBusy ||
           formulaNavigationPending.current || rows.length === 0 || columns.length === 0) return;
       event.preventDefault();
-      if (copyShortcut) void copyRange();
+      if (copyShortcut) void copyRange(event.currentTarget);
       else if (canMutate) void replay(redoShortcut ? "redo" : "undo");
       return;
     }
@@ -969,7 +1020,7 @@ export function AdminSpreadsheetEditableGrid({
           title={formulaValue} value={formulaValue} readOnly={!formulaCanEdit}
           placeholder={formulaCanEdit ? "" : "読み取り専用"}
           onFocus={event => {
-            if (formulaCanStart && ownsFormulaFocus(event.currentTarget)) {
+            if (!restoringRangeCopyFocus.current && formulaCanStart && ownsFormulaFocus(event.currentTarget)) {
               startCellEdit(visibleFocus.row, visibleFocus.col, undefined, true);
             }
           }}

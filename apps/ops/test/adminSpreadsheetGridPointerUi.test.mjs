@@ -2584,3 +2584,171 @@ test("MIG-0737 U01 empty range copy: no rows or columns and retired cells are no
     else delete navigator.clipboard;
   }
 });
+
+test("MIG-0737 U01 range copy fallback: denied or absent Clipboard API uses only the selected TSV and restores origin", async () => {
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const previousExec = Object.getOwnPropertyDescriptor(document, "execCommand");
+  const success = "選択範囲をコピーしました。";
+  const denied = "クリップボードへのコピーが許可されていません。";
+  try {
+    for (const ingress of ["grid", "formula"]) for (const missing of [false, true]) for (const outcome of ["ok", "false", "throw"]) {
+      let calls = 0;
+      const copied = [];
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: missing ? undefined : {
+        writeText: async value => { copied.push(value); throw Error("denied"); },
+      } });
+      Object.defineProperty(document, "execCommand", { configurable: true, value: command => {
+        calls++;
+        assert.equal(command, "copy");
+        const area = document.activeElement;
+        assert.equal(area.tagName, "TEXTAREA");
+        assert.equal(area.value, "Alpha");
+        assert.equal(area.selectionStart, 0);
+        assert.equal(area.selectionEnd, 5);
+        if (outcome === "throw") throw Error("legacy denied");
+        return outcome === "ok";
+      } });
+      const ui = await mount();
+      try {
+        const td = await select(ui, "0:1");
+        const origin = ingress === "formula" ? formulaInput(ui) : td;
+        await React.act(async () => origin.focus());
+        if (ingress === "formula") origin.setSelectionRange(1, 3, "backward");
+        assert.equal((await key(origin, "c", { ctrlKey: true })).defaultPrevented, true);
+        assert.equal(calls, 1);
+        assert.deepEqual(copied, missing ? [] : ["Alpha"]);
+        assert.equal(document.activeElement, origin);
+        if (ingress === "formula") {
+          assert.equal(origin.selectionStart, 1);
+          assert.equal(origin.selectionEnd, 3);
+          assert.equal(origin.selectionDirection, "backward");
+        }
+        assert.equal(document.querySelectorAll("textarea").length, 0);
+        assert.equal(ui.host.querySelector("[data-spreadsheet-formula-status]").textContent, outcome === "ok" ? success : denied);
+        assertNoEffects(ui);
+      } finally { await ui.cleanup(); }
+    }
+  } finally {
+    if (previous) Object.defineProperty(navigator, "clipboard", previous); else delete navigator.clipboard;
+    if (previousExec) Object.defineProperty(document, "execCommand", previousExec); else delete document.execCommand;
+  }
+});
+
+test("MIG-0737 U01 range copy fallback: retired selection, page, focus, request or mount cannot initiate another clipboard write", async () => {
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const previousExec = Object.getOwnPropertyDescriptor(document, "execCommand");
+  const external = document.createElement("button");
+  document.body.append(external);
+  let fallbackCalls = 0;
+  Object.defineProperty(document, "execCommand", { configurable: true, value: () => { fallbackCalls++; return true; } });
+  try {
+    for (const retire of ["selection", "refresh", "context", "focus", "newer", "unmount"]) {
+      const pending = [];
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+        writeText: value => new Promise((resolve, reject) => pending.push({ value, resolve, reject })),
+      } });
+      const ui = await mount();
+      let unmounted = false;
+      try {
+        await select(ui, "0:1");
+        const origin = formulaInput(ui);
+        await React.act(async () => origin.focus());
+        await key(origin, "c", { ctrlKey: true });
+        assert.deepEqual(pending.map(x => x.value), ["Alpha"]);
+        if (retire === "selection") {
+          await select(ui, "1:1");
+          await select(ui, "0:1");
+          await React.act(async () => origin.focus());
+        } else if (retire === "refresh") {
+          await ui.render({ data: { ...data, rows: [...data.rows] } });
+          await ui.render({ data });
+        } else if (retire === "context") {
+          await ui.render({ data: { ...data, page: data.page + 1 } });
+          await ui.render({ data });
+          await React.act(async () => origin.focus());
+        } else if (retire === "focus") {
+          await React.act(async () => external.focus());
+        } else if (retire === "newer") {
+          await key(origin, "c", { ctrlKey: true });
+          assert.equal(pending.length, 2);
+          await React.act(async () => pending[1].resolve());
+        } else {
+          await ui.cleanup();
+          unmounted = true;
+        }
+        await React.act(async () => pending[0].reject(Error("old denial")));
+        assert.equal(fallbackCalls, 0, retire);
+        assert.equal(document.querySelectorAll("textarea").length, 0);
+        if (retire === "focus") assert.equal(document.activeElement, external);
+        if (retire === "newer") assert.equal(ui.host.querySelector("[data-spreadsheet-formula-status]").textContent, "選択範囲をコピーしました。");
+        assertNoEffects(ui);
+      } finally { if (!unmounted) await ui.cleanup(); }
+    }
+  } finally {
+    external.remove();
+    if (previous) Object.defineProperty(navigator, "clipboard", previous); else delete navigator.clipboard;
+    if (previousExec) Object.defineProperty(document, "execCommand", previousExec); else delete document.execCommand;
+  }
+});
+
+test("MIG-0737 U01 range copy fallback: synchronous focus takeover never copies another control or steals focus", async () => {
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const previousExec = Object.getOwnPropertyDescriptor(document, "execCommand");
+  const external = document.createElement("button");
+  document.body.append(external);
+  let fallbackCalls = 0;
+  const takeover = event => { if (event.target.tagName === "TEXTAREA") external.focus(); };
+  document.addEventListener("focusin", takeover);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+  Object.defineProperty(document, "execCommand", { configurable: true, value: () => { fallbackCalls++; return true; } });
+  const ui = await mount();
+  try {
+    const td = await select(ui, "0:1");
+    await React.act(async () => td.focus());
+    await key(td, "c", { ctrlKey: true });
+    assert.equal(fallbackCalls, 0);
+    assert.equal(document.activeElement, external);
+    assert.equal(document.querySelectorAll("textarea").length, 0);
+    assert.match(ui.host.querySelector("[data-spreadsheet-formula-status]").textContent, /許可されていません/);
+    assertNoEffects(ui);
+  } finally {
+    await ui.cleanup();
+    document.removeEventListener("focusin", takeover);
+    external.remove();
+    if (previous) Object.defineProperty(navigator, "clipboard", previous); else delete navigator.clipboard;
+    if (previousExec) Object.defineProperty(document, "execCommand", previousExec); else delete document.execCommand;
+  }
+});
+
+test("MIG-0737 U01 range copy fallback: live formula draft remains unsaved and its selection is restored", async () => {
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const previousExec = Object.getOwnPropertyDescriptor(document, "execCommand");
+  const copied = [];
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+  Object.defineProperty(document, "execCommand", { configurable: true, value: command => {
+    assert.equal(command, "copy");
+    copied.push(document.activeElement.value);
+    return true;
+  } });
+  const ui = await mount({ allowMutations: true });
+  try {
+    await select(ui, "0:1");
+    const origin = formulaInput(ui);
+    await React.act(async () => origin.focus());
+    await setInput(origin, "unsaved draft");
+    origin.setSelectionRange(1, 3, "backward");
+    await key(origin, "c", { ctrlKey: true });
+    assert.deepEqual(copied, ["Alpha"]);
+    assert.equal(origin.value, "unsaved draft");
+    assert.equal(document.activeElement, origin);
+    assert.equal(origin.selectionStart, 1);
+    assert.equal(origin.selectionEnd, 3);
+    assert.equal(origin.selectionDirection, "backward");
+    assert.equal(document.querySelectorAll("textarea").length, 0);
+    assertNoEffects(ui);
+  } finally {
+    await ui.cleanup();
+    if (previous) Object.defineProperty(navigator, "clipboard", previous); else delete navigator.clipboard;
+    if (previousExec) Object.defineProperty(document, "execCommand", previousExec); else delete document.execCommand;
+  }
+});
