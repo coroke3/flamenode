@@ -1610,42 +1610,71 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.match(statements[2], /invalid_snapshot/);
         assert.equal(w.d1.stats.batches - beforeBatches, 1,
           operation + " must use one atomic batch");
+        assert.ok(w.d1.stats.maxBinds <= 100, operation + " D1 bind ceiling");
+        if (operation === "reserve") {
+          // CURRENT replay may attempt the best-effort deduplicated webhook,
+          // but it must not repeat the slot mutation or enqueue another intent.
+          const beforeReplay = state(w);
+          const replayReads = w.d1.stats.reads;
+          const replayBatches = w.d1.stats.batches;
+          const replay = await post(path, body);
+          assert.equal(replay.status, 200);
+          assert.deepEqual(await replay.json(), result);
+          assert.equal(replay.headers.get("cache-control"), "private, no-store");
+          assert.equal(w.d1.stats.reads - replayReads, 3, "reserve replay read budget");
+          assert.equal(w.d1.stats.batches - replayBatches, 0, "no repeat mutation batch");
+          const afterReplay = state(w);
+          assert.deepEqual(afterReplay.slots, beforeReplay.slots);
+          assert.deepEqual(afterReplay.audits, beforeReplay.audits);
+          assert.deepEqual(afterReplay.queue, beforeReplay.queue);
+          assert.equal(afterReplay.outbox.length, beforeReplay.outbox.length, "no duplicate outbox row");
+        }
       }
-      for (const [name, headers, status, expectedReads, reason] of [
-        ["invalid-origin", { Origin: "https://evil.example" }, 403, 0, "invalid_origin"],
-        ["no-cookie", { cookie: "" }, 401, 0, "unauthenticated"],
-        ["invalid-token", { cookie: "__Secure-authjs.session-token=invalid" }, 401, 1, "unauthenticated"],
-      ]) {
-        const beforeReads = w.d1.stats.reads;
-        const beforeBatches = w.d1.stats.batches;
-        const response = await post("/api/events/ev1/slots/s20/reserve",
-          { display_name: "Denied" }, headers);
-        assert.equal(response.status, status, name);
-        assert.equal((await response.json()).reason, reason, name);
-        assert.equal(w.d1.stats.reads - beforeReads, expectedReads, name);
-        assert.equal(w.d1.stats.batches - beforeBatches, 0, name);
+      const denialCases = cases.filter(([operation]) => operation !== "extend-backward");
+      const deniedState = state(w);
+      for (const [operation, path, body] of denialCases) {
+        for (const [name, headers, status, expectedReads, reason] of [
+          ["invalid-origin", { Origin: "https://evil.example" }, 403, 0, "invalid_origin"],
+          ["no-cookie", { cookie: "" }, 401, 0, "unauthenticated"],
+          ["invalid-token", { cookie: "__Secure-authjs.session-token=invalid" }, 401, 1, "unauthenticated"],
+        ]) {
+          const label = operation + " " + name;
+          const beforeReads = w.d1.stats.reads;
+          const beforeBatches = w.d1.stats.batches;
+          const response = await post(path, body, headers);
+          assert.equal(response.status, status, label);
+          assert.equal((await response.json()).reason, reason, label);
+          assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+          assert.equal(w.d1.stats.reads - beforeReads, expectedReads, label);
+          assert.equal(w.d1.stats.batches - beforeBatches, 0, label);
+        }
       }
       insert(w.sqlite, "session", {
         sessionToken: "s3-noto", userId: "u_notos", expires: NOW_SEC * 1000 + 60000,
       });
-      const beforeTos = w.d1.stats.reads;
-      const batchesBeforeTos = w.d1.stats.batches;
-      const noTos = await post("/api/events/ev1/slots/s20/reserve",
-        { display_name: "Denied" }, { cookie: "__Secure-authjs.session-token=s3-noto" });
-      assert.equal(noTos.status, 403);
-      assert.equal((await noTos.json()).reason, "tos_required");
-      assert.equal(w.d1.stats.reads - beforeTos, 2);
-      assert.equal(w.d1.stats.batches - batchesBeforeTos, 0);
+      for (const [operation, path, body] of denialCases) {
+        const beforeTos = w.d1.stats.reads;
+        const batchesBeforeTos = w.d1.stats.batches;
+        const noTos = await post(path, body, { cookie: "__Secure-authjs.session-token=s3-noto" });
+        assert.equal(noTos.status, 403, operation);
+        assert.equal((await noTos.json()).reason, "tos_required", operation);
+        assert.equal(noTos.headers.get("cache-control"), "private, no-store", operation);
+        assert.equal(w.d1.stats.reads - beforeTos, 2, operation);
+        assert.equal(w.d1.stats.batches - batchesBeforeTos, 0, operation);
+      }
 
       w.sqlite.prepare("UPDATE system_settings SET operation_mode = 'maintenance' WHERE id = 'default'").run();
-      const beforeCost = w.d1.stats.reads;
-      const batchesBeforeCost = w.d1.stats.batches;
-      const maintenance = await post("/api/events/ev1/slots/s20/reserve",
-        { display_name: "Denied" });
-      assert.equal(maintenance.status, 503);
-      assert.equal((await maintenance.json()).reason, "maintenance_mode");
-      assert.equal(w.d1.stats.reads - beforeCost, 2, "merged CostGuard stops before snapshot");
-      assert.equal(w.d1.stats.batches - batchesBeforeCost, 0);
+      for (const [operation, path, body] of denialCases) {
+        const beforeCost = w.d1.stats.reads;
+        const batchesBeforeCost = w.d1.stats.batches;
+        const maintenance = await post(path, body);
+        assert.equal(maintenance.status, 503, operation);
+        assert.equal((await maintenance.json()).reason, "maintenance_mode", operation);
+        assert.equal(maintenance.headers.get("cache-control"), "private, no-store", operation);
+        assert.equal(w.d1.stats.reads - beforeCost, 2, operation + " merged CostGuard stops before snapshot");
+        assert.equal(w.d1.stats.batches - batchesBeforeCost, 0, operation);
+      }
+      assert.deepEqual(state(w), deniedState, "all denial paths leave slot/audit/outbox/queue rows unchanged");
     } finally {
       thaw();
     }
@@ -2502,57 +2531,72 @@ if (runUnderRootTsx(import.meta.url)) {
       ["merged-tos-cost", /JOIN "system_settings" settings/, "db_unavailable"],
       ["slot", /invalid_snapshot/, null],
     ];
-    for (const [stage, sqlPattern, denyReason] of stages) {
-      const w = world();
-      insert(w.sqlite, "session", {
-        sessionToken: "s3-lookup-fault", userId: "u_owner",
-        expires: NOW_SEC * 1000 + 60000,
-      });
-      const initial = state(w);
-      const prepare = w.d1.prepare.bind(w.d1);
-      let intercepted = 0;
-      w.d1.prepare = (sql) => {
-        const statement = prepare(sql);
-        if (!sqlPattern.test(sql)) return statement;
-        const bind = statement.bind.bind(statement);
-        statement.bind = (...args) => {
-          const bound = bind(...args);
-          bound.first = async () => {
-            intercepted += 1;
-            throw new Error("S3_SENSITIVE_PROVIDER_ERROR_MUST_NOT_LEAK");
+    const operations = [
+      ["reserve", "/api/events/ev1/slots/s20/reserve", { display_name: "No write on failure" }],
+      ["release", "/api/events/ev1/slots/s20/release", {}],
+      ["extend", "/api/events/ev1/slots/s20/extend", { direction: "forward" }],
+      ["merge", "/api/events/ev1/slot-groups/merge", { gap_slot_id: "s20", display_name: "No write on failure" }],
+    ];
+    for (const [operation, path, input] of operations) {
+      for (const [stage, sqlPattern, denyReason] of stages) {
+        // The four per-handler tests below already exercise the third-read
+        // fault. Preserve the original reserve third-read log assertion.
+        if (stage === "slot" && operation !== "reserve") continue;
+        const w = world();
+        insert(w.sqlite, "session", {
+          sessionToken: "s3-lookup-fault", userId: "u_owner",
+          expires: NOW_SEC * 1000 + 60000,
+        });
+        const initial = state(w);
+        const prepare = w.d1.prepare.bind(w.d1);
+        let intercepted = 0;
+        w.d1.prepare = (sql) => {
+          const statement = prepare(sql);
+          if (!sqlPattern.test(sql)) return statement;
+          const bind = statement.bind.bind(statement);
+          statement.bind = (...args) => {
+            const bound = bind(...args);
+            bound.first = async () => {
+              intercepted += 1;
+              throw new Error("S3_SENSITIVE_PROVIDER_ERROR_MUST_NOT_LEAK");
+            };
+            return bound;
           };
-          return bound;
+          return statement;
         };
-        return statement;
-      };
-      const originalError = console.error;
-      const captured = [];
-      console.error = (...args) => { captured.push(args.join(" ")); };
-      const thaw = freeze();
-      try {
-        const response = await app.request(SITE + "/api/events/ev1/slots/s20/reserve", {
-          method: "POST",
-          headers: {
-            Origin: SITE, cookie: "__Secure-authjs.session-token=s3-lookup-fault",
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ display_name: "No write on failure" }),
-        }, { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE });
-        const body = await response.json();
-        assert.equal(response.status, 503, stage);
-        assert.equal(response.headers.get("cache-control"), "private, no-store", stage);
-        assert.equal(body.ok, false, stage);
-        if (denyReason) assert.equal(body.reason, denyReason, stage);
-        assert.equal(intercepted, 1, stage + " must actually exercise the injected D1 fault");
-        assert.equal(w.d1.stats.batches, 0, stage);
-        assert.deepEqual(state(w), initial, stage + " must not mutate DB state");
-        assert.doesNotMatch(captured.join("\n"), /S3_SENSITIVE_PROVIDER_ERROR_MUST_NOT_LEAK/,
-          "provider error content must not enter logs");
-        assert.doesNotMatch(JSON.stringify(body), /S3_SENSITIVE_PROVIDER_ERROR_MUST_NOT_LEAK/,
-          "provider error content must not reach client");
-      } finally {
-        thaw();
-        console.error = originalError;
+        const originalError = console.error;
+        const captured = [];
+        console.error = (...args) => { captured.push(args.join(" ")); };
+        const thaw = freeze();
+        try {
+          const response = await app.request(SITE + path, {
+            method: "POST",
+            headers: {
+              Origin: SITE, cookie: "__Secure-authjs.session-token=s3-lookup-fault",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify(input),
+          }, { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE });
+          const body = await response.json();
+          assert.equal(response.status, 503, stage);
+          assert.equal(response.headers.get("cache-control"), "private, no-store", stage);
+          assert.equal(body.ok, false, stage);
+          if (denyReason) assert.equal(body.reason, denyReason, stage);
+          assert.equal(intercepted, 1, stage + " must actually exercise the injected D1 fault");
+          // The intercepted first() throws before the SQLite counter is advanced.
+          const expectedAttempts = stage === "session" ? 1 : stage === "merged-tos-cost" ? 2 : 3;
+          assert.equal(w.d1.stats.reads + intercepted, expectedAttempts, operation + " " + stage);
+          assert.equal(w.d1.stats.batches, 0, stage);
+          assert.deepEqual(state(w), initial, stage + " must not mutate DB state");
+          assert.doesNotMatch(captured.join("\n"), /S3_SENSITIVE_PROVIDER_ERROR_MUST_NOT_LEAK/,
+            "provider error content must not enter logs");
+          assert.doesNotMatch(JSON.stringify(body), /S3_SENSITIVE_PROVIDER_ERROR_MUST_NOT_LEAK/,
+            "provider error content must not reach client");
+        } finally {
+          thaw();
+          console.error = originalError;
+          w.sqlite.close();
+        }
       }
     }
   });
