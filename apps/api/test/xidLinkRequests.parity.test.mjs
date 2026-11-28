@@ -62,6 +62,7 @@ import {
   authorizeXIdLinkRequestReview,
   createXIdLinkRejectionRoutes,
   createXIdLinkRejectionHostRoutes,
+  createXIdLinkRejectionCombinedGuard,
   xidLinkRequestReviewAuthorizationMiddleware,
 } from "../src/routes/xid/linkRequests.ts";
 import { xidWriteStack } from "../src/routes/xid/index.ts";
@@ -883,9 +884,10 @@ test("SA-091 one-read notification snapshot is renewed on retry and never execut
 
 // Isolated candidate with the real origin/session/TOS/CostGuard/authorization
 // stack, core executor, notification builders, strict audit and wake chain.
-// This characterizes the still-over-budget path; it is NOT production-mounted
-// and is NOT a whole-endpoint S3 acceptance test.
-test("SA-091 guarded host real cookie reaches audit/outboxes and wakes only after commit", async () => {
+// Compare the legacy separate identity/settings reads with the shared combined
+// snapshot. Both are isolated, not production-mounted; expected read receipts
+// characterize the remaining S3 gap rather than claiming acceptance.
+test("SA-091 guarded host compares legacy and combined real-cookie guards, audit/outboxes and wake", async () => {
   const cases = [
     { name: "administrator", user: "u_admin", status: 200, actor: null, reads: 5, commit: true },
     { name: "staff different selected X", user: "u_multi", status: 200, actor: "x_staff", reads: 8, commit: true },
@@ -902,7 +904,16 @@ test("SA-091 guarded host real cookie reaches audit/outboxes and wakes only afte
     { name: "already rejected", user: "u_admin", status: 200, reads: 4, initial: "rejected" },
     { name: "already approved", user: "u_admin", status: 409, reads: 4, initial: "approved" },
   ];
-  for (const scenario of cases) {
+  for (const scenario of cases.flatMap((item) => [
+    { ...item, name: item.name + " (legacy guard)", combined: false },
+    {
+      ...item,
+      name: item.name + " (combined guard)",
+      combined: true,
+      // Only paths that used the separate CostGuard read save one SELECT.
+      reads: item.reads >= 3 ? item.reads - 1 : item.reads,
+    },
+  ])) {
     const sqlite = createSqlite();
     try {
       seedChapterWorld(sqlite);
@@ -932,7 +943,8 @@ test("SA-091 guarded host real cookie reaches audit/outboxes and wakes only afte
       const site = "https://app.flamenode.example";
       const wakeLoads = [];
       const sends = [];
-      app.route("/api/xid", createXIdLinkRejectionHostRoutes(xidWriteStack(), async (c) => {
+      const guard = scenario.combined ? createXIdLinkRejectionCombinedGuard() : xidWriteStack();
+      app.route("/api/xid", createXIdLinkRejectionHostRoutes(guard, async (c) => {
         const state = receipt();
         wakeLoads.push({
           db: c.env.DB === d1,
@@ -970,6 +982,14 @@ test("SA-091 guarded host real cookie reaches audit/outboxes and wakes only afte
       assert.equal(response.status, scenario.status, scenario.name + " " + await response.text());
       assert.equal(response.headers.get("cache-control"), "private, no-store", scenario.name);
       assert.equal(d1.stats.reads, scenario.reads, scenario.name + " D1 read characterization (not S3 acceptance)");
+      if (scenario.combined) {
+        const snapshots = d1.stats.readSql.filter((sql) => sql.includes("_cg_settings_id"));
+        assert.equal(snapshots.length, scenario.reads >= 2 ? 1 : 0, scenario.name + " combined guard snapshot");
+        if (snapshots.length) {
+          assert.match(snapshots[0], /required_major/);
+          assert.match(snapshots[0], /LEFT JOIN system_settings/);
+        }
+      }
       const after = receipt();
       if (!scenario.commit) {
         assert.deepEqual(after, before, scenario.name);
@@ -1010,5 +1030,48 @@ test("SA-091 guarded host real cookie reaches audit/outboxes and wakes only afte
     } finally {
       sqlite.close();
     }
+  }
+});
+
+test("SA-091 combined guard fails closed on provider error before authority, input or mutation", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "session", {
+      sessionToken: "tok_guard_failure", userId: "u_admin", expires: Date.now() + 3_600_000,
+    });
+    insert(sqlite, "x_identity_requests", {
+      id: "guard-fault", request_type: "new_link", requested_by_auth_user_id: "u_owner",
+      requested_x_id: "candidate", status: "pending", requested_at: 10, updated_at: 10,
+    });
+    const d1 = atomicD1(sqlite, {
+      beforeRead(sql) {
+        if (sql.includes("_cg_settings_id")) throw new Error("provider-secret-fixture");
+      },
+    });
+    let wakeCalls = 0;
+    const app = new Hono();
+    app.route("/api/xid", createXIdLinkRejectionHostRoutes(createXIdLinkRejectionCombinedGuard(), async () => {
+      wakeCalls++;
+      throw new Error("unexpected wake");
+    }));
+    const site = "https://app.flamenode.example";
+    const response = await app.request(site + "/api/xid/link-requests/guard-fault/reject", {
+      method: "POST",
+      headers: { Origin: site, Cookie: "__Secure-authjs.session-token=tok_guard_failure", "Content-Type": "application/json" },
+      // Invalid input still cannot bypass a failed guard.
+      body: "{",
+    }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+    assert.doesNotMatch(await response.text(), /provider-secret-fixture|SELECT/);
+    assert.equal(d1.stats.reads, 2);
+    assert.equal(d1.stats.batches, 0);
+    assert.equal(wakeCalls, 0);
+    assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='guard-fault'").get().status, "pending");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE table_name='x_identity_requests' AND target_id='guard-fault'").get().n, 0);
+  } finally {
+    sqlite.close();
   }
 });

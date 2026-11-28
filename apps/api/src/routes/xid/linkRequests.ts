@@ -17,6 +17,16 @@ import {
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { auditPreloaded, BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "../admin/body.ts";
 import type { AppEnv } from "../../env.ts";
+import { writeGuardDenyResponse } from "../../middleware/writeOrigin.ts";
+import {
+  evaluateXIdGuardRow,
+  resolveXIdDb,
+  TERMS_REACCEPT_REQUIRED_CTE_SQL,
+  XID_GUARD_COLUMNS_SQL,
+  XID_GUARD_JOINS_SQL,
+  xidSessionStack,
+  type XIdGuardRowFields,
+} from "./xidGuard.ts";
 
 export type XIdLinkReviewAuthorization =
   | { allowed: true; actorXUserId: string | null }
@@ -179,4 +189,55 @@ export function createXIdLinkRejectionHostRoutes(
       loadWakeHost: () => loadWakeHost(c),
     }),
   );
+}
+
+/**
+ * SA-091 candidate guard using the existing one-read X ID identity/CostGuard
+ * snapshot. Origin and the real session stack still run first. This guard
+ * deliberately does not authorize review: the route's separate review
+ * authorization middleware and strict actor-X audit lookup remain mandatory.
+ * Reuse the shared guard decision and canonical preload; no permission SQL
+ * or audit-validation rules are duplicated here.
+ * Not production-mounted and not yet within the full S3 budget.
+ */
+export function createXIdLinkRejectionCombinedGuard(
+  session?: MiddlewareHandler<AppEnv>,
+): MiddlewareHandler<AppEnv> {
+  const sessionGuard = xidSessionStack(session);
+  return async (c, next) => {
+    let denial: Response | undefined;
+    const outer = await sessionGuard(c, async () => {
+      const user = c.get("user");
+      if (!user) {
+        denial = writeGuardDenyResponse(c, "unauthenticated", 401);
+        return;
+      }
+      const rawD1 = resolveXIdDb(c);
+      if (rawD1 instanceof Response) {
+        denial = rawD1;
+        return;
+      }
+      try {
+        const row = await rawD1.prepare(`
+          ${TERMS_REACCEPT_REQUIRED_CTE_SQL}
+          SELECT ${XID_GUARD_COLUMNS_SQL}
+          FROM "user" u
+          ${XID_GUARD_JOINS_SQL}
+          WHERE u.id = ? LIMIT 1
+        `).bind(user.id).first<XIdGuardRowFields>();
+        const guardDeny = await evaluateXIdGuardRow(c, user, row);
+        if (guardDeny) {
+          denial = guardDeny;
+          return;
+        }
+      } catch {
+        // Neither raw D1 errors nor malformed guard receipts reach the
+        // mutation or the response. Do not catch downstream route failures.
+        denial = writeGuardDenyResponse(c, "db_unavailable", 503);
+        return;
+      }
+      await next();
+    });
+    return outer ?? denial;
+  };
 }
