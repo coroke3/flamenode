@@ -1112,6 +1112,60 @@ test("D1 returned-row proxy counts first/all/raw/batch and preserves per-query s
   const empty = aggregate([], { runtimeClass: "S2", resolutionMs: 0.1 }).kinds.normal;
   assert.equal(empty.d1RowsReturned, null);
   assert.deepEqual(empty.d1ReturnedRowsCoverage, coverage(0, 0, 0, 0));
+
+  // D1 execution attempts and response byte counts are independent receipts.
+  const metricCoverage = (samples, completeSamples, missingSamples, invalidSamples) =>
+    ({ samples, completeSamples, missingSamples, invalidSamples });
+  const metricCases = [
+    { values: [3, 0], expected: 3, counts: metricCoverage(2, 2, 0, 0) },
+    { values: [0], expected: 0, counts: metricCoverage(1, 1, 0, 0) },
+    { values: [max, 0], expected: max, counts: metricCoverage(2, 2, 0, 0) },
+    { values: [], expected: null, counts: metricCoverage(0, 0, 0, 0) },
+    ...[undefined, null].flatMap(value => [
+      { values: [3, value], expected: null, counts: metricCoverage(2, 1, 1, 0) },
+      { values: [value], expected: null, counts: metricCoverage(1, 0, 1, 0) },
+    ]),
+    ...[-1, 0.5, NaN, Infinity, -Infinity, max + 1, "2", true].flatMap(value => [
+      { values: [3, value], expected: null, counts: metricCoverage(2, 1, 0, 1) },
+      { values: [value], expected: null, counts: metricCoverage(1, 0, 0, 1) },
+    ]),
+    { values: [3, null, -1], expected: null, counts: metricCoverage(3, 1, 1, 1) },
+  ];
+  for (const kind of kinds) {
+    for (const [field, resultKey, otherKey, cell] of [
+      ["d1", "maxD1Statements", "maxBytes", 9],
+      ["bytes", "maxBytes", "maxD1Statements", 11],
+    ]) {
+      for (const c of metricCases) {
+        const rows = c.values.map((value, i) => ({ kind, cpuMs: i + 1, d1: 0, bytes: 0,
+          unexpected: false, ...zero, [field]: value }));
+        const agg = aggregate(rows, { runtimeClass: "S2", resolutionMs: 0.1 });
+        const k = agg.kinds[kind] ?? aggregate([], { runtimeClass: "S2", resolutionMs: 0.1 }).kinds.normal;
+        assert.equal(k[resultKey], c.expected);
+        assert.deepEqual(k[resultKey + "Coverage"], c.counts);
+        assert.equal(k[otherKey], rows.length ? 0 : null);
+        assert.deepEqual(k[otherKey + "Coverage"], metricCoverage(rows.length, rows.length, 0, 0));
+        assert.equal(k.n, rows.length);
+        assert.equal(k.max, rows.length || null);
+        assert.equal(k.unexpectedStatus, 0);
+        assert.equal(k.d1RowsReturned?.total ?? null, rows.length ? 0 : null);
+        assert.equal(agg.verdict, aggregate(rows.map(row => ({ ...row, [field]: 0 })),
+          { runtimeClass: "S2", resolutionMs: 0.1 }).verdict);
+        const roundTrip = JSON.parse(JSON.stringify(k));
+        assert.equal(roundTrip[resultKey], c.expected);
+        assert.deepEqual(roundTrip[resultKey + "Coverage"], c.counts);
+        const rendered = renderMarkdown([{ id: "fixture", title: "metric", runtimeClass: "S2", agg }],
+          { digits: 2, label: "test only" });
+        const line = rendered.split("\n").find(s => s.includes(" | " + kind + " | "));
+        if (rows.length || KINDS.includes(kind)) {
+          assert.ok(line);
+          assert.equal(line.split("|").map(s => s.trim())[cell], c.expected === null ? "-" : String(c.expected));
+        } else assert.equal(line, undefined);
+        assert.match(rendered, /maxD1StatementsCoverage/);
+        assert.match(rendered, /maxBytesCoverage/);
+      }
+    }
+  }
 });
 
 test("MIG-0639 SA-105: replay recording captures real multipart upload and R2 cleanup results", async () => {

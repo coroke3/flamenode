@@ -437,6 +437,23 @@ function returnedRowEvidence(rows) {
   };
 }
 
+// A maximum is evidence for the whole observed population, not a known subset.
+// Null is unknown; zero is a real, valid observed count.
+function maximumCountEvidence(rows, key) {
+  const coverage = { samples: rows.length, completeSamples: 0, missingSamples: 0, invalidSamples: 0 };
+  let max = 0;
+  for (const row of rows) {
+    const count = row[key];
+    if (count == null) coverage.missingSamples += 1;
+    else if (!Number.isSafeInteger(count) || count < 0) coverage.invalidSamples += 1;
+    else {
+      coverage.completeSamples += 1;
+      max = Math.max(max, count);
+    }
+  }
+  return { max: rows.length > 0 && coverage.completeSamples === rows.length ? max : null, coverage };
+}
+
 /** Group raw samples {kind, cpuMs, status, bytes, d1, d1RowsReturned, d1PerQueryRows} into per-kind summaries. */
 export function aggregate(samples, { runtimeClass, resolutionMs, noiseMs = 0 }) {
   const budget = BUDGETS_MS[runtimeClass];
@@ -449,6 +466,8 @@ export function aggregate(samples, { runtimeClass, resolutionMs, noiseMs = 0 }) 
     // observations. Preserve all invalid readings in a reviewable count.
     const invalidCpuSamples = rows.filter((r) =>
       !Number.isFinite(r.cpuMs) || r.cpuMs < 0).length;
+    const bytes = maximumCountEvidence(rows, "bytes");
+    const statements = maximumCountEvidence(rows, "d1");
     kinds[kind] = {
       ...cpu,
       invalidCpuSamples,
@@ -463,8 +482,10 @@ export function aggregate(samples, { runtimeClass, resolutionMs, noiseMs = 0 }) 
         requestOrdinal: r.requestOrdinal ?? null, verified: r.isFirstIsolateRequest === true,
         recorder: r.coldRecorder ?? null,
       })) : undefined,
-      maxBytes: rows.reduce((m, r) => Math.max(m, r.bytes ?? 0), 0),
-      maxD1Statements: rows.reduce((m, r) => Math.max(m, r.d1 ?? 0), 0),
+      maxBytes: bytes.max,
+      maxBytesCoverage: bytes.coverage,
+      maxD1Statements: statements.max,
+      maxD1StatementsCoverage: statements.coverage,
       ...returnedRowEvidence(rows),
       d1PerQueryRowsBySample: rows.map((r) => r.d1PerQueryRows ?? null),
     };
@@ -682,11 +703,11 @@ export function renderMarkdown(results, { digits, label }) {
     for (const kind of Object.keys(r.agg.kinds)) {
       const k = r.agg.kinds[kind];
       lines.push(
-        `| ${r.id} ${r.title} | ${r.runtimeClass} | ${kind} | ${k.n} | ${formatMs(k.p50, digits)} | ${formatMs(k.p95, digits)} | ${formatMs(k.p99, digits)} | ${formatMs(k.max, digits)} | ${k.maxD1Statements} | ${k.d1RowsReturned ? [k.d1RowsReturned.min, k.d1RowsReturned.median, k.d1RowsReturned.max, k.d1RowsReturned.total].join("/") : "-"} | ${k.maxBytes} | ${k.unexpectedStatus} |`,
+        `| ${r.id} ${r.title} | ${r.runtimeClass} | ${kind} | ${k.n} | ${formatMs(k.p50, digits)} | ${formatMs(k.p95, digits)} | ${formatMs(k.p99, digits)} | ${formatMs(k.max, digits)} | ${k.maxD1Statements ?? "-"} | ${k.d1RowsReturned ? [k.d1RowsReturned.min, k.d1RowsReturned.median, k.d1RowsReturned.max, k.d1RowsReturned.total].join("/") : "-"} | ${k.maxBytes ?? "-"} | ${k.unexpectedStatus} |`,
       );
     }
   }
-  lines.push("", "D1 execution requests (JSON maxD1Statements): prepare/bind/rebind count 0; each first/all/run/raw attempt counts 1; batch counts submitted entries, including failed batches. These are not completed physical DB operations or billed D1 usage. Returned rows are an application-visible proxy, not D1 rows_read. A dash means no complete, consistent, safely summable population; see JSON d1ReturnedRowsCoverage for sample counts.", "");
+  lines.push("", "D1 execution requests (JSON maxD1Statements): prepare/bind/rebind count 0; each first/all/run/raw attempt counts 1; batch counts submitted entries, including failed batches. These are not completed physical DB operations or billed D1 usage. Returned rows are an application-visible proxy, not D1 rows_read. A dash means no complete valid population for that metric (returned-row totals must also be safely summable); see JSON maxD1StatementsCoverage, d1ReturnedRowsCoverage and maxBytesCoverage for sample counts.", "");
   lines.push("Cold provenance: fresh local processes attest their generation and first request ordinal; inspect JSON agg.kinds.cold.coldStarts and verifiedIsolateStarts. Unverified post-reload targets remain diagnostics. LOCAL evidence does not replace separately authorized nonproduction Worker/tail cpuTime under ZERO_1102 §5.", "");
   lines.push(`Warm-only budget verdict by max (${label}); cold shown separately (never judged):`, "");
   lines.push(`| scenario | class | budget | warm max (ms) | cold max (ms) | verdict |`, `| --- | --- | --- | ---: | ---: | --- |`);
