@@ -535,17 +535,19 @@ test("MIG-0737 U01 range plan: invalid coordinates/metadata/rows deny the comple
       { rowIndex: 1, column: "constructor", value: "other" }] });
 });
 
+const captureLimits = { maxItems: 8, maxBytes: 64 * 1024 };
+
 test("MIG-0737 U01 clipboard capture: rich MIME order, lossless text, fallback and empty result", async () => {
   const calls = [];
   const item = (values) => ({ types: Object.keys(values), async getType(type) {
     calls.push("get:" + type);
-    return { async text() { calls.push("text:" + type); return values[type]; } };
+    return { size: Buffer.byteLength(values[type]), async text() { calls.push("text:" + type); return values[type]; } };
   } });
   const reader = { async read() { calls.push("read"); return [
     item({ "text/html": "<table>first</table>", "text/plain": "old", "image/png": "ignored" }),
     item({ "text/plain": "\uFEFF  日本語😀\tNULL\r\n" }),
   ]; }, async readText() { calls.push("fallback"); return "unused"; } };
-  assert.deepEqual(await captureSpreadsheetClipboard(reader, () => true),
+  assert.deepEqual(await captureSpreadsheetClipboard(reader, () => true, captureLimits),
     { kind: "captured", plain: "\uFEFF  日本語😀\tNULL\r\n", html: "<table>first</table>" });
   assert.deepEqual(calls, ["read", "get:text/plain", "text:text/plain", "get:text/html", "text:text/html",
     "get:text/plain", "text:text/plain"]);
@@ -553,23 +555,23 @@ test("MIG-0737 U01 clipboard capture: rich MIME order, lossless text, fallback a
   assert.deepEqual(await captureSpreadsheetClipboard({
     async read() { return [item({ "text/html": "<table><tr><td>A</td></tr></table>" })]; },
     async readText() { assert.fail("HTML-only content should not fall back"); },
-  }, () => true), { kind: "captured", plain: "", html: "<table><tr><td>A</td></tr></table>" });
+  }, () => true, captureLimits), { kind: "captured", plain: "", html: "<table><tr><td>A</td></tr></table>" });
   for (const read of [
     async () => [],
     async () => [item({ "text/plain": "  ", "text/html": "\n" })],
     async () => { throw Error("permission"); },
     async () => [item({ "text/plain": "partial" }), { types: ["text/html"], async getType() { throw Error("blob"); } }],
-    async () => [{ types: ["text/plain"], async getType() { return { async text() { throw Error("text"); } }; } }],
+    async () => [{ types: ["text/plain"], async getType() { return { size: 1, async text() { throw Error("text"); } }; } }],
   ]) {
     let fallback = 0;
-    assert.deepEqual(await captureSpreadsheetClipboard({ read, async readText() { fallback++; return " \tnew\r\n"; } }, () => true),
+    assert.deepEqual(await captureSpreadsheetClipboard({ read, async readText() { fallback++; return " \tnew\r\n"; } }, () => true, captureLimits),
       { kind: "captured", plain: " \tnew\r\n", html: "" });
     assert.equal(fallback, 1);
   }
-  assert.deepEqual(await captureSpreadsheetClipboard({ async readText() { return "  "; } }, () => true), { kind: "empty" });
-  assert.deepEqual(await captureSpreadsheetClipboard({ async readText() { throw Error("denied"); } }, () => true), { kind: "unavailable" });
-  assert.deepEqual(await captureSpreadsheetClipboard(null, () => true), { kind: "unavailable" });
-  assert.deepEqual(await captureSpreadsheetClipboard({}, () => true), { kind: "unavailable" });
+  assert.deepEqual(await captureSpreadsheetClipboard({ async readText() { return "  "; } }, () => true, captureLimits), { kind: "empty" });
+  assert.deepEqual(await captureSpreadsheetClipboard({ async readText() { throw Error("denied"); } }, () => true, captureLimits), { kind: "unavailable" });
+  assert.deepEqual(await captureSpreadsheetClipboard(null, () => true, captureLimits), { kind: "unavailable" });
+  assert.deepEqual(await captureSpreadsheetClipboard({}, () => true, captureLimits), { kind: "unavailable" });
 });
 
 test("MIG-0737 U01 clipboard capture: receipt retirement at every async boundary suppresses fallback and raw result", async () => {
@@ -589,10 +591,10 @@ test("MIG-0737 U01 clipboard capture: receipt retirement at every async boundary
         types: ["text/plain", "text/html"],
         getType(type) {
           const name = type === "text/plain" ? "plain" : "html";
-          return hold(name + ":get", { text: () => hold(name + ":text", name + " data") });
+          return hold(name + ":get", { size: Buffer.byteLength(name + " data"), text: () => hold(name + ":text", name + " data") });
         },
       }]), readText: () => hold("fallback", "fallback data") };
-      const pending = captureSpreadsheetClipboard(reader, () => active);
+      const pending = captureSpreadsheetClipboard(reader, () => active, captureLimits);
       await reached;
       active = false;
       if (reject) fail(); else release();
@@ -603,7 +605,7 @@ test("MIG-0737 U01 clipboard capture: receipt retirement at every async boundary
   assert.deepEqual(await captureSpreadsheetClipboard({
     async read() { assert.fail("retired receipt must not read"); },
     async readText() { assert.fail("retired receipt must not fall back"); },
-  }, () => false), { kind: "retired" });
+  }, () => false, captureLimits), { kind: "retired" });
 });
 
 test("MIG-0737 U01 native clipboard capture: both raw formats, no read after retirement", () => {
@@ -611,16 +613,16 @@ test("MIG-0737 U01 native clipboard capture: both raw formats, no read after ret
   let live = true;
   const raw = { "text/plain": "\uFEFF  日本語😀\tNULL\r\n", "text/html": "<table><tr><td>A</td></tr></table>" };
   const reader = { getData(type) { calls.push(type); return raw[type]; } };
-  assert.deepEqual(captureSpreadsheetDataTransfer(reader, () => live),
+  assert.deepEqual(captureSpreadsheetDataTransfer(reader, () => live, captureLimits.maxBytes),
     { kind: "captured", plain: raw["text/plain"], html: raw["text/html"] });
   assert.deepEqual(calls, ["text/plain", "text/html"]);
   calls.length = 0;
   live = false;
-  assert.deepEqual(captureSpreadsheetDataTransfer(reader, () => live), { kind: "retired" });
+  assert.deepEqual(captureSpreadsheetDataTransfer(reader, () => live, captureLimits.maxBytes), { kind: "retired" });
   assert.deepEqual(calls, []);
   live = true;
   const retire = { getData(type) { calls.push(type); live = false; return "retired"; } };
-  assert.deepEqual(captureSpreadsheetDataTransfer(retire, () => live), { kind: "retired" });
+  assert.deepEqual(captureSpreadsheetDataTransfer(retire, () => live, captureLimits.maxBytes), { kind: "retired" });
   assert.deepEqual(calls, ["text/plain"]);
   for (const retireOnError of [false, true]) {
     live = true;
@@ -629,13 +631,84 @@ test("MIG-0737 U01 native clipboard capture: both raw formats, no read after ret
       if (retireOnError) live = false;
       throw Error("unavailable");
     } };
-    assert.deepEqual(captureSpreadsheetDataTransfer(broken, () => live),
+    assert.deepEqual(captureSpreadsheetDataTransfer(broken, () => live, captureLimits.maxBytes),
       { kind: retireOnError ? "retired" : "unavailable" });
   }
-  assert.deepEqual(captureSpreadsheetDataTransfer(null, () => true), { kind: "unavailable" });
-  assert.deepEqual(captureSpreadsheetDataTransfer({ getData: () => "" }, () => true), { kind: "empty" });
-  assert.deepEqual(captureSpreadsheetDataTransfer({ getData: type => type === "text/plain" ? " " : "" }, () => true),
+  assert.deepEqual(captureSpreadsheetDataTransfer(null, () => true, captureLimits.maxBytes), { kind: "unavailable" });
+  assert.deepEqual(captureSpreadsheetDataTransfer({ getData: () => "" }, () => true, captureLimits.maxBytes), { kind: "empty" });
+  assert.deepEqual(captureSpreadsheetDataTransfer({ getData: type => type === "text/plain" ? " " : "" }, () => true, captureLimits.maxBytes),
     { kind: "captured", plain: " ", html: "" });
+});
+
+test("MIG-0737 U01 clipboard acquisition limits bound rich decode and aggregate native/fallback bytes", async () => {
+  const calls = [];
+  const item = (values) => ({ types: Object.keys(values), async getType(type) {
+    calls.push("get:" + type);
+    const { size, text } = values[type];
+    return { size, async text() { calls.push("text:" + type); return text; } };
+  } });
+  const rich = [item({ "text/plain": { size: 3, text: "old" } }),
+    item({ "text/plain": { size: 4, text: "😀" }, "text/html": { size: 1, text: "h" } })];
+  const reader = { async read() { calls.push("read"); return rich; },
+    async readText() { calls.push("fallback"); return "fallback"; } };
+  for (const delta of [-1, 0, 1]) {
+    calls.length = 0;
+    const result = await captureSpreadsheetClipboard(reader, () => true, { maxItems: 2, maxBytes: 8 + delta });
+    assert.deepEqual(result, delta < 0 ? { kind: "budget-exceeded" } : { kind: "captured", plain: "😀", html: "h" });
+    assert.equal(calls.includes("fallback"), false);
+    assert.equal(calls.includes("text:text/html"), delta >= 0);
+  }
+  calls.length = 0;
+  assert.deepEqual(await captureSpreadsheetClipboard(reader, () => true, { maxItems: 1, maxBytes: 8 }), { kind: "budget-exceeded" });
+  assert.deepEqual(calls, ["read"]);
+  const growing = [{ types: ["text/plain"], async getType() {
+    growing.push({ types: ["text/plain"], async getType() { assert.fail("later appended item must not be read"); } });
+    return { size: 1, async text() { return "x"; } };
+  } }];
+  assert.deepEqual(await captureSpreadsheetClipboard({ async read() { return growing; } }, () => true,
+    { maxItems: 1, maxBytes: 1 }), { kind: "captured", plain: "x", html: "" });
+  for (const key of ["maxItems", "maxBytes"]) {
+    for (const value of [0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, undefined, "8"]) {
+      calls.length = 0;
+      assert.deepEqual(await captureSpreadsheetClipboard(reader, () => true, { ...captureLimits, [key]: value }), { kind: "unavailable" });
+      assert.deepEqual(calls, []);
+    }
+  }
+  calls.length = 0;
+  const invalidUtf8 = { async read() { return [item({ "text/plain": { size: 1, text: "\ufffd" } })]; },
+    async readText() { assert.fail("oversize rich result must not fall back"); } };
+  assert.deepEqual(await captureSpreadsheetClipboard(invalidUtf8, () => true, { maxItems: 1, maxBytes: 2 }), { kind: "budget-exceeded" });
+  assert.deepEqual(await captureSpreadsheetClipboard(invalidUtf8, () => true, { maxItems: 1, maxBytes: 3 }), { kind: "captured", plain: "\ufffd", html: "" });
+  const partial = { async read() { return [item({ "text/plain": { size: 3, text: "old" } }),
+    { types: ["text/html"], async getType() { throw Error("denied"); } }]; },
+    async readText() { calls.push("fallback"); return "😀"; } };
+  for (const bytes of [3, 6, 7]) {
+    calls.length = 0;
+    assert.deepEqual(await captureSpreadsheetClipboard(partial, () => true, { maxItems: 2, maxBytes: bytes }),
+      bytes === 7 ? { kind: "captured", plain: "😀", html: "" } : { kind: "budget-exceeded" });
+    assert.equal(calls.includes("fallback"), bytes > 3);
+  }
+  calls.length = 0;
+  const dt = { getData(type) { calls.push(type); return type === "text/plain" ? "日本" : "😀"; } };
+  for (const bytes of [5, 6, 9, 10, 11]) {
+    calls.length = 0;
+    assert.deepEqual(captureSpreadsheetDataTransfer(dt, () => true, bytes),
+      bytes >= 10 ? { kind: "captured", plain: "日本", html: "😀" } : { kind: "budget-exceeded" });
+    assert.equal(calls.includes("text/html"), bytes >= 6);
+  }
+  assert.deepEqual(await captureSpreadsheetClipboard({ async readText() { return "\ud800"; } }, () => true, { maxItems: 1, maxBytes: 2 }), { kind: "budget-exceeded" });
+  assert.deepEqual(await captureSpreadsheetClipboard({ async readText() { return "\ud800"; } }, () => true, { maxItems: 1, maxBytes: 3 }), { kind: "captured", plain: "\ud800", html: "" });
+  let live = true;
+  assert.deepEqual(await captureSpreadsheetClipboard({ async read() { live = false; return rich; } }, () => live, { maxItems: 1, maxBytes: 1 }), { kind: "retired" });
+  live = true;
+  assert.deepEqual(captureSpreadsheetDataTransfer({ getData() { live = false; return "oversize"; } }, () => live, 1), { kind: "retired" });
+  const forbidden = () => assert.fail("budget-exceeded receipt cannot invoke parser");
+  const rejected = { kind: "budget-exceeded" };
+  const cols = [{ name: "title", pk: 0, editable: true }], focus = { row: 0, col: 0 };
+  assert.deepEqual(planCapturedSpreadsheetPaste(rejected, forbidden, cols, focus, 1, true, () => true),
+    { kind: "not-captured", capture: "budget-exceeded" });
+  assert.deepEqual(diagnoseCapturedSpreadsheetPaste(rejected, forbidden, cols, focus, 1, true, () => true, formatEvidenceBudget),
+    { kind: "not-captured", capture: "budget-exceeded" });
 });
 
 test("MIG-0737 U01 captured paste bridge: shared parser called once, exact projection, no authority or duplicate concealment", () => {

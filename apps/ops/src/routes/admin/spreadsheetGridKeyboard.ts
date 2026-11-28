@@ -331,7 +331,7 @@ export function planSpreadsheetRangeMutation(
 type ClipboardFormat = "text/plain" | "text/html";
 type ClipboardItemReader = {
   readonly types: ReadonlyArray<string>;
-  getType(type: ClipboardFormat): Promise<{ text(): Promise<string> }>;
+  getType(type: ClipboardFormat): Promise<{ readonly size: number; text(): Promise<string> }>;
 };
 type SpreadsheetClipboardReader = {
   read?(): Promise<ReadonlyArray<ClipboardItemReader>>;
@@ -339,37 +339,75 @@ type SpreadsheetClipboardReader = {
 };
 type ClipboardCapture =
   | { kind: "captured"; plain: string; html: string }
-  | { kind: "empty" | "unavailable" | "retired" };
+  | { kind: "empty" | "unavailable" | "retired" | "budget-exceeded" };
+
+type ClipboardCaptureLimits = { maxItems: number; maxBytes: number };
+
+// Count UTF-8 without allocating an encoded copy. Isolated surrogates
+// encode as U+FFFD. null means the remaining budget would be exceeded.
+function remainingClipboardUtf8(value: string, bytes: number): number | null {
+  if (value.length > bytes) return null;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    let size = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : 3;
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { size = 4; i++; }
+    }
+    if (size > bytes) return null;
+    bytes -= size;
+  }
+  return bytes;
+}
 
 /**
  * Capture raw CURRENT clipboard inputs without importing a second parser.
- * The caller supplies a receipt predicate for the displayed page, selection,
- * authority and operation. A stale completion never starts a fallback read.
- * This helper does not parse, mutate, render, retry writes or authorize paste.
- * An in-flight browser permission prompt cannot be cancelled by this helper.
+ * Require caller-owned item and byte limits. Aggregate rich Blob sizes
+ * before decoding and decoded UTF-8 bytes independently, including earlier
+ * MIME occurrences and partial reads before fallback. Oversize is terminal.
+ * read()/getType()/readText() can allocate inside the browser before resolving;
+ * only Blob.text() can be gated before decode here. No mutation or authority.
+ * The caller owns receipt validity; an in-flight prompt cannot be cancelled.
  */
 export async function captureSpreadsheetClipboard(
   reader: SpreadsheetClipboardReader | null,
   isCurrent: () => boolean,
+  limits: ClipboardCaptureLimits,
 ): Promise<ClipboardCapture> {
   if (!isCurrent()) return { kind: "retired" };
-  if (!reader) return { kind: "unavailable" };
+  if (!reader || !Number.isSafeInteger(limits?.maxItems) || limits.maxItems < 1 ||
+      !Number.isSafeInteger(limits?.maxBytes) || limits.maxBytes < 1) return { kind: "unavailable" };
+  const { maxItems, maxBytes } = limits;
+  let rawRemaining = maxBytes;
+  let decodedRemaining = maxBytes;
 
   if (reader.read) {
     try {
       const items = await reader.read();
       if (!isCurrent()) return { kind: "retired" };
+      if (!Array.isArray(items)) return { kind: "unavailable" };
+      const itemCount = items.length;
+      if (itemCount > maxItems) return { kind: "budget-exceeded" };
       let plain = "", html = "";
-      for (const item of items) {
-        // CURRENT takes the last occurrence of each MIME type. Keep these
-        // as raw inputs; parser selection and live destination gates follow.
+      for (let i = 0; i < itemCount; i++) {
+        const item = items[i];
+        // CURRENT takes the last occurrence of each MIME type. All preceding
+        // reads still count towards the aggregate acquisition limits.
         for (const type of ["text/plain", "text/html"] as const) {
-          if (!item.types.includes(type)) continue;
           if (!isCurrent()) return { kind: "retired" };
+          if (!item.types.includes(type)) continue;
           const blob = await item.getType(type);
           if (!isCurrent()) return { kind: "retired" };
+          const size = blob.size;
+          if (!Number.isSafeInteger(size) || size < 0) return { kind: "unavailable" };
+          if (size > rawRemaining) return { kind: "budget-exceeded" };
+          rawRemaining -= size;
           const value = await blob.text();
           if (!isCurrent()) return { kind: "retired" };
+          if (typeof value !== "string") return { kind: "unavailable" };
+          const remaining = remainingClipboardUtf8(value, decodedRemaining);
+          if (remaining === null) return { kind: "budget-exceeded" };
+          decodedRemaining = remaining;
           if (type === "text/plain") plain = value;
           else html = value;
         }
@@ -378,15 +416,19 @@ export async function captureSpreadsheetClipboard(
       if (plain.trim() || html.trim()) return { kind: "captured", plain, html };
     } catch {
       // Discard partial rich input, as CURRENT does on a rich read failure.
+      // Do not restore the spent decoded-byte budget.
       if (!isCurrent()) return { kind: "retired" };
     }
   }
 
   if (!isCurrent()) return { kind: "retired" };
   if (!reader.readText) return { kind: "unavailable" };
+  if (decodedRemaining === 0) return { kind: "budget-exceeded" };
   try {
     const plain = await reader.readText();
     if (!isCurrent()) return { kind: "retired" };
+    if (typeof plain !== "string") return { kind: "unavailable" };
+    if (remainingClipboardUtf8(plain, decodedRemaining) === null) return { kind: "budget-exceeded" };
     return plain.trim() ? { kind: "captured", plain, html: "" } : { kind: "empty" };
   } catch {
     return { kind: isCurrent() ? "unavailable" : "retired" };
@@ -395,19 +437,26 @@ export async function captureSpreadsheetClipboard(
 
 /** Read native event data synchronously, while the browser still owns the
  * DataTransfer. Call only for grid-owned paste, not native editor inputs.
- * The caller retains preventDefault/selection/authority ownership.
+ * The browser may allocate before getData returns; reject oversize plain
+ * before reading HTML and cap the combined decoded bytes. No write authority.
  */
 export function captureSpreadsheetDataTransfer(
   reader: { getData(type: ClipboardFormat): string } | null,
   isCurrent: () => boolean,
+  maxBytes: number,
 ): ClipboardCapture {
   if (!isCurrent()) return { kind: "retired" };
-  if (!reader) return { kind: "unavailable" };
+  if (!reader || !Number.isSafeInteger(maxBytes) || maxBytes < 1) return { kind: "unavailable" };
   try {
     const plain = reader.getData("text/plain");
     if (!isCurrent()) return { kind: "retired" };
+    if (typeof plain !== "string") return { kind: "unavailable" };
+    const remaining = remainingClipboardUtf8(plain, maxBytes);
+    if (remaining === null) return { kind: "budget-exceeded" };
     const html = reader.getData("text/html");
     if (!isCurrent()) return { kind: "retired" };
+    if (typeof html !== "string") return { kind: "unavailable" };
+    if (remainingClipboardUtf8(html, remaining) === null) return { kind: "budget-exceeded" };
     return plain || html ? { kind: "captured", plain, html } : { kind: "empty" };
   } catch {
     return { kind: isCurrent() ? "unavailable" : "retired" };
@@ -426,7 +475,7 @@ function validCapturedPasteDestination(
 }
 
 type CapturedPastePlan =
-  | { kind: "not-captured"; capture: "empty" | "unavailable" | "retired" }
+  | { kind: "not-captured"; capture: Exclude<ClipboardCapture["kind"], "captured"> }
   | { kind: "retired" | "invalid" | "parse-failed" }
   | { kind: "planned"; plan: ClipboardPastePlan };
 
@@ -486,19 +535,9 @@ function createClipboardEvidenceBudget(limits: ClipboardEvidenceBudget, exceeded
     throw new Error("clipboard_format_evidence_invalid");
   }
   const chargeText = (value: string) => {
-    // UTF-8 uses at least one byte per UTF-16 code unit. Count without
-    // allocating an encoded copy; isolated surrogates encode as U+FFFD.
-    if (value.length > bytes) exceeded();
-    for (let i = 0; i < value.length; i++) {
-      const code = value.charCodeAt(i);
-      let size = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : 3;
-      if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
-        const next = value.charCodeAt(i + 1);
-        if (next >= 0xdc00 && next <= 0xdfff) { size = 4; i++; }
-      }
-      if (size > bytes) exceeded();
-      bytes -= size;
-    }
+    const remaining = remainingClipboardUtf8(value, bytes);
+    if (remaining === null) exceeded();
+    else bytes = remaining;
   };
   const validCount = (count: number) => {
     if (!Number.isSafeInteger(count) || count < 0) throw new Error("clipboard_format_evidence_invalid");
