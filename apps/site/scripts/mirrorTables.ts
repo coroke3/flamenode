@@ -99,10 +99,16 @@ export async function mirrorTables(
       report.statements += 1;
       if (page.length > pageSize) throw new Error("mirror: page size exceeded");
       // Validate the entire receipt before copying any of this page. A bad
-      // provider cursor must not silently skip rows or repeat a full page.
+      // cursor must not skip/repeat rows; an omitted column is not SQL NULL.
       for (const row of page) {
-        const rowid = parseMirrorRowid(row.__rid);
+        if (typeof row !== "object" || row === null || Array.isArray(row)) {
+          throw new Error("mirror: invalid row receipt");
+        }
+        const rowid = parseMirrorRowid(Object.hasOwn(row, "__rid") ? row.__rid : undefined);
         if (after !== null && rowid <= after) throw new Error("mirror: rowid cursor did not advance");
+        if (columns.some((column) => !Object.hasOwn(row, column) || row[column] === undefined)) {
+          throw new Error("mirror: missing projected column");
+        }
         after = rowid;
       }
       for (const row of page) {

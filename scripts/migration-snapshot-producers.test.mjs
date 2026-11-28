@@ -491,8 +491,18 @@ test("MIG-0509 T01: D1 REST CLI reads only SELECTs and emits byte-identical snap
       if (prior) { assert.equal(prior.binds,params.length); prior.calls++; }
       else families.set(sql,{binds:params.length,calls:1});
     }
-    assert.equal([...families.values()].reduce((sum,f)=>sum+f.calls,0),queries.length);
-    t.diagnostic("D1 raw SQL families="+families.size+" statements="+queries.length+" maxBinds="+Math.max(...queries.map(q=>q.params.length)));
+    const inventory=[...families.entries()]
+      .map(([sql,f])=>({sql,binds:f.binds,calls:f.calls}))
+      .sort((left,right)=>left.sql<right.sql?-1:left.sql>right.sql?1:0);
+    assert.equal(inventory.length,families.size);
+    assert.equal(inventory.reduce((sum,f)=>sum+f.calls,0),queries.length);
+    for(const family of inventory){
+      assert.ok(family.sql.trim().length>0,"SQL inventory contains a non-empty exact template");
+      assert.ok(Number.isSafeInteger(family.binds)&&family.binds<=100,"SQL inventory bind arity is bounded");
+      assert.ok(Number.isSafeInteger(family.calls)&&family.calls>0,"SQL inventory call count is positive");
+      // Raw SQL text is safe to record; bind values and credentials are deliberately omitted.
+      t.diagnostic("D1 SQL family (exact SQL; bind count; calls)="+JSON.stringify(family));
+    }
     assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n,sourceChanges);
     assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check,"ok");
   } finally {
@@ -1093,6 +1103,36 @@ test("MIG-0509 regression: mirror traverses signed 64-bit rowids through the D1 
         assert.deepEqual(source.prepare("SELECT CAST(rowid AS TEXT) AS rid,id,label FROM mirror_fixture ORDER BY rowid").all(), before);
       } finally { scratch.close(); }
     }
+    // The normal cases above already preserve explicit SQL NULL. Missing
+    // projected fields on otherwise valid cursors must not become NULL.
+    for (const page of [1, 2]) {
+      for (const [field, message] of [
+        ["label", /mirror: missing projected column/],
+        ["id", /mirror: missing projected column/],
+        ["__rid", /mirror: invalid rowid cursor/],
+        [null, /mirror: invalid row receipt/],
+      ]) {
+        const scratch = new DatabaseSync(":memory:");
+        try {
+          scratch.exec("CREATE TABLE mirror_fixture (id TEXT PRIMARY KEY, label TEXT)");
+          const log = [];
+          const reader = openReader(log, 200, (rows, n) => n === page ? rows.map((row, i) => {
+            if (i !== 1) return row;
+            if (field === null) return null;
+            const incomplete = { ...row };
+            delete incomplete[field];
+            return incomplete;
+          }) : rows);
+          const counter = { n: 0 };
+          await assert.rejects(mirrorTables(limitedDb(reader.db, counter, 200), d1(scratch), ["mirror_fixture"], 2), message);
+          assert.equal(reader.statements(), page);
+          assert.equal(counter.n, page);
+          assert.equal(log.length, page);
+          assert.deepEqual(scratch.prepare("SELECT id,label FROM mirror_fixture ORDER BY id").all(), expected.slice(0, (page - 1) * 2));
+          assert.deepEqual(source.prepare("SELECT CAST(rowid AS TEXT) AS rid,id,label FROM mirror_fixture ORDER BY rowid").all(), before);
+        } finally { scratch.close(); }
+      }
+    }
     assert.equal(source.prepare("PRAGMA quick_check").get().quick_check, "ok");
   } finally { source.close(); }
 });
@@ -1108,6 +1148,13 @@ test("MIG-0509 regression: mirror rejects invalid or nonprogressing cursor recei
     message: /invalid rowid cursor/, reads: 1, copied: 0,
   }));
   cases.push(
+    { mutate: rows => rows.map((row,i) => i === 1 ? { ...row, label: undefined } : row),
+      message: /missing projected column/, reads: 1, copied: 0 },
+    { mutate: rows => rows.map((row,i) => i === 1 ? Object.assign(Object.create({ label: row.label }), { __rid: row.__rid, id: row.id }) : row),
+      message: /missing projected column/, reads: 1, copied: 0 },
+    { mutate: rows => rows.map((row,i) => i === 1 ? Object.assign(Object.create({ __rid: row.__rid }), { id: row.id, label: row.label }) : row),
+      message: /invalid rowid cursor/, reads: 1, copied: 0 },
+    { mutate: rows => [rows[0], []], message: /invalid row receipt/, reads: 1, copied: 0 },
     { mutate: rows => [rows[0], rows[0]], message: /cursor did not advance/, reads: 1, copied: 0 },
     { mutate: rows => rows.reverse(), message: /cursor did not advance/, reads: 1, copied: 0 },
     { mutate: rows => [...rows, rows[0]], message: /page size exceeded/, reads: 1, copied: 0 },
