@@ -319,6 +319,12 @@ if (runTestWithTsx(import.meta.url)) {
       assert.match(res.headers.get("vary") ?? "", /(?:^|,)\s*cookie\s*(?:,|$)/i);
       if (expected.destination === "/dashboard") assert.equal(sessionCookie()?.value, SESSIONS.valid.sessionToken);
     } else if (expected.kind === "signout") {
+      const location = res.headers.get("location");
+      assert.ok(location, "signout redirect requires Location");
+      const target = new URL(location, origin);
+      assert.equal(target.origin, origin, "signout redirect must stay on configured origin");
+      const denied = target.pathname === "/entry" && target.searchParams.has("error");
+      assert.equal(denied, expected.change !== "delete", "signout redirect must reflect the CSRF outcome");
       if (expected.change === "delete") {
         assert.equal(sessionCookie()?.value, "");
         assert.deepEqual(cookieShape(sessionCookie()), BASELINE_COOKIES.sessionToken.observedOnSignOut);
@@ -342,6 +348,43 @@ if (runTestWithTsx(import.meta.url)) {
       assert.deepEqual(after, before, "read/denial must not change persisted sessions");
     }
   }
+
+  test("MIG-0804 U01: measured signout receipt must bind redirect to CSRF outcome", async () => {
+    const token = SESSIONS.valid.sessionToken;
+    const before = [{ sessionToken: token, expires: 100 }, { sessionToken: "peer", expires: 200 }];
+    const cleared = `${BASELINE_COOKIES.sessionToken.name}=; Max-Age=0; HttpOnly; Path=/; SameSite=Lax; Secure`;
+    const response = (location, remove) => {
+      const headers = new Headers();
+      if (location !== null) headers.set("location", location);
+      if (remove) headers.append("set-cookie", cleared);
+      return new Response(null, { status: 302, headers });
+    };
+    const denied = { kind: "signout" };
+    const success = { kind: "signout", change: "delete", token };
+    const cases = [
+      ["/entry?error=MissingCSRF", false, true],
+      [origin + "/entry?error=MissingCSRF", false, true],
+      ["/dashboard", true, true],
+      [origin + "/", true, true],
+      [null, false, false], [null, true, false],
+      ["/entry", false, false], ["/dashboard", false, false],
+      ["/entry?error=MissingCSRF", true, false],
+      ["https://evil.invalid/entry?error=MissingCSRF", false, false],
+      ["https://evil.invalid/", true, false],
+      ["//evil.invalid/entry?error=MissingCSRF", false, false],
+      ["javascript:alert(1)", true, false],
+      [origin + ".evil.invalid/entry?error=MissingCSRF", false, false],
+      ["https://[", false, false],
+    ];
+    for (const [location, remove, valid] of cases) {
+      const invoke = () => assertU01Outcome(response(location, remove), before,
+        remove ? before.slice(1) : before, remove ? success : denied);
+      if (valid) await invoke();
+      else await assert.rejects(invoke, String(location));
+    }
+    await assert.rejects(() => assertU01Outcome(response("/dashboard", true), before, before, success));
+    await assert.rejects(() => assertU01Outcome(response("/entry?error=MissingCSRF", false), before, [], denied));
+  });
 
   test("MIG-0804 U01: per-request D1 query counts across session, csrf, signout, and complete", async (t) => {
     const cookieName = BASELINE_COOKIES.sessionToken.name;
