@@ -1988,7 +1988,9 @@ test("MIG-0736 U03a: health sample bounds apply to complete receipts and serial 
     for (const n of [0, 1, 5, 6]) {
       const changed = deepResults.map((item, i) => i === index
         ? { ...item, samples: Array.from({length: n}, (_, k) => "sample:" + k) } : item);
-      const allowed = n <= 5 && (!fixedZero.has(row.id) || n === 0);
+      const atomic = row.id === "reservation_group_user_mix" || row.id === "like_count_drift";
+      const allowed = n <= 5 && (!fixedZero.has(row.id) || n === 0) &&
+        (!atomic || n === Math.min(row.count, 5));
       const called = [];
       const actual = await getAdminDeepHealthCandidate(async path => {
         const i = called.length;
@@ -2000,6 +2002,35 @@ test("MIG-0736 U03a: health sample bounds apply to complete receipts and serial 
         : invalid, row.id + ":" + n);
       assert.deepEqual(called, allowed ? paths : paths.slice(0, index + 2),
         "invalid sample receipt must stop immediately without partial results");
+    }
+  }
+
+  // These two selected producers return exactly min(count, 5) samples.
+  // Complete legacy receipts retain independent count/sample semantics.
+  for (const id of ["reservation_group_user_mix", "like_count_drift"]) {
+    const index = deepIds.indexOf(id);
+    for (const count of [0, 1, 2, 5, 6, 50, Number.MAX_SAFE_INTEGER]) {
+      for (let n = 0; n <= 6; n++) {
+        const changed = deepResults.map((row, i) => i === index
+          ? { ...row, count, status: count === 0 ? "ok" : "warn",
+              samples: Array.from({length: n}, (_, k) => "sample:" + k) } : row);
+        const allowed = n === Math.min(count, 5);
+        assert.equal(hasCompleteHealthResults(changed, true), n <= 5,
+          id + ": legacy aggregate parity");
+        const called = [];
+        const actual = await getAdminDeepHealthCandidate(async path => {
+          const i = called.length;
+          called.push(path);
+          return response(200, i === 0 ? catalog : {
+            status: "all", error: null, results: [changed[i - 1]],
+          });
+        });
+        assert.deepEqual(actual, allowed
+          ? { status: "ok", data: { status: "all", error: null, results: changed } }
+          : invalid, id + ":" + count + ":" + n);
+        assert.deepEqual(called, allowed ? paths : paths.slice(0, index + 2),
+          "incoherent atomic receipt must stop before any later check");
+      }
     }
   }
 });
