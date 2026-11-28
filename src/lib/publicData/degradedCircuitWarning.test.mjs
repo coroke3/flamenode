@@ -1266,6 +1266,70 @@ function registerKnownMarkerDeadlineTests(test, equal, runtime) {
   }
 }
 
+
+function registerExpiredRepairHandoffTests(test, equal, runtime) {
+  for (const phase of ["marker-reject", "marker-ack", "marker-get", "cleanup-get", "cleanup-delete"]) {
+    for (const [count, hits, failSuccessor] of [[19,0,false],[20,0,false],[20,0,true],[20,3,false]]) {
+      test("SEC-798: expired OPEN repair handoff/" + phase + "/" + count + "/" + hits + "/" + failSuccessor, async () => {
+        const f = createFixture(runtime, { fault: phase === "marker-reject" || phase === "marker-get" ? "marker" :
+          phase === "cleanup-get" ? "cleanup" : null });
+        let gate, repairing;
+        if (phase.endsWith("-get")) {
+          await f.miss(f.now());
+          f.tick(1000);
+          gate = f.pause("get", f.openKey);
+          repairing = f.miss(f.now());
+        } else {
+          gate = phase === "cleanup-delete" ? f.pause("delete", f.hitKey) : f.pauseMarker();
+          repairing = f.miss(f.now());
+        }
+        await gate.started;
+        const oldWrites = f.writes.length;
+        f.tick(180000 - f.now());
+        const activeKey = "public:degraded_circuit:miss:3";
+        for (let i=0; i<count; i++) await f.miss(f.now());
+        const during = await f.isOpen();
+        const pendingDuring = f.snapshot().pending;
+        const writesDuring = f.writes.length;
+        for (let i=0; i<hits; i++) await f.hit();
+        if (failSuccessor) f.failNextOpenGet();
+        gate.resume(); await repairing;
+        equal(during, true);
+        equal(pendingDuring, count);
+        equal(writesDuring, oldWrites);
+        equal(f.snapshot().pending, count);
+        equal(f.values.get(f.missKey), "20");
+        equal(f.writes.filter(x=>x[1]===f.missKey).length, 1);
+        equal(f.writes.filter(x=>x[1]===activeKey).length, 0);
+        if (count === 20 && hits === 0) {
+          equal(await f.isOpen(), true);
+          equal(f.snapshot().stage, failSuccessor ? "marker" : null);
+          if (!failSuccessor) equal(await f.get(f.openKey), "1");
+          f.tick(1000); await f.miss(f.now());
+          equal(f.snapshot().stage, null);
+          equal(f.values.get(activeKey), "20");
+          equal(f.snapshot().pending, 0);
+          equal(f.writes.filter(x=>x[0]==="put"&&x[1]===activeKey).length, 1);
+        } else if (count === 20) {
+          equal(f.snapshot().stage, null);
+          equal(f.snapshot().open, false);
+          equal(await f.get(f.openKey), null);
+        } else {
+          // Old acknowledged PUT may be visible despite the conservative local deadline.
+          if (phase !== "marker-ack") {
+            f.failNextOpenGet();
+            equal(await f.isOpen(), false);
+          }
+          equal(f.snapshot().stage, null);
+          equal(f.writes.length, oldWrites);
+        }
+        equal(f.rateViolations.length, 0);
+      });
+    }
+  }
+}
+
 registerTests(test, assert.equal, runtime);
 registerDeadlineTests(test, assert.equal, runtime);
 registerKnownMarkerDeadlineTests(test, assert.equal, runtime);
+registerExpiredRepairHandoffTests(test, assert.equal, runtime);

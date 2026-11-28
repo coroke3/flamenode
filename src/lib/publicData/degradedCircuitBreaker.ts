@@ -259,7 +259,11 @@ function beginOpenRepair(nowMs: number, missCount: number | null): void {
   };
 }
 
-async function attemptOpenRepair(kv: KVNamespace, nowMs: number): Promise<void> {
+async function attemptOpenRepair(
+  kv: KVNamespace,
+  nowMs: number,
+  allowNewerRepairFollowup = true,
+): Promise<void> {
   const repair = openRepair;
   if (!repair || openRepairInFlight || hitCloseInFlight || missFlushInFlight) return;
   if (nowMs >= repair.expiresAt) {
@@ -291,7 +295,7 @@ async function attemptOpenRepair(kv: KVNamespace, nowMs: number): Promise<void> 
     // Do not start a cleanup after expiry, or repeat a write on this key inside
     // the existing one-second budget. A later miss can retry without waiting.
     const cleanupNow = Date.now();
-    if (cleanupNow >= repair.expiresAt) {
+    if (openRepair !== repair || cleanupNow >= repair.expiresAt) {
       if (openRepair === repair) openRepair = null;
       return;
     }
@@ -320,6 +324,12 @@ async function attemptOpenRepair(kv: KVNamespace, nowMs: number): Promise<void> 
     if (openRepair === repair && Date.now() >= repair.expiresAt) openRepair = null;
   } finally {
     openRepairInFlight = false;
+    // A fresh local threshold can replace an expired repair while its I/O
+    // is outstanding. Serialize one successor repair on this request's KV.
+    if (allowNewerRepairFollowup && openRepair && openRepair !== repair &&
+      !shouldCloseDegradedCircuit(localCircuitState.hitStreak)) {
+      await attemptOpenRepair(kv, Date.now(), false);
+    }
   }
 }
 
@@ -409,7 +419,10 @@ async function flushPendingMissesIfReady(
   // At most one follow-up per request: a newer active bucket may have queued
   // misses while the old flush was awaiting I/O. Never re-credit old counts.
   if (allowRolloverFollowup && !openRepair && !localCircuitState.open &&
-    missAccumulator !== state && missAccumulator?.bucket === currentDegradedCircuitMinuteBucket(Date.now())) {
+    missAccumulator !== state && missAccumulator?.bucket === currentDegradedCircuitMinuteBucket(Date.now()) &&
+    // A successor that already earned OPEN and then closed on three hits
+    // must not be reopened by this older request's rollover follow-up.
+    !shouldOpenDegradedCircuit(missAccumulator.observed)) {
     await flushPendingMissesIfReady(kv, Date.now(), false);
   }
   return true;
@@ -472,7 +485,12 @@ export async function recordDegradedCircuitR2Miss(
       // we know the probe result. Keep the discovery receipt usable.
       localCircuitState.hitStreak = 0;
     }
-    if (openRepair) {
+    // Count genuinely post-expiry observations even if old marker/cleanup
+    // I/O has not returned. Do not start concurrent KV mutation.
+    const expiredRepairInFlight = openRepairInFlight && openRepair !== null &&
+      nowMs >= openRepair.expiresAt && Date.now() >= openRepair.expiresAt &&
+      nowMs >= localCircuitState.openUntil && Date.now() >= localCircuitState.openUntil;
+    if (openRepair && !expiredRepairInFlight) {
       const wasOpen = localCircuitState.open && nowMs < localCircuitState.openUntil;
       await reconcileOpenRepair(kv, nowMs);
       // This miss arrived while OPEN, even if accumulated hits close it during repair.
@@ -501,7 +519,7 @@ export async function recordDegradedCircuitR2Miss(
     // Close receipts are generation-fenced too; marker/close I/O remains serialized.
     const expiredReplaceableOpen = localCircuitState.open &&
       nowMs >= localCircuitState.openUntil && Date.now() >= localCircuitState.openUntil &&
-      !openRepairInFlight;
+      (!openRepairInFlight || expiredRepairInFlight);
     if (
       missAccumulator.observed >= DEGRADED_CIRCUIT_MISS_THRESHOLD &&
       (!localCircuitState.open || expiredReplaceableOpen)
@@ -519,7 +537,7 @@ export async function recordDegradedCircuitR2Miss(
     if (elapsed >= 0 && elapsed < DEGRADED_CIRCUIT_MISS_LOCAL_FLUSH_MS) {
       return;
     }
-    if (!hitCloseInFlight) await flushPendingMissesIfReady(kv, nowMs);
+    if (!hitCloseInFlight && !openRepairInFlight) await flushPendingMissesIfReady(kv, nowMs);
   } catch {
     // Circuit bookkeeping must not take down public pages.
   }
