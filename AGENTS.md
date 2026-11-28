@@ -208,6 +208,12 @@ Use stronger reasoning/review for architecture, DB, auth, permissions, security,
 
 Migration writes by lightweight models (Haiku / Luna / Flash) are limited to MIG tasks whose Work Order (`### MIG-XXXX:` in the phase spec) declares `Model: small` and `Readiness: READY_FOR_SMALL_MODEL`; select them with `npm run migration:next -- --model small` and follow `docs/migration/IMPLEMENTATION_RUNBOOK.md` exactly. First verify all live open PRs via `gh` or GitHub MCP; when `gh` is unavailable use verified `--open-pr-branches`, never `--offline` for new-task claims. Writing or refining Work Orders, reviewing other agents' PRs, high-risk merges and Phase Gates stay with a stronger model or a human; a lightweight model may get a fresh-context higher-tier review and prepare its PR for reviewed squash merge (runbook E/F); **eligible agents merge after the final-head gates pass, without per-PR human approval**.
 
+### Bottleneck-avoidance & throughput rules
+
+- **Higher-tier models & quota fallback**: On quota exhaustion, switch to an available model that meets the existing task and review eligibility in `docs/migration/AGENT_PROTOCOL.md` instead of stalling active lanes. Preserve separate builder/reviewer roles and the additional independent Lead review for high-risk changes. A model name or quota fallback alone does not establish eligibility or approval.
+- **Avoid `FILE_MIGRATION_MATRIX.md` & CI thrash**: Do not push doc-only/ledger-only checkpoints while an identical-code CI run is still running unless fixing a CI failure or resolving a conflict. When multiple Ready/approved PRs overlap on `docs/migration/FILE_MIGRATION_MATRIX.md`, serialize final `origin/main` syncs and squash-merges (`merge 1 -> sync remaining -> merge next`) rather than syncing all PRs concurrently against a stale `main`.
+- **Promote & merge eligible Ready/bugfix PRs promptly**: Mark security/bugfix PRs Ready (`gh pr ready`) and squash-merge promptly once all applicable acceptance criteria, dependencies, rollback, latest-main integration, exact-HEAD mandatory CI and independent `APPROVE` are satisfied, including additional independent Lead review for high-risk changes. Neither an unchanged `STATUS.md` nor the absence of a CPU/browser gate waives other requirements. Follow the existing owner policy and `docs/migration/AGENT_PROTOCOL.md`; retain explicit approval boundaries for production and semantic changes.
+
 Stop/escalate when:
 
 - CURRENT/TARGET is ambiguous
@@ -239,7 +245,7 @@ npm run check:public-api-contract
 
 `npm run check:project-docs` validates migration task/function/UX/source-map/adapter/Git-policy consistency through `scripts/check-migration-docs.mjs`.
 
-Migration gates may require additional CPU/build/visibility/auth/UI measurements defined in `docs/migration/README.md`.
+Migration gates may require additional CPU/build/visibility/auth/UI measurements defined in `docs/migration/README.md`. On Windows or noisy local hosts (`7–12ms` baseline floor), do not use local `wrangler` CPU timings for `ZERO_1102` acceptance; for local diagnostic evidence, use the opt-in hosted Linux `workerd` workflow (`gh workflow run migration-docs-check.yml --ref <branch> -f run_api_benchmark=true -f benchmark_only="<SCENARIO_IDS>,BASELINE" -f benchmark_samples=50`) with at least one non-`BASELINE` scenario ID and `benchmark_samples` in `50..100` (local `workerd` only; no `--remote`, no deploy, no secrets). Hosted/targeted runs are **diagnostic only**, not valid for S2/S3/S4 or MIG-0639 acceptance. Keep the eligible quiet Linux host, full required scenario/sample set, baseline, cold provenance and exact-source/independent review gates, and separately authorized nonproduction Worker/tail CPU evidence where required by `docs/migration/ZERO_1102.md`. A successful diagnostic run does not substitute for those gates.
 
 ## Completion report
 
