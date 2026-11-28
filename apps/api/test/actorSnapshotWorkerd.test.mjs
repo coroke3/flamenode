@@ -925,8 +925,19 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     "  check((await read('reader-a',a,0)).length===0,'deleted stable receipt cannot retarget');",
     "  check((await read('reader-a',n,0)).length===0,'deleted maximum receipt stays unavailable');",
     "  check((await read('reader-a',replacement,0)).length===1,'new receipt works');",
-    "  check((await query('PRAGMA integrity_check')).every(r=>Object.values(r).includes('ok')),'integrity');",
-    "  return {cases,legacyReused:true,revoked:true,staleRejected:true,rawBytes:raw.length,reads,maxWireBytes,checks,productionRowsScanned:0};",
+    "  // D1 authorizes quick_check and foreign_key_check, not integrity_check.",
+    "  // quick_check is a partial physical check; also compare exact logical state.",
+    "  const [physical,fk,stableState,grantState]=await batch([",
+    "    ['PRAGMA quick_check'],['PRAGMA foreign_key_check'],",
+    "    ['SELECT seq,scope,uv,xv,payload FROM '+stable+' ORDER BY seq'],",
+    "    ['SELECT principal,scope FROM '+grants+' ORDER BY principal,scope'],",
+    "  ]);",
+    "  check(physical.results.length===1&&Object.values(physical.results[0]).includes('ok'),'quick_check receipt');",
+    "  check(fk.results.length===0,'foreign key check');",
+    "  const same=(row,expected)=>Object.keys(row).length===Object.keys(expected).length&&Object.entries(expected).every(([key,value])=>Object.hasOwn(row,key)&&row[key]===value);",
+    "  check(stableState.results.length===2&&same(stableState.results[0],{...b,payload:'other scope'})&&same(stableState.results[1],{...replacement,payload:'replacement'}),'exact remaining reference rows');",
+    "  check(grantState.results.length===2&&same(grantState.results[0],{principal:'reader-a',scope:'scope-a'})&&same(grantState.results[1],{principal:'reader-b',scope:'scope-b'}),'exact remaining grant rows');",
+    "  return {cases,legacyReused:true,revoked:true,staleRejected:true,quickCheck:true,foreignKeyCheck:true,exactFinalState:true,rawBytes:raw.length,reads,maxWireBytes,checks,productionRowsScanned:0};",
     "}",
     "async function probeRawActorChunks(db) {",
     "  const t='u04rc_history', encoder=new TextEncoder(), limit=48*1024;",
@@ -1790,7 +1801,10 @@ test("U04a-U04h: local workerd/D1 actor history, bounded reader, lease retention
     assert.equal(boundedActorReference.rawBytes,21005);
     assert.equal(boundedActorReference.reads,6);
     assert.ok(boundedActorReference.maxWireBytes<=48*1024);
-    assert.equal(boundedActorReference.checks,80);
+    assert.equal(boundedActorReference.quickCheck,true);
+    assert.equal(boundedActorReference.foreignKeyCheck,true);
+    assert.equal(boundedActorReference.exactFinalState,true);
+    assert.equal(boundedActorReference.checks,83);
 
     assert.equal(rawActorChunks.cases.length,24);
     assert.equal(new Set(rawActorChunks.cases.map(c=>c.id+'/'+c.size)).size,24);
