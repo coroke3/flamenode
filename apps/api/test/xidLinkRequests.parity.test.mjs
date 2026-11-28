@@ -269,7 +269,7 @@ test("SA-090/091 T08 middleware carries the exact authorizing X identity and den
 
 import { notificationOutbox } from "@flamenode/db/schema";
 import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
-import { createXIdLinkRejectionNotificationPorts, createXIdLinkRejectionSnapshotPorts, executeXIdLinkRejection, planXIdLinkRejection, resolveXIdLinkRequestAuthorizationCandidate } from "@flamenode/server-core/xid/linkRequestReview";
+import { createXIdLinkRejectionNotificationPorts, createXIdLinkRejectionSnapshotPorts, executeXIdLinkRejection, planXIdLinkRejection, resolveXIdLinkRequestAuthorizationCandidate, resolveXIdLinkReviewAuthorityReceipt } from "@flamenode/server-core/xid/linkRequestReview";
 
 // Exercise the actual shared plan and atomic audit implementation against the
 // migrated schema. These are deliberately synthetic outbox envelopes: payload
@@ -910,8 +910,9 @@ test("SA-091 guarded host compares legacy and combined real-cookie guards, audit
       ...item,
       name: item.name + " (combined guard)",
       combined: true,
-      // Only paths that used the separate CostGuard read save one SELECT.
-      reads: (item.reads >= 3 ? item.reads - 1 : item.reads) - (item.commit ? 1 : 0) - (["u_multi", "u_other"].includes(item.user) ? 1 : 0),
+      // One settings read, one request/notification read, and both legacy
+      // staff-authority reads are coalesced; strict audit actor read remains.
+      reads: (item.reads >= 3 ? item.reads - 1 : item.reads) - (item.commit ? 1 : 0) - (["u_multi", "u_other"].includes(item.user) ? 2 : 0),
     },
   ])) {
     const sqlite = createSqlite();
@@ -1185,6 +1186,64 @@ test("SA-091 bounded staff authority fast path matches canonical resolver and pr
     sqlite.exec("DELETE FROM x_user_account_links WHERE auth_user_id='u_multi' AND x_user_id='x_m1'");
     await check(user("u_multi", "x_m1"), staff, 3);
     assert.equal(d1.stats.batches, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SA-091 combined guard receipt enforces bounded authority, exact selection and overflow sentinel", () => {
+  const user = { id: "u_multi", role: "user", active_x_user_id: " x_m1 " };
+  const row = (id, preset = "xid_reviewer", custom = null, oversized = 0) => ({
+    x_user_id: id, permission_preset: preset, custom_permission_keys_json: custom, oversized,
+  });
+  const resolve = (rows) => resolveXIdLinkReviewAuthorityReceipt(user, JSON.stringify(rows));
+  assert.deepEqual(resolve([]), { allowed: false, actorXUserId: null });
+  assert.deepEqual(resolve([row("x_staff"), row("x_m1", "custom", '["xid.link_requests"]')]),
+    { allowed: true, actorXUserId: "x_m1" });
+  assert.deepEqual(resolve([row("x_m1", "custom", "{bad"), row("x_staff")]),
+    { allowed: true, actorXUserId: "x_staff" });
+  assert.equal(resolveXIdLinkReviewAuthorityReceipt(user, null), null);
+  assert.equal(resolve([row("x_m1", "custom", null, 1)]), null);
+  assert.equal(resolve(Array.from({ length: 129 }, () => row("x_staff"))), null);
+  for (const bad of ["{bad", "null", "{}", '[{"oversized":0}]', JSON.stringify([row("x_staff", "custom", null, 2)]),
+    JSON.stringify(Array.from({ length: 130 }, () => row("x_staff"))), " ".repeat(65537), undefined]) {
+    assert.throws(() => resolveXIdLinkReviewAuthorityReceipt(user, bad));
+  }
+});
+
+test("SA-091 combined guard aggregate overflow falls back to full canonical authority before mutation", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "session", { sessionToken: "tok_review_overflow", userId: "u_multi", expires: Date.now() + 3600000 });
+    for (let i = 0; i < 10; i++) {
+      insert(sqlite, "events", { id: "large-permission-" + i, title: "Fixture " + i });
+      insert(sqlite, "event_staff", {
+        id: "large-staff-" + i, event_id: "large-permission-" + i, x_user_id: "x_staff",
+        display_name: "Fixture", permission_preset: "custom",
+        custom_permission_keys_json: JSON.stringify(["xid.link_requests", "fixture-" + i + "a".repeat(7000)]),
+      });
+    }
+    insert(sqlite, "event_staff", { id: "chosen-x", event_id: "ev1", x_user_id: "x_m1", display_name: "Chosen", permission_preset: "xid_reviewer" });
+    insert(sqlite, "x_identity_requests", {
+      id: "overflow-request", request_type: "new_link", requested_by_auth_user_id: "u_owner",
+      requested_x_id: "candidate", status: "pending", requested_at: 10, updated_at: 10,
+    });
+    const d1 = atomicD1(sqlite);
+    const app = new Hono();
+    app.route("/api/xid", createXIdLinkRejectionHostRoutes(createXIdLinkRejectionCombinedGuard(), async () => ({
+      readEnv: () => null, readWaitUntil: () => null, readKv: () => null,
+    })));
+    const site = "https://app.flamenode.example";
+    const response = await app.request(site + "/api/xid/link-requests/overflow-request/reject", {
+      method: "POST", headers: { Origin: site, Cookie: "__Secure-authjs.session-token=tok_review_overflow", "Content-Type": "application/json" },
+      body: JSON.stringify({ reason: "fixture" }),
+    }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
+    assert.equal(response.status, 200, await response.text());
+    assert.equal(d1.stats.reads, 6, "overflow uses two canonical authority reads and independent strict actor audit");
+    assert.equal(d1.stats.batches, 1);
+    assert.equal(sqlite.prepare("SELECT actor_x_user_id FROM audit_logs WHERE target_id='overflow-request'").get().actor_x_user_id, "x_m1");
+    assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='overflow-request'").get().status, "rejected");
   } finally {
     sqlite.close();
   }

@@ -6,6 +6,9 @@ import type { ServerCoreDb } from "@flamenode/server-core/db";
 import type { QueueWakeHost } from "@flamenode/server-core/ports";
 import {
   createXIdLinkRejectionSnapshotPorts,
+  createXIdLinkReviewAuthorityQuery,
+  MAX_XID_REVIEW_AUTHORIZATION_RECEIPT_BYTES,
+  resolveXIdLinkReviewAuthorityReceipt,
   executeXIdLinkRejection,
   resolveXIdLinkRequestAuthorizationCandidate,
 } from "@flamenode/server-core/xid/linkRequestReview";
@@ -58,7 +61,16 @@ export async function authorizeXIdLinkRequestReview(
  * are already established. Store the authorizing X identity for the mutation's
  * audit actor; never infer it later from an untrusted request field.
  */
-type XIdReviewAuthorityResolver = (db: ServerCoreDb, user: SessionUserLike) => Promise<XAuthorizationEvidence>;
+type XIdReviewAuthorityResolver = (db: ServerCoreDb, user: SessionUserLike, c: Context<AppEnv>) => Promise<XAuthorizationEvidence>;
+
+// Private per-context receipt: only the combined guard can supply it.
+// Consume it once and delete in the guard's finally even on route denial.
+const combinedReviewAuthority = new WeakMap<Context<AppEnv>, {
+  userId: string;
+  role: SessionUserLike["role"];
+  selectedX: SessionUserLike["active_x_user_id"];
+  evidence: XAuthorizationEvidence | null;
+}>();
 
 function createReviewAuthorizationMiddleware(
   resolve: XIdReviewAuthorityResolver,
@@ -70,7 +82,7 @@ function createReviewAuthorizationMiddleware(
     }
     let evidence: XIdLinkReviewAuthorization;
     try {
-      const result = await resolve(c.get("db"), user);
+      const result = await resolve(c.get("db"), user, c);
       evidence = result.allowed
         ? { allowed: true, actorXUserId: result.actorXUserId }
         : { allowed: false, actorXUserId: null, message: "X ID 申請を処理する権限がありません。" };
@@ -98,7 +110,17 @@ export const xidLinkRequestReviewAuthorizationMiddleware =
   createReviewAuthorizationMiddleware(resolveXIdLinkRequestAuthorization);
 
 const xidLinkRequestReviewCandidateAuthorizationMiddleware =
-  createReviewAuthorizationMiddleware(resolveXIdLinkRequestAuthorizationCandidate);
+  createReviewAuthorizationMiddleware(async (db, user, c) => {
+    const snapshot = combinedReviewAuthority.get(c);
+    combinedReviewAuthority.delete(c);
+    if (!snapshot) return resolveXIdLinkRequestAuthorizationCandidate(db, user);
+    if (snapshot.userId !== user.id || snapshot.role !== user.role ||
+        snapshot.selectedX !== user.active_x_user_id) {
+      throw new Error("X ID review authority identity mismatch");
+    }
+    // Overflow must use the full canonical resolver, not truncated evidence.
+    return snapshot.evidence ?? resolveXIdLinkRequestAuthorization(db, user);
+  });
 
 type XIdLinkRejectionOutcome = {
   status: 200 | 404 | 409 | 503;
@@ -217,10 +239,11 @@ export function createXIdLinkRejectionHostRoutes(
 /**
  * SA-091 candidate guard using the existing one-read X ID identity/CostGuard
  * snapshot. Origin and the real session stack still run first. This guard
- * deliberately does not authorize review: the route's separate review
- * authorization middleware and strict actor-X audit lookup remain mandatory.
- * Reuse the shared guard decision and canonical preload; no permission SQL
- * or audit-validation rules are duplicated here.
+ * includes a bounded staff authority receipt in the same SELECT. The route's
+ * separate review middleware still consumes and enforces the decision; the
+ * strict independent actor-X audit lookup remains mandatory. The canonical
+ * resolver handles overflow, which is not S3 eligible.
+ * Reuse the shared guard decision and permission query, not duplicate policy.
  * Not production-mounted and not yet within the full S3 budget.
  */
 export function createXIdLinkRejectionCombinedGuard(
@@ -241,25 +264,53 @@ export function createXIdLinkRejectionCombinedGuard(
         return;
       }
       try {
+        // Admins do not query staff permissions. Staff receipts are bounded
+        // before transport, including JSON escaping overhead, not just row count.
+        const authority = user.role === "admin"
+          ? null : createXIdLinkReviewAuthorityQuery(c.get("db"), user.id).toSQL();
+        const authorityCtes = authority ? `,
+          review_authority_rows AS (${authority.sql}),
+          review_authority_payload AS (
+            SELECT json_group_array(json_object(
+              'x_user_id', x_user_id,
+              'permission_preset', permission_preset,
+              'custom_permission_keys_json', custom_permission_keys_json,
+              'oversized', oversized
+            )) AS payload FROM review_authority_rows
+          )` : "";
+        const authorityColumn = authority
+          ? "(SELECT CASE WHEN length(CAST(payload AS BLOB)) <= ? THEN payload ELSE NULL END FROM review_authority_payload)"
+          : "'[]'";
+        const params = authority
+          ? [...authority.params, MAX_XID_REVIEW_AUTHORIZATION_RECEIPT_BYTES, user.id] : [user.id];
         const row = await rawD1.prepare(`
-          ${TERMS_REACCEPT_REQUIRED_CTE_SQL}
-          SELECT ${XID_GUARD_COLUMNS_SQL}
+          ${TERMS_REACCEPT_REQUIRED_CTE_SQL}${authorityCtes}
+          SELECT ${XID_GUARD_COLUMNS_SQL}, ${authorityColumn} AS _review_authority_json
           FROM "user" u
           ${XID_GUARD_JOINS_SQL}
           WHERE u.id = ? LIMIT 1
-        `).bind(user.id).first<XIdGuardRowFields>();
+        `).bind(...params).first<XIdGuardRowFields & { _review_authority_json: string | null }>();
         const guardDeny = await evaluateXIdGuardRow(c, user, row);
         if (guardDeny) {
           denial = guardDeny;
           return;
         }
+        if (!row) throw new Error("X ID review guard receipt missing");
+        combinedReviewAuthority.set(c, {
+          userId: user.id, role: user.role, selectedX: user.active_x_user_id,
+          evidence: resolveXIdLinkReviewAuthorityReceipt(user, row._review_authority_json),
+        });
       } catch {
         // Neither raw D1 errors nor malformed guard receipts reach the
         // mutation or the response. Do not catch downstream route failures.
         denial = writeGuardDenyResponse(c, "db_unavailable", 503);
         return;
       }
-      await next();
+      try {
+        await next();
+      } finally {
+        combinedReviewAuthority.delete(c);
+      }
     });
     return outer ?? denial;
   };

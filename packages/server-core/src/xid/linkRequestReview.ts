@@ -761,37 +761,48 @@ const REJECTION_TRIM_CHARS = "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u
 const MAX_XID_REVIEW_AUTHORIZATION_ROWS = 128;
 const MAX_XID_REVIEW_PERMISSION_BYTES = 8192;
 
-export async function resolveXIdLinkRequestAuthorizationCandidate(
-  db: ServerCoreDb,
-  user: SessionUserLike,
-): Promise<XAuthorizationEvidence> {
-  if (user.role === "admin") return { allowed: true, actorXUserId: null };
+export const MAX_XID_REVIEW_AUTHORIZATION_RECEIPT_BYTES = 64 * 1024;
 
-  const rows = await db.selectDistinct({
+type XIdReviewAuthorityRow = {
+  x_user_id: string;
+  permission_preset: string | null;
+  custom_permission_keys_json: string | null;
+  oversized: number;
+};
+
+/** Reusable bounded query; explicit aliases permit a host to embed its SQL. */
+export function createXIdLinkReviewAuthorityQuery(db: ServerCoreDb, userId: string) {
+  return db.selectDistinct({
     x_user_id: eventStaff.x_user_id,
     permission_preset: eventStaff.permission_preset,
     custom_permission_keys_json: sql<string | null>`CASE
       WHEN ${eventStaff.permission_preset} = 'custom'
       AND length(CAST(${eventStaff.custom_permission_keys_json} AS BLOB)) <= ${MAX_XID_REVIEW_PERMISSION_BYTES}
       THEN ${eventStaff.custom_permission_keys_json}
-      ELSE NULL END`,
+      ELSE NULL END`.as("custom_permission_keys_json"),
     oversized: sql<number>`CASE
       WHEN ${eventStaff.permission_preset} = 'custom'
       AND length(CAST(${eventStaff.custom_permission_keys_json} AS BLOB)) > ${MAX_XID_REVIEW_PERMISSION_BYTES}
-      THEN 1 ELSE 0 END`,
+      THEN 1 ELSE 0 END`.as("oversized"),
   }).from(eventStaff)
     .where(sql`${eventStaff.x_user_id} IN (
       SELECT trim(${xUserAccountLinks.x_user_id}, ${REJECTION_TRIM_CHARS})
       FROM ${xUserAccountLinks}
       INNER JOIN ${xUsers} ON ${xUsers.id} = ${xUserAccountLinks.x_user_id}
-      WHERE ${xUserAccountLinks.auth_user_id} = ${user.id}
+      WHERE ${xUserAccountLinks.auth_user_id} = ${userId}
         AND ${xUsers.approval_status} = 'approved'
         AND trim(${xUserAccountLinks.x_user_id}, ${REJECTION_TRIM_CHARS}) <> ''
     )`)
     .limit(MAX_XID_REVIEW_AUTHORIZATION_ROWS + 1);
+}
 
+function resolveXIdReviewAuthorityRows(
+  user: SessionUserLike,
+  rows: readonly XIdReviewAuthorityRow[],
+): XAuthorizationEvidence | null {
+  if (user.role === "admin") return { allowed: true, actorXUserId: null };
   if (rows.length > MAX_XID_REVIEW_AUTHORIZATION_ROWS || rows.some((row) => row.oversized === 1)) {
-    return resolveXIdLinkRequestAuthorization(db, user);
+    return null;
   }
   // Same domain resolver and selected-X precedence as CURRENT. The complete
   // DISTINCT projection retains all different permission rows for each X.
@@ -802,6 +813,41 @@ export async function resolveXIdLinkRequestAuthorizationCandidate(
   const preferred = user.active_x_user_id?.trim() || null;
   const actorXUserId = preferred && ids.includes(preferred) ? preferred : ids[0] ?? null;
   return { allowed: actorXUserId !== null, actorXUserId };
+}
+
+/**
+ * A null SQL receipt is an explicit overflow signal, never authority denial
+ * or authorization. All malformed receipts fail closed at the host boundary.
+ */
+export function resolveXIdLinkReviewAuthorityReceipt(
+  user: SessionUserLike, receipt: string | null,
+): XAuthorizationEvidence | null {
+  if (user.role === "admin") return { allowed: true, actorXUserId: null };
+  if (receipt === null) return null;
+  if (typeof receipt !== "string" ||
+      new TextEncoder().encode(receipt).byteLength > MAX_XID_REVIEW_AUTHORIZATION_RECEIPT_BYTES) {
+    throw new Error("Invalid X ID review authority receipt");
+  }
+  const rows: unknown = JSON.parse(receipt);
+  if (!Array.isArray(rows) || rows.length > MAX_XID_REVIEW_AUTHORIZATION_ROWS + 1 ||
+      !rows.every((row) => row && typeof row === "object" &&
+        typeof row.x_user_id === "string" &&
+        (row.permission_preset === null || typeof row.permission_preset === "string") &&
+        (row.custom_permission_keys_json === null || typeof row.custom_permission_keys_json === "string") &&
+        (row.oversized === 0 || row.oversized === 1))) {
+    throw new Error("Invalid X ID review authority receipt");
+  }
+  return resolveXIdReviewAuthorityRows(user, rows);
+}
+
+export async function resolveXIdLinkRequestAuthorizationCandidate(
+  db: ServerCoreDb,
+  user: SessionUserLike,
+): Promise<XAuthorizationEvidence> {
+  if (user.role === "admin") return { allowed: true, actorXUserId: null };
+  const rows = await createXIdLinkReviewAuthorityQuery(db, user.id);
+  return resolveXIdReviewAuthorityRows(user, rows) ??
+    resolveXIdLinkRequestAuthorization(db, user);
 }
 
 /**
