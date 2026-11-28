@@ -406,19 +406,43 @@ test("C' parity: batched read-only producer output is byte-identical to the CURR
   }
 });
 
-test("MIG-0509 T01: D1 REST CLI reads only SELECTs and emits byte-identical snapshots with 200 statement budget", async () => {
+test("MIG-0509 T01: D1 REST CLI reads only SELECTs and emits byte-identical snapshots with 200 statement budget", async (t) => {
+  const { isReadOnlyStatement } = await import("../apps/site/scripts/readPublicData.ts");
   const sqlite=migrated(); seed(sqlite);
   const out=fs.mkdtempSync(path.join(os.tmpdir(),"mig0509-d1-api-"));
   const trendingFile=path.join(out,"trending.json");fs.writeFileSync(trendingFile,JSON.stringify(TRENDING));
   const secret="fixture-secret-never-log";
-  const queries=[];
+  const queries=[], direct=[];
+  const sourceChanges=sqlite.prepare("SELECT total_changes() AS n").get().n;
+  function recordQuery(log, sql, params) {
+    assert.ok(isReadOnlyStatement(sql), 'non-read SQL reached the reader');
+    assert.doesNotMatch(sql, /static_artifacts|static_rebuild_queue/i);
+    assert.ok(Array.isArray(params), 'D1 params must be an array');
+    assert.ok(params.length <= 100, 'D1 bind limit: ' + params.length);
+    assert.deepEqual(JSON.parse(JSON.stringify(params)), params, 'bind values must survive JSON transport');
+    log.push({ sql, params: [...params] });
+  }
+  const transcript = log => log.map(({ sql, params }) => JSON.stringify([sql, params])).sort();
+  function recordingReadOnly(sqlite, log) {
+    return {
+      prepare(sql) {
+        let params = [];
+        const statement = {
+          bind(...values) { params = values; return statement; },
+          async all() {
+            recordQuery(log, sql, params);
+            return { results: sqlite.prepare(sql).all(...params) };
+          },
+        };
+        return statement;
+      },
+    };
+  }
   const fetchFn=async (_url,init)=>{
     assert.equal(init.method,"POST");
     assert.equal(init.headers.Authorization,"Bearer "+secret);
     const {sql,params}=JSON.parse(init.body);
-    assert.match(sql,/^\s*(SELECT|WITH)\b/i);
-    assert.doesNotMatch(sql,/static_artifacts|static_rebuild_queue/i);
-    queries.push(sql);
+    recordQuery(queries,sql,params);
     try {
       return new Response(JSON.stringify({success:true,result:[{success:true,results:sqlite.prepare(sql).all(...params)}]}),{status:200});
     } catch {
@@ -427,20 +451,54 @@ test("MIG-0509 T01: D1 REST CLI reads only SELECTs and emits byte-identical snap
   };
   const logs=[];const warn=console.warn, log=console.log;
   console.log=(...args)=>logs.push(args.join(" "));console.warn=(...args)=>logs.push(args.join(" "));
+  let cli;
   try {
-    await snapshotMain(["--d1-api","--out",out,"--generation","gen-1","--now",String(NOW),
+    cli=await snapshotMain(["--d1-api","--out",out,"--generation","gen-1","--now",String(NOW),
       "--trending-file",trendingFile],{env:{
       CLOUDFLARE_ACCOUNT_ID:"a".repeat(32),
       FLAMENODE_D1_DATABASE_ID:"b".repeat(32),
       FLAMENODE_D1_READ_TOKEN:secret,
     },fetchFn});
   } finally {console.log=log;console.warn=warn;}
-  assert.ok(queries.length>0&&queries.length<=200,"read-only D1 budget exceeded");
-  assert.equal(logs.join("\\n").includes(secret),false,"token leaked into logs");
-  const baseline=await produceSnapshots({db:readOnly(sqlite,[]),mode:"batched",generation:"gen-1",nowSec:NOW,trending:TRENDING});
-  for (const item of baseline.snapshots) assert.equal(fs.readFileSync(path.join(out,item.key),"utf8"),item.json,item.key);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out,"manifest.json"),"utf8")),baseline.manifest);
-  assert.ok(!queries.some(sql=>/INSERT|UPDATE|DELETE/.test(sql)), "no writes reach remote D1");
+  try {
+    assert.ok(queries.length>0&&queries.length<=200,"read-only D1 budget exceeded");
+    assert.equal(cli.report.d1Statements,queries.length);
+    assert.equal(logs.join("\\n").includes(secret),false,"token leaked into logs");
+    const baseline=await produceSnapshots({db:recordingReadOnly(sqlite,direct),mode:"batched",generation:"gen-1",nowSec:NOW,trending:TRENDING});
+    assert.equal(baseline.report.d1Statements,direct.length);
+    // Compare the exact raw SQL + bind values, retaining multiplicity but not
+    // Promise.all completion order. Do not normalize SQL text or admit a
+    // statement by a lossy fingerprint. The actual SQLite adapter executes it.
+    assert.deepEqual(transcript(queries),transcript(direct),"REST and direct reader dispatch differ");
+    assert.deepEqual(cli.snapshots,baseline.snapshots);
+    assert.deepEqual(cli.manifest,baseline.manifest);
+    for (const item of baseline.snapshots) assert.equal(fs.readFileSync(path.join(out,item.key),"utf8"),item.json,item.key);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out,"manifest.json"),"utf8")),baseline.manifest);
+    assert.ok(!queries.some(({sql})=>/INSERT|UPDATE|DELETE/.test(sql)), "no writes reach remote D1");
+    // The fresh capture map is empty until users_index. top_stats and top
+    // each take the two-query pickup fallback; users_index loads all three
+    // projection queries, then recommend consumes the published pickup artifact.
+    const registered=queries.filter(({sql})=>sql.includes("SELECT id, x_name, icon_url, profile_text, youtube_channel_url")&&sql.includes("FROM x_users"));
+    const aggregates=queries.filter(({sql})=>sql.includes("WITH creator_video_relations AS ("));
+    const profiles=queries.filter(({sql})=>sql.includes("MAX(CASE WHEN display_rank = 1 THEN x_name END)"));
+    assert.deepEqual([registered.length,aggregates.length,profiles.length],[3,3,1],"pickup fallback and artifact-hit dispatch");
+    for (const q of [...registered,...aggregates,...profiles]) assert.deepEqual(q.params,[]);
+    // Keep a per-build raw-family inventory, including repeated dispatches.
+    // The inventory is evidence for #558 U01, not a runtime allowlist.
+    const families=new Map();
+    for (const {sql,params} of queries) {
+      const prior=families.get(sql);
+      if (prior) { assert.equal(prior.binds,params.length); prior.calls++; }
+      else families.set(sql,{binds:params.length,calls:1});
+    }
+    assert.equal([...families.values()].reduce((sum,f)=>sum+f.calls,0),queries.length);
+    t.diagnostic("D1 raw SQL families="+families.size+" statements="+queries.length+" maxBinds="+Math.max(...queries.map(q=>q.params.length)));
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n,sourceChanges);
+    assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check,"ok");
+  } finally {
+    sqlite.close();
+    fs.rmSync(out,{recursive:true,force:true});
+  }
 });
 
 test("MIG-0509: CLI source and option validation fails before touching network",()=>{
