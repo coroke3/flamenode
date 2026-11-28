@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
-  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance,
+  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, createReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
@@ -506,6 +506,60 @@ test("MIG-0639 native KV report provenance preserves completed receipts and fail
   assert.equal(readOperationModeKvCommit(child(`process.stdout.write('x'.repeat(100000))`)), null);
 });
 
+test("MIG-0639 generic report provenance retains diagnostics and rejects invalid source receipts", () => {
+  const sha = "a".repeat(40), other = "b".repeat(40);
+  const ok = stdout => () => ({ status: 0, signal: null, stdout });
+  const good = ok(sha + "\n"), clean = ok(""), version = ok("4.0.0\n");
+  const dirty = ok(" M private-path\n"), invalid = ok("not-a-sha");
+  const failed = () => ({ status: 1, signal: null, stdout: sha });
+  const timeout = () => ({ status: null, signal: "SIGKILL", stdout: sha });
+  const throwing = () => { throw Error("private subprocess detail"); };
+  const spawnError = () => ({ status: null, signal: null, stdout: null, error: Error("private error") });
+  const observe = (head, status = clean) => readBenchmarkSourceReceipt(head, status);
+  const valid = observe(good);
+  assert.deepEqual(valid, { commit: sha, worktree: "clean" });
+  for (const bad of [invalid, ok(""), failed, timeout, throwing, spawnError]) {
+    assert.equal(observe(bad).commit, null);
+  }
+  for (const bad of [failed, timeout, throwing, spawnError]) assert.equal(observe(good, bad).worktree, "unknown");
+  assert.equal(observe(good, dirty).worktree, "dirty");
+  for (const [start, end, readVersion, required, expected] of [
+    [valid, valid, version, true, []],
+    [valid, valid, throwing, false, []],
+    [observe(failed), valid, version, true, ["git-start"]],
+    [valid, observe(timeout), version, true, ["git-end"]],
+    [valid, observe(ok(other)), version, true, ["git-head-changed"]],
+    [observe(good, dirty), valid, version, true, ["git-dirty-start"]],
+    [valid, observe(good, dirty), version, true, ["git-dirty-end"]],
+    [observe(good, throwing), observe(good, spawnError), version, true, ["git-status-start", "git-status-end"]],
+    [valid, valid, failed, true, ["wrangler-version"]],
+    [valid, valid, timeout, true, ["wrangler-version"]],
+    [valid, valid, throwing, true, ["wrangler-version"]],
+    [valid, valid, ok(""), true, ["wrangler-version"]],
+    [valid, valid, ok("x".repeat(65537)), true, ["wrangler-version"]],
+    [observe(spawnError, dirty), observe(invalid, timeout), spawnError, true, ["git-start", "git-end", "git-dirty-start", "git-status-end", "wrangler-version"]],
+  ]) {
+    const samples = [{ kind: "normal", cpuMs: 1 }];
+    const verdicts = ["NOISE_FLOOR", "PASS", "FAIL", "INCONCLUSIVE", "STOP_BASELINE", "STOP_SAMPLES", "STOP_COLD"];
+    const results = verdicts.map((verdict, i) => ({ id: i === 0 ? "BASELINE" : "RH-" + i, samples, agg: { verdict, overallMax: 1 } }));
+    const receipt = benchmarkReportProvenance(results, start, end, readVersion, required);
+    assert.deepEqual(receipt.provenanceFailures, expected);
+    assert.equal(receipt.reportProvenanceChecksPassed, expected.length === 0);
+    assert.equal(receipt.commit, expected.some(x => x.startsWith("git-")) ? null : sha);
+    assert.equal(receipt.commitAtStart, start.commit);
+    assert.equal(receipt.commitAtEnd, end.commit);
+    assert.equal(receipt.worktreeAtStart, start.worktree);
+    assert.equal(receipt.worktreeAtEnd, end.worktree);
+    assert.equal(receipt.wrangler, required && !expected.includes("wrangler-version") ? "4.0.0" : null);
+    assert.equal(JSON.stringify(receipt).includes("private"), false);
+    for (let i = 0; i < results.length; i++) {
+      assert.equal(results[i].samples, samples);
+      assert.equal(results[i].agg.overallMax, 1);
+      assert.equal(results[i].agg.verdict, expected.length && verdicts[i] === "PASS" ? "STOP_PROVENANCE" : verdicts[i]);
+    }
+  }
+});
+
 test("MIG-0639 native KV diagnostic requires both quiet baselines, complete phases and cold provenance, never global acceptance", () => {
   const base = Array.from({ length: 150 }, (_, i) => ({ kind: ["normal","limit","invalid"][i % 3], cpuMs: 1, status: 200, unexpected: false,
     bytes: 2, bodyHash: createHash("sha256").update("ok").digest("hex"), d1: 0, d1RowsReturned: 0, d1PerQueryRows: [] }));
@@ -963,7 +1017,7 @@ test("MIG-0639: generic standard warmup receipts gate measured budget without co
     const target = {
       record: async () => null,
       run: async spec => ({
-        status: spec.expect[0], cpuMs: 1, bytes: 1, cacheState: "HIT", responseBodyMismatch: false,
+        status: spec.expect[0], cpuMs: 1, bytes: 1, cacheState: "HIT", responseBodyMismatch: false, bodyHash: "a".repeat(64),
         ...(calls++ === faultAt ? fault : {}),
       }),
     };

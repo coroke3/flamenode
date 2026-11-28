@@ -3018,8 +3018,8 @@ async function createWranglerTarget(plan, opts) {
     digits: 2,
     cpuSource: `V8 sampling profiler (${SAMPLING_US}us interval, non-idle samples) attached to wrangler dev --local (workerd) via inspector; local D1/R2 SIMULATOR CPU INCLUDED (--d1 sim); local, not production`,
     supportsCold: true,
+    diagnosticToolVersionReceipt: () => spawnSync(process.execPath, [wranglerBin, "--version"], DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS),
     ...(opts.operationModeKv === true ? {
-      diagnosticToolVersionReceipt: () => spawnSync(process.execPath, [wranglerBin, "--version"], DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS),
       seedOperationModeKv: async (fixture, { reset = true } = {}) => {
         const response = await post("/__bench/operation-mode-kv-seed?reset=" + (reset ? "1" : "0"), fixture.raw, "PUT");
         requireBenchmarkControl(response, "operation-mode-kv-seed");
@@ -3071,7 +3071,7 @@ async function createWranglerTarget(plan, opts) {
         throw error;
       }
     },
-    toolVersions: () => spawnSync(process.execPath, [wranglerBin, "--version"], { encoding: "utf8" }).stdout.trim(),
+    toolVersions: () => readOperationModeKvCommand(() => spawnSync(process.execPath, [wranglerBin, "--version"], DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS), value => value.length > 0 && Buffer.byteLength(value, "utf8") <= 64 * 1024),
     close: cleanup,
   };
   } catch (error) {
@@ -3444,6 +3444,37 @@ export function operationModeKvReportProvenance(collected, commitAtStart, readCo
   return { commit, commitAtStart, wrangler, provenanceFailures };
 }
 
+// These are two bounded observations, not proof of an immutable checkout.
+export function readBenchmarkSourceReceipt(readCommit, readStatus) {
+  const commit = readOperationModeKvCommit(readCommit);
+  const status = readOperationModeKvCommand(readStatus, () => true);
+  return { commit, worktree: status === null ? "unknown" : status === "" ? "clean" : "dirty" };
+}
+
+export function benchmarkReportProvenance(results, start, end, readVersion, requireVersion) {
+  const provenanceFailures = [];
+  if (start.commit === null) provenanceFailures.push("git-start");
+  if (end.commit === null) provenanceFailures.push("git-end");
+  if (start.commit !== null && end.commit !== null && start.commit !== end.commit) provenanceFailures.push("git-head-changed");
+  if (start.worktree !== "clean") provenanceFailures.push(start.worktree === "dirty" ? "git-dirty-start" : "git-status-start");
+  if (end.worktree !== "clean") provenanceFailures.push(end.worktree === "dirty" ? "git-dirty-end" : "git-status-end");
+  const commit = provenanceFailures.length === 0 ? end.commit : null;
+  const wrangler = requireVersion
+    ? readOperationModeKvCommand(readVersion, value => value.length > 0 && Buffer.byteLength(value, "utf8") <= 64 * 1024)
+    : null;
+  if (requireVersion && wrangler === null) provenanceFailures.push("wrangler-version");
+  // Retain raw measurements, negative verdicts and more-specific STOPs.
+  if (provenanceFailures.length) {
+    for (const r of results) {
+      if (r.id !== "BASELINE" && r.agg.verdict === "PASS") r.agg.verdict = "STOP_PROVENANCE";
+    }
+  }
+  return { commit, commitAtStart: start.commit, commitAtEnd: end.commit,
+    worktreeAtStart: start.worktree, worktreeAtEnd: end.worktree, wrangler,
+    reportProvenanceChecksPassed: provenanceFailures.length === 0, provenanceFailures,
+    sourceProvenanceScope: "HEAD and Git status observed at start/end; not immutable checkout proof" };
+}
+
 async function runOperationModeKvCli(plan, opts) {
   const fixture = buildOperationModeMirrorFixture(opts.operationModeKvCase);
   const label = "LOCAL NATIVE KV DIAGNOSTIC ONLY — NOT MIG-0639 / PRODUCTION ACCEPTANCE";
@@ -3490,6 +3521,11 @@ export async function main(argv) {
     return;
   }
 
+  const readSource = () => readBenchmarkSourceReceipt(
+    () => spawnSync("git", ["rev-parse", "HEAD"], { ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd: REPO_ROOT }),
+    () => spawnSync("git", ["status", "--porcelain=v1", "--untracked-files=normal"], { ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd: REPO_ROOT }),
+  );
+  const sourceAtStart = readSource();
   let target;
   if (opts.mode === "inproc") target = await createInprocTarget(plan);
   else if (opts.d1 === "sim") target = await createWranglerTarget(plan, opts);
@@ -3519,12 +3555,13 @@ export async function main(argv) {
     try { await target.close(); } catch (e) { console.error(`warning: target close failed: ${e.message}`); }
   }
 
+  const provenance = benchmarkReportProvenance(results, sourceAtStart, readSource(),
+    () => target.diagnosticToolVersionReceipt(), target.name === "wrangler");
   const meta = {
     label: "LOCAL MEASUREMENT - NOT A PRODUCTION VALUE",
     startedAt, mode: target.name === "wrangler" ? `wrangler (--d1 ${opts.d1})` : target.name, cpuSource: target.cpuSource,
     node: process.version, platform: `${process.platform}/${os.arch()}`,
-    wrangler: target.toolVersions?.() ?? null,
-    commit: spawnSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).stdout.trim(),
+    ...provenance,
     samplesPerKind: opts.samples, coldSamples: target.supportsCold && !opts.skipCold ? opts.coldSamples : 0, warmupDiscarded: opts.warmup,
     resolutionMs: target.resolutionMs,
     noiseFloorMs: baselineEvidence?.noiseFloorMs ?? null, // Warm-only BASELINE, not cold-inclusive.
@@ -3541,6 +3578,10 @@ export async function main(argv) {
   console.log(`# ${meta.label}\n\n${json(meta)}\n\n${md}`);
   if (opts.out) {
     fs.writeFileSync(opts.out, json({ meta, results: results.map(({ id, title, runtimeClass, agg }) => ({ id, title, runtimeClass, agg })) }, null, 2));
+  }
+  if (!meta.reportProvenanceChecksPassed) {
+    console.error("WARNING: report provenance invalid; see provenanceFailures. Results are diagnostic only.");
+    process.exitCode = 2;
   }
   if (meta.invalidStandardWarmupScenarios.length) {
     console.error("WARNING: standard warmup evidence invalid; see invalidStandardWarmupScenarios and JSON standardWarmupEvidence.");
