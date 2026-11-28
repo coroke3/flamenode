@@ -279,10 +279,27 @@ if (runUnderRootTsx(import.meta.url)) {
     };
 
     const origWarn = console.warn;
-    console.warn = () => {};
+    let atomicFailure = null;
+    // Capture only fixed diagnostic classification and numeric budget fields.
+    // The fixture must distinguish a pre-batch budget rejection from a SQL
+    // rollback without printing raw provider errors or input.
+    console.warn = (label, error) => {
+      if (label !== "[createFreeVideo] atomic save rejected") return;
+      const budget = error?.name === "VideoAtomicPlanBudgetError" ? error.budget : null;
+      atomicFailure = budget
+        ? {
+            kind: "video_atomic_plan_budget_exceeded",
+            caller: budget.callerQueryCount,
+            preparation: budget.preparationQueryCount,
+            batch: budget.batchQueryCount,
+            total: budget.totalQueryCount,
+            limit: budget.limit,
+          }
+        : { kind: "other_atomic_rejection" };
+    };
     try {
       const result = await createFreeVideo(formData);
-      return { result: JSON.parse(JSON.stringify(result)), wakes };
+      return { result: JSON.parse(JSON.stringify(result)), wakes, atomicFailure };
     } finally {
       console.warn = origWarn;
       if (prevSiteUrl === undefined) delete process.env.NEXT_PUBLIC_SITE_URL;
@@ -586,6 +603,15 @@ if (runUnderRootTsx(import.meta.url)) {
 
       assert.equal(res.status, 200);
       assert.equal(VideoSubmitResultSchema.safeParse(honoBody).success, true);
+      assert.equal(cur.result.ok, true, JSON.stringify({
+        currentAtomicFailure: cur.atomicFailure,
+        currentReads: wCurrent.d1.stats.reads,
+        currentBatches: wCurrent.d1.stats.batches,
+        currentBatchStatements: wCurrent.d1.stats.batchStatements,
+        honoReads: wHono.d1.stats.reads,
+        honoBatches: wHono.d1.stats.batches,
+        honoBatchStatements: wHono.d1.stats.batchStatements,
+      }));
       assert.deepEqual(honoBody, cur.result);
       assert.equal(wHono.d1.stats.batches, 1);
       assert.equal(honoWakes.length, 0, "D-0603-1 wake=0");
@@ -690,7 +716,7 @@ if (runUnderRootTsx(import.meta.url)) {
   test("T04 SEC: failed R2 compensation and throwing diagnostic sink preserve original SA-086 conflict", async () => {
     const cleanupMarker = "video_icon_orphan_cleanup_failed";
     const unrelatedKey = "video-icons/x_other/v_unrelated/keep.png";
-    for (const failure of ["duplicate", "audit-abort"]) {
+    for (const failure of ["duplicate", "audit-abort", "marker-missing"]) {
       for (const cleanup of ["deleted", "delete-rejected", "delete-and-log-rejected"]) {
         const label = failure + "/" + cleanup;
         const w = seedWorld();
@@ -707,6 +733,20 @@ if (runUnderRootTsx(import.meta.url)) {
         if (failure === "audit-abort") {
           w.sqlite.exec("CREATE TEMP TRIGGER reject_video_audit BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT, 'SYNTHETIC_AUDIT_FAILURE'); END");
         }
+        if (failure === "marker-missing") {
+          // The queue UPSERT must have executed before the singleton's strict
+          // changes assertion aborts. Seed an active row to verify coalescing
+          // is rolled back, not merely that new rows are removed.
+          insert(w.sqlite, "static_rebuild_queue", {
+            id: "srb_preexisting", target_type: "list_recent", target_id: "global",
+            reason: "video_create", priority: "low", status: "pending",
+            attempt_count: 0, created_at: 100, updated_at: 100,
+          });
+          w.sqlite.prepare("DELETE FROM public_build_state WHERE id = 1").run();
+          expectedState = snapshotDb(w.sqlite);
+        }
+        const markerBefore = w.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all();
+        const queueBefore = w.sqlite.prepare("SELECT * FROM static_rebuild_queue ORDER BY id").all();
         w.d1.batch = async (statements) => {
           attemptedBatches++;
           if (failure === "duplicate" && attemptedBatches === 1) {
@@ -754,6 +794,10 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(w.d1.stats.batches, 1);
           assert.ok(w.d1.stats.batchStatements > 1);
           assert.deepEqual(snapshotDb(w.sqlite), expectedState, "no partial business/audit/outbox commit");
+          assert.deepEqual(w.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all(), markerBefore,
+            "missing marker stays missing; a later audit failure restores the marker");
+          assert.deepEqual(w.sqlite.prepare("SELECT * FROM static_rebuild_queue ORDER BY id").all(), queueBefore,
+            "no partial queue insertion or coalescing of existing row");
           assert.deepEqual(wakes, []);
           assert.equal(w.bucket.puts.length, 1);
           const uploadedKey = w.bucket.puts[0].key;
