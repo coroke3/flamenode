@@ -981,6 +981,19 @@ test("summarize sorts, drops non-finite values and reports max", () => {
   assert.deepEqual(summarize([]), { n: 0, p50: null, p95: null, p99: null, max: null });
 });
 
+// Hypothetical receipts for gate unit tests, not native process/CPU evidence.
+function hypotheticalColdSamples(count, firstIdentity, overrides = {}) {
+  return Array.from({ length: count }, (_, i) => {
+    const identity = firstIdentity + i;
+    return {
+      kind: "cold", cpuMs: 10, status: 200, unexpected: false, isFirstIsolateRequest: true,
+      coldGeneration: `b${identity}`, coldProcessId: identity + 1000, requestOrdinal: 1,
+      coldRecorder: { threadId: identity, requestOrdinal: 1 },
+      ...overrides,
+    };
+  });
+}
+
 test("MIG-0639: malformed per-request CPU cannot be admitted with 50 valid rows", () => {
   const ok = WARM_KINDS.flatMap(kind =>
     Array.from({length:MIN_SAMPLES}, () => ({kind,cpuMs:1,status:200})));
@@ -999,13 +1012,11 @@ test("MIG-0639: malformed per-request CPU cannot be admitted with 50 valid rows"
   assert.equal(judge(1,7,{resolutionMs:-0.1}),"NOT_MEASURED");
   assert.equal(judge(1,7,{noiseMs:Number.NaN}),"NOT_MEASURED");
   assert.deepEqual(summarize([-1,Number.NaN,2]),{n:1,p50:2,p95:2,p99:2,max:2});
-  const cold = Array.from({length:MIN_SAMPLES}, () => ({
-    kind:"cold",cpuMs:1,status:200,isFirstIsolateRequest:true,
-  }));
-  const badCold = [...cold,{kind:"cold",cpuMs:Number.NaN,isFirstIsolateRequest:true}];
+  const cold = hypotheticalColdSamples(MIN_SAMPLES, 1, { cpuMs: 1 });
+  const badCold = [...cold, ...hypotheticalColdSamples(1, 2 * MIN_SAMPLES + 1, { cpuMs: NaN })];
   const accepted = [
     {id:"RH-020",runtimeClass:"S2",samples:[...ok,...badCold]},
-    {id:"BASELINE",runtimeClass:"S2",samples:[...ok,...cold]},
+    {id:"BASELINE",runtimeClass:"S2",samples:[...ok,...hypotheticalColdSamples(MIN_SAMPLES, MIN_SAMPLES + 1, { cpuMs: 1 })]},
   ];
   applyBudgetVerdicts(accepted,{resolutionMs:0});
   const gate = enforceCpuMeasurementEnvironment(accepted,{
@@ -1053,12 +1064,9 @@ test("MIG-0639: Node proxy, non-Linux, sim, partial and cold-skip never report f
     Array.from({length: MIN_SAMPLES}, () => ({kind, cpuMs: 0.5, status: 200})));
   // This fixture supplies hypothetical first-request evidence; it is not
   // evidence that an actual local or deployed measurement passed.
-  const cold = Array.from({length: MIN_SAMPLES}, () => ({
-    kind:"cold", cpuMs: 10, status: 200, isFirstIsolateRequest: true,
-  }));
   const getResults = () => [
-    {id:"RH-020", runtimeClass:"S2", samples:[...warm,...cold]},
-    {id:"BASELINE", runtimeClass:"S2", samples:[...warm,...cold]},
+    {id:"RH-020", runtimeClass:"S2", samples:[...warm,...hypotheticalColdSamples(MIN_SAMPLES, 1)]},
+    {id:"BASELINE", runtimeClass:"S2", samples:[...warm,...hypotheticalColdSamples(MIN_SAMPLES, MIN_SAMPLES + 1)]},
   ];
   const accepted = {mode:"wrangler", d1:"replay", platform:"linux", only:null,
     skipCold:false, coldSamples:MIN_SAMPLES, warmup:10};
@@ -1100,7 +1108,7 @@ test("MIG-0639: Node proxy, non-Linux, sim, partial and cold-skip never report f
   assert.equal(full[0].agg.verdict,"STOP_COLD");
   const baselineFail=getResults();
   baselineFail[1].samples=WARM_KINDS.flatMap((kind) =>
-    Array.from({length:MIN_SAMPLES},()=>({kind,cpuMs:4,status:200}))).concat(cold);
+    Array.from({length:MIN_SAMPLES},()=>({kind,cpuMs:4,status:200}))).concat(hypotheticalColdSamples(MIN_SAMPLES, MIN_SAMPLES + 1));
   applyBudgetVerdicts(baselineFail,{resolutionMs:0});
   enforceCpuMeasurementEnvironment(baselineFail,{...accepted,mode:"inproc"});
   assert.equal(baselineFail[0].agg.verdict,"STOP_BASELINE","preserve stricter baseline STOP");
@@ -1109,19 +1117,17 @@ test("MIG-0639: Node proxy, non-Linux, sim, partial and cold-skip never report f
 test("MIG-0639: every requested cold observation must be present and verified", () => {
   const warm = WARM_KINDS.flatMap(kind =>
     Array.from({ length: MIN_SAMPLES }, () => ({ kind, cpuMs: 0.5, status: 200, unexpected: false })));
-  const cold = (count, verified = true) => Array.from({ length: count }, () => ({
-    kind: "cold", cpuMs: 10, status: 200, unexpected: false, isFirstIsolateRequest: verified,
-  }));
+  const cold = (count, start, verified = true) => hypotheticalColdSamples(count, start, { isFirstIsolateRequest: verified });
   const options = { mode: "wrangler", d1: "replay", platform: "linux", only: null, skipCold: false, warmup: 10 };
   for (const requested of [MIN_SAMPLES, MIN_SAMPLES + 1, 2 * MIN_SAMPLES]) {
     for (const affectedId of ["RH-020", "BASELINE"]) {
       for (const shape of ["exact", "missing", "extra", "unverified", "extra-unverified", "invalid-cpu", "unexpected"]) {
-        const results = ["RH-020", "BASELINE"].map(id => ({ id, runtimeClass: "S2", samples: [...warm, ...cold(requested)] }));
+        const results = ["RH-020", "BASELINE"].map((id, i) => ({ id, runtimeClass: "S2", samples: [...warm, ...cold(requested, i * requested + 1)] }));
         const affected = results.find(r => r.id === affectedId);
         if (shape === "missing") affected.samples.pop();
-        if (shape === "extra") affected.samples.push(...cold(1));
+        if (shape === "extra") affected.samples.push(...cold(1, 2 * requested + 1));
         if (shape === "unverified") affected.samples.at(-1).isFirstIsolateRequest = false;
-        if (shape === "extra-unverified") affected.samples.push(...cold(1, false));
+        if (shape === "extra-unverified") affected.samples.push(...cold(1, 2 * requested + 1, false));
         if (shape === "invalid-cpu") affected.samples.at(-1).cpuMs = NaN;
         if (shape === "unexpected") affected.samples.at(-1).unexpected = true;
         applyBudgetVerdicts(results, { resolutionMs: 0 });
@@ -1141,10 +1147,75 @@ test("MIG-0639: every requested cold observation must be present and verified", 
     }
   }
   for (const requested of [NaN, Infinity, MIN_SAMPLES + 0.5, Number.MAX_SAFE_INTEGER + 1]) {
-    const results = ["RH-020", "BASELINE"].map(id => ({ id, runtimeClass: "S2", samples: [...warm, ...cold(MIN_SAMPLES)] }));
+    const results = ["RH-020", "BASELINE"].map((id, i) => ({ id, runtimeClass: "S2", samples: [...warm, ...cold(MIN_SAMPLES, i * MIN_SAMPLES + 1)] }));
     applyBudgetVerdicts(results, { resolutionMs: 0 });
     assert.deepEqual(enforceCpuMeasurementEnvironment(results, { ...options, coldSamples: requested }),
       { eligible: false, stopReason: "STOP_COLD" });
+  }
+});
+
+test("MIG-0639: cold receipt identities must be consistent across all scenarios including BASELINE", () => {
+  const warm = WARM_KINDS.flatMap(kind =>
+    Array.from({ length: MIN_SAMPLES }, () => ({ kind, cpuMs: 0.5, status: 200, unexpected: false })));
+  const options = { mode: "wrangler", d1: "replay", platform: "linux", only: null, skipCold: false, warmup: 10, coldSamples: MIN_SAMPLES };
+  const makeResults = () => ["RH-020", "RH-021", "BASELINE"].map((id, i) => ({
+    id, runtimeClass: "S2", samples: [...warm, ...hypotheticalColdSamples(MIN_SAMPLES, i * MIN_SAMPLES + 1)],
+  }));
+  const cases = [
+    ["valid", () => {}, true],
+    ["reused OS pid", (row, local, other) => { row.coldProcessId = other.coldProcessId; }, true],
+    ["duplicate generation within scenario", (row, local) => { row.coldGeneration = local.coldGeneration; }],
+    ["duplicate generation across scenarios", (row, local, other) => { row.coldGeneration = other.coldGeneration; }],
+    ["missing generation", row => { delete row.coldGeneration; }],
+    ["malformed generation", row => { row.coldGeneration = "b0"; }],
+    ["non-string generation", row => { row.coldGeneration = 17; }],
+    ["wrong request ordinal", row => { row.requestOrdinal = 2; }],
+    ["string request ordinal", row => { row.requestOrdinal = "1"; }],
+    ["missing request ordinal", row => { delete row.requestOrdinal; }],
+    ["missing pid", row => { delete row.coldProcessId; }],
+    ["zero pid", row => { row.coldProcessId = 0; }],
+    ["fractional pid", row => { row.coldProcessId = 1.5; }],
+    ["unsafe pid", row => { row.coldProcessId = Number.MAX_SAFE_INTEGER + 1; }],
+    ["missing recorder", row => { delete row.coldRecorder; }],
+    ["wrong recorder ordinal", row => { row.coldRecorder.requestOrdinal = 2; }],
+    ["missing recorder ordinal", row => { delete row.coldRecorder.requestOrdinal; }],
+    ["invalid recorder thread", row => { row.coldRecorder.threadId = 0; }],
+    ["fractional recorder thread", row => { row.coldRecorder.threadId = 1.5; }],
+    ["duplicate recorder within scenario", (row, local) => { row.coldRecorder.threadId = local.coldRecorder.threadId; }],
+    ["duplicate recorder across scenarios", (row, local, other) => { row.coldRecorder.threadId = other.coldRecorder.threadId; }],
+  ];
+  for (const [label, mutate, eligible = false] of cases) {
+    for (let affected = 0; affected < 3; affected++) {
+      const results = makeResults();
+      const cold = results[affected].samples.filter(row => row.kind === "cold");
+      const other = results[(affected + 1) % results.length].samples.find(row => row.kind === "cold");
+      mutate(cold.at(-1), cold[0], other);
+      applyBudgetVerdicts(results, { resolutionMs: 0 });
+      const receipts = results.map(r => r.agg.kinds.cold.coldStarts);
+      for (const r of results) {
+        assert.equal(r.agg.kinds.cold.n, MIN_SAMPLES, label);
+        assert.equal(r.agg.kinds.cold.verifiedIsolateStarts, MIN_SAMPLES, label);
+      }
+      assert.deepEqual(enforceCpuMeasurementEnvironment(results, options),
+        { eligible, stopReason: eligible ? null : "STOP_COLD" }, label);
+      for (const [i, r] of results.entries()) {
+        assert.equal(r.agg.verdict, r.id === "BASELINE" ? "NOISE_FLOOR" : eligible ? "PASS" : "STOP_COLD", label);
+        assert.equal(r.agg.overallMax, 0.5, label);
+        assert.equal(r.agg.kinds.cold.coldStarts, receipts[i], label);
+        assert.equal(r.agg.kinds.cold.coldStarts.length, MIN_SAMPLES, label);
+      }
+    }
+  }
+  // A contradictory receipt must not override an earlier environment STOP
+  // or stricter warm baseline/sample failure.
+  const results = makeResults();
+  delete results[0].samples.at(-1).coldRecorder;
+  applyBudgetVerdicts(results, { resolutionMs: 0 });
+  assert.equal(enforceCpuMeasurementEnvironment(results, { ...options, mode: "inproc" }).stopReason, "STOP_PROXY");
+  for (const verdict of ["STOP_BASELINE", "STOP_SAMPLES"]) {
+    results[0].agg.verdict = verdict;
+    assert.equal(enforceCpuMeasurementEnvironment(results, options).stopReason, "STOP_COLD");
+    assert.equal(results[0].agg.verdict, verdict);
   }
 });
 
@@ -1169,9 +1240,7 @@ test("MIG-0639: generic standard warmup receipts gate measured budget without co
     assert.equal(samples.length, 3 * opts.samples);
     assert.equal(standardWarmupReceipts.length, 3 * opts.warmup);
     assert.ok([...samples, ...standardWarmupReceipts].every(row => !Object.hasOwn(row, "bodyHash")));
-    samples.push(...Array.from({ length: opts.coldSamples }, () => ({
-      kind: "cold", cpuMs: 100, status: 200, unexpected: false, isFirstIsolateRequest: true,
-    })));
+    samples.push(...hypotheticalColdSamples(opts.coldSamples, id === "BASELINE" ? 1 : opts.coldSamples + 1, { cpuMs: 100 }));
     return { id, runtimeClass: "S2", samples, standardWarmupReceipts };
   }
   const apply = (base, route) => {

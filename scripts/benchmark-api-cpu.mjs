@@ -487,6 +487,32 @@ export function applyBudgetVerdicts(results, { resolutionMs, standardWarmupCount
   return { noiseFloorMs, baselineColdMaxMs, baselineUpperBoundMs, quietBaseline };
 }
 
+// Check every recorded first request, including BASELINE, against run-wide identities.
+// The native replay target creates monotonically named builds and a fresh Node
+// recorder thread in the same parent process. OS PIDs can legitimately be reused.
+function hasCompleteColdEvidence(results, requested) {
+  const generations = new Set();
+  const recorderThreads = new Set();
+  for (const result of results) {
+    const cold = result.agg?.kinds?.cold;
+    if (cold?.meetsMinSamples !== true || cold.n !== requested
+      || cold.verifiedIsolateStarts !== requested || cold.unexpectedStatus !== 0
+      || !Array.isArray(cold.coldStarts) || cold.coldStarts.length !== requested) return false;
+    for (const start of cold.coldStarts) {
+      const recorder = start?.recorder;
+      if (start?.verified !== true
+        || typeof start.generation !== "string" || !/^b[1-9]\d*$/.test(start.generation)
+        || generations.has(start.generation) || start.requestOrdinal !== 1
+        || !Number.isSafeInteger(start.processId) || start.processId <= 0
+        || !Number.isSafeInteger(recorder?.threadId) || recorder.threadId <= 0
+        || recorder.requestOrdinal !== 1 || recorderThreads.has(recorder.threadId)) return false;
+      generations.add(start.generation);
+      recorderThreads.add(recorder.threadId);
+    }
+  }
+  return true;
+}
+
 /**
  * Prevent a valid proxy/partial run from being misreported as API CPU acceptance.
  * Linux workerd with local D1/R2 replay and complete cold coverage is necessary
@@ -505,10 +531,7 @@ export function enforceCpuMeasurementEnvironment(results, {
   // Every requested cold observation must be present and independently
   // verified. A qualifying subset must not hide missing or unverified rows.
   else if (skipCold || !Number.isSafeInteger(coldSamples) || coldSamples < MIN_SAMPLES
-    || !results.every((r) => r.agg?.kinds?.cold?.meetsMinSamples === true
-      && r.agg.kinds.cold.n === coldSamples
-      && r.agg.kinds.cold.verifiedIsolateStarts === coldSamples
-      && r.agg.kinds.cold.unexpectedStatus === 0)) {
+    || !hasCompleteColdEvidence(results, coldSamples)) {
     stopReason = "STOP_COLD";
   }
   if (stopReason) {
