@@ -274,6 +274,7 @@ if (runTestWithTsx(import.meta.url)) {
   // Validate semantic success on the same request as the D1 receipt.
   // Direct SQLite snapshots are fixture verification, not application D1 reads.
   async function assertU01Outcome(res, before, after, expected) {
+    let csrfProof = null;
     const sessionCookie = () => setCookies(res)[BASELINE_COOKIES.sessionToken.name];
     const cookieShape = cookie => {
       assert.ok(cookie);
@@ -308,6 +309,7 @@ if (runTestWithTsx(import.meta.url)) {
       const csrfCookie = setCookies(res)[BASELINE_COOKIES.csrfToken.name];
       assert.ok(csrfCookie?.value);
       assert.deepEqual(cookieShape(csrfCookie), BASELINE_COOKIES.csrfToken.observed);
+      csrfProof = { csrfToken: body.csrfToken, csrfCookie: csrfCookie.value };
     } else if (expected.kind === "complete") {
       const location = res.headers.get("location");
       assert.ok(location);
@@ -347,6 +349,19 @@ if (runTestWithTsx(import.meta.url)) {
     } else {
       assert.deepEqual(after, before, "read/denial must not change persisted sessions");
     }
+    return csrfProof;
+  }
+
+  // Prove the pair from the measured response, not a separately issued token.
+  // The caller supplies an independent synthetic fixture, outside the counter.
+  async function verifyMeasuredCsrfPair(proof, requestSignout, snapshot) {
+    assert.ok(proof, "measured CSRF receipt must carry its original token and cookie");
+    const before = snapshot();
+    const res = await requestSignout(proof);
+    assert.equal(res.status, 302, "the measured CSRF pair must authorize POST signout");
+    await assertU01Outcome(res, before, snapshot(), {
+      kind: "signout", change: "delete", token: SESSIONS.valid.sessionToken,
+    });
   }
 
   test("MIG-0804 U01: measured signout receipt must bind redirect to CSRF outcome", async () => {
@@ -394,17 +409,33 @@ if (runTestWithTsx(import.meta.url)) {
     async function measure(fn, expected, prepare = () => {}) {
       const { d1, sqlite } = createHarness(t);
       prepare(sqlite);
-      const snapshot = () => sqlite.prepare('SELECT * FROM "session" ORDER BY "sessionToken"').all()
+      const snapshotRows = db => db.prepare('SELECT * FROM "session" ORDER BY "sessionToken"').all()
         .map(row => ({ ...row }));
+      const snapshot = () => snapshotRows(sqlite);
       const before = snapshot();
       const tracked = countD1Statements(d1);
       const res = await fn(tracked.d1, sqlite, d1);
-      await assertU01Outcome(res, before, snapshot(), expected);
+      const proof = await assertU01Outcome(res, before, snapshot(), expected);
       assert.deepEqual(tracked.unsupported, [], "unsupported D1 receipt invalidates the sample");
       assert.equal(tracked.receipts.length, tracked.ops.length);
       assert.ok(tracked.receipts.every(receipt => receipt.submittedStatements === 1 && receipt.method !== "batch" &&
         receipt.outcome === "returned"), "expected one returned statement per recorded invocation");
-      return { status: res.status, ops: tracked.ops };
+      const measured = { status: res.status, ops: [...tracked.ops] };
+      if (expected.kind === "csrf") {
+        const verifier = createHarness(t);
+        await verifyMeasuredCsrfPair(proof, ({ csrfToken, csrfCookie }) =>
+          createUnmountedAuthRoutes(credentials(verifier.d1)).request(`${origin}/api/auth/signout`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/x-www-form-urlencoded",
+              cookie: `${validCookie}; ${csrfName}=${csrfCookie}`,
+            },
+            body: new URLSearchParams({ csrfToken }),
+          }), () => snapshotRows(verifier.sqlite));
+        assert.deepEqual(tracked.ops, measured.ops, "CSRF consumer probe must not alter measured D1 receipts");
+        assert.deepEqual(snapshot(), before, "CSRF consumer probe must not mutate measured fixture");
+      }
+      return measured;
     }
 
     assert.deepEqual(
