@@ -5,6 +5,7 @@ import {
   copySpreadsheetSelection,
   planSpreadsheetGridPaste,
   planSpreadsheetClipboardPaste,
+  inspectSpreadsheetPasteDestinations,
 } from "../.test-dist/apps/ops/src/routes/admin/spreadsheetGridKeyboard.js";
 
 test("MIG-0737 U01: arrow/home/end navigation clamps to visible grid", () => {
@@ -303,4 +304,113 @@ test("MIG-0737 U01 clipboard ingress: no writes are planned for invalid, immutab
   assert.deepEqual(planSpreadsheetClipboardPaste("id,derived\nx,y", [["id", "derived"], ["x", "y"]], pasteColumns, { row: 0, col: 1 }, 2, true), empty("no-target"));
   assert.deepEqual(planSpreadsheetClipboardPaste("x", [["x"]], pasteColumns, { row: -8, col: 2 }, 2, true),
     { kind: "scalar", cells: [{ rowIndex: 0, column: "note", value: "x" }], hasDuplicateTargets: false });
+});
+
+const identityColumns = Object.freeze([
+  Object.freeze({ name: "team", pk: 1, editable: false }),
+  Object.freeze({ name: "id", pk: 2, editable: false }),
+  Object.freeze({ name: "title", pk: 0, editable: true }),
+  Object.freeze({ name: "note", pk: 0, editable: true }),
+  Object.freeze({ name: "locked", pk: 0, editable: false }),
+  Object.freeze({ name: "generated", pk: 0, editable: true, generated: true }),
+]);
+const identityKeys = Object.freeze(["team", "id"]);
+const identityRows = Object.freeze([
+  Object.freeze({ team: "a,1", id: "2", title: "one", note: null, locked: "x", generated: "y" }),
+  Object.freeze({ team: "a", id: "1,2", title: "two", note: "n", locked: "x", generated: "y" }),
+]);
+const identityCell = Object.freeze({ rowIndex: 0, column: "title", value: "new" });
+const identityStop = kind => ({ kind, matchedCells: 0 });
+
+test("MIG-0737 U01 paste destination diagnostic: needs explicit unmasked metadata; never dispatch authorization", () => {
+  const args = [identityRows, identityColumns, identityKeys, [identityCell], true];
+  assert.deepEqual(inspectSpreadsheetPasteDestinations(...args), identityStop("unproved-key-visibility"));
+  for (const unmasked of [null, [], ["team"], ["team", "team"], ["team", "unknown"]]) {
+    assert.deepEqual(inspectSpreadsheetPasteDestinations(...args, unmasked), identityStop("unproved-key-visibility"));
+  }
+  assert.deepEqual(inspectSpreadsheetPasteDestinations(...args, ["id", "team"]),
+    { kind: "visible-wire-unique-only", matchedCells: 1 });
+  assert.deepEqual(inspectSpreadsheetPasteDestinations(identityRows, identityColumns, identityKeys, [], true),
+    identityStop("no-target"));
+  assert.deepEqual(inspectSpreadsheetPasteDestinations(identityRows, identityColumns, identityKeys, [identityCell], false, identityKeys),
+    identityStop("unproved-destination"));
+  for (const [keys, columns] of [
+    [[], identityColumns],
+    [["id", "team"], identityColumns],
+    [["team", "team"], identityColumns],
+    [["team"], identityColumns],
+    [identityKeys, identityColumns.map(c => c.name === "id" ? { ...c, pk: 3 } : c)],
+    [identityKeys, identityColumns.map(c => c.name === "id" ? { ...c, pk: 1 } : c)],
+    [identityKeys, identityColumns.map(c => c.name === "id" ? { ...c, generated: true } : c)],
+    [identityKeys, [...identityColumns, { name: "TITLE", pk: 0, editable: true }]],
+    [identityKeys, [...identityColumns, { name: "", pk: 0, editable: true }]],
+    [identityKeys, [...identityColumns, { name: "bad\0name", pk: 0, editable: true }]],
+    [identityKeys, [...identityColumns, { name: "bad", pk: NaN, editable: true }]],
+  ]) {
+    assert.deepEqual(inspectSpreadsheetPasteDestinations(identityRows, columns, keys, [identityCell], true, keys),
+      identityStop("unproved-key-metadata"));
+  }
+});
+
+test("MIG-0737 U01 paste destination diagnostic: complete own finite key values and unique visible wire tuples", () => {
+  for (const value of [undefined, null, "", "  ", "a\0b", true, false, {}, [], 1.5,
+    NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    const rows = [identityRows[0], { ...identityRows[1], id: value }];
+    assert.deepEqual(inspectSpreadsheetPasteDestinations(rows, identityColumns, identityKeys, [identityCell], true, identityKeys),
+      identityStop("unproved-row-identity"));
+  }
+  const inherited = Object.assign(Object.create({ id: "2" }), { team: "b", title: "x" });
+  for (const row of [inherited, { team: "b", title: "x" }, null, []]) {
+    assert.deepEqual(inspectSpreadsheetPasteDestinations([identityRows[0], row], identityColumns, identityKeys, [identityCell], true, identityKeys),
+      identityStop("unproved-row-identity"));
+  }
+  for (const id of ["2", 2]) {
+    const rows = [identityRows[0], { ...identityRows[1], team: "a,1", id }];
+    assert.deepEqual(inspectSpreadsheetPasteDestinations(rows, identityColumns, identityKeys, [identityCell], true, identityKeys),
+      identityStop("duplicate-visible-key"));
+  }
+  const ownProto = Object.fromEntries([["__proto__", "key"], ["title", "x"]]);
+  assert.deepEqual(inspectSpreadsheetPasteDestinations([ownProto],
+    [{ name: "__proto__", pk: 1, editable: false }, { name: "title", pk: 0, editable: true }],
+    ["__proto__"], [identityCell], true, ["__proto__"]), { kind: "visible-wire-unique-only", matchedCells: 1 });
+  for (const value of [0, -1, Number.MAX_SAFE_INTEGER, "001", "日本語", " a "]) {
+    const rows = [identityRows[0], { ...identityRows[1], id: value }];
+    assert.deepEqual(inspectSpreadsheetPasteDestinations(rows, identityColumns, identityKeys, [identityCell], true, identityKeys),
+      { kind: "visible-wire-unique-only", matchedCells: 1 });
+  }
+});
+
+test("MIG-0737 U01 paste destination diagnostic: retains plan order, refuses duplicate or unavailable cells", () => {
+  const duplicatePlan = planSpreadsheetClipboardPaste("", [["title", "TITLE"], ["one", "two"]],
+    identityColumns, { row: 0, col: 2 }, identityRows.length, true);
+  assert.equal(duplicatePlan.hasDuplicateTargets, true);
+  const planBefore = JSON.stringify(duplicatePlan);
+  assert.deepEqual(inspectSpreadsheetPasteDestinations(identityRows, identityColumns, identityKeys, duplicatePlan.cells, true, identityKeys),
+    identityStop("duplicate-destination"));
+  assert.equal(JSON.stringify(duplicatePlan), planBefore);
+  const cells = Object.freeze([identityCell, Object.freeze({ rowIndex: 0, column: "note", value: null }),
+    Object.freeze({ rowIndex: 1, column: "title", value: "other" })]);
+  const before = JSON.stringify([identityRows, identityColumns, cells]);
+  const diagnostic = inspectSpreadsheetPasteDestinations(identityRows, identityColumns, identityKeys, cells, true, identityKeys);
+  assert.deepEqual(diagnostic, { kind: "visible-wire-unique-only", matchedCells: 3 });
+  assert.equal(JSON.stringify([identityRows, identityColumns, cells]), before);
+  for (const cell of [
+    { ...identityCell, rowIndex: -1 }, { ...identityCell, rowIndex: 2 },
+    { ...identityCell, rowIndex: 0.5 }, { ...identityCell, rowIndex: NaN },
+    { ...identityCell, column: "team" }, { ...identityCell, column: "id" },
+    { ...identityCell, column: "locked" }, { ...identityCell, column: "generated" },
+    { ...identityCell, column: "unknown" }, { ...identityCell, value: 1 },
+  ]) {
+    assert.deepEqual(inspectSpreadsheetPasteDestinations(identityRows, identityColumns, identityKeys, [identityCell, cell], true, identityKeys),
+      identityStop("unproved-destination"));
+  }
+  const rows = [{ team: "a", id: 1 }, identityRows[1]];
+  assert.deepEqual(inspectSpreadsheetPasteDestinations(rows, identityColumns, identityKeys, [identityCell], true, identityKeys),
+    identityStop("unproved-destination"));
+  // Distinct strings can still be aliases under DB affinity/collation. This is
+  // explicitly only a visible-wire diagnostic, never an authoritative row key.
+  assert.deepEqual(inspectSpreadsheetPasteDestinations(
+    [{ team: "a", id: "1", title: "x" }, { team: "a", id: "01", title: "y" }],
+    identityColumns, identityKeys, [{ ...identityCell }, { ...identityCell, rowIndex: 1 }], true, identityKeys),
+    { kind: "visible-wire-unique-only", matchedCells: 2 });
 });

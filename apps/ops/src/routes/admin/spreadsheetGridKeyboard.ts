@@ -175,3 +175,81 @@ export function planSpreadsheetClipboardPaste(
   }
   return { kind: "tabular", cells, hasDuplicateTargets };
 }
+
+type PasteDestinationDiagnostic = {
+  kind: "no-target" | "unproved-key-metadata" | "unproved-key-visibility" |
+    "unproved-row-identity" | "duplicate-visible-key" | "unproved-destination" |
+    "duplicate-destination" | "visible-wire-unique-only";
+  matchedCells: number;
+};
+
+/**
+ * Inspect only a single displayed snapshot. The future caller must obtain
+ * unmaskedKeyNames from a verified read contract, not infer it from the
+ * editable flag. The current DTO cannot establish that evidence on its own.
+ * No key values or write payloads leave this helper. String tuple equality
+ * does not establish SQLite affinity/collation identity, current page/authority
+ * or server-side CAS. Even the successful diagnostic is NOT dispatchable.
+ */
+export function inspectSpreadsheetPasteDestinations(
+  rows: ReadonlyArray<Record<string, unknown>>,
+  columns: ReadonlyArray<PasteColumn>,
+  primaryKeys: ReadonlyArray<string>,
+  cells: ReadonlyArray<PasteCell>,
+  tableEditable: boolean,
+  unmaskedKeyNames: ReadonlyArray<string> | null = null,
+): PasteDestinationDiagnostic {
+  const stop = (kind: PasteDestinationDiagnostic["kind"]): PasteDestinationDiagnostic =>
+    ({ kind, matchedCells: 0 });
+  if (cells.length === 0) return stop("no-target");
+  if (!tableEditable) return stop("unproved-destination");
+  const names = new Set<string>();
+  for (const column of columns) {
+    if (typeof column.name !== "string" || !column.name.trim() ||
+        column.name.includes("\0") || !Number.isSafeInteger(column.pk) || column.pk < 0 ||
+        names.has(column.name.toLowerCase())) return stop("unproved-key-metadata");
+    names.add(column.name.toLowerCase());
+  }
+  const pkMeta = columns.filter(column => column.pk > 0).sort((a, b) => a.pk - b.pk);
+  if (primaryKeys.length === 0 || pkMeta.length !== primaryKeys.length ||
+      pkMeta.some((column, i) => column.pk !== i + 1 || column.name !== primaryKeys[i] ||
+        column.generated === true)) return stop("unproved-key-metadata");
+  if (unmaskedKeyNames === null || unmaskedKeyNames.length !== primaryKeys.length ||
+      new Set(unmaskedKeyNames).size !== primaryKeys.length ||
+      primaryKeys.some(name => !unmaskedKeyNames.includes(name))) return stop("unproved-key-visibility");
+
+  const tuples: string[][] = [];
+  const identities = new Set<string>();
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return stop("unproved-row-identity");
+    const parts: string[] = [];
+    for (const key of primaryKeys) {
+      if (!Object.hasOwn(row, key)) return stop("unproved-row-identity");
+      const value = row[key];
+      if (typeof value !== "string" && (typeof value !== "number" || !Number.isSafeInteger(value))) {
+        return stop("unproved-row-identity");
+      }
+      const text = String(value);
+      if (!text.trim() || text.includes("\0")) return stop("unproved-row-identity");
+      parts.push(text);
+    }
+    const identity = JSON.stringify(parts);
+    if (identities.has(identity)) return stop("duplicate-visible-key");
+    identities.add(identity);
+    tuples.push(parts);
+  }
+
+  const destinations = new Set<string>();
+  const columnByName = new Map(columns.map(column => [column.name, column]));
+  for (const cell of cells) {
+    const column = columnByName.get(cell.column);
+    if (!Number.isSafeInteger(cell.rowIndex) || cell.rowIndex < 0 || cell.rowIndex >= rows.length ||
+        !column || column.pk !== 0 || column.editable !== true || column.generated ||
+        !Object.hasOwn(rows[cell.rowIndex], cell.column) ||
+        !(typeof cell.value === "string" || cell.value === null)) return stop("unproved-destination");
+    const destination = JSON.stringify([tuples[cell.rowIndex], cell.column]);
+    if (destinations.has(destination)) return stop("duplicate-destination");
+    destinations.add(destination);
+  }
+  return { kind: "visible-wire-unique-only", matchedCells: cells.length };
+}
