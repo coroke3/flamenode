@@ -384,6 +384,33 @@ function strictD1BatchStatements(statements, descriptors, message) {
   return wrapped;
 }
 
+// D1 all/run and batch are successful only with positive result receipts.
+// HTTP/Promise fulfillment alone is not evidence of completed database work.
+function validateD1TraceResult(request, result) {
+  const fail = () => { throw Error("invalid or unsuccessful D1 trace result"); };
+  const ownValue = (obj, key) => {
+    const d = Object.getOwnPropertyDescriptor(obj, key);
+    if (!d || !Object.hasOwn(d, "value")) return fail();
+    return d.value;
+  };
+  const receipt = (value, requireRows = false) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value) ||
+        ![Object.prototype, null].includes(Object.getPrototypeOf(value)) ||
+        ownValue(value, "success") !== true) return fail();
+    const error = Object.getOwnPropertyDescriptor(value, "error");
+    if (error && (!Object.hasOwn(error, "value") || error.value != null)) return fail();
+    if (requireRows || Object.hasOwn(value, "results")) {
+      if (!Array.isArray(ownValue(value, "results"))) return fail();
+    }
+  };
+  if (request.op === "all" || request.op === "run") {
+    receipt(result, request.op === "all");
+  } else if (request.op === "batch") {
+    if (!Array.isArray(result) || result.length !== request.statements.length) return fail();
+    for (let i = 0; i < request.statements.length; i++) receipt(ownValue(result, String(i)));
+  }
+}
+
 /**
  * MIG-0610 T00a: strict, deterministic D1 trace replay primitive.
  * A caller must record traces from the SAME seeded synthetic job independently.
@@ -425,9 +452,11 @@ export function createStrictD1TraceReplay(trace) {
         encoded(item.request) !== encoded(signature)) {
       return reject("D1 replay trace mismatch at step " + cursor);
     }
-    cursor++;
+    validateD1TraceResult(signature, item.result);
     // No trace result may be mutated by a consumer and reused as a future response.
-    return structuredClone(item.result);
+    const result = structuredClone(item.result);
+    cursor++;
+    return result;
   });
   const prepared = (sql, values = []) => {
     if (typeof sql !== "string" || !sql) return reject("invalid D1 replay SQL");
@@ -513,7 +542,10 @@ export function createStrictD1TraceRecorder(realDb) {
     }
     return Promise.resolve(operation).then(result => {
       try {
-        entry.result = structuredClone(result);
+        validateD1TraceResult(entry.request, result);
+        const savedResult = structuredClone(result);
+        validateD1TraceResult(entry.request, savedResult);
+        entry.result = savedResult;
         return result;
       } catch (error) {
         failed = true;

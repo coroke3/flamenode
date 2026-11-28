@@ -570,14 +570,14 @@ test("MIG-0610 T00b1: trace order follows D1 call dispatch even if responses set
   const a = recorder.db.prepare("SELECT 1").all();
   const b = recorder.db.prepare("SELECT 2").all();
   assert.throws(() => recorder.snapshot(), /incomplete/);
-  resolves[1][1]({ results: [2] });
-  resolves[0][1]({ results: [1] });
+  resolves[1][1]({ success: true, results: [2] });
+  resolves[0][1]({ success: true, results: [1] });
   await Promise.all([a, b]);
   const trace = recorder.snapshot();
   assert.deepEqual(trace.map(t => t.request.sql), ["SELECT 1", "SELECT 2"]);
   const replay = createStrictD1TraceReplay(trace);
-  assert.deepEqual(await replay.db.prepare("SELECT 1").all(), { results: [1] });
-  assert.deepEqual(await replay.db.prepare("SELECT 2").all(), { results: [2] });
+  assert.deepEqual(await replay.db.prepare("SELECT 1").all(), { success: true, results: [1] });
+  assert.deepEqual(await replay.db.prepare("SELECT 2").all(), { success: true, results: [2] });
   replay.assertExhausted();
 });
 
@@ -681,14 +681,14 @@ test("MIG-0610 T00: prepared statement identity is private and malformed batches
     }),
     async batch(stmts) {
       providerCalls.push("batch");
-      return Promise.all(stmts.map(s => s.first()));
+      return Promise.all(stmts.map(async s => ({ success: true, ...await s.first() })));
     },
     async exec() { return {}; },
   };
   const one = { sql: "SELECT 1", binds: [] };
   const two = { sql: "SELECT 2", binds: [] };
   const batchEntry = { request: { op: "batch", statements: [one, two, one] },
-    result: [{ sql: one.sql }, { sql: two.sql }, { sql: one.sql }] };
+    result: [{ success: true, sql: one.sql }, { success: true, sql: two.sql }, { success: true, sql: one.sql }] };
   const firstEntry = { request: { op: "first", ...one, args: [] }, result: { sql: one.sql } };
 
   const replay = createStrictD1TraceReplay([firstEntry]);
@@ -755,4 +755,70 @@ test("MIG-0610 T00: prepared statement identity is private and malformed batches
   const roundTrip = createStrictD1TraceReplay(good.snapshot());
   assert.deepEqual(await roundTrip.db.batch(ordered(roundTrip.db)), batchEntry.result);
   roundTrip.assertExhausted();
+});
+
+
+test("MIG-0610 T00: unsuccessful or malformed D1 result receipts invalidate recording and replay", async () => {
+  const one = { sql: "SELECT 1", binds: [] };
+  const two = { sql: "SELECT 2", binds: [] };
+  const requestFor = op => op === "batch"
+    ? { op, statements: [one, two] }
+    : { op, ...one, args: [] };
+  const invoke = (db, op) => op === "batch"
+    ? db.batch([db.prepare(one.sql), db.prepare(two.sql)])
+    : db.prepare(one.sql)[op]();
+  const ok = { success: true, results: [], meta: { changes: 0 } };
+  const validFirst = { request: { op: "first", ...one, args: [] }, result: 1 };
+  let calls = 0;
+  const makeProvider = result => ({
+    prepare: () => ({
+      async first() { calls++; return 1; },
+      async all() { calls++; return result; },
+      async run() { calls++; return result; },
+    }),
+    async batch() { calls++; return result; },
+    async exec() { return {}; },
+  });
+  const bad = [null, false, {}, [], { success: false, results: [] },
+    { success: "true", results: [] }, { success: 1, results: [] },
+    { success: true, results: [], error: "fixture failed" }, { success: true, results: null }];
+  const cases = [
+    ...["all", "run"].flatMap(op => bad.map(result => [op, result])),
+    ["all", { success: true }],
+    ...[null, [], [ok], [ok, ok, ok], [ok, ,], [ok, null], [ok, {}],
+      [ok, { success: false }], [ok, { success: true, results: false }]].map(result => ["batch", result]),
+  ];
+  for (const [op, result] of cases) {
+    const rec = createStrictD1TraceRecorder(makeProvider(result));
+    const before = calls;
+    await assert.rejects(async () => invoke(rec.db, op), /invalid or unsuccessful D1 trace result/);
+    assert.equal(calls, before + 1, "provider did return the bad receipt");
+    assert.throws(() => rec.snapshot(), /incomplete or failed/);
+    await assert.rejects(async () => rec.db.prepare(one.sql).first(), /already invalid/);
+    assert.equal(calls, before + 1, "invalid recording must not dispatch again");
+
+    const replay = createStrictD1TraceReplay([{ request: requestFor(op), result }, validFirst]);
+    await assert.rejects(async () => invoke(replay.db, op), /invalid or unsuccessful D1 trace result/);
+    assert.equal(replay.consumed(), 0);
+    await assert.rejects(async () => replay.db.prepare(one.sql).first(), /invalidated/);
+    assert.throws(() => replay.assertExhausted(), /invalidated/);
+  }
+  let getterCalls = 0;
+  const accessor = { results: [], get success() { getterCalls++; return true; } };
+  const accessorBatch = [ok, ok];
+  Object.defineProperty(accessorBatch, "1", { get() { getterCalls++; return ok; } });
+  for (const [op, result] of [["all", accessor], ["batch", accessorBatch]]) {
+    const rec = createStrictD1TraceRecorder(makeProvider(result));
+    await assert.rejects(async () => invoke(rec.db, op), /invalid or unsuccessful D1 trace result/);
+    assert.throws(() => rec.snapshot(), /incomplete or failed/);
+  }
+  assert.equal(getterCalls, 0, "receipt validation does not invoke accessors");
+  for (const [op, result] of [["all", ok], ["run", ok], ["run", { success: true, meta: { changes: 1 } }],
+    ["batch", [ok, { success: true, meta: { changes: 1 } }]]]) {
+    const rec = createStrictD1TraceRecorder(makeProvider(result));
+    assert.deepEqual(await invoke(rec.db, op), result);
+    const replay = createStrictD1TraceReplay(rec.snapshot());
+    assert.deepEqual(await invoke(replay.db, op), result);
+    replay.assertExhausted();
+  }
 });
