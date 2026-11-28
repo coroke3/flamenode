@@ -335,6 +335,8 @@ if (runUnderRootTsx(import.meta.url)) {
     const branches = [
       { name: "static", staticOnly: true, playlist: true, reads: 0 },
       { name: "anonymous", playlist: true, reads: 0 },
+      { name: "session-unavailable", token: "tok-alice", noDb: true, reads: 0 },
+      { name: "missing-user-row", token: "tok-alice", missingUser: true, reads: 2 },
       { name: "authenticated", token: "tok-alice", playlist: true, reads: 3 },
       { name: "banned", token: "tok-banned", reads: 2 },
       { name: "editor", token: "tok-alice", editor: true, reads: 3 },
@@ -347,6 +349,7 @@ if (runUnderRootTsx(import.meta.url)) {
         try {
           env.PUBLIC_VISIBILITY_GUARD_MODE = "enforce";
           if (branch.staticOnly) env.FORCE_STATIC_ONLY = "1";
+          if (branch.noDb) env.DB = undefined;
           let epoch = '"epoch-1"';
           const setManifest = (entityId = null) => {
             epoch = entityId ? '"epoch-2"' : '"epoch-1"';
@@ -380,6 +383,20 @@ if (runUnderRootTsx(import.meta.url)) {
             if (final && scenario === "head-empty") return { etag: "" };
             return { etag: epoch };
           };
+          if (branch.missingUser) {
+            const prepare = env.DB.prepare.bind(env.DB);
+            env.DB.prepare = sql => {
+              const stmt = prepare(sql);
+              if (!String(sql).includes("AS video_json") || !String(sql).includes("AS user_json")) return stmt;
+              const bind = stmt.bind.bind(stmt);
+              stmt.bind = (...args) => {
+                const bound = bind(...args);
+                bound.first = async () => ({ video_json: null, user_json: null });
+                return bound;
+              };
+              return stmt;
+            };
+          }
           if (branch.failure) {
             const prepare = env.DB.prepare.bind(env.DB);
             env.DB.prepare = sql => {
@@ -410,7 +427,8 @@ if (runUnderRootTsx(import.meta.url)) {
             if (branch.editor) assert.deepEqual(dto.editablePublicChapters.map(c => c.id), ["chap-pub"], label);
             if (branch.name === "authenticated") assert.equal(dto.privateChapters.length, 1, label);
             if (branch.name === "banned") assert.equal(dto.isBanned, true, label);
-            if (branch.failure) assert.equal(dto.authUnavailable, true, label);
+            if (branch.failure || branch.noDb) assert.equal(dto.authUnavailable, true, label);
+            if (branch.missingUser) assert.equal(dto.loggedIn, false, label);
           } else {
             assert.equal(response.headers.get("Retry-After"), "3", label);
             assert.deepEqual(JSON.parse(text), { error: "viewer_overlay_unavailable" }, label);
@@ -472,6 +490,103 @@ if (runUnderRootTsx(import.meta.url)) {
           }
         }
       } finally { sqlite.close(); }
+    }
+  });
+
+
+  test("SEC-712 RH-031: rejected async serialization retains the prior DB catch semantics", async () => {
+    for (const [token, loggedIn] of [["tok-alice", true], ["tok-banned", false]]) {
+      const { env, bucket, d1, sqlite } = setupTestEnv();
+      const manifestKey = "visibility/blocked-entities.v1.json";
+      const originalStringify = JSON.stringify;
+      let injected = 0;
+      let heads = 0;
+      try {
+        env.PUBLIC_VISIBILITY_GUARD_MODE = "enforce";
+        bucket.setRaw(manifestKey, { etag: '"epoch-1"', data: originalStringify({
+          schema_version: 1, revision: 1, generated_at: 1700000000, entities: [],
+        }) });
+        bucket.head = async key => {
+          assert.equal(key, manifestKey);
+          heads += 1;
+          return { etag: '"epoch-1"' };
+        };
+        JSON.stringify = function(value, replacer, space) {
+          if (!injected && value?.loggedIn === true && value.authUnavailable === false &&
+              Array.isArray(value.privateChapters) && Array.isArray(value.playlistItems)) {
+            injected += 1;
+            throw new Error("synthetic response serialization failure");
+          }
+          return originalStringify.call(JSON, value, replacer, space);
+        };
+        const res = await app.request("/api/videos/vid-pub/viewer-overlay", {
+          headers: { cookie: "authjs.session-token=" + token },
+        }, env);
+        const dto = await res.json();
+        assert.equal(injected, 1);
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get("Cache-Control"), "private, no-store, no-cache, must-revalidate");
+        assert.equal(VideoViewerOverlayResponseSchema.safeParse(dto).success, true);
+        assert.equal(dto.authUnavailable, true);
+        assert.equal(dto.loggedIn, loggedIn);
+        assert.deepEqual(dto.privateChapters, []);
+        assert.deepEqual(dto.editablePublicChapters, []);
+        assert.equal(heads, 1, "only serialized degraded response needs final HEAD");
+        assert.ok(d1.stats.statements <= 3);
+        assert.equal(d1.stats.writes, 0);
+      } finally {
+        JSON.stringify = originalStringify;
+        sqlite.close();
+      }
+    }
+  });
+
+  test("SEC-712 RH-031: guard modes and bounded GET-only finalization retain operation counts", async () => {
+    const manifestKey = "visibility/blocked-entities.v1.json";
+    const videoKey = "videos/vid-pub.json";
+    const playlistKey = "events/evt-1/playlist.v1.json";
+    for (const guard of ["off", "observe", "enforce"]) {
+      for (const drift of [false, true]) {
+        const { env, bucket, d1, sqlite } = setupTestEnv();
+        try {
+          env.PUBLIC_VISIBILITY_GUARD_MODE = guard;
+          env.FORCE_STATIC_ONLY = "1";
+          function setEpoch(revision) {
+            bucket.setRaw(manifestKey, { etag: '"epoch-' + revision + '"', data: JSON.stringify({
+              schema_version: 1, revision, generated_at: 1700000000,
+              entities: revision === 1 ? [] : [{entity_type:"video", entity_id:"vid-pub", fence_token:"fence-2", blocked_at:1700000001}],
+            }) });
+          }
+          setEpoch(1);
+          const trace = [];
+          const get = bucket.get.bind(bucket);
+          env.BUCKET = { async get(key) {
+            trace.push(key);
+            const object = await get(key);
+            if (!drift || key !== playlistKey || !object) return object;
+            return { ...object, async json() {
+              const data = await object.json();
+              setEpoch(2);
+              return data;
+            }};
+          }};
+          const res = await app.request("/api/videos/vid-pub/viewer-overlay?playlist=evt-1", {}, env);
+          const dto = await res.json();
+          const denied = guard === "enforce" && drift;
+          assert.equal(res.status, denied ? 503 : 200);
+          assert.deepEqual(trace, guard === "off" ? [videoKey, playlistKey]
+            : guard === "observe" ? [manifestKey, videoKey, manifestKey, playlistKey]
+            : [manifestKey, videoKey, manifestKey, playlistKey, manifestKey, manifestKey]);
+          assert.equal(res.headers.get("Cache-Control"), "private, no-store, no-cache, must-revalidate");
+          assert.equal(d1.stats.statements, 0);
+          assert.equal(d1.stats.writes, 0);
+          if (denied) assert.deepEqual(dto, {error:"viewer_overlay_unavailable"});
+          else {
+            assert.equal(dto.playlistItems.length, 2);
+            assert.equal(Object.hasOwn(dto, "manifestEtag"), false);
+          }
+        } finally { sqlite.close(); }
+      }
     }
   });
 

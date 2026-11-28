@@ -363,8 +363,9 @@ export function createVideoViewerOverlayRoutes(
 
     // Admission belongs to the primary video snapshot, not the later playlist
     // snapshot. A missing receipt in enforce mode is never an allowed fallback.
+    const admissionEtag = snapshot.manifestEtag;
     const verifyAdmission = resolveGuardMode(c.env.PUBLIC_VISIBILITY_GUARD_MODE) === "enforce"
-      ? () => revalidatePublicSnapshotManifest(c.env.BUCKET, snapshot.manifestEtag)
+      ? () => revalidatePublicSnapshotManifest(c.env.BUCKET, admissionEtag)
       : null;
     const finalizeOverlay = (body: VideoViewerOverlayDto) =>
       boundedOverlayResponse(c, body, verifyAdmission);
@@ -394,12 +395,12 @@ export function createVideoViewerOverlayRoutes(
 
     const operationMode = await resolvePublicOperationMode(c.env, { allowD1: false });
     if (!isLiveApiEnabled(operationMode)) {
-      return finalizeOverlay(emptyOverlay(publicPlaylist));
+      return await finalizeOverlay(emptyOverlay(publicPlaylist));
     }
 
     await resolveSession(c, async () => {});
     if (c.get("sessionState") === "unavailable") {
-      return finalizeOverlay({
+      return await finalizeOverlay({
         ...emptyOverlay(publicPlaylist),
         authUnavailable: true,
       });
@@ -407,14 +408,14 @@ export function createVideoViewerOverlayRoutes(
 
     const viewer = c.get("user");
     if (!viewer) {
-      return finalizeOverlay(emptyOverlay(publicPlaylist));
+      return await finalizeOverlay(emptyOverlay(publicPlaylist));
     }
 
     // CURRENT getCurrentUserContext: the user row (terms) and the approved linked X ids are read for
     // every signed-in viewer, banned included; a failed read is "auth unavailable" (signed out shape).
     const authUnavailable = () =>
       finalizeOverlay({ ...emptyOverlay(publicPlaylist), authUnavailable: true });
-    if (!c.env.DB) return authUnavailable();
+    if (!c.env.DB) return await authUnavailable();
 
     let degraded: Pick<
       VideoViewerOverlayDto,
@@ -464,10 +465,10 @@ SELECT
       } catch {
         // Do not forward bound SQL parameters or nested provider exceptions to logs.
         logViewerOverlayProviderError("viewer read");
-        return authUnavailable();
+        return await authUnavailable();
       }
       // CURRENT: a session whose user row is gone is signed out.
-      if (!row1?.user_json) return finalizeOverlay(emptyOverlay(publicPlaylist));
+      if (!row1?.user_json) return await finalizeOverlay(emptyOverlay(publicPlaylist));
 
       const userData = JSON.parse(row1.user_json) as Record<string, unknown>;
       const isTosAccepted = userData.is_tos_accepted === 1;
@@ -499,7 +500,7 @@ SELECT
       const viewerCanWriteChapters = viewerXApproved && isTosAccepted && !termsReacceptRequired && viewer.is_banned !== 1;
 
       if (viewer.is_banned === 1) {
-        return finalizeOverlay({
+        return await finalizeOverlay({
           ...emptyOverlay(publicPlaylist),
           loggedIn: true,
           isBanned: true,
@@ -725,13 +726,13 @@ SELECT
       // Notes must be complete when offered for PUT. If the response would
       // exceed S2's 64KiB limit, fail closed instead of truncating any note,
       // returning a partially usable editor, or serializing an oversized body.
-      return finalizeOverlay(result);
+      return await finalizeOverlay(result);
     } catch {
       // The degraded response is intentionally stable regardless of provider detail.
       logViewerOverlayProviderError("db read");
-      if (!degraded) return authUnavailable();
+      if (!degraded) return await authUnavailable();
       // CURRENT: the viewer is known, the overlay read failed.
-      return finalizeOverlay({
+      return await finalizeOverlay({
         ...emptyOverlay(publicPlaylist),
         loggedIn: true,
         authUnavailable: true,
