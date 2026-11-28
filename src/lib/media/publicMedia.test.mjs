@@ -11,6 +11,7 @@ import {
   PUBLIC_MEDIA_CACHE_CONTROL,
   clearPublicMediaAccessCacheForTest,
   servePublicMedia,
+  getMediaByteCacheKey,
 } from "./publicMedia.ts";
 
 beforeEach(() => clearPublicMediaAccessCacheForTest());
@@ -86,6 +87,8 @@ async function requestMedia({
   contentType = "image/webp",
   size = 128,
   request,
+  body = new Uint8Array([1, 2, 3]),
+  etag = '"etag"',
 }) {
   const state = { prepares: 0, gets: 0, bindings: null };
   const env = {
@@ -110,8 +113,8 @@ async function requestMedia({
         state.gets += 1;
         return {
           size,
-          body: new Uint8Array([1, 2, 3]),
-          httpEtag: '"etag"',
+          body,
+          httpEtag: etag,
           httpMetadata: { contentType },
         };
       },
@@ -338,7 +341,7 @@ test("Cache APIはD1の再判定後だけR2 byteを再利用しno-storeを返す
     assert.equal(first.state.gets, 1);
     assert.deepEqual(
       [...store.keys()],
-      [`https://example.test/api/media/${key}`],
+      [`https://example.test/_flamenode_internal/media-cache-v2/public/${Buffer.from(key, "utf16le").swap16().toString("hex")}`],
     );
 
     // D1は毎回検証し、R2だけをCache APIから再利用する
@@ -496,6 +499,73 @@ test("CURRENT Cache API ignores poisoned statuses/MIME/size and strips response 
     assert.equal(conditional.state.gets, 0);
     assert.equal(conditional.response.headers.get("cache-control"), "no-store");
     assert.equal(conditional.response.headers.get("set-cookie"), null);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});
+
+
+test("RH-023: v2 byte-cache identity is lossless and never reuses legacy paths", () => {
+  const req = new Request("https://example.test/api/media/x?b=1");
+  const keys = ["video-icons/x/a.png", "video-icons/x/./a.png", "video-icons/x//a.png",
+    "video-icons/x/%2F.png", "video-icons/x/%2e/a.png", "video-icons/x/a?b#c.png",
+    "video-icons/x/é.png", "video-icons/x/e\u0301.png", "video-icons/x/😀.png",
+    "video-icons/x/\ud800.png", "video-icons/x/\ufffd.png"];
+  const urls = [];
+  for (const kind of ["public", "slot"]) {
+    for (const key of keys) {
+      const url = getMediaByteCacheKey(req, key, kind).url;
+      assert.equal(url, `https://example.test/_flamenode_internal/media-cache-v2/${kind}/${Buffer.from(key, "utf16le").swap16().toString("hex")}`);
+      assert.equal(getMediaByteCacheKey(new Request("https://example.test/else?b=2"), key, kind).url, url);
+      urls.push(url);
+    }
+  }
+  assert.equal(new Set(urls).size, urls.length);
+  assert.ok(getMediaByteCacheKey(req, "x".repeat(1024), "public"));
+  assert.equal(getMediaByteCacheKey(req, "x".repeat(1025), "public"), null);
+});
+
+test("RH-023: distinct raw keys cannot share bytes or ETags after revocation", async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  const store = new Map();
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: { default: {
+      async match(req) {
+        const entry = store.get(req.url);
+        return entry ? new Response(entry.body, { headers: entry.headers }) : null;
+      },
+      async put(req, res) {
+        store.set(req.url, { body: await res.arrayBuffer(), headers: new Headers(res.headers) });
+      },
+    } },
+  });
+  try {
+    const a = "video-icons/x/a.png", b = "video-icons/x/./a.png";
+    const request = (key, etag) => new Request("https://example.test/api/media/" + encodeURIComponent(key),
+      { headers: etag ? { "If-None-Match": etag } : {} });
+    // Seed a stale legacy path to prove it is not reused even for a normal key.
+    store.set("https://example.test/api/media/" + a, { body: Uint8Array.of(9), headers: { "content-type": "image/webp", etag: '"b"' } });
+    const warm = await requestMedia({ key: b, allowed: true, request: request(b), body: Uint8Array.of(2), etag: '"b"' });
+    assert.equal(warm.response.status, 200);
+    assert.equal(warm.state.gets, 1);
+    assert.deepEqual([...new Uint8Array(await warm.response.arrayBuffer())], [2]);
+    const denied = await requestMedia({ key: b, allowed: false, request: request(b, '"b"') });
+    assert.equal(denied.response.status, 404);
+    assert.equal(denied.state.gets, 0);
+    const fresh = await requestMedia({ key: a, allowed: true, request: request(a, '"b"'), body: Uint8Array.of(1), etag: '"a"' });
+    assert.equal(fresh.response.status, 200);
+    assert.equal(fresh.state.prepares, 1);
+    assert.equal(fresh.state.gets, 1);
+    assert.equal(fresh.response.headers.get("etag"), '"a"');
+    assert.equal(fresh.response.headers.get("cache-control"), "no-store");
+    assert.deepEqual([...new Uint8Array(await fresh.response.arrayBuffer())], [1]);
+    const hit = await requestMedia({ key: a, allowed: true, request: request(a, '"a"') });
+    assert.equal(hit.response.status, 304);
+    assert.equal(hit.state.gets, 0);
+    assert.equal(hit.state.prepares, 1);
+    assert.equal(store.size, 3);
   } finally {
     if (previous) Object.defineProperty(globalThis, "caches", previous);
     else delete globalThis.caches;

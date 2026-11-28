@@ -7,6 +7,7 @@ import {
 } from "@flamenode/domain/slots/slotIdentity";
 import {
   getPublicMediaNamespace,
+  getMediaByteCacheKey,
   isPublicMediaObjectSafe,
   MAX_PUBLIC_MEDIA_BYTES,
   normalizePublicMediaContentType,
@@ -227,12 +228,7 @@ export async function serveSlotSubmissionIconRow(
     "default" in caches
       ? (caches as unknown as { default: Cache }).default
       : null;
-  const encodedR2Key = r2Key.split("/").map(encodeURIComponent).join("/");
-  const cacheKey = cache && request
-    ? new Request(`${new URL(request.url).origin}/slot-icon/${encodedR2Key}`, {
-        method: "GET",
-      })
-    : null;
+  const cacheKey = cache ? getMediaByteCacheKey(request, r2Key, "slot") : null;
 
   if (cache && cacheKey) {
     try {

@@ -170,17 +170,21 @@ function resolveWaitUntil(): ((promise: Promise<unknown>) => void) | null {
   }
 }
 
-function getMediaCacheKey(
+export function getMediaByteCacheKey(
   request: Request | undefined,
   rawKey: string,
+  kind: "public" | "slot",
 ): Request | null {
-  if (!request) return null;
+  if (!request || !rawKey || rawKey.length > 1024) return null;
   try {
     const url = new URL(request.url);
-    // Keep the request's real zone hostname, but drop cache-buster query strings.
-    const encodedKey = rawKey.split("/").map(encodeURIComponent).join("/");
-    const normalizedUrl = `${url.origin}/api/media/${encodedKey}`;
-    return new Request(normalizedUrl, { method: "GET" });
+    // Encode exact UTF-16 units into a URL-normalization-safe alphabet. Never
+    // reuse legacy path-based cache entries or change the ACL/R2 raw key.
+    let encodedKey = "";
+    for (let i = 0; i < rawKey.length; i++) {
+      encodedKey += rawKey.charCodeAt(i).toString(16).padStart(4, "0");
+    }
+    return new Request(`${url.origin}/_flamenode_internal/media-cache-v2/${kind}/${encodedKey}`, { method: "GET" });
   } catch {
     return null;
   }
@@ -199,7 +203,7 @@ async function getCachedPublicMediaResponse(
 ): Promise<Response | null> {
   if (!isValidPublicMediaKey(rawKey)) return null;
   const cache = getEdgeCache();
-  const cacheKey = getMediaCacheKey(request, rawKey);
+  const cacheKey = getMediaByteCacheKey(request, rawKey, "public");
   if (!cache || !cacheKey) return null;
 
   try {
@@ -282,7 +286,7 @@ export async function servePublicMedia(
 
   const ifNoneMatch = request?.headers.get("If-None-Match");
   const cache = getEdgeCache();
-  const cacheKey = getMediaCacheKey(request, rawKey);
+  const cacheKey = getMediaByteCacheKey(request, rawKey, "public");
 
   // Access status is mutable. A cached 200 or 304 may NEVER bypass this read.
   const publicUrl = `/api/media/${rawKey}`;

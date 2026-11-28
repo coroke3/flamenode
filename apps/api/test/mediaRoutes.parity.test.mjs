@@ -580,3 +580,74 @@ test("private-video anonymous slot icon revocation: real SQLite joins and HTTP r
     sqlite.close();
   }
 });
+
+
+test("RH-023/RH-025: Hono isolates exact R2 keys and separate cache namespaces", async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  const store = new Map();
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: { default: {
+      async match(req) {
+        const entry = store.get(req.url);
+        return entry ? new Response(entry.body, { headers: entry.headers }) : null;
+      },
+      async put(req, res) {
+        store.set(req.url, { body: await res.arrayBuffer(), headers: new Headers(res.headers) });
+      },
+    } },
+  });
+  try {
+    const a = "video-icons/owner/icon.png", b = "video-icons/owner/./icon.png";
+    const slotA = SLOT, slotB = "slot_22222222-2222-4222-8222-222222222222";
+    let bPublic = true;
+    const { env, calls } = bindings();
+    env.DB.prepare = (sql) => {
+      calls.queries.push(sql);
+      return { bind: (...args) => ({ first: async () => {
+        if (sql.includes("FROM slots s")) {
+          const isB = args[0] === slotB;
+          return { ...validRow, creator_icon_url: "/api/media/" + (isB ? b : a),
+            event_visibility_status: !isB || bPublic ? "public" : "private" };
+        }
+        return args.includes(b) && !bPublic ? null : { allowed: 1 };
+      } }) };
+    };
+    env.BUCKET.get = async (key) => {
+      calls.objects.push(key);
+      assert.ok(key === a || key === b, "exact R2 key");
+      return { size: 1, body: Uint8Array.of(key === a ? 1 : 2), httpEtag: key === a ? '"a"' : '"b"',
+        httpMetadata: { contentType: "image/png" } };
+    };
+    const publicPath = key => "/api/media/" + encodeURIComponent(key);
+    const slotPath = id => "/api/media/slot-submission-icon/" + id;
+    for (const path of [publicPath(b), slotPath(slotB)]) {
+      const warm = await request(path, env);
+      assert.equal(warm.status, 200);
+      assert.deepEqual([...new Uint8Array(await warm.arrayBuffer())], [2]);
+    }
+    assert.deepEqual(calls.objects, [b, b]);
+    bPublic = false;
+    for (const path of [publicPath(b), slotPath(slotB)]) {
+      assert.equal((await request(path, env, { "If-None-Match": '"b"' })).status, 404);
+    }
+    assert.deepEqual(calls.objects, [b, b]);
+    for (const path of [publicPath(a), slotPath(slotA)]) {
+      const fresh = await request(path, env, { "If-None-Match": '"b"' });
+      assert.equal(fresh.status, 200);
+      assert.equal(fresh.headers.get("etag"), '"a"');
+      assert.equal(fresh.headers.get("cache-control"), "no-store");
+      assert.deepEqual([...new Uint8Array(await fresh.arrayBuffer())], [1]);
+    }
+    assert.deepEqual(calls.objects, [b, b, a, a]);
+    assert.equal((await request(publicPath(a), env, { "If-None-Match": '"a"' })).status, 304);
+    const hit = await request(slotPath(slotA), env);
+    assert.deepEqual([...new Uint8Array(await hit.arrayBuffer())], [1]);
+    assert.deepEqual(calls.objects, [b, b, a, a]);
+    assert.equal(calls.queries.length, 8);
+    assert.equal(store.size, 4);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});
