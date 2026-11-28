@@ -37,7 +37,7 @@ const csv = (preset = "public_staff") => ({
   }],
 });
 
-function setup({ user = ADMIN, fault, failQueue = false, failRouteDb = false, routeDbError, beforeTransferBatch } = {}) {
+function setup({ user = ADMIN, fault, failQueue = false, failRouteDb = false, routeDbError, beforeTransferBatch, actorPreload } = {}) {
   const { db, sqlite, stats } = createAdminD1();
   seedBase(sqlite);
   seedEvent(sqlite);
@@ -105,7 +105,9 @@ function setup({ user = ADMIN, fault, failQueue = false, failRouteDb = false, ro
   app.use("*", async (c, next) => {
     c.set("user", user);
     c.set("db", drizzle(c.env.DB, { schema }));
-    c.set("actorSnapshotJsonById", { [user.id]: JSON.stringify({ id: user.id, role: user.role }) });
+    if (actorPreload !== null) {
+      c.set("actorSnapshotJsonById", actorPreload ?? { [user.id]: JSON.stringify({ id: user.id, role: user.role }) });
+    }
     if (failRouteDb || routeDbError !== undefined) {
       // Inject directly at the route's context boundary. The pre-write fault
       // bypasses staffPreparationRead; the post-commit fault remains independent
@@ -549,6 +551,71 @@ test("SEC-933: mounted transfer mutation errors cannot impersonate trusted confi
         s.sqlite.close();
       }
     }
+  }
+});
+
+test("SEC-933: transfer reuses canonical same-request audit receipts and falls back for invalid or missing actor", async () => {
+  const actorJson = JSON.stringify({
+    discord_id: "d-1", discord_name: "Admin", x_user_id: null, x_name: null, icon_url: null,
+  });
+  const actorQuery = (sql) => /from\s+"user"\s+left\s+join\s+"x_users"/i.test(sql);
+  const settingsQuery = (sql) => /from\s+"system_settings"/i.test(sql);
+  const seedTarget = (s) => s.sqlite.exec(`
+    INSERT INTO x_users (id, x_name, approval_status) VALUES ('target_x', 'Target', 'approved');
+    INSERT INTO x_user_account_links (auth_user_id, x_user_id, link_role) VALUES ('admin-1', 'target_x', 'owner');
+    INSERT INTO event_staff (id, event_id, x_user_id, display_name, permission_preset, is_public, created_at, updated_at)
+      VALUES ('s-target', 'ev-1', 'target_x', 'Target', 'reviewer', 0, 1, 1);
+  `);
+  for (const user of [ADMIN, MEMBER]) {
+    let validReads;
+    for (const [label, actorPreload, fallback] of [
+      ["valid", { [user.id]: actorJson }, false],
+      ["invalid", { [user.id]: '{"id":"admin-1"}' }, true],
+      ["missing", null, true],
+      ["other actor", { "other-user": actorJson }, true],
+    ]) {
+      let s;
+      let preBatchReads;
+      s = setup({ user, actorPreload, beforeTransferBatch: () => { preBatchReads = s.stats.reads; } });
+      try {
+        seedTarget(s);
+        const statements = [];
+        const prepare = s.db.prepare;
+        s.db.prepare = (sql) => { statements.push(sql); return prepare(sql); };
+        const result = await s.send("POST", "/owner-transfer", transfer);
+        assert.equal(result.status, 200, label + ": " + await result.clone().text());
+        assert.deepEqual(await result.json(), { ok: true, pendingPublicReflection: true });
+        assert.equal(s.receipt.transferInterleavings, 1, label);
+        assert.equal(statements.filter(actorQuery).length, fallback ? 1 : 0, label);
+        assert.equal(statements.filter(settingsQuery).length, 0, label + " uses CostGuard settings");
+        if (!fallback) validReads = preBatchReads;
+        else assert.equal(preBatchReads, validReads + 1, label + " authoritative actor read");
+        const audits = s.sqlite.prepare("SELECT actor_user_id, actor_snapshot_json FROM audit_logs WHERE table_name='event_staff' ORDER BY target_id").all();
+        assert.equal(audits.length, 2, label);
+        for (const audit of audits) {
+          assert.equal(audit.actor_user_id, user.id, label);
+          assert.equal(audit.actor_snapshot_json, actorJson, label);
+        }
+      } finally {
+        s.sqlite.close();
+      }
+    }
+  }
+  const failing = setup({ actorPreload: null, fault: { match: actorQuery, error: new Error(CANARY) } });
+  try {
+    seedTarget(failing);
+    const before = failing.before();
+    await withThrowingDiagnostics(async ({ errors }) => {
+      const result = await failing.send("POST", "/owner-transfer", transfer);
+      assert.equal(result.status, 503);
+      assert.deepEqual(await result.json(), { ok: false, message: GENERIC });
+      assert.deepEqual(errors, [["[MIG-0654] owner transfer unavailable"]]);
+    });
+    assert.equal(failing.receipt.readFaults, 1);
+    assert.equal(failing.stats.batches, 0);
+    assert.deepEqual(failing.before(), before);
+  } finally {
+    failing.sqlite.close();
   }
 });
 

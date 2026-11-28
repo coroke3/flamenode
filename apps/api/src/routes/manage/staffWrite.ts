@@ -37,7 +37,7 @@ import { enqueueStaticRebuildMany } from "@flamenode/server-core/staticRebuild/e
 import type { AppEnv } from "../../env.ts";
 import { costGuardMiddleware } from "../../middleware/costGuard.ts";
 import { onlyMutating } from "../../middleware/writeOrigin.ts";
-import { BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "../admin/body.ts";
+import { auditPreloaded, BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "../admin/body.ts";
 import { canEditEvent, loadManageSnapshot } from "./access.ts";
 
 const VALID_EVENT_ID = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -353,6 +353,7 @@ export function registerStaffWriteRoutes(app: Hono<AppEnv>): void {
         reason: parsed.data.reason,
         confirmText: parsed.data.confirm_text,
         selfConfirmText: parsed.data.self_confirm_text,
+        preloaded: auditPreloaded(c),
       });
       await queueProjection(c, access, parsed.data.reason, false);
       return c.json({ ok: true, pendingPublicReflection: true }, 200);

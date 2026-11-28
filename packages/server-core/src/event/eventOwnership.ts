@@ -8,6 +8,7 @@ import {
   hasOwnerRoleLinkForXUser,
 } from "../auth/approvedX.ts";
 import { assertCondition, mutateWithAudit } from "../audit/mutate.ts";
+import type { PreloadedAuditContext } from "../audit/logger.ts";
 import type { WriteAuditLogInput } from "../audit/types.ts";
 import { generateId } from "../id.ts";
 import {
@@ -874,6 +875,8 @@ export async function transferEventOwnership(args: {
   reason: string;
   confirmText: string;
   selfConfirmText?: string | null;
+  /** Same-request audit receipts; omitted/invalid values retain strict D1 fallback. */
+  preloaded?: PreloadedAuditContext;
   context?: string | null;
   now?: number;
 }): Promise<{ transferRunId: string }> {
@@ -945,6 +948,7 @@ export async function transferEventOwnership(args: {
 
   try {
     await mutateWithAudit(args.db, {
+      preloaded: args.preloaded,
       preMutationAssertions: [args.db.run(assertCondition(sql`
         (SELECT COUNT(*) FROM event_staff
           WHERE event_id = ${args.eventId}
