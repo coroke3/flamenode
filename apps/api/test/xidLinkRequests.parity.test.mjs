@@ -61,8 +61,10 @@ import { atomicD1, seedChapterWorld } from "./support/chapterSeed.mjs";
 import {
   authorizeXIdLinkRequestReview,
   createXIdLinkRejectionRoutes,
+  createXIdLinkRejectionHostRoutes,
   xidLinkRequestReviewAuthorizationMiddleware,
 } from "../src/routes/xid/linkRequests.ts";
+import { xidWriteStack } from "../src/routes/xid/index.ts";
 
 test("SA-090/091 T08: review authorization allows admin and explicitly authorized approved-X staff only", async () => {
   const sqlite = createSqlite();
@@ -876,5 +878,137 @@ test("SA-091 one-read notification snapshot is renewed on retry and never execut
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM notification_outbox").get().count, 0);
   } finally {
     sqlite.close();
+  }
+});
+
+// Isolated candidate with the real origin/session/TOS/CostGuard/authorization
+// stack, core executor, notification builders, strict audit and wake chain.
+// This characterizes the still-over-budget path; it is NOT production-mounted
+// and is NOT a whole-endpoint S3 acceptance test.
+test("SA-091 guarded host real cookie reaches audit/outboxes and wakes only after commit", async () => {
+  const cases = [
+    { name: "administrator", user: "u_admin", status: 200, actor: null, reads: 5, commit: true },
+    { name: "staff different selected X", user: "u_multi", status: 200, actor: "x_staff", reads: 8, commit: true },
+    { name: "queue provider failure after commit", user: "u_admin", status: 200, actor: null, reads: 5, commit: true, wakeFault: true },
+    { name: "wake loader failure after commit", user: "u_admin", status: 200, actor: null, reads: 5, commit: true, loaderFault: true },
+    { name: "missing cookie", status: 401, reads: 0 },
+    { name: "foreign origin", user: "u_admin", status: 403, reads: 0, crossOrigin: true },
+    { name: "banned session", user: "u_admin", status: 403, reads: 1, banned: true },
+    { name: "TOS not accepted", user: "u_admin", status: 403, reads: 2, tos: false },
+    { name: "CostGuard blocked", user: "u_admin", status: 503, reads: 3, maintenance: true },
+    { name: "staff without review permission", user: "u_other", status: 403, reads: 5 },
+    { name: "bad body", user: "u_admin", status: 400, reads: 3, badBody: true },
+    { name: "missing request", user: "u_admin", status: 404, reads: 4, missing: true },
+    { name: "already rejected", user: "u_admin", status: 200, reads: 4, initial: "rejected" },
+    { name: "already approved", user: "u_admin", status: 409, reads: 4, initial: "approved" },
+  ];
+  for (const scenario of cases) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      sqlite.exec("UPDATE system_settings SET audit_max_payload_bytes = 90000 WHERE id='default'");
+      insert(sqlite, "event_staff", {
+        id: "host-reviewer", event_id: "ev2", x_user_id: "x_staff",
+        display_name: "Host reviewer", permission_preset: "xid_reviewer",
+      });
+      if (scenario.user) insert(sqlite, "session", {
+        sessionToken: "tok_host", userId: scenario.user, expires: Date.now() + 3_600_000,
+      });
+      if (scenario.banned) sqlite.prepare("UPDATE user SET is_banned=1 WHERE id=?").run(scenario.user);
+      if (scenario.tos === false) sqlite.prepare("UPDATE user SET is_tos_accepted=0 WHERE id=?").run(scenario.user);
+      if (scenario.maintenance) sqlite.exec("UPDATE system_settings SET operation_mode='maintenance' WHERE id='default'");
+      if (!scenario.missing) insert(sqlite, "x_identity_requests", {
+        id: "host-fixture", request_type: "new_link", requested_by_auth_user_id: "u_owner",
+        requested_x_id: "candidate", status: scenario.initial ?? "pending", requested_at: 10, updated_at: 10,
+      });
+      const receipt = () => ({
+        request: sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='host-fixture'").get(),
+        outbox: sqlite.prepare("SELECT * FROM notification_outbox ORDER BY delivery_route,id").all(),
+        audits: sqlite.prepare("SELECT * FROM audit_logs WHERE table_name='x_identity_requests' AND target_id='host-fixture'").all(),
+      });
+      const before = receipt();
+      const d1 = atomicD1(sqlite);
+      const app = new Hono();
+      const site = "https://app.flamenode.example";
+      const wakeLoads = [];
+      const sends = [];
+      app.route("/api/xid", createXIdLinkRejectionHostRoutes(xidWriteStack(), async (c) => {
+        const state = receipt();
+        wakeLoads.push({
+          db: c.env.DB === d1,
+          user: c.get("user")?.id,
+          status: state.request?.status,
+          outbox: state.outbox.length,
+          audits: state.audits.length,
+        });
+        if (scenario.loaderFault) throw new Error("fixture wake loader failure");
+        return {
+          readEnv: () => ({
+            QUEUE_DISPATCH_ENABLED: "1",
+            NOTIFICATION_WAKE_QUEUE: {
+              send: async (payload) => {
+                const committed = receipt();
+                sends.push({ payload, status: committed.request?.status, outbox: committed.outbox.length, audits: committed.audits.length });
+                if (scenario.wakeFault) throw new Error("fixture queue send failure");
+              },
+            },
+          }),
+          readWaitUntil: () => null,
+          readKv: () => null,
+        };
+      }));
+      const post = (body = { reason: "  host reason  " }) => app.request(site + "/api/xid/link-requests/host-fixture/reject", {
+        method: "POST",
+        headers: {
+          Origin: scenario.crossOrigin ? "https://foreign.example" : site,
+          "Content-Type": "application/json",
+          ...(scenario.user ? { Cookie: "__Secure-authjs.session-token=tok_host" } : {}),
+        },
+        body: JSON.stringify(body),
+      }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
+      const response = await post(scenario.badBody ? { actor_x_user_id: "spoof" } : undefined);
+      assert.equal(response.status, scenario.status, scenario.name + " " + await response.text());
+      assert.equal(response.headers.get("cache-control"), "private, no-store", scenario.name);
+      assert.equal(d1.stats.reads, scenario.reads, scenario.name + " D1 read characterization (not S3 acceptance)");
+      const after = receipt();
+      if (!scenario.commit) {
+        assert.deepEqual(after, before, scenario.name);
+        assert.equal(d1.stats.batches, 0, scenario.name);
+        assert.deepEqual(wakeLoads, [], scenario.name);
+        assert.deepEqual(sends, [], scenario.name);
+        continue;
+      }
+      assert.equal(d1.stats.batches, 1, scenario.name);
+      assert.ok(d1.stats.maxBinds <= 100, scenario.name);
+      assert.equal(after.request.status, "rejected", scenario.name);
+      assert.equal(after.request.decision_reason, "host reason", scenario.name);
+      assert.equal(after.request.decided_by_auth_user_id, scenario.user, scenario.name);
+      assert.equal(after.audits.length, 1, scenario.name);
+      assert.equal(after.audits[0].actor_user_id, scenario.user, scenario.name);
+      assert.equal(after.audits[0].actor_x_user_id, scenario.actor, scenario.name);
+      assert.equal(after.outbox.length, 2, scenario.name);
+      assert.deepEqual(after.outbox.map((row) => row.dedupe_key),
+        ["xid_reject_webhook:host-fixture", "xid_rejected:host-fixture"], scenario.name);
+      assert.equal(after.outbox[0].recipient_user_id, scenario.user, scenario.name);
+      assert.equal(after.outbox[1].recipient_user_id, "u_owner", scenario.name);
+      assert.deepEqual(wakeLoads, [{ db: true, user: scenario.user, status: "rejected", outbox: 2, audits: 1 }], scenario.name);
+      assert.equal(sends.length, scenario.loaderFault ? 0 : 1, scenario.name);
+      if (sends.length) {
+        const { payload, status, outbox, audits } = sends[0];
+        assert.deepEqual([status, outbox, audits], ["rejected", 2, 1], scenario.name);
+        assert.equal(payload.kind, "notification_available", scenario.name);
+        assert.equal(payload.source, "admin", scenario.name);
+        assert.equal(payload.version, 1, scenario.name);
+        assert.deepEqual(Object.keys(payload).sort(), ["kind", "requested_at", "source", "trace_id", "version"], scenario.name);
+      }
+      const replay = await post({ reason: "different" });
+      assert.equal(replay.status, 200, scenario.name);
+      assert.deepEqual(receipt(), after, scenario.name);
+      assert.equal(d1.stats.batches, 1, scenario.name);
+      assert.equal(wakeLoads.length, 1, scenario.name);
+      assert.equal(sends.length, scenario.loaderFault ? 0 : 1, scenario.name);
+    } finally {
+      sqlite.close();
+    }
   }
 });

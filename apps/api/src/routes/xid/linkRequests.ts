@@ -3,13 +3,18 @@ import {
   type XAuthorizationEvidence,
 } from "@flamenode/server-core/auth/ownership";
 import type { ServerCoreDb } from "@flamenode/server-core/db";
+import type { QueueWakeHost } from "@flamenode/server-core/ports";
+import {
+  createXIdLinkRejectionNotificationPorts,
+  executeXIdLinkRejection,
+} from "@flamenode/server-core/xid/linkRequestReview";
 import type { SessionUserLike } from "@flamenode/domain/video";
 import {
   XIdLinkReviewRequestIdSchema,
   XIdLinkRejectBodySchema,
   type XIdLinkReviewResult,
 } from "@flamenode/contracts";
-import { Hono, type MiddlewareHandler } from "hono";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { auditPreloaded, BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "../admin/body.ts";
 import type { AppEnv } from "../../env.ts";
 
@@ -84,13 +89,14 @@ type XIdLinkRejectionExecutor = (
     actorXUserId: string | null;
     preloaded: ReturnType<typeof auditPreloaded>;
   },
+  context: Context<AppEnv>,
 ) => Promise<XIdLinkRejectionOutcome>;
 
 /**
  * SA-091 unmounted transport candidate. Require the existing write stack and
  * the review-specific authorization before parsing or executing a mutation.
  * The host executor must implement CURRENT decision/CAS/reconciliation and
- * notification semantics; it is not provided or registered by this adapter.
+ * notification semantics. The adapter does not register any production route.
  * HTTP domain outcomes and S3 budget remain subject to pre-mount acceptance.
  */
 export function createXIdLinkRejectionRoutes(
@@ -136,7 +142,7 @@ export function createXIdLinkRejectionRoutes(
           actorUserId: user.id,
           actorXUserId,
           preloaded: auditPreloaded(c),
-        });
+        }, c);
         return c.json(outcome.body, outcome.status);
       } catch {
         // This boundary never serializes the provider's SQL or error details.
@@ -148,4 +154,29 @@ export function createXIdLinkRejectionRoutes(
     },
   );
   return routes;
+}
+
+/**
+ * SA-091 guarded host integration candidate. Each authorized invocation owns
+ * fresh notification ports and the configured-origin policy of the write
+ * stack. The explicit wake host is resolved only after the audited D1 batch
+ * commits; a loader failure must not convert a committed mutation into denial.
+ * No default queue configuration or global router mount is provided here.
+ * The full guard/authority read budget, HTTP mapping and authorizing-X
+ * policy must be accepted before the application can mount this factory.
+ */
+export function createXIdLinkRejectionHostRoutes(
+  guard: MiddlewareHandler<AppEnv>,
+  loadWakeHost: (context: Context<AppEnv>) => Promise<QueueWakeHost>,
+): Hono<AppEnv> {
+  return createXIdLinkRejectionRoutes(guard, (db, input, c) =>
+    executeXIdLinkRejection(db, {
+      ...input,
+      ...createXIdLinkRejectionNotificationPorts(db, {
+        siteUrl: c.env.NEXT_PUBLIC_SITE_URL,
+        allowLocalPreview: c.env.FLAMENODE_LOCAL_PREVIEW === "1",
+      }, input.actorUserId),
+      loadWakeHost: () => loadWakeHost(c),
+    }),
+  );
 }
