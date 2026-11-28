@@ -6,7 +6,7 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -125,9 +125,8 @@ export const JOBS = Object.freeze([
     id: "score-recalc", worker: "sync", label: "Score recalculation", limit: 150,
     modules: ["workers/score-recalc/index.ts"],
     run: "async (env, ctx, kind, imp) => { const m = await imp('workers/score-recalc/index.ts'); return await m.recalcScoreBatch(env); }",
-    seed: kind => {
+    seed: (kind, now = seedNow()) => {
       const n = kind === "limit" ? 200 : 1;
-      const now = seedNow();
       const visible = kind !== "invalid"; // invalid: not public -> not eligible
       return seedBase({ sql: [
         gen(n, "videos", ["id", "submitted_by_user_id", "creator_display_name", "title", "visibility_status", "scheduled_time", "app_like_count", "updated_at"],
@@ -1189,12 +1188,13 @@ export async function replayStrictScoreDiagnostic({ capture, kind, nowMs, expect
 
 export function parseArgs(args) {
   const opts = { dryRun: false, run: false, samples: MIN_SAMPLES, coldSamples: MIN_SAMPLES,
-    warmup: 10, port: 8789, inspectorPort: 9240, out: null, probe: false, only: null };
+    warmup: 10, port: 8789, inspectorPort: 9240, out: null, probe: false, only: null, scoreDiagnostic: false };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     const value = () => { const v = args[++i]; if (!v || v.startsWith("--")) throw Error(arg + " requires value"); return v; };
     if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--run") opts.run = true;
+    else if (arg === "--score-diagnostic") opts.scoreDiagnostic = true;
     else if (arg === "--samples") opts.samples = Number(value());
     else if (arg === "--cold-samples") opts.coldSamples = Number(value());
     else if (arg === "--warmup") opts.warmup = Number(value());
@@ -1205,6 +1205,15 @@ export function parseArgs(args) {
     else if (arg === "--render") opts.render = value();
     else if (arg === "--only") opts.only = value().split(",").filter(Boolean);
     else throw Error("Unsupported argument (remote options prohibited): " + arg);
+  }
+  if (opts.scoreDiagnostic) {
+    for (let i=0; i<args.length; i++) {
+      if (args[i] === "--port" || args[i] === "--out") { i++; continue; }
+      if (args[i] !== "--score-diagnostic") throw Error("score diagnostic accepts only --port and --out");
+    }
+    if (!Number.isInteger(opts.port) || opts.port < 1024 || opts.port > 65535 || opts.port === opts.inspectorPort)
+      throw Error("invalid local port");
+    return opts;
   }
   if (opts.render) return opts;
   if (opts.dryRun === opts.run) throw Error("choose exactly one of --dry-run and --run");
@@ -1373,11 +1382,109 @@ const SCORE_DIAGNOSTIC_ROUTE = [
   "  }",
 ];
 
+// Projected persisted state of the bounded score fixture; this does not
+// certify effects on arbitrary tables or other jobs.
+const SCORE_STATE_SQL = "SELECT v.id, v.visibility_status, v.scheduled_time, v.app_like_count, v.updated_at, v.score, v.score_updated_at, ym.view_count, ym.updated_at AS metadata_updated_at, ym.sync_status FROM videos v LEFT JOIN video_youtube_metadata ym ON ym.video_id=v.id ORDER BY v.id COLLATE BINARY LIMIT 201";
+export function scoreDiagnosticExpectedState(kind, phase, nowMs = FIXED_TIME) {
+  expectedScoreResult(kind);
+  if (nowMs !== FIXED_TIME || !["seed","capture"].includes(phase)) throw Error("invalid score state identity");
+  const now = Math.floor(nowMs/1000), n = kind === "limit" ? 200 : 1;
+  const rows = Array.from({length:n}, (_,j) => {
+    const i=j+1;
+    return {id:"score-video-"+i,visibility_status:kind==="invalid"?"pending":"public",
+      scheduled_time:now-86400-i*3600,app_like_count:i%7,updated_at:now-100,
+      score:0,score_updated_at:null,view_count:i*11,metadata_updated_at:now-90,sync_status:"synced"};
+  }).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+  if(phase==="capture" && kind!=="invalid") for(const row of rows.slice(0,150)) {
+    row.score=row.view_count+row.app_like_count*5-(now-row.scheduled_time)/86400*0.1;
+    row.score_updated_at=now;
+  }
+  return rows;
+}
+function assertScoreDiagnosticState(actual, kind, phase) {
+  const expected=scoreDiagnosticExpectedState(kind,phase);
+  measureD1TracePart(actual);
+  if(!Array.isArray(actual)||actual.length!==expected.length||Reflect.ownKeys(actual).length!==expected.length+1)
+    throw Error("score diagnostic state row count mismatch");
+  for(let i=0;i<expected.length;i++) {
+    const got=d1TraceOwnValue(actual,String(i)),want=expected[i];
+    if(!got||![Object.prototype,null].includes(Object.getPrototypeOf(got))||Reflect.ownKeys(got).length!==Object.keys(want).length)
+      throw Error("score diagnostic state row shape mismatch");
+    for(const key of Object.keys(want)) {
+      const value=d1TraceOwnValue(got,key);
+      const equal=key==="score"&&phase==="capture"&&want.score_updated_at!==null
+        ? typeof value==="number"&&Number.isFinite(value)&&Math.abs(value-want[key])<=1e-9 : Object.is(value,want[key]);
+      if(!equal) throw Error("score diagnostic state mismatch: "+want.id+" "+key);
+    }
+  }
+}
+/** Separate fresh local target per phase. Cleanup precedes any acceptance. */
+export async function runScoreDiagnosticPair({kind,expectedSql,createTarget}) {
+  const nowMs=FIXED_TIME;
+  assertScoreFixtureIdentity(kind,nowMs,expectedSql);
+  if(typeof createTarget!=="function") throw Error("missing local score target");
+  let capture;
+  for(const mode of ["capture","replay"]) {
+    const target=await createTarget(mode);
+    try {
+      await target.scoreSeed(kind);
+      assertScoreDiagnosticState(await target.scoreState(),kind,"seed");
+      const input={mode,kind,nowMs,...(mode==="replay"?{capture}:{})};
+      const reply=await target.scoreRequest(input);
+      if(!reply||reply.ok!==true||reply.verdict!=="NOT_MEASURED"||reply.mode!==mode)
+        throw Error("score diagnostic response mismatch");
+      if(mode==="capture") {
+        assertScoreCapture(reply.value,kind,nowMs,expectedSql);
+        capture=structuredClone(reply.value);
+      } else assertScoreResult(kind,reply.value);
+      assertScoreDiagnosticState(await target.scoreState(),kind,mode==="capture"?"capture":"seed");
+    } finally { await target.cleanup(); }
+  }
+  return {job:"score-recalc",kind,verdict:"NOT_MEASURED",stateVerified:true,
+    captureChanges:capture.result.d1_changes,replayStateUnchanged:true,result:capture.result};
+}
+function scoreDiagnosticWrapperSource(scoreSource,rootDir,buildTag) {
+  const specs=Object.fromEntries(["normal","limit","invalid"].map(kind=>
+    [kind,jobById("score-recalc").seed(kind,Math.floor(FIXED_TIME/1000))]));
+  return [
+    "// LOCAL SCORE DIAGNOSTIC ONLY",
+    scoreDiagnosticPrelude(scoreSource,rootDir),
+    "let outbound=0, synthetic=0;",
+    "globalThis.fetch=async()=>{outbound++;throw Error('external HTTP forbidden');};",
+    "const scoreSeeds="+JSON.stringify(specs)+";",
+    "const scoreStateSql="+JSON.stringify(SCORE_STATE_SQL)+";",
+    "export default { async fetch(req, env) {",
+    "  const url=new URL(req.url);",
+    "  if(url.pathname==='/__bench/build') return new Response("+JSON.stringify(buildTag)+");",
+    "  if(url.pathname==='/__bench/score-seed' && req.method==='POST') {",
+    "    if(scoreDiagnosticBusy) return Response.json({ok:false},{status:409});",
+    "    scoreDiagnosticBusy=true;",
+    "    try {",
+    "      const kind=await req.text();if(!Object.hasOwn(scoreSeeds,kind))throw Error('invalid fixture');",
+    "      const spec=scoreSeeds[kind];",
+    "      for(const t of spec.clearTables){const r=await env.DB.prepare('DELETE FROM '+JSON.stringify(t)).run();if(r.success!==true)throw Error('seed delete failed');}",
+    "      for(let i=0;i<spec.sql.length;i+=40){const chunk=spec.sql.slice(i,i+40);const r=await env.DB.batch(chunk.map(([q,...b])=>env.DB.prepare(q).bind(...b)));if(!Array.isArray(r)||r.length!==chunk.length||r.some(x=>x.success!==true))throw Error('seed batch failed');}",
+    "      return Response.json({ok:true});",
+    "    }catch{return Response.json({ok:false},{status:422});}finally{scoreDiagnosticBusy=false;}",
+    "  }",
+    "  if(url.pathname==='/__bench/score-state' && req.method==='POST') {",
+    "    if(scoreDiagnosticBusy)return Response.json({ok:false},{status:409});",
+    "    scoreDiagnosticBusy=true;",
+    "    try{const r=await env.DB.prepare(scoreStateSql).all();if(r.success!==true||!Array.isArray(r.results))throw Error('state read failed');",
+    "      return new Response(scoreDiagnosticWireJson({ok:true,rows:r.results}),{headers:{'content-type':'application/json'}});",
+    "    }catch{return Response.json({ok:false},{status:422});}finally{scoreDiagnosticBusy=false;}",
+    "  }",
+    ...SCORE_DIAGNOSTIC_ROUTE,
+    "  return new Response('Not found',{status:404});",
+    "} };",
+  ].join("\n");
+}
+
 export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0", scoreSource = null) {
+  if (scoreSource !== null) return scoreDiagnosticWrapperSource(scoreSource,rootDir,buildTag);
   const fullPath = path.join(rootDir, entry).replaceAll("\\", "/");
   return [
     "// LOCAL BENCH ONLY - MIG-0609",
-    ...(scoreSource === null ? [] : [scoreDiagnosticPrelude(scoreSource, rootDir)]),
     "let outbound = 0, synthetic = 0, activeJob = null;",
     "const syntheticResponse = " + SYNTHETIC_RESPONDER + ";",
     "globalThis.fetch = async (input, init) => {",
@@ -1449,7 +1556,6 @@ export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0",
     "    try { const spec = await req.json(); await seedEnv(env, spec); return Response.json({ ok: true }); }",
     "    catch (e) { return Response.json({ ok: false, reason: 'seed_failed', error: String(e?.message ?? e).slice(0, 300) }, { status: 500 }); }",
     "  }",
-    ...(scoreSource === null ? [] : SCORE_DIAGNOSTIC_ROUTE),
     "  if (url.pathname === '/__bench/job' && req.method === 'POST') {",
     "    const id = url.searchParams.get('job') ?? '';",
     "    const runner = JOB_RUNNERS[id];",
@@ -1571,6 +1677,8 @@ async function localTarget(worker, opts) {
   const require = createRequire(path.join(ROOT,"package.json"));
   const wranglerBin = path.join(path.dirname(require.resolve("wrangler/package.json")), "bin", "wrangler.js");
   const WebSocket = createRequire(require.resolve("wrangler/package.json"))("ws");
+  const scoreSource=opts.scoreDiagnostic?fs.readFileSync(path.join(ROOT,"workers/score-recalc/index.ts"),"utf8"):null;
+  const buildTag=opts.scoreDiagnostic?randomUUID():"b0";
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "fn-background-bench-"));
   const state = path.join(workDir, "state");
   const mig = await materializeD1CompatibleMigrations(path.join(ROOT,"migrations"));
@@ -1580,12 +1688,21 @@ async function localTarget(worker, opts) {
   const pending = new Map();
   const cleanup = async () => {
     try { socket?.terminate(); } catch { /* ignore */ }
-    kill(child);
-    await sleep(1000);
+    if(opts.scoreDiagnostic && child?.pid) {
+      // Linux-only: kill the dedicated group even if its parent exited.
+      // Failure to verify group disappearance invalidates the diagnostic.
+      try{process.kill(-child.pid,"SIGKILL");}catch(error){if(error.code!=="ESRCH")throw error;}
+      let gone=false;
+      for(let i=0;i<100;i++) {
+        try{process.kill(-child.pid,0);}catch(error){if(error.code==="ESRCH"){gone=true;break;}throw error;}
+        await sleep(50);
+      }
+      if(!gone)throw Error("score diagnostic target process group still present");
+    }else{kill(child);await sleep(1000);}
     fs.rmSync(workDir, {recursive:true, force:true, maxRetries:10, retryDelay:300});
   };
   try {
-    fs.writeFileSync(workerPath, wrapperSource(worker.entry, ROOT, JOBS.filter(j => j.worker === worker.id), "b0"));
+    fs.writeFileSync(workerPath, wrapperSource(worker.entry, ROOT, JOBS.filter(j => j.worker === worker.id), buildTag, scoreSource));
     fs.writeFileSync(toml, [
       'name = "flamenode-background-bench-local"',
       'main = "worker.mjs"',
@@ -1612,12 +1729,35 @@ async function localTarget(worker, opts) {
     child.stderr.on("data", d => {log+=d.toString().slice(-400);});
     progress("wrangler dev start (" + worker.id + ")");
     let ready = false;
-    for (let n=0;n<300;n++) {
-      try {ready=(await fetch(base+"/__bench/ping",{signal:AbortSignal.timeout(5000)})).ok;} catch { /* local startup */ }
-      if (ready) break;
+    const startupDeadline=performance.now()+60000;
+    for(let n=0;n<300;n++){
+      if(opts.scoreDiagnostic&&(performance.now()>=startupDeadline||child.exitCode!==null||child.signalCode!==null))break;
+      try{
+        if(opts.scoreDiagnostic){
+          const remaining=Math.max(1,Math.min(1000,Math.floor(startupDeadline-performance.now())));
+          const r=await fetch(base+"/__bench/build",{signal:AbortSignal.timeout(remaining),redirect:"error"});
+          ready=r.ok&&await r.text()===buildTag;
+        }else ready=(await fetch(base+"/__bench/ping",{signal:AbortSignal.timeout(5000)})).ok;
+      }catch{/* local startup */}
+      if(ready)break;
       await sleep(150);
     }
     if (!ready) throw Error("localhost Wrangler startup failed: "+log.slice(-500));
+    if(opts.scoreDiagnostic){
+      const request=async(route,body)=>{
+        if(child.exitCode!==null||child.signalCode!==null)throw Error("score diagnostic target exited");
+        const r=await fetch(base+route,{method:"POST",body,headers:{"content-type":"application/json"},
+          signal:AbortSignal.timeout(30000),redirect:"error"});
+        const text=await r.text();
+        if(!r.ok||text.length>D1_TRACE_PART_BUDGET)throw Error("score diagnostic request failed: "+r.status);
+        const value=JSON.parse(text);
+        if(value?.ok!==true)throw Error("score diagnostic response failed");
+        return value;
+      };
+      return {scoreSeed:async kind=>{await request("/__bench/score-seed",kind);},
+        scoreState:async()=> (await request("/__bench/score-state","{}")).rows,
+        scoreRequest:input=>request("/__bench/score-diagnostic",scoreDiagnosticWireJson(input)),cleanup};
+    }
     const call=(method, params={}, timeoutMs=60000)=>new Promise((resolve,reject)=>{
       const id=++seq;
       const timer=setTimeout(()=>{pending.delete(id);reject(Error("inspector call timed out: "+method));},timeoutMs);
@@ -1770,6 +1910,17 @@ function wranglerVersion() {
 
 export async function main(args) {
   const opts = parseArgs(args), scenarios = plan();
+  if(opts.scoreDiagnostic){
+    if(process.platform!=="linux")throw Error("score diagnostic requires Linux process-group isolation");
+    const worker=WORKERS.find(w=>w.id==="sync");
+    const job=scoreDiagnosticJobSource(fs.readFileSync(path.join(ROOT,"workers/score-recalc/index.ts"),"utf8"));
+    const cases=[];
+    for(const kind of ["normal","limit","invalid"])
+      cases.push(await runScoreDiagnosticPair({kind,expectedSql:job.sql,createTarget:()=>localTarget(worker,opts)}));
+    const report={label:"LOCAL ONLY - SCORE DIAGNOSTIC",verdict:"NOT_MEASURED",cases};
+    if(opts.out)fs.writeFileSync(opts.out,JSON.stringify(report,null,2));
+    console.log(JSON.stringify(report,null,2));return;
+  }
   if (opts.render) { console.log(renderMarkdown(JSON.parse(fs.readFileSync(opts.render, "utf8")))); return; }
   if (opts.dryRun) {
     const sample = Array.from({ length: MIN_SAMPLES }, (_, i) => i / 10);

@@ -9,6 +9,7 @@ import {
   createStrictD1TraceReplay, createStrictD1TraceRecorder,
   createStrictJobInputRecorder, createStrictJobInputReplay,
   captureStrictScoreDiagnostic, replayStrictScoreDiagnostic, scoreDiagnosticJobSource,
+  scoreDiagnosticExpectedState, runScoreDiagnosticPair,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample,
 } from "./benchmark-background-cpu.mjs";
@@ -1573,6 +1574,10 @@ test("MIG-0610 T00b2: generated local score diagnostic route runs the pinned job
   assert.equal(wrapperSource("workers/sync-jobs/index.ts", REPO).includes("/__bench/score-diagnostic"), false);
   const generated = wrapperSource("workers/sync-jobs/index.ts", REPO, [], "b0", pinned);
   assert.equal(generated.includes("/__bench/score-diagnostic"), true);
+  assert.equal(generated.includes("/__bench/score-seed"), true);
+  assert.equal(generated.includes("/__bench/score-state"), true);
+  assert.equal(generated.includes("/__bench/job"), false);
+  assert.equal(generated.includes("/__bench/scheduled"), false);
   // Execute the generated Worker module with synthetic provider and explicit
   // substitutes for the two TS imports. Production dependencies are not
   // edited. Restore global fetch after the local wrapper test.
@@ -1630,4 +1635,59 @@ test("MIG-0610 T00b2: generated local score diagnostic route runs the pinned job
     assert.equal((await pending).status, 200);
     assert.equal(Date.now, originalNow);
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test("MIG-0610 T00b2: score host pair verifies independent persisted fixture state and cleanup", async () => {
+  const expectedSql="UPDATE videos SET score=1";
+  const makeTargets=(kind,corrupt=null)=>{
+    const events=[];let next=0;
+    const createTarget=async mode=>{
+      const identity=++next;events.push("start:"+mode);
+      let state,finished=false;
+      return {
+        async scoreSeed(k){assert.equal(k,kind);state=scoreDiagnosticExpectedState(k,"seed");events.push("seed:"+identity);if(corrupt==="seed")state[0].updated_at++;},
+        async scoreState(){return structuredClone(state);},
+        async scoreRequest(input){
+          events.push("request:"+mode);assert.equal(input.mode,mode);assert.equal(input.nowMs,FIXED_TIME);
+          if(corrupt==="request")throw Error("request timeout");
+          const count=kind==="normal"?1:kind==="limit"?150:0;
+          const result={processed:count,failed:0,skipped:count?0:1,external_api_calls:0,d1_changes:count,retry_count:0,quota_stopped:false,quota_stop_reason:null};
+          if(mode==="capture"){
+            state=scoreDiagnosticExpectedState(kind,"capture");
+            if(corrupt==="capture")state[0].score+=1;
+            if(corrupt==="identity")state[0].id="other";
+            const value={kind,nowMs:FIXED_TIME,result,trace:[{settlement:"serial-v1",request:{op:"run",sql:expectedSql,binds:[["num",FIXED_TIME/1000],["num",259200],["num",150]],args:[]},result:{success:true,results:[],meta:{changes:count}}}],inputs:[{kind:"now",value:FIXED_TIME}]};
+            return {ok:true,verdict:"NOT_MEASURED",mode,value};
+          }
+          assert.deepEqual(input.capture.result,result);
+          if(corrupt==="replay")state[0].score_updated_at=FIXED_TIME/1000;
+          if(corrupt==="result")result.d1_changes++;
+          return {ok:true,verdict:"NOT_MEASURED",mode,value:result};
+        },
+        async cleanup(){assert.equal(finished,false);finished=true;events.push("stop:"+mode);if(corrupt==="cleanup")throw Error("cleanup failure");},
+      };
+    };
+    return {createTarget,events};
+  };
+  const limit=scoreDiagnosticExpectedState("limit","capture");
+  assert.equal(limit.length,200);assert.equal(limit.filter(r=>r.score_updated_at!==null).length,150);
+  assert.equal(limit[0].id,"score-video-1");assert.equal(limit[1].id,"score-video-10");
+  assert.equal(limit[0].score,16-(86400+3600)/86400*0.1);
+  for(const [kind,count] of [["normal",1],["limit",150],["invalid",0]]){
+    const target=makeTargets(kind);
+    const report=await runScoreDiagnosticPair({kind,expectedSql,createTarget:target.createTarget});
+    assert.equal(report.captureChanges,count);assert.equal(report.replayStateUnchanged,true);
+    assert.equal(report.stateVerified,true);assert.equal(report.verdict,"NOT_MEASURED");
+    assert.deepEqual(target.events,["start:capture","seed:1","request:capture","stop:capture","start:replay","seed:2","request:replay","stop:replay"]);
+  }
+  for(const [bad,pattern] of [["seed",/state mismatch/],["capture",/state mismatch/],["identity",/state mismatch/],["replay",/state mismatch/],["result",/output mismatch/],["request",/timeout/],["cleanup",/cleanup failure/]]){
+    const target=makeTargets("normal",bad);
+    await assert.rejects(runScoreDiagnosticPair({kind:"normal",expectedSql,createTarget:target.createTarget}),pattern);
+    assert.equal(target.events.at(-1),["replay","result"].includes(bad)?"stop:replay":"stop:capture");
+    assert.equal(target.events.includes("start:replay"),["replay","result"].includes(bad));
+  }
+  assert.equal(parseArgs(["--score-diagnostic"]).scoreDiagnostic,true);
+  assert.equal(parseArgs(["--score-diagnostic","--port","8810","--out","report.json"]).port,8810);
+  for(const args of [["--run"],["--dry-run"],["--probe"],["--only","score-recalc"],["--samples","50"],["--render","x"],["--remote"],["--port","80"]])
+    assert.throws(()=>parseArgs(["--score-diagnostic",...args]),/score diagnostic|Unsupported|invalid local port/);
 });
