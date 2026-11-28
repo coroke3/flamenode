@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
-  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources,
+  operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, percentile, playlistResponseMismatch, templateResponseMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
@@ -1402,6 +1402,68 @@ test("MIG-0639: replay target preserves live workerd CPU profiler quantum", asyn
     assert.equal(error, null);
   }
   assert.equal(nullCaught, true);
+});
+
+test("MIG-0639: Wrangler pre-spawn workspace rollback preserves the setup failure", async () => {
+  for (const stage of ["create", "initialize", "remove", "success"]) {
+    for (const failMigrationCleanup of [false, true]) {
+      for (const failWorkerCleanup of [false, true]) {
+        const calls = [];
+        const present = new Set(["migrations"]);
+        const failure = Error("primary setup failure");
+        let migrationAttempts = 0;
+        const result = { state: "state", toml: "config", workerPath: "worker" };
+        const make = () => {
+          calls.push("create");
+          if (stage === "create") throw failure;
+          present.add("work");
+          return "work";
+        };
+        const initialize = async dir => {
+          calls.push("initialize");
+          assert.equal(dir, "work");
+          if (stage === "initialize") throw failure;
+          return result;
+        };
+        const remove = async dir => {
+          calls.push("remove " + dir);
+          if (dir === "migrations") {
+            migrationAttempts++;
+            if (stage === "remove" && migrationAttempts === 1) throw failure;
+            if (failMigrationCleanup && (stage === "create" || stage === "initialize" || stage === "remove"))
+              throw Error("secondary migration removal");
+          }
+          if (dir === "work" && failWorkerCleanup) throw Error("secondary worker removal");
+          present.delete(dir);
+        };
+        if (stage === "success") {
+          const opened = await prepareWranglerWorkspace({ workspace: "migrations" }, make, initialize, remove);
+          assert.deepEqual(opened, { workDir: "work", prepared: result });
+          assert.deepEqual(calls, ["create", "initialize", "remove migrations"]);
+          assert.deepEqual([...present], ["work"]);
+        } else {
+          await assert.rejects(prepareWranglerWorkspace({ workspace: "migrations" }, make, initialize, remove),
+            error => error === failure);
+          assert.deepEqual(calls, stage === "create" ? ["create", "remove migrations"]
+            : stage === "initialize" ? ["create", "initialize", "remove migrations", "remove work"]
+            : ["create", "initialize", "remove migrations", "remove migrations", "remove work"]);
+          assert.equal(present.has("migrations"), failMigrationCleanup);
+          assert.equal(present.has("work"), stage !== "create" && failWorkerCleanup);
+        }
+      }
+    }
+  }
+  let caught = false;
+  const calls = [];
+  try {
+    await prepareWranglerWorkspace({ workspace: "migrations" }, () => "work", () => { throw null; },
+      dir => { calls.push(dir); throw Error("secondary"); });
+  } catch (error) {
+    caught = true;
+    assert.equal(error, null);
+  }
+  assert.equal(caught, true);
+  assert.deepEqual(calls, ["migrations", "work"]);
 });
 
 test("MIG-0639: inproc initialization failure rolls back acquired database and migration workspace", async () => {

@@ -2752,55 +2752,76 @@ export async function closeBenchmarkResources(first, second) {
   await second();
 }
 
+// Before spawning workerd, ownership of both temporary directories stays
+// here. Transfer the worker directory only after initialization succeeds.
+export async function prepareWranglerWorkspace(mig, makeWorkDir, initialize,
+  removeDir = dir => fs.rmSync(dir, { recursive: true, force: true })) {
+  let workDir;
+  try {
+    workDir = makeWorkDir();
+    const prepared = await initialize(workDir);
+    await removeDir(mig.workspace);
+    return { workDir, prepared };
+  } catch (error) {
+    try {
+      await closeBenchmarkResources(() => removeDir(mig.workspace),
+        () => workDir === undefined ? undefined : removeDir(workDir));
+    } catch {}
+    throw error;
+  }
+}
+
 async function createWranglerTarget(plan, opts) {
   const require = createRequire(path.join(REPO_ROOT, "package.json"));
   const wranglerBin = path.join(path.dirname(require.resolve("wrangler/package.json")), "bin", "wrangler.js");
   const mig = await materializeMigrations();
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-api-bench-"));
-  const state = path.join(workDir, "state");
-  const toml = path.join(workDir, "wrangler.toml");
-  fs.writeFileSync(toml, [
-    'name = "flamenode-api-bench-local"',
-    'main = "worker.mjs"',
-    'compatibility_date = "2025-01-09"',
-    'compatibility_flags = ["nodejs_compat"]',
-    "",
-    "[vars]",
-    `BUILD_COMMIT_SHA = "${"a".repeat(40)}"`,
-    `WORKER_ADMIN_TOKEN = "${plan.adminToken}"`,
-    `NEXT_PUBLIC_SITE_URL = "${SITE_URL}"`,
-    'ADMIN_SPREADSHEET_ENABLED = "1"',
-    'AUTH_SECRET = "bench-auth-secret"',
-    "",
-    "[[d1_databases]]",
-    'binding = "DB"',
-    'database_name = "flamenode_db"',
-    'database_id = "00000000-0000-0000-0000-000000000000"',
-    `migrations_dir = ${JSON.stringify(mig.outputDir.replaceAll("\\", "/"))}`,
-    "",
-    "[[r2_buckets]]",
-    'binding = "BUCKET"',
-    'bucket_name = "flamenode-bench-local"',
-    "",
-    ...(opts.operationModeKv === true ? [
-      "[[kv_namespaces]]",
-      'binding = "KV"',
-      'id = "00000000000000000000000000000001"',
-      "",
-    ] : []),
-  ].join("\n"));
   let build = 0;
-  const workerPath = path.join(workDir, "worker.mjs");
-  fs.writeFileSync(workerPath, workerSource(`b${build}`, null, { operationModeKv: opts.operationModeKv === true }));
+  const { workDir, prepared: { state, toml, workerPath } } = await prepareWranglerWorkspace(mig,
+    () => fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-api-bench-")),
+    workDir => {
+      const state = path.join(workDir, "state");
+      const toml = path.join(workDir, "wrangler.toml");
+      fs.writeFileSync(toml, [
+        'name = "flamenode-api-bench-local"',
+        'main = "worker.mjs"',
+        'compatibility_date = "2025-01-09"',
+        'compatibility_flags = ["nodejs_compat"]',
+        "",
+        "[vars]",
+        `BUILD_COMMIT_SHA = "${"a".repeat(40)}"`,
+        `WORKER_ADMIN_TOKEN = "${plan.adminToken}"`,
+        `NEXT_PUBLIC_SITE_URL = "${SITE_URL}"`,
+        'ADMIN_SPREADSHEET_ENABLED = "1"',
+        'AUTH_SECRET = "bench-auth-secret"',
+        "",
+        "[[d1_databases]]",
+        'binding = "DB"',
+        'database_name = "flamenode_db"',
+        'database_id = "00000000-0000-0000-0000-000000000000"',
+        `migrations_dir = ${JSON.stringify(mig.outputDir.replaceAll("\\", "/"))}`,
+        "",
+        "[[r2_buckets]]",
+        'binding = "BUCKET"',
+        'bucket_name = "flamenode-bench-local"',
+        "",
+        ...(opts.operationModeKv === true ? [
+          "[[kv_namespaces]]",
+          'binding = "KV"',
+          'id = "00000000000000000000000000000001"',
+          "",
+        ] : []),
+      ].join("\n"));
+      const workerPath = path.join(workDir, "worker.mjs");
+      fs.writeFileSync(workerPath, workerSource(`b${build}`, null, { operationModeKv: opts.operationModeKv === true }));
 
-  const apply = spawnSync(process.execPath, [wranglerBin, "d1", "migrations", "apply", "flamenode_db", "--local", "--config", toml, "--persist-to", state], {
-    cwd: workDir, encoding: "utf8", timeout: 120_000,
-  });
-  fs.rmSync(mig.workspace, { recursive: true, force: true });
-  if (apply.status !== 0) {
-    fs.rmSync(workDir, { recursive: true, force: true });
-    throw new Error("local D1 migration apply failed:\\n" + (apply.stdout ?? "") + "\\n" + (apply.stderr ?? ""));
-  }
+      const apply = spawnSync(process.execPath, [wranglerBin, "d1", "migrations", "apply", "flamenode_db", "--local", "--config", toml, "--persist-to", state], {
+        cwd: workDir, encoding: "utf8", timeout: 120_000,
+      });
+      if (apply.status !== 0) {
+        throw new Error("local D1 migration apply failed:\\n" + (apply.stdout ?? "") + "\\n" + (apply.stderr ?? ""));
+      }
+      return { state, toml, workerPath };
+    });
 
   const base = `http://127.0.0.1:${opts.port}`;
   let child, ws = null, inspectorSession = null;
