@@ -2165,6 +2165,41 @@ test("MIG-0639: real inventory selection keeps diagnostic variant explicit", () 
   assert.throws(() => selectBenchmarkScenarios(standard, ["RH-013", "RH-999"]), /unknown --only scenario id/);
 });
 
+test("MIG-0639: CLI dry-run selects the exact real inventory and rejects invalid ids before output", () => {
+  const script = fileURLToPath(new URL("./benchmark-api-cpu.mjs", import.meta.url));
+  const run = (...args) => {
+    const child = spawnSync(process.execPath, [script, "--dry-run", "--samples", "1", ...args], {
+      encoding: "utf8", timeout: 15000, killSignal: "SIGKILL", maxBuffer: 256 * 1024,
+    });
+    assert.equal(child.error, undefined, "dry-run subprocess must finish");
+    assert.equal(child.signal, null);
+    return child;
+  };
+  const ids = text => text.split(/\r?\n/).filter(line => /^  \S/.test(line))
+    .map(line => line.trim().split(/\s+/)[0]);
+  const standard = buildScenarios({ adminToken: "t" }).map(s => s.id);
+  for (const [args, expected] of [
+    [[], standard],
+    [["--include-pending"], standard],
+    [["--only", "S4,RH-013,S4"], ["RH-013", "S4", "BASELINE"]],
+    [["--only", "RH-031-PLAYLIST"], ["RH-031-PLAYLIST", "BASELINE"]],
+    [["--only", "BASELINE"], ["BASELINE"]],
+  ]) {
+    const child = run(...args);
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.stderr, "");
+    assert.deepEqual(ids(child.stdout), expected);
+    assert.match(child.stdout, /^dry-run: mode=wrangler samples=1 /);
+    assert.match(child.stdout, /aggregation self-check \(synthetic, NOT a measurement\)/);
+  }
+  for (const value of ["RH-999", "RH-013,RH-999", "RH-031-PLAYLIST,RH-999", "", "RH-013,", ",RH-013", "RH-013,,RH-020", "rh-013", "BASELINE,unknown"]) {
+    const child = run("--only", value);
+    assert.equal(child.status, 1, value);
+    assert.equal(child.stdout, "", "no synthetic plan receipt for invalid selection");
+    assert.match(child.stderr, /unknown --only scenario id/);
+  }
+});
+
 test("scenarios cover the measurable endpoints, three request kinds each, with expected statuses", () => {
   const scenarios = buildScenarios({ adminToken: "t" });
   const ids = scenarios.filter((s) => !s.baseline).map((s) => s.id);
