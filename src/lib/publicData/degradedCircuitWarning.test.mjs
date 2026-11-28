@@ -18,6 +18,7 @@ function runtime(getOperationModeKv, Date, setTimeout, console) {
       isOpen: isDegradedD1CircuitOpen,
       seed: s => { missAccumulator = s; },
       snapshot: () => ({ pending: missAccumulator?.pending, open: localCircuitState.open,
+        openUntil: localCircuitState.openUntil,
         known: openMarkerKnown, stage: openRepair?.stage ?? null, inflight: openRepairInFlight,
         revision: circuitRevision, closeInFlight: hitCloseInFlight }),
     })
@@ -1329,7 +1330,77 @@ function registerExpiredRepairHandoffTests(test, equal, runtime) {
   }
 }
 
+// SEC-798: a different isolate can legitimately close an acknowledged
+// marker. A single negative GET can also be delayed visibility, and must
+// not by itself authorize republication. Share KV, not isolate state.
+function registerKnownMarkerSharedKvTests(test, equal, runtime) {
+  for (const remote of ["healthy", "remote-three-hit-close", "one-negative-read"]) {
+    for (const age of [1000, 30000, 41000, 59000]) {
+      test("SEC-798: shared KV acknowledged marker/" + remote + "/" + age, async () => {
+        let sharedArgs, negative = false, negativeGets = 0;
+        const f = createFixture((...args) => {
+          sharedArgs = args;
+          const [getKv, ...rest] = args;
+          const kv = getKv();
+          return runtime(() => ({
+            ...kv,
+            async get(key) {
+              if (negative && key === "public:degraded_circuit:open") {
+                negative = false;
+                negativeGets++;
+                return null;
+              }
+              return kv.get(key);
+            },
+          }), ...rest);
+        }, { initial: 0 });
+        for (let i = 0; i < 19; i++) {
+          f.failNextOpenGet();
+          await f.miss(f.now());
+          f.tick(1000);
+        }
+        await f.miss(f.now());
+        const deadline = f.now() + 90000;
+        equal(f.snapshot().known, true);
+        equal(f.values.get(f.openKey), "1");
+        equal(f.snapshot().pending, 20);
+        f.tick(age);
+        const other = runtime(...sharedArgs);
+        if (remote === "remote-three-hit-close") {
+          await other.hit();
+          await other.hit();
+          await other.hit();
+          equal(other.snapshot().open, false);
+          equal(f.values.has(f.openKey), false);
+        }
+        if (remote === "one-negative-read") negative = true;
+        const openPuts = () => f.writes.filter(x => x[0] === "put" && x[1] === f.openKey).length;
+        const before = openPuts();
+        await f.miss(f.now());
+        equal(f.snapshot().openUntil, deadline);
+        equal(await f.isOpen(), true);
+        equal(openPuts(), before);
+        equal(f.values.has(f.openKey), remote !== "remote-three-hit-close");
+        equal(f.rateViolations.length, 0);
+        if (age < 41000) {
+          equal(f.snapshot().pending, 0);
+          equal(f.values.get(f.missKey), "20");
+          equal(negativeGets, remote === "one-negative-read" ? 1 : 0);
+        } else {
+          // At/after rollover, do not flush the old accumulator.
+          equal(f.snapshot().pending, 20);
+          equal(negativeGets, 0);
+        }
+        negative = false;
+        f.tick(deadline - f.now());
+        equal(await f.isOpen(), false);
+      });
+    }
+  }
+}
+
 registerTests(test, assert.equal, runtime);
 registerDeadlineTests(test, assert.equal, runtime);
 registerKnownMarkerDeadlineTests(test, assert.equal, runtime);
 registerExpiredRepairHandoffTests(test, assert.equal, runtime);
+registerKnownMarkerSharedKvTests(test, assert.equal, runtime);
