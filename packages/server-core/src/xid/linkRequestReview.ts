@@ -8,8 +8,8 @@ import type { AtomicAuditMutationInput } from "../audit/mutate.ts";
 import { expectedRowCondition } from "../audit/expectedRowCondition.ts";
 
 /**
- * SA-091 rejection: the CURRENT pending-status CAS and strict atomic audit
- * input. Hosts authorize and read the request first, then build the optional
+ * SA-091 rejection: pending-status and full before-image CAS with strict
+ * atomic audit input. Hosts authorize and read the request first, then build the optional
  * outbox statements. This planner performs no reads, writes, or Queue wakes.
  * Audit attribution is explicit: never infer a selected X from actorUserId
  * or replace null. The CURRENT and TARGET hosts own their attribution policy.
@@ -46,6 +46,9 @@ export function planXIdLinkRejection(
         and(
           eq(xIdentityRequests.id, request.id),
           eq(xIdentityRequests.status, "pending"),
+          // A pending row may still change (for example a target FK is
+          // SET NULL). Never commit a decision/outbox from a stale snapshot.
+          expectedRowCondition({ expectedCurrent: request }),
         )!,
       ),
       ...notificationStatements,

@@ -73,16 +73,18 @@ test("SA-091 generated UPDATE executes once for exact pending ID, never overwrit
   const sqlite = new DatabaseSync(":memory:");
   try {
     sqlite.exec(`CREATE TABLE x_identity_requests (
-      id TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      id TEXT PRIMARY KEY, request_type TEXT NOT NULL, requested_by_auth_user_id TEXT NOT NULL,
+      requested_x_id TEXT, status TEXT NOT NULL, updated_at INTEGER NOT NULL,
       decision_reason TEXT, decided_by_auth_user_id TEXT, decided_at INTEGER
     );
-    INSERT INTO x_identity_requests VALUES ('req-1','pending',10,NULL,NULL,NULL);
-    INSERT INTO x_identity_requests VALUES ('other','pending',11,NULL,NULL,NULL);`);
+    INSERT INTO x_identity_requests VALUES ('req-1','new_link','applicant','candidate','pending',10,NULL,NULL,NULL);
+    INSERT INTO x_identity_requests VALUES ('other','new_link','applicant','other','pending',11,NULL,NULL,NULL);`);
     const { sql, params } = makePlan({ reason: "rejected by reviewer" }).mutationStatements[0].toSQL();
     const update = sqlite.prepare(sql);
     assert.equal(Number(update.run(...params).changes), 1);
     assert.deepEqual({ ...sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='req-1'").get() }, {
-      id: "req-1", status: "rejected", updated_at: 20, decision_reason: "rejected by reviewer",
+      id: "req-1", request_type: "new_link", requested_by_auth_user_id: "applicant",
+      requested_x_id: "candidate", status: "rejected", updated_at: 20, decision_reason: "rejected by reviewer",
       decided_by_auth_user_id: "reviewer", decided_at: 20,
     });
     assert.equal(Number(update.run(...params).changes), 0, "replay must fail expected-one CAS");
@@ -95,6 +97,80 @@ test("SA-091 generated UPDATE executes once for exact pending ID, never overwrit
   }
 });
 
+
+test("SA-091 full pending snapshot CAS rejects target FK loss and other stale request fields", () => {
+  const row = {
+    ...request, request_type: "alias", source_x_user_id: null, target_x_user_id: "target",
+    parent_request_id: null, restore_snapshot_json: null, revert_deadline_at: null,
+    slot_bind_status: "complete", slot_bind_attempt_count: 0, slot_bind_updated_at: null,
+    requested_at: 9,
+  };
+  assert.deepEqual(Object.keys(row).sort(), Object.keys(getTableColumns(xIdentityRequests)).sort());
+  const cases = [
+    ["unchanged", "", true],
+    ["target FK set null", "DELETE FROM x_users WHERE id='target'", false],
+    ["changed requester", "UPDATE x_identity_requests SET requested_by_auth_user_id='other'", false],
+    ["changed requested ID", "UPDATE x_identity_requests SET requested_x_id='different'", false],
+    ["changed type", "UPDATE x_identity_requests SET request_type='new_link'", false],
+    ["changed timestamp", "UPDATE x_identity_requests SET updated_at=11", false],
+    ["changed decision metadata", "UPDATE x_identity_requests SET decision_reason='competing'", false],
+    ["terminal status", "UPDATE x_identity_requests SET status='approved'", false],
+    ["deleted request", "DELETE FROM x_identity_requests", false],
+  ];
+  const plan = makePlan({ request: row, reason: "deny" });
+  const query = plan.mutationStatements[0].toSQL();
+  const check = new SQLiteSyncDialect().sqlToQuery(assertChanges(plan.expectedMutationChanges[0]));
+  for (const [label, race, allowed] of cases) {
+    for (const lateFailure of [false, true]) {
+      const sqlite = new DatabaseSync(":memory:", { enableForeignKeyConstraints: true });
+      try {
+        sqlite.exec(`CREATE TABLE x_users(id TEXT PRIMARY KEY);
+          CREATE TABLE x_identity_requests (
+            id TEXT PRIMARY KEY, request_type TEXT NOT NULL, requested_by_auth_user_id TEXT NOT NULL,
+            requested_x_id TEXT, source_x_user_id TEXT, target_x_user_id TEXT REFERENCES x_users(id) ON DELETE SET NULL,
+            parent_request_id TEXT, restore_snapshot_json TEXT, revert_deadline_at INTEGER,
+            status TEXT NOT NULL, decision_reason TEXT, decided_by_auth_user_id TEXT, decided_at INTEGER,
+            slot_bind_status TEXT NOT NULL, slot_bind_attempt_count INTEGER NOT NULL,
+            slot_bind_updated_at INTEGER, requested_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE outbox(id TEXT PRIMARY KEY);
+          CREATE TABLE audit(id TEXT PRIMARY KEY);
+          INSERT INTO x_users VALUES ('target');`);
+        const columns = Object.keys(row);
+        sqlite.prepare("INSERT INTO x_identity_requests (" + columns.join(",") + ") VALUES (" +
+          columns.map(() => "?").join(",") + ")").run(...columns.map(key => row[key]));
+        if (race) sqlite.exec(race);
+        if (lateFailure) sqlite.exec("CREATE TRIGGER abort_audit BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT,'late failure'); END");
+        const before = sqlite.prepare("SELECT * FROM x_identity_requests").all();
+        sqlite.exec("BEGIN");
+        const changes = Number(sqlite.prepare(query.sql).run(...query.params).changes);
+        assert.equal(changes, allowed ? 1 : 0, label);
+        if (!allowed) {
+          assert.throws(() => sqlite.prepare(check.sql).get(...check.params), label);
+          sqlite.exec("ROLLBACK");
+        } else {
+          sqlite.prepare(check.sql).get(...check.params);
+          sqlite.exec("INSERT INTO outbox VALUES('notice')");
+          if (lateFailure) {
+            assert.throws(() => sqlite.exec("INSERT INTO audit VALUES('log')"), label);
+            sqlite.exec("ROLLBACK");
+          } else {
+            sqlite.exec("INSERT INTO audit VALUES('log'); COMMIT");
+          }
+        }
+        const committed = allowed && !lateFailure;
+        assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM outbox").get().n, Number(committed), label);
+        assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit").get().n, Number(committed), label);
+        if (committed) {
+          assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests").get().status, "rejected");
+        } else {
+          assert.deepEqual(sqlite.prepare("SELECT * FROM x_identity_requests").all(), before, label);
+        }
+        assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), [], label);
+      } finally { sqlite.close(); }
+    }
+  }
+});
 
 const makeAliasPlan = (overrides = {}) => planXIdAliasApproval(db, {
   targetXUserId: "target", submittedXUserId: "candidate",
