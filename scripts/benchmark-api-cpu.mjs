@@ -317,16 +317,33 @@ export function judge(maxMs, budgetMs, { resolutionMs = 0, noiseMs = 0, kind = "
  * strongly increasing profile. If samples are missing or the profiler is
  * disconnected, do not let a synthetic 0ms measurement become PASS.
  */
+// CDP sample deltas are integer microseconds; recover that precision from
+// accumulated millisecond values without rounding to the display's 0.01ms.
+function calibrationMicroseconds(value) {
+  if (!Number.isFinite(value) || value < 0) return null;
+  const us = Math.round(value * 1000);
+  return Number.isSafeInteger(us) ? us : null;
+}
+
+export function requireCalibrationCpuMs(receipt) {
+  const us = calibrationMicroseconds(receipt?.cpuMs);
+  if (receipt?.status !== 200 || us === null) {
+    throw new Error("CPU profiler calibration failed: invalid calibration request receipt");
+  }
+  return us / 1000;
+}
+
 export function validateCpuProfilerCalibration(rows) {
   const burn = (iters) => rows.find((r) => r.route === "burn" && r.iters === iters)?.profilerBusyMs;
   const idle = burn(0);
   const light = burn(2_000_000);
   const heavy = burn(20_000_000);
-  if (![idle, light, heavy].every((v) => Number.isFinite(v) && v >= 0)
-    || light < 1 || heavy < 10 || heavy <= light * 2 || heavy <= idle + 10) {
+  const [idleUs, lightUs, heavyUs] = [idle, light, heavy].map(calibrationMicroseconds);
+  if ([idleUs, lightUs, heavyUs].some((v) => v === null)
+    || lightUs < 1000 || heavyUs < 10000 || heavyUs <= lightUs * 2 || heavyUs <= idleUs + 10000) {
     throw new Error("CPU profiler calibration failed: synchronous 2M/20M burn was not consistently measurable; route CPU evidence is invalid");
   }
-  return { idleMs: idle, lightMs: light, heavyMs: heavy };
+  return { idleMs: idleUs / 1000, lightMs: lightUs / 1000, heavyMs: heavyUs / 1000 };
 }
 
 /**
@@ -3316,17 +3333,17 @@ async function createWranglerTarget(plan, opts) {
   for (const iters of [0, 2_000_000, 20_000_000]) {
     const t0 = performance.now();
     const r = await run({ method: "GET", path: `/__bench/burn?iters=${iters}` });
-    calibration.push({ route: "burn", iters, clientWallMs: Math.round(performance.now() - t0), profilerBusyMs: Number(r.cpuMs.toFixed(2)) });
+    calibration.push({ route: "burn", iters, clientWallMs: Math.round(performance.now() - t0), profilerBusyMs: requireCalibrationCpuMs(r) });
   }
   // Local D1 simulator cost per trivial read (production D1 is a remote call: its wait is not CPU).
   for (const n of [1, 8]) {
     const runs = [];
-    for (let k = 0; k < 5; k += 1) runs.push((await run({ method: "GET", path: `/__bench/cache-delete?n=${n}` })).cpuMs);
+    for (let k = 0; k < 5; k += 1) runs.push(requireCalibrationCpuMs(await run({ method: "GET", path: `/__bench/cache-delete?n=${n}` })));
     calibration.push({ route: "cache-api-deletes", n, profilerBusyMsMax: Number(Math.max(...runs).toFixed(2)), profilerBusyMsMin: Number(Math.min(...runs).toFixed(2)) });
   }
   for (const n of [1, 17]) {
     const runs = [];
-    for (let k = 0; k < 5; k += 1) runs.push((await run({ method: "GET", path: `/__bench/d1?n=${n}` })).cpuMs);
+    for (let k = 0; k < 5; k += 1) runs.push(requireCalibrationCpuMs(await run({ method: "GET", path: `/__bench/d1?n=${n}` })));
     calibration.push({ route: "d1-trivial-reads", n, profilerBusyMsMax: Number(Math.max(...runs).toFixed(2)), profilerBusyMsMin: Number(Math.min(...runs).toFixed(2)) });
   }
 

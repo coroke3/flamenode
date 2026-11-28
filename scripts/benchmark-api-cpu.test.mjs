@@ -11,7 +11,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
-  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
+  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
 async function loadReplayWorker(generation, script, body) {
@@ -1986,6 +1986,22 @@ test("MIG-0639: invalid V8 profiler calibration must never generate CPU PASS", (
   ];
   assert.deepEqual(validateCpuProfilerCalibration(fixture(0.2,20,240)),
     {idleMs:0.2,lightMs:20,heavyMs:240});
+  // Calibration admission must not depend on a display-rounded 0.01ms value.
+  assert.deepEqual(validateCpuProfilerCalibration(fixture(0.001,1,10.002)),
+    {idleMs:0.001,lightMs:1,heavyMs:10.002});
+  assert.deepEqual(validateCpuProfilerCalibration(fixture(0,5,10.001)),
+    {idleMs:0,lightMs:5,heavyMs:10.001});
+  // Floating-point addition of integer microsecond deltas may be slightly
+  // above or below an exact threshold; recover microsecond precision.
+  assert.equal(requireCalibrationCpuMs({status:200,cpuMs:0.9999999999999999}),1);
+  assert.equal(requireCalibrationCpuMs({status:200,cpuMs:0.999}),0.999);
+  assert.equal(requireCalibrationCpuMs({status:200,cpuMs:0}),0);
+  assert.equal(requireCalibrationCpuMs({status:200,cpuMs:10.002}),10.002);
+  for (const receipt of [null,{}, {status:200}, {status:200,cpuMs:NaN},
+    {status:200,cpuMs:Infinity}, {status:200,cpuMs:-1}, {status:200,cpuMs:"20"},
+    {status:200,cpuMs:Number.MAX_SAFE_INTEGER}, ...[0,201,204,302,400,401,429,500,503,"200"].map(status=>({status,cpuMs:240}))]) {
+    assert.throws(()=>requireCalibrationCpuMs(receipt), /CPU profiler calibration failed/);
+  }
   for (const rows of [
     fixture(0,0,0), // an attached inspector returning no samples
     fixture(0,0,200), // a broken 2M sampling step
@@ -1996,6 +2012,11 @@ test("MIG-0639: invalid V8 profiler calibration must never generate CPU PASS", (
     fixture(0,2,Infinity),
     fixture(0,2,-1),
     fixture(0,20,40), // strict 2× lower bound
+    fixture(0,0.999,20), // 0.999 must not become 1.00
+    fixture(0,1,10.000000000000002), // floating-point noise is not a positive margin
+    fixture(0.001,1,10.001), // exact idle + 10ms is not sufficient
+    fixture(0,5.001,10.002), // exact 2x at microsecond precision
+    fixture(0,Number.MAX_SAFE_INTEGER,Number.MAX_SAFE_INTEGER),
     [],
   ]) {
     assert.throws(() => validateCpuProfilerCalibration(rows),
