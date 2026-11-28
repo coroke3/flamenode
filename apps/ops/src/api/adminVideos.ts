@@ -96,6 +96,13 @@ export async function loadAdminVideos(
     // A late or out-of-range page cannot contain more than its remaining rows.
     value.videos.length <= Math.max(0, value.paging.total -
       (filters.page - 1) * ADMIN_VIDEO_PAGE_SIZE) &&
+    // The current producer always sends event-option paging metadata and
+    // reads total and LIMIT/OFFSET rows in a single SQL statement. A healthy
+    // current receipt must include the complete requested page. Keep the
+    // intentionally permissive legacy and degraded receipt compatibility.
+    (value.eventOptionsPaging === undefined || value.degraded ||
+      value.videos.length === Math.min(ADMIN_VIDEO_PAGE_SIZE, Math.max(0,
+        value.paging.total - (filters.page - 1) * ADMIN_VIDEO_PAGE_SIZE))) &&
     new Set(value.videos.map(video => video.id)).size === value.videos.length &&
     value.videos.every(video =>
       (!expectedRowStatus || video.status === expectedRowStatus) &&
