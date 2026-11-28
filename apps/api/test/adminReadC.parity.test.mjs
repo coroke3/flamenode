@@ -374,53 +374,85 @@ if (runUnderRootTsx(import.meta.url)) {
     insert(sqlite, "videos", { ...base, id: "av-huge", youtube_video_id: null });
     insert(sqlite, "video_members", { id: "vm-huge-0", video_id: "av-huge", name: "N", is_public_member: 1, order_index: 0, can_edit: 0 });
     const setName = sqlite.prepare("UPDATE video_members SET name = ? WHERE id = ?");
-    // Derive the byte overhead from the same SQLite JSON projection, not from JS length.
-    const projection = sqlite.prepare("SELECT json_group_array(json_object('name', name, 'role', role, 'x_user_id', x_user_id, 'is_public_member', is_public_member)) AS surface FROM video_members WHERE video_id = ?");
-    const overhead = Buffer.byteLength(projection.get("av-huge").surface) - 1;
+    // Match the actual detail SQL's order and JSON shape for both one and three rows.
+    const projection = sqlite.prepare("SELECT json_group_array(json_object('name', q.name, 'role', q.role, 'x_user_id', q.x_user_id, 'is_public_member', q.is_public_member)) AS surface FROM (SELECT m.name, m.role, m.x_user_id, m.is_public_member FROM video_members m WHERE m.video_id = ? ORDER BY m.order_index ASC, m.id ASC LIMIT 101) q");
     const limit = 64 * 1024;
-    for (const unit of ["N", "é", "あ", "🚀"]) {
+
+    async function checkSurface(size, names) {
+      const projected = projection.get("av-huge").surface;
+      assert.equal(Buffer.byteLength(projected), size);
+      const rows = JSON.parse(projected);
+      assert.deepEqual(rows.map(row => row.name), names, "projection order");
+      if (names.length > 1) {
+        assert.ok(rows.every(row => Buffer.byteLength(JSON.stringify(row)) < limit),
+          "each member is individually below the limit; bound applies to the aggregate");
+      }
+      // Observe the real data statement, not only a separately reconstructed projection.
+      const baseD1 = createD1(sqlite);
+      const receipts = [];
+      const d1 = {
+        ...baseD1,
+        prepare(sql) {
+          const stmt = baseD1.prepare(sql);
+          if (!sql.includes(") q) AS members,")) return stmt;
+          return {
+            ...stmt,
+            bind(...params) {
+              const bound = stmt.bind(...params);
+              return {
+                ...bound,
+                async first() {
+                  const row = await bound.first();
+                  receipts.push(row?.members);
+                  return row;
+                },
+              };
+            },
+          };
+        },
+      };
+      const res = await call("/videos/av-huge", "tok-root", { d1 });
+      assert.deepEqual(receipts, [projected], "actual detail SQL surface");
+      assert.equal(Buffer.byteLength(receipts[0]), size);
+      assert.equal(res.status, 200);
+      const validated = AdminVideoDetailResponseSchema.parse(res.body);
+      assert.equal(validated.truncated, size > limit);
+      assert.deepEqual(validated.video.members.map(member => member.name), size > limit ? [] : names);
+      assert.equal(validated.video.id, "av-huge");
+      assert.equal(res.headers.get("cache-control"), "private, no-store");
+      assert.equal(res.stats.statements, 3);
+      assert.equal(res.stats.writes, 0);
+    }
+
+    const units = ["N", "é", "あ", "🚀"];
+    const overhead = Buffer.byteLength(projection.get("av-huge").surface) - 1;
+    for (const unit of units) {
       for (const size of [limit - 1, limit, limit + 1]) {
         const padding = size - overhead;
         const width = Buffer.byteLength(unit);
         const name = unit.repeat(Math.floor(padding / width)) + "N".repeat(padding % width);
         setName.run(name, "vm-huge-0");
-        const projected = projection.get("av-huge").surface;
-        assert.equal(Buffer.byteLength(projected), size);
-        // Observe the real data statement, not only a separately reconstructed projection.
-        const baseD1 = createD1(sqlite);
-        const receipts = [];
-        const d1 = {
-          ...baseD1,
-          prepare(sql) {
-            const stmt = baseD1.prepare(sql);
-            if (!sql.includes(") q) AS members,")) return stmt;
-            return {
-              ...stmt,
-              bind(...params) {
-                const bound = stmt.bind(...params);
-                return {
-                  ...bound,
-                  async first() {
-                    const row = await bound.first();
-                    receipts.push(row?.members);
-                    return row;
-                  },
-                };
-              },
-            };
-          },
-        };
-        const res = await call("/videos/av-huge", "tok-root", { d1 });
-        assert.deepEqual(receipts, [projected], "actual detail SQL surface");
-        assert.equal(Buffer.byteLength(receipts[0]), size);
-        assert.equal(res.status, 200);
-        const validated = AdminVideoDetailResponseSchema.parse(res.body);
-        assert.equal(validated.truncated, size > limit);
-        assert.deepEqual(validated.video.members.map((member) => member.name), size > limit ? [] : [name]);
-        assert.equal(validated.video.id, "av-huge");
-        assert.equal(res.headers.get("cache-control"), "private, no-store");
-        assert.equal(res.stats.statements, 3);
-        assert.equal(res.stats.writes, 0);
+        await checkSurface(size, [name]);
+      }
+    }
+
+    // Retain the original three-row overflow control, now with exact byte boundaries.
+    // Insert the remaining rows out of order to exercise the producer's ordering.
+    setName.run("N", "vm-huge-0");
+    for (const i of [2, 1]) {
+      insert(sqlite, "video_members", { id: `vm-huge-${i}`, video_id: "av-huge", name: "N", is_public_member: 1, order_index: i, can_edit: 0 });
+    }
+    const aggregateOverhead = Buffer.byteLength(projection.get("av-huge").surface) - 3;
+    for (const unit of units) {
+      for (const size of [limit - 1, limit, limit + 1, 90_000]) {
+        const padding = size - aggregateOverhead;
+        const width = Buffer.byteLength(unit);
+        const names = Array.from({ length: 3 }, (_, i) => {
+          const bytes = Math.floor(padding / 3) + (i < padding % 3 ? 1 : 0);
+          return unit.repeat(Math.floor((bytes - 1) / width)) + "N".repeat((bytes - 1) % width) + String(i);
+        });
+        for (let i = 0; i < names.length; i++) setName.run(names[i], `vm-huge-${i}`);
+        await checkSurface(size, names);
       }
     }
   });
