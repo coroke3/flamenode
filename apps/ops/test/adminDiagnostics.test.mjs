@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, useNavigate } from "react-router-dom";
 import { JSDOM } from "jsdom";
-import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, getAdminDeepHealthCandidate, getAdminIntegrityCandidate } from "../.test-dist/apps/ops/src/api/adminDiagnostics.js";
+import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, getAdminDeepHealthCandidate, getAdminIntegrityCandidate, hasCompleteHealthResults } from "../.test-dist/apps/ops/src/api/adminDiagnostics.js";
 import { AdminHealth, AdminHealthView } from "../.test-dist/apps/ops/src/routes/admin/AdminHealth.js";
 import { AdminSecurity, AdminSecurityView } from "../.test-dist/apps/ops/src/routes/admin/AdminSecurity.js";
 import { AdminWorkers, AdminWorkersView } from "../.test-dist/apps/ops/src/routes/admin/AdminWorkers.js";
@@ -1938,4 +1938,41 @@ test("U03b staged integrity collector preserves zero-finding omission and exact 
   const aborted = new AbortController();
   aborted.abort();
   assert.deepEqual(await run(undefined, aborted.signal), { called: [], result: { status: "unavailable" } });
+});
+
+test("MIG-0736 U03a: health sample bounds apply to complete receipts and serial collection", async () => {
+  const fixedZero = new Set(["system_settings_single_row", "video_statistics_columns",
+    "chapter_non_chapter_marker", "public_api_event_flag"]);
+  const invalid = { status: "ok", data: { diagnosticError: "invalid_receipt" } };
+  const catalog = { status: "all", error: null, results: [], checkIds: deepIds };
+  const paths = ["/api/admin-read/ops/health?deep=1", ...deepIds.map(id => "/api/admin-read/ops/health/checks/" + id)];
+  for (const [fullRun, rows] of [[false, operationalResults], [true, deepResults]]) {
+    assert.equal(hasCompleteHealthResults(rows, fullRun), true);
+    for (const [index, row] of rows.entries()) {
+      for (const n of [0, 1, 5, 6]) {
+        const changed = rows.map((item, i) => i === index
+          ? { ...item, samples: Array.from({length: n}, (_, k) => "sample:" + k) } : item);
+        const allowed = n <= 5 && (!fixedZero.has(row.id) || n === 0);
+        assert.equal(hasCompleteHealthResults(changed, fullRun), allowed, row.id + ":" + n);
+      }
+    }
+  }
+  for (const [index, row] of deepResults.entries()) {
+    for (const n of [0, 1, 5, 6]) {
+      const changed = deepResults.map((item, i) => i === index
+        ? { ...item, samples: Array.from({length: n}, (_, k) => "sample:" + k) } : item);
+      const allowed = n <= 5 && (!fixedZero.has(row.id) || n === 0);
+      const called = [];
+      const actual = await getAdminDeepHealthCandidate(async path => {
+        const i = called.length;
+        called.push(path);
+        return response(200, i === 0 ? catalog : { status: "all", error: null, results: [changed[i - 1]] });
+      });
+      assert.deepEqual(actual, allowed
+        ? { status: "ok", data: { status: "all", error: null, results: changed } }
+        : invalid, row.id + ":" + n);
+      assert.deepEqual(called, allowed ? paths : paths.slice(0, index + 2),
+        "invalid sample receipt must stop immediately without partial results");
+    }
+  }
 });

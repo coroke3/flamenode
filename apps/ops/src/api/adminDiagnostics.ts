@@ -164,8 +164,16 @@ export function hasCompleteHealthResults(results: AdminHealthResponse["results"]
   return results.every(isConsistentHealthResult);
 }
 
-function isConsistentHealthResult({ id, status, count }: AdminHealthResponse["results"][number]): boolean {
+function isConsistentHealthResult({ id, status, count, samples }: AdminHealthResponse["results"][number]): boolean {
   if (!Number.isSafeInteger(count) || count < 0) return false;
+  // Match the pinned health producers: sampled rows are capped at five;
+  // invariant-only checks never include samples. Count and sample reads may
+  // observe different snapshots, so do not infer sample cardinality from count.
+  if (samples.length > 5) return false;
+  if (samples.length !== 0 && (
+    id === "system_settings_single_row" || id === "video_statistics_columns" ||
+    id === "chapter_non_chapter_marker" || id === "public_api_event_flag"
+  )) return false;
   switch (id) {
     case "system_settings_single_row":
       return status === (count === 1 ? "ok" : "warn");
