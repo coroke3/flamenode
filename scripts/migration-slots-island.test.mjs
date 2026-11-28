@@ -1213,17 +1213,34 @@ test("U03k host serializes mutations and reconciles only a committed current vie
   const onOutcome = (outcome, isCurrent) => outcomes.push({
     kind: outcome.kind, message: outcome.message, current: isCurrent(),
   });
-  const Harness = () => React.createElement(EventSlotsViewerIsland, {
+  let speculativeReads = 0;
+  let suspendedRenders = 0;
+  const never = new Promise(() => {});
+  const speculativeRefreshPublic = async () => {
+    speculativeReads += 1;
+    return true;
+  };
+  const Suspend = () => {
+    suspendedRenders += 1;
+    throw never;
+  };
+  const Harness = ({ speculative = false }) => React.createElement(EventSlotsViewerIsland, {
     eventId: "e", baseSlots, accepting: true, eventStatus: "open",
-    refreshPublic, onNavigate,
+    refreshPublic: speculative ? speculativeRefreshPublic : refreshPublic, onNavigate,
   }, viewer => {
     snapshot = viewer;
     runMutation = viewer.runMutation;
-    return React.createElement("div", null, viewer.loading ? "loading" : "ready");
+    return speculative
+      ? React.createElement(Suspend)
+      : React.createElement("div", null, viewer.loading ? "loading" : "ready");
   });
   const root = createRoot(dom.window.document.getElementById("root"));
+  const tree = (speculative = false) => React.createElement(
+    React.Suspense, { fallback: React.createElement("div", null, "suspended") },
+    React.createElement(Harness, { speculative }),
+  );
   const render = () => React.act(async () => {
-    root.render(React.createElement(Harness));
+    root.render(tree());
     await new Promise(resolve => setTimeout(resolve, 10));
   });
   const settleOverlay = (index, id) => React.act(async () => {
@@ -1501,6 +1518,53 @@ test("U03k host serializes mutations and reconciles only a committed current vie
     assert.equal(mutationCalls, 11, "lock released after callback exception");
     assert.equal(publicReads, 8);
     assert.equal(requests.length, 14);
+
+    // A concurrent transition can render a different public-read port without
+    // committing it. A late stale write still belongs to the committed host.
+    let resolveSpeculativeWrite;
+    let speculativeWrite;
+    await React.act(async () => {
+      speculativeWrite = runMutation(presentation, () => {
+        mutationCalls += 1;
+        return new Promise(resolve => { resolveSpeculativeWrite = resolve; });
+      }, onOutcome);
+    });
+    await React.act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+    });
+    assert.equal(requests.length, 15);
+    await settleOverlay(14, "x8");
+    const committedReceipt = snapshot.captureMutationReceipt();
+    const priorOutcomes = outcomes.length;
+    assert.equal(committedReceipt(), true);
+    await React.act(async () => {
+      React.startTransition(() => root.render(tree(true)));
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.ok(suspendedRenders > 0, "speculative host must actually render");
+    assert.equal(dom.window.document.getElementById("root").textContent, "ready",
+      "transition has not committed its suspended tree");
+    assert.equal(committedReceipt(), true);
+    let speculativeResult;
+    await React.act(async () => {
+      resolveSpeculativeWrite({ status: 200, result: { ok: true, slotId: "s" } });
+      speculativeResult = await speculativeWrite;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.equal(speculativeResult.kind, "stale");
+    assert.equal(speculativeReads, 0, "never call an uncommitted RH-020 port");
+    assert.equal(publicReads, 9, "committed successor owns the public reconciliation");
+    assert.equal(requests.length, 16, "committed successor receives one private read");
+    assert.equal(committedReceipt(), false);
+    assert.equal(outcomes.length, priorOutcomes, "obsolete result is not presented");
+    assert.equal(mutationCalls, 12, "no mutation replay");
+    // Abandon the transition and settle the real read.
+    await render();
+    await settleOverlay(15, "x8");
+    assert.equal(snapshot.canManageOwnSlots, true);
+    assert.equal(speculativeReads, 0);
+    assert.equal(publicReads, 9);
+    assert.equal(requests.length, 16);
   } finally {
     await React.act(async () => root.unmount());
     globalThis.fetch = previousFetch;

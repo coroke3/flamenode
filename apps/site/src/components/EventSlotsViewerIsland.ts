@@ -394,11 +394,15 @@ export function EventSlotsViewerIsland<T extends ViewerSlotBase>({
     refreshViewer: state.refresh,
     refreshPublic: refreshPublicRead,
   });
-  currentHostRef.current = {
-    capture: state.captureMutationReceipt,
-    refreshViewer: state.refresh,
-    refreshPublic: refreshPublicRead,
-  };
+  // Reconciliation may run while a concurrent render is suspended or
+  // abandoned. Publish its receipt and read ports only after React commits.
+  React.useLayoutEffect(() => {
+    currentHostRef.current = {
+      capture: state.captureMutationReceipt,
+      refreshViewer: state.refresh,
+      refreshPublic: refreshPublicRead,
+    };
+  }, [state.captureMutationReceipt, state.refresh, refreshPublicRead]);
   const reconcileCurrent = React.useCallback(async () => {
     if (!hostMounted.current || reconcileInFlight.current || !staleReconcilePending.current) return;
     const current = currentHostRef.current;
