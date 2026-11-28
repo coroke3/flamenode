@@ -453,23 +453,27 @@ export function EventSlotsViewerIsland<T extends ViewerSlotBase>({
         navigate(outcome.path);
         return { kind: "settled", outcome, isCurrent: receipt };
       }
-      onOutcome?.(outcome, receipt);
-      if (outcome.refresh && hostMounted.current) {
-        // The callback itself may synchronously retire this receipt.
-        if (receipt()) {
-          try {
-            await refreshPublicRead();
-          } catch {
-            // The private RH-014 read below still runs after an RH-020 failure.
+      try {
+        onOutcome?.(outcome, receipt);
+      } finally {
+        // A presentation callback can throw after a committed write (or
+        // retire its own receipt). Its exception must not bypass the owed
+        // read-only reconciliation or permit a new POST on the old snapshot.
+        // Do not return from finally: preserve the callback's original error.
+        if (outcome.refresh && hostMounted.current) {
+          if (receipt()) {
+            try {
+              await refreshPublicRead();
+            } catch {
+              // The private RH-014 read below still runs after an RH-020 failure.
+            }
           }
           if (receipt()) {
             state.refresh();
-            return { kind: "settled", outcome, isCurrent: receipt };
+          } else if (hostMounted.current) {
+            staleReconcilePending.current = true;
+            await reconcileCurrent();
           }
-        }
-        if (hostMounted.current) {
-          staleReconcilePending.current = true;
-          await reconcileCurrent();
         }
       }
       return { kind: "settled", outcome, isCurrent: receipt };

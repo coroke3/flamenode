@@ -1435,6 +1435,72 @@ test("U03k host serializes mutations and reconciles only a committed current vie
     assert.equal(requests.length, 11, "current successor gets a fresh private read");
     await settleOverlay(10, "x6");
     assert.equal(mutationCalls, 7);
+
+    // A throwing presentation callback is not proof the POST failed. Keep
+    // the original error observable while retiring the committed snapshot.
+    const presentationError = new Error("presentation callback failed");
+    const beforeThrow = snapshot.captureMutationReceipt();
+    await React.act(async () => {
+      await assert.rejects(runMutation(presentation, async () => {
+        mutationCalls += 1;
+        return { status: 200, result: { ok: true, slotId: "s" } };
+      }, (outcome, isCurrent) => {
+        assert.equal(outcome.kind, "success");
+        assert.equal(isCurrent(), true);
+        throw presentationError;
+      }), error => error === presentationError);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.equal(mutationCalls, 8, "throwing callback cannot replay a successful POST");
+    assert.equal(publicReads, 7, "successful write still owes one RH-020 read");
+    assert.equal(requests.length, 12, "successful write still owes one RH-014 read");
+    assert.equal(beforeThrow(), false, "throwing callback cannot retain a stale receipt");
+    await settleOverlay(11, "x6");
+
+    // If the callback retires its receipt and then throws, reconciliation
+    // must wait for the successor rather than reading under the old identity.
+    await React.act(async () => {
+      await assert.rejects(runMutation(presentation, async () => {
+        mutationCalls += 1;
+        return { status: 409, result: { ok: false, reason: "slot_conflict", message: "conflict" } };
+      }, (outcome, isCurrent) => {
+        assert.equal(outcome.kind, "failure");
+        assert.equal(isCurrent(), true);
+        dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+        assert.equal(isCurrent(), false);
+        throw presentationError;
+      }), error => error === presentationError);
+    });
+    assert.equal(mutationCalls, 9);
+    assert.equal(publicReads, 7, "retired receipt cannot start a public read");
+    assert.equal(requests.length, 13);
+    await settleOverlay(12, "x7");
+    assert.equal(publicReads, 8, "successor retains the conflict reconciliation");
+    assert.equal(requests.length, 14);
+    await settleOverlay(13, "x7");
+
+    // A non-refresh denial retains its normal read-free policy even when
+    // presentation throws. The host must also release its single-flight lock.
+    await React.act(async () => {
+      await assert.rejects(runMutation(presentation, async () => {
+        mutationCalls += 1;
+        return { status: 400, result: { ok: false, message: "invalid" } };
+      }, () => { throw presentationError; }), error => error === presentationError);
+    });
+    assert.equal(publicReads, 8);
+    assert.equal(requests.length, 14);
+    assert.equal(mutationCalls, 10);
+    let afterThrow;
+    await React.act(async () => {
+      afterThrow = await runMutation(presentation, async () => {
+        mutationCalls += 1;
+        return { status: 400, result: { ok: false, message: "invalid" } };
+      });
+    });
+    assert.equal(afterThrow.kind, "settled");
+    assert.equal(mutationCalls, 11, "lock released after callback exception");
+    assert.equal(publicReads, 8);
+    assert.equal(requests.length, 14);
   } finally {
     await React.act(async () => root.unmount());
     globalThis.fetch = previousFetch;
