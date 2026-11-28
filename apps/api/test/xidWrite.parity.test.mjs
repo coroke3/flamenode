@@ -583,7 +583,7 @@ if (runUnderRootTsx(import.meta.url)) {
       let identityBinds = null;
       const prepare = w.d1.prepare.bind(w.d1);
       w.d1.prepare = (sql) => {
-        if (!sql.includes("resolution_scope AS (")) return prepare(sql);
+        if (!/\bresolution_scope\s+AS\s+(?:MATERIALIZED\s+)?\(/.test(sql)) return prepare(sql);
         query = sql;
         // Synthetic migrated-schema fixture only. The production handler
         // intentionally returns a fixed private error rather than DB text.
