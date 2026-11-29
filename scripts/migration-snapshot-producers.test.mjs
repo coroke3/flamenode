@@ -522,7 +522,7 @@ test("MIG-0509 regression: batched user index and index-handle profiles have sep
         assert.equal(after.iconUrl, before.iconUrl, "route membership must not change icon projection");
         const pages = await loadVideoPagesForBuild(env, NOW, data.users);
         const first = pages.filter(page => page.videoId === "index-work-0");
-        assert.deepEqual(first.map(page => page.slug).sort(), ["index-work-0", "idx00000000"]);
+        assert.deepEqual(first.map(page => page.slug).sort(), ["idx00000000", "index-work-0"]);
         for (const page of first) {
           assert.equal(page.data.creator.xUserId, "index");
           assert.equal(page.data.creator.profileHref, href);
