@@ -87,10 +87,21 @@ export async function loadPublicXIconMapForBuild(
   }
 }
 
-/** Preserve CURRENT video-member icon and profile-link rules in one pure projection.
- * A map entry with a null icon deliberately suppresses the legacy icon; only
- * registered/none entries (or an existing public-profile flag) add a link.
- */
+/** Preserve CURRENT icon and profile eligibility; emitted route membership is an additional link-only fence. */
+/** A profile link is valid only when the target profile page is emitted by this build. */
+export type EmittedProfileMembership = ReadonlyMap<string, unknown>;
+
+export function hasBuildProfileLink(
+  xUserId: string | null,
+  hasPublicProfile: boolean | null | undefined,
+  iconMap: ReadonlyMap<string, PublicXIconEntry>,
+  emittedProfiles?: EmittedProfileMembership,
+): boolean {
+  if (!xUserId) return false;
+  const eligible = (hasPublicProfile ?? false) || hasProjectedPublicProfile({ xUserId, iconMap });
+  return eligible && (emittedProfiles === undefined || emittedProfiles.has(xUserId));
+}
+
 export function projectVideoMemberPresentation(
   member: {
     x_user_id: string | null;
@@ -98,6 +109,7 @@ export function projectVideoMemberPresentation(
     has_public_profile?: boolean | null;
   },
   iconMap: ReadonlyMap<string, PublicXIconEntry>,
+  emittedProfiles?: EmittedProfileMembership,
 ): { iconUrl: string | null; profileHref: string | null } {
   const xUserId = member.x_user_id;
   return {
@@ -106,8 +118,7 @@ export function projectVideoMemberPresentation(
       iconMap,
       legacyIconUrl: member.icon_url ?? null,
     })),
-    profileHref: xUserId &&
-      ((member.has_public_profile ?? false) || hasProjectedPublicProfile({ xUserId, iconMap }))
+    profileHref: hasBuildProfileLink(xUserId, member.has_public_profile, iconMap, emittedProfiles)
       ? `/user/${xUserId}`
       : null,
   };
@@ -117,14 +128,14 @@ export function projectVideoMemberPresentation(
 export function projectEventDetailIcons(
   detail: StaticEventDetail,
   iconMap: ReadonlyMap<string, PublicXIconEntry>,
+  emittedProfiles?: EmittedProfileMembership,
 ): StaticEventDetail {
   return {
     ...detail,
     publicStaff: detail.publicStaff.map((m) => ({
       ...m,
       icon_url: resolveProjectedIcon({ xUserId: m.x_user_id, iconMap, legacyIconUrl: m.icon_url }),
-      has_public_profile: (m.has_public_profile ?? false) ||
-        hasProjectedPublicProfile({ xUserId: m.x_user_id, iconMap }),
+      has_public_profile: hasBuildProfileLink(m.x_user_id, m.has_public_profile, iconMap, emittedProfiles),
     })),
     publicVideos: detail.publicVideos.map((v) => ({
       ...v,
