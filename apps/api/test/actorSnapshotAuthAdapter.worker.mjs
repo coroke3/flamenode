@@ -40,7 +40,7 @@ async function initialize(db) {
     'CREATE TABLE IF NOT EXISTS "verificationToken" ("identifier" TEXT NOT NULL, "token" TEXT NOT NULL, "expires" INTEGER NOT NULL, PRIMARY KEY ("identifier", "token"))',
     'CREATE UNIQUE INDEX IF NOT EXISTS u04ar_user_discord_id_unique ON "user" ("discord_id")',
     "CREATE TABLE IF NOT EXISTS u04ar_link_audit (id TEXT PRIMARY KEY, target_id TEXT NOT NULL, actor_user_id TEXT NOT NULL, before_discord_id TEXT, after_discord_id TEXT)",
-    "CREATE TABLE IF NOT EXISTS u04ar_link_assertion (id TEXT PRIMARY KEY)",
+    "CREATE TABLE IF NOT EXISTS u04ar_link_assertion (id TEXT PRIMARY KEY CHECK (id = 'discord-link-updated'))",
     "CREATE TABLE IF NOT EXISTS u04ar_actor_sequence (id INTEGER PRIMARY KEY CHECK(id=1), n INTEGER NOT NULL CHECK(typeof(n)='integer' AND n BETWEEN 0 AND 9007199254740991))",
     "INSERT OR IGNORE INTO u04ar_actor_sequence (id,n) VALUES (1,0)",
     "CREATE TABLE IF NOT EXISTS u04ar_user_history (version INTEGER PRIMARY KEY, id TEXT NOT NULL, name TEXT, image TEXT, discord_id TEXT, active_x_user_id TEXT, operation TEXT NOT NULL)",
@@ -93,7 +93,7 @@ async function probeDiscordLink(rawDb) {
       throw new Error("U04AS_LINK_MUTATION_OR_AUDIT_SHAPE_INVALID");
     }
     const assertUpdate = mutationDb.insert(u04arLinkAssertion).values({
-      id: sql.raw("CASE WHEN changes() = 1 THEN 'discord-link-updated' ELSE json_extract('not-valid-json', '
+      id: sql.raw("CASE WHEN changes() = 1 THEN 'discord-link-updated' ELSE 'invalid' END"),
   await initialize(db);
   const config = buildUnmountedAuthConfig({
     d1: db,
