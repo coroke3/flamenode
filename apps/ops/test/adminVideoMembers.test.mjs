@@ -202,3 +202,64 @@ test("MIG-0730 U02cz: GET validates exactly the array used at its 100-row gate",
   assert.equal(reads, 1, "the top-level member getter is read only once");
   assert.equal(traversed, 0, "the substituted oversized member data is never visited");
 });
+
+test("MIG-0730: complete multilingual streamed read is atomic across body failures and revocation", async () => {
+  // CURRENT's replacement editor needs all 100 public members and their 30
+  // managed chapters, even when the read exceeds 64 KiB. The 256 KiB write
+  // envelope is a separate, still-unaccepted contract; do not test a partial
+  // read as success. This independent wire fixture does not import #943.
+  const body = snapshot("v1", Array.from({ length: 100 }, (_, i) => member(i, {
+    chapters: Array.from({ length: 30 }, (_, j) => ({
+      time: j + ":00",
+      label: "Chapter " + j + " " + "章".repeat(100),
+      note: i + ":" + j + ":" + (i % 2 ? "界".repeat(990) : "😀".repeat(495)),
+    })),
+  })));
+  const bytes = new TextEncoder().encode(JSON.stringify(body));
+  assert.ok(bytes.byteLength > 65536);
+  const chunkSize = 4093; // deliberately not aligned to UTF-8 characters
+  function streamed(mode, controller) {
+    let offset = 0;
+    const end = mode === "truncated" ? bytes.length - 1 : bytes.length;
+    return new Response(new ReadableStream({
+      pull(stream) {
+        if (mode === "error" && offset >= 3 * chunkSize) {
+          stream.error(new Error("synthetic body transport failure"));
+          return;
+        }
+        if (offset === end) {
+          stream.close();
+          return;
+        }
+        const next = Math.min(offset + chunkSize, end);
+        stream.enqueue(bytes.subarray(offset, next));
+        offset = next;
+        // The injected Response still delivers valid JSON. The adapter must
+        // suppress the whole decoded receipt even if the body reaches EOF.
+        if (mode === "revoked" && offset >= 3 * chunkSize && !controller.signal.aborted) {
+          controller.abort();
+        }
+      },
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  }
+  for (const mode of ["complete", "truncated", "error", "revoked"]) {
+    const controller = new AbortController();
+    let calls = 0;
+    const result = await readAdminVideoMembers("v1", async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/admin-read/videos/v1/members");
+      assert.equal(init.signal, controller.signal);
+      assert.equal(init.cache, "no-store");
+      return streamed(mode, controller);
+    }, controller.signal);
+    assert.equal(calls, 1);
+    assert.equal(controller.signal.aborted, mode === "revoked");
+    if (mode === "complete") {
+      assert.equal(result.status, "ok");
+      assert.deepEqual(result.data, body, "every chapter and member must survive the streamed receipt");
+      assert.equal(result.data.initialMembers.flatMap(row => row.chapters).length, 3000);
+    } else {
+      assert.deepEqual(result, { status: "unavailable" }, mode + " must not expose any partial receipt");
+    }
+  }
+});
