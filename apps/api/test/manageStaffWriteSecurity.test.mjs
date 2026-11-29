@@ -149,6 +149,13 @@ function setup({ user = ADMIN, fault, failQueue = false, failRouteDb = false, ro
   return { db, sqlite, stats, count, before, initial, receipt, send };
 }
 
+function installTargetOwnerLinkFault(sqlite) {
+  sqlite.function("sec933_target_owner_fault", () => { throw new Error(CANARY); });
+  sqlite.exec("ALTER TABLE x_users RENAME TO x_users_sec933_source; " +
+    "CREATE VIEW x_users AS SELECT id, CASE WHEN id='target_x' THEN sec933_target_owner_fault() " +
+    "ELSE approval_status END AS approval_status FROM x_users_sec933_source;");
+}
+
 async function withThrowingDiagnostics(run) {
   const originalError = console.error;
   const originalWarn = console.warn;
@@ -173,6 +180,10 @@ const coherentActorRead = (statement) =>
 
 const staffRead = (sql) => /SELECT \* FROM event_staff WHERE event_id = \?/i.test(sql);
 const transferRead = (sql) => /from\s+"event_staff"\s+where/i.test(sql);
+const transferLinkChecksRead = (statement) =>
+  /WITH\s+actor_self\s+AS/i.test(statement) &&
+  /self_link\.auth_user_id\s*=/i.test(statement) &&
+  /owner_xu\.id\s*=/i.test(statement);
 const permissionRead = (sql) => /SELECT event_staff\.event_id AS event_id/i.test(sql);
 
 test("SEC-800: provider prefix and throwing diagnostic cannot escape staff write failures", async () => {
@@ -262,8 +273,8 @@ test("SEC-933: non-admin Hono owner transfer preserves staged reads (session/Wri
     assert.equal(result.status, 200, await result.clone().text());
     assert.equal(
       s.stats.reads - readsBefore,
-      5,
-      "CostGuard + event.members permission + actor/staff preflight + approved self-link + target owner-link; session/WriteGuard are not mounted in this fixture",
+      4,
+      "CostGuard + event.members permission + actor/staff preflight + one combined self/conditional-target link check; session/WriteGuard are not mounted in this fixture",
     );
     assert.ok(s.stats.batches >= 1, "the transfer and projection use D1 batch writes");
     assert.equal(s.receipt.readFaults, 0);
@@ -273,10 +284,6 @@ test("SEC-933: non-admin Hono owner transfer preserves staged reads (session/Wri
 });
 
 test("SEC-933: staged transfer preparation reads cannot impersonate exact trusted conflicts", async () => {
-  const selfLinkRead = (sql) =>
-    /from\s+"x_user_account_links"/i.test(sql) && /"auth_user_id"\s*=/i.test(sql);
-  const targetOwnerLinkRead = (sql) =>
-    /from\s+"x_user_account_links"/i.test(sql) && /"link_role"\s*=/i.test(sql);
   const cases = [
     {
       label: "stage-one actor/staff projection",
@@ -284,26 +291,19 @@ test("SEC-933: staged transfer preparation reads cannot impersonate exact truste
       message: "移譲元は現在の代表者である必要があります。",
     },
     {
-      label: "approved self-link read after transfer validation",
-      match: selfLinkRead,
+      label: "combined self-link and conditional target-operability read",
+      match: transferLinkChecksRead,
       message: "確認のため「SELF CHANGE ev-1」と入力してください。",
-    },
-    {
-      label: "target owner-link read after self-confirmation",
-      match: targetOwnerLinkRead,
-      message: "イベント代表者には、承認済みX IDとowner roleのaccount linkが必要です。",
     },
   ];
   for (const scenario of cases) {
-    const s = setup({
-      fault: { match: scenario.match, error: new Error(scenario.message) },
-    });
+    const s = setup({ fault: { match: scenario.match, error: new Error(scenario.message) } });
     try {
       s.sqlite.exec(
         "INSERT INTO x_users (id, x_name, approval_status) VALUES ('target_x', 'Target', 'approved');" +
         "INSERT INTO x_user_account_links (auth_user_id, x_user_id, link_role) VALUES ('admin-1', 'target_x', 'owner');" +
         "INSERT INTO event_staff (id, event_id, x_user_id, display_name, permission_preset, is_public, created_at, updated_at) " +
-        "VALUES ('s-target', 'ev-1', 'target_x', 'Target', 'reviewer', 0, 1, 1);",
+        "VALUES ('s-target', 'ev-1', 'target_x', 'Target', 'reviewer', 0, 1, 1);"
       );
       const before = s.before();
       await withThrowingDiagnostics(async ({ errors }) => {
@@ -321,7 +321,6 @@ test("SEC-933: staged transfer preparation reads cannot impersonate exact truste
     }
   }
 });
-
 test("SEC-800: hostile error inspection and permission diagnostics fail closed", async () => {
   let inspections = 0;
   const getter = new Error();
@@ -1232,18 +1231,41 @@ test("SEC-800: shared ownership read wrappers preserve pinned Next control-flow 
       /"event_staff"\."id"\s+IN\s*\(\s*\?\s*,\s*\?\s*\)/i.test(where);
   };
   const cases = [
-    ["coherent owner eligibility read", coherentActorRead, (db) => assertActorMayAssignOwner({
-      db, eventId: "ev-1", actorUserId: "admin-1", isSiteAdmin: false,
-    })],
-    ["approved-X self-confirmation read", approvedLinkedXRead, (db) => getApprovedXIdsForUser(db, "admin-1")],
-    ["ownership transfer target read", transferTargetRead, (db) => transferEventOwnership({
-      db, eventId: "ev-1", fromStaffId: "s-owner", toStaffId: "s-target",
-      actorUserId: "admin-1", isSiteAdmin: true, reason: "handover", confirmText: "TRANSFER ev-1",
-      selfConfirmText: "SELF CHANGE ev-1",
-    })],
+    {
+      label: "coherent owner eligibility read",
+      match: coherentActorRead,
+      invoke: (db) => assertActorMayAssignOwner({ db, eventId: "ev-1", actorUserId: "admin-1", isSiteAdmin: false }),
+      readMethods: [undefined, "raw"],
+    },
+    {
+      label: "approved-X self-confirmation helper read",
+      match: approvedLinkedXRead,
+      invoke: (db) => getApprovedXIdsForUser(db, "admin-1"),
+      readMethods: [undefined, "raw"],
+    },
+    {
+      label: "ownership transfer staff before-image read",
+      match: transferTargetRead,
+      invoke: (db) => transferEventOwnership({
+        db, eventId: "ev-1", fromStaffId: "s-owner", toStaffId: "s-target",
+        actorUserId: "admin-1", isSiteAdmin: true, reason: "handover", confirmText: "TRANSFER ev-1",
+        selfConfirmText: "SELF CHANGE ev-1",
+      }),
+      readMethods: [undefined, "raw"],
+    },
+    {
+      label: "ownership transfer ordered link-check read",
+      match: transferLinkChecksRead,
+      invoke: (db) => transferEventOwnership({
+        db, eventId: "ev-1", fromStaffId: "s-owner", toStaffId: "s-target",
+        actorUserId: "admin-1", isSiteAdmin: true, reason: "handover", confirmText: "TRANSFER ev-1",
+        selfConfirmText: "SELF CHANGE ev-1",
+      }),
+      readMethods: [undefined, "all"],
+    },
   ];
-  const faultCases = cases.flatMap(([label, match, invoke]) => [undefined, "raw"].map((readMethod) => ({
-    label: `${label} (${readMethod ?? "prepare"})`, match, invoke, readMethod,
+  const faultCases = cases.flatMap(({ readMethods, ...item }) => readMethods.map((readMethod) => ({
+    ...item, readMethod, label: `${item.label} (${readMethod ?? "prepare"})`,
   })));
   for (const { label, match, invoke, readMethod } of faultCases) {
     const s = setup({ user: MEMBER, fault: { match, error: redirectError, readMethod } });
@@ -1454,66 +1476,58 @@ test("SEC-933: parent SA-034 transfer accounts for both batches and preserves po
 // receipt precedes transfer-input validation; decoded self membership follows
 // it; target operability follows self-confirmation. Later provider faults must
 // not supersede an already-determined domain denial. Exercise prepare/raw paths.
-test("SEC-933: transfer preserves validation precedence over later provider read failures", async () => {
-  const approvedLinkRead = (statement) =>
-    /FROM\s+"x_user_account_links"/i.test(statement) &&
-    /"x_users"\."approval_status"\s*=\s*\?/i.test(statement);
-  const targetOwnerRead = (statement) =>
-    approvedLinkRead(statement) &&
-    /"x_user_account_links"\."link_role"\s*=\s*\?/i.test(statement);
-  const selfLinkRead = (statement) =>
-    approvedLinkRead(statement) && !targetOwnerRead(statement) &&
-    /"x_user_account_links"\."auth_user_id"\s*=\s*\?/i.test(statement);
+test("SEC-933: transfer preserves validation precedence over a conditional target provider failure", async () => {
   const wrongTransfer = "確認のため「TRANSFER ev-1」と入力してください。";
   const missingTarget = "移譲先は同じイベントに登録済みのスタッフを選択してください。";
   const wrongSelf = "確認のため「SELF CHANGE ev-1」と入力してください。";
   for (const user of [ADMIN, MEMBER]) {
-    for (const readMethod of [undefined, "raw"]) {
-      for (const [phase, match] of [["self", selfLinkRead], ["target", targetOwnerRead]]) {
-        for (const scenario of ["wrong-transfer", "missing-target", "wrong-self", "valid"]) {
-          const label = [user.role, readMethod ?? "prepare", phase, scenario].join("/");
-          const s = setup({ user, fault: { match, readMethod, error: new Error(wrongSelf) } });
-          try {
-            s.sqlite.exec("INSERT INTO x_users (id,x_name,approval_status) VALUES ('target_x','Target','approved');" +
-              "INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES ('admin-1','target_x','owner');");
-            if (scenario !== "missing-target") s.sqlite.exec(
-              "INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,is_public,created_at,updated_at) " +
-              "VALUES ('s-target','ev-1','target_x','Target','reviewer',0,1,1)"
-            );
-            const before = s.before();
-            const rowsBefore = s.sqlite.prepare("SELECT * FROM event_staff ORDER BY id").all();
-            const markerBefore = s.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all();
-            const body = { ...transfer,
-              confirm_text: scenario === "wrong-transfer" ? "TRANSFER other" : transfer.confirm_text,
-              self_confirm_text: scenario === "wrong-self" ? "SELF CHANGE other" : transfer.self_confirm_text,
-            };
-            const expectedMessage = scenario === "wrong-transfer" ? wrongTransfer :
-              scenario === "missing-target" ? missingTarget :
-              scenario === "wrong-self" && phase === "target" ? wrongSelf : GENERIC;
-            const reachesFault = expectedMessage === GENERIC;
-            await withThrowingDiagnostics(async ({ errors, warningArgs }) => {
-              const res = await s.send("POST", "/owner-transfer", body);
-              assert.equal(res.status, reachesFault ? 503 : 409, label);
-              assert.equal(res.headers.get("cache-control"), "private, no-store", label);
-              assert.deepEqual(await res.json(), { ok: false, message: expectedMessage }, label);
-              assert.deepEqual(errors, reachesFault ? [["[MIG-0654] owner transfer unavailable"]] : [], label);
-              assert.deepEqual(warningArgs, [], label);
-            });
-            assert.equal(s.receipt.readFaults, reachesFault ? 1 : 0, label);
-            assert.equal(s.stats.batches, 0, label);
-            assert.deepEqual(s.before(), before, label);
-            assert.deepEqual(s.sqlite.prepare("SELECT * FROM event_staff ORDER BY id").all(), rowsBefore, label);
-            assert.deepEqual(s.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all(), markerBefore, label);
-          } finally {
-            s.sqlite.close();
-          }
+    for (const phase of ["self-link", "target-owner"]) {
+      for (const scenario of ["wrong-transfer", "missing-target", "wrong-self", "valid"]) {
+        const label = [user.role, phase, scenario].join("/");
+        const fault = phase === "self-link"
+          ? { match: transferLinkChecksRead, error: new Error(wrongSelf) }
+          : undefined;
+        const s = setup({ user, fault });
+        try {
+          s.sqlite.exec("INSERT INTO x_users (id,x_name,approval_status) VALUES ('target_x','Target','approved');" +
+            "INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES ('admin-1','target_x','owner');");
+          if (scenario !== "missing-target") s.sqlite.exec(
+            "INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,is_public,created_at,updated_at) " +
+            "VALUES ('s-target','ev-1','target_x','Target','reviewer',0,1,1)"
+          );
+          if (phase === "target-owner") installTargetOwnerLinkFault(s.sqlite);
+          const before = s.before();
+          const rowsBefore = s.sqlite.prepare("SELECT * FROM event_staff ORDER BY id").all();
+          const markerBefore = s.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all();
+          const body = { ...transfer,
+            confirm_text: scenario === "wrong-transfer" ? "TRANSFER other" : transfer.confirm_text,
+            self_confirm_text: scenario === "wrong-self" ? "SELF CHANGE other" : transfer.self_confirm_text,
+          };
+          const expectedMessage = scenario === "wrong-transfer" ? wrongTransfer :
+            scenario === "missing-target" ? missingTarget :
+            scenario === "wrong-self" && phase === "target-owner" ? wrongSelf : GENERIC;
+          const reachesFault = expectedMessage === GENERIC;
+          await withThrowingDiagnostics(async ({ errors, warningArgs }) => {
+            const res = await s.send("POST", "/owner-transfer", body);
+            assert.equal(res.status, reachesFault ? 503 : 409, label);
+            assert.equal(res.headers.get("cache-control"), "private, no-store", label);
+            assert.deepEqual(await res.json(), { ok: false, message: expectedMessage }, label);
+            assert.deepEqual(errors, reachesFault ? [["[MIG-0654] owner transfer unavailable"]] : [], label);
+            assert.deepEqual(warningArgs, [], label);
+          });
+          const injectedReadFault = phase === "self-link" && reachesFault ? 1 : 0;
+          assert.equal(s.receipt.readFaults, injectedReadFault, label);
+          assert.equal(s.stats.batches, 0, label);
+          assert.deepEqual(s.before(), before, label);
+          assert.deepEqual(s.sqlite.prepare("SELECT * FROM event_staff ORDER BY id").all(), rowsBefore, label);
+          assert.deepEqual(s.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all(), markerBefore, label);
+        } finally {
+          s.sqlite.close();
         }
       }
     }
   }
 });
-
-
 // SEC-933 / MIG-0689: the capped active-X receipt is not a complete
 // self-link set, and a per-event check cannot replace the global sentinel.
 test("SEC-933: transfer preserves full approved links and global staff sentinel", async () => {

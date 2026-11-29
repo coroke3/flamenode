@@ -442,7 +442,7 @@ test("SEC-933: transfer preparation combines actor eligibility and staff before-
       preloaded: transferAuditPreloaded,
     });
     assert.ok(receipt.transferRunId);
-    assert.equal(stats.reads - readsAfterPreparation, 2, "approved self-link and target-operability checks run only after their corresponding domain validation");
+    assert.equal(stats.reads - readsAfterPreparation, 1, "one post-input statement resolves the approved self-link and conditionally checks target operability");
     assert.equal(stats.batches, 1);
     assert.equal(staffRow(sqlite, "staff-1").permission_preset, "manager");
     assert.equal(staffRow(sqlite, "staff-2").permission_preset, "owner");
@@ -488,13 +488,42 @@ test("SEC-933: prepared transfer preserves fail-closed actor and target denials 
         }),
         error => error.message === "イベント代表者には、承認済みX IDとowner roleのaccount linkが必要です。",
       );
-      assert.equal(stats.reads - readsAfterPreparation, 2, "self-link and target-operability reads follow validated transfer input");
+      assert.equal(stats.reads - readsAfterPreparation, 1, "self-link and target operability share the post-input statement");
       assert.equal(stats.batches, 0);
       assert.equal(auditCount(sqlite), 0);
     } finally { sqlite.close(); }
   }
 });
 
+test("SEC-933: target owner probe is deferred until self-confirmation is valid", async () => {
+  for (const selfConfirmText of ["SELF CHANGE wrong", "SELF CHANGE evt-1"]) {
+    const { sqlite, db, stats } = transferWorld();
+    try {
+      sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_alice', 'admin-1', 'manager', ?, ?)").run(NOW, NOW);
+      sqlite.function("sec933_target_owner_fault", () => { throw new Error("target owner probe evaluated"); });
+      sqlite.exec("ALTER TABLE x_users RENAME TO x_users_sec933_source; CREATE VIEW x_users AS SELECT id, CASE WHEN id='x_bob' THEN sec933_target_owner_fault() ELSE approval_status END AS approval_status FROM x_users_sec933_source;");
+      const preparation = await prepareOwnershipTransfer({
+        db, eventId: "evt-1", fromStaffId: "staff-1", toStaffId: "staff-2",
+        actorUserId: "admin-1", isSiteAdmin: false,
+      });
+      const readsAfterPreparation = stats.reads;
+      if (selfConfirmText === "SELF CHANGE wrong") {
+        await assert.rejects(
+          transferEventOwnership({ ...transferArgs(db), isSiteAdmin: false, selfConfirmText, preparation, preloaded: transferAuditPreloaded }),
+          error => error.message === "確認のため「SELF CHANGE evt-1」と入力してください。",
+        );
+      } else {
+        await assert.rejects(
+          transferEventOwnership({ ...transferArgs(db), isSiteAdmin: false, selfConfirmText, preparation, preloaded: transferAuditPreloaded }),
+          error => error.message === "event ownership preparation read failed" && error.cause?.message === "target owner probe evaluated",
+        );
+      }
+      assert.equal(stats.reads - readsAfterPreparation, 1, "the self-link and conditional target probe share one D1 statement");
+      assert.equal(stats.batches, 0);
+      assert.equal(auditCount(sqlite), 0);
+    } finally { sqlite.close(); }
+  }
+});
 test("SEC-933: prepared transfer before-images remain protected by the final atomic CAS batch", async () => {
   let competing;
   const { sqlite, db, stats } = transferWorld((s) => {
@@ -508,8 +537,8 @@ test("SEC-933: prepared transfer before-images remain protected by the final ato
     });
     const readsAfterPreparation = stats.reads;
     await assert.rejects(transferEventOwnership({ ...transferArgs(db), preparation, preloaded: transferAuditPreloaded }));
-    assert.equal(stats.reads - readsAfterPreparation, 2,
-      "the ordered self-link and target checks still run before the final CAS; valid audit preloads suppress only audit fallback reads");
+    assert.equal(stats.reads - readsAfterPreparation, 1,
+      "the ordered self-link and conditional target check share one statement before the final CAS; valid audit preloads suppress only audit fallback reads");
     assert.equal(stats.batches, 1);
     assert.deepEqual(transferRawSnapshot(sqlite), competing);
     assert.equal(auditCount(sqlite), 0);
