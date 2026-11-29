@@ -556,9 +556,13 @@ for (let n = 1; n <= 3; n++) {
   register(hero.replace("IN (?)", "IN (" + Array(n).fill("?").join(",") + ")"), n, "hero");
 }
 for (const [table, columnNames] of mirrorColumns) {
-  const quoted = columnNames.split(" ").map(column => '"' + column + '"').join(", ");
-  const prefix = 'SELECT CAST(rowid AS TEXT) AS __rid, ' + quoted + ' FROM "' + table + '" WHERE rowid ';
-  const suffix = ' CAST(? AS INTEGER) ORDER BY rowid ASC LIMIT ?';
+  // The migrated build schema has no shadowed rowid aliases. The generic
+  // mirror helper may support other schemas, but this build policy must not.
+  const sourceAlias = '"mirror_source"';
+  const rowidExpression = sourceAlias + '."rowid"';
+  const quoted = columnNames.split(" ").map(column => sourceAlias + '."' + column + '"').join(", ");
+  const prefix = 'SELECT CAST(' + rowidExpression + ' AS TEXT) AS "__rid", ' + quoted + ' FROM "' + table + '" AS ' + sourceAlias + ' WHERE ' + rowidExpression + ' ';
+  const suffix = ' CAST(? AS INTEGER) ORDER BY ' + rowidExpression + ' ASC LIMIT ?';
   register(prefix + ">=" + suffix, 2, "mirrorFirst");
   register(prefix + ">" + suffix, 2, "mirrorNext");
 }
