@@ -566,6 +566,20 @@ test("SEC-558 U03: integrated fixed-policy acceptance preserves oracle/batched p
     assert.throws(() => guarded.prepare("SELECT 1"), /outside fixed snapshot policy/);
     const inventorySql = "SELECT id FROM events WHERE visibility_status <> 'public' LIMIT ?";
     await assert.rejects(guarded.prepare(inventorySql).bind(5000).all(), /invalid fixed snapshot binds/);
+    const fourHeroIds = ["hero-1", "hero-2", "hero-3", "hero-4"];
+    const fourHeroSql = buildHeroEventSlotStatsSql(fourHeroIds);
+    assert.ok(fourHeroSql);
+    assert.equal(isFixedSnapshotRead(fourHeroSql, fourHeroIds), false,
+      "four hero IDs exceed the fixed three-event SQL catalog");
+    assert.throws(() => guarded.prepare(fourHeroSql), /outside fixed snapshot policy/,
+      "four hero IDs are denied before D1 REST dispatch");
+
+    const emptyHeroIdSql = buildHeroEventSlotStatsSql([""]);
+    assert.ok(emptyHeroIdSql);
+    assert.equal(isFixedSnapshotRead(emptyHeroIdSql, [""]), false,
+      "empty hero IDs are not valid fixed-policy bind values");
+    await assert.rejects(guarded.prepare(emptyHeroIdSql).bind("").all(), /invalid fixed snapshot binds/,
+      "empty hero ID is denied after bind validation and before D1 REST dispatch");
 
     assert.deepEqual(rejectedCalls, [], "CTE DML, unknown SQL and invalid binds never reach the REST transport");
     assert.equal(rejectedReader.statements(), 0);
