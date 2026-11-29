@@ -590,8 +590,8 @@ test("MIG-0666: raw byte readback rejects decoded-text collisions and bounds str
 
 test("MIG-0666: event group references require verified public releases before R2 IO", async () => {
   const publicRow = id => ({ id, title: "Event " + id, visibility_status: "public" });
-  function withGroups(groups) {
-    const data = fixture(["index", "Index", "off_index"], ["index"]);
+  function withGroups(groups, ids = ["index", "Index", "off_index"]) {
+    const data = fixture(ids, ["index"]);
     const snapshot = data.snapshots.find(s => s.key === EVENT_INDEX_KEY);
     const envelope = JSON.parse(snapshot.json);
     envelope.payload.group_sections = groups;
@@ -634,6 +634,36 @@ test("MIG-0666: event group references require verified public releases before R
   ];
   for (const [label, groups] of invalid) {
     const data = withGroups(groups);
+    const b = bucket();
+    let reads = 0, writes = 0;
+    b.get = async () => { reads++; return null; };
+    b.put = async () => { writes++; };
+    assert.throws(() => selectApiArtifacts(data), /invalid event group/, label);
+    await assert.rejects(publishApiArtifacts(data, b), /invalid event group/, label);
+    assert.equal(reads, 0, label + ": reject before GET");
+    assert.equal(writes, 0, label + ": reject before PUT");
+  }
+  const boundaryIds = ["index", "Index", "off_index", ...Array.from({ length: 18 }, (_, i) => `evt_${i}`)];
+  const makeGroups = (count, members) => Array.from({ length: count }, (_, i) =>
+    group(boundaryIds.slice(0, members).map(publicRow), { id: `g_${i}`, slug: `g_${i}` }));
+  const atLimit = makeGroups(50, 20);
+  const limitData = withGroups(atLimit, boundaryIds);
+  const limitBucket = bucket();
+  const limitArtifacts = selectApiArtifacts(limitData);
+  const indexSnapshot = JSON.parse(limitData.snapshots.find(s => s.key === EVENT_INDEX_KEY).json);
+  assert.equal(limitArtifacts.length, boundaryIds.length + 1);
+  assert.equal(limitArtifacts.at(-1).body, JSON.stringify(indexSnapshot.payload));
+  assert.equal((await publishApiArtifacts(limitData, limitBucket)).verified, boundaryIds.length + 1);
+  assert.equal(limitBucket.writes.at(-1), "events/index.json");
+  assert.equal((await publishApiArtifacts(limitData, limitBucket)).skipped, boundaryIds.length + 1);
+  assert.equal(limitBucket.writes.length, boundaryIds.length + 1);
+  for (const [label, groups] of [
+    ["51 groups", makeGroups(51, 0)],
+    ["21 members", makeGroups(1, 21)],
+    ["1020 references", makeGroups(51, 20)],
+    ["duplicate within a group", [group([publicRow("index"), publicRow("index")])]],
+  ]) {
+    const data = withGroups(groups, boundaryIds);
     const b = bucket();
     let reads = 0, writes = 0;
     b.get = async () => { reads++; return null; };

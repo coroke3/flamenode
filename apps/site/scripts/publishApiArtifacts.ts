@@ -14,6 +14,9 @@ const MAX_API_ARTIFACT_BYTES = 2 * 1024 * 1024;
 const MAX_API_RELEASE_OBJECTS = 5000;
 // CURRENT rebuildEventsIndex selects the latest 200 non-point public events.
 const MAX_EVENT_INDEX_ROWS = 200;
+// CURRENT rebuildEventGroupSections caps groups and members independently.
+const MAX_EVENT_GROUP_ROWS = 50;
+const MAX_EVENT_GROUP_MEMBERS = 20;
 // Same path-safe legacy ID set as the build producer (leading _/- valid).
 const EVENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_READBACK_RETRIES = 3;
@@ -181,19 +184,23 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
   // coverage as a global item. Groups historically omit visibility_status.
   const groups = (eventIndex as { group_sections?: unknown }).group_sections;
   if (groups !== undefined) {
-    if (!Array.isArray(groups)) throw new Error("api artifact publish: invalid event group sections");
+    if (!Array.isArray(groups) || groups.length > MAX_EVENT_GROUP_ROWS) {
+      throw new Error("api artifact publish: invalid event group sections or over budget");
+    }
     for (const group of groups) {
       if (!group || typeof group !== "object" || Array.isArray(group) ||
           (group.visibility_status != null && group.visibility_status !== "public") ||
-          !Array.isArray(group.events)) {
+          !Array.isArray(group.events) || group.events.length > MAX_EVENT_GROUP_MEMBERS) {
         throw new Error("api artifact publish: invalid event group section");
       }
+      const groupEventIds = new Set<string>();
       for (const row of group.events) {
         if (!row || typeof row !== "object" || Array.isArray(row) ||
             typeof row.id !== "string" || !EVENT_ID_PATTERN.test(row.id) ||
-            row.visibility_status !== "public" || !releaseIds.has(row.id)) {
+            row.visibility_status !== "public" || !releaseIds.has(row.id) || groupEventIds.has(row.id)) {
           throw new Error("api artifact publish: invalid event group reference");
         }
+        groupEventIds.add(row.id);
       }
     }
   }
