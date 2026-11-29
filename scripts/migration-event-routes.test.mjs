@@ -314,7 +314,11 @@ test("U02 detail body: CURRENT texts, links and no slot state in the static HTML
   assert.ok(hrefs.includes("/dKw1xV41f8s?playlist=autumn-collab-2026"), "youtube id link");
   assert.ok(hrefs.includes("/vid-bbb?playlist=autumn-collab-2026"), "internal id link");
   assert.ok(hrefs.includes("/list?event=autumn-collab-2026"), "total 12 > 2 shown");
-  assert.ok(hrefs.includes("/user/shingainen"), "public profile staff");
+  // The fixture marks the staff profile public but has no emitted user page.
+  // Keep the credit and external X link, not a broken internal profile link.
+  assert.equal(fs.existsSync(path.join(DIST, "user/shingainen/index.html")), false);
+  assert.ok(!hrefs.includes("/user/shingainen"), "missing staff profile route must not be linked");
+  assert.ok(main.includes("新概念"), "staff credit remains visible");
   assert.ok(!hrefs.includes("/user/stick_nori"));
   assert.ok(hrefs.includes("https://x.com/shingainen"));
   // The active public event has CURRENT recruit CTA and accent; ended event has neither.
