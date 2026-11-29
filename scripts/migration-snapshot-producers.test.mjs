@@ -712,10 +712,17 @@ test("MIG-0509 regression: late source visibility contradictions abort snapshot 
   const scenarios = [
     {
       name: "creator",
-      query: "SELECT id FROM x_users WHERE approval_status NOT IN",
+      query: "SELECT id FROM x_users WHERE approval_status IS NULL OR approval_status NOT IN",
       mutation: "UPDATE x_users SET approval_status='rejected' WHERE id='creator_a'",
       verify: "SELECT approval_status AS value FROM x_users WHERE id='creator_a'",
       expected: "rejected",
+    },
+    {
+      name: "creator NULL approval",
+      query: "SELECT id FROM x_users WHERE approval_status IS NULL OR approval_status NOT IN",
+      mutation: "UPDATE x_users SET approval_status=NULL WHERE id='creator_a'",
+      verify: "SELECT approval_status AS value FROM x_users WHERE id='creator_a'",
+      expected: null,
     },
     {
       name: "event",
@@ -783,6 +790,34 @@ test("MIG-0509 regression: late source visibility contradictions abort snapshot 
     } finally {
       sqlite.close();
     }
+  }
+});
+
+test("MIG-0509 regression: blocked creator inventory rejects one row beyond the fixed cap", async () => {
+  const sqlite = migrated();
+  try {
+    seed(sqlite);
+    const insert = sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status) VALUES (?, ?, 'rejected')");
+    // seed() already includes banned_c, so 5,000 additional rows make the observed inventory 5,001.
+    for (let i = 0; i < 5000; i += 1) {
+      insert.run("blocked" + String(i).padStart(4, "0"), "Blocked " + i);
+    }
+    const before = sqlite.prepare("SELECT total_changes() AS n").get().n;
+    await assert.rejects(
+      produceSnapshots({
+        db: d1(sqlite, []),
+        mode: "batched",
+        generation: "blocked-inventory-overflow",
+        nowSec: NOW,
+        trending: TRENDING,
+      }),
+      /blocked creator inventory exceeds 5000 rows/,
+    );
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, before,
+      "the producer must not write to the source when a bounded visibility inventory overflows");
+    assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check, "ok");
+  } finally {
+    sqlite.close();
   }
 });
 
@@ -1407,27 +1442,34 @@ test("SEC-558: fixed snapshot policy denies unknown SQL and invalid binds withou
     const counter = { n: 0 };
     const guarded = limitedDb(reader.db, counter, 2, isFixedSnapshotRead);
     const sql = "SELECT id FROM events WHERE visibility_status <> 'public' LIMIT ?";
+    const hiddenVideoSql = "SELECT id FROM videos WHERE visibility_status <> 'public' LIMIT ?";
+    const blockedUserSql = "SELECT id FROM x_users WHERE approval_status IS NULL OR approval_status NOT IN ('approved', 'pending', 'imported') LIMIT ?";
+    for (const shape of [sql, hiddenVideoSql, blockedUserSql]) {
+      assert.equal(isFixedSnapshotRead(shape, [5001]), true);
+      assert.equal(isFixedSnapshotRead(shape, [5000]), false);
+      assert.equal(isFixedSnapshotRead(shape, [5002]), false);
+    }
     for (const unknown of ["SELECT 1", sql + ";", " " + sql, sql + " -- comment", sql.replace("<>", "="), "SELECT * FROM events"]) {
       assert.throws(() => guarded.prepare(unknown), /outside fixed snapshot policy/);
     }
-    for (const params of [[], [5000, 1], [4999], [5001], ["5000"], [NaN], [Infinity], [null], [undefined]]) {
+    for (const params of [[], [5001, 1], [5000], [5002], ["5001"], [NaN], [Infinity], [null], [undefined]]) {
       await assert.rejects(guarded.prepare(sql).bind(...params).all(), /invalid fixed snapshot binds/);
     }
     assert.equal(isFixedSnapshotRead(sql, new Array(1)), false);
     const inherited = new Array(1);
-    Object.setPrototypeOf(inherited, Object.assign(Object.create(Array.prototype), { 0: 5000 }));
+    Object.setPrototypeOf(inherited, Object.assign(Object.create(Array.prototype), { 0: 5001 }));
     assert.equal(isFixedSnapshotRead(sql, inherited), false);
     assert.equal(counter.n, 0);
     assert.equal(reader.statements(), 0);
     assert.deepEqual(log, []);
-    const read = guarded.prepare(sql).bind(5000);
+    const read = guarded.prepare(sql).bind(5001);
     assert.deepEqual((await read.all()).results, [{ id: "hidden" }]);
     await assert.rejects(read.bind(0).all(), /invalid fixed snapshot binds/);
     assert.deepEqual((await read.all()).results, [{ id: "hidden" }]);
     await assert.rejects(read.all(), /request budget of 2 statements exceeded/);
     assert.equal(counter.n, 2);
     assert.equal(reader.statements(), 2);
-    assert.deepEqual(log, [{ sql, params: [5000] }, { sql, params: [5000] }]);
+    assert.deepEqual(log, [{ sql, params: [5001] }, { sql, params: [5001] }]);
     assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, before);
     assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check, "ok");
   } finally { sqlite.close(); }

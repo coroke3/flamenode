@@ -7,7 +7,7 @@
  * The generic D1 reader, oracle, standalone events-index reader and Worker are
  * not constrained by this build-specific catalog.
  */
-type Kind = "none" | "time" | "timePair" | "cutoff" | "pvsf" | "inventory" |
+type Kind = "none" | "time" | "timePair" | "cutoff" | "pvsf" | "inventory" | "visibilityInventory" |
   "hero" | "creator" | "rankedCreator" | "fence" | "approval" | "mirrorFirst" | "mirrorNext";
 type Rule = { arity: number; kind: Kind };
 const fixed: readonly [string, number, Kind][] = [
@@ -416,11 +416,11 @@ const fixed: readonly [string, number, Kind][] = [
         AND f.state = 'release_pending'
         AND xu.approval_status IN ('approved', 'pending', 'imported')`, 0, "none"],
   // hiddenEvents
-  [`SELECT id FROM events WHERE visibility_status <> 'public' LIMIT ?`, 1, "inventory"],
+  [`SELECT id FROM events WHERE visibility_status <> 'public' LIMIT ?`, 1, "visibilityInventory"],
   // hiddenVideos
-  [`SELECT id FROM videos WHERE visibility_status <> 'public' LIMIT ?`, 1, "inventory"],
+  [`SELECT id FROM videos WHERE visibility_status <> 'public' LIMIT ?`, 1, "visibilityInventory"],
   // blockedUsers
-  [`SELECT id FROM x_users WHERE approval_status NOT IN ('approved', 'pending', 'imported') LIMIT ?`, 1, "inventory"],
+  [`SELECT id FROM x_users WHERE approval_status IS NULL OR approval_status NOT IN ('approved', 'pending', 'imported') LIMIT ?`, 1, "visibilityInventory"],
   // fenceState
   [`SELECT fence_token, state, updated_at
      FROM public_visibility_fences
@@ -596,6 +596,7 @@ export function isFixedSnapshotRead(sql: string, params?: readonly unknown[]): b
     case "cutoff": return integer(params[0]);
     case "pvsf": return params[0] === "PVSFSummary" && params[1] === "PVSFSummary";
     case "inventory": return params[0] === 5000;
+    case "visibilityInventory": return params[0] === 5001;
     // IDs from existing DB rows are bound as data, not SQL identifiers. Preserve
     // legacy non-ASCII, mixed-case and punctuation rather than imposing route rules.
     case "hero": return params.every(id);

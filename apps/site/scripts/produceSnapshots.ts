@@ -545,16 +545,26 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
 
     // Visibility fence: creators that exist but are not publicly listable are named in blockedKeys so the loader
     // refuses them even if an object were ever left in the directory.
-    const blocked = (await allRows(
+    const blockedRows = await allRows(
       remote,
-      `SELECT id FROM x_users WHERE approval_status NOT IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN}) LIMIT ?`,
-      BLOCKED_USER_LIMIT,
-    )).map((row) => normalizeXId(String(row.id))).filter((id) => X_ID_PATTERN.test(id));
-    // Non-public events and videos are fenced the same way (bounded lists; ids that are not well-formed cannot match a key).
-    const hiddenEvents = (await allRows(remote, `SELECT id FROM events WHERE visibility_status <> 'public' LIMIT ?`, ID_LIST_LIMIT))
-      .map((row) => String(row.id)).filter((id) => EVENT_ID_PATTERN.test(id));
-    const hiddenVideos = (await allRows(remote, `SELECT id FROM videos WHERE visibility_status <> 'public' LIMIT ?`, ID_LIST_LIMIT))
-      .map((row) => String(row.id)).filter((id) => VIDEO_ID_PATTERN.test(id));
+      `SELECT id FROM x_users WHERE approval_status IS NULL OR approval_status NOT IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN}) LIMIT ?`,
+      BLOCKED_USER_LIMIT + 1,
+    );
+    if (blockedRows.length > BLOCKED_USER_LIMIT) {
+      throw new Error("snapshot producer: blocked creator inventory exceeds 5000 rows");
+    }
+    const blocked = blockedRows.map((row) => normalizeXId(String(row.id))).filter((id) => X_ID_PATTERN.test(id));
+    // Read one row beyond each bounded hidden inventory so overflow cannot silently omit a fence.
+    const hiddenEventRows = await allRows(remote, `SELECT id FROM events WHERE visibility_status <> 'public' LIMIT ?`, ID_LIST_LIMIT + 1);
+    if (hiddenEventRows.length > ID_LIST_LIMIT) {
+      throw new Error("snapshot producer: hidden event inventory exceeds 5000 rows");
+    }
+    const hiddenEvents = hiddenEventRows.map((row) => String(row.id)).filter((id) => EVENT_ID_PATTERN.test(id));
+    const hiddenVideoRows = await allRows(remote, `SELECT id FROM videos WHERE visibility_status <> 'public' LIMIT ?`, ID_LIST_LIMIT + 1);
+    if (hiddenVideoRows.length > ID_LIST_LIMIT) {
+      throw new Error("snapshot producer: hidden video inventory exceeds 5000 rows");
+    }
+    const hiddenVideos = hiddenVideoRows.map((row) => String(row.id)).filter((id) => VIDEO_ID_PATTERN.test(id));
     const blockedKeys = [
       ...blocked.map((id) => userProfileSnapshotKey(id)),
       ...hiddenEvents.flatMap((id) => [eventDetailKey(id), eventReleaseKey(id)]),
