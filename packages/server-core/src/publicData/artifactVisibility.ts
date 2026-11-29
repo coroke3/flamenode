@@ -270,12 +270,13 @@ export function filterPublicArtifactPayload<T>(
       // but the viewer reuses this target type for playlist.v1.json.
       // Only the playlist has items containing video DTOs. An older,
       // complete playlist must not re-expose a separately fenced video.
-      // Off/observe intentionally supply no enforcement context; preserve their historical no-op behavior.
-      if (!Array.isArray(root.items) || !context) return payload;
+      if (!Array.isArray(root.items)) return payload;
       // Validate the original projection before removing rows. Filtering must
       // not conceal an oversized list, malformed row or duplicate video ID.
       // Keep the raw rows below: normalization drops optional visibility flags.
       if (!normalizeStaticEventPlaylist(root)) return null;
+      // Off/observe intentionally supply no enforcement context; preserve their historical no-op behavior.
+      if (!context) return payload;
       const eventId = typeof root.event_id === "string" ? root.event_id.trim() : "";
       if (eventId && context?.blockedEventIds.has(eventId)) return null;
       return withFilteredRows(root, ["items"], (row) =>
