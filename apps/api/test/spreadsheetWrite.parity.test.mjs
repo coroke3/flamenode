@@ -1119,7 +1119,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(combinedSql.length, 1);
       assert.match(combinedSql[0], /fk_0 AS/);
       assert.match(combinedSql[0], /fk_1 AS/);
-      assert.match(combinedSql[0], /JOIN "video_chapters"/);
+      assert.match(combinedSql[0], /FROM "video_chapters"/);
       assert.match(combinedSql[0], /FROM "videos"/);
       assert.match(combinedSql[0], /FROM "x_users"/);
 
@@ -1199,9 +1199,8 @@ if (runUnderRootTsx(import.meta.url)) {
               return {
                 ...receipt,
                 results: receipt.results.map((row) => {
-                  if (row.kind !== "snapshot") return row;
                   const copy = { ...row };
-                  delete copy.__mig0638_snapshot_id;
+                  delete copy["__mig0638$video_chapters$fk_0_values_json"];
                   return copy;
                 }),
               };
