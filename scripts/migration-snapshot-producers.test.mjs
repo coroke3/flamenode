@@ -2467,6 +2467,17 @@ test("SEC-558: users_index exercises the conditional visibility-fence CAS-loss S
        FROM public_visibility_fences
        WHERE entity_type = ? AND entity_id = ?
        LIMIT 1`;
+  const pendingFenceSql = `SELECT f.entity_id
+       FROM public_visibility_fences AS f
+       INNER JOIN x_users AS xu ON LOWER(xu.id) = LOWER(f.entity_id)
+      WHERE f.entity_type = 'x_user'
+        AND f.state = 'release_pending'
+        AND xu.approval_status IN ('approved', 'pending', 'imported')`;
+  const approvalSql = `SELECT approval_status
+       FROM x_users WHERE LOWER(id) = LOWER(?) LIMIT 1`;
+  let pendingFenceCalls = 0;
+  let pendingFenceIds = [];
+  let approvalCalls = 0;
   let fenceStateCalls = 0;
   let restoreCalls = 0;
   try {
@@ -2474,6 +2485,9 @@ test("SEC-558: users_index exercises the conditional visibility-fence CAS-loss S
     sqlite.prepare(
       "INSERT INTO public_visibility_fences (entity_type, entity_id, fence_token, state, updated_at) VALUES (?, ?, ?, ?, ?)",
     ).run("x_user", "creator_a", "old-token", "release_pending", NOW - 1);
+    sqlite.prepare(
+      "INSERT INTO public_visibility_fences (entity_type, entity_id, fence_token, state, updated_at) VALUES (?, ?, ?, ?, ?)",
+    ).run("x_user", "banned_c", "rejected-token", "release_pending", NOW - 1);
     scratch.prepare(
       "INSERT INTO public_visibility_fences (entity_type, entity_id, fence_token, state, updated_at) VALUES (?, ?, ?, ?, ?)",
     ).run("x_user", "creator_a", "new-token", "blocked", NOW);
@@ -2492,6 +2506,17 @@ test("SEC-558: users_index exercises the conditional visibility-fence CAS-loss S
           bind(...values) { params = values; return statement; },
           async all() {
             remoteQueries.push({ sql, params: [...params] });
+            if (sql === pendingFenceSql) {
+              pendingFenceCalls += 1;
+              assert.deepEqual(params, []);
+              const results = sqlite.prepare(sql).all(...params);
+              pendingFenceIds = results.map((row) => row.entity_id);
+              return { results };
+            }
+            if (sql === approvalSql) {
+              approvalCalls += 1;
+              assert.deepEqual(params, ["creator_a"]);
+            }
             if (sql === fenceStateSql) {
               fenceStateCalls += 1;
               assert.deepEqual(params, ["x_user", "creator_a"]);
@@ -2567,6 +2592,24 @@ test("SEC-558: users_index exercises the conditional visibility-fence CAS-loss S
       Date.now = realNow;
     }
 
+    assert.equal(pendingFenceCalls, 1);
+    assert.deepEqual(pendingFenceIds, ["creator_a"],
+      "the actual users_index pending-fence scan must exclude rejected users");
+    assert.equal(approvalCalls, 1,
+      "the actual release path must execute the case-insensitive approval lookup");
+    assert.deepEqual(
+      remoteQueries.filter((query) => query.sql === pendingFenceSql).map((query) => query.params),
+      [[]],
+    );
+    assert.deepEqual(
+      remoteQueries.filter((query) => query.sql === approvalSql).map((query) => query.params),
+      [["creator_a"]],
+    );
+    assert.deepEqual(
+      { ...sqlite.prepare("SELECT fence_token, state FROM public_visibility_fences WHERE entity_type = 'x_user' AND entity_id = 'banned_c'").get() },
+      { fence_token: "rejected-token", state: "release_pending" },
+      "rejected user's pending fence must not be released",
+    );
     assert.equal(fenceStateCalls, 1);
     assert.equal(restoreCalls, 1);
     assert.deepEqual(
