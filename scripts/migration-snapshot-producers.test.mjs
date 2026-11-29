@@ -452,6 +452,37 @@ test("SEC-558 U03: integrated fixed-policy acceptance preserves oracle/batched p
     assert.ok(restCalls.length > 0 && restCalls.length <= 200, "the integrated producer remains within the 200-read budget");
     assert.ok(restCalls.every(({ sql, params }) =>
       isReadOnlyStatement(sql) && isFixedSnapshotRead(sql, params) && params.length <= 100));
+    const { MIRRORED_TABLES } = await import("../apps/site/scripts/mirrorTables.ts");
+    const mirrorCalls = restCalls.filter(({ sql }) => sql.includes('AS "mirror_source"'));
+    const mirrorTableNames = mirrorCalls
+      .map(({ sql }) => sql.match(/FROM "([^"]+)" AS "mirror_source"/)?.[1])
+      .filter(Boolean);
+    assert.deepEqual([...new Set(mirrorTableNames)].sort(), [...MIRRORED_TABLES].sort(),
+      "the integrated REST transcript covers every fixed mirror source identifier");
+    assert.ok(mirrorCalls.every(({ params }) => params.length === 2 && params[1] === 300),
+      "every mirror page uses the fixed 300-row page bind");
+    assert.ok(restCalls.every(({ sql }) => !/static_artifacts|static_rebuild_queue/i.test(sql)),
+      "tracking tables remain local to scratch and never cross the D1 REST boundary");
+
+    const creatorRegisteredReads = restCalls.filter(({ sql }) =>
+      sql.includes("SELECT id, x_name, icon_url, profile_text, youtube_channel_url FROM x_users")).length;
+    const creatorAggregateReads = restCalls.filter(({ sql }) =>
+      sql.includes("WITH creator_video_relations AS (")).length;
+    const creatorProfileReads = restCalls.filter(({ sql }) =>
+      sql.includes("MAX(CASE WHEN display_rank = 1 THEN x_name END)")).length;
+    assert.deepEqual([creatorRegisteredReads, creatorAggregateReads, creatorProfileReads], [3, 3, 1],
+      "registered creator, aggregate fallback and profile artifact-hit branches remain covered");
+
+    const { buildHeroEventSlotStatsSql } = await import("../src/lib/publicData/heroEventSlotStatsSql.ts");
+    assert.equal(buildHeroEventSlotStatsSql([]), null);
+    for (const count of [1, 2, 3]) {
+      const ids = Array.from({ length: count }, (_, index) => "hero-" + (index + 1));
+      const sql = buildHeroEventSlotStatsSql(ids);
+      assert.ok(sql);
+      assert.ok(sql.includes("WHERE s.event_id IN (" + ids.map(() => "?").join(",") + ")"));
+      assert.equal((sql.match(/\?/g) ?? []).length, count);
+      assert.ok(ids.every((id) => !sql.includes(id)), "hero event IDs remain bind values, not SQL literals");
+    }
     assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, sourceChanges,
       "the successful batched REST path leaves the source SQLite fixture unchanged");
 
