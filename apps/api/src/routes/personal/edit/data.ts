@@ -1,4 +1,4 @@
-import { MAX_JSON_COLUMN_BYTES } from "../context.ts";
+import { isJsonColumnWithinBytes } from "../context.ts";
 import type { ArmRows } from "../entry/rows.ts";
 
 // MIG-0630: ONE data statement per edit request (ZERO_1102 S2: session + context + this = 3 D1 statements, 2 binds; the form scope adds ?3 now and ?4 offset).
@@ -220,7 +220,7 @@ export function parseDataRows(results: ReadonlyArray<{ k: string; j: string | nu
   if (results.length > maxRows) throw new Error("edit_rows_exceeded");
   const arms: ArmRows = new Map();
   for (const row of results) {
-    if (typeof row.j !== "string" || row.j.length > MAX_JSON_COLUMN_BYTES) throw new Error("json_column_invalid");
+    if (!isJsonColumnWithinBytes(row.j)) throw new Error("json_column_invalid");
     const list = arms.get(row.k) ?? [];
     list.push(JSON.parse(row.j) as Record<string, unknown>);
     arms.set(row.k, list);

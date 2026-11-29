@@ -1,0 +1,389 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:net";
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
+import { WRANGLER_CLI, offlineWranglerEnv } from "../../../scripts/new-worker-dry-run.mjs";
+import {
+  ABOUT_STATS_BUNDLE_KEY,
+  ABOUT_STATS_BUNDLE_MAX_BYTES,
+  createAboutStatsBundlePrototypeResponse,
+  resolveAboutStatsBundlePrototype,
+} from "../src/lib/aboutStatsBundlePrototype.ts";
+import {
+  createAboutStatsBundleDescriptor,
+  emitAboutStatsBundlePrototype,
+} from "../scripts/emitAboutStatsBundlePrototype.mjs";
+
+const ORIGIN = "https://flamenode.example";
+const statsA = { publicVideos: 120, creators: 42, events: 15 };
+const statsB = { publicVideos: 121, creators: 43, events: 16 };
+
+function snapshot(stats, generation = "same-code-sha") {
+  const payloadJson = JSON.stringify(stats);
+  return JSON.stringify({
+    schemaVersion: 1,
+    generation,
+    key: ABOUT_STATS_BUNDLE_KEY,
+    visibility: "public",
+    sha256: createHash("sha256").update(payloadJson).digest("hex"),
+    payload: stats,
+  });
+}
+
+function descriptor(stats = statsA, epoch = 7, generation = "same-code-sha") {
+  return createAboutStatsBundleDescriptor(snapshot(stats, generation), epoch);
+}
+
+test("U02b prototype binds cache identity to payload digest, not source commit or request query", async () => {
+  const a = descriptor(statsA, 7, "same-code-sha");
+  const b = descriptor(statsB, 7, "same-code-sha");
+  const resolvedA = await resolveAboutStatsBundlePrototype(a, 7, ORIGIN);
+  const resolvedB = await resolveAboutStatsBundlePrototype(b, 7, ORIGIN);
+  assert.ok(resolvedA);
+  assert.ok(resolvedB);
+  assert.equal(a.sourceGeneration, b.sourceGeneration);
+  assert.notEqual(a.contentId, b.contentId);
+  assert.notEqual(resolvedA.cacheKey, resolvedB.cacheKey);
+  assert.match(resolvedA.cacheKey, /__flamenode_bundle=7\./);
+  assert.equal(new URL(resolvedA.cacheKey).pathname, "/api/public/about-stats");
+  assert.deepEqual(resolvedA.stats, statsA);
+  assert.deepEqual(resolvedB.stats, statsB);
+  // Request query strings are not inputs to this function; only trusted origin + descriptor are used.
+  assert.equal(resolvedA.cacheKey, (await resolveAboutStatsBundlePrototype(a, 7, ORIGIN)).cacheKey);
+});
+
+test("U02b prototype gives rollback content a new activation-epoch cache identity", async () => {
+  const old = descriptor(statsA, 7);
+  const rollback = descriptor(statsA, 9);
+  const oldResolved = await resolveAboutStatsBundlePrototype(old, 7, ORIGIN);
+  const rollbackResolved = await resolveAboutStatsBundlePrototype(rollback, 9, ORIGIN);
+  assert.ok(oldResolved);
+  assert.ok(rollbackResolved);
+  assert.equal(old.contentId, rollback.contentId);
+  assert.notEqual(old.releaseId, rollback.releaseId);
+  assert.notEqual(oldResolved.cacheKey, rollbackResolved.cacheKey);
+});
+
+test("U02b prototype rejects a stale activation epoch before returning a cache key", async () => {
+  const current = descriptor(statsA, 8);
+  assert.equal(await resolveAboutStatsBundlePrototype(current, 7, ORIGIN), null);
+  const result = await createAboutStatsBundlePrototypeResponse(current, 7, ORIGIN);
+  assert.equal(result.cacheKey, null);
+  assert.equal(result.response.status, 503);
+  assert.equal(result.response.headers.get("Cache-Control"), "no-store");
+  assert.equal(result.response.headers.get("Retry-After"), "30");
+  assert.deepEqual(await result.response.json(), { stats: null });
+});
+
+test("U02b prototype verifies digest, byte count, canonical JSON, descriptor schema and origin", async () => {
+  const good = descriptor();
+  const mutations = [
+    { ...good, key: "snapshot/other/current.json" },
+    { ...good, visibility: "private" },
+    { ...good, schemaVersion: 2 },
+    { ...good, maxBytes: 128 * 1024 },
+    { ...good, sourceGeneration: "" },
+    { ...good, activationEpoch: 0 },
+    { ...good, releaseId: "wrong" },
+    { ...good, payloadSha256: "0".repeat(64) },
+    { ...good, contentId: "0".repeat(64) },
+    { ...good, payloadBytes: good.payloadBytes + 1 },
+    { ...good, payloadJson: JSON.stringify(statsB) },
+    { ...good, payloadJson: "{ \"publicVideos\":120,\"creators\":42,\"events\":15 }" },
+    { ...good, payloadJson: "not json" },
+  ];
+  for (const candidate of mutations) {
+    assert.equal(await resolveAboutStatsBundlePrototype(candidate, 7, ORIGIN), null);
+  }
+  assert.equal(await resolveAboutStatsBundlePrototype(good, 7, "https://example.test/path"), null);
+  assert.equal(await resolveAboutStatsBundlePrototype(good, 7, "javascript:alert(1)"), null);
+});
+
+test("U02b prototype rejects malformed, missing, fractional and negative count payloads", async () => {
+  for (const payload of [
+    null,
+    {},
+    { publicVideos: 1, creators: 2 },
+    { publicVideos: 1, creators: 2, events: 3, extra: true },
+    { publicVideos: -1, creators: 2, events: 3 },
+    { publicVideos: 1.5, creators: 2, events: 3 },
+    { publicVideos: Number.MAX_SAFE_INTEGER + 1, creators: 2, events: 3 },
+    { publicVideos: "1", creators: 2, events: 3 },
+  ]) {
+    const raw = JSON.stringify({
+      schemaVersion: 1,
+      generation: "same-code-sha",
+      key: ABOUT_STATS_BUNDLE_KEY,
+      visibility: "public",
+      sha256: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
+      payload,
+    });
+    assert.throws(() => createAboutStatsBundleDescriptor(raw, 7), /invalid public snapshot envelope/);
+  }
+});
+
+test("U02b prototype enforces the 64 KiB snapshot, payload and descriptor ceilings", () => {
+  const tooLarge = { publicVideos: 1, creators: 2, events: "x".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES) };
+  const payloadJson = JSON.stringify(tooLarge);
+  const raw = JSON.stringify({
+    schemaVersion: 1,
+    generation: "same-code-sha",
+    key: ABOUT_STATS_BUNDLE_KEY,
+    visibility: "public",
+    sha256: createHash("sha256").update(payloadJson).digest("hex"),
+    payload: tooLarge,
+  });
+  assert.throws(() => createAboutStatsBundleDescriptor(raw, 7), /exceeds 64 KiB/);
+  const largeSnapshot = " ".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES + 1);
+  assert.throws(() => createAboutStatsBundleDescriptor(largeSnapshot, 7), /snapshot exceeds 64 KiB/);
+});
+
+test("U02b prototype emitter writes only a validated generated module and leaves cleanup to caller", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-about-stats-bundle-"));
+  try {
+    const input = path.join(dir, "current.json");
+    const output = path.join(dir, "generated", "aboutStatsBundle.ts");
+    fs.writeFileSync(input, snapshot(statsA), "utf8");
+    const emitted = emitAboutStatsBundlePrototype({ snapshotPath: input, outputPath: output, activationEpoch: 11 });
+    assert.equal(emitted.descriptor.activationEpoch, 11);
+    assert.equal(fs.existsSync(output), true);
+    const source = fs.readFileSync(output, "utf8");
+    assert.match(source, /Generated by emitAboutStatsBundlePrototype/);
+    assert.match(source, /aboutStatsBundleDescriptor/);
+    assert.ok(source.includes(emitted.descriptor.contentId));
+    assert.deepEqual(createAboutStatsBundleDescriptor(fs.readFileSync(input, "utf8"), 11), emitted.descriptor);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("U02b prototype response preserves the existing RH-026 DTO and success cache headers", async () => {
+  const result = await createAboutStatsBundlePrototypeResponse(descriptor(), 7, ORIGIN);
+  assert.equal(result.response.status, 200);
+  assert.equal(result.response.headers.get("Cache-Control"), "public, max-age=300, stale-while-revalidate=1800");
+  assert.equal(result.response.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.ok(result.cacheKey);
+  assert.deepEqual(await result.response.json(), { stats: statsA });
+});
+
+
+async function reserveLoopbackPort() {
+  const server = createServer();
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const port = address.port;
+  await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  return port;
+}
+
+function listBundleFiles(directory, output = []) {
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    const file = path.join(directory, entry.name);
+    if (entry.isDirectory()) listBundleFiles(file, output);
+    else if (entry.isFile() && /\.(?:js|mjs|json|map)$/i.test(entry.name)) output.push(file);
+  }
+  return output;
+}
+
+test("U02b prototype is packaged with the Hono Worker and switches Cache API from A to B", {
+  timeout: 240_000,
+}, async () => {
+  const apiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const wranglerScratch = path.join(apiRoot, ".wrangler");
+  fs.mkdirSync(wranglerScratch, { recursive: true });
+  const scratch = fs.mkdtempSync(path.join(wranglerScratch, "about-stats-worker-probe-"));
+  const isolatedProfile = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-about-stats-wrangler-profile-"));
+  const outdir = path.join(scratch, "bundle");
+  const configPath = path.join(scratch, "wrangler.toml");
+  const workerPath = path.join(scratch, "worker.ts");
+  const env = offlineWranglerEnv(process.env, isolatedProfile);
+  let workerProcess;
+  let workerLogs = "";
+  try {
+    const snapshotAPath = path.join(scratch, "snapshot-a.json");
+    const snapshotBPath = path.join(scratch, "snapshot-b.json");
+    const snapshotRollbackPath = path.join(scratch, "snapshot-rollback.json");
+    const descriptorAPath = path.join(scratch, "aboutStatsBundleA.ts");
+    const descriptorBPath = path.join(scratch, "aboutStatsBundleB.ts");
+    const descriptorRollbackPath = path.join(scratch, "aboutStatsBundleRollback.ts");
+    fs.writeFileSync(snapshotAPath, snapshot(statsA, "same-code-sha"), "utf8");
+    fs.writeFileSync(snapshotBPath, snapshot(statsB, "same-code-sha"), "utf8");
+    fs.writeFileSync(snapshotRollbackPath, snapshot(statsA, "same-code-sha"), "utf8");
+    const emittedA = emitAboutStatsBundlePrototype({
+      snapshotPath: snapshotAPath, outputPath: descriptorAPath, activationEpoch: 7,
+    });
+    const emittedB = emitAboutStatsBundlePrototype({
+      snapshotPath: snapshotBPath, outputPath: descriptorBPath, activationEpoch: 8,
+    });
+    const emittedRollback = emitAboutStatsBundlePrototype({
+      snapshotPath: snapshotRollbackPath, outputPath: descriptorRollbackPath, activationEpoch: 9,
+    });
+    assert.equal(emittedA.descriptor.sourceGeneration, emittedB.descriptor.sourceGeneration,
+      "same code/source generation may carry different build data");
+    assert.notEqual(emittedA.descriptor.contentId, emittedB.descriptor.contentId);
+    assert.notEqual(emittedA.descriptor.releaseId, emittedB.descriptor.releaseId);
+    assert.equal(emittedRollback.descriptor.contentId, emittedA.descriptor.contentId);
+    assert.notEqual(emittedRollback.descriptor.releaseId, emittedA.descriptor.releaseId,
+      "rollback reuses verified content under a new activation epoch");
+
+    fs.writeFileSync(workerPath, [
+      'import worker from "../../src/index.ts";',
+      'import { aboutStatsBundleDescriptor as descriptorA } from "./aboutStatsBundleA.ts";',
+      'import { aboutStatsBundleDescriptor as descriptorB } from "./aboutStatsBundleB.ts";',
+      'import { aboutStatsBundleDescriptor as descriptorRollback } from "./aboutStatsBundleRollback.ts";',
+      'import { createAboutStatsBundlePrototypeResponse } from "../../src/lib/aboutStatsBundlePrototype.ts";',
+      "let activeDescriptor = descriptorA;",
+      "let expectedActivationEpoch = 7;",
+      'worker.get("/__about-stats-bundle-probe/health", c => c.text("ready"));',
+      'worker.post("/__about-stats-bundle-probe/activate-b", c => { activeDescriptor = descriptorB; expectedActivationEpoch = 8; return new Response(null, { status: 204 }); });',
+      'worker.post("/__about-stats-bundle-probe/activate-rollback", c => { activeDescriptor = descriptorRollback; expectedActivationEpoch = 9; return new Response(null, { status: 204 }); });',
+      'worker.get("/__about-stats-bundle-probe/stale-a", async c => { const result = await createAboutStatsBundlePrototypeResponse(descriptorA, expectedActivationEpoch, new URL(c.req.url).origin); return result.response; });',
+      'worker.get("/__about-stats-bundle-probe/stale-b", async c => { const result = await createAboutStatsBundlePrototypeResponse(descriptorB, expectedActivationEpoch, new URL(c.req.url).origin); return result.response; });',
+      'worker.get("/__about-stats-bundle-probe/current", async c => {',
+      "  const result = await createAboutStatsBundlePrototypeResponse(activeDescriptor, expectedActivationEpoch, new URL(c.req.url).origin);",
+      "  if (!result.cacheKey) return result.response;",
+      "  const cache = caches.default;",
+      "  const key = new Request(result.cacheKey);",
+      "  const cached = await cache.match(key);",
+      "  if (cached) {",
+      '    const hit = new Response(cached.body, { status: cached.status, headers: cached.headers });',
+      '    hit.headers.set("X-Cache-Probe", "HIT");',
+      "    return hit;",
+      "  }",
+      '  const miss = new Response(result.response.body, { status: result.response.status, headers: result.response.headers });',
+      '  miss.headers.set("X-Cache-Probe", "MISS");',
+      "  await cache.put(key, miss.clone());",
+      "  return miss;",
+      "});",
+      "export default worker;",
+    ].join("\n"), "utf8");
+    fs.writeFileSync(configPath, [
+      'name = "flamenode-about-stats-bundle-probe"',
+      'main = "./worker.ts"',
+      'compatibility_date = "2026-07-21"',
+      'compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]',
+      "workers_dev = false",
+      "minify = true",
+      "",
+    ].join("\n"), "utf8");
+
+    assert.ok(fs.existsSync(WRANGLER_CLI), "the pinned local Wrangler CLI must be installed");
+    const dryRun = spawnSync(process.execPath, [
+      WRANGLER_CLI, "deploy", "--dry-run", "--outdir", outdir, "--config", configPath,
+    ], {
+      cwd: apiRoot, env, encoding: "utf8", shell: false, timeout: 180_000,
+    });
+    assert.equal(dryRun.status, 0,
+      "local Wrangler dry-run must package the actual Hono app and generated descriptors\n"
+      + (dryRun.stdout || "") + "\n" + (dryRun.stderr || ""));
+    const bundleFiles = listBundleFiles(outdir);
+    assert.ok(bundleFiles.length > 0, "Wrangler must emit a Worker bundle");
+    const bundle = bundleFiles.map(file => fs.readFileSync(file, "utf8")).join("\n");
+    assert.ok(bundle.includes("/api/public/about-stats"),
+      "the real Hono app entrypoint must be included in the bundle");
+    for (const descriptor of [emittedA.descriptor, emittedB.descriptor, emittedRollback.descriptor]) {
+      assert.ok(bundle.includes(descriptor.contentId), "bundled descriptor content digest");
+      assert.ok(bundle.includes(descriptor.releaseId), "bundled descriptor activation identity");
+    }
+
+    const port = await reserveLoopbackPort();
+    const baseUrl = "http://127.0.0.1:" + port;
+    workerProcess = spawn(process.execPath, [
+      WRANGLER_CLI, "dev", "--local", "--ip", "127.0.0.1",
+      "--port", String(port), "--config", configPath,
+    ], {
+      cwd: apiRoot, env, shell: false, stdio: ["ignore", "pipe", "pipe"],
+    });
+    const appendLog = chunk => { workerLogs = (workerLogs + chunk.toString()).slice(-16_000); };
+    workerProcess.stdout.on("data", appendLog);
+    workerProcess.stderr.on("data", appendLog);
+    let ready = false;
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      if (workerProcess.exitCode !== null || workerProcess.signalCode !== null) break;
+      try {
+        const response = await fetch(baseUrl + "/__about-stats-bundle-probe/health");
+        if (response.status === 200 && (await response.text()) === "ready") {
+          ready = true;
+          break;
+        }
+      } catch {
+        // Wait for the local workerd listener.
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    assert.ok(ready, "local Wrangler/Workerd did not become ready\n" + workerLogs);
+
+    const getCurrent = async query => fetch(baseUrl + "/__about-stats-bundle-probe/current" + query);
+    const a = await getCurrent("?noise=one");
+    assert.equal(a.status, 200);
+    assert.equal(a.headers.get("X-Cache-Probe"), "MISS");
+    assert.deepEqual(await a.json(), { stats: statsA });
+    const aHit = await getCurrent("?noise=two");
+    assert.equal(aHit.status, 200);
+    assert.equal(aHit.headers.get("X-Cache-Probe"), "HIT",
+      "query noise must not create a second cache identity");
+    assert.deepEqual(await aHit.json(), { stats: statsA });
+
+    const activateB = await fetch(baseUrl + "/__about-stats-bundle-probe/activate-b", { method: "POST" });
+    assert.equal(activateB.status, 204);
+    const b = await getCurrent("?noise=three");
+    assert.equal(b.status, 200);
+    assert.equal(b.headers.get("X-Cache-Probe"), "MISS",
+      "the new content digest/epoch must not hit the warm A entry");
+    assert.deepEqual(await b.json(), { stats: statsB });
+    const bHit = await getCurrent("?noise=four");
+    assert.equal(bHit.status, 200);
+    assert.equal(bHit.headers.get("X-Cache-Probe"), "HIT");
+    assert.deepEqual(await bHit.json(), { stats: statsB });
+
+    const staleA = await fetch(baseUrl + "/__about-stats-bundle-probe/stale-a");
+    assert.equal(staleA.status, 503);
+    assert.equal(staleA.headers.get("Cache-Control"), "no-store");
+    assert.deepEqual(await staleA.json(), { stats: null });
+    const bAfterStaleA = await getCurrent("?noise=five");
+    assert.equal(bAfterStaleA.status, 200);
+    assert.equal(bAfterStaleA.headers.get("X-Cache-Probe"), "HIT");
+    assert.deepEqual(await bAfterStaleA.json(), { stats: statsB },
+      "stale A must not replace or bypass the active B cache entry");
+
+    const activateRollback = await fetch(baseUrl + "/__about-stats-bundle-probe/activate-rollback", { method: "POST" });
+    assert.equal(activateRollback.status, 204);
+    const rollback = await getCurrent("?noise=six");
+    assert.equal(rollback.status, 200);
+    assert.equal(rollback.headers.get("X-Cache-Probe"), "MISS",
+      "rollback content must use a new activation epoch");
+    assert.deepEqual(await rollback.json(), { stats: statsA });
+    const staleB = await fetch(baseUrl + "/__about-stats-bundle-probe/stale-b");
+    assert.equal(staleB.status, 503);
+    assert.equal(staleB.headers.get("Cache-Control"), "no-store");
+    assert.deepEqual(await staleB.json(), { stats: null });
+    const rollbackHit = await getCurrent("?noise=seven");
+    assert.equal(rollbackHit.status, 200);
+    assert.equal(rollbackHit.headers.get("X-Cache-Probe"), "HIT");
+    assert.deepEqual(await rollbackHit.json(), { stats: statsA });
+  } finally {
+    if (workerProcess && workerProcess.exitCode === null && workerProcess.signalCode === null) {
+      workerProcess.kill("SIGTERM");
+      await Promise.race([
+        once(workerProcess, "exit"),
+        new Promise(resolve => setTimeout(resolve, 5_000)),
+      ]);
+      if (workerProcess.exitCode === null && workerProcess.signalCode === null) {
+        workerProcess.kill("SIGKILL");
+      }
+    }
+    fs.rmSync(scratch, { recursive: true, force: true });
+    fs.rmSync(isolatedProfile, { recursive: true, force: true });
+  }
+});

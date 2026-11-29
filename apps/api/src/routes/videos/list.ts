@@ -111,10 +111,13 @@ async function loadEventVideos(
 
   if (snapshot.kind !== "ok" || !snapshot.data) return null;
   const payload = snapshot.data as StaticEventDetailPayload;
+  // Check the stored identity before normalization, pool checks or projection.
+  // A selected wrong artifact must not produce a response/ETag or retry composed.
+  if (typeof payload.event?.id !== "string" || payload.event.id !== eventId) return null;
+  const eventInfo = extractEventListInfo(payload);
+  if (!eventInfo || eventInfo.id !== eventId) return null;
   if (!isCompleteEventBasePool(payload)) return null;
   if (!eventListPayloadSupportsSort(payload, sort)) return null;
-  const eventInfo = extractEventListInfo(payload);
-  if (!eventInfo) return null;
   return pageEventBaseVideos({
     payload,
     sort,

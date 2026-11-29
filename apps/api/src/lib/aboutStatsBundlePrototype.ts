@@ -1,0 +1,153 @@
+export const ABOUT_STATS_BUNDLE_KEY = "snapshot/about-stats/current.json" as const;
+export const ABOUT_STATS_BUNDLE_MAX_BYTES = 64 * 1024;
+export const ABOUT_STATS_BUNDLE_SCHEMA_VERSION = 1;
+
+export type AboutStatsBundleStats = {
+  publicVideos: number;
+  creators: number;
+  events: number;
+};
+
+export type AboutStatsBundleDescriptor = {
+  key: typeof ABOUT_STATS_BUNDLE_KEY;
+  visibility: "public";
+  schemaVersion: typeof ABOUT_STATS_BUNDLE_SCHEMA_VERSION;
+  sourceGeneration: string;
+  activationEpoch: number;
+  releaseId: string;
+  contentId: string;
+  payloadSha256: string;
+  payloadBytes: number;
+  maxBytes: typeof ABOUT_STATS_BUNDLE_MAX_BYTES;
+  payloadJson: string;
+};
+
+export type ResolvedAboutStatsBundle = {
+  stats: AboutStatsBundleStats;
+  contentId: string;
+  activationEpoch: number;
+  releaseId: string;
+  cacheKey: string;
+};
+
+const SHA256_PATTERN = /^[a-f0-9]{64}$/;
+const SUCCESS_HEADERS = {
+  "Cache-Control": "public, max-age=300, stale-while-revalidate=1800",
+  "X-Content-Type-Options": "nosniff",
+} as const;
+const UNAVAILABLE_HEADERS = {
+  "Cache-Control": "no-store",
+  "Retry-After": "30",
+  "X-Content-Type-Options": "nosniff",
+} as const;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isAboutStats(value: unknown): value is AboutStatsBundleStats {
+  if (!isRecord(value)) return false;
+  const keys = Object.keys(value).sort();
+  if (keys.join(",") !== "creators,events,publicVideos") return false;
+  return [value.publicVideos, value.creators, value.events].every(
+    (item) => Number.isSafeInteger(item) && typeof item === "number" && item >= 0,
+  );
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  // Own an ArrayBuffer-backed copy: newer TypeScript DOM types reject
+  // Uint8Array<ArrayBufferLike> as BufferSource because it may wrap SharedArrayBuffer.
+  const digestInput = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(digestInput).set(bytes);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", digestInput);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Resolve a build-bundled RH-026 artifact before touching Cache API.
+ * The expected activation epoch must come from a separately trusted release
+ * control; matching a descriptor to itself is not a cross-deployment fence.
+ */
+export async function resolveAboutStatsBundlePrototype(
+  descriptor: unknown,
+  expectedActivationEpoch: unknown,
+  origin: string,
+): Promise<ResolvedAboutStatsBundle | null> {
+  try {
+    if (!isRecord(descriptor)) return null;
+    if (!Number.isSafeInteger(expectedActivationEpoch) || typeof expectedActivationEpoch !== "number"
+      || expectedActivationEpoch <= 0) return null;
+    if (descriptor.key !== ABOUT_STATS_BUNDLE_KEY
+      || descriptor.visibility !== "public"
+      || descriptor.schemaVersion !== ABOUT_STATS_BUNDLE_SCHEMA_VERSION
+      || descriptor.maxBytes !== ABOUT_STATS_BUNDLE_MAX_BYTES
+      || typeof descriptor.sourceGeneration !== "string"
+      || descriptor.sourceGeneration.trim().length === 0
+      || descriptor.sourceGeneration.length > 128
+      || descriptor.activationEpoch !== expectedActivationEpoch
+      || !Number.isSafeInteger(descriptor.activationEpoch)
+      || typeof descriptor.releaseId !== "string"
+      || typeof descriptor.contentId !== "string"
+      || !SHA256_PATTERN.test(descriptor.contentId)
+      || typeof descriptor.payloadSha256 !== "string"
+      || !SHA256_PATTERN.test(descriptor.payloadSha256)
+      || descriptor.contentId !== descriptor.payloadSha256
+      || descriptor.releaseId !== `${expectedActivationEpoch}.${descriptor.contentId}`
+      || typeof descriptor.payloadJson !== "string"
+      || !Number.isSafeInteger(descriptor.payloadBytes)
+      || typeof descriptor.payloadBytes !== "number"
+      || descriptor.payloadBytes < 0) return null;
+
+    const parsedOrigin = new URL(origin);
+    if ((parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:")
+      || parsedOrigin.origin !== origin || parsedOrigin.pathname !== "/"
+      || parsedOrigin.search !== "" || parsedOrigin.hash !== "") return null;
+
+    const encoder = new TextEncoder();
+    const payloadBytes = encoder.encode(descriptor.payloadJson);
+    const descriptorBytes = encoder.encode(JSON.stringify(descriptor));
+    if (payloadBytes.byteLength !== descriptor.payloadBytes
+      || payloadBytes.byteLength > ABOUT_STATS_BUNDLE_MAX_BYTES
+      || descriptorBytes.byteLength > ABOUT_STATS_BUNDLE_MAX_BYTES) return null;
+
+    const digest = await sha256Hex(payloadBytes);
+    if (digest !== descriptor.payloadSha256 || digest !== descriptor.contentId) return null;
+
+    const payload: unknown = JSON.parse(descriptor.payloadJson);
+    if (!isAboutStats(payload) || JSON.stringify(payload) !== descriptor.payloadJson) return null;
+
+    // The key is derived only from trusted descriptor fields, never request query input.
+    const cacheKey = new URL(
+      `/api/public/about-stats?__flamenode_bundle=${encodeURIComponent(descriptor.releaseId)}`,
+      parsedOrigin.origin,
+    ).toString();
+    return {
+      stats: payload,
+      contentId: descriptor.contentId,
+      activationEpoch: expectedActivationEpoch,
+      releaseId: descriptor.releaseId,
+      cacheKey,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Response primitive for the unmounted prototype; the caller performs Cache API work only after resolution. */
+export async function createAboutStatsBundlePrototypeResponse(
+  descriptor: unknown,
+  expectedActivationEpoch: unknown,
+  origin: string,
+): Promise<{ response: Response; cacheKey: string | null }> {
+  const resolved = await resolveAboutStatsBundlePrototype(descriptor, expectedActivationEpoch, origin);
+  if (!resolved) {
+    return {
+      response: Response.json({ stats: null }, { status: 503, headers: UNAVAILABLE_HEADERS }),
+      cacheKey: null,
+    };
+  }
+  return {
+    response: Response.json({ stats: resolved.stats }, { headers: SUCCESS_HEADERS }),
+    cacheKey: resolved.cacheKey,
+  };
+}
