@@ -499,15 +499,25 @@ export async function resolveSpreadsheetSoftwareCatalogImportUpsert(
   } catch {
     throw new Error("spreadsheet_catalog_read_failed");
   }
+  // software_catalog is currently a single-id-key, no-FK table. A valid-looking
+  // but unexpected FK projection is not a safe fallback signal: accepting it
+  // would cache provider-supplied schema facts and could turn a catalog receipt
+  // fault into an ordinary FK validation response. Validate this fixed-table
+  // contract before the context builder is allowed to populate its cache.
+  const primaryKeyColumns = catalog.rows
+    .filter(column => column.pk > 0)
+    .sort((left, right) => left.pk - right.pk);
+  if (primaryKeyColumns.length !== 1 || primaryKeyColumns[0].name !== "id" ||
+      catalog.foreignKeys.length !== 0 ||
+      catalog.rows.some(column => column.name.startsWith("__mig0638_"))) {
+    throw new Error("invalid_snapshot");
+  }
   const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now);
-  if (ctx.columns.length !== metadataByCid.size) throw new Error("invalid_snapshot");
-
-  // The optimization is deliberately restricted to the known no-FK id-key
-  // shape. A schema drift falls back to the generic snapshot/FK planner.
-  if (ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "id" ||
-      foreignKeys.length !== 0 ||
-      ctx.columns.some(column => column.name.startsWith("__mig0638_"))) {
-    return null;
+  if (ctx.columns.length !== metadataByCid.size ||
+      ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "id" ||
+      foreignKeys.length !== 0) {
+    writeContextCache.delete(def.table);
+    throw new Error("invalid_snapshot");
   }
 
   const existingRowsByPk = new Map<string, Record<string, unknown>>();
