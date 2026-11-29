@@ -35,9 +35,18 @@ if (runUnderRootTsx(import.meta.url)) {
     const d1 = createD1(sqlite);
     const storage = createFakeBucket();
     const reads = [];
+    const r2Reads = [];
+    const heads = [];
     const bucket = {
-      async get(key) { reads.push(key); return storage.get(key); },
+      async get(key) {
+        reads.push(key);
+        r2Reads.push("GET " + key);
+        return storage.get(key);
+      },
       async head(key) {
+        heads.push(key);
+        r2Reads.push("HEAD " + key);
+        assert.equal(key, manifestKey, "only the visibility manifest may be HEAD-read");
         const item = await storage.get(key);
         return item && { etag: item.etag, size: item.size };
       },
@@ -47,7 +56,7 @@ if (runUnderRootTsx(import.meta.url)) {
       FORCE_STATIC_ONLY: "1", PUBLIC_VISIBILITY_GUARD_MODE: guard,
     };
     return {
-      storage, reads, d1,
+      storage, reads, r2Reads, heads, d1,
       async request() {
         const response = await app.request(
           "/api/videos/vid-main/viewer-overlay?playlist=evt-1", {}, env,
@@ -70,7 +79,9 @@ if (runUnderRootTsx(import.meta.url)) {
       "private, no-store, no-cache, must-revalidate");
     assert.equal(h.d1.stats.statements, 0, "static-only path cannot read D1");
     assert.equal(h.d1.stats.writes, 0, "never modify D1");
-    assert.ok(h.reads.length <= 4, "must not add R2 reads to the two-artifact path");
+    assert.ok(h.reads.length <= 4, "must not add R2 GETs to the two-artifact path");
+    assert.ok(h.r2Reads.length <= 5, "count GET and HEAD together against the five-operation R2 budget");
+    assert.ok(h.heads.length <= 1, "at most one post-read visibility-manifest HEAD is permitted");
   }
 
   test("SEC-712 Hono: fenced item absent while two public playlist videos remain", async (t) => {
