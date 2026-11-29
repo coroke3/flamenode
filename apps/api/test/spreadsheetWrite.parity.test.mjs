@@ -2324,6 +2324,31 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0638 U02: video_events import release receipt covers every requested video", async () => {
+    const { validateSpreadsheetVideoEventsImportReleaseReceipt } = await import("../src/routes/admin/spreadsheet/write.ts");
+    const releaseIds = ["video-1", "video-2"];
+    const releaseRows = [
+      { value: null, videoId: "video-1", eventId: "event-1", primaryEventId: "primary-1" },
+      { value: null, videoId: "video-1", eventId: "event-2", primaryEventId: "primary-1" },
+      { value: null, videoId: "video-2", eventId: null, primaryEventId: null },
+    ];
+    const result = validateSpreadsheetVideoEventsImportReleaseReceipt(releaseIds, releaseRows);
+    assert.deepEqual(result.get("video-1"), ["event-1", "primary-1", "event-2"]);
+    assert.deepEqual(result.get("video-2"), []);
+    assert.throws(
+      () => validateSpreadsheetVideoEventsImportReleaseReceipt(releaseIds, releaseRows.slice(0, 2)),
+      /invalid_snapshot/,
+    );
+    assert.throws(
+      () => validateSpreadsheetVideoEventsImportReleaseReceipt(releaseIds, [...releaseRows, releaseRows[0]]),
+      /invalid_snapshot/,
+    );
+    assert.throws(
+      () => validateSpreadsheetVideoEventsImportReleaseReceipt(["video-1"], [releaseRows[2]]),
+      /invalid_snapshot/,
+    );
+  });
+
   test("MIG-0638 T06: bounded member FK/release SELECT plan (#893)", async () => {
     const { buildSpreadsheetMemberFkReleaseLookup, validateSpreadsheetMemberFkReleaseLookupReceipt } = await import("../src/routes/admin/spreadsheet/write.ts");
     const { assertSpreadsheetForeignKeyLookup } = await import("../src/routes/admin/spreadsheet/writeValidation.ts");

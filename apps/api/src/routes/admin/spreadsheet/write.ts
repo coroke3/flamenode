@@ -3032,6 +3032,27 @@ function validateSpreadsheetMemberReleaseLookupRows(
   return { eventIdsByVideo: new Map([...eventIdsByVideo].map(([id, ids]) => [id, [...ids]])) };
 }
 
+/** MIG-0638 U02: validate the bounded video_events import release receipt. */
+export function validateSpreadsheetVideoEventsImportReleaseReceipt(
+  releaseIds: readonly string[],
+  releaseRows: readonly unknown[],
+): Map<string, string[]> {
+  if (!Array.isArray(releaseIds) || !Array.isArray(releaseRows) ||
+      new Set(releaseIds).size !== releaseIds.length ||
+      releaseIds.some(videoId => typeof videoId !== "string" || videoId.length === 0)) {
+    throw new Error("invalid_snapshot");
+  }
+  const release = validateSpreadsheetMemberReleaseLookupRows(releaseIds, releaseRows);
+  const seenVideoIds = new Set(
+    releaseRows.map(row => (row as { videoId: string }).videoId),
+  );
+  if (seenVideoIds.size !== releaseIds.length ||
+      releaseIds.some(videoId => !seenVideoIds.has(videoId))) {
+    throw new Error("invalid_snapshot");
+  }
+  return release.eventIdsByVideo;
+}
+
 export function validateSpreadsheetMemberFkReleaseLookupReceipt(
   plan: { fkLookups: readonly SpreadsheetForeignKeyLookup[]; releaseIds: readonly string[] },
   result: { success: boolean; results: unknown[] },
