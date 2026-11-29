@@ -1028,7 +1028,7 @@ if (runUnderRootTsx(import.meta.url)) {
                   results: receipt.results.map((row) => {
                     if (row.kind !== "snapshot") return row;
                     const copy = { ...row };
-                    delete copy["__mig0638$video_chapters$fk_0_values_json"];
+                    delete copy["__mig0638_snapshot_id"];
                     return copy;
                   }),
                 };
@@ -1089,7 +1089,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const originalPrepare = honoD1.prepare;
     const combinedSql = [];
     honoD1.prepare = (sql) => {
-      if (sql.startsWith("WITH catalog AS (") && sql.includes('FROM "video_chapters"')) {
+      if (sql.startsWith("WITH catalog AS (") && sql.includes('JOIN "video_chapters"')) {
         combinedSql.push(sql);
       }
       return originalPrepare(sql);
@@ -1119,7 +1119,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(combinedSql.length, 1);
       assert.match(combinedSql[0], /fk_0 AS/);
       assert.match(combinedSql[0], /fk_1 AS/);
-      assert.match(combinedSql[0], /FROM "video_chapters"/);
+      assert.match(combinedSql[0], /JOIN "video_chapters"/);
       assert.match(combinedSql[0], /FROM "videos"/);
       assert.match(combinedSql[0], /FROM "x_users"/);
 
@@ -1187,7 +1187,7 @@ if (runUnderRootTsx(import.meta.url)) {
     honoD1.prepare = (sql) => {
       const statement = originalPrepare(sql);
       if (!corruptReceipt || !sql.startsWith("WITH catalog AS (") ||
-          !sql.includes('FROM "video_chapters"')) return statement;
+          !sql.includes('JOIN "video_chapters"')) return statement;
       return {
         ...statement,
         bind(...params) {
