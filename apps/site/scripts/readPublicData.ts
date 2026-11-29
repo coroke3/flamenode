@@ -260,6 +260,19 @@ export async function readEventGroupSections(db: D1Like): Promise<PublicEventGro
   });
 }
 
+/** COUNT(*) must return one nonnegative safe integer, even on injected adapters. */
+function checkedEventsIndexCount(rows: unknown, errorMessage: string): number {
+  const row = Array.isArray(rows) && rows.length === 1 && Object.hasOwn(rows, 0) ? rows[0] : undefined;
+  if (!row || typeof row !== "object" || Array.isArray(row) || !Object.hasOwn(row, "total")) {
+    throw new Error(errorMessage);
+  }
+  const total = (row as { total: unknown }).total;
+  if (typeof total !== "number" || !Number.isSafeInteger(total) || total < 0) {
+    throw new Error(errorMessage);
+  }
+  return total;
+}
+
 export async function buildEventsIndexData(
   db: D1Like,
   options?: { generatedAt?: number; rowLimit?: number },
@@ -280,7 +293,7 @@ export async function buildEventsIndexData(
     )
     .all<{ total: number }>();
 
-  const totalCount = countResult.results?.[0]?.total ?? 0;
+  const totalCount = checkedEventsIndexCount(countResult?.results, "Events index invalid count receipt");
   if (totalCount > rowLimit) {
     throw new Error(
       `Events index row count exceeds limit: ${totalCount} > ${rowLimit}`,
@@ -292,7 +305,13 @@ export async function buildEventsIndexData(
     readEventGroupSections(db),
   ]);
 
-  const rowsWithReceipt = rowsResult.results ?? [];
+  const rowsWithReceipt = rowsResult?.results;
+  if (!Array.isArray(rowsWithReceipt)) {
+    throw new Error("Events index changed while reading: invalid bounded row count receipt");
+  }
+  if (rowsWithReceipt.length > rowLimit) {
+    throw new Error(`Events index row count exceeds limit: ${rowsWithReceipt.length} > ${rowLimit}`);
+  }
   let boundedTotal = 0;
   if (rowsWithReceipt.length > 0) {
     const firstRow = rowsWithReceipt[0];
@@ -301,11 +320,20 @@ export async function buildEventsIndexData(
       ? (firstRow as Record<string, unknown>).__snapshot_total
       : undefined;
     if (typeof receipt !== "number" || !Number.isSafeInteger(receipt) || receipt < 0 ||
-        receipt > rowLimit + 1 || rowsWithReceipt.some((row) =>
-          !row || typeof row !== "object" || Array.isArray(row) ||
-          !Object.hasOwn(row, "__snapshot_total") ||
-          (row as Record<string, unknown>).__snapshot_total !== receipt)) {
+        receipt > rowLimit + 1) {
       throw new Error("Events index changed while reading: invalid bounded row count receipt");
+    }
+    // Require every row to be an own array slot; inherited indices must not
+    // turn a sparse or malformed adapter receipt into a valid list.
+    for (let index = 0; index < rowsWithReceipt.length; index += 1) {
+      if (!Object.hasOwn(rowsWithReceipt, index)) {
+        throw new Error("Events index changed while reading: invalid bounded row count receipt");
+      }
+      const row = rowsWithReceipt[index];
+      if (!row || typeof row !== "object" || Array.isArray(row) ||
+          !Object.hasOwn(row, "__snapshot_total") || row.__snapshot_total !== receipt) {
+        throw new Error("Events index changed while reading: invalid bounded row count receipt");
+      }
     }
     if (receipt > rowLimit) {
       throw new Error(`Events index row count exceeds limit: ${receipt} > ${rowLimit}`);
@@ -542,7 +570,28 @@ registerEventsIndexRead(`SELECT COUNT(*) AS total
   (start_time IS NULL AND end_time IS NULL)
   OR (start_time IS NOT NULL AND end_time IS NOT NULL)
 )`, 0, "count");
-registerEventsIndexRead(EVENTS_INDEX_SQL, 2, "index");
+// Keep the admission text independent from the producer template above.
+// Producer SQL changes must fail closed until this literal is reviewed separately.
+registerEventsIndexRead(`SELECT id, title, explanation, icon_url, img_url, accent_color, event_type, slot_type, slot_visibility_mode, max_slots_per_video, start_time, end_time, entry_start_time, entry_end_time, visibility_status, created_at,
+         (SELECT COUNT(*) FROM (
+           SELECT 1 FROM events
+           WHERE visibility_status = 'public'
+             AND (
+  (start_time IS NULL AND end_time IS NULL)
+  OR (start_time IS NOT NULL AND end_time IS NOT NULL)
+)
+           LIMIT ?
+         )) AS __snapshot_total
+         FROM events
+         WHERE visibility_status = 'public'
+           AND (
+  (start_time IS NULL AND end_time IS NULL)
+  OR (start_time IS NOT NULL AND end_time IS NOT NULL)
+)
+         -- Match CURRENT workers/json-generator/rebuild.ts::rebuildEventsIndex.
+         -- Do not impose additional tie-breakers here: they change legacy ordering.
+         ORDER BY start_time DESC
+         LIMIT ?`, 2, "index");
 
 function isFixedEventsIndexRead(sql: string, params: readonly unknown[]): boolean {
   const rule = fixedEventsIndexReads.get(sql);
@@ -627,20 +676,10 @@ export function openD1HttpReader(options: {
           .join(",");
         throw new Error(`D1 API query failed (status=${response.status}${codes ? `, codes=${codes}` : ""})`);
       }
-      // COUNT(*) returns exactly one nonnegative integer row. In the fixed CLI,
-      // malformed counts must not become the legacy zero fallback or bypass
-      // the builder's row limit through coercion. Keep other readers unchanged.
+      // Preserve the fixed CLI's transport-level COUNT rejection and use the
+      // same admission rule as the builder's generic adapter boundary.
       if (fixedEventsIndex && fixedEventsIndexReads.get(sql)?.kind === "count") {
-        const rows: unknown[] = first.results;
-        const row = rows[0];
-        if (rows.length !== 1 || !row || typeof row !== "object" || Array.isArray(row) ||
-            !Object.hasOwn(row, "total")) {
-          throw new Error("D1 API invalid events-index count receipt");
-        }
-        const total = (row as { total: unknown }).total;
-        if (typeof total !== "number" || !Number.isSafeInteger(total) || total < 0) {
-          throw new Error("D1 API invalid events-index count receipt");
-        }
+        checkedEventsIndexCount(first.results, "D1 API invalid events-index count receipt");
       }
       // Bound response cardinality as well as request count. The SQL templates
       // already impose these per-family limits; reject an inconsistent REST

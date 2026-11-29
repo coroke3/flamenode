@@ -224,6 +224,85 @@ describe("readPublicData", () => {
     assert.strictEqual(okData.items.length, 3);
   });
 
+  it("T03: generic adapter rejects malformed count/list receipts without treating them as empty", async () => {
+    function adapter(countReceipt, listReceipt) {
+      const calls = [];
+      const db = {
+        prepare(sql) {
+          const kind = sql.includes("COUNT(*) AS total") ? "count"
+            : sql.includes("ORDER BY start_time DESC") ? "index"
+            : sql.includes("FROM event_groups") ? "group"
+            : sql.includes("WITH ranked_public_staff") ? "staff"
+            : "unexpected";
+          assert.notEqual(kind, "unexpected");
+          calls.push(kind);
+          const statement = {
+            bind(...params) {
+              if (kind === "index") assert.deepEqual(params, [3, 2]);
+              return statement;
+            },
+            async all() {
+              if (kind === "count") return countReceipt;
+              if (kind === "index") return listReceipt;
+              return { results: [] };
+            },
+          };
+          return statement;
+        },
+      };
+      return { db, calls };
+    }
+    const malformedCounts = [
+      undefined, null, {}, { results: null }, { results: {} }, { results: [] },
+      { results: [null] }, { results: [[]] }, { results: [{}] },
+      { results: [{ total: null }] }, { results: [{ total: "0" }] },
+      { results: [{ total: false }] }, { results: [{ total: -1 }] },
+      { results: [{ total: 0.5 }] }, { results: [{ total: Infinity }] },
+      { results: [{ total: NaN }] }, { results: [{ total: Number.MAX_SAFE_INTEGER + 1 }] },
+      { results: [{ total: 0 }, { total: 1 }] }, { results: [Object.create({ total: 0 })] },
+      { results: new Array(1) },
+      (() => {
+        const rows = [];
+        Object.setPrototypeOf(rows, Object.assign(Object.create(Array.prototype), { 0: { total: 0 } }));
+        rows.length = 1;
+        return { results: rows };
+      })(),
+    ];
+    for (const countReceipt of malformedCounts) {
+      const { db, calls } = adapter(countReceipt, { results: [] });
+      await assert.rejects(buildEventsIndexData(db, { rowLimit: 2 }), /Events index invalid count receipt/);
+      assert.deepEqual(calls, ["count"], "reject before index or group read");
+    }
+
+    const row = (total, id = "ev-1") => ({ id, title: id, __snapshot_total: total });
+    const sparse = [row(2)];
+    sparse.length = 2;
+    const inheritedList = [];
+    Object.setPrototypeOf(inheritedList, Object.assign(Object.create(Array.prototype), { 0: row(1) }));
+    inheritedList.length = 1;
+    for (const [total, listReceipt] of [
+      [0, undefined], [0, null], [0, {}], [0, { results: null }],
+      [0, { results: { length: 0 } }], [0, { results: "" }],
+      [2, { results: sparse }],
+      [1, { results: inheritedList }], [1, { results: [row(1), row(1), row(1)] }],
+    ]) {
+      const { db, calls } = adapter({ results: [{ total }] }, listReceipt);
+      await assert.rejects(buildEventsIndexData(db, { rowLimit: 2 }),
+        /Events index (?:changed while reading|row count exceeds limit)/);
+      assert.deepEqual(calls, ["count", "index", "group"], "do not enrich invalid index rows");
+    }
+    for (const [total, rows] of [[0, []], [1, [row(1)]], [2, [row(2), row(2, "ev-2")]]]) {
+      const { db, calls } = adapter({ results: [{ total }] }, { results: rows });
+      const actual = await buildEventsIndexData(db, { rowLimit: 2, generatedAt: 1 });
+      assert.deepEqual(actual, {
+        generated_at: 1,
+        items: rows.map(({ __snapshot_total, ...item }) => ({ ...item, public_operator_names: [] })),
+        group_sections: [],
+      });
+      assert.deepEqual(calls, total ? ["count", "index", "group", "staff"] : ["count", "index", "group"]);
+    }
+  });
+
   it("T03: rejects count/list drift between the preflight and bounded index read", async () => {
     const scenarios = [
       {
@@ -371,7 +450,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import * as CURRENT from "../../../workers/json-generator/rebuild.ts";
 import * as MIGRATED from "./readPublicData.ts";
 
@@ -1194,4 +1273,45 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+  it("SEC-558: frozen events-index catalog rejects producer SQL drift before REST dispatch", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "read-public-data-frozen-policy-"));
+    const env = { CLOUDFLARE_ACCOUNT_ID: ACCOUNT, FLAMENODE_D1_DATABASE_ID: DATABASE, FLAMENODE_D1_READ_TOKEN: TOKEN };
+    const source = fs.readFileSync(new URL("./readPublicData.ts", import.meta.url), "utf8");
+    const mutations = [
+      ["ordering", "ORDER BY start_time DESC", "ORDER BY start_time ASC"],
+      ["tie-breaker", "ORDER BY start_time DESC", "ORDER BY start_time DESC, id ASC"],
+      ["projection", "AS __snapshot_total", "AS __snapshot_total, 0 AS unexpected_column"],
+    ];
+    try {
+      for (const [name, before, after] of mutations) {
+        const dir = path.join(root, name);
+        fs.mkdirSync(dir);
+        const changedSource = source.replace(before, after);
+        assert.notEqual(changedSource, source, name + ": producer SQL mutation applied");
+        const modulePath = path.join(dir, "readPublicData.ts");
+        fs.writeFileSync(modulePath, changedSource);
+        const candidate = await import(pathToFileURL(modulePath).href);
+        const out = path.join(dir, "events.json");
+        fs.writeFileSync(out, "previous event bytes");
+        const calls = [];
+        const fetchFn = async (_url, init) => {
+          const { sql, params } = JSON.parse(init.body);
+          calls.push({ sql, params });
+          const results = sql.includes("COUNT(*) AS total") ? [{ total: 0 }] : [];
+          return new Response(JSON.stringify({ success: true, errors: [], result: [{ success: true, results }] }), { status: 200 });
+        };
+        await assert.rejects(
+          candidate.runReadPublicDataCli(["--d1-api", "--out", out, "--generated-at", "7"], env, fetchFn),
+          /outside the fixed events-index policy/,
+          name + ": changed producer SQL must not reach D1",
+        );
+        assert.equal(calls.filter(call => call.sql.includes("COUNT(*) AS total")).length, 1, name + ": count preflight only");
+        assert.equal(calls.filter(call => call.sql.includes("__snapshot_total")).length, 0, name + ": index SQL not dispatched");
+        assert.equal(fs.readFileSync(out, "utf8"), "previous event bytes", name + ": failed build preserves prior output");
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
 });
