@@ -144,3 +144,49 @@ test("MIG-0509 regression: Astro and budget children never inherit unrelated cre
   assert.equal(result.FLAMENODE_SNAPSHOT_DIR, "/tmp/public-snapshot");
   assert.equal(result.FLAMENODE_SNAPSHOT_GENERATION, "new-generation");
 });
+
+test("MIG-0509 U02: R2 terminal rejection and missing-object disposal never await a stalled cancellation",async()=>{
+  const pending=Symbol("pending");
+  for(const [status,headers,chunk,error] of [
+    [404,{},null,null],
+    [401,{},null,"R2 read failed (status=401)"],
+    [503,{},null,"R2 read failed (status=503)"],
+    [200,{"content-length":"5"},null,"R2 object exceeds build JSON byte budget"],
+    [200,{},new Uint8Array(5),"R2 object exceeds build JSON byte budget"],
+  ]){
+    for(const rejectCancel of [false,true]){
+      let settle,cancels=0,calls=0;
+      const cancellation=new Promise((resolve,reject)=>{settle=rejectCancel?reject:resolve;});
+      const body=new ReadableStream({
+        start(controller){if(chunk)controller.enqueue(chunk);},
+        cancel(){cancels++;return cancellation;},
+      });
+      const result=readR2Json({...opts,maxBytes:4,fetchFn:async()=>{
+        calls++;return new Response(body,{status,headers});
+      }}).then(value=>({value}),failure=>({error:failure.message}));
+      try{
+        const observed=await Promise.race([result,new Promise(resolve=>setImmediate(()=>resolve(pending)))]);
+        assert.deepEqual(observed,error===null?{value:null}:{error});
+        assert.equal(cancels,1);
+        assert.equal(body.locked,false);
+        assert.equal(calls,1);
+      }finally{
+        settle(rejectCancel?new Error("cancel failed"):undefined);
+        // Consume late rejection in the negative control too, when cancellation was never requested.
+        await cancellation.catch(()=>undefined);
+        await result;
+      }
+    }
+  }
+});
+
+test("MIG-0509 U02: R2 stream failures cannot spoof the byte-budget error or expose provider details",async()=>{
+  for(const failure of [new Error("provider secret-from-test byte budget"),
+    Object.defineProperty(new Error("provider"),"message",{get(){throw new Error("private getter");}})]){
+    const body=new ReadableStream({start(controller){controller.error(failure);}});
+    await assert.rejects(readR2Json({...opts,fetchFn:async()=>new Response(body)}),{
+      message:"R2 read failed (stream)",
+    });
+    assert.equal(body.locked,false);
+  }
+});

@@ -29,10 +29,13 @@ export async function readR2Json(options: {
   }catch{
     throw new Error("R2 read failed (network or timeout)");
   }
-  if(response.status===404)return null;
-  if(!response.ok)throw new Error("R2 read failed (status="+response.status+")");
+  // Disposal is best effort: a stalled source must not delay a terminal result.
+  const discardBody=()=>{try {void response.body?.cancel().catch(()=>undefined);} catch { /* Preserve the result. */ }};
+  if(response.status===404){discardBody();return null;}
+  if(!response.ok){discardBody();throw new Error("R2 read failed (status="+response.status+")");}
   const size=Number(response.headers.get("content-length")??"0");
-  if(size>maxBytes)throw new Error("R2 object exceeds build JSON byte budget");
+  const budgetError=new Error("R2 object exceeds build JSON byte budget");
+  if(size>maxBytes){discardBody();throw budgetError;}
   if(!response.body)throw new Error("R2 object response body missing");
   const reader=response.body.getReader();
   let total=0;const chunks:Uint8Array[]=[];
@@ -41,12 +44,12 @@ export async function readR2Json(options: {
       const {done,value}=await reader.read();
       if(done)break;
       total+=value.byteLength;
-      if(total>maxBytes)throw new Error("R2 object exceeds build JSON byte budget");
+      if(total>maxBytes)throw budgetError;
       chunks.push(value);
     }
   }catch(error){
-    await reader.cancel().catch(()=>undefined);
-    if(error instanceof Error&&error.message.includes("byte budget"))throw error;
+    try {void reader.cancel().catch(()=>undefined);} catch { /* Preserve the failure. */ }
+    if(error===budgetError)throw budgetError;
     throw new Error("R2 read failed (stream)");
   }finally{reader.releaseLock();}
   const bytes=new Uint8Array(total);
