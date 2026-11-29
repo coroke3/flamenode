@@ -820,6 +820,60 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     }
   });
 
+  it("SEC-558: D1 JSON body admission counts decoded stream bytes and cancels overflow", async () => {
+    assert.equal(MIGRATED.MAX_D1_HTTP_RESPONSE_BYTES, 50_000_000);
+    const encoder = new TextEncoder();
+    const payload = encoder.encode("\uFEFF{\"ok\":true}");
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(payload.slice(0, 2));
+        controller.enqueue(payload.slice(2, 5));
+        controller.enqueue(payload.slice(5));
+        controller.close();
+      },
+    });
+    const response = new Response(body, { headers: { "content-length": "1" } });
+    assert.deepEqual(
+      await MIGRATED.readD1HttpJsonResponse(response, payload.byteLength),
+      { ok: true },
+      "the exact decoded-byte boundary accepts a split UTF-8 BOM and does not trust Content-Length",
+    );
+    assert.equal(response.body.locked, false);
+
+    let cancelled = false;
+    const overflow = new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode("{\"ok\":"));
+        controller.enqueue(encoder.encode("true}"));
+      },
+      cancel() { cancelled = true; },
+    });
+    assert.equal(await MIGRATED.readD1HttpJsonResponse(new Response(overflow), 10), null);
+    assert.equal(cancelled, true, "an over-budget response is cancelled before JSON parsing");
+    assert.equal(overflow.locked, false, "the response reader lock is released after cancellation");
+
+    const broken = new ReadableStream({
+      pull() { throw new Error("synthetic body read failure"); },
+    });
+    assert.equal(await MIGRATED.readD1HttpJsonResponse(new Response(broken), 100), null);
+    assert.equal(broken.locked, false);
+
+    const reader = MIGRATED.openD1HttpReader({
+      accountId: ACCOUNT,
+      databaseId: DATABASE,
+      token: TOKEN,
+      maxStatements: 1,
+      fetchFn: async () => new Response(new ReadableStream({
+        pull() { throw new Error("synthetic body read failure"); },
+      }), { status: 200 }),
+    });
+    await assert.rejects(
+      reader.db.prepare("SELECT 1").all(),
+      (error) => error.message === "D1 API query failed (status=200)",
+    );
+    assert.equal(reader.statements(), 1);
+  });
+
   it("SEC-558: fixed standalone events-index SQL and bind admission covers all source-generated shapes", async () => {
     const catalog = new Map();
     const rows = (n) => Array.from({ length: n }, (_, i) => ({ id: i === 0 ? "_legacy-日本" : "id-" + i }));

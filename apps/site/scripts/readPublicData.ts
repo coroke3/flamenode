@@ -435,6 +435,10 @@ export const MAX_D1_HTTP_STATEMENTS = 19;
 // explicit override bounded so NaN/Infinity cannot silently disable the budget.
 export const MAX_D1_HTTP_STATEMENTS_OVERRIDE = 200;
 export const D1_HTTP_TIMEOUT_MS = 15_000;
+// Cloudflare caps D1 query responses at 50 MB. The REST query endpoint is subject
+// to this query-result limit (the documented REST exception is import/export).
+// Count bytes from Fetch's decoded body stream; Content-Length may describe gzip bytes.
+export const MAX_D1_HTTP_RESPONSE_BYTES = 50_000_000;
 export const D1_HTTP_ENV = {
   accountId: "CLOUDFLARE_ACCOUNT_ID",
   databaseId: "FLAMENODE_D1_DATABASE_ID",
@@ -635,6 +639,58 @@ function isFixedEventsIndexRead(sql: string, params: readonly unknown[]): boolea
   }
 }
 
+/**
+ * Match Response.json() decoding while bounding the decoded response body before
+ * parsing. Returning null preserves the reader's existing sanitized failure path.
+ */
+export async function readD1HttpJsonResponse(
+  response: Response,
+  maxBytes = MAX_D1_HTTP_RESPONSE_BYTES,
+): Promise<unknown | null> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_D1_HTTP_RESPONSE_BYTES) {
+    throw new RangeError(
+      "D1 API response byte budget must be an integer from 0 to " + MAX_D1_HTTP_RESPONSE_BYTES,
+    );
+  }
+  let reader: ReadableStreamDefaultReader<Uint8Array>;
+  try {
+    if (!response.body) return null;
+    reader = response.body.getReader();
+  } catch {
+    return null;
+  }
+  const decoder = new TextDecoder("utf-8");
+  const chunks: string[] = [];
+  let bytes = 0;
+  let complete = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        complete = true;
+        break;
+      }
+      if (!(value instanceof Uint8Array)) return null;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) return null;
+      chunks.push(decoder.decode(value, { stream: true }));
+    }
+    chunks.push(decoder.decode());
+    try {
+      return JSON.parse(chunks.join(""));
+    } catch {
+      return null;
+    }
+  } catch {
+    return null;
+  } finally {
+    if (!complete) {
+      try { await reader.cancel(); } catch { /* Preserve the sanitized parse/read failure. */ }
+    }
+    try { reader.releaseLock(); } catch { /* The response body may already be errored. */ }
+  }
+}
+
 export function openD1HttpReader(options: {
   accountId: string;
   databaseId: string;
@@ -678,7 +734,7 @@ export function openD1HttpReader(options: {
       } catch {
         throw new Error("D1 API request failed (network or timeout)");
       }
-      const body = (await response.json().catch(() => null)) as {
+      const body = await readD1HttpJsonResponse(response) as {
         success?: boolean;
         result?: { success?: boolean; results?: T[] }[];
         errors?: { code?: number; message?: string }[];
