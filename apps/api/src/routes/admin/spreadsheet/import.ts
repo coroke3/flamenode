@@ -62,6 +62,8 @@ import {
   resolveSpreadsheetSoftwareAliasesImportUpsert,
   resolveSpreadsheetVideoChaptersImportUpsert,
   resolveSpreadsheetVideoYoutubeMetadataImportUpsert,
+  resolveSpreadsheetVideoEventsImportUpsert,
+  validateSpreadsheetVideoEventsImportReleaseReceipt,
   SPREADSHEET_MAX_STATIC_REBUILD_QUEUE_STATEMENTS,
   SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED,
   spreadsheetWriteFailure,
@@ -226,9 +228,10 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     let preloadedSoftwareAliasesImport: Awaited<ReturnType<typeof resolveSpreadsheetSoftwareAliasesImportUpsert>> = null;
     let preloadedVideoChaptersImport: Awaited<ReturnType<typeof resolveSpreadsheetVideoChaptersImportUpsert>> = null;
     let preloadedVideoYoutubeMetadataImport: Awaited<ReturnType<typeof resolveSpreadsheetVideoYoutubeMetadataImportUpsert>> = null;
+    let preloadedVideoEventsImport: Awaited<ReturnType<typeof resolveSpreadsheetVideoEventsImportUpsert>> = null;
 
     if (!dryRun && mode === "upsert" &&
-        (table === "software_catalog" || table === "software_aliases" || table === "announcements" || table === "video_chapters" || table === "video_youtube_metadata")) {
+        (table === "software_catalog" || table === "software_aliases" || table === "announcements" || table === "video_chapters" || table === "video_youtube_metadata" || table === "video_events")) {
       // Authenticate the HMAC envelope and payload before reading any row
       // snapshot. The live schema fingerprint is still checked below.
       if (!previewToken) {
@@ -266,6 +269,7 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         let combinedAnnouncements: Awaited<ReturnType<typeof resolveSpreadsheetAnnouncementsImportUpsert>> = null;
         let combinedVideoChapters: Awaited<ReturnType<typeof resolveSpreadsheetVideoChaptersImportUpsert>> = null;
         let combinedVideoYoutubeMetadata: Awaited<ReturnType<typeof resolveSpreadsheetVideoYoutubeMetadataImportUpsert>> = null;
+        let combinedVideoEvents: Awaited<ReturnType<typeof resolveSpreadsheetVideoEventsImportUpsert>> = null;
         if (table === "software_catalog" &&
             envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "id") {
           combinedCatalog = await resolveSpreadsheetSoftwareCatalogImportUpsert(countedDb, parsed.rows);
@@ -283,8 +287,13 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         } else if (table === "video_youtube_metadata" &&
             envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "video_id") {
           combinedVideoYoutubeMetadata = await resolveSpreadsheetVideoYoutubeMetadataImportUpsert(countedDb, parsed.rows);
+        } else if (table === "video_events" &&
+            envelope.primaryKeys.length === 2 &&
+            envelope.primaryKeys[0] === "video_id" &&
+            envelope.primaryKeys[1] === "event_id") {
+          combinedVideoEvents = await resolveSpreadsheetVideoEventsImportUpsert(countedDb, parsed.rows);
         }
-        const combined = combinedCatalog ?? combinedAliases ?? combinedAnnouncements ?? combinedVideoChapters ?? combinedVideoYoutubeMetadata;
+        const combined = combinedCatalog ?? combinedAliases ?? combinedAnnouncements ?? combinedVideoChapters ?? combinedVideoYoutubeMetadata ?? combinedVideoEvents;
         const resolved = combined ?? await resolveSpreadsheetWriteTableContext(countedDb, table);
         ctx = resolved.ctx;
         foreignKeys = resolved.foreignKeys;
@@ -296,6 +305,7 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         if (combinedAliases) preloadedSoftwareAliasesImport = combinedAliases;
         if (combinedVideoChapters) preloadedVideoChaptersImport = combinedVideoChapters;
         if (combinedVideoYoutubeMetadata) preloadedVideoYoutubeMetadataImport = combinedVideoYoutubeMetadata;
+        if (combinedVideoEvents) preloadedVideoEventsImport = combinedVideoEvents;
       } else {
         const resolved = await resolveSpreadsheetWriteTableContext(countedDb, table);
         ctx = resolved.ctx;
@@ -492,6 +502,22 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         preloadedVideoYoutubeMetadataImport.fkRows,
       );
       eventIdsByVideo = new Map();
+    } else if (ctx.def.table === "video_events" && preloadedVideoEventsImport) {
+      // Both composite PK columns are required FKs. Assert them in live catalog
+      // order after pure planning, then validate the pre-read release rows.
+      for (let index = 0; index < preloadedVideoEventsImport.fkLookups.length; index++) {
+        const column = foreignKeys[index]!.column;
+        assertSpreadsheetForeignKeyLookup(
+          preloadedVideoEventsImport.fkLookups[index]!,
+          preloadedVideoEventsImport.fkRowsByColumn[column] ?? [],
+        );
+      }
+      eventIdsByVideo = planned.mutations.length > 0
+        ? validateSpreadsheetVideoEventsImportReleaseReceipt(
+            preloadedVideoEventsImport.releaseIds,
+            preloadedVideoEventsImport.releaseRows,
+          )
+        : new Map<string, string[]>();
     } else if (ctx.def.table === "video_members" && memberImportLookup && memberImportSnapshot) {
       // The combined UPSERT CTE already captured all before-images, supplied
       // UPDATE FK values, effective INSERT defaults and release rows. Keep the
