@@ -338,17 +338,18 @@ export async function resolveSpreadsheetWriteTableContext(
 }
 
 /**
- * MIG-0638 U02: combine the live software_catalog schema projection and the
- * requested UPSERT before-images in one bounded D1 read. This path is limited
- * to the current single-column id key and tables with no foreign keys; every
- * unsupported shape returns null so the caller retains the general safe path.
+ * MIG-0638 U02: combine an allowlisted no-FK single-id table's live schema
+ * projection and requested UPSERT before-images in one bounded D1 read.
+ * Unsupported input shapes return null to the general safe planner; unexpected
+ * live schema or malformed receipts fail closed before any mutation.
  *
  * The caller must authenticate the signed preview and its payload before
  * calling this function. The returned rows are complete immutable before-images
  * keyed by the same canonical PK fingerprint used by the import planner.
  */
-export async function resolveSpreadsheetSoftwareCatalogImportUpsert(
+async function resolveSpreadsheetNoFkImportUpsert(
   db: D1Database,
+  table: "software_catalog" | "announcements",
   rows: readonly Record<string, string | null>[],
   now = Date.now(),
 ): Promise<{
@@ -375,15 +376,16 @@ export async function resolveSpreadsheetSoftwareCatalogImportUpsert(
     ids.push(id);
   }
 
-  const def = buildSpreadsheetTableDefs(["software_catalog"], SPREADSHEET_SCHEMA_TABLES)[0];
+  const def = buildSpreadsheetTableDefs([table], SPREADSHEET_SCHEMA_TABLES)[0];
   if (!def || def.mode !== "editable") return null;
   const placeholders = ids.map(() => "?").join(", ");
+  const prefix = table === "software_catalog" ? SOFTWARE_CATALOG_SNAPSHOT_PREFIX : "__mig0638_announcement_";
   const statement = `WITH catalog AS (${TABLE_WRITE_COLUMNS_SQL.replace(
     "SELECT x.name AS name",
     "SELECT x.cid AS cid, x.name AS name",
   )}),
   snapshot AS (
-    SELECT * FROM "software_catalog"
+    SELECT * FROM ${quoteIdent(def.table)}
     WHERE "id" IN (${placeholders})
     LIMIT ${SPREADSHEET_IMPORT_APPLY_MAX_ROWS + 1}
   ),
@@ -391,16 +393,16 @@ export async function resolveSpreadsheetSoftwareCatalogImportUpsert(
     SELECT COUNT(*) AS count FROM snapshot
   )
   SELECT s.*,
-    c.cid AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}cid",
-    c.name AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}name",
-    c.type AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}type",
-    c.not_null AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}not_null",
-    c.pk AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}pk",
-    c.dflt_value AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}dflt_value",
-    c.hidden AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}hidden",
-    c.foreign_keys_json AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}foreign_keys_json",
-    c.primary_keys_json AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}primary_keys_json",
-    sc.count AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}snapshot_count"
+    c.cid AS "${prefix}cid",
+    c.name AS "${prefix}name",
+    c.type AS "${prefix}type",
+    c.not_null AS "${prefix}not_null",
+    c.pk AS "${prefix}pk",
+    c.dflt_value AS "${prefix}dflt_value",
+    c.hidden AS "${prefix}hidden",
+    c.foreign_keys_json AS "${prefix}foreign_keys_json",
+    c.primary_keys_json AS "${prefix}primary_keys_json",
+    sc.count AS "${prefix}snapshot_count"
   FROM catalog c
   CROSS JOIN snapshot_count sc
   LEFT JOIN snapshot s ON 1=1
@@ -420,16 +422,16 @@ export async function resolveSpreadsheetSoftwareCatalogImportUpsert(
   }
 
   const aliases = {
-    cid: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "cid",
-    name: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "name",
-    type: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "type",
-    notNull: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "not_null",
-    pk: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "pk",
-    defaultValue: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "dflt_value",
-    hidden: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "hidden",
-    foreignKeys: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "foreign_keys_json",
-    primaryKeys: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "primary_keys_json",
-    snapshotCount: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "snapshot_count",
+    cid: prefix + "cid",
+    name: prefix + "name",
+    type: prefix + "type",
+    notNull: prefix + "not_null",
+    pk: prefix + "pk",
+    defaultValue: prefix + "dflt_value",
+    hidden: prefix + "hidden",
+    foreignKeys: prefix + "foreign_keys_json",
+    primaryKeys: prefix + "primary_keys_json",
+    snapshotCount: prefix + "snapshot_count",
   };
   const metadataByCid = new Map<number, WriteColumnRow>();
   const snapshotRows: Record<string, unknown>[] = [];
@@ -505,11 +507,10 @@ export async function resolveSpreadsheetSoftwareCatalogImportUpsert(
   } catch {
     throw new Error("spreadsheet_catalog_read_failed");
   }
-  // software_catalog is currently a single-id-key, no-FK table. A valid-looking
-  // but unexpected FK projection is not a safe fallback signal: accepting it
-  // would cache provider-supplied schema facts and could turn a catalog receipt
-  // fault into an ordinary FK validation response. Validate this fixed-table
-  // contract before the context builder is allowed to populate its cache.
+  // Each allowlisted table must retain the single-id/no-FK contract. A
+  // valid-looking but unexpected FK projection is not a safe fallback signal:
+  // accepting it would cache provider-supplied schema facts and could turn a
+  // catalog receipt fault into an ordinary FK validation response.
   const primaryKeyColumns = catalog.rows
     .filter(column => column.pk !== null && column.pk > 0)
     .sort((left, right) => (left.pk ?? 0) - (right.pk ?? 0));
@@ -865,6 +866,25 @@ export async function resolveSpreadsheetSoftwareAliasesImportUpsert(
     fkRows,
   };
 }
+
+
+export async function resolveSpreadsheetSoftwareCatalogImportUpsert(
+  db: D1Database,
+  rows: readonly Record<string, string | null>[],
+  now = Date.now(),
+) {
+  return resolveSpreadsheetNoFkImportUpsert(db, "software_catalog", rows, now);
+}
+
+/** MIG-0638 U02: announcements has a single id key and no FKs in the live schema. */
+export async function resolveSpreadsheetAnnouncementsImportUpsert(
+  db: D1Database,
+  rows: readonly Record<string, string | null>[],
+  now = Date.now(),
+) {
+  return resolveSpreadsheetNoFkImportUpsert(db, "announcements", rows, now);
+}
+
 
 async function resolveSoftwareCatalogWriteContextWithSnapshot(
   db: D1Database,

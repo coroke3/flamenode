@@ -55,6 +55,7 @@ import {
   PRIVATE_HEADERS,
   resolveSpreadsheetWriteTableContext,
   resolveSpreadsheetSoftwareCatalogImportUpsert,
+  resolveSpreadsheetAnnouncementsImportUpsert,
   resolveSpreadsheetSoftwareAliasesImportUpsert,
   SPREADSHEET_MAX_STATIC_REBUILD_QUEUE_STATEMENTS,
   SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED,
@@ -220,7 +221,7 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     let preloadedSoftwareAliasesImport: Awaited<ReturnType<typeof resolveSpreadsheetSoftwareAliasesImportUpsert>> = null;
 
     if (!dryRun && mode === "upsert" &&
-        (table === "software_catalog" || table === "software_aliases")) {
+        (table === "software_catalog" || table === "software_aliases" || table === "announcements")) {
       // Authenticate the HMAC envelope and payload before reading any row
       // snapshot. The live schema fingerprint is still checked below.
       if (!previewToken) {
@@ -255,6 +256,7 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         }
         let combinedCatalog: Awaited<ReturnType<typeof resolveSpreadsheetSoftwareCatalogImportUpsert>> = null;
         let combinedAliases: Awaited<ReturnType<typeof resolveSpreadsheetSoftwareAliasesImportUpsert>> = null;
+        let combinedAnnouncements: Awaited<ReturnType<typeof resolveSpreadsheetAnnouncementsImportUpsert>> = null;
         if (table === "software_catalog" &&
             envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "id") {
           combinedCatalog = await resolveSpreadsheetSoftwareCatalogImportUpsert(countedDb, parsed.rows);
@@ -263,8 +265,11 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
             envelope.primaryKeys[0] === "software_id" &&
             envelope.primaryKeys[1] === "normalized_alias") {
           combinedAliases = await resolveSpreadsheetSoftwareAliasesImportUpsert(countedDb, parsed.rows);
+        } else if (table === "announcements" &&
+            envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "id") {
+          combinedAnnouncements = await resolveSpreadsheetAnnouncementsImportUpsert(countedDb, parsed.rows);
         }
-        const combined = combinedCatalog ?? combinedAliases;
+        const combined = combinedCatalog ?? combinedAliases ?? combinedAnnouncements;
         const resolved = combined ?? await resolveSpreadsheetWriteTableContext(countedDb, table);
         ctx = resolved.ctx;
         foreignKeys = resolved.foreignKeys;

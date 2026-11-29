@@ -2432,6 +2432,48 @@ if (runUnderRootTsx(import.meta.url)) {
           }, 0);
       }
       for (const cold of [true, false]) {
+        const suffix = cold ? "cold" : "warm";
+        const existingId = "s3-announcements-" + suffix + "-existing";
+        const unchangedId = "s3-announcements-" + suffix + "-unchanged";
+        const newId = "s3-announcements-" + suffix + "-new";
+        const existing = {
+          id: existingId, title: "old title", body: "old body",
+          severity: "info", target_audience: "all",
+        };
+        const unchanged = {
+          id: unchangedId, title: "unchanged title", body: "unchanged body",
+          severity: "info", target_audience: "all",
+        };
+        for (const db of [curSqlite, honoSqlite]) {
+          insert(db, "announcements", existing);
+          insert(db, "announcements", unchanged);
+        }
+        const rows = [
+          {
+            id: existingId, title: "updated title", body: "updated body",
+            severity: "warning", target_audience: "admins",
+          },
+          {
+            id: newId, title: "new title", body: "new body",
+            severity: "info", target_audience: "all",
+          },
+          {
+            id: unchangedId, title: "unchanged title", body: "unchanged body",
+            severity: "info", target_audience: "all",
+          },
+        ];
+        await importPair("announcements mixed upsert " + suffix, {
+          table: "announcements", mode: "upsert", rows,
+        }, cold, 4, [1, 1, 1], (body, queue) => {
+          assert.equal(body.pendingPublicReflection, false);
+          assert.equal(tableRows("announcements").find(row => row.id === existingId).title, "updated title");
+          assert.ok(tableRows("announcements").some(row => row.id === newId));
+          assert.equal(tableRows("announcements").find(row => row.id === unchangedId).title, "unchanged title");
+          assert.deepEqual(queueSnapshot(), queue);
+        }, 0);
+      }
+
+      for (const cold of [true, false]) {
         const suffix = cold ? "-import-cold" : "-import-warm";
         const rows = [
           { id: "vm-1", video_id: "av-pending-1", name: "linked" + suffix },
@@ -2445,8 +2487,8 @@ if (runUnderRootTsx(import.meta.url)) {
             assertQueueAdvanced(beforeActive, ["video:av-pending-1", "video:av-overflow", "users_index:global", "event_release:a-open"]);
           });
       }
-      assert.equal(reports.length, 36);
-      assert.equal(reports.filter(row => row.cold).length, 18);
+      assert.equal(reports.length, 40);
+      assert.equal(reports.filter(row => row.cold).length, 20);
       assert.ok(reports.some(row => row.overS3), "#893 remains over budget");
     } finally {
       resetAllCaches();
