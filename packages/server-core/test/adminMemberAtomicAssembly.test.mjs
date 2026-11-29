@@ -129,7 +129,7 @@ test("MIG-0650 U03ax: members CAS, metadata, strict audits and full Queue preser
   }));
   assert.equal(result.noOp, false);
   assert.deepEqual(result.plan.statements, [cas, ...planned]);
-  assert.deepEqual(planned.map(x => x.kind), ["video-metadata", "queue"]);
+  assert.deepEqual(planned.map(x => x.kind), ["video-metadata", "queue", "queue"]);
   assert.deepEqual(result.plan.expectedChanges, [null, 1, 7, 1]);
   assert.deepEqual(result.targets.map(x => `${x.targetType}:${x.targetId}`), [
     "video:video-1",
