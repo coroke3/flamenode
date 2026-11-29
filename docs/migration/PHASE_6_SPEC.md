@@ -3326,6 +3326,8 @@ PRをrevert。`apps/api` に route が増えるだけで、本番 Route・D1・�
 - `apps/api/src/middleware/writeOrigin.ts`
 - `apps/api/src/middleware/costGuard.ts`
 - `apps/api/test/adminGuards.test.mjs`
+- `apps/api/test/actorSnapshotAuthAdapterWorkerd.test.mjs`
+- `apps/api/test/actorSnapshotAuthAdapter.worker.mjs`
 - `apps/api/test/adminAudit.current.parity.test.mjs` (exact shared-admission read-count compatibility only; first owner retained)
 - `apps/api/test/auditCopyGolden.test.mjs` (exact shared-admission read-count compatibility only; first owner retained)
 - `apps/api/test/videoChapters.test.mjs` (exact shared-admission read-count compatibility only; first owner retained)
@@ -3343,6 +3345,7 @@ PRをrevert。`apps/api` に route が増えるだけで、本番 Route・D1・�
 - **U01 joined admission snapshot:** after Origin and session resolution, join the user ToS/actor/active-X projection with the unique `system_settings.id='default'` row. Successful request uses one fresh request-local admission read. No global/cross-request authorization cache.
 - **U02 failure provenance:** on joined-query failure, retry canonical ToS first; preserve `503 db_unavailable` if it fails. Only after identity succeeds, retry CostGuard independently; preserve `503 cost_guard_blocked` if that read fails. Missing settings row remains `maintenance_mode`, not unauthenticated. Active-X is checked only after CostGuard.
 - **U03 dependent-route acceptance:** coordinate with resource owners and verify actual full route read/bind/batch accounting; this task's shared read reduction is not itself S3 acceptance. For existing consumer suites, the 2026-11-27 [Lead scope decision](https://github.com/coroke3/flamenode/pull/901#issuecomment-7213469681) and [#523 coordination](https://github.com/coroke3/flamenode/pull/523#issuecomment-7213468788) reserve the four non-conflicting exact-count test-only paths. Three additional suites are proposed only with the reviewed historical checkpoint reconciliation (MIG-0643 state synchronization to existing merged DONE; MIG-0604 release of completed SA-036 test path, BLOCKED unchanged). Adoption requires explicit Lead resolution and live-ownership recheck; no resource handlers or historical golden fixture edits, no assertion weakening, no first-owner transfer. The predecessor exact CI established only the expected one-read delta; final CI and real route acceptance remain mandatory.
+- **U04AR actual Auth.js adapter lifecycle feasibility (test-only):** use the actual unmounted `buildUnmountedAuthConfig` factory and pinned `@auth/drizzle-adapter@1.11.3` `createUser` / inherited `updateUser` / inherited `deleteUser` methods against local Wrangler/Workerd D1. Verify projected-field revisions, non-projection no-op, FK cascade/restricted-delete rollback and history retention across same-ID recreation. Keep all actor-history DDL disposable; do not change canonical schema, mount routes, or infer production writer adoption.
 
 #### Test cases
 | ID | Input/operation | Expected |
@@ -3385,6 +3388,7 @@ npm run check:project-docs
 - Do not bypass Origin, session, ToS, active-X membership, CostGuard, actor attribution, audit, CAS, nonce, Queue or rollback.
 - Do not convert missing settings into allow or unauthenticated.
 - Do not treat this shared guard reduction as complete S3 evidence for spreadsheet CRUD/import or any other resource handler.
+- Do not adopt the U04AR disposable actor-history schema/triggers into production or treat the unmounted Auth.js PoC as a production route.
 - No S3 waiver, production DB/Worker/Route/R2/Queue/secret or deployment changes.
 
 #### Rollback
