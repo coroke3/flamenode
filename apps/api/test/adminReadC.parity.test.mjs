@@ -303,7 +303,7 @@ if (runUnderRootTsx(import.meta.url)) {
         const prepare = d1.prepare;
         let mutations = 0;
         d1.prepare = (sql) => {
-          if (sql.includes("AS ids_json")) {
+          if (sql.includes("FROM video_chapters c")) {
             mutations++;
             if (drift) sqlite.prepare("UPDATE video_members SET is_public_member=0 WHERE id='vm-1'").run();
             else {
@@ -333,58 +333,64 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("#924 member identity receipt uses exact bounded JSON bytes and minimal first projection", async () => {
+  test("#924 member identity receipt keeps oversized legacy IDs out of D1 binds", async () => {
     const videoId = "av-924-id-bound";
     const path = "/videos/" + videoId + "/members";
-    for (const [unit, exact] of [["a", 65532], ["日", 21844], ["😀", 16383], ["\\", 32766], ["\u0001", 10922]]) {
-      for (const extra of [0, 1]) {
-        sqlite.exec("SAVEPOINT member_id_bound");
-        try {
-          const id = unit.repeat(exact + extra);
-          const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
-          insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
-          insert(sqlite, "video_members", { id, video_id: videoId, name: "Bound", comment: "final only",
-            order_index: 0, is_public_member: 1, can_edit: 0 });
-          const expectedBind = JSON.stringify([id]);
-          assert.equal(Buffer.byteLength(expectedBind) <= 64 * 1024, extra === 0);
-          const d1 = createD1(sqlite);
-          const prepare = d1.prepare;
-          let firstRows;
-          const finalBinds = [];
-          d1.prepare = sql => {
-            const stmt = prepare(sql);
-            return { ...stmt, bind(...args) {
-              const bound = stmt.bind(...args);
-              if (sql.includes("AS ids_json")) finalBinds.push(args[1]);
-              return { ...bound, async all() {
-                const result = await bound.all();
-                if (sql.includes("chosenIds AS MATERIALIZED")) firstRows = result.results;
-                return result;
-              }};
+    const ids = [
+      "vm_from_vc_" + "a".repeat(65537),
+      "日".repeat(21846),
+    ];
+    for (const id of ids) {
+      sqlite.exec("SAVEPOINT member_id_bound");
+      try {
+        const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
+        insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
+        insert(sqlite, "video_members", { id, video_id: videoId, name: "Bound", comment: "final only",
+          order_index: 0, is_public_member: 1, can_edit: 0 });
+        insert(sqlite, "video_chapters", { id: id + ":member:ch1", video_id: videoId,
+          chapter_time: 62, chapter_label: "Large ID chapter", note: "legacy id", created_at: T0, updated_at: T0 });
+        assert.ok(Buffer.byteLength(JSON.stringify([id])) > 64 * 1024,
+          "the old JSON ID bind would exceed its 64 KiB cap");
+        const d1 = createD1(sqlite);
+        const prepare = d1.prepare;
+        let firstRows;
+        const finalBinds = [];
+        const finalSqls = [];
+        d1.prepare = sql => {
+          const stmt = prepare(sql);
+          return { ...stmt, bind(...args) {
+            if (sql.includes("FROM video_chapters c")) {
+              finalBinds.push(args);
+              finalSqls.push(sql);
+            }
+            const bound = stmt.bind(...args);
+            return { ...bound, async all() {
+              const result = await bound.all();
+              if (sql.includes("chosenIds AS MATERIALIZED")) firstRows = result.results;
+              return result;
             }};
-          };
-          const res = await call(path, "tok-root", { d1 });
-          assert.deepEqual(firstRows.map(row => Object.keys(row).sort()), [["id","k","order_index"],["id","k","order_index"]]);
-          assert.equal(res.stats.writes, 0);
-          assert.equal(res.stats.batches, 0);
-          assert.equal(res.headers.get("cache-control"), "private, no-store");
-          if (extra === 0) {
-            assert.equal(res.status, 200);
-            assert.deepEqual(finalBinds, [expectedBind]);
-            assert.equal(res.stats.statements, 3);
-            const parsed = AdminVideoMembersResponseSchema.parse(res.body);
-            assert.equal(parsed.initialMembers.length, 1);
-            assert.equal(parsed.initialMembers[0].comment, "final only");
-            assert.deepEqual(parsed.initialMembers[0].chapters, []);
-          } else {
-            assert.equal(res.status, 503);
-            assert.deepEqual(res.body, { error: "unavailable" });
-            assert.deepEqual(finalBinds, []);
-            assert.equal(res.stats.statements, 2);
-          }
-        } finally {
-          sqlite.exec("ROLLBACK TO member_id_bound; RELEASE member_id_bound");
-        }
+          }};
+        };
+        const res = await call(path, "tok-root", { d1 });
+        assert.deepEqual(firstRows.map(row => Object.keys(row).sort()),
+          [["id","k","order_index"],["id","k","order_index"]]);
+        assert.equal(res.status, 200);
+        assert.equal(res.stats.writes, 0);
+        assert.equal(res.stats.batches, 0);
+        assert.equal(res.stats.statements, 3);
+        assert.equal(res.headers.get("cache-control"), "private, no-store");
+        assert.deepEqual(finalBinds, [[videoId]], "only the video ID is bound to the final statement");
+        assert.equal(finalSqls.length, 1);
+        assert.ok(finalSqls[0].includes("FROM chosen m"), "chapter filtering uses the final materialized member set");
+        assert.ok(!finalSqls[0].includes("json_each") && !finalSqls[0].includes("ids_json"),
+          "the member ID set is not serialized into a D1 bind");
+        const parsed = AdminVideoMembersResponseSchema.parse(res.body);
+        assert.equal(parsed.initialMembers.length, 1);
+        assert.equal(parsed.initialMembers[0].comment, "final only");
+        assert.deepEqual(parsed.initialMembers[0].chapters,
+          [{ time: "1:02", label: "Large ID chapter", note: "legacy id" }]);
+      } finally {
+        sqlite.exec("ROLLBACK TO member_id_bound; RELEASE member_id_bound");
       }
     }
   });

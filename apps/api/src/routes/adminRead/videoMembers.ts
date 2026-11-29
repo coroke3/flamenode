@@ -8,7 +8,6 @@ import { adminReadJsonBody } from "./jsonBody.ts";
 // Session + at most two data statements. The final statement returns the complete
 // video/member/chapter snapshot. Never use a partial snapshot for replacement saves.
 const MAX_VIDEO_MEMBERS = 100;
-const MAX_MEMBER_ID_JSON_BYTES = 64 * 1024;
 
 interface SnapshotRow {
   k: number;
@@ -49,18 +48,18 @@ const firstSql = `WITH params AS (SELECT ? AS video_id), chosenIds AS MATERIALIZ
   ORDER BY m.order_index,m.id LIMIT ${MAX_VIDEO_MEMBERS + 1})
   SELECT 0 AS k,v.id,NULL AS order_index FROM videos v WHERE v.id=(SELECT video_id FROM params)
   UNION ALL SELECT 1,id,order_index FROM chosenIds ORDER BY k,order_index,id`;
-// Use decoded IDs from the first result exactly as CURRENT does. EXISTS selects
-// each stored chapter once, including when multiple raw prefixes match. Re-read
-// metadata in the same statement; the decoded ordered membership is checked below.
-const finalSql = `WITH params AS (SELECT ? AS video_id, ? AS ids_json), ${chosen} ${metadata}
+// Re-read metadata and filter chapters against the final statement's materialized
+// membership rows. The first ordered identity receipt is compared below before any
+// response is returned; no unbounded member-ID JSON is sent as a D1 bind.
+const finalSql = `WITH params AS (SELECT ? AS video_id), ${chosen} ${metadata}
   UNION ALL
   SELECT 2,c.id,c.chapter_label,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,c.chapter_time,c.note
   FROM video_chapters c WHERE c.video_id=(SELECT video_id FROM params)
     AND EXISTS (SELECT 1 FROM videos WHERE id=(SELECT video_id FROM params))
     AND (SELECT count(*) FROM chosen)<=${MAX_VIDEO_MEMBERS}
-    AND EXISTS (SELECT 1 FROM json_each((SELECT ids_json FROM params)) m
-      WHERE instr(c.id,CAST(m.value AS TEXT)||':member:')=1
-         OR instr(c.id,CAST(m.value AS TEXT)||':legacy:')=1)
+    AND EXISTS (SELECT 1 FROM chosen m
+      WHERE instr(c.id,CAST(m.id AS TEXT)||':member:')=1
+         OR instr(c.id,CAST(m.id AS TEXT)||':legacy:')=1)
   ORDER BY k,order_index,chapter_time,id`;
 
 function memberIds(rows: readonly IdentityRow[]): string[] {
@@ -68,34 +67,6 @@ function memberIds(rows: readonly IdentityRow[]): string[] {
     if (typeof row.id !== "string") throw new Error("member_id_invalid");
     return row.id;
   });
-}
-
-// The usual short IDs fit by a conservative upper bound. Only near the
-// budget do we count exact JSON UTF-8 bytes, including escapes and surrogate
-// pairs, before one bounded stringify. No whole oversized JSON allocation.
-function memberIdsJson(ids: readonly string[]): string {
-  const punctuation = 2 + Math.max(0, ids.length - 1) + 2 * ids.length;
-  let upper = punctuation;
-  for (const id of ids) upper += 6 * id.length;
-  if (upper <= MAX_MEMBER_ID_JSON_BYTES) return JSON.stringify(ids);
-  let remaining = MAX_MEMBER_ID_JSON_BYTES - punctuation;
-  for (const id of ids) {
-    if (id.length > remaining) throw new Error("member_ids_too_large");
-    for (let i = 0; i < id.length; i++) {
-      const code = id.charCodeAt(i);
-      if (code === 0x22 || code === 0x5c || code === 8 || code === 9 || code === 10 || code === 12 || code === 13) remaining -= 2;
-      else if (code < 0x20) remaining -= 6;
-      else if (code < 0x80) remaining--;
-      else if (code < 0x800) remaining -= 2;
-      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < id.length && id.charCodeAt(i + 1) >= 0xdc00 && id.charCodeAt(i + 1) <= 0xdfff) {
-        remaining -= 4;
-        i++;
-      } else if (code >= 0xd800 && code <= 0xdfff) remaining -= 6;
-      else remaining -= 3;
-      if (remaining < 0) throw new Error("member_ids_too_large");
-    }
-  }
-  return JSON.stringify(ids);
 }
 
 /** CURRENT formatMemberChapterTime (src/lib/video/memberInput.ts:58). */
@@ -112,7 +83,7 @@ export const adminVideoMembersRoutes = new Hono<AppEnv>().get("/:id/members", as
   if (!first.some(row => row.k === 0)) return c.json({ error: "Not Found" }, 404);
   if (first.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);
   const ids = memberIds(first);
-  const { results: final } = await db.prepare(finalSql).bind(videoId, memberIdsJson(ids)).all<SnapshotRow>();
+  const { results: final } = await db.prepare(finalSql).bind(videoId).all<SnapshotRow>();
   const video = final.find(row => row.k === 0);
   if (!video) return c.json({ error: "Not Found" }, 404);
   if (final.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);
