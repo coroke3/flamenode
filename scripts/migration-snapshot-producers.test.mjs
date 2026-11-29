@@ -2584,11 +2584,11 @@ test("SEC-558: users_index exercises the conditional visibility-fence CAS-loss S
     );
     assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, sourceChanges);
     assert.deepEqual(
-      sqlite.prepare("SELECT fence_token, state, updated_at FROM public_visibility_fences WHERE entity_type = 'x_user' AND entity_id = 'creator_a'").get(),
+      { ...sqlite.prepare("SELECT fence_token, state, updated_at FROM public_visibility_fences WHERE entity_type = 'x_user' AND entity_id = 'creator_a'").get() },
       { fence_token: "old-token", state: "release_pending", updated_at: NOW - 1 },
     );
     assert.deepEqual(
-      scratch.prepare("SELECT fence_token, state, updated_at FROM public_visibility_fences WHERE entity_type = 'x_user' AND entity_id = 'creator_a'").get(),
+      { ...scratch.prepare("SELECT fence_token, state, updated_at FROM public_visibility_fences WHERE entity_type = 'x_user' AND entity_id = 'creator_a'").get() },
       { fence_token: "new-token", state: "blocked", updated_at: NOW },
     );
     assert.equal(manifestWrites.length, 2);
