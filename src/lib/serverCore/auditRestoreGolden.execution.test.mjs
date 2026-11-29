@@ -1378,6 +1378,45 @@ if (runTestWithTsx(import.meta.url)) {
     }
   });
 
+  test("SEC-717: throwing Queue host warning sink cannot create a second wake warning", async () => {
+    const canary = "SEC717_THROWING_WAKE_HOST_CANARY";
+    for (const [entity, spec] of [
+      ["event", {
+        arrange: arrangeEvent("evt-1", { beforePatch: { visibility_status: "private" } }),
+      }],
+      ["video", {
+        setup: seedVideoWithEvents(),
+        arrange: arrangeVideo(videoPublicToPrivate),
+      }],
+    ]) {
+      const [, actual] = await runScenario("sec717_throwing_wake_host_warning_" + entity, {
+        ...spec,
+        postCommitFailure: { wakeHost: true, throwWarn: true, canary },
+      });
+      assert.equal(actual.outcome.threw, undefined,
+        entity + ": a throwing diagnostic sink cannot reject an already committed restore");
+      assert.equal(actual.outcome.returned?.ok, true);
+      assert.equal(actual.audit_restore_runs.filter((row) => row.status === "success").length, 1);
+      assert.equal(actual.audit_restore_runs.filter((row) => row.status === "failed").length, 0);
+      assert.equal(actual.log.filter((entry) => entry.op === "batch").length, 1,
+        "only the original audited D1 batch may execute");
+      assert.ok(actual.static_rebuild_queue.length > 0,
+        entity + ": durable rebuild work remains available without the wake");
+      const warnings = actual.log.filter((entry) => entry.op === "console.warn");
+      assert.deepEqual(warnings.map((entry) => entry.args), [
+        ["[audit-restore] queue wake host unavailable", "provider_error"],
+      ], entity + ": the fixed warning is attempted once and its sink failure is swallowed");
+      assert.ok(!JSON.stringify(actual.outcome).includes(canary));
+      assert.ok(!JSON.stringify(warnings).includes(canary));
+      assert.equal(warnings.some((entry) =>
+        entry.args[0] === "[audit-mutate] post-commit wake host unavailable"), false,
+      entity + ": do not fall through to a duplicate mutateWithAudit warning");
+      assert.equal(actual.log.filter((entry) => entry.op === "console.warn" &&
+        entry.args[0] === "[audit-restore] visibility compensation failed").length, 0,
+      entity + ": a committed D1 mutation must not enter compensation");
+    }
+  });
+
   test("SEC-718: rejecting post-commit cache host never masks committed event/video restore", async () => {
     const canary = "SEC718_POSTCOMMIT_PROVIDER_PRIVATE_CANARY";
     const scenarios = [

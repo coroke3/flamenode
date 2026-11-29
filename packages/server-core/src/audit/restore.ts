@@ -689,7 +689,12 @@ export async function restoreAuditLog(
         // Provider/module errors may include credentials, env values or paths.
         // A safe disabled host preserves the audited commit and emits only a
         // fixed diagnostic without reflecting Error or nested cause.
-        console.warn("[audit-restore] queue wake host unavailable", "provider_error");
+        try {
+          console.warn("[audit-restore] queue wake host unavailable", "provider_error");
+        } catch {
+          // D1 has committed. A broken diagnostic sink must not trigger a
+          // second post-commit warning or change the durable restore result.
+        }
         return {
           readEnv: () => null,
           readWaitUntil: () => null,
