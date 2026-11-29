@@ -428,7 +428,7 @@ test("SEC-933: transfer preparation combines actor eligibility and staff before-
       db, eventId: "evt-1", fromStaffId: "staff-1", toStaffId: "staff-2",
       actorUserId: "admin-1", isSiteAdmin: false,
     });
-    assert.equal(stats.reads - before, 1, "all four transfer preparation facts share one D1 statement");
+    assert.equal(stats.reads - before, 1, "actor eligibility and both staff before-images share one D1 statement");
     assert.equal(preparation.actorEligible, true);
     assert.equal(preparation.from?.id, "staff-1");
     assert.equal(preparation.to?.id, "staff-2");
