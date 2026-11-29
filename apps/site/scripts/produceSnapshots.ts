@@ -561,11 +561,19 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
       ...hiddenVideos.map((id) => videoDetailKey(id)),
     ];
     const produced = new Set(out.map((s) => s.key));
+    // A final hidden-state read that contradicts an already produced public snapshot
+    // means the source changed during capture. Never suppress that fence observation.
+    const conflictingKeys = blockedKeys.filter((key) => produced.has(key));
+    if (conflictingKeys.length) {
+      throw new Error(
+        `snapshot visibility changed during generation (${conflictingKeys.length} produced key(s) were also blocked); retry from a fresh source read`,
+      );
+    }
     const manifest: SnapshotManifest = {
       schemaVersion: 1,
       generation: input.generation,
       allowedKeys: [...produced].sort(),
-      blockedKeys: blockedKeys.filter((key) => !produced.has(key)).sort(),
+      blockedKeys: [...blockedKeys].sort(),
     };
     const rules = objects.get("rules/current.json") ?? null;
     return {

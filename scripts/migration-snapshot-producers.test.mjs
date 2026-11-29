@@ -708,6 +708,84 @@ test("MIG-0509 regression: pending visibility fences exhaust the REST budget bef
   }
 });
 
+test("MIG-0509 regression: late source visibility contradictions abort snapshot generation", async () => {
+  const scenarios = [
+    {
+      name: "creator",
+      query: "SELECT id FROM x_users WHERE approval_status NOT IN",
+      mutation: "UPDATE x_users SET approval_status='rejected' WHERE id='creator_a'",
+      verify: "SELECT approval_status AS value FROM x_users WHERE id='creator_a'",
+      expected: "rejected",
+    },
+    {
+      name: "event",
+      query: "SELECT id FROM events WHERE visibility_status <> 'public'",
+      mutation: "UPDATE events SET visibility_status='private' WHERE id='public-event'",
+      verify: "SELECT visibility_status AS value FROM events WHERE id='public-event'",
+      expected: "private",
+    },
+    {
+      name: "video",
+      query: "SELECT id FROM videos WHERE visibility_status <> 'public'",
+      mutation: "UPDATE videos SET visibility_status='private' WHERE id='a-1'",
+      verify: "SELECT visibility_status AS value FROM videos WHERE id='a-1'",
+      expected: "private",
+    },
+  ];
+  for (const scenario of scenarios) {
+    const sqlite = migrated();
+    try {
+      seed(sqlite);
+      let changed = false;
+      const sourceChanges = sqlite.prepare("SELECT total_changes() AS n").get().n;
+      const log = [];
+      const db = {
+        prepare(sql) {
+          log.push(sql);
+          assert.match(sql, /^\s*(SELECT|WITH)\b/i, "snapshot source must remain read-only");
+          const statement = sqlite.prepare(sql);
+          let values = [];
+          const st = {
+            bind(...next) { values = next; return st; },
+            async all() {
+              if (!changed && sql.includes(scenario.query)) {
+                sqlite.exec(scenario.mutation);
+                changed = true;
+              }
+              return { results: statement.all(...values) };
+            },
+            async first() { return statement.get(...values) ?? null; },
+          };
+          return st;
+        },
+      };
+      await assert.rejects(
+        produceSnapshots({
+          db,
+          mode: "batched",
+          generation: `late-${scenario.name}`,
+          nowSec: NOW,
+          trending: TRENDING,
+        }),
+        (error) => error instanceof Error &&
+          /snapshot visibility changed during generation/.test(error.message),
+      );
+      assert.equal(changed, true, `${scenario.name}: mutation must occur at the final visibility read`);
+      assert.equal(sqlite.prepare(scenario.verify).get().value, scenario.expected);
+      assert.equal(
+        sqlite.prepare("SELECT total_changes() AS n").get().n,
+        sourceChanges + 1,
+        "only the injected concurrent source mutation may write to the source database",
+      );
+      assert.equal(log.some((sql) => /\b(?:INSERT|UPDATE|DELETE)\b/i.test(sql)), false,
+        "the read-only producer must not send source writes");
+      assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check, "ok");
+    } finally {
+      sqlite.close();
+    }
+  }
+});
+
 test("MIG-0509: CLI source and option validation fails before touching network",()=>{
   const invalid=[
     ["--d1-api","--sqlite","x","--out","z","--generation","g"],
