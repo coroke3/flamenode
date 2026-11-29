@@ -8,6 +8,9 @@ import { adminReadJsonBody } from "./jsonBody.ts";
 // Session + at most two data statements. The final statement returns the complete
 // video/member/chapter snapshot. Never use a partial snapshot for replacement saves.
 const MAX_VIDEO_MEMBERS = 100;
+const MAX_MEMBER_ID_JSON_CHUNK_BYTES = 64 * 1024;
+const MAX_MEMBER_ID_JSON_CHUNKS = 99; // one of the 100 D1 binds is reserved for videoId
+const MEMBER_ID_JSON_SLICE_CODE_UNITS = 8192;
 
 interface SnapshotRow {
   k: number;
@@ -51,22 +54,95 @@ const firstSql = `WITH params AS (SELECT ? AS video_id), chosenIds AS MATERIALIZ
 // Re-read metadata and filter chapters against the final statement's materialized
 // membership rows. The first ordered identity receipt is compared below before any
 // response is returned; no unbounded member-ID JSON is sent as a D1 bind.
-const finalSql = `WITH params AS (SELECT ? AS video_id), ${chosen} ${metadata}
+// Keep CURRENT's provider-decoded ID semantics. JSON fragments are reconstructed
+// from bounded D1 bind chunks; never compare raw SQLite TEXT against decoded IDs.
+function finalSqlForMemberIds(chunkCount: number): string {
+  if (!Number.isInteger(chunkCount) || chunkCount < 1 || chunkCount > MAX_MEMBER_ID_JSON_CHUNKS) {
+    throw new Error("member_ids_too_large");
+  }
+  const idsJsonParts = Array.from({ length: chunkCount }, () => "?").join(" || ");
+  return \`WITH params AS (SELECT ? AS video_id, (\${idsJsonParts}) AS ids_json), \${chosen} \${metadata}
   UNION ALL
   SELECT 2,c.id,c.chapter_label,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,c.chapter_time,c.note
   FROM video_chapters c WHERE c.video_id=(SELECT video_id FROM params)
     AND EXISTS (SELECT 1 FROM videos WHERE id=(SELECT video_id FROM params))
-    AND (SELECT count(*) FROM chosen)<=${MAX_VIDEO_MEMBERS}
-    AND EXISTS (SELECT 1 FROM chosen m
-      WHERE instr(c.id,CAST(m.id AS TEXT)||':member:')=1
-         OR instr(c.id,CAST(m.id AS TEXT)||':legacy:')=1)
-  ORDER BY k,order_index,chapter_time,id`;
+    AND (SELECT count(*) FROM chosen)<=\${MAX_VIDEO_MEMBERS}
+    AND EXISTS (SELECT 1 FROM json_each((SELECT ids_json FROM params)) m
+      WHERE instr(c.id,CAST(m.value AS TEXT)||':member:')=1
+         OR instr(c.id,CAST(m.value AS TEXT)||':legacy:')=1)
+  ORDER BY k,order_index,chapter_time,id\`;
+}
+
+
 
 function memberIds(rows: readonly IdentityRow[]): string[] {
   return rows.filter(row => row.k === 1).map(row => {
     if (typeof row.id !== "string") throw new Error("member_id_invalid");
     return row.id;
   });
+}
+
+// JSON.stringify of the complete ID array can exceed D1's per-bind 64 KiB limit.
+// Serialize strings in bounded slices, then split the complete JSON at UTF-8
+// code-point boundaries. SQLite concatenates the chunks before json_each parses it.
+function* jsonStringFragments(value: string): Generator<string, void, unknown> {
+  if (value.length <= MEMBER_ID_JSON_SLICE_CODE_UNITS) {
+    yield JSON.stringify(value) ?? '""';
+    return;
+  }
+  yield '"';
+  for (let start = 0; start < value.length;) {
+    let end = Math.min(start + MEMBER_ID_JSON_SLICE_CODE_UNITS, value.length);
+    const last = value.charCodeAt(end - 1);
+    const next = value.charCodeAt(end);
+    if (
+      end < value.length &&
+      last >= 0xd800 && last <= 0xdbff &&
+      next >= 0xdc00 && next <= 0xdfff
+    ) end--;
+    const encoded = JSON.stringify(value.slice(start, end)) ?? '""';
+    yield encoded.slice(1, -1);
+    start = end;
+  }
+  yield '"';
+}
+
+function* memberIdsJsonFragments(ids: readonly string[]): Generator<string, void, unknown> {
+  yield "[";
+  for (let index = 0; index < ids.length; index++) {
+    if (index > 0) yield ",";
+    yield* jsonStringFragments(ids[index]!);
+  }
+  yield "]";
+}
+
+function memberIdsJsonChunks(ids: readonly string[]): string[] {
+  const chunks: string[] = [];
+  let chunk = "";
+  let chunkBytes = 0;
+  const append = (piece: string, bytes: number) => {
+    if (chunkBytes + bytes > MAX_MEMBER_ID_JSON_CHUNK_BYTES) {
+      if (chunk) chunks.push(chunk);
+      chunk = "";
+      chunkBytes = 0;
+    }
+    chunk += piece;
+    chunkBytes += bytes;
+  };
+
+  for (const fragment of memberIdsJsonFragments(ids)) {
+    for (let offset = 0; offset < fragment.length;) {
+      const codePoint = fragment.codePointAt(offset);
+      if (codePoint === undefined) throw new Error("member_ids_json_invalid");
+      const piece = String.fromCodePoint(codePoint);
+      const bytes = codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+      append(piece, bytes);
+      offset += piece.length;
+    }
+  }
+  if (chunk) chunks.push(chunk);
+  if (chunks.length > MAX_MEMBER_ID_JSON_CHUNKS) throw new Error("member_ids_too_large");
+  return chunks;
 }
 
 /** CURRENT formatMemberChapterTime (src/lib/video/memberInput.ts:58). */
@@ -83,7 +159,9 @@ export const adminVideoMembersRoutes = new Hono<AppEnv>().get("/:id/members", as
   if (!first.some(row => row.k === 0)) return c.json({ error: "Not Found" }, 404);
   if (first.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);
   const ids = memberIds(first);
-  const { results: final } = await db.prepare(finalSql).bind(videoId).all<SnapshotRow>();
+  const idsJsonChunks = memberIdsJsonChunks(ids);
+  const finalSql = finalSqlForMemberIds(idsJsonChunks.length);
+  const { results: final } = await db.prepare(finalSql).bind(videoId, ...idsJsonChunks).all<SnapshotRow>();
   const video = final.find(row => row.k === 0);
   if (!video) return c.json({ error: "Not Found" }, 404);
   if (final.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);

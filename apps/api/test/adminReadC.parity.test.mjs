@@ -333,12 +333,16 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("#924 member identity receipt keeps oversized legacy IDs out of D1 binds", async () => {
+  test("#924 member identity receipt chunks oversized decoded IDs within the D1 bind budget", async () => {
     const videoId = "av-924-id-bound";
     const path = "/videos/" + videoId + "/members";
     const ids = [
+      "a".repeat(65532), // JSON array is exactly 64 KiB
+      "a".repeat(65533),
       "vm_from_vc_" + "a".repeat(65537),
       "日".repeat(21846),
+      "🚀".repeat(16383), // astral boundary is exactly 64 KiB
+      "🚀".repeat(16384),
     ];
     for (const id of ids) {
       sqlite.exec("SAVEPOINT member_id_bound");
@@ -347,10 +351,19 @@ if (runUnderRootTsx(import.meta.url)) {
         insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
         insert(sqlite, "video_members", { id, video_id: videoId, name: "Bound", comment: "final only",
           order_index: 0, is_public_member: 1, can_edit: 0 });
+        insert(sqlite, "video_members", { id: "vm-hidden-large", video_id: videoId, name: "Hidden",
+          order_index: 1, is_public_member: 0, can_edit: 0 });
+        insert(sqlite, "video_chapters", { id: "vm-unrelated:member:foreign", video_id: videoId,
+          chapter_time: 61, chapter_label: "Unrelated chapter", note: "exclude", created_at: T0, updated_at: T0 });
+        insert(sqlite, "video_chapters", { id: "vm-hidden-large:member:hidden", video_id: videoId,
+          chapter_time: 62, chapter_label: "Hidden chapter", note: "exclude", created_at: T0, updated_at: T0 });
         insert(sqlite, "video_chapters", { id: id + ":member:ch1", video_id: videoId,
-          chapter_time: 62, chapter_label: "Large ID chapter", note: "legacy id", created_at: T0, updated_at: T0 });
-        assert.ok(Buffer.byteLength(JSON.stringify([id])) > 64 * 1024,
-          "the old JSON ID bind would exceed its 64 KiB cap");
+          chapter_time: 63, chapter_label: "Large ID member chapter", note: "member marker", created_at: T0, updated_at: T0 });
+        insert(sqlite, "video_chapters", { id: id + ":legacy:ch2", video_id: videoId,
+          chapter_time: 64, chapter_label: "Large ID legacy chapter", note: "legacy marker", created_at: T0, updated_at: T0 });
+        const expectedJson = JSON.stringify([id]);
+        const expectedBytes = Buffer.byteLength(expectedJson);
+        assert.ok(expectedBytes >= 64 * 1024, "fixture reaches the D1 bind boundary");
         const d1 = createD1(sqlite);
         const prepare = d1.prepare;
         let firstRows;
@@ -379,19 +392,89 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(res.stats.batches, 0);
         assert.equal(res.stats.statements, 3);
         assert.equal(res.headers.get("cache-control"), "private, no-store");
-        assert.deepEqual(finalBinds, [[videoId]], "only the video ID is bound to the final statement");
+        assert.equal(finalBinds.length, 1);
+        const bindArgs = finalBinds[0];
+        assert.equal(bindArgs[0], videoId);
+        const chunks = bindArgs.slice(1);
+        assert.equal(chunks.join(""), expectedJson, "SQLite receives the exact CURRENT decoded-ID JSON");
+        assert.ok(chunks.every(chunk => Buffer.byteLength(chunk) <= 64 * 1024), "each D1 bind is bounded");
+        assert.ok(bindArgs.length <= 100, "video ID plus JSON chunks stay within the S2 bind budget");
+        assert.equal(chunks.length === 1, expectedBytes === 64 * 1024, "exact boundary uses one bind; oversized arrays are chunked");
         assert.equal(finalSqls.length, 1);
-        assert.ok(finalSqls[0].includes("FROM chosen m"), "chapter filtering uses the final materialized member set");
-        assert.ok(!finalSqls[0].includes("json_each") && !finalSqls[0].includes("ids_json"),
-          "the member ID set is not serialized into a D1 bind");
+        assert.ok(finalSqls[0].includes("json_each") && finalSqls[0].includes("ids_json"));
+        assert.ok(!finalSqls[0].includes("FROM chosen m"), "chapter matching remains against provider-decoded IDs");
+        assert.equal((finalSqls[0].match(/\?/g) ?? []).length, bindArgs.length, "one SQL placeholder per bounded bind");
         const parsed = AdminVideoMembersResponseSchema.parse(res.body);
         assert.equal(parsed.initialMembers.length, 1);
         assert.equal(parsed.initialMembers[0].comment, "final only");
-        assert.deepEqual(parsed.initialMembers[0].chapters,
-          [{ time: "1:02", label: "Large ID chapter", note: "legacy id" }]);
+        assert.deepEqual(parsed.initialMembers[0].chapters, [
+          { time: "1:03", label: "Large ID member chapter", note: "member marker" },
+          { time: "1:04", label: "Large ID legacy chapter", note: "legacy marker" },
+        ]);
       } finally {
         sqlite.exec("ROLLBACK TO member_id_bound; RELEASE member_id_bound");
       }
+    }
+  });
+
+  test("#924 decoded member IDs preserve CURRENT NUL and malformed UTF-8 chapter matching", async () => {
+    const videoId = "av-924-decoded-ids";
+    const path = "/videos/" + videoId + "/members";
+    sqlite.exec("SAVEPOINT member_decoded_ids");
+    try {
+      const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
+      insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
+      const rawNul = Buffer.from([0x76, 0x6d, 0x2d, 0x39, 0x32, 0x34, 0x2d, 0x6e, 0x75, 0x6c, 0x00, 0x74, 0x61, 0x69, 0x6c]);
+      const rawInvalid = Buffer.concat([Buffer.from("vm-924-invalid"), Buffer.from([0xff]), Buffer.from("tail")]);
+      const insertRawMember = sqlite.prepare(
+        "INSERT INTO video_members (id, video_id, name, order_index, is_public_member, can_edit) " +
+        "VALUES (CAST(? AS TEXT), ?, ?, ?, 1, 0)",
+      );
+      insertRawMember.run(rawNul, videoId, "NUL member", 0);
+      insertRawMember.run(rawInvalid, videoId, "Invalid UTF-8 member", 1);
+      const decodedNul = "vm-924-nul";
+      const decodedInvalid = "vm-924-invalid" + String.fromCharCode(0xfffd) + "tail";
+      const decodedIds = sqlite.prepare(
+        "SELECT id FROM video_members WHERE video_id = ? ORDER BY order_index, id",
+      ).all(videoId).map(row => row.id);
+      assert.deepEqual(decodedIds, [decodedNul, decodedInvalid], "the native provider adapter's decoded receipt");
+      const insertRawChapter = sqlite.prepare(
+        "INSERT INTO video_chapters (id, video_id, chapter_time, chapter_label, note, created_at, updated_at) " +
+        "VALUES (CAST(? AS TEXT), ?, ?, ?, ?, ?, ?)",
+      );
+      insertRawChapter.run(Buffer.concat([rawNul, Buffer.from(":member:raw")]), videoId, 10, "Raw NUL chapter", "raw", T0, T0);
+      insertRawChapter.run(Buffer.from(decodedNul + ":member:decoded"), videoId, 11, "Decoded NUL chapter", "decoded", T0, T0);
+      insertRawChapter.run(Buffer.concat([rawInvalid, Buffer.from(":member:raw")]), videoId, 20, "Raw invalid chapter", "raw", T0, T0);
+      insertRawChapter.run(Buffer.from(decodedInvalid + ":member:decoded"), videoId, 21, "Decoded invalid chapter", "decoded", T0, T0);
+      const d1 = createD1(sqlite);
+      const prepare = d1.prepare;
+      const finalBinds = [];
+      d1.prepare = sql => {
+        const stmt = prepare(sql);
+        return { ...stmt, bind(...args) {
+          if (sql.includes("FROM video_chapters c")) finalBinds.push(args);
+          const bound = stmt.bind(...args);
+          return { ...bound, async all() { return await bound.all(); } };
+        }};
+      };
+      const res = await call(path, "tok-root", { d1 });
+      assert.equal(res.status, 200);
+      assert.equal(res.stats.statements, 3);
+      assert.equal(res.stats.writes, 0);
+      assert.equal(res.headers.get("cache-control"), "private, no-store");
+      assert.equal(finalBinds.length, 1);
+      const chunks = finalBinds[0].slice(1);
+      assert.equal(finalBinds[0][0], videoId);
+      assert.equal(chunks.join(""), JSON.stringify(decodedIds));
+      assert.ok(chunks.every(chunk => Buffer.byteLength(chunk) <= 64 * 1024));
+      const parsed = AdminVideoMembersResponseSchema.parse(res.body);
+      assert.deepEqual(parsed.initialMembers.map(member => member.name), ["NUL member", "Invalid UTF-8 member"]);
+      assert.deepEqual(parsed.initialMembers.map(member => member.chapters), [
+        [{ time: "0:11", label: "Decoded NUL chapter", note: "decoded" }],
+        [{ time: "0:21", label: "Decoded invalid chapter", note: "decoded" }],
+      ]);
+    } finally {
+      sqlite.exec("ROLLBACK TO member_decoded_ids; RELEASE member_decoded_ids");
     }
   });
 
