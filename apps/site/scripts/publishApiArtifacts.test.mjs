@@ -35,7 +35,7 @@ function bucket() {
     rows, writes,
     async get(key) {
       if (!rows.has(key)) return null;
-      return { size: Buffer.byteLength(rows.get(key)), async text() { return rows.get(key); } };
+      return { size: Buffer.byteLength(rows.get(key)), body: new Response(rows.get(key)).body };
     },
     async put(key, body) {
       writes.push(key);
@@ -469,11 +469,81 @@ test("SEC-708: leading underscore/hyphen legacy event IDs survive producer and p
 
 test("MIG-0666: remote oversized object is refused without any write", async () => {
   const b = bucket(), data = fixture([]);
-  b.get = async () => ({ size: 2 * 1024 * 1024 + 1, text: async () => "x" });
+  b.get = async () => ({ size: 2 * 1024 * 1024 + 1, get body() { throw new Error("must not read oversized object"); } });
   await assert.rejects(publishApiArtifacts(data, b), /remote object exceeds comparison budget/);
   assert.equal(b.writes.length, 0);
 });
 
+
+test("MIG-0666: raw byte readback rejects decoded-text collisions and bounds streamed receipts", async () => {
+  const data = fixture(["evt_a"]);
+  const key = "events/evt_a/release.v1.json";
+  for (const snapshot of data.snapshots) {
+    if (![eventDetailKey("evt_a"), eventReleaseKey("evt_a")].includes(snapshot.key)) continue;
+    const envelope = JSON.parse(snapshot.json);
+    envelope.payload.event.title = "Event \uFFFD \uFFFD";
+    snapshot.sha256 = envelope.sha256 = sha(JSON.stringify(envelope.payload));
+    snapshot.json = JSON.stringify(envelope);
+  }
+  const valid = Buffer.from(selectApiArtifacts(data).find(item => item.key === key).body);
+  const replacement = Buffer.from("\uFFFD");
+  const first = valid.indexOf(replacement);
+  const second = valid.indexOf(replacement, first + replacement.length);
+  const corrupt = Buffer.concat([
+    Buffer.from([0xef, 0xbb, 0xbf]), valid.subarray(0, first),
+    Buffer.from([0xff]), valid.subarray(first + replacement.length, second),
+    Buffer.from([0xe2, 0x82]), valid.subarray(second + replacement.length),
+  ]);
+  assert.equal(corrupt.length, valid.length);
+  assert.equal(await new Response(corrupt).text(), valid.toString("utf8"));
+  assert.notEqual(sha(corrupt), sha(valid));
+  for (const bytes of [corrupt, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), valid])]) {
+    const b = bucket();
+    await publishApiArtifacts(data, b);
+    b.rows.set(key, bytes);
+    const before = b.writes.length;
+    const report = await publishApiArtifacts(data, b);
+    assert.deepEqual([report.puts, report.skipped, report.retries], [1, 1, 0]);
+    assert.deepEqual(b.writes.slice(before), [key]);
+    assert.deepEqual(Buffer.from(b.rows.get(key)), valid);
+    assert.equal((await publishApiArtifacts(data, b)).skipped, 2);
+  }
+  const failed = bucket();
+  await publishApiArtifacts(data, failed);
+  const previousIndex = failed.rows.get("events/index.json");
+  const originalGet = failed.get.bind(failed);
+  failed.get = async name => name === key
+    ? { body: new Response(corrupt).body }
+    : originalGet(name);
+  const before = failed.writes.length;
+  await assert.rejects(publishApiArtifacts(data, failed), /readback integrity failed after 3 retries/);
+  assert.deepEqual(failed.writes.slice(before), [key, key, key, key]);
+  assert.equal(failed.rows.get("events/index.json"), previousIndex);
+
+  const max = 2 * 1024 * 1024;
+  for (const size of [undefined, 0, max]) {
+    const b = bucket();
+    let canceled = 0;
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(max));
+        controller.enqueue(new Uint8Array(1));
+      },
+      cancel() { canceled++; },
+    });
+    b.get = async () => ({ size, body });
+    await assert.rejects(publishApiArtifacts(data, b), /remote object exceeds comparison budget/);
+    assert.equal(canceled, 1);
+    assert.equal(body.locked, false);
+    assert.equal(b.writes.length, 0);
+  }
+  const b = bucket();
+  const body = new Response(valid).body;
+  b.get = async () => ({ size: valid.length - 1, body });
+  await assert.rejects(publishApiArtifacts(data, b), /remote object size mismatch/);
+  assert.equal(body.locked, false);
+  assert.equal(b.writes.length, 0);
+});
 
 test("MIG-0666 build wiring: publish opt-in requires explicit bucket; default build makes zero R2 writes", async () => {
   const { buildPublicSite } = await import("./buildPublicSite.ts");

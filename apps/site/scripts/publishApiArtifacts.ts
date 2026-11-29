@@ -18,7 +18,7 @@ const EVENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_READBACK_RETRIES = 3;
 
 export interface ApiArtifactBucket {
-  get(key: string): Promise<{ text(): Promise<string>; size?: number } | null>;
+  get(key: string): Promise<{ body: ReadableStream<Uint8Array>; size?: number } | null>;
   put(key: string, body: string): Promise<unknown>;
 }
 
@@ -185,11 +185,33 @@ async function readExisting(bucket: ApiArtifactBucket, target: ApiArtifactToPubl
       (!Number.isSafeInteger(object.size) || object.size < 0 || object.size > MAX_API_ARTIFACT_BYTES)) {
     throw new Error("api artifact publish: remote object exceeds comparison budget");
   }
-  const body = await object.text();
-  if (Buffer.byteLength(body, "utf8") > MAX_API_ARTIFACT_BYTES) {
-    throw new Error("api artifact publish: remote object exceeds comparison budget");
+  // Hash the stored bytes, not decoded UTF-8 text (which can lose a BOM or
+  // replace malformed bytes). Stream the comparison to enforce the cap even
+  // when the adapter omits or understates its size receipt.
+  const reader = object.body.getReader();
+  const hash = createHash("sha256");
+  let bytes = 0;
+  let complete = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) { complete = true; break; }
+      bytes += value.byteLength;
+      if (bytes > MAX_API_ARTIFACT_BYTES) {
+        throw new Error("api artifact publish: remote object exceeds comparison budget");
+      }
+      hash.update(value);
+    }
+  } finally {
+    if (!complete) {
+      try { await reader.cancel(); } catch { /* Preserve the comparison failure. */ }
+    }
+    reader.releaseLock();
   }
-  return digest(body) === target.sha256;
+  if (object.size !== undefined && object.size !== bytes) {
+    throw new Error("api artifact publish: remote object size mismatch");
+  }
+  return hash.digest("hex") === target.sha256;
 }
 
 /**
