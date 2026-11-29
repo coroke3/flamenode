@@ -14,6 +14,7 @@ import {
   assertEventWillRetainOwner as assertOwnerRetained,
   assertOwnershipTransferInput,
   assertSelfChangeConfirmation,
+  isActorTargetingSelf,
   isEventOwner,
   LAST_OWNER_ERROR,
   validateEventStaffSubject,
