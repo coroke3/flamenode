@@ -1089,7 +1089,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const originalPrepare = honoD1.prepare;
     const combinedSql = [];
     honoD1.prepare = (sql) => {
-      if (sql.startsWith("WITH requested") && sql.includes('FROM "video_chapters"')) {
+      if (sql.startsWith("WITH requested") && sql.includes('JOIN "video_chapters"')) {
         combinedSql.push(sql);
       }
       return originalPrepare(sql);
@@ -1188,7 +1188,7 @@ if (runUnderRootTsx(import.meta.url)) {
     honoD1.prepare = (sql) => {
       const statement = originalPrepare(sql);
       if (!corruptReceipt || !sql.startsWith("WITH requested") ||
-          !sql.includes('FROM "video_chapters"')) return statement;
+          !sql.includes('JOIN "video_chapters"')) return statement;
       return {
         ...statement,
         bind(...params) {
