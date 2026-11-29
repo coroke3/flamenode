@@ -484,6 +484,58 @@ test("SEC-558 U03: integrated fixed-policy acceptance preserves oracle/batched p
       assert.equal((sql.match(/\?/g) ?? []).length, count);
       assert.ok(ids.every((id) => !sql.includes(id)), "hero event IDs remain bind values, not SQL literals");
     }
+    const heroSqlite = migrated();
+    try {
+      seed(heroSqlite);
+      heroSqlite.prepare(
+        "INSERT INTO events (id, title, visibility_status, start_time, end_time, created_at) VALUES (?, ?, 'public', ?, ?, ?)",
+      ).run("hero-2", "Hero 2", NOW - 86400, NOW + 86400 * 5, NOW);
+      const insertHeroSlot = heroSqlite.prepare(
+        "INSERT INTO slots (id, event_id, status) VALUES (?, ?, ?)",
+      );
+      insertHeroSlot.run("hero-public-available", "public-event", "available");
+      insertHeroSlot.run("hero-public-reserved", "public-event", "reserved");
+      insertHeroSlot.run("hero-two-submitted", "hero-2", "submitted");
+      insertHeroSlot.run("hero-private-available", "private-event", "available");
+
+      const heroCases = [
+        {
+          ids: ["public-event"],
+          expected: [{ event_id: "public-event", available: 1, total: 2 }],
+        },
+        {
+          ids: ["public-event", "hero-2"],
+          expected: [
+            { event_id: "hero-2", available: 0, total: 1 },
+            { event_id: "public-event", available: 1, total: 2 },
+          ],
+        },
+        {
+          ids: ["public-event", "hero-2", "private-event"],
+          expected: [
+            { event_id: "hero-2", available: 0, total: 1 },
+            { event_id: "public-event", available: 1, total: 2 },
+          ],
+        },
+      ];
+      for (const { ids, expected } of heroCases) {
+        const sql = buildHeroEventSlotStatsSql(ids);
+        assert.ok(sql);
+        assert.ok(isFixedSnapshotRead(sql, ids),
+          "the 1/2/3-ID hero SQL shapes are admitted with their exact dense binds");
+        const actual = heroSqlite.prepare(sql).all(...ids)
+          .map((row) => ({
+            event_id: row.event_id,
+            available: Number(row.available),
+            total: Number(row.total),
+          }))
+          .sort((left, right) => left.event_id.localeCompare(right.event_id));
+        assert.deepEqual(actual, expected,
+          "hero slot aggregation executes against migrated SQLite and excludes private events");
+      }
+    } finally {
+      heroSqlite.close();
+    }
     assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, sourceChanges,
       "the successful batched REST path leaves the source SQLite fixture unchanged");
 
