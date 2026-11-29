@@ -74,6 +74,7 @@ import {
   spreadsheetMutationToBoundSql,
   validateSpreadsheetPlannedImportForeignKeys,
   type SpreadsheetImportMutationPlan,
+  type SpreadsheetForeignKey,
 } from "./writeValidation.ts";
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
