@@ -35,7 +35,7 @@ function stopTree(child) {
   });
 }
 
-test("U04AR/U04AS: actual Auth.js adapter lifecycle and Discord-link actor history on local Workerd/D1", { timeout:120_000 }, async () => {
+test("U04AR/U04AS/U04AT: actual Auth.js adapter, Discord-link and Hono Active X actor history on local Workerd/D1", { timeout:120_000 }, async () => {
   const wranglerBin = path.join(REPO_ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
   assert.ok(fs.existsSync(wranglerBin), "wrangler CLI missing from root node_modules");
   const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -146,6 +146,33 @@ test("U04AR/U04AS: actual Auth.js adapter lifecycle and Discord-link actor histo
         { version: 9, id: "u04ar-link-user", discord_id: "discord-after", operation: "UPDATE" },
       ],
     });
+    assert.equal(body.activeX.firstStatus, 200);
+    assert.deepEqual(body.activeX.firstBody, { ok: true, message: "アクティブ X ID を切り替えました。" });
+    assert.equal(body.activeX.afterVersion, body.activeX.beforeVersion + 1);
+    assert.equal(body.activeX.afterActiveX, "u04ar-active-x");
+    assert.equal(body.activeX.secondStatus, 200);
+    assert.deepEqual(body.activeX.secondBody, { ok: true, message: "すでにこの X ID がアクティブです。" });
+    assert.equal(body.activeX.secondVersion, body.activeX.afterVersion);
+    assert.equal(body.activeX.auditCount, 1);
+    assert.deepEqual(body.activeX.audit, {
+      table_name: "user",
+      target_id: "u04ar-active-x-user",
+      operation: "UPDATE",
+      actor_x_user_id: "u04ar-active-x",
+      beforeActiveX: null,
+      afterActiveX: "u04ar-active-x",
+      actorSnapshot: {
+        discord_id: "discord-active",
+        discord_name: "Active User",
+        x_user_id: null,
+        x_name: null,
+        icon_url: "avatar-active.png",
+      },
+    });
+    assert.deepEqual(body.activeX.history, [
+      { version: body.activeX.beforeVersion, active_x_user_id: null, operation: "INSERT" },
+      { version: body.activeX.afterVersion, active_x_user_id: "u04ar-active-x", operation: "UPDATE" },
+    ]);
     assert.equal(body.productionRowsScanned, 0);
   } finally {
     await stopTree(child);

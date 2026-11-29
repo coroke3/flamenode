@@ -3,6 +3,8 @@ import { sql } from "drizzle-orm";
 import { sqliteTable, text } from "drizzle-orm/sqlite-core";
 import * as schema from "@flamenode/db/schema";
 import { buildUnmountedAuthConfig, linkDiscordAccountAtomically } from "../src/auth/authjs.ts";
+import { Hono } from "hono";
+import { createXIdRoutes } from "../src/routes/xid/index.ts";
 const u04arLinkAudit = sqliteTable("u04ar_link_audit", {
   id: text("id").primaryKey(),
   target_id: text("target_id").notNull(),
@@ -38,6 +40,14 @@ async function initialize(db) {
     'CREATE TABLE IF NOT EXISTS "account" ("userId" TEXT NOT NULL REFERENCES "user"("id") ON DELETE CASCADE, "type" TEXT NOT NULL, "provider" TEXT NOT NULL, "providerAccountId" TEXT NOT NULL, "refresh_token" TEXT, "access_token" TEXT, "expires_at" INTEGER, "token_type" TEXT, "scope" TEXT, "id_token" TEXT, "session_state" TEXT, PRIMARY KEY ("provider", "providerAccountId"))',
     'CREATE TABLE IF NOT EXISTS "session" ("sessionToken" TEXT PRIMARY KEY, "userId" TEXT NOT NULL REFERENCES "user"("id") ON DELETE CASCADE, "expires" INTEGER NOT NULL)',
     'CREATE TABLE IF NOT EXISTS "verificationToken" ("identifier" TEXT NOT NULL, "token" TEXT NOT NULL, "expires" INTEGER NOT NULL, PRIMARY KEY ("identifier", "token"))',
+    "CREATE TABLE IF NOT EXISTS x_users (id TEXT PRIMARY KEY, x_name TEXT NOT NULL, icon_url TEXT, approval_status TEXT)",
+    "CREATE TABLE IF NOT EXISTS x_user_account_links (x_user_id TEXT NOT NULL, auth_user_id TEXT NOT NULL, link_role TEXT NOT NULL DEFAULT 'owner', created_by_request_id TEXT, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (x_user_id, auth_user_id))",
+    "CREATE TABLE IF NOT EXISTS x_user_aliases (x_user_id TEXT NOT NULL, alias_x_id TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS terms_versions (id TEXT PRIMARY KEY, severity TEXT, published_at INTEGER, updated_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS user_tos_consents (id TEXT PRIMARY KEY, user_id TEXT, terms_version_id TEXT)",
+    "CREATE TABLE IF NOT EXISTS system_settings (id TEXT PRIMARY KEY, operation_mode TEXT, disabled_features_json TEXT, cost_guard_exception_until INTEGER, cost_guard_exception_features_json TEXT, audit_normal_retention_days INTEGER NOT NULL DEFAULT 30, audit_restorable_retention_days INTEGER NOT NULL DEFAULT 180, audit_long_retention_days INTEGER NOT NULL DEFAULT 365, audit_max_payload_bytes INTEGER NOT NULL DEFAULT 120000, audit_compact_after_days INTEGER NOT NULL DEFAULT 30)",
+    "INSERT OR IGNORE INTO system_settings (id, operation_mode) VALUES ('default', 'normal')",
+    "CREATE TABLE IF NOT EXISTS audit_logs (id TEXT PRIMARY KEY, table_name TEXT NOT NULL, target_id TEXT NOT NULL, operation TEXT NOT NULL, before_json TEXT, after_json TEXT, changed_keys_json TEXT, inverse_patch_json TEXT, actor_user_id TEXT NOT NULL, actor_x_user_id TEXT, actor_snapshot_json TEXT, reason TEXT, context TEXT, retention_class TEXT NOT NULL DEFAULT 'normal', restore_strategy TEXT NOT NULL DEFAULT 'none', restore_status TEXT NOT NULL DEFAULT 'not_restorable', restore_unavailable_reason_code TEXT, restore_unavailable_message TEXT, payload_size_bytes INTEGER NOT NULL DEFAULT 0, expires_at INTEGER, created_at INTEGER NOT NULL DEFAULT (unixepoch()))",
     'CREATE UNIQUE INDEX IF NOT EXISTS u04ar_user_discord_id_unique ON "user" ("discord_id")',
     "CREATE TABLE IF NOT EXISTS u04ar_link_audit (id TEXT PRIMARY KEY, target_id TEXT NOT NULL, actor_user_id TEXT NOT NULL, before_discord_id TEXT, after_discord_id TEXT)",
     "CREATE TABLE IF NOT EXISTS u04ar_link_assertion (id TEXT PRIMARY KEY CHECK (id = 'discord-link-updated'))",
@@ -179,6 +189,130 @@ async function probeDiscordLink(rawDb) {
     })),
   };
 }
+async function probeActiveX(rawDb) {
+  const userId = "u04ar-active-x-user";
+  const xId = "u04ar-active-x";
+  await run(rawDb,
+    'INSERT INTO "user" (id,name,email,image,discord_id,role,is_tos_accepted) VALUES (?,?,?,?,?,?,1)',
+    [userId, "Active User", "active-x@example.test", "avatar-active.png", "discord-active", "user"]);
+  await run(rawDb,
+    "INSERT INTO x_users (id,x_name,icon_url,approval_status) VALUES (?,?,?,?)",
+    [xId, "Active X", null, "approved"]);
+  await run(rawDb,
+    "INSERT INTO x_user_account_links (x_user_id,auth_user_id,link_role) VALUES (?,?,?)",
+    [xId, userId, "owner"]);
+
+  const before = await one(rawDb,
+    'SELECT actor_snapshot_version AS version, active_x_user_id FROM "user" WHERE id=?',
+    [userId]);
+  const session = async (c, next) => {
+    c.set("user", {
+      id: userId,
+      name: "Active User",
+      email: "active-x@example.test",
+      image: "avatar-active.png",
+      role: "user",
+      is_banned: 0,
+      active_x_user_id: null,
+    });
+    c.set("sessionState", "user");
+    await next();
+  };
+  const app = new Hono();
+  app.route("/api/xid", createXIdRoutes({ session }));
+  const send = () => app.request("/api/xid/active", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://flamenode.test" },
+    body: JSON.stringify({ x_user_id: xId }),
+  }, { DB: rawDb, NEXT_PUBLIC_SITE_URL: "https://flamenode.test" });
+
+  const first = await send();
+  const firstBody = await first.json();
+  const after = await one(rawDb,
+    'SELECT actor_snapshot_version AS version, active_x_user_id FROM "user" WHERE id=?',
+    [userId]);
+  const auditRow = await one(rawDb,
+    "SELECT table_name,target_id,operation,actor_x_user_id,before_json,after_json,actor_snapshot_json FROM audit_logs WHERE target_id=? ORDER BY created_at DESC LIMIT 1",
+    [userId]);
+  if (!auditRow) throw new Error("U04AT_ACTIVE_X_AUDIT_MISSING");
+  const auditBefore = JSON.parse(auditRow.before_json);
+  const auditAfter = JSON.parse(auditRow.after_json);
+  const actorSnapshot = JSON.parse(auditRow.actor_snapshot_json);
+  const history = await all(rawDb,
+    "SELECT version,active_x_user_id,operation FROM u04ar_user_history WHERE id=? ORDER BY version",
+    [userId]);
+
+  const second = await send();
+  const secondBody = await second.json();
+  const afterNoop = await one(rawDb,
+    'SELECT actor_snapshot_version AS version, active_x_user_id FROM "user" WHERE id=?',
+    [userId]);
+  const auditCount = Number((await one(rawDb,
+    "SELECT COUNT(*) AS count FROM audit_logs WHERE target_id=?",
+    [userId])).count);
+
+  const audit = {
+    table_name: auditRow.table_name,
+    target_id: auditRow.target_id,
+    operation: auditRow.operation,
+    actor_x_user_id: auditRow.actor_x_user_id,
+    beforeActiveX: auditBefore.active_x_user_id ?? null,
+    afterActiveX: auditAfter.active_x_user_id ?? null,
+    actorSnapshot,
+  };
+  const receipt = {
+    firstStatus: first.status,
+    firstBody,
+    beforeVersion: Number(before.version),
+    afterVersion: Number(after.version),
+    afterActiveX: after.active_x_user_id,
+    secondStatus: second.status,
+    secondBody,
+    secondVersion: Number(afterNoop.version),
+    auditCount,
+    audit,
+    history: history.map(row => ({
+      version: Number(row.version),
+      active_x_user_id: row.active_x_user_id,
+      operation: row.operation,
+    })),
+  };
+
+  if (
+    first.status !== 200 ||
+    firstBody?.ok !== true ||
+    firstBody?.message !== "アクティブ X ID を切り替えました。" ||
+    Number(after.version) !== Number(before.version) + 1 ||
+    after.active_x_user_id !== xId ||
+    second.status !== 200 ||
+    secondBody?.ok !== true ||
+    secondBody?.message !== "すでにこの X ID がアクティブです。" ||
+    Number(afterNoop.version) !== Number(after.version) ||
+    auditCount !== 1 ||
+    audit.table_name !== "user" ||
+    audit.target_id !== userId ||
+    audit.operation !== "UPDATE" ||
+    audit.actor_x_user_id !== xId ||
+    audit.beforeActiveX !== null ||
+    audit.afterActiveX !== xId ||
+    actorSnapshot.discord_id !== "discord-active" ||
+    actorSnapshot.discord_name !== "Active User" ||
+    actorSnapshot.x_user_id !== null ||
+    actorSnapshot.x_name !== null ||
+    actorSnapshot.icon_url !== "avatar-active.png" ||
+    history.length !== 2 ||
+    history[0].version !== Number(before.version) ||
+    history[0].active_x_user_id !== null ||
+    history[0].operation !== "INSERT" ||
+    history[1].version !== Number(after.version) ||
+    history[1].active_x_user_id !== xId ||
+    history[1].operation !== "UPDATE"
+  ) {
+    throw new Error("U04AT_ACTIVE_X_HISTORY_OR_AUDIT_MISMATCH");
+  }
+  return receipt;
+}
+
 async function probe(db) {
   await initialize(db);
   const config = buildUnmountedAuthConfig({
@@ -243,6 +377,7 @@ async function probe(db) {
   const history = await all(db, "SELECT version,id,name,image,operation FROM u04ar_user_history ORDER BY version");
   const finalSequence = Number((await one(db, "SELECT n FROM u04ar_actor_sequence WHERE id=1")).n);
   const discordLink = await probeDiscordLink(db);
+  const activeX = await probeActiveX(db);
   return {
     actualAuthJsAdapterFactory: true,
     adapterVersion: "1.11.3",
@@ -265,6 +400,7 @@ async function probe(db) {
     history,
     finalSequence,
     discordLink,
+    activeX,
     productionRowsScanned: 0,
   };
 }
