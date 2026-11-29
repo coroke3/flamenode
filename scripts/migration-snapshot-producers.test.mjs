@@ -1154,14 +1154,21 @@ test("MIG-0509 regression: all migrated mirror tables admit the exact signed-row
       const columns = source.prepare('PRAGMA table_info("' + table + '")').all();
       assert.deepEqual(scratch.prepare('PRAGMA table_info("' + table + '")').all(), columns);
       assert.ok(columns.length > 0, table);
-      // table_info omits generated/hidden columns, including a possible rowid alias.
       const allColumns = source.prepare('PRAGMA table_xinfo("' + table + '")').all();
       assert.deepEqual(scratch.prepare('PRAGMA table_xinfo("' + table + '")').all(), allColumns);
       assert.ok(allColumns.every(col => !/^(rowid|_rowid_|oid|__rid)$/i.test(col.name)), table + ": shadowed cursor");
-      const quoted = columns.map(col => '"' + col.name + '"').join(", ");
-      const prefix = "SELECT CAST(rowid AS TEXT) AS __rid, " + quoted + ' FROM "' + table + '" WHERE rowid ';
-      const start = prefix + ">= CAST(? AS INTEGER) ORDER BY rowid ASC LIMIT ?";
-      const next = prefix + "> CAST(? AS INTEGER) ORDER BY rowid ASC LIMIT ?";
+      const rowidColumn = ["rowid", "_rowid_", "oid"].find(candidate =>
+        !allColumns.some(col => col.name.toLowerCase() === candidate));
+      assert.ok(rowidColumn, table + ": unshadowed rowid alias");
+      const quote = value => '"' + value.replaceAll('"', '""') + '"';
+      const quoted = columns.map(col => quote(col.name)).join(", ");
+      const sourceAlias = quote("mirror_source");
+      const rowidExpression = sourceAlias + "." + quote(rowidColumn);
+      const sourceColumns = columns.map(col => sourceAlias + "." + quote(col.name)).join(", ");
+      const prefix = "SELECT CAST(" + rowidExpression + ' AS TEXT) AS "__rid", ' + sourceColumns +
+        ' FROM "' + table + '" AS ' + sourceAlias + " WHERE " + rowidExpression + " ";
+      const start = prefix + ">= CAST(? AS INTEGER) ORDER BY " + rowidExpression + " ASC LIMIT ?";
+      const next = prefix + "> CAST(? AS INTEGER) ORDER BY " + rowidExpression + " ASC LIMIT ?";
       schemas.set(table, quoted);
       shapes.set(start, { table, initial: true });
       shapes.set(next, { table, initial: false });
@@ -1169,6 +1176,14 @@ test("MIG-0509 regression: all migrated mirror tables admit the exact signed-row
         assert.ok(isReadOnlyStatement(sql), sql);
         assert.ok(isFixedSnapshotRead(sql, [min, 1]), "fixed policy: " + sql);
         assert.equal(isFixedSnapshotRead(sql, [min, 0]), false, "invalid page size: " + sql);
+        // The build-specific policy replaces, rather than unions with, the
+        // old unqualified shape. Fallback aliases remain generic-helper only.
+        const op = sql === start ? ">=" : ">";
+        const oldSql = "SELECT CAST(rowid AS TEXT) AS __rid, " + quoted + ' FROM "' + table + '" WHERE rowid ' + op + " CAST(? AS INTEGER) ORDER BY rowid ASC LIMIT ?";
+        for (const denied of [oldSql, sql.replaceAll(rowidExpression, sourceAlias + '."_rowid_"'), sql.replaceAll(rowidExpression, sourceAlias + '."oid"')]) {
+          assert.equal(isFixedSnapshotRead(denied), false, "obsolete/unreviewed cursor shape: " + denied);
+          assert.equal(isFixedSnapshotRead(denied, [min, 1]), false);
+        }
         // Exercise both operators even if the fixture table is empty.
         assert.ok(source.prepare(sql).all(min, 1).every(row => typeof row.__rid === "string"));
       }
@@ -1222,6 +1237,82 @@ test("MIG-0509 regression: all migrated mirror tables admit the exact signed-row
   }
 });
 
+test("MIG-0509 regression: mirror rejects empty-source schema drift and resolves shadowed rowid aliases", async () => {
+  const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
+  for (const enableDoubleQuotedStringLiterals of [false, true]) {
+    for (const populated of [false, true]) {
+      const source = new DatabaseSync(":memory:", { enableDoubleQuotedStringLiterals });
+      const scratch = new DatabaseSync(":memory:", { enableDoubleQuotedStringLiterals });
+      try {
+        source.exec("CREATE TABLE mirror_fixture (id TEXT PRIMARY KEY)");
+        scratch.exec("CREATE TABLE mirror_fixture (id TEXT PRIMARY KEY, label TEXT)");
+        if (populated) source.prepare("INSERT INTO mirror_fixture(id) VALUES (?)").run("source-row");
+        const before = source.prepare("SELECT total_changes() AS n").get().n;
+        let sends = 0;
+        const remote = {
+          prepare(sql) {
+            let params = [];
+            const statement = {
+              bind(...values) { params = values; return statement; },
+              async all() { sends++; return { results: source.prepare(sql).all(...params) }; },
+            };
+            return statement;
+          },
+        };
+        await assert.rejects(mirrorTables(remote, d1(scratch), ["mirror_fixture"], 2), /no such column/i);
+        assert.equal(sends, 1, "schema mismatch is rejected on the first remote projection");
+        assert.equal(scratch.prepare("SELECT count(*) AS n FROM mirror_fixture").get().n, 0);
+        assert.equal(source.prepare("SELECT total_changes() AS n").get().n, before);
+        assert.equal(source.prepare("PRAGMA quick_check").get().quick_check, "ok");
+        assert.equal(scratch.prepare("PRAGMA quick_check").get().quick_check, "ok");
+      } finally { source.close(); scratch.close(); }
+    }
+  }
+  for (const generated of [false, true]) {
+    const source = new DatabaseSync(":memory:");
+    const scratch = new DatabaseSync(":memory:");
+    try {
+      const ddl = generated
+        ? "CREATE TABLE mirror_fixture (id TEXT, label TEXT, rowid TEXT GENERATED ALWAYS AS (id) VIRTUAL)"
+        : "CREATE TABLE mirror_fixture (rowid TEXT, id TEXT, label TEXT)";
+      source.exec(ddl); scratch.exec(ddl);
+      if (generated) source.exec("INSERT INTO mirror_fixture(id,label) VALUES ('a','A'),('b','B'),('c','C')");
+      else source.exec("INSERT INTO mirror_fixture(rowid,id,label) VALUES ('visible-a','a','A'),('visible-b','b','B'),('visible-c','c','C')");
+      const log = [];
+      const report = await mirrorTables(readOnly(source, log), d1(scratch), ["mirror_fixture"], 1);
+      assert.deepEqual(report, { rows: 3, statements: 4 });
+      assert.equal(log.length, 4);
+      assert.ok(log.every(sql => sql.includes('"mirror_source"."_rowid_"')), "true hidden rowid selected");
+      const projection = generated
+        ? "SELECT id,label,rowid FROM mirror_fixture ORDER BY _rowid_"
+        : "SELECT rowid,id,label FROM mirror_fixture ORDER BY _rowid_";
+      assert.deepEqual(scratch.prepare(projection).all(), source.prepare(projection).all());
+      assert.equal(source.prepare("PRAGMA quick_check").get().quick_check, "ok");
+      assert.equal(scratch.prepare("PRAGMA quick_check").get().quick_check, "ok");
+    } finally { source.close(); scratch.close(); }
+  }
+  {
+    const source = new DatabaseSync(":memory:");
+    const scratch = new DatabaseSync(":memory:");
+    try {
+      const ddl = 'CREATE TABLE mirror_fixture ("rowid" TEXT, "_rowid_" TEXT, "oid" TEXT, id TEXT)';
+      source.exec(ddl); scratch.exec(ddl);
+      let prepares = 0;
+      const remote = { prepare() { prepares++; throw new Error("unexpected remote prepare"); } };
+      await assert.rejects(mirrorTables(remote, d1(scratch), ["mirror_fixture"], 1), /no unshadowed rowid alias/);
+      assert.equal(prepares, 0);
+    } finally { source.close(); scratch.close(); }
+  }
+  {
+    const scratch = new DatabaseSync(":memory:");
+    try {
+      scratch.exec('CREATE TABLE mirror_fixture ("__rid" TEXT, id TEXT)');
+      const remote = { prepare() { throw new Error("unexpected remote prepare"); } };
+      await assert.rejects(mirrorTables(remote, d1(scratch), ["mirror_fixture"], 1), /shadows the receipt cursor alias/);
+    } finally { scratch.close(); }
+  }
+});
+
 test("MIG-0509 regression: mirror traverses signed 64-bit rowids through the D1 REST reader", async () => {
   const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
   const { openD1HttpReader, isReadOnlyStatement } = await import("../apps/site/scripts/readPublicData.ts");
@@ -1270,7 +1361,9 @@ test("MIG-0509 regression: mirror traverses signed 64-bit rowids through the D1 
         assert.equal(log.length, report.statements);
         for (const [i, query] of log.entries()) {
           assert.deepEqual(query.params, [i === 0 ? ids[0] : ids[i * effective - 1], effective]);
-          assert.ok(query.sql.includes(i === 0 ? "rowid >= CAST(? AS INTEGER)" : "rowid > CAST(? AS INTEGER)"));
+          assert.ok(query.sql.includes(i === 0
+            ? '"mirror_source"."rowid" >= CAST(? AS INTEGER)'
+            : '"mirror_source"."rowid" > CAST(? AS INTEGER)'));
         }
         assert.deepEqual(scratch.prepare("SELECT id,label FROM mirror_fixture ORDER BY id").all(), expected);
         assert.deepEqual(source.prepare("SELECT CAST(rowid AS TEXT) AS rid,id,label FROM mirror_fixture ORDER BY rowid").all(), before);

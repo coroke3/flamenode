@@ -556,9 +556,15 @@ for (let n = 1; n <= 3; n++) {
   register(hero.replace("IN (?)", "IN (" + Array(n).fill("?").join(",") + ")"), n, "hero");
 }
 for (const [table, columnNames] of mirrorColumns) {
-  const quoted = columnNames.split(" ").map(column => '"' + column + '"').join(", ");
-  const prefix = 'SELECT CAST(rowid AS TEXT) AS __rid, ' + quoted + ' FROM "' + table + '" WHERE rowid ';
-  const suffix = ' CAST(? AS INTEGER) ORDER BY rowid ASC LIMIT ?';
+  // The pinned migrated schema has no shadowed rowid aliases. Keep this
+  // independent catalog exact: do not admit fallback aliases or unqualified
+  // projections if a build schema changes unexpectedly.
+  const sourceAlias = '"mirror_source"';
+  const rowidExpression = sourceAlias + '."rowid"';
+  const qualified = columnNames.split(" ").map(column => sourceAlias + '."' + column + '"').join(", ");
+  const prefix = 'SELECT CAST(' + rowidExpression + ' AS TEXT) AS "__rid", ' + qualified
+    + ' FROM "' + table + '" AS ' + sourceAlias + ' WHERE ' + rowidExpression + ' ';
+  const suffix = ' CAST(? AS INTEGER) ORDER BY ' + rowidExpression + ' ASC LIMIT ?';
   register(prefix + ">=" + suffix, 2, "mirrorFirst");
   register(prefix + ">" + suffix, 2, "mirrorNext");
 }
