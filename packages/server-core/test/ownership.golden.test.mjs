@@ -183,11 +183,15 @@ function staffWorld({ owners, beforeBatch }) {
       VALUES (?, 'evt-1', ?, ?, 'owner', 0, ?, ?)
     `).run(`staff-${index + 1}`, xUserId, xUserId, NOW, NOW);
   }
-  const stats = { batches: 0, batchFailureIndex: null, reads: 0, operableLinkReads: [] };
+  const stats = { batches: 0, batchFailureIndex: null, reads: 0, transferLinkCheckReads: [] };
   const noteRead = (text, rows) => {
-    if (/\bFROM\s+"x_user_account_links"/i.test(text) &&
-        /"x_user_account_links"\."link_role"\s*=\s*\?/i.test(text)) {
-      stats.operableLinkReads.push({ sql: text, count: rows.length });
+    if (/\bWITH\s+actor_self\s+AS\b/i.test(text) && /\btarget_operable\b/i.test(text)) {
+      stats.transferLinkCheckReads.push({
+        sql: text,
+        rowCount: rows.length,
+        actorIsFrom: rows[0]?.actor_is_from,
+        targetOperable: rows[0]?.target_operable,
+      });
     }
     return rows;
   };
@@ -515,7 +519,15 @@ test("SEC-933: target owner probe is deferred until self-confirmation is valid",
       } else {
         await assert.rejects(
           transferEventOwnership({ ...transferArgs(db), isSiteAdmin: false, selfConfirmText, preparation, preloaded: transferAuditPreloaded }),
-          error => error.message === "event ownership preparation read failed" && error.cause?.message === "target owner probe evaluated",
+          error => {
+            if (error.message !== "event ownership preparation read failed") return false;
+            const seen = new Set();
+            for (let current = error; current && !seen.has(current); current = current.cause) {
+              seen.add(current);
+              if (current !== error && current.code === "ERR_SQLITE_ERROR") return true;
+            }
+            return false;
+          },
         );
       }
       assert.equal(stats.reads - readsAfterPreparation, 1, "the self-link and conditional target probe share one D1 statement");
@@ -584,11 +596,14 @@ test("SEC-933: transfer target owner-link pre-read returns only one constant row
         assert.equal(auditCount(sqlite), 0, label);
         assert.deepEqual(transferRawSnapshot(sqlite), before, label);
       }
-      assert.equal(stats.operableLinkReads.length, 1, label);
-      const [targetRead] = stats.operableLinkReads;
-      assert.match(targetRead.sql, /^select\s+1\s+from\b/i, label);
-      assert.match(targetRead.sql, /\blimit\s+(?:\?|1)(?:\s|$)/i, label);
-      assert.equal(targetRead.count, allowed ? 1 : 0, label);
+      assert.equal(stats.transferLinkCheckReads.length, 1, label);
+      const [targetRead] = stats.transferLinkCheckReads;
+      assert.match(targetRead.sql, /^with\s+actor_self\s+as\b/i, label);
+      assert.match(targetRead.sql, /owner_xu\.approval_status = 'approved'/i, label);
+      assert.match(targetRead.sql, /owner_link\.link_role = 'owner'/i, label);
+      assert.equal(targetRead.rowCount, 1, label + " combined query returns one receipt row");
+      assert.equal(targetRead.actorIsFrom, 0, label);
+      assert.equal(targetRead.targetOperable, allowed ? 1 : 0, label);
     } finally { sqlite.close(); }
   }
 });
@@ -1111,14 +1126,24 @@ test("SEC-933: CURRENT transfer preparation errors cannot impersonate trusted do
 
   const transferStart = coreSource.indexOf("export async function transferEventOwnership(");
   const transferSource = coreSource.slice(transferStart);
-  assert.match(coreSource,
-    /export async function getApprovedXIdsForUser[\s\S]*?return ownershipPreparationRead\(\(\) => getApprovedLinkedXUserIds/,
-    "CURRENT self-link reads must use the fixed preparation-read wrapper");
-  assert.match(transferSource, /await getApprovedXIdsForUser/,
-    "the owner transfer must use the wrapped self-link read");
-  assert.match(transferSource,
-    /ownershipPreparationRead\(\(\) =>\s*hasOwnerRoleLinkForXUser/,
-    "the target owner-link read must use the fixed preparation-read wrapper");
+  const linkReadStart = transferSource.indexOf("const linkCheckRows = await ownershipPreparationRead(async () => {");
+  const linkReadEnd = transferSource.indexOf("\n  const linkCheck = linkCheckRows[0];", linkReadStart);
+  assert.ok(linkReadStart >= 0 && linkReadEnd > linkReadStart,
+    "the combined approved-self/target link read must be inside the fixed provider-error wrapper");
+  const linkReadSource = transferSource.slice(linkReadStart, linkReadEnd);
+  assert.ok(linkReadSource.includes("args.db.all(sql\`"));
+  assert.ok(linkReadSource.includes("actor_self"));
+  assert.ok(linkReadSource.includes("self_link.auth_user_id"));
+  assert.ok(linkReadSource.includes("self_xu.approval_status = 'approved'"));
+  assert.ok(linkReadSource.includes("selfConfirmationSatisfied"));
+  assert.ok(linkReadSource.includes("operableOwnerXSql(to!.x_user_id)"));
+  assert.ok(linkReadSource.includes("target_operable"));
+  assert.ok(linkReadSource.includes("selfConfirmationSatisfied ? 1 : 0"),
+    "target operability is lazy until the self-confirmation text is valid");
+  const confirmationIndex = transferSource.indexOf("assertSelfChangeConfirmation({", linkReadEnd);
+  const targetDenialIndex = transferSource.indexOf("if (linkCheck.target_operable !== 1)", confirmationIndex);
+  assert.ok(confirmationIndex > linkReadEnd && targetDenialIndex > confirmationIndex,
+    "trusted self-confirmation denial precedes the target-operability result");
   assert.match(actionSource, /await transferEventOwnership/);
   assert.match(actionSource, /unstable_rethrow\(error\)/);
 });
