@@ -602,6 +602,21 @@ export function openD1HttpReader(options: {
           .join(",");
         throw new Error(`D1 API query failed (status=${response.status}${codes ? `, codes=${codes}` : ""})`);
       }
+      // COUNT(*) returns exactly one nonnegative integer row. In the fixed CLI,
+      // malformed counts must not become the legacy zero fallback or bypass
+      // the builder's row limit through coercion. Keep other readers unchanged.
+      if (fixedEventsIndex && fixedEventsIndexReads.get(sql)?.kind === "count") {
+        const rows: unknown[] = first.results;
+        const row = rows[0];
+        if (rows.length !== 1 || !row || typeof row !== "object" || Array.isArray(row) ||
+            !Object.hasOwn(row, "total")) {
+          throw new Error("D1 API invalid events-index count receipt");
+        }
+        const total = (row as { total: unknown }).total;
+        if (typeof total !== "number" || !Number.isSafeInteger(total) || total < 0) {
+          throw new Error("D1 API invalid events-index count receipt");
+        }
+      }
       return { results: first.results };
     },
   });

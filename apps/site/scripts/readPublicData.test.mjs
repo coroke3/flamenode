@@ -613,7 +613,7 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
       let sends = 0;
       const guarded = reader(async () => {
         sends++;
-        return new Response(JSON.stringify({ success: true, result: [{ success: true, results: [] }] }));
+        return new Response(JSON.stringify({ success: true, result: [{ success: true, results: sql.includes("COUNT(*) AS total") ? [{ total: 0 }] : [] }] }));
       }, 1);
       for (const unknown of [" " + sql, sql + ";", sql + " -- changed", "SELECT 1"]) {
         await assert.rejects(guarded.db.prepare(unknown).bind(...params).all(), /outside the fixed events-index policy/);
@@ -872,6 +872,49 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
         return true;
       });
     }
+  });
+
+  it("SEC-558: fixed REST CLI rejects malformed count receipts before output", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "read-public-data-count-"));
+    const env = { CLOUDFLARE_ACCOUNT_ID: ACCOUNT, FLAMENODE_D1_DATABASE_ID: DATABASE, FLAMENODE_D1_READ_TOKEN: TOKEN };
+    const invalid = [
+      [], [{ total: 0 }, { total: 0 }], [null], [0], [[]], [{}],
+      [{ total: null }], [{ total: false }], [{ total: true }], [{ total: "0" }],
+      [{ total: "201" }], [{ total: -1 }], [{ total: 1.5 }],
+      [{ total: 9007199254740992 }], [{ total: {} }], [{ total: [] }],
+    ];
+    try {
+      for (const [i, rows] of invalid.entries()) {
+        const dir = path.join(root, String(i)), out = path.join(dir, "events.json");
+        if (i % 2) {
+          fs.mkdirSync(dir);
+          fs.writeFileSync(out, "previous bytes");
+        }
+        let sends = 0;
+        await assert.rejects(MIGRATED.runReadPublicDataCli(
+          ["--d1-api", "--out", out, "--generated-at", "7"], env, async (_url, init) => {
+            sends++;
+            const { sql, params } = JSON.parse(init.body);
+            assert.ok(sql.includes("COUNT(*) AS total"));
+            assert.deepEqual(params, []);
+            return new Response(JSON.stringify({ success: true, result: [{ success: true, results: rows }] }));
+          },
+        ), /D1 API invalid events-index count receipt/);
+        assert.equal(sends, 1);
+        if (i % 2) assert.equal(fs.readFileSync(out, "utf8"), "previous bytes");
+        else assert.equal(fs.existsSync(dir), false);
+      }
+      const out = path.join(root, "over-limit", "events.json");
+      let sends = 0;
+      await assert.rejects(MIGRATED.runReadPublicDataCli(
+        ["--d1-api", "--out", out, "--generated-at", "7"], env, async () => {
+          sends++;
+          return new Response(JSON.stringify({ success: true, result: [{ success: true, results: [{ total: 201 }] }] }));
+        },
+      ), /Events index row count exceeds limit: 201 > 200/);
+      assert.equal(sends, 1);
+      assert.equal(fs.existsSync(path.dirname(out)), false);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
   it("fixed REST CLI rejects malformed successful envelopes before output", async () => {
