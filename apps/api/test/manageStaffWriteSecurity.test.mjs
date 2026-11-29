@@ -226,24 +226,43 @@ test("SEC-800: direct preparation reads never classify provider text as a domain
   }
 });
 
-test("SEC-933: transfer preparation reads cannot impersonate exact trusted conflicts", async () => {
+
+test("SEC-933: non-admin Hono owner transfer uses one combined core preparation read", async () => {
+  const s = setup({ user: MEMBER });
+  try {
+    const readsBefore = s.stats.reads;
+    const result = await s.send("POST", "/owner-transfer", transfer);
+    assert.equal(result.status, 200, await result.clone().text());
+    assert.equal(
+      s.stats.reads - readsBefore,
+      3,
+      "one CostGuard read, one event.members permission snapshot, and one combined transfer preparation",
+    );
+    assert.ok(s.stats.batches >= 1, "the transfer and projection use D1 batch writes");
+    assert.equal(s.receipt.readFaults, 0);
+  } finally {
+    s.sqlite.close();
+  }
+});
+
+test("SEC-933: combined transfer preparation read cannot impersonate exact trusted conflicts", async () => {
   const selfLinkRead = (sql) =>
     /from\s+"x_user_account_links"/i.test(sql) && /"auth_user_id"\s*=/i.test(sql);
   const targetOwnerLinkRead = (sql) =>
     /from\s+"x_user_account_links"/i.test(sql) && /"link_role"\s*=/i.test(sql);
   const cases = [
     {
-      label: "source-row preparation",
+      label: "combined source-row projection",
       match: transferRead,
       message: "移譲元は現在の代表者である必要があります。",
     },
     {
-      label: "approved self-link preparation",
+      label: "combined approved self-link projection",
       match: selfLinkRead,
       message: "確認のため「SELF CHANGE ev-1」と入力してください。",
     },
     {
-      label: "target owner-link preparation",
+      label: "combined target owner-link probe",
       match: targetOwnerLinkRead,
       message: "イベント代表者には、承認済みX IDとowner roleのaccount linkが必要です。",
     },

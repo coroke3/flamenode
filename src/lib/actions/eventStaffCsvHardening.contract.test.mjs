@@ -447,3 +447,19 @@ test("SEC-800: real invalid permission parser preserves only matching input erro
     /expectedInvalidStaffPermissionMessage\(data\.permission_keys\)/,
     "the exception handler uses only its already validated request payload");
 });
+
+
+test("SEC-933: Next transfer passes one shared-core preparation snapshot after event.members authorization", () => {
+  const start = source.indexOf("export async function transferEventOwnershipAction(");
+  const block = source.slice(start);
+  const guardIndex = block.indexOf("const guard = await ensureEventManager(data.event_id)");
+  const preparationIndex = block.indexOf("const preparation = await prepareOwnershipTransfer(");
+  const transferIndex = block.indexOf("await transferEventOwnership({");
+  assert.ok(start >= 0 && guardIndex >= 0 && preparationIndex > guardIndex && transferIndex > preparationIndex,
+    "CURRENT event.members authorization precedes the shared one-read transfer snapshot and mutation");
+  assert.match(block, /fromStaffId: data\.from_staff_id/);
+  assert.match(block, /toStaffId: data\.to_staff_id/);
+  assert.match(block, /actorUserId: guard\.userId/);
+  assert.match(block, /preparation,\s*$/m);
+});
+

@@ -12,6 +12,7 @@ import * as schema from "@flamenode/db/schema";
 import {
   assertActorMayAssignOwner,
   deleteEventStaffWithProtection,
+  prepareOwnershipTransfer,
   transferEventOwnership,
   LAST_OWNER_ERROR,
   operableOwnerXSql,
@@ -401,6 +402,105 @@ test("SEC-933: transfer final batch fences revocation of the actor's third-owner
     assert.equal(stats.batches, 1);
     assert.deepEqual(transferRawSnapshot(sqlite), before);
     assert.deepEqual(sqlite.prepare("SELECT * FROM x_user_account_links ORDER BY x_user_id, auth_user_id").all(), competingLinks);
+    assert.equal(auditCount(sqlite), 0);
+  } finally { sqlite.close(); }
+});
+
+
+test("SEC-933: shared transfer preparation consolidates actor, staff, self-link and target operability into one read", async () => {
+  const { sqlite, db, stats } = transferWorld();
+  try {
+    sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_alice', 'admin-1', 'manager', ?, ?)").run(NOW, NOW);
+    const before = stats.reads;
+    const preparation = await prepareOwnershipTransfer({
+      db, eventId: "evt-1", fromStaffId: "staff-1", toStaffId: "staff-2",
+      actorUserId: "admin-1", isSiteAdmin: false,
+    });
+    assert.equal(stats.reads - before, 1, "all four transfer preparation facts share one D1 statement");
+    assert.equal(preparation.actorEligible, true);
+    assert.deepEqual(preparation.linkedXIds, ["x_alice"]);
+    assert.equal(preparation.from?.id, "staff-1");
+    assert.equal(preparation.to?.id, "staff-2");
+    assert.equal(preparation.targetOperable, true);
+
+    const readsAfterPreparation = stats.reads;
+    const receipt = await transferEventOwnership({
+      ...transferArgs(db),
+      isSiteAdmin: false,
+      selfConfirmText: "SELF CHANGE evt-1",
+      preparation,
+    });
+    assert.ok(receipt.transferRunId);
+    assert.equal(stats.reads, readsAfterPreparation, "shared core consumes the snapshot without another D1 read");
+    assert.equal(stats.batches, 1);
+    assert.equal(staffRow(sqlite, "staff-1").permission_preset, "manager");
+    assert.equal(staffRow(sqlite, "staff-2").permission_preset, "owner");
+    assert.equal(auditCount(sqlite), 2);
+  } finally { sqlite.close(); }
+});
+
+test("SEC-933: prepared transfer retains fail-closed actor and target denials without a second read", async () => {
+  {
+    const { sqlite, db, stats } = transferWorld();
+    try {
+      const preparation = await prepareOwnershipTransfer({
+        db, eventId: "evt-1", fromStaffId: "staff-1", toStaffId: "staff-2",
+        actorUserId: "admin-1", isSiteAdmin: false,
+      });
+      assert.equal(preparation.actorEligible, false);
+      const readsAfterPreparation = stats.reads;
+      await assert.rejects(
+        transferEventOwnership({ ...transferArgs(db), isSiteAdmin: false, preparation }),
+        error => error.message === "代表権限を付与できるのはイベント代表者または管理者だけです。",
+      );
+      assert.equal(stats.reads, readsAfterPreparation);
+      assert.equal(stats.batches, 0);
+      assert.equal(auditCount(sqlite), 0);
+    } finally { sqlite.close(); }
+  }
+  {
+    const { sqlite, db, stats } = transferWorld();
+    try {
+      sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_alice', 'admin-1', 'manager', ?, ?)").run(NOW, NOW);
+      sqlite.exec("UPDATE x_users SET approval_status='pending' WHERE id='x_bob'");
+      const preparation = await prepareOwnershipTransfer({
+        db, eventId: "evt-1", fromStaffId: "staff-1", toStaffId: "staff-2",
+        actorUserId: "admin-1", isSiteAdmin: false,
+      });
+      assert.equal(preparation.actorEligible, true);
+      assert.equal(preparation.targetOperable, false);
+      const readsAfterPreparation = stats.reads;
+      await assert.rejects(
+        transferEventOwnership({
+          ...transferArgs(db), isSiteAdmin: false,
+          selfConfirmText: "SELF CHANGE evt-1",
+          preparation,
+        }),
+        error => error.message === "イベント代表者には、承認済みX IDとowner roleのaccount linkが必要です。",
+      );
+      assert.equal(stats.reads, readsAfterPreparation);
+      assert.equal(stats.batches, 0);
+      assert.equal(auditCount(sqlite), 0);
+    } finally { sqlite.close(); }
+  }
+});
+
+test("SEC-933: prepared transfer before-images remain protected by the final atomic CAS batch", async () => {
+  let competing;
+  const { sqlite, db, stats } = transferWorld((s) => {
+    s.exec("UPDATE event_staff SET display_name='COMPETING' WHERE id='staff-2'");
+    competing = transferRawSnapshot(s);
+  });
+  try {
+    const preparation = await prepareOwnershipTransfer({
+      db, eventId: "evt-1", fromStaffId: "staff-1", toStaffId: "staff-2",
+      actorUserId: "admin-1", isSiteAdmin: true,
+    });
+    const readsAfterPreparation = stats.reads;
+    await assert.rejects(transferEventOwnership({ ...transferArgs(db), preparation }));
+    assert.equal(stats.reads, readsAfterPreparation);
+    assert.equal(stats.batches, 1);
+    assert.deepEqual(transferRawSnapshot(sqlite), competing);
     assert.equal(auditCount(sqlite), 0);
   } finally { sqlite.close(); }
 });

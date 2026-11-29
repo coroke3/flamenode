@@ -28,6 +28,7 @@ import {
   type EventStaffAtomicExtras,
   type EventStaffBulkAtomicExtras,
   LAST_OWNER_ERROR,
+  prepareOwnershipTransfer,
   transferEventOwnership,
 } from "@flamenode/server-core/event/eventOwnership";
 import { generateId } from "@flamenode/server-core/id";
@@ -346,6 +347,11 @@ export function registerStaffWriteRoutes(app: Hono<AppEnv>): void {
     const access = await permitted(c);
     if (access instanceof Response) return access;
     try {
+      const preparation = await prepareOwnershipTransfer({
+        db: c.get("db"), eventId: access.eventId,
+        fromStaffId: parsed.data.from_staff_id, toStaffId: parsed.data.to_staff_id,
+        actorUserId: access.user.id, isSiteAdmin: access.user.role === "admin",
+      });
       await transferEventOwnership({
         db: c.get("db"), eventId: access.eventId,
         fromStaffId: parsed.data.from_staff_id, toStaffId: parsed.data.to_staff_id,
@@ -353,6 +359,7 @@ export function registerStaffWriteRoutes(app: Hono<AppEnv>): void {
         reason: parsed.data.reason,
         confirmText: parsed.data.confirm_text,
         selfConfirmText: parsed.data.self_confirm_text,
+        preparation,
         preloaded: auditPreloaded(c),
       });
       await queueProjection(c, access, parsed.data.reason, false);
