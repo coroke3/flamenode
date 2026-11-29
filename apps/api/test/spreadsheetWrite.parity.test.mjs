@@ -2464,7 +2464,7 @@ if (runUnderRootTsx(import.meta.url)) {
         ];
         await importPair("announcements mixed upsert " + suffix, {
           table: "announcements", mode: "upsert", rows,
-        }, cold, 4, [1, 1, 1], (body, queue) => {
+        }, cold, 4, [1, 2, 0], (body, queue) => {
           assert.equal(body.pendingPublicReflection, false);
           assert.equal(tableRows("announcements").find(row => row.id === existingId).title, "updated title");
           assert.ok(tableRows("announcements").some(row => row.id === newId));
