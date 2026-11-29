@@ -2725,3 +2725,146 @@ test("SEC-558: fixed policy rejects malformed fence and approval binds before D1
   assert.equal(reader.statements(), 0, "invalid binds must not reach the REST reader");
   assert.deepEqual(sent, [], "invalid binds must not dispatch a D1 request");
 });
+
+
+test("SEC-558: events_index releases a mirrored public event_group fence on scratch only", async () => {
+  const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
+  const sqlite = migrated();
+  const scratch = migrated();
+  const remoteQueries = [];
+  const localQueries = [];
+  const pendingGroupsSql = "SELECT f.entity_id, g.updated_at\n       FROM public_visibility_fences AS f\n       INNER JOIN event_groups AS g ON g.id = f.entity_id\n      WHERE f.entity_type = 'event_group'\n        AND f.state = 'release_pending'\n        AND g.visibility_status = 'public'";
+  const currentGroupSql = "SELECT visibility_status, updated_at\n       FROM event_groups WHERE id = ? LIMIT 1";
+  const fenceStateSql = "SELECT fence_token, state, updated_at\n     FROM public_visibility_fences\n     WHERE entity_type = ? AND entity_id = ?\n     LIMIT 1";
+  try {
+    seed(sqlite);
+    sqlite.prepare(
+      "INSERT INTO event_groups (id, name, slug, visibility_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run("group-a", "Group A", "group-a", "public", NOW, NOW);
+    sqlite.prepare(
+      "INSERT INTO public_visibility_fences (entity_type, entity_id, fence_token, state, updated_at) VALUES (?, ?, ?, ?, ?)",
+    ).run("event_group", "group-a", "group-token", "release_pending", NOW - 1);
+    const sourceChanges = sqlite.prepare("SELECT total_changes() AS n").get().n;
+
+    const source = {
+      prepare(sql) {
+        let params = [];
+        const statement = {
+          bind(...values) { params = values; return statement; },
+          async all() {
+            remoteQueries.push({ sql, params: [...params] });
+            return { results: sqlite.prepare(sql).all(...params) };
+          },
+        };
+        return statement;
+      },
+    };
+    const counter = { n: 0 };
+    const report = await mirrorTables(
+      limitedDb(source, counter, 200, isFixedSnapshotRead),
+      d1(scratch, localQueries),
+      undefined,
+      300,
+      { requireEmpty: true },
+    );
+
+    const manifestKey = PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY;
+    let manifest = {
+      schema_version: 1,
+      revision: 1,
+      generated_at: NOW - 1,
+      entities: [{
+        entity_type: "event_group",
+        entity_id: "group-a",
+        fence_token: "group-token",
+        blocked_at: NOW - 1,
+        reason: "visibility_revoke",
+      }],
+    };
+    let etag = "group-etag-1";
+    const manifestWrites = [];
+    const artifactObjects = new Map();
+    const bucket = {
+      async get(key) {
+        if (key === manifestKey) {
+          const body = JSON.stringify(manifest);
+          return {
+            etag,
+            size: Buffer.byteLength(body),
+            async text() { return body; },
+          };
+        }
+        const body = artifactObjects.get(key);
+        if (body === undefined) return null;
+        return {
+          etag: "artifact-etag",
+          size: Buffer.byteLength(body),
+          async text() { return body; },
+          async json() { return JSON.parse(body); },
+        };
+      },
+      async head() { return null; },
+      async put(key, body, options) {
+        const value = String(body);
+        if (key === manifestKey) {
+          assert.equal(options?.onlyIf?.etagMatches, etag);
+          manifest = JSON.parse(value);
+          manifestWrites.push(structuredClone(manifest));
+          etag = "group-etag-" + String(manifestWrites.length + 1);
+          return { etag };
+        }
+        artifactObjects.set(key, value);
+        return { etag: "artifact-etag" };
+      },
+      async delete(key) {
+        for (const item of Array.isArray(key) ? key : [key]) artifactObjects.delete(item);
+      },
+    };
+    const env = {
+      DB: d1(scratch, localQueries),
+      R2: bucket,
+      KV: { async get() { return null; }, async put() {} },
+    };
+    const realNow = Date.now;
+    try {
+      Date.now = () => NOW * 1000;
+      await rebuildTarget(env, "events_index", "global");
+    } finally {
+      Date.now = realNow;
+    }
+
+    assert.equal(report.statements, counter.n);
+    assert.ok(counter.n <= 200);
+    assert.ok(remoteQueries.every(query => isFixedSnapshotRead(query.sql, query.params)),
+      "every remote mirror read must pass the fixed SQL policy");
+    assert.equal(remoteQueries.some(query => query.sql === pendingGroupsSql), false,
+      "event-group fence selection must remain on the mirrored scratch database");
+    assert.equal(remoteQueries.some(query => query.sql === currentGroupSql), false);
+    assert.equal(remoteQueries.some(query => query.sql === fenceStateSql), false);
+    assert.equal(localQueries.filter(sql => sql === pendingGroupsSql).length, 1);
+    assert.equal(localQueries.filter(sql => sql === currentGroupSql).length, 1);
+    assert.equal(localQueries.filter(sql => sql === fenceStateSql).length, 1);
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, sourceChanges);
+    assert.deepEqual(
+      { ...sqlite.prepare("SELECT fence_token, state, updated_at FROM public_visibility_fences WHERE entity_type = 'event_group' AND entity_id = 'group-a'").get() },
+      { fence_token: "group-token", state: "release_pending", updated_at: NOW - 1 },
+      "source D1 fixture remains read-only",
+    );
+    assert.deepEqual(
+      { ...scratch.prepare("SELECT fence_token, state, updated_at FROM public_visibility_fences WHERE entity_type = 'event_group' AND entity_id = 'group-a'").get() },
+      { fence_token: "group-token", state: "released", updated_at: NOW },
+      "the mirrored scratch fence is released after the index artifact is written",
+    );
+    assert.deepEqual(manifest.entities, [], "the matching group block is removed after the artifact is written");
+    assert.equal(manifestWrites.length, 1);
+    assert.ok(artifactObjects.has("events/index.json"));
+    assert.equal(
+      localQueries.filter(sql => /^\s*UPDATE public_visibility_fences\b/i.test(sql)).length,
+      1,
+      "the fence CAS remains on the local scratch database",
+    );
+  } finally {
+    sqlite.close();
+    scratch.close();
+  }
+});
