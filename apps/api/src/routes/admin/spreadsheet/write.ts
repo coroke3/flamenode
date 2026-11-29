@@ -508,6 +508,7 @@ export async function resolveSpreadsheetSoftwareCatalogImportUpsert(
     .filter(column => column.pk !== null && column.pk > 0)
     .sort((left, right) => (left.pk ?? 0) - (right.pk ?? 0));
   if (primaryKeyColumns.length !== 1 || primaryKeyColumns[0].name !== "id" ||
+      primaryKeyColumns[0].pk !== 1 ||
       catalog.foreignKeys.length !== 0 ||
       catalog.rows.some(column => column.name.startsWith("__mig0638_"))) {
     throw new Error("invalid_snapshot");
