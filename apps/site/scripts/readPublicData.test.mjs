@@ -799,6 +799,54 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     }
   });
 
+  it("SEC-558: D1 single-statement reads reject malformed successful envelopes", async () => {
+    const sql = "SELECT id, slug, name, description, group_type, icon_url, accent_color, sort_order\n       FROM event_groups\n       WHERE visibility_status = 'public'\n       ORDER BY sort_order ASC, name ASC\n       LIMIT ?";
+    const receipt = { success: true, results: [{ id: "fixture" }] };
+    const good = { success: true, result: [receipt] };
+    const malformed = [
+      { ...good, success: "true" },
+      { ...good, success: 1 },
+      { ...good, success: {} },
+      { ...good, result: { 0: receipt, length: 1 } },
+      { ...good, result: [] },
+      { ...good, result: [receipt, { success: false }] },
+      { ...good, result: [receipt, receipt] },
+      { ...good, result: [{ ...receipt, success: "true" }] },
+      { ...good, result: [{ ...receipt, success: 1 }] },
+      { ...good, result: [{ ...receipt, success: [] }] },
+      { ...good, result: [null] },
+      { ...good, result: [{ ...receipt, results: null }] },
+      { ...good, result: [{ ...receipt, results: { 0: receipt.results[0] } }] },
+    ];
+    for (const fixedEventsIndex of [false, true]) {
+      for (const payload of [good, { ...good, result: [{ ...receipt, results: [] }] }, ...malformed]) {
+        let sends = 0;
+        const reader = MIGRATED.openD1HttpReader({ accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN,
+          fixedEventsIndex, maxStatements: 1, fetchFn: async (_url, init) => {
+            sends++;
+            assert.deepEqual(JSON.parse(init.body), { sql, params: [50] });
+            return new Response(JSON.stringify(payload), { status: 200 });
+          },
+        });
+        const statement = reader.db.prepare(sql).bind(50);
+        if (malformed.includes(payload)) {
+          await assert.rejects(statement.all(), error => {
+            assert.equal(error.message, "D1 API query failed (status=200)");
+            assert.ok(!error.message.includes(TOKEN));
+            return true;
+          });
+        } else {
+          assert.deepEqual(await statement.all(), { results: payload.result[0].results });
+        }
+        assert.equal(sends, 1);
+        assert.equal(reader.statements(), 1);
+        await assert.rejects(statement.all(), /exceeded 1 statements/);
+        assert.equal(sends, 1);
+        assert.equal(reader.statements(), 1);
+      }
+    }
+  });
+
   it("reports malformed Cloudflare D1 error payloads without TypeError or token leakage", async () => {
     const malformed = [
       { status: 403, payload: { success: false, errors: { code: 10000, message: TOKEN } }, expected: "status=403" },

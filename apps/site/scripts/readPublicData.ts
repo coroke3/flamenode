@@ -586,8 +586,10 @@ export function openD1HttpReader(options: {
         result?: { success?: boolean; results?: T[] }[];
         errors?: { code?: number; message?: string }[];
       } | null;
-      const first = body?.result?.[0];
-      if (!response.ok || !body?.success || !first?.success || !Array.isArray(first.results)) {
+      // This client sends one SQL statement per request. Never interpret a
+      // malformed envelope or a multi-statement receipt as a successful read.
+      const first = Array.isArray(body?.result) && body.result.length === 1 ? body.result[0] : undefined;
+      if (!response.ok || body?.success !== true || first?.success !== true || !Array.isArray(first.results)) {
         // Cloudflare errors are untrusted JSON. A malformed error collection
         // must still report a controlled D1 API failure, not throw TypeError.
         // Limit work on untrusted error arrays, not just the final message:
