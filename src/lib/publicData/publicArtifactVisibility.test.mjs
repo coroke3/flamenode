@@ -308,7 +308,16 @@ test("SEC-712: event_slots slot artifacts remain intact, video flags and 500-ite
     { id: "v-ok", title: "OK", display_name: "OK" },
     { id: "v-private", title: "private", status: "private", display_name: "private" },
   ] };
-  assert.deepEqual(filterPublicArtifactPayload("event_slots", nonPublic)?.items.map((row) => row.id), ["v-ok"]);
+  assert.deepEqual(
+    filterPublicArtifactPayload("event_slots", nonPublic, context)?.items.map((row) => row.id),
+    ["v-ok"],
+    "enforce context filters explicit non-public rows",
+  );
+  assert.equal(
+    filterPublicArtifactPayload("event_slots", nonPublic),
+    nonPublic,
+    "off/observe without an enforcement context preserve the historical playlist payload",
+  );
 });
 
 test("SEC-712: visibility filtering cannot repair an invalid complete playlist", () => {

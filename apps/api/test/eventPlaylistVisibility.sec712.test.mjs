@@ -108,6 +108,33 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.deepEqual(h.reads, [videoKey, playlistKey]);
   });
 
+  for (const guard of ["off", "observe"]) {
+    test(`SEC-712 Hono: ${guard} preserves legacy explicit visibility markers`, async (t) => {
+      const h = harness(t, guard);
+      await seed(h);
+      await h.storage.put(playlistKey, {
+        ...playlist,
+        items: [
+          ...playlist.items,
+          {
+            id: "vid-legacy-private",
+            title: "Legacy private marker",
+            display_name: "Legacy author",
+            status: "private",
+          },
+        ],
+      });
+      const { response, body } = await h.request();
+      assert.equal(response.status, 200);
+      assertSafe(h, response);
+      assert.deepEqual(
+        JSON.parse(body).playlistItems.map((item) => item.id),
+        ["vid-main", "vid-revoked", "vid-third", "vid-legacy-private"],
+      );
+      assert.match(body, /Legacy private marker/);
+    });
+  }
+
   test("SEC-712 Hono: filtering cannot conceal an invalid original playlist", async (t) => {
     const safe = [playlist.items[0], playlist.items[2]];
     const hidden = playlist.items[1];
