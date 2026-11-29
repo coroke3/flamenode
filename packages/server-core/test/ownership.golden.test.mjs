@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { drizzle } from "drizzle-orm/d1";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
+import { DEFAULT_AUDIT_LOG_SETTINGS } from "../src/audit/retention.ts";
 import * as schema from "@flamenode/db/schema";
 import {
   assertActorMayAssignOwner,
@@ -304,6 +305,17 @@ const transferArgs = (db) => ({
   reason: "SEC-933 regression", confirmText: "TRANSFER evt-1", now: NOW,
 });
 
+// Mirror the same-request guard preloads supplied by the Hono adapter so this
+// assertion isolates transfer-core reads rather than mutateWithAudit receipts.
+const transferAuditPreloaded = {
+  settings: DEFAULT_AUDIT_LOG_SETTINGS,
+  actorSnapshotJsonById: {
+    "admin-1": JSON.stringify({
+      discord_id: "d-1", discord_name: "Admin", x_user_id: null, x_name: null, icon_url: null,
+    }),
+  },
+};
+
 test("SEC-933: actor admission is one coherent read and preserves manager-link semantics", async () => {
   const { sqlite, db, stats } = transferWorld();
   try {
@@ -429,6 +441,7 @@ test("SEC-933: shared transfer preparation consolidates actor, staff, self-link 
       isSiteAdmin: false,
       selfConfirmText: "SELF CHANGE evt-1",
       preparation,
+      preloaded: transferAuditPreloaded,
     });
     assert.ok(receipt.transferRunId);
     assert.equal(stats.reads - readsAfterPreparation, 2, "only the strict audit actor/settings fallback remains; no transfer preflight read is repeated");
@@ -497,7 +510,7 @@ test("SEC-933: prepared transfer before-images remain protected by the final ato
       actorUserId: "admin-1", isSiteAdmin: true,
     });
     const readsAfterPreparation = stats.reads;
-    await assert.rejects(transferEventOwnership({ ...transferArgs(db), preparation }));
+    await assert.rejects(transferEventOwnership({ ...transferArgs(db), preparation, preloaded: transferAuditPreloaded }));
     assert.equal(stats.reads - readsAfterPreparation, 2,
       "strict audit fallback remains; stale prepared data is rejected without another transfer preflight read");
     assert.equal(stats.batches, 1);
