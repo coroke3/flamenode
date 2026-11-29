@@ -879,7 +879,7 @@ if (runUnderRootTsx(import.meta.url)) {
         sql => sql.startsWith('SELECT "id" AS value FROM "events" WHERE "id" IN (') ||
         (sql.startsWith("WITH snapshot AS (") &&
           /fk_\d+ AS \(SELECT "id" AS value FROM "events"/.test(sql))],
-      ["POST", "/import", apply, sql => sql.startsWith('SELECT * FROM "software_catalog" WHERE ("id" = ?) LIMIT ')],
+      ["POST", "/import", apply, rowRead],
     ];
     const snapshot = () => ({
       rows: honoSqlite.prepare("SELECT * FROM software_catalog ORDER BY id").all(),
@@ -1194,7 +1194,7 @@ if (runUnderRootTsx(import.meta.url)) {
         sql => sql.startsWith('SELECT "id" AS value FROM "events" WHERE "id" IN (') ||
         (sql.startsWith("WITH snapshot AS (") &&
           /fk_\d+ AS \(SELECT "id" AS value FROM "events"/.test(sql))],
-      ["POST", "/import", apply, sql => sql.startsWith('SELECT * FROM "software_catalog" WHERE ("id" = ?) LIMIT ')],
+      ["POST", "/import", apply, rowRead],
       ["PATCH", "/data", patch, sql => sql.includes("FROM pragma_table_xinfo(?) AS x")],
     ];
     const snapshot = () => ({
@@ -1427,7 +1427,13 @@ if (runUnderRootTsx(import.meta.url)) {
     const beforeBatches = honoD1.stats.batches;
     const originalPrepare = honoD1.prepare;
     const originalError = console.error;
-    const replaceFk = (rows, value) => rows.map(row => ({ ...row, foreign_keys_json: value }));
+    const catalogKey = (row, field) => {
+      const prefixed = "__mig0638_catalog_" + field;
+      return Object.hasOwn(row, prefixed) ? prefixed : field;
+    };
+    const catalogValue = (row, field) => row[catalogKey(row, field)];
+    const setCatalogField = (row, field, value) => ({ ...row, [catalogKey(row, field)]: value });
+    const replaceFk = (rows, value) => rows.map(row => setCatalogField(row, "foreign_keys_json", value));
     const faults = [
       rows => replaceFk(rows, null),
       rows => replaceFk(rows, ""),
@@ -1435,21 +1441,26 @@ if (runUnderRootTsx(import.meta.url)) {
       rows => replaceFk(rows, "{}"),
       rows => replaceFk(rows, "[null]"),
       rows => replaceFk(rows, JSON.stringify([{ column: rows[0].name, referencedTable: "events" }])),
-      rows => replaceFk(rows, JSON.stringify([{ column: rows[0].name, referencedTable: "events", referencedColumn: null }])),
+      rows => replaceFk(rows, JSON.stringify([{ column: catalogValue(rows[0], "name"), referencedTable: "events", referencedColumn: null }])),
       rows => replaceFk(rows, JSON.stringify([{ column: "not_a_catalog_column", referencedTable: "events", referencedColumn: "id" }])),
-      rows => replaceFk(rows, JSON.stringify([{ column: rows[0].name, referencedTable: "invalid table", referencedColumn: "id" }])),
-      rows => rows.map((row, i) => i === 1 ? { ...row, foreign_keys_json: "invalid" } : row),
-      rows => rows.map((row, i) => i === 0 ? Object.defineProperty({ ...row }, "foreign_keys_json", {
-        get() { throw new Error("preview_required"); },
-      }) : row),
+      rows => replaceFk(rows, JSON.stringify([{ column: catalogValue(rows[0], "name"), referencedTable: "invalid table", referencedColumn: "id" }])),
+      rows => rows.map((row, i) => i === 1 ? setCatalogField(row, "foreign_keys_json", "invalid") : row),
+      rows => rows.map((row, i) => {
+        if (i !== 0) return row;
+        const copy = { ...row };
+        Object.defineProperty(copy, catalogKey(row, "foreign_keys_json"), {
+          get() { throw new Error("preview_required"); },
+        });
+        return copy;
+      }),
       rows => rows.map((row, i) => i === 0 ? Object.create(row) : row),
       rows => [rows[0], rows[0], ...rows.slice(1)],
-      rows => rows.map((row, i) => i === 0 ? { ...row, not_null: "1" } : row),
-      rows => rows.map(row => ({ ...row, pk: 0 })),
-      rows => rows.map(row => ({ ...row, pk: 1 })),
-      rows => rows.map(row => row.pk > 0 ? { ...row, pk: row.pk + 1 } : row),
-      rows => rows.map(row => row.pk > 0 ? { ...row, pk: null } : row),
-      rows => rows.map(row => row.pk > 0 ? { ...row, pk: Number.MAX_SAFE_INTEGER } : row),
+      rows => rows.map((row, i) => i === 0 ? setCatalogField(row, "not_null", "1") : row),
+      rows => rows.map(row => setCatalogField(row, "pk", 0)),
+      rows => rows.map(row => setCatalogField(row, "pk", 1)),
+      rows => rows.map(row => catalogValue(row, "pk") > 0 ? setCatalogField(row, "pk", catalogValue(row, "pk") + 1) : row),
+      rows => rows.map(row => catalogValue(row, "pk") > 0 ? setCatalogField(row, "pk", null) : row),
+      rows => rows.map(row => catalogValue(row, "pk") > 0 ? setCatalogField(row, "pk", Number.MAX_SAFE_INTEGER) : row),
     ];
     const logs = [];
     let injected = 0;
@@ -1993,8 +2004,8 @@ if (runUnderRootTsx(import.meta.url)) {
       });
       assert.equal(applied.status, 200, applied.text);
       contracts.AdminSpreadsheetImportApplyResponseSchema.parse(applied.body);
-      assert.deepEqual([applied.inserted, applied.updated, applied.skipped], [1, 1, 0]);
-      assert.deepEqual(applied.errors, []);
+      assert.deepEqual([applied.body.inserted, applied.body.updated, applied.body.skipped], [1, 1, 0]);
+      assert.deepEqual(applied.body.errors, []);
       assert.equal(honoD1.stats.reads - beforeApplyReads, 4, "three middleware reads plus one combined D1 read");
       assert.equal(honoD1.stats.batches, beforeBatches + 1);
       assert.ok(honoD1.stats.maxBinds > 0 && honoD1.stats.maxBinds <= 100);
