@@ -41,6 +41,10 @@ export interface ApiArtifactPublishReport {
   bytes: number;
 }
 
+function hasNonblankText(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 function digest(body: string): string {
   return createHash("sha256").update(body, "utf8").digest("hex");
 }
@@ -165,9 +169,11 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       throw new Error("api artifact publish: invalid event index entry");
     }
-    const row = item as { id?: unknown; visibility_status?: unknown };
+    const row = item as { id?: unknown; title?: unknown; visibility_status?: unknown };
+    // The CURRENT projection includes title and visibility_status. Readers
+    // discard entries without either; a verified release alone is insufficient.
     if (typeof row.id !== "string" || !EVENT_ID_PATTERN.test(row.id) ||
-        (row.visibility_status !== undefined && row.visibility_status !== "public") ||
+        !hasNonblankText(row.title) || row.visibility_status !== "public" ||
         indexIds.has(row.id)) {
       throw new Error("api artifact publish: invalid, duplicate or nonpublic event index entry");
     }
@@ -189,6 +195,7 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
     }
     for (const group of groups) {
       if (!group || typeof group !== "object" || Array.isArray(group) ||
+          !hasNonblankText(group.id) || !hasNonblankText(group.slug) || !hasNonblankText(group.name) ||
           (group.visibility_status != null && group.visibility_status !== "public") ||
           !Array.isArray(group.events) || group.events.length > MAX_EVENT_GROUP_MEMBERS) {
         throw new Error("api artifact publish: invalid event group section");
@@ -197,7 +204,8 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
       for (const row of group.events) {
         if (!row || typeof row !== "object" || Array.isArray(row) ||
             typeof row.id !== "string" || !EVENT_ID_PATTERN.test(row.id) ||
-            row.visibility_status !== "public" || !releaseIds.has(row.id) || groupEventIds.has(row.id)) {
+            !hasNonblankText(row.title) || row.visibility_status !== "public" ||
+            !releaseIds.has(row.id) || groupEventIds.has(row.id)) {
           throw new Error("api artifact publish: invalid event group reference");
         }
         groupEventIds.add(row.id);

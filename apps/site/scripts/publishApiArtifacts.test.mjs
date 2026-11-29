@@ -6,11 +6,12 @@ import { EVENT_INDEX_KEY, eventDetailKey, eventReleaseKey } from "../src/lib/pub
 import { EVENT_ID_PATTERN as PRODUCER_EVENT_ID_PATTERN, MAX_SNAPSHOT_BYTES, verifiedPublicEventIds } from "./produceSnapshots.ts";
 
 const sha = (s) => createHash("sha256").update(s).digest("hex");
+const publicRow = id => ({ id, title: "Event " + id, visibility_status: "public" });
 function fixture(ids = ["evt_a", "evt_b"], indexedIds = ids) {
   const generation = "test-generation-1";
-  const payloads = new Map([[EVENT_INDEX_KEY, { items: indexedIds.map((id) => ({ id })) }]]);
+  const payloads = new Map([[EVENT_INDEX_KEY, { items: indexedIds.map(publicRow) }]]);
   for (const id of ids) {
-    const event = { id, title: "Event " + id, visibility_status: "public" };
+    const event = publicRow(id);
     payloads.set(eventDetailKey(id), { event, public_videos: [] });
     payloads.set(eventReleaseKey(id), { schema_version: 1, event, videos: [], total: 0, truncated: false });
   }
@@ -108,8 +109,8 @@ test("MIG-0666 T03: envelope, manifest, generation, checksum, visibility and eve
     envelope.sha256 = s.sha256;
     s.json = JSON.stringify(envelope);
   });
-  changeIndex((index) => index.items.push({ id: "missing-both" }));
-  changeIndex((index) => index.items.push({ id: "evt_a" }));
+  changeIndex((index) => index.items.push(publicRow("missing-both")));
+  changeIndex((index) => index.items.push(publicRow("evt_a")));
   changeIndex((index) => { index.items[0].visibility_status = "private"; });
   changeIndex((index) => { index.items = "not-an-array"; });
 });
@@ -405,7 +406,7 @@ test("SEC-708 P1-A: a public half-period event may have a release but no index i
   const b = bucket();
   const report = await publishApiArtifacts(data, b);
   assert.equal(report.verified, 3);
-  assert.deepEqual(JSON.parse(b.rows.get("events/index.json")).items, [{ id: "evt_valid" }]);
+  assert.deepEqual(JSON.parse(b.rows.get("events/index.json")).items, [publicRow("evt_valid")]);
   assert.ok(b.rows.has("events/evt_half_period/release.v1.json"));
 });
 
@@ -464,7 +465,7 @@ test("SEC-708: leading underscore/hyphen legacy event IDs survive producer and p
   for (const id of ids) {
     assert.ok(b.rows.has("events/" + id + "/release.v1.json"), id + ": release remains reachable");
   }
-  assert.deepEqual(JSON.parse(b.rows.get("events/index.json")).items, ids.map(id => ({ id })));
+  assert.deepEqual(JSON.parse(b.rows.get("events/index.json")).items, ids.map(publicRow));
 });
 
 test("MIG-0666: remote oversized object is refused without any write", async () => {
@@ -588,8 +589,48 @@ test("MIG-0666: raw byte readback rejects decoded-text collisions and bounds str
   assert.equal(b.writes.length, 0);
 });
 
+test("MIG-0666: public index rows must survive CURRENT identity and visibility admission before R2 IO", async () => {
+  function withRow(row) {
+    const data = fixture(["evt_a"]);
+    const snapshot = data.snapshots.find(s => s.key === EVENT_INDEX_KEY);
+    const envelope = JSON.parse(snapshot.json);
+    envelope.payload.items = [row];
+    snapshot.sha256 = envelope.sha256 = sha(JSON.stringify(envelope.payload));
+    snapshot.json = JSON.stringify(envelope);
+    return data;
+  }
+  for (const title of ["Event", "  Event  ", "\u65e5\u672c\u8a9e", "0"]) {
+    const row = { ...publicRow("evt_a"), title };
+    const data = withRow(row);
+    const b = bucket();
+    assert.deepEqual(JSON.parse(selectApiArtifacts(data).at(-1).body).items, [row]);
+    assert.equal((await publishApiArtifacts(data, b)).verified, 2);
+    assert.equal(b.writes.at(-1), "events/index.json");
+    assert.equal((await publishApiArtifacts(data, b)).skipped, 2);
+    assert.equal(b.writes.length, 2);
+  }
+  for (const [label, row] of [
+    ["missing title", { id: "evt_a", visibility_status: "public" }],
+    ["blank title", { ...publicRow("evt_a"), title: " \t\u3000" }],
+    ["null title", { ...publicRow("evt_a"), title: null }],
+    ["numeric title", { ...publicRow("evt_a"), title: 123 }],
+    ["missing visibility", { id: "evt_a", title: "Event" }],
+    ["null visibility", { ...publicRow("evt_a"), visibility_status: null }],
+    ["private visibility", { ...publicRow("evt_a"), visibility_status: "private" }],
+  ]) {
+    const data = withRow(row);
+    const b = bucket();
+    let reads = 0, writes = 0;
+    b.get = async () => { reads++; return null; };
+    b.put = async () => { writes++; };
+    assert.throws(() => selectApiArtifacts(data), /invalid, duplicate or nonpublic event index entry/, label);
+    await assert.rejects(publishApiArtifacts(data, b), /invalid, duplicate or nonpublic event index entry/, label);
+    assert.equal(reads, 0, label + ": reject before GET");
+    assert.equal(writes, 0, label + ": reject before PUT");
+  }
+});
+
 test("MIG-0666: event group references require verified public releases before R2 IO", async () => {
-  const publicRow = id => ({ id, title: "Event " + id, visibility_status: "public" });
   function withGroups(groups, ids = ["index", "Index", "off_index"]) {
     const data = fixture(ids, ["index"]);
     const snapshot = data.snapshots.find(s => s.key === EVENT_INDEX_KEY);
@@ -624,6 +665,15 @@ test("MIG-0666: event group references require verified public releases before R
     ["private event", [group([{ ...publicRow("index"), visibility_status: "private" }])]],
     ["absent event visibility", [group([{ id: "index", title: "Event index" }])]],
     ["null event visibility", [group([{ ...publicRow("index"), visibility_status: null }])]],
+    ["missing group id", [group([publicRow("index")], { id: undefined })]],
+    ["blank group id", [group([publicRow("index")], { id: " " })]],
+    ["missing group slug", [group([publicRow("index")], { slug: undefined })]],
+    ["non-string group slug", [group([publicRow("index")], { slug: 1 })]],
+    ["blank group name", [group([publicRow("index")], { name: "\u3000" })]],
+    ["missing group name", [group([publicRow("index")], { name: undefined })]],
+    ["missing member title", [group([{ id: "index", visibility_status: "public" }])]],
+    ["blank member title", [group([{ ...publicRow("index"), title: " " }])]],
+    ["non-string member title", [group([{ ...publicRow("index"), title: 1 }])]],
     ["private group", [group([publicRow("index")], { visibility_status: "private" })]],
     ["null group", [null]],
     ["non-array groups", {}],
