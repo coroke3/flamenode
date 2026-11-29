@@ -935,6 +935,75 @@ test("MIG-0509 regression: direct oracle explicitly rejects legacy index collisi
   }
 });
 
+test("MIG-0509 regression: oracle CLI collision leaves source and output unchanged; batched retry succeeds", async () => {
+  for (const variant of ["prior-user", "public-event"]) {
+    const sqlite = migrated();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mig0509-oracle-collision-"));
+    try {
+      seed(sqlite);
+      if (variant === "prior-user") {
+        sqlite.prepare("INSERT INTO static_artifacts (id, target_type, target_id, object_key, content_hash, schema_version, generated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+          .run("prior-collision", "user", "index", "users/index.json", "prior-hash", 1, NOW - 10);
+      } else {
+        sqlite.prepare("INSERT INTO events (id, title, visibility_status, start_time, end_time, created_at, updated_at) VALUES ('index', 'Public index', 'public', ?, ?, ?, ?)")
+          .run(NOW - 86400, NOW + 86400, NOW, NOW);
+      }
+      const sqlitePath = path.join(root, "seed.sqlite");
+      sqlite.exec("VACUUM INTO '" + sqlitePath.replaceAll("'", "''") + "'");
+      const sourceBefore = fs.readFileSync(sqlitePath);
+      const out = path.join(root, "oracle");
+      const retryOut = path.join(root, "batched");
+      // Early tracking rejection: no output directory is created. Late
+      // inventory rejection: preserve an existing output byte-for-byte.
+      if (variant === "public-event") {
+        fs.mkdirSync(out);
+        fs.writeFileSync(path.join(out, "manifest.json"), "previous-generation");
+        fs.writeFileSync(path.join(out, "sentinel.txt"), "keep");
+      }
+      const trendingFile = path.join(root, "trending.json");
+      fs.writeFileSync(trendingFile, JSON.stringify(TRENDING));
+      const args = ["--sqlite", sqlitePath, "--generation", "gen-oracle-collision",
+        "--now", String(NOW), "--trending-file", trendingFile];
+      let fetchCalls = 0;
+      const options = { env: {}, quiet: true, fetchFn: async () => {
+        fetchCalls++;
+        throw new Error("local snapshot must not fetch");
+      } };
+      const clock = Date.now;
+      const reason = variant === "prior-user"
+        ? /legacy index key already tracked by another target; use --batched/
+        : /public event ID index collides with events\/index\.json; use --batched/;
+      await assert.rejects(snapshotMain([...args, "--out", out], options), reason);
+      assert.equal(Date.now, clock);
+      assert.deepEqual(fs.readFileSync(sqlitePath), sourceBefore);
+      if (variant === "prior-user") {
+        assert.equal(fs.existsSync(out), false);
+      } else {
+        assert.deepEqual(fs.readdirSync(out).sort(), ["manifest.json", "sentinel.txt"]);
+        assert.equal(fs.readFileSync(path.join(out, "manifest.json"), "utf8"), "previous-generation");
+        assert.equal(fs.readFileSync(path.join(out, "sentinel.txt"), "utf8"), "keep");
+      }
+      const result = await snapshotMain([...args, "--batched", "--out", retryOut], options);
+      assert.equal(Date.now, clock);
+      assert.equal(fetchCalls, 0);
+      assert.deepEqual(fs.readFileSync(sqlitePath), sourceBefore);
+      assert.ok(result.report.d1Statements <= 200);
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(retryOut, "manifest.json"), "utf8")), result.manifest);
+      const list = JSON.parse(fs.readFileSync(path.join(retryOut, "snapshot/event-index/current.json"), "utf8"));
+      assert.ok(Array.isArray(list.payload.items));
+      if (variant === "public-event") {
+        assert.ok(list.payload.items.some(row => row.id === "index"));
+        const detail = JSON.parse(fs.readFileSync(path.join(retryOut, "snapshot/event-detail/index.json"), "utf8"));
+        assert.equal(detail.payload.event.id, "index");
+        assert.notEqual(detail.sha256, list.sha256);
+      }
+    } finally {
+      sqlite.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("MIG-0509 regression: build capture deletes stale objects during bulk tracking reconciliation", async () => {
   const sqlite = migrated();
   try {
