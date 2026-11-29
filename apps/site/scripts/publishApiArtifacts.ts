@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { isUint8Array } from "node:util/types";
 import { EVENT_INDEX_KEY, eventDetailKey, eventReleaseKey } from "../src/lib/publicDataLoader.ts";
 import { eventReleaseObjectKey } from "../../../src/lib/publicData/staticEventDetailCore.ts";
-import { EVENT_RELEASE_MAX_VIDEOS } from "../../../src/lib/publicData/staticEventReleaseCore.ts";
+import { EVENT_RELEASE_MAX_VIDEOS, EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO } from "../../../src/lib/publicData/staticEventReleaseCore.ts";
 import { MAX_SNAPSHOT_BYTES, type ProduceResult, type ProducedSnapshot } from "./produceSnapshots.ts";
 
 const RELEASE_SOURCE_PATTERN = /^snapshot\/event-release\/([A-Za-z0-9_-]{1,128})\.json$/;
@@ -146,6 +146,14 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
       if (release && (!Array.isArray(payload.videos) ||
           payload.videos.length > EVENT_RELEASE_MAX_VIDEOS)) {
         throw new Error("api artifact publish: event release videos are invalid or over budget");
+      }
+      if (release && payload.videos.some((video: unknown) => {
+        if (!video || typeof video !== "object" || Array.isArray(video)) return true;
+        const members = (video as { members?: unknown }).members;
+        return !Array.isArray(members) || members.length > EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO ||
+          members.some((member: unknown) => !member || typeof member !== "object" || Array.isArray(member));
+      })) {
+        throw new Error("api artifact publish: event release member rows are invalid or over budget");
       }
     }
     if (publishedSourceKeys.has(sourceKey)) {

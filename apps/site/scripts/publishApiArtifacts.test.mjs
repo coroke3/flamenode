@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createHash } from "node:crypto";
 import { selectApiArtifacts, publishApiArtifacts } from "./publishApiArtifacts.ts";
 import { EVENT_INDEX_KEY, eventDetailKey, eventReleaseKey } from "../src/lib/publicDataLoader.ts";
-import { EVENT_RELEASE_MAX_VIDEOS } from "../../../src/lib/publicData/staticEventReleaseCore.ts";
+import { EVENT_RELEASE_MAX_VIDEOS, EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO } from "../../../src/lib/publicData/staticEventReleaseCore.ts";
 import { EVENT_ID_PATTERN as PRODUCER_EVENT_ID_PATTERN, MAX_SNAPSHOT_BYTES, verifiedPublicEventIds } from "./produceSnapshots.ts";
 
 const sha = (s) => createHash("sha256").update(s).digest("hex");
@@ -117,52 +117,67 @@ test("MIG-0666 T03: envelope, manifest, generation, checksum, visibility and eve
 });
 
 
-test("MIG-0666: release videos must match CURRENT producer array and cap before R2 IO", async () => {
+test("MIG-0666: release video and member arrays must match CURRENT producer bounds before R2 IO", async () => {
   const id = "evt_release_shape";
+  const video = (i, members = []) => ({
+    id: "video_" + i, title: "Video " + i, visibility_status: "public", members,
+  });
+  const member = (i) => ({ name: "Member " + i, order_index: i });
+  const videoReason = /event release videos are invalid or over budget/;
+  const memberReason = /event release member rows are invalid or over budget/;
   const invalid = [
-    ["missing", (payload) => { delete payload.videos; }],
-    ["null", (payload) => { payload.videos = null; }],
-    ["object", (payload) => { payload.videos = {}; }],
-    ["string", (payload) => { payload.videos = "not-an-array"; }],
-    ["over cap", (payload) => {
-      payload.videos = Array.from({ length: EVENT_RELEASE_MAX_VIDEOS + 1 }, (_, i) => ({
-        id: "video_" + i, title: "Video " + i, visibility_status: "public",
-      }));
-    }],
+    ["missing videos", undefined, videoReason],
+    ["null videos", null, videoReason],
+    ["object videos", {}, videoReason],
+    ["string videos", "not-an-array", videoReason],
+    ["over video cap", Array.from({ length: EVENT_RELEASE_MAX_VIDEOS + 1 }, (_, i) => video(i)), videoReason],
+    ["missing members", [{ id: "video_0", title: "Video 0", visibility_status: "public" }], memberReason],
+    ...[null, {}, "not-an-array", 42].map((members) => ["invalid members", [video(0, members)], memberReason]),
+    ...[null, 42, "member", [], false].map((row) => ["invalid member row", [video(0, [member(0), row])], memberReason]),
+    ["over member cap", [video(0, Array.from({ length: EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO + 1 }, (_, i) => member(i)))], memberReason],
+    ...[null, 42, "video", [], false].map((row) => ["invalid video row", [video(0), row], memberReason]),
   ];
-  for (const [label, mutate] of invalid) {
-    const data = fixture([id]);
+  const withVideos = (indexedIds, videos) => {
+    const data = fixture([id], indexedIds);
     const snapshot = data.snapshots.find((item) => item.key === eventReleaseKey(id));
     const envelope = JSON.parse(snapshot.json);
-    mutate(envelope.payload);
+    if (videos === undefined) delete envelope.payload.videos;
+    else envelope.payload.videos = videos;
     snapshot.sha256 = envelope.sha256 = sha(JSON.stringify(envelope.payload));
     snapshot.json = JSON.stringify(envelope);
-
-    const reason = /event release videos are invalid or over budget/;
-    assert.throws(() => selectApiArtifacts(data), reason, label);
-    const b = bucket();
-    let reads = 0, writes = 0;
-    b.get = async () => { reads += 1; return null; };
-    b.put = async () => { writes += 1; };
-    await assert.rejects(publishApiArtifacts(data, b), reason, label);
-    assert.deepEqual([reads, writes], [0, 0], label + ": reject before R2 IO");
-  }
-
-  for (const count of [0, EVENT_RELEASE_MAX_VIDEOS]) {
-    const data = fixture([id]);
-    const snapshot = data.snapshots.find((item) => item.key === eventReleaseKey(id));
-    const envelope = JSON.parse(snapshot.json);
-    envelope.payload.videos = Array.from({ length: count }, (_, i) => ({
-      id: "video_" + i, title: "Video " + i, visibility_status: "public",
-    }));
-    snapshot.sha256 = envelope.sha256 = sha(JSON.stringify(envelope.payload));
-    snapshot.json = JSON.stringify(envelope);
-    assert.equal(selectApiArtifacts(data).length, 2, "release and index remain publishable");
-    const b = bucket();
-    const report = await publishApiArtifacts(data, b);
-    assert.equal(report.verified, 2);
-    assert.equal(report.puts, 2);
-    assert.equal(b.writes.at(-1), "events/index.json", "index remains last");
+    return data;
+  };
+  const valid = [[], [video(0)], [video(0, Array.from({ length: EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO }, (_, i) => member(i)))],
+    Array.from({ length: EVENT_RELEASE_MAX_VIDEOS }, (_, i) => video(i))];
+  for (const indexedIds of [[id], []]) {
+    for (const [label, videos, reason] of invalid) {
+      const data = withVideos(indexedIds, videos);
+      assert.throws(() => selectApiArtifacts(data), reason, label);
+      const b = bucket();
+      b.rows.set(`events/${id}/release.v1.json`, "old release");
+      b.rows.set("events/index.json", "old index");
+      const previous = [...b.rows];
+      let reads = 0;
+      const get = b.get.bind(b);
+      b.get = async (key) => { reads += 1; return get(key); };
+      await assert.rejects(publishApiArtifacts(data, b), reason, label);
+      assert.equal(reads, 0, label + ": reject before R2 GET");
+      assert.deepEqual(b.writes, [], label + ": reject before R2 PUT");
+      assert.deepEqual([...b.rows], previous, label + ": existing bytes preserved");
+    }
+    for (const videos of valid) {
+      const data = withVideos(indexedIds, videos);
+      const selected = selectApiArtifacts(data);
+      assert.equal(selected.length, 2, "release and index remain publishable");
+      const b = bucket();
+      const report = await publishApiArtifacts(data, b);
+      assert.equal(report.verified, 2);
+      assert.equal(report.puts, 2);
+      assert.equal(b.rows.get(`events/${id}/release.v1.json`), selected[0].body);
+      assert.equal(b.writes.at(-1), "events/index.json", "index remains last");
+      assert.equal((await publishApiArtifacts(data, b)).puts, 0);
+      assert.equal(b.writes.length, 2);
+    }
   }
 });
 test("SEC-752: manifest-listed off-index public detail requires an authentic unblocked snapshot before R2 IO", async () => {
