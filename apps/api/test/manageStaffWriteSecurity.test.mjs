@@ -104,7 +104,17 @@ function setup({ user = ADMIN, fault, failQueue = false, failRouteDb = false, ro
   app.onError(() => new Response("unexpected error boundary escape", { status: 500 }));
   app.use("*", async (c, next) => {
     c.set("user", user);
-    c.set("db", drizzle(c.env.DB, { schema }));
+    const routeDb = drizzle(c.env.DB, { schema });
+    const originalAll = routeDb.all.bind(routeDb);
+    routeDb.all = async (query) => {
+      const statement = routeDb.dialect.sqlToQuery(query).sql;
+      if (fault?.match?.(statement)) {
+        receipt.readFaults++;
+        throw fault.error;
+      }
+      return originalAll(query);
+    };
+    c.set("db", routeDb);
     if (actorPreload !== null) {
       c.set("actorSnapshotJsonById", actorPreload ?? { [user.id]: JSON.stringify({ id: user.id, role: user.role }) });
     }
@@ -227,8 +237,19 @@ test("SEC-800: direct preparation reads never classify provider text as a domain
 });
 
 
-test("SEC-933: non-admin Hono owner transfer uses one combined core preparation read", async () => {
-  const s = setup({ user: MEMBER });
+test("SEC-933: non-admin Hono owner transfer preserves staged reads (session/WriteGuard excluded)", async () => {
+  const s = setup({
+    user: MEMBER,
+    actorPreload: {
+      [MEMBER.id]: JSON.stringify({
+        discord_id: "d-1",
+        discord_name: "Admin",
+        x_user_id: null,
+        x_name: null,
+        icon_url: null,
+      }),
+    },
+  });
   s.sqlite.exec(
     "INSERT INTO x_users (id, x_name, approval_status) VALUES ('target_x', 'Target', 'approved');" +
     "INSERT INTO x_user_account_links (auth_user_id, x_user_id, link_role) VALUES ('admin-1', 'target_x', 'owner');" +
@@ -241,8 +262,8 @@ test("SEC-933: non-admin Hono owner transfer uses one combined core preparation 
     assert.equal(result.status, 200, await result.clone().text());
     assert.equal(
       s.stats.reads - readsBefore,
-      3,
-      "one CostGuard read, one event.members permission snapshot, and one combined transfer preparation",
+      5,
+      "CostGuard + event.members permission + actor/staff preflight + approved self-link + target owner-link; session/WriteGuard are not mounted in this fixture",
     );
     assert.ok(s.stats.batches >= 1, "the transfer and projection use D1 batch writes");
     assert.equal(s.receipt.readFaults, 0);
@@ -251,24 +272,24 @@ test("SEC-933: non-admin Hono owner transfer uses one combined core preparation 
   }
 });
 
-test("SEC-933: combined transfer preparation read cannot impersonate exact trusted conflicts", async () => {
+test("SEC-933: staged transfer preparation reads cannot impersonate exact trusted conflicts", async () => {
   const selfLinkRead = (sql) =>
     /from\s+"x_user_account_links"/i.test(sql) && /"auth_user_id"\s*=/i.test(sql);
   const targetOwnerLinkRead = (sql) =>
     /from\s+"x_user_account_links"/i.test(sql) && /"link_role"\s*=/i.test(sql);
   const cases = [
     {
-      label: "combined source-row projection",
+      label: "stage-one actor/staff projection",
       match: transferRead,
       message: "移譲元は現在の代表者である必要があります。",
     },
     {
-      label: "combined approved self-link projection",
+      label: "approved self-link read after transfer validation",
       match: selfLinkRead,
       message: "確認のため「SELF CHANGE ev-1」と入力してください。",
     },
     {
-      label: "combined target owner-link probe",
+      label: "target owner-link read after self-confirmation",
       match: targetOwnerLinkRead,
       message: "イベント代表者には、承認済みX IDとowner roleのaccount linkが必要です。",
     },
@@ -1081,8 +1102,8 @@ test("SEC-800: shared ownership-core provider reads cannot impersonate allowlist
   };
   const transferTargetRead = (statement) => {
     const where = eventStaffWhere(statement);
-    return /"event_staff"\."event_id"\s*=\s*\?/i.test(where) &&
-      /"event_staff"\."id"\s+IN\s*\(\s*\?\s*,\s*\?\s*\)/i.test(where);
+    return /"event_id"\s*=\s*\?/i.test(where) &&
+      /"id"\s*=\s*\?/i.test(where);
   };
   const operableOwnerLinkRead = (statement) =>
     /FROM\s+"x_user_account_links"/i.test(statement) &&
@@ -1429,9 +1450,10 @@ test("SEC-933: parent SA-034 transfer accounts for both batches and preserves po
 });
 
 
-// SEC-933: pin the transfer read/validation order before considering a
-// consolidated preparation read. A fault in a later read must not supersede
-// an already-determined domain denial. Exercise prepare and raw rejection.
+// SEC-933: pin the staged transfer read/validation order. The actor/staff
+// receipt precedes transfer-input validation; decoded self membership follows
+// it; target operability follows self-confirmation. Later provider faults must
+// not supersede an already-determined domain denial. Exercise prepare/raw paths.
 test("SEC-933: transfer preserves validation precedence over later provider read failures", async () => {
   const approvedLinkRead = (statement) =>
     /FROM\s+"x_user_account_links"/i.test(statement) &&

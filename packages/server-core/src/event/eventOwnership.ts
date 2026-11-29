@@ -875,12 +875,10 @@ export type OwnershipTransferPreparation = {
   actorEligible: boolean;
   from: EventStaffRow | null;
   to: EventStaffRow | null;
-  linkedXIds: string[];
-  targetOperable: boolean;
 };
 
 type OwnershipTransferPreparationQueryRow = {
-  kind: "actor_link" | "source" | "target" | "flags";
+  kind: "source" | "target" | "flags";
   x_user_id: string | null;
   event_id: string | null;
   id: string | null;
@@ -894,14 +892,13 @@ type OwnershipTransferPreparationQueryRow = {
   created_at: number | null;
   updated_at: number | null;
   actor_eligible: number | null;
-  target_operable: number | null;
 };
 
 /**
- * One request-local preflight statement for both SA-034 adapters.
- * It replaces the actor-eligibility, source/target, approved-self-link and
- * target-operability reads; the final audited batch still rechecks every
- * mutable authorization and before-image condition.
+ * One request-local preflight statement returns actor eligibility and the
+ * exact source/target before-images. The decoded self-link lookup deliberately
+ * follows transfer-input validation; target operability follows self-confirmation.
+ * The final audited batch still rechecks every mutable authorization and snapshot.
  */
 export async function prepareOwnershipTransfer(args: {
   db: ServerCoreDb;
@@ -917,14 +914,6 @@ export async function prepareOwnershipTransfer(args: {
   const rows = await ownershipPreparationRead(async () => {
     const result = await args.db.all(sql`
       WITH
-        approved_actor_links AS (
-          SELECT actor_link."x_user_id" AS "x_user_id"
-          FROM "x_user_account_links" AS actor_link
-          INNER JOIN "x_users" AS linked_x
-            ON linked_x."id" = actor_link."x_user_id"
-          WHERE actor_link."auth_user_id" = ${args.actorUserId}
-            AND linked_x."approval_status" = 'approved'
-        ),
         source_row AS (
           SELECT * FROM "event_staff"
           WHERE "event_id" = ${args.eventId}
@@ -940,42 +929,20 @@ export async function prepareOwnershipTransfer(args: {
         transfer_flags AS (
           SELECT
             CASE WHEN ${actorEligibilitySql}
-              THEN 1 ELSE 0 END AS actor_eligible,
-            CASE WHEN EXISTS (
-              SELECT 1
-              FROM "x_user_account_links" AS target_owner_link
-              INNER JOIN "x_users" AS target_x
-                ON target_x."id" = target_owner_link."x_user_id"
-              WHERE target_owner_link."x_user_id" =
-                    (SELECT "x_user_id" FROM target_row)
-                AND target_owner_link."link_role" = 'owner'
-                AND target_x."approval_status" = 'approved'
-              LIMIT 1
-            ) THEN 1 ELSE 0 END AS target_operable
+              THEN 1 ELSE 0 END AS actor_eligible
         )
-      SELECT
-        'actor_link' AS kind, "x_user_id", NULL AS "event_id", NULL AS "id",
-        NULL AS "display_name", NULL AS "permission_preset",
-        NULL AS "custom_permission_keys_json", NULL AS "is_public",
-        NULL AS "public_role_label", NULL AS "approved_by_auth_user_id",
-        NULL AS "approved_at", NULL AS "created_at", NULL AS "updated_at",
-        NULL AS "actor_eligible", NULL AS "target_operable"
-      FROM approved_actor_links
-      UNION ALL
       SELECT
         'source' AS kind, "x_user_id", "event_id", "id", "display_name",
         "permission_preset", "custom_permission_keys_json", "is_public",
         "public_role_label", "approved_by_auth_user_id", "approved_at",
-        "created_at", "updated_at", NULL AS "actor_eligible",
-        NULL AS "target_operable"
+        "created_at", "updated_at", NULL AS "actor_eligible"
       FROM source_row
       UNION ALL
       SELECT
         'target' AS kind, "x_user_id", "event_id", "id", "display_name",
         "permission_preset", "custom_permission_keys_json", "is_public",
         "public_role_label", "approved_by_auth_user_id", "approved_at",
-        "created_at", "updated_at", NULL AS "actor_eligible",
-        NULL AS "target_operable"
+        "created_at", "updated_at", NULL AS "actor_eligible"
       FROM target_row
       UNION ALL
       SELECT
@@ -984,7 +951,7 @@ export async function prepareOwnershipTransfer(args: {
         NULL AS "custom_permission_keys_json", NULL AS "is_public",
         NULL AS "public_role_label", NULL AS "approved_by_auth_user_id",
         NULL AS "approved_at", NULL AS "created_at", NULL AS "updated_at",
-        actor_eligible, target_operable
+        actor_eligible
       FROM transfer_flags
     `);
     return result as unknown as OwnershipTransferPreparationQueryRow[];
@@ -1017,13 +984,8 @@ export async function prepareOwnershipTransfer(args: {
     actorEligible: flags.actor_eligible === 1,
     from: source ? toStaffRow(source) : null,
     to: target ? toStaffRow(target) : null,
-    linkedXIds: Array.from(new Set(rows
-      .filter((row) => row.kind === "actor_link" && row.x_user_id !== null)
-      .map((row) => row.x_user_id as string))),
-    targetOperable: flags.target_operable === 1,
   };
 }
-
 export async function transferEventOwnership(args: {
   db: ServerCoreDb;
   eventId: string;
@@ -1043,8 +1005,6 @@ export async function transferEventOwnership(args: {
 }): Promise<{ transferRunId: string }> {
   let from: EventStaffRow | null;
   let to: EventStaffRow | null;
-  let linkedXIds: string[];
-  let targetOperable: boolean | null = null;
   if (args.preparation) {
     const prepared = args.preparation;
     if (
@@ -1061,11 +1021,9 @@ export async function transferEventOwnership(args: {
     }
     from = prepared.from;
     to = prepared.to;
-    linkedXIds = prepared.linkedXIds;
-    targetOperable = prepared.targetOperable;
   } else {
-    // Direct core callers retain the strict legacy path. Both production
-    // adapters pass a same-request prepared snapshot and avoid these reads.
+    // Direct core callers retain the strict legacy actor-admission and staff
+    // reads. The subsequent self-link and target checks stay after validation.
     await assertActorMayAssignOwner({
       db: args.db, eventId: args.eventId, actorUserId: args.actorUserId,
       isSiteAdmin: args.isSiteAdmin,
@@ -1081,9 +1039,11 @@ export async function transferEventOwnership(args: {
       ));
     from = rows.find((row) => row.id === args.fromStaffId) ?? null;
     to = rows.find((row) => row.id === args.toStaffId) ?? null;
-    linkedXIds = await getApprovedXIdsForUser(args.db, args.actorUserId);
   }
 
+  // Preserve CURRENT's observable precedence: validate transfer input before
+  // resolving decoded self membership, then validate self confirmation before
+  // checking target owner operability.
   assertOwnershipTransferInput({
     eventId: args.eventId,
     from: from ? asOwnershipRow(from) : null,
@@ -1092,6 +1052,7 @@ export async function transferEventOwnership(args: {
     reason: args.reason,
   });
 
+  const linkedXIds = await getApprovedXIdsForUser(args.db, args.actorUserId);
   const actorIsFrom = from
     ? isActorTargetingSelf({ target: asOwnershipRow(from), linkedXIds })
     : false;
@@ -1103,6 +1064,10 @@ export async function transferEventOwnership(args: {
     confirmText: actorIsFrom ? args.selfConfirmText : args.confirmText,
     reason: args.reason,
   });
+
+  const targetOperable = await ownershipPreparationRead(() =>
+    hasOwnerRoleLinkForXUser(args.db, to!.x_user_id));
+  if (!targetOperable) throw new Error(OPERABLE_OWNER_ERROR);
 
   const now = args.now ?? Math.floor(Date.now() / 1000);
   const transferRunId = generateId("ownership-transfer");

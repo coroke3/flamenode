@@ -419,7 +419,7 @@ test("SEC-933: transfer final batch fences revocation of the actor's third-owner
 });
 
 
-test("SEC-933: shared transfer preparation consolidates actor, staff, self-link and target operability into one read", async () => {
+test("SEC-933: transfer preparation combines actor eligibility and staff before-images; later reads follow validation order", async () => {
   const { sqlite, db, stats } = transferWorld();
   try {
     sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_alice', 'admin-1', 'manager', ?, ?)").run(NOW, NOW);
@@ -430,10 +430,8 @@ test("SEC-933: shared transfer preparation consolidates actor, staff, self-link 
     });
     assert.equal(stats.reads - before, 1, "all four transfer preparation facts share one D1 statement");
     assert.equal(preparation.actorEligible, true);
-    assert.deepEqual(preparation.linkedXIds, ["x_alice"]);
     assert.equal(preparation.from?.id, "staff-1");
     assert.equal(preparation.to?.id, "staff-2");
-    assert.equal(preparation.targetOperable, true);
 
     const readsAfterPreparation = stats.reads;
     const receipt = await transferEventOwnership({
@@ -444,7 +442,7 @@ test("SEC-933: shared transfer preparation consolidates actor, staff, self-link 
       preloaded: transferAuditPreloaded,
     });
     assert.ok(receipt.transferRunId);
-    assert.equal(stats.reads - readsAfterPreparation, 0, "valid same-request audit settings and actor snapshots suppress both fallback reads; no transfer preflight read is repeated");
+    assert.equal(stats.reads - readsAfterPreparation, 2, "approved self-link and target-operability checks run only after their corresponding domain validation");
     assert.equal(stats.batches, 1);
     assert.equal(staffRow(sqlite, "staff-1").permission_preset, "manager");
     assert.equal(staffRow(sqlite, "staff-2").permission_preset, "owner");
@@ -452,7 +450,7 @@ test("SEC-933: shared transfer preparation consolidates actor, staff, self-link 
   } finally { sqlite.close(); }
 });
 
-test("SEC-933: prepared transfer retains fail-closed actor and target denials without a second read", async () => {
+test("SEC-933: prepared transfer preserves fail-closed actor and target denials at the correct validation stage", async () => {
   {
     const { sqlite, db, stats } = transferWorld();
     try {
@@ -481,7 +479,6 @@ test("SEC-933: prepared transfer retains fail-closed actor and target denials wi
         actorUserId: "admin-1", isSiteAdmin: false,
       });
       assert.equal(preparation.actorEligible, true);
-      assert.equal(preparation.targetOperable, false);
       const readsAfterPreparation = stats.reads;
       await assert.rejects(
         transferEventOwnership({
@@ -491,7 +488,7 @@ test("SEC-933: prepared transfer retains fail-closed actor and target denials wi
         }),
         error => error.message === "イベント代表者には、承認済みX IDとowner roleのaccount linkが必要です。",
       );
-      assert.equal(stats.reads, readsAfterPreparation);
+      assert.equal(stats.reads - readsAfterPreparation, 2, "self-link and target-operability reads follow validated transfer input");
       assert.equal(stats.batches, 0);
       assert.equal(auditCount(sqlite), 0);
     } finally { sqlite.close(); }
@@ -511,8 +508,8 @@ test("SEC-933: prepared transfer before-images remain protected by the final ato
     });
     const readsAfterPreparation = stats.reads;
     await assert.rejects(transferEventOwnership({ ...transferArgs(db), preparation, preloaded: transferAuditPreloaded }));
-    assert.equal(stats.reads - readsAfterPreparation, 0,
-      "valid same-request audit preloads suppress both fallback reads even when the final CAS rejects; no transfer preflight read is repeated");
+    assert.equal(stats.reads - readsAfterPreparation, 2,
+      "the ordered self-link and target checks still run before the final CAS; valid audit preloads suppress only audit fallback reads");
     assert.equal(stats.batches, 1);
     assert.deepEqual(transferRawSnapshot(sqlite), competing);
     assert.equal(auditCount(sqlite), 0);
