@@ -17,6 +17,7 @@ import {
   armOne,
   assertResponseBytes,
   ENTRY_PAGE_ROWS,
+  MAX_ENTRY_OFFSET,
   jsonBytes,
   loadArmRows,
   MAX_RESPONSE_BYTES,
@@ -93,6 +94,30 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
         params: [user.id, activeXId, activeXId],
       }
     : { sql: "slots.reserved_by_user_id = ?", params: [user.id] };
+
+  // The terminal receipt is a primary-key successor probe after the final emitted ID.
+  // It reuses the current page CTE and excludes the pinned slot event from the accepting list.
+  const terminalProbeSql = offset === MAX_ENTRY_OFFSET
+    ? `
+         UNION ALL
+         SELECT 'acc_terminal' AS k, json_object('more', EXISTS (
+           SELECT 1 FROM events
+           WHERE EXISTS (SELECT 1 FROM go)
+             AND events.visibility_status = 'public'
+             AND (events.entry_start_time IS NOT NULL OR events.entry_end_time IS NOT NULL)
+             AND (events.entry_start_time IS NULL OR events.entry_start_time <= ?)
+             AND (events.entry_end_time IS NULL OR events.entry_end_time > ?)
+             AND (events.start_time IS NULL OR events.end_time IS NULL OR events.end_time > ?)
+             AND events.allow_user_video_event_links = 1
+             AND events.id <> (SELECT id FROM ev)
+             AND events.id > (SELECT id FROM acc ORDER BY id DESC LIMIT 1)
+           ORDER BY events.id
+           LIMIT 1
+         )) AS j
+         WHERE EXISTS (SELECT 1 FROM go)
+      `
+    : "";
+  const terminalProbeBinds = offset === MAX_ENTRY_OFFSET ? [now, now, now] : [];
 
   const stage = stageQuestionArm("opt_ids");
   const questions = customQuestionArm("opt_ids");
@@ -172,9 +197,9 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
          UNION ALL
          ${softwareArms("EXISTS (SELECT 1 FROM go)")}
          UNION ALL
-         ${candidateArms()}`,
+         ${candidateArms()}${terminalProbeSql}`,
       )
-      .bind(slotId, ...owner.params, activeXId, now, now, now, offset, offset, offset),
+      .bind(slotId, ...owner.params, activeXId, now, now, now, offset, offset, offset, ...terminalProbeBinds),
   );
 
   const slot = armOne<SlotRow>(arms, "slot");
@@ -210,6 +235,8 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
   const xIdOptions = approvedXRows(ctx.linkedRows).sort((a, b) => a.x_name.localeCompare(b.x_name, "ja"));
 
   const accepting = armOf<EventOptionRow>(arms, "acc");
+  const terminalMore = offset === MAX_ENTRY_OFFSET &&
+    armOne<{ more: number }>(arms, "acc_terminal")?.more === 1;
   const slotEventOption: EventOptionRow = {
     id: ev.id,
     title: ev.title,
@@ -276,7 +303,8 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
     allOptions,
     MAX_RESPONSE_BYTES - jsonBytes({ ...rest, eventOptions: [], truncated: true, nextOffset: 1000 }),
   );
-  const truncated = accepting.length >= ENTRY_PAGE_ROWS || fit.cut;
+  // A full terminal page is complete only when no eligible non-slot event follows its last ID.
+  const truncated = offset === MAX_ENTRY_OFFSET ? fit.cut || terminalMore : accepting.length >= ENTRY_PAGE_ROWS || fit.cut;
   const slotEventIncluded = fit.items.some((option) => option.id === ev.id);
   if (offset === 0 && !slotEventIncluded) {
     // Do not silently omit the fixed slot event when the byte budget cuts before its ordered position.

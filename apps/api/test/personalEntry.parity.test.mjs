@@ -827,6 +827,65 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("S2 bounds: slotted terminal page excludes the fixed event and distinguishes 999 / 1000 / 1001 accepting events", async () => {
+    const prefix = "sl_lm_";
+    const fixed = "zzzzzz_lm_fixed";
+    const slot = "sl-lm-boundary";
+    const add = (id, index) => insertEvent(id, {
+      allow_user_video_event_links: 1,
+      entry_start_time: NOW - 1000,
+      entry_end_time: NOW + 6000,
+      start_time: NOW + 700_000 + index,
+      end_time: NOW + 800_000 + index,
+    });
+    const assertBudget = (r) => {
+      assert.equal(r.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+      assert.ok(r.stats.maxBinds <= 100);
+      assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
+    };
+    try {
+      const base = sqlite.prepare(`SELECT COUNT(*) AS n FROM events
+        WHERE visibility_status = 'public'
+          AND (entry_start_time IS NOT NULL OR entry_end_time IS NOT NULL)
+          AND (entry_start_time IS NULL OR entry_start_time <= ?)
+          AND (entry_end_time IS NULL OR entry_end_time > ?)
+          AND (start_time IS NULL OR end_time IS NULL OR end_time > ?)
+          AND allow_user_video_event_links = 1`).get(NOW, NOW, NOW).n;
+      assert.ok(base < 999, `seed must stay below the terminal test bound (found ${base})`);
+      add(fixed, 0);
+      sqlite.prepare("INSERT INTO slots (id,event_id,status,reserved_by_user_id,x_user_id,start_time,sort_order) VALUES (?,?,?,?,?,?,?)")
+        .run(slot, fixed, "reserved", "u_alice", "alice_x", NOW + 900_000, 0);
+      for (let i = 0; i < 999 - base; i += 1) add(`${prefix}${String(i).padStart(4, "0")}`, i);
+
+      const at = async () => call(`/api/personal/entry/slotted?slot=${slot}&offset=900`, "tok-alice");
+      const p999 = await at();
+      assert.equal(p999.body.kind, "ready");
+      assert.deepEqual([p999.body.eventOptions.length, p999.body.truncated, p999.body.nextOffset], [99, false, null]);
+      assert.ok(!p999.body.eventOptions.some(o => o.id === fixed));
+      assertBudget(p999);
+
+      // The eligible fixed slot event is a separate pinned item, not an accepting-list row.
+      add(`${prefix}extra999`, 999);
+      const p1000 = await at();
+      assert.equal(p1000.body.kind, "ready");
+      assert.deepEqual([p1000.body.eventOptions.length, p1000.body.truncated, p1000.body.nextOffset], [100, false, null]);
+      assert.ok(!p1000.body.eventOptions.some(o => o.id === fixed));
+      assertBudget(p1000);
+
+      add(`${prefix}extra1000`, 1000);
+      const p1001 = await at();
+      assert.equal(p1001.body.kind, "ready");
+      assert.deepEqual([p1001.body.eventOptions.length, p1001.body.truncated, p1001.body.nextOffset], [100, true, null]);
+      assert.ok(!p1001.body.eventOptions.some(o => o.id === fixed));
+      assertBudget(p1001);
+    } finally {
+      sqlite.prepare("DELETE FROM slots WHERE id = ?").run(slot);
+      sqlite.prepare("DELETE FROM events WHERE id = ?").run(fixed);
+      dropEvents(prefix);
+    }
+  });
+
   test("S2 bounds: a page is cut by bytes so the whole response stays <= 64 KiB; the pages concatenate to everything", async () => {
     try {
       for (let i = 0; i < 30; i += 1) {
