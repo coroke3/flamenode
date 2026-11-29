@@ -1086,14 +1086,6 @@ if (runUnderRootTsx(import.meta.url)) {
         },
       ],
     };
-    const coldPreview = await callHono("POST", "/import", { ...coldBody, dryRun: true });
-    assert.equal(coldPreview.status, 200);
-    contracts.AdminSpreadsheetImportDryRunResponseSchema.parse(coldPreview.body);
-
-    // The preview warms the catalog; reset caches so the apply measurement
-    // includes the cold catalog lookup, just like the slots S3 characterization.
-    resetAllCaches();
-    const beforeCold = { ...honoD1.stats };
     const originalPrepare = honoD1.prepare;
     const combinedSql = [];
     honoD1.prepare = (sql) => {
@@ -1103,6 +1095,14 @@ if (runUnderRootTsx(import.meta.url)) {
       return originalPrepare(sql);
     };
     try {
+      const coldPreview = await callHono("POST", "/import", { ...coldBody, dryRun: true });
+      assert.equal(coldPreview.status, 200);
+      contracts.AdminSpreadsheetImportDryRunResponseSchema.parse(coldPreview.body);
+
+      // The preview warms the catalog; reset caches so the apply measurement
+      // includes the cold catalog lookup, just like the slots S3 characterization.
+      resetAllCaches();
+      const beforeCold = { ...honoD1.stats };
       const coldApply = await callHono("POST", "/import", {
         ...coldBody,
         previewToken: coldPreview.body.previewToken,
@@ -1183,10 +1183,39 @@ if (runUnderRootTsx(import.meta.url)) {
       queue: allQueueRows(honoSqlite),
     });
 
-    for (const invalid of [
-      { id: "chapter-missing-video", video_id: "missing-video", x_user_id: "alice_x" },
-      { id: "chapter-missing-x-user", video_id: "av-pending-1", x_user_id: "missing-x" },
-    ]) {
+    const originalPrepare = honoD1.prepare;
+    let corruptReceipt = false;
+    honoD1.prepare = (sql) => {
+      const statement = originalPrepare(sql);
+      if (!corruptReceipt || !sql.startsWith("WITH requested") ||
+          !sql.includes('FROM "video_chapters"')) return statement;
+      return {
+        ...statement,
+        bind(...params) {
+          const bound = statement.bind(...params);
+          return {
+            ...bound,
+            async all() {
+              const receipt = await bound.all();
+              return {
+                ...receipt,
+                results: receipt.results.map((row) => {
+                  if (row.kind !== "snapshot") return row;
+                  const copy = { ...row };
+                  delete copy.__mig0638_snapshot_id;
+                  return copy;
+                }),
+              };
+            },
+          };
+        },
+      };
+    };
+    try {
+      for (const invalid of [
+        { id: "chapter-missing-video", video_id: "missing-video", x_user_id: "alice_x" },
+        { id: "chapter-missing-x-user", video_id: "av-pending-1", x_user_id: "missing-x" },
+      ]) {
       const body = {
         table: "video_chapters",
         mode: "upsert",
@@ -1230,45 +1259,18 @@ if (runUnderRootTsx(import.meta.url)) {
     const beforeMalformed = snapshot();
     const writesBeforeMalformed = honoD1.stats.writes;
     const batchesBeforeMalformed = honoD1.stats.batches;
-    const originalPrepare = honoD1.prepare;
-    try {
-      honoD1.prepare = (sql) => {
-        const statement = originalPrepare(sql);
-        if (!sql.startsWith("WITH requested") || !sql.includes('FROM "video_chapters"')) {
-          return statement;
-        }
-        return {
-          ...statement,
-          bind(...params) {
-            const bound = statement.bind(...params);
-            return {
-              ...bound,
-              async all() {
-                const receipt = await bound.all();
-                return {
-                  ...receipt,
-                  results: receipt.results.map((row) => {
-                    if (row.kind !== "snapshot") return row;
-                    const copy = { ...row };
-                    delete copy.__mig0638_snapshot_id;
-                    return copy;
-                  }),
-                };
-              },
-            };
-          },
-        };
-      };
-      const malformed = await callHono("POST", "/import", malformedApply);
-      assert.equal(malformed.status, 500);
-      assert.deepEqual(malformed.body, { error: "internal_error" });
-    } finally {
-      honoD1.prepare = originalPrepare;
-    }
+    corruptReceipt = true;
+    const malformed = await callHono("POST", "/import", malformedApply);
+    corruptReceipt = false;
+    assert.equal(malformed.status, 500);
+    assert.deepEqual(malformed.body, { error: "internal_error" });
     assert.deepEqual(snapshot(), beforeMalformed,
       "malformed snapshot receipt must fail before nonce/audit/Queue mutation");
     assert.equal(honoD1.stats.writes, writesBeforeMalformed);
     assert.equal(honoD1.stats.batches, batchesBeforeMalformed);
+    } finally {
+      honoD1.prepare = originalPrepare;
+    }
   });
 
   test("MIG-0638 U01/U02: release lookup rejects malformed receipts before mutation and nonce consumption", async () => {
