@@ -122,7 +122,7 @@ export interface XRow {
 
 export interface EditData {
   video: VideoRow | null;
-  /** video_events.event_id ordered by event_id (MAX_EDIT_EVENTS + 1 includes the overflow sentinel). */
+  /** video_events.event_id ordered by event_id (edit scope has MAX_EDIT_EVENTS + 1 sentinel; other scopes stay at MAX_EDIT_EVENTS). */
   videoEventIds: string[];
   /** titles for the primary event and bounded attached-event set, returned in id order. */
   eventTitles: Map<string, string>;
@@ -161,15 +161,18 @@ export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): 
   const videoExists = " AND EXISTS (SELECT 1 FROM v)";
   // Form-options evaluates access only; never serialize unrelated user-authored video fields.
   const selectedVideoColumns = scope === "form" ? FORM_VIDEO_COLUMNS : VIDEO_COLUMNS;
+  // Only the edit-page DTO needs an attached-event overflow sentinel. Form-options has its own att_probe receipt;
+  // keeping its access projection at 100 preserves the existing continuation readScope contract.
+  const eventRowsLimit = scope === "edit" ? MAX_EDIT_EVENTS + 1 : MAX_EDIT_EVENTS;
+  const eventTitleSelection = scope === "edit"
+    ? "SELECT id, title FROM events WHERE id IN (SELECT event_id FROM ev) ORDER BY CASE WHEN id = (SELECT primary_event_id FROM v) THEN 0 ELSE 1 END, id LIMIT " + (MAX_EDIT_EVENTS + 1)
+    : "SELECT id, title FROM events WHERE id IN (SELECT event_id FROM ev) ORDER BY id LIMIT " + MAX_EDIT_EVENTS;
   const arms: Array<[string, string]> = [
     ['video', `SELECT 'video' AS k, json_object(${col("v", selectedVideoColumns)}) AS j FROM v`],
     // video_events in storage key order (CURRENT has no ORDER BY; event_id makes the kept rows deterministic).
     ['vevent', `SELECT 'vevent' AS k, json_object('id', q.event_id) AS j FROM (
-       SELECT event_id FROM video_events WHERE video_id = ?1 ORDER BY event_id LIMIT ${MAX_EDIT_EVENTS + 1}) q`],
-    ['etitle', `SELECT 'etitle' AS k, json_object('id', q.id, 'title', q.title) AS j FROM (
-       SELECT id, title FROM events WHERE id IN (SELECT event_id FROM ev)
-       ORDER BY CASE WHEN id = (SELECT primary_event_id FROM v) THEN 0 ELSE 1 END, id
-       LIMIT ${MAX_EDIT_EVENTS + 1}) q`],
+       SELECT event_id FROM video_events WHERE video_id = ?1 ORDER BY event_id LIMIT ${eventRowsLimit}) q`],
+    ['etitle', `SELECT 'etitle' AS k, json_object('id', q.id, 'title', q.title) AS j FROM (${eventTitleSelection}) q`],
     ['member', `SELECT 'member' AS k, json_object(${col("q", ["x_user_id", "name", "role", "comment", "can_edit", "is_public_member"])}) AS j FROM (
        SELECT x_user_id, name, role, comment, can_edit, is_public_member FROM video_members
        WHERE video_id = ?1 AND is_public_member = 1 ORDER BY order_index, rowid LIMIT ${MAX_EDIT_MEMBERS + 1}) q`],
