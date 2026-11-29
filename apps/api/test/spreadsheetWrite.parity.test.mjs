@@ -1200,7 +1200,7 @@ if (runUnderRootTsx(import.meta.url)) {
                 ...receipt,
                 results: receipt.results.map((row) => {
                   const copy = { ...row };
-                  delete copy["__mig0638$video_chapters$fk_0_values_json"];
+                  delete copy["__mig0638_video_chapters_fk_0_values_json"];
                   return copy;
                 }),
               };
