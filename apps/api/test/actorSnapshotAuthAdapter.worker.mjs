@@ -48,6 +48,10 @@ async function initialize(db) {
     "CREATE TABLE IF NOT EXISTS system_settings (id TEXT PRIMARY KEY, operation_mode TEXT, disabled_features_json TEXT, cost_guard_exception_until INTEGER, cost_guard_exception_features_json TEXT, audit_normal_retention_days INTEGER NOT NULL DEFAULT 30, audit_restorable_retention_days INTEGER NOT NULL DEFAULT 180, audit_long_retention_days INTEGER NOT NULL DEFAULT 365, audit_max_payload_bytes INTEGER NOT NULL DEFAULT 120000, audit_compact_after_days INTEGER NOT NULL DEFAULT 30)",
     "INSERT OR IGNORE INTO system_settings (id, operation_mode) VALUES ('default', 'normal')",
     "CREATE TABLE IF NOT EXISTS audit_logs (id TEXT PRIMARY KEY, table_name TEXT NOT NULL, target_id TEXT NOT NULL, operation TEXT NOT NULL, before_json TEXT, after_json TEXT, changed_keys_json TEXT, inverse_patch_json TEXT, actor_user_id TEXT NOT NULL, actor_x_user_id TEXT, actor_snapshot_json TEXT, reason TEXT, context TEXT, retention_class TEXT NOT NULL DEFAULT 'normal', restore_strategy TEXT NOT NULL DEFAULT 'none', restore_status TEXT NOT NULL DEFAULT 'not_restorable', restore_unavailable_reason_code TEXT, restore_unavailable_message TEXT, payload_size_bytes INTEGER NOT NULL DEFAULT 0, expires_at INTEGER, created_at INTEGER NOT NULL DEFAULT (unixepoch()))",
+    "CREATE TABLE IF NOT EXISTS event_staff (id TEXT PRIMARY KEY, x_user_id TEXT, permission_preset TEXT)",
+    "CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, creator_x_user_id TEXT)",
+    "CREATE TABLE IF NOT EXISTS slots (id TEXT PRIMARY KEY, x_user_id TEXT, reserved_by_user_id TEXT, status TEXT)",
+    "CREATE TABLE IF NOT EXISTS x_identity_requests (id TEXT PRIMARY KEY, status TEXT, request_type TEXT, requested_by_auth_user_id TEXT, source_x_user_id TEXT, target_x_user_id TEXT)",
     'CREATE UNIQUE INDEX IF NOT EXISTS u04ar_user_discord_id_unique ON "user" ("discord_id")',
     "CREATE TABLE IF NOT EXISTS u04ar_link_audit (id TEXT PRIMARY KEY, target_id TEXT NOT NULL, actor_user_id TEXT NOT NULL, before_discord_id TEXT, after_discord_id TEXT)",
     "CREATE TABLE IF NOT EXISTS u04ar_link_assertion (id TEXT PRIMARY KEY CHECK (id = 'discord-link-updated'))",
@@ -191,7 +195,7 @@ async function probeDiscordLink(rawDb) {
 }
 async function probeActiveX(rawDb) {
   const userId = "u04ar-active-x-user";
-  const xId = "u04ar-active-x";
+  const xId = "u04ar_active_x";
   await run(rawDb,
     'INSERT INTO "user" (id,name,email,image,discord_id,role,is_tos_accepted) VALUES (?,?,?,?,?,?,1)',
     [userId, "Active User", "active-x@example.test", "avatar-active.png", "discord-active", "user"]);
@@ -310,7 +314,112 @@ async function probeActiveX(rawDb) {
   ) {
     throw new Error("U04AT_ACTIVE_X_HISTORY_OR_AUDIT_MISMATCH");
   }
-  return receipt;
+  const unlinkResponse = await app.request("/api/xid/" + xId, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json", Origin: "https://flamenode.test" },
+    body: JSON.stringify({ x_user_id: xId, confirm: "DELETE " + xId }),
+  }, { DB: rawDb, NEXT_PUBLIC_SITE_URL: "https://flamenode.test" });
+  const unlinkBody = await unlinkResponse.json();
+  const afterUnlink = await one(rawDb,
+    'SELECT actor_snapshot_version AS version, active_x_user_id FROM "user" WHERE id=?',
+    [userId]);
+  const linkCount = Number((await one(rawDb,
+    "SELECT COUNT(*) AS count FROM x_user_account_links WHERE auth_user_id=? AND x_user_id=?",
+    [userId, xId])).count);
+  const userAuditRows = await all(rawDb,
+    "SELECT table_name,target_id,operation,actor_x_user_id,before_json,after_json,actor_snapshot_json FROM audit_logs WHERE table_name='user' AND target_id=?",
+    [userId]);
+  const linkAuditRow = await one(rawDb,
+    "SELECT table_name,target_id,operation,actor_x_user_id,before_json,after_json FROM audit_logs WHERE table_name='x_user_account_links' AND operation='DELETE' LIMIT 1");
+  if (!linkAuditRow) throw new Error("U04AU_LINK_DELETE_AUDIT_MISSING");
+  const userUnlinkAudit = userAuditRows.find(row => {
+    const beforeRow = JSON.parse(row.before_json);
+    const afterRow = JSON.parse(row.after_json);
+    return beforeRow.active_x_user_id === xId && afterRow.active_x_user_id === null;
+  });
+  if (!userUnlinkAudit) throw new Error("U04AU_USER_CLEAR_AUDIT_MISSING");
+  const userUnlinkBefore = JSON.parse(userUnlinkAudit.before_json);
+  const userUnlinkAfter = JSON.parse(userUnlinkAudit.after_json);
+  const userUnlinkActorSnapshot = JSON.parse(userUnlinkAudit.actor_snapshot_json);
+  const linkAuditBefore = JSON.parse(linkAuditRow.before_json);
+  const historyAfterUnlink = await all(rawDb,
+    "SELECT version,active_x_user_id,operation FROM u04ar_user_history WHERE id=? ORDER BY version",
+    [userId]);
+
+  const secondUnlinkResponse = await app.request("/api/xid/" + xId, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json", Origin: "https://flamenode.test" },
+    body: JSON.stringify({ x_user_id: xId, confirm: "DELETE " + xId }),
+  }, { DB: rawDb, NEXT_PUBLIC_SITE_URL: "https://flamenode.test" });
+  const secondUnlinkBody = await secondUnlinkResponse.json();
+  const afterSecondUnlink = await one(rawDb,
+    'SELECT actor_snapshot_version AS version, active_x_user_id FROM "user" WHERE id=?',
+    [userId]);
+  const totalAuditCount = Number((await one(rawDb,
+    "SELECT COUNT(*) AS count FROM audit_logs")).count);
+  const unlinkReceipt = {
+    firstStatus: unlinkResponse.status,
+    firstBody: unlinkBody,
+    afterVersion: Number(afterUnlink.version),
+    afterActiveX: afterUnlink.active_x_user_id,
+    linkCount,
+    secondStatus: secondUnlinkResponse.status,
+    secondBody: secondUnlinkBody,
+    secondVersion: Number(afterSecondUnlink.version),
+    auditCount: totalAuditCount,
+    audit: {
+      userAuditCount: userAuditRows.length,
+      userBeforeActiveX: userUnlinkBefore.active_x_user_id ?? null,
+      userAfterActiveX: userUnlinkAfter.active_x_user_id ?? null,
+      userActorXId: userUnlinkAudit.actor_x_user_id,
+      userOperation: userUnlinkAudit.operation,
+      userActorSnapshot: userUnlinkActorSnapshot,
+      linkAudit: {
+        table_name: linkAuditRow.table_name,
+        operation: linkAuditRow.operation,
+        actor_x_user_id: linkAuditRow.actor_x_user_id,
+        beforeLinkRole: linkAuditBefore.link_role,
+        afterJson: linkAuditRow.after_json,
+      },
+    },
+    history: historyAfterUnlink.map(row => ({
+      version: Number(row.version),
+      active_x_user_id: row.active_x_user_id,
+      operation: row.operation,
+    })),
+  };
+  if (
+    unlinkResponse.status !== 200 ||
+    unlinkBody?.ok !== true ||
+    Number(afterUnlink.version) !== Number(after.version) + 1 ||
+    afterUnlink.active_x_user_id !== null ||
+    linkCount !== 0 ||
+    secondUnlinkResponse.status !== 403 ||
+    secondUnlinkBody?.ok !== false ||
+    Number(afterSecondUnlink.version) !== Number(afterUnlink.version) ||
+    totalAuditCount !== 3 ||
+    userAuditRows.length !== 2 ||
+    userUnlinkAudit.operation !== "UPDATE" ||
+    userUnlinkAudit.actor_x_user_id !== xId ||
+    userUnlinkBefore.active_x_user_id !== xId ||
+    userUnlinkAfter.active_x_user_id !== null ||
+    userUnlinkActorSnapshot.x_user_id !== xId ||
+    userUnlinkActorSnapshot.x_name !== "Active X" ||
+    userUnlinkActorSnapshot.icon_url !== "avatar-active.png" ||
+    linkAuditRow.table_name !== "x_user_account_links" ||
+    linkAuditRow.operation !== "DELETE" ||
+    linkAuditRow.actor_x_user_id !== xId ||
+    linkAuditBefore.link_role !== "owner" ||
+    linkAuditRow.after_json !== null ||
+    historyAfterUnlink.length !== 3 ||
+    Number(historyAfterUnlink[2].version) !== Number(afterUnlink.version) ||
+    historyAfterUnlink[2].active_x_user_id !== null ||
+    historyAfterUnlink[2].operation !== "UPDATE"
+  ) {
+    throw new Error("U04AU_ACTIVE_X_UNLINK_HISTORY_OR_AUDIT_MISMATCH");
+  }
+
+  return { ...receipt, unlink: unlinkReceipt };
 }
 
 async function probe(db) {

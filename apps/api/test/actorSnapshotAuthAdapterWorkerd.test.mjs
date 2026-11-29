@@ -35,7 +35,7 @@ function stopTree(child) {
   });
 }
 
-test("U04AR/U04AS/U04AT: actual Auth.js adapter, Discord-link and Hono Active X actor history on local Workerd/D1", { timeout:120_000 }, async () => {
+test("U04AR/U04AS/U04AT/U04AU: actual Auth.js adapter, Discord-link and Hono Active X actor history on local Workerd/D1", { timeout:120_000 }, async () => {
   const wranglerBin = path.join(REPO_ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
   assert.ok(fs.existsSync(wranglerBin), "wrangler CLI missing from root node_modules");
   const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -149,7 +149,7 @@ test("U04AR/U04AS/U04AT: actual Auth.js adapter, Discord-link and Hono Active X 
     assert.equal(body.activeX.firstStatus, 200);
     assert.deepEqual(body.activeX.firstBody, { ok: true, message: "アクティブ X ID を切り替えました。" });
     assert.equal(body.activeX.afterVersion, body.activeX.beforeVersion + 1);
-    assert.equal(body.activeX.afterActiveX, "u04ar-active-x");
+    assert.equal(body.activeX.afterActiveX, "u04ar_active_x");
     assert.equal(body.activeX.secondStatus, 200);
     assert.deepEqual(body.activeX.secondBody, { ok: true, message: "すでにこの X ID がアクティブです。" });
     assert.equal(body.activeX.secondVersion, body.activeX.afterVersion);
@@ -158,9 +158,9 @@ test("U04AR/U04AS/U04AT: actual Auth.js adapter, Discord-link and Hono Active X 
       table_name: "user",
       target_id: "u04ar-active-x-user",
       operation: "UPDATE",
-      actor_x_user_id: "u04ar-active-x",
+      actor_x_user_id: "u04ar_active_x",
       beforeActiveX: null,
-      afterActiveX: "u04ar-active-x",
+      afterActiveX: "u04ar_active_x",
       actorSnapshot: {
         discord_id: "discord-active",
         discord_name: "Active User",
@@ -171,7 +171,42 @@ test("U04AR/U04AS/U04AT: actual Auth.js adapter, Discord-link and Hono Active X 
     });
     assert.deepEqual(body.activeX.history, [
       { version: body.activeX.beforeVersion, active_x_user_id: null, operation: "INSERT" },
-      { version: body.activeX.afterVersion, active_x_user_id: "u04ar-active-x", operation: "UPDATE" },
+      { version: body.activeX.afterVersion, active_x_user_id: "u04ar_active_x", operation: "UPDATE" },
+    ]);
+    assert.equal(body.activeX.unlink.firstStatus, 200);
+    assert.equal(body.activeX.unlink.firstBody.ok, true);
+    assert.equal(body.activeX.unlink.afterVersion, body.activeX.afterVersion + 1);
+    assert.equal(body.activeX.unlink.afterActiveX, null);
+    assert.equal(body.activeX.unlink.linkCount, 0);
+    assert.equal(body.activeX.unlink.secondStatus, 403);
+    assert.equal(body.activeX.unlink.secondBody.ok, false);
+    assert.equal(body.activeX.unlink.secondVersion, body.activeX.unlink.afterVersion);
+    assert.equal(body.activeX.unlink.auditCount, 3);
+    assert.deepEqual(body.activeX.unlink.audit, {
+      userAuditCount: 2,
+      userBeforeActiveX: "u04ar_active_x",
+      userAfterActiveX: null,
+      userActorXId: "u04ar_active_x",
+      userOperation: "UPDATE",
+      userActorSnapshot: {
+        discord_id: "discord-active",
+        discord_name: "Active User",
+        x_user_id: "u04ar_active_x",
+        x_name: "Active X",
+        icon_url: "avatar-active.png",
+      },
+      linkAudit: {
+        table_name: "x_user_account_links",
+        operation: "DELETE",
+        actor_x_user_id: "u04ar_active_x",
+        beforeLinkRole: "owner",
+        afterJson: null,
+      },
+    });
+    assert.deepEqual(body.activeX.unlink.history, [
+      { version: body.activeX.beforeVersion, active_x_user_id: null, operation: "INSERT" },
+      { version: body.activeX.afterVersion, active_x_user_id: "u04ar_active_x", operation: "UPDATE" },
+      { version: body.activeX.unlink.afterVersion, active_x_user_id: null, operation: "UPDATE" },
     ]);
     assert.equal(body.productionRowsScanned, 0);
   } finally {
