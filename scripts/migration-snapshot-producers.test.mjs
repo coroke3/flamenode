@@ -410,6 +410,13 @@ test("C' parity: batched read-only producer output is byte-identical to the CURR
 test("MIG-0509 T01: D1 REST CLI reads only SELECTs and emits byte-identical snapshots with 200 statement budget", async (t) => {
   const { isReadOnlyStatement } = await import("../apps/site/scripts/readPublicData.ts");
   const sqlite=migrated(); seed(sqlite);
+  const scratch=migrated(), localQueries=[];
+  const insertFence=sqlite.prepare("INSERT INTO public_visibility_fences (entity_type,entity_id,fence_token,state,updated_at) VALUES (?,?,?,?,?)");
+  insertFence.run("x_user","creator_a","fixture-pending","release_pending",NOW-1);
+  insertFence.run("x_user","banned_c","fixture-rejected","release_pending",NOW-1);
+  insertFence.run("x_user","creator_b","fixture-blocked","blocked",NOW-1);
+  const fenceRows=()=>sqlite.prepare("SELECT * FROM public_visibility_fences ORDER BY entity_type,entity_id").all();
+  const beforeFences=fenceRows();
   const out=fs.mkdtempSync(path.join(os.tmpdir(),"mig0509-d1-api-"));
   const trendingFile=path.join(out,"trending.json");fs.writeFileSync(trendingFile,JSON.stringify(TRENDING));
   const secret="fixture-secret-never-log";
@@ -465,7 +472,7 @@ test("MIG-0509 T01: D1 REST CLI reads only SELECTs and emits byte-identical snap
     assert.ok(queries.length>0&&queries.length<=200,"read-only D1 budget exceeded");
     assert.equal(cli.report.d1Statements,queries.length);
     assert.equal(logs.join("\\n").includes(secret),false,"token leaked into logs");
-    const baseline=await produceSnapshots({db:recordingReadOnly(sqlite,direct),mode:"batched",generation:"gen-1",nowSec:NOW,trending:TRENDING});
+    const baseline=await produceSnapshots({db:recordingReadOnly(sqlite,direct),scratch:d1(scratch,localQueries),mode:"batched",generation:"gen-1",nowSec:NOW,trending:TRENDING});
     assert.equal(baseline.report.d1Statements,direct.length);
     // Compare the exact raw SQL + bind values, retaining multiplicity but not
     // Promise.all completion order. Do not normalize SQL text or admit a
@@ -484,6 +491,16 @@ test("MIG-0509 T01: D1 REST CLI reads only SELECTs and emits byte-identical snap
     const profiles=queries.filter(({sql})=>sql.includes("MAX(CASE WHEN display_rank = 1 THEN x_name END)"));
     assert.deepEqual([registered.length,aggregates.length,profiles.length],[3,3,1],"pickup fallback and artifact-hit dispatch");
     for (const q of [...registered,...aggregates,...profiles]) assert.deepEqual(q.params,[]);
+    const pending=queries.filter(({sql})=>sql.includes("SELECT f.entity_id")&&sql.includes("FROM public_visibility_fences AS f"));
+    const fenceReads=queries.filter(({sql})=>sql.includes("SELECT fence_token, state, updated_at")&&sql.includes("FROM public_visibility_fences"));
+    const approvals=queries.filter(({sql})=>sql.includes("SELECT approval_status")&&sql.includes("FROM x_users WHERE LOWER(id) = LOWER(?)"));
+    assert.deepEqual(pending.map(q=>q.params),[[]]);
+    assert.deepEqual(fenceReads.map(q=>q.params),[["x_user","creator_a"]]);
+    assert.deepEqual(approvals.map(q=>q.params),[["creator_a"]]);
+    const artifactReads=localQueries.filter(sql=>sql.includes("SELECT target_type, generated_at")&&sql.includes("target_type = 'users_index' AND target_id = 'global'"));
+    assert.equal(artifactReads.length,1,"release artifact check must be local");
+    assert.ok(!localQueries.some(sql=>/^\s*UPDATE public_visibility_fences\b/i.test(sql)),"fresh tracking scratch cannot release a user fence");
+    assert.deepEqual(fenceRows(),beforeFences,"build changed source visibility fences");
     // Keep a per-build raw-family inventory, including repeated dispatches.
     // The inventory is evidence for #558 U01, not a runtime allowlist.
     const families=new Map();
@@ -507,8 +524,56 @@ test("MIG-0509 T01: D1 REST CLI reads only SELECTs and emits byte-identical snap
     assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n,sourceChanges);
     assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check,"ok");
   } finally {
+    scratch.close();
     sqlite.close();
     fs.rmSync(out,{recursive:true,force:true});
+  }
+});
+
+test("MIG-0509 regression: pending visibility fences exhaust the REST budget before publishing snapshots", async () => {
+  const { isReadOnlyStatement } = await import("../apps/site/scripts/readPublicData.ts");
+  const sqlite=migrated();
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"mig0509-fence-budget-"));
+  const out=path.join(root,"snapshots");
+  try {
+    seed(sqlite);
+    const user=sqlite.prepare("INSERT INTO x_users (id,x_name,approval_status) VALUES (?,?,?)");
+    const fence=sqlite.prepare("INSERT INTO public_visibility_fences (entity_type,entity_id,fence_token,state,updated_at) VALUES (?,?,?,?,?)");
+    for(let i=0;i<100;i++) {
+      const id="budget_"+String(i).padStart(3,"0");
+      user.run(id,id,["approved","pending","imported"][i%3]);
+      fence.run("x_user",id,"fixture-"+i,"release_pending",NOW-1);
+    }
+    const before=sqlite.prepare("SELECT * FROM public_visibility_fences ORDER BY entity_type,entity_id").all();
+    const changes=sqlite.prepare("SELECT total_changes() AS n").get().n;
+    const sends=[];
+    let pendingRows=null;
+    const fetchFn=async (_url,init)=>{
+      assert.equal(init.method,"POST");
+      const {sql,params}=JSON.parse(init.body);
+      assert.ok(isReadOnlyStatement(sql));
+      assert.doesNotMatch(sql,/static_artifacts|static_rebuild_queue/i);
+      assert.ok(params.length<=100);
+      sends.push({sql,params});
+      const results=sqlite.prepare(sql).all(...params);
+      if(sql.includes("SELECT f.entity_id")&&sql.includes("FROM public_visibility_fences AS f")) pendingRows=results.length;
+      return new Response(JSON.stringify({success:true,result:[{success:true,results}]}),{status:200});
+    };
+    await assert.rejects(snapshotMain(["--d1-api","--out",out,"--generation","fence-budget","--now",String(NOW)],{
+      env:{CLOUDFLARE_ACCOUNT_ID:"a".repeat(32),FLAMENODE_D1_DATABASE_ID:"b".repeat(32),FLAMENODE_D1_READ_TOKEN:"fixture-token"},
+      fetchFn,quiet:true,
+    }),/read-only reader: request budget of 200 statements exceeded|D1 API mode exceeded 200 statements/);
+    assert.equal(pendingRows,100,"must reach the conditional pending-fence loop");
+    assert.equal(sends.length,200,"no HTTP dispatch after budget exhaustion");
+    assert.ok(sends.some(({sql})=>sql.includes("SELECT fence_token, state, updated_at")));
+    assert.ok(/SELECT (?:fence_token, state, updated_at|approval_status|target_type, generated_at)/.test(sends.at(-1).sql),"budget must be exhausted inside the fence loop");
+    assert.equal(fs.existsSync(out),false,"failed generation must not publish a partial snapshot directory");
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n,changes);
+    assert.deepEqual(sqlite.prepare("SELECT * FROM public_visibility_fences ORDER BY entity_type,entity_id").all(),before);
+    assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check,"ok");
+  } finally {
+    sqlite.close();
+    fs.rmSync(root,{recursive:true,force:true});
   }
 });
 
