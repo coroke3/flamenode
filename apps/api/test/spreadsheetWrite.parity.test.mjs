@@ -1120,7 +1120,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(combinedSql.length, 1);
       assert.match(combinedSql[0], /fk_0 AS/);
       assert.match(combinedSql[0], /fk_1 AS/);
-      assert.match(combinedSql[0], /FROM "video_chapters"/);
+      assert.match(combinedSql[0], /JOIN "video_chapters"/);
       assert.match(combinedSql[0], /FROM "videos"/);
       assert.match(combinedSql[0], /FROM "x_users"/);
 
