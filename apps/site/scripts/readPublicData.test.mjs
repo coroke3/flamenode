@@ -780,6 +780,46 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     }
   });
 
+  it("SEC-558: D1 transport refuses redirects without spending another statement", async () => {
+    // Use the independently catalogued group query in both reader modes.
+    const sql = `SELECT id, slug, name, description, group_type, icon_url, accent_color, sort_order
+       FROM event_groups
+       WHERE visibility_status = 'public'
+       ORDER BY sort_order ASC, name ASC
+       LIMIT ?`;
+    for (const fixedEventsIndex of [false, true]) {
+      for (const rejectFetch of [false, true]) {
+        const calls = [];
+        const reader = MIGRATED.openD1HttpReader({
+          accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN,
+          fixedEventsIndex, maxStatements: 1,
+          fetchFn: async (url, init) => {
+            calls.push({ url, init });
+            if (rejectFetch) throw new Error(`redirect refused: ${TOKEN}`);
+            return new Response(JSON.stringify({ success: true, result: [{ success: true, results: [] }] }));
+          },
+        });
+        const read = () => reader.db.prepare(sql).bind(50).all();
+        if (rejectFetch) {
+          await assert.rejects(read(), (error) => error.message === "D1 API request failed (network or timeout)");
+        } else {
+          assert.deepEqual(await read(), { results: [] });
+        }
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].url, `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/d1/database/${DATABASE}/query`);
+        assert.equal(calls[0].init.method, "POST");
+        assert.equal(calls[0].init.redirect, "error");
+        assert.equal(calls[0].init.headers.Authorization, `Bearer ${TOKEN}`);
+        assert.deepEqual(JSON.parse(calls[0].init.body), { sql, params: [50] });
+        assert.ok(calls[0].init.signal instanceof AbortSignal);
+        assert.equal(reader.statements(), 1);
+        await assert.rejects(read(), /exceeded 1 statements/);
+        assert.equal(calls.length, 1);
+        assert.equal(reader.statements(), 1);
+      }
+    }
+  });
+
   it("SEC-558: fixed standalone events-index SQL and bind admission covers all source-generated shapes", async () => {
     const catalog = new Map();
     const rows = (n) => Array.from({ length: n }, (_, i) => ({ id: i === 0 ? "_legacy-日本" : "id-" + i }));

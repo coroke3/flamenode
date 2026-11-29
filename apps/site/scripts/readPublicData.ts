@@ -670,6 +670,7 @@ export function openD1HttpReader(options: {
       try {
         response = await fetchFn(url, {
           method: "POST",
+          redirect: "error",
           headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
           body: JSON.stringify({ sql, params }),
           signal: AbortSignal.timeout(D1_HTTP_TIMEOUT_MS),
