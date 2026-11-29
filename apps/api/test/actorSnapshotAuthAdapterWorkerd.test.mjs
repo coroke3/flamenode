@@ -1,0 +1,121 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+
+async function freePort() {
+  const server = net.createServer();
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  const port = address.port;
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+function stopTree(child) {
+  if (!child || child.exitCode !== null) return Promise.resolve();
+  return new Promise(resolve => {
+    child.once("exit", resolve);
+    if (process.platform === "win32") {
+      spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio:"ignore" });
+    } else {
+      child.kill("SIGTERM");
+    }
+    setTimeout(() => {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      resolve();
+    }, 2500);
+  });
+}
+
+test("U04AR: actual unmounted Auth.js DrizzleAdapter create/update/delete lifecycle on local Workerd/D1", { timeout:120_000 }, async () => {
+  const wranglerBin = path.join(REPO_ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
+  assert.ok(fs.existsSync(wranglerBin), "wrangler CLI missing from root node_modules");
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const workDir = fs.mkdtempSync(path.join(testDir, ".u04ar-auth-adapter-"));
+  const stateDir = path.join(workDir, "state");
+  const configPath = path.join(workDir, "wrangler.toml");
+  const port = await freePort();
+  const base = "http://127.0.0.1:" + port;
+  fs.writeFileSync(configPath, [
+    'name = "flamenode-u04ar-auth-adapter"',
+    'main = "../actorSnapshotAuthAdapter.worker.mjs"',
+    'compatibility_date = "2026-07-21"',
+    'compatibility_flags = ["nodejs_compat"]',
+    "workers_dev = false",
+    "",
+    "[[d1_databases]]",
+    'binding = "DB"',
+    'database_name = "u04ar-auth-adapter"',
+    'database_id = "00000000-0000-0000-0000-000000000000"',
+    "",
+  ].join("\n"));
+  let log = "";
+  const child = spawn(process.execPath, [
+    wranglerBin, "dev", "--local", "--config", configPath,
+    "--persist-to", stateDir, "--port", String(port), "--ip", "127.0.0.1",
+  ], {
+    cwd: REPO_ROOT,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
+  });
+  child.stdout.on("data", chunk => { log += chunk.toString(); });
+  child.stderr.on("data", chunk => { log += chunk.toString(); });
+  try {
+    const deadline = Date.now() + 60_000;
+    let ready = false;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) break;
+      try {
+        const response = await fetch(base + "/health");
+        if (response.ok) { ready = true; break; }
+      } catch {}
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    assert.ok(ready, "wrangler dev did not start: " + log.slice(-2500));
+    const response = await fetch(base + "/probe");
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    assert.equal(body.actualAuthJsAdapterFactory, true);
+    assert.equal(body.adapterVersion, "1.11.3");
+    assert.equal(body.inheritedUpdateDeleteMethods, true);
+    assert.deepEqual(body.checkpoints, {
+      afterCreate: 1,
+      afterNameUpdate: 2,
+      afterEmailOnly: 2,
+      afterImageUpdate: 3,
+      afterDeleteSequence: 4,
+      afterDeleteUserExists: false,
+      afterRecreate: 5,
+      afterRestrictedDeleteAttempt: { sequence:6, history:6, user:1 },
+      afterRestrictedDelete: 7,
+    });
+    assert.deepEqual(body.cascadeAfterDelete, { accounts:0, sessions:0, history:4 });
+    assert.equal(body.restrictedDeleteRejected, true);
+    assert.deepEqual(body.beforeRestrictedDelete, body.checkpoints.afterRestrictedDeleteAttempt);
+    assert.deepEqual(body.oldHistory, { version:1, name:"Created", image:"avatar-v1", operation:"INSERT" });
+    assert.deepEqual(body.history.map(row => ({
+      version:row.version, id:row.id, name:row.name, image:row.image, operation:row.operation,
+    })), [
+      { version:1, id:"u04ar-user", name:"Created", image:"avatar-v1", operation:"INSERT" },
+      { version:2, id:"u04ar-user", name:"Renamed", image:"avatar-v1", operation:"UPDATE" },
+      { version:3, id:"u04ar-user", name:"Renamed", image:"avatar-v2", operation:"UPDATE" },
+      { version:4, id:"u04ar-user", name:"Renamed", image:"avatar-v2", operation:"DELETE" },
+      { version:5, id:"u04ar-user", name:"Recreated", image:"avatar-v3", operation:"INSERT" },
+      { version:6, id:"u04ar-restricted", name:"Restricted", image:null, operation:"INSERT" },
+      { version:7, id:"u04ar-restricted", name:"Restricted", image:null, operation:"DELETE" },
+    ]);
+    assert.equal(body.finalSequence, 7);
+    assert.equal(body.productionRowsScanned, 0);
+  } finally {
+    await stopTree(child);
+    try { fs.rmSync(workDir, { recursive:true, force:true, maxRetries:20, retryDelay:300 }); } catch {}
+  }
+});
