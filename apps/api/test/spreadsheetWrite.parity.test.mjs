@@ -1386,7 +1386,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(inserted.sync_status, "pending");
       assert.equal(inserted.view_count, 20);
       assert.equal(inserted.youtube_privacy_status, "public");
-      assert.equal(allAudits(honoSqlite).length, beforeAudits.length + 2);
+      assert.equal(allAudits(honoSqlite).length, beforeAudits.length + 3);
       const queuePairs = new Set(allQueueRows(honoSqlite).map(row => row.target_type + ":" + row.target_id));
       assert.ok(queuePairs.has("video:av-pending-1"));
       assert.ok(queuePairs.has("video:av-pending-2"));
