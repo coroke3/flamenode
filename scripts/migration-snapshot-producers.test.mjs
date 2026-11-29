@@ -885,6 +885,56 @@ test("MIG-0509 regression: batched public index event and global list have disti
   }
 });
 
+test("MIG-0509 regression: direct oracle explicitly rejects legacy index collisions", async () => {
+  for (const variant of ["prior-user", "prior-event", "registered-user", "orphan-user", "public-event"]) {
+    const sqlite = migrated();
+    try {
+      seed(sqlite);
+      const prior = variant.startsWith("prior-");
+      if (prior) {
+        const user = variant === "prior-user";
+        sqlite.prepare("INSERT INTO static_artifacts (id, target_type, target_id, object_key, content_hash, schema_version, generated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+          .run("prior-collision", user ? "user" : "event", "index", user ? "users/index.json" : "events/index.json", "prior-hash", 1, NOW - 10);
+      } else if (variant === "registered-user") {
+        sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status, profile_text) VALUES ('index', 'Index creator', 'approved', 'Public profile')").run();
+      } else if (variant === "orphan-user") {
+        // CURRENT explicitly projects legacy orphan primary creators. Keep
+        // this synthetic FK exception local to the disposable fixture.
+        sqlite.exec("PRAGMA foreign_keys = OFF");
+        try {
+          sqlite.prepare("INSERT INTO videos (id, title, youtube_video_id, creator_display_name, creator_x_user_id, submitted_by_user_id, visibility_status, scheduled_time, created_at, updated_at) VALUES ('index-work', 'Index work', 'idx00000001', 'Index creator', 'index', 'auth-user', 'public', ?, ?, ?)")
+            .run(NOW, NOW, NOW);
+        } finally {
+          sqlite.exec("PRAGMA foreign_keys = ON");
+        }
+      } else {
+        sqlite.prepare("INSERT INTO events (id, title, visibility_status, start_time, end_time, created_at, updated_at) VALUES ('index', 'Public index', 'public', ?, ?, ?, ?)")
+          .run(NOW - 86400, NOW + 86400, NOW, NOW);
+      }
+      const tracking = () => sqlite.prepare("SELECT * FROM static_artifacts ORDER BY id").all();
+      const before = tracking();
+      const clock = Date.now;
+      const log = [];
+      const message = prior
+        ? "snapshot oracle: legacy index key already tracked by another target; use --batched"
+        : variant === "public-event"
+          ? "snapshot oracle: public event ID index collides with events/index.json; use --batched"
+          : "snapshot oracle: X ID index collides with users/index.json; use --batched";
+      await assert.rejects(produceSnapshots({
+        db: d1(sqlite, log), mode: "oracle", generation: "gen-oracle-index",
+        nowSec: NOW, trending: TRENDING,
+      }), error => error instanceof Error && error.message === message);
+      assert.equal(Date.now, clock, "failed generation restores the clock");
+      if (prior) {
+        assert.equal(log.length, 1, "tracking conflict detected before rebuilds");
+        assert.deepEqual(tracking(), before);
+      }
+    } finally {
+      sqlite.close();
+    }
+  }
+});
+
 test("MIG-0509 regression: build capture deletes stale objects during bulk tracking reconciliation", async () => {
   const sqlite = migrated();
   try {

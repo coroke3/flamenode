@@ -402,6 +402,18 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
   const skippedCreators: string[] = [];
   let mirrorRows = 0;
   try {
+    // The direct oracle writes to a local scratch DB that may already contain
+    // CURRENT tracking rows. Never overwrite a legacy global index key owned
+    // by a different target, even if that detail is no longer public/listed.
+    // The batched path uses isolated tracking and never issues this read.
+    if (!batched && await firstRow(remote,
+      `SELECT object_key FROM static_artifacts
+       WHERE deleted_at IS NULL AND (
+         (object_key = 'users/index.json' AND NOT (target_type = 'users_index' AND target_id = 'global'))
+         OR (object_key = 'events/index.json' AND NOT (target_type = 'events_index' AND target_id = 'global'))
+       ) LIMIT 1`)) {
+      throw new Error("snapshot oracle: legacy index key already tracked by another target; use --batched");
+    }
     // Top sections first: CURRENT composes top.json from them (and about-stats reads top_stats).
     for (const target of ["top_recommended", "top_latest", "top_nostalgic", "top_events", "top_announcements", "top_stats", "top_slot_stats"]) {
       await rebuildTarget(env as never, target, "global");
@@ -416,8 +428,12 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     const index = normalizeStaticUsersIndex((objects.get("users/index.json") ?? {}) as never);
     const creatorIds = [...new Set((index?.items ?? []).map((entry) => normalizeXId(entry.x_id)))].filter((id) => X_ID_PATTERN.test(id));
     // The legacy users/index.json key is also the raw profile key of X ID
-    // "index". Keep batched profiles/pages separate from global artifacts;
-    // the local CURRENT oracle still uses its original capture/tracking path.
+    // "index". An orphan list entry also collides even without a profile.
+    // Batched profiles/pages have separate captures; the direct oracle cannot
+    // prove parity for this namespace collision, so fail before emitting it.
+    if (!batched && creatorIds.includes("index")) {
+      throw new Error("snapshot oracle: X ID index collides with users/index.json; use --batched");
+    }
     let userObjects = objects;
     if (batched) {
       userObjects = await readUserObjects(remote, creatorIds, Math.floor(Date.now() / 1000), input.creatorsPerQuery);
@@ -447,8 +463,11 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     const eventIds = verifiedPublicEventIds(publicEventRows);
     // CURRENT's global list and a public event named "index" share the
     // raw events/index.json key and the live tracking-key unique constraint.
-    // Isolate only the batched build's list tracking. Direct/oracle mode
-    // retains its original behavior, including its legacy key limitation.
+    // The batched build isolates list tracking; the direct oracle cannot
+    // claim parity for the colliding legacy namespace.
+    if (!batched && eventIds.includes("index")) {
+      throw new Error("snapshot oracle: public event ID index collides with events/index.json; use --batched");
+    }
     const isolateEventIndex = batched && eventIds.includes("index");
     let eventIndexEnv = evEnv;
     if (isolateEventIndex) {
