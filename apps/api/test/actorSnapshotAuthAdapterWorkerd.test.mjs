@@ -35,7 +35,7 @@ function stopTree(child) {
   });
 }
 
-test("U04AR: actual unmounted Auth.js DrizzleAdapter create/update/delete lifecycle on local Workerd/D1", { timeout:120_000 }, async () => {
+test("U04AR/U04AS: actual Auth.js adapter lifecycle and Discord-link actor history on local Workerd/D1", { timeout:120_000 }, async () => {
   const wranglerBin = path.join(REPO_ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
   assert.ok(fs.existsSync(wranglerBin), "wrangler CLI missing from root node_modules");
   const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -116,6 +116,36 @@ test("U04AR: actual unmounted Auth.js DrizzleAdapter create/update/delete lifecy
       { version:7, id:"u04ar-restricted", name:"Restricted", image:null, operation:"DELETE" },
     ]);
     assert.equal(body.finalSequence, 7);
+    assert.deepEqual(body.discordLink, {
+      mutationCalls: 1,
+      beforeVersion: 8,
+      afterVersion: 9,
+      afterDiscordId: "discord-after",
+      afterNoopVersion: 9,
+      afterConflictVersion: 9,
+      afterConflictDiscordId: "discord-after",
+      sequenceAfterLink: 9,
+      sequenceAfterConflict: 10,
+      conflictRejected: true,
+      conflictAccountCount: 0,
+      accountRow: {
+        providerAccountId: "discord-after",
+        access_token: null,
+        refresh_token: null,
+        id_token: null,
+      },
+      audit: {
+        target_id: "u04ar-link-user",
+        actor_user_id: "u04ar-link-user",
+        before_discord_id: "discord-before",
+        after_discord_id: "discord-after",
+      },
+      assertion: { id: "discord-link-updated" },
+      history: [
+        { version: 8, id: "u04ar-link-user", discord_id: "discord-before", operation: "INSERT" },
+        { version: 9, id: "u04ar-link-user", discord_id: "discord-after", operation: "UPDATE" },
+      ],
+    });
     assert.equal(body.productionRowsScanned, 0);
   } finally {
     await stopTree(child);
