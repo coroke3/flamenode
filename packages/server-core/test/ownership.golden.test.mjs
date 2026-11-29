@@ -444,7 +444,7 @@ test("SEC-933: shared transfer preparation consolidates actor, staff, self-link 
       preloaded: transferAuditPreloaded,
     });
     assert.ok(receipt.transferRunId);
-    assert.equal(stats.reads - readsAfterPreparation, 2, "only the strict audit actor/settings fallback remains; no transfer preflight read is repeated");
+    assert.equal(stats.reads - readsAfterPreparation, 0, "valid same-request audit settings and actor snapshots suppress both fallback reads; no transfer preflight read is repeated");
     assert.equal(stats.batches, 1);
     assert.equal(staffRow(sqlite, "staff-1").permission_preset, "manager");
     assert.equal(staffRow(sqlite, "staff-2").permission_preset, "owner");
@@ -511,8 +511,8 @@ test("SEC-933: prepared transfer before-images remain protected by the final ato
     });
     const readsAfterPreparation = stats.reads;
     await assert.rejects(transferEventOwnership({ ...transferArgs(db), preparation, preloaded: transferAuditPreloaded }));
-    assert.equal(stats.reads - readsAfterPreparation, 2,
-      "strict audit fallback remains; stale prepared data is rejected without another transfer preflight read");
+    assert.equal(stats.reads - readsAfterPreparation, 0,
+      "valid same-request audit preloads suppress both fallback reads even when the final CAS rejects; no transfer preflight read is repeated");
     assert.equal(stats.batches, 1);
     assert.deepEqual(transferRawSnapshot(sqlite), competing);
     assert.equal(auditCount(sqlite), 0);
