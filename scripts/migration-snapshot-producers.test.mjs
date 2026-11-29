@@ -715,7 +715,7 @@ test("MIG-0509 regression: pending visibility fences exhaust the REST budget bef
   }
 });
 
-test("MIG-0509 regression: late source visibility contradictions abort snapshot generation", async () => {
+test("MIG-0509 regression: public/blocked identity conflicts abort snapshot generation", async () => {
   const scenarios = [
     {
       name: "creator",
@@ -730,6 +730,18 @@ test("MIG-0509 regression: late source visibility contradictions abort snapshot 
       mutation: "UPDATE x_users SET approval_status=NULL WHERE id='creator_a'",
       verify: "SELECT approval_status AS value FROM x_users WHERE id='creator_a'",
       expected: null,
+    },
+    {
+      name: "stable normalized creator alias",
+      query: "SELECT id FROM x_users WHERE approval_status IS NULL OR approval_status NOT IN",
+      prepare: (sqlite) => sqlite.prepare(
+        "INSERT INTO x_users (id, x_name, approval_status, profile_text, icon_url, portfolio_contact) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run("Creator_A", "Legacy alias", "rejected", null, null, null),
+      verify: "SELECT approval_status AS value FROM x_users WHERE id='Creator_A'",
+      expected: "rejected",
+      canonicalVerify: "SELECT approval_status AS value FROM x_users WHERE id='creator_a'",
+      canonicalExpected: "approved",
+      expectedWrites: 0,
     },
     {
       name: "event",
@@ -752,6 +764,7 @@ test("MIG-0509 regression: late source visibility contradictions abort snapshot 
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "mig0509-late-visibility-"));
     try {
       seed(sqlite);
+      if (scenario.prepare) scenario.prepare(sqlite);
       const trendingFile = path.join(root, "trending.json");
       fs.writeFileSync(trendingFile, JSON.stringify(TRENDING));
       const changes = sqlite.prepare("SELECT total_changes() AS n").get().n;
@@ -766,7 +779,7 @@ test("MIG-0509 regression: late source visibility contradictions abort snapshot 
         assert.ok(Array.isArray(params) && params.length <= 100);
         sends.push({ sql, params });
         if (!changed && sql.includes(scenario.query)) {
-          sqlite.exec(scenario.mutation);
+          if (scenario.mutation) sqlite.exec(scenario.mutation);
           changed = true;
         }
         const results = sqlite.prepare(sql).all(...params);
@@ -793,16 +806,19 @@ test("MIG-0509 regression: late source visibility contradictions abort snapshot 
           async get() { gets++; throw new Error("unexpected GET"); },
           async put() { puts++; throw new Error("unexpected PUT"); },
         },
-      }), /snapshot visibility changed during generation/);
+      }), new RegExp("snapshot producer: public/blocked inventory conflict"));
       assert.equal(changed, true);
       assert.equal(sqlite.prepare(scenario.verify).get().value, scenario.expected);
+      if (scenario.canonicalVerify) {
+        assert.equal(sqlite.prepare(scenario.canonicalVerify).get().value, scenario.canonicalExpected);
+      }
       assert.ok(sends.length > 0 && sends.length <= 200);
       assert.equal(sends.filter(({ sql }) => sql.includes(scenario.query)).length, 1);
       assert.deepEqual([commands, gets, puts], [0, 0, 0]);
       assert.ok(scratch);
       assert.equal(manifestWritten, false, "before orchestrator cleanup");
       assert.equal(fs.existsSync(scratch), false);
-      assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, changes + 1);
+      assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, changes + (scenario.expectedWrites ?? 1));
       assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check, "ok");
     } finally {
       sqlite.close();
