@@ -94,106 +94,6 @@ async function probeDiscordLink(rawDb) {
     }
     const assertUpdate = mutationDb.insert(u04arLinkAssertion).values({
       id: sql.raw("CASE WHEN changes() = 1 THEN 'discord-link-updated' ELSE 'invalid' END"),
-  await initialize(db);
-  const config = buildUnmountedAuthConfig({
-    d1: db,
-    authSecret: "u04ar-test-only-auth-secret",
-    discordClientId: "u04ar-test-client",
-    discordClientSecret: "u04ar-test-client-secret",
-    authOrigin: "https://flamenode.test",
-    siteOrigin: "https://flamenode.test",
-  });
-  const adapter = config.adapter;
-  if (!adapter || typeof adapter.createUser !== "function" ||
-      typeof adapter.updateUser !== "function" || typeof adapter.deleteUser !== "function") {
-    throw new Error("U04AR_AUTH_ADAPTER_METHOD_MISSING");
-  }
-
-  const userId = "u04ar-user";
-  await adapter.createUser({ id:userId, name:"Created", email:"created@example.test", emailVerified:null, image:"avatar-v1" });
-  const afterCreate = await one(db, 'SELECT actor_snapshot_version AS version FROM "user" WHERE id=?', [userId]);
-  await adapter.updateUser({ id:userId, name:"Renamed" });
-  const afterNameUpdate = await one(db, 'SELECT actor_snapshot_version AS version FROM "user" WHERE id=?', [userId]);
-  await adapter.updateUser({ id:userId, email:"renamed@example.test" });
-  const afterEmailOnly = await one(db, 'SELECT actor_snapshot_version AS version FROM "user" WHERE id=?', [userId]);
-  await adapter.updateUser({ id:userId, image:"avatar-v2" });
-  const afterImageUpdate = await one(db, 'SELECT actor_snapshot_version AS version FROM "user" WHERE id=?', [userId]);
-
-  await run(db, 'INSERT INTO "account" ("userId","type","provider","providerAccountId") VALUES (?,?,?,?)',
-    [userId, "oauth", "discord", "u04ar-provider-account"]);
-  await run(db, 'INSERT INTO "session" ("sessionToken","userId","expires") VALUES (?,?,?)',
-    ["u04ar-session", userId, 2000000000000]);
-  await adapter.deleteUser(userId);
-  const afterDeleteUser = await one(db, 'SELECT id FROM "user" WHERE id=?', [userId]);
-  const afterDeleteSequence = await one(db, "SELECT n FROM u04ar_actor_sequence WHERE id=1");
-  const afterDeleteCounts = {
-    accounts: Number((await one(db, 'SELECT COUNT(*) AS count FROM "account" WHERE "userId"=?', [userId])).count),
-    sessions: Number((await one(db, 'SELECT COUNT(*) AS count FROM "session" WHERE "userId"=?', [userId])).count),
-    history: Number((await one(db, "SELECT COUNT(*) AS count FROM u04ar_user_history WHERE id=?", [userId])).count),
-  };
-
-  await adapter.createUser({ id:userId, name:"Recreated", email:"recreated@example.test", emailVerified:null, image:"avatar-v3" });
-  const afterRecreate = await one(db, 'SELECT actor_snapshot_version AS version FROM "user" WHERE id=?', [userId]);
-  const oldHistory = await one(db, "SELECT version,name,image,operation FROM u04ar_user_history WHERE id=? AND version=1", [userId]);
-
-  const restrictedId = "u04ar-restricted";
-  await adapter.createUser({ id:restrictedId, name:"Restricted", email:"restricted@example.test", emailVerified:null, image:null });
-  await run(db, "INSERT INTO u04ar_delete_restrict (id,user_id) VALUES (?,?)", ["restrict-1", restrictedId]);
-  const beforeRestrictedDelete = {
-    sequence: Number((await one(db, "SELECT n FROM u04ar_actor_sequence WHERE id=1")).n),
-    history: Number((await one(db, "SELECT COUNT(*) AS count FROM u04ar_user_history")).count),
-    user: Number((await one(db, 'SELECT COUNT(*) AS count FROM "user" WHERE id=?', [restrictedId])).count),
-  };
-  let restrictedDeleteRejected = false;
-  try { await adapter.deleteUser(restrictedId); } catch { restrictedDeleteRejected = true; }
-  const afterRestrictedDelete = {
-    sequence: Number((await one(db, "SELECT n FROM u04ar_actor_sequence WHERE id=1")).n),
-    history: Number((await one(db, "SELECT COUNT(*) AS count FROM u04ar_user_history")).count),
-    user: Number((await one(db, 'SELECT COUNT(*) AS count FROM "user" WHERE id=?', [restrictedId])).count),
-  };
-  await run(db, "DELETE FROM u04ar_delete_restrict WHERE id=?", ["restrict-1"]);
-  await adapter.deleteUser(restrictedId);
-
-  const history = await all(db, "SELECT version,id,name,image,operation FROM u04ar_user_history ORDER BY version");
-  const finalSequence = Number((await one(db, "SELECT n FROM u04ar_actor_sequence WHERE id=1")).n);
-  const discordLink = await probeDiscordLink(db);
-  return {
-    actualAuthJsAdapterFactory: true,
-    adapterVersion: "1.11.3",
-    inheritedUpdateDeleteMethods: true,
-    checkpoints: {
-      afterCreate: Number(afterCreate.version),
-      afterNameUpdate: Number(afterNameUpdate.version),
-      afterEmailOnly: Number(afterEmailOnly.version),
-      afterImageUpdate: Number(afterImageUpdate.version),
-      afterDeleteSequence: Number(afterDeleteSequence.n),
-      afterDeleteUserExists: afterDeleteUser !== null,
-      afterRecreate: Number(afterRecreate.version),
-      afterRestrictedDeleteAttempt: afterRestrictedDelete,
-      afterRestrictedDelete: finalSequence,
-    },
-    cascadeAfterDelete: afterDeleteCounts,
-    restrictedDeleteRejected,
-    beforeRestrictedDelete,
-    oldHistory,
-    history,
-    finalSequence,
-    discordLink,
-    productionRowsScanned: 0,
-  };
-}
-export default {
-  async fetch(request, env) {
-    const path = new URL(request.url).pathname;
-    if (path === "/health") return new Response("ok");
-    if (path === "/probe") {
-      try { return Response.json(await probe(env.DB)); }
-      catch (error) { return Response.json({ error:String(error?.stack ?? error?.message ?? error) }, { status:500 }); }
-    }
-    return new Response("not found", { status:404 });
-  },
-};
-) END"),
     });
     const auditReceipt = mutationDb.insert(u04arLinkAudit).values({
       id: "u04ar-link-audit",
@@ -342,6 +242,7 @@ async function probe(db) {
 
   const history = await all(db, "SELECT version,id,name,image,operation FROM u04ar_user_history ORDER BY version");
   const finalSequence = Number((await one(db, "SELECT n FROM u04ar_actor_sequence WHERE id=1")).n);
+  const discordLink = await probeDiscordLink(db);
   return {
     actualAuthJsAdapterFactory: true,
     adapterVersion: "1.11.3",
@@ -363,6 +264,7 @@ async function probe(db) {
     oldHistory,
     history,
     finalSequence,
+    discordLink,
     productionRowsScanned: 0,
   };
 }
