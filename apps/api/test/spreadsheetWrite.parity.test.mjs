@@ -1382,11 +1382,10 @@ if (runUnderRootTsx(import.meta.url)) {
       const inserted = honoSqlite.prepare(
         "SELECT sync_status, view_count, youtube_privacy_status FROM video_youtube_metadata WHERE video_id = ?",
       ).get("av-pending-2");
-      assert.deepEqual(inserted, {
-        sync_status: "pending",
-        view_count: 20,
-        youtube_privacy_status: "public",
-      });
+      assert.ok(inserted);
+      assert.equal(inserted.sync_status, "pending");
+      assert.equal(inserted.view_count, 20);
+      assert.equal(inserted.youtube_privacy_status, "public");
       assert.equal(allAudits(honoSqlite).length, beforeAudits.length + 2);
       const queuePairs = new Set(allQueueRows(honoSqlite).map(row => row.target_type + ":" + row.target_id));
       assert.ok(queuePairs.has("video:av-pending-1"));
