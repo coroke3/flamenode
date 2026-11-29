@@ -132,6 +132,7 @@ describe("readPublicData", () => {
     assert.strictEqual(data.items[0].id, "ev-01");
     assert.strictEqual(data.items[0].title, "Festival 2026");
     assert.deepStrictEqual(data.items[0].public_operator_names, ["Organizer Alice"]);
+    assert.equal(Object.hasOwn(data.items[0], "__snapshot_total"), false, "internal count receipt must not leak into the public DTO");
 
     assert.strictEqual(data.group_sections.length, 1);
     assert.strictEqual(data.group_sections[0].id, "grp-01");
@@ -223,6 +224,64 @@ describe("readPublicData", () => {
     assert.strictEqual(okData.items.length, 3);
   });
 
+  it("T03: rejects count/list drift between the preflight and bounded index read", async () => {
+    const scenarios = [
+      {
+        name: "growth beyond the row limit",
+        initialCount: 1,
+        rowLimit: 1,
+        mutate(db) {
+          db.prepare("INSERT INTO events (id, title, start_time, end_time, visibility_status) VALUES (?, ?, ?, ?, 'public')")
+            .run("ev-added", "Added", 1710000002, 1710086402);
+        },
+      },
+      {
+        name: "deletion after the preflight count",
+        initialCount: 2,
+        rowLimit: 2,
+        mutate(db) { db.prepare("DELETE FROM events WHERE id = ?").run("ev-2"); },
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const rawDb = new DatabaseSync(":memory:");
+      initTestSchema(rawDb);
+      const insert = rawDb.prepare("INSERT INTO events (id, title, start_time, end_time, visibility_status) VALUES (?, ?, ?, ?, 'public')");
+      for (let i = 1; i <= scenario.initialCount; i += 1) {
+        insert.run(`ev-${i}`, `Event ${i}`, 1710000000 + i, 1710086400 + i);
+      }
+      let mutated = false;
+      const d1 = {
+        prepare(sql) {
+          const statement = rawDb.prepare(sql);
+          return {
+            bind(...params) {
+              return {
+                async all() {
+                  if (!mutated && sql.includes("ORDER BY start_time DESC")) {
+                    mutated = true;
+                    scenario.mutate(rawDb);
+                  }
+                  return { results: statement.all(...params) };
+                },
+              };
+            },
+            async all() { return { results: statement.all() }; },
+          };
+        },
+      };
+      try {
+        await assert.rejects(
+          buildEventsIndexData(d1, { rowLimit: scenario.rowLimit }),
+          /Events index (?:row count exceeds limit|changed while reading)/,
+          scenario.name,
+        );
+        assert.equal(mutated, true, scenario.name + ": mutation occurred after preflight");
+      } finally {
+        rawDb.close();
+      }
+    }
+  });
   it("T01 parity: index ordering agrees with CURRENT SQL when event start times tie", async () => {
     const rawDb = new DatabaseSync(":memory:");
     initTestSchema(rawDb);
@@ -613,13 +672,14 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
       ["junction", ([sql]) => sql.includes("ranked_group_events"), params => Math.min((params.length - 2) * 20, 1000)],
       ["group", ([sql]) => sql.includes("FROM event_groups"), () => 50],
       ["count", ([sql]) => sql.includes("COUNT(*) AS total"), () => 1],
-      ["index", ([sql]) => sql.includes("ORDER BY start_time DESC"), params => params[0]],
+      ["index", ([sql]) => sql.includes("ORDER BY start_time DESC"), params => params.at(-1)],
     ];
     for (const [kind, matches, limitFor] of bounds) {
       const entry = [...catalog].find(([sql, params]) => matches([sql, params]));
       assert.ok(entry, kind + " SQL captured");
       const [sql, params] = entry;
       const maxRows = limitFor(params);
+      if (kind === "index") assert.deepEqual(params, [maxRows + 1, maxRows], "bounded count and outer LIMIT binds");
       for (const rowCount of [maxRows, maxRows + 1]) {
         let sends = 0;
         const guarded = reader(async (_url, init) => {
@@ -1067,6 +1127,7 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
             :sql.includes("WITH ranked_public_staff")?[]
             :sql.includes("WITH ranked_group_events")?junction
             :sql.includes("FROM event_groups")?groupRows
+            :sql.includes("ORDER BY start_time DESC")?eventRows.map(row=>({...row,__snapshot_total:200}))
             :sql.includes("FROM events")?eventRows:null;
           assert.ok(Array.isArray(results),"unexpected SQL");
           return new Response(JSON.stringify({success:true,result:[{success:true,results}]}));

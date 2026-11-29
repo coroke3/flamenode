@@ -84,6 +84,21 @@ const NON_POINT_EVENT_PERIOD_SQL = `(
   OR (start_time IS NOT NULL AND end_time IS NOT NULL)
 )`;
 
+const EVENTS_INDEX_SQL = `SELECT ${EVENT_INDEX_COLUMNS.join(", ")},
+         (SELECT COUNT(*) FROM (
+           SELECT 1 FROM events
+           WHERE visibility_status = 'public'
+             AND ${NON_POINT_EVENT_PERIOD_SQL}
+           LIMIT ?
+         )) AS __snapshot_total
+         FROM events
+         WHERE visibility_status = 'public'
+           AND ${NON_POINT_EVENT_PERIOD_SQL}
+         -- Match CURRENT workers/json-generator/rebuild.ts::rebuildEventsIndex.
+         -- Do not impose additional tie-breakers here: they change legacy ordering.
+         ORDER BY start_time DESC
+         LIMIT ?`;
+
 function normalizeNumber(value: unknown): number | null {
   // Match CURRENT rebuild.ts for group sort_order and latest event times.
   const number = typeof value === "number" ? value : Number(value);
@@ -273,23 +288,38 @@ export async function buildEventsIndexData(
   }
 
   const [rowsResult, groupSections] = await Promise.all([
-    db
-      .prepare(
-        `SELECT ${EVENT_INDEX_COLUMNS.join(", ")}
-         FROM events
-         WHERE visibility_status = 'public'
-           AND ${NON_POINT_EVENT_PERIOD_SQL}
-         -- Match CURRENT workers/json-generator/rebuild.ts::rebuildEventsIndex.
-         -- Do not impose additional tie-breakers here: they change legacy ordering.
-         ORDER BY start_time DESC
-         LIMIT ?`,
-      )
-      .bind(rowLimit)
-      .all<Record<string, unknown>>(),
+    db.prepare(EVENTS_INDEX_SQL).bind(rowLimit + 1, rowLimit).all<Record<string, unknown>>(),
     readEventGroupSections(db),
   ]);
 
-  const rawItems = rowsResult.results ?? [];
+  const rowsWithReceipt = rowsResult.results ?? [];
+  let boundedTotal = 0;
+  if (rowsWithReceipt.length > 0) {
+    const firstRow = rowsWithReceipt[0];
+    const receipt = firstRow && typeof firstRow === "object" && !Array.isArray(firstRow) &&
+      Object.hasOwn(firstRow, "__snapshot_total")
+      ? (firstRow as Record<string, unknown>).__snapshot_total
+      : undefined;
+    if (typeof receipt !== "number" || !Number.isSafeInteger(receipt) || receipt < 0 ||
+        receipt > rowLimit + 1 || rowsWithReceipt.some((row) =>
+          !row || typeof row !== "object" || Array.isArray(row) ||
+          !Object.hasOwn(row, "__snapshot_total") ||
+          (row as Record<string, unknown>).__snapshot_total !== receipt)) {
+      throw new Error("Events index changed while reading: invalid bounded row count receipt");
+    }
+    if (receipt > rowLimit) {
+      throw new Error(`Events index row count exceeds limit: ${receipt} > ${rowLimit}`);
+    }
+    boundedTotal = receipt;
+  }
+  if (boundedTotal !== totalCount || boundedTotal !== rowsWithReceipt.length) {
+    throw new Error("Events index changed while reading: count/list receipt mismatch");
+  }
+  const rawItems = rowsWithReceipt.map((row) => {
+    const item = { ...row };
+    delete item.__snapshot_total;
+    return item;
+  });
   const enrichedItems = (await attachPublicOperatorNames(
     db,
     rawItems,
@@ -512,17 +542,7 @@ registerEventsIndexRead(`SELECT COUNT(*) AS total
   (start_time IS NULL AND end_time IS NULL)
   OR (start_time IS NOT NULL AND end_time IS NOT NULL)
 )`, 0, "count");
-registerEventsIndexRead(`SELECT id, title, explanation, icon_url, img_url, accent_color, event_type, slot_type, slot_visibility_mode, max_slots_per_video, start_time, end_time, entry_start_time, entry_end_time, visibility_status, created_at
-         FROM events
-         WHERE visibility_status = 'public'
-           AND (
-  (start_time IS NULL AND end_time IS NULL)
-  OR (start_time IS NOT NULL AND end_time IS NOT NULL)
-)
-         -- Match CURRENT workers/json-generator/rebuild.ts::rebuildEventsIndex.
-         -- Do not impose additional tie-breakers here: they change legacy ordering.
-         ORDER BY start_time DESC
-         LIMIT ?`, 1, "index");
+registerEventsIndexRead(EVENTS_INDEX_SQL, 2, "index");
 
 function isFixedEventsIndexRead(sql: string, params: readonly unknown[]): boolean {
   const rule = fixedEventsIndexReads.get(sql);
@@ -533,7 +553,9 @@ function isFixedEventsIndexRead(sql: string, params: readonly unknown[]): boolea
   switch (rule.kind) {
     case "count": return true;
     case "group": return params[0] === 50;
-    case "index": return typeof params[0] === "number" && Number.isSafeInteger(params[0]) && params[0] >= 1 && params[0] <= 200;
+    case "index": return typeof params[0] === "number" && Number.isSafeInteger(params[0]) &&
+      typeof params[1] === "number" && Number.isSafeInteger(params[1]) &&
+      params[1] >= 1 && params[1] <= 200 && params[0] === params[1] + 1;
     case "staff": return params.slice(0, -1).every(validId) && params.at(-1) === 20;
     case "junction": return params.slice(0, -2).every(validId) && params.at(-2) === 20 && params.at(-1) === 1000;
   }
@@ -629,7 +651,7 @@ export function openD1HttpReader(options: {
           : kind === "junction" ? Math.min((params.length - 2) * 20, 1000)
           : kind === "group" ? 50
           : kind === "count" ? 1
-          : kind === "index" ? params[0] as number
+          : kind === "index" ? params.at(-1) as number
           : 0;
         if (first.results.length > maxRows) {
           throw new Error("D1 API events-index row receipt exceeds limit");
