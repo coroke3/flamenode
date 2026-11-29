@@ -505,8 +505,8 @@ export async function resolveSpreadsheetSoftwareCatalogImportUpsert(
   // fault into an ordinary FK validation response. Validate this fixed-table
   // contract before the context builder is allowed to populate its cache.
   const primaryKeyColumns = catalog.rows
-    .filter(column => column.pk > 0)
-    .sort((left, right) => left.pk - right.pk);
+    .filter(column => column.pk !== null && column.pk > 0)
+    .sort((left, right) => (left.pk ?? 0) - (right.pk ?? 0));
   if (primaryKeyColumns.length !== 1 || primaryKeyColumns[0].name !== "id" ||
       catalog.foreignKeys.length !== 0 ||
       catalog.rows.some(column => column.name.startsWith("__mig0638_"))) {
