@@ -410,6 +410,93 @@ test("C' parity: batched read-only producer output is byte-identical to the CURR
   }
 });
 
+test("SEC-558 U03: integrated fixed-policy acceptance preserves oracle/batched parity and rejects before REST dispatch", async () => {
+  const { openD1HttpReader, isReadOnlyStatement } = await import("../apps/site/scripts/readPublicData.ts");
+  const oracle = await produce();
+  let sqlite;
+  try {
+    sqlite = migrated();
+    seed(sqlite);
+    const sourceChanges = sqlite.prepare("SELECT total_changes() AS n").get().n;
+    const restCalls = [];
+    const reader = openD1HttpReader({
+      accountId: "a".repeat(32),
+      databaseId: "b".repeat(32),
+      token: "fixture-token",
+      maxStatements: 200,
+      fetchFn: async (_url, init) => {
+        assert.equal(init.method, "POST");
+        assert.equal(init.headers.Authorization, "Bearer fixture-token");
+        const { sql, params } = JSON.parse(init.body);
+        assert.ok(isReadOnlyStatement(sql), "the REST reader receives only lexical read-only SQL");
+        assert.ok(isFixedSnapshotRead(sql, params), "every producer dispatch belongs to the fixed SQL/bind catalog");
+        assert.ok(Array.isArray(params) && params.length <= 100, "every REST request stays within the D1 bind limit");
+        restCalls.push({ sql, params: [...params] });
+        const results = sqlite.prepare(sql).all(...params);
+        return new Response(JSON.stringify({ success: true, result: [{ success: true, results }] }), { status: 200 });
+      },
+    });
+    const batched = await produceSnapshots({
+      db: reader.db,
+      mode: "batched",
+      generation: "gen-1",
+      nowSec: NOW,
+      trending: TRENDING,
+    });
+    const receipts = (result) => result.snapshots.map(({ key, json, sha256 }) => ({ key, json, sha256 }));
+    assert.deepEqual(receipts(batched), receipts(oracle.result),
+      "batched REST snapshots retain byte-identical envelopes and SHA-256 values from the CURRENT oracle");
+    assert.deepEqual(batched.manifest, oracle.result.manifest);
+    assert.equal(reader.statements(), restCalls.length);
+    assert.equal(batched.report.d1Statements, restCalls.length);
+    assert.ok(restCalls.length > 0 && restCalls.length <= 200, "the integrated producer remains within the 200-read budget");
+    assert.ok(restCalls.every(({ sql, params }) =>
+      isReadOnlyStatement(sql) && isFixedSnapshotRead(sql, params) && params.length <= 100));
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, sourceChanges,
+      "the successful batched REST path leaves the source SQLite fixture unchanged");
+
+    // The eval-style UDF counterexample is separately exercised in readPublicData.test.mjs.
+    // This integration test covers the fixed producer admission and its pre-dispatch boundary.
+    const rejectedCalls = [];
+    const rejectedReader = openD1HttpReader({
+      accountId: "a".repeat(32),
+      databaseId: "b".repeat(32),
+      token: "fixture-token",
+      maxStatements: 200,
+      fetchFn: async () => {
+        rejectedCalls.push("sent");
+        throw new Error("rejected SQL reached D1 REST");
+      },
+    });
+    const rejectedCounter = { n: 0 };
+    const guarded = limitedDb(rejectedReader.db, rejectedCounter, 200, isFixedSnapshotRead);
+    const publicEventRowsBefore = sqlite.prepare(
+      "SELECT COUNT(*) AS n FROM events WHERE id = 'public-event'",
+    ).get().n;
+    const changesBeforeRejects = sqlite.prepare("SELECT total_changes() AS n").get().n;
+
+    assert.throws(
+      () => guarded.prepare("WITH marker AS (SELECT 1) DELETE FROM events WHERE id = 'public-event' RETURNING id"),
+      /only a single SELECT.WITH/,
+    );
+    assert.throws(() => guarded.prepare("SELECT 1"), /outside fixed snapshot policy/);
+    const inventorySql = "SELECT id FROM events WHERE visibility_status <> 'public' LIMIT ?";
+    await assert.rejects(guarded.prepare(inventorySql).bind(5000).all(), /invalid fixed snapshot binds/);
+
+    assert.deepEqual(rejectedCalls, [], "CTE DML, unknown SQL and invalid binds never reach the REST transport");
+    assert.equal(rejectedReader.statements(), 0);
+    assert.equal(rejectedCounter.n, 0, "rejected statements do not consume the remote read budget");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM events WHERE id = 'public-event'").get().n,
+      publicEventRowsBefore, "the rejected CTE DELETE leaves the source event present");
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, changesBeforeRejects,
+      "all rejection paths leave the source SQLite fixture unchanged");
+    assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check, "ok");
+  } finally {
+    oracle.sqlite.close();
+    sqlite?.close();
+  }
+});
+
 test("MIG-0509 regression: batched user index and index-handle profiles have separate captures", async () => {
   const { createHash } = await import("node:crypto");
   for (const registered of [true, false]) {
