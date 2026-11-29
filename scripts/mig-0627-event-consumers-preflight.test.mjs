@@ -198,7 +198,23 @@ if (runUnderRootTsx(import.meta.url)) {
       bucket: {
         async get(key) {
           reads.push(key);
-          return h.storage.get(key);
+          const stored = await h.storage.get(key);
+          if (!stored) return null;
+          // The mounted test adapter supports both the legacy text() reader
+          // and the current byte-stream publisher used by the merged main tree.
+          const text = await stored.text();
+          const bytes = new TextEncoder().encode(text);
+          return {
+            size: stored.size,
+            etag: stored.etag,
+            async text() { return text; },
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(bytes);
+                controller.close();
+              },
+            }),
+          };
         },
         async put(key, body) {
           writes.push(key);
