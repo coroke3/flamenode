@@ -3214,3 +3214,148 @@ test("SEC-558: event release fence waits for all four producer receipts at curre
     }
   }
 });
+
+test("SEC-558: video rebuild releases a mirrored video fence on scratch only", async () => {
+  const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
+  const sqlite = migrated();
+  const scratch = migrated();
+  const remoteQueries = [];
+  const localQueries = [];
+  const videoFenceSql = "SELECT fence_token, state, updated_at\n     FROM public_visibility_fences\n     WHERE entity_type = ? AND entity_id = ?\n     LIMIT 1";
+  try {
+    seed(sqlite);
+    sqlite.prepare(
+      "INSERT INTO public_visibility_fences (entity_type, entity_id, fence_token, state, updated_at) VALUES (?, ?, ?, ?, ?)",
+    ).run("video", "a-1", "video-token", "release_pending", NOW - 1);
+    const sourceChanges = sqlite.prepare("SELECT total_changes() AS n").get().n;
+
+    const source = {
+      prepare(sql) {
+        let params = [];
+        const statement = {
+          bind(...values) { params = values; return statement; },
+          async all() {
+            remoteQueries.push({ sql, params: [...params] });
+            return { results: sqlite.prepare(sql).all(...params) };
+          },
+        };
+        return statement;
+      },
+    };
+    const counter = { n: 0 };
+    const mirrorReport = await mirrorTables(
+      limitedDb(source, counter, 200, isFixedSnapshotRead),
+      d1(scratch, localQueries),
+      undefined,
+      300,
+      { requireEmpty: true },
+    );
+
+    const manifestKey = PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY;
+    let manifest = {
+      schema_version: 1,
+      revision: 1,
+      generated_at: NOW - 1,
+      entities: [{
+        entity_type: "video",
+        entity_id: "a-1",
+        fence_token: "video-token",
+        blocked_at: NOW - 1,
+        reason: "visibility_revoke",
+      }],
+    };
+    let etag = "video-etag-1";
+    const manifestWrites = [];
+    const artifactObjects = new Map();
+    const putOrder = [];
+    const bucket = {
+      async get(key) {
+        if (key === manifestKey) {
+          const body = JSON.stringify(manifest);
+          return {
+            etag,
+            size: Buffer.byteLength(body),
+            async text() { return body; },
+            async json() { return JSON.parse(body); },
+          };
+        }
+        const body = artifactObjects.get(key);
+        if (body === undefined) return null;
+        return {
+          etag: "artifact-etag",
+          size: Buffer.byteLength(body),
+          async text() { return body; },
+          async json() { return JSON.parse(body); },
+        };
+      },
+      async head() { return null; },
+      async put(key, body, options) {
+        const value = String(body);
+        if (key === manifestKey) {
+          assert.equal(options?.onlyIf?.etagMatches, etag);
+          manifest = JSON.parse(value);
+          manifestWrites.push(structuredClone(manifest));
+          etag = "video-etag-" + String(manifestWrites.length + 1);
+          putOrder.push("manifest");
+          return { etag };
+        }
+        artifactObjects.set(key, value);
+        putOrder.push(key);
+        return { etag: "artifact-etag" };
+      },
+      async delete(key) {
+        for (const item of Array.isArray(key) ? key : [key]) artifactObjects.delete(item);
+      },
+    };
+    const env = {
+      DB: d1(scratch, localQueries),
+      R2: bucket,
+      KV: { async get() { return null; }, async put() {} },
+    };
+    const realNow = Date.now;
+    try {
+      Date.now = () => NOW * 1000;
+      await rebuildTarget(env, "youtube_related_blocklist", "global");
+      await rebuildTarget(env, "random_video_pool", "global");
+      putOrder.length = 0;
+      await rebuildTarget(env, "video", "a-1");
+    } finally {
+      Date.now = realNow;
+    }
+
+    assert.equal(mirrorReport.statements, counter.n);
+    assert.ok(counter.n > 0 && counter.n <= 200);
+    assert.ok(remoteQueries.every(query => isFixedSnapshotRead(query.sql, query.params)),
+      "every remote table-mirror read must pass the fixed SQL policy");
+    assert.equal(remoteQueries.some(query => query.sql === videoFenceSql), false,
+      "video fence reads must remain on the mirrored scratch database");
+    assert.equal(localQueries.filter(sql => sql === videoFenceSql).length, 1);
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, sourceChanges);
+    assert.deepEqual(
+      { ...sqlite.prepare("SELECT fence_token, state, updated_at FROM public_visibility_fences WHERE entity_type = 'video' AND entity_id = 'a-1'").get() },
+      { fence_token: "video-token", state: "release_pending", updated_at: NOW - 1 },
+      "source video fence remains unchanged",
+    );
+    assert.deepEqual(
+      { ...scratch.prepare("SELECT fence_token, state, updated_at FROM public_visibility_fences WHERE entity_type = 'video' AND entity_id = 'a-1'").get() },
+      { fence_token: "video-token", state: "released", updated_at: NOW },
+      "the mirrored video fence is released only after its public detail artifact is written",
+    );
+    assert.equal(manifestWrites.length, 1);
+    assert.deepEqual(manifest.entities, [], "the matching video block is removed after the detail artifact");
+    assert.equal(manifest.revision, 2);
+    assert.ok(artifactObjects.has("videos/a-1.json"));
+    const videoPutIndex = putOrder.indexOf("videos/a-1.json");
+    const manifestPutIndex = putOrder.indexOf("manifest");
+    assert.ok(videoPutIndex >= 0 && manifestPutIndex > videoPutIndex,
+      "the public video detail must be written before the visibility block is removed");
+    assert.equal(
+      localQueries.filter(sql => sql.trimStart().startsWith("UPDATE public_visibility_fences")).length,
+      1,
+      "the video fence token CAS remains on the local scratch database",
+    );
+  } finally {
+    sqlite.close();
+    scratch.close();
+  }
+});
