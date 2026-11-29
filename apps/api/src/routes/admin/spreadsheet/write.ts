@@ -435,7 +435,8 @@ export async function resolveSpreadsheetSoftwareCatalogImportUpsert(
   const snapshotRows: Record<string, unknown>[] = [];
   let previousCid = -1;
   let snapshotCount: number | null = null;
-  for (const candidate of resultRows) {
+  try {
+    for (const candidate of resultRows) {
     if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
       throw new Error("invalid_snapshot");
     }
@@ -479,12 +480,17 @@ export async function resolveSpreadsheetSoftwareCatalogImportUpsert(
       metadataByCid.set(cid as number, metadata);
     }
 
-    if (row.id === null) {
-      if (snapshotCount !== 0) throw new Error("invalid_snapshot");
-    } else {
-      if (snapshotCount === 0) throw new Error("invalid_snapshot");
-      snapshotRows.push(row);
+      if (row.id === null) {
+        if (snapshotCount !== 0) throw new Error("invalid_snapshot");
+      } else {
+        if (snapshotCount === 0) throw new Error("invalid_snapshot");
+        snapshotRows.push(row);
+      }
     }
+  } catch {
+    // Never allow a provider-supplied accessor/proxy message such as
+    // "preview_required" to become a client-facing validation response.
+    throw new Error("invalid_snapshot");
   }
   if (snapshotCount === null || snapshotCount > SPREADSHEET_IMPORT_APPLY_MAX_ROWS ||
       metadataByCid.size === 0 || metadataByCid.size > SOFTWARE_CATALOG_SNAPSHOT_MAX_COLUMNS) {
