@@ -143,8 +143,8 @@ const col = (alias: string, columns: readonly string[]) => columns.map((c) => `'
 
 /** The statement text. `scope` only drops arms the other endpoint never renders (software label, creator X row). */
 export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): string {
-  // A missing video must not make unrelated global policy rows observable to the form parser.
-  const formVideoExists = scope === "form" ? " AND EXISTS (SELECT 1 FROM v)" : "";
+  // A missing video must not make unrelated global policy rows observable before the 404 in any edit read scope.
+  const videoExists = " AND EXISTS (SELECT 1 FROM v)";
   const arms: Array<[string, string]> = [
     ['video', `SELECT 'video' AS k, json_object(${col("v", VIDEO_COLUMNS)}) AS j FROM v`],
     // video_events in storage key order (CURRENT has no ORDER BY; event_id makes the kept rows deterministic).
@@ -172,7 +172,7 @@ export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): 
        WHERE id = (SELECT primary_event_id FROM v) LIMIT 1) q`],
     ['pol_sys', `SELECT 'pol_sys' AS k, json_object('default_editable_fields', q.default_editable_fields,
          'upcoming_editable_fields', q.upcoming_editable_fields) AS j FROM (
-       SELECT default_editable_fields, upcoming_editable_fields FROM system_settings WHERE id = 'default'${formVideoExists} LIMIT 1) q`],
+       SELECT default_editable_fields, upcoming_editable_fields FROM system_settings WHERE id = 'default'${videoExists} LIMIT 1) q`],
     // CURRENT loadVideoCollabSubjects. BUG-COMPATIBLE: CURRENT writes sql`lower(link.x_user_id) = lower(${videoMembers.x_user_id})`
     // inside a single-table drizzle select, where drizzle renders the column BARE ("x_user_id"). Inside the EXISTS that binds to
     // link.x_user_id, so the predicate is a tautology: has_account_link / has_notifiable_link are "any approved link exists"
