@@ -414,9 +414,9 @@ test("MIG-0509 regression: batched user index and index-handle profiles have sep
     const sqlite = migrated();
     try {
       seed(sqlite);
-      const insertUser = sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status, profile_text, created_at, updated_at) VALUES (?, ?, 'approved', ?, ?, ?)");
-      for (const id of ["index_", "_index", "__proto__"]) insertUser.run(id, "Name " + id, "Public profile", NOW, NOW);
-      if (registered) insertUser.run("index", "Name index", "Public profile", NOW, NOW);
+      const insertUser = sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status, profile_text) VALUES (?, ?, 'approved', ?)");
+      for (const id of ["index_", "_index", "__proto__"]) insertUser.run(id, "Name " + id, "Public profile");
+      if (registered) insertUser.run("index", "Name index", "Public profile");
       // Exercise CURRENT's explicit legacy orphan projection branch without
       // weakening the schema or foreign-key policy outside this local fixture.
       if (!registered) sqlite.exec("PRAGMA foreign_keys = OFF");
