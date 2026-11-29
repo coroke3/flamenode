@@ -9,6 +9,7 @@ import path from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { rebuildTarget } from "../workers/json-generator/rebuild.ts";
+import { PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY } from "../workers/shared/publicVisibilityManifest.ts";
 import { reconcileStaticArtifacts } from "../workers/json-generator/staticArtifactTracking.ts";
 import { buildPublicSite, runBuildCommand } from "../apps/site/scripts/buildPublicSite.ts";
 import { captureEnv, produceSnapshots, main as snapshotMain, parseSnapshotCliArgs, writeSnapshotDir, wrapSnapshot, sitemapVideoMatchesDetail, readPublicVideoIds, limitedDb, overlayDb, LIST_FIRST_PAGE_SIZE, MAX_SNAPSHOT_BYTES } from "../apps/site/scripts/produceSnapshots.ts";
@@ -2450,4 +2451,159 @@ test("e2e: astro build reads the produced snapshots and emits the user, list, to
   assert.ok(html("event/public-event/index.html").includes("Public Event"));
   assert.ok(html("yta00000001/index.html").includes("作品 A1"));
   assert.equal(fs.existsSync(path.join(out, "ytprivate001/index.html")), false);
+});
+
+
+test("SEC-558: users_index exercises the conditional visibility-fence CAS-loss SQL through fixed admission", async () => {
+  const sqlite = migrated();
+  const scratch = migrated();
+  const localQueries = [];
+  const remoteQueries = [];
+  const fenceStateSql = `SELECT fence_token, state, updated_at
+     FROM public_visibility_fences
+     WHERE entity_type = ? AND entity_id = ?
+     LIMIT 1`;
+  const restoreSql = `SELECT fence_token, state
+       FROM public_visibility_fences
+       WHERE entity_type = ? AND entity_id = ?
+       LIMIT 1`;
+  let fenceStateCalls = 0;
+  let restoreCalls = 0;
+  try {
+    seed(sqlite);
+    sqlite.prepare(
+      "INSERT INTO public_visibility_fences (entity_type, entity_id, fence_token, state, updated_at) VALUES (?, ?, ?, ?, ?)",
+    ).run("x_user", "creator_a", "old-token", "release_pending", NOW - 1);
+    scratch.prepare(
+      "INSERT INTO public_visibility_fences (entity_type, entity_id, fence_token, state, updated_at) VALUES (?, ?, ?, ?, ?)",
+    ).run("x_user", "creator_a", "new-token", "blocked", NOW);
+    scratch.prepare(
+      "INSERT INTO static_artifacts (id, target_type, target_id, object_key, content_hash, schema_version, generated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run("preexisting-user", "user", "creator_a", "users/creator_a.json", "a".repeat(64), 1, NOW);
+    const sourceChanges = sqlite.prepare("SELECT total_changes() AS n").get().n;
+
+    // The remote adapter exposes the old release token first, then a newer
+    // blocked token after the local CAS fails. No source-table write is needed
+    // to model this interleaving.
+    const remote = {
+      prepare(sql) {
+        let params = [];
+        const statement = {
+          bind(...values) { params = values; return statement; },
+          async all() {
+            remoteQueries.push({ sql, params: [...params] });
+            if (sql === fenceStateSql) {
+              fenceStateCalls += 1;
+              assert.deepEqual(params, ["x_user", "creator_a"]);
+              return { results: [{ fence_token: "old-token", state: "release_pending", updated_at: NOW - 1 }] };
+            }
+            if (sql === restoreSql) {
+              restoreCalls += 1;
+              assert.deepEqual(params, ["x_user", "creator_a"]);
+              return { results: [{ fence_token: "new-token", state: "blocked" }] };
+            }
+            return { results: sqlite.prepare(sql).all(...params) };
+          },
+        };
+        return statement;
+      },
+    };
+    const counter = { n: 0 };
+    const db = overlayDb(
+      limitedDb(remote, counter, 200, isFixedSnapshotRead),
+      d1(scratch, localQueries),
+    );
+
+    const manifestKey = PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY;
+    let manifest = {
+      schema_version: 1,
+      revision: 1,
+      generated_at: NOW - 1,
+      entities: [{
+        entity_type: "x_user",
+        entity_id: "creator_a",
+        fence_token: "old-token",
+        blocked_at: NOW - 1,
+        reason: "visibility_revoke",
+      }],
+    };
+    let etag = "etag-1";
+    const manifestWrites = [];
+    const artifactObjects = new Map();
+    const bucket = {
+      async get(key) {
+        if (key !== manifestKey) return null;
+        const body = JSON.stringify(manifest);
+        return {
+          etag,
+          size: Buffer.byteLength(body),
+          async text() { return body; },
+        };
+      },
+      async head() { return null; },
+      async put(key, body, options) {
+        if (key === manifestKey) {
+          assert.equal(options?.onlyIf?.etagMatches, etag);
+          manifest = JSON.parse(String(body));
+          manifestWrites.push(structuredClone(manifest));
+          etag = "etag-" + String(manifestWrites.length + 1);
+          return { etag };
+        }
+        artifactObjects.set(key, String(body));
+        return { etag: "artifact-etag" };
+      },
+      async delete(key) { artifactObjects.delete(key); },
+    };
+    const env = {
+      DB: db,
+      R2: bucket,
+      KV: { async get() { return null; }, async put() {} },
+    };
+    const realNow = Date.now;
+    try {
+      Date.now = () => NOW * 1000;
+      await rebuildTarget(env, "users_index", "global");
+    } finally {
+      Date.now = realNow;
+    }
+
+    assert.equal(fenceStateCalls, 1);
+    assert.equal(restoreCalls, 1);
+    assert.deepEqual(
+      remoteQueries.filter((query) => query.sql === restoreSql).map((query) => query.params),
+      [["x_user", "creator_a"]],
+    );
+    assert.ok(remoteQueries.every((query) => isFixedSnapshotRead(query.sql, query.params)),
+      "every transitive remote query must be admitted by the exact fixed SQL policy");
+    assert.equal(counter.n, remoteQueries.length);
+    assert.ok(counter.n <= 200);
+    assert.equal(
+      localQueries.filter((sql) => /^\\s*UPDATE public_visibility_fences\\b/i.test(sql)).length,
+      1,
+      "the release CAS must remain on the local scratch database",
+    );
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, sourceChanges);
+    assert.deepEqual(
+      sqlite.prepare("SELECT fence_token, state, updated_at FROM public_visibility_fences WHERE entity_type = 'x_user' AND entity_id = 'creator_a'").get(),
+      { fence_token: "old-token", state: "release_pending", updated_at: NOW - 1 },
+    );
+    assert.deepEqual(
+      scratch.prepare("SELECT fence_token, state, updated_at FROM public_visibility_fences WHERE entity_type = 'x_user' AND entity_id = 'creator_a'").get(),
+      { fence_token: "new-token", state: "blocked", updated_at: NOW },
+    );
+    assert.equal(manifestWrites.length, 2);
+    assert.deepEqual(manifestWrites[0].entities, []);
+    assert.deepEqual(manifest.entities, [{
+      entity_type: "x_user",
+      entity_id: "creator_a",
+      fence_token: "new-token",
+      blocked_at: NOW,
+      reason: "visibility_release_cas_lost",
+    }]);
+    assert.deepEqual(manifestWrites[1].entities, manifest.entities);
+    assert.ok(artifactObjects.has("users/index.json"));
+  } finally {
+    sqlite.close();
+    scratch.close();
+  }
 });
