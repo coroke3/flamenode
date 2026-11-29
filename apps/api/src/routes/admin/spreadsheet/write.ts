@@ -944,7 +944,7 @@ export async function resolveSpreadsheetVideoChaptersImportUpsert(
     foreignKeys: prefix + "foreign_keys_json",
     primaryKeys: prefix + "primary_keys_json",
     requestIndex: prefix + "snapshot_request_index",
-    matchIndex: prefix + "match_request_index",
+    matchIndex: prefix + "request_index",
     snapshotCount: prefix + "snapshot_count",
     fkValuesJson: expectedReferences.map((_, index) => prefix + "fk_" + index + "_values_json"),
     fkCount: expectedReferences.map((_, index) => prefix + "fk_" + index + "_count"),
