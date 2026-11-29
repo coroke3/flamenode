@@ -55,7 +55,11 @@ function isAboutStats(value: unknown): value is AboutStatsBundleStats {
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+  // Own an ArrayBuffer-backed copy: newer TypeScript DOM types reject
+  // Uint8Array<ArrayBufferLike> as BufferSource because it may wrap SharedArrayBuffer.
+  const digestInput = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(digestInput).set(bytes);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", digestInput);
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
