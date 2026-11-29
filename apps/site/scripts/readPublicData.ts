@@ -617,6 +617,21 @@ export function openD1HttpReader(options: {
           throw new Error("D1 API invalid events-index count receipt");
         }
       }
+      // Bound response cardinality as well as request count. The SQL templates
+      // already impose these per-family limits; reject an inconsistent REST
+      // receipt before the CLI can serialize an oversized snapshot.
+      if (fixedEventsIndex) {
+        const kind = fixedEventsIndexReads.get(sql)?.kind;
+        const maxRows = kind === "staff" ? (params.length - 1) * 20
+          : kind === "junction" ? Math.min((params.length - 2) * 20, 1000)
+          : kind === "group" ? 50
+          : kind === "count" ? 1
+          : kind === "index" ? params[0] as number
+          : 0;
+        if (first.results.length > maxRows) {
+          throw new Error("D1 API events-index row receipt exceeds limit");
+        }
+      }
       return { results: first.results };
     },
   });

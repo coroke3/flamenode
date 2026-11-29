@@ -608,6 +608,36 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     }
     await buildEventsIndexData(capture().db, { generatedAt: 7 });
     assert.equal(catalog.size, 143);
+    const bounds = [
+      ["staff", ([sql]) => sql.includes("ranked_public_staff"), params => (params.length - 1) * 20],
+      ["junction", ([sql]) => sql.includes("ranked_group_events"), params => Math.min((params.length - 2) * 20, 1000)],
+      ["group", ([sql]) => sql.includes("FROM event_groups"), () => 50],
+      ["count", ([sql]) => sql.includes("COUNT(*) AS total"), () => 1],
+      ["index", ([sql]) => sql.includes("ORDER BY start_time DESC"), params => params[0]],
+    ];
+    for (const [kind, matches, limitFor] of bounds) {
+      const entry = [...catalog].find(([sql, params]) => matches([sql, params]));
+      assert.ok(entry, kind + " SQL captured");
+      const [sql, params] = entry;
+      const maxRows = limitFor(params);
+      for (const rowCount of [maxRows, maxRows + 1]) {
+        let sends = 0;
+        const guarded = reader(async (_url, init) => {
+          sends++;
+          assert.deepEqual(JSON.parse(init.body), { sql, params });
+          const results = Array.from({ length: rowCount }, () => kind === "count" ? { total: 0 } : { id: "fixture" });
+          return new Response(JSON.stringify({ success: true, result: [{ success: true, results }] }));
+        }, 1);
+        if (rowCount > maxRows) {
+          await assert.rejects(guarded.db.prepare(sql).bind(...params).all(),
+            kind === "count" ? /invalid events-index count receipt/ : /events-index row receipt exceeds limit/);
+        } else {
+          assert.equal((await guarded.db.prepare(sql).bind(...params).all()).results.length, rowCount);
+        }
+        assert.equal(sends, 1, kind + " terminal send");
+        assert.equal(guarded.statements(), 1, kind + " terminal charge");
+      }
+    }
     assert.throws(() => reader(async () => { throw new Error("unexpected send"); }, 20), /integer from 1 to 19/);
     for (const [sql, params] of catalog) {
       let sends = 0;
