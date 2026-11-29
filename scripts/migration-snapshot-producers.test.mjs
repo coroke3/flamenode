@@ -455,8 +455,14 @@ test("MIG-0509 regression: batched user index and index-handle profiles have sep
         Date.now = clock;
       }
       assert.deepEqual(list.payload, objects.get("users/index.json"));
-      assert.deepEqual(receipts.get(PUBLIC_X_ICON_MAP_KEY).payload,
-        projectPublicXIconMap(objects.get(PUBLIC_X_ICON_MAP_OBJECT_KEY), objects.get("users/index.json")));
+      const expectedIcons = projectPublicXIconMap(
+        objects.get(PUBLIC_X_ICON_MAP_OBJECT_KEY), objects.get("users/index.json"),
+      );
+      assert.ok(expectedIcons);
+      // The snapshot is JSON-decoded; the projection deliberately uses null-prototype entries.
+      const iconPayload = receipts.get(PUBLIC_X_ICON_MAP_KEY).payload;
+      assert.deepEqual(iconPayload, JSON.parse(JSON.stringify(expectedIcons)));
+      assert.ok(Object.hasOwn(iconPayload.entries, "__proto__"));
       for (const id of ["creator_a", "creator_b", "index_", "_index", "__proto__"]) {
         assert.equal(receipts.get(userProfileSnapshotKey(id)).payload.user.id, id);
       }
