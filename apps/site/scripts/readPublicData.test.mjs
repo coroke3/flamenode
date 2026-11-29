@@ -874,6 +874,67 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     }
   });
 
+  it("fixed REST CLI rejects malformed successful envelopes before output", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "read-public-data-envelope-"));
+    const env = { CLOUDFLARE_ACCOUNT_ID: ACCOUNT, FLAMENODE_D1_DATABASE_ID: DATABASE, FLAMENODE_D1_READ_TOKEN: TOKEN };
+    const good = { success: true, results: [{ total: 0 }] };
+    const cases = [
+      ["truthy outer string", { success: "false", result: [good] }],
+      ["truthy outer number", { success: 1, result: [good] }],
+      ["truthy outer object", { success: {}, result: [good] }],
+      ["truthy inner string", { success: true, result: [{ ...good, success: "false" }] }],
+      ["truthy inner number", { success: true, result: [{ ...good, success: 1 }] }],
+      ["truthy inner array", { success: true, result: [{ ...good, success: [] }] }],
+      ["nonarray result", { success: true, result: { 0: good } }],
+      ["extra success result", { success: true, result: [good, good] }],
+      ["extra failure result", { success: true, result: [good, { success: false, results: [] }] }],
+      ["missing result", { success: true, result: [] }],
+      ["missing rows", { success: true, result: [{ success: true }] }],
+      ["explicit failure", { success: false, result: [good] }],
+    ];
+    try {
+      for (const [i, [name, payload]] of cases.entries()) {
+        const dir = path.join(root, String(i)), out = path.join(dir, "events.json");
+        if (i % 2) {
+          fs.mkdirSync(dir);
+          fs.writeFileSync(out, "previous bytes");
+        }
+        let sends = 0;
+        const fetchFn = async (_url, init) => {
+          sends++;
+          const { sql, params } = JSON.parse(init.body);
+          assert.ok(sql.includes("COUNT(*) AS total"), name);
+          assert.equal(params.length, 0, name);
+          return new Response(JSON.stringify({ ...payload, errors: [{ code: 7500, message: TOKEN }] }));
+        };
+        await assert.rejects(MIGRATED.runReadPublicDataCli(
+          ["--d1-api", "--out", out, "--generated-at", "7"], env, fetchFn,
+        ), error => {
+          assert.match(error.message, /D1 API query failed \(status=200, codes=7500\)/, name);
+          assert.ok(!error.message.includes(TOKEN), name);
+          return true;
+        });
+        assert.equal(sends, 1, name);
+        if (i % 2) assert.equal(fs.readFileSync(out, "utf8"), "previous bytes", name);
+        else assert.equal(fs.existsSync(dir), false, name);
+      }
+      const out = path.join(root, "valid", "events.json");
+      let sends = 0;
+      await MIGRATED.runReadPublicDataCli(["--d1-api", "--out", out, "--generated-at", "7"], env, async (_url, init) => {
+        sends++;
+        const { sql } = JSON.parse(init.body);
+        return new Response(JSON.stringify({ success: true, errors: [], result: [{
+          success: true, results: sql.includes("COUNT(*) AS total") ? [{ total: 0 }] : [], meta: {},
+        }] }));
+      });
+      const output = JSON.parse(fs.readFileSync(out, "utf8"));
+      assert.equal(output.generated_at, 7);
+      assert.deepEqual(output.items, []);
+      assert.deepEqual(output.group_sections, []);
+      assert.equal(sends, 3);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("fixed REST CLI retains the 19-read cap and never writes on terminal failure", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "read-public-data-fixed-cap-"));
     const env = { CLOUDFLARE_ACCOUNT_ID: ACCOUNT, FLAMENODE_D1_DATABASE_ID: DATABASE, FLAMENODE_D1_READ_TOKEN: TOKEN };
