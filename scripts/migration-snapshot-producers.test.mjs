@@ -2607,3 +2607,78 @@ test("SEC-558: users_index exercises the conditional visibility-fence CAS-loss S
     scratch.close();
   }
 });
+
+
+test("SEC-558: fixed policy rejects malformed fence and approval binds before D1 dispatch", async () => {
+  const { openD1HttpReader } = await import("../apps/site/scripts/readPublicData.ts");
+  const sent = [];
+  const reader = openD1HttpReader({
+    accountId: "a".repeat(32),
+    databaseId: "b".repeat(32),
+    token: "fixture-token",
+    maxStatements: 20,
+    fetchFn: async (_url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ success: true, result: [{ success: true, results: [] }] }));
+    },
+  });
+  const counter = { n: 0 };
+  const guarded = limitedDb(reader.db, counter, 20, isFixedSnapshotRead);
+  const fenceStateSql = `SELECT fence_token, state, updated_at
+     FROM public_visibility_fences
+     WHERE entity_type = ? AND entity_id = ?
+     LIMIT 1`;
+  const fenceRestoreSql = `SELECT fence_token, state
+       FROM public_visibility_fences
+       WHERE entity_type = ? AND entity_id = ?
+       LIMIT 1`;
+  const approvalSql = `SELECT approval_status
+       FROM x_users WHERE LOWER(id) = LOWER(?) LIMIT 1`;
+
+  // Preserve CURRENT's exact x_user fence contract and the case-insensitive
+  // approval lookup; approval IDs remain trimmed but need not be lowercased.
+  for (const [sql, params] of [
+    [fenceStateSql, ["x_user", "creator_a"]],
+    [fenceRestoreSql, ["x_user", "creator_a"]],
+    [approvalSql, ["Creator_A"]],
+  ]) {
+    assert.equal(isFixedSnapshotRead(sql, params), true, "valid fixed shape and binds");
+  }
+
+  const rejected = [
+    [fenceStateSql, ["event", "creator_a"]],
+    [fenceStateSql, ["X_USER", "creator_a"]],
+    [fenceStateSql, ["x_user", "Creator_A"]],
+    [fenceStateSql, ["x_user", " creator_a"]],
+    [fenceStateSql, ["x_user", "creator_a "]],
+    [fenceStateSql, ["x_user", ""]],
+    [fenceStateSql, ["x_user", 1]],
+    [fenceStateSql, ["x_user", "creator_a", "extra"]],
+    [fenceStateSql, ["x_user"]],
+    [fenceRestoreSql, ["event", "creator_a"]],
+    [fenceRestoreSql, ["x_user", "Creator_A"]],
+    [fenceRestoreSql, ["x_user", " creator_a"]],
+    [fenceRestoreSql, ["x_user", "creator_a "]],
+    [approvalSql, []],
+    [approvalSql, [""]],
+    [approvalSql, [" creator_a"]],
+    [approvalSql, ["creator_a "]],
+    [approvalSql, [null]],
+    [approvalSql, [123]],
+    [approvalSql, ["creator_a", "extra"]],
+  ];
+  for (const [sql, params] of rejected) {
+    assert.equal(isFixedSnapshotRead(sql, params), false, "invalid fixed bind tuple");
+    await assert.rejects(
+      guarded.prepare(sql).bind(...params).all(),
+      /invalid fixed snapshot binds/,
+    );
+  }
+
+  const sparseFence = ["x_user", "creator_a"];
+  delete sparseFence[1];
+  assert.equal(isFixedSnapshotRead(fenceStateSql, sparseFence), false);
+  assert.equal(counter.n, 0, "invalid binds must not reserve a remote read");
+  assert.equal(reader.statements(), 0, "invalid binds must not reach the REST reader");
+  assert.deepEqual(sent, [], "invalid binds must not dispatch a D1 request");
+});
