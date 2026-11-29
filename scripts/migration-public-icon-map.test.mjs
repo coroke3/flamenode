@@ -513,3 +513,115 @@ test("SEC: Astro users-index supplement preserves __proto__ and constructor X ID
   assert.equal(Object.getPrototypeOf(projected.entries), null);
   assert.match(JSON.stringify(projected), /"__proto__"/);
 });
+
+test("Issue #950: migrated SQLite creator projection and batched profiles agree with emitted link eligibility", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { registerHooks } = await import("node:module");
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      try { return next(specifier, context); }
+      catch (error) {
+        if (/^\.\.?\//.test(specifier) && !path.extname(specifier)) return next(specifier + ".ts", context);
+        throw error;
+      }
+    },
+  });
+  const sqlite = new DatabaseSync(":memory:");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fn950-migrated-"));
+  try {
+    const { loadPublicCreatorProjectionSources, buildPublicUsersIndexItems } = await import("../src/lib/publicData/publicCreatorProjection.ts");
+    const { buildPublicXIconMapPayloadFromProjection } = await import("../src/lib/publicData/publicIconProjection.ts");
+    const { readUserObjects } = await import("../apps/site/scripts/batchedUserReader.ts");
+    const { wrapSnapshot } = await import("../apps/site/scripts/produceSnapshots.ts");
+    const { loadUserBuildDataFrom, userPayloadSourceFromEnv } = await import("../apps/site/src/lib/userData.ts");
+    const { USERS_INDEX_KEY, userProfileSnapshotKey } = await import("../apps/site/src/lib/publicDataLoader.ts");
+    const { buildVideoPages } = await import("../apps/site/src/lib/videoPage.ts");
+    const { FIXTURE_VIDEO_DETAIL_PAYLOADS } = await import("../apps/site/src/lib/videoFixtures.ts");
+    const now = 1_760_000_000, generation = "issue-950-migrated";
+    const migrations = path.resolve("migrations");
+    for (const name of fs.readdirSync(migrations).filter(n => n.endsWith(".sql")).sort((a, b) => a.localeCompare(b))) {
+      const sql = fs.readFileSync(path.join(migrations, name), "utf8");
+      if (name === "0043_db_canonical_migration.sql") {
+        sqlite.exec("BEGIN IMMEDIATE"); sqlite.exec(sql); sqlite.exec("COMMIT");
+      } else sqlite.exec(sql);
+    }
+    sqlite.exec("PRAGMA foreign_keys = ON");
+    sqlite.prepare('INSERT INTO "user" (id) VALUES (?)').run("auth-950");
+    const icon = "https://example.com/registered.png", historical = "https://example.com/historical.png";
+    const cases = [
+      { id: "reg_icon", status: "approved", registered: icon, legacy: historical, emitted: true },
+      { id: "reg_none", status: "pending", registered: null, legacy: null, emitted: true },
+      { id: "orphan_icon", status: null, registered: null, legacy: historical, emitted: false },
+      { id: "orphan_none", status: null, registered: null, legacy: null, emitted: false },
+      { id: "rejected_user", status: "rejected", registered: icon, legacy: historical, emitted: false },
+    ];
+    const putUser = sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status, profile_text, icon_url) VALUES (?, ?, ?, ?, ?)");
+    for (const c of cases) if (c.status) putUser.run(c.id, c.id, c.status, "Profile", c.registered);
+    const putVideo = sqlite.prepare("INSERT INTO videos (id, title, youtube_video_id, creator_display_name, creator_x_user_id, creator_icon_url, submitted_by_user_id, visibility_status, scheduled_time, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'auth-950', 'public', ?, ?, ?)");
+    for (const [i, c] of cases.entries()) {
+      // Legacy orphan rows cannot be created with current FK enforcement. Only
+      // the disposable fixture models this historical state; restore FK immediately.
+      if (!c.status) sqlite.exec("PRAGMA foreign_keys = OFF");
+      try { putVideo.run("work-" + i, "Work " + i, "vid" + String(i).padStart(8, "0"), c.id, c.id, c.legacy, now, now, now); }
+      finally { if (!c.status) sqlite.exec("PRAGMA foreign_keys = ON"); }
+    }
+    sqlite.exec("PRAGMA query_only = ON");
+    const before = sqlite.prepare("SELECT total_changes() AS n").get().n;
+    const queries = [];
+    const db = { prepare(sql) {
+      assert.match(sql, /^\s*(SELECT|WITH)\b/i);
+      queries.push(sql);
+      const statement = sqlite.prepare(sql);
+      let args = [];
+      const st = { bind(...v) { args = v; return st; }, async all() { return { results: statement.all(...args) }; } };
+      return st;
+    } };
+    const sources = await loadPublicCreatorProjectionSources(db, now);
+    const index = { generated_at: now, items: buildPublicUsersIndexItems(sources, now) };
+    const projected = projectPublicXIconMap(buildPublicXIconMapPayloadFromProjection(sources, now), index);
+    assert.deepEqual(index.items.map(row => row.x_id).sort(), cases.filter(c => c.status !== "rejected").map(c => c.id).sort());
+    assert.deepEqual(sources.orphans.map(row => row.x_id).sort(), ["orphan_icon", "orphan_none"]);
+    const profiles = await readUserObjects(db, index.items.map(row => row.x_id), now);
+    assert.deepEqual([...profiles.keys()].sort(), ["users/reg_icon.json", "users/reg_none.json"]);
+    assert.equal(queries.length, 6, "three index reads, one profile and two ranked reads");
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, before);
+    const snapshots = [wrapSnapshot(USERS_INDEX_KEY, generation, index), wrapSnapshot(PUBLIC_X_ICON_MAP_KEY, generation, projected)];
+    for (const c of cases.filter(c => c.emitted)) snapshots.push(wrapSnapshot(userProfileSnapshotKey(c.id), generation, profiles.get("users/" + c.id + ".json")));
+    for (const s of snapshots) {
+      const file = path.join(dir, s.key);
+      fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, s.json);
+    }
+    const manifestFile = path.join(dir, "manifest.json");
+    fs.writeFileSync(manifestFile, JSON.stringify({ schemaVersion: 1, generation,
+      allowedKeys: snapshots.map(s => s.key), blockedKeys: [userProfileSnapshotKey("rejected_user")] }));
+    const env = { FLAMENODE_SNAPSHOT_DIR: dir, FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile, FLAMENODE_SNAPSHOT_GENERATION: generation };
+    const [inventory, iconMap] = await Promise.all([
+      loadUserBuildDataFrom(userPayloadSourceFromEnv(env)), loadPublicXIconMapForBuild(env),
+    ]);
+    assert.deepEqual([...inventory.users.keys()].sort(), ["reg_icon", "reg_none"]);
+    assert.deepEqual(inventory.index.map(row => row.x_id).sort(), ["reg_icon", "reg_none"]);
+    assert.equal(iconMap.get("orphan_icon").source, "registered");
+    assert.equal(iconMap.get("orphan_none").source, "none");
+    const baseVideo = FIXTURE_VIDEO_DETAIL_PAYLOADS["vid-bbb"];
+    const baseEvent = (await loadEventBuildData({})).details.get("autumn-collab-2026");
+    assert.ok(baseEvent);
+    for (const c of cases) {
+      const href = c.emitted ? "/user/" + c.id : null;
+      const member = { id: "m-950", display_name: c.id, x_user_id: c.id, role_label: "Video", icon_url: c.legacy, has_public_profile: false };
+      const input = { ...baseVideo, video: { ...baseVideo.video, creator_x_user_id: c.id, creator_has_public_profile: false }, public_members: [member] };
+      const page = buildVideoPages(input, "fixture:vid-bbb", now, iconMap, null, null, inventory.users)[0];
+      assert.equal(page.data.creator.profileHref, href, c.id);
+      assert.equal(page.data.members[0].profileHref, href, c.id);
+      assert.equal(page.jsonLd[0].author.url, href ? new URL(href, page.jsonLd[0].url).toString() : undefined, c.id);
+      const expectedIcon = c.registered && c.emitted ? c.registered : c.legacy;
+      assert.equal(page.data.members[0].iconUrl, expectedIcon, c.id);
+      const detail = { ...baseEvent, publicStaff: [{ ...baseEvent.publicStaff[0], x_user_id: c.id, icon_url: c.legacy, has_public_profile: false }] };
+      const staff = projectEventDetailIcons(detail, iconMap, inventory.users);
+      assert.equal(staff.publicStaff[0].has_public_profile, c.emitted, c.id);
+      assert.equal(staff.publicStaff[0].icon_url, expectedIcon, c.id);
+      assert.equal(buildEventDetailData(eventIslandDetail(staff), now).staff[0].profileHref, href, c.id);
+    }
+  } finally {
+    sqlite.close(); fs.rmSync(dir, { recursive: true, force: true }); hook.deregister();
+  }
+});
