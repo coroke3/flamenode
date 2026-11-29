@@ -4,7 +4,7 @@ import { sqliteTable, text } from "drizzle-orm/sqlite-core";
 import * as schema from "@flamenode/db/schema";
 import { buildUnmountedAuthConfig, linkDiscordAccountAtomically } from "../src/auth/authjs.ts";
 import { Hono } from "hono";
-import { createXIdRoutes } from "../src/routes/xid/index.ts";
+import { createXidRoutes } from "../src/routes/xid/index.ts";
 const u04arLinkAudit = sqliteTable("u04ar_link_audit", {
   id: text("id").primaryKey(),
   target_id: text("target_id").notNull(),
@@ -219,7 +219,7 @@ async function probeActiveX(rawDb) {
     await next();
   };
   const app = new Hono();
-  app.route("/api/xid", createXIdRoutes({ session }));
+  app.route("/api/xid", createXidRoutes({ session }));
   const send = () => app.request("/api/xid/active", {
     method: "POST",
     headers: { "Content-Type": "application/json", Origin: "https://flamenode.test" },
