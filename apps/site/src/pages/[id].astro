@@ -12,9 +12,11 @@ import PublicLayout from "../layouts/PublicLayout.astro";
 import { VideoPageIsland } from "../components/VideoPageIsland.ts";
 import { gaMeasurementId } from "../lib/pageHead.ts";
 import { loadVideoPagesForBuild, type VideoPage } from "../lib/videoPage.ts";
+import { loadUserBuildData } from "../lib/userData.ts";
 
 export async function getStaticPaths() {
-  const pages = await loadVideoPagesForBuild();
+  const emittedProfiles = await loadUserBuildData();
+  const pages = await loadVideoPagesForBuild(process.env, undefined, emittedProfiles.users);
   return pages.map((page) => ({ params: { id: page.slug }, props: { page } }));
 }
 

@@ -11,13 +11,18 @@ import { getEventBuildData } from "../../../lib/eventData.ts";
 import { loadPublicXIconMapForBuild, projectEventDetailIcons } from "../../../lib/publicIconMap.ts";
 import { buildEventJsonLd, eventIslandDetail } from "../../../lib/eventDetail.ts";
 import { buildPageHead, serializeJsonLd } from "../../../lib/pageHead.ts";
+import { loadUserBuildData } from "../../../lib/userData.ts";
 import type { StaticEventDetail } from "../../../../../src/lib/publicData/staticEventDetailCore.ts";
 
 export async function getStaticPaths() {
-  const [{ details }, iconMap] = await Promise.all([getEventBuildData(), loadPublicXIconMapForBuild()]);
-  return [...details.values()].map((detail) => ({
+  const [eventData, iconMap, userData] = await Promise.all([
+    getEventBuildData(),
+    loadPublicXIconMapForBuild(),
+    loadUserBuildData(),
+  ]);
+  return [...eventData.details.values()].map((detail) => ({
     params: { id: detail.event.id },
-    props: { detail: projectEventDetailIcons(detail, iconMap) },
+    props: { detail: projectEventDetailIcons(detail, iconMap, userData.users) },
   }));
 }
 
