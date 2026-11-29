@@ -229,6 +229,12 @@ test("SEC-800: direct preparation reads never classify provider text as a domain
 
 test("SEC-933: non-admin Hono owner transfer uses one combined core preparation read", async () => {
   const s = setup({ user: MEMBER });
+  s.sqlite.exec(
+    "INSERT INTO x_users (id, x_name, approval_status) VALUES ('target_x', 'Target', 'approved');" +
+    "INSERT INTO x_user_account_links (auth_user_id, x_user_id, link_role) VALUES ('admin-1', 'target_x', 'owner');" +
+    "INSERT INTO event_staff (id, event_id, x_user_id, display_name, permission_preset, is_public, created_at, updated_at) " +
+    "VALUES ('s-target', 'ev-1', 'target_x', 'Target', 'reviewer', 0, 1, 1);",
+  );
   try {
     const readsBefore = s.stats.reads;
     const result = await s.send("POST", "/owner-transfer", transfer);
