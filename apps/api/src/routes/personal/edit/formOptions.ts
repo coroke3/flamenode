@@ -148,7 +148,7 @@ function formExtra() {
          WHERE a.video_id = ?1 AND a.event_id IN (SELECT event_id FROM stq) AND a.question_id IN (SELECT id FROM stq)
          ORDER BY a.event_id, a.question_id
          LIMIT ${MAX_STAGE_ANSWER_ROWS + 1}) q`,
-      softwareArms(),
+      softwareArms("EXISTS (SELECT 1 FROM v)"),
       candidateArms(),
     ],
   };

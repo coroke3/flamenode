@@ -742,6 +742,30 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("U02b missing video preserves 404 before unrelated global JSON arms are parsed", async () => {
+    const previousSettings = sqlite.prepare("SELECT default_editable_fields, upcoming_editable_fields FROM system_settings WHERE id = 'default'").get();
+    const previousSoftware = sqlite.prepare("SELECT name FROM software_catalog WHERE id = 'sw1'").get();
+    assert.ok(previousSettings && previousSoftware);
+    try {
+      // Both global rows would exceed the per-row JSON parser budget if they were emitted.
+      sqlite.prepare("UPDATE system_settings SET default_editable_fields = ? WHERE id = 'default'").run("x".repeat(65_536));
+      sqlite.prepare("UPDATE software_catalog SET name = ? WHERE id = 'sw1'").run("z".repeat(65_536));
+      const responses = [
+        await call(url("no-such-video", ""), "tok-alice"),
+        await call(url("no-such-video", "/permissions"), "tok-alice"),
+        await call(formUrl("no-such-video"), "tok-alice"),
+      ];
+      for (const response of responses) {
+        assert.equal(response.status, 404);
+        assert.deepEqual(response.body, { error: "not_found" });
+      }
+    } finally {
+      sqlite.prepare("UPDATE system_settings SET default_editable_fields = ?, upcoming_editable_fields = ? WHERE id = 'default'")
+        .run(previousSettings.default_editable_fields, previousSettings.upcoming_editable_fields);
+      sqlite.prepare("UPDATE software_catalog SET name = ? WHERE id = 'sw1'").run(previousSoftware.name);
+    }
+  });
+
   test("U02b bytes: options are cut so the response stays <= 64 KiB (nextOffset continues); an attached event that cannot fit fails closed (503)", async () => {
     for (let i = 0; i < 6; i += 1) sqlite.prepare("INSERT INTO events (id, title, visibility_status, allow_user_video_event_links, entry_start_time, parts_json) VALUES (?, ?, 'public', 1, 1, ?)").run(`zb${i}`, `Big ${i}`, "x".repeat(20_000));
     try {
