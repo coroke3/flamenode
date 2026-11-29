@@ -43,6 +43,8 @@ test("U04AR: actual unmounted Auth.js DrizzleAdapter create/update/delete lifecy
   const stateDir = path.join(workDir, "state");
   const configPath = path.join(workDir, "wrangler.toml");
   const port = await freePort();
+  const inspectorPort = await freePort();
+  assert.notEqual(inspectorPort, port);
   const base = "http://127.0.0.1:" + port;
   fs.writeFileSync(configPath, [
     'name = "flamenode-u04ar-auth-adapter"',
@@ -61,6 +63,7 @@ test("U04AR: actual unmounted Auth.js DrizzleAdapter create/update/delete lifecy
   const child = spawn(process.execPath, [
     wranglerBin, "dev", "--local", "--config", configPath,
     "--persist-to", stateDir, "--port", String(port), "--ip", "127.0.0.1",
+    "--inspector-port", String(inspectorPort),
   ], {
     cwd: REPO_ROOT,
     stdio: ["ignore", "pipe", "pipe"],
