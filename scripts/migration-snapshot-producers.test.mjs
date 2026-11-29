@@ -807,6 +807,84 @@ test("event and video kinds: produced, accepted by the MIG-0502 / MIG-0507 loade
   }
 });
 
+test("MIG-0509 regression: batched public index event and global list have distinct build-local receipts", async () => {
+  const { selectApiArtifacts } = await import("../apps/site/scripts/publishApiArtifacts.ts");
+  const { createHash } = await import("node:crypto");
+  // The remote source may have a previously tracked raw list OR detail.
+  // Both use the same physical key, so they cannot both be live in CURRENT.
+  for (const priorTarget of ["events_index", "event"]) {
+    const sqlite = migrated();
+    try {
+      seed(sqlite);
+      const insert = sqlite.prepare("INSERT INTO events (id, title, visibility_status, start_time, end_time, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)");
+      for (const [offset, id] of ["index", "Index", "index_"].entries()) {
+        insert.run(id, "Public " + id, "public", NOW - 86400 + offset + 1, NOW + 86400 * 5, NOW, NOW);
+      }
+      sqlite.prepare("INSERT INTO event_groups (id, name, slug, visibility_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run("collision-group", "Collision group", "collision-group", "public", NOW, NOW);
+      const member = sqlite.prepare("INSERT INTO event_group_events (event_group_id, event_id, created_at, updated_at) VALUES (?, ?, ?, ?)");
+      member.run("collision-group", "index", NOW, NOW);
+      member.run("collision-group", "private-event", NOW, NOW);
+      sqlite.prepare("INSERT INTO static_artifacts (id, target_type, target_id, object_key, content_hash, schema_version, generated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run("prior-tracking", priorTarget, priorTarget === "event" ? "index" : "global", "events/index.json", "prior-hash", 1, NOW - 10);
+      const tracking = () => sqlite.prepare("SELECT * FROM static_artifacts ORDER BY id").all();
+      const before = tracking();
+      const log = [];
+      const result = await produceSnapshots({
+        db: readOnly(sqlite, log), mode: "batched",
+        generation: "gen-index-collision", nowSec: NOW, trending: TRENDING,
+      });
+      assert.deepEqual(tracking(), before, "source tracking remains unchanged");
+      assert.ok(result.report.d1Statements <= 200);
+      assert.equal(log.some(sql => /static_artifacts|static_rebuild_queue/.test(sql)), false);
+      const byKey = new Map(result.snapshots.map(s => [s.key, JSON.parse(s.json)]));
+      const list = byKey.get("snapshot/event-index/current.json");
+      assert.ok(Array.isArray(list.payload.items));
+      assert.ok(Array.isArray(list.payload.group_sections));
+      const rawGroup = list.payload.group_sections.find(group => group.id === "collision-group");
+      assert.ok(rawGroup);
+      assert.deepEqual(rawGroup.events.map(row => row.id), ["index"]);
+      const ids = list.payload.items.map(row => row.id);
+      for (const id of ["index", "Index", "index_", "public-event"]) {
+        assert.ok(ids.includes(id), "list contains " + id);
+        for (const kind of ["detail", "release"]) {
+          const key = "snapshot/event-" + kind + "/" + id + ".json";
+          const receipt = byKey.get(key);
+          assert.ok(receipt, key);
+          assert.equal(receipt.key, key);
+          assert.equal(receipt.payload.event.id, id);
+          assert.equal(receipt.visibility, "public");
+          assert.equal(receipt.generation, "gen-index-collision");
+          assert.equal(receipt.sha256, createHash("sha256").update(JSON.stringify(receipt.payload)).digest("hex"));
+        }
+      }
+      assert.equal(ids.includes("private-event"), false);
+      assert.equal(byKey.has("snapshot/event-detail/private-event.json"), false);
+      assert.ok(result.manifest.blockedKeys.includes("snapshot/event-detail/private-event.json"));
+      assert.notEqual(list.sha256, byKey.get("snapshot/event-detail/index.json").sha256);
+      assert.equal(list.sha256, createHash("sha256").update(JSON.stringify(list.payload)).digest("hex"));
+      const artifacts = selectApiArtifacts(result);
+      assert.equal(artifacts.at(-1).key, "events/index.json");
+      assert.deepEqual(JSON.parse(artifacts.at(-1).body), list.payload);
+      const release = artifacts.find(item => item.key === "events/index/release.v1.json");
+      assert.ok(release);
+      assert.equal(JSON.parse(release.body).event.id, "index");
+      const data = await loadEventBuildData({}, {
+        source: { read: async key => byKey.has(key) ? new TextEncoder().encode(JSON.stringify(byKey.get(key))) : null },
+        manifest: result.manifest, generation: "gen-index-collision",
+      });
+      assert.equal(data.details.get("index")?.event.id, "index");
+      assert.equal(data.releases.get("index")?.event.id, "index");
+      assert.ok(data.index?.events.some(row => row.id === "index"));
+      const normalizedGroup = data.index.groupSections.find(group => group.id === "collision-group");
+      assert.ok(normalizedGroup);
+      assert.deepEqual(normalizedGroup.events.map(row => row.id), ["index"]);
+    } finally {
+      sqlite.close();
+    }
+  }
+});
+
 test("MIG-0509 regression: build capture deletes stale objects during bulk tracking reconciliation", async () => {
   const sqlite = migrated();
   try {

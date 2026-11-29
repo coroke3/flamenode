@@ -445,7 +445,30 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     const publicEventRows = await allRows(evDb,
       `SELECT id FROM events WHERE visibility_status = 'public' ORDER BY id ASC LIMIT ?`, ID_LIST_LIMIT + 1);
     const eventIds = verifiedPublicEventIds(publicEventRows);
-    await rebuildTarget(evEnv as never, "events_index", "global");
+    // CURRENT's global list and a public event named "index" share the
+    // raw events/index.json key and the live tracking-key unique constraint.
+    // Isolate only the batched build's list tracking. Direct/oracle mode
+    // retains its original behavior, including its legacy key limitation.
+    const isolateEventIndex = batched && eventIds.includes("index");
+    let eventIndexEnv = evEnv;
+    if (isolateEventIndex) {
+      const indexTracking = await openMigratedScratch();
+      eventIndexEnv = {
+        ...evEnv,
+        DB: {
+          prepare(sql: string) {
+            // Keep group visibility reads/writes and shared R2/KV on evEnv.
+            return (TRACKING_TABLE_REFERENCE.test(executableSqlForRouting(sql))
+              ? indexTracking : evDb).prepare(sql);
+          },
+        },
+      };
+    }
+    await rebuildTarget(eventIndexEnv as never, "events_index", "global");
+    const eventIndexPayload = isolateEventIndex ? evObjects.get("events/index.json") : undefined;
+    // Only a build-local Map entry, never a real R2 object. If the composed
+    // detail is absent, it cannot accidentally inherit the list payload.
+    if (isolateEventIndex) evObjects.delete("events/index.json");
     for (const id of eventIds) {
       for (const target of ["event_base", "event_slots", "event_release", "event"]) await rebuildTarget(evEnv as never, target, id);
     }
@@ -494,7 +517,7 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
       }
     }
 
-    add(EVENT_INDEX_KEY, evObjects.get("events/index.json"));
+    add(EVENT_INDEX_KEY, isolateEventIndex ? eventIndexPayload : evObjects.get("events/index.json"));
     for (const id of eventIds) {
       add(eventDetailKey(id), evObjects.get(`events/${id}.json`));
       add(eventReleaseKey(id), evObjects.get(eventReleaseObjectKey(id)));
