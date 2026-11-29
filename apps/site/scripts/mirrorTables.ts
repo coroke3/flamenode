@@ -71,17 +71,28 @@ export async function mirrorTables(
   scratch: MirrorSource,
   tables: readonly string[] = MIRRORED_TABLES,
   pageSize: number = DEFAULT_MIRROR_PAGE_SIZE,
+  options: { requireEmpty?: boolean } = {},
 ): Promise<MirrorReport> {
   if (!Number.isSafeInteger(pageSize) || pageSize < 1) {
     throw new RangeError("mirror pageSize must be a positive safe integer");
   }
   const report: MirrorReport = { statements: 0, rows: 0 };
+  const quoteIdentifier = (value: string): string => `"${value.replaceAll('"', '""')}"`;
+  // The build owns a fresh scratch DB. Check every destination before any
+  // mutation or remote read, so migration seed rows cannot be overwritten.
+  // Generic callers retain the original replacement contract.
+  if (options.requireEmpty) {
+    for (const table of tables) {
+      if ((await rows(scratch, `SELECT 1 AS present FROM ${quoteIdentifier(table)} LIMIT 1`)).length !== 0) {
+        throw new Error(`mirror: destination table ${table} is not empty`);
+      }
+    }
+  }
   // Tables are filled one after the other, in any order; the source already satisfied its own constraints.
   await run(scratch, "PRAGMA foreign_keys = OFF");
   for (const trigger of await rows(scratch, `SELECT name FROM sqlite_master WHERE type = 'trigger'`)) {
     await run(scratch, `DROP TRIGGER IF EXISTS "${String(trigger.name)}"`);
   }
-  const quoteIdentifier = (value: string): string => `"${value.replaceAll('"', '""')}"`;
   for (const table of tables) {
     // table_xinfo sees generated/hidden names too. Copy only ordinary writable
     // columns, but use every name when deciding whether SQLite's rowid aliases
@@ -100,7 +111,7 @@ export async function mirrorTables(
       throw new Error(`mirror: table ${table} shadows the receipt cursor alias`);
     }
     const quoted = columns.map(quoteIdentifier).join(", ");
-    const insert = `INSERT OR REPLACE INTO ${quoteIdentifier(table)} (${quoted}) VALUES (${columns.map(() => "?").join(", ")})`;
+    const insert = `INSERT OR ${options.requireEmpty ? "ABORT" : "REPLACE"} INTO ${quoteIdentifier(table)} (${quoted}) VALUES (${columns.map(() => "?").join(", ")})`;
     const sourceAlias = quoteIdentifier("mirror_source");
     const rowidExpression = `${sourceAlias}.${quoteIdentifier(rowidColumn)}`;
     const sourceColumns = columns.map((column) => `${sourceAlias}.${quoteIdentifier(column)}`).join(", ");

@@ -1539,7 +1539,7 @@ test("MIG-0509 regression: all migrated mirror tables admit the exact signed-row
       },
     });
     const counter = { n: 0 };
-    const report = await mirrorTables(limitedDb(reader.db, counter, 200, isFixedSnapshotRead), d1(scratch), undefined, pageSize);
+    const report = await mirrorTables(limitedDb(reader.db, counter, 200, isFixedSnapshotRead), d1(scratch), undefined, pageSize, { requireEmpty: true });
     assert.deepEqual(report, { rows: totalRows, statements: totalPages });
     assert.equal(reader.statements(), totalPages);
     assert.equal(counter.n, totalPages);
@@ -1799,6 +1799,83 @@ test("MIG-0509 regression: mirror rejects invalid or nonprogressing cursor recei
       } finally { scratch.close(); }
     }
   } finally { source.close(); }
+});
+
+test("MIG-0509 regression: fresh mirror rejects conflicting receipts without changing generic replacement", async () => {
+  const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
+  const shapes = [
+    { ddl: "id TEXT PRIMARY KEY NOT NULL, label TEXT", first: ["a", "A"], second: ["b", "B"], conflict: ["a", "C"] },
+    { ddl: "id TEXT NOT NULL, part TEXT NOT NULL, label TEXT, PRIMARY KEY(id,part)", first: ["a", "p", "A"], second: ["a", "q", "B"], conflict: ["a", "p", "C"] },
+    { ddl: "id TEXT PRIMARY KEY NOT NULL, alias TEXT UNIQUE NOT NULL, label TEXT", first: ["a", "x", "A"], second: ["b", "y", "B"], conflict: ["c", "x", "C"] },
+    { ddl: "id TEXT PRIMARY KEY NOT NULL, alias TEXT NOT NULL, label TEXT", index: "CREATE UNIQUE INDEX live_alias ON mirror_fixture(alias) WHERE label <> 'hidden'", first: ["a", "x", "A"], second: ["b", "y", "B"], conflict: ["c", "x", "C"] },
+  ];
+  for (const shape of shapes) {
+    for (const pageSize of [1, 2, 3, 300]) {
+      for (const mode of ["stable", "conflict", "seeded", "genericConflict", "genericSeeded"]) {
+        const source = new DatabaseSync(":memory:"), scratch = new DatabaseSync(":memory:");
+        try {
+          for (const db of [source, scratch]) {
+            db.exec("CREATE TABLE mirror_fixture (" + shape.ddl + ")");
+            if (shape.index) db.exec(shape.index);
+          }
+          const insert = db => db.prepare("INSERT INTO mirror_fixture VALUES (" + shape.first.map(() => "?").join(",") + ")");
+          insert(source).run(...shape.first);
+          insert(source).run(...shape.second);
+          const seed = mode === "seeded" || mode === "genericSeeded";
+          const corrupt = mode === "conflict" || mode === "genericConflict";
+          if (seed) insert(scratch).run(...shape.first);
+          const sourceRows = source.prepare("SELECT CAST(rowid AS TEXT) AS __rid, * FROM mirror_fixture ORDER BY rowid").all();
+          const receipts = [...sourceRows];
+          if (corrupt) {
+            const keys = Object.keys(sourceRows[0]).filter(key => key !== "__rid");
+            receipts.push({ __rid: "3", ...Object.fromEntries(keys.map((key,i) => [key, shape.conflict[i]])) });
+          }
+          let reads = 0;
+          const remote = { prepare(sql) { return { bind(after, limit) { return { async all() {
+            reads++;
+            assert.equal(limit, pageSize);
+            const selected = receipts.filter(row => sql.includes(" >= ") ? BigInt(row.__rid) >= BigInt(after) : BigInt(row.__rid) > BigInt(after));
+            return { results: selected.slice(0, limit) };
+          } }; } }; } };
+          const generic = mode.startsWith("generic");
+          const copying = mirrorTables(remote, d1(scratch), ["mirror_fixture"], pageSize, generic ? {} : { requireEmpty: true });
+          if (mode === "seeded") {
+            await assert.rejects(copying, /destination table mirror_fixture is not empty/);
+            assert.equal(reads, 0);
+            assert.equal(scratch.prepare("SELECT count(*) n FROM mirror_fixture").get().n, 1);
+          } else if (mode === "conflict") {
+            await assert.rejects(copying, /UNIQUE constraint failed/);
+            assert.equal(reads, Math.ceil(3 / pageSize));
+            assert.equal(scratch.prepare("SELECT count(*) n FROM mirror_fixture").get().n, 2);
+            assert.deepEqual(scratch.prepare("SELECT * FROM mirror_fixture ORDER BY rowid").all(), source.prepare("SELECT * FROM mirror_fixture ORDER BY rowid").all());
+          } else {
+            const expectedRows = corrupt ? 3 : 2;
+            const expectedReads = Math.floor(expectedRows / pageSize) + 1;
+            assert.deepEqual(await copying, { rows: expectedRows, statements: expectedReads });
+            assert.equal(reads, expectedReads);
+            assert.equal(scratch.prepare("SELECT count(*) n FROM mirror_fixture").get().n, 2);
+            if (!corrupt) assert.deepEqual(scratch.prepare("SELECT * FROM mirror_fixture ORDER BY rowid").all(), source.prepare("SELECT * FROM mirror_fixture ORDER BY rowid").all());
+          }
+          assert.deepEqual(source.prepare("SELECT CAST(rowid AS TEXT) AS __rid, * FROM mirror_fixture ORDER BY rowid").all(), sourceRows);
+          assert.equal(scratch.prepare("PRAGMA quick_check").get().quick_check, "ok");
+        } finally { source.close(); scratch.close(); }
+      }
+    }
+  }
+  // A seeded later table must fail before an earlier table is populated or
+  // scratch triggers / FK settings are changed.
+  const scratch = new DatabaseSync(":memory:");
+  try {
+    scratch.exec("PRAGMA foreign_keys=ON; CREATE TABLE first_table (id TEXT PRIMARY KEY); CREATE TABLE second_table (id TEXT PRIMARY KEY); INSERT INTO second_table VALUES ('seed'); CREATE TRIGGER keep_trigger AFTER INSERT ON first_table BEGIN SELECT 1; END");
+    let reads = 0;
+    const remote = { prepare() { reads++; throw new Error("unexpected remote read"); } };
+    await assert.rejects(mirrorTables(remote, d1(scratch), ["first_table", "second_table"], 1, { requireEmpty: true }), /destination table second_table is not empty/);
+    assert.equal(reads, 0);
+    assert.equal(scratch.prepare("SELECT count(*) n FROM first_table").get().n, 0);
+    assert.equal(scratch.prepare("SELECT count(*) n FROM second_table").get().n, 1);
+    assert.equal(scratch.prepare("SELECT count(*) n FROM sqlite_master WHERE type='trigger' AND name='keep_trigger'").get().n, 1);
+    assert.equal(scratch.prepare("PRAGMA foreign_keys").get().foreign_keys, 1);
+  } finally { scratch.close(); }
 });
 
 test("MIG-0509 regression: concurrent snapshot generations retain independent frozen clocks", async () => {

@@ -450,7 +450,7 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     let evObjects = objects;
     if (batched) {
       evDb = await openMigratedScratch();
-      const mirrored = await mirrorTables(remote as never, evDb as never, undefined, input.mirrorPageSize);
+      const mirrored = await mirrorTables(remote as never, evDb as never, undefined, input.mirrorPageSize, { requireEmpty: true });
       mirrorRows = mirrored.rows;
       const captured = captureEnv(evDb);
       evEnv = captured.env;
