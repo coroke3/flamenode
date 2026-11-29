@@ -14,6 +14,8 @@ import {
 } from "../apps/site/src/lib/publicIconMap.ts";
 import { PUBLIC_X_ICON_MAP_KEY, SnapshotBuildError } from "../apps/site/src/lib/publicDataLoader.ts";
 import { buildPortfolioHead } from "../apps/site/src/lib/userViews.ts";
+import { loadEventBuildData } from "../apps/site/src/lib/eventData.ts";
+import { buildEventDetailData, eventIslandDetail } from "../apps/site/src/lib/eventDetail.ts";
 
 const entry = (source, icon_url) => ({ source, icon_url });
 const user = (id, icon_url) => ({ x_id: id, x_name: id, icon_url });
@@ -225,6 +227,100 @@ test("T03 (Work Order): buildVideoPages projects member icon/profile and creator
   assert.equal(videoOnly.creator.profileHref, null, "a video-only entry must not link the creator profile");
 });
 
+
+
+test("Issue #950: video creator and member links require emitted profile routes", async () => {
+  const { registerHooks } = await import("node:module");
+  registerHooks({
+    resolve(specifier, context, next) {
+      try {
+        return next(specifier, context);
+      } catch (error) {
+        if (/^\.\.?\//.test(specifier) && !path.extname(specifier)) return next(specifier + ".ts", context);
+        throw error;
+      }
+    },
+  });
+  const { buildVideoPages } = await import("../apps/site/src/lib/videoPage.ts");
+  const { FIXTURE_VIDEO_DETAIL_PAYLOADS } = await import("../apps/site/src/lib/videoFixtures.ts");
+  const base = FIXTURE_VIDEO_DETAIL_PAYLOADS["vid-bbb"];
+  const payload = {
+    ...base,
+    video: { ...base.video, creator_x_user_id: "orphan_creator", creator_has_public_profile: true },
+    public_members: [{
+      id: "m-orphan",
+      display_name: "Orphan member",
+      x_user_id: "orphan_member",
+      role_label: "Video",
+      icon_url: "https://example.com/old-member.png",
+      has_public_profile: true,
+    }],
+  };
+  const iconMap = new Map([
+    ["orphan_creator", entry("registered", "https://example.com/creator.png")],
+    ["orphan_member", entry("registered", "https://example.com/member.png")],
+  ]);
+  const build = (emittedProfiles, input = payload, icons = iconMap) =>
+    buildVideoPages(input, "fixture:vid-bbb", 1_760_000_000, icons, null, null, emittedProfiles)[0];
+
+  const missingRoute = build(new Map());
+  assert.equal(missingRoute.data.creator.profileHref, null);
+  assert.equal(missingRoute.jsonLd[0].author.url, undefined);
+  assert.equal(missingRoute.data.members[0].profileHref, null);
+  assert.equal(missingRoute.data.members[0].iconUrl, "https://example.com/member.png",
+    "route gating must not change icon projection");
+
+  const emitted = build(new Map([["orphan_creator", {}], ["orphan_member", {}]]));
+  assert.equal(emitted.data.creator.profileHref, "/user/orphan_creator");
+  assert.match(emitted.jsonLd[0].author.url, /\/user\/orphan_creator$/);
+  assert.equal(emitted.data.members[0].profileHref, "/user/orphan_member");
+
+  const ineligiblePayload = {
+    ...payload,
+    video: { ...payload.video, creator_has_public_profile: false },
+    public_members: [{ ...payload.public_members[0], has_public_profile: false }],
+  };
+  const membershipAlone = build(
+    new Map([["orphan_creator", {}], ["orphan_member", {}]]),
+    ineligiblePayload,
+    new Map(),
+  );
+  assert.equal(membershipAlone.data.creator.profileHref, null,
+    "a generated route alone does not override CURRENT profile eligibility");
+  assert.equal(membershipAlone.data.members[0].profileHref, null);
+});
+
+test("Issue #950: event staff links require emitted routes while icon fallback remains unchanged", async () => {
+  const eventData = await loadEventBuildData({});
+  const base = eventData.details.get("autumn-collab-2026");
+  assert.ok(base, "fixture event detail must be available");
+  const detail = {
+    ...base,
+    publicStaff: [{
+      ...base.publicStaff[0],
+      x_user_id: "orphan_staff",
+      icon_url: "https://example.com/old-staff.png",
+      has_public_profile: true,
+    }],
+  };
+  const iconMap = new Map([["orphan_staff", entry("registered", "https://example.com/new-staff.png")]]);
+
+  const missingRoute = projectEventDetailIcons(detail, iconMap, new Map());
+  assert.equal(missingRoute.publicStaff[0].icon_url, "https://example.com/new-staff.png");
+  assert.equal(missingRoute.publicStaff[0].has_public_profile, false);
+  assert.equal(buildEventDetailData(eventIslandDetail(missingRoute), 1_760_000_000).staff[0].profileHref, null);
+
+  const emitted = projectEventDetailIcons(detail, iconMap, new Map([["orphan_staff", {}]]));
+  assert.equal(buildEventDetailData(eventIslandDetail(emitted), 1_760_000_000).staff[0].profileHref, "/user/orphan_staff");
+
+  const ineligible = {
+    ...detail,
+    publicStaff: detail.publicStaff.map((member) => ({ ...member, has_public_profile: false })),
+  };
+  const membershipAlone = projectEventDetailIcons(ineligible, new Map(), new Map([["orphan_staff", {}]]));
+  assert.equal(buildEventDetailData(eventIslandDetail(membershipAlone), 1_760_000_000).staff[0].profileHref, null,
+    "route membership alone does not create a profile link");
+});
 
 test("SEC-794: optional icon-map loader degrades under hostile errors and a throwing diagnostic sink", async () => {
   let codeReads = 0;
