@@ -560,11 +560,65 @@ test("SEC-708: leading underscore/hyphen legacy event IDs survive producer and p
   assert.deepEqual(JSON.parse(b.rows.get("events/index.json")).items, ids.map(publicRow));
 });
 
-test("MIG-0666: remote oversized object is refused without any write", async () => {
-  const b = bucket(), data = fixture([]);
-  b.get = async () => ({ size: 2 * 1024 * 1024 + 1, get body() { throw new Error("must not read oversized object"); } });
-  await assert.rejects(publishApiArtifacts(data, b), /remote object exceeds comparison budget/);
-  assert.equal(b.writes.length, 0);
+test("MIG-0666: invalid remote size rejects without reading or waiting for body disposal", async () => {
+  const data = fixture();
+  const key = "events/evt_a/release.v1.json";
+  for (const readback of [false, true]) {
+    for (const size of [2 * 1024 * 1024 + 1, -1, NaN, Infinity, 1.5, "2"]) {
+      for (const rejectCancel of [false, true]) {
+        let pulls = 0, cancelCalls = 0, settleCancel;
+        const cancellation = new Promise((resolve, reject) => {
+          settleCancel = () => rejectCancel ? reject(new Error("synthetic cancellation failure")) : resolve();
+        });
+        const body = new ReadableStream({
+          pull() { pulls++; },
+          cancel() { cancelCalls++; return cancellation; },
+        }, { highWaterMark: 0 });
+        const gets = [], puts = [];
+        const b = {
+          async get(name) {
+            gets.push(name);
+            return readback && gets.length === 1 ? null : { size, body };
+          },
+          async put(name) { puts.push(name); },
+        };
+        const pending = Symbol("pending cancellation");
+        const result = publishApiArtifacts(data, b).then(() => null, error => error);
+        try {
+          const outcome = await Promise.race([result, new Promise(resolve => setImmediate(() => resolve(pending)))]);
+          assert.ok(outcome instanceof Error, "size rejection must not wait for cancellation settlement");
+          assert.match(outcome.message, /remote object exceeds comparison budget/);
+          assert.equal(pulls, 0);
+          assert.equal(cancelCalls, 1);
+          assert.equal(body.locked, false);
+          assert.deepEqual(gets, readback ? [key, key] : [key]);
+          assert.deepEqual(puts, readback ? [key] : []);
+        } finally {
+          // Settle only if requested: rejecting an unused synthetic promise would be unhandled on the old code.
+          if (cancelCalls) settleCancel();
+          await result;
+        }
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    }
+    for (const receipt of [
+      { size: -1, get body() { throw new Error("body unavailable"); } },
+      { size: -1, body: { cancel() { throw new Error("synthetic synchronous cancellation failure"); } } },
+      { size: -1, body: undefined },
+    ]) {
+      const gets = [], puts = [];
+      const b = {
+        async get(name) {
+          gets.push(name);
+          return readback && gets.length === 1 ? null : receipt;
+        },
+        async put(name) { puts.push(name); },
+      };
+      await assert.rejects(publishApiArtifacts(data, b), /remote object exceeds comparison budget/);
+      assert.deepEqual(gets, readback ? [key, key] : [key]);
+      assert.deepEqual(puts, readback ? [key] : []);
+    }
+  }
 });
 
 

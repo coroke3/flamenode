@@ -262,6 +262,8 @@ async function readExisting(bucket: ApiArtifactBucket, target: ApiArtifactToPubl
   if (!object) return false;
   if (object.size !== undefined &&
       (!Number.isSafeInteger(object.size) || object.size < 0 || object.size > MAX_API_ARTIFACT_BYTES)) {
+    // Reject before reading, but dispose of the body already returned by the adapter.
+    try { void object.body.cancel().catch(() => {}); } catch { /* Preserve the size rejection. */ }
     throw new Error("api artifact publish: remote object exceeds comparison budget");
   }
   // Hash the stored bytes, not decoded UTF-8 text (which can lose a BOM or
