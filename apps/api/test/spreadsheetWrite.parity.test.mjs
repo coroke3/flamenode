@@ -1271,6 +1271,215 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0638 U02: video_youtube_metadata signed Import UPSERT combines snapshot and video FK receipt", async () => {
+    resetAllCaches();
+    const { honoSqlite, honoD1, callHono } = createFixture();
+    insert(honoSqlite, "video_youtube_metadata", {
+      video_id: "av-pending-1",
+      youtube_privacy_status: "public",
+      youtube_availability_status: "available",
+      duration_seconds: 120,
+      view_count: 5,
+      synced_at: 100,
+      sync_status: "synced",
+      sync_error: null,
+      updated_at: 100,
+    });
+    const input = {
+      table: "video_youtube_metadata",
+      mode: "upsert",
+      rows: [
+        {
+          video_id: "av-pending-1",
+          youtube_privacy_status: "private",
+          youtube_availability_status: "available",
+          duration_seconds: "125",
+          view_count: "10",
+          updated_at: "200",
+        },
+        {
+          video_id: "av-pending-2",
+          youtube_privacy_status: "public",
+          youtube_availability_status: "available",
+          duration_seconds: "240",
+          view_count: "20",
+          updated_at: "201",
+        },
+      ],
+    };
+    const snapshot = () => ({
+      metadata: honoSqlite.prepare("SELECT * FROM video_youtube_metadata ORDER BY video_id").all(),
+      nonces: honoSqlite.prepare("SELECT * FROM spreadsheet_import_runs ORDER BY nonce").all(),
+      audits: allAudits(honoSqlite),
+      queue: allQueueRows(honoSqlite),
+    });
+    const originalPrepare = honoD1.prepare;
+    const combinedSql = [];
+    let corruptReceipt = false;
+    let corruptInjected = 0;
+    honoD1.prepare = (sql) => {
+      const statement = originalPrepare(sql);
+      const isCombined = sql.startsWith("WITH catalog AS (") &&
+        sql.includes('JOIN "video_youtube_metadata"');
+      if (isCombined) combinedSql.push(sql);
+      if (!corruptReceipt || !isCombined) return statement;
+      return {
+        ...statement,
+        bind(...params) {
+          const bound = statement.bind(...params);
+          return {
+            ...bound,
+            async all() {
+              corruptInjected += 1;
+              const receipt = await bound.all();
+              return {
+                ...receipt,
+                results: receipt.results.map((row) => {
+                  const copy = { ...row };
+                  delete copy["__mig0638$video_youtube_metadata$fk_values_json"];
+                  return copy;
+                }),
+              };
+            },
+          };
+        },
+      };
+    };
+    try {
+      const preview = await callHono("POST", "/import", { ...input, dryRun: true });
+      assert.equal(preview.status, 200);
+      contracts.AdminSpreadsheetImportDryRunResponseSchema.parse(preview.body);
+      resetAllCaches();
+
+      const beforeAudits = allAudits(honoSqlite);
+      const beforeQueue = allQueueRows(honoSqlite);
+      const beforeCold = { ...honoD1.stats };
+      honoD1.stats.maxBinds = 0;
+      const coldApply = await callHono("POST", "/import", {
+        ...input,
+        previewToken: preview.body.previewToken,
+      });
+      assert.equal(coldApply.status, 200, coldApply.text);
+      contracts.AdminSpreadsheetImportApplyResponseSchema.parse(coldApply.body);
+      assert.deepEqual(
+        [coldApply.body.inserted, coldApply.body.updated, coldApply.body.skipped],
+        [1, 1, 0],
+      );
+      assert.equal(honoD1.stats.reads - beforeCold.reads, 4,
+        "cold video_youtube_metadata Import uses 3 middleware + one combined catalog/snapshot/FK read");
+      assert.equal(honoD1.stats.batches, beforeCold.batches + 1);
+      assert.ok(honoD1.stats.maxBinds > 0 && honoD1.stats.maxBinds <= 100);
+      assert.equal(combinedSql.length, 1);
+      assert.match(combinedSql[0], /JOIN "video_youtube_metadata"/);
+      assert.match(combinedSql[0], /FROM "videos"/);
+      assert.match(combinedSql[0], /fk_values_json/);
+      assert.equal(
+        honoSqlite.prepare("SELECT youtube_privacy_status FROM video_youtube_metadata WHERE video_id = ?")
+          .get("av-pending-1").youtube_privacy_status,
+        "private",
+      );
+      const inserted = honoSqlite.prepare(
+        "SELECT sync_status, view_count, youtube_privacy_status FROM video_youtube_metadata WHERE video_id = ?",
+      ).get("av-pending-2");
+      assert.deepEqual(inserted, {
+        sync_status: "pending",
+        view_count: 20,
+        youtube_privacy_status: "public",
+      });
+      assert.equal(allAudits(honoSqlite).length, beforeAudits.length + 2);
+      const queuePairs = new Set(allQueueRows(honoSqlite).map(row => row.target_type + ":" + row.target_id));
+      assert.ok(queuePairs.has("video:av-pending-1"));
+      assert.ok(queuePairs.has("video:av-pending-2"));
+      assert.ok(queuePairs.has("youtube_related_blocklist:global"));
+      assert.ok(queuePairs.has("random_video_pool:global"));
+      assert.ok(allQueueRows(honoSqlite).length > beforeQueue.length);
+
+      const warmInput = {
+        table: "video_youtube_metadata",
+        mode: "upsert",
+        rows: [{
+          video_id: "av-pending-2",
+          youtube_privacy_status: "private",
+          updated_at: "202",
+        }],
+      };
+      const warmPreview = await callHono("POST", "/import", { ...warmInput, dryRun: true });
+      assert.equal(warmPreview.status, 200);
+      const beforeWarm = { ...honoD1.stats };
+      const warmApply = await callHono("POST", "/import", {
+        ...warmInput,
+        previewToken: warmPreview.body.previewToken,
+      });
+      assert.equal(warmApply.status, 200, warmApply.text);
+      contracts.AdminSpreadsheetImportApplyResponseSchema.parse(warmApply.body);
+      assert.deepEqual(
+        [warmApply.body.inserted, warmApply.body.updated, warmApply.body.skipped],
+        [0, 1, 0],
+      );
+      assert.equal(honoD1.stats.reads - beforeWarm.reads, 4,
+        "warm video_youtube_metadata Import uses 3 middleware + one combined catalog/snapshot/FK read");
+      assert.equal(honoD1.stats.batches, beforeWarm.batches + 1);
+      assert.equal(combinedSql.length, 2);
+
+      const malformedBody = {
+        table: "video_youtube_metadata",
+        mode: "upsert",
+        rows: [{ video_id: "av-pending-1", youtube_privacy_status: "public", updated_at: "203" }],
+      };
+      const malformedPreview = await callHono("POST", "/import", { ...malformedBody, dryRun: true });
+      assert.equal(malformedPreview.status, 200);
+      const beforeMalformed = snapshot();
+      const writesBeforeMalformed = honoD1.stats.writes;
+      const batchesBeforeMalformed = honoD1.stats.batches;
+      const readsBeforeMalformed = honoD1.stats.reads;
+      corruptReceipt = true;
+      let malformed;
+      try {
+        malformed = await callHono("POST", "/import", {
+          ...malformedBody,
+          previewToken: malformedPreview.body.previewToken,
+        });
+      } finally {
+        corruptReceipt = false;
+      }
+      assert.equal(corruptInjected, 1);
+      assert.equal(malformed.status, 500);
+      assert.deepEqual(malformed.body, { error: "internal_error" });
+      assert.equal(honoD1.stats.reads - readsBeforeMalformed, 4);
+      assert.equal(honoD1.stats.writes, writesBeforeMalformed);
+      assert.equal(honoD1.stats.batches, batchesBeforeMalformed);
+      assert.deepEqual(snapshot(), beforeMalformed,
+        "malformed FK receipt must fail before metadata/audit/Queue/nonce mutation");
+
+      const missingBody = {
+        table: "video_youtube_metadata",
+        mode: "upsert",
+        rows: [{ video_id: "missing-video", updated_at: "204" }],
+      };
+      const missingPreview = await callHono("POST", "/import", { ...missingBody, dryRun: true });
+      assert.equal(missingPreview.status, 200);
+      const beforeMissing = snapshot();
+      const writesBeforeMissing = honoD1.stats.writes;
+      const batchesBeforeMissing = honoD1.stats.batches;
+      const readsBeforeMissing = honoD1.stats.reads;
+      const missing = await callHono("POST", "/import", {
+        ...missingBody,
+        previewToken: missingPreview.body.previewToken,
+      });
+      assert.equal(missing.status, 400);
+      assert.deepEqual(missing.body, { error: "foreign_key_violation" });
+      assert.equal(honoD1.stats.reads - readsBeforeMissing, 4);
+      assert.equal(honoD1.stats.writes, writesBeforeMissing);
+      assert.equal(honoD1.stats.batches, batchesBeforeMissing);
+      assert.deepEqual(snapshot(), beforeMissing,
+        "missing videos.id must not consume the signed nonce or mutate metadata/audit/Queue");
+      assert.equal(combinedSql.length, 4);
+    } finally {
+      honoD1.prepare = originalPrepare;
+    }
+  });
+
   test("MIG-0638 U01/U02: release lookup rejects malformed receipts before mutation and nonce consumption", async () => {
     resetAllCaches();
     const { honoSqlite, honoD1, callHono } = createFixture();
