@@ -190,7 +190,8 @@ if (runUnderRootTsx(import.meta.url)) {
     const denied = await broken.request();
     assert.equal(denied.response.status, 503);
     assertSafe(broken, denied.response);
-    assert.equal(broken.heads.length, 1, "malformed playlist manifest still finalizes the primary-video epoch");
+    assert.deepEqual(broken.reads, [manifestKey], "malformed visibility manifest fails before reading the primary video artifact");
+    assert.equal(broken.heads.length, 0, "without a valid initial manifest ETag, no primary-video admission HEAD can be performed");
     assert.doesNotMatch(denied.body, /EX_REVOKED_TITLE|EX_REVOKED_AUTHOR/);
   });
 }
