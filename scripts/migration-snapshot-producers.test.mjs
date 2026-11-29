@@ -598,6 +598,12 @@ test("MIG-0509 T01: D1 REST CLI reads only SELECTs and emits byte-identical snap
       FLAMENODE_D1_DATABASE_ID:"b".repeat(32),
       FLAMENODE_D1_READ_TOKEN:secret,
     },fetchFn});
+  } catch (error) {
+    // The later assertion/finally block is not entered when the CLI itself rejects.
+    scratch.close();
+    sqlite.close();
+    fs.rmSync(out,{recursive:true,force:true});
+    throw error;
   } finally {console.log=log;console.warn=warn;}
   try {
     assert.ok(queries.length>0&&queries.length<=200,"read-only D1 budget exceeded");
@@ -867,6 +873,106 @@ test("MIG-0509 regression: raw public video inventory detects overflow before de
     assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
   } finally {
     sqlite.close();
+  }
+});
+
+test("MIG-0509 regression: 5001 public video rows abort the D1 mirror build before publication", async () => {
+  const { isReadOnlyStatement } = await import("../apps/site/scripts/readPublicData.ts");
+  const sqlite = migrated();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mig0509-video-overflow-build-"));
+  try {
+    seed(sqlite);
+    const count = () => sqlite.prepare("SELECT COUNT(*) AS n FROM videos WHERE visibility_status = 'public'").get().n;
+    const initial = count();
+    const insert = sqlite.prepare(
+      "INSERT INTO videos (id, title, youtube_video_id, creator_display_name, creator_x_user_id, submitted_by_user_id, visibility_status, scheduled_time, primary_event_id, score, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    sqlite.exec("BEGIN IMMEDIATE");
+    try {
+      for (let i = 0; i < 5001 - initial; i += 1) {
+        insert.run(
+          "cap-video-" + String(i).padStart(5, "0"),
+          "Cap video " + i,
+          "cap" + String(i).padStart(8, "0"),
+          "Creator A", "creator_a", "auth-user", "public", NOW, null, 0, NOW,
+        );
+      }
+      sqlite.exec("COMMIT");
+    } catch (error) {
+      sqlite.exec("ROLLBACK");
+      throw error;
+    }
+    assert.equal(count(), 5001);
+    const sourceChanges = sqlite.prepare("SELECT total_changes() AS n").get().n;
+    const requests = [];
+    const urls = [];
+    const fetchFn = async (url, init) => {
+      urls.push(String(url));
+      assert.equal(init.method, "POST");
+      assert.equal(init.headers.Authorization, "Bearer fixture-token");
+      const { sql, params } = JSON.parse(init.body);
+      assert.ok(isReadOnlyStatement(sql), "D1 REST must receive only read-only SQL");
+      assert.doesNotMatch(sql, /static_artifacts|static_rebuild_queue/i);
+      assert.ok(Array.isArray(params) && params.length <= 100);
+      requests.push({ sql, params: [...params] });
+      const results = sqlite.prepare(sql).all(...params);
+      return new Response(JSON.stringify({ success: true, result: [{ success: true, results }] }), { status: 200 });
+    };
+    const trendingFile = path.join(root, "trending.json");
+    fs.writeFileSync(trendingFile, JSON.stringify(TRENDING));
+    let snapshotDir;
+    let manifestWritten = false;
+    let commands = 0, gets = 0, puts = 0;
+    await assert.rejects(
+      buildPublicSite([
+        "--d1-api", "--trending-file", trendingFile,
+        "--now", String(NOW), "--generation", "video-overflow-5001",
+        "--publish-api-artifacts",
+      ], {
+        env: {
+          CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
+          FLAMENODE_D1_DATABASE_ID: "b".repeat(32),
+          FLAMENODE_D1_READ_TOKEN: "fixture-token",
+        },
+        fetchFn,
+        produce: async (argv, options) => {
+          const outIndex = argv.indexOf("--out");
+          assert.ok(outIndex >= 0, "build wrapper supplies a managed snapshot directory");
+          snapshotDir = argv[outIndex + 1];
+          try {
+            return await snapshotMain(argv, options);
+          } finally {
+            manifestWritten = fs.existsSync(path.join(snapshotDir, "manifest.json"));
+          }
+        },
+        run: async () => { commands += 1; },
+        apiArtifactBucket: {
+          async get() { gets += 1; return null; },
+          async put() { puts += 1; },
+        },
+      }),
+      { message: "snapshot producer: public video inventory exceeds 5000 rows" },
+    );
+    assert.ok(requests.length > 0 && requests.length <= 200, "actual D1 REST dispatches remain within the 200-read budget");
+    assert.ok(requests.every(({ params }) => params.length <= 100), "every D1 REST request stays within the bind limit");
+    assert.ok(requests.every(({ sql }) => isReadOnlyStatement(sql)));
+    const videoMirrorReads = requests.filter(({ sql }) => {
+      const lower = sql.toLowerCase();
+      return lower.includes("from videos") || lower.includes('from "videos"');
+    });
+    assert.ok(videoMirrorReads.length > 1, "the 5001-row source inventory must cross multiple mirror pages");
+    assert.equal(urls.some(url => url.includes("/r2/buckets/")), false, "trending-file input performs no R2 GET");
+    assert.deepEqual([commands, gets, puts], [0, 0, 0], "overflow aborts before build commands or API artifact I/O");
+    assert.equal(manifestWritten, false, "overflow must fail before writing a manifest");
+    assert.ok(snapshotDir);
+    assert.equal(fs.existsSync(snapshotDir), false, "build wrapper removes the failed snapshot directory");
+    assert.equal(count(), 5001);
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, sourceChanges, "D1 REST remains read-only");
+    assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check, "ok");
+    assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    sqlite.close();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
