@@ -1176,10 +1176,14 @@ test("MIG-0509 regression: all migrated mirror tables admit the exact signed-row
         assert.ok(isReadOnlyStatement(sql), sql);
         assert.ok(isFixedSnapshotRead(sql, [min, 1]), "fixed policy: " + sql);
         assert.equal(isFixedSnapshotRead(sql, [min, 0]), false, "invalid page size: " + sql);
-        const legacy = "SELECT CAST(rowid AS TEXT) AS __rid, " + quoted + ' FROM "' + table + '" WHERE rowid ' +
-          (sql === start ? ">=" : ">") + " CAST(? AS INTEGER) ORDER BY rowid ASC LIMIT ?";
-        assert.equal(isFixedSnapshotRead(legacy, [min, 1]), false, "unqualified projection not admitted");
-        assert.equal(isFixedSnapshotRead(sql.replaceAll(rowidExpression, sourceAlias + '."_rowid_"'), [min, 1]), false, "alternate rowid spelling not admitted by pinned build policy");
+        // The build-specific policy replaces, rather than unions with, the
+        // old unqualified shape. Fallback aliases remain generic-helper only.
+        const op = sql === start ? ">=" : ">";
+        const oldSql = "SELECT CAST(rowid AS TEXT) AS __rid, " + quoted + ' FROM "' + table + '" WHERE rowid ' + op + " CAST(? AS INTEGER) ORDER BY rowid ASC LIMIT ?";
+        for (const denied of [oldSql, sql.replaceAll(rowidExpression, sourceAlias + '."_rowid_"'), sql.replaceAll(rowidExpression, sourceAlias + '."oid"')]) {
+          assert.equal(isFixedSnapshotRead(denied), false, "obsolete/unreviewed cursor shape: " + denied);
+          assert.equal(isFixedSnapshotRead(denied, [min, 1]), false);
+        }
         // Exercise both operators even if the fixture table is empty.
         assert.ok(source.prepare(sql).all(min, 1).every(row => typeof row.__rid === "string"));
       }

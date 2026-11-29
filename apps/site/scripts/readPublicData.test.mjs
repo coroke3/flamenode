@@ -567,7 +567,7 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     try {
       seedParityFixture(sqlite);
       const calls = [];
-      const { db, statements } = MIGRATED.openD1HttpReader({ accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN, fetchFn: fakeD1Api(sqlite, calls) });
+      const { db, statements } = MIGRATED.openD1HttpReader({ accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN, fixedEventsIndex: true, fetchFn: fakeD1Api(sqlite, calls) });
       const viaApi = await buildEventsIndexData(db, { generatedAt: 7 });
       const viaSqlite = await buildEventsIndexData(sqliteD1(sqlite), { generatedAt: 7 });
       assert.equal(deterministicStringify(viaApi), deterministicStringify(viaSqlite));
@@ -580,6 +580,62 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
       }
     } finally {
       sqlite.close();
+    }
+  });
+
+  it("SEC-558: fixed standalone events-index SQL and bind admission covers all source-generated shapes", async () => {
+    const catalog = new Map();
+    const rows = (n) => Array.from({ length: n }, (_, i) => ({ id: i === 0 ? "_legacy-日本" : "id-" + i }));
+    const reader = (fetchFn, maxStatements) => MIGRATED.openD1HttpReader({
+      accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN, fixedEventsIndex: true, fetchFn, maxStatements,
+    });
+    const capture = (groups = []) => reader(async (_url, init) => {
+      const { sql, params } = JSON.parse(init.body);
+      catalog.set(sql, params);
+      const results = sql.includes("FROM event_groups") ? groups
+        : sql.includes("COUNT(*) AS total") ? [{ total: 0 }] : [];
+      return new Response(JSON.stringify({ success: true, result: [{ success: true, results }] }));
+    });
+    for (let n = 1; n <= 90; n++) {
+      const { db, statements } = capture();
+      await MIGRATED.attachPublicOperatorNames(db, rows(n));
+      assert.equal(statements(), 1);
+    }
+    for (let n = 1; n <= 50; n++) {
+      const { db, statements } = capture(rows(n));
+      await MIGRATED.readEventGroupSections(db);
+      assert.equal(statements(), 2);
+    }
+    await buildEventsIndexData(capture().db, { generatedAt: 7 });
+    assert.equal(catalog.size, 143);
+    assert.throws(() => reader(async () => { throw new Error("unexpected send"); }, 20), /integer from 1 to 19/);
+    for (const [sql, params] of catalog) {
+      let sends = 0;
+      const guarded = reader(async () => {
+        sends++;
+        return new Response(JSON.stringify({ success: true, result: [{ success: true, results: [] }] }));
+      }, 1);
+      for (const unknown of [" " + sql, sql + ";", sql + " -- changed", "SELECT 1"]) {
+        await assert.rejects(guarded.db.prepare(unknown).bind(...params).all(), /outside the fixed events-index policy/);
+      }
+      const invalid = [[...params, 1]];
+      if (params.length) {
+        invalid.push(params.slice(0, -1), [...params.slice(0, -1), 0], [...params.slice(0, -1), String(params.at(-1))]);
+      }
+      if (params.length > 1) {
+        for (const id of ["", " spaced ", null, 1]) invalid.push([id, ...params.slice(1)]);
+      }
+      for (const values of invalid) {
+        await assert.rejects(guarded.db.prepare(sql).bind(...values).all(), /outside the fixed events-index policy/);
+      }
+      assert.equal(sends, 0);
+      assert.equal(guarded.statements(), 0);
+      await guarded.db.prepare(sql).bind(...params).all();
+      assert.equal(sends, 1);
+      assert.equal(guarded.statements(), 1);
+      await assert.rejects(guarded.db.prepare(sql).bind(...params).all(), /exceeded 1 statements/);
+      assert.equal(sends, 1);
+      assert.equal(guarded.statements(), 1);
     }
   });
 

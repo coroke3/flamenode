@@ -450,14 +450,104 @@ export function isReadOnlyStatement(sql: string): boolean {
     && !FORBIDDEN_SQL_EXEC_CALL.test(withoutFinalSemicolon);
 }
 
+// SEC-558: independent, frozen SQL admission for the standalone events-index REST CLI.
+// Do not learn query shapes from runtime requests or normalize their text. The
+// batched snapshot producer has a separate policy; the generic reader stays usable.
+type EventsIndexReadKind = "staff" | "group" | "junction" | "count" | "index";
+const fixedEventsIndexReads = new Map<string, { arity: number; kind: EventsIndexReadKind }>();
+const registerEventsIndexRead = (sql: string, arity: number, kind: EventsIndexReadKind): void => {
+  if (fixedEventsIndexReads.has(sql)) throw new Error("duplicate fixed events-index SQL");
+  fixedEventsIndexReads.set(sql, { arity, kind });
+};
+const fixedStaffSql = `WITH ranked_public_staff AS (
+           SELECT event_id, display_name,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY event_id
+                    ORDER BY created_at ASC, id ASC
+                  ) AS staff_rank
+           FROM event_staff
+           WHERE is_public = 1
+             AND event_id IN (__BIND_IDS__)
+         )
+         SELECT event_id, display_name
+         FROM ranked_public_staff
+         WHERE staff_rank <= ?
+         ORDER BY event_id ASC, staff_rank ASC`;
+const fixedJunctionSql = `WITH ranked_group_events AS (
+         SELECT ege.event_group_id AS group_id,
+                e.id AS id, e.title AS title, e.explanation AS explanation, e.icon_url AS icon_url, e.img_url AS img_url, e.accent_color AS accent_color, e.event_type AS event_type, e.slot_type AS slot_type, e.slot_visibility_mode AS slot_visibility_mode, e.max_slots_per_video AS max_slots_per_video, e.start_time AS start_time, e.end_time AS end_time, e.entry_start_time AS entry_start_time, e.entry_end_time AS entry_end_time, e.visibility_status AS visibility_status, e.created_at AS created_at,
+                ROW_NUMBER() OVER (
+                  PARTITION BY ege.event_group_id
+                  ORDER BY e.start_time DESC, e.created_at DESC, e.id ASC
+                ) AS group_rank
+         FROM event_group_events ege
+         INNER JOIN events e ON e.id = ege.event_id
+         WHERE ege.event_group_id IN (__BIND_IDS__)
+           AND e.visibility_status = 'public'
+           AND (
+  (start_time IS NULL AND end_time IS NULL)
+  OR (start_time IS NOT NULL AND end_time IS NOT NULL)
+)
+       )
+       SELECT group_id, id, title, explanation, icon_url, img_url, accent_color, event_type, slot_type, slot_visibility_mode, max_slots_per_video, start_time, end_time, entry_start_time, entry_end_time, visibility_status, created_at
+       FROM ranked_group_events
+       WHERE group_rank <= ?
+       ORDER BY group_id ASC, start_time DESC, created_at DESC, id ASC
+       LIMIT ?`;
+for (let n = 1; n <= 90; n++) {
+  registerEventsIndexRead(fixedStaffSql.replace("__BIND_IDS__", Array(n).fill("?").join(",")), n + 1, "staff");
+}
+for (let n = 1; n <= 50; n++) {
+  registerEventsIndexRead(fixedJunctionSql.replace("__BIND_IDS__", Array(n).fill("?").join(",")), n + 2, "junction");
+}
+registerEventsIndexRead(`SELECT id, slug, name, description, group_type, icon_url, accent_color, sort_order
+       FROM event_groups
+       WHERE visibility_status = 'public'
+       ORDER BY sort_order ASC, name ASC
+       LIMIT ?`, 1, "group");
+registerEventsIndexRead(`SELECT COUNT(*) AS total
+       FROM events
+       WHERE visibility_status = 'public'
+         AND (
+  (start_time IS NULL AND end_time IS NULL)
+  OR (start_time IS NOT NULL AND end_time IS NOT NULL)
+)`, 0, "count");
+registerEventsIndexRead(`SELECT id, title, explanation, icon_url, img_url, accent_color, event_type, slot_type, slot_visibility_mode, max_slots_per_video, start_time, end_time, entry_start_time, entry_end_time, visibility_status, created_at
+         FROM events
+         WHERE visibility_status = 'public'
+           AND (
+  (start_time IS NULL AND end_time IS NULL)
+  OR (start_time IS NOT NULL AND end_time IS NOT NULL)
+)
+         -- Match CURRENT workers/json-generator/rebuild.ts::rebuildEventsIndex.
+         -- Do not impose additional tie-breakers here: they change legacy ordering.
+         ORDER BY start_time DESC
+         LIMIT ?`, 1, "index");
+
+function isFixedEventsIndexRead(sql: string, params: readonly unknown[]): boolean {
+  const rule = fixedEventsIndexReads.get(sql);
+  if (!rule || !Array.isArray(params) || params.length !== rule.arity || params.length > 100) return false;
+  for (let i = 0; i < params.length; i++) if (!Object.hasOwn(params, i)) return false;
+  // IDs are legacy database values bound as data, not route IDs or identifiers.
+  const validId = (value: unknown): boolean => typeof value === "string" && value.length > 0 && value.trim() === value;
+  switch (rule.kind) {
+    case "count": return true;
+    case "group": return params[0] === 50;
+    case "index": return typeof params[0] === "number" && Number.isSafeInteger(params[0]) && params[0] >= 1 && params[0] <= 200;
+    case "staff": return params.slice(0, -1).every(validId) && params.at(-1) === 20;
+    case "junction": return params.slice(0, -2).every(validId) && params.at(-2) === 20 && params.at(-1) === 1000;
+  }
+}
+
 export function openD1HttpReader(options: {
   accountId: string;
   databaseId: string;
   token: string;
   fetchFn?: typeof fetch;
   maxStatements?: number;
+  fixedEventsIndex?: boolean;
 }): { db: D1Like; statements: () => number } {
-  const { accountId, databaseId, token } = options;
+  const { accountId, databaseId, token, fixedEventsIndex = false } = options;
   if (!/^[0-9a-f]{32}$/i.test(accountId) || !D1_ID.test(databaseId) || !token) {
     throw new Error(
       `D1 API mode needs ${D1_HTTP_ENV.accountId}, ${D1_HTTP_ENV.databaseId} and ${D1_HTTP_ENV.token}`,
@@ -465,8 +555,9 @@ export function openD1HttpReader(options: {
   }
   const fetchFn = options.fetchFn ?? fetch;
   const max = options.maxStatements ?? MAX_D1_HTTP_STATEMENTS;
-  if (!Number.isSafeInteger(max) || max < 1 || max > MAX_D1_HTTP_STATEMENTS_OVERRIDE) {
-    throw new RangeError(`D1 API statement budget must be an integer from 1 to ${MAX_D1_HTTP_STATEMENTS_OVERRIDE}`);
+  const ceiling = fixedEventsIndex ? MAX_D1_HTTP_STATEMENTS : MAX_D1_HTTP_STATEMENTS_OVERRIDE;
+  if (!Number.isSafeInteger(max) || max < 1 || max > ceiling) {
+    throw new RangeError(`D1 API statement budget must be an integer from 1 to ${ceiling}`);
   }
   const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database/${databaseId}/query`;
   let count = 0;
@@ -474,6 +565,9 @@ export function openD1HttpReader(options: {
     bind: (...next: unknown[]) => statement(sql, next),
     async all<T>() {
       if (!isReadOnlyStatement(sql)) throw new Error("D1 API mode refuses a non-read statement");
+      if (fixedEventsIndex && !isFixedEventsIndexRead(sql, params)) {
+        throw new Error("D1 API mode refuses SQL or binds outside the fixed events-index policy");
+      }
       if (count >= max) throw new Error(`D1 API mode exceeded ${max} statements`);
       count += 1;
       let response: Response;
@@ -557,6 +651,7 @@ async function openCliSource(
       databaseId: env[D1_HTTP_ENV.databaseId]?.trim() ?? "",
       token: env[D1_HTTP_ENV.token]?.trim() ?? "",
       fetchFn,
+      fixedEventsIndex: true,
     });
     return { db, close: () => undefined };
   }
