@@ -415,13 +415,16 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
 
     const index = normalizeStaticUsersIndex((objects.get("users/index.json") ?? {}) as never);
     const creatorIds = [...new Set((index?.items ?? []).map((entry) => normalizeXId(entry.x_id)))].filter((id) => X_ID_PATTERN.test(id));
+    // The legacy users/index.json key is also the raw profile key of X ID
+    // "index". Keep batched profiles/pages separate from global artifacts;
+    // the local CURRENT oracle still uses its original capture/tracking path.
+    let userObjects = objects;
     if (batched) {
-      const userObjects = await readUserObjects(remote, creatorIds, Math.floor(Date.now() / 1000), input.creatorsPerQuery);
-      for (const [key, body] of userObjects) objects.set(key, body);
+      userObjects = await readUserObjects(remote, creatorIds, Math.floor(Date.now() / 1000), input.creatorsPerQuery);
     } else {
       for (const id of creatorIds) await rebuildTarget(env as never, "user", id);
     }
-    for (const id of creatorIds) if (!objects.has(`users/${id}.json`)) skippedCreators.push(id);
+    for (const id of creatorIds) if (!userObjects.has(`users/${id}.json`)) skippedCreators.push(id);
 
     // Event and video kinds. oracle: CURRENT's generators on the source database. batched: the tables they read are
     // mirrored into a scratch database (keyset-paged SELECTs through the read-only reader), then the same generators
@@ -482,11 +485,11 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
       objects.get(PUBLIC_X_ICON_MAP_OBJECT_KEY), objects.get("users/index.json"),
     ) ?? undefined);
     for (const id of creatorIds) {
-      if (!objects.has(`users/${id}.json`)) continue;
-      add(userProfileSnapshotKey(id), objects.get(`users/${id}.json`));
+      if (!userObjects.has(`users/${id}.json`)) continue;
+      add(userProfileSnapshotKey(id), userObjects.get(`users/${id}.json`));
       for (const section of ["works", "collabs"] as const) {
         for (let page = 2; page <= 5; page += 1) {
-          add(userProfileSnapshotKey(id, section, page), objects.get(`users/${id}/${section}/${page}.json`));
+          add(userProfileSnapshotKey(id, section, page), userObjects.get(`users/${id}/${section}/${page}.json`));
         }
       }
     }

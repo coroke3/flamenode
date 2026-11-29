@@ -34,7 +34,7 @@ import { projectPublicXIconMap } from "../apps/site/src/lib/publicIconMap.ts";
 import { PUBLIC_X_ICON_MAP_OBJECT_KEY } from "../src/lib/publicData/publicIconProjection.ts";
 import { loadListingForBuild } from "../apps/site/src/lib/listingData.ts";
 import { loadTopForBuild } from "../apps/site/src/lib/topData.ts";
-import { loadUserBuildDataFrom, userPayloadSourceFromEnv } from "../apps/site/src/lib/userData.ts";
+import { loadUserBuildDataFrom, snapshotPayloadSource, userPayloadSourceFromEnv } from "../apps/site/src/lib/userData.ts";
 import { loadRulesForBuild, rulesSourceFromEnv } from "../apps/site/src/lib/rulesLoader.ts";
 import { computeUsersIndexView, buildSectionPages } from "../apps/site/src/lib/userViews.ts";
 import { normalizeStaticUserProfile } from "../src/lib/publicData/staticUserProfileCore.ts";
@@ -405,6 +405,92 @@ test("C' parity: batched read-only producer output is byte-identical to the CURR
     assert.deepEqual(batched.manifest, oracle.result.manifest);
     assert.equal(log.some((sql) => /static_artifacts|static_rebuild_queue/.test(sql)), false, "tracking statements stay local");
     assert.ok(batched.report.d1Statements <= 200, `statements ${batched.report.d1Statements}`);
+  }
+});
+
+test("MIG-0509 regression: batched user index and index-handle profiles have separate captures", async () => {
+  const { createHash } = await import("node:crypto");
+  for (const registered of [true, false]) {
+    const sqlite = migrated();
+    try {
+      seed(sqlite);
+      const insertUser = sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status, profile_text, created_at, updated_at) VALUES (?, ?, 'approved', ?, ?, ?)");
+      for (const id of ["index_", "_index", "__proto__"]) insertUser.run(id, "Name " + id, "Public profile", NOW, NOW);
+      if (registered) insertUser.run("index", "Name index", "Public profile", NOW, NOW);
+      // Exercise CURRENT's explicit legacy orphan projection branch without
+      // weakening the schema or foreign-key policy outside this local fixture.
+      if (!registered) sqlite.exec("PRAGMA foreign_keys = OFF");
+      try {
+        const insertVideo = sqlite.prepare(
+          "INSERT INTO videos (id, title, youtube_video_id, creator_display_name, creator_x_user_id, submitted_by_user_id, visibility_status, scheduled_time, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'auth-user', 'public', ?, ?, ?)",
+        );
+        for (let i = 0; i < 25; i++) {
+          insertVideo.run("index-work-" + i, "Index work " + i, "idx" + String(i).padStart(8, "0"), "Name index", "index", NOW - i, NOW, NOW);
+        }
+      } finally {
+        if (!registered) sqlite.exec("PRAGMA foreign_keys = ON");
+      }
+      const tracking = () => sqlite.prepare("SELECT * FROM static_artifacts ORDER BY id").all();
+      const before = tracking();
+      const log = [];
+      const result = await produceSnapshots({
+        db: readOnly(sqlite, log), mode: "batched",
+        generation: "gen-user-index", nowSec: NOW, trending: TRENDING,
+      });
+      assert.deepEqual(tracking(), before, "remote tracking rows are unchanged");
+      assert.ok(result.report.d1Statements <= 200);
+      assert.equal(log.some(sql => /static_artifacts|static_rebuild_queue/.test(sql)), false);
+      const receipts = new Map(result.snapshots.map(s => [s.key, JSON.parse(s.json)]));
+      const list = receipts.get(USERS_INDEX_KEY);
+      assert.ok(Array.isArray(list.payload.items));
+      assert.equal(list.payload.items.find(row => row.x_id === "index")?.personal_count, 25);
+      // Independent CURRENT list/icon oracle, after checking source immutability.
+      // Do not rebuild the index-handle profile into this same raw-key map/DB.
+      const { env: oracle, objects } = captureEnv(d1(sqlite));
+      const clock = Date.now;
+      try {
+        Date.now = () => NOW * 1000;
+        await rebuildTarget(oracle, "users_index", "global");
+      } finally {
+        Date.now = clock;
+      }
+      assert.deepEqual(list.payload, objects.get("users/index.json"));
+      assert.deepEqual(receipts.get(PUBLIC_X_ICON_MAP_KEY).payload,
+        projectPublicXIconMap(objects.get(PUBLIC_X_ICON_MAP_OBJECT_KEY), objects.get("users/index.json")));
+      for (const id of ["creator_a", "creator_b", "index_", "_index", "__proto__"]) {
+        assert.equal(receipts.get(userProfileSnapshotKey(id)).payload.user.id, id);
+      }
+      const key = userProfileSnapshotKey("index");
+      const pageKey = userProfileSnapshotKey("index", "works", 2);
+      assert.equal(result.report.skippedCreators.includes("index"), !registered);
+      assert.equal(result.manifest.allowedKeys.includes(key), registered);
+      assert.equal(receipts.has(key), registered);
+      assert.equal(receipts.has(pageKey), registered);
+      if (registered) {
+        const profile = receipts.get(key);
+        assert.equal(profile.payload.user.id, "index");
+        assert.equal(profile.payload.works.total, 25);
+        assert.equal(profile.payload.works.items.length, 24);
+        assert.equal(receipts.get(pageKey).payload.items.length, 1);
+        assert.notEqual(profile.sha256, list.sha256);
+      }
+      for (const receipt of [list, receipts.get(key), receipts.get(pageKey)].filter(Boolean)) {
+        assert.equal(receipt.generation, "gen-user-index");
+        assert.equal(receipt.sha256, createHash("sha256").update(JSON.stringify(receipt.payload)).digest("hex"));
+      }
+      const source = snapshotPayloadSource({
+        read: async key => receipts.has(key) ? new TextEncoder().encode(JSON.stringify(receipts.get(key))) : null,
+      }, result.manifest, "gen-user-index");
+      const data = await loadUserBuildDataFrom(source);
+      assert.ok(data.index?.some(row => row.x_id === "creator_a"));
+      assert.equal(data.index.some(row => row.x_id === "index"), registered);
+      assert.equal(data.users.has("index"), registered);
+      if (registered) assert.equal(data.users.get("index").worksPages.get(2)?.items.length, 1);
+      assert.equal(data.users.has("banned_c"), false);
+      assert.ok(result.manifest.blockedKeys.includes(userProfileSnapshotKey("banned_c")));
+    } finally {
+      sqlite.close();
+    }
   }
 });
 
