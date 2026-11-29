@@ -5,7 +5,7 @@ import type { AppEnv } from "../../../env.ts";
 import { approvedXIdsOf, loadPersonalContext } from "../context.ts";
 import { assertResponseBytes, jsonBytes, MAX_RESPONSE_BYTES, takeWithinBytes } from "../entry/rows.ts";
 import { buildAccessContext, collabSubjectsOf, decideEditPage, editPermissionSummary, editReadScopeOf, normalizePrivilegeMode, pageEventIds } from "./access.ts";
-import { loadEditData, MAX_EDIT_COLLAB_SUBJECTS, MAX_EDIT_MEMBERS } from "./data.ts";
+import { loadEditData, MAX_EDIT_COLLAB_SUBJECTS, MAX_EDIT_EVENTS, MAX_EDIT_MEMBERS } from "./data.ts";
 
 // CURRENT: app/(auth)/dashboard/edit/[id]/page.tsx (loader part). GET only: nothing is written.
 // CURRENT's notFound() is 404 `{error:"not_found"}`; its "編集権限がありません" panel is `{kind:"no_access"}` (200, no video data).
@@ -45,6 +45,8 @@ export const personalEditPageRoutes = new Hono<AppEnv>().get("/:id", async (c) =
   if (!decision.hasAnyEditCapability) {
     return c.json({ kind: "no_access", message: decision.noticeIfBlocked, public_id: youtubeVideoId ?? video.id } satisfies EditPageResponse);
   }
+  // The edit and switch-only DTOs both expose the complete attached-event/title list. Never return a partial list.
+  if (data.videoEventIds.length > MAX_EDIT_EVENTS) throw new Error("edit_event_read_limit_exceeded");
   const header = { id: video.id, title: video.title, visibility_status: video.visibility_status, youtube_video_id: youtubeVideoId };
   const events = Array.from(data.eventTitles, ([eventId, title]) => ({ id: eventId, title }));
   if (decision.canShowPrivilegeSwitchOnly) {

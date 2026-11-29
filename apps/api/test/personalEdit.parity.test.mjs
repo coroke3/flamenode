@@ -551,6 +551,67 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(r.body.access.eventId !== null || r.body.kind !== "edit", true);
   });
 
+  test("U02d edit-page attached-event overflow fails closed for edit and switch-only while retaining the primary title at 100", async () => {
+    const editVideoId = "ed-own1";
+    const editPrimary = "uattedit999-primary";
+    const editIds = Array.from({ length: 101 }, (_, index) => "uattedit" + String(index).padStart(3, "0"));
+    const switchIds = Array.from({ length: 101 }, (_, index) => "uattswitch" + String(index).padStart(3, "0"));
+    const originalEditPrimary = sqlite.prepare("SELECT primary_event_id FROM videos WHERE id = ?").get(editVideoId).primary_event_id;
+    const originalEditLinks = sqlite.prepare("SELECT event_id FROM video_events WHERE video_id = ? ORDER BY event_id").all(editVideoId).map((row) => row.event_id);
+    const switchCandidates = [["ed-staff", "tok-frank"], ["ed-staff2", "tok-alice"], ["ed-multi", "tok-frank"]];
+    let switchCase = null;
+    for (const [videoId, token] of switchCandidates) {
+      const baseline = await call(url(videoId, ""), token);
+      if (baseline.status === 200 && baseline.body.kind === "switch_only") {
+        switchCase = { videoId, token };
+        break;
+      }
+    }
+    assert.ok(switchCase, "the fixture must contain a switch-only edit page");
+    const originalSwitchLinks = sqlite.prepare("SELECT event_id FROM video_events WHERE video_id = ? ORDER BY event_id").all(switchCase.videoId).map((row) => row.event_id);
+    const replaceLinks = (videoId, ids) => {
+      sqlite.prepare("DELETE FROM video_events WHERE video_id = ?").run(videoId);
+      for (const id of ids) sqlite.prepare("INSERT INTO video_events (video_id, event_id) VALUES (?, ?)").run(videoId, id);
+    };
+    try {
+      for (const id of [...editIds, editPrimary, ...switchIds]) {
+        sqlite.prepare("INSERT INTO events (id, title, visibility_status, allow_user_video_event_links) VALUES (?, ?, 'private', 0)")
+          .run(id, "Attached " + id);
+      }
+
+      // The primary event sorts after all 100 attached IDs. It must still have a title in the bounded page DTO.
+      sqlite.prepare("UPDATE videos SET primary_event_id = ? WHERE id = ?").run(editPrimary, editVideoId);
+      replaceLinks(editVideoId, editIds.slice(0, 100));
+      const exactly100 = await call(url(editVideoId, ""), "tok-alice");
+      assert.equal(exactly100.status, 200);
+      assert.equal(exactly100.body.kind, "edit");
+      assert.equal(exactly100.body.events.length, 101, "100 attached events plus the separate primary event");
+      assert.equal(exactly100.body.events.at(-1).id, editPrimary);
+      assert.equal(exactly100.body.events.at(-1).title, "Attached " + editPrimary);
+      assert.deepEqual({ statements: exactly100.stats.statements, batches: exactly100.stats.batches, writes: exactly100.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+
+      replaceLinks(editVideoId, editIds);
+      const editOverflow = await call(url(editVideoId, ""), "tok-alice");
+      assert.equal(editOverflow.status, 503);
+      assert.deepEqual(editOverflow.body, { error: "unavailable" });
+      assert.equal(editOverflow.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: editOverflow.stats.statements, batches: editOverflow.stats.batches, writes: editOverflow.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+
+      // A user who can only switch privilege mode must not receive a partial switch_only event list either.
+      replaceLinks(switchCase.videoId, [...originalSwitchLinks, ...switchIds]);
+      const switchOverflow = await call(url(switchCase.videoId, ""), switchCase.token);
+      assert.equal(switchOverflow.status, 503);
+      assert.deepEqual(switchOverflow.body, { error: "unavailable" });
+      assert.equal(switchOverflow.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: switchOverflow.stats.statements, batches: switchOverflow.stats.batches, writes: switchOverflow.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+    } finally {
+      sqlite.prepare("UPDATE videos SET primary_event_id = ? WHERE id = ?").run(originalEditPrimary, editVideoId);
+      replaceLinks(editVideoId, originalEditLinks);
+      replaceLinks(switchCase.videoId, originalSwitchLinks);
+      sqlite.exec("DELETE FROM events WHERE id LIKE 'uattedit%' OR id LIKE 'uattswitch%'");
+    }
+  });
+
   // ---------------- U02b: GET /api/personal/edit/:id/form-options ----------------
   const formUrl = (id, mode, offset, readScope, optionsSnapshotAt) => {
     const query = [

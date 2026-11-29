@@ -8,7 +8,7 @@ import type { ArmRows } from "../entry/rows.ts";
 
 /** Public member rows (CURRENT: unbounded). One extra row is read to detect a cut. */
 export const MAX_EDIT_MEMBERS = 100;
-/** video_events rows (CURRENT: unbounded; the access snapshot itself keeps 4, MAX_ATOMIC_VIDEO_EVENTS). */
+/** video_events rows (CURRENT: unbounded). One extra row detects an incomplete edit-page event list. */
 export const MAX_EDIT_EVENTS = 100;
 /** event_staff rows of the viewer's approved X IDs on the attached events. */
 export const MAX_EDIT_STAFF_ROWS = 100;
@@ -18,7 +18,7 @@ export const MAX_EDIT_COLLAB_SUBJECTS = 100;
 export const MAX_EDIT_SOFTWARE_LABELS = 100;
 /** CURRENT membershipRows .limit(8). */
 export const MAX_MEMBERSHIP_PROBE_ROWS = 8;
-/** Every arm is bounded: members 101 + events 100 + titles 100 + staff 100 + collab 101 + software 100 + ~7 singles. */
+/** Every arm is bounded: members 101 + events 101 + titles 101 + staff 100 + collab 101 + software 100 + ~7 singles. */
 const MAX_DATA_ROWS = 700;
 
 export const VIDEO_COLUMNS = [
@@ -122,9 +122,9 @@ export interface XRow {
 
 export interface EditData {
   video: VideoRow | null;
-  /** video_events.event_id ordered by event_id (<= MAX_EDIT_EVENTS) */
+  /** video_events.event_id ordered by event_id (MAX_EDIT_EVENTS + 1 includes the overflow sentinel). */
   videoEventIds: string[];
-  /** titles of the attached events (primary + video_events), by id */
+  /** titles for the primary event and bounded attached-event set, returned in id order. */
   eventTitles: Map<string, string>;
   /** public members ordered like CURRENT (order_index); MAX_EDIT_MEMBERS + 1 rows at most */
   members: MemberRow[];
@@ -165,9 +165,11 @@ export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): 
     ['video', `SELECT 'video' AS k, json_object(${col("v", selectedVideoColumns)}) AS j FROM v`],
     // video_events in storage key order (CURRENT has no ORDER BY; event_id makes the kept rows deterministic).
     ['vevent', `SELECT 'vevent' AS k, json_object('id', q.event_id) AS j FROM (
-       SELECT event_id FROM video_events WHERE video_id = ?1 ORDER BY event_id LIMIT ${MAX_EDIT_EVENTS}) q`],
+       SELECT event_id FROM video_events WHERE video_id = ?1 ORDER BY event_id LIMIT ${MAX_EDIT_EVENTS + 1}) q`],
     ['etitle', `SELECT 'etitle' AS k, json_object('id', q.id, 'title', q.title) AS j FROM (
-       SELECT id, title FROM events WHERE id IN (SELECT event_id FROM ev) ORDER BY id LIMIT ${MAX_EDIT_EVENTS}) q`],
+       SELECT id, title FROM events WHERE id IN (SELECT event_id FROM ev)
+       ORDER BY CASE WHEN id = (SELECT primary_event_id FROM v) THEN 0 ELSE 1 END, id
+       LIMIT ${MAX_EDIT_EVENTS + 1}) q ORDER BY q.id`],
     ['member', `SELECT 'member' AS k, json_object(${col("q", ["x_user_id", "name", "role", "comment", "can_edit", "is_public_member"])}) AS j FROM (
        SELECT x_user_id, name, role, comment, can_edit, is_public_member FROM video_members
        WHERE video_id = ?1 AND is_public_member = 1 ORDER BY order_index, rowid LIMIT ${MAX_EDIT_MEMBERS + 1}) q`],
@@ -264,9 +266,10 @@ export function editDataOf(arms: ArmRows): EditData {
   const of = <T>(key: string) => (arms.get(key) ?? []) as T[];
   const one = <T>(key: string) => (of<T>(key)[0] ?? null) as T | null;
   const mine = one<{ has_edit: number; no_edit: number }>("mine");
+  const videoEventRows = of<{ id: string }>("vevent");
   return {
     video: one<VideoRow>("video"),
-    videoEventIds: of<{ id: string }>("vevent").map((r) => r.id),
+    videoEventIds: videoEventRows.map((r) => r.id),
     eventTitles: new Map(of<{ id: string; title: string }>("etitle").map((r) => [r.id, r.title] as const)),
     members: of<MemberRow>("member"),
     staff: of<StaffRow>("staff"),
