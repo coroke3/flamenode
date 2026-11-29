@@ -176,6 +176,27 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
   if ([...indexIds].some((id) => !releaseIds.has(id))) {
     throw new Error("api artifact publish: event index / release set mismatch");
   }
+  // CURRENT emits public group events separately from the capped global list.
+  // A group-only event is valid, but it must have the same verified release
+  // coverage as a global item. Groups historically omit visibility_status.
+  const groups = (eventIndex as { group_sections?: unknown }).group_sections;
+  if (groups !== undefined) {
+    if (!Array.isArray(groups)) throw new Error("api artifact publish: invalid event group sections");
+    for (const group of groups) {
+      if (!group || typeof group !== "object" || Array.isArray(group) ||
+          (group.visibility_status != null && group.visibility_status !== "public") ||
+          !Array.isArray(group.events)) {
+        throw new Error("api artifact publish: invalid event group section");
+      }
+      for (const row of group.events) {
+        if (!row || typeof row !== "object" || Array.isArray(row) ||
+            typeof row.id !== "string" || !EVENT_ID_PATTERN.test(row.id) ||
+            row.visibility_status !== "public" || !releaseIds.has(row.id)) {
+          throw new Error("api artifact publish: invalid event group reference");
+        }
+      }
+    }
+  }
   return artifacts;
 }
 

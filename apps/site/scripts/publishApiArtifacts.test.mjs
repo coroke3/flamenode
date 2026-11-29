@@ -588,6 +588,63 @@ test("MIG-0666: raw byte readback rejects decoded-text collisions and bounds str
   assert.equal(b.writes.length, 0);
 });
 
+test("MIG-0666: event group references require verified public releases before R2 IO", async () => {
+  const publicRow = id => ({ id, title: "Event " + id, visibility_status: "public" });
+  function withGroups(groups) {
+    const data = fixture(["index", "Index", "off_index"], ["index"]);
+    const snapshot = data.snapshots.find(s => s.key === EVENT_INDEX_KEY);
+    const envelope = JSON.parse(snapshot.json);
+    envelope.payload.group_sections = groups;
+    snapshot.sha256 = envelope.sha256 = sha(JSON.stringify(envelope.payload));
+    snapshot.json = JSON.stringify(envelope);
+    return data;
+  }
+  const group = (events, extra = {}) => ({ id: "group", slug: "group", name: "Group", events, ...extra });
+  const valid = [
+    [], [group([])], [group([publicRow("off_index")])],
+    [group([publicRow("index"), publicRow("Index"), publicRow("off_index")]),
+      group([publicRow("off_index")], { id: "other", slug: "other", visibility_status: "public" })],
+    [group([publicRow("off_index")], { visibility_status: null })],
+  ];
+  for (const groups of valid) {
+    const data = withGroups(groups);
+    const b = bucket();
+    const selected = selectApiArtifacts(data);
+    assert.equal(selected.length, 4);
+    assert.equal(selected.at(-1).key, "events/index.json");
+    assert.deepEqual(JSON.parse(selected.at(-1).body).group_sections, groups);
+    assert.equal((await publishApiArtifacts(data, b)).verified, 4);
+    assert.equal(b.writes.at(-1), "events/index.json");
+    assert.equal((await publishApiArtifacts(data, b)).skipped, 4);
+  }
+  const invalid = [
+    ["unknown release", [group([publicRow("missing")])]],
+    ["case mismatch", [group([publicRow("INDEX")])]],
+    ["unsafe ID", [group([publicRow("evt/unsafe")])]],
+    ["private event", [group([{ ...publicRow("index"), visibility_status: "private" }])]],
+    ["absent event visibility", [group([{ id: "index", title: "Event index" }])]],
+    ["null event visibility", [group([{ ...publicRow("index"), visibility_status: null }])]],
+    ["private group", [group([publicRow("index")], { visibility_status: "private" })]],
+    ["null group", [null]],
+    ["non-array groups", {}],
+    ["missing events", [{ id: "group", name: "Group" }]],
+    ["non-array events", [group({})]],
+    ["null event", [group([null])]],
+    ["non-string ID", [group([{ ...publicRow("index"), id: 1 }])]],
+  ];
+  for (const [label, groups] of invalid) {
+    const data = withGroups(groups);
+    const b = bucket();
+    let reads = 0, writes = 0;
+    b.get = async () => { reads++; return null; };
+    b.put = async () => { writes++; };
+    assert.throws(() => selectApiArtifacts(data), /invalid event group/, label);
+    await assert.rejects(publishApiArtifacts(data, b), /invalid event group/, label);
+    assert.equal(reads, 0, label + ": reject before GET");
+    assert.equal(writes, 0, label + ": reject before PUT");
+  }
+});
+
 test("MIG-0666 build wiring: publish opt-in requires explicit bucket; default build makes zero R2 writes", async () => {
   const { buildPublicSite } = await import("./buildPublicSite.ts");
   const data = fixture([]);
