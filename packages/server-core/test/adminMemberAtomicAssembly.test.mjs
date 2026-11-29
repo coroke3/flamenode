@@ -81,17 +81,20 @@ test("MIG-0650 U03ax: collaboration-only save places video UPDATE, strict audit 
     isCollab: true, eventIds: ["event-a"],
   }));
   assert.equal(result.noOp, false);
-  assert.deepEqual(result.plan.expectedChanges, [1, 2]);
-  assert.equal(result.plan.statements.length, 2);
-  assert.deepEqual(planned.map(x => x.kind), ["video-metadata", "queue"]);
+  assert.deepEqual(result.plan.expectedChanges, [1, 2, 1]);
+  assert.equal(result.plan.statements.length, 3);
+  assert.deepEqual(planned.map(x => x.kind), ["video-metadata", "queue", "queue"]);
   assert.equal(result.plan.statements[0], planned[0]);
   assert.equal(result.plan.statements[1], planned[1]);
+  assert.equal(result.plan.statements[2], planned[2]);
   assert.deepEqual(result.targets.map(x => x.targetType), ["video", "event_release"]);
   assert.equal(result.queue.acceptedTargetCount, 2);
+  assert.equal(result.queue.statements.length, 2);
+  assert.match(planned[2].query.sql, /UPDATE public_build_state/);
   assert.equal(result.budget?.withinLimit, true);
   assert.equal(result.budget?.callerQueryCount, D1_RESERVED_CALLER_QUERIES);
-  assert.equal(result.budget?.mutationStatementCount, 2);
-  assert.equal(result.budget?.mutationAssertionCount, 2);
+  assert.equal(result.budget?.mutationStatementCount, 3);
+  assert.equal(result.budget?.mutationAssertionCount, 3);
   assert.equal(result.plan.audits.length, 1);
   assert.equal(result.plan.audits[0].table_name, "videos");
   assert.equal(result.plan.audits[0].strict, true);
@@ -127,7 +130,7 @@ test("MIG-0650 U03ax: members CAS, metadata, strict audits and full Queue preser
   assert.equal(result.noOp, false);
   assert.deepEqual(result.plan.statements, [cas, ...planned]);
   assert.deepEqual(planned.map(x => x.kind), ["video-metadata", "queue"]);
-  assert.deepEqual(result.plan.expectedChanges, [null, 1, 7]);
+  assert.deepEqual(result.plan.expectedChanges, [null, 1, 7, 1]);
   assert.deepEqual(result.targets.map(x => `${x.targetType}:${x.targetId}`), [
     "video:video-1",
     "member_suggestions:global",
@@ -138,6 +141,8 @@ test("MIG-0650 U03ax: members CAS, metadata, strict audits and full Queue preser
     "user:bob",
   ]);
   assert.equal(result.queue.acceptedTargetCount, 7);
+  assert.equal(result.queue.statements.length, 2);
+  assert.match(planned[2].query.sql, /UPDATE public_build_state/);
   assert.deepEqual(result.plan.audits.map(x => x.table_name), [
     "video_members_set", "videos",
   ]);
@@ -178,7 +183,7 @@ test("MIG-0650 U03cj: atomic Queue fanout invalidates canonical X IDs after alia
 });
 
 test("MIG-0650 U03ax: private member changes do not enqueue public user projections", async () => {
-  const { db } = capturedDb();
+  const { db, planned } = capturedDb();
   const audit = {
     table_name: "video_members_set",
     target_id: "video-1", operation: "MERGE",
@@ -192,7 +197,10 @@ test("MIG-0650 U03ax: private member changes do not enqueue public user projecti
     membersPlan: memberPlan([{ kind: "members" }], [null], [audit]),
   }));
   assert.deepEqual(result.targets.map(x => x.targetType), ["video", "member_suggestions"]);
-  assert.deepEqual(result.plan.expectedChanges, [null, 1, 2]);
+  assert.deepEqual(result.plan.expectedChanges, [null, 1, 2, 1]);
+  assert.deepEqual(planned.map(x => x.kind), ["video-metadata", "queue", "queue"]);
+  assert.equal(result.queue.statements.length, 2);
+  assert.match(planned[2].query.sql, /UPDATE public_build_state/);
 });
 
 test("MIG-0650 U03ax: malformed planner inputs reject before metadata or Queue construction", async () => {
