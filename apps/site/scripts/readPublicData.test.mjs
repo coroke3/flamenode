@@ -567,7 +567,7 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     try {
       seedParityFixture(sqlite);
       const calls = [];
-      const { db, statements } = MIGRATED.openD1HttpReader({ accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN, fetchFn: fakeD1Api(sqlite, calls) });
+      const { db, statements } = MIGRATED.openD1HttpReader({ accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN, fixedEventsIndex: true, fetchFn: fakeD1Api(sqlite, calls) });
       const viaApi = await buildEventsIndexData(db, { generatedAt: 7 });
       const viaSqlite = await buildEventsIndexData(sqliteD1(sqlite), { generatedAt: 7 });
       assert.equal(deterministicStringify(viaApi), deterministicStringify(viaSqlite));
@@ -580,6 +580,62 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
       }
     } finally {
       sqlite.close();
+    }
+  });
+
+  it("SEC-558: fixed standalone events-index SQL and bind admission covers all source-generated shapes", async () => {
+    const catalog = new Map();
+    const rows = (n) => Array.from({ length: n }, (_, i) => ({ id: i === 0 ? "_legacy-日本" : "id-" + i }));
+    const reader = (fetchFn, maxStatements) => MIGRATED.openD1HttpReader({
+      accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN, fixedEventsIndex: true, fetchFn, maxStatements,
+    });
+    const capture = (groups = []) => reader(async (_url, init) => {
+      const { sql, params } = JSON.parse(init.body);
+      catalog.set(sql, params);
+      const results = sql.includes("FROM event_groups") ? groups
+        : sql.includes("COUNT(*) AS total") ? [{ total: 0 }] : [];
+      return new Response(JSON.stringify({ success: true, result: [{ success: true, results }] }));
+    });
+    for (let n = 1; n <= 90; n++) {
+      const { db, statements } = capture();
+      await MIGRATED.attachPublicOperatorNames(db, rows(n));
+      assert.equal(statements(), 1);
+    }
+    for (let n = 1; n <= 50; n++) {
+      const { db, statements } = capture(rows(n));
+      await MIGRATED.readEventGroupSections(db);
+      assert.equal(statements(), 2);
+    }
+    await buildEventsIndexData(capture().db, { generatedAt: 7 });
+    assert.equal(catalog.size, 143);
+    assert.throws(() => reader(async () => { throw new Error("unexpected send"); }, 20), /integer from 1 to 19/);
+    for (const [sql, params] of catalog) {
+      let sends = 0;
+      const guarded = reader(async () => {
+        sends++;
+        return new Response(JSON.stringify({ success: true, result: [{ success: true, results: [] }] }));
+      }, 1);
+      for (const unknown of [" " + sql, sql + ";", sql + " -- changed", "SELECT 1"]) {
+        await assert.rejects(guarded.db.prepare(unknown).bind(...params).all(), /outside the fixed events-index policy/);
+      }
+      const invalid = [[...params, 1]];
+      if (params.length) {
+        invalid.push(params.slice(0, -1), [...params.slice(0, -1), 0], [...params.slice(0, -1), String(params.at(-1))]);
+      }
+      if (params.length > 1) {
+        for (const id of ["", " spaced ", null, 1]) invalid.push([id, ...params.slice(1)]);
+      }
+      for (const values of invalid) {
+        await assert.rejects(guarded.db.prepare(sql).bind(...values).all(), /outside the fixed events-index policy/);
+      }
+      assert.equal(sends, 0);
+      assert.equal(guarded.statements(), 0);
+      await guarded.db.prepare(sql).bind(...params).all();
+      assert.equal(sends, 1);
+      assert.equal(guarded.statements(), 1);
+      await assert.rejects(guarded.db.prepare(sql).bind(...params).all(), /exceeded 1 statements/);
+      assert.equal(sends, 1);
+      assert.equal(guarded.statements(), 1);
     }
   });
 
@@ -768,6 +824,64 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
         return true;
       });
     }
+  });
+
+  it("fixed REST CLI retains the 19-read cap and never writes on terminal failure", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "read-public-data-fixed-cap-"));
+    const env = { CLOUDFLARE_ACCOUNT_ID: ACCOUNT, FLAMENODE_D1_DATABASE_ID: DATABASE, FLAMENODE_D1_READ_TOKEN: TOKEN };
+    try {
+      // Intentionally synthetic disjoint index/junction IDs: stress the conservative
+      // request ceiling, not a claim these populations coexist in a stable DB.
+      const eventRows = Array.from({length:200}, (_,i)=>({id:"index-"+i,start_time:i}));
+      const groupRows = Array.from({length:50}, (_,i)=>({id:"group-"+i,sort_order:i}));
+      for (const [name, junctionSize, failLast, existing, expected] of [
+        ["boundary",1000,false,false,null],
+        ["overflow",1081,false,false,/exceeded 19 statements/],
+        ["transport",1000,true,true,/D1 API query failed \(status=503, codes=7500\)/],
+      ]) {
+        const dir=path.join(root,name), out=path.join(dir,"events.json");
+        if(existing) {
+          fs.mkdirSync(dir);
+          fs.writeFileSync(out,"previous event bytes");
+        }
+        const junction=Array.from({length:junctionSize},(_,i)=>({id:"junction-"+i,group_id:"group-"+(i%50),start_time:i}));
+        const calls=[];
+        const fetchFn=async (_url,init)=>{
+          const {sql,params}=JSON.parse(init.body);
+          calls.push({sql,params});
+          assert.ok(MIGRATED.isReadOnlyStatement(sql));
+          assert.ok(params.length<=100);
+          if(failLast&&calls.length===19) {
+            return new Response(JSON.stringify({success:false,errors:[{code:7500,message:TOKEN}]}),{status:503});
+          }
+          const results=sql.includes("COUNT(*) AS total")?[{total:200}]
+            :sql.includes("WITH ranked_public_staff")?[]
+            :sql.includes("WITH ranked_group_events")?junction
+            :sql.includes("FROM event_groups")?groupRows
+            :sql.includes("FROM events")?eventRows:null;
+          assert.ok(Array.isArray(results),"unexpected SQL");
+          return new Response(JSON.stringify({success:true,result:[{success:true,results}]}));
+        };
+        const work=MIGRATED.runReadPublicDataCli(["--d1-api","--out",out,"--generated-at","7"],env,fetchFn);
+        if(expected) {
+          await assert.rejects(work,error=>{
+            assert.match(error.message,expected);
+            assert.ok(!error.message.includes(TOKEN));
+            return true;
+          });
+          if(existing) assert.equal(fs.readFileSync(out,"utf8"),"previous event bytes");
+          else assert.equal(fs.existsSync(dir),false);
+        } else {
+          await work;
+          const output=JSON.parse(fs.readFileSync(out,"utf8"));
+          assert.equal(output.generated_at,7);
+          assert.equal(output.items.length,200);
+          assert.equal(output.group_sections.length,50);
+          assert.ok(output.group_sections.every(group=>group.events.length===20));
+        }
+        assert.equal(calls.length,19,name+": no extra terminal dispatch");
+      }
+    } finally { fs.rmSync(root,{recursive:true,force:true}); }
   });
 
   it("CLI --d1-api needs all three variables and exactly one source", async () => {
