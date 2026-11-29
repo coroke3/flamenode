@@ -2027,6 +2027,192 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0638 U02: software_aliases composite-key UPSERT combines snapshot and FK receipt", async () => {
+    resetAllCaches();
+    const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
+    for (const db of [curSqlite, honoSqlite]) {
+      insert(db, "software_aliases", {
+        software_id: "sw-base",
+        alias: "Base alias",
+        normalized_alias: "base alias",
+      });
+    }
+    const input = {
+      table: "software_aliases",
+      mode: "upsert",
+      rows: [
+        { software_id: "sw-base", normalized_alias: "base alias", alias: "Updated alias" },
+        { software_id: "sw-base", normalized_alias: "new alias", alias: "New alias" },
+      ],
+    };
+    try {
+      const preview = await callHono("POST", "/import", { ...input, dryRun: true });
+      assert.equal(preview.status, 200);
+      contracts.AdminSpreadsheetImportDryRunResponseSchema.parse(preview.body);
+      const beforeRows = honoSqlite.prepare(
+        'SELECT * FROM "software_aliases" ORDER BY software_id, normalized_alias',
+      ).all();
+      const beforeAudits = allAudits(honoSqlite);
+      const beforeQueue = allQueueRows(honoSqlite);
+      const beforeNonces = honoSqlite.prepare(
+        "SELECT * FROM spreadsheet_import_runs ORDER BY rowid",
+      ).all();
+      const nonce = beforeNonces.at(-1).nonce;
+      const beforeWrites = honoD1.stats.writes;
+      const beforeBatches = honoD1.stats.batches;
+      const beforeTamperReads = honoD1.stats.reads;
+
+      // Signed payload mismatch is rejected before the combined snapshot/FK read.
+      const tampered = await callHono("POST", "/import", {
+        ...input,
+        rows: [{ ...input.rows[0], alias: "Tampered alias" }, input.rows[1]],
+        previewToken: preview.body.previewToken,
+      });
+      assert.equal(tampered.status, 409);
+      assert.deepEqual(tampered.body, { error: "preview_required" });
+      assert.equal(honoD1.stats.reads - beforeTamperReads, 3);
+      assert.equal(honoD1.stats.writes, beforeWrites);
+      assert.equal(honoD1.stats.batches, beforeBatches);
+      assert.deepEqual(
+        honoSqlite.prepare('SELECT * FROM "software_aliases" ORDER BY software_id, normalized_alias').all(),
+        beforeRows,
+      );
+      assert.deepEqual(allAudits(honoSqlite), beforeAudits);
+      assert.deepEqual(allQueueRows(honoSqlite), beforeQueue);
+      assert.deepEqual(
+        honoSqlite.prepare("SELECT * FROM spreadsheet_import_runs ORDER BY rowid").all(),
+        beforeNonces,
+      );
+
+      // A malformed provider FK receipt fails closed and leaves the preview nonce reusable.
+      const beforeMalformedReads = honoD1.stats.reads;
+      const originalPrepare = honoD1.prepare;
+      let injected = 0;
+      try {
+        honoD1.prepare = statement => {
+          const stmt = originalPrepare(statement);
+          if (!statement.startsWith("WITH catalog AS") ||
+              !statement.includes('JOIN "software_aliases"')) return stmt;
+          return { ...stmt, bind(...params) {
+            const bound = stmt.bind(...params);
+            return { ...bound, async all() {
+              injected++;
+              const receipt = await bound.all();
+              return {
+                ...receipt,
+                results: receipt.results.map((row, index) => index === 0
+                  ? { ...row, "__mig0638$software_aliases$fk_values_json": "not-json" }
+                  : row),
+              };
+            } };
+          } };
+        };
+        const malformed = await callHono("POST", "/import", {
+          ...input,
+          previewToken: preview.body.previewToken,
+        });
+        assert.equal(injected, 1);
+        assert.equal(malformed.status, 500);
+        assert.deepEqual(malformed.body, { error: "internal_error" });
+      } finally {
+        honoD1.prepare = originalPrepare;
+      }
+      assert.equal(honoD1.stats.reads - beforeMalformedReads, 4);
+      assert.equal(honoD1.stats.writes, beforeWrites);
+      assert.equal(honoD1.stats.batches, beforeBatches);
+      assert.deepEqual(
+        honoSqlite.prepare('SELECT * FROM "software_aliases" ORDER BY software_id, normalized_alias').all(),
+        beforeRows,
+      );
+      assert.deepEqual(allAudits(honoSqlite), beforeAudits);
+      assert.deepEqual(allQueueRows(honoSqlite), beforeQueue);
+      assert.equal(
+        honoSqlite.prepare("SELECT consumed_at FROM spreadsheet_import_runs WHERE nonce = ?")
+          .get(nonce).consumed_at,
+        null,
+      );
+
+      const beforeApplyReads = honoD1.stats.reads;
+      honoD1.stats.maxBinds = 0;
+      const applied = await callHono("POST", "/import", {
+        ...input,
+        previewToken: preview.body.previewToken,
+      });
+      assert.equal(applied.status, 200, applied.text);
+      contracts.AdminSpreadsheetImportApplyResponseSchema.parse(applied.body);
+      assert.deepEqual([applied.body.inserted, applied.body.updated, applied.body.skipped], [1, 1, 0]);
+      assert.deepEqual(applied.body.errors, []);
+      assert.equal(honoD1.stats.reads - beforeApplyReads, 4, "three middleware reads plus one combined composite-PK/FK read");
+      assert.equal(honoD1.stats.batches, beforeBatches + 1);
+      assert.ok(honoD1.stats.maxBinds > 0 && honoD1.stats.maxBinds <= 100);
+      assert.equal(
+        honoSqlite.prepare(
+          'SELECT alias FROM "software_aliases" WHERE software_id = ? AND normalized_alias = ?',
+        ).get("sw-base", "base alias").alias,
+        "Updated alias",
+      );
+      assert.ok(honoSqlite.prepare(
+        'SELECT software_id FROM "software_aliases" WHERE software_id = ? AND normalized_alias = ?',
+      ).get("sw-base", "new alias"));
+      assert.equal(allAudits(honoSqlite).length, beforeAudits.length + 3);
+      assert.deepEqual(allQueueRows(honoSqlite), beforeQueue);
+      assert.notEqual(
+        honoSqlite.prepare("SELECT consumed_at FROM spreadsheet_import_runs WHERE nonce = ?")
+          .get(nonce).consumed_at,
+        null,
+      );
+
+      // A structurally valid FK receipt missing a requested parent keeps the
+      // existing post-plan foreign_key_violation response and consumes no nonce.
+      const missingInput = {
+        table: "software_aliases",
+        mode: "upsert",
+        rows: [{
+          software_id: "sw-missing",
+          normalized_alias: "orphan alias",
+          alias: "Orphan alias",
+        }],
+      };
+      const missingPreview = await callHono("POST", "/import", { ...missingInput, dryRun: true });
+      assert.equal(missingPreview.status, 200);
+      const missingNonce = honoSqlite.prepare(
+        "SELECT nonce, consumed_at FROM spreadsheet_import_runs ORDER BY rowid DESC LIMIT 1",
+      ).get();
+      const rowsBeforeMissing = honoSqlite.prepare(
+        'SELECT * FROM "software_aliases" ORDER BY software_id, normalized_alias',
+      ).all();
+      const auditsBeforeMissing = allAudits(honoSqlite);
+      const queueBeforeMissing = allQueueRows(honoSqlite);
+      const writesBeforeMissing = honoD1.stats.writes;
+      const batchesBeforeMissing = honoD1.stats.batches;
+      const readsBeforeMissing = honoD1.stats.reads;
+      const missing = await callHono("POST", "/import", {
+        ...missingInput,
+        previewToken: missingPreview.body.previewToken,
+      });
+      assert.equal(missing.status, 400);
+      assert.deepEqual(missing.body, { error: "foreign_key_violation" });
+      assert.equal(honoD1.stats.reads - readsBeforeMissing, 4);
+      assert.equal(honoD1.stats.writes, writesBeforeMissing);
+      assert.equal(honoD1.stats.batches, batchesBeforeMissing);
+      assert.deepEqual(
+        honoSqlite.prepare('SELECT * FROM "software_aliases" ORDER BY software_id, normalized_alias').all(),
+        rowsBeforeMissing,
+      );
+      assert.deepEqual(allAudits(honoSqlite), auditsBeforeMissing);
+      assert.deepEqual(allQueueRows(honoSqlite), queueBeforeMissing);
+      assert.equal(
+        honoSqlite.prepare("SELECT consumed_at FROM spreadsheet_import_runs WHERE nonce = ?")
+          .get(missingNonce.nonce).consumed_at,
+        null,
+      );
+    } finally {
+      resetAllCaches();
+      curSqlite.close();
+      honoSqlite.close();
+    }
+  });
+
   test("MIG-0638 T06: cold/warm CRUD, FK, release and signed import read accounting (#893)", async (t) => {
     resetAllCaches();
     const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();

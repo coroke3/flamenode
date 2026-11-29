@@ -563,6 +563,309 @@ export async function resolveSpreadsheetSoftwareCatalogImportUpsert(
   return { ctx, foreignKeys, existingRowsByPk };
 }
 
+
+/**
+ * MIG-0638 U02: combine the composite-key software_aliases UPSERT before-images,
+ * live catalog projection and its single software_catalog FK lookup in one
+ * bounded D1 read. This is deliberately limited to the current canonical
+ * (software_id, normalized_alias) key and software_catalog(id) FK.
+ *
+ * FK existence is returned as a receipt and asserted only after pure import
+ * planning, preserving CURRENT row/planner error precedence before FK errors.
+ */
+export async function resolveSpreadsheetSoftwareAliasesImportUpsert(
+  db: D1Database,
+  rows: readonly Record<string, string | null>[],
+  now = Date.now(),
+): Promise<{
+  ctx: SpreadsheetWriteTableContext;
+  foreignKeys: readonly SpreadsheetForeignKey[];
+  existingRowsByPk: Map<string, Record<string, unknown>>;
+  fkLookup: SpreadsheetForeignKeyLookup;
+  fkRows: readonly { value: string }[];
+} | null> {
+  if (rows.length < 1 || rows.length > SPREADSHEET_IMPORT_APPLY_MAX_ROWS) return null;
+
+  const normalizedRows: Array<{
+    pk: Record<string, string>;
+    fingerprint: string;
+  }> = [];
+  const requestedFingerprints = new Set<string>();
+  const fkIds = new Set<string>();
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row) ||
+        typeof row.software_id !== "string" ||
+        typeof row.normalized_alias !== "string") return null;
+    let pk: Record<string, string>;
+    try {
+      pk = normalizeSpreadsheetPrimaryKey(
+        ["software_id", "normalized_alias"],
+        { software_id: row.software_id, normalized_alias: row.normalized_alias },
+      );
+    } catch {
+      return null;
+    }
+    if (pk.software_id.length > SPREADSHEET_DEFAULT_MAX_CELL_CHARS ||
+        pk.normalized_alias.length > SPREADSHEET_DEFAULT_MAX_CELL_CHARS) return null;
+    const fingerprint = spreadsheetImportPrimaryKeyFingerprint(pk);
+    if (requestedFingerprints.has(fingerprint)) return null;
+    requestedFingerprints.add(fingerprint);
+    fkIds.add(pk.software_id);
+    normalizedRows.push({ pk, fingerprint });
+  }
+  if (fkIds.size < 1 || fkIds.size > SPREADSHEET_IMPORT_APPLY_MAX_ROWS) return null;
+
+  const def = buildSpreadsheetTableDefs(["software_aliases"], SPREADSHEET_SCHEMA_TABLES)[0];
+  if (!def || def.mode !== "editable") return null;
+
+  // '$' is deliberately outside the registry's accepted SQLite identifier
+  // grammar, so a table column cannot shadow a receipt alias.
+  const prefix = "__mig0638$software_aliases$";
+  const aliases = {
+    cid: prefix + "cid",
+    name: prefix + "name",
+    type: prefix + "type",
+    notNull: prefix + "not_null",
+    pk: prefix + "pk",
+    defaultValue: prefix + "dflt_value",
+    hidden: prefix + "hidden",
+    foreignKeys: prefix + "foreign_keys_json",
+    primaryKeys: prefix + "primary_keys_json",
+    snapshotCount: prefix + "snapshot_count",
+    fkValuesJson: prefix + "fk_values_json",
+    fkCount: prefix + "fk_count",
+  };
+  const requestedPkSoftwareId = prefix + "pk_software_id";
+  const requestedPkNormalizedAlias = prefix + "pk_normalized_alias";
+  const requestRows = normalizedRows.map(() => "(?, ?)").join(", ");
+  const fkIdValues = [...fkIds];
+  const fkPlaceholders = fkIdValues.map(() => "?").join(", ");
+  const statement =
+    "WITH catalog AS (" + TABLE_WRITE_COLUMNS_SQL.replace(
+      "SELECT x.name AS name",
+      "SELECT x.cid AS cid, x.name AS name",
+    ) + "),\n" +
+    "requested (" + [requestedPkSoftwareId, requestedPkNormalizedAlias].map(quoteIdent).join(", ") +
+      ") AS (VALUES " + requestRows + "),\n" +
+    "snapshot AS (SELECT t.* FROM " + quoteIdent(def.table) + " t JOIN requested r ON " +
+      "t." + quoteIdent("software_id") + " = r." + quoteIdent(requestedPkSoftwareId) + " AND " +
+      "t." + quoteIdent("normalized_alias") + " = r." + quoteIdent(requestedPkNormalizedAlias) +
+      " LIMIT " + (SPREADSHEET_IMPORT_APPLY_MAX_ROWS + 1) + "),\n" +
+    "snapshot_count AS (SELECT COUNT(*) AS count FROM snapshot),\n" +
+    "fk AS (SELECT " + quoteIdent("id") + " AS value FROM " + quoteIdent("software_catalog") +
+      " WHERE " + quoteIdent("id") + " IN (" + fkPlaceholders + ") LIMIT " + (fkIdValues.length + 1) + "),\n" +
+    "fk_payload AS (SELECT COALESCE(json_group_array(value), '[]') AS values_json, COUNT(*) AS count FROM fk)\n" +
+    "SELECT s.*,\n" +
+      "c.cid AS " + quoteIdent(aliases.cid) + ",\n" +
+      "c.name AS " + quoteIdent(aliases.name) + ",\n" +
+      "c.type AS " + quoteIdent(aliases.type) + ",\n" +
+      "c.not_null AS " + quoteIdent(aliases.notNull) + ",\n" +
+      "c.pk AS " + quoteIdent(aliases.pk) + ",\n" +
+      "c.dflt_value AS " + quoteIdent(aliases.defaultValue) + ",\n" +
+      "c.hidden AS " + quoteIdent(aliases.hidden) + ",\n" +
+      "c.foreign_keys_json AS " + quoteIdent(aliases.foreignKeys) + ",\n" +
+      "c.primary_keys_json AS " + quoteIdent(aliases.primaryKeys) + ",\n" +
+      "sc.count AS " + quoteIdent(aliases.snapshotCount) + ",\n" +
+      "fp.values_json AS " + quoteIdent(aliases.fkValuesJson) + ",\n" +
+      "fp.count AS " + quoteIdent(aliases.fkCount) + "\n" +
+    "FROM catalog c CROSS JOIN snapshot_count sc CROSS JOIN fk_payload fp " +
+    "LEFT JOIN snapshot s ON 1=1\n" +
+    "ORDER BY c.cid, s." + quoteIdent("software_id") + ", s." + quoteIdent("normalized_alias") + "\n" +
+    "LIMIT " + (SOFTWARE_CATALOG_SNAPSHOT_MAX_COLUMNS * (SPREADSHEET_IMPORT_APPLY_MAX_ROWS + 1) + 1);
+
+  const binds: (string | number | null)[] = [
+    def.table, def.table, def.table, def.table,
+    ...normalizedRows.flatMap(item => [item.pk.software_id, item.pk.normalized_alias]),
+    ...fkIdValues,
+  ];
+  if (binds.length > 100) return null;
+
+  const receipt = await db.prepare(statement).bind(...binds).all<unknown>();
+  if (!receipt || receipt.success !== true || !Array.isArray(receipt.results)) {
+    throw new Error("invalid_snapshot");
+  }
+  const resultRows = receipt.results;
+  if (resultRows.length === 0) throw new SpreadsheetError(SPREADSHEET_ERROR.UNKNOWN_TABLE);
+  if (resultRows.length >
+      SOFTWARE_CATALOG_SNAPSHOT_MAX_COLUMNS * (SPREADSHEET_IMPORT_APPLY_MAX_ROWS + 1)) {
+    throw new Error("invalid_snapshot");
+  }
+
+  const metadataByCid = new Map<number, WriteColumnRow>();
+  const snapshotRows: Record<string, unknown>[] = [];
+  let previousCid = -1;
+  let snapshotCount: number | null = null;
+  let fkValuesJson: string | null = null;
+  let fkCount: number | null = null;
+  try {
+    for (const candidate of resultRows) {
+      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+        throw new Error("invalid_snapshot");
+      }
+      const row = candidate as Record<string, unknown>;
+      if (!Object.values(aliases).every(alias => Object.hasOwn(row, alias)) ||
+          !Object.hasOwn(row, "software_id") || !Object.hasOwn(row, "normalized_alias")) {
+        throw new Error("invalid_snapshot");
+      }
+      const count = row[aliases.snapshotCount];
+      if (!Number.isSafeInteger(count) || (count as number) < 0 ||
+          (count as number) > SPREADSHEET_IMPORT_APPLY_MAX_ROWS + 1 ||
+          (snapshotCount !== null && count !== snapshotCount)) {
+        throw new Error("invalid_snapshot");
+      }
+      snapshotCount = count as number;
+
+      const nextFkValuesJson = row[aliases.fkValuesJson];
+      const nextFkCount = row[aliases.fkCount];
+      if (typeof nextFkValuesJson !== "string" ||
+          !Number.isSafeInteger(nextFkCount) || (nextFkCount as number) < 0 ||
+          (nextFkCount as number) > fkIdValues.length ||
+          (fkValuesJson !== null && nextFkValuesJson !== fkValuesJson) ||
+          (fkCount !== null && nextFkCount !== fkCount)) {
+        throw new Error("invalid_snapshot");
+      }
+      fkValuesJson = nextFkValuesJson;
+      fkCount = nextFkCount as number;
+
+      const cid = row[aliases.cid];
+      if (!Number.isSafeInteger(cid) || (cid as number) < 0) throw new Error("invalid_snapshot");
+      const metadata: WriteColumnRow = {
+        name: row[aliases.name] as string,
+        type: row[aliases.type] as string | null,
+        not_null: row[aliases.notNull] as number,
+        pk: row[aliases.pk] as number | null,
+        dflt_value: row[aliases.defaultValue] as string | null,
+        hidden: row[aliases.hidden] as number | null,
+        foreign_keys_json: row[aliases.foreignKeys] as string,
+        primary_keys_json: row[aliases.primaryKeys] as string,
+      };
+      const prior = metadataByCid.get(cid as number);
+      if (prior) {
+        if (prior.name !== metadata.name || prior.type !== metadata.type ||
+            prior.not_null !== metadata.not_null || prior.pk !== metadata.pk ||
+            prior.dflt_value !== metadata.dflt_value || prior.hidden !== metadata.hidden ||
+            prior.foreign_keys_json !== metadata.foreign_keys_json ||
+            prior.primary_keys_json !== metadata.primary_keys_json) {
+          throw new Error("invalid_snapshot");
+        }
+      } else {
+        if ((cid as number) <= previousCid) throw new Error("invalid_snapshot");
+        previousCid = cid as number;
+        metadataByCid.set(cid as number, metadata);
+      }
+
+      const rawSoftwareId = row.software_id;
+      const rawNormalizedAlias = row.normalized_alias;
+      if (rawSoftwareId === null && rawNormalizedAlias === null) {
+        if (snapshotCount !== 0) throw new Error("invalid_snapshot");
+      } else {
+        if (snapshotCount === 0 || rawSoftwareId == null || rawNormalizedAlias == null) {
+          throw new Error("invalid_snapshot");
+        }
+        snapshotRows.push(row);
+      }
+    }
+  } catch {
+    // Provider-supplied getters/proxies must never choose a public API error code.
+    throw new Error("invalid_snapshot");
+  }
+
+  if (snapshotCount === null || snapshotCount > SPREADSHEET_IMPORT_APPLY_MAX_ROWS ||
+      metadataByCid.size === 0 || metadataByCid.size > SOFTWARE_CATALOG_SNAPSHOT_MAX_COLUMNS ||
+      fkValuesJson === null || fkCount === null) {
+    throw new Error("invalid_snapshot");
+  }
+  const expectedRows = metadataByCid.size * Math.max(1, snapshotCount);
+  if (resultRows.length !== expectedRows) throw new Error("invalid_snapshot");
+
+  let catalog: ReturnType<typeof snapshotSpreadsheetWriteCatalog>;
+  try {
+    catalog = snapshotSpreadsheetWriteCatalog([...metadataByCid.values()]);
+  } catch {
+    throw new Error("invalid_snapshot");
+  }
+  const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now);
+  if (ctx.columns.length !== metadataByCid.size) throw new Error("invalid_snapshot");
+
+  // Only the current composite PK and single software_catalog FK use this
+  // receipt. Valid schema drift retains the general safe planner and fallback.
+  if (ctx.primaryKeys.length !== 2 ||
+      ctx.primaryKeys[0] !== "software_id" || ctx.primaryKeys[1] !== "normalized_alias" ||
+      foreignKeys.length !== 1 ||
+      foreignKeys[0]!.column !== "software_id" ||
+      foreignKeys[0]!.referencedTable !== "software_catalog" ||
+      foreignKeys[0]!.referencedColumn !== "id") {
+    return null;
+  }
+  const fkLookups = buildSpreadsheetForeignKeyLookups(foreignKeys, rows);
+  if (fkLookups.length !== 1 ||
+      fkLookups[0]!.values.length !== fkIdValues.length ||
+      fkLookups[0]!.values.some(value => !fkIds.has(value))) {
+    return null;
+  }
+
+  let parsedFkValues: unknown;
+  try {
+    parsedFkValues = JSON.parse(fkValuesJson);
+  } catch {
+    throw new Error("invalid_snapshot");
+  }
+  if (!Array.isArray(parsedFkValues) || parsedFkValues.length !== fkCount ||
+      parsedFkValues.some(value => typeof value !== "string")) {
+    throw new Error("invalid_snapshot");
+  }
+  const fkRows = Object.freeze(parsedFkValues.map(value =>
+    Object.freeze({ value: value as string }),
+  ));
+
+  const existingRowsByPk = new Map<string, Record<string, unknown>>();
+  try {
+    for (const candidate of snapshotRows) {
+      const cells: Array<[string, string | number | null]> = [];
+      for (const column of ctx.columns) {
+        if (!Object.hasOwn(candidate, column.name)) throw new Error("invalid_snapshot");
+        const value = candidate[column.name];
+        if (value !== null && typeof value !== "string" && typeof value !== "number") {
+          throw new Error("invalid_snapshot");
+        }
+        if (typeof value === "number" && !Number.isFinite(value)) {
+          throw new Error("invalid_snapshot");
+        }
+        cells.push([column.name, value]);
+      }
+      const snapshot = Object.freeze(Object.fromEntries(cells));
+      const rawSoftwareId = snapshot.software_id;
+      const rawNormalizedAlias = snapshot.normalized_alias;
+      if (rawSoftwareId == null || rawNormalizedAlias == null) throw new Error("invalid_snapshot");
+      const normalized = normalizeSpreadsheetPrimaryKey(ctx.primaryKeys, {
+        software_id: String(rawSoftwareId),
+        normalized_alias: String(rawNormalizedAlias),
+      });
+      const fingerprint = spreadsheetImportPrimaryKeyFingerprint(normalized);
+      if (!requestedFingerprints.has(fingerprint)) throw new Error("invalid_snapshot");
+      const before = snapshotSpreadsheetRawRow(ctx, normalized, snapshot);
+      const prior = existingRowsByPk.get(fingerprint);
+      if (prior) {
+        if (ctx.columns.some(column => !Object.is(prior[column.name], before[column.name]))) {
+          throw new Error("invalid_snapshot");
+        }
+      } else {
+        existingRowsByPk.set(fingerprint, before);
+      }
+    }
+  } catch {
+    throw new Error("invalid_snapshot");
+  }
+  if (existingRowsByPk.size !== snapshotCount) throw new Error("invalid_snapshot");
+  return {
+    ctx,
+    foreignKeys,
+    existingRowsByPk,
+    fkLookup: fkLookups[0]!,
+    fkRows,
+  };
+}
+
 async function resolveSoftwareCatalogWriteContextWithSnapshot(
   db: D1Database,
   body: ReturnType<typeof parseSpreadsheetCrudBody>,

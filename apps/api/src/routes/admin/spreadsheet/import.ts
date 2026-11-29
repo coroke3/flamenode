@@ -55,6 +55,7 @@ import {
   PRIVATE_HEADERS,
   resolveSpreadsheetWriteTableContext,
   resolveSpreadsheetSoftwareCatalogImportUpsert,
+  resolveSpreadsheetSoftwareAliasesImportUpsert,
   SPREADSHEET_MAX_STATIC_REBUILD_QUEUE_STATEMENTS,
   SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED,
   spreadsheetWriteFailure,
@@ -73,6 +74,7 @@ import {
   SPREADSHEET_IMPORT_PREVIEW_MAX_ROWS,
   spreadsheetMutationToBoundSql,
   validateSpreadsheetPlannedImportForeignKeys,
+  assertSpreadsheetForeignKeyLookup,
   type SpreadsheetImportMutationPlan,
   type SpreadsheetForeignKey,
 } from "./writeValidation.ts";
@@ -215,8 +217,10 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     let mappedColumns: string[];
     let invalidColumns: string[];
     let preloadedExistingRows: Map<string, Record<string, unknown>> | null = null;
+    let preloadedSoftwareAliasesImport: Awaited<ReturnType<typeof resolveSpreadsheetSoftwareAliasesImportUpsert>> = null;
 
-    if (!dryRun && table === "software_catalog" && mode === "upsert") {
+    if (!dryRun && mode === "upsert" &&
+        (table === "software_catalog" || table === "software_aliases")) {
       // Authenticate the HMAC envelope and payload before reading any row
       // snapshot. The live schema fingerprint is still checked below.
       if (!previewToken) {
@@ -249,9 +253,16 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         if (!(await verifySpreadsheetImportPreviewTokenPayload(envelope, parsed.rows))) {
           return c.json({ error: "preview_required" }, 409, PRIVATE_HEADERS);
         }
-        const combined = envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "id"
-          ? await resolveSpreadsheetSoftwareCatalogImportUpsert(countedDb, parsed.rows)
-          : null;
+        const combined =
+          table === "software_catalog" &&
+          envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "id"
+            ? await resolveSpreadsheetSoftwareCatalogImportUpsert(countedDb, parsed.rows)
+            : table === "software_aliases" &&
+              envelope.primaryKeys.length === 2 &&
+              envelope.primaryKeys[0] === "software_id" &&
+              envelope.primaryKeys[1] === "normalized_alias"
+              ? await resolveSpreadsheetSoftwareAliasesImportUpsert(countedDb, parsed.rows)
+              : null;
         const resolved = combined ?? await resolveSpreadsheetWriteTableContext(countedDb, table);
         ctx = resolved.ctx;
         foreignKeys = resolved.foreignKeys;
@@ -260,6 +271,7 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         mappedColumns = parsed.mappedColumns;
         invalidColumns = parsed.invalidColumns;
         if (combined) preloadedExistingRows = combined.existingRowsByPk;
+        if (combined && "fkLookup" in combined) preloadedSoftwareAliasesImport = combined;
       } else {
         const resolved = await resolveSpreadsheetWriteTableContext(countedDb, table);
         ctx = resolved.ctx;
@@ -419,7 +431,15 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     const remainingReadBudget = SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES - upsertReads;
     let eventIdsByVideo: Map<string, string[]>;
     let videoReads = 0;
-    if (ctx.def.table === "video_members" && memberImportLookup && memberImportSnapshot) {
+    if (ctx.def.table === "software_aliases" && preloadedSoftwareAliasesImport) {
+      // The composite-PK/FK receipt is checked after pure planning so row and
+      // planner errors retain precedence over referential-integrity failures.
+      assertSpreadsheetForeignKeyLookup(
+        preloadedSoftwareAliasesImport.fkLookup,
+        preloadedSoftwareAliasesImport.fkRows,
+      );
+      eventIdsByVideo = new Map();
+    } else if (ctx.def.table === "video_members" && memberImportLookup && memberImportSnapshot) {
       // The combined UPSERT CTE already captured all before-images, supplied
       // UPDATE FK values, effective INSERT defaults and release rows. Keep the
       // planner's structural/audit checks before applying FK error precedence.
