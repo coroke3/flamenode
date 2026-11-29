@@ -10,8 +10,9 @@ function fixture(ids = ["evt_a", "evt_b"], indexedIds = ids) {
   const generation = "test-generation-1";
   const payloads = new Map([[EVENT_INDEX_KEY, { items: indexedIds.map((id) => ({ id })) }]]);
   for (const id of ids) {
-    payloads.set(eventDetailKey(id), { id, public: true });
-    payloads.set(eventReleaseKey(id), { event_id: id, released: true });
+    const event = { id, title: "Event " + id, visibility_status: "public" };
+    payloads.set(eventDetailKey(id), { event, public_videos: [] });
+    payloads.set(eventReleaseKey(id), { schema_version: 1, event, videos: [], total: 0, truncated: false });
   }
   return {
     publicEventIds: [...ids],
@@ -153,6 +154,56 @@ test("SEC-752: manifest-listed off-index public detail requires an authentic unb
   }
 });
 
+test("MIG-0666: authentic envelope must contain the matching public event payload before R2 IO", async () => {
+  for (const id of ["index", "Index", "__proto__", "_legacy_event", "-legacy-event", "evt_a"]) {
+    const offIndex = "off_index";
+    const data = fixture([id, offIndex], [id]);
+    const good = bucket();
+    const goodReport = await publishApiArtifacts(data, good);
+    assert.equal(goodReport.verified, 3);
+    assert.equal(good.writes.at(-1), "events/index.json");
+    assert.equal((await publishApiArtifacts(data, good)).skipped, 3);
+    for (const target of [id, offIndex]) {
+      for (const kind of ["detail", "release"]) {
+        const key = kind === "detail" ? eventDetailKey(target) : eventReleaseKey(target);
+        const other = target === id ? offIndex : id;
+        const cases = [
+          ["index payload", () => ({ items: [{ id: target }] })],
+          ["different event", p => ({ ...p, event: { ...p.event, id: other } })],
+          ["case mismatch", p => ({ ...p, event: { ...p.event, id: target.toUpperCase() === target ? target.toLowerCase() : target.toUpperCase() } })],
+          ["private event", p => ({ ...p, event: { ...p.event, visibility_status: "private" } })],
+          ["missing visibility", p => ({ ...p, event: { ...p.event, visibility_status: undefined } })],
+          ["empty title", p => ({ ...p, event: { ...p.event, title: "" } })],
+          ["missing event", p => ({ ...p, event: null })],
+          ["null payload", () => null],
+          ["array payload", p => [p]],
+          ...(kind === "release" ? [
+            ["wrong release schema", p => ({ ...p, schema_version: 2 })],
+            ["missing release schema", p => ({ ...p, schema_version: undefined })],
+          ] : []),
+        ];
+        for (const [label, mutate] of cases) {
+          const copy = structuredClone(data);
+          const snapshot = copy.snapshots.find(s => s.key === key);
+          const envelope = JSON.parse(snapshot.json);
+          envelope.payload = mutate(envelope.payload);
+          snapshot.sha256 = envelope.sha256 = sha(JSON.stringify(envelope.payload));
+          snapshot.json = JSON.stringify(envelope);
+          const reason = /event payload identity, visibility or schema mismatch/;
+          assert.throws(() => selectApiArtifacts(copy), reason, key + " " + label);
+          const b = bucket();
+          let reads = 0, writes = 0;
+          b.get = async () => { reads++; return null; };
+          b.put = async () => { writes++; };
+          await assert.rejects(publishApiArtifacts(copy, b), reason);
+          assert.equal(reads, 0, label + ": reject before GET");
+          assert.equal(writes, 0, label + ": reject before PUT");
+        }
+      }
+    }
+  }
+});
+
 test("SEC-752: oversized or non-string off-index detail envelope aborts before JSON.parse and R2 IO", async () => {
   const id = "evt_half_period";
   const detailKey = eventDetailKey(id);
@@ -228,7 +279,10 @@ test("SEC-752: verified detail bodies are excluded from published artifacts and 
   for (const id of ids) {
     const key = eventDetailKey(id);
     const snapshot = data.snapshots.find((item) => item.key === key);
-    const payload = { id, public: true, detailOnlyText: detailPadding };
+    const payload = {
+      event: { id, title: "Event " + id, visibility_status: "public" },
+      detailOnlyText: detailPadding,
+    };
     const body = JSON.stringify(payload);
     totalDetailBytes += Buffer.byteLength(body, "utf8");
     snapshot.sha256 = sha(body);

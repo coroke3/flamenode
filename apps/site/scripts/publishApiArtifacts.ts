@@ -118,6 +118,23 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
         digest(body) !== snapshot.sha256 || digest(body) !== envelope.sha256) {
       throw new Error("api artifact publish: payload digest or byte budget mismatch");
     }
+    // The digest binds bytes to the envelope, not their event identity. A
+    // validly hashed index or another event's body must not satisfy a detail
+    // or release key (notably the legacy events/index.json collision).
+    const detail = EVENT_DETAIL_SOURCE_PATTERN.exec(sourceKey);
+    const release = RELEASE_SOURCE_PATTERN.exec(sourceKey);
+    const expectedId = (detail ?? release)?.[1];
+    if (expectedId !== undefined) {
+      const payload = envelope.payload;
+      const event = payload?.event;
+      if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
+          !event || typeof event !== "object" || Array.isArray(event) ||
+          event.id !== expectedId || event.visibility_status !== "public" ||
+          typeof event.title !== "string" || !event.title.trim() ||
+          (release && payload.schema_version !== 1)) {
+        throw new Error("api artifact publish: event payload identity, visibility or schema mismatch");
+      }
+    }
     if (publishedSourceKeys.has(sourceKey)) {
       verifiedBodies.set(sourceKey, body);
     }
