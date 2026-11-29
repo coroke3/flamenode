@@ -286,7 +286,8 @@ async function readExisting(bucket: ApiArtifactBucket, target: ApiArtifactToPubl
     }
   } finally {
     if (!complete) {
-      try { await reader.cancel(); } catch { /* Preserve the comparison failure. */ }
+      // Cancellation is best effort; a stalled adapter must not delay a terminal rejection.
+      try { void reader.cancel().catch(() => {}); } catch { /* Preserve the comparison failure. */ }
     }
     reader.releaseLock();
   }

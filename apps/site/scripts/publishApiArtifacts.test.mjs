@@ -681,6 +681,51 @@ test("MIG-0666: raw byte readback rejects decoded-text collisions and bounds str
   assert.equal(b.writes.length, 0);
 });
 
+test("MIG-0666: stalled cancellation cannot delay terminal comparison or readback rejection", async () => {
+  const data = fixture();
+  const key = "events/evt_a/release.v1.json";
+  for (const readback of [false, true]) {
+    for (const invalidChunk of [false, true]) {
+      for (const rejectCancel of [false, true]) {
+        let settleCancel;
+        let cancelCalls = 0;
+        const cancellation = new Promise((resolve, reject) => {
+          settleCancel = () => rejectCancel ? reject(new Error("synthetic cancellation failure")) : resolve();
+        });
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(invalidChunk ? "not bytes" : new Uint8Array(2 * 1024 * 1024 + 1));
+          },
+          cancel() { cancelCalls++; return cancellation; },
+        });
+        const gets = [], puts = [];
+        const b = {
+          async get(name) {
+            gets.push(name);
+            return readback && gets.length === 1 ? null : { body };
+          },
+          async put(name) { puts.push(name); },
+        };
+        const pending = Symbol("pending cancellation");
+        const result = publishApiArtifacts(data, b).then(() => null, error => error);
+        try {
+          const outcome = await Promise.race([result, new Promise(resolve => setImmediate(() => resolve(pending)))]);
+          assert.equal(cancelCalls, 1);
+          assert.ok(outcome instanceof Error, "terminal rejection must not wait for cancellation settlement");
+          assert.match(outcome.message, invalidChunk ? /invalid remote byte chunk/ : /remote object exceeds comparison budget/);
+          assert.equal(body.locked, false);
+          assert.deepEqual(gets, readback ? [key, key] : [key]);
+          assert.deepEqual(puts, readback ? [key] : []);
+        } finally {
+          settleCancel();
+          await result;
+        }
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    }
+  }
+});
+
 test("MIG-0666: public index rows must survive CURRENT identity and visibility admission before R2 IO", async () => {
   function withRow(row) {
     const data = fixture(["evt_a"]);
