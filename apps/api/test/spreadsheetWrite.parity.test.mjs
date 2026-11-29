@@ -1048,6 +1048,229 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(honoD1.stats.batches, batchesBeforeMalformed);
   });
 
+
+  test("MIG-0638 U02: video_chapters signed Import UPSERT combines snapshot and both FK groups", async () => {
+    resetAllCaches();
+    const { honoSqlite, honoD1, callHono } = createFixture();
+    insert(honoSqlite, "video_chapters", {
+      id: "chapter-base",
+      video_id: "av-pending-1",
+      x_user_id: "alice_x",
+      chapter_time: 5,
+      chapter_label: "Before",
+      note: null,
+      visibility: "public",
+      created_at: 100,
+      updated_at: 100,
+    });
+
+    const coldBody = {
+      table: "video_chapters",
+      mode: "upsert",
+      rows: [
+        {
+          id: "chapter-base",
+          video_id: "av-pending-1",
+          x_user_id: "alice_x",
+          chapter_time: "5",
+          chapter_label: "Updated chapter",
+          updated_at: "200",
+        },
+        {
+          id: "chapter-import-cold",
+          video_id: "av-pending-1",
+          chapter_time: "12.5",
+          chapter_label: "Inserted chapter",
+          created_at: "101",
+          updated_at: "101",
+        },
+      ],
+    };
+    const coldPreview = await callHono("POST", "/import", { ...coldBody, dryRun: true });
+    assert.equal(coldPreview.status, 200);
+    contracts.AdminSpreadsheetImportDryRunResponseSchema.parse(coldPreview.body);
+
+    // The preview warms the catalog; reset caches so the apply measurement
+    // includes the cold catalog lookup, just like the slots S3 characterization.
+    resetAllCaches();
+    const beforeCold = { ...honoD1.stats };
+    const originalPrepare = honoD1.prepare;
+    const combinedSql = [];
+    honoD1.prepare = (sql) => {
+      if (sql.startsWith("WITH requested") && sql.includes('FROM "video_chapters"')) {
+        combinedSql.push(sql);
+      }
+      return originalPrepare(sql);
+    };
+    try {
+      const coldApply = await callHono("POST", "/import", {
+        ...coldBody,
+        previewToken: coldPreview.body.previewToken,
+      });
+      assert.equal(coldApply.status, 200);
+      contracts.AdminSpreadsheetImportApplyResponseSchema.parse(coldApply.body);
+      assert.deepEqual(
+        [coldApply.body.inserted, coldApply.body.updated, coldApply.body.skipped],
+        [1, 1, 0],
+      );
+      assert.equal(honoD1.stats.reads - beforeCold.reads, 5,
+        "cold video_chapters Import uses 3 middleware + catalog + combined snapshot/two-FK read");
+      assert.equal(honoD1.stats.batches - beforeCold.batches, 1);
+      assert.ok(honoD1.stats.maxBinds <= 100);
+      assert.equal(combinedSql.length, 1);
+      assert.match(combinedSql[0], /fk_0 AS/);
+      assert.match(combinedSql[0], /fk_1 AS/);
+      assert.match(combinedSql[0], /FROM "video_chapters"/);
+      assert.match(combinedSql[0], /FROM "videos"/);
+      assert.match(combinedSql[0], /FROM "x_users"/);
+
+      const updated = honoSqlite.prepare(
+        "SELECT * FROM video_chapters WHERE id = 'chapter-base'",
+      ).get();
+      const inserted = honoSqlite.prepare(
+        "SELECT * FROM video_chapters WHERE id = 'chapter-import-cold'",
+      ).get();
+      assert.equal(updated.chapter_label, "Updated chapter");
+      assert.equal(updated.updated_at, 200);
+      assert.equal(inserted.visibility, "public", "CURRENT static default is preserved");
+      assert.equal(inserted.x_user_id, null, "nullable x_user_id remains nullable");
+      assert.equal(inserted.created_at, 101);
+      assert.equal(inserted.updated_at, 101);
+
+      const warmBody = {
+        table: "video_chapters",
+        mode: "upsert",
+        rows: [{
+          id: "chapter-import-warm",
+          video_id: "av-pending-1",
+          chapter_time: "15",
+          chapter_label: "Warm chapter",
+          created_at: "102",
+          updated_at: "102",
+        }],
+      };
+      const warmPreview = await callHono("POST", "/import", { ...warmBody, dryRun: true });
+      assert.equal(warmPreview.status, 200);
+      const beforeWarm = { ...honoD1.stats };
+      const warmApply = await callHono("POST", "/import", {
+        ...warmBody,
+        previewToken: warmPreview.body.previewToken,
+      });
+      assert.equal(warmApply.status, 200);
+      contracts.AdminSpreadsheetImportApplyResponseSchema.parse(warmApply.body);
+      assert.equal(warmApply.body.inserted, 1);
+      assert.equal(honoD1.stats.reads - beforeWarm.reads, 4,
+        "warm video_chapters Import uses 3 middleware + one combined snapshot/two-FK read");
+      assert.equal(honoD1.stats.batches - beforeWarm.batches, 1);
+      assert.equal(combinedSql.length, 2);
+      const warmInserted = honoSqlite.prepare(
+        "SELECT * FROM video_chapters WHERE id = 'chapter-import-warm'",
+      ).get();
+      assert.equal(warmInserted.visibility, "public");
+      assert.equal(warmInserted.x_user_id, null);
+    } finally {
+      honoD1.prepare = originalPrepare;
+    }
+  });
+
+  test("MIG-0638 U02: video_chapters Import UPSERT fails closed on both FK groups and malformed snapshot receipts", async () => {
+    resetAllCaches();
+    const { honoSqlite, honoD1, callHono } = createFixture();
+    const snapshot = () => ({
+      chapters: honoSqlite.prepare("SELECT * FROM video_chapters ORDER BY id").all(),
+      nonces: honoSqlite.prepare("SELECT * FROM spreadsheet_import_runs ORDER BY nonce").all(),
+      audits: allAudits(honoSqlite),
+      queue: allQueueRows(honoSqlite),
+    });
+
+    for (const invalid of [
+      { id: "chapter-missing-video", video_id: "missing-video", x_user_id: "alice_x" },
+      { id: "chapter-missing-x-user", video_id: "av-pending-1", x_user_id: "missing-x" },
+    ]) {
+      const body = {
+        table: "video_chapters",
+        mode: "upsert",
+        rows: [{
+          ...invalid,
+          chapter_time: "20",
+          chapter_label: "Invalid FK",
+          created_at: "110",
+          updated_at: "110",
+        }],
+      };
+      const preview = await callHono("POST", "/import", { ...body, dryRun: true });
+      assert.equal(preview.status, 200);
+      const apply = { ...body, previewToken: preview.body.previewToken };
+      const before = snapshot();
+      const writesBefore = honoD1.stats.writes;
+      const batchesBefore = honoD1.stats.batches;
+      const rejected = await callHono("POST", "/import", apply);
+      assert.equal(rejected.status, 400);
+      assert.deepEqual(rejected.body, { error: "foreign_key_violation" });
+      assert.deepEqual(snapshot(), before, "FK rejection must not consume nonce or mutate chapter/audit/Queue");
+      assert.equal(honoD1.stats.writes, writesBefore);
+      assert.equal(honoD1.stats.batches, batchesBefore);
+    }
+
+    const malformedBody = {
+      table: "video_chapters",
+      mode: "upsert",
+      rows: [{
+        id: "chapter-malformed-receipt",
+        video_id: "av-pending-1",
+        chapter_time: "21",
+        chapter_label: "Malformed receipt",
+        created_at: "111",
+        updated_at: "111",
+      }],
+    };
+    const malformedPreview = await callHono("POST", "/import", { ...malformedBody, dryRun: true });
+    assert.equal(malformedPreview.status, 200);
+    const malformedApply = { ...malformedBody, previewToken: malformedPreview.body.previewToken };
+    const beforeMalformed = snapshot();
+    const writesBeforeMalformed = honoD1.stats.writes;
+    const batchesBeforeMalformed = honoD1.stats.batches;
+    const originalPrepare = honoD1.prepare;
+    try {
+      honoD1.prepare = (sql) => {
+        const statement = originalPrepare(sql);
+        if (!sql.startsWith("WITH requested") || !sql.includes('FROM "video_chapters"')) {
+          return statement;
+        }
+        return {
+          ...statement,
+          bind(...params) {
+            const bound = statement.bind(...params);
+            return {
+              ...bound,
+              async all() {
+                const receipt = await bound.all();
+                return {
+                  ...receipt,
+                  results: receipt.results.map((row) => {
+                    if (row.kind !== "snapshot") return row;
+                    const copy = { ...row };
+                    delete copy.__mig0638_snapshot_id;
+                    return copy;
+                  }),
+                };
+              },
+            };
+          },
+        };
+      };
+      const malformed = await callHono("POST", "/import", malformedApply);
+      assert.equal(malformed.status, 500);
+      assert.deepEqual(malformed.body, { error: "internal_error" });
+    } finally {
+      honoD1.prepare = originalPrepare;
+    }
+    assert.deepEqual(snapshot(), beforeMalformed,
+      "malformed snapshot receipt must fail before nonce/audit/Queue mutation");
+    assert.equal(honoD1.stats.writes, writesBeforeMalformed);
+    assert.equal(honoD1.stats.batches, batchesBeforeMalformed);
+  });
+
   test("MIG-0638 U01/U02: release lookup rejects malformed receipts before mutation and nonce consumption", async () => {
     resetAllCaches();
     const { honoSqlite, honoD1, callHono } = createFixture();

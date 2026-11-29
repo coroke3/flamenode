@@ -2634,7 +2634,10 @@ type SpreadsheetImportSnapshotFkReceipt = {
 };
 
 /**
- * MIG-0638 U02: bounded non-member signed Import UPSERT for slots.
+ * MIG-0638 U02: bounded signed Import UPSERT snapshot/FK receipt for slots and
+ * video_chapters. The latter is enabled only for its current videos.id and
+ * x_users.id FK shape; unsupported schema/default shapes retain the original
+ * guarded multi-read path.
  *
  * The live table catalog is resolved first. This one follow-up statement then
  * returns every requested before-image and every effective FK lookup. Existing
@@ -2647,8 +2650,12 @@ export function buildSpreadsheetImportSnapshotFkLookup(
   foreignKeys: readonly SpreadsheetForeignKey[],
   prepared: SpreadsheetImportRowValidation,
 ): SpreadsheetImportSnapshotFkLookup | null {
-  const expectedFkColumns = ["event_id", "reserved_by_user_id", "x_user_id", "video_id"];
-  if (ctx.def.table !== "slots" ||
+  const expectedFkColumns = ctx.def.table === "slots"
+    ? ["event_id", "reserved_by_user_id", "x_user_id", "video_id"]
+    : ctx.def.table === "video_chapters"
+      ? ["video_id", "x_user_id"]
+      : null;
+  if (!expectedFkColumns ||
       ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "id" ||
       foreignKeys.length !== expectedFkColumns.length ||
       expectedFkColumns.some(column => !foreignKeys.some(fk => fk.column === column)) ||
@@ -2659,6 +2666,22 @@ export function buildSpreadsheetImportSnapshotFkLookup(
       ctx.columns.length < 1 ||
       ctx.columns.length > SOFTWARE_CATALOG_SNAPSHOT_MAX_COLUMNS) {
     return null;
+  }
+
+  if (ctx.def.table === "video_chapters") {
+    const expectedReferences = [
+      ["video_id", "videos", "id"],
+      ["x_user_id", "x_users", "id"],
+    ] as const;
+    if (expectedReferences.some(([column, table, referencedColumn]) =>
+      !foreignKeys.some(fk =>
+        fk.column === column &&
+        fk.referencedTable === table &&
+        fk.referencedColumn === referencedColumn
+      )
+    )) {
+      return null;
+    }
   }
 
   const prefix = "__mig0638_";

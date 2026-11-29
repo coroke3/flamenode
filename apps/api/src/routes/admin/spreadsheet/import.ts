@@ -416,8 +416,8 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     let existing: Map<string, Record<string, unknown>> | null = preloadedExistingRows;
     let memberImportLookup: ReturnType<typeof buildSpreadsheetMemberImportSnapshotFkReleaseLookup> = null;
     let memberImportSnapshot: ReturnType<typeof validateSpreadsheetMemberImportSnapshotReceipt> | null = null;
-    let slotsImportLookup: ReturnType<typeof buildSpreadsheetImportSnapshotFkLookup> = null;
-    let slotsImportSnapshot: ReturnType<typeof validateSpreadsheetImportSnapshotFkReceipt> | null = null;
+    let snapshotFkImportLookup: ReturnType<typeof buildSpreadsheetImportSnapshotFkLookup> = null;
+    let snapshotFkImportSnapshot: ReturnType<typeof validateSpreadsheetImportSnapshotFkReceipt> | null = null;
     if (upsertReads > 0 && existing === null) {
       if (ctx.def.table === "video_members") {
         memberImportLookup = buildSpreadsheetMemberImportSnapshotFkReleaseLookup(ctx, foreignKeys, prepared);
@@ -433,15 +433,15 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
             countedDb, ctx, prepared, SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES,
           );
         }
-      } else if (ctx.def.table === "slots") {
-        slotsImportLookup = buildSpreadsheetImportSnapshotFkLookup(ctx, foreignKeys, prepared);
-        if (slotsImportLookup) {
-          const receipt = await countedDb.prepare(slotsImportLookup.statement)
-            .bind(...slotsImportLookup.binds).all<unknown>();
-          slotsImportSnapshot = validateSpreadsheetImportSnapshotFkReceipt(
-            ctx, foreignKeys, slotsImportLookup, receipt,
+      } else if (ctx.def.table === "slots" || ctx.def.table === "video_chapters") {
+        snapshotFkImportLookup = buildSpreadsheetImportSnapshotFkLookup(ctx, foreignKeys, prepared);
+        if (snapshotFkImportLookup) {
+          const receipt = await countedDb.prepare(snapshotFkImportLookup.statement)
+            .bind(...snapshotFkImportLookup.binds).all<unknown>();
+          snapshotFkImportSnapshot = validateSpreadsheetImportSnapshotFkReceipt(
+            ctx, foreignKeys, snapshotFkImportLookup, receipt,
           );
-          existing = slotsImportSnapshot.existingRowsByPk;
+          existing = snapshotFkImportSnapshot.existingRowsByPk;
         } else {
           existing = await fetchSpreadsheetExistingImportRows(
             countedDb, ctx, prepared, SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES,
@@ -500,19 +500,26 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         eventIdsByVideo = loaded.eventIdsByVideo;
         videoReads = loaded.reads;
       }
-    } else if (ctx.def.table === "slots" && slotsImportLookup && slotsImportSnapshot) {
+    } else if ((ctx.def.table === "slots" || ctx.def.table === "video_chapters") &&
+        snapshotFkImportLookup && snapshotFkImportSnapshot) {
       // Keep planner/audit errors ahead of FK errors; the one-query CTE has
       // already returned all effective FK rows, so this validation is pure.
       await validateSpreadsheetPlannedImportForeignKeys(
         countedDb, ctx, [], prepared, planned, remainingReadBudget,
       );
-      validateSpreadsheetImportFkLookupReceipt(foreignKeys, slotsImportLookup, slotsImportSnapshot);
-      const audits = planned.mutations.map((mutation) => mutation.audit);
-      const loaded = audits.length > 0
-        ? await loadSpreadsheetVideoReleaseEvents(rawDb, audits)
-        : { eventIdsByVideo: new Map<string, string[]>(), reads: 0 };
-      eventIdsByVideo = loaded.eventIdsByVideo;
-      videoReads = loaded.reads;
+      validateSpreadsheetImportFkLookupReceipt(foreignKeys, snapshotFkImportLookup, snapshotFkImportSnapshot);
+      if (ctx.def.table === "video_chapters") {
+        // Chapter changes enqueue the owning video detail only; there is no
+        // event-release target or additional release lookup for this table.
+        eventIdsByVideo = new Map<string, string[]>();
+      } else {
+        const audits = planned.mutations.map((mutation) => mutation.audit);
+        const loaded = audits.length > 0
+          ? await loadSpreadsheetVideoReleaseEvents(rawDb, audits)
+          : { eventIdsByVideo: new Map<string, string[]>(), reads: 0 };
+        eventIdsByVideo = loaded.eventIdsByVideo;
+        videoReads = loaded.reads;
+      }
     } else {
       await validateSpreadsheetPlannedImportForeignKeys(
         countedDb, ctx, foreignKeys, prepared, planned, remainingReadBudget,
