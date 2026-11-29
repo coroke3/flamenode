@@ -1065,10 +1065,6 @@ export async function transferEventOwnership(args: {
     reason: args.reason,
   });
 
-  const targetOperable = await ownershipPreparationRead(() =>
-    hasOwnerRoleLinkForXUser(args.db, to!.x_user_id));
-  if (!targetOperable) throw new Error(OPERABLE_OWNER_ERROR);
-
   const now = args.now ?? Math.floor(Date.now() / 1000);
   const transferRunId = generateId("ownership-transfer");
   const afterFrom: EventStaffRow = {
@@ -1083,6 +1079,12 @@ export async function transferEventOwnership(args: {
     custom_permission_keys_json: null,
     updated_at: now,
   };
+
+  // This read follows transfer-input and self-confirmation validation.
+  // The final atomic batch independently rechecks target operability.
+  const targetOperable = await ownershipPreparationRead(() =>
+    hasOwnerRoleLinkForXUser(args.db, afterTo.x_user_id));
+  if (!targetOperable) throw new Error(OPERABLE_OWNER_ERROR);
   const context = args.context ?? `ownership-transfer:${transferRunId}`;
   const actorEligibility = args.isSiteAdmin
     ? sql`1 = 1`
