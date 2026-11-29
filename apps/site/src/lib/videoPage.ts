@@ -21,8 +21,8 @@ import { buildRouteMap } from "./routeMap.ts";
 import { buildPageHead, compactText, siteOrigin, type PageHead } from "./pageHead.ts";
 import { SnapshotBuildError, eventDetailKey, loadEventPayloadSnapshot, loadVideoDetailPayload, videoDetailKeys } from "./publicDataLoader.ts";
 import { snapshotAccessFromEnv } from "./snapshotEnv.ts";
-import { loadPublicXIconMapForBuild, projectVideoMemberPresentation } from "./publicIconMap.ts";
-import { hasProjectedPublicProfile, type PublicXIconEntry } from "../../../../src/lib/publicData/publicIconProjection.ts";
+import { hasBuildProfileLink, loadPublicXIconMapForBuild, projectVideoMemberPresentation, type EmittedProfileMembership } from "./publicIconMap.ts";
+import type { PublicXIconEntry } from "../../../../src/lib/publicData/publicIconProjection.ts";
 import { FIXTURE_VIDEO_DETAIL_PAYLOADS } from "./videoFixtures.ts";
 import { FIXTURE_EVENT_DETAIL_PAYLOADS } from "./eventFixtures.ts";
 
@@ -95,6 +95,7 @@ export function buildVideoPages(
   iconMap: ReadonlyMap<string, PublicXIconEntry> = new Map(),
   relatedAllowedIds: ReadonlySet<string> | null = null,
   allowedEventIds: ReadonlySet<string> | null = null,
+  emittedProfiles?: EmittedProfileMembership,
 ): PreparedVideoPage[] {
   const normalized = normalizeVideoDetailForBuild(payload);
   if (!normalized || normalized.video.visibility_status !== "public") throw new VideoPageBuildError(key);
@@ -135,7 +136,9 @@ export function buildVideoPages(
   // /user/ URL or an external X link (including dot/slash segments).
   const creatorId = parseCanonicalXId(video.creator_x_user_id);
   const creatorName = video.creator_display_name?.trim() || "作者未設定";
-  const creatorHref = creatorId && ((video.creator_has_public_profile ?? false) || hasProjectedPublicProfile({ xUserId: creatorId, iconMap })) ? `/user/${creatorId}` : null;
+  const creatorHref = creatorId && hasBuildProfileLink(creatorId, video.creator_has_public_profile, iconMap, emittedProfiles)
+    ? `/user/${creatorId}`
+    : null;
   const primary = vm.primaryEvent;
   const primaryStatus = primary ? computeEventStatus(primary, now) : null;
 
@@ -184,7 +187,7 @@ export function buildVideoPages(
         id: m.id,
         name: m.display_name,
         xUserId,
-        ...projectVideoMemberPresentation({ ...m, x_user_id: xUserId }, iconMap),
+        ...projectVideoMemberPresentation({ ...m, x_user_id: xUserId }, iconMap, emittedProfiles),
         role: m.role_label,
         comment: m.comment ?? null,
         chapterTimes: vm.memberChapters.filter((c) => c.video_member_id === m.id).map((c) => formatChapterTime(c.chapter_time)),
@@ -271,6 +274,7 @@ function finalizeRelatedLinks(pages: readonly PreparedVideoPage[]): VideoPage[] 
 export async function loadVideoPagesForBuild(
   env: Record<string, string | undefined> = process.env,
   now: number = Math.floor(Date.now() / 1000),
+  emittedProfiles?: EmittedProfileMembership,
 ): Promise<VideoPage[]> {
   const access = snapshotAccessFromEnv(env);
   const iconMap = await loadPublicXIconMapForBuild(env);
@@ -316,7 +320,7 @@ export async function loadVideoPagesForBuild(
     // Keep peak memory bounded: never parse many large event-detail envelopes concurrently.
     for (const eventId of references) await loadAuthorizedEvent(eventId);
     const allowedEventIds = new Set(references.filter((id) => Boolean(eventDetails.get(id))));
-    const built = buildVideoPages(payload, key, now, iconMap, relatedAllowedIds, allowedEventIds);
+    const built = buildVideoPages(payload, key, now, iconMap, relatedAllowedIds, allowedEventIds, emittedProfiles);
     const eventId = built[0]?.data.primaryEvent?.id;
     // Normalize for rendering, but never let the generic string/number coercers
     // turn arrays or objects into a valid authorization key or future timestamp.
