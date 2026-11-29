@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { isUint8Array } from "node:util/types";
 import { EVENT_INDEX_KEY, eventDetailKey, eventReleaseKey } from "../src/lib/publicDataLoader.ts";
 import { eventReleaseObjectKey } from "../../../src/lib/publicData/staticEventDetailCore.ts";
+import { EVENT_RELEASE_MAX_VIDEOS } from "../../../src/lib/publicData/staticEventReleaseCore.ts";
 import { MAX_SNAPSHOT_BYTES, type ProduceResult, type ProducedSnapshot } from "./produceSnapshots.ts";
 
 const RELEASE_SOURCE_PATTERN = /^snapshot\/event-release\/([A-Za-z0-9_-]{1,128})\.json$/;
@@ -141,6 +142,10 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
           typeof event.title !== "string" || !event.title.trim() ||
           (release && payload.schema_version !== 1)) {
         throw new Error("api artifact publish: event payload identity, visibility or schema mismatch");
+      }
+      if (release && (!Array.isArray(payload.videos) ||
+          payload.videos.length > EVENT_RELEASE_MAX_VIDEOS)) {
+        throw new Error("api artifact publish: event release videos are invalid or over budget");
       }
     }
     if (publishedSourceKeys.has(sourceKey)) {

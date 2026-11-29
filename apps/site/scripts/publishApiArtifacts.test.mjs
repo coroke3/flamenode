@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { createHash } from "node:crypto";
 import { selectApiArtifacts, publishApiArtifacts } from "./publishApiArtifacts.ts";
 import { EVENT_INDEX_KEY, eventDetailKey, eventReleaseKey } from "../src/lib/publicDataLoader.ts";
+import { EVENT_RELEASE_MAX_VIDEOS } from "../../../src/lib/publicData/staticEventReleaseCore.ts";
 import { EVENT_ID_PATTERN as PRODUCER_EVENT_ID_PATTERN, MAX_SNAPSHOT_BYTES, verifiedPublicEventIds } from "./produceSnapshots.ts";
 
 const sha = (s) => createHash("sha256").update(s).digest("hex");
@@ -116,6 +117,54 @@ test("MIG-0666 T03: envelope, manifest, generation, checksum, visibility and eve
 });
 
 
+test("MIG-0666: release videos must match CURRENT producer array and cap before R2 IO", async () => {
+  const id = "evt_release_shape";
+  const invalid = [
+    ["missing", (payload) => { delete payload.videos; }],
+    ["null", (payload) => { payload.videos = null; }],
+    ["object", (payload) => { payload.videos = {}; }],
+    ["string", (payload) => { payload.videos = "not-an-array"; }],
+    ["over cap", (payload) => {
+      payload.videos = Array.from({ length: EVENT_RELEASE_MAX_VIDEOS + 1 }, (_, i) => ({
+        id: "video_" + i, title: "Video " + i, visibility_status: "public",
+      }));
+    }],
+  ];
+  for (const [label, mutate] of invalid) {
+    const data = fixture([id]);
+    const snapshot = data.snapshots.find((item) => item.key === eventReleaseKey(id));
+    const envelope = JSON.parse(snapshot.json);
+    mutate(envelope.payload);
+    snapshot.sha256 = envelope.sha256 = sha(JSON.stringify(envelope.payload));
+    snapshot.json = JSON.stringify(envelope);
+
+    const reason = /event release videos are invalid or over budget/;
+    assert.throws(() => selectApiArtifacts(data), reason, label);
+    const b = bucket();
+    let reads = 0, writes = 0;
+    b.get = async () => { reads += 1; return null; };
+    b.put = async () => { writes += 1; };
+    await assert.rejects(publishApiArtifacts(data, b), reason, label);
+    assert.deepEqual([reads, writes], [0, 0], label + ": reject before R2 IO");
+  }
+
+  for (const count of [0, EVENT_RELEASE_MAX_VIDEOS]) {
+    const data = fixture([id]);
+    const snapshot = data.snapshots.find((item) => item.key === eventReleaseKey(id));
+    const envelope = JSON.parse(snapshot.json);
+    envelope.payload.videos = Array.from({ length: count }, (_, i) => ({
+      id: "video_" + i, title: "Video " + i, visibility_status: "public",
+    }));
+    snapshot.sha256 = envelope.sha256 = sha(JSON.stringify(envelope.payload));
+    snapshot.json = JSON.stringify(envelope);
+    assert.equal(selectApiArtifacts(data).length, 2, "release and index remain publishable");
+    const b = bucket();
+    const report = await publishApiArtifacts(data, b);
+    assert.equal(report.verified, 2);
+    assert.equal(report.puts, 2);
+    assert.equal(b.writes.at(-1), "events/index.json", "index remains last");
+  }
+});
 test("SEC-752: manifest-listed off-index public detail requires an authentic unblocked snapshot before R2 IO", async () => {
   const id = "evt_half_period";
   const detailKey = eventDetailKey(id);
