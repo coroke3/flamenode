@@ -870,31 +870,135 @@ test("MIG-0509 regression: raw public video inventory detects overflow before de
   }
 });
 
-test("MIG-0509 regression: blocked creator inventory rejects one row beyond the fixed cap", async () => {
-  const sqlite = migrated();
-  try {
-    seed(sqlite);
-    const insert = sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status) VALUES (?, ?, 'rejected')");
-    // seed() already includes banned_c, so 5,000 additional rows make the observed inventory 5,001.
-    for (let i = 0; i < 5000; i += 1) {
-      insert.run("blocked" + String(i).padStart(4, "0"), "Blocked " + i);
+test("MIG-0509 regression: every final visibility inventory has a raw-row cap and aborts before publication", async () => {
+  const families = [
+    {
+      sql: "SELECT id FROM x_users WHERE approval_status IS NULL OR approval_status NOT IN ('approved', 'pending', 'imported') LIMIT ?",
+      error: "snapshot producer: blocked creator inventory exceeds 5000 rows",
+      id: i => "cap_x_" + String(i).padStart(5, "0"),
+      insert: (db, id) => db.prepare("INSERT INTO x_users (id, x_name, approval_status) VALUES (?, 'Hidden fixture', 'rejected')").run(id),
+      keys: id => [userProfileSnapshotKey(id)],
+    },
+    {
+      sql: "SELECT id FROM events WHERE visibility_status <> 'public' LIMIT ?",
+      error: "snapshot producer: hidden event inventory exceeds 5000 rows",
+      id: i => "cap-ev-" + String(i).padStart(5, "0"),
+      insert: (db, id) => db.prepare("INSERT INTO events (id, title, visibility_status, start_time, end_time, created_at) VALUES (?, 'Hidden fixture', 'private', ?, ?, ?)").run(id, NOW, NOW + 1, NOW),
+      keys: id => ["snapshot/event-detail/" + id + ".json", "snapshot/event-release/" + id + ".json"],
+    },
+    {
+      sql: "SELECT id FROM videos WHERE visibility_status <> 'public' LIMIT ?",
+      error: "snapshot producer: hidden video inventory exceeds 5000 rows",
+      id: i => "cap-vid-" + String(i).padStart(5, "0"),
+      insert: (db, id) => db.prepare("INSERT INTO videos (id, title, creator_display_name, creator_x_user_id, submitted_by_user_id, visibility_status, scheduled_time, updated_at) VALUES (?, 'Hidden fixture', 'Creator A', 'creator_a', 'auth-user', 'private', ?, ?)").run(id, NOW, NOW),
+      keys: id => ["snapshot/video-detail/" + id + ".json"],
+    },
+  ];
+  // Combine positive boundary cases to avoid three redundant full producer runs.
+  const scenarios = [
+    { counts: [4999, 4999, 4999], rejectAt: -1 },
+    { counts: [5000, 5000, 5000], rejectAt: -1 },
+    ...families.map((_, i) => ({ counts: families.map((__, j) => i === j ? 5001 : null), rejectAt: i })),
+  ];
+  const { isReadOnlyStatement } = await import("../apps/site/scripts/readPublicData.ts");
+  for (const [caseIndex, scenario] of scenarios.entries()) {
+    const sqlite = migrated();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mig0509-visibility-inventory-"));
+    try {
+      seed(sqlite);
+      const changes = () => sqlite.prepare("SELECT total_changes() AS n").get().n;
+      let expectedChanges = changes();
+      const expectedBlocked = [];
+      const sends = [], inventories = [];
+      const trendingFile = path.join(root, "trending.json");
+      fs.writeFileSync(trendingFile, JSON.stringify(TRENDING));
+      let scratch, result, manifestWritten = false;
+      let commands = 0, gets = 0, puts = 0;
+      const fetchFn = async (_url, init) => {
+        assert.equal(init.method, "POST");
+        const { sql, params } = JSON.parse(init.body);
+        assert.ok(isReadOnlyStatement(sql));
+        assert.doesNotMatch(sql, /static_artifacts|static_rebuild_queue/i);
+        assert.ok(Array.isArray(params) && params.length <= 100);
+        assert.equal(changes(), expectedChanges);
+        sends.push({ sql, params });
+        const i = families.findIndex(f => f.sql === sql);
+        if (i !== -1) {
+          assert.deepEqual(params, [5001]);
+          inventories.push(i);
+          const family = families[i];
+          const before = sqlite.prepare(sql).all(...params);
+          expectedBlocked.push(...before.flatMap(row => family.keys(row.id)));
+          const target = scenario.counts[i];
+          if (target !== null) {
+            // Insert only at the final probe; thousands of hidden fixtures do not
+            // enlarge the earlier generator/mirror workload. The unsafe raw ID
+            // counts toward the bound even though it has no route-safe key.
+            const additional = target - before.length;
+            assert.ok(additional > 0);
+            family.insert(sqlite, "!cap-invalid");
+            for (let n = additional - 2; n >= 0; n--) {
+              const id = family.id(n);
+              family.insert(sqlite, id);
+              expectedBlocked.push(...family.keys(id));
+            }
+            expectedChanges = changes();
+          }
+        }
+        const results = sqlite.prepare(sql).all(...params);
+        if (i !== -1 && scenario.counts[i] !== null) {
+          assert.equal(results.length, scenario.counts[i]);
+        }
+        assert.equal(changes(), expectedChanges);
+        return new Response(JSON.stringify({ success: true, result: [{ success: true, results }] }), { status: 200 });
+      };
+      const operation = buildPublicSite([
+        "--d1-api", "--generation", "inventory-" + caseIndex,
+        "--now", String(NOW), "--trending-file", trendingFile,
+        ...(scenario.rejectAt === -1 ? [] : ["--publish-api-artifacts"]),
+      ], {
+        env: {
+          CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
+          FLAMENODE_D1_DATABASE_ID: "b".repeat(32),
+          FLAMENODE_D1_READ_TOKEN: "fixture-token",
+        },
+        fetchFn,
+        produce: async (argv, options) => {
+          scratch = argv[argv.indexOf("--out") + 1];
+          try { result = await snapshotMain(argv, options); return result; }
+          finally { manifestWritten = fs.existsSync(path.join(scratch, "manifest.json")); }
+        },
+        run: async () => { commands++; },
+        apiArtifactBucket: {
+          async get() { gets++; throw new Error("unexpected GET"); },
+          async put() { puts++; throw new Error("unexpected PUT"); },
+        },
+      });
+      if (scenario.rejectAt === -1) {
+        await operation;
+        assert.deepEqual(inventories, [0, 1, 2]);
+        assert.equal(manifestWritten, true);
+        assert.deepEqual(result.manifest.blockedKeys, expectedBlocked.sort());
+        assert.deepEqual(result.manifest.allowedKeys, produced.result.manifest.allowedKeys);
+        assert.equal(result.report.blockedKeys, expectedBlocked.length);
+        assert.deepEqual([commands, gets, puts], [2, 0, 0]);
+      } else {
+        await assert.rejects(operation, { message: families[scenario.rejectAt].error });
+        assert.deepEqual(inventories, families.slice(0, scenario.rejectAt + 1).map((_, i) => i));
+        assert.equal(result, undefined);
+        assert.equal(manifestWritten, false);
+        assert.deepEqual([commands, gets, puts], [0, 0, 0]);
+      }
+      assert.ok(sends.length > 0 && sends.length <= 200);
+      assert.ok(scratch);
+      assert.equal(fs.existsSync(scratch), false);
+      assert.equal(changes(), expectedChanges, "only deliberate late fixture inserts may change the source");
+      assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check, "ok");
+      assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally {
+      sqlite.close();
+      fs.rmSync(root, { recursive: true, force: true });
     }
-    const before = sqlite.prepare("SELECT total_changes() AS n").get().n;
-    await assert.rejects(
-      produceSnapshots({
-        db: d1(sqlite, []),
-        mode: "batched",
-        generation: "blocked-inventory-overflow",
-        nowSec: NOW,
-        trending: TRENDING,
-      }),
-      /blocked creator inventory exceeds 5000 rows/,
-    );
-    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, before,
-      "the producer must not write to the source when a bounded visibility inventory overflows");
-    assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check, "ok");
-  } finally {
-    sqlite.close();
   }
 });
 
