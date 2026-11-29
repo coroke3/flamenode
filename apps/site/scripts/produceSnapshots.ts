@@ -39,6 +39,7 @@ import {
 } from "../src/lib/publicDataLoader.ts";
 import { eventReleaseObjectKey } from "../../../src/lib/publicData/staticEventDetailCore.ts";
 import { mirrorTables } from "./mirrorTables.ts";
+import { isFixedSnapshotRead } from "./snapshotReadPolicy.ts";
 import { D1_HTTP_ENV, MAX_D1_HTTP_STATEMENTS_OVERRIDE, isReadOnlyStatement, openD1HttpReader } from "./readPublicData.ts";
 import { DEFAULT_R2_BUILD_BUCKET, readR2Json } from "./readR2Object.ts";
 
@@ -176,7 +177,7 @@ function countingDb(db: D1Like, counter: { n: number }): D1Like {
 export const DEFAULT_MAX_REMOTE_STATEMENTS = MAX_D1_HTTP_STATEMENTS_OVERRIDE;
 
 /** Counts terminal read attempts, refuses anything that is not a single SELECT/WITH and enforces the cap. */
-export function limitedDb(db: D1Like, counter: { n: number }, max: number): D1Like {
+export function limitedDb(db: D1Like, counter: { n: number }, max: number, admit?: typeof isFixedSnapshotRead): D1Like {
   const assertBudget = () => {
     if (counter.n >= max) throw new Error(`read-only reader: request budget of ${max} statements exceeded`);
   };
@@ -189,12 +190,14 @@ export function limitedDb(db: D1Like, counter: { n: number }, max: number): D1Li
       if (!isReadOnlyStatement(sql)) {
         throw new Error("read-only reader: only a single SELECT/WITH may reach the database");
       }
+      if (admit && !admit(sql)) throw new Error("read-only reader: SQL outside fixed snapshot policy");
       assertBudget();
       const statement = (params: unknown[] = []): ReadStatement => ({
         bind: (...values) => statement(values),
         async all() {
           // Preparing or binding is not a send. Reserve one attempt before the
           // underlying call, including on repeated and concurrent executions.
+          if (admit && !admit(sql, params)) throw new Error("read-only reader: invalid fixed snapshot binds");
           assertBudget();
           counter.n += 1;
           const bound = db.prepare(sql).bind(...params) as { all(): Promise<{ results?: unknown[] }> };
@@ -389,7 +392,7 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
   if (batched && (!Number.isSafeInteger(maxRemote) || maxRemote < 1 || maxRemote > DEFAULT_MAX_REMOTE_STATEMENTS)) {
     throw new RangeError(`batched snapshot statement budget must be an integer from 1 to ${DEFAULT_MAX_REMOTE_STATEMENTS}`);
   }
-  const remote = batched ? limitedDb(input.db, counter, maxRemote) : countingDb(input.db, counter);
+  const remote = batched ? limitedDb(input.db, counter, maxRemote, isFixedSnapshotRead) : countingDb(input.db, counter);
   const generatorDb = batched ? overlayDb(remote, input.scratch ?? (await openMigratedScratch())) : remote;
   const { env, objects } = captureEnv(generatorDb);
   const realNow = Date.now;

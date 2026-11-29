@@ -1,3 +1,4 @@
+import { isFixedSnapshotRead } from "../apps/site/scripts/snapshotReadPolicy.ts";
 // MIG-0509 pre-work: snapshot producers. A seeded, fully migrated SQLite database -> CURRENT's R2 generators ->
 // verified snapshot envelopes -> the Astro loaders and view models, compared with the CURRENT generator output
 // for the same seed (the objects CURRENT's pages read), plus the visibility, tamper and budget properties.
@@ -880,6 +881,50 @@ test("SEC-558: terminal budget accounts failed reads and leaves local tracking a
   } finally { scratch.close(); }
 });
 
+test("SEC-558: fixed snapshot policy denies unknown SQL and invalid binds without a send or budget charge", async () => {
+  const { openD1HttpReader } = await import("../apps/site/scripts/readPublicData.ts");
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec("CREATE TABLE events (id TEXT PRIMARY KEY, visibility_status TEXT NOT NULL); INSERT INTO events VALUES ('hidden','private'),('shown','public')");
+    const before = sqlite.prepare("SELECT total_changes() AS n").get().n;
+    const log = [];
+    const reader = openD1HttpReader({
+      accountId: "a".repeat(32), databaseId: "b".repeat(32), token: "fixture-token", maxStatements: 200,
+      fetchFn: async (_url, init) => {
+        const query = JSON.parse(init.body);
+        log.push(query);
+        return new Response(JSON.stringify({ success: true, result: [{ success: true, results: sqlite.prepare(query.sql).all(...query.params) }] }));
+      },
+    });
+    const counter = { n: 0 };
+    const guarded = limitedDb(reader.db, counter, 2, isFixedSnapshotRead);
+    const sql = "SELECT id FROM events WHERE visibility_status <> 'public' LIMIT ?";
+    for (const unknown of ["SELECT 1", sql + ";", " " + sql, sql + " -- comment", sql.replace("<>", "="), "SELECT * FROM events"]) {
+      assert.throws(() => guarded.prepare(unknown), /outside fixed snapshot policy/);
+    }
+    for (const params of [[], [5000, 1], [4999], [5001], ["5000"], [NaN], [Infinity], [null], [undefined]]) {
+      await assert.rejects(guarded.prepare(sql).bind(...params).all(), /invalid fixed snapshot binds/);
+    }
+    assert.equal(isFixedSnapshotRead(sql, new Array(1)), false);
+    const inherited = new Array(1);
+    Object.setPrototypeOf(inherited, Object.assign(Object.create(Array.prototype), { 0: 5000 }));
+    assert.equal(isFixedSnapshotRead(sql, inherited), false);
+    assert.equal(counter.n, 0);
+    assert.equal(reader.statements(), 0);
+    assert.deepEqual(log, []);
+    const read = guarded.prepare(sql).bind(5000);
+    assert.deepEqual((await read.all()).results, [{ id: "hidden" }]);
+    await assert.rejects(read.bind(0).all(), /invalid fixed snapshot binds/);
+    assert.deepEqual((await read.all()).results, [{ id: "hidden" }]);
+    await assert.rejects(read.all(), /request budget of 2 statements exceeded/);
+    assert.equal(counter.n, 2);
+    assert.equal(reader.statements(), 2);
+    assert.deepEqual(log, [{ sql, params: [5000] }, { sql, params: [5000] }]);
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, before);
+    assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check, "ok");
+  } finally { sqlite.close(); }
+});
+
 test("MIG-0509 regression: batched snapshot budget cannot be disabled by invalid numbers", async () => {
   // Reject at entry, before touching a D1 reader or opening the local scratch DB.
   let attemptedReads = 0;
@@ -1085,7 +1130,7 @@ test("MIG-0509 regression: all migrated mirror tables admit the exact signed-row
       },
     });
     const counter = { n: 0 };
-    const report = await mirrorTables(limitedDb(reader.db, counter, 200), d1(scratch), undefined, pageSize);
+    const report = await mirrorTables(limitedDb(reader.db, counter, 200, isFixedSnapshotRead), d1(scratch), undefined, pageSize);
     assert.deepEqual(report, { rows: totalRows, statements: totalPages });
     assert.equal(reader.statements(), totalPages);
     assert.equal(counter.n, totalPages);
