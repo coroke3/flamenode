@@ -1016,10 +1016,13 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
       // request ceiling, not a claim these populations coexist in a stable DB.
       const eventRows = Array.from({length:200}, (_,i)=>({id:"index-"+i,start_time:i}));
       const groupRows = Array.from({length:50}, (_,i)=>({id:"group-"+i,sort_order:i}));
-      for (const [name, junctionSize, failLast, existing, expected] of [
-        ["boundary",1000,false,false,null],
-        ["overflow",1081,false,false,/exceeded 19 statements/],
-        ["transport",1000,true,true,/D1 API query failed \(status=503, codes=7500\)/],
+      for (const [name, junctionSize, failLast, existing, expected, expectedSends] of [
+        ["boundary",1000,false,false,null,19],
+        // Reject the first over-limit row at the junction receipt, before
+        // staff fan-out, rather than waiting to exhaust the request cap.
+        ["overflow-new",1001,false,false,/events-index row receipt exceeds limit/,4],
+        ["overflow-existing",1081,false,true,/events-index row receipt exceeds limit/,4],
+        ["transport",1000,true,true,/D1 API query failed \(status=503, codes=7500\)/,19],
       ]) {
         const dir=path.join(root,name), out=path.join(dir,"events.json");
         if(existing) {
@@ -1061,8 +1064,29 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
           assert.equal(output.group_sections.length,50);
           assert.ok(output.group_sections.every(group=>group.events.length===20));
         }
-        assert.equal(calls.length,19,name+": no extra terminal dispatch");
+        assert.equal(calls.length,expectedSends,name+": no extra terminal dispatch");
+        if (name.startsWith("overflow")) {
+          assert.ok(calls.at(-1).sql.includes("WITH ranked_group_events"));
+          assert.ok(!calls.some(call=>call.sql.includes("WITH ranked_public_staff")));
+        }
       }
+      // Independently exercise the terminal request cap, even though the
+      // stricter producer now rejects impossible oversized receipts earlier.
+      const sql = "SELECT id, slug, name, description, group_type, icon_url, accent_color, sort_order\n       FROM event_groups\n       WHERE visibility_status = 'public'\n       ORDER BY sort_order ASC, name ASC\n       LIMIT ?";
+      let sends=0;
+      const read=MIGRATED.openD1HttpReader({accountId:ACCOUNT,databaseId:DATABASE,token:TOKEN,fixedEventsIndex:true,
+        fetchFn:async (_url,init)=>{
+          sends++;
+          assert.deepEqual(JSON.parse(init.body),{sql,params:[50]});
+          return new Response(JSON.stringify({success:true,result:[{success:true,results:[]}]}));
+        }});
+      for(let i=0;i<19;i++) {
+        assert.deepEqual(await read.db.prepare(sql).bind(50).all(),{results:[]});
+        assert.equal(read.statements(),i+1);
+      }
+      await assert.rejects(read.db.prepare(sql).bind(50).all(),/exceeded 19 statements/);
+      assert.equal(sends,19);
+      assert.equal(read.statements(),19);
     } finally { fs.rmSync(root,{recursive:true,force:true}); }
   });
 
