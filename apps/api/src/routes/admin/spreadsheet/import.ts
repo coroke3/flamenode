@@ -34,10 +34,12 @@ import {
   issueSpreadsheetImportPreviewToken,
   requireSpreadsheetImportPreviewSecret,
   verifySpreadsheetImportPreviewToken,
+  verifySpreadsheetImportPreviewTokenEnvelope,
+  verifySpreadsheetImportPreviewTokenPayload,
   type SpreadsheetImportPreviewClaims,
 } from "./importPreviewToken.ts";
 import type { SpreadsheetDelimiterMode } from "./paste.ts";
-import { isSpreadsheetColumnEditable } from "./registry.ts";
+import { isSpreadsheetColumnEditable, isValidSqliteTableName } from "./registry.ts";
 import {
   applySpreadsheetWriteMiddleware,
   countingRawDb,
@@ -52,6 +54,7 @@ import {
   NOOP_WAKE_HOST,
   PRIVATE_HEADERS,
   resolveSpreadsheetWriteTableContext,
+  resolveSpreadsheetSoftwareCatalogImportUpsert,
   SPREADSHEET_MAX_STATIC_REBUILD_QUEUE_STATEMENTS,
   SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED,
   spreadsheetWriteFailure,
@@ -201,18 +204,96 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
 
     const readCounter = { reads: 0 };
     const countedDb = countingRawDb(rawDb, readCounter);
-    const { ctx, foreignKeys } = await resolveSpreadsheetWriteTableContext(countedDb, table);
+    const previewToken = typeof rawBody.previewToken === "string" ? rawBody.previewToken : "";
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    let secret: string | null = null;
+    let ctx: SpreadsheetWriteTableContext;
+    let foreignKeys: readonly SpreadsheetForeignKey[];
+    let rows: Record<string, string | null>[];
+    let warnings: string[];
+    let mappedColumns: string[];
+    let invalidColumns: string[];
+    let preloadedExistingRows: Map<string, Record<string, unknown>> | null = null;
+
+    if (!dryRun && table === "software_catalog" && mode === "upsert") {
+      // Authenticate the HMAC envelope and payload before reading any row
+      // snapshot. The live schema fingerprint is still checked below.
+      if (!previewToken) {
+        return c.json({ error: "preview_required" }, 409, PRIVATE_HEADERS);
+      }
+      secret = requireSpreadsheetImportPreviewSecret(
+        (c.env as { SPREADSHEET_IMPORT_PREVIEW_SECRET?: string }).SPREADSHEET_IMPORT_PREVIEW_SECRET,
+      );
+      const envelope = await verifySpreadsheetImportPreviewTokenEnvelope(
+        previewToken,
+        secret,
+        { operatorUserId: user.id, table, mode },
+        { now: nowSeconds },
+      );
+      if (!envelope) {
+        return c.json({ error: "preview_required" }, 409, PRIVATE_HEADERS);
+      }
+
+      const safeClaimColumns =
+        envelope.columns.every(isValidSqliteTableName) &&
+        new Set(envelope.columns).size === envelope.columns.length;
+      if (safeClaimColumns) {
+        const parsed = prepareSpreadsheetImportRows({
+          text,
+          rows: inputRows,
+          columnNames: envelope.columns,
+          hasHeader,
+          delimiter,
+        });
+        if (!(await verifySpreadsheetImportPreviewTokenPayload(envelope, parsed.rows))) {
+          return c.json({ error: "preview_required" }, 409, PRIVATE_HEADERS);
+        }
+        const combined = envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "id"
+          ? await resolveSpreadsheetSoftwareCatalogImportUpsert(countedDb, parsed.rows)
+          : null;
+        const resolved = combined ?? await resolveSpreadsheetWriteTableContext(countedDb, table);
+        ctx = resolved.ctx;
+        foreignKeys = resolved.foreignKeys;
+        rows = parsed.rows;
+        warnings = parsed.warnings;
+        mappedColumns = parsed.mappedColumns;
+        invalidColumns = parsed.invalidColumns;
+        if (combined) preloadedExistingRows = combined.existingRowsByPk;
+      } else {
+        const resolved = await resolveSpreadsheetWriteTableContext(countedDb, table);
+        ctx = resolved.ctx;
+        foreignKeys = resolved.foreignKeys;
+        const parsed = prepareSpreadsheetImportRows({
+          text,
+          rows: inputRows,
+          columnNames: ctx.columnNames,
+          hasHeader,
+          delimiter,
+        });
+        rows = parsed.rows;
+        warnings = parsed.warnings;
+        mappedColumns = parsed.mappedColumns;
+        invalidColumns = parsed.invalidColumns;
+      }
+    } else {
+      const resolved = await resolveSpreadsheetWriteTableContext(countedDb, table);
+      ctx = resolved.ctx;
+      foreignKeys = resolved.foreignKeys;
+      const parsed = prepareSpreadsheetImportRows({
+        text,
+        rows: inputRows,
+        columnNames: ctx.columnNames,
+        hasHeader,
+        delimiter,
+      });
+      rows = parsed.rows;
+      warnings = parsed.warnings;
+      mappedColumns = parsed.mappedColumns;
+      invalidColumns = parsed.invalidColumns;
+    }
     if (ctx.def.mode !== "editable") {
       return c.json({ error: "table_readonly" }, 400, PRIVATE_HEADERS);
     }
-
-    const { rows, warnings, mappedColumns, invalidColumns } = prepareSpreadsheetImportRows({
-      text,
-      rows: inputRows,
-      columnNames: ctx.columnNames,
-      hasHeader,
-      delimiter,
-    });
     const importedColumns = new Set(
       mappedColumns.length > 0 ? mappedColumns : rows.flatMap((row) => Object.keys(row)),
     );
@@ -234,7 +315,7 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
       );
     }
 
-    const secret = requireSpreadsheetImportPreviewSecret(
+    const signingSecret = secret ?? requireSpreadsheetImportPreviewSecret(
       (c.env as { SPREADSHEET_IMPORT_PREVIEW_SECRET?: string }).SPREADSHEET_IMPORT_PREVIEW_SECRET,
     );
     const previewBinding = await buildSpreadsheetImportPreviewBinding({
@@ -251,7 +332,7 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     });
 
     if (dryRun) {
-      const issued = await issueSpreadsheetImportPreviewToken(previewBinding, secret);
+      const issued = await issueSpreadsheetImportPreviewToken(previewBinding, signingSecret);
       await db.run(sql`
         INSERT INTO "spreadsheet_import_runs" (
           "nonce", "operator_user_id", "table_name", "mode",
@@ -281,12 +362,10 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
       return c.json(response, 200, PRIVATE_HEADERS);
     }
 
-    const previewToken = typeof rawBody.previewToken === "string" ? rawBody.previewToken : "";
     if (!previewToken) {
       return c.json({ error: "preview_required" }, 409, PRIVATE_HEADERS);
     }
-    const nowSeconds = Math.floor(Date.now() / 1000);
-    const claims = await verifySpreadsheetImportPreviewToken(previewToken, secret, previewBinding, {
+    const claims = await verifySpreadsheetImportPreviewToken(previewToken, signingSecret, previewBinding, {
       now: nowSeconds,
     });
     if (!claims) {
@@ -311,10 +390,10 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     if (SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES < upsertReads) {
       throw new Error("batch_too_large");
     }
-    let existing: Map<string, Record<string, unknown>> | null = null;
+    let existing: Map<string, Record<string, unknown>> | null = preloadedExistingRows;
     let memberImportLookup: ReturnType<typeof buildSpreadsheetMemberImportSnapshotFkReleaseLookup> = null;
     let memberImportSnapshot: ReturnType<typeof validateSpreadsheetMemberImportSnapshotReceipt> | null = null;
-    if (upsertReads > 0) {
+    if (upsertReads > 0 && existing === null) {
       if (ctx.def.table === "video_members") {
         memberImportLookup = buildSpreadsheetMemberImportSnapshotFkReleaseLookup(ctx, foreignKeys, prepared);
         if (memberImportLookup) {

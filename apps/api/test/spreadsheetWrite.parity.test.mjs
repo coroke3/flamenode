@@ -1941,6 +1941,81 @@ if (runUnderRootTsx(import.meta.url)) {
     honoSqlite.close();
   });
 
+  test("MIG-0638 U02: software_catalog UPSERT authenticates payload before one combined catalog/snapshot read", async () => {
+    resetAllCaches();
+    const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
+    const input = {
+      table: "software_catalog",
+      mode: "upsert",
+      rows: [
+        { id: "sw-base", name: "Combined update" },
+        { id: "sw-combined-new", name: "Combined new", normalized_name: "combined new", created_at: "1", updated_at: "1" },
+      ],
+    };
+    try {
+      const preview = await callHono("POST", "/import", { ...input, dryRun: true });
+      assert.equal(preview.status, 200);
+      contracts.AdminSpreadsheetImportDryRunResponseSchema.parse(preview.body);
+      const beforeRows = honoSqlite.prepare('SELECT * FROM "software_catalog" ORDER BY id').all();
+      const beforeAudits = allAudits(honoSqlite);
+      const beforeQueue = allQueueRows(honoSqlite);
+      const beforeNonces = honoSqlite.prepare("SELECT * FROM spreadsheet_import_runs ORDER BY rowid").all();
+      const nonce = beforeNonces.at(-1).nonce;
+      const beforeReads = honoD1.stats.reads;
+      const beforeWrites = honoD1.stats.writes;
+      const beforeBatches = honoD1.stats.batches;
+
+      // A correctly signed token with a changed payload is rejected before
+      // the combined row-snapshot query, nonce consumption, audit or DML.
+      const tampered = await callHono("POST", "/import", {
+        ...input,
+        rows: [{ ...input.rows[0], name: "Tampered" }, input.rows[1]],
+        previewToken: preview.body.previewToken,
+      });
+      assert.equal(tampered.status, 409);
+      assert.deepEqual(tampered.body, { error: "preview_required" });
+      assert.equal(honoD1.stats.reads - beforeReads, 3, "only the three shared middleware reads run");
+      assert.equal(honoD1.stats.writes, beforeWrites);
+      assert.equal(honoD1.stats.batches, beforeBatches);
+      assert.deepEqual(honoSqlite.prepare('SELECT * FROM "software_catalog" ORDER BY id').all(), beforeRows);
+      assert.deepEqual(allAudits(honoSqlite), beforeAudits);
+      assert.deepEqual(allQueueRows(honoSqlite), beforeQueue);
+      assert.deepEqual(
+        honoSqlite.prepare("SELECT * FROM spreadsheet_import_runs ORDER BY rowid").all(),
+        beforeNonces,
+      );
+
+      const beforeApplyReads = honoD1.stats.reads;
+      honoD1.stats.maxBinds = 0;
+      const applied = await callHono("POST", "/import", {
+        ...input,
+        previewToken: preview.body.previewToken,
+      });
+      assert.equal(applied.status, 200, applied.text);
+      contracts.AdminSpreadsheetImportApplyResponseSchema.parse(applied.body);
+      assert.deepEqual([applied.inserted, applied.updated, applied.skipped], [1, 1, 0]);
+      assert.deepEqual(applied.errors, []);
+      assert.equal(honoD1.stats.reads - beforeApplyReads, 4, "three middleware reads plus one combined D1 read");
+      assert.equal(honoD1.stats.batches, beforeBatches + 1);
+      assert.ok(honoD1.stats.maxBinds > 0 && honoD1.stats.maxBinds <= 100);
+      assert.equal(
+        honoSqlite.prepare('SELECT name FROM "software_catalog" WHERE id = ?').get("sw-base").name,
+        "Combined update",
+      );
+      assert.ok(honoSqlite.prepare('SELECT id FROM "software_catalog" WHERE id = ?').get("sw-combined-new"));
+      assert.equal(allAudits(honoSqlite).length, beforeAudits.length + 3);
+      assert.deepEqual(allQueueRows(honoSqlite), beforeQueue);
+      assert.notEqual(
+        honoSqlite.prepare("SELECT consumed_at FROM spreadsheet_import_runs WHERE nonce = ?").get(nonce).consumed_at,
+        null,
+      );
+    } finally {
+      resetAllCaches();
+      curSqlite.close();
+      honoSqlite.close();
+    }
+  });
+
   test("MIG-0638 T06: cold/warm CRUD, FK, release and signed import read accounting (#893)", async (t) => {
     resetAllCaches();
     const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
@@ -2107,7 +2182,7 @@ if (runUnderRootTsx(import.meta.url)) {
           }, 0);
       }
 
-      async function importPair(label, input, cold, reads, counts, check) {
+      async function importPair(label, input, cold, reads, counts, check, coldReadExtra = 1) {
         const beforeRows = tableRows(input.table);
         const beforeAudit = allAudits(honoSqlite).length;
         const beforeQueue = queueSnapshot();
@@ -2125,7 +2200,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(issued.at(-1).consumed_at, null);
         const nonce = issued.at(-1).nonce;
         const applied = await measure(label + " apply", "POST", "/import", { ...input, previewToken: preview.previewToken },
-          { cold, reads });
+          { cold, reads, coldReadExtra });
         contracts.AdminSpreadsheetImportApplyResponseSchema.parse(applied);
         assert.deepEqual([applied.inserted, applied.updated, applied.skipped], counts, label);
         assert.deepEqual(applied.errors, [], label);
@@ -2157,7 +2232,7 @@ if (runUnderRootTsx(import.meta.url)) {
             assert.equal(tableRows("software_catalog").find(row => row.id === id + "-1").name, id + "-updated");
             assert.ok(tableRows("software_catalog").some(row => row.id === id + "-3"));
             assert.deepEqual(queueSnapshot(), queue);
-          });
+          }, 0);
       }
       for (const cold of [true, false]) {
         const suffix = cold ? "-import-cold" : "-import-warm";

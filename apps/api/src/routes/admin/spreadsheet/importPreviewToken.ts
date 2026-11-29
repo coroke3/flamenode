@@ -231,6 +231,68 @@ function sameBinding(
   );
 }
 
+/**
+ * Verify the signed claim envelope and request identity before any row snapshot
+ * read. The caller still verifies the current schema fingerprint after loading
+ * the live catalog; this early step only authorizes safe parsing and key planning.
+ */
+export async function verifySpreadsheetImportPreviewTokenEnvelope(
+  token: string,
+  secret: string,
+  expected: {
+    operatorUserId: string;
+    table: string;
+    mode: SpreadsheetPreviewImportMode;
+  },
+  options: { now?: number } = {},
+): Promise<SpreadsheetImportPreviewClaims | null> {
+  const signingSecret = requireSpreadsheetImportPreviewSecret(secret);
+  if (!token || token.length > MAX_TOKEN_LENGTH) return null;
+  const [prefix, version, encodedClaims, encodedSignature, ...rest] = token.split(".");
+  if (
+    prefix !== "fn-spreadsheet-preview" ||
+    version !== "v1" ||
+    !encodedClaims ||
+    !encodedSignature ||
+    rest.length > 0
+  ) {
+    return null;
+  }
+  const claimBytes = fromBase64Url(encodedClaims);
+  const signature = fromBase64Url(encodedSignature);
+  if (!claimBytes || !signature) return null;
+  if (!(await verifySignature(signingSecret, encodedClaims, signature))) return null;
+  try {
+    const value = JSON.parse(new TextDecoder().decode(claimBytes)) as unknown;
+    if (!isClaims(value)) return null;
+    const claims = value;
+    const now = options.now ?? Math.floor(Date.now() / 1000);
+    if (claims.operatorUserId !== expected.operatorUserId ||
+        claims.table !== expected.table || claims.mode !== expected.mode ||
+        claims.issuedAt > now + CLOCK_SKEW_SECONDS ||
+        claims.expiresAt <= now ||
+        claims.expiresAt - claims.issuedAt !== SPREADSHEET_IMPORT_PREVIEW_TTL_SECONDS) {
+      return null;
+    }
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+/** Verify the payload digest from authenticated claims without a D1 read. */
+export async function verifySpreadsheetImportPreviewTokenPayload(
+  claims: SpreadsheetImportPreviewClaims,
+  rows: readonly Record<string, string | null>[],
+): Promise<boolean> {
+  const payloadHash = await buildStableSha256Token({
+    table: claims.table,
+    mode: claims.mode,
+    rows,
+  });
+  return payloadHash === claims.payloadHash;
+}
+
 export async function verifySpreadsheetImportPreviewToken(
   token: string,
   secret: string,

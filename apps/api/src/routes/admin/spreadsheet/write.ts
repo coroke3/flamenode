@@ -66,6 +66,7 @@ import {
   prepareSpreadsheetGuardedCrudMutation,
   resolveSpreadsheetDefaultValue,
   snapshotSpreadsheetRawRow,
+  normalizeSpreadsheetPrimaryKey,
   spreadsheetImportPrimaryKeyFingerprint,
   validateSpreadsheetForeignKeys,
   type PreparedSpreadsheetCrudMutation,
@@ -334,6 +335,215 @@ export async function resolveSpreadsheetWriteTableContext(
     throw new Error("spreadsheet_catalog_read_failed");
   }
   return buildSpreadsheetWriteContextFromCatalog(def, catalog, now);
+}
+
+/**
+ * MIG-0638 U02: combine the live software_catalog schema projection and the
+ * requested UPSERT before-images in one bounded D1 read. This path is limited
+ * to the current single-column id key and tables with no foreign keys; every
+ * unsupported shape returns null so the caller retains the general safe path.
+ *
+ * The caller must authenticate the signed preview and its payload before
+ * calling this function. The returned rows are complete immutable before-images
+ * keyed by the same canonical PK fingerprint used by the import planner.
+ */
+export async function resolveSpreadsheetSoftwareCatalogImportUpsert(
+  db: D1Database,
+  rows: readonly Record<string, string | null>[],
+  now = Date.now(),
+): Promise<{
+  ctx: SpreadsheetWriteTableContext;
+  foreignKeys: readonly SpreadsheetForeignKey[];
+  existingRowsByPk: Map<string, Record<string, unknown>>;
+} | null> {
+  if (rows.length < 1 || rows.length > SPREADSHEET_IMPORT_APPLY_MAX_ROWS) return null;
+
+  const ids: string[] = [];
+  const requestedIds = new Set<string>();
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row) ||
+        !Object.hasOwn(row, "id") || typeof row.id !== "string") return null;
+    let normalized: Record<string, string>;
+    try {
+      normalized = normalizeSpreadsheetPrimaryKey(["id"], { id: row.id });
+    } catch {
+      return null;
+    }
+    const id = normalized.id;
+    if (id.length > SPREADSHEET_DEFAULT_MAX_CELL_CHARS || requestedIds.has(id)) return null;
+    requestedIds.add(id);
+    ids.push(id);
+  }
+
+  const def = buildSpreadsheetTableDefs(["software_catalog"], SPREADSHEET_SCHEMA_TABLES)[0];
+  if (!def || def.mode !== "editable") return null;
+  const placeholders = ids.map(() => "?").join(", ");
+  const statement = `WITH catalog AS (${TABLE_WRITE_COLUMNS_SQL.replace(
+    "SELECT x.name AS name",
+    "SELECT x.cid AS cid, x.name AS name",
+  )}),
+  snapshot AS (
+    SELECT * FROM "software_catalog"
+    WHERE "id" IN (${placeholders})
+    LIMIT ${SPREADSHEET_IMPORT_APPLY_MAX_ROWS + 1}
+  ),
+  snapshot_count AS (
+    SELECT COUNT(*) AS count FROM snapshot
+  )
+  SELECT s.*,
+    c.cid AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}cid",
+    c.name AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}name",
+    c.type AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}type",
+    c.not_null AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}not_null",
+    c.pk AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}pk",
+    c.dflt_value AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}dflt_value",
+    c.hidden AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}hidden",
+    c.foreign_keys_json AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}foreign_keys_json",
+    c.primary_keys_json AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}primary_keys_json",
+    sc.count AS "${SOFTWARE_CATALOG_SNAPSHOT_PREFIX}snapshot_count"
+  FROM catalog c
+  CROSS JOIN snapshot_count sc
+  LEFT JOIN snapshot s ON 1=1
+  ORDER BY c.cid, s.id
+  LIMIT ${SOFTWARE_CATALOG_SNAPSHOT_MAX_COLUMNS * (SPREADSHEET_IMPORT_APPLY_MAX_ROWS + 1) + 1}`;
+  const receipt = await db.prepare(statement)
+    .bind(def.table, def.table, def.table, def.table, ...ids)
+    .all<unknown>();
+  if (!receipt || receipt.success !== true || !Array.isArray(receipt.results)) {
+    throw new Error("invalid_snapshot");
+  }
+  const resultRows = receipt.results;
+  if (resultRows.length === 0) throw new SpreadsheetError(SPREADSHEET_ERROR.UNKNOWN_TABLE);
+  if (resultRows.length >
+      SOFTWARE_CATALOG_SNAPSHOT_MAX_COLUMNS * (SPREADSHEET_IMPORT_APPLY_MAX_ROWS + 1)) {
+    throw new Error("invalid_snapshot");
+  }
+
+  const aliases = {
+    cid: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "cid",
+    name: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "name",
+    type: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "type",
+    notNull: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "not_null",
+    pk: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "pk",
+    defaultValue: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "dflt_value",
+    hidden: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "hidden",
+    foreignKeys: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "foreign_keys_json",
+    primaryKeys: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "primary_keys_json",
+    snapshotCount: SOFTWARE_CATALOG_SNAPSHOT_PREFIX + "snapshot_count",
+  };
+  const metadataByCid = new Map<number, WriteColumnRow>();
+  const snapshotRows: Record<string, unknown>[] = [];
+  let previousCid = -1;
+  let snapshotCount: number | null = null;
+  for (const candidate of resultRows) {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+      throw new Error("invalid_snapshot");
+    }
+    const row = candidate as Record<string, unknown>;
+    if (!Object.values(aliases).every(alias => Object.hasOwn(row, alias)) ||
+        !Object.hasOwn(row, "id")) {
+      throw new Error("invalid_snapshot");
+    }
+    const count = row[aliases.snapshotCount];
+    if (!Number.isSafeInteger(count) || (count as number) < 0 ||
+        (count as number) > SPREADSHEET_IMPORT_APPLY_MAX_ROWS + 1 ||
+        (snapshotCount !== null && count !== snapshotCount)) {
+      throw new Error("invalid_snapshot");
+    }
+    snapshotCount = count as number;
+
+    const cid = row[aliases.cid];
+    if (!Number.isSafeInteger(cid) || (cid as number) < 0) throw new Error("invalid_snapshot");
+    const metadata: WriteColumnRow = {
+      name: row[aliases.name] as string,
+      type: row[aliases.type] as string | null,
+      not_null: row[aliases.notNull] as number,
+      pk: row[aliases.pk] as number | null,
+      dflt_value: row[aliases.defaultValue] as string | null,
+      hidden: row[aliases.hidden] as number | null,
+      foreign_keys_json: row[aliases.foreignKeys] as string,
+      primary_keys_json: row[aliases.primaryKeys] as string,
+    };
+    const prior = metadataByCid.get(cid as number);
+    if (prior) {
+      if (prior.name !== metadata.name || prior.type !== metadata.type ||
+          prior.not_null !== metadata.not_null || prior.pk !== metadata.pk ||
+          prior.dflt_value !== metadata.dflt_value || prior.hidden !== metadata.hidden ||
+          prior.foreign_keys_json !== metadata.foreign_keys_json ||
+          prior.primary_keys_json !== metadata.primary_keys_json) {
+        throw new Error("invalid_snapshot");
+      }
+    } else {
+      if ((cid as number) <= previousCid) throw new Error("invalid_snapshot");
+      previousCid = cid as number;
+      metadataByCid.set(cid as number, metadata);
+    }
+
+    if (row.id === null) {
+      if (snapshotCount !== 0) throw new Error("invalid_snapshot");
+    } else {
+      if (snapshotCount === 0) throw new Error("invalid_snapshot");
+      snapshotRows.push(row);
+    }
+  }
+  if (snapshotCount === null || snapshotCount > SPREADSHEET_IMPORT_APPLY_MAX_ROWS ||
+      metadataByCid.size === 0 || metadataByCid.size > SOFTWARE_CATALOG_SNAPSHOT_MAX_COLUMNS) {
+    throw new Error("invalid_snapshot");
+  }
+  const expectedRows = metadataByCid.size * Math.max(1, snapshotCount);
+  if (resultRows.length !== expectedRows) throw new Error("invalid_snapshot");
+
+  let catalog: ReturnType<typeof snapshotSpreadsheetWriteCatalog>;
+  try {
+    catalog = snapshotSpreadsheetWriteCatalog([...metadataByCid.values()]);
+  } catch {
+    throw new Error("spreadsheet_catalog_read_failed");
+  }
+  const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now);
+  if (ctx.columns.length !== metadataByCid.size) throw new Error("invalid_snapshot");
+
+  // The optimization is deliberately restricted to the known no-FK id-key
+  // shape. A schema drift falls back to the generic snapshot/FK planner.
+  if (ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "id" ||
+      foreignKeys.length !== 0 ||
+      ctx.columns.some(column => column.name.startsWith("__mig0638_"))) {
+    return null;
+  }
+
+  const existingRowsByPk = new Map<string, Record<string, unknown>>();
+  for (const candidate of snapshotRows) {
+    const cells: Array<[string, string | number | null]> = [];
+    for (const column of ctx.columns) {
+      if (!Object.hasOwn(candidate, column.name)) throw new Error("invalid_snapshot");
+      const value = candidate[column.name];
+      if (value !== null && typeof value !== "string" && typeof value !== "number") {
+        throw new Error("invalid_snapshot");
+      }
+      if (typeof value === "number" && !Number.isFinite(value)) {
+        throw new Error("invalid_snapshot");
+      }
+      cells.push([column.name, value]);
+    }
+    const snapshot = Object.freeze(Object.fromEntries(cells));
+    const rawId = snapshot.id;
+    if (typeof rawId === "number" && Number.isInteger(rawId) && !Number.isSafeInteger(rawId)) {
+      throw new Error("invalid_snapshot");
+    }
+    if (rawId == null) throw new Error("invalid_snapshot");
+    const normalized = normalizeSpreadsheetPrimaryKey(ctx.primaryKeys, { id: String(rawId) });
+    if (!requestedIds.has(normalized.id)) throw new Error("invalid_snapshot");
+    const fingerprint = spreadsheetImportPrimaryKeyFingerprint(normalized);
+    const prior = existingRowsByPk.get(fingerprint);
+    if (prior) {
+      if (ctx.columns.some(column => !Object.is(prior[column.name], snapshot[column.name]))) {
+        throw new Error("invalid_snapshot");
+      }
+    } else {
+      existingRowsByPk.set(fingerprint, snapshot);
+    }
+  }
+  if (existingRowsByPk.size !== snapshotCount) throw new Error("invalid_snapshot");
+  return { ctx, foreignKeys, existingRowsByPk };
 }
 
 async function resolveSoftwareCatalogWriteContextWithSnapshot(
