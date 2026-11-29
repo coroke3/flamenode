@@ -1102,6 +1102,8 @@ test("MIG-0509 regression: all migrated mirror tables admit the exact signed-row
       shapes.set(next, { table, initial: false });
       for (const sql of [start, next]) {
         assert.ok(isReadOnlyStatement(sql), sql);
+        assert.ok(isFixedSnapshotRead(sql, [min, 1]), "fixed policy: " + sql);
+        assert.equal(isFixedSnapshotRead(sql, [min, 0]), false, "invalid page size: " + sql);
         // Exercise both operators even if the fixture table is empty.
         assert.ok(source.prepare(sql).all(min, 1).every(row => typeof row.__rid === "string"));
       }
