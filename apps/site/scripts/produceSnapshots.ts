@@ -309,7 +309,7 @@ export async function openMigratedScratch(migrationsDir: string = path.resolve(p
   };
 }
 
-function captureEnv(db: D1Like) {
+export function captureEnv(db: D1Like) {
   const objects = new Map<string, unknown>();
   const kv = new Map<string, string>();
   const env = {
@@ -322,7 +322,9 @@ function captureEnv(db: D1Like) {
       },
       async head() { return null; },
       async put(key: string, body: unknown) { objects.set(key, JSON.parse(String(body))); },
-      async delete(key: string) { objects.delete(key); },
+      async delete(key: string | string[]) {
+        for (const objectKey of Array.isArray(key) ? key : [key]) objects.delete(objectKey);
+      },
     },
     KV: {
       async get(key: string) { return kv.get(key) ?? null; },

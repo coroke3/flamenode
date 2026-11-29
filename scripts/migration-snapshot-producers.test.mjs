@@ -9,8 +9,9 @@ import path from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { rebuildTarget } from "../workers/json-generator/rebuild.ts";
+import { reconcileStaticArtifacts } from "../workers/json-generator/staticArtifactTracking.ts";
 import { buildPublicSite, runBuildCommand } from "../apps/site/scripts/buildPublicSite.ts";
-import { produceSnapshots, main as snapshotMain, parseSnapshotCliArgs, writeSnapshotDir, wrapSnapshot, sitemapVideoMatchesDetail, limitedDb, overlayDb, LIST_FIRST_PAGE_SIZE, MAX_SNAPSHOT_BYTES } from "../apps/site/scripts/produceSnapshots.ts";
+import { captureEnv, produceSnapshots, main as snapshotMain, parseSnapshotCliArgs, writeSnapshotDir, wrapSnapshot, sitemapVideoMatchesDetail, limitedDb, overlayDb, LIST_FIRST_PAGE_SIZE, MAX_SNAPSHOT_BYTES } from "../apps/site/scripts/produceSnapshots.ts";
 import {
   loadAboutStatsSnapshot,
   loadListingPayload,
@@ -711,6 +712,43 @@ test("event and video kinds: produced, accepted by the MIG-0502 / MIG-0507 loade
     const id = key.slice("snapshot/video-detail/".length, -".json".length);
     const envelope = JSON.parse(fs.readFileSync(path.join(dir, key), "utf-8"));
     assert.equal(envelope.payload.video.id, id, `${key} is keyed by the video's internal id`);
+  }
+});
+
+test("MIG-0509 regression: build capture deletes stale objects during bulk tracking reconciliation", async () => {
+  const sqlite = migrated();
+  try {
+    const { env } = captureEnv(d1(sqlite));
+    const target = { targetType: "event", targetId: "cleanup-fixture", schemaVersion: 1, generatedAt: NOW };
+    const stale = ["events/cleanup-fixture/old-a.json", "events/cleanup-fixture/old-b.json"];
+    const kept = "events/cleanup-fixture.json";
+    const unrelated = "events/other.json";
+    for (const key of [...stale, kept, unrelated]) await env.R2.put(key, JSON.stringify({ key }));
+    const insert = sqlite.prepare("INSERT INTO static_artifacts (id, target_type, target_id, object_key, content_hash, schema_version, generated_at) VALUES (?, ?, ?, ?, ?, ?, ?)");
+    for (const key of [...stale, kept]) insert.run(key, target.targetType, target.targetId, key, "hash", 1, NOW);
+    insert.run(unrelated, "event", "other", unrelated, "other-hash", 1, NOW);
+    const rows = () => sqlite.prepare("SELECT object_key, content_hash, deleted_at FROM static_artifacts ORDER BY object_key").all();
+    const retainedBefore = rows().filter(row => !stale.includes(row.object_key));
+    await reconcileStaticArtifacts(env, target, [kept], 20);
+    for (const key of stale) {
+      assert.equal(await env.R2.get(key), null, "bulk reconciliation deletes the captured object");
+      assert.notEqual(rows().find(row => row.object_key === key).deleted_at, null);
+    }
+    assert.deepEqual(rows().filter(row => !stale.includes(row.object_key)), retainedBefore);
+    for (const key of [kept, unrelated]) assert.deepEqual(await (await env.R2.get(key)).json(), { key });
+    await env.R2.delete([]);
+    await env.R2.delete(["absent", "absent"]);
+    assert.deepEqual(await (await env.R2.get(unrelated)).json(), { key: unrelated });
+    await env.R2.put("direct", JSON.stringify({ key: "direct" }));
+    await env.R2.delete("direct");
+    assert.equal(await env.R2.get("direct"), null);
+    await env.R2.put("duplicate", JSON.stringify({ key: "duplicate" }));
+    await env.R2.delete(["duplicate", "duplicate"]);
+    assert.equal(await env.R2.get("duplicate"), null);
+    await reconcileStaticArtifacts(env, target, [kept], 20);
+    assert.deepEqual(rows().filter(row => !stale.includes(row.object_key)), retainedBefore);
+  } finally {
+    sqlite.close();
   }
 });
 
