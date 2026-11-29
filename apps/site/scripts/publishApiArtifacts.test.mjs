@@ -117,7 +117,7 @@ test("MIG-0666 T03: envelope, manifest, generation, checksum, visibility and eve
 });
 
 
-test("MIG-0666: release video and member arrays must match CURRENT producer bounds before R2 IO", async () => {
+test("MIG-0666: release video and member arrays must match CURRENT producer bounds and visibility before R2 IO", async () => {
   const id = "evt_release_shape";
   const video = (i, members = []) => ({
     id: "video_" + i, title: "Video " + i, visibility_status: "public", members,
@@ -125,6 +125,7 @@ test("MIG-0666: release video and member arrays must match CURRENT producer boun
   const member = (i) => ({ name: "Member " + i, order_index: i });
   const videoReason = /event release videos are invalid or over budget/;
   const memberReason = /event release member rows are invalid or over budget/;
+  const visibilityReason = /event release nested visibility mismatch/;
   const invalid = [
     ["missing videos", undefined, videoReason],
     ["null videos", null, videoReason],
@@ -136,6 +137,12 @@ test("MIG-0666: release video and member arrays must match CURRENT producer boun
     ...[null, 42, "member", [], false].map((row) => ["invalid member row", [video(0, [member(0), row])], memberReason]),
     ["over member cap", [video(0, Array.from({ length: EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO + 1 }, (_, i) => member(i)))], memberReason],
     ...[null, 42, "video", [], false].map((row) => ["invalid video row", [video(0), row], memberReason]),
+    ...[undefined, null, "", "private", "limited", "PUBLIC", "unexpected", 1, false, {}].map((visibility_status) =>
+      ["nonpublic video visibility", [{ ...video(0), visibility_status }], visibilityReason]),
+    ...["", "private", "limited", "PUBLIC", "unexpected", 1, false, {}].map((status) =>
+      ["contradictory video status", [{ ...video(0), status }], visibilityReason]),
+    ...[0, false, "0", "1", 2, "false"].map((is_public_member) =>
+      ["nonpublic member marker", [video(0, [member(0), { ...member(1), is_public_member }])], visibilityReason]),
   ];
   const withVideos = (indexedIds, videos) => {
     const data = fixture([id], indexedIds);
@@ -148,7 +155,11 @@ test("MIG-0666: release video and member arrays must match CURRENT producer boun
     return data;
   };
   const valid = [[], [video(0)], [video(0, Array.from({ length: EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO }, (_, i) => member(i)))],
-    Array.from({ length: EVENT_RELEASE_MAX_VIDEOS }, (_, i) => video(i))];
+    Array.from({ length: EVENT_RELEASE_MAX_VIDEOS }, (_, i) => video(i)),
+    ...[null, "public"].map((status) => [{ ...video(0), status }]),
+    ...[undefined, null, 1, true].map((is_public_member) => [video(0, [{ ...member(0), is_public_member }])]),
+    [{ ...video(0), title: " " }], [video(0, [{ ...member(0), name: " " }])],
+  ];
   for (const indexedIds of [[id], []]) {
     for (const [label, videos, reason] of invalid) {
       const data = withVideos(indexedIds, videos);
@@ -169,6 +180,8 @@ test("MIG-0666: release video and member arrays must match CURRENT producer boun
       const data = withVideos(indexedIds, videos);
       const selected = selectApiArtifacts(data);
       assert.equal(selected.length, 2, "release and index remain publishable");
+      const original = JSON.parse(data.snapshots.find((item) => item.key === eventReleaseKey(id)).json).payload;
+      assert.equal(selected[0].body, JSON.stringify(original), "preserve exact release payload bytes");
       const b = bucket();
       const report = await publishApiArtifacts(data, b);
       assert.equal(report.verified, 2);

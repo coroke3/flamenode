@@ -149,9 +149,19 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
       }
       if (release && payload.videos.some((video: unknown) => {
         if (!video || typeof video !== "object" || Array.isArray(video)) return true;
-        const members = (video as { members?: unknown }).members;
-        return !Array.isArray(members) || members.length > EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO ||
-          members.some((member: unknown) => !member || typeof member !== "object" || Array.isArray(member));
+        const row = video as { visibility_status?: unknown; status?: unknown; members?: unknown };
+        const members = row.members;
+        if (!Array.isArray(members) || members.length > EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO ||
+          members.some((member: unknown) => !member || typeof member !== "object" || Array.isArray(member))) return true;
+        // Match the canonical release reader's nested visibility fence without
+        // normalizing or rewriting the exact bytes selected for publication.
+        if (row.visibility_status !== "public" ||
+          (row.status != null && row.status !== "public") ||
+          members.some((member: { is_public_member?: unknown }) =>
+            member.is_public_member != null && member.is_public_member !== 1 && member.is_public_member !== true)) {
+          throw new Error("api artifact publish: event release nested visibility mismatch");
+        }
+        return false;
       })) {
         throw new Error("api artifact publish: event release member rows are invalid or over budget");
       }
