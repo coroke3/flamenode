@@ -26,7 +26,7 @@ import {
 } from "../entry/rows.ts";
 import { candidateArms, customQuestionArm, MAX_STAGE_QUESTIONS_PER_EVENT, softwareArms, stageQuestionArm } from "../entry/sql.ts";
 import { buildAccessContext, decideEditPage, editReadScopeOf, normalizePrivilegeMode, pageEventIds } from "./access.ts";
-import { approvedIdsJson, editDataOf, editStatementSql, parseDataRows, type VideoRow } from "./data.ts";
+import { approvedIdsJson, editDataOf, editStatementSql, parseDataRows, type VideoAccessRow } from "./data.ts";
 
 // CURRENT: app/(auth)/dashboard/edit/[id]/page.tsx (the part that feeds VideoForm besides the video's own values):
 // acceptingEntriesWhere events + attached events with their stage settings and active custom questions, the video's custom
@@ -160,7 +160,7 @@ const cleanText = (value: string, fallback: string): string => (value.trim() ? v
 const DEFAULT_STAGE_LABEL = "ステージ・素材・権利まわりの使用許可";
 
 /** CURRENT readStagePermissionCustomAnswers over the rows the statement read (null = no event / no question / no value). */
-function stagePermissionInitialOf(video: VideoRow, videoEventIds: readonly string[], arms: ArmRows): string | null {
+function stagePermissionInitialOf(video: VideoAccessRow, videoEventIds: readonly string[], arms: ArmRows): string | null {
   const eventIds = pageEventIds(video, videoEventIds);
   if (eventIds.length === 0) return null;
   const questions = armOf<StageQuestion>(arms, "stq");
@@ -236,7 +236,7 @@ export const personalEditFormOptionsRoutes = new Hono<AppEnv>().get("/:id/form-o
     .all<{ k: string; j: string | null }>();
   const arms = parseDataRows(results, MAX_FORM_ROWS);
   const data = editDataOf(arms);
-  const video = data.video;
+  const video = data.video as VideoAccessRow | null;
   if (!video) return c.json({ error: "not_found" }, 404);
 
   // The same gate as GET /api/personal/edit/:id: the page renders the form only for kind "edit".

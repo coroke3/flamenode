@@ -16,7 +16,7 @@ import {
 } from "@flamenode/domain/video";
 import { normalizeXId } from "@flamenode/domain/xid";
 import { resolveStaffPermissionKeys } from "../../manage/access.ts";
-import type { CollabRow, EditData, VideoRow } from "./data.ts";
+import type { CollabRow, EditData, VideoAccessRow } from "./data.ts";
 
 // CURRENT: app/(auth)/dashboard/edit/[id]/page.tsx and permissions/page.tsx (the permission part of the loaders),
 // src/lib/auth/ownership.ts (resolveVideoEditAccessContext, loadEffectiveOwnerEditableFieldSet, canEditVideo with an
@@ -32,7 +32,7 @@ export function normalizePrivilegeMode(raw: string | undefined): PrivilegeMode {
 }
 
 /** CURRENT page `currentEventIds`: video_events, then the primary event when it is not among them. */
-export function pageEventIds(video: VideoRow, videoEventIds: readonly string[]): string[] {
+export function pageEventIds(video: VideoAccessRow, videoEventIds: readonly string[]): string[] {
   const ids = [...videoEventIds];
   if (video.primary_event_id && !ids.includes(video.primary_event_id)) ids.push(video.primary_event_id);
   return ids;
@@ -47,7 +47,7 @@ export function pageEventIds(video: VideoRow, videoEventIds: readonly string[]):
 export async function editReadScopeOf(args: {
   userId: string;
   activeXId: string | null;
-  video: Pick<VideoRow, "id" | "updated_at">;
+  video: Pick<VideoAccessRow, "id" | "updated_at">;
   access: EditAccess;
   eventIds: readonly string[];
   generalFields: ReadonlySet<GeneralEditableFieldKey> | undefined;
@@ -94,7 +94,7 @@ export async function editReadScopeOf(args: {
 }
 
 /** CURRENT loadEffectiveOwnerEditableFieldSet / loadGeneralEditableFieldSet over the rows the data statement read. */
-export function ownerEditableFields(video: VideoRow, data: EditData): Set<GeneralEditableFieldKey> {
+export function ownerEditableFields(video: VideoAccessRow, data: EditData): Set<GeneralEditableFieldKey> {
   const globalFields = (): Set<GeneralEditableFieldKey> => {
     const row = data.policySystem;
     if (!row) return new Set();
@@ -122,7 +122,7 @@ export function ownerEditableFields(video: VideoRow, data: EditData): Set<Genera
 /** CURRENT resolveVideoEditAccessContext (the page passes its own event list; permissions passes none). */
 export function buildAccessContext(args: {
   userId: string;
-  video: VideoRow;
+  video: VideoAccessRow;
   approvedXIds: readonly string[];
   data: EditData;
 }): VideoEditAccessContext {
@@ -196,7 +196,7 @@ export interface EditDecision {
 /** Everything the edit page decides from the access context before it renders (page.tsx lines 154-640). */
 export function decideEditPage(args: {
   userRole: string | null;
-  video: VideoRow;
+  video: VideoAccessRow;
   data: EditData;
   context: VideoEditAccessContext;
   requestedMode: PrivilegeMode;

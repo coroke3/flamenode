@@ -766,6 +766,35 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("U02b form-options projects only access-critical video columns", async () => {
+    const baseline = await call(formUrl("ed-own1"), "tok-alice");
+    assert.equal(baseline.status, 200);
+    assert.equal(baseline.body.kind, "ready");
+    const original = sqlite.prepare(
+      "SELECT creator_profile_text, production_story FROM videos WHERE id = ?",
+    ).get("ed-own1");
+    assert.ok(original);
+    try {
+      const cases = [
+        ["oversized unused creator profile", "x".repeat(65_536), original.production_story],
+        ["unused BLOB field", original.creator_profile_text, Buffer.from([0xff, 0x00])],
+      ];
+      for (const [label, profile, story] of cases) {
+        sqlite.prepare("UPDATE videos SET creator_profile_text = ?, production_story = ? WHERE id = ?")
+          .run(profile, story, "ed-own1");
+        const response = await call(formUrl("ed-own1"), "tok-alice");
+        assert.equal(response.status, 200, label);
+        EditFormOptionsResponseSchema.parse(response.body);
+        assert.deepEqual(canon(response.body), canon(baseline.body), label);
+        assert.equal(response.stats.statements, baseline.stats.statements, label);
+        assert.equal(response.stats.maxBinds, baseline.stats.maxBinds, label);
+      }
+    } finally {
+      sqlite.prepare("UPDATE videos SET creator_profile_text = ?, production_story = ? WHERE id = ?")
+        .run(original.creator_profile_text, original.production_story, "ed-own1");
+    }
+  });
+
   test("U02b bytes: options are cut so the response stays <= 64 KiB (nextOffset continues); an attached event that cannot fit fails closed (503)", async () => {
     for (let i = 0; i < 6; i += 1) sqlite.prepare("INSERT INTO events (id, title, visibility_status, allow_user_video_event_links, entry_start_time, parts_json) VALUES (?, ?, 'public', 1, 1, ?)").run(`zb${i}`, `Big ${i}`, "x".repeat(20_000));
     try {

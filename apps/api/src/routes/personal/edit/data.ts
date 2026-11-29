@@ -47,6 +47,18 @@ export const VIDEO_COLUMNS = [
   "closing_comment",
 ] as const;
 
+/** Minimal video projection used by form-options access and continuation decisions. */
+export const FORM_VIDEO_COLUMNS = [
+  "id",
+  "visibility_status",
+  "youtube_video_id",
+  "updated_at",
+  "scheduling_type",
+  "source_type",
+  "primary_event_id",
+  "creator_x_user_id",
+] as const;
+
 export interface VideoRow {
   id: string;
   title: string;
@@ -72,6 +84,8 @@ export interface VideoRow {
   production_story: string | null;
   closing_comment: string | null;
 }
+
+export type VideoAccessRow = Pick<VideoRow, (typeof FORM_VIDEO_COLUMNS)[number]>;
 
 export interface MemberRow {
   x_user_id: string | null;
@@ -145,8 +159,10 @@ const col = (alias: string, columns: readonly string[]) => columns.map((c) => `'
 export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): string {
   // A missing video must not make unrelated global policy rows observable before the 404 in any edit read scope.
   const videoExists = " AND EXISTS (SELECT 1 FROM v)";
+  // Form-options evaluates access only; never serialize unrelated user-authored video fields.
+  const selectedVideoColumns = scope === "form" ? FORM_VIDEO_COLUMNS : VIDEO_COLUMNS;
   const arms: Array<[string, string]> = [
-    ['video', `SELECT 'video' AS k, json_object(${col("v", VIDEO_COLUMNS)}) AS j FROM v`],
+    ['video', `SELECT 'video' AS k, json_object(${col("v", selectedVideoColumns)}) AS j FROM v`],
     // video_events in storage key order (CURRENT has no ORDER BY; event_id makes the kept rows deterministic).
     ['vevent', `SELECT 'vevent' AS k, json_object('id', q.event_id) AS j FROM (
        SELECT event_id FROM video_events WHERE video_id = ?1 ORDER BY event_id LIMIT ${MAX_EDIT_EVENTS}) q`],
@@ -204,7 +220,7 @@ export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): 
     scope === "form"
       ? arms.filter(([k]) => FORM_ACCESS_ARMS.has(k)).map(([, sql]) => sql).concat(extra?.arms ?? [])
       : arms.map(([, sql]) => sql);
-  return `WITH v AS (SELECT ${VIDEO_COLUMNS.join(", ")} FROM videos WHERE id = ?1 LIMIT 1),
+  return `WITH v AS (SELECT ${selectedVideoColumns.join(", ")} FROM videos WHERE id = ?1 LIMIT 1),
       ev AS (SELECT event_id FROM video_events WHERE video_id = ?1
              UNION SELECT primary_event_id FROM v WHERE primary_event_id IS NOT NULL),
       appr AS (SELECT CAST(value AS TEXT) AS x FROM json_each(?2) WHERE value IS NOT NULL)${extra ? `,
