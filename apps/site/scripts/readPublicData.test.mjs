@@ -224,6 +224,65 @@ describe("readPublicData", () => {
     assert.strictEqual(okData.items.length, 3);
   });
 
+  it("SEC-558: generic enrichment rejects malformed receipts before consuming rows", async () => {
+    const group = { id: "g1", slug: "g1", name: "Group 1", sort_order: 1 };
+    const event = { id: "ev-1", title: "Event 1", group_id: "g1", start_time: 10 };
+    const staff = { event_id: "ev-1", display_name: "Operator" };
+    const defaults = { group: [group], junction: [event], staff: [staff] };
+    const limits = { group: 50, junction: 20, staff: 20 };
+    function adapter(target, receipt) {
+      const calls = [];
+      const db = {
+        prepare(sql) {
+          const family = sql.includes("ranked_public_staff") ? "staff"
+            : sql.includes("ranked_group_events") ? "junction"
+            : sql.includes("FROM event_groups") ? "group" : "unexpected";
+          assert.notEqual(family, "unexpected");
+          calls.push(family);
+          const statement = {
+            bind() { return statement; },
+            async all() { return family === target ? receipt : { results: defaults[family] }; },
+          };
+          return statement;
+        },
+      };
+      return { db, calls };
+    }
+    for (const family of ["group", "junction", "staff"]) {
+      const first = defaults[family][0];
+      const inherited = [];
+      Object.setPrototypeOf(inherited, Object.assign(Object.create(Array.prototype), { 0: first }));
+      inherited.length = 1;
+      const sparse = [first];
+      sparse.length = 2;
+      const malformed = [undefined, null, {}, { results: null }, { results: {} },
+        { results: { length: 0 } }, { results: "" }, { results: [null] },
+        { results: [undefined] }, { results: [7] }, { results: [[]] },
+        { results: new Array(1) }, { results: sparse }, { results: inherited },
+        { results: Array.from({ length: limits[family] + 1 }, () => first) }];
+      const read = (db) => family === "staff"
+        ? MIGRATED.attachPublicOperatorNames(db, [event])
+        : MIGRATED.readEventGroupSections(db);
+      const expected = family === "junction" ? ["group", "junction"] : [family];
+      for (const receipt of malformed) {
+        const { db, calls } = adapter(family, receipt);
+        await assert.rejects(read(db), new RegExp(`Events index invalid ${family} row receipt`));
+        assert.deepEqual(calls, expected, "do not consume or enrich malformed rows");
+      }
+      const { db, calls } = adapter(family, { results: [] });
+      const empty = await read(db);
+      assert.deepEqual(calls, expected);
+      if (family === "group") assert.deepEqual(empty, []);
+      if (family === "junction") assert.deepEqual(empty[0].events, []);
+      if (family === "staff") assert.deepEqual(empty[0].public_operator_names, []);
+      const control = adapter(family, { results: defaults[family] });
+      const valid = await read(control.db);
+      assert.deepEqual(control.calls, family === "staff" ? ["staff"] : ["group", "junction", "staff"]);
+      if (family === "staff") assert.deepEqual(valid[0].public_operator_names, ["Operator"]);
+      else assert.deepEqual(valid[0].events[0].public_operator_names, ["Operator"]);
+    }
+  });
+
   it("T03: generic adapter rejects malformed count/list receipts without treating them as empty", async () => {
     function adapter(countReceipt, listReceipt) {
       const calls = [];

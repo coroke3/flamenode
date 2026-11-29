@@ -117,6 +117,26 @@ function latestEventStart(events: readonly Record<string, unknown>[]): number | 
   return latest;
 }
 
+// All these SQL families return a dense, bounded array of row objects.
+// Keep the adapter boundary strict even outside the fixed REST transport.
+function checkedEnrichmentRows<T>(
+  response: { results?: T[] } | null | undefined,
+  maxRows: number,
+  family: "staff" | "group" | "junction",
+): T[] {
+  const rows = response?.results;
+  if (!Array.isArray(rows) || rows.length > maxRows) {
+    throw new Error(`Events index invalid ${family} row receipt`);
+  }
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (!Object.hasOwn(rows, i) || !row || typeof row !== "object" || Array.isArray(row)) {
+      throw new Error(`Events index invalid ${family} row receipt`);
+    }
+  }
+  return rows;
+}
+
 export async function attachPublicOperatorNames(
   db: D1Like,
   rows: readonly Record<string, unknown>[],
@@ -162,7 +182,7 @@ export async function attachPublicOperatorNames(
       .bind(...chunk, PUBLIC_STAFF_MAX_PER_EVENT)
       .all<{ event_id: string; display_name: string }>();
 
-    for (const staff of result.results ?? []) {
+    for (const staff of checkedEnrichmentRows(result, chunk.length * PUBLIC_STAFF_MAX_PER_EVENT, "staff")) {
       const eventId = String(staff.event_id ?? "").trim();
       const displayName = String(staff.display_name ?? "").trim();
       if (!eventId || !displayName) continue;
@@ -192,7 +212,7 @@ export async function readEventGroupSections(db: D1Like): Promise<PublicEventGro
     .bind(EVENT_GROUP_MAX_ROWS)
     .all<Record<string, unknown>>();
 
-  const groupRows = groups.results ?? [];
+  const groupRows = checkedEnrichmentRows(groups, EVENT_GROUP_MAX_ROWS, "group");
   if (groupRows.length === 0) return [];
 
   const groupIds = groupRows
@@ -231,7 +251,12 @@ export async function readEventGroupSections(db: D1Like): Promise<PublicEventGro
     )
     .all<Record<string, unknown>>();
 
-  const enrichedRows = await attachPublicOperatorNames(db, junctionRows.results ?? []);
+  const junction = checkedEnrichmentRows(
+    junctionRows,
+    Math.min(groupIds.length * EVENT_GROUP_EVENT_MAX_PER_GROUP, EVENT_GROUP_EVENT_MAX_ROWS),
+    "junction",
+  );
+  const enrichedRows = await attachPublicOperatorNames(db, junction);
 
   for (const row of enrichedRows) {
     const groupId = String(row.group_id ?? "").trim();
