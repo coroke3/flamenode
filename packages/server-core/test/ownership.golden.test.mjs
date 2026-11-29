@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { drizzle } from "drizzle-orm/d1";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import * as schema from "@flamenode/db/schema";
@@ -906,3 +907,79 @@ test("SEC-933: guarded late self-link projection retains decoded membership", ()
     console.log("SEC933_LATE_LINK_PROJECTION "+JSON.stringify({comparisons,aliases,normalBefore:1500,normalAfter:1}));
   } finally { sqlite.close(); }
 });
+
+test("SEC-933: CURRENT transfer preparation errors cannot impersonate trusted domain conflicts", async () => {
+  const coreSource = readFileSync(
+    new URL("../src/event/eventOwnership.ts", import.meta.url),
+    "utf8",
+  );
+  const actionSource = readFileSync(
+    new URL("../../../src/lib/actions/event-staff-admin.ts", import.meta.url),
+    "utf8",
+  );
+  const helperStart = coreSource.indexOf("class EventOwnershipPreparationReadError");
+  const helperEnd = coreSource.indexOf("\n/**\n * 操作可能owner X", helperStart);
+  assert.ok(helperStart >= 0 && helperEnd > helperStart,
+    "extract the actual CURRENT shared-core preparation-read boundary");
+  const helperSource = coreSource.slice(helperStart, helperEnd)
+    .replace("constructor(cause: unknown)", "constructor(cause)")
+    .replace(
+      "async function ownershipPreparationRead<T>(read: () => Promise<T>): Promise<T>",
+      "async function ownershipPreparationRead(read)",
+    );
+  assert.doesNotMatch(helperSource, /constructor\(cause: unknown\)|ownershipPreparationRead<T>/);
+  const prepareRead = runInNewContext(
+    helperSource + "\nownershipPreparationRead",
+    { Error },
+  );
+
+  const policyStart = actionSource.indexOf("const STAFF_SAFE_ACTION_MESSAGES = new Set");
+  const policyEnd = actionSource.indexOf("\nfunction staffPreparationError", policyStart);
+  assert.ok(policyStart >= 0 && policyEnd > policyStart,
+    "extract the actual CURRENT staff action response policy");
+  const policySource = actionSource.slice(policyStart, policyEnd)
+    .replace(
+      /function staffSafeActionMessage\(\s*error: unknown,\s*fallback: string,\s*eventId\?: string,\s*explicitAllowed\?: readonly string\[\],\s*\): string \{/,
+      "function staffSafeActionMessage(error, fallback, eventId, explicitAllowed) {",
+    )
+    .replace("let message: unknown;", "let message;");
+  assert.doesNotMatch(policySource, /error: unknown|fallback: string|message: unknown/);
+  const safeMessage = runInNewContext(
+    policySource + "\nstaffSafeActionMessage",
+    { Error },
+  );
+
+  const eventId = "ev-1";
+  const fallback = "代表者を移譲できません。";
+  const domainMessages = [
+    "移譲元は現在の代表者である必要があります。",
+    "確認のため「SELF CHANGE ev-1」と入力してください。",
+    "イベント代表者には、承認済みX IDとowner roleのaccount linkが必要です。",
+  ];
+  for (const message of domainMessages) {
+    const providerError = new Error(message);
+    const wrapped = await prepareRead(async () => { throw providerError; })
+      .then(() => null, error => error);
+    assert.ok(wrapped instanceof Error);
+    assert.equal(wrapped.message, "event ownership preparation read failed");
+    assert.equal(wrapped.cause, providerError);
+    assert.equal(safeMessage(wrapped, fallback, eventId), fallback,
+      "a provider cause that collides with a trusted domain message stays private");
+    assert.equal(safeMessage(new Error(message), fallback, eventId), message,
+      "the genuine domain error retains its CURRENT UI wording");
+  }
+
+  const transferStart = coreSource.indexOf("export async function transferEventOwnership(");
+  const transferSource = coreSource.slice(transferStart);
+  assert.match(coreSource,
+    /export async function getApprovedXIdsForUser[\s\S]*?return ownershipPreparationRead\(\(\) => getApprovedLinkedXUserIds/,
+    "CURRENT self-link reads must use the fixed preparation-read wrapper");
+  assert.match(transferSource, /await getApprovedXIdsForUser/,
+    "the owner transfer must use the wrapped self-link read");
+  assert.match(transferSource,
+    /ownershipPreparationRead\(\(\) =>\s*hasOwnerRoleLinkForXUser/,
+    "the target owner-link read must use the fixed preparation-read wrapper");
+  assert.match(actionSource, /await transferEventOwnership/);
+  assert.match(actionSource, /unstable_rethrow\(error\)/);
+});
+

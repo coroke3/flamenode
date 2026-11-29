@@ -226,6 +226,56 @@ test("SEC-800: direct preparation reads never classify provider text as a domain
   }
 });
 
+test("SEC-933: transfer preparation reads cannot impersonate exact trusted conflicts", async () => {
+  const selfLinkRead = (sql) =>
+    /from\s+"x_user_account_links"/i.test(sql) && /"auth_user_id"\s*=/i.test(sql);
+  const targetOwnerLinkRead = (sql) =>
+    /from\s+"x_user_account_links"/i.test(sql) && /"link_role"\s*=/i.test(sql);
+  const cases = [
+    {
+      label: "source-row preparation",
+      match: transferRead,
+      message: "移譲元は現在の代表者である必要があります。",
+    },
+    {
+      label: "approved self-link preparation",
+      match: selfLinkRead,
+      message: "確認のため「SELF CHANGE ev-1」と入力してください。",
+    },
+    {
+      label: "target owner-link preparation",
+      match: targetOwnerLinkRead,
+      message: "イベント代表者には、承認済みX IDとowner roleのaccount linkが必要です。",
+    },
+  ];
+  for (const scenario of cases) {
+    const s = setup({
+      fault: { match: scenario.match, error: new Error(scenario.message) },
+    });
+    try {
+      s.sqlite.exec(
+        "INSERT INTO x_users (id, x_name, approval_status) VALUES ('target_x', 'Target', 'approved');" +
+        "INSERT INTO x_user_account_links (auth_user_id, x_user_id, link_role) VALUES ('admin-1', 'target_x', 'owner');" +
+        "INSERT INTO event_staff (id, event_id, x_user_id, display_name, permission_preset, is_public, created_at, updated_at) " +
+        "VALUES ('s-target', 'ev-1', 'target_x', 'Target', 'reviewer', 0, 1, 1);",
+      );
+      const before = s.before();
+      await withThrowingDiagnostics(async ({ errors }) => {
+        const result = await s.send("POST", "/owner-transfer", transfer);
+        assert.equal(result.status, 503, scenario.label + ": " + await result.clone().text());
+        assert.equal(result.headers.get("cache-control"), "private, no-store", scenario.label);
+        assert.deepEqual(await result.json(), { ok: false, message: GENERIC }, scenario.label);
+        assert.deepEqual(errors, [["[MIG-0654] owner transfer unavailable"]], scenario.label);
+      });
+      assert.equal(s.receipt.readFaults, 1, scenario.label);
+      assert.equal(s.stats.batches, 0, scenario.label);
+      assert.deepEqual(s.before(), before, scenario.label);
+    } finally {
+      s.sqlite.close();
+    }
+  }
+});
+
 test("SEC-800: hostile error inspection and permission diagnostics fail closed", async () => {
   let inspections = 0;
   const getter = new Error();
