@@ -3,6 +3,7 @@
  * event API JSON. Never creates credentials, clients or production bindings.
  */
 import { createHash } from "node:crypto";
+import { isUint8Array } from "node:util/types";
 import { EVENT_INDEX_KEY, eventDetailKey, eventReleaseKey } from "../src/lib/publicDataLoader.ts";
 import { eventReleaseObjectKey } from "../../../src/lib/publicData/staticEventDetailCore.ts";
 import { MAX_SNAPSHOT_BYTES, type ProduceResult, type ProducedSnapshot } from "./produceSnapshots.ts";
@@ -196,6 +197,9 @@ async function readExisting(bucket: ApiArtifactBucket, target: ApiArtifactToPubl
     for (;;) {
       const { done, value } = await reader.read();
       if (done) { complete = true; break; }
+      if (!isUint8Array(value)) {
+        throw new Error("api artifact publish: invalid remote byte chunk");
+      }
       bytes += value.byteLength;
       if (bytes > MAX_API_ARTIFACT_BYTES) {
         throw new Error("api artifact publish: remote object exceeds comparison budget");

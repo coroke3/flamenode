@@ -537,6 +537,49 @@ test("MIG-0666: raw byte readback rejects decoded-text collisions and bounds str
     assert.equal(body.locked, false);
     assert.equal(b.writes.length, 0);
   }
+  // An injected JS adapter can violate the TS stream type. Reject before
+  // hashing strings (which Node accepts) or other non-byte views.
+  const text = valid.toString("utf8");
+  const invalidChunks = [
+    [text], [valid.subarray(0, 1), text.slice(1)], ["", valid],
+    [new DataView(valid.buffer, valid.byteOffset, valid.byteLength)],
+    [Array.from(valid)], ["x".repeat(max + 1)],
+  ];
+  const validChunks = [[valid], [new Uint8Array(valid)], [new Uint8Array(0), valid.subarray(0, 1), valid.subarray(1)]];
+  for (const [chunks, reject] of [
+    ...invalidChunks.map(chunks => [chunks, true]),
+    ...validChunks.map(chunks => [chunks, false]),
+  ]) {
+    for (const size of [undefined, valid.length]) {
+      const b = bucket();
+      await publishApiArtifacts(data, b);
+      const before = b.writes.length;
+      let at = 0, canceled = 0, reads = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (at === chunks.length) controller.close();
+          else controller.enqueue(chunks[at++]);
+        },
+        cancel() { canceled++; },
+      }, { highWaterMark: 0 });
+      const get = b.get.bind(b);
+      b.get = async name => {
+        reads++;
+        return name === key ? { size, body } : get(name);
+      };
+      if (reject) {
+        await assert.rejects(publishApiArtifacts(data, b), /invalid remote byte chunk/);
+        assert.equal(reads, 1, "no index read after malformed release");
+        assert.equal(canceled, 1);
+      } else {
+        assert.equal((await publishApiArtifacts(data, b)).skipped, 2);
+        assert.equal(reads, 2);
+        assert.equal(canceled, 0);
+      }
+      assert.equal(body.locked, false);
+      assert.equal(b.writes.length, before, "no write for verified bytes or malformed receipts");
+    }
+  }
   const b = bucket();
   const body = new Response(valid).body;
   b.get = async () => ({ size: valid.length - 1, body });
