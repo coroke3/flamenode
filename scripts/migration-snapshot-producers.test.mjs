@@ -465,7 +465,8 @@ test("SEC-558 U03: integrated fixed-policy acceptance preserves oracle/batched p
       "tracking tables remain local to scratch and never cross the D1 REST boundary");
 
     const creatorRegisteredReads = restCalls.filter(({ sql }) =>
-      sql.includes("SELECT id, x_name, icon_url, profile_text, youtube_channel_url FROM x_users")).length;
+      sql.includes("SELECT id, x_name, icon_url, profile_text, youtube_channel_url") &&
+      sql.includes("FROM x_users")).length;
     const creatorAggregateReads = restCalls.filter(({ sql }) =>
       sql.includes("WITH creator_video_relations AS (")).length;
     const creatorProfileReads = restCalls.filter(({ sql }) =>
