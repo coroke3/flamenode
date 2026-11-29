@@ -677,7 +677,7 @@ test("MIG-0666: event group references require verified public releases before R
     ["private group", [group([publicRow("index")], { visibility_status: "private" })]],
     ["null group", [null]],
     ["non-array groups", {}],
-    ["missing events", [{ id: "group", name: "Group" }]],
+    ["missing events", [{ id: "group", slug: "group", name: "Group" }]],
     ["non-array events", [group({})]],
     ["null event", [group([null])]],
     ["non-string ID", [group([{ ...publicRow("index"), id: 1 }])]],
