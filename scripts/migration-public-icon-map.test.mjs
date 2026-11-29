@@ -322,6 +322,126 @@ test("Issue #950: event staff links require emitted routes while icon fallback r
     "route membership alone does not create a profile link");
 });
 
+test("Issue #950: supplemented index eligibility must intersect verified emitted profile receipts", async () => {
+  const { registerHooks } = await import("node:module");
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      try {
+        return next(specifier, context);
+      } catch (error) {
+        if (/^\.\.?\//.test(specifier) && !path.extname(specifier)) return next(specifier + ".ts", context);
+        throw error;
+      }
+    },
+  });
+  try {
+    const { buildVideoPages } = await import("../apps/site/src/lib/videoPage.ts");
+    const { FIXTURE_VIDEO_DETAIL_PAYLOADS } = await import("../apps/site/src/lib/videoFixtures.ts");
+    const { loadUserBuildDataFrom, snapshotPayloadSource } = await import("../apps/site/src/lib/userData.ts");
+    const { USERS_INDEX_KEY, userProfileSnapshotKey } = await import("../apps/site/src/lib/publicDataLoader.ts");
+    const generation = "issue-950-receipts";
+    const url = "https://example.com/index-icon.png";
+    const historical = "https://example.com/historical-icon.png";
+    // Two distinct canonical handles for each receipt state. Use literal index
+    // and prototype-like IDs as ordinary keys, not object properties.
+    const cases = [
+      ["matching", "index", "constructor"],
+      ["missing", "__proto__", "missing_none"],
+      ["blocked", "blocked_reg", "blocked_none"],
+      ["nonpublic", "private_reg", "private_none"],
+      ["mismatch", "mismatch_reg", "mismatch_none"],
+      ["unlisted", "unlisted_reg", "unlisted_none"],
+    ].flatMap(([state, registered, none], i) => [
+      { state, id: registered, icon: url, prior: null, expectedSource: "registered", expectedIcon: url },
+      { state, id: none, icon: null, prior: i % 2 ? historical : null, expectedSource: "none",
+        expectedIcon: i % 2 ? historical : null },
+    ]);
+    const index = { generated_at: 200, items: cases.map(({ id, icon }) => user(id, icon)) };
+    const primary = { schema_version: 1, generated_at: 100,
+      entries: Object.fromEntries(cases.filter(c => c.prior !== null)
+        .map(c => [c.id, entry("video", c.prior)])) };
+    const supplemented = projectPublicXIconMap(primary, index);
+    assert.ok(supplemented);
+    const iconMap = new Map(Object.entries(supplemented.entries));
+
+    const objects = new Map(), reads = [];
+    const envelope = (key, payload, visibility = "public") => Buffer.from(JSON.stringify({
+      schemaVersion: 1, generation, key, visibility,
+      sha256: createHash("sha256").update(JSON.stringify(payload)).digest("hex"), payload,
+    }));
+    const profile = id => ({
+      generated_at: 200, user: { id, x_name: id },
+      works: { total: 0, items: [] }, collabs: { total: 0, items: [] },
+    });
+    objects.set(USERS_INDEX_KEY, envelope(USERS_INDEX_KEY, index));
+    for (const c of cases) {
+      if (c.state === "missing") continue;
+      const key = userProfileSnapshotKey(c.id);
+      objects.set(key, envelope(key, profile(c.state === "mismatch" ? "different_user" : c.id),
+        c.state === "nonpublic" ? "private" : "public"));
+    }
+    const manifest = {
+      schemaVersion: 1, generation,
+      allowedKeys: [USERS_INDEX_KEY, ...cases.filter(c => c.state !== "unlisted")
+        .map(c => userProfileSnapshotKey(c.id))],
+      blockedKeys: cases.filter(c => c.state === "blocked").map(c => userProfileSnapshotKey(c.id)),
+    };
+    const source = { async read(key) { reads.push(key); return objects.get(key) ?? null; } };
+    const inventory = await loadUserBuildDataFrom(snapshotPayloadSource(source, manifest, generation));
+    assert.deepEqual([...inventory.users.keys()], ["index", "constructor"]);
+    assert.deepEqual(inventory.index.map(row => row.x_id), ["index", "constructor"]);
+    assert.deepEqual(reads, [USERS_INDEX_KEY, ...cases
+      .filter(c => c.state !== "blocked" && c.state !== "unlisted")
+      .map(c => userProfileSnapshotKey(c.id))],
+      "manifest-denied objects are never read; missing and mismatched objects cannot create routes");
+
+    const baseVideo = FIXTURE_VIDEO_DETAIL_PAYLOADS["vid-bbb"];
+    const baseEvent = (await loadEventBuildData({})).details.get("autumn-collab-2026");
+    assert.ok(baseEvent);
+    for (const c of cases) {
+      const label = c.state + "/" + c.expectedSource + "/" + c.id;
+      const expectedHref = c.state === "matching" ? "/user/" + c.id : null;
+      assert.deepEqual(iconMap.get(c.id), entry(c.expectedSource, c.expectedIcon), label);
+      // Explicit false is the original #950 scenario: the OR predicate would
+      // otherwise grant a link solely from a supplemented registered/none icon.
+      const input = {
+        ...baseVideo,
+        video: { ...baseVideo.video, creator_x_user_id: c.id, creator_has_public_profile: false },
+        public_members: [{
+          id: "member-950", display_name: "Member", x_user_id: c.id,
+          role_label: "Video", icon_url: historical, has_public_profile: false,
+        }],
+      };
+      const page = buildVideoPages(input, "fixture:vid-bbb", 1_760_000_000,
+        iconMap, null, null, inventory.users)[0];
+      assert.equal(page.data.creator.profileHref, expectedHref, label + " creator");
+      assert.equal(page.jsonLd[0].author.url,
+        expectedHref ? new URL(expectedHref, page.jsonLd[0].url).toString() : undefined, label + " JSON-LD");
+      assert.equal(page.data.members[0].profileHref, expectedHref, label + " member");
+      assert.equal(page.data.members[0].iconUrl, c.expectedIcon, label + " member icon");
+      const detail = { ...baseEvent, publicStaff: [{
+        ...baseEvent.publicStaff[0], x_user_id: c.id, icon_url: historical, has_public_profile: false,
+      }] };
+      const projected = projectEventDetailIcons(detail, iconMap, inventory.users);
+      assert.equal(projected.publicStaff[0].has_public_profile, expectedHref !== null, label + " staff flag");
+      assert.equal(projected.publicStaff[0].icon_url, c.expectedIcon, label + " staff icon");
+      assert.equal(buildEventDetailData(eventIslandDetail(projected), 1_760_000_000).staff[0].profileHref,
+        expectedHref, label + " staff link");
+      assert.equal(detail.publicStaff[0].has_public_profile, false, label + " input unchanged");
+    }
+
+    // Genuine loader integrity failure stays fatal; it is not a missing route.
+    const key = userProfileSnapshotKey("index");
+    const tampered = JSON.parse(objects.get(key).toString("utf8"));
+    tampered.sha256 = "0".repeat(64);
+    objects.set(key, Buffer.from(JSON.stringify(tampered)));
+    await assert.rejects(loadUserBuildDataFrom(snapshotPayloadSource(source, manifest, generation)),
+      { code: "HASH_MISMATCH" });
+  } finally {
+    hook.deregister();
+  }
+});
+
 test("SEC-794: optional icon-map loader degrades under hostile errors and a throwing diagnostic sink", async () => {
   let codeReads = 0;
   let unsafeCoercions = 0;
