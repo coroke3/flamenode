@@ -147,23 +147,41 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
           payload.videos.length > EVENT_RELEASE_MAX_VIDEOS)) {
         throw new Error("api artifact publish: event release videos are invalid or over budget");
       }
-      if (release && payload.videos.some((video: unknown) => {
-        if (!video || typeof video !== "object" || Array.isArray(video)) return true;
-        const row = video as { visibility_status?: unknown; status?: unknown; members?: unknown };
-        const members = row.members;
-        if (!Array.isArray(members) || members.length > EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO ||
-          members.some((member: unknown) => !member || typeof member !== "object" || Array.isArray(member))) return true;
-        // Match the canonical release reader's nested visibility fence without
-        // normalizing or rewriting the exact bytes selected for publication.
-        if (row.visibility_status !== "public" ||
-          (row.status != null && row.status !== "public") ||
-          members.some((member: { is_public_member?: unknown }) =>
-            member.is_public_member != null && member.is_public_member !== 1 && member.is_public_member !== true)) {
-          throw new Error("api artifact publish: event release nested visibility mismatch");
+      if (release) {
+        const videoIds = new Set<string>();
+        for (const video of payload.videos) {
+          if (!video || typeof video !== "object" || Array.isArray(video)) {
+            throw new Error("api artifact publish: event release member rows are invalid or over budget");
+          }
+          const row = video as { id?: unknown; title?: unknown; visibility_status?: unknown; status?: unknown; members?: unknown };
+          // CURRENT trims IDs, deduplicates videos through a Map, and selects a NOT NULL title.
+          // It preserves a blank legacy title verbatim, so require the field/type but do not add a new nonblank-title policy.
+          if (typeof row.id !== "string" || !row.id.trim() || row.id !== row.id.trim() ||
+              typeof row.title !== "string" || videoIds.has(row.id)) {
+            throw new Error("api artifact publish: event release video identity mismatch");
+          }
+          videoIds.add(row.id);
+          const members = row.members;
+          if (!Array.isArray(members) || members.length > EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO ||
+              members.some((member: unknown) => !member || typeof member !== "object" || Array.isArray(member))) {
+            throw new Error("api artifact publish: event release member rows are invalid or over budget");
+          }
+          // Match the canonical release reader's nested visibility fence without
+          // normalizing or rewriting the exact bytes selected for publication.
+          if (row.visibility_status !== "public" ||
+              (row.status != null && row.status !== "public") ||
+              members.some((member: { is_public_member?: unknown }) =>
+                member.is_public_member != null && member.is_public_member !== 1 && member.is_public_member !== true)) {
+            throw new Error("api artifact publish: event release nested visibility mismatch");
+          }
+          // The CURRENT producer trims and skips blank member names before emission.
+          if (members.some((member: { name?: unknown }) => {
+            const name = member.name;
+            return !hasNonblankText(name) || name !== name.trim();
+          })) {
+            throw new Error("api artifact publish: event release member identity mismatch");
+          }
         }
-        return false;
-      })) {
-        throw new Error("api artifact publish: event release member rows are invalid or over budget");
       }
     }
     if (publishedSourceKeys.has(sourceKey)) {

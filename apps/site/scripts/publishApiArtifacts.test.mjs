@@ -126,6 +126,8 @@ test("MIG-0666: release video and member arrays must match CURRENT producer boun
   const videoReason = /event release videos are invalid or over budget/;
   const memberReason = /event release member rows are invalid or over budget/;
   const visibilityReason = /event release nested visibility mismatch/;
+  const videoIdentityReason = /event release video identity mismatch/;
+  const memberIdentityReason = /event release member identity mismatch/;
   const invalid = [
     ["missing videos", undefined, videoReason],
     ["null videos", null, videoReason],
@@ -137,6 +139,17 @@ test("MIG-0666: release video and member arrays must match CURRENT producer boun
     ...[null, 42, "member", [], false].map((row) => ["invalid member row", [video(0, [member(0), row])], memberReason]),
     ["over member cap", [video(0, Array.from({ length: EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO + 1 }, (_, i) => member(i)))], memberReason],
     ...[null, 42, "video", [], false].map((row) => ["invalid video row", [video(0), row], memberReason]),
+    ["missing video id", [{ ...video(0), id: undefined }], videoIdentityReason],
+    ["null video id", [{ ...video(0), id: null }], videoIdentityReason],
+    ["blank video id", [{ ...video(0), id: " " }], videoIdentityReason],
+    ["padded video id", [{ ...video(0), id: " video_0 " }], videoIdentityReason],
+    ["duplicate video id", [video(0), video(0)], videoIdentityReason],
+    ["missing video title", [{ ...video(0), title: undefined }], videoIdentityReason],
+    ["non-string video title", [{ ...video(0), title: null }], videoIdentityReason],
+    ["missing member name", [video(0, [{ ...member(0), name: undefined }])], memberIdentityReason],
+    ["null member name", [video(0, [{ ...member(0), name: null }])], memberIdentityReason],
+    ["blank member name", [video(0, [{ ...member(0), name: " " }])], memberIdentityReason],
+    ["padded member name", [video(0, [{ ...member(0), name: " Member 0 " }])], memberIdentityReason],
     ...[undefined, null, "", "private", "limited", "PUBLIC", "unexpected", 1, false, {}].map((visibility_status) =>
       ["nonpublic video visibility", [{ ...video(0), visibility_status }], visibilityReason]),
     ...["", "private", "limited", "PUBLIC", "unexpected", 1, false, {}].map((status) =>
@@ -158,7 +171,9 @@ test("MIG-0666: release video and member arrays must match CURRENT producer boun
     Array.from({ length: EVENT_RELEASE_MAX_VIDEOS }, (_, i) => video(i)),
     ...[null, "public"].map((status) => [{ ...video(0), status }]),
     ...[undefined, null, 1, true].map((is_public_member) => [video(0, [{ ...member(0), is_public_member }])]),
-    [{ ...video(0), title: " " }], [video(0, [{ ...member(0), name: " " }])],
+    // CURRENT preserves a blank NOT NULL video title in the producer payload; keep that legacy behavior.
+    [{ ...video(0), title: " " }],
+    [video(0, [{ ...member(0), x_user_id: null, role: null, comment: null, is_public_member: null }])],
   ];
   for (const indexedIds of [[id], []]) {
     for (const [label, videos, reason] of invalid) {
