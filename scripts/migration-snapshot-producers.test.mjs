@@ -42,6 +42,7 @@ import { normalizeStaticRecentVideoPage } from "../src/lib/publicData/staticRece
 import { buildSitemapEntries, publishedSitemapRows } from "../apps/site/src/lib/sitemap.ts";
 import { videoPageHref } from "../src/lib/youtube/id.ts";
 import { loadEventBuildData } from "../apps/site/src/lib/eventData.ts";
+import { COUNTABLE_PUBLIC_VIDEO_SQL } from "../src/lib/publicData/countablePublicVideoSql.ts";
 
 const NOW = 1_760_000_000;
 const migrationsDir = path.resolve("migrations");
@@ -882,6 +883,10 @@ test("MIG-0509 regression: 5001 public video rows abort the D1 mirror build befo
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mig0509-video-overflow-build-"));
   try {
     seed(sqlite);
+    // Keep CURRENT random_video_pool at 5000 while the raw public-detail inventory is 5001.
+    // One public video belongs to PVSFSummary and is excluded by COUNTABLE_PUBLIC_VIDEO_SQL.
+    sqlite.prepare("INSERT INTO events (id, title, visibility_status, start_time, end_time, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run("PVSFSummary", "PVSF summary", "private", NOW, NOW + 1, NOW);
     const count = () => sqlite.prepare("SELECT COUNT(*) AS n FROM videos WHERE visibility_status = 'public'").get().n;
     const initial = count();
     const insert = sqlite.prepare(
@@ -894,7 +899,7 @@ test("MIG-0509 regression: 5001 public video rows abort the D1 mirror build befo
           "cap-video-" + String(i).padStart(5, "0"),
           "Cap video " + i,
           "cap" + String(i).padStart(8, "0"),
-          "Creator A", "creator_a", "auth-user", "public", NOW, null, 0, NOW,
+          "Creator A", "creator_a", "auth-user", "public", NOW, i === 0 ? "PVSFSummary" : null, 0, NOW,
         );
       }
       sqlite.exec("COMMIT");
@@ -903,6 +908,8 @@ test("MIG-0509 regression: 5001 public video rows abort the D1 mirror build befo
       throw error;
     }
     assert.equal(count(), 5001);
+    const countable = sqlite.prepare("SELECT COUNT(*) AS n FROM videos AS v WHERE " + COUNTABLE_PUBLIC_VIDEO_SQL).get().n;
+    assert.equal(countable, 5000, "PVSFSummary exclusion prevents the existing random_video_pool cap from masking the raw inventory guard");
     const sourceChanges = sqlite.prepare("SELECT total_changes() AS n").get().n;
     const requests = [];
     const urls = [];
