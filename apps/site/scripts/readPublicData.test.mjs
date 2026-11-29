@@ -847,9 +847,23 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
       { ...good, result: [null] },
       { ...good, result: [{ ...receipt, results: null }] },
       { ...good, result: [{ ...receipt, results: { 0: receipt.results[0] } }] },
+      // Otherwise-valid success receipts must not conceal errors.
+      { ...good, errors: null },
+      { ...good, errors: false },
+      { ...good, errors: 0 },
+      { ...good, errors: "" },
+      { ...good, errors: "failure" },
+      { ...good, errors: {} },
+      { ...good, errors: { length: 0 } },
+      { ...good, errors: [null] },
+      { ...good, errors: [TOKEN] },
+      { ...good, errors: [{ message: TOKEN }] },
+      { ...good, errors: [{ code: 7500, message: TOKEN }] },
+      { ...good, errors: Array.from({ length: 512 }, (_, i) => ({ code: i + 1, message: TOKEN })) },
+      { ...good, errors: [...Array.from({ length: 64 }, () => ({ code: "invalid" })), { code: 99999 }] },
     ];
     for (const fixedEventsIndex of [false, true]) {
-      for (const payload of [good, { ...good, result: [{ ...receipt, results: [] }] }, ...malformed]) {
+      for (const payload of [good, { ...good, errors: [] }, { ...good, result: [{ ...receipt, results: [] }] }, { ...good, errors: [], result: [{ ...receipt, results: [] }] }, ...malformed]) {
         let sends = 0;
         const reader = MIGRATED.openD1HttpReader({ accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN,
           fixedEventsIndex, maxStatements: 1, fetchFn: async (_url, init) => {
@@ -861,7 +875,11 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
         const statement = reader.db.prepare(sql).bind(50);
         if (malformed.includes(payload)) {
           await assert.rejects(statement.all(), error => {
-            assert.equal(error.message, "D1 API query failed (status=200)");
+            const suffix = Array.isArray(payload.errors) && payload.errors[0]?.code === 7500
+              ? ", codes=7500"
+              : Array.isArray(payload.errors) && payload.errors.length === 512
+                ? ", codes=1,2,3,4,5,6,7,8" : "";
+            assert.equal(error.message, "D1 API query failed (status=200" + suffix + ")");
             assert.ok(!error.message.includes(TOKEN));
             return true;
           });
@@ -964,9 +982,15 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
       ["missing result", { success: true, result: [] }],
       ["missing rows", { success: true, result: [{ success: true }] }],
       ["explicit failure", { success: false, result: [good] }],
+      ["contradictory errors", { success: true, result: [good], errors: [{ code: 7500, message: TOKEN }] }, ", codes=7500"],
+      ["null errors", { success: true, result: [good], errors: null }],
+      ["object errors", { success: true, result: [good], errors: { length: 0 } }],
+      ["string errors", { success: true, result: [good], errors: TOKEN }],
+      ["invalid error member", { success: true, result: [good], errors: [null] }],
+      ["false errors", { success: true, result: [good], errors: false }],
     ];
     try {
-      for (const [i, [name, payload]] of cases.entries()) {
+      for (const [i, [name, payload, suffix = ""]] of cases.entries()) {
         const dir = path.join(root, String(i)), out = path.join(dir, "events.json");
         if (i % 2) {
           fs.mkdirSync(dir);
@@ -978,12 +1002,12 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
           const { sql, params } = JSON.parse(init.body);
           assert.ok(sql.includes("COUNT(*) AS total"), name);
           assert.equal(params.length, 0, name);
-          return new Response(JSON.stringify({ ...payload, errors: [{ code: 7500, message: TOKEN }] }));
+          return new Response(JSON.stringify(payload));
         };
         await assert.rejects(MIGRATED.runReadPublicDataCli(
           ["--d1-api", "--out", out, "--generated-at", "7"], env, fetchFn,
         ), error => {
-          assert.match(error.message, /D1 API query failed \(status=200, codes=7500\)/, name);
+          assert.equal(error.message, "D1 API query failed (status=200" + suffix + ")", name);
           assert.ok(!error.message.includes(TOKEN), name);
           return true;
         });
