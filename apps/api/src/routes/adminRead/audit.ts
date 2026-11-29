@@ -209,10 +209,15 @@ adminAuditRoutes.get("/:id", async (c) => {
 });
 
 // ---- GET /audit/:id/payload/:field?offset=N (before_json / after_json / inverse_patch_json in bounded chunks) ----
-// D1: session + 1 statement. substr/length count characters, so a chunk is at most 12,000 characters
-// (<= 48 KB even at 4 bytes/char) and the response stays under 64 KiB with its envelope.
+// D1: session + 1 statement. SQLite substr/length count characters. JSON string escaping
+// can use six UTF-8 bytes per character (e.g. U+0001), not just four. Cap decoded TEXT
+// chunks at 10,000 characters (60,000 escaped bytes + the bounded response envelope).
 const PAYLOAD_COLUMNS = { before: "before_json", after: "after_json", inverse: "inverse_patch_json" } as const;
-const PAYLOAD_CHUNK_CHARS = 12_000;
+const PAYLOAD_CHUNK_CHARS = 10_000;
+// SQLite TEXT cannot reach INT32_MAX characters (its maximum string size is smaller).
+// Older SQLite substr implementations narrow the start to signed 32 bits. Saturate
+// only the SQL start, not the requested offset echoed in the response.
+const MAX_PAYLOAD_SQL_START = 2_147_483_647;
 
 adminAuditRoutes.get("/:id/payload/:field", async (c) => {
   const field = c.req.param("field") as keyof typeof PAYLOAD_COLUMNS;
@@ -223,17 +228,16 @@ adminAuditRoutes.get("/:id/payload/:field", async (c) => {
   const row = await c.env.DB.prepare(
     "SELECT length(" + column + ") AS total, substr(" + column + ", ?, ?) AS chunk FROM audit_logs WHERE id = ? LIMIT 1",
   )
-    .bind(offset + 1, PAYLOAD_CHUNK_CHARS, c.req.param("id"))
+    .bind(Math.min(offset, MAX_PAYLOAD_SQL_START - 1) + 1, PAYLOAD_CHUNK_CHARS, c.req.param("id"))
     .first<{ total: number | null; chunk: string | null }>();
   // Unknown id and SQL NULL payload both mean "nothing to show" (CURRENT renders "(null)").
   if (!row || row.total == null) return c.json(NOT_FOUND, 404);
-  const end = offset + PAYLOAD_CHUNK_CHARS;
   const body: AdminAuditPayloadChunkResponse = {
     field,
     total: row.total,
     offset,
     chunk: row.chunk ?? "",
-    nextOffset: end < row.total ? end : null,
+    nextOffset: row.total - offset > PAYLOAD_CHUNK_CHARS ? offset + PAYLOAD_CHUNK_CHARS : null,
   };
   return c.json(body);
 });
