@@ -253,16 +253,18 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         if (!(await verifySpreadsheetImportPreviewTokenPayload(envelope, parsed.rows))) {
           return c.json({ error: "preview_required" }, 409, PRIVATE_HEADERS);
         }
-        const combined =
-          table === "software_catalog" &&
-          envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "id"
-            ? await resolveSpreadsheetSoftwareCatalogImportUpsert(countedDb, parsed.rows)
-            : table === "software_aliases" &&
-              envelope.primaryKeys.length === 2 &&
-              envelope.primaryKeys[0] === "software_id" &&
-              envelope.primaryKeys[1] === "normalized_alias"
-              ? await resolveSpreadsheetSoftwareAliasesImportUpsert(countedDb, parsed.rows)
-              : null;
+        let combinedCatalog: Awaited<ReturnType<typeof resolveSpreadsheetSoftwareCatalogImportUpsert>> = null;
+        let combinedAliases: Awaited<ReturnType<typeof resolveSpreadsheetSoftwareAliasesImportUpsert>> = null;
+        if (table === "software_catalog" &&
+            envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "id") {
+          combinedCatalog = await resolveSpreadsheetSoftwareCatalogImportUpsert(countedDb, parsed.rows);
+        } else if (table === "software_aliases" &&
+            envelope.primaryKeys.length === 2 &&
+            envelope.primaryKeys[0] === "software_id" &&
+            envelope.primaryKeys[1] === "normalized_alias") {
+          combinedAliases = await resolveSpreadsheetSoftwareAliasesImportUpsert(countedDb, parsed.rows);
+        }
+        const combined = combinedCatalog ?? combinedAliases;
         const resolved = combined ?? await resolveSpreadsheetWriteTableContext(countedDb, table);
         ctx = resolved.ctx;
         foreignKeys = resolved.foreignKeys;
@@ -271,7 +273,7 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         mappedColumns = parsed.mappedColumns;
         invalidColumns = parsed.invalidColumns;
         if (combined) preloadedExistingRows = combined.existingRowsByPk;
-        if (combined && "fkLookup" in combined) preloadedSoftwareAliasesImport = combined;
+        if (combinedAliases) preloadedSoftwareAliasesImport = combinedAliases;
       } else {
         const resolved = await resolveSpreadsheetWriteTableContext(countedDb, table);
         ctx = resolved.ctx;
