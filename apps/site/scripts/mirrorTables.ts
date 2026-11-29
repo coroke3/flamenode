@@ -81,18 +81,38 @@ export async function mirrorTables(
   for (const trigger of await rows(scratch, `SELECT name FROM sqlite_master WHERE type = 'trigger'`)) {
     await run(scratch, `DROP TRIGGER IF EXISTS "${String(trigger.name)}"`);
   }
+  const quoteIdentifier = (value: string): string => `"${value.replaceAll('"', '""')}"`;
   for (const table of tables) {
-    const columns = (await rows(scratch, `PRAGMA table_info("${table}")`)).map((c) => String(c.name));
+    // table_xinfo sees generated/hidden names too. Copy only ordinary writable
+    // columns, but use every name when deciding whether SQLite's rowid aliases
+    // are shadowed by a real or generated column.
+    const metadata = await rows(scratch, `PRAGMA table_xinfo(${quoteIdentifier(table)})`);
+    const allColumnNames = metadata.map((column) => String(column.name));
+    const columns = metadata
+      .filter((column) => Number(column.hidden ?? 0) === 0)
+      .map((column) => String(column.name));
     if (columns.length === 0) throw new Error(`mirror: table ${table} is not in the schema`);
-    const quoted = columns.map((c) => `"${c}"`).join(", ");
-    const insert = `INSERT OR REPLACE INTO "${table}" (${quoted}) VALUES (${columns.map(() => "?").join(", ")})`;
+    const rowidColumn = ["rowid", "_rowid_", "oid"].find(
+      (candidate) => !allColumnNames.some((name) => name.toLowerCase() === candidate),
+    );
+    if (!rowidColumn) throw new Error(`mirror: table ${table} has no unshadowed rowid alias`);
+    if (columns.some((column) => column.toLowerCase() === "__rid")) {
+      throw new Error(`mirror: table ${table} shadows the receipt cursor alias`);
+    }
+    const quoted = columns.map(quoteIdentifier).join(", ");
+    const insert = `INSERT OR REPLACE INTO ${quoteIdentifier(table)} (${quoted}) VALUES (${columns.map(() => "?").join(", ")})`;
+    const sourceAlias = quoteIdentifier("mirror_source");
+    const rowidExpression = `${sourceAlias}.${quoteIdentifier(rowidColumn)}`;
+    const sourceColumns = columns.map((column) => `${sourceAlias}.${quoteIdentifier(column)}`).join(", ");
+    // Qualify every projected column: an absent source column must fail even
+    // for an empty table and with SQLite double-quoted-string compatibility on.
     // Transport the signed SQLite rowid as decimal text: JSON numbers cannot
     // represent the entire 64-bit range. Include its minimum on the first page.
     let after: bigint | null = null;
     for (;;) {
       const page = await rows(
         remote,
-        `SELECT CAST(rowid AS TEXT) AS __rid, ${quoted} FROM "${table}" WHERE rowid ${after === null ? ">=" : ">"} CAST(? AS INTEGER) ORDER BY rowid ASC LIMIT ?`,
+        `SELECT CAST(${rowidExpression} AS TEXT) AS "__rid", ${sourceColumns} FROM ${quoteIdentifier(table)} AS ${sourceAlias} WHERE ${rowidExpression} ${after === null ? ">=" : ">"} CAST(? AS INTEGER) ORDER BY ${rowidExpression} ASC LIMIT ?`,
         (after ?? MIN_ROWID).toString(),
         pageSize,
       );
