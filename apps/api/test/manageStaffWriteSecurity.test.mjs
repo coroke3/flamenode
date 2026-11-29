@@ -1473,9 +1473,9 @@ test("SEC-933: parent SA-034 transfer accounts for both batches and preserves po
 
 
 // SEC-933: pin the staged transfer read/validation order. The actor/staff
-// receipt precedes transfer-input validation; decoded self membership follows
-// it; target operability follows self-confirmation. Later provider faults must
-// not supersede an already-determined domain denial. Exercise prepare/raw paths.
+// receipt precedes transfer-input validation; one post-input statement resolves
+// decoded self membership and lazily evaluates target operability only after
+// valid self confirmation. Later provider faults must not mask domain denials.
 test("SEC-933: transfer preserves validation precedence over a conditional target provider failure", async () => {
   const wrongTransfer = "確認のため「TRANSFER ev-1」と入力してください。";
   const missingTarget = "移譲先は同じイベントに登録済みのスタッフを選択してください。";
