@@ -739,56 +739,67 @@ test("MIG-0509 regression: late source visibility contradictions abort snapshot 
       expected: "private",
     },
   ];
+  const { isReadOnlyStatement } = await import("../apps/site/scripts/readPublicData.ts");
   for (const scenario of scenarios) {
     const sqlite = migrated();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mig0509-late-visibility-"));
     try {
       seed(sqlite);
-      let changed = false;
-      const sourceChanges = sqlite.prepare("SELECT total_changes() AS n").get().n;
-      const log = [];
-      const db = {
-        prepare(sql) {
-          log.push(sql);
-          assert.match(sql, /^\s*(SELECT|WITH)\b/i, "snapshot source must remain read-only");
-          const statement = sqlite.prepare(sql);
-          let values = [];
-          const st = {
-            bind(...next) { values = next; return st; },
-            async all() {
-              if (!changed && sql.includes(scenario.query)) {
-                sqlite.exec(scenario.mutation);
-                changed = true;
-              }
-              return { results: statement.all(...values) };
-            },
-            async first() { return statement.get(...values) ?? null; },
-          };
-          return st;
-        },
+      const trendingFile = path.join(root, "trending.json");
+      fs.writeFileSync(trendingFile, JSON.stringify(TRENDING));
+      const changes = sqlite.prepare("SELECT total_changes() AS n").get().n;
+      const sends = [];
+      let changed = false, scratch, manifestWritten = false;
+      let commands = 0, gets = 0, puts = 0;
+      const fetchFn = async (_url, init) => {
+        assert.equal(init.method, "POST");
+        const { sql, params } = JSON.parse(init.body);
+        assert.ok(isReadOnlyStatement(sql));
+        assert.doesNotMatch(sql, /static_artifacts|static_rebuild_queue/i);
+        assert.ok(Array.isArray(params) && params.length <= 100);
+        sends.push({ sql, params });
+        if (!changed && sql.includes(scenario.query)) {
+          sqlite.exec(scenario.mutation);
+          changed = true;
+        }
+        const results = sqlite.prepare(sql).all(...params);
+        return new Response(JSON.stringify({ success: true, result: [{ success: true, results }] }), { status: 200 });
       };
-      await assert.rejects(
-        produceSnapshots({
-          db,
-          mode: "batched",
-          generation: `late-${scenario.name}`,
-          nowSec: NOW,
-          trending: TRENDING,
-        }),
-        (error) => error instanceof Error &&
-          /snapshot visibility changed during generation/.test(error.message),
-      );
-      assert.equal(changed, true, `${scenario.name}: mutation must occur at the final visibility read`);
+      await assert.rejects(buildPublicSite([
+        "--d1-api", "--generation", "late-" + scenario.name,
+        "--now", String(NOW), "--trending-file", trendingFile,
+        "--publish-api-artifacts",
+      ], {
+        env: {
+          CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
+          FLAMENODE_D1_DATABASE_ID: "b".repeat(32),
+          FLAMENODE_D1_READ_TOKEN: "fixture-token",
+        },
+        fetchFn,
+        produce: async (argv, options) => {
+          scratch = argv[argv.indexOf("--out") + 1];
+          try { return await snapshotMain(argv, options); }
+          finally { manifestWritten = fs.existsSync(path.join(scratch, "manifest.json")); }
+        },
+        run: async () => { commands++; throw new Error("unexpected child command"); },
+        apiArtifactBucket: {
+          async get() { gets++; throw new Error("unexpected GET"); },
+          async put() { puts++; throw new Error("unexpected PUT"); },
+        },
+      }), /snapshot visibility changed during generation/);
+      assert.equal(changed, true);
       assert.equal(sqlite.prepare(scenario.verify).get().value, scenario.expected);
-      assert.equal(
-        sqlite.prepare("SELECT total_changes() AS n").get().n,
-        sourceChanges + 1,
-        "only the injected concurrent source mutation may write to the source database",
-      );
-      assert.equal(log.some((sql) => /\b(?:INSERT|UPDATE|DELETE)\b/i.test(sql)), false,
-        "the read-only producer must not send source writes");
+      assert.ok(sends.length > 0 && sends.length <= 200);
+      assert.equal(sends.filter(({ sql }) => sql.includes(scenario.query)).length, 1);
+      assert.deepEqual([commands, gets, puts], [0, 0, 0]);
+      assert.ok(scratch);
+      assert.equal(manifestWritten, false, "before orchestrator cleanup");
+      assert.equal(fs.existsSync(scratch), false);
+      assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, changes + 1);
       assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check, "ok");
     } finally {
       sqlite.close();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   }
 });
