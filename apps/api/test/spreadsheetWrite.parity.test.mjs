@@ -1028,7 +1028,7 @@ if (runUnderRootTsx(import.meta.url)) {
                   results: receipt.results.map((row) => {
                     if (row.kind !== "snapshot") return row;
                     const copy = { ...row };
-                    delete copy.__mig0638_snapshot_id;
+                    delete copy["__mig0638$video_chapters$fk_0_values_json"];
                     return copy;
                   }),
                 };
@@ -1089,7 +1089,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const originalPrepare = honoD1.prepare;
     const combinedSql = [];
     honoD1.prepare = (sql) => {
-      if (sql.startsWith("WITH requested") && sql.includes('JOIN "video_chapters"')) {
+      if (sql.startsWith("WITH catalog AS (") && sql.includes('FROM "video_chapters"')) {
         combinedSql.push(sql);
       }
       return originalPrepare(sql);
@@ -1099,8 +1099,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(coldPreview.status, 200);
       contracts.AdminSpreadsheetImportDryRunResponseSchema.parse(coldPreview.body);
 
-      // The preview warms the catalog; reset caches so the apply measurement
-      // includes the cold catalog lookup, just like the slots S3 characterization.
+      // The combined statement carries the live catalog and all preflight receipts.
       resetAllCaches();
       const beforeCold = { ...honoD1.stats };
       const coldApply = await callHono("POST", "/import", {
@@ -1113,8 +1112,8 @@ if (runUnderRootTsx(import.meta.url)) {
         [coldApply.body.inserted, coldApply.body.updated, coldApply.body.skipped],
         [1, 1, 0],
       );
-      assert.equal(honoD1.stats.reads - beforeCold.reads, 5,
-        "cold video_chapters Import uses 3 middleware + catalog + combined snapshot/two-FK read");
+      assert.equal(honoD1.stats.reads - beforeCold.reads, 4,
+        "cold video_chapters Import uses 3 middleware + one combined catalog/snapshot/two-FK read");
       assert.equal(honoD1.stats.batches - beforeCold.batches, 1);
       assert.ok(honoD1.stats.maxBinds <= 100);
       assert.equal(combinedSql.length, 1);
@@ -1160,7 +1159,7 @@ if (runUnderRootTsx(import.meta.url)) {
       contracts.AdminSpreadsheetImportApplyResponseSchema.parse(warmApply.body);
       assert.equal(warmApply.body.inserted, 1);
       assert.equal(honoD1.stats.reads - beforeWarm.reads, 4,
-        "warm video_chapters Import uses 3 middleware + one combined snapshot/two-FK read");
+        "warm video_chapters Import uses 3 middleware + one combined catalog/snapshot/two-FK read");
       assert.equal(honoD1.stats.batches - beforeWarm.batches, 1);
       assert.equal(combinedSql.length, 2);
       const warmInserted = honoSqlite.prepare(
@@ -1187,8 +1186,8 @@ if (runUnderRootTsx(import.meta.url)) {
     let corruptReceipt = false;
     honoD1.prepare = (sql) => {
       const statement = originalPrepare(sql);
-      if (!corruptReceipt || !sql.startsWith("WITH requested") ||
-          !sql.includes('JOIN "video_chapters"')) return statement;
+      if (!corruptReceipt || !sql.startsWith("WITH catalog AS (") ||
+          !sql.includes('FROM "video_chapters"')) return statement;
       return {
         ...statement,
         bind(...params) {

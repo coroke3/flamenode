@@ -60,6 +60,7 @@ import {
   resolveSpreadsheetSoftwareCatalogImportUpsert,
   resolveSpreadsheetAnnouncementsImportUpsert,
   resolveSpreadsheetSoftwareAliasesImportUpsert,
+  resolveSpreadsheetVideoChaptersImportUpsert,
   SPREADSHEET_MAX_STATIC_REBUILD_QUEUE_STATEMENTS,
   SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED,
   spreadsheetWriteFailure,
@@ -222,9 +223,10 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     let invalidColumns: string[];
     let preloadedExistingRows: Map<string, Record<string, unknown>> | null = null;
     let preloadedSoftwareAliasesImport: Awaited<ReturnType<typeof resolveSpreadsheetSoftwareAliasesImportUpsert>> = null;
+    let preloadedVideoChaptersImport: Awaited<ReturnType<typeof resolveSpreadsheetVideoChaptersImportUpsert>> = null;
 
     if (!dryRun && mode === "upsert" &&
-        (table === "software_catalog" || table === "software_aliases" || table === "announcements")) {
+        (table === "software_catalog" || table === "software_aliases" || table === "announcements" || table === "video_chapters")) {
       // Authenticate the HMAC envelope and payload before reading any row
       // snapshot. The live schema fingerprint is still checked below.
       if (!previewToken) {
@@ -260,6 +262,7 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         let combinedCatalog: Awaited<ReturnType<typeof resolveSpreadsheetSoftwareCatalogImportUpsert>> = null;
         let combinedAliases: Awaited<ReturnType<typeof resolveSpreadsheetSoftwareAliasesImportUpsert>> = null;
         let combinedAnnouncements: Awaited<ReturnType<typeof resolveSpreadsheetAnnouncementsImportUpsert>> = null;
+        let combinedVideoChapters: Awaited<ReturnType<typeof resolveSpreadsheetVideoChaptersImportUpsert>> = null;
         if (table === "software_catalog" &&
             envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "id") {
           combinedCatalog = await resolveSpreadsheetSoftwareCatalogImportUpsert(countedDb, parsed.rows);
@@ -271,8 +274,11 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         } else if (table === "announcements" &&
             envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "id") {
           combinedAnnouncements = await resolveSpreadsheetAnnouncementsImportUpsert(countedDb, parsed.rows);
+        } else if (table === "video_chapters" &&
+            envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "id") {
+          combinedVideoChapters = await resolveSpreadsheetVideoChaptersImportUpsert(countedDb, parsed.rows);
         }
-        const combined = combinedCatalog ?? combinedAliases ?? combinedAnnouncements;
+        const combined = combinedCatalog ?? combinedAliases ?? combinedAnnouncements ?? combinedVideoChapters;
         const resolved = combined ?? await resolveSpreadsheetWriteTableContext(countedDb, table);
         ctx = resolved.ctx;
         foreignKeys = resolved.foreignKeys;
@@ -282,6 +288,7 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         invalidColumns = parsed.invalidColumns;
         if (combined) preloadedExistingRows = combined.existingRowsByPk;
         if (combinedAliases) preloadedSoftwareAliasesImport = combinedAliases;
+        if (combinedVideoChapters) preloadedVideoChaptersImport = combinedVideoChapters;
       } else {
         const resolved = await resolveSpreadsheetWriteTableContext(countedDb, table);
         ctx = resolved.ctx;
@@ -418,6 +425,10 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     let memberImportSnapshot: ReturnType<typeof validateSpreadsheetMemberImportSnapshotReceipt> | null = null;
     let snapshotFkImportLookup: ReturnType<typeof buildSpreadsheetImportSnapshotFkLookup> = null;
     let snapshotFkImportSnapshot: ReturnType<typeof validateSpreadsheetImportSnapshotFkReceipt> | null = null;
+    if (preloadedVideoChaptersImport) {
+      snapshotFkImportLookup = preloadedVideoChaptersImport.fkLookup;
+      snapshotFkImportSnapshot = preloadedVideoChaptersImport.fkSnapshot;
+    }
     if (upsertReads > 0 && existing === null) {
       if (ctx.def.table === "video_members") {
         memberImportLookup = buildSpreadsheetMemberImportSnapshotFkReleaseLookup(ctx, foreignKeys, prepared);
