@@ -344,6 +344,14 @@ async function allRows(db: D1Like, sql: string, ...values: unknown[]): Promise<R
   return (await stmt.all()).results ?? [];
 }
 
+/** Enumerate the bounded raw inventory before filtering legacy route-unsafe IDs. */
+export async function readPublicVideoIds(db: D1Like): Promise<string[]> {
+  const rows = await allRows(db,
+    `SELECT id FROM videos WHERE visibility_status = 'public' ORDER BY id ASC LIMIT ?`, ID_LIST_LIMIT + 1);
+  if (rows.length > ID_LIST_LIMIT) throw new Error("snapshot producer: public video inventory exceeds 5000 rows");
+  return rows.map((row) => String(row.id)).filter((id) => VIDEO_ID_PATTERN.test(id));
+}
+
 // CURRENT's static generators call Date.now() directly. A build with --now
 // temporarily overrides that process-global function; concurrent producers
 // must not overlap or a run can stamp another generation's timestamps.
@@ -493,8 +501,7 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     }
     await rebuildTarget(evEnv as never, "youtube_related_blocklist", "global");
     await rebuildTarget(evEnv as never, "random_video_pool", "global");
-    const videoIds = (await allRows(evDb, `SELECT id FROM videos WHERE visibility_status = 'public' ORDER BY id ASC LIMIT ?`, ID_LIST_LIMIT))
-      .map((row) => String(row.id)).filter((id) => VIDEO_ID_PATTERN.test(id));
+    const videoIds = await readPublicVideoIds(evDb);
     for (const id of videoIds) await rebuildTarget(evEnv as never, "video", id);
 
     const out: ProducedSnapshot[] = [];

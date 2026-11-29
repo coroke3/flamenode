@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { rebuildTarget } from "../workers/json-generator/rebuild.ts";
 import { reconcileStaticArtifacts } from "../workers/json-generator/staticArtifactTracking.ts";
 import { buildPublicSite, runBuildCommand } from "../apps/site/scripts/buildPublicSite.ts";
-import { captureEnv, produceSnapshots, main as snapshotMain, parseSnapshotCliArgs, writeSnapshotDir, wrapSnapshot, sitemapVideoMatchesDetail, limitedDb, overlayDb, LIST_FIRST_PAGE_SIZE, MAX_SNAPSHOT_BYTES } from "../apps/site/scripts/produceSnapshots.ts";
+import { captureEnv, produceSnapshots, main as snapshotMain, parseSnapshotCliArgs, writeSnapshotDir, wrapSnapshot, sitemapVideoMatchesDetail, readPublicVideoIds, limitedDb, overlayDb, LIST_FIRST_PAGE_SIZE, MAX_SNAPSHOT_BYTES } from "../apps/site/scripts/produceSnapshots.ts";
 import {
   loadAboutStatsSnapshot,
   loadListingPayload,
@@ -801,6 +801,72 @@ test("MIG-0509 regression: late source visibility contradictions abort snapshot 
       sqlite.close();
       fs.rmSync(root, { recursive: true, force: true });
     }
+  }
+});
+
+test("MIG-0509 regression: raw public video inventory detects overflow before detail generation", async () => {
+  const sqlite = migrated();
+  try {
+    seed(sqlite);
+    const count = () => sqlite.prepare("SELECT COUNT(*) AS n FROM videos WHERE visibility_status = 'public'").get().n;
+    const changes = () => sqlite.prepare("SELECT total_changes() AS n").get().n;
+    const insert = sqlite.prepare(
+      `INSERT INTO videos (id, title, youtube_video_id, creator_display_name, creator_x_user_id, submitted_by_user_id, visibility_status, scheduled_time, updated_at)
+       VALUES (?, 'Inventory fixture', ?, 'Creator A', 'creator_a', 'auth-user', ?, ?, ?)`,
+    );
+    const add = (id, sequence, status = "public") =>
+      insert.run(id, "cap" + String(sequence).padStart(8, "0"), status, NOW, NOW);
+    const initial = count();
+    for (let i = 4999 - initial - 1; i >= 0; i--) add("cap-" + String(i).padStart(5, "0"), i);
+    add("cap-hidden", 99999999, "private");
+    const sql = "SELECT id FROM videos WHERE visibility_status = 'public' ORDER BY id ASC";
+    const calls = [];
+    const readOnly = {
+      prepare(statement) {
+        assert.equal(statement, sql + " LIMIT ?");
+        return {
+          bind(...params) {
+            return {
+              async all() {
+                calls.push({ sql: statement, params });
+                return { results: sqlite.prepare(statement).all(...params) };
+              },
+            };
+          },
+        };
+      },
+    };
+    const verify = async (rawCount, expectedCount) => {
+      assert.equal(count(), rawCount);
+      const before = changes();
+      const offset = calls.length;
+      if (expectedCount === null) {
+        await assert.rejects(readPublicVideoIds(readOnly),
+          { message: "snapshot producer: public video inventory exceeds 5000 rows" });
+      } else {
+        const ids = await readPublicVideoIds(readOnly);
+        assert.equal(ids.length, expectedCount);
+        assert.deepEqual(ids, sqlite.prepare(sql).all().map((row) => row.id)
+          .filter((id) => /^[A-Za-z0-9_-]{1,64}$/.test(id)));
+      }
+      assert.deepEqual(calls.slice(offset), [{ sql: sql + " LIMIT ?", params: [5001] }]);
+      assert.equal(changes(), before, "the inventory reader never writes to source or tracking tables");
+    };
+
+    await verify(4999, 4999);
+    // Unsafe legacy IDs remain filtered within the cap, but count toward the raw bound.
+    add("!legacy-invalid", 99999998);
+    await verify(5000, 4999);
+    add("cap-valid-extra", 99999997);
+    await verify(5001, null);
+    sqlite.prepare("DELETE FROM videos WHERE id = ?").run("!legacy-invalid");
+    await verify(5000, 5000);
+    add("cap-valid-last", 99999996);
+    await verify(5001, null);
+    assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check, "ok");
+    assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    sqlite.close();
   }
 });
 
