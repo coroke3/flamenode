@@ -869,6 +869,13 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(preview.status, 200);
     contracts.AdminSpreadsheetImportDryRunResponseSchema.parse(preview.body);
     const apply = { ...upsert, previewToken: preview.body.previewToken };
+    const slotsUpsert = {
+      table: "slots", mode: "upsert",
+      rows: [{ id: "slot-provider-fault", event_id: "a-open", reserved_by_user_id: "u_root", x_user_id: "alice_x", slot_label: "Provider fault" }],
+    };
+    const slotsPreview = await callHono("POST", "/import", { ...slotsUpsert, dryRun: true });
+    assert.equal(slotsPreview.status, 200);
+    const slotsApply = { ...slotsUpsert, previewToken: slotsPreview.body.previewToken };
     // Cold eligible PATCH/DELETE now use one WITH catalog+snapshot statement; keep the legacy SELECT fallback covered too.
     const rowRead = sql => sql.startsWith('SELECT * FROM "software_catalog" WHERE "id" = ? LIMIT ') ||
       (sql.startsWith("WITH catalog AS (") && sql.includes('snapshot AS (') && sql.includes('"software_catalog"'));
@@ -880,6 +887,7 @@ if (runUnderRootTsx(import.meta.url)) {
         (sql.startsWith("WITH snapshot AS (") &&
           /fk_\d+ AS \(SELECT "id" AS value FROM "events"/.test(sql))],
       ["POST", "/import", apply, rowRead],
+      ["POST", "/import", slotsApply, sql => sql.startsWith("WITH requested") && sql.includes('"slots"')],
     ];
     const snapshot = () => ({
       rows: honoSqlite.prepare("SELECT * FROM software_catalog ORDER BY id").all(),
@@ -950,6 +958,94 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(recovered.body.updated, 1);
     assert.equal(honoSqlite.prepare("SELECT name FROM software_catalog WHERE id = 'sw-base'").get().name, "After preflight");
     assert.equal(honoD1.stats.batches, beforeBatches + 1);
+  });
+
+  test("MIG-0638 U02: slots signed Import UPSERT fails closed on FK and malformed snapshot receipts", async () => {
+    resetAllCaches();
+    const { honoSqlite, honoD1, callHono } = createFixture();
+    const snapshot = () => ({
+      slots: honoSqlite.prepare("SELECT * FROM slots ORDER BY id").all(),
+      nonces: honoSqlite.prepare("SELECT * FROM spreadsheet_import_runs ORDER BY nonce").all(),
+      audits: allAudits(honoSqlite),
+      queue: allQueueRows(honoSqlite),
+    });
+    const invalidFkBody = {
+      table: "slots",
+      mode: "upsert",
+      rows: [{
+        id: "slot-invalid-fk",
+        event_id: "missing-event",
+        reserved_by_user_id: "u_root",
+        x_user_id: "alice_x",
+        slot_label: "Invalid FK",
+      }],
+    };
+    const invalidFkPreview = await callHono("POST", "/import", { ...invalidFkBody, dryRun: true });
+    assert.equal(invalidFkPreview.status, 200);
+    const invalidFkApply = { ...invalidFkBody, previewToken: invalidFkPreview.body.previewToken };
+    const beforeInvalidFk = snapshot();
+    const writesBeforeInvalidFk = honoD1.stats.writes;
+    const batchesBeforeInvalidFk = honoD1.stats.batches;
+    const invalidFk = await callHono("POST", "/import", invalidFkApply);
+    assert.equal(invalidFk.status, 400);
+    assert.deepEqual(invalidFk.body, { error: "foreign_key_violation" });
+    assert.deepEqual(snapshot(), beforeInvalidFk, "FK rejection must not consume the nonce or mutate rows/audit/Queue");
+    assert.equal(honoD1.stats.writes, writesBeforeInvalidFk);
+    assert.equal(honoD1.stats.batches, batchesBeforeInvalidFk);
+
+    const malformedBody = {
+      table: "slots",
+      mode: "upsert",
+      rows: [{
+        id: "slot-malformed-receipt",
+        event_id: "a-open",
+        reserved_by_user_id: "u_root",
+        x_user_id: "alice_x",
+        slot_label: "Malformed receipt",
+      }],
+    };
+    const malformedPreview = await callHono("POST", "/import", { ...malformedBody, dryRun: true });
+    assert.equal(malformedPreview.status, 200);
+    const malformedApply = { ...malformedBody, previewToken: malformedPreview.body.previewToken };
+    const beforeMalformed = snapshot();
+    const writesBeforeMalformed = honoD1.stats.writes;
+    const batchesBeforeMalformed = honoD1.stats.batches;
+    const originalPrepare = honoD1.prepare;
+    try {
+      honoD1.prepare = (sql) => {
+        const statement = originalPrepare(sql);
+        if (!sql.startsWith("WITH requested") || !sql.includes('"slots"')) return statement;
+        return {
+          ...statement,
+          bind(...params) {
+            const bound = statement.bind(...params);
+            return {
+              ...bound,
+              async all() {
+                const receipt = await bound.all();
+                return {
+                  ...receipt,
+                  results: receipt.results.map((row) => {
+                    if (row.kind !== "snapshot") return row;
+                    const copy = { ...row };
+                    delete copy.__mig0638_snapshot_id;
+                    return copy;
+                  }),
+                };
+              },
+            };
+          },
+        };
+      };
+      const malformed = await callHono("POST", "/import", malformedApply);
+      assert.equal(malformed.status, 500);
+      assert.deepEqual(malformed.body, { error: "internal_error" });
+    } finally {
+      honoD1.prepare = originalPrepare;
+    }
+    assert.deepEqual(snapshot(), beforeMalformed, "malformed D1 receipt must fail before nonce/audit/Queue mutation");
+    assert.equal(honoD1.stats.writes, writesBeforeMalformed);
+    assert.equal(honoD1.stats.batches, batchesBeforeMalformed);
   });
 
   test("MIG-0638 U01/U02: release lookup rejects malformed receipts before mutation and nonce consumption", async () => {
@@ -1732,6 +1828,69 @@ if (runUnderRootTsx(import.meta.url)) {
     const dSlotWarm = diff(s4, snap());
     assert.equal(dSlotWarm.batches, 1);
     assert.equal(dSlotWarm.reads, 4, "warm slots PATCH uses 3 middleware + one combined snapshot/FK read");
+
+    // Signed slots UPSERT uses one bounded before-image + four-FK read.
+    const originalSlotsPrepare = honoD1.prepare;
+    const combinedSlotsSql = [];
+    honoD1.prepare = (sql) => {
+      if (sql.startsWith("WITH requested") && sql.includes('"slots"')) combinedSlotsSql.push(sql);
+      return originalSlotsPrepare(sql);
+    };
+    try {
+      const slotsColdBody = {
+        table: "slots",
+        mode: "upsert",
+        rows: [
+          { id: "slot-base", event_id: "a-open", reserved_by_user_id: "u_root", x_user_id: "alice_x", slot_label: "Updated by import" },
+          { id: "slot-import-cold", event_id: "a-ended", reserved_by_user_id: "u_root", x_user_id: "alice_x", slot_label: "Cold import" },
+        ],
+      };
+      const slotsColdPreview = await callHono("POST", "/import", { ...slotsColdBody, dryRun: true });
+      assert.equal(slotsColdPreview.status, 200);
+      contracts.AdminSpreadsheetImportDryRunResponseSchema.parse(slotsColdPreview.body);
+      resetAllCaches();
+      const s5 = snap();
+      const slotsColdApply = await callHono("POST", "/import", {
+        ...slotsColdBody, previewToken: slotsColdPreview.body.previewToken,
+      });
+      assert.equal(slotsColdApply.status, 200);
+      contracts.AdminSpreadsheetImportApplyResponseSchema.parse(slotsColdApply.body);
+      assert.deepEqual(
+        [slotsColdApply.body.inserted, slotsColdApply.body.updated, slotsColdApply.body.skipped],
+        [1, 1, 0],
+      );
+      const dSlotsCold = diff(s5, snap());
+      assert.equal(dSlotsCold.batches, 1);
+      assert.equal(dSlotsCold.reads, 5, "cold slots Import uses 3 middleware + catalog + combined snapshot/FK reads");
+      assert.ok(dSlotsCold.maxBinds <= 100);
+      assert.equal(combinedSlotsSql.length, 1);
+      for (const index of [0, 1, 2, 3]) assert.match(combinedSlotsSql[0], new RegExp("fk_" + index + " AS"));
+      assert.equal(honoD1.stats.batches, s5.batches + 1);
+
+      const slotsWarmBody = {
+        table: "slots",
+        mode: "upsert",
+        rows: [
+          { id: "slot-import-warm", event_id: "a-open", reserved_by_user_id: "u_root", x_user_id: "alice_x", slot_label: "Warm import" },
+        ],
+      };
+      const slotsWarmPreview = await callHono("POST", "/import", { ...slotsWarmBody, dryRun: true });
+      assert.equal(slotsWarmPreview.status, 200);
+      const s6 = snap();
+      const slotsWarmApply = await callHono("POST", "/import", {
+        ...slotsWarmBody, previewToken: slotsWarmPreview.body.previewToken,
+      });
+      assert.equal(slotsWarmApply.status, 200);
+      contracts.AdminSpreadsheetImportApplyResponseSchema.parse(slotsWarmApply.body);
+      assert.equal(slotsWarmApply.body.inserted, 1);
+      const dSlotsWarm = diff(s6, snap());
+      assert.equal(dSlotsWarm.batches, 1);
+      assert.equal(dSlotsWarm.reads, 4, "warm slots Import uses 3 middleware + one combined snapshot/FK read");
+      assert.ok(dSlotsWarm.maxBinds <= 100);
+      assert.equal(combinedSlotsSql.length, 2);
+    } finally {
+      honoD1.prepare = originalSlotsPrepare;
+    }
   });
 
   test("MIG-0638 T06: bounded member FK/release SELECT plan (#893)", async () => {

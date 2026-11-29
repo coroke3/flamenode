@@ -54,6 +54,9 @@ import {
   NOOP_WAKE_HOST,
   PRIVATE_HEADERS,
   resolveSpreadsheetWriteTableContext,
+  buildSpreadsheetImportSnapshotFkLookup,
+  validateSpreadsheetImportSnapshotFkReceipt,
+  validateSpreadsheetImportFkLookupReceipt,
   resolveSpreadsheetSoftwareCatalogImportUpsert,
   resolveSpreadsheetAnnouncementsImportUpsert,
   resolveSpreadsheetSoftwareAliasesImportUpsert,
@@ -413,6 +416,8 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     let existing: Map<string, Record<string, unknown>> | null = preloadedExistingRows;
     let memberImportLookup: ReturnType<typeof buildSpreadsheetMemberImportSnapshotFkReleaseLookup> = null;
     let memberImportSnapshot: ReturnType<typeof validateSpreadsheetMemberImportSnapshotReceipt> | null = null;
+    let slotsImportLookup: ReturnType<typeof buildSpreadsheetImportSnapshotFkLookup> = null;
+    let slotsImportSnapshot: ReturnType<typeof validateSpreadsheetImportSnapshotFkReceipt> | null = null;
     if (upsertReads > 0 && existing === null) {
       if (ctx.def.table === "video_members") {
         memberImportLookup = buildSpreadsheetMemberImportSnapshotFkReleaseLookup(ctx, foreignKeys, prepared);
@@ -423,6 +428,20 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
             ctx, memberImportLookup, receipt,
           );
           existing = memberImportSnapshot.existingRowsByPk;
+        } else {
+          existing = await fetchSpreadsheetExistingImportRows(
+            countedDb, ctx, prepared, SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES,
+          );
+        }
+      } else if (ctx.def.table === "slots") {
+        slotsImportLookup = buildSpreadsheetImportSnapshotFkLookup(ctx, foreignKeys, prepared);
+        if (slotsImportLookup) {
+          const receipt = await countedDb.prepare(slotsImportLookup.statement)
+            .bind(...slotsImportLookup.binds).all<unknown>();
+          slotsImportSnapshot = validateSpreadsheetImportSnapshotFkReceipt(
+            ctx, foreignKeys, slotsImportLookup, receipt,
+          );
+          existing = slotsImportSnapshot.existingRowsByPk;
         } else {
           existing = await fetchSpreadsheetExistingImportRows(
             countedDb, ctx, prepared, SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES,
@@ -481,6 +500,19 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         eventIdsByVideo = loaded.eventIdsByVideo;
         videoReads = loaded.reads;
       }
+    } else if (ctx.def.table === "slots" && slotsImportLookup && slotsImportSnapshot) {
+      // Keep planner/audit errors ahead of FK errors; the one-query CTE has
+      // already returned all effective FK rows, so this validation is pure.
+      await validateSpreadsheetPlannedImportForeignKeys(
+        countedDb, ctx, [], prepared, planned, remainingReadBudget,
+      );
+      validateSpreadsheetImportFkLookupReceipt(foreignKeys, slotsImportLookup, slotsImportSnapshot);
+      const audits = planned.mutations.map((mutation) => mutation.audit);
+      const loaded = audits.length > 0
+        ? await loadSpreadsheetVideoReleaseEvents(rawDb, audits)
+        : { eventIdsByVideo: new Map<string, string[]>(), reads: 0 };
+      eventIdsByVideo = loaded.eventIdsByVideo;
+      videoReads = loaded.reads;
     } else {
       await validateSpreadsheetPlannedImportForeignKeys(
         countedDb, ctx, foreignKeys, prepared, planned, remainingReadBudget,

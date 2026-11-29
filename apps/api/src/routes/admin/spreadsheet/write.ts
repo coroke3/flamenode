@@ -2614,6 +2614,323 @@ export function validateSpreadsheetMemberImportFkReleaseLookupReceipt(
 }
 
 
+type SpreadsheetImportSnapshotFkLookupInput = {
+  pk: Record<string, string>;
+  fingerprint: string;
+  updateFkValues: readonly (string | null)[];
+  insertFkValues: readonly (string | null)[];
+};
+
+type SpreadsheetImportSnapshotFkLookup = {
+  statement: string;
+  binds: readonly (string | number | null)[];
+  inputs: readonly SpreadsheetImportSnapshotFkLookupInput[];
+};
+
+type SpreadsheetImportSnapshotFkReceipt = {
+  existingRowsByPk: Map<string, Record<string, unknown>>;
+  snapshotCounts: readonly number[];
+  fkRowsByIndex: readonly (readonly { value: string | number }[])[];
+};
+
+/**
+ * MIG-0638 U02: bounded non-member signed Import UPSERT for slots.
+ *
+ * The live table catalog is resolved first. This one follow-up statement then
+ * returns every requested before-image and every effective FK lookup. Existing
+ * rows check only supplied FK values; missing rows check supplied values or
+ * static SQL defaults. Dynamic FK defaults and schema/input drift retain the
+ * original guarded multi-read path.
+ */
+export function buildSpreadsheetImportSnapshotFkLookup(
+  ctx: SpreadsheetWriteTableContext,
+  foreignKeys: readonly SpreadsheetForeignKey[],
+  prepared: SpreadsheetImportRowValidation,
+): SpreadsheetImportSnapshotFkLookup | null {
+  const expectedFkColumns = ["event_id", "reserved_by_user_id", "x_user_id", "video_id"];
+  if (ctx.def.table !== "slots" ||
+      ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "id" ||
+      foreignKeys.length !== expectedFkColumns.length ||
+      expectedFkColumns.some(column => !foreignKeys.some(fk => fk.column === column)) ||
+      new Set(foreignKeys.map(fk => fk.column)).size !== foreignKeys.length ||
+      prepared.errors.length !== 0 ||
+      prepared.preparedRows.length < 1 ||
+      prepared.preparedRows.length > SPREADSHEET_IMPORT_APPLY_MAX_ROWS ||
+      ctx.columns.length < 1 ||
+      ctx.columns.length > SOFTWARE_CATALOG_SNAPSHOT_MAX_COLUMNS) {
+    return null;
+  }
+
+  const prefix = "__mig0638_";
+  const names = ctx.columns.map(column => column.name);
+  if (new Set(names).size !== names.length ||
+      names.some(name => !isValidSqliteTableName(name) || name.startsWith(prefix)) ||
+      foreignKeys.some(fk => !names.includes(fk.column) ||
+        !isValidSqliteTableName(fk.column) ||
+        !isValidSqliteTableName(fk.referencedTable) ||
+        !isValidSqliteTableName(fk.referencedColumn))) {
+    return null;
+  }
+
+  const inputs: SpreadsheetImportSnapshotFkLookupInput[] = [];
+  const seen = new Set<string>();
+  for (const entry of prepared.preparedRows) {
+    if (!entry || !entry.pk || Object.keys(entry.pk).length !== 1 ||
+        typeof entry.pk.id !== "string" || !entry.pk.id.trim() ||
+        entry.pk.id.includes("\0") || entry.pk.id.length > SPREADSHEET_DEFAULT_MAX_CELL_CHARS ||
+        entry.row?.id !== entry.pk.id ||
+        entry.fingerprint !== spreadsheetImportPrimaryKeyFingerprint(entry.pk)) {
+      return null;
+    }
+    if (seen.has(entry.fingerprint)) return null;
+    seen.add(entry.fingerprint);
+
+    const updateFkValues: Array<string | null> = [];
+    const insertFkValues: Array<string | null> = [];
+    try {
+      for (const fk of foreignKeys) {
+        const column = ctx.columns.find(item => item.name === fk.column);
+        if (!column) return null;
+        const supplied = Object.hasOwn(entry.row, fk.column);
+        const updateValue = supplied
+          ? normalizeSpreadsheetMemberImportFkCell(entry.row[fk.column])
+          : null;
+        let insertValue: string | null;
+        if (supplied) {
+          insertValue = updateValue;
+        } else if (column.defaultValue != null) {
+          const unwrappedDefault = column.defaultValue.trim()
+            .replace(/^\((.*)\)$/, "$1").trim();
+          if (/^(unixepoch\(\)|current_timestamp)$/i.test(unwrappedDefault)) return null;
+          insertValue = normalizeSpreadsheetMemberImportFkCell(
+            resolveSpreadsheetDefaultValue(column),
+          );
+        } else {
+          insertValue = null;
+        }
+        updateFkValues.push(updateValue);
+        insertFkValues.push(insertValue);
+      }
+    } catch {
+      return null;
+    }
+    inputs.push({
+      pk: Object.freeze({ id: entry.pk.id }),
+      fingerprint: entry.fingerprint,
+      updateFkValues: Object.freeze(updateFkValues),
+      insertFkValues: Object.freeze(insertFkValues),
+    });
+  }
+
+  const rowIndexAlias = prefix + "row_index";
+  const pkAlias = prefix + "pk_id";
+  const updateFkAliases = foreignKeys.map((_, index) => prefix + "update_fk_" + index);
+  const insertFkAliases = foreignKeys.map((_, index) => prefix + "insert_fk_" + index);
+  const snapshotAliases = ctx.columns.map(column => prefix + "snapshot_" + column.name);
+  const snapshotCountAlias = prefix + "snapshot_count";
+  const matchCountAlias = prefix + "match_count";
+  const expectedFkAliases = foreignKeys.map((_, index) => prefix + "fk_expected_" + index);
+
+  const requestColumns = [
+    rowIndexAlias,
+    pkAlias,
+    ...foreignKeys.flatMap((_, index) => [updateFkAliases[index]!, insertFkAliases[index]!]),
+  ];
+  const valueRows = inputs.map((_, index) => {
+    const values = [String(index), "?"];
+    for (let fkIndex = 0; fkIndex < foreignKeys.length; fkIndex++) values.push("?", "?");
+    return "(" + values.join(", ") + ")";
+  });
+  const binds: (string | number | null)[] = [];
+  for (const input of inputs) {
+    binds.push(input.pk.id);
+    for (let index = 0; index < foreignKeys.length; index++) {
+      binds.push(input.updateFkValues[index]!, input.insertFkValues[index]!);
+    }
+  }
+  if (binds.length > SPREADSHEET_MEMBER_FK_RELEASE_MAX_BINDS) return null;
+
+  const ctes = [
+    "requested (" + requestColumns.map(quoteIdent).join(", ") + ") AS (VALUES " +
+      valueRows.join(", ") + ")",
+    "matches AS (SELECT r." + quoteIdent(rowIndexAlias) + " AS " + quoteIdent(rowIndexAlias) +
+      ", t.* FROM requested r JOIN " + quoteIdent(ctx.def.table) + " t ON t." +
+      quoteIdent("id") + " = r." + quoteIdent(pkAlias) +
+      " LIMIT " + (SPREADSHEET_IMPORT_APPLY_MAX_ROWS + 1) + ")",
+    "match_counts AS (SELECT " + quoteIdent(rowIndexAlias) + ", COUNT(*) AS " +
+      quoteIdent(matchCountAlias) + " FROM matches GROUP BY " + quoteIdent(rowIndexAlias) + ")",
+    "match_one AS (SELECT m." + quoteIdent(rowIndexAlias) + ", " +
+      snapshotAliases.map((alias, index) =>
+        "m." + quoteIdent(ctx.columns[index]!.name) + " AS " + quoteIdent(alias),
+      ).join(", ") +
+      " FROM matches m JOIN match_counts c ON c." + quoteIdent(rowIndexAlias) +
+      " = m." + quoteIdent(rowIndexAlias) + " WHERE c." + quoteIdent(matchCountAlias) + " = 1)",
+    "effective AS (SELECT r." + quoteIdent(rowIndexAlias) + " AS " + quoteIdent(rowIndexAlias) +
+      ", COALESCE(c." + quoteIdent(matchCountAlias) + ", 0) AS " + quoteIdent(snapshotCountAlias) +
+      ", " + snapshotAliases.map(alias => "m." + quoteIdent(alias) + " AS " + quoteIdent(alias)).join(", ") +
+      ", " + foreignKeys.map((_, index) =>
+        "CASE WHEN COALESCE(c." + quoteIdent(matchCountAlias) + ", 0) = 0 THEN r." +
+        quoteIdent(insertFkAliases[index]!) + " ELSE r." + quoteIdent(updateFkAliases[index]!) +
+        " END AS " + quoteIdent(expectedFkAliases[index]!),
+      ).join(", ") +
+      " FROM requested r LEFT JOIN match_counts c ON c." + quoteIdent(rowIndexAlias) +
+      " = r." + quoteIdent(rowIndexAlias) + " LEFT JOIN match_one m ON m." +
+      quoteIdent(rowIndexAlias) + " = r." + quoteIdent(rowIndexAlias) + ")",
+    ...foreignKeys.map((fk, index) => {
+      const referenceColumn = quoteIdent(fk.referencedColumn);
+      const expectedAlias = quoteIdent(expectedFkAliases[index]!);
+      return "fk_" + index + " AS (SELECT " + referenceColumn + " AS value FROM " +
+        quoteIdent(fk.referencedTable) + " WHERE " + referenceColumn +
+        " IN (SELECT DISTINCT " + expectedAlias + " FROM effective WHERE " +
+        expectedAlias + " IS NOT NULL AND " + expectedAlias + " <> '') LIMIT " +
+        (SPREADSHEET_IMPORT_APPLY_MAX_ROWS + 1) + ")";
+    }),
+  ];
+
+  const nullSnapshotColumns = snapshotAliases.map(alias => "NULL AS " + quoteIdent(alias));
+  const snapshotSelect =
+    "SELECT 'snapshot' AS kind, e." + quoteIdent(rowIndexAlias) + " AS rowIndex, e." +
+    quoteIdent(snapshotCountAlias) + " AS snapshotCount, NULL AS fkIndex, NULL AS value, " +
+    snapshotAliases.map(alias => "e." + quoteIdent(alias) + " AS " + quoteIdent(alias)).join(", ") +
+    " FROM effective e";
+  const fkSelects = foreignKeys.map((_, index) =>
+    "SELECT 'fk' AS kind, NULL AS rowIndex, NULL AS snapshotCount, " +
+    index + " AS fkIndex, f.value AS value, " + nullSnapshotColumns.join(", ") +
+    " FROM fk_" + index + " f",
+  );
+  const maxRows = inputs.length +
+    foreignKeys.length * (SPREADSHEET_IMPORT_APPLY_MAX_ROWS + 1);
+  const statement = "WITH " + ctes.join(",\n") + "\n" +
+    [snapshotSelect, ...fkSelects].join("\nUNION ALL\n") +
+    "\nLIMIT " + maxRows;
+  return {
+    statement,
+    binds: Object.freeze(binds),
+    inputs: Object.freeze(inputs),
+  };
+}
+
+/** Validate the bounded one-query snapshot/FK receipt before import planning. */
+export function validateSpreadsheetImportSnapshotFkReceipt(
+  ctx: SpreadsheetWriteTableContext,
+  foreignKeys: readonly SpreadsheetForeignKey[],
+  plan: SpreadsheetImportSnapshotFkLookup,
+  result: { success?: boolean; results?: unknown[] },
+): SpreadsheetImportSnapshotFkReceipt {
+  const prefix = "__mig0638_";
+  const snapshotAliases = ctx.columns.map(column => prefix + "snapshot_" + column.name);
+  const required = ["kind", "rowIndex", "snapshotCount", "fkIndex", "value", ...snapshotAliases];
+  const maxRows = plan.inputs.length +
+    foreignKeys.length * (SPREADSHEET_IMPORT_APPLY_MAX_ROWS + 1);
+  const snapshotCounts: Array<number | null> = plan.inputs.map(() => null);
+  const fkRowsByIndex: Array<Array<{ value: string | number }>> = foreignKeys.map(() => []);
+  const existingRowsByPk = new Map<string, Record<string, unknown>>();
+  try {
+    if (!plan || !Array.isArray(plan.inputs) || plan.inputs.length < 1 ||
+        !result || result.success !== true || !Array.isArray(result.results) ||
+        result.results.length < plan.inputs.length || result.results.length > maxRows) {
+      throw new Error("invalid_snapshot");
+    }
+    for (const candidate of result.results) {
+      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+        throw new Error("invalid_snapshot");
+      }
+      const row = candidate as Record<string, unknown>;
+      if (!required.every(key => Object.hasOwn(row, key))) throw new Error("invalid_snapshot");
+      if (row.kind === "snapshot") {
+        const rowIndex = row.rowIndex;
+        const snapshotCount = row.snapshotCount;
+        if (!Number.isSafeInteger(rowIndex) || (rowIndex as number) < 0 ||
+            (rowIndex as number) >= plan.inputs.length ||
+            snapshotCounts[rowIndex as number] !== null ||
+            (snapshotCount !== 0 && snapshotCount !== 1) ||
+            row.fkIndex !== null || row.value !== null) {
+          throw new Error("invalid_snapshot");
+        }
+        const cells: Array<[string, string | number | null]> = [];
+        for (let index = 0; index < ctx.columns.length; index++) {
+          const value = row[snapshotAliases[index]!];
+          if (value !== null && typeof value !== "string" && typeof value !== "number") {
+            throw new Error("invalid_snapshot");
+          }
+          if (typeof value === "number" && !Number.isFinite(value)) {
+            throw new Error("invalid_snapshot");
+          }
+          cells.push([ctx.columns[index]!.name, value as string | number | null]);
+        }
+        if (snapshotCount === 0) {
+          if (cells.some(([, value]) => value !== null)) throw new Error("invalid_snapshot");
+        } else {
+          const input = plan.inputs[rowIndex as number]!;
+          const before = snapshotSpreadsheetRawRow(ctx, input.pk, Object.fromEntries(cells));
+          existingRowsByPk.set(input.fingerprint, before);
+        }
+        snapshotCounts[rowIndex as number] = snapshotCount as number;
+      } else if (row.kind === "fk") {
+        const index = row.fkIndex;
+        if (row.rowIndex !== null || row.snapshotCount !== null ||
+            !Number.isSafeInteger(index) || (index as number) < 0 ||
+            (index as number) >= foreignKeys.length ||
+            (typeof row.value !== "string" && typeof row.value !== "number") ||
+            (typeof row.value === "number" && !Number.isFinite(row.value)) ||
+            snapshotAliases.some(alias => row[alias] !== null)) {
+          throw new Error("invalid_snapshot");
+        }
+        fkRowsByIndex[index as number]!.push({ value: row.value as string | number });
+      } else {
+        throw new Error("invalid_snapshot");
+      }
+    }
+    if (snapshotCounts.some(count => count === null) ||
+        existingRowsByPk.size !== snapshotCounts.filter(count => count === 1).length ||
+        fkRowsByIndex.some(rows => rows.length > SPREADSHEET_IMPORT_APPLY_MAX_ROWS + 1)) {
+      throw new Error("invalid_snapshot");
+    }
+  } catch {
+    throw new Error("invalid_snapshot");
+  }
+  return {
+    existingRowsByPk,
+    snapshotCounts: snapshotCounts as number[],
+    fkRowsByIndex,
+  };
+}
+
+/** Apply the already-returned FK rows after pure planning, in catalog order. */
+export function validateSpreadsheetImportFkLookupReceipt(
+  foreignKeys: readonly SpreadsheetForeignKey[],
+  plan: SpreadsheetImportSnapshotFkLookup,
+  receipt: SpreadsheetImportSnapshotFkReceipt,
+): void {
+  if (!receipt || !Array.isArray(receipt.snapshotCounts) ||
+      receipt.snapshotCounts.length !== plan.inputs.length ||
+      !Array.isArray(receipt.fkRowsByIndex) ||
+      receipt.fkRowsByIndex.length !== foreignKeys.length) {
+    throw new Error("invalid_snapshot");
+  }
+  const expectedRows = plan.inputs.map((input, index) => {
+    const values = receipt.snapshotCounts[index] === 0
+      ? input.insertFkValues
+      : input.updateFkValues;
+    if (!Array.isArray(values) || values.length !== foreignKeys.length) {
+      throw new Error("invalid_snapshot");
+    }
+    return Object.freeze(Object.fromEntries(
+      foreignKeys.map((fk, fkIndex) => [fk.column, values[fkIndex]!]),
+    ));
+  });
+  for (let index = 0; index < foreignKeys.length; index++) {
+    const lookups = buildSpreadsheetForeignKeyLookups([foreignKeys[index]!], expectedRows);
+    if (lookups.length === 0) {
+      if (receipt.fkRowsByIndex[index]!.length !== 0) throw new Error("invalid_snapshot");
+      continue;
+    }
+    if (lookups.length !== 1) throw new Error("invalid_snapshot");
+    assertSpreadsheetForeignKeyLookup(lookups[0]!, receipt.fkRowsByIndex[index]!);
+  }
+}
+
+
 export async function loadSpreadsheetVideoReleaseEvents(
   db: D1Database,
   audits: readonly SpreadsheetReleaseAudit[],
