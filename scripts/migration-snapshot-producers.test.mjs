@@ -2868,3 +2868,164 @@ test("SEC-558: events_index releases a mirrored public event_group fence on scra
     scratch.close();
   }
 });
+
+
+test("SEC-558: event release fence waits for all four producer receipts at current source_updated_at", async () => {
+  const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
+  const fenceStateSql = "SELECT fence_token, state, updated_at\n     FROM public_visibility_fences\n     WHERE entity_type = ? AND entity_id = ?\n     LIMIT 1";
+  const currentEventSql = "SELECT visibility_status, updated_at\n       FROM events WHERE id = ? LIMIT 1";
+  const producerArtifactsSql = "SELECT target_type, source_updated_at\n       FROM static_artifacts\n       WHERE target_id = ?\n         AND target_type IN ('event_base', 'event_slots', 'event_release', 'event_playlist')\n         AND deleted_at IS NULL";
+  const insertTrackingSql = "INSERT INTO static_artifacts (id, target_type, target_id, object_key, content_hash, schema_version, source_updated_at, generated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+  for (const playlistSourceUpdatedAt of [NOW - 1, NOW]) {
+    const sqlite = migrated();
+    const scratch = migrated();
+    const remoteQueries = [];
+    const localQueries = [];
+    try {
+      seed(sqlite);
+      sqlite.prepare(
+        "INSERT INTO public_visibility_fences (entity_type, entity_id, fence_token, state, updated_at) VALUES (?, ?, ?, ?, ?)",
+      ).run("event", "public-event", "event-token", "release_pending", NOW - 1);
+      const sourceChanges = sqlite.prepare("SELECT total_changes() AS n").get().n;
+      const source = {
+        prepare(sql) {
+          let params = [];
+          const statement = {
+            bind(...values) { params = values; return statement; },
+            async all() {
+              remoteQueries.push({ sql, params: [...params] });
+              return { results: sqlite.prepare(sql).all(...params) };
+            },
+          };
+          return statement;
+        },
+      };
+      const counter = { n: 0 };
+      const mirrorReport = await mirrorTables(
+        limitedDb(source, counter, 200, isFixedSnapshotRead),
+        d1(scratch, localQueries),
+        undefined,
+        300,
+        { requireEmpty: true },
+      );
+
+      const insertTracking = d1(scratch, localQueries).prepare(insertTrackingSql);
+      for (const [targetType, sourceUpdatedAt] of [
+        ["event_base", NOW],
+        ["event_slots", NOW],
+        ["event_playlist", playlistSourceUpdatedAt],
+      ]) {
+        await insertTracking.bind(
+          "fixture:" + targetType,
+          targetType,
+          "public-event",
+          "fixture/" + targetType + "/public-event.json",
+          "a".repeat(64),
+          1,
+          sourceUpdatedAt,
+          NOW,
+          null,
+        ).run();
+      }
+
+      const manifestKey = PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY;
+      let manifest = {
+        schema_version: 1,
+        revision: 1,
+        generated_at: NOW - 1,
+        entities: [{
+          entity_type: "event",
+          entity_id: "public-event",
+          fence_token: "event-token",
+          blocked_at: NOW - 1,
+          reason: "visibility_revoke",
+        }],
+      };
+      let etag = "event-etag-1";
+      const manifestWrites = [];
+      const artifactObjects = new Map();
+      const bucket = {
+        async get(key) {
+          if (key === manifestKey) {
+            const body = JSON.stringify(manifest);
+            return {
+              etag,
+              size: Buffer.byteLength(body),
+              async text() { return body; },
+            };
+          }
+          const body = artifactObjects.get(key);
+          if (body === undefined) return null;
+          return {
+            etag: "artifact-etag",
+            size: Buffer.byteLength(body),
+            async text() { return body; },
+            async json() { return JSON.parse(body); },
+          };
+        },
+        async head() { return null; },
+        async put(key, body, options) {
+          const value = String(body);
+          if (key === manifestKey) {
+            assert.equal(options?.onlyIf?.etagMatches, etag);
+            manifest = JSON.parse(value);
+            manifestWrites.push(structuredClone(manifest));
+            etag = "event-etag-" + String(manifestWrites.length + 1);
+            return { etag };
+          }
+          artifactObjects.set(key, value);
+          return { etag: "artifact-etag" };
+        },
+        async delete(key) {
+          for (const item of Array.isArray(key) ? key : [key]) artifactObjects.delete(item);
+        },
+      };
+      const env = {
+        DB: d1(scratch, localQueries),
+        R2: bucket,
+        KV: { async get() { return null; }, async put() {} },
+      };
+      const realNow = Date.now;
+      try {
+        Date.now = () => NOW * 1000;
+        await rebuildTarget(env, "event_release", "public-event");
+      } finally {
+        Date.now = realNow;
+      }
+
+      const shouldRelease = playlistSourceUpdatedAt >= NOW;
+      assert.equal(mirrorReport.statements, counter.n);
+      assert.ok(counter.n <= 200);
+      assert.ok(remoteQueries.every(query => isFixedSnapshotRead(query.sql, query.params)),
+        "all source-table mirror reads pass the exact fixed policy");
+      assert.equal(remoteQueries.some(query => query.sql === fenceStateSql), false);
+      assert.equal(remoteQueries.some(query => query.sql === currentEventSql), false);
+      assert.equal(remoteQueries.some(query => query.sql === producerArtifactsSql), false);
+      assert.equal(localQueries.filter(sql => sql === fenceStateSql).length, 1);
+      assert.equal(localQueries.filter(sql => sql === currentEventSql).length, 1);
+      assert.equal(localQueries.filter(sql => sql === producerArtifactsSql).length, 1);
+      assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, sourceChanges);
+      assert.deepEqual(
+        { ...sqlite.prepare("SELECT fence_token, state FROM public_visibility_fences WHERE entity_type = 'event' AND entity_id = 'public-event'").get() },
+        { fence_token: "event-token", state: "release_pending" },
+        "source event fence remains unchanged",
+      );
+      assert.equal(
+        scratch.prepare("SELECT state FROM public_visibility_fences WHERE entity_type = 'event' AND entity_id = 'public-event'").get().state,
+        shouldRelease ? "released" : "release_pending",
+        "the event fence releases only when event_base, event_slots, event_release and event_playlist are current",
+      );
+      assert.equal(manifestWrites.length, shouldRelease ? 1 : 0);
+      assert.equal(manifest.entities.length, shouldRelease ? 0 : 1);
+      assert.ok([...artifactObjects.keys()].some(key => key.includes("public-event") && key.includes("release")),
+        "the event_release artifact is produced even when another required receipt is stale");
+      assert.equal(
+        localQueries.filter(sql => sql.trimStart().startsWith("UPDATE public_visibility_fences")).length,
+        shouldRelease ? 1 : 0,
+      );
+    } finally {
+      sqlite.close();
+      scratch.close();
+    }
+  }
+});
