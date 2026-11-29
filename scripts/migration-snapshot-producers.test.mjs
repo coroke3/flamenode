@@ -2578,7 +2578,7 @@ test("SEC-558: users_index exercises the conditional visibility-fence CAS-loss S
     assert.equal(counter.n, remoteQueries.length);
     assert.ok(counter.n <= 200);
     assert.equal(
-      localQueries.filter((sql) => /^\\s*UPDATE public_visibility_fences\\b/i.test(sql)).length,
+      localQueries.filter((sql) => sql.trimStart().startsWith("UPDATE public_visibility_fences")).length,
       1,
       "the release CAS must remain on the local scratch database",
     );
