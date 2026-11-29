@@ -2092,7 +2092,7 @@ if (runUnderRootTsx(import.meta.url)) {
         honoD1.prepare = statement => {
           const stmt = originalPrepare(statement);
           if (!statement.startsWith("WITH catalog AS") ||
-              !statement.includes('JOIN "software_aliases"')) return stmt;
+              !statement.includes('FROM "software_aliases"')) return stmt;
           return { ...stmt, bind(...params) {
             const bound = stmt.bind(...params);
             return { ...bound, async all() {
