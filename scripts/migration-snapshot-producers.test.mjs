@@ -494,6 +494,44 @@ test("MIG-0509 regression: batched user index and index-handle profiles have sep
       if (registered) assert.equal(data.users.get("index").worksPages.get(2)?.items.length, 1);
       assert.equal(data.users.has("banned_c"), false);
       assert.ok(result.manifest.blockedKeys.includes(userProfileSnapshotKey("banned_c")));
+      // Combined #944/#951 acceptance: consume the actual producer receipts,
+      // not a second fixture that manually assumes the route was emitted.
+      const { registerHooks } = await import("node:module");
+      const hook = registerHooks({
+        resolve(specifier, context, next) {
+          try { return next(specifier, context); }
+          catch (error) {
+            if (/^\.\.?\//.test(specifier) && !path.extname(specifier)) return next(specifier + ".ts", context);
+            throw error;
+          }
+        },
+      });
+      const output = fs.mkdtempSync(path.join(os.tmpdir(), "mig0509-0511-index-link-"));
+      try {
+        const env = writeSnapshotDir(output, result);
+        const { loadPublicXIconMapForBuild, hasBuildProfileLink, projectVideoMemberPresentation } = await import("../apps/site/src/lib/publicIconMap.ts");
+        const { loadVideoPagesForBuild } = await import("../apps/site/src/lib/videoPage.ts");
+        const icons = await loadPublicXIconMapForBuild(env);
+        assert.equal(hasBuildProfileLink("index", false, icons), true, "legacy index eligibility alone would allow a link");
+        assert.equal(hasBuildProfileLink("index", false, icons, data.users), registered);
+        const href = registered ? "/user/index" : null;
+        const member = { x_user_id: "index", icon_url: "https://example.com/legacy-index.png", has_public_profile: false };
+        const before = projectVideoMemberPresentation(member, icons);
+        const after = projectVideoMemberPresentation(member, icons, data.users);
+        assert.equal(after.profileHref, href);
+        assert.equal(after.iconUrl, before.iconUrl, "route membership must not change icon projection");
+        const pages = await loadVideoPagesForBuild(env, NOW, data.users);
+        const first = pages.filter(page => page.videoId === "index-work-0");
+        assert.deepEqual(first.map(page => page.slug).sort(), ["index-work-0", "idx00000000"]);
+        for (const page of first) {
+          assert.equal(page.data.creator.xUserId, "index");
+          assert.equal(page.data.creator.profileHref, href);
+          assert.equal(page.jsonLd[0].author.url, href ? new URL(href, page.jsonLd[0].url).toString() : undefined);
+        }
+      } finally {
+        fs.rmSync(output, { recursive: true, force: true });
+        hook.deregister();
+      }
     } finally {
       sqlite.close();
     }
