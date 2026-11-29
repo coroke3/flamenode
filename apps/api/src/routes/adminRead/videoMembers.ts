@@ -61,16 +61,16 @@ function finalSqlForMemberIds(chunkCount: number): string {
     throw new Error("member_ids_too_large");
   }
   const idsJsonParts = Array.from({ length: chunkCount }, () => "?").join(" || ");
-  return \`WITH params AS (SELECT ? AS video_id, (\${idsJsonParts}) AS ids_json), \${chosen} \${metadata}
+  return `WITH params AS (SELECT ? AS video_id, (${idsJsonParts}) AS ids_json), ${chosen} ${metadata}
   UNION ALL
   SELECT 2,c.id,c.chapter_label,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,c.chapter_time,c.note
   FROM video_chapters c WHERE c.video_id=(SELECT video_id FROM params)
     AND EXISTS (SELECT 1 FROM videos WHERE id=(SELECT video_id FROM params))
-    AND (SELECT count(*) FROM chosen)<=\${MAX_VIDEO_MEMBERS}
+    AND (SELECT count(*) FROM chosen)<=${MAX_VIDEO_MEMBERS}
     AND EXISTS (SELECT 1 FROM json_each((SELECT ids_json FROM params)) m
       WHERE instr(c.id,CAST(m.value AS TEXT)||':member:')=1
          OR instr(c.id,CAST(m.value AS TEXT)||':legacy:')=1)
-  ORDER BY k,order_index,chapter_time,id\`;
+  ORDER BY k,order_index,chapter_time,id`;
 }
 
 
