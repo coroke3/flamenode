@@ -169,7 +169,7 @@ export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): 
     ['etitle', `SELECT 'etitle' AS k, json_object('id', q.id, 'title', q.title) AS j FROM (
        SELECT id, title FROM events WHERE id IN (SELECT event_id FROM ev)
        ORDER BY CASE WHEN id = (SELECT primary_event_id FROM v) THEN 0 ELSE 1 END, id
-       LIMIT ${MAX_EDIT_EVENTS + 1}) q ORDER BY q.id`],
+       LIMIT ${MAX_EDIT_EVENTS + 1}) q`],
     ['member', `SELECT 'member' AS k, json_object(${col("q", ["x_user_id", "name", "role", "comment", "can_edit", "is_public_member"])}) AS j FROM (
        SELECT x_user_id, name, role, comment, can_edit, is_public_member FROM video_members
        WHERE video_id = ?1 AND is_public_member = 1 ORDER BY order_index, rowid LIMIT ${MAX_EDIT_MEMBERS + 1}) q`],
@@ -270,7 +270,9 @@ export function editDataOf(arms: ArmRows): EditData {
   return {
     video: one<VideoRow>("video"),
     videoEventIds: videoEventRows.map((r) => r.id),
-    eventTitles: new Map(of<{ id: string; title: string }>("etitle").map((r) => [r.id, r.title] as const)),
+    eventTitles: new Map(of<{ id: string; title: string }>("etitle")
+      .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+      .map((r) => [r.id, r.title] as const)),
     members: of<MemberRow>("member"),
     staff: of<StaffRow>("staff"),
     hasCollaboratorEdit: mine?.has_edit === 1,
