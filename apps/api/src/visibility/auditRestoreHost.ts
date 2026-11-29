@@ -105,11 +105,17 @@ export function createAuditRestoreHost(c: Context<AppEnv>): AuditRestoreHost {
           // CURRENT publicVisibilityManifest.ts logs only the telemetry outcome,
           // never an R2 key, user input or provider exception.
           if (mode === "observe") {
-            console.warn(JSON.stringify({
-              service: "public-visibility-guard",
-              mode,
-              result: "manifest_bucket_missing",
-            }));
+            // Missing-manifest telemetry is best-effort. A broken diagnostic
+            // sink must not turn observe mode into a failed manifest read.
+            try {
+              console.warn(JSON.stringify({
+                service: "public-visibility-guard",
+                mode,
+                result: "manifest_bucket_missing",
+              }));
+            } catch {
+              // Keep the CURRENT observe-mode fallback even when logging fails.
+            }
           }
           return {
             manifest: emptyPublicVisibilityBlockedEntitiesManifest(Math.floor(Date.now() / 1000)),

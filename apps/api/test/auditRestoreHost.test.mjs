@@ -52,6 +52,23 @@ test("U01 observe-mode missing manifest emits CURRENT telemetry and off-mode sta
   }
 });
 
+test("U01 observe-mode missing manifest remains fail-soft when telemetry logging throws", async () => {
+  const originalWarn = console.warn;
+  let warningAttempts = 0;
+  try {
+    console.warn = () => {
+      warningAttempts += 1;
+      throw new Error("private_logger_failure_canary");
+    };
+    const observed = await host({ PUBLIC_VISIBILITY_GUARD_MODE: "observe" }).manifest.read();
+    assert.equal(warningAttempts, 1);
+    assert.equal(observed.etag, null);
+    assert.deepEqual(observed.manifest.entities, []);
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
 test("U01 conditional manifest writes preserve ETag and no-store, reads preserve snapshot", async () => {
   const manifest = { schema_version: 1, revision: 7, generated_at: 1700000000, entities: [] };
   const puts = [];
