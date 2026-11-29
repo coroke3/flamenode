@@ -188,6 +188,8 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
   // CURRENT emits public group events separately from the capped global list.
   // A group-only event is valid, but it must have the same verified release
   // coverage as a global item. Groups historically omit visibility_status.
+  // Keep historical group identity handling in the reader: a legacy source
+  // group with a blank id/slug/name is omitted there, not a whole-build failure.
   const groups = (eventIndex as { group_sections?: unknown }).group_sections;
   if (groups !== undefined) {
     if (!Array.isArray(groups) || groups.length > MAX_EVENT_GROUP_ROWS) {
@@ -195,7 +197,6 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
     }
     for (const group of groups) {
       if (!group || typeof group !== "object" || Array.isArray(group) ||
-          !hasNonblankText(group.id) || !hasNonblankText(group.slug) || !hasNonblankText(group.name) ||
           (group.visibility_status != null && group.visibility_status !== "public") ||
           !Array.isArray(group.events) || group.events.length > MAX_EVENT_GROUP_MEMBERS) {
         throw new Error("api artifact publish: invalid event group section");

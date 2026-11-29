@@ -646,6 +646,12 @@ test("MIG-0666: event group references require verified public releases before R
     [group([publicRow("index"), publicRow("Index"), publicRow("off_index")]),
       group([publicRow("off_index")], { id: "other", slug: "other", visibility_status: "public" })],
     [group([publicRow("off_index")], { visibility_status: null })],
+    // Legacy source rows can have blank group identity. Readers omit those
+    // groups; the publisher must not abort unrelated valid artifacts.
+    ...["id", "slug", "name"].flatMap(field => ["", " ", "\t", "\u3000"].map(value => [
+      group([publicRow("off_index")], { [field]: value }),
+      group([publicRow("index")], { id: "companion", slug: "companion", name: "Companion" }),
+    ])),
   ];
   for (const groups of valid) {
     const data = withGroups(groups);
@@ -665,12 +671,6 @@ test("MIG-0666: event group references require verified public releases before R
     ["private event", [group([{ ...publicRow("index"), visibility_status: "private" }])]],
     ["absent event visibility", [group([{ id: "index", title: "Event index" }])]],
     ["null event visibility", [group([{ ...publicRow("index"), visibility_status: null }])]],
-    ["missing group id", [group([publicRow("index")], { id: undefined })]],
-    ["blank group id", [group([publicRow("index")], { id: " " })]],
-    ["missing group slug", [group([publicRow("index")], { slug: undefined })]],
-    ["non-string group slug", [group([publicRow("index")], { slug: 1 })]],
-    ["blank group name", [group([publicRow("index")], { name: "\u3000" })]],
-    ["missing group name", [group([publicRow("index")], { name: undefined })]],
     ["missing member title", [group([{ id: "index", visibility_status: "public" }])]],
     ["blank member title", [group([{ ...publicRow("index"), title: " " }])]],
     ["non-string member title", [group([{ ...publicRow("index"), title: 1 }])]],
