@@ -1088,13 +1088,8 @@ export async function transferEventOwnership(args: {
     ? sql`1 = 1`
     : actorMayAssignOwnerSql(args);
 
-  // The prepared target receipt is same-request only. Direct core callers
-  // retain the bounded one-row fallback; the final batch remains authoritative.
-  if (targetOperable === null) {
-    targetOperable = await ownershipPreparationRead(() =>
-      hasOwnerRoleLinkForXUser(args.db, afterTo.x_user_id));
-  }
-  if (!targetOperable) throw new Error(OPERABLE_OWNER_ERROR);
+  // The bounded target check already ran after self-confirmation; the
+  // final atomic batch independently rechecks target operability.
 
   try {
     await mutateWithAudit(args.db, {
