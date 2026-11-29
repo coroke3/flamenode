@@ -685,7 +685,9 @@ export async function readD1HttpJsonResponse(
     return null;
   } finally {
     if (!complete) {
-      try { await reader.cancel(); } catch { /* Preserve the sanitized parse/read failure. */ }
+      // Request cancellation without waiting for a potentially stalled underlying source.
+      // The consumer is done; the Fetch abort signal still bounds network reads.
+      try { void reader.cancel().catch(() => {}); } catch { /* Preserve the sanitized parse/read failure. */ }
     }
     try { reader.releaseLock(); } catch { /* The response body may already be errored. */ }
   }

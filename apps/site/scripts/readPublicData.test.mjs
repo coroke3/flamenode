@@ -874,6 +874,32 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     assert.equal(reader.statements(), 1);
   });
 
+  it("SEC-558: stalled response cancellation cannot delay overflow rejection", async () => {
+    for (const rejectCancel of [false, true]) {
+      let settleCancel;
+      let cancelCalls = 0;
+      const cancellation = new Promise((resolve, reject) => {
+        settleCancel = () => rejectCancel ? reject(new Error("synthetic cancellation failure")) : resolve();
+      });
+      const overflow = new ReadableStream({
+        start(controller) { controller.enqueue(new Uint8Array(17)); },
+        cancel() { cancelCalls++; return cancellation; },
+      });
+      const result = MIGRATED.readD1HttpJsonResponse(new Response(overflow), 16);
+      const pending = Symbol("pending cancellation");
+      try {
+        const outcome = await Promise.race([result, new Promise(resolve => setImmediate(() => resolve(pending)))]);
+        assert.equal(cancelCalls, 1);
+        assert.equal(outcome, null, "overflow is terminal even while the cancellation promise is pending");
+        assert.equal(overflow.locked, false, "release the reader independently of cancellation settlement");
+      } finally {
+        settleCancel();
+        await result;
+      }
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  });
+
   it("SEC-558: fixed standalone events-index SQL and bind admission covers all source-generated shapes", async () => {
     const catalog = new Map();
     const rows = (n) => Array.from({ length: n }, (_, i) => ({ id: i === 0 ? "_legacy-日本" : "id-" + i }));
