@@ -3,15 +3,18 @@ import { test } from "node:test";
 import { createHash } from "node:crypto";
 import { selectApiArtifacts, publishApiArtifacts } from "./publishApiArtifacts.ts";
 import { EVENT_INDEX_KEY, eventDetailKey, eventReleaseKey } from "../src/lib/publicDataLoader.ts";
+import { EVENT_RELEASE_MAX_VIDEOS, EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO } from "../../../src/lib/publicData/staticEventReleaseCore.ts";
 import { EVENT_ID_PATTERN as PRODUCER_EVENT_ID_PATTERN, MAX_SNAPSHOT_BYTES, verifiedPublicEventIds } from "./produceSnapshots.ts";
 
 const sha = (s) => createHash("sha256").update(s).digest("hex");
+const publicRow = id => ({ id, title: "Event " + id, visibility_status: "public" });
 function fixture(ids = ["evt_a", "evt_b"], indexedIds = ids) {
   const generation = "test-generation-1";
-  const payloads = new Map([[EVENT_INDEX_KEY, { items: indexedIds.map((id) => ({ id })) }]]);
+  const payloads = new Map([[EVENT_INDEX_KEY, { items: indexedIds.map(publicRow) }]]);
   for (const id of ids) {
-    payloads.set(eventDetailKey(id), { id, public: true });
-    payloads.set(eventReleaseKey(id), { event_id: id, released: true });
+    const event = publicRow(id);
+    payloads.set(eventDetailKey(id), { event, public_videos: [] });
+    payloads.set(eventReleaseKey(id), { schema_version: 1, event, videos: [], total: 0, truncated: false });
   }
   return {
     publicEventIds: [...ids],
@@ -34,7 +37,7 @@ function bucket() {
     rows, writes,
     async get(key) {
       if (!rows.has(key)) return null;
-      return { size: Buffer.byteLength(rows.get(key)), async text() { return rows.get(key); } };
+      return { size: Buffer.byteLength(rows.get(key)), body: new Response(rows.get(key)).body };
     },
     async put(key, body) {
       writes.push(key);
@@ -107,13 +110,104 @@ test("MIG-0666 T03: envelope, manifest, generation, checksum, visibility and eve
     envelope.sha256 = s.sha256;
     s.json = JSON.stringify(envelope);
   });
-  changeIndex((index) => index.items.push({ id: "missing-both" }));
-  changeIndex((index) => index.items.push({ id: "evt_a" }));
+  changeIndex((index) => index.items.push(publicRow("missing-both")));
+  changeIndex((index) => index.items.push(publicRow("evt_a")));
   changeIndex((index) => { index.items[0].visibility_status = "private"; });
   changeIndex((index) => { index.items = "not-an-array"; });
 });
 
 
+test("MIG-0666: release video and member arrays must match CURRENT producer bounds and visibility before R2 IO", async () => {
+  const id = "evt_release_shape";
+  const video = (i, members = []) => ({
+    id: "video_" + i, title: "Video " + i, visibility_status: "public", members,
+  });
+  const member = (i) => ({ name: "Member " + i, order_index: i });
+  const videoReason = /event release videos are invalid or over budget/;
+  const memberReason = /event release member rows are invalid or over budget/;
+  const visibilityReason = /event release nested visibility mismatch/;
+  const videoIdentityReason = /event release video identity mismatch/;
+  const memberIdentityReason = /event release member identity mismatch/;
+  const invalid = [
+    ["missing videos", undefined, videoReason],
+    ["null videos", null, videoReason],
+    ["object videos", {}, videoReason],
+    ["string videos", "not-an-array", videoReason],
+    ["over video cap", Array.from({ length: EVENT_RELEASE_MAX_VIDEOS + 1 }, (_, i) => video(i)), videoReason],
+    ["missing members", [{ id: "video_0", title: "Video 0", visibility_status: "public" }], memberReason],
+    ...[null, {}, "not-an-array", 42].map((members) => ["invalid members", [video(0, members)], memberReason]),
+    ...[null, 42, "member", [], false].map((row) => ["invalid member row", [video(0, [member(0), row])], memberReason]),
+    ["over member cap", [video(0, Array.from({ length: EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO + 1 }, (_, i) => member(i)))], memberReason],
+    ...[null, 42, "video", [], false].map((row) => ["invalid video row", [video(0), row], memberReason]),
+    ["missing video id", [{ ...video(0), id: undefined }], videoIdentityReason],
+    ["null video id", [{ ...video(0), id: null }], videoIdentityReason],
+    ["blank video id", [{ ...video(0), id: " " }], videoIdentityReason],
+    ["padded video id", [{ ...video(0), id: " video_0 " }], videoIdentityReason],
+    ["duplicate video id", [video(0), video(0)], videoIdentityReason],
+    ["missing video title", [{ ...video(0), title: undefined }], videoIdentityReason],
+    ["non-string video title", [{ ...video(0), title: null }], videoIdentityReason],
+    ["missing member name", [video(0, [{ ...member(0), name: undefined }])], memberIdentityReason],
+    ["null member name", [video(0, [{ ...member(0), name: null }])], memberIdentityReason],
+    ["blank member name", [video(0, [{ ...member(0), name: " " }])], memberIdentityReason],
+    ["padded member name", [video(0, [{ ...member(0), name: " Member 0 " }])], memberIdentityReason],
+    ...[undefined, null, "", "private", "limited", "PUBLIC", "unexpected", 1, false, {}].map((visibility_status) =>
+      ["nonpublic video visibility", [{ ...video(0), visibility_status }], visibilityReason]),
+    ...["", "private", "limited", "PUBLIC", "unexpected", 1, false, {}].map((status) =>
+      ["contradictory video status", [{ ...video(0), status }], visibilityReason]),
+    ...[0, false, "0", "1", 2, "false"].map((is_public_member) =>
+      ["nonpublic member marker", [video(0, [member(0), { ...member(1), is_public_member }])], visibilityReason]),
+  ];
+  const withVideos = (indexedIds, videos) => {
+    const data = fixture([id], indexedIds);
+    const snapshot = data.snapshots.find((item) => item.key === eventReleaseKey(id));
+    const envelope = JSON.parse(snapshot.json);
+    if (videos === undefined) delete envelope.payload.videos;
+    else envelope.payload.videos = videos;
+    snapshot.sha256 = envelope.sha256 = sha(JSON.stringify(envelope.payload));
+    snapshot.json = JSON.stringify(envelope);
+    return data;
+  };
+  const valid = [[], [video(0)], [video(0, Array.from({ length: EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO }, (_, i) => member(i)))],
+    Array.from({ length: EVENT_RELEASE_MAX_VIDEOS }, (_, i) => video(i)),
+    ...[null, "public"].map((status) => [{ ...video(0), status }]),
+    ...[undefined, null, 1, true].map((is_public_member) => [video(0, [{ ...member(0), is_public_member }])]),
+    // CURRENT preserves a blank NOT NULL video title in the producer payload; keep that legacy behavior.
+    [{ ...video(0), title: " " }],
+    [video(0, [{ ...member(0), x_user_id: null, role: null, comment: null, is_public_member: null }])],
+  ];
+  for (const indexedIds of [[id], []]) {
+    for (const [label, videos, reason] of invalid) {
+      const data = withVideos(indexedIds, videos);
+      assert.throws(() => selectApiArtifacts(data), reason, label);
+      const b = bucket();
+      b.rows.set(`events/${id}/release.v1.json`, "old release");
+      b.rows.set("events/index.json", "old index");
+      const previous = [...b.rows];
+      let reads = 0;
+      const get = b.get.bind(b);
+      b.get = async (key) => { reads += 1; return get(key); };
+      await assert.rejects(publishApiArtifacts(data, b), reason, label);
+      assert.equal(reads, 0, label + ": reject before R2 GET");
+      assert.deepEqual(b.writes, [], label + ": reject before R2 PUT");
+      assert.deepEqual([...b.rows], previous, label + ": existing bytes preserved");
+    }
+    for (const videos of valid) {
+      const data = withVideos(indexedIds, videos);
+      const selected = selectApiArtifacts(data);
+      assert.equal(selected.length, 2, "release and index remain publishable");
+      const original = JSON.parse(data.snapshots.find((item) => item.key === eventReleaseKey(id)).json).payload;
+      assert.equal(selected[0].body, JSON.stringify(original), "preserve exact release payload bytes");
+      const b = bucket();
+      const report = await publishApiArtifacts(data, b);
+      assert.equal(report.verified, 2);
+      assert.equal(report.puts, 2);
+      assert.equal(b.rows.get(`events/${id}/release.v1.json`), selected[0].body);
+      assert.equal(b.writes.at(-1), "events/index.json", "index remains last");
+      assert.equal((await publishApiArtifacts(data, b)).puts, 0);
+      assert.equal(b.writes.length, 2);
+    }
+  }
+});
 test("SEC-752: manifest-listed off-index public detail requires an authentic unblocked snapshot before R2 IO", async () => {
   const id = "evt_half_period";
   const detailKey = eventDetailKey(id);
@@ -150,6 +244,56 @@ test("SEC-752: manifest-listed off-index public detail requires an authentic unb
     await assert.rejects(publishApiArtifacts(data, b), /api artifact publish:/, label);
     assert.equal(reads, 0, label + ": reject before remote GET");
     assert.equal(writes, 0, label + ": reject before remote PUT");
+  }
+});
+
+test("MIG-0666: authentic envelope must contain the matching public event payload before R2 IO", async () => {
+  for (const id of ["index", "Index", "__proto__", "_legacy_event", "-legacy-event", "evt_a"]) {
+    const offIndex = "off_index";
+    const data = fixture([id, offIndex], [id]);
+    const good = bucket();
+    const goodReport = await publishApiArtifacts(data, good);
+    assert.equal(goodReport.verified, 3);
+    assert.equal(good.writes.at(-1), "events/index.json");
+    assert.equal((await publishApiArtifacts(data, good)).skipped, 3);
+    for (const target of [id, offIndex]) {
+      for (const kind of ["detail", "release"]) {
+        const key = kind === "detail" ? eventDetailKey(target) : eventReleaseKey(target);
+        const other = target === id ? offIndex : id;
+        const cases = [
+          ["index payload", () => ({ items: [{ id: target }] })],
+          ["different event", p => ({ ...p, event: { ...p.event, id: other } })],
+          ["case mismatch", p => ({ ...p, event: { ...p.event, id: target.toUpperCase() === target ? target.toLowerCase() : target.toUpperCase() } })],
+          ["private event", p => ({ ...p, event: { ...p.event, visibility_status: "private" } })],
+          ["missing visibility", p => ({ ...p, event: { ...p.event, visibility_status: undefined } })],
+          ["empty title", p => ({ ...p, event: { ...p.event, title: "" } })],
+          ["missing event", p => ({ ...p, event: null })],
+          ["null payload", () => null],
+          ["array payload", p => [p]],
+          ...(kind === "release" ? [
+            ["wrong release schema", p => ({ ...p, schema_version: 2 })],
+            ["missing release schema", p => ({ ...p, schema_version: undefined })],
+          ] : []),
+        ];
+        for (const [label, mutate] of cases) {
+          const copy = structuredClone(data);
+          const snapshot = copy.snapshots.find(s => s.key === key);
+          const envelope = JSON.parse(snapshot.json);
+          envelope.payload = mutate(envelope.payload);
+          snapshot.sha256 = envelope.sha256 = sha(JSON.stringify(envelope.payload));
+          snapshot.json = JSON.stringify(envelope);
+          const reason = /event payload identity, visibility or schema mismatch/;
+          assert.throws(() => selectApiArtifacts(copy), reason, key + " " + label);
+          const b = bucket();
+          let reads = 0, writes = 0;
+          b.get = async () => { reads++; return null; };
+          b.put = async () => { writes++; };
+          await assert.rejects(publishApiArtifacts(copy, b), reason);
+          assert.equal(reads, 0, label + ": reject before GET");
+          assert.equal(writes, 0, label + ": reject before PUT");
+        }
+      }
+    }
   }
 });
 
@@ -228,7 +372,10 @@ test("SEC-752: verified detail bodies are excluded from published artifacts and 
   for (const id of ids) {
     const key = eventDetailKey(id);
     const snapshot = data.snapshots.find((item) => item.key === key);
-    const payload = { id, public: true, detailOnlyText: detailPadding };
+    const payload = {
+      event: { id, title: "Event " + id, visibility_status: "public" },
+      detailOnlyText: detailPadding,
+    };
     const body = JSON.stringify(payload);
     totalDetailBytes += Buffer.byteLength(body, "utf8");
     snapshot.sha256 = sha(body);
@@ -351,7 +498,7 @@ test("SEC-708 P1-A: a public half-period event may have a release but no index i
   const b = bucket();
   const report = await publishApiArtifacts(data, b);
   assert.equal(report.verified, 3);
-  assert.deepEqual(JSON.parse(b.rows.get("events/index.json")).items, [{ id: "evt_valid" }]);
+  assert.deepEqual(JSON.parse(b.rows.get("events/index.json")).items, [publicRow("evt_valid")]);
   assert.ok(b.rows.has("events/evt_half_period/release.v1.json"));
 });
 
@@ -410,16 +557,364 @@ test("SEC-708: leading underscore/hyphen legacy event IDs survive producer and p
   for (const id of ids) {
     assert.ok(b.rows.has("events/" + id + "/release.v1.json"), id + ": release remains reachable");
   }
-  assert.deepEqual(JSON.parse(b.rows.get("events/index.json")).items, ids.map(id => ({ id })));
+  assert.deepEqual(JSON.parse(b.rows.get("events/index.json")).items, ids.map(publicRow));
 });
 
-test("MIG-0666: remote oversized object is refused without any write", async () => {
-  const b = bucket(), data = fixture([]);
-  b.get = async () => ({ size: 2 * 1024 * 1024 + 1, text: async () => "x" });
-  await assert.rejects(publishApiArtifacts(data, b), /remote object exceeds comparison budget/);
+test("MIG-0666: invalid remote size rejects without reading or waiting for body disposal", async () => {
+  const data = fixture();
+  const key = "events/evt_a/release.v1.json";
+  for (const readback of [false, true]) {
+    for (const size of [2 * 1024 * 1024 + 1, -1, NaN, Infinity, 1.5, "2"]) {
+      for (const rejectCancel of [false, true]) {
+        let pulls = 0, cancelCalls = 0, settleCancel;
+        const cancellation = new Promise((resolve, reject) => {
+          settleCancel = () => rejectCancel ? reject(new Error("synthetic cancellation failure")) : resolve();
+        });
+        const body = new ReadableStream({
+          pull() { pulls++; },
+          cancel() { cancelCalls++; return cancellation; },
+        }, { highWaterMark: 0 });
+        const gets = [], puts = [];
+        const b = {
+          async get(name) {
+            gets.push(name);
+            return readback && gets.length === 1 ? null : { size, body };
+          },
+          async put(name) { puts.push(name); },
+        };
+        const pending = Symbol("pending cancellation");
+        const result = publishApiArtifacts(data, b).then(() => null, error => error);
+        try {
+          const outcome = await Promise.race([result, new Promise(resolve => setImmediate(() => resolve(pending)))]);
+          assert.ok(outcome instanceof Error, "size rejection must not wait for cancellation settlement");
+          assert.match(outcome.message, /remote object exceeds comparison budget/);
+          assert.equal(pulls, 0);
+          assert.equal(cancelCalls, 1);
+          assert.equal(body.locked, false);
+          assert.deepEqual(gets, readback ? [key, key] : [key]);
+          assert.deepEqual(puts, readback ? [key] : []);
+        } finally {
+          // Settle only if requested: rejecting an unused synthetic promise would be unhandled on the old code.
+          if (cancelCalls) settleCancel();
+          await result;
+        }
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    }
+    for (const receipt of [
+      { size: -1, get body() { throw new Error("body unavailable"); } },
+      { size: -1, body: { cancel() { throw new Error("synthetic synchronous cancellation failure"); } } },
+      { size: -1, body: undefined },
+    ]) {
+      const gets = [], puts = [];
+      const b = {
+        async get(name) {
+          gets.push(name);
+          return readback && gets.length === 1 ? null : receipt;
+        },
+        async put(name) { puts.push(name); },
+      };
+      await assert.rejects(publishApiArtifacts(data, b), /remote object exceeds comparison budget/);
+      assert.deepEqual(gets, readback ? [key, key] : [key]);
+      assert.deepEqual(puts, readback ? [key] : []);
+    }
+  }
+});
+
+
+test("MIG-0666: raw byte readback rejects decoded-text collisions and bounds streamed receipts", async () => {
+  const data = fixture(["evt_a"]);
+  const key = "events/evt_a/release.v1.json";
+  for (const snapshot of data.snapshots) {
+    if (![eventDetailKey("evt_a"), eventReleaseKey("evt_a")].includes(snapshot.key)) continue;
+    const envelope = JSON.parse(snapshot.json);
+    envelope.payload.event.title = "Event \uFFFD \uFFFD";
+    snapshot.sha256 = envelope.sha256 = sha(JSON.stringify(envelope.payload));
+    snapshot.json = JSON.stringify(envelope);
+  }
+  const valid = Buffer.from(selectApiArtifacts(data).find(item => item.key === key).body);
+  const replacement = Buffer.from("\uFFFD");
+  const first = valid.indexOf(replacement);
+  const second = valid.indexOf(replacement, first + replacement.length);
+  const corrupt = Buffer.concat([
+    Buffer.from([0xef, 0xbb, 0xbf]), valid.subarray(0, first),
+    Buffer.from([0xff]), valid.subarray(first + replacement.length, second),
+    Buffer.from([0xe2, 0x82]), valid.subarray(second + replacement.length),
+  ]);
+  assert.equal(corrupt.length, valid.length);
+  assert.equal(await new Response(corrupt).text(), valid.toString("utf8"));
+  assert.notEqual(sha(corrupt), sha(valid));
+  for (const bytes of [corrupt, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), valid])]) {
+    const b = bucket();
+    await publishApiArtifacts(data, b);
+    b.rows.set(key, bytes);
+    const before = b.writes.length;
+    const report = await publishApiArtifacts(data, b);
+    assert.deepEqual([report.puts, report.skipped, report.retries], [1, 1, 0]);
+    assert.deepEqual(b.writes.slice(before), [key]);
+    assert.deepEqual(Buffer.from(b.rows.get(key)), valid);
+    assert.equal((await publishApiArtifacts(data, b)).skipped, 2);
+  }
+  const failed = bucket();
+  await publishApiArtifacts(data, failed);
+  const previousIndex = failed.rows.get("events/index.json");
+  const originalGet = failed.get.bind(failed);
+  failed.get = async name => name === key
+    ? { body: new Response(corrupt).body }
+    : originalGet(name);
+  const before = failed.writes.length;
+  await assert.rejects(publishApiArtifacts(data, failed), /readback integrity failed after 3 retries/);
+  assert.deepEqual(failed.writes.slice(before), [key, key, key, key]);
+  assert.equal(failed.rows.get("events/index.json"), previousIndex);
+
+  const max = 2 * 1024 * 1024;
+  for (const size of [undefined, 0, max]) {
+    const b = bucket();
+    let canceled = 0;
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(max));
+        controller.enqueue(new Uint8Array(1));
+      },
+      cancel() { canceled++; },
+    });
+    b.get = async () => ({ size, body });
+    await assert.rejects(publishApiArtifacts(data, b), /remote object exceeds comparison budget/);
+    assert.equal(canceled, 1);
+    assert.equal(body.locked, false);
+    assert.equal(b.writes.length, 0);
+  }
+  // An injected JS adapter can violate the TS stream type. Reject before
+  // hashing strings (which Node accepts) or other non-byte views.
+  const text = valid.toString("utf8");
+  const invalidChunks = [
+    [text], [valid.subarray(0, 1), text.slice(1)], ["", valid],
+    [new DataView(valid.buffer, valid.byteOffset, valid.byteLength)],
+    [Array.from(valid)], ["x".repeat(max + 1)],
+  ];
+  const validChunks = [[valid], [new Uint8Array(valid)], [new Uint8Array(0), valid.subarray(0, 1), valid.subarray(1)]];
+  for (const [chunks, reject] of [
+    ...invalidChunks.map(chunks => [chunks, true]),
+    ...validChunks.map(chunks => [chunks, false]),
+  ]) {
+    for (const size of [undefined, valid.length]) {
+      const b = bucket();
+      await publishApiArtifacts(data, b);
+      const before = b.writes.length;
+      let at = 0, canceled = 0, reads = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (at === chunks.length) controller.close();
+          else controller.enqueue(chunks[at++]);
+        },
+        cancel() { canceled++; },
+      }, { highWaterMark: 0 });
+      const get = b.get.bind(b);
+      b.get = async name => {
+        reads++;
+        return name === key ? { size, body } : get(name);
+      };
+      if (reject) {
+        await assert.rejects(publishApiArtifacts(data, b), /invalid remote byte chunk/);
+        assert.equal(reads, 1, "no index read after malformed release");
+        assert.equal(canceled, 1);
+      } else {
+        assert.equal((await publishApiArtifacts(data, b)).skipped, 2);
+        assert.equal(reads, 2);
+        assert.equal(canceled, 0);
+      }
+      assert.equal(body.locked, false);
+      assert.equal(b.writes.length, before, "no write for verified bytes or malformed receipts");
+    }
+  }
+  const b = bucket();
+  const body = new Response(valid).body;
+  b.get = async () => ({ size: valid.length - 1, body });
+  await assert.rejects(publishApiArtifacts(data, b), /remote object size mismatch/);
+  assert.equal(body.locked, false);
   assert.equal(b.writes.length, 0);
 });
 
+test("MIG-0666: stalled cancellation cannot delay terminal comparison or readback rejection", async () => {
+  const data = fixture();
+  const key = "events/evt_a/release.v1.json";
+  for (const readback of [false, true]) {
+    for (const invalidChunk of [false, true]) {
+      for (const rejectCancel of [false, true]) {
+        let settleCancel;
+        let cancelCalls = 0;
+        const cancellation = new Promise((resolve, reject) => {
+          settleCancel = () => rejectCancel ? reject(new Error("synthetic cancellation failure")) : resolve();
+        });
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(invalidChunk ? "not bytes" : new Uint8Array(2 * 1024 * 1024 + 1));
+          },
+          cancel() { cancelCalls++; return cancellation; },
+        });
+        const gets = [], puts = [];
+        const b = {
+          async get(name) {
+            gets.push(name);
+            return readback && gets.length === 1 ? null : { body };
+          },
+          async put(name) { puts.push(name); },
+        };
+        const pending = Symbol("pending cancellation");
+        const result = publishApiArtifacts(data, b).then(() => null, error => error);
+        try {
+          const outcome = await Promise.race([result, new Promise(resolve => setImmediate(() => resolve(pending)))]);
+          assert.equal(cancelCalls, 1);
+          assert.ok(outcome instanceof Error, "terminal rejection must not wait for cancellation settlement");
+          assert.match(outcome.message, invalidChunk ? /invalid remote byte chunk/ : /remote object exceeds comparison budget/);
+          assert.equal(body.locked, false);
+          assert.deepEqual(gets, readback ? [key, key] : [key]);
+          assert.deepEqual(puts, readback ? [key] : []);
+        } finally {
+          settleCancel();
+          await result;
+        }
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    }
+  }
+});
+
+test("MIG-0666: public index rows must survive CURRENT identity and visibility admission before R2 IO", async () => {
+  function withRow(row) {
+    const data = fixture(["evt_a"]);
+    const snapshot = data.snapshots.find(s => s.key === EVENT_INDEX_KEY);
+    const envelope = JSON.parse(snapshot.json);
+    envelope.payload.items = [row];
+    snapshot.sha256 = envelope.sha256 = sha(JSON.stringify(envelope.payload));
+    snapshot.json = JSON.stringify(envelope);
+    return data;
+  }
+  for (const title of ["Event", "  Event  ", "\u65e5\u672c\u8a9e", "0"]) {
+    const row = { ...publicRow("evt_a"), title };
+    const data = withRow(row);
+    const b = bucket();
+    assert.deepEqual(JSON.parse(selectApiArtifacts(data).at(-1).body).items, [row]);
+    assert.equal((await publishApiArtifacts(data, b)).verified, 2);
+    assert.equal(b.writes.at(-1), "events/index.json");
+    assert.equal((await publishApiArtifacts(data, b)).skipped, 2);
+    assert.equal(b.writes.length, 2);
+  }
+  for (const [label, row] of [
+    ["missing title", { id: "evt_a", visibility_status: "public" }],
+    ["blank title", { ...publicRow("evt_a"), title: " \t\u3000" }],
+    ["null title", { ...publicRow("evt_a"), title: null }],
+    ["numeric title", { ...publicRow("evt_a"), title: 123 }],
+    ["missing visibility", { id: "evt_a", title: "Event" }],
+    ["null visibility", { ...publicRow("evt_a"), visibility_status: null }],
+    ["private visibility", { ...publicRow("evt_a"), visibility_status: "private" }],
+  ]) {
+    const data = withRow(row);
+    const b = bucket();
+    let reads = 0, writes = 0;
+    b.get = async () => { reads++; return null; };
+    b.put = async () => { writes++; };
+    assert.throws(() => selectApiArtifacts(data), /invalid, duplicate or nonpublic event index entry/, label);
+    await assert.rejects(publishApiArtifacts(data, b), /invalid, duplicate or nonpublic event index entry/, label);
+    assert.equal(reads, 0, label + ": reject before GET");
+    assert.equal(writes, 0, label + ": reject before PUT");
+  }
+});
+
+test("MIG-0666: event group references require verified public releases before R2 IO", async () => {
+  function withGroups(groups, ids = ["index", "Index", "off_index"]) {
+    const data = fixture(ids, ["index"]);
+    const snapshot = data.snapshots.find(s => s.key === EVENT_INDEX_KEY);
+    const envelope = JSON.parse(snapshot.json);
+    envelope.payload.group_sections = groups;
+    snapshot.sha256 = envelope.sha256 = sha(JSON.stringify(envelope.payload));
+    snapshot.json = JSON.stringify(envelope);
+    return data;
+  }
+  const group = (events, extra = {}) => ({ id: "group", slug: "group", name: "Group", events, ...extra });
+  const valid = [
+    [], [group([])], [group([publicRow("off_index")])],
+    [group([publicRow("index"), publicRow("Index"), publicRow("off_index")]),
+      group([publicRow("off_index")], { id: "other", slug: "other", visibility_status: "public" })],
+    [group([publicRow("off_index")], { visibility_status: null })],
+    // Legacy source rows can have blank group identity. Readers omit those
+    // groups; the publisher must not abort unrelated valid artifacts.
+    ...["id", "slug", "name"].flatMap(field => ["", " ", "\t", "\u3000"].map(value => [
+      group([publicRow("off_index")], { [field]: value }),
+      group([publicRow("index")], { id: "companion", slug: "companion", name: "Companion" }),
+    ])),
+  ];
+  for (const groups of valid) {
+    const data = withGroups(groups);
+    const b = bucket();
+    const selected = selectApiArtifacts(data);
+    assert.equal(selected.length, 4);
+    assert.equal(selected.at(-1).key, "events/index.json");
+    assert.deepEqual(JSON.parse(selected.at(-1).body).group_sections, groups);
+    assert.equal((await publishApiArtifacts(data, b)).verified, 4);
+    assert.equal(b.writes.at(-1), "events/index.json");
+    assert.equal((await publishApiArtifacts(data, b)).skipped, 4);
+  }
+  const invalid = [
+    ["unknown release", [group([publicRow("missing")])]],
+    ["case mismatch", [group([publicRow("INDEX")])]],
+    ["unsafe ID", [group([publicRow("evt/unsafe")])]],
+    ["private event", [group([{ ...publicRow("index"), visibility_status: "private" }])]],
+    ["absent event visibility", [group([{ id: "index", title: "Event index" }])]],
+    ["null event visibility", [group([{ ...publicRow("index"), visibility_status: null }])]],
+    ["missing member title", [group([{ id: "index", visibility_status: "public" }])]],
+    ["blank member title", [group([{ ...publicRow("index"), title: " " }])]],
+    ["non-string member title", [group([{ ...publicRow("index"), title: 1 }])]],
+    ["private group", [group([publicRow("index")], { visibility_status: "private" })]],
+    ["null group", [null]],
+    ["non-array groups", {}],
+    ["missing events", [{ id: "group", slug: "group", name: "Group" }]],
+    ["non-array events", [group({})]],
+    ["null event", [group([null])]],
+    ["non-string ID", [group([{ ...publicRow("index"), id: 1 }])]],
+  ];
+  for (const [label, groups] of invalid) {
+    const data = withGroups(groups);
+    const b = bucket();
+    let reads = 0, writes = 0;
+    b.get = async () => { reads++; return null; };
+    b.put = async () => { writes++; };
+    assert.throws(() => selectApiArtifacts(data), /invalid event group/, label);
+    await assert.rejects(publishApiArtifacts(data, b), /invalid event group/, label);
+    assert.equal(reads, 0, label + ": reject before GET");
+    assert.equal(writes, 0, label + ": reject before PUT");
+  }
+  const boundaryIds = ["index", "Index", "off_index", ...Array.from({ length: 18 }, (_, i) => `evt_${i}`)];
+  const makeGroups = (count, members) => Array.from({ length: count }, (_, i) =>
+    group(boundaryIds.slice(0, members).map(publicRow), { id: `g_${i}`, slug: `g_${i}` }));
+  const atLimit = makeGroups(50, 20);
+  const limitData = withGroups(atLimit, boundaryIds);
+  const limitBucket = bucket();
+  const limitArtifacts = selectApiArtifacts(limitData);
+  const indexSnapshot = JSON.parse(limitData.snapshots.find(s => s.key === EVENT_INDEX_KEY).json);
+  assert.equal(limitArtifacts.length, boundaryIds.length + 1);
+  assert.equal(limitArtifacts.at(-1).body, JSON.stringify(indexSnapshot.payload));
+  assert.equal((await publishApiArtifacts(limitData, limitBucket)).verified, boundaryIds.length + 1);
+  assert.equal(limitBucket.writes.at(-1), "events/index.json");
+  assert.equal((await publishApiArtifacts(limitData, limitBucket)).skipped, boundaryIds.length + 1);
+  assert.equal(limitBucket.writes.length, boundaryIds.length + 1);
+  for (const [label, groups] of [
+    ["51 groups", makeGroups(51, 0)],
+    ["21 members", makeGroups(1, 21)],
+    ["1020 references", makeGroups(51, 20)],
+    ["duplicate within a group", [group([publicRow("index"), publicRow("index")])]],
+  ]) {
+    const data = withGroups(groups, boundaryIds);
+    const b = bucket();
+    let reads = 0, writes = 0;
+    b.get = async () => { reads++; return null; };
+    b.put = async () => { writes++; };
+    assert.throws(() => selectApiArtifacts(data), /invalid event group/, label);
+    await assert.rejects(publishApiArtifacts(data, b), /invalid event group/, label);
+    assert.equal(reads, 0, label + ": reject before GET");
+    assert.equal(writes, 0, label + ": reject before PUT");
+  }
+});
 
 test("MIG-0666 build wiring: publish opt-in requires explicit bucket; default build makes zero R2 writes", async () => {
   const { buildPublicSite } = await import("./buildPublicSite.ts");
