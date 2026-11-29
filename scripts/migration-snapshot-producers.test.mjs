@@ -937,8 +937,14 @@ test("MIG-0509 regression: 5001 public video rows abort the D1 mirror build befo
       assert.ok(isReadOnlyStatement(sql), "D1 REST must receive only read-only SQL");
       assert.doesNotMatch(sql, /static_artifacts|static_rebuild_queue/i);
       assert.ok(Array.isArray(params) && params.length <= 100);
-      requests.push({ sql, params: [...params] });
       const results = sqlite.prepare(sql).all(...params);
+      requests.push({
+        sql,
+        params: [...params],
+        rowCount: results.length,
+        firstRowid: results[0]?.__rid ?? null,
+        lastRowid: results.at(-1)?.__rid ?? null,
+      });
       return new Response(JSON.stringify({ success: true, result: [{ success: true, results }] }), { status: 200 });
     };
     const trendingFile = path.join(root, "trending.json");
@@ -979,11 +985,40 @@ test("MIG-0509 regression: 5001 public video rows abort the D1 mirror build befo
     assert.ok(requests.length > 0 && requests.length <= 200, "actual D1 REST dispatches remain within the 200-read budget");
     assert.ok(requests.every(({ params }) => params.length <= 100), "every D1 REST request stays within the bind limit");
     assert.ok(requests.every(({ sql }) => isReadOnlyStatement(sql)));
-    const videoMirrorReads = requests.filter(({ sql }) => {
-      const lower = sql.toLowerCase();
-      return lower.includes("from videos") || lower.includes('from "videos"');
-    });
-    assert.ok(videoMirrorReads.length > 1, "the 5001-row source inventory must cross multiple mirror pages");
+    // The mirrored table contains private rows too; prove every source row was copied,
+    // and that the default 300-row keyset pages form one complete decimal-text cursor chain.
+    const videoMirrorPages = requests.filter(({ sql }) =>
+      sql.includes('AS "__rid"') && sql.includes('FROM "videos" AS "mirror_source"'));
+    const allVideoRows = sqlite.prepare("SELECT COUNT(*) AS n FROM videos").get().n;
+    assert.ok(allVideoRows >= 5001, "the mirror includes at least the 5001 public video rows");
+    const expectedPageSizes = Array.from({ length: Math.floor(allVideoRows / 300) }, () => 300);
+    expectedPageSizes.push(allVideoRows % 300);
+    assert.deepEqual(videoMirrorPages.map((page) => page.rowCount), expectedPageSizes,
+      "every video row is returned in ordered 300-row pages, including the final partial or empty receipt");
+    assert.equal(videoMirrorPages.reduce((sum, page) => sum + page.rowCount, 0), allVideoRows,
+      "the mirror receipt accounts for every source video row");
+    assert.ok(videoMirrorPages.every((page) => page.params.length === 2 && page.params[1] === 300),
+      "every video mirror page uses the default size and exactly two cursor binds");
+    assert.equal(videoMirrorPages[0].params[0], "-9223372036854775808",
+      "the first video page includes the full signed-64-bit rowid domain");
+    for (let i = 0; i < videoMirrorPages.length; i += 1) {
+      const page = videoMirrorPages[i];
+      if (page.rowCount === 0) {
+        assert.equal(page.firstRowid, null);
+        assert.equal(page.lastRowid, null);
+      } else {
+        assert.equal(typeof page.firstRowid, "string");
+        assert.equal(typeof page.lastRowid, "string");
+        assert.ok(BigInt(page.lastRowid) >= BigInt(page.firstRowid));
+      }
+      if (i > 0) {
+        assert.equal(page.params[0], videoMirrorPages[i - 1].lastRowid,
+          "each continuation starts strictly after the preceding page's last decimal rowid");
+        if (page.rowCount > 0) {
+          assert.ok(BigInt(page.firstRowid) > BigInt(videoMirrorPages[i - 1].lastRowid));
+        }
+      }
+    }
     assert.equal(urls.some(url => url.includes("/r2/buckets/")), false, "trending-file input performs no R2 GET");
     assert.deepEqual([commands, gets, puts], [0, 0, 0], "overflow aborts before build commands or API artifact I/O");
     assert.equal(manifestWritten, false, "overflow must fail before writing a manifest");
