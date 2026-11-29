@@ -587,7 +587,14 @@ export function openD1HttpReader(options: {
         errors?: { code?: number; message?: string }[];
       } | null;
       const first = body?.result?.[0];
-      if (!response.ok || !body?.success || !first?.success || !Array.isArray(first.results)) {
+      // The fixed CLI submits exactly one statement. Do not publish from a
+      // truthy-but-nonboolean success flag or an ambiguous multi-result receipt.
+      // Leave the generic reader's legacy envelope behavior unchanged.
+      const invalidFixedReceipt = fixedEventsIndex && (
+        body?.success !== true || !Array.isArray(body.result) ||
+        body.result.length !== 1 || first?.success !== true
+      );
+      if (!response.ok || !body?.success || !first?.success || !Array.isArray(first.results) || invalidFixedReceipt) {
         // Cloudflare errors are untrusted JSON. A malformed error collection
         // must still report a controlled D1 API failure, not throw TypeError.
         // Limit work on untrusted error arrays, not just the final message:
