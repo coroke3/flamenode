@@ -86,18 +86,23 @@ function mergeCandidateAdditions(
   latest: PublicVisibilityBlockedEntitiesManifest,
   candidate: PublicVisibilityBlockedEntitiesManifest,
 ): PublicVisibilityBlockedEntitiesManifest {
-  const byEntity = new Map(
-    latest.entities.map((entry) => [entityKey(entry), entry]),
-  );
+  // Keep every already-committed row, including legacy duplicate keys with
+  // different tokens. Collapsing them would erase another writer's fence and
+  // let a later release bypass the conflicting-token guard.
+  const entities = [...latest.entities];
+  const keys = new Set(latest.entities.map(entityKey));
   for (const entry of candidate.entities) {
     const key = entityKey(entry);
-    if (!byEntity.has(key)) byEntity.set(key, entry);
+    if (!keys.has(key)) {
+      keys.add(key);
+      entities.push(entry);
+    }
   }
   return {
     ...latest,
     revision: Math.max(latest.revision, candidate.revision) + 1,
     generated_at: Math.max(latest.generated_at, candidate.generated_at),
-    entities: [...byEntity.values()],
+    entities,
   };
 }
 
@@ -117,6 +122,11 @@ export async function putVisibilityManifestWithCas(
     latest: PublicVisibilityBlockedEntitiesManifest,
   ) => PublicVisibilityBlockedEntitiesManifest,
 ): Promise<void> {
+  // An invalid CAS token must never be interpreted as an unconditional PUT.
+  if (ifMatchEtag !== undefined && ifMatchEtag !== null &&
+      (typeof ifMatchEtag !== "string" || ifMatchEtag.trim().length === 0)) {
+    throw new Error("public_visibility_manifest_precondition_failed");
+  }
   let candidate = manifest;
   let condition = ifMatchEtag;
   let lastError: unknown;
@@ -129,7 +139,7 @@ export async function putVisibilityManifestWithCas(
       const putOptions: VisibilityManifestPutOptions = {
         httpMetadata: { cacheControl: "no-store" },
       };
-      if (condition) {
+      if (typeof condition === "string") {
         putOptions.onlyIf = { etagMatches: condition };
       } else if (condition === null) {
         // HTTP If-None-Match: * is the R2 create-if-absent condition. A
@@ -149,7 +159,7 @@ export async function putVisibilityManifestWithCas(
         throw new Error("public_visibility_manifest_precondition_failed");
       }
       const latest = await readVisibilityManifestObject(bucket);
-      if (!latest.etag) {
+      if (typeof latest.etag !== "string" || latest.etag.trim().length === 0) {
         throw new Error("public_visibility_manifest_precondition_failed");
       }
       // The create-if-absent merge is what makes concurrent first upserts
