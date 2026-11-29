@@ -275,6 +275,8 @@ export function filterPublicArtifactPayload<T>(
       // not conceal an oversized list, malformed row or duplicate video ID.
       // Keep the raw rows below: normalization drops optional visibility flags.
       if (!normalizeStaticEventPlaylist(root)) return null;
+      // Off/observe intentionally supply no enforcement context; preserve their historical no-op behavior.
+      if (!context) return payload;
       const eventId = typeof root.event_id === "string" ? root.event_id.trim() : "";
       if (eventId && context?.blockedEventIds.has(eventId)) return null;
       return withFilteredRows(root, ["items"], (row) =>
