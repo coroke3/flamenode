@@ -349,6 +349,7 @@ adminOpsRoutes.get("/health", async (c) => {
               WHERE status = 'processing' AND processing_started_at IS NOT NULL AND processing_started_at < ?1
               ORDER BY processing_started_at LIMIT 10
            )
+           ORDER BY sample_order
            LIMIT 5
          )
          UNION ALL
@@ -364,6 +365,7 @@ adminOpsRoutes.get("/health", async (c) => {
               WHERE status = 'failed'
               ORDER BY created_at DESC LIMIT 10
            )
+           ORDER BY sample_order
            LIMIT 5
          )
          UNION ALL
@@ -379,6 +381,7 @@ adminOpsRoutes.get("/health", async (c) => {
               WHERE status = 'open' AND due_at IS NOT NULL AND due_at < ?2
               ORDER BY due_at LIMIT 10
            )
+           ORDER BY sample_order
            LIMIT 5
          )
          UNION ALL
@@ -400,6 +403,7 @@ adminOpsRoutes.get("/health", async (c) => {
               WHERE request_type = 'merge' AND status = 'pending' AND requested_at < ?3
               ORDER BY requested_at LIMIT 10
            )
+           ORDER BY sample_order
            LIMIT 5
          )
        ), sample_summary AS MATERIALIZED (
