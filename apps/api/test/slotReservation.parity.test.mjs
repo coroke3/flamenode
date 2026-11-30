@@ -1386,7 +1386,7 @@ if (runUnderRootTsx(import.meta.url)) {
         if (scenario.pendingChange) {
           assert.equal(fired(), true, label);
           checked();
-          const countReads = trace.filter(entry => entry.sql.includes("AS reservation_count"));
+          const countReads = trace.filter(entry => typeof entry.sql === "string" && entry.sql.includes("AS reservation_count"));
           const expectedCountReads = scenario.success || scenario.fallbackFault ? 1 : 2;
           assert.equal(countReads.length, expectedCountReads, label);
           for (const entry of countReads) {
