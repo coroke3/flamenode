@@ -10,6 +10,7 @@ import { adminReadJsonBody } from "./jsonBody.ts";
 const MAX_VIDEO_MEMBERS = 100;
 const MAX_MEMBER_ID_JSON_CHUNK_BYTES = 64 * 1024;
 const MAX_MEMBER_ID_JSON_CHUNKS = 99; // one of the 100 D1 binds is reserved for videoId
+const MAX_MEMBER_ID_JSON_GROUP_BYTES = 1_999_000; // 1,000 bytes below D1's 2,000,000-byte string limit
 const MEMBER_ID_JSON_SLICE_CODE_UNITS = 8192;
 
 interface SnapshotRow {
@@ -56,25 +57,39 @@ const firstSql = `WITH params AS (SELECT ? AS video_id), chosenIds AS MATERIALIZ
 // response is returned; no unbounded member-ID JSON is sent as a D1 bind.
 // Keep CURRENT's provider-decoded ID semantics. JSON fragments are reconstructed
 // from bounded D1 bind chunks; never compare raw SQLite TEXT against decoded IDs.
-function finalSqlForMemberIds(chunkCount: number): string {
-  if (!Number.isInteger(chunkCount) || chunkCount < 1 || chunkCount > MAX_MEMBER_ID_JSON_CHUNKS) {
+function finalSqlForMemberIds(groupChunkCounts: readonly number[]): string {
+  const totalChunks = groupChunkCounts.reduce((total, count) => total + count, 0);
+  if (
+    groupChunkCounts.length < 1 ||
+    groupChunkCounts.some((count) => !Number.isInteger(count) || count < 1) ||
+    totalChunks > MAX_MEMBER_ID_JSON_CHUNKS
+  ) {
     throw new Error("member_ids_too_large");
   }
-  const idsJsonParts = Array.from({ length: chunkCount }, () => "?").join(" || ");
-  return `WITH params AS (SELECT ? AS video_id, (${idsJsonParts}) AS ids_json), ${chosen} ${metadata}
-  UNION ALL
-  SELECT 2,c.id,c.chapter_label,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,c.chapter_time,c.note
-  FROM video_chapters c WHERE c.video_id=(SELECT video_id FROM params)
-    AND EXISTS (SELECT 1 FROM videos WHERE id=(SELECT video_id FROM params))
-    AND (SELECT count(*) FROM chosen)<=${MAX_VIDEO_MEMBERS}
-    AND EXISTS (SELECT 1 FROM json_each((SELECT ids_json FROM params)) m
-      WHERE instr(c.id,CAST(m.value AS TEXT)||':member:')=1
-         OR instr(c.id,CAST(m.value AS TEXT)||':legacy:')=1)
-  ORDER BY k,order_index,chapter_time,id`;
+  const groupRows = groupChunkCounts.map((count) => {
+    const parts = Array.from({ length: count }, () => "?").join(" || ");
+    return "(" + parts + ")";
+  }).join(", ");
+  return [
+    "WITH params AS (SELECT ? AS video_id),",
+    "member_id_json_groups(payload) AS (VALUES " + groupRows + "),",
+    "member_ids AS MATERIALIZED (",
+    "  SELECT CAST(member.value AS TEXT) AS id",
+    "  FROM member_id_json_groups AS group_row, json_each(group_row.payload) AS member",
+    "),",
+    chosen,
+    metadata,
+    "UNION ALL",
+    "SELECT 2,c.id,c.chapter_label,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,c.chapter_time,c.note",
+    "FROM video_chapters c WHERE c.video_id=(SELECT video_id FROM params)",
+    "  AND EXISTS (SELECT 1 FROM videos WHERE id=(SELECT video_id FROM params))",
+    "  AND (SELECT count(*) FROM chosen)<=" + MAX_VIDEO_MEMBERS,
+    "  AND EXISTS (SELECT 1 FROM member_ids m",
+    "    WHERE instr(c.id,CAST(m.id AS TEXT)||':member:')=1",
+    "       OR instr(c.id,CAST(m.id AS TEXT)||':legacy:')=1)",
+    "ORDER BY k,order_index,chapter_time,id",
+  ].join("\n");
 }
-
-
-
 function memberIds(rows: readonly IdentityRow[]): string[] {
   return rows.filter(row => row.k === 1).map(row => {
     if (typeof row.id !== "string") throw new Error("member_id_invalid");
@@ -82,9 +97,10 @@ function memberIds(rows: readonly IdentityRow[]): string[] {
   });
 }
 
-// JSON.stringify of the complete ID array can exceed D1's per-bind 64 KiB limit.
-// Serialize strings in bounded slices, then split the complete JSON at UTF-8
-// code-point boundaries. SQLite concatenates the chunks before json_each parses it.
+// D1 applies its 2,000,000-byte string limit to json_each input as well as bound values.
+// Serialize provider-decoded IDs in bounded slices, partition them into independently
+// parsed JSON arrays below that limit, then split each array into UTF-8-safe 64 KiB binds.
+// SQLite reconstructs each group separately; the aggregate ID set is never one SQL string.
 function* jsonStringFragments(value: string): Generator<string, void, unknown> {
   if (value.length <= MEMBER_ID_JSON_SLICE_CODE_UNITS) {
     yield JSON.stringify(value) ?? '""';
@@ -107,16 +123,18 @@ function* jsonStringFragments(value: string): Generator<string, void, unknown> {
   yield '"';
 }
 
-function* memberIdsJsonFragments(ids: readonly string[]): Generator<string, void, unknown> {
-  yield "[";
-  for (let index = 0; index < ids.length; index++) {
-    if (index > 0) yield ",";
-    yield* jsonStringFragments(ids[index]!);
+function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (let offset = 0; offset < value.length;) {
+    const codePoint = value.codePointAt(offset);
+    if (codePoint === undefined) throw new Error("member_ids_json_invalid");
+    bytes += codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+    offset += codePoint > 0xffff ? 2 : 1;
   }
-  yield "]";
+  return bytes;
 }
 
-function memberIdsJsonChunks(ids: readonly string[]): string[] {
+function chunkJsonFragments(fragments: Iterable<string>): string[] {
   const chunks: string[] = [];
   let chunk = "";
   let chunkBytes = 0;
@@ -130,7 +148,7 @@ function memberIdsJsonChunks(ids: readonly string[]): string[] {
     chunkBytes += bytes;
   };
 
-  for (const fragment of memberIdsJsonFragments(ids)) {
+  for (const fragment of fragments) {
     for (let offset = 0; offset < fragment.length;) {
       const codePoint = fragment.codePointAt(offset);
       if (codePoint === undefined) throw new Error("member_ids_json_invalid");
@@ -141,8 +159,50 @@ function memberIdsJsonChunks(ids: readonly string[]): string[] {
     }
   }
   if (chunk) chunks.push(chunk);
-  if (chunks.length > MAX_MEMBER_ID_JSON_CHUNKS) throw new Error("member_ids_too_large");
   return chunks;
+}
+
+function memberIdsJsonGroups(ids: readonly string[]): string[][] {
+  const encodedIds = ids.map((id) => {
+    const fragments = Array.from(jsonStringFragments(id));
+    const bytes = fragments.reduce((total, fragment) => total + utf8ByteLength(fragment), 0);
+    return { fragments, bytes };
+  });
+  const groups: Array<Array<{ fragments: string[]; bytes: number }>> = [];
+  let group: Array<{ fragments: string[]; bytes: number }> = [];
+  let groupBytes = 2; // opening and closing JSON array brackets
+  for (const encoded of encodedIds) {
+    const nextBytes = groupBytes + (group.length > 0 ? 1 : 0) + encoded.bytes;
+    if (group.length > 0 && nextBytes > MAX_MEMBER_ID_JSON_GROUP_BYTES) {
+      groups.push(group);
+      group = [];
+      groupBytes = 2;
+    }
+    const groupedBytes = groupBytes + (group.length > 0 ? 1 : 0) + encoded.bytes;
+    if (groupedBytes > MAX_MEMBER_ID_JSON_GROUP_BYTES) {
+      // One JSON-escaped ID cannot be represented within D1's string-size limit.
+      throw new Error("member_ids_too_large");
+    }
+    group.push(encoded);
+    groupBytes = groupedBytes;
+  }
+  if (group.length > 0) groups.push(group);
+  if (groups.length === 0) groups.push([]);
+
+  const chunksByGroup = groups.map((items) => {
+    function* fragments(): Generator<string, void, unknown> {
+      yield "[";
+      for (let index = 0; index < items.length; index++) {
+        if (index > 0) yield ",";
+        yield* items[index]!.fragments;
+      }
+      yield "]";
+    }
+    return chunkJsonFragments(fragments());
+  });
+  const totalChunks = chunksByGroup.reduce((total, chunks) => total + chunks.length, 0);
+  if (totalChunks > MAX_MEMBER_ID_JSON_CHUNKS) throw new Error("member_ids_too_large");
+  return chunksByGroup;
 }
 
 /** CURRENT formatMemberChapterTime (src/lib/video/memberInput.ts:58). */
@@ -159,9 +219,9 @@ export const adminVideoMembersRoutes = new Hono<AppEnv>().get("/:id/members", as
   if (!first.some(row => row.k === 0)) return c.json({ error: "Not Found" }, 404);
   if (first.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);
   const ids = memberIds(first);
-  const idsJsonChunks = memberIdsJsonChunks(ids);
-  const finalSql = finalSqlForMemberIds(idsJsonChunks.length);
-  const { results: final } = await db.prepare(finalSql).bind(videoId, ...idsJsonChunks).all<SnapshotRow>();
+  const idsJsonGroups = memberIdsJsonGroups(ids);
+  const finalSql = finalSqlForMemberIds(idsJsonGroups.map((group) => group.length));
+  const { results: final } = await db.prepare(finalSql).bind(videoId, ...idsJsonGroups.flat()).all<SnapshotRow>();
   const video = final.find(row => row.k === 0);
   if (!video) return c.json({ error: "Not Found" }, 404);
   if (final.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);

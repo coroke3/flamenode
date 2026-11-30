@@ -401,7 +401,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.ok(bindArgs.length <= 100, "video ID plus JSON chunks stay within the S2 bind budget");
         assert.equal(chunks.length === 1, expectedBytes === 64 * 1024, "exact boundary uses one bind; oversized arrays are chunked");
         assert.equal(finalSqls.length, 1);
-        assert.ok(finalSqls[0].includes("json_each") && finalSqls[0].includes("ids_json"));
+        assert.ok(finalSqls[0].includes("member_id_json_groups") && finalSqls[0].includes("json_each(group_row.payload)"));
         assert.ok(!finalSqls[0].includes("FROM chosen m"), "chapter matching remains against provider-decoded IDs");
         assert.equal((finalSqls[0].match(/\?/g) ?? []).length, bindArgs.length, "one SQL placeholder per bounded bind");
         const parsed = AdminVideoMembersResponseSchema.parse(res.body);
@@ -414,6 +414,118 @@ if (runUnderRootTsx(import.meta.url)) {
       } finally {
         sqlite.exec("ROLLBACK TO member_id_bound; RELEASE member_id_bound");
       }
+    }
+  });
+
+  test("#924 partitions aggregate decoded-ID JSON under the D1 string limit", async () => {
+    const videoId = "av-924-id-groups";
+    const path = "/videos/" + videoId + "/members";
+    const ids = [
+      "\u0001".repeat(310_000),
+      "member-1-" + "a".repeat(60_000),
+      "member-2-" + "a".repeat(60_000),
+      "member-3-" + "a".repeat(60_000),
+    ];
+    const aggregateBytes = Buffer.byteLength(JSON.stringify(ids));
+    assert.ok(aggregateBytes > 2_000_000, "aggregate JSON exceeds D1's maximum string size");
+
+    const expectedGroups = [];
+    let group = [];
+    let groupBytes = 2;
+    for (const id of ids) {
+      const idBytes = Buffer.byteLength(JSON.stringify(id));
+      const nextBytes = groupBytes + (group.length > 0 ? 1 : 0) + idBytes;
+      if (group.length > 0 && nextBytes > 1_999_000) {
+        expectedGroups.push(group);
+        group = [];
+        groupBytes = 2;
+      }
+      const groupedBytes = groupBytes + (group.length > 0 ? 1 : 0) + idBytes;
+      assert.ok(groupedBytes <= 1_999_000, "each JSON-escaped ID group stays below D1's string limit");
+      group.push(id);
+      groupBytes = groupedBytes;
+    }
+    if (group.length > 0) expectedGroups.push(group);
+    assert.equal(expectedGroups.length, 2, "escaped control characters are counted after JSON encoding");
+
+    sqlite.exec("SAVEPOINT member_id_groups");
+    try {
+      const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
+      insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
+      for (let index = 0; index < ids.length; index++) {
+        const id = ids[index];
+        insert(sqlite, "video_members", {
+          id, video_id: videoId, name: "Grouped", comment: "final only",
+          order_index: index, is_public_member: 1, can_edit: 0,
+        });
+        insert(sqlite, "video_chapters", {
+          id: id + ":member:group", video_id: videoId, chapter_time: 63,
+          chapter_label: "Grouped chapter", note: "group marker", created_at: T0, updated_at: T0,
+        });
+      }
+
+      const baseD1 = createD1(sqlite);
+      const prepare = baseD1.prepare;
+      const finalBinds = [];
+      const finalSqls = [];
+      const d1 = {
+        ...baseD1,
+        prepare(sql) {
+          const stmt = prepare(sql);
+          return {
+            ...stmt,
+            bind(...args) {
+              if (sql.includes("FROM video_chapters c")) {
+                finalBinds.push(args);
+                finalSqls.push(sql);
+              }
+              const bound = stmt.bind(...args);
+              return { ...bound, async all() { return await bound.all(); } };
+            },
+          };
+        },
+      };
+
+      const res = await call(path, "tok-root", { d1 });
+      assert.equal(res.status, 200);
+      assert.equal(res.stats.writes, 0);
+      assert.equal(res.stats.batches, 0);
+      assert.equal(res.stats.statements, 3);
+      assert.equal(res.headers.get("cache-control"), "private, no-store");
+      assert.equal(finalBinds.length, 1);
+      assert.equal(finalSqls.length, 1);
+
+      const bindArgs = finalBinds[0];
+      assert.equal(bindArgs[0], videoId);
+      const chunks = bindArgs.slice(1);
+      assert.ok(chunks.every(chunk => Buffer.byteLength(chunk) <= 64 * 1024));
+      assert.ok(bindArgs.length <= 100, "video ID plus all JSON fragments stay within the bind budget");
+
+      let chunkOffset = 0;
+      for (const expectedGroup of expectedGroups) {
+        const expectedJson = JSON.stringify(expectedGroup);
+        const chunkCount = Math.ceil(Buffer.byteLength(expectedJson) / (64 * 1024));
+        const groupChunks = chunks.slice(chunkOffset, chunkOffset + chunkCount);
+        const reconstructed = groupChunks.join("");
+        assert.equal(reconstructed, expectedJson, "each independently parsed JSON group is exact");
+        assert.ok(Buffer.byteLength(reconstructed) <= 1_999_000);
+        assert.deepEqual(JSON.parse(reconstructed), expectedGroup);
+        chunkOffset += chunkCount;
+      }
+      assert.equal(chunkOffset, chunks.length);
+      assert.ok(finalSqls[0].includes("member_id_json_groups(payload) AS (VALUES"));
+      assert.ok(finalSqls[0].includes("json_each(group_row.payload)"));
+      assert.equal((finalSqls[0].match(/\?/g) ?? []).length, bindArgs.length);
+
+      const parsed = AdminVideoMembersResponseSchema.parse(res.body);
+      assert.equal(parsed.initialMembers.length, ids.length);
+      for (const member of parsed.initialMembers) {
+        assert.deepEqual(member.chapters, [
+          { time: "1:03", label: "Grouped chapter", note: "group marker" },
+        ]);
+      }
+    } finally {
+      sqlite.exec("ROLLBACK TO member_id_groups; RELEASE member_id_groups");
     }
   });
 
