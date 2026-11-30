@@ -34,7 +34,7 @@ function runtime(getOperationModeKv, Date, setTimeout, console, performance) {
         known: openMarkerKnown, stage: openRepair?.stage ?? null, inflight: openRepairInFlight,
         revision: circuitRevision, closeInFlight: hitCloseInFlight }),
     })
-  `, { getOperationModeKv, Date, setTimeout, console });
+  `, { getOperationModeKv, Date, setTimeout, console, performance });
 }
 
 function createFixture(runtime, { initial = 19, fault = null, badLogger = false } = {}) {

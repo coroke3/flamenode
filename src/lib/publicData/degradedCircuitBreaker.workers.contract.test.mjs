@@ -42,17 +42,22 @@ test("degraded D1 circuit check reuses a bounded isolate-local KV probe", () => 
   assert.match(coreSource, /return elapsedMs >= 0 && elapsedMs < DEGRADED_CIRCUIT_LOCAL_PROBE_MS/);
 });
 
-test("KV write-slot history is bounded and clock rollback fails closed", () => {
+test("KV write-slot history uses monotonic pacing and rejects clock rollback", () => {
   assert.ok(source.includes("const MAX_TRACKED_KV_WRITE_KEYS = 16"));
   assert.ok(source.includes("let lastAnyKvWriteAttemptAt = Number.NEGATIVE_INFINITY"));
   assert.ok(source.includes("let kvWriteHistoryOverflowed = false"));
   assert.ok(source.includes("function getLastKvWriteAttemptAt(key: string): number"));
-  assert.ok(source.includes("function noteKvWriteAttempt(key: string, at: number = Date.now()): void"));
+  assert.ok(source.includes("function noteKvWriteAttempt(key: string): void"));
   assert.ok(source.includes("let lastObservedKvWriteClockAt = Number.NEGATIVE_INFINITY"));
+  assert.ok(source.includes("let lastObservedKvWriteMonotonicAt = Number.NEGATIVE_INFINITY"));
   assert.ok(source.includes("function observeKvWriteClock(nowMs: number): void"));
-  assert.ok(source.includes("observeKvWriteClock(nowMs);"));
-  assert.ok(source.includes("observeKvWriteClock(at);"));
+  assert.ok(source.includes("function observeKvWriteMonotonicClock(nowMs: number): void"));
+  assert.ok(source.includes("observeKvWriteClock(Date.now());"));
+  assert.ok(source.includes("const at = performance.now();"));
+  assert.ok(source.includes("const nowMs = performance.now();"));
+  assert.ok(source.includes("observeKvWriteMonotonicClock(nowMs);"));
   assert.ok(source.includes('if (!Number.isFinite(nowMs) || nowMs < lastObservedKvWriteClockAt)'));
+  assert.ok(source.includes('if (!Number.isFinite(nowMs) || nowMs < lastObservedKvWriteMonotonicAt)'));
   assert.ok(source.includes("lastKvWriteAttemptAt.size >= MAX_TRACKED_KV_WRITE_KEYS"));
   assert.doesNotMatch(source, /lastMissWriteKey/);
 });
