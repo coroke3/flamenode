@@ -1077,8 +1077,10 @@ test("MIG-0733 U04: audit settings route is read-only until mutation acceptance"
   const props={state:{status:"ok",data:{settings:settingsFixture}},api,refresh:()=>{}};
   const view=renderToStaticMarkup(React.createElement(AuditSettingsContent,props));
   assert.match(view,/設定変更は移行準備中/);
-  assert.match(view,/normal_retention_days/);
-  assert.match(view,/max_payload_bytes/);
+  for (const label of ["通常ログ保持","復元可能ログ保持","長期監査ログ保持","最大ペイロード","コンパクト化開始"]) {
+    assert.ok(view.includes(label), "CURRENT read-only label: " + label);
+  }
+  assert.doesNotMatch(view,/normal_retention_days|restorable_retention_days|long_audit_retention_days|max_payload_bytes|compact_after_days/);
   assert.doesNotMatch(view,/設定を保存|type="number"|<form/);
   const enabled=renderToStaticMarkup(React.createElement(AuditSettingsContent,{...props,readOnly:false}));
   assert.match(enabled,/設定を保存/);
