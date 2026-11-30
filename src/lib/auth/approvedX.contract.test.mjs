@@ -30,7 +30,7 @@ test("event ownership は approved helper を使う", () => {
   assert.match(source, /getApprovedLinkedXUserIds/);
   assert.match(source, /countOwnerRoleLinksForXUser\(db, xUserId\)/);
   assert.match(source, /operableOwnerXSql\(afterTo\.x_user_id\)/);
-  assert.doesNotMatch(source, /hasOwnerRoleLinkForXUser\(args\.db, afterTo\.x_user_id\)/);
+  assert.match(source, /hasOwnerRoleLinkForXUser\(args\.db, afterTo\.x_user_id\)/);
   assert.doesNotMatch(source, /from\(xUserAccountLinks\)/);
   const helper = read("packages/server-core/src/auth/approvedX.ts");
   const bounded = helper.slice(helper.indexOf("export async function hasOwnerRoleLinkForXUser("));
