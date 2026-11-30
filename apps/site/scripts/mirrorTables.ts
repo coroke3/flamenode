@@ -50,7 +50,11 @@ function parseMirrorRowid(value: unknown): bigint {
 
 async function rows(db: MirrorSource, sql: string, ...values: unknown[]): Promise<Row[]> {
   const statement = db.prepare(sql).bind(...values) as { all(): Promise<{ results?: Row[] }> };
-  return (await statement.all()).results ?? [];
+  const result = await statement.all();
+  if (!Array.isArray(result?.results)) {
+    throw new Error("mirror: invalid query result receipt");
+  }
+  return result.results;
 }
 
 async function run(db: MirrorSource, sql: string, ...values: unknown[]): Promise<void> {

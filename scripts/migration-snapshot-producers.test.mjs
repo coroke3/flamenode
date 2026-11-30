@@ -2490,6 +2490,36 @@ test("MIG-0509 regression: mirror rejects invalid or nonprogressing cursor recei
   } finally { source.close(); }
 });
 
+test("MIG-0509 regression: mirror rejects missing result arrays instead of treating them as empty", async () => {
+  const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
+  const scratch = new DatabaseSync(":memory:");
+  try {
+    scratch.exec("CREATE TABLE mirror_fixture (id TEXT PRIMARY KEY, label TEXT)");
+    let remoteReads = 0;
+    const remote = {
+      prepare() {
+        return {
+          bind() {
+            return {
+              async all() {
+                remoteReads += 1;
+                return {};
+              },
+            };
+          },
+        };
+      },
+    };
+    await assert.rejects(
+      mirrorTables(remote, d1(scratch), ["mirror_fixture"], 1),
+      { message: "mirror: invalid query result receipt" },
+    );
+    assert.equal(remoteReads, 1);
+    assert.equal(scratch.prepare("SELECT count(*) AS n FROM mirror_fixture").get().n, 0,
+      "an absent provider result must not be accepted as an empty source table");
+  } finally { scratch.close(); }
+});
+
 test("MIG-0509 regression: fresh mirror rejects conflicting receipts without changing generic replacement", async () => {
   const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
   const shapes = [
