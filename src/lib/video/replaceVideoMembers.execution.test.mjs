@@ -319,4 +319,96 @@ if (runTestWithTsx(import.meta.url)) {
       assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, before);
     } finally { sqlite.close(); }
   });
+
+  test("MIG-0650 U03 S3: managed chapter receipts retain exact prefix, scope and cardinality", async () => {
+    for (const reverse of [0, 1]) {
+      const sqlite = createDatabase();
+      try {
+        sqlite.exec("DELETE FROM video_members; DELETE FROM video_chapters;");
+        sqlite.exec("PRAGMA reverse_unordered_selects = " + reverse);
+        const insertMember = sqlite.prepare(
+          "INSERT INTO video_members (id, video_id, x_user_id, name, order_index, is_public_member) VALUES (?, ?, 'x_0', 'Member', ?, ?)",
+        );
+        for (const row of [
+          ["v_%", "video-1", 2, 1],
+          ["root:member:branch", "video-1", 0, 1],
+          ["root", "video-1", 0, 1],
+          ["\u65e5\u672c", "video-1", 3, 1],
+          ["hidden", "video-1", -1, 0],
+          ["other-owner", "video-2", -1, 1],
+        ]) insertMember.run(...row);
+        const insertChapter = sqlite.prepare(
+          "INSERT INTO video_chapters (id, video_id, x_user_id, chapter_time, chapter_label, note, visibility, created_at, updated_at) VALUES (?, ?, ?, ?, 'Chapter', ?, 'public', 1, 2)",
+        );
+        for (const row of [
+          ["root:member:branch:legacy:0", "video-1", "x_0", 2, null],
+          ["v_%:member:0", "video-1", "x_1", 1, null],
+          ["\u65e5\u672c:legacy:0", "video-1", "x_1", 4, null],
+          ["root:member:0", "video-1", "x_0", 3, "note"],
+          ["root:legacy:0", "video-1", "x_0", 1, "note"],
+          ["v_AX:member:0", "video-1", "x_0", 0, "decoy"],
+          ["rooted:member:0", "video-1", "x_0", 0, "decoy"],
+          ["root:manual:0", "video-1", "x_0", 0, "decoy"],
+          ["hidden:member:0", "video-1", "x_0", 0, "decoy"],
+          ["other-owner:legacy:0", "video-1", "x_0", 0, "decoy"],
+          ["root:member:external", "video-2", "x_0", 0, "decoy"],
+        ]) insertChapter.run(...row);
+        const before = sqlite.prepare("SELECT total_changes() AS n").get().n;
+        const calls = [];
+        const plan = await buildReplaceVideoMembersPlan(makeDb(sqlite, calls), {
+          videoId: "video-1", members: [], actorUserId: "operator-1",
+        });
+        const chapterAudit = plan.audits.find(a => a.table_name === "video_chapters_member_set");
+        assert.deepEqual(chapterAudit?.before, {
+          id: "video-1", row_count: 5, member_count: 2, min_time: 1, max_time: 4, note_count: 2,
+        });
+        assert.deepEqual(chapterAudit?.after, {
+          id: "video-1", row_count: 0, member_count: 0, min_time: null, max_time: null, note_count: 0,
+        });
+        assert.equal(chapterAudit?.strict, true);
+        const memberAudit = plan.audits.find(a => a.table_name === "video_members_set");
+        assert.deepEqual(memberAudit?.before.rows.map(row => row.id),
+          ["root", "root:member:branch", "v_%", "\u65e5\u672c"]);
+        assert.deepEqual(memberAudit?.after.rows, []);
+        const deletes = plan.statements.map((statement, index) => ({
+          query: queryOf(statement), expected: plan.expectedChanges[index],
+        })).filter(({ query }) => query && /DELETE FROM video_chapters/i.test(query.sql));
+        assert.equal(deletes.length, 1);
+        assert.equal(deletes[0].expected, 5);
+        assert.equal(deletes[0].query.params[0], "video-1");
+        assert.deepEqual(deletes[0].query.params.slice(1).flatMap(value => JSON.parse(value)), [
+          "root:legacy:0", "v_%:member:0", "root:member:branch:legacy:0",
+          "root:member:0", "\u65e5\u672c:legacy:0",
+        ]);
+        assert.ok(calls.every(call => /^\s*select\b/i.test(call.query)));
+        assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, before);
+      } finally { sqlite.close(); }
+    }
+  });
+
+  test("MIG-0650 U03 S3: public snapshot accepts 100 and rejects 101 without mutation", async () => {
+    const sqlite = createDatabase();
+    try {
+      sqlite.exec("DELETE FROM video_chapters;");
+      const insert = sqlite.prepare(
+        "INSERT INTO video_members (id, video_id, x_user_id, name, order_index, is_public_member) VALUES (?, 'video-1', 'x_0', 'Member', ?, ?)",
+      );
+      insert.run("hidden-overflow-decoy", -1, 0);
+      const args = { videoId: "video-1", members: [], actorUserId: "operator-1" };
+      const before = sqlite.prepare("SELECT total_changes() AS n").get().n;
+      const plan = await buildReplaceVideoMembersPlan(makeDb(sqlite), args);
+      const audit = plan.audits.find(a => a.table_name === "video_members_set");
+      assert.equal(audit?.before.rows.length, 100);
+      assert.ok(audit.before.rows.every(row => row.is_public_member === 1));
+      assert.equal(plan.audits.some(a => a.table_name === "video_chapters_member_set"), false);
+      assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, before);
+      insert.run("public-overflow", 100, 1);
+      const overflowBefore = sqlite.prepare("SELECT total_changes() AS n").get().n;
+      const calls = [];
+      await assert.rejects(buildReplaceVideoMembersPlan(makeDb(sqlite, calls), args),
+        /video_member_existing_limit_exceeded/);
+      assert.equal(calls.length, 1, "overflow must reject at the bounded public snapshot");
+      assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, overflowBefore);
+    } finally { sqlite.close(); }
+  });
 }
