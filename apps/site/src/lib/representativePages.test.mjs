@@ -340,3 +340,32 @@ test("MIG-0403 SEO metadata truncation preserves emoji and CURRENT parity", () =
     assert.ok(actual.length <= 160);
   }
 });
+
+test("MIG-0511/MIG-0504: every built internal profile link targets an emitted route", () => {
+  const htmlFiles = [];
+  const visit = (directory) => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const file = path.join(directory, entry.name);
+      if (entry.isDirectory()) visit(file);
+      else if (entry.isFile() && entry.name.endsWith(".html")) htmlFiles.push(file);
+    }
+  };
+  visit(dist);
+  assert.ok(htmlFiles.length > 0, "Astro build must emit HTML before route inventory checks");
+
+  const assertTarget = (source, id, portfolio) => {
+    const target = portfolio
+      ? path.join(dist, "user", id, "portfolio", "index.html")
+      : path.join(dist, "user", id, "index.html");
+    assert.ok(fs.existsSync(target),
+      path.relative(dist, source) + " references missing /user/" + id + (portfolio ? "/portfolio" : ""));
+  };
+  const hrefPattern = /href=["'](?:https:\/\/flamenode\.net)?\/user\/([a-z0-9_]{1,20})(\/portfolio)?\/?(?:[?#][^"']*)?["']/g;
+  const jsonLdPattern = /"(?:url|href)"\s*:\s*"https:\/\/flamenode\.net\/user\/([a-z0-9_]{1,20})(\/portfolio)?\/?"/g;
+  for (const file of htmlFiles) {
+    const html = fs.readFileSync(file, "utf8");
+    for (const match of html.matchAll(hrefPattern)) assertTarget(file, match[1], Boolean(match[2]));
+    for (const match of html.matchAll(jsonLdPattern)) assertTarget(file, match[1], Boolean(match[2]));
+  }
+});
+
