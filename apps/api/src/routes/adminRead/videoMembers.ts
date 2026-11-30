@@ -11,6 +11,9 @@ const MAX_VIDEO_MEMBERS = 100;
 const MAX_MEMBER_ID_JSON_CHUNK_BYTES = 64 * 1024;
 const MAX_MEMBER_ID_JSON_CHUNKS = 99; // one of the 100 D1 binds is reserved for videoId
 const MAX_MEMBER_ID_JSON_GROUP_BYTES = 1_999_000; // 1,000 bytes below D1's 2,000,000-byte string limit
+// The first D1 receipt is raw TEXT; a JSON response can expand each UTF-8 byte
+// to at most six bytes. This keeps the worst-case receipt below D1's 50 MB cap.
+const MAX_FIRST_MEMBER_ID_BYTES = MAX_MEMBER_ID_JSON_CHUNK_BYTES * MAX_MEMBER_ID_JSON_CHUNKS;
 const MEMBER_ID_JSON_SLICE_CODE_UNITS = 8192;
 
 interface SnapshotRow {
@@ -49,9 +52,26 @@ interface IdentityRow {
 const firstSql = `WITH params AS (SELECT ? AS video_id), chosenIds AS MATERIALIZED (
   SELECT m.id,m.order_index FROM video_members m INNER JOIN videos v ON v.id=m.video_id
   WHERE m.video_id=(SELECT video_id FROM params) AND m.is_public_member=1
-  ORDER BY m.order_index,m.id LIMIT ${MAX_VIDEO_MEMBERS + 1})
+  ORDER BY m.order_index,m.id LIMIT ${MAX_VIDEO_MEMBERS + 1}),
+  identityBudget AS MATERIALIZED (
+    SELECT COUNT(*) AS member_count,
+      COALESCE(SUM(length(CAST(id AS BLOB))),0) AS id_bytes
+    FROM chosenIds
+  )
   SELECT 0 AS k,v.id,NULL AS order_index FROM videos v WHERE v.id=(SELECT video_id FROM params)
-  UNION ALL SELECT 1,id,order_index FROM chosenIds ORDER BY k,order_index,id`;
+  UNION ALL
+  SELECT 1,chosenIds.id,chosenIds.order_index
+  FROM chosenIds CROSS JOIN identityBudget
+  WHERE identityBudget.member_count <= ${MAX_VIDEO_MEMBERS}
+    AND identityBudget.id_bytes <= ${MAX_FIRST_MEMBER_ID_BYTES}
+  UNION ALL
+  SELECT 3 AS k,'' AS id,NULL AS order_index FROM identityBudget
+  WHERE identityBudget.member_count > ${MAX_VIDEO_MEMBERS}
+  UNION ALL
+  SELECT 2 AS k,'' AS id,NULL AS order_index FROM identityBudget
+  WHERE identityBudget.member_count <= ${MAX_VIDEO_MEMBERS}
+    AND identityBudget.id_bytes > ${MAX_FIRST_MEMBER_ID_BYTES}
+  ORDER BY k,order_index,id`;
 // Re-read metadata and filter chapters against the final statement's materialized
 // membership rows. The first ordered identity receipt is compared below before any
 // response is returned; no unbounded member-ID JSON is sent as a D1 bind.
@@ -310,7 +330,12 @@ export const adminVideoMembersRoutes = new Hono<AppEnv>().get("/:id/members", as
   const db = c.env.DB;
   const { results: first } = await db.prepare(firstSql).bind(videoId).all<IdentityRow>();
   if (!first.some(row => row.k === 0)) return c.json({ error: "Not Found" }, 404);
-  if (first.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);
+  if (first.some(row => row.k === 3) || first.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) {
+    return c.json({ error: "Not Found" }, 404);
+  }
+  // The compact sentinel is returned instead of the member IDs when the first
+  // D1 response could exceed the bounded aggregate identity receipt.
+  if (first.some(row => row.k === 2)) throw new Error("member_ids_too_large");
   const ids = memberIds(first);
   const idsJsonGroups = memberIdsJsonGroups(ids);
   const finalSql = finalSqlForMemberIds(idsJsonGroups.map((group) => group.length));

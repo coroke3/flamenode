@@ -422,6 +422,69 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("#924 bounds the initial identity receipt before returning member IDs", async () => {
+    const videoId = "av-924-first-read-budget";
+    const path = "/videos/" + videoId + "/members";
+    const ids = Array.from({ length: 100 }, (_, index) => "\u0001".repeat(70_000) + String(index).padStart(3, "0"));
+    const rawIdBytes = ids.reduce((total, id) => total + Buffer.byteLength(id), 0);
+    const firstReadBudget = 64 * 1024 * 99;
+    assert.equal(ids.length, 100);
+    assert.ok(rawIdBytes > firstReadBudget, "the aggregate raw identity receipt exceeds its SQL-side budget");
+    assert.ok(rawIdBytes * 6 < 50_000_000, "six-fold JSON escaping remains under D1's 50 MB query-response ceiling");
+
+    sqlite.exec("SAVEPOINT member_id_first_read_budget");
+    try {
+      const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
+      insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
+      for (const [index, id] of ids.entries()) {
+        insert(sqlite, "video_members", {
+          id, video_id: videoId, name: "Oversized identity " + index,
+          order_index: index, is_public_member: 1, can_edit: 0,
+        });
+      }
+
+      const baseD1 = createD1(sqlite);
+      const prepare = baseD1.prepare;
+      let firstRows = null;
+      let finalQueries = 0;
+      const d1 = {
+        ...baseD1,
+        prepare(sql) {
+          const stmt = prepare(sql);
+          return {
+            ...stmt,
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async all() {
+                  const result = await bound.all();
+                  if (sql.includes("identityBudget AS MATERIALIZED")) firstRows = result.results;
+                  if (sql.includes("FROM video_chapters c")) finalQueries++;
+                  return result;
+                },
+              };
+            },
+          };
+        },
+      };
+
+      const res = await call(path, "tok-root", { d1 });
+      assert.equal(res.status, 503);
+      assert.deepEqual(res.body, { error: "unavailable" });
+      assert.equal(res.stats.statements, 2, "session plus bounded first receipt only");
+      assert.equal(res.stats.writes, 0);
+      assert.equal(res.stats.batches, 0);
+      assert.equal(finalQueries, 0, "the final member/chapter query never runs");
+      assert.deepEqual(firstRows.map(row => row.k), [0, 2]);
+      assert.equal(firstRows.filter(row => row.k === 1).length, 0,
+        "no complete member-ID inventory is returned to application code");
+      assert.equal(firstRows.find(row => row.k === 2).id, "");
+    } finally {
+      sqlite.exec("ROLLBACK TO member_id_first_read_budget; RELEASE member_id_first_read_budget");
+    }
+  });
+
   test("#924 partitions aggregate decoded-ID JSON under the D1 string limit", async () => {
     const videoId = "av-924-id-groups";
     const path = "/videos/" + videoId + "/members";
