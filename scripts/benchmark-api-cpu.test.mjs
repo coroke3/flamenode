@@ -3977,6 +3977,51 @@ test("MIG-0804: opt-in replay clock captures native Date construction and restor
   scope.assertIdle();
 });
 
+test("MIG-0804: escaped opt-in Date hooks cannot consume a retired request trace", async () => {
+  const native=globalThis.Date, now=native.now, uuid=crypto.randomUUID;
+  const descriptor=Object.getOwnPropertyDescriptor(globalThis,"Date");
+  for(const operation of ["construct","call"]){
+    const scope=createReplayInputScope();
+    const old=[],current=[];
+    let retiredInvalid=0, currentInvalid=0, escaped;
+    const invoke=ctor=>operation==="construct"?new ctor().getTime():ctor();
+    const first=operation==="construct"?111:new native(111).toString();
+    const second=operation==="construct"?222:new native(222).toString();
+    await scope.run((kind,args,actual)=>{old.push({kind,args,actual});return first;},
+      ()=>retiredInvalid++,async()=>{
+        escaped=globalThis.Date;
+        assert.equal(invoke(escaped),first);
+      },true);
+    assert.equal(old.length,1);
+    assert.equal(globalThis.Date,native);
+    await scope.run((kind,args,actual)=>{current.push({kind,args,actual});return second;},
+      ()=>currentInvalid++,async()=>{
+        assert.throws(()=>invoke(escaped),/expired Date replay input scope/);
+        assert.equal(invoke(globalThis.Date),second);
+      },true);
+    assert.equal(old.length,1,"no previous trace visit");
+    assert.equal(current.length,1,"only current Date is visited");
+    assert.equal(currentInvalid,1,"caught stale use invalidates current evidence");
+    assert.equal(retiredInvalid,0,"do not mutate a retired receipt");
+    assert.throws(()=>invoke(escaped),/expired Date replay input scope/);
+    assert.equal(old.length,1);
+    assert.equal(retiredInvalid,0);
+    assert.equal(new escaped(123).getTime(),123,"explicit deterministic constructor remains native");
+    assert.equal(globalThis.Date,native);
+    assert.equal(native.now,now);
+    assert.equal(crypto.randomUUID,uuid);
+    assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis,"Date"),descriptor);
+    scope.assertIdle();
+    let nativeInvalid=false;
+    await assert.rejects(()=>scope.run(null,()=>{nativeInvalid=true;},async()=>{
+      assert.throws(()=>invoke(escaped),/expired Date replay input scope/);
+    }),/concurrent replay input scope/);
+    assert.equal(nativeInvalid,true);
+    assert.equal(old.length,1);
+    scope.assertIdle();
+  }
+});
+
 test("MIG-0804: generated Auth.js diagnostic worker replays Date-dependent SQL binds in warm and first-request paths", async () => {
   const nativeDate=globalThis.Date, nativeNow=nativeDate.now, nativeUUID=crypto.randomUUID;
   const originalIdentity=globalThis.__flamenodeBenchIdentity;

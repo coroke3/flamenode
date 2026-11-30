@@ -2186,6 +2186,11 @@ export function createReplayInputScope() {
       const dateProxy = captureDateConstructor && visit !== null ? new Proxy(dateHost, {
         construct(target, args, newTarget) {
           if (args.length !== 0) return Reflect.construct(target, args, newTarget);
+          // An escaped hook belongs to its original request, never this trace.
+          if (active !== fail) {
+            if (active) active();
+            throw new Error("bench expired Date replay input scope");
+          }
           try {
             const date = Reflect.construct(target, args, newTarget);
             const actual = validate("input.Date.construct", dateHost.prototype.getTime.call(date));
@@ -2196,6 +2201,11 @@ export function createReplayInputScope() {
         },
         apply(target, receiver, args) {
           // Date() ignores its arguments, but retain them in the identity.
+          // An escaped hook belongs to its original request, never this trace.
+          if (active !== fail) {
+            if (active) active();
+            throw new Error("bench expired Date replay input scope");
+          }
           try {
             const actual = validate("input.Date.call", Reflect.apply(target, receiver, args));
             return validate("input.Date.call", visit("input.Date.call", args, actual));
