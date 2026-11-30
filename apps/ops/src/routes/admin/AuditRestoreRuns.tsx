@@ -22,7 +22,11 @@ export function AuditRestoreRunsContent({state}:{
 }):React.ReactElement {
   return <section className="fn-public-container fn-page" aria-label="復元履歴">
     <header className="fn-page-head"><h1>復元履歴</h1><p>直近 50 件のリストア実行履歴を表示します。</p></header>
-    <nav aria-label="監査メニュー"><a href="/admin/audit">監査ログ一覧へ</a></nav>
+    <nav aria-label="監査メニュー" className="fn-panel-actions">
+        <a href="/admin/audit">監査一覧</a>
+        <a href="/admin/audit/restore" aria-current="page">復元履歴</a>
+        <a href="/admin/audit/settings">監査設定</a>
+      </nav>
     {state.status==="loading"?<p role="status">読み込み中...</p>
       :state.status==="anonymous"?<p role="alert">ログインが必要です。</p>
       :state.status==="forbidden"?<p role="alert">権限がありません。</p>

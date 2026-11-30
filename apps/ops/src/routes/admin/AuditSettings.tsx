@@ -31,7 +31,11 @@ export function AuditSettingsContent({state,api,refresh,readOnly=true}:{
   return <section className="fn-public-container fn-page" aria-label="監査ログ設定">
     <header className="fn-page-head"><h1>監査ログ設定</h1>
       <p>監査ログの保持期間・ペイロードサイズ上限などを管理します。</p></header>
-    <nav aria-label="監査メニュー"><a href="/admin/audit">監査ログ一覧へ</a></nav>
+    <nav aria-label="監査メニュー" className="fn-panel-actions">
+        <a href="/admin/audit">監査一覧</a>
+        <a href="/admin/audit/restore">復元履歴</a>
+        <a href="/admin/audit/settings" aria-current="page">監査設定</a>
+      </nav>
     {state.status==="loading"?<p role="status">読み込み中...</p>
       :state.status==="anonymous"?<p role="alert">ログインが必要です。</p>
       :state.status==="forbidden"?<p role="alert">権限がありません。</p>

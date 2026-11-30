@@ -830,6 +830,9 @@ test("MIG-0733 U03: 50-run history shows status, audit target and error, empty s
   const html=renderToStaticMarkup(React.createElement(AuditRestoreRunsContent,{state:source}));
   assert.match(html,/復元履歴/);assert.match(html,/href="\/admin\/audit\/a1"/);
   assert.match(html,/conflict/);assert.match(html,/events/);
+  assert.ok(html.includes('href="/admin/audit">監査一覧'));
+  assert.ok(html.includes('href="/admin/audit/restore" aria-current="page">復元履歴'));
+  assert.ok(html.includes('href="/admin/audit/settings">監査設定'));
   const empty=renderToStaticMarkup(React.createElement(AuditRestoreRunsContent,{
     state:{status:"ok",data:{runs:[]}},
   }));
@@ -1078,6 +1081,9 @@ test("MIG-0733 U04: audit settings route is read-only until mutation acceptance"
   const props={state:{status:"ok",data:{settings:settingsFixture}},api,refresh:()=>{}};
   const view=renderToStaticMarkup(React.createElement(AuditSettingsContent,props));
   assert.match(view,/設定変更は移行準備中/);
+  assert.ok(view.includes('href="/admin/audit">監査一覧'));
+  assert.ok(view.includes('href="/admin/audit/restore">復元履歴'));
+  assert.ok(view.includes('href="/admin/audit/settings" aria-current="page">監査設定'));
   for (const label of ["通常ログ保持","復元可能ログ保持","長期監査ログ保持","最大ペイロード","コンパクト化開始"]) {
     assert.ok(view.includes(label), "CURRENT read-only label: " + label);
   }
