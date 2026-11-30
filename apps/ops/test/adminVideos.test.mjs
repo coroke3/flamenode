@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { matchRoutes } from "react-router-dom";
 import {
   parseAdminVideoFilters,
   buildAdminVideoHref,
@@ -7,6 +8,7 @@ import {
   adminVideoTotalPages,
   adminVideoPageNumbers,
   adminVideoRelativeLabel,
+  adminVideoRowLinks,
   loadAdminVideos,
 } from "../.test-dist/apps/ops/src/api/adminVideos.js";
 
@@ -27,6 +29,49 @@ const fixture = {
 };
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { "content-type": "application/json" },
+});
+
+test("MIG-0729 U01: row navigation preserves exact path IDs and audit query scope", () => {
+  const routes = [{ path: "/admin/videos/:id" }, { path: "/admin/videos/:id/members" }];
+  const origin = "https://flamenode.invalid";
+  for (const id of ["video-1", "vid/1", "作品😀", "a%25b", "a?b#c", "a.b", "a".repeat(64), "a".repeat(65), "a".repeat(256), " video ", "a\\b"]) {
+    for (const isReview of [false, true]) {
+      const event = "event/1 + 日本語";
+      const links = adminVideoRowLinks(id, event, isReview);
+      const memberEligible = id.length <= 64 && id === id.trim() && !/[\/\\]/.test(id);
+      assert.equal(!!links.members, memberEligible, id);
+      for (const href of [links.detail, ...(memberEligible ? [links.members] : [])]) {
+        assert.ok(href, id);
+        const url = new URL(href, origin);
+        const match = matchRoutes(routes, url.pathname)?.at(-1);
+        assert.equal(url.origin, origin);
+        assert.equal(match?.params.id, id);
+        assert.equal(url.searchParams.get("event"), isReview && href === links.detail ? event : null);
+      }
+      if (id === id.trim()) {
+        const url = new URL(links.audit, origin);
+        assert.equal(url.pathname, "/admin/audit");
+        assert.equal(url.searchParams.get("table"), "videos");
+        assert.equal(url.searchParams.get("record"), id);
+      } else {
+        assert.equal(links.audit, undefined, "audit server trims record filter");
+      }
+    }
+  }
+  for (const id of [".", "..", "a%2Fb", "%2f", "a".repeat(257)]) {
+    const links = adminVideoRowLinks(id, "", false);
+    assert.equal(links.detail, undefined);
+    assert.equal(links.members, undefined);
+    assert.equal(new URL(links.audit, origin).searchParams.get("record"), id);
+  }
+  for (const id of ["", "\u0000", "x\u001fy", "x\u007fy", "\ud800", "a\udfff"]) {
+    assert.deepEqual(adminVideoRowLinks(id, "", true), {});
+  }
+  const badContext = adminVideoRowLinks("video-1", "\ud800", true);
+  assert.equal(badContext.detail, undefined);
+  assert.equal(badContext.members, "/admin/videos/video-1/members");
+  assert.equal(badContext.audit, "/admin/audit?table=videos&record=video-1");
+  assert.equal(adminVideoRowLinks("video-1", "\ud800", false).detail, "/admin/videos/video-1");
 });
 
 test("MIG-0729 U01: first query values, status normalization, overflow and page clamping", () => {

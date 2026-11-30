@@ -1,6 +1,43 @@
 import { AdminVideosResponseSchema, type AdminVideosResponse } from "@flamenode/contracts";
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
 
+/** Preserve the displayed row even if a persisted identifier cannot round-trip.
+ * Keep query-only audit IDs distinct from path-segment IDs: the audit reader
+ * trims its record filter, while the video readers use the exact path ID.
+ */
+export function adminVideoRowLinks(videoId: string, event: string, isReview: boolean): {
+  detail?: string;
+  members?: string;
+  audit?: string;
+} {
+  const links: { detail?: string; members?: string; audit?: string } = {};
+  if (!videoId || /[\u0000-\u001f\u007f]/.test(videoId)) return links;
+  let encoded: string;
+  try { encoded = encodeURIComponent(videoId); }
+  catch { return links; }
+
+  if (videoId === videoId.trim()) {
+    links.audit = "/admin/audit?table=videos&record=" + encoded;
+  }
+  // Browser dot-segment normalization and React Router's decoded %2F
+  // handling can map a persisted ID to another route. Do not guess its ID.
+  if (videoId.length > 256 || videoId === "." || videoId === ".." || /%2f/i.test(videoId)) {
+    return links;
+  }
+  const path = "/admin/videos/" + encoded;
+  // MIG-0730's current staged member client has a narrower ID admission
+  // contract. Keep its links separate until the two owner lanes integrate.
+  if (videoId.length <= 64 && videoId === videoId.trim() && !/[\/\\]/.test(videoId)) {
+    links.members = path + "/members";
+  }
+  try {
+    links.detail = isReview && event ? path + "?event=" + encodeURIComponent(event) : path;
+  } catch {
+    // An unencodable review context must not silently become unscoped.
+  }
+  return links;
+}
+
 /** MIG-0729 U01: preserve CURRENT /admin/videos query keys and first-value semantics. */
 export type AdminVideoFilters = {
   q: string;

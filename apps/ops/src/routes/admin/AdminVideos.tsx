@@ -7,6 +7,7 @@ import {
   adminVideoTotalPages,
   adminVideoPageNumbers,
   adminVideoRelativeLabel,
+  adminVideoRowLinks,
   buildAdminVideoHref,
   adminVideoFilterHref,
   loadAdminVideos,
@@ -31,10 +32,6 @@ const VISIBILITY_DISPLAY: Record<string, { label: string; badge: string }> = {
   private: { label: "非公開", badge: "fn-badge-soft" },
   voided: { label: "無効化", badge: "fn-badge-danger" },
 };
-function detailHref(videoId: string, event: string): string {
-  const path = `/admin/videos/${encodeURIComponent(videoId)}`;
-  return event ? `${path}?event=${encodeURIComponent(event)}` : path;
-}
 function VideoRow({ video, event, isReview }: {
   video: AdminVideoRow;
   event: string;
@@ -44,7 +41,7 @@ function VideoRow({ video, event, isReview }: {
     ? VISIBILITY_DISPLAY[video.status]!
     : { label: video.status, badge: "fn-badge-soft" };
   // CURRENT only scopes the review queue's detail navigation by event.
-  const href = detailHref(video.id, isReview ? event : "");
+  const links = adminVideoRowLinks(video.id, event, isReview);
   const thumbnail = adminVideoThumbnailHref(video.youtube_video_id, "default");
   return (
     <tr>
@@ -63,9 +60,15 @@ function VideoRow({ video, event, isReview }: {
       <td><span className={`fn-badge ${visibility.badge}`}>{visibility.label}</span></td>
       <td>{adminVideoRelativeLabel(video.created_at)}</td>
       <td>
-        <OpsLink className="fn-btn fn-btn-ghost fn-btn-sm" href={href}>詳細</OpsLink>{" "}
-        <OpsLink className="fn-btn fn-btn-ghost fn-btn-sm" href={`/admin/videos/${encodeURIComponent(video.id)}/members`}>参加者</OpsLink>{" "}
-        <OpsLink className="fn-btn fn-btn-ghost fn-btn-sm" href={`/admin/audit?table=videos&record=${encodeURIComponent(video.id)}`}>監査</OpsLink>
+        {links.detail
+          ? <OpsLink className="fn-btn fn-btn-ghost fn-btn-sm" href={links.detail}>詳細</OpsLink>
+          : <span className="fn-text-muted-sm" aria-disabled="true">詳細リンクを表示できません</span>}{" "}
+        {links.members
+          ? <OpsLink className="fn-btn fn-btn-ghost fn-btn-sm" href={links.members}>参加者</OpsLink>
+          : <span className="fn-text-muted-sm" aria-disabled="true">参加者リンクを表示できません</span>}{" "}
+        {links.audit
+          ? <OpsLink className="fn-btn fn-btn-ghost fn-btn-sm" href={links.audit}>監査</OpsLink>
+          : <span className="fn-text-muted-sm" aria-disabled="true">監査リンクを表示できません</span>}
       </td>
     </tr>
   );
