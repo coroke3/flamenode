@@ -667,11 +667,12 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("#924 final snapshot wire budget preserves escaped TEXT and rejects mismatched storage classes", async () => {
+  test("#924 final snapshot wire budget preserves non-NUL control TEXT and rejects mismatched storage classes", async () => {
     const safeVideoId = "av-924-wire-safe-text";
     const safeMemberId = "vm-924-wire-safe-text";
     const safePath = "/videos/" + safeVideoId + "/members";
-    const safeNote = String.fromCharCode(0, 1, 10, 9, 31, 34, 92);
+    // node:sqlite truncates TEXT at NUL; raw NUL byte-budget behavior is covered above.
+    const safeNote = String.fromCharCode(1, 10, 9, 31, 34, 92);
     sqlite.exec("SAVEPOINT member_wire_safe_text");
     try {
       const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
