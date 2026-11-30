@@ -1033,8 +1033,19 @@ test("MIG-0733 U04: repeated restore form submits do not duplicate an in-flight 
     const api={dryRun:(...args)=>request("dry",args),restore:(...args)=>request("restore",args)};
     await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{auditId:"aud-1",restoreStatus:"restorable",api})));
     const setValue=(field,prototype,value)=>{
+      assert.ok(field);
+      // React DOM was imported before JSDOM globals in this file. Exercise
+      // the legacy change-event fallback as well as the native input path.
+      // IE event hooks are not implemented in JSDOM; the fallback also
+      // observes value changes on keyup without these obsolete callbacks.
+      field.attachEvent ??= ()=>{};
+      field.detachEvent ??= ()=>{};
+      field.focus();
       Object.getOwnPropertyDescriptor(prototype,"value").set.call(field,value);
-      field.dispatchEvent(new dom.window.Event("input",{bubbles:true}));
+      field.dispatchEvent(new dom.window.InputEvent("input",{bubbles:true,inputType:"insertText",data:value}));
+      field.dispatchEvent(new dom.window.Event("change",{bubbles:true}));
+      field.dispatchEvent(new dom.window.KeyboardEvent("keyup",{bubbles:true,key:"a"}));
+      field.blur();
     };
     await React.act(async()=>{
       setValue(target.querySelector("textarea"),dom.window.HTMLTextAreaElement.prototype,"reason");
