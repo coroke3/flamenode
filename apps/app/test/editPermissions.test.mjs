@@ -14,7 +14,9 @@ const managerHostForTest = {
   notificationUrlEnv: getVideoPermissionNotificationUrlEnv(),
 };
 
-const res = (status, body = null) => ({ status, json: async () => body });
+const res = (status, body = null) => new Response(JSON.stringify(body), {
+  status, headers: { "content-type": "application/json" },
+});
 
 async function mountPermissions(path, load, reload = () => {}, hostAdapterForTest) {
   const container = dom.window.document.createElement("div");
@@ -54,6 +56,7 @@ test("GET preserves repeated, explicit and unknown privilege values for server-s
   assert.equal(seen[0].init.method, "GET");
   assert.equal(seen[0].init.credentials, "same-origin");
   assert.equal(seen[0].init.cache, "no-store");
+  assert.equal(seen[0].init.redirect, "error");
   assert.deepEqual(seen[0].init.headers, { accept: "application/json" });
 });
 
@@ -67,13 +70,99 @@ test("GET keeps auth/service/network failures distinct from invalid HTTP 200 rec
   });
   assert.equal(invalid.status, "invalid");
   const malformed = await getEditPermissions({
-    videoId: "id", privilegeModes: [], fetchFn: async () => ({ status: 200, json: async () => { throw Error("bad json"); } }),
+    videoId: "id", privilegeModes: [], fetchFn: async () => new Response("{bad", { status: 200, headers: { "content-type": "application/json" } }),
   });
   assert.equal(malformed.status, "invalid");
   const offline = await getEditPermissions({
     videoId: "id", privilegeModes: [], fetchFn: async () => { throw Error("network"); },
   });
   assert.equal(offline.status, "unavailable");
+});
+
+
+test("MIG-0715 U01: private GET validates media type, redirect and resource before accepting receipts", async () => {
+  const body = { kind: "no_access", privilegeMode: "normal" };
+  const allowed = ["application/json", "Application/JSON; charset=utf-8", " application/json ; charset=UTF-8 "];
+  for (const mime of [...allowed, "application/jsonp", "application/jsonx", "text/html", "text/plain", null]) {
+    let bodyReads = 0;
+    const result = await getEditPermissions({
+      videoId: "A", privilegeModes: [],
+      fetchFn: async (_url, init) => {
+        assert.equal(init.redirect, "error");
+        const headers = new Headers();
+        if (mime !== null) headers.set("content-type", mime);
+        return { status: 200, redirected: false, headers, json: async () => {
+          bodyReads++;
+          return body;
+        } };
+      },
+    });
+    const accepted = allowed.includes(mime);
+    assert.deepEqual(result, accepted ? ok(body) : { status: "invalid" }, String(mime));
+    assert.equal(bodyReads, accepted ? 1 : 0, String(mime));
+  }
+  for (const status of [200, 401, 403, 404, 503]) {
+    const response = res(status, body);
+    Object.defineProperty(response, "redirected", { value: true });
+    assert.deepEqual(await getEditPermissions({
+      videoId: "A", privilegeModes: [], fetchFn: async () => response,
+    }), { status: "invalid" });
+    assert.equal(response.bodyUsed, false);
+  }
+  for (const id of ["", ".", ".."]) {
+    let fetches = 0;
+    assert.deepEqual(await getEditPermissions({
+      videoId: id, privilegeModes: [], fetchFn: async () => { fetches++; return res(200, body); },
+    }), { status: "invalid" });
+    assert.equal(fetches, 0);
+  }
+});
+
+test("MIG-0715 U01: aborted private reads never accept late success or authoritative denial", async () => {
+  const body = { kind: "no_access", privilegeMode: "normal" };
+  const pre = new AbortController();
+  pre.abort();
+  let fetches = 0;
+  assert.deepEqual(await getEditPermissions({
+    videoId: "A", privilegeModes: [], signal: pre.signal,
+    fetchFn: async () => { fetches++; return res(200, body); },
+  }), { status: "unavailable" });
+  assert.equal(fetches, 0);
+  for (const status of [200, 401, 403, 404, 503]) {
+    const controller = new AbortController();
+    const response = res(status, body);
+    let resolveFetch;
+    const pending = getEditPermissions({
+      videoId: "A", privilegeModes: [], signal: controller.signal,
+      fetchFn: (_url, init) => {
+        assert.equal(init.signal, controller.signal);
+        return new Promise(resolve => { resolveFetch = resolve; });
+      },
+    });
+    controller.abort();
+    resolveFetch(response);
+    assert.deepEqual(await pending, { status: "unavailable" });
+    assert.equal(response.bodyUsed, false);
+  }
+  for (const rejectBody of [false, true]) {
+    const controller = new AbortController();
+    let finishBody, markStarted;
+    const started = new Promise(resolve => { markStarted = resolve; });
+    const pending = getEditPermissions({
+      videoId: "A", privilegeModes: [], signal: controller.signal,
+      fetchFn: async () => ({
+        status: 200, redirected: false, headers: new Headers({ "content-type": "application/json" }),
+        json: () => new Promise((resolve, reject) => {
+          finishBody = () => rejectBody ? reject(new Error("aborted stream")) : resolve(body);
+          markStarted();
+        }),
+      }),
+    });
+    await started;
+    controller.abort();
+    finishBody();
+    assert.deepEqual(await pending, { status: "unavailable" });
+  }
 });
 
 test("permission denial preserves CURRENT copy and privilege-scoped return link", async () => {

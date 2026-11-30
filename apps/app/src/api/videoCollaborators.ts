@@ -6,7 +6,7 @@ export type EditPermissionsReadResult =
   | { status: "not_found" }
   | { status: "anonymous" }
   | { status: "banned" }
-  /** HTTP 200 carried an unreadable, invalid, or wrong-resource private receipt. */
+  /** Untrusted resource path, redirected response, or invalid private HTTP 200 receipt. */
   | { status: "invalid" }
   /** Transport/non-200 failure; same-authority refresh may retain a read-only snapshot. */
   | { status: "unavailable" };
@@ -24,6 +24,10 @@ export async function getEditPermissions({
   signal?: AbortSignal;
   fetchFn?: FetchLike;
 }): Promise<EditPermissionsReadResult> {
+  if (signal?.aborted) return { status: "unavailable" };
+  // encodeURIComponent preserves dot segments; never let URL normalization
+  // send a private read to a different resource.
+  if (!videoId || videoId === "." || videoId === "..") return { status: "invalid" };
   const params = new URLSearchParams();
   // Preserve repeated/unknown values: only Hono can decide explicit-mode fallback.
   for (const mode of privilegeModes) params.append("privileged", mode);
@@ -36,26 +40,36 @@ export async function getEditPermissions({
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: { accept: "application/json" },
       signal,
     });
   } catch {
     return { status: "unavailable" };
   }
+  if (signal?.aborted) return { status: "unavailable" };
+  // A followed redirect is never an authoritative receipt for this resource.
+  if (response.redirected) return { status: "invalid" };
   if (response.status === 401) return { status: "anonymous" };
   if (response.status === 403) return { status: "banned" };
   if (response.status === 404) return { status: "not_found" };
   if (response.status !== 200) return { status: "unavailable" };
 
   try {
-    const parsed = EditPermissionsResponseSchema.safeParse(await response.json());
+    const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    if (mime !== "application/json") return { status: "invalid" };
+    const body = await response.json();
+    if (signal?.aborted) return { status: "unavailable" };
+    const parsed = EditPermissionsResponseSchema.safeParse(body);
+    if (signal?.aborted) return { status: "unavailable" };
     if (!parsed.success || (parsed.data.kind === "ok" && parsed.data.video.id !== videoId)) {
       return { status: "invalid" };
     }
     return { status: "ok", data: parsed.data };
   } catch {
-    // A successful response with an unreadable body is not a transient transport failure.
-    return { status: "invalid" };
+    // Cancellation is not an invalid server receipt. Otherwise an unreadable
+    // HTTP 200 must evict stale private data, not preserve it as a network error.
+    return { status: signal?.aborted ? "unavailable" : "invalid" };
   }
 }
 
