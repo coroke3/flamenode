@@ -43,8 +43,9 @@ const metadata = `SELECT 0 AS k,v.id,v.title AS name,v.youtube_video_id,v.collab
   FROM videos v WHERE v.id=(SELECT video_id FROM params)
   UNION ALL
   SELECT 1,id,name,NULL,NULL,x_user_id,role,comment,order_index,can_edit,is_public_member,NULL,NULL FROM chosen`;
-// The first receipt needs only decoded identities and ordering; avoid transferring
-// titles, notes and member metadata twice. The final statement owns all values.
+// The first receipt needs only decoded identities in SQL order. Keep raw order_index
+// solely in the internal sort; do not transfer arbitrary stored ordering values or
+// echo the video ID. The final statement owns all editable values.
 interface IdentityRow {
   k: number;
   id: string;
@@ -58,7 +59,8 @@ const firstSql = `WITH params AS (SELECT ? AS video_id), chosenIds AS MATERIALIZ
       COALESCE(SUM(length(CAST(id AS BLOB))),0) AS id_bytes
     FROM chosenIds
   )
-  SELECT 0 AS k,v.id,NULL AS order_index FROM videos v WHERE v.id=(SELECT video_id FROM params)
+  SELECT k,id FROM (
+  SELECT 0 AS k,'' AS id,NULL AS order_index FROM videos v WHERE v.id=(SELECT video_id FROM params)
   UNION ALL
   SELECT 1,chosenIds.id,chosenIds.order_index
   FROM chosenIds CROSS JOIN identityBudget
@@ -71,7 +73,7 @@ const firstSql = `WITH params AS (SELECT ? AS video_id), chosenIds AS MATERIALIZ
   SELECT 2 AS k,'' AS id,NULL AS order_index FROM identityBudget
   WHERE identityBudget.member_count <= ${MAX_VIDEO_MEMBERS}
     AND identityBudget.id_bytes > ${MAX_FIRST_MEMBER_ID_BYTES}
-  ORDER BY k,order_index,id`;
+  ) ORDER BY k,order_index,id`;
 // Re-read metadata and filter chapters against the final statement's materialized
 // membership rows. The first ordered identity receipt is compared below before any
 // response is returned; no unbounded member-ID JSON is sent as a D1 bind.

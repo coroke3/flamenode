@@ -387,7 +387,7 @@ if (runUnderRootTsx(import.meta.url)) {
         };
         const res = await call(path, "tok-root", { d1 });
         assert.deepEqual(firstRows.map(row => Object.keys(row).sort()),
-          [["id","k","order_index"],["id","k","order_index"]]);
+          [["id","k"],["id","k"]]);
         assert.equal(res.status, 200);
         assert.equal(res.stats.writes, 0);
         assert.equal(res.stats.batches, 0);
@@ -419,6 +419,54 @@ if (runUnderRootTsx(import.meta.url)) {
       } finally {
         sqlite.exec("ROLLBACK TO member_id_bound; RELEASE member_id_bound");
       }
+    }
+  });
+
+  test("#924 initial receipt orders decoded identities without returning raw sort values", async () => {
+    const videoId = "av-924-first-projection";
+    sqlite.exec("SAVEPOINT member_first_projection");
+    try {
+      const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
+      insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
+      for (const [id, order, visible] of [["vm-924-proj-z", 8, 1], ["vm-924-proj-b", 1, 1], ["vm-924-proj-a", 1, 1], ["vm-924-proj-hidden", 0, 0]]) {
+        insert(sqlite, "video_members", { id, video_id: videoId, name: id, order_index: order, is_public_member: visible, can_edit: 0 });
+      }
+      const d1 = createD1(sqlite);
+      const prepare = d1.prepare;
+      let firstSql, firstRows;
+      d1.prepare = sql => {
+        const stmt = prepare(sql);
+        return { ...stmt, bind(...args) {
+          const bound = stmt.bind(...args);
+          return { ...bound, async all() {
+            const result = await bound.all();
+            if (sql.includes("identityBudget AS MATERIALIZED")) {
+              firstSql = sql;
+              firstRows = result.results;
+            }
+            return result;
+          }};
+        }};
+      };
+      const response = await call("/videos/" + videoId + "/members", "tok-root", { d1 });
+      assert.equal(response.status, 200);
+      assert.equal(response.stats.statements, 3);
+      assert.equal(response.stats.writes, 0);
+      assert.equal(response.stats.batches, 0);
+      assert.deepEqual(response.body.initialMembers.map(row => [row.name, row.order_index]),
+        [["vm-924-proj-a", 1], ["vm-924-proj-b", 1], ["vm-924-proj-z", 8]]);
+      assert.deepEqual(firstRows, [{ k: 0, id: "" }, { k: 1, id: "vm-924-proj-a" }, { k: 1, id: "vm-924-proj-b" }, { k: 1, id: "vm-924-proj-z" }]);
+
+      // Legacy noncanonical storage in the INTEGER-affinity ordering column:
+      // run only the initial SQL to isolate its transfer from final DTO validation.
+      sqlite.prepare("UPDATE video_members SET order_index=? WHERE id=?").run("x".repeat(131072), "vm-924-proj-a");
+      sqlite.prepare("UPDATE video_members SET order_index=? WHERE id=?").run(Buffer.alloc(131072, 1), "vm-924-proj-b");
+      const expected = sqlite.prepare("SELECT id FROM video_members WHERE video_id=? AND is_public_member=1 ORDER BY order_index,id").all(videoId).map(row => ({ k: 1, id: row.id }));
+      const actual = sqlite.prepare(firstSql).all(videoId).map(row => ({ ...row }));
+      assert.deepEqual(actual, [{ k: 0, id: "" }, ...expected]);
+      assert.ok(Buffer.byteLength(JSON.stringify(actual)) < 512, "no raw order_index or video ID in the first projection");
+    } finally {
+      sqlite.exec("ROLLBACK TO member_first_projection; RELEASE member_first_projection");
     }
   });
 
@@ -768,7 +816,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(Array.isArray(firstRows), "the first identity receipt was observed");
       assert.equal(firstRows.length, 101);
       assert.equal(firstRows[0].k, 0);
-      assert.equal(firstRows[0].id, videoId);
+      assert.equal(firstRows[0].id, "", "resource-presence receipt does not echo the video ID");
       assert.equal(firstRows.filter(row => row.k === 1).length, 100,
         "all decoded IDs pass the SQL raw-byte gate and reach application code");
       assert.ok(firstRows.slice(1).every(row => row.k === 1 && row.id.includes("\u0001")));
