@@ -69,22 +69,37 @@ export type ManageVideoStatusSnapshot =
 
 /** Reuse the same bounded projection for the unmounted admin/manage planners. */
 function boundedVideoRebuildEventIdsJson(videoId: string) {
-  return sql<string>`(
-    SELECT COALESCE(json_group_array(linked.event_id), '[]')
-    FROM (
+  return sql<string | null>`(
+    WITH linked AS MATERIALIZED (
       -- CURRENT rebuild targets omit empty-string imported event IDs.
       -- Filter BEFORE LIMIT: an empty ID must not consume a bounded slot
       -- and hide a ninth real event from the overflow detection.
       SELECT "event_id" FROM "video_events"
       WHERE "video_id" = ${videoId} AND "event_id" <> ''
-      ORDER BY "event_id"
-      LIMIT ${MAX_MANAGE_STATUS_REBUILD_EVENTS + 1}
-    ) linked
+      ORDER BY "event_id" LIMIT ${MAX_MANAGE_STATUS_REBUILD_EVENTS + 1}
+    ), bounds AS MATERIALIZED (
+      -- Bound the selected raw UTF-8 text before constructing JSON; BLOB
+      -- values are not canonical IDs. length(TEXT) would stop at NUL.
+      SELECT CASE WHEN COALESCE(SUM(length(CAST(event_id AS BLOB))), 0)
+        <= ${MAX_MANAGE_STATUS_EVENTS_JSON_LENGTH}
+        AND COALESCE(MIN(typeof(event_id) = 'text'), 1) = 1 THEN 1 ELSE 0 END AS fits
+      FROM linked
+    ), encoded AS MATERIALIZED (
+      SELECT CASE WHEN fits = 1 THEN (
+        SELECT COALESCE(json_group_array(linked.event_id), '[]') FROM linked
+      ) END AS value
+      FROM bounds
+    )
+    -- JSON escaping and separators can increase size beyond the raw bytes.
+    -- Return NULL, never a truncated/partial array, before D1 transfers it.
+    SELECT CASE WHEN length(CAST(value AS BLOB))
+      <= ${MAX_MANAGE_STATUS_EVENTS_JSON_LENGTH} THEN value END
+    FROM encoded
   )`;
 }
 
 function finishVideoStatusSnapshot(
-  target: { video: typeof videos.$inferSelect; rebuildEventIdsJson: string },
+  target: { video: typeof videos.$inferSelect; rebuildEventIdsJson: string | null },
 ): ManageVideoStatusSnapshot {
   // Fail closed on malformed aggregates and unexpectedly large imported IDs;
   // do not pass an incomplete rebuild fan-out to a future audited planner.
@@ -165,7 +180,7 @@ function notificationReadProjection(
 function finishVideoStatusSnapshotWithNotification(
   row: {
     video: typeof videos.$inferSelect;
-    rebuildEventIdsJson: string;
+    rebuildEventIdsJson: string | null;
     recipientEnabled: number;
     activeDedupe: number;
   },

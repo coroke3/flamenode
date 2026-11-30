@@ -695,6 +695,100 @@ test("MIG-0603: unmounted admin status preloads video and capped rebuild events 
   }
 });
 
+
+test("MIG-0603: linked rebuild JSON is bounded before D1 transfer, preserving exact admitted values", async () => {
+  const sqlite = createSqlite();
+  try {
+    seed(sqlite);
+    sqlite.exec("PRAGMA foreign_keys=OFF");
+    sqlite.prepare("UPDATE videos SET primary_event_id=NULL WHERE id='v1'").run();
+    const admin = { id: "u_admin", role: "admin" };
+    const manager = { id: "u_mgr", role: "user" };
+    const oldProjection = sqlite.prepare(
+      "SELECT COALESCE(json_group_array(linked.event_id), '[]') AS value FROM (" +
+      "SELECT event_id FROM video_events WHERE video_id=? AND event_id<>'' ORDER BY event_id LIMIT 9) linked"
+    );
+    // Include exact-fit and one-byte-over values at the actual JSON (not
+    // code-unit or unescaped TEXT) boundary; keep the authorized evA link.
+    const cases = [
+      ["ordinary", ["evB"], true],
+      ["empty imported ID", [""], true],
+      ["ASCII exact", ["a".repeat(4086)], true],
+      ["ASCII over", ["a".repeat(4087)], false],
+      ["Japanese exact", ["雪".repeat(1362)], true],
+      ["Japanese over", ["雪".repeat(1362) + "a"], false],
+      ["emoji exact", ["😀".repeat(1021) + "ab"], true],
+      ["emoji over", ["😀".repeat(1021) + "abc"], false],
+      ["escaped control exact", ["\u0001".repeat(681)], true],
+      ["escaped control over", ["\u0001".repeat(681) + "a"], false],
+      ["escaped newline exact", ["\n".repeat(2043)], true],
+      ["escaped newline over", ["\n".repeat(2043) + "a"], false],
+      ["NUL inside ID", ["a\u0000b"], true],
+      ["aggregate overflow", ["a".repeat(2100), "b".repeat(2100)], false],
+      ["huge ID", ["z".repeat(128 * 1024)], false],
+      ["BLOB ID", [Buffer.from("legacy")], false],
+    ];
+    for (const [label, ids, fits] of cases) {
+      sqlite.prepare("DELETE FROM video_events WHERE video_id='v1' AND event_id<>'evA'").run();
+      for (const id of ids) {
+        sqlite.prepare("INSERT INTO video_events(video_id,event_id) VALUES('v1',?)").run(id);
+      }
+      let reference = null;
+      if (!ids.some(Buffer.isBuffer)) {
+        reference = oldProjection.get("v1").value;
+        assert.equal(Buffer.byteLength(reference, "utf8") <= 4096, fits, label);
+        if (label.endsWith("exact")) assert.equal(Buffer.byteLength(reference, "utf8"), 4096, label);
+        if (label.endsWith("over")) assert.equal(Buffer.byteLength(reference, "utf8"), 4097, label);
+      }
+      for (const [role, load, expectedReads] of [
+        ["admin", db => loadAdminVideoStatusSnapshot(db, admin, "v1"), 1],
+        ["manager", db => loadManageVideoStatusSnapshot(db, manager, "evA", "v1"), 2],
+      ]) {
+        const d1 = createVideoStatusD1(sqlite);
+        const prepare = d1.prepare;
+        const transferred = [];
+        d1.prepare = statement => {
+          const stmt = prepare(statement);
+          if (!/WITH\s+linked\s+AS\s+MATERIALIZED/i.test(statement)) return stmt;
+          return {
+            ...stmt,
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async raw(...options) {
+                  const rows = await bound.raw(...options);
+                  // Selection order: full video row, rebuild JSON, then the
+                  // two existing scalar notification projections.
+                  transferred.push(...rows.map(row => row.at(-3)));
+                  return rows;
+                },
+              };
+            },
+          };
+        };
+        const db = drizzle(d1, { schema });
+        const context = label + " / " + role;
+        if (fits) {
+          const snapshot = await load(db);
+          assert.equal(snapshot.ok, true, context);
+          assert.deepEqual(snapshot.rebuildEventIds, JSON.parse(reference), context);
+          assert.deepEqual(transferred, [reference], context + ": exact original JSON receipt");
+        } else {
+          await assert.rejects(load(db), /manage_status_rebuild_event_snapshot_invalid/, context);
+          assert.deepEqual(transferred, [null], context + ": no oversized or invalid linked JSON crosses D1");
+        }
+        assert.equal(d1.stats.statements, expectedReads, context);
+        assert.equal(d1.stats.writes, 0, context);
+        assert.equal(d1.stats.batches, 0, context);
+        assert.ok(d1.stats.maxBinds <= 100, context);
+      }
+    }
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("MIG-0603: status snapshot rejects oversized primary event ID even when linked JSON is tiny", async () => {
   const sqlite = createSqlite();
   try {
