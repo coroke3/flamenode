@@ -1213,18 +1213,62 @@ adminOpsRoutes.get("/youtube-sync", async (c) => {
   if (missingOnly) conds.push("(v.youtube_video_id IS NULL OR v.youtube_video_id = '')");
   const where = conds.length > 0 ? " WHERE " + conds.join(" AND ") : "";
 
+  type AdminYoutubeSyncDbRow = AdminYoutubeSyncResponse["rows"][number] & {
+    __raw_text_overflow: number;
+  };
   const { results } = await c.env.DB.prepare(
-    "SELECT v.id AS video_id, v.title AS title, v.creator_display_name AS creator_name, " +
-      "v.youtube_video_id AS youtube_video_id, v.visibility_status AS visibility_status, " +
-      "m.youtube_privacy_status AS youtube_privacy_status, m.youtube_availability_status AS youtube_availability_status, " +
-      "m.duration_seconds AS duration_seconds, m.view_count AS view_count, m.sync_status AS sync_status, " +
-      "m.sync_error AS sync_error, m.synced_at AS synced_at, m.updated_at AS updated_at " +
-      "FROM videos v LEFT JOIN video_youtube_metadata m ON m.video_id = v.id" +
-      where +
-      " ORDER BY COALESCE(m.updated_at, v.updated_at, v.created_at) DESC LIMIT ?",
+    `WITH limits(max_raw_text_bytes) AS (VALUES (?)),
+     top AS MATERIALIZED (
+       SELECT v.id AS video_id, v.title AS title, v.creator_display_name AS creator_name,
+         v.youtube_video_id AS youtube_video_id, v.visibility_status AS visibility_status,
+         m.youtube_privacy_status AS youtube_privacy_status,
+         m.youtube_availability_status AS youtube_availability_status,
+         m.duration_seconds AS duration_seconds, m.view_count AS view_count,
+         m.sync_status AS sync_status, m.sync_error AS sync_error,
+         m.synced_at AS synced_at, m.updated_at AS updated_at,
+         COALESCE(length(CAST(v.id AS BLOB)), 0) +
+         COALESCE(length(CAST(v.title AS BLOB)), 0) +
+         COALESCE(length(CAST(v.creator_display_name AS BLOB)), 0) +
+         COALESCE(length(CAST(v.youtube_video_id AS BLOB)), 0) +
+         COALESCE(length(CAST(v.visibility_status AS BLOB)), 0) +
+         COALESCE(length(CAST(m.youtube_privacy_status AS BLOB)), 0) +
+         COALESCE(length(CAST(m.youtube_availability_status AS BLOB)), 0) +
+         COALESCE(length(CAST(m.sync_status AS BLOB)), 0) +
+         COALESCE(length(CAST(m.sync_error AS BLOB)), 0) AS raw_text_bytes,
+         COALESCE(m.updated_at, v.updated_at, v.created_at) AS sort_at
+       FROM videos v LEFT JOIN video_youtube_metadata m ON m.video_id = v.id
+       ${where}
+       ORDER BY COALESCE(m.updated_at, v.updated_at, v.created_at) DESC
+       LIMIT ?
+     ),
+     bounded AS (
+       SELECT top.*,
+         SUM(raw_text_bytes) OVER (
+           ORDER BY sort_at DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+         ) AS cumulative_raw_text_bytes,
+         ROW_NUMBER() OVER (ORDER BY sort_at DESC) AS ordinal
+       FROM top
+     )
+     SELECT
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.video_id ELSE '' END AS video_id,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.title ELSE '' END AS title,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.creator_name ELSE '' END AS creator_name,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.youtube_video_id ELSE '' END AS youtube_video_id,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.visibility_status ELSE '' END AS visibility_status,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.youtube_privacy_status ELSE '' END AS youtube_privacy_status,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.youtube_availability_status ELSE '' END AS youtube_availability_status,
+       bounded.duration_seconds AS duration_seconds,
+       bounded.view_count AS view_count,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.sync_status ELSE '' END AS sync_status,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.sync_error ELSE '' END AS sync_error,
+       bounded.synced_at AS synced_at,
+       bounded.updated_at AS updated_at,
+       CASE WHEN bounded.cumulative_raw_text_bytes > limits.max_raw_text_bytes THEN 1 ELSE 0 END AS __raw_text_overflow
+     FROM bounded CROSS JOIN limits
+     ORDER BY bounded.ordinal`,
   )
-    .bind(...params, MAX_YOUTUBE_SYNC_ROWS + 1)
-    .all<AdminYoutubeSyncResponse["rows"][number]>();
+    .bind(MAX_OPS_LIST_BYTES, ...params, MAX_YOUTUBE_SYNC_ROWS + 1)
+    .all<AdminYoutubeSyncDbRow>();
 
   const hasMore = results.length > MAX_YOUTUBE_SYNC_ROWS;
   const all = results.slice(0, MAX_YOUTUBE_SYNC_ROWS);
@@ -1253,7 +1297,12 @@ adminOpsRoutes.get("/youtube-sync", async (c) => {
   }
   let wireBytes = utf8Size(body);
   let used = 0;
-  for (const [index, row] of all.entries()) {
+  for (const [index, dbRow] of all.entries()) {
+    const { __raw_text_overflow: rawTextOverflow, ...row } = dbRow;
+    // Stop at the first row whose cumulative raw TEXT would exceed the
+    // transfer budget. SQL has already replaced that row and every later
+    // row's string columns with empty strings before D1 returns to the Worker.
+    if (rawTextOverflow !== 0) break;
     const commaBytes = body.rows.length === 0 ? 0 : 1;
     const completesList = index + 1 === all.length;
     const finalFlagBytes = completesList ? 1 : 0;

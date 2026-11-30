@@ -151,8 +151,8 @@ if (runUnderRootTsx(import.meta.url)) {
     const text = await response.text();
     return { status: response.status, headers: response.headers, text, body: text.startsWith("{") || text.startsWith("[") ? JSON.parse(text) : null, stats: d1.stats };
   }
-  const get = async (path) => {
-    const r = await call(`/api/admin-read${path}`, ADMIN);
+  const get = async (path, options = {}) => {
+    const r = await call(`/api/admin-read${path}`, ADMIN, options);
     assert.equal(r.status, 200, path + " " + r.text.slice(0, 200));
     assert.equal(r.headers.get("cache-control"), "private, no-store");
     assert.equal(r.stats.writes, 0, `${path}: GET must not write`);
@@ -3388,7 +3388,7 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("S2 youtube-sync rejects oversized complete rows before serializing them", async () => {
+  test("S2 youtube-sync bounds cumulative D1 text transfer before JS serialization", async () => {
     const wideId = "bb-youtube-preflight-wide", smallId = "bb-youtube-preflight-small";
     const at = 4_000_000_000;
     const path = "/ops/youtube-sync?sync_status=failed";
@@ -3403,6 +3403,31 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(baseline.body.rows[0].video_id, wideId);
       assert.equal(baseline.body.rows[1].video_id, smallId);
       assert.ok(baseline.body.rows.length > 2, "older row exists after the candidate");
+      const captureD1 = () => {
+        const d1 = createD1(sqlite);
+        const receipts = [];
+        const prepare = d1.prepare;
+        d1.prepare = (sql) => {
+          const statement = prepare(sql);
+          const bind = statement.bind;
+          statement.bind = (...values) => {
+            const bound = bind(...values);
+            const all = bound.all;
+            bound.all = async () => {
+              const result = await all();
+              if (sql.includes("__raw_text_overflow")) receipts.push(result.results);
+              return result;
+            };
+            return bound;
+          };
+          return statement;
+        };
+        return { d1, receipts };
+      };
+      const textFields = [
+        "video_id", "title", "creator_name", "youtube_video_id", "visibility_status",
+        "youtube_privacy_status", "youtube_availability_status", "sync_status", "sync_error",
+      ];
       for (const wideFirst of [true, false]) {
         sqlite.prepare("UPDATE video_youtube_metadata SET updated_at=? WHERE video_id=?").run(at + (wideFirst ? 1 : -1), wideId);
         for (const [label, payload] of [
@@ -3413,6 +3438,7 @@ if (runUnderRootTsx(import.meta.url)) {
           ["escaped quote", '"'.repeat(26_000)],
         ]) {
           sqlite.prepare("UPDATE video_youtube_metadata SET sync_error=? WHERE video_id=?").run(payload, wideId);
+          const observed = captureD1();
           const stringify = JSON.stringify;
           let oversizedWholeRows = 0;
           let receipt;
@@ -3422,13 +3448,30 @@ if (runUnderRootTsx(import.meta.url)) {
                 Buffer.byteLength(wire, "utf8") > 48 * 1024) oversizedWholeRows++;
             return wire;
           };
-          try { receipt = await get(path); }
+          try { receipt = await get(path, { d1: observed.d1 }); }
           finally { JSON.stringify = stringify; }
+          assert.equal(observed.receipts.length, 1, label + ": capture exactly one D1 list result");
+          const rawRows = observed.receipts[0];
+          const transferredTextBytes = rawRows.reduce((total, row) =>
+            total + textFields.reduce((sum, key) => sum + Buffer.byteLength(row[key] ?? "", "utf8"), 0), 0);
+          assert.ok(transferredTextBytes <= 48 * 1024,
+            label + ": D1 result text is capped before it reaches the Worker");
+          let overflowSeen = false;
+          for (const row of rawRows) {
+            if (row.__raw_text_overflow === 1) overflowSeen = true;
+            else assert.equal(row.__raw_text_overflow, 0, label + ": overflow marker is a contiguous suffix");
+            if (overflowSeen) assert.ok(textFields.every(key => row[key] === ""),
+              label + ": overflow row and suffix must not transfer string values");
+          }
+          if (Buffer.byteLength(payload, "utf8") > 48 * 1024) {
+            assert.ok(overflowSeen, label + ": raw text over the transfer budget is withheld in SQL");
+          }
           assert.equal(oversizedWholeRows, 0, label + ": must not stringify oversized complete row");
           assert.equal(receipt.body.truncated, true, label);
           assert.equal(receipt.body.hasMore, baseline.body.hasMore, label);
           assert.deepEqual(receipt.body.filters, baseline.body.filters, label);
           assert.deepEqual(receipt.body.rows, wideFirst ? [] : [baseline.body.rows[1]], label);
+          assert.ok(receipt.body.rows.every(row => !Object.hasOwn(row, "__raw_text_overflow")));
           assert.equal(receipt.stats.statements, 2, label);
           assert.equal(receipt.stats.writes, 0, label);
         }
@@ -3436,7 +3479,7 @@ if (runUnderRootTsx(import.meta.url)) {
     } finally {
       sqlite.exec("ROLLBACK TO youtube_sync_preflight; RELEASE youtube_sync_preflight");
     }
-  });
+  });;
 
   // ---------------- S2 byte budget for the ops lists (UTF-8 bytes, first row included) ----------------
   const OPS_BYTE_CASES = [
