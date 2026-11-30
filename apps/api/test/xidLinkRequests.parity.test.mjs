@@ -757,7 +757,7 @@ test("SA-090 U05x-B prepares and commits new-link approval, sibling cancellation
     assert.equal(prepared.bindTargetXUserId, "newx");
     assert.equal(prepared.notificationXUserId, "newx");
     assert.deepEqual(prepared.mutation.audits.map(row => row.table_name), [
-      "x_users", "x_user_account_links", "users", "x_identity_requests", "x_identity_requests",
+      "x_users", "x_user_account_links", "user", "x_identity_requests", "x_identity_requests",
     ]);
     assert.ok(prepared.mutation.audits.every(row => row.actor_user_id === "u_admin" && row.actor_x_user_id === null));
     assert.equal(prepared.mutation.notificationWakeSource, undefined);
