@@ -18,7 +18,7 @@ export const MAX_EDIT_COLLAB_SUBJECTS = 100;
 export const MAX_EDIT_SOFTWARE_LABELS = 100;
 /** CURRENT membershipRows .limit(8). */
 export const MAX_MEMBERSHIP_PROBE_ROWS = 8;
-/** Every arm is bounded: members 101 + events 101 + titles 101 + staff 100 + collab 101 + software 100 + optional overflow receipt + ~7 singles. */
+/** Every arm is bounded: members 101 + events 101 + titles 101 + staff 100 + collab 101 + software 100 + one overflow receipt + ~7 singles. */
 const MAX_DATA_ROWS = 700;
 
 export const VIDEO_COLUMNS = [
@@ -137,7 +137,8 @@ export interface EditData {
   collab: CollabRow[];
   creatorX: XRow | null;
   softwareLabels: string[];
-  softwareLabelsTruncated: boolean;
+  /** True only for an explicit unique non-overflow receipt; other read scopes do not use this. */
+  softwareLabelsComplete: boolean;
 }
 
 /**
@@ -221,9 +222,9 @@ export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): 
          INNER JOIN software_catalog sc ON sc.id = vs.software_id WHERE vs.video_id = ?1
          ORDER BY sc.name, vs.raw_label LIMIT ${MAX_EDIT_SOFTWARE_LABELS}) q`],
       // Detect a 101st joined row without serializing its possibly oversized raw label.
-      ['sw_overflow', `SELECT 'sw_overflow' AS k, json_object('truncated', 1) AS j WHERE EXISTS (
+      ['sw_overflow', `SELECT 'sw_overflow' AS k, json_object('truncated', EXISTS (
          SELECT 1 FROM video_softwares vs INNER JOIN software_catalog sc ON sc.id = vs.software_id
-         WHERE vs.video_id = ?1 LIMIT 1 OFFSET ${MAX_EDIT_SOFTWARE_LABELS})`],
+         WHERE vs.video_id = ?1 LIMIT 1 OFFSET ${MAX_EDIT_SOFTWARE_LABELS})) AS j`],
     );
   }
   const selected =
@@ -269,6 +270,13 @@ export async function loadEditData(
   return editDataOf(parseDataRows(results, MAX_DATA_ROWS));
 }
 
+// Absence is not proof of completeness. Only the editable response consumes
+// this receipt, so missing receipts in form/permissions do not deny those reads.
+function hasCompleteSoftwareLabels(arms: ArmRows): boolean {
+  const receipts = arms.get("sw_overflow") ?? [];
+  return receipts.length === 1 && receipts[0]?.truncated === 0;
+}
+
 /** The access-decision part of the arms (every arm of the scope that was read; absent arms are empty). */
 export function editDataOf(arms: ArmRows): EditData {
   const of = <T>(key: string) => (arms.get(key) ?? []) as T[];
@@ -290,6 +298,6 @@ export function editDataOf(arms: ArmRows): EditData {
     collab: of<CollabRow>("collab"),
     creatorX: one<XRow>("x"),
     softwareLabels: of<{ v: string }>("sw").map((r) => r.v),
-    softwareLabelsTruncated: of<{ truncated: number }>("sw_overflow").length > 0,
+    softwareLabelsComplete: hasCompleteSoftwareLabels(arms),
   };
 }

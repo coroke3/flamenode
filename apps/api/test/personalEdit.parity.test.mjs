@@ -695,6 +695,67 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("U02 edit software receipt must be explicit and unique, without changing early access decisions", async () => {
+    const editable = ["ed-own1", "tok-alice", "edit"];
+    const denied = ["ed-none", "tok-bob", "no_access"];
+    let switchOnly;
+    for (const [id, token] of [["ed-staff", "tok-frank"], ["ed-staff2", "tok-alice"], ["ed-multi", "tok-frank"]]) {
+      const control = await call(url(id, ""), token);
+      if (control.status === 200 && control.body.kind === "switch_only") {
+        switchOnly = [id, token, "switch_only"];
+        break;
+      }
+    }
+    assert.ok(switchOnly);
+    const faults = [[], [{truncated:0},{truncated:0}], [{truncated:1},{truncated:0}],
+      [null], [{}], [{truncated:null}], [{truncated:false}], [{truncated:"0"}],
+      [{truncated:2}], [{truncated:1}], [0], [[]]];
+    for (const [id, token, kind] of [editable, denied, switchOnly]) {
+      const control = await call(url(id, ""), token);
+      assert.equal(control.status, 200);
+      assert.equal(control.body.kind, kind);
+      for (const injected of faults) {
+        const d1 = createD1(sqlite);
+        const prepare = d1.prepare;
+        let intercepted = 0;
+        d1.prepare = (sql) => {
+          const stmt = prepare(sql);
+          if (!sql.includes("'sw_overflow' AS k") && !sql.includes("SELECT 'sw_overflow' AS k")) return stmt;
+          // The scalar receipt has a fixed k alias and is emitted even for zero.
+          const bind = stmt.bind;
+          return {...stmt, bind(...values) {
+            const bound = bind(...values);
+            return {...bound, async all() {
+              const result = await bound.all();
+              const original = result.results.filter(row => row.k === "sw_overflow");
+              assert.equal(original.length, 1);
+              assert.deepEqual(JSON.parse(original[0].j), {truncated:0});
+              intercepted++;
+              return {...result, results: [
+                ...result.results.filter(row => row.k !== "sw_overflow"),
+                ...injected.map(value => ({k:"sw_overflow",j:JSON.stringify(value)})),
+              ]};
+            }};
+          }};
+        };
+        const r = await call(url(id, ""), token, {d1});
+        assert.equal(intercepted, 1);
+        if (kind === "edit") {
+          assert.equal(r.status, 503);
+          assert.deepEqual(r.body, {error:"unavailable"});
+        } else {
+          assert.equal(r.status, 200);
+          assert.deepEqual(canon(r.body), canon(control.body));
+        }
+        assert.deepEqual({statements:r.stats.statements,batches:r.stats.batches,writes:r.stats.writes},
+          {statements:3,batches:0,writes:0});
+        assert.equal(r.stats.maxBinds, control.stats.maxBinds);
+        assert.equal(r.headers.get("cache-control"), "private, no-store");
+        assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
+      }
+    }
+  });
+
   // ---------------- U02b: GET /api/personal/edit/:id/form-options ----------------
   const formUrl = (id, mode, offset, readScope, optionsSnapshotAt) => {
     const query = [
