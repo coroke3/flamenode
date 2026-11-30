@@ -357,7 +357,7 @@ export function requireInspectorResult(reply, method) {
   }
   if (reply.error !== undefined) throw new Error(`${method} failed: inspector error`);
   if (!reply.result || typeof reply.result !== "object" || Array.isArray(reply.result)) {
-    throw new Error(`${method} failed: missing inspector result`);
+    throw new Error(`${method} failed: missing inspector result (${JSON.stringify(reply).slice(0,800)})`);
   }
   return reply.result;
 }
