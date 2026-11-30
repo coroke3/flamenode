@@ -50,6 +50,61 @@ test("MIG-0733 T01/T02: operator alias, limit cap, GET filter and view links", (
   assert.deepEqual(parseChangedKeys('["title",4,null,"description"]'),["title","description"]);
 });
 
+test("MIG-0733 U01: scalar query filters preserve CURRENT semantics through API and view links", () => {
+  const defaults = {view:"table",table:"",operation:"",actor:"",record:"",
+    restore_status:"",since:"",until:"",limit:50};
+  const cases = [
+    ["limit=0.1",{"limit":1}],
+    ["limit=1e-2",{"limit":1}],
+    ["limit=1.9",{"limit":1}],
+    ["limit=100.1",{"limit":100}],
+    ["limit=2&limit=3",{"limit":50}],
+    ["limit=2&%6cimit=2",{"limit":50}],
+    ["limit=Infinity",{"limit":50}],
+    ["limit=-1",{"limit":50}],
+    ["actor=modern&actor=other&operator=legacy",{"actor":"legacy"}],
+    ["actor=modern&%61ctor=modern&operator=%20legacy%20",{"actor":"legacy"}],
+    ["actor=modern&actor=other",{"actor":""}],
+    ["actor=modern&actor=other&operator=legacy&operator=other",{"actor":""}],
+    ["actor=&operator=legacy",{"actor":""}],
+    ["actor=%20&operator=legacy",{"actor":""}],
+    ["actor=modern&operator=legacy",{"actor":"modern"}],
+    ["operator=legacy&operator=legacy",{"actor":""}],
+    ["operator=%20legacy%20",{"actor":"legacy"}],
+    ["table=videos&table=events",{"table":""}],
+    ["table=videos&%74able=videos",{"table":""}],
+    ["record=v1&record=v2",{"record":""}],
+    ["operation=update&operation=delete",{"operation":""}],
+    ["restore_status=restorable&restore_status=restored",{"restore_status":""}],
+    ["since=2026-10-01&since=2026-10-02",{"since":""}],
+    ["until=2026-10-01&%75ntil=2026-10-02",{"until":""}],
+    ["view=cards&view=cards",{"view":"table"}],
+    ["view=%20cards%20",{"view":"table"}],
+    ["view=timeline",{"view":"timeline"}],
+    ["view=cards",{"view":"cards"}],
+    ["since=2024-02-30",{"since":"2024-02-30"}],
+    ["table=%20videos%20&operation=update&actor=%20u1%20&limit=0.9&view=timeline",{"table":"videos","operation":"UPDATE","actor":"u1","limit":1,"view":"timeline"}],
+    ["actor=%E3%81%82%F0%9F%98%80&record=a%2Bb&unknown=secret&token=canary",{"actor":"あ😀","record":"a+b"}],
+  ];
+  for (const [query, overrides] of cases) {
+    const expected = {...defaults,...overrides};
+    const parsed = parseAuditListQuery(query);
+    assert.deepEqual(parsed,expected,query);
+    assert.deepEqual(parseAuditListQuery(new URLSearchParams(query)),expected,query);
+    const path = new URL(auditListApiPath(parsed),"https://test.invalid");
+    assert.equal(path.pathname,"/api/admin-read/audit",query);
+    assert.deepEqual(parseAuditListQuery(path.search),{...expected,view:"table"},query);
+    for(const key of ["view","operator","unknown","token"])assert.equal(path.searchParams.has(key),false,query);
+    assert.equal(path.searchParams.get("limit"),String(expected.limit),query);
+    for(const view of ["table","timeline","cards"]){
+      const href = new URL(auditViewHref(parsed,view),"https://test.invalid");
+      assert.equal(href.pathname,"/admin/audit",query);
+      assert.deepEqual(parseAuditListQuery(href.search),{...expected,view},query);
+      for(const key of ["operator","unknown","token"])assert.equal(href.searchParams.has(key),false,query);
+    }
+  }
+});
+
 test("MIG-0733 U01: list uses same-origin, no-store and validates response (fail closed)", async () => {
   const requests=[];
   const api=createAdminAuditApi(async (url,init)=>{

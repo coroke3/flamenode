@@ -16,18 +16,24 @@ const RESTORE_STATUSES = new Set(["restorable","restored","expired","not_restora
 
 export function parseAuditListQuery(search: string | URLSearchParams): AuditListQuery {
   const query = typeof search === "string" ? new URLSearchParams(search) : search;
-  const get = (key: string) => (query.get(key) ?? "").trim();
-  const requested = Number(query.get("limit") ?? "");
+  // CURRENT Next searchParams ignores repeated keys. Preserve an explicitly
+  // empty actor, but fall back to the legacy operator for absent/repeated actor.
+  const scalar = (key: string): string | undefined => {
+    const values = query.getAll(key);
+    return values.length === 1 ? values[0] : undefined;
+  };
+  const get = (key: string) => (scalar(key) ?? "").trim();
+  const requested = Number(get("limit"));
   const limit = Number.isFinite(requested) && requested > 0
-    ? Math.min(Math.floor(requested), 100) : 50;
-  const view = get("view");
+    ? Math.max(1, Math.min(Math.floor(requested), 100)) : 50;
+  const view = scalar("view");
   const operation = get("operation").toUpperCase();
   const status = get("restore_status");
   return {
     view: view === "cards" || view === "timeline" ? view : "table",
     table: get("table"),
     operation: OPERATIONS.has(operation) ? operation : "",
-    actor: query.has("actor") ? get("actor") : get("operator"),
+    actor: (scalar("actor") ?? scalar("operator") ?? "").trim(),
     record: get("record"),
     restore_status: RESTORE_STATUSES.has(status) ? status : "",
     since: get("since"),
