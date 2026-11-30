@@ -231,15 +231,14 @@ const REVERT_PARENT_PAIR_KEY_SAFE_SQL = `typeof(child.parent_request_id) = 'text
   AND length(CAST(child.parent_request_id AS BLOB)) = length(child.parent_request_id)
   AND instr(child.parent_request_id, char(0)) = 0`;
 
+// Keep only the eligible parent key in the materialized CTE. The child receipt
+// distinguishes an absent parent from a dropped tagged parent row without
+// concatenating large snapshots or adding a provider round trip.
 const REVERT_REQUEST_PAIR_SQL = `WITH requested_revert AS (
   ${X_IDENTITY_REQUEST_SELECT_SQL}
-)
-SELECT 'request' AS row_kind,
-  CASE WHEN ${REVERT_PARENT_PAIR_KEY_SAFE_SQL} THEN 1 ELSE 0 END AS pair_key_safe,
-  child.* FROM requested_revert AS child
-UNION ALL
-SELECT 'parent' AS row_kind, 1 AS pair_key_safe, ${X_IDENTITY_REQUEST_COLUMNS.map((column) => `parent.${column}`).join(", ")}
-FROM requested_revert AS child
+),
+paired_parent_id AS MATERIALIZED (
+SELECT parent.id FROM requested_revert AS child
 JOIN x_identity_requests AS parent ON parent.id = child.parent_request_id
 WHERE child.request_type = 'revert_merge'
   AND (${REVERT_PARENT_PAIR_KEY_SAFE_SQL})
@@ -253,11 +252,23 @@ WHERE child.request_type = 'revert_merge'
   )
   AND child.revert_deadline_at > 0
   AND child.revert_deadline_at >= ?
+  LIMIT 1
+)
+SELECT 'request' AS row_kind,
+  CASE WHEN ${REVERT_PARENT_PAIR_KEY_SAFE_SQL} THEN 1 ELSE 0 END AS pair_key_safe,
+  EXISTS(SELECT 1 FROM paired_parent_id) AS pair_parent_present,
+  child.* FROM requested_revert AS child
+UNION ALL
+SELECT 'parent' AS row_kind, 1 AS pair_key_safe, 1 AS pair_parent_present,
+  ${X_IDENTITY_REQUEST_COLUMNS.map((column) => `parent.${column}`).join(", ")}
+FROM paired_parent_id AS paired
+JOIN x_identity_requests AS parent ON parent.id = paired.id
 LIMIT 2`;
 
 type RevertRequestPairRow = MergeRequestRow & {
   row_kind: "request" | "parent";
   pair_key_safe: 0 | 1;
+  pair_parent_present: 0 | 1;
 };
 
 type RevertRequestPair = {
@@ -315,21 +326,26 @@ function snapshotRevertRequestPair(
   let request: MergeRequestRow | null = null;
   let parentRequest: MergeRequestRow | null = null;
   let parentKeySafe = false;
+  let parentPresent = false;
   for (const candidate of snapshotReceiptRows(result)) {
     const kind = ownReceiptValue(candidate, "row_kind");
     const keySafe = ownReceiptValue(candidate, "pair_key_safe");
     if (keySafe !== 0 && keySafe !== 1) throw unavailableReceipt();
+    const present = ownReceiptValue(candidate, "pair_parent_present");
+    if (present !== 0 && present !== 1) throw unavailableReceipt();
     const row = snapshotXIdentityRequestRow(candidate);
     if (kind === "request" && request === null && row.id === id) {
       request = row;
       parentKeySafe = keySafe === 1;
-    } else if (kind === "parent" && parentRequest === null && keySafe === 1) {
+      parentPresent = present === 1;
+    } else if (kind === "parent" && parentRequest === null && keySafe === 1 && present === 1) {
       parentRequest = row;
     } else throw unavailableReceipt();
   }
   if (parentKeySafe && (typeof request?.parent_request_id !== "string" || /[^ -~]/.test(request.parent_request_id))) {
     throw unavailableReceipt();
   }
+  if (parentPresent !== (parentRequest !== null)) throw unavailableReceipt();
   if (parentRequest && (!request || !parentKeySafe || parentRequest.id !== request.parent_request_id)) {
     throw unavailableReceipt();
   }

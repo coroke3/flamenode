@@ -769,6 +769,26 @@ if (runUnderRootTsx(import.meta.url)) {
       (r, child, parent) => ({ ...r, results: [child, parent, child] }),
       (r, child) => ({ ...r, results: [child, child] }),
       (r, child, parent) => ({ ...r, results: [parent] }),
+      // A child-only result is valid only when SQL reports no paired parent.
+      (r, child) => ({ ...r, results: [child] }),
+      (r, child, parent) => ({ ...r, results: [{ ...child, pair_parent_present: 0 }, parent] }),
+      (r, child, parent) => ({ ...r, results: [child, { ...parent, pair_parent_present: 0 }] }),
+      (r, child, parent) => ({ ...r, results: [{ ...child, pair_parent_present: "1" }, parent] }),
+      (r, child, parent) => ({ ...r, results: [child, { ...parent, pair_parent_present: null }] }),
+      (r, child, parent) => {
+        const { pair_parent_present, ...partial } = child;
+        return { ...r, results: [partial, parent] };
+      },
+      (r, child, parent) => {
+        const { pair_parent_present, ...partial } = parent;
+        return { ...r, results: [child, partial] };
+      },
+      (r, child, parent) => ({ ...r, results: [Object.defineProperty({ ...child }, "pair_parent_present", {
+        get() { getterCalls += 1; throw new Error("PAIR_CANARY"); },
+      }), parent] }),
+      (r, child, parent) => ({ ...r, results: [child, Object.defineProperty({ ...parent }, "pair_parent_present", {
+        get() { getterCalls += 1; throw new Error("PAIR_CANARY"); },
+      })] }),
       (r, child, parent) => ({ ...r, results: [{ ...child, id: "other" }, parent] }),
       (r, child, parent) => ({ ...r, results: [child, { ...parent, id: "other" }] }),
       (r, child, parent) => ({ ...r, results: [{ ...child, pair_key_safe: 0 }, parent] }),
@@ -830,6 +850,8 @@ if (runUnderRootTsx(import.meta.url)) {
                   const child = result.results.find(row => row.row_kind === "request");
                   const parent = result.results.find(row => row.row_kind === "parent");
                   assert.ok(child && parent);
+                  assert.equal(child.pair_parent_present, 1);
+                  assert.equal(parent.pair_parent_present, 1);
                   return fault(result, child, parent);
                 },
               };
