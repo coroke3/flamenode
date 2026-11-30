@@ -1776,7 +1776,7 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
   test("S3 #725: reuse pending count only for the exact CURRENT reservation count key", async () => {
-    for (const [raw, countKey, occupied, expectedReads, ineligiblePrefix = 0] of [
+    for (const [raw, countKey, occupied, expectedReads, ineligiblePrefix = 0, omitHint = false] of [
       ["\t@@X_Pend\u3000", "x_pend", true, 3],
       ["@ \t@X_Pend", "x_pend", true, 3],
       ["\t@@X_Pend\u3000", "x_pend", false, 3],
@@ -1790,6 +1790,10 @@ if (runUnderRootTsx(import.meta.url)) {
       // not narrow the authoritative pending set or bypass the cap.
       ["@X_Pend", "x_pend", true, 3, 101],
       ["\u00c4Pend", "\u00e4pend", true, 4, 101],
+      // Optional projection omission must retain exact legacy fallback,
+      // including both cap-denied and permitted paths.
+      ["\u00c4Pend", "\u00e4pend", true, 4, 0, true],
+      ["\u00c4Pend", "\u00e4pend", false, 4, 0, true],
     ]) {
       const a = world();
       const b = world();
@@ -1813,6 +1817,31 @@ if (runUnderRootTsx(import.meta.url)) {
             "version = version + 1 WHERE id = 'lim_1' AND event_id = 'ev_limit'",
           ).run(countKey);
         }
+      }
+      let omissionObserved = false;
+      if (omitHint) {
+        const prepare = b.d1.prepare.bind(b.d1);
+        b.d1.prepare = (sql) => {
+          const stmt = prepare(sql);
+          if (!sql.includes("AS pending_hint_count")) return stmt;
+          const bind = stmt.bind.bind(stmt);
+          stmt.bind = (...values) => {
+            const bound = bind(...values);
+            const first = bound.first.bind(bound);
+            bound.first = async () => {
+              const row = await first();
+              assert.equal(row.pending_hint_count, occupied ? 1 : 0);
+              assert.equal(row.single_pending_count_key, "\u00c4pend");
+              assert.equal(row.invalid_snapshot, 0);
+              omissionObserved = true;
+              // Model the optional wire projection being omitted; the
+              // reduced SQL boundary check separately exercises its size gate.
+              return { ...row, pending_hint_count: null };
+            };
+            return bound;
+          };
+          return stmt;
+        };
       }
       const token = "s3-pending-count-key-session";
       insert(b.sqlite, "session", {
@@ -1850,6 +1879,7 @@ if (runUnderRootTsx(import.meta.url)) {
         // A missed advisory hint preserves the pre-existing exact fallback.
         assert.equal(b.d1.stats.reads - reads, expectedReads, JSON.stringify(raw));
         assert.equal(b.d1.stats.batches - batches, occupied ? 0 : 1);
+        assert.equal(omissionObserved, omitHint, "optional receipt omission was exercised");
       } finally {
         thawB();
       }

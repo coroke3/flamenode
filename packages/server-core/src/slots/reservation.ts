@@ -704,6 +704,7 @@ type ReserveSnapshotRow = {
   active_x_count: number | null;
   single_pending_count_key: string | null;
   pending_x_count: number | null;
+  pending_hint_count: number | null;
 };
 
 async function loadReserveSnapshot(
@@ -754,14 +755,9 @@ async function loadReserveSnapshot(
       SELECT DISTINCT ${pendingReservationCountKeySql('"requested_x_id"')} AS "xid"
       FROM pending_list
     ),
-    pending_hint(raw, xid) AS (VALUES (?, ?)),
+    pending_hint(raw, xid, active_xid) AS (VALUES (?, ?, ?)),
     single_pending AS (
-      SELECT CASE
-        WHEN (SELECT xid FROM pending_hint) <> ''
-          AND EXISTS (SELECT 1 FROM pending_list
-            WHERE CAST("requested_x_id" AS BLOB) = CAST((SELECT raw FROM pending_hint) AS BLOB))
-          THEN (SELECT xid FROM pending_hint)
-        WHEN COUNT(*) = 1 THEN MIN("xid") ELSE NULL END AS "xid"
+      SELECT CASE WHEN COUNT(*) = 1 THEN MIN("xid") ELSE NULL END AS "xid"
       FROM pending_count_keys WHERE "xid" <> ''
     )
     SELECT
@@ -791,14 +787,26 @@ async function loadReserveSnapshot(
           AND (SELECT "xid" FROM single_pending) IS NOT NULL
         THEN ${logicalCountSubquerySql("(SELECT id FROM ev)", "(SELECT \"xid\" FROM single_pending)")}
         ELSE 0
-      END AS pending_x_count
+      END AS pending_x_count,
+      -- Retain the original mandatory key/count and wire budget. This
+      -- numeric receipt is optional: a longer JS-normalized key must not
+      -- turn an otherwise valid legacy snapshot into a wire-budget denial.
+      CASE WHEN COALESCE((SELECT "max_slot_reservation_groups_per_xid" FROM ev), 0) > 0
+          AND (SELECT xid FROM pending_hint) <> ''
+          AND (SELECT xid FROM pending_hint) IS NOT (SELECT active_xid FROM pending_hint)
+          AND (SELECT xid FROM pending_hint) IS NOT (SELECT xid FROM single_pending)
+          AND EXISTS (SELECT 1 FROM pending_list
+            WHERE CAST("requested_x_id" AS BLOB) = CAST((SELECT raw FROM pending_hint) AS BLOB))
+        THEN ${logicalCountSubquerySql("(SELECT id FROM ev)", "(SELECT xid FROM pending_hint)")}
+        ELSE NULL
+      END AS pending_hint_count
   `;
   return rawDb
     .prepare(boundedFirstD1SnapshotSql(query, [
       "event_json", "anchor_json", "actor_json", "approved_x_json",
       "pending_x_json", "staff_json", "neighbors_json", "replay_group_json",
       "active_x_count", "single_pending_count_key", "pending_x_count",
-    ]))
+    ], "pending_hint_count"))
     .bind(
       args.slotId,
       args.eventId,
@@ -807,6 +815,7 @@ async function loadReserveSnapshot(
       ...types,
       rawHint,
       hintCountKey,
+      activeCountKey,
       args.userId,
       args.userId,
       args.eventId,
@@ -947,6 +956,10 @@ export async function reserveSlotCore(
       currentReservations = Number(snapshot.active_x_count ?? 0);
     } else if (countKey === snapshot.single_pending_count_key) {
       currentReservations = Number(snapshot.pending_x_count ?? 0);
+    } else if (countKey === normalizeXId(normalizeXId(ctx.pendingCountHint)) &&
+        typeof snapshot.pending_hint_count === "number" &&
+        Number.isSafeInteger(snapshot.pending_hint_count) && snapshot.pending_hint_count >= 0) {
+      currentReservations = snapshot.pending_hint_count;
     } else {
       callerQueryCount += 1;
       currentReservations = await loadLogicalReservationCountForXId(db, {
