@@ -603,3 +603,42 @@ npm run benchmark:api-cpu -- --mode wrangler --d1 replay --only MIG-0626-U06-LIK
 ### Fixture-order alignment correction (2026-11-30 JST)
 
 The X-keyed fixture's first five sample IDs are pinned to CURRENT's row-scan order: `04-abs-equal`, `03-abs-above`, `ratio-equal`, `02-ratio-above`, `01-ratio-tie`. The numeric prefixes on the last two rows are intentional; do not alphabetically reorder the fixture. Auth-side comparison data includes the bookmark-only rows, while the measured candidate continues to count only X-keyed likes.
+
+## MIG-0626 U06 — opt-in per-check `notification_failed_volume` CPU scenario
+
+This diagnostic is deliberately **not part of the default 155-scenario campaign**. Select it with `--only MIG-0626-U06-NOTIFICATION-FAILED-VOLUME`; the selector adds the normal `BASELINE` scenario and marks the run partial.
+
+- Exact route: `GET /api/admin-read/ops/health/checks/notification_failed_volume`
+- Fixture version: `MIG-0626-U06-FAILED-NOTIFICATION-V1`
+- Normal kind: 19 failed notifications plus five newer `sent` controls; expected count 19 and status `info`.
+- Limit kind: 500 failed notifications plus five newer `sent` controls; expected count 500 and status `warn`.
+- Invalid kind: authenticated request for an unknown check ID; expected 404 without the per-check query.
+- The fixture deletes only its own ID prefix. Unrelated failed notifications deliberately change the total and invalidate the exact response receipt; run this scenario in isolation (plus mandatory BASELINE), not alongside other notification-mutating fixtures.
+- Each valid response pins the exact count, newest-first five sample IDs/types, `private, no-store`, JSON media type, 64-KiB ceiling, D1 statement count and returned-row vector. Expected valid receipt: HTTP 200, two D1 statements, per-query rows `[1, 5]` (six total rows including session). Invalid: HTTP 404, one statement, rows `[1]`.
+
+Example opt-in app-CPU run:
+
+```bash
+npm run benchmark:api-cpu -- --mode wrangler --d1 replay --only MIG-0626-U06-NOTIFICATION-FAILED-VOLUME --samples 50 --warmup 10 --cold-samples 50
+```
+
+## MIG-0626 U06 — opt-in per-check `reservation_group_user_mix` CPU scenario
+
+This diagnostic is also **not part of the default 155-scenario campaign**. Select it with `--only MIG-0626-U06-RESERVATION-GROUP-USER-MIX`; the selector adds the mandatory `BASELINE` and marks the run partial.
+
+- Exact route: `GET /api/admin-read/ops/health/checks/reservation_group_user_mix`
+- Fixture version: `MIG-0626-U06-MIXED-RESERVATION-GROUPS-V1`
+- Normal kind: 19 mixed reservation groups, two reserved slots per group (38 rows total).
+- Limit kind: 500 mixed reservation groups, two reserved slots per group (1,000 rows total).
+- Each group has distinct `reserved_by_user_id` values and a shared seeded X ID, so the existing mixed-user predicate is exercised without relying on X-ID variation.
+- The expected result pins the full mixed-group count and the first five `reservation_group_id` values in ascending order. Expected valid receipt: HTTP 200, two D1 statements, per-query rows `[1, 5]` (six total including session). Empty population is represented by one explicit zero-count row; invalid unknown check ID is HTTP 404, one statement, rows `[1]`.
+- The fixture deletes only its own slot-ID prefix. Unrelated mixed groups deliberately change the count and ordered sample; run this scenario in isolation (plus mandatory BASELINE), not alongside other slot-mutating fixtures.
+- The #505 route applies a five-sample and 10,000-byte identifier budget. The fixture IDs are intentionally short; existing #505 tests, not this CPU fixture, cover oversized and malformed provider receipts.
+
+Example opt-in app-CPU run:
+
+```bash
+npm run benchmark:api-cpu -- --mode wrangler --d1 replay --only MIG-0626-U06-RESERVATION-GROUP-USER-MIX --samples 50 --warmup 10 --cold-samples 50
+```
+
+**Combined-source prerequisite:** these #505 per-check routes are not present on the standalone #456 branch until #505 is merged. Before then, run diagnostics only in a temporary combined checkout containing the exact reviewed #505 U06 route source and the #456 harness. Do not copy #505 runtime code into #456. `--d1 replay` measures the Workerd application path with deterministic recorded D1 results; it is not actual Cloudflare D1 provider latency/billed-transfer evidence. Neither these fixture checks nor a skipped optional benchmark job constitute CPU acceptance. Quiet-host BASELINE, at least 50 valid samples per required kind, warm S2 <7 ms, D-12/T17, full 155-scenario campaign, provider/tail evidence and qualified independent review remain separate gates.
