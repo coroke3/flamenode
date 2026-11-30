@@ -1843,6 +1843,85 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("SEC #716 / S3 #725: reserve-only pending hint is bounded before the admission row", async () => {
+    const fixtures = [
+      ["ASCII128", "a".repeat(128), true],
+      ["ASCII129", "a".repeat(129), false],
+      ["emoji128", "🌀".repeat(128), true],
+      ["emoji129", "🌀".repeat(129), false],
+      ["JSON escaped controls", String.fromCharCode(1).repeat(128), true],
+      ["short NUL", "a" + String.fromCharCode(0) + "b", false],
+      ["NUL plus oversized text", String.fromCharCode(0) + "x".repeat(180_000), false],
+      ["empty normalized key", " \t@@\u3000", false],
+    ];
+    for (const [label, raw, accepted] of fixtures) {
+      const w = world();
+      const thaw = freeze();
+      try {
+        w.sqlite.prepare("UPDATE user SET active_x_user_id = NULL WHERE id = 'u_pend'").run();
+        w.sqlite.prepare("UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'").run(raw);
+        const token = "s3-pending-hint-wire";
+        insert(w.sqlite, "session", {
+          sessionToken: token, userId: "u_pend", expires: NOW_SEC * 1000 + 60000,
+        });
+        const before = state(w);
+        const gateRows = [];
+        const prepare = w.d1.prepare.bind(w.d1);
+        w.d1.prepare = (sql) => {
+          const stmt = prepare(sql);
+          if (!sql.includes("slot_combined_write_gate")) return stmt;
+          const bind = stmt.bind.bind(stmt);
+          stmt.bind = (...values) => {
+            const bound = bind(...values);
+            const first = bound.first.bind(bound);
+            bound.first = async () => {
+              const row = await first();
+              gateRows.push({ row, sql });
+              return row;
+            };
+            return bound;
+          };
+          return stmt;
+        };
+        for (const operation of ["reserve", "release"]) {
+          const reads = w.d1.stats.reads;
+          const response = await app.request(SITE + "/api/events/ev_limit/slots/lim_2/" + operation, {
+            method: "POST",
+            headers: {
+              Origin: SITE, cookie: "__Secure-authjs.session-token=" + token,
+              "content-type": "application/json",
+            },
+            // Invalid JSON reaches the mounted gate but prevents the operation
+            // snapshot/any mutation. Existing malformed-snapshot cases separately
+            // require 503 for valid requests carrying invalid legacy identity data.
+            body: "[",
+          }, { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE });
+          const body = await response.json();
+          assert.equal(response.status, 400, label + ": " + operation);
+          assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+          assert.equal(body.ok, false, label);
+          assert.equal(w.d1.stats.reads - reads, 2, label);
+          assert.equal(w.d1.stats.batches, 0, label);
+          assert.deepEqual(state(w), before, label);
+          assert.ok(Buffer.byteLength(JSON.stringify(body), "utf8") < 2048, label);
+          const { row, sql } = gateRows.at(-1);
+          assert.equal(row.slot_combined_write_gate, 1, label);
+          assert.equal(row.pending_count_hint, operation === "reserve" && accepted ? raw : null, label);
+          assert.equal(sql.includes("pending_hint_rows"), operation === "reserve", label);
+          assert.ok(Buffer.byteLength(JSON.stringify(row), "utf8") < 64 * 1024, label);
+          if (operation === "reserve" && accepted) {
+            assert.ok(Buffer.byteLength(row.pending_count_hint, "utf8") <= 512, label);
+            assert.ok(Array.from(row.pending_count_hint).length <= 128, label);
+          }
+        }
+        assert.equal(gateRows.length, 2, label);
+      } finally {
+        thaw();
+        w.sqlite.close();
+      }
+    }
+  });
+
   test("S3 #725: a changed pending identity never reuses a stale gate count", async () => {
     for (const [nextRaw, nextKey, expectedReads] of [
       ["@X_Pend", "x_pend", 3],
@@ -2373,7 +2452,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const maxBytes = Buffer.byteLength(all, "utf8");
     assert.ok(Buffer.byteLength(exceptReserve, "utf8") > 768,
       "regression must exercise the previously rejected valid list");
-    // Seven identity/mode caps and the unchanged exception cap sum to 8,064.
+    // The reserve-only pending hint adds at most 512 raw UTF-8 bytes. The\n    // feature list itself now crosses D1 only as a scalar state.\n    assert.ok((8064 + 512) * 6 + 2048 < 64 * 1024,\n      "bounded pending hint plus the existing gate fields fit the row envelope");\n    // Seven identity/mode caps and the unchanged exception cap sum to 8,064.
     // Worst-case six-byte JSON escaping plus 2KiB of fixed keys/numbers stays bounded.
     assert.ok((8064 + maxBytes) * 6 + 2048 < 64 * 1024,
       "canonical feature growth must not violate the full gate-row wire budget");
