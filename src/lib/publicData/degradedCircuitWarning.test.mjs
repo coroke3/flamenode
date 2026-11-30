@@ -1638,6 +1638,7 @@ test("SEC-798: waitUntil registration owns bookkeeping before first KV access", 
         },
         getOperationModeKv() { trace.push("binding"); return kv; },
         Date: { now: () => 60000 },
+        performance: { now: () => 0 },
         setTimeout: () => assert.fail("unexpected timer: " + label),
         console: { warn: () => assert.fail("unexpected warning: " + label) },
       });
@@ -1712,6 +1713,7 @@ test("SEC-798: overlapping waitUntil bookkeeping retains request-local bindings"
       return state?.kv;
     },
     Date: { now: () => 60000 },
+    performance: { now: () => 0 },
     setTimeout: () => assert.fail("unexpected timer"),
     console: { warn: () => assert.fail("unexpected warning") },
   });
