@@ -678,19 +678,34 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("#924 rejects aggregate decoded-ID overflow before encoding the full inventory", async () => {
+  test("#924 rejects aggregate decoded-ID JSON overflow after the bounded first receipt", async () => {
     const videoId = "av-924-incremental-bind-budget";
     const path = "/videos/" + videoId + "/members";
     const ids = Array.from({ length: 100 }, (_, index) => {
       const prefix = "vm-924-budget-" + String(index).padStart(3, "0") + "-";
-      return prefix + "\u0001".repeat(80_000);
+      return prefix + "\u0001".repeat(50_000);
     });
+    const rawIdBytes = ids.reduce((total, id) => total + Buffer.byteLength(id), 0);
+    const firstReadBudget = 64 * 1024 * 99;
+    const aggregateJsonBytes = ids.reduce(
+      (total, id) => total + Buffer.byteLength(JSON.stringify(id)),
+      2,
+    ) + ids.length - 1;
+    assert.ok(rawIdBytes <= firstReadBudget,
+      "the SQL-side first receipt admits this raw identity inventory");
+    assert.ok(rawIdBytes * 6 < 50_000_000,
+      "worst-case JSON escaping remains below the D1 query-response ceiling");
+    assert.ok(aggregateJsonBytes > firstReadBudget,
+      "escaped JSON exceeds the aggregate 99-fragment budget after the first receipt");
+    assert.ok(Math.ceil(aggregateJsonBytes / (64 * 1024)) > 99,
+      "the complete escaped inventory cannot fit the allowed JSON fragments");
+
     const oneIdJsonBytes = Buffer.byteLength(JSON.stringify(ids[0]));
-    const oneGroupBytes = 4 * oneIdJsonBytes + 5; // four IDs, three commas and array brackets
-    assert.ok(oneGroupBytes <= 1_999_000, "four escaped IDs fit one independently parsed D1 group");
-    assert.ok(oneGroupBytes + oneIdJsonBytes + 1 > 1_999_000, "a fifth escaped ID requires another group");
-    assert.ok(Math.ceil(oneGroupBytes / (64 * 1024)) * 4 > 99,
-      "four full groups exceed the aggregate 99-fragment budget");
+    const sixIdGroupBytes = 6 * oneIdJsonBytes + 7;
+    assert.ok(sixIdGroupBytes <= 1_999_000,
+      "six escaped IDs fit one independently parsed D1 group");
+    assert.ok(sixIdGroupBytes + oneIdJsonBytes + 1 > 1_999_000,
+      "a seventh escaped ID requires another group");
 
     sqlite.exec("SAVEPOINT member_id_incremental_budget");
     try {
@@ -705,12 +720,27 @@ if (runUnderRootTsx(import.meta.url)) {
 
       const baseD1 = createD1(sqlite);
       const prepare = baseD1.prepare;
+      let firstRows = null;
       let finalPrepared = 0;
       const d1 = {
         ...baseD1,
         prepare(sql) {
+          const statement = prepare(sql);
           if (sql.includes("FROM video_chapters c")) finalPrepared++;
-          return prepare(sql);
+          return {
+            ...statement,
+            bind(...args) {
+              const bound = statement.bind(...args);
+              return {
+                ...bound,
+                async all() {
+                  const result = await bound.all();
+                  if (sql.includes("identityBudget AS MATERIALIZED")) firstRows = result.results;
+                  return result;
+                },
+              };
+            },
+          };
         },
       };
 
@@ -731,10 +761,20 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(res.body, { error: "unavailable" });
       assert.equal(res.stats.writes, 0);
       assert.equal(res.stats.batches, 0);
-      assert.equal(finalPrepared, 0, "aggregate overflow is rejected before preparing the final D1 statement");
-      assert.equal(res.stats.statements, 2, "session plus the SQL-bounded first identity receipt only");
-      assert.equal(encodedControlSlices, 0,
-        "SQL returns the compact overflow sentinel before any decoded member ID is returned or JSON encoded");
+      assert.equal(res.stats.statements, 2,
+        "session plus the complete but raw-byte-bounded first identity receipt only");
+      assert.equal(finalPrepared, 0,
+        "aggregate JSON overflow is rejected before preparing the final D1 statement");
+      assert.ok(Array.isArray(firstRows), "the first identity receipt was observed");
+      assert.equal(firstRows.length, 101);
+      assert.equal(firstRows[0].k, 0);
+      assert.equal(firstRows[0].id, videoId);
+      assert.equal(firstRows.filter(row => row.k === 1).length, 100,
+        "all decoded IDs pass the SQL raw-byte gate and reach application code");
+      assert.ok(firstRows.slice(1).every(row => row.k === 1 && row.id.includes("\u0001")));
+      assert.equal(firstRows.filter(row => row.k === 2 || row.k === 3).length, 0);
+      assert.ok(encodedControlSlices > 0 && encodedControlSlices < 500,
+        "incremental escaped-ID measurement stops after a bounded prefix, not the full inventory");
     } finally {
       sqlite.exec("ROLLBACK TO member_id_incremental_budget; RELEASE member_id_incremental_budget");
     }
