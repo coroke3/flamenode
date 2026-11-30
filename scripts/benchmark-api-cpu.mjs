@@ -4062,7 +4062,7 @@ export function readBenchmarkCheckout(cwd = REPO_ROOT, env = process.env) {
     "GIT_SHALLOW_FILE", "GIT_IMPLICIT_WORK_TREE", "GIT_QUARANTINE_PATH",
   ]);
   if (Object.keys(env).some(key => redirects.has(key.toUpperCase()))) return unknown;
-  const git = (args, options = {}) => spawnSync("git", ["--no-replace-objects", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", ...args], {
+  const git = (args, options = {}) => spawnSync("git", ["--no-replace-objects", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.trustctime=true", "-c", "core.checkStat=default", ...args], {
     ...DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS, cwd, env, ...options,
   });
   try {

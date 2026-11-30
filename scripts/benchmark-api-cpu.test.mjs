@@ -835,6 +835,80 @@ test("MIG-0639 source receipt checks actual Git index flags in a disposable chec
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("MIG-0639 source receipt ignores relaxed Git stat settings", { skip: process.platform !== "linux" }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-stat-receipt-"));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = os.devNull;
+  const git = (args, extra = {}) => {
+    const r = spawnSync("git", args, { cwd: dir, env: { ...env, ...extra }, encoding: "utf8", timeout: 10000, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024 });
+    assert.equal(r.status, 0, String(r.stderr));
+    return r.stdout;
+  };
+  const file = "measured.mjs", source = path.join(dir, file);
+  const original = "export const value = 1;\n", changed = "export const value = 2;\n";
+  const timestamp = new Date("2020-01-01T00:00:00Z");
+  const configPath = path.join(dir, ".git", "config"), indexPath = path.join(dir, ".git", "index");
+  const variants = [
+    ["default", "true", "default", {}],
+    ["local trustctime", "false", "default", {}],
+    ["local checkStat", "true", "minimal", {}],
+    ["local both", "false", "minimal", {}],
+    ["environment both", "true", "default", { GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "core.trustctime", GIT_CONFIG_VALUE_0: "false", GIT_CONFIG_KEY_1: "core.checkStat", GIT_CONFIG_VALUE_1: "minimal" }],
+  ];
+  const configure = (trust, stat) => {
+    git(["config", "core.trustctime", trust]);
+    git(["config", "core.checkStat", stat]);
+  };
+  try {
+    git(["init", "-q", "--object-format=sha1"]);
+    git(["config", "user.name", "Fixture"]);
+    git(["config", "user.email", "fixture@example.invalid"]);
+    git(["config", "commit.gpgsign", "false"]);
+    git(["config", "core.autocrlf", "false"]);
+    configure("true", "default");
+    fs.writeFileSync(source, original);
+    fs.utimesSync(source, timestamp, timestamp);
+    git(["add", "--", file]);
+    git(["commit", "-qm", "fixture"]);
+    const commit = git(["rev-parse", "HEAD"]).trim();
+    const blob = git(["rev-parse", `HEAD:${file}`]).trim();
+    const before = fs.statSync(source);
+    const observe = (extra, expected, label) => {
+      const index = fs.readFileSync(indexPath), config = fs.readFileSync(configPath);
+      const receipt = { commit, worktree: expected };
+      assert.deepEqual(readBenchmarkCheckout(dir, { ...env, ...extra }), receipt, label);
+      assert.deepEqual(readBenchmarkCheckout(dir, { ...env, ...extra }), receipt, label);
+      assert.deepEqual(fs.readFileSync(indexPath), index, label);
+      assert.deepEqual(fs.readFileSync(configPath), config, label);
+    };
+    for (const [label, trust, stat, extra] of variants) {
+      configure(trust, stat);
+      observe(extra, "clean", label);
+    }
+    // Old fixed mtime avoids Git's racy-clean special case. Wait for a
+    // different whole-second ctime even on a coarse Linux filesystem.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+    fs.writeFileSync(source, changed);
+    fs.utimesSync(source, timestamp, timestamp);
+    const after = fs.statSync(source);
+    assert.equal(after.size, before.size);
+    assert.equal(after.mtimeMs, before.mtimeMs);
+    assert.ok(Math.floor(after.ctimeMs / 1000) > Math.floor(before.ctimeMs / 1000));
+    assert.notEqual(git(["hash-object", "--", file]).trim(), blob);
+    for (const [label, trust, stat, extra] of variants) {
+      configure(trust, stat);
+      assert.equal(git(["ls-files", "-v", "--", file], extra), `H ${file}\n`, label);
+      const status = git(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status", "--porcelain=v1", "--untracked-files=normal"], extra);
+      // The combined local/env controls must actually reproduce the legacy
+      // false-clean; otherwise this regression did not exercise the defect.
+      if (label === "local both" || label === "environment both") assert.equal(status, "", label);
+      if (label === "default") assert.notEqual(status, "", label);
+      observe(extra, "dirty", label);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("MIG-0639 source receipt rejects redirected Git checkout context and replacement refs", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-root-receipt-"));
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
