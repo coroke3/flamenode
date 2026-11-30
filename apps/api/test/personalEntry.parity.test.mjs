@@ -1015,6 +1015,21 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual([control.body.eventOptions.length, control.body.truncated, control.body.nextOffset], [0, false, null]);
       const cases = (scopedTerminal ? [] : invalid).map(receipts => ({ receipts, extraRows: [] }));
       if (key === "ev_more") cases.push({ receipts: [{ more: 1 }], extraRows: [] });
+      if (key === "acc_terminal") {
+        const injectedEvent = (id) => ({
+          k: "acc",
+          j: JSON.stringify({ id, title: "Injected", parts_json: null,
+            youtube_description_template: null, required_video_fields_json: null }),
+        });
+        cases.push({
+          receipts: [{ more: 1 }],
+          extraRows: [injectedEvent("injected-terminal-positive")],
+        });
+        cases.push({
+          receipts: [{ more: 0 }],
+          extraRows: Array.from({ length: 101 }, (_, i) => injectedEvent("injected-terminal-limit-" + i)),
+        });
+      }
       if (scopedTerminal) {
         // This scoped page permits 20 rows. A valid zero receipt must not
         // permit a larger provider result to become a usable partial page.
