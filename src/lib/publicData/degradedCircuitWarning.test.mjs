@@ -18,11 +18,19 @@ function runtime(getOperationModeKv, Date, setTimeout, console) {
       missWithGeneration: (nowMs, generation) => recordDegradedCircuitR2Miss(nowMs, generation),
       hit: recordDegradedCircuitR2Hit,
       isOpen: isDegradedD1CircuitOpen,
+      slotWrite: async key => {
+        const kv = getOperationModeKv();
+        if (!kv) throw new Error("test KV unavailable");
+        await waitForKvWriteSlot(key);
+        noteKvWriteAttempt(key);
+        await kv.put(key, "slot");
+      },
       seed: s => { missAccumulator = s; },
       snapshot: () => ({ pending: missAccumulator?.pending, open: localCircuitState.open,
         openUntil: localCircuitState.openUntil, hitStreak: localCircuitState.hitStreak,
         openGeneration: localCircuitState.open ? openGenerationRevision : null,
         trackedWriteKeys: lastKvWriteAttemptAt.size, writeHistoryOverflowed: kvWriteHistoryOverflowed,
+        lastObservedKvWriteClockAt,
         known: openMarkerKnown, stage: openRepair?.stage ?? null, inflight: openRepairInFlight,
         revision: circuitRevision, closeInFlight: hitCloseInFlight }),
     })
@@ -37,6 +45,7 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
   const missKey = "public:degraded_circuit:miss:1";
   const values = new Map([[missKey, String(initial)], [hitKey, "2"]]);
   const writes = [], warnings = [], writeTimes = [], rateViolations = [], reads = [];
+  let monotonicNow = 0;
   const expirations = new Map();
   let gate = null;
   let gatedOp = null, gatedKey = null;
@@ -46,11 +55,11 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
   function recordWrite(op, key, value) {
     writes.push(value === undefined ? [op, key] : [op, key, value]);
     writeTimes.push([op, key, now]);
-    if (now - (lastWrite.get(key) ?? -Infinity) < 1000) {
-      rateViolations.push([op, key, now]);
+    if (monotonicNow - (lastWrite.get(key) ?? -Infinity) < 1000) {
+      rateViolations.push([op, key, now, monotonicNow]);
       throw new Error("test rate limit");
     }
-    lastWrite.set(key, now);
+    lastWrite.set(key, monotonicNow);
   }
   async function pauseIfSelected(op, key) {
     if (gate && gatedOp === op && gatedKey === key) {
@@ -104,7 +113,7 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
   };
   const api = runtime(() => kv, { now: () => now },
     (resolve, ms) => {
-      const finish = () => { now += ms; resolve(); };
+      const finish = () => { now += ms; monotonicNow += ms; resolve(); };
       if (gate && gatedOp === "wait" && gatedKey === openKey) {
         void pauseIfSelected("wait", openKey).then(finish);
       } else finish();
@@ -114,7 +123,8 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
   return { ...api, values, writes, warnings, writeTimes, rateViolations, reads, openKey, hitKey, missKey,
     get: key => kv.get(key),
     failNextOpenGet() { faults.push("open-get"); },
-    tick(ms) { now += ms; }, now: () => now,
+    tick(ms) { now += ms; monotonicNow += Math.max(0, ms); },
+    jump(ms) { now += ms; }, now: () => now,
     replaceRemoteMarker(present) {
       // Model a provider-side change without a local revision or local write.
       if (present) { values.set(openKey, "1"); expirations.set(openKey, now + 90000); }
@@ -234,6 +244,20 @@ function registerTests(test, equal, runtime) {
     equal(f.values.get(f.missKey), "2", "only the two active-bucket misses are committed after the slot recovers");
     equal(f.snapshot().pending, 0, "the expired bucket pending count is not carried forward");
     equal(f.rateViolations.length, 0);
+  });
+
+  test("SEC-798: partial clock rollback is rejected across distinct tracked keys", async () => {
+    const f = make({initial:0});
+    f.tick(-59000); // wall clock 1000; no real time has elapsed
+    await f.slotWrite("slot:A");
+    f.jump(1000); // another key observes wall clock 2000
+    await f.slotWrite("slot:B");
+    f.jump(-500); // wall clock 1500: A's per-key elapsed remains positive
+    await assert.rejects(f.slotWrite("slot:A"), /clock moved backwards/);
+    equal(f.writes.filter(x => x[1] === "slot:A").length, 1);
+    equal(f.writes.filter(x => x[1] === "slot:B").length, 1);
+    equal(f.rateViolations.length, 0);
+    equal(f.snapshot().lastObservedKvWriteClockAt, 2000);
   });
 
   test("SEC-798: write-slot history is bounded and evicted keys use a conservative fallback", async () => {

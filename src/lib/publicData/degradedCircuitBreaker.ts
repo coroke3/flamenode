@@ -38,6 +38,8 @@ let missFlushInFlight = false;
 const MAX_TRACKED_KV_WRITE_KEYS = 16;
 const lastKvWriteAttemptAt = new Map<string, number>();
 let lastAnyKvWriteAttemptAt = Number.NEGATIVE_INFINITY;
+// Detect a clock rollback even when the selected key's own elapsed time stays positive.
+let lastObservedKvWriteClockAt = Number.NEGATIVE_INFINITY;
 let kvWriteHistoryOverflowed = false;
 
 function getLastKvWriteAttemptAt(key: string): number {
@@ -45,7 +47,15 @@ function getLastKvWriteAttemptAt(key: string): number {
   return tracked ?? (kvWriteHistoryOverflowed ? lastAnyKvWriteAttemptAt : Number.NEGATIVE_INFINITY);
 }
 
+function observeKvWriteClock(nowMs: number): void {
+  if (!Number.isFinite(nowMs) || nowMs < lastObservedKvWriteClockAt) {
+    throw new Error("degraded circuit KV clock moved backwards");
+  }
+  lastObservedKvWriteClockAt = nowMs;
+}
+
 function noteKvWriteAttempt(key: string, at: number = Date.now()): void {
+  observeKvWriteClock(at);
   if (!lastKvWriteAttemptAt.has(key) && lastKvWriteAttemptAt.size >= MAX_TRACKED_KV_WRITE_KEYS) {
     lastKvWriteAttemptAt.clear();
     kvWriteHistoryOverflowed = true;
@@ -109,8 +119,9 @@ function markCircuitClosed(nowMs: number): void {
 
 async function waitForKvWriteSlot(key: string): Promise<void> {
   while (true) {
-    const elapsed = Date.now() - getLastKvWriteAttemptAt(key);
-    if (elapsed < 0) throw new Error("degraded circuit KV clock moved backwards");
+    const nowMs = Date.now();
+    observeKvWriteClock(nowMs);
+    const elapsed = nowMs - getLastKvWriteAttemptAt(key);
     const remaining = DEGRADED_CIRCUIT_KV_WRITE_INTERVAL_MS - elapsed;
     if (remaining <= 0) return;
     await new Promise<void>((resolve) => setTimeout(resolve, remaining));
