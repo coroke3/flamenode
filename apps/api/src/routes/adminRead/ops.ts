@@ -50,6 +50,8 @@ const MAX_OPS_KV_STATE_BYTES = 64 * 1024;
 // Mutation cursor validation is 128 UTF-16 code units, also for persisted KV.
 const MAX_OPS_BACKFILL_CURSOR_CODE_UNITS = 128;
 const MAX_OPS_ROW_TEXT_CODE_UNITS = 8192;
+/** Draft pre-transfer cap across the four displayed operational-health sample groups. */
+const MAX_OPERATIONAL_HEALTH_SAMPLE_BYTES = 10_000;
 const MAX_BACKFILL_SUMMARY_ERROR_CODE_UNITS = 1024;
 const OMITTED_BACKFILL_ERROR = "長いエラー詳細は応答サイズ上限のため省略しました。";
 const utf8Encoder = new TextEncoder();
@@ -329,27 +331,108 @@ adminOpsRoutes.get("/health", async (c) => {
   let error: AdminHealthResponse["error"] = null;
   try {
     const { results: rows } = await c.env.DB.prepare(
-      `SELECT 'system_settings_single_row' AS check_id, COUNT(*) AS total_count, NULL AS a, NULL AS b, NULL AS c FROM system_settings
-       UNION ALL
-       SELECT 'notification_processing_stuck', total_count, id, processing_started_at, NULL FROM (SELECT * FROM (
-         SELECT id, processing_started_at, COUNT(*) OVER() AS total_count FROM notification_outbox
-          WHERE status = 'processing' AND processing_started_at IS NOT NULL AND processing_started_at < ?1
-          ORDER BY processing_started_at LIMIT 10) LIMIT 5)
-       UNION ALL
-       SELECT 'notification_failed_volume', total_count, id, type, NULL FROM (SELECT * FROM (
-         SELECT id, type, COUNT(*) OVER() AS total_count FROM notification_outbox
-          WHERE status = 'failed' ORDER BY created_at DESC LIMIT 10) LIMIT 5)
-       UNION ALL
-       SELECT 'open_moderation_cases_overdue', total_count, id, video_id, NULL FROM (SELECT * FROM (
-         SELECT id, video_id, COUNT(*) OVER() AS total_count FROM video_moderation_cases
-          WHERE status = 'open' AND due_at IS NOT NULL AND due_at < ?2 ORDER BY due_at LIMIT 10) LIMIT 5)
-       UNION ALL
-       SELECT 'x_id_merge_pending_stale', total_count, id, source_x_user_id, target_x_user_id FROM (SELECT * FROM (
-         SELECT id, source_x_user_id, target_x_user_id, COUNT(*) OVER() AS total_count FROM x_identity_requests
-          WHERE request_type = 'merge' AND status = 'pending' AND requested_at < ?3 ORDER BY requested_at LIMIT 10) LIMIT 5)`,
+      `WITH diagnostic_rows AS MATERIALIZED (
+         SELECT 0 AS group_order, 0 AS sample_order,
+                'system_settings_single_row' AS check_id, COUNT(*) AS total_count,
+                NULL AS a, NULL AS b, NULL AS c, 0 AS sample_bytes, 1 AS sample_types_ok
+           FROM system_settings
+         UNION ALL
+         SELECT 1, sample_order, 'notification_processing_stuck', total_count, id, processing_started_at, NULL,
+                length(CAST(id AS BLOB)) + length(CAST(processing_started_at AS BLOB)),
+                CASE WHEN typeof(id) = 'text' AND typeof(processing_started_at) = 'integer' THEN 1 ELSE 0 END
+         FROM (
+           SELECT id, processing_started_at, total_count,
+                  ROW_NUMBER() OVER (ORDER BY processing_started_at) AS sample_order
+           FROM (
+             SELECT id, processing_started_at, COUNT(*) OVER() AS total_count
+               FROM notification_outbox
+              WHERE status = 'processing' AND processing_started_at IS NOT NULL AND processing_started_at < ?1
+              ORDER BY processing_started_at LIMIT 10
+           )
+           LIMIT 5
+         )
+         UNION ALL
+         SELECT 2, sample_order, 'notification_failed_volume', total_count, id, type, NULL,
+                length(CAST(id AS BLOB)) + COALESCE(length(CAST(type AS BLOB)), 0),
+                CASE WHEN typeof(id) = 'text' AND (type IS NULL OR typeof(type) = 'text') THEN 1 ELSE 0 END
+         FROM (
+           SELECT id, type, total_count,
+                  ROW_NUMBER() OVER (ORDER BY created_at DESC) AS sample_order
+           FROM (
+             SELECT id, type, created_at, COUNT(*) OVER() AS total_count
+               FROM notification_outbox
+              WHERE status = 'failed'
+              ORDER BY created_at DESC LIMIT 10
+           )
+           LIMIT 5
+         )
+         UNION ALL
+         SELECT 3, sample_order, 'open_moderation_cases_overdue', total_count, id, video_id, NULL,
+                length(CAST(id AS BLOB)) + COALESCE(length(CAST(video_id AS BLOB)), 0),
+                CASE WHEN typeof(id) = 'text' AND (video_id IS NULL OR typeof(video_id) = 'text') THEN 1 ELSE 0 END
+         FROM (
+           SELECT id, video_id, total_count,
+                  ROW_NUMBER() OVER (ORDER BY due_at) AS sample_order
+           FROM (
+             SELECT id, video_id, due_at, COUNT(*) OVER() AS total_count
+               FROM video_moderation_cases
+              WHERE status = 'open' AND due_at IS NOT NULL AND due_at < ?2
+              ORDER BY due_at LIMIT 10
+           )
+           LIMIT 5
+         )
+         UNION ALL
+         SELECT 4, sample_order, 'x_id_merge_pending_stale', total_count, id, source_x_user_id, target_x_user_id,
+                length(CAST(id AS BLOB)) +
+                  COALESCE(length(CAST(source_x_user_id AS BLOB)), 0) +
+                  COALESCE(length(CAST(target_x_user_id AS BLOB)), 0),
+                CASE WHEN typeof(id) = 'text'
+                       AND (source_x_user_id IS NULL OR typeof(source_x_user_id) = 'text')
+                       AND (target_x_user_id IS NULL OR typeof(target_x_user_id) = 'text')
+                     THEN 1 ELSE 0 END
+         FROM (
+           SELECT id, source_x_user_id, target_x_user_id, total_count,
+                  ROW_NUMBER() OVER (ORDER BY requested_at) AS sample_order
+           FROM (
+             SELECT id, source_x_user_id, target_x_user_id, requested_at,
+                    COUNT(*) OVER() AS total_count
+               FROM x_identity_requests
+              WHERE request_type = 'merge' AND status = 'pending' AND requested_at < ?3
+              ORDER BY requested_at LIMIT 10
+           )
+           LIMIT 5
+         )
+       ), sample_summary AS MATERIALIZED (
+         SELECT COALESCE(SUM(sample_bytes), 0) AS total_sample_bytes,
+                COALESCE(MIN(sample_types_ok), 1) AS all_sample_types_ok
+           FROM diagnostic_rows
+       )
+       SELECT diagnostic_rows.check_id, diagnostic_rows.total_count,
+              CASE WHEN sample_summary.total_sample_bytes <= ?4 AND sample_summary.all_sample_types_ok = 1
+                   THEN diagnostic_rows.a END AS a,
+              CASE WHEN sample_summary.total_sample_bytes <= ?4 AND sample_summary.all_sample_types_ok = 1
+                   THEN diagnostic_rows.b END AS b,
+              CASE WHEN sample_summary.total_sample_bytes <= ?4 AND sample_summary.all_sample_types_ok = 1
+                   THEN diagnostic_rows.c END AS c,
+              CASE WHEN sample_summary.total_sample_bytes <= ?4 AND sample_summary.all_sample_types_ok = 1
+                   THEN 1 ELSE 0 END AS sample_admitted
+         FROM diagnostic_rows CROSS JOIN sample_summary
+        ORDER BY diagnostic_rows.group_order, diagnostic_rows.sample_order`,
     )
-      .bind(now - 15 * 60, now, now - 7 * 86400)
-      .all<{ check_id: string; total_count: number | null; a: string | null; b: string | number | null; c: string | null }>();
+      .bind(now - 15 * 60, now, now - 7 * 86400, MAX_OPERATIONAL_HEALTH_SAMPLE_BYTES)
+      .all<{
+        check_id: string;
+        total_count: number | null;
+        a: string | null;
+        b: string | number | null;
+        c: string | null;
+        sample_admitted: number | null;
+      }>();
+    if (!Array.isArray(rows) || rows.length === 0 ||
+        rows.some((row) => Number(row.sample_admitted) !== 1)) {
+      // Never transfer a partial sample or truncate persisted identifiers.
+      return c.json({ error: "unavailable" }, 503);
+    }
     const of = (id: string) => rows.filter((row) => row.check_id === id);
     const count = (id: string) => Number(of(id)[0]?.total_count ?? 0);
     const samples = (id: string, fn: (r: (typeof rows)[number]) => string) => of(id).slice(0, 5).map(fn);

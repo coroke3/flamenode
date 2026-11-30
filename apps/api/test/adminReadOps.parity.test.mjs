@@ -2015,6 +2015,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(result.headers.get("cache-control"), "private, no-store");
       assert.equal(receipts.length, 1);
       assert.equal(receipts[0].length, 21);
+      assert.ok(receipts[0].every(row => row.sample_admitted === 1));
       const prefixes = ["stuck-", "failure-", "overdue-", "merge-"];
       for (const [index, id] of ids.entries()) {
         const rows = receipts[0].filter(row => row.check_id === id);
@@ -2029,6 +2030,111 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(receipts[0].every(row => [row.a, row.b, row.c].every(value =>
         typeof value !== "string" || !value.includes("-discarded-"))));
       assert.ok(Buffer.byteLength(result.text) <= 64 * 1024);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  test("MIG-0626 U06: operational health admits exactly 10000 raw UTF-8 sample bytes and rejects overflow or invalid storage", async () => {
+    const fixture = createSqlite();
+    seed(fixture);
+    const endpoint = "/api/admin-read/ops/health";
+    const d1 = createD1(fixture);
+    const prepare = d1.prepare;
+    const receipts = [];
+    d1.prepare = statement => {
+      if (!statement.includes("'system_settings_single_row' AS check_id")) return prepare(statement);
+      const wrap = stmt => ({
+        ...stmt,
+        bind: (...args) => wrap(stmt.bind(...args)),
+        async all() {
+          const receipt = await stmt.all();
+          receipts.push(receipt.results);
+          return receipt;
+        },
+      });
+      return wrap(prepare(statement));
+    };
+    try {
+      fixture.exec("DELETE FROM notification_outbox; DELETE FROM video_moderation_cases; DELETE FROM x_identity_requests");
+      // 2,998 + 1,750 + 1,750 + 1,751 + 1,751 = exactly 10,000 UTF-8 bytes.
+      const ids = [
+        "あ".repeat(999),
+        "b".repeat(1748) + "1",
+        "b".repeat(1748) + "2",
+        "c".repeat(1749) + "3",
+        "c".repeat(1749) + "4",
+      ];
+      for (const [index, id] of ids.entries()) {
+        insert(fixture, "notification_outbox", {
+          id, type: "x", status: "failed", recipient_user_id: "u_alice",
+          payload_json: "{}", created_at: T0 + 10 - index,
+        });
+      }
+
+      const exact = await call(endpoint, ADMIN, { d1 });
+      assert.equal(exact.status, 200, exact.text);
+      assert.equal(exact.stats.statements, 2);
+      assert.equal(exact.stats.writes, 0);
+      assert.equal(exact.headers.get("cache-control"), "private, no-store");
+      assert.equal(receipts.length, 1);
+      assert.equal(receipts[0].length, 6);
+      assert.ok(receipts[0].every(row => row.sample_admitted === 1));
+      const exactRows = receipts[0].filter(row => row.check_id === "notification_failed_volume");
+      assert.equal(exactRows.length, 5);
+      assert.deepEqual(exactRows.map(row => row.a), ids);
+      assert.ok(exactRows.every(row => row.b === "x" && row.total_count === 5));
+      assert.equal(exact.body.results.find(row => row.id === "notification_failed_volume").samples.length, 5);
+      assert.ok(Buffer.byteLength(exact.text) <= 64 * 1024);
+
+      // One additional ASCII byte crosses the aggregate cap; all sample fields are suppressed in SQL.
+      const expandedId = ids[4] + "z";
+      fixture.prepare("UPDATE notification_outbox SET id = ? WHERE id = ?").run(expandedId, ids[4]);
+      const over = await call(endpoint, ADMIN, { d1 });
+      assert.equal(over.status, 503);
+      assert.equal(over.body.error, "unavailable");
+      assert.equal(over.stats.statements, 4);
+      assert.equal(over.stats.writes, 0);
+      assert.equal(over.headers.get("cache-control"), "private, no-store");
+      assert.equal(receipts.length, 2);
+      assert.ok(receipts[1].every(row => row.sample_admitted === 0));
+      assert.ok(receipts[1].every(row => [row.a, row.b, row.c].every(value => value === null)));
+      assert.equal(receipts[1].find(row => row.check_id === "notification_failed_volume").total_count, 5);
+
+      // Invalid storage classes also fail closed without transferring the offending value.
+      fixture.prepare("UPDATE notification_outbox SET id = ? WHERE id = ?").run(ids[4], expandedId);
+      fixture.prepare("UPDATE notification_outbox SET type = ? WHERE id = ?").run(Buffer.from("x"), ids[0]);
+      const malformed = await call(endpoint, ADMIN, { d1 });
+      assert.equal(malformed.status, 503);
+      assert.equal(malformed.body.error, "unavailable");
+      assert.equal(malformed.stats.statements, 6);
+      assert.equal(malformed.stats.writes, 0);
+      assert.ok(receipts[2].every(row => row.sample_admitted === 0));
+      assert.ok(receipts[2].every(row => [row.a, row.b, row.c].every(value => value === null)));
+
+      // Two groups each fit under 10,000 bytes, but their combined transfer does not.
+      fixture.exec("DELETE FROM notification_outbox; DELETE FROM video_moderation_cases");
+      for (let i = 0; i < 5; i++) {
+        insert(fixture, "notification_outbox", {
+          id: "failed-" + "f".repeat(1092) + i, type: "x", status: "failed",
+          recipient_user_id: "u_alice", payload_json: "{}", created_at: T0 + 10 - i,
+        });
+        insert(fixture, "video_moderation_cases", {
+          id: "overdue-" + "o".repeat(1091) + i, video_id: "v", case_type: "void",
+          status: "open", due_at: Math.floor(Date.now() / 1000) - 3600 + i, created_at: T0,
+        });
+      }
+      const aggregate = await call(endpoint, ADMIN, { d1 });
+      assert.equal(aggregate.status, 503);
+      assert.equal(aggregate.body.error, "unavailable");
+      assert.equal(aggregate.stats.statements, 8);
+      assert.equal(aggregate.stats.writes, 0);
+      assert.ok(receipts[3].every(row => row.sample_admitted === 0));
+      assert.ok(receipts[3].every(row => [row.a, row.b, row.c].every(value => value === null)));
+      assert.equal(receipts[3].filter(row => row.check_id === "notification_failed_volume").length, 5);
+      assert.equal(receipts[3].filter(row => row.check_id === "open_moderation_cases_overdue").length, 5);
+      assert.ok(receipts[3].filter(row => row.check_id !== "system_settings_single_row")
+        .every(row => row.total_count === 5));
     } finally {
       fixture.close();
     }
