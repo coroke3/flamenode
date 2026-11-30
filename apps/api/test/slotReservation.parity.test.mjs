@@ -1214,62 +1214,157 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("S3 #725: real HTTPS-cookie concurrent X-ID cap race records the post-batch count read", async () => {
-    const w = world();
-    const token = "s3-xid-cap-race";
-    insert(w.sqlite, "session", {
-      sessionToken: token, userId: "u_owner", expires: NOW_SEC * 1000 + 60000,
-    });
-    const readsBefore = w.d1.stats.reads;
-    const batchesBefore = w.d1.stats.batches;
-    const sqlOffset = w.d1.stats.readSql.length;
-    let afterConcurrent = null;
-    const fired = afterFirstRead(
-      w,
-      (sql) => /FROM "slots" WHERE "id" = \? AND "event_id" = \? LIMIT 1/i.test(sql),
-      (sqlite) => {
-        sqlite
-          .prepare(
-            `UPDATE slots SET status = 'reserved', reserved_by_user_id = 'u_owner',
-             x_user_id = 'x_owner', reserved_x_id_snapshot = 'x_owner',
-             display_name = 'Race1', version = version + 1, updated_at = ?
-             WHERE id = 'lim_1'`,
-          )
-          .run(NOW_SEC);
-        afterConcurrent = state(w);
-      },
-    );
-    const thaw = freeze();
-    try {
-      const response = await app.request(SITE + "/api/events/ev_limit/slots/lim_3/reserve", {
-        method: "POST",
-        headers: {
-          Origin: SITE, cookie: "__Secure-authjs.session-token=" + token,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ display_name: "Race2", consecutive_count: 1 }),
-      }, { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE });
-      const result = await response.json();
-      assert.equal(response.status, 409);
-      assert.equal(result.ok, false);
-      assert.match(result.message, /最大1件まで枠を確保できます/);
-      assert.equal(response.headers.get("cache-control"), "private, no-store");
-      assert.equal(fired(), true, "the competing reservation must occur after the first slot snapshot");
-      const readCount = w.d1.stats.reads - readsBefore;
-      const statements = w.d1.stats.readSql.slice(sqlOffset);
-      assert.equal(readCount, 4,
-        "three real-cookie pre-reads plus the post-batch logical reservation-count recheck");
-      assert.equal(statements.length, readCount);
-      assert.match(statements[0], /FROM "session" s/);
-      assert.match(statements[1], /JOIN "system_settings" settings/);
-      assert.match(statements[2], /invalid_snapshot/);
-      assert.match(statements[3], /reserved_x_id_snapshot/);
-      assert.equal(w.d1.stats.batches - batchesBefore, 1, "one atomic batch attempt must roll back");
-      assert.deepEqual(state(w), afterConcurrent,
-        "the failed request must add no slot/audit/outbox/queue mutation beyond the injected competitor");
-    } finally {
-      thaw();
-      w.sqlite.close();
+  test("S3 #725: real HTTPS-cookie reserve distinguishes pre-reads from rollback reconciliation", async () => {
+    const generic = "枠の状態が変更されたか、安全な保存を完了できませんでした。画面を更新してもう一度お試しください。";
+    const cases = [
+      { name: "success", success: true, postReads: 0 },
+      { name: "cap race", before: "cap", capped: true, postReads: 1 },
+      { name: "under-cap CAS", before: "cas", postReads: 1 },
+      { name: "cap removed after rollback", before: "cap", after: "clear", postReads: 1 },
+      { name: "cap added after rollback", before: "cas", after: "cap", capped: true, postReads: 1 },
+      { name: "post-rollback provider failure", before: "cap", fault: true, postReads: 1 },
+      { name: "cap disabled CAS", before: "cas", disabled: true, postReads: 0 },
+    ];
+    const scenarios = ["u_owner", "u_pend"].flatMap((user) =>
+      cases.map((scenario) => ({ ...scenario, user })));
+    scenarios.push({ name: "operator override CAS", user: "u_staff", before: "cas",
+      override: true, postReads: 0 });
+    for (const scenario of scenarios) {
+      const label = scenario.user + ": " + scenario.name;
+      const w = world();
+      const token = "s3-reserve-reconcile";
+      const eventId = scenario.override ? "ev2" : "ev_limit";
+      const target = scenario.override ? "ev2_3" : "lim_3";
+      const xid = ACTIVE[scenario.user];
+      const trace = [];
+      let settled = false;
+      let beforeBatchState = null;
+      let observedRollbackState = null;
+      let expectedAfterFailure = null;
+      const thaw = freeze();
+      try {
+        insert(w.sqlite, "session", {
+          sessionToken: token, userId: scenario.user, expires: NOW_SEC * 1000 + 60000,
+        });
+        if (scenario.disabled) {
+          w.sqlite.prepare("UPDATE events SET max_slot_reservation_groups_per_xid = 0 WHERE id = ?").run(eventId);
+        }
+        const compete = (kind) => {
+          if (!kind) return;
+          if (kind === "clear") {
+            w.sqlite.prepare(
+              "UPDATE slots SET status = 'available', reserved_by_user_id = NULL, " +
+              "x_user_id = NULL, reserved_x_id_snapshot = NULL, display_name = NULL, " +
+              "version = version + 1, updated_at = ? WHERE id = 'lim_1'",
+            ).run(NOW_SEC);
+            return;
+          }
+          const cap = kind === "cap";
+          w.sqlite.prepare(
+            "UPDATE slots SET status = 'reserved', reserved_by_user_id = ?, " +
+            "x_user_id = ?, reserved_x_id_snapshot = ?, display_name = 'Competitor', " +
+            "version = version + 1, updated_at = ? WHERE id = ?",
+          ).run(
+            cap ? scenario.user : "u_other",
+            cap ? (scenario.user === "u_pend" ? null : xid) : "x_other",
+            cap ? xid : "x_other", NOW_SEC, cap ? "lim_1" : target,
+          );
+        };
+
+        // Record attempts at the statement boundary, including a rejected
+        // provider call; do not infer pre/post counts from total reads alone.
+        const prepare = w.d1.prepare.bind(w.d1);
+        const wrap = (stmt, sql) => {
+          const bind = stmt.bind.bind(stmt);
+          stmt.bind = (...values) => wrap(bind(...values), sql);
+          for (const method of ["first", "all", "raw", "run"]) {
+            const call = stmt[method].bind(stmt);
+            stmt[method] = async (...args) => {
+              trace.push({ kind: "read", sql });
+              if (scenario.fault && settled) {
+                throw new Error("private provider detail: post-rollback read");
+              }
+              return call(...args);
+            };
+          }
+          return stmt;
+        };
+        w.d1.prepare = (sql) => wrap(prepare(sql), sql);
+        const batch = w.d1.batch.bind(w.d1);
+        w.d1.batch = async (statements) => {
+          trace.push({ kind: "batch-enter" });
+          compete(scenario.before);
+          beforeBatchState = state(w);
+          try {
+            const result = await batch(statements);
+            trace.push({ kind: "batch-committed" });
+            settled = true;
+            return result;
+          } catch (error) {
+            trace.push({ kind: "batch-rolled-back" });
+            settled = true;
+            observedRollbackState = state(w);
+            // This is a separate committed writer action after rollback,
+            // not part of the failed request or a retry of its batch.
+            compete(scenario.after);
+            expectedAfterFailure = state(w);
+            throw error;
+          }
+        };
+
+        const response = await app.request(SITE + "/api/events/" + eventId + "/slots/" + target + "/reserve", {
+          method: "POST",
+          headers: {
+            Origin: SITE, cookie: "__Secure-authjs.session-token=" + token,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ display_name: "Request", consecutive_count: 1,
+            ...(scenario.override ? { operator_override: true } : {}) }),
+        }, { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE });
+        const result = await response.json();
+        assert.equal(response.status, scenario.success ? 200 : 409, label);
+        assert.equal(result.ok, Boolean(scenario.success), label);
+        assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+        const kinds = trace.map((entry) => entry.kind);
+        assert.deepEqual(kinds, [
+          "read", "read", "read", "batch-enter",
+          scenario.success ? "batch-committed" : "batch-rolled-back",
+          ...Array(scenario.postReads).fill("read"),
+        ], label);
+        assert.match(trace[0].sql, /FROM "session" s/, label);
+        assert.match(trace[1].sql, /JOIN "system_settings" settings/, label);
+        assert.match(trace[2].sql, /invalid_snapshot/, label);
+        const enter = kinds.indexOf("batch-enter");
+        const settlement = kinds.indexOf(scenario.success ? "batch-committed" : "batch-rolled-back");
+        const budget = {
+          preReads: trace.slice(0, enter).filter((entry) => entry.kind === "read").length,
+          attemptedBatches: kinds.filter((kind) => kind === "batch-enter").length,
+          postFailureReads: scenario.success ? 0 : trace.slice(settlement + 1).filter((entry) => entry.kind === "read").length,
+          totalReads: kinds.filter((kind) => kind === "read").length,
+        };
+        assert.deepEqual(budget, { preReads: 3, attemptedBatches: 1,
+          postFailureReads: scenario.postReads, totalReads: 3 + scenario.postReads }, label);
+        if (scenario.postReads) {
+          assert.match(trace[settlement + 1].sql, /reservation_count/, label);
+          assert.match(trace[settlement + 1].sql, /reserved_x_id_snapshot/, label);
+        }
+        assert.equal(w.d1.stats.batches, 1, label);
+        assert.equal(w.d1.stats.reads, budget.totalReads - (scenario.fault ? 1 : 0), label);
+        if (scenario.success) {
+          assert.equal(w.sqlite.prepare("SELECT status FROM slots WHERE id = ?").get(target).status, "reserved", label);
+        } else {
+          if (scenario.capped) assert.match(result.message, /最大1件まで枠を確保できます/, label);
+          else assert.equal(result.message, generic, label);
+          assert.ok(beforeBatchState && observedRollbackState && expectedAfterFailure, label);
+          assert.deepEqual(observedRollbackState, beforeBatchState,
+            label + ": atomic rollback must preserve only pre-batch competitor state");
+          assert.deepEqual(state(w), expectedAfterFailure,
+            label + ": failed request must not add slot/audit/outbox/queue mutations");
+        }
+      } finally {
+        thaw();
+        w.sqlite.close();
+      }
     }
   });
 
