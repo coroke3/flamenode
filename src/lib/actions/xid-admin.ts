@@ -143,9 +143,9 @@ function groupSlotBindChunks(rows: readonly SlotRow[]): SlotRow[][] {
 }
 
 /**
- * The shared planner counts each slot mutation/assertion, each bulk queue
- * UPSERT, the singleton public_build_state invalidation/update assertion,
- * strict actor-X validation and the conservative caller-query reservation.
+ * `queueStatementCount` and `D1_MAX_BATCH_QUERIES` are enforced by the shared
+ * planner, including the bulk queue UPSERT, singleton public_build_state
+ * invalidation/update assertion, strict actor-X validation and caller reserve.
  */
 function planSlotBindBatchBudget(
   chunks: readonly SlotRow[][],
