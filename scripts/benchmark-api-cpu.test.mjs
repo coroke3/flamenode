@@ -2734,6 +2734,8 @@ test("parseArgs defaults to wrangler/replay with >= 50 samples and rejects junk"
   const o = parseArgs([]);
   assert.equal(o.mode, "wrangler");
   assert.equal(o.d1, "replay");
+  assert.equal(o.inspectorDirect, false);
+  assert.equal(parseArgs(["--inspector-direct"]).inspectorDirect, true);
   assert.ok(o.samples >= MIN_SAMPLES && o.coldSamples >= MIN_SAMPLES);
   assert.equal(parseArgs(["--mode", "inproc", "--samples", "60"]).samples, 60);
   assert.throws(() => parseArgs(["--mode", "remote"]), /--mode/);

@@ -686,7 +686,7 @@ export function enforceCpuMeasurementEnvironment(results, {
 export function parseArgs(argv) {
   const out = {
     mode: "wrangler", samples: MIN_SAMPLES, coldSamples: MIN_SAMPLES, warmup: 10,
-    port: 8788, inspectorPort: 9239, d1: "replay", samplingUs: 100, only: null, out: null, dryRun: false, skipCold: false, includePending: false, operationModeKvCase: null, operationModeKv: false,
+    port: 8788, inspectorPort: 9239, inspectorDirect: false, d1: "replay", samplingUs: 100, only: null, out: null, dryRun: false, skipCold: false, includePending: false, operationModeKvCase: null, operationModeKv: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
@@ -704,6 +704,7 @@ export function parseArgs(argv) {
     else if (a === "--d1") out.d1 = next();
     else if (a === "--sampling-us") out.samplingUs = Number(next());
     else if (a === "--inspector-port") out.inspectorPort = Number(next());
+    else if (a === "--inspector-direct") out.inspectorDirect = true;
     else if (a === "--only") out.only = next().split(",");
     else if (a === "--out") out.out = next();
     else if (a === "--dry-run") out.dryRun = true;
@@ -2347,6 +2348,7 @@ export const SEED = (adminToken) => [
 ];
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const BENCH_WORKER_NAME = "flamenode-api-bench-local";
 const APP_PATH = path.join(REPO_ROOT, "apps/api/src/app.ts");
 const SESSION_PATH = path.join(REPO_ROOT, "apps/api/src/auth/session.ts");
 const AUTH_ROUTES_PATH = path.join(REPO_ROOT, "apps/api/src/routes/auth.ts");
@@ -3593,7 +3595,7 @@ async function createWranglerTarget(plan, opts) {
       const state = path.join(workDir, "state");
       const toml = path.join(workDir, "wrangler.toml");
       fs.writeFileSync(toml, [
-        'name = "flamenode-api-bench-local"',
+        `name = "${BENCH_WORKER_NAME}"`,
         'main = "worker.mjs"',
         'compatibility_date = "2025-01-09"',
         'compatibility_flags = ["nodejs_compat"]',
@@ -3642,11 +3644,7 @@ async function createWranglerTarget(plan, opts) {
     child = spawn(process.execPath, [wranglerBin, "dev", "--local", "--config", toml, "--persist-to", state, "--port", String(opts.port), "--ip", "127.0.0.1", "--inspector-port", String(opts.inspectorPort)], { cwd: workDir, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], env: {
       ...process.env,
       WRANGLER_SEND_METRICS: "false",
-      // Miniflare bypasses its InspectorProxy when this VS Code debug-terminal
-      // marker is present and exposes the direct Workerd inspector socket.
-      // Keep it scoped to the Wrangler child: the benchmark requires native
-      // command/response IDs, not the proxy's unsolicited keepalive replies.
-      VSCODE_INSPECTOR_OPTIONS: "{}",
+      ...(opts.inspectorDirect ? { VSCODE_INSPECTOR_OPTIONS: "{}" } : {}),
     } });
     workerObservation = observeWorkerChild(child);
     child.stdout?.on("data", (d) => { log = appendWorkerLogTail(log, d); });
@@ -3757,27 +3755,35 @@ async function createWranglerTarget(plan, opts) {
       let sock = null;
       try {
         const remaining = deadline - Date.now();
-        const response = await fetchWithDeadline(
-          "http://127.0.0.1:" + opts.inspectorPort + "/json",
-          {},
-          { timeoutMs: Math.max(1, Math.min(INSPECTOR_DISCOVERY_TIMEOUT_MS, remaining)), label: "inspector discovery" },
-        );
-        if (!response.ok) throw new Error("inspector discovery returned HTTP " + response.status);
-        const list = await response.json();
-        lastTargetSummary = Array.isArray(list)
-          ? list.slice(0, 8).map((target) => ({
-              id: target?.id ?? null,
-              type: target?.type ?? null,
-              title: target?.title ?? null,
-              url: target?.url ?? null,
-              webSocketDebuggerUrl: target?.webSocketDebuggerUrl ?? null,
-            }))
-          : { responseType: typeof list };
-        const url = Array.isArray(list) ? list[0]?.webSocketDebuggerUrl : null;
-        if (!url) {
-          lastError = new Error("inspector target is not ready");
-          await sleep(Math.min(150, Math.max(1, deadline - Date.now())));
-          continue;
+        let url;
+        if (opts.inspectorDirect) {
+          // With Miniflare's InspectorProxy bypassed, connect to the Workerd
+          // target directly. Wrangler registers the user worker as core:user:<name>.
+          url = "ws://127.0.0.1:" + opts.inspectorPort + "/core:user:" + BENCH_WORKER_NAME;
+          lastTargetSummary = { mode: "direct-workerd", url };
+        } else {
+          const response = await fetchWithDeadline(
+            "http://127.0.0.1:" + opts.inspectorPort + "/json",
+            {},
+            { timeoutMs: Math.max(1, Math.min(INSPECTOR_DISCOVERY_TIMEOUT_MS, remaining)), label: "inspector discovery" },
+          );
+          if (!response.ok) throw new Error("inspector discovery returned HTTP " + response.status);
+          const list = await response.json();
+          lastTargetSummary = Array.isArray(list)
+            ? list.slice(0, 8).map((target) => ({
+                id: target?.id ?? null,
+                type: target?.type ?? null,
+                title: target?.title ?? null,
+                url: target?.url ?? null,
+                webSocketDebuggerUrl: target?.webSocketDebuggerUrl ?? null,
+              }))
+            : { responseType: typeof list };
+          url = Array.isArray(list) ? list[0]?.webSocketDebuggerUrl : null;
+          if (!url) {
+            lastError = new Error("inspector target is not ready");
+            await sleep(Math.min(150, Math.max(1, deadline - Date.now())));
+            continue;
+          }
         }
         sock = new WebSocket(url);
         sock.on("error", () => {});
