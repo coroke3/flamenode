@@ -599,3 +599,7 @@ npm run benchmark:api-cpu -- --mode wrangler --d1 replay --only MIG-0626-U06-LIK
 ```
 
 `--d1 replay` measures the application path in Workerd with deterministic recorded D1 results; it is **not** actual Cloudflare D1 provider latency/transfer evidence. Do not count the optional benchmark job being skipped, local SQLite alone, or this fixture test as CPU acceptance. The route is not present on the standalone #456 branch until #505 is merged; before then, any diagnostic run must use a temporary combined source checkout with the exact reviewed #505 U06 source and this #456 harness, without copying #505 runtime code into #456. No remote D1, production route, D-03 or deployment operation is part of this scenario.
+
+### Fixture-order alignment correction (2026-11-30 JST)
+
+The X-keyed fixture's first five sample IDs are pinned to CURRENT's row-scan order: `04-abs-equal`, `03-abs-above`, `ratio-equal`, `02-ratio-above`, `01-ratio-tie`. The numeric prefixes on the last two rows are intentional; do not alphabetically reorder the fixture. Auth-side comparison data includes the bookmark-only rows, while the measured candidate continues to count only X-keyed likes.

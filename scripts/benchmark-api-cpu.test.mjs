@@ -2852,6 +2852,15 @@ test("MIG-0639 / MIG-0626 U06: opt-in X-keyed per-check fixture and exact receip
   assert.equal(normal.fixtureReceipt.fixtureId, "MIG-0626-U06-X-KEYED-V1");
   assert.equal(normal.fixtureReceipt.healthyVideos, 120);
   assert.equal(normal.fixtureReceipt.expectedDriftCount, 7);
+  const expectedSamples = [
+    "video:bench-mig0626-u06-04-abs-equal stored:5 actual:0 diff:5 threshold:5 [abs(5)]",
+    "video:bench-mig0626-u06-03-abs-above stored:6 actual:0 diff:6 threshold:5 [abs(5)]",
+    "video:bench-mig0626-u06-ratio-equal stored:104 actual:110 diff:6 threshold:6 [ratio(6)]",
+    "video:bench-mig0626-u06-02-ratio-above stored:103 actual:110 diff:7 threshold:6 [ratio(6)]",
+    "video:bench-mig0626-u06-01-ratio-tie stored:95 actual:100 diff:5 threshold:5 [ratio(5)]",
+  ];
+  assert.deepEqual(normal.expectLikeCountDrift.samples, expectedSamples, "pin CURRENT first-five scan order");
+  assert.deepEqual(limit.expectLikeCountDrift.samples, expectedSamples);
   assert.deepEqual(normal.fixtureReceipt.expectedD1PerQueryRows, [1, 5]);
   assert.equal(limit.fixtureReceipt.healthyVideos, 500);
   assert.equal(limit.fixtureReceipt.extraDriftVideos, 7);

@@ -1122,8 +1122,8 @@ const likeCountDriftSamples = (prefix) => [
   "video:" + prefix + "-04-abs-equal stored:5 actual:0 diff:5 threshold:5 [abs(5)]",
   "video:" + prefix + "-03-abs-above stored:6 actual:0 diff:6 threshold:5 [abs(5)]",
   "video:" + prefix + "-ratio-equal stored:104 actual:110 diff:6 threshold:6 [ratio(6)]",
-  "video:" + prefix + "-ratio-above stored:103 actual:110 diff:7 threshold:6 [ratio(6)]",
-  "video:" + prefix + "-ratio-tie stored:95 actual:100 diff:5 threshold:5 [ratio(5)]",
+  "video:" + prefix + "-02-ratio-above stored:103 actual:110 diff:7 threshold:6 [ratio(6)]",
+  "video:" + prefix + "-01-ratio-tie stored:95 actual:100 diff:5 threshold:5 [ratio(5)]",
 ];
 
 function likeCountDriftSetup(healthyVideos, includeExtraDrifts) {
@@ -1132,7 +1132,7 @@ function likeCountDriftSetup(healthyVideos, includeExtraDrifts) {
     sql: "WITH base(ord, suffix, stored) AS (VALUES " +
       "(1, '00-zero', 0), (2, 'abs-below', 4), (3, '04-abs-equal', 5), " +
       "(4, '03-abs-above', 6), (5, 'ratio-below', 105), (6, 'ratio-equal', 104), " +
-      "(7, 'ratio-above', 103), (8, 'ratio-tie', 95), " +
+      "(7, '02-ratio-above', 103), (8, '01-ratio-tie', 95), " +
       "(9, 'auth-only-does-not-mask-x-drift', 6), " +
       "(10, 'x-count-matches-auth-differs', 5), (11, 'bookmarks-not-likes', 5)) " +
       "INSERT OR REPLACE INTO videos (id, submitted_by_user_id, creator_display_name, title, visibility_status, app_like_count, created_at, updated_at) " +
@@ -1147,7 +1147,7 @@ function likeCountDriftSetup(healthyVideos, includeExtraDrifts) {
     numberedRows(110,
       "INSERT OR REPLACE INTO x_users (id, x_name, approval_status) " +
       "SELECT 'bench-mig0626-x-' || n, 'Bench X ' || n, 'approved' FROM seq", []),
-    numberedRows(6,
+    numberedRows(120,
       "INSERT OR IGNORE INTO [user] (id, name, email, role, is_banned, is_tos_accepted, created_at) " +
       "SELECT 'bench-mig0626-auth-' || n, 'Bench Auth ' || n, " +
       "'bench-mig0626-auth-' || n || '@example.test', 'user', 0, 1, 10 FROM seq", []),
@@ -1179,6 +1179,10 @@ function likeCountDriftSetup(healthyVideos, includeExtraDrifts) {
     numberedRows(6,
       "INSERT OR REPLACE INTO video_interactions_auth (auth_user_id, video_id, interaction_type, created_at) " +
       "SELECT 'bench-mig0626-auth-' || n, ? || '-auth-only-does-not-mask-x-drift', 'like', 10 FROM seq",
+      [prefix]),
+    numberedRows(8,
+      "INSERT OR REPLACE INTO video_interactions_auth (auth_user_id, video_id, interaction_type, created_at) " +
+      "SELECT 'bench-mig0626-auth-' || n, ? || '-bookmarks-not-likes', 'bookmark', 10 FROM seq",
       [prefix]),
   ];
 }
