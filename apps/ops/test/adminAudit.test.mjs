@@ -920,8 +920,9 @@ test("MIG-0733 T06: shortening retention warns and saving requires five bounded 
   const html=renderToStaticMarkup(React.createElement(AuditSettingsContent,{
     state:{status:"ok",data:{settings:initial}},api,refresh:()=>{},
   }));
-  assert.match(html,/normal_retention_days/);
-  assert.match(html,/compact_after_days/);
+  assert.match(html,/通常ログ保持/);
+  assert.match(html,/コンパクト化開始/);
+  assert.doesNotMatch(html,/normal_retention_days|restorable_retention_days|long_audit_retention_days|max_payload_bytes|compact_after_days/);
   const form=renderToStaticMarkup(React.createElement(AuditSettingsForm,{
     initial,api,onSaved:()=>{},
   }));
@@ -1128,7 +1129,7 @@ test("MIG-0733 U04: actual OpsRoutes gate all four audit views before fetching a
     {path:"/admin/audit?operator=op1&view=table",api:"/api/admin-read/audit?actor=op1&limit=50",heading:"監査ログ",visible:marker,body:list},
     {path:"/admin/audit/aud-1",api:"/api/admin-read/audit/aud-1",heading:"監査ログ aud-1",visible:marker,body:detail},
     {path:"/admin/audit/restore",api:"/api/admin-read/audit/restore",heading:"復元履歴",visible:marker,body:runs},
-    {path:"/admin/audit/settings",api:"/api/admin-read/audit-settings",heading:"監査ログ設定",visible:"normal_retention_days",body:{settings:settingsFixture}},
+    {path:"/admin/audit/settings",api:"/api/admin-read/audit-settings",heading:"監査ログ設定",visible:"通常ログ保持",body:{settings:settingsFixture}},
   ];
   const actors = [
     {name:"anonymous",summary:{loggedIn:false},redirect:"/entry"},
