@@ -1010,7 +1010,10 @@ if (runUnderRootTsx(import.meta.url)) {
       if (target === "primary") {
         assert.equal(inspectedVideo.primary_event_id, boundary);
       } else {
-        assert.deepEqual(JSON.parse(inspectedVideo.ve_json), ["evt-1", boundary]);
+        // The canonical primary event is a separate bounded field; ve_json
+        // contains only attached video_events rows (the update replaces evt-1).
+        assert.equal(inspectedVideo.primary_event_id, "evt-1");
+        assert.deepEqual(JSON.parse(inspectedVideo.ve_json), [boundary]);
       }
       assert.equal(VideoViewerOverlayResponseSchema.safeParse(await response.json()).success, true, target);
       assert.ok(d1.stats.statements <= 3, target);
