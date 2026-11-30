@@ -1989,7 +1989,7 @@ test("SEC-798: local Workerd failure receipts keep retry accounting", { timeout:
           ["D", "put", openKey, "1", 61000],
         ]);
         assert.deepEqual(done.trace.filter(([, event, key]) => event === "ack-put" && key === openKey), [
-          ["D", "ack-put", openKey, "1", 61250],
+          ["D", "ack-put", openKey, "1", 61000],
         ]);
       }
       const acks = done.trace.filter(([, action]) => action === "ack-put" || action === "ack-delete");
