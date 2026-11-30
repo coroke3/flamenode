@@ -25,6 +25,7 @@ function runtime(getOperationModeKv, Date, setTimeout, console, performance) {
         noteKvWriteAttempt(key);
         await kv.put(key, "slot");
       },
+      reset: resetDegradedCircuitBookkeepingForTests,
       seed: s => { missAccumulator = s; },
       snapshot: () => ({ pending: missAccumulator?.pending, open: localCircuitState.open,
         openUntil: localCircuitState.openUntil, hitStreak: localCircuitState.hitStreak,
@@ -259,6 +260,42 @@ function registerTests(test, equal, runtime) {
     equal(f.writes.filter(x => x[1] === "slot:B").length, 1);
     equal(f.rateViolations.length, 0);
     equal(f.snapshot().lastObservedKvWriteClockAt, 2000);
+  });
+
+  test("SEC-798: test reset clears both KV clock high-water marks", async () => {
+    let wall = 60000, monotonic = 1000;
+    const writes = [];
+    const f = runtime(
+      () => ({ async put(key) { writes.push(key); } }),
+      { now: () => wall },
+      () => { throw new Error("unexpected write-slot delay"); },
+      { warn() {} },
+      { now: () => monotonic },
+    );
+    await f.slotWrite("slot:A");
+    equal(f.snapshot().trackedWriteKeys, 1);
+    equal(f.snapshot().lastObservedKvWriteClockAt, 60000);
+    equal(f.snapshot().lastObservedKvWriteMonotonicAt, 1000);
+    wall = 1000;
+    await assert.rejects(f.slotWrite("slot:B"), /KV clock moved backwards/);
+    wall = 60000;
+    monotonic = 0;
+    await assert.rejects(f.slotWrite("slot:C"), /KV monotonic clock moved backwards/);
+    equal(writes.join(","), "slot:A");
+
+    f.reset();
+    equal(f.snapshot().trackedWriteKeys, 0);
+    equal(f.snapshot().lastObservedKvWriteClockAt, -Infinity);
+    equal(f.snapshot().lastObservedKvWriteMonotonicAt, -Infinity);
+    wall = 1000;
+    await f.slotWrite("slot:D");
+    equal(writes.join(","), "slot:A,slot:D");
+    equal(f.snapshot().lastObservedKvWriteClockAt, 1000);
+    equal(f.snapshot().lastObservedKvWriteMonotonicAt, 0);
+
+    wall = 999;
+    await assert.rejects(f.slotWrite("slot:E"), /KV clock moved backwards/);
+    equal(writes.join(","), "slot:A,slot:D");
   });
 
   test("SEC-798: a forward wall-clock jump cannot bypass the per-key KV interval", async () => {

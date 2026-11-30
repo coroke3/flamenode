@@ -612,6 +612,8 @@ export function resetDegradedCircuitBookkeepingForTests(): void {
   missFlushInFlight = false;
   lastKvWriteAttemptAt.clear();
   lastAnyKvWriteAttemptAt = Number.NEGATIVE_INFINITY;
+  lastObservedKvWriteClockAt = Number.NEGATIVE_INFINITY;
+  lastObservedKvWriteMonotonicAt = Number.NEGATIVE_INFINITY;
   kvWriteHistoryOverflowed = false;
   openMarkerKnown = false;
   openRepair = null;
