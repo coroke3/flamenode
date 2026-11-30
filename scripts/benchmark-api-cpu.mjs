@@ -3639,7 +3639,15 @@ async function createWranglerTarget(plan, opts) {
   let log = "";
   const assertWorkerRunning = () => workerObservation.assertRunning();
   const startWorker = async () => {
-    child = spawn(process.execPath, [wranglerBin, "dev", "--local", "--config", toml, "--persist-to", state, "--port", String(opts.port), "--ip", "127.0.0.1", "--inspector-port", String(opts.inspectorPort)], { cwd: workDir, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, WRANGLER_SEND_METRICS: "false" } });
+    child = spawn(process.execPath, [wranglerBin, "dev", "--local", "--config", toml, "--persist-to", state, "--port", String(opts.port), "--ip", "127.0.0.1", "--inspector-port", String(opts.inspectorPort)], { cwd: workDir, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], env: {
+      ...process.env,
+      WRANGLER_SEND_METRICS: "false",
+      // Miniflare bypasses its InspectorProxy when this VS Code debug-terminal
+      // marker is present and exposes the direct Workerd inspector socket.
+      // Keep it scoped to the Wrangler child: the benchmark requires native
+      // command/response IDs, not the proxy's unsolicited keepalive replies.
+      VSCODE_INSPECTOR_OPTIONS: "{}",
+    } });
     workerObservation = observeWorkerChild(child);
     child.stdout?.on("data", (d) => { log = appendWorkerLogTail(log, d); });
     child.stderr?.on("data", (d) => { log = appendWorkerLogTail(log, d); });
