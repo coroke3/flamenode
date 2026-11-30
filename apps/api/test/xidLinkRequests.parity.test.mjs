@@ -60,6 +60,7 @@ import { createSqlite, insert } from "./support/personalHarness.mjs";
 import { atomicD1, seedChapterWorld } from "./support/chapterSeed.mjs";
 import {
   authorizeXIdLinkRequestReview,
+  createXIdLinkApprovalRoutes,
   createXIdLinkRejectionRoutes,
   createXIdLinkRejectionHostRoutes,
   createXIdLinkRejectionCombinedGuard,
@@ -584,6 +585,75 @@ test("SA-091 unmounted transport enforces guard, body limits, path and closed in
     assert.deepEqual(await failed.json(), { ok: false, message: "時間をおいて再試行してください。" });
     assert.equal(calls, 2);
     assert.deepEqual(logs, [["[xid] rejection execution failed"]]);
+    assert.doesNotMatch(JSON.stringify(logs), new RegExp(canary));
+  } finally {
+    console.error = diagnostic;
+  }
+});
+
+test("SA-090 unmounted transport enforces guard, body limits, path and closed input before execution", async () => {
+  const app = new Hono();
+  const db = {};
+  let calls = 0;
+  const seen = [];
+  const canary = "SYNTHETIC_APPROVAL_PROVIDER_SECRET";
+  const diagnostic = console.error;
+  const logs = [];
+  app.route("/", createXIdLinkApprovalRoutes(
+    async (c, next) => {
+      if (c.req.header("x-fixture-deny") === "yes") {
+        return c.json({ ok: false, message: "guard denied" }, 403);
+      }
+      c.set("db", db);
+      c.set("user", { id: "u_admin", role: "admin", active_x_user_id: "ignored-active" });
+      await next();
+    },
+    async (executionDb, input) => {
+      calls++;
+      assert.strictEqual(executionDb, db);
+      seen.push(input);
+      if (input.requestId === "provider-failure") throw new Error(canary);
+      return { status: 409, body: { ok: false, message: "already processed" } };
+    },
+  ));
+  const cases = [
+    ["guard denied", "req", "{}", 403, { "x-fixture-deny": "yes" }],
+    ["blank id", "%20", "{}", 400, {}],
+    ["missing body", "req", undefined, 400, {}],
+    ["invalid json", "req", "{", 400, {}],
+    ["array", "req", "[]", 400, {}],
+    ["unexpected reason", "req", '{"reason":"unexpected"}', 400, {}],
+    ["spoofed actor", "req", '{"actor_x_user_id":"spoof"}', 400, {}],
+    ["spoofed id", "req", '{"request_id":"spoof"}', 400, {}],
+    ["declared oversize", "req", "{}", 413, { "Content-Length": "65537" }],
+    ["actual oversize", "req", JSON.stringify({ payload: "a".repeat(65536) }), 413, { "Content-Length": "2" }],
+  ];
+  const post = (id, body, headers = {}) => app.request("/link-requests/" + id + "/approve", {
+    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body,
+  });
+  for (const [label, id, body, status, headers] of cases) {
+    const response = await post(id, body, headers);
+    assert.equal(response.status, status, label);
+    assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+    assert.equal((await response.json()).ok, false, label);
+    assert.equal(calls, 0, label);
+  }
+  const valid = await post("%20req%20", JSON.stringify({}));
+  assert.equal(valid.status, 409);
+  assert.deepEqual(await valid.json(), { ok: false, message: "already processed" });
+  assert.equal(valid.headers.get("cache-control"), "private, no-store");
+  assert.equal(calls, 1);
+  assert.equal(seen[0].requestId, "req");
+  assert.equal(seen[0].actorUserId, "u_admin");
+  assert.equal(seen[0].actorXUserId, null);
+  try {
+    console.error = (...args) => { logs.push(args); throw new Error("diagnostic sink failed"); };
+    const failed = await post("provider-failure", "{}");
+    assert.equal(failed.status, 503);
+    assert.equal(failed.headers.get("cache-control"), "private, no-store");
+    assert.deepEqual(await failed.json(), { ok: false, message: "時間をおいて再試行してください。" });
+    assert.equal(calls, 2);
+    assert.deepEqual(logs, [["[xid] approval execution failed"]]);
     assert.doesNotMatch(JSON.stringify(logs), new RegExp(canary));
   } finally {
     console.error = diagnostic;

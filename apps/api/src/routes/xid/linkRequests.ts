@@ -14,6 +14,7 @@ import {
 import type { SessionUserLike } from "@flamenode/domain/video";
 import {
   XIdLinkReviewRequestIdSchema,
+  XIdLinkApproveBodySchema,
   XIdLinkRejectBodySchema,
   type XIdLinkReviewResult,
 } from "@flamenode/contracts";
@@ -121,6 +122,22 @@ const xidLinkRequestReviewCandidateAuthorizationMiddleware =
     return snapshot.evidence ?? resolveXIdLinkRequestAuthorization(db, user);
   });
 
+type XIdLinkApprovalOutcome = {
+  status: 200 | 404 | 409 | 503;
+  body: XIdLinkReviewResult;
+};
+
+type XIdLinkApprovalExecutor = (
+  db: ServerCoreDb,
+  input: {
+    requestId: string;
+    actorUserId: string;
+    actorXUserId: string | null;
+    preloaded: ReturnType<typeof auditPreloaded>;
+  },
+  context: Context<AppEnv>,
+) => Promise<XIdLinkApprovalOutcome>;
+
 type XIdLinkRejectionOutcome = {
   status: 200 | 404 | 409 | 503;
   body: XIdLinkReviewResult;
@@ -137,6 +154,73 @@ type XIdLinkRejectionExecutor = (
   },
   context: Context<AppEnv>,
 ) => Promise<XIdLinkRejectionOutcome>;
+
+/**
+ * SA-090 unmounted transport candidate. This is only the approval input/
+ * response boundary; its executor must still supply CURRENT CAS, audit,
+ * notification, slot-bind and retry/reconciliation semantics before mount.
+ */
+export function createXIdLinkApprovalRoutes(
+  guard: MiddlewareHandler<AppEnv>,
+  execute: XIdLinkApprovalExecutor,
+): Hono<AppEnv> {
+  return createApprovalRoutes(guard, execute, xidLinkRequestReviewAuthorizationMiddleware);
+}
+
+function createApprovalRoutes(
+  guard: MiddlewareHandler<AppEnv>,
+  execute: XIdLinkApprovalExecutor,
+  authorization: MiddlewareHandler<AppEnv>,
+): Hono<AppEnv> {
+  const routes = new Hono<AppEnv>();
+  routes.post(
+    "/link-requests/:requestId/approve",
+    async (c, next) => {
+      c.header("Cache-Control", "private, no-store");
+      await next();
+    },
+    guard,
+    authorization,
+    async (c) => {
+      const user = c.get("user");
+      if (!user) return c.json({ ok: false, message: "ログインが必要です。" }, 401);
+      const actorXUserId = c.get("xidLinkRequestActorXUserId");
+      if (actorXUserId !== null && (typeof actorXUserId !== "string" || !actorXUserId)) {
+        return c.json({ ok: false, message: "時間をおいて再試行してください。" }, 503);
+      }
+      const requestId = XIdLinkReviewRequestIdSchema.safeParse(c.req.param("requestId"));
+      if (!requestId.success) {
+        return c.json({ ok: false, message: "申請 ID がありません。" }, 400);
+      }
+      try {
+        const raw = await readAdminJsonBody(c.req.raw);
+        if (raw.kind === "too_large") {
+          return c.json({ ok: false, message: BODY_TOO_LARGE_MESSAGE }, 413);
+        }
+        if (raw.kind !== "ok") {
+          return c.json({ ok: false, message: "不正なリクエストです。" }, 400);
+        }
+        const body = XIdLinkApproveBodySchema.safeParse(raw.value);
+        if (!body.success) {
+          return c.json({ ok: false, message: "不正なリクエストです。" }, 400);
+        }
+        const outcome = await execute(c.get("db"), {
+          requestId: requestId.data,
+          actorUserId: user.id,
+          actorXUserId,
+          preloaded: auditPreloaded(c),
+        }, c);
+        return c.json(outcome.body, outcome.status);
+      } catch {
+        try { console.error("[xid] approval execution failed"); } catch {
+          // A diagnostic sink cannot replace the controlled response.
+        }
+        return c.json({ ok: false, message: "時間をおいて再試行してください。" }, 503);
+      }
+    },
+  );
+  return routes;
+}
 
 /**
  * SA-091 unmounted transport candidate. Require the existing write stack and
