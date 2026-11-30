@@ -31,6 +31,9 @@ function auditMutationResult<T extends {ok:boolean;message?:string}>(result: Ops
   }
   return result;
 }
+function isAuditDiffRecord(value: unknown): boolean {
+  return value === null || (typeof value === "object" && !Array.isArray(value));
+}
 async function getValidated<T>(fetchFn: OpsFetch, path: string, schema: {safeParse(v: unknown): {success:boolean;data?:T}}, signal?: AbortSignal): Promise<OpsResult<T>> {
   const read = await getJson<unknown>(fetchFn,path,signal);
   if (read.status !== "ok") return read;
@@ -76,7 +79,16 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
     async dryRun(auditId,reason) {
       const body = AuditDryRunSchema.safeParse({audit_id:auditId,reason});
       if (!body.success) return {status:"ok",data:{ok:false,message:"理由を入力してください。"}};
-      return auditMutationResult(await send<AuditLogDryRunResult>(fetchFn,"POST","/api/admin/audit/dry-run",body.data));
+      const result = auditMutationResult(await send<AuditLogDryRunResult>(fetchFn,"POST","/api/admin/audit/dry-run",body.data));
+      if (result.status !== "ok" || result.data.diff === undefined) return result;
+      const diff: unknown = result.data.diff;
+      if (diff === null || typeof diff !== "object" || Array.isArray(diff)) return {status:"unavailable"};
+      const {current,target,conflicts} = diff as Record<string,unknown>;
+      if (!isAuditDiffRecord(current) || !isAuditDiffRecord(target) ||
+          !Array.isArray(conflicts) || conflicts.some(key => typeof key !== "string")) {
+        return {status:"unavailable"};
+      }
+      return result;
     },
     async restore(auditId,reason,confirm,force) {
       // Client-side guard supplements (never replaces) server-side restore confirmation.
