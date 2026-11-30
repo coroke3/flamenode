@@ -1,7 +1,7 @@
 import test from "node:test";
 import { auditTargetLinks, AuditTargetLink } from "../.test-dist/apps/ops/src/routes/admin/AuditTargetLink.js";
 import { parseAuditChanges, AuditDiffGrid } from "../.test-dist/apps/ops/src/routes/admin/AuditDiffGrid.js";
-import { AuditDetailContent, AuditDiffDetail } from "../.test-dist/apps/ops/src/routes/admin/AuditDetail.js";
+import { AuditDetailContent, AuditDiffDetail, formatAuditJson } from "../.test-dist/apps/ops/src/routes/admin/AuditDetail.js";
 import { AuditRestoreForm } from "../.test-dist/apps/ops/src/routes/admin/AuditRestoreForm.js";
 import { AuditRestoreRunsContent } from "../.test-dist/apps/ops/src/routes/admin/AuditRestoreRuns.js";
 import { formatUnix } from "../.test-dist/apps/ops/src/routes/admin/adminFormat.js";
@@ -941,6 +941,33 @@ test("MIG-0733: diff displays field labels, added/removed/changed and malformed 
   }));
   assert.match(html,/作品タイトル/);assert.match(html,/変更/);
   assert.match(html,/old/);assert.match(html,/new/);
+});
+
+test("MIG-0733 U02: detail JSON and diff affordances match CURRENT for empty and malformed payloads",()=>{
+  assert.equal(formatAuditJson(null),"(null)");
+  assert.equal(formatAuditJson(""),"(null)");
+  assert.equal(formatAuditJson("{bad}"),"{bad}");
+  const noChanges=renderToStaticMarkup(React.createElement(AuditDiffDetail,{
+    before:"{}",after:"{}",inverse:null,changedKeys:[],
+  }));
+  assert.equal(noChanges,"","CURRENT hides the diff control when valid JSON has no changes");
+  const bothNull=renderToStaticMarkup(React.createElement(AuditDiffDetail,{
+    before:null,after:null,inverse:null,changedKeys:[],
+  }));
+  assert.equal(bothNull,"");
+  const malformed=renderToStaticMarkup(React.createElement(AuditDiffDetail,{
+    before:"{bad}",after:"{}",inverse:null,changedKeys:[],
+  }));
+  assert.match(malformed,/差分/,"malformed JSON retains the diagnostic affordance");
+  const emptyInverse=renderToStaticMarkup(React.createElement(AuditDiffDetail,{
+    before:'{"title":"old"}',after:'{"title":"new"}',inverse:"",changedKeys:["title"],
+  }));
+  assert.doesNotMatch(emptyInverse,/inverse_patch_json/,"CURRENT omits an empty inverse patch");
+  const value="x".repeat(159)+"😀tail";
+  const parsed=parseAuditChanges('{"title":""}',JSON.stringify({title:value}));
+  assert.equal(parsed.valid,true);
+  assert.equal(parsed.changes[0].after,"x".repeat(159)+"…",
+    "truncation must not leave a dangling high surrogate");
 });
 
 test("MIG-0733: legacy table/status and diff keys never resolve inherited object properties",()=>{

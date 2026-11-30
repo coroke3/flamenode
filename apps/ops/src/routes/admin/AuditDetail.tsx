@@ -5,7 +5,7 @@ import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { formatUnix, formatRelative } from "./adminFormat.js";
 import { AuditRestoreForm } from "./AuditRestoreForm.js";
-import { AuditDiffGrid } from "./AuditDiffGrid.js";
+import { AuditDiffGrid, parseAuditChanges } from "./AuditDiffGrid.js";
 
 const STATUS_LABELS:Record<string,string> = {
   restorable:"復元可能",restored:"復元済み",expired:"期限切れ",
@@ -19,8 +19,8 @@ const TARGET_LINKS:Record<string,(id:string)=>string> = {
   notification_outbox:()=>"/admin/notifications?status=failed",
   system_settings:()=>"/admin/cost-guard",
 };
-function jsonPretty(raw:string|null):string {
-  if(raw===null)return "(null)";
+export function formatAuditJson(raw:string|null):string {
+  if(!raw)return "(null)";
   try{return JSON.stringify(JSON.parse(raw),null,2)??raw;}catch{return raw;}
 }
 function actorSnapshotJson(raw:string|null):string|null {
@@ -154,14 +154,16 @@ export function AuditDiffDetail({before,after,inverse,changedKeys}:{
   before:string|null;after:string|null;inverse:string|null;changedKeys:string[];
 }):React.ReactElement {
   const [showDiff,setShowDiff]=React.useState(false);
+  const parsed=React.useMemo(()=>parseAuditChanges(before,after),[before,after]);
+  if(parsed.valid&&parsed.changes.length===0)return null;
   return <div>
     <button type="button" className="fn-btn fn-btn-ghost" aria-expanded={showDiff}
       onClick={()=>setShowDiff(value=>!value)}>{showDiff?"閉じる":"差分"}</button>
     {showDiff&&<div role="region" aria-label="変更差分"><p>変更キー: {changedKeys.join(", ")||"変更なし"}</p><AuditDiffGrid before={before} after={after}/>
-      <div className="fn-grid"><section><h3>変更前</h3><pre>{jsonPretty(before)}</pre></section>
-        <section><h3>変更後</h3><pre>{jsonPretty(after)}</pre></section></div></div>}
-    <section><h3>before</h3><pre>{jsonPretty(before)}</pre></section>
-    <section><h3>after</h3><pre>{jsonPretty(after)}</pre></section>
-    {inverse!==null&&<section><h3>inverse_patch_json</h3><pre>{jsonPretty(inverse)}</pre></section>}
+      <div className="fn-grid"><section><h3>変更前</h3><pre>{formatAuditJson(before)}</pre></section>
+        <section><h3>変更後</h3><pre>{formatAuditJson(after)}</pre></section></div></div>}
+    <section><h3>before</h3><pre>{formatAuditJson(before)}</pre></section>
+    <section><h3>after</h3><pre>{formatAuditJson(after)}</pre></section>
+    {inverse&&<section><h3>inverse_patch_json</h3><pre>{formatAuditJson(inverse)}</pre></section>}
   </div>;
 }

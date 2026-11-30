@@ -24,7 +24,10 @@ const print=(v:unknown):string=>{
   if(v===null)return "(null)";
   if(v==="")return "(空文字)";
   const text=typeof v==="string"?v:JSON.stringify(v)??String(v);
-  return text.length>160?text.slice(0,160)+"…":text;
+  if(text.length<=160)return text;
+  const clipped=text.slice(0,160);
+  const safe=/[\\uD800-\\uDBFF]$/.test(clipped)?clipped.slice(0,-1):clipped;
+  return safe+"…";
 };
 export function parseAuditChanges(before:string|null,after:string|null):{valid:boolean;changes:AuditChange[]}{
   const b=readObject(before),a=readObject(after);
