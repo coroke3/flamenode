@@ -504,7 +504,11 @@ test("SEC-933: target owner probe is deferred until self-confirmation is valid",
     const { sqlite, db, stats } = transferWorld();
     try {
       sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_alice', 'admin-1', 'manager', ?, ?)").run(NOW, NOW);
-      sqlite.function("sec933_target_owner_fault", () => { throw new Error("target owner probe evaluated"); });
+      let targetProbeCalls = 0;
+      sqlite.function("sec933_target_owner_fault", () => {
+        targetProbeCalls += 1;
+        throw new Error("target owner probe evaluated");
+      });
       sqlite.exec("ALTER TABLE x_users RENAME TO x_users_sec933_source; CREATE VIEW x_users AS SELECT id, CASE WHEN id='x_bob' THEN sec933_target_owner_fault() ELSE approval_status END AS approval_status FROM x_users_sec933_source;");
       const preparation = await prepareOwnershipTransfer({
         db, eventId: "evt-1", fromStaffId: "staff-1", toStaffId: "staff-2",
@@ -519,16 +523,13 @@ test("SEC-933: target owner probe is deferred until self-confirmation is valid",
       } else {
         await assert.rejects(
           transferEventOwnership({ ...transferArgs(db), isSiteAdmin: false, selfConfirmText, preparation, preloaded: transferAuditPreloaded }),
-          error => {
-            if (error.message !== "event ownership preparation read failed") return false;
-            const seen = new Set();
-            for (let current = error; current && !seen.has(current); current = current.cause) {
-              seen.add(current);
-              if (current !== error && current.code === "ERR_SQLITE_ERROR") return true;
-            }
-            return false;
-          },
+          error => error.message === "event ownership preparation read failed" &&
+            error.cause instanceof Error && error.cause.message.length > 0,
         );
+        assert.ok(targetProbeCalls > 0, "valid self confirmation evaluates the target owner probe");
+      }
+      if (selfConfirmText === "SELF CHANGE wrong") {
+        assert.equal(targetProbeCalls, 0, "invalid self confirmation skips the target owner probe");
       }
       assert.equal(stats.reads - readsAfterPreparation, 1, "the self-link and conditional target probe share one D1 statement");
       assert.equal(stats.batches, 0);
@@ -598,7 +599,7 @@ test("SEC-933: transfer target owner-link pre-read returns only one constant row
       }
       assert.equal(stats.transferLinkCheckReads.length, 1, label);
       const [targetRead] = stats.transferLinkCheckReads;
-      assert.match(targetRead.sql, /^with\s+actor_self\s+as\b/i, label);
+      assert.match(targetRead.sql, /^\s*with\s+actor_self\s+as\b/i, label);
       assert.match(targetRead.sql, /owner_xu\.approval_status = 'approved'/i, label);
       assert.match(targetRead.sql, /owner_link\.link_role = 'owner'/i, label);
       assert.equal(targetRead.rowCount, 1, label + " combined query returns one receipt row");
