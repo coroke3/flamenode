@@ -15,6 +15,7 @@ test("MIG-0509 T07: R2 trending 200 returns exact JSON without exposing token or
   const result=await readR2Json({...opts,fetchFn:async(url,init)=>{
     calls++;
     assert.equal(init.method,"GET");
+    assert.equal(init.redirect,"error");
     assert.equal(init.headers.Authorization,"Bearer "+opts.token);
     assert.equal(url,"https://api.cloudflare.com/client/v4/accounts/"+opts.accountId+
       "/r2/buckets/flamenode-storage/objects/analytics/trending.json");
@@ -189,4 +190,41 @@ test("MIG-0509 U02: R2 stream failures cannot spoof the byte-budget error or exp
     });
     assert.equal(body.locked,false);
   }
+});
+
+
+test("MIG-0509 U02: R2 accepts only a direct complete 200 or direct 404",async()=>{
+  const json=JSON.stringify({schema_version:1,items:[{video_id:"a"}]});
+  for(const [status,headers,redirected,message] of [
+    [201,{},false,"R2 read failed (status=201)"],
+    [202,{},false,"R2 read failed (status=202)"],
+    [203,{},false,"R2 read failed (status=203)"],
+    [206,{"content-range":"bytes 0-48/100"},false,"R2 read failed (status=206)"],
+    [226,{},false,"R2 read failed (status=226)"],
+    [200,{"content-range":"bytes 0-48/100"},false,"R2 read failed (incomplete response)"],
+    [200,{},true,"R2 read failed (redirect)"],
+    [404,{},true,"R2 read failed (redirect)"],
+    [302,{},false,"R2 read failed (status=302)"],
+  ]){
+    let calls=0;
+    const response=new Response(json,{status,headers});
+    if(redirected)Object.defineProperty(response,"redirected",{value:true});
+    await assert.rejects(readR2Json({...opts,fetchFn:async(url,init)=>{
+      calls++;
+      assert.equal(init.method,"GET");
+      assert.equal(init.redirect,"error");
+      assert.equal(init.headers.Range,undefined);
+      return response;
+    }}),error=>{
+      assert.equal(error.message,message);
+      assert.equal(String(error).includes(opts.token),false);
+      return true;
+    });
+    assert.equal(calls,1);
+    assert.equal(response.bodyUsed,true);
+  }
+  await assert.rejects(readR2Json({...opts,fetchFn:async(_url,init)=>{
+    assert.equal(init.redirect,"error");
+    throw new Error("redirect refused: "+opts.token);
+  }}),{message:"R2 read failed (network or timeout)"});
 });

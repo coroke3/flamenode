@@ -23,7 +23,7 @@ export async function readR2Json(options: {
   let response: Response;
   try {
     response=await (options.fetchFn??fetch)(url,{
-      method:"GET",headers:{Authorization:"Bearer "+token},
+      method:"GET",redirect:"error",headers:{Authorization:"Bearer "+token},
       signal:AbortSignal.timeout(R2_READ_TIMEOUT_MS),
     });
   }catch{
@@ -31,8 +31,10 @@ export async function readR2Json(options: {
   }
   // Disposal is best effort: a stalled source must not delay a terminal result.
   const discardBody=()=>{try {void response.body?.cancel().catch(()=>undefined);} catch { /* Preserve the result. */ }};
+  if(response.redirected){discardBody();throw new Error("R2 read failed (redirect)");}
   if(response.status===404){discardBody();return null;}
-  if(!response.ok){discardBody();throw new Error("R2 read failed (status="+response.status+")");}
+  if(response.status!==200){discardBody();throw new Error("R2 read failed (status="+response.status+")");}
+  if(response.headers.has("content-range")){discardBody();throw new Error("R2 read failed (incomplete response)");}
   const size=Number(response.headers.get("content-length")??"0");
   const budgetError=new Error("R2 object exceeds build JSON byte budget");
   if(size>maxBytes){discardBody();throw budgetError;}
