@@ -1670,3 +1670,99 @@ test("SEC-933: transfer preserves confirmation and CAS for decoded legacy link a
     }
   }
 });
+
+// SEC-933: a link/approval can become self membership only after the
+// decoded confirmation read. Check the same decision at the atomic boundary,
+// not just a raw TEXT equality receipt. Existing pre-request alias test stays.
+test("SEC-933: transfer rejects late decoded self-membership transition", async (t) => {
+  const approvedDecoded = (sqlite, userId) => {
+    const query = sqlite.prepare(
+      "SELECT l.x_user_id FROM x_user_account_links l INNER JOIN x_users x ON x.id=l.x_user_id " +
+      "WHERE l.auth_user_id=? AND x.approval_status='approved'"
+    );
+    // Match the existing SQLite D1 adapter's raw() decoder.
+    query.setReturnArrays(true);
+    return query.all(userId).map(row => row[0]).includes("owner_x");
+  };
+  const rawMembership = (sqlite, userId) => sqlite.prepare(
+    "SELECT EXISTS (SELECT 1 FROM x_user_account_links AS self_link " +
+    "INNER JOIN x_users AS self_xu ON self_xu.id=self_link.x_user_id " +
+    "WHERE self_link.auth_user_id=? AND self_link.x_user_id='owner_x' " +
+    "AND self_xu.approval_status='approved') AS n"
+  ).get(userId).n;
+  const snapshot = sqlite => [
+    ...["event_staff", "audit_logs", "static_rebuild_queue", "public_build_state"]
+      .map(table => sqlite.prepare('SELECT * FROM "' + table + '" ORDER BY id').all()),
+    // Compare raw bytes, not the decoder's aliased text.
+    sqlite.prepare("SELECT hex(id) AS id, approval_status FROM x_users ORDER BY hex(id)").all(),
+    sqlite.prepare("SELECT auth_user_id, hex(x_user_id) AS x_user_id, link_role FROM x_user_account_links ORDER BY auth_user_id, hex(x_user_id), link_role").all(),
+  ];
+  for (const user of [ADMIN, MEMBER]) {
+    for (const linkRole of ["owner", "manager"]) {
+      for (const suffix of ["", "00", "0061", "00ff"]) {
+        for (const mode of ["link", "approval", "unchanged"]) {
+          const label = [user.role, linkRole, suffix || "canonical", mode].join("/");
+          await t.test(label, async () => {
+            const identity = Buffer.from("6f776e65725f78" + suffix, "hex");
+            let competingState;
+            const s = setup({ user, beforeTransferBatch: sqlite => {
+              assert.equal(approvedDecoded(sqlite, user.id), false, "before competing write");
+              assert.equal(rawMembership(sqlite, user.id), 0);
+              if (mode === "link") {
+                sqlite.prepare("INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES (?,CAST(? AS TEXT),?)").run(user.id, identity, linkRole);
+              } else if (mode === "approval") {
+                sqlite.prepare("UPDATE x_users SET approval_status='approved' WHERE id=CAST(? AS TEXT)").run(identity);
+              }
+              assert.equal(approvedDecoded(sqlite, user.id), mode !== "unchanged", "late decoded membership");
+              assert.equal(rawMembership(sqlite, user.id), Number(!suffix && mode !== "unchanged"), "raw predicate sees canonical only");
+              competingState = snapshot(sqlite);
+            } });
+            try {
+              s.sqlite.exec(`
+                INSERT INTO "user" (id,name,role,is_banned) VALUES ('other-account','Other','user',0);
+                UPDATE x_user_account_links SET auth_user_id='other-account' WHERE x_user_id='owner_x';
+                INSERT INTO x_users (id,x_name,approval_status) VALUES ('anchor_x','Anchor','approved'),('target_x','Target','approved');
+                INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES ('admin-1','anchor_x','owner'),('other-account','target_x','owner');
+                INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,is_public,created_at,updated_at)
+                  VALUES ('s-anchor','ev-1','anchor_x','Anchor','owner',0,1,1),('s-target','ev-1','target_x','Target','reviewer',0,1,1);
+              `);
+              if (suffix) {
+                s.sqlite.prepare("INSERT INTO x_users (id,x_name,approval_status) VALUES (CAST(? AS TEXT),'Legacy',?)")
+                  .run(identity, mode === "approval" ? "pending" : "approved");
+              } else if (mode === "approval") {
+                s.sqlite.exec("UPDATE x_users SET approval_status='pending' WHERE id='owner_x'");
+              }
+              if (mode === "approval") {
+                s.sqlite.prepare("INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES (?,CAST(? AS TEXT),?)").run(user.id, identity, linkRole);
+              }
+              assert.equal((await getApprovedXIdsForUser(drizzle(s.db, { schema }), user.id)).includes("owner_x"), false);
+              const before = snapshot(s.sqlite);
+              const result = await s.send("POST", "/owner-transfer", { ...transfer, self_confirm_text: "SELF CHANGE other" });
+              assert.equal(s.receipt.transferInterleavings, 1, "actual mutation batch reached");
+              assert.ok(competingState, "competing state captured");
+              assert.equal(result.headers.get("cache-control"), "private, no-store");
+              if (mode === "unchanged") {
+                assert.deepEqual(competingState, before);
+                assert.equal(result.status, 200, await result.clone().text());
+                assert.deepEqual(await result.json(), { ok: true, pendingPublicReflection: true });
+                assert.equal(s.stats.batches, 2);
+                assert.equal(s.count("audit_logs"), 2);
+                assert.equal(s.count("static_rebuild_queue"), 4);
+              } else {
+                assert.notDeepEqual(competingState, before);
+                assert.equal(result.status, 503, await result.clone().text());
+                assert.deepEqual(await result.json(), { ok: false, message: GENERIC });
+                assert.equal(s.stats.batches, 1);
+                assert.deepEqual(snapshot(s.sqlite), competingState, "only the competing write survives");
+                assert.equal(s.count("audit_logs"), 0);
+                assert.equal(s.count("static_rebuild_queue"), 0);
+              }
+            } finally {
+              s.sqlite.close();
+            }
+          });
+        }
+      }
+    }
+  }
+});
