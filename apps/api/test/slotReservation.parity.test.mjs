@@ -1229,13 +1229,30 @@ if (runUnderRootTsx(import.meta.url)) {
       [false, true].flatMap((bulk) => cases.map((scenario) => ({ ...scenario, user, bulk }))));
     scenarios.push({ name: "operator override CAS", user: "u_staff", before: "cas",
       override: true, postReads: 0 });
+    // A late, non-equivalent Unicode identity must force an authoritative count read.
+    scenarios.push(
+      { name: "late Greek pending identity success", user: "u_pend", pendingChange: true,
+        pendingRaw: "\u039f\u03a3", pendingKey: "\u03bf\u03c2", success: true, postReads: 0 },
+      { name: "late Greek pending cap race", user: "u_pend", pendingChange: true,
+        pendingRaw: "\u039f\u03a3", pendingKey: "\u03bf\u03c2", before: "cap", capped: true, postReads: 1 },
+      { name: "late Greek pending second-slot CAS", user: "u_pend", pendingChange: true,
+        pendingRaw: "\u039f\u03a3", pendingKey: "\u03bf\u03c2", before: "cas", bulk: true, postReads: 1 },
+      { name: "late Greek pending cap removed after rollback", user: "u_pend", pendingChange: true,
+        pendingRaw: "\u039f\u03a3", pendingKey: "\u03bf\u03c2", before: "cap", after: "clear", postReads: 1 },
+      { name: "late Greek pending cap added after rollback", user: "u_pend", pendingChange: true,
+        pendingRaw: "\u039f\u03a3", pendingKey: "\u03bf\u03c2", before: "cas", after: "cap", capped: true, postReads: 1 },
+      { name: "late Greek pending post-rollback provider failure", user: "u_pend", pendingChange: true,
+        pendingRaw: "\u039f\u03a3", pendingKey: "\u03bf\u03c2", before: "cap", fault: true, postReads: 1 },
+      { name: "late Greek pending fallback provider failure", user: "u_pend", pendingChange: true,
+        pendingRaw: "\u039f\u03a3", pendingKey: "\u03bf\u03c2", fallbackFault: true, status: 503, postReads: 0 },
+    );
     for (const scenario of scenarios) {
       const label = scenario.user + ": " + scenario.name + (scenario.bulk ? " / two slots" : " / one slot");
       const w = world();
       const token = "s3-reserve-reconcile";
       const eventId = scenario.override ? "ev2" : "ev_limit";
       const target = scenario.override ? "ev2_3" : "lim_3";
-      const xid = ACTIVE[scenario.user];
+      const xid = scenario.pendingKey ?? ACTIVE[scenario.user];
       const trace = [];
       let settled = false;
       let beforeBatchState = null;
@@ -1282,16 +1299,35 @@ if (runUnderRootTsx(import.meta.url)) {
           }
         };
 
+        const fired = scenario.pendingChange
+          ? afterFirstRead(w, sql => sql.includes("slot_combined_write_gate"), sqlite => {
+              sqlite.prepare(
+                "UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'",
+              ).run(scenario.pendingRaw);
+            })
+          : () => false;
+        const checked = scenario.pendingChange
+          ? watchReserveFirstD1Row(w, row => {
+              assert.equal(row.invalid_snapshot, 0, label);
+              assert.deepEqual(JSON.parse(row.pending_x_json), [scenario.pendingRaw], label);
+              assert.equal(row.single_pending_count_key, scenario.pendingRaw, label);
+              assert.equal(row.pending_hint_count, null, label);
+            })
+          : () => {};
+
         // Record attempts at the statement boundary, including a rejected
         // provider call; do not infer pre/post counts from total reads alone.
         const prepare = w.d1.prepare.bind(w.d1);
-        const wrap = (stmt, sql) => {
+        const wrap = (stmt, sql, values = []) => {
           const bind = stmt.bind.bind(stmt);
-          stmt.bind = (...values) => wrap(bind(...values), sql);
+          stmt.bind = (...nextValues) => wrap(bind(...nextValues), sql, nextValues);
           for (const method of ["first", "all", "raw", "run"]) {
             const call = stmt[method].bind(stmt);
             stmt[method] = async (...args) => {
-              trace.push({ kind: "read", sql });
+              trace.push({ kind: "read", sql, values });
+              if (scenario.fallbackFault && !settled && sql.includes("AS reservation_count")) {
+                throw new Error("private provider detail: fallback count");
+              }
               if (scenario.fault && settled) {
                 throw new Error("private provider detail: post-rollback read");
               }
@@ -1333,43 +1369,82 @@ if (runUnderRootTsx(import.meta.url)) {
             ...(scenario.override ? { operator_override: true } : {}) }),
         }, { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE });
         const result = await response.json();
-        assert.equal(response.status, scenario.success ? 200 : 409, label);
+        assert.equal(response.status, scenario.status ?? (scenario.success ? 200 : 409), label);
         assert.equal(result.ok, Boolean(scenario.success), label);
         assert.equal(response.headers.get("cache-control"), "private, no-store", label);
         const kinds = trace.map((entry) => entry.kind);
-        assert.deepEqual(kinds, [
-          "read", "read", "read", "batch-enter",
-          scenario.success ? "batch-committed" : "batch-rolled-back",
-          ...Array(scenario.postReads).fill("read"),
-        ], label);
+        const expectedKinds = scenario.fallbackFault
+          ? ["read", "read", "read", "read"]
+          : [
+              "read", "read", "read",
+              ...(scenario.pendingChange ? ["read"] : []),
+              "batch-enter",
+              scenario.success ? "batch-committed" : "batch-rolled-back",
+              ...Array(scenario.postReads).fill("read"),
+            ];
+        assert.deepEqual(kinds, expectedKinds, label);
+        if (scenario.pendingChange) {
+          assert.equal(fired(), true, label);
+          checked();
+          const countReads = trace.filter(entry => entry.sql.includes("AS reservation_count"));
+          const expectedCountReads = scenario.success || scenario.fallbackFault ? 1 : 2;
+          assert.equal(countReads.length, expectedCountReads, label);
+          for (const entry of countReads) {
+            assert.ok(entry.values.includes(scenario.pendingKey), label + ": count must use JS-normalized identity");
+            assert.ok(entry.values.includes(eventId), label + ": count must use the event snapshot");
+            assert.equal(entry.values.includes(scenario.pendingRaw), false, label + ": raw SQL key is not identity authority");
+          }
+        }
         assert.match(trace[0].sql, /FROM "session" s/, label);
         assert.match(trace[1].sql, /JOIN "system_settings" settings/, label);
         assert.match(trace[2].sql, /invalid_snapshot/, label);
         const enter = kinds.indexOf("batch-enter");
         const settlement = kinds.indexOf(scenario.success ? "batch-committed" : "batch-rolled-back");
+        const expectedPreReads = 3 + (scenario.pendingChange ? 1 : 0);
+        const expectedBatches = scenario.fallbackFault ? 0 : 1;
+        const expectedPostReads = scenario.success || scenario.fallbackFault ? 0 : scenario.postReads;
         const budget = {
-          preReads: trace.slice(0, enter).filter((entry) => entry.kind === "read").length,
-          attemptedBatches: kinds.filter((kind) => kind === "batch-enter").length,
-          postFailureReads: scenario.success ? 0 : trace.slice(settlement + 1).filter((entry) => entry.kind === "read").length,
-          totalReads: kinds.filter((kind) => kind === "read").length,
+          preReads: enter < 0
+            ? kinds.filter(kind => kind === "read").length
+            : trace.slice(0, enter).filter(entry => entry.kind === "read").length,
+          attemptedBatches: kinds.filter(kind => kind === "batch-enter").length,
+          postFailureReads: settlement < 0
+            ? 0
+            : trace.slice(settlement + 1).filter(entry => entry.kind === "read").length,
+          totalReads: kinds.filter(kind => kind === "read").length,
         };
-        assert.deepEqual(budget, { preReads: 3, attemptedBatches: 1,
-          postFailureReads: scenario.postReads, totalReads: 3 + scenario.postReads }, label);
-        if (scenario.postReads) {
+        assert.deepEqual(budget, {
+          preReads: expectedPreReads,
+          attemptedBatches: expectedBatches,
+          postFailureReads: expectedPostReads,
+          totalReads: expectedPreReads + expectedPostReads,
+        }, label);
+        if (expectedPostReads) {
           assert.match(trace[settlement + 1].sql, /reservation_count/, label);
           assert.match(trace[settlement + 1].sql, /reserved_x_id_snapshot/, label);
         }
-        assert.equal(w.d1.stats.batches, 1, label);
-        assert.equal(w.d1.stats.reads, budget.totalReads - (scenario.fault ? 1 : 0), label);
+        assert.equal(w.d1.stats.batches, expectedBatches, label);
+        assert.equal(w.d1.stats.reads, budget.totalReads - ((scenario.fault || scenario.fallbackFault) ? 1 : 0), label);
         if (scenario.success) {
           const first = w.sqlite.prepare("SELECT status, reservation_group_id FROM slots WHERE id = ?").get(target);
           assert.equal(first.status, "reserved", label);
+          if (scenario.pendingChange) {
+            const identity = w.sqlite.prepare("SELECT reserved_x_id_snapshot, x_user_id FROM slots WHERE id = ?").get(target);
+            assert.equal(identity.reserved_x_id_snapshot, scenario.pendingKey, label);
+            assert.equal(identity.x_user_id, null, label);
+          }
           if (scenario.bulk) {
             const second = w.sqlite.prepare("SELECT status, reservation_group_id FROM slots WHERE id = 'lim_4'").get();
             assert.equal(second.status, "reserved", label);
             assert.ok(first.reservation_group_id, label);
             assert.equal(second.reservation_group_id, first.reservation_group_id, label);
           }
+        } else if (scenario.fallbackFault) {
+          assert.equal(result.message, generic, label);
+          assert.equal(beforeBatchState, null, label);
+          assert.equal(observedRollbackState, null, label);
+          assert.equal(expectedAfterFailure, null, label);
+          assert.deepEqual(state(w), before, label + ": failed fallback read must not mutate");
         } else {
           if (scenario.capped) assert.match(result.message, /最大1件まで枠を確保できます/, label);
           else assert.equal(result.message, generic, label);
