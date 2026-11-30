@@ -183,7 +183,7 @@ function jsonStringByteLength(value: string): number {
   return bytes;
 }
 
-function memberIdsJsonGroups(ids: readonly string[]): string[][] {
+function greedyMemberIdsJsonGroups(ids: readonly string[], idBytes: readonly number[]): string[][] {
   const chunksByGroup: string[][] = [];
   let group: string[] = [];
   let groupBytes = 2; // opening and closing JSON array brackets
@@ -201,18 +201,17 @@ function memberIdsJsonGroups(ids: readonly string[]): string[][] {
     groupBytes = 2;
   };
 
-  for (const id of ids) {
-    const idBytes = jsonStringByteLength(id);
-    const nextBytes = groupBytes + (group.length > 0 ? 1 : 0) + idBytes;
+  for (let index = 0; index < ids.length; index++) {
+    const idBytesValue = idBytes[index]!;
+    const nextBytes = groupBytes + (group.length > 0 ? 1 : 0) + idBytesValue;
     if (group.length > 0 && nextBytes > MAX_MEMBER_ID_JSON_GROUP_BYTES) finalizeGroup();
 
-    const groupedBytes = groupBytes + (group.length > 0 ? 1 : 0) + idBytes;
+    const groupedBytes = groupBytes + (group.length > 0 ? 1 : 0) + idBytesValue;
     if (groupedBytes > MAX_MEMBER_ID_JSON_GROUP_BYTES) throw new Error("member_ids_too_large");
-    group.push(id);
+    group.push(ids[index]!);
     groupBytes = groupedBytes;
 
-    // Charge the current group's lower-bound chunk count immediately; finalized groups
-    // are charged by their exact UTF-8-safe chunk count in finalizeGroup().
+    // Keep the previous conservative lower-bound guard for ambiguous partitions.
     if (completedChunks + Math.ceil(groupBytes / MAX_MEMBER_ID_JSON_CHUNK_BYTES) > MAX_MEMBER_ID_JSON_CHUNKS) {
       throw new Error("member_ids_too_large");
     }
@@ -220,6 +219,71 @@ function memberIdsJsonGroups(ids: readonly string[]): string[][] {
 
   finalizeGroup();
   if (chunksByGroup.length === 0) chunksByGroup.push(chunkJsonFragments(memberIdsJsonFragments([])));
+  return chunksByGroup;
+}
+
+function memberIdsJsonGroups(ids: readonly string[]): string[][] {
+  // Only 100 decoded IDs are admitted by the first read. Keep this O(n^2)
+  // partition search bounded and compute each escaped ID length exactly once.
+  const idBytes = ids.map(jsonStringByteLength);
+  if (ids.length === 0) return [chunkJsonFragments(memberIdsJsonFragments([]))];
+
+  const count = ids.length;
+  const prefixBytes = new Array<number>(count + 1).fill(0);
+  for (let index = 0; index < count; index++) {
+    prefixBytes[index + 1] = prefixBytes[index]! + idBytes[index]!;
+  }
+
+  // A group needs at least ceil(bytes / chunkSize) chunks. Since an
+  // indivisible UTF-8 code point is at most four bytes, every non-final
+  // chunk leaves at most three bytes unused; ceil(bytes / (chunkSize - 3))
+  // is therefore a safe upper bound on its exact chunk count.
+  const lower = new Array<number>(count + 1).fill(Number.POSITIVE_INFINITY);
+  const upper = new Array<number>(count + 1).fill(Number.POSITIVE_INFINITY);
+  const previous = new Array<number>(count + 1).fill(-1);
+  lower[0] = 0;
+  upper[0] = 0;
+
+  for (let end = 1; end <= count; end++) {
+    for (let start = 0; start < end; start++) {
+      if (!Number.isFinite(lower[start]) && !Number.isFinite(upper[start])) continue;
+      const groupBytes = prefixBytes[end]! - prefixBytes[start]! + (end - start - 1) + 2;
+      if (groupBytes > MAX_MEMBER_ID_JSON_GROUP_BYTES) continue;
+
+      const lowerCandidate = lower[start]! + Math.ceil(groupBytes / MAX_MEMBER_ID_JSON_CHUNK_BYTES);
+      if (lowerCandidate < lower[end]!) lower[end] = lowerCandidate;
+
+      const upperCandidate = upper[start]! + Math.ceil(groupBytes / (MAX_MEMBER_ID_JSON_CHUNK_BYTES - 3));
+      if (upperCandidate < upper[end]!) {
+        upper[end] = upperCandidate;
+        previous[end] = start;
+      }
+    }
+  }
+
+  if (lower[count]! > MAX_MEMBER_ID_JSON_CHUNKS) throw new Error("member_ids_too_large");
+  // If the safe upper bound cannot prove feasibility, retain the original
+  // exact-chunker path. This deliberately leaves ambiguous cases fail-closed.
+  if (upper[count]! > MAX_MEMBER_ID_JSON_CHUNKS) return greedyMemberIdsJsonGroups(ids, idBytes);
+
+  const ranges: Array<[number, number]> = [];
+  for (let end = count; end > 0;) {
+    const start = previous[end]!;
+    if (start < 0) throw new Error("member_ids_too_large");
+    ranges.push([start, end]);
+    end = start;
+  }
+  ranges.reverse();
+
+  const chunksByGroup: string[][] = [];
+  let completedChunks = 0;
+  for (const [start, end] of ranges) {
+    const group = ids.slice(start, end);
+    const chunks = chunkJsonFragments(memberIdsJsonFragments(group));
+    completedChunks += chunks.length;
+    if (completedChunks > MAX_MEMBER_ID_JSON_CHUNKS) throw new Error("member_ids_too_large");
+    chunksByGroup.push(chunks);
+  }
   return chunksByGroup;
 }
 
