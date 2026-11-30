@@ -12,6 +12,7 @@ import { registerStaffWriteRoutes } from "../src/routes/manage/staffWrite.ts";
 import {
   assertActorMayAssignOwner,
   getApprovedXIdsForUser,
+  prepareOwnershipTransfer,
   LAST_OWNER_ERROR,
   transferEventOwnership,
 } from "@flamenode/server-core/event/eventOwnership";
@@ -167,7 +168,8 @@ async function withThrowingDiagnostics(run) {
 
 const coherentActorRead = (statement) =>
   /\bFROM\s+event_staff\s+AS\s+actor_owner\b/i.test(statement) &&
-  /\bJOIN\s+x_user_account_links\s+AS\s+actor_link\b/i.test(statement) &&
+  /\bFROM\s+x_user_account_links\s+AS\s+actor_link\b/i.test(statement) &&
+  /\bINNER\s+JOIN\s+x_users\s+AS\s+linked_actor_xu\b/i.test(statement) &&
   /\bFROM\s+x_user_account_links\s+AS\s+operable_owner_link\b/i.test(statement) &&
   /CASE\s+WHEN\s+EXISTS\s*\(/i.test(statement);
 
@@ -1673,7 +1675,8 @@ test("SEC-933: transfer preserves confirmation and CAS for decoded legacy link a
 
 // SEC-933: actor-owner admission must retain CURRENT's decoded approved-link
 // membership when the actor's only owner link is a NUL-suffixed legacy TEXT ID.
-// The transfer's final self-link CAS remains deliberately fail-closed.
+// This exercises the same request-local preparation used by the route, without
+// depending on the separate manage-page access gate.
 test("SEC-933: owner admission preserves decoded NUL alias compatibility", async () => {
   for (const linkRole of ["owner", "manager"]) {
     const user = MEMBER;
@@ -1681,7 +1684,7 @@ test("SEC-933: owner admission preserves decoded NUL alias compatibility", async
     const s = setup({ user });
     try {
       const alias = Buffer.from("6f776e65725f780061", "hex");
-      s.sqlite.exec(`
+      s.sqlite.exec(\`
         INSERT INTO "user" (id,name,role,is_banned) VALUES ('other-account','Other','user',0);
         UPDATE x_user_account_links SET auth_user_id='other-account' WHERE x_user_id='owner_x';
         INSERT INTO x_users (id,x_name,approval_status) VALUES ('target_x','Target','approved');
@@ -1689,7 +1692,7 @@ test("SEC-933: owner admission preserves decoded NUL alias compatibility", async
           VALUES ('other-account','target_x','owner');
         INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,is_public,created_at,updated_at)
           VALUES ('s-target','ev-1','target_x','Target','reviewer',0,1,1);
-      `);
+      \`);
       s.sqlite.prepare("INSERT INTO x_users (id,x_name,approval_status) VALUES (CAST(? AS TEXT),'Legacy','approved')").run(alias);
       s.sqlite.prepare("INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES (?,CAST(? AS TEXT),?)")
         .run(user.id, alias, linkRole);
@@ -1699,49 +1702,23 @@ test("SEC-933: owner admission preserves decoded NUL alias compatibility", async
       ).get(user.id).n;
       assert.equal(actorCanonicalLinkCount, 0, label);
       assert.ok((await getApprovedXIdsForUser(drizzle(s.db, { schema }), user.id)).includes("owner_x"), label);
-      await assertActorMayAssignOwner({
-        db: drizzle(s.db, { schema }), eventId: "ev-1", actorUserId: user.id, isSiteAdmin: false,
+
+      const preparation = await prepareOwnershipTransfer({
+        db: drizzle(s.db, { schema }),
+        eventId: "ev-1",
+        fromStaffId: "s-owner",
+        toStaffId: "s-target",
+        actorUserId: user.id,
+        isSiteAdmin: false,
       });
-
-      const staffBefore = s.sqlite.prepare("SELECT * FROM event_staff ORDER BY id").all();
-      const linksBefore = s.sqlite.prepare(
-        "SELECT auth_user_id,hex(x_user_id) AS x_user_id,link_role FROM x_user_account_links ORDER BY auth_user_id,hex(x_user_id),link_role"
-      ).all();
-      const usersBefore = s.sqlite.prepare("SELECT hex(id) AS id,approval_status FROM x_users ORDER BY hex(id)").all();
-      const markersBefore = s.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all();
-      const unchanged = () => {
-        assert.equal(s.stats.batches, 0, label);
-        assert.equal(s.count("audit_logs"), 0, label);
-        assert.equal(s.count("static_rebuild_queue"), 0, label);
-        assert.deepEqual(s.sqlite.prepare("SELECT * FROM event_staff ORDER BY id").all(), staffBefore, label);
-        assert.deepEqual(s.sqlite.prepare(
-          "SELECT auth_user_id,hex(x_user_id) AS x_user_id,link_role FROM x_user_account_links ORDER BY auth_user_id,hex(x_user_id),link_role"
-        ).all(), linksBefore, label);
-        assert.deepEqual(s.sqlite.prepare("SELECT hex(id) AS id,approval_status FROM x_users ORDER BY hex(id)").all(), usersBefore, label);
-        assert.deepEqual(s.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all(), markersBefore, label);
-      };
-
-      const denied = await s.send("POST", "/owner-transfer", { ...transfer, self_confirm_text: "SELF CHANGE other" });
-      assert.equal(denied.status, 409, label);
-      assert.equal(denied.headers.get("cache-control"), "private, no-store", label);
-      assert.deepEqual(await denied.json(), { ok: false, message: "確認のため「SELF CHANGE ev-1」と入力してください。" }, label);
-      unchanged();
-
-      // CURRENT recognizes this as a self transfer. The final raw-identity
-      // receipt intentionally rejects the legacy alias without mutating state.
-      const result = await s.send("POST", "/owner-transfer", transfer);
-      assert.equal(result.status, 503, label);
-      assert.equal(result.headers.get("cache-control"), "private, no-store", label);
-      assert.deepEqual(await result.json(), { ok: false, message: GENERIC }, label);
-      assert.equal(s.stats.batches, 1, label);
+      assert.equal(preparation.actorEligible, true, label);
+      assert.equal(s.stats.batches, 0, label);
       assert.equal(s.count("audit_logs"), 0, label);
       assert.equal(s.count("static_rebuild_queue"), 0, label);
-      assert.deepEqual(s.sqlite.prepare("SELECT * FROM event_staff ORDER BY id").all(), staffBefore, label);
-      assert.deepEqual(s.sqlite.prepare(
-        "SELECT auth_user_id,hex(x_user_id) AS x_user_id,link_role FROM x_user_account_links ORDER BY auth_user_id,hex(x_user_id),link_role"
-      ).all(), linksBefore, label);
-      assert.deepEqual(s.sqlite.prepare("SELECT hex(id) AS id,approval_status FROM x_users ORDER BY hex(id)").all(), usersBefore, label);
-      assert.deepEqual(s.sqlite.prepare("SELECT * FROM public_build_state ORDER BY id").all(), markersBefore, label);
+      assert.equal(s.count("event_staff"), 2, label);
+      assert.equal(s.sqlite.prepare(
+        "SELECT count(*) AS n FROM x_user_account_links WHERE auth_user_id=? AND x_user_id='owner_x'"
+      ).get(user.id).n, 0, label);
     } finally {
       s.sqlite.close();
     }
