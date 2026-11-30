@@ -43,7 +43,7 @@ export function AuditSettingsContent({state,api,refresh,readOnly=true}:{
       :readOnly
         ? <section className="fn-panel" aria-label="現在の監査設定">
             <p role="status">設定変更は移行準備中です。現在値のみ表示します。</p>
-            <dl>{FIELDS.map(({key,displayLabel,displayUnit=unit})=><React.Fragment key={key}>
+            <dl>{FIELDS.map(({key,displayLabel,unit,displayUnit=unit})=><React.Fragment key={key}>
               <dt>{displayLabel}</dt><dd>{state.data.settings[key].toLocaleString()} {displayUnit}</dd>
             </React.Fragment>)}</dl>
           </section>
