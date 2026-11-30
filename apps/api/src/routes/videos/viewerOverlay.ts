@@ -17,6 +17,7 @@ import {
   TERMS_REACCEPT_REQUIRED_CASE_SQL,
   TERMS_REACCEPT_REQUIRED_CTE_SQL,
 } from "../personal/context.ts";
+import { normalizeXId } from "@flamenode/domain/xid";
 import { ACCOUNT_SUMMARY_MAX_X_ROWS, resolveActiveXUserId } from "../account/summary.ts";
 import type {
   VideoViewerOverlayDto,
@@ -556,6 +557,173 @@ SELECT
       const libKind = playlist === "lib-like" ? "like" : "bookmark";
 
       // Statement 2: private chapters + interactions + lib playlist
+
+      // Statement 2 re-reads the authorization facts in the SAME D1 statement
+      // that returns private/editor notes. Statement 1 remains a conservative
+      // ceiling: newly granted privileges wait for the next request, while
+      // revocations between the two statements take effect immediately.
+      const activeXUsesSingleFallback = Boolean(
+        activeXId && normalizeXId(rawActiveX) !== normalizeXId(activeXId),
+      );
+      const viewerAuthorizationCtes = `${TERMS_REACCEPT_REQUIRED_CTE_SQL},
+current_video AS MATERIALIZED (
+  SELECT id, primary_event_id, visibility_status
+  FROM "videos"
+  WHERE id = ?
+  LIMIT 1
+),
+current_video_event_ids AS MATERIALIZED (
+  SELECT event_id
+  FROM (
+    SELECT cv.primary_event_id AS event_id, 0 AS priority
+    FROM current_video cv
+    WHERE cv.primary_event_id IS NOT NULL
+    UNION ALL
+    SELECT ve.event_id AS event_id, 1 AS priority
+    FROM "video_events" ve
+    INNER JOIN current_video cv ON cv.id = ve.video_id
+    WHERE ve.event_id IS NOT NULL
+      AND ve.event_id IS NOT cv.primary_event_id
+  )
+  ORDER BY priority, event_id
+  LIMIT 4
+),
+viewer_user AS MATERIALIZED (
+  SELECT
+    u.id,
+    u.role,
+    COALESCE(u.is_banned, 0) AS is_banned,
+    COALESCE(u.is_tos_accepted, 0) AS is_tos_accepted,
+    ${TERMS_REACCEPT_REQUIRED_CASE_SQL} AS terms_reaccept_required,
+    u.active_x_user_id
+  FROM "user" u
+  WHERE u.id = ?
+),
+current_staff_rows AS MATERIALIZED (
+  SELECT
+    CASE
+      WHEN typeof(es.permission_preset) = 'text'
+        AND length(CAST(es.permission_preset AS BLOB)) <= 64
+        AND instr(CAST(es.permission_preset AS BLOB), X'00') = 0
+      THEN es.permission_preset ELSE NULL
+    END AS permission_preset,
+    CASE
+      WHEN typeof(es.custom_permission_keys_json) = 'text'
+        AND length(CAST(es.custom_permission_keys_json AS BLOB)) <= 4096
+        AND instr(CAST(es.custom_permission_keys_json AS BLOB), X'00') = 0
+      THEN es.custom_permission_keys_json ELSE NULL
+    END AS custom_permission_keys_json
+  FROM "event_staff" es
+  INNER JOIN "x_user_account_links" l ON l.x_user_id = es.x_user_id
+  INNER JOIN "x_users" xu ON xu.id = l.x_user_id
+    AND xu.approval_status = 'approved'
+  INNER JOIN viewer_user vu ON vu.id = l.auth_user_id
+  WHERE es.event_id IN (SELECT event_id FROM current_video_event_ids)
+  LIMIT 101
+),
+current_staff_stats AS MATERIALIZED (
+  SELECT COUNT(*) AS row_count FROM current_staff_rows
+),
+current_viewer_base AS MATERIALIZED (
+  SELECT
+    vu.id,
+    vu.role,
+    vu.is_banned,
+    vu.is_tos_accepted,
+    vu.terms_reaccept_required,
+    CASE
+      WHEN vu.active_x_user_id IS ?
+        AND ? IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM "x_user_account_links" active_link
+          INNER JOIN "x_users" active_x
+            ON active_x.id = active_link.x_user_id
+          WHERE active_link.auth_user_id = vu.id
+            AND active_link.x_user_id = ?
+            AND active_x.approval_status = 'approved'
+        )
+        AND (
+          ? = 0
+          OR (
+            SELECT COUNT(*) FROM (
+              SELECT fallback_link.x_user_id
+              FROM "x_user_account_links" fallback_link
+              INNER JOIN "x_users" fallback_x
+                ON fallback_x.id = fallback_link.x_user_id
+              WHERE fallback_link.auth_user_id = vu.id
+                AND fallback_x.approval_status = 'approved'
+              LIMIT 2
+            )
+          ) = 1
+        )
+      THEN 1 ELSE 0
+    END AS active_x_stable,
+    CASE
+      WHEN vu.role = 'admin' THEN 1
+      WHEN (SELECT row_count FROM current_staff_stats) <= 100
+        AND EXISTS (
+          SELECT 1
+          FROM current_staff_rows staff
+          WHERE staff.permission_preset IN ('owner', 'manager', 'content_editor')
+            OR (
+              staff.permission_preset = 'custom'
+              AND EXISTS (
+                SELECT 1
+                FROM json_each(
+                  CASE
+                    WHEN typeof(staff.custom_permission_keys_json) = 'text'
+                      AND length(CAST(staff.custom_permission_keys_json AS BLOB)) <= 4096
+                      AND instr(CAST(staff.custom_permission_keys_json AS BLOB), X'00') = 0
+                      AND json_valid(staff.custom_permission_keys_json)
+                    THEN staff.custom_permission_keys_json
+                    ELSE '[]'
+                  END
+                ) permission
+                WHERE permission.type = 'text'
+                  AND permission.value IN ('video.member_chapters', 'video.chapter_admin')
+              )
+            )
+        )
+      THEN 1 ELSE 0
+    END AS current_can_administer_chapters
+  FROM viewer_user vu
+),
+current_viewer AS MATERIALIZED (
+  SELECT
+    base.*,
+    CASE
+      WHEN ? = 1 AND base.current_can_administer_chapters = 1
+      THEN 1 ELSE 0
+    END AS can_administer_chapters,
+    CASE
+      WHEN ? = 1
+        AND base.is_banned = 0
+        AND base.is_tos_accepted = 1
+        AND base.terms_reaccept_required = 0
+        AND base.active_x_stable = 1
+        AND EXISTS (
+          SELECT 1 FROM current_video cv
+          WHERE cv.visibility_status = 'public'
+        )
+      THEN 1 ELSE 0
+    END AS can_manage_public_view,
+    CASE
+      WHEN ? = 1
+        AND base.is_banned = 0
+        AND base.current_can_administer_chapters = 1
+      THEN 1 ELSE 0
+    END AS can_read_all_private,
+    CASE
+      WHEN ? = 1 AND base.is_banned = 0
+      THEN 1 ELSE 0
+    END AS can_read_owned_private
+  FROM current_viewer_base base
+)`;
+
+      // CURRENT event-staff/admin access is revalidated above. Ordinary linked
+      // owners may still read only their own private rows; they cannot inherit
+      // the event-wide staff projection after a concurrent permission revoke.
       const chaptersSubquery = canSeeAnyPrivate
         ? `(SELECT coalesce(json_group_array(json_object(
               'id', c."id",
@@ -571,9 +739,24 @@ SELECT
              SELECT ch."id", ch."chapter_time", ch."chapter_label", ch."note", ch."x_user_id", u."x_name" AS "author_name", u."icon_url" AS "author_icon"
                FROM "video_chapters" ch
                LEFT JOIN "x_users" u ON u."id" = ch."x_user_id"
-              WHERE ch."video_id" = ?
+              WHERE ch."video_id" = (SELECT id FROM current_video)
                 AND ch."visibility" = 'private'
-                AND (${canSeeAllPrivate ? "1=1" : `ch."x_user_id" IN (SELECT CAST(value AS TEXT) FROM json_each(?) WHERE value IS NOT NULL) AND u."approval_status" = 'approved'`})
+                AND EXISTS (
+                  SELECT 1
+                  FROM current_viewer va
+                  WHERE va.can_read_all_private = 1
+                     OR (
+                       va.can_read_owned_private = 1
+                       AND EXISTS (
+                         SELECT 1
+                         FROM "x_user_account_links" owner_link
+                         INNER JOIN "x_users" owner_x ON owner_x.id = owner_link.x_user_id
+                         WHERE owner_link.auth_user_id = va.id
+                           AND owner_link.x_user_id = ch."x_user_id"
+                           AND owner_x.approval_status = 'approved'
+                       )
+                     )
+                )
                 AND ch."id" NOT LIKE '%:member:%'
                 AND ch."id" NOT LIKE '%:legacy:%'
               ORDER BY ch."chapter_time" ASC, ch."id" ASC
@@ -581,10 +764,9 @@ SELECT
            ) c) AS chapters_json`
         : `'[]' AS chapters_json`;
 
-      // Issue #661: return full note/visibility from D1 for one explicitly
-      // requested row only. A signed SSG row is not a write grant; owner
-      // link and manager permissions are rechecked within the existing D1
-      // statement. No public chapter SELECT runs on normal page loads.
+      // Public editor notes are selected only when the CURRENT user row,
+      // active-X receipt, TOS state, chapter-admin grant and D1 public video
+      // visibility all still authorize this exact row.
       const editablePublicSubquery = mayManagePublicView && targetPublicChapterId
         ? `(SELECT coalesce(json_group_array(json_object(
               'id', c."id",
@@ -597,14 +779,15 @@ SELECT
            FROM (
              SELECT ch."id", ch."chapter_time", ch."chapter_label", ch."note", ch."x_user_id"
                FROM "video_chapters" ch
-              WHERE ch."video_id" = ? AND ch."visibility" = 'public'
+              WHERE ch."video_id" = (SELECT id FROM current_video)
+                AND ch."visibility" = 'public'
                 AND ch."id" = ?
-                AND (${viewerCanEditChapters ? "1=1" : `ch."x_user_id" = ? AND EXISTS (
-                  SELECT 1 FROM "x_user_account_links" l
-                  INNER JOIN "x_users" xu ON xu."id" = l."x_user_id"
-                  WHERE l."auth_user_id" = ? AND l."x_user_id" = ch."x_user_id"
-                    AND xu."approval_status" = 'approved'
-                )`})
+                AND EXISTS (
+                  SELECT 1
+                  FROM current_viewer va
+                  WHERE va.can_manage_public_view = 1
+                    AND (va.can_administer_chapters = 1 OR ch."x_user_id" = ?)
+                )
                 AND ch."id" NOT LIKE '%:member:%'
                 AND ch."id" NOT LIKE '%:legacy:%'
               ORDER BY ch."chapter_time" ASC, ch."id" ASC
@@ -622,43 +805,57 @@ SELECT
              SELECT v."id", v."title", v."youtube_video_id", v."creator_display_name" AS "display_name"
                FROM "video_interactions_auth" i
                INNER JOIN "videos" v ON v."id" = i."video_id"
-              WHERE i."auth_user_id" = ?
+              WHERE i."auth_user_id" = (SELECT id FROM current_viewer)
                 AND i."interaction_type" = ?
                 AND v."visibility_status" = 'public'
+                AND EXISTS (SELECT 1 FROM current_viewer WHERE is_banned = 0)
               ORDER BY v."scheduled_time" DESC
               LIMIT 500
            ) p) AS lib_playlist_json`
         : "";
 
-      const stmt2Sql = `SELECT 
-        ${chaptersSubquery},
-        ${editablePublicSubquery},
-        (SELECT coalesce(json_group_array("interaction_type"), '[]')
-           FROM (
-             SELECT "interaction_type"
-               FROM "video_interactions_auth"
-              WHERE "auth_user_id" = ?
-                AND "video_id" = ?
-                AND "interaction_type" IN ('like', 'bookmark')
-              GROUP BY "interaction_type"
-              LIMIT 2
-           )) AS interactions_json
-        ${libPlaylistSubquery}`;
+      const stmt2Sql = `${viewerAuthorizationCtes}
+SELECT
+  ${chaptersSubquery},
+  ${editablePublicSubquery},
+  (SELECT coalesce(json_group_array("interaction_type"), '[]')
+     FROM (
+       SELECT "interaction_type"
+         FROM "video_interactions_auth"
+        WHERE "auth_user_id" = (SELECT id FROM current_viewer)
+          AND "video_id" = (SELECT id FROM current_video)
+          AND "interaction_type" IN ('like', 'bookmark')
+          AND EXISTS (SELECT 1 FROM current_viewer WHERE is_banned = 0)
+        GROUP BY "interaction_type"
+        LIMIT 2
+     )) AS interactions_json
+  ${libPlaylistSubquery},
+  (SELECT id FROM current_viewer LIMIT 1) AS current_user_id,
+  (SELECT is_banned FROM current_viewer LIMIT 1) AS current_is_banned,
+  (SELECT is_tos_accepted FROM current_viewer LIMIT 1) AS current_is_tos_accepted,
+  (SELECT terms_reaccept_required FROM current_viewer LIMIT 1) AS current_terms_reaccept_required,
+  (SELECT active_x_stable FROM current_viewer LIMIT 1) AS current_active_x_stable,
+  (SELECT can_manage_public_view FROM current_viewer LIMIT 1) AS current_can_manage_public_view,
+  (SELECT CASE WHEN can_administer_chapters = 1 AND can_manage_public_view = 1
+          THEN 1 ELSE 0 END FROM current_viewer LIMIT 1) AS current_viewer_can_edit_chapters`;
 
-      const stmt2Binds: unknown[] = [];
-      if (canSeeAnyPrivate) {
-        stmt2Binds.push(detail.video.id);
-        if (!canSeeAllPrivate) {
-          stmt2Binds.push(JSON.stringify(approvedXIds));
-        }
-      }
+      const stmt2Binds: unknown[] = [
+        detail.video.id,
+        viewer.id,
+        rawActiveX,
+        activeXId,
+        activeXId,
+        activeXUsesSingleFallback ? 1 : 0,
+        viewerCanEditChapters ? 1 : 0,
+        mayManagePublicView ? 1 : 0,
+        canSeeAllPrivate ? 1 : 0,
+        approvedXIds.length > 0 ? 1 : 0,
+      ];
       if (mayManagePublicView && targetPublicChapterId) {
-        stmt2Binds.push(detail.video.id, targetPublicChapterId);
-        if (!viewerCanEditChapters) stmt2Binds.push(activeXId, viewer.id);
+        stmt2Binds.push(targetPublicChapterId, activeXId);
       }
-      stmt2Binds.push(viewer.id, detail.video.id);
       if (isLibPlaylist) {
-        stmt2Binds.push(viewer.id, libKind);
+        stmt2Binds.push(libKind);
       }
 
       const row2 = await c.env.DB.prepare(stmt2Sql)
@@ -668,7 +865,28 @@ SELECT
           editable_public_chapters_json: string | null;
           interactions_json: string | null;
           lib_playlist_json?: string | null;
+          current_user_id: string | null;
+          current_is_banned: number | null;
+          current_is_tos_accepted: number | null;
+          current_terms_reaccept_required: number | null;
+          current_active_x_stable: number | null;
+          current_can_manage_public_view: number | null;
+          current_viewer_can_edit_chapters: number | null;
         }>();
+
+
+      // If the account disappeared between statements, do not return a signed-in
+      // DTO based on the stale session/read-1 snapshot.
+      if (!row2?.current_user_id) {
+        return await finalizeOverlay(emptyOverlay(publicPlaylist));
+      }
+      const currentIsBanned = row2.current_is_banned === 1;
+      const currentIsTosAccepted = row2.current_is_tos_accepted === 1;
+      const currentTermsReacceptRequired = row2.current_terms_reaccept_required === 1;
+      const currentActiveXId = row2.current_active_x_stable === 1 ? activeXId : null;
+      const currentViewerXApproved = Boolean(currentActiveXId && !currentIsBanned);
+      const currentMayManagePublicView = row2.current_can_manage_public_view === 1;
+      const currentViewerCanEditChapters = row2.current_viewer_can_edit_chapters === 1;
 
       // Keep raw owner IDs server-side; never expose cross-user X IDs in RH-031.
       // Edit/delete accepts owner of the *active* X identity or operator rights.
@@ -676,8 +894,8 @@ SELECT
         VideoViewerOverlayDto["privateChapters"][number] & { chapter_owner_x_id: string | null }
       >(row2?.chapters_json).map(({ chapter_owner_x_id, ...chapter }) => ({
         ...chapter,
-        viewerCanManage: mayManagePublicView &&
-          (viewerCanEditChapters || Boolean(activeXId && chapter_owner_x_id === activeXId)),
+        viewerCanManage: currentMayManagePublicView &&
+          (currentViewerCanEditChapters || Boolean(currentActiveXId && chapter_owner_x_id === currentActiveXId)),
       }));
       // Never send raw chapter-owner X identities to the browser. The SQL
       // grants only authorized rows; re-check the active X before labeling
@@ -686,8 +904,8 @@ SELECT
         id: string; chapter_time: number; chapter_label: string;
         note: string | null; visibility: "public"; chapter_owner_x_id: string | null;
       }>(row2?.editable_public_chapters_json)
-        .filter((chapter) => mayManagePublicView &&
-          (viewerCanEditChapters || Boolean(activeXId && chapter.chapter_owner_x_id === activeXId)))
+        .filter((chapter) => currentMayManagePublicView &&
+          (currentViewerCanEditChapters || Boolean(currentActiveXId && chapter.chapter_owner_x_id === currentActiveXId)))
         .map(({ chapter_owner_x_id: _ownerId, ...chapter }) => ({
           ...chapter,
           viewerCanManage: true as const,
@@ -697,7 +915,7 @@ SELECT
       const bookmarkActive = interactions.includes("bookmark");
 
       let finalPlaylist = publicPlaylist;
-      if (isLibPlaylist && row2?.lib_playlist_json) {
+      if (isLibPlaylist && !currentIsBanned && row2?.lib_playlist_json) {
         const libItems = parseJsonArray<VideoViewerOverlayPlaylistItem>(row2.lib_playlist_json);
         finalPlaylist = {
           playlistLabel: libKind === "like" ? "いいねした作品" : "セーブした作品",
@@ -708,15 +926,15 @@ SELECT
       const result: VideoViewerOverlayDto = {
         loggedIn: true,
         authUnavailable: false,
-        isBanned: false,
-        isTosAccepted,
-        termsReacceptRequired,
-        activeXId,
+        isBanned: currentIsBanned,
+        isTosAccepted: currentIsTosAccepted,
+        termsReacceptRequired: currentTermsReacceptRequired,
+        activeXId: currentActiveXId,
         likeActive,
         bookmarkActive,
-        viewerXApproved,
-        // Server-side capability only; do not derive from the viewer X approval bit.
-        viewerCanEditChapters: viewerCanEditChapters && mayManagePublicView,
+        viewerXApproved: currentViewerXApproved,
+        // Server-side capability only; derived from the second statement's current authorization receipt.
+        viewerCanEditChapters: currentViewerCanEditChapters,
         privateChapters,
         editablePublicChapters,
         ...finalPlaylist,

@@ -1495,6 +1495,111 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.ok(ids.includes("chap-priv-staff"));
   });
 
+
+  test("RH-031 statement 2 revalidates current chapter authorization after concurrent revocation", async () => {
+    const scenarios = [
+      {
+        name: "approved X link removed",
+        token: "tok-staff",
+        mutate: sqlite => sqlite.prepare('DELETE FROM "x_user_account_links" WHERE "auth_user_id" = ? AND "x_user_id" = ?')
+          .run("u_staff", "staff_x"),
+        privateIds: [],
+        activeXId: null,
+        tos: true,
+        banned: false,
+        privateManage: false,
+      },
+      {
+        name: "approved X identity revoked",
+        token: "tok-staff",
+        mutate: sqlite => sqlite.prepare('UPDATE "x_users" SET "approval_status" = ? WHERE "id" = ?')
+          .run("pending", "staff_x"),
+        privateIds: [],
+        activeXId: null,
+        tos: true,
+        banned: false,
+        privateManage: false,
+      },
+      {
+        name: "event chapter-admin permission revoked",
+        token: "tok-staff",
+        mutate: sqlite => sqlite.prepare('UPDATE "event_staff" SET "permission_preset" = ? WHERE "id" = ?')
+          .run("public_staff", "staff-1"),
+        privateIds: ["chap-priv-staff"],
+        activeXId: "staff_x",
+        tos: true,
+        banned: false,
+        privateManage: true,
+      },
+      {
+        name: "owner Active X switched to another approved identity",
+        token: "tok-alice",
+        mutate: sqlite => sqlite.prepare('UPDATE "user" SET "active_x_user_id" = ? WHERE "id" = ?')
+          .run("alice_y", "u_alice"),
+        privateIds: ["chap-priv-alice"],
+        activeXId: null,
+        tos: true,
+        banned: false,
+        privateManage: false,
+      },
+      {
+        name: "TOS revoked",
+        token: "tok-staff",
+        mutate: sqlite => sqlite.prepare('UPDATE "user" SET "is_tos_accepted" = 0 WHERE "id" = ?')
+          .run("u_staff"),
+        privateIds: ["chap-priv-alice", "chap-priv-staff"],
+        activeXId: "staff_x",
+        tos: false,
+        banned: false,
+        privateManage: false,
+      },
+      {
+        name: "account banned",
+        token: "tok-staff",
+        mutate: sqlite => sqlite.prepare('UPDATE "user" SET "is_banned" = 1 WHERE "id" = ?')
+          .run("u_staff"),
+        privateIds: [],
+        activeXId: "staff_x",
+        tos: true,
+        banned: true,
+        privateManage: false,
+      },
+    ];
+
+    const runRace = async (scenario, query) => {
+      const { env, sqlite, d1 } = setupTestEnv();
+      let injected = 0;
+      const prepare = env.DB.prepare.bind(env.DB);
+      env.DB.prepare = sql => {
+        if (injected === 0 && String(sql).includes("AS chapters_json")) {
+          injected += 1;
+          scenario.mutate(sqlite);
+        }
+        return prepare(sql);
+      };
+      const response = await app.request("/api/videos/vid-pub/viewer-overlay" + query, {
+        headers: { cookie: "authjs.session-token=" + scenario.token },
+      }, env);
+      assert.equal(injected, 1, scenario.name + ": mutate after statement 1 and before statement 2");
+      assert.equal(response.status, 200, scenario.name);
+      const body = await response.json();
+      assert.equal(body.viewerCanEditChapters, false, scenario.name + ": no stale edit grant");
+      assert.deepEqual(body.editablePublicChapters, [], scenario.name + ": no stale public editor note");
+      assert.equal(body.isBanned, scenario.banned, scenario.name + ": current BAN state");
+      assert.equal(body.isTosAccepted, scenario.tos, scenario.name + ": current TOS state");
+      assert.equal(body.activeXId, scenario.activeXId, scenario.name + ": current Active X receipt");
+      assert.deepEqual(body.privateChapters.map(chapter => chapter.id).sort(), scenario.privateIds, scenario.name + ": current private-read scope");
+      assert.ok(body.privateChapters.every(chapter => chapter.viewerCanManage === scenario.privateManage),
+        scenario.name + ": no stale per-row manage capability");
+      assert.ok(d1.stats.statements <= 3, scenario.name + ": keep RH-031 within the three-statement S2 budget");
+    };
+
+    for (const scenario of scenarios) {
+      await runRace(scenario, "");
+      await runRace(scenario, "?editChapterId=chap-pub");
+    }
+  });
+
   test("RH-031 chapter management capability fails closed when terms are not accepted", async () => {
     const { env, sqlite } = setupTestEnv();
     // An event manager would normally obtain this capability. With revoked TOS,
