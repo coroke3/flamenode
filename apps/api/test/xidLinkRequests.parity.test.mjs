@@ -775,7 +775,7 @@ test("SA-090 U05x-B prepares and commits new-link approval, sibling cancellation
     assert.equal(d1.stats.batches, 1);
     assert.equal(sqlite.prepare("SELECT approval_status FROM x_users WHERE id = ?").get("newx").approval_status, "approved");
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM x_user_account_links WHERE auth_user_id = ? AND x_user_id = ?").get("u_nox", "newx").count, 1);
-    assert.equal(sqlite.prepare("SELECT active_x_user_id FROM users WHERE id = ?").get("u_nox").active_x_user_id, "newx");
+    assert.equal(sqlite.prepare("SELECT active_x_user_id FROM user WHERE id = ?").get("u_nox").active_x_user_id, "newx");
     assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id = ?").get("approve-new").status, "approved");
     assert.equal(sqlite.prepare("SELECT slot_bind_status FROM x_identity_requests WHERE id = ?").get("approve-new").slot_bind_status, "pending");
     assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id = ?").get("approve-sibling").status, "cancelled");
