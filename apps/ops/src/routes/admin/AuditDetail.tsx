@@ -31,6 +31,19 @@ const TARGET_LINKS:Record<string,(id:string)=>string> = {
   notification_outbox:()=>"/admin/notifications?status=failed",
   system_settings:()=>"/admin/cost-guard",
 };
+// Match CURRENT's bounded, wrapped raw audit JSON panels. Keep the original
+// payload intact; these limits affect presentation only.
+const DETAIL_PRE_STYLE:React.CSSProperties = {
+  margin:0,padding:14,background:"var(--bg-surface)",
+  border:"1px solid var(--border-subtle)",borderRadius:"var(--radius-md)",
+  fontSize:12,lineHeight:1.55,overflow:"auto",fontFamily:"monospace",
+  whiteSpace:"pre-wrap",wordBreak:"break-all",maxHeight:480,
+};
+const DIFF_PRE_STYLE:React.CSSProperties = {
+  margin:0,padding:8,background:"var(--bg-surface)",
+  border:"1px solid var(--border-subtle)",borderRadius:"var(--radius-sm)",
+  maxHeight:260,overflow:"auto",fontSize:11,whiteSpace:"pre-wrap",wordBreak:"break-all",
+};
 export function formatAuditJson(raw:string|null):string {
   if(!raw)return "(null)";
   try{return JSON.stringify(JSON.parse(raw),null,2)??raw;}catch{return raw;}
@@ -144,7 +157,7 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
       {targetLink&&<Meta label="詳細ページ" value="開く" href={targetLink}/>}
     </section>
     {actorSnapshot!==null&&<section className="fn-panel"><h2>実行者スナップショット (当時)</h2>
-      <pre>{actorSnapshot}</pre></section>}
+      <pre style={DETAIL_PRE_STYLE}>{actorSnapshot}</pre></section>}
     {changedKeys.length>0&&<section className="fn-panel"><h2>変更されたキー ({changedKeys.length})</h2>
       <ul>{changedKeys.map((key,i)=><li key={key+"-"+i}><code>{key}</code></li>)}</ul>
     </section>}
@@ -156,13 +169,13 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
     </section>
     {payload.status==="ok"&&<>
       <section className="fn-panel" aria-label="before">
-        <h2>before</h2><pre>{formatAuditJson(payload.value.before)}</pre>
+        <h2>before</h2><pre style={DETAIL_PRE_STYLE}>{formatAuditJson(payload.value.before)}</pre>
       </section>
       <section className="fn-panel" aria-label="after">
-        <h2>after</h2><pre>{formatAuditJson(payload.value.after)}</pre>
+        <h2>after</h2><pre style={DETAIL_PRE_STYLE}>{formatAuditJson(payload.value.after)}</pre>
       </section>
       {payload.value.inverse&&<section className="fn-panel" aria-label="inverse_patch_json">
-        <h2>inverse_patch_json</h2><pre>{formatAuditJson(payload.value.inverse)}</pre>
+        <h2>inverse_patch_json</h2><pre style={DETAIL_PRE_STYLE}>{formatAuditJson(payload.value.inverse)}</pre>
       </section>}
     </>}
     {!allowRestore
@@ -188,8 +201,8 @@ export function AuditDiffDetail({before,after}:{
       <details>
         <summary style={{cursor:"pointer",color:"var(--text-muted)"}}>JSON全文を表示</summary>
         <div className="fn-grid">
-          <section><h3>before</h3><pre>{formatAuditJson(before)}</pre></section>
-          <section><h3>after</h3><pre>{formatAuditJson(after)}</pre></section>
+          <section><h3>before</h3><pre style={DIFF_PRE_STYLE}>{formatAuditJson(before)}</pre></section>
+          <section><h3>after</h3><pre style={DIFF_PRE_STYLE}>{formatAuditJson(after)}</pre></section>
         </div>
       </details>
     </div>}

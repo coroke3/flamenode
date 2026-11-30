@@ -614,9 +614,30 @@ test("MIG-0733 U02: mismatched detail payload receipt keeps mounted restore and 
       assert.equal(target.textContent.includes("JSONの取得に失敗しました"),!scenario.ok);
       assert.equal(target.textContent.includes("確認テキスト:"),scenario.ok);
       if(scenario.rawOnly){
+        for(const field of ["before","after","inverse_patch_json"]){
+          const raw=target.querySelector('section[aria-label="'+field+'"] pre');
+          assert.ok(raw,field+" raw JSON panel");
+          assert.equal(raw.style.maxHeight,"480px");
+          assert.equal(raw.style.overflow,"auto");
+          assert.equal(raw.style.whiteSpace,"pre-wrap");
+          assert.equal(raw.style.wordBreak,"break-all");
+        }
         assert.equal(target.querySelector('section[aria-label="before"] pre')?.textContent,"(null)");
         assert.equal(target.querySelector('section[aria-label="after"] pre')?.textContent,"(null)");
         assert.equal(target.querySelector('section[aria-label="inverse_patch_json"] pre')?.textContent,"{}");
+      }
+      if(scenario.diff){
+        await React.act(async()=>diff.click());
+        const rawDiff=[...target.querySelectorAll("details pre")];
+        assert.equal(rawDiff.length,2);
+        assert.equal(rawDiff[0].textContent,"😀");
+        assert.equal(rawDiff[1].textContent,"(null)");
+        for(const raw of rawDiff){
+          assert.equal(raw.style.maxHeight,"260px");
+          assert.equal(raw.style.overflow,"auto");
+          assert.equal(raw.style.whiteSpace,"pre-wrap");
+          assert.equal(raw.style.wordBreak,"break-all");
+        }
       }
       if(!scenario.ok)assert.doesNotMatch(target.textContent,/😀/);
       await React.act(async()=>root.unmount());root=undefined;target.remove();target=undefined;
@@ -828,6 +849,10 @@ test("MIG-0733 U02: detail page shows neighbor navigation, raw payload and gated
       row:{...detailFixture.row,actor_snapshot_json:JSON.stringify({discord_name:"captured-actor"})}}},
   }));
   assert.match(validSnapshot,/captured-actor/);
+  const snapshotStyle=validSnapshot.match(/<pre style="([^"]*)"/)?.[1]??"";
+  for(const rule of ["max-height:480px","overflow:auto","white-space:pre-wrap","word-break:break-all"]){
+    assert.ok(snapshotStyle.split(";").includes(rule),"CURRENT actor snapshot raw JSON style: "+rule);
+  }
 
   // The target history list must not mix same-ID audit entries from unrelated tables.
   assert.equal((html.match(/href="\/admin\/audit\?table=videos&amp;record=v1"/g)??[]).length,2);
