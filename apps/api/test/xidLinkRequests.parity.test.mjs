@@ -1354,3 +1354,70 @@ test("SA-091 unsafe custom BLOB cannot supersede earlier combined identity/CostG
     }
   }
 });
+
+test("SA-091 raw authority traversal sentinel precedes approval filtering and DISTINCT", async (t) => {
+  for (const mode of ["pending-links", "duplicate-staff"]) {
+    await t.test(mode, async () => {
+      const sqlite = createSqlite();
+      try {
+        seedChapterWorld(sqlite);
+        const d1 = atomicD1(sqlite);
+        const db = drizzle(d1);
+        const user = { id: "u_multi", role: "user", active_x_user_id: "x_m1" };
+        insert(sqlite, "event_staff", {
+          id: "raw-cap-reviewer", event_id: "ev2", x_user_id: "x_staff",
+          display_name: "Reviewer", permission_preset: "xid_reviewer",
+        });
+        const check = async (fallback, actor) => {
+          const rows = await createXIdLinkReviewAuthorityQuery(db, user.id);
+          assert.equal(rows.length, 1);
+          assert.equal(rows[0].payload === null, fallback);
+          const canonical = await authorizeXIdLinkRequestReview(db, user);
+          assert.deepEqual({ allowed: canonical.allowed, actorXUserId: canonical.actorXUserId },
+            { allowed: true, actorXUserId: actor });
+          const before = d1.stats.reads;
+          assert.deepEqual(await resolveXIdLinkRequestAuthorizationCandidate(db, user),
+            { allowed: true, actorXUserId: actor });
+          assert.equal(d1.stats.reads - before, fallback ? 3 : 1);
+          assert.equal(d1.stats.batches, 0);
+        };
+        const rawCount = () => mode === "pending-links"
+          ? sqlite.prepare("SELECT COUNT(*) AS n FROM x_user_account_links WHERE auth_user_id=?").get(user.id).n
+          : sqlite.prepare(`SELECT COUNT(*) AS n FROM event_staff s
+              JOIN x_user_account_links l ON l.x_user_id=s.x_user_id
+              JOIN x_users x ON x.id=l.x_user_id
+              WHERE l.auth_user_id=? AND x.approval_status='approved'`).get(user.id).n;
+        const add = i => {
+          if (mode === "pending-links") {
+            const id = "cap_p_" + String(i).padStart(3, "0");
+            insert(sqlite, "x_users", { id, x_name: "Pending fixture", approval_status: "pending" });
+            insert(sqlite, "x_user_account_links", { auth_user_id: user.id, x_user_id: id });
+          } else {
+            const id = "raw-cap-event-" + i;
+            insert(sqlite, "events", { id, title: "Raw cap fixture" });
+            insert(sqlite, "event_staff", {
+              id: "raw-cap-staff-" + i, event_id: id, x_user_id: "x_staff",
+              display_name: "Reviewer", permission_preset: "xid_reviewer",
+            });
+          }
+        };
+        const initial = rawCount();
+        assert.ok(initial > 0 && initial < 128);
+        for (let i = initial; i < 128; i++) add(i);
+        assert.equal(rawCount(), 128);
+        await check(false, "x_staff");
+        add(128);
+        assert.equal(rawCount(), 129);
+        await check(true, "x_staff");
+        // The fallback must still find a different, selected authorizing X.
+        insert(sqlite, "event_staff", {
+          id: "raw-cap-selected", event_id: "ev1", x_user_id: "x_m1",
+          display_name: "Selected reviewer", permission_preset: "xid_reviewer",
+        });
+        await check(true, "x_m1");
+      } finally {
+        sqlite.close();
+      }
+    });
+  }
+});

@@ -772,8 +772,11 @@ type XIdReviewAuthorityRow = {
 /** Return exactly one nullable payload. NULL is fallback, [] is an empty safe set. */
 export function createXIdLinkReviewAuthorityQuery(db: ServerCoreDb, userId: string) {
   // SQL trim is not equivalent to trimming a provider-decoded TEXT value.
-  // Fast membership therefore requires raw ordinary ASCII for every approved
-  // linked ID. Legacy values (including valid whitespace IDs) are not denied.
+  // Bound raw actor links before approval filtering and raw staff rows before
+  // DISTINCT. An overflow (including repeated permissions or pending links)
+  // selects the full canonical fallback, never a truncated permission set.
+  // Gate all raw linked IDs and project only safe short IDs before materializing.
+  // Legacy values (including valid whitespace IDs) are not denied.
   // Reject BLOB/unsafe text before invoking SQLite JSON constructors.
   const customTextOk = sql`typeof(s.custom_permission_keys_json)='text'
     AND length(CAST(s.custom_permission_keys_json AS BLOB)) <= ${MAX_XID_REVIEW_PERMISSION_BYTES}
@@ -781,19 +784,24 @@ export function createXIdLinkReviewAuthorityQuery(db: ServerCoreDb, userId: stri
     AND instr(CAST(s.custom_permission_keys_json AS BLOB),X'00')=0
     AND s.custom_permission_keys_json NOT GLOB '*[^ -~]*'`;
   return db.select({ payload: sql<string | null>`payload` }).from(sql`(
-    WITH linked AS MATERIALIZED (
-      SELECT l.x_user_id AS id FROM ${xUserAccountLinks} AS l
-      INNER JOIN ${xUsers} AS x ON x.id=l.x_user_id
-      WHERE l.auth_user_id=${userId} AND x.approval_status='approved'
+    WITH raw_links AS MATERIALIZED (
+      SELECT CASE WHEN typeof(l.x_user_id)='text'
+        AND length(CAST(l.x_user_id AS BLOB)) BETWEEN 1 AND 15
+        THEN CASE WHEN length(CAST(l.x_user_id AS BLOB))=length(l.x_user_id)
+          AND instr(CAST(l.x_user_id AS BLOB),X'00')=0
+          AND l.x_user_id NOT GLOB '*[^a-zA-Z0-9_]*'
+          THEN l.x_user_id ELSE NULL END ELSE NULL END AS id
+      FROM ${xUserAccountLinks} AS l
+      WHERE l.auth_user_id=${userId}
       LIMIT ${MAX_XID_REVIEW_AUTHORIZATION_ROWS + 1}
     ), link_gate AS MATERIALIZED (
-      SELECT COUNT(*) <= ${MAX_XID_REVIEW_AUTHORIZATION_ROWS} AND COALESCE(MIN(CASE
-        WHEN typeof(id)='text' AND length(id) BETWEEN 1 AND 15
-          AND length(CAST(id AS BLOB))=length(id)
-          AND instr(CAST(id AS BLOB),X'00')=0 AND id NOT GLOB '*[^a-zA-Z0-9_]*'
-        THEN 1 ELSE 0 END),1)=1 AS ok FROM linked
-    ), staff_rows AS MATERIALIZED (
-      SELECT DISTINCT s.x_user_id AS x_user_id,
+      SELECT COUNT(*) <= ${MAX_XID_REVIEW_AUTHORIZATION_ROWS}
+        AND COUNT(id)=COUNT(*) AS ok FROM raw_links
+    ), linked AS MATERIALIZED (
+      SELECT l.id FROM link_gate g CROSS JOIN raw_links l CROSS JOIN ${xUsers} AS x
+      WHERE g.ok=1 AND x.id=l.id AND x.approval_status='approved'
+    ), raw_staff AS MATERIALIZED (
+      SELECT s.x_user_id AS x_user_id,
         CASE WHEN typeof(s.permission_preset)='text'
           AND length(CAST(s.permission_preset AS BLOB))<=32
           AND length(CAST(s.permission_preset AS BLOB))=length(s.permission_preset)
@@ -809,8 +817,11 @@ export function createXIdLinkReviewAuthorityQuery(db: ServerCoreDb, userId: stri
       FROM link_gate g CROSS JOIN linked l CROSS JOIN ${eventStaff} AS s
       WHERE g.ok=1 AND s.x_user_id=l.id COLLATE BINARY
       LIMIT ${MAX_XID_REVIEW_AUTHORIZATION_ROWS + 1}
+    ), staff_rows AS MATERIALIZED (
+      SELECT DISTINCT x_user_id, permission_preset, custom_permission_keys_json, custom_bytes, oversized
+      FROM raw_staff
     ), staff_gate AS MATERIALIZED (
-      SELECT COUNT(*) <= ${MAX_XID_REVIEW_AUTHORIZATION_ROWS} AND COALESCE(MIN(CASE
+      SELECT (SELECT COUNT(*) FROM raw_staff) <= ${MAX_XID_REVIEW_AUTHORIZATION_ROWS} AND COALESCE(MIN(CASE
         WHEN permission_preset IS NOT NULL AND oversized=0 THEN 1 ELSE 0 END),1)=1
         AND COALESCE(SUM(custom_bytes),0) <= ${MAX_XID_REVIEW_PERMISSION_BYTES} AS ok
       FROM staff_rows
