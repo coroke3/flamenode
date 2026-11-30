@@ -573,20 +573,34 @@ if (runUnderRootTsx(import.meta.url)) {
     for (const winner of ["reject", "approve"]) {
       const side = createSide();
       try {
+        // createSide intentionally seeds historical orphans with FK enforcement
+        // disabled. Establish that baseline before adding the race scenario;
+        // every subsequent stage must preserve the exact violation set.
+        const foreignKeyViolations = () => side.sqlite.prepare("PRAGMA foreign_key_check").all()
+          .map(({table, rowid, parent, fkid}) => JSON.stringify([table, rowid, parent, fkid])).sort();
+        const initialForeignKeyViolations = foreignKeyViolations();
+        assert.ok(initialForeignKeyViolations.length > 0, "shared legacy seed has pre-existing FK violations");
+        const assertForeignKeysUnchanged = stage =>
+          assert.deepEqual(foreignKeyViolations(), initialForeignKeyViolations, winner + ": FK baseline changed at " + stage);
         const { NOW } = seedMergeScenario(side.sqlite);
+        assertForeignKeysUnchanged("race seed");
         const created = await callHono(side, "", { from_x_user_id: "src_x", to_x_user_id: "tgt_x" });
         assert.equal(created.status, 200, JSON.stringify(created.body));
+        assertForeignKeysUnchanged("create");
         const parentId = created.body.id;
         const approved = await callHono(side, `/${parentId}/approve`);
         assert.equal(approved.status, 200, JSON.stringify(approved.body));
+        assertForeignKeysUnchanged("approve");
         const merged = await callHono(side, `/${parentId}/execute`, { confirm: "MERGE" });
         assert.equal(merged.status, 200, JSON.stringify(merged.body));
+        assertForeignKeysUnchanged("merge");
         insert(side.sqlite, "x_identity_requests", {
           id: "rev-race", request_type: "revert_merge", requested_by_auth_user_id: "u_root",
           parent_request_id: parentId, revert_deadline_at: NOW + 3600,
           status: "pending", requested_at: NOW, updated_at: NOW,
         });
 
+        assertForeignKeysUnchanged("revert seed");
         const tables = [
           "x_identity_requests", "x_users", "videos", "video_members", "video_chapters",
           "slots", "slot_reservation_groups", "video_moderation_cases", "video_interactions",
@@ -616,6 +630,7 @@ if (runUnderRootTsx(import.meta.url)) {
             interposed = true;
             committed = await invoke(winner);
             winnerState = dbState();
+            assertForeignKeysUnchanged("committed winner");
           }
           return originalBatch(statements);
         };
@@ -639,7 +654,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(auditCount() - initialAudit, winner === "reject" ? 1 : 2);
         if (winner === "reject") assert.deepEqual(parent(), initialParent);
         assert.deepEqual(side.queueWakes, [], "candidate Hono path must not wake Queue");
-        assert.deepEqual(side.sqlite.prepare("PRAGMA foreign_key_check").all(), []);
+        assertForeignKeysUnchanged("losing batch");
 
         // A failed restore can perform R2 precommit and compensation. Compare
         // the safety token rather than byte-identical manifest timestamps.
