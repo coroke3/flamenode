@@ -663,23 +663,32 @@ export function createXIdLinkRejectionNotificationPorts(
   origin: RejectionNotificationOrigin,
   actorUserId: string,
 ): Pick<RejectionPreparation, "buildDm" | "loadChannel"> {
-  return createRejectionNotificationPorts(db, origin, actorUserId, async (input, dedupeKey, candidate) => {
-    const ids = [...new Set([input.recipientUserId, candidate, actorUserId, actorUserId.trim()].filter(Boolean))];
-    return db.select({
-      userId: users.id,
-      discordId: users.discord_id,
-      discordName: users.name,
-      activeXId: users.active_x_user_id,
-      activeXName: xUsers.x_name,
-      enabled: users.is_notification_enabled,
-      activeDedupe: sql<number>`EXISTS (
+  return createRejectionNotificationPorts(db, origin, actorUserId, (input, dedupeKey, candidate) =>
+    loadRejectionNotificationActorRows(db, actorUserId, input, dedupeKey, candidate));
+}
+
+function loadRejectionNotificationActorRows(
+  db: ServerCoreDb,
+  actorUserId: string,
+  input: RejectionDmInput,
+  dedupeKey: string | null,
+  candidate: string,
+) {
+  const ids = [...new Set([input.recipientUserId, candidate, actorUserId, actorUserId.trim()].filter(Boolean))];
+  return db.select({
+    userId: users.id,
+    discordId: users.discord_id,
+    discordName: users.name,
+    activeXId: users.active_x_user_id,
+    activeXName: xUsers.x_name,
+    enabled: users.is_notification_enabled,
+    activeDedupe: sql<number>`EXISTS (
         SELECT 1 FROM ${notificationOutbox}
         WHERE ${notificationOutbox.dedupe_key} = ${dedupeKey}
         AND ${notificationOutbox.status} IN ('pending', 'processing', 'sent')
       )`,
-    }).from(users).leftJoin(xUsers, eq(xUsers.id, users.active_x_user_id))
-      .where(inArray(users.id, ids)).limit(ids.length);
-  });
+  }).from(users).leftJoin(xUsers, eq(xUsers.id, users.active_x_user_id))
+    .where(inArray(users.id, ids)).limit(ids.length);
 }
 
 function createRejectionNotificationPorts(
@@ -919,6 +928,23 @@ export async function resolveXIdLinkRequestAuthorizationCandidate(
     resolveXIdLinkRequestAuthorization(db, user);
 }
 
+// Restrict only the fused-read optimization, not accepted legacy ID values.
+function notificationLookupKeyIsSafe(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= 128 &&
+    !/[^ -~]/.test(value);
+}
+
+function rawNotificationLookupKeyIsSafe(
+  column: typeof xIdentityRequests.id | typeof xIdentityRequests.requested_by_auth_user_id,
+) {
+  return sql<number>`CASE
+    WHEN typeof(${column}) <> 'text' THEN 0
+    WHEN length(CAST(${column} AS BLOB)) NOT BETWEEN 1 AND 128 THEN 0
+    WHEN length(${column}) <> length(CAST(${column} AS BLOB))
+      OR ${column} GLOB '*[^ -~]*' THEN 0
+    ELSE 1 END`;
+}
+
 /**
  * Candidate combined decision/notification read. The indexed request row is
  * the driver; at most four exact/trimmed user IDs may join it. Missing actors
@@ -927,7 +953,10 @@ export async function resolveXIdLinkRequestAuthorizationCandidate(
  * the full before-image CAS and audit, not reconstructed from selected fields.
  * Each fresh attempt invalidates the previous receipt; the notification
  * builder may consume a matching receipt exactly once. No permission or
- * strict actor-X check is replaced by this notification data.
+ * strict actor-X check is replaced by this notification data. Nonordinary raw
+ * lookup keys keep the complete request but delegate notification reads to the
+ * existing decoded-key port. That fallback adds a read; its S3 disposition
+ * remains a separate mount gate.
  */
 export function createXIdLinkRejectionSnapshotPorts(
   db: ServerCoreDb,
@@ -936,9 +965,18 @@ export function createXIdLinkRejectionSnapshotPorts(
 ): Pick<RejectionExecution, "loadRequest" | "buildDm" | "loadChannel"> & {
   loadRequest: (requestId: string) => Promise<RejectionRequest | null>;
 } {
-  let pending: { request: RejectionRequest; actors: RejectionNotificationActorRow[] } | null = null;
+  const actorLookupSafe = notificationLookupKeyIsSafe(actorUserId);
+  const rawLookupSafe = sql<number>`CASE
+    WHEN ${rawNotificationLookupKeyIsSafe(xIdentityRequests.id)} = 1
+      AND ${rawNotificationLookupKeyIsSafe(xIdentityRequests.requested_by_auth_user_id)} = 1
+    THEN 1 ELSE 0 END`;
+  let pending: {
+    request: RejectionRequest;
+    actors: RejectionNotificationActorRow[];
+    canFuseLookup: boolean;
+  } | null = null;
   let channelReady = false;
-  const ports = createRejectionNotificationPorts(db, origin, actorUserId, async (input, dedupeKey) => {
+  const ports = createRejectionNotificationPorts(db, origin, actorUserId, async (input, dedupeKey, candidate) => {
     const current = pending;
     pending = null;
     if (
@@ -947,7 +985,8 @@ export function createXIdLinkRejectionSnapshotPorts(
       (current.request.requested_x_id ?? current.request.source_x_user_id ?? "不明") !== input.template.requestedXId ||
       dedupeKey !== (`xid_rejected:${current.request.id}`.trim() || null)
     ) throw new Error("X ID rejection attempt receipt mismatch");
-    return current.actors;
+    return current.canFuseLookup ? current.actors :
+      loadRejectionNotificationActorRows(db, actorUserId, input, dedupeKey, candidate);
   });
   return {
     buildDm: async (input) => {
@@ -969,6 +1008,7 @@ export function createXIdLinkRejectionSnapshotPorts(
       channelReady = false;
       const rows = await db.select({
         request: getTableColumns(xIdentityRequests),
+        rawLookupSafe,
         actorId: users.id,
         discordId: users.discord_id,
         discordName: users.name,
@@ -985,6 +1025,8 @@ export function createXIdLinkRejectionSnapshotPorts(
         .leftJoin(users, and(
           eq(xIdentityRequests.status, "pending"),
           sql`${xIdentityRequests.request_type} NOT IN ('merge', 'revert_merge')`,
+          // Avoid joining raw aliases that may decode to a different bound key.
+          sql`${rawLookupSafe} = 1 AND ${actorLookupSafe ? 1 : 0} = 1`,
           sql`${users.id} <> '' AND ${users.id} IN (
             ${xIdentityRequests.requested_by_auth_user_id},
             trim(${xIdentityRequests.requested_by_auth_user_id}, ${REJECTION_TRIM_CHARS}),
@@ -998,6 +1040,9 @@ export function createXIdLinkRejectionSnapshotPorts(
       if (request.status === "pending" && request.request_type !== "merge" && request.request_type !== "revert_merge") {
         pending = {
           request,
+          canFuseLookup: actorLookupSafe && rows.every(row => row.rawLookupSafe === 1) &&
+            notificationLookupKeyIsSafe(request.id) &&
+            notificationLookupKeyIsSafe(request.requested_by_auth_user_id),
           actors: rows.flatMap((row) => row.actorId === null ? [] : [{
             userId: row.actorId, discordId: row.discordId, discordName: row.discordName,
             activeXId: row.activeXId, activeXName: row.activeXName,

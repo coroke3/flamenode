@@ -1133,6 +1133,89 @@ test("SA-091 combined request snapshot preserves the full request and renews not
   }
 });
 
+// Test-first legacy decoder parity: deliberately exercise the actual native
+// fixture adapter, not a claim about the Cloudflare D1 decoder. No DML is
+// executed by the notification planners.
+test("SA-091 combined notification snapshot preserves decoded recipient lookup parity", async () => {
+  const outcomes = [];
+  for (const scenario of [
+    { name: "ordinary", raw: Buffer.from("legacy_notify"), fast: true },
+    { name: "trimmed", raw: Buffer.from(" u_other "), fast: true },
+    { name: "ASCII boundary", raw: Buffer.from("a".repeat(128)), fast: true },
+    { name: "above ASCII boundary", raw: Buffer.from("a".repeat(129)) },
+    { name: "Unicode trim", raw: Buffer.from("\u00a0u_other\u00a0") },
+    { name: "BOM trim", raw: Buffer.from("\ufeffu_other") },
+    { name: "astral", raw: Buffer.from("notify_😀") },
+    { name: "NUL suffix with decoded decoy", raw: Buffer.from("u_other\u0000legacy") },
+    { name: "NUL suffix without decoded row", raw: Buffer.from("missing_notify\u0000legacy") },
+    { name: "malformed UTF-8", raw: Buffer.from([0x6c, 0x65, 0x67, 0xff]) },
+  ]) {
+    for (const enabled of [0, 1]) {
+      const sqlite = createSqlite();
+      try {
+        seedChapterWorld(sqlite);
+        insert(sqlite, "user", {
+          id: "raw-notify-seed", name: "legacy requester", discord_id: "d_legacy_notify",
+          role: "user", is_banned: 0, is_tos_accepted: 1,
+          is_notification_enabled: enabled,
+        });
+        sqlite.prepare('UPDATE "user" SET id=CAST(? AS TEXT) WHERE id=?')
+          .run(scenario.raw, "raw-notify-seed");
+        sqlite.prepare('UPDATE "user" SET is_notification_enabled=? WHERE id=?')
+          .run(1 - enabled, "u_other");
+        insert(sqlite, "x_identity_requests", {
+          id: "legacy-notify-request", request_type: "new_link",
+          requested_by_auth_user_id: "u_other", requested_x_id: "candidate",
+          status: "pending", requested_at: 10, updated_at: 10,
+        });
+        sqlite.prepare("UPDATE x_identity_requests SET requested_by_auth_user_id=CAST(? AS TEXT) WHERE id=?")
+          .run(scenario.raw, "legacy-notify-request");
+        const stored = sqlite.prepare("SELECT requested_by_auth_user_id, hex(CAST(requested_by_auth_user_id AS BLOB)) AS raw_hex FROM x_identity_requests WHERE id=?")
+          .get("legacy-notify-request");
+        assert.equal(stored.raw_hex, scenario.raw.toString("hex").toUpperCase());
+        assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
+        const d1 = atomicD1(sqlite);
+        const db = drizzle(d1);
+        const origin = { siteUrl: "https://app.flamenode.example" };
+        const separate = createXIdLinkRejectionNotificationPorts(db, origin, "u_admin");
+        const combined = createXIdLinkRejectionSnapshotPorts(db, origin, "u_admin");
+        const request = await combined.loadRequest("legacy-notify-request");
+        assert.equal(request.requested_by_auth_user_id, stored.requested_by_auth_user_id);
+        const recipient = request.requested_by_auth_user_id;
+        const input = {
+          recipientUserId: recipient, type: "x_id_rejected",
+          template: { requestedXId: "candidate", requestId: request.id, reason: null },
+          dedupeKey: "xid_rejected:" + request.id,
+        };
+        async function read(ports) {
+          const dm = await ports.buildDm(input);
+          const channel = await ports.loadChannel();
+          return {
+            dm: dm !== null,
+            requester: await channel.resolveActor(recipient),
+            operator: await channel.resolveActor("u_admin"),
+          };
+        }
+        const expected = await read(separate);
+        const readsBeforeCombined = d1.stats.reads;
+        const actual = await read(combined);
+        assert.equal(d1.stats.reads - readsBeforeCombined, scenario.fast ? 0 : 1, scenario.name);
+        outcomes.push({ scenario: scenario.name, enabled, expected, actual });
+        await assert.rejects(combined.buildDm(input), /attempt receipt mismatch/);
+        await assert.rejects(combined.loadChannel(), /snapshot unavailable/);
+        assert.equal(d1.stats.batches, 0);
+        assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 0);
+        assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE target_id=?").get(request.id).n, 0);
+        assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id=?").get(request.id).status, "pending");
+      } finally {
+        sqlite.close();
+      }
+    }
+  }
+  assert.deepEqual(outcomes.map(({ scenario, enabled, actual }) => ({ scenario, enabled, result: actual })),
+    outcomes.map(({ scenario, enabled, expected }) => ({ scenario, enabled, result: expected })));
+});
+
 test("SA-091 bounded staff authority fast path matches canonical resolver and preserves overflow compatibility", async () => {
   const sqlite = createSqlite();
   try {
