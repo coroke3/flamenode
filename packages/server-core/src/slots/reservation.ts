@@ -668,25 +668,28 @@ function pendingReservationCountKeySql(expr: string): string {
 
 /**
  * One bounded raw pending-ID hint in the existing reserve admission read.
- * The full operation snapshot still resolves the authoritative identity.
- * Share the same legacy bounds and eligibility/order as pending_list.
+ * This is NOT the authoritative pending_list: any qualifying raw hint may
+ * be used only after the operation snapshot rechecks exact bytes and key.
+ * Read the indexed newest pending prefix BEFORE filtering request types or
+ * normalizing. Sorting an unbounded same-time tie set by id or searching
+ * through arbitrary ineligible history would defeat this advisory budget.
  */
 export function slotReservePendingCountHintSql(): string {
   const types = SLOT_RESERVATION_X_REQUEST_TYPES.map(type => `'${type}'`).join(", ");
   return `(WITH pending_hint_rows AS MATERIALIZED (
-    SELECT CASE WHEN ${invalidLegacyXIdSql('r."requested_x_id"')}
-      THEN NULL ELSE r."requested_x_id" END AS raw,
-      r."requested_at" AS requested_at, r."id" AS id
+    SELECT CASE WHEN r."request_type" IN (${types})
+      THEN CASE WHEN ${invalidLegacyXIdSql('r."requested_x_id"')}
+        THEN NULL ELSE r."requested_x_id" END
+      ELSE NULL END AS raw
     FROM "x_identity_requests" r
     WHERE r."requested_by_auth_user_id" = u."id"
-      AND r."status" = 'pending' AND r."request_type" IN (${types})
-      AND r."requested_x_id" IS NOT NULL
-    ORDER BY r."requested_at" DESC, r."id" DESC
+      AND r."status" = 'pending'
+    ORDER BY r."requested_at" DESC
     LIMIT ${MAX_PENDING_RESERVATION_REQUESTS + 1}
   )
   SELECT h.raw FROM pending_hint_rows h
   WHERE h.raw IS NOT NULL AND ${pendingReservationCountKeySql("h.raw")} <> ''
-  ORDER BY h.requested_at DESC, h.id DESC LIMIT 1)`;
+  LIMIT 1)`;
 }
 
 type ReserveSnapshotRow = {

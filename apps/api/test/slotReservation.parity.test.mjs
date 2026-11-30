@@ -1776,7 +1776,7 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
   test("S3 #725: reuse pending count only for the exact CURRENT reservation count key", async () => {
-    for (const [raw, countKey, occupied, expectedReads] of [
+    for (const [raw, countKey, occupied, expectedReads, ineligiblePrefix = 0] of [
       ["\t@@X_Pend\u3000", "x_pend", true, 3],
       ["@ \t@X_Pend", "x_pend", true, 3],
       ["\t@@X_Pend\u3000", "x_pend", false, 3],
@@ -1786,6 +1786,10 @@ if (runUnderRootTsx(import.meta.url)) {
       ["\u212aELVIN", "kelvin", true, 3],
       ["\u039f\u03a3", "\u03bf\u03c2", true, 3],
       ["\u{10400}", "\u{10428}", true, 3],
+      // A bounded advisory prefix may miss the eligible request. It must
+      // not narrow the authoritative pending set or bypass the cap.
+      ["@X_Pend", "x_pend", true, 3, 101],
+      ["\u00c4Pend", "\u00e4pend", true, 4, 101],
     ]) {
       const a = world();
       const b = world();
@@ -1794,6 +1798,14 @@ if (runUnderRootTsx(import.meta.url)) {
         // rather than accidentally satisfying the active-X fast path.
         w.sqlite.prepare("UPDATE user SET active_x_user_id = NULL WHERE id = 'u_pend'").run();
         w.sqlite.prepare("UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'").run(raw);
+        for (let i = 0; i < ineligiblePrefix; i++) {
+          insert(w.sqlite, "x_identity_requests", {
+            id: "unrelated_merge_" + i, request_type: "merge",
+            requested_by_auth_user_id: "u_pend",
+            source_x_user_id: "x_owner", target_x_user_id: "x_other",
+            status: "pending", requested_at: 1000, updated_at: 1000,
+          });
+        }
         if (occupied) {
           w.sqlite.prepare(
             "UPDATE slots SET status = 'reserved', reserved_by_user_id = 'u_pend', " +
@@ -1835,6 +1847,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.deepEqual(state(b), state(a), "CURRENT slot/audit/outbox/queue parity");
         // The gate hint uses native JS case folding, and is reused only when
         // the later operation snapshot proves the same exact count key.
+        // A missed advisory hint preserves the pre-existing exact fallback.
         assert.equal(b.d1.stats.reads - reads, expectedReads, JSON.stringify(raw));
         assert.equal(b.d1.stats.batches - batches, occupied ? 0 : 1);
       } finally {
