@@ -100,8 +100,10 @@ export function getAdminSecurity(
 export function getAdminWorkers(
   fetchFn: OpsFetch,
   signal?: AbortSignal,
-): Promise<OpsResult<AdminWorkersResponse>> {
-  return validatedRead(fetchFn, "/api/admin-read/ops/workers", AdminWorkersResponseSchema, signal);
+): Promise<OpsResult<DiagnosticReceipt<AdminWorkersResponse>>> {
+  // An invalid successful receipt must replace stale monitoring data rather
+  // than be retained as a transient transport failure by useApiResult.
+  return validatedDiagnosticRead(fetchFn, "/api/admin-read/ops/workers", AdminWorkersResponseSchema, signal);
 }
 
 /** U02c: never run whole-table integrity scans without explicit run=1.

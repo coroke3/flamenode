@@ -482,12 +482,20 @@ test("U02a worker monitoring fetches one guarded no-store snapshot with cancella
 });
 
 test("U02a workers rejects partial/error-leaking snapshots and keeps 401/403/404/501 fail-closed", async () => {
+  const invalid = { status: "ok", data: { diagnosticError: "invalid_receipt" } };
   assert.deepEqual(await getAdminWorkers(async () => response(200, {
     snapshot: { operationMode: "normal" }, error: null,
-  })), { status: "unavailable" });
+  })), invalid);
   assert.deepEqual(await getAdminWorkers(async () => response(200, {
     snapshot: null, error: "database password: secret",
-  })), { status: "unavailable" });
+  })), invalid);
+  assert.deepEqual(await getAdminWorkers(async () => new Response("{", {status: 200})), invalid);
+  assert.deepEqual(await getAdminWorkers(async () => response(503, {})), { status: "unavailable" });
+  assert.deepEqual(await getAdminWorkers(async () => { throw Error("offline"); }), { status: "unavailable" });
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.deepEqual(await getAdminWorkers(async () => new Response("{", {status: 200}), aborted.signal),
+    { status: "unavailable" });
   assert.deepEqual(await getAdminWorkers(async () => response(401, {})), { status: "anonymous" });
   assert.deepEqual(await getAdminWorkers(async () => response(403, { redirect: "/dashboard" })),
     { status: "forbidden", redirect: "/dashboard" });
@@ -1481,6 +1489,29 @@ test("MIG-0736 Worker refresh rejects late receipts after authority loss", async
       await finish(obsolete, 200, { snapshot: snapshot("obsolete-incomplete"), error: null });
       assertNoSnapshot("監視情報の取得に失敗しました。", "private-worker-4", "obsolete-incomplete");
       await show(await refresh(), "recovered-worker");
+      // A transient failure retains the last successful same-key snapshot.
+      await finish(await refresh(), 503, {});
+      assert.ok(target.textContent.includes("recovered-worker"));
+      assert.equal(target.querySelectorAll("table").length, 3);
+      // But a successful HTTP receipt whose DTO or JSON is invalid must clear
+      // it. An older successful read cannot replace the rejected receipt.
+      for (const [i, invalidResponse] of [
+        response(200, { snapshot: { operationMode: "normal" }, error: null }),
+        response(200, { snapshot: null, error: "database password: secret" }),
+        new Response("{", { status: 200 }),
+      ].entries()) {
+        const prior = i === 0 ? "recovered-worker" : "valid-worker-" + (i - 1);
+        const late = "invalid-late-worker-" + i;
+        const older = await refresh();
+        const latest = await refresh();
+        assert.equal(older.init.signal.aborted, true);
+        await React.act(async () => { latest.resolve(invalidResponse); });
+        assertNoSnapshot("監視情報の取得に失敗しました。", prior, late);
+        assert.doesNotMatch(target.textContent, /database password|secret/);
+        await finish(older, 200, { snapshot: snapshot(late), error: null });
+        assertNoSnapshot("監視情報の取得に失敗しました。", prior, late);
+        await show(await refresh(), "valid-worker-" + i);
+      }
       // Unmount aborts the outstanding request as well.
       const departing = await refresh();
       await React.act(async () => root.unmount());

@@ -4,7 +4,7 @@ import type { AdminWorkersResponse } from "@flamenode/contracts";
 import type { OpsFetch } from "../../api/read.js";
 import type { OpsDataState } from "../useApiResult.js";
 import { useApiResult } from "../useApiResult.js";
-import { getAdminWorkers } from "../../api/adminDiagnostics.js";
+import { getAdminWorkers, isInvalidDiagnosticReceipt, type DiagnosticReceipt } from "../../api/adminDiagnostics.js";
 import { AdminSectionTabs } from "../../components/shared/AdminSectionTabs.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { FnTable } from "../../components/shared/FnTable.js";
@@ -131,10 +131,11 @@ function hasCompleteMonitoringSnapshot(snapshot: Snapshot): boolean {
 }
 
 export function AdminWorkersView({ data, onRefresh }: {
-  data: OpsDataState<AdminWorkersResponse>;
+  data: OpsDataState<DiagnosticReceipt<AdminWorkersResponse>>;
   onRefresh: () => void;
 }): React.ReactElement {
-  const receivedSnapshot = data.status === "ok" && data.data.error === null ? data.data.snapshot : null;
+  const receipt = data.status === "ok" && !isInvalidDiagnosticReceipt(data.data) ? data.data : null;
+  const receivedSnapshot = receipt?.error === null ? receipt.snapshot : null;
   const snapshot = receivedSnapshot && hasCompleteMonitoringSnapshot(receivedSnapshot) ? receivedSnapshot : null;
   return (
     <div>
@@ -147,9 +148,9 @@ export function AdminWorkersView({ data, onRefresh }: {
         <Link href="/admin/health" className="fn-btn fn-btn-ghost fn-btn-sm">DBヘルスチェック</Link>
       </div>
       {data.status === "loading" ? <p role="status">読み込み中…</p>
-        : data.status === "ok" && data.data.error === null && receivedSnapshot === null
+        : receipt?.error === null && receivedSnapshot === null
           ? <p role="status">監視スナップショットがありません。</p>
-        : data.status !== "ok" || data.data.error !== null || snapshot === null
+        : !receipt || receipt.error !== null || snapshot === null
           ? <div role="alert" style={{ marginTop: 18, padding: "12px 16px", border: "1px solid var(--accent-danger, #dc2626)", borderRadius: "var(--radius-md)", color: "var(--accent-danger, #991b1b)" }}>
               {data.status === "anonymous" ? "ログインが必要です。"
                 : data.status === "forbidden" || data.status === "notFound" ? "閲覧権限がありません。"
