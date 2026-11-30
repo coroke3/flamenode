@@ -2349,6 +2349,21 @@ export const SEED = (adminToken) => [
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BENCH_WORKER_NAME = "flamenode-api-bench-local";
+
+export function directWorkerdInspectorUrls(port, workerName = BENCH_WORKER_NAME) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("direct Workerd inspector port is invalid");
+  }
+  if (typeof workerName !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(workerName)) {
+    throw new Error("direct Workerd inspector worker name is invalid");
+  }
+  const base = "ws://127.0.0.1:" + port;
+  // Miniflare's direct VS Code registration uses core:user:<workerName>.
+  // Workerd's standalone inspector test harness uses /main; retain it as a
+  // bounded compatibility fallback for Wrangler's generated service target.
+  return [base + "/core:user:" + workerName, base + "/main"];
+}
+
 const APP_PATH = path.join(REPO_ROOT, "apps/api/src/app.ts");
 const SESSION_PATH = path.join(REPO_ROOT, "apps/api/src/auth/session.ts");
 const AUTH_ROUTES_PATH = path.join(REPO_ROOT, "apps/api/src/routes/auth.ts");
@@ -3750,17 +3765,19 @@ async function createWranglerTarget(plan, opts) {
     const deadline = Date.now() + 60_000;
     let lastError = null;
     let lastTargetSummary = null;
+    let directAttempt = 0;
     while (Date.now() < deadline) {
       assertWorkerRunning();
       let sock = null;
+      let handshakeStatus = null;
       try {
         const remaining = deadline - Date.now();
         let url;
         if (opts.inspectorDirect) {
-          // With Miniflare's InspectorProxy bypassed, connect to the Workerd
-          // target directly. Wrangler registers the user worker as core:user:<name>.
-          url = "ws://127.0.0.1:" + opts.inspectorPort + "/core:user:" + BENCH_WORKER_NAME;
-          lastTargetSummary = { mode: "direct-workerd", url };
+          const candidates = directWorkerdInspectorUrls(opts.inspectorPort);
+          url = candidates[directAttempt % candidates.length];
+          directAttempt++;
+          lastTargetSummary = { mode: "direct-workerd", url, candidates };
         } else {
           const response = await fetchWithDeadline(
             "http://127.0.0.1:" + opts.inspectorPort + "/json",
@@ -3786,6 +3803,12 @@ async function createWranglerTarget(plan, opts) {
           }
         }
         sock = new WebSocket(url);
+        sock.once("unexpected-response", (_request, response) => {
+          handshakeStatus = {
+            statusCode: response.statusCode ?? null,
+            statusMessage: response.statusMessage ?? null,
+          };
+        });
         sock.on("error", () => {});
         await waitForInspectorOpen(sock, {
           timeoutMs: Math.max(1, Math.min(INSPECTOR_COMMAND_TIMEOUT_MS, deadline - Date.now())),
@@ -3801,7 +3824,11 @@ async function createWranglerTarget(plan, opts) {
         return;
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
-        lastError = new Error(detail + (lastTargetSummary ? "; targets=" + JSON.stringify(lastTargetSummary) : ""));
+        const handshake = handshakeStatus?.statusCode == null
+          ? ""
+          : "; WebSocket handshake HTTP " + handshakeStatus.statusCode +
+            (handshakeStatus.statusMessage ? " " + handshakeStatus.statusMessage : "");
+        lastError = new Error(detail + handshake + (lastTargetSummary ? "; targets=" + JSON.stringify(lastTargetSummary) : ""));
         if (inspectorSession) {
           inspectorSession.close(new Error("inspector connection attempt failed"));
           inspectorSession = null;
