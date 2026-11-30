@@ -61,6 +61,27 @@ function build(videos, over = {}) {
     "snapshot/trending/current.json": { schema_version: 1, generated_at: 1, items: [] },
     "snapshot/top/current.json": { generated_at: 1, recommended: [row] },
   };
+  // Positive profile-link cases must publish an actual index and matching profile
+  // envelope. Index-only users model stale supplemented icon eligibility.
+  if (over.profileIds || over.indexOnlyIds) {
+    const profiles = over.profileIds ?? [];
+    const listed = [...profiles, ...(over.indexOnlyIds ?? [])];
+    extra["snapshot/users-index/current.json"] = {
+      generated_at: NOW,
+      items: listed.map(id => ({ x_id: id, x_name: id, icon_url: null })),
+    };
+    for (const id of profiles) {
+      extra[`snapshot/user-profile/${id}.json`] = {
+        generated_at: NOW, user: { id, x_name: id, icon_url: null },
+        works: { total: 0, items: [] }, collabs: { total: 0, items: [] },
+      };
+    }
+  }
+  if (over.iconEntries) {
+    extra["snapshot/public-x-icon-map/current.json"] = {
+      schema_version: 1, generated_at: NOW, entries: over.iconEntries,
+    };
+  }
   for (const [key, p] of Object.entries(extra)) {
     fs.mkdirSync(path.dirname(path.join(dir, key)), { recursive: true });
     fs.writeFileSync(path.join(dir, key), JSON.stringify(envelope(key, p)));
@@ -108,10 +129,21 @@ test("snapshot build: YouTube-id and internal-id pages, head, JSON-LD and body f
     top: { related_videos: [], related_reserve: [], related_random_reserve: [] },
   })]);
   const r = build([["vid1", mainPayload], ...related], {
+    profileIds: ["creator_x", "member_one"],
+    indexOnlyIds: ["member_two"],
+    iconEntries: {
+      member_two: { source: "registered", icon_url: "https://example.com/member-two.png" },
+    },
     // Both public event references have current verified detail snapshots.
     // Without these, the SSG must no longer trust the old video's event labels.
     events: [
-      ["ev1", { event: { id: "ev1", title: "イベント1", visibility_status: "public" } }],
+      ["ev1", {
+        event: { id: "ev1", title: "イベント1", visibility_status: "public" },
+        public_staff: [
+          { role: "owner", display_name: "公開スタッフ", x_user_id: "creator_x", x_name: "creator_x", has_public_profile: true },
+          { role: "staff", display_name: "未生成スタッフ", x_user_id: "member_two", x_name: "member_two", has_public_profile: false },
+        ],
+      }],
       ["ev2", { event: { id: "ev2", title: "イベント2", visibility_status: "public" } }],
     ],
   });
@@ -125,6 +157,18 @@ test("snapshot build: YouTube-id and internal-id pages, head, JSON-LD and body f
     assert.equal(doc.querySelector('meta[name="description"]').content, "紹介文です");
     assert.equal(doc.querySelector('meta[name="robots"]').content, "index, follow");
     const alias = dom(r, "vid1/index.html");
+    for (const id of ["creator_x", "member_one"]) {
+      assert.ok(fs.existsSync(path.join(r.out, "user", id, "index.html")), id + " has an emitted profile");
+    }
+    assert.equal(fs.existsSync(path.join(r.out, "user/member_two/index.html")), false);
+    const eventDoc = dom(r, "event/ev1/index.html");
+    const eventMain = eventDoc.querySelector("main");
+    assert.match(text(eventMain), /公開スタッフ/);
+    assert.match(text(eventMain), /未生成スタッフ/);
+    assert.ok(eventMain.querySelector('a[href="/user/creator_x"]'), "staff link resolves to a verified emitted profile");
+    assert.equal(eventMain.querySelector('a[href="/user/member_two"]'), null,
+      "supplemented icon eligibility cannot link to a missing staff profile");
+    assert.ok(eventMain.querySelector('a[href="https://x.com/member_two"]'), "missing internal route preserves external X link");
     assert.equal(alias.querySelector('link[rel="canonical"]').href, "https://flamenode.net/AAAAAAAAA01", "alias canonical is the YouTube-id URL");
 
     // G06 / T06: VideoObject + Person exactly as CURRENT builds them.
@@ -144,7 +188,10 @@ test("snapshot build: YouTube-id and internal-id pages, head, JSON-LD and body f
     assert.equal(text(main.querySelector("h1")), "題名");
     const hrefs = [...main.querySelectorAll("a")].map((a) => a.getAttribute("href"));
     for (const h of ["/user/creator_x", "https://x.com/creator_x", "https://www.youtube.com/@creator", "/event/ev1", "/event/ev2", "/user/member_one", "https://example.com/m"]) assert.ok(hrefs.includes(h), h);
-    assert.ok(!hrefs.includes("/user/member_two"), "member without a public profile is not linked");
+    assert.ok(!hrefs.includes("/user/member_two"), "index-only member is not linked despite supplemented icon eligibility");
+    assert.ok(alias.querySelector('main a[href="/user/creator_x"]'), "internal-ID alias retains a valid creator link");
+    assert.ok(alias.querySelector('main a[href="/user/member_one"]'), "internal-ID alias retains a valid member link");
+    assert.equal(alias.querySelector('main a[href="/user/member_two"]'), null, "internal-ID alias also omits the missing profile");
     assert.match(text(main), /公開 \d{4}\/\d{2}\/\d{2}/);
     assert.match(text(main), /曲名 \/ 歌手/);
     assert.match(text(main), /After Effects, Blender/);
@@ -481,9 +528,11 @@ test("U12: forged public-profile flags cannot make malformed X handles into navi
       member_chapters: [],
     },
   });
-  const r = build([["vid1", data]]);
+  const r = build([["vid1", data]], { profileIds: ["valid_member"] });
   try {
     assert.equal(r.error, null, r.error ?? "");
+    assert.ok(fs.existsSync(path.join(r.out, "user/valid_member/index.html")),
+      "the canonical valid handle has an emitted profile");
     const doc = dom(r, "AAAAAAAAA01/index.html");
     const creator = doc.querySelector(".vd-creator");
     assert.ok(creator, "creator display is preserved when its X handle is invalid");
