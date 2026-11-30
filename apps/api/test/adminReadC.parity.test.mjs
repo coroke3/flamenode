@@ -492,8 +492,8 @@ if (runUnderRootTsx(import.meta.url)) {
 
       const values = finalSqls[0].match(/member_id_json_groups\(payload\) AS \(VALUES ([\s\S]*?)\),\s*member_ids AS MATERIALIZED/);
       assert.ok(values, "SQL contains independently reconstructed JSON groups");
-      const groupChunkCounts = [...values[1].matchAll(/\\(([^()]*)\\)/g)]
-        .map(match => (match[1].match(/\\?/g) ?? []).length);
+      const groupChunkCounts = [...values[1].matchAll(/\(([^()]*)\)/g)]
+        .map(match => (match[1].match(/\?/g) ?? []).length);
       assert.ok(groupChunkCounts.length > 1);
       assert.equal(groupChunkCounts.reduce((total,count) => total + count,0), chunks.length);
 
