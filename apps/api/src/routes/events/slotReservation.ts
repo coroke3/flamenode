@@ -39,8 +39,17 @@ import {
   readAdminJsonBody,
 } from "../admin/body.ts";
 
-// Route-local request variable; no shared env/middleware ownership change.
-type SlotRequestContext = Context<AppEnv & { Variables: { slotPendingCountHint: string | null } }>;
+// Route-local accessor for Hono's request-scoped variable storage. The
+// declared AppEnv intentionally does not own this route-specific key.
+// Narrow only the two storage methods, not the entire incompatible Context
+// generic (TS2352); no shared variables declaration or cross-request cache.
+type SlotPendingHintAccess = {
+  get(key: "slotPendingCountHint"): unknown;
+  set(key: "slotPendingCountHint", value: string | null): void;
+};
+function slotPendingHintAccess(c: Context<AppEnv>): SlotPendingHintAccess {
+  return c as unknown as SlotPendingHintAccess;
+}
 
 const GENERIC_FAILURE_MESSAGE =
   "枠の状態が変更されたか、安全な保存を完了できませんでした。画面を更新してもう一度お試しください。";
@@ -259,7 +268,7 @@ function slotCombinedWriteGuard(feature: WriteFeatureKey): MiddlewareHandler<App
       }
       // Never authorize or deny from this advisory hint; the core checks the
       // full later operation snapshot, including malformed/overflow sentinels.
-      (c as SlotRequestContext).set("slotPendingCountHint", row.pending_count_hint ?? null);
+      slotPendingHintAccess(c).set("slotPendingCountHint", row.pending_count_hint ?? null);
       c.set("auditSettings", mapAuditSettings(row));
       c.set("actorSnapshotJsonById", {
         [user!.id]: JSON.stringify(actorSnapshotFromRow(row)),
@@ -329,13 +338,14 @@ function respond(c: Context<AppEnv>, outcome: SlotMutationOutcome) {
 
 function mutationContext(c: Context<AppEnv>): SlotMutationContext {
   const user = c.get("user")!;
+  const pendingCountHint = slotPendingHintAccess(c).get("slotPendingCountHint");
   return {
     authUserId: user.id,
     activeXId: user.active_x_user_id ?? null,
     userRole: user.role ?? null,
     siteUrl: c.env.NEXT_PUBLIC_SITE_URL,
     preloaded: auditPreloaded(c),
-    pendingCountHint: (c as SlotRequestContext).get("slotPendingCountHint") ?? null,
+    pendingCountHint: typeof pendingCountHint === "string" ? pendingCountHint : null,
   };
 }
 
