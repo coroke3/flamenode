@@ -723,6 +723,45 @@ test("MIG-0733 U03: 50-run history shows status, audit target and error, empty s
   assert.match(empty,/復元履歴はまだありません/);
 });
 
+test("MIG-0733 U02/U03: out-of-range audit dates retain all read-only views and CURRENT fallback",async()=>{
+  const outOfRange=[8640000000001,-8640000000001,Number.MAX_SAFE_INTEGER,-Number.MAX_SAFE_INTEGER];
+  for(const at of outOfRange){
+    const detail={...detailFixture,row:{...detailFixture.row,created_at:at,expires_at:at},
+      prev:{...detailFixture.prev,created_at:at},next:{...detailFixture.next,created_at:at}};
+    const list={...sample,rows:[row({created_at:at})]};
+    const runs={runs:[{id:"r1",audit_log_id:"aud-1",status:"failed",
+      executed_at:at,executed_by_user_id:"u1",reason:"date-boundary-control",error_message:null,log:null}]};
+    const api=createAdminAuditApi(async(url)=>new Response(JSON.stringify(
+      url==="/api/admin-read/audit/aud-1"?detail:url==="/api/admin-read/audit/restore"?runs:list
+    ),{status:200}));
+    for(const view of ["table","timeline","cards"]){
+      const query=parseAuditListQuery("?view="+view);
+      const state=await api.list(query);
+      assert.equal(state.status,"ok");
+      const html=renderToStaticMarkup(React.createElement(AuditListContent,{query,state,api}));
+      assert.match(html,/aud-1/);
+      assert.match(html,view==="table"?/<td>-<\/td>/:/<time>-<\/time>/);
+    }
+    const detailState=await api.detail("aud-1");
+    assert.equal(detailState.status,"ok");
+    const detailHtml=renderToStaticMarkup(React.createElement(AuditDetailContent,{
+      id:"aud-1",state:detailState,api,
+    }));
+    assert.match(detailHtml,/監査ログ aud-1/);
+    assert.match(detailHtml,/<p>-<\/p>/);
+    assert.match(detailHtml,/href="\/admin\/audit\/aud-0"/);
+    assert.match(detailHtml,/href="\/admin\/audit\/aud-2"/);
+    assert.equal((detailHtml.match(/\(-\)/g)??[]).length,2);
+    assert.match(detailHtml,/<span>-<\/span>/);
+    assert.match(detailHtml,/復元操作は移行準備中/);
+    const runState=await api.runs();
+    assert.equal(runState.status,"ok");
+    const runHtml=renderToStaticMarkup(React.createElement(AuditRestoreRunsContent,{state:runState}));
+    assert.match(runHtml,/<time>-<\/time>/);
+    assert.match(runHtml,/date-boundary-control/);
+  }
+});
+
 test("MIG-0733 T06: shortening retention warns and saving requires five bounded integers",async()=>{
   const initial=settingsFixture;
   assert.equal(retentionShortened(initial,{...initial,normal_retention_days:7}),true);

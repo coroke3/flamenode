@@ -24,10 +24,12 @@ const STATUSES: readonly [string, string][] = [
 ];
 
 function dateLabel(seconds: number): string {
+  const date = new Date(seconds * 1000);
+  if (Number.isNaN(date.getTime())) return "-";
   return new Intl.DateTimeFormat("ja-JP", {
     timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit",
     hour: "2-digit", minute: "2-digit",
-  }).format(new Date(seconds * 1000));
+  }).format(date);
 }
 export function parseChangedKeys(raw: string | null): string[] {
   if (!raw) return [];
