@@ -429,23 +429,34 @@ function decodeCpuProfileUs(profile) {
 
   let busyUs = 0;
   let maxDeltaUs = 0;
-  // CDP timestamps/deltas are integer microseconds. Keep accumulation exact. A trailing unsampled interval is
-  // allowed, but the received deltas must never exceed the profile lifetime.
+  let negativeDeltaMagnitudeUs = 0;
+  // Workerd serializes V8 sample timestamp differences as Int32. The hosted
+  // Workerd inspector has emitted a small negative delta (timestamp regression).
+  // Never credit that interval as CPU: leave it uncovered and add its magnitude
+  // to the uncertainty. Positive deltas must still fit within the full profile.
   let remainingUs = profile.endTime - profile.startTime;
   for (let i = 0; i < profile.samples.length; i += 1) {
     const sampleId = profile.samples[i];
     const deltaUs = profile.timeDeltas[i];
     if (!Number.isSafeInteger(sampleId) || sampleId < 1 || !functionById.has(sampleId)
-      || !Number.isSafeInteger(deltaUs) || deltaUs < 0 || deltaUs > remainingUs) invalid("sample-or-delta");
+      || !Number.isSafeInteger(deltaUs)) invalid("sample-or-delta");
+    if (deltaUs < 0) {
+      negativeDeltaMagnitudeUs += -deltaUs;
+      if (!Number.isSafeInteger(negativeDeltaMagnitudeUs)) invalid("negative-delta-overflow");
+      continue;
+    }
+    if (deltaUs > remainingUs) invalid("sample-duration-overflow");
     remainingUs -= deltaUs;
-    // The validated duration bounds the integer sum to a safe integer.
+    // The validated positive duration bounds the integer sum to a safe integer.
     // Validate idle deltas too; only non-idle work contributes to busy time/resolution.
     if (functionById.get(sampleId) !== "(idle)") {
       busyUs += deltaUs;
       if (deltaUs > maxDeltaUs) maxDeltaUs = deltaUs;
     }
   }
-  return { busyUs, maxDeltaUs, unsampledTailUs: remainingUs,
+  const unsampledTailUs = remainingUs + negativeDeltaMagnitudeUs;
+  if (!Number.isSafeInteger(unsampledTailUs)) invalid("uncertainty-overflow");
+  return { busyUs, maxDeltaUs, unsampledTailUs,
     sampledUs: profile.endTime - profile.startTime - remainingUs };
 }
 

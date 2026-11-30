@@ -5416,8 +5416,22 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
   assert.deepEqual(summarizeMeasuredCpuProfile({ ...validProfile,
     startTime: Number.MAX_SAFE_INTEGER - 10_001, endTime: Number.MAX_SAFE_INTEGER }, 100),
     { busyMs: 5, maxDeltaMs: 3, unsampledTailMs: 0.001, resolutionMs: 3.001 });
-  assert.throws(() => summarizeMeasuredCpuProfile({ ...validProfile, timeDeltas: [0, -1, 0] }, 100),
-    /malformed profile/, "structural validation runs before measurement eligibility");
+  const regressedTimestampProfile = {
+    ...validProfile,
+    samples: [2, 1, 2],
+    timeDeltas: [4000, -4, 3000],
+  };
+  assert.deepEqual(summarizeMeasuredCpuProfile(regressedTimestampProfile, 1000), {
+    busyMs: 7, maxDeltaMs: 4, unsampledTailMs: 3.004, resolutionMs: 7.004,
+  }, "negative Workerd timestamp deltas are never credited and are added to uncertainty");
+  assert.throws(() => summarizeMeasuredCpuProfile({
+    ...validProfile, samples: [1, 2, 1], timeDeltas: [0, -1, 0],
+  }, 100), /no positive sampled time/,
+  "a profile containing only zero/negative deltas cannot certify sampled CPU");
+  assert.throws(() => summarizeMeasuredCpuProfile({
+    ...validProfile, samples: [2, 2], timeDeltas: [8000, 3000],
+  }, 100), /malformed profile/,
+  "positive sample deltas still cannot exceed the full profile duration");
 
   // Convert once after integer accumulation: repeated fractional-ms sums
   // otherwise under-read strict limits, or over-read an inclusive limit.
