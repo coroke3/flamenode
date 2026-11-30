@@ -575,6 +575,7 @@ test("MIG-0733 U02: mismatched detail payload receipt keeps mounted restore and 
     for(const scenario of [
       {expected:1,actual:1,status:200,ok:true,diff:true,calls:1},
       {expected:0,actual:0,status:200,ok:true,diff:false,calls:1},
+      {expected:0,actual:0,status:200,ok:true,diff:false,calls:3,rawOnly:true},
       {expected:1,actual:12001,status:200,ok:false,diff:false,calls:1},
       {expected:12001,actual:1,status:200,ok:false,diff:false,calls:1},
       {expected:1,actual:1,status:403,ok:false,diff:false,calls:1},
@@ -583,16 +584,28 @@ test("MIG-0733 U02: mismatched detail payload receipt keeps mounted restore and 
       {expected:null,actual:0,status:200,ok:true,diff:false,calls:0},
     ]){
       const calls=[];
+      const expectedPayload=scenario.rawOnly
+        ? {before:0,after:0,inverse:2}
+        : {before:scenario.expected,after:null,inverse:null};
+      const actualPayload=scenario.rawOnly
+        ? {before:0,after:0,inverse:2}
+        : {before:scenario.actual};
       const api=createAdminAuditApi(async(url,init)=>{
         calls.push(url);
-        assert.equal(url,"/api/admin-read/audit/aud-1/payload/before?offset=0");
+        const path=new URL(url,"https://flamenode.test");
+        const field=path.pathname.split("/").at(-1);
+        assert.ok(["before","after","inverse"].includes(field));
+        assert.equal(path.pathname,"/api/admin-read/audit/aud-1/payload/"+field);
+        assert.equal(path.searchParams.get("offset"),"0");
         assert.equal(init.method,"GET");
         if(scenario.status!==200)return new Response(null,{status:scenario.status});
-        const size=Math.min(10000,scenario.actual);
-        return new Response(JSON.stringify({field:"before",total:scenario.actual,offset:0,
-          chunk:"😀".repeat(size),nextOffset:size<scenario.actual?size:null}),{status:200});
+        const actual=actualPayload[field];
+        const size=Math.min(10000,actual);
+        const chunk=scenario.rawOnly&&field==="inverse"?"{}":"😀".repeat(size);
+        return new Response(JSON.stringify({field,total:actual,offset:0,
+          chunk,nextOffset:size<actual?size:null}),{status:200});
       });
-      const state={status:"ok",data:{...detailFixture,payload:{before:scenario.expected,after:null,inverse:null}}};
+      const state={status:"ok",data:{...detailFixture,payload:expectedPayload}};
       target=document.createElement("div");document.body.append(target);root=createRoot(target);
       await React.act(async()=>root.render(React.createElement(AuditDetailContent,{id:"aud-1",state,api,allowRestore:true})));
       assert.equal(calls.length,scenario.calls);
@@ -600,6 +613,11 @@ test("MIG-0733 U02: mismatched detail payload receipt keeps mounted restore and 
       assert.equal(Boolean(diff),scenario.diff);
       assert.equal(target.textContent.includes("JSONの取得に失敗しました"),!scenario.ok);
       assert.equal(target.textContent.includes("確認テキスト:"),scenario.ok);
+      if(scenario.rawOnly){
+        assert.equal(target.querySelector('section[aria-label="before"] pre')?.textContent,"(null)");
+        assert.equal(target.querySelector('section[aria-label="after"] pre')?.textContent,"(null)");
+        assert.equal(target.querySelector('section[aria-label="inverse_patch_json"] pre')?.textContent,"{}");
+      }
       if(!scenario.ok)assert.doesNotMatch(target.textContent,/😀/);
       await React.act(async()=>root.unmount());root=undefined;target.remove();target=undefined;
     }
@@ -818,9 +836,10 @@ test("MIG-0733 U02: detail page shows neighbor navigation, raw payload and gated
   }));
   assert.match(bad,/監査ログが見つかりません/);
   const diff=renderToStaticMarkup(React.createElement(AuditDiffDetail,{
-    before:'{"a":1}',after:'{"a":2}',inverse:"{}",changedKeys:["a"],
+    before:'{"a":1}',after:'{"a":2}',
   }));
-  assert.match(diff,/before/);assert.match(diff,/inverse_patch_json/);
+  assert.match(diff,/差分/);
+  assert.doesNotMatch(diff,/inverse_patch_json/);
 });
 
 test("MIG-0733 U03: 50-run history shows status, audit target and error, empty state",()=>{

@@ -138,9 +138,19 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
       <h2>差分</h2>
       {payload.status==="loading"?<p role="status">変更履歴を読み込み中...</p>
         :payload.status==="error"?<p role="alert">JSONの取得に失敗しました。リストア前に再読み込みしてください。</p>
-        :<AuditDiffDetail before={payload.value.before} after={payload.value.after}
-          inverse={payload.value.inverse} changedKeys={changedKeys}/>}
+        :<AuditDiffDetail before={payload.value.before} after={payload.value.after}/>}
     </section>
+    {payload.status==="ok"&&<>
+      <section className="fn-panel" aria-label="before">
+        <h2>before</h2><pre>{formatAuditJson(payload.value.before)}</pre>
+      </section>
+      <section className="fn-panel" aria-label="after">
+        <h2>after</h2><pre>{formatAuditJson(payload.value.after)}</pre>
+      </section>
+      {payload.value.inverse&&<section className="fn-panel" aria-label="inverse_patch_json">
+        <h2>inverse_patch_json</h2><pre>{formatAuditJson(payload.value.inverse)}</pre>
+      </section>}
+    </>}
     {!allowRestore
       ? <p role="status">監査ログの復元操作は移行準備中です。履歴の閲覧のみ利用できます。</p>
       : row.restore_status!=="restorable" || payload.status==="ok"
@@ -150,8 +160,8 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
         : <p role="status">変更履歴の読込完了後にリストア操作が利用できます。</p>}
   </>;
 }
-export function AuditDiffDetail({before,after,inverse,changedKeys}:{
-  before:string|null;after:string|null;inverse:string|null;changedKeys:string[];
+export function AuditDiffDetail({before,after}:{
+  before:string|null;after:string|null;
 }):React.ReactElement|null {
   const [showDiff,setShowDiff]=React.useState(false);
   const parsed=React.useMemo(()=>parseAuditChanges(before,after),[before,after]);
@@ -159,11 +169,15 @@ export function AuditDiffDetail({before,after,inverse,changedKeys}:{
   return <div>
     <button type="button" className="fn-btn fn-btn-ghost" aria-expanded={showDiff}
       onClick={()=>setShowDiff(value=>!value)}>{showDiff?"閉じる":"差分"}</button>
-    {showDiff&&<div role="region" aria-label="変更差分"><p>変更キー: {changedKeys.join(", ")||"変更なし"}</p><AuditDiffGrid before={before} after={after}/>
-      <div className="fn-grid"><section><h3>変更前</h3><pre>{formatAuditJson(before)}</pre></section>
-        <section><h3>変更後</h3><pre>{formatAuditJson(after)}</pre></section></div></div>}
-    <section><h3>before</h3><pre>{formatAuditJson(before)}</pre></section>
-    <section><h3>after</h3><pre>{formatAuditJson(after)}</pre></section>
-    {inverse&&<section><h3>inverse_patch_json</h3><pre>{formatAuditJson(inverse)}</pre></section>}
+    {showDiff&&<div role="region" aria-label="変更差分">
+      <AuditDiffGrid before={before} after={after}/>
+      <details>
+        <summary style={{cursor:"pointer",color:"var(--text-muted)"}}>JSON全文を表示</summary>
+        <div className="fn-grid">
+          <section><h3>before</h3><pre>{formatAuditJson(before)}</pre></section>
+          <section><h3>after</h3><pre>{formatAuditJson(after)}</pre></section>
+        </div>
+      </details>
+    </div>}
   </div>;
 }
