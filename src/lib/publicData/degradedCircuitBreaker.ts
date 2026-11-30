@@ -40,6 +40,7 @@ const lastKvWriteAttemptAt = new Map<string, number>();
 let lastAnyKvWriteAttemptAt = Number.NEGATIVE_INFINITY;
 // Detect a clock rollback even when the selected key's own elapsed time stays positive.
 let lastObservedKvWriteClockAt = Number.NEGATIVE_INFINITY;
+let lastObservedKvWriteMonotonicAt = Number.NEGATIVE_INFINITY;
 let kvWriteHistoryOverflowed = false;
 
 function getLastKvWriteAttemptAt(key: string): number {
@@ -54,8 +55,17 @@ function observeKvWriteClock(nowMs: number): void {
   lastObservedKvWriteClockAt = nowMs;
 }
 
-function noteKvWriteAttempt(key: string, at: number = Date.now()): void {
-  observeKvWriteClock(at);
+function observeKvWriteMonotonicClock(nowMs: number): void {
+  if (!Number.isFinite(nowMs) || nowMs < lastObservedKvWriteMonotonicAt) {
+    throw new Error("degraded circuit KV monotonic clock moved backwards");
+  }
+  lastObservedKvWriteMonotonicAt = nowMs;
+}
+
+function noteKvWriteAttempt(key: string): void {
+  observeKvWriteClock(Date.now());
+  const at = performance.now();
+  observeKvWriteMonotonicClock(at);
   if (!lastKvWriteAttemptAt.has(key) && lastKvWriteAttemptAt.size >= MAX_TRACKED_KV_WRITE_KEYS) {
     lastKvWriteAttemptAt.clear();
     kvWriteHistoryOverflowed = true;
@@ -119,8 +129,9 @@ function markCircuitClosed(nowMs: number): void {
 
 async function waitForKvWriteSlot(key: string): Promise<void> {
   while (true) {
-    const nowMs = Date.now();
-    observeKvWriteClock(nowMs);
+    observeKvWriteClock(Date.now());
+    const nowMs = performance.now();
+    observeKvWriteMonotonicClock(nowMs);
     const elapsed = nowMs - getLastKvWriteAttemptAt(key);
     const remaining = DEGRADED_CIRCUIT_KV_WRITE_INTERVAL_MS - elapsed;
     if (remaining <= 0) return;
@@ -196,7 +207,7 @@ async function putOpenMarkerIfNeeded(
     return null;
   }
   const writeStartedAt = Date.now();
-  noteKvWriteAttempt(key, writeStartedAt);
+  noteKvWriteAttempt(key);
   try {
     await kv.put(key, "1", {
       expirationTtl: DEGRADED_CIRCUIT_OPEN_TTL_SEC,
@@ -332,8 +343,10 @@ async function attemptOpenRepair(
     }
     const streakKey = degradedCircuitHitStreakKey();
     const lastCleanupAt = getLastKvWriteAttemptAt(streakKey);
-    if (cleanupNow - lastCleanupAt < DEGRADED_CIRCUIT_KV_WRITE_INTERVAL_MS) return;
-    noteKvWriteAttempt(streakKey, cleanupNow);
+    const cleanupMonotonicNow = performance.now();
+    observeKvWriteMonotonicClock(cleanupMonotonicNow);
+    if (cleanupMonotonicNow - lastCleanupAt < DEGRADED_CIRCUIT_KV_WRITE_INTERVAL_MS) return;
+    noteKvWriteAttempt(streakKey);
     await kv.delete(streakKey);
     if (openRepair !== repair) return;
     openRepair = null;

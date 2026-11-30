@@ -11,7 +11,7 @@ const source = await readFile(new URL("./degradedCircuitBreaker.ts", import.meta
 const core = await readFile(new URL("./degradedCircuitBreakerCore.ts", import.meta.url), "utf8");
 const withoutImportsAndExports = text => text.replace(/^import\b[\s\S]*?;\r?\n/gm, "").replace(/^export /gm, "");
 const program = stripTypeScriptTypes(withoutImportsAndExports(core) + "\n" + withoutImportsAndExports(source), { mode: "strip" });
-function runtime(getOperationModeKv, Date, setTimeout, console) {
+function runtime(getOperationModeKv, Date, setTimeout, console, performance) {
   return runInNewContext(program + `
     ;({
       miss: recordDegradedCircuitR2Miss,
@@ -30,7 +30,7 @@ function runtime(getOperationModeKv, Date, setTimeout, console) {
         openUntil: localCircuitState.openUntil, hitStreak: localCircuitState.hitStreak,
         openGeneration: localCircuitState.open ? openGenerationRevision : null,
         trackedWriteKeys: lastKvWriteAttemptAt.size, writeHistoryOverflowed: kvWriteHistoryOverflowed,
-        lastObservedKvWriteClockAt,
+        lastObservedKvWriteClockAt, lastObservedKvWriteMonotonicAt,
         known: openMarkerKnown, stage: openRepair?.stage ?? null, inflight: openRepairInFlight,
         revision: circuitRevision, closeInFlight: hitCloseInFlight }),
     })
@@ -44,7 +44,7 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
   const hitKey = "public:degraded_circuit:hit_streak";
   const missKey = "public:degraded_circuit:miss:1";
   const values = new Map([[missKey, String(initial)], [hitKey, "2"]]);
-  const writes = [], warnings = [], writeTimes = [], rateViolations = [], reads = [];
+  const writes = [], warnings = [], writeTimes = [], writeMonotonicTimes = [], rateViolations = [], reads = [];
   let monotonicNow = 0;
   const expirations = new Map();
   let gate = null;
@@ -55,6 +55,7 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
   function recordWrite(op, key, value) {
     writes.push(value === undefined ? [op, key] : [op, key, value]);
     writeTimes.push([op, key, now]);
+    writeMonotonicTimes.push([op, key, now, monotonicNow]);
     if (monotonicNow - (lastWrite.get(key) ?? -Infinity) < 1000) {
       rateViolations.push([op, key, now, monotonicNow]);
       throw new Error("test rate limit");
@@ -119,8 +120,8 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
       } else finish();
     }, {
       warn(message) { warnings.push(JSON.parse(message)); if (badLogger) throw new Error("logger"); },
-    });
-  return { ...api, values, writes, warnings, writeTimes, rateViolations, reads, openKey, hitKey, missKey,
+    }, { now: () => monotonicNow });
+  return { ...api, values, writes, warnings, writeTimes, writeMonotonicTimes, rateViolations, reads, openKey, hitKey, missKey,
     get: key => kv.get(key),
     failNextOpenGet() { faults.push("open-get"); },
     tick(ms) { now += ms; monotonicNow += Math.max(0, ms); },
@@ -258,6 +259,19 @@ function registerTests(test, equal, runtime) {
     equal(f.writes.filter(x => x[1] === "slot:B").length, 1);
     equal(f.rateViolations.length, 0);
     equal(f.snapshot().lastObservedKvWriteClockAt, 2000);
+  });
+
+  test("SEC-798: a forward wall-clock jump cannot bypass the per-key KV interval", async () => {
+    const f = make({initial:0});
+    f.tick(-59000); // wall clock 1000; monotonic clock starts at zero
+    await f.slotWrite("slot:A");
+    f.jump(5000); // wall clock jumps forward; no real time has elapsed
+    await f.slotWrite("slot:A");
+    const writes = f.writeMonotonicTimes.filter(x => x[1] === "slot:A");
+    equal(writes.length, 2);
+    equal(writes[1][3] - writes[0][3], 1000,
+      "the second write waits for a full monotonic second despite the wall-clock jump");
+    equal(f.rateViolations.length, 0);
   });
 
   test("SEC-798: write-slot history is bounded and evicted keys use a conservative fallback", async () => {
