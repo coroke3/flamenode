@@ -31,7 +31,7 @@ export const VIDEO_ACTION_BODY_LIMITS = {
 } as const;
 export type VideoWriteAction = keyof typeof VIDEO_ACTION_BODY_LIMITS;
 
-/** Candidate MIG-0651 transport guard; the 3 video mutation routes are not mounted yet. */
+/** MIG-0651 D-15-3: SA-086 is wired in the Hono router; SA-088/089 remain staged. */
 export function limitVideoActionBody(action: VideoWriteAction): MiddlewareHandler<AppEnv> {
   return limitRequestBodyBytes(VIDEO_ACTION_BODY_LIMITS[action]);
 }

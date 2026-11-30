@@ -201,3 +201,42 @@ test("MIG-0651 T05: multipart envelope bytes, not only uploaded file bytes, coun
   assert.equal(tooLarge.headers.get("cache-control"), "private, no-store");
   assert.deepEqual(await tooLarge.json(), { ok: false, reason: "body_too_large" });
 });
+
+
+function sendVideoStreamWithoutLength(app, totalBytes) {
+  let sentBytes = 0;
+  const chunkSize = 64 * 1024;
+  const body = new ReadableStream({
+    pull(controller) {
+      if (sentBytes >= totalBytes) {
+        controller.close();
+        return;
+      }
+      const nextBytes = Math.min(chunkSize, totalBytes - sentBytes);
+      controller.enqueue(new Uint8Array(nextBytes));
+      sentBytes += nextBytes;
+    },
+  });
+  const request = new Request("http://localhost/video", {
+    method: "POST",
+    body,
+    duplex: "half",
+  });
+  assert.equal(request.headers.has("content-length"), false);
+  return app.fetch(request);
+}
+
+test("MIG-0651 T06: streamed request without Content-Length is bounded by actual bytes", async () => {
+  const app = videoBudgetTestApp("SA-086");
+  const exact = await sendVideoStreamWithoutLength(app, VIDEO_SUBMISSION_BODY_LIMIT_BYTES);
+  assert.equal(exact.status, 200);
+  assert.deepEqual(await exact.json(), {
+    ok: true,
+    bytes: VIDEO_SUBMISSION_BODY_LIMIT_BYTES,
+  });
+
+  const tooLarge = await sendVideoStreamWithoutLength(app, VIDEO_SUBMISSION_BODY_LIMIT_BYTES + 1);
+  assert.equal(tooLarge.status, 413);
+  assert.equal(tooLarge.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await tooLarge.json(), { ok: false, reason: "body_too_large" });
+});
