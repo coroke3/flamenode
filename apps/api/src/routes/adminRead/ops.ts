@@ -409,8 +409,8 @@ adminOpsRoutes.get("/health/checks/:checkId", dbMiddleware, async (c) => {
   if (!id || !HEALTH_CHECK_IDS.some((checkId) => checkId === id)) {
     return c.json({ error: "not_found" }, 404);
   }
-  // Lead-scoped U06 candidate: only the Hono route uses Auth interaction authority.
-  // The shared Next compatibility bridge remains on the legacy CURRENT receipt pending independent review.
+  // U06 per-check route keeps the CURRENT X-keyed diagnostic semantics in a bounded receipt.
+  // This does not perform or assume the separate D-03 interaction cutover.
   const result = id === "like_count_drift"
     ? await runBoundedLikeCountDriftCandidate(c.get("db"))
     : id === "reservation_group_user_mix"

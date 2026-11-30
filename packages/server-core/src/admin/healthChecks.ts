@@ -1,6 +1,6 @@
 import { and, desc, eq, gte, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import type { ServerCoreDb as AnyDb } from "../db.ts";
-import { events as eventsTable, auditLogs as auditLogsTable, notificationOutbox as notificationOutboxTable, slots as slotsTable, systemSettings, videoEvents as videoEventsTable, videoInteractions as videoInteractionsTable, videoInteractionsAuth as videoInteractionsAuthTable, videoModerationCases as videoModerationCasesTable, videoYoutubeMetadata as videoYoutubeMetadataTable, videos as videosTable, xIdentityRequests as xIdentityRequestsTable } from "@flamenode/db/schema";
+import { events as eventsTable, auditLogs as auditLogsTable, notificationOutbox as notificationOutboxTable, slots as slotsTable, systemSettings, videoEvents as videoEventsTable, videoInteractions as videoInteractionsTable, videoModerationCases as videoModerationCasesTable, videoYoutubeMetadata as videoYoutubeMetadataTable, videos as videosTable, xIdentityRequests as xIdentityRequestsTable } from "@flamenode/db/schema";
 
 export type HealthCheckResult = {
   id: string;
@@ -557,11 +557,6 @@ export async function runBoundedSlotDuplicateStartTimeCandidate(db: AnyDb): Prom
   };
 }
 
-/**
- * Lead-scoped U06 candidate for the Hono per-check route only.
- * CURRENT Next compatibility helpers continue to use checkLikeCountDrift()
- * until the changed Auth-authority receipt receives independent review.
- */
 /**
  * U06 bounded per-check receipt preserving CURRENT's X-keyed like-count semantics.
  * The Auth User writer source remains separate; this route does not perform D-03 cutover.

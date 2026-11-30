@@ -1688,14 +1688,14 @@ if (runUnderRootTsx(import.meta.url)) {
     ).get(retentionCutoff).n;
     assert.ok(expectedRetention >= 12, "fixture exercises COUNT beyond LIMIT 10");
     const fullResults = await runHealthChecks(refDb);
-    const authLikeCandidate = await runBoundedLikeCountDriftCandidate(refDb);
+    const xLikeCandidate = await runBoundedLikeCountDriftCandidate(refDb);
     for (const id of HEALTH_CHECK_IDS) {
       const result = await call("/api/admin-read/ops/health/checks/" + encodeURIComponent(id), ADMIN);
       assert.equal(result.status, 200, id + " " + result.text.slice(0, 200));
-      // The Hono like-count route intentionally carries the Lead-scoped Auth-authority candidate;
-      // the shared Next helper remains the explicit legacy reference until independent review.
+      // The Hono per-check route must match CURRENT's X-keyed check exactly;
+      // it does not use Auth-only rows or perform the separate D-03 cutover.
       const expectedResults = id === "like_count_drift"
-        ? [authLikeCandidate]
+        ? [xLikeCandidate]
         : fullResults.filter((row) => row.id === id);
       assert.deepEqual(canon(result.body), canon({ status: "all", results: expectedResults, error: null }), id);
       if (id === "audit_logs_retention_candidates") {
@@ -2151,10 +2151,9 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(many.body.results[0], await runHealthCheckById(refDb, "like_count_drift"),
         "bounded Hono receipt must match CURRENT after more than 100 healthy rows");
 
-      // Sort by the stored ID, not the nullable projected ID alias. A
-      // later invalid identifier counts as drift but must not displace the
-      // first five samples. An invalid identifier inside those five still
-      // fails closed (covered by the following identifier-bound cases).
+      // Preserve CURRENT's videos table scan order (rowid) for the first five samples.
+      // A later invalid identifier counts as drift but must not displace them;
+      // an invalid identifier inside the first five still fails closed.
       for (const storage of ["text", "blob"]) {
         const lateId = prefix + "zzzz-late-" + "x".repeat(256);
         video(lateId, 6);
