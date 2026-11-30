@@ -131,8 +131,8 @@ function isBoundedViewerFirstRowJson(value: unknown): value is string {
 // The aggregate cap accounts for json_quote() of the ve_json string as it is
 // embedded by the outer video_json object, plus the separately projected
 // primary ID and fixed JSON framing.
-const MAX_VIEWER_EVENT_ID_CODEPOINTS = 256;
-const MAX_VIEWER_EVENT_ID_BYTES = 256;
+const MAX_VIEWER_EVENT_ID_CODEPOINTS = 512;
+const MAX_VIEWER_EVENT_ID_BYTES = 512;
 const MAX_VIEWER_EVENT_IDS_JSON_BYTES = 8 * 1024;
 const VIEWER_EVENT_IDS_JSON_OVERHEAD_BYTES = 512;
 

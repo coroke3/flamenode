@@ -883,9 +883,9 @@ if (runUnderRootTsx(import.meta.url)) {
       {
         name: "primary event ID over the UTF-8 byte boundary",
         target: "primary",
-        canary: "🚀".repeat(65),
+        canary: "🚀".repeat(129),
         mutate: sqlite => sqlite.prepare('UPDATE "videos" SET "primary_event_id" = ? WHERE "id" = ?')
-          .run("🚀".repeat(65), "vid-pub"),
+          .run("🚀".repeat(129), "vid-pub"),
       },
       {
         name: "primary event ID stored as a BLOB",
@@ -903,9 +903,9 @@ if (runUnderRootTsx(import.meta.url)) {
       {
         name: "video_events ID over the UTF-8 byte boundary",
         target: "linked",
-        canary: "🚀".repeat(65),
+        canary: "🚀".repeat(129),
         mutate: sqlite => sqlite.prepare('UPDATE "video_events" SET "event_id" = ? WHERE "video_id" = ? AND "event_id" = ?')
-          .run("🚀".repeat(65), "vid-pub", "evt-1"),
+          .run("🚀".repeat(129), "vid-pub", "evt-1"),
       },
       {
         name: "video_events ID stored as a BLOB",
@@ -970,8 +970,8 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("RH-031: primary and linked event IDs preserve the 256-byte UTF-8 boundary", async () => {
-    const boundary = "🚀".repeat(64);
+  test("RH-031: primary and linked event IDs preserve the 512-byte UTF-8 boundary", async () => {
+    const boundary = "🚀".repeat(128);
     for (const target of ["primary", "linked"]) {
       const { env, sqlite, d1 } = setupTestEnv();
       if (target === "primary") {
