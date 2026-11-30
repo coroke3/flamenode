@@ -5505,7 +5505,7 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
     "positive sampled-time eligibility and uncovered-tail uncertainty precede resolution and measured CPU publication");
 });
 
-test("MIG-0639: inspector commands are connection-scoped and fail closed on transport faults", async () => {
+test("MIG-0639: inspector commands use exact response IDs and fail closed on transport faults", async () => {
   const fakeClock = () => {
     let sequence = 0;
     const timers = new Map();
@@ -5548,7 +5548,6 @@ test("MIG-0639: inspector commands are connection-scoped and fail closed on tran
     ["error", (s) => s.emit("error", new Error("synthetic transport error"))],
     ["malformed JSON", (s) => s.emit("message", Buffer.from("{"))],
     ["invalid id", (s) => s.reply({ id: "1", result: {} })],
-    ["unexpected id", (s) => s.reply({ id: 99, result: {} })],
     ["timeout", (_s, c) => c.runAll()],
   ];
   for (const [name, trigger] of faults) {
@@ -5560,6 +5559,32 @@ test("MIG-0639: inspector commands are connection-scoped and fail closed on tran
     assert.equal(client.pendingCount, 0, name + " clears pending commands");
     assert.equal(c.timers.size, 0, name + " clears command deadlines");
     assert.equal(client.closed, true, name + " invalidates the session");
+  }
+  // An unmatched response may belong to another client on a shared inspector
+  // endpoint. It must never settle our pending command; the exact ID still must.
+  {
+    const c = fakeClock(), s = new FakeSocket();
+    const client = createInspectorSession(s, { timeoutMs: 10, setTimer: c.setTimer, clearTimer: c.clearTimer });
+    const pending = client.call("Profiler.start");
+    s.reply({ id: 99, result: { from: "unrelated client" } });
+    assert.equal(client.pendingCount, 1, "unmatched response does not consume the pending command");
+    assert.equal(client.closed, false, "unmatched response does not invalidate the connection");
+    s.reply({ id: 1, result: { from: "matching command" } });
+    assert.deepEqual(await pending, { id: 1, result: { from: "matching command" } });
+    assert.equal(client.pendingCount, 0);
+    assert.equal(c.timers.size, 0);
+    client.close();
+  }
+  {
+    const c = fakeClock(), s = new FakeSocket();
+    const client = createInspectorSession(s, { timeoutMs: 10, setTimer: c.setTimer, clearTimer: c.clearTimer });
+    const pending = client.call("Profiler.start");
+    s.reply({ id: 99, result: { from: "unrelated client" } });
+    c.runAll();
+    await assert.rejects(pending, /timed out.*99/, "unmatched response cannot certify a missing command reply");
+    assert.equal(client.pendingCount, 0);
+    assert.equal(c.timers.size, 0);
+    assert.equal(client.closed, true);
   }
   for (const mode of ["sync-send", "callback-send"]) {
     const c = fakeClock(), s = new FakeSocket();

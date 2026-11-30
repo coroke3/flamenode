@@ -3344,6 +3344,7 @@ export function createInspectorSession(socket, options = {}) {
   const schedule = options.setTimer ?? setTimeout;
   const cancel = options.clearTimer ?? clearTimeout;
   const pending = new Map();
+  const unmatchedResponseIds = [];
   let nextId = 0;
   let closed = false;
   let closedError = null;
@@ -3391,7 +3392,10 @@ export function createInspectorSession(socket, options = {}) {
     }
     const entry = pending.get(message.id);
     if (!entry) {
-      invalidate(new Error("inspector returned an unexpected response id " + message.id + " (pending: " + [...pending.keys()].join(",") + "; response: " + JSON.stringify(message).slice(0, 1000) + ")"), true);
+      // A shared inspector proxy may deliver a response for another client.
+      // Never map it to a pending command: keep waiting for the exact ID, and
+      // let that command's finite deadline fail closed if its own reply is absent.
+      if (unmatchedResponseIds.length < 8) unmatchedResponseIds.push(message.id);
       return;
     }
     pending.delete(message.id);
@@ -3416,7 +3420,12 @@ export function createInspectorSession(socket, options = {}) {
       }
       return new Promise((resolve, reject) => {
         const id = ++nextId;
-        const timer = schedule(() => invalidate(new Error("inspector " + method + " timed out"), true), timeoutMs);
+        const timer = schedule(() => {
+          const unrelated = unmatchedResponseIds.length
+            ? " (ignored unrelated response IDs: " + unmatchedResponseIds.join(",") + ")"
+            : "";
+          invalidate(new Error("inspector " + method + " timed out" + unrelated), true);
+        }, timeoutMs);
         pending.set(id, { resolve, reject, timer });
         try {
           socket.send(JSON.stringify({ id, method, params }), (error) => {
@@ -3753,6 +3762,7 @@ async function createWranglerTarget(plan, opts) {
               type: target?.type ?? null,
               title: target?.title ?? null,
               url: target?.url ?? null,
+              webSocketDebuggerUrl: target?.webSocketDebuggerUrl ?? null,
             }))
           : { responseType: typeof list };
         const url = Array.isArray(list) ? list[0]?.webSocketDebuggerUrl : null;
