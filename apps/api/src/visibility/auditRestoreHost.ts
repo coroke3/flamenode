@@ -149,7 +149,23 @@ export function createAuditRestoreHost(c: Context<AppEnv>): AuditRestoreHost {
             throw new Error("public_visibility_manifest_precondition_failed");
           }
           await putVisibilityManifestWithCas(
-            bucket,
+            {
+              get: (key) => bucket.get(key),
+              put: async (key, value, putOptions) => {
+                // The shared CAS loop may replace the original condition
+                // with an ETag obtained from a subsequent provider GET.
+                // Recheck the actual outgoing match condition on every
+                // attempt, not just the caller's first condition.
+                const onlyIf = putOptions?.onlyIf;
+                if (onlyIf !== undefined && !(onlyIf instanceof Headers)) {
+                  const etag = onlyIf.etagMatches;
+                  if (typeof etag !== "string" || etag.trim().length === 0) {
+                    throw new Error("public_visibility_manifest_precondition_failed");
+                  }
+                }
+                return bucket.put(key, value, putOptions);
+              },
+            },
             manifest,
             ifMatchEtag,
             options?.mutateOnConflict,

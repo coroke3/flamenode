@@ -499,6 +499,46 @@ test("U01 CAS blank or malformed ETag options cannot silently overwrite an R2 fe
     );
   }
   assert.equal(puts, 0, "existing fence must not be overwritten for any invalid condition");
+
+  // The first condition can be valid while the provider supplies an invalid
+  // ETag during conflict recovery. Exercise both first-create and update CAS
+  // and verify the actual R2 port never receives the malformed retry.
+  for (const initial of [null, "etag-stale"]) {
+    for (const retryEtag of ["", " \t ", null, undefined, 0, false, 1, true, [], {}]) {
+      const conditions = [];
+      let reads = 0;
+      const retrying = host({ BUCKET: {
+        get: async () => {
+          reads++;
+          return { etag: retryEtag, size: Buffer.byteLength(encoded),
+            text: async () => encoded };
+        },
+        put: async (_key, _value, opts) => {
+          conditions.push(opts.onlyIf);
+          // Model a provider that would accept a subsequent malformed
+          // match. Only valid initial conditions lose their CAS.
+          const condition = opts.onlyIf;
+          const isInitial = initial === null
+            ? condition instanceof Headers && condition.get("If-None-Match") === "*"
+            : condition?.etagMatches === initial;
+          return isInitial ? null : { etag: "unsafe-overwrite" };
+        },
+      } });
+      await assert.rejects(
+        retrying.manifest.write(manifest, {
+          ifMatchEtag: initial,
+          mutateOnConflict: (latest) => latest,
+        }),
+        { message: "public_visibility_manifest_precondition_failed" },
+      );
+      assert.ok(reads >= 1 && reads <= 3, "bounded conflict recovery");
+      assert.ok(conditions.length >= 1 && conditions.length <= 3);
+      assert.ok(conditions.every((condition) => initial === null
+        ? condition instanceof Headers && condition.get("If-None-Match") === "*"
+        : condition?.etagMatches === initial),
+      "only the original valid conditional PUT can reach R2");
+    }
+  }
 });
 
 test("U01 #717 throwing conditional-options getters fail closed before R2 PUT", async () => {
