@@ -2222,7 +2222,7 @@ if (runUnderRootTsx(import.meta.url)) {
       // Neither the large persisted ID nor its neighboring sample texts may
       // cross the D1 boundary when the selected aggregate is over budget.
       for (const [i, value] of ["a".repeat(10001), "あ".repeat(3334), "😀".repeat(2501)].entries()) {
-        add("oversized-" + i + value, "video_bulk", "failed", T0 + 100 + i);
+        add("oversized-" + i + value, "video_bulk", "failed", T0 + 200 + i);
         await measure(22 + i, "oversized");
       }
     } finally {
