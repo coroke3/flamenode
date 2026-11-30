@@ -573,14 +573,14 @@ test("MIG-0733 U02: mismatched detail payload receipt keeps mounted restore and 
   try{
     for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
     for(const scenario of [
-      {expected:1,actual:1,status:200,ok:true,calls:1},
-      {expected:0,actual:0,status:200,ok:true,calls:1},
-      {expected:1,actual:12001,status:200,ok:false,calls:1},
-      {expected:12001,actual:1,status:200,ok:false,calls:1},
-      {expected:1,actual:1,status:403,ok:false,calls:1},
-      {expected:1,actual:1,status:404,ok:false,calls:1},
-      {expected:1000001,actual:1,status:200,ok:false,calls:0},
-      {expected:null,actual:0,status:200,ok:true,calls:0},
+      {expected:1,actual:1,status:200,ok:true,diff:true,calls:1},
+      {expected:0,actual:0,status:200,ok:true,diff:false,calls:1},
+      {expected:1,actual:12001,status:200,ok:false,diff:false,calls:1},
+      {expected:12001,actual:1,status:200,ok:false,diff:false,calls:1},
+      {expected:1,actual:1,status:403,ok:false,diff:false,calls:1},
+      {expected:1,actual:1,status:404,ok:false,diff:false,calls:1},
+      {expected:1000001,actual:1,status:200,ok:false,diff:false,calls:0},
+      {expected:null,actual:0,status:200,ok:true,diff:false,calls:0},
     ]){
       const calls=[];
       const api=createAdminAuditApi(async(url,init)=>{
@@ -597,7 +597,7 @@ test("MIG-0733 U02: mismatched detail payload receipt keeps mounted restore and 
       await React.act(async()=>root.render(React.createElement(AuditDetailContent,{id:"aud-1",state,api,allowRestore:true})));
       assert.equal(calls.length,scenario.calls);
       const diff=[...target.querySelectorAll("button")].find(x=>x.textContent==="差分");
-      assert.equal(Boolean(diff),scenario.ok);
+      assert.equal(Boolean(diff),scenario.diff);
       assert.equal(target.textContent.includes("JSONの取得に失敗しました"),!scenario.ok);
       assert.equal(target.textContent.includes("確認テキスト:"),scenario.ok);
       if(!scenario.ok)assert.doesNotMatch(target.textContent,/😀/);
