@@ -4,7 +4,7 @@
  * single atomic commit, strict audit, rebuild Queue and postcommit actions.
  */
 import { and, asc, eq, sql } from "drizzle-orm";
-import { videoChapters, videoMembers } from "@flamenode/db/schema";
+import { videoChapters, videoMembers, xUsers } from "@flamenode/db/schema";
 import type { ServerCoreDb } from "../db.ts";
 import { generateId } from "../id.ts";
 import { normalizeXId } from "@flamenode/domain/xid";
@@ -82,13 +82,13 @@ async function readMemberCarrySnapshot(
     FROM (
       SELECT id, video_id, x_user_id, name, role, comment, order_index, can_edit,
         is_public_member, edit_granted_by_auth_user_id, edit_granted_at, edit_updated_at
-      FROM video_members WHERE video_id = ${videoId} AND lower(x_user_id) IN (
+      FROM video_members WHERE video_id = ${videoId} AND lower(${videoMembers.x_user_id}) IN (
         SELECT lower(CAST(value AS TEXT)) FROM json_each(${JSON.stringify(lookupXIds)})
       ) LIMIT ${MAX_VIDEO_MEMBERS * 2 + 1}
     ) AS m
     UNION ALL
     SELECT 'identity', id, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
-    FROM x_users WHERE lower(id) IN (
+    FROM x_users WHERE lower(${xUsers.id}) IN (
       SELECT lower(CAST(value AS TEXT)) FROM json_each(${JSON.stringify(xIds)})
     )
   ) AS "receipt"`);
