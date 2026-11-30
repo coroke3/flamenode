@@ -6,6 +6,10 @@ const source = await readFile(
   new URL("./degradedCircuitBreaker.ts", import.meta.url),
   "utf8",
 );
+const coreSource = await readFile(
+  new URL("./degradedCircuitBreakerCore.ts", import.meta.url),
+  "utf8",
+);
 
 test("degraded circuitはWorkers isolate globalへKV binding/Promise tailを保持しない", () => {
   const accumulator = source.match(/type MissAccumulator = \{[\s\S]*?\n\};/)?.[0];
@@ -31,5 +35,7 @@ test("best-effort bookkeepingはwaitUntil無しでdetached I/Oを開始しない
 
 test("degraded D1 circuit check reuses a bounded isolate-local KV probe", () => {
   assert.match(source, /shouldSkipDegradedCircuitKvProbe\(localCircuitState\.lastKvProbeAt, now\)/);
-  assert.match(source, /DEGRADED_CIRCUIT_LOCAL_PROBE_MS/);
+  assert.match(coreSource, /export const DEGRADED_CIRCUIT_LOCAL_PROBE_MS = 30_000/);
+  assert.ok(coreSource.includes("export function shouldSkipDegradedCircuitKvProbe("));
+  assert.match(coreSource, /return elapsedMs >= 0 && elapsedMs < DEGRADED_CIRCUIT_LOCAL_PROBE_MS/);
 });
