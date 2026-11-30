@@ -6,6 +6,25 @@ export type XMergeView = "requests" | "reverts";
 export const X_MERGE_LIMITS = { requests: 50, reverts: 100, preview: 51 } as const;
 const READ_PATH = "/api/admin-read/x-id-merges";
 
+// The current admin-read API always emits all 13 count keys for an eligible
+// selected request, even when every count is zero. A partial set is not a
+// completed impact check. Keep aligned with adminRead/xIdMerges IMPACT_SPECS.
+const X_MERGE_IMPACT_KEYS = new Set([
+  "videos.creator_x_user_id",
+  "video_members.x_user_id",
+  "video_chapters.x_user_id",
+  "video_interactions.x_user_id",
+  "x_user_account_links.x_user_id",
+  "event_staff.x_user_id",
+  "x_user_aliases.x_user_id",
+  "x_user_aliases.alias_x_id",
+  "slots.x_user_id",
+  "slot_reservation_groups.x_user_id",
+  "slots.reserved_x_id_snapshot",
+  "video_moderation_cases.related_x_user_id",
+  "user.active_x_user_id",
+]);
+
 type XMergeReadPlan = { path: string; selected: string };
 
 /** Preserve CURRENT trim-before-slice while transporting only well-formed UTF-16. */
@@ -49,17 +68,18 @@ export function validXMergeSnapshot(data: AdminXIdMergesResponse, view: XMergeVi
   for (const row of data.requests) {
     if (!row.id || ids.has(row.id)) return false;
     ids.add(row.id);
-    if (!validCount(row.updated_at) || row.impact.length > 13 ||
+    if (!validCount(row.updated_at) || row.impact.length > X_MERGE_IMPACT_KEYS.size ||
         row.preview.length > X_MERGE_LIMITS.preview) return false;
     const eligible = row.id === selected && !!row.source_x_user_id &&
       (row.status === "pending" || row.status === "approved");
     if (!eligible && (row.impact.length !== 0 || row.preview.length !== 0)) return false;
+    if (eligible && row.impact.length !== X_MERGE_IMPACT_KEYS.size) return false;
     // The server's fixed impact keys and grouped video IDs are unique.
     // Refuse duplicates rather than rendering an inflated summary or ambiguous React rows.
     const impactKeys = new Set<string>();
     let total = 0;
     for (const item of row.impact) {
-      if (!item.key || impactKeys.has(item.key) || !validCount(item.count)) return false;
+      if (!X_MERGE_IMPACT_KEYS.has(item.key) || impactKeys.has(item.key) || !validCount(item.count)) return false;
       impactKeys.add(item.key);
       total += item.count;
       if (!Number.isSafeInteger(total)) return false;

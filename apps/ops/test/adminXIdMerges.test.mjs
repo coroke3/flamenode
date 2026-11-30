@@ -10,12 +10,15 @@ import { createXIdMergesApi, xMergeReadPath } from "../.test-dist/apps/ops/src/a
 import { AdminXIdMerges, AdminXIdMergesContent } from "../.test-dist/apps/ops/src/routes/admin/AdminXIdMerges.js";
 import { useApiResult } from "../.test-dist/apps/ops/src/routes/useApiResult.js";
 
+const IMPACT_SPECS = [["videos.creator_x_user_id","作品投稿者"],["video_members.x_user_id","合作メンバー"],["video_chapters.x_user_id","チャプター"],["video_interactions.x_user_id","いいね/保存"],["x_user_account_links.x_user_id","認証ユーザー紐付け"],["event_staff.x_user_id","イベントスタッフ"],["x_user_aliases.x_user_id","alias所有"],["x_user_aliases.alias_x_id","alias参照"],["slots.x_user_id","予約枠"],["slot_reservation_groups.x_user_id","連続枠グループ"],["slots.reserved_x_id_snapshot","予約主体スナップショット"],["video_moderation_cases.related_x_user_id","審査・モデレーション案件"],["user.active_x_user_id","利用中のActive X"]];
+const completeImpact = (counts = {}) => IMPACT_SPECS.map(([key, label]) => ({ key, label, count: counts[key] ?? 0 }));
+
 const merge = {
   id: "mg1", request_type: "merge", status: "pending",
   source_x_user_id: "alice", target_x_user_id: "bob",
   parent_request_id: null, revert_deadline_at: null, updated_at: 1700000000,
   source_name: "Alice", target_name: "Bob", has_restore_snapshot: true,
-  impact: [{ key: "videos", label: "作品投稿者", count: 2 }],
+  impact: completeImpact({ "videos.creator_x_user_id": 2 }),
   preview: [{ id: "vid/1", title: "Demo", visibility_status: "public", primary_event_id: null,
     creator_change: 1, member_rows: 0, chapter_rows: 0, slot_rows: 0, interaction_rows: 0, moderation_rows: 0 }],
 };
@@ -98,7 +101,7 @@ test("U02a: reject malformed, mismatched, duplicate, excessive and inconsistent 
     { ...requests, view: "reverts" },
     { ...requests, selectedImpactId: "other" },
     { ...requests, requests: [...requests.requests, { ...merge }] },
-    { ...requests, requests: [{ ...merge, impact: [{ key: "v", label: "V", count: -1 }] }] },
+    { ...requests, requests: [{ ...merge, impact: completeImpact({ "videos.creator_x_user_id": -1 }) }] },
     { ...requests, requests: [{ ...merge, preview: Array(52).fill(merge.preview[0]) }] },
     { ...requests, requests: [{ ...merge, has_restore_snapshot: "secret json" }] },
     { ...requests, requests: [{ ...merge, updated_at: Number.NaN }] },
@@ -125,16 +128,13 @@ test("U02a: refuse ambiguous impact keys, preview IDs, flags and unsafe aggregat
   const video = merge.preview[0];
   const valid = {
     ...merge,
-    impact: [impact, { key: "slots.x_user_id", label: "予約枠", count: 0 }],
+    impact: completeImpact({ "videos.creator_x_user_id": 2 }),
     preview: [video, { ...video, id: "vid/2", creator_change: 0, member_rows: 1 }],
   };
   const variants = [
-    { ...merge, impact: [impact, { ...impact, count: 0 }] },
-    { ...merge, impact: [{ ...impact, key: "" }] },
-    { ...merge, impact: [
-      { ...impact, count: Number.MAX_SAFE_INTEGER },
-      { key: "slots.x_user_id", label: "予約枠", count: 1 },
-    ] },
+    { ...merge, impact: completeImpact().map((item, i) => i === 1 ? { ...impact, count: 0 } : item) },
+    { ...merge, impact: completeImpact().map((item, i) => i === 0 ? { ...item, key: "" } : item) },
+    { ...merge, impact: completeImpact({ "videos.creator_x_user_id": Number.MAX_SAFE_INTEGER, "slots.x_user_id": 1 }) },
     { ...merge, preview: [video, { ...video, title: "conflicting duplicate" }] },
     { ...merge, preview: [{ ...video, id: "" }] },
     { ...merge, preview: [{ ...video, creator_change: 2 }] },
@@ -147,12 +147,32 @@ test("U02a: refuse ambiguous impact keys, preview IDs, flags and unsafe aggregat
   }
   for (const row of [valid, {
     ...valid,
-    impact: [{ ...impact, count: Number.MAX_SAFE_INTEGER }],
+    impact: completeImpact({ "videos.creator_x_user_id": Number.MAX_SAFE_INTEGER }),
     preview: [],
   }]) {
     const api = createXIdMergesApi(async () => json(200, { ...requests, requests: [row] }));
     assert.equal((await api.get("requests", "mg1")).status, "ok");
   }
+});
+
+test("U02a: selected eligible impact requires every current count key, including zero", async () => {
+  const full = completeImpact();
+  const get = async (row) => (await createXIdMergesApi(async () =>
+    json(200, { ...requests, requests: [row] })).get("requests", "mg1")).status;
+  for (const status of ["pending", "approved"]) {
+    const row = { ...merge, status, impact: full, preview: [] };
+    assert.equal(await get(row), "ok");
+    assert.equal(await get({ ...row, impact: [...full].reverse() }), "ok");
+    assert.equal(await get({ ...row, impact: [] }), "unavailable");
+    for (let i = 0; i < full.length; i++) {
+      assert.equal(await get({ ...row, impact: full.filter((_, j) => i !== j) }), "unavailable");
+      assert.equal(await get({ ...row, impact: full.map((item, j) =>
+        i === j ? { ...item, key: "unexpected" } : item) }), "unavailable");
+    }
+  }
+  assert.equal(await get({ ...merge, source_x_user_id: null, impact: [], preview: [] }), "ok");
+  assert.equal(await get({ ...merge, status: "done", impact: [], preview: [] }), "ok");
+  assert.equal(await get({ ...merge, id: "other", impact: [], preview: [] }), "ok");
 });
 
 test("U02a: SSR tables show bounded impact preview but never expose restore JSON or enable mutations", () => {
