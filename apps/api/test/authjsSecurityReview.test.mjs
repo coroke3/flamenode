@@ -157,7 +157,8 @@ if (runTestWithTsx(import.meta.url)) {
     return {
       ops, receipts, unsupported,
       d1: {
-        ...d1,
+        // Explicit allowlist: never spread a D1Database object into the receipt facade.
+        // New provider methods must be deliberately instrumented before they are exposed.
         prepare: (sql) => wrapStmt(sql, d1.prepare(sql)),
         async batch(list) {
           if (!Array.isArray(list) || list.length === 0) reject("batch-empty-or-invalid");
@@ -169,6 +170,7 @@ if (runTestWithTsx(import.meta.url)) {
           return record("BATCH", "batch", underlying.length, () => d1.batch(underlying));
         },
         exec() { reject("exec"); },
+        withSession() { reject("withSession"); },
       },
     };
   }
@@ -208,8 +210,10 @@ if (runTestWithTsx(import.meta.url)) {
     await assert.rejects(tracked.d1.batch([]), /unsupported D1 receipt shape/);
     await assert.rejects(tracked.d1.batch([d1.prepare("SELECT 1")]), /unsupported D1 receipt shape/);
     await assert.rejects(tracked.d1.batch(new Array(1)), /unsupported D1 receipt shape/);
+    assert.deepEqual(Object.keys(tracked.d1).sort(), ["batch", "exec", "prepare", "withSession"]);
     assert.throws(() => tracked.d1.exec("SELECT 1"), /unsupported D1 receipt shape/);
-    assert.deepEqual(tracked.unsupported, ["batch-empty-or-invalid", "batch-foreign-or-sparse", "batch-foreign-or-sparse", "exec"]);
+    assert.throws(() => tracked.d1.withSession("first-primary"), /unsupported D1 receipt shape/);
+    assert.deepEqual(tracked.unsupported, ["batch-empty-or-invalid", "batch-foreign-or-sparse", "batch-foreign-or-sparse", "exec", "withSession"]);
     assert.equal(tracked.receipts.length, 8);
     assert.deepEqual(sqlite.prepare("SELECT value FROM receipt_probe ORDER BY id").all().map(row => row.value), ["c", "b"]);
   });
