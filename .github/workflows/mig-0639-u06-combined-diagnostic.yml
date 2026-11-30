@@ -51,7 +51,6 @@ jobs:
             --samples 50 \
             --warmup 10 \
             --cold-samples 50 \
-            --inspector-direct \
             --only "MIG-0626-U06-LIKE-COUNT-DRIFT,MIG-0626-U06-NOTIFICATION-FAILED-VOLUME,MIG-0626-U06-RESERVATION-GROUP-USER-MIX,BASELINE" \
             --out "$RUNNER_TEMP/api-cpu-benchmark.json"
       - name: Upload diagnostic artifacts
