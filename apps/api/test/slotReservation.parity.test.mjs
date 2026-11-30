@@ -1968,48 +1968,108 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
   test("S3 #725: a changed pending identity never reuses a stale gate count", async () => {
-    for (const [nextRaw, nextKey, expectedReads] of [
-      ["@X_Pend", "x_pend", 3],
-      ["\u039f\u03a3", "\u03bf\u03c2", 4],
-    ]) {
-      const w = world();
-      const thaw = freeze();
-      try {
-        w.sqlite.prepare("UPDATE user SET active_x_user_id = NULL WHERE id = 'u_pend'").run();
-        w.sqlite.prepare("UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'").run("\u00c4Pend");
-        w.sqlite.prepare(
-          "UPDATE slots SET status = 'reserved', reserved_by_user_id = 'u_pend', " +
-          "x_user_id = NULL, reserved_x_id_snapshot = ?, display_name = 'New identity', " +
-          "version = version + 1 WHERE id = 'lim_1'",
-        ).run(nextKey);
-        const token = "s3-pending-hint-race";
-        insert(w.sqlite, "session", {
-          sessionToken: token, userId: "u_pend", expires: NOW_SEC * 1000 + 60000,
-        });
-        const fired = afterFirstRead(w, (sql) => sql.includes("slot_combined_write_gate"), (sqlite) => {
-          sqlite.prepare("UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'").run(nextRaw);
-        });
-        const before = state(w);
-        const response = await app.request(SITE + "/api/events/ev_limit/slots/lim_2/reserve", {
-          method: "POST",
-          headers: {
-            Origin: SITE, cookie: "__Secure-authjs.session-token=" + token,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ display_name: "Must not reserve", consecutive_count: 1 }),
-        }, { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE });
-        const result = await response.json();
-        assert.equal(fired(), true);
-        assert.equal(response.status, 409);
-        assert.equal(result.ok, false);
-        assert.match(result.message, /最大1件まで枠を確保できます/);
-        assert.equal(response.headers.get("cache-control"), "private, no-store");
-        assert.equal(w.d1.stats.reads, expectedReads);
-        assert.equal(w.d1.stats.batches, 0);
-        assert.deepEqual(state(w), before);
-      } finally {
-        thaw();
-        w.sqlite.close();
+    const fixtures = [
+      { label: "same JS key, changed raw case", raws: ["\u00c4PEND"], key: "\u00e4pend", sqlKey: "\u00c4pend", reads: 4 },
+      { label: "same JS key, changed raw whitespace", raws: ["\u00c4Pend "], key: "\u00e4pend", sqlKey: "\u00c4pend", reads: 4 },
+      { label: "different ASCII key", raws: ["@X_Pend"], key: "x_pend", sqlKey: "x_pend", reads: 3 },
+      { label: "different Greek key", raws: ["\u039f\u03a3"], key: "\u03bf\u03c2", sqlKey: "\u039f\u03a3", reads: 4 },
+      { label: "removed", raws: [], key: null, sqlKey: null, reads: 3 },
+      { label: "multiple distinct", raws: ["\u00c4Pend", "x_other"], key: null, sqlKey: null, reads: 3 },
+    ];
+    const oldRaw = "\u00c4Pend", oldKey = "\u00e4pend";
+    for (const fixture of fixtures) {
+      for (const occupied of [false, true]) {
+        const label = fixture.label + " / occupied=" + occupied;
+        const a = world(), b = world();
+        const seededKey = fixture.key === null ? (occupied ? oldKey : null)
+          : occupied ? fixture.key : fixture.key === oldKey ? null : oldKey;
+        const changePending = sqlite => {
+          if (fixture.raws.length === 0) {
+            sqlite.prepare("DELETE FROM x_identity_requests WHERE id = 'xreq_pend_1'").run();
+            return;
+          }
+          sqlite.prepare("UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'").run(fixture.raws[0]);
+          if (fixture.raws.length === 2) {
+            insert(sqlite, "x_identity_requests", {
+              id: "xreq_pend_race_2", request_type: "new_link",
+              requested_by_auth_user_id: "u_pend", requested_x_id: fixture.raws[1],
+              status: "pending", requested_at: 101, updated_at: 101,
+            });
+          }
+        };
+        try {
+          for (const w of [a, b]) {
+            w.sqlite.prepare("UPDATE user SET active_x_user_id = NULL WHERE id = 'u_pend'").run();
+            w.sqlite.prepare("UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'").run(oldRaw);
+            if (seededKey !== null) {
+              w.sqlite.prepare(
+                "UPDATE slots SET status = 'reserved', reserved_by_user_id = 'u_pend', " +
+                "x_user_id = NULL, reserved_x_id_snapshot = ?, display_name = 'Existing identity', " +
+                "version = version + 1 WHERE id = 'lim_1'",
+              ).run(seededKey);
+            }
+          }
+          // CURRENT oracle observes the final pending population; the mounted
+          // TARGET observes oldRaw at admission and the same final population
+          // at its authoritative operation snapshot.
+          changePending(a.sqlite);
+          const args = { eventId: "ev_limit", slot_id: "lim_2", display_name: "Pending race", consecutive_count: 1 };
+          let expected;
+          const thawA = freeze();
+          try { expected = await runCurrent(a, "u_pend", "reserve", args); }
+          finally { thawA(); }
+
+          const token = "s3-pending-hint-race";
+          insert(b.sqlite, "session", {
+            sessionToken: token, userId: "u_pend", expires: NOW_SEC * 1000 + 60000,
+          });
+          const fired = afterFirstRead(b, sql => sql.includes("slot_combined_write_gate"), changePending);
+          const checked = watchReserveFirstD1Row(b, row => {
+            assert.equal(row.invalid_snapshot, 0, label);
+            assert.deepEqual(JSON.parse(row.pending_x_json).sort(), [...fixture.raws].sort(), label);
+            assert.equal(row.single_pending_count_key, fixture.sqlKey, label);
+            // Same normalized JS key is NOT proof that the old raw hint
+            // survived. When it does survive in an ambiguous set, the hint
+            // may exist but must not become reservation identity authority.
+            assert.equal(row.pending_hint_count,
+              fixture.raws.includes(oldRaw) ? Number(seededKey === oldKey) : null, label);
+          });
+          const before = state(b);
+          const thawB = freeze();
+          try {
+            const response = await app.request(SITE + "/api/events/ev_limit/slots/lim_2/reserve", {
+              method: "POST",
+              headers: {
+                Origin: SITE, cookie: "__Secure-authjs.session-token=" + token,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({ display_name: args.display_name, consecutive_count: 1 }),
+            }, { DB: b.d1, NEXT_PUBLIC_SITE_URL: SITE });
+            const result = await response.json();
+            const denied = fixture.key !== null && occupied;
+            assert.equal(fired(), true, label);
+            checked();
+            assert.equal(expected.result.ok, !denied, label);
+            assert.equal(response.status, denied ? 409 : 200, label);
+            assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+            assert.deepEqual(result, expected.result, label);
+            assert.deepEqual(state(b), state(a), label + ": CURRENT slot/audit/outbox/queue parity");
+            assert.equal(b.d1.stats.reads, fixture.reads, label);
+            assert.equal(b.d1.stats.batches, denied ? 0 : 1, label);
+            if (denied) {
+              assert.match(result.message, /最大1件まで枠を確保できます/, label);
+              assert.deepEqual(state(b), before, label);
+            } else {
+              const row = b.sqlite.prepare("SELECT status, reserved_x_id_snapshot, x_user_id FROM slots WHERE id = 'lim_2'").get();
+              assert.equal(row.status, "reserved", label);
+              assert.equal(row.reserved_x_id_snapshot, fixture.key, label);
+              assert.equal(row.x_user_id, null, label);
+            }
+          } finally { thawB(); }
+        } finally {
+          a.sqlite.close();
+          b.sqlite.close();
+        }
       }
     }
   });
