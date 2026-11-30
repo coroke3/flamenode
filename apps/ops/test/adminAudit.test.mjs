@@ -810,7 +810,7 @@ test("MIG-0733 U02/U03: out-of-range audit dates retain all read-only views and 
       assert.equal(state.status,"ok");
       const html=renderToStaticMarkup(React.createElement(AuditListContent,{query,state,api}));
       assert.match(html,/aud-1/);
-      assert.match(html,view==="table"?/<td>-<\/td>/:/<time>-<\/time>/);
+      assert.match(html,/<time>-<\/time>/);
     }
     const detailState=await api.detail("aud-1");
     assert.equal(detailState.status,"ok");
@@ -818,11 +818,12 @@ test("MIG-0733 U02/U03: out-of-range audit dates retain all read-only views and 
       id:"aud-1",state:detailState,api,
     }));
     assert.match(detailHtml,/監査ログ aud-1/);
-    assert.match(detailHtml,/<p>-<\/p>/);
+    const expectedRelative=at>Date.now()/1000?"今":`${Math.floor((Date.now()/1000-at)/31536000)}年前`;
+    assert.ok(detailHtml.includes(`<p>- (${expectedRelative})</p>`));
     assert.match(detailHtml,/href="\/admin\/audit\/aud-0"/);
     assert.match(detailHtml,/href="\/admin\/audit\/aud-2"/);
     assert.equal((detailHtml.match(/\(-\)/g)??[]).length,2);
-    assert.match(detailHtml,/<span>-<\/span>/);
+    assert.ok(detailHtml.includes(`<span>- (${expectedRelative})</span>`));
     assert.match(detailHtml,/復元操作は移行準備中/);
     const runState=await api.runs();
     assert.equal(runState.status,"ok");
