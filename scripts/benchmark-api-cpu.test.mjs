@@ -5404,3 +5404,44 @@ test("MIG-0639: inspector open, fetch/body and child-exit waits have finite dead
   assert.equal(stuckChild.listenerCount("exit"), 0);
   assert.equal(stuckChild.listenerCount("error"), 0);
 });
+
+
+test("MIG-0639: matching malformed replay receipts never certify D1 evidence", () => {
+  const max = Number.MAX_SAFE_INTEGER;
+  const vectors = [[], [0], [1], [1, 2], [2, 1], [0, 0, 3], [max], [max - 1, 1],
+    [max, 1], [-1], [1.5], [NaN], [Infinity], ["1"], [null], [undefined], [true],
+    Array(1), [1, , 2], null, undefined, "1", { 0: 1, length: 1 }];
+  const counts = [undefined, null, -1, 0, 1, 2, 3, 4, 1.5, NaN, Infinity, "1", true, max, max + 1];
+  const validInteger = n => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  const headersFor = rec => new Headers({
+    "x-bench-replay-complete": "1",
+    "x-bench-d1": String(rec?.d1),
+    "x-bench-returned-rows": String(rec?.d1RowsReturned),
+    "x-bench-query-rows": Array.isArray(rec?.d1PerQueryRows) ? rec.d1PerQueryRows.join(",") : "",
+  });
+  for (const vector of vectors) for (const d1 of counts) for (const d1RowsReturned of counts) {
+    const rec = { d1, d1RowsReturned, d1PerQueryRows: vector };
+    // Independent integer oracle: use exact BigInt arithmetic, not the helper's
+    // overflow check or a rounded floating-point sum.
+    const valid = validInteger(d1) && validInteger(d1RowsReturned) &&
+      Array.isArray(vector) && vector.length === d1 &&
+      Array.from({ length: vector.length }, (_, i) => Object.hasOwn(vector, i) &&
+        validInteger(vector[i])).every(Boolean) &&
+      vector.reduce((sum, n) => sum + BigInt(n), 0n) === BigInt(d1RowsReturned);
+    assert.equal(replayEvidenceMismatch(rec, headersFor(rec)), !valid);
+  }
+  for (const vector of [[], [0], [1], [1, 2], [max - 1, 1]]) {
+    const rec = { d1: vector.length, d1RowsReturned: vector.reduce((a, b) => a + b, 0), d1PerQueryRows: vector };
+    const original = headersFor(rec);
+    for (const name of ["x-bench-replay-complete", "x-bench-d1", "x-bench-returned-rows", "x-bench-query-rows"]) {
+      for (const mode of ["missing", "changed"]) {
+        const headers = new Headers(original);
+        if (mode === "missing") headers.delete(name);
+        else headers.set(name, "invalid");
+        assert.equal(replayEvidenceMismatch(rec, headers), true, name + " " + mode);
+      }
+    }
+  }
+  assert.equal(replayEvidenceMismatch(null, headersFor(null)), true);
+  assert.equal(replayEvidenceMismatch(undefined, headersFor(undefined)), true);
+});

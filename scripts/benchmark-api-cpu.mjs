@@ -3129,6 +3129,20 @@ export function waitForChildExit(child, options = {}) {
 
 
 export function replayEvidenceMismatch(rec, headers) {
+  // Successful replay recording rejects failed provider calls. Therefore each
+  // attempted D1 statement must have exactly one nonnegative result-row count.
+  // Matching malformed receipts cannot qualify merely because both sides agree.
+  const validCount = value => Number.isSafeInteger(value) && value >= 0;
+  const vector = rec?.d1PerQueryRows;
+  if (!validCount(rec?.d1) || !validCount(rec?.d1RowsReturned) ||
+      !Array.isArray(vector) || vector.length !== rec.d1) return true;
+  let total = 0;
+  for (let i = 0; i < vector.length; i++) {
+    if (!Object.hasOwn(vector, i) || !validCount(vector[i]) ||
+        vector[i] > Number.MAX_SAFE_INTEGER - total) return true;
+    total += vector[i];
+  }
+  if (total !== rec.d1RowsReturned) return true;
   const observedStatements = headers.get("x-bench-d1");
   const observedRows = headers.get("x-bench-returned-rows");
   const observedVector = headers.get("x-bench-query-rows");
