@@ -41,3 +41,14 @@ test("degraded D1 circuit check reuses a bounded isolate-local KV probe", () => 
   assert.ok(coreSource.includes("export function shouldSkipDegradedCircuitKvProbe("));
   assert.match(coreSource, /return elapsedMs >= 0 && elapsedMs < DEGRADED_CIRCUIT_LOCAL_PROBE_MS/);
 });
+
+test("KV write-slot history is bounded and clock rollback fails closed", () => {
+  assert.match(source, /const MAX_TRACKED_KV_WRITE_KEYS = 16/);
+  assert.match(source, /let lastAnyKvWriteAttemptAt = Number\\.NEGATIVE_INFINITY/);
+  assert.match(source, /let kvWriteHistoryOverflowed = false/);
+  assert.match(source, /function getLastKvWriteAttemptAt\\(key: string\\): number/);
+  assert.match(source, /function noteKvWriteAttempt\\(key: string, at: number = Date\\.now\\(\\)\\): void/);
+  assert.match(source, /if \\(elapsed < 0\\) throw new Error\\("degraded circuit KV clock moved backwards"\\)/);
+  assert.match(source, /lastKvWriteAttemptAt\\.size >= MAX_TRACKED_KV_WRITE_KEYS/);
+  assert.doesNotMatch(source, /lastMissWriteKey/);
+});

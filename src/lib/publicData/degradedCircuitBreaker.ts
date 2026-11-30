@@ -33,10 +33,27 @@ type MissAccumulator = {
 // behalf of a different request" in workerd.
 let missAccumulator: MissAccumulator | null = null;
 let missFlushInFlight = false;
-// KV enforces a one-write-per-key-per-second limit. This map stores timestamps
-// only; it deliberately does not retain request-scoped bindings or Promises.
+// KV enforces a one-write-per-key-per-second limit. Keep a small per-key
+// history; after overflow, use the latest-any-key timestamp for evicted keys.
+const MAX_TRACKED_KV_WRITE_KEYS = 16;
 const lastKvWriteAttemptAt = new Map<string, number>();
-let lastMissWriteKey: string | null = null;
+let lastAnyKvWriteAttemptAt = Number.NEGATIVE_INFINITY;
+let kvWriteHistoryOverflowed = false;
+
+function getLastKvWriteAttemptAt(key: string): number {
+  const tracked = lastKvWriteAttemptAt.get(key);
+  return tracked ?? (kvWriteHistoryOverflowed ? lastAnyKvWriteAttemptAt : Number.NEGATIVE_INFINITY);
+}
+
+function noteKvWriteAttempt(key: string, at: number = Date.now()): void {
+  if (!lastKvWriteAttemptAt.has(key) && lastKvWriteAttemptAt.size >= MAX_TRACKED_KV_WRITE_KEYS) {
+    lastKvWriteAttemptAt.clear();
+    kvWriteHistoryOverflowed = true;
+  }
+  lastKvWriteAttemptAt.set(key, at);
+  lastAnyKvWriteAttemptAt = Math.max(lastAnyKvWriteAttemptAt, at);
+}
+
 let openMarkerKnown = false;
 
 // Acknowledged counter writes and OPEN reconciliation are separate receipts.
@@ -92,9 +109,9 @@ function markCircuitClosed(nowMs: number): void {
 
 async function waitForKvWriteSlot(key: string): Promise<void> {
   while (true) {
-    const lastAttemptAt = lastKvWriteAttemptAt.get(key) ?? Number.NEGATIVE_INFINITY;
-    const remaining =
-      DEGRADED_CIRCUIT_KV_WRITE_INTERVAL_MS - (Date.now() - lastAttemptAt);
+    const elapsed = Date.now() - getLastKvWriteAttemptAt(key);
+    if (elapsed < 0) throw new Error("degraded circuit KV clock moved backwards");
+    const remaining = DEGRADED_CIRCUIT_KV_WRITE_INTERVAL_MS - elapsed;
     if (remaining <= 0) return;
     await new Promise<void>((resolve) => setTimeout(resolve, remaining));
   }
@@ -168,7 +185,7 @@ async function putOpenMarkerIfNeeded(
     return null;
   }
   const writeStartedAt = Date.now();
-  lastKvWriteAttemptAt.set(key, writeStartedAt);
+  noteKvWriteAttempt(key, writeStartedAt);
   try {
     await kv.put(key, "1", {
       expirationTtl: DEGRADED_CIRCUIT_OPEN_TTL_SEC,
@@ -199,10 +216,6 @@ async function persistMissCounter(
   pending: number,
 ): Promise<number> {
   const missKey = degradedCircuitMissKey(bucket);
-  if (lastMissWriteKey && lastMissWriteKey !== missKey) {
-    lastKvWriteAttemptAt.delete(lastMissWriteKey);
-  }
-  lastMissWriteKey = missKey;
   const nextCount = parseCount(await kv.get(missKey)) + pending;
   await waitForKvWriteSlot(missKey);
   // An elapsed minute has no role in the current admission window. Do not
@@ -210,7 +223,7 @@ async function persistMissCounter(
   if (currentDegradedCircuitMinuteBucket(Date.now()) !== bucket) {
     throw new Error("degraded circuit miss window elapsed");
   }
-  lastKvWriteAttemptAt.set(missKey, Date.now());
+  noteKvWriteAttempt(missKey);
   await kv.put(missKey, String(nextCount), {
     expirationTtl: DEGRADED_CIRCUIT_MISS_WINDOW_SEC * 2,
   });
@@ -307,9 +320,9 @@ async function attemptOpenRepair(
       return;
     }
     const streakKey = degradedCircuitHitStreakKey();
-    const lastCleanupAt = lastKvWriteAttemptAt.get(streakKey) ?? Number.NEGATIVE_INFINITY;
+    const lastCleanupAt = getLastKvWriteAttemptAt(streakKey);
     if (cleanupNow - lastCleanupAt < DEGRADED_CIRCUIT_KV_WRITE_INTERVAL_MS) return;
-    lastKvWriteAttemptAt.set(streakKey, cleanupNow);
+    noteKvWriteAttempt(streakKey, cleanupNow);
     await kv.delete(streakKey);
     if (openRepair !== repair) return;
     openRepair = null;
@@ -571,7 +584,8 @@ export function resetDegradedCircuitBookkeepingForTests(): void {
   missAccumulator = null;
   missFlushInFlight = false;
   lastKvWriteAttemptAt.clear();
-  lastMissWriteKey = null;
+  lastAnyKvWriteAttemptAt = Number.NEGATIVE_INFINITY;
+  kvWriteHistoryOverflowed = false;
   openMarkerKnown = false;
   openRepair = null;
   openRepairInFlight = false;
@@ -672,7 +686,7 @@ async function closeCircuitIfReady(
     // delete a marker on behalf of a superseded local transition.
     if (closeRevision !== circuitRevision || missRevisionAtStart !== recoveryMissRevision ||
       Date.now() >= localCircuitState.openUntil) return;
-    lastKvWriteAttemptAt.set(openKey, Date.now());
+    noteKvWriteAttempt(openKey);
     await kv.delete(openKey);
     if (closeRevision !== circuitRevision) {
       // A newer repair can be established while DELETE is outstanding.
@@ -683,7 +697,7 @@ async function closeCircuitIfReady(
     // Acknowledged close is final locally even if diagnostic cleanup fails.
     markCircuitClosed(now);
     await waitForKvWriteSlot(streakKey);
-    lastKvWriteAttemptAt.set(streakKey, Date.now());
+    noteKvWriteAttempt(streakKey);
     await kv.delete(streakKey);
     console.warn(
       JSON.stringify({

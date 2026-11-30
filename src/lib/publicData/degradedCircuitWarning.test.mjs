@@ -22,6 +22,7 @@ function runtime(getOperationModeKv, Date, setTimeout, console) {
       snapshot: () => ({ pending: missAccumulator?.pending, open: localCircuitState.open,
         openUntil: localCircuitState.openUntil, hitStreak: localCircuitState.hitStreak,
         openGeneration: localCircuitState.open ? openGenerationRevision : null,
+        trackedWriteKeys: lastKvWriteAttemptAt.size, writeHistoryOverflowed: kvWriteHistoryOverflowed,
         known: openMarkerKnown, stage: openRepair?.stage ?? null, inflight: openRepairInFlight,
         revision: circuitRevision, closeInFlight: hitCloseInFlight }),
     })
@@ -210,6 +211,41 @@ function registerTests(test, equal, runtime) {
     await f.missWithGeneration(f.now() - 1, observedGeneration);
     equal(f.snapshot().hitStreak, 2, "a callback observed before OPEN cannot reset this generation");
     equal(f.snapshot().open, true);
+    equal(f.rateViolations.length, 0);
+  });
+
+  test("SEC-798: per-key write slot survives minute rollover and clock rollback", async () => {
+    const f = make({initial:0});
+    f.tick(-50);
+    await f.miss(f.now());
+    f.tick(100);
+    await f.miss(f.now());
+    equal(f.now(), 60050, "a new minute key is not globally paced before history overflow");
+    const writesBefore = f.writes.length;
+    f.tick(-120);
+    await f.miss(f.now());
+    equal(f.writes.length, writesBefore, "the prior minute key keeps its one-second slot");
+    equal(f.snapshot().pending, 1, "same-bucket miss remains pending during clock rollback");
+    equal(f.rateViolations.length, 0);
+    f.tick(1020);
+    await f.miss(f.now());
+    equal(f.values.get(f.missKey), "3", "both retained misses are committed after the slot recovers");
+    equal(f.rateViolations.length, 0);
+  });
+
+  test("SEC-798: write-slot history is bounded and evicted keys use a conservative fallback", async () => {
+    const f = make({initial:0});
+    for (let index = 0; index < 40; index++) {
+      if (index > 0) f.tick(60_000);
+      await f.miss(f.now());
+    }
+    equal(f.snapshot().trackedWriteKeys <= 16, true);
+    equal(f.snapshot().writeHistoryOverflowed, true);
+    const writesBefore = f.writes.length;
+    f.tick(60_000 - f.now());
+    await f.miss(f.now());
+    equal(f.writes.length, writesBefore, "an evicted old minute key uses the latest-any-key slot");
+    equal(f.snapshot().pending, 1, "rollback does not discard a still-current miss");
     equal(f.rateViolations.length, 0);
   });
 
