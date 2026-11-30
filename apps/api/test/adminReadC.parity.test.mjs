@@ -696,11 +696,11 @@ if (runUnderRootTsx(import.meta.url)) {
       sqlite.exec("ROLLBACK TO member_wire_safe_text; RELEASE member_wire_safe_text");
     }
 
+    // TEXT/NUMERIC affinity normalizes scalar inputs before storage; BLOB keeps
+    // its storage class and is the representable wrong-class value for these columns.
     const storageCases = [
-      { name: "BLOB in TEXT note", update: "UPDATE video_chapters SET note=CAST(X'00FF' AS BLOB) WHERE id=?" },
-      { name: "INTEGER in TEXT note", update: "UPDATE video_chapters SET note=123 WHERE id=?" },
-      { name: "TEXT in numeric chapter_time", update: "UPDATE video_chapters SET chapter_time='63' WHERE id=?" },
-      { name: "BLOB in numeric chapter_time", update: "UPDATE video_chapters SET chapter_time=CAST(X'3F' AS BLOB) WHERE id=?" },
+      { name: "BLOB in TEXT note", column: "note", update: "UPDATE video_chapters SET note=CAST(X'00FF' AS BLOB) WHERE id=?" },
+      { name: "BLOB in numeric chapter_time", column: "chapter_time", update: "UPDATE video_chapters SET chapter_time=CAST(X'3F' AS BLOB) WHERE id=?" },
     ];
     for (let index = 0; index < storageCases.length; index++) {
       const scenario = storageCases[index];
@@ -721,6 +721,12 @@ if (runUnderRootTsx(import.meta.url)) {
           chapter_time: 63, note: "valid", created_at: T0, updated_at: T0,
         });
         sqlite.prepare(scenario.update).run(chapterId);
+        assert.equal(
+          sqlite.prepare("SELECT typeof(" + scenario.column + ") AS storage_class FROM video_chapters WHERE id=?")
+            .get(chapterId).storage_class,
+          "blob",
+          scenario.name + " must remain a BLOB after SQLite affinity",
+        );
         const baseD1 = createD1(sqlite);
         let finalRows = null;
         const d1 = {
