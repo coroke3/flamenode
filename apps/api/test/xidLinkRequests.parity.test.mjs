@@ -56,6 +56,8 @@ test("SA-090/091: result DTO is closed and carries only CURRENT result fields", 
 });
 
 import { drizzle } from "drizzle-orm/d1";
+import { prepareXIdLinkApprovalMutation } from "@flamenode/server-core/xid/linkRequestReview";
+import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
 import { createSqlite, insert } from "./support/personalHarness.mjs";
 import { atomicD1, seedChapterWorld } from "./support/chapterSeed.mjs";
 import {
@@ -723,6 +725,114 @@ test("SA-090 approval candidate consumes the combined guard's one-use authority 
     } finally {
       sqlite.close();
     }
+  }
+});
+
+
+test("SA-090 U05x-B prepares and commits new-link approval, sibling cancellation, audit and rebuild atomically", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "x_identity_requests", {
+      id: "approve-new", request_type: "new_link", requested_by_auth_user_id: "u_nox",
+      requested_x_id: "NewX", status: "pending", requested_at: 10, updated_at: 10,
+    });
+    insert(sqlite, "x_identity_requests", {
+      id: "approve-sibling", request_type: "new_link", requested_by_auth_user_id: "u_nox",
+      requested_x_id: "newx", status: "pending", requested_at: 9, updated_at: 9,
+    });
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const request = sqlite.prepare("SELECT * FROM x_identity_requests WHERE id = ?").get("approve-new");
+    const prepared = await prepareXIdLinkApprovalMutation(db, {
+      request,
+      actorUserId: "u_admin",
+      actorXUserId: null,
+      now: 200,
+      buildDm: async () => null,
+      loadChannel: async () => ({ resolveActor: async () => null, build: async () => null }),
+    });
+    assert.equal(prepared.ok, true);
+    if (!prepared.ok) throw new Error(prepared.message);
+    assert.equal(prepared.submittedXUserId, "newx");
+    assert.equal(prepared.bindTargetXUserId, "newx");
+    assert.equal(prepared.notificationXUserId, "newx");
+    assert.deepEqual(prepared.mutation.audits.map(row => row.table_name), [
+      "x_users", "x_user_account_links", "users", "x_identity_requests", "x_identity_requests",
+    ]);
+    assert.ok(prepared.mutation.audits.every(row => row.actor_user_id === "u_admin" && row.actor_x_user_id === null));
+    assert.equal(prepared.mutation.notificationWakeSource, undefined);
+    assert.equal(prepared.mutation.staticRebuildWakeSource, "admin");
+    assert.equal(d1.stats.batches, 0, "preparation must not execute writes");
+    assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id = ?").get("approve-new").status, "pending");
+
+    const loadWakeHost = async () => ({
+      readEnv: () => null,
+      readWaitUntil: () => null,
+      readKv: () => null,
+    });
+    await mutateWithAudit(db, prepared.mutation, loadWakeHost);
+
+    assert.equal(d1.stats.batches, 1);
+    assert.equal(sqlite.prepare("SELECT approval_status FROM x_users WHERE id = ?").get("newx").approval_status, "approved");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM x_user_account_links WHERE auth_user_id = ? AND x_user_id = ?").get("u_nox", "newx").count, 1);
+    assert.equal(sqlite.prepare("SELECT active_x_user_id FROM users WHERE id = ?").get("u_nox").active_x_user_id, "newx");
+    assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id = ?").get("approve-new").status, "approved");
+    assert.equal(sqlite.prepare("SELECT slot_bind_status FROM x_identity_requests WHERE id = ?").get("approve-new").slot_bind_status, "pending");
+    assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id = ?").get("approve-sibling").status, "cancelled");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE target_id IN ('approve-new', 'approve-sibling', 'newx', 'u_nox')").get().count, 5);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM notification_outbox").get().count, 0);
+    const targets = sqlite.prepare("SELECT target_type, target_id FROM static_rebuild_queue ORDER BY target_type, target_id").all()
+      .map(row => row.target_type + ":" + row.target_id);
+    assert.deepEqual(targets, ["member_suggestions:global", "user:newx", "users_index:global"]);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SA-090 U05x-B prepares alias approval against an approved canonical owner without creating a new X user", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "x_identity_requests", {
+      id: "approve-alias", request_type: "alias", requested_by_auth_user_id: "u_owner",
+      requested_x_id: "NewAlias", target_x_user_id: "x_owner",
+      status: "pending", requested_at: 10, updated_at: 10,
+    });
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const request = sqlite.prepare("SELECT * FROM x_identity_requests WHERE id = ?").get("approve-alias");
+    const prepared = await prepareXIdLinkApprovalMutation(db, {
+      request,
+      actorUserId: "u_admin",
+      actorXUserId: null,
+      now: 201,
+      buildDm: async () => null,
+      loadChannel: async () => ({ resolveActor: async () => null, build: async () => null }),
+    });
+    assert.equal(prepared.ok, true);
+    if (!prepared.ok) throw new Error(prepared.message);
+    assert.equal(prepared.submittedXUserId, "newalias");
+    assert.equal(prepared.bindTargetXUserId, "x_owner");
+    assert.equal(prepared.notificationXUserId, "x_owner");
+    assert.deepEqual(prepared.mutation.audits.map(row => row.table_name), ["x_user_aliases", "x_identity_requests"]);
+    assert.equal(d1.stats.batches, 0);
+
+    const loadWakeHost = async () => ({
+      readEnv: () => null,
+      readWaitUntil: () => null,
+      readKv: () => null,
+    });
+    await mutateWithAudit(db, prepared.mutation, loadWakeHost);
+
+    assert.equal(sqlite.prepare("SELECT x_user_id FROM x_user_aliases WHERE alias_x_id = ?").get("newalias").x_user_id, "x_owner");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM x_users WHERE id = ?").get("newalias").count, 0);
+    assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id = ?").get("approve-alias").status, "approved");
+    const targets = sqlite.prepare("SELECT target_type, target_id FROM static_rebuild_queue").all()
+      .map(row => row.target_type + ":" + row.target_id);
+    assert.deepEqual(targets, ["member_suggestions:global"]);
+  } finally {
+    sqlite.close();
   }
 });
 

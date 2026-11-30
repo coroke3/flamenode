@@ -7,7 +7,9 @@ import { resolveXIdLinkRequestAuthorization, type XAuthorizationEvidence } from 
 import {
   buildXIdentityDecisionFields,
   isRetryableXIdMutationError,
+  normalizeXId,
   processedXIdRequestMessage,
+  validateXIdentityRequestShape,
 } from "@flamenode/domain/xid";
 import type { ServerCoreDb } from "../db.ts";
 import { formatOpsActorSection, type NotificationActor } from "../notifications/actor.ts";
@@ -15,10 +17,12 @@ import { escapeDiscordMention, type DiscordBlock } from "../notifications/discor
 import { assertValidWebhookPayload, sanitizeDiscordThreadName } from "../notifications/xidRequestChannel.ts";
 import { mutateWithAudit, type AtomicAuditMutationInput } from "../audit/mutate.ts";
 import { D1_MAX_BATCH_QUERIES, D1_RESERVED_CALLER_QUERIES, planD1AuditMutationBudget } from "../audit/mutateBudget.ts";
-import { STATIC_REBUILD_BULK_UPSERT_ROWS } from "../staticRebuild/enqueue.ts";
+import { buildStaticRebuildQueueBatch, STATIC_REBUILD_BULK_UPSERT_ROWS } from "../staticRebuild/enqueue.ts";
 import type { EnqueueStaticRebuildInput } from "../staticRebuild/types.ts";
 import type { QueueWakeHostLoader } from "../ports.ts";
 import { expectedRowCondition } from "../audit/expectedRowCondition.ts";
+import { isApprovedLinkedXUser } from "../auth/approvedX.ts";
+import { resolveCanonicalXUserResolutions } from "./requestIdentity.ts";
 
 /** Recheck the exact pending request used to prepare a decision and its audit. */
 export function pendingXIdRequestSnapshotCondition(request: typeof xIdentityRequests.$inferSelect) {
@@ -403,6 +407,361 @@ export function planXIdLinkRequestApprovalDecision(
     expectedChanges: 1 as const,
     update,
     audit: buildXIdRequestApprovalAudit({ request, update, actorUserId, actorXUserId }),
+  };
+}
+
+
+
+type XIdLinkApprovalRequestRow = typeof xIdentityRequests.$inferSelect;
+type XIdLinkApprovalRequestType = Exclude<XIdLinkApprovalRequestRow["request_type"], "merge" | "revert_merge">;
+
+type XIdLinkApprovalDmInput = {
+  recipientUserId: string;
+  type: "x_id_approved" | "x_id_alias_approved";
+  template: { xUserId: string; requestId: string };
+  dedupeKey: string;
+};
+
+type XIdLinkApprovalChannelInput = {
+  target: "account";
+  threadXId: string;
+  actorUserId: string;
+  template: {
+    requestId: string;
+    requestType: XIdLinkApprovalRequestType;
+    requestedXId: string | null;
+    sourceXUserId: string | null;
+    targetXUserId: string | null;
+    requester: NotificationActor | null;
+    operator: NotificationActor | null;
+    approvedAt: number;
+  };
+  dedupeKey: string;
+};
+
+type XIdLinkApprovalChannelPort = {
+  resolveActor: (authUserId: string) => Promise<NotificationActor | null>;
+  overlayRequester?: (actor: NotificationActor | null) => NotificationActor | null;
+  build: (input: XIdLinkApprovalChannelInput) => Promise<ReviewNotificationStatement | null>;
+};
+
+export type XIdLinkApprovalPreparation =
+  | { ok: false; message: string }
+  | {
+      ok: true;
+      mutation: AtomicAuditMutationInput;
+      submittedXUserId: string;
+      bindTargetXUserId: string | null;
+      notificationXUserId: string | null;
+      requesterPostApprovalActiveX: { activeXId: string; activeXName: string | null } | null;
+    };
+
+async function resolveApprovedCanonicalXUserId(
+  db: ServerCoreDb,
+  candidateXUserId: string | null | undefined,
+): Promise<string | null> {
+  const normalized = normalizeXId(candidateXUserId);
+  if (!normalized) return null;
+  const resolution = (await resolveCanonicalXUserResolutions(db, [normalized])).get(normalized);
+  const canonicalXUserId = resolution?.value ?? null;
+  if (!canonicalXUserId) return null;
+  const row = (
+    await db.select({ approval_status: xUsers.approval_status })
+      .from(xUsers).where(eq(xUsers.id, canonicalXUserId)).limit(1)
+  )[0];
+  return row?.approval_status === "approved" ? canonicalXUserId : null;
+}
+
+/**
+ * SA-090 U05x-B: prepare CURRENT's complete identity-decision batch.
+ * Reads and canonical resolution remain server-core-owned; host ports supply
+ * only the exact DM/channel outbox builders. Reservation binding is a later
+ * unit and is deliberately not performed by this preparation function.
+ */
+export async function prepareXIdLinkApprovalMutation(
+  db: ServerCoreDb,
+  input: {
+    request: XIdLinkApprovalRequestRow;
+    actorUserId: string;
+    actorXUserId: string | null;
+    now: number;
+    buildDm: (input: XIdLinkApprovalDmInput) => Promise<ReviewNotificationStatement | null>;
+    loadChannel: () => Promise<XIdLinkApprovalChannelPort>;
+  },
+): Promise<XIdLinkApprovalPreparation> {
+  const { request, actorUserId, actorXUserId, now } = input;
+  if (request.status !== "pending" || request.request_type === "merge" || request.request_type === "revert_merge") {
+    throw new Error("Invalid link-request approval preparation");
+  }
+  const shapeError = validateXIdentityRequestShape({
+    requestType: request.request_type,
+    requestedXId: request.requested_x_id,
+    sourceXUserId: request.source_x_user_id,
+    targetXUserId: request.target_x_user_id,
+    parentRequestId: request.parent_request_id,
+    restoreSnapshotJson: request.restore_snapshot_json,
+    revertDeadlineAt: request.revert_deadline_at,
+  });
+  if (shapeError) return { ok: false, message: shapeError };
+
+  const requestedAuthUserId = request.requested_by_auth_user_id;
+  const submittedXUserId = normalizeXId(request.requested_x_id);
+  if (!submittedXUserId) {
+    return { ok: false, message: request.request_type === "alias"
+      ? "別名申請のX IDまたは追加先が不足しています。"
+      : "申請 X ID がありません。" };
+  }
+
+  const statements: BatchItem<"sqlite">[] = [];
+  const expected: Array<number | null> = [];
+  const audits: AtomicAuditMutationInput["audits"][number][] = [];
+  let notificationXUserId: string | null = null;
+  let bindTargetXUserId: string | null = null;
+  let publicVisibilityChanged = false;
+  let requesterPostApprovalActiveX: { activeXId: string; activeXName: string | null } | null = null;
+
+  if (request.request_type === "alias") {
+    const targetXUserId = await resolveApprovedCanonicalXUserId(db, request.target_x_user_id);
+    if (!targetXUserId) {
+      return { ok: false, message: "別名申請のX IDまたは追加先が不足しています。" };
+    }
+    bindTargetXUserId = targetXUserId;
+    if (!(await isApprovedLinkedXUser(db, requestedAuthUserId, targetXUserId))) {
+      return { ok: false, message: "申請者は追加先 X ID に紐づいていません。" };
+    }
+    const existingResolution = (await resolveCanonicalXUserResolutions(db, [submittedXUserId])).get(submittedXUserId);
+    if (existingResolution?.reason !== "not_found") {
+      const existingCanonical = existingResolution?.value;
+      return {
+        ok: false,
+        message: existingCanonical
+          ? "@" + submittedXUserId + " はすでに @" + existingCanonical + " として登録されています。"
+          : "@" + submittedXUserId + " の既存aliasまたは正本が不整合のため、別名を安全に追加できません。",
+      };
+    }
+    const aliasPlan = planXIdAliasApproval(db, {
+      targetXUserId,
+      submittedXUserId,
+      actorUserId,
+      actorXUserId,
+    });
+    statements.push(aliasPlan.statement);
+    expected.push(aliasPlan.expectedChanges);
+    audits.push(aliasPlan.audit);
+    notificationXUserId = targetXUserId;
+  } else {
+    const resolution = (await resolveCanonicalXUserResolutions(db, [submittedXUserId])).get(submittedXUserId);
+    if (
+      resolution?.reason === "invalid_alias_target" ||
+      resolution?.reason === "ambiguous_alias" ||
+      resolution?.reason === "canonical_alias_collision"
+    ) {
+      return { ok: false, message: "申請 X ID のaliasまたは正本が不整合のため、安全に承認できません。" };
+    }
+    const canonicalXUserId = resolution?.value ?? null;
+    const effectiveXUserId = canonicalXUserId ?? submittedXUserId;
+    bindTargetXUserId = effectiveXUserId;
+    const xUser = (
+      await db.select().from(xUsers).where(eq(xUsers.id, effectiveXUserId)).limit(1)
+    )[0] ?? null;
+
+    if (request.request_type === "existing_link" && !xUser) {
+      return { ok: false, message: "既存連携申請の X ID が見つからないか、統合済みで無効です。" };
+    }
+    const duplicateLink = (
+      await db.select().from(xUserAccountLinks).where(and(
+        eq(xUserAccountLinks.x_user_id, effectiveXUserId),
+        eq(xUserAccountLinks.auth_user_id, requestedAuthUserId),
+      )!).limit(1)
+    )[0];
+    const xUserPlan = planXIdCanonicalApproval(db, {
+      effectiveXUserId,
+      xUser,
+      actorUserId,
+      actorXUserId,
+    });
+    if (xUserPlan) {
+      statements.push(xUserPlan.statement);
+      expected.push(xUserPlan.expectedChanges);
+      publicVisibilityChanged = true;
+      audits.push(xUserPlan.audit);
+    }
+
+    if (!duplicateLink) {
+      const linkPlan = planXIdAccountLinkInsert(db, {
+        link: {
+          x_user_id: effectiveXUserId,
+          auth_user_id: requestedAuthUserId,
+          link_role: "owner",
+          created_by_request_id: request.id,
+          created_at: now,
+          updated_at: now,
+        },
+        actorUserId,
+        actorXUserId,
+      });
+      statements.push(linkPlan.statement);
+      expected.push(linkPlan.expectedChanges);
+      audits.push(linkPlan.audit);
+    }
+
+    const authUser = (
+      await db.select().from(users).where(eq(users.id, requestedAuthUserId)).limit(1)
+    )[0];
+    const activeXPlan = planXIdInitialActiveSelection(db, {
+      authUser: authUser ?? null,
+      effectiveXUserId,
+      requestedAuthUserId,
+      xName: xUser?.x_name ?? null,
+      actorUserId,
+      actorXUserId,
+    });
+    if (activeXPlan) {
+      requesterPostApprovalActiveX = activeXPlan.notificationActiveX;
+      statements.push(activeXPlan.statement);
+      expected.push(activeXPlan.expectedChanges);
+      audits.push(activeXPlan.audit);
+    }
+    notificationXUserId = effectiveXUserId;
+
+    const siblingPendings = await db.select().from(xIdentityRequests).where(and(
+      eq(xIdentityRequests.requested_by_auth_user_id, requestedAuthUserId),
+      eq(xIdentityRequests.requested_x_id, submittedXUserId),
+      eq(xIdentityRequests.status, "pending"),
+      ne(xIdentityRequests.id, request.id),
+      inArray(xIdentityRequests.request_type, ["new_link", "existing_link"]),
+    )!);
+    for (const sibling of siblingPendings) {
+      const cancellation = planXIdSiblingCancellation({
+        sibling,
+        actorUserId,
+        actorXUserId,
+        reason: "同一X IDの重複pending申請を取り消す",
+        now,
+      });
+      statements.push(db.update(xIdentityRequests).set(cancellation.update)
+        .where(pendingXIdRequestSnapshotCondition(sibling)));
+      expected.push(1);
+      audits.push(cancellation.audit);
+    }
+  }
+
+  const approvalUpdate = {
+    status: "approved" as const,
+    slot_bind_status: "pending" as const,
+    slot_bind_updated_at: now,
+    updated_at: now,
+    ...buildXIdentityDecisionFields({
+      decidedByAuthUserId: actorUserId,
+      decisionReason: "X ID申請を承認",
+      decidedAt: now,
+    }),
+  };
+  const approvalPlan = planXIdLinkRequestApprovalDecision(db, {
+    request,
+    actorUserId,
+    actorXUserId,
+    update: approvalUpdate,
+  });
+  statements.push(approvalPlan.statement);
+  expected.push(approvalPlan.expectedChanges);
+  audits.push(approvalPlan.audit);
+
+  const requestType = request.request_type;
+  const approvedDmXUserId = requestType === "alias" ? submittedXUserId : (notificationXUserId ?? submittedXUserId);
+  const approveXIdLabel = submittedXUserId ?? request.requested_x_id ?? request.source_x_user_id ?? "不明";
+  const { notification, channelNotification } = await prepareXIdReviewNotifications({
+    requesterUserId: requestedAuthUserId,
+    operatorUserId: actorUserId,
+    buildDm: () => input.buildDm({
+      recipientUserId: requestedAuthUserId,
+      type: requestType === "alias" ? "x_id_alias_approved" : "x_id_approved",
+      template: { xUserId: approvedDmXUserId, requestId: request.id },
+      dedupeKey: "xid_approved:" + request.id,
+    }),
+    loadChannel: async () => {
+      const channel = await input.loadChannel();
+      return {
+        resolveActor: channel.resolveActor,
+        overlayRequester: channel.overlayRequester,
+        build: (requester, operator) => channel.build({
+          target: "account",
+          threadXId: approveXIdLabel,
+          actorUserId,
+          template: {
+            requestId: request.id,
+            requestType,
+            requestedXId: request.requested_x_id,
+            sourceXUserId: request.source_x_user_id,
+            targetXUserId: request.target_x_user_id,
+            requester,
+            operator,
+            approvedAt: now,
+          },
+          dedupeKey: "xid_approve_webhook:" + request.id,
+        }),
+      };
+    },
+  });
+
+  if (notification) {
+    statements.push(notification.statement);
+    expected.push(null);
+  }
+  if (channelNotification) {
+    statements.push(channelNotification.statement);
+    expected.push(null);
+  }
+
+  let staticRebuildQueued = false;
+  if (publicVisibilityChanged && notificationXUserId) {
+    const queue = await buildStaticRebuildQueueBatch(db, [
+      {
+        targetType: "user",
+        targetId: notificationXUserId,
+        reason: "x_id_approved",
+        requestedByUserId: actorUserId,
+        priority: "normal",
+      },
+      {
+        targetType: "users_index",
+        targetId: "global",
+        reason: "x_id_approved",
+        requestedByUserId: actorUserId,
+        priority: "low",
+      },
+    ]);
+    statements.push(...queue.statements);
+    expected.push(...queue.expectedChanges);
+    staticRebuildQueued = queue.statements.length > 0;
+  }
+  if (notificationXUserId || bindTargetXUserId) {
+    const suggestionsQueue = await buildStaticRebuildQueueBatch(db, [
+      {
+        targetType: "member_suggestions",
+        targetId: "global",
+        reason: "x_id_approved",
+        priority: "low",
+      },
+    ]);
+    statements.push(...suggestionsQueue.statements);
+    expected.push(...suggestionsQueue.expectedChanges);
+    staticRebuildQueued ||= suggestionsQueue.statements.length > 0;
+  }
+
+  return {
+    ok: true,
+    submittedXUserId,
+    bindTargetXUserId,
+    notificationXUserId,
+    requesterPostApprovalActiveX,
+    mutation: {
+      mutationStatements: statements,
+      expectedMutationChanges: expected,
+      audits,
+      notificationWakeSource: notification || channelNotification ? "admin" : undefined,
+      staticRebuildWakeSource: staticRebuildQueued ? "admin" : undefined,
+    },
   };
 }
 
