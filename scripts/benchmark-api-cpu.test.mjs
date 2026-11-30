@@ -11,7 +11,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
-  buildAuthJsSessionScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
+  buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
@@ -3303,7 +3303,7 @@ test("MIG-0804: opt-in Auth.js session records actual unmounted factory and fres
   const defaults = buildScenarios({adminToken:"authjs-benchmark"});
   const selected = buildScenarios(plan);
   assert.equal(defaults.length,155);
-  assert.equal(selected.length,156);
+  assert.equal(selected.length,157);
   const sc = selectBenchmarkScenarios(selected,["AUTHJS-SESSION-FRESH"]).find(s=>s.id==="AUTHJS-SESSION-FRESH");
   assert.ok(sc);
   assert.ok(!workerSource("default").includes("createUnmountedAuthRoutes"));
@@ -3323,6 +3323,81 @@ test("MIG-0804: opt-in Auth.js session records actual unmounted factory and fres
       }
     }
     const cold = await target.recordFirstRequest(sc.kinds.normal(0,"fresh-cold"));
+    assert.equal(cold.status,200);
+    assert.equal(cold.responseBodyMismatch,false);
+    assert.deepEqual(cold.d1PerQueryRows,[1]);
+    assert.equal(cold.coldRecorder.requestOrdinal,1);
+  } finally { await target.close(); }
+});
+
+test("MIG-0804: banned and anonymous Auth.js access diagnostic binds claims and zero-read evidence", () => {
+  const sc = buildAuthJsSessionAccessScenario();
+  assert.equal(sc.id,"AUTHJS-SESSION-ACCESS");
+  assert.equal(sc.runtimeClass,"S4");
+  const normal = sc.kinds.normal(0,"a"), limit = sc.kinds.limit(0,"b"), anon = sc.kinds.invalid(0,"c");
+  assert.equal(normal.expectAuthJsSession.state,"banned");
+  assert.equal(limit.expectAuthJsSession.token.length,128);
+  assert.equal(normal.setup.length,2);
+  assert.match(normal.setup[0].sql,/'bench-authjs-banned', 'Bench Banned', 'user', 1, 1/);
+  assert.equal(normal.setup[1].params[0],normal.expectAuthJsSession.token);
+  assert.equal(anon.expectAuthJsSession.token,null);
+  assert.equal(anon.expectAuthJsSession.state,"anonymous");
+  assert.deepEqual(anon.headers,{});
+  assert.equal(anon.setup,undefined);
+  const name = "__Secure-authjs.session-token";
+  const claims = { user: { id:"bench-authjs-banned", role:"user", is_banned:1, active_x_user_id:null },
+    expires:"2031-01-01T00:00:00.000Z" };
+  const privacy = {"cache-control":"private, no-cache, no-store"};
+  for (const spec of [normal,limit,anon]) {
+    const anonymous = spec === anon;
+    const count = anonymous ? 0 : 1, rows = anonymous ? [] : [1];
+    const body = Buffer.from(JSON.stringify(anonymous ? null : claims));
+    const cookie = name+"="+spec.expectAuthJsSession.token+"; Expires=Wed, 01 Jan 2031 00:00:00 GMT; Path=/; HttpOnly; Secure; SameSite=Lax";
+    const h = new Headers({...privacy,"x-bench-d1":String(count),"x-bench-query-rows":rows.join(","),"x-bench-returned-rows":String(count)});
+    if (!anonymous) h.append("set-cookie",cookie);
+    // An unrelated Auth.js CSRF cookie is not a session-family receipt.
+    h.append("set-cookie","__Host-authjs.csrf-token=proof; Path=/; HttpOnly; Secure; SameSite=Lax");
+    assert.equal(authJsSessionResponseMismatch(spec,body,h,count,rows),false);
+    assert.equal(authJsSessionTransportReceiptMismatch(spec,h),false);
+    for (const bad of [null,undefined,-1,2,1-count,String(count)]) assert.equal(authJsSessionResponseMismatch(spec,body,h,bad,rows),true);
+    for (const bad of [null,undefined,[0],[1,0],anonymous?[1]:[],[String(count)]]) assert.equal(authJsSessionResponseMismatch(spec,body,h,count,bad),true);
+    for (const wrong of anonymous ? [claims,{},[],false] : [null,{}, {...claims,user:{...claims.user,is_banned:0}},
+      {...claims,user:{...claims.user,role:"admin"}},{...claims,user:{...claims.user,id:"bench-admin"}},
+      {...claims,user:{...claims.user,active_x_user_id:"bench-x"}}]) {
+      assert.equal(authJsSessionResponseMismatch(spec,Buffer.from(JSON.stringify(wrong)),h,count,rows),true);
+    }
+    for (const value of [cookie,cookie.replace(name+"=",name+".0="),name+"=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax"]) {
+      const wrong = new Headers(h); wrong.append("set-cookie",value);
+      assert.equal(authJsSessionResponseMismatch(spec,body,wrong,count,rows),true);
+    }
+    for (const [key,value] of [["x-bench-d1",String(count)],["x-bench-query-rows",rows.join(",")],["x-bench-returned-rows",String(count)]]) {
+      for (const bad of [null,"+"+value,"0"+value,value+",",value+"e0",value+".0"]) {
+        const wrong = new Headers(h); if (bad === null) wrong.delete(key); else wrong.set(key,bad);
+        assert.equal(authJsSessionTransportReceiptMismatch(spec,wrong),true,key+":"+bad);
+      }
+    }
+    assert.equal(authJsSessionResponseMismatch({...spec,expectAuthJsSession:{...spec.expectAuthJsSession,token:anonymous?"unexpected":null}},body,h,count,rows),true);
+  }
+});
+
+test("MIG-0804: banned and anonymous session diagnostics use actual factory, replay recorder and cold seed", async () => {
+  const plan = {adminToken:"authjs-access",authJsSession:true};
+  const sc = buildScenarios(plan).find(s=>s.id==="AUTHJS-SESSION-ACCESS");
+  assert.ok(sc);
+  const target = await createInprocTarget(plan);
+  try {
+    for (const kind of WARM_KINDS) {
+      const spec = sc.kinds[kind](0,"access-"+kind);
+      const count = kind==="invalid"?0:1;
+      if (spec.setup) await target.exec(spec.setup);
+      for (const result of [await target.run(spec),await target.recordForReplay(spec)]) {
+        assert.equal(result.status,200,kind);
+        assert.equal(result.responseBodyMismatch,false,kind);
+        assert.equal(result.d1,count,kind);
+        assert.deepEqual(result.d1PerQueryRows,count?[1]:[],kind);
+      }
+    }
+    const cold = await target.recordFirstRequest(sc.kinds.normal(0,"access-cold"));
     assert.equal(cold.status,200);
     assert.equal(cold.responseBodyMismatch,false);
     assert.deepEqual(cold.d1PerQueryRows,[1]);

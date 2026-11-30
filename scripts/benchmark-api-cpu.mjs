@@ -861,6 +861,29 @@ export function buildAuthJsSessionScenario() {
     runtimeClass: "S4", kinds: Object.fromEntries(WARM_KINDS.map(kind => [kind, (i, tag) => make(kind, i, tag)])) };
 }
 
+// MIG-0804 U01b: CURRENT returns a banned user's session claims; this is
+// not permission to enter an authenticated application route. Anonymous
+// requests carry no session cookie and must not invoke D1.
+export function buildAuthJsSessionAccessScenario() {
+  const make = (kind, i, tag) => {
+    const anonymous = kind === "invalid";
+    const stem = "bench-authjs-banned-" + tag + "-" + i;
+    const token = anonymous ? null : kind === "limit" ? stem.padEnd(128, "x") : stem;
+    return {
+      method: "GET", path: "/__bench/authjs/session",
+      headers: anonymous ? {} : { cookie: "__Secure-authjs.session-token=" + token },
+      expect: [200], expectAuthJsSession: { token, state: anonymous ? "anonymous" : "banned" },
+      ...(anonymous ? {} : { setup: [
+        { sql: "INSERT OR IGNORE INTO \"user\" (id, name, role, is_banned, is_tos_accepted) VALUES ('bench-authjs-banned', 'Bench Banned', 'user', 1, 1)", params: [] },
+        { sql: "INSERT OR REPLACE INTO \"session\" (\"sessionToken\", \"userId\", \"expires\") VALUES (?, 'bench-authjs-banned', ?)",
+          params: [token, Date.now() + 29.9 * 86_400_000] },
+      ] }),
+    };
+  };
+  return { id: "AUTHJS-SESSION-ACCESS", title: "Auth.js GET /session (banned/long/anonymous; diagnostic only)",
+    runtimeClass: "S4", kinds: Object.fromEntries(WARM_KINDS.map(kind => [kind, (i, tag) => make(kind, i, tag)])) };
+}
+
 // Both local targets use this closed dispatch. Only the synthetic Cookie
 // reaches the configured HTTPS origin, never Host or harness control headers.
 export async function dispatchAuthJsSession(factory, request, bindings) {
@@ -1069,7 +1092,7 @@ export function buildScenarios(ctx, { includePending = false, includeEventPlayli
   const baseline = core.pop();
   return [...core, ...buildRouteScenarios(), ...(includePending ? buildPendingScenarios() : []),
     ...(includeEventPlaylist ? [buildEventPlaylistScenario()] : []),
-    ...(ctx.authJsSession === true ? [buildAuthJsSessionScenario()] : []), baseline];
+    ...(ctx.authJsSession === true ? [buildAuthJsSessionScenario(), buildAuthJsSessionAccessScenario()] : []), baseline];
 }
 
 // ------------------------------------------------ MIG-0639 route inventory
@@ -1269,20 +1292,27 @@ export function authJsSessionResponseMismatch(spec, body, headers, d1, rows) {
   const expected = spec.expectAuthJsSession;
   if (expected == null) return false;
   try {
-    const user = expected.state === "user";
-    if (!user && expected.state !== "none") return true;
-    if (typeof expected.token !== "string" || !expected.token || d1 !== 1 ||
-        !Array.isArray(rows) || rows.length !== 1 || rows[0] !== (user ? 1 : 0)) return true;
+    const banned = expected.state === "banned";
+    const user = expected.state === "user" || banned;
+    const anonymous = expected.state === "anonymous";
+    if (!user && !anonymous && expected.state !== "none") return true;
+    if (anonymous ? expected.token !== null : typeof expected.token !== "string" || !expected.token) return true;
+    const expectedRows = anonymous ? [] : [user ? 1 : 0];
+    if (d1 !== expectedRows.length || !Array.isArray(rows) ||
+        rows.length !== expectedRows.length || rows.some((value, i) => value !== expectedRows[i])) return true;
     const parsed = JSON.parse(Buffer.from(body).toString("utf8"));
     if (user) {
-      if (parsed?.user?.id !== "bench-admin" || parsed.user.role !== "admin" ||
-          parsed.user.is_banned !== 0 || parsed.user.active_x_user_id !== "bench-x" ||
+      if (parsed?.user?.id !== (banned ? "bench-authjs-banned" : "bench-admin") ||
+          parsed.user.role !== (banned ? "user" : "admin") ||
+          parsed.user.is_banned !== (banned ? 1 : 0) ||
+          parsed.user.active_x_user_id !== (banned ? null : "bench-x") ||
           typeof parsed.expires !== "string" || !Number.isFinite(Date.parse(parsed.expires))) return true;
     } else if (parsed !== null) return true;
     const cache = headers.get("cache-control") ?? "";
     if (!/(?:^|,)\s*private\s*(?:,|$)/i.test(cache) || !/(?:^|,)\s*no-store\s*(?:,|$)/i.test(cache)) return true;
     const name = "__Secure-authjs.session-token";
     const family = headers.getSetCookie().filter(line => line.split(";", 1)[0].split("=", 1)[0].trim().startsWith(name));
+    if (anonymous) return family.length !== 0;
     if (family.length !== 1) return true;
     const [pair, ...parts] = family[0].split(";").map(part => part.trim());
     if (pair !== name + "=" + (user ? expected.token : "")) return true;
@@ -1301,7 +1331,10 @@ export function authJsSessionResponseMismatch(spec, body, headers, d1, rows) {
 }
 export function authJsSessionTransportReceiptMismatch(spec, headers) {
   if (spec.expectAuthJsSession == null) return false;
-  return sessionTransportReceiptMismatch({ expectSessionState: spec.expectAuthJsSession.state }, headers);
+  const state = spec.expectAuthJsSession.state;
+  if (state === "anonymous") return headers.get("x-bench-d1") !== "0" ||
+    headers.get("x-bench-query-rows") !== "" || headers.get("x-bench-returned-rows") !== "0";
+  return sessionTransportReceiptMismatch({ expectSessionState: state === "banned" ? "user" : state }, headers);
 }
 function hasResponseExpectation(spec) {
   return spec.expectNoop === true || spec.expectPlaylist != null || spec.expectTemplates != null || spec.expectSessionState != null || spec.expectAuthJsSession != null;
@@ -4047,7 +4080,7 @@ export function selectBenchmarkScenarios(scenarios, only = null) {
 export async function main(argv) {
   const opts = parseArgs(argv);
   const plan = { adminToken: `bench-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`,
-    ...(opts.only?.includes("AUTHJS-SESSION-FRESH") ? { authJsSession: true } : {}) };
+    ...(opts.only?.some(id => id === "AUTHJS-SESSION-FRESH" || id === "AUTHJS-SESSION-ACCESS") ? { authJsSession: true } : {}) };
   if (opts.operationModeKv) return runOperationModeKvCli(plan, opts);
   const scenarios = selectBenchmarkScenarios(buildScenarios(plan, { includePending: opts.includePending,
     includeEventPlaylist: opts.only?.includes("RH-031-PLAYLIST") === true,
