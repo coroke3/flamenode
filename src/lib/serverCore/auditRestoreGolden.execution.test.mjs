@@ -234,7 +234,10 @@ if (runTestWithTsx(import.meta.url)) {
   });
 
   async function runScenario(name, spec) {
-    const { setup, arrange, options = {}, bucket: bucketSpec, caches: cachesOption, hooks = {}, env = {}, postCommitFailure } = spec;
+    const {
+      setup, arrange, options = {}, bucket: bucketSpec, caches: cachesOption,
+      hooks = {}, env = {}, postCommitFailure, consoleFailure = {},
+    } = spec;
     const sqlite = new DatabaseSync(":memory:");
     for (const migration of migrations) sqlite.exec(migration);
     seed(sqlite);
@@ -287,8 +290,11 @@ if (runTestWithTsx(import.meta.url)) {
     for (const level of ["warn", "info", "log", "error"]) {
       console[level] = (...args) => {
         log.push({ op: `console.${level}`, args: args.map(printable) });
-        if (level === "warn" && postCommitFailure?.throwWarn) {
+        if (level === "warn" && (postCommitFailure?.throwWarn || consoleFailure.throwWarn)) {
           throw new Error("SEC718_WARNING_SINK_CANARY");
+        }
+        if (level === "error" && consoleFailure.throwError) {
+          throw new Error("SEC717_ERROR_SINK_CANARY");
         }
       };
     }
@@ -734,6 +740,7 @@ if (runTestWithTsx(import.meta.url)) {
         arrange: arrangeEvent("evt-1", { beforePatch: { visibility_status: "private" } }),
         hooks: { beforeBatch: raceEvent },
         bucket: { failGetsAfterRollback: true },
+        consoleFailure: { throwWarn: true },
       },
     ],
     [
@@ -742,6 +749,7 @@ if (runTestWithTsx(import.meta.url)) {
         ...withAnn,
         arrange: arrangeAnn(staleAnn),
         hooks: { beforeBatch: raceAnn, failRun: /insert into "audit_restore_runs"/i },
+        consoleFailure: { throwError: true },
       },
     ],
     // ---- post-commit failures ----
@@ -795,6 +803,23 @@ if (runTestWithTsx(import.meta.url)) {
           `${key}: synthetic D1 budget exceeded: ${directD1.length} direct + ${batchD1} batched`);
       }
     }
+    const compensationFailure = actual.compensation_failure_is_warned;
+    assert.equal(compensationFailure.outcome.returned?.ok, false,
+      "a throwing compensation warning sink cannot mask the structured mutation failure");
+    assert.equal(compensationFailure.audit_restore_runs.filter((row) => row.status === "failed").length, 1,
+      "the failed restore remains durably recorded after a throwing warning sink");
+    assert.equal(compensationFailure.log.filter((entry) =>
+      entry.op === "console.warn" && entry.args[0] === "[audit-restore] visibility compensation failed").length, 1,
+      "the fixed warning is attempted once");
+
+    const failedRunPersistence = actual.failed_run_record_failure_is_logged;
+    assert.equal(failedRunPersistence.outcome.returned?.ok, false,
+      "a throwing failed-run error sink cannot turn a failed restore into an uncaught exception");
+    assert.equal(failedRunPersistence.audit_restore_runs.length, 0,
+      "the injected failed-run write remains failed, with no fabricated audit record");
+    assert.equal(failedRunPersistence.log.filter((entry) => entry.op === "console.error").length, 1,
+      "the fixed error diagnostic is attempted once");
+
     const serialized = JSON.stringify(actual, null, 2) + "\n";
     if (process.env.FLAMENODE_UPDATE_GOLDEN === "1" || !existsSync(SNAPSHOT_URL)) {
       assert.equal(

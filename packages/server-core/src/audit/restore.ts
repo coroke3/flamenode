@@ -50,6 +50,25 @@ function warnPostCommitRestoreFailure(kind: "event_export" | "public_json"): voi
   }
 }
 
+function warnVisibilityCompensationFailure(): void {
+  try {
+    console.warn("[audit-restore] visibility compensation failed", "provider_error");
+  } catch {
+    // A failed diagnostic sink must not prevent the failed-run record or result.
+  }
+}
+
+function logFailedRestoreRunPersistenceFailure(): void {
+  try {
+    console.error(JSON.stringify({
+      event: "restore_failure_record_failed",
+      code: "d1_write_failed",
+    }));
+  } catch {
+    // A failed diagnostic sink must not mask the structured restore failure.
+  }
+}
+
 function parseSnapshot(json: string | null): Record<string, unknown> | null {
   if (!json) return null;
   try {
@@ -763,7 +782,7 @@ export async function restoreAuditLog(
       } catch {
         // The R2 provider exception may carry credentials or resource metadata.
         // Keep this outcome observable without logging the exception or its cause.
-        console.warn("[audit-restore] visibility compensation failed", "provider_error");
+        warnVisibilityCompensationFailure();
       }
     }
 
@@ -783,10 +802,7 @@ export async function restoreAuditLog(
       // D1/Drizzle errors can embed the full SQL statement, parameters,
       // restore reason, user IDs and provider metadata. This failure is
       // observable through a fixed code without ever serializing an Error.
-      console.error(JSON.stringify({
-        event: "restore_failure_record_failed",
-        code: "d1_write_failed",
-      }));
+      logFailedRestoreRunPersistenceFailure();
     }
 
     return {
