@@ -612,6 +612,89 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("U02 edit software labels: complete ordered values at 0/100, fixed unavailable at 101, other read modes preserved", async () => {
+    const editVideoId = "ed-own1";
+    const ids = Array.from({ length: 101 }, (_, i) => "ueditsw" + String(i).padStart(3, "0"));
+    const labels = ids.map((_, i) => ["ASCII", "編集", "🎬"][i % 3] + "-" + String(i).padStart(3, "0"));
+    const switchCandidates = [["ed-staff", "tok-frank"], ["ed-staff2", "tok-alice"], ["ed-multi", "tok-frank"]];
+    let switchCase = null;
+    for (const [videoId, token] of switchCandidates) {
+      const baseline = await call(url(videoId, ""), token);
+      if (baseline.status === 200 && baseline.body.kind === "switch_only") {
+        switchCase = { videoId, token, baseline };
+        break;
+      }
+    }
+    assert.ok(switchCase, "fixture must include a switch-only edit page");
+    const deniedVideo = "ed-none";
+    const denied = await call(url(deniedVideo, ""), "tok-bob");
+    assert.equal(denied.body.kind, "no_access");
+    const baselineEdit = await call(url(editVideoId, ""), "tok-alice");
+    assert.equal(baselineEdit.body.kind, "edit");
+    const baselinePermissions = await call(url(editVideoId, "/permissions"), "tok-alice");
+    const saved = new Map([editVideoId, switchCase.videoId, deniedVideo].map((videoId) => [
+      videoId, sqlite.prepare("SELECT software_id, raw_label, order_index FROM video_softwares WHERE video_id = ?").all(videoId),
+    ]));
+    const replaceLinks = (videoId, count, blobSentinel = false) => {
+      sqlite.prepare("DELETE FROM video_softwares WHERE video_id = ?").run(videoId);
+      for (let i = count - 1; i >= 0; i--) {
+        sqlite.prepare("INSERT INTO video_softwares (video_id, software_id, raw_label) VALUES (?, ?, ?)")
+          .run(videoId, ids[i], blobSentinel && i === 100 ? Buffer.from([0, 255]) : labels[i]);
+      }
+    };
+    const checkBudget = (r, baseline) => {
+      assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+      assert.equal(r.stats.maxBinds, baseline.stats.maxBinds);
+      assert.equal(r.headers.get("cache-control"), "private, no-store");
+      assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
+    };
+    try {
+      for (const id of ids) {
+        sqlite.prepare("INSERT INTO software_catalog (id, name, normalized_name) VALUES (?, ?, ?)").run(id, id, id);
+      }
+      for (const count of [0, 100]) {
+        replaceLinks(editVideoId, count);
+        const r = await call(url(editVideoId, ""), "tok-alice");
+        assert.equal(r.status, 200);
+        assert.equal(r.body.kind, "edit");
+        assert.equal(r.body.softwareLabel, count === 0 ? null : labels.slice(0, count).join(", "));
+        assert.equal(r.body.softwareLabel, await getVideoSoftwareLabel(refDb, editVideoId));
+        checkBudget(r, baselineEdit);
+      }
+      // A BLOB in the omitted 101st label must not be serialized by the scalar receipt.
+      for (const blobSentinel of [false, true]) {
+        replaceLinks(editVideoId, 101, blobSentinel);
+        const overflow = await call(url(editVideoId, ""), "tok-alice");
+        assert.equal(overflow.status, 503);
+        assert.deepEqual(overflow.body, { error: "unavailable" });
+        checkBudget(overflow, baselineEdit);
+        replaceLinks(switchCase.videoId, 101, blobSentinel);
+        const switched = await call(url(switchCase.videoId, ""), switchCase.token);
+        assert.equal(switched.status, 200);
+        assert.deepEqual(canon(switched.body), canon(switchCase.baseline.body));
+        checkBudget(switched, switchCase.baseline);
+        replaceLinks(deniedVideo, 101, blobSentinel);
+        const rejected = await call(url(deniedVideo, ""), "tok-bob");
+        assert.equal(rejected.status, 200);
+        assert.deepEqual(rejected.body, denied.body);
+        checkBudget(rejected, denied);
+        const permissions = await call(url(editVideoId, "/permissions"), "tok-alice");
+        assert.equal(permissions.status, baselinePermissions.status);
+        assert.deepEqual(canon(permissions.body), canon(baselinePermissions.body));
+        checkBudget(permissions, baselinePermissions);
+      }
+    } finally {
+      for (const [videoId, rows] of saved) {
+        sqlite.prepare("DELETE FROM video_softwares WHERE video_id = ?").run(videoId);
+        for (const row of rows) {
+          sqlite.prepare("INSERT INTO video_softwares (video_id, software_id, raw_label, order_index) VALUES (?, ?, ?, ?)")
+            .run(videoId, row.software_id, row.raw_label, row.order_index);
+        }
+      }
+      for (const id of ids) sqlite.prepare("DELETE FROM software_catalog WHERE id = ?").run(id);
+    }
+  });
+
   // ---------------- U02b: GET /api/personal/edit/:id/form-options ----------------
   const formUrl = (id, mode, offset, readScope, optionsSnapshotAt) => {
     const query = [

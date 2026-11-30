@@ -56,6 +56,8 @@ export const personalEditPageRoutes = new Hono<AppEnv>().get("/:id", async (c) =
     return c.json(body);
   }
 
+  // Only the editable DTO renders softwareLabel; never present an incomplete label list as complete.
+  if (data.softwareLabelsTruncated) throw new Error("edit_software_read_limit_exceeded");
   const eventIds = pageEventIds(video, data.videoEventIds);
   const readScope = await editReadScopeOf({
     userId: user.id,

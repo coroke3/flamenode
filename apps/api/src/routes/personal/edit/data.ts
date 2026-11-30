@@ -14,11 +14,11 @@ export const MAX_EDIT_EVENTS = 100;
 export const MAX_EDIT_STAFF_ROWS = 100;
 /** video_members rows of the collab permission list (CURRENT: unbounded). One extra row detects a cut. */
 export const MAX_EDIT_COLLAB_SUBJECTS = 100;
-/** video_softwares labels. */
+/** video_softwares labels; the separate overflow receipt never serializes the omitted label. */
 export const MAX_EDIT_SOFTWARE_LABELS = 100;
 /** CURRENT membershipRows .limit(8). */
 export const MAX_MEMBERSHIP_PROBE_ROWS = 8;
-/** Every arm is bounded: members 101 + events 101 + titles 101 + staff 100 + collab 101 + software 100 + ~7 singles. */
+/** Every arm is bounded: members 101 + events 101 + titles 101 + staff 100 + collab 101 + software 100 + optional overflow receipt + ~7 singles. */
 const MAX_DATA_ROWS = 700;
 
 export const VIDEO_COLUMNS = [
@@ -137,6 +137,7 @@ export interface EditData {
   collab: CollabRow[];
   creatorX: XRow | null;
   softwareLabels: string[];
+  softwareLabelsTruncated: boolean;
 }
 
 /**
@@ -219,6 +220,10 @@ export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): 
          SELECT vs.raw_label AS raw_label FROM video_softwares vs
          INNER JOIN software_catalog sc ON sc.id = vs.software_id WHERE vs.video_id = ?1
          ORDER BY sc.name, vs.raw_label LIMIT ${MAX_EDIT_SOFTWARE_LABELS}) q`],
+      // Detect a 101st joined row without serializing its possibly oversized raw label.
+      ['sw_overflow', `SELECT 'sw_overflow' AS k, json_object('truncated', 1) AS j WHERE EXISTS (
+         SELECT 1 FROM video_softwares vs INNER JOIN software_catalog sc ON sc.id = vs.software_id
+         WHERE vs.video_id = ?1 LIMIT 1 OFFSET ${MAX_EDIT_SOFTWARE_LABELS})`],
     );
   }
   const selected =
@@ -285,5 +290,6 @@ export function editDataOf(arms: ArmRows): EditData {
     collab: of<CollabRow>("collab"),
     creatorX: one<XRow>("x"),
     softwareLabels: of<{ v: string }>("sw").map((r) => r.v),
+    softwareLabelsTruncated: of<{ truncated: number }>("sw_overflow").length > 0,
   };
 }
