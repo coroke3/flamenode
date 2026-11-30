@@ -81,12 +81,16 @@ async function read<T>(fetchFn: FetchLike, target: string, signal?: AbortSignal)
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: { accept: "application/json" },
       signal,
     });
   } catch {
     return { status: "unavailable" };
   }
+  // Defense in depth for FetchLike adapters: a followed redirect is never
+  // accepted as the response for the requested personal API endpoint.
+  if (res.redirected) return { status: "unavailable" };
   if (res.status === 401) return { status: "anonymous" };
   if (res.status === 403) return { status: "banned" };
   if (res.status !== 200) return { status: "unavailable" };

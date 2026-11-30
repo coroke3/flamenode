@@ -18,6 +18,36 @@ function respond(status, data, mime = "application/json; charset=UTF-8", redirec
   return { status, redirected, headers: { get: name => name === "content-type" ? mime : null }, json: async () => data };
 }
 
+test("MIG-0716 U01b: shared personal GETs reject HTTP redirects without changing successful reads", async () => {
+  const cases = [
+    { name: "getSession", payload: { user: user() }, call: api => api.getSession() },
+    { name: "getDashboard", payload: {}, call: api => api.getDashboard() },
+    { name: "getLibrary", payload: {}, call: api => api.getLibrary({}) },
+    { name: "getSettings", payload: {}, call: api => api.getSettings({}) },
+    { name: "getOnboarding", payload: {}, call: api => api.getOnboarding() },
+    { name: "getEntryIndex", payload: valid(), call: api => api.getEntryIndex() },
+  ];
+  for (const item of cases) {
+    let successfulInit;
+    const successfulApi = createPersonalApi(async (_target, init) => {
+      successfulInit = init;
+      return respond(200, item.payload);
+    });
+    assert.equal((await item.call(successfulApi)).status, "ok", item.name + " success");
+    assert.equal(successfulInit?.redirect, "error", item.name + " must forbid redirects");
+
+    let redirectCalls = 0;
+    const redirectedApi = createPersonalApi(async (_target, init) => {
+      redirectCalls++;
+      assert.equal(init.redirect, "error", item.name + " redirect mode");
+      // A schema-shaped final body must not turn a followed redirect into API success.
+      return respond(200, item.payload, "application/json; charset=UTF-8", true);
+    });
+    assert.deepEqual(await item.call(redirectedApi), { status: "unavailable" }, item.name + " redirected");
+    assert.equal(redirectCalls, 1, item.name + " request count");
+  }
+});
+
 test("U01: the entry index is a same-origin, no-store GET with a validated DTO", async () => {
   const calls = [];
   const payload = valid();
