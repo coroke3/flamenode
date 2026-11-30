@@ -2149,6 +2149,246 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("S3 #725: tied-edge outer wire overflow retains complete fitting receipts only", async () => {
+    for (const direction of ["forward", "backward"]) {
+      for (const selectedWide of [false, true]) {
+        const a = world();
+        const b = world();
+        const edgeId = direction === "forward" ? "tie_B" : "tie_a";
+        const otherEdge = direction === "forward" ? "tie_A" : "tie_b";
+        const wideId = selectedWide ? "tie_Z" : direction === "forward" ? "tie_AZ" : "tie_az";
+        const primaryId = direction === "forward" ? "tie_z" : "tie_0";
+        for (const w of [a, b]) {
+          w.sqlite.prepare("UPDATE events SET title = ? WHERE id = 'ev1'").run("\\".repeat(4096));
+          const group = {
+            event_id: "ev1", start_time: NOW_SEC + 1100, sort_order: 0,
+            status: "reserved", reserved_by_user_id: "u_owner", x_user_id: "x_owner",
+            reserved_x_id_snapshot: "x_owner", reservation_group_id: "legacy_tied_group",
+            display_name: "\\".repeat(512), slot_label: "\\".repeat(2048), updated_at: 100, version: 1,
+          };
+          const ids = direction === "forward" ? ["tie_A", "tie_B", "tie_a"] : ["tie_A", "tie_a", "tie_b"];
+          for (const id of ids) insert(w.sqlite, "slots", { ...group, id });
+          for (const id of [primaryId, wideId]) {
+            insert(w.sqlite, "slots", {
+              id, event_id: "ev1", start_time: NOW_SEC + 1100, sort_order: 0,
+              status: "available", slot_label: "\\".repeat(2048), updated_at: 100, version: 1,
+            });
+          }
+        }
+        const token = "s3-tied-partial-wire";
+        insert(b.sqlite, "session", {
+          sessionToken: token, userId: "u_owner", expires: NOW_SEC * 1000 + 60000,
+        });
+        const args = { eventId: "ev1", slot_id: "tie_A", direction };
+        const thawA = freeze();
+        let expected;
+        try { expected = await runCurrent(a, "u_owner", "extend", args); }
+        finally { thawA(); }
+        let snapshotReads = 0;
+        let fallbackReads = 0;
+        const prepare = b.d1.prepare.bind(b.d1);
+        b.d1.prepare = sql => {
+          const stmt = prepare(sql);
+          const isSnapshot = sql.includes("alternate_neighbors AS MATERIALIZED");
+          const isFallback = sql.includes("WITH fallback_edge");
+          if (!isSnapshot && !isFallback) return stmt;
+          const bind = stmt.bind.bind(stmt);
+          stmt.bind = (...values) => {
+            assert.equal(values.length, isSnapshot ? 6 : 4);
+            const bound = bind(...values);
+            const first = bound.first.bind(bound);
+            bound.first = async () => {
+              const row = await first();
+              assert.equal(row.invalid_snapshot, 0);
+              assert.ok(Buffer.byteLength(JSON.stringify(row), "utf8") < 64 * 1024);
+              if (isFallback) {
+                fallbackReads++;
+                assert.equal(JSON.parse(row.neighbor_json).id, wideId);
+                return row;
+              }
+              snapshotReads++;
+              assert.deepEqual(JSON.parse(row.alternate_neighbors_json), [{
+                edge_id: selectedWide ? otherEdge : edgeId, neighbor: null, unavailable_neighbor: 1,
+              }], "the small complete receipt fits; the wide candidate is omitted, never truncated");
+              const wide = b.sqlite.prepare("SELECT * FROM slots WHERE id = ?").get(wideId);
+              const prior = [
+                { edge_id: selectedWide ? edgeId : otherEdge, neighbor: wide },
+                { edge_id: selectedWide ? otherEdge : edgeId, neighbor: null, unavailable_neighbor: 1 },
+              ];
+              const mandatoryBytes = Object.entries(row)
+                .filter(([key]) => key !== "alternate_neighbors_json" && key !== "invalid_snapshot")
+                .reduce((sum, [, value]) => sum + Buffer.byteLength(JSON.stringify(value), "utf8"), 0);
+              assert.ok(Buffer.byteLength(JSON.stringify(prior), "utf8") + 1 < 20 * 1024,
+                "the original inner optional array fits");
+              assert.ok(mandatoryBytes <= 58 * 1024, "mandatory row remains valid");
+              assert.ok(mandatoryBytes + Buffer.byteLength(JSON.stringify(JSON.stringify(prior)), "utf8") > 58 * 1024,
+                "the original complete optional array would be omitted by the outer budget");
+              return row;
+            };
+            return bound;
+          };
+          return stmt;
+        };
+        const reads = b.d1.stats.reads;
+        const batches = b.d1.stats.batches;
+        const thawB = freeze();
+        try {
+          const response = await app.request(SITE + "/api/events/ev1/slots/tie_A/extend", {
+            method: "POST",
+            headers: { Origin: SITE, cookie: "__Secure-authjs.session-token=" + token, "content-type": "application/json" },
+            body: JSON.stringify({ direction }),
+          }, { DB: b.d1, NEXT_PUBLIC_SITE_URL: SITE });
+          const result = await response.json();
+          assert.equal(expected.result.ok, selectedWide);
+          assert.equal(response.status, selectedWide ? 200 : 409);
+          assert.equal(response.headers.get("cache-control"), "private, no-store");
+          assert.deepEqual(result, expected.result);
+          assert.deepEqual(state(b), state(a));
+          assert.equal(snapshotReads, 1);
+          assert.equal(fallbackReads, selectedWide ? 1 : 0);
+          assert.equal(b.d1.stats.reads - reads, selectedWide ? 4 : 3);
+          assert.equal(b.d1.stats.batches - batches, selectedWide ? 1 : 0);
+        } finally {
+          thawB();
+          a.sqlite.close();
+          b.sqlite.close();
+        }
+      }
+    }
+  });
+
+  test("S3 #725: tied-edge inner JSON overflow retains complete bounded receipts", async () => {
+    for (const direction of ["forward", "backward"]) {
+      for (const selectedWide of [false, true]) {
+        const a = world();
+        const b = world();
+        const forward = direction === "forward";
+        const letters = (forward ? "ABCDEFG" : "abcdefg").split("");
+        const selected = forward ? "G" : "a";
+        const marker = selectedWide ? (forward ? "A" : "g") : selected;
+        const primary = forward ? "tie_a" : "tie_A";
+        const externalId = (letter) => forward ? "tie_" + letter + "0" :
+          letter === "a" ? "tie_Z" : "tie_" + String.fromCharCode(letter.charCodeAt(0) - 1) + "0";
+        const expectedItems = [];
+        for (const w of [a, b]) {
+          w.sqlite.prepare("UPDATE events SET max_slots_per_video = 20 WHERE id = 'ev1'").run();
+          const group = {
+            event_id: "ev1", start_time: NOW_SEC + 1100, sort_order: 0,
+            status: "reserved", reserved_by_user_id: "u_owner", x_user_id: "x_owner",
+            reserved_x_id_snapshot: "x_owner", reservation_group_id: "legacy_inner_overflow",
+            display_name: "Legacy", updated_at: 100, version: 1,
+          };
+          for (const id of [primary, ...letters.map(letter => "tie_" + letter)]) {
+            insert(w.sqlite, "slots", { ...group, id, slot_label: id });
+          }
+          for (const letter of letters) {
+            const edgeId = "tie_" + letter;
+            if (letter === marker) {
+              if (w === b) expectedItems.push({ edge_id: edgeId, neighbor: null, unavailable_neighbor: 1 });
+              continue;
+            }
+            const occupied = letter === selected;
+            const row = {
+              id: externalId(letter), event_id: "ev1", start_time: NOW_SEC + 1100, sort_order: 0,
+              status: occupied ? "reserved" : "available", slot_label: "\\".repeat(occupied ? 2048 : 1900),
+              reserved_by_user_id: occupied ? "u_other" : null,
+              x_user_id: occupied ? "x_other" : null,
+              reserved_x_id_snapshot: occupied ? "x_other" : null,
+              display_name: occupied ? "Other" : null,
+              reservation_group_id: null, video_id: null, updated_at: 100, version: 1,
+            };
+            insert(w.sqlite, "slots", row);
+            if (w === b) {
+              // The full projected row has the same fields as SLOT_COLUMNS.
+              expectedItems.push({ edge_id: edgeId, neighbor: row });
+            }
+          }
+        }
+        const selectedEdgeId = "tie_" + selected;
+        const markerEdgeId = "tie_" + marker;
+        const fullInnerBytes = expectedItems.reduce((sum, item) =>
+          sum + Buffer.byteLength(JSON.stringify(item), "utf8") + 1, 2);
+        assert.ok(fullInnerBytes > 20 * 1024, "former inner aggregate necessarily overflowed");
+        const token = "s3-tied-inner-overflow";
+        insert(b.sqlite, "session", {
+          sessionToken: token, userId: "u_owner", expires: NOW_SEC * 1000 + 60000,
+        });
+        const args = { eventId: "ev1", slot_id: "tie_A", direction };
+        const thawA = freeze();
+        let expected;
+        try { expected = await runCurrent(a, "u_owner", "extend", args); }
+        finally { thawA(); }
+        let snapshotReads = 0;
+        let fallbackReads = 0;
+        const prepare = b.d1.prepare.bind(b.d1);
+        b.d1.prepare = sql => {
+          const stmt = prepare(sql);
+          const isSnapshot = sql.includes("alternate_neighbors AS MATERIALIZED");
+          const isFallback = sql.includes("WITH fallback_edge");
+          if (!isSnapshot && !isFallback) return stmt;
+          const bind = stmt.bind.bind(stmt);
+          stmt.bind = (...values) => {
+            assert.equal(values.length, isSnapshot ? 6 : 4);
+            const bound = bind(...values);
+            const first = bound.first.bind(bound);
+            bound.first = async () => {
+              const row = await first();
+              assert.equal(row.invalid_snapshot, 0);
+              assert.ok(Buffer.byteLength(JSON.stringify(row), "utf8") < 64 * 1024);
+              if (isFallback) {
+                fallbackReads++;
+                const neighbor = JSON.parse(row.neighbor_json);
+                assert.equal(neighbor.id, externalId(selected));
+                assert.equal(neighbor.status, "reserved");
+                return row;
+              }
+              snapshotReads++;
+              assert.ok(row.alternate_neighbors_json);
+              assert.ok(Buffer.byteLength(row.alternate_neighbors_json, "utf8") <= 20 * 1024);
+              const retained = JSON.parse(row.alternate_neighbors_json);
+              assert.ok(retained.length > 1 && retained.length < expectedItems.length);
+              assert.equal(new Set(retained.map(item => item.edge_id)).size, retained.length);
+              for (const item of retained) {
+                assert.deepEqual(item, expectedItems.find(expected => expected.edge_id === item.edge_id),
+                  "every retained item is complete and equals the original neighbor projection");
+              }
+              assert.ok(retained.some(item => item.edge_id === markerEdgeId && item.unavailable_neighbor === 1));
+              assert.equal(retained.some(item => item.edge_id === selectedEdgeId), !selectedWide);
+              return row;
+            };
+            return bound;
+          };
+          return stmt;
+        };
+        const before = state(b);
+        const reads = b.d1.stats.reads;
+        const batches = b.d1.stats.batches;
+        const thawB = freeze();
+        try {
+          const response = await app.request(SITE + "/api/events/ev1/slots/tie_A/extend", {
+            method: "POST",
+            headers: { Origin: SITE, cookie: "__Secure-authjs.session-token=" + token, "content-type": "application/json" },
+            body: JSON.stringify({ direction }),
+          }, { DB: b.d1, NEXT_PUBLIC_SITE_URL: SITE });
+          assert.equal(expected.result.ok, false);
+          assert.equal(response.status, 409);
+          assert.equal(response.headers.get("cache-control"), "private, no-store");
+          assert.deepEqual(await response.json(), expected.result);
+          assert.deepEqual(state(b), before);
+          assert.deepEqual(state(b), state(a));
+          assert.equal(snapshotReads, 1);
+          assert.equal(fallbackReads, selectedWide ? 1 : 0);
+          assert.equal(b.d1.stats.reads - reads, selectedWide ? 4 : 3);
+          assert.equal(b.d1.stats.batches - batches, 0);
+        } finally {
+          thawB();
+          a.sqlite.close();
+          b.sqlite.close();
+        }
+      }
+    }
+  });
+
   test("SEC #716: tied-edge invalid candidate is bounded before mutation, including fallback", async () => {
     for (const direction of ["forward", "backward"]) {
       for (const [label, omitAlternates] of [

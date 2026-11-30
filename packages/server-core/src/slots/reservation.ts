@@ -155,6 +155,7 @@ function boundedFirstD1SnapshotSql(
   query: string,
   fields: readonly string[],
   optionalField?: string,
+  packOptionalNeighborArray = false,
 ): string {
   const items = fields.map(field => `p."${field}"`);
   const total = items.map(item =>
@@ -163,10 +164,16 @@ function boundedFirstD1SnapshotSql(
     `CASE WHEN sz."bytes" > ${MAX_FIRST_D1_SNAPSHOT_BYTES} THEN NULL ELSE ${items[index]} END AS "${field}"`,
   ).join(", ");
   // An optional optimization must not make an otherwise valid mandatory
-  // snapshot fail the transport budget. Keep its value only if both fit.
+  // snapshot fail the transport budget. The normal fitting path is unchanged.
+  // For extend only, its already bounded optional array can retain whole
+  // items on outer-wire overflow. A missing edge still takes the old fallback.
+  const overflow = packOptionalNeighborArray && optionalField !== undefined
+    ? packOptionalNeighborArraySql(`p."${optionalField}"`)
+    : "NULL";
   const optionalProjection = optionalField === undefined ? "" :
-    `, CASE WHEN sz."bytes" + length(CAST(json_quote(p."${optionalField}") AS BLOB))
-          > ${MAX_FIRST_D1_SNAPSHOT_BYTES} THEN NULL
+    `, CASE WHEN sz."bytes" > ${MAX_FIRST_D1_SNAPSHOT_BYTES} THEN NULL
+          WHEN sz."bytes" + length(CAST(json_quote(p."${optionalField}") AS BLOB))
+            > ${MAX_FIRST_D1_SNAPSHOT_BYTES} THEN ${overflow}
           ELSE p."${optionalField}" END AS "${optionalField}"`;
   return `WITH projected_snapshot AS MATERIALIZED (${query}),
     snapshot_bytes AS MATERIALIZED (
@@ -176,6 +183,35 @@ function boundedFirstD1SnapshotSql(
            CASE WHEN sz."bytes" > ${MAX_FIRST_D1_SNAPSHOT_BYTES}
              THEN 1 ELSE 0 END AS "invalid_snapshot"
     FROM projected_snapshot p CROSS JOIN snapshot_bytes sz`;
+}
+
+/**
+ * Overflow-only packing of the already <=20 KiB alternate-neighbor array.
+ * Keep complete validated items, never truncate a row or infer an absent
+ * neighbor from an omitted edge. Smallest escaped items first maximizes
+ * the number of retained edges within the existing outer wire budget.
+ * The four-byte allowance covers enclosing array brackets and string quotes;
+ * per-item quote cost minus one charges its escaped content and separator.
+ * Recheck the actual packed representation before projecting it.
+ */
+function packOptionalNeighborArraySql(arraySql: string): string {
+  return `(WITH candidate_items AS MATERIALIZED (
+    SELECT CAST(key AS INTEGER) AS ordinal, json(value) AS item
+    FROM json_each(${arraySql})
+  ), item_costs AS MATERIALIZED (
+    SELECT ordinal, item, length(CAST(json_quote(item) AS BLOB)) - 1 AS wire_bytes
+    FROM candidate_items
+  ), ranked_items AS MATERIALIZED (
+    SELECT ordinal, item,
+      SUM(wire_bytes) OVER (ORDER BY wire_bytes, ordinal
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS prefix_bytes
+    FROM item_costs
+  ), packed AS MATERIALIZED (
+    SELECT CASE WHEN COUNT(*) = 0 THEN NULL ELSE json_group_array(json(item)) END AS value
+    FROM ranked_items WHERE prefix_bytes + 4 <= ${MAX_FIRST_D1_SNAPSHOT_BYTES} - sz."bytes"
+  )
+  SELECT CASE WHEN sz."bytes" + length(CAST(json_quote(value) AS BLOB))
+        <= ${MAX_FIRST_D1_SNAPSHOT_BYTES} THEN value ELSE NULL END FROM packed)`;
 }
 
 function invalidSqlText(expr: string, bytes: number): string {
@@ -1188,7 +1224,8 @@ export async function extendSlotGroupCore(
       -- neighbor lookup uses SQLite binary order. Only equal-time/order
       -- group members can disagree with cte_edge. Project their corresponding
       -- SQL neighbors in this same snapshot, bounded by the existing group
-      -- JSON and outer wire limits. Omit the optional projection on overflow.
+      -- JSON and outer wire limits. On overflow retain only complete fitting
+      -- items; the selected edge still has a bounded fallback if omitted.
       (WITH alternate_neighbors AS MATERIALIZED (
         SELECT CASE WHEN ${invalidSqlText('g."id"', MAX_LEGACY_RECORD_ID_BYTES)}
                     THEN NULL ELSE g."id" END AS edge_id,
@@ -1227,9 +1264,32 @@ export async function extendSlotGroupCore(
       SELECT CASE
         WHEN NOT EXISTS (SELECT 1 FROM alternate_neighbors)
           OR EXISTS (SELECT 1 FROM alternate_neighbors WHERE edge_id IS NULL)
-          OR (SELECT COALESCE(SUM(length(CAST(item AS BLOB)) + 1), 0) + 2
-              FROM alternate_items) > ${MAX_SLOT_GROUP_JSON_BYTES}
         THEN NULL
+        WHEN (SELECT COALESCE(SUM(length(CAST(item AS BLOB)) + 1), 0) + 2
+              FROM alternate_items) > ${MAX_SLOT_GROUP_JSON_BYTES}
+        THEN (
+          -- The full aggregate would exceed its budget. Rank complete items
+          -- by their inner JSON bytes before aggregating a fitting prefix.
+          -- No oversized aggregate is materialized and no invalid edge is
+          -- silently removed from a mandatory group. The outer-wire guard
+          -- independently checks/optionally packs the resulting array.
+          WITH costs AS MATERIALIZED (
+            SELECT item, length(CAST(item AS BLOB)) + 1 AS item_bytes,
+                   json_extract(item, '$.edge_id') AS edge_id
+            FROM alternate_items
+          ), ranked AS MATERIALIZED (
+            SELECT item, SUM(item_bytes) OVER (
+              ORDER BY item_bytes, edge_id COLLATE BINARY
+              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS prefix_bytes
+            FROM costs
+          ), packed AS MATERIALIZED (
+            SELECT CASE WHEN COUNT(*) = 0 THEN NULL
+                        ELSE json_group_array(json(item)) END AS value
+            FROM ranked WHERE prefix_bytes + 2 <= ${MAX_SLOT_GROUP_JSON_BYTES}
+          )
+          SELECT CASE WHEN length(CAST(value AS BLOB)) <= ${MAX_SLOT_GROUP_JSON_BYTES}
+                      THEN value ELSE NULL END FROM packed
+        )
         ELSE (SELECT json_group_array(json(item)) FROM alternate_items)
       END) AS alternate_neighbors_json
   `;
@@ -1237,7 +1297,7 @@ export async function extendSlotGroupCore(
     .prepare(boundedFirstD1SnapshotSql(query, [
       "event_json", "anchor_json", "approved_x_json", "staff_json",
       "group_json", "cte_edge_id", "neighbor_json",
-    ], "alternate_neighbors_json"))
+    ], "alternate_neighbors_json", true))
     .bind(input.slotId, input.eventId, input.eventId, ctx.authUserId, input.eventId, ctx.authUserId)
     .first<{
       event_json: string | null;
@@ -1334,8 +1394,9 @@ export async function extendSlotGroupCore(
       unavailable_neighbor?: 1;
     }[]>(snapshot.alternate_neighbors_json, []);
     const alternate = alternatives.find((entry) => entry.edge_id === edge.id);
-    // A present null neighbor is authoritative. If the optional projection
-    // did not fit, retain CURRENT's lookup rather than change valid behavior.
+    // A present null neighbor is authoritative. An absent edge (whether
+    // the entire optional projection or just this item did not fit) must
+    // retain CURRENT's lookup, not infer that there is no neighbor.
     // The remaining fallback is still an S3 gate, not a budget waiver.
     if (alternate) {
       if (alternate.invalid_neighbor === 1) {
