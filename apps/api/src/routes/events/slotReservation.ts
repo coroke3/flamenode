@@ -21,6 +21,7 @@ import {
   mergeSlotGroupsCore,
   releaseSlotCore,
   reserveSlotCore,
+  slotReservePendingCountHintSql,
   type SlotMutationContext,
   type SlotMutationOutcome,
 } from "@flamenode/server-core/slots/reservation";
@@ -37,6 +38,9 @@ import {
   MAX_ADMIN_JSON_BODY_BYTES,
   readAdminJsonBody,
 } from "../admin/body.ts";
+
+// Route-local request variable; no shared env/middleware ownership change.
+type SlotRequestContext = Context<AppEnv & { Variables: { slotPendingCountHint: string | null } }>;
 
 const GENERIC_FAILURE_MESSAGE =
   "枠の状態が変更されたか、安全な保存を完了できませんでした。画面を更新してもう一度お試しください。";
@@ -133,6 +137,7 @@ function buildSlotWriteGateSql(feature: WriteFeatureKey): string {
    CASE WHEN ${invalidGateTextSql('settings."operation_mode"', 128)} THEN 1 ELSE 0 END AS invalid_operation_mode,
    ${featureListStateSql('settings."disabled_features_json"', feature)} AS disabled_feature_state,
    CASE WHEN ${SLOT_GATE_INVALID_AUDIT_SQL} THEN 1 ELSE 0 END AS invalid_audit_settings,
+   ${feature === "reserve_slot" ? slotReservePendingCountHintSql() : "NULL"} AS pending_count_hint,
    ${boundedGateNumberSql('u."is_tos_accepted"')} AS is_tos_accepted,
    CASE WHEN u."is_tos_accepted" = 1
          AND (SELECT "published_at" FROM required_major) IS NOT NULL
@@ -179,6 +184,7 @@ type SlotWriteGateRow = ActorSnapshotRow & AuditSettingsRow & {
   invalid_operation_mode: number;
   disabled_feature_state: number;
   invalid_audit_settings: number;
+  pending_count_hint: string | null;
   is_tos_accepted: number | null;
   terms_reaccept_required: number | null;
   settings_id: string | null;
@@ -251,6 +257,9 @@ function slotCombinedWriteGuard(feature: WriteFeatureKey): MiddlewareHandler<App
       if (row.invalid_actor_snapshot === 1 || row.invalid_audit_settings === 1) {
         return writeGuardDenyResponse(c, "db_unavailable", 503);
       }
+      // Never authorize or deny from this advisory hint; the core checks the
+      // full later operation snapshot, including malformed/overflow sentinels.
+      (c as SlotRequestContext).set("slotPendingCountHint", row.pending_count_hint ?? null);
       c.set("auditSettings", mapAuditSettings(row));
       c.set("actorSnapshotJsonById", {
         [user!.id]: JSON.stringify(actorSnapshotFromRow(row)),
@@ -326,6 +335,7 @@ function mutationContext(c: Context<AppEnv>): SlotMutationContext {
     userRole: user.role ?? null,
     siteUrl: c.env.NEXT_PUBLIC_SITE_URL,
     preloaded: auditPreloaded(c),
+    pendingCountHint: (c as SlotRequestContext).get("slotPendingCountHint") ?? null,
   };
 }
 

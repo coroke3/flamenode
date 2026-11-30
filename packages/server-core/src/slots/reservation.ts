@@ -64,6 +64,8 @@ export type SlotMutationContext = {
   userRole: string | null;
   siteUrl: string | null | undefined;
   preloaded?: PreloadedAuditContext;
+  /** Optional request-local optimization only; never identity authority. */
+  pendingCountHint?: string | null;
 };
 
 export type SlotMutationOutcome = {
@@ -663,6 +665,30 @@ function pendingReservationCountKeySql(expr: string): string {
   return normalize(normalize(expr));
 }
 
+
+/**
+ * One bounded raw pending-ID hint in the existing reserve admission read.
+ * The full operation snapshot still resolves the authoritative identity.
+ * Share the same legacy bounds and eligibility/order as pending_list.
+ */
+export function slotReservePendingCountHintSql(): string {
+  const types = SLOT_RESERVATION_X_REQUEST_TYPES.map(type => `'${type}'`).join(", ");
+  return `(WITH pending_hint_rows AS MATERIALIZED (
+    SELECT CASE WHEN ${invalidLegacyXIdSql('r."requested_x_id"')}
+      THEN NULL ELSE r."requested_x_id" END AS raw,
+      r."requested_at" AS requested_at, r."id" AS id
+    FROM "x_identity_requests" r
+    WHERE r."requested_by_auth_user_id" = u."id"
+      AND r."status" = 'pending' AND r."request_type" IN (${types})
+      AND r."requested_x_id" IS NOT NULL
+    ORDER BY r."requested_at" DESC, r."id" DESC
+    LIMIT ${MAX_PENDING_RESERVATION_REQUESTS + 1}
+  )
+  SELECT h.raw FROM pending_hint_rows h
+  WHERE h.raw IS NOT NULL AND ${pendingReservationCountKeySql("h.raw")} <> ''
+  ORDER BY h.requested_at DESC, h.id DESC LIMIT 1)`;
+}
+
 type ReserveSnapshotRow = {
   event_json: string | null;
   anchor_json: string | null;
@@ -679,10 +705,13 @@ type ReserveSnapshotRow = {
 
 async function loadReserveSnapshot(
   rawDb: SlotD1Like,
-  args: { eventId: string; slotId: string; userId: string; activeXId: string | null; neighborLimit: number },
+  args: { eventId: string; slotId: string; userId: string; activeXId: string | null; neighborLimit: number; pendingCountHint?: string | null },
 ): Promise<ReserveSnapshotRow | null> {
   const types = SLOT_RESERVATION_X_REQUEST_TYPES;
   const activeCountKey = normalizeXId(normalizeXId(args.activeXId));
+  const rawHint = typeof args.pendingCountHint === "string" &&
+    !invalidArrayIdentity([args.pendingCountHint]) ? args.pendingCountHint : null;
+  const hintCountKey = normalizeXId(normalizeXId(rawHint));
   const neighborRowsSql = `
         SELECT ${SLOT_COLUMNS.map((c) => `s."${c}"`).join(", ")}
         FROM "slots" s, anchor a
@@ -722,8 +751,14 @@ async function loadReserveSnapshot(
       SELECT DISTINCT ${pendingReservationCountKeySql('"requested_x_id"')} AS "xid"
       FROM pending_list
     ),
+    pending_hint(raw, xid) AS (VALUES (?, ?)),
     single_pending AS (
-      SELECT CASE WHEN COUNT(*) = 1 THEN MIN("xid") ELSE NULL END AS "xid"
+      SELECT CASE
+        WHEN (SELECT xid FROM pending_hint) <> ''
+          AND EXISTS (SELECT 1 FROM pending_list
+            WHERE CAST("requested_x_id" AS BLOB) = CAST((SELECT raw FROM pending_hint) AS BLOB))
+          THEN (SELECT xid FROM pending_hint)
+        WHEN COUNT(*) = 1 THEN MIN("xid") ELSE NULL END AS "xid"
       FROM pending_count_keys WHERE "xid" <> ''
     )
     SELECT
@@ -767,6 +802,8 @@ async function loadReserveSnapshot(
       args.eventId,
       args.userId,
       ...types,
+      rawHint,
+      hintCountKey,
       args.userId,
       args.userId,
       args.eventId,
@@ -799,6 +836,7 @@ export async function reserveSlotCore(
     userId: ctx.authUserId,
     activeXId: ctx.activeXId,
     neighborLimit: Math.max(0, input.consecutive_count - 1),
+    pendingCountHint: ctx.pendingCountHint,
   });
   if (!snapshot || invalidJsonSnapshot(snapshot)) {
     return failOutcome(503, GENERIC_MUTATION_ERROR_MESSAGE);
@@ -893,9 +931,10 @@ export async function reserveSlotCore(
     : normalizeSlotReservationLimit(event.max_slot_reservation_groups_per_xid);
   let callerQueryCount = CALLER_PRE_READS_WITH_SESSION;
   if (xidReservationLimit > 0 && identity.snapshotXId) {
-    // Match loadLogicalReservationCountForXId's final JS normalization
-    // exactly. The SQL pending key may differ for non-ASCII case folding;
-    // never use a count for a different key or change the stored identity.
+    // The prior gate's raw hint is only a count optimization. Reuse it
+    // (or the existing SQL-derived count) only when the authoritative
+    // operation snapshot's final JS-normalized key matches exactly.
+    // Preserve the fallback if the pending identity changes concurrently.
     const countKey = normalizeXId(identity.snapshotXId);
     const activeCountKey = normalizeXId(normalizeXId(ctx.activeXId));
     let currentReservations: number;

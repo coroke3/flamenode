@@ -1780,7 +1780,12 @@ if (runUnderRootTsx(import.meta.url)) {
       ["\t@@X_Pend\u3000", "x_pend", true, 3],
       ["@ \t@X_Pend", "x_pend", true, 3],
       ["\t@@X_Pend\u3000", "x_pend", false, 3],
-      ["\u00c4Pend", "\u00e4pend", true, 4],
+      ["\u00c4Pend", "\u00e4pend", true, 3],
+      ["\u00c4Pend", "\u00e4pend", false, 3],
+      ["\u0130D", "i\u0307d", true, 3],
+      ["\u212aELVIN", "kelvin", true, 3],
+      ["\u039f\u03a3", "\u03bf\u03c2", true, 3],
+      ["\u{10400}", "\u{10428}", true, 3],
     ]) {
       const a = world();
       const b = world();
@@ -1828,11 +1833,59 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.deepEqual(result, expected.result);
         if (occupied) assert.match(result.message, /最大1件まで枠を確保できます/);
         assert.deepEqual(state(b), state(a), "CURRENT slot/audit/outbox/queue parity");
-        // Non-ASCII case folding mismatch remains a known S3 blocker.
+        // The gate hint uses native JS case folding, and is reused only when
+        // the later operation snapshot proves the same exact count key.
         assert.equal(b.d1.stats.reads - reads, expectedReads, JSON.stringify(raw));
         assert.equal(b.d1.stats.batches - batches, occupied ? 0 : 1);
       } finally {
         thawB();
+      }
+    }
+  });
+
+  test("S3 #725: a changed pending identity never reuses a stale gate count", async () => {
+    for (const [nextRaw, nextKey, expectedReads] of [
+      ["@X_Pend", "x_pend", 3],
+      ["\u039f\u03a3", "\u03bf\u03c2", 4],
+    ]) {
+      const w = world();
+      const thaw = freeze();
+      try {
+        w.sqlite.prepare("UPDATE user SET active_x_user_id = NULL WHERE id = 'u_pend'").run();
+        w.sqlite.prepare("UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'").run("\u00c4Pend");
+        w.sqlite.prepare(
+          "UPDATE slots SET status = 'reserved', reserved_by_user_id = 'u_pend', " +
+          "x_user_id = NULL, reserved_x_id_snapshot = ?, display_name = 'New identity', " +
+          "version = version + 1 WHERE id = 'lim_1'",
+        ).run(nextKey);
+        const token = "s3-pending-hint-race";
+        insert(w.sqlite, "session", {
+          sessionToken: token, userId: "u_pend", expires: NOW_SEC * 1000 + 60000,
+        });
+        const fired = afterFirstRead(w, (sql) => sql.includes("slot_combined_write_gate"), (sqlite) => {
+          sqlite.prepare("UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'").run(nextRaw);
+        });
+        const before = state(w);
+        const response = await app.request(SITE + "/api/events/ev_limit/slots/lim_2/reserve", {
+          method: "POST",
+          headers: {
+            Origin: SITE, cookie: "__Secure-authjs.session-token=" + token,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ display_name: "Must not reserve", consecutive_count: 1 }),
+        }, { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE });
+        const result = await response.json();
+        assert.equal(fired(), true);
+        assert.equal(response.status, 409);
+        assert.equal(result.ok, false);
+        assert.match(result.message, /最大1件まで枠を確保できます/);
+        assert.equal(response.headers.get("cache-control"), "private, no-store");
+        assert.equal(w.d1.stats.reads, expectedReads);
+        assert.equal(w.d1.stats.batches, 0);
+        assert.deepEqual(state(w), before);
+      } finally {
+        thaw();
+        w.sqlite.close();
       }
     }
   });
