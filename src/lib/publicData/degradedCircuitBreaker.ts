@@ -55,7 +55,8 @@ let circuitRevision = 0;
 // OPEN recovery is isolate-local. A valid intervening miss invalidates an
 // earned close without invalidating the independently acknowledged miss counter.
 let recoveryMissRevision = 0;
-let openSince = 0;
+// A token identifies the active OPEN generation without relying on wall-clock ordering.
+let openGenerationRevision = 0;
 
 let localCircuitState: {
   open: boolean;
@@ -71,7 +72,9 @@ let localCircuitState: {
 
 function markCircuitOpen(nowMs: number, preserveHits = false): void {
   circuitRevision += 1;
-  if (!localCircuitState.open || nowMs >= localCircuitState.openUntil) openSince = nowMs;
+  if (!localCircuitState.open || nowMs >= localCircuitState.openUntil) {
+    openGenerationRevision += 1;
+  }
   localCircuitState.open = true;
   localCircuitState.openUntil = nowMs + DEGRADED_CIRCUIT_OPEN_TTL_SEC * 1_000;
   if (!preserveHits) localCircuitState.hitStreak = 0;
@@ -80,7 +83,6 @@ function markCircuitOpen(nowMs: number, preserveHits = false): void {
 function markCircuitClosed(nowMs: number): void {
   circuitRevision += 1;
   localCircuitState.open = false;
-  openSince = 0;
   localCircuitState.openUntil = 0;
   localCircuitState.hitStreak = 0;
   localCircuitState.lastKvProbeAt = nowMs;
@@ -468,6 +470,7 @@ export async function isDegradedD1CircuitOpen(): Promise<boolean> {
 /** R2 静的 JSON miss を記録し、閾値超過時にサーキットを open にする（配信安全装置。無料枠 CostGuard ではない）。 */
 export async function recordDegradedCircuitR2Miss(
   nowMs: number = Date.now(),
+  observedOpenGeneration: number | null = localCircuitState.open ? openGenerationRevision : null,
 ): Promise<void> {
   const kv = getOperationModeKv();
   if (!kv) return;
@@ -476,11 +479,13 @@ export async function recordDegradedCircuitR2Miss(
     // A queued waitUntil callback can arrive after its observation window.
     // Expire it rather than replacing a newer bucket or reviving old counts.
     if (bucket !== currentDegradedCircuitMinuteBucket(Date.now())) return;
-    if (localCircuitState.open && nowMs >= openSince &&
+    if (localCircuitState.open && observedOpenGeneration !== null &&
+      observedOpenGeneration === openGenerationRevision &&
       nowMs < localCircuitState.openUntil &&
       (Date.now() < localCircuitState.openUntil || openRepairInFlight)) {
-      // Reset before any await, even when no counter flush is due. A delayed
-      // observation predating the current local OPEN cannot break its streak.
+      // Reset before any await, even when no counter flush is due. The token
+      // must still identify this active OPEN generation; wall-clock regressions
+      // must not make a fresh miss look stale.
       localCircuitState.hitStreak = 0;
       recoveryMissRevision += 1;
     } else if (!localCircuitState.open && hitCloseInFlight &&
@@ -552,7 +557,8 @@ export async function recordDegradedCircuitR2Miss(
 export function recordDegradedCircuitR2MissBestEffort(
   nowMs: number = Date.now(),
 ): void {
-  scheduleCircuitBookkeeping(() => recordDegradedCircuitR2Miss(nowMs));
+  const observedOpenGeneration = localCircuitState.open ? openGenerationRevision : null;
+  scheduleCircuitBookkeeping(() => recordDegradedCircuitR2Miss(nowMs, observedOpenGeneration));
 }
 
 /** Schedule hit bookkeeping beyond the request lifetime when available. */
@@ -572,7 +578,7 @@ export function resetDegradedCircuitBookkeepingForTests(): void {
   hitCloseInFlight = false;
   circuitRevision = 0;
   recoveryMissRevision = 0;
-  openSince = 0;
+  openGenerationRevision = 0;
   localCircuitState = {
     open: false,
     openUntil: 0,

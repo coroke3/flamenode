@@ -15,11 +15,13 @@ function runtime(getOperationModeKv, Date, setTimeout, console) {
   return runInNewContext(program + `
     ;({
       miss: recordDegradedCircuitR2Miss,
+      missWithGeneration: (nowMs, generation) => recordDegradedCircuitR2Miss(nowMs, generation),
       hit: recordDegradedCircuitR2Hit,
       isOpen: isDegradedD1CircuitOpen,
       seed: s => { missAccumulator = s; },
       snapshot: () => ({ pending: missAccumulator?.pending, open: localCircuitState.open,
-        openUntil: localCircuitState.openUntil,
+        openUntil: localCircuitState.openUntil, hitStreak: localCircuitState.hitStreak,
+        openGeneration: localCircuitState.open ? openGenerationRevision : null,
         known: openMarkerKnown, stage: openRepair?.stage ?? null, inflight: openRepairInFlight,
         revision: circuitRevision, closeInFlight: hitCloseInFlight }),
     })
@@ -176,6 +178,41 @@ function registerTests(test, equal, runtime) {
       }
     }
   });
+  test("SEC-798: fresh OPEN miss resets recovery streak after wall-clock regression", async () => {
+    for (const elapsed of [-30000, -1, 0, 1]) {
+      const f = make();
+      await f.miss(f.now());
+      equal(f.snapshot().open, true, "OPEN baseline");
+      await f.hit(); await f.hit();
+      equal(f.snapshot().hitStreak, 2, "two hits before fresh miss");
+      const writesBefore = f.writes.length;
+      f.tick(elapsed);
+      await f.miss();
+      equal(f.snapshot().hitStreak, 0, "fresh miss resets the active OPEN generation");
+      await f.hit();
+      equal(f.snapshot().open, true, "one hit cannot close after the miss");
+      equal(f.snapshot().hitStreak, 1, "only the post-miss hit is counted");
+      equal(f.writes.length, writesBefore, "no close write after one post-miss hit");
+      equal(f.rateViolations.length, 0);
+    }
+  });
+
+  test("SEC-798: pre-OPEN observation token cannot reset a later OPEN generation", async () => {
+    const f = make();
+    f.tick(60001);
+    const observedGeneration = f.snapshot().openGeneration;
+    equal(observedGeneration, null);
+    f.seed({bucket: 2, observed: 19, pending: 0, lastFlushAt: -Infinity});
+    await f.miss(f.now());
+    equal(f.snapshot().open, true);
+    await f.hit(); await f.hit();
+    equal(f.snapshot().hitStreak, 2);
+    await f.missWithGeneration(f.now() - 1, observedGeneration);
+    equal(f.snapshot().hitStreak, 2, "a callback observed before OPEN cannot reset this generation");
+    equal(f.snapshot().open, true);
+    equal(f.rateViolations.length, 0);
+  });
+
   test("SEC-798: committed miss is never recredited when marker PUT fails", async () => {
     const f = make({fault:"marker"});
     await f.miss(f.now());

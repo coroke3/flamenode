@@ -23,9 +23,11 @@ test("degraded circuitはWorkers isolate globalへKV binding/Promise tailを保�
 test("best-effort bookkeepingはwaitUntil無しでdetached I/Oを開始しない", () => {
   assert.match(source, /function scheduleCircuitBookkeeping\(taskFactory: \(\) => Promise<void>\)/);
   assert.match(source, /if \(!waitUntil\) return/);
+  assert.match(source, /let openGenerationRevision = 0/);
+  assert.match(source, /const observedOpenGeneration = localCircuitState\.open \? openGenerationRevision : null/);
   assert.match(
     source,
-    /scheduleCircuitBookkeeping\(\(\) => recordDegradedCircuitR2Miss\(nowMs\)\)/,
+    /scheduleCircuitBookkeeping\(\(\) => recordDegradedCircuitR2Miss\(nowMs, observedOpenGeneration\)\)/,
   );
   assert.match(
     source,
