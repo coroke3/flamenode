@@ -15,6 +15,10 @@ const MAX_MEMBER_ID_JSON_GROUP_BYTES = 1_999_000; // 1,000 bytes below D1's 2,00
 // to at most six bytes. This keeps the worst-case receipt below D1's 50 MB cap.
 const MAX_FIRST_MEMBER_ID_BYTES = MAX_MEMBER_ID_JSON_CHUNK_BYTES * MAX_MEMBER_ID_JSON_CHUNKS;
 const MEMBER_ID_JSON_SLICE_CODE_UNITS = 8192;
+// Diagnostic hard rejection of raw projected scalar bytes above the documented
+// D1 result ceiling. This is NOT a proof that an admitted result fits its wire
+// envelope: escaping, malformed storage and provider metadata still need evidence.
+const MAX_FINAL_SNAPSHOT_RAW_BYTES = 50_000_000;
 
 interface SnapshotRow {
   k: number;
@@ -33,19 +37,33 @@ interface SnapshotRow {
 }
 
 const chosen = `chosen AS MATERIALIZED (
-  SELECT m.id,m.name,m.x_user_id,m.role,m.comment,m.order_index,m.can_edit,m.is_public_member
+  SELECT m.id,m.order_index
   FROM video_members m INNER JOIN videos v ON v.id=m.video_id
   WHERE m.video_id=(SELECT video_id FROM params) AND m.is_public_member=1
   ORDER BY m.order_index,m.id LIMIT ${MAX_VIDEO_MEMBERS + 1})`;
-const metadata = `SELECT 0 AS k,v.id,v.title AS name,v.youtube_video_id,v.collaboration_type,
+const snapshotProjections = [
+  `SELECT 0 AS k,v.id,v.title AS name,v.youtube_video_id,v.collaboration_type,
     NULL AS x_user_id,NULL AS role,NULL AS comment,NULL AS order_index,NULL AS can_edit,
     NULL AS is_public_member,NULL AS chapter_time,NULL AS note
-  FROM videos v WHERE v.id=(SELECT video_id FROM params)
-  UNION ALL
-  SELECT 1,id,name,NULL,NULL,x_user_id,role,comment,order_index,can_edit,is_public_member,NULL,NULL FROM chosen`;
-// The first receipt needs only decoded identities in SQL order. Keep raw order_index
-// solely in the internal sort; do not transfer arbitrary stored ordering values or
-// echo the video ID. The final statement owns all editable values.
+    FROM videos v WHERE v.id=(SELECT video_id FROM params)`,
+  `SELECT 1,m.id,m.name,NULL,NULL,m.x_user_id,m.role,m.comment,m.order_index,m.can_edit,m.is_public_member,NULL,NULL
+    FROM chosen INNER JOIN video_members m ON m.id=chosen.id WHERE 1=1`,
+  `SELECT 2,c.id,c.chapter_label,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,c.chapter_time,c.note
+    FROM video_chapters c WHERE c.video_id=(SELECT video_id FROM params)
+    AND EXISTS (SELECT 1 FROM videos WHERE id=(SELECT video_id FROM params))
+    AND (SELECT count(*) FROM chosen)<=${MAX_VIDEO_MEMBERS}
+    AND EXISTS (SELECT 1 FROM member_ids m
+      WHERE instr(c.id,CAST(m.id AS TEXT)||':member:')=1
+         OR instr(c.id,CAST(m.id AS TEXT)||':legacy:')=1)`,
+] as const;
+// All projected scalars (including numeric columns with noncanonical storage)
+// contribute to the raw-byte total, rather than just chapter notes or member IDs.
+const snapshotRawBytes = [
+  "k", "id", "name", "youtube_video_id", "collaboration_type", "x_user_id", "role", "comment",
+  "order_index", "can_edit", "is_public_member", "chapter_time", "note",
+].map(column => `COALESCE(length(CAST(${column} AS BLOB)),0)`).join(" + ");
+// The first receipt needs only decoded identities and ordering; avoid transferring
+// titles, notes and member metadata twice. The final statement owns all values.
 interface IdentityRow {
   k: number;
   id: string;
@@ -59,8 +77,7 @@ const firstSql = `WITH params AS (SELECT ? AS video_id), chosenIds AS MATERIALIZ
       COALESCE(SUM(length(CAST(id AS BLOB))),0) AS id_bytes
     FROM chosenIds
   )
-  SELECT k,id FROM (
-  SELECT 0 AS k,'' AS id,NULL AS order_index FROM videos v WHERE v.id=(SELECT video_id FROM params)
+  SELECT 0 AS k,v.id,NULL AS order_index FROM videos v WHERE v.id=(SELECT video_id FROM params)
   UNION ALL
   SELECT 1,chosenIds.id,chosenIds.order_index
   FROM chosenIds CROSS JOIN identityBudget
@@ -73,7 +90,7 @@ const firstSql = `WITH params AS (SELECT ? AS video_id), chosenIds AS MATERIALIZ
   SELECT 2 AS k,'' AS id,NULL AS order_index FROM identityBudget
   WHERE identityBudget.member_count <= ${MAX_VIDEO_MEMBERS}
     AND identityBudget.id_bytes > ${MAX_FIRST_MEMBER_ID_BYTES}
-  ) ORDER BY k,order_index,id`;
+  ORDER BY k,order_index,id`;
 // Re-read metadata and filter chapters against the final statement's materialized
 // membership rows. The first ordered identity receipt is compared below before any
 // response is returned; no unbounded member-ID JSON is sent as a D1 bind.
@@ -99,16 +116,25 @@ function finalSqlForMemberIds(groupChunkCounts: readonly number[]): string {
     "  SELECT CAST(member.value AS TEXT) AS id",
     "  FROM member_id_json_groups AS group_row, json_each(group_row.payload) AS member",
     "),",
-    chosen,
-    metadata,
+    chosen + ",",
+    "snapshotState AS MATERIALIZED (SELECT CASE",
+    "  WHEN NOT EXISTS (SELECT 1 FROM videos WHERE id=(SELECT video_id FROM params)) THEN 0",
+    "  WHEN (SELECT count(*) FROM chosen)>" + MAX_VIDEO_MEMBERS + " THEN 1 ELSE 2 END AS state),",
+    "snapshot AS NOT MATERIALIZED (",
+    snapshotProjections.map(sql => sql + " AND (SELECT state FROM snapshotState)=2").join("\nUNION ALL\n"),
+    "),",
+    "snapshotBudget AS MATERIALIZED (SELECT COALESCE(SUM(" + snapshotRawBytes + "),0) AS raw_bytes, COUNT(*) AS row_count FROM snapshot)",
+    // Gate each output arm separately. A cross join to the compound snapshot
+    // can otherwise materialize the wide payload before checking the budget.
+    snapshotProjections.map(sql => sql + " AND (SELECT state FROM snapshotState)=2" +
+      " AND (SELECT raw_bytes FROM snapshotBudget)<=" + MAX_FINAL_SNAPSHOT_RAW_BYTES).join("\nUNION ALL\n"),
     "UNION ALL",
-    "SELECT 2,c.id,c.chapter_label,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,c.chapter_time,c.note",
-    "FROM video_chapters c WHERE c.video_id=(SELECT video_id FROM params)",
-    "  AND EXISTS (SELECT 1 FROM videos WHERE id=(SELECT video_id FROM params))",
-    "  AND (SELECT count(*) FROM chosen)<=" + MAX_VIDEO_MEMBERS,
-    "  AND EXISTS (SELECT 1 FROM member_ids m",
-    "    WHERE instr(c.id,CAST(m.id AS TEXT)||':member:')=1",
-    "       OR instr(c.id,CAST(m.id AS TEXT)||':legacy:')=1)",
+    // Exactly one state receipt, including when no editable rows are returned.
+    // k=5 carries the complete SQL projection count in order_index; k=6 is missing video.
+    "SELECT CASE WHEN (SELECT state FROM snapshotState)=0 THEN 6 WHEN (SELECT state FROM snapshotState)=1 THEN 3",
+    " WHEN raw_bytes>" + MAX_FINAL_SNAPSHOT_RAW_BYTES + " THEN 4 ELSE 5 END,'',NULL,NULL,NULL,NULL,NULL,NULL,",
+    " CASE WHEN (SELECT state FROM snapshotState)=2 AND raw_bytes<=" + MAX_FINAL_SNAPSHOT_RAW_BYTES + " THEN row_count ELSE NULL END,",
+    " NULL,NULL,NULL,NULL FROM snapshotBudget",
     "ORDER BY k,order_index,chapter_time,id",
   ].join("\n");
 }
@@ -327,6 +353,22 @@ function formatMemberChapterTime(seconds: number): string {
   return `${minutes}:${secs.toString().padStart(2, "0")}`;
 }
 
+// The scalar state receipt and count are from the same statement as the data.
+// Missing or malformed receipts must never admit a partial replacement snapshot.
+function classifyFinalSnapshot(rows: readonly SnapshotRow[]): "missing" | "overflow" | "complete" {
+  if (rows.length === 1 && (rows[0]?.k === 3 || rows[0]?.k === 6)) return "missing";
+  if (rows.length === 1 && rows[0]?.k === 4) return "overflow";
+  const receipts = rows.filter(row => row.k === 5);
+  const count = receipts[0]?.order_index;
+  if (
+    receipts.length !== 1 || typeof count !== "number" || !Number.isSafeInteger(count) || count < 1 ||
+    count !== rows.length - 1 ||
+    rows.filter(row => row.k === 0).length !== 1 ||
+    rows.some(row => row.k !== 0 && row.k !== 1 && row.k !== 2 && row.k !== 5)
+  ) throw new Error("member_snapshot_receipt_invalid");
+  return "complete";
+}
+
 export const adminVideoMembersRoutes = new Hono<AppEnv>().get("/:id/members", async (c) => {
   const videoId = c.req.param("id");
   const db = c.env.DB;
@@ -342,9 +384,11 @@ export const adminVideoMembersRoutes = new Hono<AppEnv>().get("/:id/members", as
   const idsJsonGroups = memberIdsJsonGroups(ids);
   const finalSql = finalSqlForMemberIds(idsJsonGroups.map((group) => group.length));
   const { results: final } = await db.prepare(finalSql).bind(videoId, ...idsJsonGroups.flat()).all<SnapshotRow>();
-  const video = final.find(row => row.k === 0);
-  if (!video) return c.json({ error: "Not Found" }, 404);
+  const state = classifyFinalSnapshot(final);
+  if (state === "missing") return c.json({ error: "Not Found" }, 404);
+  if (state === "overflow") throw new Error("member_snapshot_raw_bytes_exceeded");
   if (final.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);
+  const video = final.find(row => row.k === 0)!;
   const finalIds = memberIds(final);
   if (ids.length !== finalIds.length || ids.some((id,i) => id !== finalIds[i])) {
     throw new Error("member_snapshot_changed");
