@@ -3,7 +3,7 @@ import type { AdminAuditDetailResponse } from "@flamenode/contracts";
 import { createAdminAuditApi, type AuditAuditApi } from "../../api/adminAudit.js";
 import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
-import { formatRelative } from "./adminFormat.js";
+import { formatUnix, formatRelative } from "./adminFormat.js";
 import { AuditRestoreForm } from "./AuditRestoreForm.js";
 import { AuditDiffGrid } from "./AuditDiffGrid.js";
 
@@ -19,15 +19,18 @@ const TARGET_LINKS:Record<string,(id:string)=>string> = {
   notification_outbox:()=>"/admin/notifications?status=failed",
   system_settings:()=>"/admin/cost-guard",
 };
-function dateJst(timestamp:number):string {
-  const date=new Date(timestamp*1000);
-  if(Number.isNaN(date.getTime()))return "-";
-  return new Intl.DateTimeFormat("ja-JP",{timeZone:"Asia/Tokyo",year:"numeric",month:"2-digit",day:"2-digit",
-    hour:"2-digit",minute:"2-digit",second:"2-digit"}).format(date);
-}
 function jsonPretty(raw:string|null):string {
   if(raw===null)return "(null)";
   try{return JSON.stringify(JSON.parse(raw),null,2)??raw;}catch{return raw;}
+}
+function actorSnapshotJson(raw:string|null):string|null {
+  if(!raw)return null;
+  try {
+    const value:unknown=JSON.parse(raw);
+    // CURRENT renders the parsed value only when it is truthy; malformed,
+    // null, false, zero and empty-string snapshots are omitted.
+    return value ? JSON.stringify(value,null,2)??null : null;
+  }catch{return null;}
 }
 function jsonKeys(raw:string|null):string[] {
   try { const value:unknown=JSON.parse(raw??"null");
@@ -97,13 +100,14 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
     ? TARGET_LINKS[row.table_name]?.(row.target_id) : undefined;
   const historyHref="/admin/audit?table="+encodeURIComponent(row.table_name)+"&record="+encodeURIComponent(row.target_id);
   const changedKeys=jsonKeys(row.changed_keys_json);
+  const actorSnapshot=actorSnapshotJson(row.actor_snapshot_json);
   return <>
-    <header className="fn-page-head"><h1>監査ログ {row.id}</h1><p>{dateJst(row.created_at)} ({formatRelative(row.created_at)})</p></header>
+    <header className="fn-page-head"><h1>監査ログ {row.id}</h1><p>{formatUnix(row.created_at)} ({formatRelative(row.created_at)})</p></header>
     <nav aria-label="同テーブル・同 target_id の前後遷移" className="fn-panel-actions">
       {detail.prev&&<a href={"/admin/audit/"+encodeURIComponent(detail.prev.id)}>
-        前 ({dateJst(detail.prev.created_at)})</a>}
+        前 ({formatUnix(detail.prev.created_at)})</a>}
       {detail.next&&<a href={"/admin/audit/"+encodeURIComponent(detail.next.id)}>
-        次 ({dateJst(detail.next.created_at)})</a>}
+        次 ({formatUnix(detail.next.created_at)})</a>}
       <a href={historyHref}>同じ target_id を一覧表示</a>
     </nav>
     <section className="fn-panel" aria-label="基本情報">
@@ -122,11 +126,11 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
       <Meta label="復元戦略" value={row.restore_strategy}/>
       <Meta label="retention_class" value={row.retention_class}/>
       <Meta label="payload_size_bytes" value={String(row.payload_size_bytes)}/>
-      {row.expires_at&&<Meta label="有効期限" value={dateJst(row.expires_at)+" ("+formatRelative(row.expires_at)+")"}/>}
+      {row.expires_at&&<Meta label="有効期限" value={formatUnix(row.expires_at)+" ("+formatRelative(row.expires_at)+")"}/>}
       {targetLink&&<Meta label="詳細ページ" value="開く" href={targetLink}/>}
     </section>
-    {row.actor_snapshot_json&&<section className="fn-panel"><h2>実行者スナップショット (当時)</h2>
-      <pre>{jsonPretty(row.actor_snapshot_json)}</pre></section>}
+    {actorSnapshot!==null&&<section className="fn-panel"><h2>実行者スナップショット (当時)</h2>
+      <pre>{actorSnapshot}</pre></section>}
     {changedKeys.length>0&&<section className="fn-panel"><h2>変更されたキー ({changedKeys.length})</h2>
       <ul>{changedKeys.map((key,i)=><li key={key+"-"+i}><code>{key}</code></li>)}</ul>
     </section>}

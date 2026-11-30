@@ -4,6 +4,7 @@ import { parseAuditChanges, AuditDiffGrid } from "../.test-dist/apps/ops/src/rou
 import { AuditDetailContent, AuditDiffDetail } from "../.test-dist/apps/ops/src/routes/admin/AuditDetail.js";
 import { AuditRestoreForm } from "../.test-dist/apps/ops/src/routes/admin/AuditRestoreForm.js";
 import { AuditRestoreRunsContent } from "../.test-dist/apps/ops/src/routes/admin/AuditRestoreRuns.js";
+import { formatUnix } from "../.test-dist/apps/ops/src/routes/admin/adminFormat.js";
 import { AuditSettingsContent, AuditSettingsForm, retentionShortened, validAuditSettings } from "../.test-dist/apps/ops/src/routes/admin/AuditSettings.js";
 
 import assert from "node:assert/strict";
@@ -788,11 +789,28 @@ test("MIG-0733 U02: detail page shows neighbor navigation, raw payload and gated
   assert.match(html,/href="\/admin\/audit\/aud-0"/);
   assert.match(html,/href="\/admin\/audit\/aud-2"/);
   assert.match(html,/監査ログ aud-1/);
+  const currentDate=formatUnix(detailFixture.row.created_at);
+  assert.ok(html.includes(currentDate));
+  assert.ok(!html.includes(currentDate+":00"),"detail timestamps use CURRENT minute precision");
   assert.match(html,/変更履歴を読み込み中/);
   assert.match(html,/復元操作は移行準備中/);
   assert.doesNotMatch(html,/確認テキスト:|リストア実行|競合チェック実行/);
   assert.doesNotMatch(html,/リストア実行/);
   assert.match(html,/同じ target_id を一覧表示/);
+  for(const raw of ["{bad","null","false","0",'""']){
+    const snapshotHtml=renderToStaticMarkup(React.createElement(AuditDetailContent,{
+      id:"aud-1",api,state:{status:"ok",data:{...detailFixture,
+        row:{...detailFixture.row,actor_snapshot_json:raw}}},
+    }));
+    assert.doesNotMatch(snapshotHtml,/実行者スナップショット \(当時\)/, "invalid/falsy CURRENT snapshot is omitted: "+raw);
+    assert.doesNotMatch(snapshotHtml,raw===" {bad" ? /\{bad/ : /実行者スナップショット/, "snapshot raw text is not leaked");
+  }
+  const validSnapshot=renderToStaticMarkup(React.createElement(AuditDetailContent,{
+    id:"aud-1",api,state:{status:"ok",data:{...detailFixture,
+      row:{...detailFixture.row,actor_snapshot_json:JSON.stringify({discord_name:"captured-actor"})}}},
+  }));
+  assert.match(validSnapshot,/captured-actor/);
+
   // The target history list must not mix same-ID audit entries from unrelated tables.
   assert.equal((html.match(/href="\/admin\/audit\?table=videos&amp;record=v1"/g)??[]).length,2);
   const bad=renderToStaticMarkup(React.createElement(AuditDetailContent,{
