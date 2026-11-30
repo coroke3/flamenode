@@ -1,4 +1,4 @@
-import { isFixedSnapshotRead, PUBLIC_BUILD_GENERATION_SQL } from "../apps/site/scripts/snapshotReadPolicy.ts";
+import { isFixedSnapshotRead } from "../apps/site/scripts/snapshotReadPolicy.ts";
 // MIG-0509 pre-work: snapshot producers. A seeded, fully migrated SQLite database -> CURRENT's R2 generators ->
 // verified snapshot envelopes -> the Astro loaders and view models, compared with the CURRENT generator output
 // for the same seed (the objects CURRENT's pages read), plus the visibility, tamper and budget properties.
@@ -45,6 +45,9 @@ import { videoPageHref } from "../src/lib/youtube/id.ts";
 import { loadEventBuildData } from "../apps/site/src/lib/eventData.ts";
 import { COUNTABLE_PUBLIC_VIDEO_SQL } from "../src/lib/publicData/countablePublicVideoSql.ts";
 
+// Independently pin the exact SQL expected at the real producer/reader boundary.
+const PUBLIC_BUILD_GENERATION_SQL =
+  "SELECT CAST(requested_at AS TEXT) AS generation FROM public_build_state WHERE id = 1 AND typeof(requested_at) = 'integer'";
 const NOW = 1_760_000_000;
 const migrationsDir = path.resolve("migrations");
 
@@ -3399,6 +3402,9 @@ test("SEC-952: public build generation receipt is exact canonical signed-64-bit 
   );
   assert.equal(isFixedSnapshotRead(PUBLIC_BUILD_GENERATION_SQL, []), true);
   assert.equal(isFixedSnapshotRead(PUBLIC_BUILD_GENERATION_SQL, [1]), false);
+  assert.equal(isFixedSnapshotRead("SELECT CAST(requested_at AS TEXT) AS generation FROM public_build_state WHERE id = 1", []), false);
+  assert.equal(isFixedSnapshotRead(PUBLIC_BUILD_GENERATION_SQL.replace("= 'integer'", "= 'text'"), []), false);
+  assert.equal(isFixedSnapshotRead(PUBLIC_BUILD_GENERATION_SQL + " ", []), false);
   assert.equal(isFixedSnapshotRead(
     "SELECT CAST(requested_at AS TEXT) AS generation FROM public_build_state WHERE id = 2",
     [],
@@ -3426,6 +3432,33 @@ test("SEC-952: public build generation receipt is exact canonical signed-64-bit 
       /invalid public build generation receipt/,
       JSON.stringify(receipt),
     );
+  }
+});
+
+test("SEC-952: generation SQL rejects corrupt SQLite storage classes before further source reads", async () => {
+  const sqlite = migrated();
+  const read = () => sqlite.prepare(PUBLIC_BUILD_GENERATION_SQL).all();
+  const update = sqlite.prepare("UPDATE public_build_state SET requested_at = ? WHERE id = 1");
+  try {
+    for (const value of [0n, 1n, 9007199254740993n, 9223372036854775807n]) {
+      update.run(value);
+      assert.equal(parsePublicBuildGenerationReceipt(read()), String(value));
+    }
+    for (const value of [Buffer.from("0"), Buffer.from("1"), Buffer.from("9223372036854775807"), 1.5, "invalid"]) {
+      update.run(value);
+      const storage = sqlite.prepare("SELECT typeof(requested_at) AS kind FROM public_build_state WHERE id = 1").get().kind;
+      assert.notEqual(storage, "integer");
+      assert.deepEqual(read(), []);
+      const log = [];
+      await assert.rejects(produceSnapshots({
+        db: readOnly(sqlite, log), mode: "batched", generation: "invalid-marker", nowSec: NOW,
+      }), /invalid public build generation receipt/);
+      assert.deepEqual(log, [PUBLIC_BUILD_GENERATION_SQL], "reject before any further remote read");
+    }
+    update.run(-1n);
+    assert.throws(() => parsePublicBuildGenerationReceipt(read()), /invalid public build generation receipt/);
+  } finally {
+    sqlite.close();
   }
 });
 

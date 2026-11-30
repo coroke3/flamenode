@@ -39,7 +39,7 @@ import {
 } from "../src/lib/publicDataLoader.ts";
 import { eventReleaseObjectKey } from "../../../src/lib/publicData/staticEventDetailCore.ts";
 import { mirrorTables } from "./mirrorTables.ts";
-import { isFixedSnapshotRead, PUBLIC_BUILD_GENERATION_SQL } from "./snapshotReadPolicy.ts";
+import { isFixedSnapshotRead } from "./snapshotReadPolicy.ts";
 import { D1_HTTP_ENV, MAX_D1_HTTP_STATEMENTS_OVERRIDE, isReadOnlyStatement, openD1HttpReader } from "./readPublicData.ts";
 import { DEFAULT_R2_BUILD_BUCKET, readR2Json } from "./readR2Object.ts";
 
@@ -361,6 +361,10 @@ export function parsePublicBuildGenerationReceipt(rows: unknown): string {
   }
   return generation;
 }
+
+// Keep this producer query separate from the independently pinned admission catalog.
+const PUBLIC_BUILD_GENERATION_SQL =
+  "SELECT CAST(requested_at AS TEXT) AS generation FROM public_build_state WHERE id = 1 AND typeof(requested_at) = 'integer'";
 
 async function readPublicBuildGeneration(db: D1Like): Promise<string> {
   return parsePublicBuildGenerationReceipt(await allRows(db, PUBLIC_BUILD_GENERATION_SQL));
