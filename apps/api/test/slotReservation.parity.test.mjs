@@ -1498,7 +1498,9 @@ if (runUnderRootTsx(import.meta.url)) {
     } finally {
       thaw();
     }
-    assert.deepEqual(observed, [16, 6, 6, 2, 6],
+    // Reserve's existing 16 binds plus pending_hint(raw, xid, active_xid).
+    // Keep the exact snapshot count/arity check as well as the per-SQL check above.
+    assert.deepEqual(observed, [19, 6, 6, 2, 6],
       "reserve/extend/extend/release/merge must each read a single complete D1 snapshot");
   });
 
