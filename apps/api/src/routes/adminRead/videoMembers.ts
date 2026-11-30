@@ -225,7 +225,18 @@ function greedyMemberIdsJsonGroups(ids: readonly string[], idBytes: readonly num
 function memberIdsJsonGroups(ids: readonly string[]): string[][] {
   // Only 100 decoded IDs are admitted by the first read. Keep this O(n^2)
   // partition search bounded and compute each escaped ID length exactly once.
-  const idBytes = ids.map(jsonStringByteLength);
+  const idBytes: number[] = [];
+  let aggregateBytes = 2; // one JSON array's brackets and commas are a lower bound for all groups
+  for (let index = 0; index < ids.length; index++) {
+    const bytes = jsonStringByteLength(ids[index]!);
+    idBytes.push(bytes);
+    aggregateBytes += bytes + (index > 0 ? 1 : 0);
+    // Reject oversized inventories while measuring IDs; never scan/materialize
+    // the remaining decoded inventory once even the global lower bound exceeds 99.
+    if (Math.ceil(aggregateBytes / MAX_MEMBER_ID_JSON_CHUNK_BYTES) > MAX_MEMBER_ID_JSON_CHUNKS) {
+      throw new Error("member_ids_too_large");
+    }
+  }
   if (ids.length === 0) return [chunkJsonFragments(memberIdsJsonFragments([]))];
 
   const count = ids.length;
