@@ -927,10 +927,11 @@ const FAILED_NOTIFICATION_MAX_SAMPLE_BYTES = 10_000;
 export async function runBoundedNotificationFailedVolumeCandidate(db: AnyDb): Promise<HealthCheckResult> {
   const rows = await db.all(sql`
     WITH selected AS MATERIALIZED (
-      SELECT id, type FROM ${notificationOutboxTable}
+      SELECT id, type, created_at FROM ${notificationOutboxTable}
       WHERE status = 'failed' ORDER BY created_at DESC LIMIT 10
     ), samples AS MATERIALIZED (
-      SELECT id, type, row_number() OVER () AS seq FROM selected LIMIT 5
+      SELECT id, type, row_number() OVER (ORDER BY created_at DESC) AS seq
+      FROM selected ORDER BY created_at DESC LIMIT 5
     ), bounds AS MATERIALIZED (
       SELECT CASE WHEN COALESCE(SUM(length(CAST(id AS BLOB)) + length(CAST(type AS BLOB))), 0)
         <= ${FAILED_NOTIFICATION_MAX_SAMPLE_BYTES}

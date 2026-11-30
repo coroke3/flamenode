@@ -2152,15 +2152,22 @@ if (runUnderRootTsx(import.meta.url)) {
     });
     try {
       fixture.exec("DELETE FROM notification_outbox");
+      fixture.exec("CREATE INDEX IF NOT EXISTS mig0626_u06_failed_created_at_desc ON notification_outbox(status, created_at DESC)");
       add("excluded-sent", "video_bulk", "sent", T0 + 999);
       add("excluded-dead-letter", "video_bulk", "dead_letter", T0 + 999);
       const measure = async (expectedCount, fault = null) => {
+        // Exercise both unordered-scan directions while the composite status/time index is present.
+        fixture.exec("PRAGMA reverse_unordered_selects = " + (expectedCount % 2 === 0 ? "OFF" : "ON"));
         const d1 = createD1(fixture);
         const prepare = d1.prepare;
         const transfers = [];
         d1.prepare = statement => {
           if (!/WITH\s+selected\s+AS\s+MATERIALIZED/i.test(statement) ||
               !statement.includes("notification_type")) return prepare(statement);
+          assert.match(statement, /row_number\(\)\s+OVER\s*\(\s*ORDER BY created_at DESC\s*\)/i,
+            "the first-five window must explicitly preserve CURRENT's newest-first order");
+          assert.match(statement, /ORDER BY created_at DESC LIMIT 5/i,
+            "the materialized sample receipt must explicitly select the ordered prefix");
           const wrap = stmt => ({
             ...stmt,
             bind: (...args) => wrap(stmt.bind(...args)),
@@ -2204,7 +2211,10 @@ if (runUnderRootTsx(import.meta.url)) {
       await measure(0);
       await measure(0, "missing");
       for (let i = 0; i < 21; i++) {
-        add("failure-" + i, i % 2 ? "video_bulk" : "chapter_added", "failed", T0 + Math.floor(i / 2));
+        const createdAt = i < 5
+          ? T0 + 100 + i
+          : T0 + 10 + Math.floor((i - 5) / 2); // unique visible prefix, tied rows behind it
+        add("failure-" + i, i % 2 ? "video_bulk" : "chapter_added", "failed", createdAt);
         if ([0, 3, 4, 5, 9, 18, 19, 20].includes(i)) await measure(i + 1);
       }
       await measure(21, "sequence");
