@@ -1,0 +1,2377 @@
+// MIG-0514 U02: HTTP request contract, not an integration substitute for MIG-0657 / browser parity.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import {
+  reserveSlot, releaseSlot, extendSlot, mergeSlotGroup, describeSlotMutationResult, runSlotMutation,
+  deriveSlotReserveSelection,
+} from "../apps/site/src/lib/slotReservation.ts";
+
+function server(status, body) {
+  const calls = [];
+  const fetcher = async (url, init) => {
+    calls.push({ url, init });
+    return { ok: status >= 200 && status < 300, status, json: async () => body };
+  };
+  return { fetcher, calls };
+}
+
+function assertPost(call, expectedUrl, body) {
+  assert.equal(call.url, expectedUrl);
+  assert.equal(call.init.method, "POST");
+  assert.equal(call.init.redirect, "error");
+  assert.equal(call.init.credentials, "same-origin");
+  assert.equal(call.init.cache, "no-store");
+  assert.equal(call.init.headers.Accept, "application/json");
+  if (body === undefined) {
+    assert.equal(call.init.body, undefined);
+    assert.equal(call.init.headers["Content-Type"], undefined);
+  } else {
+    assert.equal(call.init.headers["Content-Type"], "application/json");
+    assert.deepEqual(JSON.parse(call.init.body), body);
+  }
+}
+
+test("U02 reserve sends the CURRENT form keys without slot_id in the JSON body", async () => {
+  const srv = server(200, { ok: true, slotId: "s1", slotCount: 2, groupSize: 2, pendingPublicReflection: true });
+  const result = await reserveSlot("autumn", "s1", { display_name: "制作者", consecutive_count: 2 }, srv.fetcher);
+  assert.equal(result.status, 200);
+  assert.equal(result.result.pendingPublicReflection, true);
+  assertPost(srv.calls[0], "/api/events/autumn/slots/s1/reserve", {
+    display_name: "制作者", consecutive_count: 2,
+  });
+  assert.equal(srv.calls.length, 1);
+});
+
+test("U02 operator override is present only when explicitly supplied", async () => {
+  const srv = server(200, { ok: true });
+  await reserveSlot("my/event", "slot?#", {
+    display_name: "運営", consecutive_count: 1, operator_override: false,
+  }, srv.fetcher);
+  assertPost(srv.calls[0], "/api/events/my%2Fevent/slots/slot%3F%23/reserve", {
+    display_name: "運営", consecutive_count: 1, operator_override: false,
+  });
+  await reserveSlot("my/event", "slot?#", {
+    display_name: "運営", consecutive_count: 1, operator_override: true,
+  }, srv.fetcher);
+  assert.equal(JSON.parse(srv.calls[1].init.body).operator_override, true);
+});
+
+test("U02 release POST has no JSON body", async () => {
+  const srv = server(200, { ok: true });
+  assert.deepEqual(await releaseSlot("e", "s", srv.fetcher), { status: 200, result: { ok: true } });
+  assertPost(srv.calls[0], "/api/events/e/slots/s/release", undefined);
+});
+
+test("U02 extend direction uses the slot id in the URL, not a group id", async () => {
+  const srv = server(200, { ok: true });
+  await extendSlot("e", "s", { direction: "forward" }, srv.fetcher);
+  await extendSlot("e", "s", { direction: "backward" }, srv.fetcher);
+  assertPost(srv.calls[0], "/api/events/e/slots/s/extend", { direction: "forward" });
+  assertPost(srv.calls[1], "/api/events/e/slots/s/extend", { direction: "backward" });
+});
+
+test("U02 merge sends gap_slot_id and display_name only when override is omitted", async () => {
+  const srv = server(200, { ok: true });
+  await mergeSlotGroup("e", { gap_slot_id: "gap-slot", display_name: "制作者" }, srv.fetcher);
+  assertPost(srv.calls[0], "/api/events/e/slot-groups/merge", {
+    gap_slot_id: "gap-slot", display_name: "制作者",
+  });
+});
+
+test("U03c SA-067/068 forward only an explicitly supplied operator override", async () => {
+  const denied = { ok: false, reason: "forbidden", message: "運営権限が必要です。" };
+  for (const override of [undefined, false, true]) {
+    const flag = override === undefined ? {} : { operator_override: override };
+    const srv = server(403, denied);
+    assert.deepEqual(await extendSlot("my/event", "slot?#", {
+      direction: "backward", ...flag,
+    }, srv.fetcher), { status: 403, result: denied }, "client cannot turn a denial into success");
+    assertPost(srv.calls[0], "/api/events/my%2Fevent/slots/slot%3F%23/extend", {
+      direction: "backward", ...flag,
+    });
+    assert.deepEqual(await mergeSlotGroup("my/event", {
+      gap_slot_id: "gap-slot", display_name: "運営", ...flag,
+    }, srv.fetcher), { status: 403, result: denied });
+    assertPost(srv.calls[1], "/api/events/my%2Fevent/slot-groups/merge", {
+      gap_slot_id: "gap-slot", display_name: "運営", ...flag,
+    });
+    assert.equal(srv.calls.length, 2, "one request per operation; no automatic retry");
+  }
+});
+
+test("U02 409 race loser and 403 guard denial preserve error payload for CURRENT UI", async () => {
+  const raced = server(409, { ok: false, message: "先に確保されました" });
+  assert.deepEqual(await reserveSlot("e", "s", {
+    display_name: "a", consecutive_count: 1,
+  }, raced.fetcher), { status: 409, result: { ok: false, message: "先に確保されました" } });
+  const guarded = server(403, { ok: false, reason: "tos_required", message: "同意が必要です" });
+  assert.deepEqual(await releaseSlot("e", "s", guarded.fetcher), {
+    status: 403, result: { ok: false, reason: "tos_required", message: "同意が必要です" },
+  });
+});
+
+test("U02 malformed JSON, missing boolean ok and inconsistent HTTP status fail closed", async () => {
+  const input = { display_name: "a", consecutive_count: 1 };
+  for (const invalid of [null, [], {}, { ok: "true" }, { ok: 1 }]) {
+    await assert.rejects(reserveSlot("e", "s", input, server(200, invalid).fetcher), TypeError);
+  }
+  await assert.rejects(releaseSlot("e", "s", server(503, { ok: true }).fetcher), TypeError);
+  const throwingFetcher = async () => { throw new SyntaxError("not JSON"); };
+  await assert.rejects(extendSlot("e", "s", { direction: "forward" }, throwingFetcher), SyntaxError);
+});
+
+const slotMutationCalls = [
+  ["SA-065", fetcher => reserveSlot("e", "s", { display_name: "制作者", consecutive_count: 2 }, fetcher)],
+  ["SA-066", fetcher => releaseSlot("e", "s", fetcher)],
+  ["SA-067", fetcher => extendSlot("e", "s", { direction: "forward" }, fetcher)],
+  ["SA-068", fetcher => mergeSlotGroup("e", { gap_slot_id: "s", display_name: "制作者" }, fetcher)],
+];
+
+test("U03d SA-065..068 preserve complete success and guard/race DTOs through real Response JSON", async () => {
+  const success = { ok: true, slotId: "s", slotCount: 2, groupSize: 2, pendingPublicReflection: true };
+  const cases = [
+    [200, success],
+    [200, { ...success, pendingPublicReflection: false }],
+    [401, { ok: false, reason: "unauthenticated", message: "ログインが必要です。" }],
+    [403, { ok: false, reason: "tos_required", message: "利用規約への同意が必要です。" }],
+    [409, { ok: false, message: "先に確保されました" }],
+  ];
+  for (const [id, mutate] of slotMutationCalls) {
+    for (const [status, payload] of cases) {
+      let requests = 0;
+      const result = await mutate(async () => {
+        requests++;
+        return Response.json(payload, { status });
+      });
+      assert.deepEqual(result, { status, result: payload }, `${id} HTTP ${status}: preserve exact DTO and actual transport status`);
+      assert.equal(requests, 1, `${id}: never retry a mutation`);
+    }
+  }
+});
+
+test("U03d SA-065..068 reject undecodable or contradictory HTTP results without retry", async () => {
+  const cases = [
+    [() => new Response("<html>unavailable</html>", { status: 503 }), SyntaxError],
+    [() => new Response(null, { status: 204 }), SyntaxError],
+    [() => Response.json({ ok: "true" }), TypeError],
+    [() => Response.json({ ok: true, slotId: "s", slotCount: 1, groupSize: 1 }, { status: 503 }), TypeError],
+    [() => { throw new TypeError("network failure"); }, TypeError],
+  ];
+  for (const [id, mutate] of slotMutationCalls) {
+    for (const [respond, error] of cases) {
+      let requests = 0;
+      await assert.rejects(mutate(async () => {
+        requests++;
+        return respond();
+      }), error, id);
+      assert.equal(requests, 1, `${id}: ambiguous commit outcome must not auto-retry`);
+    }
+  }
+});
+
+test("U03y SA-065..068 malformed present feedback fields are ambiguous, not success or typed denial", async () => {
+  const malformed = [];
+  for (const value of [null, 7, {}, []]) {
+    malformed.push([200, { ok: true, slotId: value }]);
+  }
+  for (const key of ["slotCount", "groupSize"]) {
+    for (const value of [null, "2", true, 0, -1, 1.5, 9007199254740992, {}, []]) {
+      malformed.push([200, { ok: true, [key]: value }]);
+    }
+  }
+  for (const value of [null, "false", 1, {}, []]) {
+    malformed.push([200, { ok: true, pendingPublicReflection: value }]);
+  }
+  for (const key of ["message", "reason"]) {
+    for (const value of [null, 1, true, {}, []]) {
+      malformed.push([403, { ok: false, [key]: value }]);
+      malformed.push([409, { ok: false, [key]: value }]);
+    }
+  }
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    for (const [status, body] of malformed) {
+      let requests = 0;
+      const fetcher = async () => {
+        requests++;
+        return Response.json(body, { status });
+      };
+      await assert.rejects(mutate(fetcher), TypeError, id);
+      assert.equal(requests, 1);
+      const result = await runSlotMutation(settlementPresentations[index],
+        () => mutate(fetcher), () => settlementPath);
+      assert.equal(result.kind, "communication-error", id);
+      assert.equal(result.refresh, true, "read-only reconciliation is required");
+      assert.equal(requests, 2, "one call per explicit attempt, never a retry");
+    }
+    // JSON number overflow is possible on a wire even though JSON.stringify
+    // converts nonfinite JS values to null.
+    for (const key of ["slotCount", "groupSize"]) {
+      let requests = 0;
+      const result = await runSlotMutation(settlementPresentations[index],
+        () => mutate(async () => {
+          requests++;
+          return new Response(`{"ok":true,"${key}":1e400}`, { status: 200 });
+        }), () => settlementPath);
+      assert.equal(result.kind, "communication-error");
+      assert.equal(result.refresh, true);
+      assert.equal(requests, 1);
+    }
+  }
+});
+
+test("U03y provisional optional fields and unknown additive fields retain CURRENT compatibility", async () => {
+  const cases = [
+    [200, { ok: true }],
+    [200, { ok: true, slotId: "s", slotCount: 1, groupSize: 2, pendingPublicReflection: false }],
+    [200, { ok: true, pendingPublicReflection: true, future_field: { version: 2 } }],
+    [403, { ok: false }],
+    [403, { ok: false, message: "", reason: "" }],
+    [409, { ok: false, message: "先に確保されました", future_field: ["new"] }],
+  ];
+  for (const [id, mutate] of slotMutationCalls) {
+    for (const [status, body] of cases) {
+      let requests = 0;
+      const actual = await mutate(async () => {
+        requests++;
+        return Response.json(body, { status });
+      });
+      assert.deepEqual(actual, { status, result: body }, id);
+      assert.equal(requests, 1);
+    }
+  }
+});
+
+// A real loopback server is necessary: a fake fetch sees only one invocation
+// even when Fetch internally follows a redirect and sends another request.
+for (const [id, mutate] of slotMutationCalls) {
+  test(`U03e ${id} rejects unexpected HTTP redirects without a second request`, { timeout: 10000 }, async () => {
+    let status = 307;
+    const requests = [];
+    const server = createServer(async (req, res) => {
+      for await (const _chunk of req) { /* consume the POST body */ }
+      requests.push({ method: req.method, url: req.url });
+      if (req.url === "/unexpected") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, slotId: "s", slotCount: 2, groupSize: 2 }));
+      } else {
+        res.writeHead(status, { Location: "/unexpected" });
+        res.end();
+      }
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    try {
+      for (const redirect of [307, 308, 303, 301, 302]) {
+        status = redirect;
+        requests.length = 0;
+        const result = await mutate((path, init) => fetch(new URL(path, origin), init))
+          .then(value => ({ value }), error => ({ error }));
+        assert.equal(requests.length, 1, `${id} HTTP ${status}: no second request`);
+        assert.equal(requests[0].method, "POST");
+        assert.notEqual(requests[0].url, "/unexpected");
+        assert.ok(result.error instanceof TypeError, `${id} HTTP ${status}: reject redirect`);
+      }
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+}
+
+const mutationFeedbackCases = [
+  [{ operation: "reserve", requestedCount: 5, canPost: true }, { slotCount: 2, groupSize: 3 }, "2枠連続で確保しました。"],
+  [{ operation: "reserve", requestedCount: 5, canPost: false }, { groupSize: 3 }, "3枠連続で確保しました。"],
+  [{ operation: "reserve", requestedCount: 5, canPost: false }, {}, "5枠連続で確保しました。"],
+  [{ operation: "reserve", requestedCount: 5, canPost: true }, { slotCount: 1, groupSize: 3 }, "枠を確保しました。続けて作品情報を登録できます。"],
+  [{ operation: "reserve", requestedCount: 1, canPost: false }, {}, "枠を確保しました。作品投稿には X ID の承認が必要です。"],
+  [{ operation: "release" }, { slotCount: 3, groupSize: 3 }, "枠を解放しました。"],
+  [{ operation: "extend", canPost: false }, { slotCount: 1, groupSize: 3 }, "連続3枠になりました。"],
+  [{ operation: "extend", canPost: true }, { slotCount: 3, groupSize: 1 }, "枠を拡張しました。続けて作品情報を登録できます。"],
+  [{ operation: "extend", canPost: false }, {}, "枠を拡張しました。作品投稿には X ID の承認が必要です。"],
+  [{ operation: "merge", canPost: false }, { slotCount: 1, groupSize: 4 }, "4枠を1つの連続枠にまとめました。"],
+  [{ operation: "merge", canPost: true }, { groupSize: 1 }, "枠を結合しました。続けて作品情報を登録できます。"],
+  [{ operation: "merge", canPost: false }, {}, "枠を結合しました。作品投稿には X ID の承認が必要です。"],
+];
+
+test("U03f success feedback keeps CURRENT messages, count precedence and reflection state", () => {
+  for (const [presentation, fields, message] of mutationFeedbackCases) {
+    for (const flag of [undefined, false, true]) {
+      const result = Object.freeze({ ok: true, ...fields, ...(flag === undefined ? {} : { pendingPublicReflection: flag }) });
+      assert.deepEqual(describeSlotMutationResult(Object.freeze(presentation), result), {
+        kind: "success", message, pendingPublicReflection: flag,
+      });
+    }
+  }
+});
+
+test("U03f failure feedback keeps operation fallback, exact denial message and guard reason", () => {
+  const cases = [
+    [{ operation: "reserve", requestedCount: 2, canPost: true }, "枠の確保に失敗しました。"],
+    [{ operation: "release" }, "枠の解放に失敗しました。"],
+    [{ operation: "extend", canPost: false }, "枠の拡張に失敗しました。"],
+    [{ operation: "merge", canPost: false }, "枠の結合に失敗しました。"],
+  ];
+  for (const [presentation, fallback] of cases) {
+    for (const [fields, expectedMessage, expectedReason] of [
+      [{}, fallback, undefined],
+      [{ message: "先に確保されました" }, "先に確保されました", undefined],
+      [{ message: "", reason: "tos_required" }, "", "tos_required"],
+      [{ reason: "unauthenticated" }, fallback, "unauthenticated"],
+      [{ message: "利用停止中", reason: "banned", pendingPublicReflection: true }, "利用停止中", "banned"],
+    ]) {
+      assert.deepEqual(describeSlotMutationResult(presentation, Object.freeze({ ok: false, ...fields })), {
+        kind: "failure", message: expectedMessage, reason: expectedReason,
+      });
+    }
+  }
+});
+
+
+const settlementPresentations = [
+  { operation: "reserve", requestedCount: 2, canPost: true },
+  { operation: "release" },
+  { operation: "extend", canPost: true },
+  { operation: "merge", canPost: false },
+];
+const settlementPath = "/event/e/slots?part=2";
+
+test("U03g SA-065..068 successful settlement requests one read refresh and preserves receipt", async () => {
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    for (const flag of [undefined, false, true]) {
+      const payload = { ok: true, slotId: "confirmed-slot", slotCount: 2, groupSize: 2,
+        ...(flag === undefined ? {} : { pendingPublicReflection: flag }) };
+      let requests = 0;
+      const result = await runSlotMutation(settlementPresentations[index],
+        () => mutate(async () => { requests++; return Response.json(payload); }),
+        () => { throw new Error("success must not consult navigation"); });
+      assert.deepEqual(result, {
+        ...describeSlotMutationResult(settlementPresentations[index], payload),
+        slotId: "confirmed-slot", refresh: true,
+      }, id);
+      assert.equal(requests, 1);
+    }
+  }
+});
+
+test("U03g SA-065..068 guard redirect precedes failure display and sanitizes next", async () => {
+  const reasons = [
+    ["unauthenticated", "entry", 401],
+    ["tos_required", "onboarding", 403],
+    ["tos_reaccept_required", "onboarding", 403],
+    ["active_x_required", "onboarding", 403],
+    ["active_x_rejected", "onboarding", 403],
+    ["active_x_not_approved", "onboarding", 403],
+  ];
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    for (const [reason, destination, status] of reasons) {
+      for (const [currentPath, safePath] of [[settlementPath, settlementPath], ["//external.invalid", "/"]]) {
+        let requests = 0;
+        let pathReads = 0;
+        const result = await runSlotMutation(settlementPresentations[index],
+          () => mutate(async () => {
+            requests++;
+            return Response.json({ ok: false, reason, message: "guard error" }, { status });
+          }), () => { pathReads++; return currentPath; });
+        assert.deepEqual(result, {
+          kind: "redirect", path: "/" + destination + "?next=" + encodeURIComponent(safePath), refresh: false,
+        }, id + " " + reason);
+        assert.equal(requests, 1);
+        assert.equal(pathReads, 1);
+      }
+    }
+  }
+});
+
+test("U03g ordinary denied settlement preserves CURRENT error and does not replay or refresh", async () => {
+  // Non-409 denials retain CURRENT behavior, even if their body claims conflict.
+  const denials = [
+    [200, { ok: false, status: 409, reason: "conflict", message: "先に確保されました" }],
+    [403, { ok: false, status: 409, httpStatus: 409, message: "先に確保されました" }],
+    [403, { ok: false, reason: "banned", message: "利用停止中" }],
+    [503, { ok: false, reason: "db_unavailable" }],
+    [429, { ok: false, reason: "cost_guard_blocked", message: "" }],
+  ];
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    for (const [status, payload] of denials) {
+      let requests = 0;
+      const result = await runSlotMutation(settlementPresentations[index],
+        () => mutate(async () => { requests++; return Response.json(payload, { status }); }),
+        () => settlementPath);
+      assert.deepEqual(result, {
+        ...describeSlotMutationResult(settlementPresentations[index], payload), refresh: false,
+      }, id);
+      assert.equal(requests, 1);
+    }
+  }
+});
+
+test("U03j T02 actual HTTP 409 requests read-only refresh with guard precedence and no retry", async () => {
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    const presentation = settlementPresentations[index];
+    for (const payload of [
+      { ok: false, message: "先に確保されました" },
+      { ok: false, status: 200, httpStatus: 403, message: "" },
+      { ok: false, reason: "conflict", pendingPublicReflection: true },
+    ]) {
+      let requests = 0;
+      const outcome = await runSlotMutation(presentation,
+        () => mutate(async () => { requests++; return Response.json(payload, { status: 409 }); }),
+        () => settlementPath);
+      assert.deepEqual(outcome, {
+        ...describeSlotMutationResult(presentation, payload), refresh: true,
+      }, id);
+      assert.equal(requests, 1, id + ": one POST only");
+    }
+    let requests = 0;
+    const guarded = await runSlotMutation(presentation,
+      () => mutate(async () => {
+        requests++;
+        return Response.json({ ok: false, reason: "tos_required", message: "同意が必要です" }, { status: 409 });
+      }), () => settlementPath);
+    assert.deepEqual(guarded, {
+      kind: "redirect", path: "/onboarding?next=" + encodeURIComponent(settlementPath), refresh: false,
+    }, id);
+    assert.equal(requests, 1);
+    for (const respond of [
+      () => Response.json({ ok: true }, { status: 409 }),
+      () => Response.json({ ok: "false" }, { status: 409 }),
+      () => new Response("invalid JSON", { status: 409 }),
+    ]) {
+      let requests = 0;
+      const outcome = await runSlotMutation(presentation,
+        () => mutate(async () => { requests++; return respond(); }),
+        () => { throw new Error("invalid response must not consult navigation"); });
+      assert.deepEqual(outcome, {
+        kind: "communication-error",
+        message: "通信エラーが発生しました。状態を再取得してもう一度お試しください。",
+        refresh: true,
+      }, id);
+      assert.equal(requests, 1);
+    }
+  }
+});
+
+test("U03g ambiguous communication failures request read refresh, not a second mutation", async () => {
+  const failures = [
+    () => { throw new Error("private transport detail"); },
+    () => new Response("private HTML body", { status: 503 }),
+    () => new Response(null, { status: 204 }),
+    () => Response.json({ ok: true }, { status: 503 }),
+    () => Response.json({ ok: "true" }),
+  ];
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    for (const respond of failures) {
+      let requests = 0;
+      const result = await runSlotMutation(settlementPresentations[index],
+        () => mutate(async () => { requests++; return respond(); }),
+        () => { throw new Error("communication failure must not consult navigation"); });
+      assert.deepEqual(result, {
+        kind: "communication-error",
+        message: "通信エラーが発生しました。状態を再取得してもう一度お試しください。",
+        refresh: true,
+      }, id);
+      assert.equal(requests, 1);
+    }
+  }
+});
+
+test("U01 RH-014 invalid privilege flags and malformed JSON fail closed", async () => {
+  const { parseSlotViewerOverlay, unavailableSlotViewerOverlay, fetchSlotViewerOverlay } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const valid = {
+    loggedIn: true, authUnavailable: false, isBanned: false,
+    needsTermsAcceptance: false, canReserveSlot: true, canPost: true,
+    operatorOverrideAllowed: false, viewerXId: "x", viewerXIdNotice: null,
+    slots: [{ id: "s", display_name: "名前", is_owned_by_viewer: true,
+      viewer_relation: "active", group_key: "private-1" }],
+  };
+  assert.equal(parseSlotViewerOverlay(valid)?.canReserveSlot, true);
+  for (const invalid of [null, [], {}, { ...valid, loggedIn: "true" },
+    { ...valid, canReserveSlot: 1 }, { ...valid, slots: "wrong" }]) {
+    assert.equal(parseSlotViewerOverlay(invalid), null);
+  }
+  const invalid = server(200, { ...valid, loggedIn: "true" });
+  assert.deepEqual(await fetchSlotViewerOverlay("event", undefined, invalid.fetcher), unavailableSlotViewerOverlay());
+  assert.equal(invalid.calls[0].url, "/api/events/event/slots/viewer-overlay");
+  assert.equal(invalid.calls[0].init.cache, "no-store");
+  assert.equal(invalid.calls[0].init.credentials, "same-origin");
+  assert.equal(invalid.calls[0].init.headers.Accept, "application/json");
+});
+
+test("U01 contradictory RH-014 slot actor relation never grants ownership", async () => {
+  const { parseSlotViewerOverlay } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const base = {
+    loggedIn: true, authUnavailable: false, isBanned: false,
+    needsTermsAcceptance: false, canReserveSlot: true, canPost: true,
+    operatorOverrideAllowed: false, viewerXId: "active-x", viewerXIdNotice: null,
+  };
+  for (const relation of ["none", "account_other"]) {
+    const result = parseSlotViewerOverlay({ ...base, slots: [
+      { id: "s1", viewer_relation: relation, is_owned_by_viewer: true,
+        group_key: "invalid-ownership" },
+      { id: "s2", viewer_relation: "active", is_owned_by_viewer: true },
+    ] });
+    assert.ok(result, "valid sibling rows keep their UI rights");
+    assert.deepEqual(result.slots.map(s => s.id), ["s2"],
+      `RH-014 ${relation} cannot authorize an owned badge`);
+  }
+  for (const relation of ["active", "unassigned"]) {
+    const result = parseSlotViewerOverlay({ ...base, slots: [
+      { id: "s1", viewer_relation: relation, is_owned_by_viewer: true },
+    ] });
+    assert.equal(result?.slots[0]?.is_owned_by_viewer, true,
+      `CURRENT valid ${relation} owner remains supported`);
+  }
+  // The inverse inconsistency matters too: a false owner flag paired with
+  // an authorized relation must not copy private display/X/group data.
+  for (const relation of ["active", "unassigned"]) {
+    const result = parseSlotViewerOverlay({ ...base, slots: [
+      { id: "s1", viewer_relation: relation, is_owned_by_viewer: false,
+        display_name: "private-leak", x_user_id: "other-x", group_key: "private-group" },
+      { id: "s2", viewer_relation: "active", is_owned_by_viewer: true },
+    ] });
+    assert.ok(result);
+    assert.deepEqual(result.slots.map(slot => slot.id), ["s2"],
+      `malformed ${relation}/false flag row must not merge its private identity`);
+  }
+  const differentAccount = parseSlotViewerOverlay({ ...base, slots: [
+    { id: "s1", viewer_relation: "account_other", is_owned_by_viewer: false },
+  ] });
+  assert.equal(differentAccount?.slots[0]?.is_owned_by_viewer, false,
+    "account_other remains visible as a non-owned relation");
+});
+
+test("U01 RH-014 relation must be an exact string enum before merging private fields", async () => {
+  const { parseSlotViewerOverlay, mergeViewerSlotOverlay } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const flags = {
+    loggedIn: true, authUnavailable: false, isBanned: false,
+    needsTermsAcceptance: false, canReserveSlot: true, canPost: true,
+    operatorOverrideAllowed: false, viewerXId: "active-x", viewerXIdNotice: null,
+  };
+  const sibling = { id: "s2", viewer_relation: "active", is_owned_by_viewer: true };
+  const base = [{ id: "s1", display_name: "public-name", group_key: "public-group" },
+    { id: "s2", display_name: "public-two" }];
+  for (const invalid of [["active"], ["unassigned"], ["account_other"], ["none"],
+    [["none"]], { toString: "none" }, true, 1, null, "ACTIVE", ""]) {
+    for (const owned of [false, true]) {
+      const bad = { id: "s1", viewer_relation: invalid, is_owned_by_viewer: owned,
+        display_name: "private-name", reserved_x_id: "private-reserved",
+        profile_x_user_id: "private-profile", submitted_icon_url: "https://private.invalid/icon",
+        x_user_id: "private-x", group_key: "private-group" };
+      const overlay = parseSlotViewerOverlay({ ...flags, slots: [bad, sibling] });
+      assert.ok(overlay, "a malformed row must not discard valid siblings");
+      assert.deepEqual(overlay.slots.map((slot) => slot.id), ["s2"]);
+      const merged = mergeViewerSlotOverlay(base, overlay, true);
+      assert.equal(merged[0].display_name, "public-name");
+      assert.equal(merged[0].group_key, "public-group");
+      assert.equal(merged[0].is_owned_by_viewer, false);
+      assert.equal(merged[0].viewer_relation, "none");
+      for (const key of ["reserved_x_id", "profile_x_user_id", "submitted_icon_url", "x_user_id"]) {
+        assert.equal(merged[0][key], null);
+      }
+      assert.equal(merged[1].is_owned_by_viewer, true);
+    }
+  }
+  for (const relation of ["active", "unassigned", "account_other", "none"]) {
+    const owned = relation === "active" || relation === "unassigned";
+    const overlay = parseSlotViewerOverlay({ ...flags, slots: [
+      { id: "s1", viewer_relation: relation, is_owned_by_viewer: owned },
+    ] });
+    assert.equal(overlay?.slots[0]?.viewer_relation, relation);
+    assert.equal(overlay?.slots[0]?.is_owned_by_viewer, owned);
+  }
+});
+
+test("U01 duplicate RH-014 slot IDs cannot elevate ownership regardless of response order", async () => {
+  const { parseSlotViewerOverlay, mergeViewerSlotOverlay } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const flags = {
+    loggedIn: true, authUnavailable: false, isBanned: false,
+    needsTermsAcceptance: false, canReserveSlot: true, canPost: true,
+    operatorOverrideAllowed: false, viewerXId: "active-x", viewerXIdNotice: null,
+  };
+  const denied = { id: "s1", display_name: "foreign-private", viewer_relation: "account_other",
+    is_owned_by_viewer: false, x_user_id: null };
+  const owned = { id: "s1", display_name: "private-owner", viewer_relation: "active",
+    is_owned_by_viewer: true, x_user_id: "active-x" };
+  const sibling = { id: "s2", viewer_relation: "active", is_owned_by_viewer: true };
+  for (const duplicates of [[denied, owned], [owned, denied], [owned, owned]]) {
+    const overlay = parseSlotViewerOverlay({ ...flags, slots: [duplicates[0], sibling, duplicates[1]] });
+    assert.ok(overlay);
+    assert.deepEqual(overlay.slots.map((row) => row.id), ["s2"],
+      "every row for an ambiguous slot ID is discarded; independent slots remain");
+    const merged = mergeViewerSlotOverlay([
+      { id: "s1", display_name: "public-name" }, { id: "s2", display_name: "public-two" },
+    ], overlay, true);
+    assert.equal(merged[0].is_owned_by_viewer, false,
+      "duplicate RH-014 data cannot paint a false owned badge");
+    assert.equal(merged[0].display_name, "public-name",
+      "duplicate RH-014 data cannot override the public name");
+    assert.equal(merged[0].x_user_id, null);
+    assert.equal(merged[1].is_owned_by_viewer, true, "an unrelated valid owner still works");
+  }
+});
+
+test("U01 raw invalid RH-014 duplicate ID is fenced before invalid-row filtering", async () => {
+  const { parseSlotViewerOverlay, mergeViewerSlotOverlay } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const flags = {
+    loggedIn: true, authUnavailable: false, isBanned: false,
+    needsTermsAcceptance: false, canReserveSlot: true, canPost: true,
+    operatorOverrideAllowed: false, viewerXId: "x", viewerXIdNotice: null,
+  };
+  const owned = { id: "s1", display_name: "private-owner",
+    viewer_relation: "active", is_owned_by_viewer: true, x_user_id: "x" };
+  const goodSibling = { id: "s2", viewer_relation: "active", is_owned_by_viewer: true };
+  const invalidDuplicates = [
+    { id: "s1", viewer_relation: "account_other", is_owned_by_viewer: true },
+    { id: "s1", viewer_relation: "invalid-relation", is_owned_by_viewer: true },
+    { id: "s1", viewer_relation: "active", is_owned_by_viewer: "true" },
+    { id: "s1" },
+  ];
+  for (const bad of invalidDuplicates) {
+    for (const slots of [[owned, bad, goodSibling], [bad, goodSibling, owned]]) {
+      const overlay = parseSlotViewerOverlay({ ...flags, slots });
+      assert.ok(overlay);
+      assert.deepEqual(overlay.slots.map(slot => slot.id), ["s2"],
+        "a malformed same-ID row must invalidate every apparently valid private owner");
+      const merged = mergeViewerSlotOverlay(
+        [{ id: "s1", display_name: "public" }, { id: "s2", display_name: "public-two" }],
+        overlay, true,
+      );
+      assert.equal(merged[0].is_owned_by_viewer, false);
+      assert.equal(merged[0].display_name, "public");
+      assert.equal(merged[0].x_user_id, null);
+      assert.equal(merged[1].is_owned_by_viewer, true);
+    }
+  }
+  const independentMalformed = parseSlotViewerOverlay({
+    ...flags, slots: [owned, { id: "bad", viewer_relation: "garbage" }, goodSibling],
+  });
+  assert.deepEqual(independentMalformed?.slots.map(slot => slot.id), ["s1", "s2"],
+    "an invalid row for an unrelated ID must not revoke valid owners");
+});
+
+test("U01 viewer overlay RH-014 503/404/network error never grants ownership", async () => {
+  const { fetchSlotViewerOverlay } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  for (const status of [404, 503]) {
+    const srv = server(status, { loggedIn: true, canReserveSlot: true });
+    const result = await fetchSlotViewerOverlay("e", undefined, srv.fetcher);
+    assert.equal(result.authUnavailable, true);
+    assert.equal(result.canReserveSlot, false);
+    assert.deepEqual(result.slots, []);
+  }
+  const result = await fetchSlotViewerOverlay("e", undefined, async () => { throw new Error("network"); });
+  assert.equal(result.authUnavailable, true);
+});
+
+test("U01 timeout/abort fail closed without a stale viewer", async () => {
+  const { fetchSlotViewerOverlay } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const slow = (_, init) => new Promise((_, reject) => {
+    init.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+  });
+  const timed = await fetchSlotViewerOverlay("e", undefined, slow, 10);
+  assert.equal(timed.authUnavailable, true);
+  const controller = new AbortController();
+  controller.abort();
+  const cancelled = await fetchSlotViewerOverlay("e", controller.signal, async () => {
+    throw new Error("should not fetch on an already-aborted signal");
+  });
+  assert.equal(cancelled.authUnavailable, true);
+});
+
+test("U01 RH-014 hard deadline settles even if fetch or JSON ignores AbortSignal forever", async () => {
+  const { fetchSlotViewerOverlay } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  async function withTestDeadline(promise, message) {
+    let timer;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(message)), 300);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  let networkSignal;
+  const neverFetch = (_url, init) => {
+    networkSignal = init.signal;
+    return new Promise(() => {});
+  };
+  const timed = await withTestDeadline(
+    fetchSlotViewerOverlay("e", undefined, neverFetch, 5),
+    "RH-014 timeout failed to settle a fetch that ignored abort",
+  );
+  assert.equal(networkSignal.aborted, true);
+  assert.equal(timed.authUnavailable, true);
+  assert.equal(timed.canReserveSlot, false);
+  assert.deepEqual(timed.slots, []);
+
+  let bodySignal;
+  const neverJson = async (_url, init) => {
+    bodySignal = init.signal;
+    return { ok: true, json: () => new Promise(() => {}) };
+  };
+  const body = await withTestDeadline(
+    fetchSlotViewerOverlay("e", undefined, neverJson, 5),
+    "RH-014 timeout failed to settle a JSON parse that ignored abort",
+  );
+  assert.equal(bodySignal.aborted, true);
+  assert.equal(body.authUnavailable, true);
+  assert.equal(body.operatorOverrideAllowed, false);
+
+  const external = new AbortController();
+  const cancelledPromise = fetchSlotViewerOverlay("e", external.signal, neverFetch, 10_000);
+  external.abort();
+  const cancelled = await withTestDeadline(cancelledPromise,
+    "parent RH-014 cancellation did not settle a hung fetch");
+  assert.equal(cancelled.authUnavailable, true);
+  assert.equal(cancelled.loggedIn, false);
+});
+
+test("U01 abort wins even when a fetch implementation ignores AbortSignal", async () => {
+  const { fetchSlotViewerOverlay } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const privileged = {
+    loggedIn: true, authUnavailable: false, isBanned: false,
+    needsTermsAcceptance: false, canReserveSlot: true, canPost: true,
+    operatorOverrideAllowed: true, viewerXId: "old", viewerXIdNotice: null,
+    slots: [{ id: "s", viewer_relation: "active", is_owned_by_viewer: true }],
+  };
+  // Promise resolves after timeout without observing the signal: fail closed.
+  const lateResponse = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    return { ok: true, json: async () => privileged };
+  };
+  const late = await fetchSlotViewerOverlay("e", undefined, lateResponse, 2);
+  assert.equal(late.authUnavailable, true);
+  assert.equal(late.canReserveSlot, false);
+  assert.deepEqual(late.slots, []);
+
+  // Also reject when only the body parsing completes after the deadline.
+  const slowJson = async () => ({ ok: true, json: async () => {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    return privileged;
+  } });
+  const body = await fetchSlotViewerOverlay("e", undefined, slowJson, 2);
+  assert.equal(body.authUnavailable, true);
+  assert.equal(body.operatorOverrideAllowed, false);
+
+  // Caller cancellation with a fetch that ignores its signal is also safe.
+  const controller = new AbortController();
+  const pending = fetchSlotViewerOverlay("e", controller.signal, lateResponse, 100);
+  controller.abort();
+  const cancelled = await pending;
+  assert.equal(cancelled.canReserveSlot, false);
+});
+
+test("U01 viewer patches retain public base and lose write ownership on auth degradation", async () => {
+  const { parseSlotViewerOverlay, mergeViewerSlotOverlay } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const overlay = parseSlotViewerOverlay({
+    loggedIn: true, authUnavailable: false, isBanned: false,
+    needsTermsAcceptance: false, canReserveSlot: true, canPost: true,
+    operatorOverrideAllowed: false, viewerXId: "active", viewerXIdNotice: null,
+    slots: [
+      { id: "a", display_name: "me", reserved_x_id: "private-reserved",
+        profile_x_user_id: "private-profile", submitted_icon_url: "https://private.invalid/icon",
+        group_key: "own-group", x_user_id: "active",
+        is_owned_by_viewer: true, viewer_relation: "active" },
+      { id: "NOT_IN_PUBLIC_BASE", is_owned_by_viewer: true, viewer_relation: "active" },
+      { id: "b", viewer_relation: "bad", is_owned_by_viewer: true },
+    ],
+  });
+  assert.ok(overlay);
+  assert.equal(overlay.slots.length, 2, "invalid slot patch filtered");
+  const base = [{ id: "a", display_name: "public", group_key: "public-group" }, { id: "b" }];
+  const merged = mergeViewerSlotOverlay(base, overlay, true);
+  assert.equal(merged.length, 2, "no private-only rows are added");
+  assert.equal(merged[0].display_name, "me");
+  assert.equal(merged[0].group_key, "public-group", "CURRENT public_name group is authoritative");
+  assert.equal(merged[0].is_owned_by_viewer, true);
+  assert.equal(merged[1].is_owned_by_viewer, false);
+  const locked = mergeViewerSlotOverlay(base, overlay, false);
+  assert.equal(locked[0].is_owned_by_viewer, false);
+  assert.equal(locked[0].display_name, "public", "only public base name remains");
+  assert.equal(locked[0].group_key, "public-group", "no private opaque group");
+  assert.equal(locked[0].viewer_relation, "none");
+  for (const key of ["reserved_x_id", "profile_x_user_id", "submitted_icon_url", "x_user_id"]) {
+    assert.equal(locked[0][key] ?? null, null, `denied viewer must not expose ${key}`);
+  }
+  assert.equal(merged[0].x_user_id, "active", "permitted viewer still receives scoped data");
+  assert.equal(merged[0].profile_x_user_id, "private-profile");
+});
+
+test("U01 Active X changed event invalidates old identity before refetch resolves", async () => {
+  const React = (await import("react")).default;
+  const { JSDOM } = await import("jsdom");
+  const { useEventSlotsViewer } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const { ACTIVE_X_CHANGED_EVENT } = await import("../src/lib/client/activeXSwitchEvents.ts");
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "https://flamenode.net/event/e/slots" });
+  const domKeys = ["window", "document", "navigator", "HTMLElement", "Node"];
+  const previousDom = new Map(domKeys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of domKeys) {
+    Object.defineProperty(globalThis, key, {
+      configurable: true, writable: true, value: dom.window[key],
+    });
+  }
+  const { createRoot } = await import("react-dom/client");
+  const previousFetch = globalThis.fetch;
+  const previousAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const makeOverlay = (id) => ({
+    loggedIn: true, authUnavailable: false, isBanned: false,
+    needsTermsAcceptance: false, canReserveSlot: true, canPost: true,
+    operatorOverrideAllowed: false, viewerXId: id, viewerXIdNotice: null,
+    slots: [{ id: "s", viewer_relation: "active", is_owned_by_viewer: true, x_user_id: id }],
+  });
+  const requests = [];
+  globalThis.fetch = async (_url, init) => new Promise((resolve) => {
+    requests.push({ resolve, signal: init.signal });
+  });
+  const baseSlots = [{ id: "s" }];
+  let snapshot;
+  const Harness = () => {
+    snapshot = useEventSlotsViewer("e", baseSlots, true);
+    return React.createElement("div");
+  };
+  const root = createRoot(dom.window.document.getElementById("root"));
+  try {
+    await React.act(async () => root.render(React.createElement(Harness)));
+    assert.equal(requests.length, 1);
+    await React.act(async () => {
+      requests[0].resolve({ ok: true, json: async () => makeOverlay("old") });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    assert.equal(snapshot.canTakeSlot, true);
+    assert.equal(snapshot.slots[0].is_owned_by_viewer, true);
+    await React.act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+    });
+    assert.equal(requests.length, 2);
+    assert.equal(snapshot.loading, true);
+    assert.equal(snapshot.canTakeSlot, false);
+    assert.equal(snapshot.slots[0].is_owned_by_viewer, false);
+    await React.act(async () => {
+      requests[1].resolve({ ok: true, json: async () => makeOverlay("new") });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    assert.equal(snapshot.overlay.viewerXId, "new");
+    assert.equal(snapshot.slots[0].x_user_id, "new");
+    // When an older request ignores AbortSignal, its late response must not
+    // restore the previous viewer's ownership after a subsequent X switch.
+    await React.act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+    });
+    await React.act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+    });
+    assert.equal(requests.length, 4);
+    await React.act(async () => {
+      requests[3].resolve({ ok: true, json: async () => makeOverlay("latest") });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    assert.equal(snapshot.overlay.viewerXId, "latest");
+    await React.act(async () => {
+      requests[2].resolve({ ok: true, json: async () => makeOverlay("stale") });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    assert.equal(snapshot.overlay.viewerXId, "latest", "stale response must not restore ownership");
+  } finally {
+    await React.act(async () => root.unmount());
+    for (const [key, descriptor] of previousDom) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    globalThis.fetch = previousFetch;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousAct;
+    dom.window.close();
+  }
+});
+
+test("U03h mutation receipts expire on Active X refresh, public snapshot, event and unmount", async () => {
+  const React = (await import("react")).default;
+  const { JSDOM } = await import("jsdom");
+  const { useEventSlotsViewer } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const { ACTIVE_X_CHANGED_EVENT } = await import("../src/lib/client/activeXSwitchEvents.ts");
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "https://flamenode.net/event/e/slots" });
+  const domKeys = ["window", "document", "navigator", "HTMLElement", "Node"];
+  const previousDom = new Map(domKeys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of domKeys) {
+    Object.defineProperty(globalThis, key, {
+      configurable: true, writable: true, value: dom.window[key],
+    });
+  }
+  const { createRoot } = await import("react-dom/client");
+  const previousFetch = globalThis.fetch;
+  const previousAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const makeOverlay = (id) => ({
+    loggedIn: true, authUnavailable: false, isBanned: false,
+    needsTermsAcceptance: false, canReserveSlot: true, canPost: true,
+    operatorOverrideAllowed: false, viewerXId: id, viewerXIdNotice: null,
+    slots: [{ id: "s", viewer_relation: "active", is_owned_by_viewer: true, x_user_id: id }],
+  });
+  const requests = [];
+  globalThis.fetch = async (_url, init) => new Promise((resolve) => {
+    requests.push({ resolve, signal: init.signal });
+  });
+  let baseSlots = [{ id: "s" }];
+  let eventId = "e";
+  let snapshot;
+  const Harness = () => {
+    snapshot = useEventSlotsViewer(eventId, baseSlots, true);
+    return React.createElement("div");
+  };
+  const root = createRoot(dom.window.document.getElementById("root"));
+  const render = () => React.act(async () => root.render(React.createElement(Harness)));
+  const settle = (index, overlay) => React.act(async () => {
+    requests[index].resolve({ ok: true, json: async () => overlay });
+    await new Promise(resolve => setTimeout(resolve, 10));
+  });
+  try {
+    await render();
+    assert.equal(snapshot.captureMutationReceipt(), null, "pending cannot authorize a UI receipt");
+    await settle(0, makeOverlay("same"));
+    const oldCapture = snapshot.captureMutationReceipt;
+    const first = oldCapture();
+    assert.equal(typeof first, "function");
+    assert.equal(first(), true);
+    await React.act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+      assert.equal(first(), false, "invalidate before React commits a refresh");
+      assert.equal(oldCapture(), null, "a stale handler cannot capture the next receipt");
+    });
+    assert.equal(snapshot.captureMutationReceipt(), null);
+    await settle(1, makeOverlay("same"));
+    const second = snapshot.captureMutationReceipt();
+    assert.equal(second(), true);
+    assert.equal(first(), false, "same Active X string must not revive old receipt");
+    assert.equal(oldCapture(), null);
+
+    // A new public array can describe the same slot ID owned by a different viewer.
+    baseSlots = [{ id: "s" }];
+    await render();
+    assert.equal(second(), false);
+    assert.equal(snapshot.captureMutationReceipt(), null);
+    await settle(2, makeOverlay("same"));
+    const third = snapshot.captureMutationReceipt();
+    assert.equal(third(), true);
+
+    // An event can reuse both its slot IDs and the same Active X string.
+    eventId = "other";
+    await render();
+    assert.equal(third(), false);
+    await settle(3, makeOverlay("same"));
+    const other = snapshot.captureMutationReceipt();
+    assert.equal(other(), true);
+    eventId = "e";
+    await render();
+    assert.equal(other(), false);
+    await settle(4, makeOverlay("same"));
+    const returned = snapshot.captureMutationReceipt();
+    assert.equal(returned(), true);
+    assert.equal(third(), false);
+
+    // An explicit refresh fences synchronous old callbacks; a denied result
+    // cannot provide a receipt even when it echoes a prior X ID.
+    await React.act(async () => {
+      snapshot.refresh();
+      assert.equal(returned(), false);
+    });
+    await settle(5, { ...makeOverlay("same"), isBanned: true });
+    assert.equal(snapshot.captureMutationReceipt(), null);
+    await React.act(async () => snapshot.refresh());
+    await settle(6, makeOverlay("same"));
+    const final = snapshot.captureMutationReceipt();
+    assert.equal(final(), true);
+    // Render an empty tree to unmount the hook before the final root cleanup.
+    await React.act(async () => root.render(null));
+    assert.equal(final(), false);
+  } finally {
+    await React.act(async () => root.unmount());
+    for (const [key, descriptor] of previousDom) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    globalThis.fetch = previousFetch;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousAct;
+    dom.window.close();
+  }
+});
+
+
+test("U03i RH-014 overlay and mutation receipts cannot revive on pending A-B-A or persisted pagehide/pageshow", async () => {
+  const React = (await import("react")).default;
+  const { JSDOM } = await import("jsdom");
+  const { useEventSlotsViewer } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const { ACTIVE_X_CHANGED_EVENT } = await import("../src/lib/client/activeXSwitchEvents.ts");
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "https://flamenode.net/event/e/slots" });
+  const domKeys = ["window", "document", "navigator", "HTMLElement", "Node"];
+  const previousDom = new Map(domKeys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of domKeys) {
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: dom.window[key] });
+  }
+  const { createRoot } = await import("react-dom/client");
+  const previousFetch = globalThis.fetch;
+  const previousAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const makeOverlay = label => ({
+    loggedIn: true, authUnavailable: false, isBanned: false,
+    needsTermsAcceptance: false, canReserveSlot: true, canPost: false,
+    operatorOverrideAllowed: false, viewerXId: null, viewerXIdNotice: label,
+    slots: [{ id: "s", viewer_relation: "unassigned", is_owned_by_viewer: true,
+      display_name: label, group_key: "private-" + label }],
+  });
+  const requests = [];
+  globalThis.fetch = async (url, init) => new Promise(resolve => {
+    requests.push({ url, init, resolve });
+  });
+  const original = [{ id: "s", display_name: "public" }];
+  const alternate = [{ id: "s", display_name: "public" }];
+  let baseSlots = original, eventId = "a", snapshot;
+  const frames = [];
+  const Harness = () => {
+    snapshot = useEventSlotsViewer(eventId, baseSlots, true);
+    const view = snapshot;
+    React.useLayoutEffect(() => {
+      frames.push({ eventId, baseSlots, notice: view.overlay.viewerXIdNotice,
+        rawSlots: view.overlay.slots.length, name: view.slots[0].display_name,
+        owned: view.slots[0].is_owned_by_viewer, group: view.slots[0].group_key,
+        take: view.canTakeSlot, manage: view.canManageOwnSlots,
+        receipt: view.captureMutationReceipt() !== null, loading: view.loading });
+    });
+    return React.createElement("div", null, view.overlay.viewerXIdNotice, view.slots[0].display_name);
+  };
+  const root = createRoot(dom.window.document.getElementById("root"));
+  const render = () => React.act(async () => root.render(React.createElement(Harness)));
+  const settle = (request, label) => React.act(async () => {
+    request.resolve({ ok: true, json: async () => makeOverlay(label) });
+    await new Promise(resolve => setTimeout(resolve, 10));
+  });
+  const assertHidden = start => {
+    assert.ok(frames.length > start);
+    for (const frame of frames.slice(start)) {
+      assert.equal(frame.notice, null);
+      assert.equal(frame.rawSlots, 0);
+      assert.equal(frame.name, "public");
+      assert.equal(frame.owned, false);
+      assert.equal(frame.group, null);
+      assert.equal(frame.take, false);
+      assert.equal(frame.manage, false);
+      assert.equal(frame.receipt, false);
+      assert.equal(frame.loading, true);
+    }
+    assert.equal(snapshot.captureMutationReceipt(), null);
+  };
+  const pageTransition = (type, persisted) => {
+    const event = new dom.window.Event(type);
+    Object.defineProperty(event, "persisted", { value: persisted });
+    dom.window.dispatchEvent(event);
+  };
+  const pageShow = persisted => pageTransition("pageshow", persisted);
+  const pageHide = persisted => pageTransition("pagehide", persisted);
+  try {
+    await render();
+    assert.equal(requests.length, 1);
+    await settle(requests[0], "old-a");
+    const first = snapshot.captureMutationReceipt();
+    assert.equal(first(), true);
+    assert.equal(snapshot.overlay.viewerXIdNotice, "old-a");
+    // A and B share the very same array; return while B is still pending.
+    let start = frames.length;
+    eventId = "b";
+    await render();
+    assertHidden(start);
+    assert.equal(first(), false);
+    const obsolete = requests[1];
+    start = frames.length;
+    eventId = "a";
+    await render();
+    assertHidden(start);
+    assert.equal(obsolete.init.signal.aborted, true);
+    assert.equal(requests.length, 3);
+    assert.equal(requests[2].url, "/api/events/a/slots/viewer-overlay");
+    await settle(obsolete, "late-b");
+    assertHidden(start);
+    await settle(requests[2], "fresh-a");
+    assert.equal(snapshot.overlay.viewerXIdNotice, "fresh-a");
+    assert.equal(snapshot.slots[0].display_name, "fresh-a");
+    const second = snapshot.captureMutationReceipt();
+    assert.equal(second(), true);
+    assert.equal(first(), false);
+
+    // The same event with a public-array A-B-A transition also retires raw data.
+    start = frames.length;
+    baseSlots = alternate;
+    await render();
+    assertHidden(start);
+    start = frames.length;
+    baseSlots = original;
+    await render();
+    assertHidden(start);
+    assert.equal(requests.length, 5);
+    assert.equal(requests[3].init.signal.aborted, true);
+    await settle(requests[3], "late-array");
+    assertHidden(start);
+    await settle(requests[4], "fresh-array");
+    const third = snapshot.captureMutationReceipt();
+    assert.equal(third(), true);
+    assert.equal(second(), false);
+
+    // Ordinary pageshow is a control; a real persisted signal retires the
+    // null-X viewer receipt synchronously even without a prop change.
+    await React.act(async () => pageShow(false));
+    assert.equal(requests.length, 5);
+    assert.equal(third(), true);
+    assert.equal(snapshot.overlay.viewerXIdNotice, "fresh-array");
+    start = frames.length;
+    await React.act(async () => {
+      pageShow(true);
+      assert.equal(third(), false);
+    });
+    assertHidden(start);
+    assert.equal(requests.length, 6);
+    await settle(requests[5], "new-owner");
+    assert.equal(snapshot.overlay.viewerXIdNotice, "new-owner");
+    const fourth = snapshot.captureMutationReceipt();
+    assert.equal(fourth(), true);
+    start = frames.length;
+    await React.act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+      assert.equal(fourth(), false);
+    });
+    assertHidden(start);
+    assert.equal(requests.length, 7);
+    await settle(requests[6], "new-active");
+    assert.equal(snapshot.overlay.viewerXIdNotice, "new-active");
+    const last = snapshot.captureMutationReceipt();
+    assert.equal(last(), true);
+    // Loaded viewer: nonpersisted hide is a control. Persisted hide must
+    // synchronously remove the private DTO and commit the public-only DOM.
+    await React.act(async () => pageHide(false));
+    assert.equal(last(), true);
+    assert.equal(requests.length, 7);
+    start = frames.length;
+    await React.act(async () => {
+      pageHide(true);
+      assert.equal(last(), false);
+      assert.equal(snapshot.captureMutationReceipt(), null);
+      assert.equal(snapshot.overlay.viewerXIdNotice, null);
+      assert.equal(dom.window.document.getElementById("root").textContent, "public");
+      assert.equal(requests.length, 7);
+    });
+    assertHidden(start);
+    // A public-data refresh, changed Active X and duplicate pagehide while
+    // frozen must not start a private request or revive the old receipt.
+    baseSlots = alternate;
+    await render();
+    await React.act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+      pageHide(true);
+      pageShow(false);
+    });
+    assertHidden(start);
+    assert.equal(requests.length, 7);
+    await React.act(async () => pageShow(true));
+    assertHidden(start);
+    assert.equal(requests.length, 8);
+    await settle(requests[7], "after-hide");
+    assert.equal(snapshot.overlay.viewerXIdNotice, "after-hide");
+    const restored = snapshot.captureMutationReceipt();
+    assert.equal(restored(), true);
+    assert.equal(last(), false);
+    // Pending viewer: hide aborts the GET immediately. Even if its custom
+    // fetcher resolves before pageshow, the private response stays retired.
+    await React.act(async () => snapshot.refresh());
+    assert.equal(restored(), false);
+    assert.equal(requests.length, 9);
+    const held = requests[8];
+    start = frames.length;
+    await React.act(async () => {
+      pageHide(true);
+      assert.equal(held.init.signal.aborted, true);
+    });
+    assertHidden(start);
+    await settle(held, "late-hidden");
+    assertHidden(start);
+    assert.equal(requests.length, 9);
+    await React.act(async () => pageShow(true));
+    assert.equal(requests.length, 10);
+    assertHidden(start);
+    await settle(requests[9], "fresh-restored");
+    assert.equal(snapshot.overlay.viewerXIdNotice, "fresh-restored");
+    const finalReceipt = snapshot.captureMutationReceipt();
+    assert.equal(finalReceipt(), true);
+    await React.act(async () => root.render(null));
+    assert.equal(finalReceipt(), false);
+    pageShow(true);
+    assert.equal(requests.length, 10);
+  } finally {
+    await React.act(async () => root.unmount());
+    for (const [key, descriptor] of previousDom) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    globalThis.fetch = previousFetch;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousAct;
+    dom.window.close();
+  }
+});
+
+test("U01 SSR / JS-disabled public page contains only a safe notice, never reservation controls", async () => {
+  const React = (await import("react")).default;
+  const { renderToString } = await import("react-dom/server");
+  const { EventSlotsViewerIsland } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const html = renderToString(React.createElement(EventSlotsViewerIsland, {
+    eventId: "e",
+    baseSlots: [{ id: "s" }],
+    accepting: false,
+    eventStatus: "ended",
+    children: (viewer) => React.createElement("span", null,
+      viewer.canTakeSlot ? "reserve" : "display-only"),
+  }));
+  assert.match(html, /終了済みのため新規確保はできません/);
+  assert.match(html, /display-only/);
+  assert.doesNotMatch(html, /<button|reserve|viewerXId/i);
+});
+
+test("U03k host serializes mutations and reconciles only a committed current viewer", async () => {
+  const React = (await import("react")).default;
+  const { JSDOM } = await import("jsdom");
+  const { EventSlotsViewerIsland } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const { ACTIVE_X_CHANGED_EVENT } = await import("../src/lib/client/activeXSwitchEvents.ts");
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", {
+    url: "https://flamenode.net/event/e/slots",
+  });
+  const domKeys = ["window", "document", "navigator", "HTMLElement", "Node"];
+  const previousDom = new Map(domKeys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of domKeys) {
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: dom.window[key] });
+  }
+  const { createRoot } = await import("react-dom/client");
+  const previousFetch = globalThis.fetch;
+  const previousAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const requests = [];
+  globalThis.fetch = async (_url, init) => new Promise(resolve => requests.push({ resolve, init }));
+  const makeOverlay = id => ({
+    loggedIn: true, authUnavailable: false, isBanned: false,
+    needsTermsAcceptance: false, canReserveSlot: true, canPost: true,
+    operatorOverrideAllowed: false, viewerXId: id, viewerXIdNotice: null,
+    slots: [{ id: "s", viewer_relation: "active", is_owned_by_viewer: true, x_user_id: id }],
+  });
+  const baseSlots = [{ id: "s" }];
+  let snapshot;
+  let runMutation;
+  let publicReads = 0;
+  let publicReadResult = true;
+  let holdPublicRead = false;
+  const pendingPublicReads = [];
+  let mutationCalls = 0;
+  const outcomes = [];
+  const navigations = [];
+  const refreshPublic = async () => {
+    publicReads += 1;
+    if (holdPublicRead) return new Promise(resolve => pendingPublicReads.push(resolve));
+    return publicReadResult;
+  };
+  const onNavigate = path => navigations.push(path);
+  const onOutcome = (outcome, isCurrent) => outcomes.push({
+    kind: outcome.kind, message: outcome.message, current: isCurrent(),
+  });
+  let speculativeReads = 0;
+  let suspendedRenders = 0;
+  const never = new Promise(() => {});
+  const speculativeRefreshPublic = async () => {
+    speculativeReads += 1;
+    return true;
+  };
+  const Suspend = () => {
+    suspendedRenders += 1;
+    throw never;
+  };
+  const Harness = ({ speculative = false }) => React.createElement(EventSlotsViewerIsland, {
+    eventId: "e", baseSlots, accepting: true, eventStatus: "open",
+    refreshPublic: speculative ? speculativeRefreshPublic : refreshPublic, onNavigate,
+  }, viewer => {
+    snapshot = viewer;
+    runMutation = viewer.runMutation;
+    return speculative
+      ? React.createElement(Suspend)
+      : React.createElement("div", null, viewer.loading ? "loading" : "ready");
+  });
+  const root = createRoot(dom.window.document.getElementById("root"));
+  const tree = (speculative = false) => React.createElement(
+    React.Suspense, { fallback: React.createElement("div", null, "suspended") },
+    React.createElement(Harness, { speculative }),
+  );
+  const render = () => React.act(async () => {
+    root.render(tree());
+    await new Promise(resolve => setTimeout(resolve, 10));
+  });
+  const settleOverlay = (index, id) => React.act(async () => {
+    requests[index].resolve({ ok: true, json: async () => makeOverlay(id) });
+    await new Promise(resolve => setTimeout(resolve, 10));
+  });
+  const presentation = { operation: "reserve", requestedCount: 1, canPost: true };
+
+  try {
+    await render();
+    assert.equal(requests.length, 1);
+    await settleOverlay(0, "x1");
+    assert.equal(snapshot.canManageOwnSlots, true);
+    const firstReceipt = snapshot.captureMutationReceipt();
+    assert.equal(firstReceipt(), true);
+
+    let resolveFirst;
+    let firstResult;
+    let duplicate;
+    await React.act(async () => {
+      const firstPromise = runMutation(presentation, () => {
+        mutationCalls += 1;
+        return new Promise(resolve => { resolveFirst = resolve; });
+      }, onOutcome);
+      duplicate = await runMutation(presentation, async () => {
+        mutationCalls += 1;
+        return { status: 200, result: { ok: true, slotId: "s" } };
+      }, onOutcome);
+      assert.equal(duplicate.kind, "busy");
+      assert.equal(mutationCalls, 1, "single-flight must not issue a second POST");
+      resolveFirst({ status: 200, result: { ok: true, slotId: "s" } });
+      firstResult = await firstPromise;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.equal(firstResult.kind, "settled");
+    assert.equal(firstResult.outcome.kind, "success");
+    assert.equal(outcomes.length, 1);
+    assert.equal(outcomes[0].current, true, "current result callback runs under its receipt");
+    assert.equal(firstReceipt(), false, "the post-mutation refresh retires the old receipt");
+    assert.equal(publicReads, 1, "success performs one RH-020 read");
+    assert.equal(requests.length, 2, "success is followed by one RH-014 read");
+    await settleOverlay(1, "x1");
+
+    let resolveStale;
+    let stalePromise;
+    let staleResult;
+    await React.act(async () => {
+      stalePromise = runMutation(presentation, () => {
+        mutationCalls += 1;
+        return new Promise(resolve => { resolveStale = resolve; });
+      }, onOutcome);
+    });
+    const oldReceipt = snapshot.captureMutationReceipt();
+    assert.equal(oldReceipt(), true);
+    await React.act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+    });
+    assert.equal(oldReceipt(), false);
+    assert.equal(requests.length, 3);
+    await React.act(async () => {
+      resolveStale({ status: 200, result: { ok: true, slotId: "s" } });
+      staleResult = await stalePromise;
+    });
+    assert.equal(staleResult.kind, "stale");
+    assert.equal(publicReads, 1, "no successor read starts before a current receipt commits");
+    assert.equal(outcomes.length, 1, "stale success cannot update successor UI");
+
+    await settleOverlay(2, "x2");
+    assert.equal(publicReads, 2, "the new committed viewer performs a fresh RH-020 read");
+    assert.equal(requests.length, 4, "the current host follows with one RH-014 read");
+    await settleOverlay(3, "x2");
+
+    let resolveStaleGuard;
+    let staleGuardPromise;
+    let staleGuardResult;
+    await React.act(async () => {
+      staleGuardPromise = runMutation(presentation, () => {
+        mutationCalls += 1;
+        return new Promise(resolve => { resolveStaleGuard = resolve; });
+      }, onOutcome);
+    });
+    await React.act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+    });
+    assert.equal(requests.length, 5);
+    await React.act(async () => {
+      resolveStaleGuard({ status: 403, result: { ok: false, reason: "tos_required", message: "terms" } });
+      staleGuardResult = await staleGuardPromise;
+    });
+    assert.equal(staleGuardResult.kind, "stale");
+    assert.equal(navigations.length, 0, "a stale guard cannot navigate the successor");
+    assert.equal(publicReads, 2, "a stale guard does not refresh either read");
+    await settleOverlay(4, "x3");
+
+    let redirectResult;
+    await React.act(async () => {
+      redirectResult = await runMutation(presentation, async () => {
+        mutationCalls += 1;
+        return { status: 403, result: { ok: false, reason: "tos_required", message: "terms" } };
+      }, onOutcome);
+    });
+    assert.equal(redirectResult.kind, "settled");
+    assert.equal(redirectResult.outcome.kind, "redirect");
+    assert.deepEqual(navigations, ["/onboarding?next=%2Fevent%2Fe%2Fslots"]);
+    assert.equal(publicReads, 2, "a current guard redirects without mutation refresh");
+
+    publicReadResult = false;
+    let conflictResult;
+    await React.act(async () => {
+      conflictResult = await runMutation(presentation, async () => {
+        mutationCalls += 1;
+        return { status: 409, result: { ok: false, reason: "slot_conflict", message: "conflict" } };
+      }, onOutcome);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.equal(conflictResult.kind, "settled");
+    assert.equal(conflictResult.outcome.kind, "failure");
+    assert.equal(outcomes.length, 2);
+    assert.equal(outcomes[1].kind, "failure");
+    assert.equal(publicReads, 3, "typed 409 performs one RH-020 read");
+    assert.equal(requests.length, 6, "typed 409 is followed by one RH-014 read even when RH-020 fails");
+    assert.equal(mutationCalls, 5, "no mutation path retries its POST");
+    await settleOverlay(5, "x3");
+
+    // A stale mutation settles under x4, whose public reconciliation is held.
+    // x5 commits before that read settles. The reconciliation must wake again
+    // even though the x5 commit's effect already observed pending=false.
+    let resolveLate;
+    let latePromise;
+    let lateResult;
+    await React.act(async () => {
+      latePromise = runMutation(presentation, () => {
+        mutationCalls += 1;
+        return new Promise(resolve => { resolveLate = resolve; });
+      }, onOutcome);
+    });
+    await React.act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+    });
+    assert.equal(requests.length, 7);
+    await settleOverlay(6, "x4");
+    holdPublicRead = true;
+    await React.act(async () => {
+      resolveLate({ status: 200, result: { ok: true, slotId: "s" } });
+    });
+    assert.equal(publicReads, 4);
+    assert.equal(pendingPublicReads.length, 1);
+    await React.act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+    });
+    assert.equal(requests.length, 8);
+    await settleOverlay(7, "x5");
+    assert.equal(publicReads, 4, "no overlapping stale reconciliation");
+    await React.act(async () => {
+      pendingPublicReads[0](true);
+      lateResult = await latePromise;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.equal(lateResult.kind, "stale");
+    assert.equal(publicReads, 5, "already-committed successor must not lose the read wakeup");
+    assert.equal(pendingPublicReads.length, 2);
+    assert.equal(requests.length, 8, "obsolete public completion cannot refresh x5 private state");
+
+    // The original mutation has returned, but its deferred reconciliation
+    // still owns the successor read. A new POST must not overtake that read.
+    let duringReconcile;
+    await React.act(async () => {
+      duringReconcile = await runMutation(presentation, async () => {
+        mutationCalls += 1;
+        return { status: 200, result: { ok: true, slotId: "s" } };
+      }, onOutcome);
+    });
+    assert.equal(duringReconcile.kind, "busy");
+    assert.equal(mutationCalls, 6, "no POST while successor reconciliation is pending");
+    assert.equal(publicReads, 5, "no competing RH-020 read while reconciliation is pending");
+    assert.equal(requests.length, 8, "no competing RH-014 read while reconciliation is pending");
+
+    await React.act(async () => {
+      pendingPublicReads[1](true);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.equal(requests.length, 9);
+    await settleOverlay(8, "x5");
+    assert.equal(outcomes.length, 2, "stale outcome is not delivered to successor");
+    assert.equal(navigations.length, 1);
+    assert.equal(mutationCalls, 6, "reconciliation never retries the POST");
+
+    // A current result callback can retire the receipt synchronously.
+    // Its requested read-only refresh is still owed by the new host receipt.
+    holdPublicRead = false;
+    publicReadResult = true;
+    let callbackResult;
+    await React.act(async () => {
+      callbackResult = await runMutation(presentation, async () => {
+        mutationCalls += 1;
+        return { status: 200, result: { ok: true, slotId: "s" } };
+      }, (outcome, isCurrent) => {
+        assert.equal(outcome.kind, "success");
+        assert.equal(isCurrent(), true);
+        dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+        assert.equal(isCurrent(), false);
+      });
+    });
+    assert.equal(callbackResult.kind, "settled");
+    assert.equal(publicReads, 5, "do not read under the retired receipt");
+    assert.equal(requests.length, 10);
+    await settleOverlay(9, "x6");
+    assert.equal(publicReads, 6);
+    assert.equal(requests.length, 11, "current successor gets a fresh private read");
+    await settleOverlay(10, "x6");
+    assert.equal(mutationCalls, 7);
+
+    // A throwing presentation callback is not proof the POST failed. Keep
+    // the original error observable while retiring the committed snapshot.
+    const presentationError = new Error("presentation callback failed");
+    const beforeThrow = snapshot.captureMutationReceipt();
+    await React.act(async () => {
+      await assert.rejects(runMutation(presentation, async () => {
+        mutationCalls += 1;
+        return { status: 200, result: { ok: true, slotId: "s" } };
+      }, (outcome, isCurrent) => {
+        assert.equal(outcome.kind, "success");
+        assert.equal(isCurrent(), true);
+        throw presentationError;
+      }), error => error === presentationError);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.equal(mutationCalls, 8, "throwing callback cannot replay a successful POST");
+    assert.equal(publicReads, 7, "successful write still owes one RH-020 read");
+    assert.equal(requests.length, 12, "successful write still owes one RH-014 read");
+    assert.equal(beforeThrow(), false, "throwing callback cannot retain a stale receipt");
+    await settleOverlay(11, "x6");
+
+    // If the callback retires its receipt and then throws, reconciliation
+    // must wait for the successor rather than reading under the old identity.
+    await React.act(async () => {
+      await assert.rejects(runMutation(presentation, async () => {
+        mutationCalls += 1;
+        return { status: 409, result: { ok: false, reason: "slot_conflict", message: "conflict" } };
+      }, (outcome, isCurrent) => {
+        assert.equal(outcome.kind, "failure");
+        assert.equal(isCurrent(), true);
+        dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+        assert.equal(isCurrent(), false);
+        throw presentationError;
+      }), error => error === presentationError);
+    });
+    assert.equal(mutationCalls, 9);
+    assert.equal(publicReads, 7, "retired receipt cannot start a public read");
+    assert.equal(requests.length, 13);
+    await settleOverlay(12, "x7");
+    assert.equal(publicReads, 8, "successor retains the conflict reconciliation");
+    assert.equal(requests.length, 14);
+    await settleOverlay(13, "x7");
+
+    // A non-refresh denial retains its normal read-free policy even when
+    // presentation throws. The host must also release its single-flight lock.
+    await React.act(async () => {
+      await assert.rejects(runMutation(presentation, async () => {
+        mutationCalls += 1;
+        return { status: 400, result: { ok: false, message: "invalid" } };
+      }, () => { throw presentationError; }), error => error === presentationError);
+    });
+    assert.equal(publicReads, 8);
+    assert.equal(requests.length, 14);
+    assert.equal(mutationCalls, 10);
+    let afterThrow;
+    await React.act(async () => {
+      afterThrow = await runMutation(presentation, async () => {
+        mutationCalls += 1;
+        return { status: 400, result: { ok: false, message: "invalid" } };
+      });
+    });
+    assert.equal(afterThrow.kind, "settled");
+    assert.equal(mutationCalls, 11, "lock released after callback exception");
+    assert.equal(publicReads, 8);
+    assert.equal(requests.length, 14);
+
+    // A concurrent transition can render a different public-read port without
+    // committing it. A late stale write still belongs to the committed host.
+    let resolveSpeculativeWrite;
+    let speculativeWrite;
+    await React.act(async () => {
+      speculativeWrite = runMutation(presentation, () => {
+        mutationCalls += 1;
+        return new Promise(resolve => { resolveSpeculativeWrite = resolve; });
+      }, onOutcome);
+    });
+    await React.act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+    });
+    assert.equal(requests.length, 15);
+    await settleOverlay(14, "x8");
+    const committedReceipt = snapshot.captureMutationReceipt();
+    const priorOutcomes = outcomes.length;
+    assert.equal(committedReceipt(), true);
+    await React.act(async () => {
+      React.startTransition(() => root.render(tree(true)));
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.ok(suspendedRenders > 0, "speculative host must actually render");
+    assert.equal(dom.window.document.getElementById("root").textContent, "ready",
+      "transition has not committed its suspended tree");
+    assert.equal(committedReceipt(), true);
+    let speculativeResult;
+    await React.act(async () => {
+      resolveSpeculativeWrite({ status: 200, result: { ok: true, slotId: "s" } });
+      speculativeResult = await speculativeWrite;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.equal(speculativeResult.kind, "stale");
+    assert.equal(speculativeReads, 0, "never call an uncommitted RH-020 port");
+    assert.equal(publicReads, 9, "committed successor owns the public reconciliation");
+    assert.equal(requests.length, 16, "committed successor receives one private read");
+    assert.equal(committedReceipt(), false);
+    assert.equal(outcomes.length, priorOutcomes, "obsolete result is not presented");
+    assert.equal(mutationCalls, 12, "no mutation replay");
+    // Abandon the transition and settle the real read.
+    await render();
+    await settleOverlay(15, "x8");
+    assert.equal(snapshot.canManageOwnSlots, true);
+    assert.equal(speculativeReads, 0);
+    assert.equal(publicReads, 9);
+    assert.equal(requests.length, 16);
+  } finally {
+    await React.act(async () => root.unmount());
+    globalThis.fetch = previousFetch;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousAct;
+    for (const [key, descriptor] of previousDom) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    dom.window.close();
+  }
+});
+
+test("U03p CURRENT reserve dialog count, preview, and operator warning preserve slot-part boundaries", () => {
+  const slot = (id, order, status = "available", start = null) =>
+    ({ id, sort_order: order, start_time: start, status });
+  const base = {
+    anchorId: "a", reserveCount: "3", eventMaxSlots: 2, effectiveMaxSlots: 4,
+    slotGapSec: 900, operatorOverrideAllowed: true, canReserve: true,
+  };
+  const cases = [
+    { name: "untimed order and reserved stop", rows: [slot("c", 3, "reserved"), slot("b", 2), slot("a", 1)],
+      expected: [2, ["a", "b"], "2", [1, 2], true] },
+    { name: "missing ordinal", rows: [slot("a", 1), slot("b", 3)],
+      expected: [1, ["a"], "1", [1], true] },
+    { name: "submitted neighbor", rows: [slot("a", 1), slot("b", 2, "submitted"), slot("c", 3)],
+      expected: [1, ["a"], "1", [1], true] },
+    { name: "effective cap separate from preview", rows: [slot("d", 4), slot("b", 2), slot("a", 1), slot("c", 3)],
+      args: { effectiveMaxSlots: 2 }, expected: [2, ["a", "b", "c"], "2", [1, 2], true] },
+    { name: "operator before acceptance", rows: [slot("a", 1), slot("b", 2)],
+      args: { reserveCount: "1", canReserve: false }, expected: [2, [], "1", [1, 2], true] },
+    { name: "ordinary user no override", rows: [slot("a", 1), slot("b", 2)],
+      args: { operatorOverrideAllowed: false }, expected: [2, ["a", "b"], "2", [1, 2], false] },
+    { name: "nonfinite selection", rows: [slot("a", 1), slot("b", 2)],
+      args: { reserveCount: "NaN" }, expected: [2, [], "NaN", [1, 2], false] },
+    { name: "missing anchor", rows: [slot("b", 2), slot("c", 3)],
+      expected: [0, [], "0", [1], true] },
+    { name: "anchor no longer available", rows: [slot("a", 1, "reserved"), slot("b", 2)],
+      expected: [0, ["a", "b"], "0", [1], true] },
+    { name: "timed part threshold inclusive", rows: [slot("a", 1, "available", 0), slot("b", 2, "available", 900), slot("c", 3, "available", 1801)],
+      expected: [2, ["a", "b"], "2", [1, 2], true] },
+    { name: "JST midnight cannot join even with short gap",
+      rows: [slot("a", 1, "available", 53999), slot("b", 2, "available", 54000)],
+      expected: [1, ["a"], "1", [1], true] },
+    { name: "timed and untimed cannot join", rows: [slot("a", 1, "available", 0), slot("b", 2)],
+      expected: [1, ["a"], "1", [1], true] },
+  ];
+  for (const { name, rows, args, expected } of cases) {
+    const original = rows.slice();
+    const model = deriveSlotReserveSelection({ ...base, ...args, slots: rows });
+    assert.deepEqual([
+      model.reserveMaxCount, model.reservePreviewSlots.map(row => row.id),
+      model.nextReserveCount, model.countOptions, model.operatorOverrideRequired,
+    ], expected, name);
+    assert.deepEqual(rows, original, name + ": do not reorder public rows in place");
+    for (const row of model.reservePreviewSlots) assert.ok(rows.includes(row), name + ": preserve row identity");
+  }
+});
+
+
+test("U03q release/extend confirmation snapshots the original receipt and sends at most one POST", async () => {
+  const { createSlotGroupConfirmation } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const srv = server(200, { ok: true });
+  const presentations = [];
+  let hostCalls = 0;
+  const run = async (presentation, mutate) => {
+    hostCalls += 1;
+    presentations.push(presentation);
+    await mutate();
+    return { kind: "busy" }; // The receipt is consumed even if the host reports busy.
+  };
+  let valid = true;
+  const capture = () => () => valid;
+  assert.equal(createSlotGroupConfirmation("e", { operation: "release", slotId: "s" }, true, () => null), null);
+  const group = createSlotGroupConfirmation("my/event", {
+    operation: "release", slotId: "slot?#", group: { slotLabel: "12:00", size: 3, position: 2 },
+  }, true, capture);
+  assert.equal(group.title, "枠を解放しますか?");
+  assert.equal(group.confirmLabel, "解放する");
+  assert.equal(group.tone, "danger");
+  assert.deepEqual(group.paragraphs, [
+    "12:00 の枠を解放しますか？",
+    "この枠は連続3枠の2枠目です。解放後は必要に応じて前後の枠が別の連続枠に分かれます。",
+  ]);
+  assert.equal(srv.calls.length, 0);
+  assert.equal((await group.submit(run, undefined, srv.fetcher)).kind, "busy");
+  assert.equal((await group.submit(run, undefined, srv.fetcher)).kind, "stale");
+  assertPost(srv.calls[0], "/api/events/my%2Fevent/slots/slot%3F%23/release", undefined);
+  assert.deepEqual(presentations[0], { operation: "release" });
+  assert.equal(hostCalls, 1);
+
+  const intent = { operation: "extend", slotId: "edge", direction: "backward", operatorOverrideRequired: true };
+  const back = createSlotGroupConfirmation("e", intent, false, capture);
+  assert.equal(back.title, "前の枠を追加しますか?");
+  assert.deepEqual(back.paragraphs, ["自分のグループに前方の空き枠を 1 つ追加します。"]);
+  intent.slotId = "other";
+  intent.direction = "forward";
+  intent.operatorOverrideRequired = false;
+  await back.submit(run, undefined, srv.fetcher);
+  assertPost(srv.calls[1], "/api/events/e/slots/edge/extend", {
+    direction: "backward", operator_override: true,
+  });
+  assert.deepEqual(presentations[1], { operation: "extend", canPost: false });
+
+  const forward = createSlotGroupConfirmation("e", intent, true, capture);
+  assert.equal(forward.title, "後ろの枠を追加しますか?");
+  assert.equal(forward.confirmLabel, "追加する");
+  assert.equal(forward.tone, "default");
+  assert.deepEqual(forward.paragraphs, ["自分のグループに後方の空き枠を 1 つ追加します。"]);
+  await forward.submit(run, undefined, srv.fetcher);
+  assertPost(srv.calls[2], "/api/events/e/slots/other/extend", { direction: "forward" });
+  assert.deepEqual(presentations[2], { operation: "extend", canPost: true });
+
+  const canceled = createSlotGroupConfirmation("e", { operation: "release", slotId: "s" }, true, capture);
+  assert.deepEqual(canceled.paragraphs, ["この枠を解放します。よろしいですか?"]);
+  canceled.cancel();
+  assert.equal(canceled.isCurrent(), false);
+  assert.equal((await canceled.submit(run, undefined, srv.fetcher)).kind, "stale");
+  const stale = createSlotGroupConfirmation("e", intent, true, capture);
+  valid = false;
+  assert.equal((await stale.submit(run, undefined, srv.fetcher)).kind, "stale");
+  assert.equal(hostCalls, 3);
+  assert.equal(srv.calls.length, 3, "cancel and stale confirmation never dispatch");
+});
+
+test("U03q unmounted confirmation presentation exposes accessible labels and cancel/confirm controls", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { createSlotGroupConfirmation, SlotGroupConfirmationDialog } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  let calls = 0;
+  const props = {
+    confirmation: createSlotGroupConfirmation("e", {
+      operation: "extend", slotId: "s", direction: "forward", operatorOverrideRequired: false,
+    }, true, () => () => true),
+    runMutation: async () => { calls += 1; return { kind: "busy" }; },
+    onDismiss: () => { calls += 1; },
+    onSubmitted: () => { calls += 1; },
+  };
+  const html = renderToStaticMarkup(React.createElement(SlotGroupConfirmationDialog, props));
+  assert.match(html, /role="alertdialog"/);
+  assert.match(html, /aria-modal="true"/);
+  assert.match(html, /aria-labelledby=/);
+  assert.match(html, /aria-describedby=/);
+  assert.match(html, /後ろの枠を追加しますか/);
+  assert.match(html, /キャンセル/);
+  assert.match(html, /追加する/);
+  const busyHtml = renderToStaticMarkup(React.createElement(SlotGroupConfirmationDialog, { ...props, busy: true }));
+  assert.equal((busyHtml.match(/disabled=""/g) ?? []).length, 2);
+  assert.match(busyHtml, /処理中/);
+  assert.equal(renderToStaticMarkup(React.createElement(SlotGroupConfirmationDialog, {
+    ...props, confirmation: null,
+  })), "");
+  assert.equal(calls, 0, "rendering the candidate never sends or dismisses");
+});
+
+
+test("U03r reserve and merge name forms retain the opening receipt and validate one explicit submission", async () => {
+  const { createSlotNameForm } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const srv = server(200, { ok: true });
+  let hostCalls = 0;
+  const presentations = [];
+  const run = async (presentation, mutate) => {
+    hostCalls += 1;
+    presentations.push(presentation);
+    await mutate();
+    return { kind: "busy" };
+  };
+  let current = true;
+  const capture = () => () => current;
+  const slots = [
+    { id: "s", status: "available", start_time: null, sort_order: 1, label: "#1" },
+    { id: "t", status: "available", start_time: null, sort_order: 2, label: "#2" },
+    { id: "u", status: "reserved", start_time: null, sort_order: 3, label: "#3" },
+  ];
+  const intent = { operation: "reserve", slotId: "s", slotLabel: "#1", slots,
+    eventMaxSlots: 1, effectiveMaxSlots: 4, slotGapSec: 900, operatorOverrideAllowed: true,
+    canReserve: true, viewerXId: "viewer", consecutiveGuidance: "連続枠の案内" };
+  assert.equal(createSlotNameForm("e", intent, true, () => null), null);
+  const form = createSlotNameForm("event/one", intent, false, capture);
+  slots[1].status = "reserved";
+  intent.slotId = "changed";
+  intent.operatorOverrideAllowed = false;
+  for (const [name, count] of [[" ", "1"], ["a".repeat(81), "1"], ["name", "0"],
+    ["name", "3"], ["name", "1.5"], ["name", "Infinity"], ["name", "NaN"]]) {
+    assert.equal(form.submit(name, count, run, undefined, srv.fetcher).kind, "invalid");
+    assert.equal(form.isCurrent(), true);
+  }
+  assert.equal(hostCalls, 0);
+  const submitted = form.submit("  制作者  ", "2", run, undefined, srv.fetcher);
+  assert.equal(submitted.kind, "submitted");
+  assert.equal(form.submit("other", "1", run, undefined, srv.fetcher).kind, "stale");
+  assert.equal((await submitted.result).kind, "busy");
+  assertPost(srv.calls[0], "/api/events/event%2Fone/slots/s/reserve", {
+    display_name: "制作者", consecutive_count: 2, operator_override: true,
+  });
+  assert.deepEqual(presentations[0], { operation: "reserve", requestedCount: 2, canPost: false });
+  const mergeIntent = { operation: "merge", gapSlotId: "gap?#", operatorOverrideRequired: false };
+  const merge = createSlotNameForm("e", mergeIntent, true, capture);
+  mergeIntent.gapSlotId = "changed";
+  mergeIntent.operatorOverrideRequired = true;
+  assert.equal(merge.submit("", "ignored", run, undefined, srv.fetcher).kind, "invalid");
+  const merged = merge.submit(" name ", "ignored", run, undefined, srv.fetcher);
+  assert.equal(merged.kind, "submitted");
+  await merged.result;
+  assertPost(srv.calls[1], "/api/events/e/slot-groups/merge", {
+    gap_slot_id: "gap?#", display_name: "name",
+  });
+  assert.deepEqual(presentations[1], { operation: "merge", canPost: true });
+  const canceled = createSlotNameForm("e", mergeIntent, true, capture);
+  canceled.cancel();
+  assert.equal(canceled.submit("name", "1", run, undefined, srv.fetcher).kind, "stale");
+  const retired = createSlotNameForm("e", mergeIntent, true, capture);
+  current = false;
+  assert.equal(retired.submit("name", "1", run, undefined, srv.fetcher).kind, "stale");
+  assert.equal(hostCalls, 2);
+  assert.equal(srv.calls.length, 2);
+});
+
+test("U03r unmounted reserve and merge forms render CURRENT selection guidance and accessible fields", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { createSlotNameForm, SlotNameFormDialog } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  let effects = 0;
+  const noop = () => { effects += 1; };
+  const intent = { operation: "reserve", slotId: "s", slotLabel: "#1",
+    slots: [1, 2, 3].map(n => ({ id: n === 1 ? "s" : String(n), label: "#" + n,
+      status: "available", start_time: null, sort_order: n })),
+    eventMaxSlots: 2, effectiveMaxSlots: 3, slotGapSec: 900, operatorOverrideAllowed: true,
+    canReserve: true, viewerXId: "creator", consecutiveGuidance: "連続枠の案内",
+    reservationLimitMessage: "予約上限の案内" };
+  const base = {
+    form: createSlotNameForm("e", intent, true, () => () => true),
+    displayName: "制作者", reserveCount: "3", runMutation: async () => { effects += 1; return { kind: "busy" }; },
+    onNameChange: noop, onCountChange: noop, onInvalid: noop, onDismiss: noop, onSubmitted: noop,
+  };
+  const render = props => renderToStaticMarkup(React.createElement(SlotNameFormDialog, { ...base, ...props }));
+  const html = render({});
+  for (const word of ["枠を確保", "表示名・団体名", "取得する枠数", "3枠連続で確保",
+    "この選択は1作品分です", "運営権限による例外操作", "取得予定:", "取得 X ID", "@creator",
+    "予約上限の案内", "確保する", "キャンセル"]) assert.ok(html.includes(word), word);
+  assert.match(html, /role="dialog"/);
+  assert.match(html, /aria-labelledby=/);
+  assert.match(html, /maxLength="80"/i);
+  assert.match(render({ busy: true }), /確保中/);
+  assert.match(render({ error: "確認してください" }), /role="alert"[^>]*>確認してください/);
+  const merge = createSlotNameForm("e", { operation: "merge", gapSlotId: "g", operatorOverrideRequired: true },
+    false, () => () => true);
+  const mergedHtml = render({ form: merge });
+  assert.match(mergedHtml, /role="alertdialog"/);
+  assert.match(mergedHtml, /ここを埋めて結合しますか/);
+  assert.match(mergedHtml, /結合する/);
+  assert.doesNotMatch(mergedHtml, /取得する枠数|取得 X ID/);
+  assert.equal(render({ form: null }), "");
+  assert.equal(effects, 0);
+});
+
+
+test("U03s reserve-name preference is scoped to the original current X receipt; merge never touches storage", async () => {
+  const { createSlotNameForm } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const values = new Map([
+    ["fn:lastSlotDisplayName:v2:x:alice", "Alice name"],
+    ["fn:lastSlotDisplayName:v2:x:bob", "Bob name"],
+    ["fn:lastSlotDisplayName", "legacy name"],
+  ]);
+  const reads = [], writes = [];
+  const store = {
+    getItem(key) { reads.push(key); return values.get(key) ?? null; },
+    setItem(key, value) { writes.push([key, value]); values.set(key, value); },
+  };
+  const srv = server(403, { ok: false, reason: "forbidden" });
+  const run = async (_presentation, mutate) => {
+    await mutate();
+    return { kind: "settled" };
+  };
+  const intent = { operation: "reserve", slotId: "s", slotLabel: "#1",
+    slots: [{ id: "s", status: "available", start_time: null, sort_order: 1, label: "#1" }],
+    eventMaxSlots: 1, effectiveMaxSlots: 1, slotGapSec: 900, operatorOverrideAllowed: false,
+    canReserve: true, viewerXId: " @ALICE ", consecutiveGuidance: "" };
+  let receiptCurrent = true;
+  const capture = () => () => receiptCurrent;
+  const open = (viewerXId, customStore = store) =>
+    createSlotNameForm("e", { ...intent, viewerXId }, true, capture, customStore);
+  const a = open(" @ALICE ");
+  assert.deepEqual(reads, [], "opening controller is not a storage read");
+  assert.equal(a.readInitialDisplayName(), "Alice name");
+  assert.deepEqual(reads, ["fn:lastSlotDisplayName:v2:x:alice"]);
+  assert.equal(a.submit(" ", "1", run, undefined, srv.fetcher).kind, "invalid");
+  assert.deepEqual(writes, []);
+  const submitted = a.submit("  New Alice  ", "1", run, undefined, srv.fetcher);
+  await submitted.result;
+  assert.deepEqual(writes, [["fn:lastSlotDisplayName:v2:x:alice", "New Alice"]]);
+  assert.equal(srv.calls.length, 1, "a server denial still records the explicit attempted name");
+  assert.equal(a.readInitialDisplayName(), "", "consumed dialog cannot expose cached name");
+  assert.equal(open("Alice").readInitialDisplayName(), "New Alice");
+  assert.equal(open("Bob").readInitialDisplayName(), "Bob name");
+  const before = [reads.length, writes.length];
+  for (const invalid of [null, "", " @@@ ", "bad/name", "a".repeat(21)]) {
+    const noX = open(invalid);
+    assert.equal(noX.readInitialDisplayName(), "");
+    await noX.submit("Discord name", "1", run, undefined, srv.fetcher).result;
+  }
+  const merge = createSlotNameForm("e", { operation: "merge", gapSlotId: "g",
+    defaultName: "Left reservation", operatorOverrideRequired: false }, true, capture, store);
+  assert.equal(merge.readInitialDisplayName(), "Left reservation");
+  await merge.submit("Merged name", "1", run, undefined, srv.fetcher).result;
+  const busy = open("alice");
+  await busy.submit("Not admitted", "1", async () => ({ kind: "busy" }), undefined, srv.fetcher).result;
+  const retired = open("alice");
+  receiptCurrent = false;
+  assert.equal(retired.readInitialDisplayName(), "");
+  assert.equal(retired.submit("Old name", "1", run, undefined, srv.fetcher).kind, "stale");
+  assert.deepEqual([reads.length, writes.length], before);
+  receiptCurrent = true;
+  const retiredDuringRead = open("alice", { getItem() { receiptCurrent = false; return "stale secret"; },
+    setItem() { assert.fail("retired storage write"); } });
+  assert.equal(retiredDuringRead.readInitialDisplayName(), "");
+  receiptCurrent = true;
+  const unavailable = open("alice", { getItem() { throw Error("disabled"); }, setItem() { throw Error("quota"); } });
+  assert.equal(unavailable.readInitialDisplayName(), "");
+  const n = srv.calls.length;
+  await unavailable.submit("Still usable", "1", run, undefined, srv.fetcher).result;
+  assert.equal(srv.calls.length, n + 1);
+  assert.equal(values.get("fn:lastSlotDisplayName"), "legacy name");
+  assert.equal(values.get("fn:lastSlotDisplayName:v2:x:bob"), "Bob name");
+});
+
+
+test("U03t name-dialog parent retains same-receipt memory and requires explicit retry", async () => {
+  const { createSlotNameDialogSession } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const intent = { operation: "reserve", slotId: "s", slotLabel: "#1",
+    slots: [{ id: "s", status: "available", start_time: null, sort_order: 1, label: "#1" }],
+    eventMaxSlots: 1, effectiveMaxSlots: 1, slotGapSec: 900, operatorOverrideAllowed: false,
+    canReserve: true, viewerXId: "wrong", consecutiveGuidance: "" };
+  let active = true, state = null;
+  const writes = [], reads = [];
+  const store = { getItem(key) { reads.push(key); throw Error("unavailable"); },
+    setItem(key, value) { writes.push([key, value]); throw Error("quota"); } };
+  const session = createSlotNameDialogSession("e", "Alice", false, true, () => active, next => { state = next; }, store);
+  const srv = server(403, { ok: false });
+  const denial = { kind: "settled", isCurrent: () => active,
+    outcome: { kind: "failure", refresh: false, message: "拒否", reason: undefined } };
+  let posts = 0;
+  const run = async (_presentation, mutate) => { posts++; await mutate(); return denial; };
+  assert.equal(session.open(intent), true);
+  assert.equal(state.displayName, "");
+  const first = state.form;
+  assert.equal(first.intent.viewerXId, "Alice");
+  session.setName(first, "  creator  ");
+  session.setCount(first, "9");
+  assert.equal(state.reserveCount, "1");
+  const submitted = first.submit(state.displayName, state.reserveCount, run, undefined, srv.fetcher);
+  session.observe(first, submitted.result);
+  assert.equal(state.busy, true);
+  assert.equal(session.open(intent), false);
+  session.dismiss(first);
+  assert.equal(state.form, first, "busy dismiss ignored");
+  await submitted.result;
+  await Promise.resolve();
+  assert.notEqual(state.form, first);
+  assert.equal(state.busy, false);
+  assert.equal(state.error, "拒否");
+  assert.equal(state.displayName, "  creator  ");
+  assert.equal(posts, 1, "typed denial does not replay");
+  assert.equal(first.submit("again", "1", run, undefined, srv.fetcher).kind, "stale");
+  session.dismiss(state.form);
+  assert.equal(state, null);
+  assert.equal(session.open(intent), true);
+  assert.equal(state.displayName, "creator", "same receipt memory survives quota failure");
+  assert.deepEqual(writes, [["fn:lastSlotDisplayName:v2:x:alice", "creator"]]);
+  assert.deepEqual(reads, ["fn:lastSlotDisplayName:v2:x:alice"]);
+  const pending = state.form;
+  let settle;
+  const promise = new Promise(resolve => { settle = resolve; });
+  session.observe(pending, promise);
+  active = false;
+  session.retire();
+  settle(denial);
+  await promise;
+  await Promise.resolve();
+  assert.equal(state, null);
+  assert.equal(session.open(intent), false);
+  const successor = createSlotNameDialogSession("e", "Alice", false, true, () => true, next => { state = next; }, store);
+  successor.open(intent);
+  assert.equal(state.displayName, "", "new receipt cannot revive old in-memory name");
+  assert.equal(posts, 1);
+  const forbidden = createSlotNameDialogSession("e", "Alice", false, false, () => true, () => assert.fail("unexpected publish"), store);
+  assert.equal(forbidden.open(intent), false);
+});
+
+test("U03t name-dialog parent closes merge and never reapplies late results to replacement forms", async () => {
+  const { createSlotNameDialogSession } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  let state = null;
+  const session = createSlotNameDialogSession("e", null, true, true, () => true, next => { state = next; }, {
+    getItem() { assert.fail("no storage"); }, setItem() { assert.fail("no storage"); },
+  });
+  const merge = { operation: "merge", gapSlotId: "g", defaultName: "Left", operatorOverrideRequired: false };
+  session.open(merge);
+  const old = state.form;
+  assert.equal(state.displayName, "Left");
+  let complete;
+  const result = new Promise(resolve => { complete = resolve; });
+  session.observe(old, result);
+  assert.equal(state, null, "CURRENT merge closes immediately");
+  session.open({ ...merge, gapSlotId: "next", defaultName: "New left" });
+  const replacement = state;
+  complete({ kind: "busy" });
+  await result;
+  await Promise.resolve();
+  assert.equal(state, replacement);
+  session.setName(old, "wrong");
+  session.dismiss(old);
+  assert.equal(state, replacement);
+  session.retire();
+  assert.equal(state, null);
+});
+
+
+test("U03u group action candidates use committed full groups and canonical private actor IDs", async () => {
+  const { deriveSlotGroupActions } = await import("../apps/site/src/lib/slotReservation.ts");
+  const row = (id, n, status = "available", group_key = null, extra = {}) => ({
+    id, slot_label: "#" + n, start_time: null, sort_order: n, status,
+    group_key, display_name: status === "reserved" ? "Creator" : null,
+    is_owned_by_viewer: status === "reserved", viewer_relation: status === "reserved" ? "active" : "none",
+    reserved_x_id: status === "reserved" ? "x" : null,
+    x_user_id: status === "reserved" ? "actor" : null, ...extra,
+  });
+  const rows = [row("before", 1), row("l1", 2, "reserved", "left"),
+    row("l2", 3, "reserved", "left"), row("gap", 4),
+    row("r", 5, "reserved", "right"), row("after", 6)];
+  const args = { slots: rows, slotId: "l2", canManageOwnSlots: true, publicReadCurrent: true,
+    eventMaxSlots: 3, effectiveMaxSlots: 5, slotGapSec: 900,
+    operatorOverrideAllowed: true, canReserve: true };
+  const empty = { release: null, backward: null, forward: null, merge: null };
+  const run = (changes = {}) => deriveSlotGroupActions({ ...args, ...changes });
+  assert.deepEqual(run(), {
+    release: { slotId: "l2", groupSize: 2, groupPosition: 2, isGroup: true },
+    backward: { slotId: "l1", direction: "backward", operatorOverrideRequired: false },
+    forward: { slotId: "l2", direction: "forward", operatorOverrideRequired: false },
+    merge: null,
+  });
+  assert.deepEqual(run({ slotId: "gap" }).merge, {
+    ok: true, gapSlotId: "gap", defaultName: "Creator", operatorOverrideRequired: true,
+  });
+  assert.deepEqual(run({ slotId: "gap", effectiveMaxSlots: 3 }).merge, {
+    ok: false, overflowMessage: "結合すると4枠となり、イベント上限3枠を超えます",
+  });
+  assert.equal(run({ effectiveMaxSlots: 2 }).forward, null);
+  assert.equal(run({ canReserve: false }).backward.operatorOverrideRequired, true);
+  assert.deepEqual(run({ canManageOwnSlots: false }), empty);
+  assert.deepEqual(run({ publicReadCurrent: false }), empty);
+  assert.deepEqual(run({ slots: [...rows, rows[0]] }), empty);
+  for (const changed of [
+    { x_user_id: "different" }, { x_user_id: undefined }, { reserved_x_id: "different" },
+    { is_owned_by_viewer: false, viewer_relation: "account_other" }, { status: "submitted" },
+    { sort_order: 7 },
+  ]) {
+    assert.equal(run({ slotId: "gap", slots: rows.map(r => r.id === "r" ? { ...r, ...changed } : r) }).merge, null);
+  }
+  const partial = rows.map(r => r.id === "l1" ? { ...r, is_owned_by_viewer: false, viewer_relation: "account_other" } : r);
+  assert.deepEqual(run({ slots: partial }), empty);
+  assert.equal(run({ slotId: "gap", slots: partial }).merge, null);
+  const mixedStatus = rows.map(r => r.id === "l1" ? { ...r, status: "submitted" } : r);
+  assert.deepEqual(run({ slots: mixedStatus }), empty);
+  assert.equal(run({ slotId: "gap", slots: mixedStatus }).merge, null);
+  const nullActors = rows.map(r => r.status === "reserved" ? { ...r, x_user_id: null, reserved_x_id: null, viewer_relation: "unassigned" } : r);
+  assert.equal(run({ slotId: "gap", slots: nullActors }).merge.ok, true);
+  // JST midnight and timed/untimed boundaries cannot be crossed.
+  const midnight = Date.UTC(2026, 10, 29, 15, 0, 0) / 1000;
+  const times = [row("l", 1, "reserved", null, { start_time: midnight - 60 }),
+    row("gap", 2, "available", null, { start_time: midnight }),
+    row("r", 3, "reserved", null, { start_time: midnight + 60 })];
+  assert.equal(run({ slots: times, slotId: "gap" }).merge, null);
+  assert.equal(run({ slots: times, slotId: "l" }).forward, null);
+  assert.deepEqual(rows.map(r => r.id), ["before", "l1", "l2", "gap", "r", "after"]);
+});
+
+
+test("U03v action rows require complete raw RH-014 identity and a matching nontruncated RH-020 layout", async () => {
+  const { parseSlotViewerOverlay, buildSlotActionRows } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const flags = {
+    loggedIn: true, authUnavailable: false, isBanned: false, needsTermsAcceptance: false,
+    canReserveSlot: true, canPost: true, operatorOverrideAllowed: false, viewerXId: "creator", viewerXIdNotice: null,
+  };
+  const layout = [1, 2, 3].map(n => ({ id: String(n), start_time: null, sort_order: n }));
+  const live = { truncated: false, slots: [
+    { id: "1", status: "reserved" }, { id: "2", status: "available" }, { id: "3", status: "reserved" },
+  ] };
+  const owner = { id: "1", display_name: "Private", reserved_x_id: "creator", group_key: "viewer-group-1",
+    x_user_id: "actor", viewer_relation: "active", is_owned_by_viewer: true };
+  const other = { ...owner, id: "3", group_key: "viewer-group-2" };
+  const parse = slots => parseSlotViewerOverlay({ ...flags, slots });
+  const overlay = parse([owner, other]);
+  const base = { layout, live, overlay, publicReadCurrent: true, canManageOwnSlots: true, visibilityMode: "anonymous" };
+  const build = changes => buildSlotActionRows({ ...base, ...changes });
+  const rows = build({});
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].x_user_id, "actor");
+  assert.equal(rows[0].group_key, "viewer-group-1");
+  assert.equal(rows[1].is_owned_by_viewer, false);
+  assert.equal(rows[1].status, "available");
+  assert.equal(rows[2].reserved_x_id, "creator");
+  for (const visibilityMode of ["public_name", null, undefined, "unknown"]) assert.equal(build({ visibilityMode }), null);
+  assert.equal(build({ visibilityMode: "hidden" }).length, 3);
+  for (const changes of [
+    { publicReadCurrent: false }, { canManageOwnSlots: false }, { live: null },
+    { live: { ...live, truncated: true } }, { live: { ...live, slots: live.slots.slice(0, 2) } },
+    { live: { ...live, slots: [...live.slots, live.slots[0]] } },
+    { layout: [...layout, layout[0]] }, { layout: layout.slice(0, 2) },
+    { overlay: { ...overlay, loggedIn: false } }, { overlay: { ...overlay, authUnavailable: true } },
+    { overlay: { ...overlay, isBanned: true } }, { overlay: { ...overlay, needsTermsAcceptance: true } },
+    { overlay: parse([owner, { ...other, id: "unknown" }]) },
+    { overlay: parse([owner, { ...other, id: "2" }]) },
+    { overlay: parse([owner, owner, other]) },
+  ]) assert.equal(build(changes), null);
+  for (const field of ["x_user_id", "reserved_x_id", "group_key", "display_name"]) {
+    const missing = { ...owner };
+    delete missing[field];
+    const malformed = parse([missing, other]);
+    assert.equal(malformed.slots[0].is_owned_by_viewer, true, "legacy read badge stays unchanged");
+    assert.equal(malformed.actionRowsComplete, false);
+    assert.equal(build({ overlay: malformed }), null);
+  }
+  for (const invalid of ["", " ", 123, undefined, null]) {
+    assert.equal(build({ overlay: parse([{ ...owner, x_user_id: invalid }, other]) }), null);
+  }
+  const unassigned = { ...owner, x_user_id: null, reserved_x_id: null, viewer_relation: "unassigned" };
+  assert.equal(build({ overlay: parse([unassigned, { ...unassigned, id: "3" }]) })[0].x_user_id, null);
+  const { actionRowsComplete: _evidence, ...unproven } = overlay;
+  assert.equal(build({ overlay: unproven }), null);
+  assert.equal(parse([owner, { id: "other", viewer_relation: "bad" }]).actionRowsComplete, false);
+});
+
+
+test("U03w mounted name dialog retires on Active X switch and BFCache; late denial cannot overwrite successor", async () => {
+  const React = (await import("react")).default;
+  const { JSDOM } = await import("jsdom");
+  const { EventSlotsViewerIsland, useSlotNameDialog, useSlotGroupConfirmation } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const { ACTIVE_X_CHANGED_EVENT } = await import("../src/lib/client/activeXSwitchEvents.ts");
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", {
+    url: "https://flamenode.net/event/e/slots",
+  });
+  const domKeys = ["window", "document", "navigator", "HTMLElement", "Node"];
+  const previousDom = new Map(domKeys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of domKeys) Object.defineProperty(globalThis, key, {
+    configurable: true, writable: true, value: dom.window[key],
+  });
+  const previousFetch = globalThis.fetch;
+  const previousAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const { createRoot } = await import("react-dom/client");
+  const gets = [], posts = [], writes = [], reads = [], outcomes = [];
+  let publicReads = 0;
+  const values = new Map([
+    ["fn:lastSlotDisplayName:v2:x:alice", "Alice private preference"],
+    ["fn:lastSlotDisplayName:v2:x:bob", "Bob private preference"],
+  ]);
+  const storage = {
+    getItem(key) { reads.push(key); return values.get(key) ?? null; },
+    setItem(key, value) { writes.push([key, value]); throw Error("quota"); },
+  };
+  globalThis.fetch = async (url, init) => new Promise(resolve => {
+    const call = { url, init, resolve };
+    if (init?.method === "POST") posts.push(call);
+    else gets.push(call);
+  });
+  const makeOverlay = viewerXId => ({
+    loggedIn: true, authUnavailable: false, isBanned: false, needsTermsAcceptance: false,
+    canReserveSlot: true, canPost: true, operatorOverrideAllowed: false,
+    viewerXId, viewerXIdNotice: null, slots: [],
+  });
+  const slots = [{ id: "s", status: "available", start_time: null, sort_order: 1, label: "#1" }];
+  const intent = { operation: "reserve", slotId: "s", slotLabel: "#1", slots,
+    eventMaxSlots: 1, effectiveMaxSlots: 1, slotGapSec: 900,
+    operatorOverrideAllowed: false, canReserve: true, viewerXId: "untrusted", consecutiveGuidance: "" };
+  const baseSlots = [{ id: "s" }];
+  let committed, committedGroup;
+  const onOutcome = outcome => outcomes.push(outcome);
+  const refreshPublic = async () => { publicReads++; return true; };
+  function DialogHarness({ viewer }) {
+    const nameDialog = useSlotNameDialog("e", viewer, onOutcome, storage);
+    const groupDialog = useSlotGroupConfirmation("e", viewer, onOutcome);
+    React.useLayoutEffect(() => { committed = nameDialog; committedGroup = groupDialog; }, [nameDialog, groupDialog]);
+    return React.createElement(React.Fragment, null, nameDialog.dialog, groupDialog.dialog);
+  }
+  function Harness() {
+    return React.createElement(EventSlotsViewerIsland, {
+      eventId: "e", baseSlots, accepting: true, eventStatus: "open", refreshPublic,
+    }, viewer => React.createElement(DialogHarness, { viewer }));
+  }
+  const root = createRoot(dom.window.document.getElementById("root"));
+  const settleGet = (index, viewerXId) => React.act(async () => {
+    gets[index].resolve({ ok: true, status: 200, json: async () => makeOverlay(viewerXId) });
+    await new Promise(resolve => setTimeout(resolve, 10));
+  });
+  const form = () => dom.window.document.querySelector("form[role='dialog']");
+  const name = () => form()?.querySelector("input")?.value;
+  const submit = () => form().dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+  const page = (type) => {
+    const event = new dom.window.Event(type);
+    Object.defineProperty(event, "persisted", { value: true });
+    dom.window.dispatchEvent(event);
+  };
+  try {
+    await React.act(async () => root.render(React.createElement(Harness)));
+    assert.equal(gets.length, 1);
+    await React.act(async () => assert.equal(committed.open(intent), false, "pending viewer cannot open"));
+    await React.act(async () => assert.equal(committedGroup.open({ operation: "release", slotId: "s" }), false));
+    await settleGet(0, "Alice");
+    await React.act(async () => assert.equal(committed.open(intent), true));
+    const oldOpen = committed.open;
+    assert.equal(name(), "Alice private preference");
+    assert.equal(posts.length, 0);
+    await React.act(async () => submit());
+    assert.equal(posts.length, 1);
+    assertPost(posts[0], "/api/events/e/slots/s/reserve", {
+      display_name: "Alice private preference", consecutive_count: 1,
+    });
+    assert.equal(form().querySelector("button[type='submit']").disabled, true);
+    assert.deepEqual(writes, [["fn:lastSlotDisplayName:v2:x:alice", "Alice private preference"]]);
+    // An Active X change retires the old receipt while the POST is unresolved.
+    await React.act(async () => dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT)));
+    assert.equal(form(), null);
+    assert.equal(gets.length, 2);
+    await React.act(async () => assert.equal(oldOpen(intent), false));
+    await settleGet(1, "Bob");
+    await React.act(async () => assert.equal(committed.open(intent), true));
+    assert.equal(name(), "Bob private preference");
+    await React.act(async () => {
+      posts[0].resolve({ ok: false, status: 403, json: async () => ({
+        ok: false, message: "Alice old denial", reason: "forbidden",
+      }) });
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.equal(name(), "Bob private preference");
+    assert.doesNotMatch(form().textContent, /Alice old denial|Alice private preference/);
+    assert.equal(outcomes.length, 0, "stale typed denial must not publish");
+    assert.equal(publicReads, 0, "non-refresh denial does not reconcile");
+    assert.equal(gets.length, 2);
+    assert.equal(posts.length, 1);
+    const beforeFreeze = committed.open;
+    await React.act(async () => page("pagehide"));
+    assert.equal(form(), null);
+    assert.equal(gets.length, 2, "frozen document must not fetch");
+    await React.act(async () => assert.equal(beforeFreeze(intent), false));
+    await React.act(async () => page("pageshow"));
+    assert.equal(gets.length, 3);
+    assert.equal(form(), null);
+    await settleGet(2, "Bob");
+    assert.equal(form(), null, "restoration never reopens a private dialog automatically");
+    await React.act(async () => assert.equal(committed.open(intent), true));
+    assert.equal(name(), "Bob private preference");
+    assert.deepEqual(reads, [
+      "fn:lastSlotDisplayName:v2:x:alice",
+      "fn:lastSlotDisplayName:v2:x:bob",
+      "fn:lastSlotDisplayName:v2:x:bob",
+    ]);
+    assert.equal(posts.length, 1, "no replay across viewer switch or BFCache");
+
+    // U03x: the release/extend parent uses the same committed viewer scope.
+    // Synthetic intents exercise lifecycle only, not canonical group admission.
+    await React.act(async () => form().querySelector("button[type='button']").click());
+    const groupDialog = () => dom.window.document.querySelector("[role='alertdialog']");
+    const groupConfirm = () => Array.from(groupDialog().querySelectorAll("button")).at(-1).click();
+    const release = { operation: "release", slotId: "s",
+      group: { slotLabel: "Bob old group", size: 2, position: 1 } };
+    const extend = { operation: "extend", slotId: "s", direction: "forward", operatorOverrideRequired: false };
+    await React.act(async () => assert.equal(committedGroup.open(release), true));
+    assert.match(groupDialog().textContent, /Bob old group/);
+    assert.equal(posts.length, 1, "open does not submit");
+    // Replacing a confirmation retires the prior one. Escape is cancel only.
+    await React.act(async () => assert.equal(committedGroup.open(extend), true));
+    assert.doesNotMatch(groupDialog().textContent, /Bob old group/);
+    await React.act(async () => dom.window.document.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape" })));
+    assert.equal(groupDialog(), null);
+    assert.equal(posts.length, 1);
+    await React.act(async () => assert.equal(committedGroup.open(release), true));
+    const oldGroupOpen = committedGroup.open;
+    await React.act(async () => groupConfirm());
+    assert.equal(groupDialog(), null, "CURRENT closes on confirm before result");
+    assert.equal(posts.length, 2);
+    assertPost(posts[1], "/api/events/e/slots/s/release", undefined);
+    await React.act(async () => dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT)));
+    assert.equal(groupDialog(), null);
+    assert.equal(gets.length, 4);
+    await React.act(async () => assert.equal(oldGroupOpen(release), false));
+    await settleGet(3, "Alice");
+    await React.act(async () => assert.equal(committedGroup.open(extend), true));
+    assert.match(groupDialog().textContent, /後ろの枠/);
+    await React.act(async () => {
+      posts[1].resolve({ ok: false, status: 403, json: async () => ({
+        ok: false, message: "Bob old denial", reason: "forbidden",
+      }) });
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.match(groupDialog().textContent, /後ろの枠/);
+    assert.doesNotMatch(groupDialog().textContent, /Bob old denial|Bob old group/);
+    assert.equal(outcomes.length, 0);
+    assert.equal(publicReads, 0);
+    const beforeGroupFreeze = committedGroup.open;
+    await React.act(async () => page("pagehide"));
+    assert.equal(groupDialog(), null);
+    assert.equal(gets.length, 4);
+    await React.act(async () => assert.equal(beforeGroupFreeze(release), false));
+    await React.act(async () => page("pageshow"));
+    assert.equal(gets.length, 5);
+    await settleGet(4, "Alice");
+    assert.equal(groupDialog(), null, "restoration never reopens a confirmation");
+    await React.act(async () => assert.equal(committedGroup.open(extend), true));
+    await React.act(async () => groupConfirm());
+    assert.equal(groupDialog(), null);
+    assert.equal(posts.length, 3);
+    assertPost(posts[2], "/api/events/e/slots/s/extend", { direction: "forward" });
+    await React.act(async () => {
+      posts[2].resolve({ ok: false, status: 403, json: async () => ({
+        ok: false, message: "current denial", reason: "forbidden",
+      }) });
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.equal(groupDialog(), null);
+    assert.equal(outcomes.length, 1, "current typed denial is presented by the host");
+    assert.equal(publicReads, 0);
+    assert.equal(gets.length, 5);
+    assert.equal(posts.length, 3, "no implicit retry or replay");
+  } finally {
+    await React.act(async () => root.unmount());
+    globalThis.fetch = previousFetch;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousAct;
+    for (const [key, descriptor] of previousDom) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    dom.window.close();
+  }
+});
