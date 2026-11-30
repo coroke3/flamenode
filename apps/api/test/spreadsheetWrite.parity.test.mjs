@@ -3112,8 +3112,18 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("MIG-0638 U02: video_events composite-key signed Import UPSERT combines catalog, before-images, both FKs and release rows", async () => {
+  test("MIG-0638 U02: video_events composite-key signed Import UPSERT combines catalog, before-images, both FKs and release rows", async (t) => {
     resetAllCaches();
+    // Count only spreadsheet-preview HMAC verification, not auth/session
+    // crypto, and delegate to the real WebCrypto operation.
+    let previewVerifications = 0;
+    const originalVerify = globalThis.crypto.subtle.verify;
+    t.mock.method(globalThis.crypto.subtle, "verify", function (algorithm, key, signature, data) {
+      if (new TextDecoder().decode(data).startsWith("flamenode/spreadsheet-import-preview/v1\0")) {
+        previewVerifications++;
+      }
+      return originalVerify.call(this, algorithm, key, signature, data);
+    });
     const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
     const originalPrepare = honoD1.prepare;
     const combinedSql = [];
@@ -3142,11 +3152,14 @@ if (runUnderRootTsx(import.meta.url)) {
       const beforeAudits = allAudits(honoSqlite);
       const beforeQueue = allQueueRows(honoSqlite);
       const beforeCold = { ...honoD1.stats };
+      const beforeColdVerifications = previewVerifications;
       honoD1.stats.maxBinds = 0;
       const applied = await callHono("POST", "/import", {
         ...input,
         previewToken: preview.body.previewToken,
       });
+      assert.equal(previewVerifications - beforeColdVerifications, 1,
+        "cold apply authenticates the signed envelope exactly once");
       assert.equal(applied.status, 200, applied.text);
       contracts.AdminSpreadsheetImportApplyResponseSchema.parse(applied.body);
       assert.deepEqual(
@@ -3192,10 +3205,13 @@ if (runUnderRootTsx(import.meta.url)) {
       const warmPreview = await callHono("POST", "/import", { ...warmInput, dryRun: true });
       assert.equal(warmPreview.status, 200);
       const beforeWarm = { ...honoD1.stats };
+      const beforeWarmVerifications = previewVerifications;
       const warmApplied = await callHono("POST", "/import", {
         ...warmInput,
         previewToken: warmPreview.body.previewToken,
       });
+      assert.equal(previewVerifications - beforeWarmVerifications, 1,
+        "warm apply authenticates the signed envelope exactly once");
       assert.equal(warmApplied.status, 200, warmApplied.text);
       contracts.AdminSpreadsheetImportApplyResponseSchema.parse(warmApplied.body);
       assert.deepEqual(

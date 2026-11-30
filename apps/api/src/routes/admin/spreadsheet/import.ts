@@ -32,6 +32,7 @@ import { assertSpreadsheetImportColumns, prepareSpreadsheetImportRows } from "./
 import {
   buildSpreadsheetImportPreviewBinding,
   issueSpreadsheetImportPreviewToken,
+  matchesAuthenticatedSpreadsheetImportPreviewBinding,
   requireSpreadsheetImportPreviewSecret,
   verifySpreadsheetImportPreviewToken,
   verifySpreadsheetImportPreviewTokenEnvelope,
@@ -218,6 +219,7 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     const previewToken = typeof rawBody.previewToken === "string" ? rawBody.previewToken : "";
     const nowSeconds = Math.floor(Date.now() / 1000);
     let secret: string | null = null;
+    let authenticatedEnvelope: SpreadsheetImportPreviewClaims | null = null;
     let ctx: SpreadsheetWriteTableContext;
     let foreignKeys: readonly SpreadsheetForeignKey[];
     let rows: Record<string, string | null>[];
@@ -249,6 +251,7 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
       if (!envelope) {
         return c.json({ error: "preview_required" }, 409, PRIVATE_HEADERS);
       }
+      authenticatedEnvelope = envelope;
 
       const safeClaimColumns =
         envelope.columns.every(isValidSqliteTableName) &&
@@ -257,7 +260,8 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         const parsed = prepareSpreadsheetImportRows({
           text,
           rows: inputRows,
-          columnNames: envelope.columns,
+          // Do not hand the authenticated claim's own array to the parser.
+          columnNames: [...envelope.columns],
           hasHeader,
           delimiter,
         });
@@ -412,9 +416,16 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     if (!previewToken) {
       return c.json({ error: "preview_required" }, 409, PRIVATE_HEADERS);
     }
-    const claims = await verifySpreadsheetImportPreviewToken(previewToken, signingSecret, previewBinding, {
-      now: nowSeconds,
-    });
+    // The allowlisted early path already verified the exact immutable token
+    // with signingSecret and the same nowSeconds. Reuse only that request's
+    // authenticated claims, but still compare every live binding field
+    // (including schema fingerprint, column/PK order and payload digest).
+    const claims = authenticatedEnvelope
+      ? (matchesAuthenticatedSpreadsheetImportPreviewBinding(authenticatedEnvelope, previewBinding)
+          ? authenticatedEnvelope : null)
+      : await verifySpreadsheetImportPreviewToken(previewToken, signingSecret, previewBinding, {
+          now: nowSeconds,
+        });
     if (!claims) {
       return c.json({ error: "preview_required" }, 409, PRIVATE_HEADERS);
     }

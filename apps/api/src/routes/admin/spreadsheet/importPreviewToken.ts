@@ -216,7 +216,10 @@ function isClaims(value: unknown): value is SpreadsheetImportPreviewClaims {
   );
 }
 
-function sameBinding(
+/** Compare all live binding fields only; callers MUST already have authenticated
+ * the claims with the same secret, request identity and fixed request clock.
+ * This is not a token verifier or a substitute for nonce/CAS admission. */
+export function matchesAuthenticatedSpreadsheetImportPreviewBinding(
   claims: SpreadsheetImportPreviewClaims,
   expected: SpreadsheetImportPreviewBinding,
 ): boolean {
@@ -317,7 +320,7 @@ export async function verifySpreadsheetImportPreviewToken(
   if (!(await verifySignature(signingSecret, encodedClaims, signature))) return null;
   try {
     const claims = JSON.parse(new TextDecoder().decode(claimBytes)) as unknown;
-    if (!isClaims(claims) || !sameBinding(claims, expected)) return null;
+    if (!isClaims(claims) || !matchesAuthenticatedSpreadsheetImportPreviewBinding(claims, expected)) return null;
     const now = options.now ?? Math.floor(Date.now() / 1000);
     if (claims.issuedAt > now + CLOCK_SKEW_SECONDS) return null;
     if (claims.expiresAt <= now) return null;

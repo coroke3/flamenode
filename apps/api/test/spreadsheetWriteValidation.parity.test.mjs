@@ -650,6 +650,7 @@ test("CURRENT import upsert planner counts INSERT UPDATE and skip without D1 eff
 
 test("U02 preview token binds operator, table, schema and payload and rejects expiry or tampering", async () => {
   const { buildSpreadsheetImportPreviewBinding, issueSpreadsheetImportPreviewToken, verifySpreadsheetImportPreviewToken,
+    verifySpreadsheetImportPreviewTokenEnvelope, matchesAuthenticatedSpreadsheetImportPreviewBinding,
     requireSpreadsheetImportPreviewSecret, SPREADSHEET_IMPORT_PREVIEW_TTL_SECONDS } =
     await import("../src/routes/admin/spreadsheet/importPreviewToken.ts");
   const secret = "this-is-a-valid-test-preview-secret-of-40-chars";
@@ -681,6 +682,32 @@ test("U02 preview token binds operator, table, schema and payload and rejects ex
   parts[3] = (parts[3][0] === "A" ? "B" : "A") + parts[3].slice(1);
   const corrupted = parts.join(".");
   assert.equal(await verifySpreadsheetImportPreviewToken(corrupted, secret, binding, { now: 1800000001 }), null);
+
+  // The early signed-envelope path must still compare every live binding
+  // field, and agree with the full verifier for the identical request clock.
+  const now = 1800000001;
+  const verified = await verifySpreadsheetImportPreviewTokenEnvelope(token, secret, {
+    operatorUserId: binding.operatorUserId, table: binding.table, mode: binding.mode,
+  }, { now });
+  assert.ok(verified);
+  assert.deepEqual(verified, claims);
+  const changedBindings = [
+    [binding, true],
+    [{ ...binding, operatorUserId: "operator-2" }, false],
+    [{ ...binding, table: "video_members" }, false],
+    [{ ...binding, mode: "insert" }, false],
+    [{ ...binding, columns: [...binding.columns].reverse() }, false],
+    [{ ...binding, primaryKeys: [...binding.primaryKeys].reverse() }, false],
+    [{ ...binding, payloadHash: "0".repeat(64) }, false],
+    [{ ...binding, schemaFingerprint: "1".repeat(64) }, false],
+  ];
+  for (const [live, expected] of changedBindings) {
+    assert.equal(matchesAuthenticatedSpreadsheetImportPreviewBinding(verified, live), expected);
+    assert.equal(Boolean(await verifySpreadsheetImportPreviewToken(token, secret, live, { now })), expected);
+  }
+  assert.equal(await verifySpreadsheetImportPreviewTokenEnvelope(token, secret, binding,
+    { now: claims.expiresAt }), null);
+  assert.equal(await verifySpreadsheetImportPreviewTokenEnvelope(corrupted, secret, binding, { now }), null);
   assert.throws(() => requireSpreadsheetImportPreviewSecret("short"), /preview_unavailable/);
   await assert.rejects(() => issueSpreadsheetImportPreviewToken(binding, secret, { now: 1800000000, nonce: "invalid" }), /preview_unavailable/);
 });
