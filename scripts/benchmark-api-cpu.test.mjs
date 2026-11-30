@@ -12,7 +12,7 @@ import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
-  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
+  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
 async function loadReplayWorker(generation, script, body) {
@@ -2921,6 +2921,52 @@ test("MIG-0639 / MIG-0626 U06: opt-in X-keyed per-check fixture and exact receip
     "invalid 404 must reject a missing private/no-store header");
 });
 
+test("MIG-0639 / MIG-0626 U06: opt-in failed-notification fixture and exact receipts", async () => {
+  const plan = { adminToken: "mig0626-notification-fixture" };
+  const standard = buildScenarios(plan);
+  assert.equal(standard.length, 155);
+  assert.ok(!standard.some(s => s.id === NOTIFICATION_FAILED_VOLUME_SCENARIO_ID));
+  const selected = buildScenarios(plan, { includeAdminLikeCountDrift: true, includeAdminNotificationFailedVolume: true });
+  assert.equal(selected.length, 157);
+  assert.deepEqual(selectBenchmarkScenarios(selected, [NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, LIKE_COUNT_DRIFT_SCENARIO_ID]).map(s => s.id),
+    [LIKE_COUNT_DRIFT_SCENARIO_ID, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, "BASELINE"]);
+  const sc = buildAdminNotificationFailedVolumeScenario();
+  assert.equal(sc.runtimeClass, "S2");
+  const normal = sc.kinds.normal();
+  const limit = sc.kinds.limit();
+  const invalid = sc.kinds.invalid();
+  assert.equal(normal.path, "/api/admin-read/ops/health/checks/notification_failed_volume");
+  assert.equal(normal.fixtureReceipt.expectedFailedCount, 19);
+  assert.equal(limit.fixtureReceipt.expectedFailedCount, 500);
+  assert.equal(invalid.setup, undefined);
+  const target = await createInprocTarget(plan);
+  try {
+    await target.exec(normal.setup);
+    await target.exec(limit.setup);
+    await target.exec(normal.setup);
+  } finally { await target.close(); }
+  const headers = new Headers({ "content-type": "application/json; charset=utf-8", "cache-control": "private, no-store" });
+  const body = (count, status) => JSON.stringify({ status: "all", results: [{
+    id: "notification_failed_volume", label: "notification_outbox failed 件数", status, count,
+    samples: Array.from({ length: 5 }, (_, i) => "bench-u06-failed-volume-" + (count-i) + " (video_approved)"),
+    note: "失敗通知は手動再送またはキャンセルし、古い failed は cleanup の TTL で削除します。",
+  }], error: null });
+  for (const [spec, count, status] of [[normal, 19, "info"], [limit, 500, "warn"]]) {
+    assert.deepEqual(spec.fixtureReceipt.expectedD1PerQueryRows, [1, 5]);
+    const ok = body(count, status);
+    assert.equal(notificationFailedVolumeResponseMismatch(spec, ok, headers, 2, [1, 5]), false);
+    assert.equal(notificationFailedVolumeResponseMismatch(spec, body(count+1, status), headers, 2, [1, 5]), true);
+    assert.equal(notificationFailedVolumeResponseMismatch(spec, body(count, "ok"), headers, 2, [1, 5]), true);
+    assert.equal(notificationFailedVolumeResponseMismatch(spec, ok, headers, 3, [1, 5, 1]), true);
+    assert.equal(notificationFailedVolumeResponseMismatch(spec, ok, headers, 2, [1, 4]), true);
+    assert.equal(notificationFailedVolumeResponseMismatch(spec, ok, new Headers({ "content-type": "application/jsonp", "cache-control": "private, no-store" }), 2, [1, 5]), true);
+    assert.equal(notificationFailedVolumeResponseMismatch(spec, ok, new Headers({ "content-type": "application/json" }), 2, [1, 5]), true);
+    assert.equal(notificationFailedVolumeResponseMismatch(spec, ok.replace("video_approved", "changed"), headers, 2, [1, 5]), true);
+  }
+  assert.equal(notificationFailedVolumeResponseMismatch(invalid, '{"error":"not_found"}', headers, 1, [1]), false);
+  assert.equal(notificationFailedVolumeResponseMismatch(invalid, '{"error":"unavailable"}', headers, 1, [1]), true);
+});
+
 test("MIG-0639: CLI dry-run selects the exact real inventory and rejects invalid ids before output", () => {
   const script = fileURLToPath(new URL("./benchmark-api-cpu.mjs", import.meta.url));
   const run = (...args) => {
@@ -2940,6 +2986,8 @@ test("MIG-0639: CLI dry-run selects the exact real inventory and rejects invalid
     [["--only", "S4,RH-013,S4"], ["RH-013", "S4", "BASELINE"]],
     [["--only", "RH-031-PLAYLIST"], ["RH-031-PLAYLIST", "BASELINE"]],
     [["--only", LIKE_COUNT_DRIFT_SCENARIO_ID], [LIKE_COUNT_DRIFT_SCENARIO_ID, "BASELINE"]],
+    [["--only", NOTIFICATION_FAILED_VOLUME_SCENARIO_ID], [NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, "BASELINE"]],
+    [["--only", NOTIFICATION_FAILED_VOLUME_SCENARIO_ID + "," + LIKE_COUNT_DRIFT_SCENARIO_ID], [LIKE_COUNT_DRIFT_SCENARIO_ID, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, "BASELINE"]],
     [["--only", "BASELINE"], ["BASELINE"]],
   ]) {
     const child = run(...args);

@@ -901,7 +901,7 @@ export async function dispatchAuthJsSession(factory, request, bindings) {
   return router.fetch(new Request(origin + "/api/auth/session", { headers }));
 }
 
-export function buildScenarios(ctx, { includePending = false, includeEventPlaylist = false, includeAdminLikeCountDrift = false } = {}) {
+export function buildScenarios(ctx, { includePending = false, includeEventPlaylist = false, includeAdminLikeCountDrift = false, includeAdminNotificationFailedVolume = false } = {}) {
   const stats = (padBytes) => {
     const base = { schema_version: 1, generated_at: 1_700_000_000, stats: { public_videos: 3000, creators: 800, public_events: 20 } };
     if (padBytes <= 0) return json(base);
@@ -1093,6 +1093,7 @@ export function buildScenarios(ctx, { includePending = false, includeEventPlayli
   return [...core, ...buildRouteScenarios(), ...(includePending ? buildPendingScenarios() : []),
     ...(includeEventPlaylist ? [buildEventPlaylistScenario()] : []),
     ...(includeAdminLikeCountDrift ? [buildAdminLikeCountDriftScenario()] : []),
+    ...(includeAdminNotificationFailedVolume ? [buildAdminNotificationFailedVolumeScenario()] : []),
     ...(ctx.authJsSession === true ? [buildAuthJsSessionScenario(), buildAuthJsSessionAccessScenario()] : []), baseline];
 }
 
@@ -1244,6 +1245,60 @@ export function buildAdminLikeCountDriftScenario() {
           expectedD1Statements: 1,
           expectedD1PerQueryRows: [1],
           expectedD1RowsReturned: 1,
+        },
+      }),
+    },
+  };
+}
+
+export const NOTIFICATION_FAILED_VOLUME_SCENARIO_ID = "MIG-0626-U06-NOTIFICATION-FAILED-VOLUME";
+const NOTIFICATION_FAILED_VOLUME_FIXTURE_ID = "MIG-0626-U06-FAILED-NOTIFICATION-V1";
+const NOTIFICATION_FAILED_VOLUME_ROUTE = "/api/admin-read/ops/health/checks/notification_failed_volume";
+const NOTIFICATION_FAILED_VOLUME_PREFIX = "bench-u06-failed-volume-";
+const NOTIFICATION_FAILED_VOLUME_NOTE = "失敗通知は手動再送またはキャンセルし、古い failed は cleanup の TTL で削除します。";
+
+export function buildAdminNotificationFailedVolumeScenario() {
+  const makeValid = (count, kind) => {
+    const prefix = NOTIFICATION_FAILED_VOLUME_PREFIX;
+    const samples = Array.from({ length: Math.min(count, 5) }, (_, i) =>
+      prefix + (count - i) + " (video_approved)");
+    const expectedD1PerQueryRows = [1, Math.max(1, Math.min(count, 5))];
+    return {
+      method: "GET", path: NOTIFICATION_FAILED_VOLUME_ROUTE,
+      headers: { cookie: ADMIN_COOKIE },
+      // Bench-local fixture only; never remove another scenario's rows.
+      // An unrelated failed row invalidates the exact count receipt.
+      setup: [
+        { sql: "DELETE FROM notification_outbox WHERE id LIKE ?", params: [prefix + "%"] },
+        numberedRows(count, "INSERT INTO notification_outbox (id,recipient_user_id,type,payload_json,delivery_route,status,attempt_count,created_at) " +
+          "SELECT ? || n, 'bench-admin', 'video_approved', '{}', 'dm', 'failed', 5, 1000 + n FROM seq", [prefix]),
+        numberedRows(5, "INSERT INTO notification_outbox (id,recipient_user_id,type,payload_json,delivery_route,status,attempt_count,created_at) " +
+          "SELECT ? || 'sent-' || n, 'bench-admin', 'video_approved', '{}', 'dm', 'sent', 1, 10000 + n FROM seq", [prefix]),
+      ],
+      expect: [200],
+      expectNotificationFailedVolume: { kind: "valid", count, samples, expectedD1Statements: 2, expectedD1PerQueryRows },
+      fixtureReceipt: {
+        fixtureId: NOTIFICATION_FAILED_VOLUME_FIXTURE_ID, route: NOTIFICATION_FAILED_VOLUME_ROUTE, kind,
+        failedNotifications: count, nonfailedNotifications: 5, expectedStatus: 200, expectedFailedCount: count,
+        expectedD1Statements: 2, expectedD1PerQueryRows, expectedD1RowsReturned: 1 + expectedD1PerQueryRows[1],
+      },
+    };
+  };
+  const invalidPath = "/api/admin-read/ops/health/checks/unknown_bench_check";
+  return {
+    id: NOTIFICATION_FAILED_VOLUME_SCENARIO_ID,
+    title: "GET " + NOTIFICATION_FAILED_VOLUME_ROUTE + " (19/500 failed notifications)",
+    runtimeClass: "S2",
+    kinds: {
+      normal: () => makeValid(19, "normal"),
+      limit: () => makeValid(500, "limit"),
+      invalid: () => ({
+        method: "GET", path: invalidPath, headers: { cookie: ADMIN_COOKIE }, expect: [404],
+        expectNotificationFailedVolume: { kind: "invalid", expectedD1Statements: 1, expectedD1PerQueryRows: [1] },
+        fixtureReceipt: {
+          fixtureId: NOTIFICATION_FAILED_VOLUME_FIXTURE_ID, route: invalidPath, kind: "invalid",
+          failedNotifications: 0, nonfailedNotifications: 0, expectedStatus: 404,
+          expectedD1Statements: 1, expectedD1PerQueryRows: [1], expectedD1RowsReturned: 1,
         },
       }),
     },
@@ -1509,11 +1564,35 @@ export function likeCountDriftResponseMismatch(spec, body, headers, d1, rows) {
   }
 }
 
+export function notificationFailedVolumeResponseMismatch(spec, body, headers, d1, rows) {
+  const expected = spec.expectNotificationFailedVolume;
+  if (expected == null) return false;
+  try {
+    const bytes = Buffer.from(body);
+    const mediaType = (headers.get("content-type") ?? "").split(";", 1)[0].trim().toLowerCase();
+    if (bytes.byteLength > 64 * 1024 || d1 !== expected.expectedD1Statements ||
+        !Array.isArray(rows) || JSON.stringify(rows) !== JSON.stringify(expected.expectedD1PerQueryRows) ||
+        mediaType !== "application/json" || headers.get("cache-control") !== "private, no-store") return true;
+    if (expected.kind === "invalid") return !bytes.equals(Buffer.from('{"error":"not_found"}'));
+    if (expected.kind !== "valid" || !Number.isSafeInteger(expected.count) || expected.count < 0 ||
+        !Array.isArray(expected.samples) || expected.samples.length !== Math.min(expected.count, 5)) return true;
+    const result = {
+      id: "notification_failed_volume",
+      label: "notification_outbox failed 件数",
+      status: expected.count >= 20 ? "warn" : expected.count > 0 ? "info" : "ok",
+      count: expected.count,
+      samples: expected.samples,
+    };
+    if (expected.count > 0) result.note = NOTIFICATION_FAILED_VOLUME_NOTE;
+    return !bytes.equals(Buffer.from(JSON.stringify({ status: "all", results: [result], error: null })));
+  } catch { return true; }
+}
+
 function hasResponseExpectation(spec) {
-  return spec.expectNoop === true || spec.expectPlaylist != null || spec.expectTemplates != null || spec.expectSessionState != null || spec.expectAuthJsSession != null || spec.expectLikeCountDrift != null;
+  return spec.expectNoop === true || spec.expectPlaylist != null || spec.expectTemplates != null || spec.expectSessionState != null || spec.expectAuthJsSession != null || spec.expectLikeCountDrift != null || spec.expectNotificationFailedVolume != null;
 }
 function benchmarkResponseMismatch(spec, body, headers, d1, rows) {
-  return noopResponseMismatch(spec, body, d1, rows) || playlistResponseMismatch(spec, body) || templateResponseMismatch(spec, body, headers, d1, rows) || sessionResponseMismatch(spec, body, d1, rows) || authJsSessionResponseMismatch(spec, body, headers, d1, rows) || likeCountDriftResponseMismatch(spec, body, headers, d1, rows);
+  return noopResponseMismatch(spec, body, d1, rows) || playlistResponseMismatch(spec, body) || templateResponseMismatch(spec, body, headers, d1, rows) || sessionResponseMismatch(spec, body, d1, rows) || authJsSessionResponseMismatch(spec, body, headers, d1, rows) || likeCountDriftResponseMismatch(spec, body, headers, d1, rows) || notificationFailedVolumeResponseMismatch(spec, body, headers, d1, rows);
 }
 
 const tplRow = (id) => ({ sql: `INSERT INTO event_templates (id, name, settings_json, created_by_user_id, created_at, updated_at) VALUES (?, 'bench tpl', '{}', 'bench-admin', 10, 10)`, params: [id] });
@@ -4344,6 +4423,7 @@ export async function main(argv) {
   const scenarios = selectBenchmarkScenarios(buildScenarios(plan, { includePending: opts.includePending,
     includeEventPlaylist: opts.only?.includes("RH-031-PLAYLIST") === true,
     includeAdminLikeCountDrift: opts.only?.includes(LIKE_COUNT_DRIFT_SCENARIO_ID) === true,
+    includeAdminNotificationFailedVolume: opts.only?.includes(NOTIFICATION_FAILED_VOLUME_SCENARIO_ID) === true,
   }), opts.only);
 
   if (opts.dryRun) {
