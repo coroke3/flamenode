@@ -317,6 +317,7 @@ if (runTestWithTsx(import.meta.url)) {
       assert.deepEqual(cookieShape(csrfCookie), BASELINE_COOKIES.csrfToken.observed);
       csrfProof = { csrfToken: body.csrfToken, csrfCookie: csrfCookie.value };
     } else if (expected.kind === "complete") {
+      assert.equal(res.status, 303, "completion must be a navigation redirect");
       const location = res.headers.get("location");
       assert.ok(location);
       const target = new URL(location, origin);
@@ -325,7 +326,30 @@ if (runTestWithTsx(import.meta.url)) {
       assert.match(res.headers.get("cache-control") ?? "", /\bprivate\b/i);
       assert.match(res.headers.get("cache-control") ?? "", /\bno-store\b/i);
       assert.match(res.headers.get("vary") ?? "", /(?:^|,)\s*cookie\s*(?:,|$)/i);
-      if (expected.destination === "/dashboard") assert.equal(sessionCookie()?.value, SESSIONS.valid.sessionToken);
+      // Raw lines are essential: setCookies() collapses duplicate names.
+      const allCookies = res.headers.getSetCookie();
+      const family = allCookies.filter(line => {
+        const name = line.split(";", 1)[0].split("=", 1)[0].trim();
+        return name.startsWith(BASELINE_COOKIES.sessionToken.name);
+      });
+      if (expected.destination === "/entry?error=auth_temporarily_unavailable") {
+        assert.deepEqual(allCookies, [], "failed completion cannot forward partial-attempt cookies");
+      }
+      if (expected.sessionReceipt === "read") {
+        assert.equal(family.length, 1, "completion must forward exactly one session-family cookie");
+        assert.equal(sessionCookie()?.value, expected.token, "completion must forward its own session token");
+        assert.deepEqual(cookieShape(sessionCookie()), BASELINE_COOKIES.sessionToken.observedOnRead);
+      } else if (expected.sessionReceipt === "clear-or-none") {
+        // Missing/expired may clear a presented token, never issue a live token.
+        assert.ok(family.length <= 1, "missing completion cannot duplicate session-family cookies");
+        if (family.length === 1) {
+          assert.equal(sessionCookie()?.value, "");
+          assert.deepEqual(cookieShape(sessionCookie()), BASELINE_COOKIES.sessionToken.observedOnSignOut);
+        }
+      } else {
+        assert.equal(expected.sessionReceipt, "none", "completion receipt must declare cookie policy");
+        assert.deepEqual(family, [], "completion must not issue session-family cookies");
+      }
     } else if (expected.kind === "signout") {
       const location = res.headers.get("location");
       assert.ok(location, "signout redirect requires Location");
@@ -457,6 +481,43 @@ if (runTestWithTsx(import.meta.url)) {
     await assert.rejects(() => assertU01Outcome(Response.json(null), before, [], expected));
   });
 
+  test("MIG-0804 U01: measured completion binds status, destination and raw cookie receipt", async () => {
+    const name = BASELINE_COOKIES.sessionToken.name;
+    const valid = SESSIONS.valid.sessionToken;
+    const banned = SESSIONS.banned.sessionToken;
+    const before = [{ sessionToken: valid, expires: 100 }, { sessionToken: banned, expires: 200 }];
+    const read = token => name + "=" + token + "; Expires=Wed, 01 Jan 2031 00:00:00 GMT; HttpOnly; Path=/; SameSite=Lax; Secure";
+    const clear = name + "=; Max-Age=0; HttpOnly; Path=/; SameSite=Lax; Secure";
+    const unrelated = BASELINE_COOKIES.csrfToken.name + "=proof; HttpOnly; Path=/; SameSite=Lax; Secure";
+    const response = (location, cookies = [], status = 303) => {
+      const headers = new Headers({ location, "cache-control": "private, no-store", vary: "Cookie" });
+      for (const cookie of cookies) headers.append("Set-Cookie", cookie);
+      return new Response(null, { status, headers });
+    };
+    const success = { kind: "complete", destination: "/dashboard", sessionReceipt: "read", token: valid };
+    const denied = { kind: "complete", destination: "/entry?error=AccessDenied", sessionReceipt: "read", token: banned };
+    const missing = { kind: "complete", destination: "/entry", sessionReceipt: "clear-or-none" };
+    const anonymous = { ...missing, sessionReceipt: "none" };
+    const unavailable = { kind: "complete", destination: "/entry?error=auth_temporarily_unavailable", sessionReceipt: "none" };
+    const check = (expected, cookies, status = 303, location = expected.destination) =>
+      assertU01Outcome(response(location, cookies, status), before, before, expected);
+    for (const [expected, cookies] of [[success,[read(valid)]],[denied,[read(banned)]],
+      [missing,[]],[missing,[clear]],[anonymous,[]],[anonymous,[unrelated]],[unavailable,[]]]) {
+      await check(expected, cookies);
+    }
+    for (const [expected, cookies] of [[success,[]],[success,[read(banned)]],
+      [success,[read(valid),read(valid)]],[success,[read(valid),read(banned)]],
+      [success,[read(valid),name+".0=chunk; Secure"]],[success,[read(valid).replace("; Secure","")]],
+      [denied,[read(valid)]],[missing,[read(valid)]],[missing,[clear,clear]],
+      [missing,[name+".0=; Max-Age=0; Secure"]],[missing,[clear.replace("Max-Age=0","Max-Age=1")]],
+      [anonymous,[clear]],[unavailable,[unrelated]],[unavailable,[read(valid)]]]) {
+      await assert.rejects(() => check(expected,cookies));
+    }
+    await assert.rejects(() => check(success,[read(valid)],200));
+    await assert.rejects(() => check(success,[read(valid)],303,"https://other.example/dashboard"));
+    await assert.rejects(() => assertU01Outcome(response("/entry",[]), before, [], missing));
+  });
+
   test("MIG-0804 U01: per-request D1 query counts across session, csrf, signout, and complete", async (t) => {
     const cookieName = BASELINE_COOKIES.sessionToken.name;
     const csrfName = BASELINE_COOKIES.csrfToken.name;
@@ -583,7 +644,7 @@ if (runTestWithTsx(import.meta.url)) {
           `${origin}/auth/complete?next=%2Fdashboard`,
           { headers: { cookie: validCookie } },
         );
-      }, { kind: "complete", destination: "/dashboard" }, sqlite => {
+      }, { kind: "complete", destination: "/dashboard", sessionReceipt: "read", token: SESSIONS.valid.sessionToken }, sqlite => {
         sqlite.prepare('UPDATE "session" SET expires = ? WHERE "sessionToken" = ?')
           .run(Date.now() + 29.9 * 86_400_000, SESSIONS.valid.sessionToken);
       }),
@@ -593,8 +654,34 @@ if (runTestWithTsx(import.meta.url)) {
       await measure((d1) => createUnmountedAuthCompleteRoutes(credentials(d1), async () => {}).request(
         `${origin}/auth/complete?next=%2Fdashboard`,
         { headers: { cookie: `${cookieName}=${SESSIONS.deletedToken}` } },
-      ), { kind: "complete", destination: "/entry" }),
+      ), { kind: "complete", destination: "/entry", sessionReceipt: "clear-or-none" }),
       { status: 303, ops: ["SELECT", "SELECT", "SELECT", "SELECT"] },
     );
+    // Seed outside the measured D1 port; retain writes and retry costs.
+    for (const fixture of [
+      { label: "anonymous", token: null, destination: "/entry", sessionReceipt: "none",
+        ops: [], waits: [80,160,320] },
+      { label: "renewal", token: SESSIONS.valid.sessionToken, destination: "/dashboard", sessionReceipt: "read",
+        change: "renew", expiry: 2, ops: ["SELECT","UPDATE"], waits: [] },
+      { label: "banned", token: SESSIONS.banned.sessionToken, destination: "/entry?error=AccessDenied", sessionReceipt: "read",
+        expiry: 29.9, ops: ["SELECT"], waits: [] },
+      { label: "expired", token: SESSIONS.expired.sessionToken, destination: "/entry", sessionReceipt: "clear-or-none",
+        change: "delete", expiry: -1, ops: ["SELECT","DELETE","SELECT","SELECT","SELECT"], waits: [80,160,320] },
+    ]) {
+      const waits = [];
+      const result = await measure((d1) => createUnmountedAuthCompleteRoutes(credentials(d1), async ms => {
+        waits.push(ms);
+      }).request(`${origin}/auth/complete?next=%2Fdashboard`, fixture.token
+        ? { headers: { cookie: `${cookieName}=${fixture.token}` } } : {}),
+        { kind: "complete", destination: fixture.destination, sessionReceipt: fixture.sessionReceipt,
+          change: fixture.change, token: fixture.token }, sqlite => {
+          if (fixture.expiry !== undefined) {
+            sqlite.prepare('UPDATE "session" SET expires = ? WHERE "sessionToken" = ?')
+              .run(Date.now() + fixture.expiry * 86_400_000, fixture.token);
+          }
+        });
+      assert.deepEqual(result, { status: 303, ops: fixture.ops }, fixture.label);
+      assert.deepEqual(waits, fixture.waits, fixture.label);
+    }
   });
 }
