@@ -857,6 +857,21 @@ test("MIG-0733 U03: 50-run history shows status, audit target and error, empty s
   assert.ok(html.includes('href="/admin/audit">監査一覧'));
   assert.ok(html.includes('href="/admin/audit/restore" aria-current="page">復元履歴'));
   assert.ok(html.includes('href="/admin/audit/settings">監査設定'));
+  assert.ok(html.includes('<span class="fn-badge fn-badge-danger">failed</span>'));
+  const boundaryRuns=Array.from({length:51},(_,i)=>({
+    id:"r"+i,audit_log_id:"a"+i,status:i===0?"success":"failed",
+    executed_at:1735689600+i,executed_by_user_id:"u"+i,reason:"reason-"+i,
+    error_message:i===1?"err-1":null,
+    log:i===0?null:{table_name:"events",target_id:"e"+i},
+  }));
+  const boundary=renderToStaticMarkup(React.createElement(AuditRestoreRunsContent,{
+    state:{status:"ok",data:{runs:boundaryRuns}},
+  }));
+  assert.ok(boundary.includes('href="/admin/audit/a49"'),"50th restore run is visible");
+  assert.ok(!boundary.includes('href="/admin/audit/a50"'),"51st restore run is excluded");
+  assert.ok(boundary.includes('<span class="fn-badge fn-badge-accent">success</span>'));
+  assert.ok(boundary.includes('<span class="fn-badge fn-badge-danger">failed</span>'));
+  assert.ok(boundary.includes("<td>—</td>"),"missing audit-log relation uses CURRENT dash fallback");
   const empty=renderToStaticMarkup(React.createElement(AuditRestoreRunsContent,{
     state:{status:"ok",data:{runs:[]}},
   }));
