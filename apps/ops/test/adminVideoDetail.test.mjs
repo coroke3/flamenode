@@ -233,6 +233,7 @@ test("MIG-0729 U01/U02: internal list/detail/reset/pagination links remain in Op
     });
     assert.equal(mutations.length, 1, "one approval request only");
     assert.equal(mutations[0].path, "/api/admin/videos/video-1/status");
+    assert.equal(mutations[0].body.video_id, "video-1");
     assert.equal(mutations[0].body.and_next, "1");
     assert.equal(route(), "/admin/videos/video-2?event=event-1",
       "approved nextHref must navigate in Ops Router without document reload");
@@ -405,13 +406,13 @@ test("MIG-0729 T01/T02: status action preserves event, approval and approved-nex
     ok: true, nextHref: "/admin/videos/next-video?event=e1",
   });
   assert.equal(calls[0].path, "/api/admin/videos/video-1/status");
-  assert.deepEqual(calls[0].body, { status: "public", reason: "", review_event_id: "e1" });
+  assert.deepEqual(calls[0].body, { video_id: "video-1", status: "public", reason: "", review_event_id: "e1" });
   assert.equal(calls[0].init.method, "POST");
   assert.equal(calls[0].init.credentials, "same-origin");
   assert.equal(calls[0].init.cache, "no-store");
   await actions.approveAndNext(fd);
   assert.deepEqual(calls[1].body, {
-    status: "public", reason: "", review_event_id: "e1", and_next: "1",
+    video_id: "video-1", status: "public", reason: "", review_event_id: "e1", and_next: "1",
   });
 });
 
@@ -430,6 +431,61 @@ test("MIG-0729 T03: void removal sends case_id, no client-side request on invali
   fd.set("status", "admin");
   assert.equal((await actions.setStatus(fd)).ok, false);
   assert.equal(calls.length, 1);
+});
+
+
+test("MIG-0729 U02: all provisional mutation targets preserve exact video identity or make no request", async () => {
+  const calls = [];
+  const fetchFn = async (path, init) => {
+    calls.push({ path, body: JSON.parse(init.body) });
+    return json(200, { ok: true });
+  };
+  const actions = createAdminVideoStatusActions(fetchFn);
+  const create = createModerationCaseAction(fetchFn);
+  const modes = [
+    [actions.approve, true], [actions.approveAndNext, true],
+    [actions.setStatus, true], [create, false],
+  ];
+  const fd = (ids) => {
+    const form = new FormData();
+    for (const id of ids) form.append("video_id", id);
+    form.set("status", "private");
+    form.set("case_type", "void");
+    return form;
+  };
+  const rejected = [
+    [], [""], [" "], [" v1"], ["v1 "], ["\tv1"], ["v1\n"],
+    ["v\u0000x"], ["v\u007fx"], ["."], [".."], ["v%2fx"], ["v%2Fx"],
+    ["x".repeat(257)], ["v1", "v1"], ["v1", "v2"],
+    [new Blob(["v1"], { type: "text/plain" })],
+  ];
+  for (const [action] of modes) {
+    for (const ids of rejected) {
+      const before = calls.length;
+      const result = await action(fd(ids));
+      assert.equal(result.ok, false, String(ids));
+      assert.notEqual(result.retryable, true, "local rejection is not an uncertain write");
+      assert.equal(calls.length, before, "invalid target must never fetch");
+    }
+  }
+  // Preserve CURRENT's valid string normalization of other form fields.
+  // Do not infer server support for every escaped provisional route ID.
+  for (const id of ["v1", "v 1", "v/1", "動画😀", "v%20x", "x".repeat(256)]) {
+    for (const [action, pathBased] of modes) {
+      const before = calls.length;
+      const result = await action(fd([id]));
+      assert.equal(result.ok, true, id);
+      assert.equal(calls.length, before + 1);
+      const sent = calls.at(-1);
+      assert.equal(sent.body.video_id, id);
+      assert.equal(sent.path, pathBased
+        ? "/api/admin/videos/" + encodeURIComponent(id) + "/status"
+        : "/api/admin/moderation/cases");
+      if (pathBased) {
+        assert.equal(decodeURIComponent(sent.path.split("/")[4]), id);
+      }
+    }
+  }
 });
 
 test("MIG-0729 T04: moderator case keys, HTTP denial, malformed and 500 success-shaped responses", async () => {
@@ -792,7 +848,7 @@ test("MIG-0729 U02: mounted detail rejects another event response before enablin
     await React.act(async () => findApprove().dispatchEvent(
       new dom.window.MouseEvent("click", { bubbles: true, cancelable: true })));
     assert.deepEqual(posts, [{ path: "/api/admin/videos/video-1/status",
-      body: { status: "public", reason: "", review_event_id: "event-a", and_next: "1" } }]);
+      body: { video_id: "video-1", status: "public", reason: "", review_event_id: "event-a", and_next: "1" } }]);
     await go("/admin/videos/video-1?event=event-b");
     assert.match(dom.window.document.body.textContent, /作品詳細を取得できませんでした/);
     assert.doesNotMatch(dom.window.document.body.textContent, /WRONG_EVENT_DTO|SCOPED_event-a/);

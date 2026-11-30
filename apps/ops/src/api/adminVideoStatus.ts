@@ -80,22 +80,38 @@ async function post(
 }
 const value = (fd: FormData, name: string) => String(fd.get(name) ?? "").trim();
 
+/** A private read identifies an exact persisted video. CURRENT status input
+ * trims video_id; never silently turn the selected record into another ID.
+ * The staged path must also survive browser URL normalization. */
+function readExactVideoId(fd: FormData): string | null {
+  const ids = fd.getAll("video_id");
+  const id = ids[0];
+  if (ids.length !== 1 || typeof id !== "string" || !id || id.length > 256 ||
+      id !== id.trim() || id === "." || id === ".." ||
+      /[\u0000-\u001f\u007f]/.test(id) || /%2f/i.test(id)) return null;
+  try { encodeURIComponent(id); }
+  catch { return null; }
+  return id;
+}
+
 export function createAdminVideoStatusActions(fetchFn: OpsFetch): {
   approve: AdminVideoMutation;
   approveAndNext: AdminVideoMutation;
   setStatus: AdminVideoMutation;
 } {
   async function mutate(fd: FormData, mode: "approve" | "approveAndNext" | "status"): Promise<AdminVideoMutationResult> {
-    const videoId = value(fd, "video_id");
+    const videoId = readExactVideoId(fd);
     const status = mode === "status" ? value(fd, "status") : "public";
-    if (!videoId || videoId.length > 256 || !ALLOWED_STATUSES.has(status))
+    if (!videoId || !ALLOWED_STATUSES.has(status))
       return { ok: false, message: "作品または公開状態が正しくありません。" };
     const reason = value(fd, "reason");
     const caseId = value(fd, "case_id");
     const reviewEventId = value(fd, "review_event_id");
     if (reason.length > 500 || (reviewEventId && reviewEventId.length > 128))
       return { ok: false, message: "入力文字数が上限を超えています。" };
-    const payload: Record<string, string> = { status, reason };
+    // MIG-0603's staged AdminVideoStatusBodySchema consumes video_id in JSON.
+    // Keep the provisional path and JSON identity identical; no route mount.
+    const payload: Record<string, string> = { video_id: videoId, status, reason };
     if (caseId) payload.case_id = caseId;
     if (reviewEventId) payload.review_event_id = reviewEventId;
     if (mode === "approveAndNext") payload.and_next = "1";
@@ -111,9 +127,9 @@ export function createAdminVideoStatusActions(fetchFn: OpsFetch): {
 
 export function createModerationCaseAction(fetchFn: OpsFetch): AdminVideoMutation {
   return async (fd: FormData) => {
-    const videoId = value(fd, "video_id");
+    const videoId = readExactVideoId(fd);
     const caseType = value(fd, "case_type");
-    if (!videoId || videoId.length > 256 || !ALLOWED_CASE_TYPES.has(caseType))
+    if (!videoId || !ALLOWED_CASE_TYPES.has(caseType))
       return { ok: false, message: "作品またはケース種別が正しくありません。" };
     if (value(fd, "public_reason").length > 1000 ||
         value(fd, "private_note").length > 2000 ||
