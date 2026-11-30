@@ -1497,7 +1497,46 @@ if (runUnderRootTsx(import.meta.url)) {
 
 
   test("RH-031 statement 2 revalidates current chapter authorization after concurrent revocation", async () => {
+    const malformedCustomPermissionScenario = (name, customJson) => ({
+      name,
+      token: "tok-staff",
+      mutate: sqlite => {
+        // The first statement saw the valid manager row. Revoke it, remove the
+        // selected-X link, then add another approved X with a non-array JSON
+        // value that json_each would otherwise misread as a permission string.
+        sqlite.prepare('UPDATE "event_staff" SET "permission_preset" = ? WHERE "id" = ?')
+          .run("public_staff", "staff-1");
+        sqlite.prepare('DELETE FROM "x_user_account_links" WHERE "auth_user_id" = ? AND "x_user_id" = ?')
+          .run("u_staff", "staff_x");
+        insert(sqlite, "x_users", {
+          id: "staff_x_alt", x_name: "Staff X Alternate", approval_status: "approved",
+        });
+        insert(sqlite, "x_user_account_links", {
+          auth_user_id: "u_staff", x_user_id: "staff_x_alt", link_role: "owner", created_at: 1000,
+        });
+        insert(sqlite, "event_staff", {
+          id: "staff-2", event_id: "evt-1", x_user_id: "staff_x_alt",
+          display_name: "Alternate Staff", permission_preset: "custom",
+          custom_permission_keys_json: customJson, is_public: 1,
+          created_at: 1000, updated_at: 1000,
+        });
+      },
+      privateIds: [],
+      activeXId: null,
+      tos: true,
+      banned: false,
+      privateManage: false,
+    });
+
     const scenarios = [
+      malformedCustomPermissionScenario(
+        "object-root custom permissions cannot replace a revoked grant",
+        JSON.stringify({ permission: "video.member_chapters" }),
+      ),
+      malformedCustomPermissionScenario(
+        "scalar-root custom permissions cannot replace a revoked grant",
+        JSON.stringify("video.member_chapters"),
+      ),
       {
         name: "approved X link removed",
         token: "tok-staff",

@@ -676,7 +676,13 @@ current_viewer_base AS MATERIALIZED (
                       AND length(CAST(staff.custom_permission_keys_json AS BLOB)) <= 4096
                       AND instr(CAST(staff.custom_permission_keys_json AS BLOB), X'00') = 0
                       AND json_valid(staff.custom_permission_keys_json)
-                    THEN staff.custom_permission_keys_json
+                    THEN CASE
+                      -- CURRENT safeParseCustomPermissionKeys accepts arrays only.
+                      -- json_each also walks objects/scalars; never turn those into grants.
+                      WHEN json_type(staff.custom_permission_keys_json) = 'array'
+                      THEN staff.custom_permission_keys_json
+                      ELSE '[]'
+                    END
                     ELSE '[]'
                   END
                 ) permission
