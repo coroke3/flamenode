@@ -3402,60 +3402,22 @@ export function createInspectorSession(socket, options = {}) {
       invalidate(new Error("inspector returned malformed message"), true);
       return;
     }
+    const hasId = Object.prototype.hasOwnProperty.call(message, "id");
+    const hasMethod = Object.prototype.hasOwnProperty.call(message, "method");
+    const hasParams = Object.prototype.hasOwnProperty.call(message, "params");
+    const hasResult = Object.prototype.hasOwnProperty.call(message, "result");
+    const hasError = Object.prototype.hasOwnProperty.call(message, "error");
     if (observedMessages.length < 24) {
       observedMessages.push({
         id: Number.isSafeInteger(message.id) ? message.id : null,
         method: typeof message.method === "string" ? message.method : null,
-        hasParams: Object.prototype.hasOwnProperty.call(message, "params"),
-        hasResult: Object.prototype.hasOwnProperty.call(message, "result"),
-        hasError: Object.prototype.hasOwnProperty.call(message, "error"),
+        hasParams,
+        hasResult,
+        hasError,
       });
     }
-    // A shared InspectorProxy can forward method-bearing CDP messages from
-    // another client. They are never command responses, even when an ID
-    // collides or the proxy adds response-like fields; wait for our exact result.
-    if (Object.prototype.hasOwnProperty.call(message, "method")) {
-      if (typeof message.method !== "string" || message.method.length === 0) {
-        invalidate(new Error("inspector returned a malformed command message"), true);
-        return;
-      }
-      const hasId = Object.prototype.hasOwnProperty.call(message, "id");
-      const hasParams = Object.prototype.hasOwnProperty.call(message, "params");
-      const hasResult = Object.prototype.hasOwnProperty.call(message, "result");
-      const hasError = Object.prototype.hasOwnProperty.call(message, "error");
-      if ((hasParams && (hasResult || hasError)) || (hasResult && hasError)) {
-        invalidate(new Error("inspector returned conflicting command fields"), true);
-        return;
-      }
-      if (!hasId) {
-        if (hasResult || hasError) invalidate(new Error("inspector returned an uncorrelated response"), true);
-        return; // ordinary CDP event
-      }
-      if (!Number.isSafeInteger(message.id) || message.id < 1) {
-        invalidate(new Error("inspector returned an invalid response id"), true);
-        return;
-      }
-      const entry = pending.get(message.id);
-      if (!entry || entry.method !== message.method) {
-        // A shared proxy may surface another command/response with a colliding ID.
-        // It must not settle a different method's pending command.
-        if (unmatchedResponseIds.length < 8) unmatchedResponseIds.push(message.id);
-        return;
-      }
-      if (hasParams) return; // a method-bearing request is not its own response
-      pending.delete(message.id);
-      cancel(entry.timer);
-      // Workerd's cdp.capnp models a command's Params and Result as a nested
-      // union. Empty Result structs (Profiler.enable/start/setSamplingInterval)
-      // can arrive as {id, method} with no JSON result member; the exact pending
-      // ID+method makes that empty result unambiguous on this single-client socket.
-      entry.resolve({
-        id: message.id,
-        ...(hasResult ? { result: message.result } : hasError ? { error: message.error } : { result: {} }),
-      });
-      return;
-    }
-    if (!Object.prototype.hasOwnProperty.call(message, "id")) {
+    if (!hasId) {
+      if (hasMethod && typeof message.method === "string" && !hasResult && !hasError) return;
       invalidate(new Error("inspector returned an uncorrelated message"), true);
       return;
     }
@@ -3463,17 +3425,32 @@ export function createInspectorSession(socket, options = {}) {
       invalidate(new Error("inspector returned an invalid response id"), true);
       return;
     }
+    if ((hasResult && hasError) || (hasParams && (!hasMethod || hasResult || hasError)) ||
+        (hasMethod && (typeof message.method !== "string" || message.method.length === 0))) {
+      invalidate(new Error("inspector returned conflicting command fields"), true);
+      return;
+    }
     const entry = pending.get(message.id);
     if (!entry) {
-      // A shared inspector proxy may deliver a response for another client.
-      // Never map it to a pending command: keep waiting for the exact ID, and
-      // let that command's finite deadline fail closed if its own reply is absent.
+      // Wrangler's InspectorProxy has one active DevTools socket; its own
+      // keepalive replies use a separate high ID range. Never settle a waiter
+      // from an ID that this session did not issue.
       if (unmatchedResponseIds.length < 8) unmatchedResponseIds.push(message.id);
+      return;
+    }
+    if (hasMethod && message.method !== entry.method) {
+      invalidate(new Error("inspector response method did not match pending command"), true);
       return;
     }
     pending.delete(message.id);
     cancel(entry.timer);
-    entry.resolve(message);
+    // Match Workerd's own chrome-remote-interface client: an ID-matched message
+    // without result/error is a successful empty result. Workerd may emit an
+    // empty Profiler reply with the method discriminator and params envelope.
+    entry.resolve({
+      id: message.id,
+      ...(hasError ? { error: message.error } : { result: hasResult ? message.result : {} }),
+    });
   };
   const onError = () => invalidate(new Error("inspector WebSocket transport error"));
   const onClose = () => invalidate(new Error("inspector WebSocket closed"));

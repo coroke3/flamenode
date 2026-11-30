@@ -5568,6 +5568,7 @@ test("MIG-0639: inspector commands use exact response IDs and fail closed on tra
     ["malformed JSON", (s) => s.emit("message", Buffer.from("{"))],
     ["invalid id", (s) => s.reply({ id: "1", result: {} })],
     ["invalid method", (s) => s.reply({ id: 1, method: 42, result: {} })],
+    ["response method mismatch", (s) => s.reply({ id: 1, method: "Profiler.enable", params: {} })],
     ["timeout", (_s, c) => c.runAll()],
   ];
   for (const [name, trigger] of faults) {
@@ -5586,17 +5587,13 @@ test("MIG-0639: inspector commands use exact response IDs and fail closed on tra
     const c = fakeClock(), s = new FakeSocket();
     const client = createInspectorSession(s, { timeoutMs: 10, setTimer: c.setTimer, clearTimer: c.clearTimer });
     const pending = client.call("Profiler.start");
-    // A forwarded command with the same ID is still a request, not a response.
-    s.reply({ id: 1, method: "Profiler.enable", params: {} });
-    assert.equal(client.pendingCount, 1, "method-bearing request does not consume the pending command");
-    assert.equal(client.closed, false, "method-bearing request does not invalidate the connection");
-    assert.equal(c.timers.size, 1, "method-bearing request keeps the original deadline");
-    // A response for a different method with a colliding ID is also unrelated.
-    s.reply({ id: 1, method: "Profiler.enable", result: { from: "other method" } });
-    assert.equal(client.pendingCount, 1, "different-method response does not consume the pending command");
-    // A matching Workerd response includes the method discriminator and result.
-    s.reply({ id: 1, method: "Profiler.start", result: { from: "matching command" } });
-    assert.deepEqual(await pending, { id: 1, result: { from: "matching command" } });
+    // Workerd's own CDP client treats an ID-matched empty Profiler reply as success,
+    // even when the envelope retains the method/params discriminator.
+    s.reply({ id: 1, method: "Profiler.start", params: {} });
+    assert.deepEqual(await pending, { id: 1, result: {} });
+    assert.equal(client.pendingCount, 0);
+    assert.equal(c.timers.size, 0);
+    client.close();
     assert.equal(client.pendingCount, 0);
     assert.equal(c.timers.size, 0);
     client.close();
@@ -5655,12 +5652,12 @@ test("MIG-0639: inspector attach proves a client Runtime command before Profiler
   assert.deepEqual(await runtime, { id: 1, result: { id: "isolate" } });
   const profiler = session.call("Profiler.enable");
   assert.deepEqual(sent[1], { id: 2, method: "Profiler.enable", params: {} });
-  // Workerd's empty Profiler.Command.Enable.Result is encoded as id+method.
-  socket.emit("message", Buffer.from(JSON.stringify({ id: 2, method: "Profiler.enable" })));
+  // Workerd's own CDP client accepts ID-matched empty results without a result member.
+  socket.emit("message", Buffer.from(JSON.stringify({ id: 2, method: "Profiler.enable", params: {} })));
   assert.deepEqual(await profiler, { id: 2, result: {} });
   const start = session.call("Profiler.start");
   assert.deepEqual(sent[2], { id: 3, method: "Profiler.start", params: {} });
-  socket.emit("message", Buffer.from(JSON.stringify({ id: 3, method: "Profiler.start" })));
+  socket.emit("message", Buffer.from(JSON.stringify({ id: 3, method: "Profiler.start", params: {} })));
   assert.deepEqual(await start, { id: 3, result: {} });
   const stop = session.call("Profiler.stop");
   socket.emit("message", Buffer.from(JSON.stringify({
