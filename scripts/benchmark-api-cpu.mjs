@@ -901,7 +901,7 @@ export async function dispatchAuthJsSession(factory, request, bindings) {
   return router.fetch(new Request(origin + "/api/auth/session", { headers }));
 }
 
-export function buildScenarios(ctx, { includePending = false, includeEventPlaylist = false, includeAdminLikeCountDrift = false, includeAdminNotificationFailedVolume = false } = {}) {
+export function buildScenarios(ctx, { includePending = false, includeEventPlaylist = false, includeAdminLikeCountDrift = false, includeAdminNotificationFailedVolume = false, includeAdminReservationGroupUserMix = false } = {}) {
   const stats = (padBytes) => {
     const base = { schema_version: 1, generated_at: 1_700_000_000, stats: { public_videos: 3000, creators: 800, public_events: 20 } };
     if (padBytes <= 0) return json(base);
@@ -1094,6 +1094,7 @@ export function buildScenarios(ctx, { includePending = false, includeEventPlayli
     ...(includeEventPlaylist ? [buildEventPlaylistScenario()] : []),
     ...(includeAdminLikeCountDrift ? [buildAdminLikeCountDriftScenario()] : []),
     ...(includeAdminNotificationFailedVolume ? [buildAdminNotificationFailedVolumeScenario()] : []),
+    ...(includeAdminReservationGroupUserMix ? [buildAdminReservationGroupUserMixScenario()] : []),
     ...(ctx.authJsSession === true ? [buildAuthJsSessionScenario(), buildAuthJsSessionAccessScenario()] : []), baseline];
 }
 
@@ -1298,6 +1299,66 @@ export function buildAdminNotificationFailedVolumeScenario() {
         fixtureReceipt: {
           fixtureId: NOTIFICATION_FAILED_VOLUME_FIXTURE_ID, route: invalidPath, kind: "invalid",
           failedNotifications: 0, nonfailedNotifications: 0, expectedStatus: 404,
+          expectedD1Statements: 1, expectedD1PerQueryRows: [1], expectedD1RowsReturned: 1,
+        },
+      }),
+    },
+  };
+}
+
+export const RESERVATION_GROUP_USER_MIX_SCENARIO_ID = "MIG-0626-U06-RESERVATION-GROUP-USER-MIX";
+const RESERVATION_GROUP_USER_MIX_FIXTURE_ID = "MIG-0626-U06-MIXED-RESERVATION-GROUPS-V1";
+const RESERVATION_GROUP_USER_MIX_ROUTE = "/api/admin-read/ops/health/checks/reservation_group_user_mix";
+const RESERVATION_GROUP_USER_MIX_PREFIX = "bench-u06-mixed-group-";
+
+export function buildAdminReservationGroupUserMixScenario() {
+  const makeValid = (count, kind) => {
+    const prefix = RESERVATION_GROUP_USER_MIX_PREFIX;
+    const samples = Array.from({ length: Math.min(count, 5) }, (_, i) =>
+      prefix + String(i + 1).padStart(4, "0"));
+    const expectedD1PerQueryRows = [1, Math.max(1, Math.min(count, 5))];
+    return {
+      method: "GET", path: RESERVATION_GROUP_USER_MIX_ROUTE,
+      headers: { cookie: ADMIN_COOKIE },
+      // Only replace this scenario's deterministic rows. Both owner IDs and
+      // the event/X references are part of the shared benchmark seed.
+      setup: [
+        { sql: "DELETE FROM slots WHERE id LIKE ?", params: [prefix + "%"] },
+        numberedRows(count,
+          "INSERT INTO slots (id,event_id,status,reservation_group_id,reserved_by_user_id,x_user_id,updated_at) " +
+          "SELECT ? || printf('%04d', n) || '-a', 'bench-evt', 'reserved', ? || printf('%04d', n), 'bench-admin', 'bench-x', 1000 + n FROM seq " +
+          "UNION ALL " +
+          "SELECT ? || printf('%04d', n) || '-b', 'bench-evt', 'reserved', ? || printf('%04d', n), 'bench-target', 'bench-x', 1000 + n FROM seq",
+          [prefix, prefix, prefix, prefix]),
+      ],
+      expect: [200],
+      expectReservationGroupUserMix: {
+        kind: "valid", count, samples, expectedD1Statements: 2, expectedD1PerQueryRows,
+      },
+      fixtureReceipt: {
+        fixtureId: RESERVATION_GROUP_USER_MIX_FIXTURE_ID, route: RESERVATION_GROUP_USER_MIX_ROUTE, kind,
+        mixedGroups: count, slotsPerGroup: 2, expectedStatus: 200, expectedMixedGroupCount: count,
+        expectedD1Statements: 2, expectedD1PerQueryRows,
+        expectedD1RowsReturned: 1 + expectedD1PerQueryRows[1],
+      },
+    };
+  };
+  const invalidPath = "/api/admin-read/ops/health/checks/unknown_bench_check";
+  return {
+    id: RESERVATION_GROUP_USER_MIX_SCENARIO_ID,
+    title: "GET " + RESERVATION_GROUP_USER_MIX_ROUTE + " (19/500 mixed reservation groups)",
+    runtimeClass: "S2",
+    kinds: {
+      normal: () => makeValid(19, "normal"),
+      limit: () => makeValid(500, "limit"),
+      invalid: () => ({
+        method: "GET", path: invalidPath, headers: { cookie: ADMIN_COOKIE }, expect: [404],
+        expectReservationGroupUserMix: {
+          kind: "invalid", expectedD1Statements: 1, expectedD1PerQueryRows: [1],
+        },
+        fixtureReceipt: {
+          fixtureId: RESERVATION_GROUP_USER_MIX_FIXTURE_ID, route: invalidPath, kind: "invalid",
+          mixedGroups: 0, slotsPerGroup: 0, expectedStatus: 404,
           expectedD1Statements: 1, expectedD1PerQueryRows: [1], expectedD1RowsReturned: 1,
         },
       }),
@@ -1588,11 +1649,34 @@ export function notificationFailedVolumeResponseMismatch(spec, body, headers, d1
   } catch { return true; }
 }
 
+export function reservationGroupUserMixResponseMismatch(spec, body, headers, d1, rows) {
+  const expected = spec.expectReservationGroupUserMix;
+  if (expected == null) return false;
+  try {
+    const bytes = Buffer.from(body);
+    const mediaType = (headers.get("content-type") ?? "").split(";", 1)[0].trim().toLowerCase();
+    if (bytes.byteLength > 64 * 1024 || d1 !== expected.expectedD1Statements ||
+        !Array.isArray(rows) || JSON.stringify(rows) !== JSON.stringify(expected.expectedD1PerQueryRows) ||
+        mediaType !== "application/json" || headers.get("cache-control") !== "private, no-store") return true;
+    if (expected.kind === "invalid") return !bytes.equals(Buffer.from('{"error":"not_found"}'));
+    if (expected.kind !== "valid" || !Number.isSafeInteger(expected.count) || expected.count < 0 ||
+        !Array.isArray(expected.samples) || expected.samples.length !== Math.min(expected.count, 5)) return true;
+    const result = {
+      id: "reservation_group_user_mix",
+      label: "reservation_group_id 内に別ユーザー混在",
+      status: expected.count === 0 ? "ok" : "warn",
+      count: expected.count,
+      samples: expected.samples,
+    };
+    return !bytes.equals(Buffer.from(JSON.stringify({ status: "all", results: [result], error: null })));
+  } catch { return true; }
+}
+
 function hasResponseExpectation(spec) {
-  return spec.expectNoop === true || spec.expectPlaylist != null || spec.expectTemplates != null || spec.expectSessionState != null || spec.expectAuthJsSession != null || spec.expectLikeCountDrift != null || spec.expectNotificationFailedVolume != null;
+  return spec.expectNoop === true || spec.expectPlaylist != null || spec.expectTemplates != null || spec.expectSessionState != null || spec.expectAuthJsSession != null || spec.expectLikeCountDrift != null || spec.expectNotificationFailedVolume != null || spec.expectReservationGroupUserMix != null;
 }
 function benchmarkResponseMismatch(spec, body, headers, d1, rows) {
-  return noopResponseMismatch(spec, body, d1, rows) || playlistResponseMismatch(spec, body) || templateResponseMismatch(spec, body, headers, d1, rows) || sessionResponseMismatch(spec, body, d1, rows) || authJsSessionResponseMismatch(spec, body, headers, d1, rows) || likeCountDriftResponseMismatch(spec, body, headers, d1, rows) || notificationFailedVolumeResponseMismatch(spec, body, headers, d1, rows);
+  return noopResponseMismatch(spec, body, d1, rows) || playlistResponseMismatch(spec, body) || templateResponseMismatch(spec, body, headers, d1, rows) || sessionResponseMismatch(spec, body, d1, rows) || authJsSessionResponseMismatch(spec, body, headers, d1, rows) || likeCountDriftResponseMismatch(spec, body, headers, d1, rows) || notificationFailedVolumeResponseMismatch(spec, body, headers, d1, rows) || reservationGroupUserMixResponseMismatch(spec, body, headers, d1, rows);
 }
 
 const tplRow = (id) => ({ sql: `INSERT INTO event_templates (id, name, settings_json, created_by_user_id, created_at, updated_at) VALUES (?, 'bench tpl', '{}', 'bench-admin', 10, 10)`, params: [id] });
@@ -4424,6 +4508,7 @@ export async function main(argv) {
     includeEventPlaylist: opts.only?.includes("RH-031-PLAYLIST") === true,
     includeAdminLikeCountDrift: opts.only?.includes(LIKE_COUNT_DRIFT_SCENARIO_ID) === true,
     includeAdminNotificationFailedVolume: opts.only?.includes(NOTIFICATION_FAILED_VOLUME_SCENARIO_ID) === true,
+    includeAdminReservationGroupUserMix: opts.only?.includes(RESERVATION_GROUP_USER_MIX_SCENARIO_ID) === true,
   }), opts.only);
 
   if (opts.dryRun) {
