@@ -1017,3 +1017,53 @@ test("MIG-0733 U04: actual OpsRoutes gate all four audit views before fetching a
     }
   }
 });
+
+
+test("MIG-0733 U04: repeated restore form submits do not duplicate an in-flight request", async () => {
+  const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit/aud-1"});
+  const globals=Object.fromEntries(["window","document","navigator","HTMLElement","HTMLInputElement","HTMLTextAreaElement","Node","Event"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT=true;
+  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  let root;
+  try {
+    for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
+    const target=document.createElement("div");document.body.append(target);root=createRoot(target);
+    const calls=[],pending=[];
+    const request=(kind,args)=>{calls.push([kind,...args]);return new Promise((resolve,reject)=>pending.push({resolve,reject}));};
+    const api={dryRun:(...args)=>request("dry",args),restore:(...args)=>request("restore",args)};
+    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{auditId:"aud-1",restoreStatus:"restorable",api})));
+    const setValue=(field,prototype,value)=>{
+      Object.getOwnPropertyDescriptor(prototype,"value").set.call(field,value);
+      field.dispatchEvent(new dom.window.Event("input",{bubbles:true}));
+    };
+    await React.act(async()=>{
+      setValue(target.querySelector("textarea"),dom.window.HTMLTextAreaElement.prototype,"reason");
+      setValue(target.querySelector('input:not([type="checkbox"])'),dom.window.HTMLInputElement.prototype,"RESTORE aud-1");
+    });
+    const [dry,restore]=target.querySelectorAll("form");
+    const submit=form=>form.dispatchEvent(new dom.window.Event("submit",{bubbles:true,cancelable:true}));
+    assert.equal(dry.querySelector("button").disabled,false);
+    assert.equal(restore.querySelector("button").disabled,false);
+    await React.act(async()=>{submit(dry);submit(dry);submit(restore);});
+    assert.deepEqual(calls,[["dry","aud-1","reason"]]);
+    await React.act(async()=>{submit(dry);submit(restore);});
+    assert.equal(calls.length,1);
+    await React.act(async()=>pending[0].resolve({status:"ok",data:{ok:true}}));
+    assert.match(target.textContent,/ドライラン成功/);
+    await React.act(async()=>{submit(restore);submit(restore);});
+    assert.deepEqual(calls,[["dry","aud-1","reason"],["restore","aud-1","reason","RESTORE aud-1",false]]);
+    await React.act(async()=>submit(restore));
+    assert.equal(calls.length,2);
+    await React.act(async()=>pending[1].reject(new Error("synthetic transport failure")));
+    assert.match(target.textContent,/リストアに失敗しました/);
+    await React.act(async()=>submit(restore));
+    assert.equal(calls.length,3);
+    await React.act(async()=>pending[2].resolve({status:"ok",data:{ok:true,restore_run_id:"run1"}}));
+    assert.match(target.textContent,/リストア完了/);
+    assert.match(target.textContent,/run1/);
+  } finally {
+    if(root)await React.act(async()=>root.unmount());
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
+});

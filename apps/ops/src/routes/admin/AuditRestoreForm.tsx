@@ -12,6 +12,9 @@ export function AuditRestoreForm({auditId,restoreStatus,unavailableMessage,reaso
   const [force,setForce]=React.useState(false);
   const [dryBusy,setDryBusy]=React.useState(false);
   const [restoreBusy,setRestoreBusy]=React.useState(false);
+  // State drives rendering; refs also guard submissions before React commits it.
+  const dryInFlight=React.useRef(false);
+  const restoreInFlight=React.useRef(false);
   const [dry,setDry]=React.useState<Submission|null>(null);
   const [restored,setRestored]=React.useState<Submission|null>(null);
   const [error,setError]=React.useState("");
@@ -21,25 +24,27 @@ export function AuditRestoreForm({auditId,restoreStatus,unavailableMessage,reaso
     setReason("");setConfirm("");setForce(false);setDry(null);setRestored(null);setError("");
   },[auditId]);
   async function dryRun(e:React.FormEvent<HTMLFormElement>) {
-    e.preventDefault(); if (!canRestore || !reason.trim()) return;
+    e.preventDefault(); if (!canRestore || !reason.trim() || dryInFlight.current) return;
+    dryInFlight.current=true;
     setDryBusy(true);setError("");setDry(null);
     try {
       const result=await api.dryRun(auditId,reason);
       if(result.status==="ok")setDry(result.data);
       else setError(result.status==="anonymous"?"セッションが期限切れです。":"競合チェックに失敗しました。");
     }catch{setError("競合チェックに失敗しました。");}
-    finally{setDryBusy(false);}
+    finally{dryInFlight.current=false;setDryBusy(false);}
   }
   async function execute(e:React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if(!canRestore || !reason.trim() || confirm!==required || dryBusy || restoreBusy)return;
+    if(!canRestore || !reason.trim() || confirm!==required || dryBusy || restoreBusy || dryInFlight.current || restoreInFlight.current)return;
+    restoreInFlight.current=true;
     setRestoreBusy(true);setError("");setRestored(null);
     try {
       const result=await api.restore(auditId,reason,confirm,force);
       if(result.status==="ok")setRestored(result.data);
       else setError(result.status==="anonymous"?"セッションが期限切れです。":"リストアに失敗しました。");
     }catch{setError("リストアに失敗しました。");}
-    finally{setRestoreBusy(false);}
+    finally{restoreInFlight.current=false;setRestoreBusy(false);}
   }
   return <section aria-label="リストア" className="fn-panel">
     <h2>リストア</h2>
