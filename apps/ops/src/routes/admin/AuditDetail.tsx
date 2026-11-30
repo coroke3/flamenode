@@ -11,6 +11,18 @@ const STATUS_LABELS:Record<string,string> = {
   restorable:"復元可能",restored:"復元済み",expired:"期限切れ",
   not_restorable:"復元不可",blocked:"競合",failed:"失敗",
 };
+const STATUS_CLASSES:Record<string,string> = {
+  restorable:"fn-badge-accent",restored:"fn-badge-soft",expired:"fn-badge-warning",
+  not_restorable:"",blocked:"fn-badge-warning",failed:"fn-badge-danger",
+};
+function auditStatusLabel(status:string):string {
+  return Object.hasOwn(STATUS_LABELS,status) ? STATUS_LABELS[status]??status : status;
+}
+function auditStatusClass(status:string):string {
+  if(!Object.hasOwn(STATUS_CLASSES,status))return "fn-badge fn-badge-soft";
+  const modifier=STATUS_CLASSES[status]??"";
+  return modifier ? "fn-badge "+modifier : "fn-badge";
+}
 const TARGET_LINKS:Record<string,(id:string)=>string> = {
   videos:id=>"/admin/videos/"+encodeURIComponent(id),
   events:id=>"/manage/events/"+encodeURIComponent(id)+"/edit",
@@ -119,8 +131,10 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
         href={"/admin/users/"+encodeURIComponent(row.actor_user_id)}/>
       {row.context&&<Meta label="コンテキスト" value={row.context}/>}
       {row.reason&&<Meta label="理由" value={row.reason}/>}
-      <Meta label="復元ステータス" value={Object.hasOwn(STATUS_LABELS,row.restore_status)
-        ? STATUS_LABELS[row.restore_status]||row.restore_status : row.restore_status}/>
+      <div className="fn-panel-actions">
+        <span className="fn-text-muted-sm">復元ステータス</span>
+        <span className={auditStatusClass(row.restore_status)}>{auditStatusLabel(row.restore_status)}</span>
+      </div>
       {row.restore_unavailable_message&&<Meta label="復元不可理由" value={row.restore_unavailable_message}/>}
       {row.restore_unavailable_reason_code&&<Meta label="理由コード" value={row.restore_unavailable_reason_code}/>}
       <Meta label="復元戦略" value={row.restore_strategy}/>

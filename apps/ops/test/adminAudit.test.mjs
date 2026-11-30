@@ -993,6 +993,29 @@ test("MIG-0733 U02: detail JSON and diff affordances match CURRENT for empty and
     "truncation must not leave a dangling high surrogate");
 });
 
+test("MIG-0733 U02: restore status badge labels and classes match CURRENT",()=>{
+  const api=createAdminAuditApi(async()=>{throw Error("unexpected fetch")});
+  const cases=[
+    ["restorable","復元可能","fn-badge fn-badge-accent"],
+    ["restored","復元済み","fn-badge fn-badge-soft"],
+    ["expired","期限切れ","fn-badge fn-badge-warning"],
+    ["not_restorable","復元不可","fn-badge"],
+    ["blocked","競合","fn-badge fn-badge-warning"],
+    ["failed","失敗","fn-badge fn-badge-danger"],
+    ["unknown","unknown","fn-badge fn-badge-soft"],
+    ["constructor","constructor","fn-badge fn-badge-soft"],
+    ["toString","toString","fn-badge fn-badge-soft"],
+    ["__proto__","__proto__","fn-badge fn-badge-soft"],
+  ];
+  for(const [status,label,className] of cases){
+    const data={...detailFixture,row:{...detailFixture.row,restore_status:status}};
+    const html=renderToStaticMarkup(React.createElement(AuditDetailContent,{
+      id:data.row.id,api,state:{status:"ok",data},
+    }));
+    assert.ok(html.includes('<span class="'+className+'">'+label+'</span>'),status);
+  }
+});
+
 test("MIG-0733: legacy table/status and diff keys never resolve inherited object properties",()=>{
   const api=createAdminAuditApi(async()=>{throw Error("unexpected fetch")});
   const inherited=Object.getOwnPropertyNames(Object.prototype);
