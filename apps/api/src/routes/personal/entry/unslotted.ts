@@ -67,12 +67,12 @@ function parseUnslottedPage(params: URLSearchParams, defaultOffset: string | und
   return { currentPrefix: true, offset, limit: Math.min(ENTRY_PAGE_ROWS, Math.max(0, CURRENT_UNSLOTTED_PREFIX_ROWS - offset)) };
 }
 
-function unslottedContinuation(page: NonNullable<ReturnType<typeof parseUnslottedPage>>, count: number, emitted: number, cut: boolean) {
+function unslottedContinuation(page: NonNullable<ReturnType<typeof parseUnslottedPage>>, emitted: number, cut: boolean, hasMore: boolean) {
   const next = page.offset + emitted;
   if (page.currentPrefix && cut && emitted === 0) throw new Error("entry_response_too_large");
   const truncated = page.currentPrefix
-    ? next < CURRENT_UNSLOTTED_PREFIX_ROWS && (cut || (page.limit > 0 && count >= page.limit))
-    : count >= ENTRY_PAGE_ROWS || cut;
+    ? next < CURRENT_UNSLOTTED_PREFIX_ROWS && (cut || hasMore)
+    : hasMore || cut;
   return { truncated, nextOffset: truncated ? nextOffsetOf(next) : null };
 }
 
@@ -101,6 +101,9 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
   const page = parseUnslottedPage(params, c.req.query("offset"));
   if (!page) return c.json({ error: "invalid_query" }, 400);
   const { offset, limit } = page;
+  // Probe one extra candidate in the same materialized window when another page is reachable.
+  const probeMore = !page.currentPrefix || offset + limit < CURRENT_UNSLOTTED_PREFIX_ROWS;
+  const candidateLimit = limit + (probeMore && limit > 0 ? 1 : 0);
 
   const questions = customQuestionArm("ev");
   // unslottedEventEligibilityWhere(now) + the optional title/id LIKE filter (CURRENT does not escape % and _).
@@ -108,7 +111,7 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
     db
       .prepare(
         `WITH ax AS (SELECT NULLIF(?, '') AS id),
-         ev AS (
+         ev_candidates AS MATERIALIZED (
            SELECT events.id AS id, events.title AS title, events.start_time AS start_time, events.end_time AS end_time,
              events.parts_json AS parts_json, events.youtube_description_template AS youtube_description_template,
              events.required_video_fields_json AS required_video_fields_json
@@ -118,6 +121,11 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
              AND (? = '' OR events.title LIKE ? OR events.id LIKE ?)
            ORDER BY events.end_time DESC, events.start_time DESC, events.id ASC
            LIMIT ? OFFSET ?
+         ),
+         ev AS (
+           SELECT * FROM ev_candidates
+           ORDER BY end_time DESC, start_time DESC, id ASC
+           LIMIT ?
          )
          ${activeXArm()}
          UNION ALL
@@ -127,13 +135,17 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
            FROM (SELECT id, title, end_time, parts_json, youtube_description_template, required_video_fields_json
                  FROM ev ORDER BY end_time DESC, start_time DESC, id ASC) q
          UNION ALL
+         SELECT 'ev_more' AS k, json_object('more', EXISTS (
+           SELECT 1 FROM ev_candidates LIMIT 1 OFFSET ?
+         )) AS j
+         UNION ALL
          ${questions.sql}
          UNION ALL
          ${softwareArms()}
          UNION ALL
          ${candidateArms()}`,
       )
-      .bind(activeX, now, eventQuery, `%${eventQuery}%`, `%${eventQuery}%`, limit, offset),
+      .bind(activeX, now, eventQuery, `%${eventQuery}%`, `%${eventQuery}%`, candidateLimit, offset, limit, limit),
   );
 
   const xRow = armOne<ActiveXRow>(arms, "x");
@@ -141,6 +153,7 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
     a.x_name === b.x_name ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : a.x_name < b.x_name ? -1 : 1,
   );
   const events = armOf<UnslottedEventRow>(arms, "ev");
+  const hasMore = armOne<{ more: number }>(arms, "ev_more")?.more === 1;
   const questionsByEvent = groupCustomQuestions(
     nestedRows<CustomQuestionRow>(arms, "cq"),
     events.map((event) => event.id),
@@ -171,7 +184,7 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
     allOptions,
     MAX_RESPONSE_BYTES - jsonBytes({ ...rest, eventOptions: [], truncated: true, nextOffset: 1000 }),
   );
-  const continuation = unslottedContinuation(page, events.length, fit.items.length, fit.cut);
+  const continuation = unslottedContinuation(page, fit.items.length, fit.cut, hasMore);
   const body: UnslottedEntryResponse = {
     ...rest,
     eventOptions: fit.items,

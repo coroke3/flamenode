@@ -886,6 +886,60 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("S2 bounds: unslotted terminal page distinguishes 999 / 1000 / 1001 eligible events in CURRENT order", async () => {
+    const prefix = "unterminal_";
+    const add = (index) => insertEvent(prefix + String(index).padStart(4, "0"), {
+      title: "unterminal " + index,
+      allow_unslotted_posts: 1,
+      start_time: NOW + 700_000 + index,
+      end_time: NOW + 800_000 + index,
+    });
+    const assertBudget = (r) => {
+      assert.equal(r.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+      assert.ok(r.stats.maxBinds <= 100);
+      assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
+    };
+    try {
+      const base = sqlite.prepare("SELECT COUNT(*) AS n FROM events WHERE visibility_status = 'public' AND (allow_unslotted_posts = 1 OR (end_time IS NOT NULL AND end_time <= ?)) AND (title LIKE ? OR id LIKE ?)")
+        .get(NOW, "%unterminal%", "%unterminal%").n;
+      assert.ok(base < 999, "seed must stay below the unslotted terminal test bound (found " + base + ")");
+      for (let i = 0; i < 999 - base; i += 1) add(i);
+
+      const at = async () => call("/api/personal/entry/unslotted?event_q=unterminal&offset=900", "tok-alice");
+      const p999 = await at();
+      assert.equal(p999.status, 200);
+      assert.deepEqual([p999.body.eventOptions.length, p999.body.truncated, p999.body.nextOffset], [99, false, null]);
+      assert.deepEqual(
+        [p999.body.eventOptions[0]?.id, p999.body.eventOptions.at(-1)?.id],
+        [prefix + "0098", prefix + "0000"],
+      );
+      assertBudget(p999);
+
+      add(999);
+      const p1000 = await at();
+      assert.equal(p1000.status, 200);
+      assert.deepEqual([p1000.body.eventOptions.length, p1000.body.truncated, p1000.body.nextOffset], [100, false, null]);
+      assert.deepEqual(
+        [p1000.body.eventOptions[0]?.id, p1000.body.eventOptions.at(-1)?.id],
+        [prefix + "0099", prefix + "0000"],
+      );
+      assertBudget(p1000);
+
+      add(1000);
+      const p1001 = await at();
+      assert.equal(p1001.status, 200);
+      assert.deepEqual([p1001.body.eventOptions.length, p1001.body.truncated, p1001.body.nextOffset], [100, true, null]);
+      assert.deepEqual(
+        [p1001.body.eventOptions[0]?.id, p1001.body.eventOptions.at(-1)?.id],
+        [prefix + "0100", prefix + "0001"],
+      );
+      assertBudget(p1001);
+    } finally {
+      dropEvents(prefix);
+    }
+  });
+
   test("S2 bounds: a page is cut by bytes so the whole response stays <= 64 KiB; the pages concatenate to everything", async () => {
     try {
       for (let i = 0; i < 30; i += 1) {
