@@ -849,6 +849,11 @@ test("MIG-0733 U03: 50-run history shows status, audit target and error, empty s
   const html=renderToStaticMarkup(React.createElement(AuditRestoreRunsContent,{state:source}));
   assert.match(html,/復元履歴/);assert.match(html,/href="\/admin\/audit\/a1"/);
   assert.match(html,/conflict/);assert.match(html,/events/);
+  assert.ok(html.includes("white-space:nowrap"),"CURRENT keeps restore timestamps on one line");
+  assert.ok(html.includes("font-family:monospace"),"CURRENT uses monospace for audit identifiers");
+  assert.ok(html.includes("max-width:200px"),"CURRENT constrains the reason column");
+  assert.ok(html.includes("word-break:break-word"),"CURRENT wraps long reasons");
+  assert.ok(html.includes("color:var(--accent-danger)"),"CURRENT highlights restore errors");
   assert.ok(html.includes('href="/admin/audit">監査一覧'));
   assert.ok(html.includes('href="/admin/audit/restore" aria-current="page">復元履歴'));
   assert.ok(html.includes('href="/admin/audit/settings">監査設定'));

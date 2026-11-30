@@ -36,12 +36,22 @@ export function AuditRestoreRunsContent({state}:{
         <thead><tr><th>実行日時</th><th>状態</th><th>対象ログ</th>
           <th>テーブル / レコード</th><th>実行者</th><th>理由</th><th>エラー</th></tr></thead>
         <tbody>{state.data.runs.slice(0,50).map(run=><tr key={run.id}>
-          <td><time>{format(run.executed_at)}</time><div className="fn-muted fn-text-xs">{formatRelative(run.executed_at)}</div></td>
+          <td style={{whiteSpace:"nowrap",fontSize:12}}>
+            <time>{format(run.executed_at)}</time>
+            <div style={{fontSize:11,color:"var(--text-muted)"}}>{formatRelative(run.executed_at)}</div>
+          </td>
           <td><span className={"fn-badge "+(run.status==="success"?"fn-badge-accent":"fn-badge-danger")}>{run.status}</span></td>
-          <td><a href={"/admin/audit/"+encodeURIComponent(run.audit_log_id)}>{run.audit_log_id}</a></td>
-          <td>{run.log?<><code>{run.log.table_name}</code> / <code>{run.log.target_id}</code></>:"—"}</td>
-          <td><code>{run.executed_by_user_id}</code></td>
-          <td>{run.reason}</td><td>{run.error_message??"—"}</td>
+          <td style={{fontFamily:"monospace",fontSize:11}}>
+            <a href={"/admin/audit/"+encodeURIComponent(run.audit_log_id)}>{run.audit_log_id}</a>
+          </td>
+          <td style={{fontSize:12}}>{run.log?<>
+            <span style={{fontFamily:"monospace"}}>{run.log.table_name}</span>
+            <br/>
+            <span style={{color:"var(--text-muted)",fontSize:11}}>{run.log.target_id}</span>
+          </>:"—"}</td>
+          <td style={{fontSize:11,fontFamily:"monospace"}}>{run.executed_by_user_id}</td>
+          <td style={{fontSize:12,maxWidth:200,wordBreak:"break-word"}}>{run.reason}</td>
+          <td style={{fontSize:11,color:"var(--accent-danger)"}}>{run.error_message??"—"}</td>
         </tr>)}</tbody>
       </table></div>}
   </section>;
