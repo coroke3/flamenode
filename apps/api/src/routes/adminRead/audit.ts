@@ -133,6 +133,61 @@ adminAuditRoutes.get("/", async (c) => {
   return c.json(body);
 });
 
+// Staged admission only (MIG-0626 U01): not a mounted route or a
+// continuation/snapshot contract. Keep the existing restore history API intact
+// until #467 and the lossless chunk/revision contract are coordinated.
+// The weight is conservative for ordinary TEXT JSON; the provider decoder,
+// whole-row storage, cursor consistency and actual Workerd CPU remain gates.
+export const STAGED_RESTORE_PAGE_WEIGHT_LIMIT = 60 * 1024;
+// Keep large text out of the materialized intermediate rows. Rowids are
+// statement-local addresses only; never expose them as cross-request cursors.
+const STAGED_RESTORE_TEXT_COLUMNS = [
+  "r.id", "r.audit_log_id", "r.status", "r.executed_by_user_id", "r.reason",
+  "r.error_message", "a.table_name", "a.target_id",
+];
+const STAGED_RESTORE_NULLABLE = new Set(["r.error_message", "a.table_name", "a.target_id"]);
+const stagedRestoreStoragePredicate = STAGED_RESTORE_TEXT_COLUMNS.map((col) => {
+  const text = `(typeof(${col}) = 'text' AND instr(CAST(${col} AS BLOB), X'00') = 0)`;
+  return STAGED_RESTORE_NULLABLE.has(col) ? `(${col} IS NULL OR ${text})` : text;
+}).join(" AND ");
+const stagedRestoreByteSum = STAGED_RESTORE_TEXT_COLUMNS
+  .map((col) => `coalesce(length(CAST(${col} AS BLOB)), 0)`).join(" + ");
+// Bind the same validated nonnegative offset twice. A header-only result with
+// first_weight > the budget means the next row needs another transport, NOT an
+// empty successful page. Never skip that row. Preserve CURRENT's executed_at
+// order in the initial selection, including its unspecified ties. Capture rank
+// in that selection; do not re-sort the joined rows by id. This is not a
+// cross-request snapshot: tie stability across plans/requests remains a gate.
+export const STAGED_AUDIT_RESTORE_PAGE_SQL = `WITH latest AS MATERIALIZED (
+  SELECT rowid AS run_rid, row_number() OVER (ORDER BY executed_at DESC) AS rn
+  FROM audit_restore_runs ORDER BY executed_at DESC LIMIT ${MAX_RESTORE_RUNS}
+), sized AS MATERIALIZED (
+  SELECT r.rowid AS run_rid, a.rowid AS log_rid,
+    l.rn AS rn,
+    CASE WHEN ${stagedRestoreStoragePredicate}
+      AND typeof(r.executed_at) = 'integer'
+      AND r.executed_at BETWEEN -9007199254740991 AND 9007199254740991
+    THEN 512 + 6 * (${stagedRestoreByteSum}) ELSE ${STAGED_RESTORE_PAGE_WEIGHT_LIMIT + 1} END AS weight
+  FROM latest l CROSS JOIN audit_restore_runs r ON r.rowid = l.run_rid
+  LEFT JOIN audit_logs a ON a.id = r.audit_log_id
+), admitted AS MATERIALIZED (
+  SELECT run_rid, log_rid, rn, sum(weight) OVER (ORDER BY rn ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cumulative
+  FROM sized WHERE rn > ?
+), selected AS MATERIALIZED (
+  SELECT run_rid, log_rid, rn FROM admitted WHERE cumulative <= ${STAGED_RESTORE_PAGE_WEIGHT_LIMIT}
+)
+SELECT 0 AS kind, 0 AS rn, (SELECT count(*) FROM sized) AS total,
+  (SELECT weight FROM sized WHERE rn = ? + 1) AS first_weight,
+  NULL AS id, NULL AS audit_log_id, NULL AS status, NULL AS executed_at,
+  NULL AS executed_by_user_id, NULL AS reason, NULL AS error_message,
+  NULL AS log_table_name, NULL AS log_target_id
+UNION ALL
+SELECT 1, s.rn, NULL, NULL, r.id, r.audit_log_id, r.status, r.executed_at,
+  r.executed_by_user_id, r.reason, r.error_message, a.table_name, a.target_id
+FROM selected s CROSS JOIN audit_restore_runs r ON r.rowid = s.run_rid
+LEFT JOIN audit_logs a ON a.rowid = s.log_rid
+ORDER BY kind, rn`;
+
 // ---- GET /audit/restore (audit/restore/page.tsx) ----
 adminAuditRoutes.get("/restore", async (c) => {
   const { results } = await c.env.DB.prepare(

@@ -776,6 +776,123 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(r.body.runs[0].log, null);
   });
 
+  test("MIG-0626 staged restore-history page admits a bounded contiguous prefix without losing ordinary rows", async () => {
+    const { STAGED_AUDIT_RESTORE_PAGE_SQL, STAGED_RESTORE_PAGE_WEIGHT_LIMIT } =
+      await import("../src/routes/adminRead/audit.ts");
+    const db = createSqlite();
+    try {
+      insert(db, "audit_logs", {
+        id: "linked", table_name: "videos", target_id: "v1", operation: "UPDATE",
+        actor_user_id: "u_carol", created_at: T0,
+      });
+      const put = db.prepare(
+        "INSERT INTO audit_restore_runs (id,audit_log_id,status,executed_at,executed_by_user_id,reason,error_message) VALUES (?,?,?,?,?,?,?)",
+      );
+      const query = db.prepare(STAGED_AUDIT_RESTORE_PAGE_SQL);
+      // Keep the mounted CURRENT ordering expression and limit as the oracle.
+      // Do not accidentally redefine which rows appear at a tied 50-row boundary.
+      const current = db.prepare(`SELECT r.id AS id, r.audit_log_id AS audit_log_id, r.status AS status,
+        r.executed_at AS executed_at, r.executed_by_user_id AS executed_by_user_id,
+        r.reason AS reason, r.error_message AS error_message, a.table_name AS log_table_name,
+        a.target_id AS log_target_id
+        FROM (SELECT * FROM audit_restore_runs ORDER BY executed_at DESC LIMIT ?) r
+        LEFT JOIN audit_logs a ON a.id = r.audit_log_id ORDER BY r.executed_at DESC`);
+      const toDto = ({ log_table_name, log_target_id, ...run }) => ({
+        ...run,
+        log: log_table_name != null && log_target_id != null
+          ? { table_name: log_table_name, target_id: log_target_id } : null,
+      });
+      const error = (message) => JSON.stringify({ code: "failure", message });
+      const shapes = [
+        ["a".repeat(500), null],
+        ["日".repeat(500), null],
+        ["😀".repeat(250), null],
+        ["\u0001".repeat(500), null],
+        ["a".repeat(500), error("x".repeat(1000))],
+        ["日".repeat(500), error("界".repeat(1000))],
+        ["\u0001".repeat(500), error("\u0002".repeat(1000))],
+      ];
+      for (const [reason, errorMessage] of shapes) {
+        for (const count of [0, 1, 10, 20, 30, 40, 50, 60]) {
+          for (const tied of [false, true, "all"]) {
+            db.exec("DELETE FROM audit_restore_runs");
+            const expected = [];
+            const insertionOrder = Array.from({ length: count }, (_, i) => i);
+            // IDs deliberately do not follow rowid order for tied timestamps.
+            if (tied) insertionOrder.sort((a, b) => a * 17 % 61 - b * 17 % 61);
+            for (const i of insertionOrder) {
+              const id = "run-" + String(i).padStart(3, "0");
+              const audit_log_id = i % 2 ? "gone" : "linked";
+              const status = errorMessage === null ? "success" : "failed";
+              const executed_at = T0 + (tied === "all" ? 0 : tied ? Math.floor(i / 3) : i);
+              put.run(id, audit_log_id, status, executed_at, "u_carol", reason, errorMessage);
+              expected.push({
+                id, audit_log_id, status, executed_at, executed_by_user_id: "u_carol",
+                reason, error_message: errorMessage,
+                log: audit_log_id === "linked" ? { table_name: "videos", target_id: "v1" } : null,
+              });
+            }
+            const byId = new Map(expected.map((row) => [row.id, row]));
+            const reference = current.all(50).map(toDto);
+            assert.equal(reference.length, Math.min(count, 50));
+            for (const row of reference) assert.deepEqual(canon(row), byId.get(row.id));
+            expected.splice(0, expected.length, ...reference);
+            const received = [];
+            let offset = 0;
+            let pageCount = 0;
+            do {
+              const [header, ...rows] = query.all(offset, offset);
+              assert.equal(header.kind, 0);
+              assert.equal(header.rn, 0);
+              assert.equal(header.total, expected.length);
+              if (offset < expected.length) {
+                assert.ok(header.first_weight <= STAGED_RESTORE_PAGE_WEIGHT_LIMIT);
+                assert.ok(rows.length > 0);
+              } else {
+                assert.equal(header.first_weight, null);
+                assert.equal(rows.length, 0);
+              }
+              assert.deepEqual(rows.map((row) => row.rn),
+                Array.from({ length: rows.length }, (_, i) => offset + i + 1));
+              const mapped = rows.map(({ kind, rn, total, first_weight, ...row }) => {
+                assert.equal(kind, 1);
+                return toDto(row);
+              });
+              const next = offset + mapped.length;
+              assert.ok(Buffer.byteLength(JSON.stringify({
+                offset, total: header.total, nextOffset: next < header.total ? next : null, runs: mapped,
+              }), "utf8") <= 64 * 1024);
+              received.push(...mapped);
+              offset = next;
+              assert.ok(++pageCount <= 51);
+            } while (offset < expected.length);
+            assert.deepEqual(canon(received), expected);
+          }
+        }
+      }
+      // Provisional transport must not silently skip a value it cannot admit.
+      for (const reason of ["x".repeat(20_000), "a\u0000b", Buffer.from([1, 2, 3])]) {
+        db.exec("DELETE FROM audit_restore_runs");
+        put.run("new", "linked", "success", T0 + 2, "u_carol", reason, null);
+        put.run("old", "linked", "success", T0 + 1, "u_carol", "ok", null);
+        const first = query.all(0, 0);
+        assert.equal(first.length, 1);
+        assert.equal(first[0].total, 2);
+        assert.ok(first[0].first_weight > STAGED_RESTORE_PAGE_WEIGHT_LIMIT);
+        assert.equal(query.all(1, 1)[1].id, "old");
+      }
+      db.exec("DELETE FROM audit_restore_runs");
+      put.run("new", "linked", "success", T0 + 3, "u_carol", "ok", null);
+      put.run("huge", "linked", "success", T0 + 2, "u_carol", "x".repeat(20_000), null);
+      put.run("old", "linked", "success", T0 + 1, "u_carol", "ok", null);
+      assert.deepEqual(query.all(0, 0).map((row) => row.id), [null, "new"]);
+      assert.equal(query.all(1, 1).length, 1);
+      assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
+    } finally {
+      db.close();
+    }
+  });
+
   // ---------------- ops ----------------
   test("T02 notifications equals CURRENT for every filter (rows, recipients, counts, unhealthy leases)", async () => {
     for (const sp of [
