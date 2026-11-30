@@ -5567,7 +5567,7 @@ test("MIG-0639: inspector commands use exact response IDs and fail closed on tra
     ["error", (s) => s.emit("error", new Error("synthetic transport error"))],
     ["malformed JSON", (s) => s.emit("message", Buffer.from("{"))],
     ["invalid id", (s) => s.reply({ id: "1", result: {} })],
-    ["conflicting request/response fields", (s) => s.reply({ id: 1, method: "Profiler.enable", result: {} })],
+    ["invalid method", (s) => s.reply({ id: 1, method: 42, result: {} })],
     ["timeout", (_s, c) => c.runAll()],
   ];
   for (const [name, trigger] of faults) {
@@ -5592,6 +5592,11 @@ test("MIG-0639: inspector commands use exact response IDs and fail closed on tra
     assert.equal(client.pendingCount, 1, "colliding request does not consume the pending command");
     assert.equal(client.closed, false, "colliding request does not invalidate the connection");
     assert.equal(c.timers.size, 1, "colliding request keeps the original deadline");
+    // Some proxy messages also carry response-like fields; method still means
+    // this is not the result for our request.
+    s.reply({ id: 1, method: "Profiler.enable", params: {}, result: { from: "proxy request" } });
+    assert.equal(client.pendingCount, 1, "method-bearing message with result does not settle the waiter");
+    assert.equal(client.closed, false, "method-bearing message with result is not treated as a response");
     s.reply({ id: 99, result: { from: "unrelated client" } });
     assert.equal(client.pendingCount, 1, "unmatched response does not consume the pending command");
     assert.equal(client.closed, false, "unmatched response does not invalidate the connection");

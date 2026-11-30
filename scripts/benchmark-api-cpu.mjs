@@ -3398,13 +3398,11 @@ export function createInspectorSession(socket, options = {}) {
       invalidate(new Error("inspector returned malformed message"), true);
       return;
     }
-    // A shared InspectorProxy can echo or forward another CDP command with an
-    // ID that collides with this client's pending command. Requests are not
-    // responses, even when they carry an ID; never settle a waiter from them.
+    // A shared InspectorProxy can forward method-bearing CDP messages from
+    // another client. They are never command responses, even when an ID
+    // collides or the proxy adds response-like fields; wait for our exact result.
     if (Object.prototype.hasOwnProperty.call(message, "method")) {
-      if (typeof message.method !== "string" || message.method.length === 0 ||
-          Object.prototype.hasOwnProperty.call(message, "result") ||
-          Object.prototype.hasOwnProperty.call(message, "error")) {
+      if (typeof message.method !== "string" || message.method.length === 0) {
         invalidate(new Error("inspector returned a malformed command message"), true);
       }
       return;
