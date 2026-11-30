@@ -2943,7 +2943,7 @@ if (runUnderRootTsx(import.meta.url)) {
                 results: [
                   ...receipt.results.filter((row) => !selected.some(([id]) => id === row.check_id)),
                   ...selected.map(([id, value]) => ({
-                    check_id: id, total_count: 1, a: value, b: "seed-ref", c: null,
+                    check_id: id, total_count: 1, a: value, b: "seed-ref", c: null, sample_admitted: 1,
                   })),
                 ],
               };
