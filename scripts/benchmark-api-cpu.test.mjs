@@ -5567,6 +5567,7 @@ test("MIG-0639: inspector commands use exact response IDs and fail closed on tra
     ["error", (s) => s.emit("error", new Error("synthetic transport error"))],
     ["malformed JSON", (s) => s.emit("message", Buffer.from("{"))],
     ["invalid id", (s) => s.reply({ id: "1", result: {} })],
+    ["conflicting request/response fields", (s) => s.reply({ id: 1, method: "Profiler.enable", result: {} })],
     ["timeout", (_s, c) => c.runAll()],
   ];
   for (const [name, trigger] of faults) {
@@ -5585,6 +5586,12 @@ test("MIG-0639: inspector commands use exact response IDs and fail closed on tra
     const c = fakeClock(), s = new FakeSocket();
     const client = createInspectorSession(s, { timeoutMs: 10, setTimer: c.setTimer, clearTimer: c.clearTimer });
     const pending = client.call("Profiler.start");
+    // Proxy-forwarded/echoed requests may carry an ID colliding with our own.
+    // The method-bearing request must not be mistaken for our command response.
+    s.reply({ id: 1, method: "Profiler.enable", params: {} });
+    assert.equal(client.pendingCount, 1, "colliding request does not consume the pending command");
+    assert.equal(client.closed, false, "colliding request does not invalidate the connection");
+    assert.equal(c.timers.size, 1, "colliding request keeps the original deadline");
     s.reply({ id: 99, result: { from: "unrelated client" } });
     assert.equal(client.pendingCount, 1, "unmatched response does not consume the pending command");
     assert.equal(client.closed, false, "unmatched response does not invalidate the connection");
