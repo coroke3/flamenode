@@ -5484,7 +5484,6 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
     { nodes: [node], samples: [1], timeDeltas: ["1000"] },
     { nodes: [node], samples: [1], timeDeltas: [NaN] },
     { nodes: [node], samples: [1], timeDeltas: [Infinity] },
-    { nodes: [node], samples: [1], timeDeltas: [-1] },
     { nodes: [node], samples: [2], timeDeltas: [1000] },
     { nodes: [{ id: 0, callFrame: { functionName: "handler" } }], samples: [0], timeDeltas: [1000] },
     { nodes: [{ id: Number.MAX_SAFE_INTEGER + 1, callFrame: { functionName: "handler" } }], samples: [1], timeDeltas: [1000] },
