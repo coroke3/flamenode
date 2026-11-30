@@ -1684,7 +1684,7 @@ test("SEC-933: owner admission preserves decoded NUL alias compatibility", async
     const s = setup({ user });
     try {
       const alias = Buffer.from("6f776e65725f780061", "hex");
-      s.sqlite.exec(\`
+      s.sqlite.exec(`
         INSERT INTO "user" (id,name,role,is_banned) VALUES ('other-account','Other','user',0);
         UPDATE x_user_account_links SET auth_user_id='other-account' WHERE x_user_id='owner_x';
         INSERT INTO x_users (id,x_name,approval_status) VALUES ('target_x','Target','approved');
@@ -1692,7 +1692,7 @@ test("SEC-933: owner admission preserves decoded NUL alias compatibility", async
           VALUES ('other-account','target_x','owner');
         INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,is_public,created_at,updated_at)
           VALUES ('s-target','ev-1','target_x','Target','reviewer',0,1,1);
-      \`);
+      `);
       s.sqlite.prepare("INSERT INTO x_users (id,x_name,approval_status) VALUES (CAST(? AS TEXT),'Legacy','approved')").run(alias);
       s.sqlite.prepare("INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES (?,CAST(? AS TEXT),?)")
         .run(user.id, alias, linkRole);
