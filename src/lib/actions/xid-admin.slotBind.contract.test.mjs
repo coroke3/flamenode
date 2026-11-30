@@ -56,10 +56,15 @@ test("xid-admin slot bindはeventごとにMAX_ATOMIC_SLOT_ROWSでchunkする", (
 
 test("承認transaction後のslot bind失敗はapproved/pendingで再試行可能", () => {
   const admin = read("../actions/xid-admin.ts");
+  const core = read("../../../packages/server-core/src/xid/linkRequestReview.ts");
   assert.match(admin, /slot_bind_status: "pending"/);
   assert.match(admin, /request\.slot_bind_status === "pending"/);
   assert.match(admin, /承認は完了しましたが、予約枠の反映は再試行待ちです/);
-  assert.match(admin, /slot_bind_status: "complete"/);
+  assert.match(admin, /beginXIdSlotBindAttempt/);
+  assert.match(admin, /completeXIdSlotBind/);
+  assert.match(core, /export async function beginXIdSlotBindAttempt/);
+  assert.match(core, /export async function completeXIdSlotBind/);
+  assert.match(core, /slot_bind_status: "complete"/);
 });
 
 test("xid-admin slot bind batchはD1 50 query以内に収まる想定", () => {
