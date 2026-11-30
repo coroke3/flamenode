@@ -901,7 +901,7 @@ export async function dispatchAuthJsSession(factory, request, bindings) {
   return router.fetch(new Request(origin + "/api/auth/session", { headers }));
 }
 
-export function buildScenarios(ctx, { includePending = false, includeEventPlaylist = false } = {}) {
+export function buildScenarios(ctx, { includePending = false, includeEventPlaylist = false, includeAdminLikeCountDrift = false } = {}) {
   const stats = (padBytes) => {
     const base = { schema_version: 1, generated_at: 1_700_000_000, stats: { public_videos: 3000, creators: 800, public_events: 20 } };
     if (padBytes <= 0) return json(base);
@@ -1092,6 +1092,7 @@ export function buildScenarios(ctx, { includePending = false, includeEventPlayli
   const baseline = core.pop();
   return [...core, ...buildRouteScenarios(), ...(includePending ? buildPendingScenarios() : []),
     ...(includeEventPlaylist ? [buildEventPlaylistScenario()] : []),
+    ...(includeAdminLikeCountDrift ? [buildAdminLikeCountDriftScenario()] : []),
     ...(ctx.authJsSession === true ? [buildAuthJsSessionScenario(), buildAuthJsSessionAccessScenario()] : []), baseline];
 }
 
@@ -1109,6 +1110,142 @@ const numberedRows = (limit, sql, params) => ({
   sql: `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ${limit}) ${sql}`,
   params,
 });
+export const LIKE_COUNT_DRIFT_SCENARIO_ID = "MIG-0626-U06-LIKE-COUNT-DRIFT";
+const LIKE_COUNT_DRIFT_FIXTURE_ID = "MIG-0626-U06-X-KEYED-V1";
+const LIKE_COUNT_DRIFT_ROUTE = "/api/admin-read/ops/health/checks/like_count_drift";
+const LIKE_COUNT_DRIFT_PREFIX = "bench-mig0626-u06";
+const LIKE_COUNT_DRIFT_X_PREFIX = "bench-mig0626-x-";
+const LIKE_COUNT_DRIFT_LABEL = "like_count 実数差分 (閾値 max(±5, ±5%))";
+const LIKE_COUNT_DRIFT_NOTE = "保存されているいいね数と video_interactions の実数が大きくズレている作品があります。";
+
+const likeCountDriftSamples = (prefix) => [
+  "video:" + prefix + "-04-abs-equal stored:5 actual:0 diff:5 threshold:5 [abs(5)]",
+  "video:" + prefix + "-03-abs-above stored:6 actual:0 diff:6 threshold:5 [abs(5)]",
+  "video:" + prefix + "-ratio-equal stored:104 actual:110 diff:6 threshold:6 [ratio(6)]",
+  "video:" + prefix + "-ratio-above stored:103 actual:110 diff:7 threshold:6 [ratio(6)]",
+  "video:" + prefix + "-ratio-tie stored:95 actual:100 diff:5 threshold:5 [ratio(5)]",
+];
+
+function likeCountDriftSetup(healthyVideos, includeExtraDrifts) {
+  const prefix = LIKE_COUNT_DRIFT_PREFIX;
+  const baseVideos = {
+    sql: "WITH base(ord, suffix, stored) AS (VALUES " +
+      "(1, '00-zero', 0), (2, 'abs-below', 4), (3, '04-abs-equal', 5), " +
+      "(4, '03-abs-above', 6), (5, 'ratio-below', 105), (6, 'ratio-equal', 104), " +
+      "(7, 'ratio-above', 103), (8, 'ratio-tie', 95), " +
+      "(9, 'auth-only-does-not-mask-x-drift', 6), " +
+      "(10, 'x-count-matches-auth-differs', 5), (11, 'bookmarks-not-likes', 5)) " +
+      "INSERT OR REPLACE INTO videos (id, submitted_by_user_id, creator_display_name, title, visibility_status, app_like_count, created_at, updated_at) " +
+      "SELECT ? || '-' || suffix, 'bench-admin', 'Bench', suffix, 'private', stored, 10, 10 FROM base ORDER BY ord",
+    params: [prefix],
+  };
+  return [
+    { sql: "DELETE FROM video_interactions WHERE video_id LIKE ?", params: [prefix + "-%"] },
+    { sql: "DELETE FROM video_interactions_auth WHERE video_id LIKE ?", params: [prefix + "-%"] },
+    { sql: "DELETE FROM videos WHERE id LIKE ?", params: [prefix + "-%"] },
+    { sql: "DELETE FROM x_users WHERE id LIKE ?", params: [LIKE_COUNT_DRIFT_X_PREFIX + "%"] },
+    numberedRows(110,
+      "INSERT OR REPLACE INTO x_users (id, x_name, approval_status) " +
+      "SELECT 'bench-mig0626-x-' || n, 'Bench X ' || n, 'approved' FROM seq", []),
+    numberedRows(6,
+      "INSERT OR IGNORE INTO [user] (id, name, email, role, is_banned, is_tos_accepted, created_at) " +
+      "SELECT 'bench-mig0626-auth-' || n, 'Bench Auth ' || n, " +
+      "'bench-mig0626-auth-' || n || '@example.test', 'user', 0, 1, 10 FROM seq", []),
+    baseVideos,
+    numberedRows(healthyVideos,
+      "INSERT OR REPLACE INTO videos (id, submitted_by_user_id, creator_display_name, title, visibility_status, app_like_count, created_at, updated_at) " +
+      "SELECT ? || '-healthy-' || n, 'bench-admin', 'Bench', 'Healthy', 'private', 1, 10, 10 FROM seq",
+      [prefix]),
+    ...(includeExtraDrifts ? [numberedRows(7,
+      "INSERT OR REPLACE INTO videos (id, submitted_by_user_id, creator_display_name, title, visibility_status, app_like_count, created_at, updated_at) " +
+      "SELECT ? || '-aggregate-' || n, 'bench-admin', 'Bench', 'Aggregate', 'private', 6, 10, 10 FROM seq",
+      [prefix])] : []),
+    numberedRows(110,
+      ", cases(suffix, like_count) AS (VALUES " +
+      "('00-zero', 5), ('ratio-below', 110), ('ratio-equal', 110), " +
+      "('ratio-above', 110), ('ratio-tie', 100), ('x-count-matches-auth-differs', 5)) " +
+      "INSERT OR REPLACE INTO video_interactions (x_user_id, video_id, interaction_type, created_at) " +
+      "SELECT 'bench-mig0626-x-' || seq.n, ? || '-' || cases.suffix, 'like', 10 " +
+      "FROM cases JOIN seq ON seq.n <= cases.like_count",
+      [prefix]),
+    numberedRows(healthyVideos,
+      "INSERT OR REPLACE INTO video_interactions (x_user_id, video_id, interaction_type, created_at) " +
+      "SELECT 'bench-x', ? || '-healthy-' || n, 'like', 10 FROM seq",
+      [prefix]),
+    numberedRows(8,
+      "INSERT OR REPLACE INTO video_interactions (x_user_id, video_id, interaction_type, created_at) " +
+      "SELECT 'bench-mig0626-x-' || n, ? || '-bookmarks-not-likes', 'bookmark', 10 FROM seq",
+      [prefix]),
+    numberedRows(6,
+      "INSERT OR REPLACE INTO video_interactions_auth (auth_user_id, video_id, interaction_type, created_at) " +
+      "SELECT 'bench-mig0626-auth-' || n, ? || '-auth-only-does-not-mask-x-drift', 'like', 10 FROM seq",
+      [prefix]),
+  ];
+}
+
+export function buildAdminLikeCountDriftScenario() {
+  const makeValid = (healthyVideos, includeExtraDrifts, driftCount, kind) => ({
+    method: "GET",
+    path: LIKE_COUNT_DRIFT_ROUTE,
+    headers: { cookie: ADMIN_COOKIE },
+    setup: likeCountDriftSetup(healthyVideos, includeExtraDrifts),
+    expect: [200],
+    expectLikeCountDrift: {
+      kind: "valid",
+      driftCount,
+      samples: likeCountDriftSamples(LIKE_COUNT_DRIFT_PREFIX),
+      expectedD1Statements: 2,
+      expectedD1PerQueryRows: [1, 5],
+    },
+    fixtureReceipt: {
+      fixtureId: LIKE_COUNT_DRIFT_FIXTURE_ID,
+      route: LIKE_COUNT_DRIFT_ROUTE,
+      kind,
+      healthyVideos,
+      boundaryVideos: 11,
+      extraDriftVideos: includeExtraDrifts ? 7 : 0,
+      expectedStatus: 200,
+      expectedDriftCount: driftCount,
+      expectedD1Statements: 2,
+      expectedD1PerQueryRows: [1, 5],
+      expectedD1RowsReturned: 6,
+    },
+  });
+  const invalidPath = "/api/admin-read/ops/health/checks/unknown_bench_check";
+  return {
+    id: LIKE_COUNT_DRIFT_SCENARIO_ID,
+    title: "GET " + LIKE_COUNT_DRIFT_ROUTE + " (X-keyed 120/500 healthy-video fixtures)",
+    runtimeClass: "S2",
+    kinds: {
+      normal: () => makeValid(120, false, 7, "normal"),
+      limit: () => makeValid(500, true, 14, "limit"),
+      invalid: () => ({
+        method: "GET",
+        path: invalidPath,
+        headers: { cookie: ADMIN_COOKIE },
+        expect: [404],
+        expectLikeCountDrift: {
+          kind: "invalid",
+          expectedD1Statements: 1,
+          expectedD1PerQueryRows: [1],
+        },
+        fixtureReceipt: {
+          fixtureId: LIKE_COUNT_DRIFT_FIXTURE_ID,
+          route: invalidPath,
+          kind: "invalid",
+          healthyVideos: 0,
+          boundaryVideos: 0,
+          extraDriftVideos: 0,
+          expectedStatus: 404,
+          expectedD1Statements: 1,
+          expectedD1PerQueryRows: [1],
+          expectedD1RowsReturned: 1,
+        },
+      }),
+    },
+  };
+}
+
 const BENCH_IP = (kind, i) => `${{ normal: "10.20", limit: "10.21", invalid: "10.22" }[kind]}.${(i >> 8) & 255}.${i & 255}`;
 const BIG_Q = `?limit=100&page=1000&q=${"a".repeat(100)}`;
 
@@ -1336,11 +1473,43 @@ export function authJsSessionTransportReceiptMismatch(spec, headers) {
     headers.get("x-bench-query-rows") !== "" || headers.get("x-bench-returned-rows") !== "0";
   return sessionTransportReceiptMismatch({ expectSessionState: state === "banned" ? "user" : state }, headers);
 }
+export function likeCountDriftResponseMismatch(spec, body, headers, d1, rows) {
+  const expected = spec.expectLikeCountDrift;
+  if (expected == null) return false;
+  try {
+    const bytes = Buffer.from(body);
+    const contentType = (headers.get("content-type") ?? "").toLowerCase();
+    if (bytes.byteLength > 64 * 1024 ||
+        d1 !== expected.expectedD1Statements ||
+        !Array.isArray(rows) ||
+        JSON.stringify(rows) !== JSON.stringify(expected.expectedD1PerQueryRows) ||
+        !contentType.startsWith("application/json")) return true;
+    if (expected.kind === "invalid") {
+      return !bytes.equals(Buffer.from("{\"error\":\"not_found\"}"));
+    }
+    if (expected.kind !== "valid" || !Number.isSafeInteger(expected.driftCount) ||
+        !Array.isArray(expected.samples) || expected.samples.length !== Math.min(expected.driftCount, 5)) return true;
+    const result = {
+      id: "like_count_drift",
+      label: LIKE_COUNT_DRIFT_LABEL,
+      status: expected.driftCount === 0 ? "ok" : "warn",
+      count: expected.driftCount,
+      samples: expected.samples,
+    };
+    if (expected.driftCount > 0) result.note = LIKE_COUNT_DRIFT_NOTE;
+    const expectedBody = { status: "all", results: [result], error: null };
+    return headers.get("cache-control") !== "private, no-store" ||
+      !bytes.equals(Buffer.from(JSON.stringify(expectedBody)));
+  } catch {
+    return true;
+  }
+}
+
 function hasResponseExpectation(spec) {
-  return spec.expectNoop === true || spec.expectPlaylist != null || spec.expectTemplates != null || spec.expectSessionState != null || spec.expectAuthJsSession != null;
+  return spec.expectNoop === true || spec.expectPlaylist != null || spec.expectTemplates != null || spec.expectSessionState != null || spec.expectAuthJsSession != null || spec.expectLikeCountDrift != null;
 }
 function benchmarkResponseMismatch(spec, body, headers, d1, rows) {
-  return noopResponseMismatch(spec, body, d1, rows) || playlistResponseMismatch(spec, body) || templateResponseMismatch(spec, body, headers, d1, rows) || sessionResponseMismatch(spec, body, d1, rows) || authJsSessionResponseMismatch(spec, body, headers, d1, rows);
+  return noopResponseMismatch(spec, body, d1, rows) || playlistResponseMismatch(spec, body) || templateResponseMismatch(spec, body, headers, d1, rows) || sessionResponseMismatch(spec, body, d1, rows) || authJsSessionResponseMismatch(spec, body, headers, d1, rows) || likeCountDriftResponseMismatch(spec, body, headers, d1, rows);
 }
 
 const tplRow = (id) => ({ sql: `INSERT INTO event_templates (id, name, settings_json, created_by_user_id, created_at, updated_at) VALUES (?, 'bench tpl', '{}', 'bench-admin', 10, 10)`, params: [id] });
@@ -3623,12 +3792,22 @@ async function createWranglerTarget(plan, opts) {
 // --------------------------------------------------------------------- runner
 function tag(prefix, n) { return `${prefix}${n.toString(36)}`; }
 
+function benchmarkFixtureReceiptMismatch(spec, result) {
+  const expected = spec.fixtureReceipt;
+  if (expected == null) return false;
+  return result.d1 !== expected.expectedD1Statements ||
+    result.d1RowsReturned !== expected.expectedD1RowsReturned ||
+    !Array.isArray(result.d1PerQueryRows) ||
+    JSON.stringify(result.d1PerQueryRows) !== JSON.stringify(expected.expectedD1PerQueryRows);
+}
+
 export async function runScenario(target, sc, opts, state, samples = [], warmups = null, retainBaselineBodyHash = false) {
   const note = (kind, spec, r, cpuMs, destination = samples) => destination.push({
     kind, cpuMs, status: r.status, bytes: r.bytes, d1: r.d1, d1RowsReturned: r.d1RowsReturned, d1PerQueryRows: r.d1PerQueryRows, cacheState: r.cacheState ?? null,
     // Generic warmup receipt collection must not opt into native baseline body digests.
     ...(retainBaselineBodyHash ? { bodyHash: r.bodyHash ?? null } : {}),
-    unexpected: !spec.expect.includes(r.status) || r.replayStatusMismatch === true || r.replayRowsMismatch === true || (spec.expectCache != null && r.cacheState !== spec.expectCache) || r.bodyReuseMismatch === true || r.responseBodyMismatch === true || (hasResponseExpectation(spec) && r.responseBodyMismatch !== false),
+    ...(spec.fixtureReceipt ? { fixtureReceipt: spec.fixtureReceipt } : {}),
+    unexpected: !spec.expect.includes(r.status) || r.replayStatusMismatch === true || r.replayRowsMismatch === true || (spec.expectCache != null && r.cacheState !== spec.expectCache) || r.bodyReuseMismatch === true || r.responseBodyMismatch === true || (hasResponseExpectation(spec) && r.responseBodyMismatch !== false) || benchmarkFixtureReceiptMismatch(spec, r),
   });
   for (const kind of ["normal", "limit", "invalid"]) {
     const pk = sc.prepareKind?.[kind];
@@ -3731,7 +3910,8 @@ export async function runCold(target, scenarios, opts) {
         coldRecorder: rec?.coldRecorder ?? null,
         requestOrdinal: r.requestOrdinal ?? null,
         cpuMs: r.cpuMs, status: r.status, bytes: r.bytes, d1: r.d1, d1RowsReturned: r.d1RowsReturned, d1PerQueryRows: r.d1PerQueryRows,
-        unexpected: !spec.expect.includes(r.status) || r.replayStatusMismatch === true || r.replayRowsMismatch === true || r.responseBodyMismatch === true || (hasResponseExpectation(spec) && r.responseBodyMismatch !== false) });
+        ...(spec.fixtureReceipt ? { fixtureReceipt: spec.fixtureReceipt } : {}),
+        unexpected: !spec.expect.includes(r.status) || r.replayStatusMismatch === true || r.replayRowsMismatch === true || r.responseBodyMismatch === true || (hasResponseExpectation(spec) && r.responseBodyMismatch !== false) || benchmarkFixtureReceiptMismatch(spec, r) });
     }
     process.stderr.write(`cold round ${round + 1}/${opts.coldSamples}\r`);
   }
@@ -4159,6 +4339,7 @@ export async function main(argv) {
   if (opts.operationModeKv) return runOperationModeKvCli(plan, opts);
   const scenarios = selectBenchmarkScenarios(buildScenarios(plan, { includePending: opts.includePending,
     includeEventPlaylist: opts.only?.includes("RH-031-PLAYLIST") === true,
+    includeAdminLikeCountDrift: opts.only?.includes(LIKE_COUNT_DRIFT_SCENARIO_ID) === true,
   }), opts.only);
 
   if (opts.dryRun) {

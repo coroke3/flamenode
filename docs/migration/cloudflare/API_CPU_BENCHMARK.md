@@ -576,3 +576,26 @@ Evidence: 343 consumed tracked inputs; Node v22.23.5 / workerd 1.20260730.1 / Mi
 - The existing mocked collector regression now covers 16 discontinuity combinations: 1/2 warmups, round 2/3, and changed build / ordinal reset / extra request / ordinal jump. All must stop with `STOP_RECEIPT` and preserve exact sample accounting.
 - Extracted-source execution: original source + original regression 19/19 PASS; original source + expanded regression fails at the expected new assertion; candidate source + expanded regression 99/99 PASS. This is isolated V8/mocked-clock evidence, not repository Node-suite, native Workerd/KV, real 31-second TTL or CPU evidence.
 - Candidate is being integrated with current main in one two-parent commit; exact merged-head mandatory CI is pending. Keep Draft / IN_PROGRESS and retain quiet-host, native KV, official Worker/tail and full MIG-0639 acceptance gates.
+
+
+## MIG-0626 U06 — opt-in per-check `like_count_drift` CPU scenario
+
+This diagnostic is deliberately **not part of the default 155-scenario campaign**. It is selected explicitly with `--only MIG-0626-U06-LIKE-COUNT-DRIFT`; the selector adds the normal `BASELINE` scenario and marks the run as partial. It cannot replace or complete the full MIG-0639 campaign.
+
+- Exact route: `GET /api/admin-read/ops/health/checks/like_count_drift`
+- Fixture version: `MIG-0626-U06-X-KEYED-V1`
+- Normal kind: 120 healthy videos plus 11 boundary videos; expected 7 drift rows.
+- Limit kind: 500 healthy videos plus the same 11 boundary videos and 7 additional drift rows; expected 14 drift rows.
+- Invalid kind: an authenticated request for an unknown check ID; expected 404 without executing the per-check query.
+- The boundary fixtures include `app_like_count=0` exclusion, absolute/ratio threshold edges, X-only versus Auth-only interactions, and bookmark-only rows. Likes are counted from X-keyed `video_interactions`; the fixture does not perform D-03 cutover.
+- Each normal/limit request resets the same local fixture before measurement, so the population does not grow across warmups/samples. The exact response receipt checks the full drift count, first-five sample order, `private, no-store`, 64-KiB response ceiling, D1 statement count and per-query returned rows.
+
+Expected valid receipt: HTTP 200, 2 D1 statements, per-query rows `[1, 5]` (6 total rows including the session row). Expected invalid receipt: HTTP 404, 1 D1 statement, rows `[1]`. The route is S2; the warm CPU ceiling remains strict **<7 ms**. Keep quiet BASELINE/noise, cold request provenance, D-12/T17 and the full 155-scenario campaign as separate gates.
+
+Example opt-in app-CPU run after the exact #505 route source is available in the checkout:
+
+```bash
+npm run benchmark:api-cpu -- --mode wrangler --d1 replay --only MIG-0626-U06-LIKE-COUNT-DRIFT --samples 50 --warmup 10 --cold-samples 50
+```
+
+`--d1 replay` measures the application path in Workerd with deterministic recorded D1 results; it is **not** actual Cloudflare D1 provider latency/transfer evidence. Do not count the optional benchmark job being skipped, local SQLite alone, or this fixture test as CPU acceptance. The route is not present on the standalone #456 branch until #505 is merged; before then, any diagnostic run must use a temporary combined source checkout with the exact reviewed #505 U06 source and this #456 harness, without copying #505 runtime code into #456. No remote D1, production route, D-03 or deployment operation is part of this scenario.
