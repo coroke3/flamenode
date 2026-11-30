@@ -80,6 +80,7 @@ let openMarkerKnown = false;
 // Retain one bounded repair intent, never a request-scoped binding or Promise.
 type OpenRepair = {
   expiresAt: number;
+  // Monotonic timestamp; retry pacing must not follow wall-clock jumps.
   lastAttemptAt: number;
   stage: "marker" | "cleanup";
   missCount: number | null;
@@ -312,9 +313,11 @@ async function attemptOpenRepair(
     openRepair = null;
     return;
   }
-  const elapsed = nowMs - repair.lastAttemptAt;
+  const monotonicNow = performance.now();
+  observeKvWriteMonotonicClock(monotonicNow);
+  const elapsed = monotonicNow - repair.lastAttemptAt;
   if (elapsed >= 0 && elapsed < DEGRADED_CIRCUIT_KV_WRITE_INTERVAL_MS) return;
-  repair.lastAttemptAt = nowMs;
+  repair.lastAttemptAt = monotonicNow;
   openRepairInFlight = true;
   try {
     if (repair.stage === "marker") {
