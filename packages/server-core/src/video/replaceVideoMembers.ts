@@ -105,6 +105,32 @@ async function readMemberCarrySnapshot(
   return { carryRows, existingXIds };
 }
 
+/** For ordinary ASCII IDs, materialize candidate prefixes as two IN sets
+ * instead of scanning every member for every chapter. A full instr check
+ * still confirms the match, including literal wildcard characters.
+ * Nested/partial marker tokens and legacy non-ASCII/non-TEXT IDs retain
+ * the original JSON1 predicate to preserve overlapping-prefix semantics.
+ */
+function managedChapterOwnerPredicate(memberIds: string[]) {
+  const payload = JSON.stringify(memberIds);
+  if (memberIds.every(id => typeof id === "string" &&
+      !/[^ -~]/.test(id) && !id.includes(":member") && !id.includes(":legacy"))) {
+    const prefixMatch = (marker: ReturnType<typeof sql>) => {
+      const prefix = sql`CAST(substr(${videoChapters.id}, 1,
+        instr(${videoChapters.id}, ${marker}) - 1) AS TEXT)`;
+      return sql`(instr(${videoChapters.id}, ${marker}) > 0
+        AND ${prefix} IN (SELECT CAST(value AS TEXT) FROM json_each(${payload}))
+        AND instr(${videoChapters.id}, ${prefix} || ${marker}) = 1)`;
+    };
+    return sql`(${prefixMatch(sql`':member:'`)} OR ${prefixMatch(sql`':legacy:'`)})`;
+  }
+  return sql`EXISTS (
+    SELECT 1 FROM json_each(${payload}) AS member_ids
+    WHERE instr(${videoChapters.id}, CAST(member_ids.value AS TEXT) || ':legacy:') = 1
+       OR instr(${videoChapters.id}, CAST(member_ids.value AS TEXT) || ':member:') = 1
+  )`;
+}
+
 export async function buildReplaceVideoMembersPlan(
   db: ServerCoreDb,
   args: {
@@ -149,18 +175,7 @@ export async function buildReplaceVideoMembersPlan(
         .where(
           and(
             eq(videoChapters.video_id, args.videoId),
-            sql`EXISTS (
-              SELECT 1
-              FROM json_each(${JSON.stringify(existingMemberIds)}) AS member_ids
-              WHERE instr(
-                      ${videoChapters.id},
-                      CAST(member_ids.value AS TEXT) || ':legacy:'
-                    ) = 1
-                 OR instr(
-                      ${videoChapters.id},
-                      CAST(member_ids.value AS TEXT) || ':member:'
-                    ) = 1
-            )`,
+            managedChapterOwnerPredicate(existingMemberIds),
           )!,
         )
         .orderBy(asc(videoChapters.chapter_time), asc(videoChapters.id))
