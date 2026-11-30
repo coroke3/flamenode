@@ -49,6 +49,9 @@ async function read<T>(
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
+      // These API reads must never follow a same-origin redirect into another route,
+      // even if that route happens to return a schema-shaped JSON body.
+      redirect: "error",
       headers: { accept: "application/json" },
       signal,
     });

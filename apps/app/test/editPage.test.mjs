@@ -93,12 +93,30 @@ test("both canonical reads encode the video segment and use the same abortable p
   ]);
   for (const [, init] of calls) {
     assert.deepEqual(init, { method: "GET", credentials: "same-origin", cache: "no-store",
-      headers: { accept: "application/json" }, signal });
+      redirect: "error", headers: { accept: "application/json" }, signal });
   }
   for (const id of ["", ".", "..", "\ud800"]) {
     assert.equal((await api.getPage(id, "normal", signal)).status, "unavailable");
   }
   assert.equal(calls.length, 2);
+});
+
+test("canonical edit reads reject redirects before accepting another route's JSON", async () => {
+  const seen = [];
+  const api = createVideoEditApi(async (path, init) => {
+    seen.push([path, init.redirect]);
+    // A browser fetch configured with redirect:error rejects instead of following
+    // a same-origin redirect to a response that could accidentally match this schema.
+    if (init.redirect === "error") throw new TypeError("redirect mode error");
+    return json(isOptions(path) ? options() : editPage());
+  });
+  const signal = new AbortController().signal;
+  assert.deepEqual(await api.getPage("video-1", "normal", signal), { status: "unavailable" });
+  assert.deepEqual(await api.getFormOptions("video-1", "normal", READ_SCOPE, signal), { status: "unavailable" });
+  assert.deepEqual(seen, [
+    ["/api/personal/edit/video-1", "error"],
+    ["/api/personal/edit/video-1/form-options", "error"],
+  ]);
 });
 
 test("canonical edit statuses, MIME and schemas govern both read results", async () => {
