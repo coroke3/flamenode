@@ -14,6 +14,8 @@ import {
 } from "../apps/site/src/lib/publicIconMap.ts";
 import { PUBLIC_X_ICON_MAP_KEY, SnapshotBuildError } from "../apps/site/src/lib/publicDataLoader.ts";
 import { buildPortfolioHead } from "../apps/site/src/lib/userViews.ts";
+import { loadEventBuildData } from "../apps/site/src/lib/eventData.ts";
+import { buildEventDetailData, eventIslandDetail } from "../apps/site/src/lib/eventDetail.ts";
 
 const entry = (source, icon_url) => ({ source, icon_url });
 const user = (id, icon_url) => ({ x_id: id, x_name: id, icon_url });
@@ -226,6 +228,220 @@ test("T03 (Work Order): buildVideoPages projects member icon/profile and creator
 });
 
 
+
+test("Issue #950: video creator and member links require emitted profile routes", async () => {
+  const { registerHooks } = await import("node:module");
+  registerHooks({
+    resolve(specifier, context, next) {
+      try {
+        return next(specifier, context);
+      } catch (error) {
+        if (/^\.\.?\//.test(specifier) && !path.extname(specifier)) return next(specifier + ".ts", context);
+        throw error;
+      }
+    },
+  });
+  const { buildVideoPages } = await import("../apps/site/src/lib/videoPage.ts");
+  const { FIXTURE_VIDEO_DETAIL_PAYLOADS } = await import("../apps/site/src/lib/videoFixtures.ts");
+  const base = FIXTURE_VIDEO_DETAIL_PAYLOADS["vid-bbb"];
+  const payload = {
+    ...base,
+    video: { ...base.video, creator_x_user_id: "orphan_creator", creator_has_public_profile: true },
+    public_members: [{
+      id: "m-orphan",
+      display_name: "Orphan member",
+      x_user_id: "orphan_member",
+      role_label: "Video",
+      icon_url: "https://example.com/old-member.png",
+      has_public_profile: true,
+    }],
+  };
+  const iconMap = new Map([
+    ["orphan_creator", entry("registered", "https://example.com/creator.png")],
+    ["orphan_member", entry("registered", "https://example.com/member.png")],
+  ]);
+  const build = (emittedProfiles, input = payload, icons = iconMap) =>
+    buildVideoPages(input, "fixture:vid-bbb", 1_760_000_000, icons, null, null, emittedProfiles)[0];
+
+  const missingRoute = build(new Map());
+  assert.equal(missingRoute.data.creator.profileHref, null);
+  assert.equal(missingRoute.jsonLd[0].author.url, undefined);
+  assert.equal(missingRoute.data.members[0].profileHref, null);
+  assert.equal(missingRoute.data.members[0].iconUrl, "https://example.com/member.png",
+    "route gating must not change icon projection");
+
+  const emitted = build(new Map([["orphan_creator", {}], ["orphan_member", {}]]));
+  assert.equal(emitted.data.creator.profileHref, "/user/orphan_creator");
+  assert.match(emitted.jsonLd[0].author.url, /\/user\/orphan_creator$/);
+  assert.equal(emitted.data.members[0].profileHref, "/user/orphan_member");
+
+  const ineligiblePayload = {
+    ...payload,
+    video: { ...payload.video, creator_has_public_profile: false },
+    public_members: [{ ...payload.public_members[0], has_public_profile: false }],
+  };
+  const membershipAlone = build(
+    new Map([["orphan_creator", {}], ["orphan_member", {}]]),
+    ineligiblePayload,
+    new Map(),
+  );
+  assert.equal(membershipAlone.data.creator.profileHref, null,
+    "a generated route alone does not override CURRENT profile eligibility");
+  assert.equal(membershipAlone.data.members[0].profileHref, null);
+});
+
+test("Issue #950: event staff links require emitted routes while icon fallback remains unchanged", async () => {
+  const eventData = await loadEventBuildData({});
+  const base = eventData.details.get("autumn-collab-2026");
+  assert.ok(base, "fixture event detail must be available");
+  const detail = {
+    ...base,
+    publicStaff: [{
+      ...base.publicStaff[0],
+      x_user_id: "orphan_staff",
+      icon_url: "https://example.com/old-staff.png",
+      has_public_profile: true,
+    }],
+  };
+  const iconMap = new Map([["orphan_staff", entry("registered", "https://example.com/new-staff.png")]]);
+
+  const missingRoute = projectEventDetailIcons(detail, iconMap, new Map());
+  assert.equal(missingRoute.publicStaff[0].icon_url, "https://example.com/new-staff.png");
+  assert.equal(missingRoute.publicStaff[0].has_public_profile, false);
+  assert.equal(buildEventDetailData(eventIslandDetail(missingRoute), 1_760_000_000).staff[0].profileHref, null);
+
+  const emitted = projectEventDetailIcons(detail, iconMap, new Map([["orphan_staff", {}]]));
+  assert.equal(buildEventDetailData(eventIslandDetail(emitted), 1_760_000_000).staff[0].profileHref, "/user/orphan_staff");
+
+  const ineligible = {
+    ...detail,
+    publicStaff: detail.publicStaff.map((member) => ({ ...member, has_public_profile: false })),
+  };
+  const membershipAlone = projectEventDetailIcons(ineligible, new Map(), new Map([["orphan_staff", {}]]));
+  assert.equal(buildEventDetailData(eventIslandDetail(membershipAlone), 1_760_000_000).staff[0].profileHref, null,
+    "route membership alone does not create a profile link");
+});
+
+test("Issue #950: supplemented index eligibility must intersect verified emitted profile receipts", async () => {
+  const { registerHooks } = await import("node:module");
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      try {
+        return next(specifier, context);
+      } catch (error) {
+        if (/^\.\.?\//.test(specifier) && !path.extname(specifier)) return next(specifier + ".ts", context);
+        throw error;
+      }
+    },
+  });
+  try {
+    const { buildVideoPages } = await import("../apps/site/src/lib/videoPage.ts");
+    const { FIXTURE_VIDEO_DETAIL_PAYLOADS } = await import("../apps/site/src/lib/videoFixtures.ts");
+    const { loadUserBuildDataFrom, snapshotPayloadSource } = await import("../apps/site/src/lib/userData.ts");
+    const { USERS_INDEX_KEY, userProfileSnapshotKey } = await import("../apps/site/src/lib/publicDataLoader.ts");
+    const generation = "issue-950-receipts";
+    const url = "https://example.com/index-icon.png";
+    const historical = "https://example.com/historical-icon.png";
+    // Two distinct canonical handles for each receipt state. Use literal index
+    // and prototype-like IDs as ordinary keys, not object properties.
+    const cases = [
+      ["matching", "index", "constructor"],
+      ["missing", "__proto__", "missing_none"],
+      ["blocked", "blocked_reg", "blocked_none"],
+      ["nonpublic", "private_reg", "private_none"],
+      ["mismatch", "mismatch_reg", "mismatch_none"],
+      ["unlisted", "unlisted_reg", "unlisted_none"],
+    ].flatMap(([state, registered, none], i) => [
+      { state, id: registered, icon: url, prior: null, expectedSource: "registered", expectedIcon: url },
+      { state, id: none, icon: null, prior: i % 2 ? historical : null, expectedSource: "none",
+        expectedIcon: i % 2 ? historical : null },
+    ]);
+    const index = { generated_at: 200, items: cases.map(({ id, icon }) => user(id, icon)) };
+    const primary = { schema_version: 1, generated_at: 100,
+      entries: Object.fromEntries(cases.filter(c => c.prior !== null)
+        .map(c => [c.id, entry("video", c.prior)])) };
+    const supplemented = projectPublicXIconMap(primary, index);
+    assert.ok(supplemented);
+    const iconMap = new Map(Object.entries(supplemented.entries));
+
+    const objects = new Map(), reads = [];
+    const envelope = (key, payload, visibility = "public") => Buffer.from(JSON.stringify({
+      schemaVersion: 1, generation, key, visibility,
+      sha256: createHash("sha256").update(JSON.stringify(payload)).digest("hex"), payload,
+    }));
+    const profile = id => ({
+      generated_at: 200, user: { id, x_name: id },
+      works: { total: 0, items: [] }, collabs: { total: 0, items: [] },
+    });
+    objects.set(USERS_INDEX_KEY, envelope(USERS_INDEX_KEY, index));
+    for (const c of cases) {
+      if (c.state === "missing") continue;
+      const key = userProfileSnapshotKey(c.id);
+      objects.set(key, envelope(key, profile(c.state === "mismatch" ? "different_user" : c.id),
+        c.state === "nonpublic" ? "private" : "public"));
+    }
+    const manifest = {
+      schemaVersion: 1, generation,
+      allowedKeys: [USERS_INDEX_KEY, ...cases.filter(c => c.state !== "unlisted")
+        .map(c => userProfileSnapshotKey(c.id))],
+      blockedKeys: cases.filter(c => c.state === "blocked").map(c => userProfileSnapshotKey(c.id)),
+    };
+    const source = { async read(key) { reads.push(key); return objects.get(key) ?? null; } };
+    const inventory = await loadUserBuildDataFrom(snapshotPayloadSource(source, manifest, generation));
+    assert.deepEqual([...inventory.users.keys()], ["index", "constructor"]);
+    assert.deepEqual(inventory.index.map(row => row.x_id), ["index", "constructor"]);
+    assert.deepEqual(reads, [USERS_INDEX_KEY, ...cases
+      .filter(c => c.state !== "blocked" && c.state !== "unlisted")
+      .map(c => userProfileSnapshotKey(c.id))],
+      "manifest-denied objects are never read; missing and mismatched objects cannot create routes");
+
+    const baseVideo = FIXTURE_VIDEO_DETAIL_PAYLOADS["vid-bbb"];
+    const baseEvent = (await loadEventBuildData({})).details.get("autumn-collab-2026");
+    assert.ok(baseEvent);
+    for (const c of cases) {
+      const label = c.state + "/" + c.expectedSource + "/" + c.id;
+      const expectedHref = c.state === "matching" ? "/user/" + c.id : null;
+      assert.deepEqual(iconMap.get(c.id), entry(c.expectedSource, c.expectedIcon), label);
+      // Explicit false is the original #950 scenario: the OR predicate would
+      // otherwise grant a link solely from a supplemented registered/none icon.
+      const input = {
+        ...baseVideo,
+        video: { ...baseVideo.video, creator_x_user_id: c.id, creator_has_public_profile: false },
+        public_members: [{
+          id: "member-950", display_name: "Member", x_user_id: c.id,
+          role_label: "Video", icon_url: historical, has_public_profile: false,
+        }],
+      };
+      const page = buildVideoPages(input, "fixture:vid-bbb", 1_760_000_000,
+        iconMap, null, null, inventory.users)[0];
+      assert.equal(page.data.creator.profileHref, expectedHref, label + " creator");
+      assert.equal(page.jsonLd[0].author.url,
+        expectedHref ? new URL(expectedHref, page.jsonLd[0].url).toString() : undefined, label + " JSON-LD");
+      assert.equal(page.data.members[0].profileHref, expectedHref, label + " member");
+      assert.equal(page.data.members[0].iconUrl, c.expectedIcon, label + " member icon");
+      const detail = { ...baseEvent, publicStaff: [{
+        ...baseEvent.publicStaff[0], x_user_id: c.id, icon_url: historical, has_public_profile: false,
+      }] };
+      const projected = projectEventDetailIcons(detail, iconMap, inventory.users);
+      assert.equal(projected.publicStaff[0].has_public_profile, expectedHref !== null, label + " staff flag");
+      assert.equal(projected.publicStaff[0].icon_url, c.expectedIcon, label + " staff icon");
+      assert.equal(buildEventDetailData(eventIslandDetail(projected), 1_760_000_000).staff[0].profileHref,
+        expectedHref, label + " staff link");
+      assert.equal(detail.publicStaff[0].has_public_profile, false, label + " input unchanged");
+    }
+
+    // Genuine loader integrity failure stays fatal; it is not a missing route.
+    const key = userProfileSnapshotKey("index");
+    const tampered = JSON.parse(objects.get(key).toString("utf8"));
+    tampered.sha256 = "0".repeat(64);
+    objects.set(key, Buffer.from(JSON.stringify(tampered)));
+    await assert.rejects(loadUserBuildDataFrom(snapshotPayloadSource(source, manifest, generation)),
+      { code: "HASH_MISMATCH" });
+  } finally {
+    hook.deregister();
+  }
+});
+
 test("SEC-794: optional icon-map loader degrades under hostile errors and a throwing diagnostic sink", async () => {
   let codeReads = 0;
   let unsafeCoercions = 0;
@@ -296,4 +512,116 @@ test("SEC: Astro users-index supplement preserves __proto__ and constructor X ID
   assert.deepEqual(Object.keys(projected.entries).sort(), ["__proto__", "constructor"]);
   assert.equal(Object.getPrototypeOf(projected.entries), null);
   assert.match(JSON.stringify(projected), /"__proto__"/);
+});
+
+test("Issue #950: migrated SQLite creator projection and batched profiles agree with emitted link eligibility", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { registerHooks } = await import("node:module");
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      try { return next(specifier, context); }
+      catch (error) {
+        if (/^\.\.?\//.test(specifier) && !path.extname(specifier)) return next(specifier + ".ts", context);
+        throw error;
+      }
+    },
+  });
+  const sqlite = new DatabaseSync(":memory:");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fn950-migrated-"));
+  try {
+    const { loadPublicCreatorProjectionSources, buildPublicUsersIndexItems } = await import("../src/lib/publicData/publicCreatorProjection.ts");
+    const { buildPublicXIconMapPayloadFromProjection } = await import("../src/lib/publicData/publicIconProjection.ts");
+    const { readUserObjects } = await import("../apps/site/scripts/batchedUserReader.ts");
+    const { wrapSnapshot } = await import("../apps/site/scripts/produceSnapshots.ts");
+    const { loadUserBuildDataFrom, userPayloadSourceFromEnv } = await import("../apps/site/src/lib/userData.ts");
+    const { USERS_INDEX_KEY, userProfileSnapshotKey } = await import("../apps/site/src/lib/publicDataLoader.ts");
+    const { buildVideoPages } = await import("../apps/site/src/lib/videoPage.ts");
+    const { FIXTURE_VIDEO_DETAIL_PAYLOADS } = await import("../apps/site/src/lib/videoFixtures.ts");
+    const now = 1_760_000_000, generation = "issue-950-migrated";
+    const migrations = path.resolve("migrations");
+    for (const name of fs.readdirSync(migrations).filter(n => n.endsWith(".sql")).sort((a, b) => a.localeCompare(b))) {
+      const sql = fs.readFileSync(path.join(migrations, name), "utf8");
+      if (name === "0043_db_canonical_migration.sql") {
+        sqlite.exec("BEGIN IMMEDIATE"); sqlite.exec(sql); sqlite.exec("COMMIT");
+      } else sqlite.exec(sql);
+    }
+    sqlite.exec("PRAGMA foreign_keys = ON");
+    sqlite.prepare('INSERT INTO "user" (id) VALUES (?)').run("auth-950");
+    const icon = "https://example.com/registered.png", historical = "https://example.com/historical.png";
+    const cases = [
+      { id: "reg_icon", status: "approved", registered: icon, legacy: historical, emitted: true },
+      { id: "reg_none", status: "pending", registered: null, legacy: null, emitted: true },
+      { id: "orphan_icon", status: null, registered: null, legacy: historical, emitted: false },
+      { id: "orphan_none", status: null, registered: null, legacy: null, emitted: false },
+      { id: "rejected_user", status: "rejected", registered: icon, legacy: historical, emitted: false },
+    ];
+    const putUser = sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status, profile_text, icon_url) VALUES (?, ?, ?, ?, ?)");
+    for (const c of cases) if (c.status) putUser.run(c.id, c.id, c.status, "Profile", c.registered);
+    const putVideo = sqlite.prepare("INSERT INTO videos (id, title, youtube_video_id, creator_display_name, creator_x_user_id, creator_icon_url, submitted_by_user_id, visibility_status, scheduled_time, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'auth-950', 'public', ?, ?, ?)");
+    for (const [i, c] of cases.entries()) {
+      // Legacy orphan rows cannot be created with current FK enforcement. Only
+      // the disposable fixture models this historical state; restore FK immediately.
+      if (!c.status) sqlite.exec("PRAGMA foreign_keys = OFF");
+      try { putVideo.run("work-" + i, "Work " + i, "vid" + String(i).padStart(8, "0"), c.id, c.id, c.legacy, now, now, now); }
+      finally { if (!c.status) sqlite.exec("PRAGMA foreign_keys = ON"); }
+    }
+    sqlite.exec("PRAGMA query_only = ON");
+    const before = sqlite.prepare("SELECT total_changes() AS n").get().n;
+    const queries = [];
+    const db = { prepare(sql) {
+      assert.match(sql, /^\s*(SELECT|WITH)\b/i);
+      queries.push(sql);
+      const statement = sqlite.prepare(sql);
+      let args = [];
+      const st = { bind(...v) { args = v; return st; }, async all() { return { results: statement.all(...args) }; } };
+      return st;
+    } };
+    const sources = await loadPublicCreatorProjectionSources(db, now);
+    const index = { generated_at: now, items: buildPublicUsersIndexItems(sources, now) };
+    const projected = projectPublicXIconMap(buildPublicXIconMapPayloadFromProjection(sources, now), index);
+    assert.deepEqual(index.items.map(row => row.x_id).sort(), cases.filter(c => c.status !== "rejected").map(c => c.id).sort());
+    assert.deepEqual(sources.orphans.map(row => row.x_id).sort(), ["orphan_icon", "orphan_none"]);
+    const profiles = await readUserObjects(db, index.items.map(row => row.x_id), now);
+    assert.deepEqual([...profiles.keys()].sort(), ["users/reg_icon.json", "users/reg_none.json"]);
+    assert.equal(queries.length, 6, "three index reads, one profile and two ranked reads");
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, before);
+    const snapshots = [wrapSnapshot(USERS_INDEX_KEY, generation, index), wrapSnapshot(PUBLIC_X_ICON_MAP_KEY, generation, projected)];
+    for (const c of cases.filter(c => c.emitted)) snapshots.push(wrapSnapshot(userProfileSnapshotKey(c.id), generation, profiles.get("users/" + c.id + ".json")));
+    for (const s of snapshots) {
+      const file = path.join(dir, s.key);
+      fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, s.json);
+    }
+    const manifestFile = path.join(dir, "manifest.json");
+    fs.writeFileSync(manifestFile, JSON.stringify({ schemaVersion: 1, generation,
+      allowedKeys: snapshots.map(s => s.key), blockedKeys: [userProfileSnapshotKey("rejected_user")] }));
+    const env = { FLAMENODE_SNAPSHOT_DIR: dir, FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile, FLAMENODE_SNAPSHOT_GENERATION: generation };
+    const [inventory, iconMap] = await Promise.all([
+      loadUserBuildDataFrom(userPayloadSourceFromEnv(env)), loadPublicXIconMapForBuild(env),
+    ]);
+    assert.deepEqual([...inventory.users.keys()].sort(), ["reg_icon", "reg_none"]);
+    assert.deepEqual(inventory.index.map(row => row.x_id).sort(), ["reg_icon", "reg_none"]);
+    assert.equal(iconMap.get("orphan_icon").source, "registered");
+    assert.equal(iconMap.get("orphan_none").source, "none");
+    const baseVideo = FIXTURE_VIDEO_DETAIL_PAYLOADS["vid-bbb"];
+    const baseEvent = (await loadEventBuildData({})).details.get("autumn-collab-2026");
+    assert.ok(baseEvent);
+    for (const c of cases) {
+      const href = c.emitted ? "/user/" + c.id : null;
+      const member = { id: "m-950", display_name: c.id, x_user_id: c.id, role_label: "Video", icon_url: c.legacy, has_public_profile: false };
+      const input = { ...baseVideo, video: { ...baseVideo.video, creator_x_user_id: c.id, creator_has_public_profile: false }, public_members: [member] };
+      const page = buildVideoPages(input, "fixture:vid-bbb", now, iconMap, null, null, inventory.users)[0];
+      assert.equal(page.data.creator.profileHref, href, c.id);
+      assert.equal(page.data.members[0].profileHref, href, c.id);
+      assert.equal(page.jsonLd[0].author.url, href ? new URL(href, page.jsonLd[0].url).toString() : undefined, c.id);
+      const expectedIcon = c.registered && c.emitted ? c.registered : c.legacy;
+      assert.equal(page.data.members[0].iconUrl, expectedIcon, c.id);
+      const detail = { ...baseEvent, publicStaff: [{ ...baseEvent.publicStaff[0], x_user_id: c.id, icon_url: c.legacy, has_public_profile: false }] };
+      const staff = projectEventDetailIcons(detail, iconMap, inventory.users);
+      assert.equal(staff.publicStaff[0].has_public_profile, c.emitted, c.id);
+      assert.equal(staff.publicStaff[0].icon_url, expectedIcon, c.id);
+      assert.equal(buildEventDetailData(eventIslandDetail(staff), now).staff[0].profileHref, href, c.id);
+    }
+  } finally {
+    sqlite.close(); fs.rmSync(dir, { recursive: true, force: true }); hook.deregister();
+  }
 });
