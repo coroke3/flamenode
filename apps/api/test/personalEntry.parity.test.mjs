@@ -972,6 +972,20 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
         }
       }
+      // A genuine full SQL page with a positive successor receipt may be
+      // cut by the HTTP byte budget. Its continuation must still advance.
+      const grow = sqlite.prepare("UPDATE events SET youtube_description_template = ? WHERE id = ?");
+      for (const id of ids.slice(0, 10)) grow.run("x".repeat(9000), id);
+      const cut = await call("/api/personal/entry/unslotted?event_q=" + prefix, "tok-alice");
+      assert.equal(cut.status, 200);
+      assert.ok(cut.body.eventOptions.length > 0 && cut.body.eventOptions.length < 100);
+      assert.deepEqual(cut.body.eventOptions.map(o => o.id), ids.slice(0, cut.body.eventOptions.length));
+      assert.equal(cut.body.truncated, true);
+      assert.equal(cut.body.nextOffset, cut.body.eventOptions.length);
+      assert.equal(cut.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: cut.stats.statements, batches: cut.stats.batches, writes: cut.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+      assert.ok(cut.stats.maxBinds <= 100);
+      assert.ok(Buffer.byteLength(cut.text) <= 64 * 1024);
     } finally {
       dropEvents(prefix);
     }
@@ -989,15 +1003,31 @@ if (runUnderRootTsx(import.meta.url)) {
       [{ more: "0" }],
       [{ more: 2 }],
     ];
-    for (const [path, key] of [
-      ["/api/personal/entry/unslotted?event_q=unterminalreceiptnomatch987654321", "ev_more"],
-      ["/api/personal/entry/slotted?slot=sl-notime&offset=900", "acc_terminal"],
+    const noMatch = "/api/personal/entry/unslotted?event_q=unterminalreceiptnomatch987654321";
+    for (const [path, key, scopedTerminal] of [
+      [noMatch, "ev_more", false],
+      [noMatch + "&event_scope=current-prefix&offset=100", "ev_more", true],
+      ["/api/personal/entry/slotted?slot=sl-notime&offset=900", "acc_terminal", false],
     ]) {
       const control = await call(path, "tok-alice");
       assert.equal(control.status, 200, path);
       if (key === "acc_terminal") assert.equal(control.body.kind, "ready");
       assert.deepEqual([control.body.eventOptions.length, control.body.truncated, control.body.nextOffset], [0, false, null]);
-      for (const receipts of invalid) {
+      const cases = (scopedTerminal ? [] : invalid).map(receipts => ({ receipts, extraRows: [] }));
+      if (key === "ev_more") cases.push({ receipts: [{ more: 1 }], extraRows: [] });
+      if (scopedTerminal) {
+        // This scoped page permits 20 rows. A valid zero receipt must not
+        // permit a larger provider result to become a usable partial page.
+        cases.push({
+          receipts: [{ more: 0 }],
+          extraRows: Array.from({ length: 21 }, (_, i) => ({
+            k: "ev",
+            j: JSON.stringify({ id: "injected-" + i, title: "Injected", end_time: null,
+              parts_json: null, youtube_description_template: null, required_video_fields_json: null }),
+          })),
+        });
+      }
+      for (const { receipts, extraRows } of cases) {
         const base = createD1(sqlite);
         let observed = 0;
         const d1 = {
@@ -1021,6 +1051,7 @@ if (runUnderRootTsx(import.meta.url)) {
                       ...result,
                       results: [
                         ...result.results.filter(row => row.k !== key),
+                        ...extraRows,
                         ...receipts.map(receipt => ({ k: key, j: JSON.stringify(receipt) })),
                       ],
                     };
@@ -1032,7 +1063,7 @@ if (runUnderRootTsx(import.meta.url)) {
         };
         const r = await call(path, "tok-alice", { d1 });
         assert.equal(observed, 1);
-        assert.equal(r.status, 503, path + " " + JSON.stringify(receipts));
+        assert.equal(r.status, 503, path + " " + JSON.stringify(receipts) + " extraRows=" + extraRows.length);
         assert.deepEqual(r.body, { error: "unavailable" });
         assert.equal(r.headers.get("cache-control"), "private, no-store");
         assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes },

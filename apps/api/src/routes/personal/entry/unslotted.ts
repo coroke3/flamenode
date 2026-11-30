@@ -169,7 +169,10 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
   const events = armOf<UnslottedEventRow>(arms, "ev");
   const moreRows = armOf<{ more?: unknown }>(arms, "ev_more");
   const more = moreRows[0]?.more;
-  if (moreRows.length !== 1 || (more !== 0 && more !== 1)) {
+  // The same SQL statement only emits a positive successor receipt for a full
+  // page when a probe is permitted. Check the raw rows before the byte cut.
+  if (moreRows.length !== 1 || (more !== 0 && more !== 1) ||
+      events.length > limit || (more === 1 && (!probeMore || events.length !== ENTRY_PAGE_ROWS))) {
     throw new Error("entry_continuation_invalid");
   }
   const hasMore = more === 1;
