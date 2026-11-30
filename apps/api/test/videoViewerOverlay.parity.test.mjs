@@ -1588,8 +1588,10 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(body.isBanned, scenario.banned, scenario.name + ": current BAN state");
       assert.equal(body.isTosAccepted, scenario.tos, scenario.name + ": current TOS state");
       assert.equal(body.activeXId, scenario.activeXId, scenario.name + ": current Active X receipt");
-      assert.deepEqual(body.privateChapters.map(chapter => chapter.id).sort(), scenario.privateIds, scenario.name + ": current private-read scope");
-      assert.ok(body.privateChapters.every(chapter => chapter.viewerCanManage === scenario.privateManage),
+      const expectedPrivateIds = query ? [] : scenario.privateIds;
+      const expectedPrivateManage = query ? false : scenario.privateManage;
+      assert.deepEqual(body.privateChapters.map(chapter => chapter.id).sort(), expectedPrivateIds, scenario.name + ": current private-read scope");
+      assert.ok(body.privateChapters.every(chapter => chapter.viewerCanManage === expectedPrivateManage),
         scenario.name + ": no stale per-row manage capability");
       assert.ok(d1.stats.statements <= 3, scenario.name + ": keep RH-031 within the three-statement S2 budget");
     };
