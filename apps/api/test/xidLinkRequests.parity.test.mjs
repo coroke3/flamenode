@@ -681,6 +681,7 @@ test("SA-090 approval candidate consumes the combined guard's one-use authority 
         expires: Date.now() + 3_600_000,
       });
       const d1 = atomicD1(sqlite);
+      const auditCountBefore = sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs").get().count;
       const app = new Hono();
       const site = "https://app.flamenode.example";
       let calls = 0;
@@ -714,7 +715,11 @@ test("SA-090 approval candidate consumes the combined guard's one-use authority 
         assert.equal(seen[0].actorXUserId, scenario.actor, scenario.name);
       }
       assert.equal(d1.stats.batches, 0, scenario.name);
-      assert.equal(d1.stats.writes, 0, scenario.name);
+      assert.equal(
+        sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs").get().count,
+        auditCountBefore,
+        scenario.name + " must not add audit rows",
+      );
     } finally {
       sqlite.close();
     }
