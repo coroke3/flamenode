@@ -1228,18 +1228,6 @@ adminOpsRoutes.get("/youtube-sync", async (c) => {
 
   const hasMore = results.length > MAX_YOUTUBE_SYNC_ROWS;
   const all = results.slice(0, MAX_YOUTUBE_SYNC_ROWS);
-  const rows: AdminYoutubeSyncResponse["rows"] = [];
-  let used = 0;
-  let truncated = false;
-  for (const row of all) {
-    const size = utf8Size(row);
-    if (used + size > MAX_OPS_LIST_BYTES) {
-      truncated = true;
-      break;
-    }
-    used += size;
-    rows.push(row);
-  }
   const body: AdminYoutubeSyncResponse = {
     filters: {
       sync_status: syncStatus,
@@ -1251,8 +1239,31 @@ adminOpsRoutes.get("/youtube-sync", async (c) => {
       missing: missingOnly,
     },
     hasMore,
-    truncated,
-    rows,
+    truncated: false,
+    rows: [],
   };
+  // The echoed filters share the S2 envelope with the list. Prove the
+  // shell fits before materializing its serialized string.
+  if (!boundedDiagnosticStringsFit({
+    ...body,
+    filters: { ...body.filters, sync_status: "", privacy: "", availability: "" },
+  }, [syncStatus, privacy, availability])) {
+    return c.json({ error: "unavailable" }, 503);
+  }
+  let wireBytes = utf8Size(body);
+  let used = 0;
+  for (const row of all) {
+    const size = utf8Size(row);
+    const commaBytes = body.rows.length === 0 ? 0 : 1;
+    // false is one byte longer than true in the initial shell.
+    if (used + size > MAX_OPS_LIST_BYTES ||
+        wireBytes + size + commaBytes > MAX_OPS_HTTP_BYTES) {
+      body.truncated = true;
+      break;
+    }
+    used += size;
+    wireBytes += size + commaBytes;
+    body.rows.push(row);
+  }
   return c.json(body);
 });

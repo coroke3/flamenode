@@ -3329,6 +3329,53 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal((await get("/ops/youtube-sync?missing=1")).body.rows.length, 2);
   });
 
+  test("S2 youtube-sync counts echoed filters and array framing in the complete response", async () => {
+    const id = "bb-youtube-envelope";
+    const at = 4_000_000_000;
+    sqlite.exec("SAVEPOINT youtube_sync_envelope");
+    try {
+      ins("videos", { id, title: id, submitted_by_user_id: "u_zed_user", creator_display_name: "n",
+        youtube_video_id: "yt-" + id, visibility_status: "public", created_at: at });
+      ytMeta(id, { status: "failed", error: "", synced: nowS, updated: at });
+      const path = "/ops/youtube-sync";
+      const initial = await get(path);
+      const first = initial.body.rows[0];
+      assert.equal(first.video_id, id);
+      const remaining = 48 * 1024 - Buffer.byteLength(JSON.stringify(first), "utf8");
+      assert.ok(remaining > 0);
+      for (const [value, unitBytes] of [["a", 1], ["あ", 3], ["\u0001", 6], ["😀", 4]]) {
+        const payload = value.repeat(Math.floor(remaining / unitBytes)) + "a".repeat(remaining % unitBytes);
+        sqlite.prepare("UPDATE video_youtube_metadata SET sync_error=? WHERE video_id=?").run(payload, id);
+        const shortStatus = "z".repeat(16000);
+        const short = await get(path + "?sync_status=" + shortStatus);
+        assert.equal(short.body.filters.sync_status, shortStatus);
+        assert.equal(short.body.rows.length, 1);
+        assert.equal(short.body.rows[0].sync_error, payload);
+        assert.equal(Buffer.byteLength(JSON.stringify(short.body.rows[0]), "utf8"), 48 * 1024);
+        assert.equal(short.body.truncated, true);
+        const longStatus = "z".repeat(16300);
+        const long = await get(path + "?sync_status=" + longStatus);
+        assert.equal(long.body.filters.sync_status, longStatus);
+        assert.equal(long.body.hasMore, short.body.hasMore);
+        assert.equal(long.body.truncated, true);
+        assert.deepEqual(long.body.rows, []);
+        assert.equal(short.stats.statements, 2);
+        assert.equal(long.stats.statements, 2);
+      }
+      // The local mounted request port can exercise a shell larger than
+      // the whole-body limit without relying on the production URL limit.
+      const impossible = await call("/api/admin-read" + path + "?sync_status=" +
+        encodeURIComponent("\u0001".repeat(11000)), ADMIN);
+      assert.equal(impossible.status, 503);
+      assert.equal(impossible.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual(impossible.body, { error: "unavailable" });
+      assert.equal(impossible.stats.writes, 0);
+      assert.equal(impossible.stats.statements, 2);
+    } finally {
+      sqlite.exec("ROLLBACK TO youtube_sync_envelope; RELEASE youtube_sync_envelope");
+    }
+  });
+
   // ---------------- S2 byte budget for the ops lists (UTF-8 bytes, first row included) ----------------
   const OPS_BYTE_CASES = [
     {
