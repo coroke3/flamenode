@@ -490,7 +490,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(chunks.every(chunk => Buffer.byteLength(chunk) <= 64 * 1024));
       assert.ok(bindArgs.length <= 100, "video ID plus all JSON fragments stay within the bind budget");
 
-      const values = finalSqls[0].match(/member_id_json_groups\\(payload\\) AS \\(VALUES ([\\s\\S]*?)\\),\\s*member_ids AS MATERIALIZED/);
+      const values = finalSqls[0].match(/member_id_json_groups\(payload\) AS \(VALUES ([\s\S]*?)\),\s*member_ids AS MATERIALIZED/);
       assert.ok(values, "SQL contains independently reconstructed JSON groups");
       const groupChunkCounts = [...values[1].matchAll(/\\(([^()]*)\\)/g)]
         .map(match => (match[1].match(/\\?/g) ?? []).length);
