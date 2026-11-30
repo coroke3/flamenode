@@ -90,6 +90,80 @@ test("video status notification templates pass the Worker-provided site origin t
   assert.match(source, /appUrl\(videoPublicPath\(args\.videoId, args\.youtubeVideoId\), env\)/);
 });
 
+
+test("MIG-0603 notification host preserves CURRENT production loopback rejection and explicit preview", async () => {
+  // Execute the actual host -> shared notification planner -> template path.
+  // The D1 seam records reads and outbox planning; no statement is executed.
+  for (const nextStatus of ["public", "voided"]) {
+    for (const site of [
+      "https://flamenode.example.test",
+      "http://localhost:8787",
+      "http://127.0.0.1:8787",
+      "http://[::1]:8787",
+    ]) {
+      for (const preview of [undefined, "0", "true", "1"]) {
+        const reads = [];
+        const inserted = [];
+        const statement = { kind: "planned-outbox-insert" };
+        const db = {
+          select() {
+            const index = reads.length;
+            reads.push(index);
+            return { from: () => ({ where: () => ({
+              limit: async () => index === 0 ? [{ id: "recipient", enabled: 1 }] : [],
+            }) }) };
+          },
+          insert() {
+            return { values(row) { inserted.push(row); return statement; } };
+          },
+        };
+        const host = createVideoVisibilityTransitionHost({
+          env: { NEXT_PUBLIC_SITE_URL: site, FLAMENODE_LOCAL_PREVIEW: preview },
+        });
+        const args = {
+          videoId: "v-1", videoTitle: "video title", youtubeVideoId: null,
+          prevStatus: "pending", nextStatus, reason: "test reason",
+          recipientUserId: "recipient", eventId: "event-1",
+        };
+        const label = nextStatus + " " + site + " preview=" + preview;
+        if (site.startsWith("http://") && preview !== "1") {
+          await assert.rejects(host.buildNotificationBatch(db, args),
+            { message: "NEXT_PUBLIC_SITE_URL_LOCALHOST_FORBIDDEN" }, label);
+          assert.deepEqual(reads, [], label);
+          assert.deepEqual(inserted, [], label);
+          continue;
+        }
+        const plan = await host.buildNotificationBatch(db, args);
+        assert.deepEqual(reads, [0, 1], label);
+        assert.equal(inserted.length, 1, label);
+        assert.deepEqual(plan.statements, [statement], label);
+        assert.deepEqual(plan.expectedChanges, [1], label);
+        const row = inserted[0];
+        const payload = JSON.parse(row.payload_json);
+        assert.equal(row.type, nextStatus === "public" ? "video_approved" : "video_voided", label);
+        assert.equal(row.recipient_user_id, "recipient", label);
+        assert.equal(payload.url, site + "/v-1", label);
+        assert.ok(payload.content.includes(site + "/v-1"), label);
+        assert.ok(payload.content.includes(site + (nextStatus === "public"
+          ? "/event/event-1" : "/dashboard/edit/v-1")), label);
+      }
+    }
+  }
+
+  // Silent transitions do not construct notification URLs or read recipients.
+  const silent = createVideoVisibilityTransitionHost({
+    env: { NEXT_PUBLIC_SITE_URL: "http://localhost:8787" },
+  });
+  const result = await silent.buildNotificationBatch({
+    select() { throw new Error("unexpected recipient lookup"); },
+    insert() { throw new Error("unexpected outbox insert"); },
+  }, {
+    videoId: "v-1", videoTitle: "video title", prevStatus: "public",
+    nextStatus: "private", recipientUserId: "recipient",
+  });
+  assert.deepEqual(result, { statements: [], expectedChanges: [] });
+});
+
 test("visibility manifest host uses R2 ETag preconditions for writes", async () => {
   const stored = JSON.stringify({
     schema_version: 1,

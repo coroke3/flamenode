@@ -94,6 +94,10 @@ export function createVideoVisibilityTransitionHost(
   };
   const notificationEnv = {
     NEXT_PUBLIC_SITE_URL: c.env.NEXT_PUBLIC_SITE_URL,
+    // Keep CURRENT's production loopback rejection. The Hono host has no
+    // ambient NODE_ENV contract; only the explicit local-preview binding
+    // permits the same local origins as its write-origin guard.
+    NODE_ENV: c.env.FLAMENODE_LOCAL_PREVIEW === "1" ? "development" : "production",
   };
 
   return {
