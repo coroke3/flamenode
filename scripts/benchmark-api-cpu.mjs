@@ -3391,7 +3391,7 @@ export function createInspectorSession(socket, options = {}) {
     }
     const entry = pending.get(message.id);
     if (!entry) {
-      invalidate(new Error("inspector returned an unexpected response id"), true);
+      invalidate(new Error("inspector returned an unexpected response id " + message.id + " (pending: " + [...pending.keys()].join(",") + ")"), true);
       return;
     }
     pending.delete(message.id);
