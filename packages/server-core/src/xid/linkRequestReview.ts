@@ -1,0 +1,1181 @@
+import { and, eq, getTableColumns, inArray, isNull, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
+import { eventStaff, notificationOutbox, users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
+import { resolveStaffPermissionKeys } from "@flamenode/domain/auth/permissions/resolver";
+import type { SessionUserLike } from "@flamenode/domain/video";
+import { resolveXIdLinkRequestAuthorization, type XAuthorizationEvidence } from "../auth/ownership.ts";
+import {
+  buildXIdentityDecisionFields,
+  isRetryableXIdMutationError,
+  processedXIdRequestMessage,
+} from "@flamenode/domain/xid";
+import type { ServerCoreDb } from "../db.ts";
+import { formatOpsActorSection, type NotificationActor } from "../notifications/actor.ts";
+import { escapeDiscordMention, type DiscordBlock } from "../notifications/discordText.ts";
+import { assertValidWebhookPayload, sanitizeDiscordThreadName } from "../notifications/xidRequestChannel.ts";
+import { mutateWithAudit, type AtomicAuditMutationInput } from "../audit/mutate.ts";
+import type { QueueWakeHostLoader } from "../ports.ts";
+import { expectedRowCondition } from "../audit/expectedRowCondition.ts";
+
+/** Recheck the exact pending request used to prepare a decision and its audit. */
+export function pendingXIdRequestSnapshotCondition(request: typeof xIdentityRequests.$inferSelect) {
+  return and(
+    eq(xIdentityRequests.id, request.id),
+    eq(xIdentityRequests.status, "pending"),
+    // A pending row can still change, including through FK SET NULL.
+    expectedRowCondition({ expectedCurrent: request }),
+  )!;
+}
+
+/**
+ * SA-091 rejection: pending-status and full before-image CAS with strict
+ * atomic audit input. Hosts authorize and read the request first, then build the optional
+ * outbox statements. This planner performs no reads, writes, or Queue wakes.
+ * Audit attribution is explicit: never infer a selected X from actorUserId
+ * or replace null. The CURRENT and TARGET hosts own their attribution policy.
+ */
+export function planXIdLinkRejection(
+  db: ServerCoreDb,
+  input: {
+    request: typeof xIdentityRequests.$inferSelect;
+    actorUserId: string;
+    actorXUserId: string | null;
+    reason: string;
+    now: number;
+    notificationStatements: readonly BatchItem<"sqlite">[];
+  },
+): AtomicAuditMutationInput {
+  const { request, actorUserId, actorXUserId, reason, now, notificationStatements } = input;
+  if (request.status !== "pending" || request.request_type === "merge" || request.request_type === "revert_merge") {
+    throw new Error("Invalid link-request rejection plan");
+  }
+  const decisionReason = reason || "X ID申請を却下";
+  const decisionFields = buildXIdentityDecisionFields({
+    decidedByAuthUserId: actorUserId,
+    decisionReason,
+    decidedAt: now,
+  });
+  const update = {
+    status: "rejected" as const,
+    updated_at: now,
+    ...decisionFields,
+  };
+  return {
+    mutationStatements: [
+      db.update(xIdentityRequests).set(update).where(
+        pendingXIdRequestSnapshotCondition(request),
+      ),
+      ...notificationStatements,
+    ],
+    expectedMutationChanges: [1, ...notificationStatements.map(() => null)],
+    audits: [{
+      table_name: "x_identity_requests",
+      target_id: request.id,
+      operation: "UPDATE",
+      before: { ...request },
+      after: { ...request, ...update },
+      actor_user_id: actorUserId,
+      actor_x_user_id: actorXUserId,
+      reason: decisionReason,
+      context: "x-identity-request",
+      retention_class: "long_audit",
+    }],
+  };
+}
+
+/**
+ * SA-090 alias approval: assemble the CURRENT conditional insert and its
+ * audit entry. Host authorization, canonical/linked identity reads and the
+ * surrounding pending-request CAS remain in the host transaction.
+ * A zero-row insert must abort the atomic batch; this helper never executes it.
+ */
+export function planXIdAliasApproval(
+  db: ServerCoreDb,
+  input: {
+    targetXUserId: string;
+    submittedXUserId: string;
+    actorUserId: string;
+    actorXUserId: string | null;
+  },
+) {
+  const { targetXUserId, submittedXUserId, actorUserId, actorXUserId } = input;
+  const alias = { x_user_id: targetXUserId, alias_x_id: submittedXUserId };
+  // The host's preceding reads are advisory. This exact conditional INSERT
+  // rejects a concurrent canonical/alias collision or loss of target approval.
+  return {
+    statement: db.run(sql`
+      INSERT INTO x_user_aliases (x_user_id, alias_x_id)
+      SELECT ${targetXUserId}, ${submittedXUserId}
+      WHERE EXISTS (
+        SELECT 1 FROM x_users
+        WHERE id = ${targetXUserId}
+          AND approval_status = 'approved'
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM x_users
+        WHERE lower(trim(ltrim(trim(id), '@'))) = lower(${submittedXUserId})
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM x_user_aliases
+        WHERE lower(trim(ltrim(trim(alias_x_id), '@'))) = lower(${submittedXUserId})
+      )
+    `),
+    expectedChanges: 1 as const,
+    audit: {
+      table_name: "x_user_aliases",
+      target_id: `${targetXUserId}:${submittedXUserId}`,
+      operation: "CREATE",
+      before: null,
+      after: alias,
+      actor_user_id: actorUserId,
+      actor_x_user_id: actorXUserId,
+      reason: "X名義の別名申請を承認",
+      context: "x-identity-request",
+      retention_class: "long_audit",
+    } satisfies AtomicAuditMutationInput["audits"][number],
+  };
+}
+
+/**
+ * SA-090 canonical X user approval: plan a new row or re-approve the
+ * exact previously read row. An already approved row needs no mutation.
+ * Hosts retain canonical resolution, link/request CAS and batch execution.
+ */
+export function planXIdCanonicalApproval(
+  db: ServerCoreDb,
+  input: {
+    effectiveXUserId: string;
+    xUser: typeof xUsers.$inferSelect | null;
+    actorUserId: string;
+    actorXUserId: string | null;
+  },
+): {
+  statement: BatchItem<"sqlite">;
+  expectedChanges: 1;
+  audit: AtomicAuditMutationInput["audits"][number];
+} | null {
+  const { effectiveXUserId, xUser, actorUserId, actorXUserId } = input;
+  if (!xUser) {
+    const newXUser = {
+      id: effectiveXUserId,
+      x_name: `@${effectiveXUserId}`,
+      icon_url: null,
+      profile_text: null,
+      portfolio_contact: null,
+      youtube_channel_url: null,
+      other_social_links: null,
+      creative_start_date: null,
+      approval_status: "approved" as const,
+    };
+    return {
+      statement: db.insert(xUsers).values(newXUser),
+      expectedChanges: 1,
+      audit: {
+        table_name: "x_users",
+        target_id: effectiveXUserId,
+        operation: "CREATE",
+        before: null,
+        after: newXUser,
+        actor_user_id: actorUserId,
+        actor_x_user_id: actorXUserId,
+        reason: "新規X名義申請を承認",
+        context: "x-identity-request",
+        retention_class: "long_audit",
+      },
+    };
+  }
+  if (xUser.approval_status === "approved") return null;
+  return {
+    statement: db
+      .update(xUsers)
+      .set({ approval_status: "approved" })
+      .where(expectedRowCondition({ expectedCurrent: xUser })),
+    expectedChanges: 1,
+    audit: {
+      table_name: "x_users",
+      target_id: effectiveXUserId,
+      operation: "UPDATE",
+      before: { ...xUser },
+      after: { ...xUser, approval_status: "approved" },
+      actor_user_id: actorUserId,
+      actor_x_user_id: actorXUserId,
+      reason: "既存X名義の連携申請を承認",
+      context: "x-identity-request",
+      retention_class: "long_audit",
+    },
+  };
+}
+
+/**
+ * SA-090 initial Active X selection: preserve the CURRENT full-row CAS and
+ * notification actor overlay. A missing user or existing selection is a no-op.
+ * The host owns all authorization, account linking and batch execution.
+ */
+export function planXIdInitialActiveSelection(
+  db: ServerCoreDb,
+  input: {
+    authUser: typeof users.$inferSelect | null;
+    effectiveXUserId: string;
+    requestedAuthUserId: string;
+    xName: string | null;
+    actorUserId: string;
+    actorXUserId: string | null;
+  },
+): {
+  statement: BatchItem<"sqlite">;
+  expectedChanges: 1;
+  audit: AtomicAuditMutationInput["audits"][number];
+  notificationActiveX: { activeXId: string; activeXName: string | null };
+} | null {
+  const { authUser, effectiveXUserId, requestedAuthUserId, xName, actorUserId, actorXUserId } = input;
+  if (!authUser || authUser.active_x_user_id) return null;
+  const afterUser = { ...authUser, active_x_user_id: effectiveXUserId };
+  return {
+    statement: db
+      .update(users)
+      .set({ active_x_user_id: effectiveXUserId })
+      .where(expectedRowCondition({ expectedCurrent: authUser })),
+    expectedChanges: 1,
+    audit: {
+      table_name: "user",
+      target_id: requestedAuthUserId,
+      operation: "UPDATE",
+      before: { ...authUser },
+      after: afterUser,
+      actor_user_id: actorUserId,
+      actor_x_user_id: actorXUserId,
+      reason: "初回連携X名義をアクティブに設定",
+      context: "x-identity-request",
+      retention_class: "normal",
+    },
+    notificationActiveX: {
+      activeXId: effectiveXUserId,
+      activeXName: xName ?? `@${effectiveXUserId}`,
+    },
+  };
+}
+
+/**
+ * SA-090 account-link insertion: plan the exact CURRENT owner row and audit.
+ * Hosts retain authorization, duplicate-link reads and owner/provenance
+ * construction. Never upsert: a concurrent duplicate must fail the batch,
+ * not overwrite a manager/owner role or the original request provenance.
+ */
+export function planXIdAccountLinkInsert(
+  db: ServerCoreDb,
+  input: {
+    link: typeof xUserAccountLinks.$inferSelect & {
+      link_role: "owner";
+      created_by_request_id: string;
+    };
+    actorUserId: string;
+    actorXUserId: string | null;
+  },
+): {
+  statement: BatchItem<"sqlite">;
+  expectedChanges: 1;
+  audit: AtomicAuditMutationInput["audits"][number];
+} {
+  const { link, actorUserId, actorXUserId } = input;
+  return {
+    statement: db.insert(xUserAccountLinks).values(link),
+    expectedChanges: 1,
+    audit: {
+      table_name: "x_user_account_links",
+      target_id: `${link.x_user_id}:${link.auth_user_id}`,
+      operation: "CREATE",
+      before: null,
+      after: link,
+      actor_user_id: actorUserId,
+      actor_x_user_id: actorXUserId,
+      reason: "X名義と認証ユーザーを連携",
+      context: "x-identity-request",
+      retention_class: "long_audit",
+    },
+  };
+}
+
+/**
+ * SA-090 duplicate pending request cancellation: share the exact decision
+ * fields and strict audit snapshot. The host retains its sibling selection,
+ * full pending-snapshot CAS, expected-one assertion and atomic batch ordering.
+ */
+export function planXIdSiblingCancellation(input: {
+  sibling: typeof xIdentityRequests.$inferSelect;
+  actorUserId: string;
+  actorXUserId: string | null;
+  reason: "同一X IDの重複pending申請を取り消す";
+  now: number;
+}) {
+  const { sibling, actorUserId, actorXUserId, reason, now } = input;
+  const update = {
+    status: "cancelled" as const,
+    updated_at: now,
+    ...buildXIdentityDecisionFields({
+      decidedByAuthUserId: actorUserId,
+      decisionReason: reason,
+      decidedAt: now,
+    }),
+  };
+  return {
+    update,
+    audit: {
+      table_name: "x_identity_requests",
+      target_id: sibling.id,
+      operation: "UPDATE",
+      before: { ...sibling },
+      after: { ...sibling, ...update },
+      actor_user_id: actorUserId,
+      actor_x_user_id: actorXUserId,
+      reason,
+      context: "x-identity-request",
+      retention_class: "long_audit",
+    } satisfies AtomicAuditMutationInput["audits"][number],
+  };
+}
+
+/**
+ * SA-090 final request approval: share the strict full-row audit snapshot.
+ * The host still owns the literal approved/pending-slot update, decision
+ * metadata, full pending-snapshot CAS, expected-one assertion and batch ordering.
+ */
+type ApprovalDecisionUpdate = ReturnType<typeof buildXIdentityDecisionFields> & {
+  status: "approved";
+  slot_bind_status: "pending";
+  slot_bind_updated_at: number;
+  updated_at: number;
+};
+
+function buildXIdRequestApprovalAudit(input: {
+  request: typeof xIdentityRequests.$inferSelect;
+  update: ApprovalDecisionUpdate;
+  actorUserId: string;
+  actorXUserId: string | null;
+}): AtomicAuditMutationInput["audits"][number] {
+  const { request, update, actorUserId, actorXUserId } = input;
+  return {
+    table_name: "x_identity_requests",
+    target_id: request.id,
+    operation: "UPDATE",
+    before: { ...request },
+    after: { ...request, ...update },
+    actor_user_id: actorUserId,
+    actor_x_user_id: actorXUserId,
+    reason: "X ID申請を承認",
+    context: "x-identity-request",
+    retention_class: "long_audit",
+  };
+}
+
+/** SA-090 approval decision: shared pending-snapshot CAS and exact audit plan.
+ * Hosts keep request reads, permission checks, notification/static rebuild ports,
+ * slot orchestration, atomic commit and post-commit effects. */
+export function planXIdLinkRequestApprovalDecision(
+  db: ServerCoreDb,
+  input: {
+    request: typeof xIdentityRequests.$inferSelect;
+    actorUserId: string;
+    actorXUserId: string | null;
+    update: ApprovalDecisionUpdate;
+  },
+) {
+  const { request, actorUserId, actorXUserId, update } = input;
+  if (request.status !== "pending" || request.request_type === "merge" || request.request_type === "revert_merge") {
+    throw new Error("Invalid link-request approval plan");
+  }
+  // Both hosts supply the complete decision update. Reject a mismatched
+  // decision/audit actor or slot-bind receipt before building any SQL.
+  if (
+    update.status !== "approved" ||
+    update.slot_bind_status !== "pending" ||
+    update.decided_by_auth_user_id !== actorUserId ||
+    update.decision_reason !== "X ID申請を承認" ||
+    update.decided_at !== update.updated_at ||
+    update.slot_bind_updated_at !== update.updated_at
+  ) {
+    throw new Error("Invalid link-request approval update");
+  }
+  return {
+    statement: db.update(xIdentityRequests).set(update).where(pendingXIdRequestSnapshotCondition(request)),
+    expectedChanges: 1 as const,
+    update,
+    audit: buildXIdRequestApprovalAudit({ request, update, actorUserId, actorXUserId }),
+  };
+}
+
+
+type ReviewNotificationStatement = Readonly<{ statement: BatchItem<"sqlite"> }>;
+
+type ReviewNotificationChannel = {
+  resolveActor: (authUserId: string) => Promise<NotificationActor | null>;
+  overlayRequester?: (actor: NotificationActor | null) => NotificationActor | null;
+  build: (
+    requester: NotificationActor | null,
+    operator: NotificationActor | null,
+  ) => Promise<ReviewNotificationStatement | null>;
+};
+
+/**
+ * SA-090/091: prepare the DM before loading the ops-channel host, then read
+ * requester and operator in CURRENT order. Hosts retain their lazy template
+ * imports, exact payload/dedupe policy and atomic batch/wake ownership.
+ * Never await a raw Drizzle statement: builders return an envelope.
+ */
+export async function prepareXIdReviewNotifications(input: {
+  requesterUserId: string;
+  operatorUserId: string;
+  buildDm: () => Promise<ReviewNotificationStatement | null>;
+  loadChannel: () => Promise<ReviewNotificationChannel>;
+}): Promise<{
+  notification: ReviewNotificationStatement | null;
+  channelNotification: ReviewNotificationStatement | null;
+}> {
+  const notification = await input.buildDm();
+  const channel = await input.loadChannel();
+  const requester = await channel.resolveActor(input.requesterUserId);
+  const projectedRequester = channel.overlayRequester
+    ? channel.overlayRequester(requester)
+    : requester;
+  const operator = await channel.resolveActor(input.operatorUserId);
+  const channelNotification = await channel.build(projectedRequester, operator);
+  return { notification, channelNotification };
+}
+
+type RejectionRequest = typeof xIdentityRequests.$inferSelect;
+type RejectionDmInput = {
+  recipientUserId: string;
+  type: "x_id_rejected";
+  template: { requestedXId: string; requestId: string; reason: string | null };
+  dedupeKey: string;
+};
+type RejectionChannelInput = {
+  target: "account";
+  threadXId: string;
+  actorUserId: string;
+  template: {
+    requestId: string;
+    requestType: Exclude<RejectionRequest["request_type"], "merge" | "revert_merge">;
+    requestedXId: string | null;
+    sourceXUserId: string | null;
+    targetXUserId: string | null;
+    requester: NotificationActor | null;
+    operator: NotificationActor | null;
+    reason: string | null;
+    rejectedAt: number;
+  };
+  dedupeKey: string;
+};
+
+/**
+ * SA-091: prepare the complete decision/audit/outbox batch for either host.
+ * Call only after host authorization, request lookup and pending/type checks.
+ * The shared service owns the CURRENT notification arguments and dedupe keys;
+ * hosts retain lazy template rendering, transport, and the atomic commit/wake.
+ * This service never executes SQL or wakes a Queue.
+ */
+export async function prepareXIdLinkRejectionMutation(
+  db: ServerCoreDb,
+  input: {
+    request: RejectionRequest;
+    actorUserId: string;
+    actorXUserId: string | null;
+    reason: string;
+    now: number;
+    buildDm: (input: RejectionDmInput) => Promise<ReviewNotificationStatement | null>;
+    loadChannel: () => Promise<{
+      resolveActor: ReviewNotificationChannel["resolveActor"];
+      build: (input: RejectionChannelInput) => Promise<ReviewNotificationStatement | null>;
+    }>;
+  },
+): Promise<AtomicAuditMutationInput> {
+  const { request, actorUserId, actorXUserId, reason, now } = input;
+  const requestType = request.request_type;
+  if (request.status !== "pending" || requestType === "merge" || requestType === "revert_merge") {
+    throw new Error("Invalid link-request rejection plan");
+  }
+  const xidLabel = request.requested_x_id ?? request.source_x_user_id ?? "不明";
+  const { notification, channelNotification } = await prepareXIdReviewNotifications({
+    requesterUserId: request.requested_by_auth_user_id,
+    operatorUserId: actorUserId,
+    buildDm: () => input.buildDm({
+      recipientUserId: request.requested_by_auth_user_id,
+      type: "x_id_rejected",
+      template: { requestedXId: xidLabel, requestId: request.id, reason: reason || null },
+      dedupeKey: `xid_rejected:${request.id}`,
+    }),
+    loadChannel: async () => {
+      const channel = await input.loadChannel();
+      return {
+        resolveActor: channel.resolveActor,
+        build: (requester, operator) => channel.build({
+          target: "account",
+          threadXId: xidLabel,
+          actorUserId,
+          template: {
+            requestId: request.id,
+            requestType,
+            requestedXId: request.requested_x_id,
+            sourceXUserId: request.source_x_user_id,
+            targetXUserId: request.target_x_user_id,
+            requester,
+            operator,
+            reason: reason || null,
+            rejectedAt: now,
+          },
+          dedupeKey: `xid_reject_webhook:${request.id}`,
+        }),
+      };
+    },
+  });
+  const notificationStatements: BatchItem<"sqlite">[] = [];
+  if (notification) notificationStatements.push(notification.statement);
+  if (channelNotification) notificationStatements.push(channelNotification.statement);
+  return {
+    ...planXIdLinkRejection(db, {
+      request, actorUserId, actorXUserId, reason, now, notificationStatements,
+    }),
+    notificationWakeSource: notification || channelNotification ? "admin" : undefined,
+  };
+}
+
+
+type RejectionNotificationOrigin = {
+  siteUrl: string | null | undefined;
+  allowLocalPreview?: boolean;
+};
+
+/** Fixed CURRENT notification destinations; never derive origin from the request. */
+function rejectionNotificationUrl(path: "/dashboard/settings" | "/admin/x-link-requests", config: RejectionNotificationOrigin): string {
+  const raw = config.siteUrl?.trim();
+  if (!raw) throw new Error("NEXT_PUBLIC_SITE_URL_MISSING");
+  let url: URL;
+  try { url = new URL(raw); } catch { throw new Error("NEXT_PUBLIC_SITE_URL_INVALID_ORIGIN"); }
+  if (
+    (url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password ||
+    (url.pathname !== "/" && url.pathname !== "") || url.search || url.hash
+  ) throw new Error("NEXT_PUBLIC_SITE_URL_INVALID_ORIGIN");
+  if (!config.allowLocalPreview && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+    throw new Error("NEXT_PUBLIC_SITE_URL_LOCALHOST_FORBIDDEN");
+  }
+  return new URL(path, url.origin).href;
+}
+
+function rejectionNotificationBlocks(blocks: DiscordBlock[]): string {
+  const sections: string[] = [];
+  for (const block of blocks) {
+    const lines = block.lines.filter((line): line is string => typeof line === "string" && line.trim().length > 0);
+    if (block.heading) sections.push(block.heading);
+    if (lines.length) sections.push(lines.join("\n"));
+  }
+  return sections.join("\n\n");
+}
+
+function rejectionXLabel(value: string | null | undefined): string {
+  return value ? escapeDiscordMention(`@${value}`) : "（指定なし）";
+}
+
+function rejectionDmPayload(args: RejectionDmInput["template"], origin: RejectionNotificationOrigin) {
+  const url = rejectionNotificationUrl("/dashboard/settings", origin);
+  const content = rejectionNotificationBlocks([
+    { heading: "【FlameNode】X ID 連携申請が却下されました", lines: [
+      `申請いただいた X ID ${rejectionXLabel(args.requestedXId)} の連携は承認されませんでした。`,
+      "内容を修正して再申請するか、別の X ID で申請し直してください。",
+    ] },
+    { heading: "■ 却下理由", lines: [
+      args.reason?.trim() || "理由の詳細は運営側で確認中です。不明な点は運営 Discord までお問い合わせください。",
+    ] },
+    { heading: "■ 次に行うこと", lines: [
+      "X ID 設定画面から申請内容を確認し、必要に応じて再申請してください。",
+      `X ID 設定を開く\n${url}`,
+    ] },
+    { heading: "■ 参考", lines: [`申請 ID: ${args.requestId}`] },
+  ]);
+  return { content, url };
+}
+
+function rejectionChannelPayload(args: RejectionChannelInput["template"], origin: RejectionNotificationOrigin) {
+  const labels = { new_link: "新規 X ID 連携", existing_link: "既存 X ID 連携", alias: "X ID 別名追加" };
+  const url = "/admin/x-link-requests";
+  const at = new Date(args.rejectedAt * 1000).toLocaleString("ja-JP", {
+    timeZone: "Asia/Tokyo", year: "numeric", month: "numeric", day: "numeric",
+    hour: "2-digit", minute: "2-digit", hour12: false,
+  });
+  const content = rejectionNotificationBlocks([
+    { heading: "【運営通知】X ID 申請を却下しました", lines: [] },
+    formatOpsActorSection(args.requester, "■ 申請者"),
+    formatOpsActorSection(args.operator, "■ 処理者"),
+    { heading: "■ 申請", lines: [
+      `申請種別: ${labels[args.requestType]}`,
+      `申請 X ID: ${rejectionXLabel(args.requestedXId)}`,
+      args.sourceXUserId ? `統合元 X ID: ${rejectionXLabel(args.sourceXUserId)}` : null,
+      args.targetXUserId ? `統合先 X ID: ${rejectionXLabel(args.targetXUserId)}` : null,
+      `申請 ID: ${escapeDiscordMention(args.requestId)}`,
+      `処理時刻（日本時間）: ${at}`,
+    ] },
+    { heading: "■ 結果", lines: ["却下"] },
+    { heading: "■ 却下理由", lines: [args.reason?.trim() ? escapeDiscordMention(args.reason.trim()) : "理由の入力なし"] },
+    { heading: "■ 確認", lines: [`X ID 申請管理を開く\n${rejectionNotificationUrl(url, origin)}`] },
+  ]);
+  return { content, allowed_mentions: { parse: [] }, url };
+}
+
+function rejectionThreadName(xid: string, actor: NotificationActor | null): string {
+  const id = actor?.activeXId?.trim();
+  const label = id ? `@${id}` : actor?.activeXName?.trim() || actor?.discordName?.trim() || actor?.userId || "不明";
+  return `[X ID却下] @${xid} / ${label}`;
+}
+
+type RejectionNotificationActorRow = NotificationActor & {
+  enabled: number | null;
+  activeDedupe: number;
+};
+
+function rejectionOutboxStatement(db: ServerCoreDb, input: {
+  recipientUserId: string | null;
+  type: "x_id_rejected" | "discord_webhook";
+  payloadJson: string;
+  deliveryRoute: "dm" | "channel";
+  dedupeKey: string | null;
+}): ReviewNotificationStatement {
+  const row: typeof notificationOutbox.$inferSelect = {
+    id: crypto.randomUUID(), recipient_user_id: input.recipientUserId, type: input.type,
+    payload_json: input.payloadJson, delivery_route: input.deliveryRoute, correlation_id: null,
+    status: "pending", attempt_count: 0, processing_started_at: null,
+    lease_token: null, lease_expires_at: null, next_attempt_at: null,
+    last_error: null, processed_at: null, event_id: null, dedupe_key: input.dedupeKey,
+    created_at: Math.floor(Date.now() / 1000),
+  };
+  return { statement: db.insert(notificationOutbox).values(row).onConflictDoNothing() };
+}
+
+/**
+ * SA-091 candidate: one bounded read per notification preparation attempt.
+ * Re-read recipients, preferences, actor labels and active dedupe together on
+ * every new buildDm call; the channel consumes only that attempt's snapshot.
+ * Match CURRENT exact actor lookup and trimmed enqueue recipient lookup, which
+ * are distinct operations. No stale memoization across attempts or requests.
+ * Neither a suppressed DM nor an existing channel dedupe suppresses the
+ * forced channel statement. The existing partial unique index still arbitrates
+ * concurrent dedupe inserts. This is not yet the entire endpoint S3 budget.
+ */
+export function createXIdLinkRejectionNotificationPorts(
+  db: ServerCoreDb,
+  origin: RejectionNotificationOrigin,
+  actorUserId: string,
+): Pick<RejectionPreparation, "buildDm" | "loadChannel"> {
+  return createRejectionNotificationPorts(db, origin, actorUserId, async (input, dedupeKey, candidate) => {
+    const ids = [...new Set([input.recipientUserId, candidate, actorUserId, actorUserId.trim()].filter(Boolean))];
+    return db.select({
+      userId: users.id,
+      discordId: users.discord_id,
+      discordName: users.name,
+      activeXId: users.active_x_user_id,
+      activeXName: xUsers.x_name,
+      enabled: users.is_notification_enabled,
+      activeDedupe: sql<number>`EXISTS (
+        SELECT 1 FROM ${notificationOutbox}
+        WHERE ${notificationOutbox.dedupe_key} = ${dedupeKey}
+        AND ${notificationOutbox.status} IN ('pending', 'processing', 'sent')
+      )`,
+    }).from(users).leftJoin(xUsers, eq(xUsers.id, users.active_x_user_id))
+      .where(inArray(users.id, ids)).limit(ids.length);
+  });
+}
+
+function createRejectionNotificationPorts(
+  db: ServerCoreDb,
+  origin: RejectionNotificationOrigin,
+  actorUserId: string,
+  loadActorRows: (
+    input: RejectionDmInput, dedupeKey: string | null, candidate: string,
+  ) => Promise<readonly RejectionNotificationActorRow[]>,
+): Pick<RejectionPreparation, "buildDm" | "loadChannel"> {
+  let snapshot: ReadonlyMap<string, RejectionNotificationActorRow> | null = null;
+  return {
+    buildDm: async (input) => {
+      snapshot = null;
+      const payload = rejectionDmPayload(input.template, origin);
+      const payloadJson = JSON.stringify(payload);
+      if (new TextEncoder().encode(payloadJson).byteLength > 8 * 1024) {
+        throw new Error("通知 payload が不正です: payload が 8192 バイトを超えています");
+      }
+      if (payload.content.length > 2000) {
+        throw new Error("通知 payload が不正です: payload.content は 2000 文字以内にしてください");
+      }
+      const dedupeKey = input.dedupeKey.trim() || null;
+      const candidate = input.recipientUserId.trim();
+      const rows = await loadActorRows(input, dedupeKey, candidate);
+      snapshot = new Map(rows.map((row) => [row.userId, row]));
+      const recipient = snapshot.get(candidate);
+      if (!recipient || recipient.enabled === 0 || recipient.activeDedupe === 1) return null;
+      return rejectionOutboxStatement(db, {
+        recipientUserId: recipient.userId, type: input.type, payloadJson,
+        deliveryRoute: "dm", dedupeKey,
+      });
+    },
+    loadChannel: async () => {
+      if (!snapshot) throw new Error("X ID rejection notification snapshot unavailable");
+      const rows = snapshot;
+      const actor = (userId: string): NotificationActor | null => {
+        const row = rows.get(userId);
+        return row ? {
+          userId: row.userId, discordId: row.discordId, discordName: row.discordName,
+          activeXId: row.activeXId, activeXName: row.activeXName,
+        } : null;
+      };
+      return {
+        resolveActor: async (userId) => actor(userId),
+        build: async (input) => {
+          if (input.actorUserId !== actorUserId) throw new Error("X ID rejection notification actor mismatch");
+          const payload = {
+            ...rejectionChannelPayload(input.template, origin),
+            webhook_target: input.target,
+            thread_name: sanitizeDiscordThreadName(
+              rejectionThreadName(input.threadXId, input.template.requester), `[通知] ${input.target}`,
+            ),
+          };
+          assertValidWebhookPayload("discord_webhook", payload);
+          return rejectionOutboxStatement(db, {
+            recipientUserId: rows.get(actorUserId.trim())?.userId ?? null,
+            type: "discord_webhook", payloadJson: JSON.stringify(payload),
+            deliveryRoute: "channel", dedupeKey: input.dedupeKey.trim() || null,
+          });
+        },
+      };
+    },
+  };
+}
+
+
+/** Explicit ECMAScript trim set, not SQLite's default ASCII-space-only trim. */
+const REJECTION_TRIM_CHARS = "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+
+
+/**
+ * Candidate-only staff authority fast path. Bounds are eligibility checks,
+ * never authorization limits. Any nonordinary storage or overflow delegates
+ * to the canonical decoded membership and permission resolver. The fallback
+ * does not meet S3 and must be resolved before mount.
+ */
+const MAX_XID_REVIEW_AUTHORIZATION_ROWS = 128;
+const MAX_XID_REVIEW_PERMISSION_BYTES = 8192;
+
+export const MAX_XID_REVIEW_AUTHORIZATION_RECEIPT_BYTES = 64 * 1024;
+
+type XIdReviewAuthorityRow = {
+  x_user_id: string;
+  permission_preset: string | null;
+  custom_permission_keys_json: string | null;
+  oversized: number;
+};
+
+/** Return exactly one nullable payload. NULL is fallback, [] is an empty safe set. */
+export function createXIdLinkReviewAuthorityQuery(db: ServerCoreDb, userId: string) {
+  // SQL trim is not equivalent to trimming a provider-decoded TEXT value.
+  // Fast membership therefore requires raw ordinary ASCII for every approved
+  // linked ID. Legacy values (including valid whitespace IDs) are not denied.
+  // Reject BLOB/unsafe text before invoking SQLite JSON constructors.
+  const customTextOk = sql`typeof(s.custom_permission_keys_json)='text'
+    AND length(CAST(s.custom_permission_keys_json AS BLOB)) <= ${MAX_XID_REVIEW_PERMISSION_BYTES}
+    AND length(CAST(s.custom_permission_keys_json AS BLOB))=length(s.custom_permission_keys_json)
+    AND instr(CAST(s.custom_permission_keys_json AS BLOB),X'00')=0
+    AND s.custom_permission_keys_json NOT GLOB '*[^ -~]*'`;
+  return db.select({ payload: sql<string | null>`payload` }).from(sql`(
+    WITH linked AS MATERIALIZED (
+      SELECT l.x_user_id AS id FROM ${xUserAccountLinks} AS l
+      INNER JOIN ${xUsers} AS x ON x.id=l.x_user_id
+      WHERE l.auth_user_id=${userId} AND x.approval_status='approved'
+      LIMIT ${MAX_XID_REVIEW_AUTHORIZATION_ROWS + 1}
+    ), link_gate AS MATERIALIZED (
+      SELECT COUNT(*) <= ${MAX_XID_REVIEW_AUTHORIZATION_ROWS} AND COALESCE(MIN(CASE
+        WHEN typeof(id)='text' AND length(id) BETWEEN 1 AND 15
+          AND length(CAST(id AS BLOB))=length(id)
+          AND instr(CAST(id AS BLOB),X'00')=0 AND id NOT GLOB '*[^a-zA-Z0-9_]*'
+        THEN 1 ELSE 0 END),1)=1 AS ok FROM linked
+    ), staff_rows AS MATERIALIZED (
+      SELECT DISTINCT s.x_user_id AS x_user_id,
+        CASE WHEN typeof(s.permission_preset)='text'
+          AND length(CAST(s.permission_preset AS BLOB))<=32
+          AND length(CAST(s.permission_preset AS BLOB))=length(s.permission_preset)
+          AND instr(CAST(s.permission_preset AS BLOB),X'00')=0
+          AND s.permission_preset NOT GLOB '*[^a-z_]*'
+          THEN s.permission_preset ELSE NULL END AS permission_preset,
+        CASE WHEN s.permission_preset='custom' COLLATE BINARY AND ${customTextOk}
+          THEN s.custom_permission_keys_json ELSE NULL END AS custom_permission_keys_json,
+        CASE WHEN s.permission_preset='custom' COLLATE BINARY AND s.custom_permission_keys_json IS NOT NULL
+          THEN length(CAST(s.custom_permission_keys_json AS BLOB)) ELSE 0 END AS custom_bytes,
+        CASE WHEN s.permission_preset='custom' COLLATE BINARY AND s.custom_permission_keys_json IS NOT NULL
+          AND NOT (${customTextOk}) THEN 1 ELSE 0 END AS oversized
+      FROM link_gate g CROSS JOIN linked l CROSS JOIN ${eventStaff} AS s
+      WHERE g.ok=1 AND s.x_user_id=l.id COLLATE BINARY
+      LIMIT ${MAX_XID_REVIEW_AUTHORIZATION_ROWS + 1}
+    ), staff_gate AS MATERIALIZED (
+      SELECT COUNT(*) <= ${MAX_XID_REVIEW_AUTHORIZATION_ROWS} AND COALESCE(MIN(CASE
+        WHEN permission_preset IS NOT NULL AND oversized=0 THEN 1 ELSE 0 END),1)=1
+        AND COALESCE(SUM(custom_bytes),0) <= ${MAX_XID_REVIEW_PERMISSION_BYTES} AS ok
+      FROM staff_rows
+    ), authority_payload AS MATERIALIZED (
+      SELECT CASE WHEN l.ok=1 AND s.ok=1 THEN (
+        SELECT json_group_array(json_object(
+          'x_user_id', x_user_id, 'permission_preset', permission_preset,
+          'custom_permission_keys_json', custom_permission_keys_json, 'oversized', 0
+        )) FROM staff_rows
+      ) ELSE NULL END AS payload FROM link_gate l CROSS JOIN staff_gate s
+    )
+    SELECT CASE WHEN length(CAST(payload AS BLOB)) <= ${MAX_XID_REVIEW_AUTHORIZATION_RECEIPT_BYTES}
+      THEN payload ELSE NULL END AS payload FROM authority_payload
+  ) AS review_authority_receipt`);
+}
+
+function resolveXIdReviewAuthorityRows(
+  user: SessionUserLike,
+  rows: readonly XIdReviewAuthorityRow[],
+): XAuthorizationEvidence | null {
+  if (user.role === "admin") return { allowed: true, actorXUserId: null };
+  if (rows.length > MAX_XID_REVIEW_AUTHORIZATION_ROWS || rows.some((row) => row.oversized === 1)) {
+    return null;
+  }
+  // Same domain resolver and selected-X precedence as CURRENT. The complete
+  // DISTINCT projection retains all different permission rows for each X.
+  const ids = Array.from(new Set(rows
+    .filter((row) => resolveStaffPermissionKeys(row).has("xid.link_requests"))
+    .map((row) => row.x_user_id.trim()).filter(Boolean)))
+    .sort((left, right) => left.localeCompare(right));
+  const preferred = user.active_x_user_id?.trim() || null;
+  const actorXUserId = preferred && ids.includes(preferred) ? preferred : ids[0] ?? null;
+  return { allowed: actorXUserId !== null, actorXUserId };
+}
+
+/**
+ * A null SQL receipt is an explicit overflow signal, never authority denial
+ * or authorization. All malformed receipts fail closed at the host boundary.
+ */
+export function resolveXIdLinkReviewAuthorityReceipt(
+  user: SessionUserLike, receipt: string | null,
+): XAuthorizationEvidence | null {
+  if (user.role === "admin") return { allowed: true, actorXUserId: null };
+  if (receipt === null) return null;
+  if (typeof receipt !== "string" ||
+      new TextEncoder().encode(receipt).byteLength > MAX_XID_REVIEW_AUTHORIZATION_RECEIPT_BYTES) {
+    throw new Error("Invalid X ID review authority receipt");
+  }
+  const rows: unknown = JSON.parse(receipt);
+  if (!Array.isArray(rows) || rows.length > MAX_XID_REVIEW_AUTHORIZATION_ROWS + 1 ||
+      !rows.every((row) => row && typeof row === "object" &&
+        typeof row.x_user_id === "string" &&
+        (row.permission_preset === null || typeof row.permission_preset === "string") &&
+        (row.custom_permission_keys_json === null || typeof row.custom_permission_keys_json === "string") &&
+        (row.oversized === 0 || row.oversized === 1))) {
+    throw new Error("Invalid X ID review authority receipt");
+  }
+  return resolveXIdReviewAuthorityRows(user, rows);
+}
+
+export async function resolveXIdLinkRequestAuthorizationCandidate(
+  db: ServerCoreDb,
+  user: SessionUserLike,
+): Promise<XAuthorizationEvidence> {
+  if (user.role === "admin") return { allowed: true, actorXUserId: null };
+  const rows = await createXIdLinkReviewAuthorityQuery(db, user.id);
+  if (rows.length !== 1) throw new Error("Invalid X ID review authority row count");
+  return resolveXIdLinkReviewAuthorityReceipt(user, rows[0].payload) ??
+    resolveXIdLinkRequestAuthorization(db, user);
+}
+
+/**
+ * Candidate combined decision/notification read. The indexed request row is
+ * the driver; at most four exact/trimmed user IDs may join it. Missing actors
+ * must never turn a present request into a missing one. Terminal/merge rows
+ * do not join notification actors. The complete typed request is preserved for
+ * the full before-image CAS and audit, not reconstructed from selected fields.
+ * Each fresh attempt invalidates the previous receipt; the notification
+ * builder may consume a matching receipt exactly once. No permission or
+ * strict actor-X check is replaced by this notification data.
+ */
+export function createXIdLinkRejectionSnapshotPorts(
+  db: ServerCoreDb,
+  origin: RejectionNotificationOrigin,
+  actorUserId: string,
+): Pick<RejectionExecution, "loadRequest" | "buildDm" | "loadChannel"> & {
+  loadRequest: (requestId: string) => Promise<RejectionRequest | null>;
+} {
+  let pending: { request: RejectionRequest; actors: RejectionNotificationActorRow[] } | null = null;
+  let channelReady = false;
+  const ports = createRejectionNotificationPorts(db, origin, actorUserId, async (input, dedupeKey) => {
+    const current = pending;
+    pending = null;
+    if (
+      !current || current.request.id !== input.template.requestId ||
+      current.request.requested_by_auth_user_id !== input.recipientUserId ||
+      (current.request.requested_x_id ?? current.request.source_x_user_id ?? "不明") !== input.template.requestedXId ||
+      dedupeKey !== (`xid_rejected:${current.request.id}`.trim() || null)
+    ) throw new Error("X ID rejection attempt receipt mismatch");
+    return current.actors;
+  });
+  return {
+    buildDm: async (input) => {
+      channelReady = false;
+      try {
+        const result = await ports.buildDm(input);
+        channelReady = true;
+        return result;
+      } finally {
+        pending = null;
+      }
+    },
+    loadChannel: async () => {
+      if (!channelReady) throw new Error("X ID rejection notification snapshot unavailable");
+      return ports.loadChannel();
+    },
+    loadRequest: async (requestId) => {
+      pending = null;
+      channelReady = false;
+      const rows = await db.select({
+        request: getTableColumns(xIdentityRequests),
+        actorId: users.id,
+        discordId: users.discord_id,
+        discordName: users.name,
+        activeXId: users.active_x_user_id,
+        activeXName: xUsers.x_name,
+        enabled: users.is_notification_enabled,
+        activeDedupe: sql<number>`EXISTS (
+          SELECT 1 FROM ${notificationOutbox}
+          WHERE ${notificationOutbox.dedupe_key} =
+            trim('xid_rejected:' || ${xIdentityRequests.id}, ${REJECTION_TRIM_CHARS})
+          AND ${notificationOutbox.status} IN ('pending', 'processing', 'sent')
+        )`,
+      }).from(xIdentityRequests)
+        .leftJoin(users, and(
+          eq(xIdentityRequests.status, "pending"),
+          sql`${xIdentityRequests.request_type} NOT IN ('merge', 'revert_merge')`,
+          sql`${users.id} <> '' AND ${users.id} IN (
+            ${xIdentityRequests.requested_by_auth_user_id},
+            trim(${xIdentityRequests.requested_by_auth_user_id}, ${REJECTION_TRIM_CHARS}),
+            ${actorUserId}, ${actorUserId.trim()}
+          )`,
+        )!)
+        .leftJoin(xUsers, eq(xUsers.id, users.active_x_user_id))
+        .where(eq(xIdentityRequests.id, requestId)).limit(4);
+      const request = rows[0]?.request;
+      if (!request) return null;
+      if (request.status === "pending" && request.request_type !== "merge" && request.request_type !== "revert_merge") {
+        pending = {
+          request,
+          actors: rows.flatMap((row) => row.actorId === null ? [] : [{
+            userId: row.actorId, discordId: row.discordId, discordName: row.discordName,
+            activeXId: row.activeXId, activeXName: row.activeXName,
+            enabled: row.enabled, activeDedupe: row.activeDedupe,
+          }]),
+        };
+      }
+      return request;
+    },
+  };
+}
+
+export type XIdLinkRejectionOutcome = {
+  status: 200 | 404 | 409 | 503;
+  body: { ok: boolean; message: string };
+};
+
+type RejectionPreparation = Parameters<typeof prepareXIdLinkRejectionMutation>[1];
+type RejectionExecution = Pick<RejectionPreparation, "actorUserId" | "actorXUserId" | "reason" | "buildDm" | "loadChannel"> & {
+  requestId: string;
+  /** Optional combined read owned by the per-request host ports. */
+  loadRequest?: (requestId: string) => Promise<RejectionRequest | null>;
+  preloaded?: AtomicAuditMutationInput["preloaded"];
+  loadWakeHost: QueueWakeHostLoader;
+  now?: () => number;
+};
+
+function rejectedOutcome(status: XIdLinkRejectionOutcome["status"], message: string): XIdLinkRejectionOutcome {
+  return { status, body: { ok: status === 200, message } };
+}
+
+function alreadyProcessedRejection(status: RejectionRequest["status"]): XIdLinkRejectionOutcome {
+  const result = processedXIdRequestMessage(status, "reject");
+  return { status: result.ok ? 200 : 409, body: result };
+}
+
+/**
+ * SA-091 execution candidate, after the host's write/review authorization and
+ * canonical input parsing. The caller must provide trusted actor evidence,
+ * deferred outbox builders and its own post-commit wake host.
+ * CURRENT's two-attempt decision/reconciliation order is preserved: a fresh
+ * full row is selected on every attempt, the failed batch is reconciled before
+ * retrying, and a terminal receipt is never used to run a second mutation.
+ * No Next revalidation or HTTP route registration belongs here.
+ */
+export async function executeXIdLinkRejection(
+  db: ServerCoreDb,
+  input: RejectionExecution,
+): Promise<XIdLinkRejectionOutcome> {
+  const { requestId, actorUserId, actorXUserId, reason } = input;
+  const missing = () => rejectedOutcome(404, "申請が見つかりません。");
+  const unavailable = () => rejectedOutcome(503, "更新が競合したか、監査記録に失敗しました。再読み込みしてお試しください。");
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const request = input.loadRequest
+        ? await input.loadRequest(requestId)
+        : (await db.select().from(xIdentityRequests).where(eq(xIdentityRequests.id, requestId)).limit(1))[0];
+      if (!request) return missing();
+      if (request.id !== requestId) throw new Error("X ID rejection request receipt mismatch");
+      if (request.status !== "pending") return alreadyProcessedRejection(request.status);
+      if (request.request_type === "merge" || request.request_type === "revert_merge") {
+        return rejectedOutcome(409, "統合・差し戻し申請は X ID 統合管理で処理してください。");
+      }
+      const now = input.now ? input.now() : Math.floor(Date.now() / 1000);
+      const mutation = await prepareXIdLinkRejectionMutation(db, {
+        request, actorUserId, actorXUserId, reason, now,
+        buildDm: input.buildDm, loadChannel: input.loadChannel,
+      });
+      await mutateWithAudit(db, { ...mutation, preloaded: input.preloaded }, input.loadWakeHost);
+      return rejectedOutcome(200, "却下しました。");
+    } catch (error) {
+      try {
+        const current = (
+          await db.select({ status: xIdentityRequests.status }).from(xIdentityRequests)
+            .where(eq(xIdentityRequests.id, requestId)).limit(1)
+        )[0];
+        if (!current) return missing();
+        if (current.status !== "pending") return alreadyProcessedRejection(current.status);
+      } catch {
+        // The next attempt still performs a fresh full-row lookup. Never use
+        // an old plan or infer that a failed response means a failed commit.
+        try { console.error("[xid-review] rejection reconciliation failed"); } catch {
+          // Diagnostics cannot replace a controlled result.
+        }
+      }
+      if (attempt === 0 && isRetryableXIdMutationError(error)) continue;
+      try { console.error("[xid-review] rejection mutation failed"); } catch {
+        // Never expose a provider exception, even via diagnostic failure.
+      }
+      return unavailable();
+    }
+  }
+  return unavailable();
+}
+
+/** SA-090 slot-bind start marker: preserve CURRENT's attempt/timestamp CAS and
+ * complete audit snapshots. Authorization, pre-read, atomic commit and recovery
+ * remain with the host. Do not consume the next binder's token or touch slots. */
+export function planXIdSlotBindAttempt(
+  db: ServerCoreDb,
+  input: {
+    current: typeof xIdentityRequests.$inferSelect;
+    actorUserId: string;
+    actorXUserId: string | null;
+    now: number;
+  },
+): AtomicAuditMutationInput {
+  const { current, actorUserId, actorXUserId, now } = input;
+  if (current.status !== "approved" || current.slot_bind_status !== "pending") {
+    throw new Error("Invalid slot-bind attempt plan");
+  }
+  const slotBindVersionCondition =
+    current.slot_bind_updated_at === null
+      ? isNull(xIdentityRequests.slot_bind_updated_at)
+      : eq(xIdentityRequests.slot_bind_updated_at, current.slot_bind_updated_at);
+  const after = {
+    ...current,
+    slot_bind_attempt_count: current.slot_bind_attempt_count + 1,
+    slot_bind_updated_at: now,
+  };
+  return {
+    mutationStatements: [
+      db
+        .update(xIdentityRequests)
+        .set({
+          slot_bind_attempt_count: sql`${xIdentityRequests.slot_bind_attempt_count} + 1`,
+          slot_bind_updated_at: now,
+        })
+        .where(
+          and(
+            eq(xIdentityRequests.id, current.id),
+            eq(xIdentityRequests.status, "approved"),
+            eq(xIdentityRequests.slot_bind_status, "pending"),
+            eq(
+              xIdentityRequests.slot_bind_attempt_count,
+              current.slot_bind_attempt_count,
+            ),
+            slotBindVersionCondition,
+          )!,
+        ),
+    ],
+    expectedMutationChanges: [1],
+    audits: [
+      {
+        table_name: "x_identity_requests",
+        target_id: current.id,
+        operation: "UPDATE",
+        before: { ...current },
+        after,
+        actor_user_id: actorUserId,
+        actor_x_user_id: actorXUserId,
+        reason: "承認済みX IDの予約枠bindを開始",
+        context: "x-identity-request:slot-bind",
+        retention_class: "normal",
+      },
+    ],
+  };
+}
+
+/** SA-090 slot-bind completion: the CAS must use the calling binder's token,
+ * not a fresh token from the pre-read. The host retains its idempotent complete
+ * and missing/non-approved early returns and commits this plan atomically. */
+export function planXIdSlotBindComplete(
+  db: ServerCoreDb,
+  input: {
+    current: typeof xIdentityRequests.$inferSelect;
+    expectedSlotBindUpdatedAt: number | null;
+    expectedSlotBindAttemptCount: number;
+    actorUserId: string;
+    actorXUserId: string | null;
+    update: { slot_bind_status: "complete"; slot_bind_updated_at: number };
+  },
+): AtomicAuditMutationInput {
+  const { current, expectedSlotBindUpdatedAt, expectedSlotBindAttemptCount, actorUserId, actorXUserId, update } = input;
+  if (current.status !== "approved" || current.slot_bind_status !== "pending") {
+    throw new Error("Invalid slot-bind completion plan");
+  }
+  const slotBindVersionCondition =
+    expectedSlotBindUpdatedAt === null
+      ? isNull(xIdentityRequests.slot_bind_updated_at)
+      : eq(xIdentityRequests.slot_bind_updated_at, expectedSlotBindUpdatedAt);
+  const after = { ...current, ...update };
+  return {
+    mutationStatements: [
+      db
+        .update(xIdentityRequests)
+        .set(update)
+        .where(
+          and(
+            eq(xIdentityRequests.id, current.id),
+            eq(xIdentityRequests.status, "approved"),
+            eq(xIdentityRequests.slot_bind_status, "pending"),
+            eq(
+              xIdentityRequests.slot_bind_attempt_count,
+              expectedSlotBindAttemptCount,
+            ),
+            slotBindVersionCondition,
+          )!,
+        ),
+    ],
+    expectedMutationChanges: [1],
+    audits: [
+      {
+        table_name: "x_identity_requests",
+        target_id: current.id,
+        operation: "UPDATE",
+        before: { ...current },
+        after,
+        actor_user_id: actorUserId,
+        actor_x_user_id: actorXUserId,
+        reason: "承認済みX IDの予約枠bindを完了",
+        context: "x-identity-request:slot-bind",
+        retention_class: "normal",
+      },
+    ],
+  };
+}

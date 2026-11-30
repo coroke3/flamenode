@@ -1,0 +1,1356 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Hono } from "hono";
+import {
+  XIdLinkReviewRequestIdSchema,
+  XIdLinkApproveBodySchema,
+  XIdLinkRejectBodySchema,
+  XIdLinkReviewResultSchema,
+} from "../../../packages/contracts/src/xidLinkRequest.ts";
+
+test("SA-090/091: URL id preserves CURRENT FormData trim and missing-id denial", () => {
+  for (const value of ["  req-01 ", "\treq-02\n", "申請-3"]) {
+    const form = new FormData();
+    form.set("request_id", value);
+    const current = String(form.get("request_id") ?? "").trim();
+    assert.equal(XIdLinkReviewRequestIdSchema.parse(value), current);
+  }
+  assert.equal(XIdLinkReviewRequestIdSchema.safeParse("").success, false);
+  assert.equal(XIdLinkReviewRequestIdSchema.safeParse(" \n ").success, false);
+  assert.equal(XIdLinkReviewRequestIdSchema.safeParse(null).success, false);
+  assert.equal(XIdLinkReviewRequestIdSchema.safeParse(123).success, false);
+});
+
+test("SA-090: approval accepts only an empty JSON object; path is authoritative", () => {
+  assert.deepEqual(XIdLinkApproveBodySchema.parse({}), {});
+  for (const input of [null, [], "", { request_id: "spoof" }, { reason: "unexpected" }]) {
+    assert.equal(XIdLinkApproveBodySchema.safeParse(input).success, false);
+  }
+});
+
+test("SA-091: reject reason is optional, trimmed then truncated at 500 characters", () => {
+  assert.deepEqual(XIdLinkRejectBodySchema.parse({}), { reason: "" });
+  assert.deepEqual(XIdLinkRejectBodySchema.parse({ reason: "  insufficient proof \n" }),
+    { reason: "insufficient proof" });
+  for (const text of ["\t" + "a".repeat(504) + "  ", "　理由".repeat(260) + "  "]) {
+    const form = new FormData();
+    form.set("reason", text);
+    const current = String(form.get("reason") ?? "").trim().slice(0, 500);
+    assert.equal(XIdLinkRejectBodySchema.parse({ reason: text }).reason, current);
+  }
+});
+
+test("SA-091: reject body fails closed on invalid types and unsolicited mutation keys", () => {
+  for (const input of [null, [], { reason: null }, { reason: 5 },
+    { reason: "", request_id: "spoof" }, { actor_x_user_id: "attacker" }]) {
+    assert.equal(XIdLinkRejectBodySchema.safeParse(input).success, false);
+  }
+});
+
+test("SA-090/091: result DTO is closed and carries only CURRENT result fields", () => {
+  assert.deepEqual(XIdLinkReviewResultSchema.parse({ ok: true, message: "却下しました。" }),
+    { ok: true, message: "却下しました。" });
+  assert.deepEqual(XIdLinkReviewResultSchema.parse({ ok: false }), { ok: false });
+  assert.equal(XIdLinkReviewResultSchema.safeParse({ ok: "true" }).success, false);
+  assert.equal(XIdLinkReviewResultSchema.safeParse({ ok: true, actor_x_user_id: "spoof" }).success, false);
+});
+
+import { drizzle } from "drizzle-orm/d1";
+import { createSqlite, insert } from "./support/personalHarness.mjs";
+import { atomicD1, seedChapterWorld } from "./support/chapterSeed.mjs";
+import {
+  authorizeXIdLinkRequestReview,
+  createXIdLinkRejectionRoutes,
+  createXIdLinkRejectionHostRoutes,
+  createXIdLinkRejectionCombinedGuard,
+  xidLinkRequestReviewAuthorizationMiddleware,
+} from "../src/routes/xid/linkRequests.ts";
+import { xidWriteStack } from "../src/routes/xid/index.ts";
+
+test("SA-090/091 T08: review authorization allows admin and explicitly authorized approved-X staff only", async () => {
+  const sqlite = createSqlite();
+  seedChapterWorld(sqlite);
+  insert(sqlite, "event_staff", {
+    id: "s_xid_reviewer",
+    event_id: "ev2",
+    x_user_id: "x_staff",
+    display_name: "X ID reviewer",
+    permission_preset: "xid_reviewer",
+  });
+  const d1 = atomicD1(sqlite);
+  const db = drizzle(d1);
+
+  const admin = await authorizeXIdLinkRequestReview(db, {
+    id: "u_admin", role: "admin", active_x_user_id: "x_admin",
+  });
+  assert.deepEqual(admin, { allowed: true, actorXUserId: null });
+
+  const authorizedStaff = await authorizeXIdLinkRequestReview(db, {
+    id: "u_staff", role: "user", active_x_user_id: "x_staff",
+  });
+  assert.deepEqual(authorizedStaff, { allowed: true, actorXUserId: "x_staff" });
+
+  // The approved X that granted permission need not be the user's selected
+  // Active X. The fixture has two approved links; selected x_m1 is not the
+  // granting x_staff. Keep CURRENT audit actor attribution separately reviewed.
+  const differentSelectedX = await authorizeXIdLinkRequestReview(db, {
+    id: "u_multi", role: "user", active_x_user_id: "x_m1",
+  });
+  assert.deepEqual(differentSelectedX, { allowed: true, actorXUserId: "x_staff" });
+  assert.notEqual(differentSelectedX.actorXUserId, "x_m1");
+
+  const unauthorizedStaff = await authorizeXIdLinkRequestReview(db, {
+    id: "u_other", role: "user", active_x_user_id: "x_other",
+  });
+  assert.deepEqual(unauthorizedStaff, {
+    allowed: false,
+    actorXUserId: null,
+    message: "X ID 申請を処理する権限がありません。",
+  });
+
+  assert.equal(d1.stats.batches, 0, "authorization must not write or batch any D1 statements");
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM x_identity_requests").get().count, 0);
+  sqlite.close();
+});
+
+
+test("SA-090/091 SEC: review DB failures deny 503 without logging provider SQL or credentials", async () => {
+  const secret = "token=private-review-secret";
+  const badDb = new Proxy({}, {
+    get(_target, property) {
+      if (property === "select") {
+        throw new Error("SELECT * FROM private_accounts " + secret);
+      }
+      return undefined;
+    },
+  });
+  let downstreamCalls = 0;
+  const app = new Hono();
+  app.use("*", async (c, next) => {
+    c.set("user", { id: "u_staff", role: "user", active_x_user_id: "x_staff" });
+    c.set("db", badDb);
+    await next();
+  });
+  app.use("*", xidLinkRequestReviewAuthorizationMiddleware);
+  app.get("/review", (c) => {
+    downstreamCalls++;
+    return c.json({ ok: true });
+  });
+  const originalError = console.error;
+  const logged = [];
+  console.error = (...args) => logged.push(args);
+  try {
+    const response = await app.request("/review");
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {
+      ok: false, message: "時間をおいて再試行してください。",
+    });
+    assert.equal(downstreamCalls, 0, "a broken authorization query must not call the handler");
+    assert.deepEqual(logged, [["[xid] review authorization failed"]]);
+    assert.doesNotMatch(JSON.stringify(logged), /private-review-secret|private_accounts|SELECT|token=/);
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test("SA-090/091 SEC: throwing authorization diagnostic sink preserves controlled 503", async () => {
+  const canary = "SYNTHETIC_REVIEW_PROVIDER_CANARY";
+  let authorizationCalls = 0;
+  const badDb = new Proxy({}, {
+    get(_target, property) {
+      if (property === "select") {
+        authorizationCalls++;
+        throw new Error("SELECT * FROM private_accounts " + canary);
+      }
+      return undefined;
+    },
+  });
+  let downstreamCalls = 0;
+  let unhandledErrors = 0;
+  let actorAtExit;
+  const app = new Hono();
+  app.onError((_error, c) => {
+    unhandledErrors++;
+    return c.json({ ok: false, message: "unexpected_error" }, 500);
+  });
+  app.use("*", async (c, next) => {
+    c.set("user", { id: "u_staff", role: "user", active_x_user_id: "x_staff" });
+    c.set("db", badDb);
+    await next();
+    actorAtExit = c.get("xidLinkRequestActorXUserId");
+  });
+  app.use("*", xidLinkRequestReviewAuthorizationMiddleware);
+  app.get("/review", (c) => {
+    downstreamCalls++;
+    return c.json({ ok: true });
+  });
+  const originalError = console.error;
+  const logged = [];
+  console.error = (...args) => {
+    logged.push(args);
+    throw new Error("SYNTHETIC_DIAGNOSTIC_SINK_CANARY");
+  };
+  try {
+    const response = await app.request("/review");
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {
+      ok: false, message: "時間をおいて再試行してください。",
+    });
+    assert.ok(authorizationCalls > 0, "provider fault must be exercised");
+    assert.equal(downstreamCalls, 0);
+    assert.equal(unhandledErrors, 0);
+    assert.equal(actorAtExit, undefined);
+    assert.deepEqual(logged, [["[xid] review authorization failed"]]);
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test("SA-090/091 SEC: downstream failures remain separate from authorization failures", async () => {
+  const app = new Hono();
+  app.onError((_error, c) => c.json({ ok: false, error: "mutation_failed" }, 502));
+  app.use("*", async (c, next) => {
+    c.set("user", { id: "u_admin", role: "admin", active_x_user_id: null });
+    await next();
+  });
+  app.use("*", xidLinkRequestReviewAuthorizationMiddleware);
+  app.get("/review", () => { throw new Error("mutation failure after permission was granted"); });
+  const response = await app.request("/review");
+  assert.equal(response.status, 502);
+  assert.deepEqual(await response.json(), { ok: false, error: "mutation_failed" });
+});
+
+test("SA-090/091 T08 middleware carries the exact authorizing X identity and denies unauthorized staff", async () => {
+  const sqlite = createSqlite();
+  seedChapterWorld(sqlite);
+  insert(sqlite, "event_staff", {
+    id: "s_xid_reviewer",
+    event_id: "ev2",
+    x_user_id: "x_staff",
+    display_name: "X ID reviewer",
+    permission_preset: "xid_reviewer",
+  });
+  const d1 = atomicD1(sqlite);
+  const db = drizzle(d1);
+
+  async function requestAs(user) {
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("db", db);
+      c.set("user", user);
+      await next();
+    });
+    app.use("*", xidLinkRequestReviewAuthorizationMiddleware);
+    app.get("/review", (c) => c.json({
+      actorXUserId: c.get("xidLinkRequestActorXUserId"),
+    }));
+    return app.request("/review");
+  }
+
+  const admin = await requestAs({ id: "u_admin", role: "admin", active_x_user_id: "x_admin" });
+  assert.equal(admin.status, 200);
+  assert.deepEqual(await admin.json(), { actorXUserId: null });
+
+  const reviewer = await requestAs({ id: "u_staff", role: "user", active_x_user_id: "x_staff" });
+  assert.equal(reviewer.status, 200);
+  assert.deepEqual(await reviewer.json(), { actorXUserId: "x_staff" });
+
+  const denied = await requestAs({ id: "u_other", role: "user", active_x_user_id: "x_other" });
+  assert.equal(denied.status, 403);
+  assert.deepEqual(await denied.json(), {
+    ok: false,
+    message: "X ID 申請を処理する権限がありません。",
+  });
+
+  assert.equal(d1.stats.batches, 0, "authorization middleware must not mutate D1");
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM x_identity_requests").get().count, 0);
+  sqlite.close();
+});
+
+import { notificationOutbox } from "@flamenode/db/schema";
+import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
+import { createXIdLinkRejectionNotificationPorts, createXIdLinkRejectionSnapshotPorts, createXIdLinkReviewAuthorityQuery, executeXIdLinkRejection, planXIdLinkRejection, resolveXIdLinkRequestAuthorizationCandidate, resolveXIdLinkReviewAuthorityReceipt } from "@flamenode/server-core/xid/linkRequestReview";
+
+// Exercise the actual shared plan and atomic audit implementation against the
+// migrated schema. These are deliberately synthetic outbox envelopes: payload
+// rendering, transport authorization, and Queue delivery have separate gates.
+test("SA-091 atomic rejection preserves committed outbox and rolls back CAS or late failures", async () => {
+  const cases = [
+    { name: "no notifications", routes: [], commit: true, actorX: null },
+    { name: "both notifications", routes: ["dm", "channel"], commit: true, actorX: "x_staff" },
+    { name: "duplicate DM is idempotent", routes: ["dm", "channel"], duplicate: true, commit: true, actorX: "x_staff" },
+    { name: "concurrent approval", routes: ["dm", "channel"], race: "approved", commit: false, actorX: "x_staff" },
+    { name: "missing request", routes: ["dm", "channel"], race: "missing", commit: false, actorX: "x_staff" },
+    { name: "late channel insert failure", routes: ["dm", "channel"], fault: "channel", commit: false, actorX: "x_staff" },
+    { name: "late strict audit failure", routes: ["dm", "channel"], fault: "audit", commit: false, actorX: "x_staff" },
+    { name: "audit insert silently skipped", routes: ["dm", "channel"], fault: "audit-assertion", commit: false, actorX: "x_staff" },
+  ];
+  for (const scenario of cases) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      sqlite.exec("UPDATE system_settings SET audit_max_payload_bytes = 90000 WHERE id = 'default'");
+      insert(sqlite, "x_identity_requests", {
+        id: "reject-fixture", request_type: "new_link",
+        requested_by_auth_user_id: "u_other", requested_x_id: "candidate",
+        status: "pending", requested_at: 10, updated_at: 10,
+      });
+      insert(sqlite, "x_identity_requests", {
+        id: "unrelated-fixture", request_type: "new_link",
+        requested_by_auth_user_id: "u_other", requested_x_id: "unrelated",
+        status: "pending", requested_at: 11, updated_at: 11,
+      });
+      const readRequest = () => sqlite.prepare("SELECT * FROM x_identity_requests WHERE id = 'reject-fixture'").get();
+      const readOutbox = () => sqlite.prepare("SELECT id, delivery_route, dedupe_key, payload_json FROM notification_outbox ORDER BY id").all();
+      const readAudits = () => sqlite.prepare("SELECT * FROM audit_logs WHERE table_name = 'x_identity_requests' ORDER BY id").all();
+      const request = { ...readRequest() };
+      const d1 = atomicD1(sqlite);
+      const db = drizzle(d1);
+      const actorUserId = scenario.actorX === null ? "u_admin" : "u_staff";
+      const envelope = (route, id = route + "-fixture") => ({
+        id, recipient_user_id: route === "dm" ? "u_other" : actorUserId,
+        type: route === "dm" ? "x_id_rejected" : "discord_webhook",
+        payload_json: JSON.stringify({ fixture: route }),
+        delivery_route: route, status: "pending", created_at: 20,
+        dedupe_key: "reject-fixture:" + route,
+      });
+      if (scenario.duplicate) insert(sqlite, "notification_outbox", envelope("dm", "original-dm"));
+      const plan = planXIdLinkRejection(db, {
+        request, actorUserId, actorXUserId: scenario.actorX,
+        reason: "manual decision", now: 20,
+        notificationStatements: scenario.routes.map((route) =>
+          db.insert(notificationOutbox).values(envelope(route)).onConflictDoNothing()),
+      });
+      if (scenario.race === "approved") {
+        sqlite.exec("UPDATE x_identity_requests SET status='approved', updated_at=30 WHERE id='reject-fixture'");
+      } else if (scenario.race === "missing") {
+        sqlite.exec("DELETE FROM x_identity_requests WHERE id='reject-fixture'");
+      }
+      // Observe the exact injected trigger even when the transaction rolls back.
+      // A generic rejection before the intended late fault must not pass.
+      const faultHits = [];
+      sqlite.function("fixture_fault_hit", (stage) => { faultHits.push(stage); return 0; });
+      if (scenario.fault === "channel") {
+        sqlite.exec("CREATE TRIGGER fail_channel BEFORE INSERT ON notification_outbox WHEN NEW.delivery_route='channel' BEGIN SELECT fixture_fault_hit('channel'); SELECT RAISE(ABORT, 'fixture channel failure'); END");
+      } else if (scenario.fault === "audit") {
+        sqlite.exec("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_logs WHEN NEW.table_name='x_identity_requests' BEGIN SELECT fixture_fault_hit('audit'); SELECT RAISE(ABORT, 'fixture audit failure'); END");
+      } else if (scenario.fault === "audit-assertion") {
+        // The INSERT itself succeeds with zero rows; the audit count assertion
+        // must fail closed and undo the earlier request and outbox mutations.
+        sqlite.exec("CREATE TRIGGER skip_audit BEFORE INSERT ON audit_logs WHEN NEW.table_name='x_identity_requests' BEGIN SELECT fixture_fault_hit('audit-assertion'); SELECT RAISE(IGNORE); END");
+      }
+      const beforeRequest = readRequest();
+      const beforeOutbox = readOutbox();
+      const beforeAudits = readAudits();
+      const beforeUnrelated = sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='unrelated-fixture'").get();
+      if (scenario.commit) {
+        const ids = await mutateWithAudit(db, plan);
+        assert.equal(ids.length, 1, scenario.name);
+        const after = readRequest();
+        assert.equal(after.status, "rejected", scenario.name);
+        assert.equal(after.updated_at, 20, scenario.name);
+        assert.equal(after.decided_at, 20, scenario.name);
+        assert.equal(after.decided_by_auth_user_id, actorUserId, scenario.name);
+        assert.equal(after.decision_reason, "manual decision", scenario.name);
+        assert.equal(after.slot_bind_status, request.slot_bind_status, scenario.name);
+        const rows = readOutbox();
+        assert.equal(rows.length, scenario.routes.length, scenario.name);
+        for (const route of scenario.routes) {
+          const row = rows.find((item) => item.delivery_route === route);
+          assert.equal(row?.id, route === "dm" && scenario.duplicate ? "original-dm" : route + "-fixture", scenario.name);
+          assert.equal(row?.dedupe_key, "reject-fixture:" + route, scenario.name);
+          assert.deepEqual(JSON.parse(row.payload_json), { fixture: route }, scenario.name);
+        }
+        const audits = readAudits();
+        assert.equal(audits.length, 1, scenario.name);
+        const audit = audits[0];
+        assert.equal(audit.id, ids[0], scenario.name);
+        assert.equal(audit.actor_user_id, actorUserId, scenario.name);
+        assert.equal(audit.actor_x_user_id, scenario.actorX, scenario.name);
+        assert.equal(audit.target_id, request.id, scenario.name);
+        assert.equal(audit.operation, "UPDATE", scenario.name);
+        assert.equal(audit.retention_class, "long_audit", scenario.name);
+        assert.equal(audit.reason, "manual decision", scenario.name);
+        assert.equal(JSON.parse(audit.before_json).status, "pending", scenario.name);
+        assert.equal(JSON.parse(audit.after_json).status, "rejected", scenario.name);
+        assert.equal(JSON.parse(audit.after_json).decided_by_auth_user_id, actorUserId, scenario.name);
+        // A replay of the stale plan must not append another audit or outbox row.
+        await assert.rejects(() => mutateWithAudit(db, plan), scenario.name);
+        assert.deepEqual(readRequest(), after, scenario.name);
+        assert.deepEqual(readOutbox(), rows, scenario.name);
+        assert.deepEqual(readAudits(), audits, scenario.name);
+        assert.equal(d1.stats.batches, 2, scenario.name);
+      } else {
+        await assert.rejects(() => mutateWithAudit(db, plan), scenario.name);
+        assert.deepEqual(readRequest(), beforeRequest, scenario.name);
+        assert.deepEqual(readOutbox(), beforeOutbox, scenario.name);
+        assert.deepEqual(readAudits(), beforeAudits, scenario.name);
+        assert.equal(d1.stats.batches, 1, scenario.name);
+      }
+      assert.deepEqual(faultHits, scenario.fault ? [scenario.fault] : [], scenario.name);
+      assert.deepEqual(sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='unrelated-fixture'").get(), beforeUnrelated, scenario.name);
+    } finally {
+      sqlite.close();
+    }
+  }
+});
+
+
+// TARGET audit actor is authorization evidence, not necessarily the active X.
+// This synthetic host exercises the real middleware, shared plan and atomic
+// mutation against the migrated schema; it is not a mounted production endpoint.
+test("SA-091 authorization evidence reaches persisted audit without trusting active X alone", async () => {
+  const cases = [
+    { name: "admin with active X", id: "u_admin", role: "admin", active: "x_admin", actor: null },
+    { name: "admin without active X", id: "u_admin", role: "admin", active: null, actor: null },
+    { name: "staff active X authorizes", id: "u_staff", role: "user", active: "x_staff", actor: "x_staff" },
+    { name: "staff other linked X authorizes", id: "u_multi", role: "user", active: "x_m1", actor: "x_staff" },
+    { name: "staff no active X", id: "u_multi", role: "user", active: null, actor: "x_staff" },
+    { name: "multiple authorizing X prefer active", id: "u_multi", role: "user", active: "x_staff", both: true, actor: "x_staff" },
+    { name: "multiple authorizing X deterministic fallback", id: "u_multi", role: "user", active: null, both: true, actor: "x_m1" },
+    { name: "linked but unauthorized staff", id: "u_other", role: "user", active: "x_other", denied: 403 },
+    { name: "foreign active X cannot authorize", id: "u_other", role: "user", active: "x_staff", denied: 403 },
+    { name: "no linked X", id: "u_nox", role: "user", active: null, denied: 403 },
+    { name: "anonymous", id: null, role: null, active: null, denied: 401 },
+  ];
+  for (const scenario of cases) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      sqlite.exec("UPDATE system_settings SET audit_max_payload_bytes = 90000 WHERE id = 'default'");
+      insert(sqlite, "event_staff", {
+        id: "s_xid_reviewer", event_id: "ev2", x_user_id: "x_staff",
+        display_name: "X reviewer", permission_preset: "xid_reviewer",
+      });
+      if (scenario.both) {
+        insert(sqlite, "event_staff", {
+          id: "s_xid_reviewer_second", event_id: "ev2", x_user_id: "x_m1",
+          display_name: "Second X reviewer", permission_preset: "xid_reviewer",
+        });
+      }
+      // For normal receipts mirror the selected X in the stored session fixture.
+      // The foreign-active case deliberately supplies only a synthetic session
+      // mismatch; it must not create an approved account link or any authority.
+      if (scenario.id && !scenario.denied) {
+        sqlite.prepare("UPDATE user SET active_x_user_id = ? WHERE id = ?").run(scenario.active, scenario.id);
+      }
+      insert(sqlite, "x_identity_requests", {
+        id: "actor-fixture", request_type: "new_link",
+        requested_by_auth_user_id: "u_other", requested_x_id: "candidate",
+        status: "pending", requested_at: 10, updated_at: 10,
+      });
+      const readRequest = () => sqlite.prepare("SELECT * FROM x_identity_requests WHERE id = 'actor-fixture'").get();
+      const before = readRequest();
+      const d1 = atomicD1(sqlite);
+      const db = drizzle(d1);
+      const app = new Hono();
+      let handlerCalls = 0;
+      app.route("/", createXIdLinkRejectionRoutes(
+        async (c, next) => {
+          c.set("db", db);
+          c.set("user", scenario.id ? {
+            id: scenario.id, role: scenario.role, active_x_user_id: scenario.active,
+          } : null);
+          await next();
+        },
+        async (executionDb, input) => {
+          handlerCalls++;
+          assert.strictEqual(executionDb, db);
+          assert.equal(input.requestId, "actor-fixture");
+          assert.equal(input.reason, "actor fixture");
+          return executeXIdLinkRejection(executionDb, {
+            ...input, now: () => 20,
+            buildDm: async () => null,
+            loadChannel: async () => ({
+              resolveActor: async () => null,
+              build: async ({ actorUserId, dedupeKey }) => ({
+                statement: executionDb.insert(notificationOutbox).values({
+                  id: "actor-outbox", recipient_user_id: actorUserId,
+                  type: "discord_webhook", payload_json: JSON.stringify({ operatorUserId: actorUserId }),
+                  delivery_route: "channel", status: "pending", created_at: 20,
+                  dedupe_key: dedupeKey,
+                }).onConflictDoNothing(),
+              }),
+            }),
+            loadWakeHost: async () => ({
+              readEnv: () => ({ QUEUE_DISPATCH_ENABLED: "0" }),
+              readWaitUntil: () => null, readKv: () => null,
+            }),
+          });
+        },
+      ));
+      const response = await app.request("/link-requests/actor-fixture/reject", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "  actor fixture  " }),
+      });
+      assert.equal(response.headers.get("cache-control"), "private, no-store", scenario.name);
+      const audits = sqlite.prepare("SELECT * FROM audit_logs WHERE table_name = 'x_identity_requests' AND target_id = 'actor-fixture'").all();
+      const outbox = sqlite.prepare("SELECT recipient_user_id, payload_json FROM notification_outbox WHERE id = 'actor-outbox'").all();
+      if (scenario.denied) {
+        assert.equal(response.status, scenario.denied, scenario.name);
+        assert.equal((await response.json()).ok, false, scenario.name);
+        assert.equal(handlerCalls, 0, scenario.name);
+        assert.equal(d1.stats.batches, 0, scenario.name);
+        assert.deepEqual(readRequest(), before, scenario.name);
+        assert.equal(audits.length, 0, scenario.name);
+        assert.equal(outbox.length, 0, scenario.name);
+      } else {
+        assert.equal(response.status, 200, scenario.name);
+        assert.deepEqual(await response.json(), { ok: true, message: "却下しました。" }, scenario.name);
+        assert.equal(handlerCalls, 1, scenario.name);
+        assert.equal(d1.stats.batches, 1, scenario.name);
+        const after = readRequest();
+        assert.equal(after.status, "rejected", scenario.name);
+        assert.equal(after.decided_by_auth_user_id, scenario.id, scenario.name);
+        assert.equal(after.slot_bind_status, before.slot_bind_status, scenario.name);
+        assert.equal(audits.length, 1, scenario.name);
+        assert.equal(audits[0].actor_user_id, scenario.id, scenario.name);
+        assert.equal(audits[0].actor_x_user_id, scenario.actor, scenario.name);
+        assert.equal(audits[0].operation, "UPDATE", scenario.name);
+        assert.equal(audits[0].retention_class, "long_audit", scenario.name);
+        assert.equal(JSON.parse(audits[0].before_json).status, "pending", scenario.name);
+        assert.equal(JSON.parse(audits[0].after_json).status, "rejected", scenario.name);
+        assert.equal(outbox.length, 1, scenario.name);
+        assert.equal(outbox[0].recipient_user_id, scenario.id, scenario.name);
+        assert.deepEqual(JSON.parse(outbox[0].payload_json), { operatorUserId: scenario.id }, scenario.name);
+      }
+    } finally {
+      sqlite.close();
+    }
+  }
+});
+
+test("SA-091 unmounted transport enforces guard, body limits, path and closed input before execution", async () => {
+  const app = new Hono();
+  const db = {};
+  let calls = 0;
+  const seen = [];
+  const canary = "SYNTHETIC_REJECTION_PROVIDER_SECRET";
+  const diagnostic = console.error;
+  const logs = [];
+  app.route("/", createXIdLinkRejectionRoutes(
+    async (c, next) => {
+      if (c.req.header("x-fixture-deny") === "yes") {
+        return c.json({ ok: false, message: "guard denied" }, 403);
+      }
+      c.set("db", db);
+      c.set("user", { id: "u_admin", role: "admin", active_x_user_id: "ignored-active" });
+      await next();
+    },
+    async (executionDb, input) => {
+      calls++;
+      assert.strictEqual(executionDb, db);
+      seen.push(input);
+      if (input.requestId === "provider-failure") throw new Error(canary);
+      return { status: 409, body: { ok: false, message: "already processed" } };
+    },
+  ));
+  const cases = [
+    ["guard denied", "req", "{}", 403, { "x-fixture-deny": "yes" }],
+    ["blank id", "%20", "{}", 400, {}],
+    ["missing body", "req", undefined, 400, {}],
+    ["invalid json", "req", "{", 400, {}],
+    ["array", "req", "[]", 400, {}],
+    ["invalid reason", "req", '{"reason":null}', 400, {}],
+    ["spoofed actor", "req", '{"actor_x_user_id":"spoof"}', 400, {}],
+    ["spoofed id", "req", '{"request_id":"spoof"}', 400, {}],
+    ["declared oversize", "req", "{}", 413, { "Content-Length": "65537" }],
+    ["actual oversize", "req", JSON.stringify({ reason: "a".repeat(65536) }), 413, { "Content-Length": "2" }],
+  ];
+  const post = (id, body, headers = {}) => app.request("/link-requests/" + id + "/reject", {
+    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body,
+  });
+  for (const [label, id, body, status, headers] of cases) {
+    const response = await post(id, body, headers);
+    assert.equal(response.status, status, label);
+    assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+    assert.equal((await response.json()).ok, false, label);
+    assert.equal(calls, 0, label);
+  }
+  const valid = await post("%20req%20", JSON.stringify({ reason: "  " + "a".repeat(510) + "  " }));
+  assert.equal(valid.status, 409);
+  assert.deepEqual(await valid.json(), { ok: false, message: "already processed" });
+  assert.equal(valid.headers.get("cache-control"), "private, no-store");
+  assert.equal(calls, 1);
+  assert.equal(seen[0].requestId, "req");
+  assert.equal(seen[0].reason, "a".repeat(500));
+  assert.equal(seen[0].actorUserId, "u_admin");
+  assert.equal(seen[0].actorXUserId, null);
+  try {
+    console.error = (...args) => { logs.push(args); throw new Error("diagnostic sink failed"); };
+    const failed = await post("provider-failure", "{}");
+    assert.equal(failed.status, 503);
+    assert.equal(failed.headers.get("cache-control"), "private, no-store");
+    assert.deepEqual(await failed.json(), { ok: false, message: "時間をおいて再試行してください。" });
+    assert.equal(calls, 2);
+    assert.deepEqual(logs, [["[xid] rejection execution failed"]]);
+    assert.doesNotMatch(JSON.stringify(logs), new RegExp(canary));
+  } finally {
+    console.error = diagnostic;
+  }
+});
+
+test("SA-091 candidate execution replans once and reconciles ambiguous commits without duplicate side effects", async () => {
+  const cases = [
+    { name: "normal", status: 200, message: "却下しました。", attempts: 1, batches: 1, audit: 1, outbox: 2, wake: 1 },
+    { name: "already rejected", initial: "rejected", status: 200, message: "この申請はすでに却下済みです。", attempts: 0, batches: 0, audit: 0, outbox: 0, wake: 0 },
+    { name: "already approved", initial: "approved", status: 409, attempts: 0, batches: 0, audit: 0, outbox: 0, wake: 0 },
+    { name: "missing before attempt", initial: "missing", status: 404, attempts: 0, batches: 0, audit: 0, outbox: 0, wake: 0 },
+    { name: "changed pending snapshot", race: "changed", status: 200, message: "却下しました。", attempts: 2, batches: 2, audit: 1, outbox: 2, wake: 1 },
+    { name: "concurrent approval", race: "approved", status: 409, attempts: 1, batches: 1, audit: 0, outbox: 0, wake: 0 },
+    { name: "concurrent deletion", race: "deleted", status: 404, attempts: 1, batches: 1, audit: 0, outbox: 0, wake: 0 },
+    { name: "lost committed response", fault: "after-commit", status: 200, message: "この申請はすでに却下済みです。", attempts: 1, batches: 1, audit: 1, outbox: 2, wake: 0 },
+    { name: "retryable precommit error twice", fault: "before-commit", status: 503, attempts: 2, batches: 0, audit: 0, outbox: 0, wake: 0 },
+  ];
+  for (const scenario of cases) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      sqlite.exec("UPDATE system_settings SET audit_max_payload_bytes = 90000 WHERE id = 'default'");
+      if (scenario.initial !== "missing") {
+        insert(sqlite, "x_identity_requests", {
+          id: "retry-fixture", request_type: "new_link",
+          requested_by_auth_user_id: "u_other", requested_x_id: "candidate",
+          status: scenario.initial ?? "pending", requested_at: 10, updated_at: 10,
+        });
+      }
+      insert(sqlite, "x_identity_requests", {
+        id: "unrelated-retry", request_type: "new_link", requested_by_auth_user_id: "u_other",
+        requested_x_id: "other", status: "pending", requested_at: 10, updated_at: 10,
+      });
+      const readRequest = () => sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='retry-fixture'").get();
+      const other = sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='unrelated-retry'").get();
+      const native = atomicD1(sqlite);
+      const db = drizzle({
+        ...native,
+        async batch(statements) {
+          if (scenario.fault === "before-commit") throw new Error("Network connection lost.");
+          const result = await native.batch(statements);
+          if (scenario.fault === "after-commit") throw new Error("Network connection lost.");
+          return result;
+        },
+      });
+      const labels = [];
+      const wakeReceipts = [];
+      const outbox = (route, recipientUserId, type, dedupeKey, payload) => ({
+        statement: db.insert(notificationOutbox).values({
+          id: "retry-" + route, recipient_user_id: recipientUserId, type,
+          payload_json: JSON.stringify(payload), delivery_route: route,
+          status: "pending", created_at: 20, dedupe_key: dedupeKey,
+        }).onConflictDoNothing(),
+      });
+      const outcome = await executeXIdLinkRejection(db, {
+        requestId: "retry-fixture", actorUserId: "u_admin", actorXUserId: null,
+        reason: "manual decision", now: () => 20,
+        buildDm: async ({ recipientUserId, type, template, dedupeKey }) => {
+          labels.push(template.requestedXId);
+          // Inject another writer after the selected snapshot, before the
+          // actual prepared CAS. The second attempt must not reuse that plan.
+          if (labels.length === 1) {
+            if (scenario.race === "changed") {
+              sqlite.exec("UPDATE x_identity_requests SET requested_x_id='new-candidate',updated_at=11 WHERE id='retry-fixture'");
+            } else if (scenario.race === "approved") {
+              sqlite.exec("UPDATE x_identity_requests SET status='approved',updated_at=11 WHERE id='retry-fixture'");
+            } else if (scenario.race === "deleted") {
+              sqlite.exec("DELETE FROM x_identity_requests WHERE id='retry-fixture'");
+            }
+          }
+          return outbox("dm", recipientUserId, type, dedupeKey, template);
+        },
+        loadChannel: async () => ({
+          resolveActor: async () => null,
+          build: async ({ actorUserId, dedupeKey, template }) =>
+            outbox("channel", actorUserId, "discord_webhook", dedupeKey, template),
+        }),
+        loadWakeHost: async () => {
+          wakeReceipts.push({
+            status: readRequest()?.status,
+            outbox: sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n,
+          });
+          return { readEnv: () => ({ QUEUE_DISPATCH_ENABLED: "0" }), readWaitUntil: () => null, readKv: () => null };
+        },
+      });
+      assert.equal(outcome.status, scenario.status, scenario.name);
+      assert.equal(outcome.body.ok, scenario.status === 200, scenario.name);
+      if (scenario.message) assert.equal(outcome.body.message, scenario.message, scenario.name);
+      assert.equal(labels.length, scenario.attempts, scenario.name);
+      assert.equal(native.stats.batches, scenario.batches, scenario.name);
+      // Wake callbacks are best-effort: assert the observed receipt outside.
+      assert.deepEqual(wakeReceipts, scenario.wake ? [{ status: "rejected", outbox: 2 }] : [], scenario.name);
+      const audits = sqlite.prepare("SELECT * FROM audit_logs WHERE table_name='x_identity_requests' AND target_id='retry-fixture'").all();
+      const notices = sqlite.prepare("SELECT * FROM notification_outbox ORDER BY delivery_route").all();
+      assert.equal(audits.length, scenario.audit, scenario.name);
+      assert.equal(notices.length, scenario.outbox, scenario.name);
+      if (scenario.audit) {
+        const expectedLabel = scenario.race === "changed" ? "new-candidate" : "candidate";
+        if (scenario.race === "changed") assert.deepEqual(labels, ["candidate", "new-candidate"], scenario.name);
+        assert.equal(readRequest().status, "rejected", scenario.name);
+        assert.equal(readRequest().requested_x_id, expectedLabel, scenario.name);
+        assert.equal(JSON.parse(audits[0].before_json).requested_x_id, expectedLabel, scenario.name);
+        assert.equal(JSON.parse(audits[0].after_json).requested_x_id, expectedLabel, scenario.name);
+        assert.deepEqual(notices.map(n => n.dedupe_key), ["xid_reject_webhook:retry-fixture", "xid_rejected:retry-fixture"], scenario.name);
+        assert.equal(JSON.parse(notices[0].payload_json).requestedXId, expectedLabel, scenario.name);
+        assert.equal(JSON.parse(notices[1].payload_json).requestedXId, expectedLabel, scenario.name);
+      } else {
+        const expectedStatus = scenario.race === "deleted" || scenario.initial === "missing" ? undefined
+          : scenario.race === "approved" ? "approved" : scenario.initial ?? "pending";
+        assert.equal(readRequest()?.status, expectedStatus, scenario.name);
+      }
+      assert.deepEqual(sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='unrelated-retry'").get(), other, scenario.name);
+    } finally {
+      sqlite.close();
+    }
+  }
+});
+
+test("SA-091 actual candidate notification ports preserve DM preference, dedupe, payload and forced channel atomicity", async () => {
+  const cases = [
+    { name: "both notifications", dm: true },
+    { name: "DM disabled, forced channel remains", disabled: true },
+    { name: "active DM pending", existingDm: "pending" },
+    { name: "active DM sent", existingDm: "sent" },
+    { name: "active DM processing", existingDm: "processing" },
+    { name: "existing channel, DM still prepared", existingChannel: true, dm: true },
+    { name: "empty reason defaults", dm: true, emptyReason: true },
+    { name: "invalid site", invalidOrigin: true },
+    { name: "late audit failure", dm: true, auditFault: true },
+  ];
+  for (const scenario of cases) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      sqlite.exec("UPDATE system_settings SET audit_max_payload_bytes = 90000 WHERE id = 'default'");
+      if (scenario.disabled) sqlite.exec("UPDATE user SET is_notification_enabled=0 WHERE id IN ('u_other','u_admin')");
+      insert(sqlite, "x_identity_requests", {
+        id: "notice-fixture", request_type: "new_link", requested_by_auth_user_id: "u_other",
+        requested_x_id: "candidate", status: "pending", requested_at: 10, updated_at: 10,
+      });
+      if (scenario.existingDm) insert(sqlite, "notification_outbox", {
+        id: "original-dm", recipient_user_id: "u_other", type: "x_id_rejected",
+        payload_json: '{"content":"original dm"}', delivery_route: "dm",
+        dedupe_key: "xid_rejected:notice-fixture", status: scenario.existingDm, created_at: 1,
+      });
+      if (scenario.existingChannel) insert(sqlite, "notification_outbox", {
+        id: "original-channel", recipient_user_id: "u_admin", type: "discord_webhook",
+        payload_json: '{"content":"original channel"}', delivery_route: "channel",
+        dedupe_key: "xid_reject_webhook:notice-fixture", status: "pending", created_at: 1,
+      });
+      if (scenario.auditFault) sqlite.exec("CREATE TRIGGER reject_audit BEFORE INSERT ON audit_logs WHEN NEW.target_id='notice-fixture' BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END");
+      const before = sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='notice-fixture'").get();
+      const beforeOutbox = sqlite.prepare("SELECT * FROM notification_outbox ORDER BY id").all();
+      const d1 = atomicD1(sqlite);
+      const db = drizzle(d1);
+      const origin = "https://app.flamenode.example";
+      const reason = scenario.emptyReason ? "" : "要確認 @everyone <@123>";
+      const ports = createXIdLinkRejectionNotificationPorts(db, {
+        siteUrl: scenario.invalidOrigin ? origin + "/unexpected" : origin,
+      }, "u_admin");
+      const readReceipts = [];
+      let attemptStart;
+      const measuredPorts = {
+        buildDm: async (input) => {
+          attemptStart = d1.stats.reads;
+          return ports.buildDm(input);
+        },
+        loadChannel: async () => {
+          const channel = await ports.loadChannel();
+          return {
+            resolveActor: channel.resolveActor,
+            build: async (input) => {
+              const statement = await channel.build(input);
+              readReceipts.push(d1.stats.reads - attemptStart);
+              return statement;
+            },
+          };
+        },
+      };
+      const observedWake = [];
+      const outcome = await executeXIdLinkRejection(db, {
+        ...measuredPorts, requestId: "notice-fixture", actorUserId: "u_admin", actorXUserId: null,
+        reason, now: () => 20,
+        loadWakeHost: async () => {
+          observedWake.push(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='notice-fixture'").get()?.status);
+          return { readEnv: () => ({ QUEUE_DISPATCH_ENABLED: "0" }), readWaitUntil: () => null, readKv: () => null };
+        },
+      });
+      const rows = sqlite.prepare("SELECT * FROM notification_outbox ORDER BY delivery_route,id").all();
+      const audits = sqlite.prepare("SELECT * FROM audit_logs WHERE table_name='x_identity_requests' AND target_id='notice-fixture'").all();
+      if (scenario.invalidOrigin || scenario.auditFault) {
+        assert.equal(outcome.status, 503, scenario.name);
+        assert.deepEqual(sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='notice-fixture'").get(), before, scenario.name);
+        assert.deepEqual(rows, beforeOutbox, scenario.name);
+        assert.equal(audits.length, 0, scenario.name);
+        assert.deepEqual(observedWake, [], scenario.name);
+        assert.deepEqual(readReceipts, scenario.invalidOrigin ? [] : [1], scenario.name);
+        continue;
+      }
+      assert.equal(outcome.status, 200, scenario.name);
+      assert.equal(audits.length, 1, scenario.name);
+      assert.equal(d1.stats.batches, 1, scenario.name);
+      assert.deepEqual(observedWake, ["rejected"], scenario.name);
+      assert.deepEqual(readReceipts, [1], scenario.name + " notification preparation read budget");
+      const dm = rows.find((r) => r.delivery_route === "dm");
+      const channel = rows.find((r) => r.delivery_route === "channel");
+      assert.equal(rows.length, scenario.dm || scenario.existingDm ? 2 : 1, scenario.name);
+      if (scenario.existingDm) {
+        assert.deepEqual(dm, beforeOutbox[0], scenario.name);
+      } else if (scenario.dm) {
+        assert.equal(dm.type, "x_id_rejected", scenario.name);
+        assert.equal(dm.recipient_user_id, "u_other", scenario.name);
+        assert.equal(dm.dedupe_key, "xid_rejected:notice-fixture", scenario.name);
+        const payload = JSON.parse(dm.payload_json);
+        assert.deepEqual(Object.keys(payload), ["content", "url"], scenario.name);
+        assert.equal(payload.url, origin + "/dashboard/settings", scenario.name);
+        assert.ok(payload.content.includes("申請いただいた X ID @\u200bcandidate の連携は承認されませんでした。"), scenario.name);
+        assert.ok(payload.content.includes(scenario.emptyReason ? "理由の詳細は運営側で確認中です。" : reason), scenario.name);
+        assert.ok(payload.content.includes("X ID 設定を開く\n" + payload.url), scenario.name);
+      } else assert.equal(dm, undefined, scenario.name);
+      if (scenario.existingChannel) {
+        assert.deepEqual(channel, beforeOutbox[0], scenario.name);
+      } else {
+        assert.equal(channel.type, "discord_webhook", scenario.name);
+        assert.equal(channel.recipient_user_id, "u_admin", scenario.name);
+        assert.equal(channel.dedupe_key, "xid_reject_webhook:notice-fixture", scenario.name);
+        const payload = JSON.parse(channel.payload_json);
+        assert.deepEqual(Object.keys(payload), ["content", "allowed_mentions", "url", "webhook_target", "thread_name"], scenario.name);
+        assert.deepEqual(payload.allowed_mentions, { parse: [] }, scenario.name);
+        assert.equal(payload.url, "/admin/x-link-requests", scenario.name);
+        assert.equal(payload.webhook_target, "account", scenario.name);
+        assert.equal(payload.thread_name, "[X ID却下] @candidate / @x_other", scenario.name);
+        assert.ok(payload.content.includes("■ 申請者\n\nActive X: name_x_other (@\u200bx_other)"), scenario.name);
+        assert.ok(payload.content.includes("■ 処理者\n\nActive X: name_x_admin (@\u200bx_admin)"), scenario.name);
+        assert.ok(payload.content.includes("申請種別: 新規 X ID 連携"), scenario.name);
+        assert.ok(payload.content.includes(scenario.emptyReason ? "理由の入力なし" : "要確認 @\u200beveryone \\<@\u200b123\\>"), scenario.name);
+        assert.ok(payload.content.includes("X ID 申請管理を開く\n" + origin + payload.url), scenario.name);
+      }
+      assert.equal(JSON.parse(audits[0].after_json).decision_reason, reason || "X ID申請を却下", scenario.name);
+      const replay = await executeXIdLinkRejection(db, {
+        ...ports, requestId: "notice-fixture", actorUserId: "u_admin", actorXUserId: null,
+        reason: "changed", loadWakeHost: async () => { observedWake.push("unexpected"); throw new Error("unexpected wake"); },
+      });
+      assert.equal(replay.status, 200, scenario.name);
+      assert.deepEqual(sqlite.prepare("SELECT * FROM notification_outbox ORDER BY delivery_route,id").all(), rows, scenario.name);
+      assert.equal(d1.stats.batches, 1, scenario.name);
+      assert.deepEqual(observedWake, ["rejected"], scenario.name);
+    } finally {
+      sqlite.close();
+    }
+  }
+});
+
+test("SA-091 one-read notification snapshot is renewed on retry and never executes deferred statements", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const ports = createXIdLinkRejectionNotificationPorts(db, { siteUrl: "https://app.flamenode.example" }, "u_admin");
+    const prepareDm = () => ports.buildDm({
+      recipientUserId: "u_other", type: "x_id_rejected",
+      template: { requestedXId: "candidate", requestId: "snapshot", reason: null },
+      dedupeKey: "xid_rejected:snapshot",
+    });
+    const before = d1.stats.reads;
+    assert.ok(await prepareDm());
+    const first = await ports.loadChannel();
+    assert.equal((await first.resolveActor("u_other")).discordName, "u_other");
+    assert.equal((await first.resolveActor("u_admin")).discordName, "u_admin");
+    assert.equal(d1.stats.reads - before, 1);
+    sqlite.exec("UPDATE user SET is_notification_enabled=0, name='new requester' WHERE id='u_other'");
+    sqlite.exec("UPDATE user SET name='new operator' WHERE id='u_admin'");
+    assert.equal(await prepareDm(), null);
+    const second = await ports.loadChannel();
+    assert.equal((await second.resolveActor("u_other")).discordName, "new requester");
+    assert.equal((await second.resolveActor("u_admin")).discordName, "new operator");
+    assert.equal((await first.resolveActor("u_other")).discordName, "u_other");
+    assert.equal(d1.stats.reads - before, 2);
+    const channel = await second.build({
+      target: "account", threadXId: "candidate", actorUserId: "u_admin",
+      template: {
+        requestId: "snapshot", requestType: "new_link", requestedXId: "candidate",
+        sourceXUserId: null, targetXUserId: null, requester: await second.resolveActor("u_other"),
+        operator: await second.resolveActor("u_admin"), reason: null, rejectedAt: 20,
+      },
+      dedupeKey: "xid_reject_webhook:snapshot",
+    });
+    assert.ok(channel.statement);
+    assert.equal(d1.stats.reads - before, 2);
+    assert.equal(d1.stats.batches, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM notification_outbox").get().count, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+// Isolated candidate with the real origin/session/TOS/CostGuard/authorization
+// stack, core executor, notification builders, strict audit and wake chain.
+// Compare the legacy separate identity/settings reads with the shared combined
+// snapshot. Both are isolated, not production-mounted; expected read receipts
+// characterize the remaining S3 gap rather than claiming acceptance.
+test("SA-091 guarded host compares legacy and combined real-cookie guards, audit/outboxes and wake", async () => {
+  const cases = [
+    { name: "administrator", user: "u_admin", status: 200, actor: null, reads: 5, commit: true },
+    { name: "staff different selected X", user: "u_multi", status: 200, actor: "x_staff", reads: 8, commit: true },
+    { name: "queue provider failure after commit", user: "u_admin", status: 200, actor: null, reads: 5, commit: true, wakeFault: true },
+    { name: "wake loader failure after commit", user: "u_admin", status: 200, actor: null, reads: 5, commit: true, loaderFault: true },
+    { name: "missing cookie", status: 401, reads: 0 },
+    { name: "foreign origin", user: "u_admin", status: 403, reads: 0, crossOrigin: true },
+    { name: "banned session", user: "u_admin", status: 403, reads: 2, banned: true },
+    { name: "TOS not accepted", user: "u_admin", status: 403, reads: 2, tos: false },
+    { name: "CostGuard blocked", user: "u_admin", status: 503, reads: 3, maintenance: true },
+    { name: "staff without review permission", user: "u_other", status: 403, reads: 5 },
+    { name: "bad body", user: "u_admin", status: 400, reads: 3, badBody: true },
+    { name: "missing request", user: "u_admin", status: 404, reads: 4, missing: true },
+    { name: "already rejected", user: "u_admin", status: 200, reads: 4, initial: "rejected" },
+    { name: "already approved", user: "u_admin", status: 409, reads: 4, initial: "approved" },
+  ];
+  for (const scenario of cases.flatMap((item) => [
+    { ...item, name: item.name + " (legacy guard)", combined: false, reads: item.reads - (item.commit ? 1 : 0) - (["u_multi", "u_other"].includes(item.user) ? 1 : 0) },
+    {
+      ...item,
+      name: item.name + " (combined guard)",
+      combined: true,
+      // One settings read, one request/notification read, and both legacy
+      // staff-authority reads are coalesced; strict audit actor read remains.
+      reads: (item.reads >= 3 ? item.reads - 1 : item.reads) - (item.commit ? 1 : 0) - (["u_multi", "u_other"].includes(item.user) ? 2 : 0),
+    },
+  ])) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      sqlite.exec("UPDATE system_settings SET audit_max_payload_bytes = 90000 WHERE id='default'");
+      insert(sqlite, "event_staff", {
+        id: "host-reviewer", event_id: "ev2", x_user_id: "x_staff",
+        display_name: "Host reviewer", permission_preset: "xid_reviewer",
+      });
+      if (scenario.user) insert(sqlite, "session", {
+        sessionToken: "tok_host", userId: scenario.user, expires: Date.now() + 3_600_000,
+      });
+      if (scenario.banned) sqlite.prepare("UPDATE user SET is_banned=1 WHERE id=?").run(scenario.user);
+      if (scenario.tos === false) sqlite.prepare("UPDATE user SET is_tos_accepted=0 WHERE id=?").run(scenario.user);
+      if (scenario.maintenance) sqlite.exec("UPDATE system_settings SET operation_mode='maintenance' WHERE id='default'");
+      if (!scenario.missing) insert(sqlite, "x_identity_requests", {
+        id: "host-fixture", request_type: "new_link", requested_by_auth_user_id: "u_owner",
+        requested_x_id: "candidate", status: scenario.initial ?? "pending", requested_at: 10, updated_at: 10,
+      });
+      const receipt = () => ({
+        request: sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='host-fixture'").get(),
+        outbox: sqlite.prepare("SELECT * FROM notification_outbox ORDER BY delivery_route,id").all(),
+        audits: sqlite.prepare("SELECT * FROM audit_logs WHERE table_name='x_identity_requests' AND target_id='host-fixture'").all(),
+      });
+      const before = receipt();
+      const d1 = atomicD1(sqlite);
+      const app = new Hono();
+      const site = "https://app.flamenode.example";
+      const wakeLoads = [];
+      const sends = [];
+      const guard = scenario.combined ? createXIdLinkRejectionCombinedGuard() : xidWriteStack();
+      app.route("/api/xid", createXIdLinkRejectionHostRoutes(guard, async (c) => {
+        const state = receipt();
+        wakeLoads.push({
+          db: c.env.DB === d1,
+          user: c.get("user")?.id,
+          status: state.request?.status,
+          outbox: state.outbox.length,
+          audits: state.audits.length,
+        });
+        if (scenario.loaderFault) throw new Error("fixture wake loader failure");
+        return {
+          readEnv: () => ({
+            QUEUE_DISPATCH_ENABLED: "1",
+            NOTIFICATION_WAKE_QUEUE: {
+              send: async (payload) => {
+                const committed = receipt();
+                sends.push({ payload, status: committed.request?.status, outbox: committed.outbox.length, audits: committed.audits.length });
+                if (scenario.wakeFault) throw new Error("fixture queue send failure");
+              },
+            },
+          }),
+          readWaitUntil: () => null,
+          readKv: () => null,
+        };
+      }));
+      const post = (body = { reason: "  host reason  " }) => app.request(site + "/api/xid/link-requests/host-fixture/reject", {
+        method: "POST",
+        headers: {
+          Origin: scenario.crossOrigin ? "https://foreign.example" : site,
+          "Content-Type": "application/json",
+          ...(scenario.user ? { Cookie: "__Secure-authjs.session-token=tok_host" } : {}),
+        },
+        body: JSON.stringify(body),
+      }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
+      const response = await post(scenario.badBody ? { actor_x_user_id: "spoof" } : undefined);
+      assert.equal(response.status, scenario.status, scenario.name + " " + await response.text());
+      assert.equal(response.headers.get("cache-control"), "private, no-store", scenario.name);
+      assert.equal(d1.stats.reads, scenario.reads, scenario.name + " D1 read characterization (not S3 acceptance)");
+      if (scenario.combined) {
+        const snapshots = d1.stats.readSql.filter((sql) => sql.includes("_cg_settings_id"));
+        assert.equal(snapshots.length, scenario.reads >= 2 ? 1 : 0, scenario.name + " combined guard snapshot");
+        if (snapshots.length) {
+          assert.match(snapshots[0], /required_major/);
+          assert.match(snapshots[0], /LEFT JOIN system_settings/);
+        }
+      }
+      const after = receipt();
+      if (!scenario.commit) {
+        assert.deepEqual(after, before, scenario.name);
+        assert.equal(d1.stats.batches, 0, scenario.name);
+        assert.deepEqual(wakeLoads, [], scenario.name);
+        assert.deepEqual(sends, [], scenario.name);
+        continue;
+      }
+      assert.equal(d1.stats.batches, 1, scenario.name);
+      assert.ok(d1.stats.maxBinds <= 100, scenario.name);
+      assert.equal(after.request.status, "rejected", scenario.name);
+      assert.equal(after.request.decision_reason, "host reason", scenario.name);
+      assert.equal(after.request.decided_by_auth_user_id, scenario.user, scenario.name);
+      assert.equal(after.audits.length, 1, scenario.name);
+      assert.equal(after.audits[0].actor_user_id, scenario.user, scenario.name);
+      assert.equal(after.audits[0].actor_x_user_id, scenario.actor, scenario.name);
+      assert.equal(after.outbox.length, 2, scenario.name);
+      assert.deepEqual(after.outbox.map((row) => row.dedupe_key),
+        ["xid_reject_webhook:host-fixture", "xid_rejected:host-fixture"], scenario.name);
+      assert.equal(after.outbox[0].recipient_user_id, scenario.user, scenario.name);
+      assert.equal(after.outbox[1].recipient_user_id, "u_owner", scenario.name);
+      assert.deepEqual(wakeLoads, [{ db: true, user: scenario.user, status: "rejected", outbox: 2, audits: 1 }], scenario.name);
+      assert.equal(sends.length, scenario.loaderFault ? 0 : 1, scenario.name);
+      if (sends.length) {
+        const { payload, status, outbox, audits } = sends[0];
+        assert.deepEqual([status, outbox, audits], ["rejected", 2, 1], scenario.name);
+        assert.equal(payload.kind, "notification_available", scenario.name);
+        assert.equal(payload.source, "admin", scenario.name);
+        assert.equal(payload.version, 1, scenario.name);
+        assert.deepEqual(Object.keys(payload).sort(), ["kind", "requested_at", "source", "trace_id", "version"], scenario.name);
+      }
+      const replay = await post({ reason: "different" });
+      assert.equal(replay.status, 200, scenario.name);
+      assert.deepEqual(receipt(), after, scenario.name);
+      assert.equal(d1.stats.batches, 1, scenario.name);
+      assert.equal(wakeLoads.length, 1, scenario.name);
+      assert.equal(sends.length, scenario.loaderFault ? 0 : 1, scenario.name);
+    } finally {
+      sqlite.close();
+    }
+  }
+});
+
+test("SA-091 combined guard fails closed on provider error before authority, input or mutation", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "session", {
+      sessionToken: "tok_guard_failure", userId: "u_admin", expires: Date.now() + 3_600_000,
+    });
+    insert(sqlite, "x_identity_requests", {
+      id: "guard-fault", request_type: "new_link", requested_by_auth_user_id: "u_owner",
+      requested_x_id: "candidate", status: "pending", requested_at: 10, updated_at: 10,
+    });
+    const d1 = atomicD1(sqlite, {
+      beforeRead(sql) {
+        if (sql.includes("_cg_settings_id")) throw new Error("provider-secret-fixture");
+      },
+    });
+    let wakeCalls = 0;
+    const app = new Hono();
+    app.route("/api/xid", createXIdLinkRejectionHostRoutes(createXIdLinkRejectionCombinedGuard(), async () => {
+      wakeCalls++;
+      throw new Error("unexpected wake");
+    }));
+    const site = "https://app.flamenode.example";
+    const response = await app.request(site + "/api/xid/link-requests/guard-fault/reject", {
+      method: "POST",
+      headers: { Origin: site, Cookie: "__Secure-authjs.session-token=tok_guard_failure", "Content-Type": "application/json" },
+      // Invalid input still cannot bypass a failed guard.
+      body: "{",
+    }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+    assert.doesNotMatch(await response.text(), /provider-secret-fixture|SELECT/);
+    assert.equal(d1.stats.reads, 2);
+    assert.equal(d1.stats.batches, 0);
+    assert.equal(wakeCalls, 0);
+    assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='guard-fault'").get().status, "pending");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE table_name='x_identity_requests' AND target_id='guard-fault'").get().n, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SA-091 combined request snapshot preserves the full request and renews notification receipt on every attempt", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "x_identity_requests", {
+      id: "joined-fixture", request_type: "new_link", requested_by_auth_user_id: "u_other",
+      requested_x_id: "candidate", status: "pending", requested_at: 10, updated_at: 10,
+    });
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const ports = createXIdLinkRejectionSnapshotPorts(db, { siteUrl: "https://app.flamenode.example" }, "u_admin");
+    const dm = (requestedXId = "candidate") => ports.buildDm({
+      recipientUserId: "u_other", type: "x_id_rejected",
+      template: { requestedXId, requestId: "joined-fixture", reason: null },
+      dedupeKey: "xid_rejected:joined-fixture",
+    });
+    const first = await ports.loadRequest("joined-fixture");
+    assert.deepEqual(first, { ...sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='joined-fixture'").get() });
+    assert.equal(d1.stats.reads, 1);
+    await assert.rejects(ports.loadChannel(), /snapshot unavailable/);
+    assert.ok(await dm());
+    const firstChannel = await ports.loadChannel();
+    assert.equal((await firstChannel.resolveActor("u_other")).discordName, "u_other");
+    assert.equal(d1.stats.reads, 1);
+    await assert.rejects(dm(), /attempt receipt mismatch/);
+    await assert.rejects(ports.loadChannel(), /snapshot unavailable/);
+    sqlite.exec("UPDATE user SET is_notification_enabled=0, name='fresh requester' WHERE id='u_other'");
+    sqlite.exec("UPDATE x_identity_requests SET requested_x_id='new_label', updated_at=11 WHERE id='joined-fixture'");
+    const second = await ports.loadRequest("joined-fixture");
+    assert.equal(second.requested_x_id, "new_label");
+    assert.equal(second.updated_at, 11);
+    await assert.rejects(ports.loadChannel(), /snapshot unavailable/);
+    await assert.rejects(dm(), /attempt receipt mismatch/);
+    await assert.rejects(ports.loadChannel(), /snapshot unavailable/);
+    await ports.loadRequest("joined-fixture");
+    assert.equal(await dm("new_label"), null);
+    const secondChannel = await ports.loadChannel();
+    assert.equal((await secondChannel.resolveActor("u_other")).discordName, "fresh requester");
+    assert.equal((await firstChannel.resolveActor("u_other")).discordName, "u_other");
+    assert.equal(d1.stats.reads, 3);
+    assert.equal(await ports.loadRequest("missing"), null);
+    await assert.rejects(ports.loadChannel(), /snapshot unavailable/);
+    await assert.rejects(dm(), /attempt receipt mismatch/);
+    sqlite.exec("UPDATE x_identity_requests SET status='approved' WHERE id='joined-fixture'");
+    const terminal = await ports.loadRequest("joined-fixture");
+    assert.equal(terminal.status, "approved");
+    await assert.rejects(dm(), /attempt receipt mismatch/);
+    assert.equal(d1.stats.reads, 5);
+    assert.equal(d1.stats.batches, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE target_id='joined-fixture'").get().n, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SA-091 bounded staff authority fast path matches canonical resolver and preserves overflow compatibility", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const check = async (user, expected, expectedReads) => {
+      const canonical = await authorizeXIdLinkRequestReview(db, user);
+      const before = d1.stats.reads;
+      const candidate = await resolveXIdLinkRequestAuthorizationCandidate(db, user);
+      assert.deepEqual(candidate, { allowed: canonical.allowed, actorXUserId: canonical.actorXUserId });
+      assert.deepEqual(candidate, expected);
+      assert.equal(d1.stats.reads - before, expectedReads);
+    };
+    const user = (id, active_x_user_id, role = "user") => ({ id, role, active_x_user_id });
+    const denied = { allowed: false, actorXUserId: null };
+    const staff = { allowed: true, actorXUserId: "x_staff" };
+    await check(user("u_admin", "x_admin", "admin"), { allowed: true, actorXUserId: null }, 0);
+    await check(user("u_nox", null), denied, 1);
+    await check(user("u_other", "x_other"), denied, 1);
+    await check(user("u_pend", "x_pend"), denied, 1);
+    insert(sqlite, "event_staff", {
+      id: "fast-reviewer", event_id: "ev2", x_user_id: "x_staff",
+      display_name: "reviewer", permission_preset: "xid_reviewer",
+    });
+    await check(user("u_staff", "x_staff"), staff, 1);
+    await check(user("u_multi", "x_m1"), staff, 1);
+    insert(sqlite, "event_staff", {
+      id: "fast-custom", event_id: "ev1", x_user_id: "x_m1",
+      display_name: "custom", permission_preset: "custom",
+      custom_permission_keys_json: '["xid.link_requests", null, "unrecognized"]',
+    });
+    await check(user("u_multi", " x_m1 "), { allowed: true, actorXUserId: "x_m1" }, 1);
+    await check(user("u_multi", null), { allowed: true, actorXUserId: "x_m1" }, 1);
+    sqlite.prepare("UPDATE event_staff SET custom_permission_keys_json=? WHERE id='fast-custom'").run("{invalid");
+    await check(user("u_multi", "x_m1"), staff, 1);
+    sqlite.prepare("UPDATE event_staff SET custom_permission_keys_json=? WHERE id='fast-custom'").run('["xid.link_requests"]' + " ".repeat(8192));
+    await check(user("u_multi", "x_m1"), { allowed: true, actorXUserId: "x_m1" }, 3);
+    sqlite.prepare("UPDATE event_staff SET custom_permission_keys_json=? WHERE id='fast-custom'").run('["xid.link_requests"]');
+    // 129 distinct permission projections: retain exact canonical behavior,
+    // not the selected actor from a truncated subset.
+    for (let i = 0; i < 129; i++) {
+      insert(sqlite, "events", { id: "overflow-" + i, title: "Overflow " + i });
+      insert(sqlite, "event_staff", {
+        id: "overflow-staff-" + i, event_id: "overflow-" + i, x_user_id: "x_staff",
+        display_name: "custom", permission_preset: "custom",
+        custom_permission_keys_json: JSON.stringify(["xid.link_requests", "fixture-" + i]),
+      });
+    }
+    await check(user("u_multi", "x_m1"), { allowed: true, actorXUserId: "x_m1" }, 3);
+    sqlite.exec("DELETE FROM x_user_account_links WHERE auth_user_id='u_multi' AND x_user_id='x_m1'");
+    await check(user("u_multi", "x_m1"), staff, 3);
+    assert.equal(d1.stats.batches, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SA-091 combined guard receipt enforces bounded authority, exact selection and overflow sentinel", () => {
+  const user = { id: "u_multi", role: "user", active_x_user_id: " x_m1 " };
+  const row = (id, preset = "xid_reviewer", custom = null, oversized = 0) => ({
+    x_user_id: id, permission_preset: preset, custom_permission_keys_json: custom, oversized,
+  });
+  const resolve = (rows) => resolveXIdLinkReviewAuthorityReceipt(user, JSON.stringify(rows));
+  assert.deepEqual(resolve([]), { allowed: false, actorXUserId: null });
+  assert.deepEqual(resolve([row("x_staff"), row("x_m1", "custom", '["xid.link_requests"]')]),
+    { allowed: true, actorXUserId: "x_m1" });
+  assert.deepEqual(resolve([row("x_m1", "custom", "{bad"), row("x_staff")]),
+    { allowed: true, actorXUserId: "x_staff" });
+  assert.equal(resolveXIdLinkReviewAuthorityReceipt(user, null), null);
+  assert.equal(resolve([row("x_m1", "custom", null, 1)]), null);
+  assert.equal(resolve(Array.from({ length: 129 }, () => row("x_staff"))), null);
+  for (const bad of ["{bad", "null", "{}", '[{"oversized":0}]', JSON.stringify([row("x_staff", "custom", null, 2)]),
+    JSON.stringify(Array.from({ length: 130 }, () => row("x_staff"))), " ".repeat(65537), undefined]) {
+    assert.throws(() => resolveXIdLinkReviewAuthorityReceipt(user, bad));
+  }
+});
+
+test("SA-091 combined guard aggregate overflow falls back to full canonical authority before mutation", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "session", { sessionToken: "tok_review_overflow", userId: "u_multi", expires: Date.now() + 3600000 });
+    for (let i = 0; i < 10; i++) {
+      insert(sqlite, "events", { id: "large-permission-" + i, title: "Fixture " + i });
+      insert(sqlite, "event_staff", {
+        id: "large-staff-" + i, event_id: "large-permission-" + i, x_user_id: "x_staff",
+        display_name: "Fixture", permission_preset: "custom",
+        custom_permission_keys_json: JSON.stringify(["xid.link_requests", "fixture-" + i + "a".repeat(7000)]),
+      });
+    }
+    insert(sqlite, "event_staff", { id: "chosen-x", event_id: "ev1", x_user_id: "x_m1", display_name: "Chosen", permission_preset: "xid_reviewer" });
+    insert(sqlite, "x_identity_requests", {
+      id: "overflow-request", request_type: "new_link", requested_by_auth_user_id: "u_owner",
+      requested_x_id: "candidate", status: "pending", requested_at: 10, updated_at: 10,
+    });
+    const d1 = atomicD1(sqlite);
+    const app = new Hono();
+    app.route("/api/xid", createXIdLinkRejectionHostRoutes(createXIdLinkRejectionCombinedGuard(), async () => ({
+      readEnv: () => null, readWaitUntil: () => null, readKv: () => null,
+    })));
+    const site = "https://app.flamenode.example";
+    const response = await app.request(site + "/api/xid/link-requests/overflow-request/reject", {
+      method: "POST", headers: { Origin: site, Cookie: "__Secure-authjs.session-token=tok_review_overflow", "Content-Type": "application/json" },
+      body: JSON.stringify({ reason: "fixture" }),
+    }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
+    assert.equal(response.status, 200, await response.text());
+    assert.equal(d1.stats.reads, 6, "overflow uses two canonical authority reads and independent strict actor audit");
+    assert.equal(d1.stats.batches, 1);
+    assert.equal(sqlite.prepare("SELECT actor_x_user_id FROM audit_logs WHERE target_id='overflow-request'").get().actor_x_user_id, "x_m1");
+    assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='overflow-request'").get().status, "rejected");
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SA-091 authority receipt gates raw legacy links and JSON storage before aggregation", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const user = { id: "u_multi", role: "user", active_x_user_id: "x_m1" };
+    insert(sqlite, "event_staff", {
+      id: "legacy-guard-staff", event_id: "ev2", x_user_id: "x_m1",
+      display_name: "Fixture", permission_preset: "custom", custom_permission_keys_json: '["xid.link_requests"]',
+    });
+    const raw = async () => {
+      const rows = await createXIdLinkReviewAuthorityQuery(db, user.id);
+      assert.equal(rows.length, 1);
+      return rows[0].payload;
+    };
+    const parity = async (fallback) => {
+      const payload = await raw();
+      assert.equal(payload === null, fallback);
+      const canonical = await authorizeXIdLinkRequestReview(db, user);
+      const before = d1.stats.reads;
+      assert.deepEqual(await resolveXIdLinkRequestAuthorizationCandidate(db, user),
+        { allowed: canonical.allowed, actorXUserId: canonical.actorXUserId });
+      assert.equal(d1.stats.reads - before, fallback ? 3 : 1);
+    };
+    const putCustom = (value) => sqlite.prepare("UPDATE event_staff SET custom_permission_keys_json=? WHERE id='legacy-guard-staff'").run(value);
+    await parity(false);
+    for (const bytes of [8191, 8192, 8193]) {
+      const base = '["xid.link_requests"]';
+      putCustom(base + " ".repeat(bytes - base.length));
+      await parity(bytes > 8192);
+    }
+    for (const bad of [Buffer.from('["xid.link_requests"]'), '["xid.link_requests","é"]', '["xid.link_requests"]\u0000']) {
+      putCustom(bad);
+      await parity(true);
+    }
+    putCustom('["xid.link_requests"]');
+    // Preserve legacy semantics even for identifiers the native adapter
+    // decodes differently: compare with actual canonical resolver, not a
+    // hard-coded interpretation of invalid UTF-8 or embedded NUL.
+    for (const hex of ["20786d", "786d007461696c", "786dff", "efbbbf786d"]) {
+      sqlite.exec("INSERT INTO x_users(id,x_name,approval_status) VALUES(CAST(X'" + hex + "' AS TEXT),'fixture','approved')");
+      sqlite.exec("INSERT INTO x_user_account_links(auth_user_id,x_user_id) VALUES('u_multi',CAST(X'" + hex + "' AS TEXT))");
+      await parity(true);
+      sqlite.exec("DELETE FROM x_user_account_links WHERE auth_user_id='u_multi' AND CAST(x_user_id AS BLOB)=X'" + hex + "'");
+      sqlite.exec("DELETE FROM x_users WHERE CAST(id AS BLOB)=X'" + hex + "'");
+    }
+    await parity(false);
+    assert.equal(d1.stats.batches, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SA-091 unsafe custom BLOB cannot supersede earlier combined identity/CostGuard denial", async () => {
+  for (const scenario of ["banned", "terms", "maintenance"]) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      insert(sqlite, "session", { sessionToken: "tok_legacy_gate", userId: "u_multi", expires: Date.now() + 3600000 });
+      insert(sqlite, "event_staff", {
+        id: "unsafe-custom", event_id: "ev2", x_user_id: "x_m1",
+        display_name: "Fixture", permission_preset: "custom",
+        custom_permission_keys_json: '["xid.link_requests"]',
+      });
+      sqlite.prepare("UPDATE event_staff SET custom_permission_keys_json=? WHERE id='unsafe-custom'").run(Buffer.from('["xid.link_requests"]'));
+      if (scenario === "banned") sqlite.exec("UPDATE user SET is_banned=1 WHERE id='u_multi'");
+      if (scenario === "terms") sqlite.exec("UPDATE user SET is_tos_accepted=0 WHERE id='u_multi'");
+      if (scenario === "maintenance") sqlite.exec("UPDATE system_settings SET operation_mode='maintenance' WHERE id='default'");
+      insert(sqlite, "x_identity_requests", {
+        id: "legacy-gate-request", request_type: "new_link", requested_by_auth_user_id: "u_owner",
+        requested_x_id: "candidate", status: "pending", requested_at: 10, updated_at: 10,
+      });
+      const results = [];
+      for (const combined of [false, true]) {
+        const d1 = atomicD1(sqlite);
+        const app = new Hono();
+        let wakes = 0;
+        app.route("/api/xid", createXIdLinkRejectionHostRoutes(
+          combined ? createXIdLinkRejectionCombinedGuard() : xidWriteStack(), async () => {
+            wakes++;
+            throw new Error("unexpected wake");
+          },
+        ));
+        const site = "https://app.flamenode.example";
+        const response = await app.request(site + "/api/xid/link-requests/legacy-gate-request/reject", {
+          method: "POST", headers: { Origin: site, Cookie: "__Secure-authjs.session-token=tok_legacy_gate", "Content-Type": "application/json" },
+          body: "{}",
+        }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
+        assert.equal(response.status, scenario === "maintenance" ? 503 : 403, scenario);
+        assert.equal(response.headers.get("cache-control"), "private, no-store");
+        results.push(await response.json());
+        assert.equal(d1.stats.reads, combined ? 2 : scenario === "maintenance" ? 3 : 2);
+        assert.equal(d1.stats.batches, 0);
+        assert.equal(wakes, 0);
+      }
+      assert.deepEqual(results[1], results[0], scenario + ": preserve earlier denial body");
+      assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='legacy-gate-request'").get().status, "pending");
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE target_id='legacy-gate-request'").get().n, 0);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 0);
+    } finally {
+      sqlite.close();
+    }
+  }
+});
