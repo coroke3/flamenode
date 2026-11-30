@@ -1495,7 +1495,7 @@ test("U05x-C2b shared page plan preserves per-event CAS, audit snapshots and reb
   assert.notStrictEqual(plan.audits[0].after, rows[0]);
   assert.equal(rows[0].x_user_id, undefined, "planning never mutates the pre-read row");
   const compiled = plan.mutationStatements.map(statement => statement.toSQL());
-  assert.ok(compiled[0].sql.includes("UPDATE"));
+  assert.ok(compiled[0].sql.toUpperCase().includes("UPDATE"));
   assert.ok(compiled[0].params.includes("event-a"));
   assert.ok(compiled[1].params.includes("event-b"));
   assert.throws(() => planXIdSlotBindPage(db, {
@@ -1561,7 +1561,7 @@ test("U05x-C2b page CAS failure rolls back earlier event chunks and all audit wr
   const success = setup();
   try {
     execute(success);
-    assert.deepEqual(success.prepare("SELECT id, x_user_id, version, updated_at FROM slots ORDER BY id").all(), [
+    assert.deepEqual(success.prepare("SELECT id, x_user_id, version, updated_at FROM slots ORDER BY id").all().map(row => ({ ...row })), [
       { id: "slot-a1", x_user_id: "canonical-x", version: 3, updated_at: 30 },
       { id: "slot-a2", x_user_id: "canonical-x", version: 5, updated_at: 30 },
       { id: "slot-b1", x_user_id: "canonical-x", version: 8, updated_at: 30 },
@@ -1575,9 +1575,9 @@ test("U05x-C2b page CAS failure rolls back earlier event chunks and all audit wr
     // The second event's row changes after planning. The first event's update
     // executes, then the exact expected-one assertion aborts the whole batch.
     stale.prepare("UPDATE slots SET version = version + 1 WHERE id = 'slot-b1'").run();
-    const before = stale.prepare("SELECT * FROM slots ORDER BY id").all();
+    const before = stale.prepare("SELECT * FROM slots ORDER BY id").all().map(row => ({ ...row }));
     assert.throws(() => execute(stale));
-    assert.deepEqual(stale.prepare("SELECT * FROM slots ORDER BY id").all(), before);
+    assert.deepEqual(stale.prepare("SELECT * FROM slots ORDER BY id").all().map(row => ({ ...row })), before);
     assert.equal(stale.prepare("SELECT COUNT(*) AS n FROM marker_audit").get().n, 0);
   } finally {
     stale.close();
