@@ -34,6 +34,13 @@ function auditMutationResult<T extends {ok:boolean;message?:string}>(result: Ops
 function isAuditDiffRecord(value: unknown): boolean {
   return value === null || (typeof value === "object" && !Array.isArray(value));
 }
+function validAuditDiff(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const {current,target,conflicts} = value as Record<string,unknown>;
+  return isAuditDiffRecord(current) && isAuditDiffRecord(target) &&
+    Array.isArray(conflicts) && conflicts.every(key => typeof key === "string");
+}
 async function getValidated<T>(fetchFn: OpsFetch, path: string, schema: {safeParse(v: unknown): {success:boolean;data?:T}}, signal?: AbortSignal): Promise<OpsResult<T>> {
   const read = await getJson<unknown>(fetchFn,path,signal);
   if (read.status !== "ok") return read;
@@ -80,24 +87,22 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       const body = AuditDryRunSchema.safeParse({audit_id:auditId,reason});
       if (!body.success) return {status:"ok",data:{ok:false,message:"理由を入力してください。"}};
       const result = auditMutationResult(await send<AuditLogDryRunResult>(fetchFn,"POST","/api/admin/audit/dry-run",body.data));
-      if (result.status !== "ok" || result.data.diff === undefined) return result;
-      const diff: unknown = result.data.diff;
-      if (diff === null || typeof diff !== "object" || Array.isArray(diff)) return {status:"unavailable"};
-      const {current,target,conflicts} = diff as Record<string,unknown>;
-      if (!isAuditDiffRecord(current) || !isAuditDiffRecord(target) ||
-          !Array.isArray(conflicts) || conflicts.some(key => typeof key !== "string")) {
-        return {status:"unavailable"};
-      }
-      return result;
+      return result.status === "ok" && !validAuditDiff(result.data.diff)
+        ? {status:"unavailable"} : result;
     },
     async restore(auditId,reason,confirm,force) {
       // Client-side guard supplements (never replaces) server-side restore confirmation.
       if (!reason.trim() || reason.trim().length>500 || confirm !== "RESTORE "+auditId || !auditId.trim()) {
         return {status:"ok",data:{ok:false,message:"確認テキストと理由を確認してください。"}};
       }
-      return auditMutationResult(await send<RestoreAuditResult>(fetchFn,"POST","/api/admin/audit/restore",{
+      const result = auditMutationResult(await send<RestoreAuditResult>(fetchFn,"POST","/api/admin/audit/restore",{
         audit_id:auditId,reason,confirm_text:confirm,force_overwrite:force?"1":"0",
       }));
+      if (result.status === "ok" && (!validAuditDiff(result.data.diff) ||
+          (result.data.restore_run_id !== undefined && typeof result.data.restore_run_id !== "string"))) {
+        return {status:"unavailable"};
+      }
+      return result;
     },
     async saveSettings(patch) {
       const data=AuditSettingsPatchSchema.safeParse(patch);

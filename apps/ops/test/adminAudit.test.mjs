@@ -635,6 +635,39 @@ test("MIG-0733 U02: dry-run validates nested diff without changing valid error e
   assert.deepEqual(await read({ok:false,message:42}),{status:"unavailable"});
 });
 
+test("MIG-0733 U04: restore validates provisional result fields without changing HTTP or domain outcomes",async()=>{
+  const diff={current:null,target:{title:"new"},conflicts:["title"]};
+  const invalidDiff=[null,[],"bad",false,1,{},
+    {target:null,conflicts:[]},{current:null,conflicts:[]},{current:null,target:null},
+    {...diff,current:[]},{...diff,current:1},{...diff,current:"bad"},{...diff,current:false},
+    {...diff,target:[]},{...diff,target:1},{...diff,target:"bad"},{...diff,target:false},
+    {...diff,conflicts:null},{...diff,conflicts:"title"},{...diff,conflicts:{}},
+    {...diff,conflicts:false},{...diff,conflicts:["title",1]},{...diff,conflicts:[null]}];
+  const read=(body,status=200)=>createAdminAuditApi(async()=>new Response(JSON.stringify(body),{status}))
+    .restore("aud-1","reason","RESTORE aud-1",false);
+  for(const ok of [true,false]){
+    for(const value of [null,0,true,[],{}]){
+      assert.deepEqual(await read({ok,restore_run_id:value}),{status:"unavailable"});
+    }
+    for(const value of invalidDiff){
+      assert.deepEqual(await read({ok,diff:value}),{status:"unavailable"});
+    }
+  }
+  for(const body of [{ok:true},{ok:false,message:"error"},{ok:true,restore_run_id:"run-1"},
+    {ok:true,restore_run_id:"",diff},{ok:false,restore_run_id:"failed-run",message:"conflict",diff},
+    {ok:true,diff:{current:{nested:[1,null]},target:null,conflicts:[]}},
+    {ok:true,diff:{current:JSON.parse('{"__proto__":1}'),target:{},conflicts:["", "constructor"]}}]){
+    assert.deepEqual(await read(body),{status:"ok",data:body});
+  }
+  const conflict={ok:false,message:"conflict",restore_run_id:"failed-run",diff};
+  assert.deepEqual(await read(conflict,409),{status:"ok",data:conflict});
+  assert.deepEqual(await read({ok:false,message:"denied"},403),{status:"ok",data:{ok:false,message:"denied"}});
+  assert.deepEqual(await read({ok:false,restore_run_id:0},409),{status:"unavailable"});
+  assert.deepEqual(await read({ok:true,restore_run_id:"run-1"},503),{status:"unavailable"});
+  assert.deepEqual(await read({ok:true,diff:null,restore_run_id:{}},401),{status:"anonymous"});
+  assert.deepEqual(await read({ok:false,message:42}),{status:"unavailable"});
+});
+
 test("MIG-0733 T05: non-restorable log never renders restore inputs or action",()=>{
   const api=createAdminAuditApi(async()=>{throw Error("unexpected fetch")});
   const base={auditId:"aud-1",api,unavailableMessage:null,reasonCode:null};
