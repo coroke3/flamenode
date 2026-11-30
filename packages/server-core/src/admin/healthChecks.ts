@@ -1052,9 +1052,9 @@ async function checkAuditLogsRetentionCandidates(
 }
 
 const RETENTION_DIAGNOSTIC_MAX_SAMPLES = 5;
-// A necessary raw-byte bound, not the final escaped JSON response bound.
-// This staged policy requires provider/legacy-identity and SQL review.
-const RETENTION_DIAGNOSTIC_MAX_SAMPLE_BYTES = 64 * 1024;
+// Bound JSON-quoted sample fields before returning them from D1. The 48-KiB
+// field budget leaves 16 KiB for row keys, counts, separators and provider envelope.
+const RETENTION_DIAGNOSTIC_MAX_ENCODED_SAMPLE_BYTES = 48 * 1024;
 
 /** U06 staged Hono-only retention transfer/receipt candidate; no live caller. */
 export async function runBoundedAuditRetentionCandidate(db: AnyDb): Promise<HealthCheckResult> {
@@ -1075,8 +1075,8 @@ export async function runBoundedAuditRetentionCandidate(db: AnyDb): Promise<Heal
         AND (retention_class IS NULL OR retention_class = 'normal') AND created_at < ${cutoff}
       ORDER BY created_at LIMIT ${RETENTION_DIAGNOSTIC_MAX_SAMPLES}
     ), bounds AS MATERIALIZED (
-      SELECT CASE WHEN COALESCE(SUM(length(CAST(id AS BLOB)) + length(CAST(table_name AS BLOB))), 0)
-          <= ${RETENTION_DIAGNOSTIC_MAX_SAMPLE_BYTES}
+      SELECT CASE WHEN COALESCE(SUM(length(CAST(json_quote(id) AS BLOB)) + length(CAST(json_quote(table_name) AS BLOB))), 0)
+          <= ${RETENTION_DIAGNOSTIC_MAX_ENCODED_SAMPLE_BYTES}
           AND COALESCE(MIN(typeof(id) = 'text' AND typeof(table_name) = 'text'), 1) = 1
           THEN 1 ELSE 0 END AS sample_ok
       FROM selected
@@ -1094,7 +1094,7 @@ export async function runBoundedAuditRetentionCandidate(db: AnyDb): Promise<Heal
   if (rows.length !== Math.max(1, Math.min(count, RETENTION_DIAGNOSTIC_MAX_SAMPLES))) {
     throw new Error("invalid retention diagnostic sample count");
   }
-  let remainingBytes = RETENTION_DIAGNOSTIC_MAX_SAMPLE_BYTES;
+  let remainingBytes = RETENTION_DIAGNOSTIC_MAX_ENCODED_SAMPLE_BYTES;
   const encoder = new TextEncoder();
   const samples: string[] = [];
   for (const row of rows) {
@@ -1113,7 +1113,7 @@ export async function runBoundedAuditRetentionCandidate(db: AnyDb): Promise<Heal
     }
     for (const field of [id, tableName]) {
       if (field.length > remainingBytes) throw new Error("oversized retention diagnostic identifier");
-      remainingBytes -= encoder.encode(field).byteLength;
+      remainingBytes -= encoder.encode(JSON.stringify(field)).byteLength;
       if (remainingBytes < 0) throw new Error("oversized retention diagnostic identifier");
     }
     samples.push(`${id} ${tableName}`);

@@ -2371,7 +2371,7 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("MIG-0626 U06 staged retention candidate bounds selected D1 transfer without changing ordinary receipts", async () => {
+  test("MIG-0626 U06 staged retention candidate bounds JSON-encoded selected D1 fields without changing ordinary receipts", async () => {
     const { runBoundedAuditRetentionCandidate, runHealthCheckById } = await import("@flamenode/server-core/admin/healthChecks");
     const { drizzle: d1Drizzle } = await import("drizzle-orm/d1");
     const fixture = createSqlite();
@@ -2402,16 +2402,38 @@ if (runUnderRootTsx(import.meta.url)) {
       const baseline = await measure(7);
       assert.deepEqual(baseline.samples, ["ret-0 あ", ...Array.from({ length: 4 }, (_, i) => "ret-" + (i + 1) + " seed")]);
       const update = fixture.prepare("UPDATE audit_logs SET table_name = ? WHERE id = ?");
-      const restBytes = Buffer.byteLength("ret-0") + 4 * Buffer.byteLength("ret-1seed");
-      update.run("a".repeat(64 * 1024 - restBytes), "ret-0");
-      await measure(7); // raw boundary, not a claim about escaped HTTP envelope
-      update.run("a".repeat(64 * 1024 - restBytes + 1), "ret-0");
-      const before = d1.stats.statements;
+      const encodedRestBytes = Buffer.byteLength(JSON.stringify("ret-0")) +
+        Array.from({ length: 4 }, (_, i) =>
+          Buffer.byteLength(JSON.stringify("ret-" + (i + 1))) + Buffer.byteLength(JSON.stringify("seed")),
+        ).reduce((sum, bytes) => sum + bytes, 0);
+      const encodedBudget = 48 * 1024;
+      const exact = "a".repeat(encodedBudget - encodedRestBytes - 2);
+      update.run(exact, "ret-0");
+      await measure(7); // exact JSON-encoded field-byte boundary
+      update.run(exact + "a", "ret-0");
+      let before = d1.stats.statements;
       await assert.rejects(() => runBoundedAuditRetentionCandidate(db), /retention diagnostic/);
       assert.equal(d1.stats.statements - before, 2);
       assert.equal(d1.stats.writes, 0);
+
+      // Raw control bytes are small, but their JSON representation expands to
+      // six ASCII bytes per U+0001. The SQL admission must account for that.
       update.run("seed", "ret-0");
+      const controlBudget = encodedBudget - encodedRestBytes - 2;
+      const controlCount = Math.floor(controlBudget / 6);
+      const controlRemainder = controlBudget - controlCount * 6;
+      const exactControl = "\u0001".repeat(controlCount) + "a".repeat(controlRemainder);
+      assert.equal(Buffer.byteLength(JSON.stringify(exactControl)), controlBudget);
+      assert.ok(Buffer.byteLength(exactControl) < controlBudget);
+      update.run(exactControl, "ret-0");
       await measure(7);
+      update.run(exactControl + "\u0001", "ret-0");
+      before = d1.stats.statements;
+      await assert.rejects(() => runBoundedAuditRetentionCandidate(db), /retention diagnostic/);
+      assert.equal(d1.stats.statements - before, 2);
+      assert.equal(d1.stats.writes, 0);
+
+      update.run("seed", "ret-0");
       // The byte admission must inspect only the selected five, not all matches.
       update.run("a".repeat(70_000), "ret-6");
       assert.equal((await measure(7)).samples.length, 5);
