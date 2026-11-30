@@ -5,6 +5,7 @@ import { eventStaff } from "@flamenode/db/schema";
 import {
   countOwnerRoleLinksForXUser,
   getApprovedLinkedXUserIds,
+  hasOwnerRoleLinkForXUser,
 } from "../auth/approvedX.ts";
 import { assertCondition, mutateWithAudit } from "../audit/mutate.ts";
 import type { PreloadedAuditContext } from "../audit/logger.ts";
@@ -865,11 +866,6 @@ function transferSnapshotMatches(row: EventStaffRow): SQL {
   ], sql` AND `)})`;
 }
 
-type OwnershipTransferLinkChecksQueryRow = {
-  actor_is_from: number;
-  target_operable: number | null;
-};
-
 export type OwnershipTransferPreparation = {
   eventId: string;
   fromStaffId: string;
@@ -1056,33 +1052,10 @@ export async function transferEventOwnership(args: {
     reason: args.reason,
   });
 
-  const selfConfirmationSatisfied = args.selfConfirmText?.trim() === `SELF CHANGE ${args.eventId}`;
-  const linkCheckRows = await ownershipPreparationRead(async () => {
-    const result = await args.db.all(sql`
-      WITH actor_self AS (
-        SELECT EXISTS (
-          SELECT 1
-          FROM x_user_account_links AS self_link
-          INNER JOIN x_users AS self_xu ON self_xu.id = self_link.x_user_id
-          WHERE self_link.auth_user_id = ${args.actorUserId}
-            AND self_link.x_user_id = ${from!.x_user_id}
-            AND self_xu.approval_status = 'approved'
-        ) AS is_self
-      )
-      SELECT
-        actor_self.is_self AS actor_is_from,
-        CASE
-          WHEN actor_self.is_self = 0 OR ${selfConfirmationSatisfied ? 1 : 0} = 1
-          THEN CASE WHEN ${operableOwnerXSql(to!.x_user_id)} THEN 1 ELSE 0 END
-          ELSE NULL
-        END AS target_operable
-      FROM actor_self
-    `);
-    return result as unknown as OwnershipTransferLinkChecksQueryRow[];
-  });
-  const linkCheck = linkCheckRows[0];
-  if (!linkCheck) throw new Error("ownership_transfer_link_checks_missing");
-  const actorIsFrom = linkCheck.actor_is_from === 1;
+  const linkedXIds = await getApprovedXIdsForUser(args.db, args.actorUserId);
+  const actorIsFrom = from
+    ? isActorTargetingSelf({ target: asOwnershipRow(from), linkedXIds })
+    : false;
   assertSelfChangeConfirmation({
     eventId: args.eventId,
     isSelfTarget: actorIsFrom,
@@ -1091,9 +1064,7 @@ export async function transferEventOwnership(args: {
     confirmText: actorIsFrom ? args.selfConfirmText : args.confirmText,
     reason: args.reason,
   });
-  // A NULL result is possible only when self-confirmation was required but
-  // rejected above. Treat any other missing target receipt as non-operable.
-  if (linkCheck.target_operable !== 1) throw new Error(OPERABLE_OWNER_ERROR);
+
   const now = args.now ?? Math.floor(Date.now() / 1000);
   const transferRunId = generateId("ownership-transfer");
   const afterFrom: EventStaffRow = {
@@ -1109,6 +1080,11 @@ export async function transferEventOwnership(args: {
     updated_at: now,
   };
 
+  // This read follows transfer-input and self-confirmation validation.
+  // The final atomic batch independently rechecks target operability.
+  const targetOperable = await ownershipPreparationRead(() =>
+    hasOwnerRoleLinkForXUser(args.db, afterTo.x_user_id));
+  if (!targetOperable) throw new Error(OPERABLE_OWNER_ERROR);
   const context = args.context ?? `ownership-transfer:${transferRunId}`;
   const actorEligibility = args.isSiteAdmin
     ? sql`1 = 1`
