@@ -57,7 +57,6 @@ test("SA-090/091: result DTO is closed and carries only CURRENT result fields", 
 
 import { drizzle } from "drizzle-orm/d1";
 import { prepareXIdLinkApprovalMutation } from "@flamenode/server-core/xid/linkRequestReview";
-import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
 import { createSqlite, insert } from "./support/personalHarness.mjs";
 import { atomicD1, seedChapterWorld } from "./support/chapterSeed.mjs";
 import {
