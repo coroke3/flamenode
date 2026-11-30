@@ -229,3 +229,40 @@ test("MIG-0650 U03 S3: raw inverse edges retain separate SQLite and JS normaliza
     assert.deepEqual([...result.lookupXIds].sort(), ["new_name", "old_name"]);
   } finally { f.sqlite.close(); }
 });
+
+test("MIG-0650 U03 S3: canonical submitted receipts cost one SELECT across resolver chunks", async () => {
+  for (const n of [1, 80, 81, 100]) {
+    const f = fixture();
+    try {
+      const inputs = Array.from({ length: n }, (_, i) => member("Member " + i, "x_" + i));
+      const insert = f.sqlite.prepare("INSERT INTO x_users VALUES (?, 'approved')");
+      for (const input of inputs) insert.run(input.x_user_id);
+      const before = f.sqlite.prepare("SELECT total_changes() AS n").get().n;
+      const result = await canonicalizeVideoMemberInputs(f.db, inputs);
+      assert.deepEqual(result.members, inputs);
+      assert.deepEqual(result.lookupXIds, inputs.map(m => m.x_user_id));
+      assert.equal(result.canonicalByXId.size, n);
+      assert.equal(f.queries.length, 1);
+      assert.match(f.queries[0], /^select\b/i);
+      assert.match(f.queries[0], /UNION ALL/i);
+      assert.equal(f.sqlite.prepare("SELECT total_changes() AS n").get().n, before);
+    } finally { f.sqlite.close(); }
+  }
+});
+
+test("MIG-0650 U03 S3: submitted alias snapshot does not fold away inverse reads", async () => {
+  const f = fixture();
+  try {
+    f.sqlite.exec(
+      "INSERT INTO x_users VALUES ('new_name','approved');" +
+      "INSERT INTO x_user_aliases VALUES ('new_name','old_a'), ('new_name','old_b');"
+    );
+    const alias = await canonicalizeVideoMemberInputs(f.db, [member("Alias", "old_a")]);
+    assert.deepEqual([...alias.lookupXIds].sort(), ["new_name", "old_a"]);
+    assert.equal(f.queries.length, 1);
+    f.queries.length = 0;
+    const canonical = await canonicalizeVideoMemberInputs(f.db, [member("Canonical", "new_name")]);
+    assert.deepEqual([...canonical.lookupXIds].sort(), ["new_name", "old_a", "old_b"]);
+    assert.equal(f.queries.length, 3, "initial tagged read plus two existing inverse resolver reads");
+  } finally { f.sqlite.close(); }
+});
