@@ -1107,7 +1107,20 @@ export async function transferEventOwnership(args: {
           SELECT 1 FROM x_user_account_links AS self_link
           INNER JOIN x_users AS self_xu ON self_xu.id = self_link.x_user_id
           WHERE self_link.auth_user_id = ${args.actorUserId}
-            AND self_link.x_user_id = ${from!.x_user_id}
+            -- Match CURRENT's SQLite TEXT decoder: the surfaced JS string
+            -- ends at the first NUL byte. Compare that decoded prefix, not raw
+            -- TEXT equality; BLOB identities are not text membership.
+            AND typeof(self_link.x_user_id) = 'text'
+            AND typeof(self_xu.id) = 'text'
+            AND CASE
+              WHEN instr(CAST(self_link.x_user_id AS BLOB), X'00') > 0
+              THEN substr(
+                CAST(self_link.x_user_id AS BLOB),
+                1,
+                instr(CAST(self_link.x_user_id AS BLOB), X'00') - 1
+              )
+              ELSE CAST(self_link.x_user_id AS BLOB)
+            END = CAST(${from!.x_user_id} AS BLOB)
             AND self_xu.approval_status = 'approved'
         ) = ${actorIsFrom ? 1 : 0}
         -- Recheck current actor eligibility in the same atomic batch.
