@@ -871,6 +871,133 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("RH-031: canonical video IDs are bounded before the first D1 video JSON row, including YouTube lookup", async () => {
+    const aliasArtifact = {
+      schema_version: 1,
+      generated_at: 1000,
+      video: {
+        id: "yt_pub",
+        title: "Public Video",
+        visibility_status: "public",
+        scheduled_time: 2000,
+        primary_event_id: "evt-1",
+        creator_x_user_id: "alice_x",
+        creator_display_name: "Alice",
+      },
+      public_events: [{ id: "evt-1", title: "Event One", visibility_status: "public" }],
+      public_chapters: [],
+    };
+    const invalidCases = [
+      {
+        name: "NUL-prefixed 180 KB canonical ID",
+        canary: "v".repeat(1024),
+        mutate: sqlite => sqlite.prepare('UPDATE "videos" SET "id" = ? WHERE "youtube_video_id" = ?')
+          .run("\0" + "v".repeat(180_000), "yt_pub"),
+      },
+      {
+        name: "canonical ID over the 512-byte UTF-8 boundary",
+        canary: "🚀".repeat(128),
+        mutate: sqlite => sqlite.prepare('UPDATE "videos" SET "id" = ? WHERE "youtube_video_id" = ?')
+          .run("🚀".repeat(129), "yt_pub"),
+      },
+      {
+        name: "canonical ID stored as a BLOB",
+        mutate: sqlite => sqlite.prepare('UPDATE "videos" SET "id" = CAST(? AS BLOB) WHERE "youtube_video_id" = ?')
+          .run("v_00000000-0000-4000-8000-000000000000", "yt_pub"),
+      },
+    ];
+
+    for (const scenario of invalidCases) {
+      const { env, sqlite, bucket, d1 } = setupTestEnv();
+      bucket.put("videos/yt_pub.json", JSON.stringify(aliasArtifact));
+      scenario.mutate(sqlite);
+      const originalPrepare = env.DB.prepare.bind(env.DB);
+      let inspected = 0;
+      let inspectedVideo = null;
+      let rawVideoJsonBytes = 0;
+      env.DB.prepare = sql => {
+        const stmt = originalPrepare(sql);
+        if (!sql.includes("AS video_json") || !sql.includes("AS user_json")) return stmt;
+        assert.ok(sql.includes('length(CAST(v."id" AS BLOB))'));
+        const bind = stmt.bind.bind(stmt);
+        stmt.bind = (...params) => {
+          const bound = bind(...params);
+          const first = bound.first.bind(bound);
+          bound.first = async () => {
+            const raw = await first();
+            inspected += 1;
+            rawVideoJsonBytes = Buffer.byteLength(raw.video_json, "utf8");
+            assert.ok(rawVideoJsonBytes < 16_000, scenario.name);
+            if (scenario.canary) assert.equal(raw.video_json.includes(scenario.canary), false, scenario.name);
+            inspectedVideo = JSON.parse(raw.video_json);
+            assert.equal(inspectedVideo.id, null, scenario.name);
+            assert.equal(inspectedVideo.invalid_video_id, 1, scenario.name);
+            return raw;
+          };
+          return bound;
+        };
+        return stmt;
+      };
+      const beforeWrites = d1.stats.writes;
+      const beforeBatches = d1.stats.batches;
+      d1.stats.statements = 0;
+      const response = await app.request("/api/videos/yt_pub/viewer-overlay", {
+        headers: { cookie: "authjs.session-token=tok-alice" },
+      }, env);
+      assert.equal(inspected, 1, scenario.name);
+      assert.equal(response.status, 503, scenario.name);
+      assert.equal(response.headers.get("Cache-Control"),
+        "private, no-store, no-cache, must-revalidate", scenario.name);
+      assert.equal(response.headers.get("Retry-After"), "3", scenario.name);
+      assert.deepEqual(await response.json(), { error: "viewer_overlay_unavailable" }, scenario.name);
+      assert.ok(d1.stats.statements <= 3, scenario.name);
+      assert.equal(d1.stats.writes, beforeWrites, scenario.name);
+      assert.equal(d1.stats.batches, beforeBatches, scenario.name);
+    }
+
+    {
+      const { env, sqlite, bucket, d1 } = setupTestEnv();
+      bucket.put("videos/yt_pub.json", JSON.stringify(aliasArtifact));
+      const boundary = "🚀".repeat(128);
+      sqlite.prepare('UPDATE "videos" SET "id" = ? WHERE "youtube_video_id" = ?')
+        .run(boundary, "yt_pub");
+      const originalPrepare = env.DB.prepare.bind(env.DB);
+      let inspectedVideo = null;
+      let rawVideoJsonBytes = 0;
+      env.DB.prepare = sql => {
+        const stmt = originalPrepare(sql);
+        if (!sql.includes("AS video_json") || !sql.includes("AS user_json")) return stmt;
+        const bind = stmt.bind.bind(stmt);
+        stmt.bind = (...params) => {
+          const bound = bind(...params);
+          const first = bound.first.bind(bound);
+          bound.first = async () => {
+            const raw = await first();
+            rawVideoJsonBytes = Buffer.byteLength(raw.video_json, "utf8");
+            inspectedVideo = JSON.parse(raw.video_json);
+            return raw;
+          };
+          return bound;
+        };
+        return stmt;
+      };
+      const beforeWrites = d1.stats.writes;
+      const beforeBatches = d1.stats.batches;
+      d1.stats.statements = 0;
+      const response = await app.request("/api/videos/yt_pub/viewer-overlay", {
+        headers: { cookie: "authjs.session-token=tok-alice" },
+      }, env);
+      assert.equal(response.status, 200);
+      assert.equal(inspectedVideo?.id, boundary);
+      assert.equal(inspectedVideo?.invalid_video_id, 0);
+      assert.ok(rawVideoJsonBytes < 16_000);
+      assert.equal(VideoViewerOverlayResponseSchema.safeParse(await response.json()).success, true);
+      assert.ok(d1.stats.statements <= 3);
+      assert.equal(d1.stats.writes, beforeWrites);
+      assert.equal(d1.stats.batches, beforeBatches);
+    }
+  });
+
   test("RH-031: primary and linked event IDs are bounded before the first D1 video JSON row", async () => {
     const invalidCases = [
       {
@@ -1440,8 +1567,8 @@ if (runUnderRootTsx(import.meta.url)) {
         link_role: "owner", created_at: 1000,
       });
       const inspected = inspectFirstUserProjection(env, (authJson, rawJson) => {
-        assert.ok(authJson.approved_x_ids.includes(null),
-          "SQL must insert a null sentinel instead of silently dropping a linked identity");
+        assert.equal(authJson.approved_x_ids, null,
+          "SQL must return a compact NULL sentinel instead of silently dropping a linked identity");
         assert.equal(rawJson.includes(malformedId), false);
       });
       d1.stats.statements = 0;

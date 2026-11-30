@@ -57,6 +57,30 @@ const INVALID_LINKED_X_ID_SQL = `(
   length(CAST(a."id" AS BLOB)) > ${MAX_APPROVED_X_ID_PROJECTION_BYTES}
 )`;
 
+// Canonical video IDs are generated UUIDs in new writes, but legacy TEXT
+// rows remain readable. Bound the provider projection before JSON1 creates
+// the first D1 result row, including the YouTube-ID lookup path where the
+// matched canonical videos.id is independent of the request parameter.
+const MAX_VIEWER_VIDEO_ID_CODEPOINTS = 128;
+const MAX_VIEWER_VIDEO_ID_BYTES = 512;
+const INVALID_VIDEO_ID_SQL = `(
+  typeof(v."id") != 'text' OR
+  instr(v."id", char(0)) > 0 OR
+  length(v."id") > ${MAX_VIEWER_VIDEO_ID_CODEPOINTS} OR
+  length(CAST(v."id" AS BLOB)) > ${MAX_VIEWER_VIDEO_ID_BYTES}
+)`;
+
+function isBoundedViewerVideoId(value: unknown): value is string {
+  if (typeof value !== "string" || value.includes("\0") ||
+      value.length > MAX_VIEWER_VIDEO_ID_CODEPOINTS * 2) return false;
+  let codepoints = 0;
+  for (const _ of value) {
+    if (++codepoints > MAX_VIEWER_VIDEO_ID_CODEPOINTS) return false;
+  }
+  return new TextEncoder().encode(value).byteLength <= MAX_VIEWER_VIDEO_ID_BYTES;
+}
+
+
 // The approved-X array is itself a first-statement JSON.parse input. Bound
 // its outer JSON-escaped representation before json_group_array can return
 // an oversized user_json string. The reserve covers the separately selected
@@ -582,7 +606,8 @@ export function createVideoViewerOverlayRoutes(
       const stmt1Sql = `${TERMS_REACCEPT_REQUIRED_CTE_SQL}
 SELECT 
   (SELECT json_object(
-      'id', v."id",
+      'id', CASE WHEN ${INVALID_VIDEO_ID_SQL} THEN NULL ELSE v."id" END,
+      'invalid_video_id', CASE WHEN ${INVALID_VIDEO_ID_SQL} THEN 1 ELSE 0 END,
       'primary_event_id', CASE WHEN ${INVALID_PRIMARY_EVENT_ID_SQL} THEN NULL ELSE v."primary_event_id" END,
       'invalid_primary_event_id', CASE WHEN ${INVALID_PRIMARY_EVENT_ID_SQL} THEN 1 ELSE 0 END,
       'visibility_status', v."visibility_status",
@@ -668,13 +693,20 @@ SELECT
       let matchesPublicD1Video = false;
       if (row1.video_json) {
         const videoData = JSON.parse(row1.video_json) as {
-          id: string;
+          id: string | null;
+          invalid_video_id: number;
           primary_event_id: string | null;
           invalid_primary_event_id: number;
           visibility_status: string;
           ve_json: unknown;
           staff_json: unknown;
         };
+        // The canonical ID may be much larger than the request's YouTube
+        // ID. Validate the SQL sentinel and provider-decoded value before
+        // comparing it with the public snapshot identity.
+        if (videoData.invalid_video_id !== 0 || !isBoundedViewerVideoId(videoData.id)) {
+          return c.json({ error: "viewer_overlay_unavailable" }, 503, UNAVAILABLE_HEADERS);
+        }
         if (videoData.id === detail.video.id) {
           // Invalid legacy event IDs cannot be silently omitted: they are part
           // of the event-scope authorization set. SQL bounds the raw projection
