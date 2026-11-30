@@ -2423,7 +2423,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const controlCount = Math.floor(controlBudget / 6);
       const controlRemainder = controlBudget - controlCount * 6;
       const exactControl = "\u0001".repeat(controlCount) + "a".repeat(controlRemainder);
-      assert.equal(Buffer.byteLength(JSON.stringify(exactControl)), controlBudget);
+      assert.equal(Buffer.byteLength(JSON.stringify(exactControl)), controlBudget + 2);
       assert.ok(Buffer.byteLength(exactControl) < controlBudget);
       update.run(exactControl, "ret-0");
       await measure(7);
@@ -2458,7 +2458,8 @@ if (runUnderRootTsx(import.meta.url)) {
       [[["a", "seed", "1", 1]], true],
       [[["a", "b", 2, 1], ["c", "d", 2, 1]], true],
       [Array.from({ length: 5 }, (_, i) => ["a" + i, "b", 120, 1]), true],
-      [[["a", "あ".repeat(21845), 1, 1]], true],
+      [[["a", "あ".repeat(16382) + "a", 1, 1]], true],
+      [[["a", "あ".repeat(16382) + "aa", 1, 1]], false],
       [[], false],
       [[[null, null, 0, 0]], false],
       [[["a", "b", 0, 1]], false],
