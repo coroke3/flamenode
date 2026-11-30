@@ -1001,11 +1001,12 @@ function registerTests(test, equal, runtime) {
   test("SEC-798: delayed observation before current OPEN cannot reset recovery", async () => {
     const f = make({initial:0});
     const old = f.now();
+    const oldGeneration = f.snapshot().openGeneration;
     f.tick(1000);
     f.values.set(f.openKey,"1");
     equal(await f.isOpen(),true);
     await f.hit(); await f.hit();
-    await f.miss(old);
+    await f.missWithGeneration(old, oldGeneration);
     await f.hit();
     equal(f.values.has(f.openKey),false);
     equal(f.rateViolations.length,0);
