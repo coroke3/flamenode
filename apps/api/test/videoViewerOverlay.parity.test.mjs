@@ -1022,6 +1022,111 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("RH-031: approved-X aggregate is bounded before the first D1 user JSON parse", async () => {
+    const addApprovedLinks = (sqlite, makeId) => {
+      for (let index = 0; index < 98; index += 1) {
+        const id = makeId(index);
+        insert(sqlite, "x_users", {
+          id,
+          x_name: "Aggregate " + index,
+          approval_status: "approved",
+        });
+        insert(sqlite, "x_user_account_links", {
+          auth_user_id: "u_alice",
+          x_user_id: id,
+          link_role: "owner",
+          created_at: 2000 + index,
+          updated_at: 2000 + index,
+        });
+      }
+    };
+
+    {
+      const { env, sqlite, d1 } = setupTestEnv();
+      addApprovedLinks(sqlite, index => "\u0001".repeat(125) + String(index).padStart(3, "0"));
+      const originalPrepare = env.DB.prepare.bind(env.DB);
+      let inspectedUser = null;
+      let rawUserJsonBytes = 0;
+      env.DB.prepare = sql => {
+        const stmt = originalPrepare(sql);
+        if (!sql.includes("AS video_json") || !sql.includes("AS user_json")) return stmt;
+        assert.match(sql, /approved_entries AS MATERIALIZED/);
+        assert.match(sql, /length\(CAST\(a\."id" AS BLOB\)\)/);
+        const bind = stmt.bind.bind(stmt);
+        stmt.bind = (...params) => {
+          const bound = bind(...params);
+          const first = bound.first.bind(bound);
+          bound.first = async () => {
+            const raw = await first();
+            rawUserJsonBytes = Buffer.byteLength(raw.user_json, "utf8");
+            assert.ok(rawUserJsonBytes < 4096);
+            inspectedUser = JSON.parse(raw.user_json);
+            assert.equal(inspectedUser.approved_x_ids, null);
+            return raw;
+          };
+          return bound;
+        };
+        return stmt;
+      };
+      const beforeWrites = d1.stats.writes;
+      const beforeBatches = d1.stats.batches;
+      d1.stats.statements = 0;
+      const response = await app.request("/api/videos/vid-pub/viewer-overlay", {
+        headers: { cookie: "authjs.session-token=tok-alice" },
+      }, env);
+      assert.equal(inspectedUser?.invalid_active_x_id, 0);
+      assert.ok(rawUserJsonBytes < 4096);
+      assert.equal(response.status, 503);
+      assert.equal(response.headers.get("Cache-Control"),
+        "private, no-store, no-cache, must-revalidate");
+      assert.equal(response.headers.get("Retry-After"), "3");
+      assert.deepEqual(await response.json(), { error: "viewer_overlay_unavailable" });
+      assert.ok(d1.stats.statements <= 3);
+      assert.equal(d1.stats.writes, beforeWrites);
+      assert.equal(d1.stats.batches, beforeBatches);
+    }
+
+    {
+      const { env, sqlite, d1 } = setupTestEnv();
+      addApprovedLinks(sqlite, index => "user" + String(index).padStart(11, "0"));
+      const originalPrepare = env.DB.prepare.bind(env.DB);
+      let inspectedUser = null;
+      let rawUserJsonBytes = 0;
+      env.DB.prepare = sql => {
+        const stmt = originalPrepare(sql);
+        if (!sql.includes("AS video_json") || !sql.includes("AS user_json")) return stmt;
+        const bind = stmt.bind.bind(stmt);
+        stmt.bind = (...params) => {
+          const bound = bind(...params);
+          const first = bound.first.bind(bound);
+          bound.first = async () => {
+            const raw = await first();
+            rawUserJsonBytes = Buffer.byteLength(raw.user_json, "utf8");
+            assert.ok(rawUserJsonBytes <= 64 * 1024);
+            inspectedUser = JSON.parse(raw.user_json);
+            return raw;
+          };
+          return bound;
+        };
+        return stmt;
+      };
+      const beforeWrites = d1.stats.writes;
+      const beforeBatches = d1.stats.batches;
+      d1.stats.statements = 0;
+      const response = await app.request("/api/videos/vid-pub/viewer-overlay", {
+        headers: { cookie: "authjs.session-token=tok-alice" },
+      }, env);
+      assert.equal(response.status, 200);
+      assert.equal(inspectedUser?.invalid_active_x_id, 0);
+      assert.equal(JSON.parse(inspectedUser.approved_x_ids).length, 100);
+      assert.ok(rawUserJsonBytes <= 64 * 1024);
+      assert.equal(VideoViewerOverlayResponseSchema.safeParse(await response.json()).success, true);
+      assert.ok(d1.stats.statements <= 3);
+      assert.equal(d1.stats.writes, beforeWrites);
+      assert.equal(d1.stats.batches, beforeBatches);
+    }
+  });
+
   test("Issue #709: huge required private chapter label fails before oversized JSON serialization", async () => {
     const { env, sqlite, d1 } = setupTestEnv();
     const hugeChapterLabel = "非公開チャプター".repeat(18_000);

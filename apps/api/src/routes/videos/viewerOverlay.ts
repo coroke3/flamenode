@@ -57,6 +57,74 @@ const INVALID_LINKED_X_ID_SQL = `(
   length(CAST(a."id" AS BLOB)) > ${MAX_APPROVED_X_ID_PROJECTION_BYTES}
 )`;
 
+// The approved-X array is itself a first-statement JSON.parse input. Bound
+// its outer JSON-escaped representation before json_group_array can return
+// an oversized user_json string. The reserve covers the separately selected
+// active X ID and the fixed user_json keys/flags.
+const MAX_APPROVED_X_IDS_JSON_BYTES = 52 * 1024;
+const APPROVED_X_IDS_JSON_OVERHEAD_BYTES = 4 * 1024;
+const MAX_VIEWER_FIRST_ROW_JSON_BYTES = 64 * 1024;
+
+function boundedApprovedXIdsJsonSql(): string {
+  return `(WITH approved_entries AS MATERIALIZED (
+    SELECT x."id" AS "id"
+    FROM "x_user_account_links" l
+    INNER JOIN "x_users" x ON x."id" = l."x_user_id"
+    WHERE l."auth_user_id" = u."id" AND x."approval_status" = 'approved'
+    LIMIT ${ACCOUNT_SUMMARY_MAX_X_ROWS + 1}
+  ),
+  approved_rows AS MATERIALIZED (
+    SELECT CASE WHEN ${INVALID_LINKED_X_ID_SQL} THEN NULL ELSE json_quote(a."id") END AS "item"
+    FROM approved_entries a
+  ),
+  approved_array AS MATERIALIZED (
+    SELECT coalesce(json_group_array(json("item")), '[]') AS "ids_json",
+           count(*) AS "row_count",
+           count("item") AS "valid_count"
+    FROM approved_rows
+  ),
+  approved_stats AS MATERIALIZED (
+    SELECT "ids_json", "row_count", "valid_count",
+           length(CAST(json_quote("ids_json") AS BLOB)) AS "escaped_bytes"
+    FROM approved_array
+  )
+  SELECT CASE
+    WHEN "row_count" > ${ACCOUNT_SUMMARY_MAX_X_ROWS} OR "row_count" != "valid_count" OR
+         "escaped_bytes" + ${APPROVED_X_IDS_JSON_OVERHEAD_BYTES} > ${MAX_APPROVED_X_IDS_JSON_BYTES}
+      THEN NULL
+    ELSE "ids_json"
+  END FROM approved_stats)`;
+}
+
+function isBoundedApprovedXId(value: unknown): value is string {
+  if (typeof value !== "string" || value.includes("\0") ||
+      value.length > MAX_APPROVED_X_ID_PROJECTION_CHARS * 2) return false;
+  let codepoints = 0;
+  for (const _ of value) {
+    if (++codepoints > MAX_APPROVED_X_ID_PROJECTION_CHARS) return false;
+  }
+  return new TextEncoder().encode(value).byteLength <= MAX_APPROVED_X_ID_PROJECTION_BYTES;
+}
+
+function parseBoundedApprovedXIds(value: unknown): string[] | null {
+  if (typeof value !== "string" || value.length > MAX_APPROVED_X_IDS_JSON_BYTES ||
+      new TextEncoder().encode(value).byteLength > MAX_APPROVED_X_IDS_JSON_BYTES) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!Array.isArray(parsed) || parsed.length > ACCOUNT_SUMMARY_MAX_X_ROWS ||
+        !parsed.every(isBoundedApprovedXId)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function isBoundedViewerFirstRowJson(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > MAX_VIEWER_FIRST_ROW_JSON_BYTES) return false;
+  return new TextEncoder().encodeInto(value, new Uint8Array(MAX_VIEWER_FIRST_ROW_JSON_BYTES)).read === value.length;
+}
+
+
 // Event IDs are part of the first D1 video_json row and are later used to
 // derive event-scoped chapter authorization. Bound both the primary ID and
 // each of the four selected video_events IDs before JSON construction.
@@ -533,14 +601,7 @@ SELECT
       'invalid_active_x_id', CASE
         WHEN ${INVALID_SELECTED_X_ID_SQL} THEN 1
         ELSE 0 END,
-      'approved_x_ids', (SELECT coalesce(json_group_array(
-        CASE WHEN ${INVALID_LINKED_X_ID_SQL} THEN NULL ELSE a."id" END
-      ), '[]') FROM (
-        SELECT x."id" FROM "x_user_account_links" l
-        INNER JOIN "x_users" x ON x."id" = l."x_user_id"
-        WHERE l."auth_user_id" = u."id" AND x."approval_status" = 'approved'
-        LIMIT ${ACCOUNT_SUMMARY_MAX_X_ROWS + 1}
-      ) a)
+      'approved_x_ids', ${boundedApprovedXIdsJsonSql()}
    )
    FROM "user" u
    WHERE u."id" = ?
@@ -558,12 +619,18 @@ SELECT
       }
       // CURRENT: a session whose user row is gone is signed out.
       if (!row1?.user_json) return await finalizeOverlay(emptyOverlay(publicPlaylist));
+      // These are separate JSON.parse inputs from the same D1 result row.
+      // Reject an unexpectedly large provider-decoded value before parsing it.
+      if (!isBoundedViewerFirstRowJson(row1.user_json) ||
+          (row1.video_json !== null && !isBoundedViewerFirstRowJson(row1.video_json))) {
+        return c.json({ error: "viewer_overlay_unavailable" }, 503, UNAVAILABLE_HEADERS);
+      }
 
       const userData = JSON.parse(row1.user_json) as Record<string, unknown>;
       const isTosAccepted = userData.is_tos_accepted === 1;
       const termsReacceptRequired = userData.terms_reaccept_required === 1;
       const rawActiveX = typeof userData.active_x_id === "string" ? userData.active_x_id : null;
-      const approvedXIds = parseJsonArray<string>(userData.approved_x_ids);
+      const approvedXIds = parseBoundedApprovedXIds(userData.approved_x_ids);
       // S2: cap correlated D1 JSON aggregation *before* JSON.parse and the
       // private chapter authorization projection. A null SQL sentinel means
       // a legacy linked X id was too long to include safely in the JSON.
@@ -571,10 +638,7 @@ SELECT
       // The selected active ID is an independently stored legacy TEXT field.
       // Even with <=100 bounded links it could have megabytes of data; the
       // D1 projection sends a compact invalidity marker, never that value.
-      if (userData.invalid_active_x_id === 1 ||
-          approvedXIds.length > ACCOUNT_SUMMARY_MAX_X_ROWS ||
-          approvedXIds.some((id) => typeof id !== "string" ||
-            Array.from(id).length > MAX_APPROVED_X_ID_PROJECTION_CHARS)) {
+      if (userData.invalid_active_x_id !== 0 || !approvedXIds) {
         return c.json({ error: "viewer_overlay_unavailable" }, 503, UNAVAILABLE_HEADERS);
       }
       // CURRENT resolveActiveXUserId: the D1 spelling of the matching approved X id, else the only
