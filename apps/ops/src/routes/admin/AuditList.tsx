@@ -126,16 +126,17 @@ function AuditResults({ query, data, api }: {
     </p>}
     {data.rows.length === 0 ? <p className="fn-empty-message">該当する監査ログはありません。</p>
       : query.view === "table" ? <div style={{overflowX: "auto"}}><table className="fn-table">
-        <thead><tr><th>日時</th><th>操作</th><th>対象</th><th>実行者</th><th>差分</th><th>詳細</th></tr></thead>
+        <thead><tr><th>日時</th><th>操作</th><th>対象</th><th>復元</th><th>実行者</th><th>差分</th><th>詳細</th></tr></thead>
         <tbody>{data.rows.map(row => <tr key={row.id}>
           <td>{dateLabel(row.created_at)}</td><td><OperationLabel operation={row.operation}/></td>
-          <td><AuditTarget row={row}/></td><td><ActorLabel row={row} operators={operators}/></td>
+          <td><AuditTarget row={row}/></td><td><RestoreStatusLabel status={row.restore_status}/></td>
+          <td><ActorLabel row={row} operators={operators}/></td>
           <td><AuditSummary row={row} api={api}/></td>
           <td><a href={"/admin/audit/" + encodeURIComponent(row.id)}>詳細</a></td>
         </tr>)}</tbody></table></div>
         : <div className={query.view === "cards" ? "fn-grid" : "fn-timeline"} role="list">
           {data.rows.map(row => <article key={row.id} className="fn-panel" role="listitem">
-            <p><time>{dateLabel(row.created_at)}</time> <OperationLabel operation={row.operation}/></p>
+            <p><time>{dateLabel(row.created_at)}</time> <OperationLabel operation={row.operation}/> <RestoreStatusLabel status={row.restore_status}/></p>
             <p><AuditTarget row={row}/></p>
             <p><ActorLabel row={row} operators={operators}/></p>
             <AuditSummary row={row} api={api}/>
@@ -148,6 +149,16 @@ function OperationLabel({ operation }: {operation: string}): React.ReactElement 
   const tone = operation === "DELETE" ? "danger" : operation === "CREATE" ? "accent" :
     operation === "RESTORE" ? "warning" : "soft";
   return <span className={"fn-badge fn-badge-" + tone}>{operation}</span>;
+}
+function RestoreStatusLabel({ status }: {status: string}): React.ReactElement | null {
+  // CURRENT omits not_restorable and unknown statuses. Reuse the fixed
+  // filter labels; exact array lookup cannot resolve inherited properties.
+  if (status === "not_restorable") return null;
+  const label = STATUSES.find(([key]) => key === status)?.[1];
+  if (!label) return null;
+  const tone = status === "restorable" ? "accent" : status === "failed" ? "danger" :
+    status === "expired" || status === "blocked" ? "warning" : "soft";
+  return <span className={"fn-badge fn-badge-" + tone}>{label}</span>;
 }
 function AuditTarget({ row }: { row: AuditRow }): React.ReactElement {
   return <span><strong>{row.table_name}</strong> <AuditTargetLink tableName={row.table_name}

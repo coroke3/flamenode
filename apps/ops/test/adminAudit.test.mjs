@@ -320,6 +320,48 @@ test("MIG-0733 U01: all three views retain count, identity and diff affordance; 
   assert.match(empty,/該当する監査ログはありません/);
 });
 
+test("MIG-0733 U01: restore status badges preserve CURRENT row visibility in all list views",()=>{
+  const cases=[
+    ["restorable","復元可能","accent"],
+    ["restored","復元済み","soft"],
+    ["expired","期限切れ","warning"],
+    ["blocked","競合","warning"],
+    ["failed","失敗","danger"],
+    ["not_restorable",null,null],
+    ["unknown",null,null],
+    ["RESTORABLE",null,null],
+    ...Object.getOwnPropertyNames(Object.prototype).map(status=>[status,null,null]),
+  ];
+  const rows=cases.map(([restore_status],index)=>row({id:"restore-status-"+index,restore_status}));
+  let calls=0;
+  const api={list:async()=>{calls++;return {status:"unavailable"};},
+    payload:async()=>{calls++;return {status:"unavailable"};}};
+  for(const view of ["table","timeline","cards"]){
+    const html=renderToStaticMarkup(React.createElement(AuditListContent,{
+      query:parseAuditListQuery("?view="+view),
+      state:{status:"ok",data:{...sample,rows}},api,
+    }));
+    const dom=new JSDOM(html);
+    try{
+      const document=dom.window.document;
+      if(view==="table"){
+        assert.ok([...document.querySelectorAll("thead th")].some(th=>th.textContent==="復元"));
+      }
+      assert.equal(document.querySelector('select[name="restore_status"]').options.length,7);
+      cases.forEach(([,label,tone],index)=>{
+        const link=document.querySelector('a[href="/admin/audit/restore-status-'+index+'"]');
+        assert.ok(link,view+" detail link "+index);
+        const item=link.closest(view==="table"?"tr":"article");
+        assert.ok(item,view+" row "+index);
+        const badges=[...item.querySelectorAll(".fn-badge")];
+        assert.deepEqual(badges.map(badge=>badge.textContent),label===null?["UPDATE"]:["UPDATE",label],view+" status "+cases[index][0]);
+        if(tone!==null)assert.ok(badges[1].classList.contains("fn-badge-"+tone));
+      });
+    }finally{dom.window.close();}
+  }
+  assert.equal(calls,0,"rendering status must not fetch payloads or list data");
+});
+
 test("MIG-0733 U01: no payload GET before clicking the diff; close aborts in-flight reads",async()=>{
   const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit"});
   const previous={};
