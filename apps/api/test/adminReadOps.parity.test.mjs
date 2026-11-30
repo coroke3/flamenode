@@ -2157,6 +2157,94 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0626 U06 staged retention candidate bounds selected D1 transfer without changing ordinary receipts", async () => {
+    const { runBoundedAuditRetentionCandidate, runHealthCheckById } = await import("@flamenode/server-core/admin/healthChecks");
+    const { drizzle: d1Drizzle } = await import("drizzle-orm/d1");
+    const fixture = createSqlite();
+    try {
+      seed(fixture);
+      fixture.exec("DELETE FROM audit_logs");
+      const d1 = createD1(fixture);
+      const db = d1Drizzle(d1);
+      const measure = async (count) => {
+        const before = d1.stats.statements;
+        const result = await runBoundedAuditRetentionCandidate(db);
+        assert.equal(d1.stats.statements - before, 2);
+        assert.equal(result.count, count);
+        assert.equal(result.samples.length, Math.min(count, 5));
+        assert.equal(result.status, count === 0 ? "ok" : "info");
+        assert.deepEqual(result, await runHealthCheckById(db, "audit_logs_retention_candidates"));
+        assert.equal(d1.stats.writes, 0);
+        return result;
+      };
+      await measure(0);
+      const add = (id, table_name, created_at, retention_class) => insert(fixture, "audit_logs", {
+        id, table_name, target_id: "test", operation: "UPDATE",
+        actor_user_id: "u_carol", created_at, retention_class,
+      });
+      for (let i = 0; i < 7; i++) add("ret-" + i, i === 0 ? "あ" : "seed", i + 1, "normal");
+      add("ret-restorable", "seed", 0, "restorable");
+      add("ret-recent", "seed", Math.floor(Date.now() / 1000), "normal");
+      const baseline = await measure(7);
+      assert.deepEqual(baseline.samples, ["ret-0 あ", ...Array.from({ length: 4 }, (_, i) => "ret-" + (i + 1) + " seed")]);
+      const update = fixture.prepare("UPDATE audit_logs SET table_name = ? WHERE id = ?");
+      const restBytes = Buffer.byteLength("ret-0") + 4 * Buffer.byteLength("ret-1seed");
+      update.run("a".repeat(64 * 1024 - restBytes), "ret-0");
+      await measure(7); // raw boundary, not a claim about escaped HTTP envelope
+      update.run("a".repeat(64 * 1024 - restBytes + 1), "ret-0");
+      const before = d1.stats.statements;
+      await assert.rejects(() => runBoundedAuditRetentionCandidate(db), /retention diagnostic/);
+      assert.equal(d1.stats.statements - before, 2);
+      assert.equal(d1.stats.writes, 0);
+      update.run("seed", "ret-0");
+      await measure(7);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  test("MIG-0626 U06 staged retention candidate rejects missing or contradictory decoded receipts", async () => {
+    const { runBoundedAuditRetentionCandidate } = await import("@flamenode/server-core/admin/healthChecks");
+    const keys = ["id", "table_name", "total_candidates", "sample_ok"];
+    const cases = [
+      [[[null, null, 0, 1]], true],
+      [[["a", "seed", "1", 1]], true],
+      [[["a", "b", 2, 1], ["c", "d", 2, 1]], true],
+      [Array.from({ length: 5 }, (_, i) => ["a" + i, "b", 120, 1]), true],
+      [[["a", "あ".repeat(21845), 1, 1]], true],
+      [[], false],
+      [[[null, null, 0, 0]], false],
+      [[["a", "b", 0, 1]], false],
+      [[[null, null, 1, 1]], false],
+      [[["a", "b", 2, 1]], false],
+      [[["a", "b", 2, 1], ["c", "d", 3, 1]], false],
+      [[["a", "b", 1, 0]], false],
+      [[["a", "b", "01", 1]], false],
+      [[["a", "b", "9007199254740992", 1]], false],
+      [[["a", 7, 1, 1]], false],
+      [[["a", "a".repeat(65536), 1, 1]], false],
+      [[["aa", "あ".repeat(21845), 1, 1]], false],
+    ];
+    for (const [arrays, accepted] of cases) {
+      for (const named of [false, true]) {
+        const rows = named ? arrays.map(values => Object.fromEntries(values.map((v, i) => [keys[i], v]))) : arrays;
+        let calls = 0;
+        const db = {
+          select: () => ({ from: () => ({ limit: async () => { calls++; return []; } }) }),
+          all: async () => { calls++; return rows; },
+        };
+        if (accepted) {
+          const result = await runBoundedAuditRetentionCandidate(db);
+          assert.equal(result.count, Number(arrays[0][2]));
+          assert.equal(result.samples.length, Math.min(result.count, 5));
+        } else {
+          await assert.rejects(() => runBoundedAuditRetentionCandidate(db), /retention diagnostic|diagnostic integer/);
+        }
+        assert.equal(calls, 2);
+      }
+    }
+  });
+
   test("T02 integrity: idle catalog and run=1 are read-only; per-check results match full CURRENT helper", async () => {
     const { runIntegrityChecks, INTEGRITY_CHECK_IDS } = await import(
       "@flamenode/server-core/admin/integrityChecks"

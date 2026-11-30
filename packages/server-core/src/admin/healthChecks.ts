@@ -1050,6 +1050,82 @@ async function checkAuditLogsRetentionCandidates(
   };
 }
 
+const RETENTION_DIAGNOSTIC_MAX_SAMPLES = 5;
+// A necessary raw-byte bound, not the final escaped JSON response bound.
+// This staged policy requires provider/legacy-identity and SQL review.
+const RETENTION_DIAGNOSTIC_MAX_SAMPLE_BYTES = 64 * 1024;
+
+/** U06 staged Hono-only retention transfer/receipt candidate; no live caller. */
+export async function runBoundedAuditRetentionCandidate(db: AnyDb): Promise<HealthCheckResult> {
+  const settings = await db
+    .select({ audit_normal_retention_days: systemSettings.audit_normal_retention_days })
+    .from(systemSettings)
+    .limit(1);
+  const days = Math.max(7, Number(settings[0]?.audit_normal_retention_days ?? 30) || 30);
+  const cutoff = Math.floor(Date.now() / 1000) - days * 86400;
+  const rows = await db.all(sql`
+    WITH selected AS MATERIALIZED (
+      SELECT id, table_name, created_at, COUNT(*) OVER () AS total_candidates
+      FROM ${auditLogsTable}
+      WHERE (retention_class IS NULL OR retention_class = 'normal') AND created_at < ${cutoff}
+      ORDER BY created_at LIMIT ${RETENTION_DIAGNOSTIC_MAX_SAMPLES}
+    ), bounds AS MATERIALIZED (
+      SELECT COALESCE(MAX(total_candidates), 0) AS total_candidates,
+        CASE WHEN COALESCE(SUM(length(CAST(id AS BLOB)) + length(CAST(table_name AS BLOB))), 0)
+          <= ${RETENTION_DIAGNOSTIC_MAX_SAMPLE_BYTES}
+          AND COALESCE(MIN(typeof(id) = 'text' AND typeof(table_name) = 'text'), 1) = 1
+          THEN 1 ELSE 0 END AS sample_ok
+      FROM selected
+    )
+    SELECT CASE WHEN bounds.sample_ok = 1 THEN selected.id END AS id,
+           CASE WHEN bounds.sample_ok = 1 THEN selected.table_name END AS table_name,
+           bounds.total_candidates, bounds.sample_ok
+    FROM bounds LEFT JOIN selected ON 1 = 1
+    ORDER BY selected.created_at
+  `) as unknown[];
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new Error("missing retention diagnostic receipt");
+  }
+  const count = diagnosticNonNegativeSafeInteger(readDiagnosticRowField(rows[0], 2, "total_candidates"));
+  if (rows.length !== Math.max(1, Math.min(count, RETENTION_DIAGNOSTIC_MAX_SAMPLES))) {
+    throw new Error("invalid retention diagnostic sample count");
+  }
+  let remainingBytes = RETENTION_DIAGNOSTIC_MAX_SAMPLE_BYTES;
+  const encoder = new TextEncoder();
+  const samples: string[] = [];
+  for (const row of rows) {
+    if (diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 2, "total_candidates")) !== count ||
+        diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 3, "sample_ok")) !== 1) {
+      throw new Error("invalid or oversized retention diagnostic sample");
+    }
+    const id = readDiagnosticRowField(row, 0, "id");
+    const tableName = readDiagnosticRowField(row, 1, "table_name");
+    if (count === 0) {
+      if (id !== null || tableName !== null) throw new Error("invalid empty retention diagnostic receipt");
+      continue;
+    }
+    if (typeof id !== "string" || typeof tableName !== "string") {
+      throw new Error("invalid retention diagnostic identifiers");
+    }
+    for (const field of [id, tableName]) {
+      if (field.length > remainingBytes) throw new Error("oversized retention diagnostic identifier");
+      remainingBytes -= encoder.encode(field).byteLength;
+      if (remainingBytes < 0) throw new Error("oversized retention diagnostic identifier");
+    }
+    samples.push(`${id} ${tableName}`);
+  }
+  return {
+    id: "audit_logs_retention_candidates",
+    label: "audit_logs normal retention 対象",
+    status: count === 0 ? "ok" : "info",
+    count,
+    samples,
+    note: count > 0
+      ? "normal 監査ログの削除候補です。cleanup Worker の retention 設定を確認してください。"
+      : undefined,
+  };
+}
+
 /** Explicit, non-user-controlled deep-health check catalog (CURRENT runHealthChecks order). */
 export const HEALTH_CHECK_IDS = [
   "system_settings_single_row",
