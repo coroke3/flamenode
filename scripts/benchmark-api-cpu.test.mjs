@@ -5371,6 +5371,16 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
 
   // Structurally valid receipts may still supply no actual sampled time.
   // A positive idle-only delta is evidence, and must not be rejected.
+  const negativeOnlyIdleProfile = {
+    startTime: 100, endTime: 10_100,
+    nodes: [{ id: 1, callFrame: { functionName: "(idle)" } }],
+    samples: [1],
+    timeDeltas: [-1],
+  };
+  assert.deepEqual(summarizeCpuProfile(negativeOnlyIdleProfile), { busyMs: 0, maxDeltaMs: 0 });
+  assert.throws(() => summarizeMeasuredCpuProfile(negativeOnlyIdleProfile, 100),
+    /no positive sampled time/,
+    "negative-only idle profile is structurally valid but not measurement-eligible");
   assert.deepEqual(summarizeMeasuredCpuProfile(validProfile, 100),
     { busyMs: 5, maxDeltaMs: 3, unsampledTailMs: 0, resolutionMs: 3 });
   for (const interval of [0, 1, 1000, 1_000_000]) {
@@ -5491,11 +5501,6 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
     { nodes: [{ id: 1, callFrame: null }], samples: [1], timeDeltas: [1000] },
     { nodes: [{ id: 1, callFrame: {} }], samples: [1], timeDeltas: [1000] },
     { nodes: [{ id: 1, callFrame: { functionName: 7 } }], samples: [1], timeDeltas: [1000] },
-    {
-      nodes: [{ id: 1, callFrame: { functionName: "(idle)" } }],
-      samples: [1],
-      timeDeltas: [-1],
-    },
   ];
   for (const profile of invalidProfiles) {
     const receipt = profile === null ? null : { startTime: 100, endTime: 10_100, ...profile };
