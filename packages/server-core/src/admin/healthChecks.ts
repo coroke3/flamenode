@@ -1064,14 +1064,17 @@ export async function runBoundedAuditRetentionCandidate(db: AnyDb): Promise<Heal
   const days = Math.max(7, Number(settings[0]?.audit_normal_retention_days ?? 30) || 30);
   const cutoff = Math.floor(Date.now() / 1000) - days * 86400;
   const rows = await db.all(sql`
-    WITH selected AS MATERIALIZED (
-      SELECT id, table_name, created_at, COUNT(*) OVER () AS total_candidates
-      FROM ${auditLogsTable}
+    WITH total AS MATERIALIZED (
+      SELECT COUNT(*) AS total_candidates FROM ${auditLogsTable}
       WHERE (retention_class IS NULL OR retention_class = 'normal') AND created_at < ${cutoff}
+    ), selected AS MATERIALIZED (
+      SELECT id, table_name, created_at
+      FROM total CROSS JOIN ${auditLogsTable}
+      WHERE total.total_candidates > 0
+        AND (retention_class IS NULL OR retention_class = 'normal') AND created_at < ${cutoff}
       ORDER BY created_at LIMIT ${RETENTION_DIAGNOSTIC_MAX_SAMPLES}
     ), bounds AS MATERIALIZED (
-      SELECT COALESCE(MAX(total_candidates), 0) AS total_candidates,
-        CASE WHEN COALESCE(SUM(length(CAST(id AS BLOB)) + length(CAST(table_name AS BLOB))), 0)
+      SELECT CASE WHEN COALESCE(SUM(length(CAST(id AS BLOB)) + length(CAST(table_name AS BLOB))), 0)
           <= ${RETENTION_DIAGNOSTIC_MAX_SAMPLE_BYTES}
           AND COALESCE(MIN(typeof(id) = 'text' AND typeof(table_name) = 'text'), 1) = 1
           THEN 1 ELSE 0 END AS sample_ok
@@ -1079,8 +1082,8 @@ export async function runBoundedAuditRetentionCandidate(db: AnyDb): Promise<Heal
     )
     SELECT CASE WHEN bounds.sample_ok = 1 THEN selected.id END AS id,
            CASE WHEN bounds.sample_ok = 1 THEN selected.table_name END AS table_name,
-           bounds.total_candidates, bounds.sample_ok
-    FROM bounds LEFT JOIN selected ON 1 = 1
+           total.total_candidates, bounds.sample_ok
+    FROM total CROSS JOIN bounds LEFT JOIN selected ON 1 = 1
     ORDER BY selected.created_at
   `) as unknown[];
   if (!Array.isArray(rows) || rows.length === 0) {

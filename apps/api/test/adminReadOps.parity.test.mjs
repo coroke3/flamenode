@@ -2198,6 +2198,17 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(d1.stats.writes, 0);
       update.run("seed", "ret-0");
       await measure(7);
+      // The byte admission must inspect only the selected five, not all matches.
+      update.run("a".repeat(70_000), "ret-6");
+      assert.equal((await measure(7)).samples.length, 5);
+      update.run("seed", "ret-6");
+      // Keep CURRENT created_at-only order (including ties at the LIMIT edge);
+      // no additional stable ordering key is introduced by the candidate.
+      fixture.exec("UPDATE audit_logs SET created_at=5 WHERE id IN ('ret-4','ret-5','ret-6')");
+      await measure(7);
+      // A populated table with no eligible rows must still emit a zero receipt.
+      fixture.exec("UPDATE audit_logs SET retention_class='restorable'");
+      await measure(0);
     } finally {
       fixture.close();
     }
