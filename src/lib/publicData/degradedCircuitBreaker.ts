@@ -5,7 +5,6 @@ import { getOperationModeKv } from "@/lib/operationMode/kvMirror";
 import {
   currentDegradedCircuitMinuteBucket,
   DEGRADED_CIRCUIT_CLOSE_HIT_STREAK,
-  DEGRADED_CIRCUIT_LOCAL_PROBE_MS,
   DEGRADED_CIRCUIT_MISS_THRESHOLD,
   DEGRADED_CIRCUIT_MISS_WINDOW_SEC,
   DEGRADED_CIRCUIT_OPEN_TTL_SEC,
@@ -594,7 +593,7 @@ export async function recordDegradedCircuitR2Hit(): Promise<void> {
   // closed, avoid one KV read per public request.
   if (
     !localCircuitState.open &&
-    now - localCircuitState.lastKvProbeAt < DEGRADED_CIRCUIT_LOCAL_PROBE_MS
+    shouldSkipDegradedCircuitKvProbe(localCircuitState.lastKvProbeAt, now)
   ) {
     return;
   }

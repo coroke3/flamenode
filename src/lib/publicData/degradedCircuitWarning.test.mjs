@@ -149,6 +149,33 @@ function registerTests(test, equal, runtime) {
     equal(f.values.has(f.hitKey), false);
     equal(f.snapshot().pending, 0);
   });
+  test("SEC-798: closed hit cache uses the same elapsed-time guard as admission", async () => {
+    for (const elapsed of [-60000, -30000, -1, 0, 1, 29999, 30000, 30001]) {
+      for (const present of [false, true]) {
+        const label = "elapsed=" + elapsed + ", marker=" + present;
+        const f = make();
+        equal(await f.isOpen(), false, label);
+        const before = f.reads.length;
+        f.tick(elapsed);
+        f.replaceRemoteMarker(present);
+        await f.hit();
+        const shouldProbe = elapsed < 0 || elapsed >= 30000;
+        equal(f.reads.length - before, Number(shouldProbe), label);
+        equal(f.snapshot().open, present && shouldProbe, label);
+        equal(f.writes.length, 0, label);
+        if (present && shouldProbe) {
+          await f.hit();
+          equal(f.snapshot().open, true, label);
+          await f.hit();
+          equal(f.snapshot().open, false, label);
+          equal(f.values.has(f.openKey), false, label);
+          equal(f.rateViolations.length, 0, label);
+        } else {
+          equal(f.values.has(f.openKey), present, label);
+        }
+      }
+    }
+  });
   test("SEC-798: committed miss is never recredited when marker PUT fails", async () => {
     const f = make({fault:"marker"});
     await f.miss(f.now());
