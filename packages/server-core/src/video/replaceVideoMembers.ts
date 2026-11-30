@@ -4,7 +4,7 @@
  * single atomic commit, strict audit, rebuild Queue and postcommit actions.
  */
 import { and, asc, eq, sql } from "drizzle-orm";
-import { videoChapters, videoMembers, xUsers } from "@flamenode/db/schema";
+import { videoChapters, videoMembers } from "@flamenode/db/schema";
 import type { ServerCoreDb } from "../db.ts";
 import { generateId } from "../id.ts";
 import { normalizeXId } from "@flamenode/domain/xid";
@@ -54,6 +54,56 @@ import { buildVideoMemberReplacementRows } from "./memberReplacementRows.ts";
 // Compatibility bridge (MIG-0650, D-10): shared mutation sequencing
 // retains CURRENT member-set CAS and all D1 changes() assertions.
 import { buildVideoMemberWriteMutationBatch } from "./memberWriteMutationBatch.ts";
+
+/** Carry rows and X existence use different predicates. Tag their raw rows
+ * rather than JSON-encoding them, and retain the original 201-row sentinel.
+ */
+async function readMemberCarrySnapshot(
+  db: ServerCoreDb, videoId: string, lookupXIds: string[], xIds: string[],
+) {
+  const rows = await db.select({
+    kind: sql<"carry" | "identity">`"receipt"."kind"`,
+    id: sql<string>`"receipt"."id"`,
+    video_id: sql<string>`"receipt"."video_id"`,
+    x_user_id: sql<string | null>`"receipt"."x_user_id"`,
+    name: sql<string>`"receipt"."name"`,
+    role: sql<string | null>`"receipt"."role"`,
+    comment: sql<string | null>`"receipt"."comment"`,
+    order_index: sql<number>`"receipt"."order_index"`,
+    can_edit: sql<number>`"receipt"."can_edit"`,
+    is_public_member: sql<number>`"receipt"."is_public_member"`,
+    edit_granted_by_auth_user_id: sql<string | null>`"receipt"."edit_granted_by_auth_user_id"`,
+    edit_granted_at: sql<number | null>`"receipt"."edit_granted_at"`,
+    edit_updated_at: sql<number | null>`"receipt"."edit_updated_at"`,
+  }).from(sql`(
+    SELECT 'carry' AS kind, m.id, m.video_id, m.x_user_id, m.name, m.role,
+      m.comment, m.order_index, m.can_edit, m.is_public_member,
+      m.edit_granted_by_auth_user_id, m.edit_granted_at, m.edit_updated_at
+    FROM (
+      SELECT id, video_id, x_user_id, name, role, comment, order_index, can_edit,
+        is_public_member, edit_granted_by_auth_user_id, edit_granted_at, edit_updated_at
+      FROM video_members WHERE video_id = ${videoId} AND lower(x_user_id) IN (
+        SELECT lower(CAST(value AS TEXT)) FROM json_each(${JSON.stringify(lookupXIds)})
+      ) LIMIT ${MAX_VIDEO_MEMBERS * 2 + 1}
+    ) AS m
+    UNION ALL
+    SELECT 'identity', id, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    FROM x_users WHERE lower(id) IN (
+      SELECT lower(CAST(value AS TEXT)) FROM json_each(${JSON.stringify(xIds)})
+    )
+  ) AS "receipt"`);
+  const carryRows: (typeof videoMembers.$inferSelect)[] = [];
+  const existingXIds = new Set<string>();
+  for (const { kind, ...row } of rows) {
+    if (kind === "carry") carryRows.push(row);
+    else if (kind === "identity") existingXIds.add(normalizeXId(row.id));
+    else throw new Error("video_member_carry_snapshot_invalid");
+  }
+  if (carryRows.length > MAX_VIDEO_MEMBERS * 2) {
+    throw new Error("video_member_carry_limit_exceeded");
+  }
+  return { carryRows, existingXIds };
+}
 
 export async function buildReplaceVideoMembersPlan(
   db: ServerCoreDb,
@@ -128,40 +178,12 @@ export async function buildReplaceVideoMembersPlan(
     ? canonicalized.lookupXIds
     : xIds;
 
-  const carryRows =
-    identityLookupXIds.length > 0
-      ? await db
-          .select()
-          .from(videoMembers)
-          .where(
-            and(
-              eq(videoMembers.video_id, args.videoId),
-              sql`lower(${videoMembers.x_user_id}) IN (
-                SELECT lower(CAST(value AS TEXT))
-                FROM json_each(${JSON.stringify(identityLookupXIds)})
-              )`,
-            )!,
-          )
-          .limit(MAX_VIDEO_MEMBERS * 2 + 1)
-      : [];
-  if (carryRows.length > MAX_VIDEO_MEMBERS * 2) {
-    throw new Error("video_member_carry_limit_exceeded");
-  }
+  const { carryRows, existingXIds } = identityLookupXIds.length > 0
+    ? await readMemberCarrySnapshot(db, args.videoId, identityLookupXIds, xIds)
+    : { carryRows: [], existingXIds: new Set<string>() };
 
   const { hiddenCarryRows, permissionCarryByXId } =
     selectVideoMemberPermissionCarry(carryRows, xIdSet, canonicalIdentity);
-
-  const existingXUsers =
-    xIds.length > 0
-      ? await db
-          .select({ id: xUsers.id })
-          .from(xUsers)
-          .where(sql`lower(${xUsers.id}) IN (
-            SELECT lower(CAST(value AS TEXT))
-            FROM json_each(${JSON.stringify(xIds)})
-          )`)
-      : [];
-  const existingXIds = new Set(existingXUsers.map((row) => normalizeXId(row.id)));
 
   const { newXUsers, nextMembers } = buildVideoMemberReplacementRows({
     videoId: args.videoId,

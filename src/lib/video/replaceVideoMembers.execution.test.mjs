@@ -196,7 +196,9 @@ if (runTestWithTsx(import.meta.url)) {
       (call) => call.query.includes("video_members") && call.query.includes("json_each"),
     );
     assert.equal(carryCalls.length, 1);
-    assert.equal(carryCalls[0].params.length, 3);
+    assert.equal(carryCalls[0].params.length, 4);
+    assert.match(carryCalls[0].query, /UNION ALL/i);
+    assert.match(carryCalls[0].query, /FROM x_users/i);
     for (const query of queries) {
       assert.ok(query.params.length <= 100, `bind count ${query.params.length}`);
     }
@@ -293,5 +295,28 @@ if (runTestWithTsx(import.meta.url)) {
     assert.ok(budget.totalQueryCount <= 50);
     assert.equal(budget.reservedCallerQueryCount, 18);
     sqlite.close();
+  });
+
+  test("MIG-0650 U03 S3: fused carry and identity reads retain the 201-row overflow sentinel", async () => {
+    const sqlite = createDatabase();
+    try {
+      sqlite.exec("DELETE FROM video_members; DELETE FROM video_chapters;");
+      const insert = sqlite.prepare(
+        "INSERT INTO video_members (id, video_id, x_user_id, name, order_index, can_edit, is_public_member) VALUES (?, 'video-1', 'x_0', 'Member', ?, 1, 0)",
+      );
+      for (let i = 0; i < 201; i++) insert.run("hidden-" + i, i);
+      const calls = [];
+      const before = sqlite.prepare("SELECT total_changes() AS n").get().n;
+      await assert.rejects(buildReplaceVideoMembersPlan(makeDb(sqlite, calls), {
+        videoId: "video-1",
+        members: [{ name: "Member", x_user_id: "x_0", role: "", comment: "", chapters: [] }],
+        actorUserId: "operator-1",
+      }), /video_member_carry_limit_exceeded/);
+      const fused = calls.filter(c => c.query.includes("video_members") && c.query.includes("json_each"));
+      assert.equal(fused.length, 1);
+      assert.match(fused[0].query, /UNION ALL/i);
+      assert.equal(fused[0].params.length, 4);
+      assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, before);
+    } finally { sqlite.close(); }
   });
 }
