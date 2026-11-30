@@ -3406,6 +3406,7 @@ export function createInspectorSession(socket, options = {}) {
       observedMessages.push({
         id: Number.isSafeInteger(message.id) ? message.id : null,
         method: typeof message.method === "string" ? message.method : null,
+        hasParams: Object.prototype.hasOwnProperty.call(message, "params"),
         hasResult: Object.prototype.hasOwnProperty.call(message, "result"),
         hasError: Object.prototype.hasOwnProperty.call(message, "error"),
       });
@@ -3416,7 +3417,42 @@ export function createInspectorSession(socket, options = {}) {
     if (Object.prototype.hasOwnProperty.call(message, "method")) {
       if (typeof message.method !== "string" || message.method.length === 0) {
         invalidate(new Error("inspector returned a malformed command message"), true);
+        return;
       }
+      const hasId = Object.prototype.hasOwnProperty.call(message, "id");
+      const hasParams = Object.prototype.hasOwnProperty.call(message, "params");
+      const hasResult = Object.prototype.hasOwnProperty.call(message, "result");
+      const hasError = Object.prototype.hasOwnProperty.call(message, "error");
+      if ((hasParams && (hasResult || hasError)) || (hasResult && hasError)) {
+        invalidate(new Error("inspector returned conflicting command fields"), true);
+        return;
+      }
+      if (!hasId) {
+        if (hasResult || hasError) invalidate(new Error("inspector returned an uncorrelated response"), true);
+        return; // ordinary CDP event
+      }
+      if (!Number.isSafeInteger(message.id) || message.id < 1) {
+        invalidate(new Error("inspector returned an invalid response id"), true);
+        return;
+      }
+      const entry = pending.get(message.id);
+      if (!entry || entry.method !== message.method) {
+        // A shared proxy may surface another command/response with a colliding ID.
+        // It must not settle a different method's pending command.
+        if (unmatchedResponseIds.length < 8) unmatchedResponseIds.push(message.id);
+        return;
+      }
+      if (hasParams) return; // a method-bearing request is not its own response
+      pending.delete(message.id);
+      cancel(entry.timer);
+      // Workerd's cdp.capnp models a command's Params and Result as a nested
+      // union. Empty Result structs (Profiler.enable/start/setSamplingInterval)
+      // can arrive as {id, method} with no JSON result member; the exact pending
+      // ID+method makes that empty result unambiguous on this single-client socket.
+      entry.resolve({
+        id: message.id,
+        ...(hasResult ? { result: message.result } : hasError ? { error: message.error } : { result: {} }),
+      });
       return;
     }
     if (!Object.prototype.hasOwnProperty.call(message, "id")) {
@@ -3465,12 +3501,13 @@ export function createInspectorSession(socket, options = {}) {
           const sent = sentCommands.map((item) => item.id + ":" + item.method).join(",");
           const received = observedMessages.map((item) =>
             (item.id === null ? "-" : item.id) + ":" + (item.method ?? "response") +
-            (item.hasResult ? ":result" : "") + (item.hasError ? ":error" : "")
+            (item.hasParams ? ":params" : "") + (item.hasResult ? ":result" : "") +
+            (item.hasError ? ":error" : "")
           ).join(",");
           invalidate(new Error("inspector " + method + " timed out" + unrelated +
             " (sent=" + sent + "; received=" + received + ")"), true);
         }, timeoutMs);
-        pending.set(id, { resolve, reject, timer });
+        pending.set(id, { method, resolve, reject, timer });
         try {
           socket.send(JSON.stringify({ id, method, params }), (error) => {
             if (error && pending.has(id)) invalidate(new Error("inspector " + method + " send failed"), true);
