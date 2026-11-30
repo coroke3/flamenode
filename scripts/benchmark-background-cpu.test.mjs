@@ -2023,7 +2023,9 @@ test("MIG-0610 T00b2: G18 golden distinguishes repeatability from baseline and v
     }
     return actual;
   };
-  assert.equal((await run([receipt(good), receipt(good)], true, true)).hash, expected);
+  const baseline = await run([receipt(good), receipt(good)], true, true);
+  assert.equal(baseline.hash, expected);
+  assert.deepEqual(baseline.receipts, [good, good]);
   assert.equal((await run([receipt(changed), receipt(changed)], true, false)).hash, changed.hash);
   await run([receipt(good), receipt(changed)], false, false);
   const faults = [
@@ -2130,7 +2132,19 @@ test("MIG-0610 T00b2: scheduled trigger receipts gate warmup, measured and cold 
   assert.equal(first.summary.kinds.cold.unexpectedStatus, 1);
 });
 
-function campaignFixture(only = null, g18 = only === null ? { deterministic: true, matchesBaseline: true } : null) {
+function campaignGoldenFixture() {
+  const ids = [46, 59, 6, 49, 57, 29, 28, 42, 26, 48, 54, 11, 47, 52, 12, 38, 50, 9, 2, 8]
+    .map(i => "g18-video-" + String(i).padStart(2, "0"));
+  const enqueue = { target_type: "top_nostalgic", target_id: "global", reason: "nostalgic_daily_shuffle", priority: "normal" };
+  const seed = 609, nowSec = 1760000000, selectionDay = "2025-10-09";
+  const hash = createHash("sha256").update(JSON.stringify({ seed, now: nowSec, selectionDay, isNew: true, ids, enqueue })).digest("hex");
+  assert.equal(hash, "6073f44d80fceb3e694ee68b1574b219cb07ec82942b0136ba8cbc7dc66fcc3d");
+  const result = { added: 1, hash, selectionDay, ids, enqueue };
+  return { ...result, deterministic: true, matchesBaseline: true, expectedHash: hash, runs: 2, seed, nowSec,
+    receipts: [structuredClone(result), structuredClone(result)] };
+}
+
+function campaignFixture(only = null, g18 = only === null ? campaignGoldenFixture() : null) {
   const row = ({ id, worker }) => ({ id, worker, noiseMs: 0.1, validMeasure: true, firstInvalidSample: null,
     summary: { overallMax: 1, resolutionMs: 0.1, verdict: "PASS",
       kinds: Object.fromEntries(["normal", "limit", "invalid", "cold"].map(kind => [kind,
@@ -2142,9 +2156,10 @@ function campaignFixture(only = null, g18 = only === null ? { deterministic: tru
 }
 
 test("MIG-0610 T00b2: report receipt persists before exit and full G18 must match baseline", () => {
-  const golden = { deterministic: true, matchesBaseline: true };
+  const golden = campaignGoldenFixture();
   const g18Cases = [
     [golden, true],
+    [{ deterministic: true, matchesBaseline: true }, false],
     [{ deterministic: true, matchesBaseline: false }, false],
     [{ deterministic: false, matchesBaseline: true }, false],
     [{ deterministic: true }, false],
@@ -2355,4 +2370,37 @@ test("MIG-0610: background maximum retains all four kinds independently of the s
   const cold = [{kind: "cold", cpuMs: 20, resolutionMs: 0.1, status: 200, unexpected: false}];
   assert.equal(aggregateBackgroundSamples(cold, 0.1, 0.1).overallMax, 20);
   assert.equal(aggregateBackgroundSamples(cold, 0.1, 0.1).verdict, "FAIL");
+});
+
+
+test("MIG-0610: persisted FULL campaign validates both G18 payload receipts", () => {
+  const valid = campaignFixture();
+  assert.equal(backgroundCampaignReceipt(JSON.parse(JSON.stringify(valid))), "FULL");
+  const faults = [
+    g => delete g.receipts,
+    g => g.receipts.pop(),
+    g => g.receipts.push(g.receipts[0]),
+    g => { g.receipts[1] = null; },
+    g => { g.receipts[1].hash = "f".repeat(64); },
+    g => { g.receipts[1].ids.reverse(); },
+    g => { g.ids.reverse(); },
+    g => { g.seed = 610; },
+    g => { g.nowSec++; },
+    g => { g.runs = 1; },
+    g => { g.added = 0; },
+    g => { g.receipts[1].added = 0; },
+    g => { g.expectedHash = "f".repeat(64); },
+    g => { g.receipts[0].enqueue.priority = "high"; },
+  ];
+  for (const fault of faults) {
+    const report = campaignFixture();
+    fault(report.g18);
+    const persisted = JSON.parse(JSON.stringify(report));
+    assert.equal(backgroundCampaignReceipt(persisted), "INVALID");
+    assert.equal(emitBackgroundReport(persisted, { only: null }, () => assert.fail("unexpected write"), () => {}), 2);
+    assert.ok(renderMarkdown(persisted).startsWith("Campaign receipt: INVALID "));
+  }
+  const legacy = campaignFixture(); delete legacy.campaign;
+  assert.equal(backgroundCampaignReceipt(legacy), "LEGACY");
+  assert.equal(backgroundCampaignReceipt(campaignFixture(["score-recalc"])), "PARTIAL");
 });

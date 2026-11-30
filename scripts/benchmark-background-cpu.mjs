@@ -1967,7 +1967,7 @@ export async function measureG18Golden(target) {
   // Reproducible but changed output is not the recorded T01b baseline.
   const matchesBaseline = deterministic && runs[0].hash === G18_BASELINE_HASH;
   return deterministic
-    ? { ...runs[0], runs: 2, deterministic, matchesBaseline, expectedHash: G18_BASELINE_HASH, seed: 609, nowSec: 1760000000 }
+    ? { ...runs[0], runs: 2, receipts: runs, deterministic, matchesBaseline, expectedHash: G18_BASELINE_HASH, seed: 609, nowSec: 1760000000 }
     : { deterministic, matchesBaseline, expectedHash: G18_BASELINE_HASH, runs };
 }
 
@@ -2097,6 +2097,18 @@ function backgroundReportRowVerdict(row, report) {
   return verdict;
 }
 
+// A persisted campaign needs the two validated golden payloads, not only booleans.
+// This checks internal consistency; it does not authenticate the report's origin.
+function validPersistedG18Golden(g18) {
+  return g18?.deterministic === true && g18.matchesBaseline === true &&
+    g18.runs === 2 && g18.seed === 609 && g18.nowSec === 1760000000 &&
+    g18.expectedHash === G18_BASELINE_HASH && g18.added === 1 &&
+    g18.hash === G18_BASELINE_HASH && validG18GoldenResult(g18) &&
+    Array.isArray(g18.receipts) && g18.receipts.length === 2 &&
+    g18.receipts.every(result => result?.added === 1 &&
+      result.hash === G18_BASELINE_HASH && validG18GoldenResult(result));
+}
+
 // Scope is explicit in a new report; historical reports remain diagnostic.
 // FULL/PARTIAL means complete execution evidence for that scope, not CPU PASS.
 export function backgroundCampaignReceipt(report) {
@@ -2121,7 +2133,7 @@ export function backgroundCampaignReceipt(report) {
   };
   if (!matches(report.jobs, jobs) || !matches(report.triggers, triggers)) return "INVALID";
   if (only === null) {
-    return report.g18?.deterministic === true && report.g18?.matchesBaseline === true ? "FULL" : "INVALID";
+    return validPersistedG18Golden(report.g18) ? "FULL" : "INVALID";
   }
   return report.g18 == null ? "PARTIAL" : "INVALID";
 }
