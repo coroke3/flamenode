@@ -1958,6 +1958,82 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
 
+  test("MIG-0626 U06: operational health never transfers undisplayed sample rows", async () => {
+    const fixture = createSqlite();
+    seed(fixture);
+    const endpoint = "/api/admin-read/ops/health";
+    const ids = [
+      "notification_processing_stuck", "notification_failed_volume",
+      "open_moderation_cases_overdue", "x_id_merge_pending_stale",
+    ];
+    const now = Math.floor(Date.now() / 1000);
+    try {
+      fixture.exec("DELETE FROM notification_outbox; DELETE FROM video_moderation_cases; DELETE FROM x_identity_requests");
+      // Keep all displayed identifiers short. Each remaining eligible row has
+      // an oversized identifier, so a Worker-side slice alone cannot pass.
+      for (let i = 0; i < 10; i++) {
+        const suffix = i < 5 ? "" : "-discarded-" + "x".repeat(100_000);
+        insert(fixture, "notification_outbox", {
+          id: "failure-" + i + suffix, type: "video_bulk", status: "failed",
+          recipient_user_id: "u_alice", payload_json: "{}", created_at: T0 + 10 - i,
+        });
+        insert(fixture, "notification_outbox", {
+          id: "stuck-" + i + suffix, type: "video_bulk", status: "processing",
+          recipient_user_id: "u_alice", payload_json: "{}", created_at: T0,
+          processing_started_at: now - 3600 + i,
+        });
+        insert(fixture, "video_moderation_cases", {
+          id: "overdue-" + i + suffix, video_id: "va4", case_type: "void",
+          status: "open", due_at: now - 3600 + i, created_at: T0,
+        });
+        insert(fixture, "x_identity_requests", {
+          id: "merge-" + i + suffix, request_type: "merge", status: "pending",
+          requested_by_auth_user_id: "u_alice", source_x_user_id: "alice_x",
+          target_x_user_id: "alice_y", requested_at: now - 9 * 86400 + i, updated_at: now,
+        });
+      }
+      const d1 = createD1(fixture);
+      const prepare = d1.prepare;
+      const receipts = [];
+      d1.prepare = statement => {
+        if (!statement.includes("'system_settings_single_row' AS check_id")) return prepare(statement);
+        const wrap = stmt => ({
+          ...stmt,
+          bind: (...args) => wrap(stmt.bind(...args)),
+          async all() {
+            const receipt = await stmt.all();
+            receipts.push(receipt.results);
+            return receipt;
+          },
+        });
+        return wrap(prepare(statement));
+      };
+      const result = await call(endpoint, ADMIN, { d1 });
+      assert.equal(result.status, 200, result.text);
+      assert.equal(result.stats.statements, 2);
+      assert.equal(result.stats.writes, 0);
+      assert.equal(result.headers.get("cache-control"), "private, no-store");
+      assert.equal(receipts.length, 1);
+      assert.equal(receipts[0].length, 21);
+      const prefixes = ["stuck-", "failure-", "overdue-", "merge-"];
+      for (const [index, id] of ids.entries()) {
+        const rows = receipts[0].filter(row => row.check_id === id);
+        assert.equal(rows.length, 5, id);
+        assert.deepEqual(rows.map(row => row.total_count), [10, 10, 10, 10, 10], id);
+        assert.deepEqual(rows.map(row => row.a), Array.from({ length: 5 }, (_, i) => prefixes[index] + i), id);
+        const displayed = result.body.results.find(row => row.id === id);
+        assert.equal(displayed.count, 10, id);
+        assert.equal(displayed.samples.length, 5, id);
+        assert.ok(displayed.samples.every((sample, i) => sample.startsWith(prefixes[index] + i + " ")), id);
+      }
+      assert.ok(receipts[0].every(row => [row.a, row.b, row.c].every(value =>
+        typeof value !== "string" || !value.includes("-discarded-"))));
+      assert.ok(Buffer.byteLength(result.text) <= 64 * 1024);
+    } finally {
+      fixture.close();
+    }
+  });
+
   test("MIG-0626 U06: failed-notification count and five samples use one bounded read", async () => {
     const { runHealthCheckById } = await import("@flamenode/server-core/admin/healthChecks");
     const { drizzle: d1Drizzle } = await import("drizzle-orm/d1");

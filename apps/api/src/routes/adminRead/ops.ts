@@ -306,6 +306,8 @@ adminOpsRoutes.get("/notifications", async (c) => {
 });
 
 // ---- /ops/health (health/page.tsx; src/lib/admin/healthChecks.ts runOperationalHealthChecks) ----
+// Preserve each existing ordered LIMIT 10 prefix and full window count, but return
+// only its first five displayed samples to Worker. Displayed rows still need byte admission.
 // Default view = the 5 operational checks, as ONE UNION ALL statement (session + 1; CURRENT 9 queries). A failure
 // is CURRENT's page error (Promise.all rejects): error "query_failed", no results.
 //
@@ -329,22 +331,22 @@ adminOpsRoutes.get("/health", async (c) => {
     const { results: rows } = await c.env.DB.prepare(
       `SELECT 'system_settings_single_row' AS check_id, COUNT(*) AS total_count, NULL AS a, NULL AS b, NULL AS c FROM system_settings
        UNION ALL
-       SELECT 'notification_processing_stuck', total_count, id, processing_started_at, NULL FROM (
+       SELECT 'notification_processing_stuck', total_count, id, processing_started_at, NULL FROM (SELECT * FROM (
          SELECT id, processing_started_at, COUNT(*) OVER() AS total_count FROM notification_outbox
           WHERE status = 'processing' AND processing_started_at IS NOT NULL AND processing_started_at < ?1
-          ORDER BY processing_started_at LIMIT 10)
+          ORDER BY processing_started_at LIMIT 10) LIMIT 5)
        UNION ALL
-       SELECT 'notification_failed_volume', total_count, id, type, NULL FROM (
+       SELECT 'notification_failed_volume', total_count, id, type, NULL FROM (SELECT * FROM (
          SELECT id, type, COUNT(*) OVER() AS total_count FROM notification_outbox
-          WHERE status = 'failed' ORDER BY created_at DESC LIMIT 10)
+          WHERE status = 'failed' ORDER BY created_at DESC LIMIT 10) LIMIT 5)
        UNION ALL
-       SELECT 'open_moderation_cases_overdue', total_count, id, video_id, NULL FROM (
+       SELECT 'open_moderation_cases_overdue', total_count, id, video_id, NULL FROM (SELECT * FROM (
          SELECT id, video_id, COUNT(*) OVER() AS total_count FROM video_moderation_cases
-          WHERE status = 'open' AND due_at IS NOT NULL AND due_at < ?2 ORDER BY due_at LIMIT 10)
+          WHERE status = 'open' AND due_at IS NOT NULL AND due_at < ?2 ORDER BY due_at LIMIT 10) LIMIT 5)
        UNION ALL
-       SELECT 'x_id_merge_pending_stale', total_count, id, source_x_user_id, target_x_user_id FROM (
+       SELECT 'x_id_merge_pending_stale', total_count, id, source_x_user_id, target_x_user_id FROM (SELECT * FROM (
          SELECT id, source_x_user_id, target_x_user_id, COUNT(*) OVER() AS total_count FROM x_identity_requests
-          WHERE request_type = 'merge' AND status = 'pending' AND requested_at < ?3 ORDER BY requested_at LIMIT 10)`,
+          WHERE request_type = 'merge' AND status = 'pending' AND requested_at < ?3 ORDER BY requested_at LIMIT 10) LIMIT 5)`,
     )
       .bind(now - 15 * 60, now, now - 7 * 86400)
       .all<{ check_id: string; total_count: number | null; a: string | null; b: string | number | null; c: string | null }>();
