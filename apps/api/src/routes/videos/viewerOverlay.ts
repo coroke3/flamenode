@@ -57,6 +57,93 @@ const INVALID_LINKED_X_ID_SQL = `(
   length(CAST(a."id" AS BLOB)) > ${MAX_APPROVED_X_ID_PROJECTION_BYTES}
 )`;
 
+// Event IDs are part of the first D1 video_json row and are later used to
+// derive event-scoped chapter authorization. Bound both the primary ID and
+// each of the four selected video_events IDs before JSON construction.
+// The aggregate cap accounts for json_quote() of the ve_json string as it is
+// embedded by the outer video_json object, plus the separately projected
+// primary ID and fixed JSON framing.
+const MAX_VIEWER_EVENT_ID_CODEPOINTS = 256;
+const MAX_VIEWER_EVENT_ID_BYTES = 256;
+const MAX_VIEWER_EVENT_IDS_JSON_BYTES = 8 * 1024;
+const VIEWER_EVENT_IDS_JSON_OVERHEAD_BYTES = 512;
+
+function invalidRequiredViewerEventIdSql(column: string): string {
+  return `(typeof(${column}) != 'text' OR instr(${column}, char(0)) > 0 OR
+    length(${column}) > ${MAX_VIEWER_EVENT_ID_CODEPOINTS} OR
+    length(CAST(${column} AS BLOB)) > ${MAX_VIEWER_EVENT_ID_BYTES})`;
+}
+
+function invalidNullableViewerEventIdSql(column: string): string {
+  return `(${column} IS NOT NULL AND ${invalidRequiredViewerEventIdSql(column)})`;
+}
+
+const INVALID_PRIMARY_EVENT_ID_SQL = invalidNullableViewerEventIdSql('v."primary_event_id"');
+
+function boundedViewerEventIdsJsonSql(): string {
+  const invalidEventId = invalidRequiredViewerEventIdSql('q."event_id"');
+  const invalidPrimaryId = invalidNullableViewerEventIdSql('(SELECT "id" FROM primary_id)');
+  return `(WITH primary_id AS MATERIALIZED (
+    SELECT v."primary_event_id" AS "id"
+  ),
+  event_entries AS MATERIALIZED (
+    SELECT ve."event_id" AS "event_id"
+    FROM "video_events" ve
+    WHERE ve."video_id" = v."id"
+    ORDER BY ve."event_id"
+    LIMIT 4
+  ),
+  event_rows AS MATERIALIZED (
+    SELECT CASE WHEN ${invalidEventId} THEN NULL ELSE json_quote(q."event_id") END AS "item"
+    FROM event_entries q
+  ),
+  event_array AS MATERIALIZED (
+    SELECT coalesce(json_group_array(json("item")), '[]') AS "ids_json",
+           count(*) AS "row_count",
+           count("item") AS "valid_count"
+    FROM event_rows
+  ),
+  event_stats AS MATERIALIZED (
+    SELECT "ids_json", "row_count", "valid_count",
+           length(CAST(json_quote("ids_json") AS BLOB)) +
+           CASE
+             WHEN ${invalidPrimaryId} THEN 0
+             WHEN (SELECT "id" FROM primary_id) IS NULL THEN 0
+             ELSE length(CAST(json_quote((SELECT "id" FROM primary_id)) AS BLOB))
+           END AS "escaped_bytes"
+    FROM event_array
+  )
+  SELECT CASE
+    WHEN ${invalidPrimaryId} OR "row_count" != "valid_count" OR
+         "escaped_bytes" + ${VIEWER_EVENT_IDS_JSON_OVERHEAD_BYTES} > ${MAX_VIEWER_EVENT_IDS_JSON_BYTES}
+      THEN NULL
+    ELSE "ids_json"
+  END FROM event_stats)`;
+}
+
+function isBoundedViewerEventId(value: unknown): value is string {
+  if (typeof value !== "string" || value.includes("\0") ||
+      value.length > MAX_VIEWER_EVENT_ID_CODEPOINTS * 2) return false;
+  let codepoints = 0;
+  for (const _ of value) {
+    if (++codepoints > MAX_VIEWER_EVENT_ID_CODEPOINTS) return false;
+  }
+  return new TextEncoder().encode(value).byteLength <= MAX_VIEWER_EVENT_ID_BYTES;
+}
+
+function parseBoundedViewerEventIds(value: unknown): string[] | null {
+  if (typeof value !== "string" || value.length > MAX_VIEWER_EVENT_IDS_JSON_BYTES ||
+      new TextEncoder().encode(value).byteLength > MAX_VIEWER_EVENT_IDS_JSON_BYTES) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!Array.isArray(parsed) || parsed.length > 4 || !parsed.every(isBoundedViewerEventId)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+
 // SEC #715: event_staff values are embedded in video_json's first D1 row.
 // Bound each scalar before json_object and bound the escaped aggregate before
 // the outer json_object embeds the aggregate as TEXT. A NULL sentinel is
@@ -428,9 +515,10 @@ export function createVideoViewerOverlayRoutes(
 SELECT 
   (SELECT json_object(
       'id', v."id",
-      'primary_event_id', v."primary_event_id",
+      'primary_event_id', CASE WHEN ${INVALID_PRIMARY_EVENT_ID_SQL} THEN NULL ELSE v."primary_event_id" END,
+      'invalid_primary_event_id', CASE WHEN ${INVALID_PRIMARY_EVENT_ID_SQL} THEN 1 ELSE 0 END,
       'visibility_status', v."visibility_status",
-      've_json', (SELECT coalesce(json_group_array(ve."event_id"), '[]') FROM (SELECT "event_id" FROM "video_events" WHERE "video_id" = v."id" ORDER BY "event_id" LIMIT 4) ve),
+      've_json', ${boundedViewerEventIdsJsonSql()},
       'staff_json', ${boundedViewerStaffJsonSql()}
    )
    FROM "videos" v
@@ -518,11 +606,21 @@ SELECT
         const videoData = JSON.parse(row1.video_json) as {
           id: string;
           primary_event_id: string | null;
+          invalid_primary_event_id: number;
           visibility_status: string;
           ve_json: unknown;
           staff_json: unknown;
         };
         if (videoData.id === detail.video.id) {
+          // Invalid legacy event IDs cannot be silently omitted: they are part
+          // of the event-scope authorization set. SQL bounds the raw projection
+          // before JSON construction; recheck the provider-decoded UTF-8 bytes.
+          const videoEventIds = parseBoundedViewerEventIds(videoData.ve_json);
+          if (videoData.invalid_primary_event_id !== 0 ||
+              (videoData.primary_event_id !== null && !isBoundedViewerEventId(videoData.primary_event_id)) ||
+              !videoEventIds) {
+            return c.json({ error: "viewer_overlay_unavailable" }, 503, UNAVAILABLE_HEADERS);
+          }
           // A stale R2 artifact must not grant public chapter editing after
           // the canonical D1 video has been made private.
           matchesPublicD1Video = videoData.visibility_status === "public";
@@ -535,7 +633,7 @@ SELECT
           }
           viewerCanEditChapters = canAdministerChapters(viewer.role, approvedXIds, {
             primary_event_id: videoData.primary_event_id,
-            access: parseAccessFacts(videoData.ve_json, JSON.stringify(boundedStaffRows)),
+            access: parseAccessFacts(videoEventIds, JSON.stringify(boundedStaffRows)),
           });
         }
       }

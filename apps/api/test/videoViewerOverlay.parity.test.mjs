@@ -871,6 +871,154 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("RH-031: primary and linked event IDs are bounded before the first D1 video JSON row", async () => {
+    const invalidCases = [
+      {
+        name: "primary event ID with a NUL prefix",
+        target: "primary",
+        canary: "p".repeat(1024),
+        mutate: sqlite => sqlite.prepare('UPDATE "videos" SET "primary_event_id" = ? WHERE "id" = ?')
+          .run("\0" + "p".repeat(180_000), "vid-pub"),
+      },
+      {
+        name: "primary event ID over the UTF-8 byte boundary",
+        target: "primary",
+        canary: "🚀".repeat(65),
+        mutate: sqlite => sqlite.prepare('UPDATE "videos" SET "primary_event_id" = ? WHERE "id" = ?')
+          .run("🚀".repeat(65), "vid-pub"),
+      },
+      {
+        name: "primary event ID stored as a BLOB",
+        target: "primary",
+        mutate: sqlite => sqlite.prepare('UPDATE "videos" SET "primary_event_id" = CAST(? AS BLOB) WHERE "id" = ?')
+          .run("evt-1", "vid-pub"),
+      },
+      {
+        name: "video_events ID with a NUL prefix",
+        target: "linked",
+        canary: "e".repeat(1024),
+        mutate: sqlite => sqlite.prepare('UPDATE "video_events" SET "event_id" = ? WHERE "video_id" = ? AND "event_id" = ?')
+          .run("\0" + "e".repeat(180_000), "vid-pub", "evt-1"),
+      },
+      {
+        name: "video_events ID over the UTF-8 byte boundary",
+        target: "linked",
+        canary: "🚀".repeat(65),
+        mutate: sqlite => sqlite.prepare('UPDATE "video_events" SET "event_id" = ? WHERE "video_id" = ? AND "event_id" = ?')
+          .run("🚀".repeat(65), "vid-pub", "evt-1"),
+      },
+      {
+        name: "video_events ID stored as a BLOB",
+        target: "linked",
+        mutate: sqlite => sqlite.prepare('UPDATE "video_events" SET "event_id" = CAST(? AS BLOB) WHERE "video_id" = ? AND "event_id" = ?')
+          .run("evt-1", "vid-pub", "evt-1"),
+      },
+    ];
+
+    for (const scenario of invalidCases) {
+      const { env, sqlite, d1 } = setupTestEnv();
+      scenario.mutate(sqlite);
+      const originalPrepare = env.DB.prepare.bind(env.DB);
+      let inspected = 0;
+      env.DB.prepare = sql => {
+        const stmt = originalPrepare(sql);
+        if (!sql.includes("AS video_json") || !sql.includes("AS user_json")) return stmt;
+        assert.match(sql, /event_entries AS MATERIALIZED/);
+        assert.match(sql, /length\(CAST\(q\."event_id" AS BLOB\)\)/);
+        assert.match(sql, /length\(CAST\(v\."primary_event_id" AS BLOB\)\)/);
+        const bind = stmt.bind.bind(stmt);
+        stmt.bind = (...params) => {
+          const bound = bind(...params);
+          const first = bound.first.bind(bound);
+          bound.first = async () => {
+            const raw = await first();
+            inspected += 1;
+            assert.ok(raw?.video_json, scenario.name);
+            assert.ok(Buffer.byteLength(raw.video_json, "utf8") < 16_000, scenario.name);
+            if (scenario.canary) assert.equal(raw.video_json.includes(scenario.canary), false, scenario.name);
+            const video = JSON.parse(raw.video_json);
+            if (scenario.target === "primary") {
+              assert.equal(video.primary_event_id, null, scenario.name);
+              assert.equal(video.invalid_primary_event_id, 1, scenario.name);
+            } else {
+              assert.equal(video.primary_event_id, "evt-1", scenario.name);
+              assert.equal(video.invalid_primary_event_id, 0, scenario.name);
+              assert.equal(video.ve_json, null, scenario.name);
+            }
+            return raw;
+          };
+          return bound;
+        };
+        return stmt;
+      };
+
+      const beforeWrites = d1.stats.writes;
+      const beforeBatches = d1.stats.batches;
+      d1.stats.statements = 0;
+      const response = await app.request("/api/videos/vid-pub/viewer-overlay", {
+        headers: { cookie: "authjs.session-token=tok-alice" },
+      }, env);
+      assert.equal(inspected, 1, scenario.name);
+      assert.equal(response.status, 503, scenario.name);
+      assert.equal(response.headers.get("Cache-Control"),
+        "private, no-store, no-cache, must-revalidate", scenario.name);
+      assert.equal(response.headers.get("Retry-After"), "3", scenario.name);
+      assert.deepEqual(await response.json(), { error: "viewer_overlay_unavailable" }, scenario.name);
+      assert.ok(d1.stats.statements <= 3, scenario.name);
+      assert.equal(d1.stats.writes, beforeWrites, scenario.name);
+      assert.equal(d1.stats.batches, beforeBatches, scenario.name);
+    }
+  });
+
+  test("RH-031: primary and linked event IDs preserve the 256-byte UTF-8 boundary", async () => {
+    const boundary = "🚀".repeat(64);
+    for (const target of ["primary", "linked"]) {
+      const { env, sqlite, d1 } = setupTestEnv();
+      if (target === "primary") {
+        sqlite.prepare('UPDATE "videos" SET "primary_event_id" = ? WHERE "id" = ?')
+          .run(boundary, "vid-pub");
+      } else {
+        sqlite.prepare('UPDATE "video_events" SET "event_id" = ? WHERE "video_id" = ? AND "event_id" = ?')
+          .run(boundary, "vid-pub", "evt-1");
+      }
+      const originalPrepare = env.DB.prepare.bind(env.DB);
+      let inspectedVideo = null;
+      env.DB.prepare = sql => {
+        const stmt = originalPrepare(sql);
+        if (!sql.includes("AS video_json") || !sql.includes("AS user_json")) return stmt;
+        const bind = stmt.bind.bind(stmt);
+        stmt.bind = (...params) => {
+          const bound = bind(...params);
+          const first = bound.first.bind(bound);
+          bound.first = async () => {
+            const raw = await first();
+            inspectedVideo = JSON.parse(raw.video_json);
+            return raw;
+          };
+          return bound;
+        };
+        return stmt;
+      };
+      const beforeWrites = d1.stats.writes;
+      const beforeBatches = d1.stats.batches;
+      d1.stats.statements = 0;
+      const response = await app.request("/api/videos/vid-pub/viewer-overlay", {
+        headers: { cookie: "authjs.session-token=tok-alice" },
+      }, env);
+      assert.equal(response.status, 200, target);
+      assert.equal(inspectedVideo?.invalid_primary_event_id, 0, target);
+      if (target === "primary") {
+        assert.equal(inspectedVideo.primary_event_id, boundary);
+      } else {
+        assert.deepEqual(JSON.parse(inspectedVideo.ve_json), ["evt-1", boundary]);
+      }
+      assert.equal(VideoViewerOverlayResponseSchema.safeParse(await response.json()).success, true, target);
+      assert.ok(d1.stats.statements <= 3, target);
+      assert.equal(d1.stats.writes, beforeWrites, target);
+      assert.equal(d1.stats.batches, beforeBatches, target);
+    }
+  });
+
   test("Issue #709: huge required private chapter label fails before oversized JSON serialization", async () => {
     const { env, sqlite, d1 } = setupTestEnv();
     const hugeChapterLabel = "非公開チャプター".repeat(18_000);
