@@ -166,3 +166,66 @@ test("MIG-0650 U03d-2i: shared resolver drives CURRENT Next, retaining CAS", asy
   assert.doesNotMatch(legacy, /function isUnsafeXUserResolution/);
   assert.doesNotMatch(legacy, /async function canonicalizeMemberInputs/);
 });
+
+test("MIG-0650 U03 S3: inverse carry edges use submitted IDs, not resolved IDs", async () => {
+  const f = fixture();
+  try {
+    f.sqlite.exec(
+      "INSERT INTO x_users VALUES ('new_name','approved');" +
+      "INSERT INTO x_user_aliases VALUES ('new_name','old_a'), ('new_name','old_b');"
+    );
+    const before = f.sqlite.prepare("SELECT total_changes() AS n").get().n;
+    const alias = await canonicalizeVideoMemberInputs(f.db, [member("Alias", "@OLD_A")]);
+    const canonical = await canonicalizeVideoMemberInputs(f.db, [member("Canonical", "new_name")]);
+    assert.equal(alias.members[0].x_user_id, "new_name");
+    assert.equal(canonical.members[0].x_user_id, "new_name");
+    assert.deepEqual([...alias.lookupXIds].sort(), ["new_name", "old_a"]);
+    assert.deepEqual([...canonical.lookupXIds].sort(), ["new_name", "old_a", "old_b"]);
+    assert.equal(alias.canonicalByXId.has("old_b"), false);
+    assert.equal(canonical.canonicalByXId.get("old_b"), "new_name");
+    assert.equal(f.sqlite.prepare("SELECT total_changes() AS n").get().n, before);
+  } finally { f.sqlite.close(); }
+});
+
+test("MIG-0650 U03 S3: an ambiguous sibling edge rejects only when selected", async () => {
+  const f = fixture();
+  try {
+    f.sqlite.exec(
+      "INSERT INTO x_users VALUES ('new_name','approved'), ('other','approved'), ('old_a','rejected');" +
+      "INSERT INTO x_user_aliases VALUES ('new_name','old_a'), ('new_name','old_b'), ('other','old_b');"
+    );
+    const before = f.sqlite.prepare("SELECT total_changes() AS n").get().n;
+    const result = await canonicalizeVideoMemberInputs(f.db, [member("Alias", "old_a")]);
+    assert.equal(result.members[0].x_user_id, "new_name");
+    assert.deepEqual([...result.lookupXIds].sort(), ["new_name", "old_a"]);
+    assert.equal(result.canonicalByXId.has("old_b"), false);
+    await assert.rejects(canonicalizeVideoMemberInputs(f.db, [member("Canonical", "new_name")]),
+      /video_member_alias_resolution_invalid/);
+    await assert.rejects(canonicalizeVideoMemberInputs(f.db, [member("Ambiguous", "old_b")]),
+      /video_member_x_user_resolution_invalid/);
+    assert.equal(f.sqlite.prepare("SELECT total_changes() AS n").get().n, before);
+  } finally { f.sqlite.close(); }
+});
+
+test("MIG-0650 U03 S3: raw inverse edges retain separate SQLite and JS normalization", async () => {
+  // The SQL edge filter and JS normalizeXId are intentionally not interchangeable.
+  for (const raw of ["@ old_name", "\told_name", "\nold_name", "\u00a0old_name", "\u3000old_name", "\u212Aey"]) {
+    const f = fixture();
+    try {
+      f.sqlite.exec("INSERT INTO x_users VALUES ('new_name','approved');");
+      f.sqlite.prepare("INSERT INTO x_user_aliases VALUES (?, ?)").run("new_name", raw);
+      const before = f.sqlite.prepare("SELECT total_changes() AS n").get().n;
+      await assert.rejects(canonicalizeVideoMemberInputs(f.db, [member("Canonical", "new_name")]),
+        /video_member_alias_resolution_invalid/, JSON.stringify(raw));
+      assert.equal(f.sqlite.prepare("SELECT total_changes() AS n").get().n, before);
+    } finally { f.sqlite.close(); }
+  }
+  const f = fixture();
+  try {
+    f.sqlite.exec("INSERT INTO x_users VALUES ('new_name','approved');");
+    f.sqlite.prepare("INSERT INTO x_user_aliases VALUES (?, ?)").run("new_name", " @OLD_NAME ");
+    const result = await canonicalizeVideoMemberInputs(f.db, [member("Canonical", "new_name")]);
+    assert.equal(result.members[0].x_user_id, "new_name");
+    assert.deepEqual([...result.lookupXIds].sort(), ["new_name", "old_name"]);
+  } finally { f.sqlite.close(); }
+});
