@@ -702,6 +702,30 @@ test("MIG-0733: diff displays field labels, added/removed/changed and malformed 
   assert.match(html,/old/);assert.match(html,/new/);
 });
 
+test("MIG-0733: legacy table/status and diff keys never resolve inherited object properties",()=>{
+  const api=createAdminAuditApi(async()=>{throw Error("unexpected fetch")});
+  const inherited=Object.getOwnPropertyNames(Object.prototype);
+  for(const key of [...inherited,"unknown","toString ","__proto__ "]) {
+    const data={...detailFixture,row:{...detailFixture.row,table_name:key,restore_status:key}};
+    const html=renderToStaticMarkup(React.createElement(AuditDetailContent,{
+      id:data.row.id,api,state:{status:"ok",data},
+    }));
+    assert.ok(html.includes(key),key);
+    assert.doesNotMatch(html,/詳細ページ|>開く<|確認テキスト:|リストア実行/,key);
+    const before=JSON.stringify({[key]:1}),after=JSON.stringify({[key]:2});
+    for(const [b,a,kind] of [["{}",after,"added"],[before,"{}","removed"],[before,after,"changed"]]) {
+      const diff=parseAuditChanges(b,a);
+      assert.equal(diff.valid,true,key);
+      assert.equal(diff.changes.length,1,key);
+      assert.equal(diff.changes[0].key,key);
+      assert.equal(diff.changes[0].label,key);
+      assert.equal(diff.changes[0].kind,kind);
+      const rendered=renderToStaticMarkup(React.createElement(AuditDiffGrid,{before:b,after:a}));
+      assert.ok(rendered.includes(key),key);
+    }
+  }
+});
+
 test("MIG-0733: CURRENT target links preserve admin/public routes and unknown table fallback",()=>{
   assert.deepEqual(auditTargetLinks("events","a/b"),{
     adminHref:"/manage/events/a%2Fb/edit",publicHref:"/event/a%2Fb",

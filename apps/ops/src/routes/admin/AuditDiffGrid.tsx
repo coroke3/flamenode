@@ -35,7 +35,7 @@ export function parseAuditChanges(before:string|null,after:string|null):{valid:b
     const had=Object.hasOwn(b.value,key),has=Object.hasOwn(a.value,key);
     const bv=had?b.value[key]:undefined,av=has?a.value[key]:undefined;
     if(had===has&&JSON.stringify(bv)===JSON.stringify(av))continue;
-    changes.push({key,label:LABELS[key]??key,kind:!had?"added":!has?"removed":"changed",
+    changes.push({key,label:Object.hasOwn(LABELS,key)?LABELS[key]??key:key,kind:!had?"added":!has?"removed":"changed",
       before:print(bv),after:print(av),important:IMPORTANT.has(key)});
   }
   return {valid:true,changes};

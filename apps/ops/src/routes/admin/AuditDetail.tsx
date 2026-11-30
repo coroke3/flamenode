@@ -90,7 +90,8 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
       }).catch(()=>finish({status:"error"}));
     return ()=>controller.abort();
   },[api,id,detail]);
-  const targetLink=TARGET_LINKS[row.table_name]?.(row.target_id);
+  const targetLink=Object.hasOwn(TARGET_LINKS,row.table_name)
+    ? TARGET_LINKS[row.table_name]?.(row.target_id) : undefined;
   const historyHref="/admin/audit?table="+encodeURIComponent(row.table_name)+"&record="+encodeURIComponent(row.target_id);
   const changedKeys=jsonKeys(row.changed_keys_json);
   return <>
@@ -111,7 +112,8 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
         href={"/admin/users/"+encodeURIComponent(row.actor_user_id)}/>
       {row.context&&<Meta label="コンテキスト" value={row.context}/>}
       {row.reason&&<Meta label="理由" value={row.reason}/>}
-      <Meta label="復元ステータス" value={STATUS_LABELS[row.restore_status]||row.restore_status}/>
+      <Meta label="復元ステータス" value={Object.hasOwn(STATUS_LABELS,row.restore_status)
+        ? STATUS_LABELS[row.restore_status]||row.restore_status : row.restore_status}/>
       {row.restore_unavailable_message&&<Meta label="復元不可理由" value={row.restore_unavailable_message}/>}
       {row.restore_unavailable_reason_code&&<Meta label="理由コード" value={row.restore_unavailable_reason_code}/>}
       <Meta label="復元戦略" value={row.restore_strategy}/>
