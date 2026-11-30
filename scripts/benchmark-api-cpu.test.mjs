@@ -3977,6 +3977,79 @@ test("MIG-0804: opt-in replay clock captures native Date construction and restor
   scope.assertIdle();
 });
 
+test("MIG-0639: escaped UUID and Date.now hooks cannot consume a retired request trace", async () => {
+  const nativeDate = globalThis.Date;
+  const originalUUID = crypto.randomUUID;
+  const originalNow = nativeDate.now;
+  const uuidDescriptor = Object.getOwnPropertyDescriptor(crypto, "randomUUID");
+  const nowDescriptor = Object.getOwnPropertyDescriptor(nativeDate, "now");
+  const dateDescriptor = Object.getOwnPropertyDescriptor(globalThis, "Date");
+  let nativeCalls = 0;
+  const spyUUID = function (...args) {
+    nativeCalls++;
+    return Reflect.apply(originalUUID, this, args);
+  };
+  const spyNow = function (...args) {
+    nativeCalls++;
+    return Reflect.apply(originalNow, this, args);
+  };
+  try {
+    Object.defineProperty(crypto, "randomUUID", { configurable: true, writable: true, value: spyUUID });
+    Object.defineProperty(nativeDate, "now", { ...nowDescriptor, value: spyNow });
+    for (const operation of ["uuid", "now"]) {
+      for (const captureDate of [false, true]) {
+        const scope = createReplayInputScope();
+        const old = [], current = [];
+        let retiredInvalid = false, currentInvalid = false, nativeInvalid = false, escaped;
+        const hook = () => operation === "uuid" ? crypto.randomUUID : globalThis.Date.now;
+        const invoke = fn => Reflect.apply(fn, operation === "uuid" ? crypto : globalThis.Date, []);
+        const first = operation === "uuid" ? "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" : 111;
+        const second = operation === "uuid" ? "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" : 222;
+        const kindExpected = operation === "uuid" ? "input.randomUUID" : "input.Date.now";
+        const startingCalls = nativeCalls;
+        await scope.run((kind,args,actual) => { old.push({kind,args,actual}); return first; },
+          () => { retiredInvalid = true; }, async () => {
+            escaped = hook();
+            assert.equal(invoke(escaped), first);
+          }, captureDate);
+        assert.equal(old.length, 1);
+        assert.equal(old[0].kind, kindExpected);
+        assert.equal(nativeCalls, startingCalls + 1, "valid hook still calls native");
+        assert.throws(() => invoke(escaped), /expired replay input scope/);
+        assert.equal(nativeCalls, startingCalls + 1);
+        await scope.run((kind,args,actual) => { current.push({kind,args,actual}); return second; },
+          () => { currentInvalid = true; }, async () => {
+            assert.throws(() => invoke(escaped), /expired replay input scope/);
+            assert.equal(nativeCalls, startingCalls + 1);
+            assert.equal(invoke(hook()), second);
+          }, captureDate);
+        assert.equal(currentInvalid, true, "caught stale use invalidates current evidence");
+        assert.equal(current.length, 1);
+        assert.equal(current[0].kind, kindExpected);
+        assert.equal(nativeCalls, startingCalls + 2);
+        await assert.rejects(() => scope.run(null, () => { nativeInvalid = true; }, async () => {
+          assert.throws(() => invoke(escaped), /expired replay input scope/);
+        }), /concurrent replay input scope/);
+        assert.equal(nativeInvalid, true);
+        assert.equal(nativeCalls, startingCalls + 2, "expired hooks never call native");
+        assert.equal(retiredInvalid, false, "retired receipt is not mutated");
+        assert.equal(old.length, 1);
+        assert.equal(globalThis.Date, nativeDate);
+        assert.equal(nativeDate.now, spyNow);
+        assert.equal(crypto.randomUUID, spyUUID);
+        assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, "Date"), dateDescriptor);
+        scope.assertIdle();
+      }
+    }
+  } finally {
+    Object.defineProperty(nativeDate, "now", nowDescriptor);
+    if (uuidDescriptor) Object.defineProperty(crypto, "randomUUID", uuidDescriptor);
+    else Reflect.deleteProperty(crypto, "randomUUID");
+  }
+  assert.equal(crypto.randomUUID, originalUUID);
+  assert.equal(nativeDate.now, originalNow);
+});
+
 test("MIG-0804: escaped opt-in Date hooks cannot consume a retired request trace", async () => {
   const native=globalThis.Date, now=native.now, uuid=crypto.randomUUID;
   const descriptor=Object.getOwnPropertyDescriptor(globalThis,"Date");

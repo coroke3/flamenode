@@ -2171,6 +2171,11 @@ export function createReplayInputScope() {
       let failed = false;
       const fail = () => { failed = true; invalidate(); };
       const wrap = (kind, native) => function (...args) {
+        // A captured UUID/now hook must not consume a retired request trace.
+        if (active !== fail) {
+          if (active) active();
+          throw new Error("bench expired replay input scope");
+        }
         try {
           const actual = validate(kind, Reflect.apply(native, this, args));
           return validate(kind, visit(kind, args, actual));
