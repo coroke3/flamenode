@@ -1117,3 +1117,49 @@ test("MIG-0733 U04: repeated restore form submits do not duplicate an in-flight 
     dom.window.close();
   }
 });
+
+
+test("MIG-0733 U03: repeated settings form submits do not duplicate an in-flight save", async () => {
+  const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit/settings"});
+  const globals=Object.fromEntries(["window","document","navigator","HTMLElement","HTMLInputElement","Node","Event"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT=true;
+  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  let root;
+  try {
+    for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
+    const target=document.createElement("div");document.body.append(target);root=createRoot(target);
+    const calls=[],pending=[];let refreshed=0;
+    const api={saveSettings:values=>{calls.push({...values});return new Promise((resolve,reject)=>pending.push({resolve,reject}));}};
+    await React.act(async()=>root.render(React.createElement(AuditSettingsForm,{initial:settingsFixture,api,onSaved:()=>{refreshed++;}})));
+    const form=target.querySelector("form");
+    const button=form.querySelector("button");
+    const submit=()=>form.dispatchEvent(new dom.window.Event("submit",{bubbles:true,cancelable:true}));
+    assert.equal(button.disabled,false);
+    for(const outcome of ["reject","anonymous","business","unavailable","success"]){
+      const before=calls.length;
+      await React.act(async()=>{submit();submit();});
+      assert.equal(calls.length,before+1,outcome+" same-render duplicate");
+      assert.deepEqual(calls.at(-1),settingsFixture);
+      assert.equal(button.disabled,true);
+      await React.act(async()=>submit());
+      assert.equal(calls.length,before+1,outcome+" committed busy duplicate");
+      await React.act(async()=>{
+        if(outcome==="reject")pending.at(-1).reject(new Error("synthetic"));
+        else if(outcome==="business")pending.at(-1).resolve({status:"ok",data:{ok:false,message:"business failure"}});
+        else if(outcome==="success")pending.at(-1).resolve({status:"ok",data:{ok:true}});
+        else pending.at(-1).resolve({status:outcome});
+      });
+      assert.equal(button.disabled,false);
+      assert.equal(refreshed,outcome==="success"?1:0);
+      if(outcome==="anonymous")assert.match(target.textContent,/セッションが期限切れ/);
+      else if(outcome==="business")assert.match(target.textContent,/business failure/);
+      else if(outcome==="success")assert.match(target.textContent,/保存しました/);
+      else assert.match(target.textContent,/設定の更新に失敗しました/);
+    }
+    assert.equal(calls.length,5);
+  } finally {
+    if(root)await React.act(async()=>root.unmount());
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
+});

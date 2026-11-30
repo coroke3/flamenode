@@ -50,19 +50,21 @@ export function AuditSettingsContent({state,api,refresh,readOnly=true}:{
 export function AuditSettingsForm({initial,api,onSaved}:{initial:Settings;api:AuditAuditApi;onSaved:()=>void}):React.ReactElement {
   const [values,setValues]=React.useState<Settings>(initial);
   const [loading,setLoading]=React.useState(false);
+  const saveInFlight=React.useRef(false);
   const [result,setResult]=React.useState<{ok:boolean;message?:string}|null>(null);
   const [error,setError]=React.useState("");
   const shortened=retentionShortened(initial,values);
   async function save(e:React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if(loading||!validAuditSettings(values))return;
+    if(loading||saveInFlight.current||!validAuditSettings(values))return;
+    saveInFlight.current=true;
     setLoading(true);setResult(null);setError("");
     try{
       const response=await api.saveSettings(values);
       if(response.status!=="ok")setError(response.status==="anonymous"?"セッションが期限切れです。":"設定の更新に失敗しました。");
       else{setResult(response.data);if(response.data.ok)onSaved();}
     }catch{setError("設定の更新に失敗しました。");}
-    finally{setLoading(false);}
+    finally{saveInFlight.current=false;setLoading(false);}
   }
   return <div className="fn-panel">
     <section><h2>現在の設定</h2><dl>
