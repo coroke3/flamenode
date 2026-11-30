@@ -732,9 +732,9 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(res.stats.writes, 0);
       assert.equal(res.stats.batches, 0);
       assert.equal(finalPrepared, 0, "aggregate overflow is rejected before preparing the final D1 statement");
-      assert.ok(encodedControlSlices > 0);
-      assert.ok(encodedControlSlices < 500,
-        "only a bounded prefix/current groups are encoded, not all 100 decoded IDs");
+      assert.equal(res.stats.statements, 2, "session plus the SQL-bounded first identity receipt only");
+      assert.equal(encodedControlSlices, 0,
+        "SQL returns the compact overflow sentinel before any decoded member ID is returned or JSON encoded");
     } finally {
       sqlite.exec("ROLLBACK TO member_id_incremental_budget; RELEASE member_id_incremental_budget");
     }
