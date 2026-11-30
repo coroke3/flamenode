@@ -152,7 +152,7 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
 }
 export function AuditDiffDetail({before,after,inverse,changedKeys}:{
   before:string|null;after:string|null;inverse:string|null;changedKeys:string[];
-}):React.ReactElement {
+}):React.ReactElement|null {
   const [showDiff,setShowDiff]=React.useState(false);
   const parsed=React.useMemo(()=>parseAuditChanges(before,after),[before,after]);
   if(parsed.valid&&parsed.changes.length===0)return null;
