@@ -50,6 +50,7 @@
     "./staticRebuild/directEnqueue": "./src/staticRebuild/directEnqueue.ts",
     "./staticRebuild/hooks": "./src/staticRebuild/hooks.ts",
     "./notifications/discordText": "./src/notifications/discordText.ts",
+    "./notifications/opsOutbox": "./src/notifications/opsOutbox.ts",
     "./notifications/actor": "./src/notifications/actor.ts",
     "./notifications/videoStatusNotify": "./src/notifications/videoStatusNotify.ts",
     "./visibility/manifestCore": "./src/visibility/manifestCore.ts",
