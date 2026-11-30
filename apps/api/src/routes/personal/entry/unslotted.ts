@@ -101,9 +101,12 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
   const page = parseUnslottedPage(params, c.req.query("offset"));
   if (!page) return c.json({ error: "invalid_query" }, 400);
   const { offset, limit } = page;
-  // Probe one extra candidate in the same materialized window when another page is reachable.
-  const probeMore = !page.currentPrefix || offset + limit < CURRENT_UNSLOTTED_PREFIX_ROWS;
-  const candidateLimit = limit + (probeMore && limit > 0 ? 1 : 0);
+  // Probe a successor only when another page is permitted. Such a page
+  // always has the full ENTRY_PAGE_ROWS limit (including unscoped offset 900).
+  const probeMore = limit > 0 && (!page.currentPrefix || offset + limit < CURRENT_UNSLOTTED_PREFIX_ROWS);
+  const eligibility = `events.visibility_status = 'public'
+             AND (events.allow_unslotted_posts = 1 OR (events.end_time IS NOT NULL AND events.end_time <= p.now))
+             AND (p.q = '' OR events.title LIKE p.title_like OR events.id LIKE p.id_like)`;
 
   const questions = customQuestionArm("ev");
   // unslottedEventEligibilityWhere(now) + the optional title/id LIKE filter (CURRENT does not escape % and _).
@@ -111,21 +114,19 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
     db
       .prepare(
         `WITH ax AS (SELECT NULLIF(?, '') AS id),
-         ev_candidates AS MATERIALIZED (
+         p AS (SELECT ? AS now, ? AS q, ? AS title_like, ? AS id_like, ? AS probe_more),
+         ev AS MATERIALIZED (
            SELECT events.id AS id, events.title AS title, events.start_time AS start_time, events.end_time AS end_time,
              events.parts_json AS parts_json, events.youtube_description_template AS youtube_description_template,
              events.required_video_fields_json AS required_video_fields_json
-           FROM events
-           WHERE events.visibility_status = 'public'
-             AND (events.allow_unslotted_posts = 1 OR (events.end_time IS NOT NULL AND events.end_time <= ?))
-             AND (? = '' OR events.title LIKE ? OR events.id LIKE ?)
+           FROM events CROSS JOIN p
+           WHERE ${eligibility}
            ORDER BY events.end_time DESC, events.start_time DESC, events.id ASC
            LIMIT ? OFFSET ?
          ),
-         ev AS (
-           SELECT * FROM ev_candidates
-           ORDER BY end_time DESC, start_time DESC, id ASC
-           LIMIT ?
+         last_ev AS (
+           SELECT id, end_time, start_time FROM ev
+           ORDER BY end_time ASC, start_time ASC, id DESC LIMIT 1
          )
          ${activeXArm()}
          UNION ALL
@@ -136,7 +137,20 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
                  FROM ev ORDER BY end_time DESC, start_time DESC, id ASC) q
          UNION ALL
          SELECT 'ev_more' AS k, json_object('more', EXISTS (
-           SELECT 1 FROM ev_candidates LIMIT 1 OFFSET ?
+           -- Same eligibility and inverse-page boundary. SQLite DESC orders
+           -- NULL dates last; IS handles equal NULLs without losing tied IDs.
+           SELECT 1 FROM p CROSS JOIN last_ev last CROSS JOIN events
+           WHERE p.probe_more = 1
+             AND (SELECT COUNT(*) FROM ev) = ${ENTRY_PAGE_ROWS}
+             AND ${eligibility}
+             AND (
+               events.end_time < last.end_time OR (events.end_time IS NULL AND last.end_time IS NOT NULL)
+               OR (events.end_time IS last.end_time AND (
+                 events.start_time < last.start_time OR (events.start_time IS NULL AND last.start_time IS NOT NULL)
+               ))
+               OR (events.end_time IS last.end_time AND events.start_time IS last.start_time AND events.id > last.id)
+             )
+           LIMIT 1
          )) AS j
          UNION ALL
          ${questions.sql}
@@ -145,7 +159,7 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
          UNION ALL
          ${candidateArms()}`,
       )
-      .bind(activeX, now, eventQuery, `%${eventQuery}%`, `%${eventQuery}%`, candidateLimit, offset, limit, limit),
+      .bind(activeX, now, eventQuery, `%${eventQuery}%`, `%${eventQuery}%`, probeMore ? 1 : 0, limit, offset),
   );
 
   const xRow = armOne<ActiveXRow>(arms, "x");

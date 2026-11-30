@@ -940,6 +940,43 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("S2 bounds: unslotted successor respects NULL dates, tied binary IDs and the CURRENT prefix", async () => {
+    const prefix = "entryseek";
+    const dates = [NOW + 100, NOW - 100, null];
+    const suffixes = ["A", "a", "Z", "z", "日", "😀"];
+    try {
+      for (let i = 0; i < 121; i++) {
+        insertEvent(prefix + String(i).padStart(4, "0") + suffixes[i % suffixes.length], {
+          title: prefix, allow_unslotted_posts: 1,
+          end_time: dates[i % dates.length], start_time: dates[Math.floor(i / 3) % dates.length],
+        });
+      }
+      insertEvent(prefix + "future", { title: prefix, allow_unslotted_posts: 0, end_time: NOW + 1000 });
+      const ids = sqlite.prepare("SELECT id FROM events WHERE visibility_status = 'public' AND (allow_unslotted_posts = 1 OR (end_time IS NOT NULL AND end_time <= ?)) AND (title LIKE ? OR id LIKE ?) ORDER BY end_time DESC, start_time DESC, id ASC")
+        .all(NOW, "%" + prefix + "%", "%" + prefix + "%").map(row => row.id);
+      assert.equal(ids.length, 121);
+      for (const scoped of [false, true]) {
+        for (const offset of [0, 1, 19, 20, 21, 99, 100, 119, 120, 121, 900]) {
+          const limit = scoped ? Math.min(100, Math.max(0, 120 - offset)) : 100;
+          const expected = ids.slice(offset, offset + limit);
+          const truncated = limit > 0 && (!scoped || offset + limit < 120) && ids.length > offset + limit;
+          const r = await call("/api/personal/entry/unslotted?event_q=" + prefix + "&offset=" + offset +
+            (scoped ? "&event_scope=current-prefix" : ""), "tok-alice");
+          assert.equal(r.status, 200);
+          assert.deepEqual(r.body.eventOptions.map(o => o.id), expected);
+          assert.equal(r.body.truncated, truncated);
+          assert.equal(r.body.nextOffset, truncated && offset + expected.length <= 900 ? offset + expected.length : null);
+          assert.equal(r.headers.get("cache-control"), "private, no-store");
+          assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+          assert.ok(r.stats.maxBinds <= 100);
+          assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
+        }
+      }
+    } finally {
+      dropEvents(prefix);
+    }
+  });
+
   test("S2 bounds: both entry continuations reject incomplete or malformed receipts", async () => {
     const invalid = [
       [],
