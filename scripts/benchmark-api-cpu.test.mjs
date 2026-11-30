@@ -11,6 +11,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
+  buildAuthJsSessionScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
@@ -3235,6 +3236,98 @@ test("MIG-0639: exact no-op baseline bytes and zero D1 evidence are required for
       assert.equal((await runCold(absent, [sc], { coldSamples: 1 })).get(sc.id)[0].unexpected, true);
     }
   }
+});
+
+test("MIG-0804: opt-in Auth.js fresh session diagnostic has strict receipts and isolated dispatch", async () => {
+  const sc = buildAuthJsSessionScenario();
+  assert.equal(sc.id, "AUTHJS-SESSION-FRESH");
+  assert.equal(sc.runtimeClass, "S4");
+  const fresh = sc.kinds.normal(0,"a"), long = sc.kinds.limit(0,"b"), missing = sc.kinds.invalid(0,"c");
+  assert.equal(long.expectAuthJsSession.token.length,128);
+  assert.equal(fresh.setup[0].params[0],fresh.expectAuthJsSession.token);
+  assert.equal(missing.setup,undefined);
+  assert.notEqual(fresh.expectAuthJsSession.token,missing.expectAuthJsSession.token);
+  const base = { "cache-control": "private, no-cache, no-store" };
+  const name = "__Secure-authjs.session-token";
+  const claims = { user: { id:"bench-admin", role:"admin", is_banned:0, active_x_user_id:"bench-x" },
+    expires:"2031-01-01T00:00:00.000Z" };
+  for (const spec of [fresh,long,missing]) {
+    const known = spec.expectAuthJsSession.state === "user", row = known ? 1 : 0;
+    const value = known ? spec.expectAuthJsSession.token : "";
+    const cookie = name+"="+value+"; "+(known ? "Expires=Wed, 01 Jan 2031 00:00:00 GMT" : "Max-Age=0")+"; Path=/; HttpOnly; Secure; SameSite=Lax";
+    const bytes = Buffer.from(JSON.stringify(known ? claims : null));
+    const headers = new Headers({...base, "x-bench-d1":"1", "x-bench-query-rows":String(row), "x-bench-returned-rows":String(row)});
+    headers.append("set-cookie",cookie);
+    assert.equal(authJsSessionResponseMismatch(spec,bytes,headers,1,[row]),false);
+    assert.equal(authJsSessionTransportReceiptMismatch(spec,headers),false);
+    for (const bad of [null,0,2,"1"]) assert.equal(authJsSessionResponseMismatch(spec,bytes,headers,bad,[row]),true);
+    for (const bad of [[],[1-row],[String(row)],[row,0]]) assert.equal(authJsSessionResponseMismatch(spec,bytes,headers,1,bad),true);
+    for (const bad of ["{}", "[]", "false", "{", JSON.stringify(known ? {...claims,user:{...claims.user,id:"other"}} : claims)]) {
+      assert.equal(authJsSessionResponseMismatch(spec,Buffer.from(bad),headers,1,[row]),true);
+    }
+    for (const bad of ["",cookie.replace("; Secure",""),cookie+"; Domain=example.test",
+      cookie.replace(name+"="+value,name+"=other"),cookie.replace("SameSite=Lax","SameSite=None")]) {
+      const h = new Headers(base); if (bad) h.append("set-cookie",bad);
+      assert.equal(authJsSessionResponseMismatch(spec,bytes,h,1,[row]),true);
+    }
+    const duplicate = new Headers(headers); duplicate.append("set-cookie",cookie);
+    assert.equal(authJsSessionResponseMismatch(spec,bytes,duplicate,1,[row]),true);
+    const chunk = new Headers(headers); chunk.append("set-cookie",name+".0=x");
+    assert.equal(authJsSessionResponseMismatch(spec,bytes,chunk,1,[row]),true);
+    const cached = new Headers(headers); cached.set("cache-control","public, max-age=60");
+    assert.equal(authJsSessionResponseMismatch(spec,bytes,cached,1,[row]),true);
+    const wire = new Headers(headers); wire.set("x-bench-d1","01");
+    assert.equal(authJsSessionTransportReceiptMismatch(spec,wire),true);
+  }
+  const db = {}, seen = [];
+  const factory = input => { seen.push(input); return { fetch: async req => {
+    seen.push(req); return new Response("ok");
+  } }; };
+  const input = new Request("http://localhost/__bench/authjs/session", { headers: { cookie:fresh.headers.cookie,
+    host:"evil.invalid", authorization:"not-forwarded", "x-bench-script":"not-forwarded" } });
+  assert.equal(await (await dispatchAuthJsSession(factory,input,{DB:db})).text(),"ok");
+  assert.equal(seen[0].d1,db);
+  assert.equal(seen[0].authOrigin,"https://bench.flamenode.invalid");
+  assert.equal(seen[0].authOrigin,seen[0].siteOrigin);
+  assert.equal(seen[1].url,"https://bench.flamenode.invalid/api/auth/session");
+  assert.equal(seen[1].method,"GET");
+  assert.deepEqual([...seen[1].headers],[["cookie",fresh.headers.cookie]]);
+  for (const request of [new Request("http://localhost/__bench/authjs/csrf"), new Request(input.url,{method:"POST"})]) {
+    await assert.rejects(()=>dispatchAuthJsSession(factory,request,{DB:db}),/invalid Auth.js benchmark route/);
+  }
+  assert.equal(seen.length,2);
+});
+
+test("MIG-0804: opt-in Auth.js session records actual unmounted factory and fresh cold recorder", async () => {
+  const plan = { adminToken:"authjs-benchmark", authJsSession:true };
+  const defaults = buildScenarios({adminToken:"authjs-benchmark"});
+  const selected = buildScenarios(plan);
+  assert.equal(defaults.length,155);
+  assert.equal(selected.length,156);
+  const sc = selectBenchmarkScenarios(selected,["AUTHJS-SESSION-FRESH"]).find(s=>s.id==="AUTHJS-SESSION-FRESH");
+  assert.ok(sc);
+  assert.ok(!workerSource("default").includes("createUnmountedAuthRoutes"));
+  const generated = workerSource("authjs",null,{authJsSession:true});
+  assert.match(generated,/import \{ createUnmountedAuthRoutes \}/);
+  assert.match(generated,/dispatchAuthJsSession\(createUnmountedAuthRoutes, request, benchEnv\)/);
+  const target = await createInprocTarget(plan);
+  try {
+    for (const kind of WARM_KINDS) {
+      const spec = sc.kinds[kind](0,kind);
+      if (spec.setup) await target.exec(spec.setup);
+      for (const receipt of [await target.run(spec),await target.recordForReplay(spec)]) {
+        assert.equal(receipt.status,200,kind);
+        assert.equal(receipt.responseBodyMismatch,false,kind);
+        assert.equal(receipt.d1,1,kind);
+        assert.deepEqual(receipt.d1PerQueryRows,[kind==="invalid"?0:1],kind);
+      }
+    }
+    const cold = await target.recordFirstRequest(sc.kinds.normal(0,"fresh-cold"));
+    assert.equal(cold.status,200);
+    assert.equal(cold.responseBodyMismatch,false);
+    assert.deepEqual(cold.d1PerQueryRows,[1]);
+    assert.equal(cold.coldRecorder.requestOrdinal,1);
+  } finally { await target.close(); }
 });
 
 test("MIG-0639: S4 measures the expected session state and exactly one D1 lookup", async () => {

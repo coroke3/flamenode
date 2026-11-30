@@ -842,6 +842,42 @@ function rh013Fixture() {
   ];
 }
 
+// MIG-0804 U01b: opt-in diagnostic, not full Auth.js acceptance.
+// The 128-byte token is a synthetic stress fixture, NOT an Auth.js input cap.
+export function buildAuthJsSessionScenario() {
+  const make = (kind, i, tag) => {
+    const stem = "bench-authjs-" + tag + "-" + i;
+    const token = kind === "limit" ? stem.padEnd(128, "x") : stem;
+    const known = kind !== "invalid";
+    return {
+      method: "GET", path: "/__bench/authjs/session",
+      headers: { cookie: "__Secure-authjs.session-token=" + token },
+      expect: [200], expectAuthJsSession: { token, state: known ? "user" : "none" },
+      ...(known ? { setup: [{ sql: "INSERT OR REPLACE INTO \"session\" (\"sessionToken\", \"userId\", \"expires\") VALUES (?, 'bench-admin', ?)",
+        params: [token, Date.now() + 29.9 * 86_400_000] }] } : {}),
+    };
+  };
+  return { id: "AUTHJS-SESSION-FRESH", title: "Auth.js GET /session (synthetic fresh/long/missing; diagnostic only)",
+    runtimeClass: "S4", kinds: Object.fromEntries(WARM_KINDS.map(kind => [kind, (i, tag) => make(kind, i, tag)])) };
+}
+
+// Both local targets use this closed dispatch. Only the synthetic Cookie
+// reaches the configured HTTPS origin, never Host or harness control headers.
+export async function dispatchAuthJsSession(factory, request, bindings) {
+  const url = new URL(request.url);
+  if (url.pathname !== "/__bench/authjs/session" || request.method !== "GET") {
+    throw new Error("invalid Auth.js benchmark route");
+  }
+  const origin = "https://bench.flamenode.invalid";
+  const headers = new Headers();
+  const cookie = request.headers.get("cookie");
+  if (cookie !== null) headers.set("cookie", cookie);
+  const router = factory({ d1: bindings.DB, authOrigin: origin, siteOrigin: origin,
+    authSecret: "synthetic-benchmark-auth-secret", discordClientId: "synthetic-bench-id",
+    discordClientSecret: "synthetic-bench-secret" });
+  return router.fetch(new Request(origin + "/api/auth/session", { headers }));
+}
+
 export function buildScenarios(ctx, { includePending = false, includeEventPlaylist = false } = {}) {
   const stats = (padBytes) => {
     const base = { schema_version: 1, generated_at: 1_700_000_000, stats: { public_videos: 3000, creators: 800, public_events: 20 } };
@@ -1032,7 +1068,8 @@ export function buildScenarios(ctx, { includePending = false, includeEventPlayli
   // MIG-0639: every other main Hono method (inventory below), then BASELINE last (noise floor of the same run).
   const baseline = core.pop();
   return [...core, ...buildRouteScenarios(), ...(includePending ? buildPendingScenarios() : []),
-    ...(includeEventPlaylist ? [buildEventPlaylistScenario()] : []), baseline];
+    ...(includeEventPlaylist ? [buildEventPlaylistScenario()] : []),
+    ...(ctx.authJsSession === true ? [buildAuthJsSessionScenario()] : []), baseline];
 }
 
 // ------------------------------------------------ MIG-0639 route inventory
@@ -1227,11 +1264,50 @@ export function sessionTransportReceiptMismatch(spec, headers) {
     || headers.get("x-bench-query-rows") !== count
     || headers.get("x-bench-returned-rows") !== count;
 }
+// Host-side after profiling; a nominal 200 is not identity/cookie evidence.
+export function authJsSessionResponseMismatch(spec, body, headers, d1, rows) {
+  const expected = spec.expectAuthJsSession;
+  if (expected == null) return false;
+  try {
+    const user = expected.state === "user";
+    if (!user && expected.state !== "none") return true;
+    if (typeof expected.token !== "string" || !expected.token || d1 !== 1 ||
+        !Array.isArray(rows) || rows.length !== 1 || rows[0] !== (user ? 1 : 0)) return true;
+    const parsed = JSON.parse(Buffer.from(body).toString("utf8"));
+    if (user) {
+      if (parsed?.user?.id !== "bench-admin" || parsed.user.role !== "admin" ||
+          parsed.user.is_banned !== 0 || parsed.user.active_x_user_id !== "bench-x" ||
+          typeof parsed.expires !== "string" || !Number.isFinite(Date.parse(parsed.expires))) return true;
+    } else if (parsed !== null) return true;
+    const cache = headers.get("cache-control") ?? "";
+    if (!/(?:^|,)\s*private\s*(?:,|$)/i.test(cache) || !/(?:^|,)\s*no-store\s*(?:,|$)/i.test(cache)) return true;
+    const name = "__Secure-authjs.session-token";
+    const family = headers.getSetCookie().filter(line => line.split(";", 1)[0].split("=", 1)[0].trim().startsWith(name));
+    if (family.length !== 1) return true;
+    const [pair, ...parts] = family[0].split(";").map(part => part.trim());
+    if (pair !== name + "=" + (user ? expected.token : "")) return true;
+    const attrs = new Map();
+    for (const part of parts) {
+      const [key, ...values] = part.split("=");
+      const lower = key.toLowerCase();
+      if (attrs.has(lower)) return true;
+      attrs.set(lower, values.length ? values.join("=") : true);
+    }
+    if (attrs.size !== 5 || attrs.get("path") !== "/" || attrs.get("httponly") !== true ||
+        attrs.get("secure") !== true || String(attrs.get("samesite")).toLowerCase() !== "lax") return true;
+    return user ? !(typeof attrs.get("expires") === "string" && Number.isFinite(Date.parse(attrs.get("expires"))))
+      : attrs.get("max-age") !== "0";
+  } catch { return true; }
+}
+export function authJsSessionTransportReceiptMismatch(spec, headers) {
+  if (spec.expectAuthJsSession == null) return false;
+  return sessionTransportReceiptMismatch({ expectSessionState: spec.expectAuthJsSession.state }, headers);
+}
 function hasResponseExpectation(spec) {
-  return spec.expectNoop === true || spec.expectPlaylist != null || spec.expectTemplates != null || spec.expectSessionState != null;
+  return spec.expectNoop === true || spec.expectPlaylist != null || spec.expectTemplates != null || spec.expectSessionState != null || spec.expectAuthJsSession != null;
 }
 function benchmarkResponseMismatch(spec, body, headers, d1, rows) {
-  return noopResponseMismatch(spec, body, d1, rows) || playlistResponseMismatch(spec, body) || templateResponseMismatch(spec, body, headers, d1, rows) || sessionResponseMismatch(spec, body, d1, rows);
+  return noopResponseMismatch(spec, body, d1, rows) || playlistResponseMismatch(spec, body) || templateResponseMismatch(spec, body, headers, d1, rows) || sessionResponseMismatch(spec, body, d1, rows) || authJsSessionResponseMismatch(spec, body, headers, d1, rows);
 }
 
 const tplRow = (id) => ({ sql: `INSERT INTO event_templates (id, name, settings_json, created_by_user_id, created_at, updated_at) VALUES (?, 'bench tpl', '{}', 'bench-admin', 10, 10)`, params: [id] });
@@ -1904,6 +1980,7 @@ export const SEED = (adminToken) => [
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const APP_PATH = path.join(REPO_ROOT, "apps/api/src/app.ts");
 const SESSION_PATH = path.join(REPO_ROOT, "apps/api/src/auth/session.ts");
+const AUTH_ROUTES_PATH = path.join(REPO_ROOT, "apps/api/src/routes/auth.ts");
 
 function materializeMigrations() {
   return import("./d1-migration-compat.mjs").then((m) => m.materializeD1CompatibleMigrations(path.join(REPO_ROOT, "migrations")));
@@ -2381,6 +2458,8 @@ async function buildInprocTarget(plan, sqlite) {
   const { app } = await import(pathToFileURL(APP_PATH).href);
   const { sessionMiddleware } = await import(pathToFileURL(SESSION_PATH).href);
   const sm = sessionMiddleware();
+  const authFactory = plan.authJsSession === true
+    ? (await import(pathToFileURL(AUTH_ROUTES_PATH).href)).createUnmountedAuthRoutes : null;
 
   const exec = async (list) => {
     assertInprocIdle();
@@ -2400,7 +2479,7 @@ async function buildInprocTarget(plan, sqlite) {
     let res;
     // Request construction is host setup, outside the app input transcript in
     // both Node and workerd. Keep performance.now() and profiling untouched.
-    const request = spec.path.startsWith("/__bench/") ? null
+    const request = spec.path.startsWith("/__bench/") && !(authFactory && spec.path === "/__bench/authjs/session") ? null
       : new Request(url, { method: spec.method, headers, body: spec.body });
     const realFetch = globalThis.fetch;
     globalThis.fetch = benchFetchStub;
@@ -2411,6 +2490,8 @@ async function buildInprocTarget(plan, sqlite) {
       const c = { req: { url, header: (n) => headers.get(n) ?? undefined }, env: requestEnv, set: (k, v) => { vars[k] = v; }, header() {} };
       await sm(c, async () => {});
       res = Response.json({ state: vars.sessionState });
+    } else if (authFactory && spec.path === "/__bench/authjs/session") {
+      res = await dispatchAuthJsSession(authFactory, request, requestEnv);
     } else if (spec.path.startsWith("/__bench/noop")) {
       res = new Response("ok");
     } else {
@@ -2460,10 +2541,12 @@ async function buildInprocTarget(plan, sqlite) {
 }
 
 // ---------------------------------------------------------- target: wrangler
-export function workerSource(buildId, coldScript = null, { operationModeKv = false } = {}) {
+export function workerSource(buildId, coldScript = null, { operationModeKv = false, authJsSession = false } = {}) {
   const appUrl = APP_PATH.replaceAll("\\", "/");
   const sessionUrl = SESSION_PATH.replaceAll("\\", "/");
   const coldScriptJson = coldScript === null ? null : JSON.stringify(snapshotReplayScript(coldScript));
+  const authPrelude = authJsSession ? "import { createUnmountedAuthRoutes } from " +
+    JSON.stringify(AUTH_ROUTES_PATH.replaceAll("\\", "/")) + ";\n" + dispatchAuthJsSession.toString() + "\n" : "";
   const kvPrelude = operationModeKv ? [
     "import { resetOperationModeCachesForTests } from " + JSON.stringify(path.join(REPO_ROOT, "apps/api/src/routes/live/operationMode.ts").replaceAll("\\", "/")) + ";",
     createOperationModeKvProbe.toString(),
@@ -2472,7 +2555,7 @@ export function workerSource(buildId, coldScript = null, { operationModeKv = fal
   return `// generated by scripts/benchmark-api-cpu.mjs (bench-only wrapper; not part of apps/api)
 import { app } from ${JSON.stringify(appUrl)};
 import { sessionMiddleware } from ${JSON.stringify(sessionUrl)};
-${kvPrelude}const BUILD_ID = ${JSON.stringify(buildId)};
+${kvPrelude}${authPrelude}const BUILD_ID = ${JSON.stringify(buildId)};
 const identity = globalThis.__flamenodeBenchIdentity = { build: BUILD_ID, requests: 0 };
 const sm = sessionMiddleware();
 const STATS_KEY = ${JSON.stringify(STATS_KEY)};
@@ -2711,6 +2794,7 @@ async function handleRequest(request, env, ctx) {
       await sm(c, async () => {});
       return Response.json({ state: vars.sessionState });
     }
+    ${authJsSession ? 'if (url.pathname === "/__bench/authjs/session") return dispatchAuthJsSession(createUnmountedAuthRoutes, request, benchEnv);' : ""}
     return app.fetch(request, benchEnv, ctx);
     };
     const res = withInputs ? await withInputs(dispatch) : await dispatch();
@@ -3086,7 +3170,7 @@ async function createWranglerTarget(plan, opts) {
         ] : []),
       ].join("\n"));
       const workerPath = path.join(workDir, "worker.mjs");
-      fs.writeFileSync(workerPath, workerSource(`b${build}`, null, { operationModeKv: opts.operationModeKv === true }));
+      fs.writeFileSync(workerPath, workerSource(`b${build}`, null, { operationModeKv: opts.operationModeKv === true, authJsSession: plan.authJsSession === true }));
 
       const apply = spawnSync(process.execPath, [wranglerBin, "d1", "migrations", "apply", "flamenode_db", "--local", "--config", toml, "--persist-to", state], {
         cwd: workDir, encoding: "utf8", timeout: 120_000,
@@ -3277,6 +3361,7 @@ async function createWranglerTarget(plan, opts) {
     requireInspectorResult(await call("Profiler.start"), "Profiler.start");
     const res = await fetchWithDeadline(base + spec.path, {
       method: spec.method, headers, body: spec.body,
+      ...(spec.expectAuthJsSession != null ? { redirect: "manual" } : {}),
     }, {
       timeoutMs: BENCHMARK_REQUEST_TIMEOUT_MS, label: "measured benchmark request",
     });
@@ -3320,7 +3405,7 @@ async function createWranglerTarget(plan, opts) {
       replayRowsMismatch: rec ? replayEvidenceMismatch(rec, res.headers) : false,
       cacheState: res.headers.get("x-flamenode-cache"),
       bodyHash: createHash("sha256").update(Buffer.from(buf)).digest("hex"),
-      ...(hasResponseExpectation(spec) ? { responseBodyMismatch: benchmarkResponseMismatch(spec, buf, res.headers, d1, rows) || sessionTransportReceiptMismatch(spec, res.headers) || (rec != null && rec.responseBodyMismatch !== false) } : {}),
+      ...(hasResponseExpectation(spec) ? { responseBodyMismatch: benchmarkResponseMismatch(spec, buf, res.headers, d1, rows) || sessionTransportReceiptMismatch(spec, res.headers) || authJsSessionTransportReceiptMismatch(spec, res.headers) || (rec != null && rec.responseBodyMismatch !== false) } : {}),
       cpuMs: profileSummary.busyMs,
       replayStatusMismatch: rec ? rec.status !== res.status : false,
       isFirstIsolateRequest: firstBuild !== null
@@ -3396,7 +3481,7 @@ async function createWranglerTarget(plan, opts) {
       try {
         await stopWorker();
         const generation = `b${++build}`;
-        fs.writeFileSync(workerPath, workerSource(generation, rec?.script ?? null, { operationModeKv: opts.operationModeKv === true }));
+        fs.writeFileSync(workerPath, workerSource(generation, rec?.script ?? null, { operationModeKv: opts.operationModeKv === true, authJsSession: plan.authJsSession === true }));
         await startWorker(); // Await process creation, not an application request.
         // The first fetch creates workerd's execution context. Inspector attach
         // must not warm it with a ping, script upload or Runtime.evaluate probe.
@@ -3410,7 +3495,7 @@ async function createWranglerTarget(plan, opts) {
     reload: async () => {
       try {
         build += 1;
-        fs.writeFileSync(workerPath, workerSource("b" + build, null, { operationModeKv: opts.operationModeKv === true }));
+        fs.writeFileSync(workerPath, workerSource("b" + build, null, { operationModeKv: opts.operationModeKv === true, authJsSession: plan.authJsSession === true }));
         await waitBuild("b" + build);
         await connect();
       } catch (error) {
@@ -3961,7 +4046,8 @@ export function selectBenchmarkScenarios(scenarios, only = null) {
 
 export async function main(argv) {
   const opts = parseArgs(argv);
-  const plan = { adminToken: `bench-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}` };
+  const plan = { adminToken: `bench-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`,
+    ...(opts.only?.includes("AUTHJS-SESSION-FRESH") ? { authJsSession: true } : {}) };
   if (opts.operationModeKv) return runOperationModeKvCli(plan, opts);
   const scenarios = selectBenchmarkScenarios(buildScenarios(plan, { includePending: opts.includePending,
     includeEventPlaylist: opts.only?.includes("RH-031-PLAYLIST") === true,
