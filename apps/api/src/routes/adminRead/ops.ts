@@ -63,13 +63,13 @@ function utf8Size(value: unknown): number {
  * string values replaced by empty strings. Do not stringify large bodies
  * merely to reject them, and never truncate a persisted identifier.
  */
-function boundedDiagnosticStringsFit(shell: unknown, strings: readonly string[]): boolean {
+function boundedDiagnosticStringsFit(shell: unknown, strings: readonly string[], maxBytes = MAX_OPS_HTTP_BYTES): boolean {
   let textUnits = 0;
   for (const value of strings) {
     textUnits += value.length;
-    if (textUnits > MAX_OPS_HTTP_BYTES) return false;
+    if (textUnits > maxBytes) return false;
   }
-  let remaining = MAX_OPS_HTTP_BYTES - utf8Size(shell);
+  let remaining = maxBytes - utf8Size(shell);
   if (remaining < textUnits) return false;
   // Each UTF-16 unit occupies at most six escaped JSON bytes.
   if (textUnits * 6 <= remaining) return true;
@@ -1254,14 +1254,23 @@ adminOpsRoutes.get("/youtube-sync", async (c) => {
   let wireBytes = utf8Size(body);
   let used = 0;
   for (const [index, row] of all.entries()) {
-    const size = utf8Size(row);
     const commaBytes = body.rows.length === 0 ? 0 : 1;
     const completesList = index + 1 === all.length;
     const finalFlagBytes = completesList ? 1 : 0;
-    if (used + size > MAX_OPS_LIST_BYTES ||
-        wireBytes + size + commaBytes + finalFlagBytes > MAX_OPS_HTTP_BYTES) {
-      break;
-    }
+    const remaining = Math.min(MAX_OPS_LIST_BYTES - used,
+      MAX_OPS_HTTP_BYTES - wireBytes - commaBytes - finalFlagBytes);
+    // The D1 projection is a fixed scalar row. Reject over-budget text
+    // before stringifying the complete row, including JSON escape expansion.
+    // Do not truncate any field or skip over a non-fitting newest-first row.
+    const strings: string[] = [];
+    const shell = Object.fromEntries(Object.entries(row).map(([key, value]) => {
+      if (typeof value !== "string") return [key, value];
+      strings.push(value);
+      return [key, ""];
+    }));
+    if (!boundedDiagnosticStringsFit(shell, strings, remaining)) break;
+    const size = utf8Size(row);
+    if (size > remaining) break;
     used += size;
     wireBytes += size + commaBytes;
     body.rows.push(row);

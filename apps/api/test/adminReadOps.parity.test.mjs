@@ -3388,6 +3388,56 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("S2 youtube-sync rejects oversized complete rows before serializing them", async () => {
+    const wideId = "bb-youtube-preflight-wide", smallId = "bb-youtube-preflight-small";
+    const at = 4_000_000_000;
+    const path = "/ops/youtube-sync?sync_status=failed";
+    sqlite.exec("SAVEPOINT youtube_sync_preflight");
+    try {
+      for (const id of [wideId, smallId]) {
+        ins("videos", { id, title: id, submitted_by_user_id: "u_zed_user", creator_display_name: "n",
+          youtube_video_id: "yt-" + id, visibility_status: "public", created_at: at });
+        ytMeta(id, { status: "failed", error: "", synced: nowS, updated: at + (id === wideId ? 1 : 0) });
+      }
+      const baseline = await get(path);
+      assert.equal(baseline.body.rows[0].video_id, wideId);
+      assert.equal(baseline.body.rows[1].video_id, smallId);
+      assert.ok(baseline.body.rows.length > 2, "older row exists after the candidate");
+      for (const wideFirst of [true, false]) {
+        sqlite.prepare("UPDATE video_youtube_metadata SET updated_at=? WHERE video_id=?").run(at + (wideFirst ? 1 : -1), wideId);
+        for (const [label, payload] of [
+          ["long ASCII", "a".repeat(200_000)],
+          ["multibyte", "あ".repeat(24_000)],
+          ["astral", "😀".repeat(13_000)],
+          ["escaped control", "\u0001".repeat(12_000)],
+          ["escaped quote", '"'.repeat(26_000)],
+        ]) {
+          sqlite.prepare("UPDATE video_youtube_metadata SET sync_error=? WHERE video_id=?").run(payload, wideId);
+          const stringify = JSON.stringify;
+          let oversizedWholeRows = 0;
+          let receipt;
+          JSON.stringify = function (value, ...args) {
+            const wire = stringify(value, ...args);
+            if (value?.video_id === wideId && typeof wire === "string" &&
+                Buffer.byteLength(wire, "utf8") > 48 * 1024) oversizedWholeRows++;
+            return wire;
+          };
+          try { receipt = await get(path); }
+          finally { JSON.stringify = stringify; }
+          assert.equal(oversizedWholeRows, 0, label + ": must not stringify oversized complete row");
+          assert.equal(receipt.body.truncated, true, label);
+          assert.equal(receipt.body.hasMore, baseline.body.hasMore, label);
+          assert.deepEqual(receipt.body.filters, baseline.body.filters, label);
+          assert.deepEqual(receipt.body.rows, wideFirst ? [] : [baseline.body.rows[1]], label);
+          assert.equal(receipt.stats.statements, 2, label);
+          assert.equal(receipt.stats.writes, 0, label);
+        }
+      }
+    } finally {
+      sqlite.exec("ROLLBACK TO youtube_sync_preflight; RELEASE youtube_sync_preflight");
+    }
+  });
+
   // ---------------- S2 byte budget for the ops lists (UTF-8 bytes, first row included) ----------------
   const OPS_BYTE_CASES = [
     {
