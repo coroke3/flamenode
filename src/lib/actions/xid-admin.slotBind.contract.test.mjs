@@ -18,12 +18,17 @@ test("xid-admin approveはidentity後にreserved slotをx_user_idへbindする",
   assert.match(admin, /canAutoBindUnassignedReservation/);
   assert.match(admin, /slot_bind_status/);
   assert.match(admin, /slot_bind_updated_at/);
-  assert.match(admin, /versionedSlotWhere\(eventId, chunk, "reserved"\)/);
-  assert.match(admin, /reason: "slot bind on X approve"/);
+  const core = read("../../../packages/server-core/src/xid/linkRequestReview.ts");
+  assert.match(admin, /planXIdSlotBindPage/);
+  assert.match(admin, /versionedWhere: versionedSlotWhere/);
+  assert.match(core, /export function planXIdSlotBindPage/);
+  assert.match(core, /versionedWhere\(eventId, chunk, "reserved"\)/);
+  assert.match(core, /reason: "slot bind on X approve"/);
+  assert.doesNotMatch(admin, /reason: "slot bind on X approve"/);
   assert.match(admin, /context: "x-identity-request"/);
   assert.doesNotMatch(admin, /reserved_x_id_snapshot: args\.bindTargetXUserId/);
   assert.doesNotMatch(admin, /top_slot_stats/);
-  assert.match(admin, /targetType: "event_slots"/);
+  assert.match(core, /targetType: "event_slots"/);
   assert.match(admin, /revalidatePath\(`\/event\/\$\{eventId\}\/slots`\)/);
 });
 
@@ -39,6 +44,10 @@ test("xid-admin slot bindはidentity mutateと分離した2番目のmutateWithAu
   );
   assert.match(identitySection, /await mutateWithAudit\(db,/);
   assert.match(bindSection, /await mutateWithAudit\(args\.db,/);
+  assert.match(bindSection, /planXIdSlotBindPage/);
+  assert.match(bindSection, /pagePlan\.rebuildTargets/);
+  assert.match(bindSection, /audits: pagePlan\.audits/);
+  assert.match(bindSection, /pagePlan\.mutationStatements/);
   assert.match(identitySection, /bindReservedSlotsOnXApproval/);
 });
 

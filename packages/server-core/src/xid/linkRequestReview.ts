@@ -1,6 +1,6 @@
-import { and, eq, getTableColumns, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
-import { eventStaff, notificationOutbox, users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
+import { eventStaff, notificationOutbox, slots, users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
 import { resolveStaffPermissionKeys } from "@flamenode/domain/auth/permissions/resolver";
 import type { SessionUserLike } from "@flamenode/domain/video";
 import { resolveXIdLinkRequestAuthorization, type XAuthorizationEvidence } from "../auth/ownership.ts";
@@ -16,6 +16,7 @@ import { assertValidWebhookPayload, sanitizeDiscordThreadName } from "../notific
 import { mutateWithAudit, type AtomicAuditMutationInput } from "../audit/mutate.ts";
 import { D1_MAX_BATCH_QUERIES, D1_RESERVED_CALLER_QUERIES, planD1AuditMutationBudget } from "../audit/mutateBudget.ts";
 import { STATIC_REBUILD_BULK_UPSERT_ROWS } from "../staticRebuild/enqueue.ts";
+import type { EnqueueStaticRebuildInput } from "../staticRebuild/types.ts";
 import type { QueueWakeHostLoader } from "../ports.ts";
 import { expectedRowCondition } from "../audit/expectedRowCondition.ts";
 
@@ -1432,4 +1433,101 @@ export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
     deferred: totalSlotCount - acceptedSlotCount,
   };
 }
+
+
+/**
+ * U05x-C2b: prepare one accepted slot-bind page in shared server-core.
+ * Keep the CURRENT per-event versioned predicate supplied by the host, but
+ * centralize the exact UPDATE, complete audit before/after snapshots and
+ * mutation-derived event rebuild targets. Queue SQL and mutateWithAudit/wake
+ * execution remain host-owned and must be committed in the same D1 batch.
+ */
+type XIdSlotBindVersionedRow = Pick<
+  typeof slots.$inferSelect,
+  "id" | "version" | "updated_at" | "reserved_x_id_snapshot"
+>;
+
+export type XIdSlotBindPagePlan = {
+  mutationStatements: BatchItem<"sqlite">[];
+  expectedMutationChanges: number[];
+  audits: AtomicAuditMutationInput["audits"];
+  eventIds: string[];
+  rebuildTargets: EnqueueStaticRebuildInput[];
+};
+
+export function planXIdSlotBindPage(
+  db: ServerCoreDb,
+  input: {
+    chunks: readonly (readonly (typeof slots.$inferSelect)[])[];
+    bindTargetXUserId: string;
+    actorUserId: string;
+    actorXUserId: string | null;
+    now: number;
+    versionedWhere: (
+      eventId: string,
+      rows: readonly XIdSlotBindVersionedRow[],
+      status: "reserved",
+    ) => SQL;
+  },
+): XIdSlotBindPagePlan {
+  const mutationStatements: BatchItem<"sqlite">[] = [];
+  const expectedMutationChanges: number[] = [];
+  const audits: AtomicAuditMutationInput["audits"][number][] = [];
+  const eventIds = new Set<string>();
+
+  for (const chunk of input.chunks) {
+    if (chunk.length === 0) {
+      throw new Error("Invalid empty X ID slot-bind page chunk");
+    }
+    const eventId = chunk[0]!.event_id;
+    if (chunk.some((row) => row.event_id !== eventId)) {
+      throw new Error("Invalid mixed-event X ID slot-bind chunk");
+    }
+    mutationStatements.push(
+      db.update(slots).set({
+        x_user_id: input.bindTargetXUserId,
+        updated_at: input.now,
+        version: sql`${slots.version} + 1`,
+      }).where(input.versionedWhere(eventId, chunk, "reserved")),
+    );
+    expectedMutationChanges.push(chunk.length);
+    for (const before of chunk) {
+      audits.push({
+        table_name: "slots",
+        target_id: before.id,
+        operation: "UPDATE",
+        before: { ...before },
+        after: {
+          ...before,
+          x_user_id: input.bindTargetXUserId,
+          updated_at: input.now,
+          version: before.version + 1,
+        },
+        actor_user_id: input.actorUserId,
+        actor_x_user_id: input.actorXUserId,
+        reason: "slot bind on X approve",
+        context: "x-identity-request",
+        retention_class: "normal",
+      });
+    }
+    eventIds.add(eventId);
+  }
+
+  const orderedEventIds = [...eventIds];
+  return {
+    mutationStatements,
+    expectedMutationChanges,
+    audits,
+    eventIds: orderedEventIds,
+    rebuildTargets: orderedEventIds.map((eventId) => ({
+      targetType: "event_slots",
+      targetId: eventId,
+      reason: "x_id_approved_slot_bind",
+      priority: "high",
+      requestedByUserId: input.actorUserId,
+    })),
+  };
+}
+
+
 

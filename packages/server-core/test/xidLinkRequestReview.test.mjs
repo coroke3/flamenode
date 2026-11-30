@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { drizzle } from "drizzle-orm/d1";
-import { and, eq, getTableColumns, sql } from "drizzle-orm";
-import { beginXIdSlotBindAttempt, completeXIdSlotBind, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
+import { and, eq, getTableColumns, or, sql } from "drizzle-orm";
+import { beginXIdSlotBindAttempt, completeXIdSlotBind, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdSlotBindPage, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { assertChanges } from "../src/audit/mutate.ts";
 import { D1_RESERVED_CALLER_QUERIES, planD1AuditMutationBudget } from "../src/audit/mutateBudget.ts";
-import { users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
+import { slots, users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
 import { expectedRowCondition } from "../src/audit/expectedRowCondition.ts";
 
 // No D1 methods should run during planning; only the generated UPDATE is
@@ -1436,6 +1436,151 @@ test("SA-090 slot-bind completion uses the caller token, not a newly read token"
     }
   } finally {
     sqlite.close();
+  }
+});
+
+
+function slotBindVersionedWhere(eventId, rows, status) {
+  return and(
+    eq(slots.event_id, eventId),
+    eq(slots.status, status),
+    or(...rows.map(row => and(
+      eq(slots.id, row.id),
+      eq(slots.version, row.version),
+      eq(slots.updated_at, row.updated_at),
+      sql`${slots.reserved_x_id_snapshot} IS ${row.reserved_x_id_snapshot ?? null}`,
+    ))),
+  );
+}
+
+test("U05x-C2b shared page plan preserves per-event CAS, audit snapshots and rebuild targets", () => {
+  const rows = [
+    { id: "slot-a1", event_id: "event-a", version: 2, updated_at: 10, reserved_x_id_snapshot: "submitted-x" },
+    { id: "slot-a2", event_id: "event-a", version: 4, updated_at: 11, reserved_x_id_snapshot: null },
+    { id: "slot-b1", event_id: "event-b", version: 7, updated_at: 12, reserved_x_id_snapshot: "@submitted-x" },
+  ];
+  const calls = [];
+  const plan = planXIdSlotBindPage(db, {
+    chunks: [[rows[0], rows[1]], [rows[2]]],
+    bindTargetXUserId: "canonical-x",
+    actorUserId: "reviewer",
+    actorXUserId: null,
+    now: 30,
+    versionedWhere: (eventId, chunk, status) => {
+      calls.push({ eventId, ids: chunk.map(row => row.id), status });
+      return slotBindVersionedWhere(eventId, chunk, status);
+    },
+  });
+  assert.deepEqual(calls, [
+    { eventId: "event-a", ids: ["slot-a1", "slot-a2"], status: "reserved" },
+    { eventId: "event-b", ids: ["slot-b1"], status: "reserved" },
+  ]);
+  assert.equal(plan.mutationStatements.length, 2);
+  assert.deepEqual(plan.expectedMutationChanges, [2, 1]);
+  assert.deepEqual(plan.eventIds, ["event-a", "event-b"]);
+  assert.deepEqual(plan.rebuildTargets, [
+    { targetType: "event_slots", targetId: "event-a", reason: "x_id_approved_slot_bind",
+      priority: "high", requestedByUserId: "reviewer" },
+    { targetType: "event_slots", targetId: "event-b", reason: "x_id_approved_slot_bind",
+      priority: "high", requestedByUserId: "reviewer" },
+  ]);
+  assert.deepEqual(plan.audits, rows.map(before => ({
+    table_name: "slots", target_id: before.id, operation: "UPDATE",
+    before: { ...before },
+    after: { ...before, x_user_id: "canonical-x", updated_at: 30, version: before.version + 1 },
+    actor_user_id: "reviewer", actor_x_user_id: null,
+    reason: "slot bind on X approve", context: "x-identity-request", retention_class: "normal",
+  })));
+  assert.notStrictEqual(plan.audits[0].before, rows[0]);
+  assert.notStrictEqual(plan.audits[0].after, rows[0]);
+  assert.equal(rows[0].x_user_id, undefined, "planning never mutates the pre-read row");
+  const compiled = plan.mutationStatements.map(statement => statement.toSQL());
+  assert.ok(compiled[0].sql.includes("UPDATE"));
+  assert.ok(compiled[0].params.includes("event-a"));
+  assert.ok(compiled[1].params.includes("event-b"));
+  assert.throws(() => planXIdSlotBindPage(db, {
+    chunks: [[]], bindTargetXUserId: "canonical-x", actorUserId: "reviewer",
+    actorXUserId: null, now: 30, versionedWhere: slotBindVersionedWhere,
+  }), /Invalid empty X ID slot-bind page chunk/);
+  assert.throws(() => planXIdSlotBindPage(db, {
+    chunks: [[rows[0], rows[2]]], bindTargetXUserId: "canonical-x", actorUserId: "reviewer",
+    actorXUserId: null, now: 30, versionedWhere: slotBindVersionedWhere,
+  }), /Invalid mixed-event X ID slot-bind chunk/);
+});
+
+test("U05x-C2b page CAS failure rolls back earlier event chunks and all audit writes", () => {
+  const rows = [
+    { id: "slot-a1", event_id: "event-a", version: 2, updated_at: 10, reserved_x_id_snapshot: "submitted-x" },
+    { id: "slot-a2", event_id: "event-a", version: 4, updated_at: 11, reserved_x_id_snapshot: null },
+    { id: "slot-b1", event_id: "event-b", version: 7, updated_at: 12, reserved_x_id_snapshot: "@submitted-x" },
+  ];
+  const plan = planXIdSlotBindPage(db, {
+    chunks: [[rows[0], rows[1]], [rows[2]]],
+    bindTargetXUserId: "canonical-x", actorUserId: "reviewer",
+    actorXUserId: "reviewer-x", now: 30, versionedWhere: slotBindVersionedWhere,
+  });
+  const setup = () => {
+    const sqlite = new DatabaseSync(":memory:");
+    sqlite.exec(`
+      CREATE TABLE slots (
+        id TEXT PRIMARY KEY, event_id TEXT NOT NULL, status TEXT NOT NULL,
+        x_user_id TEXT, version INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        reserved_x_id_snapshot TEXT
+      );
+      CREATE TABLE marker_audit (
+        target_id TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL,
+        actor_user_id TEXT NOT NULL, actor_x_user_id TEXT
+      );
+    `);
+    for (const row of rows) {
+      sqlite.prepare("INSERT INTO slots VALUES (?, ?, 'reserved', NULL, ?, ?, ?)")
+        .run(row.id, row.event_id, row.version, row.updated_at, row.reserved_x_id_snapshot);
+    }
+    return sqlite;
+  };
+  const execute = (sqlite) => {
+    const statements = plan.mutationStatements.map(statement => statement.toSQL());
+    sqlite.exec("BEGIN");
+    try {
+      for (let index = 0; index < statements.length; index += 1) {
+        sqlite.prepare(statements[index].sql).run(...statements[index].params);
+        const assertion = new SQLiteSyncDialect().sqlToQuery(assertChanges(plan.expectedMutationChanges[index]));
+        sqlite.prepare(assertion.sql).get(...assertion.params);
+      }
+      for (const audit of plan.audits) {
+        sqlite.prepare("INSERT INTO marker_audit VALUES (?, ?, ?, ?, ?)")
+          .run(audit.target_id, JSON.stringify(audit.before), JSON.stringify(audit.after),
+            audit.actor_user_id, audit.actor_x_user_id);
+      }
+      sqlite.exec("COMMIT");
+    } catch (error) {
+      sqlite.exec("ROLLBACK");
+      throw error;
+    }
+  };
+  const success = setup();
+  try {
+    execute(success);
+    assert.deepEqual(success.prepare("SELECT id, x_user_id, version, updated_at FROM slots ORDER BY id").all(), [
+      { id: "slot-a1", x_user_id: "canonical-x", version: 3, updated_at: 30 },
+      { id: "slot-a2", x_user_id: "canonical-x", version: 5, updated_at: 30 },
+      { id: "slot-b1", x_user_id: "canonical-x", version: 8, updated_at: 30 },
+    ]);
+    assert.equal(success.prepare("SELECT COUNT(*) AS n FROM marker_audit").get().n, 3);
+  } finally {
+    success.close();
+  }
+  const stale = setup();
+  try {
+    // The second event's row changes after planning. The first event's update
+    // executes, then the exact expected-one assertion aborts the whole batch.
+    stale.prepare("UPDATE slots SET version = version + 1 WHERE id = 'slot-b1'").run();
+    const before = stale.prepare("SELECT * FROM slots ORDER BY id").all();
+    assert.throws(() => execute(stale));
+    assert.deepEqual(stale.prepare("SELECT * FROM slots ORDER BY id").all(), before);
+    assert.equal(stale.prepare("SELECT COUNT(*) AS n FROM marker_audit").get().n, 0);
+  } finally {
+    stale.close();
   }
 });
 

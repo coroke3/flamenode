@@ -14,7 +14,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { beginXIdSlotBindAttempt, completeXIdSlotBind, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications, type XIdSlotBindCasToken } from "@flamenode/server-core/xid/linkRequestReview";
+import { beginXIdSlotBindAttempt, completeXIdSlotBind, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdSlotBindPage, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications, type XIdSlotBindCasToken } from "@flamenode/server-core/xid/linkRequestReview";
 import { canManageXIdLinkRequests } from "@/lib/auth/ownership";
 import { writeGuard } from "@/lib/auth/writeGuard";
 import type { DB } from "@/lib/db/client";
@@ -118,23 +118,6 @@ function mutationError(error: unknown): XIdAdminResult {
   return {
     ok: false,
     message: "更新が競合したか、監査記録に失敗しました。再読み込みしてお試しください。",
-  };
-}
-
-function snapshotSlot(row: SlotRow): Record<string, unknown> {
-  return { ...row };
-}
-
-function applySlotXUserBind(
-  before: SlotRow,
-  bindTargetXUserId: string,
-  now: number,
-): SlotRow {
-  return {
-    ...before,
-    x_user_id: bindTargetXUserId,
-    updated_at: now,
-    version: before.version + 1,
   };
 }
 
@@ -359,61 +342,23 @@ async function bindReservedSlotsOnXApproval(args: {
     }
 
     const now = Math.floor(Date.now() / 1000);
-    const mutationStatements: BatchItem<"sqlite">[] = [];
-    const expectedMutationChanges: Array<number | null> = [];
-    const audits: WriteAuditLogInput[] = [];
-    const batchEventIds = new Set<string>();
-
-    for (const chunk of chunks) {
-      const eventId = chunk[0]!.event_id;
-      mutationStatements.push(
-        args.db
-          .update(slots)
-          .set({
-            x_user_id: args.bindTargetXUserId,
-            updated_at: now,
-            version: sql`${slots.version} + 1`,
-          })
-          .where(versionedSlotWhere(eventId, chunk, "reserved")),
-      );
-      expectedMutationChanges.push(chunk.length);
-      for (const before of chunk) {
-        audits.push({
-          table_name: "slots",
-          target_id: before.id,
-          operation: "UPDATE",
-          before: snapshotSlot(before),
-          after: snapshotSlot(
-            applySlotXUserBind(before, args.bindTargetXUserId, now),
-          ),
-          actor_user_id: args.operatorAuthUserId,
-          actor_x_user_id: args.operatorActorXUserId,
-          reason: "slot bind on X approve",
-          context: "x-identity-request",
-          retention_class: "normal",
-        });
-      }
-      batchEventIds.add(eventId);
-      allAffectedEventIds.add(eventId);
-    }
-
-    const rebuildTargets = [...batchEventIds].map((eventId) => ({
-      targetType: "event_slots" as const,
-      targetId: eventId,
-      reason: "x_id_approved_slot_bind",
-      priority: "high" as const,
-      requestedByUserId: args.operatorAuthUserId,
-    }));
-    const queue = await buildStaticRebuildQueueBatch(args.db, rebuildTargets);
-    mutationStatements.push(...queue.statements);
-    expectedMutationChanges.push(...queue.expectedChanges);
+    const pagePlan = planXIdSlotBindPage(args.db, {
+      chunks,
+      bindTargetXUserId: args.bindTargetXUserId,
+      actorUserId: args.operatorAuthUserId,
+      actorXUserId: args.operatorActorXUserId,
+      now,
+      versionedWhere: versionedSlotWhere,
+    });
+    const queue = await buildStaticRebuildQueueBatch(args.db, pagePlan.rebuildTargets);
 
     await mutateWithAudit(args.db, {
-      mutationStatements,
-      expectedMutationChanges,
-      audits,
+      mutationStatements: [...pagePlan.mutationStatements, ...queue.statements],
+      expectedMutationChanges: [...pagePlan.expectedMutationChanges, ...queue.expectedChanges],
+      audits: pagePlan.audits,
       staticRebuildWakeSource: queue.statements.length > 0 ? "admin" : undefined,
     });
+    for (const eventId of pagePlan.eventIds) allAffectedEventIds.add(eventId);
 
     if (deferred > 0) {
       console.warn(
