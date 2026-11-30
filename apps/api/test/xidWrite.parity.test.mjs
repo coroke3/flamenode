@@ -869,7 +869,7 @@ if (runUnderRootTsx(import.meta.url)) {
       { label: "actor image alias-only is not exempt", icon: "https://cdn.example/icon", actorImage: longUrl, actorImageInvalid: true, invalid: 1, status: 503, requested: "x_owner_alias",
         change: w => insert(w.sqlite, "x_user_aliases", { alias_x_id: "x_owner_alias", x_user_id: "x_owner" }) },
       { label: "oversized controls exact no-op", icon: hugeControls, omitted: 1, invalid: 0, status: 200, current: true },
-      { label: "BLOB still invalid", icon: Buffer.alloc(8, 120), omitted: 0, invalid: 1, status: 503, reason: "db_unavailable" },
+      { label: "BLOB still invalid", icon: Buffer.alloc(8, 120), omitted: 0, iconInvalid: true, invalid: 1, status: 503, reason: "db_unavailable" },
       { label: "TOS still denied", icon: longUrl, omitted: 1, actorImage: longUrl, actorImageOmitted: 1, invalid: 0, status: 403, reason: "tos_required",
         change: w => w.sqlite.exec('UPDATE "user" SET is_tos_accepted = 0 WHERE id = \'u_owner\'') },
       { label: "CostGuard still denied", icon: longUrl, omitted: 1, actorImage: longUrl, actorImageOmitted: 1, invalid: 0, status: 503, reason: "cost_guard_blocked",
@@ -880,7 +880,7 @@ if (runUnderRootTsx(import.meta.url)) {
         change: w => w.sqlite.exec("UPDATE x_users SET approval_status = 'pending' WHERE id = 'x_owner'") },
       { label: "other audit field still invalid", icon: longUrl, omitted: 1, invalid: 1, status: 503, reason: "db_unavailable",
         change: w => w.sqlite.prepare('UPDATE "user" SET email = ? WHERE id = ?').run("e".repeat(513), "u_owner") },
-      { label: "alias-only not exempt", icon: longUrl, omitted: 0, invalid: 1, status: 503, reason: "db_unavailable", requested: "x_owner_alias",
+      { label: "alias-only not exempt", icon: longUrl, omitted: 0, iconInvalid: true, invalid: 1, status: 503, reason: "db_unavailable", requested: "x_owner_alias",
         change: w => insert(w.sqlite, "x_user_aliases", { alias_x_id: "x_owner_alias", x_user_id: "x_owner" }) },
     ];
     for (const fixture of cases) {
