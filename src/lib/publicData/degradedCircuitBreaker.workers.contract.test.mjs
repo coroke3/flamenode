@@ -48,7 +48,11 @@ test("KV write-slot history is bounded and clock rollback fails closed", () => {
   assert.ok(source.includes("let kvWriteHistoryOverflowed = false"));
   assert.ok(source.includes("function getLastKvWriteAttemptAt(key: string): number"));
   assert.ok(source.includes("function noteKvWriteAttempt(key: string, at: number = Date.now()): void"));
-  assert.ok(source.includes('if (elapsed < 0) throw new Error("degraded circuit KV clock moved backwards")'));
+  assert.ok(source.includes("let lastObservedKvWriteClockAt = Number.NEGATIVE_INFINITY"));
+  assert.ok(source.includes("function observeKvWriteClock(nowMs: number): void"));
+  assert.ok(source.includes("observeKvWriteClock(nowMs);"));
+  assert.ok(source.includes("observeKvWriteClock(at);"));
+  assert.ok(source.includes('if (!Number.isFinite(nowMs) || nowMs < lastObservedKvWriteClockAt)'));
   assert.ok(source.includes("lastKvWriteAttemptAt.size >= MAX_TRACKED_KV_WRITE_KEYS"));
   assert.doesNotMatch(source, /lastMissWriteKey/);
 });
