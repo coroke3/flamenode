@@ -129,3 +129,9 @@ public/live/media APIのcache/freshness変更はUXへ影響し得るため、MIG
 - [x] auth/permission/cache/rate/data/effect/FN/UX/tests/target disposition recorded
 - [x] runtime behavior changed = 0
 - [x] reusable transport primitivesとintentional safety exceptionsを分離
+
+### U07 structural audit — 2026-12-01 JST
+
+A static check of the table above found exactly **33 rows / 33 unique method IDs**, covering RH-001 through RH-033 with no missing IDs, extras, duplicate IDs or empty primary-owner cells. This validates only the ownership table's structure; it does not mark any method DONE, mounted, independently reviewed or production-routed.
+
+**SA-110 cross-document discrepancy remains unresolved.** This README records the later D-14-10 allocation to MIG-0644, consistent with the MIG-0644 section and the D-14-10 grouping in `PHASE_6_SPEC.md`. An older U07 sentence in `PHASE_6_SPEC.md` still says MIG-0637. Do not assign SA-110 to both tasks or silently edit the shared spec; obtain the required Lead ledger correction before treating that cross-document ownership as settled.
