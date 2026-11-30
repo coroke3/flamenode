@@ -3353,6 +3353,18 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(short.body.rows[0].sync_error, payload);
         assert.equal(Buffer.byteLength(JSON.stringify(short.body.rows[0]), "utf8"), 48 * 1024);
         assert.equal(short.body.truncated, true);
+        // The exact-fit truncated receipt must retain its last fitting row.
+        // A false-flag shell is one byte larger and would omit it needlessly.
+        const shell = { ...short.body, filters: { ...short.body.filters, sync_status: "" }, rows: [] };
+        const exactStatus = "z".repeat(64 * 1024 - 48 * 1024 - Buffer.byteLength(JSON.stringify(shell), "utf8"));
+        const exact = await get(path + "?sync_status=" + exactStatus);
+        assert.equal(Buffer.byteLength(exact.text, "utf8"), 64 * 1024);
+        assert.equal(exact.body.filters.sync_status, exactStatus);
+        assert.deepEqual(exact.body.rows, short.body.rows);
+        assert.equal(exact.body.truncated, true);
+        const over = await get(path + "?sync_status=" + exactStatus + "z");
+        assert.equal(over.body.rows.length, 0);
+        assert.equal(over.body.truncated, true);
         const longStatus = "z".repeat(16300);
         const long = await get(path + "?sync_status=" + longStatus);
         assert.equal(long.body.filters.sync_status, longStatus);

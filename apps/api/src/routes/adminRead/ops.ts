@@ -1239,11 +1239,12 @@ adminOpsRoutes.get("/youtube-sync", async (c) => {
       missing: missingOnly,
     },
     hasMore,
-    truncated: false,
+    truncated: all.length > 0,
     rows: [],
   };
-  // The echoed filters share the S2 envelope with the list. Prove the
-  // shell fits before materializing its serialized string.
+  // Start with the truncated shell when any rows remain. Its true flag
+  // occupies one byte less than false; charge that byte on the final row.
+  // Prove the shell fits before materializing its serialized string.
   if (!boundedDiagnosticStringsFit({
     ...body,
     filters: { ...body.filters, sync_status: "", privacy: "", availability: "" },
@@ -1252,18 +1253,19 @@ adminOpsRoutes.get("/youtube-sync", async (c) => {
   }
   let wireBytes = utf8Size(body);
   let used = 0;
-  for (const row of all) {
+  for (const [index, row] of all.entries()) {
     const size = utf8Size(row);
     const commaBytes = body.rows.length === 0 ? 0 : 1;
-    // false is one byte longer than true in the initial shell.
+    const completesList = index + 1 === all.length;
+    const finalFlagBytes = completesList ? 1 : 0;
     if (used + size > MAX_OPS_LIST_BYTES ||
-        wireBytes + size + commaBytes > MAX_OPS_HTTP_BYTES) {
-      body.truncated = true;
+        wireBytes + size + commaBytes + finalFlagBytes > MAX_OPS_HTTP_BYTES) {
       break;
     }
     used += size;
     wireBytes += size + commaBytes;
     body.rows.push(row);
+    body.truncated = !completesList;
   }
   return c.json(body);
 });
