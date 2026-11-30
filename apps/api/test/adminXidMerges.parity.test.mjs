@@ -566,6 +566,98 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
 
+  test("MIG-0644 SA-095/097: concurrent reject and restore preserve the committed winner", async () => {
+    // Interpose only at the outer request's real D1 batch boundary. Run the
+    // competing mounted route before allowing the stale batch to execute.
+    // No direct SQL write is used to manufacture a competitor.
+    for (const winner of ["reject", "approve"]) {
+      const side = createSide();
+      try {
+        const { NOW } = seedMergeScenario(side.sqlite);
+        const created = await callHono(side, "", { from_x_user_id: "src_x", to_x_user_id: "tgt_x" });
+        assert.equal(created.status, 200, JSON.stringify(created.body));
+        const parentId = created.body.id;
+        const approved = await callHono(side, `/${parentId}/approve`);
+        assert.equal(approved.status, 200, JSON.stringify(approved.body));
+        const merged = await callHono(side, `/${parentId}/execute`, { confirm: "MERGE" });
+        assert.equal(merged.status, 200, JSON.stringify(merged.body));
+        insert(side.sqlite, "x_identity_requests", {
+          id: "rev-race", request_type: "revert_merge", requested_by_auth_user_id: "u_root",
+          parent_request_id: parentId, revert_deadline_at: NOW + 3600,
+          status: "pending", requested_at: NOW, updated_at: NOW,
+        });
+
+        const tables = [
+          "x_identity_requests", "x_users", "videos", "video_members", "video_chapters",
+          "slots", "slot_reservation_groups", "video_moderation_cases", "video_interactions",
+          "event_staff", "x_user_aliases", "x_user_account_links", "user",
+          "audit_logs", "static_rebuild_queue", "notification_outbox", "public_visibility_fences",
+        ];
+        const dbState = () => Object.fromEntries(tables.map(table => [table,
+          side.sqlite.prepare('SELECT * FROM "' + table + '"').all()
+            .map(row => JSON.stringify(row)).sort()]));
+        const request = () => side.sqlite.prepare("SELECT * FROM x_identity_requests WHERE id=?").get("rev-race");
+        const parent = () => side.sqlite.prepare("SELECT * FROM x_identity_requests WHERE id=?").get(parentId);
+        const creator = () => side.sqlite.prepare("SELECT creator_x_user_id FROM videos WHERE id='v-mrg-1'").get().creator_x_user_id;
+        const auditCount = () => side.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n;
+        const initialParent = parent();
+        const initialAudit = auditCount();
+        assert.equal(request().status, "pending");
+        assert.equal(creator(), "tgt_x");
+        const invoke = kind => callHono(side, `/reverts/rev-race/${kind}`,
+          kind === "approve" ? { confirm: "REVERT" } : {});
+        const originalBatch = side.d1.batch.bind(side.d1);
+        let interposed = false;
+        let committed;
+        let winnerState;
+        const batchesBefore = side.d1.stats.batches;
+        side.d1.batch = async statements => {
+          if (!interposed) {
+            interposed = true;
+            committed = await invoke(winner);
+            winnerState = dbState();
+          }
+          return originalBatch(statements);
+        };
+        let losing;
+        try {
+          losing = await invoke(winner === "reject" ? "approve" : "reject");
+        } finally {
+          side.d1.batch = originalBatch;
+        }
+
+        assert.equal(interposed, true, winner);
+        assert.equal(committed?.status, 200, JSON.stringify(committed?.body));
+        assert.equal(committed.body.ok, true);
+        assert.equal(losing.status, 409, JSON.stringify(losing.body));
+        assert.equal(losing.body.ok, false);
+        assert.equal(losing.headers.get("cache-control"), "private, no-store");
+        assert.equal(side.d1.stats.batches - batchesBefore, 2, "both prepared attempts reach the batch boundary");
+        assert.deepEqual(dbState(), winnerState, "loser must not alter winner's canonical D1, audit, queue or outbox state");
+        assert.equal(request().status, winner === "reject" ? "rejected" : "done");
+        assert.equal(creator(), winner === "reject" ? "tgt_x" : "src_x");
+        assert.equal(auditCount() - initialAudit, winner === "reject" ? 1 : 2);
+        if (winner === "reject") assert.deepEqual(parent(), initialParent);
+        assert.deepEqual(side.queueWakes, [], "candidate Hono path must not wake Queue");
+        assert.deepEqual(side.sqlite.prepare("PRAGMA foreign_key_check").all(), []);
+
+        // A failed restore can perform R2 precommit and compensation. Compare
+        // the safety token rather than byte-identical manifest timestamps.
+        const fence = side.sqlite.prepare("SELECT fence_token, state FROM public_visibility_fences WHERE entity_type='x_user' AND entity_id='src_x'").get();
+        assert.ok(fence);
+        assert.equal(fence.state, winner === "reject" ? "blocked" : "release_pending");
+        const entries = [...side.bucket.store.values()].flatMap(value => {
+          const parsed = JSON.parse(value.text);
+          return Array.isArray(parsed.entities) ? parsed.entities : [];
+        }).filter(entry => entry.entity_type === "x_user" && entry.entity_id === "src_x");
+        assert.equal(entries.length, 1);
+        assert.equal(entries[0].fence_token, fence.fence_token);
+      } finally {
+        side.sqlite.close();
+      }
+    }
+  });
+
   test("MIG-0644 SA-097 paired read retains CURRENT rejection precedence and no side effects", async () => {
     const cur = createSide();
     const hon = createSide();
