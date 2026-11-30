@@ -406,10 +406,10 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.ok(!finalSqls[0].includes("FROM chosen m"), "chapter matching remains against provider-decoded IDs");
         assert.equal((finalSqls[0].match(/\?/g) ?? []).length, bindArgs.length, "one SQL placeholder per bounded bind");
         const routeSource = readFileSync(new URL("../src/routes/adminRead/videoMembers.ts", import.meta.url), "utf8");
-      assert.match(routeSource, /completedChunks \+ Math\.ceil\(groupBytes \/ MAX_MEMBER_ID_JSON_CHUNK_BYTES\)/);
-      assert.match(routeSource, /completedChunks \+ chunks\.length > MAX_MEMBER_ID_JSON_CHUNKS/);
-      assert.doesNotMatch(routeSource, /const encodedIds = ids\.map/);
-      const parsed = AdminVideoMembersResponseSchema.parse(res.body);
+        assert.match(routeSource, /completedChunks \+ Math\.ceil\(groupBytes \/ MAX_MEMBER_ID_JSON_CHUNK_BYTES\)/);
+        assert.match(routeSource, /completedChunks \+ chunks\.length > MAX_MEMBER_ID_JSON_CHUNKS/);
+        assert.doesNotMatch(routeSource, /const encodedIds = ids\.map/);
+        const parsed = AdminVideoMembersResponseSchema.parse(res.body);
         assert.equal(parsed.initialMembers.length, 1);
         assert.equal(parsed.initialMembers[0].comment, "final only");
         assert.deepEqual(parsed.initialMembers[0].chapters, [
@@ -531,6 +531,68 @@ if (runUnderRootTsx(import.meta.url)) {
       }
     } finally {
       sqlite.exec("ROLLBACK TO member_id_groups; RELEASE member_id_groups");
+    }
+  });
+
+  test("#924 rejects aggregate decoded-ID overflow before encoding the full inventory", async () => {
+    const videoId = "av-924-incremental-bind-budget";
+    const path = "/videos/" + videoId + "/members";
+    const ids = Array.from({ length: 100 }, (_, index) => {
+      const prefix = "vm-924-budget-" + String(index).padStart(3, "0") + "-";
+      return prefix + "\u0001".repeat(80_000);
+    });
+    const oneIdJsonBytes = Buffer.byteLength(JSON.stringify(ids[0]));
+    const oneGroupBytes = 4 * oneIdJsonBytes + 5; // four IDs, three commas and array brackets
+    assert.ok(oneGroupBytes <= 1_999_000, "four escaped IDs fit one independently parsed D1 group");
+    assert.ok(oneGroupBytes + oneIdJsonBytes + 1 > 1_999_000, "a fifth escaped ID requires another group");
+    assert.ok(Math.ceil(oneGroupBytes / (64 * 1024)) * 4 > 99,
+      "four full groups exceed the aggregate 99-fragment budget");
+
+    sqlite.exec("SAVEPOINT member_id_incremental_budget");
+    try {
+      const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
+      insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
+      for (const [index, id] of ids.entries()) {
+        insert(sqlite, "video_members", {
+          id, video_id: videoId, name: "Budget " + index, comment: "",
+          order_index: index, is_public_member: 1, can_edit: 0,
+        });
+      }
+
+      const baseD1 = createD1(sqlite);
+      const prepare = baseD1.prepare;
+      let finalPrepared = 0;
+      const d1 = {
+        ...baseD1,
+        prepare(sql) {
+          if (sql.includes("FROM video_chapters c")) finalPrepared++;
+          return prepare(sql);
+        },
+      };
+
+      const originalStringify = JSON.stringify;
+      let encodedControlSlices = 0;
+      JSON.stringify = function(value, ...args) {
+        if (typeof value === "string" && value.includes("\u0001")) encodedControlSlices++;
+        return originalStringify.call(this, value, ...args);
+      };
+      let res;
+      try {
+        res = await call(path, "tok-root", { d1 });
+      } finally {
+        JSON.stringify = originalStringify;
+      }
+
+      assert.equal(res.status, 503);
+      assert.deepEqual(res.body, { error: "unavailable" });
+      assert.equal(res.stats.writes, 0);
+      assert.equal(res.stats.batches, 0);
+      assert.equal(finalPrepared, 0, "aggregate overflow is rejected before preparing the final D1 statement");
+      assert.ok(encodedControlSlices > 0);
+      assert.ok(encodedControlSlices < 500,
+        "only a bounded prefix/current groups are encoded, not all 100 decoded IDs");
+    } finally {
+      sqlite.exec("ROLLBACK TO member_id_incremental_budget; RELEASE member_id_incremental_budget");
     }
   });
 
