@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { drizzle } from "drizzle-orm/d1";
 import { and, eq, getTableColumns, sql } from "drizzle-orm";
-import { planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
+import { beginXIdSlotBindAttempt, completeXIdSlotBind, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { assertChanges } from "../src/audit/mutate.ts";
 import { D1_RESERVED_CALLER_QUERIES, planD1AuditMutationBudget } from "../src/audit/mutateBudget.ts";
@@ -1158,6 +1158,96 @@ test("SA-091 shared mutation preparation fails at the original notification boun
     }), value => value === error);
     assert.deepEqual(calls, phases.slice(0, phases.indexOf(phase) + 1));
   }
+});
+
+function fakeSlotBindDb(row) {
+  return {
+    select() {
+      return {
+        from() {
+          return {
+            where() {
+              return { limit: async () => row ? [row] : [] };
+            },
+          };
+        },
+      };
+    },
+    update(table) { return db.update(table); },
+  };
+}
+
+test("SA-090 shared slot-bind attempt orchestration owns the read, CAS plan and token", async () => {
+  const current = {
+    ...request, status: "approved", slot_bind_status: "pending",
+    slot_bind_attempt_count: 3, slot_bind_updated_at: 15,
+  };
+  let captured = null;
+  const token = await beginXIdSlotBindAttempt(fakeSlotBindDb(current), {
+    requestId: current.id, actorUserId: "reviewer", actorXUserId: "reviewer-x", now: 20,
+  }, async (mutation) => { captured = mutation; });
+  assert.deepEqual(token, { updatedAt: 20, attemptCount: 4 });
+  assert.deepEqual(captured.expectedMutationChanges, [1]);
+  assert.equal(captured.audits[0].before.slot_bind_attempt_count, 3);
+  assert.equal(captured.audits[0].after.slot_bind_attempt_count, 4);
+  assert.equal(captured.audits[0].actor_x_user_id, "reviewer-x");
+
+  let executed = false;
+  const stale = await beginXIdSlotBindAttempt(fakeSlotBindDb({
+    ...current, status: "pending",
+  }), {
+    requestId: current.id, actorUserId: "reviewer", actorXUserId: null, now: 21,
+  }, async () => { executed = true; });
+  assert.equal(stale, null);
+  assert.equal(executed, false);
+  assert.equal(await beginXIdSlotBindAttempt(fakeSlotBindDb(null), {
+    requestId: current.id, actorUserId: "reviewer", actorXUserId: null, now: 21,
+  }, async () => { executed = true; }), null);
+  assert.equal(executed, false);
+});
+
+test("SA-090 shared slot-bind completion retains caller CAS token and current-token fallback", async () => {
+  const current = {
+    ...request, status: "approved", slot_bind_status: "pending",
+    slot_bind_attempt_count: 4, slot_bind_updated_at: 20,
+  };
+  let captured = null;
+  assert.equal(await completeXIdSlotBind(fakeSlotBindDb(current), {
+    requestId: current.id,
+    expectedToken: { updatedAt: 15, attemptCount: 3 },
+    actorUserId: "reviewer", actorXUserId: "reviewer-x", now: 30,
+  }, async (mutation) => { captured = mutation; }), true);
+  assert.deepEqual(captured.expectedMutationChanges, [1]);
+  assert.equal(captured.audits[0].after.slot_bind_status, "complete");
+  assert.equal(captured.audits[0].after.slot_bind_updated_at, 30);
+  const callerTokenSql = captured.mutationStatements[0].toSQL();
+  assert.ok(callerTokenSql.params.includes(3));
+  assert.ok(callerTokenSql.params.includes(15));
+
+  captured = null;
+  assert.equal(await completeXIdSlotBind(fakeSlotBindDb(current), {
+    requestId: current.id, actorUserId: "reviewer", actorXUserId: null, now: 31,
+  }, async (mutation) => { captured = mutation; }), true);
+  const currentTokenSql = captured.mutationStatements[0].toSQL();
+  assert.ok(currentTokenSql.params.includes(4));
+  assert.ok(currentTokenSql.params.includes(20));
+
+  let executed = false;
+  assert.equal(await completeXIdSlotBind(fakeSlotBindDb({
+    ...current, slot_bind_status: "complete",
+  }), {
+    requestId: current.id, actorUserId: "reviewer", actorXUserId: null,
+  }, async () => { executed = true; }), true);
+  assert.equal(executed, false);
+  assert.equal(await completeXIdSlotBind(fakeSlotBindDb({
+    ...current, status: "pending",
+  }), {
+    requestId: current.id, actorUserId: "reviewer", actorXUserId: null,
+  }, async () => { executed = true; }), false);
+  assert.equal(await completeXIdSlotBind(fakeSlotBindDb(null), {
+    requestId: current.id, actorUserId: "reviewer", actorXUserId: null,
+  }, async () => { executed = true; }), false);
+  assert.equal(executed, false);
 });
 
 test("SA-090 slot-bind attempt preserves CURRENT marker CAS, audit, and rollback", () => {

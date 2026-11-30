@@ -14,7 +14,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "@flamenode/server-core/xid/linkRequestReview";
+import { beginXIdSlotBindAttempt, completeXIdSlotBind, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications, type XIdSlotBindCasToken } from "@flamenode/server-core/xid/linkRequestReview";
 import { canManageXIdLinkRequests } from "@/lib/auth/ownership";
 import { writeGuard } from "@/lib/auth/writeGuard";
 import type { DB } from "@/lib/db/client";
@@ -167,11 +167,6 @@ type SlotBindResult = {
   complete: boolean;
 };
 
-type SlotBindCasToken = {
-  updatedAt: number;
-  attemptCount: number;
-};
-
 function isSlotBindRequestType(
   value: XIdentityRequestRow["request_type"],
 ): value is (typeof SLOT_BIND_REQUEST_TYPES)[number] {
@@ -249,77 +244,6 @@ async function canBindUnassignedSlotsAfterApproval(args: {
   });
 }
 
-async function markSlotBindAttempt(args: {
-  db: DB;
-  requestId: string;
-  actorUserId: string;
-  actorXUserId: string | null;
-}): Promise<SlotBindCasToken | null> {
-  const current = (
-    await args.db
-      .select()
-      .from(xIdentityRequests)
-      .where(eq(xIdentityRequests.id, args.requestId))
-      .limit(1)
-  )[0];
-  if (
-    !current ||
-    current.status !== "approved" ||
-    current.slot_bind_status !== "pending"
-  ) {
-    return null;
-  }
-
-  const now = Math.floor(Date.now() / 1000);
-  await mutateWithAudit(args.db, planXIdSlotBindAttempt(args.db, {
-    current,
-    actorUserId: args.actorUserId,
-    actorXUserId: args.actorXUserId,
-    now,
-  }));
-  return {
-    updatedAt: now,
-    attemptCount: current.slot_bind_attempt_count + 1,
-  };
-}
-
-async function markSlotBindComplete(args: {
-  db: DB;
-  requestId: string;
-  expectedSlotBindUpdatedAt: number | null;
-  expectedSlotBindAttemptCount: number;
-  actorUserId: string;
-  actorXUserId: string | null;
-}): Promise<boolean> {
-  const current = (
-    await args.db
-      .select()
-      .from(xIdentityRequests)
-      .where(eq(xIdentityRequests.id, args.requestId))
-      .limit(1)
-  )[0];
-  if (!current) return false;
-  if (current.slot_bind_status === "complete") return true;
-  if (current.status !== "approved" || current.slot_bind_status !== "pending") {
-    return false;
-  }
-
-  const now = Math.floor(Date.now() / 1000);
-  const update = {
-    slot_bind_status: "complete" as const,
-    slot_bind_updated_at: now,
-  };
-  await mutateWithAudit(args.db, planXIdSlotBindComplete(args.db, {
-    current,
-    expectedSlotBindUpdatedAt: args.expectedSlotBindUpdatedAt,
-    expectedSlotBindAttemptCount: args.expectedSlotBindAttemptCount,
-    actorUserId: args.actorUserId,
-    actorXUserId: args.actorXUserId,
-    update,
-  }));
-  return true;
-}
-
 /**
  * Alias/slot bind は既存の正本を再利用するため、canonical resolver の
  * pending/imported 許容をそのまま使わず、公開可能な approved 行へ限定する。
@@ -388,7 +312,7 @@ async function bindReservedSlotsOnXApproval(args: {
   // Keep the CAS token owned by this binder. Re-reading the latest token at
   // completion could let a concurrent retry complete a request while new
   // unbound reservations are still being added.
-  let lastSlotBindToken: SlotBindCasToken | null = null;
+  let lastSlotBindToken: XIdSlotBindCasToken | null = null;
 
   for (let page = 0; page < MAX_SLOT_BIND_PAGES_PER_REQUEST; page += 1) {
     const candidateRows = await args.db
@@ -415,12 +339,12 @@ async function bindReservedSlotsOnXApproval(args: {
       break;
     }
 
-    const bindUpdatedAt = await markSlotBindAttempt({
-      db: args.db,
+    const bindUpdatedAt = await beginXIdSlotBindAttempt(args.db, {
       requestId: args.requestId,
       actorUserId: args.operatorAuthUserId,
       actorXUserId: args.operatorActorXUserId,
-    });
+      now: Math.floor(Date.now() / 1000),
+    }, (mutation) => mutateWithAudit(args.db, mutation));
     if (bindUpdatedAt === null) break;
     lastSlotBindToken = bindUpdatedAt;
 
@@ -528,14 +452,15 @@ async function bindReservedSlotsOnXApproval(args: {
       expectedSlotBindAttemptCount !== null &&
       (expectedSlotBindUpdatedAt !== null || lastSlotBindToken === null)
     ) {
-      await markSlotBindComplete({
-        db: args.db,
+      await completeXIdSlotBind(args.db, {
         requestId: args.requestId,
-        expectedSlotBindUpdatedAt,
-        expectedSlotBindAttemptCount,
+        expectedToken: {
+          updatedAt: expectedSlotBindUpdatedAt,
+          attemptCount: expectedSlotBindAttemptCount,
+        },
         actorUserId: args.operatorAuthUserId,
         actorXUserId: args.operatorActorXUserId,
-      });
+      }, (mutation) => mutateWithAudit(args.db, mutation));
     }
   }
 
@@ -561,14 +486,15 @@ async function retryApprovedSlotBind(
         .limit(1)
     )[0];
     if (current) {
-      await markSlotBindComplete({
-        db: operator.db,
+      await completeXIdSlotBind(operator.db, {
         requestId: request.id,
-        expectedSlotBindUpdatedAt: current.slot_bind_updated_at,
-        expectedSlotBindAttemptCount: current.slot_bind_attempt_count,
+        expectedToken: {
+          updatedAt: current.slot_bind_updated_at,
+          attemptCount: current.slot_bind_attempt_count,
+        },
         actorUserId: operator.authUserId,
         actorXUserId: operator.actorXUserId,
-      });
+      }, (mutation) => mutateWithAudit(operator.db, mutation));
     }
     return [];
   }
@@ -587,14 +513,15 @@ async function retryApprovedSlotBind(
         .limit(1)
     )[0];
     if (current) {
-      await markSlotBindComplete({
-        db: operator.db,
+      await completeXIdSlotBind(operator.db, {
         requestId: request.id,
-        expectedSlotBindUpdatedAt: current.slot_bind_updated_at,
-        expectedSlotBindAttemptCount: current.slot_bind_attempt_count,
+        expectedToken: {
+          updatedAt: current.slot_bind_updated_at,
+          attemptCount: current.slot_bind_attempt_count,
+        },
         actorUserId: operator.authUserId,
         actorXUserId: operator.actorXUserId,
-      });
+      }, (mutation) => mutateWithAudit(operator.db, mutation));
     }
     return [];
   }
@@ -998,14 +925,15 @@ async function approveXIdLinkRequestOnce(
         .limit(1)
     )[0];
     if (current) {
-      await markSlotBindComplete({
-        db,
+      await completeXIdSlotBind(db, {
         requestId: request.id,
-        expectedSlotBindUpdatedAt: current.slot_bind_updated_at,
-        expectedSlotBindAttemptCount: current.slot_bind_attempt_count,
+        expectedToken: {
+          updatedAt: current.slot_bind_updated_at,
+          attemptCount: current.slot_bind_attempt_count,
+        },
         actorUserId: operatorAuthUserId,
         actorXUserId: operatorActorXUserId,
-      });
+      }, (mutation) => mutateWithAudit(db, mutation));
     }
   }
 

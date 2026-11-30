@@ -1264,6 +1264,92 @@ export function planXIdSlotBindComplete(
   };
 }
 
+export type XIdSlotBindCasToken = {
+  updatedAt: number | null;
+  attemptCount: number;
+};
+
+export type XIdSlotBindMutationExecutor = (
+  mutation: AtomicAuditMutationInput,
+) => Promise<unknown>;
+
+/**
+ * Shared SA-090 attempt orchestration. The host supplies its CURRENT audit
+ * executor so Next retains its lazy Queue-wake context; the core owns the
+ * request read, attempt CAS plan and complete audit snapshot.
+ */
+export async function beginXIdSlotBindAttempt(
+  db: ServerCoreDb,
+  input: {
+    requestId: string;
+    actorUserId: string;
+    actorXUserId: string | null;
+    now: number;
+  },
+  executeMutation: XIdSlotBindMutationExecutor,
+): Promise<XIdSlotBindCasToken | null> {
+  const current = (
+    await db.select().from(xIdentityRequests)
+      .where(eq(xIdentityRequests.id, input.requestId)).limit(1)
+  )[0];
+  if (!current || current.status !== "approved" || current.slot_bind_status !== "pending") {
+    return null;
+  }
+  await executeMutation(planXIdSlotBindAttempt(db, {
+    current,
+    actorUserId: input.actorUserId,
+    actorXUserId: input.actorXUserId,
+    now: input.now,
+  }));
+  return {
+    updatedAt: input.now,
+    attemptCount: current.slot_bind_attempt_count + 1,
+  };
+}
+
+/**
+ * Shared SA-090 completion orchestration. When supplied, expectedToken is the
+ * exact token earned by this binder; it is never refreshed from a newer read.
+ * Without a token (no work was needed), the current row supplies the CAS token.
+ */
+export async function completeXIdSlotBind(
+  db: ServerCoreDb,
+  input: {
+    requestId: string;
+    expectedToken?: XIdSlotBindCasToken;
+    actorUserId: string;
+    actorXUserId: string | null;
+    now?: number;
+  },
+  executeMutation: XIdSlotBindMutationExecutor,
+): Promise<boolean> {
+  const current = (
+    await db.select().from(xIdentityRequests)
+      .where(eq(xIdentityRequests.id, input.requestId)).limit(1)
+  )[0];
+  if (!current) return false;
+  if (current.slot_bind_status === "complete") return true;
+  if (current.status !== "approved" || current.slot_bind_status !== "pending") {
+    return false;
+  }
+  const expectedToken = input.expectedToken ?? {
+    updatedAt: current.slot_bind_updated_at,
+    attemptCount: current.slot_bind_attempt_count,
+  };
+  await executeMutation(planXIdSlotBindComplete(db, {
+    current,
+    expectedSlotBindUpdatedAt: expectedToken.updatedAt,
+    expectedSlotBindAttemptCount: expectedToken.attemptCount,
+    actorUserId: input.actorUserId,
+    actorXUserId: input.actorXUserId,
+    update: {
+      slot_bind_status: "complete",
+      slot_bind_updated_at: input.now ?? Math.floor(Date.now() / 1000),
+    },
+  }));
+  return true;
+}
+
 /**
  * U05x-C: group reserved slot rows by event and retain the CURRENT atomic
  * per-event chunk limit. The caller supplies the existing slot-row bound so
