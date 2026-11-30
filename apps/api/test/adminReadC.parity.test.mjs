@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { cookie, createD1, createSqlite, insert, runUnderRootTsx } from "./support/personalHarness.mjs";
 import { seed } from "./support/adminReadSeed.mjs";
@@ -404,7 +405,11 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.ok(finalSqls[0].includes("member_id_json_groups") && finalSqls[0].includes("json_each(group_row.payload)"));
         assert.ok(!finalSqls[0].includes("FROM chosen m"), "chapter matching remains against provider-decoded IDs");
         assert.equal((finalSqls[0].match(/\?/g) ?? []).length, bindArgs.length, "one SQL placeholder per bounded bind");
-        const parsed = AdminVideoMembersResponseSchema.parse(res.body);
+        const routeSource = readFileSync(new URL("../src/routes/adminRead/videoMembers.ts", import.meta.url), "utf8");
+      assert.match(routeSource, /completedChunks \+ Math\.ceil\(groupBytes \/ MAX_MEMBER_ID_JSON_CHUNK_BYTES\)/);
+      assert.match(routeSource, /completedChunks \+ chunks\.length > MAX_MEMBER_ID_JSON_CHUNKS/);
+      assert.doesNotMatch(routeSource, /const encodedIds = ids\.map/);
+      const parsed = AdminVideoMembersResponseSchema.parse(res.body);
         assert.equal(parsed.initialMembers.length, 1);
         assert.equal(parsed.initialMembers[0].comment, "final only");
         assert.deepEqual(parsed.initialMembers[0].chapters, [

@@ -134,6 +134,15 @@ function utf8ByteLength(value: string): number {
   return bytes;
 }
 
+function* memberIdsJsonFragments(ids: readonly string[]): Generator<string, void, unknown> {
+  yield "[";
+  for (let index = 0; index < ids.length; index++) {
+    if (index > 0) yield ",";
+    yield* jsonStringFragments(ids[index]!);
+  }
+  yield "]";
+}
+
 function chunkJsonFragments(fragments: Iterable<string>): string[] {
   const chunks: string[] = [];
   let chunk = "";
@@ -162,46 +171,55 @@ function chunkJsonFragments(fragments: Iterable<string>): string[] {
   return chunks;
 }
 
-function memberIdsJsonGroups(ids: readonly string[]): string[][] {
-  const encodedIds = ids.map((id) => {
-    const fragments = Array.from(jsonStringFragments(id));
-    const bytes = fragments.reduce((total, fragment) => total + utf8ByteLength(fragment), 0);
-    return { fragments, bytes };
-  });
-  const groups: Array<Array<{ fragments: string[]; bytes: number }>> = [];
-  let group: Array<{ fragments: string[]; bytes: number }> = [];
-  let groupBytes = 2; // opening and closing JSON array brackets
-  for (const encoded of encodedIds) {
-    const nextBytes = groupBytes + (group.length > 0 ? 1 : 0) + encoded.bytes;
-    if (group.length > 0 && nextBytes > MAX_MEMBER_ID_JSON_GROUP_BYTES) {
-      groups.push(group);
-      group = [];
-      groupBytes = 2;
-    }
-    const groupedBytes = groupBytes + (group.length > 0 ? 1 : 0) + encoded.bytes;
-    if (groupedBytes > MAX_MEMBER_ID_JSON_GROUP_BYTES) {
-      // One JSON-escaped ID cannot be represented within D1's string-size limit.
+function jsonStringByteLength(value: string): number {
+  let bytes = 0;
+  for (const fragment of jsonStringFragments(value)) {
+    bytes += utf8ByteLength(fragment);
+    if (bytes > MAX_MEMBER_ID_JSON_GROUP_BYTES - 2) {
+      // One JSON-escaped ID cannot fit in an independently parsed D1 payload.
       throw new Error("member_ids_too_large");
     }
-    group.push(encoded);
-    groupBytes = groupedBytes;
   }
-  if (group.length > 0) groups.push(group);
-  if (groups.length === 0) groups.push([]);
+  return bytes;
+}
 
-  const chunksByGroup = groups.map((items) => {
-    function* fragments(): Generator<string, void, unknown> {
-      yield "[";
-      for (let index = 0; index < items.length; index++) {
-        if (index > 0) yield ",";
-        yield* items[index]!.fragments;
-      }
-      yield "]";
+function memberIdsJsonGroups(ids: readonly string[]): string[][] {
+  const chunksByGroup: string[][] = [];
+  let group: string[] = [];
+  let groupBytes = 2; // opening and closing JSON array brackets
+  let completedChunks = 0;
+
+  const finalizeGroup = () => {
+    if (group.length === 0) return;
+    const chunks = chunkJsonFragments(memberIdsJsonFragments(group));
+    if (completedChunks + chunks.length > MAX_MEMBER_ID_JSON_CHUNKS) {
+      throw new Error("member_ids_too_large");
     }
-    return chunkJsonFragments(fragments());
-  });
-  const totalChunks = chunksByGroup.reduce((total, chunks) => total + chunks.length, 0);
-  if (totalChunks > MAX_MEMBER_ID_JSON_CHUNKS) throw new Error("member_ids_too_large");
+    completedChunks += chunks.length;
+    chunksByGroup.push(chunks);
+    group = [];
+    groupBytes = 2;
+  };
+
+  for (const id of ids) {
+    const idBytes = jsonStringByteLength(id);
+    const nextBytes = groupBytes + (group.length > 0 ? 1 : 0) + idBytes;
+    if (group.length > 0 && nextBytes > MAX_MEMBER_ID_JSON_GROUP_BYTES) finalizeGroup();
+
+    const groupedBytes = groupBytes + (group.length > 0 ? 1 : 0) + idBytes;
+    if (groupedBytes > MAX_MEMBER_ID_JSON_GROUP_BYTES) throw new Error("member_ids_too_large");
+    group.push(id);
+    groupBytes = groupedBytes;
+
+    // Charge the current group's lower-bound chunk count immediately; finalized groups
+    // are charged by their exact UTF-8-safe chunk count in finalizeGroup().
+    if (completedChunks + Math.ceil(groupBytes / MAX_MEMBER_ID_JSON_CHUNK_BYTES) > MAX_MEMBER_ID_JSON_CHUNKS) {
+      throw new Error("member_ids_too_large");
+    }
+  }
+
+  finalizeGroup();
+  if (chunksByGroup.length === 0) chunksByGroup.push(chunkJsonFragments(memberIdsJsonFragments([])));
   return chunksByGroup;
 }
 
