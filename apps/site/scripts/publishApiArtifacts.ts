@@ -3,8 +3,10 @@
  * event API JSON. Never creates credentials, clients or production bindings.
  */
 import { createHash } from "node:crypto";
+import { isUint8Array } from "node:util/types";
 import { EVENT_INDEX_KEY, eventDetailKey, eventReleaseKey } from "../src/lib/publicDataLoader.ts";
 import { eventReleaseObjectKey } from "../../../src/lib/publicData/staticEventDetailCore.ts";
+import { EVENT_RELEASE_MAX_VIDEOS, EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO } from "../../../src/lib/publicData/staticEventReleaseCore.ts";
 import { MAX_SNAPSHOT_BYTES, type ProduceResult, type ProducedSnapshot } from "./produceSnapshots.ts";
 
 const RELEASE_SOURCE_PATTERN = /^snapshot\/event-release\/([A-Za-z0-9_-]{1,128})\.json$/;
@@ -13,12 +15,15 @@ const MAX_API_ARTIFACT_BYTES = 2 * 1024 * 1024;
 const MAX_API_RELEASE_OBJECTS = 5000;
 // CURRENT rebuildEventsIndex selects the latest 200 non-point public events.
 const MAX_EVENT_INDEX_ROWS = 200;
+// CURRENT rebuildEventGroupSections caps groups and members independently.
+const MAX_EVENT_GROUP_ROWS = 50;
+const MAX_EVENT_GROUP_MEMBERS = 20;
 // Same path-safe legacy ID set as the build producer (leading _/- valid).
 const EVENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_READBACK_RETRIES = 3;
 
 export interface ApiArtifactBucket {
-  get(key: string): Promise<{ text(): Promise<string>; size?: number } | null>;
+  get(key: string): Promise<{ body: ReadableStream<Uint8Array>; size?: number } | null>;
   put(key: string, body: string): Promise<unknown>;
 }
 
@@ -35,6 +40,10 @@ export interface ApiArtifactPublishReport {
   retries: number;
   verified: number;
   bytes: number;
+}
+
+function hasNonblankText(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
 }
 
 function digest(body: string): string {
@@ -118,6 +127,63 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
         digest(body) !== snapshot.sha256 || digest(body) !== envelope.sha256) {
       throw new Error("api artifact publish: payload digest or byte budget mismatch");
     }
+    // The digest binds bytes to the envelope, not their event identity. A
+    // validly hashed index or another event's body must not satisfy a detail
+    // or release key (notably the legacy events/index.json collision).
+    const detail = EVENT_DETAIL_SOURCE_PATTERN.exec(sourceKey);
+    const release = RELEASE_SOURCE_PATTERN.exec(sourceKey);
+    const expectedId = (detail ?? release)?.[1];
+    if (expectedId !== undefined) {
+      const payload = envelope.payload;
+      const event = payload?.event;
+      if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
+          !event || typeof event !== "object" || Array.isArray(event) ||
+          event.id !== expectedId || event.visibility_status !== "public" ||
+          typeof event.title !== "string" || !event.title.trim() ||
+          (release && payload.schema_version !== 1)) {
+        throw new Error("api artifact publish: event payload identity, visibility or schema mismatch");
+      }
+      if (release && (!Array.isArray(payload.videos) ||
+          payload.videos.length > EVENT_RELEASE_MAX_VIDEOS)) {
+        throw new Error("api artifact publish: event release videos are invalid or over budget");
+      }
+      if (release) {
+        const videoIds = new Set<string>();
+        for (const video of payload.videos) {
+          if (!video || typeof video !== "object" || Array.isArray(video)) {
+            throw new Error("api artifact publish: event release member rows are invalid or over budget");
+          }
+          const row = video as { id?: unknown; title?: unknown; visibility_status?: unknown; status?: unknown; members?: unknown };
+          // CURRENT trims IDs, deduplicates videos through a Map, and selects a NOT NULL title.
+          // It preserves a blank legacy title verbatim, so require the field/type but do not add a new nonblank-title policy.
+          if (typeof row.id !== "string" || !row.id.trim() || row.id !== row.id.trim() ||
+              typeof row.title !== "string" || videoIds.has(row.id)) {
+            throw new Error("api artifact publish: event release video identity mismatch");
+          }
+          videoIds.add(row.id);
+          const members = row.members;
+          if (!Array.isArray(members) || members.length > EVENT_RELEASE_MAX_MEMBERS_PER_VIDEO ||
+              members.some((member: unknown) => !member || typeof member !== "object" || Array.isArray(member))) {
+            throw new Error("api artifact publish: event release member rows are invalid or over budget");
+          }
+          // Match the canonical release reader's nested visibility fence without
+          // normalizing or rewriting the exact bytes selected for publication.
+          if (row.visibility_status !== "public" ||
+              (row.status != null && row.status !== "public") ||
+              members.some((member: { is_public_member?: unknown }) =>
+                member.is_public_member != null && member.is_public_member !== 1 && member.is_public_member !== true)) {
+            throw new Error("api artifact publish: event release nested visibility mismatch");
+          }
+          // The CURRENT producer trims and skips blank member names before emission.
+          if (members.some((member: { name?: unknown }) => {
+            const name = member.name;
+            return !hasNonblankText(name) || name !== name.trim();
+          })) {
+            throw new Error("api artifact publish: event release member identity mismatch");
+          }
+        }
+      }
+    }
     if (publishedSourceKeys.has(sourceKey)) {
       verifiedBodies.set(sourceKey, body);
     }
@@ -144,9 +210,11 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       throw new Error("api artifact publish: invalid event index entry");
     }
-    const row = item as { id?: unknown; visibility_status?: unknown };
+    const row = item as { id?: unknown; title?: unknown; visibility_status?: unknown };
+    // The CURRENT projection includes title and visibility_status. Readers
+    // discard entries without either; a verified release alone is insufficient.
     if (typeof row.id !== "string" || !EVENT_ID_PATTERN.test(row.id) ||
-        (row.visibility_status !== undefined && row.visibility_status !== "public") ||
+        !hasNonblankText(row.title) || row.visibility_status !== "public" ||
         indexIds.has(row.id)) {
       throw new Error("api artifact publish: invalid, duplicate or nonpublic event index entry");
     }
@@ -158,6 +226,34 @@ export function selectApiArtifacts(result: Pick<ProduceResult, "snapshots" | "ma
   if ([...indexIds].some((id) => !releaseIds.has(id))) {
     throw new Error("api artifact publish: event index / release set mismatch");
   }
+  // CURRENT emits public group events separately from the capped global list.
+  // A group-only event is valid, but it must have the same verified release
+  // coverage as a global item. Groups historically omit visibility_status.
+  // Keep historical group identity handling in the reader: a legacy source
+  // group with a blank id/slug/name is omitted there, not a whole-build failure.
+  const groups = (eventIndex as { group_sections?: unknown }).group_sections;
+  if (groups !== undefined) {
+    if (!Array.isArray(groups) || groups.length > MAX_EVENT_GROUP_ROWS) {
+      throw new Error("api artifact publish: invalid event group sections or over budget");
+    }
+    for (const group of groups) {
+      if (!group || typeof group !== "object" || Array.isArray(group) ||
+          (group.visibility_status != null && group.visibility_status !== "public") ||
+          !Array.isArray(group.events) || group.events.length > MAX_EVENT_GROUP_MEMBERS) {
+        throw new Error("api artifact publish: invalid event group section");
+      }
+      const groupEventIds = new Set<string>();
+      for (const row of group.events) {
+        if (!row || typeof row !== "object" || Array.isArray(row) ||
+            typeof row.id !== "string" || !EVENT_ID_PATTERN.test(row.id) ||
+            !hasNonblankText(row.title) || row.visibility_status !== "public" ||
+            !releaseIds.has(row.id) || groupEventIds.has(row.id)) {
+          throw new Error("api artifact publish: invalid event group reference");
+        }
+        groupEventIds.add(row.id);
+      }
+    }
+  }
   return artifacts;
 }
 
@@ -166,13 +262,41 @@ async function readExisting(bucket: ApiArtifactBucket, target: ApiArtifactToPubl
   if (!object) return false;
   if (object.size !== undefined &&
       (!Number.isSafeInteger(object.size) || object.size < 0 || object.size > MAX_API_ARTIFACT_BYTES)) {
+    // Reject before reading, but dispose of the body already returned by the adapter.
+    try { void object.body.cancel().catch(() => {}); } catch { /* Preserve the size rejection. */ }
     throw new Error("api artifact publish: remote object exceeds comparison budget");
   }
-  const body = await object.text();
-  if (Buffer.byteLength(body, "utf8") > MAX_API_ARTIFACT_BYTES) {
-    throw new Error("api artifact publish: remote object exceeds comparison budget");
+  // Hash the stored bytes, not decoded UTF-8 text (which can lose a BOM or
+  // replace malformed bytes). Stream the comparison to enforce the cap even
+  // when the adapter omits or understates its size receipt.
+  const reader = object.body.getReader();
+  const hash = createHash("sha256");
+  let bytes = 0;
+  let complete = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) { complete = true; break; }
+      if (!isUint8Array(value)) {
+        throw new Error("api artifact publish: invalid remote byte chunk");
+      }
+      bytes += value.byteLength;
+      if (bytes > MAX_API_ARTIFACT_BYTES) {
+        throw new Error("api artifact publish: remote object exceeds comparison budget");
+      }
+      hash.update(value);
+    }
+  } finally {
+    if (!complete) {
+      // Cancellation is best effort; a stalled adapter must not delay a terminal rejection.
+      try { void reader.cancel().catch(() => {}); } catch { /* Preserve the comparison failure. */ }
+    }
+    reader.releaseLock();
   }
-  return digest(body) === target.sha256;
+  if (object.size !== undefined && object.size !== bytes) {
+    throw new Error("api artifact publish: remote object size mismatch");
+  }
+  return hash.digest("hex") === target.sha256;
 }
 
 /**
