@@ -153,7 +153,12 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
     a.x_name === b.x_name ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : a.x_name < b.x_name ? -1 : 1,
   );
   const events = armOf<UnslottedEventRow>(arms, "ev");
-  const hasMore = armOne<{ more: number }>(arms, "ev_more")?.more === 1;
+  const moreRows = armOf<{ more?: unknown }>(arms, "ev_more");
+  const more = moreRows[0]?.more;
+  if (moreRows.length !== 1 || (more !== 0 && more !== 1)) {
+    throw new Error("entry_continuation_invalid");
+  }
+  const hasMore = more === 1;
   const questionsByEvent = groupCustomQuestions(
     nestedRows<CustomQuestionRow>(arms, "cq"),
     events.map((event) => event.id),
