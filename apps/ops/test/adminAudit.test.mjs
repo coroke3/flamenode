@@ -353,7 +353,9 @@ test("MIG-0733 U01: restore status badges preserve CURRENT row visibility in all
         assert.ok(link,view+" detail link "+index);
         const item=link.closest(view==="table"?"tr":"article");
         assert.ok(item,view+" row "+index);
-        const badges=[...item.querySelectorAll(".fn-badge")];
+        const badges=view==="table"
+          ? [...item.children[1].querySelectorAll(".fn-badge"),...item.children[3].querySelectorAll(".fn-badge")]
+          : [...(item.querySelector("p")?.querySelectorAll(".fn-badge")??[])];
         assert.deepEqual(badges.map(badge=>badge.textContent),label===null?["UPDATE"]:["UPDATE",label],view+" status "+cases[index][0]);
         if(tone!==null)assert.ok(badges[1].classList.contains("fn-badge-"+tone));
       });
