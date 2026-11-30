@@ -19,8 +19,10 @@ const TARGET_LINKS:Record<string,(id:string)=>string> = {
   system_settings:()=>"/admin/cost-guard",
 };
 function dateJst(timestamp:number):string {
+  const date=new Date(timestamp*1000);
+  if(Number.isNaN(date.getTime()))return "-";
   return new Intl.DateTimeFormat("ja-JP",{timeZone:"Asia/Tokyo",year:"numeric",month:"2-digit",day:"2-digit",
-    hour:"2-digit",minute:"2-digit",second:"2-digit"}).format(new Date(timestamp*1000));
+    hour:"2-digit",minute:"2-digit",second:"2-digit"}).format(date);
 }
 function jsonPretty(raw:string|null):string {
   if(raw===null)return "(null)";

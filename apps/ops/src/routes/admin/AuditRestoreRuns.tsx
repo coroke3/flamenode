@@ -4,9 +4,13 @@ import { createAdminAuditApi, type AuditAuditApi } from "../../api/adminAudit.js
 import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 
-const format = (at:number)=>new Intl.DateTimeFormat("ja-JP",{
-  timeZone:"Asia/Tokyo",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",
-}).format(new Date(at*1000));
+const format = (at:number):string=>{
+  const date=new Date(at*1000);
+  if(Number.isNaN(date.getTime()))return "-";
+  return new Intl.DateTimeFormat("ja-JP",{
+    timeZone:"Asia/Tokyo",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",
+  }).format(date);
+};
 export function AuditRestoreRuns({fetchFn=fetch}:{fetchFn?:OpsFetch}):React.ReactElement {
   const api=React.useMemo(()=>createAdminAuditApi(fetchFn),[fetchFn]);
   const state=useApiResult(signal=>api.runs(signal),"audit-restore-runs");
