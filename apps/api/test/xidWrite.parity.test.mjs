@@ -852,17 +852,27 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("SEC-726: direct no-op can omit only the oversized TEXT audit icon, never authorization or mutation data", async () => {
+  test("SEC-726: direct no-op can omit oversized TEXT actor snapshot fields only, never authorization or mutation data", async () => {
     const longUrl = "https://cdn.example/" + "x".repeat(2100);
     const hugeControls = "\u0001".repeat(180_000);
     const cases = [
       { label: "ordinary exact", icon: "https://cdn.example/icon", omitted: 0, invalid: 0, status: 200, current: true },
       { label: "valid long exact", icon: longUrl, omitted: 1, invalid: 0, status: 200, current: true },
+      { label: "valid long actor image exact", icon: "https://cdn.example/icon", actorImage: longUrl, actorImageOmitted: 1, invalid: 0, status: 200, current: true },
+      { label: "both oversized actor fields exact", icon: longUrl, actorImage: longUrl, omitted: 1, actorImageOmitted: 1, invalid: 0, status: 200, current: true },
+      { label: "actor image BLOB remains invalid", icon: "https://cdn.example/icon", actorImage: Buffer.alloc(8, 120), actorImageInvalid: true, invalid: 1, status: 503, reason: "db_unavailable" },
+      { label: "actor image on different target is not exempt", icon: "https://cdn.example/icon", actorImage: longUrl, actorImageInvalid: true, invalid: 1, status: 503, requested: "x_new_owner_target",
+        change: w => {
+          insert(w.sqlite, "x_users", { id: "x_new_owner_target", x_name: "New target", approval_status: "approved" });
+          insert(w.sqlite, "x_user_account_links", { auth_user_id: "u_owner", x_user_id: "x_new_owner_target", link_role: "manager" });
+        } },
+      { label: "actor image alias-only is not exempt", icon: "https://cdn.example/icon", actorImage: longUrl, actorImageInvalid: true, invalid: 1, status: 503, requested: "x_owner_alias",
+        change: w => insert(w.sqlite, "x_user_aliases", { alias_x_id: "x_owner_alias", x_user_id: "x_owner" }) },
       { label: "oversized controls exact no-op", icon: hugeControls, omitted: 1, invalid: 0, status: 200, current: true },
       { label: "BLOB still invalid", icon: Buffer.alloc(8, 120), omitted: 0, invalid: 1, status: 503, reason: "db_unavailable" },
-      { label: "TOS still denied", icon: longUrl, omitted: 1, invalid: 0, status: 403, reason: "tos_required",
+      { label: "TOS still denied", icon: longUrl, omitted: 1, actorImage: longUrl, actorImageOmitted: 1, invalid: 0, status: 403, reason: "tos_required",
         change: w => w.sqlite.exec('UPDATE "user" SET is_tos_accepted = 0 WHERE id = \'u_owner\'') },
-      { label: "CostGuard still denied", icon: longUrl, omitted: 1, invalid: 0, status: 503, reason: "cost_guard_blocked",
+      { label: "CostGuard still denied", icon: longUrl, omitted: 1, actorImage: longUrl, actorImageOmitted: 1, invalid: 0, status: 503, reason: "cost_guard_blocked",
         change: w => w.sqlite.prepare("UPDATE system_settings SET disabled_features_json = ? WHERE id = 'default'").run(JSON.stringify(["xid_links"])) },
       { label: "link still required", icon: longUrl, omitted: 1, invalid: 0, status: 403,
         change: w => w.sqlite.exec("DELETE FROM x_user_account_links WHERE auth_user_id = 'u_owner' AND x_user_id = 'x_owner'") },
@@ -877,6 +887,9 @@ if (runUnderRootTsx(import.meta.url)) {
       const w = world();
       try {
         w.sqlite.prepare("UPDATE x_users SET icon_url = ? WHERE id = ?").run(fixture.icon, "x_owner");
+        if (fixture.actorImage !== undefined) {
+          w.sqlite.prepare('UPDATE "user" SET image = ? WHERE id = ?').run(fixture.actorImage, "u_owner");
+        }
         fixture.change?.(w);
         const before = snapshot(w);
         let receipt;
@@ -903,10 +916,13 @@ if (runUnderRootTsx(import.meta.url)) {
           x_user_id: fixture.requested ?? "x_owner",
         });
         assert.equal(response.status, fixture.status, fixture.label);
-        assert.equal(receipt?.actor_icon_omitted, fixture.omitted, fixture.label);
+        assert.equal(receipt?.actor_icon_omitted, fixture.omitted ?? 0, fixture.label);
+        assert.equal(receipt?.actor_user_image_omitted, fixture.actorImageOmitted ?? 0, fixture.label);
         assert.equal(receipt?.invalid_gate_snapshot, fixture.invalid, fixture.label);
-        if (fixture.omitted || fixture.invalid) assert.equal(receipt.actor_x_icon_url, null, fixture.label);
+        if (fixture.omitted || fixture.iconInvalid) assert.equal(receipt.actor_x_icon_url, null, fixture.label);
         else assert.equal(receipt.actor_x_icon_url, fixture.icon, fixture.label);
+        if (fixture.actorImageOmitted || fixture.actorImageInvalid) assert.equal(receipt.image, null, fixture.label);
+        else if (fixture.actorImage !== undefined) assert.deepEqual(receipt.image, fixture.actorImage, fixture.label);
         assert.ok(Buffer.byteLength(JSON.stringify(receipt)) < 64 * 1024, fixture.label);
         if (fixture.status === 200) {
           assert.deepEqual(response.result, { ok: true, message: "すでにこの X ID がアクティブです。" }, fixture.label);

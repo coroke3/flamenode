@@ -105,12 +105,13 @@ function isSessionSafeSelectedXId(value: string): boolean {
  * stay strictly under D1's 64KiB (65,536B) first-row limit.
  *
  * A malformed/oversized legacy value is projected as NULL AND flagged for
- * private HTTP 503, except the exact direct no-op-only icon receipt below.
+ * private HTTP 503, except the exact direct no-op-only actor-snapshot receipts below.
  * Never truncate a value and then mutate/audit a different
  * identity. Each user column is explicitly mapped to avoid SELECT u.* leaks.
  */
+const XID_USER_IMAGE_MAX_BYTES = 2048;
 const XID_USER_TEXT_COLUMNS = [
-  ['id', 128], ['name', 768], ['email', 512], ['image', 2048],
+  ['id', 128], ['name', 768], ['email', 512], ['image', XID_USER_IMAGE_MAX_BYTES],
   ['discord_id', 256], ['role', 32], ['accepted_terms_version_id', 128],
   ['active_x_user_id', 512],
 ] as const;
@@ -188,9 +189,20 @@ const XID_ACTOR_ICON_OMITTED_SQL = `CASE WHEN typeof(active_x."icon_url") = 'tex
   AND CAST(u."active_x_user_id" AS BLOB) = CAST(r.canonical_id AS BLOB)
   AND CAST(r.direct_id AS BLOB) = CAST(r.canonical_id AS BLOB)
   THEN 1 ELSE 0 END`;
+// CURRENT's exact direct no-op returns before constructing an audit. Its actor
+// profile image is needed only for a real mutation's strict audit snapshot.
+// Omit an oversized TEXT image only for that exact no-op; JS rechecks receipt.
+const XID_ACTOR_USER_IMAGE_OMITTED_SQL = `CASE WHEN typeof(u."image") = 'text'
+  AND length(CAST(u."image" AS BLOB)) > ${XID_USER_IMAGE_MAX_BYTES}
+  AND typeof(u."active_x_user_id") = 'text'
+  AND CAST(u."active_x_user_id" AS BLOB) = CAST(r.canonical_id AS BLOB)
+  AND CAST(r.direct_id AS BLOB) = CAST(r.canonical_id AS BLOB)
+  THEN 1 ELSE 0 END`;
 const XID_INVALID_SNAPSHOT_SQL = [
   ...XID_USER_TEXT_COLUMNS.map(([name, bytes]) =>
-    unsafeTextExpr('u."' + name + '"', bytes)),
+    name === 'image'
+      ? `(${unsafeTextExpr('u."' + name + '"', bytes)} AND (${XID_ACTOR_USER_IMAGE_OMITTED_SQL}) = 0)`
+      : unsafeTextExpr('u."' + name + '"', bytes)),
   ...XID_USER_NUMBER_COLUMNS.map((name) =>
     unsafeNumericExpr('u."' + name + '"')),
   ...XID_EXTRA_TEXT_COLUMNS.map(([column, bytes]) =>
@@ -205,6 +217,7 @@ type RawUserRow = Record<string, string | number | null> & {
   active_x_user_id: string | null;
   invalid_gate_snapshot: number;
   actor_icon_omitted: number;
+  actor_user_image_omitted: number;
   linked_approval_status?: string | null;
   resolved_x_user_id?: string | null;
   derived_terms_reaccept_required?: number | null;
@@ -341,6 +354,7 @@ async function loadSelectedIdentity(
     SELECT
       CASE WHEN ${XID_INVALID_SNAPSHOT_SQL} THEN 1 ELSE 0 END AS invalid_gate_snapshot,
       ${XID_ACTOR_ICON_OMITTED_SQL} AS actor_icon_omitted,
+      ${XID_ACTOR_USER_IMAGE_OMITTED_SQL} AS actor_user_image_omitted,
       ${XID_USER_SQL_PROJECTION},
       ${TERMS_REACCEPT_REQUIRED_CASE_SQL} AS derived_terms_reaccept_required,
       ${guardedTextExpr('active_x."x_name"', EXTRA_TEXT_CAPS.actorXName)} AS actor_x_name,
@@ -374,7 +388,7 @@ async function loadSelectedIdentity(
 
   if (!row) return null;
   const {
-    invalid_gate_snapshot, actor_icon_omitted,
+    invalid_gate_snapshot, actor_icon_omitted, actor_user_image_omitted,
     linked_approval_status, resolved_x_user_id, derived_terms_reaccept_required,
     actor_x_name, actor_x_icon_url,
     cg_settings_id, cg_operation_mode, cg_disabled_features_json,
@@ -392,6 +406,19 @@ async function loadSelectedIdentity(
   }
   if (actor_icon_omitted === 1 && (
     actor_x_icon_url !== null ||
+    typeof user.active_x_user_id !== "string" ||
+    user.active_x_user_id !== requestedXId ||
+    user.active_x_user_id !== resolved_x_user_id ||
+    !isSessionSafeSelectedXId(user.active_x_user_id) ||
+    normalizeXId(user.active_x_user_id) !== resolved_x_user_id
+  )) {
+    throw new Error("invalid_sa098_actor_receipt");
+  }
+  if (actor_user_image_omitted !== 0 && actor_user_image_omitted !== 1) {
+    throw new Error("invalid_sa098_actor_receipt");
+  }
+  if (actor_user_image_omitted === 1 && (
+    user.image !== null ||
     typeof user.active_x_user_id !== "string" ||
     user.active_x_user_id !== requestedXId ||
     user.active_x_user_id !== resolved_x_user_id ||
@@ -426,7 +453,7 @@ async function loadSelectedIdentity(
       is_tos_accepted: user.is_tos_accepted === 1 ? 1 : 0,
       terms_reaccept_required: derived_terms_reaccept_required === 1 ? 1 : 0,
     },
-    actorSnapshotJson: actor_icon_omitted === 1 ? null : JSON.stringify(actorSnapshotFromRow({
+    actorSnapshotJson: actor_icon_omitted === 1 || actor_user_image_omitted === 1 ? null : JSON.stringify(actorSnapshotFromRow({
       discord_id: typeof user.discord_id === "string" ? user.discord_id : null,
       discord_name: typeof user.name === "string" ? user.name : null,
       active_x_user_id: typeof user.active_x_user_id === "string" ? user.active_x_user_id : null,
@@ -526,8 +553,8 @@ activeXRoutes.post("/", limitXIdActionBody("SA-098"), async (c, next) => {
     return c.json({ ok: false, message: LINK_NOT_FOUND }, 403);
   }
 
-  // An omitted audit-only icon has an explicit no-mutation receipt. Never
-  // synthesize a truncated actor snapshot for a possible update.
+  // An omitted audit-only actor field has an explicit no-mutation receipt.
+  // Never synthesize a truncated actor snapshot for a possible update.
   c.set("actorSnapshotJsonById", selected.actorSnapshotJson === null
     ? {} : { [sessionUser.id]: selected.actorSnapshotJson });
   c.set("xidSelected", { before: selected.user, canonicalXId: selected.canonicalXId });
