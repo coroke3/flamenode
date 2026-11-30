@@ -562,29 +562,36 @@ export async function runBoundedSlotDuplicateStartTimeCandidate(db: AnyDb): Prom
  * CURRENT Next compatibility helpers continue to use checkLikeCountDrift()
  * until the changed Auth-authority receipt receives independent review.
  */
-export async function runAuthLikeCountDriftCandidate(db: AnyDb): Promise<HealthCheckResult> {
+/**
+ * U06 bounded per-check receipt preserving CURRENT's X-keyed like-count semantics.
+ * The Auth User writer source remains separate; this route does not perform D-03 cutover.
+ */
+export async function runBoundedLikeCountDriftCandidate(db: AnyDb): Promise<HealthCheckResult> {
   const rows = await db.all(sql`
     WITH observed AS MATERIALIZED (
       SELECT
+        v.rowid AS row_order,
         v.id AS id,
         v.app_like_count AS stored,
         (
           SELECT COUNT(*)
-          FROM ${videoInteractionsAuthTable} AS i
+          FROM ${videoInteractionsTable} AS i
           WHERE i.video_id = v.id
             AND i.interaction_type = 'like'
         ) AS actual,
         typeof(v.app_like_count) AS stored_type
       FROM ${videosTable} AS v
+      WHERE v.app_like_count >= 1
     ),
     validated AS MATERIALIZED (
       SELECT
+        row_order,
         id,
         stored,
         actual,
         CASE
           WHEN stored_type = 'integer'
-            AND stored >= 0
+            AND stored >= 1
             AND stored <= ${MAX_SAFE_DIAGNOSTIC_INTEGER}
             AND typeof(actual) = 'integer'
             AND actual >= 0
@@ -596,6 +603,7 @@ export async function runAuthLikeCountDriftCandidate(db: AnyDb): Promise<HealthC
     ),
     classified AS MATERIALIZED (
       SELECT
+        row_order,
         id,
         stored,
         actual,
@@ -620,6 +628,7 @@ export async function runAuthLikeCountDriftCandidate(db: AnyDb): Promise<HealthC
     ),
     samples AS (
       SELECT
+        row_order,
         CASE
           WHEN typeof(id) = 'text'
             AND length(CAST(id AS BLOB)) <= ${LIKE_COUNT_DIAGNOSTIC_MAX_SAMPLE_ID_BYTES}
@@ -635,7 +644,7 @@ export async function runAuthLikeCountDriftCandidate(db: AnyDb): Promise<HealthC
         CASE WHEN ratio_threshold >= ${LIKE_COUNT_DRIFT_ABS} THEN 1 ELSE 0 END AS ratio_triggered
       FROM classified
       WHERE valid = 1 AND diff >= threshold
-      ORDER BY classified.id
+      ORDER BY row_order
       LIMIT 5
     )
     SELECT
@@ -651,7 +660,7 @@ export async function runAuthLikeCountDriftCandidate(db: AnyDb): Promise<HealthC
       samples.ratio_triggered
     FROM summary
     LEFT JOIN samples ON 1 = 1
-    ORDER BY samples.id
+    ORDER BY samples.row_order
     LIMIT 5
   `) as unknown[];
 
@@ -685,8 +694,6 @@ export async function runAuthLikeCountDriftCandidate(db: AnyDb): Promise<HealthC
     }
     if (typeof idValue !== "string") throw new Error("invalid diagnostic sample identifier");
     const idBytes = diagnosticNonNegativeSafeInteger(idBytesValue);
-    // SQLite bounds stored bytes, not the provider's replacement-decoded string.
-    // The code-unit precheck bounds the allocation even for an unexpected receipt.
     if (
       idBytes > LIKE_COUNT_DIAGNOSTIC_MAX_SAMPLE_ID_BYTES ||
       idValue.length > LIKE_COUNT_DIAGNOSTIC_MAX_SAMPLE_ID_BYTES ||
@@ -731,11 +738,10 @@ export async function runAuthLikeCountDriftCandidate(db: AnyDb): Promise<HealthC
     count: driftCount,
     samples,
     note: driftCount > 0
-      ? "保存されているいいね数と Auth User 単位の video_interactions_auth 実数が大きくズレている作品があります。"
+      ? "保存されているいいね数と video_interactions の実数が大きくズレている作品があります。"
       : undefined,
   };
 }
-
 /** videos statistic columns are canonical. */
 async function checkMissingVideoStats(
   _db: AnyDb,
