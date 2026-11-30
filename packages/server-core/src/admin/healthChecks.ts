@@ -919,6 +919,80 @@ async function checkNotificationFailedVolume(
   };
 }
 
+const FAILED_NOTIFICATION_MAX_SAMPLE_BYTES = 10_000;
+
+/** Hono-only one-statement candidate. Preserve CURRENT's full count, status
+ * threshold, newest-first LIMIT 10 sample query and first-five presentation.
+ * Refuse oversized samples rather than shortening persisted identifiers. */
+export async function runBoundedNotificationFailedVolumeCandidate(db: AnyDb): Promise<HealthCheckResult> {
+  const rows = await db.all(sql`
+    WITH selected AS MATERIALIZED (
+      SELECT id, type FROM ${notificationOutboxTable}
+      WHERE status = 'failed' ORDER BY created_at DESC LIMIT 10
+    ), samples AS MATERIALIZED (
+      SELECT id, type, row_number() OVER () AS seq FROM selected LIMIT 5
+    ), bounds AS MATERIALIZED (
+      SELECT CASE WHEN COALESCE(SUM(length(CAST(id AS BLOB)) + length(CAST(type AS BLOB))), 0)
+        <= ${FAILED_NOTIFICATION_MAX_SAMPLE_BYTES}
+        AND COALESCE(MIN(typeof(id) = 'text' AND typeof(type) = 'text'), 1) = 1
+        THEN 1 ELSE 0 END AS sample_ok FROM samples
+    ), summary AS MATERIALIZED (
+      SELECT COUNT(*) AS total_count FROM ${notificationOutboxTable} WHERE status = 'failed'
+    )
+    SELECT CASE WHEN bounds.sample_ok = 1 THEN samples.id END AS notification_id,
+           CASE WHEN bounds.sample_ok = 1 THEN samples.type END AS notification_type,
+           summary.total_count, bounds.sample_ok, samples.seq
+    FROM bounds CROSS JOIN summary LEFT JOIN samples ON 1 = 1
+    ORDER BY samples.seq
+  `) as unknown[];
+  if (!Array.isArray(rows) || rows.length === 0 || rows.length > 5) {
+    throw new Error("invalid failed-notification diagnostic receipt");
+  }
+  const count = diagnosticNonNegativeSafeInteger(readDiagnosticRowField(rows[0], 2, "total_count"));
+  if (rows.length !== Math.max(1, Math.min(count, 5))) {
+    throw new Error("invalid failed-notification diagnostic sample count");
+  }
+  let remaining = FAILED_NOTIFICATION_MAX_SAMPLE_BYTES;
+  const encoder = new TextEncoder();
+  const samples: string[] = [];
+  for (const [index, row] of rows.entries()) {
+    if (diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 2, "total_count")) !== count ||
+        diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 3, "sample_ok")) !== 1) {
+      throw new Error("invalid or oversized failed-notification diagnostic sample");
+    }
+    const id = readDiagnosticRowField(row, 0, "notification_id");
+    const type = readDiagnosticRowField(row, 1, "notification_type");
+    const seq = readDiagnosticRowField(row, 4, "seq");
+    if (count === 0) {
+      if (id !== null || type !== null || seq !== null) {
+        throw new Error("invalid empty failed-notification diagnostic receipt");
+      }
+      continue;
+    }
+    if (diagnosticNonNegativeSafeInteger(seq) !== index + 1) {
+      throw new Error("invalid failed-notification diagnostic sample order");
+    }
+    for (const value of [id, type]) {
+      if (typeof value !== "string" || value.length > remaining) {
+        throw new Error("invalid or oversized failed-notification diagnostic text");
+      }
+      remaining -= encoder.encode(value).byteLength;
+      if (remaining < 0) throw new Error("oversized failed-notification diagnostic text");
+    }
+    samples.push(`${id} (${type})`);
+  }
+  return {
+    id: "notification_failed_volume",
+    label: "notification_outbox failed 件数",
+    status: count >= 20 ? "warn" : count > 0 ? "info" : "ok",
+    count,
+    samples,
+    note: count > 0
+      ? "失敗通知は手動再送またはキャンセルし、古い failed は cleanup の TTL で削除します。"
+      : undefined,
+  };
+}
+
 /** open の video_moderation_cases が期限切れになっていないか */
 async function checkOpenModerationCasesOverdue(
   db: AnyDb,

@@ -1957,6 +1957,87 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0626 U06: failed-notification count and five samples use one bounded read", async () => {
+    const { runHealthCheckById } = await import("@flamenode/server-core/admin/healthChecks");
+    const { drizzle: d1Drizzle } = await import("drizzle-orm/d1");
+    const fixture = createSqlite();
+    seed(fixture);
+    const endpoint = "/api/admin-read/ops/health/checks/notification_failed_volume";
+    const add = (id, type, status, at) => insert(fixture, "notification_outbox", {
+      id, type, status, recipient_user_id: "u_alice", payload_json: "{}",
+      attempt_count: 0, created_at: at,
+    });
+    try {
+      fixture.exec("DELETE FROM notification_outbox");
+      add("excluded-sent", "video_bulk", "sent", T0 + 999);
+      add("excluded-dead-letter", "video_bulk", "dead_letter", T0 + 999);
+      const measure = async (expectedCount, fault = null) => {
+        const d1 = createD1(fixture);
+        const prepare = d1.prepare;
+        const transfers = [];
+        d1.prepare = statement => {
+          if (!/WITH\s+selected\s+AS\s+MATERIALIZED/i.test(statement) ||
+              !statement.includes("notification_type")) return prepare(statement);
+          const wrap = stmt => ({
+            ...stmt,
+            bind: (...args) => wrap(stmt.bind(...args)),
+            async all() {
+              const receipt = await stmt.all();
+              transfers.push(receipt.results.map(r => [r.notification_id, r.notification_type]));
+              if (fault === "missing") return { ...receipt, results: [] };
+              if (fault === "sequence") return { ...receipt, results: receipt.results.map(r => ({ ...r, seq: 99 })) };
+              return receipt;
+            },
+            async raw(options) {
+              const rows = await stmt.raw(options);
+              const header = options?.columnNames ? rows.slice(0, 1) : [];
+              const values = options?.columnNames ? rows.slice(1) : rows;
+              transfers.push(values.map(r => r.slice(0, 2)));
+              if (fault === "missing") return header;
+              if (fault === "sequence") return [...header, ...values.map(r => [...r.slice(0, 4), 99])];
+              return rows;
+            },
+          });
+          return wrap(prepare(statement));
+        };
+        const result = await call(endpoint, ADMIN, { d1 });
+        assert.equal(result.stats.statements, 2, "session plus one diagnostic read");
+        assert.equal(result.stats.writes, 0);
+        assert.equal(result.headers.get("cache-control"), "private, no-store");
+        assert.equal(transfers.length, 1);
+        assert.equal(transfers[0].length, Math.max(1, Math.min(expectedCount, 5)));
+        if (fault) {
+          assert.equal(result.status, 503, result.text);
+          assert.deepEqual(result.body, { error: "unavailable" });
+          if (fault === "oversized") assert.ok(transfers[0].every(pair => pair.every(v => v === null)));
+        } else {
+          const legacy = await runHealthCheckById(d1Drizzle(createD1(fixture)), "notification_failed_volume");
+          assert.equal(result.status, 200, result.text);
+          assert.equal(legacy.count, expectedCount);
+          assert.deepEqual(result.body, canon({ status: "all", results: [legacy], error: null }));
+          assert.ok(Buffer.byteLength(result.text) <= 64 * 1024);
+        }
+      };
+      await measure(0);
+      await measure(0, "missing");
+      for (let i = 0; i < 21; i++) {
+        add("failure-" + i, i % 2 ? "video_bulk" : "chapter_added", "failed", T0 + Math.floor(i / 2));
+        if ([0, 3, 4, 5, 9, 18, 19, 20].includes(i)) await measure(i + 1);
+      }
+      await measure(21, "sequence");
+      await measure(21, "missing");
+      // Neither the large persisted ID nor its neighboring sample texts may
+      // cross the D1 boundary when the selected aggregate is over budget.
+      for (const [i, value] of ["a".repeat(10001), "あ".repeat(3334), "😀".repeat(2501)].entries()) {
+        add("oversized-" + i + value, "video_bulk", "failed", T0 + 100 + i);
+        await measure(22 + i, "oversized");
+      }
+    } finally {
+      fixture.close();
+    }
+  });
+
   test("MIG-0626 U06: per-check like-count preserves CURRENT X-keyed semantics and bounded receipts", async () => {
     const { runHealthCheckById } = await import("@flamenode/server-core/admin/healthChecks");
     const endpoint = "/api/admin-read/ops/health/checks/like_count_drift";
@@ -2542,7 +2623,7 @@ if (runUnderRootTsx(import.meta.url)) {
       ["/api/admin-read/ops/integrity/", INTEGRITY_CHECK_IDS],
     ];
     // Three CURRENT health checks are static receipts; they must never
-    // attempt a diagnostic D1 read. Fourteen use Promise.all for count/sample,
+    // attempt a diagnostic D1 read. Thirteen use Promise.all for count/sample,
     // so a failed first query does not cancel an already-started sibling.
     const staticHealth = new Set([
       "video_statistics_columns", "chapter_non_chapter_marker", "public_api_event_flag",
@@ -2554,7 +2635,7 @@ if (runUnderRootTsx(import.meta.url)) {
       "public_video_without_youtube_id", "voided_video_visible",
       "missing_video_youtube_metadata", "videos_outro_comment_legacy",
       "orphan_video_member", "notification_processing_stuck",
-      "notification_failed_volume", "open_moderation_cases_overdue",
+      "open_moderation_cases_overdue",
       "x_id_merge_pending_stale",
     ]);
     // Count actual prepare attempts separately from successful harness reads.
