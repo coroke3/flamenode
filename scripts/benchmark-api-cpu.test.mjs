@@ -2906,6 +2906,16 @@ test("MIG-0639 / MIG-0626 U06: opt-in X-keyed per-check fixture and exact receip
     "cache-control": "private, no-store",
   });
   assert.equal(likeCountDriftResponseMismatch(invalid, invalidBody, invalidHeaders, 1, [1]), false);
+  for (const type of ["application/jsonp; charset=utf-8", "application/jsonx; charset=utf-8"]) {
+    const wrongMediaType = new Headers({
+      "content-type": type,
+      "cache-control": "private, no-store",
+    });
+    assert.equal(likeCountDriftResponseMismatch(normal,
+      Buffer.from(JSON.stringify(expectedBody(normal))), wrongMediaType, 2, [1, 5]), true, type);
+    assert.equal(likeCountDriftResponseMismatch(invalid, invalidBody, wrongMediaType, 1, [1]), true, type);
+  }
+
   assert.equal(likeCountDriftResponseMismatch(invalid, invalidBody,
     new Headers({ "content-type": "application/json; charset=utf-8" }), 1, [1]), true,
     "invalid 404 must reject a missing private/no-store header");

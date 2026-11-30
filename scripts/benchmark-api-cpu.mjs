@@ -1482,12 +1482,12 @@ export function likeCountDriftResponseMismatch(spec, body, headers, d1, rows) {
   if (expected == null) return false;
   try {
     const bytes = Buffer.from(body);
-    const contentType = (headers.get("content-type") ?? "").toLowerCase();
+    const mediaType = (headers.get("content-type") ?? "").split(";", 1)[0].trim().toLowerCase();
     if (bytes.byteLength > 64 * 1024 ||
         d1 !== expected.expectedD1Statements ||
         !Array.isArray(rows) ||
         JSON.stringify(rows) !== JSON.stringify(expected.expectedD1PerQueryRows) ||
-        !contentType.startsWith("application/json")) return true;
+        mediaType !== "application/json") return true;
     if (headers.get("cache-control") !== "private, no-store") return true;
     if (expected.kind === "invalid") {
       return !bytes.equals(Buffer.from("{\"error\":\"not_found\"}"));
