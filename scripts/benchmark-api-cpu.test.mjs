@@ -4645,7 +4645,7 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
       for (const samplingUs of [1, 100, 500, 1000, 2000]) {
         assert.deepEqual(summarizeMeasuredCpuProfile(positive, samplingUs), {
           ...sampled, unsampledTailMs,
-          resolutionMs: Math.max(samplingUs / 1000, sampled.maxDeltaMs) + unsampledTailMs,
+          resolutionMs: (Math.max(samplingUs, samples.includes(2) && samples.length === 1 ? 1 : 0) + interval - 1) / 1000,
         });
       }
     }
@@ -4674,6 +4674,38 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
     { busyMs: 5, maxDeltaMs: 3, unsampledTailMs: 0.001, resolutionMs: 3.001 });
   assert.throws(() => summarizeMeasuredCpuProfile({ ...validProfile, timeDeltas: [0, -1, 0] }, 100),
     /malformed profile/, "structural validation runs before measurement eligibility");
+
+  // Convert once after integer accumulation: repeated fractional-ms sums
+  // otherwise under-read strict limits, or over-read an inclusive limit.
+  for (const [budgetMs, quantumUs, kind] of [[2, 100, "le"], [4, 50, "lt"], [7, 100, "lt"], [8, 100, "lt"]]) {
+    const count = budgetMs * 1000 / quantumUs - 1;
+    for (const offset of [-1, 0, 1]) {
+      const timeDeltas = [...Array(count - 1).fill(quantumUs), quantumUs + offset];
+      const busyUs = count * quantumUs + offset;
+      const maxDeltaUs = Math.max(quantumUs, quantumUs + offset);
+      const profile = { ...validProfile, startTime: 0, endTime: busyUs,
+        samples: timeDeltas.map(() => 2), timeDeltas };
+      const measured = summarizeMeasuredCpuProfile(profile, quantumUs);
+      assert.deepEqual(measured, { busyMs: busyUs / 1000, maxDeltaMs: maxDeltaUs / 1000,
+        unsampledTailMs: 0, resolutionMs: maxDeltaUs / 1000 });
+      const upperUs = busyUs + maxDeltaUs;
+      assert.equal(judge(measured.busyMs, budgetMs, { resolutionMs: measured.resolutionMs, kind }),
+        upperUs < budgetMs * 1000 || (kind === "le" && upperUs === budgetMs * 1000)
+          ? "PASS" : "INCONCLUSIVE");
+    }
+  }
+  // Tail and sampling interval must also be added before conversion to ms.
+  for (const budgetMs of [4, 7, 8]) {
+    const busyUs = 2;
+    const samplingUs = 4;
+    const tailUs = budgetMs * 1000 - busyUs - samplingUs;
+    const measured = summarizeMeasuredCpuProfile({ ...validProfile,
+      startTime: 0, endTime: busyUs + tailUs, samples: [2], timeDeltas: [busyUs] }, samplingUs);
+    assert.equal(measured.resolutionMs, (samplingUs + tailUs) / 1000);
+    assert.equal(judge(measured.busyMs, budgetMs, { resolutionMs: measured.resolutionMs }), "INCONCLUSIVE");
+  }
+  assert.throws(() => summarizeMeasuredCpuProfile({ ...validProfile,
+    endTime: validProfile.endTime + 1 }, Number.MAX_SAFE_INTEGER), /invalid sampling uncertainty/);
 
   for (const reply of [
     null, [], {}, { id: 0, result: {} }, { id: 1, error: { code: -32000 } },

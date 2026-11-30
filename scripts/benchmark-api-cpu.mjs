@@ -368,7 +368,7 @@ export function requireInspectorResult(reply, method) {
  * so malformed profiles cannot become a numeric zero. Measurement eligibility
  * additionally requires positive observed sampled time (see below).
  */
-export function summarizeCpuProfile(profile) {
+function decodeCpuProfileUs(profile) {
   const invalid = () => { throw new Error("CPU profiler returned malformed profile"); };
   if (!profile || typeof profile !== "object" || Array.isArray(profile)
     || !Number.isSafeInteger(profile.startTime) || profile.startTime < 0
@@ -386,9 +386,9 @@ export function summarizeCpuProfile(profile) {
     functionById.set(node.id, node.callFrame.functionName);
   }
 
-  let busyMs = 0;
-  let maxDeltaMs = 0;
-  // CDP timestamps/deltas are microseconds. A trailing unsampled interval is
+  let busyUs = 0;
+  let maxDeltaUs = 0;
+  // CDP timestamps/deltas are integer microseconds. Keep accumulation exact. A trailing unsampled interval is
   // allowed, but the received deltas must never exceed the profile lifetime.
   let remainingUs = profile.endTime - profile.startTime;
   for (let i = 0; i < profile.samples.length; i += 1) {
@@ -397,34 +397,38 @@ export function summarizeCpuProfile(profile) {
     if (!Number.isSafeInteger(sampleId) || sampleId < 1 || !functionById.has(sampleId)
       || !Number.isSafeInteger(deltaUs) || deltaUs < 0 || deltaUs > remainingUs) invalid();
     remainingUs -= deltaUs;
-    const deltaMs = deltaUs / 1000;
-    if (!Number.isFinite(deltaMs)) invalid();
+    // The validated duration bounds the integer sum to a safe integer.
     // Validate idle deltas too; only non-idle work contributes to busy time/resolution.
     if (functionById.get(sampleId) !== "(idle)") {
-      busyMs += deltaMs;
-      if (!Number.isFinite(busyMs)) invalid();
-      if (deltaMs > maxDeltaMs) maxDeltaMs = deltaMs;
+      busyUs += deltaUs;
+      if (deltaUs > maxDeltaUs) maxDeltaUs = deltaUs;
     }
   }
-  return { busyMs, maxDeltaMs };
+  return { busyUs, maxDeltaUs, unsampledTailUs: remainingUs,
+    sampledUs: profile.endTime - profile.startTime - remainingUs };
+}
+
+export function summarizeCpuProfile(profile) {
+  const { busyUs, maxDeltaUs } = decodeCpuProfileUs(profile);
+  return { busyMs: busyUs / 1000, maxDeltaMs: maxDeltaUs / 1000 };
 }
 
 /** Measurement eligibility, separate from structural profile decoding. */
 export function summarizeMeasuredCpuProfile(profile, samplingUs) {
-  const summary = summarizeCpuProfile(profile);
+  const { busyUs, maxDeltaUs, unsampledTailUs, sampledUs } = decodeCpuProfileUs(profile);
   if (!Number.isSafeInteger(samplingUs) || samplingUs < 1) {
     throw new Error("CPU profiler returned invalid sampling interval");
   }
-  // Structural validation already proves the exact integer delta sum fits
-  // inside the safe-integer profile lifetime. Zero observed time is not evidence.
-  const sampledUs = profile.timeDeltas.reduce((sum, deltaUs) => sum + deltaUs, 0);
   if (sampledUs === 0) throw new Error("CPU profiler returned no positive sampled time");
   // Stopping between samples leaves an explicit unsampled tail. It is not
   // known busy time, but neither can we certify it as idle. Add its full
-  // duration to the existing sampling uncertainty, without inventing CPU.
-  const unsampledTailMs = (profile.endTime - profile.startTime - sampledUs) / 1000;
-  return { ...summary, unsampledTailMs,
-    resolutionMs: Math.max(samplingUs / 1000, summary.maxDeltaMs) + unsampledTailMs };
+  // duration in integer microseconds before converting each result to ms.
+  const resolutionUs = Math.max(samplingUs, maxDeltaUs) + unsampledTailUs;
+  if (!Number.isSafeInteger(resolutionUs)) {
+    throw new Error("CPU profiler returned invalid sampling uncertainty");
+  }
+  return { busyMs: busyUs / 1000, maxDeltaMs: maxDeltaUs / 1000,
+    unsampledTailMs: unsampledTailUs / 1000, resolutionMs: resolutionUs / 1000 };
 }
 
 /** Number of rows delivered to application code; NOT Cloudflare D1 billed rows_read. */
