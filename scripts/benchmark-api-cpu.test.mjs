@@ -5349,6 +5349,13 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
   };
   const stopped = requireInspectorResult({ id: 2, result: { profile: validProfile } }, "Profiler.stop");
   assert.deepEqual(summarizeCpuProfile(stopped.profile), { busyMs: 5, maxDeltaMs: 3 });
+  const malformedProfile = { ...validProfile, samples: [] };
+  assert.throws(() => summarizeCpuProfile(malformedProfile), (error) => {
+    assert.match(error.message, /empty-samples/);
+    assert.match(error.message, /"samples":\{"length":0/);
+    assert.doesNotMatch(error.message, /handler/);
+    return true;
+  }, "profile diagnostics expose bounded shape but not function names");
   assert.deepEqual(summarizeCpuProfile({
     startTime: 0, endTime: 1100,
     nodes: [{ id: 1, callFrame: { functionName: "(idle)" } }],

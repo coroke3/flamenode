@@ -368,21 +368,62 @@ export function requireInspectorResult(reply, method) {
  * so malformed profiles cannot become a numeric zero. Measurement eligibility
  * additionally requires positive observed sampled time (see below).
  */
+function cpuProfileShape(profile) {
+  if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
+    return { type: profile === null ? "null" : typeof profile };
+  }
+  const arrayShape = (value) => Array.isArray(value) ? {
+    length: value.length,
+    firstTypes: value.slice(0, 4).map((item) => typeof item),
+    firstNumbers: value.slice(0, 4).map((item) => typeof item === "number" && Number.isFinite(item) ? item : null),
+  } : { type: typeof value };
+  const firstNode = Array.isArray(profile.nodes) ? profile.nodes[0] : undefined;
+  const callFrame = firstNode && typeof firstNode === "object" ? firstNode.callFrame : undefined;
+  return {
+    keys: Object.keys(profile).sort().slice(0, 12),
+    startTime: typeof profile.startTime === "number" && Number.isFinite(profile.startTime) ? profile.startTime : typeof profile.startTime,
+    endTime: typeof profile.endTime === "number" && Number.isFinite(profile.endTime) ? profile.endTime : typeof profile.endTime,
+    nodes: arrayShape(profile.nodes),
+    firstNode: firstNode && typeof firstNode === "object" ? {
+      keys: Object.keys(firstNode).sort().slice(0, 12),
+      idType: typeof firstNode.id,
+      id: Number.isSafeInteger(firstNode.id) ? firstNode.id : null,
+      callFrameType: callFrame === null ? "null" : typeof callFrame,
+      callFrameKeys: callFrame && typeof callFrame === "object" ? Object.keys(callFrame).sort().slice(0, 12) : [],
+      functionNameType: callFrame && typeof callFrame === "object" ? typeof callFrame.functionName : "missing",
+    } : { type: firstNode === null ? "null" : typeof firstNode },
+    samples: arrayShape(profile.samples),
+    timeDeltas: arrayShape(profile.timeDeltas),
+  };
+}
+
+/**
+ * Convert one complete V8 CPUProfile into busy milliseconds and the largest
+ * non-idle sample quantum. Validate every node/sample/delta before returning,
+ * so malformed profiles cannot become a numeric zero. Measurement eligibility
+ * additionally requires positive observed sampled time (see below).
+ */
 function decodeCpuProfileUs(profile) {
-  const invalid = () => { throw new Error("CPU profiler returned malformed profile"); };
-  if (!profile || typeof profile !== "object" || Array.isArray(profile)
-    || !Number.isSafeInteger(profile.startTime) || profile.startTime < 0
-    || !Number.isSafeInteger(profile.endTime) || profile.endTime < profile.startTime
-    || !Array.isArray(profile.nodes) || !Array.isArray(profile.samples)
-    || !Array.isArray(profile.timeDeltas) || profile.samples.length === 0
-    || profile.samples.length !== profile.timeDeltas.length) invalid();
+  const invalid = (reason) => {
+    // Include only bounded structural metadata, never function names, script IDs,
+    // source URLs, params or profile payloads, so hosted failures are diagnosable.
+    throw new Error("CPU profiler returned malformed profile (" + reason + "; " +
+      JSON.stringify(cpuProfileShape(profile)) + ")");
+  };
+  if (!profile || typeof profile !== "object" || Array.isArray(profile)) invalid("root-shape");
+  if (!Number.isSafeInteger(profile.startTime) || profile.startTime < 0
+    || !Number.isSafeInteger(profile.endTime) || profile.endTime < profile.startTime) invalid("timestamp-shape");
+  if (!Array.isArray(profile.nodes) || !Array.isArray(profile.samples)
+    || !Array.isArray(profile.timeDeltas)) invalid("array-shape");
+  if (profile.samples.length === 0) invalid("empty-samples");
+  if (profile.samples.length !== profile.timeDeltas.length) invalid("sample-delta-count");
 
   const functionById = new Map();
   for (const node of profile.nodes) {
     if (!node || typeof node !== "object" || Array.isArray(node)
       || !Number.isSafeInteger(node.id) || node.id < 1 || functionById.has(node.id)
       || !node.callFrame || typeof node.callFrame !== "object" || Array.isArray(node.callFrame)
-      || typeof node.callFrame.functionName !== "string") invalid();
+      || typeof node.callFrame.functionName !== "string") invalid("node-shape");
     functionById.set(node.id, node.callFrame.functionName);
   }
 
@@ -395,7 +436,7 @@ function decodeCpuProfileUs(profile) {
     const sampleId = profile.samples[i];
     const deltaUs = profile.timeDeltas[i];
     if (!Number.isSafeInteger(sampleId) || sampleId < 1 || !functionById.has(sampleId)
-      || !Number.isSafeInteger(deltaUs) || deltaUs < 0 || deltaUs > remainingUs) invalid();
+      || !Number.isSafeInteger(deltaUs) || deltaUs < 0 || deltaUs > remainingUs) invalid("sample-or-delta");
     remainingUs -= deltaUs;
     // The validated duration bounds the integer sum to a safe integer.
     // Validate idle deltas too; only non-idle work contributes to busy time/resolution.
