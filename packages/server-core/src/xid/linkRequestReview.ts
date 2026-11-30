@@ -14,7 +14,7 @@ import { formatOpsActorSection, type NotificationActor } from "../notifications/
 import { escapeDiscordMention, type DiscordBlock } from "../notifications/discordText.ts";
 import { assertValidWebhookPayload, sanitizeDiscordThreadName } from "../notifications/xidRequestChannel.ts";
 import { mutateWithAudit, type AtomicAuditMutationInput } from "../audit/mutate.ts";
-import { D1_MAX_BATCH_QUERIES, planD1AuditMutationBudget } from "../audit/mutateBudget.ts";
+import { D1_MAX_BATCH_QUERIES, D1_RESERVED_CALLER_QUERIES, planD1AuditMutationBudget } from "../audit/mutateBudget.ts";
 import { STATIC_REBUILD_BULK_UPSERT_ROWS } from "../staticRebuild/enqueue.ts";
 import type { QueueWakeHostLoader } from "../ports.ts";
 import { expectedRowCondition } from "../audit/expectedRowCondition.ts";
@@ -1299,6 +1299,7 @@ export function groupXIdSlotBindChunks<T extends { event_id: string }>(
  */
 export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
   chunks: readonly (readonly T[])[],
+  options: { actorXValidationQueryCount: 0 | 1 },
 ): { chunks: T[][]; deferred: number } {
   const accepted: T[][] = [];
   let acceptedSlotCount = 0;
@@ -1313,10 +1314,14 @@ export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
     const eventIds = new Set(
       candidateChunks.flatMap((rows) => rows.map((row) => row.event_id)),
     );
-    const queueStatementCount = Math.ceil(
-      eventIds.size / STATIC_REBUILD_BULK_UPSERT_ROWS,
-    );
-    // Include the candidate chunk's own mutation AND changes assertion.
+    // buildStaticRebuildQueueBatch emits one JSON UPSERT per 100 targets
+    // AND one public_build_state generation UPDATE for every non-empty batch.
+    const queueStatementCount = eventIds.size > 0
+      ? Math.ceil(eventIds.size / STATIC_REBUILD_BULK_UPSERT_ROWS) + 1
+      : 0;
+    // Each queue statement has its own changes() assertion in mutateWithAudit.
+    // The audit planner also needs the strict actor-X validation query when
+    // the authorizing operator's X identity is present.
     const mutationStatementCount = candidateChunks.length + queueStatementCount;
     const budget = planD1AuditMutationBudget({
       mutationStatementCount,
@@ -1324,6 +1329,10 @@ export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
       auditEntryCount: slotCount,
       postAuditStatementCount: 0,
       distinctActorCount: 1,
+      actorXValidationQueryCount: options.actorXValidationQueryCount,
+      preloadedSettings: false,
+      preloadedActorCount: 0,
+      callerQueryCount: D1_RESERVED_CALLER_QUERIES,
     });
     if (!budget.withinLimit || budget.totalQueryCount > D1_MAX_BATCH_QUERIES) {
       break;

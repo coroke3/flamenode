@@ -6,7 +6,7 @@ import { and, eq, getTableColumns, sql } from "drizzle-orm";
 import { planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { assertChanges } from "../src/audit/mutate.ts";
-import { planD1AuditMutationBudget } from "../src/audit/mutateBudget.ts";
+import { D1_RESERVED_CALLER_QUERIES, planD1AuditMutationBudget } from "../src/audit/mutateBudget.ts";
 import { users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
 import { expectedRowCondition } from "../src/audit/expectedRowCondition.ts";
 
@@ -1349,7 +1349,7 @@ test("SA-090 slot-bind completion uses the caller token, not a newly read token"
   }
 });
 
-test("U05x-C slot-bind budget includes the candidate chunk before accepting it", () => {
+test("U05x-C slot-bind budget includes queue state invalidation and strict actor-X audit validation", () => {
   const rows = [];
   for (let event = 0; event < 7; event += 1) {
     for (let slot = 0; slot < 3; slot += 1) {
@@ -1363,31 +1363,48 @@ test("U05x-C slot-bind budget includes the candidate chunk before accepting it",
   assert.equal(chunks.length, 9);
   assert.deepEqual(chunks.map((chunk) => chunk.length), [3, 3, 3, 3, 3, 3, 3, 1, 1]);
 
-  const plan = planXIdSlotBindBatchBudget(chunks);
-  assert.equal(plan.chunks.length, 8);
-  assert.equal(plan.deferred, 1);
-  assert.equal(plan.chunks.flat().length, 22);
+  const budgetFor = (candidateChunks, actorXValidationQueryCount) => {
+    const slotCount = candidateChunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const eventCount = new Set(candidateChunks.flatMap((chunk) => chunk.map((row) => row.event_id))).size;
+    const queueStatementCount = Math.ceil(eventCount / 100) + 1;
+    const mutationStatementCount = candidateChunks.length + queueStatementCount;
+    return planD1AuditMutationBudget({
+      mutationStatementCount,
+      mutationAssertionCount: mutationStatementCount,
+      auditEntryCount: slotCount,
+      postAuditStatementCount: 0,
+      distinctActorCount: 1,
+      actorXValidationQueryCount,
+      preloadedSettings: false,
+      preloadedActorCount: 0,
+      callerQueryCount: D1_RESERVED_CALLER_QUERIES,
+    });
+  };
 
-  const acceptedBudget = planD1AuditMutationBudget({
-    mutationStatementCount: plan.chunks.length + 1,
-    mutationAssertionCount: plan.chunks.length + 1,
-    auditEntryCount: 22,
-    postAuditStatementCount: 0,
-    distinctActorCount: 1,
-  });
-  assert.equal(acceptedBudget.totalQueryCount, 50);
-  assert.equal(acceptedBudget.withinLimit, true);
+  // Non-admin operator with an X audit actor: strict audit validation adds
+  // one preparation query, so only six chunks / eighteen slots fit.
+  const actorPlan = planXIdSlotBindBatchBudget(chunks, { actorXValidationQueryCount: 1 });
+  assert.equal(actorPlan.chunks.length, 6);
+  assert.equal(actorPlan.deferred, 5);
+  assert.equal(actorPlan.chunks.flat().length, 18);
+  const actorBudget = budgetFor(actorPlan.chunks, 1);
+  assert.equal(actorBudget.totalQueryCount, 47);
+  assert.equal(actorBudget.withinLimit, true);
+  const actorNextCandidate = budgetFor(chunks.slice(0, 7), 1);
+  assert.equal(actorNextCandidate.totalQueryCount, 51);
+  assert.equal(actorNextCandidate.withinLimit, false);
 
-  // The old calculation omitted the ninth candidate mutation/assertion:
-  // it appeared to fit at 50, while the actual batch would require 52.
-  const candidateBudget = planD1AuditMutationBudget({
-    mutationStatementCount: plan.chunks.length + 2,
-    mutationAssertionCount: plan.chunks.length + 2,
-    auditEntryCount: 23,
-    postAuditStatementCount: 0,
-    distinctActorCount: 1,
-  });
-  assert.equal(candidateBudget.totalQueryCount, 52);
-  assert.equal(candidateBudget.withinLimit, false);
+  // Admin mutation has no actor-X validation query: seven chunks / twenty-one
+  // slots fit exactly at 50, but the eighth candidate would require 52.
+  const adminPlan = planXIdSlotBindBatchBudget(chunks, { actorXValidationQueryCount: 0 });
+  assert.equal(adminPlan.chunks.length, 7);
+  assert.equal(adminPlan.deferred, 2);
+  assert.equal(adminPlan.chunks.flat().length, 21);
+  const adminBudget = budgetFor(adminPlan.chunks, 0);
+  assert.equal(adminBudget.totalQueryCount, 50);
+  assert.equal(adminBudget.withinLimit, true);
+  const adminNextCandidate = budgetFor(chunks.slice(0, 8), 0);
+  assert.equal(adminNextCandidate.totalQueryCount, 52);
+  assert.equal(adminNextCandidate.withinLimit, false);
 });
 

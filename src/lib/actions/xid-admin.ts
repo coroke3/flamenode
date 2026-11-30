@@ -143,14 +143,20 @@ function groupSlotBindChunks(rows: readonly SlotRow[]): SlotRow[][] {
 }
 
 /**
- * queueStatementCount and D1_MAX_BATCH_QUERIES are enforced by the shared
- * planner, including the candidate chunk's mutation and changes assertion.
+ * The shared planner counts each slot mutation/assertion, each bulk queue
+ * UPSERT, the singleton public_build_state invalidation/update assertion,
+ * strict actor-X validation and the conservative caller-query reservation.
  */
-function planSlotBindBatchBudget(chunks: readonly SlotRow[][]): {
+function planSlotBindBatchBudget(
+  chunks: readonly SlotRow[][],
+  actorXUserId: string | null,
+): {
   chunks: SlotRow[][];
   deferred: number;
 } {
-  return planXIdSlotBindBatchBudget(chunks);
+  return planXIdSlotBindBatchBudget(chunks, {
+    actorXValidationQueryCount: actorXUserId?.trim() ? 1 : 0,
+  });
 }
 
 
@@ -419,7 +425,7 @@ async function bindReservedSlotsOnXApproval(args: {
     lastSlotBindToken = bindUpdatedAt;
 
     const allChunks = groupSlotBindChunks(candidateRows);
-    const { chunks, deferred } = planSlotBindBatchBudget(allChunks);
+    const { chunks, deferred } = planSlotBindBatchBudget(allChunks, args.operatorActorXUserId);
     if (chunks.length === 0) {
       console.warn(
         "[xid-admin] reserved slot bind deferred due to D1 batch budget",
