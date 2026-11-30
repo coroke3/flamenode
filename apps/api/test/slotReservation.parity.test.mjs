@@ -1266,6 +1266,7 @@ if (runUnderRootTsx(import.meta.url)) {
         if (scenario.disabled) {
           w.sqlite.prepare("UPDATE events SET max_slot_reservation_groups_per_xid = 0 WHERE id = ?").run(eventId);
         }
+        const before = state(w);
         const compete = (kind) => {
           if (!kind) return;
           if (kind === "clear") {
