@@ -2900,8 +2900,15 @@ test("MIG-0639 / MIG-0626 U06: opt-in X-keyed per-check fixture and exact receip
   assert.equal(likeCountDriftResponseMismatch(limit, Buffer.from(JSON.stringify(expectedBody(limit))), headers, 2, [1, 5]), false);
   assert.equal(likeCountDriftResponseMismatch(normal, Buffer.from(JSON.stringify(expectedBody(normal))), headers, 2, [1, 4]), true);
   assert.equal(likeCountDriftResponseMismatch(normal, Buffer.alloc(64 * 1024 + 1), headers, 2, [1, 5]), true);
-  assert.equal(likeCountDriftResponseMismatch(invalid, Buffer.from("{\"error\":\"not_found\"}"),
-    new Headers({ "content-type": "application/json" }), 1, [1]), false);
+  const invalidBody = Buffer.from("{\"error\":\"not_found\"}");
+  const invalidHeaders = new Headers({
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "private, no-store",
+  });
+  assert.equal(likeCountDriftResponseMismatch(invalid, invalidBody, invalidHeaders, 1, [1]), false);
+  assert.equal(likeCountDriftResponseMismatch(invalid, invalidBody,
+    new Headers({ "content-type": "application/json; charset=utf-8" }), 1, [1]), true,
+    "invalid 404 must reject a missing private/no-store header");
 });
 
 test("MIG-0639: CLI dry-run selects the exact real inventory and rejects invalid ids before output", () => {

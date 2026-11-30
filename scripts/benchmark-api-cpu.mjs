@@ -1163,7 +1163,7 @@ function likeCountDriftSetup(healthyVideos, includeExtraDrifts) {
     numberedRows(110,
       ", cases(suffix, like_count) AS (VALUES " +
       "('00-zero', 5), ('ratio-below', 110), ('ratio-equal', 110), " +
-      "('ratio-above', 110), ('ratio-tie', 100), ('x-count-matches-auth-differs', 5)) " +
+      "('02-ratio-above', 110), ('01-ratio-tie', 100), ('x-count-matches-auth-differs', 5)) " +
       "INSERT OR REPLACE INTO video_interactions (x_user_id, video_id, interaction_type, created_at) " +
       "SELECT 'bench-mig0626-x-' || seq.n, ? || '-' || cases.suffix, 'like', 10 " +
       "FROM cases JOIN seq ON seq.n <= cases.like_count",
@@ -1488,6 +1488,7 @@ export function likeCountDriftResponseMismatch(spec, body, headers, d1, rows) {
         !Array.isArray(rows) ||
         JSON.stringify(rows) !== JSON.stringify(expected.expectedD1PerQueryRows) ||
         !contentType.startsWith("application/json")) return true;
+    if (headers.get("cache-control") !== "private, no-store") return true;
     if (expected.kind === "invalid") {
       return !bytes.equals(Buffer.from("{\"error\":\"not_found\"}"));
     }
@@ -1502,8 +1503,7 @@ export function likeCountDriftResponseMismatch(spec, body, headers, d1, rows) {
     };
     if (expected.driftCount > 0) result.note = LIKE_COUNT_DRIFT_NOTE;
     const expectedBody = { status: "all", results: [result], error: null };
-    return headers.get("cache-control") !== "private, no-store" ||
-      !bytes.equals(Buffer.from(JSON.stringify(expectedBody)));
+    return !bytes.equals(Buffer.from(JSON.stringify(expectedBody)));
   } catch {
     return true;
   }
