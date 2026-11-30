@@ -1671,7 +1671,7 @@ export function cpuFromProfile(profile, initialResolutionMs = 0.1) {
       || typeof n.callFrame.functionName !== "string") invalid();
     names.set(n.id, n.callFrame.functionName);
   }
-  let cpuMs = 0, resolutionMs = initialResolutionMs;
+  let busyUs = 0, maxDeltaUs = 0;
   // CDP clock endpoints and sample deltas are microseconds. A trailing
   // unsampled interval is allowed, but even idle deltas must fit the clock.
   const durationUs = profile.endTime - profile.startTime;
@@ -1682,16 +1682,20 @@ export function cpuFromProfile(profile, initialResolutionMs = 0.1) {
       || !Number.isSafeInteger(us) || us < 0 || us > remainingUs) invalid();
     remainingUs -= us;
     if (names.get(id) === "(idle)") continue;
-    const ms = us / 1000;
-    cpuMs += ms;
-    if (!Number.isFinite(cpuMs)) invalid();
-    resolutionMs = Math.max(resolutionMs, ms);
+    // The validated profile lifetime bounds the sum to a safe integer.
+    busyUs += us;
+    maxDeltaUs = Math.max(maxDeltaUs, us);
   }
   // No positive sampled time is missing measurement evidence, not zero CPU.
   // Positive idle-only sampling still supplies a valid zero-busy receipt.
   if (remainingUs === durationUs) throw new Error("CPU profiler returned no positive sampled time");
-  // An unobserved tail is uncertainty, not measured busy CPU.
-  return {cpuMs, resolutionMs: resolutionMs + remainingUs / 1000};
+  // An unobserved tail is uncertainty, not measured busy CPU. Convert the
+  // sampler floor conservatively to integer microseconds, and add the tail
+  // before converting to ms. Never accumulate fractional milliseconds.
+  const floorUs = Math.ceil(initialResolutionMs * 1000);
+  const resolutionUs = Math.max(floorUs, maxDeltaUs) + remainingUs;
+  if (!Number.isSafeInteger(floorUs) || !Number.isSafeInteger(resolutionUs)) invalid();
+  return {cpuMs: busyUs / 1000, resolutionMs: resolutionUs / 1000};
 }
 // Never substitute nominal sampler resolution for the observed largest
 // non-idle quantum. Validate before aggregate() can filter bad measurements.

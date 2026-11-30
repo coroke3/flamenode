@@ -124,8 +124,8 @@ test("workerd V8 sampling ignores idle and includes unsampled tail in resolution
     nodes:[{id:1,callFrame:{functionName:"worker"}},{id:2,callFrame:{functionName:"(idle)"}}],
     startTime: 100, endTime: 1300, samples:[1,2,1],timeDeltas:[100,300,700],
   },0.1);
-  assert.ok(Math.abs(cpuMs-0.8) < 1e-9);
-  assert.equal(resolutionMs,0.7 + 0.1);
+  assert.equal(cpuMs,0.8);
+  assert.equal(resolutionMs,0.8);
   const valid = { nodes: [{ id: 1, callFrame: { functionName: "work" } },
     { id: 2, callFrame: { functionName: "(idle)" } }], startTime: 10, endTime: 510, samples: [1,2], timeDeltas: [100,300] };
   for (const invalid of [null, {}, {...valid,samples:[],timeDeltas:[]},
@@ -150,9 +150,13 @@ test("workerd V8 sampling ignores idle and includes unsampled tail in resolution
         /no positive sampled time/);
     }
   }
-  for (const floor of [0,0.1,0.5,2]) {
-    assert.deepEqual(cpuFromProfile({...valid,samples:[1,2,1],timeDeltas:[0,1,0]},floor), {cpuMs:0,resolutionMs:floor + 0.499});
-    assert.deepEqual(cpuFromProfile({...valid,samples:[2,1,2],timeDeltas:[0,1,0]},floor), {cpuMs:0.001,resolutionMs:Math.max(floor,0.001) + 0.499});
+  for (const floor of [0,0.0001,0.0009,0.1,0.5,2]) {
+    const floorUs = Math.ceil(floor * 1000);
+    assert.deepEqual(cpuFromProfile({...valid,samples:[1,2,1],timeDeltas:[0,1,0]},floor), {cpuMs:0,resolutionMs:(floorUs + 499) / 1000});
+    assert.deepEqual(cpuFromProfile({...valid,samples:[2,1,2],timeDeltas:[0,1,0]},floor), {cpuMs:0.001,resolutionMs:(Math.max(floorUs,1) + 499) / 1000});
+  }
+  for (const floor of [Number.MAX_VALUE,Number.MAX_SAFE_INTEGER / 1000]) {
+    assert.throws(() => cpuFromProfile(valid,floor), /malformed CPU profile/);
   }
   for (const reply of [null,{}, {id:1,error:{},result:{}},{id:1,result:null},{id:1,result:[]},{id:"1",result:{}}])
     assert.throws(() => requireBackgroundInspectorResult(reply,"Profiler.start"), /invalid inspector receipt/);
@@ -178,7 +182,7 @@ test("workerd V8 sampling ignores idle and includes unsampled tail in resolution
   const zeroTail = cpuFromProfile({...nearProfile,endTime:7810});
   assert.ok(Math.abs(near.cpuMs - 7.8) < 1e-9);
   assert.equal(near.cpuMs,zeroTail.cpuMs);
-  assert.equal(near.resolutionMs,0.1 + 0.2);
+  assert.equal(near.resolutionMs,0.3);
   assert.equal(zeroTail.resolutionMs,0.1);
   for (const kind of ["normal","limit","invalid","cold"]) {
     const withReceipt = receipt => fast.map((r,i)=>i===fast.findIndex(row=>row.kind===kind) ? {...r,...receipt} : r);
@@ -187,6 +191,25 @@ test("workerd V8 sampling ignores idle and includes unsampled tail in resolution
     assert.equal(summary.overallMax,near.cpuMs);
     assert.equal(summary.kinds[kind].max,near.cpuMs);
     assert.equal(summary.verdict,"INCONCLUSIVE");
+  }
+  // Integer microsecond receipts must not PASS at the strict 8ms boundary.
+  const boundaries = [
+    [79,100,0,0.1], [78,100,100,0.1], [1,2,7994,0.004],
+    [1,2,7898,0.1], [1,2,7897,0.1], [1,2,7899,0.1],
+  ];
+  for (const [count,quantum,tail,floor] of boundaries) {
+    const busyUs = count * quantum;
+    const uncertaintyUs = Math.max(Math.ceil(floor * 1000),quantum) + tail;
+    const profile = {...valid,startTime:0,endTime:busyUs+tail,
+      samples:Array(count).fill(1),timeDeltas:Array(count).fill(quantum)};
+    const receipt = cpuFromProfile(profile,floor);
+    assert.deepEqual(receipt,{cpuMs:busyUs/1000,resolutionMs:uncertaintyUs/1000});
+    const expected = busyUs + uncertaintyUs < 8000 ? "PASS" : "INCONCLUSIVE";
+    assert.equal(judge(receipt.cpuMs,8,{resolutionMs:receipt.resolutionMs}),expected);
+    for (const kind of ["normal","limit","invalid","cold"]) {
+      const next = fast.map((r,i)=>i===fast.findIndex(row=>row.kind===kind)?{...r,...receipt}:{...r,cpuMs:0});
+      assert.equal(aggregateBackgroundSamples(next,0.1,0.1).verdict,expected);
+    }
   }
   for (const broken of [{cpuMs:NaN},{cpuMs:-1},{resolutionMs:NaN},{resolutionMs:0}])
     assert.throws(() => aggregateBackgroundSamples([...fast,{...fast[0],...broken}],0.1,0.1), /invalid background measurement receipt/);
