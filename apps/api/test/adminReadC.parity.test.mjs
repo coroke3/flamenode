@@ -427,10 +427,9 @@ if (runUnderRootTsx(import.meta.url)) {
     const path = "/videos/" + videoId + "/members";
     const ids = [
       "\u0001".repeat(310_000),
-      "member-1-" + "a".repeat(60_000),
-      "member-2-" + "a".repeat(60_000),
-      "member-3-" + "a".repeat(60_000),
+      ...Array.from({ length: 99 }, (_, index) => "member-" + index + "-" + "a".repeat(5_000)),
     ];
+    assert.equal(ids.length, 100, "the mounted route must exercise the full CURRENT member cap");
     const aggregateBytes = Buffer.byteLength(JSON.stringify(ids));
     assert.ok(aggregateBytes > 2_000_000, "aggregate JSON exceeds D1's maximum string size");
 
