@@ -36,6 +36,11 @@ function Meta({label,value,href}:{label:string;value:string;href?:string}):React
     {href?<a href={href}>{value}</a>:<span>{value}</span>}</div>;
 }
 type AuditPayloads = {before:string|null;after:string|null;inverse:string|null};
+type AuditPayloadState = {status:"loading"}|{status:"error"}|{status:"ok";value:AuditPayloads};
+type AuditPayloadReceipt = {
+  id:string; detail:AdminAuditDetailResponse; api:AuditAuditApi;
+  result:Exclude<AuditPayloadState,{status:"loading"}>;
+};
 export function AuditDetail({id,fetchFn=fetch,allowRestore=false}:{id:string;fetchFn?:OpsFetch;allowRestore?:boolean}):React.ReactElement {
   const api=React.useMemo(()=>createAdminAuditApi(fetchFn),[fetchFn]);
   const state=useApiResult((signal)=>api.detail(id,signal),id);
@@ -58,10 +63,16 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
   id:string;detail:AdminAuditDetailResponse;api:AuditAuditApi;allowRestore:boolean;
 }):React.ReactElement {
   const row=detail.row;
-  const [payload,setPayload]=React.useState<{status:"loading"}|{status:"error"}|
-    {status:"ok";value:AuditPayloads}>({status:"loading"});
+  const [receipt,setReceipt]=React.useState<AuditPayloadReceipt|null>(null);
+  // Passive effects run after a commit. Do not render a completed receipt
+  // under another detail/API/id while the next read is still being started.
+  const payload:AuditPayloadState=receipt?.id===id && receipt.detail===detail && receipt.api===api
+    ? receipt.result : {status:"loading"};
   React.useEffect(()=>{
-    const controller=new AbortController();setPayload({status:"loading"});
+    const controller=new AbortController();setReceipt(null);
+    const finish=(result:AuditPayloadReceipt["result"])=>{
+      if(!controller.signal.aborted)setReceipt({id,detail,api,result});
+    };
     // The detail screen displays all three raw fields; list view does not.
     const read=async(field:"before"|"after"|"inverse")=>{
       const expectedTotal=detail.payload[field];
@@ -73,11 +84,10 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
     };
     void Promise.all([read("before"),read("after"),read("inverse")])
       .then(([before,after,inverse])=>{
-        if(controller.signal.aborted)return;
         if(before.status==="ok"&&after.status==="ok"&&inverse.status==="ok")
-          setPayload({status:"ok",value:{before:before.data,after:after.data,inverse:inverse.data}});
-        else setPayload({status:"error"});
-      }).catch(()=>{if(!controller.signal.aborted)setPayload({status:"error"});});
+          finish({status:"ok",value:{before:before.data,after:after.data,inverse:inverse.data}});
+        else finish({status:"error"});
+      }).catch(()=>finish({status:"error"}));
     return ()=>controller.abort();
   },[api,id,detail]);
   const targetLink=TARGET_LINKS[row.table_name]?.(row.target_id);

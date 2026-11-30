@@ -394,6 +394,65 @@ test("MIG-0733 U02: mismatched detail payload receipt keeps mounted restore and 
   }
 });
 
+
+test("MIG-0733 U02: committed detail frames never mix payload receipts across metadata or API changes", async () => {
+  const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit/aud-1"});
+  const globals=Object.fromEntries(["window","document","navigator","HTMLElement","Node","MouseEvent"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT=true;
+  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  let root,target;
+  try{
+    for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
+    target=document.createElement("div");document.body.append(target);root=createRoot(target);
+    const pending=[],frames=[];
+    const makeApi=()=>({payload:async(id,field,signal,expected)=>new Promise(resolve=>pending.push({id,field,signal,expected,resolve}))});
+    const firstApi=makeApi(),secondApi=makeApi();
+    const makeDetail=targetId=>({...detailFixture,row:{...detailFixture.row,target_id:targetId},payload:{before:7,after:null,inverse:null}});
+    const first=makeDetail("target-first"),second=makeDetail("target-second");
+    function Probe({detail,api}){
+      React.useLayoutEffect(()=>{frames.push(target.textContent);});
+      return React.createElement(AuditDetailContent,{id:detail.row.id,state:{status:"ok",data:detail},api,allowRestore:true});
+    }
+    const render=async(detail,api)=>React.act(async()=>root.render(React.createElement(Probe,{detail,api})));
+    const finish=async(index,data)=>React.act(async()=>pending[index].resolve({status:"ok",data}));
+    await render(first,firstApi);
+    assert.equal(pending.length,1);
+    await finish(0,'"first"');
+    assert.match(target.textContent,/first/);
+    assert.match(target.textContent,/確認テキスト:/);
+    frames.length=0;
+    await render(second,firstApi);
+    assert.equal(pending.length,2);
+    assert.ok(pending[0].signal.aborted);
+    assert.ok(frames.length>0);
+    for(const frame of frames){
+      assert.match(frame,/target-second/);
+      assert.doesNotMatch(frame,/"first"|確認テキスト:/);
+    }
+    assert.match(target.textContent,/変更履歴を読み込み中/);
+    await finish(1,'"other"');
+    assert.match(target.textContent,/"other"/);
+    assert.match(target.textContent,/確認テキスト:/);
+    frames.length=0;
+    await render(second,secondApi);
+    assert.equal(pending.length,3);
+    assert.ok(pending[1].signal.aborted);
+    for(const frame of frames){
+      assert.doesNotMatch(frame,/"other"|確認テキスト:/);
+    }
+    assert.match(target.textContent,/変更履歴を読み込み中/);
+    await finish(2,'"third"');
+    assert.match(target.textContent,/"third"/);
+    assert.match(target.textContent,/確認テキスト:/);
+    assert.ok(pending.every(x=>x.id==="aud-1"&&x.field==="before"&&x.expected===7));
+  }finally{
+    if(root)await React.act(async()=>root.unmount());
+    target?.remove();
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
+});
+
 test("MIG-0733 T04: restore confirmation mismatch never sends a request; exact JSON key parity",async()=>{
   let count=0, last;
   const api=createAdminAuditApi(async(url,init)=>{
