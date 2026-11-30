@@ -463,7 +463,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const assertEarly = async () => {
       for (const slot of early) {
         const expected = await refSlotted("alice", slot);
-        for (const offset of [0, 100]) {
+        for (const offset of [0, 100, 900]) {
           const { res, rows } = await observedCall(slot, offset);
           assert.equal(res.status, expected.status === 404 ? 404 : 200, slot);
           assert.deepEqual(res.body, expected.status === 404 ? { error: "not_found" } : canon(expected), slot);
@@ -940,11 +940,7 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("S2 bounds: unslotted continuation rejects incomplete or malformed receipts", async () => {
-    const path = "/api/personal/entry/unslotted?event_q=unterminal_receipt_no_match";
-    const control = await call(path, "tok-alice");
-    assert.equal(control.status, 200);
-    assert.deepEqual([control.body.eventOptions.length, control.body.truncated, control.body.nextOffset], [0, false, null]);
+  test("S2 bounds: both entry continuations reject incomplete or malformed receipts", async () => {
     const invalid = [
       [],
       [{ more: 0 }, { more: 0 }],
@@ -956,48 +952,57 @@ if (runUnderRootTsx(import.meta.url)) {
       [{ more: "0" }],
       [{ more: 2 }],
     ];
-    for (const receipts of invalid) {
-      const base = createD1(sqlite);
-      let observed = 0;
-      const d1 = {
-        ...base,
-        prepare(sql) {
-          const stmt = base.prepare(sql);
-          if (!sql.includes("SELECT 'ev_more' AS k")) return stmt;
-          return {
-            ...stmt,
-            bind(...params) {
-              const bound = stmt.bind(...params);
-              return {
-                ...bound,
-                async all() {
-                  const result = await bound.all();
-                  const original = result.results.filter(row => row.k === "ev_more");
-                  assert.equal(original.length, 1);
-                  assert.deepEqual(JSON.parse(original[0].j), { more: 0 });
-                  observed++;
-                  return {
-                    ...result,
-                    results: [
-                      ...result.results.filter(row => row.k !== "ev_more"),
-                      ...receipts.map(receipt => ({ k: "ev_more", j: JSON.stringify(receipt) })),
-                    ],
-                  };
-                },
-              };
-            },
-          };
-        },
-      };
-      const r = await call(path, "tok-alice", { d1 });
-      assert.equal(observed, 1);
-      assert.equal(r.status, 503, JSON.stringify(receipts));
-      assert.deepEqual(r.body, { error: "unavailable" });
-      assert.equal(r.headers.get("cache-control"), "private, no-store");
-      assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes },
-        { statements: 3, batches: 0, writes: 0 });
-      assert.ok(r.stats.maxBinds <= 100);
-      assert.doesNotMatch(r.text, /entry_continuation_invalid|tok-alice/);
+    for (const [path, key] of [
+      ["/api/personal/entry/unslotted?event_q=unterminalreceiptnomatch987654321", "ev_more"],
+      ["/api/personal/entry/slotted?slot=sl-notime&offset=900", "acc_terminal"],
+    ]) {
+      const control = await call(path, "tok-alice");
+      assert.equal(control.status, 200, path);
+      if (key === "acc_terminal") assert.equal(control.body.kind, "ready");
+      assert.deepEqual([control.body.eventOptions.length, control.body.truncated, control.body.nextOffset], [0, false, null]);
+      for (const receipts of invalid) {
+        const base = createD1(sqlite);
+        let observed = 0;
+        const d1 = {
+          ...base,
+          prepare(sql) {
+            const stmt = base.prepare(sql);
+            if (!sql.includes("SELECT '" + key + "' AS k")) return stmt;
+            return {
+              ...stmt,
+              bind(...params) {
+                const bound = stmt.bind(...params);
+                return {
+                  ...bound,
+                  async all() {
+                    const result = await bound.all();
+                    const original = result.results.filter(row => row.k === key);
+                    assert.equal(original.length, 1);
+                    assert.deepEqual(JSON.parse(original[0].j), { more: 0 });
+                    observed++;
+                    return {
+                      ...result,
+                      results: [
+                        ...result.results.filter(row => row.k !== key),
+                        ...receipts.map(receipt => ({ k: key, j: JSON.stringify(receipt) })),
+                      ],
+                    };
+                  },
+                };
+              },
+            };
+          },
+        };
+        const r = await call(path, "tok-alice", { d1 });
+        assert.equal(observed, 1);
+        assert.equal(r.status, 503, path + " " + JSON.stringify(receipts));
+        assert.deepEqual(r.body, { error: "unavailable" });
+        assert.equal(r.headers.get("cache-control"), "private, no-store");
+        assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes },
+          { statements: 3, batches: 0, writes: 0 });
+        assert.ok(r.stats.maxBinds <= 100);
+        assert.doesNotMatch(r.text, /entry_continuation_invalid|tok-alice/);
+      }
     }
   });
 

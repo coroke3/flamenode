@@ -235,8 +235,15 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
   const xIdOptions = approvedXRows(ctx.linkedRows).sort((a, b) => a.x_name.localeCompare(b.x_name, "ja"));
 
   const accepting = armOf<EventOptionRow>(arms, "acc");
-  const terminalMore = offset === MAX_ENTRY_OFFSET &&
-    armOne<{ more: number }>(arms, "acc_terminal")?.more === 1;
+  let terminalMore = false;
+  if (offset === MAX_ENTRY_OFFSET) {
+    const terminalRows = armOf<{ more?: unknown }>(arms, "acc_terminal");
+    const more = terminalRows[0]?.more;
+    if (terminalRows.length !== 1 || (more !== 0 && more !== 1)) {
+      throw new Error("entry_continuation_invalid");
+    }
+    terminalMore = more === 1;
+  }
   const slotEventOption: EventOptionRow = {
     id: ev.id,
     title: ev.title,
