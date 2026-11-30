@@ -1103,13 +1103,20 @@ export async function transferEventOwnership(args: {
             AND (${transferSnapshotMatches(from!)} OR ${transferSnapshotMatches(to!)})) = 2
         -- The self-confirmation decision must still describe the source X ID
         -- at the mutation boundary, including approved links of either role.
+        -- The raw receipt intentionally fails closed for a pre-existing
+        -- NUL alias; the decoded-prefix receipt catches a late alias added
+        -- after confirmation. Both must agree with the original decision.
         AND EXISTS (
           SELECT 1 FROM x_user_account_links AS self_link
           INNER JOIN x_users AS self_xu ON self_xu.id = self_link.x_user_id
           WHERE self_link.auth_user_id = ${args.actorUserId}
-            -- Match CURRENT's SQLite TEXT decoder: the surfaced JS string
-            -- ends at the first NUL byte. Compare that decoded prefix, not raw
-            -- TEXT equality; BLOB identities are not text membership.
+            AND self_link.x_user_id = ${from!.x_user_id}
+            AND self_xu.approval_status = 'approved'
+        ) = ${actorIsFrom ? 1 : 0}
+        AND EXISTS (
+          SELECT 1 FROM x_user_account_links AS self_link
+          INNER JOIN x_users AS self_xu ON self_xu.id = self_link.x_user_id
+          WHERE self_link.auth_user_id = ${args.actorUserId}
             AND typeof(self_link.x_user_id) = 'text'
             AND typeof(self_xu.id) = 'text'
             AND CASE
