@@ -1,0 +1,410 @@
+/** MIG-0736 U01: validated, read-only Admin diagnostics adapter. Role checks live in Hono/OpsGate. */
+import {
+  AdminHealthResponseSchema,
+  AdminWorkersResponseSchema,
+  AdminIntegrityResponseSchema,
+  AdminSecurityResponseSchema,
+  type AdminHealthResponse,
+  type AdminWorkersResponse,
+  type AdminIntegrityResponse,
+  type AdminSecurityResponse,
+} from "@flamenode/contracts";
+import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+
+async function validatedRead<T>(
+  fetchFn: OpsFetch,
+  path: string,
+  schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } },
+  signal?: AbortSignal,
+): Promise<OpsResult<T>> {
+  // getJson maps auth, 404, 501, cancellation and connection failures.
+  // A 200 without a valid DTO must not be treated as a successful diagnostic.
+  const result = await getJson<unknown>(fetchFn, path, signal);
+  if (result.status !== "ok") return result;
+  const parsed = schema.safeParse(result.data);
+  return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
+}
+
+// Diagnostic-specific receipt outcome. "ok" on OpsResult means the transport
+// delivered a receipt, not that the diagnostic is valid. The explicit local
+// marker replaces obsolete data in useApiResult without changing its shared
+// same-key transport-failure retention or inventing a valid server DTO.
+type InvalidDiagnosticReceipt = { readonly diagnosticError: "invalid_receipt" };
+export type DiagnosticReceipt<T> = T | InvalidDiagnosticReceipt;
+
+export function isInvalidDiagnosticReceipt(data: object): data is InvalidDiagnosticReceipt {
+  return "diagnosticError" in data && data.diagnosticError === "invalid_receipt";
+}
+
+async function validatedDiagnosticRead<T>(
+  fetchFn: OpsFetch,
+  path: string,
+  schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } },
+  signal?: AbortSignal,
+): Promise<OpsResult<DiagnosticReceipt<T>>> {
+  let received200 = false;
+  const result = await getJson<unknown>(async (input, init) => {
+    const response = await fetchFn(input, init);
+    received200 = response.status === 200;
+    return response;
+  }, path, signal);
+  const invalidReceipt = (): OpsResult<DiagnosticReceipt<T>> =>
+    ({ status: "ok", data: { diagnosticError: "invalid_receipt" } });
+
+  // A 200 with an unreadable/incomplete body is not a fresh diagnosis.
+  // A real pre-header network error or non-200 transient failure remains
+  // unavailable. Do not turn cancellation into a diagnostic error.
+  if (result.status === "unavailable" && received200 && !signal?.aborted) {
+    return invalidReceipt();
+  }
+  if (result.status !== "ok") return result;
+  const parsed = schema.safeParse(result.data);
+  return parsed.success ? { status: "ok", data: parsed.data } : invalidReceipt();
+}
+
+export function getAdminHealth(
+  fetchFn: OpsFetch,
+  deep: boolean,
+  signal?: AbortSignal,
+): Promise<OpsResult<DiagnosticReceipt<AdminHealthResponse>>> {
+  return validatedDiagnosticRead(
+    fetchFn,
+    `/api/admin-read/ops/health${deep ? "?deep=1" : ""}`,
+    AdminHealthResponseSchema,
+    signal,
+  );
+}
+
+export function getAdminSecurity(
+  fetchFn: OpsFetch,
+  run: boolean,
+  signal?: AbortSignal,
+): Promise<OpsResult<DiagnosticReceipt<AdminSecurityResponse>>> {
+  // CURRENT does not perform any security check on the initial page.
+  // Avoid even a no-op diagnostics request until the explicit run link is used.
+  if (!run) {
+    return Promise.resolve({
+      status: "ok",
+      data: { status: "all", ran: false, results: [], error: null },
+    });
+  }
+  return validatedDiagnosticRead(
+    fetchFn,
+    "/api/admin-read/ops/security?run=1",
+    AdminSecurityResponseSchema,
+    signal,
+  );
+}
+
+/** U02a: expose the existing bounded worker-monitor snapshot without client-side auth decisions. */
+export function getAdminWorkers(
+  fetchFn: OpsFetch,
+  signal?: AbortSignal,
+): Promise<OpsResult<AdminWorkersResponse>> {
+  return validatedRead(fetchFn, "/api/admin-read/ops/workers", AdminWorkersResponseSchema, signal);
+}
+
+/** U02c: never run whole-table integrity scans without explicit run=1.
+ * CURRENT backend responds 501 for run=1 until MIG-0626 finishes per-check routes.
+ */
+export function getAdminIntegrity(
+  fetchFn: OpsFetch,
+  run: boolean,
+  signal?: AbortSignal,
+): Promise<OpsResult<AdminIntegrityResponse>> {
+  if (!run) return Promise.resolve({ status: "ok", data: { ran: false, results: [] } });
+  return validatedRead(fetchFn, "/api/admin-read/ops/integrity?run=1", AdminIntegrityResponseSchema, signal);
+}
+
+// CURRENT runOperationalHealthChecks and Hono GET /ops/health return these five
+// identities. A valid DTO with missing, duplicate or unexpected rows is not
+// a complete operational diagnosis, even when its HTTP status is 200.
+const OPERATIONAL_CHECK_IDS = [
+  "system_settings_single_row",
+  "notification_processing_stuck",
+  "notification_failed_volume",
+  "open_moderation_cases_overdue",
+  "x_id_merge_pending_stale",
+] as const;
+
+// CURRENT runHealthChecks returns all 22 identities. Until U03 assembles the
+// authorized per-ID receipts, a nonempty subset is not proof of a completed run.
+const FULL_CHECK_IDS = [
+  "system_settings_single_row",
+  "primary_event_sync",
+  "orphan_event_ref",
+  "orphan_video_ref",
+  "available_slot_with_video",
+  "submitted_slot_without_video",
+  "reservation_group_user_mix",
+  "public_video_without_youtube_id",
+  "voided_video_visible",
+  "slot_duplicate_start_time",
+  "like_count_drift",
+  "video_statistics_columns",
+  "missing_video_youtube_metadata",
+  "videos_outro_comment_legacy",
+  "chapter_non_chapter_marker",
+  "orphan_video_member",
+  "notification_processing_stuck",
+  "notification_failed_volume",
+  "open_moderation_cases_overdue",
+  "public_api_event_flag",
+  "x_id_merge_pending_stale",
+  "audit_logs_retention_candidates",
+] as const;
+
+// Keep CURRENT count-to-status rules for both the operational and full views.
+// Never expose a reassuring summary for missing or contradictory results.
+export function hasCompleteHealthResults(results: AdminHealthResponse["results"], fullRun: boolean): boolean {
+  const expectedIds = fullRun ? FULL_CHECK_IDS : OPERATIONAL_CHECK_IDS;
+  if (results.length !== expectedIds.length) return false;
+  const ids = new Set(results.map(result => result.id));
+  if (!expectedIds.every(id => ids.has(id))) return false;
+  return results.every(isConsistentHealthResult);
+}
+
+function isConsistentHealthResult({ id, status, count, samples }: AdminHealthResponse["results"][number]): boolean {
+  if (!Number.isSafeInteger(count) || count < 0) return false;
+  // Match the pinned health producers: sampled rows are capped at five;
+  // invariant-only checks never include samples. Count and sample reads may
+  // observe different snapshots, so do not infer sample cardinality from count.
+  if (samples.length > 5) return false;
+  if (samples.length !== 0 && (
+    id === "system_settings_single_row" || id === "video_statistics_columns" ||
+    id === "chapter_non_chapter_marker" || id === "public_api_event_flag"
+  )) return false;
+  switch (id) {
+    case "system_settings_single_row":
+      return status === (count === 1 ? "ok" : "warn");
+    case "notification_failed_volume":
+      return status === (count >= 20 ? "warn" : count > 0 ? "info" : "ok");
+    case "public_video_without_youtube_id":
+    case "videos_outro_comment_legacy":
+    case "audit_logs_retention_candidates":
+      return status === (count === 0 ? "ok" : "info");
+    case "video_statistics_columns":
+    case "chapter_non_chapter_marker":
+    case "public_api_event_flag":
+      return status === "ok" && count === 0;
+    case "primary_event_sync":
+    case "orphan_event_ref":
+    case "orphan_video_ref":
+    case "available_slot_with_video":
+    case "submitted_slot_without_video":
+    case "reservation_group_user_mix":
+    case "voided_video_visible":
+    case "slot_duplicate_start_time":
+    case "like_count_drift":
+    case "missing_video_youtube_metadata":
+    case "orphan_video_member":
+    case "notification_processing_stuck":
+    case "open_moderation_cases_overdue":
+    case "x_id_merge_pending_stale":
+      return status === (count === 0 ? "ok" : "warn");
+    default:
+      return false;
+  }
+}
+
+/**
+ * MIG-0736 U03a preparation: collect the pinned MIG-0626 (#505) deep-health
+ * catalog and one receipt per allowlisted check, serially. NOT wired to the
+ * screen until that API merges and protected-browser acceptance is possible.
+ * Never return a partial diagnosis or run a server-supplied arbitrary ID.
+ */
+export async function getAdminDeepHealthCandidate(
+  fetchFn: OpsFetch,
+  signal?: AbortSignal,
+): Promise<OpsResult<DiagnosticReceipt<AdminHealthResponse>>> {
+  const invalidReceipt = (): OpsResult<DiagnosticReceipt<AdminHealthResponse>> =>
+    ({ status: "ok", data: { diagnosticError: "invalid_receipt" } });
+  if (signal?.aborted) return { status: "unavailable" };
+
+  // The existing shared schema on main strips future checkIds. Validate the
+  // raw catalog against the pinned upstream allowlist before that stripping.
+  const catalog = await validatedDiagnosticRead<AdminHealthResponse>(
+    fetchFn, "/api/admin-read/ops/health?deep=1",
+    {
+      safeParse(value: unknown) {
+        const parsed = AdminHealthResponseSchema.safeParse(value);
+        if (!parsed.success) return parsed;
+        const ids = (value as { checkIds?: unknown }).checkIds;
+        if (parsed.data.status !== "all" || parsed.data.error !== null ||
+            parsed.data.results.length !== 0 || !Array.isArray(ids) ||
+            ids.length !== FULL_CHECK_IDS.length ||
+            !FULL_CHECK_IDS.every(id => ids.includes(id))) {
+          return { success: false as const };
+        }
+        return parsed;
+      },
+    }, signal,
+  );
+  if (catalog.status !== "ok" || isInvalidDiagnosticReceipt(catalog.data)) return catalog;
+
+  const results: AdminHealthResponse["results"] = [];
+  for (const id of FULL_CHECK_IDS) {
+    if (signal?.aborted) return { status: "unavailable" };
+    const receipt = await validatedDiagnosticRead(
+      fetchFn, `/api/admin-read/ops/health/checks/${encodeURIComponent(id)}`,
+      AdminHealthResponseSchema, signal,
+    );
+    if (receipt.status !== "ok" || isInvalidDiagnosticReceipt(receipt.data)) return receipt;
+    const { status, error, results: rows } = receipt.data;
+    // The pinned #505 mixed-group, Auth-like, slot-pair and retention checks
+    // return count and sample from one SQL receipt (retention settings are
+    // separate). Do not impose this equality on legacy independent reads.
+    // Recheck this staged contract when MIG-0626 is integrated.
+    if (status !== "all" || error !== null || rows.length !== 1 ||
+        rows[0].id !== id || !isConsistentHealthResult(rows[0]) ||
+        ((id === "reservation_group_user_mix" || id === "like_count_drift" ||
+          id === "slot_duplicate_start_time" || id === "audit_logs_retention_candidates") &&
+          rows[0].samples.length !== Math.min(rows[0].count, 5))) {
+      return invalidReceipt();
+    }
+    results.push(rows[0]);
+  }
+  if (signal?.aborted) return { status: "unavailable" };
+  return { status: "ok", data: { status: "all", results, error: null } };
+}
+
+/**
+ * MIG-0736 U03b preparation against the pinned #505 per-ID integrity API.
+ * The future caller supplies the canonical merged AdminIntegrityResponseSchema;
+ * main's pre-run-only schema is intentionally NOT replaced in this branch.
+ * No mounted caller, schema fork, or new dependency.
+ */
+type IntegrityCandidateRow = {
+  id: string;
+  count: number;
+  issues: readonly unknown[];
+  moreCount: number;
+};
+
+export type IntegrityCandidateResponse<R extends IntegrityCandidateRow> = {
+  ran: boolean;
+  results: R[];
+  checkIds?: string[];
+};
+
+export type IntegrityCandidateSchema<R extends IntegrityCandidateRow> = {
+  safeParse(value: unknown): { success: true; data: IntegrityCandidateResponse<R> } | { success: false };
+};
+
+const INTEGRITY_CHECK_IDS = [
+  "videos_primary_event_missing_event",
+  "videos_primary_event_not_in_video_events",
+  "videos_creator_x_missing",
+  "videos_invalid_visibility_status",
+  "events_invalid_visibility_status",
+  "events_public_api_non_public",
+  "video_events_orphan_video",
+  "video_events_orphan_event",
+  "video_events_duplicate",
+  "video_members_orphan_video",
+  "video_members_x_user_missing",
+  "video_members_invalid_edit_grant",
+  "video_members_private_display_risk",
+  "slots_orphan_event",
+  "slots_orphan_video",
+  "slots_submitted_without_video",
+  "slots_available_with_video",
+  "slots_available_with_reservation_metadata",
+  "slots_group_mixed_status",
+  "slots_reserved_without_owner",
+  "slots_group_mixed_owner",
+  "slots_group_mixed_x_identity",
+  "slots_submitted_group_mixed_video",
+  "slots_duplicate_start_time",
+  "derived_missing_youtube_metadata",
+  "derived_orphan_youtube_metadata",
+  "audit_videos_orphan",
+  "audit_events_orphan",
+  "audit_x_users_orphan",
+  "staff_missing_subject_ids",
+  "staff_custom_without_keys",
+  "staff_non_custom_with_custom_json",
+  "staff_owner_missing_permissions",
+  "staff_manager_has_dangerous_permissions",
+  "staff_custom_json_invalid",
+  "staff_duplicate_x_per_event"
+] as const;
+
+// The base SQL checks always return a row, including count=0. The seven
+// permission/staff checks intentionally omit zero findings (empty results).
+// All return up to 50 samples except slots_duplicate_start_time (5).
+const INTEGRITY_OPTIONAL_IDS = new Set<string>(INTEGRITY_CHECK_IDS.filter(id => id.startsWith("staff_")));
+
+function isConsistentIntegrityRow(row: IntegrityCandidateRow, id: string): boolean {
+  const sampleLimit = id === "slots_duplicate_start_time" ? 5 : 50;
+  return row.id === id && Number.isSafeInteger(row.count) && row.count >= 0 &&
+    (!INTEGRITY_OPTIONAL_IDS.has(id) || row.count > 0) && Number.isSafeInteger(row.moreCount) &&
+    row.issues.length === Math.min(row.count, sampleLimit) &&
+    row.moreCount === row.count - row.issues.length;
+}
+
+/** The collector emits every base check in order; staff zero rows are omitted. */
+export function hasCompleteIntegrityResults(results: readonly IntegrityCandidateRow[]): boolean {
+  let index = 0;
+  for (const id of INTEGRITY_CHECK_IDS) {
+    const row = results[index];
+    if (row?.id !== id) {
+      if (!INTEGRITY_OPTIONAL_IDS.has(id)) return false;
+      continue;
+    }
+    if (!isConsistentIntegrityRow(row, id)) return false;
+    index++;
+  }
+  return index === results.length;
+}
+
+export async function getAdminIntegrityCandidate<R extends IntegrityCandidateRow>(
+  fetchFn: OpsFetch,
+  schema: IntegrityCandidateSchema<R>,
+  signal?: AbortSignal,
+): Promise<OpsResult<DiagnosticReceipt<IntegrityCandidateResponse<R>>>> {
+  const invalidReceipt = (): OpsResult<DiagnosticReceipt<IntegrityCandidateResponse<R>>> =>
+    ({ status: "ok", data: { diagnosticError: "invalid_receipt" } });
+  if (signal?.aborted) return { status: "unavailable" };
+
+  const catalog = await validatedDiagnosticRead<IntegrityCandidateResponse<R>>(
+    fetchFn, "/api/admin-read/ops/integrity?run=1", {
+      safeParse(value: unknown) {
+        const parsed = schema.safeParse(value);
+        if (!parsed.success) return parsed;
+        const { ran, results, checkIds } = parsed.data;
+        if (ran || results.length !== 0 || !Array.isArray(checkIds) ||
+            checkIds.length !== INTEGRITY_CHECK_IDS.length ||
+            !INTEGRITY_CHECK_IDS.every(id => checkIds.includes(id))) {
+          return { success: false as const };
+        }
+        return parsed;
+      },
+    }, signal,
+  );
+  if (catalog.status !== "ok" || isInvalidDiagnosticReceipt(catalog.data)) return catalog;
+
+  const results: R[] = [];
+  for (const id of INTEGRITY_CHECK_IDS) {
+    if (signal?.aborted) return { status: "unavailable" };
+    const receipt = await validatedDiagnosticRead(
+      fetchFn, `/api/admin-read/ops/integrity/${encodeURIComponent(id)}`, schema, signal,
+    );
+    if (receipt.status !== "ok" || isInvalidDiagnosticReceipt(receipt.data)) return receipt;
+    const { ran, results: rows } = receipt.data;
+    if (!ran || rows.length > 1) return invalidReceipt();
+    const optional = INTEGRITY_OPTIONAL_IDS.has(id);
+    if (rows.length === 0) {
+      if (!optional) return invalidReceipt();
+      continue;
+    }
+    const row = rows[0];
+    if (!isConsistentIntegrityRow(row, id)) {
+      return invalidReceipt();
+    }
+    results.push(row);
+  }
+  if (signal?.aborted) return { status: "unavailable" };
+  return { status: "ok", data: { ran: true, results } };
+}
+
