@@ -3479,7 +3479,7 @@ if (runUnderRootTsx(import.meta.url)) {
     } finally {
       sqlite.exec("ROLLBACK TO youtube_sync_preflight; RELEASE youtube_sync_preflight");
     }
-  });;
+  });
 
   // ---------------- S2 byte budget for the ops lists (UTF-8 bytes, first row included) ----------------
   const OPS_BYTE_CASES = [
