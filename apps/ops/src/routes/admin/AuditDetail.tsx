@@ -3,6 +3,7 @@ import type { AdminAuditDetailResponse } from "@flamenode/contracts";
 import { createAdminAuditApi, type AuditAuditApi } from "../../api/adminAudit.js";
 import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
+import { formatRelative } from "./adminFormat.js";
 import { AuditRestoreForm } from "./AuditRestoreForm.js";
 import { AuditDiffGrid } from "./AuditDiffGrid.js";
 
@@ -97,7 +98,7 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
   const historyHref="/admin/audit?table="+encodeURIComponent(row.table_name)+"&record="+encodeURIComponent(row.target_id);
   const changedKeys=jsonKeys(row.changed_keys_json);
   return <>
-    <header className="fn-page-head"><h1>監査ログ {row.id}</h1><p>{dateJst(row.created_at)}</p></header>
+    <header className="fn-page-head"><h1>監査ログ {row.id}</h1><p>{dateJst(row.created_at)} ({formatRelative(row.created_at)})</p></header>
     <nav aria-label="同テーブル・同 target_id の前後遷移" className="fn-panel-actions">
       {detail.prev&&<a href={"/admin/audit/"+encodeURIComponent(detail.prev.id)}>
         前 ({dateJst(detail.prev.created_at)})</a>}
@@ -121,7 +122,7 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
       <Meta label="復元戦略" value={row.restore_strategy}/>
       <Meta label="retention_class" value={row.retention_class}/>
       <Meta label="payload_size_bytes" value={String(row.payload_size_bytes)}/>
-      {row.expires_at&&<Meta label="有効期限" value={dateJst(row.expires_at)}/>}
+      {row.expires_at&&<Meta label="有効期限" value={dateJst(row.expires_at)+" ("+formatRelative(row.expires_at)+")"}/>}
       {targetLink&&<Meta label="詳細ページ" value="開く" href={targetLink}/>}
     </section>
     {row.actor_snapshot_json&&<section className="fn-panel"><h2>実行者スナップショット (当時)</h2>

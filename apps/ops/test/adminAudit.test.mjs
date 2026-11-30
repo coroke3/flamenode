@@ -765,6 +765,34 @@ test("MIG-0733 U03: 50-run history shows status, audit target and error, empty s
   assert.match(empty,/復元履歴はまだありません/);
 });
 
+test("MIG-0733 U01/U02/U03: relative timestamps match CURRENT in list, detail and restore history",()=>{
+  const originalNow=Date.now;
+  const nowMs=Date.UTC(2026,10,30,12,0,0);
+  Date.now=()=>nowMs;
+  try{
+    const at=Math.floor(nowMs/1000)-7200;
+    const api=createAdminAuditApi(async()=>{throw Error("unexpected fetch");});
+    for(const view of ["table","timeline","cards"]){
+      const html=renderToStaticMarkup(React.createElement(AuditListContent,{
+        query:parseAuditListQuery("?view="+view),
+        state:{status:"ok",data:{...sample,rows:[row({created_at:at})]}},api,
+      }));
+      if(view==="timeline")assert.doesNotMatch(html,/2時間前/);
+      else assert.match(html,/2時間前/);
+    }
+    const detail={...detailFixture,row:{...detailFixture.row,created_at:at,expires_at:at}};
+    const detailHtml=renderToStaticMarkup(React.createElement(AuditDetailContent,{
+      id:detail.row.id,state:{status:"ok",data:detail},api,
+    }));
+    assert.equal((detailHtml.match(/2時間前/g)??[]).length,2);
+    const runHtml=renderToStaticMarkup(React.createElement(AuditRestoreRunsContent,{
+      state:{status:"ok",data:{runs:[{id:"r-relative",audit_log_id:"aud-1",status:"success",
+        executed_at:at,executed_by_user_id:"u1",reason:"reason",error_message:null,log:null}]}},
+    }));
+    assert.match(runHtml,/2時間前/);
+  }finally{Date.now=originalNow;}
+});
+
 test("MIG-0733 U02/U03: out-of-range audit dates retain all read-only views and CURRENT fallback",async()=>{
   const outOfRange=[8640000000001,-8640000000001,Number.MAX_SAFE_INTEGER,-Number.MAX_SAFE_INTEGER];
   for(const at of outOfRange){

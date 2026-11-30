@@ -3,6 +3,7 @@ import type { AdminAuditRestoreResponse } from "@flamenode/contracts";
 import { createAdminAuditApi, type AuditAuditApi } from "../../api/adminAudit.js";
 import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
+import { formatRelative } from "./adminFormat.js";
 
 const format = (at:number):string=>{
   const date=new Date(at*1000);
@@ -31,7 +32,7 @@ export function AuditRestoreRunsContent({state}:{
         <thead><tr><th>実行日時</th><th>状態</th><th>対象ログ</th>
           <th>テーブル / レコード</th><th>実行者</th><th>理由</th><th>エラー</th></tr></thead>
         <tbody>{state.data.runs.slice(0,50).map(run=><tr key={run.id}>
-          <td><time>{format(run.executed_at)}</time></td>
+          <td><time>{format(run.executed_at)}</time><div className="fn-muted fn-text-xs">{formatRelative(run.executed_at)}</div></td>
           <td><span className={"fn-badge "+(run.status==="success"?"fn-badge-accent":"fn-badge-danger")}>{run.status}</span></td>
           <td><a href={"/admin/audit/"+encodeURIComponent(run.audit_log_id)}>{run.audit_log_id}</a></td>
           <td>{run.log?<><code>{run.log.table_name}</code> / <code>{run.log.target_id}</code></>:"—"}</td>
