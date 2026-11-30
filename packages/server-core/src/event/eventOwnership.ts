@@ -248,8 +248,13 @@ export async function validateEventStaffUniqueness(args: {
 /**
  * One-statement coherent actor admission. Actor link_role is intentionally
  * unrestricted (CURRENT semantics); operability separately requires an
- * approved X identity and an owner-role anchor. Compare exact TEXT bytes:
- * malformed/BLOB/NUL identities must not alias through JS replacement decode.
+ * approved canonical owner identity and an owner-role anchor.
+ *
+ * CURRENT's approved-link reader compares the provider-decoded X ID in JS.
+ * Preserve its NUL-prefix TEXT compatibility here while keeping the event
+ * owner and its operable owner-role anchor on exact canonical TEXT equality.
+ * The transfer's separate final self-link receipt retains its fail-closed
+ * legacy-alias policy.
  */
 function actorMayAssignOwnerSql(args: {
   eventId: string;
@@ -260,8 +265,6 @@ function actorMayAssignOwnerSql(args: {
     FROM event_staff AS actor_owner
     INNER JOIN x_users AS actor_xu
       ON actor_xu.id COLLATE BINARY = actor_owner.x_user_id COLLATE BINARY
-    INNER JOIN x_user_account_links AS actor_link
-      ON actor_link.x_user_id COLLATE BINARY = actor_xu.id COLLATE BINARY
     WHERE actor_owner.event_id = ${args.eventId}
       AND actor_owner.permission_preset = 'owner'
       AND typeof(actor_owner.x_user_id) = 'text'
@@ -269,11 +272,6 @@ function actorMayAssignOwnerSql(args: {
       AND typeof(actor_xu.id) = 'text'
       AND instr(actor_xu.id, char(0)) = 0
       AND actor_xu.approval_status = 'approved'
-      AND typeof(actor_link.x_user_id) = 'text'
-      AND instr(actor_link.x_user_id, char(0)) = 0
-      AND typeof(actor_link.auth_user_id) = 'text'
-      AND instr(actor_link.auth_user_id, char(0)) = 0
-      AND actor_link.auth_user_id COLLATE BINARY = ${args.actorUserId} COLLATE BINARY
       AND EXISTS (
         SELECT 1
         FROM x_user_account_links AS operable_owner_link
@@ -282,6 +280,27 @@ function actorMayAssignOwnerSql(args: {
           AND instr(operable_owner_link.x_user_id, char(0)) = 0
           AND typeof(operable_owner_link.link_role) = 'text'
           AND operable_owner_link.link_role = 'owner'
+      )
+      AND EXISTS (
+        SELECT 1
+        FROM x_user_account_links AS actor_link
+        INNER JOIN x_users AS linked_actor_xu
+          ON linked_actor_xu.id COLLATE BINARY = actor_link.x_user_id COLLATE BINARY
+        WHERE actor_link.auth_user_id COLLATE BINARY = ${args.actorUserId} COLLATE BINARY
+          AND typeof(actor_link.auth_user_id) = 'text'
+          AND instr(actor_link.auth_user_id, char(0)) = 0
+          AND typeof(actor_link.x_user_id) = 'text'
+          AND typeof(linked_actor_xu.id) = 'text'
+          AND linked_actor_xu.approval_status = 'approved'
+          AND CASE
+            WHEN instr(CAST(actor_link.x_user_id AS BLOB), X'00') > 0
+            THEN substr(
+              CAST(actor_link.x_user_id AS BLOB),
+              1,
+              instr(CAST(actor_link.x_user_id AS BLOB), X'00') - 1
+            )
+            ELSE CAST(actor_link.x_user_id AS BLOB)
+          END = CAST(actor_owner.x_user_id AS BLOB)
       )
   )`;
 }
