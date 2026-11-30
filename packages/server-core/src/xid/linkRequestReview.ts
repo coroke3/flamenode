@@ -866,7 +866,7 @@ export function resolveXIdLinkReviewAuthorityReceipt(
 ): XAuthorizationEvidence | null {
   if (user.role === "admin") return { allowed: true, actorXUserId: null };
   if (receipt === null) return null;
-  if (typeof receipt !== "string" ||
+  if (typeof receipt !== "string" || receipt.length > MAX_XID_REVIEW_AUTHORIZATION_RECEIPT_BYTES ||
       new TextEncoder().encode(receipt).byteLength > MAX_XID_REVIEW_AUTHORIZATION_RECEIPT_BYTES) {
     throw new Error("Invalid X ID review authority receipt");
   }
@@ -878,6 +878,32 @@ export function resolveXIdLinkReviewAuthorityReceipt(
         (row.custom_permission_keys_json === null || typeof row.custom_permission_keys_json === "string") &&
         (row.oversized === 0 || row.oversized === 1))) {
     throw new Error("Invalid X ID review authority receipt");
+  }
+  // Preserve explicit overflow fallback (including older receipt sentinels).
+  if (rows.length > MAX_XID_REVIEW_AUTHORIZATION_ROWS || rows.some((row) => row.oversized === 1)) return null;
+  // Only admit a complete receipt that could have passed the SQL fast-path
+  // gates. In particular never trim a malformed receipt into a valid actor ID.
+  let customBytes = 0;
+  for (const row of rows) {
+    if (row.x_user_id.length < 1 || row.x_user_id.length > 15 ||
+        /[^a-zA-Z0-9_]/.test(row.x_user_id) ||
+        row.permission_preset === null || row.permission_preset.length > 32 ||
+        /[^a-z_]/.test(row.permission_preset)) {
+      throw new Error("Invalid X ID review authority receipt");
+    }
+    const custom = row.custom_permission_keys_json;
+    if (custom !== null) {
+      if (row.permission_preset !== "custom" ||
+          custom.length > MAX_XID_REVIEW_PERMISSION_BYTES ||
+          /[^ -~]/.test(custom)) {
+        throw new Error("Invalid X ID review authority receipt");
+      }
+      // Printable ASCII: character count equals UTF-8 byte count.
+      customBytes += custom.length;
+      if (customBytes > MAX_XID_REVIEW_PERMISSION_BYTES) {
+        throw new Error("Invalid X ID review authority receipt");
+      }
+    }
   }
   return resolveXIdReviewAuthorityRows(user, rows);
 }

@@ -1205,6 +1205,30 @@ test("SA-091 combined guard receipt enforces bounded authority, exact selection 
   assert.equal(resolveXIdLinkReviewAuthorityReceipt(user, null), null);
   assert.equal(resolve([row("x_m1", "custom", null, 1)]), null);
   assert.equal(resolve(Array.from({ length: 129 }, () => row("x_staff"))), null);
+  // SQL only emits bounded raw ASCII IDs/presets and printable custom text.
+  // A malformed decoded receipt must not become fast-path authority.
+  for (const id of [" x_m1 ", "x_m1\n", "x_m1\u0000", "@x_m1", "x_m1\u00a0",
+    "a".repeat(16), "", "x-é"]) {
+    assert.throws(() => resolve([row(id)]), /Invalid X ID review authority receipt/);
+  }
+  for (const preset of ["XID_REVIEWER", "xid_reviewer\n", "xid_reviewer\u0000",
+    "a".repeat(33), null]) {
+    assert.throws(() => resolve([row("x_m1", preset)]), /Invalid X ID review authority receipt/);
+  }
+  for (const rows of [
+    [row("x_m1", "xid_reviewer", "[]")],
+    [row("x_m1", "custom", '["xid.link_requests"]\n')],
+    [row("x_m1", "custom", '["xid.link_requests","漢"]')],
+    [row("x_m1", "custom", '["xid.link_requests"]' + " ".repeat(8192))],
+    [row("x_m1", "custom", '["xid.link_requests"]' + " ".repeat(4096)),
+      row("x_a", "custom", "[]" + " ".repeat(4096))],
+  ]) {
+    assert.throws(() => resolve(rows), /Invalid X ID review authority receipt/);
+  }
+  assert.deepEqual(resolve([row("x_m1", "custom", '["xid.link_requests"]'.padEnd(8192, " "))]),
+    { allowed: true, actorXUserId: "x_m1" });
+  assert.deepEqual(resolve([row("x_m1", ""), row("x_staff", "unknown")]),
+    { allowed: false, actorXUserId: null });
   for (const bad of ["{bad", "null", "{}", '[{"oversized":0}]', JSON.stringify([row("x_staff", "custom", null, 2)]),
     JSON.stringify(Array.from({ length: 130 }, () => row("x_staff"))), " ".repeat(65537), undefined]) {
     assert.throws(() => resolveXIdLinkReviewAuthorityReceipt(user, bad));
