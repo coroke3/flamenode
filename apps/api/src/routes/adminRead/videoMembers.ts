@@ -15,10 +15,15 @@ const MAX_MEMBER_ID_JSON_GROUP_BYTES = 1_999_000; // 1,000 bytes below D1's 2,00
 // to at most six bytes. This keeps the worst-case receipt below D1's 50 MB cap.
 const MAX_FIRST_MEMBER_ID_BYTES = MAX_MEMBER_ID_JSON_CHUNK_BYTES * MAX_MEMBER_ID_JSON_CHUNKS;
 const MEMBER_ID_JSON_SLICE_CODE_UNITS = 8192;
-// Diagnostic hard rejection of raw projected scalar bytes above the documented
-// D1 result ceiling. This is NOT a proof that an admitted result fits its wire
-// envelope: escaping, malformed storage and provider metadata still need evidence.
-const MAX_FINAL_SNAPSHOT_RAW_BYTES = 50_000_000;
+// D1's Worker binding exposes TEXT as strings, numeric values as Numbers and
+// BLOB values as byte arrays. Bound the JSON result conservatively before the
+// provider returns it: worst-case six escaped bytes per UTF-8 TEXT byte, 32
+// bytes per numeric scalar, four per NULL, 256 bytes per row for keys/framing,
+// and 1 MB for the result envelope. Keep 10 MB below D1's 50 MB result ceiling.
+const MAX_FINAL_SNAPSHOT_WIRE_BYTES = 40_000_000;
+const MAX_FINAL_SNAPSHOT_ENVELOPE_BYTES = 1_000_000;
+const MAX_FINAL_SNAPSHOT_ROW_OVERHEAD_BYTES = 256;
+const INVALID_FINAL_SNAPSHOT_SCALAR_BYTES = MAX_FINAL_SNAPSHOT_WIRE_BYTES + 1;
 
 interface SnapshotRow {
   k: number;
@@ -56,12 +61,32 @@ const snapshotProjections = [
       WHERE instr(c.id,CAST(m.id AS TEXT)||':member:')=1
          OR instr(c.id,CAST(m.id AS TEXT)||':legacy:')=1)`,
 ] as const;
-// All projected scalars (including numeric columns with noncanonical storage)
-// contribute to the raw-byte total, rather than just chapter notes or member IDs.
-const snapshotRawBytes = [
-  "k", "id", "name", "youtube_video_id", "collaboration_type", "x_user_id", "role", "comment",
-  "order_index", "can_edit", "is_public_member", "chapter_time", "note",
-].map(column => `COALESCE(length(CAST(${column} AS BLOB)),0)`).join(" + ");
+// Match the actual Worker binding result types. Unexpected legacy storage
+// classes fail closed rather than being coerced into a misleading DTO. For a
+// JSON string, each raw UTF-8 byte can expand to at most six ASCII escape bytes.
+function textScalarWireBytes(column: string, nullable = true): string {
+  const nullCase = nullable ? ` WHEN typeof(${column})='null' THEN 4` : "";
+  return `CASE WHEN typeof(${column})='text' THEN 2 + 6 * length(CAST(${column} AS BLOB))${nullCase} ELSE ${INVALID_FINAL_SNAPSHOT_SCALAR_BYTES} END`;
+}
+function numericScalarWireBytes(column: string, nullable = true): string {
+  const nullCase = nullable ? ` WHEN typeof(${column})='null' THEN 4` : "";
+  return `CASE WHEN typeof(${column}) IN ('integer','real') THEN 32${nullCase} ELSE ${INVALID_FINAL_SNAPSHOT_SCALAR_BYTES} END`;
+}
+const snapshotWireBytes = [
+  `CASE WHEN typeof(k)='integer' THEN 32 ELSE ${INVALID_FINAL_SNAPSHOT_SCALAR_BYTES} END`,
+  textScalarWireBytes("id", false),
+  textScalarWireBytes("name", false),
+  textScalarWireBytes("youtube_video_id"),
+  textScalarWireBytes("collaboration_type"),
+  textScalarWireBytes("x_user_id"),
+  textScalarWireBytes("role"),
+  textScalarWireBytes("comment"),
+  numericScalarWireBytes("order_index"),
+  numericScalarWireBytes("can_edit"),
+  numericScalarWireBytes("is_public_member"),
+  numericScalarWireBytes("chapter_time"),
+  textScalarWireBytes("note"),
+].join(" + ");
 // The first receipt needs only decoded identities and ordering; avoid transferring
 // titles, notes and member metadata twice. The final statement owns all values.
 interface IdentityRow {
@@ -123,17 +148,19 @@ function finalSqlForMemberIds(groupChunkCounts: readonly number[]): string {
     "snapshot AS NOT MATERIALIZED (",
     snapshotProjections.map(sql => sql + " AND (SELECT state FROM snapshotState)=2").join("\nUNION ALL\n"),
     "),",
-    "snapshotBudget AS MATERIALIZED (SELECT COALESCE(SUM(" + snapshotRawBytes + "),0) AS raw_bytes, COUNT(*) AS row_count FROM snapshot)",
+    "snapshotBudget AS MATERIALIZED (SELECT " + MAX_FINAL_SNAPSHOT_ENVELOPE_BYTES +
+      " + COUNT(*) * " + MAX_FINAL_SNAPSHOT_ROW_OVERHEAD_BYTES +
+      " + COALESCE(SUM(" + snapshotWireBytes + "),0) AS wire_bytes, COUNT(*) AS row_count FROM snapshot)",
     // Gate each output arm separately. A cross join to the compound snapshot
     // can otherwise materialize the wide payload before checking the budget.
     snapshotProjections.map(sql => sql + " AND (SELECT state FROM snapshotState)=2" +
-      " AND (SELECT raw_bytes FROM snapshotBudget)<=" + MAX_FINAL_SNAPSHOT_RAW_BYTES).join("\nUNION ALL\n"),
+      " AND (SELECT wire_bytes FROM snapshotBudget)<=" + MAX_FINAL_SNAPSHOT_WIRE_BYTES).join("\nUNION ALL\n"),
     "UNION ALL",
     // Exactly one state receipt, including when no editable rows are returned.
     // k=5 carries the complete SQL projection count in order_index; k=6 is missing video.
     "SELECT CASE WHEN (SELECT state FROM snapshotState)=0 THEN 6 WHEN (SELECT state FROM snapshotState)=1 THEN 3",
-    " WHEN raw_bytes>" + MAX_FINAL_SNAPSHOT_RAW_BYTES + " THEN 4 ELSE 5 END,'',NULL,NULL,NULL,NULL,NULL,NULL,",
-    " CASE WHEN (SELECT state FROM snapshotState)=2 AND raw_bytes<=" + MAX_FINAL_SNAPSHOT_RAW_BYTES + " THEN row_count ELSE NULL END,",
+    " WHEN wire_bytes>" + MAX_FINAL_SNAPSHOT_WIRE_BYTES + " THEN 4 ELSE 5 END,'',NULL,NULL,NULL,NULL,NULL,NULL,",
+    " CASE WHEN (SELECT state FROM snapshotState)=2 AND wire_bytes<=" + MAX_FINAL_SNAPSHOT_WIRE_BYTES + " THEN row_count ELSE NULL END,",
     " NULL,NULL,NULL,NULL FROM snapshotBudget",
     "ORDER BY k,order_index,chapter_time,id",
   ].join("\n");
@@ -386,7 +413,7 @@ export const adminVideoMembersRoutes = new Hono<AppEnv>().get("/:id/members", as
   const { results: final } = await db.prepare(finalSql).bind(videoId, ...idsJsonGroups.flat()).all<SnapshotRow>();
   const state = classifyFinalSnapshot(final);
   if (state === "missing") return c.json({ error: "Not Found" }, 404);
-  if (state === "overflow") throw new Error("member_snapshot_raw_bytes_exceeded");
+  if (state === "overflow") throw new Error("member_snapshot_wire_budget_exceeded");
   if (final.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);
   const video = final.find(row => row.k === 0)!;
   const finalIds = memberIds(final);

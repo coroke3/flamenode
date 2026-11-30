@@ -539,7 +539,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.ok(complete.body.initialMembers.some(member => member.chapters.length > 0));
   });
 
-  test("#924 raw final snapshot ceiling returns a compact receipt rather than legacy notes", async () => {
+  test("#924 final snapshot wire budget returns a compact receipt rather than legacy notes", async () => {
     const videoId = "av-924-raw-final-budget";
     const memberId = "vm-924-raw-final-budget";
     const path = "/videos/" + videoId + "/members";
@@ -602,6 +602,157 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(recovered.body.initialMembers[0].chapters.every(chapter => chapter.note === "small"));
     } finally {
       sqlite.exec("ROLLBACK TO member_raw_final_budget; RELEASE member_raw_final_budget");
+    }
+  });
+  test("#924 final snapshot wire upper bound rejects escaped TEXT below the raw 50 MB limit", async () => {
+    const videoId = "av-924-wire-escaped-text";
+    const memberId = "vm-924-wire-escaped-text";
+    const path = "/videos/" + videoId + "/members";
+    const note = String.fromCharCode(0).repeat(1_400_000);
+    sqlite.exec("SAVEPOINT member_wire_escaped_text");
+    try {
+      const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
+      insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
+      insert(sqlite, "video_members", {
+        id: memberId, video_id: videoId, name: "Escaped text",
+        order_index: 0, is_public_member: 1, can_edit: 0,
+      });
+      for (let i = 0; i < 6; i++) {
+        insert(sqlite, "video_chapters", {
+          id: memberId + ":member:" + i, video_id: videoId,
+          chapter_label: "Control text", chapter_time: i * 60, note,
+          created_at: T0, updated_at: T0,
+        });
+      }
+      const rawBytes = sqlite.prepare(
+        "SELECT SUM(length(CAST(note AS BLOB))) AS n FROM video_chapters WHERE video_id=?",
+      ).get(videoId).n;
+      assert.equal(rawBytes, 8_400_000);
+      assert.ok(rawBytes < 50_000_000, "raw TEXT bytes alone are below D1's result ceiling");
+      assert.ok(rawBytes * 6 > 50_000_000, "JSON escaping can exceed the provider ceiling");
+
+      const baseD1 = createD1(sqlite);
+      let finalRows = null;
+      const d1 = {
+        ...baseD1,
+        prepare(sql) {
+          const stmt = baseD1.prepare(sql);
+          return {
+            ...stmt,
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async all() {
+                  const result = await bound.all();
+                  if (sql.includes("snapshotBudget AS MATERIALIZED")) finalRows = result.results;
+                  return result;
+                },
+              };
+            },
+          };
+        },
+      };
+      const res = await call(path, "tok-root", { d1 });
+      assert.equal(res.status, 503);
+      assert.deepEqual(res.body, { error: "unavailable" });
+      assert.equal(res.headers.get("cache-control"), "private, no-store");
+      assert.equal(res.stats.statements, 3);
+      assert.equal(res.stats.writes, 0);
+      assert.equal(res.stats.batches, 0);
+      assert.deepEqual(finalRows.map(row => row.k), [4]);
+      assert.equal(finalRows[0].note, null);
+    } finally {
+      sqlite.exec("ROLLBACK TO member_wire_escaped_text; RELEASE member_wire_escaped_text");
+    }
+  });
+
+  test("#924 final snapshot wire budget preserves escaped TEXT and rejects mismatched storage classes", async () => {
+    const safeVideoId = "av-924-wire-safe-text";
+    const safeMemberId = "vm-924-wire-safe-text";
+    const safePath = "/videos/" + safeVideoId + "/members";
+    const safeNote = String.fromCharCode(0, 1, 10, 9, 31, 34, 92);
+    sqlite.exec("SAVEPOINT member_wire_safe_text");
+    try {
+      const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
+      insert(sqlite, "videos", { ...base, id: safeVideoId, youtube_video_id: null });
+      insert(sqlite, "video_members", {
+        id: safeMemberId, video_id: safeVideoId, name: "Safe escaped text",
+        order_index: 0, is_public_member: 1, can_edit: 0,
+      });
+      insert(sqlite, "video_chapters", {
+        id: safeMemberId + ":member:1", video_id: safeVideoId,
+        chapter_label: "Control text", chapter_time: 63, note: safeNote,
+        created_at: T0, updated_at: T0,
+      });
+      const safe = await call(safePath, "tok-root");
+      assert.equal(safe.status, 200);
+      assert.equal(safe.body.initialMembers[0].chapters[0].note, safeNote);
+      assert.equal(safe.stats.statements, 3);
+      assert.equal(safe.stats.writes, 0);
+      assert.equal(safe.stats.batches, 0);
+    } finally {
+      sqlite.exec("ROLLBACK TO member_wire_safe_text; RELEASE member_wire_safe_text");
+    }
+
+    const storageCases = [
+      { name: "BLOB in TEXT note", update: "UPDATE video_chapters SET note=CAST(X'00FF' AS BLOB) WHERE id=?" },
+      { name: "INTEGER in TEXT note", update: "UPDATE video_chapters SET note=123 WHERE id=?" },
+      { name: "TEXT in numeric chapter_time", update: "UPDATE video_chapters SET chapter_time='63' WHERE id=?" },
+      { name: "BLOB in numeric chapter_time", update: "UPDATE video_chapters SET chapter_time=CAST(X'3F' AS BLOB) WHERE id=?" },
+    ];
+    for (let index = 0; index < storageCases.length; index++) {
+      const scenario = storageCases[index];
+      const videoId = "av-924-wire-storage-" + index;
+      const memberId = "vm-924-wire-storage-" + index;
+      const chapterId = memberId + ":member:1";
+      const savepoint = "member_wire_storage_" + index;
+      sqlite.exec("SAVEPOINT " + savepoint);
+      try {
+        const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
+        insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
+        insert(sqlite, "video_members", {
+          id: memberId, video_id: videoId, name: "Storage class",
+          order_index: 0, is_public_member: 1, can_edit: 0,
+        });
+        insert(sqlite, "video_chapters", {
+          id: chapterId, video_id: videoId, chapter_label: "Storage class",
+          chapter_time: 63, note: "valid", created_at: T0, updated_at: T0,
+        });
+        sqlite.prepare(scenario.update).run(chapterId);
+        const baseD1 = createD1(sqlite);
+        let finalRows = null;
+        const d1 = {
+          ...baseD1,
+          prepare(sql) {
+            const stmt = baseD1.prepare(sql);
+            return {
+              ...stmt,
+              bind(...args) {
+                const bound = stmt.bind(...args);
+                return {
+                  ...bound,
+                  async all() {
+                    const result = await bound.all();
+                    if (sql.includes("snapshotBudget AS MATERIALIZED")) finalRows = result.results;
+                    return result;
+                  },
+                };
+              },
+            };
+          },
+        };
+        const res = await call("/videos/" + videoId + "/members", "tok-root", { d1 });
+        assert.equal(res.status, 503, scenario.name);
+        assert.deepEqual(res.body, { error: "unavailable" }, scenario.name);
+        assert.equal(res.headers.get("cache-control"), "private, no-store", scenario.name);
+        assert.equal(res.stats.statements, 3, scenario.name);
+        assert.equal(res.stats.writes, 0, scenario.name);
+        assert.equal(res.stats.batches, 0, scenario.name);
+        assert.deepEqual(finalRows.map(row => row.k), [4], scenario.name);
+      } finally {
+        sqlite.exec("ROLLBACK TO " + savepoint + "; RELEASE " + savepoint);
+      }
     }
   });
 
