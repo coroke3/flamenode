@@ -3362,6 +3362,10 @@ export function createInspectorSession(socket, options = {}) {
   const cancel = options.clearTimer ?? clearTimeout;
   const pending = new Map();
   const unmatchedResponseIds = [];
+  // Retain only bounded protocol metadata (never params, result payloads or script URLs)
+  // so a hosted diagnostic can distinguish a broken command path from an unsupported domain.
+  const observedMessages = [];
+  const sentCommands = [];
   let nextId = 0;
   let closed = false;
   let closedError = null;
@@ -3397,6 +3401,14 @@ export function createInspectorSession(socket, options = {}) {
     if (!message || typeof message !== "object" || Array.isArray(message)) {
       invalidate(new Error("inspector returned malformed message"), true);
       return;
+    }
+    if (observedMessages.length < 24) {
+      observedMessages.push({
+        id: Number.isSafeInteger(message.id) ? message.id : null,
+        method: typeof message.method === "string" ? message.method : null,
+        hasResult: Object.prototype.hasOwnProperty.call(message, "result"),
+        hasError: Object.prototype.hasOwnProperty.call(message, "error"),
+      });
     }
     // A shared InspectorProxy can forward method-bearing CDP messages from
     // another client. They are never command responses, even when an ID
@@ -3445,11 +3457,18 @@ export function createInspectorSession(socket, options = {}) {
       }
       return new Promise((resolve, reject) => {
         const id = ++nextId;
+        if (sentCommands.length < 24) sentCommands.push({ id, method });
         const timer = schedule(() => {
           const unrelated = unmatchedResponseIds.length
             ? " (ignored unrelated response IDs: " + unmatchedResponseIds.join(",") + ")"
             : "";
-          invalidate(new Error("inspector " + method + " timed out" + unrelated), true);
+          const sent = sentCommands.map((item) => item.id + ":" + item.method).join(",");
+          const received = observedMessages.map((item) =>
+            (item.id === null ? "-" : item.id) + ":" + (item.method ?? "response") +
+            (item.hasResult ? ":result" : "") + (item.hasError ? ":error" : "")
+          ).join(",");
+          invalidate(new Error("inspector " + method + " timed out" + unrelated +
+            " (sent=" + sent + "; received=" + received + ")"), true);
         }, timeoutMs);
         pending.set(id, { resolve, reject, timer });
         try {
@@ -3823,6 +3842,9 @@ async function createWranglerTarget(plan, opts) {
         });
         ws = sock;
         inspectorSession = createInspectorSession(sock, { timeoutMs: INSPECTOR_COMMAND_TIMEOUT_MS });
+        // First prove a client-originated request round-trips through the selected
+        // inspector endpoint; proxy keepalive responses alone are not proof.
+        requireInspectorResult(await call("Runtime.getIsolateId"), "Runtime.getIsolateId");
         requireInspectorResult(await call("Profiler.enable"), "Profiler.enable");
         requireInspectorResult(
           await call("Profiler.setSamplingInterval", { interval: SAMPLING_US }),

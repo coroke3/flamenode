@@ -5647,6 +5647,24 @@ test("MIG-0639: inspector commands use exact response IDs and fail closed on tra
   newSession.close();
 });
 
+test("MIG-0639: inspector attach proves a client Runtime command before Profiler.enable", async () => {
+  const sent = [];
+  const socket = new EventEmitter();
+  socket.readyState = 1;
+  socket.send = (raw, callback) => { sent.push(JSON.parse(raw)); callback?.(); };
+  socket.terminate = () => { socket.readyState = 3; socket.emit("close"); };
+  const session = createInspectorSession(socket);
+  const runtime = session.call("Runtime.getIsolateId");
+  assert.deepEqual(sent, [{ id: 1, method: "Runtime.getIsolateId", params: {} }]);
+  socket.emit("message", Buffer.from(JSON.stringify({ id: 1, result: { id: "isolate" } })));
+  assert.deepEqual(await runtime, { id: 1, result: { id: "isolate" } });
+  const profiler = session.call("Profiler.enable");
+  assert.deepEqual(sent[1], { id: 2, method: "Profiler.enable", params: {} });
+  socket.emit("message", Buffer.from(JSON.stringify({ id: 2, result: {} })));
+  assert.deepEqual(await profiler, { id: 2, result: {} });
+  session.close();
+});
+
 test("MIG-0639: inspector open, fetch/body and child-exit waits have finite deadlines", async () => {
   const fakeClock = () => {
     let sequence = 0;
