@@ -229,7 +229,10 @@ function registerTests(test, equal, runtime) {
     equal(f.rateViolations.length, 0);
     f.tick(1020);
     await f.miss(f.now());
-    equal(f.values.get(f.missKey), "3", "both retained misses are committed after the slot recovers");
+    equal(f.values.get("public:degraded_circuit:miss:0"), "1", "the expired prior bucket is not replayed");
+    equal(f.writes.filter(x=>x[1]==="public:degraded_circuit:miss:0").length, 1, "the prior bucket receives no second write");
+    equal(f.values.get(f.missKey), "2", "only the two active-bucket misses are committed after the slot recovers");
+    equal(f.snapshot().pending, 0, "the expired bucket pending count is not carried forward");
     equal(f.rateViolations.length, 0);
   });
 
