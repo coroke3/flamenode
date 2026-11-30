@@ -182,12 +182,18 @@ export const adminOpsRoutes = new Hono<AppEnv>();
 // D1: session + list (recipient lookup joined in) + operational counts (incl. unhealthy leases) = 3 statements.
 // CURRENT shows String(cause) when a query fails; this returns the fixed code "query_failed" instead.
 adminOpsRoutes.get("/notifications", async (c) => {
-  const statusQ = c.req.query("status") ?? "";
+  // CURRENT ignores ambiguous array-valued searchParams, even repeated equal keys.
+  const scalar = (name: string): string => {
+    const values = c.req.queries(name);
+    return values?.length === 1 ? values[0]! : "";
+  };
+  const statusQ = scalar("status");
   const status = (NOTIFICATION_STATUSES.includes(statusQ) ? statusQ : "all") as AdminNotificationsResponse["status"];
-  const typeFilter = (c.req.query("type") ?? "").trim();
-  const eventFilter = (c.req.query("event") ?? "").trim();
-  const qFilter = (c.req.query("q") ?? "").trim().slice(0, MAX_NOTIFICATION_QUERY_CHARS);
-  const catQ = (c.req.query("cat") ?? "").trim();
+  const typeFilter = scalar("type").trim();
+  const eventFilter = scalar("event").trim();
+  const qRaw = scalar("q").trim().slice(0, MAX_NOTIFICATION_QUERY_CHARS);
+  const qFilter = /[\uD800-\uDBFF]$/.test(qRaw) ? qRaw.slice(0, -1) : qRaw;
+  const catQ = scalar("cat").trim();
   const category = NOTIFICATION_CATEGORIES.includes(catQ) ? catQ : "all";
 
   const conditions: string[] = [];

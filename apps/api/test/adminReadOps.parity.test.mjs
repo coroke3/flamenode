@@ -271,13 +271,15 @@ if (runUnderRootTsx(import.meta.url)) {
   }
 
   async function refNotifications(sp) {
+    const scalar = (v) => typeof v === "string" ? v : "";
     const statusOf = (v) => (["pending", "processing", "sent", "failed", "cancelled"].includes(v) ? v : "all");
-    const status = statusOf(sp.status);
-    const typeFilter = (sp.type ?? "").trim();
-    const eventFilter = (sp.event ?? "").trim();
-    const qFilter = (sp.q ?? "").trim().slice(0, 100);
+    const status = statusOf(scalar(sp.status));
+    const typeFilter = scalar(sp.type).trim();
+    const eventFilter = scalar(sp.event).trim();
+    const qRaw = scalar(sp.q).trim().slice(0, 100);
+    const qFilter = /[\uD800-\uDBFF]$/.test(qRaw) ? qRaw.slice(0, -1) : qRaw;
     const allowed = ADMIN_NOTIFICATION_CATEGORY_OPTIONS.map((o) => o.key);
-    const catFilter = allowed.includes((sp.cat ?? "").trim()) ? (sp.cat ?? "").trim() : "all";
+    const catFilter = allowed.includes(scalar(sp.cat).trim()) ? scalar(sp.cat).trim() : "all";
     const conditions = [];
     if (status === "failed") conditions.push(inArray(S.notificationOutbox.status, [...TERMINAL_NOTIFICATION_FAILURE_STATUSES]));
     else if (status !== "all") conditions.push(eq(S.notificationOutbox.status, status));
@@ -936,6 +938,69 @@ if (runUnderRootTsx(import.meta.url)) {
     const base = (await get("/ops/notifications")).body;
     assert.equal(base.rows.length, 100);
     assert.deepEqual(base.counts, { pending: 2, processing: 3, failed: 1, deadLetter: 1, unhealthyLease: 2 });
+  });
+
+  test("MIG-0626 notification filters ignore repeated keys and preserve CURRENT UTF-16 search bounds", async () => {
+    const cases = [
+      "status=failed&status=pending", "status=failed&status=failed",
+      "status=failed&%73tatus=pending", "status=%20failed%20",
+      "type=video_approved&type=other", "type=video_approved&type=video_approved",
+      "event=ev1&event=ev2", "event=ev1&%65vent=ev1",
+      "q=findme&q=other", "q=findme&%71=findme", "q=&q=findme",
+      "cat=video&cat=slot", "cat=video&%63at=video", "cat=%20video%20",
+      "status=failed&status=pending&cat=system&event=ev1",
+      "status=pending&type=video_approved&type=other&cat=video",
+      "q=" + encodeURIComponent("a".repeat(99) + "😀"),
+      "q=" + encodeURIComponent("a".repeat(98) + "😀"),
+      "q=" + encodeURIComponent("あ".repeat(99) + "𠮷"),
+      "q=" + encodeURIComponent("😀".repeat(51)),
+      "q=" + encodeURIComponent("  " + "a".repeat(99) + "😀" + "  "),
+      "q=" + encodeURIComponent("findme" + "あ".repeat(100)),
+    ];
+    const keys = ["status", "type", "event", "q", "cat"];
+    for (const query of cases) {
+      const params = new URLSearchParams(query);
+      const sp = Object.fromEntries(keys.map(key => {
+        const values = params.getAll(key);
+        return [key, values.length === 0 ? undefined : values.length === 1 ? values[0] : values];
+      }));
+      const r = await get("/ops/notifications?" + query);
+      assert.equal(r.status, 200, query);
+      assert.equal(r.headers.get("cache-control"), "private, no-store", query);
+      assert.deepEqual(r.body, await refNotifications(sp), query);
+    }
+
+    // An actual matching prefix distinguishes dropping the dangling high
+    // surrogate from binding an unintended replacement character.
+    const prefix = "z".repeat(99);
+    sqlite.exec("SAVEPOINT notification_query_scalar_boundary");
+    try {
+      const base = sqlite.prepare("SELECT * FROM notification_outbox LIMIT 1").get();
+      ins("notification_outbox", { ...base, id: "mig0626-scalar-query-boundary",
+        dedupe_key: "mig0626-scalar-query-boundary", payload_json: JSON.stringify({ value: prefix + "tail" }),
+        created_at: T0 + 10000 });
+      const query = prefix + "😀";
+      const d1 = createD1(sqlite);
+      const prepare = d1.prepare;
+      const filters = [];
+      d1.prepare = (sql) => {
+        const stmt = prepare(sql);
+        return { ...stmt, bind(...args) {
+          if (sql.includes("FROM notification_outbox n")) filters.push(...args.filter(v => typeof v === "string" && v.includes(prefix)));
+          return stmt.bind(...args);
+        } };
+      };
+      const r = await call("/api/admin-read/ops/notifications?q=" + encodeURIComponent(query), ADMIN, { d1 });
+      assert.equal(r.status, 200);
+      assert.equal(r.stats.writes, 0);
+      assert.equal(r.stats.batches, 0);
+      assert.equal(r.stats.statements, 3);
+      assert.deepEqual(filters, ["%" + prefix + "%"]);
+      assert.deepEqual(r.body, await refNotifications({ q: query }));
+      assert.ok(r.body.rows.some(row => row.id === "mig0626-scalar-query-boundary"));
+    } finally {
+      sqlite.exec("ROLLBACK TO notification_query_scalar_boundary; RELEASE notification_query_scalar_boundary");
+    }
   });
 
   test("T05 notifications: a failing list/count query degrades like CURRENT (200, empty rows, fixed error code)", async () => {
