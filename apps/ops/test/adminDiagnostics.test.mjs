@@ -789,7 +789,10 @@ test("U02c integrity does not query D1 before explicit run; run=1 preserves unsu
   assert.equal(calls, 1);
   assert.deepEqual(await getAdminIntegrity(async () => response(200, {
     ran: true, results: [{ id: "unsafe", count: 10 }],
-  }), true), { status: "unavailable" }); // Await the contract from MIG-0626; never infer parity.
+  }), true), { status: "ok", data: { diagnosticError: "invalid_receipt" } }); // Await the contract from MIG-0626; never infer parity.
+  assert.deepEqual(await getAdminIntegrity(async () => new Response("{", { status: 200 }), true),
+    { status: "ok", data: { diagnosticError: "invalid_receipt" } });
+  assert.deepEqual(await getAdminIntegrity(async () => response(503, {}), true), { status: "unavailable" });
 });
 
 test("U02c integrity idle/unsupported/denied views show no fabricated check counts", () => {
@@ -836,6 +839,7 @@ test("MIG-0736 integrity preserves CURRENT read-only header and failure card wit
     { shouldRun: false, data: { status: "ok", data: { ran: false, results: [] } }, message: "DB整合性診断は未実行です", role: null },
     { shouldRun: true, data: { status: "loading" }, message: "読み込み中…", role: "status" },
     { shouldRun: true, data: { status: "unavailable" }, message: "診断結果を取得できませんでした。", role: "alert" },
+    { shouldRun: true, data: { status: "ok", data: { diagnosticError: "invalid_receipt" } }, message: "診断結果を取得できませんでした。", role: "alert" },
     { shouldRun: true, data: { status: "unsupported" }, message: "DB整合性診断は現在利用できません。", role: "alert" },
     { shouldRun: true, data: { status: "anonymous" }, message: "ログインが必要です。", role: "alert" },
     { shouldRun: true, data: { status: "forbidden" }, message: "閲覧権限がありません。", role: "alert" },
@@ -862,7 +866,7 @@ test("MIG-0736 integrity preserves CURRENT read-only header and failure card wit
         assert.equal(refresh, undefined);
       }
       const errorCard = doc.querySelector('.fn-card[role="alert"]');
-      if (data.status === "unavailable") {
+      if (data.status === "unavailable" || data.data?.diagnosticError === "invalid_receipt") {
         assert.ok(errorCard);
         assert.equal(errorCard.style.marginTop, "18px");
         assert.match(errorCard.getAttribute("style") ?? "", /border-color:var\(--accent-danger\)/);
@@ -1011,6 +1015,19 @@ test("MIG-0736 integrity explicit run and refresh discard obsolete receipts", as
       await finish(await refresh(), 200, { ran: false, results: [] });
       assertMessage("status", "診断は実行されませんでした。");
       assert.equal(target.querySelector('[role="alert"]'), null);
+
+      // A malformed 200 replaces the same-key pre-run receipt, unlike a transient 503.
+      await finish(await refresh(), 503, {});
+      assertMessage("status", "診断は実行されませんでした。");
+      await finish(await refresh(), 200, { ran: true, results: [{ id: "private-integrity-marker" }] });
+      assertMessage("alert", "診断結果を取得できませんでした。");
+      assert.doesNotMatch(target.textContent, /診断は実行されませんでした/);
+      await finish(await refresh(), 200, { ran: false, results: [] });
+      assertMessage("status", "診断は実行されませんでした。");
+      const malformed = await refresh();
+      await React.act(async () => { malformed.resolve(new Response("{", { status: 200 })); });
+      assertMessage("alert", "診断結果を取得できませんでした。");
+      assert.doesNotMatch(target.textContent, /診断は実行されませんでした/);
 
       const departing = await refresh();
       await React.act(async () => root.unmount());

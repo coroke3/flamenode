@@ -214,13 +214,13 @@ function IntegrityPageFrame({ shouldRun, onRefresh, children }: {
 
 /** Deliberately does not invent check results: the current Hono run=1 still returns 501. */
 export function AdminIntegrityView({ data, shouldRun, onRefresh }: {
-  data: OpsDataState<AdminIntegrityResponse>;
+  data: OpsDataState<DiagnosticReceipt<AdminIntegrityResponse>>;
   shouldRun: boolean;
   onRefresh: () => void;
 }): React.ReactElement {
   return <IntegrityPageFrame shouldRun={shouldRun} onRefresh={onRefresh}>
 {data.status === "loading" ? <p role="status">読み込み中…</p>
-            : data.status === "unavailable" ? (
+            : data.status === "unavailable" || (data.status === "ok" && isInvalidDiagnosticReceipt(data.data)) ? (
               <div role="alert" className="fn-card" style={{ marginTop: 18, borderColor: "var(--accent-danger)" }}>
                 <strong style={{ color: "var(--accent-danger)" }}>エラー</strong>
                 <p style={{ marginBottom: 0 }}>診断結果を取得できませんでした。</p>
@@ -230,7 +230,7 @@ export function AdminIntegrityView({ data, shouldRun, onRefresh }: {
               {data.status === "unsupported" ? "DB整合性診断は現在利用できません。"
                 : data.status === "anonymous" ? "ログインが必要です。"
                 : data.status === "forbidden" || data.status === "notFound" ? "閲覧権限がありません。"
-                : data.status === "ok" && data.data.ran === false
+                : data.status === "ok" && !isInvalidDiagnosticReceipt(data.data) && data.data.ran === false
                   ? "診断は実行されませんでした。"
                   : "診断結果を取得できませんでした。"}
             </p>
