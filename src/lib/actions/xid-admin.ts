@@ -14,7 +14,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "@flamenode/server-core/xid/linkRequestReview";
+import { groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "@flamenode/server-core/xid/linkRequestReview";
 import { canManageXIdLinkRequests } from "@/lib/auth/ownership";
 import { writeGuard } from "@/lib/auth/writeGuard";
 import type { DB } from "@/lib/db/client";
@@ -40,16 +40,10 @@ import {
 } from "@/lib/auth/xIdentity";
 import { isApprovedLinkedXUser } from "@/lib/auth/approvedX";
 import { validateXIdentityRequestShape, buildXIdentityDecisionFields } from "@/lib/auth/xIdentityRequestCore";
-import {
-  buildStaticRebuildQueueBatch,
-  STATIC_REBUILD_BULK_UPSERT_ROWS,
-} from "@/lib/staticRebuild/enqueue";
+import { buildStaticRebuildQueueBatch } from "@/lib/staticRebuild/enqueue";
 import { MAX_ATOMIC_SLOT_ROWS } from "@/lib/slots/atomicLimits";
 import { versionedSlotWhere } from "@/lib/slots/versionedPredicate";
-import {
-  D1_MAX_BATCH_QUERIES,
-  planD1AuditMutationBudget,
-} from "@/lib/audit/mutateBudget";
+
 import {
   isRetryableXIdMutationError,
   processedXIdRequestMessage,
@@ -145,56 +139,20 @@ function applySlotXUserBind(
 }
 
 function groupSlotBindChunks(rows: readonly SlotRow[]): SlotRow[][] {
-  const byEvent = new Map<string, SlotRow[]>();
-  for (const row of rows) {
-    const current = byEvent.get(row.event_id) ?? [];
-    current.push(row);
-    byEvent.set(row.event_id, current);
-  }
-  const chunks: SlotRow[][] = [];
-  for (const eventRows of byEvent.values()) {
-    for (let index = 0; index < eventRows.length; index += MAX_ATOMIC_SLOT_ROWS) {
-      chunks.push(eventRows.slice(index, index + MAX_ATOMIC_SLOT_ROWS));
-    }
-  }
-  return chunks;
+  return groupXIdSlotBindChunks(rows, MAX_ATOMIC_SLOT_ROWS);
 }
 
+/**
+ * queueStatementCount and D1_MAX_BATCH_QUERIES are enforced by the shared
+ * planner, including the candidate chunk's mutation and changes assertion.
+ */
 function planSlotBindBatchBudget(chunks: readonly SlotRow[][]): {
   chunks: SlotRow[][];
   deferred: number;
 } {
-  const accepted: SlotRow[][] = [];
-  for (const chunk of chunks) {
-    const slotCount = accepted.reduce((sum, rows) => sum + rows.length, 0) + chunk.length;
-    const eventIds = new Set(
-      [...accepted, chunk].flatMap((rows) => rows.map((row) => row.event_id)),
-    );
-    // queue statements are appended to mutationStatements below and each has
-    // its own expected changes assertion. Keep the budget model identical to
-    // the actual mutateWithAudit batch instead of treating them as post-audit
-    // work (which would under/over-count depending on event count).
-    const queueStatementCount = Math.ceil(
-      eventIds.size / STATIC_REBUILD_BULK_UPSERT_ROWS,
-    );
-    const budget = planD1AuditMutationBudget({
-      mutationStatementCount: accepted.length + queueStatementCount,
-      mutationAssertionCount: accepted.length + queueStatementCount,
-      auditEntryCount: slotCount,
-      postAuditStatementCount: 0,
-      distinctActorCount: 1,
-    });
-    if (!budget.withinLimit || budget.totalQueryCount > D1_MAX_BATCH_QUERIES) {
-      break;
-    }
-    accepted.push(chunk);
-  }
-  const bound = accepted.reduce((sum, rows) => sum + rows.length, 0);
-  return {
-    chunks: accepted,
-    deferred: chunks.reduce((sum, rows) => sum + rows.length, 0) - bound,
-  };
+  return planXIdSlotBindBatchBudget(chunks);
 }
+
 
 type XIdentityRequestRow = typeof xIdentityRequests.$inferSelect;
 

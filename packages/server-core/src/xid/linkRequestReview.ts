@@ -14,6 +14,8 @@ import { formatOpsActorSection, type NotificationActor } from "../notifications/
 import { escapeDiscordMention, type DiscordBlock } from "../notifications/discordText.ts";
 import { assertValidWebhookPayload, sanitizeDiscordThreadName } from "../notifications/xidRequestChannel.ts";
 import { mutateWithAudit, type AtomicAuditMutationInput } from "../audit/mutate.ts";
+import { D1_MAX_BATCH_QUERIES, planD1AuditMutationBudget } from "../audit/mutateBudget.ts";
+import { STATIC_REBUILD_BULK_UPSERT_ROWS } from "../staticRebuild/enqueue.ts";
 import type { QueueWakeHostLoader } from "../ports.ts";
 import { expectedRowCondition } from "../audit/expectedRowCondition.ts";
 
@@ -1261,3 +1263,78 @@ export function planXIdSlotBindComplete(
     ],
   };
 }
+
+/**
+ * U05x-C: group reserved slot rows by event and retain the CURRENT atomic
+ * per-event chunk limit. The caller supplies the existing slot-row bound so
+ * this shared helper does not create a second source of truth.
+ */
+export function groupXIdSlotBindChunks<T extends { event_id: string }>(
+  rows: readonly T[],
+  maxRowsPerChunk: number,
+): T[][] {
+  if (!Number.isSafeInteger(maxRowsPerChunk) || maxRowsPerChunk < 1) {
+    throw new Error("Invalid X ID slot-bind chunk size");
+  }
+  const byEvent = new Map<string, T[]>();
+  for (const row of rows) {
+    const current = byEvent.get(row.event_id) ?? [];
+    current.push(row);
+    byEvent.set(row.event_id, current);
+  }
+  const chunks: T[][] = [];
+  for (const eventRows of byEvent.values()) {
+    for (let index = 0; index < eventRows.length; index += maxRowsPerChunk) {
+      chunks.push(eventRows.slice(index, index + maxRowsPerChunk));
+    }
+  }
+  return chunks;
+}
+
+/**
+ * U05x-C: accept only the prefix whose complete mutateWithAudit batch fits
+ * D1's 50-query ceiling. The candidate chunk is part of the batch being
+ * evaluated: it adds both a mutation statement and its changes assertion.
+ * Omitting it can accept a page whose real batch is two queries over budget.
+ */
+export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
+  chunks: readonly (readonly T[])[],
+): { chunks: T[][]; deferred: number } {
+  const accepted: T[][] = [];
+  let acceptedSlotCount = 0;
+  const totalSlotCount = chunks.reduce((sum, rows) => sum + rows.length, 0);
+
+  for (const chunk of chunks) {
+    if (chunk.length === 0) {
+      throw new Error("Invalid empty X ID slot-bind chunk");
+    }
+    const candidateChunks = [...accepted, [...chunk]];
+    const slotCount = acceptedSlotCount + chunk.length;
+    const eventIds = new Set(
+      candidateChunks.flatMap((rows) => rows.map((row) => row.event_id)),
+    );
+    const queueStatementCount = Math.ceil(
+      eventIds.size / STATIC_REBUILD_BULK_UPSERT_ROWS,
+    );
+    // Include the candidate chunk's own mutation AND changes assertion.
+    const mutationStatementCount = candidateChunks.length + queueStatementCount;
+    const budget = planD1AuditMutationBudget({
+      mutationStatementCount,
+      mutationAssertionCount: mutationStatementCount,
+      auditEntryCount: slotCount,
+      postAuditStatementCount: 0,
+      distinctActorCount: 1,
+    });
+    if (!budget.withinLimit || budget.totalQueryCount > D1_MAX_BATCH_QUERIES) {
+      break;
+    }
+    accepted.push([...chunk]);
+    acceptedSlotCount = slotCount;
+  }
+
+  return {
+    chunks: accepted,
+    deferred: totalSlotCount - acceptedSlotCount,
+  };
+}
+

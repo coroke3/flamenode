@@ -3,9 +3,10 @@ import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { drizzle } from "drizzle-orm/d1";
 import { and, eq, getTableColumns, sql } from "drizzle-orm";
-import { planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
+import { planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { assertChanges } from "../src/audit/mutate.ts";
+import { planD1AuditMutationBudget } from "../src/audit/mutateBudget.ts";
 import { users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
 import { expectedRowCondition } from "../src/audit/expectedRowCondition.ts";
 
@@ -1347,3 +1348,46 @@ test("SA-090 slot-bind completion uses the caller token, not a newly read token"
     sqlite.close();
   }
 });
+
+test("U05x-C slot-bind budget includes the candidate chunk before accepting it", () => {
+  const rows = [];
+  for (let event = 0; event < 7; event += 1) {
+    for (let slot = 0; slot < 3; slot += 1) {
+      rows.push({ event_id: `event-${event}`, id: `${event}-${slot}` });
+    }
+  }
+  rows.push({ event_id: "event-7", id: "7-0" });
+  rows.push({ event_id: "event-8", id: "8-0" });
+
+  const chunks = groupXIdSlotBindChunks(rows, 3);
+  assert.equal(chunks.length, 9);
+  assert.deepEqual(chunks.map((chunk) => chunk.length), [3, 3, 3, 3, 3, 3, 3, 1, 1]);
+
+  const plan = planXIdSlotBindBatchBudget(chunks);
+  assert.equal(plan.chunks.length, 8);
+  assert.equal(plan.deferred, 1);
+  assert.equal(plan.chunks.flat().length, 22);
+
+  const acceptedBudget = planD1AuditMutationBudget({
+    mutationStatementCount: plan.chunks.length + 1,
+    mutationAssertionCount: plan.chunks.length + 1,
+    auditEntryCount: 22,
+    postAuditStatementCount: 0,
+    distinctActorCount: 1,
+  });
+  assert.equal(acceptedBudget.totalQueryCount, 50);
+  assert.equal(acceptedBudget.withinLimit, true);
+
+  // The old calculation omitted the ninth candidate mutation/assertion:
+  // it appeared to fit at 50, while the actual batch would require 52.
+  const candidateBudget = planD1AuditMutationBudget({
+    mutationStatementCount: plan.chunks.length + 2,
+    mutationAssertionCount: plan.chunks.length + 2,
+    auditEntryCount: 23,
+    postAuditStatementCount: 0,
+    distinctActorCount: 1,
+  });
+  assert.equal(candidateBudget.totalQueryCount, 52);
+  assert.equal(candidateBudget.withinLimit, false);
+});
+
