@@ -3881,6 +3881,145 @@ test("MIG-0639: replay input scope calls native RNG and clock and restores them 
   }
 });
 
+test("MIG-0804: opt-in replay clock captures native Date construction and restores host on every exit", async () => {
+  const native = globalThis.Date;
+  const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "Date");
+  const now = native.now;
+  const uuid = crypto.randomUUID;
+  const scope = createReplayInputScope();
+  const captured = [];
+  let failures = 0;
+  const fail = () => { failures++; };
+  const capture = (kind, args, value) => {
+    captured.push({kind,args,value});
+    return value;
+  };
+  const action = async () => {
+    const ctor = globalThis.Date;
+    const a = new ctor();
+    assert.ok(a instanceof native && a instanceof ctor);
+    assert.equal(Object.getPrototypeOf(a),native.prototype);
+    assert.equal(ctor.parse("2030-01-01"),native.parse("2030-01-01"));
+    assert.equal(ctor.UTC(2030,0,1),native.UTC(2030,0,1));
+    assert.equal(new ctor(123).getTime(),123);
+    assert.equal(new ctor("2030-01-01T00:00:00Z").getTime(),native.parse("2030-01-01T00:00:00Z"));
+    class Child extends ctor {}
+    const child = new Child();
+    assert.ok(child instanceof Child && child instanceof native);
+    return [a.getTime(),child.getTime(),ctor("ignored"),ctor.now()];
+  };
+  const first = await scope.run(capture,fail,action,true);
+  assert.deepEqual(captured.map(x=>x.kind),["input.Date.construct","input.Date.construct","input.Date.call","input.Date.now"]);
+  assert.deepEqual(captured.map(x=>x.args),[[],[],["ignored"],[]]);
+  assert.deepEqual(first,captured.map(x=>x.value));
+  assert.equal(globalThis.Date,native);
+  assert.equal(native.now,now);
+  assert.equal(crypto.randomUUID,uuid);
+  const fixed = [Date.UTC(2020,0,1),Date.UTC(2020,0,2),new native(Date.UTC(2020,0,3)).toString(),Date.UTC(2020,0,4)];
+  let at = 0;
+  const replayed = await scope.run((kind,args,actual)=>{
+    const entry = captured[at];
+    assert.equal(kind,entry.kind);
+    assert.deepEqual(args,entry.args);
+    assert.ok(kind==="input.Date.call"?typeof actual==="string":Number.isSafeInteger(actual));
+    return fixed[at++];
+  },fail,action,true);
+  assert.equal(at,4);
+  assert.deepEqual(replayed,fixed);
+  assert.equal(globalThis.Date,native);
+  assert.equal(native.now,now);
+  assert.equal(crypto.randomUUID,uuid);
+  assert.equal(failures,0);
+  // Default scope and native-counting paths never install the Date proxy.
+  let defaultCalls=0;
+  await scope.run(()=>{defaultCalls++; return 123;},fail,async()=>{
+    assert.equal(globalThis.Date,native);
+    new globalThis.Date();
+    globalThis.Date();
+    assert.equal(globalThis.Date.now(),123);
+  });
+  assert.equal(defaultCalls,1);
+  await scope.run(null,fail,async()=>{
+    assert.equal(globalThis.Date,native);
+    assert.equal(native.now,now);
+  },true);
+  // Invalid recorded dates, including one caught inside Auth.js, poison evidence.
+  for (const value of [NaN,-1,8_640_000_000_000_001,"123"]) {
+    const before=failures;
+    await scope.run(()=>value,fail,async()=>{
+      assert.throws(()=>new globalThis.Date(),/invalid replay input value/);
+    },true);
+    assert.equal(failures,before+1);
+    assert.equal(globalThis.Date,native);
+    assert.equal(native.now,now);
+  }
+  const before=failures;
+  await scope.run(()=>"",fail,async()=>{
+    assert.throws(()=>globalThis.Date(),/invalid replay input value/);
+  },true);
+  assert.equal(failures,before+1);
+  await assert.rejects(()=>scope.run(capture,fail,async()=>{throw Error("clock dispatch failed");},true),/clock dispatch failed/);
+  assert.equal(globalThis.Date,native);
+  assert.equal(native.now,now);
+  assert.equal(crypto.randomUUID,uuid);
+  const defineProperty=Object.defineProperty;
+  Object.defineProperty=function(object,key,descriptor){
+    if(object===globalThis && key==="Date" && descriptor.value!==native) throw Error("Date proxy install failed");
+    return defineProperty(object,key,descriptor);
+  };
+  try {
+    await assert.rejects(()=>scope.run(capture,fail,async()=>assert.fail("dispatch after partial install"),true),/Date proxy install failed/);
+  } finally { Object.defineProperty=defineProperty; }
+  assert.equal(globalThis.Date,native);
+  assert.equal(native.now,now);
+  assert.equal(crypto.randomUUID,uuid);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis,"Date"),originalDescriptor);
+  scope.assertIdle();
+});
+
+test("MIG-0804: generated Auth.js diagnostic worker replays Date-dependent SQL binds in warm and first-request paths", async () => {
+  const nativeDate=globalThis.Date, nativeNow=nativeDate.now, nativeUUID=crypto.randomUUID;
+  const originalIdentity=globalThis.__flamenodeBenchIdentity;
+  const sql="UPDATE session SET expires = ? WHERE sessionToken = ?";
+  const at=nativeDate.UTC(2030,0,1);
+  const script=[
+    {identity:replayIdentity(["input.Date.construct",[]]),result:at},
+    {identity:replayIdentity(["input.Date.now",[]]),result:at+1},
+    {identity:replayIdentity(["d1.run",sql,[at+1,"fixture"],[]]),result:{results:[]}},
+  ];
+  const probe=async(req,bindings)=>{
+    const expiry=new globalThis.Date().getTime();
+    const now=globalThis.Date.now();
+    await bindings.DB.prepare("UPDATE session SET expires = ? WHERE sessionToken = ?").bind(now,"fixture").run();
+    return Response.json({expiry,now});
+  };
+  try {
+    for (const mode of ["warm","cold"]) {
+      delete globalThis.__flamenodeBenchIdentity;
+      const src=workerSource("auth-clock-"+mode,mode==="cold"?script:null,{authJsSession:true}).replace(/^import .*;$/gm,"");
+      const stubs="const app={fetch:()=>{throw Error('unexpected app dispatch')}}; const sessionMiddleware=()=>async()=>{}; "+
+        "const createUnmountedAuthRoutes=input=>({fetch:req=>("+probe.toString()+")(req,{DB:input.d1})});";
+      const worker=(await import("data:text/javascript,"+encodeURIComponent(stubs+src))).default;
+      if(mode==="warm"){
+        const reg=await worker.fetch(new Request("http://bench.local/__bench/script",{method:"POST",body:JSON.stringify({id:mode,script})}),{},{});
+        assert.equal(reg.status,200);
+      }
+      const res=await worker.fetch(new Request("http://bench.local/__bench/authjs/session",{headers:{"x-bench-script":mode}}),{},{});
+      assert.equal(res.status,200);
+      assert.deepEqual(await res.json(),{expiry:at,now:at+1});
+      assert.equal(res.headers.get("x-bench-request"),mode==="cold"?"1":"2");
+      assert.equal(res.headers.get("x-bench-replay-complete"),"1");
+      assert.equal(replayEvidenceMismatch({d1:1,d1RowsReturned:0,d1PerQueryRows:[0]},res.headers),false);
+      assert.equal(globalThis.Date,nativeDate);
+      assert.equal(nativeDate.now,nativeNow);
+      assert.equal(crypto.randomUUID,nativeUUID);
+    }
+  } finally {
+    if(originalIdentity===undefined)delete globalThis.__flamenodeBenchIdentity;
+    else globalThis.__flamenodeBenchIdentity=originalIdentity;
+  }
+});
+
 test("MIG-0639: real recorded RNG and clock inputs preserve strict SQL order in warm and cold replay", async () => {
   const { app } = await import("../apps/api/src/app.ts");
   const originalAppFetch = app.fetch, originalFetch = globalThis.fetch;

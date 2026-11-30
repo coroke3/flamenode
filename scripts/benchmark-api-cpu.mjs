@@ -2152,17 +2152,22 @@ export function createReplayInputScope() {
   const validate = (kind, value) => {
     const valid = kind === "input.randomUUID"
       ? typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
-      : Number.isSafeInteger(value) && value >= 0;
+      : kind === "input.Date.call"
+        ? typeof value === "string" && value.length <= 128 && Number.isFinite(dateHost.parse(value))
+        : Number.isSafeInteger(value) && value >= 0 &&
+          (kind !== "input.Date.construct" || value <= 8_640_000_000_000_000);
     if (!valid) throw new Error("bench invalid replay input value");
     return value;
   };
   return {
     assertIdle,
-    async run(visit, invalidate, action) {
+    async run(visit, invalidate, action, captureDateConstructor = false) {
       try { assertIdle(); }
       catch (error) { invalidate(); throw error; }
       const uuidDescriptor = Object.getOwnPropertyDescriptor(cryptoHost, "randomUUID");
       const nowDescriptor = Object.getOwnPropertyDescriptor(dateHost, "now");
+      const dateDescriptor = captureDateConstructor && visit !== null
+        ? Object.getOwnPropertyDescriptor(globalThis, "Date") : null;
       let failed = false;
       const fail = () => { failed = true; invalidate(); };
       const wrap = (kind, native) => function (...args) {
@@ -2173,8 +2178,32 @@ export function createReplayInputScope() {
       };
       const uuid = wrap("input.randomUUID", nativeUUID);
       const now = wrap("input.Date.now", nativeNow);
+      // Auth.js diagnostics may construct wall-clock Date objects as well as
+      // call Date.now(). Keep this instrumentation opt-in, and preserve native
+      // construction, explicit arguments, statics, prototype and subclasses.
+      // A no-argument constructor still executes natively before its recorded
+      // epoch is installed; the measured path includes that work and hook cost.
+      const dateProxy = captureDateConstructor && visit !== null ? new Proxy(dateHost, {
+        construct(target, args, newTarget) {
+          if (args.length !== 0) return Reflect.construct(target, args, newTarget);
+          try {
+            const date = Reflect.construct(target, args, newTarget);
+            const actual = validate("input.Date.construct", dateHost.prototype.getTime.call(date));
+            const value = validate("input.Date.construct", visit("input.Date.construct", args, actual));
+            dateHost.prototype.setTime.call(date, value);
+            return date;
+          } catch (error) { fail(); throw error; }
+        },
+        apply(target, receiver, args) {
+          // Date() ignores its arguments, but retain them in the identity.
+          try {
+            const actual = validate("input.Date.call", Reflect.apply(target, receiver, args));
+            return validate("input.Date.call", visit("input.Date.call", args, actual));
+          } catch (error) { fail(); throw error; }
+        },
+      }) : null;
       active = fail;
-      let uuidInstalled = false, nowInstalled = false;
+      let uuidInstalled = false, nowInstalled = false, dateInstalled = false;
       try {
         if (visit === null) {
           const result = await action();
@@ -2187,20 +2216,34 @@ export function createReplayInputScope() {
         uuidInstalled = true;
         Object.defineProperty(dateHost, "now", { ...nowDescriptor, value: now });
         nowInstalled = true;
+        if (dateProxy) {
+          Object.defineProperty(globalThis, "Date", {
+            ...dateDescriptor, value: dateProxy,
+          });
+          dateInstalled = true;
+        }
         return await action();
       } catch (error) { fail(); throw error; }
       finally {
         const changed = cryptoHost.randomUUID !== (uuidInstalled ? uuid : nativeUUID) ||
           dateHost.now !== (nowInstalled ? now : nativeNow) ||
-          globalThis.crypto !== cryptoHost || globalThis.Date !== dateHost;
+          globalThis.crypto !== cryptoHost ||
+          globalThis.Date !== (dateInstalled ? dateProxy : dateHost);
         try {
           if (uuidInstalled) {
             if (uuidDescriptor) Object.defineProperty(cryptoHost, "randomUUID", uuidDescriptor);
             else if (!Reflect.deleteProperty(cryptoHost, "randomUUID")) throw new Error("bench UUID restoration failed");
           }
         } finally {
-          try { if (nowInstalled) Object.defineProperty(dateHost, "now", nowDescriptor); }
-          finally { active = null; }
+          try {
+            try { if (nowInstalled) Object.defineProperty(dateHost, "now", nowDescriptor); }
+            finally {
+              if (dateInstalled) {
+                if (dateDescriptor) Object.defineProperty(globalThis, "Date", dateDescriptor);
+                else if (!Reflect.deleteProperty(globalThis, "Date")) throw new Error("bench Date restoration failed");
+              }
+            }
+          } finally { active = null; }
         }
         if (changed) {
           invalidate();
@@ -2532,7 +2575,8 @@ async function buildInprocTarget(plan, sqlite) {
     }
     };
     await inprocInputs.run(rec ? (kind, args, actual) => trace(kind, [args], () => actual) : null,
-      () => { recInvalid = true; }, dispatch);
+      () => { recInvalid = true; }, dispatch,
+      authFactory !== null && spec.path === "/__bench/authjs/session");
     } finally { globalThis.fetch = realFetch; }
     // Include response consumption in the Node wall-time proxy, just as the
     // workerd profiler remains active until the complete body is received.
@@ -2638,7 +2682,7 @@ ${benchmarkRequestEnv.toString()}
 const replayInputs = createReplayInputScope();
 let activeRequest = null;
 
-function replayEnv(env, script) {
+function replayEnv(env, script, captureDateConstructor = false) {
   let k = 0, statements = 0, mismatch = false;
   const rows = rowCounters();
   const next = (kind, args) => {
@@ -2708,7 +2752,7 @@ function replayEnv(env, script) {
       delete: async (key, ...args) => next("r2.delete", [key, args]),
     },
   }, () => ({ statements, ...rows.totals(), replayComplete: !mismatch && k === script.length }),
-  (action) => replayInputs.run((kind, args) => next(kind, [args]), () => { mismatch = true; }, action)];
+  (action) => replayInputs.run((kind, args) => next(kind, [args]), () => { mismatch = true; }, action, captureDateConstructor)];
 }
 
 function counting(env) {
@@ -2809,7 +2853,9 @@ async function handleRequest(request, env, ctx) {
         headers: { "x-bench-replay-complete": "0" },
       });
     }
-    const [benchEnv, count, withInputs] = sid !== null ? replayEnv(requestEnv, script) : counting(requestEnv);
+    const [benchEnv, count, withInputs] = sid !== null
+      ? replayEnv(requestEnv, script, ${authJsSession ? 'url.pathname === "/__bench/authjs/session"' : "false"})
+      : counting(requestEnv);
     const evidence = () => {
       const stats = count();
       return {
