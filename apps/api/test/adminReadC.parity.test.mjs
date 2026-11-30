@@ -596,6 +596,93 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("#924 single decoded-ID JSON group boundary rejects only above its configured ceiling", async () => {
+    // The 1,999,000-byte group ceiling is a policy margin below 2,000,000,
+    // not a statement that every historical ID satisfies this limit.
+    const ceiling = 1_999_000;
+    const sizes = [ceiling - 1, ceiling, ceiling + 1, 2_000_002];
+    for (const bytes of sizes) {
+      const videoId = "av-924-single-id-boundary";
+      const id = "\u0001".repeat(Math.floor((bytes - 4) / 6)) + "x".repeat((bytes - 4) % 6);
+      const encoded = JSON.stringify([id]);
+      assert.equal(Buffer.byteLength(encoded), bytes);
+      assert.ok(Buffer.byteLength(id) < 2_000_000);
+      assert.ok(Math.ceil(bytes / (64 * 1024)) < 99, "distinct from aggregate bind exhaustion");
+
+      sqlite.exec("SAVEPOINT single_id_group_boundary");
+      try {
+        const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
+        insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
+        insert(sqlite, "video_members", {
+          id, video_id: videoId, name: "Boundary member", comment: "boundary note",
+          order_index: 0, is_public_member: 1, can_edit: 0,
+        });
+        for (const [suffix, time, label] of [
+          [":member:boundary", 63, "Member chapter"],
+          [":legacy:boundary", 64, "Legacy chapter"],
+        ]) {
+          insert(sqlite, "video_chapters", {
+            id: id + suffix, video_id: videoId, chapter_time: time,
+            chapter_label: label, note: "boundary", created_at: T0, updated_at: T0,
+          });
+        }
+        insert(sqlite, "video_chapters", {
+          id: "unrelated:member:chapter", video_id: videoId, chapter_time: 65,
+          chapter_label: "Unrelated", note: null, created_at: T0, updated_at: T0,
+        });
+        const baseD1 = createD1(sqlite);
+        const prepare = baseD1.prepare;
+        let finalPrepared = 0;
+        const finalBinds = [];
+        const d1 = {
+          ...baseD1,
+          prepare(sql) {
+            const final = sql.includes("FROM video_chapters c");
+            if (final) finalPrepared++;
+            const stmt = prepare(sql);
+            return {
+              ...stmt,
+              bind(...args) {
+                if (final) finalBinds.push(args);
+                return stmt.bind(...args);
+              },
+            };
+          },
+        };
+        const res = await call("/videos/" + videoId + "/members", "tok-root", { d1 });
+        assert.equal(res.stats.writes, 0);
+        assert.equal(res.stats.batches, 0);
+        if (bytes > ceiling) {
+          assert.equal(res.status, 503, String(bytes));
+          assert.deepEqual(res.body, { error: "unavailable" });
+          assert.equal(finalPrepared, 0);
+          assert.equal(finalBinds.length, 0);
+        } else {
+          assert.equal(res.status, 200, String(bytes));
+          assert.equal(res.headers.get("cache-control"), "private, no-store");
+          assert.equal(res.stats.statements, 3);
+          assert.equal(finalPrepared, 1);
+          assert.equal(finalBinds.length, 1);
+          const [boundVideo, ...chunks] = finalBinds[0];
+          assert.equal(boundVideo, videoId);
+          assert.equal(chunks.length, Math.ceil(bytes / (64 * 1024)));
+          assert.ok(chunks.every(chunk => Buffer.byteLength(chunk) <= 64 * 1024));
+          assert.equal(chunks.join(""), encoded);
+          assert.deepEqual(JSON.parse(chunks.join("")), [id]);
+          const parsed = AdminVideoMembersResponseSchema.parse(res.body);
+          assert.equal(parsed.initialMembers.length, 1);
+          assert.equal(parsed.initialMembers[0].comment, "boundary note");
+          assert.deepEqual(parsed.initialMembers[0].chapters, [
+            { time: "1:03", label: "Member chapter", note: "boundary" },
+            { time: "1:04", label: "Legacy chapter", note: "boundary" },
+          ]);
+        }
+      } finally {
+        sqlite.exec("ROLLBACK TO single_id_group_boundary; RELEASE single_id_group_boundary");
+      }
+    }
+  });
+
   test("#924 decoded member IDs preserve CURRENT NUL and malformed UTF-8 chapter matching", async () => {
     const videoId = "av-924-decoded-ids";
     const path = "/videos/" + videoId + "/members";
