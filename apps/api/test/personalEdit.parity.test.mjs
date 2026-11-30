@@ -633,7 +633,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(baselineEdit.body.kind, "edit");
     const baselinePermissions = await call(url(editVideoId, "/permissions"), "tok-alice");
     const saved = new Map([editVideoId, switchCase.videoId, deniedVideo].map((videoId) => [
-      videoId, sqlite.prepare("SELECT software_id, raw_label, order_index FROM video_softwares WHERE video_id = ?").all(videoId),
+      videoId, sqlite.prepare("SELECT software_id, raw_label FROM video_softwares WHERE video_id = ?").all(videoId),
     ]));
     const replaceLinks = (videoId, count, blobSentinel = false) => {
       sqlite.prepare("DELETE FROM video_softwares WHERE video_id = ?").run(videoId);
@@ -687,8 +687,8 @@ if (runUnderRootTsx(import.meta.url)) {
       for (const [videoId, rows] of saved) {
         sqlite.prepare("DELETE FROM video_softwares WHERE video_id = ?").run(videoId);
         for (const row of rows) {
-          sqlite.prepare("INSERT INTO video_softwares (video_id, software_id, raw_label, order_index) VALUES (?, ?, ?, ?)")
-            .run(videoId, row.software_id, row.raw_label, row.order_index);
+          sqlite.prepare("INSERT INTO video_softwares (video_id, software_id, raw_label) VALUES (?, ?, ?)")
+            .run(videoId, row.software_id, row.raw_label);
         }
       }
       for (const id of ids) sqlite.prepare("DELETE FROM software_catalog WHERE id = ?").run(id);
