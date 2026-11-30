@@ -27,8 +27,8 @@ jobs:
           npm run build --workspace=@flamenode/contracts
           npm run build --workspace=@flamenode/domain
           npm run build --workspace=@flamenode/api
-      - name: Run benchmark harness regression tests
-        run: node --test scripts/benchmark-api-cpu.test.mjs
+      - name: Run combined U06 scenario regressions
+        run: node --test --test-name-pattern='(MIG-0639 / MIG-0626 U06:|MIG-0639: CLI dry-run selects the exact real inventory)' scripts/benchmark-api-cpu.test.mjs
       - name: Record diagnostic-only provenance
         run: |
           {
