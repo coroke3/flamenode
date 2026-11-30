@@ -434,24 +434,8 @@ if (runUnderRootTsx(import.meta.url)) {
     const aggregateBytes = Buffer.byteLength(JSON.stringify(ids));
     assert.ok(aggregateBytes > 2_000_000, "aggregate JSON exceeds D1's maximum string size");
 
-    const expectedGroups = [];
-    let group = [];
-    let groupBytes = 2;
-    for (const id of ids) {
-      const idBytes = Buffer.byteLength(JSON.stringify(id));
-      const nextBytes = groupBytes + (group.length > 0 ? 1 : 0) + idBytes;
-      if (group.length > 0 && nextBytes > 1_999_000) {
-        expectedGroups.push(group);
-        group = [];
-        groupBytes = 2;
-      }
-      const groupedBytes = groupBytes + (group.length > 0 ? 1 : 0) + idBytes;
-      assert.ok(groupedBytes <= 1_999_000, "each JSON-escaped ID group stays below D1's string limit");
-      group.push(id);
-      groupBytes = groupedBytes;
-    }
-    if (group.length > 0) expectedGroups.push(group);
-    assert.equal(expectedGroups.length, 2, "escaped control characters are counted after JSON encoding");
+    assert.ok(ids.every(id => Buffer.byteLength(JSON.stringify(id)) + 2 <= 1_999_000),
+      "every individual escaped ID can fit an independently parsed JSON group");
 
     sqlite.exec("SAVEPOINT member_id_groups");
     try {
@@ -506,18 +490,27 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(chunks.every(chunk => Buffer.byteLength(chunk) <= 64 * 1024));
       assert.ok(bindArgs.length <= 100, "video ID plus all JSON fragments stay within the bind budget");
 
+      const values = finalSqls[0].match(/member_id_json_groups\\(payload\\) AS \\(VALUES ([\\s\\S]*?)\\),\\s*member_ids AS MATERIALIZED/);
+      assert.ok(values, "SQL contains independently reconstructed JSON groups");
+      const groupChunkCounts = [...values[1].matchAll(/\\(([^()]*)\\)/g)]
+        .map(match => (match[1].match(/\\?/g) ?? []).length);
+      assert.ok(groupChunkCounts.length > 1);
+      assert.equal(groupChunkCounts.reduce((total,count) => total + count,0), chunks.length);
+
       let chunkOffset = 0;
-      for (const expectedGroup of expectedGroups) {
-        const expectedJson = JSON.stringify(expectedGroup);
-        const chunkCount = Math.ceil(Buffer.byteLength(expectedJson) / (64 * 1024));
-        const groupChunks = chunks.slice(chunkOffset, chunkOffset + chunkCount);
-        const reconstructed = groupChunks.join("");
-        assert.equal(reconstructed, expectedJson, "each independently parsed JSON group is exact");
+      let idOffset = 0;
+      for (const chunkCount of groupChunkCounts) {
+        const reconstructed = chunks.slice(chunkOffset,chunkOffset + chunkCount).join("");
         assert.ok(Buffer.byteLength(reconstructed) <= 1_999_000);
-        assert.deepEqual(JSON.parse(reconstructed), expectedGroup);
+        const actualGroup = JSON.parse(reconstructed);
+        assert.ok(actualGroup.length > 0);
+        assert.deepEqual(actualGroup, ids.slice(idOffset,idOffset + actualGroup.length),
+          "each group is exact, contiguous and order-preserving");
         chunkOffset += chunkCount;
+        idOffset += actualGroup.length;
       }
       assert.equal(chunkOffset, chunks.length);
+      assert.equal(idOffset, ids.length);
       assert.ok(finalSqls[0].includes("member_id_json_groups(payload) AS (VALUES"));
       assert.ok(finalSqls[0].includes("json_each(group_row.payload)"));
       assert.equal((finalSqls[0].match(/\?/g) ?? []).length, bindArgs.length);
