@@ -871,7 +871,7 @@ test("MIG-0733 U03: 50-run history shows status, audit target and error, empty s
   assert.ok(!boundary.includes('href="/admin/audit/a50"'),"51st restore run is excluded");
   assert.ok(boundary.includes('<span class="fn-badge fn-badge-accent">success</span>'));
   assert.ok(boundary.includes('<span class="fn-badge fn-badge-danger">failed</span>'));
-  assert.ok(boundary.includes("<td>—</td>"),"missing audit-log relation uses CURRENT dash fallback");
+  assert.match(boundary,/<td[^>]*>—<\/td>/,"missing audit-log relation uses CURRENT dash fallback");
   const empty=renderToStaticMarkup(React.createElement(AuditRestoreRunsContent,{
     state:{status:"ok",data:{runs:[]}},
   }));
@@ -963,7 +963,7 @@ test("MIG-0733 T06: shortening retention warns and saving requires five bounded 
     state:{status:"ok",data:{settings:initial}},api,refresh:()=>{},
   }));
   assert.match(html,/通常ログ保持/);
-  assert.match(html,/コンパクト化開始/);
+  assert.ok(html.includes("<dt>コンパクト化</dt><dd>7 日後</dd>"),"compact-after read-only label and unit match CURRENT");
   assert.doesNotMatch(html,/normal_retention_days|restorable_retention_days|long_audit_retention_days|max_payload_bytes|compact_after_days/);
   const form=renderToStaticMarkup(React.createElement(AuditSettingsForm,{
     initial,api,onSaved:()=>{},
