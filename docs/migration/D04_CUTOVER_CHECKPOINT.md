@@ -64,3 +64,11 @@ CURRENT の like / bookmark は `video_interactions_auth`（Auth User単位）�
 ## 現在のチェックポイント（2026-10-31）
 
 **未実施 / 切替不可**。本書はU05eの手順を明文化しただけであり、MIG-0605 U05x（SA-090/091）、U07とFinal auditは未完了。MIG-0658の出力を本書に実測として貼り付けていない。本番操作・権限変更・flag変更・Remote D1変更は0件。
+
+## 2026-12-01 current checkpoint — STOP / no cutover execution
+
+MIG-0605 U05x-C2b is present on the existing Draft PR #524 at HEAD `331b7ad533ec9e7a2220cbd580d65e36d63b6272`. Its exact-head repository Actions [#46477905997](https://github.com/coroke3/flamenode/actions/runs/46477905997) passed both required jobs (`migration-contract`, `migration-workspaces)); the optional API benchmark was skipped. This validates repository contract/workspace checks for that source head only.
+
+**D-04 remains unapproved, unexecuted, and STOP.** This PR checkpoint does not provide the MIG-0658 local read-only D-03 dry-run, a complete current read/write/consumer inventory, nonproduction end-to-end cutover and reverse-sync exercise, complete Auth User ↔ Active X delta reconciliation, provider/Workerd evidence, or the final qualified independent/Lead approvals. The checklist above remains intentionally unchecked; do not infer success from U05x repository CI.
+
+As of this checkpoint, no production D1 writes or batch migration, interaction write freeze, feature-flag change, Worker route/custom-domain/secret change, Queue/R2 mutation, deployment, or cutover was performed. The existing per-operation explicit approval requirement remains in force. U05e is documentation/preflight only; U05x service parity, U07 RH coverage, independent review and all D-04 prerequisites remain open.
