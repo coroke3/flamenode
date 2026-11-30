@@ -1226,11 +1226,11 @@ if (runUnderRootTsx(import.meta.url)) {
       { name: "cap disabled CAS", before: "cas", disabled: true, postReads: 0 },
     ];
     const scenarios = ["u_owner", "u_pend"].flatMap((user) =>
-      cases.map((scenario) => ({ ...scenario, user })));
+      [false, true].flatMap((bulk) => cases.map((scenario) => ({ ...scenario, user, bulk }))));
     scenarios.push({ name: "operator override CAS", user: "u_staff", before: "cas",
       override: true, postReads: 0 });
     for (const scenario of scenarios) {
-      const label = scenario.user + ": " + scenario.name;
+      const label = scenario.user + ": " + scenario.name + (scenario.bulk ? " / two slots" : " / one slot");
       const w = world();
       const token = "s3-reserve-reconcile";
       const eventId = scenario.override ? "ev2" : "ev_limit";
@@ -1255,20 +1255,31 @@ if (runUnderRootTsx(import.meta.url)) {
             w.sqlite.prepare(
               "UPDATE slots SET status = 'available', reserved_by_user_id = NULL, " +
               "x_user_id = NULL, reserved_x_id_snapshot = NULL, display_name = NULL, " +
-              "version = version + 1, updated_at = ? WHERE id = 'lim_1'",
-            ).run(NOW_SEC);
+              "reservation_group_id = NULL, version = version + 1, updated_at = ? " +
+              "WHERE id IN ('lim_1', ?)",
+            ).run(NOW_SEC, scenario.bulk ? "lim_2" : "lim_1");
             return;
           }
           const cap = kind === "cap";
           w.sqlite.prepare(
             "UPDATE slots SET status = 'reserved', reserved_by_user_id = ?, " +
             "x_user_id = ?, reserved_x_id_snapshot = ?, display_name = 'Competitor', " +
-            "version = version + 1, updated_at = ? WHERE id = ?",
+            "reservation_group_id = ?, version = version + 1, updated_at = ? WHERE id = ?",
           ).run(
             cap ? scenario.user : "u_other",
             cap ? (scenario.user === "u_pend" ? null : xid) : "x_other",
-            cap ? xid : "x_other", NOW_SEC, cap ? "lim_1" : target,
+            cap ? xid : "x_other", cap && scenario.bulk ? "grp_comp" : null,
+            NOW_SEC, cap ? "lim_1" : scenario.bulk ? "lim_4" : target,
           );
+          if (cap && scenario.bulk) {
+            // Two reserved rows, including a legacy normalized X ID and a
+            // padded group key, must still count as one logical reservation.
+            w.sqlite.prepare(
+              "UPDATE slots SET status = 'reserved', reserved_by_user_id = ?, x_user_id = ?, " +
+              "reserved_x_id_snapshot = ?, display_name = 'Competitor', reservation_group_id = ' grp_comp ', " +
+              "version = version + 1, updated_at = ? WHERE id = 'lim_2'",
+            ).run(scenario.user, scenario.user === "u_pend" ? null : xid, "@" + xid.toUpperCase(), NOW_SEC);
+          }
         };
 
         // Record attempts at the statement boundary, including a rejected
@@ -1318,7 +1329,7 @@ if (runUnderRootTsx(import.meta.url)) {
             Origin: SITE, cookie: "__Secure-authjs.session-token=" + token,
             "content-type": "application/json",
           },
-          body: JSON.stringify({ display_name: "Request", consecutive_count: 1,
+          body: JSON.stringify({ display_name: "Request", consecutive_count: scenario.bulk ? 2 : 1,
             ...(scenario.override ? { operator_override: true } : {}) }),
         }, { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE });
         const result = await response.json();
@@ -1351,7 +1362,14 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(w.d1.stats.batches, 1, label);
         assert.equal(w.d1.stats.reads, budget.totalReads - (scenario.fault ? 1 : 0), label);
         if (scenario.success) {
-          assert.equal(w.sqlite.prepare("SELECT status FROM slots WHERE id = ?").get(target).status, "reserved", label);
+          const first = w.sqlite.prepare("SELECT status, reservation_group_id FROM slots WHERE id = ?").get(target);
+          assert.equal(first.status, "reserved", label);
+          if (scenario.bulk) {
+            const second = w.sqlite.prepare("SELECT status, reservation_group_id FROM slots WHERE id = 'lim_4'").get();
+            assert.equal(second.status, "reserved", label);
+            assert.ok(first.reservation_group_id, label);
+            assert.equal(second.reservation_group_id, first.reservation_group_id, label);
+          }
         } else {
           if (scenario.capped) assert.match(result.message, /最大1件まで枠を確保できます/, label);
           else assert.equal(result.message, generic, label);
@@ -1360,6 +1378,14 @@ if (runUnderRootTsx(import.meta.url)) {
             label + ": atomic rollback must preserve only pre-batch competitor state");
           assert.deepEqual(state(w), expectedAfterFailure,
             label + ": failed request must not add slot/audit/outbox/queue mutations");
+          if (scenario.bulk) {
+            // The first requested row was free in the pre-batch snapshot.
+            // A conflict on the second row or the group cap must not retain
+            // the first row's partial reservation, even with extra audit rows.
+            const first = w.sqlite.prepare("SELECT status, reservation_group_id FROM slots WHERE id = ?").get(target);
+            assert.equal(first.status, "available", label);
+            assert.equal(first.reservation_group_id, null, label);
+          }
         }
       } finally {
         thaw();
