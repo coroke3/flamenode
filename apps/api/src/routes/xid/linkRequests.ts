@@ -167,6 +167,19 @@ export function createXIdLinkApprovalRoutes(
   return createApprovalRoutes(guard, execute, xidLinkRequestReviewAuthorizationMiddleware);
 }
 
+/**
+ * SA-090 unmounted candidate for the combined one-read guard. The caller must
+ * pair this factory with a guard that populates the one-use review-authority
+ * receipt (normally createXIdLinkRejectionCombinedGuard). This avoids a second
+ * canonical staff-authority read; it does not provide approval mutation logic.
+ */
+export function createXIdLinkApprovalCandidateRoutes(
+  guard: MiddlewareHandler<AppEnv>,
+  execute: XIdLinkApprovalExecutor,
+): Hono<AppEnv> {
+  return createApprovalRoutes(guard, execute, xidLinkRequestReviewCandidateAuthorizationMiddleware);
+}
+
 function createApprovalRoutes(
   guard: MiddlewareHandler<AppEnv>,
   execute: XIdLinkApprovalExecutor,

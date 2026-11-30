@@ -61,6 +61,7 @@ import { atomicD1, seedChapterWorld } from "./support/chapterSeed.mjs";
 import {
   authorizeXIdLinkRequestReview,
   createXIdLinkApprovalRoutes,
+  createXIdLinkApprovalCandidateRoutes,
   createXIdLinkRejectionRoutes,
   createXIdLinkRejectionHostRoutes,
   createXIdLinkRejectionCombinedGuard,
@@ -657,6 +658,66 @@ test("SA-090 unmounted transport enforces guard, body limits, path and closed in
     assert.doesNotMatch(JSON.stringify(logs), new RegExp(canary));
   } finally {
     console.error = diagnostic;
+  }
+});
+
+test("SA-090 approval candidate consumes the combined guard's one-use authority receipt", async () => {
+  const cases = [
+    { name: "administrator", user: "u_admin", status: 409, actor: null, calls: 1 },
+    { name: "authorized staff with different selected X", user: "u_multi", status: 409, actor: "x_staff", calls: 1 },
+    { name: "staff without review permission", user: "u_other", status: 403, calls: 0 },
+    { name: "missing session", status: 401, calls: 0 },
+  ];
+  for (const scenario of cases) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      insert(sqlite, "event_staff", {
+        id: "approval-candidate-reviewer", event_id: "ev2", x_user_id: "x_staff",
+        display_name: "Approval candidate reviewer", permission_preset: "xid_reviewer",
+      });
+      if (scenario.user) insert(sqlite, "session", {
+        sessionToken: "tok_approval_candidate", userId: scenario.user,
+        expires: Date.now() + 3_600_000,
+      });
+      const d1 = atomicD1(sqlite);
+      const app = new Hono();
+      const site = "https://app.flamenode.example";
+      let calls = 0;
+      const seen = [];
+      app.route("/api/xid", createXIdLinkApprovalCandidateRoutes(
+        createXIdLinkRejectionCombinedGuard(),
+        async (db, input) => {
+          calls++;
+          assert.equal(typeof db.select, "function");
+          seen.push(input);
+          return { status: 409, body: { ok: false, message: "candidate only" } };
+        },
+      ));
+      const response = await app.request(site + "/api/xid/link-requests/candidate-fixture/approve", {
+        method: "POST",
+        headers: {
+          Origin: site,
+          "Content-Type": "application/json",
+          ...(scenario.user ? { Cookie: "__Secure-authjs.session-token=tok_approval_candidate" } : {}),
+        },
+        body: "{}",
+      }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
+      assert.equal(response.status, scenario.status, scenario.name);
+      assert.equal(response.headers.get("cache-control"), "private, no-store", scenario.name);
+      assert.equal((await response.json()).ok, false, scenario.name);
+      assert.equal(calls, scenario.calls, scenario.name);
+      if (scenario.calls) {
+        assert.equal(seen.length, 1, scenario.name);
+        assert.equal(seen[0].requestId, "candidate-fixture", scenario.name);
+        assert.equal(seen[0].actorUserId, scenario.user, scenario.name);
+        assert.equal(seen[0].actorXUserId, scenario.actor, scenario.name);
+      }
+      assert.equal(d1.stats.batches, 0, scenario.name);
+      assert.equal(d1.stats.writes, 0, scenario.name);
+    } finally {
+      sqlite.close();
+    }
   }
 });
 
