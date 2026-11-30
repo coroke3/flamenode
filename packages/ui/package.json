@@ -1,0 +1,36 @@
+{
+  "name": "@flamenode/ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./layout/bodyScrollLock.ts": "./src/layout/bodyScrollLock.ts",
+    "./navigation/publicNavigation.ts": "./src/navigation/publicNavigation.ts",
+    "./styles/layout.css": "./src/styles/layout.css",
+    "./styles/tokens.css": "./src/styles/tokens.css",
+    "./styles/components.css": "./src/styles/components.css",
+    "./styles/screens.css": "./src/styles/screens.css",
+    "./styles/events.css": "./src/styles/events.css"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "react": "^18.3.1 || ^19.0.0",
+    "react-dom": "^18.3.1 || ^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "jsdom": "^26.1.0",
+    "typescript": "^5.7.0"
+  }
+}

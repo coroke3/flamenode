@@ -1,0 +1,46 @@
+{
+  "name": "@flamenode/domain",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./slots/reservationLimit": "./src/slots/reservationLimit.ts",
+    "./slots/limits": "./src/slots/limits.ts",
+    "./software/labels": "./src/software/labels.ts",
+    "./announcements": "./src/announcements/index.ts",
+    "./apiEndpoints": "./src/apiEndpoints/index.ts",
+    "./eventTemplates": "./src/eventTemplates/index.ts",
+    "./datetime": "./src/datetime.ts",
+    "./auth/permissions": "./src/auth/permissions/index.ts",
+    "./auth/permissions/presets": "./src/auth/permissions/presets.ts",
+    "./auth/permissions/resolver": "./src/auth/permissions/resolver.ts",
+    "./video": "./src/video/index.ts",
+    "./video/atomicLimits": "./src/video/atomicLimits.ts",
+    "./event": "./src/event/index.ts",
+    "./event/limits": "./src/event/limits.ts",
+    "./xid": "./src/xid/index.ts",
+    "./slots/slotIdentity": "./src/slots/slotIdentity.ts",
+    "./slots/operatorReservation": "./src/slots/operatorReservation.ts",
+    "./slots/releaseGroups": "./src/slots/releaseGroups.ts",
+    "./slots/reservationIdentity": "./src/slots/reservationIdentity.ts",
+    "./slots/reservationBind": "./src/slots/reservationBind.ts",
+    "./slots/reservationGroups": "./src/slots/reservationGroups.ts",
+    "./admin": "./src/admin/index.ts",
+    "./user": "./src/user/index.ts",
+    "./db/transientError": "./src/db/transientError.ts",
+    "./event/status": "./src/event/status.ts"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --experimental-strip-types \"test/**/*.test.mjs\""
+  },
+  "dependencies": {
+    "@flamenode/contracts": "*",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  }
+}

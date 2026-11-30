@@ -1,0 +1,245 @@
+.page {
+  width: 100%;
+  margin: 0;
+}
+
+.profile {
+  position: relative;
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  gap: 22px 28px;
+  align-items: start;
+  padding-bottom: 24px;
+  border-bottom: 0;
+}
+
+.profileBack {
+  grid-column: 1 / -1;
+  width: fit-content;
+}
+
+.avatar,
+.avatarFb {
+  width: 104px;
+  height: 104px;
+  border-radius: 50%;
+  border: 0;
+  background: var(--bg-elevated);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 4%, transparent);
+}
+
+.avatar {
+  object-fit: cover;
+}
+
+.avatarFb {
+  display: grid;
+  place-items: center;
+  color: var(--text-primary);
+  font-family: var(--font-display);
+  font-size: 38px;
+  font-weight: 900;
+}
+
+.profileBody {
+  min-width: 0;
+}
+
+.name {
+  margin: 0;
+  color: var(--text-primary);
+  font-family: var(--font-display);
+  font-size: clamp(48px, 6vw, 72px);
+  font-weight: 900;
+  line-height: 0.92;
+  letter-spacing: 0;
+  overflow-wrap: anywhere;
+}
+
+.socialLine {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 10px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.socialLine a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.portfolioBlocks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  margin-top: 26px;
+}
+
+.portfolioBlock {
+  min-width: 0;
+  padding: 22px;
+  border: 0;
+  background: var(--bg-surface);
+}
+
+.portfolioBlock span {
+  display: block;
+  margin-bottom: 10px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+
+.portfolioBlock p {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.85;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.socialLinks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.socialLinks a {
+  display: inline-flex;
+  min-height: 30px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  text-decoration: none;
+}
+
+.socialLinks a:hover {
+  color: var(--accent-primary);
+}
+
+.content {
+  padding-top: 36px;
+}
+
+.sectionTitle {
+  margin: 0 0 16px;
+  color: var(--text-primary);
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 900;
+  line-height: 1.2;
+}
+
+.grid {
+  width: 100%;
+}
+
+.workCard {
+  position: relative;
+  min-width: 0;
+}
+
+.workScore {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  color: var(--text-faint, var(--text-muted));
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.subSection {
+  margin-top: 42px;
+  padding-top: 26px;
+  border-top: 1px solid var(--hairline, var(--border-subtle));
+}
+
+.subTitle {
+  margin: 0 0 18px;
+  color: var(--text-primary);
+  font-size: 16px;
+  font-weight: 900;
+}
+
+@media (max-width: 900px) {
+  .profile {
+    grid-template-columns: 82px minmax(0, 1fr);
+  }
+
+  .avatar,
+  .avatarFb {
+    width: 82px;
+    height: 82px;
+  }
+}
+
+@media (max-width: 640px) {
+  .profile {
+    grid-template-columns: 1fr;
+    gap: 16px;
+    padding-bottom: 20px;
+  }
+
+  .profileBody {
+    padding-right: 0;
+  }
+
+  .name {
+    font-size: clamp(30px, 8.7vw, 42px);
+    line-height: 0.92;
+  }
+
+  .socialLine {
+    gap: 8px 14px;
+  }
+
+  .socialLine a {
+    min-height: 44px;
+    align-items: center;
+  }
+
+  .content {
+    padding-top: 28px;
+  }
+
+  .portfolioBlocks {
+    grid-template-columns: 1fr;
+    gap: 12px;
+    margin-top: 20px;
+  }
+
+  .portfolioBlock {
+    padding: 18px;
+  }
+
+  .sectionTitle {
+    margin-bottom: 12px;
+    font-size: clamp(18px, 5vw, 20px);
+  }
+
+  .grid {
+    max-width: none;
+  }
+
+  .subSection {
+    margin-top: 28px;
+    padding-top: 20px;
+  }
+
+}

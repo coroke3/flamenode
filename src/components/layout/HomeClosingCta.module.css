@@ -1,0 +1,19 @@
+/* レイアウト・枠線は redesign-public.css の .fn-closing に委譲 */
+
+.brandMessage {
+  font-family: var(--font-brand);
+  font-weight: 400;
+}
+
+.closingActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+@media (max-width: 720px) {
+  .closingActions {
+    justify-content: flex-start;
+  }
+}

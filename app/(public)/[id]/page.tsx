@@ -1,0 +1,648 @@
+import * as React from "react";
+import Link from "next/link";
+import type { Metadata } from "next";
+import { notFound } from "next/navigation";
+import { buildAccentVars } from "@/lib/theme/accent";
+import styles from "./page.module.css";
+import { extractYoutubeId, videoPageHref, youtubeThumbUrl } from "@/lib/youtube/id";
+import { YoutubePlayer } from "@/components/video/YoutubePlayer";
+import { VideoViewTracker } from "@/components/video/VideoViewTracker";
+import { FixedVideoPlayerFrame } from "@/components/video/FixedVideoPlayerFrame";
+import fixedPlayerStyles from "@/components/video/FixedVideoPlayerFrame.module.css";
+import { IntroCommentBlock } from "@/components/video/IntroCommentBlock";
+import { VideoInteractionActions } from "@/components/video/VideoInteractionActions";
+import { VideoViewerUtilityDock } from "@/components/video/VideoViewerUtilityDock";
+import { VideoCard, type VideoCardData } from "@/components/video/VideoCard";
+import { MemberSection } from "@/components/video/MemberSection";
+import { Icon } from "@/components/ui/Icon";
+import { UserAvatar } from "@/components/user/UserAvatar";
+import { JsonLd } from "@/components/seo/JsonLd";
+import { absoluteUrl, buildPageMetadata, compactText } from "@/lib/seo";
+import { formatUnix } from "@/lib/utils/format";
+import {
+  computeEventStatus,
+  eventStatusBadgeClass,
+  eventStatusLabel,
+  isAcceptingEntries,
+} from "@/lib/utils/eventStatus";
+import {
+  loadStaticVideoDetail,
+  PublicDataUnavailableNotice,
+  PublicReflectionPendingNotice,
+  shouldPublicPageNotFound,
+  shouldPublicPageShowReflection,
+  shouldPublicPageShowUnavailable,
+  type StaticVideoDetail,
+} from "@/lib/publicData/loader";
+import {
+  isPublicEntityVisibilityBlocked,
+  resolvePublicVisibilityGuardModeFromEnv,
+} from "@/lib/publicData/publicVisibilityManifest";
+import {
+  logPublicRequestMetrics,
+  setPublicRequestRoute,
+} from "@/lib/publicData/loader";
+import {
+  buildPublicVideoViewModelFromStatic,
+  filterPublicVideoDetailEvents,
+} from "@/lib/publicData/publicVideoDetailViewModel";
+import {
+  loadPublicXIconMapOptional,
+} from "@/lib/publicData/staticSharedInputsLoader";
+import type { VideoChapterOverlayEntry } from "@/lib/publicData/privateVideoChapterOverlay";
+import {
+  hasProjectedPublicProfile,
+  publicXIconEntriesToMap,
+  resolveProjectedIcon,
+  type PublicXIconEntry,
+} from "@/lib/publicData/publicIconProjection";
+import { loadPublicEventYoutubePlaylistIdR2Only } from "@/lib/publicData/r2EventPlaylist";
+import type { StaticRelatedVideo } from "@/lib/publicData/staticVideoDetailCore";
+
+const EMPTY_RELATED_BLOCKED_IDS: ReadonlySet<string> = new Set();
+const EMPTY_RELATED_FALLBACK: readonly StaticRelatedVideo[] = [];
+
+export const revalidate = 30;
+
+// On-demand ISR: see app/(public)/event/[id]/page.tsx. The `?playlist=` query
+// only drives the viewer dock, which reads it in the browser, so the cached
+// HTML is the same for every query string.
+export function generateStaticParams(): { id: string }[] {
+  return [];
+}
+
+interface Props {
+  params: Promise<{ id: string }>;
+}
+
+export async function generateMetadata({ params }: Props): Promise<Metadata> {
+  const { id } = await params;
+  const staticLoaded = await loadStaticVideoDetail(id);
+  if (staticLoaded.data) {
+    const { video } = staticLoaded.data;
+    const youtubeVideoId = video.youtube_video_id?.trim() || null;
+    const videoPath = videoPageHref(video);
+    const description = compactText(
+      video.intro_comment ||
+        video.highlights ||
+        [
+          video.music ? `使用楽曲: ${video.music}` : null,
+          video.credit ? `クレジット: ${video.credit}` : null,
+        ]
+          .filter(Boolean)
+          .join(" / "),
+    );
+    const metadataYoutubeId = extractYoutubeId(youtubeVideoId);
+    return buildPageMetadata({
+      title: `${video.title} - ${video.creator_display_name ?? "unknown"}`,
+      description,
+      path: videoPath,
+      image: metadataYoutubeId
+        ? youtubeThumbUrl(metadataYoutubeId, "maxresdefault")
+        : video.creator_icon_url,
+      noIndex: video.visibility_status !== "public",
+      ogType: "video.other",
+    });
+  }
+  return { title: id };
+}
+
+export default async function VideoDetailPage({
+  params,
+}: Props): Promise<React.ReactElement> {
+  const { id: rawId } = await params;
+
+  setPublicRequestRoute(`/${rawId}`);
+
+  const staticProbe = await loadStaticVideoDetail(rawId);
+  if (staticProbe.data) {
+    const detail = await filterBlockedVideoEvents(staticProbe.data);
+    const primaryEventForPlaylist = detail.publicEvents.find(
+      (event) => event.id === detail.video.primary_event_id,
+    );
+    const youtubePlaylistId =
+      detail.video.scheduled_time != null &&
+      detail.video.scheduled_time > Math.floor(Date.now() / 1000) &&
+      primaryEventForPlaylist
+        ? await loadPublicEventYoutubePlaylistIdR2Only(primaryEventForPlaylist.id)
+        : null;
+
+    const staticIconXIds = [
+      detail.video.creator_x_user_id,
+      ...detail.publicMembers.map((member) => member.x_user_id),
+    ].filter((xId): xId is string => Boolean(xId));
+    const needsIconMap = staticIconXIds.length > 0;
+
+    const iconMapPromise = needsIconMap
+      ? loadPublicXIconMapOptional(staticIconXIds)
+      : null;
+
+    const iconMapPayload = iconMapPromise ? await iconMapPromise : null;
+
+    logPublicRequestMetrics();
+
+    return (
+      <StaticVideoDetailView
+        detail={detail}
+        rawId={rawId}
+        youtubePlaylistId={youtubePlaylistId}
+        relatedSharedStatus="fresh"
+        relatedBlockedIds={EMPTY_RELATED_BLOCKED_IDS}
+        relatedFallbackPool={EMPTY_RELATED_FALLBACK}
+        iconMap={publicXIconEntriesToMap(iconMapPayload)}
+      />
+    );
+  }
+  if (shouldPublicPageShowReflection(staticProbe.state)) {
+    return <PublicReflectionPendingNotice />;
+  }
+  if (shouldPublicPageShowUnavailable(staticProbe.state)) {
+    return <PublicDataUnavailableNotice />;
+  }
+  if (shouldPublicPageNotFound(staticProbe.state)) {
+    notFound();
+  }
+  notFound();
+}
+
+async function filterBlockedVideoEvents(
+  detail: StaticVideoDetail,
+): Promise<StaticVideoDetail> {
+  if (resolvePublicVisibilityGuardModeFromEnv() !== "enforce") {
+    return detail;
+  }
+  const eventIds = new Set([
+    ...detail.eventIds,
+    ...detail.publicEvents.map((event) => event.id),
+  ]);
+  if (eventIds.size === 0) return detail;
+
+  const blockedEventIds = new Set<string>();
+  await Promise.all(
+    [...eventIds].map(async (eventId) => {
+      if (
+        await isPublicEntityVisibilityBlocked({
+          entityType: "event",
+          entityId: eventId,
+        })
+      ) {
+        blockedEventIds.add(eventId);
+      }
+    }),
+  );
+  return filterPublicVideoDetailEvents(detail, blockedEventIds);
+}
+
+function StaticVideoDetailView({
+  detail,
+  rawId,
+  youtubePlaylistId = null,
+  relatedSharedStatus = "unavailable",
+  relatedBlockedIds,
+  relatedFallbackPool,
+  iconMap,
+}: {
+  detail: StaticVideoDetail;
+  rawId: string;
+  youtubePlaylistId?: string | null;
+  relatedSharedStatus?: "fresh" | "stale" | "unavailable";
+  relatedBlockedIds?: ReadonlySet<string>;
+  relatedFallbackPool?: readonly StaticRelatedVideo[];
+  iconMap?: Map<string, PublicXIconEntry>;
+}): React.ReactElement {
+  const vm = buildPublicVideoViewModelFromStatic(detail, {
+    relatedUnavailable: relatedSharedStatus === "unavailable",
+    relatedBlockedIds,
+    relatedFallbackPool,
+    iconMap,
+  });
+  const { video } = vm;
+  if (video.visibility_status !== "public") {
+    notFound();
+  }
+
+  const creatorYoutubeChannelUrl = video.creator_youtube_channel_url ?? null;
+  const creatorId = video.creator_x_user_id ?? "anonymous";
+  const creatorIcon = video.creator_icon_url ?? null;
+  const creatorName = video.creator_display_name?.trim() || "作者未設定";
+  const creatorHref =
+    creatorId !== "anonymous" &&
+    ((video.creator_has_public_profile ?? false) ||
+      hasProjectedPublicProfile({ xUserId: creatorId, iconMap }))
+      ? `/user/${creatorId}`
+      : null;
+  const youtubeVideoId = video.youtube_video_id?.trim() || null;
+  const youtubeId = extractYoutubeId(youtubeVideoId);
+  const primaryEvent = vm.primaryEvent;
+  const youtubePlaylistHref = youtubePlaylistId
+    ? `https://www.youtube.com/playlist?list=${encodeURIComponent(youtubePlaylistId)}`
+    : null;
+  const primaryEventStatus = primaryEvent ? computeEventStatus(primaryEvent) : null;
+  const accentVar = primaryEvent?.accent_color
+    ? buildAccentVars(primaryEvent.accent_color, "dark")
+    : undefined;
+  const videoJsonLd = {
+    "@context": "https://schema.org",
+    "@type": "VideoObject",
+    name: video.title,
+    description: compactText(
+      video.intro_comment ||
+        video.highlights ||
+        video.production_story ||
+        video.closing_comment ||
+        (video.music ? `使用楽曲: ${video.music}` : null),
+    ),
+    url: absoluteUrl(videoPageHref(video)),
+    thumbnailUrl: youtubeId
+      ? [absoluteUrl(youtubeThumbUrl(youtubeId, "maxresdefault"))]
+      : undefined,
+    uploadDate: video.scheduled_time
+      ? new Date(video.scheduled_time * 1000).toISOString()
+      : undefined,
+    embedUrl: youtubeId ? `https://www.youtube.com/embed/${youtubeId}` : undefined,
+    contentUrl: youtubeId ? `https://www.youtube.com/watch?v=${youtubeId}` : undefined,
+    author: {
+      "@type": "Person",
+      name: creatorName,
+      url: creatorHref ? absoluteUrl(creatorHref) : undefined,
+    },
+  };
+
+  const authorBlock = (
+    <span className="fn-vd-author">
+      <UserAvatar
+        iconUrl={creatorIcon}
+        label={creatorName}
+        size={40}
+        useIconFallback
+        className={styles.authorIcon}
+        imageClassName={styles.authorIcon}
+        fallbackClassName={styles.authorIconFb}
+      />
+      <span>
+        <span className={styles.authorName}>{creatorName}</span>
+        <span className={styles.authorMeta}>
+          {creatorId !== "anonymous" ? <span>@{creatorId}</span> : null}
+          {video.scheduled_time ? (
+            <span>公開 {formatUnix(video.scheduled_time, { dateOnly: true })}</span>
+          ) : null}
+        </span>
+      </span>
+    </span>
+  );
+
+  const authorIconLinks: React.ReactNode[] = [];
+  if (creatorHref) {
+    authorIconLinks.push(
+      <Link
+        key="flamenode"
+        href={creatorHref}
+        className="fn-icon-btn"
+        aria-label="FlameNode のプロフィールを開く"
+        title="FlameNode のプロフィール"
+        prefetch={false}
+      >
+        <Icon name="user" size={13} aria-hidden />
+      </Link>,
+    );
+  }
+  if (creatorId && creatorId !== "anonymous") {
+    authorIconLinks.push(
+      <a
+        key="x"
+        href={`https://x.com/${creatorId}`}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="fn-icon-btn"
+        aria-label={`X (@${creatorId}) を開く`}
+        title={`X (@${creatorId})`}
+      >
+        <Icon name="x" size={13} aria-hidden />
+      </a>,
+    );
+  }
+  if (creatorYoutubeChannelUrl) {
+    authorIconLinks.push(
+      <a
+        key="youtube"
+        href={creatorYoutubeChannelUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="fn-icon-btn"
+        aria-label="YouTube チャンネルを開く"
+        title="YouTube チャンネル"
+      >
+        <Icon name="youtube" size={13} aria-hidden />
+      </a>,
+    );
+  }
+  const authorLinkGroup =
+    authorIconLinks.length > 0 ? (
+      <div className={styles.authorLinkGroup} aria-label="投稿者へのリンク">
+        {authorIconLinks}
+      </div>
+    ) : null;
+
+  const currentPath = `/${rawId}`;
+  const loginHref = `/entry?next=${encodeURIComponent(currentPath)}`;
+  const settingsHref = `/dashboard/settings?next=${encodeURIComponent(currentPath)}`;
+  const publicChapters: VideoChapterOverlayEntry[] = vm.publicChapters.map(
+    (chapter) => ({
+      id: chapter.id,
+      chapter_time: chapter.chapter_time,
+      chapter_label: chapter.chapter_label,
+      visibility: "public" as const,
+      note: chapter.note,
+      author_name: chapter.author_name,
+      author_icon: chapter.author_icon,
+    }),
+  );
+
+  return (
+    <div
+      className={`fn-vd fn-public-container fn-page ${styles.page}`}
+      style={accentVar}
+    >
+      <JsonLd data={videoJsonLd} />
+      <div className={styles.layout}>
+        <article className={styles.main}>
+          <div className={styles.heroLayout}>
+            <FixedVideoPlayerFrame
+              className={`${styles.playerPane} ${fixedPlayerStyles.root ?? ""}`.trim()}
+            >
+              {youtubeId ? (
+                <>
+                  <YoutubePlayer youtubeId={youtubeId} title={video.title} />
+                  <VideoViewTracker
+                    videoId={video.id}
+                    youtubeVideoId={youtubeId}
+                    primaryEventId={primaryEvent?.id ?? null}
+                  />
+                </>
+              ) : (
+                <div
+                  className="fn-empty"
+                  style={{ aspectRatio: "16 / 9", display: "grid", placeItems: "center" }}
+                >
+                  <p>YouTube動画は未登録ですが、作品情報を公開しています。</p>
+                </div>
+              )}
+            </FixedVideoPlayerFrame>
+            <div className={styles.infoPane}>
+              <h1 className={styles.title}>{video.title}</h1>
+              <div className={styles.author}>
+                {creatorHref ? (
+                  <Link href={creatorHref} prefetch={false}>
+                    {authorBlock}
+                  </Link>
+                ) : (
+                  authorBlock
+                )}
+                {authorLinkGroup}
+                <div className={styles.authorActions}>
+                  <VideoInteractionActions
+                    videoId={video.id}
+                    currentPath={currentPath}
+                    likeCount={vm.appLikeCount}
+                  />
+                </div>
+              </div>
+
+              {primaryEvent ? (
+                <div
+                  className={styles.eventBox}
+                  style={
+                    primaryEvent.accent_color
+                      ? buildAccentVars(primaryEvent.accent_color, "dark")
+                      : undefined
+                  }
+                >
+                  <span className={styles.eventBoxLabel}>イベント</span>
+                  {primaryEvent.icon_url ? (
+                    /* eslint-disable-next-line @next/next/no-img-element */
+                    <img
+                      src={primaryEvent.icon_url}
+                      alt=""
+                      className={styles.eventBoxIcon}
+                    />
+                  ) : null}
+                  <Link
+                    href={`/event/${primaryEvent.id}`}
+                    className={styles.eventBoxTitle}
+                    prefetch={false}
+                  >
+                    {primaryEvent.title}
+                  </Link>
+                  {primaryEventStatus ? (
+                    <span
+                      className={`fn-badge ${eventStatusBadgeClass(primaryEventStatus)}`}
+                    >
+                      {eventStatusLabel(primaryEventStatus)}
+                    </span>
+                  ) : null}
+                  {isAcceptingEntries(primaryEvent) ? (
+                    <span className="fn-badge fn-badge-soft">受付中</span>
+                  ) : null}
+                  {youtubePlaylistHref ? (
+                    <a
+                      href={youtubePlaylistHref}
+                      className={styles.eventBoxPlaylist}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      YouTube再生リスト
+                    </a>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {vm.publicEvents.length > 1 ? (
+                <div className="fn-vd-event-tags" aria-label="その他の所属イベント">
+                  <span className="fn-vd-event-tags-label">他の所属</span>
+                  {vm.publicEvents
+                    .filter((event) => !primaryEvent || event.id !== primaryEvent.id)
+                    .map((event) => (
+                      <Link
+                        key={event.id}
+                        href={`/event/${event.id}`}
+                        className="fn-badge fn-badge-soft"
+                        prefetch={false}
+                      >
+                        {event.title}
+                      </Link>
+                    ))}
+                </div>
+              ) : null}
+
+              <div className={styles.metaSection}>
+                {video.music ? (
+                  <InlineMetaItem title="楽曲">
+                    {video.music_reference_url ? (
+                      <a
+                        href={video.music_reference_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="fn-vd-meta-link"
+                      >
+                        <span>
+                          {video.music}
+                          {video.credit ? ` / ${video.credit}` : ""}
+                        </span>
+                        <Icon name="external" size={12} aria-hidden />
+                      </a>
+                    ) : (
+                      <>
+                        {video.music}
+                        {video.credit ? ` / ${video.credit}` : ""}
+                      </>
+                    )}
+                  </InlineMetaItem>
+                ) : null}
+                {video.intro_comment ? (
+                  <InlineMetaItem title="紹介コメント">
+                    <IntroCommentBlock text={video.intro_comment} />
+                  </InlineMetaItem>
+                ) : null}
+                {vm.softwareLabel ? (
+                  <InlineMetaItem title="使用ソフト">{vm.softwareLabel}</InlineMetaItem>
+                ) : null}
+                {video.highlights || video.production_story || video.closing_comment ? (
+                  <details className={styles.detailComments}>
+                    <summary>詳細コメント</summary>
+                    <div className={styles.detailCommentsBody}>
+                      {video.highlights ? (
+                        <section>
+                          <h4 className={styles.inlineMetaTitle}>みどころ</h4>
+                          <p style={{ margin: "4px 0 0", lineHeight: 1.7 }}>
+                            {video.highlights}
+                          </p>
+                        </section>
+                      ) : null}
+                      {video.production_story ? (
+                        <section>
+                          <h4 className={styles.inlineMetaTitle}>制作エピソード</h4>
+                          <p className="fn-vd-meta-body">{video.production_story}</p>
+                        </section>
+                      ) : null}
+                      {video.closing_comment ? (
+                        <section>
+                          <h4 className={styles.inlineMetaTitle}>あとがき</h4>
+                          <p style={{ margin: "4px 0 0", lineHeight: 1.7 }}>
+                            {video.closing_comment}
+                          </p>
+                        </section>
+                      ) : null}
+                    </div>
+                  </details>
+                ) : null}
+              </div>
+
+              {vm.publicMembers.length > 0 ? (
+                <section className={`${styles.section} ${styles.membersBlock}`}>
+                  <h2 className={styles.sectionTitle}>
+                    参加メンバー ({vm.publicMembers.length})
+                  </h2>
+
+                  <MemberSection
+                    members={vm.publicMembers.map((member) => ({
+                      id: member.id,
+                      x_user_id: member.x_user_id,
+                      name: member.display_name,
+                      role: member.role_label,
+                      comment: member.comment ?? null,
+                      x_name: member.x_name ?? null,
+                      icon_url: resolveProjectedIcon({
+                        xUserId: member.x_user_id,
+                        iconMap,
+                        legacyIconUrl: member.icon_url ?? null,
+                      }),
+                      has_public_profile:
+                        (member.has_public_profile ?? false) ||
+                        hasProjectedPublicProfile({
+                          xUserId: member.x_user_id,
+                          iconMap,
+                        }),
+                    }))}
+                    memberChapters={vm.memberChapters.map((chapter) => ({
+                      id: chapter.id,
+                      chapter_time: chapter.chapter_time,
+                      chapter_label: chapter.chapter_label,
+                      note: chapter.note,
+                      video_member_id: chapter.video_member_id,
+                    }))}
+                  />
+                </section>
+              ) : null}
+            </div>
+          </div>
+        </article>
+
+        <aside className={styles.sideRail} aria-label="動画補助情報">
+          <VideoViewerUtilityDock
+            videoId={video.id}
+            currentId={rawId}
+            publicChapters={publicChapters}
+            loginHref={loginHref}
+            settingsHref={settingsHref}
+          />
+
+          <section
+            className={styles.relatedRail}
+            aria-labelledby="related-videos-title"
+          >
+            <h3 id="related-videos-title" className={styles.relatedHeading}>
+              関連動画
+            </h3>
+
+            <RelatedList
+              videos={vm.relatedVideos}
+              firstCount={12}
+              unavailable={relatedSharedStatus === "unavailable"}
+            />
+          </section>
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+function RelatedList({
+  videos,
+  firstCount,
+  unavailable,
+}: {
+  videos: VideoCardData[];
+  firstCount: number;
+  unavailable: boolean;
+}): React.ReactElement {
+  return (
+    <div className={styles.relatedList}>
+      {unavailable ? (
+        <p className="fn-empty-message" role="status">
+          関連動画用の共有データを一時的に利用できません。時間をおいて再読み込みしてください。
+        </p>
+      ) : videos.length === 0 ? (
+        <p className="fn-empty-message">関連動画はまだありません。</p>
+      ) : (
+        videos.slice(0, firstCount).map((v) => (
+          <VideoCard key={`${v.id}-related-${firstCount}`} video={v} size="list" />
+        ))
+      )}
+    </div>
+  );
+}
+
+function InlineMetaItem({
+  title,
+  children,
+}: {
+  title: string;
+  children: React.ReactNode;
+}): React.ReactElement {
+  return (
+    <div className={styles.inlineMetaItem}>
+      <h3 className={styles.inlineMetaTitle}>{title}</h3>
+      <div className={styles.inlineMetaBody}>{children}</div>
+    </div>
+  );
+}

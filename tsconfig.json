@@ -1,0 +1,48 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "allowJs": false,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "preserve",
+    "incremental": true,
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ],
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"],
+      "@app/*": ["./app/*"],
+      "@flamenode/db": ["./packages/db/src/schema/index.ts"],
+      "@flamenode/db/*": ["./packages/db/src/*"],
+      "@flamenode/domain": ["./packages/domain/src/index.ts"],
+      "@flamenode/domain/*": ["./packages/domain/src/*"],
+      "@flamenode/server-core": ["./packages/server-core/src/index.ts"],
+      "@flamenode/server-core/*": ["./packages/server-core/src/*"],
+      "#utils/delimited": ["./src/lib/utils/delimited.ts"],
+      "#utils/url": ["./src/lib/utils/url.ts"],
+      "#utils/xid": ["./src/lib/utils/xid.ts"],
+      "#utils/event-status-core": ["./src/lib/utils/eventStatusCore.ts"],
+      "#utils/clipboard-html": ["./src/lib/utils/clipboardHtml.ts"],
+      "#spreadsheet/constants": ["./src/lib/admin/spreadsheet/constants.ts"]
+    },
+    "types": ["@cloudflare/workers-types"]
+  },
+  "include": [
+    "next-env.d.ts",
+    "**/*.ts",
+    "**/*.tsx",
+    ".next/types/**/*.ts"
+  ],
+  "exclude": ["node_modules", "設計", "workers/**/*", "apps/**/*", "packages/**/*"]
+}

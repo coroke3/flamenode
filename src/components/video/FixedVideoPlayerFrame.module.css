@@ -1,0 +1,41 @@
+﻿.fn-mobile-player-spacer {
+  display: none;
+}
+
+.root {
+  /* geometry vars are set by useMobileVideoGeometry */
+}
+
+@media (max-width: 900px) {
+  .fn-mobile-player-spacer {
+    display: block;
+    height: var(--fn-mobile-player-height, 56.25vw);
+  }
+
+  .root {
+    position: fixed;
+    top: var(--fn-header-bottom, var(--header-h, 56px));
+    left: var(--fn-mobile-player-left, 0px);
+    right: auto;
+    z-index: 40;
+    width: var(--fn-mobile-player-width, 100%);
+    height: var(--fn-mobile-player-height, 56.25vw);
+    max-width: 100%;
+    margin: 0;
+    aspect-ratio: 16 / 9;
+    overflow: hidden;
+    transform: none;
+  }
+
+  .root[data-fullscreen="true"] {
+    inset: 0;
+    top: 0;
+    width: auto;
+    height: auto;
+    max-width: none;
+    aspect-ratio: auto;
+    overflow: visible;
+    transform: none;
+    z-index: 1000;
+  }
+}

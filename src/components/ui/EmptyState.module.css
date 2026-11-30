@@ -1,0 +1,78 @@
+.empty {
+  display: grid;
+  justify-items: center;
+  min-height: 160px;
+  padding: clamp(22px, 3vw, 32px);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  text-align: center;
+}
+
+:global([data-fn-surface="public"]) .empty {
+  border: 0;
+  border-radius: var(--r-card);
+}
+
+.icon {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+}
+
+.title {
+  margin: 14px 0 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.description {
+  max-width: 520px;
+  margin: 8px 0 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+  margin-top: 16px;
+}
+
+.tone-neutral .icon {
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+}
+
+.tone-success .icon {
+  color: var(--ok);
+  background: var(--success-soft);
+}
+
+.tone-success {
+  border-color: var(--success-border);
+}
+
+.tone-warning .icon {
+  color: var(--warn, var(--accent-warning));
+  background: var(--warn-soft, var(--accent-warning-soft));
+}
+
+.tone-warning {
+  border-color: color-mix(in srgb, var(--warn) 28%, var(--border-subtle));
+}
+
+.tone-danger .icon {
+  color: var(--danger, var(--accent-danger));
+  background: var(--accent-danger-soft);
+}
+
+.tone-danger {
+  border-color: color-mix(in srgb, var(--danger) 24%, var(--border-subtle));
+}

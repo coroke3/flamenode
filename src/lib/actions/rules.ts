@@ -1,0 +1,271 @@
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { unstable_rethrow } from "next/navigation";
+import { and, eq, gt } from "drizzle-orm";
+import { termsVersions, users } from "@/lib/db/schema";
+import { requireAdminWrite } from "@/lib/auth/writeGuard";
+import { expectedRowCondition } from "@/lib/audit/adapters";
+import { mutateWithAudit } from "@/lib/audit/mutate";
+import { buildStaticRebuildQueueBatch } from "@/lib/staticRebuild/enqueue";
+import {
+  markPendingPublicReflection,
+  type PendingPublicReflection,
+} from "@/lib/staticRebuild/publicReflectionNotice";
+import { generateId } from "@/lib/utils/id";
+import {
+  getLatestPublishedMajorTerms,
+  termsReacceptRequiredCondition,
+} from "@/lib/terms/reaccept";
+import { runPostCommitBestEffort } from "@/lib/audit/postCommit";
+import {
+  decideTermsPublish,
+  nextTermsPublishedAt,
+  parseTermsDraftInput,
+  parseTermsReacceptBroadcastInput,
+} from "@flamenode/domain/admin";
+import { createTraceId } from "@/lib/observability/flowTrace";
+
+export interface RulesResult extends PendingPublicReflection {
+  ok: boolean;
+  message?: string;
+  id?: string;
+}
+export interface RulesBroadcastResult extends RulesResult { enqueued?: number; cursor?: string; warning?: string }
+
+const TERMS_REACCEPT_BATCH_SIZE = 30;
+type TermsRow = typeof termsVersions.$inferSelect;
+
+function snapshot(row: object): Record<string, unknown> { return { ...row }; }
+function mutationError(error: unknown): RulesResult {
+  unstable_rethrow(error);
+  console.error("[rules] atomic mutation failed", error);
+  return { ok: false, message: "更新が競合したか、監査記録に失敗しました。再読み込みしてお試しください。" };
+}
+
+async function runRulesPostCommit(
+  flow: string,
+  tasks: Array<{ name: string; run: () => void | Promise<void> }>,
+): Promise<void> {
+  await runPostCommitBestEffort(
+    { flow, traceId: createTraceId() },
+    tasks.map((task) => ({
+      name: task.name,
+      run: async () => { await task.run(); },
+    })),
+  );
+}
+
+export async function createTermsVersion(formData: FormData): Promise<RulesResult> {
+  const guard = await requireAdminWrite("admin_terms_create");
+  if (!guard.ok) return { ok: false, message: guard.message };
+  const parsed = parseTermsDraftInput(Object.fromEntries(formData));
+  if (!parsed.ok) return parsed;
+  const d = parsed.draft;
+  const id = d.id?.trim() || generateId("tv");
+  const { db } = guard;
+  const now = Math.floor(Date.now() / 1000);
+  const after: TermsRow = {
+    id, version_label: d.version_label, body_markdown: d.body_markdown,
+    status: "draft", severity: d.severity, published_at: null,
+    created_by_user_id: guard.user.id, created_at: now, updated_at: now,
+  };
+  try {
+    await mutateWithAudit(db, {
+      mutationStatements: [db.insert(termsVersions).values(after)],
+      expectedMutationChanges: 1,
+      audits: [{ table_name: "terms_versions", target_id: id, operation: "CREATE", after: snapshot(after), actor_user_id: guard.user.id, retention_class: "long_audit", context: "admin_terms_create", strict: true }],
+    });
+  } catch (error) { return mutationError(error); }
+  await runRulesPostCommit("rules.create", [
+    { name: "revalidate", run: () => { revalidatePath("/admin/rules"); } },
+  ]);
+  return { ok: true, id };
+}
+
+export async function updateTermsVersion(formData: FormData): Promise<RulesResult> {
+  const guard = await requireAdminWrite("admin_terms_update");
+  if (!guard.ok) return { ok: false, message: guard.message };
+  const parsed = parseTermsDraftInput(Object.fromEntries(formData));
+  if (!parsed.ok) return parsed;
+  const d = parsed.draft;
+  if (!d.id) return { ok: false, message: "id が必要です。" };
+  const { db } = guard;
+  const before = (await db.select().from(termsVersions).where(eq(termsVersions.id, d.id)).limit(1))[0];
+  if (!before) return { ok: false, message: "対象が見つかりません。" };
+  if (before.status !== "draft") return { ok: false, message: "下書き状態のバージョンのみ編集できます。" };
+  const patch = { version_label: d.version_label, body_markdown: d.body_markdown, severity: d.severity, updated_at: Math.floor(Date.now() / 1000) };
+  const after = { ...before, ...patch };
+  try {
+    await mutateWithAudit(db, {
+      mutationStatements: [db.update(termsVersions).set(patch).where(and(eq(termsVersions.id, d.id), expectedRowCondition({ expectedCurrent: snapshot(before) }))!)],
+      expectedMutationChanges: 1,
+      audits: [{ table_name: "terms_versions", target_id: d.id, operation: "UPDATE", before: snapshot(before), after: snapshot(after), actor_user_id: guard.user.id, retention_class: "long_audit", context: "admin_terms_update", strict: true }],
+    });
+  } catch (error) { return mutationError(error); }
+  await runRulesPostCommit("rules.update", [
+    {
+      name: "revalidate",
+      run: () => {
+        revalidatePath("/admin/rules");
+        revalidatePath(`/admin/rules/${d.id}/edit`);
+        revalidatePath("/rules");
+      },
+    },
+  ]);
+  return { ok: true, id: d.id };
+}
+
+export async function publishTermsVersion(formData: FormData): Promise<RulesResult> {
+  const guard = await requireAdminWrite("admin_terms_publish");
+  if (!guard.ok) return { ok: false, message: guard.message };
+  const id = String(formData.get("id") ?? "").trim();
+  if (!id) return { ok: false, message: "id が必要です。" };
+  const { db } = guard;
+  const target = (await db.select().from(termsVersions).where(eq(termsVersions.id, id)).limit(1))[0];
+  if (!target) return { ok: false, message: "対象が見つかりません。" };
+  const decision = decideTermsPublish(target.status);
+  if (decision.kind === "rejected") return { ok: false, message: decision.message };
+  if (decision.kind === "already_published") return { ok: true, id };
+  const published = await db.select().from(termsVersions).where(eq(termsVersions.status, "published")).limit(2);
+  if (published.length > 1) return { ok: false, message: "公開中の規約が複数存在するため処理を停止しました。" };
+  const current = published[0];
+  const now = nextTermsPublishedAt(Math.floor(Date.now() / 1000), current?.published_at);
+  const statements = [];
+  const expected: number[] = [];
+  const audits = [];
+  if (current) {
+    const after = { ...current, status: "archived" as const, updated_at: now };
+    statements.push(db.update(termsVersions).set({ status: "archived", updated_at: now }).where(and(eq(termsVersions.id, current.id), expectedRowCondition({ expectedCurrent: snapshot(current) }))!));
+    expected.push(1);
+    audits.push({ table_name: "terms_versions", target_id: current.id, operation: "UPDATE" as const, before: snapshot(current), after: snapshot(after), actor_user_id: guard.user.id, retention_class: "long_audit" as const, context: "admin_terms_publish", reason: "新しい規約公開に伴う旧版アーカイブ", strict: true });
+  }
+  const targetAfter = { ...target, status: "published" as const, published_at: now, updated_at: now };
+  statements.push(db.update(termsVersions).set({ status: "published", published_at: now, updated_at: now }).where(and(eq(termsVersions.id, target.id), expectedRowCondition({ expectedCurrent: snapshot(target) }))!));
+  expected.push(1);
+  audits.push({ table_name: "terms_versions", target_id: target.id, operation: "UPDATE" as const, before: snapshot(target), after: snapshot(targetAfter), actor_user_id: guard.user.id, retention_class: "long_audit" as const, context: "admin_terms_publish", reason: "規約版の公開", strict: true });
+  let queue: Awaited<ReturnType<typeof buildStaticRebuildQueueBatch>>;
+  try {
+    queue = await buildStaticRebuildQueueBatch(db, [{
+      targetType: "rules",
+      targetId: "global",
+      reason: "admin_terms_publish",
+      priority: "high",
+      requestedByUserId: guard.user.id,
+    }]);
+    await mutateWithAudit(db, {
+      mutationStatements: [...statements, ...queue.statements],
+      expectedMutationChanges: [...expected, ...queue.expectedChanges],
+      audits,
+      staticRebuildWakeSource: queue.statements.length > 0 ? "admin" : undefined,
+    });
+  } catch (error) { return mutationError(error); }
+  await runRulesPostCommit("rules.publish", [
+    {
+      name: "revalidate",
+      run: () => {
+        revalidatePath("/admin/rules");
+        revalidatePath("/rules");
+      },
+    },
+  ]);
+  return markPendingPublicReflection({ ok: true, id }, true);
+}
+
+export async function broadcastTermsReaccept(formData: FormData): Promise<RulesBroadcastResult> {
+  const guard = await requireAdminWrite("admin_terms_broadcast");
+  if (!guard.ok) return { ok: false, message: guard.message };
+  const input = parseTermsReacceptBroadcastInput({
+    termsId: formData.get("terms_id"),
+    confirm: formData.get("confirm"),
+    cursor: formData.get("cursor"),
+    content: formData.get("content"),
+  });
+  if (!input.ok) return input;
+  const { termsId, cursor, content } = input;
+  const { db } = guard;
+  const target = (await db.select().from(termsVersions).where(eq(termsVersions.id, termsId)).limit(1))[0];
+  if (!target || target.status !== "published") return { ok: false, message: "公開中の規約だけ通知できます。" };
+  const requiredMajor = await getLatestPublishedMajorTerms(db);
+  if (!requiredMajor) return { ok: true, message: "再同意が必要なmajor規約はありません。", enqueued: 0, cursor };
+  const rows = await db.select({ user_id: users.id }).from(users).where(and(
+    termsReacceptRequiredCondition(requiredMajor),
+    eq(users.is_notification_enabled, 1),
+    cursor ? gt(users.id, cursor) : undefined,
+  )!).orderBy(users.id).limit(TERMS_REACCEPT_BATCH_SIZE + 1);
+  const targets = rows.slice(0, TERMS_REACCEPT_BATCH_SIZE);
+  if (targets.length === 0) return { ok: true, message: "対象がありません。", enqueued: 0, cursor };
+  // Discord DM の terms_reaccept_required は送らない。サイト上の再同意案内は維持する。
+  const now = Math.floor(Date.now() / 1000);
+  const after = { ...target, updated_at: now };
+  const noteSuffix = content ? ` note=${content.slice(0, 80)}` : "";
+  try {
+    await mutateWithAudit(db, {
+      mutationStatements: [
+        db.update(termsVersions).set({ updated_at: now }).where(and(eq(termsVersions.id, termsId), expectedRowCondition({ expectedCurrent: snapshot(target) }))!),
+      ],
+      expectedMutationChanges: [1],
+      audits: [{ table_name: "terms_versions", target_id: termsId, operation: "UPDATE", before: snapshot(target), after: snapshot(after), actor_user_id: guard.user.id, retention_class: "long_audit", context: "admin_terms_broadcast", reason: `再同意案内（DMなし） batch cursor=${cursor} targets=${targets.length}${noteSuffix}`, strict: true }],
+    });
+  } catch (error) { return mutationError(error); }
+  const nextCursor = targets.at(-1)?.user_id ?? cursor;
+  await runRulesPostCommit("rules.broadcast", [
+    {
+      name: "revalidate",
+      run: () => {
+        revalidatePath("/admin/rules");
+        revalidatePath("/rules");
+        revalidatePath("/onboarding");
+      },
+    },
+  ]);
+  return {
+    ok: true,
+    message: "Discord DM は送信しません。対象ユーザーにはサイト上の再同意案内が表示されます。",
+    enqueued: 0,
+    cursor: nextCursor,
+  };
+}
+
+export async function archiveTermsVersion(formData: FormData): Promise<RulesResult> {
+  const guard = await requireAdminWrite("admin_terms_archive");
+  if (!guard.ok) return { ok: false, message: guard.message };
+  const id = String(formData.get("id") ?? "").trim();
+  if (!id) return { ok: false, message: "id が必要です。" };
+  const { db } = guard;
+  const before = (await db.select().from(termsVersions).where(eq(termsVersions.id, id)).limit(1))[0];
+  if (!before) return { ok: false, message: "対象が見つかりません。" };
+  const after = { ...before, status: "archived" as const, updated_at: Math.floor(Date.now() / 1000) };
+  let queue: Awaited<ReturnType<typeof buildStaticRebuildQueueBatch>> | null = null;
+  try {
+    if (before.status === "published") {
+      queue = await buildStaticRebuildQueueBatch(db, [{
+        targetType: "rules",
+        targetId: "global",
+        reason: "admin_terms_archive",
+        priority: "high",
+        requestedByUserId: guard.user.id,
+      }]);
+    }
+    const mutationStatements = [
+      db.update(termsVersions).set({ status: after.status, updated_at: after.updated_at }).where(and(eq(termsVersions.id, id), expectedRowCondition({ expectedCurrent: snapshot(before) }))!),
+      ...(queue?.statements ?? []),
+    ];
+    await mutateWithAudit(db, {
+      mutationStatements,
+      expectedMutationChanges: [1, ...(queue?.expectedChanges ?? [])],
+      audits: [{ table_name: "terms_versions", target_id: id, operation: "UPDATE", before: snapshot(before), after: snapshot(after), actor_user_id: guard.user.id, retention_class: "long_audit", context: "admin_terms_archive", reason: "規約版のアーカイブ", strict: true }],
+      staticRebuildWakeSource: queue?.statements.length ? "admin" : undefined,
+    });
+  } catch (error) { return mutationError(error); }
+  await runRulesPostCommit("rules.archive", [
+    {
+      name: "revalidate",
+      run: () => {
+        revalidatePath("/admin/rules");
+        revalidatePath("/rules");
+      },
+    },
+  ]);
+  return markPendingPublicReflection({ ok: true, id }, before.status === "published");
+}

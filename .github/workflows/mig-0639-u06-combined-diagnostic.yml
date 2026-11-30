@@ -1,0 +1,64 @@
+name: MIG-0639 U06 combined-source Workerd diagnostic
+
+on:
+  push:
+    branches:
+      - validation/mig-0639-u06-combined
+
+permissions:
+  contents: read
+
+jobs:
+  combined-u06-workerd-diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Build required workspaces
+        run: |
+          npm run build --workspace=@flamenode/contracts
+          npm run build --workspace=@flamenode/domain
+          npm run build --workspace=@flamenode/api
+      - name: Run complete combined benchmark harness regression suite
+        run: node --test scripts/benchmark-api-cpu.test.mjs
+      - name: Record diagnostic-only provenance
+        run: |
+          {
+            echo "branch: validation/mig-0639-u06-combined"
+            echo "route_source: PR #505 HEAD 5643a1fd21c0462460d9ff60477a4cf6f577be1f"
+            echo "harness_source: PR #456 HEAD 95c3da2e78fcadf9d79e1a0176cc98a15e0f78b4"
+            echo "node: $(node -v)"
+            echo "wrangler: $(npx wrangler --version)"
+            echo "commit: $(git rev-parse HEAD)"
+            echo "uname: $(uname -a)"
+            echo "evidence_classification: DIAGNOSTIC_ONLY"
+            echo "acceptance: NOT_VALID_FOR_S2_S3_S4"
+            echo "reason: ubuntu-latest hosted runner is not the eligible quiet Linux host required by MIG-0639"
+          } | tee "$RUNNER_TEMP/api-cpu-benchmark-env.txt"
+      - name: Run combined U06 Workerd scenarios (local D1 replay only)
+        run: |
+          node scripts/benchmark-api-cpu.mjs \
+            --mode wrangler \
+            --d1 replay \
+            --samples 50 \
+            --warmup 10 \
+            --cold-samples 50 \
+            --only "MIG-0626-U06-LIKE-COUNT-DRIFT,MIG-0626-U06-NOTIFICATION-FAILED-VOLUME,MIG-0626-U06-RESERVATION-GROUP-USER-MIX,BASELINE" \
+            --out "$RUNNER_TEMP/api-cpu-benchmark.json"
+      - name: Upload diagnostic artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mig-0639-u06-combined-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/api-cpu-benchmark.json
+            ${{ runner.temp }}/api-cpu-benchmark-env.txt
+          if-no-files-found: warn

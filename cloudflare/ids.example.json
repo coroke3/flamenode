@@ -1,0 +1,9 @@
+{
+  "$comment": "Example names only. Do not copy this file to ids.json or store production IDs in the repository. Configure these as Cloudflare Workers Builds variables.",
+  "NODE_VERSION": "22",
+  "SKIP_DEPENDENCY_INSTALL": "true",
+  "CLOUDFLARE_ACCOUNT_ID": "00000000000000000000000000000000",
+  "CF_D1_DATABASE_ID": "00000000-0000-0000-0000-000000000000",
+  "CF_KV_NAMESPACE_ID": "00000000000000000000000000000000",
+  "CF_R2_BUCKET_NAME": "flamenode-storage"
+}
