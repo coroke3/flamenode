@@ -301,6 +301,72 @@ test("MIG-0733 U01: no payload GET before clicking the diff; close aborts in-fli
   }
 });
 
+test("MIG-0733 U01: open list diff pins row/API/opening and payload lengths before rendering",async()=>{
+  const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit"});
+  const globals=Object.fromEntries(["window","document","navigator","HTMLElement","Node","MouseEvent"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT=true;
+  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  let root,target;
+  try{
+    for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
+    target=document.createElement("div");document.body.append(target);root=createRoot(target);
+    const pending=[],frames=[];
+    const makeApi=()=>({payload:async(id,field,signal,expected)=>new Promise(resolve=>pending.push({id,field,signal,expected,resolve}))});
+    const firstApi=makeApi(),secondApi=makeApi();
+    const first={...sample,rows:[row({target_id:"target-first",payload:{before:7,after:null,inverse:null}})]};
+    const second={...sample,rows:[row({target_id:"target-second",payload:{before:7,after:0,inverse:null}})]};
+    function Probe({data,api}){
+      React.useLayoutEffect(()=>{frames.push(target.textContent);});
+      return React.createElement(AuditListContent,{query:parseAuditListQuery(""),state:{status:"ok",data},api});
+    }
+    const render=async(data,api)=>React.act(async()=>root.render(React.createElement(Probe,{data,api})));
+    const click=async(label)=>React.act(async()=>[...target.querySelectorAll("button")].find(x=>x.textContent===label).click());
+    const finish=async(index,data)=>React.act(async()=>pending[index].resolve({status:"ok",data}));
+    await render(first,firstApi);
+    assert.equal(pending.length,0);
+    await click("差分");
+    assert.equal(pending.length,1,"SQL NULL is not fetched");
+    assert.equal(pending[0].expected,7);
+    await finish(0,'"first"');
+    assert.match(target.textContent,/"first"/);
+    frames.length=0;
+    await render(second,firstApi);
+    assert.equal(pending.length,3);
+    assert.ok(pending[0].signal.aborted);
+    assert.deepEqual(pending.slice(1,3).map(x=>[x.field,x.expected]),[["before",7],["after",0]]);
+    assert.ok(frames.length>0);
+    for(const frame of frames)assert.doesNotMatch(frame,/"first"/);
+    assert.match(target.textContent,/差分を読み込み中/);
+    await finish(1,'"other"');await finish(2,"");
+    assert.match(target.textContent,/"other"/);
+    frames.length=0;
+    await render(second,secondApi);
+    assert.equal(pending.length,5);
+    assert.ok(pending[1].signal.aborted&&pending[2].signal.aborted);
+    for(const frame of frames)assert.doesNotMatch(frame,/"other"/);
+    await finish(3,null);await finish(4,"");
+    assert.match(target.textContent,/差分の取得に失敗しました/);
+    assert.doesNotMatch(target.textContent,/"other"/);
+    await click("閉じる");await click("差分");
+    assert.equal(pending.length,7);
+    assert.match(target.textContent,/差分を読み込み中/);
+    await click("閉じる");await click("差分");
+    assert.equal(pending.length,9);
+    assert.ok(pending[5].signal.aborted&&pending[6].signal.aborted);
+    await finish(5,'"stale"');await finish(6,"");
+    assert.doesNotMatch(target.textContent,/"stale"/);
+    assert.match(target.textContent,/差分を読み込み中/);
+    await finish(7,'"fresh"');await finish(8,"");
+    assert.match(target.textContent,/"fresh"/);
+    assert.ok(pending.every(x=>x.id==="aud-1"));
+  }finally{
+    if(root)await React.act(async()=>root.unmount());
+    target?.remove();
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
+});
+
 const settingsFixture={
   normal_retention_days:30,restorable_retention_days:90,long_audit_retention_days:365,
   max_payload_bytes:120000,compact_after_days:7,

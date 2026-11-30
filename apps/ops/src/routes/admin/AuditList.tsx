@@ -201,27 +201,41 @@ function AuditSummary({ row, api }: { row: AuditRow; api: AuditAuditApi }): Reac
       ? <AuditDiff row={row} api={api} /> : null}
   </div>;
 }
+type AuditDiffOpening = { readonly opened: true };
+type AuditDiffResult = {status:"unavailable"} | {status:"ok"; before:string|null; after:string|null};
+type AuditDiffReceipt = {
+  opening: AuditDiffOpening; row: AuditRow; api: AuditAuditApi; result: AuditDiffResult;
+};
 export function AuditDiff({ row, api }: { row: AuditRow; api: AuditAuditApi }): React.ReactElement {
-  const [open, setOpen] = React.useState(false);
-  const [state, setState] = React.useState<{status:"loading"} | {status:"unavailable"} |
-    {status:"ok"; before: string|null; after: string|null}>({status:"loading"});
+  const [opening,setOpening] = React.useState<AuditDiffOpening|null>(null);
+  const [receipt,setReceipt] = React.useState<AuditDiffReceipt|null>(null);
+  const open = opening !== null;
+  // Suppress completed previews on the first committed frame of a new row,
+  // API or opening, before passive effect cleanup and the next request.
+  const state = opening && receipt?.opening===opening && receipt.row===row && receipt.api===api
+    ? receipt.result : {status:"loading" as const};
   React.useEffect(() => {
-    if (!open) return;
+    if (!opening) return;
     const controller = new AbortController();
-    setState({status:"loading"});
-    void Promise.all([
-      api.payload(row.id,"before",controller.signal),
-      api.payload(row.id,"after",controller.signal),
-    ]).then(([before,after]) => {
-      if (controller.signal.aborted) return;
-      if (before.status !== "ok" || after.status !== "ok") setState({status:"unavailable"});
-      else setState({status:"ok",before:before.data,after:after.data});
-    }).catch(() => {if (!controller.signal.aborted) setState({status:"unavailable"});});
+    setReceipt(null);
+    const finish = (result: AuditDiffResult) => {
+      if (!controller.signal.aborted) setReceipt({opening,row,api,result});
+    };
+    const read = async (field: "before"|"after"): Promise<OpsResult<string|null>> => {
+      const expectedTotal = row.payload[field];
+      if (expectedTotal===null) return {status:"ok",data:null};
+      const fetched = await api.payload(row.id,field,controller.signal,expectedTotal);
+      return fetched.status==="ok" && fetched.data===null ? {status:"unavailable"} : fetched;
+    };
+    void Promise.all([read("before"),read("after")]).then(([before,after]) => {
+      if (before.status !== "ok" || after.status !== "ok") finish({status:"unavailable"});
+      else finish({status:"ok",before:before.data,after:after.data});
+    }).catch(() => finish({status:"unavailable"}));
     return () => controller.abort();
-  }, [open,row.id,api]);
+  }, [opening,row,api]);
   return <>
     <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" aria-expanded={open}
-      onClick={() => setOpen(value => !value)}>{open ? "閉じる" : "差分"}</button>
+      onClick={() => setOpening(value => value ? null : {opened:true})}>{open ? "閉じる" : "差分"}</button>
     {open && <div className="fn-panel" role="region" aria-label="変更差分">
       {state.status === "loading" ? <p role="status">差分を読み込み中...</p>
         : state.status === "unavailable" ? <p role="alert">差分の取得に失敗しました。</p>
