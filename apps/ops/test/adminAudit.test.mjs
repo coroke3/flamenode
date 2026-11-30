@@ -362,6 +362,57 @@ test("MIG-0733 U01: restore status badges preserve CURRENT row visibility in all
   assert.equal(calls,0,"rendering status must not fetch payloads or list data");
 });
 
+test("MIG-0733 U01: list diff summaries match CURRENT across table, timeline and cards",()=>{
+  const rows=[
+    row({id:"update-many",operation:"UPDATE",changed_keys_json:'["zeta","alpha","beta","gamma","delta","epsilon","theta"]',
+      payload:{before:12,after:14,inverse:null}}),
+    row({id:"update-empty",operation:"UPDATE",changed_keys_json:null,payload:{before:8,after:8,inverse:null}}),
+    row({id:"update-null",operation:"UPDATE",changed_keys_json:'["title"]',payload:{before:null,after:null,inverse:null}}),
+    row({id:"create-summary",operation:"CREATE",changed_keys_json:'["title"]',payload:{before:null,after:12,inverse:null}}),
+    row({id:"delete-summary",operation:"DELETE",changed_keys_json:'["title"]',payload:{before:12,after:null,inverse:null}}),
+    row({id:"restore-summary",operation:"RESTORE",context:"手動復元",changed_keys_json:'["title"]',
+      payload:{before:12,after:12,inverse:null}}),
+    row({id:"system-summary",operation:"SYSTEM",context:null,changed_keys_json:'["title"]',
+      payload:{before:12,after:12,inverse:null}}),
+  ];
+  let payloadCalls=0;
+  const api={list:async()=>({status:"unavailable"}),payload:async()=>{payloadCalls++;return {status:"unavailable"};}};
+  for(const view of ["table","timeline","cards"]){
+    const html=renderToStaticMarkup(React.createElement(AuditListContent,{
+      query:parseAuditListQuery("?view="+view),
+      state:{status:"ok",data:{...sample,rows}},api,
+    }));
+    const dom=new JSDOM(html);
+    try{
+      const document=dom.window.document;
+      const itemFor=(id)=>{
+        const link=document.querySelector('a[href="/admin/audit/'+id+'"]');
+        assert.ok(link,view+" missing detail link "+id);
+        const item=link.closest(view==="table"?"tr":"article");
+        assert.ok(item,view+" missing row "+id);
+        return item;
+      };
+      const changed=itemFor("update-many");
+      assert.match(changed.textContent,/7 キー変更/);
+      assert.match(changed.textContent,/alpha, beta, delta, epsilon, gamma, theta ほか 1 件/);
+      assert.equal(changed.querySelectorAll("button").length,1,view+" changed UPDATE exposes one lazy diff");
+      for(const id of ["update-empty","update-null"]){
+        const item=itemFor(id);
+        assert.match(item.textContent,/変更なし/,view+" "+id);
+        assert.doesNotMatch(item.textContent,/0 キー変更/);
+        assert.equal(item.querySelectorAll("button").length,0,view+" "+id+" has no diff button");
+      }
+      for(const [id,label] of [["create-summary","新規作成"],["delete-summary","削除"],
+        ["restore-summary","手動復元"],["system-summary","SYSTEM"]]){
+        const item=itemFor(id);
+        assert.ok(item.textContent.includes(label),view+" "+id+" summary");
+        assert.equal(item.querySelectorAll("button").length,0,view+" "+id+" has no diff button");
+      }
+    }finally{dom.window.close();}
+  }
+  assert.equal(payloadCalls,0,"rendering summaries never fetches payload bodies");
+});
+
 test("MIG-0733 U01: no payload GET before clicking the diff; close aborts in-flight reads",async()=>{
   const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit"});
   const previous={};

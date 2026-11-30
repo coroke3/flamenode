@@ -206,14 +206,22 @@ function ActorLabel({ row, operators }: { row: AuditRow; operators: Map<string,O
   </span>;
 }
 function AuditSummary({ row, api }: { row: AuditRow; api: AuditAuditApi }): React.ReactElement {
-  const keys = parseChangedKeys(row.changed_keys_json);
   if (row.operation === "CREATE") return <span>新規作成</span>;
   if (row.operation === "DELETE") return <span>削除</span>;
-  return <div>{row.operation === "UPDATE" ? keys.length + " キー変更" : row.operation}
-    {keys.length > 0 && <code> {keys.slice(0,6).join(", ")}{keys.length>6 ? " ほか " + (keys.length-6) + " 件" : ""}</code>}
-    {row.payload.before !== null || row.payload.after !== null
-      ? <AuditDiff row={row} api={api} /> : null}
-  </div>;
+  if (row.operation === "UPDATE") {
+    // The list DTO carries payload character lengths, not the bodies. CURRENT
+    // treats empty strings like NULL; only trust changed_keys_json when at
+    // least one non-empty payload exists. Sort like parseAuditDiff's key union.
+    const hasPayload = (row.payload.before ?? 0) > 0 || (row.payload.after ?? 0) > 0;
+    const keys = hasPayload ? [...new Set(parseChangedKeys(row.changed_keys_json))].sort() : [];
+    if (keys.length === 0) return <span className="fn-muted">変更なし</span>;
+    return <div>
+      <span className="fn-badge fn-badge-soft">{keys.length} キー変更</span>
+      <code> {keys.slice(0,6).join(", ")}{keys.length>6 ? " ほか " + (keys.length-6) + " 件" : ""}</code>
+      <AuditDiff row={row} api={api}/>
+    </div>;
+  }
+  return <span>{row.context ?? row.operation}</span>;
 }
 type AuditDiffOpening = { readonly opened: true };
 type AuditDiffResult = {status:"unavailable"} | {status:"ok"; before:string|null; after:string|null};
