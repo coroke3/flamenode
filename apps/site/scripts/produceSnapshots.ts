@@ -39,7 +39,7 @@ import {
 } from "../src/lib/publicDataLoader.ts";
 import { eventReleaseObjectKey } from "../../../src/lib/publicData/staticEventDetailCore.ts";
 import { mirrorTables } from "./mirrorTables.ts";
-import { isFixedSnapshotRead } from "./snapshotReadPolicy.ts";
+import { isFixedSnapshotRead, PUBLIC_BUILD_GENERATION_SQL } from "./snapshotReadPolicy.ts";
 import { D1_HTTP_ENV, MAX_D1_HTTP_STATEMENTS_OVERRIDE, isReadOnlyStatement, openD1HttpReader } from "./readPublicData.ts";
 import { DEFAULT_R2_BUILD_BUCKET, readR2Json } from "./readR2Object.ts";
 
@@ -344,6 +344,28 @@ async function allRows(db: D1Like, sql: string, ...values: unknown[]): Promise<R
   return (await stmt.all()).results ?? [];
 }
 
+/** Parse the single-row MIG-0516 source-generation receipt without lossy Number coercion. */
+export function parsePublicBuildGenerationReceipt(rows: unknown): string {
+  const row = Array.isArray(rows) && rows.length === 1 && Object.hasOwn(rows, 0)
+    ? rows[0]
+    : undefined;
+  if (!row || typeof row !== "object" || Array.isArray(row) ||
+      Object.keys(row).length !== 1 || !Object.hasOwn(row, "generation")) {
+    throw new Error("snapshot producer: invalid public build generation receipt");
+  }
+  const generation = (row as Record<string, unknown>).generation;
+  if (typeof generation !== "string" || generation.length > 19 ||
+      !/^(?:0|[1-9][0-9]*)$/.test(generation) ||
+      BigInt(generation) > 9223372036854775807n) {
+    throw new Error("snapshot producer: invalid public build generation receipt");
+  }
+  return generation;
+}
+
+async function readPublicBuildGeneration(db: D1Like): Promise<string> {
+  return parsePublicBuildGenerationReceipt(await allRows(db, PUBLIC_BUILD_GENERATION_SQL));
+}
+
 /** Enumerate the bounded raw inventory before filtering legacy route-unsafe IDs. */
 export async function readPublicVideoIds(db: D1Like): Promise<string[]> {
   const rows = await allRows(db,
@@ -403,6 +425,10 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     throw new RangeError(`batched snapshot statement budget must be an integer from 1 to ${DEFAULT_MAX_REMOTE_STATEMENTS}`);
   }
   const remote = batched ? limitedDb(input.db, counter, maxRemote, isFixedSnapshotRead) : countingDb(input.db, counter);
+  // Bracket every batched source capture with the MIG-0516 marker. This detects
+  // only source mutations whose transaction advances requested_at; it is not
+  // an atomic D1 snapshot or a substitute for the final visibility inventories.
+  const sourceGenerationAtStart = batched ? await readPublicBuildGeneration(remote) : null;
   const generatorDb = batched ? overlayDb(remote, input.scratch ?? (await openMigratedScratch())) : remote;
   const { env, objects } = captureEnv(generatorDb);
   const realNow = Date.now;
@@ -572,6 +598,12 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
       throw new Error("snapshot producer: hidden video inventory exceeds 5000 rows");
     }
     const hiddenVideos = hiddenVideoRows.map((row) => String(row.id)).filter((id) => VIDEO_ID_PATTERN.test(id));
+    if (batched) {
+      const sourceGenerationAtEnd = await readPublicBuildGeneration(remote);
+      if (sourceGenerationAtEnd !== sourceGenerationAtStart) {
+        throw new Error("snapshot producer: public source generation changed during capture");
+      }
+    }
     const blockedKeys = [
       ...blocked.map((id) => userProfileSnapshotKey(id)),
       ...hiddenEvents.flatMap((id) => [eventDetailKey(id), eventReleaseKey(id)]),

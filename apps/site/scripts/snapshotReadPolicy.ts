@@ -10,7 +10,12 @@
 type Kind = "none" | "time" | "timePair" | "cutoff" | "pvsf" | "inventory" | "visibilityInventory" |
   "hero" | "creator" | "rankedCreator" | "fence" | "approval" | "mirrorFirst" | "mirrorNext";
 type Rule = { arity: number; kind: Kind };
+
+export const PUBLIC_BUILD_GENERATION_SQL =
+  "SELECT CAST(requested_at AS TEXT) AS generation FROM public_build_state WHERE id = 1";
 const fixed: readonly [string, number, Kind][] = [
+  // MIG-0516 source-generation receipt for the batched snapshot build only.
+  [PUBLIC_BUILD_GENERATION_SQL, 0, "none"],
   // activeEvents
   [`SELECT 
   id, title, explanation, icon_url, img_url, accent_color,

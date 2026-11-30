@@ -1,4 +1,4 @@
-import { isFixedSnapshotRead } from "../apps/site/scripts/snapshotReadPolicy.ts";
+import { isFixedSnapshotRead, PUBLIC_BUILD_GENERATION_SQL } from "../apps/site/scripts/snapshotReadPolicy.ts";
 // MIG-0509 pre-work: snapshot producers. A seeded, fully migrated SQLite database -> CURRENT's R2 generators ->
 // verified snapshot envelopes -> the Astro loaders and view models, compared with the CURRENT generator output
 // for the same seed (the objects CURRENT's pages read), plus the visibility, tamper and budget properties.
@@ -12,7 +12,7 @@ import { rebuildTarget } from "../workers/json-generator/rebuild.ts";
 import { PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY } from "../workers/shared/publicVisibilityManifest.ts";
 import { reconcileStaticArtifacts } from "../workers/json-generator/staticArtifactTracking.ts";
 import { buildPublicSite, runBuildCommand } from "../apps/site/scripts/buildPublicSite.ts";
-import { captureEnv, produceSnapshots, main as snapshotMain, parseSnapshotCliArgs, writeSnapshotDir, wrapSnapshot, sitemapVideoMatchesDetail, readPublicVideoIds, limitedDb, overlayDb, LIST_FIRST_PAGE_SIZE, MAX_SNAPSHOT_BYTES } from "../apps/site/scripts/produceSnapshots.ts";
+import { captureEnv, parsePublicBuildGenerationReceipt, produceSnapshots, main as snapshotMain, parseSnapshotCliArgs, writeSnapshotDir, wrapSnapshot, sitemapVideoMatchesDetail, readPublicVideoIds, limitedDb, overlayDb, LIST_FIRST_PAGE_SIZE, MAX_SNAPSHOT_BYTES } from "../apps/site/scripts/produceSnapshots.ts";
 import {
   loadAboutStatsSnapshot,
   loadListingPayload,
@@ -3387,5 +3387,110 @@ test("SEC-558: video rebuild releases a mirrored video fence on scratch only", a
   } finally {
     sqlite.close();
     scratch.close();
+  }
+});
+
+
+test("SEC-952: public build generation receipt is exact canonical signed-64-bit text", () => {
+  assert.equal(parsePublicBuildGenerationReceipt([{ generation: "0" }]), "0");
+  assert.equal(
+    parsePublicBuildGenerationReceipt([{ generation: "9223372036854775807" }]),
+    "9223372036854775807",
+  );
+  assert.equal(isFixedSnapshotRead(PUBLIC_BUILD_GENERATION_SQL, []), true);
+  assert.equal(isFixedSnapshotRead(PUBLIC_BUILD_GENERATION_SQL, [1]), false);
+  assert.equal(isFixedSnapshotRead(
+    "SELECT CAST(requested_at AS TEXT) AS generation FROM public_build_state WHERE id = 2",
+    [],
+  ), false);
+
+  const invalidReceipts = [
+    null,
+    undefined,
+    {},
+    [],
+    new Array(1),
+    [{ generation: 0 }],
+    [{ generation: "" }],
+    [{ generation: "00" }],
+    [{ generation: "+1" }],
+    [{ generation: "-1" }],
+    [{ generation: "1.0" }],
+    [{ generation: "9223372036854775808" }],
+    [{ generation: "1", extra: "2" }],
+    [{ generation: "1" }, { generation: "2" }],
+  ];
+  for (const receipt of invalidReceipts) {
+    assert.throws(
+      () => parsePublicBuildGenerationReceipt(receipt),
+      /invalid public build generation receipt/,
+      JSON.stringify(receipt),
+    );
+  }
+});
+
+test("SEC-952: batched producer fails closed when a marked public mutation lands before the final generation receipt", async () => {
+  const sqlite = migrated();
+  seed(sqlite);
+  const log = [];
+  const base = d1(sqlite, log);
+  let generationReads = 0;
+  const remote = {
+    prepare(sql) {
+      const statement = base.prepare(sql);
+      if (sql !== PUBLIC_BUILD_GENERATION_SQL) return statement;
+      return {
+        bind(...values) {
+          statement.bind(...values);
+          return this;
+        },
+        async all() {
+          generationReads += 1;
+          if (generationReads === 2) {
+            sqlite.exec("BEGIN IMMEDIATE");
+            try {
+              sqlite.prepare("UPDATE x_users SET approval_status = 'rejected' WHERE id = ?")
+                .run("creator_a");
+              sqlite.prepare("UPDATE public_build_state SET requested_at = requested_at + 1 WHERE id = 1")
+                .run();
+              sqlite.exec("COMMIT");
+            } catch (error) {
+              sqlite.exec("ROLLBACK");
+              throw error;
+            }
+          }
+          return statement.all();
+        },
+      };
+    },
+  };
+  const changesBefore = sqlite.prepare("SELECT total_changes() AS n").get().n;
+  try {
+    await assert.rejects(
+      produceSnapshots({
+        db: remote,
+        mode: "batched",
+        generation: "gen-sec-952-marked-race",
+        nowSec: NOW,
+        trending: TRENDING,
+      }),
+      /public source generation changed during capture/,
+    );
+    assert.equal(generationReads, 2);
+    assert.equal(log[0], PUBLIC_BUILD_GENERATION_SQL,
+      "the first source read is the generation receipt, before any data capture");
+    assert.equal(log.at(-1), PUBLIC_BUILD_GENERATION_SQL,
+      "the final source read is the generation receipt after the hidden inventories");
+    assert.match(log.at(-4), /FROM x_users/);
+    assert.match(log.at(-3), /FROM events WHERE visibility_status <> 'public'/);
+    assert.match(log.at(-2), /FROM videos WHERE visibility_status <> 'public'/);
+    assert.ok(log.length > 0 && log.length <= 200,
+      "the two additional zero-bind receipts stay inside the fixed remote-read budget");
+    assert.equal(sqlite.prepare("SELECT requested_at FROM public_build_state WHERE id = 1").get().requested_at, 1);
+    assert.equal(sqlite.prepare("SELECT approval_status FROM x_users WHERE id = 'creator_a'").get().approval_status, "rejected");
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, changesBefore + 2,
+      "only the injected source mutation and its same-transaction generation marker write the source");
+  } finally {
+    sqlite.close();
   }
 });
