@@ -3391,7 +3391,7 @@ export function createInspectorSession(socket, options = {}) {
     }
     const entry = pending.get(message.id);
     if (!entry) {
-      invalidate(new Error("inspector returned an unexpected response id " + message.id + " (pending: " + [...pending.keys()].join(",") + ")"), true);
+      invalidate(new Error("inspector returned an unexpected response id " + message.id + " (pending: " + [...pending.keys()].join(",") + "; response: " + JSON.stringify(message).slice(0, 1000) + ")"), true);
       return;
     }
     pending.delete(message.id);
@@ -3734,6 +3734,7 @@ async function createWranglerTarget(plan, opts) {
     ws = null;
     const deadline = Date.now() + 60_000;
     let lastError = null;
+    let lastTargetSummary = null;
     while (Date.now() < deadline) {
       assertWorkerRunning();
       let sock = null;
@@ -3746,6 +3747,14 @@ async function createWranglerTarget(plan, opts) {
         );
         if (!response.ok) throw new Error("inspector discovery returned HTTP " + response.status);
         const list = await response.json();
+        lastTargetSummary = Array.isArray(list)
+          ? list.slice(0, 8).map((target) => ({
+              id: target?.id ?? null,
+              type: target?.type ?? null,
+              title: target?.title ?? null,
+              url: target?.url ?? null,
+            }))
+          : { responseType: typeof list };
         const url = Array.isArray(list) ? list[0]?.webSocketDebuggerUrl : null;
         if (!url) {
           lastError = new Error("inspector target is not ready");
@@ -3767,7 +3776,8 @@ async function createWranglerTarget(plan, opts) {
         assertWorkerRunning();
         return;
       } catch (error) {
-        lastError = error;
+        const detail = error instanceof Error ? error.message : String(error);
+        lastError = new Error(detail + (lastTargetSummary ? "; targets=" + JSON.stringify(lastTargetSummary) : ""));
         if (inspectorSession) {
           inspectorSession.close(new Error("inspector connection attempt failed"));
           inspectorSession = null;

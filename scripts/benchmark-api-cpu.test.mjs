@@ -3207,11 +3207,20 @@ test("MIG-0639 T01: every main Hono method has exactly one scenario (named or in
   assert.equal(MAIN_HONO_METHODS.size, 153);
 });
 
-test("MIG-0639 T01: the method list equals the routes mounted in apps/api/src/app.ts", async () => {
+test("MIG-0639 T01: default measured routes plus separately gated admin diagnostics match mounted routes", async () => {
   const { app } = await import("../apps/api/src/app.ts");
   const mounted = new Set(app.routes.filter((r) => r.method !== "ALL").map((r) => `${r.method} ${r.path}`));
+  const separatelyGated = new Set([
+    // PR #505 MIG-0626 U05/U06: these dynamic per-check routes have their own
+    // mounted parity/receipt gates and are intentionally excluded from the
+    // unchanged default 155-scenario CPU campaign.
+    "GET /api/admin-read/ops/health/checks/:checkId",
+    "GET /api/admin-read/ops/integrity/:checkId",
+  ]);
   assert.deepEqual([...MAIN_HONO_METHODS].filter((m) => !mounted.has(m)), [], "listed but no longer mounted");
-  assert.deepEqual([...mounted].filter((m) => !MAIN_HONO_METHODS.has(m)), [], "mounted but not benchmarked (add a scenario)");
+  assert.deepEqual([...separatelyGated].filter((m) => !mounted.has(m)), [], "separately gated route is no longer mounted");
+  assert.deepEqual([...mounted].filter((m) => !MAIN_HONO_METHODS.has(m) && !separatelyGated.has(m)), [],
+    "mounted route is neither in the default measured inventory nor explicitly separately gated");
 });
 
 test("MIG-0639: 11 newly mounted SA-025..030/098/102..105 routes have genuine bounded fixtures", async () => {

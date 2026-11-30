@@ -1,6 +1,0 @@
-# FlameNode project-scoped Codex defaults.
-# Model and reasoning effort intentionally inherit the invoking session.
-
-[agents]
-max_threads = 6
-max_depth = 1
