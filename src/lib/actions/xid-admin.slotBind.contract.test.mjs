@@ -25,7 +25,8 @@ test("xid-admin approveはidentity後にreserved slotをx_user_idへbindする",
   assert.match(core, /versionedWhere\(eventId, chunk, "reserved"\)/);
   assert.match(core, /reason: "slot bind on X approve"/);
   assert.doesNotMatch(admin, /reason: "slot bind on X approve"/);
-  assert.match(admin, /context: "x-identity-request"/);
+  assert.match(core, /context: "x-identity-request"/);
+  assert.doesNotMatch(admin, /context: "x-identity-request"/);
   assert.doesNotMatch(admin, /reserved_x_id_snapshot: args\.bindTargetXUserId/);
   assert.doesNotMatch(admin, /top_slot_stats/);
   assert.match(core, /targetType: "event_slots"/);
