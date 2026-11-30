@@ -21,6 +21,8 @@ if (runUnderRootTsx(import.meta.url)) {
   const { app } = await import("../src/app.ts");
   const { getLatestPublishedMajorTerms, termsReacceptRequiredCondition } = await import("../../../src/lib/terms/reaccept.ts");
   const { getAuditLogSettings } = await import("../../../src/lib/audit/settings.ts");
+  const { readAuditQueryValue, readAuditActorFilter, readAuditLimit, readAuditDateBoundary } =
+    await import("../../../src/lib/admin/auditQuery.ts");
   const { drizzleNotificationCategoryCondition } = await import("../../../src/lib/notifications/display.ts");
   const { lookupNotificationRecipients } = await import("../../../src/lib/notifications/recipient.ts");
   const { TERMINAL_NOTIFICATION_FAILURE_STATUSES } = await import("@flamenode/domain/admin");
@@ -205,20 +207,15 @@ if (runUnderRootTsx(import.meta.url)) {
   const AUDIT_OPERATIONS = ["CREATE", "UPDATE", "DELETE", "RESTORE", "STATUS_CHANGE", "MERGE", "SYSTEM"];
   const RESTORE_STATUSES = ["restorable", "restored", "expired", "not_restorable", "blocked", "failed"];
   async function refAudit(sp) {
-    const parseDateBoundary = (s, end) => {
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
-      const t = Date.parse(`${s}${end ? "T23:59:59+09:00" : "T00:00:00+09:00"}`);
-      return Number.isNaN(t) ? null : Math.floor(t / 1000);
-    };
-    const tableFilter = (sp.table ?? "").trim();
-    const operationFilter = (sp.operation ?? "").trim().toUpperCase();
-    const actorFilter = (sp.actor ?? sp.operator ?? "").trim();
-    const recordFilter = (sp.record ?? "").trim();
-    const restoreStatusFilter = (sp.restore_status ?? "").trim();
-    const sinceUnix = (sp.since ?? "").trim() ? parseDateBoundary(sp.since.trim(), false) : null;
-    const untilUnix = (sp.until ?? "").trim() ? parseDateBoundary(sp.until.trim(), true) : null;
-    const limitRaw = Number(sp.limit ?? "");
-    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 100) : 50;
+    // Use the actual CURRENT query helper, not a copy of the old Hono parser.
+    const tableFilter = readAuditQueryValue(sp.table);
+    const operationFilter = readAuditQueryValue(sp.operation).toUpperCase();
+    const actorFilter = readAuditActorFilter(sp.actor, sp.operator);
+    const recordFilter = readAuditQueryValue(sp.record);
+    const restoreStatusFilter = readAuditQueryValue(sp.restore_status);
+    const sinceUnix = readAuditDateBoundary(readAuditQueryValue(sp.since), false);
+    const untilUnix = readAuditDateBoundary(readAuditQueryValue(sp.until), true);
+    const limit = readAuditLimit(sp.limit);
     const conds = [];
     if (tableFilter) conds.push(eq(S.auditLogs.table_name, tableFilter));
     if (AUDIT_OPERATIONS.includes(operationFilter)) conds.push(eq(S.auditLogs.operation, operationFilter));
@@ -568,6 +565,37 @@ if (runUnderRootTsx(import.meta.url)) {
     const base = (await get("/audit")).body;
     assert.equal(base.rows[0].id, "a8", "newest first");
     assert.ok(base.operators.some((o) => o.id === "u_alice"));
+  });
+
+  test("MIG-0626 U01 audit list scalar filters and calendar bounds match the actual CURRENT helper", async () => {
+    const cases = [
+      "limit=0.1", "limit=0.999", "limit=1.9", "limit=1e-2", "limit=100.1",
+      "limit=2&limit=3", "limit=2&%6cimit=3", "limit=0", "limit=Infinity",
+      "table=videos&table=events", "table=videos&table=videos",
+      "operation=UPDATE&operation=DELETE", "record=v1&record=v2",
+      "restore_status=restorable&restore_status=restored",
+      "actor=u_carol&actor=u_alice", "actor=u_carol&%61ctor=u_alice&operator=u_alice",
+      "actor=u_carol&actor=u_alice&operator=u_carol&operator=u_alice",
+      "actor=&operator=u_alice", "actor=%20&operator=u_alice",
+      "actor=u_carol&operator=u_alice", "operator=u_carol&operator=u_alice",
+      "since=2024-02-30", "until=2023-02-29", "since=2023-04-31",
+      "since=2024-02-29", "until=2023-11-15", "since=2023-11-14&since=2023-11-15",
+      "until=2023-11-14&%75ntil=2023-11-15", "since=1900-02-29", "since=2000-02-29",
+      "table=%20videos%20&operation=update&actor=u_alice&limit=0.1",
+      "table=videos&actor=u_carol&actor=u_alice&operator=u_alice&limit=3",
+    ];
+    const keys = ["table", "operation", "actor", "operator", "record", "restore_status", "since", "until", "limit"];
+    for (const query of cases) {
+      const params = new URLSearchParams(query);
+      const sp = Object.fromEntries(keys.map(key => {
+        const values = params.getAll(key);
+        return [key, values.length === 0 ? undefined : values.length === 1 ? values[0] : values];
+      }));
+      const r = await get("/audit?" + query);
+      assert.equal(r.status, 200, query);
+      assert.equal(r.headers.get("cache-control"), "private, no-store", query);
+      assert.deepEqual(r.body, await refAudit(sp), query);
+    }
   });
 
   test("T05 audit list shows rows exactly as stored (no extra columns, redacted payloads stay redacted)", async () => {

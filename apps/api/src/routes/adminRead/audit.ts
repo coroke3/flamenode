@@ -24,11 +24,18 @@ const RESTORE_STATUSES = ["restorable", "restored", "expired", "not_restorable",
 const NOT_FOUND = { error: "not_found" } as const;
 
 /** CURRENT parseDateBoundary: YYYY-MM-DD interpreted as JST start/end of day. */
-function parseDateBoundary(value: string, end: boolean): number | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+function parseDateBoundary(raw: string, end: boolean): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (month < 1 || month > 12 || day < 1 || day > monthDays[month - 1]) return null;
   const suffix = end ? "T23:59:59+09:00" : "T00:00:00+09:00";
-  const t = Date.parse(value + suffix);
-  return Number.isNaN(t) ? null : Math.floor(t / 1000);
+  const timestamp = Date.parse(`${raw}${suffix}`);
+  return Number.isFinite(timestamp) ? Math.floor(timestamp / 1000) : null;
 }
 
 const AUDIT_ROW_COLUMNS =
@@ -43,7 +50,12 @@ export const adminAuditRoutes = new Hono<AppEnv>();
 
 // ---- GET /audit (audit/page.tsx) ----
 adminAuditRoutes.get("/", async (c) => {
-  const q = (name: string) => c.req.query(name);
+  // Match CURRENT Next searchParams: duplicated keys are not scalar filters.
+  // In particular, a repeated actor falls back to a scalar legacy operator.
+  const q = (name: string): string | undefined => {
+    const values = c.req.queries(name);
+    return values?.length === 1 ? values[0] : undefined;
+  };
   const tableFilter = (q("table") ?? "").trim();
   const operationFilter = (q("operation") ?? "").trim().toUpperCase();
   const actorFilter = (q("actor") ?? q("operator") ?? "").trim();
@@ -56,7 +68,7 @@ adminAuditRoutes.get("/", async (c) => {
   const limitRaw = Number(q("limit") ?? "");
   const limit =
     Number.isFinite(limitRaw) && limitRaw > 0
-      ? Math.min(Math.floor(limitRaw), MAX_AUDIT_LIMIT)
+      ? Math.max(1, Math.min(Math.floor(limitRaw), MAX_AUDIT_LIMIT))
       : DEFAULT_AUDIT_LIMIT;
 
   const conds: string[] = [];
