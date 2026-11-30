@@ -780,7 +780,7 @@ test("SA-090 U05x-B prepares and commits new-link approval, sibling cancellation
     assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id = ?").get("approve-new").status, "approved");
     assert.equal(sqlite.prepare("SELECT slot_bind_status FROM x_identity_requests WHERE id = ?").get("approve-new").slot_bind_status, "pending");
     assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id = ?").get("approve-sibling").status, "cancelled");
-    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE target_id IN ('approve-new', 'approve-sibling', 'newx', 'u_nox')").get().count, 5);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE actor_user_id = 'u_admin' AND context = 'x-identity-request'").get().count, 5);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM notification_outbox").get().count, 0);
     const targets = sqlite.prepare("SELECT target_type, target_id FROM static_rebuild_queue ORDER BY target_type, target_id").all()
       .map(row => row.target_type + ":" + row.target_id);

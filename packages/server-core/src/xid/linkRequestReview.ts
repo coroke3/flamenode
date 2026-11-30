@@ -1,4 +1,4 @@
-import { and, eq, getTableColumns, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { eventStaff, notificationOutbox, slots, users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
 import { resolveStaffPermissionKeys } from "@flamenode/domain/auth/permissions/resolver";
