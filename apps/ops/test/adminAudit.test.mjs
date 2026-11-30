@@ -1126,10 +1126,11 @@ test("MIG-0733 U04: audit settings route is read-only until mutation acceptance"
   assert.ok(view.includes('href="/admin/audit">監査一覧'));
   assert.ok(view.includes('href="/admin/audit/restore">復元履歴'));
   assert.ok(view.includes('href="/admin/audit/settings" aria-current="page">監査設定'));
-  for (const label of ["通常ログ保持","復元可能ログ保持","長期監査ログ保持","最大ペイロード","コンパクト化開始"]) {
+  for (const label of ["通常ログ保持","復元可能ログ保持","長期監査ログ保持","最大ペイロード","コンパクト化"]) {
     assert.ok(view.includes(label), "CURRENT read-only label: " + label);
   }
-  assert.doesNotMatch(view,/normal_retention_days|restorable_retention_days|long_audit_retention_days|max_payload_bytes|compact_after_days/);
+  assert.ok(view.includes("<dt>コンパクト化</dt><dd>7 日後</dd>"),"CURRENT compact-after value uses 日後");
+  assert.doesNotMatch(view,/コンパクト化開始|normal_retention_days|restorable_retention_days|long_audit_retention_days|max_payload_bytes|compact_after_days/);
   assert.doesNotMatch(view,/設定を保存|type="number"|<form/);
   const enabled=renderToStaticMarkup(React.createElement(AuditSettingsContent,{...props,readOnly:false}));
   assert.match(enabled,/設定を保存/);

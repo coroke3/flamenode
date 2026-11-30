@@ -5,12 +5,12 @@ import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 type Settings=AdminAuditSettingsResponse["settings"];
 type Key=keyof Settings;
-const FIELDS:readonly {key:Key;label:string;displayLabel:string;min:number;max:number;unit:string}[]=[
+const FIELDS:readonly {key:Key;label:string;displayLabel:string;displayUnit?:string;min:number;max:number;unit:string}[]= [
   {key:"normal_retention_days",label:"通常ログ 保持日数",displayLabel:"通常ログ保持",min:7,max:365,unit:"日"},
   {key:"restorable_retention_days",label:"復元可能ログ 保持日数",displayLabel:"復元可能ログ保持",min:14,max:1095,unit:"日"},
   {key:"long_audit_retention_days",label:"長期監査ログ 保持日数",displayLabel:"長期監査ログ保持",min:30,max:3650,unit:"日"},
   {key:"max_payload_bytes",label:"最大ペイロードサイズ",displayLabel:"最大ペイロード",min:1000,max:1000000,unit:"bytes"},
-  {key:"compact_after_days",label:"コンパクト化開始日数",displayLabel:"コンパクト化開始",min:1,max:365,unit:"日"},
+  {key:"compact_after_days",label:"コンパクト化開始日数",displayLabel:"コンパクト化",displayUnit:"日後",min:1,max:365,unit:"日"},
 ];
 export function retentionShortened(before:Settings,after:Settings):boolean {
   return (["normal_retention_days","restorable_retention_days","long_audit_retention_days"] as const)
@@ -43,8 +43,8 @@ export function AuditSettingsContent({state,api,refresh,readOnly=true}:{
       :readOnly
         ? <section className="fn-panel" aria-label="現在の監査設定">
             <p role="status">設定変更は移行準備中です。現在値のみ表示します。</p>
-            <dl>{FIELDS.map(({key,displayLabel,unit})=><React.Fragment key={key}>
-              <dt>{displayLabel}</dt><dd>{state.data.settings[key].toLocaleString()} {unit}</dd>
+            <dl>{FIELDS.map(({key,displayLabel,displayUnit=unit})=><React.Fragment key={key}>
+              <dt>{displayLabel}</dt><dd>{state.data.settings[key].toLocaleString()} {displayUnit}</dd>
             </React.Fragment>)}</dl>
           </section>
         : <AuditSettingsForm key={JSON.stringify(state.data.settings)} initial={state.data.settings}
