@@ -617,20 +617,36 @@ SELECT
    FROM "videos" v
    WHERE v."id" = ? OR v."youtube_video_id" = ?
    LIMIT 1) AS video_json,
-  (SELECT json_object(
-      'is_tos_accepted', u."is_tos_accepted",
-      'terms_reaccept_required', ${TERMS_REACCEPT_REQUIRED_CASE_SQL},
-      'active_x_id', CASE
-        WHEN ${INVALID_SELECTED_X_ID_SQL} THEN NULL
-        ELSE u."active_x_user_id" END,
-      'invalid_active_x_id', CASE
-        WHEN ${INVALID_SELECTED_X_ID_SQL} THEN 1
-        ELSE 0 END,
-      'approved_x_ids', ${boundedApprovedXIdsJsonSql()}
-   )
-   FROM "user" u
-   WHERE u."id" = ?
-   LIMIT 1) AS user_json`;
+  (SELECT CASE
+    WHEN typeof(u."is_tos_accepted") = 'blob' THEN json_object('tos_provider_error', 1)
+    WHEN typeof(u."is_tos_accepted") = 'text'
+      AND length(CAST(u."is_tos_accepted" AS BLOB)) > ${MAX_VIEWER_FIRST_ROW_JSON_BYTES}
+      THEN json_object('tos_oversized', 1)
+    ELSE (
+      WITH candidate AS MATERIALIZED (
+        SELECT json_object(
+          'is_tos_accepted', u."is_tos_accepted",
+          'terms_reaccept_required', ${TERMS_REACCEPT_REQUIRED_CASE_SQL},
+          'active_x_id', CASE
+            WHEN ${INVALID_SELECTED_X_ID_SQL} THEN NULL
+            ELSE u."active_x_user_id" END,
+          'invalid_active_x_id', CASE
+            WHEN ${INVALID_SELECTED_X_ID_SQL} THEN 1
+            ELSE 0 END,
+          'approved_x_ids', ${boundedApprovedXIdsJsonSql()}
+        ) AS payload
+      )
+      SELECT CASE
+        WHEN length(CAST(payload AS BLOB)) > ${MAX_VIEWER_FIRST_ROW_JSON_BYTES}
+          THEN json_object('tos_oversized', 1)
+        ELSE payload
+      END
+      FROM candidate
+    )
+  END
+  FROM "user" u
+  WHERE u."id" = ?
+  LIMIT 1) AS user_json`;
 
       let row1: { video_json: string | null; user_json: string | null } | null;
       try {
@@ -652,6 +668,15 @@ SELECT
       }
 
       const userData = JSON.parse(row1.user_json) as Record<string, unknown>;
+      // Preserve the legacy first-row failure outcomes while never returning a
+      // raw malformed/oversized ToS scalar across the D1 boundary.
+      if (userData.tos_provider_error === 1) {
+        logViewerOverlayProviderError("viewer read");
+        return await authUnavailable();
+      }
+      if (userData.tos_oversized === 1) {
+        return c.json({ error: "viewer_overlay_unavailable" }, 503, UNAVAILABLE_HEADERS);
+      }
       const isTosAccepted = userData.is_tos_accepted === 1;
       const termsReacceptRequired = userData.terms_reaccept_required === 1;
       const rawActiveX = typeof userData.active_x_id === "string" ? userData.active_x_id : null;

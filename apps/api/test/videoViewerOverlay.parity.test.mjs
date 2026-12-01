@@ -1531,6 +1531,65 @@ if (runUnderRootTsx(import.meta.url)) {
     return () => assert.equal(projections, 1, "inspect exactly one D1 user projection");
   }
 
+  test("SEC-715: ToS scalar is bounded before D1 transfer and preserves failure branches", async () => {
+    const scenarios = [
+      { name: "numeric accepted", value: 1, kind: "normal", accepted: true },
+      { name: "short nonnumeric TEXT", value: "true", kind: "normal", accepted: false },
+      { name: "large malformed TEXT", value: "x".repeat(180_000), kind: "oversized" },
+      { name: "escaped JSON expansion", value: "\\u0001".repeat(12_000), kind: "oversized" },
+      { name: "large BLOB", value: Buffer.alloc(180_000, 1), kind: "provider_error" },
+    ];
+    for (const scenario of scenarios) {
+      const { env, sqlite, d1 } = setupTestEnv();
+      sqlite.prepare('UPDATE "user" SET "is_tos_accepted" = ? WHERE "id" = ?')
+        .run(scenario.value, "u_alice");
+      d1.stats.statements = 0;
+      d1.stats.batches = 0;
+      d1.stats.writes = 0;
+      const inspectProjection = inspectFirstUserProjection(env, (userJson, rawJson) => {
+        assert.ok(Buffer.byteLength(rawJson, "utf8") < 12_000, scenario.name + ": compact D1 receipt");
+        if (scenario.kind === "provider_error") {
+          assert.deepEqual(userJson, { tos_provider_error: 1 }, scenario.name);
+        } else if (scenario.kind === "oversized") {
+          assert.deepEqual(userJson, { tos_oversized: 1 }, scenario.name);
+        } else {
+          assert.equal(userJson.is_tos_accepted, scenario.accepted ? 1 : "true", scenario.name);
+          assert.equal(userJson.tos_provider_error, undefined, scenario.name);
+          assert.equal(userJson.tos_oversized, undefined, scenario.name);
+        }
+      });
+      const response = await app.request("/api/videos/vid-pub/viewer-overlay", {
+        headers: { cookie: "authjs.session-token=tok-alice" },
+      }, env);
+      inspectProjection();
+      assert.equal(d1.stats.statements <= 3, true, scenario.name + ": D1 statement budget");
+      assert.equal(d1.stats.batches, 0, scenario.name + ": no D1 batches");
+      assert.equal(d1.stats.writes, 0, scenario.name + ": read-only");
+      if (scenario.kind === "provider_error") {
+        assert.equal(response.status, 200, scenario.name + ": preserve CURRENT provider-error degraded response");
+        assert.equal(response.headers.get("Cache-Control"), "private, no-store, no-cache, must-revalidate");
+        const body = await response.json();
+        assert.equal(VideoViewerOverlayResponseSchema.safeParse(body).success, true);
+        assert.equal(body.loggedIn, false);
+        assert.equal(body.authUnavailable, true);
+        assert.equal(body.viewerCanEditChapters, false);
+      } else if (scenario.kind === "oversized") {
+        assert.equal(response.status, 503, scenario.name + ": preserve first-row size rejection");
+        assert.equal(response.headers.get("Cache-Control"), "private, no-store, no-cache, must-revalidate");
+        assert.equal(response.headers.get("Retry-After"), "3");
+        assert.deepEqual(await response.json(), { error: "viewer_overlay_unavailable" });
+      } else {
+        assert.equal(response.status, 200, scenario.name);
+        const body = await response.json();
+        assert.equal(VideoViewerOverlayResponseSchema.safeParse(body).success, true);
+        assert.equal(body.loggedIn, true);
+        assert.equal(body.authUnavailable, false);
+        assert.equal(body.isTosAccepted, scenario.accepted);
+        assert.equal(body.viewerCanEditChapters, false);
+      }
+    }
+  });
+
   for (const [name, malformedId] of [
     ["leading NUL and 180K tail", "\u0000" + "x".repeat(180_000)],
     ["short embedded NUL", "a\u0000x"],
