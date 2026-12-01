@@ -144,6 +144,16 @@ export async function mirrorTables(
         if (columns.some((column) => !Object.hasOwn(row, column) || row[column] === undefined)) {
           throw new Error("mirror: missing projected column");
         }
+        // D1 REST JSON is parsed into JavaScript Numbers before this receipt.
+        // An out-of-range INTEGER may already be rounded, and 1e400 becomes
+        // Infinity. Do not silently copy an ambiguous numeric value to scratch.
+        if (columns.some((column) => {
+          const value = row[column];
+          return typeof value === "number" &&
+            (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)));
+        })) {
+          throw new Error("mirror: ambiguous numeric receipt");
+        }
         after = rowid;
       }
       for (const row of page) {

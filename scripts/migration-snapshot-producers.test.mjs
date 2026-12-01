@@ -2493,6 +2493,69 @@ test("MIG-0509 regression: mirror rejects invalid or nonprogressing cursor recei
   } finally { source.close(); }
 });
 
+test("MIG-0509 regression: mirror rejects ambiguous numeric JSON receipts before copying a page", async () => {
+  const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
+  const { openD1HttpReader } = await import("../apps/site/scripts/readPublicData.ts");
+  const fixtures = [
+    { label: "safe integer maximum", literal: "9007199254740991", kind: "integer", expected: Number.MAX_SAFE_INTEGER },
+    { label: "safe negative integer minimum", literal: "-9007199254740991", kind: "integer", expected: -Number.MAX_SAFE_INTEGER },
+    { label: "unsafe exact integer", literal: "9007199254740992", reject: true },
+    { label: "unsafe rounded integer", literal: "9007199254740993", reject: true },
+    { label: "unsafe negative integer", literal: "-9007199254740993", reject: true },
+    { label: "signed 64-bit integer maximum", literal: "9223372036854775807", reject: true },
+    { label: "non-finite exponent", literal: "1e400", reject: true },
+    { label: "finite fraction", literal: "123.25", kind: "real", expected: 123.25 },
+    { label: "explicit null", literal: "null", kind: "null", expected: null },
+    { label: "numeric-looking text", literal: '"9007199254740993"', kind: "text", expected: "9007199254740993" },
+  ];
+  for (const fixture of fixtures) {
+    const scratch = new DatabaseSync(":memory:");
+    try {
+      scratch.exec("CREATE TABLE mirror_fixture (id TEXT PRIMARY KEY, value BLOB)");
+      let requests = 0;
+      const reader = openD1HttpReader({
+        accountId: "a".repeat(32),
+        databaseId: "b".repeat(32),
+        token: "fixture-token",
+        maxStatements: 1,
+        fetchFn: async (_url, init) => {
+          requests++;
+          const request = JSON.parse(String(init.body));
+          assert.ok(request.sql.startsWith("SELECT CAST("), fixture.label);
+          assert.deepEqual(request.params, ["-9223372036854775808", 3], fixture.label);
+          // Preserve the original JSON number token so openD1HttpReader's real
+          // JSON.parse exercises IEEE-754 rounding and exponent overflow.
+          const results = '[{"__rid":"1","id":"first","value":1},{"__rid":"2","id":"probe","value":' +
+            fixture.literal + "}]";
+          return new Response('{"success":true,"result":[{"success":true,"results":' +
+            results + "}]}",
+          { status: 200 });
+        },
+      });
+      if (fixture.reject) {
+        await assert.rejects(
+          mirrorTables(reader.db, d1(scratch), ["mirror_fixture"], 3),
+          /mirror: ambiguous numeric receipt/,
+          fixture.label,
+        );
+        assert.equal(scratch.prepare("SELECT count(*) AS n FROM mirror_fixture").get().n, 0, fixture.label);
+      } else {
+        const report = await mirrorTables(reader.db, d1(scratch), ["mirror_fixture"], 3);
+        assert.deepEqual(report, { rows: 2, statements: 1 }, fixture.label);
+        const copied = scratch.prepare(
+          "SELECT id, typeof(value) AS kind, value FROM mirror_fixture ORDER BY rowid",
+        ).all();
+        assert.deepEqual(copied, [
+          { id: "first", kind: "integer", value: 1 },
+          { id: "probe", kind: fixture.kind, value: fixture.expected },
+        ], fixture.label);
+      }
+      assert.equal(reader.statements(), 1, fixture.label);
+      assert.equal(requests, 1, fixture.label);
+    } finally { scratch.close(); }
+  }
+});
+
 test("MIG-0509 regression: mirror rejects missing result arrays instead of treating them as empty", async () => {
   const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
   const scratch = new DatabaseSync(":memory:");
