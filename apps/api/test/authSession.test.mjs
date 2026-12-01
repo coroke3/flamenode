@@ -937,7 +937,6 @@ export default {async fetch(request,env) {
       "safe integer max","unsafe integer","int64 max","int64 min","positive infinity","negative infinity",
       "raw NUL TEXT","malformed UTF8 TEXT","BLOB","large TEXT","large BLOB",
     ]);
-    const ordinary=new Set(["zero","one","null","numeric text","fraction","negative","near one"]);
     for(const row of result.results){
       assert.equal(row.unchanged,true,row.label);
       if(row.label==="large TEXT"||row.label==="large BLOB") assert.equal(row.stored.bytes,180000,row.label);
@@ -975,10 +974,9 @@ export default {async fetch(request,env) {
         }
         assert.equal(proposed.outcome.status,token==="valid"?(row.banned?403:200):401,label);
         assert.equal(parity,JSON.stringify(old.outcome)===JSON.stringify(proposed.outcome),label);
-        if(ordinary.has(row.label)) assert.equal(parity,true,label);
-        // Anomalous values are deliberately diagnostic, not accepted parity.
-        // A raw-provider failure becoming a valid session blocks adoption of
-        // the detached source candidate even if this diagnostic test passes.
+        // Every stored shape must preserve the legacy resolver outcome;
+        // a provider error or any authorization/status divergence blocks adoption.
+        assert.equal(parity,true,label);
       }
     }
     assert.equal(result.roleResults.length,24);
@@ -1084,7 +1082,8 @@ test("SEC-713: compact BAN receipt preserves strict numeric-one semantics and se
     ["numeric text", "1"], ["numeric leading zero", "01"],
     ["numeric exponent", "1e0"], ["numeric padded", " 1 "],
     ["non-numeric text", "true"], ["raw NUL suffix", "1\u0000suffix"],
-    ["raw NUL prefix", "\u00001"], ["binary one", Buffer.from([1])],
+    ["raw NUL prefix", "\u00001"], ["raw NUL nonnumeric suffix", "x\u0000suffix"],
+    ["binary one", Buffer.from([1])],
     ["text-like BLOB", Buffer.from("1")],
     ["large TEXT", "x".repeat(180_000)], ["large BLOB", Buffer.alloc(180_000, 1)],
     ["large numeric padding", "1" + " ".repeat(180_000)],
@@ -1094,15 +1093,25 @@ test("SEC-713: compact BAN receipt preserves strict numeric-one semantics and se
   for (const [label, value] of cases) {
     // Bind bytes and cast inside SQLite for the NUL fixtures. Some native
     // string bind implementations truncate at NUL before SQLite sees TEXT.
-    if (label === "raw NUL suffix" || label === "raw NUL prefix") {
+    if (label === "raw NUL suffix" || label === "raw NUL prefix" || label === "raw NUL nonnumeric suffix") {
       d1.setBanTextBytes(USERS.valid.id, Buffer.from(value, "utf8"));
     } else {
       d1.setBan(USERS.valid.id, value);
     }
     const before = d1.readBan(USERS.valid.id);
-    if (label === "raw NUL suffix" || label === "raw NUL prefix") {
+    if (label === "raw NUL suffix") {
+      // INTEGER affinity may coerce the numeric prefix before NUL to INTEGER
+      // on some SQLite builds. Accept only that exact receipt or the original
+      // byte-preserved TEXT value; the resolver oracle below uses before.value.
+      const exactText = before.kind === "text" && before.bytes === "3100737566666978";
+      const affinityInteger = before.kind === "integer" && before.value === 1 && before.bytes === "31";
+      assert.ok(exactText || affinityInteger, label + ": expected exact TEXT or INTEGER-affinity receipt");
+    } else if (label === "raw NUL prefix") {
       assert.equal(before.kind, "text", label + ": preserved TEXT storage");
-      assert.equal(before.bytes, label === "raw NUL suffix" ? "3100737566666978" : "0031", label);
+      assert.equal(before.bytes, "0031", label);
+    } else if (label === "raw NUL nonnumeric suffix") {
+      assert.equal(before.kind, "text", label + ": preserved TEXT storage");
+      assert.equal(before.bytes, "7800737566666978", label);
     }
     // Compare the actual legacy SELECT result, not the bound fixture value:
     // SQLite INTEGER affinity and provider decoding can differ.
