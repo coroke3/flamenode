@@ -2152,8 +2152,8 @@ test("SA-090 unmounted approval host wires request-scoped ports and preserves co
                 : null;
             },
             build: async (channelInput) => {
-              events.push(["build-channel", channelInput.requester?.activeXId]);
-              assert.equal(channelInput.requester?.activeXId, "approvalhostx",
+              events.push(["build-channel", channelInput.template.requester?.activeXId]);
+              assert.equal(channelInput.template.requester?.activeXId, "approvalhostx",
                 "CURRENT overlays the newly selected Active X into the pre-commit requester actor");
               return null;
             },
@@ -2202,12 +2202,14 @@ test("SA-090 unmounted approval host wires request-scoped ports and preserves co
     // Trace notification preparation before checking the batch. If the
     // generic 503 is still pre-commit, this identifies the last host port
     // reached without exposing provider exception text.
-    assert.deepEqual(events.slice(0, 4), [
+    const preparationKinds = new Set(["build-dm", "load-channel", "resolve-actor", "build-channel"]);
+    assert.deepEqual(events.filter(([kind]) => preparationKinds.has(kind)), [
       ["build-dm", "u_admin", "u_nox", "x_id_approved"],
       ["load-channel", "u_admin"],
       ["resolve-actor", "u_nox"],
+      ["resolve-actor", "u_admin"],
       ["build-channel", "approvalhostx"],
-    ], "CURRENT requester Active X overlay and notification preparation must finish before commit");
+    ], "CURRENT prepares both actors in order, overlays the requester Active X and never replays notification preparation");
     // Assert durable state and bind receipts before checking the public
     // response. These distinguish pre-commit from post-commit bind retry.
     assert.equal(d1.stats.batches, 1, "identity approval/audit/outbox/rebuild batch must commit once");
@@ -2232,9 +2234,17 @@ test("SA-090 unmounted approval host wires request-scoped ports and preserves co
       "SELECT status, slot_bind_status FROM x_identity_requests WHERE id = ?",
     ).get("approval-host-bind-failure");
     assert.deepEqual({ ...request }, { status: "approved", slot_bind_status: "pending" });
-    assert.equal(sqlite.prepare(
-      "SELECT COUNT(*) AS count FROM audit_logs WHERE context = 'x-identity-request' AND target_id = ?",
-    ).get("approval-host-bind-failure").count, 4);
+    // Four distinct targets are audited by the one identity batch; only
+    // the request UPDATE itself has the request ID as its target_id.
+    const auditTargets = sqlite.prepare(
+      "SELECT table_name, target_id, operation FROM audit_logs WHERE context = 'x-identity-request' AND actor_user_id = 'u_admin'",
+    ).all().map(row => [row.table_name, row.target_id, row.operation].join(":")).sort();
+    assert.deepEqual(auditTargets, [
+      "user:u_nox:UPDATE",
+      "x_identity_requests:approval-host-bind-failure:UPDATE",
+      "x_user_account_links:approvalhostx:u_nox:CREATE",
+      "x_users:approvalhostx:CREATE",
+    ].sort(), "exactly one audit per identity mutation, with no replay");
     assert.equal(sqlite.prepare(
       "SELECT COUNT(*) AS count FROM notification_outbox WHERE dedupe_key LIKE '%approval-host-bind-failure%'",
     ).get().count, 0);

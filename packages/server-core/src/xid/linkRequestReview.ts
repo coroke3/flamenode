@@ -833,6 +833,7 @@ export async function executeXIdLinkApproval(
   };
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    let phase: "request-read" | "prepare" | "atomic-mutation" | "slot-bind" = "request-read";
     try {
       const request = (
         await db.select().from(xIdentityRequests)
@@ -843,6 +844,7 @@ export async function executeXIdLinkApproval(
       const now = input.now ? input.now() : Math.floor(Date.now() / 1000);
       if (request.status !== "pending") {
         if (request.status === "approved" && request.slot_bind_status === "pending") {
+          phase = "slot-bind";
           await input.bindSlots(db, {
             request,
             prepared: null,
@@ -864,6 +866,7 @@ export async function executeXIdLinkApproval(
         };
       }
 
+      phase = "prepare";
       const prepared = await prepareXIdLinkApprovalMutation(db, {
         request,
         actorUserId: input.actorUserId,
@@ -876,11 +879,13 @@ export async function executeXIdLinkApproval(
         return { status: 409, body: { ok: false, message: prepared.message } };
       }
 
+      phase = "atomic-mutation";
       await mutateWithAudit(db, {
         ...prepared.mutation,
         preloaded: input.preloaded,
       }, input.loadWakeHost);
 
+      phase = "slot-bind";
       await input.bindSlots(db, {
         request,
         prepared,
@@ -896,10 +901,10 @@ export async function executeXIdLinkApproval(
         },
       };
     } catch (error) {
-      // Keep provider/SQL details out of diagnostics while distinguishing
-      // pre-batch audit/preparation failures from post-commit slot-bind errors.
+      // A provider can supply arbitrary Error.name values. Log only our
+      // fixed phase marker, never exception fields or request identifiers.
       try {
-        console.error("[xid-review] approval execution failed", error instanceof Error ? error.name : "unknown");
+        console.error("[xid-review] approval execution failed", phase);
       } catch {
         // Logging is optional and cannot change the controlled response.
       }
