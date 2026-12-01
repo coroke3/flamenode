@@ -1237,7 +1237,8 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(read("snapshot-integer", 0), { status: "unsupported" });
       assert.deepEqual(read("snapshot-real", 0), { status: "unsupported" });
       assert.deepEqual(read("snapshot-missing", 0), { status: "unavailable" });
-      assert.deepEqual(read("snapshot-one-over", 2049), { status: "unavailable" });
+      assert.deepEqual(read("snapshot-one-over", 2049), { status: "unavailable" }, "non-empty snapshot cannot start a chunk at EOF");
+      assert.equal(read("snapshot-empty-text", 0).status, "chunk", "empty TEXT still has one explicit empty receipt");
       assert.equal(parseStagedAuditSnapshotChunkOffset(0), 0);
       for (const invalid of [-1, 1.5, "0", Number.NaN, Number.POSITIVE_INFINITY, 9007199254740992]) {
         assert.equal(parseStagedAuditSnapshotChunkOffset(invalid), null);

@@ -577,7 +577,7 @@ export function decodeStagedAuditSnapshotChunk(row: unknown, offset: number): St
   }
   if (storage !== "text" && storage !== "blob") return unavailable();
   if (typeof byteLength !== "number" || !Number.isSafeInteger(byteLength) || byteLength < 0 ||
-      offset > byteLength || typeof chunkHex !== "string" ||
+      (offset > byteLength || (byteLength > 0 && offset === byteLength)) || typeof chunkHex !== "string" ||
       chunkHex.length > STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES * 2 ||
       chunkHex.length % 2 !== 0 || !/^(?:[0-9a-f]{2})*$/i.test(chunkHex)) return unavailable();
 
