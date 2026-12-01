@@ -1558,17 +1558,26 @@ test("MIG-0733: immutable audit-time identity across all three list views", () =
   }
 });
 
-test("MIG-0733: deleted operator, malformed snapshot and recorded X ID fallback", () => {
-  assert.deepEqual(parseAuditActorSnapshot('{"discord_name":"Past","x_user_id":"x1","x_name":"X Past"}'),
-    {discord_name:"Past",x_user_id:"x1",x_name:"X Past"});
-  for (const malformed of ["{invalid","[]","42",'{"x_name":{"bad":true}}']) {
-    const snapshot = parseAuditActorSnapshot(malformed);
-    if (malformed.includes("bad")) assert.equal(snapshot?.x_name,null);
-    else assert.equal(snapshot,null);
+test("MIG-0733: only genuine SQL NULL permits live actor fallback", () => {
+  assert.deepEqual(parseAuditActorSnapshot('{"discord_name":"Past","x_user_id":"x1","x_name":"X Past"}'), {
+    status:"known",
+    snapshot:{discord_name:"Past",x_user_id:"x1",x_name:"X Past"},
+  });
+  assert.deepEqual(parseAuditActorSnapshot(null), {status:"null"});
+  for (const malformed of ["", "{invalid", "[]", "42", '{"x_name":{"bad":true}}']) {
+    assert.deepEqual(parseAuditActorSnapshot(malformed), {status:"unavailable"}, malformed);
   }
+  assert.deepEqual(parseAuditActorSnapshot('{"discord_name":null,"x_user_id":null,"x_name":null}'), {
+    status:"known",
+    snapshot:{discord_name:null,x_user_id:null,x_name:null},
+  });
+
   const api = {list:async()=>({status:"unavailable"}),payload:async()=>({status:"unavailable"})};
-  const renderRow = (source,operators) => renderToStaticMarkup(React.createElement(AuditListContent, {
-    query:parseAuditListQuery(""),
+  const liveOperators = [
+    {id:"op1",name:"LIVE_NAME",x_name:"LIVE_X_NAME",active_x_user_id:"new"},
+  ];
+  const renderRow = (source,operators,view="table") => renderToStaticMarkup(React.createElement(AuditListContent, {
+    query:parseAuditListQuery("?view="+view),
     state:{status:"ok",data:{...sample,rows:[row(source)],operators}},api,
   }));
   const deleted = renderRow({
@@ -1577,12 +1586,31 @@ test("MIG-0733: deleted operator, malformed snapshot and recorded X ID fallback"
   },[]);
   assert.match(deleted,/DELETED_DISCORD/);
   assert.match(deleted,/@historical/);
-  const malformed = renderRow({actor_snapshot_json:"{bad",actor_x_user_id:"recorded"},[
-    {id:"op1",name:"LIVE_NAME",x_name:null,active_x_user_id:"new"},
-  ]);
-  assert.match(malformed,/LIVE_NAME/);
-  assert.match(malformed,/@new/,"malformed snapshots fall back to the live operator X ID like CURRENT");
-  assert.doesNotMatch(malformed,/@recorded/);
+
+  for (const view of ["table","timeline","cards"]) {
+    const unavailable = renderRow({actor_snapshot_json:"{bad",actor_x_user_id:"recorded"},liveOperators,view);
+    assert.match(unavailable,/履歴スナップショット利用不可/,view);
+    assert.doesNotMatch(unavailable,/LIVE_NAME|LIVE_X_NAME|@new|@recorded/,view);
+  }
+  const emptyPresent = renderRow({actor_snapshot_json:""},liveOperators);
+  assert.match(emptyPresent,/履歴スナップショット利用不可/);
+  assert.doesNotMatch(emptyPresent,/LIVE_NAME|LIVE_X_NAME|@new/);
+  const malformedField = renderRow({
+    actor_snapshot_json:'{"discord_name":{"bad":true}}',
+  },liveOperators);
+  assert.match(malformedField,/履歴スナップショット利用不可/);
+  assert.doesNotMatch(malformedField,/LIVE_NAME|LIVE_X_NAME|@new/);
+
+  const genuineNull = renderRow({actor_snapshot_json:null},liveOperators);
+  assert.match(genuineNull,/LIVE_NAME/);
+  assert.match(genuineNull,/LIVE_X_NAME/);
+  assert.match(genuineNull,/@new/);
+
+  const validNullFields = renderRow({
+    actor_snapshot_json:'{"discord_name":null,"x_user_id":null,"x_name":null}',
+  },liveOperators);
+  assert.match(validNullFields,/op1/);
+  assert.doesNotMatch(validNullFields,/LIVE_NAME|LIVE_X_NAME|@new/);
 });
 
 test("MIG-0733 U04: read-only audit detail never exposes restore action without explicit acceptance flag", () => {
