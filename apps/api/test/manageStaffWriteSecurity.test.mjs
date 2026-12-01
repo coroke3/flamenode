@@ -1747,12 +1747,15 @@ test("SEC-933: owner admission denies NUL aliases despite native prefix decoding
 test("SEC-933: transfer rejects late decoded self-membership transition", async (t) => {
   const approvedDecoded = (sqlite, userId) => {
     const query = sqlite.prepare(
-      "SELECT l.x_user_id FROM x_user_account_links l INNER JOIN x_users x ON x.id=l.x_user_id " +
+      "SELECT hex(CAST(l.x_user_id AS BLOB)) AS raw_x_user_id " +
+      "FROM x_user_account_links l INNER JOIN x_users x ON x.id=l.x_user_id " +
       "WHERE l.auth_user_id=? AND x.approval_status='approved'"
     );
-    // Match the existing SQLite D1 adapter's raw() decoder.
-    query.setReturnArrays(true);
-    return query.all(userId).map(row => row[0]).includes("owner_x");
+    // Match the actual Workerd D1 UTF-8 decoder: preserve embedded NUL and BOM.
+    return query.all(userId).map(row =>
+      new TextDecoder("utf-8", { ignoreBOM: true })
+        .decode(Buffer.from(row.raw_x_user_id, "hex"))
+    ).includes("owner_x");
   };
   const rawMembership = (sqlite, userId) => sqlite.prepare(
     "SELECT EXISTS (SELECT 1 FROM x_user_account_links AS self_link " +
@@ -1783,8 +1786,9 @@ test("SEC-933: transfer rejects late decoded self-membership transition", async 
               } else if (mode === "approval") {
                 sqlite.prepare("UPDATE x_users SET approval_status='approved' WHERE id=CAST(? AS TEXT)").run(identity);
               }
-              assert.equal(approvedDecoded(sqlite, user.id), mode !== "unchanged", "late decoded membership");
-              assert.equal(rawMembership(sqlite, user.id), Number(!suffix && mode !== "unchanged"), "raw predicate sees canonical only");
+              const expectedLateSelf = mode !== "unchanged" && !suffix;
+              assert.equal(approvedDecoded(sqlite, user.id), expectedLateSelf, "late Workerd-decoded membership");
+              assert.equal(rawMembership(sqlite, user.id), Number(expectedLateSelf), "raw predicate matches the round-trippable exact identity");
               competingState = snapshot(sqlite);
             } });
             try {
@@ -1811,14 +1815,8 @@ test("SEC-933: transfer rejects late decoded self-membership transition", async 
               assert.equal(s.receipt.transferInterleavings, 1, "actual mutation batch reached");
               assert.ok(competingState, "competing state captured");
               assert.equal(result.headers.get("cache-control"), "private, no-store");
-              if (mode === "unchanged") {
-                assert.deepEqual(competingState, before);
-                assert.equal(result.status, 200, await result.clone().text());
-                assert.deepEqual(await result.json(), { ok: true, pendingPublicReflection: true });
-                assert.equal(s.stats.batches, 2);
-                assert.equal(s.count("audit_logs"), 2);
-                assert.equal(s.count("static_rebuild_queue"), 4);
-              } else {
+              const shouldReject = mode !== "unchanged" && !suffix;
+              if (shouldReject) {
                 assert.notDeepEqual(competingState, before);
                 assert.equal(result.status, 503, await result.clone().text());
                 assert.deepEqual(await result.json(), { ok: false, message: GENERIC });
@@ -1826,6 +1824,14 @@ test("SEC-933: transfer rejects late decoded self-membership transition", async 
                 assert.deepEqual(snapshot(s.sqlite), competingState, "only the competing write survives");
                 assert.equal(s.count("audit_logs"), 0);
                 assert.equal(s.count("static_rebuild_queue"), 0);
+              } else {
+                if (mode === "unchanged") assert.deepEqual(competingState, before);
+                else assert.notDeepEqual(competingState, before, "distinct NUL-suffixed identity is not source self-membership");
+                assert.equal(result.status, 200, await result.clone().text());
+                assert.deepEqual(await result.json(), { ok: true, pendingPublicReflection: true });
+                assert.equal(s.stats.batches, 2);
+                assert.equal(s.count("audit_logs"), 2);
+                assert.equal(s.count("static_rebuild_queue"), 4);
               }
             } finally {
               s.sqlite.close();
