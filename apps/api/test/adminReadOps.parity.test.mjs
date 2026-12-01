@@ -1106,15 +1106,28 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(receipts[0].length,2,label);
           assert.equal(excluded.length,1,label);
         }
-        if(["wide last_error","wide joined name","combined text","wide escaped text"].includes(label)){
-          assert.equal(excluded.length,0,label+": payload-only SQL lower bound must not mask the row");
+        if(["wide last_error","wide joined name","combined text"].includes(label)){
+          assert.equal(excluded.length,1,label+": aggregate forwarded-TEXT lower bound must mask the first excluded row");
+          assert.equal(receipts[0].at(-1).__payload_admitted,0,label);
+          assert.ok(columns.every(key=>excluded[0][key]===null),label);
           assert.equal(res.body.truncated,true,label);
           assert.equal(res.body.rows.length,label==="combined text"?0:1,label);
         }
+        if(label==="wide escaped text"){
+          assert.equal(excluded.length,0,label+": raw-byte lower bound cannot see JSON escape expansion");
+          assert.equal(res.body.truncated,true,label);
+          assert.equal(res.body.rows.length,1,label);
+        }
         if(label==="cumulative"){
-          assert.equal(receipts[0].length,17,label);
           assert.equal(excluded.length,1,label);
-          assert.equal(receipts[0].slice(0,-1).reduce((sum,row)=>sum+Buffer.byteLength(row.payload_json),0),48000,label);
+          const admitted=receipts[0].filter(row=>row.__payload_admitted===1);
+          const lowerBytes=admitted.reduce((sum,row)=>sum+columns.reduce((n,key)=>{
+            const value=row[key];
+            if(typeof value!=="string" || value.includes(String.fromCharCode(0))) return n;
+            return n+Buffer.byteLength(value,"utf8")-(value.charCodeAt(0)===0xfeff?3:0);
+          },0),0);
+          assert.ok(admitted.length>0,label);
+          assert.ok(lowerBytes<=cap,label);
         }
         // Lower-bound optimization is deliberately not a hard provider-wire cap:
         // malformed TEXT may expand on replacement decoding and BLOB is unbounded.

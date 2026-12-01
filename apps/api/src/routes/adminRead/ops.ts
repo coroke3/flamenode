@@ -160,15 +160,17 @@ function categoryCondition(category: string): string | null {
   }
 }
 
-// A lower bound only: keep exact JS row sizing for all admitted rows.
-// Invalid UTF-8 replacement expansion, BLOB/NUL and non-payload columns can still exceed it.
-// NUL-containing or non-TEXT values are deliberately not used as evidence.
+// A lower bound across every forwarded TEXT field; exact JS DTO sizing remains authoritative.
+// Invalid UTF-8 replacement expansion, BLOB/NUL and non-TEXT values provide no evidence.
 // Allow for a decoder that removes one leading UTF-8 BOM.
-const NOTIFICATION_PAYLOAD_LOWER_BYTES = `CASE
-  WHEN typeof(payload_json) = 'text' AND instr(payload_json, char(0)) = 0
-  THEN length(CAST(payload_json AS BLOB)) -
-    CASE WHEN substr(CAST(payload_json AS BLOB), 1, 3) = X'EFBBBF' THEN 3 ELSE 0 END
-  ELSE 0 END`;
+const NOTIFICATION_ROW_LOWER_BYTES = [
+  "id", "type", "status", "payload_json", "event_id", "recipient_user_id",
+  "last_error", "dedupe_key", "r_id", "r_discord_id", "r_name",
+].map((column) => `CASE
+  WHEN typeof(${column}) = 'text' AND instr(${column}, char(0)) = 0
+  THEN length(CAST(${column} AS BLOB)) -
+    CASE WHEN substr(CAST(${column} AS BLOB), 1, 3) = X'EFBBBF' THEN 3 ELSE 0 END
+  ELSE 0 END`).join(" + ");
 const NOTIFICATION_LIST_COLUMNS = ["id","type","status","payload_json","event_id","recipient_user_id","attempt_count","next_attempt_at","created_at","last_error","dedupe_key","r_id","r_discord_id","r_name","r_notifications_enabled"] as const;
 interface NotificationJoinRow {
   __payload_admitted: number;
@@ -257,7 +259,7 @@ adminOpsRoutes.get("/notifications", async (c) => {
           ${where} ORDER BY n.created_at DESC LIMIT ?
         ), measured AS MATERIALIZED (
           SELECT *, ROW_NUMBER() OVER (ORDER BY created_at DESC) AS seq,
-            ${NOTIFICATION_PAYLOAD_LOWER_BYTES} AS lower_bytes FROM selected
+            ${NOTIFICATION_ROW_LOWER_BYTES} AS lower_bytes FROM selected
         ), prefix AS (
           SELECT *, SUM(lower_bytes) OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) AS prefix_bytes FROM measured
         )
