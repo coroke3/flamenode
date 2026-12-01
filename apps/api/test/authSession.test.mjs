@@ -101,6 +101,7 @@ function createTestD1() {
     setActiveX: (userId, xId) => sqlite.prepare('UPDATE "user" SET active_x_user_id = ? WHERE id = ?').run(xId, userId),
     setActiveXTextBytes: (userId, bytes) => sqlite.prepare('UPDATE "user" SET active_x_user_id = CAST(? AS TEXT) WHERE id = ?').run(bytes, userId),
     setBan: (userId, value) => sqlite.prepare('UPDATE "user" SET is_banned = ? WHERE id = ?').run(value, userId),
+    setBanTextBytes: (userId, bytes) => sqlite.prepare('UPDATE "user" SET is_banned = CAST(? AS TEXT) WHERE id = ?').run(bytes, userId),
     readBan: (userId) => sqlite.prepare(
       'SELECT is_banned AS value, typeof(is_banned) AS kind, hex(CAST(is_banned AS BLOB)) AS bytes, total_changes() AS changes FROM "user" WHERE id = ?',
     ).get(userId),
@@ -1091,10 +1092,18 @@ test("SEC-713: compact BAN receipt preserves strict numeric-one semantics and se
     ["non-numeric NaN", "NaN"], ["non-numeric Infinity", "Infinity"],
   ];
   for (const [label, value] of cases) {
-    d1.setBan(USERS.valid.id, value);
+    // Bind bytes and cast inside SQLite for the NUL fixtures. Some native
+    // string bind implementations truncate at NUL before SQLite sees TEXT.
+    if (label === "raw NUL suffix" || label === "raw NUL prefix") {
+      d1.setBanTextBytes(USERS.valid.id, Buffer.from(value, "utf8"));
+    } else {
+      d1.setBan(USERS.valid.id, value);
+    }
     const before = d1.readBan(USERS.valid.id);
-    if (label === "raw NUL suffix") assert.equal(before.bytes, "3100737566666978", label);
-    if (label === "raw NUL prefix") assert.equal(before.bytes, "0031", label);
+    if (label === "raw NUL suffix" || label === "raw NUL prefix") {
+      assert.equal(before.kind, "text", label + ": preserved TEXT storage");
+      assert.equal(before.bytes, label === "raw NUL suffix" ? "3100737566666978" : "0031", label);
+    }
     // Compare the actual legacy SELECT result, not the bound fixture value:
     // SQLite INTEGER affinity and provider decoding can differ.
     const expected = before.value === 1 ? 1 : 0;
