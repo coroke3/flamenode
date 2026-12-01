@@ -161,6 +161,7 @@ function categoryCondition(category: string): string | null {
 }
 
 // A lower bound only: keep exact JS row sizing for all admitted rows.
+// Invalid UTF-8 replacement expansion, BLOB/NUL and non-payload columns can still exceed it.
 // NUL-containing or non-TEXT values are deliberately not used as evidence.
 // Allow for a decoder that removes one leading UTF-8 BOM.
 const NOTIFICATION_PAYLOAD_LOWER_BYTES = `CASE

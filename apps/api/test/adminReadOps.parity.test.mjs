@@ -1016,6 +1016,8 @@ if (runUnderRootTsx(import.meta.url)) {
       ["escaped controls", Array(24).fill("\u0001".repeat(2000))],
       ["NUL prefix", ["{}\0" + "a".repeat(180_000), "{}"]],
       ["BOM boundary", ["\ufeff" + "a".repeat(cap), "{}"]],
+      ["malformed UTF-8 TEXT", [{ rawText: Buffer.alloc(20_000, 0x80) }]],
+      ["BLOB", [Buffer.alloc(20_000, 0x61)]],
       ["LIMIT", Array.from({length:110},(_,i)=>String(i))],
     ];
     const columns = ["id","type","status","payload_json","event_id","recipient_user_id","attempt_count","next_attempt_at","created_at","last_error","dedupe_key","r_id","r_discord_id","r_name","r_notifications_enabled"];
@@ -1025,7 +1027,11 @@ if (runUnderRootTsx(import.meta.url)) {
         for (const [i, value] of values.entries()) {
           const id = "prefix-probe-" + i;
           notif(id,"video_bulk","sent",{at:T0+10000+values.length-i,event:"ev5",recipient:i%2?"u_alice":null});
-          sqlite.prepare("UPDATE notification_outbox SET payload_json=? WHERE id=?").run(value,id);
+          if (value && typeof value === "object" && value.rawText instanceof Buffer) {
+            sqlite.prepare("UPDATE notification_outbox SET payload_json=CAST(? AS TEXT) WHERE id=?").run(value.rawText,id);
+          } else {
+            sqlite.prepare("UPDATE notification_outbox SET payload_json=? WHERE id=?").run(value,id);
+          }
         }
         const sp={status:"sent",type:"video_bulk",event:"ev5"};
         const reference=await refNotifications(sp);
@@ -1082,6 +1088,16 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(receipts[0].length,17,label);
           assert.equal(excluded.length,1,label);
           assert.equal(receipts[0].slice(0,-1).reduce((sum,row)=>sum+Buffer.byteLength(row.payload_json),0),48000,label);
+        }
+        // Lower-bound optimization is deliberately not a hard provider-wire cap:
+        // malformed TEXT may expand on replacement decoding and BLOB is unbounded.
+        // The exact JS DTO budget must still reject both without changing CURRENT output.
+        if(label==="malformed UTF-8 TEXT" || label==="BLOB"){
+          assert.equal(receipts[0].length,1,label);
+          assert.equal(receipts[0][0].__payload_admitted,1,label);
+          assert.ok(Buffer.byteLength(JSON.stringify(receipts[0][0].payload_json),"utf8")>cap,label);
+          assert.deepEqual(res.body.rows,[],label);
+          assert.equal(res.body.truncated,true,label);
         }
       } finally {
         sqlite.exec("ROLLBACK TO notification_payload_prefix; RELEASE notification_payload_prefix");
