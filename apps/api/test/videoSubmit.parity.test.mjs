@@ -2273,6 +2273,118 @@ test("U03a SA-088: stage/general question policy changes fail the same audited b
     }
   });
 
+  test("U03a SA-088: complete receipt assertions fence video and active-X snapshots before DML", async () => {
+    const {
+      readSlotSubmissionCompleteReceipt,
+      resolveSlotSubmissionCompleteReceipt,
+      buildSlotSubmissionCompleteAssertions,
+    } = await import("@flamenode/server-core/video/requiredVideoFields");
+    const { mutateWithAudit } = await import("@flamenode/server-core/audit/mutate");
+    const { sql } = await import("drizzle-orm");
+    const w = seedWorld();
+    try {
+      insert(w.sqlite, "videos", {
+        id: "v_slot", submitted_by_user_id: "u_owner", creator_x_user_id: "x_owner",
+        creator_display_name: "Owner", title: "Before",
+        visibility_status: "pending", created_at: 100, updated_at: 100,
+      });
+      insert(w.sqlite, "videos", {
+        id: "v_duplicate", submitted_by_user_id: "u_owner", creator_x_user_id: "x_owner",
+        creator_display_name: "Owner", title: "Private duplicate",
+        youtube_video_id: "dQw4w9WgXcQ", visibility_status: "private",
+        created_at: 100, updated_at: 100,
+      });
+      insert(w.sqlite, "slots", {
+        id: "slot_submit", event_id: "ev_closed", reservation_group_id: null,
+        reserved_by_user_id: "u_owner", x_user_id: "x_owner", reserved_x_id_snapshot: "x_owner",
+        display_name: "Owner", status: "reserved", video_id: "v_slot",
+        start_time: 1000, sort_order: 1, updated_at: 100, version: 1,
+      });
+      const db = drizzle(w.d1);
+      const readInput = {
+        slotId: "slot_submit", videoId: "v_slot", requestedEventIds: [],
+        isAdmin: false, approvedXIds: ["x_owner"], submittedYoutubeId: null,
+      };
+      const assertionInput = {
+        actorUserId: "u_owner", videoId: "v_slot", requested: [],
+        anchorEventId: "ev_closed", isAdmin: false, approvedXIds: ["x_owner"],
+        trustedActiveXId: "x_owner",
+      };
+      const readAndPlan = async (submittedYoutubeId = null) => {
+        const receipt = await readSlotSubmissionCompleteReceipt(db, {
+          ...readInput, submittedYoutubeId,
+        });
+        assert.ok(receipt);
+        const resolved = resolveSlotSubmissionCompleteReceipt(receipt, {
+          requestedEventIds: readInput.requestedEventIds, isAdmin: false,
+        });
+        const assertions = buildSlotSubmissionCompleteAssertions(assertionInput, receipt, resolved);
+        return { receipt, resolved, assertions };
+      };
+      const duplicate = await readSlotSubmissionCompleteReceipt(db, {
+        ...readInput, submittedYoutubeId: "dQw4w9WgXcQ",
+      });
+      assert.ok(duplicate);
+      assert.equal(duplicate.video.youtubeDuplicate, true);
+      const duplicateResolved = resolveSlotSubmissionCompleteReceipt(duplicate, {
+        requestedEventIds: readInput.requestedEventIds, isAdmin: false,
+      });
+      assert.throws(
+        () => buildSlotSubmissionCompleteAssertions(assertionInput, duplicate, duplicateResolved),
+        /slot_submission_duplicate_youtube_preflight/,
+      );
+
+      const execute = (assertions, before, nextTitle) => mutateWithAudit(db, {
+        preMutationAssertions: assertions.map((condition) => db.run(condition)),
+        mutationStatements: [db.run(sql`UPDATE videos SET title=${nextTitle} WHERE id='v_slot'`)],
+        expectedMutationChanges: [1],
+        audits: [{
+          table_name: "videos", target_id: "v_slot", operation: "UPDATE",
+          before, after: { ...before, title: nextTitle }, actor_user_id: "u_owner",
+          context: "video-save:submit-slot", retention_class: "normal", strict: true,
+        }],
+        callerQueryCount: 1,
+      });
+
+      const first = await readAndPlan();
+      assert.equal(first.receipt.video.existing.kind, "found");
+      const firstIds = await execute(first.assertions, first.receipt.video.existing.row, "After");
+      assert.equal(firstIds.length, 1);
+      assert.equal(w.sqlite.prepare("SELECT title FROM videos WHERE id='v_slot'").get().title, "After");
+      assert.equal(w.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE target_id='v_slot' AND table_name='videos'").get().n, 1);
+
+      // A concurrent video edit invalidates the complete snapshot and prevents
+      // the later audited UPDATE from overwriting that concurrent value.
+      const staleVideo = await readAndPlan();
+      w.sqlite.prepare("UPDATE videos SET title='Concurrent' WHERE id='v_slot'").run();
+      const beforeStaleVideo = snapshotDb(w.sqlite);
+      await assert.rejects(
+        () => execute(staleVideo.assertions, staleVideo.receipt.video.existing.row, "Ignored"),
+        /malformed JSON/i,
+      );
+      assert.deepEqual(snapshotDb(w.sqlite), beforeStaleVideo);
+      assert.equal(w.sqlite.prepare("SELECT title FROM videos WHERE id='v_slot'").get().title, "Concurrent");
+      assert.equal(w.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE target_id='v_slot' AND table_name='videos'").get().n, 1);
+
+      // A concurrent active-X switch invalidates the authenticated identity
+      // receipt even when the approved-X set itself has not changed.
+      const staleActiveX = await readAndPlan();
+      w.sqlite.prepare("UPDATE user SET active_x_user_id=NULL WHERE id='u_owner'").run();
+      const beforeStaleActiveX = snapshotDb(w.sqlite);
+      await assert.rejects(
+        () => execute(staleActiveX.assertions, staleActiveX.receipt.video.existing.row, "Ignored active X"),
+        /malformed JSON/i,
+      );
+      assert.deepEqual(snapshotDb(w.sqlite), beforeStaleActiveX);
+      assert.equal(w.sqlite.prepare("SELECT title FROM videos WHERE id='v_slot'").get().title, "Concurrent");
+      assert.equal(w.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE target_id='v_slot' AND table_name='videos'").get().n, 1);
+      assert.equal(w.d1.stats.batches, 3);
+      assert.ok(w.d1.stats.maxBinds <= 100);
+    } finally {
+      w.sqlite.close();
+    }
+  });
+
   test("U03a SA-088: event-selection receipt CAS rechecks links, policies and identity in one batch", async () => {
     const {
       readSlotSubmissionEventSelection,

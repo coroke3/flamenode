@@ -1171,6 +1171,7 @@ export type SlotSubmissionCompleteReadReceipt = {
     generalQuestionRows: unknown[][];
     stageQuestionRows: unknown[][];
     youtubeDuplicate: boolean;
+    submittedYoutubeId: string | null;
   };
 };
 
@@ -1637,6 +1638,7 @@ export async function readSlotSubmissionCompleteReceipt(
       generalQuestionRows,
       stageQuestionRows,
       youtubeDuplicate: projection.youtube_duplicate === 1,
+      submittedYoutubeId,
     },
   };
 }
@@ -1715,3 +1717,109 @@ export function resolveSlotSubmissionCompleteReceipt(
   };
 }
 
+
+
+/**
+ * Compose every currently available SA-088 freshness fence for one audited
+ * D1 batch. The caller must run CURRENT's ordered preflight validations first,
+ * then place the returned statements in mutateWithAudit(preMutationAssertions)
+ * before any slot/video/event/answer/member/audit/outbox/Queue mutation.
+ *
+ * This reasserts the existing video snapshot (or absence for a new ID), the
+ * trusted active-X identity, duplicate YouTube absence, reservation/group/
+ * part receipt, event selection, event policy, and stage/general question
+ * policies. It does not replace writeGuard/CostGuard or the remaining derived
+ * row and provider acceptance gates.
+ */
+export type SlotSubmissionCompleteAssertionInput =
+  SlotSubmissionEventSelectionAssertionInput & {
+    /** Active X returned by the authenticated write guard, never request data. */
+    trustedActiveXId: string;
+  };
+
+export function buildSlotSubmissionCompleteAssertions(
+  input: SlotSubmissionCompleteAssertionInput,
+  receipt: SlotSubmissionCompleteReadReceipt,
+  resolved: SlotSubmissionCompleteResolvedReceipt,
+): SQL[] {
+  const activeXId = input.trustedActiveXId.trim();
+  if (!input.actorUserId.trim() || !input.videoId.trim() ||
+      !activeXId || !input.approvedXIds.some((id) => id.trim() === activeXId) ||
+      receipt.slot.anchor.event_id !== input.anchorEventId ||
+      resolved.targetEventIds.length !== resolved.videoEvent.targetEventIds.length ||
+      resolved.targetEventIds.some((id, index) => id !== resolved.videoEvent.targetEventIds[index])) {
+    throw new Error("slot_submission_complete_assertion_arguments_invalid");
+  }
+  if (receipt.video.youtubeDuplicate) {
+    throw new Error("slot_submission_duplicate_youtube_preflight");
+  }
+
+  const assertions: SQL[] = [
+    // The active X can change after writeGuard. The event-selection assertion
+    // below separately rechecks the complete approved-X set and admin role.
+    assertCondition(sql`
+      EXISTS (
+        SELECT 1 FROM ${users}
+        WHERE ${users.id} = ${input.actorUserId}
+          AND ${users.active_x_user_id} = ${activeXId}
+          AND ${users.is_banned} = 0
+      )
+    `),
+  ];
+
+  if (receipt.video.existing.kind === "found") {
+    const row = receipt.video.existing.row;
+    const columns = Object.entries(getTableColumns(videos));
+    if (row.id !== input.videoId || receipt.slot.anchor.video_id !== input.videoId) {
+      throw new Error("slot_submission_existing_video_receipt_invalid");
+    }
+    const values = columns.map(([key]) => (row as unknown as Record<string, unknown>)[key]);
+    if (!values.every((value) =>
+      value === null || typeof value === "string" ||
+      (typeof value === "number" && Number.isFinite(value))
+    )) {
+      throw new Error("slot_submission_existing_video_receipt_invalid");
+    }
+    const expected = JSON.stringify(values);
+    const actual = sql`(
+      SELECT json_array(${sql.join(
+        columns.map(([, column]) => sql`current_video.${sql.identifier(column.name)}`),
+        sql`, `,
+      )})
+      FROM ${videos} AS current_video
+      WHERE current_video.id = ${input.videoId}
+      LIMIT 1
+    )`;
+    assertions.push(assertCondition(sql`${actual} = ${expected}`));
+  } else if (receipt.video.existing.kind === "none") {
+    if (receipt.slot.anchor.video_id !== null) {
+      throw new Error("slot_submission_existing_video_receipt_invalid");
+    }
+    // A generated ID must still be absent when the audited INSERT executes.
+    assertions.push(assertCondition(sql`
+      NOT EXISTS (SELECT 1 FROM ${videos} WHERE ${videos.id} = ${input.videoId} LIMIT 1)
+    `));
+  } else {
+    throw new Error("slot_submission_existing_video_missing");
+  }
+
+  if (receipt.video.submittedYoutubeId) {
+    assertions.push(assertCondition(sql`
+      NOT EXISTS (
+        SELECT 1 FROM ${videos}
+        WHERE ${videos.youtube_video_id} = ${receipt.video.submittedYoutubeId}
+          AND ${videos.visibility_status} <> 'voided'
+          AND ${videos.id} <> ${input.videoId}
+        LIMIT 1
+      )
+    `));
+  }
+
+  assertions.push(
+    ...buildSlotSubmissionReceiptAssertions(receipt.slot),
+    ...buildSlotSubmissionEventSelectionAssertions(input, receipt.eventSelection),
+    ...buildSlotSubmissionPartAndEventAssertions(receipt.slot, resolved.videoEvent),
+    ...buildSlotSubmissionQuestionPolicyAssertions(resolved.videoEvent),
+  );
+  return assertions;
+}
