@@ -2895,6 +2895,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -3208,6 +3209,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -3524,6 +3526,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -3834,6 +3837,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           0,
           2,
           0,
@@ -4197,6 +4201,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -5136,6 +5141,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -5738,6 +5744,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -6284,6 +6291,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           9,
@@ -6865,6 +6873,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -7743,6 +7752,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -8573,6 +8583,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -9403,6 +9414,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -12388,6 +12400,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -13092,6 +13105,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
