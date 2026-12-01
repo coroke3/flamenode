@@ -1372,54 +1372,55 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
   test("U02e: primary-first four-event staff projection and overflow guard", async () => {
-    const insertX = sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status) VALUES (?, ?, ?)");
-    const insertLink = sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES (?, ?, ?, 1, 1)");
-    for (let i = 81; i < 100; i += 1) {
-      const id = `many_${i}`;
-      insertX.run(id, `X ${id}`, "approved");
-      insertLink.run(id, "u_many", "owner");
-    }
     const linkedCount = sqlite.prepare("SELECT COUNT(*) AS n FROM x_user_account_links WHERE auth_user_id = ?").get("u_many").n;
-    assert.equal(linkedCount, 100);
-
+    assert.equal(linkedCount, 81);
     const insertStaff = sqlite.prepare("INSERT INTO event_staff (id, event_id, x_user_id, display_name, permission_preset, custom_permission_keys_json) VALUES (?, ?, ?, ?, ?, ?)");
-    for (let i = 0; i < 100; i += 1) {
-      const id = `many_${i}`;
-      insertStaff.run(`u0717-excluded-${i}`, "u0717-d", id, `Excluded ${i}`, "public_staff", null);
-    }
-    insertStaff.run("u0717-primary-grant", "u0717-zprimary", "many_0", "Primary grant", "owner", null);
-
-    const expected = await refEdit("many", "ed-staff-boundary", "event");
-    const actual = await call(url("ed-staff-boundary", "", "event"), "tok-many");
-    assert.equal(expected.status, 200);
-    assert.equal(actual.status, expected.status);
-    assert.deepEqual(canon(actual.body), canon(expected.body));
-    assert.equal(actual.body.access.canOfferEventMode, true);
-    assert.equal(actual.stats.statements, 3);
-    assert.equal(actual.stats.batches, 0);
-    assert.equal(actual.stats.writes, 0);
-
-    // More than 100 rows inside the primary-first four-event set must not yield a partial permission context.
-    sqlite.prepare("DELETE FROM event_staff WHERE id LIKE ?").run("u0717-%");
-    for (let i = 0; i < 100; i += 1) {
-      const id = `many_${i}`;
-      insertStaff.run(`u0717-relevant-${i}`, "u0717-zprimary", id, `Relevant ${i}`, "owner", null);
-    }
-    insertStaff.run("u0717-relevant-101", "u0717-a", "many_0", "Relevant 101", "owner", null);
-
+    const clearStaff = () => sqlite.prepare("DELETE FROM event_staff WHERE id LIKE ?").run("u0717-%");
     const paths = [
       url("ed-staff-boundary", "", "event"),
       url("ed-staff-boundary", "/permissions", "event"),
       formUrl("ed-staff-boundary", "event"),
     ];
-    for (const path of paths) {
-      const response = await call(path, "tok-many");
-      assert.equal(response.status, 503, path);
-      assert.equal(response.body?.error, "unavailable", path);
+    const readOnly = (response, path) => {
       assert.equal(response.headers.get("cache-control"), "private, no-store", path);
       assert.equal(response.stats.statements, 3, path);
       assert.equal(response.stats.batches, 0, path);
       assert.equal(response.stats.writes, 0, path);
+    };
+    try {
+      // d/e are outside the four-event access set; 100 rows must not crowd out the primary grant.
+      for (let i = 0; i < 100; i += 1) {
+        insertStaff.run(`u0717-excluded-${i}`, i < 81 ? "u0717-d" : "u0717-e", `many_${i % 81}`, `Excluded ${i}`, "public_staff", null);
+      }
+      insertStaff.run("u0717-primary-grant", "u0717-zprimary", "many_0", "Primary grant", "manager", null);
+      const expected = await refEdit("many", "ed-staff-boundary", "event");
+      const actual = await call(paths[0], "tok-many");
+      assert.equal(expected.status, 200);
+      assert.equal(actual.status, expected.status);
+      assert.deepEqual(canon(actual.body), canon(expected.body));
+      assert.equal(actual.body.kind, "edit");
+      assert.equal(actual.body.access.canOfferEventMode, true);
+      readOnly(actual, paths[0]);
+
+      clearStaff();
+      // Exactly 100 relevant rows are complete; the 101st must reject every access projection.
+      for (let i = 0; i < 100; i += 1) {
+        insertStaff.run(`u0717-relevant-${i}`, i < 81 ? "u0717-zprimary" : "u0717-a", `many_${i % 81}`, `Relevant ${i}`, "manager", null);
+      }
+      for (const path of paths) {
+        const response = await call(path, "tok-many");
+        assert.equal(response.status, 200, path);
+        readOnly(response, path);
+      }
+      insertStaff.run("u0717-relevant-101", "u0717-a", "many_19", "Relevant 101", "manager", null);
+      for (const path of paths) {
+        const response = await call(path, "tok-many");
+        assert.equal(response.status, 503, path);
+        assert.deepEqual(response.body, { error: "unavailable" }, path);
+        readOnly(response, path);
+      }
+    } finally {
+      clearStaff();
     }
   });
 
