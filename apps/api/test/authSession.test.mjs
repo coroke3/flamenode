@@ -800,17 +800,22 @@ async function request(db, token, mode, field="ban") {
   // existing session middleware/requireAuth and actual D1 .first() transport.
   const observed = {
     prepare(sql) {
-      const hasRawProjection = sql.split(oldProjection).length === 2;
-      const hasCompactProjection = sql.split(proposedProjection).length === 2;
-      if (!/^\s*SELECT\b/i.test(sql) || (!hasRawProjection && !hasCompactProjection)) {
+      // Match the actual compact BAN expression, including its source line
+      // break. Do not normalize the full SQL (string literals are significant).
+      const matches = field === "ban"
+        ? [...sql.matchAll(/CASE WHEN typeof\(u\."is_banned"\) IN \('integer','real'\)\s+AND u\."is_banned" = 1 THEN 1 ELSE 0 END AS user_is_banned,/g)]
+        : [];
+      const actualProjection = field === "ban"
+        ? (matches.length === 1 ? matches[0][0] : null)
+        : (sql.split(oldProjection).length === 2 ? oldProjection : null);
+      if (!/^\s*SELECT\b/i.test(sql) || actualProjection === null) {
         throw new Error("SEC713_UNEXPECTED_QUERY");
       }
-      // The owner branch now contains the compact BAN projection. Reconstruct
-      // the legacy form for the raw half of this parity diagnostic, while the
-      // compact half executes the exact current source expression.
-      const selectedSql = mode === "compact"
-        ? (hasRawProjection ? sql.replace(oldProjection, proposedProjection) : sql)
-        : (hasCompactProjection ? sql.replace(proposedProjection, oldProjection) : sql);
+      // The BAN compact half executes the current runtime SQL unchanged;
+      // reconstruct the legacy half. Role is still raw in the runtime.
+      const selectedSql = field === "ban"
+        ? (mode === "raw" ? sql.replace(actualProjection, oldProjection) : sql)
+        : (mode === "compact" ? sql.replace(actualProjection, proposedProjection) : sql);
       const statement = db.prepare(selectedSql);
       return {bind(...args) {
         const bound = statement.bind(...args);
@@ -1077,8 +1082,8 @@ test("SEC-713: compact BAN receipt preserves strict numeric-one semantics and se
     ["null", null], ["fraction", 1.5],
     ["numeric text", "1"], ["numeric leading zero", "01"],
     ["numeric exponent", "1e0"], ["numeric padded", " 1 "],
-    ["non-numeric text", "true"], ["raw NUL suffix", "1\\u0000suffix"],
-    ["raw NUL prefix", "\\u00001"], ["binary one", Buffer.from([1])],
+    ["non-numeric text", "true"], ["raw NUL suffix", "1\u0000suffix"],
+    ["raw NUL prefix", "\u00001"], ["binary one", Buffer.from([1])],
     ["text-like BLOB", Buffer.from("1")],
     ["large TEXT", "x".repeat(180_000)], ["large BLOB", Buffer.alloc(180_000, 1)],
     ["large numeric padding", "1" + " ".repeat(180_000)],
@@ -1088,6 +1093,8 @@ test("SEC-713: compact BAN receipt preserves strict numeric-one semantics and se
   for (const [label, value] of cases) {
     d1.setBan(USERS.valid.id, value);
     const before = d1.readBan(USERS.valid.id);
+    if (label === "raw NUL suffix") assert.equal(before.bytes, "3100737566666978", label);
+    if (label === "raw NUL prefix") assert.equal(before.bytes, "0031", label);
     // Compare the actual legacy SELECT result, not the bound fixture value:
     // SQLite INTEGER affinity and provider decoding can differ.
     const expected = before.value === 1 ? 1 : 0;
