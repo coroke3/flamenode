@@ -167,7 +167,7 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
          UNION ALL
          SELECT 'ev' AS k, ${optionObject("ev")}, 'slot_part_gap_minutes', ev.slot_part_gap_minutes) AS j FROM ev
          UNION ALL
-         SELECT 'group' AS k, json_object('n', COUNT(*), 'min', MIN(slots.start_time), 'max', MAX(slots.start_time)) AS j
+         SELECT 'group' AS k, json_object('n', COUNT(*), 'min', MIN(CASE WHEN typeof(slots.start_time) IN ('integer', 'real') THEN slots.start_time END), 'max', MAX(CASE WHEN typeof(slots.start_time) IN ('integer', 'real') THEN slots.start_time END)) AS j
            FROM slots
            WHERE EXISTS (SELECT 1 FROM go)
              AND slots.event_id = (SELECT event_id FROM slot)

@@ -529,6 +529,70 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(body.submitBlock, null);
   });
 
+  test("T05b slotted: reservation-group span includes numeric SQLite values only (CURRENT parity)", async () => {
+    const update = sqlite.prepare("UPDATE slots SET start_time = ? WHERE id = ?");
+    const updateBlob = sqlite.prepare("UPDATE slots SET start_time = CAST(? AS BLOB) WHERE id = ?");
+    const expectedStart = NOW + 100_000;
+    const expectedEnd = expectedStart + 1800 + 900;
+    const assertSpan = async (label, start, end) => {
+      const result = await call("/api/personal/entry/slotted?slot=sl-g1", "tok-alice");
+      assert.equal(result.status, 200, label);
+      assert.equal(result.headers.get("cache-control"), "private, no-store", label);
+      const current = await refSlotted("alice", "sl-g1");
+      assert.deepEqual(
+        {
+          start_time: result.body.slot.start_time,
+          end_time: result.body.slot.end_time,
+          group_size: result.body.slot.group_size,
+        },
+        {
+          start_time: current.slot.start_time,
+          end_time: current.slot.end_time,
+          group_size: current.slot.group_size,
+        },
+        label,
+      );
+      assert.equal(result.body.slot.start_time, start, label);
+      assert.equal(result.body.slot.end_time, end, label);
+      assert.equal(result.body.slot.group_size, 3, label);
+      assert.equal(result.stats.statements, 3, label);
+      assert.equal(result.stats.batches, 0, label);
+      assert.equal(result.stats.writes, 0, label);
+      assert.ok(result.stats.maxBinds <= 100, label);
+      assert.ok(Buffer.byteLength(result.text, "utf8") <= 64 * 1024, label);
+    };
+
+    sqlite.exec("SAVEPOINT slotted_group_numeric_span");
+    try {
+      const cases = [
+        ["NULL sibling", () => update.run(null, "sl-g2")],
+        ["nonnumeric TEXT sibling", () => update.run("legacy900", "sl-g2")],
+        ["empty TEXT sibling", () => update.run("", "sl-g2")],
+        ["oversized TEXT sibling", () => update.run("x".repeat(180_000), "sl-g2")],
+        ["BLOB sibling", () => updateBlob.run("blob-start-time", "sl-g2")],
+        ["oversized BLOB sibling", () => updateBlob.run("b".repeat(180_000), "sl-g2")],
+      ];
+      for (const [label, apply] of cases) {
+        apply();
+        await assertSpan(label, expectedStart, expectedEnd);
+      }
+
+      update.run(String(expectedStart + 900), "sl-g2");
+      const numericStorageType = sqlite
+        .prepare("SELECT typeof(start_time) AS storage_type FROM slots WHERE id = 'sl-g2'")
+        .all()[0]?.storage_type;
+      assert.equal(numericStorageType, "integer", "numeric text is coerced by the column's INTEGER affinity");
+      await assertSpan("numeric TEXT affinity control", expectedStart, expectedEnd);
+
+      update.run(null, "sl-g1");
+      update.run(null, "sl-g2");
+      update.run(null, "sl-g3");
+      await assertSpan("all-NULL group with NULL selected slot", null, null);
+    } finally {
+      sqlite.exec("ROLLBACK TO slotted_group_numeric_span; RELEASE slotted_group_numeric_span");
+    }
+  });
+
   test("IDOR slotted: other users' slots are 404, foreign reservation only while 'reserved' with a matching active X", async () => {
     const get = async (user, slot) => (await call(`/api/personal/entry/slotted?slot=${slot}`, `tok-${user}`));
     assert.equal((await get("alice", "sl-bob")).status, 404, "bob's slot");
