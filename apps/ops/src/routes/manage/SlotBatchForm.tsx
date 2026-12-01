@@ -66,8 +66,10 @@ function parseJstMinute(value: string): number | null {
   return utc / 60000;
 }
 
-function decimalInteger(raw: FormDataEntryValue | null, min: number, max: number): number | null {
-  if (typeof raw !== "string" || !/^\d+$/.test(raw)) return null;
+function coercedInteger(raw: FormDataEntryValue | null, min: number, max: number): number | null {
+  if (typeof raw !== "string") return null;
+  // CURRENT uses z.coerce.number().int(); mirror Number() coercion rather
+  // than narrowing accepted numeric input to a decimal-digit regex.
   const n = Number(raw);
   return Number.isSafeInteger(n) && n >= min && n <= max ? n : null;
 }
@@ -93,15 +95,20 @@ export function parseSlotGenerateForm(data: FormData, mode: "time" | "count"): S
     } };
   }
 
-  const count = decimalInteger(data.get("count"), 1, MAX_GENERATE_COUNT);
-  const start = decimalInteger(data.get("start_index"), 0, 9999);
+  const count = coercedInteger(data.get("count"), 1, MAX_GENERATE_COUNT);
+  const parsedStart = data.get("start_index") === null
+    ? 1 : coercedInteger(data.get("start_index"), 0, 9999);
+  // CURRENT's generateSlotsBatch clamps 0/empty to Math.max(1, value || 1).
+  const start = parsedStart === null ? null : Math.max(1, parsedStart || 1);
   const prefix = data.get("label_prefix");
-  if (count === null || start === null || typeof prefix !== "string" ||
-      prefix.trim().length > 40) {
+  if (count === null || start === null ||
+      (prefix !== null && typeof prefix !== "string") ||
+      (typeof prefix === "string" && prefix.trim().length > 40)) {
     return { ok: false, message: "作成枠数・開始番号・ラベル接頭辞を確認してください。" };
   }
+  const labelPrefix = typeof prefix === "string" ? prefix.trim() || "No." : "No.";
   return { ok: true, value: {
-    mode: "count", count, start_index: start, label_prefix: prefix.trim(),
+    mode: "count", count, start_index: start, label_prefix: labelPrefix,
   } };
 }
 
@@ -217,7 +224,7 @@ export function SlotBatchForm({
         </label>
         <label className="fn-label">開始番号
           <input className="fn-input" type="number" name="start_index"
-            min={0} max={9999} defaultValue={1} required disabled={busy} />
+            min={0} max={9999} defaultValue={1} disabled={busy} />
         </label>
       </div>}
       <p className="fn-console-note">1回につき最大100件。生成時はサーバー側で権限と既存枠を再検証します。</p>

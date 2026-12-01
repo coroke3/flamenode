@@ -44,16 +44,33 @@ test("MIG-0722 U02b-1: count generation preserves CURRENT bounds, rejects coerci
   const values = { count: "100", label_prefix: "  No.  ", start_index: "0" };
   assert.deepEqual(parseSlotGenerateForm(data(values), "count"), {
     ok: true,
-    value: { mode: "count", count: 100, label_prefix: "No.", start_index: 0 },
+    value: { mode: "count", count: 100, label_prefix: "No.", start_index: 1 },
   });
   for (const overrides of [
     { count: "0" }, { count: "101" }, { count: "true" }, { count: "1.1" },
-    { count: " 1" }, { start_index: "10000" }, { start_index: "-1" },
+    { start_index: "10000" }, { start_index: "-1" },
     { start_index: "1.5" }, { label_prefix: "x".repeat(41) },
   ]) {
     assert.equal(parseSlotGenerateForm(data({ ...values, ...overrides }), "count").ok,
       false, JSON.stringify(overrides));
   }
+
+  assert.deepEqual(parseSlotGenerateForm(data({
+    count: "100", label_prefix: "", start_index: "0",
+  }), "count"), {
+    ok: true, value: { mode: "count", count: 100, label_prefix: "No.", start_index: 1 },
+  }, "CURRENT defaults an empty prefix to No. and clamps start index 0 to 1");
+  assert.deepEqual(parseSlotGenerateForm(data({
+    count: "1e2", label_prefix: "  No.  ", start_index: "1e2",
+  }), "count"), {
+    ok: true, value: { mode: "count", count: 100, label_prefix: "No.", start_index: 100 },
+  }, "CURRENT z.coerce.number accepts numeric exponent notation");
+  assert.deepEqual(parseSlotGenerateForm(data({
+    count: " 1 ", label_prefix: "   ", start_index: "",
+  }), "count"), {
+    ok: true, value: { mode: "count", count: 1, label_prefix: "No.", start_index: 1 },
+  }, "CURRENT coerces whitespace/empty numeric fields before action defaults");
+
   assert.equal(parseSlotGenerateForm(new FormData(), "count").ok, false);
 });
 
