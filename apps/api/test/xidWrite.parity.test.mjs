@@ -863,6 +863,7 @@ if (runUnderRootTsx(import.meta.url)) {
       { label: "actor name 768 emoji UTF-8 bytes", icon: "https://cdn.example/icon", actorName: "\u{1f642}".repeat(192), invalid: 0, status: 200, current: true },
       { label: "actor name 772 emoji UTF-8 bytes", icon: "https://cdn.example/icon", actorName: "\u{1f642}".repeat(193), nameOmitted: 1, invalid: 0, status: 200, current: true },
       { label: "all oversized actor fields exact", icon: longUrl, actorImage: longUrl, actorName: hugeControls, omitted: 1, actorImageOmitted: 1, nameOmitted: 1, invalid: 0, status: 200, current: true },
+      { label: "actor name oversized raw NUL exact", icon: "https://cdn.example/icon", actorName: "x\0" + "y".repeat(768), nameOmitted: 1, invalid: 0, status: 200, current: true },
       { label: "actor name BLOB remains invalid", icon: "https://cdn.example/icon", actorName: Buffer.alloc(769, 120), nameInvalid: true, invalid: 1, status: 503, reason: "db_unavailable" },
       { label: "actor name on different target is not exempt", icon: "https://cdn.example/icon", actorName: "n".repeat(769), nameInvalid: true, invalid: 1, status: 503, requested: "x_new_owner_target",
         change: w => {
@@ -961,7 +962,15 @@ if (runUnderRootTsx(import.meta.url)) {
         }
         assert.equal(w.d1.stats.reads - reads, 2, fixture.label);
         assert.equal(w.d1.stats.batches - batches, 0, fixture.label);
-        if (fixture.actorName !== undefined) assert.deepEqual(w.sqlite.prepare("SELECT x_name FROM x_users WHERE id = ?").get("x_owner").x_name, fixture.actorName, fixture.label);
+        if (fixture.actorName !== undefined) {
+          // node:sqlite returns a Uint8Array for BLOB, not the bound Buffer,
+          // and may truncate TEXT at raw NUL. Compare persisted storage bytes.
+          const stored = w.sqlite.prepare(
+            "SELECT typeof(x_name) AS kind, hex(CAST(x_name AS BLOB)) AS hex FROM x_users WHERE id = ?",
+          ).get("x_owner");
+          assert.equal(stored.kind, typeof fixture.actorName === "string" ? "text" : "blob", fixture.label);
+          assert.equal(stored.hex, Buffer.from(fixture.actorName).toString("hex").toUpperCase(), fixture.label);
+        }
         assert.deepEqual(snapshot(w), before, fixture.label);
         assert.equal(w.bucket.ops.puts.length + w.bucket.ops.deletes.length, 0, fixture.label);
         if (fixture.current) {
