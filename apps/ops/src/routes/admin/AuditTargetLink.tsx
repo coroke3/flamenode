@@ -1,4 +1,5 @@
 import * as React from "react";
+import { auditDetailHref } from "../../lib/auditListQuery.js";
 
 /** Preserve CURRENT AuditTargetLink routes and unknown-table plain-text behavior. */
 export function auditTargetLinks(tableName:string,id:string):{
@@ -27,4 +28,14 @@ export function AuditTargetLink({tableName,recordId,maxChars=24}:{
     {links.publicHref&&<a href={links.publicHref} className="fn-btn fn-btn-ghost fn-btn-sm"
       aria-label="公開ページを開く">公開</a>}
   </span>;
+}
+
+/** Retain the original text when the current detail route cannot address it. */
+export function AuditDetailLink({id,children,style}:{
+  id:string;children:React.ReactNode;style?:React.CSSProperties;
+}):React.ReactElement {
+  const href = auditDetailHref(id);
+  return href === null
+    ? <span style={style}>{children} <small className="fn-muted">詳細表示不可</small></span>
+    : <a href={href} style={style}>{children}</a>;
 }

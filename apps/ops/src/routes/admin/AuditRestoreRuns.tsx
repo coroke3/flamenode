@@ -4,6 +4,7 @@ import { createAdminAuditApi, type AuditAuditApi } from "../../api/adminAudit.js
 import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { formatRelative } from "./adminFormat.js";
+import { AuditDetailLink } from "./AuditTargetLink.js";
 
 const format = (at:number):string=>{
   const date=new Date(at*1000);
@@ -42,7 +43,7 @@ export function AuditRestoreRunsContent({state}:{
           </td>
           <td><span className={"fn-badge "+(run.status==="success"?"fn-badge-accent":"fn-badge-danger")}>{run.status}</span></td>
           <td style={{fontFamily:"monospace",fontSize:11}}>
-            <a href={"/admin/audit/"+encodeURIComponent(run.audit_log_id)}>{run.audit_log_id}</a>
+            <AuditDetailLink id={run.audit_log_id}>{run.audit_log_id}</AuditDetailLink>
           </td>
           <td style={{fontSize:12}}>{run.log?<>
             <span style={{fontFamily:"monospace"}}>{run.log.table_name}</span>

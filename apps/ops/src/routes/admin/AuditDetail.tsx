@@ -5,6 +5,7 @@ import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { formatUnix, formatRelative } from "./adminFormat.js";
 import { AuditRestoreForm } from "./AuditRestoreForm.js";
+import { AuditDetailLink } from "./AuditTargetLink.js";
 import { AuditDiffGrid, parseAuditChanges } from "./AuditDiffGrid.js";
 
 const STATUS_LABELS:Record<string,string> = {
@@ -129,10 +130,10 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
   return <>
     <header className="fn-page-head"><h1>監査ログ {row.id}</h1><p>{formatUnix(row.created_at)} ({formatRelative(row.created_at)})</p></header>
     <nav aria-label="同テーブル・同 target_id の前後遷移" className="fn-panel-actions">
-      {detail.prev&&<a href={"/admin/audit/"+encodeURIComponent(detail.prev.id)}>
-        前 ({formatUnix(detail.prev.created_at)})</a>}
-      {detail.next&&<a href={"/admin/audit/"+encodeURIComponent(detail.next.id)}>
-        次 ({formatUnix(detail.next.created_at)})</a>}
+      {detail.prev&&<AuditDetailLink id={detail.prev.id}>
+        前 ({formatUnix(detail.prev.created_at)})</AuditDetailLink>}
+      {detail.next&&<AuditDetailLink id={detail.next.id}>
+        次 ({formatUnix(detail.next.created_at)})</AuditDetailLink>}
       <a href={historyHref}>同じ target_id を一覧表示</a>
     </nav>
     <section className="fn-panel" aria-label="基本情報">

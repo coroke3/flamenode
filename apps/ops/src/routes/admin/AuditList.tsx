@@ -3,11 +3,11 @@ import { useLocation } from "react-router-dom";
 import type { AdminAuditListResponse } from "@flamenode/contracts";
 import { createAdminAuditApi, type AuditAuditApi } from "../../api/adminAudit.js";
 import type { OpsFetch, OpsResult } from "../../api/read.js";
-import { auditViewHref, parseAuditListQuery, type AuditListQuery, type AuditView } from "../../lib/auditListQuery.js";
+import { auditDetailSegment, auditViewHref, parseAuditListQuery, type AuditListQuery, type AuditView } from "../../lib/auditListQuery.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { formatUnix, formatRelative } from "./adminFormat.js";
 import { AuditDiffGrid } from "./AuditDiffGrid.js";
-import { AuditTargetLink } from "./AuditTargetLink.js";
+import { AuditDetailLink, AuditTargetLink } from "./AuditTargetLink.js";
 
 type AuditRow = AdminAuditListResponse["rows"][number];
 type Operator = AdminAuditListResponse["operators"][number];
@@ -124,7 +124,7 @@ function AuditResults({ query, data, api }: {
       : query.view === "table" ? <div style={{overflowX: "auto"}}><table className="fn-table">
         <thead><tr><th>日時</th><th>テーブル</th><th>操作</th><th>対象 ID</th><th>復元</th><th>実行者</th><th>変更差分サマリ</th></tr></thead>
         <tbody>{data.rows.map(row => <tr key={row.id}>
-          <td><a href={"/admin/audit/" + encodeURIComponent(row.id)} style={{whiteSpace:"nowrap"}}>{formatUnix(row.created_at)}</a>
+          <td><AuditDetailLink id={row.id} style={{whiteSpace:"nowrap"}}>{formatUnix(row.created_at)}</AuditDetailLink>
             <div className="fn-muted fn-text-xs">{formatRelative(row.created_at)}</div></td>
           <td style={{fontFamily:"monospace",fontSize:12}}>{row.table_name}</td>
           <td><OperationLabel operation={row.operation}/></td>
@@ -141,8 +141,8 @@ function AuditResults({ query, data, api }: {
             <div className="fn-audit-card-meta" style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
               <OperationLabel operation={row.operation}/>
               <RestoreStatusLabel status={row.restore_status}/>
-              <a href={"/admin/audit/" + encodeURIComponent(row.id)}
-                style={{fontFamily:"monospace",fontSize:12,color:"var(--text-secondary)"}}>{formatUnix(row.created_at)}</a>
+              <AuditDetailLink id={row.id}
+                style={{fontFamily:"monospace",fontSize:12,color:"var(--text-secondary)"}}>{formatUnix(row.created_at)}</AuditDetailLink>
               <span style={{marginLeft:"auto",fontSize:11,color:"var(--text-muted)"}}>{formatRelative(row.created_at)}</span>
             </div>
             <div style={{fontSize:12,fontFamily:"monospace",color:"var(--text-secondary)",wordBreak:"break-all",
@@ -192,8 +192,8 @@ function AuditTimeline({ rows, operators, api }: {
           background:"var(--bg-surface)",border:"1px solid var(--border-subtle)",borderRadius:"var(--radius-sm)"}}>
           <div className="fn-audit-timeline-meta" style={{display:"flex",gap:8,alignItems:"center",
             flexWrap:"wrap",fontSize:12}}>
-            <a href={"/admin/audit/" + encodeURIComponent(row.id)} style={{fontFamily:"monospace",
-              fontSize:11,color:"var(--text-secondary)",whiteSpace:"nowrap"}}>{formatUnix(row.created_at)}</a>
+            <AuditDetailLink id={row.id} style={{fontFamily:"monospace",
+              fontSize:11,color:"var(--text-secondary)",whiteSpace:"nowrap"}}>{formatUnix(row.created_at)}</AuditDetailLink>
             <OperationLabel operation={row.operation}/>
             <RestoreStatusLabel status={row.restore_status}/>
             <span style={{fontFamily:"monospace",fontSize:11,color:"var(--text-muted)"}}>{row.table_name}</span>
@@ -281,7 +281,7 @@ function AuditSummary({ row, api }: { row: AuditRow; api: AuditAuditApi }): Reac
     return <div>
       <span className="fn-badge fn-badge-soft">{keys.length} キー変更</span>
       <code> {keys.slice(0,6).join(", ")}{keys.length>6 ? " ほか " + (keys.length-6) + " 件" : ""}</code>
-      <AuditDiff row={row} api={api}/>
+      {auditDetailSegment(row.id) !== null && <AuditDiff row={row} api={api}/>}
     </div>;
   }
   return <span>{row.context ?? row.operation}</span>;

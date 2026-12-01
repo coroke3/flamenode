@@ -54,7 +54,7 @@ import {
   type AdminAuditListResponse,
 } from "@flamenode/contracts";
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
-import { auditListApiPath, type AuditListQuery } from "../lib/auditListQuery.js";
+import { auditDetailSegment, auditListApiPath, type AuditListQuery } from "../lib/auditListQuery.js";
 
 export type AuditPayloadField = "before" | "after" | "inverse";
 export type AuditAuditApi = AuditMutations & {
@@ -77,8 +77,10 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
   };
   return {
     async detail(id,signal) {
+      const segment = auditDetailSegment(id);
+      if (segment === null) return { status: "unavailable" };
       const result = await getValidated<AdminAuditDetailResponse>(readFetch,
-        "/api/admin-read/audit/" + encodeURIComponent(id), AdminAuditDetailResponseSchema, signal);
+        "/api/admin-read/audit/" + segment, AdminAuditDetailResponseSchema, signal);
       if (result.status !== "ok") return result;
       // The detail query selects a single exact audit ID. Never associate another
       // row's metadata or restore eligibility with the requested payload.
@@ -131,7 +133,9 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
           expectedTotal < 0 || expectedTotal > MAX_PAYLOAD_CHARS)) {
         return { status: "unavailable" };
       }
-      const path = "/api/admin-read/audit/" + encodeURIComponent(id) + "/payload/" + field;
+      const segment = auditDetailSegment(id);
+      if (segment === null) return { status: "unavailable" };
+      const path = "/api/admin-read/audit/" + segment + "/payload/" + field;
       let offset = 0;
       let total: number | null = expectedTotal ?? null;
       let pageSize: number | null = null;

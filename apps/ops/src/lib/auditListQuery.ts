@@ -62,3 +62,19 @@ export function auditViewHref(query: AuditListQuery, view: AuditView): string {
   params.set("view", view);
   return "/admin/audit?" + params.toString();
 }
+
+/** The existing Ops detail route cannot round-trip every legacy TEXT ID.
+ * Never normalize or substitute a stored identity. This is a local
+ * read/navigation guard, not a persistence rule or a recovery contract.
+ */
+export function auditDetailSegment(id: string): string | null {
+  if (!id || id === "." || id === ".." || /^(?:restore|settings)$/i.test(id)) return null;
+  // React Router turns a literal %2F in a decoded param into a slash.
+  if (/%2F/.test(id)) return null;
+  try { return encodeURIComponent(id); } catch { return null; }
+}
+
+export function auditDetailHref(id: string): string | null {
+  const segment = auditDetailSegment(id);
+  return segment === null ? null : "/admin/audit/" + segment;
+}

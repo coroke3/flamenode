@@ -12,12 +12,12 @@ import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
-import { parseAuditListQuery, auditListApiPath, auditViewHref } from "../.test-dist/apps/ops/src/lib/auditListQuery.js";
+import { parseAuditListQuery, auditListApiPath, auditViewHref, auditDetailHref, auditDetailSegment } from "../.test-dist/apps/ops/src/lib/auditListQuery.js";
 import { createAdminAuditApi } from "../.test-dist/apps/ops/src/api/adminAudit.js";
 import { AuditListContent, parseChangedKeys, parseAuditActorSnapshot } from "../.test-dist/apps/ops/src/routes/admin/AuditList.js";
 import { AdminAuditDetailRoute, OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
 import { createOpsApi } from "../.test-dist/apps/ops/src/api/account.js";
-import { MemoryRouter, Routes, Route, useNavigate } from "react-router-dom";
+import { MemoryRouter, Routes, Route, useNavigate, matchRoutes } from "react-router-dom";
 
 const row = (overrides={}) => ({
   id:"aud-1",table_name:"videos",target_id:"v1",operation:"UPDATE",
@@ -709,6 +709,67 @@ test("MIG-0733 U02: audit detail must match the exact requested ID before payloa
   assert.deepEqual(await read(encoded.row.id, encoded), { status: "ok", data: encoded });
 });
 
+
+test("MIG-0733 U01/U02/U03: unaddressable legacy audit IDs never become detail links or requests", async () => {
+  const base = "https://flamenode.test";
+  const routes = [
+    {path:"/admin/audit",id:"list"},
+    {path:"/admin/audit/restore",id:"restore"},
+    {path:"/admin/audit/settings",id:"settings"},
+    {path:"/admin/audit/:id",id:"detail"},
+  ];
+  const invalid = ["",".","..","restore","RESTORE","settings","Settings","legacy%2Fid","\ud800","\udc00"];
+  const valid = ["aud-1","audit/日本語","a?b#c","literal%2e","space here","😀","restore-1","a.b"];
+  for (const id of valid) {
+    const segment = auditDetailSegment(id);
+    assert.equal(segment,encodeURIComponent(id),id);
+    const url = new URL(auditDetailHref(id),base);
+    const match = matchRoutes(routes,url.pathname)?.at(-1);
+    assert.equal(match?.route.id,"detail",id);
+    assert.equal(match?.params.id,id,id);
+    const fixture = {...detailFixture,row:{...detailFixture.row,id}};
+    const api = createAdminAuditApi(async url => {
+      assert.equal(url,"/api/admin-read/audit/"+segment);
+      return new Response(JSON.stringify(fixture),{status:200});
+    });
+    assert.equal((await api.detail(id)).status,"ok",id);
+  }
+  // Characterize the existing browser/router aliases, rather than silently
+  // rewriting any legacy ID to the route or param it happens to reach.
+  assert.equal(new URL("/admin/audit/.",base).pathname,"/admin/audit/");
+  assert.equal(new URL("/admin/audit/..",base).pathname,"/admin/");
+  assert.equal(matchRoutes(routes,"/admin/audit/RESTORE")?.at(-1)?.route.id,"restore");
+  assert.notEqual(matchRoutes(routes,"/admin/audit/legacy%252Fid")?.at(-1)?.params.id,"legacy%2Fid");
+  let calls=0;
+  const api=createAdminAuditApi(async()=>{calls++;throw Error("unexpected network request");});
+  for (const id of invalid) {
+    assert.equal(auditDetailHref(id),null,JSON.stringify(id));
+    assert.deepEqual(await api.detail(id),{status:"unavailable"});
+    for (const field of ["before","after","inverse"]) {
+      assert.deepEqual(await api.payload(id,field,undefined,8),{status:"unavailable"});
+    }
+    for (const view of ["table","timeline","cards"]) {
+      const html=renderToStaticMarkup(React.createElement(AuditListContent,{
+        query:parseAuditListQuery("?view="+view),
+        state:{status:"ok",data:{...sample,rows:[row({id})]}},api,
+      }));
+      assert.match(html,/詳細表示不可/);
+      assert.doesNotMatch(html,/aria-expanded="false"[^>]*>差分/);
+    }
+    const detail={...detailFixture,prev:{...detailFixture.prev,id},next:{...detailFixture.next,id}};
+    const detailHtml=renderToStaticMarkup(React.createElement(AuditDetailContent,{
+      id:"aud-1",state:{status:"ok",data:detail},api,
+    }));
+    assert.equal((detailHtml.match(/詳細表示不可/g)??[]).length,2);
+    const runHtml=renderToStaticMarkup(React.createElement(AuditRestoreRunsContent,{
+      state:{status:"ok",data:{runs:[{id:"run",audit_log_id:id,status:"success",
+        executed_at:1735689600,executed_by_user_id:"admin",reason:"repair",
+        error_message:null,log:null}]}},
+    }));
+    assert.match(runHtml,/詳細表示不可/);
+  }
+  assert.equal(calls,0);
+});
 
 test("MIG-0733 U02: mismatched detail payload receipt keeps mounted restore and diff unavailable", async () => {
   const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit/aud-1"});
