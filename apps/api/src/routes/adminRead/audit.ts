@@ -55,7 +55,7 @@ type AuditLengthColumns = { before_len: number | null; after_len: number | null;
 // faithful UTF-8 decoding; they do not bound the existing metadata/actor
 // transfer, actual D1 provider envelope, malformed UTF-8 expansion or CPU.
 export const STAGED_DIFF_ROW_WEIGHT_LIMIT = 16 * 1024;
-export const STAGED_DIFF_TOTAL_WEIGHT_LIMIT = 32 * 1024;
+export const STAGED_DIFF_TOTAL_WEIGHT_LIMIT = 16 * 1024;
 
 export function buildStagedAuditListDiffSql(where: string): string {
   const columns = ["a.before_json", "a.after_json"];
@@ -122,9 +122,9 @@ export function summarizeStagedAuditListDiff(row: StagedAuditDiffReceipt): Stage
 
 /**
  * Staged compact metadata projection for the first-oversized-row S2 gap.
- * This is a separate 16 KiB allocation; the staged before/after diff pair
- * owns the remaining 32 KiB of the 48 KiB list-row transfer envelope.
- * It is deliberately not mounted into GET /audit or the public DTO yet.
+ * Identity plus verbose metadata use 16 KiB; the staged before/after diff
+ * pair uses 16 KiB and the operator join reserves 16 KiB. This 48 KiB
+ * allocation is provisional and is not mounted into GET /audit or the DTO.
  */
 export const STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT = 8 * 1024;
 export const STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT = 16 * 1024;
