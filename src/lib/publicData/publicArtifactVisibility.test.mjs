@@ -130,6 +130,46 @@ test("enforced x-user fences remove public event staff without treating row ids 
   ]);
 });
 
+test("enforced X fences inspect both reference fields and reject malformed present identities", () => {
+  const context = buildPublicArtifactVisibilityContext({
+    schema_version: 1,
+    revision: 1,
+    entities: [{
+      entity_type: "x_user",
+      entity_id: "BlockedUser",
+      fence_token: "x-token",
+      blocked_at: 1,
+    }],
+  });
+  const members = [
+    { id: "member-empty-primary", x_user_id: "", x_id: "blockeduser" },
+    { id: "member-second-blocked", x_user_id: "visible", x_id: "blockeduser" },
+    { id: "member-malformed-primary", x_user_id: { legacy: "bad" }, x_id: "visible" },
+    { id: "member-internal", x_user_id: null, display_name: "No X identity" },
+    { id: "member-safe", x_user_id: "visible", x_id: "also-visible" },
+  ];
+  const chapters = members.map((member) => ({
+    id: "chapter-" + member.id,
+    video_member_id: member.id,
+  }));
+  const filtered = filterPublicArtifactPayload("video", {
+    video: { id: "v1", visibility_status: "public" },
+    public_members: members,
+    member_chapters: chapters,
+  }, context);
+  assert.deepEqual(filtered?.public_members, [members[3], members[4]]);
+  assert.deepEqual(filtered?.member_chapters, [chapters[3], chapters[4]]);
+
+  const users = filterPublicArtifactPayload("users_index", {
+    items: [
+      { x_id: { legacy: "bad" }, id: "visible", approval_status: "approved" },
+      { x_id: null, id: "blockeduser", approval_status: "approved" },
+      { x_id: "visible", approval_status: "approved" },
+    ],
+  }, context);
+  assert.deepEqual(users?.items, [{ x_id: "visible", approval_status: "approved" }]);
+});
+
 test("event release filter removes fenced videos and adjusts the public count", () => {
   const filtered = filterPublicArtifactPayload(
     "event_release",

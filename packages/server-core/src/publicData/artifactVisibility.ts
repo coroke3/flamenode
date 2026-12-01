@@ -100,7 +100,14 @@ function isPublicUserRow(
 ): boolean {
   const row = asRecord(value);
   if (!row) return false;
-  const id = String(row.x_id ?? row.id ?? "").trim().toLowerCase();
+  const rawId = row.x_id ?? row.id ?? "";
+  // In enforce mode, a present non-TEXT identity is not evidence that the
+  // row is unrelated to a blocked X user. Preserve the old coercion only
+  // when no visibility context is supplied (off/observe compatibility).
+  if (context && typeof rawId !== "string") return false;
+  const id = typeof rawId === "string"
+    ? rawId.trim().toLowerCase()
+    : String(rawId).trim().toLowerCase();
   if (id && context?.blockedUserIds.has(id)) return false;
   if (
     row.approval_status != null &&
@@ -132,9 +139,16 @@ function isPublicXReferenceRow(
 ): boolean {
   const row = asRecord(value);
   if (!row || !context) return true;
-  const raw = row.x_user_id ?? row.x_id;
-  if (typeof raw !== "string" || !raw.trim()) return true;
-  return !context.blockedUserIds.has(raw.trim().toLowerCase());
+  // Both fields are X identities; an empty/malformed preferred field
+  // must not mask a blocked value in the other field. Missing/empty identities
+  // remain compatible with legacy internal-only member/staff rows.
+  for (const raw of [row.x_user_id, row.x_id]) {
+    if (raw == null || raw === "") continue;
+    if (typeof raw !== "string") return false;
+    const id = raw.trim().toLowerCase();
+    if (id && context.blockedUserIds.has(id)) return false;
+  }
+  return true;
 }
 
 function filterRows(
