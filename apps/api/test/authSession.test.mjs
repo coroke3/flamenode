@@ -691,7 +691,7 @@ test("T03: banned user is resolved with is_banned=1 and rejected by requireAuth"
 });
 
 
-test("SEC-713: local Workerd D1 BAN and role transport diagnostics before compact projection adoption", { timeout:120_000 }, async () => {
+test("SEC-713: local Workerd D1 BAN and role transport parity after compact BAN projection adoption", { timeout:120_000 }, async () => {
   const fs=await import("node:fs");
   const path=await import("node:path");
   const net=await import("node:net");
@@ -800,10 +800,18 @@ async function request(db, token, mode, field="ban") {
   // existing session middleware/requireAuth and actual D1 .first() transport.
   const observed = {
     prepare(sql) {
-      if (!/^\s*SELECT\b/i.test(sql) || sql.split(oldProjection).length !== 2) {
+      const hasRawProjection = sql.split(oldProjection).length === 2;
+      const hasCompactProjection = sql.split(proposedProjection).length === 2;
+      if (!/^\s*SELECT\b/i.test(sql) || (!hasRawProjection && !hasCompactProjection)) {
         throw new Error("SEC713_UNEXPECTED_QUERY");
       }
-      const statement = db.prepare(mode==="compact"?sql.replace(oldProjection,proposedProjection):sql);
+      // The owner branch now contains the compact BAN projection. Reconstruct
+      // the legacy form for the raw half of this parity diagnostic, while the
+      // compact half executes the exact current source expression.
+      const selectedSql = mode === "compact"
+        ? (hasRawProjection ? sql.replace(oldProjection, proposedProjection) : sql)
+        : (hasCompactProjection ? sql.replace(proposedProjection, oldProjection) : sql);
+      const statement = db.prepare(selectedSql);
       return {bind(...args) {
         const bound = statement.bind(...args);
         return {async first() {
