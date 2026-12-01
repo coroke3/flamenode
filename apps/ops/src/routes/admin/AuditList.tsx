@@ -5,7 +5,7 @@ import { createAdminAuditApi, type AuditAuditApi } from "../../api/adminAudit.js
 import type { OpsFetch, OpsResult } from "../../api/read.js";
 import { auditViewHref, parseAuditListQuery, type AuditListQuery, type AuditView } from "../../lib/auditListQuery.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
-import { formatRelative } from "./adminFormat.js";
+import { formatUnix, formatRelative } from "./adminFormat.js";
 import { AuditDiffGrid } from "./AuditDiffGrid.js";
 import { AuditTargetLink } from "./AuditTargetLink.js";
 
@@ -24,14 +24,6 @@ const STATUSES: readonly [string, string][] = [
   ["not_restorable","復元不可"],["blocked","競合"],["failed","失敗"],
 ];
 
-function dateLabel(seconds: number): string {
-  const date = new Date(seconds * 1000);
-  if (Number.isNaN(date.getTime())) return "-";
-  return new Intl.DateTimeFormat("ja-JP", {
-    timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit",
-  }).format(date);
-}
 export function parseChangedKeys(raw: string | null): string[] {
   if (!raw) return [];
   try {
@@ -123,13 +115,16 @@ function AuditResults({ query, data, api }: {
       </nav>
     </div>
     {data.truncated && <p role="status" className="fn-entry-status fn-entry-status--warn">
-      応答サイズの制限により一部の結果を省略しました。検索条件を絞り込んでください。
+      {data.rows.length === 0
+        ? "応答サイズの制限により結果を表示できません。検索条件を絞り込んでください。"
+        : "応答サイズの制限により一部の結果を省略しました。検索条件を絞り込んでください。"}
     </p>}
-    {data.rows.length === 0 ? <p className="fn-empty-message">該当する監査ログはありません。</p>
+    {data.rows.length === 0
+      ? (data.truncated ? null : <p className="fn-empty-message">該当する監査ログはありません。</p>)
       : query.view === "table" ? <div style={{overflowX: "auto"}}><table className="fn-table">
         <thead><tr><th>日時</th><th>テーブル</th><th>操作</th><th>対象 ID</th><th>復元</th><th>実行者</th><th>変更差分サマリ</th></tr></thead>
         <tbody>{data.rows.map(row => <tr key={row.id}>
-          <td><a href={"/admin/audit/" + encodeURIComponent(row.id)} style={{whiteSpace:"nowrap"}}>{dateLabel(row.created_at)}</a>
+          <td><a href={"/admin/audit/" + encodeURIComponent(row.id)} style={{whiteSpace:"nowrap"}}>{formatUnix(row.created_at)}</a>
             <div className="fn-muted fn-text-xs">{formatRelative(row.created_at)}</div></td>
           <td style={{fontFamily:"monospace",fontSize:12}}>{row.table_name}</td>
           <td><OperationLabel operation={row.operation}/></td>
@@ -147,7 +142,7 @@ function AuditResults({ query, data, api }: {
               <OperationLabel operation={row.operation}/>
               <RestoreStatusLabel status={row.restore_status}/>
               <a href={"/admin/audit/" + encodeURIComponent(row.id)}
-                style={{fontFamily:"monospace",fontSize:12,color:"var(--text-secondary)"}}>{dateLabel(row.created_at)}</a>
+                style={{fontFamily:"monospace",fontSize:12,color:"var(--text-secondary)"}}>{formatUnix(row.created_at)}</a>
               <span style={{marginLeft:"auto",fontSize:11,color:"var(--text-muted)"}}>{formatRelative(row.created_at)}</span>
             </div>
             <div style={{fontSize:12,fontFamily:"monospace",color:"var(--text-secondary)",wordBreak:"break-all",
@@ -198,7 +193,7 @@ function AuditTimeline({ rows, operators, api }: {
           <div className="fn-audit-timeline-meta" style={{display:"flex",gap:8,alignItems:"center",
             flexWrap:"wrap",fontSize:12}}>
             <a href={"/admin/audit/" + encodeURIComponent(row.id)} style={{fontFamily:"monospace",
-              fontSize:11,color:"var(--text-secondary)",whiteSpace:"nowrap"}}>{dateLabel(row.created_at)}</a>
+              fontSize:11,color:"var(--text-secondary)",whiteSpace:"nowrap"}}>{formatUnix(row.created_at)}</a>
             <OperationLabel operation={row.operation}/>
             <RestoreStatusLabel status={row.restore_status}/>
             <span style={{fontFamily:"monospace",fontSize:11,color:"var(--text-muted)"}}>{row.table_name}</span>

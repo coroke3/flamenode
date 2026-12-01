@@ -153,7 +153,7 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
       <Meta label="復元戦略" value={row.restore_strategy}/>
       <Meta label="retention_class" value={row.retention_class}/>
       <Meta label="payload_size_bytes" value={String(row.payload_size_bytes)}/>
-      {row.expires_at&&<Meta label="有効期限" value={formatUnix(row.expires_at)+" ("+formatRelative(row.expires_at)+")"}/>}
+      {row.expires_at ? <Meta label="有効期限" value={formatUnix(row.expires_at)+" ("+formatRelative(row.expires_at)+")"}/> : null}
       {targetLink&&<Meta label="詳細ページ" value="開く" href={targetLink}/>}
     </section>
     {actorSnapshot!==null&&<section className="fn-panel"><h2>実行者スナップショット (当時)</h2>

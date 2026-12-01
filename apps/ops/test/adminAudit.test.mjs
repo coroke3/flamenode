@@ -367,15 +367,29 @@ test("MIG-0733 U01: all three views retain count, identity and diff affordance; 
     assert.match(html,/aud-1/);
     assert.match(html,/差分/);
     assert.match(html,/結果を省略しました/);
+    assert.ok(html.includes(formatUnix(sample.rows[0].created_at)),view+" CURRENT minute-precision timestamp");
     assert.match(html,/aria-selected="true"/);
     assert.match(html,/name="actor"/);
     assert.match(html,/name="view"/);
     assert.match(html,/href="\/admin\/audit\/aud-1"/);
   }
-  const empty=renderToStaticMarkup(React.createElement(AuditListContent,{
-    query:parseAuditListQuery(""),state:{status:"ok",data:{...sample,rows:[]}},api,
-  }));
-  assert.match(empty,/該当する監査ログはありません/);
+  for(const view of ["table","timeline","cards"]){
+    const query=parseAuditListQuery("?view="+view);
+    const empty=renderToStaticMarkup(React.createElement(AuditListContent,{
+      query,state:{status:"ok",data:{...sample,rows:[],truncated:false}},api,
+    }));
+    assert.match(empty,/該当する監査ログはありません/);
+    assert.doesNotMatch(empty,/応答サイズの制限/);
+    // The API can truncate even the very first matching row.
+    const truncated=renderToStaticMarkup(React.createElement(AuditListContent,{
+      query,state:{status:"ok",data:{...sample,rows:[],truncated:true}},api,
+    }));
+    assert.match(truncated,/0 件表示中/);
+    assert.match(truncated,/応答サイズの制限により結果を表示できません/);
+    assert.match(truncated,/検索条件を絞り込んでください/);
+    assert.doesNotMatch(truncated,/該当する監査ログはありません/);
+    assert.doesNotMatch(truncated,/href="\/admin\/audit\/aud-1"/);
+  }
 });
 
 test("MIG-0733 U01: restore status badges preserve CURRENT row visibility in all list views",()=>{
@@ -997,6 +1011,31 @@ test("MIG-0733 U02: detail page shows neighbor navigation, raw payload and gated
   }));
   assert.match(diff,/差分/);
   assert.doesNotMatch(diff,/inverse_patch_json/);
+});
+
+test("MIG-0733 U02: null and epoch-zero expiry omit metadata without a stray React zero",()=>{
+  const api=createAdminAuditApi(async()=>{throw Error("unexpected fetch");});
+  for(const expires_at of [null,0,-1,1,1735689600]){
+    const html=renderToStaticMarkup(React.createElement(AuditDetailContent,{
+      id:"aud-1",api,state:{status:"ok",data:{...detailFixture,
+        row:{...detailFixture.row,expires_at}}},
+    }));
+    const window=new JSDOM(html).window;
+    try{
+      const info=window.document.querySelector('section[aria-label="基本情報"]');
+      assert.ok(info);
+      const labels=Array.from(info.querySelectorAll(".fn-text-muted-sm"));
+      const expiry=labels.find(label=>label.textContent==="有効期限");
+      assert.equal(Boolean(expiry),Boolean(expires_at),"CURRENT expiry presence: "+expires_at);
+      if(expiry){
+        assert.ok(expiry.parentElement.textContent.includes(formatUnix(expires_at)));
+      }
+      assert.ok(!Array.from(info.childNodes).some(node=>
+        node.nodeType===3 && node.textContent.trim()==="0"),
+        "zero must not be rendered as a bare metadata text node");
+      assert.match(html,/復元操作は移行準備中/);
+    }finally{window.close();}
+  }
 });
 
 test("MIG-0733 U03: 50-run history shows status, audit target and error, empty state",()=>{
