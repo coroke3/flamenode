@@ -352,11 +352,13 @@ test("MIG-0733 U01: restore status badges preserve CURRENT row visibility in all
       cases.forEach(([,label,tone],index)=>{
         const link=document.querySelector('a[href="/admin/audit/restore-status-'+index+'"]');
         assert.ok(link,view+" detail link "+index);
-        const item=link.closest(view==="table"?"tr":"article");
+        const item=link.closest(view==="table"?"tr":view==="timeline"?"li":"article");
         assert.ok(item,view+" row "+index);
         const badges=view==="table"
-          ? [...item.children[1].querySelectorAll(".fn-badge"),...item.children[3].querySelectorAll(".fn-badge")]
-          : [...(item.querySelector("p")?.querySelectorAll(".fn-badge")??[])];
+          ? [...item.children[2].querySelectorAll(".fn-badge"),...item.children[4].querySelectorAll(".fn-badge")]
+          : view==="timeline"
+            ? [...(item.querySelector(".fn-audit-timeline-meta")?.querySelectorAll(".fn-badge")??[])]
+            : [...(item.querySelector("p")?.querySelectorAll(".fn-badge")??[])];
         assert.deepEqual(badges.map(badge=>badge.textContent),label===null?["UPDATE"]:["UPDATE",label],view+" status "+cases[index][0]);
         if(tone!==null)assert.ok(badges[1].classList.contains("fn-badge-"+tone));
       });
@@ -388,10 +390,14 @@ test("MIG-0733 U01: list diff summaries match CURRENT across table, timeline and
     const dom=new JSDOM(html);
     try{
       const document=dom.window.document;
+      if(view==="table"){
+        assert.deepEqual([...document.querySelectorAll("thead th")].map(th=>th.textContent),
+          ["日時","テーブル","操作","対象 ID","復元","実行者","変更差分サマリ"]);
+      }
       const itemFor=(id)=>{
         const link=document.querySelector('a[href="/admin/audit/'+id+'"]');
         assert.ok(link,view+" missing detail link "+id);
-        const item=link.closest(view==="table"?"tr":"article");
+        const item=link.closest(view==="table"?"tr":view==="timeline"?"li":"article");
         assert.ok(item,view+" missing row "+id);
         return item;
       };
@@ -414,6 +420,45 @@ test("MIG-0733 U01: list diff summaries match CURRENT across table, timeline and
     }finally{dom.window.close();}
   }
   assert.equal(payloadCalls,0,"rendering summaries never fetches payload bodies");
+});
+
+test("MIG-0733 U01: timeline groups rows by CURRENT JST calendar day",()=>{
+  const rows=[
+    row({id:"jst-jan-02",created_at:Math.floor(Date.parse("2026-01-01T15:00:00Z")/1000)}),
+    row({id:"jst-jan-01",created_at:Math.floor(Date.parse("2026-01-01T14:59:59Z")/1000)}),
+  ];
+  const api={list:async()=>({status:"unavailable"}),payload:async()=>({status:"unavailable"})};
+  const html=renderToStaticMarkup(React.createElement(AuditListContent,{
+    query:parseAuditListQuery("?view=timeline"),
+    state:{status:"ok",data:{...sample,rows}},api,
+  }));
+  const dom=new JSDOM(html);
+  try{
+    const sections=[...dom.window.document.querySelectorAll(".fn-timeline > section")];
+    assert.deepEqual(sections.map(section=>section.querySelector("h3")?.textContent),
+      ["2026-01-02","2026-01-01"]);
+    assert.deepEqual(sections.map(section=>section.querySelectorAll("li").length),[1,1]);
+    assert.ok(sections[0].querySelector('a[href="/admin/audit/jst-jan-02"]'));
+    assert.ok(sections[1].querySelector('a[href="/admin/audit/jst-jan-01"]'));
+  }finally{dom.window.close();}
+});
+
+test("MIG-0733 U01: actor X ID fallback matches CURRENT snapshot then live join",()=>{
+  const operators=[{id:"actor-1",name:"Live operator",active_x_user_id:"live-x-id",x_name:null}];
+  const rows=[
+    row({id:"actor-snapshot",actor_user_id:"actor-1",actor_x_user_id:"row-x-id",
+      actor_snapshot_json:'{"x_user_id":"snapshot-x-id"}'}),
+    row({id:"actor-live",actor_user_id:"actor-1",actor_x_user_id:"row-x-id",
+      actor_snapshot_json:null}),
+  ];
+  const html=renderToStaticMarkup(React.createElement(AuditListContent,{
+    query:parseAuditListQuery("?view=cards"),
+    state:{status:"ok",data:{...sample,rows,operators}},
+    api:{list:async()=>({status:"unavailable"}),payload:async()=>({status:"unavailable"})},
+  }));
+  assert.match(html,/@snapshot-x-id/);
+  assert.match(html,/@live-x-id/);
+  assert.doesNotMatch(html,/@row-x-id/);
 });
 
 test("MIG-0733 U01: no payload GET before clicking the diff; close aborts in-flight reads",async()=>{

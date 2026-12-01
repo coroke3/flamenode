@@ -127,17 +127,21 @@ function AuditResults({ query, data, api }: {
     </p>}
     {data.rows.length === 0 ? <p className="fn-empty-message">該当する監査ログはありません。</p>
       : query.view === "table" ? <div style={{overflowX: "auto"}}><table className="fn-table">
-        <thead><tr><th>日時</th><th>操作</th><th>対象</th><th>復元</th><th>実行者</th><th>差分</th><th>詳細</th></tr></thead>
+        <thead><tr><th>日時</th><th>テーブル</th><th>操作</th><th>対象 ID</th><th>復元</th><th>実行者</th><th>変更差分サマリ</th></tr></thead>
         <tbody>{data.rows.map(row => <tr key={row.id}>
-          <td><time>{dateLabel(row.created_at)}</time><div className="fn-muted fn-text-xs">{formatRelative(row.created_at)}</div></td><td><OperationLabel operation={row.operation}/></td>
-          <td><AuditTarget row={row}/></td><td><RestoreStatusLabel status={row.restore_status}/></td>
+          <td><a href={"/admin/audit/" + encodeURIComponent(row.id)} style={{whiteSpace:"nowrap"}}><time>{dateLabel(row.created_at)}</time></a>
+            <div className="fn-muted fn-text-xs">{formatRelative(row.created_at)}</div></td>
+          <td style={{fontFamily:"monospace",fontSize:12}}>{row.table_name}</td>
+          <td><OperationLabel operation={row.operation}/></td>
+          <td style={{fontSize:11}}><AuditTargetLink tableName={row.table_name} recordId={row.target_id}/></td>
+          <td><RestoreStatusLabel status={row.restore_status}/></td>
           <td><ActorLabel row={row} operators={operators}/></td>
           <td><AuditSummary row={row} api={api}/></td>
-          <td><a href={"/admin/audit/" + encodeURIComponent(row.id)}>詳細</a></td>
         </tr>)}</tbody></table></div>
-        : <div className={query.view === "cards" ? "fn-grid" : "fn-timeline"} role="list">
+      : query.view === "timeline" ? <AuditTimeline rows={data.rows} operators={operators} api={api}/>
+      : <div className="fn-grid" role="list">
           {data.rows.map(row => <article key={row.id} className="fn-panel" role="listitem">
-            <p><time>{dateLabel(row.created_at)}</time> {query.view === "cards" && <span className="fn-muted fn-text-xs">{formatRelative(row.created_at)}</span>} <OperationLabel operation={row.operation}/> <RestoreStatusLabel status={row.restore_status}/></p>
+            <p><time>{dateLabel(row.created_at)}</time> <span className="fn-muted fn-text-xs">{formatRelative(row.created_at)}</span> <OperationLabel operation={row.operation}/> <RestoreStatusLabel status={row.restore_status}/></p>
             <p><AuditTarget row={row}/></p>
             <p><ActorLabel row={row} operators={operators}/></p>
             <AuditSummary row={row} api={api}/>
@@ -146,6 +150,57 @@ function AuditResults({ query, data, api }: {
         </div>}
   </>;
 }
+function groupRowsByJstDay(rows: AuditRow[]): [string, AuditRow[]][] {
+  const groups = new Map<string, AuditRow[]>();
+  for (const row of rows) {
+    const day = new Date(row.created_at * 1000)
+      .toLocaleDateString("ja-JP", {
+        timeZone: "Asia/Tokyo",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      })
+      .replaceAll("/", "-");
+    const items = groups.get(day) ?? [];
+    items.push(row);
+    groups.set(day, items);
+  }
+  return Array.from(groups.entries());
+}
+
+function AuditTimeline({ rows, operators, api }: {
+  rows: AuditRow[];
+  operators: Map<string, Operator>;
+  api: AuditAuditApi;
+}): React.ReactElement {
+  const groups = groupRowsByJstDay(rows);
+  return <div className="fn-timeline" style={{marginTop:8,display:"grid",gap:16}}>
+    {groups.map(([day,items]) => <section key={day}>
+      <h3 style={{fontSize:12,fontWeight:700,letterSpacing:"0.12em",color:"var(--text-muted)",
+        borderBottom:"1px solid var(--border-subtle)",paddingBottom:4,margin:0}}>{day}</h3>
+      <ol style={{listStyle:"none",padding:0,margin:"8px 0 0 0",display:"grid",gap:6,
+        borderLeft:"2px solid var(--border-subtle)",paddingLeft:14}}>
+        {items.map(row => <li key={row.id} style={{position:"relative",padding:"8px 10px",
+          background:"var(--bg-surface)",border:"1px solid var(--border-subtle)",borderRadius:"var(--radius-sm)"}}>
+          <div className="fn-audit-timeline-meta" style={{display:"flex",gap:8,alignItems:"center",
+            flexWrap:"wrap",fontSize:12}}>
+            <a href={"/admin/audit/" + encodeURIComponent(row.id)} style={{fontFamily:"monospace",
+              fontSize:11,color:"var(--text-secondary)",whiteSpace:"nowrap"}}>{dateLabel(row.created_at)}</a>
+            <OperationLabel operation={row.operation}/>
+            <RestoreStatusLabel status={row.restore_status}/>
+            <span style={{fontFamily:"monospace",fontSize:11,color:"var(--text-muted)"}}>{row.table_name}</span>
+            <AuditTargetLink tableName={row.table_name} recordId={row.target_id}/>
+            <span style={{marginLeft:"auto",fontSize:11,color:"var(--text-muted)"}}>
+              <ActorLabel row={row} operators={operators}/>
+            </span>
+          </div>
+          <div style={{marginTop:4,fontSize:12}}><AuditSummary row={row} api={api}/></div>
+        </li>)}
+      </ol>
+    </section>)}
+  </div>;
+}
+
 function OperationLabel({ operation }: {operation: string}): React.ReactElement {
   const tone = operation === "DELETE" ? "danger" : operation === "CREATE" ? "accent" :
     operation === "RESTORE" ? "warning" : "soft";
@@ -194,7 +249,7 @@ function ActorLabel({ row, operators }: { row: AuditRow; operators: Map<string,O
   const snapshot = parseAuditActorSnapshot(row.actor_snapshot_json);
   const operator = operators.get(row.actor_user_id);
   const displayName = snapshot?.discord_name ?? operator?.name ?? row.actor_user_id;
-  const xId = snapshot?.x_user_id ?? row.actor_x_user_id ?? operator?.active_x_user_id ?? null;
+  const xId = snapshot?.x_user_id ?? operator?.active_x_user_id ?? null;
   const xName = snapshot?.x_name ?? operator?.x_name ?? null;
   return <span title={row.actor_user_id} style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
     <span style={{ display: "grid", lineHeight: 1.15, minWidth: 0 }}>
