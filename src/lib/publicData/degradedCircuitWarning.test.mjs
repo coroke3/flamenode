@@ -1578,10 +1578,12 @@ function registerKnownMarkerDeadlineTests(test, equal, runtime) {
           f.tick(delta + 1);
           f.replaceRemoteMarker(true);
           await f.hit();
-          // A positive GET preserves the old deadline; the probe itself may
-          // cross that deadline. A PUT at age=89s still needs the full 1s
-          // write slot, so it cannot close at deadline-1ms.
-          const closes = path === "put" && (age < 89000 || delta >= 0);
+          // A positive GET preserves the old deadline. At age=89s the
+          // repair cleanup also consumed the hit-streak key's write slot, so
+          // neither a GET receipt nor a PUT receipt can close before +1000ms.
+          const closes = path === "put"
+            ? age < 89000 || delta >= 0
+            : age < 89000 && delta < 0;
           equal(openDeletes(f), closes ? 1 : 0);
           equal(f.values.has(f.openKey), !closes);
           equal(f.rateViolations.length, 0);
