@@ -56,7 +56,7 @@ test("SA-090/091: result DTO is closed and carries only CURRENT result fields", 
 });
 
 import { drizzle } from "drizzle-orm/d1";
-import { prepareXIdLinkApprovalMutation } from "@flamenode/server-core/xid/linkRequestReview";
+import { executeXIdLinkApproval, prepareXIdLinkApprovalMutation } from "@flamenode/server-core/xid/linkRequestReview";
 import { createSqlite, insert } from "./support/personalHarness.mjs";
 import { atomicD1, seedChapterWorld } from "./support/chapterSeed.mjs";
 import {
@@ -1988,6 +1988,122 @@ test("SA-090 U05x-B1c existing-link approval creates a missing owner link to an 
       "SELECT target_type, target_id FROM static_rebuild_queue ORDER BY target_type, target_id",
     ).all().map(row => row.target_type + ":" + row.target_id);
     assert.deepEqual(targets, ["member_suggestions:global", "user:x_pend", "users_index:global"]);
+  } finally {
+    sqlite.close();
+  }
+});
+
+
+test("SA-090 U05x-B2 approval executor commits the identity decision before delegating the slot-bind receipt", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "x_identity_requests", {
+      id: "approve-executor",
+      request_type: "new_link",
+      requested_by_auth_user_id: "u_nox",
+      requested_x_id: "ExecutorX",
+      status: "pending",
+      requested_at: 10,
+      updated_at: 10,
+    });
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const bindCalls = [];
+    const outcome = await executeXIdLinkApproval(db, {
+      requestId: "approve-executor",
+      actorUserId: "u_admin",
+      actorXUserId: null,
+      now: () => 204,
+      buildDm: async () => null,
+      loadChannel: async () => ({ resolveActor: async () => null, build: async () => null }),
+      loadWakeHost: async () => ({
+        readEnv: () => null,
+        readWaitUntil: () => null,
+        readKv: () => null,
+      }),
+      bindSlots: async (_db, receipt) => {
+        bindCalls.push(receipt);
+        const row = sqlite.prepare("SELECT status, slot_bind_status FROM x_identity_requests WHERE id = ?")
+          .get("approve-executor");
+        assert.equal(row.status, "approved");
+        assert.equal(row.slot_bind_status, "pending");
+      },
+    });
+    assert.equal(outcome.status, 200);
+    assert.deepEqual(outcome.body, { ok: true, message: "連携を承認しました。" });
+    assert.equal(d1.stats.batches, 1);
+    assert.equal(bindCalls.length, 1);
+    assert.equal(bindCalls[0].prepared.submittedXUserId, "executorx");
+    assert.equal(bindCalls[0].prepared.bindTargetXUserId, "executorx");
+    assert.equal(bindCalls[0].prepared.requesterPostApprovalActiveX.activeXId, "executorx");
+    assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id = ?").get("approve-executor").status, "approved");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE context = 'x-identity-request'").get().count, 5);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SA-090 U05x-B2 approval executor reconciles a lost commit acknowledgement without replaying identity writes", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "x_identity_requests", {
+      id: "approve-lost-ack",
+      request_type: "new_link",
+      requested_by_auth_user_id: "u_nox",
+      requested_x_id: "LostAckX",
+      status: "pending",
+      requested_at: 10,
+      updated_at: 10,
+    });
+    const native = atomicD1(sqlite);
+    let loseFirstAck = true;
+    const d1 = {
+      ...native,
+      async batch(statements) {
+        const result = await native.batch(statements);
+        if (loseFirstAck) {
+          loseFirstAck = false;
+          throw new Error("Network connection lost.");
+        }
+        return result;
+      },
+    };
+    const db = drizzle(d1);
+    let dmCalls = 0;
+    let channelLoads = 0;
+    const bindCalls = [];
+    const outcome = await executeXIdLinkApproval(db, {
+      requestId: "approve-lost-ack",
+      actorUserId: "u_admin",
+      actorXUserId: null,
+      now: () => 205,
+      buildDm: async () => { dmCalls++; return null; },
+      loadChannel: async () => {
+        channelLoads++;
+        return { resolveActor: async () => null, build: async () => null };
+      },
+      loadWakeHost: async () => ({
+        readEnv: () => null,
+        readWaitUntil: () => null,
+        readKv: () => null,
+      }),
+      bindSlots: async (_db, receipt) => {
+        bindCalls.push(receipt);
+        assert.equal(receipt.request.status, "approved");
+        assert.equal(receipt.request.slot_bind_status, "pending");
+      },
+    });
+    assert.equal(outcome.status, 200);
+    assert.deepEqual(outcome.body, { ok: true, message: "承認済み申請の予約枠反映を再試行しました。" });
+    assert.equal(d1.stats.batches, 1, "the committed identity batch must never be replayed");
+    assert.equal(dmCalls, 1);
+    assert.equal(channelLoads, 1);
+    assert.equal(bindCalls.length, 1);
+    assert.equal(bindCalls[0].prepared, null, "the retry receives a fresh approved request, not the old mutation plan");
+    assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id = ?").get("approve-lost-ack").status, "approved");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE context = 'x-identity-request'").get().count, 5);
   } finally {
     sqlite.close();
   }

@@ -766,6 +766,162 @@ export async function prepareXIdLinkApprovalMutation(
 }
 
 
+export type XIdLinkApprovalExecutionOutcome = {
+  status: 200 | 404 | 409 | 503;
+  body: { ok: boolean; message: string };
+};
+
+export type XIdLinkApprovalExecutionInput = {
+  requestId: string;
+  actorUserId: string;
+  actorXUserId: string | null;
+  preloaded?: AtomicAuditMutationInput["preloaded"];
+  buildDm: Parameters<typeof prepareXIdLinkApprovalMutation>[1]["buildDm"];
+  loadChannel: Parameters<typeof prepareXIdLinkApprovalMutation>[1]["loadChannel"];
+  loadWakeHost: QueueWakeHostLoader;
+  /**
+   * Host-owned CURRENT slot-binding flow. A null preparation means this is a
+   * retry of an already-approved request; the host resolves its canonical bind
+   * target from the fresh request row, just as CURRENT does.
+   */
+  bindSlots: (
+    db: ServerCoreDb,
+    input: {
+      request: XIdLinkApprovalRequestRow;
+      prepared: Extract<XIdLinkApprovalPreparation, { ok: true }> | null;
+      actorUserId: string;
+      actorXUserId: string | null;
+      now: number;
+    },
+  ) => Promise<void>;
+  now?: () => number;
+};
+
+/**
+ * SA-090 approval execution/reconciliation shared by CURRENT and Hono hosts.
+ * Each attempt starts from a fresh complete request row. The identity decision,
+ * audit, notification outbox and static rebuild statements commit in one batch.
+ * Reservation binding is an explicit host port and runs only after that batch.
+ *
+ * If the provider loses the acknowledgement after commit, the fresh request
+ * receipt is authoritative: retry only the pending slot-bind phase and never
+ * replay the identity approval or its notifications. A failed slot-bind phase
+ * gets one bounded retry, then returns a fixed pending result for recovery.
+ */
+export async function executeXIdLinkApproval(
+  db: ServerCoreDb,
+  input: XIdLinkApprovalExecutionInput,
+): Promise<XIdLinkApprovalExecutionOutcome> {
+  const missing = (): XIdLinkApprovalExecutionOutcome => ({
+    status: 404,
+    body: { ok: false, message: "申請が見つかりません。" },
+  });
+  const unavailable = (): XIdLinkApprovalExecutionOutcome => ({
+    status: 503,
+    body: { ok: false, message: "時間をおいて再試行してください。" },
+  });
+  const bindPending = (): XIdLinkApprovalExecutionOutcome => ({
+    status: 503,
+    body: { ok: false, message: "承認は完了しましたが、予約枠の反映は再試行待ちです。" },
+  });
+  const processed = (status: XIdLinkApprovalRequestRow["status"]): XIdLinkApprovalExecutionOutcome => {
+    const result = processedXIdRequestMessage(status, "approve");
+    return { status: result.ok ? 200 : 409, body: result };
+  };
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const request = (
+        await db.select().from(xIdentityRequests)
+          .where(eq(xIdentityRequests.id, input.requestId)).limit(1)
+      )[0];
+      if (!request) return missing();
+
+      const now = input.now ? input.now() : Math.floor(Date.now() / 1000);
+      if (request.status !== "pending") {
+        if (request.status === "approved" && request.slot_bind_status === "pending") {
+          await input.bindSlots(db, {
+            request,
+            prepared: null,
+            actorUserId: input.actorUserId,
+            actorXUserId: input.actorXUserId,
+            now,
+          });
+          return {
+            status: 200,
+            body: { ok: true, message: "承認済み申請の予約枠反映を再試行しました。" },
+          };
+        }
+        return processed(request.status);
+      }
+      if (request.request_type === "merge" || request.request_type === "revert_merge") {
+        return {
+          status: 409,
+          body: { ok: false, message: "統合・差し戻し申請は X ID 統合管理で処理してください。" },
+        };
+      }
+
+      const prepared = await prepareXIdLinkApprovalMutation(db, {
+        request,
+        actorUserId: input.actorUserId,
+        actorXUserId: input.actorXUserId,
+        now,
+        buildDm: input.buildDm,
+        loadChannel: input.loadChannel,
+      });
+      if (!prepared.ok) {
+        return { status: 409, body: { ok: false, message: prepared.message } };
+      }
+
+      await mutateWithAudit(db, {
+        ...prepared.mutation,
+        preloaded: input.preloaded,
+      }, input.loadWakeHost);
+
+      await input.bindSlots(db, {
+        request,
+        prepared,
+        actorUserId: input.actorUserId,
+        actorXUserId: input.actorXUserId,
+        now,
+      });
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          message: request.request_type === "alias" ? "別名を承認しました。" : "連携を承認しました。",
+        },
+      };
+    } catch (error) {
+      let current:
+        | Pick<XIdLinkApprovalRequestRow, "status" | "slot_bind_status">
+        | null
+        | undefined;
+      try {
+        current = (
+          await db.select({
+            status: xIdentityRequests.status,
+            slot_bind_status: xIdentityRequests.slot_bind_status,
+          }).from(xIdentityRequests)
+            .where(eq(xIdentityRequests.id, input.requestId)).limit(1)
+        )[0] ?? null;
+      } catch {
+        current = undefined;
+      }
+      if (current === null) return missing();
+      if (current?.status === "approved" && current.slot_bind_status === "pending") {
+        if (attempt === 0) continue;
+        return bindPending();
+      }
+      if (current && current.status !== "pending") return processed(current.status);
+      if (attempt === 0 && isRetryableXIdMutationError(error)) continue;
+      return unavailable();
+    }
+  }
+  return unavailable();
+}
+
+
 type ReviewNotificationStatement = Readonly<{ statement: BatchItem<"sqlite"> }>;
 
 type ReviewNotificationChannel = {
