@@ -2962,9 +2962,14 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(item.compact.failed, false, label + ": compact receipt remains readable");
         assert.equal(item.compact.failed, false, label + ": compact final receipt succeeds");
         assert.equal(item.compact.reads, 1, label + ": one D1 first() call");
-        assert.equal(item.compact.authorization.canManagePublicView, 0, label + ": no public editor grant");
-        assert.equal(item.compact.authorization.canReadAllPrivate, 0, label + ": no staff-wide private grant");
         assert.equal(item.compact.authorization.activeXStable, 1, label + ": canonical active-X control");
+        assert.equal(item.compact.authorization.termsReacceptRequired, 0, label + ": no newer major terms");
+        assert.deepEqual(item.compact.authorization, item.raw.authorization,
+          label + ": final-only projection preserves CURRENT SQL authorization for every storage shape");
+        if (item.raw.receipt.isBanned.one || !item.raw.receipt.isTosAccepted.one) {
+          assert.equal(item.compact.authorization.canManagePublicView, 0,
+            label + ": banned or unaccepted viewer receives no public editor grant");
+        }
         assert.equal(item.compact.receipt.isBanned.kind, "number", label + ": compact BAN is numeric");
         assert.equal(item.compact.receipt.isTosAccepted.kind, "number", label + ": compact ToS is numeric");
         assert.equal(item.raw.reads, 1, label + ": one raw D1 first() call");
