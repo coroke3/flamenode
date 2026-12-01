@@ -732,7 +732,13 @@ const roleCases = [
   ["admin", "'admin'", "admin"], ["moderator", "'moderator'", "moderator"],
   ["user", "'user'", "user"], ["null", "NULL", "user"],
   ["upper", "'ADMIN'", "user"], ["space", "'admin '", "user"],
-  ["empty", "''", "user"], ["BOM", "char(65279)||'admin'", "user"],
+  ["empty", "''", "user"], ["BOM", "char(65279)||'admin'", null],
+  ["BOM moderator", "char(65279)||'moderator'", null],
+  ["BOM admin NUL", "char(65279)||'admin'||char(0)", null],
+  ["BOM moderator NUL tail", "char(65279)||'moderator'||char(0)||'tail'", null],
+  ["BOM admin NUL huge", "char(65279)||'admin'||char(0)||replace(hex(zeroblob(90000)),'0','x')", null],
+  ["double BOM admin", "char(65279)||char(65279)||'admin'", null],
+  ["double BOM moderator NUL", "char(65279)||char(65279)||'moderator'||char(0)", null],
   ["admin NUL", "'admin'||char(0)", null],
   ["moderator NUL tail", "'moderator'||char(0)||'tail'", null],
   ["admin NUL huge", "'admin'||char(0)||replace(hex(zeroblob(90000)),'0','x')", null],
@@ -745,13 +751,17 @@ const roleCases = [
   ["number", "1", "user"],
 ];
 const rawRole = 'u."role" AS user_role,';
-// Preserve exact roles and the NUL boundary without retaining a large suffix.
-// Never derive authority from a raw prefix: the actual resolver still compares
-// the provider-decoded value to "admin" or "moderator" exactly.
+// Preserve exact roles and the BOM/NUL boundary without retaining a large
+// suffix. The diagnostic must observe provider decoding, not strip a BOM or
+// derive authority from a raw prefix. The unchanged resolver still compares
+// the decoded value to "admin" or "moderator" exactly.
 const compactRole = [
   'CASE WHEN typeof(u."role") = \'text\' AND CAST(u."role" AS BLOB) IN (CAST(\'admin\' AS BLOB),CAST(\'moderator\' AS BLOB)) THEN u."role"',
   'WHEN typeof(u."role") = \'text\' AND substr(CAST(u."role" AS BLOB),1,6)=CAST(\'admin\'||char(0) AS BLOB) THEN \'admin\'||char(0)',
   'WHEN typeof(u."role") = \'text\' AND substr(CAST(u."role" AS BLOB),1,10)=CAST(\'moderator\'||char(0) AS BLOB) THEN \'moderator\'||char(0)',
+  'WHEN typeof(u."role") = \'text\' AND CAST(u."role" AS BLOB) IN (CAST(char(65279)||\'admin\' AS BLOB),CAST(char(65279)||\'moderator\' AS BLOB)) THEN u."role"',
+  'WHEN typeof(u."role") = \'text\' AND substr(CAST(u."role" AS BLOB),1,9)=CAST(char(65279)||\'admin\'||char(0) AS BLOB) THEN char(65279)||\'admin\'||char(0)',
+  'WHEN typeof(u."role") = \'text\' AND substr(CAST(u."role" AS BLOB),1,13)=CAST(char(65279)||\'moderator\'||char(0) AS BLOB) THEN char(65279)||\'moderator\'||char(0)',
   'ELSE \'user\' END AS user_role,',
 ].join(" ");
 const raw = 'u."is_banned" AS user_is_banned,';
@@ -953,9 +963,11 @@ export default {async fetch(request,env) {
         // the detached source candidate even if this diagnostic test passes.
       }
     }
-    assert.equal(result.roleResults.length,18);
+    assert.equal(result.roleResults.length,24);
     assert.deepEqual(result.roleResults.map(r=>r.label),[
       "admin","moderator","user","null","upper","space","empty","BOM",
+      "BOM moderator","BOM admin NUL","BOM moderator NUL tail","BOM admin NUL huge",
+      "double BOM admin","double BOM moderator NUL",
       "admin NUL","moderator NUL tail","admin NUL huge","leading NUL",
       "malformed","BLOB admin","BLOB moderator","large text","large blob","number",
     ]);
@@ -963,6 +975,13 @@ export default {async fetch(request,env) {
     for(const row of result.roleResults){
       assert.equal(row.unchanged,true,row.label);
       if(row.label==="admin NUL huge") assert.equal(row.stored.bytes,180006,row.label);
+      if(row.label==="BOM") assert.deepEqual(row.stored,{kind:"text",bytes:8,hexPrefix:"EFBBBF61646D696E"});
+      if(row.label==="BOM moderator") assert.deepEqual(row.stored,{kind:"text",bytes:12,hexPrefix:"EFBBBF6D6F64657261746F72"});
+      if(row.label==="BOM admin NUL") assert.deepEqual(row.stored,{kind:"text",bytes:9,hexPrefix:"EFBBBF61646D696E00"});
+      if(row.label==="BOM moderator NUL tail") assert.deepEqual(row.stored,{kind:"text",bytes:17,hexPrefix:"EFBBBF6D6F64657261746F7200746169"});
+      if(row.label==="BOM admin NUL huge") assert.deepEqual(row.stored,{kind:"text",bytes:180009,hexPrefix:"EFBBBF61646D696E0078787878787878"});
+      if(row.label==="double BOM admin") assert.deepEqual(row.stored,{kind:"text",bytes:11,hexPrefix:"EFBBBFEFBBBF61646D696E"});
+      if(row.label==="double BOM moderator NUL") assert.deepEqual(row.stored,{kind:"text",bytes:16,hexPrefix:"EFBBBFEFBBBF6D6F64657261746F7200"});
       if(row.label==="large text"||row.label==="large blob") assert.equal(row.stored.bytes,180000,row.label);
       if(row.label==="admin NUL") assert.deepEqual(row.stored,{kind:"text",bytes:6,hexPrefix:"61646D696E00"});
       if(row.label==="moderator NUL tail") assert.deepEqual(row.stored,{kind:"text",bytes:14,hexPrefix:"6D6F64657261746F72007461696C"});
@@ -994,7 +1013,10 @@ export default {async fetch(request,env) {
         if(token==="missing") assert.deepEqual(proposed.receipt,{kind:"missing"},label);
         else {
           assert.equal(proposed.receipt.kind,"string",label);
-          assert.ok(proposed.receipt.size<=10,label);
+          // At most 13 stored UTF-8 bytes, i.e. one BOM, nine ASCII role
+          // characters and NUL (11 decoded UTF-16 code units). Preserve the
+          // provider's actual decoder outcome rather than hard-code BOM removal.
+          assert.ok(proposed.receipt.size<=11,label);
           if(row.expectedRole!==null) assert.equal(proposed.receipt.role,row.expectedRole,label);
         }
         assert.equal(parity,JSON.stringify(old.outcome)===JSON.stringify(proposed.outcome),label);
