@@ -139,14 +139,28 @@ function AuditResults({ query, data, api }: {
           <td><AuditSummary row={row} api={api}/></td>
         </tr>)}</tbody></table></div>
       : query.view === "timeline" ? <AuditTimeline rows={data.rows} operators={operators} api={api}/>
-      : <div className="fn-grid" role="list">
-          {data.rows.map(row => <article key={row.id} className="fn-panel" role="listitem">
-            <p><a href={"/admin/audit/" + encodeURIComponent(row.id)} style={{fontFamily:"monospace",fontSize:12,color:"var(--text-secondary)"}}>{dateLabel(row.created_at)}</a> <span className="fn-muted fn-text-xs">{formatRelative(row.created_at)}</span> <OperationLabel operation={row.operation}/> <RestoreStatusLabel status={row.restore_status}/></p>
-            <p><AuditTarget row={row}/></p>
-            <p><ActorLabel row={row} operators={operators}/></p>
-            <AuditSummary row={row} api={api}/>
-          </article>)}
-        </div>}
+      : <ul style={{listStyle:"none",padding:0,margin:"8px 0 0 0",display:"grid",gap:10,
+          gridTemplateColumns:"repeat(auto-fill, minmax(min(100%, 320px), 1fr))"}}>
+          {data.rows.map(row => <li key={row.id} style={{padding:12,background:"var(--bg-surface)",
+            border:"1px solid var(--border-subtle)",borderRadius:"var(--radius-md)",display:"grid",gap:6}}>
+            <div className="fn-audit-card-meta" style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
+              <OperationLabel operation={row.operation}/>
+              <RestoreStatusLabel status={row.restore_status}/>
+              <a href={"/admin/audit/" + encodeURIComponent(row.id)}
+                style={{fontFamily:"monospace",fontSize:12,color:"var(--text-secondary)"}}>{dateLabel(row.created_at)}</a>
+              <span style={{marginLeft:"auto",fontSize:11,color:"var(--text-muted)"}}>{formatRelative(row.created_at)}</span>
+            </div>
+            <div style={{fontSize:12,fontFamily:"monospace",color:"var(--text-secondary)",wordBreak:"break-all",
+              display:"flex",alignItems:"center",gap:6,flexWrap:"wrap"}}>
+              <span>{row.table_name}</span>
+              <AuditTargetLink tableName={row.table_name} recordId={row.target_id}/>
+            </div>
+            <div style={{fontSize:11,color:"var(--text-muted)"}}>
+              実行者: <ActorLabel row={row} operators={operators}/>
+            </div>
+            <div style={{fontSize:12}}><AuditSummary row={row} api={api}/></div>
+          </li>)}
+        </ul>}
   </>;
 }
 function groupRowsByJstDay(rows: AuditRow[]): [string, AuditRow[]][] {

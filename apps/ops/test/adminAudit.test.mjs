@@ -352,13 +352,13 @@ test("MIG-0733 U01: restore status badges preserve CURRENT row visibility in all
       cases.forEach(([,label,tone],index)=>{
         const link=document.querySelector('a[href="/admin/audit/restore-status-'+index+'"]');
         assert.ok(link,view+" detail link "+index);
-        const item=link.closest(view==="table"?"tr":view==="timeline"?"li":"article");
+        const item=link.closest(view==="table"?"tr":"li");
         assert.ok(item,view+" row "+index);
         const badges=view==="table"
           ? [...item.children[2].querySelectorAll(".fn-badge"),...item.children[4].querySelectorAll(".fn-badge")]
           : view==="timeline"
             ? [...(item.querySelector(".fn-audit-timeline-meta")?.querySelectorAll(".fn-badge")??[])]
-            : [...(item.querySelector("p")?.querySelectorAll(".fn-badge")??[])];
+            : [...(item.querySelector(".fn-audit-card-meta")?.querySelectorAll(".fn-badge")??[])];
         assert.deepEqual(badges.map(badge=>badge.textContent),label===null?["UPDATE"]:["UPDATE",label],view+" status "+cases[index][0]);
         if(tone!==null)assert.ok(badges[1].classList.contains("fn-badge-"+tone));
       });
@@ -397,7 +397,7 @@ test("MIG-0733 U01: list diff summaries match CURRENT across table, timeline and
       const itemFor=(id)=>{
         const link=document.querySelector('a[href="/admin/audit/'+id+'"]');
         assert.ok(link,view+" missing detail link "+id);
-        const item=link.closest(view==="table"?"tr":view==="timeline"?"li":"article");
+        const item=link.closest(view==="table"?"tr":"li");
         assert.ok(item,view+" missing row "+id);
         return item;
       };
@@ -420,6 +420,36 @@ test("MIG-0733 U01: list diff summaries match CURRENT across table, timeline and
     }finally{dom.window.close();}
   }
   assert.equal(payloadCalls,0,"rendering summaries never fetches payload bodies");
+});
+
+test("MIG-0733 U01: card view matches CURRENT list structure and metadata order",()=>{
+  const rows=[row({id:"card-one",operation:"UPDATE",restore_status:"restorable",
+    changed_keys_json:'["title"]',payload:{before:1,after:2,inverse:null}})];
+  const operators=[{id:"op1",name:"CARD_ACTOR",active_x_user_id:"card-x",x_name:null}];
+  const api={list:async()=>({status:"unavailable"}),payload:async()=>({status:"unavailable"})};
+  const html=renderToStaticMarkup(React.createElement(AuditListContent,{
+    query:parseAuditListQuery("?view=cards"),
+    state:{status:"ok",data:{...sample,rows,operators}},api,
+  }));
+  const dom=new JSDOM(html);
+  try{
+    const card=dom.window.document.querySelector("ul > li");
+    assert.ok(card);
+    assert.equal(card.tagName,"LI");
+    assert.equal(card.parentElement.tagName,"UL");
+    assert.equal(card.querySelectorAll("article").length,0);
+    const meta=card.querySelector(".fn-audit-card-meta");
+    assert.ok(meta);
+    assert.equal(meta.children[0].textContent,"UPDATE");
+    assert.equal(meta.children[1].textContent,"復元可能");
+    assert.equal(meta.children[2].getAttribute("href"),"/admin/audit/card-one");
+    assert.ok(meta.children[3].textContent.length>0);
+    assert.match(card.children[1].textContent,/videos/);
+    assert.match(card.children[1].textContent,/v1/);
+    assert.match(card.children[2].textContent,/実行者:/);
+    assert.match(card.children[2].textContent,/CARD_ACTOR/);
+    assert.match(card.children[3].textContent,/1 キー変更/);
+  }finally{dom.window.close();}
 });
 
 test("MIG-0733 U01: timeline groups rows by CURRENT JST calendar day",()=>{
