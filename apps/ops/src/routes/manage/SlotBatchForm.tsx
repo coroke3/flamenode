@@ -53,7 +53,13 @@ function parseJstSeconds(value: string): number | null {
   // years below 100 and malformed/out-of-range calendar values are rejected.
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(normalized);
   if (!match) return null;
-  const [year, month, day, hour, minute, second = 0] = match.slice(1).map(Number);
+  const [, yearRaw, monthRaw, dayRaw, hourRaw, minuteRaw, secondRaw = "0"] = match;
+  const year = Number(yearRaw);
+  const month = Number(monthRaw);
+  const day = Number(dayRaw);
+  const hour = Number(hourRaw);
+  const minute = Number(minuteRaw);
+  const second = Number(secondRaw);
   if (year < 100 || month < 1 || month > 12 || day < 1 || day > 31 ||
       hour > 23 || minute > 59 || second > 59) return null;
   // Preserve the literal year and round-trip to reject Date normalisation.
