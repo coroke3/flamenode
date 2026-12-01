@@ -121,7 +121,7 @@ export interface ProducedSnapshot {
   sha256: string;
 }
 
-/** A manifest and output directory can represent only one payload per raw R2 key. */
+/** A manifest and output directory can represent only one payload per build-local snapshot key. */
 export function assertUniqueSnapshotKeys(snapshots: readonly Pick<ProducedSnapshot, "key">[]): void {
   const seen = new Set<string>();
   const duplicates = new Set<string>();
@@ -593,9 +593,9 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     }
     for (const id of videoIds) add(videoDetailKey(id), evObjects.get(`videos/${id}.json`));
 
-    // The output writer and manifest are keyed by the raw R2 object key. Separate
-    // build-local maps can preserve colliding list/detail payloads, but cannot publish
-    // two objects at one key; fail closed until the namespace decision is explicit.
+    // Reject duplicate build-local snapshot keys before composing the manifest.
+    // List and detail envelopes have distinct snapshot/... keys even when their
+    // CURRENT R2 keys collide. This guard does not repair that R2 namespace.
     assertUniqueSnapshotKeys(out);
 
     // Visibility fence: creators that exist but are not publicly listable are named in blockedKeys so the loader
@@ -674,6 +674,9 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
 
 /** Writes `DIR/snapshot/...json`, `DIR/manifest.json` and `DIR/rules-current.json`; returns the env to use. */
 export function writeSnapshotDir(outDir: string, result: ProduceResult): Record<string, string> {
+  // Exported callers can supply a ProduceResult without using produceSnapshots.
+  // Check the entire key set before touching any output, not during the loop.
+  assertUniqueSnapshotKeys(result.snapshots);
   for (const snapshot of result.snapshots) {
     const file = path.join(outDir, snapshot.key);
     fs.mkdirSync(path.dirname(file), { recursive: true });

@@ -2576,6 +2576,55 @@ test("MIG-0509 regression: duplicate raw snapshot keys fail closed before manife
   );
 });
 
+test("MIG-0509 regression: snapshot writer rejects duplicate build-local keys before any write", async () => {
+  const { assertUniqueSnapshotKeys } = await import("../apps/site/scripts/produceSnapshots.ts");
+  const { EVENT_INDEX_KEY, eventDetailKey, eventReleaseKey } = await import("../apps/site/src/lib/publicDataLoader.ts");
+  // The build-local keys do NOT collide for legacy literal "index".
+  // The separate CURRENT R2 namespace collision is not resolved by this guard.
+  const keys = [EVENT_INDEX_KEY, eventDetailKey("index"), eventReleaseKey("index"),
+    USERS_INDEX_KEY, userProfileSnapshotKey("index"), userProfileSnapshotKey("index","works",2)];
+  assert.equal(new Set(keys).size, keys.length);
+  assert.doesNotThrow(() => assertUniqueSnapshotKeys(keys.map(key=>({key}))));
+  const generation = "gen-duplicate-writer";
+  const a = wrapSnapshot(keys[0],generation,{items:[]});
+  const b = wrapSnapshot(keys[1],generation,{event:{id:"index"}});
+  const replacement = wrapSnapshot(keys[0],generation,{items:[{id:"index"}]});
+  const result = {
+    ...produced.result,
+    snapshots:[a,b,replacement],
+    manifest:{schemaVersion:1,generation,allowedKeys:[a.key,b.key],blockedKeys:[]},
+    rules:{title:"test-only"},
+  };
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),"mig0509-duplicate-writer-"));
+  try {
+    const fresh = path.join(root,"fresh");
+    assert.throws(()=>writeSnapshotDir(fresh,result),/duplicate snapshot keys \(1\); refusing manifest/);
+    assert.equal(fs.existsSync(fresh),false,"no output directory created");
+    const existing = path.join(root,"existing");
+    fs.mkdirSync(path.dirname(path.join(existing,a.key)),{recursive:true});
+    const before = [
+      [a.key,"previous payload"],["manifest.json","previous manifest"],
+      ["rules-current.json","previous rules"],["sentinel.txt","keep"],
+    ];
+    for (const [key,value] of before) fs.writeFileSync(path.join(existing,key),value);
+    for (const duplicate of [replacement,a]) {
+      assert.throws(()=>writeSnapshotDir(existing,{...result,snapshots:[a,b,duplicate]}),
+        /duplicate snapshot keys \(1\); refusing manifest/);
+      for (const [key,value] of before) assert.equal(fs.readFileSync(path.join(existing,key),"utf8"),value,key);
+      assert.equal(fs.existsSync(path.join(existing,b.key)),false,"no intermediate snapshot written");
+    }
+    const valid = {...result,snapshots:[a,b]};
+    const env = writeSnapshotDir(existing,valid);
+    assert.equal(fs.readFileSync(path.join(existing,a.key),"utf8"),a.json);
+    assert.equal(fs.readFileSync(path.join(existing,b.key),"utf8"),b.json);
+    assert.deepEqual(JSON.parse(fs.readFileSync(env.FLAMENODE_SNAPSHOT_MANIFEST_FILE,"utf8")),valid.manifest);
+    assert.deepEqual(JSON.parse(fs.readFileSync(env.FLAMENODE_RULES_SNAPSHOT_FILE,"utf8")),valid.rules);
+    assert.equal(fs.readFileSync(path.join(existing,"sentinel.txt"),"utf8"),"keep");
+  } finally {
+    fs.rmSync(root,{recursive:true,force:true});
+  }
+});
+
 test("MIG-0509 regression: mirror rejects missing result arrays instead of treating them as empty", async () => {
   const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
   const scratch = new DatabaseSync(":memory:");
