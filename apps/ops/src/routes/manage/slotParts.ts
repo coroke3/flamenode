@@ -14,15 +14,26 @@ export type DisplaySlotPart = {
 };
 
 export function groupDisplaySlots(slots: readonly ManageSlotRow[], rawGapMinutes: number | null): DisplaySlotPart[] {
+  const requestedGapSeconds = rawGapMinutes === null ? 15 * 60 : rawGapMinutes * 60;
   const gapSeconds = rawGapMinutes !== null && Number.isFinite(rawGapMinutes) &&
-    rawGapMinutes >= 0 ? rawGapMinutes * 60 : 15 * 60;
+    rawGapMinutes >= 0 && Number.isFinite(requestedGapSeconds)
+    ? requestedGapSeconds : 15 * 60;
+  const finiteStartTime = (value: number | null): number | null =>
+    value !== null && Number.isFinite(value) ? value : null;
+  const safeSortOrder = (value: number | null): number =>
+    value !== null && Number.isSafeInteger(value) ? value : 0;
   const sorted = [...slots].sort((a, b) => {
-    if ((a.start_time === null) !== (b.start_time === null)) {
-      return a.start_time === null ? 1 : -1;
-    }
-    const byTime = (a.start_time ?? 0) - (b.start_time ?? 0);
+    // Match CURRENT: invalid timestamps sort with untimed rows, using safe
+    // sort_order and id tie-breakers instead of a NaN comparator.
+    const aStart = finiteStartTime(a.start_time);
+    const bStart = finiteStartTime(b.start_time);
+    const aTimed = aStart !== null;
+    const bTimed = bStart !== null;
+    if (aTimed !== bTimed) return aTimed ? -1 : 1;
+    const byTime = (aStart ?? 0) - (bStart ?? 0);
     if (byTime !== 0) return byTime;
-    return (a.sort_order ?? 0) - (b.sort_order ?? 0) || a.id.localeCompare(b.id);
+    const byOrder = safeSortOrder(a.sort_order) - safeSortOrder(b.sort_order);
+    return byOrder || a.id.localeCompare(b.id);
   });
   const parts: DisplaySlotPart[] = [];
   for (const slot of sorted) {
@@ -34,10 +45,13 @@ export function groupDisplaySlots(slots: readonly ManageSlotRow[], rawGapMinutes
             Math.floor((previous.start_time + JST_OFFSET_SECONDS) / 86400) &&
           slot.start_time - previous.start_time <= gapSeconds
         : previous.start_time === null && slot.start_time === null &&
-          previous.sort_order !== null && slot.sort_order === previous.sort_order + 1
+          previous.sort_order !== null && slot.sort_order !== null &&
+          Number.isSafeInteger(previous.sort_order) &&
+          Number.isSafeInteger(slot.sort_order) &&
+          slot.sort_order === previous.sort_order + 1
     );
     if (!contiguous) {
-      parts.push({ index: parts.length + 1, isTimeless: slot.start_time === null, rows: [] });
+      parts.push({ index: parts.length + 1, isTimeless: finiteStartTime(slot.start_time) === null, rows: [] });
     }
     parts.at(-1)!.rows.push(slot);
   }

@@ -55,6 +55,47 @@ test("MIG-0722 U02a: CURRENT JST part boundaries and gap grouping are preserved"
       ["four", "件数枠"], ["five", "件数枠"], ["six", "件数枠"]]);
   assert.deepEqual(groupDisplaySlots(rows, -1).map(p => p.rows.length),
     [1, 2, 2, 1], "invalid gap defaults to CURRENT 15min");
+
+  const nonfiniteTimes = [
+    slot("invalid-nan", { start_time: NaN, sort_order: 9 }),
+    slot("finite-later", { start_time: 90, sort_order: 0 }),
+    slot("invalid-infinity", { start_time: Infinity, sort_order: 3 }),
+    slot("untimed", { start_time: null, sort_order: 2 }),
+    slot("finite-epoch", { start_time: 0, sort_order: 7 }),
+  ];
+  const normalized = groupDisplaySlots(nonfiniteTimes, 15);
+  assert.deepEqual(normalized.map(part => part.rows.map(row => row.id)), [
+    ["finite-epoch", "finite-later"],
+    ["untimed"],
+    ["invalid-infinity"],
+    ["invalid-nan"],
+  ], "CURRENT sorts finite timestamps first and invalid values with untimed rows");
+  assert.deepEqual([...partLabels(nonfiniteTimes, 15, ["午前", "午後"]).entries()], [
+    ["finite-epoch", "第1部"], ["finite-later", "第1部"],
+    ["untimed", "件数枠"], ["invalid-infinity", "件数枠"],
+    ["invalid-nan", "件数枠"],
+  ], "CURRENT marks non-finite timestamp parts as timeless without grouping them");
+
+  const invalidOrders = [
+    slot("fractional-a", { start_time: null, sort_order: 1.5 }),
+    slot("fractional-b", { start_time: null, sort_order: 2.5 }),
+    slot("infinite-a", { start_time: null, sort_order: Infinity }),
+    slot("infinite-b", { start_time: null, sort_order: Infinity }),
+  ];
+  assert.deepEqual(groupDisplaySlots(invalidOrders, 15)
+    .map(part => part.rows.map(row => row.id)), [
+      ["fractional-a"], ["fractional-b"],
+      ["infinite-a"], ["infinite-b"],
+    ], "CURRENT rejects unsafe/fractional sort_order adjacency and uses stable IDs");
+
+  const overflowGap = [
+    slot("gap-first", { start_time: 1000, sort_order: 1 }),
+    slot("gap-second", { start_time: 2000, sort_order: 2 }),
+  ];
+  assert.deepEqual(groupDisplaySlots(overflowGap, Number.MAX_VALUE)
+    .map(part => part.rows.length), [1, 1],
+  "CURRENT falls back to 15 minutes when minutes-to-seconds overflows");
+
 });
 
 test("MIG-0722 U02a: safe read-only slot table renders CURRENT holder fields, status and video link", () => {
