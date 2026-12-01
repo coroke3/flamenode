@@ -1842,3 +1842,150 @@ test("SEC-933: transfer rejects late decoded self-membership transition", async 
     }
   }
 });
+
+
+// SEC-933: execute the exact final-batch self-link SQL receipt in local Workerd/D1.
+// The same exported predicate is interpolated into transferEventOwnership's
+// preMutationAssertions; compare it with the actual approved-link decoder.
+test("SEC-933: actual local Workerd/D1 final transfer self-link receipt matches decoded CURRENT identity", { timeout: 120_000 }, async () => {
+  const { spawn } = await import("node:child_process");
+  const fs = await import("node:fs");
+  const net = await import("node:net");
+  const path = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const wranglerBin = path.join(repoRoot, "node_modules", "wrangler", "bin", "wrangler.js");
+  assert.ok(fs.existsSync(wranglerBin), "wrangler CLI missing from root node_modules");
+
+  async function freePort() {
+    const server = net.createServer();
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    await new Promise(resolve => server.close(resolve));
+    assert.ok(port > 0);
+    return port;
+  }
+  async function stopTree(child) {
+    if (!child || child.exitCode !== null) return;
+    await new Promise(resolve => {
+      const timer = setTimeout(() => {
+        if (child.exitCode === null) child.kill("SIGKILL");
+        resolve();
+      }, 2500);
+      child.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      child.kill("SIGTERM");
+    });
+  }
+
+  const workDir = fs.mkdtempSync(path.join(repoRoot, "apps", "api", "test", ".sec933-workerd-transfer-"));
+  const stateDir = path.join(workDir, "state");
+  const configPath = path.join(workDir, "wrangler.toml");
+  const workerPath = path.join(workDir, "worker.mjs");
+  const port = await freePort();
+  const inspectorPort = await freePort();
+  assert.notEqual(inspectorPort, port);
+  const base = "http://127.0.0.1:" + port;
+  const workerSource = [
+    'import { drizzle } from "drizzle-orm/d1";',
+    'import { sql } from "drizzle-orm";',
+    'import * as schema from "@flamenode/db/schema";',
+    'import { getApprovedLinkedXUserIds } from "../../../../packages/server-core/src/auth/approvedX.ts";',
+    'import { actorSourceSelfLinkSql } from "../../../../packages/server-core/src/event/eventOwnership.ts";',
+    'export default {',
+    '  async fetch(request, env) {',
+    '    const url = new URL(request.url);',
+    '    if (url.pathname === "/health") return new Response("ok");',
+    '    if (url.pathname !== "/probe") return new Response("not_found", { status: 404 });',
+    '    try {',
+    '      await env.DB.prepare("CREATE TABLE IF NOT EXISTS x_users (id TEXT PRIMARY KEY, approval_status TEXT NOT NULL)").run();',
+    '      await env.DB.prepare("CREATE TABLE IF NOT EXISTS x_user_account_links (auth_user_id TEXT NOT NULL, x_user_id TEXT NOT NULL, link_role TEXT NOT NULL)").run();',
+    '      const db = drizzle(env.DB, { schema });',
+    '      const cases = [',
+    '        { label: "nul-suffix-not-self", actorUserId: "actor-nul", sourceXUserId: "owner_x", linkXUserId: "owner_x\\\\u0000suffix", approval: "approved" },',
+    '        { label: "canonical-self", actorUserId: "actor-exact", sourceXUserId: "owner_x", linkXUserId: "owner_x", approval: "approved" },',
+    '        { label: "nul-suffix-exact-source", actorUserId: "actor-nul-exact", sourceXUserId: "owner_x\\\\u0000suffix", linkXUserId: "owner_x\\\\u0000suffix", approval: "approved" },',
+    '        { label: "pending-not-self", actorUserId: "actor-pending", sourceXUserId: "owner_x", linkXUserId: "owner_x", approval: "pending" },',
+    '        { label: "unrelated-not-self", actorUserId: "actor-other", sourceXUserId: "owner_x", linkXUserId: "other_x", approval: "approved" },',
+    '      ];',
+    '      const receipts = [];',
+    '      for (const item of cases) {',
+    '        await env.DB.prepare("DELETE FROM x_user_account_links").run();',
+    '        await env.DB.prepare("DELETE FROM x_users").run();',
+    '        await env.DB.prepare("INSERT INTO x_users (id, approval_status) VALUES (?, ?)").bind(item.linkXUserId, item.approval).run();',
+    '        await env.DB.prepare("INSERT INTO x_user_account_links (auth_user_id, x_user_id, link_role) VALUES (?, ?, ?)").bind(item.actorUserId, item.linkXUserId, "manager").run();',
+    '        const linked = await getApprovedLinkedXUserIds(db, item.actorUserId);',
+    '        const rows = await db.all(sql`SELECT CASE WHEN \${actorSourceSelfLinkSql({ actorUserId: item.actorUserId, sourceXUserId: item.sourceXUserId })} THEN 1 ELSE 0 END AS actor_is_source`);',
+    '        receipts.push({ label: item.label, linked, current: linked.includes(item.sourceXUserId), final: Number(rows[0]?.actor_is_source) === 1 });',
+    '      }',
+    '      return Response.json({ receipts });',
+    '    } catch (error) {',
+    '      return Response.json({ error: String(error?.message ?? error) }, { status: 500 });',
+    '    }',
+    '  },',
+    '};',
+  ].join("\n");
+  fs.writeFileSync(workerPath, workerSource);
+  fs.writeFileSync(configPath, [
+    'name = "flamenode-sec933-workerd-transfer-receipt"',
+    'main = "./worker.mjs"',
+    'compatibility_date = "2026-07-21"',
+    'compatibility_flags = ["nodejs_compat"]',
+    "workers_dev = false",
+    "",
+    "[[d1_databases]]",
+    'binding = "DB"',
+    'database_name = "sec933-transfer-receipt"',
+    'database_id = "00000000-0000-0000-0000-000000000000"',
+    "",
+  ].join("\n"));
+
+  let log = "";
+  const child = spawn(process.execPath, [
+    wranglerBin, "dev", "--local", "--config", configPath,
+    "--persist-to", stateDir, "--port", String(port), "--ip", "127.0.0.1",
+    "--inspector-port", String(inspectorPort),
+  ], {
+    cwd: repoRoot,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
+  });
+  child.stdout.on("data", chunk => { log += chunk.toString(); });
+  child.stderr.on("data", chunk => { log += chunk.toString(); });
+  try {
+    const deadline = Date.now() + 60_000;
+    let ready = false;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) break;
+      try {
+        const response = await fetch(base + "/health");
+        if (response.ok) { ready = true; break; }
+      } catch {}
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    assert.ok(ready, "local Workerd did not start: " + log.slice(-3000));
+    const response = await fetch(base + "/probe");
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    assert.deepEqual(body.receipts.map(({ label, current, final }) => ({ label, current, final })), [
+      { label: "nul-suffix-not-self", current: false, final: false },
+      { label: "canonical-self", current: true, final: true },
+      { label: "nul-suffix-exact-source", current: true, final: true },
+      { label: "pending-not-self", current: false, final: false },
+      { label: "unrelated-not-self", current: false, final: false },
+    ]);
+    assert.deepEqual(body.receipts[0].linked, ["owner_x\u0000suffix"],
+      "Workerd D1 must return the complete NUL-suffixed TEXT identity");
+    assert.deepEqual(body.receipts[2].linked, ["owner_x\u0000suffix"],
+      "the complete NUL-suffixed identity remains self when it is the actual source ID");
+  } finally {
+    await stopTree(child);
+    try { fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 300 }); } catch {}
+  }
+});
