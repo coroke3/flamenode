@@ -4261,6 +4261,12 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.deepEqual(canon(decodeStagedCustomPermissionReceipt(rows)), expected);
           assert.deepEqual(canon(decodeStagedCustomPermissionReceipt(rows.map(row => Object.values(row)))), expected);
           assert.ok(Buffer.byteLength(JSON.stringify(rows)) <= 1024 + 256 * count + 2 * rawBytes);
+          if (count === 100) {
+            const d1Envelope = await createD1(sqlite).prepare(STAGED_CUSTOM_PERMISSION_RECEIPT_SQL).all();
+            assert.ok(Buffer.byteLength(JSON.stringify(d1Envelope)) <=
+              1024 + 256 * count + 2 * rawBytes,
+              "D1-compatible test-adapter envelope fits the provisional 48 KiB allocation");
+          }
         } else {
           assert.equal(header.complete, 0);
           assert.equal(rows.length, 1);
@@ -4312,6 +4318,35 @@ if (runUnderRootTsx(import.meta.url)) {
       Object.defineProperty(accessorPayload, "1", { configurable: true, get() { accessorReads += 1; return originalPayload; } });
       reject(accessorPayload);
       assert.equal(accessorReads, 0, "payload array accessor is not invoked");
+      // CURRENT selects a mixed owner/manager/custom prefix without ORDER BY.
+      // In this SQLite adapter its table scan is rowid ordered; the staged
+      // custom-only receipt must preserve that filtered subsequence and the
+      // first 50 displayed issues, even when other presets are interleaved.
+      reset();
+      const insertedCustomIds = [];
+      for (let i = 0; i < 60; i += 1) {
+        const suffix = "order-custom-" + String(i).padStart(2, "0");
+        insertedCustomIds.push(prefix + suffix);
+        add(suffix, "{not json", "custom");
+        if (i % 2 === 0) add("order-owner-" + String(i).padStart(2, "0"), "{not json", "owner");
+        if (i % 3 === 0) add("order-manager-" + String(i).padStart(2, "0"), "{not json", "manager");
+      }
+      const currentMixedRows = sqlite.prepare(
+        "SELECT id,event_id,x_user_id,permission_preset,custom_permission_keys_json " +
+        "FROM event_staff WHERE permission_preset IN ('owner', 'manager', 'custom') LIMIT 500"
+      ).all();
+      const currentCustomIds = currentMixedRows
+        .filter(row => row.permission_preset === "custom")
+        .map(row => row.id);
+      assert.deepEqual(currentCustomIds, insertedCustomIds,
+        "the CURRENT mixed query exposes the interleaved custom rows in its SQLite scan order");
+      const stagedOrderedRows = decode(query.all());
+      assert.deepEqual(stagedOrderedRows.map(row => row.id), currentCustomIds,
+        "staged rowid order matches CURRENT's custom subsequence");
+      assert.deepEqual(stagedOrderedRows.slice(0, 50).map(row => row.id), currentCustomIds.slice(0, 50),
+        "the visible 50-issue sample keeps CURRENT order");
+      reset();
+
       for (const [expression, complete] of [["CAST(X'80' AS TEXT)", 1], ["CAST(X'610062' AS TEXT)", 0], ["X'6162'", 0]]) {
         reset();
         add("bad", null);
