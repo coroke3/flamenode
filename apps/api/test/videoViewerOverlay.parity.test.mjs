@@ -2873,11 +2873,26 @@ if (runUnderRootTsx(import.meta.url)) {
         "  await run(db, \"INSERT INTO x_user_account_links VALUES ('probe', 'probe_x')\");",
         "  const results = [];",
         "  for (const column of [\"is_banned\", \"is_tos_accepted\"]) {",
-        "    for (const kind of [\"int64-max\", \"large-text\", \"large-blob\"]) {",
+        "    for (const kind of [",
+        "      \"int64-max\", \"int64-min\", \"large-text\", \"large-blob\",",
+        "      \"positive-infinity\", \"negative-infinity\", \"malformed-utf8-text\",",
+        "      \"nul-suffix-text\", \"real-non-one\", \"numeric-text-one\",",
+        "      \"short-nonnumeric-text\", \"null\",",
+        "    ]) {",
         "      await run(db, \"UPDATE \\\"user\\\" SET is_banned = 0, is_tos_accepted = 1 WHERE id = 'probe'\");",
-        "      if (kind === \"int64-max\") await run(db, \"UPDATE \\\"user\\\" SET \" + column + \" = 9223372036854775807 WHERE id = 'probe'\");",
-        "      else if (kind === \"large-text\") await run(db, \"UPDATE \\\"user\\\" SET \" + column + \" = ? WHERE id = 'probe'\", [\"x\".repeat(180000)]);",
-        "      else await run(db, \"UPDATE \\\"user\\\" SET \" + column + \" = ? WHERE id = 'probe'\", [new Uint8Array(180000).fill(1)]);",
+        "      const target = \"UPDATE \\\"user\\\" SET \" + column + \" = \";",
+        "      if (kind === \"int64-max\") await run(db, target + \"9223372036854775807 WHERE id = 'probe'\");",
+        "      else if (kind === \"int64-min\") await run(db, target + \"-9223372036854775808 WHERE id = 'probe'\");",
+        "      else if (kind === \"positive-infinity\") await run(db, target + \"9e999 WHERE id = 'probe'\");",
+        "      else if (kind === \"negative-infinity\") await run(db, target + \"-9e999 WHERE id = 'probe'\");",
+        "      else if (kind === \"malformed-utf8-text\") await run(db, target + \"CAST(X'80FFFE' AS TEXT) WHERE id = 'probe'\");",
+        "      else if (kind === \"nul-suffix-text\") await run(db, target + \"CAST(X'310078' AS TEXT) WHERE id = 'probe'\");",
+        "      else if (kind === \"real-non-one\") await run(db, target + \"1.5 WHERE id = 'probe'\");",
+        "      else if (kind === \"numeric-text-one\") await run(db, target + \"'1' WHERE id = 'probe'\");",
+        "      else if (kind === \"short-nonnumeric-text\") await run(db, target + \"'x' WHERE id = 'probe'\");",
+        "      else if (kind === \"null\") await run(db, target + \"NULL WHERE id = 'probe'\");",
+        "      else if (kind === \"large-text\") await run(db, target + \"? WHERE id = 'probe'\", [\"x\".repeat(180000)]);",
+        "      else await run(db, target + \"? WHERE id = 'probe'\", [new Uint8Array(180000).fill(1)]);",
         "      const before = await fingerprint(db, column);",
         "      const raw = await read(db, \"raw\");",
         "      const compact = await read(db, \"compact\");",
@@ -2938,10 +2953,13 @@ if (runUnderRootTsx(import.meta.url)) {
       const response = await fetch(base + "/probe", { signal: AbortSignal.timeout(45_000) });
       const result = await response.json();
       assert.equal(response.status, 200, JSON.stringify(result));
-      assert.equal(result.results.length, 6);
+      assert.equal(result.results.length, 24);
       for (const item of result.results) {
         const label = item.column + " / " + item.kind;
         assert.deepEqual(item.after, item.before, label + ": raw storage unchanged");
+        // A compact success must never mask a CURRENT raw .first() failure.
+        assert.equal(item.raw.failed, false, label + ": CURRENT raw receipt remains readable");
+        assert.equal(item.compact.failed, false, label + ": compact receipt remains readable");
         assert.equal(item.compact.failed, false, label + ": compact final receipt succeeds");
         assert.equal(item.compact.reads, 1, label + ": one D1 first() call");
         assert.equal(item.compact.authorization.canManagePublicView, 0, label + ": no public editor grant");
@@ -2949,19 +2967,18 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(item.compact.authorization.activeXStable, 1, label + ": canonical active-X control");
         assert.equal(item.compact.receipt.isBanned.kind, "number", label + ": compact BAN is numeric");
         assert.equal(item.compact.receipt.isTosAccepted.kind, "number", label + ": compact ToS is numeric");
-        assert.equal(item.compact.receipt.isBanned.value, "0", label + ": compact BAN preserves strict-one false");
+        assert.equal(item.raw.reads, 1, label + ": one raw D1 first() call");
+        assert.equal(item.compact.reads, 1, label + ": one compact D1 first() call");
+        assert.equal(item.compact.receipt.isBanned.value,
+          item.raw.receipt.isBanned.one ? "1" : "0", label + ": compact BAN matches CURRENT strict-one");
         assert.equal(item.compact.receipt.isTosAccepted.value,
-          item.column === "is_tos_accepted" ? "0" : "1", label + ": compact ToS decision");
-        if (item.raw.failed) {
-          assert.equal(item.raw.stage, "first", label + ": raw transport failure occurs at D1 first()");
-          assert.equal(item.raw.reads, 1, label + ": one raw D1 first() call");
-        } else {
-          assert.equal(item.raw.reads, 1, label + ": one raw D1 first() call");
-          assert.equal(item.raw.receipt.isBanned.one, item.compact.receipt.isBanned.one, label + ": BAN strict-one parity");
-          assert.equal(item.raw.receipt.isTosAccepted.one, item.compact.receipt.isTosAccepted.one, label + ": ToS strict-one parity");
-          assert.deepEqual(item.raw.authorization, item.compact.authorization,
-            label + ": unchanged CTE authorization predicates");
-        }
+          item.raw.receipt.isTosAccepted.one ? "1" : "0", label + ": compact ToS matches CURRENT strict-one");
+        assert.equal(item.raw.receipt.isBanned.one, item.compact.receipt.isBanned.one,
+          label + ": BAN strict-one parity");
+        assert.equal(item.raw.receipt.isTosAccepted.one, item.compact.receipt.isTosAccepted.one,
+          label + ": ToS strict-one parity");
+        assert.deepEqual(item.raw.authorization, item.compact.authorization,
+          label + ": unchanged CTE authorization predicates");
       }
       console.log("SEC715_SECOND_RECEIPT_WORKERD", JSON.stringify(result.results.map(item => ({
         column: item.column, kind: item.kind, stored: item.before,
