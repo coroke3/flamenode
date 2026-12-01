@@ -1484,8 +1484,7 @@ export async function readSlotSubmissionCompleteReceipt(
   if (rows.length !== 1) throw new Error("slot_submission_complete_receipt_invalid");
   const projection = rows[0];
   if (typeof projection.id !== "string") return null;
-  const anchor = Object.fromEntries(slotColumnNames.map((name) => [name, projection[name]]))
-    as unknown as SlotSubmissionReceiptRow;
+  const anchor = Object.fromEntries(slotColumnNames.map((name) => [name, projection[name]])) as unknown as SlotSubmissionReceiptRow;
   if (typeof anchor.event_id !== "string" ||
       (anchor.video_id !== null && anchor.video_id !== input.videoId) ||
       (projection.part_fallback_required !== 0 && projection.part_fallback_required !== 1) ||
@@ -1509,8 +1508,7 @@ export async function readSlotSubmissionCompleteReceipt(
   const slotRowsFromTuples = (value: unknown, code: string): SlotSubmissionReceiptRow[] =>
     parseTuples(value, code).map((tuple) => {
       if (tuple.length !== slotColumnNames.length) throw new Error(code);
-      return Object.fromEntries(slotColumnNames.map((name, index) => [name, tuple[index]]))
-        as unknown as SlotSubmissionReceiptRow;
+      return Object.fromEntries(slotColumnNames.map((name, index) => [name, tuple[index]])) as unknown as SlotSubmissionReceiptRow;
     });
 
   const partRows = parseTuples(projection.part_rows_json, "slot_submission_part_projection_invalid")
@@ -1624,8 +1622,7 @@ export async function readSlotSubmissionCompleteReceipt(
     if (tuple.length !== videoColumnEntries.length) {
       throw new Error("slot_submission_video_event_receipt_invalid");
     }
-    const video = Object.fromEntries(videoColumnEntries.map(([key], index) => [key, tuple[index]]))
-      as unknown as SlotSubmissionExistingVideo;
+    const video = Object.fromEntries(videoColumnEntries.map(([key], index) => [key, tuple[index]])) as unknown as SlotSubmissionExistingVideo;
     if (video.id !== anchor.video_id) {
       throw new Error("slot_submission_video_event_receipt_invalid");
     }
