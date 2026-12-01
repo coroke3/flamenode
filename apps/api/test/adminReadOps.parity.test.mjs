@@ -4204,6 +4204,8 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(nul.body, { error: "unavailable" });
       assert.deepEqual(nul.projections.map((p) => p.rows), [1]);
 
+      // Reset the preceding NUL fixture before testing the row limit alone.
+      sqlite.exec("UPDATE event_staff SET permission_preset = 'public_staff'");
       // All 620 rows are invalid, so this demonstrates an incomplete count
       // independently of the existing SELECT's unspecified row order.
       const allIds = Array.from({ length: 620 }, (_, i) => "bulk-" + i);
