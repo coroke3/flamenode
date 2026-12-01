@@ -1094,3 +1094,98 @@ test("SEC-933: CURRENT transfer preparation errors cannot impersonate trusted do
   assert.match(actionSource, /unstable_rethrow\(error\)/);
 });
 
+// SEC-933: actual local D1 decoding, not the native node:sqlite prefix model.
+// This is an admission-only release-blocking parity probe, not a production
+// operation or a substitute for mounted transfer/final-batch race acceptance.
+test("SEC-933: actual local Workerd approved-link actor admission matches decoded CURRENT", {timeout:120_000}, async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const net = await import("node:net");
+  const {fileURLToPath} = await import("node:url");
+  const {spawn,spawnSync} = await import("node:child_process");
+  const root = fileURLToPath(new URL("../../../",import.meta.url));
+  const wrangler = path.join(root,"node_modules","wrangler","bin","wrangler.js");
+  assert.ok(fs.existsSync(wrangler),"wrangler CLI missing from root node_modules");
+  async function freePort() {
+    const server = net.createServer();
+    await new Promise((resolve,reject) => {
+      server.once("error",reject);
+      server.listen(0,"127.0.0.1",resolve);
+    });
+    const port = server.address().port;
+    await new Promise(resolve => server.close(resolve));
+    return port;
+  }
+  const dir = fs.mkdtempSync(path.join(path.dirname(fileURLToPath(import.meta.url)),".sec933-owner-d1-"));
+  let child;
+  try {
+    const port = await freePort();
+    const inspectorPort = await freePort();
+    assert.notEqual(port,inspectorPort);
+    const base = "http://127.0.0.1:"+port;
+    fs.writeFileSync(path.join(dir,"probe.mjs"),"import { drizzle } from \"drizzle-orm/d1\";\nimport * as schema from \"@flamenode/db/schema\";\nimport { getApprovedLinkedXUserIds } from \"../../src/auth/approvedX.ts\";\nimport { assertActorMayAssignOwner } from \"../../src/event/eventOwnership.ts\";\n\nconst OWNER = \"owner_x\", ACTOR = \"actor\", EVENT = \"evt\";\nconst DENIED = \"代表権限を付与できるのはイベント代表者または管理者だけです。\";\nasync function run(db, sql, args = []) {\n  const result = await db.prepare(sql).bind(...args).run();\n  if (result.success !== true) throw new Error(\"SEC933_FIXTURE_RUN_FAILED\");\n}\nasync function all(db, sql, args = []) {\n  const result = await db.prepare(sql).bind(...args).all();\n  if (result.success !== true || !Array.isArray(result.results)) throw new Error(\"SEC933_FIXTURE_READ_FAILED\");\n  return result.results;\n}\nasync function eligible(db) {\n  try {\n    await assertActorMayAssignOwner({db,eventId:EVENT,actorUserId:ACTOR,isSiteAdmin:false});\n    return true;\n  } catch (error) {\n    if (error instanceof Error && error.message === DENIED) return false;\n    throw error;\n  }\n}\nasync function probe(raw) {\n  for (const statement of [\n    \"CREATE TABLE x_users (id TEXT PRIMARY KEY,x_name TEXT NOT NULL,approval_status TEXT)\",\n    \"CREATE TABLE x_user_account_links (x_user_id TEXT NOT NULL,auth_user_id TEXT NOT NULL,link_role TEXT NOT NULL,PRIMARY KEY(x_user_id,auth_user_id))\",\n    \"CREATE TABLE event_staff (id TEXT PRIMARY KEY,event_id TEXT NOT NULL,x_user_id TEXT,permission_preset TEXT)\",\n  ]) await run(raw,statement);\n  const db = drizzle(raw,{schema});\n  const cases = [\n    [\"canonical\",\"6f776e65725f78\",\"approved\",true],\n    [\"NUL\",\"6f776e65725f7800\",\"approved\",true],\n    [\"NUL suffix\",\"6f776e65725f780061\",\"approved\",true],\n    [\"NUL malformed suffix\",\"6f776e65725f7800ff\",\"approved\",true],\n    [\"different identity\",\"6f746865725f78\",\"approved\",true],\n    [\"pending NUL alias\",\"6f776e65725f780061\",\"pending\",true],\n    [\"canonical without anchor\",\"6f776e65725f78\",\"approved\",false],\n  ];\n  const receipts = [];\n  for (const linkRole of [\"owner\",\"manager\"]) {\n    for (const [label,hex,approval,anchor] of cases) {\n      // Local synthetic rows only. Hex literals come exclusively from the fixed\n      // cases above; do not bind decoded strings to seed a raw NUL identity.\n      for (const table of [\"event_staff\",\"x_user_account_links\",\"x_users\"]) await run(raw,\"DELETE FROM \"+table);\n      await run(raw,\"INSERT INTO x_users VALUES (?,'Owner','approved')\",[OWNER]);\n      await run(raw,\"INSERT INTO event_staff VALUES ('s-owner',?,?,'owner')\",[EVENT,OWNER]);\n      if (anchor) await run(raw,\"INSERT INTO x_user_account_links VALUES (?,'anchor','owner')\",[OWNER]);\n      if (hex !== \"6f776e65725f78\") {\n        await run(raw,\"INSERT INTO x_users VALUES (CAST(X'\"+hex+\"' AS TEXT),'Alias',?)\",[approval]);\n      }\n      await run(raw,\"INSERT INTO x_user_account_links VALUES (CAST(X'\"+hex+\"' AS TEXT),?,?)\",[ACTOR,linkRole]);\n      // CURRENT uses exact includes over the actual decoded approved link list,\n      // plus an operable owner-role anchor. The canonical owner is fixed here.\n      const ids = await getApprovedLinkedXUserIds(db,ACTOR);\n      const ownerRoleLinks = await all(raw,\"SELECT auth_user_id FROM x_user_account_links WHERE x_user_id=? AND link_role='owner'\",[OWNER]);\n      const current = ownerRoleLinks.length > 0 && ids.includes(OWNER);\n      const actual = await eligible(db);\n      const stored = await all(raw,\"SELECT hex(CAST(x_user_id AS BLOB)) AS hex,typeof(x_user_id) AS kind FROM x_user_account_links WHERE auth_user_id=?\",[ACTOR]);\n      // Revoke just the actor's link, preserving the independent anchor.\n      await run(raw,\"DELETE FROM x_user_account_links WHERE auth_user_id=?\",[ACTOR]);\n      const afterRevoke = await eligible(db);\n      const afterIds = await getApprovedLinkedXUserIds(db,ACTOR);\n      receipts.push({label,linkRole,ids,current,actual,stored,afterRevoke,afterIds});\n    }\n  }\n  return receipts;\n}\nexport default {async fetch(request,env) {\n  if (new URL(request.url).pathname === \"/health\") return new Response(\"ok\");\n  if (new URL(request.url).pathname !== \"/probe\") return new Response(\"not found\",{status:404});\n  return Response.json(await probe(env.DB));\n}};\n");
+    const config = path.join(dir,"wrangler.toml");
+    fs.writeFileSync(config,[
+      'name = "flamenode-sec933-owner-d1"',
+      'main = "./probe.mjs"',
+      'compatibility_date = "2026-07-21"',
+      'compatibility_flags = ["nodejs_compat"]',
+      'workers_dev = false',
+      '',
+      '[[d1_databases]]',
+      'binding = "DB"',
+      'database_name = "sec933-owner-d1"',
+      'database_id = "00000000-0000-0000-0000-000000000000"',
+      '',
+    ].join("\n"));
+    let log = "", spawnError;
+    child = spawn(process.execPath,[wrangler,"dev","--local","--config",config,
+      "--persist-to",path.join(dir,"state"),"--port",String(port),"--ip","127.0.0.1",
+      "--inspector-port",String(inspectorPort)],{
+      cwd:root,stdio:["ignore","pipe","pipe"],env:{...process.env,WRANGLER_SEND_METRICS:"false"},
+    });
+    child.on("error",error => {spawnError=error;});
+    for (const stream of [child.stdout,child.stderr]) stream.on("data",chunk => {log=(log+chunk).slice(-4000);});
+    const deadline = Date.now()+60_000;
+    let ready = false;
+    while (Date.now()<deadline && child.exitCode===null && !spawnError) {
+      try { if ((await fetch(base+"/health",{signal:AbortSignal.timeout(1000)})).ok) {ready=true;break;} } catch {}
+      await new Promise(resolve => setTimeout(resolve,150));
+    }
+    assert.ok(ready,"local wrangler did not start: "+log);
+    const response = await fetch(base+"/probe",{signal:AbortSignal.timeout(40_000)});
+    const body = await response.json();
+    assert.equal(response.status,200,JSON.stringify(body));
+    assert.equal(body.length,14);
+    console.log("SEC933_ACTUAL_D1_ACTOR_ADMISSION "+JSON.stringify(body));
+    const labels = ["canonical","NUL","NUL suffix","NUL malformed suffix","different identity","pending NUL alias","canonical without anchor"];
+    const hexes = ["6F776E65725F78","6F776E65725F7800","6F776E65725F780061","6F776E65725F7800FF","6F746865725F78","6F776E65725F780061","6F776E65725F78"];
+    for (let i=0;i<body.length;i++) {
+      const receipt=body[i], j=i%labels.length;
+      assert.equal(receipt.label,labels[j]);
+      assert.equal(receipt.linkRole,i<labels.length?"owner":"manager");
+      assert.deepEqual(receipt.stored,[{hex:hexes[j],kind:"text"}]);
+      assert.deepEqual(receipt.afterIds,[]);
+      assert.equal(receipt.afterRevoke,false);
+      if (j===0) assert.equal(receipt.current,true);
+      if (j===4 || j===5) assert.equal(receipt.current,false);
+      if (j===6) assert.equal(receipt.current,receipt.linkRole==="owner");
+    }
+    // Print all receipts before asserting parity so one mismatch cannot hide
+    // the remaining decoder cases. A false grant is a hard test failure.
+    assert.deepEqual(body.filter(row=>row.actual!==row.current).map(row=>({
+      label:row.label,linkRole:row.linkRole,current:row.current,actual:row.actual,
+    })),[],"SEC-933 actual provider-decoded admission mismatch");
+  } finally {
+    if (child && child.exitCode===null && child.pid) {
+      if (process.platform==="win32") spawnSync("taskkill",["/pid",String(child.pid),"/T","/F"],{stdio:"ignore"});
+      else child.kill("SIGTERM");
+      await new Promise(resolve => {
+        if (child.exitCode!==null) return resolve();
+        const timer=setTimeout(()=>{if(child.exitCode===null)child.kill("SIGKILL");resolve();},2500);
+        child.once("exit",()=>{clearTimeout(timer);resolve();});
+      });
+    }
+    fs.rmSync(dir,{recursive:true,force:true,maxRetries:2});
+  }
+});
