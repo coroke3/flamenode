@@ -125,6 +125,50 @@ test("MIG-0733 U01: list uses same-origin, no-store and validates response (fail
 });
 
 
+
+test("MIG-0733 U01: list preserves and validates the optional diffSummary handoff", async () => {
+  const known = { ...sample, rows: [row({
+    changed_keys_json: '["legacy-wrong"]',
+    diffSummary: { status: "known", count: 2, keys: ["alpha", "zeta"] },
+  })] };
+  const knownResult = await createAdminAuditApi(async () =>
+    new Response(JSON.stringify(known), { status: 200 })).list(parseAuditListQuery(""));
+  assert.equal(knownResult.status, "ok");
+  if (knownResult.status === "ok") {
+    assert.deepEqual(knownResult.data.rows[0].diffSummary,
+      { status: "known", count: 2, keys: ["alpha", "zeta"] });
+  }
+
+  const unavailable = { ...sample, rows: [row({
+    changed_keys_json: '["legacy-wrong"]',
+    diffSummary: { status: "unavailable" },
+  })] };
+  const unavailableResult = await createAdminAuditApi(async () =>
+    new Response(JSON.stringify(unavailable), { status: 200 })).list(parseAuditListQuery(""));
+  assert.equal(unavailableResult.status, "ok");
+  if (unavailableResult.status === "ok") {
+    assert.deepEqual(unavailableResult.data.rows[0].diffSummary, { status: "unavailable" });
+  }
+
+  const legacy = await createAdminAuditApi(async () =>
+    new Response(JSON.stringify(sample), { status: 200 })).list(parseAuditListQuery(""));
+  assert.equal(legacy.status, "ok");
+  if (legacy.status === "ok") assert.equal(Object.hasOwn(legacy.data.rows[0], "diffSummary"), false);
+
+  for (const invalid of [
+    { status: "known", count: 2, keys: ["zeta", "alpha"] },
+    { status: "known", count: 2, keys: ["alpha"] },
+    { status: "known", count: -1, keys: [] },
+    { status: "unknown" },
+    null,
+  ]) {
+    const invalidResult = await createAdminAuditApi(async () =>
+      new Response(JSON.stringify({ ...sample, rows: [row({ diffSummary: invalid })] }), { status: 200 }))
+      .list(parseAuditListQuery(""));
+    assert.equal(invalidResult.status, "unavailable");
+  }
+});
+
 test("MIG-0733 U04: every audit read rejects followed redirects before status/body mapping", async () => {
   const requests = [];
   const responses = [];
@@ -491,6 +535,56 @@ test("MIG-0733 U01: list diff summaries match CURRENT across table, timeline and
     }finally{dom.window.close();}
   }
   assert.equal(payloadCalls,0,"rendering summaries never fetches payload bodies");
+});
+
+
+test("MIG-0733 U01: selected diffSummary is authoritative across table, timeline and cards", () => {
+  const rows = [
+    row({ id: "summary-known", changed_keys_json: '["legacy-wrong"]',
+      diffSummary: { status: "known", count: 7, keys: ["alpha", "beta", "delta", "epsilon", "gamma", "theta"] },
+      payload: { before: 12, after: 14, inverse: null } }),
+    row({ id: "summary-empty", changed_keys_json: '["legacy-wrong"]',
+      diffSummary: { status: "known", count: 0, keys: [] },
+      payload: { before: 12, after: 14, inverse: null } }),
+    row({ id: "summary-unavailable", changed_keys_json: '["legacy-wrong"]',
+      diffSummary: { status: "unavailable" },
+      payload: { before: 12, after: 14, inverse: null } }),
+  ];
+  const api = { list: async () => ({ status: "unavailable" }), payload: async () => ({ status: "unavailable" }) };
+  for (const view of ["table", "timeline", "cards"]) {
+    const html = renderToStaticMarkup(React.createElement(AuditListContent, {
+      query: parseAuditListQuery("?view=" + view),
+      state: { status: "ok", data: { ...sample, rows } },
+      api,
+    }));
+    const dom = new JSDOM(html);
+    try {
+      const document = dom.window.document;
+      const itemFor = id => {
+        const link = document.querySelector('a[href="/admin/audit/" + id + '"]');
+        assert.ok(link, view + " missing detail link " + id);
+        return link.closest(view === "table" ? "tr" : "li");
+      };
+      const known = itemFor("summary-known");
+      assert.match(known.textContent, /7 キー変更/);
+      assert.match(known.textContent, /alpha, beta, delta, epsilon, gamma, theta ほか 1 件/);
+      assert.doesNotMatch(known.textContent, /legacy-wrong/);
+      assert.equal(known.querySelectorAll("button").length, 1);
+
+      const empty = itemFor("summary-empty");
+      assert.match(empty.textContent, /変更なし/);
+      assert.doesNotMatch(empty.textContent, /legacy-wrong|0 キー変更/);
+      assert.equal(empty.querySelectorAll("button").length, 0);
+
+      const unavailable = itemFor("summary-unavailable");
+      assert.match(unavailable.textContent, /差分サマリ利用不可/);
+      assert.doesNotMatch(unavailable.textContent, /legacy-wrong|変更なし|1 キー変更/);
+      assert.equal(unavailable.querySelectorAll("button").length, 1,
+        "explicit unavailable summary may still offer the independent lazy payload detail");
+    } finally {
+      dom.window.close();
+    }
+  }
 });
 
 test("MIG-0733 U01: card view matches CURRENT list structure and metadata order",()=>{

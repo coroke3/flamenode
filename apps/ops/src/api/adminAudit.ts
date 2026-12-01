@@ -56,9 +56,39 @@ import {
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
 import { auditDetailSegment, auditListApiPath, type AuditListQuery } from "../lib/auditListQuery.js";
 
+
+export type AuditDiffSummary =
+  | { status: "known"; count: number; keys: string[] }
+  | { status: "unavailable" };
+
+export type AdminAuditListResponseWithDiffSummary =
+  Omit<AdminAuditListResponse, "rows"> & {
+    rows: Array<AdminAuditListResponse["rows"][number] & { diffSummary?: AuditDiffSummary }>;
+  };
+
+function parseAuditDiffSummary(value: unknown): AuditDiffSummary | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const read = (key: string): unknown => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    return descriptor && "value" in descriptor ? descriptor.value : undefined;
+  };
+  const status = read("status");
+  if (status === "unavailable") return { status: "unavailable" };
+  if (status !== "known") return null;
+  const count = read("count");
+  const keys = read("keys");
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 ||
+      !Array.isArray(keys) || keys.length !== Math.min(count, 6) ||
+      !keys.every(key => typeof key === "string")) return null;
+  for (let index = 1; index < keys.length; index += 1) {
+    if (keys[index - 1] >= keys[index]) return null;
+  }
+  return { status: "known", count, keys: [...keys] };
+}
+
 export type AuditPayloadField = "before" | "after" | "inverse";
 export type AuditAuditApi = AuditMutations & {
-  list: (query: AuditListQuery, signal?: AbortSignal) => Promise<OpsResult<AdminAuditListResponse>>;
+  list: (query: AuditListQuery, signal?: AbortSignal) => Promise<OpsResult<AdminAuditListResponseWithDiffSummary>>;
   payload: (id: string, field: AuditPayloadField, signal?: AbortSignal, expectedTotal?: number) => Promise<OpsResult<string | null>>;
 };
 // Fixed wire windows in CURRENT and the staged MIG-0626 reader, respectively.
@@ -124,7 +154,30 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       const result = await getJson<unknown>(readFetch, auditListApiPath(query), signal);
       if (result.status !== "ok") return result;
       const parsed = AdminAuditListResponseSchema.safeParse(result.data);
-      return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
+      if (!parsed.success || typeof result.data !== "object" || result.data === null ||
+          !Array.isArray((result.data as Record<string, unknown>).rows)) {
+        return { status: "unavailable" };
+      }
+      const rawRows = (result.data as { rows: unknown[] }).rows;
+      if (rawRows.length !== parsed.data.rows.length) return { status: "unavailable" };
+      const rows: AdminAuditListResponseWithDiffSummary["rows"] = [];
+      for (let index = 0; index < parsed.data.rows.length; index += 1) {
+        const parsedRow = parsed.data.rows[index];
+        const rawRow = rawRows[index];
+        if (!parsedRow || typeof rawRow !== "object" || rawRow === null || Array.isArray(rawRow)) {
+          return { status: "unavailable" };
+        }
+        const summaryDescriptor = Object.getOwnPropertyDescriptor(rawRow, "diffSummary");
+        if (!summaryDescriptor) {
+          rows.push(parsedRow); // Older API head: preserve CURRENT list behavior.
+          continue;
+        }
+        if (!("value" in summaryDescriptor)) return { status: "unavailable" };
+        const diffSummary = parseAuditDiffSummary(summaryDescriptor.value);
+        if (!diffSummary) return { status: "unavailable" };
+        rows.push({ ...parsedRow, diffSummary });
+      }
+      return { status: "ok", data: { ...parsed.data, rows } };
     },
     async payload(id, field, signal, expectedTotal) {
       // Detail metadata is a separate receipt. Pin its non-null code-point

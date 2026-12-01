@@ -1,7 +1,6 @@
 import * as React from "react";
 import { useLocation } from "react-router-dom";
-import type { AdminAuditListResponse } from "@flamenode/contracts";
-import { createAdminAuditApi, type AuditAuditApi } from "../../api/adminAudit.js";
+import { createAdminAuditApi, type AdminAuditListResponseWithDiffSummary, type AuditAuditApi } from "../../api/adminAudit.js";
 import type { OpsFetch, OpsResult } from "../../api/read.js";
 import { auditDetailSegment, auditViewHref, parseAuditListQuery, type AuditListQuery, type AuditView } from "../../lib/auditListQuery.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
@@ -9,8 +8,8 @@ import { formatUnix, formatRelative } from "./adminFormat.js";
 import { AuditDiffGrid } from "./AuditDiffGrid.js";
 import { AuditDetailLink, AuditTargetLink } from "./AuditTargetLink.js";
 
-type AuditRow = AdminAuditListResponse["rows"][number];
-type Operator = AdminAuditListResponse["operators"][number];
+type AuditRow = AdminAuditListResponseWithDiffSummary["rows"][number];
+type Operator = AdminAuditListResponseWithDiffSummary["operators"][number];
 const VIEWS: readonly { mode: AuditView; label: string }[] = [
   { mode: "table", label: "テーブル" },
   { mode: "timeline", label: "タイムライン" },
@@ -51,7 +50,7 @@ export function AuditList({
 
 /** Stateless view is exported for parity/SSR tests; access control remains server-side. */
 export function AuditListContent({ query, state, api }: {
-  query: AuditListQuery; state: OpsDataState<AdminAuditListResponse>; api: AuditAuditApi;
+  query: AuditListQuery; state: OpsDataState<AdminAuditListResponseWithDiffSummary>; api: AuditAuditApi;
 }): React.ReactElement {
   return (
     <section className="fn-public-container fn-page" aria-label="監査ログ">
@@ -102,7 +101,7 @@ function AuditFilterForm({ query }: { query: AuditListQuery }): React.ReactEleme
   </form>;
 }
 function AuditResults({ query, data, api }: {
-  query: AuditListQuery; data: AdminAuditListResponse; api: AuditAuditApi;
+  query: AuditListQuery; data: AdminAuditListResponseWithDiffSummary; api: AuditAuditApi;
 }): React.ReactElement {
   const operators = new Map(data.operators.map(operator => [operator.id, operator]));
   return <>
@@ -272,9 +271,25 @@ function AuditSummary({ row, api }: { row: AuditRow; api: AuditAuditApi }): Reac
   if (row.operation === "CREATE") return <span>新規作成</span>;
   if (row.operation === "DELETE") return <span>削除</span>;
   if (row.operation === "UPDATE") {
-    // The list DTO carries payload character lengths, not the bodies. CURRENT
-    // treats empty strings like NULL; only trust changed_keys_json when at
-    // least one non-empty payload exists. Sort like parseAuditDiff's key union.
+    // When the API supplies the selected #955 receipt, it is authoritative:
+    // unavailable is never inferred as empty and never falls back to stored changed_keys_json.
+    if (Object.hasOwn(row, "diffSummary")) {
+      const summary = row.diffSummary;
+      if (!summary || summary.status === "unavailable") {
+        return <div>
+          <span className="fn-muted">差分サマリ利用不可</span>
+          {auditDetailSegment(row.id) !== null && <AuditDiff row={row} api={api}/>}
+        </div>;
+      }
+      if (summary.count === 0) return <span className="fn-muted">変更なし</span>;
+      return <div>
+        <span className="fn-badge fn-badge-soft">{summary.count} キー変更</span>
+        <code> {summary.keys.join(", ")}{summary.count>summary.keys.length ? " ほか " + (summary.count-summary.keys.length) + " 件" : ""}</code>
+        {auditDetailSegment(row.id) !== null && <AuditDiff row={row} api={api}/>}
+      </div>;
+    }
+    // Backward compatibility only when the API field is absent on the older
+    // server head. A present unavailable receipt never reaches this branch.
     const hasPayload = (row.payload.before ?? 0) > 0 || (row.payload.after ?? 0) > 0;
     const keys = hasPayload ? [...new Set(parseChangedKeys(row.changed_keys_json))].sort() : [];
     if (keys.length === 0) return <span className="fn-muted">変更なし</span>;
