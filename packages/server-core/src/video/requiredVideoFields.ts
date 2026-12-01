@@ -1156,3 +1156,566 @@ export function buildSlotSubmissionEventSelectionAssertions(
   )`;
   return [assertCondition(assertion)];
 }
+
+/** One-query SA-088 preflight receipt. The caller resolves policy only after
+ * preserving CURRENT's earlier anchor, duplicate, group and validation order.
+ * Candidate projections intentionally include every possible target event;
+ * the pure resolver below filters them after the selection policy is applied.
+ */
+export type SlotSubmissionCompleteReadReceipt = {
+  slot: SlotSubmissionReceipt;
+  eventSelection: SlotSubmissionEventSelectionReceipt;
+  video: {
+    existing: SlotSubmissionVideoEventReceipt["existing"];
+    eventRows: SlotSubmissionEventConfig[];
+    generalQuestionRows: unknown[][];
+    stageQuestionRows: unknown[][];
+    youtubeDuplicate: boolean;
+  };
+};
+
+export type SlotSubmissionCompleteResolvedReceipt = {
+  targetEventIds: string[];
+  videoEvent: SlotSubmissionVideoEventReceipt;
+};
+
+type SlotSubmissionCompleteProjection = Record<string, unknown> & {
+  part_fallback_required: number;
+  part_snapshot_json: string | null;
+  group_rows_json: string | null;
+  part_rows_json: string | null;
+  current_event_ids_json: string | null;
+  event_selection_policies_json: string | null;
+  event_selection_staff_json: string | null;
+  event_config_rows_json: string | null;
+  general_question_rows_json: string | null;
+  stage_question_rows_json: string | null;
+  existing_video_json: string | null;
+  youtube_duplicate: number;
+};
+
+/**
+ * SA-088 U03a: combine the slot/group/part, event-selection, existing-video,
+ * event-policy, and custom-question preflight into one D1 statement. This is
+ * the business-read half of the S3 budget; the caller still owns auth/CostGuard,
+ * the final same-batch assertions, and all mutation/audit/Queue work.
+ *
+ * Non-admin candidate event IDs are bounded by the same four-event universe;
+ * admin compatibility keeps its existing request universe. Question rows are
+ * projected per candidate event with one overflow sentinel, so an unselected
+ * event cannot consume another event's 18-row allowance. No route is mounted.
+ */
+export async function readSlotSubmissionCompleteReceipt(
+  db: Pick<ServerCoreDb, "all">,
+  input: {
+    slotId: string;
+    videoId: string;
+    requestedEventIds: readonly string[];
+    isAdmin: boolean;
+    approvedXIds: readonly string[];
+    submittedYoutubeId: string | null;
+  },
+): Promise<SlotSubmissionCompleteReadReceipt | null> {
+  if (!input.slotId.trim() || !input.videoId.trim() ||
+      !Array.isArray(input.requestedEventIds) ||
+      !Array.isArray(input.approvedXIds)) {
+    throw new Error("slot_submission_complete_receipt_input_invalid");
+  }
+
+  const slotColumnNames = SLOT_RECEIPT_COLUMNS.split(",").map((name) => name.trim());
+  const videoColumnEntries = Object.entries(getTableColumns(videos));
+  const videoJsonValues = videoColumnEntries.map(([, column]) =>
+    sql`v.${sql.identifier(column.name)}`,
+  );
+  const requestedJson = JSON.stringify(input.requestedEventIds);
+  const requestValue = input.isAdmin
+    ? sql`trim(CAST(value AS TEXT))`
+    : sql`CAST(value AS TEXT)`;
+  const requestLimit = input.isAdmin ? sql`LIMIT -1` : sql`LIMIT 5`;
+  const candidateFromCurrent = input.isAdmin ? sql`` : sql`
+    UNION ALL
+    SELECT event_id AS id,
+           1000000 + ROW_NUMBER() OVER (ORDER BY event_id COLLATE BINARY) AS ordinal
+    FROM current_rows
+  `;
+  const selectionAllowed = input.isAdmin
+    ? sql`0 = 1`
+    : sql`(SELECT COUNT(*) FROM candidate_event_ids) <= ${MAX_ATOMIC_VIDEO_EVENTS}`;
+  const candidateAllowed = input.isAdmin
+    ? sql`1 = 1`
+    : sql`(SELECT COUNT(*) FROM candidate_event_ids) <= ${MAX_ATOMIC_VIDEO_EVENTS}`;
+
+  const rows = await db.all<SlotSubmissionCompleteProjection>(sql`WITH
+    anchor AS (
+      SELECT ${sql.raw(SLOT_RECEIPT_COLUMNS)}
+      FROM ${slots}
+      WHERE id = ${input.slotId}
+      LIMIT 1
+    ),
+    anchor_meta AS (
+      SELECT CASE
+        WHEN typeof(start_time) IN ('integer', 'real')
+          AND abs(CAST(start_time AS REAL)) <= 9007199254740991
+        THEN 0 ELSE 1
+      END AS fallback_required
+      FROM anchor
+    ),
+    unsupported_prefix AS (
+      SELECT CASE
+        WHEN (SELECT fallback_required FROM anchor_meta) = 1 THEN 0
+        WHEN EXISTS (
+          SELECT 1 FROM ${slots}
+          WHERE event_id = (SELECT event_id FROM anchor)
+            AND typeof(start_time) IN ('integer', 'real')
+            AND start_time < -9007199254740991
+          LIMIT 1
+        ) THEN 1 ELSE 0
+      END AS unsupported
+    ),
+    part_projection AS (
+      SELECT id, start_time, sort_order FROM ${slots}
+      WHERE event_id = (SELECT event_id FROM anchor)
+        AND (SELECT fallback_required FROM anchor_meta) = 0
+        AND (SELECT unsupported FROM unsupported_prefix) = 0
+        AND typeof(start_time) IN ('integer', 'real')
+        AND start_time <= (SELECT start_time FROM anchor)
+      ORDER BY start_time ASC
+      LIMIT ${MAX_SLOT_PART_PROJECTION_ROWS + 1}
+    ),
+    part_projection_meta AS (
+      SELECT COUNT(*) AS row_count FROM part_projection
+    ),
+    part_meta AS (
+      SELECT CASE
+        WHEN (SELECT fallback_required FROM anchor_meta) = 1
+          OR (SELECT unsupported FROM unsupported_prefix) = 1
+          OR (SELECT row_count FROM part_projection_meta) > ${MAX_SLOT_PART_PROJECTION_ROWS}
+        THEN 1 ELSE 0
+      END AS fallback_required
+    ),
+    part_rows AS (
+      SELECT id, start_time, sort_order FROM part_projection
+      WHERE (SELECT fallback_required FROM part_meta) = 0
+      UNION ALL
+      SELECT id, start_time, sort_order FROM ${slots}
+      WHERE event_id = (SELECT event_id FROM anchor)
+        AND (SELECT fallback_required FROM part_meta) = 1
+    ),
+    part_snapshot AS (
+      SELECT json_group_array(json_array(id, start_time, sort_order)) AS snapshot_json
+      FROM (
+        SELECT id, start_time, sort_order FROM part_rows
+        ORDER BY id COLLATE BINARY ASC
+      )
+    ),
+    group_rows AS (
+      SELECT ${sql.raw(SLOT_RECEIPT_COLUMNS)} FROM ${slots}
+      WHERE reservation_group_id = (SELECT NULLIF(reservation_group_id, '') FROM anchor)
+        AND event_id = (SELECT event_id FROM anchor)
+      LIMIT ${MAX_SLOTS_PER_VIDEO + 1}
+    ),
+    current_rows AS (
+      SELECT ${videoEvents.event_id} AS event_id
+      FROM ${videoEvents}
+      WHERE ${videoEvents.video_id} = ${input.videoId}
+      ORDER BY ${videoEvents.event_id} ASC
+      LIMIT ${MAX_ATOMIC_VIDEO_EVENTS + 1}
+    ),
+    request_input AS (
+      SELECT event_id AS id, 0 AS ordinal
+      FROM anchor
+      WHERE event_id IS NOT NULL
+      UNION ALL
+      SELECT ${requestValue} AS id, CAST(key AS INTEGER) + 1 AS ordinal
+      FROM json_each(${requestedJson})
+    ),
+    request_ids AS (
+      SELECT id, MIN(ordinal) AS ordinal
+      FROM request_input
+      WHERE id IS NOT NULL
+      GROUP BY id
+      ORDER BY ordinal
+      ${requestLimit}
+    ),
+    candidate_input AS (
+      SELECT id, ordinal FROM request_ids
+      ${candidateFromCurrent}
+    ),
+    candidate_event_ids AS (
+      SELECT id, MIN(ordinal) AS ordinal
+      FROM candidate_input
+      GROUP BY id
+    ),
+    event_rows AS (
+      SELECT ${events.id} AS id,
+             ${events.allow_user_video_event_links} AS allow
+      FROM ${events}
+      WHERE ${events.id} IN (SELECT id FROM candidate_event_ids)
+        AND ${selectionAllowed}
+      ORDER BY ${events.id} ASC
+      LIMIT ${MAX_ATOMIC_VIDEO_EVENTS}
+    ),
+    staff_rows AS (
+      SELECT ${eventStaff.event_id} AS event_id,
+             ${eventStaff.x_user_id} AS x_user_id,
+             ${eventStaff.permission_preset} AS permission_preset,
+             ${eventStaff.custom_permission_keys_json} AS custom_permission_keys_json
+      FROM ${eventStaff}
+      WHERE ${eventStaff.event_id} IN (SELECT id FROM candidate_event_ids WHERE id <> '')
+        AND ${selectionAllowed}
+        AND ${approvedXIdsWhere(eventStaff.x_user_id, input.approvedXIds)}
+      ORDER BY ${eventStaff.event_id} ASC, ${eventStaff.x_user_id} ASC
+      LIMIT ${MAX_ATOMIC_VIDEO_EVENTS * 4 + 1}
+    ),
+    event_config_rows AS (
+      SELECT ${events.id} AS id,
+             ${events.title} AS title,
+             ${events.parts_json} AS parts_json,
+             ${events.slot_part_gap_minutes} AS slot_part_gap_minutes,
+             ${events.required_video_fields_json} AS required_video_fields_json,
+             candidate_event_ids.ordinal AS ordinal
+      FROM ${events}
+      INNER JOIN candidate_event_ids ON ${events.id} = candidate_event_ids.id
+      WHERE ${candidateAllowed}
+    ),
+    general_question_ranked AS (
+      SELECT ${eventCustomQuestions.id} AS id,
+             ${eventCustomQuestions.event_id} AS event_id,
+             ${eventCustomQuestions.question_key} AS question_key,
+             ${eventCustomQuestions.label} AS label,
+             ${eventCustomQuestions.type} AS type,
+             ${eventCustomQuestions.required} AS required,
+             ${eventCustomQuestions.options_json} AS options_json,
+             ${eventCustomQuestions.max_length} AS max_length,
+             ${eventCustomQuestions.sort_order} AS sort_order,
+             ${eventCustomQuestions.visibility} AS visibility,
+             ${eventCustomQuestions.updated_at} AS updated_at,
+             ROW_NUMBER() OVER (
+               PARTITION BY ${eventCustomQuestions.event_id}
+               ORDER BY ${eventCustomQuestions.sort_order} ASC, ${eventCustomQuestions.id} ASC
+             ) AS event_rank
+      FROM ${eventCustomQuestions}
+      INNER JOIN candidate_event_ids
+        ON ${eventCustomQuestions.event_id} = candidate_event_ids.id
+      WHERE ${eventCustomQuestions.is_active} = 1
+        AND NOT (${stagePermissionQuestionKeyCondition()})
+        AND ${candidateAllowed}
+    ),
+    general_question_rows AS (
+      SELECT * FROM general_question_ranked
+      WHERE event_rank <= ${MAX_VIDEO_CUSTOM_QUESTIONS_READ + 1}
+    ),
+    stage_question_rows AS (
+      SELECT ${eventCustomQuestions.id} AS id,
+             ${eventCustomQuestions.event_id} AS event_id,
+             ${eventCustomQuestions.question_key} AS question_key,
+             ${eventCustomQuestions.label} AS label,
+             ${eventCustomQuestions.description} AS description,
+             ${eventCustomQuestions.placeholder} AS placeholder,
+             ${eventCustomQuestions.required} AS required,
+             ${eventCustomQuestions.is_active} AS is_active,
+             ${eventCustomQuestions.sort_order} AS sort_order,
+             ${eventCustomQuestions.updated_at} AS updated_at
+      FROM ${eventCustomQuestions}
+      INNER JOIN candidate_event_ids
+        ON ${eventCustomQuestions.event_id} = candidate_event_ids.id
+      WHERE ${stagePermissionQuestionKeyCondition()}
+        AND ${candidateAllowed}
+    )
+    SELECT anchor.*,
+      (SELECT fallback_required FROM part_meta) AS part_fallback_required,
+      (SELECT snapshot_json FROM part_snapshot) AS part_snapshot_json,
+      (SELECT json_group_array(json_array(${sql.join(
+        slotColumnNames.map((name) => sql`group_rows.${sql.identifier(name)}`),
+        sql`, `,
+      )})) FROM group_rows) AS group_rows_json,
+      (SELECT json_group_array(json_array(id, start_time, sort_order)) FROM part_rows) AS part_rows_json,
+      (SELECT json_group_array(event_id) FROM (
+        SELECT event_id FROM current_rows ORDER BY event_id ASC
+      )) AS current_event_ids_json,
+      (SELECT json_group_array(json_array(id, allow)) FROM (
+        SELECT id, allow FROM event_rows ORDER BY id ASC
+      )) AS event_selection_policies_json,
+      (SELECT json_group_array(json_array(
+        event_id, x_user_id, permission_preset, custom_permission_keys_json
+      )) FROM (
+        SELECT event_id, x_user_id, permission_preset, custom_permission_keys_json
+        FROM staff_rows ORDER BY event_id ASC, x_user_id ASC
+      )) AS event_selection_staff_json,
+      (SELECT json_group_array(json_array(
+        id, title, parts_json, slot_part_gap_minutes, required_video_fields_json
+      )) FROM (
+        SELECT id, title, parts_json, slot_part_gap_minutes, required_video_fields_json
+        FROM event_config_rows ORDER BY ordinal ASC
+      )) AS event_config_rows_json,
+      (SELECT json_group_array(json_array(
+        id, event_id, question_key, label, type, required, options_json,
+        max_length, sort_order, visibility, updated_at
+      )) FROM (
+        SELECT id, event_id, question_key, label, type, required, options_json,
+               max_length, sort_order, visibility, updated_at
+        FROM general_question_rows
+        ORDER BY event_id COLLATE BINARY ASC, sort_order ASC, id ASC
+      )) AS general_question_rows_json,
+      (SELECT json_group_array(json_array(
+        id, event_id, question_key, label, description, placeholder,
+        required, is_active, sort_order, updated_at
+      )) FROM (
+        SELECT id, event_id, question_key, label, description, placeholder,
+               required, is_active, sort_order, updated_at
+        FROM stage_question_rows
+        ORDER BY event_id COLLATE BINARY ASC, sort_order ASC
+      )) AS stage_question_rows_json,
+      (SELECT json_array(${sql.join(videoJsonValues, sql`, `)})
+       FROM ${videos} AS v
+       WHERE v.id = (SELECT video_id FROM anchor)
+       LIMIT 1) AS existing_video_json,
+      CASE WHEN ${input.submittedYoutubeId} IS NULL THEN 0 ELSE EXISTS (
+        SELECT 1 FROM ${videos} candidate
+        WHERE candidate.youtube_video_id = ${input.submittedYoutubeId}
+          AND candidate.visibility_status <> 'voided'
+          AND ((SELECT video_id FROM anchor) IS NULL
+            OR candidate.id <> (SELECT video_id FROM anchor))
+        LIMIT 1
+      ) END AS youtube_duplicate
+    FROM (SELECT 1) singleton
+    LEFT JOIN anchor ON 1 = 1`);
+
+  if (rows.length !== 1) throw new Error("slot_submission_complete_receipt_invalid");
+  const projection = rows[0];
+  if (typeof projection.id !== "string") return null;
+  const anchor = Object.fromEntries(slotColumnNames.map((name) => [name, projection[name]]))
+    as unknown as SlotSubmissionReceiptRow;
+  if (typeof anchor.event_id !== "string" ||
+      (anchor.video_id !== null && anchor.video_id !== input.videoId) ||
+      (projection.part_fallback_required !== 0 && projection.part_fallback_required !== 1) ||
+      typeof projection.part_snapshot_json !== "string" ||
+      !projection.part_snapshot_json.startsWith("[")) {
+    throw new Error("slot_submission_complete_receipt_invalid");
+  }
+
+  const parseArray = (value: unknown, code: string): unknown[] => {
+    if (typeof value !== "string") throw new Error(code);
+    let parsed: unknown;
+    try { parsed = JSON.parse(value); } catch { throw new Error(code); }
+    if (!Array.isArray(parsed)) throw new Error(code);
+    return parsed;
+  };
+  const parseTuples = (value: unknown, code: string): unknown[][] =>
+    parseArray(value, code).map((tuple) => {
+      if (!Array.isArray(tuple)) throw new Error(code);
+      return tuple;
+    });
+  const slotRowsFromTuples = (value: unknown, code: string): SlotSubmissionReceiptRow[] =>
+    parseTuples(value, code).map((tuple) => {
+      if (tuple.length !== slotColumnNames.length) throw new Error(code);
+      return Object.fromEntries(slotColumnNames.map((name, index) => [name, tuple[index]]))
+        as unknown as SlotSubmissionReceiptRow;
+    });
+
+  const partRows = parseTuples(projection.part_rows_json, "slot_submission_part_projection_invalid")
+    .map((tuple) => {
+      if (tuple.length !== 3 || typeof tuple[0] !== "string") {
+        throw new Error("slot_submission_part_projection_invalid");
+      }
+      return { id: tuple[0], start_time: tuple[1] as number | null, sort_order: tuple[2] as number };
+    });
+  const groupRows = slotRowsFromTuples(
+    projection.group_rows_json,
+    "slot_submission_group_projection_invalid",
+  );
+  const group: SlotSubmissionReceipt["group"] = !anchor.reservation_group_id
+    ? { kind: "ready", rows: [anchor] }
+    : groupRows.length > MAX_SLOTS_PER_VIDEO
+      ? { kind: "overflow" }
+      : { kind: "ready", rows: groupRows };
+  const slot: SlotSubmissionReceipt = {
+    anchor,
+    group,
+    partResolution: {
+      kind: projection.part_fallback_required === 1 ? "fallback" : "bounded",
+      rows: partRows,
+    },
+    partSnapshotJson: projection.part_snapshot_json,
+  };
+
+  const current = parseArray(
+    projection.current_event_ids_json,
+    "slot_submission_event_selection_receipt_invalid",
+  ).map((id) => {
+    if (typeof id !== "string") throw new Error("slot_submission_event_selection_receipt_invalid");
+    return id;
+  });
+  const eventPolicies = parseTuples(
+    projection.event_selection_policies_json,
+    "slot_submission_event_selection_receipt_invalid",
+  ).map((tuple) => {
+    if (tuple.length !== 2 || typeof tuple[0] !== "string" || typeof tuple[1] !== "number") {
+      throw new Error("slot_submission_event_selection_receipt_invalid");
+    }
+    return { id: tuple[0], allow: tuple[1] };
+  });
+  const staffPolicies = parseTuples(
+    projection.event_selection_staff_json,
+    "slot_submission_event_selection_receipt_invalid",
+  ).map((tuple) => {
+    if (tuple.length !== 4 || typeof tuple[0] !== "string" ||
+        typeof tuple[1] !== "string" || typeof tuple[2] !== "string" ||
+        (tuple[3] !== null && typeof tuple[3] !== "string")) {
+      throw new Error("slot_submission_event_selection_receipt_invalid");
+    }
+    return {
+      event_id: tuple[0],
+      x_user_id: tuple[1],
+      permission_preset: tuple[2],
+      custom_permission_keys_json: tuple[3] as string | null,
+    };
+  });
+  const eventSelection: SlotSubmissionEventSelectionReceipt = {
+    current: current.sort(compareSlotSelectionIds),
+    eventPolicies: eventPolicies.sort((a, b) => compareSlotSelectionIds(a.id, b.id)),
+    staffPolicies: staffPolicies.sort((a, b) =>
+      compareSlotSelectionIds(a.event_id, b.event_id) ||
+      compareSlotSelectionIds(a.x_user_id, b.x_user_id)
+    ),
+  };
+
+  const eventRows = parseTuples(
+    projection.event_config_rows_json,
+    "slot_submission_video_event_receipt_invalid",
+  ).map((tuple) => {
+    if (tuple.length !== 5 || typeof tuple[0] !== "string" ||
+        typeof tuple[1] !== "string" ||
+        (tuple[2] !== null && typeof tuple[2] !== "string") ||
+        (tuple[3] !== null && !Number.isSafeInteger(tuple[3])) ||
+        (tuple[4] !== null && typeof tuple[4] !== "string")) {
+      throw new Error("slot_submission_video_event_receipt_invalid");
+    }
+    return {
+      id: tuple[0],
+      title: tuple[1],
+      parts_json: tuple[2] as string | null,
+      slot_part_gap_minutes: tuple[3] as number | null,
+      required_video_fields_json: tuple[4] as string | null,
+    } as SlotSubmissionEventConfig;
+  });
+  const generalQuestionRows = parseTuples(
+    projection.general_question_rows_json,
+    "video_custom_question_projection_invalid",
+  );
+  const stageQuestionRows = parseTuples(
+    projection.stage_question_rows_json,
+    "slot_submission_stage_question_projection_invalid",
+  );
+
+  let existing: SlotSubmissionVideoEventReceipt["existing"];
+  if (!anchor.video_id) {
+    if (projection.existing_video_json !== null) {
+      throw new Error("slot_submission_video_event_receipt_invalid");
+    }
+    existing = { kind: "none" };
+  } else if (projection.existing_video_json === null) {
+    existing = { kind: "missing" };
+  } else {
+    const tuple = parseArray(
+      projection.existing_video_json,
+      "slot_submission_video_event_receipt_invalid",
+    );
+    if (tuple.length !== videoColumnEntries.length) {
+      throw new Error("slot_submission_video_event_receipt_invalid");
+    }
+    const video = Object.fromEntries(videoColumnEntries.map(([key], index) => [key, tuple[index]]))
+      as unknown as SlotSubmissionExistingVideo;
+    if (video.id !== anchor.video_id) {
+      throw new Error("slot_submission_video_event_receipt_invalid");
+    }
+    existing = { kind: "found", row: video };
+  }
+  if (projection.youtube_duplicate !== 0 && projection.youtube_duplicate !== 1) {
+    throw new Error("slot_submission_video_event_receipt_invalid");
+  }
+
+  return {
+    slot,
+    eventSelection,
+    video: {
+      existing,
+      eventRows,
+      generalQuestionRows,
+      stageQuestionRows,
+      youtubeDuplicate: projection.youtube_duplicate === 1,
+    },
+  };
+}
+
+/** Resolve the one-query candidate projections only after earlier CURRENT
+ * denial/validation stages have been applied by the caller.
+ */
+export function resolveSlotSubmissionCompleteReceipt(
+  receipt: SlotSubmissionCompleteReadReceipt,
+  input: { requestedEventIds: readonly string[]; isAdmin: boolean },
+): SlotSubmissionCompleteResolvedReceipt {
+  const targetEventIds = resolveSlotSubmissionEventSelection(
+    receipt.eventSelection,
+    input.requestedEventIds,
+    receipt.slot.anchor.event_id,
+    input.isAdmin,
+  );
+  const ids = Array.from(new Set([receipt.slot.anchor.event_id, ...targetEventIds].filter(Boolean)));
+  const expected = new Set(ids);
+  const eventById = new Map(receipt.video.eventRows.map((row) => [row.id, row]));
+  const eventTuples = ids.flatMap((id) => {
+    const row = eventById.get(id);
+    return row ? [[row.id, row.title, row.parts_json, row.slot_part_gap_minutes, row.required_video_fields_json]] : [];
+  });
+  const eventPolicyJson = JSON.stringify(eventTuples);
+  const eventsSnapshot = decodeSlotSubmissionEventPolicyProjection(eventPolicyJson, ids);
+
+  const generalRows = receipt.video.generalQuestionRows.filter(
+    (tuple) => typeof tuple[1] === "string" && expected.has(tuple[1]),
+  );
+  const eventIndex = new Map(ids.map((id, index) => [id, index]));
+  generalRows.sort((a, b) => {
+    const aId = a[1] as string;
+    const bId = b[1] as string;
+    const aIndex = eventIndex.get(aId) ?? 0;
+    const bIndex = eventIndex.get(bId) ?? 0;
+    return Math.floor(aIndex / GENERAL_QUESTION_EVENT_CHUNK_SIZE) -
+        Math.floor(bIndex / GENERAL_QUESTION_EVENT_CHUNK_SIZE) ||
+      compareSlotSelectionIds(aId, bId) ||
+      (Number(a[8]) - Number(b[8])) ||
+      compareSlotSelectionIds(String(a[0]), String(b[0]));
+  });
+  const generalQuestionPolicyJson = JSON.stringify(generalRows);
+  const generalQuestions = decodeGeneralCustomQuestionPolicyForEvents(
+    generalQuestionPolicyJson,
+    ids,
+  );
+
+  // The source projection already uses the CURRENT event_id/sort_order order;
+  // stable filtering preserves the original row order for equal sort_order.
+  const stageRows = receipt.video.stageQuestionRows.filter(
+    (tuple) => typeof tuple[1] === "string" && expected.has(tuple[1]),
+  );
+  const stageQuestionPolicyJson = JSON.stringify(stageRows);
+  const stageQuestions = decodeSlotSubmissionStageQuestionProjection(
+    stageQuestionPolicyJson,
+    ids,
+  );
+
+  return {
+    targetEventIds,
+    videoEvent: {
+      existing: receipt.video.existing,
+      targetEventIds: ids,
+      events: eventsSnapshot,
+      event: eventsSnapshot.find((event) => event.id === receipt.slot.anchor.event_id) ?? null,
+      eventPolicyJson,
+      generalQuestionPolicyJson,
+      stageQuestionPolicyJson,
+      stageQuestions,
+      youtubeDuplicate: receipt.video.youtubeDuplicate,
+    },
+  };
+}
+

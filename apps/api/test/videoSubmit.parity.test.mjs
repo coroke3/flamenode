@@ -2103,6 +2103,98 @@ test("U03a SA-088: stage/general question policy changes fail the same audited b
     }
   });
 
+  test("U03a SA-088: complete preflight receipt fuses slot, event selection and question policy into one D1 read", async () => {
+    const {
+      readSlotSubmissionCompleteReceipt,
+      resolveSlotSubmissionCompleteReceipt,
+      readSlotSubmissionReceipt,
+      readSlotSubmissionEventSelection,
+      readSlotSubmissionVideoEventReceipt,
+    } = await import("@flamenode/server-core/video/requiredVideoFields");
+    const w = seedWorld();
+    try {
+      w.sqlite.prepare("UPDATE events SET allow_user_video_event_links=1, parts_json=?, slot_part_gap_minutes=15 WHERE id='ev_closed'")
+        .run(JSON.stringify(["Part 1"]));
+      insert(w.sqlite, "event_custom_questions", {
+        id: "q_stage_slot", event_id: "ev_closed", question_key: "stage_permission",
+        label: "Stage permission", description: null, placeholder: null,
+        type: "textarea", required: 1, is_active: 1, sort_order: 0,
+        visibility: "review", updated_at: 100,
+      });
+      insert(w.sqlite, "videos", {
+        id: "v_slot", submitted_by_user_id: "u_owner", creator_x_user_id: "x_owner",
+        creator_display_name: "Owner", title: "Existing slot video",
+        visibility_status: "pending", created_at: 100, updated_at: 100,
+      });
+      insert(w.sqlite, "videos", {
+        id: "v_duplicate", submitted_by_user_id: "u_owner", creator_x_user_id: "x_owner",
+        creator_display_name: "Owner", title: "Private duplicate",
+        youtube_video_id: "dQw4w9WgXcQ", visibility_status: "private",
+        created_at: 100, updated_at: 100,
+      });
+      insert(w.sqlite, "video_events", { video_id: "v_slot", event_id: "ev_open" });
+      insert(w.sqlite, "slots", {
+        id: "slot_submit", event_id: "ev_closed", reservation_group_id: "group_submit",
+        reserved_by_user_id: "u_owner", x_user_id: "x_owner", reserved_x_id_snapshot: "x_owner",
+        display_name: "Owner", status: "reserved", video_id: "v_slot",
+        start_time: 1000, sort_order: 1, updated_at: 100, version: 1,
+      });
+      insert(w.sqlite, "slots", {
+        id: "slot_sibling", event_id: "ev_closed", reservation_group_id: "group_submit",
+        reserved_by_user_id: "u_owner", x_user_id: "x_owner", reserved_x_id_snapshot: "x_owner",
+        display_name: "Owner", status: "reserved", video_id: "v_slot",
+        start_time: 1100, sort_order: 2, updated_at: 100, version: 1,
+      });
+
+      const db = drizzle(w.d1);
+      const input = {
+        slotId: "slot_submit", videoId: "v_slot", requestedEventIds: ["ev_open"],
+        isAdmin: false, approvedXIds: ["x_owner"], submittedYoutubeId: "dQw4w9WgXcQ",
+      };
+      const before = snapshotDb(w.sqlite);
+      const reads = w.d1.stats.reads;
+      const combined = await readSlotSubmissionCompleteReceipt(db, input);
+      assert.ok(combined);
+      assert.equal(w.d1.stats.reads - reads, 1, "all SA-088 preflight projections use one D1 read");
+      assert.ok(w.d1.stats.maxBinds <= 100);
+      assert.equal(w.d1.stats.batches, 0);
+      assert.equal(combined.video.youtubeDuplicate, true);
+
+      const resolved = resolveSlotSubmissionCompleteReceipt(combined, {
+        requestedEventIds: input.requestedEventIds, isAdmin: input.isAdmin,
+      });
+      const slot = await readSlotSubmissionReceipt(db, input.slotId);
+      const selection = await readSlotSubmissionEventSelection(db, {
+        videoId: input.videoId, requested: input.requestedEventIds,
+        anchorEventId: slot.anchor.event_id, isAdmin: input.isAdmin, approvedXIds: input.approvedXIds,
+      });
+      const videoEvent = await readSlotSubmissionVideoEventReceipt(db, {
+        event_id: slot.anchor.event_id, video_id: slot.anchor.video_id,
+      }, input.submittedYoutubeId, selection.targetEventIds);
+
+      assert.deepEqual(combined.slot.anchor, slot.anchor);
+      assert.deepEqual(combined.slot.group.kind, slot.group.kind);
+      assert.deepEqual(
+        combined.slot.group.kind === "ready" ? [...combined.slot.group.rows].sort((a,b) => a.id.localeCompare(b.id)) : [],
+        slot.group.kind === "ready" ? [...slot.group.rows].sort((a,b) => a.id.localeCompare(b.id)) : [],
+      );
+      assert.equal(combined.slot.partResolution.kind, slot.partResolution.kind);
+      assert.deepEqual(
+        [...combined.slot.partResolution.rows].sort((a,b) => a.id.localeCompare(b.id)),
+        [...slot.partResolution.rows].sort((a,b) => a.id.localeCompare(b.id)),
+      );
+      assert.equal(combined.slot.partSnapshotJson, slot.partSnapshotJson);
+      assert.deepEqual(combined.eventSelection, selection.receipt);
+      assert.deepEqual(resolved.targetEventIds, selection.targetEventIds);
+      assert.deepEqual(resolved.videoEvent, videoEvent);
+      assert.deepEqual(snapshotDb(w.sqlite), before);
+      assert.deepEqual(w.bucket.puts, []);
+      assert.deepEqual(w.bucket.deletes, []);
+    } finally {
+      w.sqlite.close();
+    }
+  });
+
   test("U03a SA-088: event-selection receipt CAS rechecks links, policies and identity in one batch", async () => {
     const {
       readSlotSubmissionEventSelection,
