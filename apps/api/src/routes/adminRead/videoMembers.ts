@@ -280,42 +280,135 @@ function measureJsonString(value: string): { bytes: number; asciiOnly: boolean }
   return { bytes, asciiOnly };
 }
 
-function greedyMemberIdsJsonGroups(ids: readonly string[], idBytes: readonly number[]): string[][] {
-  const chunksByGroup: string[][] = [];
-  let group: string[] = [];
-  let groupBytes = 2; // opening and closing JSON array brackets
-  let completedChunks = 0;
+function utf8CodePointBytes(codePoint: number): number {
+  return codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+}
 
-  const finalizeGroup = () => {
-    if (group.length === 0) return;
-    const chunks = chunkJsonFragments(memberIdsJsonFragments(group));
-    if (completedChunks + chunks.length > MAX_MEMBER_ID_JSON_CHUNKS) {
-      throw new Error("member_ids_too_large");
-    }
-    completedChunks += chunks.length;
-    chunksByGroup.push(chunks);
-    group = [];
-    groupBytes = 2;
-  };
+/**
+ * Exact bounded fallback for the at-most-100 provider-decoded IDs.
+ *
+ * Model each JSON string as its UTF-8 code-point widths and append one ASCII
+ * separator after every ID. The opening '[' is pre-consumed in the first
+ * chunk; the final separator has the same one-byte width as the closing ']'.
+ * A sliding window precomputes the next maximal 64 KiB chunk boundary from
+ * every code-point position. The first chunk of a group starts with one byte
+ * already used, so its boundary is derived from the same window (dropping the
+ * final code point only when the unprefixed window is exactly full).
+ *
+ * This lets an O(n²) partition DP obtain the exact chunk cost of every
+ * contiguous group without re-encoding that group. The selected groups are
+ * still passed through the authoritative UTF-8 chunker and checked below.
+ */
+function exactMemberIdsJsonGroups(
+  ids: readonly string[],
+  idBytes: readonly number[],
+  prefixBytes: readonly number[],
+): string[][] {
+  const totalEncodedBytes = idBytes.reduce((total, bytes) => total + bytes, 0);
+  // Each code point occupies at least one encoded byte; the extra separators
+  // are one byte each. The global lower-bound guard has already bounded this
+  // allocation to the 99-fragment aggregate budget.
+  const weightCapacity = totalEncodedBytes + ids.length;
+  const weights = new Uint8Array(weightCapacity);
+  const idStart = new Uint32Array(ids.length + 1);
+  let weightCount = 0;
 
   for (let index = 0; index < ids.length; index++) {
-    const idBytesValue = idBytes[index]!;
-    const nextBytes = groupBytes + (group.length > 0 ? 1 : 0) + idBytesValue;
-    if (group.length > 0 && nextBytes > MAX_MEMBER_ID_JSON_GROUP_BYTES) finalizeGroup();
+    idStart[index] = weightCount;
+    for (const fragment of jsonStringFragments(ids[index]!)) {
+      for (let offset = 0; offset < fragment.length;) {
+        const codePoint = fragment.codePointAt(offset);
+        if (codePoint === undefined) throw new Error("member_ids_json_invalid");
+        weights[weightCount++] = utf8CodePointBytes(codePoint);
+        offset += codePoint > 0xffff ? 2 : 1;
+      }
+    }
+    // A trailing comma is a one-byte placeholder for this group's closing ']'.
+    weights[weightCount++] = 1;
+  }
+  idStart[ids.length] = weightCount;
+  const codePointWeights = weights.subarray(0, weightCount);
 
-    const groupedBytes = groupBytes + (group.length > 0 ? 1 : 0) + idBytesValue;
-    if (groupedBytes > MAX_MEMBER_ID_JSON_GROUP_BYTES) throw new Error("member_ids_too_large");
-    group.push(ids[index]!);
-    groupBytes = groupedBytes;
+  const nextChunkBoundary = new Uint32Array(weightCount + 1);
+  const firstChunkEnd = new Uint32Array(ids.length);
+  let right = 0;
+  let windowBytes = 0;
+  let idIndex = 0;
+  for (let left = 0; left < weightCount; left++) {
+    while (
+      right < weightCount &&
+      windowBytes + codePointWeights[right]! <= MAX_MEMBER_ID_JSON_CHUNK_BYTES
+    ) {
+      windowBytes += codePointWeights[right++]!;
+    }
+    nextChunkBoundary[left] = right;
+    if (idIndex < ids.length && left === idStart[idIndex]) {
+      // '[' already occupies one byte in the first chunk. If the unprefixed
+      // maximal window is exactly full, its final code point must move on.
+      firstChunkEnd[idIndex] = windowBytes === MAX_MEMBER_ID_JSON_CHUNK_BYTES ? right - 1 : right;
+      idIndex++;
+    }
+    windowBytes -= codePointWeights[left]!;
+  }
+  nextChunkBoundary[weightCount] = weightCount;
+  if (idIndex !== ids.length) throw new Error("member_ids_json_partition_invalid");
 
-    // Keep the previous conservative lower-bound guard for ambiguous partitions.
-    if (completedChunks + Math.ceil(groupBytes / MAX_MEMBER_ID_JSON_CHUNK_BYTES) > MAX_MEMBER_ID_JSON_CHUNKS) {
-      throw new Error("member_ids_too_large");
+  const exactGroupChunkCount = (start: number, end: number): number => {
+    let position = firstChunkEnd[start]!;
+    const endPosition = idStart[end]!;
+    let chunks = 1; // the first chunk includes the pre-consumed '['
+    while (position < endPosition) {
+      const nextPosition = nextChunkBoundary[position]!;
+      if (nextPosition <= position) throw new Error("member_ids_json_partition_invalid");
+      position = nextPosition;
+      chunks++;
+    }
+    return chunks;
+  };
+
+  const exactCosts = new Array<number>(ids.length + 1).fill(Number.POSITIVE_INFINITY);
+  const previous = new Int32Array(ids.length + 1);
+  previous.fill(-1);
+  exactCosts[0] = 0;
+  for (let end = 1; end <= ids.length; end++) {
+    for (let start = 0; start < end; start++) {
+      if (!Number.isFinite(exactCosts[start])) continue;
+      const groupBytes = prefixBytes[end]! - prefixBytes[start]! + (end - start - 1) + 2;
+      if (groupBytes > MAX_MEMBER_ID_JSON_GROUP_BYTES) continue;
+      const candidate = exactCosts[start]! + exactGroupChunkCount(start, end);
+      if (candidate < exactCosts[end]!) {
+        exactCosts[end] = candidate;
+        previous[end] = start;
+      }
     }
   }
+  if (exactCosts[ids.length]! > MAX_MEMBER_ID_JSON_CHUNKS) {
+    throw new Error("member_ids_too_large");
+  }
 
-  finalizeGroup();
-  if (chunksByGroup.length === 0) chunksByGroup.push(chunkJsonFragments(memberIdsJsonFragments([])));
+  const ranges: Array<[number, number]> = [];
+  for (let end = ids.length; end > 0;) {
+    const start = previous[end]!;
+    if (start < 0) throw new Error("member_ids_json_partition_invalid");
+    ranges.push([start, end]);
+    end = start;
+  }
+  ranges.reverse();
+
+  const chunksByGroup: string[][] = [];
+  let totalChunks = 0;
+  for (const [start, end] of ranges) {
+    const chunks = chunkJsonFragments(memberIdsJsonFragments(ids.slice(start, end)));
+    if (chunks.length !== exactGroupChunkCount(start, end)) {
+      throw new Error("member_ids_json_partition_mismatch");
+    }
+    totalChunks += chunks.length;
+    if (totalChunks > MAX_MEMBER_ID_JSON_CHUNKS) throw new Error("member_ids_too_large");
+    chunksByGroup.push(chunks);
+  }
+  if (totalChunks !== exactCosts[ids.length]) {
+    throw new Error("member_ids_json_partition_mismatch");
+  }
   return chunksByGroup;
 }
 
@@ -378,7 +471,7 @@ function memberIdsJsonGroups(ids: readonly string[]): string[][] {
   if (lower[count]! > MAX_MEMBER_ID_JSON_CHUNKS) throw new Error("member_ids_too_large");
   // If the safe upper bound cannot prove feasibility, retain the original
   // exact-chunker path. This deliberately leaves ambiguous cases fail-closed.
-  if (upper[count]! > MAX_MEMBER_ID_JSON_CHUNKS) return greedyMemberIdsJsonGroups(ids, idBytes);
+  if (upper[count]! > MAX_MEMBER_ID_JSON_CHUNKS) return exactMemberIdsJsonGroups(ids, idBytes, prefixBytes);
 
   const ranges: Array<[number, number]> = [];
   for (let end = count; end > 0;) {

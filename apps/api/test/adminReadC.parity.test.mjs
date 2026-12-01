@@ -913,6 +913,50 @@ if (runUnderRootTsx(import.meta.url)) {
           return ids;
         },
       },
+      {
+        suffix: "-mixed-unicode-edge",
+        buildIds() {
+          const chunkBytes = 65_536;
+          const jsonBytes = [
+            chunkBytes - 2, ...Array(24).fill(chunkBytes - 1),
+            ...Array(5).fill(chunkBytes + 20), ...Array(14).fill(chunkBytes - 6), ...Array(6).fill(chunkBytes - 7),
+            ...Array(10).fill(chunkBytes + 10), ...Array(9).fill(chunkBytes - 8), ...Array(6).fill(chunkBytes - 9),
+            ...Array(10).fill(chunkBytes + 7), ...Array(5).fill(chunkBytes + 6), ...Array(8).fill(58_970), ...Array(2).fill(58_969),
+          ];
+          assert.equal(jsonBytes.length, 100);
+          const ids = jsonBytes.map((bytes, index) => {
+            const unique = String(index).padStart(3, "0");
+            const fillerBytes = bytes - 6 - unique.length;
+            assert.ok(fillerBytes > 0);
+            return "😀" + unique + "a".repeat(fillerBytes);
+          });
+          assert.equal(new Set(ids).size, 100);
+          assert.deepEqual(ids.map(id => Buffer.byteLength(JSON.stringify(id))), jsonBytes);
+          assert.equal(ids.reduce((total, id) => total + Buffer.byteLength(id), 0), 6_487_760);
+          assert.equal(ids.reduce((total, id) => total + Buffer.byteLength(JSON.stringify(id)), 0), 6_487_960);
+          assert.equal(Buffer.byteLength(JSON.stringify(ids)), 6_488_061);
+
+          const ranges = [[0,25],[25,50],[50,75],[75,100]];
+          const groupJson = ranges.map(([start, end]) => JSON.stringify(ids.slice(start, end)));
+          assert.deepEqual(groupJson.map(json => Buffer.byteLength(json)),
+            [25 * chunkBytes, 25 * chunkBytes, 25 * chunkBytes, 24 * chunkBytes]);
+          const countChunks = json => {
+            let chunks = 1;
+            let used = 0;
+            for (const point of json) {
+              const bytes = Buffer.byteLength(point);
+              if (used + bytes > chunkBytes) {
+                chunks++;
+                used = 0;
+              }
+              used += bytes;
+            }
+            return chunks;
+          };
+          assert.deepEqual(groupJson.map(countChunks), [25,25,25,24]);
+          return ids;
+        },
+      },
     ];
     for (const fixture of fixtures) {
       const videoId = "av-924-ordered-partition" + fixture.suffix;
