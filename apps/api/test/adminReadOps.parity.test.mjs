@@ -1175,11 +1175,11 @@ if (runUnderRootTsx(import.meta.url)) {
     } = await import("../src/routes/adminRead/audit.ts");
     const db = createSqlite();
     try {
-      const put = db.prepare(
-        "INSERT INTO audit_logs (id,table_name,target_id,operation,actor_user_id,created_at,actor_snapshot_json) " +
-        "VALUES (?, 'videos', 'snapshot-target', 'UPDATE', 'u_carol', ?, ?)",
-      );
-      const add = (id, value, at) => put.run(id, T0 + at, value);
+      // Shadow the canonical TEXT-affinity table with a no-affinity fixture so
+      // SQLite INTEGER/REAL storage classes can be tested as unsupported.
+      db.exec("CREATE TEMP TABLE audit_logs (id TEXT PRIMARY KEY, actor_snapshot_json)");
+      const put = db.prepare("INSERT INTO audit_logs (id, actor_snapshot_json) VALUES (?, ?)");
+      const add = (id, value) => put.run(id, value);
       const textCases = [
         ["snapshot-empty-text", ""],
         ["snapshot-nul-text", "left\u0000right"],
@@ -1188,16 +1188,15 @@ if (runUnderRootTsx(import.meta.url)) {
         ["snapshot-one-over", "y".repeat(STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES + 1)],
         ["snapshot-three-chunks", "z".repeat(STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES * 2 + 1)],
       ];
-      for (const [index, [id, value]] of textCases.entries()) add(id, value, index + 1);
-      add("snapshot-empty-blob", Buffer.alloc(0), 20);
-      add("snapshot-blob", Buffer.from([0x00, 0x80, 0xef, 0xbb, 0xbf, 0xff, 0x41]), 21);
+      for (const [id, value] of textCases) add(id, value);
+      add("snapshot-empty-blob", Buffer.alloc(0));
+      add("snapshot-blob", Buffer.from([0x00, 0x80, 0xef, 0xbb, 0xbf, 0xff, 0x41]));
       db.exec(
-        "INSERT INTO audit_logs (id,table_name,target_id,operation,actor_user_id,created_at,actor_snapshot_json) " +
-        "VALUES ('snapshot-invalid-utf8','videos','snapshot-target','UPDATE','u_carol',1700000030,CAST(X'80C0AFE381' AS TEXT))",
+        "INSERT INTO audit_logs (id,actor_snapshot_json) VALUES ('snapshot-invalid-utf8',CAST(X'80C0AFE381' AS TEXT))",
       );
-      add("snapshot-sql-null", null, 31);
-      add("snapshot-integer", 42, 32);
-      add("snapshot-real", 1.5, 33);
+      add("snapshot-sql-null", null);
+      add("snapshot-integer", 42);
+      add("snapshot-real", 1.5);
 
       const query = db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL);
       const read = (id, offset) =>

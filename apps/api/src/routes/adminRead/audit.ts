@@ -517,7 +517,7 @@ ORDER BY kind, seq`;
 // SQLite storage classes. No provider TEXT decoder participates in this path.
 export const STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES = 2048;
 
-export const STAGED_AUDIT_SNAPSHOT_CHUNK_SQL = \`SELECT
+export const STAGED_AUDIT_SNAPSHOT_CHUNK_SQL = `SELECT
   CASE
     WHEN actor_snapshot_json IS NULL THEN 'null'
     WHEN typeof(actor_snapshot_json) IN ('text', 'blob') THEN typeof(actor_snapshot_json)
@@ -527,11 +527,11 @@ export const STAGED_AUDIT_SNAPSHOT_CHUNK_SQL = \`SELECT
     THEN length(CAST(actor_snapshot_json AS BLOB)) ELSE NULL END AS byte_length,
   CASE WHEN typeof(actor_snapshot_json) IN ('text', 'blob')
       AND ? BETWEEN 0 AND length(CAST(actor_snapshot_json AS BLOB))
-    THEN hex(substr(CAST(actor_snapshot_json AS BLOB), ? + 1, \${STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES}))
+    THEN hex(substr(CAST(actor_snapshot_json AS BLOB), ? + 1, ${STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES}))
     ELSE NULL END AS chunk_hex
 FROM audit_logs
 WHERE id = ?
-LIMIT 1\`;
+LIMIT 1`;
 
 export type StagedAuditSnapshotChunk =
   | { status: "null" }
