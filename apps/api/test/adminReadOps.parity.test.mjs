@@ -3806,8 +3806,10 @@ if (runUnderRootTsx(import.meta.url)) {
     const { buildPermissionIntegrityChecks } = await import("@flamenode/server-core/admin/permissionIntegrityChecks");
     const hex = value => Buffer.from(value, "utf8").toString("hex").toUpperCase();
     let jsonReads = 0, queries = 0, orderedQueries = 0;
+    const totalRawBytes = Array.from({ length: 5 }, (_, i) =>
+      Buffer.byteLength("custom-" + i + "ev1custom-x-" + i + "{not json")).reduce((a, b) => a + b, 0);
     const customRows = Array.from({ length: 5 }, (_, i) => ({
-      complete: 1, total_count: 5, total_raw_bytes: 100,
+      complete: 1, total_count: 5, total_raw_bytes: totalRawBytes,
       id_hex: hex("custom-" + i), event_id_hex: hex("ev1"), x_user_id_hex: hex("custom-x-" + i),
       get custom_permission_keys_json_hex() { jsonReads++; return hex("{not json"); },
     }));
@@ -3856,9 +3858,11 @@ if (runUnderRootTsx(import.meta.url)) {
       for (const total of [0, 1, 49, 50, 51, 100, 101, 500]) {
         let displayReads = 0, jsonReads = 0;
         const visible = Math.min(total, 50);
+        const rawBytes = total <= 100 ? Array.from({ length: total }, (_, i) =>
+          Buffer.byteLength("id-" + i + "ev 1x-" + i + "{not json")).reduce((a, b) => a + b, 0) : 49153;
         const customRows = Array.from({ length: Math.min(total, 100) }, (_, i) => ({
           complete: Number(total <= 100), total_count: total,
-          total_raw_bytes: total <= 100 ? total * 20 : 49153,
+          total_raw_bytes: rawBytes,
           get id_hex() { displayReads++; return total <= 100 ? hex("id-" + i) : null; },
           get event_id_hex() { displayReads++; return total <= 100 ? hex("ev 1") : null; },
           get x_user_id_hex() { displayReads++; return total <= 100 ? hex("x-" + i) : null; },
@@ -3917,9 +3921,11 @@ if (runUnderRootTsx(import.meta.url)) {
         ...Array.from({length:ownerCount},(_,i)=>({permission_preset:"owner",get custom_permission_keys_json(){throw Error("owner JSON accessed")}})),
         ...Array.from({length:managerCount},(_,i)=>({permission_preset:"manager",get custom_permission_keys_json(){throw Error("manager JSON accessed")}})),
       ];
+      const rawBytes = customCount <= 100 ? Array.from({ length: customCount }, (_, i) =>
+        Buffer.byteLength("custom-" + i + "ev1custom-x-" + i + "{not json")).reduce((a, b) => a + b, 0) : 49153;
       const rows = Array.from({length:Math.min(customCount,100)},(_,i)=>({
         complete:Number(customCount<=100),total_count:customCount,
-        total_raw_bytes:customCount<=100?customCount*24:49153,
+        total_raw_bytes:rawBytes,
         id_hex:customCount<=100?hex("custom-"+i):null,
         event_id_hex:customCount<=100?hex("ev1"):null,
         x_user_id_hex:customCount<=100?hex("custom-x-"+i):null,
@@ -3949,6 +3955,59 @@ if (runUnderRootTsx(import.meta.url)) {
       }
       assert.equal(queries,1);
     }
+  });
+
+  test("MIG-0626 U05: custom hex receipts reject inconsistent counters, byte weights and identities", async () => {
+    const { buildPermissionIntegrityChecks, IntegrityCheckUnavailableError } = await import("@flamenode/server-core/admin/permissionIntegrityChecks");
+    const hex = value => Buffer.from(value, "utf8").toString("hex").toUpperCase();
+    const withCounters = rows => {
+      const rawBytes = rows.reduce((sum, row) => sum +
+        [row.id_hex, row.event_id_hex, row.x_user_id_hex, row.custom_permission_keys_json_hex]
+          .reduce((n, value) => n + (value?.length ?? 0) / 2, 0), 0);
+      return rows.map(row => ({ ...row, complete: 1, total_count: rows.length, total_raw_bytes: rawBytes }));
+    };
+    const fixture = () => withCounters([
+      { id_hex: hex("id-1"), event_id_hex: hex("ev"), x_user_id_hex: hex("x"), custom_permission_keys_json_hex: hex("{not json") },
+      { id_hex: hex("id-2"), event_id_hex: hex("ev"), x_user_id_hex: hex("x"), custom_permission_keys_json_hex: null },
+    ]);
+    const execute = rows => buildPermissionIntegrityChecks({
+      select() { return { from: () => ({ where: () => ({ limit: async () => rows }) }) }; },
+    }, "staff_custom_json_invalid");
+    const valid = await execute(fixture());
+    assert.equal(valid[0].count, 1);
+    assert.equal(valid[0].issues[0].id, "id-1");
+    assert.deepEqual(await execute([]), []);
+    for (const [label, mutate] of [
+      ["string complete", rows => { rows[0].complete = "1"; }],
+      ["boolean complete", rows => { rows[0].complete = true; }],
+      ["string count", rows => { rows[0].total_count = "2"; }],
+      ["missing byte count", rows => { delete rows[0].total_raw_bytes; }],
+      ["NaN byte count", rows => { rows[0].total_raw_bytes = NaN; }],
+      ["fractional byte count", rows => { rows.forEach(row => row.total_raw_bytes += 0.5); }],
+      ["different byte counts", rows => { rows[1].total_raw_bytes++; }],
+      ["underreported bytes", rows => { rows.forEach(row => row.total_raw_bytes--); }],
+      ["overreported bytes", rows => { rows.forEach(row => row.total_raw_bytes++); }],
+      ["duplicate identity", rows => { rows[1].id_hex = rows[0].id_hex; }],
+      ["truncated result", rows => { rows.pop(); }],
+      ["missing field", rows => { delete rows[0].custom_permission_keys_json_hex; }],
+      ["odd hex", rows => { rows[0].id_hex = "1"; }],
+      ["malformed UTF-8", rows => { rows[0].id_hex = "80" + rows[0].id_hex.slice(2); }],
+      ["embedded NUL", rows => { rows[0].id_hex = "00" + rows[0].id_hex.slice(2); }],
+      ["incomplete", rows => { rows[1].complete = 0; }],
+    ]) {
+      const rows = fixture();
+      mutate(rows);
+      await assert.rejects(execute(rows), IntegrityCheckUnavailableError, label);
+    }
+    // Both counter and payload must fit the exact SQL admission formula.
+    const atLimit = withCounters([{
+      id_hex: hex("i"), event_id_hex: hex("e"), x_user_id_hex: hex("x"),
+      custom_permission_keys_json_hex: hex(" ".repeat((48 * 1024 - 1024 - 256) / 2 - 3)),
+    }]);
+    assert.equal((await execute(atLimit))[0].count, 1);
+    atLimit[0].custom_permission_keys_json_hex += "20";
+    atLimit[0].total_raw_bytes++;
+    await assert.rejects(execute(atLimit), IntegrityCheckUnavailableError, "one raw byte beyond the transfer cap");
   });
 
   test("MIG-0626 U05: manager preset SQL returns a complete count and only 50 stable samples", async () => {

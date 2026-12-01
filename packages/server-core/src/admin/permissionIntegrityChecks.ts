@@ -239,21 +239,48 @@ export async function buildPermissionIntegrityChecks(
   const staffRows: StaffDiagnosticRow[] = selectedId === "staff_custom_json_invalid"
     ? (() => {
       const rows = staffRowsRaw as unknown as CustomJsonReceipt[];
-      if (rows.length > CUSTOM_JSON_MAX_ROWS || (rows.length > 0 && (
-        Number(rows[0]!.total_count) !== rows.length ||
-        rows.some((row) => Number(row.complete) !== 1 ||
-          Number(row.total_count) !== rows.length ||
-          Number(row.total_raw_bytes) < 0 ||
-          Number(row.total_raw_bytes) > CUSTOM_JSON_MAX_TRANSFER_BYTES)
-      ))) throw new IntegrityCheckUnavailableError();
-      return rows.map((row) => ({
-        id: decodeCustomTextHex(row.id_hex),
-        event_id: decodeCustomTextHex(row.event_id_hex),
-        x_user_id: decodeCustomTextHex(row.x_user_id_hex),
-        permission_preset: "custom",
-        custom_permission_keys_json: row.custom_permission_keys_json_hex === null
-          ? null : decodeCustomTextHex(row.custom_permission_keys_json_hex),
-      }));
+      if (!Array.isArray(rows) || rows.length > CUSTOM_JSON_MAX_ROWS) {
+        throw new IntegrityCheckUnavailableError();
+      }
+      if (rows.length === 0) return [];
+      const totalRawBytes = rows[0]?.total_raw_bytes;
+      if (typeof totalRawBytes !== "number" || !Number.isSafeInteger(totalRawBytes) ||
+          totalRawBytes < 0 || 2 * totalRawBytes + CUSTOM_JSON_ROW_ENVELOPE_BYTES * rows.length +
+            CUSTOM_JSON_HEADER_ENVELOPE_BYTES > CUSTOM_JSON_MAX_TRANSFER_BYTES ||
+          rows.some((row) => !row || typeof row !== "object" ||
+            row.complete !== 1 || row.total_count !== rows.length ||
+            row.total_raw_bytes !== totalRawBytes)) {
+        throw new IntegrityCheckUnavailableError();
+      }
+      let observedRawBytes = 0;
+      const seenIds = new Set<string>();
+      const decoded: StaffDiagnosticRow[] = [];
+      for (const row of rows) {
+        const { id_hex, event_id_hex, x_user_id_hex, custom_permission_keys_json_hex } = row;
+        if (typeof id_hex !== "string" || typeof event_id_hex !== "string" ||
+            typeof x_user_id_hex !== "string" ||
+            (custom_permission_keys_json_hex !== null && typeof custom_permission_keys_json_hex !== "string")) {
+          throw new IntegrityCheckUnavailableError();
+        }
+        // ASCII hex carries exactly two characters per stored byte. Check
+        // cumulative receipt weight before allocating/decoding the next row.
+        observedRawBytes += (id_hex.length + event_id_hex.length + x_user_id_hex.length +
+          (custom_permission_keys_json_hex?.length ?? 0)) / 2;
+        if (observedRawBytes > totalRawBytes) throw new IntegrityCheckUnavailableError();
+        const id = decodeCustomTextHex(id_hex);
+        if (seenIds.has(id)) throw new IntegrityCheckUnavailableError();
+        seenIds.add(id);
+        decoded.push({
+          id,
+          event_id: decodeCustomTextHex(event_id_hex),
+          x_user_id: decodeCustomTextHex(x_user_id_hex),
+          permission_preset: "custom",
+          custom_permission_keys_json: custom_permission_keys_json_hex === null
+            ? null : decodeCustomTextHex(custom_permission_keys_json_hex),
+        });
+      }
+      if (observedRawBytes !== totalRawBytes) throw new IntegrityCheckUnavailableError();
+      return decoded;
     })()
     : staffRowsRaw as unknown as StaffDiagnosticRow[];
 
