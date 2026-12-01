@@ -42,7 +42,7 @@ function validAuditDiff(value: unknown): boolean {
     Array.isArray(conflicts) && conflicts.every(key => typeof key === "string");
 }
 async function getValidated<T>(fetchFn: OpsFetch, path: string, schema: {safeParse(v: unknown): {success:boolean;data?:T}}, signal?: AbortSignal): Promise<OpsResult<T>> {
-  const read = await getJson<unknown>(readFetch,path,signal);
+  const read = await getJson<unknown>(fetchFn,path,signal);
   if (read.status !== "ok") return read;
   const parsed = schema.safeParse(read.data);
   return parsed.success && parsed.data !== undefined
