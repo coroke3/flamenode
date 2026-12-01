@@ -1507,7 +1507,7 @@ test("MIG-0603: atomic manage grant matches CURRENT Unicode trim and rejects a r
   }
 });
 
-test("MIG-0603: atomic grant fails closed when joined approved staff exceeds 256 after preload", async () => {
+test("MIG-0603: atomic grant caps unique approved staff and preserves normalized alias parity", async () => {
   const sqlite = createSqlite();
   try {
     seed(sqlite);
@@ -1548,10 +1548,8 @@ test("MIG-0603: atomic grant fails closed when joined approved staff exceeds 256
       "public", "exactly 256 approved staff rows still allow the update");
     sqlite.exec("UPDATE videos SET visibility_status='pending'");
 
-    // CURRENT deduplicates approved X IDs after String.trim(). This candidate
-    // still caps joined rows, so a second raw approved alias for the same
-    // normalized subject is conservatively rejected. This characterizes the
-    // bounded fail-closed behavior; it is NOT a claim of CURRENT parity.
+    // CURRENT approvedXIdsWhere() trims and deduplicates before staff
+    // membership. A duplicate raw alias must not inflate the unique staff cap.
     const duplicateAlias = "\tmgr_x";
     assert.equal(duplicateAlias.trim(), "mgr_x");
     insert(sqlite, "x_users", {
@@ -1561,17 +1559,16 @@ test("MIG-0603: atomic grant fails closed when joined approved staff exceeds 256
       x_user_id: duplicateAlias, auth_user_id: "u_mgr", link_role: "manager",
     });
     const aliasPreflightStart = d1.stats.statements;
-    await assert.rejects(
-      checkManageVideoStatusAccess(db, manager, "evA", "v1"),
-      /manage_video_status_staff_read_limit_exceeded/,
-      "256 distinct staff plus one duplicate normalized link alias exceeds the joined-row cap",
+    assert.deepEqual(
+      await checkManageVideoStatusAccess(db, manager, "evA", "v1"),
+      { ok: true },
+      "a duplicate normalized link alias still resolves the one canonical granting staff row",
     );
-    assert.equal(d1.stats.statements - aliasPreflightStart, 1,
-      "duplicate-alias overflow is denied before the exact video association read");
+    assert.equal(d1.stats.statements - aliasPreflightStart, 2,
+      "grant and exact video-association reads remain unchanged");
 
-    const aliasWritesBefore = d1.stats.writes;
     const aliasCommitStart = d1.stats.statements;
-    await assert.rejects(db.batch([
+    await db.batch([
       planManageVideoStatusCommitAssertion(
         db, manager, "evA", "v1", "tok-mgr", "manage_video_status", ["evA"],
       ),
@@ -1582,17 +1579,16 @@ test("MIG-0603: atomic grant fails closed when joined approved staff exceeds 256
       db.run(sql`INSERT INTO notification_outbox
         (id,type,payload_json,status,created_at)
         VALUES ('staff-alias-outbox','video_posted','{}','pending',1000)`),
-    ].map(item => preparedStatusTestBatchItem(db, item))),
-    /malformed JSON|not-valid-json/,
-    "commit-time fence rejects a duplicate alias added after the valid 256-row preload");
-    assert.equal(d1.stats.statements - aliasCommitStart, 1,
-      "duplicate-alias overflow aborts in the first atomic D1 statement");
-    assert.equal(d1.stats.writes, aliasWritesBefore,
-      "duplicate-alias overflow has no video, audit or outbox writes");
+    ].map(item => preparedStatusTestBatchItem(db, item)));
+    assert.equal(d1.stats.statements - aliasCommitStart, 4,
+      "duplicate alias is accepted by the first atomic assertion and all three writes commit");
     assert.equal(sqlite.prepare("SELECT visibility_status FROM videos WHERE id='v1'").get().visibility_status,
-      "pending");
-    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE id='staff-alias-audit'").get().n, 0);
-    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox WHERE id='staff-alias-outbox'").get().n, 0);
+      "public");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE id='staff-alias-audit'").get().n, 1);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox WHERE id='staff-alias-outbox'").get().n, 1);
+    sqlite.exec("UPDATE videos SET visibility_status='pending'");
+    sqlite.prepare("DELETE FROM audit_logs WHERE id='staff-alias-audit'").run();
+    sqlite.prepare("DELETE FROM notification_outbox WHERE id='staff-alias-outbox'").run();
 
     sqlite.prepare(
       "DELETE FROM x_user_account_links WHERE x_user_id=? AND auth_user_id='u_mgr'",

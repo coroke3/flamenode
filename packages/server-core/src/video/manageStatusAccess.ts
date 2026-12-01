@@ -15,8 +15,8 @@ import { assertCondition } from "../audit/mutate.ts";
 import { mergeVideoRebuildEventIds, type SessionUserLike } from "@flamenode/domain/video";
 import type { ServerCoreDb } from "../db.ts";
 
-// Defend against unbounded joined fan-out in D1. Exceeding this limit is
-// an explicit fail-closed condition, never a partial-grant decision.
+// Bound the number of unique event_staff subjects matched by approved X IDs.
+// Correlated EXISTS prevents duplicate raw account-link aliases inflating this cap.
 export const MANAGE_VIDEO_STATUS_STAFF_ROW_LIMIT = 256;
 // Cap SQLite JSON1 work on legacy custom grants before any parse. The complete
 // canonical 20-key permission array fits within 1KiB. Oversize values cause
@@ -351,17 +351,22 @@ async function hasManageVideoStatusGrant(
       custom_status_allowed: customStatusAllowed,
     })
     .from(eventStaff)
-    .innerJoin(
-      xUserAccountLinks,
-      sql`${eventStaff.x_user_id} = trim(${xUserAccountLinks.x_user_id}, ${ECMASCRIPT_TRIM_CHARS})
-        AND trim(${xUserAccountLinks.x_user_id}, ${ECMASCRIPT_TRIM_CHARS}) <> ''`,
-    )
-    .innerJoin(xUsers, eq(xUsers.id, xUserAccountLinks.x_user_id))
     .where(
       and(
         eq(eventStaff.event_id, eventId),
-        eq(xUserAccountLinks.auth_user_id, user.id),
-        eq(xUsers.approval_status, "approved"),
+        // CURRENT approvedXIdsWhere() deduplicates trimmed IDs before
+        // matching event_staff. EXISTS keeps one result per staff row even
+        // when legacy account links contain multiple raw aliases.
+        sql`EXISTS (
+          SELECT 1
+          FROM ${xUserAccountLinks} approved_link
+          INNER JOIN ${xUsers} approved_x
+            ON approved_x."id" = approved_link."x_user_id"
+          WHERE approved_link."auth_user_id" = ${user.id}
+            AND approved_x."approval_status" = 'approved'
+            AND trim(approved_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS}) <> ''
+            AND trim(approved_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS}) = ${eventStaff.x_user_id}
+        )`,
       )!,
     )
     .limit(MANAGE_VIDEO_STATUS_STAFF_ROW_LIMIT + 1);
@@ -676,8 +681,9 @@ export function planManageVideoStatusCommitAssertion(
       ${user.role === "admin" ? sql`AND ${users.role} = 'admin'` : sql``}
   )`;
   // Commit-time bound mirrors hasManageVideoStatusGrant()'s preflight
-  // LIMIT 257 fail-closed rule. An importer or concurrent manager may add a
-  // 257th approved/joined staff row AFTER the authorized preload. A single
+  // LIMIT 257 unique-staff fail-closed rule. EXISTS prevents duplicate raw
+  // aliases from inflating the count. A concurrent writer may add a 257th
+  // distinct approved staff row AFTER the authorized preload. A single
   // permission-granting row must not silently authorize an incomplete set.
   // Recheck the per-custom-row byte ceiling in this same bounded scan. A
   // second valid preset must not authorize an oversized custom grant added
@@ -692,14 +698,18 @@ export function planManageVideoStatusCommitAssertion(
             ${MAX_MANAGE_STATUS_CUSTOM_PERMISSION_JSON_BYTES}
           THEN 1 ELSE 0 END AS oversized_custom
         FROM "event_staff" bounded_staff
-        INNER JOIN "x_user_account_links" bounded_link
-          ON bounded_staff."x_user_id" = trim(bounded_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS})
-          AND trim(bounded_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS}) <> ''
-        INNER JOIN "x_users" bounded_x
-          ON bounded_x."id" = bounded_link."x_user_id"
         WHERE bounded_staff."event_id" = ${eventId}
-          AND bounded_link."auth_user_id" = ${user.id}
-          AND bounded_x."approval_status" = 'approved'
+          AND EXISTS (
+            SELECT 1
+            FROM "x_user_account_links" bounded_link
+            INNER JOIN "x_users" bounded_x
+              ON bounded_x."id" = bounded_link."x_user_id"
+            WHERE bounded_link."auth_user_id" = ${user.id}
+              AND bounded_x."approval_status" = 'approved'
+              AND trim(bounded_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS}) <> ''
+              AND bounded_staff."x_user_id" =
+                trim(bounded_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS})
+          )
         LIMIT ${MANAGE_VIDEO_STATUS_STAFF_ROW_LIMIT + 1}
       ) approved_staff
     )`;
