@@ -1411,7 +1411,7 @@ if (runUnderRootTsx(import.meta.url)) {
         "all staged projections are flattened into one top-level WITH clause");
       assert.match(sql, /SELECT hex\(CAST\(a\.id AS BLOB\)\) AS id_hex,/,
         "the composed diff CTE carries only its join identity and bounded hex pair");
-      assert.doesNotMatch(sql, /a\.actor_snapshot_json|a\.restore_unavailable_message/,
+      assert.doesNotMatch(sql, /actor_snapshot_json,\s*reason,\s*context|restore_unavailable_message,\s*payload_size_bytes/,
         "the diff intermediate must not materialize unrelated verbose audit columns");
       const query = db.prepare(sql);
       const rows = query.all("composed", 100);
