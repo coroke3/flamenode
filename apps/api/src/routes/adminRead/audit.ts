@@ -370,6 +370,50 @@ export function prepareStagedAuditOperatorIds(input: unknown): StagedAuditOperat
   }
 }
 
+export type StagedAuditOperatorDecodedFields = {
+  state: "known" | "missing_user" | "ambiguous" | "unavailable";
+  name: string | null;
+  active_x_user_id: string | null;
+  x_name: string | null;
+};
+
+/**
+ * Decode a SQLite hex(CAST(text AS BLOB)) receipt without lossy UTF-8 replacement.
+ * undefined means malformed/oversized/unavailable; null is a real SQL NULL.
+ */
+export function decodeStagedAuditOperatorTextHex(value: unknown): string | null | undefined {
+  if (value === null) return null;
+  if (typeof value !== "string" || value.length > 8192 || value.length % 2 !== 0 ||
+    !/^(?:[0-9a-f]{2})*$/i.test(value)) return undefined;
+  const bytes = new Uint8Array(value.length / 2);
+  for (let index = 0; index < bytes.length; index += 1) {
+    bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Any lossy field makes the entire mutable operator projection unavailable. */
+export function decodeStagedAuditOperatorFields(row: unknown): StagedAuditOperatorDecodedFields {
+  const unavailable = (): StagedAuditOperatorDecodedFields => ({
+    state: "unavailable", name: null, active_x_user_id: null, x_name: null,
+  });
+  if (typeof row !== "object" || row === null || Array.isArray(row)) return unavailable();
+  const value = row as Record<string, unknown>;
+  if (value.state === "missing_user" || value.state === "ambiguous" || value.state === "unavailable") {
+    return { state: value.state, name: null, active_x_user_id: null, x_name: null };
+  }
+  if (value.state !== "known") return unavailable();
+  const name = decodeStagedAuditOperatorTextHex(value.name_hex);
+  const activeXId = decodeStagedAuditOperatorTextHex(value.active_x_user_id_hex);
+  const xName = decodeStagedAuditOperatorTextHex(value.x_name_hex);
+  if (name === undefined || activeXId === undefined || xName === undefined) return unavailable();
+  return { state: "known", name, active_x_user_id: activeXId, x_name: xName };
+}
+
 export const STAGED_AUDIT_OPERATOR_SQL = `WITH input AS MATERIALIZED (SELECT ? AS ids),
 selected AS MATERIALIZED (
   SELECT CAST(j.key AS INTEGER) + 1 AS seq, j.value AS id
@@ -422,7 +466,7 @@ selected AS MATERIALIZED (
       AND cumulative_metadata + (SELECT coalesce(sum(iw), 0) FROM prefix) <= 15872 THEN 1 ELSE 0 END AS ok
   FROM budgeted
 )
-SELECT 0 AS kind, 0 AS seq, NULL AS id, NULL AS state, NULL AS name, NULL AS active_x_user_id, NULL AS x_name,
+SELECT 0 AS kind, 0 AS seq, NULL AS id, NULL AS state, NULL AS name_hex, NULL AS active_x_user_id_hex, NULL AS x_name_hex,
   (SELECT count(*) FROM selected) AS selected_count,
   (SELECT count(*) FROM prefix) AS returned_count,
   CASE WHEN (SELECT json_array_length(ids) FROM input) > 100 THEN 1 ELSE 0 END AS input_overflow,
@@ -430,7 +474,9 @@ SELECT 0 AS kind, 0 AS seq, NULL AS id, NULL AS state, NULL AS name, NULL AS act
   512 + (SELECT coalesce(sum(iw + CASE WHEN ok = 1 THEN mw ELSE 0 END), 0) FROM admitted) AS transfer_weight_total
 UNION ALL
 SELECT 1, a.seq, a.id, CASE WHEN a.state = 'known' AND a.ok = 0 THEN 'unavailable' ELSE a.state END,
-  CASE WHEN a.ok = 1 THEN u.name END, CASE WHEN a.ok = 1 THEN u.active_x_user_id END, CASE WHEN a.ok = 1 THEN x.x_name END,
+  CASE WHEN a.ok = 1 AND u.name IS NOT NULL THEN hex(CAST(u.name AS BLOB)) END,
+  CASE WHEN a.ok = 1 AND u.active_x_user_id IS NOT NULL THEN hex(CAST(u.active_x_user_id AS BLOB)) END,
+  CASE WHEN a.ok = 1 AND x.x_name IS NOT NULL THEN hex(CAST(x.x_name AS BLOB)) END,
   NULL, NULL, NULL, NULL, NULL
 FROM admitted a LEFT JOIN "user" u ON u.rowid = a.urid LEFT JOIN x_users x ON x.rowid = a.xrid
 ORDER BY kind, seq`;

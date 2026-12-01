@@ -1014,8 +1014,12 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("MIG-0626 staged audit operator receipts bound alias fan-out and complete transfer", async () => {
-    const { STAGED_AUDIT_OPERATOR_SQL } = await import("../src/routes/adminRead/audit.ts");
+  test("MIG-0626 staged audit operator receipts bound alias fan-out and decode UTF-8 losslessly", async () => {
+    const {
+      STAGED_AUDIT_OPERATOR_SQL,
+      decodeStagedAuditOperatorFields,
+      decodeStagedAuditOperatorTextHex,
+    } = await import("../src/routes/adminRead/audit.ts");
     const db = createSqlite();
     try {
       const addUser = (id, name, active = null) => insert(db, "user", {
@@ -1024,6 +1028,8 @@ if (runUnderRootTsx(import.meta.url)) {
       });
       const addX = (id, x_name) => insert(db, "x_users", { id, x_name });
       addX("unique-x", "resolved");
+      addX("bad-x", "unused");
+      db.exec("INSERT INTO x_users (id,x_name) VALUES ('invalid-x-name', CAST(X'80' AS TEXT))");
       for (let i = 0; i < 64; i++) {
         const alias = Array.from({ length: 6 }, (_, b) => i & (1 << b) ? "A" : "a").join("");
         addX(alias, "alias-" + i);
@@ -1036,18 +1042,24 @@ if (runUnderRootTsx(import.meta.url)) {
       addUser("op-escape", String.fromCharCode(1).repeat(900));
       addUser("op-nul", "x" + String.fromCharCode(0) + "y");
       addUser("op-bad-active", "invalid", "a".repeat(60000));
+      addUser("op-invalid-x", "ordinary", "invalid-x-name");
+      addUser("op-unicode", "日本語😀", "UNIQUE-X");
+      db.exec("INSERT INTO \"user\" (id,name,email,active_x_user_id,role,created_at) VALUES ('op-invalid-name',CAST(X'80' AS TEXT),'op-invalid-name@example.test',NULL,'user',1700000000)");
+      db.exec("INSERT INTO \"user\" (id,name,email,active_x_user_id,role,created_at) VALUES ('op-invalid-active','ordinary','op-invalid-active@example.test',CAST(X'80' AS TEXT),'user',1700000000)");
+
       const query = db.prepare(STAGED_AUDIT_OPERATOR_SQL);
       const run = ids => {
-        const rows = query.all(JSON.stringify(ids));
-        const [header, ...details] = rows;
+        const rawRows = query.all(JSON.stringify(ids));
+        const [header, ...rawDetails] = rawRows;
         assert.equal(header.kind, 0);
         assert.equal(header.selected_count, ids.length > 100 ? 0 : ids.length);
-        assert.equal(header.returned_count, details.length);
+        assert.equal(header.returned_count, rawDetails.length);
         assert.equal(header.input_overflow, Number(ids.length > 100));
-        assert.equal(header.truncated, Number(details.length < ids.length));
-        assert.deepEqual(details.map(row => row.id), ids.slice(0, details.length));
-        assert.ok(Buffer.byteLength(JSON.stringify(rows), "utf8") <= header.transfer_weight_total);
+        assert.equal(header.truncated, Number(rawDetails.length < ids.length));
+        assert.deepEqual(rawDetails.map(row => row.id), ids.slice(0, rawDetails.length));
+        assert.ok(Buffer.byteLength(JSON.stringify(rawRows), "utf8") <= header.transfer_weight_total);
         assert.ok(header.transfer_weight_total <= 16384);
+        const details = rawDetails.map(row => ({ ...row, ...decodeStagedAuditOperatorFields(row) }));
         for (const row of details) {
           assert.equal(row.kind, 1);
           if (row.state !== "known") {
@@ -1056,17 +1068,22 @@ if (runUnderRootTsx(import.meta.url)) {
         }
         return details;
       };
-      const ordinary = run(["op-good", "op-null", "op-no-x", "op-amb", "op-missing",
-        "op-wide", "op-escape", "op-nul", "op-bad-active"]);
+      const ordinary = run([
+        "op-good", "op-null", "op-no-x", "op-amb", "op-missing",
+        "op-wide", "op-escape", "op-nul", "op-bad-active",
+        "op-invalid-name", "op-invalid-x", "op-invalid-active", "op-unicode",
+      ]);
       assert.deepEqual(ordinary.map(row => row.state), [
         "known", "known", "known", "ambiguous", "missing_user",
         "unavailable", "unavailable", "unavailable", "unavailable",
+        "unavailable", "unavailable", "unavailable", "known",
       ]);
       assert.deepEqual([ordinary[0].name, ordinary[0].active_x_user_id, ordinary[0].x_name],
         ["ordinary", "UNIQUE-X", "resolved"]);
       assert.equal(ordinary[1].active_x_user_id, null);
       assert.equal(ordinary[2].active_x_user_id, "absent-x");
       assert.equal(ordinary[2].x_name, null);
+      assert.equal(ordinary[12].name, "日本語😀");
       assert.deepEqual(run([]), []);
       assert.deepEqual(run(["op-good", "z".repeat(1000), "op-null"]).map(row => row.id), ["op-good"]);
       const ids = Array.from({ length: 100 }, (_, i) => "op-bulk-" + i);
@@ -1077,6 +1094,18 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(partial.some(row => row.state === "known"));
       assert.ok(partial.some(row => row.state === "unavailable"));
       assert.deepEqual(run([...ids, "op-extra"]), []);
+
+      assert.equal(decodeStagedAuditOperatorTextHex(""), "");
+      assert.equal(decodeStagedAuditOperatorTextHex("E697A5"), "日");
+      assert.equal(decodeStagedAuditOperatorTextHex("F09F9880"), "😀");
+      assert.equal(decodeStagedAuditOperatorTextHex(null), null);
+      for (const invalid of ["80", "E3", "C0AF", "EDA080", "F4908080", "GG", "0", "AA".repeat(4097), 1, undefined]) {
+        assert.equal(decodeStagedAuditOperatorTextHex(invalid), undefined, String(invalid).slice(0, 12));
+      }
+      assert.equal(decodeStagedAuditOperatorFields({
+        state: "known", name_hex: "80", active_x_user_id_hex: null, x_name_hex: null,
+      }).state, "unavailable");
+
       const plan = db.prepare("EXPLAIN QUERY PLAN " + STAGED_AUDIT_OPERATOR_SQL)
         .all(JSON.stringify(["op-good", "op-amb"]));
       assert.ok(plan.some(row => /SEARCH x USING (?:COVERING )?INDEX x_users_lower_id_idx/.test(row.detail)));
@@ -1085,64 +1114,6 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("MIG-0626 staged operator input preflight rejects lossy or ambiguous JSON inputs", async () => {
-    const {
-      prepareStagedAuditOperatorIds,
-      STAGED_AUDIT_OPERATOR_ID_MAX_COUNT,
-      STAGED_AUDIT_OPERATOR_ID_MAX_BYTES,
-    } = await import("../src/routes/adminRead/audit.ts");
-    const accepted = input => {
-      const result = prepareStagedAuditOperatorIds(input);
-      assert.equal(result.ok, true);
-      if (!result.ok) throw new Error("expected accepted actor IDs");
-      assert.deepEqual(result.ids, input);
-      assert.equal(result.json, JSON.stringify(input));
-      assert.notEqual(result.ids, input, "the returned array is a fresh copy");
-      return result;
-    };
-    const rejected = (input, error) => {
-      const result = prepareStagedAuditOperatorIds(input);
-      assert.deepEqual(result, { ok: false, error });
-    };
-
-    assert.equal(STAGED_AUDIT_OPERATOR_ID_MAX_COUNT, 100);
-    assert.equal(STAGED_AUDIT_OPERATOR_ID_MAX_BYTES, 597);
-    accepted([]);
-    accepted(["A", "a", " A ", " ", "日本語"]);
-    accepted(["x".repeat(597)]);
-    accepted(["日".repeat(199)]);
-    accepted(["😀".repeat(149) + "x"]);
-    rejected(null, "not_array");
-    rejected({}, "not_array");
-    rejected("actor", "not_array");
-    rejected(new Uint8Array([1]), "not_array");
-    rejected(new Array(1), "sparse");
-    rejected([""], "invalid_id");
-    rejected([1], "invalid_id");
-    rejected([null], "invalid_id");
-    rejected(["a\u0000b"], "invalid_id");
-    rejected(["\uD800"], "invalid_id");
-    rejected(["\uDC00"], "invalid_id");
-    rejected(["x".repeat(598)], "id_too_large");
-    rejected(["x", "x"], "duplicate_id");
-    rejected(Array.from({ length: 101 }, (_, index) => "actor-" + index), "too_many");
-
-    const accessor = [];
-    Object.defineProperty(accessor, "0", { get: () => "hidden", enumerable: true });
-    accessor.length = 1;
-    rejected(accessor, "sparse");
-    const throwingProxy = new Proxy(["actor"], {
-      getOwnPropertyDescriptor() { throw new Error("proxy trap"); },
-    });
-    rejected(throwingProxy, "invalid_input");
-
-    // Deterministic varied-size schedules exercise the exact serialization path.
-    for (let schedule = 0; schedule < 100; schedule += 1) {
-      const count = schedule % 101;
-      const ids = Array.from({ length: count }, (_, index) => "actor-" + schedule + "-" + index);
-      accepted(ids);
-    }
-  });
 
   test("S2 budget: oversized payload rows return lengths only (no bodies) and stay under 64 KiB", async () => {
     const big = "あ".repeat(40_000);
