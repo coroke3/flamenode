@@ -26,7 +26,7 @@ export function slotTimeLabel(row: ManageSlotRow): string {
   // finite seconds value may overflow Date's TimeClip range and throw in
   // Intl.DateTimeFormat, taking down the entire management screen.
   const date = new Date(row.start_time * 1000);
-  return Number.isFinite(date.getTime()) ? TOKYO_TIME.format(date) : fallback;
+  return Number.isFinite(date.getTime()) ? TOKYO_TIME.format(date) : "- -";
 }
 
 /**

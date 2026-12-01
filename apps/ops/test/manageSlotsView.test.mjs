@@ -127,18 +127,26 @@ test("MIG-0722 U02a: safe read-only slot table renders CURRENT holder fields, st
   assert.equal(JSDOM.fragment(zeroTimeMarkup)
     .querySelector(".manage-slot-datetime-main")?.textContent, "No. zero");
 
-  for (const seconds of [1e20, -1e20, Infinity, -Infinity, NaN]) {
-    // Malformed API date values must not throw RangeError during render.
+  for (const seconds of [1e20, -1e20, Infinity, -Infinity]) {
+    // CURRENT formats a truthy but out-of-range timestamp twice; both calls
+    // return "-", so preserve the exact "- -" cell rather than slot_label.
     assert.equal(slotTimeLabel(slot("bad", {
       start_time: seconds, slot_label: "不明な日時",
-    })), "不明な日時");
-    const fallback = render(React.createElement(SlotList, {
-      eventId: "ev id", slots: [slot("bad", { start_time: seconds })],
+    })), "- -");
+    const malformedMarkup = render(React.createElement(SlotList, {
+      eventId: "ev id", slots: [slot("bad", {
+        start_time: seconds, slot_label: "不明な日時",
+      })],
       partGapMinutes: 15, parts: [],
     }));
-    assert.match(fallback, /—/);
-    assert.doesNotMatch(fallback, /Invalid time value/);
+    assert.equal(JSDOM.fragment(malformedMarkup)
+      .querySelector(".manage-slot-datetime-main")?.textContent, "- -");
+    assert.doesNotMatch(malformedMarkup, /Invalid time value/);
   }
+  // NaN is falsy in CURRENT's row conditional and therefore keeps slot_label.
+  assert.equal(slotTimeLabel(slot("nan", {
+    start_time: NaN, slot_label: "不明な日時",
+  })), "不明な日時");
 });
 
 test("MIG-0722 U02a: filter nav, counts, encoded URLs, CURRENT cap description and XSS-safe title", () => {
