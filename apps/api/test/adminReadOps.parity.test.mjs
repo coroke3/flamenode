@@ -4096,7 +4096,8 @@ if (runUnderRootTsx(import.meta.url)) {
       const corpus = await measure(invalid);
       readOnly(corpus);
       const expectedIssues = cases.filter(([, , bad]) => bad).map(([suffix]) => issue(suffix));
-      assert.deepEqual(corpus.projections.map((p) => p.rows), [cases.length + 2]);
+      assert.deepEqual(corpus.projections.map((p) => p.rows), [cases.length],
+        "custom-only SQL does not transfer the owner/manager rows");
       assert.equal(corpus.body.results.length, 1);
       const sortIssues = (items) => [...items].sort((a, b) => a.id.localeCompare(b.id));
       const received = corpus.body.results[0];

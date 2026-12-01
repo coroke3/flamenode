@@ -30,8 +30,13 @@ function decodeCustomTextHex(value: unknown): string {
       value.length % 2 !== 0 || !/^(?:[0-9a-f]{2})*$/i.test(value)) throw new IntegrityCheckUnavailableError();
   const bytes = new Uint8Array(value.length / 2);
   for (let i = 0; i < bytes.length; i += 1) bytes[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16);
-  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
-  catch { throw new IntegrityCheckUnavailableError(); }
+  try {
+    const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    if (decoded.includes("\0")) throw new IntegrityCheckUnavailableError();
+    return decoded;
+  } catch {
+    throw new IntegrityCheckUnavailableError();
+  }
 }
 
 function text(value: unknown): string {
