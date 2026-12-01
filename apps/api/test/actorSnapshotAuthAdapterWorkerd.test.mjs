@@ -208,6 +208,30 @@ test("U04AR/U04AS/U04AT/U04AU: actual Auth.js adapter, Discord-link and Hono Act
       { version: body.activeX.afterVersion, active_x_user_id: "u04ar_active_x", operation: "UPDATE" },
       { version: body.activeX.unlink.afterVersion, active_x_user_id: null, operation: "UPDATE" },
     ]);
+    const costGuardCases = [
+      ["mode raw NUL", null, "maintenance_mode"],
+      ["disabled unrelated raw NUL", null, "cost_guard_blocked"],
+      ["disabled empty raw NUL", null, "cost_guard_blocked"],
+      ["exception raw NUL", null, "cost_guard_blocked"],
+      ["disabled matching raw NUL", "cost_guard_blocked", "cost_guard_blocked"],
+      ["expired exception raw NUL", null, "cost_guard_blocked"],
+      ["disabled escaped NUL", "cost_guard_blocked", "cost_guard_blocked"],
+      ["exception escaped NUL", "cost_guard_blocked", "cost_guard_blocked"],
+      ["healthy normal", null, null],
+      ["healthy unrelated", null, null],
+      ["healthy exception", null, null],
+      ["healthy maintenance", "maintenance_mode", "maintenance_mode"],
+    ];
+    assert.equal(body.costGuardNul.length, costGuardCases.length);
+    for (const [i, [label, prefixDenied, compactDenied]] of costGuardCases.entries()) {
+      const receipt = body.costGuardNul[i];
+      assert.equal(receipt.label, label);
+      assert.ok((i < 6 ? ["full", "prefix"] : ["no-raw-NUL"]).includes(receipt.decoder), label);
+      assert.equal(receipt.oldDenied, receipt.decoder === "prefix" ? prefixDenied : compactDenied, label);
+      assert.equal(receipt.joinedDenied, compactDenied, label);
+      assert.equal(receipt.standaloneDenied, compactDenied, label);
+    }
+    console.log("MIG_0689_COSTGUARD_NUL_WORKERD", JSON.stringify(body.costGuardNul));
     assert.equal(body.productionRowsScanned, 0);
   } finally {
     await stopTree(child);

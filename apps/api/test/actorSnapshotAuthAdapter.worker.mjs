@@ -5,6 +5,9 @@ import * as schema from "@flamenode/db/schema";
 import { buildUnmountedAuthConfig, linkDiscordAccountAtomically } from "../src/auth/authjs.ts";
 import { Hono } from "hono";
 import { createXidRoutes } from "../src/routes/xid/index.ts";
+import { evaluateCostGuardCore } from "@flamenode/domain/admin";
+import { evaluateCostGuardSnapshot, loadCostGuardSettingsRow } from "../src/middleware/costGuard.ts";
+import { loadTosState } from "../src/middleware/writeOrigin.ts";
 const u04arLinkAudit = sqliteTable("u04ar_link_audit", {
   id: text("id").primaryKey(),
   target_id: text("target_id").notNull(),
@@ -422,6 +425,78 @@ async function probeActiveX(rawDb) {
   return { ...receipt, unlink: unlinkReceipt };
 }
 
+// Exercise the actual local D1 decoder and both admission projections, without
+// accepting a provider-dependent relaxation of malformed settings.
+async function probeCostGuardNul(db) {
+  const feature = "admin_announcement_broadcast";
+  const now = Math.floor(Date.now() / 1000);
+  const allow = JSON.stringify([feature]);
+  const unrelated = JSON.stringify(["reserve_slot"]);
+  const escaped = JSON.stringify(["reserve_slot\u0000suffix"]);
+  const cases = [
+    ["mode raw NUL", "normal\u0000suffix", null, null, null, null, "maintenance_mode"],
+    ["disabled unrelated raw NUL", "normal", unrelated + "\u0000suffix", null, null, null, "cost_guard_blocked"],
+    ["disabled empty raw NUL", "normal", "\u0000suffix", null, null, null, "cost_guard_blocked"],
+    ["exception raw NUL", "maintenance", null, now + 3600, allow + "\u0000suffix", null, "cost_guard_blocked"],
+    ["disabled matching raw NUL", "normal", allow + "\u0000suffix", null, null, "cost_guard_blocked", "cost_guard_blocked"],
+    ["expired exception raw NUL", "normal", null, now - 60, allow + "\u0000suffix", null, "cost_guard_blocked"],
+    ["disabled escaped NUL", "normal", escaped, null, null, "cost_guard_blocked", "cost_guard_blocked"],
+    ["exception escaped NUL", "maintenance", null, now + 3600, escaped, "cost_guard_blocked", "cost_guard_blocked"],
+    ["healthy normal", "normal", null, null, null, null, null],
+    ["healthy unrelated", "normal", unrelated, null, null, null, null],
+    ["healthy exception", "maintenance", null, now + 3600, allow, null, null],
+    ["healthy maintenance", "maintenance", null, null, null, "maintenance_mode", "maintenance_mode"],
+  ];
+  const columns = ["operation_mode", "disabled_features_json", "cost_guard_exception_features_json"];
+  const hex = value => Array.from(new TextEncoder().encode(value ?? ""), b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+  // Insert synthetic bytes as SQL hex literals; this avoids accidentally
+  // measuring the parameter-binding decoder instead of the read decoder.
+  const literal = value => value === null ? "NULL" : "CAST(X'" + hex(value) + "' AS TEXT)";
+  const decisions = [];
+  try {
+    for (const [label, mode, disabled, expiry, exception, prefixDenied, compactDenied] of cases) {
+      const values = [mode, disabled, exception];
+      await run(db, "UPDATE system_settings SET " + columns.map((c, i) => c + "=" + literal(values[i])).join(",") +
+        ",cost_guard_exception_until=? WHERE id='default'", [expiry]);
+      const raw = await one(db, "SELECT " + columns.map(c => "hex(CAST(" + c + " AS BLOB)) AS " + c).join(",") +
+        " FROM system_settings WHERE id='default'");
+      const legacy = await db.prepare(
+        "SELECT operation_mode, disabled_features_json, cost_guard_exception_until, cost_guard_exception_features_json FROM system_settings WHERE id=? LIMIT 1"
+      ).bind("default").first();
+      if (!raw || !legacy || legacy.cost_guard_exception_until !== expiry) throw new Error("COSTGUARD_LEGACY_ROW:" + label);
+      let decoder = "no-raw-NUL";
+      for (const [i, column] of columns.entries()) {
+        const value = values[i], decoded = legacy[column];
+        if (raw[column] !== hex(value)) throw new Error("COSTGUARD_RAW_BYTES:" + label + ":" + column);
+        if (typeof value === "string" && value.includes("\u0000")) {
+          if (decoded === value) decoder = "full";
+          else if (decoded === value.split("\u0000", 1)[0]) decoder = "prefix";
+          else throw new Error("COSTGUARD_DECODER:" + label + ":" + column);
+        } else if (decoded !== value) throw new Error("COSTGUARD_LEGACY_VALUE:" + label + ":" + column);
+      }
+      const old = evaluateCostGuardCore({
+        feature, now, operationMode: legacy.operation_mode,
+        disabledFeaturesJson: legacy.disabled_features_json,
+        exceptionUntil: legacy.cost_guard_exception_until,
+        exceptionFeaturesJson: legacy.cost_guard_exception_features_json,
+      });
+      const oldDenied = old.blocked ? (old.reason === "mode" ? "maintenance_mode" : "cost_guard_blocked") : null;
+      if (oldDenied !== (decoder === "prefix" ? prefixDenied : compactDenied)) throw new Error("COSTGUARD_LEGACY_DECISION:" + label);
+      const joined = (await loadTosState(db, "u04ar-active-x-user", undefined, true))?.cost_guard_settings;
+      const standalone = await loadCostGuardSettingsRow(db);
+      if (!joined || !standalone || Object.keys(joined).length !== Object.keys(standalone).length ||
+        Object.keys(standalone).some(key => standalone[key] !== joined[key])) throw new Error("COSTGUARD_JOINED_PARITY:" + label);
+      const joinedDenied = evaluateCostGuardSnapshot({ row: joined }, feature, now).denied;
+      const standaloneDenied = evaluateCostGuardSnapshot({ row: standalone }, feature, now).denied;
+      if (joinedDenied !== compactDenied || standaloneDenied !== compactDenied) throw new Error("COSTGUARD_COMPACT_DECISION:" + label);
+      decisions.push({ label, decoder, oldDenied, joinedDenied, standaloneDenied });
+    }
+  } finally {
+    await run(db, "UPDATE system_settings SET operation_mode='normal',disabled_features_json=NULL,cost_guard_exception_until=NULL,cost_guard_exception_features_json=NULL WHERE id='default'");
+  }
+  return decisions;
+}
+
 async function probe(db) {
   await initialize(db);
   const config = buildUnmountedAuthConfig({
@@ -487,6 +562,7 @@ async function probe(db) {
   const finalSequence = Number((await one(db, "SELECT n FROM u04ar_actor_sequence WHERE id=1")).n);
   const discordLink = await probeDiscordLink(db);
   const activeX = await probeActiveX(db);
+  const costGuardNul = await probeCostGuardNul(db);
   return {
     actualAuthJsAdapterFactory: true,
     adapterVersion: "1.11.3",
@@ -510,6 +586,7 @@ async function probe(db) {
     finalSequence,
     discordLink,
     activeX,
+    costGuardNul,
     productionRowsScanned: 0,
   };
 }
