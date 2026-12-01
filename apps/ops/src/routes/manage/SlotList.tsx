@@ -274,7 +274,7 @@ export function SlotList({ eventId, slots, partGapMinutes, parts, onAction,
             </td>
             <td className="manage-slot-holder">
               {slot.display_name || slot.reserved_x_id_snapshot || slot.x_user_id ||
-              slot.discord_display_name || slot.discord_id ? (
+              slot.discord_display_name ? (
                 <div className="manage-slot-holder-grid">
                   <div><span className="fn-muted">名義: </span>{slot.display_name ?? "記録なし"}</div>
                   <div><span className="fn-muted">X ID: </span>

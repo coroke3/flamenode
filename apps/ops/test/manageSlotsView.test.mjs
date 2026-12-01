@@ -76,6 +76,35 @@ test("MIG-0722 U02a: safe read-only slot table renders CURRENT holder fields, st
   assert.match(html, /横スクロール可能/);
   assert.doesNotMatch(html, /<button|<input|全削除する|強制解放する/);
   assert.match(html, /編集・削除機能は移行中/);
+
+  // CURRENT does not open the holder grid for a Discord ID alone.
+  // Keep that ID hidden unless one of the four existing display fields is truthy.
+  for (const [fields, showHolder] of [
+    [{}, false],
+    [{ discord_id: "discord-only-12345" }, false],
+    [{ display_name: "", reserved_x_id_snapshot: "", x_user_id: "",
+       discord_display_name: "", discord_id: "discord-only-12345" }, false],
+    [{ display_name: "holder", discord_id: "discord-only-12345" }, true],
+    [{ reserved_x_id_snapshot: "saved", discord_id: "discord-only-12345" }, true],
+    [{ x_user_id: "live", discord_id: "discord-only-12345" }, true],
+    [{ discord_display_name: "discord user", discord_id: "discord-only-12345" }, true],
+    [{ display_name: "holder" }, true],
+  ]) {
+    const markup = render(React.createElement(SlotList, {
+      eventId: "ev id", slots: [slot("holder-case", fields)],
+      partGapMinutes: 15, parts: [],
+    }));
+    const holder = JSDOM.fragment(markup).querySelector(".manage-slot-holder");
+    assert.ok(holder);
+    assert.equal(Boolean(holder.querySelector(".manage-slot-holder-grid")), showHolder);
+    if (!showHolder) {
+      assert.equal(holder.textContent, "—");
+      assert.doesNotMatch(markup, /discord-only-12345|Discord ID:/);
+    } else {
+      assert.match(holder.textContent, /Discord ID:/);
+      assert.ok(holder.textContent.includes(fields.discord_id ?? "記録なし"));
+    }
+  }
   const empty = render(React.createElement(SlotList, {
     eventId: "ev id", slots: [], partGapMinutes: null, parts: [],
   }));
