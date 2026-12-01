@@ -636,6 +636,49 @@ export function applyBudgetVerdicts(results, { resolutionMs, standardWarmupCount
   return { noiseFloorMs, baselineColdMaxMs, baselineUpperBoundMs, quietBaseline };
 }
 
+/** Preserve the public inventory order while measuring BASELINE first. */
+export function baselineFirstExecutionOrder(scenarios) {
+  if (!Array.isArray(scenarios)) throw new Error("benchmark scenarios must be an array");
+  const baselineIndexes = scenarios.map((scenario, index) => scenario?.id === "BASELINE" ? index : -1)
+    .filter(index => index >= 0);
+  if (baselineIndexes.length !== 1) throw new Error("benchmark plan requires exactly one BASELINE");
+  const baselineIndex = baselineIndexes[0];
+  return [scenarios[baselineIndex], ...scenarios.filter((_, index) => index !== baselineIndex)];
+}
+
+/** Evaluate the exact run-level quiet-host gate before spending time on routes/cold starts. */
+export function evaluateBaselinePreflight(baselineResult, options) {
+  if (baselineResult?.id !== "BASELINE") throw new Error("baseline preflight requires BASELINE result");
+  const evidence = applyBudgetVerdicts([baselineResult], options);
+  if (evidence.quietBaseline) return { ...evidence, stopReason: null };
+  const measuredCount = options.measuredCount ?? null;
+  const completeWarm = WARM_KINDS.every(kind => completeWarmKind(baselineResult.agg?.kinds?.[kind], measuredCount));
+  const standardWarmupCount = options.standardWarmupCount ?? null;
+  let stopReason;
+  if (!completeWarm) stopReason = "BASELINE_WARM_SAMPLE_EVIDENCE_INVALID";
+  else if (standardWarmupCount !== null && baselineResult.agg?.standardWarmupEvidence?.valid !== true) {
+    stopReason = "BASELINE_STANDARD_WARMUP_INVALID";
+  } else if (evidence.baselineUpperBoundMs === null) stopReason = "BASELINE_UPPER_BOUND_UNAVAILABLE";
+  else if (evidence.baselineUpperBoundMs >= QUIET_BASELINE_MAX_MS) {
+    stopReason = "BASELINE_UPPER_BOUND_NOT_BELOW_4MS";
+  } else stopReason = "BASELINE_NOT_QUIET";
+  return { ...evidence, stopReason };
+}
+
+/** A skipped route is explicit evidence, never a synthetic zero-CPU sample. */
+export function createUnmeasuredScenarioResult(scenario, reason) {
+  if (!scenario || typeof scenario.id !== "string" || scenario.id === "BASELINE") {
+    throw new Error("invalid unmeasured benchmark scenario");
+  }
+  if (typeof reason !== "string" || reason.length === 0) throw new Error("unmeasured scenario requires a reason");
+  return {
+    id: scenario.id, title: scenario.title, runtimeClass: scenario.runtimeClass,
+    samples: [], standardWarmupReceipts: [],
+    expectedWarmKinds: Object.keys(scenario.warmModes ?? {}),
+    notMeasuredReason: reason,
+  };
+}
+
 // Check every recorded first request, including BASELINE, against run-wide identities.
 // The native replay target creates monotonically named builds and a fresh Node
 // recorder thread in the same parent process. OS PIDs can legitimately be reused.
@@ -670,9 +713,13 @@ function hasCompleteColdEvidence(results, requested) {
  */
 export function enforceCpuMeasurementEnvironment(results, {
   mode, d1, platform, only = null, skipCold = false, coldSamples = 0, warmup = 0,
+  baselineGateStopReason = null,
 }) {
-  let stopReason = null;
-  if (mode !== "wrangler") stopReason = "STOP_PROXY";
+  let stopReason = baselineGateStopReason ? "STOP_BASELINE" : null;
+  if (stopReason) {
+    // The selected plan is deliberately incomplete because the host failed
+    // the mandatory preflight; keep this more-specific stop in the report.
+  } else if (mode !== "wrangler") stopReason = "STOP_PROXY";
   else if (platform !== "linux") stopReason = "STOP_PLATFORM";
   else if (d1 !== "replay") stopReason = "STOP_D1_SIM";
   else if (only != null) stopReason = "STOP_PARTIAL";
@@ -757,6 +804,12 @@ export function renderMarkdown(results, { digits, label }) {
     `| scenario | class | kind | n | p50 | p95 | p99 | max (ms) | D1 execution requests | D1 returned rows proxy (min/med/max/total) | bytes | unexpected status |`,
     `| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |`,
   ];
+  const notMeasured = results.filter(result => typeof result.notMeasuredReason === "string");
+  if (notMeasured.length) {
+    const reasons = [...new Set(notMeasured.map(result => result.notMeasuredReason))];
+    lines.push(`Campaign stopped after BASELINE preflight (${reasons.join(", ")}).`);
+    lines.push(`Not measured (no route CPU verdict claimed): ${notMeasured.map(result => result.id).join(", ")}.`, "");
+  }
   for (const r of results) {
     for (const kind of Object.keys(r.agg.kinds)) {
       const k = r.agg.kinds[kind];
@@ -4053,6 +4106,48 @@ export async function runScenario(target, sc, opts, state, samples = [], warmups
   return samples;
 }
 
+async function measureWarmScenario(target, scenario, opts, state) {
+  process.stderr.write("measuring " + scenario.id + " ...\n");
+  const standardWarmupReceipts = [];
+  const samples = await runScenario(target, scenario, opts, state, [], standardWarmupReceipts);
+  return {
+    id: scenario.id, title: scenario.title, runtimeClass: scenario.runtimeClass, samples, standardWarmupReceipts,
+    expectedWarmKinds: Object.keys(scenario.warmModes ?? {}),
+  };
+}
+
+/**
+ * Run the mandatory BASELINE first. A failed quiet-host gate records every
+ * remaining selected scenario as not measured and avoids route/cold work.
+ */
+export async function runWarmCampaign(target, scenarios, opts, state = { tagSeq: 0 }) {
+  const executionOrder = baselineFirstExecutionOrder(scenarios);
+  const [baselineScenario, ...remainingScenarios] = executionOrder;
+  const baselineResult = await measureWarmScenario(target, baselineScenario, opts, state);
+  const preflight = evaluateBaselinePreflight(baselineResult, {
+    resolutionMs: target.resolutionMs,
+    standardWarmupCount: opts.warmup,
+    measuredCount: opts.samples,
+  });
+  const results = [baselineResult];
+  if (preflight.stopReason) {
+    for (const scenario of remainingScenarios) {
+      results.push(createUnmeasuredScenarioResult(scenario, preflight.stopReason));
+    }
+  } else {
+    for (const scenario of remainingScenarios) {
+      results.push(await measureWarmScenario(target, scenario, opts, state));
+    }
+  }
+  const inventoryOrder = new Map(scenarios.map((scenario, index) => [scenario.id, index]));
+  results.sort((a, b) => inventoryOrder.get(a.id) - inventoryOrder.get(b.id));
+  return {
+    results,
+    baselineGateStopReason: preflight.stopReason,
+    executionOrder: executionOrder.map(scenario => scenario.id),
+  };
+}
+
 /**
  * One new local Worker process per measured request. Replay inputs are prepared
  * before startup; inspector attachment makes no application request. The
@@ -4543,26 +4638,25 @@ export async function main(argv) {
   const results = [];
   let baselineEvidence = null;
   let environmentEvidence = null;
+  let baselineGateStopReason = null;
+  let scenarioExecutionOrder = [];
   let cleanupFailed = false;
   try {
     const state = { tagSeq: 0 };
-    for (const sc of scenarios) {
-      process.stderr.write(`measuring ${sc.id} ...\n`);
-      const standardWarmupReceipts = [];
-      const samples = await runScenario(target, sc, opts, state, [], standardWarmupReceipts);
-      results.push({
-        id: sc.id, title: sc.title, runtimeClass: sc.runtimeClass, samples, standardWarmupReceipts,
-        expectedWarmKinds: Object.keys(sc.warmModes ?? {}),
-      });
-    }
-    if (target.supportsCold && !opts.skipCold) {
+    const warmCampaign = await runWarmCampaign(target, scenarios, opts, state);
+    results.push(...warmCampaign.results);
+    baselineGateStopReason = warmCampaign.baselineGateStopReason;
+    scenarioExecutionOrder = warmCampaign.executionOrder;
+    if (!baselineGateStopReason && target.supportsCold && !opts.skipCold) {
       const cold = await runCold(target, scenarios, opts);
       for (const r of results) r.samples.push(...cold.get(r.id));
     }
     baselineEvidence = applyBudgetVerdicts(results, {
       resolutionMs: target.resolutionMs, standardWarmupCount: opts.warmup, measuredCount: opts.samples,
     });
-    environmentEvidence = enforceCpuMeasurementEnvironment(results, { ...opts, platform: process.platform });
+    environmentEvidence = enforceCpuMeasurementEnvironment(results, {
+      ...opts, platform: process.platform, baselineGateStopReason,
+    });
   } finally {
     cleanupFailed = await finalizeBenchmarkCleanup(target, results);
   }
@@ -4575,13 +4669,21 @@ export async function main(argv) {
     node: process.version, platform: `${process.platform}/${os.arch()}`,
     ...provenance,
     cleanupFailed,
-    samplesPerKind: opts.samples, coldSamples: target.supportsCold && !opts.skipCold ? opts.coldSamples : 0, warmupDiscarded: opts.warmup,
+    samplesPerKind: opts.samples,
+    coldSamples: target.supportsCold && !opts.skipCold && !baselineGateStopReason ? opts.coldSamples : 0,
+    warmupDiscarded: opts.warmup,
     resolutionMs: target.resolutionMs,
     noiseFloorMs: baselineEvidence?.noiseFloorMs ?? null, // Warm-only BASELINE, not cold-inclusive.
     baselineColdMaxMs: baselineEvidence?.baselineColdMaxMs ?? null,
     baselineUpperBoundMs: baselineEvidence?.baselineUpperBoundMs ?? null,
     quietBaseline: baselineEvidence?.quietBaseline ?? false,
-    invalidStandardWarmupScenarios: results.filter(r => !r.agg.standardWarmupEvidence.valid).map(r => r.id),
+    baselineGateStoppedEarly: baselineGateStopReason !== null,
+    baselineGateStopReason,
+    scenarioExecutionOrder,
+    measuredScenarioCount: results.filter(r => !r.notMeasuredReason).length,
+    notMeasuredScenarios: results.filter(r => r.notMeasuredReason).map(r => r.id),
+    selectedPlanComplete: results.every(r => !r.notMeasuredReason),
+    invalidStandardWarmupScenarios: results.filter(r => !r.notMeasuredReason && !r.agg.standardWarmupEvidence.valid).map(r => r.id),
     measurementEnvironmentEligible: environmentEvidence?.eligible ?? false,
     measurementEnvironmentStopReason: environmentEvidence?.stopReason ?? null,
     requiredWarmBaselineUnderMs: QUIET_BASELINE_MAX_MS,
@@ -4590,7 +4692,7 @@ export async function main(argv) {
   const md = renderMarkdown(results, { digits: target.digits, label: target.name === "inproc" ? "Node proxy, not workerd" : "local workerd, observed profiler resolution" });
   console.log(`# ${meta.label}\n\n${json(meta)}\n\n${md}`);
   if (opts.out) {
-    fs.writeFileSync(opts.out, json({ meta, results: results.map(({ id, title, runtimeClass, agg }) => ({ id, title, runtimeClass, agg })) }, null, 2));
+    fs.writeFileSync(opts.out, json({ meta, results: results.map(({ id, title, runtimeClass, agg, notMeasuredReason }) => ({ id, title, runtimeClass, agg, ...(notMeasuredReason ? { notMeasuredReason } : {}) })) }, null, 2));
   }
   if (meta.cleanupFailed) {
     console.error("WARNING: benchmark target cleanup failed. Results are diagnostic only.");

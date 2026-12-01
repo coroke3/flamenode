@@ -11,6 +11,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
+  baselineFirstExecutionOrder, evaluateBaselinePreflight, createUnmeasuredScenarioResult, runWarmCampaign,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
@@ -2670,6 +2671,70 @@ test("MIG-0639: strict quiet BASELINE includes profiler sampling resolution", ()
   assert.equal(invalid[0].agg.verdict,"STOP_BASELINE");
 });
 
+test("MIG-0639: BASELINE preflight stops remaining route work only when the host is not quiet", async () => {
+  const scenario = id => ({
+    id, title:id, runtimeClass:"S2",
+    kinds:Object.fromEntries(WARM_KINDS.map(kind => [kind, () => ({
+      method:"GET", path:"/"+id, headers:{}, expect:[200],
+    })])),
+  });
+  const route = scenario("RH-020"), baseline = scenario("BASELINE");
+  const scenarios = [route, baseline]; // Published inventory order remains unchanged.
+  assert.deepEqual(baselineFirstExecutionOrder(scenarios).map(item => item.id), ["BASELINE","RH-020"]);
+  assert.throws(() => baselineFirstExecutionOrder([route]), /exactly one BASELINE/);
+  assert.throws(() => baselineFirstExecutionOrder([baseline, scenario("BASELINE")]), /exactly one BASELINE/);
+
+  const opts = { warmup:10, samples:MIN_SAMPLES };
+  const requests = [];
+  const target = {
+    resolutionMs:0.1, supportsCacheApi:false,
+    record:async spec => spec,
+    run:async spec => {
+      requests.push(spec.path);
+      return {status:200,cpuMs:spec.path==="/BASELINE"?4:1,bytes:1,d1:1,d1RowsReturned:1,d1PerQueryRows:[1]};
+    },
+  };
+  const stopped = await runWarmCampaign(target,scenarios,opts,{tagSeq:0});
+  assert.deepEqual(stopped.executionOrder,["BASELINE","RH-020"]);
+  assert.equal(stopped.baselineGateStopReason,"BASELINE_UPPER_BOUND_NOT_BELOW_4MS");
+  assert.equal(requests.filter(path=>path==="/BASELINE").length,(opts.warmup+opts.samples)*WARM_KINDS.length);
+  assert.equal(requests.filter(path=>path==="/RH-020").length,0,"route samples are skipped after a failed baseline");
+  assert.deepEqual(stopped.results.map(row=>row.id),["RH-020","BASELINE"],"report keeps inventory order");
+  const notMeasured = stopped.results.find(row=>row.id==="RH-020");
+  assert.equal(notMeasured.notMeasuredReason,stopped.baselineGateStopReason);
+  assert.equal(notMeasured.samples.length,0,"never synthesize zero CPU samples");
+  const stoppedGate = applyBudgetVerdicts(stopped.results,{resolutionMs:0.1,standardWarmupCount:opts.warmup,measuredCount:opts.samples});
+  assert.equal(stoppedGate.quietBaseline,false);
+  assert.equal(notMeasured.agg.verdict,"STOP_BASELINE");
+  const stoppedEnvironment = enforceCpuMeasurementEnvironment(stopped.results,{
+    mode:"wrangler",d1:"replay",platform:"linux",warmup:opts.warmup,coldSamples:MIN_SAMPLES,
+    baselineGateStopReason:stopped.baselineGateStopReason,
+  });
+  assert.deepEqual(stoppedEnvironment,{eligible:false,stopReason:"STOP_BASELINE"});
+  const stoppedMarkdown = renderMarkdown(stopped.results,{digits:2,label:"test"});
+  assert.match(stoppedMarkdown,/Campaign stopped after BASELINE preflight/);
+  assert.match(stoppedMarkdown,/Not measured \(no route CPU verdict claimed\): RH-020/);
+
+  const passingRequests = [];
+  const quietTarget = {
+    ...target,
+    run:async spec => {
+      passingRequests.push(spec.path);
+      return {status:200,cpuMs:spec.path==="/BASELINE"?1:2,bytes:1,d1:1,d1RowsReturned:1,d1PerQueryRows:[1]};
+    },
+  };
+  const continued = await runWarmCampaign(quietTarget,scenarios,opts,{tagSeq:0});
+  assert.equal(continued.baselineGateStopReason,null);
+  assert.deepEqual(continued.executionOrder,["BASELINE","RH-020"]);
+  assert.equal(passingRequests.length,2*(opts.warmup+opts.samples)*WARM_KINDS.length);
+  assert.equal(continued.results.find(row=>row.id==="RH-020").samples.length,MIN_SAMPLES*WARM_KINDS.length);
+  assert.equal(continued.results.find(row=>row.id==="RH-020").notMeasuredReason,undefined);
+  const continuedGate = applyBudgetVerdicts(continued.results,{resolutionMs:0.1,standardWarmupCount:opts.warmup,measuredCount:opts.samples});
+  assert.equal(continuedGate.quietBaseline,true);
+  assert.equal(continued.results.find(row=>row.id==="RH-020").agg.verdict,"PASS");
+  assert.doesNotMatch(renderMarkdown(continued.results,{digits:2,label:"test"}),/Not measured/);
+});
+
 test("Issue #732: cold baseline never masks a warm over-budget failure", () => {
   const warm = (ms) => WARM_KINDS.flatMap((kind) =>
     Array.from({ length: MIN_SAMPLES }, () => ({ kind, cpuMs: ms, status: 200 })));
@@ -3221,7 +3286,7 @@ test("scenarios cover the measurable endpoints, three request kinds each, with e
     ids.slice(0, 14),
     ["RH-018", "RH-017", "RH-026", "RH-029", "SA-004", "SA-005", "SA-006", "SA-007", "SA-008", "RH-013", "RH-020", "RH-021", "RH-022", "S4"],
   );
-  assert.equal(scenarios.at(-1).id, "BASELINE", "BASELINE stays last so its noise floor is read from the same run");
+  assert.equal(scenarios.at(-1).id, "BASELINE", "BASELINE stays last in inventory; the runner preflights it before measuring routes");
   assert.equal(new Set(ids).size, ids.length, "scenario ids are unique");
   for (const sc of scenarios) {
     assert.deepEqual(Object.keys(sc.kinds), ["normal", "limit", "invalid"], sc.id);
