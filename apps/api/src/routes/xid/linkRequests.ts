@@ -9,7 +9,9 @@ import {
   createXIdLinkReviewAuthorityQuery,
   resolveXIdLinkReviewAuthorityReceipt,
   executeXIdLinkRejection,
+  executeXIdLinkApproval,
   resolveXIdLinkRequestAuthorizationCandidate,
+  type XIdLinkApprovalExecutionInput,
 } from "@flamenode/server-core/xid/linkRequestReview";
 import type { SessionUserLike } from "@flamenode/domain/video";
 import {
@@ -178,6 +180,48 @@ export function createXIdLinkApprovalCandidateRoutes(
   execute: XIdLinkApprovalExecutor,
 ): Hono<AppEnv> {
   return createApprovalRoutes(guard, execute, xidLinkRequestReviewCandidateAuthorizationMiddleware);
+}
+
+type XIdLinkApprovalHostPorts = {
+  buildDm: (
+    context: Context<AppEnv>,
+    input: Parameters<XIdLinkApprovalExecutionInput["buildDm"]>[0],
+  ) => ReturnType<XIdLinkApprovalExecutionInput["buildDm"]>;
+  loadChannel: (
+    context: Context<AppEnv>,
+  ) => ReturnType<XIdLinkApprovalExecutionInput["loadChannel"]>;
+  loadWakeHost: (context: Context<AppEnv>) => Promise<QueueWakeHost>;
+  bindSlots: (
+    context: Context<AppEnv>,
+    db: ServerCoreDb,
+    input: Parameters<XIdLinkApprovalExecutionInput["bindSlots"]>[1],
+  ) => ReturnType<XIdLinkApprovalExecutionInput["bindSlots"]>;
+  now?: XIdLinkApprovalExecutionInput["now"];
+};
+
+/**
+ * SA-090 unmounted host seam. It wires the shared approval executor to
+ * request-scoped notification, queue-wake and slot-binding ports. The host
+ * must supply CURRENT-equivalent payload/dedupe and bounded slot-bind logic.
+ * This factory is deliberately not registered in the production XID router;
+ * provider/S3, browser and Lead gates remain independent.
+ */
+export function createXIdLinkApprovalHostRoutes(
+  guard: MiddlewareHandler<AppEnv>,
+  ports: XIdLinkApprovalHostPorts,
+): Hono<AppEnv> {
+  return createApprovalRoutes(
+    guard,
+    (db, input, context) => executeXIdLinkApproval(db, {
+      ...input,
+      buildDm: (notification) => ports.buildDm(context, notification),
+      loadChannel: () => ports.loadChannel(context),
+      loadWakeHost: () => ports.loadWakeHost(context),
+      bindSlots: (bindingDb, receipt) => ports.bindSlots(context, bindingDb, receipt),
+      ...(ports.now ? { now: ports.now } : {}),
+    }),
+    xidLinkRequestReviewCandidateAuthorizationMiddleware,
+  );
 }
 
 function createApprovalRoutes(

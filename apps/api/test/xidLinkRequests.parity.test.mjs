@@ -63,6 +63,7 @@ import {
   authorizeXIdLinkRequestReview,
   createXIdLinkApprovalRoutes,
   createXIdLinkApprovalCandidateRoutes,
+  createXIdLinkApprovalHostRoutes,
   createXIdLinkRejectionRoutes,
   createXIdLinkRejectionHostRoutes,
   createXIdLinkRejectionCombinedGuard,
@@ -2108,3 +2109,120 @@ test("SA-090 U05x-B2 approval executor reconciles a lost commit acknowledgement 
     sqlite.close();
   }
 });
+
+test("SA-090 unmounted approval host wires request-scoped ports and preserves committed approval when slot binding remains pending", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "session", {
+      sessionToken: "tok_approval_host",
+      userId: "u_admin",
+      expires: Date.now() + 3_600_000,
+    });
+    insert(sqlite, "x_identity_requests", {
+      id: "approval-host-bind-failure",
+      request_type: "new_link",
+      requested_by_auth_user_id: "u_nox",
+      requested_x_id: "ApprovalHostX",
+      status: "pending",
+      requested_at: 10,
+      updated_at: 10,
+    });
+    const d1 = atomicD1(sqlite);
+    const app = new Hono();
+    const site = "https://app.flamenode.example";
+    const events = [];
+    const bindReceipts = [];
+    app.route("/api/xid", createXIdLinkApprovalHostRoutes(
+      createXIdLinkRejectionCombinedGuard(),
+      {
+        buildDm: async (context, input) => {
+          events.push(["build-dm", context.get("user")?.id, input.recipientUserId, input.type]);
+          assert.equal(input.recipientUserId, "u_nox");
+          assert.equal(input.type, "x_id_approved");
+          return null;
+        },
+        loadChannel: async (context) => {
+          events.push(["load-channel", context.get("user")?.id]);
+          return {
+            resolveActor: async (userId) => {
+              events.push(["resolve-actor", userId]);
+              return null;
+            },
+            build: async () => {
+              events.push(["build-channel"]);
+              return null;
+            },
+          };
+        },
+        loadWakeHost: async (context) => {
+          const current = sqlite.prepare(
+            "SELECT status, slot_bind_status FROM x_identity_requests WHERE id = ?",
+          ).get("approval-host-bind-failure");
+          events.push(["load-wake-host", context.get("user")?.id, current.status, current.slot_bind_status]);
+          return {
+            readEnv: () => ({ QUEUE_DISPATCH_ENABLED: "0" }),
+            readWaitUntil: () => null,
+            readKv: () => null,
+          };
+        },
+        bindSlots: async (context, db, receipt) => {
+          const current = sqlite.prepare(
+            "SELECT status, slot_bind_status FROM x_identity_requests WHERE id = ?",
+          ).get("approval-host-bind-failure");
+          events.push(["bind-slots", context.get("user")?.id, receipt.request.status, receipt.prepared === null,
+            current.status, current.slot_bind_status]);
+          bindReceipts.push(receipt);
+          assert.equal(current.status, "approved", "identity/audit batch must commit before slot binding");
+          assert.equal(current.slot_bind_status, "pending");
+          throw new Error("fixture slot bind remains pending");
+        },
+        now: () => 206,
+      },
+    ));
+
+    const response = await app.request(
+      site + "/api/xid/link-requests/approval-host-bind-failure/approve",
+      {
+        method: "POST",
+        headers: {
+          Origin: site,
+          Cookie: "__Secure-authjs.session-token=tok_approval_host",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      },
+      { DB: d1, NEXT_PUBLIC_SITE_URL: site },
+    );
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {
+      ok: false,
+      message: "承認は完了しましたが、予約枠の反映は再試行待ちです。",
+    });
+    assert.equal(d1.stats.batches, 1, "identity approval/audit/outbox/rebuild batch is never replayed");
+    assert.equal(bindReceipts.length, 2);
+    assert.equal(bindReceipts[0].request.status, "pending");
+    assert.ok(bindReceipts[0].prepared);
+    assert.equal(bindReceipts[1].request.status, "approved");
+    assert.equal(bindReceipts[1].prepared, null, "retry uses the fresh approved row, not the old plan");
+    assert.equal(events.filter(([kind]) => kind === "build-dm").length, 1);
+    assert.equal(events.filter(([kind]) => kind === "load-channel").length, 1);
+    assert.equal(events.filter(([kind]) => kind === "load-wake-host").length, 1);
+    assert.deepEqual(events.filter(([kind]) => kind === "load-wake-host").map(x => x.slice(1)), [
+      ["u_admin", "approved", "pending"],
+    ]);
+    const request = sqlite.prepare(
+      "SELECT status, slot_bind_status FROM x_identity_requests WHERE id = ?",
+    ).get("approval-host-bind-failure");
+    assert.deepEqual(request, { status: "approved", slot_bind_status: "pending" });
+    assert.equal(sqlite.prepare(
+      "SELECT COUNT(*) AS count FROM audit_logs WHERE context = 'x-identity-request' AND target_id = ?",
+    ).get("approval-host-bind-failure").count, 4);
+    assert.equal(sqlite.prepare(
+      "SELECT COUNT(*) AS count FROM notification_outbox WHERE dedupe_key LIKE '%approval-host-bind-failure%'",
+    ).get().count, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
