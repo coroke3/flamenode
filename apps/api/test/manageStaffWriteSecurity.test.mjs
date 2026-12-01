@@ -1897,7 +1897,8 @@ test("SEC-933: actual local Workerd/D1 final transfer self-link receipt matches 
     'import { sql } from "drizzle-orm";',
     'import * as schema from "@flamenode/db/schema";',
     'import { getApprovedLinkedXUserIds } from "../../../../packages/server-core/src/auth/approvedX.ts";',
-    'import { actorSourceSelfLinkSql } from "../../../../packages/server-core/src/event/eventOwnership.ts";',
+    'import { actorSourceSelfLinkSql, prepareOwnershipTransfer, transferEventOwnership } from "../../../../packages/server-core/src/event/eventOwnership.ts";',
+    'import { DEFAULT_AUDIT_LOG_SETTINGS } from "../../../../packages/server-core/src/audit/retention.ts";',
     'export default {',
     '  async fetch(request, env) {',
     '    const url = new URL(request.url);',
@@ -1924,7 +1925,93 @@ test("SEC-933: actual local Workerd/D1 final transfer self-link receipt matches 
     '        const rows = await db.all(sql`SELECT CASE WHEN \${actorSourceSelfLinkSql({ actorUserId: item.actorUserId, sourceXUserId: item.sourceXUserId })} THEN 1 ELSE 0 END AS actor_is_source`);',
     '        receipts.push({ label: item.label, linked, current: linked.includes(item.sourceXUserId), final: Number(rows[0]?.actor_is_source) === 1 });',
     '      }',
-    '      return Response.json({ receipts });',
+    "      // A second diagnostic runs the real shared-core audited mutation against",
+    "      // the same disposable Workerd/D1 binding, with a reduced schema.",
+    "      const run = async (text, params = []) => {",
+    "        const result = await env.DB.prepare(text).bind(...params).run();",
+    "        if (result.success !== true) throw new Error(\"fixture write failed\");",
+    "      };",
+    "      const all = async (text, params = []) => {",
+    "        const result = await env.DB.prepare(text).bind(...params).all();",
+    "        if (result.success !== true) throw new Error(\"fixture read failed\");",
+    "        return result.results;",
+    "      };",
+    "      await run(\"CREATE TABLE event_staff (id TEXT PRIMARY KEY, event_id TEXT NOT NULL, x_user_id TEXT NOT NULL, display_name TEXT NOT NULL, permission_preset TEXT NOT NULL, custom_permission_keys_json TEXT, is_public INTEGER NOT NULL, public_role_label TEXT, approved_by_auth_user_id TEXT, approved_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)\");",
+    "      await run(\"CREATE TABLE audit_logs (id TEXT PRIMARY KEY, table_name TEXT, target_id TEXT, operation TEXT, before_json TEXT, after_json TEXT, changed_keys_json TEXT, inverse_patch_json TEXT, actor_user_id TEXT, actor_x_user_id TEXT, actor_snapshot_json TEXT, reason TEXT, context TEXT, retention_class TEXT, restore_strategy TEXT, restore_status TEXT, payload_size_bytes INTEGER, expires_at INTEGER, created_at INTEGER, restore_unavailable_reason_code TEXT, restore_unavailable_message TEXT)\");",
+    "      const now = 1700000000;",
+    "      const staff = () => all(\"SELECT * FROM event_staff ORDER BY id\");",
+    "      const links = () => all(\"SELECT auth_user_id, hex(CAST(x_user_id AS BLOB)) AS x_hex, link_role FROM x_user_account_links ORDER BY auth_user_id,x_hex,link_role\");",
+    "      const transferCases = [",
+    "        { label: \"distinct NUL alias\", self: false, commit: true },",
+    "        { label: \"confirmed canonical self\", self: true, commit: true },",
+    "        { label: \"late self link\", self: false, change: \"addSelf\", commit: false },",
+    "        { label: \"late third-owner revoke\", self: false, change: \"revokeActor\", commit: false },",
+    "        { label: \"same-second target edit\", self: false, change: \"editTarget\", commit: false },",
+    "        { label: \"late audit abort\", self: false, fault: \"abort\", commit: false },",
+    "        { label: \"late audit ignore\", self: false, fault: \"ignore\", commit: false },",
+    "      ];",
+    "      const transfers = [];",
+    "      for (const item of transferCases) {",
+    "        await run(\"DROP TRIGGER IF EXISTS sec933_reject_audit\");",
+    "        for (const table of [\"audit_logs\",\"event_staff\",\"x_user_account_links\",\"x_users\"]) await run(\"DELETE FROM \"+table);",
+    "        for (const x of [\"owner_x\",\"target_x\",\"third_x\"]) {",
+    "          await run(\"INSERT INTO x_users (id,approval_status) VALUES (?,'approved')\",[x]);",
+    "          await run(\"INSERT INTO x_user_account_links VALUES (?,?, 'owner')\",[\"anchor-\"+x,x]);",
+    "        }",
+    "        // Preserve the NUL suffix using an exact SQL byte literal.",
+    "        await run(\"INSERT INTO x_users VALUES (CAST(X'6F776E65725F7800737566666978' AS TEXT),'approved')\");",
+    "        await run(\"INSERT INTO x_user_account_links VALUES ('actor',CAST(X'6F776E65725F7800737566666978' AS TEXT),'manager')\");",
+    "        await run(\"INSERT INTO x_user_account_links VALUES ('actor','third_x','manager')\");",
+    "        if (item.self) await run(\"INSERT INTO x_user_account_links VALUES ('actor','owner_x','manager')\");",
+    "        for (const [id,x,preset,custom,label,approval] of [",
+    "          [\"staff-1\",\"owner_x\",\"owner\",null,\"Source\",null],",
+    "          [\"staff-2\",\"target_x\",\"custom\",'[\"event.basic\"]',\"Target\",now],",
+    "          [\"staff-3\",\"third_x\",\"owner\",null,\"Independent\",null],",
+    "        ]) {",
+    "          await run(\"INSERT INTO event_staff VALUES (?,'evt-1',?,?,?, ?,1,?,?,?, ?,?)\",",
+    "            [id,x,label,preset,custom,label,approval === null ? null : \"actor\",approval,now,now]);",
+    "        }",
+    "        const before = await staff();",
+    "        const linked = await getApprovedLinkedXUserIds(db, \"actor\");",
+    "        if (item.fault) {",
+    "          const fault = item.fault === \"abort\" ? \"RAISE(ABORT,'SEC933 audit after transfer')\" : \"RAISE(IGNORE)\";",
+    "          await run(\"CREATE TRIGGER sec933_reject_audit BEFORE INSERT ON audit_logs WHEN NEW.target_id='staff-2' AND (SELECT permission_preset FROM event_staff WHERE id='staff-1')='manager' AND (SELECT permission_preset FROM event_staff WHERE id='staff-2')='owner' BEGIN SELECT \"+fault+\"; END\");",
+    "        }",
+    "        let batches = 0, batchSize = 0, competingStaff = null, competingLinks = null;",
+    "        const wrapped = {",
+    "          prepare: env.DB.prepare.bind(env.DB),",
+    "          async batch(statements) {",
+    "            batches++;",
+    "            batchSize = statements.length;",
+    "            if (item.change === \"addSelf\") await run(\"INSERT INTO x_user_account_links VALUES ('actor','owner_x','manager')\");",
+    "            if (item.change === \"revokeActor\") await run(\"DELETE FROM x_user_account_links WHERE auth_user_id='actor' AND x_user_id='third_x'\");",
+    "            if (item.change === \"editTarget\") await run(\"UPDATE event_staff SET display_name='competing target edit' WHERE id='staff-2'\");",
+    "            competingStaff = await staff();",
+    "            competingLinks = await links();",
+    "            // Use the actual D1 transaction, not a simulated batch.",
+    "            return env.DB.batch(statements);",
+    "          },",
+    "        };",
+    "        const core = drizzle(wrapped,{schema});",
+    "        const args = { db:core, eventId:\"evt-1\", fromStaffId:\"staff-1\", toStaffId:\"staff-2\",",
+    "          actorUserId:\"actor\", isSiteAdmin:false, reason:\"SEC-933 local D1 transfer\",",
+    "          confirmText:\"TRANSFER evt-1\", selfConfirmText:item.self ? \"SELF CHANGE evt-1\" : null, now,",
+    "          preloaded:{settings:DEFAULT_AUDIT_LOG_SETTINGS,actorSnapshotJsonById:{actor:JSON.stringify({",
+    "            discord_id:\"d-1\",discord_name:\"Actor\",x_user_id:null,x_name:null,icon_url:null,",
+    "          })}},",
+    "        };",
+    "        const preparation = await prepareOwnershipTransfer(args);",
+    "        let transferRunId = null, errors = [];",
+    "        try {",
+    "          ({transferRunId} = await transferEventOwnership({...args,preparation}));",
+    "        } catch (error) {",
+    "          for (let e=error; e && errors.length<8; e=e.cause) errors.push(String(e.message ?? e));",
+    "        }",
+    "        const after = await staff();",
+    "        const audit = await all(\"SELECT table_name,target_id,operation,before_json,after_json,actor_user_id,reason,context,retention_class,restore_strategy FROM audit_logs ORDER BY target_id\");",
+    "        transfers.push({label:item.label,linked,eligible:preparation.actorEligible,transferRunId,errors,batches,batchSize,before,competingStaff,competingLinks,after,afterLinks:await links(),audit});",
+    "      }",
+    "      return Response.json({ receipts, transfers });",
     '    } catch (error) {',
     '      return Response.json({ error: String(error?.message ?? error) }, { status: 500 });',
     '    }',
@@ -1984,6 +2071,48 @@ test("SEC-933: actual local Workerd/D1 final transfer self-link receipt matches 
       "Workerd D1 must return the complete NUL-suffixed TEXT identity");
     assert.deepEqual(body.receipts[2].linked, ["owner_x\u0000suffix"],
       "the complete NUL-suffixed identity remains self when it is the actual source ID");
+    const expected = ["distinct NUL alias","confirmed canonical self","late self link",
+      "late third-owner revoke","same-second target edit","late audit abort","late audit ignore"];
+    assert.deepEqual(body.transfers.map(r=>r.label),expected);
+    for (const [i,r] of body.transfers.entries()) {
+      assert.equal(r.eligible,true,r.label);
+      assert.ok(r.linked.includes("owner_x\u0000suffix"),r.label+": actual decoded alias");
+      assert.equal(r.linked.includes("owner_x"),i===1,r.label);
+      assert.equal(r.batches,1,r.label);
+      assert.equal(r.batchSize,5,r.label+": assertion, mutation, changes, audit insert, audit assertion");
+      assert.deepEqual(r.afterLinks,r.competingLinks,r.label+": competing links preserved");
+      if (i<2) {
+        assert.ok(r.transferRunId,r.label);
+        assert.deepEqual(r.errors,[],r.label);
+        const wanted = r.before.map((row,j)=>j===2 ? row : {
+          ...row, permission_preset:j===0?"manager":"owner",custom_permission_keys_json:null,
+        });
+        assert.deepEqual(r.after,wanted,r.label);
+        assert.equal(r.audit.length,2,r.label);
+        for (const [j,a] of r.audit.entries()) {
+          assert.equal(a.table_name,"event_staff",r.label);
+          assert.equal(a.target_id,wanted[j].id,r.label);
+          assert.equal(a.operation,"UPDATE",r.label);
+          assert.equal(a.actor_user_id,"actor",r.label);
+          assert.equal(a.reason,"SEC-933 local D1 transfer",r.label);
+          assert.equal(a.context,"ownership-transfer:"+r.transferRunId,r.label);
+          assert.equal(a.retention_class,"long_audit",r.label);
+          assert.equal(a.restore_strategy,"update_before",r.label);
+          assert.deepEqual(JSON.parse(a.before_json),r.before[j],r.label);
+          assert.deepEqual(JSON.parse(a.after_json),wanted[j],r.label);
+        }
+      } else {
+        assert.equal(r.transferRunId,null,r.label);
+        assert.equal(r.errors[0],"event ownership transfer mutation failed",r.label);
+        assert.ok(r.errors.slice(1).some(e=>i===5?e.includes("SEC933 audit after transfer"):/malformed JSON/i.test(e)),r.label+": actual D1 failure");
+        assert.deepEqual(r.after,r.competingStaff,r.label+": entire mutation rolled back");
+        assert.equal(r.audit.length,0,r.label+": no partial audit");
+        if (i===4) assert.equal(r.after[1].display_name,"competing target edit",r.label);
+      }
+    }
+    console.log("SEC933_ACTUAL_D1_AUDITED_TRANSFER "+JSON.stringify(body.transfers.map(r=>({
+      label:r.label,committed:Boolean(r.transferRunId),batches:r.batches,batchSize:r.batchSize,auditCount:r.audit.length,
+    }))));
   } finally {
     await stopTree(child);
     try { fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 300 }); } catch {}
