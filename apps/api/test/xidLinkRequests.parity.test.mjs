@@ -281,7 +281,7 @@ test("SA-090/091 T08 middleware carries the exact authorizing X identity and den
 
 import { notificationOutbox } from "@flamenode/db/schema";
 import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
-import { createXIdLinkRejectionNotificationPorts, createXIdLinkRejectionSnapshotPorts, createXIdLinkReviewAuthorityQuery, executeXIdLinkRejection, planXIdLinkRejection, resolveXIdLinkRequestAuthorizationCandidate, resolveXIdLinkReviewAuthorityReceipt } from "@flamenode/server-core/xid/linkRequestReview";
+import { createXIdLinkApprovalNotificationPorts, createXIdLinkRejectionNotificationPorts, createXIdLinkRejectionSnapshotPorts, createXIdLinkReviewAuthorityQuery, executeXIdLinkRejection, planXIdLinkRejection, resolveXIdLinkRequestAuthorizationCandidate, resolveXIdLinkReviewAuthorityReceipt } from "@flamenode/server-core/xid/linkRequestReview";
 
 // Exercise the actual shared plan and atomic audit implementation against the
 // migrated schema. These are deliberately synthetic outbox envelopes: payload
@@ -1089,6 +1089,77 @@ test("SA-091 actual candidate notification ports preserve DM preference, dedupe,
     } finally {
       sqlite.close();
     }
+  }
+});
+
+test("SA-090 approval notification candidate preserves deferred DM and forced channel", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const origin = "https://app.flamenode.example";
+    const ports = createXIdLinkApprovalNotificationPorts(db, { siteUrl: origin }, "u_admin");
+    await assert.rejects(ports.loadChannel(), /snapshot unavailable/);
+    const start = d1.stats.reads;
+    const dmInput = { recipientUserId: "u_other", type: "x_id_approved",
+      template: { xUserId: "candidate", requestId: "notice" }, dedupeKey: "xid_approved:notice" };
+    const dm = await ports.buildDm(dmInput);
+    assert.ok(dm?.statement);
+    const channel = await ports.loadChannel();
+    const requester = await channel.resolveActor("u_other");
+    const operator = await channel.resolveActor("u_admin");
+    const input = { target: "account", threadXId: "candidate", actorUserId: "u_admin",
+      template: { requestId: "notice", requestType: "new_link", requestedXId: "candidate",
+        sourceXUserId: null, targetXUserId: null, requester, operator, approvedAt: 20 },
+      dedupeKey: "xid_approve_webhook:notice" };
+    await assert.rejects(channel.build({ ...input, actorUserId: "u_other" }), /actor mismatch/);
+    const ops = await channel.build(input);
+    assert.ok(ops?.statement);
+    assert.equal(d1.stats.reads - start, 1);
+    assert.equal(d1.stats.batches, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM notification_outbox").get().count, 0);
+    await db.batch([dm.statement, ops.statement]);
+    const rows = sqlite.prepare("SELECT * FROM notification_outbox ORDER BY delivery_route").all();
+    assert.equal(rows.length, 2);
+    const [opsRow, dmRow] = rows;
+    assert.equal(dmRow.type, "x_id_approved");
+    assert.equal(dmRow.recipient_user_id, "u_other");
+    assert.equal(dmRow.dedupe_key, dmInput.dedupeKey);
+    const dmPayload = JSON.parse(dmRow.payload_json);
+    assert.deepEqual(Object.keys(dmPayload), ["content", "url"]);
+    assert.equal(dmPayload.url, origin + "/dashboard/settings");
+    assert.ok(dmPayload.content.includes("申請いただいた X ID @\u200bcandidate の連携が承認されました。"));
+    assert.equal(opsRow.type, "discord_webhook");
+    assert.equal(opsRow.recipient_user_id, "u_admin");
+    assert.equal(opsRow.dedupe_key, input.dedupeKey);
+    const payload = JSON.parse(opsRow.payload_json);
+    assert.deepEqual(Object.keys(payload), ["content", "allowed_mentions", "url", "webhook_target", "thread_name"]);
+    assert.deepEqual(payload.allowed_mentions, { parse: [] });
+    assert.equal(payload.url, "/admin/x-link-requests");
+    assert.equal(payload.webhook_target, "account");
+    assert.equal(payload.thread_name, "[X ID承認] @candidate / @x_other");
+    assert.ok(payload.content.includes("結果: 承認"));
+    assert.ok(payload.content.includes(origin + payload.url));
+    assert.equal(await ports.buildDm(dmInput), null);
+    assert.ok((await (await ports.loadChannel()).build(input)).statement);
+    const alias = await ports.buildDm({ ...dmInput, type: "x_id_alias_approved",
+      template: { ...dmInput.template, requestId: "alias" }, dedupeKey: "xid_approved:alias" });
+    assert.ok(alias?.statement);
+    await db.batch([alias.statement]);
+    const aliasRow = sqlite.prepare("SELECT * FROM notification_outbox WHERE dedupe_key='xid_approved:alias'").get();
+    assert.equal(aliasRow.type, "x_id_alias_approved");
+    assert.ok(JSON.parse(aliasRow.payload_json).content.includes("追加申請いただいた X ID @\u200bcandidate が別名として承認されました。"));
+    sqlite.exec("UPDATE user SET is_notification_enabled=0, name='updated requester' WHERE id='u_other'");
+    assert.equal(await ports.buildDm({ ...dmInput, dedupeKey: "xid_approved:disabled" }), null);
+    const renewed = await ports.loadChannel();
+    assert.equal((await renewed.resolveActor("u_other")).discordName, "updated requester");
+    assert.equal((await channel.resolveActor("u_other")).discordName, requester.discordName);
+    assert.ok((await renewed.build(input)).statement);
+    assert.equal(d1.stats.reads - start, 4);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM notification_outbox").get().count, 3);
+  } finally {
+    sqlite.close();
   }
 });
 

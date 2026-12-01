@@ -1165,7 +1165,7 @@ type RejectionNotificationActorRow = NotificationActor & {
 
 function rejectionOutboxStatement(db: ServerCoreDb, input: {
   recipientUserId: string | null;
-  type: "x_id_rejected" | "discord_webhook";
+  type: "x_id_rejected" | "x_id_approved" | "x_id_alias_approved" | "discord_webhook";
   payloadJson: string;
   deliveryRoute: "dm" | "channel";
   dedupeKey: string | null;
@@ -1203,7 +1203,7 @@ export function createXIdLinkRejectionNotificationPorts(
 function loadRejectionNotificationActorRows(
   db: ServerCoreDb,
   actorUserId: string,
-  input: RejectionDmInput,
+  input: Pick<RejectionDmInput, "recipientUserId">,
   dedupeKey: string | null,
   candidate: string,
 ) {
@@ -1288,6 +1288,158 @@ function createRejectionNotificationPorts(
   };
 }
 
+
+/** SA-090 candidate-only approval notifications; no production route registration. */
+function approvalLinkDmPayload(args: XIdLinkApprovalDmInput["template"], origin: RejectionNotificationOrigin) {
+  const xLabel = escapeDiscordMention(`@${args.xUserId}`);
+  const settingsUrl = `X ID 設定を開く\n${rejectionNotificationUrl("/dashboard/settings", origin)}`;
+  const content = rejectionNotificationBlocks([
+    {
+      heading: "【FlameNode】X ID 連携が承認されました",
+      lines: [
+        `申請いただいた X ID ${xLabel} の連携が承認されました。`,
+        "この X ID 名義で作品投稿やイベント参加ができるようになります。",
+      ],
+    },
+    {
+      heading: "■ 次に行うこと",
+      lines: [
+        "ダッシュボードでアクティブな X ID を確認し、必要なら切り替えてください。",
+        settingsUrl,
+      ],
+    },
+    {
+      heading: "■ 参考",
+      lines: [`申請 ID: ${args.requestId}`],
+    },
+  ]);
+  return { content, url: rejectionNotificationUrl("/dashboard/settings", origin) };
+}
+
+function approvalAliasDmPayload(args: XIdLinkApprovalDmInput["template"], origin: RejectionNotificationOrigin) {
+  const xLabel = escapeDiscordMention(`@${args.xUserId}`);
+  const settingsUrl = `X ID 設定を開く\n${rejectionNotificationUrl("/dashboard/settings", origin)}`;
+  const content = rejectionNotificationBlocks([
+    {
+      heading: "【FlameNode】X ID 別名が承認されました",
+      lines: [
+        `追加申請いただいた X ID ${xLabel} が別名として承認されました。`,
+        "投稿時にアクティブ X ID として選択できるようになります。",
+      ],
+    },
+    {
+      heading: "■ 次に行うこと",
+      lines: [
+        "ダッシュボードの X ID 設定から、使用する名義を選び直してください。",
+        settingsUrl,
+      ],
+    },
+    {
+      heading: "■ 参考",
+      lines: [`申請 ID: ${args.requestId}`],
+    },
+  ]);
+  return { content, url: rejectionNotificationUrl("/dashboard/settings", origin) };
+}
+
+function approvalChannelPayload(args: XIdLinkApprovalChannelInput["template"], origin: RejectionNotificationOrigin) {
+  const content = rejectionNotificationBlocks([
+    {
+      heading: "【運営通知】X ID 申請を承認しました",
+      lines: [],
+    },
+    formatOpsActorSection(args.requester, "■ 申請者"),
+    formatOpsActorSection(args.operator, "■ 処理者"),
+    {
+      heading: "■ 処理内容",
+      lines: [
+        "申請種別: " + ({ new_link: "新規 X ID 連携", existing_link: "既存 X ID 連携", alias: "X ID 別名追加" })[args.requestType],
+        "申請 X ID: " + rejectionXLabel(args.requestedXId),
+        args.sourceXUserId ? "統合元 X ID: " + rejectionXLabel(args.sourceXUserId) : null,
+        args.targetXUserId ? "統合先 X ID: " + rejectionXLabel(args.targetXUserId) : null,
+        `結果: 承認`,
+        `申請 ID: ${escapeDiscordMention(args.requestId)}`,
+        `処理時刻（日本時間）: ${new Date(args.approvedAt * 1000).toLocaleString("ja-JP", {
+          timeZone: "Asia/Tokyo", year: "numeric", month: "numeric", day: "numeric",
+          hour: "2-digit", minute: "2-digit", hour12: false,
+        })}`,
+      ],
+    },
+    {
+      heading: "■ 確認",
+      lines: [`X ID 申請管理を開く\n${rejectionNotificationUrl("/admin/x-link-requests", origin)}`],
+    },
+  ]);
+  return { content, allowed_mentions: { parse: [] }, url: "/admin/x-link-requests" };
+}
+
+function approvalThreadName(xid: string, actor: NotificationActor | null) {
+  const id = actor?.activeXId?.trim();
+  const label = id ? `@${id}` : actor?.activeXName?.trim() || actor?.discordName?.trim() || actor?.userId || "不明";
+  return `[X ID承認] @${xid} / ${label}`;
+}
+
+/** Fresh actor/dedupe snapshot per attempt; writes stay deferred. */
+export function createXIdLinkApprovalNotificationPorts(
+  db: ServerCoreDb,
+  origin: RejectionNotificationOrigin,
+  actorUserId: string,
+): Pick<XIdLinkApprovalExecutionInput, "buildDm" | "loadChannel"> {
+  let snapshot: ReadonlyMap<string, RejectionNotificationActorRow> | null = null;
+  return {
+    buildDm: async (input) => {
+      snapshot = null;
+      const payload = input.type === "x_id_alias_approved"
+        ? approvalAliasDmPayload(input.template, origin)
+        : approvalLinkDmPayload(input.template, origin);
+      const payloadJson = JSON.stringify(payload);
+      if (new TextEncoder().encode(payloadJson).byteLength > 8 * 1024) {
+        throw new Error("通知 payload が不正です: payload が 8192 バイトを超えています");
+      }
+      if (payload.content.length > 2000) {
+        throw new Error("通知 payload が不正です: payload.content は 2000 文字以内にしてください");
+      }
+      const dedupeKey = input.dedupeKey.trim() || null;
+      const candidate = input.recipientUserId.trim();
+      const rows = await loadRejectionNotificationActorRows(db, actorUserId, input, dedupeKey, candidate);
+      snapshot = new Map(rows.map((row) => [row.userId, row]));
+      const recipient = snapshot.get(candidate);
+      if (!recipient || recipient.enabled === 0 || recipient.activeDedupe === 1) return null;
+      return rejectionOutboxStatement(db, {
+        recipientUserId: recipient.userId, type: input.type, payloadJson, deliveryRoute: "dm", dedupeKey,
+      });
+    },
+    loadChannel: async () => {
+      if (!snapshot) throw new Error("X ID approval notification snapshot unavailable");
+      const rows = snapshot;
+      return {
+        resolveActor: async (userId) => {
+          const row = rows.get(userId);
+          return row ? {
+            userId: row.userId, discordId: row.discordId, discordName: row.discordName,
+            activeXId: row.activeXId, activeXName: row.activeXName,
+          } : null;
+        },
+        build: async (input) => {
+          if (input.actorUserId !== actorUserId) throw new Error("X ID approval notification actor mismatch");
+          const payload = {
+            ...approvalChannelPayload(input.template, origin),
+            webhook_target: input.target,
+            thread_name: sanitizeDiscordThreadName(
+              approvalThreadName(input.threadXId, input.template.requester), `[通知] ${input.target}`,
+            ),
+          };
+          assertValidWebhookPayload("discord_webhook", payload);
+          return rejectionOutboxStatement(db, {
+            recipientUserId: rows.get(actorUserId.trim())?.userId ?? null,
+            type: "discord_webhook", payloadJson: JSON.stringify(payload),
+            deliveryRoute: "channel", dedupeKey: input.dedupeKey.trim() || null,
+          });
+        },
+      };
+    },
+  };
+}
 
 /** Explicit ECMAScript trim set, not SQLite's default ASCII-space-only trim. */
 const REJECTION_TRIM_CHARS = "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
