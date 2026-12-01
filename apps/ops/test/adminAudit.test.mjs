@@ -561,7 +561,7 @@ test("MIG-0733 U01: selected diffSummary is authoritative across table, timeline
     try {
       const document = dom.window.document;
       const itemFor = id => {
-        const link = document.querySelector('a[href="/admin/audit/" + id + '"]');
+        const link = document.querySelector('a[href="/admin/audit/' + id + '"]');
         assert.ok(link, view + " missing detail link " + id);
         return link.closest(view === "table" ? "tr" : "li");
       };
