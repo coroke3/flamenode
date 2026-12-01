@@ -19,7 +19,7 @@ import {
   type VideoPublicCacheKeyHost,
 } from "../visibility/videoTransition.ts";
 import { evaluateRestoreCapability } from "./capability.ts";
-import { asBatchRunnable, assertChanges, mutateWithAudit } from "./mutate.ts";
+import { asBatchRunnable, assertChanges, assertCondition, mutateWithAudit } from "./mutate.ts";
 import { getRestoreRegistration } from "./registry.ts";
 import { computeChangedKeys } from "./snapshot.ts";
 import {
@@ -726,6 +726,16 @@ export async function restoreAuditLog(
       mutationStatements: restoreStatements,
       expectedMutationChanges:
         restoreExpectedMutationChanges,
+      preMutationAssertions: [
+        db.run(assertCondition(sql`
+          EXISTS (
+            SELECT 1 FROM ${users}
+            WHERE ${users.id} = ${userId}
+              AND typeof(${users.role}) = 'text'
+              AND ${users.role} COLLATE BINARY = 'admin'
+          )
+        `)),
+      ],
       audits: [{
         table_name: log.table_name,
         target_id: log.target_id,

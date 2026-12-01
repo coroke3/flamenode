@@ -1568,4 +1568,53 @@ if (runTestWithTsx(import.meta.url)) {
       "never partially invalidate an over-budget target set");
     assert.ok(result.audit_restore_runs.every((row) => row.status !== "success"));
   });
+  test("SEC-719: audit restore rechecks site-admin authority in the final atomic batch", async () => {
+    const scenarios = [
+      ["event", {
+        arrange: arrangeEvent("evt-1", { beforePatch: { visibility_status: "private" } }),
+      }, "evt-1"],
+      ["video", {
+        setup: seedVideoWithEvents(),
+        arrange: arrangeVideo(videoPublicToPrivate),
+      }, "vid-1"],
+    ];
+    for (const [entity, spec, targetId] of scenarios) {
+      let roleAfterConcurrentChange = null;
+      const [, actual] = await runScenario("sec719_role_revoked_" + entity, {
+        ...spec,
+        hooks: {
+          beforeBatch(sqlite) {
+            sqlite.prepare('UPDATE "user" SET role=? WHERE id=?').run("user", "u-actor");
+            roleAfterConcurrentChange = sqlite.prepare(
+              'SELECT role FROM "user" WHERE id=?'
+            ).get("u-actor").role;
+          },
+        },
+      });
+      assert.equal(roleAfterConcurrentChange, "user",
+        entity + ": the concurrent revocation must be committed before the restore batch");
+      assert.equal(actual.outcome.returned?.ok, false,
+        entity + ": revoked admin must not complete a previously prepared restore");
+      assert.equal(actual.outcome.returned?.reason_code, "mutation_failed");
+      assert.equal(actual.audit_restore_runs.filter(row => row.status === "success").length, 0);
+      assert.equal(actual.audit_restore_runs.filter(row => row.status === "failed").length, 1);
+      assert.equal(actual.audit_logs.filter(row => row.operation === "RESTORE").length, 0,
+        entity + ": failed authority assertion must precede the restore audit insert");
+      const rows = entity === "event" ? actual.events : actual.videos;
+      assert.equal(rows.find(row => row.id === targetId)?.visibility_status, "private",
+        entity + ": the resource mutation must roll back");
+      assert.equal(actual.static_rebuild_queue.length, 0,
+        entity + ": no rebuild work may be published for a denied restore");
+      assert.equal(actual.public_visibility_fences.length, 0,
+        entity + ": precommitted R2 visibility fence must be compensated after D1 rejection");
+      assert.equal(actual.log.filter(entry => entry.op === "batch").length, 1,
+        entity + ": only the final atomic batch is attempted");
+      assert.ok(actual.log.some(entry => entry.op === "batch.rollback"),
+        entity + ": the final batch must roll back on the role assertion");
+      assert.equal(actual.log.filter(entry => entry.op === "cache.delete").length, 0,
+        entity + ": cache invalidation must not run for a denied restore");
+    }
+  });
+
+
 }
