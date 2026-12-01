@@ -180,7 +180,7 @@ test("MIG-0603: joined approved-X lookup matches CURRENT ECMAScript trimming and
       ok: false, message: "このイベントの作品審査権限がありません。",
     };
     const setManagerLink = sqlite.prepare(
-      'UPDATE x_user_account_links SET x_user_id = ? WHERE auth_user_id = "u_mgr"',
+      "UPDATE x_user_account_links SET x_user_id = ? WHERE auth_user_id = 'u_mgr'",
     );
     const trimCharacters = [
       "\u0009", "\u000A", "\u000B", "\u000C", "\u000D", "\u0020",
@@ -264,7 +264,7 @@ test("MIG-0603: joined approved-X lookup matches CURRENT ECMAScript trimming and
           id: raw, x_name: "Whitespace-only legacy X " + i, approval_status: "approved",
         });
         sqlite.prepare(
-          'UPDATE x_user_account_links SET x_user_id = ? WHERE auth_user_id = "u_plain"',
+          "UPDATE x_user_account_links SET x_user_id = ? WHERE auth_user_id = 'u_plain'",
         ).run(raw);
       }
       assert.equal(
@@ -1423,7 +1423,7 @@ test("MIG-0603: atomic manage grant matches CURRENT Unicode trim and rejects a r
       id: padded, x_name: "Legacy padded manager", approval_status: "approved",
     });
     sqlite.prepare(
-      'UPDATE x_user_account_links SET x_user_id = ? WHERE auth_user_id = "u_mgr"',
+      "UPDATE x_user_account_links SET x_user_id = ? WHERE auth_user_id = 'u_mgr'",
     ).run(padded);
 
     assert.equal(await canEditEvent(db, manager, "evA", "video.status"), true);
@@ -1461,7 +1461,7 @@ test("MIG-0603: atomic manage grant matches CURRENT Unicode trim and rejects a r
     // The actor's approved X link is revoked after preload. The stale snapshot
     // must not authorize the commit-time grant fence or any later side effect.
     sqlite.exec("UPDATE videos SET visibility_status='pending' WHERE id='v1'");
-    sqlite.exec('DELETE FROM x_user_account_links WHERE auth_user_id = "u_mgr"');
+    sqlite.exec("DELETE FROM x_user_account_links WHERE auth_user_id = 'u_mgr'");
     assert.equal(await canEditEvent(db, manager, "evA", "video.status"), false);
     const preflightStart = d1.stats.statements;
     assert.deepEqual(await checkManageVideoStatusAccess(db, manager, "evA", "v1"), denyPermission);
