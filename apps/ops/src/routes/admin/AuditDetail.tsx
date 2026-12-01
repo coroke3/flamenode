@@ -194,7 +194,9 @@ export function AuditDiffDetail({before,after}:{
   const parsed=React.useMemo(()=>parseAuditChanges(before,after),[before,after]);
   if(parsed.valid&&parsed.changes.length===0)return null;
   return <div>
-    <button type="button" className="fn-btn fn-btn-ghost" aria-expanded={showDiff}
+    <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm"
+      style={{marginLeft:6,padding:"0 6px",height:22,fontSize:11}}
+      aria-expanded={showDiff}
       onClick={()=>setShowDiff(value=>!value)}>{showDiff?"閉じる":"差分"}</button>
     {showDiff&&<div role="region" aria-label="変更差分">
       <AuditDiffGrid before={before} after={after}/>

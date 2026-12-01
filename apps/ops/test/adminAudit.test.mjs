@@ -1009,6 +1009,12 @@ test("MIG-0733: diff displays field labels, added/removed/changed and malformed 
   }));
   assert.match(html,/作品タイトル/);assert.match(html,/変更/);
   assert.match(html,/old/);assert.match(html,/new/);
+  const important=renderToStaticMarkup(React.createElement(AuditDiffGrid,{
+    before:'{"visibility_status":"private"}',after:'{"visibility_status":"public"}',
+  }));
+  assert.match(important,/background:color-mix/,"important CURRENT keys retain their warning tint");
+  assert.match(important,/<small style="[^"]*font-family:monospace[^"]*">visibility_status<\/small>/,
+    "the canonical key is shown as a muted monospace secondary label");
 });
 
 test("MIG-0733 U02: detail JSON and diff affordances match CURRENT for empty and malformed payloads",()=>{
@@ -1027,6 +1033,11 @@ test("MIG-0733 U02: detail JSON and diff affordances match CURRENT for empty and
     before:"{bad}",after:"{}",inverse:null,changedKeys:[],
   }));
   assert.match(malformed,/差分/,"malformed JSON retains the diagnostic affordance");
+  const compactControl=renderToStaticMarkup(React.createElement(AuditDiffDetail,{
+    before:'{"a":1}',after:'{"a":2}',
+  }));
+  assert.match(compactControl,/fn-btn fn-btn-ghost fn-btn-sm/,"diff control matches CURRENT compact button sizing");
+  assert.match(compactControl,/height:22px/);
   const emptyInverse=renderToStaticMarkup(React.createElement(AuditDiffDetail,{
     before:'{"title":"old"}',after:'{"title":"new"}',inverse:"",changedKeys:["title"],
   }));

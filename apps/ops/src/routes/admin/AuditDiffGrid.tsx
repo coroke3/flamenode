@@ -52,7 +52,9 @@ export function AuditDiffGrid({before,after}:{before:string|null;after:string|nu
     <table className="fn-table" aria-label="変更差分">
       <thead><tr><th>項目</th><th>種別</th><th>変更前</th><th>変更後</th></tr></thead>
       <tbody>{result.changes.map(c=><tr key={c.key}>
-        <th scope="row">{c.label}{c.label!==c.key&&<small> ({c.key})</small>}</th>
+        <th scope="row" style={c.important?{background:"color-mix(in srgb, var(--accent-warning) 10%, transparent)"}:undefined}>
+          {c.label}{c.label!==c.key&&<small style={{display:"block",fontFamily:"monospace",fontSize:10,color:"var(--text-muted)"}}>{c.key}</small>}
+        </th>
         <td><span className={"fn-badge "+(c.important?"fn-badge-warning":"fn-badge-soft")}>{labels[c.kind]}</span></td>
         <td><code>{c.before}</code></td><td><code>{c.after}</code></td>
       </tr>)}</tbody>
