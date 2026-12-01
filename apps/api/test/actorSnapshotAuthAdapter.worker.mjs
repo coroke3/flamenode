@@ -6,7 +6,7 @@ import { buildUnmountedAuthConfig, linkDiscordAccountAtomically } from "../src/a
 import { Hono } from "hono";
 import { createXidRoutes } from "../src/routes/xid/index.ts";
 import { evaluateCostGuardCore } from "@flamenode/domain/admin";
-import { evaluateCostGuardSnapshot, loadCostGuardSettingsRow } from "../src/middleware/costGuard.ts";
+import { COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL, evaluateCostGuardSnapshot, loadCostGuardSettingsRow } from "../src/middleware/costGuard.ts";
 import { loadTosState } from "../src/middleware/writeOrigin.ts";
 const u04arLinkAudit = sqliteTable("u04ar_link_audit", {
   id: text("id").primaryKey(),
@@ -497,6 +497,128 @@ async function probeCostGuardNul(db) {
   return decisions;
 }
 
+// Test-only provider diagnostic: the candidate is injected only into the
+// two existing SELECTs. Do not adopt a runtime BLOB compaction from this receipt.
+async function probeCostGuardExpiryBlob(db) {
+  const feature = "admin_announcement_broadcast";
+  const now = 1760000000;
+  const allow = JSON.stringify([feature]);
+  const other = JSON.stringify(["reserve_slot"]);
+  const fixtures = [
+    ["null", "NULL", "null", 0],
+    ["expired integer", "1760000000", "integer", null],
+    ["future integer", "1760000001", "integer", null],
+    ["empty BLOB", "X''", "blob", 0],
+    ["zero byte", "X'00'", "blob", 1],
+    ["one byte", "X'01'", "blob", 1],
+    ["255 byte", "X'FF'", "blob", 1],
+    ["ASCII decimal", "X'3132'", "blob", 2],
+    ["ASCII exponent", "X'316539'", "blob", 3],
+    ["ASCII Infinity", "X'496E66696E697479'", "blob", 8],
+    ["ASCII future", "X'31373630303030303031'", "blob", 10],
+    ["ASCII radix", "X'30786666'", "blob", 4],
+    ["malformed bytes", "X'00FF80'", "blob", 3],
+    ["large numeric bytes", "CAST(replace(hex(zeroblob(4097)),'0','9') AS BLOB)", "blob", 8194],
+    ["large zero BLOB", "zeroblob(180000)", "blob", 180000],
+  ];
+  const col = 's."cost_guard_exception_until"';
+  const original = COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL;
+  const candidate = "CASE WHEN typeof("+col+")='blob' AND length("+col+")>1 THEN '!' ELSE ("+original+") END";
+  // Evaluate all of these decision contexts using each actually returned expiry
+  // value; the contexts themselves are synthetic evaluator inputs, not extra
+  // mounted requests. Include strict greater-than and exception-first behavior.
+  const contexts = [
+    ["maintenance match @0", "maintenance", null, allow, 0],
+    ["maintenance match @1", "maintenance", null, allow, 1],
+    ["maintenance match @254", "maintenance", null, allow, 254],
+    ["maintenance match @255", "maintenance", null, allow, 255],
+    ["maintenance match @epoch", "maintenance", null, allow, now],
+    ["normal disabled match @epoch", "normal", allow, allow, now],
+    ["normal unrelated disabled @epoch", "normal", other, allow, now],
+    ["maintenance unrelated @epoch", "maintenance", null, other, now],
+    ["normal malformed exception @epoch", "normal", null, "!", now],
+  ];
+  function describe(value) {
+    if (value === null) return {kind:"null",size:0};
+    if (typeof value === "string") return {kind:"string",size:new TextEncoder().encode(value).byteLength,marker:value==="!"};
+    if (Array.isArray(value)) return {kind:"array",size:value.length};
+    if (ArrayBuffer.isView(value)) return {kind:value.constructor.name,size:value.byteLength};
+    return {kind:typeof value,size:null};
+  }
+  async function observe(kind, read, compact) {
+    let prepares=0, reads=0, rewrites=0, stage="prepare";
+    const wrapped = {prepare(sql) {
+      prepares++;
+      if (compact) {
+        if (sql.split(original).length!==2) throw new Error("COSTGUARD_EXPIRY_REWRITE_ANCHOR");
+        sql=sql.replace(original,candidate);
+        rewrites++;
+      }
+      stage="prepare";
+      const stmt=db.prepare(sql);
+      return {bind(...args) {
+        stage="bind";
+        const bound=stmt.bind(...args);
+        return {async first() {
+          reads++;
+          stage="first";
+          const result=await bound.first();
+          stage="after-first";
+          return result;
+        }};
+      }};
+    }};
+    let row;
+    try { row=await read(wrapped); }
+    catch {
+      return {kind,prepares,reads,rewrites,failedAt:stage,decoded:null,decisions:null};
+    }
+    if (!row) throw new Error("COSTGUARD_EXPIRY_MISSING_FIXTURE_ROW");
+    const decoded=describe(row.cost_guard_exception_until);
+    const decisions=contexts.map(([label,mode,disabled,exception,at])=>{
+      const input={...row,operation_mode:mode,disabled_features_json:disabled,cost_guard_exception_features_json:exception};
+      if (kind==="legacy") {
+        const d=evaluateCostGuardCore({feature,now:at,operationMode:mode,disabledFeaturesJson:disabled,
+          exceptionUntil:input.cost_guard_exception_until,exceptionFeaturesJson:exception});
+        return [label,d.blocked?(d.reason==="mode"?"maintenance_mode":"cost_guard_blocked"):null];
+      }
+      return [label,evaluateCostGuardSnapshot({row:input},feature,at).denied];
+    });
+    return {kind,prepares,reads,rewrites,failedAt:null,decoded,decisions};
+  }
+  const rawRead = adapter=>adapter.prepare(
+    "SELECT operation_mode,disabled_features_json,cost_guard_exception_until,cost_guard_exception_features_json FROM system_settings WHERE id=? LIMIT 1"
+  ).bind("default").first();
+  const joinedRead = async adapter=>(await loadTosState(adapter,"u04ar-active-x-user",undefined,true))?.cost_guard_settings;
+  const sameOutcome = (a,b)=>a.failedAt===b.failedAt && JSON.stringify(a.decisions)===JSON.stringify(b.decisions);
+  const results=[];
+  try {
+    for (const [label,literal,storage,bytes] of fixtures) {
+      await run(db,"UPDATE system_settings SET operation_mode='maintenance',disabled_features_json=NULL,cost_guard_exception_features_json=?,cost_guard_exception_until="+literal+" WHERE id='default'",[allow]);
+      const checkSql="SELECT typeof(cost_guard_exception_until) AS kind,length(CAST(cost_guard_exception_until AS BLOB)) AS bytes,CASE WHEN cost_guard_exception_until IS ("+literal+") THEN 1 ELSE 0 END AS exact FROM system_settings WHERE id='default'";
+      const before=await one(db,checkSql);
+      if (!before||before.kind!==storage||before.exact!==1||(storage==="blob"&&before.bytes!==bytes)) throw new Error("COSTGUARD_EXPIRY_STORAGE:"+label);
+      const legacy=await observe("legacy",rawRead,false);
+      const joined=await observe("joined",joinedRead,false);
+      const standalone=await observe("standalone",loadCostGuardSettingsRow,false);
+      const proposedJoined=await observe("proposedJoined",joinedRead,true);
+      const proposedStandalone=await observe("proposedStandalone",loadCostGuardSettingsRow,true);
+      const after=await one(db,checkSql);
+      const storageUnchanged=JSON.stringify(before)===JSON.stringify(after);
+      const multi=storage==="blob"&&bytes>1;
+      const marker=(r)=>r.failedAt===null&&r.decoded.kind==="string"&&r.decoded.size===1&&r.decoded.marker===true;
+      results.push({label,storage,bytes,storageUnchanged,multi,
+        observations:[legacy,joined,standalone,proposedJoined,proposedStandalone],
+        existingParity:sameOutcome(legacy,joined)&&sameOutcome(legacy,standalone),
+        candidateParity:sameOutcome(legacy,proposedJoined)&&sameOutcome(legacy,proposedStandalone),
+        candidateMarker:multi?marker(proposedJoined)&&marker(proposedStandalone):null});
+    }
+  } finally {
+    await run(db,"UPDATE system_settings SET operation_mode='normal',disabled_features_json=NULL,cost_guard_exception_until=NULL,cost_guard_exception_features_json=NULL WHERE id='default'");
+  }
+  return results;
+}
+
 async function probe(db) {
   await initialize(db);
   const config = buildUnmountedAuthConfig({
@@ -563,6 +685,7 @@ async function probe(db) {
   const discordLink = await probeDiscordLink(db);
   const activeX = await probeActiveX(db);
   const costGuardNul = await probeCostGuardNul(db);
+  const costGuardExpiryBlob = await probeCostGuardExpiryBlob(db);
   return {
     actualAuthJsAdapterFactory: true,
     adapterVersion: "1.11.3",
@@ -587,6 +710,7 @@ async function probe(db) {
     discordLink,
     activeX,
     costGuardNul,
+    costGuardExpiryBlob,
     productionRowsScanned: 0,
   };
 }

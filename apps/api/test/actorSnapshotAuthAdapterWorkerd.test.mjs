@@ -232,6 +232,36 @@ test("U04AR/U04AS/U04AT/U04AU: actual Auth.js adapter, Discord-link and Hono Act
       assert.equal(receipt.standaloneDenied, compactDenied, label);
     }
     console.log("MIG_0689_COSTGUARD_NUL_WORKERD", JSON.stringify(body.costGuardNul));
+    const expiryLabels = ["null","expired integer","future integer","empty BLOB","zero byte","one byte","255 byte",
+      "ASCII decimal","ASCII exponent","ASCII Infinity","ASCII future","ASCII radix","malformed bytes","large numeric bytes","large zero BLOB"];
+    const expiry = body.costGuardExpiryBlob;
+    assert.deepEqual(expiry.map(row=>row.label),expiryLabels);
+    for (const row of expiry) {
+      assert.equal(row.storageUnchanged,true,row.label);
+      assert.deepEqual(row.observations.map(r=>r.kind),["legacy","joined","standalone","proposedJoined","proposedStandalone"],row.label);
+      for (const [i,obs] of row.observations.entries()) {
+        assert.equal(obs.prepares,1,row.label);
+        assert.equal(obs.rewrites,i>=3?1:0,row.label);
+        assert.ok(obs.reads===1 || (obs.reads===0&&["prepare","bind"].includes(obs.failedAt)),row.label);
+        if (obs.failedAt===null) assert.equal(obs.decisions.length,9,row.label);
+        else assert.ok(["prepare","bind","first","after-first"].includes(obs.failedAt),row.label);
+      }
+      if (row.multi) {
+        for (const obs of row.observations.slice(3)) {
+          if (obs.failedAt===null) assert.deepEqual(obs.decoded,{kind:"string",size:1,marker:true},row.label);
+        }
+      }
+      // Healthy controls are strict. Anomalous decoder/failure differences
+      // are recorded as adoption blockers, not silently counted as parity.
+      if (["null","expired integer","future integer"].includes(row.label)) {
+        assert.equal(row.existingParity,true,row.label);
+        assert.equal(row.candidateParity,true,row.label);
+        assert.ok(row.observations.every(obs=>obs.failedAt===null),row.label);
+        const expected=row.label==="future integer"?null:"maintenance_mode";
+        assert.deepEqual(row.observations[0].decisions[4],["maintenance match @epoch",expected],row.label);
+      }
+    }
+    console.log("MIG_0689_COSTGUARD_EXPIRY_BLOB_WORKERD",JSON.stringify(expiry));
     assert.equal(body.productionRowsScanned, 0);
   } finally {
     await stopTree(child);
