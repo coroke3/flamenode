@@ -112,6 +112,21 @@ test("MIG-0722 U02a: safe read-only slot table renders CURRENT holder fields, st
   for (const status of ["constructor", "__proto__", "unknown"]) assert.equal(slotStatusLabel(status), "不明");
   assert.equal(slotStatusLabel("reserved"), "確保済");
   assert.equal(slotTimeLabel(slot("a", { slot_label: "No. 1" })), "No. 1");
+
+  assert.equal(slotTimeLabel(slot("zero", {
+    start_time: 0, slot_label: "No. zero",
+  })), "No. zero", "CURRENT treats zero as an untimed slot and preserves its label");
+  assert.notEqual(slotTimeLabel(slot("negative", {
+    start_time: -1, slot_label: "legacy label",
+  })), "legacy label", "nonzero negative timestamps remain formatted like CURRENT");
+  const zeroTimeMarkup = render(React.createElement(SlotList, {
+    eventId: "ev id",
+    slots: [slot("zero", { start_time: 0, slot_label: "No. zero" })],
+    partGapMinutes: 15, parts: [],
+  }));
+  assert.equal(JSDOM.fragment(zeroTimeMarkup)
+    .querySelector(".manage-slot-datetime-main")?.textContent, "No. zero");
+
   for (const seconds of [1e20, -1e20, Infinity, -Infinity, NaN]) {
     // Malformed API date values must not throw RangeError during render.
     assert.equal(slotTimeLabel(slot("bad", {

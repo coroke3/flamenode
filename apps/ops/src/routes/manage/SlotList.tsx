@@ -20,7 +20,8 @@ export function slotStatusLabel(value: string): string {
 }
 export function slotTimeLabel(row: ManageSlotRow): string {
   const fallback = row.slot_label ?? "—";
-  if (row.start_time === null || !Number.isFinite(row.start_time)) return fallback;
+  // CURRENT tests start_time by truthiness; zero is an untimed label, not Unix epoch.
+  if (!row.start_time || !Number.isFinite(row.start_time)) return fallback;
   // Zod's numeric wire schema does not bound database timestamps. Even a
   // finite seconds value may overflow Date's TimeClip range and throw in
   // Intl.DateTimeFormat, taking down the entire management screen.
