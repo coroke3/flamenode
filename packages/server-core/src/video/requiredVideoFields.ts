@@ -1167,7 +1167,7 @@ export type SlotSubmissionCompleteReadReceipt = {
   eventSelection: SlotSubmissionEventSelectionReceipt;
   video: {
     existing: SlotSubmissionVideoEventReceipt["existing"];
-    eventRows: SlotSubmissionEventConfig[];
+    eventRows: unknown[][];
     generalQuestionRows: unknown[][];
     stageQuestionRows: unknown[][];
     youtubeDuplicate: boolean;
@@ -1228,6 +1228,8 @@ export async function readSlotSubmissionCompleteReceipt(
     sql`v.${sql.identifier(column.name)}`,
   );
   const requestedJson = JSON.stringify(input.requestedEventIds);
+  // CURRENT treats an empty YouTube ID as no duplicate probe.
+  const submittedYoutubeId = input.submittedYoutubeId || null;
   const requestValue = input.isAdmin
     ? sql`trim(CAST(value AS TEXT))`
     : sql`CAST(value AS TEXT)`;
@@ -1470,9 +1472,9 @@ export async function readSlotSubmissionCompleteReceipt(
        FROM ${videos} AS v
        WHERE v.id = (SELECT video_id FROM anchor)
        LIMIT 1) AS existing_video_json,
-      CASE WHEN ${input.submittedYoutubeId} IS NULL THEN 0 ELSE EXISTS (
+      CASE WHEN ${submittedYoutubeId} IS NULL THEN 0 ELSE EXISTS (
         SELECT 1 FROM ${videos} candidate
-        WHERE candidate.youtube_video_id = ${input.submittedYoutubeId}
+        WHERE candidate.youtube_video_id = ${submittedYoutubeId}
           AND candidate.visibility_status <> 'voided'
           AND ((SELECT video_id FROM anchor) IS NULL
             OR candidate.id <> (SELECT video_id FROM anchor))
@@ -1569,34 +1571,28 @@ export async function readSlotSubmissionCompleteReceipt(
       custom_permission_keys_json: tuple[3] as string | null,
     };
   });
+  // Match readSlotSubmissionEventSelection's JS UTF-16 ordering exactly.
+  // compareSlotSelectionIds is deliberately reserved for SQLite BINARY CAS
+  // serialization; using it here changes retained-current-link order for
+  // supplementary-plane IDs versus BMP private-use IDs.
+  const compareReceiptIds = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
   const eventSelection: SlotSubmissionEventSelectionReceipt = {
-    current: current.sort(compareSlotSelectionIds),
-    eventPolicies: eventPolicies.sort((a, b) => compareSlotSelectionIds(a.id, b.id)),
+    current: current.sort(compareReceiptIds),
+    eventPolicies: eventPolicies.sort((a, b) => compareReceiptIds(a.id, b.id)),
     staffPolicies: staffPolicies.sort((a, b) =>
-      compareSlotSelectionIds(a.event_id, b.event_id) ||
-      compareSlotSelectionIds(a.x_user_id, b.x_user_id)
+      compareReceiptIds(a.event_id, b.event_id) ||
+      compareReceiptIds(a.x_user_id, b.x_user_id)
     ),
   };
 
+  // Candidate event configs are a superset of the eventual selected events.
+  // Keep them opaque here and validate only the selected IDs in
+  // decodeSlotSubmissionEventPolicyProjection(), preserving CURRENT's denial
+  // and parse precedence for an unselected/uneditable requested event.
   const eventRows = parseTuples(
     projection.event_config_rows_json,
     "slot_submission_video_event_receipt_invalid",
-  ).map((tuple) => {
-    if (tuple.length !== 5 || typeof tuple[0] !== "string" ||
-        typeof tuple[1] !== "string" ||
-        (tuple[2] !== null && typeof tuple[2] !== "string") ||
-        (tuple[3] !== null && !Number.isSafeInteger(tuple[3])) ||
-        (tuple[4] !== null && typeof tuple[4] !== "string")) {
-      throw new Error("slot_submission_video_event_receipt_invalid");
-    }
-    return {
-      id: tuple[0],
-      title: tuple[1],
-      parts_json: tuple[2] as string | null,
-      slot_part_gap_minutes: tuple[3] as number | null,
-      required_video_fields_json: tuple[4] as string | null,
-    } as SlotSubmissionEventConfig;
-  });
+  );
   const generalQuestionRows = parseTuples(
     projection.general_question_rows_json,
     "video_custom_question_projection_invalid",
@@ -1660,10 +1656,13 @@ export function resolveSlotSubmissionCompleteReceipt(
   );
   const ids = Array.from(new Set([receipt.slot.anchor.event_id, ...targetEventIds].filter(Boolean)));
   const expected = new Set(ids);
-  const eventById = new Map(receipt.video.eventRows.map((row) => [row.id, row]));
+  const eventById = new Map<string, unknown[]>();
+  for (const tuple of receipt.video.eventRows) {
+    if (typeof tuple[0] === "string") eventById.set(tuple[0], tuple);
+  }
   const eventTuples = ids.flatMap((id) => {
-    const row = eventById.get(id);
-    return row ? [[row.id, row.title, row.parts_json, row.slot_part_gap_minutes, row.required_video_fields_json]] : [];
+    const tuple = eventById.get(id);
+    return tuple ? [tuple] : [];
   });
   const eventPolicyJson = JSON.stringify(eventTuples);
   const eventsSnapshot = decodeSlotSubmissionEventPolicyProjection(eventPolicyJson, ids);

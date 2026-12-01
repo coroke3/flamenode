@@ -2132,7 +2132,17 @@ test("U03a SA-088: stage/general question policy changes fail the same audited b
         youtube_video_id: "dQw4w9WgXcQ", visibility_status: "private",
         created_at: 100, updated_at: 100,
       });
-      insert(w.sqlite, "video_events", { video_id: "v_slot", event_id: "ev_open" });
+      w.sqlite.prepare("UPDATE events SET allow_user_video_event_links=1 WHERE id='ev_open'").run();
+      // CURRENT sorts retained event links using JavaScript UTF-16 order,
+      // which differs from SQLite BINARY for supplementary vs BMP IDs.
+      for (const id of ["ev_\u{10000}", "ev_\uE000"]) {
+        insert(w.sqlite, "events", {
+          id, title: "Locked legacy event", visibility_status: "public",
+          allow_unslotted_posts: 0, allow_user_video_event_links: 0,
+          created_at: 100, updated_at: 100,
+        });
+        insert(w.sqlite, "video_events", { video_id: "v_slot", event_id: id });
+      }
       insert(w.sqlite, "slots", {
         id: "slot_submit", event_id: "ev_closed", reservation_group_id: "group_submit",
         reserved_by_user_id: "u_owner", x_user_id: "x_owner", reserved_x_id_snapshot: "x_owner",
@@ -2187,7 +2197,75 @@ test("U03a SA-088: stage/general question policy changes fail the same audited b
       assert.deepEqual(combined.eventSelection, selection.receipt);
       assert.deepEqual(resolved.targetEventIds, selection.targetEventIds);
       assert.deepEqual(resolved.videoEvent, videoEvent);
+
+      // Empty YouTube input is CURRENT's null/no-probe case.
+      const emptyYoutube = await readSlotSubmissionCompleteReceipt(db, {
+        ...input, submittedYoutubeId: "",
+      });
+      assert.ok(emptyYoutube);
+      assert.equal(emptyYoutube.video.youtubeDuplicate, false);
+      const emptyYoutubeResolved = resolveSlotSubmissionCompleteReceipt(emptyYoutube, {
+        requestedEventIds: input.requestedEventIds, isAdmin: input.isAdmin,
+      });
+      const emptyYoutubeOracle = await readSlotSubmissionVideoEventReceipt(db, {
+        event_id: slot.anchor.event_id, video_id: slot.anchor.video_id,
+      }, "", selection.targetEventIds);
+      assert.deepEqual(emptyYoutubeResolved.videoEvent, emptyYoutubeOracle);
+
+      // Missing anchor is a one-read null result, not a malformed partial receipt.
+      const missingReads = w.d1.stats.reads;
+      assert.equal(await readSlotSubmissionCompleteReceipt(db, {
+        ...input, slotId: "slot_missing",
+      }), null);
+      assert.equal(w.d1.stats.reads - missingReads, 1);
       assert.deepEqual(snapshotDb(w.sqlite), before);
+
+      // The group receipt preserves CURRENT's max+1 overflow sentinel.
+      const { MAX_SLOTS_PER_VIDEO } = await import("@flamenode/domain/slots/limits");
+      for (let index = 2; index <= MAX_SLOTS_PER_VIDEO; index++) {
+        insert(w.sqlite, "slots", {
+          id: "slot_overflow_" + index, event_id: "ev_closed",
+          reservation_group_id: "group_submit", reserved_by_user_id: "u_owner",
+          x_user_id: "x_owner", reserved_x_id_snapshot: "x_owner",
+          display_name: "Owner", status: "reserved", video_id: "v_slot",
+          start_time: 1000 + index * 100, sort_order: index + 1,
+          updated_at: 100, version: 1,
+        });
+      }
+      const overflowBefore = snapshotDb(w.sqlite);
+      const overflowReads = w.d1.stats.reads;
+      const overflow = await readSlotSubmissionCompleteReceipt(db, input);
+      assert.ok(overflow);
+      assert.equal(overflow.slot.group.kind, "overflow");
+      assert.equal(w.d1.stats.reads - overflowReads, 1);
+      assert.deepEqual(snapshotDb(w.sqlite), overflowBefore);
+
+      // An unselected event with malformed config must not preempt CURRENT's
+      // selection result or be parsed as if it were part of the target receipt.
+      w.sqlite.prepare("DELETE FROM video_events WHERE video_id='v_slot'").run();
+      insert(w.sqlite, "events", {
+        id: "ev_unselected", title: "Unselected malformed event",
+        visibility_status: "private", allow_unslotted_posts: 0,
+        allow_user_video_event_links: 0, created_at: 100, updated_at: 100,
+      });
+      w.sqlite.prepare("UPDATE events SET slot_part_gap_minutes='invalid' WHERE id='ev_unselected'").run();
+      const unselectedInput = { ...input, requestedEventIds: ["ev_unselected"], submittedYoutubeId: null };
+      const unselectedBefore = snapshotDb(w.sqlite);
+      const unselected = await readSlotSubmissionCompleteReceipt(db, unselectedInput);
+      assert.ok(unselected);
+      const unselectedResolved = resolveSlotSubmissionCompleteReceipt(unselected, {
+        requestedEventIds: unselectedInput.requestedEventIds, isAdmin: false,
+      });
+      const unselectedSelection = await readSlotSubmissionEventSelection(db, {
+        videoId: input.videoId, requested: unselectedInput.requestedEventIds,
+        anchorEventId: slot.anchor.event_id, isAdmin: false, approvedXIds: input.approvedXIds,
+      });
+      const unselectedVideoOracle = await readSlotSubmissionVideoEventReceipt(db, {
+        event_id: slot.anchor.event_id, video_id: slot.anchor.video_id,
+      }, null, unselectedSelection.targetEventIds);
+      assert.deepEqual(unselectedResolved.targetEventIds, unselectedSelection.targetEventIds);
+      assert.deepEqual(unselectedResolved.videoEvent, unselectedVideoOracle);
+      assert.deepEqual(snapshotDb(w.sqlite), unselectedBefore);
       assert.deepEqual(w.bucket.puts, []);
       assert.deepEqual(w.bucket.deletes, []);
     } finally {
