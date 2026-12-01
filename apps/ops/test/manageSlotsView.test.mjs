@@ -294,6 +294,50 @@ async function withSlotDom(callback) {
   }
 }
 
+
+test("MIG-0722 U02a: scalar status query matches CURRENT and repeated keys select all", async () => {
+  const labels = { all: "すべて", available: "空き", reserved: "確保済", submitted: "提出済" };
+  for (const [query, expected] of [
+    ["", "all"], ["?status=all", "all"], ["?status=unknown", "all"],
+    ["?status=", "all"], ["?status=available", "available"],
+    ["?status=reserved", "reserved"], ["?status=submitted", "submitted"],
+    ["?status=available&status=reserved", "all"],
+    ["?status=reserved&status=reserved", "all"],
+    ["?status=unknown&status=submitted", "all"],
+    ["?status=available&status=", "all"],
+    ["?status=reserved&other=1", "reserved"],
+  ]) {
+    await withSlotDom(async (dom, root) => {
+      const initial = data();
+      const response = {
+        ...initial, statusFilter: expected,
+        slots: expected === "all" ? initial.slots :
+          initial.slots.filter(row => row.status === expected),
+      };
+      const requests = [];
+      const fetchFn = async path => {
+        requests.push(path);
+        return new Response(JSON.stringify(response), {
+          status: 200, headers: { "content-type": "application/json" },
+        });
+      };
+      const view = React.createElement(MemoryRouter, {
+        initialEntries: ["/manage/events/ev%20id/slots" + query],
+      }, React.createElement(EventSlots, { eventId: "ev id", fetchFn }));
+      await React.act(async () => root.render(view));
+      const selected = () => dom.window.document.querySelector('.manage-slot-stat[aria-current="page"]');
+      for (let i = 0; i < 10 && !selected(); i++) {
+        await React.act(async () => { await new Promise(resolve => setImmediate(resolve)); });
+      }
+      assert.deepEqual(requests, [
+        "/api/manage/events/ev%20id/slots?status=" + expected + "&offset=0",
+      ], query);
+      assert.equal(selected()?.querySelector(".manage-slot-stat-label")?.textContent,
+        labels[expected], query);
+    });
+  }
+});
+
 test("MIG-0722 U02b-2: actual UI confirms before callback, cancels and blocks >3 selection", async () => {
   await withSlotDom(async (dom, root) => {
     const calls = [];

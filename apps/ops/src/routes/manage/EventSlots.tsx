@@ -90,7 +90,9 @@ export function EventSlots({ eventId, fetchFn, writeActions }: {
   eventId: string; fetchFn?: OpsFetch; writeActions?: SlotWriteActions;
 }): React.ReactElement {
   const [search] = useSearchParams();
-  const status = normalizeSlotFilter(search.get("status"));
+  // CURRENT accepts only a scalar status; repeated keys fall back to "all".
+  const statusValues = search.getAll("status");
+  const status = normalizeSlotFilter(statusValues.length === 1 ? statusValues[0] : null);
   const [request, setRequest] = React.useState<TaggedResult | null>(null);
   const { onGenerate, onClearAvailable, onAction, canManageSubmittedSlots } = writeActions ?? {};
   // Keep the current mutation receipt across a fresh authorized read, not across
