@@ -250,12 +250,12 @@ export async function validateEventStaffUniqueness(args: {
  * unrestricted (CURRENT semantics); operability separately requires an
  * approved canonical owner identity and an owner-role anchor.
  *
- * CURRENT compares provider-decoded X IDs exactly. The actual local
- * Workerd/D1 probe retains raw NUL and suffix bytes (unlike node:sqlite's
- * prefix decoder). Never turn a distinct legacy identity into owner authority
- * by stripping a NUL suffix. Keep the canonical owner and its anchor on exact
- * TEXT equality; the separate self-confirmation/final self-link fence remains
- * unchanged. Remote-provider and other malformed identity parity stay gated.
+ * CURRENT compares provider-decoded X IDs exactly. Workerd/D1 preserves
+ * full round-trippable NUL-containing TEXT values. Keep the canonical owner,
+ * owner-role anchor and actor link on exact BINARY identity; never strip a NUL
+ * suffix, but do not reject an exact full-value NUL identity either. The
+ * separate self-confirmation/final self-link fence remains unchanged.
+ * Remote-provider and non-round-trippable malformed identity parity stay gated.
  */
 function actorMayAssignOwnerSql(args: {
   eventId: string;
@@ -269,16 +269,13 @@ function actorMayAssignOwnerSql(args: {
     WHERE actor_owner.event_id = ${args.eventId}
       AND actor_owner.permission_preset = 'owner'
       AND typeof(actor_owner.x_user_id) = 'text'
-      AND instr(actor_owner.x_user_id, char(0)) = 0
       AND typeof(actor_xu.id) = 'text'
-      AND instr(actor_xu.id, char(0)) = 0
       AND actor_xu.approval_status = 'approved'
       AND EXISTS (
         SELECT 1
         FROM x_user_account_links AS operable_owner_link
         WHERE operable_owner_link.x_user_id COLLATE BINARY = actor_xu.id COLLATE BINARY
           AND typeof(operable_owner_link.x_user_id) = 'text'
-          AND instr(operable_owner_link.x_user_id, char(0)) = 0
           AND typeof(operable_owner_link.link_role) = 'text'
           AND operable_owner_link.link_role = 'owner'
       )
@@ -289,11 +286,9 @@ function actorMayAssignOwnerSql(args: {
           ON linked_actor_xu.id COLLATE BINARY = actor_link.x_user_id COLLATE BINARY
         WHERE actor_link.auth_user_id COLLATE BINARY = ${args.actorUserId} COLLATE BINARY
           AND typeof(actor_link.auth_user_id) = 'text'
-          AND instr(actor_link.auth_user_id, char(0)) = 0
           AND typeof(actor_link.x_user_id) = 'text'
           AND typeof(linked_actor_xu.id) = 'text'
           AND linked_actor_xu.approval_status = 'approved'
-          AND instr(actor_link.x_user_id, char(0)) = 0
           AND CAST(actor_link.x_user_id AS BLOB) = CAST(actor_owner.x_user_id AS BLOB)
       )
   )`;
