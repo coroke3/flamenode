@@ -128,16 +128,11 @@ function markCircuitClosed(nowMs: number): void {
   openRepair = null;
 }
 
-async function waitForKvWriteSlot(key: string): Promise<void> {
-  while (true) {
-    observeKvWriteClock(Date.now());
-    const nowMs = performance.now();
-    observeKvWriteMonotonicClock(nowMs);
-    const elapsed = nowMs - getLastKvWriteAttemptAt(key);
-    const remaining = DEGRADED_CIRCUIT_KV_WRITE_INTERVAL_MS - elapsed;
-    if (remaining <= 0) return;
-    await new Promise<void>((resolve) => setTimeout(resolve, remaining));
-  }
+function hasKvWriteSlot(key: string): boolean {
+  observeKvWriteClock(Date.now());
+  const nowMs = performance.now();
+  observeKvWriteMonotonicClock(nowMs);
+  return nowMs - getLastKvWriteAttemptAt(key) >= DEGRADED_CIRCUIT_KV_WRITE_INTERVAL_MS;
 }
 
 async function putOpenMarkerIfNeeded(
@@ -181,7 +176,9 @@ async function putOpenMarkerIfNeeded(
     return null;
   }
 
-  await waitForKvWriteSlot(key);
+  if (!hasKvWriteSlot(key)) {
+    throw new Error("degraded circuit KV write slot unavailable");
+  }
   if (Date.now() >= expiresAt || revision !== circuitRevision) {
     throw new Error("degraded circuit repair expired");
   }
@@ -240,7 +237,9 @@ async function persistMissCounter(
 ): Promise<number> {
   const missKey = degradedCircuitMissKey(bucket);
   const nextCount = parseCount(await kv.get(missKey)) + pending;
-  await waitForKvWriteSlot(missKey);
+  if (!hasKvWriteSlot(missKey)) {
+    throw new Error("degraded circuit KV write slot unavailable");
+  }
   // An elapsed minute has no role in the current admission window. Do not
   // start a historical counter write just to replay an expired observation.
   if (currentDegradedCircuitMinuteBucket(Date.now()) !== bucket) {
@@ -710,9 +709,11 @@ async function closeCircuitIfReady(
 
     const openKey = degradedCircuitOpenKey();
     const closeRevision = circuitRevision;
-    await waitForKvWriteSlot(openKey);
-    // The old OPEN may expire while waiting for the write slot. Do not
-    // delete a marker on behalf of a superseded local transition.
+    // A close is a two-key transition. If either per-key slot is unavailable,
+    // keep OPEN intact and retry on a later request rather than partially closing.
+    if (!hasKvWriteSlot(openKey) || !hasKvWriteSlot(streakKey)) return;
+    // The old OPEN may expire after the probe. Do not delete a marker on
+    // behalf of a superseded local transition.
     if (closeRevision !== circuitRevision || missRevisionAtStart !== recoveryMissRevision ||
       Date.now() >= localCircuitState.openUntil) return;
     noteKvWriteAttempt(openKey);
@@ -725,7 +726,6 @@ async function closeCircuitIfReady(
     }
     // Acknowledged close is final locally even if diagnostic cleanup fails.
     markCircuitClosed(now);
-    await waitForKvWriteSlot(streakKey);
     noteKvWriteAttempt(streakKey);
     await kv.delete(streakKey);
     console.warn(

@@ -59,5 +59,8 @@ test("KV write-slot history uses monotonic pacing and rejects clock rollback", (
   assert.ok(source.includes('if (!Number.isFinite(nowMs) || nowMs < lastObservedKvWriteClockAt)'));
   assert.ok(source.includes('if (!Number.isFinite(nowMs) || nowMs < lastObservedKvWriteMonotonicAt)'));
   assert.ok(source.includes("lastKvWriteAttemptAt.size >= MAX_TRACKED_KV_WRITE_KEYS"));
+  assert.ok(source.includes("function hasKvWriteSlot(key: string): boolean"));
+  assert.ok(source.includes("return nowMs - getLastKvWriteAttemptAt(key) >= DEGRADED_CIRCUIT_KV_WRITE_INTERVAL_MS;"));
+  assert.doesNotMatch(source, /waitForKvWriteSlot|setTimeout\s*\(/);
   assert.doesNotMatch(source, /lastMissWriteKey/);
 });

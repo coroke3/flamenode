@@ -21,9 +21,13 @@ function runtime(getOperationModeKv, Date, setTimeout, console, performance) {
       slotWrite: async key => {
         const kv = getOperationModeKv();
         if (!kv) throw new Error("test KV unavailable");
-        await waitForKvWriteSlot(key);
+        if (!hasKvWriteSlot(key)) return false;
         noteKvWriteAttempt(key);
         await kv.put(key, "slot");
+        return true;
+      },
+      fireTimer: async () => {
+        await new Promise(resolve => setTimeout(resolve, 1000));
       },
       reset: resetDegradedCircuitBookkeepingForTests,
       seed: s => { missAccumulator = s; },
@@ -114,12 +118,7 @@ function createFixture(runtime, { initial = 19, fault = null, badLogger = false 
     },
   };
   const api = runtime(() => kv, { now: () => now },
-    (resolve, ms) => {
-      const finish = () => { now += ms; monotonicNow += ms; resolve(); };
-      if (gate && gatedOp === "wait" && gatedKey === openKey) {
-        void pauseIfSelected("wait", openKey).then(finish);
-      } else finish();
-    }, {
+    (resolve, ms) => { now += ms; monotonicNow += ms; resolve(); }, {
       warn(message) { warnings.push(JSON.parse(message)); if (badLogger) throw new Error("logger"); },
     }, { now: () => monotonicNow });
   return { ...api, values, writes, warnings, writeTimes, writeMonotonicTimes, rateViolations, reads, openKey, hitKey, missKey,
@@ -301,14 +300,96 @@ function registerTests(test, equal, runtime) {
   test("SEC-798: a forward wall-clock jump cannot bypass the per-key KV interval", async () => {
     const f = make({initial:0});
     f.tick(-59000); // wall clock 1000; monotonic clock starts at zero
-    await f.slotWrite("slot:A");
+    equal(await f.slotWrite("slot:A"), true);
     f.jump(5000); // wall clock jumps forward; no real time has elapsed
-    await f.slotWrite("slot:A");
+    equal(await f.slotWrite("slot:A"), false,
+      "a forward wall-clock jump does not make a frozen monotonic slot available");
+    equal(f.writeMonotonicTimes.filter(x => x[1] === "slot:A").length, 1);
+    f.tick(1000); // a later request observes an advanced Worker clock
+    equal(await f.slotWrite("slot:A"), true);
     const writes = f.writeMonotonicTimes.filter(x => x[1] === "slot:A");
     equal(writes.length, 2);
     equal(writes[1][3] - writes[0][3], 1000,
-      "the second write waits for a full monotonic second despite the wall-clock jump");
+      "the next write is admitted only after a full monotonic second");
     equal(f.rateViolations.length, 0);
+  });
+
+  test("SEC-798: a fired timer with frozen Worker clocks defers the actual miss-counter write", async () => {
+    let wall = 60000, monotonic = 0, timerCalls = 0;
+    const missKey = "public:degraded_circuit:miss:1";
+    const values = new Map();
+    const writes = [];
+    const kv = {
+      async get(key) { return values.get(key) ?? null; },
+      async put(key, value) { writes.push(["put", key, value]); values.set(key, value); },
+      async delete(key) { writes.push(["delete", key]); values.delete(key); },
+    };
+    const api = runtime(
+      () => kv,
+      { now: () => wall },
+      resolve => {
+        timerCalls += 1;
+        if (timerCalls > 1) throw new Error("unexpected KV slot polling timer");
+        resolve();
+      },
+      { warn() {} },
+      { now: () => monotonic },
+    );
+    equal(await api.slotWrite(missKey), true);
+    await api.fireTimer();
+    equal(wall, 60000);
+    equal(monotonic, 0);
+    api.seed({bucket:1,observed:0,pending:0,lastFlushAt:-Infinity});
+    await api.miss(wall);
+    equal(api.snapshot().pending, 1, "an unavailable counter slot requeues the unacknowledged miss");
+    equal(values.get(missKey), "slot");
+    equal(writes.filter(x => x[1] === missKey).length, 1);
+    equal(timerCalls, 1, "the actual miss path does not poll after the timer fires");
+    wall += 5000;
+    monotonic += 5000;
+    await api.miss(wall);
+    equal(values.get(missKey), "2", "a later request persists the retained misses");
+    equal(api.snapshot().pending, 0);
+    equal(writes.filter(x => x[1] === missKey).length, 2);
+    equal(timerCalls, 1);
+  });
+
+  test("SEC-798: unavailable OPEN marker slot preserves the repair stage", async () => {
+    const f = make({initial:19});
+    equal(await f.slotWrite(f.openKey), true);
+    await f.miss(f.now());
+    equal(f.values.get(f.missKey), "20");
+    equal(f.snapshot().open, true);
+    equal(f.snapshot().stage, "marker");
+    equal(f.values.get(f.openKey), "slot");
+    equal(f.writes.filter(x => x[0] === "put" && x[1] === f.openKey).length, 1);
+    f.tick(1000);
+    await f.miss(f.now());
+    equal(f.values.get(f.openKey), "1");
+    equal(f.snapshot().stage, null);
+    equal(f.snapshot().open, true);
+    equal(f.values.has(f.hitKey), false);
+    equal(f.rateViolations.length, 0);
+  });
+
+  test("SEC-798: close remains OPEN until both per-key delete slots are available", async () => {
+    for (const blocked of ["open", "streak"]) {
+      const f = make();
+      equal(await f.slotWrite(blocked === "open" ? f.openKey : f.hitKey), true);
+      f.replaceRemoteMarker(true);
+      equal(await f.isOpen(), true);
+      await f.hit(); await f.hit(); await f.hit();
+      equal(f.snapshot().open, true, blocked);
+      equal(f.values.get(f.openKey), "1", blocked);
+      equal(f.writes.filter(x => x[0] === "delete" && x[1] === f.openKey).length, 0, blocked);
+      equal(f.writes.filter(x => x[0] === "delete" && x[1] === f.hitKey).length, 0, blocked);
+      f.tick(1000);
+      await f.hit();
+      equal(f.snapshot().open, false, blocked);
+      equal(f.values.has(f.openKey), false, blocked);
+      equal(f.values.has(f.hitKey), false, blocked);
+      equal(f.rateViolations.length, 0, blocked);
+    }
   });
 
   test("SEC-798: write-slot history is bounded and evicted keys use a conservative fallback", async () => {
@@ -809,7 +890,7 @@ function registerTests(test, equal, runtime) {
     equal(f.snapshot().pending, 1);
     equal(f.rateViolations.length, 0);
   });
-  for (const point of ["wait", "delete"]) {
+  for (const point of ["delete"]) {
     for (const newerHits of [0, 3]) {
       test("SEC-798: expired old OPEN close " + point + " cannot erase newer repair (" + newerHits + " hits)", async () => {
         const f = make();
@@ -843,7 +924,7 @@ function registerTests(test, equal, runtime) {
       });
     }
   }
-  for (const phase of ["get", "wait"]) {
+  for (const phase of ["get"]) {
     for (const elapsed of [89999, 90000, 90001, 180000]) {
       for (const freshMarker of [false, true]) {
         test("SEC-798: close deadline without newer local revision (" + phase + "/" + elapsed + "/" + freshMarker + ")", async () => {
@@ -855,9 +936,8 @@ function registerTests(test, equal, runtime) {
           const closing = f.hit();
           await pause.started;
           const revision = f.snapshot().revision;
-          // The existing fixture's paused timer advances the remaining 1s
-          // write interval when resumed; no local probe/transition is run.
-          f.tick(elapsed - (phase === "wait" ? 1000 : 0));
+          // Keep the marker read in flight while the local OPEN deadline advances.
+          f.tick(elapsed);
           f.replaceRemoteMarker(freshMarker);
           pause.resume(); await closing;
           const expired = elapsed >= 90000;
@@ -1048,7 +1128,7 @@ function registerTests(test, equal, runtime) {
       equal(f.rateViolations.length, 0);
     });
   }
-  for (const phase of ["get", "wait"]) {
+  for (const phase of ["get"]) {
     for (const postMissHits of [0,1,3]) {
       test("SEC-798: miss invalidates close " + phase + "/" + postMissHits, async () => {
         const f = make();
@@ -1302,7 +1382,7 @@ function registerTests(test, equal, runtime) {
   }
 
 
-  for (const phase of ["get","wait","delete"]) {
+  for (const phase of ["get","delete"]) {
     for (const [count,freshHits] of [[19,0],[20,0],[20,3]]) {
       test("SEC-798: fresh threshold during expired OPEN close/" + phase + "/" + count + "/" + freshHits, async () => {
         const f = make();
