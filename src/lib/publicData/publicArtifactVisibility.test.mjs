@@ -164,10 +164,15 @@ test("enforced X fences inspect both reference fields and reject malformed prese
     items: [
       { x_id: { legacy: "bad" }, id: "visible", approval_status: "approved" },
       { x_id: null, id: "blockeduser", approval_status: "approved" },
+      { x_id: "   ", id: "blockeduser", approval_status: "approved" },
+      { x_id: "", id: "blockeduser", approval_status: "approved" },
       { x_id: "visible", approval_status: "approved" },
     ],
   }, context);
-  assert.deepEqual(users?.items, [{ x_id: "visible", approval_status: "approved" }]);
+  assert.deepEqual(users?.items, [
+    { x_id: "", id: "blockeduser", approval_status: "approved" },
+    { x_id: "visible", approval_status: "approved" },
+  ]);
 });
 
 test("event release filter removes fenced videos and adjusts the public count", () => {

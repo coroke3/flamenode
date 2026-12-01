@@ -104,7 +104,7 @@ function isPublicUserRow(
   // In enforce mode, a present non-TEXT identity is not evidence that the
   // row is unrelated to a blocked X user. Preserve the old coercion only
   // when no visibility context is supplied (off/observe compatibility).
-  if (context && typeof rawId !== "string") return false;
+  if (context && (typeof rawId !== "string" || (rawId !== "" && !rawId.trim()))) return false;
   const id = typeof rawId === "string"
     ? rawId.trim().toLowerCase()
     : String(rawId).trim().toLowerCase();
