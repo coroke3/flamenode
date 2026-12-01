@@ -770,6 +770,27 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(ordinary.actor_snapshot_json, JSON.stringify({ discord_name: "immutable actor" }));
       assert.equal(ordinary.changed_keys_json, '["title"]');
 
+      // D1's JavaScript Number receipt must be exact for every returned INTEGER.
+      add("safe-numeric", "safe-numeric", T0 + 25, { reason: "safe" });
+      sqlite.exec("UPDATE audit_logs SET created_at = 9007199254740991, payload_size_bytes = 9007199254740991, expires_at = 9007199254740991 WHERE id = 'safe-numeric'");
+      const safeNumeric = query.all("safe-numeric", 10).find(row => row.kind === 1);
+      assert.ok(safeNumeric, "MAX_SAFE_INTEGER remains admissible");
+      assert.equal(safeNumeric.created_at, Number.MAX_SAFE_INTEGER);
+      assert.equal(safeNumeric.payload_size_bytes, Number.MAX_SAFE_INTEGER);
+      assert.equal(safeNumeric.expires_at, Number.MAX_SAFE_INTEGER);
+
+      for (const field of ["created_at", "payload_size_bytes", "expires_at"]) {
+        const id = "unsafe-" + field;
+        add(id, id, T0 + 26, { reason: "must not cross the Number boundary" });
+        // A SQL integer literal preserves the exact 64-bit value before D1/JS decoding.
+        sqlite.exec(`UPDATE audit_logs SET ${field} = 9007199254740993 WHERE id = '${id}'`);
+        const rows = query.all(id, 10);
+        assert.equal(rows[0].selected_count, 1, field + " fixture is selected");
+        assert.equal(rows[0].first_identity_unavailable, 1, field + " rejects an unsafe integer receipt");
+        assert.equal(rows[0].truncated, 1, field + " fails closed instead of returning a rounded Number");
+        assert.equal(rows.filter(row => row.kind === 1).length, 0, field + " returns no rounded detail row");
+      }
+
       // Raw size fits but JSON escaping does not: the second-stage quoted
       // weight still denies the verbose fields without dropping the identity.
       const controlHeavy = String.fromCharCode(1).repeat(1500);

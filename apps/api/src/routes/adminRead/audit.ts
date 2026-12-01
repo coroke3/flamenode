@@ -162,10 +162,16 @@ export function buildStagedAuditListMetadataSql(where: string): string {
   const quoteBytes = (column: string): string =>
     "(CASE WHEN " + column + " IS NULL THEN 4 ELSE " +
     "length(CAST(json_quote(" + column + ") AS BLOB)) END)";
+  // D1/Workers exposes SQLite INTEGER values as JavaScript Numbers. Signed 64-bit
+  // values outside the safe-integer range can round to a different timestamp or
+  // payload size at the provider boundary; reject the identity receipt instead.
+  const safeInteger = (column: string): string =>
+    "(typeof(" + column + ") = 'integer' AND " + column +
+    " BETWEEN -" + Number.MAX_SAFE_INTEGER + " AND " + Number.MAX_SAFE_INTEGER + ")";
   const identityStorage = identityColumns.map(safeText).join(" AND ") +
-    " AND typeof(a.created_at) = 'integer' AND " +
-    "typeof(a.payload_size_bytes) = 'integer' AND " +
-    "(a.expires_at IS NULL OR typeof(a.expires_at) = 'integer')";
+    " AND " + safeInteger("a.created_at") +
+    " AND " + safeInteger("a.payload_size_bytes") +
+    " AND (a.expires_at IS NULL OR " + safeInteger("a.expires_at") + ")";
   const metadataStorage = metadataColumns.map(safeText).join(" AND ");
   const identityWeight = STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD + " + " + identityColumns.map(quoteBytes).join(" + ");
   const metadataWeight = "64 + " + metadataColumns.map(quoteBytes).join(" + ");
