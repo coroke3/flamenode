@@ -1373,8 +1373,10 @@ if (runUnderRootTsx(import.meta.url)) {
         active_x_user_id: "COMPOSE-X", role: "user", created_at: T0,
       });
       const add = (id, target, at, fields = {}) => insert(db, "audit_logs", {
-        id, table_name: "videos", target_id: target, operation: "UPDATE",
-        actor_user_id: "u_compose", created_at: T0 + at,
+        id, table_name: fields.tableName === undefined ? "videos" : fields.tableName,
+        target_id: target, operation: "UPDATE",
+        actor_user_id: fields.actorUserId === undefined ? "u_compose" : fields.actorUserId,
+        created_at: T0 + at,
         before_json: fields.before === undefined ? null : fields.before,
         after_json: fields.after === undefined ? null : fields.after,
         changed_keys_json: fields.changed === undefined ? '["legacy-wrong"]' : fields.changed,
@@ -1394,6 +1396,13 @@ if (runUnderRootTsx(import.meta.url)) {
         before: '{"a":1}', after: '{"a":2}', reason: "r".repeat(60_000),
         actor: '{"discord_name":"stored historical actor"}',
       });
+      // This row has a valid TEXT actor ID but a BLOB table identity. It is
+      // selected by target, then rejected from metadata identity admission;
+      // its actor must not leak into the operator profile projection.
+      add("compose-rejected-identity", "composed", 0, {
+        tableName: Buffer.from([0x80]), actorUserId: "u_rejected",
+        before: '{"a":1}', after: '{"a":2}',
+      });
 
       const sql = buildStagedAuditListComposedSql(" WHERE target_id = ?");
       assert.equal((sql.match(/\?/g) ?? []).length, 2,
@@ -1404,8 +1413,8 @@ if (runUnderRootTsx(import.meta.url)) {
       const rows = query.all("composed", 100);
       const header = rows[0];
       assert.equal(header.kind, 0);
-      assert.equal(header.selected_count, 4);
-      assert.equal(header.metadata_truncated, 0);
+      assert.equal(header.selected_count, 5);
+      assert.equal(header.metadata_truncated, 1);
       assert.equal(header.operator_source_count, 1);
       assert.equal(header.operator_selected_count, 1);
       assert.equal(header.operator_returned_count, 1);
@@ -1449,7 +1458,8 @@ if (runUnderRootTsx(import.meta.url)) {
 
       const operatorRows = rows.filter(row => row.kind === 2);
       assert.equal(operatorRows.length, 1);
-      assert.equal(decodeStagedAuditOperatorTextHex(operatorRows[0].operator_id_hex), "u_compose");
+      assert.deepEqual(operatorRows.map(row => decodeStagedAuditOperatorTextHex(row.operator_id_hex)), ["u_compose"],
+        "operator profiles must be limited to actor IDs on identity-admitted metadata rows");
       assert.deepEqual(decodeStagedAuditOperatorFields({
         state: operatorRows[0].operator_state,
         name_hex: operatorRows[0].operator_name_hex,
