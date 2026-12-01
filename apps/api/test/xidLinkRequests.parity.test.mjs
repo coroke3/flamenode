@@ -2199,16 +2199,24 @@ test("SA-090 unmounted approval host wires request-scoped ports and preserves co
       { DB: d1, NEXT_PUBLIC_SITE_URL: site },
     );
     assert.equal(response.status, 503);
-    assert.deepEqual(await response.json(), {
-      ok: false,
-      message: "承認は完了しましたが、予約枠の反映は再試行待ちです。",
-    });
-    assert.equal(d1.stats.batches, 1, "identity approval/audit/outbox/rebuild batch is never replayed");
-    assert.equal(bindReceipts.length, 2);
+    // Assert durable state and host callback receipts before checking the
+    // public response. If the executor returns the generic 503, these values
+    // distinguish a pre-commit failure from a post-commit bind/reconciliation
+    // failure without relying on logs that intentionally hide provider errors.
+    assert.equal(d1.stats.batches, 1, "identity approval/audit/outbox/rebuild batch must commit once");
+    const committedRequest = sqlite.prepare(
+      "SELECT status, slot_bind_status FROM x_identity_requests WHERE id = ?",
+    ).get("approval-host-bind-failure");
+    assert.deepEqual({ ...committedRequest }, { status: "approved", slot_bind_status: "pending" });
+    assert.equal(bindReceipts.length, 2, "the failed bind is retried once from a fresh request read");
     assert.equal(bindReceipts[0].request.status, "pending");
     assert.ok(bindReceipts[0].prepared);
     assert.equal(bindReceipts[1].request.status, "approved");
     assert.equal(bindReceipts[1].prepared, null, "retry uses the fresh approved row, not the old plan");
+    assert.deepEqual(await response.json(), {
+      ok: false,
+      message: "承認は完了しましたが、予約枠の反映は再試行待ちです。",
+    });
     assert.equal(events.filter(([kind]) => kind === "build-dm").length, 1);
     assert.equal(events.filter(([kind]) => kind === "load-channel").length, 1);
     assert.deepEqual(events.filter(([kind]) => kind === "build-channel"), [["build-channel", "approvalhostx"]]);
