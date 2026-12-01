@@ -42,7 +42,7 @@ function validAuditDiff(value: unknown): boolean {
     Array.isArray(conflicts) && conflicts.every(key => typeof key === "string");
 }
 async function getValidated<T>(fetchFn: OpsFetch, path: string, schema: {safeParse(v: unknown): {success:boolean;data?:T}}, signal?: AbortSignal): Promise<OpsResult<T>> {
-  const read = await getJson<unknown>(fetchFn,path,signal);
+  const read = await getJson<unknown>(readFetch,path,signal);
   if (read.status !== "ok") return read;
   const parsed = schema.safeParse(read.data);
   return parsed.success && parsed.data !== undefined
@@ -68,6 +68,13 @@ const MAX_PAYLOAD_CHARS = 1_000_000;
 const MAX_PAYLOAD_CHUNKS = 100;
 
 export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(input, init)): AuditAuditApi {
+  // Audit reads must never accept a followed redirect as a schema-shaped payload.
+  // Keep this local to the audit API; shared getJson semantics for other Ops routes remain unchanged.
+  const readFetch: OpsFetch = async (input, init) => {
+    const response = await fetchFn(input, { ...init, redirect: "error" });
+    if (response.redirected) throw new Error("unexpected audit API redirect");
+    return response;
+  };
   return {
     async detail(id,signal) {
       const result = await getValidated<AdminAuditDetailResponse>(fetchFn,
@@ -78,10 +85,10 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       return id && result.data.row.id === id ? result : { status: "unavailable" };
     },
     runs(signal) {
-      return getValidated(fetchFn,"/api/admin-read/audit/restore",AdminAuditRestoreResponseSchema,signal);
+      return getValidated(readFetch,"/api/admin-read/audit/restore",AdminAuditRestoreResponseSchema,signal);
     },
     settings(signal) {
-      return getValidated(fetchFn,"/api/admin-read/audit-settings",AdminAuditSettingsResponseSchema,signal);
+      return getValidated(readFetch,"/api/admin-read/audit-settings",AdminAuditSettingsResponseSchema,signal);
     },
     async dryRun(auditId,reason) {
       const body = AuditDryRunSchema.safeParse({audit_id:auditId,reason});
@@ -112,7 +119,7 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       return auditMutationResult(await send<UpdateAuditLogSettingsResult>(fetchFn,"POST","/api/admin/audit/settings",data.data));
     },
     async list(query, signal) {
-      const result = await getJson<unknown>(fetchFn, auditListApiPath(query), signal);
+      const result = await getJson<unknown>(readFetch, auditListApiPath(query), signal);
       if (result.status !== "ok") return result;
       const parsed = AdminAuditListResponseSchema.safeParse(result.data);
       return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
@@ -131,7 +138,7 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       let body = "";
       for (let n = 0; n < MAX_PAYLOAD_CHUNKS; n++) {
         if (signal?.aborted) return { status: "unavailable" };
-        const result = await getJson<unknown>(fetchFn, path + "?offset=" + offset, signal);
+        const result = await getJson<unknown>(readFetch, path + "?offset=" + offset, signal);
         // SQL NULL is represented as 404 by the source API, not as an empty JSON string.
         if (result.status === "notFound" && n === 0) {
           return expectedTotal === undefined ? { status: "ok", data: null } : { status: "unavailable" };

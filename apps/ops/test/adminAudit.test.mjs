@@ -124,6 +124,59 @@ test("MIG-0733 U01: list uses same-origin, no-store and validates response (fail
     .list(parseAuditListQuery(""))).status,"anonymous");
 });
 
+
+test("MIG-0733 U04: every audit read rejects followed redirects before status/body mapping", async () => {
+  const requests = [];
+  const responses = [];
+  const api = createAdminAuditApi(async (url, init) => {
+    requests.push({url, init});
+    const response = {
+      status: 200, redirected: true, bodyUsed: false,
+      async json() { this.bodyUsed = true; return sample; },
+    };
+    responses.push(response);
+    return response;
+  });
+  const results = await Promise.all([
+    api.list(parseAuditListQuery("")),
+    api.detail("aud-1"),
+    api.runs(),
+    api.settings(),
+    api.payload("aud-1", "before"),
+  ]);
+  assert.deepEqual(results, Array.from({length:5}, () => ({status:"unavailable"})));
+  assert.equal(requests.length, 5);
+  assert.ok(requests.every(({init}) => init.redirect === "error"));
+  assert.ok(responses.every(response => response.bodyUsed === false),
+    "followed redirect bodies are never consumed or published");
+});
+
+test("MIG-0733 U04: redirected first-page 404 is not SQL NULL; direct responses keep CURRENT mapping", async () => {
+  const redirected404 = {
+    status: 404, redirected: true, bodyUsed: false,
+    async json() { this.bodyUsed = true; return null; },
+  };
+  const rejected = await createAdminAuditApi(async (_url, init) => {
+    assert.equal(init.redirect, "error");
+    return redirected404;
+  }).payload("aud-1", "before");
+  assert.deepEqual(rejected, {status:"unavailable"});
+  assert.equal(redirected404.bodyUsed, false);
+
+  const direct404 = await createAdminAuditApi(async () =>
+    new Response(null, {status:404})).payload("aud-1", "before");
+  assert.deepEqual(direct404, {status:"ok",data:null});
+  const direct403 = await createAdminAuditApi(async () =>
+    new Response(JSON.stringify({redirect:"/entry"}), {
+      status:403, headers:{"content-type":"application/json"},
+    })).payload("aud-1", "before");
+  assert.deepEqual(direct403, {status:"forbidden",redirect:"/entry"});
+  const direct200 = await createAdminAuditApi(async () =>
+    new Response(JSON.stringify({field:"before",total:2,offset:0,chunk:"{}",nextOffset:null}),
+      {status:200,headers:{"content-type":"application/json"}})).payload("aud-1","before");
+  assert.deepEqual(direct200, {status:"ok",data:"{}"});
+});
+
 test("MIG-0733 T03: 30,000 char payload is reconstructed using exactly three bounded GETs", async () => {
   const full="あ".repeat(30000);const urls=[];
   const api=createAdminAuditApi(async(url,init)=>{
