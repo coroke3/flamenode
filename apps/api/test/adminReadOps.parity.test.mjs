@@ -1085,6 +1085,65 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0626 staged operator input preflight rejects lossy or ambiguous JSON inputs", async () => {
+    const {
+      prepareStagedAuditOperatorIds,
+      STAGED_AUDIT_OPERATOR_ID_MAX_COUNT,
+      STAGED_AUDIT_OPERATOR_ID_MAX_BYTES,
+    } = await import("../src/routes/adminRead/audit.ts");
+    const accepted = input => {
+      const result = prepareStagedAuditOperatorIds(input);
+      assert.equal(result.ok, true);
+      if (!result.ok) throw new Error("expected accepted actor IDs");
+      assert.deepEqual(result.ids, input);
+      assert.equal(result.json, JSON.stringify(input));
+      assert.notEqual(result.ids, input, "the returned array is a fresh copy");
+      return result;
+    };
+    const rejected = (input, error) => {
+      const result = prepareStagedAuditOperatorIds(input);
+      assert.deepEqual(result, { ok: false, error });
+    };
+
+    assert.equal(STAGED_AUDIT_OPERATOR_ID_MAX_COUNT, 100);
+    assert.equal(STAGED_AUDIT_OPERATOR_ID_MAX_BYTES, 597);
+    accepted([]);
+    accepted(["A", "a", " A ", " ", "日本語"]);
+    accepted(["x".repeat(597)]);
+    accepted(["日".repeat(199)]);
+    accepted(["😀".repeat(149) + "x"]);
+    rejected(null, "not_array");
+    rejected({}, "not_array");
+    rejected("actor", "not_array");
+    rejected(new Uint8Array([1]), "not_array");
+    rejected(new Array(1), "sparse");
+    rejected([""], "invalid_id");
+    rejected([1], "invalid_id");
+    rejected([null], "invalid_id");
+    rejected(["a\u0000b"], "invalid_id");
+    rejected(["\uD800"], "invalid_id");
+    rejected(["\uDC00"], "invalid_id");
+    rejected(["x".repeat(598)], "id_too_large");
+    rejected(["x", "x"], "duplicate_id");
+    rejected(Array.from({ length: 101 }, (_, index) => "actor-" + index), "too_many");
+
+    const accessor = [];
+    Object.defineProperty(accessor, "0", { get: () => "hidden", enumerable: true });
+    accessor.length = 1;
+    rejected(accessor, "sparse");
+    const throwingProxy = new Proxy(["actor"], {
+      getOwnPropertyDescriptor() { throw new Error("proxy trap"); },
+    });
+    rejected(throwingProxy, "invalid_input");
+
+    // Deterministic varied-size schedules exercise the exact serialization path.
+    for (let schedule = 0; schedule < 100; schedule += 1) {
+      const count = schedule % 101;
+      const ids = Array.from({ length: count }, (_, index) => "actor-" + schedule + "-" + index);
+      accepted(ids);
+    }
+  });
+
   test("S2 budget: oversized payload rows return lengths only (no bodies) and stay under 64 KiB", async () => {
     const big = "あ".repeat(40_000);
     for (let i = 0; i < 100; i += 1) {

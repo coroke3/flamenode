@@ -292,6 +292,84 @@ export function buildStagedAuditListMetadataSql(where: string): string {
 // under faithful UTF-8 decoding). Row <= 4096, aggregate <= 16384. This can
 // truncate identities or mask names; neither means missing. Provider wire,
 // invalid UTF-8, combined envelope and Workerd CPU are separate gates.
+/**
+ * Validate and serialize the bounded actor-ID list before binding it to the
+ * staged operator query. Preserve exact IDs: no trimming, case folding or
+ * deduplication. A rejected input must not become a successful empty receipt.
+ * The 597-byte cap follows the provisional 4 KiB row weight (512 + 6 * bytes);
+ * it is not a domain-level limit for stored user IDs.
+ */
+export const STAGED_AUDIT_OPERATOR_ID_MAX_COUNT = 100;
+export const STAGED_AUDIT_OPERATOR_ID_MAX_BYTES = 597;
+
+export type StagedAuditOperatorInputError =
+  | "not_array"
+  | "too_many"
+  | "sparse"
+  | "invalid_id"
+  | "duplicate_id"
+  | "id_too_large"
+  | "invalid_input";
+
+export type StagedAuditOperatorInputResult =
+  | { ok: true; ids: string[]; json: string }
+  | { ok: false; error: StagedAuditOperatorInputError };
+
+function isWellFormedAuditOperatorId(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      index += 1;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Return a fresh dense JSON array only after every input ID passes validation.
+ * Accessor/sparse slots and proxy traps fail closed; strings are never coerced.
+ */
+export function prepareStagedAuditOperatorIds(input: unknown): StagedAuditOperatorInputResult {
+  try {
+    if (!Array.isArray(input)) return { ok: false, error: "not_array" };
+    const lengthValue: unknown = Object.getOwnPropertyDescriptor(input, "length")?.value;
+    if (typeof lengthValue !== "number" || !Number.isSafeInteger(lengthValue) || lengthValue < 0) {
+      return { ok: false, error: "invalid_input" };
+    }
+    if (lengthValue > STAGED_AUDIT_OPERATOR_ID_MAX_COUNT) return { ok: false, error: "too_many" };
+
+    const encoder = new TextEncoder();
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (let index = 0; index < lengthValue; index += 1) {
+      const descriptor = Object.getOwnPropertyDescriptor(input, String(index));
+      if (!descriptor || !("value" in descriptor)) return { ok: false, error: "sparse" };
+      const value: unknown = descriptor.value;
+      if (
+        typeof value !== "string" ||
+        value.length === 0 ||
+        value.includes("\u0000") ||
+        !isWellFormedAuditOperatorId(value)
+      ) {
+        return { ok: false, error: "invalid_id" };
+      }
+      if (seen.has(value)) return { ok: false, error: "duplicate_id" };
+      if (encoder.encode(value).length > STAGED_AUDIT_OPERATOR_ID_MAX_BYTES) {
+        return { ok: false, error: "id_too_large" };
+      }
+      seen.add(value);
+      ids.push(value);
+    }
+    return { ok: true, ids, json: JSON.stringify(ids) };
+  } catch {
+    return { ok: false, error: "invalid_input" };
+  }
+}
+
 export const STAGED_AUDIT_OPERATOR_SQL = `WITH input AS MATERIALIZED (SELECT ? AS ids),
 selected AS MATERIALIZED (
   SELECT CAST(j.key AS INTEGER) + 1 AS seq, j.value AS id
