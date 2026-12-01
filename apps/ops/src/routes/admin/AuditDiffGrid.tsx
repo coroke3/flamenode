@@ -56,7 +56,7 @@ export function AuditDiffGrid({before,after}:{before:string|null;after:string|nu
           {c.label}{c.label!==c.key&&<small style={{display:"block",fontFamily:"monospace",fontSize:10,color:"var(--text-muted)"}}>{c.key}</small>}
         </th>
         <td><span className={"fn-badge "+(c.important?"fn-badge-warning":"fn-badge-soft")}>{labels[c.kind]}</span></td>
-        <td><code>{c.before}</code></td><td><code>{c.after}</code></td>
+        <td><code style={{whiteSpace:"pre-wrap",wordBreak:"break-all"}}>{c.before}</code></td><td><code style={{whiteSpace:"pre-wrap",wordBreak:"break-all"}}>{c.after}</code></td>
       </tr>)}</tbody>
     </table>
   </div>;
