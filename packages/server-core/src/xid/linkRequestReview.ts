@@ -896,6 +896,13 @@ export async function executeXIdLinkApproval(
         },
       };
     } catch (error) {
+      // Keep provider/SQL details out of diagnostics while distinguishing
+      // pre-batch audit/preparation failures from post-commit slot-bind errors.
+      try {
+        console.error("[xid-review] approval execution failed", error instanceof Error ? error.name : "unknown");
+      } catch {
+        // Logging is optional and cannot change the controlled response.
+      }
       let current:
         | Pick<XIdLinkApprovalRequestRow, "status" | "slot_bind_status">
         | null
