@@ -2051,6 +2051,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const { env, sqlite, d1 } = setupTestEnv();
       let injected = 0;
       let receiptChecks = 0;
+      let transportFailure = null;
       const prepare = env.DB.prepare.bind(env.DB);
       env.DB.prepare = sql => {
         if (injected === 0 && String(sql).includes("AS chapters_json")) {
@@ -2075,11 +2076,19 @@ if (runUnderRootTsx(import.meta.url)) {
                 return {
                   ...bound,
                   async first() {
-                    const row = await bound.first();
+                    let row;
+                    try {
+                      row = await bound.first();
+                    } catch (error) {
+                      transportFailure = error;
+                      throw error;
+                    }
                     assert.ok(row, scenario.name + ": actual second D1 row");
                     const value = row["current_" + scenario.scalar];
                     if (receiptMode === "compact") {
                       assert.equal(value, 0, scenario.name + ": compact numeric receipt");
+                    } else if (scenario.int64) {
+                      assert.equal(value === 1, false, scenario.name + ": raw strict-one decision");
                     } else {
                       assert.equal(typeof value === "string" ? Buffer.byteLength(value) : value?.byteLength,
                         180_000, scenario.name + ": raw receipt crosses the adapter boundary");
@@ -2101,6 +2110,25 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(response.status, 200, scenario.name);
       const body = await response.json();
       if (scenario.scalar) {
+        // An adapter may reject a raw integer outside JS's safe range. This is
+        // a diagnostic divergence, not permission to silently adopt compact SQL.
+        if (transportFailure !== null) {
+          assert.ok(scenario.int64 && receiptMode === "raw", scenario.name + ": only expected raw int64 failure");
+          assert.equal(transportFailure.code, "ERR_OUT_OF_RANGE", scenario.name);
+          assert.equal(receiptChecks, 0, scenario.name);
+          assert.equal(body.loggedIn, true, scenario.name);
+          assert.equal(body.authUnavailable, true, scenario.name);
+          assert.equal(body.viewerCanEditChapters, false, scenario.name);
+          assert.deepEqual(body.editablePublicChapters, [], scenario.name);
+          assert.deepEqual(body.privateChapters, [], scenario.name);
+          assert.equal(body.isTosAccepted, true, scenario.name + ": degraded first-row receipt");
+          assert.equal(VideoViewerOverlayResponseSchema.safeParse(body).success, true, scenario.name);
+          assert.ok(d1.stats.statements <= 3, scenario.name);
+          assert.equal(d1.stats.writes, 0, scenario.name);
+          assert.equal(d1.stats.batches, 0, scenario.name);
+          return { body, status: response.status, cache: response.headers.get("Cache-Control"),
+            statements: d1.stats.statements, rawTransportFailure: true };
+        }
         assert.equal(receiptChecks, 1, scenario.name + ": inspected one second-row receipt");
         assert.equal(body.authUnavailable, false, scenario.name + ": no hidden degraded response");
         assert.equal(VideoViewerOverlayResponseSchema.safeParse(body).success, true, scenario.name);
@@ -2108,7 +2136,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(d1.stats.writes, 0, scenario.name);
         const stored = sqlite.prepare(`SELECT length(CAST("${scenario.scalar}" AS BLOB)) AS bytes
           FROM "user" WHERE "id" = ?`).get("u_staff");
-        assert.equal(stored.bytes, 180_000, scenario.name + ": unchanged fixture storage");
+        assert.equal(stored.bytes, scenario.int64 ? 19 : 180_000, scenario.name + ": unchanged fixture storage");
       }
       assert.equal(body.viewerCanEditChapters, false, scenario.name + ": no stale edit grant");
       assert.deepEqual(body.editablePublicChapters, [], scenario.name + ": no stale public editor note");
@@ -2154,6 +2182,38 @@ if (runUnderRootTsx(import.meta.url)) {
           const raw = await runRace(scenario, query);
           const compact = await runRace(scenario, query, "compact");
           assert.deepEqual(compact, raw, scenario.name + ": final-only candidate preserves DTO/status/cache/read count");
+        }
+      }
+    }
+
+    // The raw node:sqlite transport can reject int64-max while the compact
+    // projection succeeds. Characterize this separately; do not mistake it
+    // for CURRENT/remote D1 parity or a reason to weaken the error branch.
+    for (const scalar of ["is_banned", "is_tos_accepted"]) {
+      const scenario = {
+        name: "late int64-max " + scalar,
+        token: "tok-staff",
+        scalar,
+        int64: true,
+        mutate: sqlite => sqlite.prepare(`UPDATE "user" SET "${scalar}" = 9223372036854775807 WHERE "id" = ?`)
+          .run("u_staff"),
+        privateIds: scalar === "is_banned" ? [] : ["chap-priv-alice", "chap-priv-staff"],
+        activeXId: "staff_x",
+        tos: scalar === "is_banned",
+        banned: false,
+        privateManage: false,
+      };
+      for (const query of ["", "?editChapterId=chap-pub"]) {
+        const raw = await runRace(scenario, query);
+        const compact = await runRace(scenario, query, "compact");
+        if (raw.rawTransportFailure) {
+          assert.equal(raw.body.authUnavailable, true, scenario.name);
+          assert.equal(compact.body.authUnavailable, false, scenario.name);
+          assert.equal(compact.body.viewerCanEditChapters, false, scenario.name);
+          assert.deepEqual(compact.body.editablePublicChapters, [], scenario.name);
+          console.log("SEC715_SECOND_RECEIPT_ADAPTER_DIVERGENCE", scalar, query || "overlay");
+        } else {
+          assert.deepEqual(compact, raw, scenario.name + ": successful raw adapter parity");
         }
       }
     }
