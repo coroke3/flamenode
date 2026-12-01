@@ -2760,6 +2760,39 @@ test("MIG-0509 regression: snapshot writer rejects symlink and hardlink targets 
   }
 });
 
+test("MIG-0509 regression: Windows snapshot paths reject reserved device basenames", async () => {
+  const { assertSnapshotWritePaths } = await import("../apps/site/scripts/produceSnapshots.ts");
+  const reserved = [
+    "snapshot/video-detail/CON.json",
+    "snapshot/video-detail/nul.json",
+    "snapshot/event-detail/AUX.release.json",
+    "snapshot/event-detail/COM1.json",
+    "snapshot/user-profile/LPT9.works.2.json",
+    "snapshot/CON/current.json",
+    "snapshot/user-profile/COM¹.json",
+    "snapshot/user-profile/LPT².collabs.1.json",
+  ];
+  for (const key of reserved) {
+    assert.throws(
+      () => assertSnapshotWritePaths([{key}], "win32"),
+      /reserved Windows device basename/,
+      key,
+    );
+    // These legacy route-safe IDs remain valid on POSIX targets.
+    assert.doesNotThrow(() => assertSnapshotWritePaths([{key}], "linux"), key);
+  }
+  const ordinary = [
+    "snapshot/video-detail/console.json",
+    "snapshot/video-detail/com10.json",
+    "snapshot/event-detail/COM0.json",
+    "snapshot/event-detail/LPT0.release.json",
+    "snapshot/user-profile/CONSOLE.works.2.json",
+  ];
+  assert.doesNotThrow(
+    () => assertSnapshotWritePaths(ordinary.map(key => ({key})), "win32"),
+  );
+});
+
 test("MIG-0509 regression: mirror rejects missing result arrays instead of treating them as empty", async () => {
   const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
   const scratch = new DatabaseSync(":memory:");

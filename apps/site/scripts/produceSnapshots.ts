@@ -134,13 +134,27 @@ export function assertUniqueSnapshotKeys(snapshots: readonly Pick<ProducedSnapsh
   }
 }
 
-function assertSnapshotWritePaths(snapshots: readonly Pick<ProducedSnapshot, "key">[]): void {
+function isWindowsReservedDeviceBasename(segment: string): boolean {
+  // Win32 reserves the device stem even when the filename has one or more extensions.
+  const basename = segment.split(".", 1)[0]!.toUpperCase();
+  return /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$/.test(basename);
+}
+
+export function assertSnapshotWritePaths(
+  snapshots: readonly Pick<ProducedSnapshot, "key">[],
+  platform: string = process.platform,
+): void {
   // Only canonical build-local snapshot paths, never raw R2 keys or aliases.
   // All current producer keys have one kind directory and a JSON filename.
   for (const { key } of snapshots) {
     if (typeof key !== "string" || !key.endsWith(".json") ||
         !/^snapshot\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.json$/.test(key)) {
       throw new Error("snapshot writer: invalid build-local snapshot key");
+    }
+    // Check every path component: reserved device names are invalid as both
+    // directories and filenames on Windows, including dotted profile-page IDs.
+    if (platform === "win32" && key.split("/").some(isWindowsReservedDeviceBasename)) {
+      throw new Error("snapshot writer: reserved Windows device basename");
     }
   }
 }
@@ -154,8 +168,11 @@ function assertSnapshotWritePaths(snapshots: readonly Pick<ProducedSnapshot, "ke
  *
  * The normal build wrapper owns a fresh private staging directory. This guard
  * additionally protects the exported writer and direct --out callers that
- * reuse an existing destination. As with ordinary path-based Node writes, a
- * hostile process racing filesystem mutations between preflight and write is
+ * reuse an existing destination. The caller must provide an already-resolved,
+ * trusted output root and own/trust every existing ancestor above outDir;
+ * this preflight starts at outDir and does not inspect those ancestors. Direct
+ * --out must not be nested beneath an untrusted symlinked ancestor. A hostile
+ * process racing filesystem mutations between preflight and write remains
  * outside this helper's contract; callers should use private staging dirs.
  */
 function assertSafeSnapshotWriteTargets(
