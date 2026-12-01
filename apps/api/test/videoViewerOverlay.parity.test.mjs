@@ -2047,14 +2047,50 @@ if (runUnderRootTsx(import.meta.url)) {
       },
     ];
 
-    const runRace = async (scenario, query) => {
+    const runRace = async (scenario, query, receiptMode = "raw") => {
       const { env, sqlite, d1 } = setupTestEnv();
       let injected = 0;
+      let receiptChecks = 0;
       const prepare = env.DB.prepare.bind(env.DB);
       env.DB.prepare = sql => {
         if (injected === 0 && String(sql).includes("AS chapters_json")) {
           injected += 1;
           scenario.mutate(sqlite);
+          if (scenario.scalar) {
+            // Diagnostic only: keep the complete statement-2 authorization
+            // CTEs unchanged. Compare the current raw final receipt with a
+            // candidate that compacts only the two JS strict-one decisions.
+            let selectedSql = sql;
+            for (const column of ["is_banned", "is_tos_accepted"]) {
+              const raw = `(SELECT ${column} FROM current_viewer LIMIT 1) AS current_${column}`;
+              const compact = `(SELECT CASE WHEN typeof(${column}) IN ('integer','real') AND ${column} = 1 THEN 1 ELSE 0 END FROM current_viewer LIMIT 1) AS current_${column}`;
+              assert.equal(selectedSql.split(raw).length, 2, column + ": exact final projection");
+              if (receiptMode === "compact") selectedSql = selectedSql.replace(raw, compact);
+            }
+            const statement = prepare(selectedSql);
+            return {
+              ...statement,
+              bind(...args) {
+                const bound = statement.bind(...args);
+                return {
+                  ...bound,
+                  async first() {
+                    const row = await bound.first();
+                    assert.ok(row, scenario.name + ": actual second D1 row");
+                    const value = row["current_" + scenario.scalar];
+                    if (receiptMode === "compact") {
+                      assert.equal(value, 0, scenario.name + ": compact numeric receipt");
+                    } else {
+                      assert.equal(typeof value === "string" ? Buffer.byteLength(value) : value?.byteLength,
+                        180_000, scenario.name + ": raw receipt crosses the adapter boundary");
+                    }
+                    receiptChecks++;
+                    return row;
+                  },
+                };
+              },
+            };
+          }
         }
         return prepare(sql);
       };
@@ -2064,6 +2100,16 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(injected, 1, scenario.name + ": mutate after statement 1 and before statement 2");
       assert.equal(response.status, 200, scenario.name);
       const body = await response.json();
+      if (scenario.scalar) {
+        assert.equal(receiptChecks, 1, scenario.name + ": inspected one second-row receipt");
+        assert.equal(body.authUnavailable, false, scenario.name + ": no hidden degraded response");
+        assert.equal(VideoViewerOverlayResponseSchema.safeParse(body).success, true, scenario.name);
+        assert.equal(d1.stats.batches, 0, scenario.name);
+        assert.equal(d1.stats.writes, 0, scenario.name);
+        const stored = sqlite.prepare(`SELECT length(CAST("${scenario.scalar}" AS BLOB)) AS bytes
+          FROM "user" WHERE "id" = ?`).get("u_staff");
+        assert.equal(stored.bytes, 180_000, scenario.name + ": unchanged fixture storage");
+      }
       assert.equal(body.viewerCanEditChapters, false, scenario.name + ": no stale edit grant");
       assert.deepEqual(body.editablePublicChapters, [], scenario.name + ": no stale public editor note");
       assert.equal(body.isBanned, scenario.banned, scenario.name + ": current BAN state");
@@ -2075,11 +2121,41 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(body.privateChapters.every(chapter => chapter.viewerCanManage === expectedPrivateManage),
         scenario.name + ": no stale per-row manage capability");
       assert.ok(d1.stats.statements <= 3, scenario.name + ": keep RH-031 within the three-statement S2 budget");
+      return { body, status: response.status, cache: response.headers.get("Cache-Control"),
+        statements: d1.stats.statements };
     };
 
     for (const scenario of scenarios) {
       await runRace(scenario, "");
       await runRace(scenario, "?editChapterId=chap-pub");
+    }
+
+    // SEC-715: a legacy oversized scalar can appear after the first statement.
+    // Characterize the actual mounted SQLite adapter before adopting a compact
+    // runtime receipt. This does not establish Cloudflare transport parity.
+    for (const scalar of ["is_banned", "is_tos_accepted"]) {
+      for (const [kind, value] of [
+        ["TEXT", "x".repeat(180_000)],
+        ["BLOB", Buffer.alloc(180_000, 1)],
+      ]) {
+        const scenario = {
+          name: "late oversized " + scalar + " " + kind,
+          token: "tok-staff",
+          scalar,
+          mutate: sqlite => sqlite.prepare(`UPDATE "user" SET "${scalar}" = ? WHERE "id" = ?`)
+            .run(value, "u_staff"),
+          privateIds: scalar === "is_banned" ? [] : ["chap-priv-alice", "chap-priv-staff"],
+          activeXId: "staff_x",
+          tos: scalar === "is_banned",
+          banned: false,
+          privateManage: false,
+        };
+        for (const query of ["", "?editChapterId=chap-pub"]) {
+          const raw = await runRace(scenario, query);
+          const compact = await runRace(scenario, query, "compact");
+          assert.deepEqual(compact, raw, scenario.name + ": final-only candidate preserves DTO/status/cache/read count");
+        }
+      }
     }
   });
 
