@@ -1198,21 +1198,39 @@ type SlotSubmissionCompleteProjection = Record<string, unknown> & {
   youtube_duplicate: number;
 };
 
+// Staged per-token ceiling, not a combined preflight, provider-wire or CPU
+// acceptance. The token contains only printable ASCII (hex/decimal/type tags).
+const MAX_SLOT_SUBMISSION_VIDEO_FRESHNESS_BYTES = 64 * 1024;
+
 /** Encode the exact storage class and SQL-origin value for every video column.
  * TEXT uses bytes, INTEGER uses decimal text, and REAL includes an opaque
  * high-precision diagnostic token plus a separately projected numeric score.
  * The token is compared inside SQLite, never reconstructed from JS values.
  */
 function slotSubmissionVideoFreshnessJson(alias: "v" | "current_video"): SQL {
-  const tuples = Object.values(getTableColumns(videos)).map((column) => {
-    const ref = sql`${sql.identifier(alias)}.${sql.identifier(column.name)}`;
-    return sql`json_array(typeof(${ref}), CASE typeof(${ref})
+  const refs = Object.values(getTableColumns(videos)).map((column) =>
+    sql`${sql.identifier(alias)}.${sql.identifier(column.name)}`);
+  const tuples = refs.map((ref) =>
+    sql`json_array(typeof(${ref}), CASE typeof(${ref})
       WHEN 'text' THEN hex(CAST(${ref} AS BLOB))
       WHEN 'integer' THEN CAST(${ref} AS TEXT)
       WHEN 'real' THEN printf('%!.26g', ${ref})
-      ELSE NULL END)`;
-  });
-  return sql`json_array(${sql.join(tuples, sql`, `)})`;
+      ELSE NULL END)`);
+  // Exact ASCII length of the type-tagged token before allocating hex/JSON.
+  // A nonempty outer array costs N+1 delimiters; the per-tuple constants
+  // include brackets, quotes, separator and the storage-class name.
+  const sizes = refs.map((ref) => sql`CASE typeof(${ref})
+      WHEN 'text' THEN 11 + 2 * length(CAST(${ref} AS BLOB))
+      WHEN 'integer' THEN 14 + length(CAST(${ref} AS TEXT))
+      WHEN 'real' THEN 11 + length(printf('%!.26g', ${ref}))
+      ELSE 9 + length(typeof(${ref})) END`);
+  const bytes = sql`(${sql.raw(String(refs.length + 1))} + ${sql.join(sizes, sql` + `)})`;
+  // CASE is lazy in SQLite. Use the same guard for the final CAS so a
+  // concurrently enlarged row cannot allocate an unbounded token either.
+  // The sentinel cannot collide with a valid token, which is a JSON array.
+  return sql`CASE WHEN ${bytes} <= ${sql.raw(String(MAX_SLOT_SUBMISSION_VIDEO_FRESHNESS_BYTES))}
+    THEN json_array(${sql.join(tuples, sql`, `)})
+    ELSE 'oversized' END`;
 }
 
 /** Decode a separate business row from the same exact receipt. Values which
@@ -1222,7 +1240,8 @@ function slotSubmissionVideoFreshnessJson(alias: "v" | "current_video"): SQL {
  */
 function decodeSlotSubmissionVideoFreshness(json: unknown, score: unknown): SlotSubmissionExistingVideo {
   const invalid = (): never => { throw new Error("slot_submission_existing_video_receipt_invalid"); };
-  if (typeof json !== "string" || typeof score !== "number" || !Number.isFinite(score)) return invalid();
+  if (typeof json !== "string" || json.length > MAX_SLOT_SUBMISSION_VIDEO_FRESHNESS_BYTES ||
+      /[^\x20-\x7e]/.test(json) || typeof score !== "number" || !Number.isFinite(score)) return invalid();
   let parsed: unknown;
   try { parsed = JSON.parse(json); } catch { return invalid(); }
   const columns = Object.entries(getTableColumns(videos));
@@ -1666,6 +1685,9 @@ export async function readSlotSubmissionCompleteReceipt(
       throw new Error("slot_submission_video_event_receipt_invalid");
     }
     existing = { kind: "missing" };
+  } else if (projection.existing_video_json === "oversized") {
+    // Keep missing and oversized distinct; never create a partial before-image.
+    throw new Error("slot_submission_existing_video_receipt_too_large");
   } else {
     const video = decodeSlotSubmissionVideoFreshness(projection.existing_video_json, projection.existing_video_score);
     if (video.id !== anchor.video_id) {

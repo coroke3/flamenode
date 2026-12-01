@@ -2412,6 +2412,53 @@ test("U03a SA-088: stage/general question policy changes fail the same audited b
       await assert.rejects(() => readAndPlan(), /slot_submission_existing_video_receipt_invalid/);
       creditUpdate.run(null);
 
+      // The SQL-origin freshness token is bounded before hex/JSON creation.
+      // Size from an empty credit to exercise the exact last admitted value
+      // and the next byte-pair, without depending on fixed fixture overhead.
+      creditUpdate.run("");
+      const emptyCredit = await readAndPlan();
+      const cap = 64 * 1024;
+      const baseTokenBytes = Buffer.byteLength(emptyCredit.receipt.video.existingFreshness.json, "utf8");
+      const maxAscii = Math.floor((cap - baseTokenBytes) / 2);
+      assert.ok(maxAscii > 0);
+      creditUpdate.run("x".repeat(maxAscii));
+      const boundary = await readAndPlan();
+      const boundaryBytes = Buffer.byteLength(boundary.receipt.video.existingFreshness.json, "utf8");
+      assert.ok(boundaryBytes <= cap && boundaryBytes + 2 > cap);
+      const beforeOversizedReads = w.d1.stats.reads;
+      const beforeOversizedBatches = w.d1.stats.batches;
+      creditUpdate.run("x".repeat(maxAscii + 1));
+      await assert.rejects(() => readAndPlan(), /slot_submission_existing_video_receipt_too_large/);
+      creditUpdate.run("日".repeat(11000));
+      await assert.rejects(() => readAndPlan(), /slot_submission_existing_video_receipt_too_large/);
+      const introUpdate = w.sqlite.prepare("UPDATE videos SET intro_comment=? WHERE id='v_slot'");
+      const previousIntro = w.sqlite.prepare("SELECT intro_comment FROM videos WHERE id='v_slot'").get().intro_comment;
+      creditUpdate.run("日".repeat(6000));
+      introUpdate.run("日".repeat(6000));
+      await assert.rejects(() => readAndPlan(), /slot_submission_existing_video_receipt_too_large/);
+      assert.equal(w.d1.stats.reads - beforeOversizedReads, 3);
+      assert.equal(w.d1.stats.batches, beforeOversizedBatches);
+      introUpdate.run(previousIntro);
+      creditUpdate.run(null);
+
+      // The same SQL guard prevents a stale before-image from matching a
+      // concurrently enlarged row. The audited batch must roll back.
+      const staleWide = await readAndPlan();
+      creditUpdate.run("x".repeat(60000));
+      const beforeStaleWide = snapshotDb(w.sqlite);
+      await assert.rejects(
+        () => execute(staleWide.assertions, staleWide.receipt.video.existing.row, "Ignored oversized"),
+        /malformed JSON/i,
+      );
+      assert.deepEqual(snapshotDb(w.sqlite), beforeStaleWide);
+      creditUpdate.run(null);
+
+      // A corrupted/oversized receipt from the caller cannot reach JSON.parse.
+      const invalidToken = await readAndPlan();
+      invalidToken.receipt.video.existingFreshness.json = " ".repeat(cap + 1);
+      assert.throws(() => buildSlotSubmissionCompleteAssertions(assertionInput, invalidToken.receipt, invalidToken.resolved),
+        /slot_submission_existing_video_receipt_invalid/);
+
       // An accidentally mutated decoded row is also rejected before DML.
       const mismatched = await readAndPlan();
       mismatched.receipt.video.existing.row.title = "not the SQL before-image";
@@ -2430,7 +2477,7 @@ test("U03a SA-088: stage/general question policy changes fail the same audited b
       assert.deepEqual(snapshotDb(w.sqlite), beforeStaleActiveX);
       assert.equal(w.sqlite.prepare("SELECT title FROM videos WHERE id='v_slot'").get().title, "Concurrent");
       assert.equal(w.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE target_id='v_slot' AND table_name='videos'").get().n, 1);
-      assert.equal(w.d1.stats.batches, 9);
+      assert.equal(w.d1.stats.batches, 10);
       assert.ok(w.d1.stats.maxBinds <= 100);
     } finally {
       w.sqlite.close();
