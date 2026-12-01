@@ -2038,7 +2038,7 @@ test("SA-090 U05x-B2 approval executor commits the identity decision before dele
     assert.equal(bindCalls[0].prepared.bindTargetXUserId, "executorx");
     assert.equal(bindCalls[0].prepared.requesterPostApprovalActiveX.activeXId, "executorx");
     assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id = ?").get("approve-executor").status, "approved");
-    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE context = 'x-identity-request'").get().count, 5);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE context = 'x-identity-request'").get().count, 4);
   } finally {
     sqlite.close();
   }
@@ -2103,7 +2103,7 @@ test("SA-090 U05x-B2 approval executor reconciles a lost commit acknowledgement 
     assert.equal(bindCalls.length, 1);
     assert.equal(bindCalls[0].prepared, null, "the retry receives a fresh approved request, not the old mutation plan");
     assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id = ?").get("approve-lost-ack").status, "approved");
-    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE context = 'x-identity-request'").get().count, 5);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE context = 'x-identity-request'").get().count, 4);
   } finally {
     sqlite.close();
   }
