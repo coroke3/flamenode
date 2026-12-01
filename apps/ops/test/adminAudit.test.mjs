@@ -1278,6 +1278,13 @@ test("MIG-0733: CURRENT target links preserve admin/public routes and unknown ta
     adminHref:"/admin/users?view=xid&q=%40x",publicHref:"/user/%40x",
   });
   assert.deepEqual(auditTargetLinks("unknown","abc"),{});
+  // table_name is database provenance: prototype-like unknown names must remain plain text.
+  for(const tableName of ["__proto__","constructor","toString","valueOf","hasOwnProperty"]){
+    assert.deepEqual(auditTargetLinks(tableName,"abc"),{},tableName);
+    const unsafe=renderToStaticMarkup(React.createElement(AuditTargetLink,{tableName,recordId:"abc"}));
+    assert.match(unsafe,/abc/,tableName);
+    assert.doesNotMatch(unsafe,/href=/,tableName);
+  }
   const unknown=renderToStaticMarkup(React.createElement(AuditTargetLink,{
     tableName:"unknown",recordId:"abc",
   }));
