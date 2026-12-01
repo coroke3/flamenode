@@ -306,8 +306,19 @@ export function judge(maxMs, budgetMs, { resolutionMs = 0, noiseMs = 0, kind = "
     Number.isFinite(n) && n >= 0)) return "NOT_MEASURED";
   const upper = maxMs + resolutionMs;
   if (kind === "le" ? upper <= budgetMs : upper < budgetMs) return "PASS";
-  const net = maxMs - noiseMs;
-  if (kind === "le" ? net > budgetMs : net >= budgetMs) return "FAIL";
+  // Workerd CDP durations originate as integer microseconds. Subtract in
+  // that unit when the three values round-trip exactly: binary floating-point
+  // milliseconds can move a net result across a strict/inclusive boundary.
+  // Leave genuinely fractional-microsecond proxy values on their original path.
+  const exactUs = (ms) => {
+    const us = Math.round(ms * 1000);
+    return Number.isSafeInteger(us) && us / 1000 === ms ? us : null;
+  };
+  const [maxUs, noiseUs, budgetUs] = [maxMs, noiseMs, budgetMs].map(exactUs);
+  const integral = maxUs !== null && noiseUs !== null && budgetUs !== null;
+  const net = integral ? maxUs - noiseUs : maxMs - noiseMs;
+  const boundary = integral ? budgetUs : budgetMs;
+  if (kind === "le" ? net > boundary : net >= boundary) return "FAIL";
   return "INCONCLUSIVE";
 }
 

@@ -1634,6 +1634,29 @@ test("judge: clock resolution blocks a PASS that could really be over budget", (
   assert.equal(judge(5, 7, { resolutionMs: 1 }), "PASS");
 });
 
+test("MIG-0639: exact microsecond noise subtraction preserves strict and inclusive CPU boundaries", () => {
+  for (const [budget, kind] of [[2, "le"], [4, "lt"], [7, "lt"], [8, "lt"]]) {
+    const budgetUs = budget * 1000;
+    for (let noiseUs = 0; noiseUs < 4000; noiseUs++) {
+      for (const offset of [-1, 0, 1]) {
+        const maxUs = budgetUs + noiseUs + offset;
+        const expected = (kind === "le" ? maxUs <= budgetUs : maxUs < budgetUs)
+          ? "PASS" : (kind === "le" ? offset > 0 : offset >= 0) ? "FAIL" : "INCONCLUSIVE";
+        assert.equal(judge(maxUs / 1000, budget, { noiseMs: noiseUs / 1000, kind }),
+          expected, JSON.stringify({ budgetUs, noiseUs, maxUs, kind }));
+      }
+    }
+  }
+  // Non-grid Node wall-time proxy values must not be silently rounded.
+  assert.equal(judge(8.0001, 7, { noiseMs: 1.0002 }), "INCONCLUSIVE");
+  assert.equal(judge(8.0002, 7, { noiseMs: 1.0001 }), "FAIL");
+  assert.equal(judge(4.0001, 2, { noiseMs: 2.0001, kind: "le" }), "INCONCLUSIVE");
+  assert.equal(judge(4.0002, 2, { noiseMs: 2.0001, kind: "le" }), "FAIL");
+  // Resolution still gates PASS before noise compensation; invalid values fail closed.
+  assert.equal(judge(6.9, 7, { resolutionMs: 0.1, noiseMs: 1 }), "INCONCLUSIVE");
+  assert.equal(judge(8, 7, { noiseMs: NaN }), "NOT_MEASURED");
+});
+
 test("judge: noise floor can excuse an over-budget reading but never a PASS", () => {
   assert.equal(judge(9, 7, { noiseMs: 5 }), "INCONCLUSIVE");
   assert.equal(judge(9, 7, { noiseMs: 1 }), "FAIL");
