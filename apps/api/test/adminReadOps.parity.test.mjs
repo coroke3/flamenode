@@ -836,6 +836,22 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(badIdentity[0].truncated, 1);
       assert.equal(badIdentity.filter(row => row.kind === 1).length, 0,
         "an unaddressable first identity is an explicit failure receipt, never an empty success");
+      // The raw bytes of this identity fit 4 KiB, but control-character
+      // escaping expands beyond it. It must use the same rejected-identity
+      // sentinel as the original query, so the earlier normal row's
+      // otherwise admissible metadata is not masked by the later cutoff.
+      const prefixTarget = "prefix-escaped-identity";
+      add("prefix-ordinary", prefixTarget, T0 + 51, { reason: "retain this metadata" });
+      add(String.fromCharCode(1).repeat(3000), prefixTarget, T0 + 50, { reason: "later" });
+      const prefixRows = query.all(prefixTarget, 10);
+      const prefixHeader = prefixRows[0];
+      assert.equal(prefixHeader.selected_count, 2);
+      assert.equal(prefixHeader.identity_cutoff, 2);
+      assert.equal(prefixHeader.first_identity_unavailable, 0);
+      assert.equal(prefixHeader.truncated, 1);
+      assert.deepEqual(prefixRows.filter(row => row.kind === 1).map(row => ({
+        id: row.id, reason: row.reason, details_unavailable: row.details_unavailable,
+      })), [{ id: "prefix-ordinary", reason: "retain this metadata", details_unavailable: 0 }]);
       assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
 
       // Instrument the JSON construction boundary itself in this isolated

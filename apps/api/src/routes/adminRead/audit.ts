@@ -184,7 +184,12 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     "  FROM audit_logs" + where + " ORDER BY created_at DESC LIMIT ?",
     "), sized AS MATERIALIZED (",
     "  SELECT s.rid, s.seq,",
-    "    " + boundedWeight(identityColumns, 128, identityStorage, identityWeight,
+    // Preserve the original identity overflow sentinel even if raw bytes
+    // fit and JSON escaping expands past the identity limit. The total
+    // includes refused identities, so an uncapped weight could otherwise
+    // suppress metadata for a previously admitted prefix.
+    "    " + boundedWeight(identityColumns, 128, identityStorage,
+      "min((" + identityWeight + "), " + (STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT + 1) + ")",
       STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT) + " AS identity_weight,",
     "    " + boundedWeight(metadataColumns, 64, metadataStorage, metadataWeight,
       STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT) + " AS metadata_weight",
