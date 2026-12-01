@@ -89,6 +89,7 @@ const snapshotWireBytes = [
 ].join(" + ");
 // The first receipt needs only decoded identities and ordering; avoid transferring
 // titles, notes and member metadata twice. The final statement owns all values.
+// Keep the raw order_index only inside SQL for ordering; it may be legacy TEXT/BLOB.
 interface IdentityRow {
   k: number;
   id: string;
@@ -101,7 +102,7 @@ const firstSql = `WITH params AS (SELECT ? AS video_id), chosenIds AS MATERIALIZ
     SELECT COUNT(*) AS member_count,
       COALESCE(SUM(length(CAST(id AS BLOB))),0) AS id_bytes
     FROM chosenIds
-  )
+  ), receipt AS (
   SELECT 0 AS k,v.id,NULL AS order_index FROM videos v WHERE v.id=(SELECT video_id FROM params)
   UNION ALL
   SELECT 1,chosenIds.id,chosenIds.order_index
@@ -115,7 +116,8 @@ const firstSql = `WITH params AS (SELECT ? AS video_id), chosenIds AS MATERIALIZ
   SELECT 2 AS k,'' AS id,NULL AS order_index FROM identityBudget
   WHERE identityBudget.member_count <= ${MAX_VIDEO_MEMBERS}
     AND identityBudget.id_bytes > ${MAX_FIRST_MEMBER_ID_BYTES}
-  ORDER BY k,order_index,id`;
+  )
+  SELECT k,id FROM receipt ORDER BY k,order_index,id`;
 // Re-read metadata and filter chapters against the final statement's materialized
 // membership rows. The first ordered identity receipt is compared below before any
 // response is returned; no unbounded member-ID JSON is sent as a D1 bind.

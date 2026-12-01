@@ -387,7 +387,7 @@ if (runUnderRootTsx(import.meta.url)) {
         };
         const res = await call(path, "tok-root", { d1 });
         assert.deepEqual(firstRows.map(row => Object.keys(row).sort()),
-          [["id","k","order_index"],["id","k","order_index"]]);
+          [["id","k"],["id","k"]]);
         assert.equal(res.status, 200);
         assert.equal(res.stats.writes, 0);
         assert.equal(res.stats.batches, 0);
@@ -476,6 +476,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(res.stats.writes, 0);
       assert.equal(res.stats.batches, 0);
       assert.equal(finalQueries, 0, "the final member/chapter query never runs");
+      assert.deepEqual(firstRows.map(row => Object.keys(row).sort()), [["id","k"],["id","k"]]);
       assert.deepEqual(firstRows.map(row => row.k), [0, 2]);
       assert.equal(firstRows.filter(row => row.k === 1).length, 0,
         "no complete member-ID inventory is returned to application code");
@@ -696,11 +697,15 @@ if (runUnderRootTsx(import.meta.url)) {
       sqlite.exec("ROLLBACK TO member_wire_safe_text; RELEASE member_wire_safe_text");
     }
 
-    // TEXT/NUMERIC affinity normalizes scalar inputs before storage; BLOB keeps
-    // its storage class and is the representable wrong-class value for these columns.
+    // Affinity normalizes compatible scalars; BLOB and nonnumeric TEXT in INTEGER
+    // columns can retain a wrong storage class.
     const storageCases = [
       { name: "BLOB in TEXT note", column: "note", update: "UPDATE video_chapters SET note=CAST(X'00FF' AS BLOB) WHERE id=?" },
       { name: "BLOB in numeric chapter_time", column: "chapter_time", update: "UPDATE video_chapters SET chapter_time=CAST(X'3F' AS BLOB) WHERE id=?" },
+      { name: "large TEXT in numeric order_index", table: "video_members", column: "order_index",
+        update: "UPDATE video_members SET order_index=? WHERE id=?", value: "x".repeat(180_000), expected: "text" },
+      { name: "large BLOB in numeric order_index", table: "video_members", column: "order_index",
+        update: "UPDATE video_members SET order_index=? WHERE id=?", value: Buffer.alloc(180_000, 120), expected: "blob" },
     ];
     for (let index = 0; index < storageCases.length; index++) {
       const scenario = storageCases[index];
@@ -720,14 +725,17 @@ if (runUnderRootTsx(import.meta.url)) {
           id: chapterId, video_id: videoId, chapter_label: "Storage class",
           chapter_time: 63, note: "valid", created_at: T0, updated_at: T0,
         });
-        sqlite.prepare(scenario.update).run(chapterId);
-        assert.equal(
-          sqlite.prepare("SELECT typeof(" + scenario.column + ") AS storage_class FROM video_chapters WHERE id=?")
-            .get(chapterId).storage_class,
-          "blob",
-          scenario.name + " must remain a BLOB after SQLite affinity",
-        );
+        const table = scenario.table ?? "video_chapters";
+        const rowId = scenario.table ? memberId : chapterId;
+        const args = scenario.value === undefined ? [rowId] : [scenario.value, rowId];
+        sqlite.prepare(scenario.update).run(...args);
+        const storage = sqlite.prepare("SELECT typeof(" + scenario.column + ") AS storage_class, length(CAST(" +
+          scenario.column + " AS BLOB)) AS raw_bytes FROM " + table + " WHERE id=?").get(rowId);
+        assert.equal(storage.storage_class, scenario.expected ?? "blob",
+          scenario.name + " must retain its wrong storage class after SQLite affinity");
+        if (scenario.table) assert.equal(storage.raw_bytes, 180_000);
         const baseD1 = createD1(sqlite);
+        let firstRows = null;
         let finalRows = null;
         const d1 = {
           ...baseD1,
@@ -741,6 +749,7 @@ if (runUnderRootTsx(import.meta.url)) {
                   ...bound,
                   async all() {
                     const result = await bound.all();
+                    if (sql.includes("identityBudget AS MATERIALIZED")) firstRows = result.results;
                     if (sql.includes("snapshotBudget AS MATERIALIZED")) finalRows = result.results;
                     return result;
                   },
@@ -756,6 +765,8 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(res.stats.statements, 3, scenario.name);
         assert.equal(res.stats.writes, 0, scenario.name);
         assert.equal(res.stats.batches, 0, scenario.name);
+        assert.deepEqual(firstRows.map(row => Object.keys(row).sort()), [["id","k"],["id","k"]], scenario.name);
+        assert.deepEqual(firstRows.map(row => [row.k, row.id]), [[0, videoId], [1, memberId]], scenario.name);
         assert.deepEqual(finalRows.map(row => row.k), [4], scenario.name);
       } finally {
         sqlite.exec("ROLLBACK TO " + savepoint + "; RELEASE " + savepoint);
