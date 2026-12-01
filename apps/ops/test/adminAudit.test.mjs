@@ -993,7 +993,8 @@ test("MIG-0733 U02/U03: out-of-range audit dates retain all read-only views and 
       assert.equal(state.status,"ok");
       const html=renderToStaticMarkup(React.createElement(AuditListContent,{query,state,api}));
       assert.match(html,/aud-1/);
-      assert.match(html,/<time>-<\/time>/);
+      assert.match(html,/href="\/admin\/audit\/aud-1"[^>]*>-<\/a>/,
+        view+" invalid timestamp remains a linked CURRENT fallback");
     }
     const detailState=await api.detail("aud-1");
     assert.equal(detailState.status,"ok");
@@ -1202,8 +1203,8 @@ test("MIG-0733: deleted operator, malformed snapshot and recorded X ID fallback"
     {id:"op1",name:"LIVE_NAME",x_name:null,active_x_user_id:"new"},
   ]);
   assert.match(malformed,/LIVE_NAME/);
-  assert.match(malformed,/@recorded/);
-  assert.doesNotMatch(malformed,/@new/);
+  assert.match(malformed,/@new/,"malformed snapshots fall back to the live operator X ID like CURRENT");
+  assert.doesNotMatch(malformed,/@recorded/);
 });
 
 test("MIG-0733 U04: read-only audit detail never exposes restore action without explicit acceptance flag", () => {

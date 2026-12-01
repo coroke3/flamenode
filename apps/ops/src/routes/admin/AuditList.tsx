@@ -129,7 +129,7 @@ function AuditResults({ query, data, api }: {
       : query.view === "table" ? <div style={{overflowX: "auto"}}><table className="fn-table">
         <thead><tr><th>日時</th><th>テーブル</th><th>操作</th><th>対象 ID</th><th>復元</th><th>実行者</th><th>変更差分サマリ</th></tr></thead>
         <tbody>{data.rows.map(row => <tr key={row.id}>
-          <td><a href={"/admin/audit/" + encodeURIComponent(row.id)} style={{whiteSpace:"nowrap"}}><time>{dateLabel(row.created_at)}</time></a>
+          <td><a href={"/admin/audit/" + encodeURIComponent(row.id)} style={{whiteSpace:"nowrap"}}>{dateLabel(row.created_at)}</a>
             <div className="fn-muted fn-text-xs">{formatRelative(row.created_at)}</div></td>
           <td style={{fontFamily:"monospace",fontSize:12}}>{row.table_name}</td>
           <td><OperationLabel operation={row.operation}/></td>
@@ -141,11 +141,10 @@ function AuditResults({ query, data, api }: {
       : query.view === "timeline" ? <AuditTimeline rows={data.rows} operators={operators} api={api}/>
       : <div className="fn-grid" role="list">
           {data.rows.map(row => <article key={row.id} className="fn-panel" role="listitem">
-            <p><time>{dateLabel(row.created_at)}</time> <span className="fn-muted fn-text-xs">{formatRelative(row.created_at)}</span> <OperationLabel operation={row.operation}/> <RestoreStatusLabel status={row.restore_status}/></p>
+            <p><a href={"/admin/audit/" + encodeURIComponent(row.id)} style={{fontFamily:"monospace",fontSize:12,color:"var(--text-secondary)"}}>{dateLabel(row.created_at)}</a> <span className="fn-muted fn-text-xs">{formatRelative(row.created_at)}</span> <OperationLabel operation={row.operation}/> <RestoreStatusLabel status={row.restore_status}/></p>
             <p><AuditTarget row={row}/></p>
             <p><ActorLabel row={row} operators={operators}/></p>
             <AuditSummary row={row} api={api}/>
-            <p><a href={"/admin/audit/" + encodeURIComponent(row.id)}>詳細を見る</a></p>
           </article>)}
         </div>}
   </>;
