@@ -2697,7 +2697,7 @@ test("Issue #732: cold baseline never masks a warm over-budget failure", () => {
   assert.equal(withCold[0].agg.coldMax, 2);
   assert.equal(withCold[0].agg.noiseMs, 1);
   assert.equal(withCold[0].agg.verdict, "FAIL", "12 - warm noise 1 >= S2 budget 7");
-  assert.equal(withoutCold[0].agg.verdict, "FAIL", "--skip-cold must not change warm verdict");
+  assert.equal(withoutCold[0].agg.verdict, "FAIL", "at fixed resolution, --skip-cold does not change warm CPU arithmetic");
   assert.equal(withCold[1].agg.verdict, "NOISE_FLOOR");
   assert.equal(judge(12, 7, { noiseMs: 80 }), "INCONCLUSIVE",
     "reproduce the former masked failure with cold-inclusive noise");
@@ -2727,6 +2727,107 @@ test("Issue #732: cold CPU has no role in warm pass or strict quiet-host STOP", 
   ];
   applyBudgetVerdicts(insufficient, { resolutionMs: 0 });
   assert.equal(insufficient[0].agg.verdict, "STOP_SAMPLES", "each warm kind requires 50 samples");
+});
+
+test("Issue #732: observed sampling uncertainty from every request phase retains the host gate", async () => {
+  const nodes = [{ id: 1, callFrame: { functionName: "(idle)" } },
+    { id: 2, callFrame: { functionName: "handler" } }];
+  const profile = (samples, timeDeltas, tail = 0) => summarizeMeasuredCpuProfile({
+    startTime: 0, endTime: timeDeltas.reduce((sum, us) => sum + us, tail),
+    nodes, samples, timeDeltas,
+  }, 100);
+  const fine = ticks => profile(Array(ticks).fill(2), Array(ticks).fill(100));
+  const coarse = { idle: profile([1], [5000]), busy: profile([2], [5000]),
+    tail: profile([1], [100], 5000) };
+  for (const [phase, shape] of [
+    ["fine", null], ["warmup", "idle"], ["prime", "idle"], ["measured", "idle"],
+    ["cold", "idle"], ["cold", "busy"], ["cold", "tail"],
+  ]) {
+    let quantum = 0.1, injected = 0, build = 0, thread = 0;
+    const ordinals = new Map();
+    const kinds = prefix => Object.fromEntries(WARM_KINDS.map(kind => [
+      kind, () => ({ method: "GET", path: prefix + "/" + kind, expect: [200] }),
+    ]));
+    const scenarios = [
+      { id: "BASELINE", runtimeClass: "S2", kinds: kinds("/baseline") },
+      { id: "RH-013", runtimeClass: "S2", kinds: kinds("/route"),
+        ...(phase === "prime" ? { warmModes: {
+          "scheduled-warm": { path: "/prime", expectCache: "HIT", verifyBodyReuse: true },
+        } } : {}) },
+    ];
+    const measured = (path, kind) => {
+      const hit = shape !== null && phase === kind && injected === 0 &&
+        (kind === "prime" ? path === "/prime" :
+          kind === "warmup" ? path === "/baseline/normal" : path === "/route/normal");
+      if (hit) injected++;
+      const p = hit ? coarse[shape] : fine(kind === "cold" ? 1 : path.startsWith("/baseline/") ? 5 : 55);
+      quantum = Math.max(quantum, p.resolutionMs);
+      return { status: 200, cpuMs: p.busyMs, bytes: 2, d1: 0,
+        d1RowsReturned: 0, d1PerQueryRows: [], cacheState: kind === "prime" ? "MISS" : "HIT",
+        bodyHash: "a".repeat(64), replayStatusMismatch: false, replayRowsMismatch: false,
+        responseBodyMismatch: false };
+    };
+    const wr = {
+      supportsCacheApi: true, get resolutionMs() { return quantum; },
+      cpuSource: "local D1/R2 SIMULATOR CPU INCLUDED (--d1 sim)",
+      run: async spec => {
+        const n = (ordinals.get(spec.path) ?? 0) + 1;
+        ordinals.set(spec.path, n);
+        return measured(spec.path, spec.path === "/prime" ?
+          (n % 2 ? "prime" : "named") : n === 1 ? "warmup" : "measured");
+      },
+      runFirstRequest: async spec => ({
+        ...measured(spec.path, "cold"), isFirstIsolateRequest: true,
+        coldGeneration: "b" + (++build), coldProcessId: build, requestOrdinal: 1,
+      }),
+      clearCache: async () => {}, reload: async () => {}, close: async () => {},
+    };
+    const inproc = {
+      exec: async () => {}, setR2: async () => {}, recordForReplay: async () => null,
+      recordFirstRequest: async spec => ({
+        script: [], coldRequest: spec, coldRecorder: { threadId: ++thread, requestOrdinal: 1 },
+      }),
+      close: async () => {},
+    };
+    const target = createReplayTarget(inproc, wr);
+    try {
+      const results = [];
+      for (const sc of scenarios) {
+        const warmups = [];
+        const samples = await runScenario(target, sc,
+          { warmup: 1, samples: MIN_SAMPLES }, { tagSeq: 0 }, [], warmups);
+        results.push({ id: sc.id, runtimeClass: sc.runtimeClass, samples,
+          standardWarmupReceipts: warmups, expectedWarmKinds: Object.keys(sc.warmModes ?? {}) });
+      }
+      const cold = await runCold(target, scenarios, { coldSamples: 1 });
+      for (const r of results) r.samples.push(...cold.get(r.id));
+      const gate = applyBudgetVerdicts(results, {
+        resolutionMs: target.resolutionMs, standardWarmupCount: 1, measuredCount: MIN_SAMPLES,
+      });
+      const label = phase + "/" + shape;
+      const expectedQuantum = shape === null ? 0.1 : coarse[shape].resolutionMs;
+      assert.equal(injected, shape === null ? 0 : 1, label + " phase");
+      assert.equal(target.resolutionMs, expectedQuantum, label + " quantum");
+      assert.equal(gate.noiseFloorMs, 0.5, label + " warm noise");
+      assert.equal(gate.baselineColdMaxMs, 0.1, label + " baseline cold CPU");
+      assert.equal(gate.baselineUpperBoundMs, 0.5 + expectedQuantum, label + " upper bound");
+      assert.equal(gate.quietBaseline, shape === null, label + " host gate");
+      assert.equal(results[0].agg.overallMax, 0.5, label + " baseline warm max");
+      assert.equal(results[1].agg.overallMax, 5.5, label + " route warm max");
+      assert.equal(results[1].agg.coldMax, phase === "cold" ? coarse[shape].busyMs : 0.1,
+        label + " route cold CPU");
+      assert.equal(results[1].agg.kinds.cold.n, 1, label + " cold diagnostic count");
+      assert.equal(results[1].agg.kinds.cold.verifiedIsolateStarts, 1, label + " cold identity");
+      assert.equal(results[1].agg.verdict, shape === null ? "PASS" : "STOP_BASELINE", label);
+      for (const r of results) {
+        assert.equal(r.agg.standardWarmupEvidence.valid, true, label + " warmup evidence");
+        for (const kind of [...WARM_KINDS, ...r.expectedWarmKinds]) {
+          assert.equal(r.agg.kinds[kind].n, MIN_SAMPLES, label + " " + kind);
+          assert.equal(r.agg.kinds[kind].unexpectedStatus, 0, label + " receipt");
+        }
+      }
+    } finally { await target.close(); }
+  }
 });
 
 test("aggregate reports per-kind stats, sample-count adequacy and unexpected statuses", () => {
