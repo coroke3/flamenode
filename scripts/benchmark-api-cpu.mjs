@@ -715,15 +715,13 @@ export function enforceCpuMeasurementEnvironment(results, {
   mode, d1, platform, only = null, skipCold = false, coldSamples = 0, warmup = 0,
   baselineGateStopReason = null,
 }) {
-  let stopReason = baselineGateStopReason ? "STOP_BASELINE" : null;
-  if (stopReason) {
-    // The selected plan is deliberately incomplete because the host failed
-    // the mandatory preflight; keep this more-specific stop in the report.
-  } else if (mode !== "wrangler") stopReason = "STOP_PROXY";
+  let stopReason = null;
+  if (mode !== "wrangler") stopReason = "STOP_PROXY";
   else if (platform !== "linux") stopReason = "STOP_PLATFORM";
   else if (d1 !== "replay") stopReason = "STOP_D1_SIM";
   else if (only != null) stopReason = "STOP_PARTIAL";
   else if (warmup < 10) stopReason = "STOP_WARMUP";
+  else if (baselineGateStopReason) stopReason = "STOP_BASELINE";
   // Every requested cold observation must be present and independently
   // verified. A qualifying subset must not hide missing or unverified rows.
   else if (skipCold || !Number.isSafeInteger(coldSamples) || coldSamples < MIN_SAMPLES

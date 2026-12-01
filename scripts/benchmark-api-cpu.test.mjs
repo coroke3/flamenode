@@ -2711,6 +2711,11 @@ test("MIG-0639: BASELINE preflight stops remaining route work only when the host
     baselineGateStopReason:stopped.baselineGateStopReason,
   });
   assert.deepEqual(stoppedEnvironment,{eligible:false,stopReason:"STOP_BASELINE"});
+  const proxyEnvironment = enforceCpuMeasurementEnvironment(stopped.results,{
+    mode:"inproc",d1:"sim",platform:"win32",warmup:opts.warmup,coldSamples:MIN_SAMPLES,
+    baselineGateStopReason:stopped.baselineGateStopReason,
+  });
+  assert.deepEqual(proxyEnvironment,{eligible:false,stopReason:"STOP_PROXY"},"environment restrictions retain precedence over baseline stop");
   const stoppedMarkdown = renderMarkdown(stopped.results,{digits:2,label:"test"});
   assert.match(stoppedMarkdown,/Campaign stopped after BASELINE preflight/);
   assert.match(stoppedMarkdown,/Not measured \(no route CPU verdict claimed\): RH-020/);
