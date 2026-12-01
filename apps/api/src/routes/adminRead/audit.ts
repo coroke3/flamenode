@@ -200,8 +200,15 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     "    sum(CASE WHEN metadata_weight BETWEEN 64 AND " + STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT +
       " THEN metadata_weight ELSE 0 END) OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS metadata_cumulative",
     "  FROM sized",
+    // Reserve identity bytes only for the prefix that can actually be returned.
+    // Rows at/after the first identity cutoff must not consume that prefix's
+    // metadata budget. The cutoff remains independent of metadata admission.
+    "), cutoff AS MATERIALIZED (",
+    "  SELECT min(seq) AS seq FROM budgeted WHERE identity_weight > " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
+      " OR identity_cumulative > " + STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT,
     "), identity_total AS MATERIALIZED (",
-    "  SELECT coalesce(sum(identity_weight), 0) AS weight FROM sized",
+    "  SELECT coalesce(sum(identity_weight), 0) AS weight FROM budgeted",
+    "  WHERE seq < coalesce((SELECT seq FROM cutoff), 2147483647)",
     "), admitted AS MATERIALIZED (",
     "  SELECT *,",
     "    CASE WHEN identity_weight <= " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
@@ -213,8 +220,6 @@ export function buildStagedAuditListMetadataSql(where: string): string {
       " AND (SELECT weight FROM identity_total) + metadata_cumulative <= " +
       STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT + " THEN 1 ELSE 0 END AS metadata_admitted",
     "  FROM budgeted",
-    "), cutoff AS MATERIALIZED (",
-    "  SELECT min(seq) AS seq FROM admitted WHERE identity_admitted = 0",
     "), prefix AS MATERIALIZED (",
     "  SELECT * FROM admitted",
     "  WHERE identity_admitted = 1 AND seq < coalesce((SELECT seq FROM cutoff), 2147483647)",

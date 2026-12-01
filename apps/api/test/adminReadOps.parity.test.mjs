@@ -852,6 +852,34 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(prefixRows.filter(row => row.kind === 1).map(row => ({
         id: row.id, reason: row.reason, details_unavailable: row.details_unavailable,
       })), [{ id: "prefix-ordinary", reason: "retain this metadata", details_unavailable: 0 }]);
+      // Several individually rejected identities after the cutoff must not
+      // reserve bytes for rows that can never enter the returned prefix.
+      const rejectedTailTarget = "prefix-rejected-tail";
+      add("retained-prefix", rejectedTailTarget, T0 + 70, {
+        actor: JSON.stringify({ name: "immutable actor" }), reason: "keep prefix",
+      });
+      for (let i = 0; i < 4; i++) {
+        add(String.fromCharCode(1).repeat(3000) + i, rejectedTailTarget, T0 + 69 - i, {
+          reason: "outside returned prefix",
+        });
+      }
+      const rejectedTailRows = query.all(rejectedTailTarget, 10);
+      const rejectedTailHeader = rejectedTailRows[0];
+      const retained = rejectedTailRows.filter(row => row.kind === 1);
+      assert.equal(rejectedTailHeader.selected_count, 5);
+      assert.equal(rejectedTailHeader.identity_cutoff, 2);
+      assert.equal(rejectedTailHeader.truncated, 1);
+      assert.equal(rejectedTailHeader.first_identity_unavailable, 0);
+      assert.deepEqual(retained.map(row => ({
+        id: row.id, reason: row.reason, actor: row.actor_snapshot_json, unavailable: row.details_unavailable,
+      })), [{
+        id: "retained-prefix", reason: "keep prefix",
+        actor: JSON.stringify({ name: "immutable actor" }), unavailable: 0,
+      }]);
+      assert.equal(rejectedTailHeader.identity_weight_total, retained[0].identity_weight);
+      assert.equal(rejectedTailHeader.transfer_weight_total,
+        retained[0].identity_weight + retained[0].metadata_weight);
+      assert.ok(rejectedTailHeader.transfer_weight_total <= STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT);
       assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
 
       // Instrument the JSON construction boundary itself in this isolated
