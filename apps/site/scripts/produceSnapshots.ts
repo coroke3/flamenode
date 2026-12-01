@@ -134,6 +134,17 @@ export function assertUniqueSnapshotKeys(snapshots: readonly Pick<ProducedSnapsh
   }
 }
 
+function assertSnapshotWritePaths(snapshots: readonly Pick<ProducedSnapshot, "key">[]): void {
+  // Only canonical build-local snapshot paths, never raw R2 keys or aliases.
+  // All current producer keys have one kind directory and a JSON filename.
+  for (const { key } of snapshots) {
+    if (typeof key !== "string" || !key.endsWith(".json") ||
+        !/^snapshot\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.json$/.test(key)) {
+      throw new Error("snapshot writer: invalid build-local snapshot key");
+    }
+  }
+}
+
 export interface ProduceReport {
   generation: string;
   keys: number;
@@ -677,6 +688,7 @@ export function writeSnapshotDir(outDir: string, result: ProduceResult): Record<
   // Exported callers can supply a ProduceResult without using produceSnapshots.
   // Check the entire key set before touching any output, not during the loop.
   assertUniqueSnapshotKeys(result.snapshots);
+  assertSnapshotWritePaths(result.snapshots);
   for (const snapshot of result.snapshots) {
     const file = path.join(outDir, snapshot.key);
     fs.mkdirSync(path.dirname(file), { recursive: true });

@@ -2625,6 +2625,72 @@ test("MIG-0509 regression: snapshot writer rejects duplicate build-local keys be
   }
 });
 
+test("MIG-0509 regression: snapshot writer rejects noncanonical build-local paths before any write", () => {
+  const generation = "gen-path-writer";
+  const keys = [
+    "snapshot/about-stats/current.json", "snapshot/list/first-page.json",
+    "snapshot/sitemap/videos.json", "snapshot/recommend/current.json",
+    "snapshot/top/current.json", "snapshot/trending/current.json",
+    "snapshot/users-index/current.json", "snapshot/public-x-icon-map/current.json",
+    "snapshot/event-index/current.json", "snapshot/event-detail/index.json",
+    "snapshot/event-detail/Index.json", "snapshot/event-release/-event.json",
+    "snapshot/video-detail/_video.json", "snapshot/user-profile/index.json",
+    "snapshot/user-profile/__proto__.works.2.json", "snapshot/user-profile/index.collabs.5.json",
+  ];
+  const valid = keys.map(key => wrapSnapshot(key, generation, {key}));
+  const result = {
+    ...produced.result,
+    snapshots: valid,
+    manifest: {schemaVersion:1,generation,allowedKeys:keys,blockedKeys:[]},
+    rules: {title:"test-only"},
+  };
+  const invalid = [
+    "../outside.json", "snapshot/../manifest.json",
+    "snapshot/event-index/../event-index/current.json",
+    "snapshot/event-index/./current.json", "snapshot//event-index/current.json",
+    "snapshot/event-index//current.json", "snapshot\\event-index\\current.json",
+    "/snapshot/event-index/current.json", "C:/snapshot/event-index/current.json",
+    "manifest.json", "rules-current.json", "events/index.json",
+    "snapshot/event-index/current.json/child.json", "snapshot/event-index/.json",
+    "snapshot/event-index/current..json", "snapshot/event-index/current.json\n",
+    "snapshot/event-index/current.json\0", "", null, 23,
+  ];
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),"mig0509-path-writer-"));
+  try {
+    const fresh = path.join(root,"fresh");
+    const existing = path.join(root,"existing");
+    const outside = path.join(root,"outside.json");
+    fs.writeFileSync(outside,"outside");
+    fs.mkdirSync(path.dirname(path.join(existing,keys[0])),{recursive:true});
+    const before = [
+      [keys[0],"old payload"], ["manifest.json","old manifest"],
+      ["rules-current.json","old rules"], ["sentinel.txt","keep"],
+    ];
+    for (const [key,value] of before) fs.writeFileSync(path.join(existing,key),value);
+    for (const key of invalid) {
+      // A malformed programmatic result may bypass wrapSnapshot/produceSnapshots.
+      const candidate = {...result,snapshots:[valid[0],valid[1],{key,json:"invalid"}]};
+      for (const out of [fresh,existing]) {
+        assert.throws(()=>writeSnapshotDir(out,candidate),/invalid build-local snapshot key/);
+        assert.equal(fs.readFileSync(outside,"utf8"),"outside");
+      }
+      assert.equal(fs.existsSync(fresh),false,"no fresh output directory created");
+      for (const [k,v] of before) assert.equal(fs.readFileSync(path.join(existing,k),"utf8"),v,k);
+      assert.equal(fs.existsSync(path.join(existing,keys[1])),false,"no intermediate payload");
+    }
+    const env = writeSnapshotDir(existing,result);
+    for (const snapshot of valid) {
+      assert.equal(fs.readFileSync(path.join(existing,snapshot.key),"utf8"),snapshot.json,snapshot.key);
+    }
+    assert.deepEqual(JSON.parse(fs.readFileSync(env.FLAMENODE_SNAPSHOT_MANIFEST_FILE,"utf8")),result.manifest);
+    assert.deepEqual(JSON.parse(fs.readFileSync(env.FLAMENODE_RULES_SNAPSHOT_FILE,"utf8")),result.rules);
+    assert.equal(fs.readFileSync(outside,"utf8"),"outside");
+    assert.equal(fs.readFileSync(path.join(existing,"sentinel.txt"),"utf8"),"keep");
+  } finally {
+    fs.rmSync(root,{recursive:true,force:true});
+  }
+});
+
 test("MIG-0509 regression: mirror rejects missing result arrays instead of treating them as empty", async () => {
   const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
   const scratch = new DatabaseSync(":memory:");
