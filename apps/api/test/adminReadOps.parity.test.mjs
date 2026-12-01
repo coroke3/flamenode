@@ -1409,6 +1409,10 @@ if (runUnderRootTsx(import.meta.url)) {
         "only the target filter and selected-row limit are bound; operator IDs are derived inside SQL");
       assert.equal((sql.match(/\bWITH\b/gi) ?? []).length, 1,
         "all staged projections are flattened into one top-level WITH clause");
+      assert.match(sql, /SELECT hex\(CAST\(a\.id AS BLOB\)\) AS id_hex,/,
+        "the composed diff CTE carries only its join identity and bounded hex pair");
+      assert.doesNotMatch(sql, /a\.actor_snapshot_json|a\.restore_unavailable_message/,
+        "the diff intermediate must not materialize unrelated verbose audit columns");
       const query = db.prepare(sql);
       const rows = query.all("composed", 100);
       const header = rows[0];

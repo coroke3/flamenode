@@ -671,6 +671,26 @@ export function buildStagedAuditListComposedSql(where: string): string {
   const metadata = renameStagedSqlCtes(metadataParsed, "metadata_", ["selected"]);
   const diffParsed = splitStagedSqlWith(buildStagedAuditListDiffSql(""), "diff");
   const diff = renameStagedSqlCtes(diffParsed, "diff_", ["selected"]);
+  // The composed consumer needs only the audit identity and admitted byte pair.
+  // Do not materialize the standalone builder's unrelated verbose audit columns.
+  diff.select = replaceOnce(
+    diff.select,
+    "SELECT " + AUDIT_ROW_COLUMNS + ",",
+    "SELECT hex(CAST(a.id AS BLOB)) AS id_hex,",
+    "narrow composed diff projection",
+  );
+  diff.select = replaceOnce(
+    diff.select,
+    "THEN a.before_json ELSE NULL END AS diff_before",
+    "AND a.before_json IS NOT NULL THEN hex(CAST(a.before_json AS BLOB)) ELSE NULL END AS diff_before_hex",
+    "hex composed before diff",
+  );
+  diff.select = replaceOnce(
+    diff.select,
+    "THEN a.after_json ELSE NULL END AS diff_after",
+    "AND a.after_json IS NOT NULL THEN hex(CAST(a.after_json AS BLOB)) ELSE NULL END AS diff_after_hex",
+    "hex composed after diff",
+  );
 
   let operatorSql = STAGED_AUDIT_OPERATOR_SQL;
   operatorSql = replaceOnce(
@@ -772,32 +792,63 @@ export function buildStagedAuditListComposedSql(where: string): string {
   const nullFields = (fields: string[]): string =>
     fields.map(field => "NULL AS " + field).join(",\n  ");
 
-  const metadataTransfer = "(SELECT transfer_weight_total FROM metadata WHERE kind = 0)";
-  const diffWeight =
-    "(SELECT coalesce(sum(CASE WHEN diff_admitted = 1 THEN 128 + 6 * " +
-    "(coalesce(length(CAST(diff_before AS BLOB)), 0) + coalesce(length(CAST(diff_after AS BLOB)), 0)) " +
-    "ELSE 0 END), 0) FROM diff)";
-  const operatorTransfer = "(SELECT transfer_weight_total FROM operator_rows WHERE kind = 0)";
-  const combinedTransfer = metadataTransfer + " + " + diffWeight + " + " + operatorTransfer;
-
-  const headerSelect = [
-    "(SELECT selected_count FROM metadata WHERE kind = 0) AS selected_count",
-    "(SELECT identity_cutoff FROM metadata WHERE kind = 0) AS identity_cutoff",
-    "(SELECT first_identity_unavailable FROM metadata WHERE kind = 0) AS first_identity_unavailable",
-    "(SELECT truncated FROM metadata WHERE kind = 0) AS metadata_truncated",
-    "(SELECT identity_weight_total FROM metadata WHERE kind = 0) AS identity_weight_total",
-    "(SELECT metadata_weight_total FROM metadata WHERE kind = 0) AS metadata_weight_total",
-    metadataTransfer + " AS metadata_transfer_weight_total",
-    diffWeight + " AS diff_weight_total",
-    "(SELECT count(DISTINCT actor_user_id_hex) FROM metadata WHERE kind = 1) AS operator_source_count",
-    "(SELECT selected_count FROM operator_rows WHERE kind = 0) AS operator_selected_count",
-    "(SELECT returned_count FROM operator_rows WHERE kind = 0) AS operator_returned_count",
-    "(SELECT input_overflow FROM operator_rows WHERE kind = 0) AS operator_input_overflow",
-    "(SELECT truncated FROM operator_rows WHERE kind = 0) AS operator_truncated",
-    operatorTransfer + " AS operator_transfer_weight_total",
-    "CASE WHEN (" + combinedTransfer + ") <= " + STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT +
-      " THEN (" + combinedTransfer + ") ELSE " +
+  // Aggregate each component once, then combine header rows with joins rather
+  // than repeating scalar subqueries over already-composed CTEs.
+  const diffTotals = [
+    "diff_totals AS MATERIALIZED (",
+    "  SELECT coalesce(sum(CASE WHEN diff_admitted = 1 THEN 128 + 3 * (",
+    "    coalesce(length(CAST(diff_before_hex AS BLOB)), 0) +",
+    "    coalesce(length(CAST(diff_after_hex AS BLOB)), 0)) ELSE 0 END), 0) AS diff_weight_total",
+    "  FROM diff",
+    ")",
+  ].join("\n");
+  const operatorSource = [
+    "operator_source AS MATERIALIZED (",
+    "  SELECT count(DISTINCT actor_user_id_hex) AS operator_source_count",
+    "  FROM metadata WHERE kind = 1",
+    ")",
+  ].join("\n");
+  const header = [
+    "header AS MATERIALIZED (",
+    "  SELECT",
+    "    m.selected_count AS selected_count,",
+    "    m.identity_cutoff AS identity_cutoff,",
+    "    m.first_identity_unavailable AS first_identity_unavailable,",
+    "    m.truncated AS metadata_truncated,",
+    "    m.identity_weight_total AS identity_weight_total,",
+    "    m.metadata_weight_total AS metadata_weight_total,",
+    "    m.transfer_weight_total AS metadata_transfer_weight_total,",
+    "    d.diff_weight_total AS diff_weight_total,",
+    "    s.operator_source_count AS operator_source_count,",
+    "    o.selected_count AS operator_selected_count,",
+    "    o.returned_count AS operator_returned_count,",
+    "    o.input_overflow AS operator_input_overflow,",
+    "    o.truncated AS operator_truncated,",
+    "    o.transfer_weight_total AS operator_transfer_weight_total,",
+    "    CASE WHEN m.transfer_weight_total + d.diff_weight_total + o.transfer_weight_total <= " +
+      STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT +
+      " THEN m.transfer_weight_total + d.diff_weight_total + o.transfer_weight_total ELSE " +
       (STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT + 1) + " END AS transfer_weight_total",
+    "  FROM metadata m CROSS JOIN operator_rows o CROSS JOIN diff_totals d CROSS JOIN operator_source s",
+    "  WHERE m.kind = 0 AND o.kind = 0",
+    ")",
+  ].join("\n");
+  const headerSelect = [
+    "h.selected_count AS selected_count",
+    "h.identity_cutoff AS identity_cutoff",
+    "h.first_identity_unavailable AS first_identity_unavailable",
+    "h.metadata_truncated AS metadata_truncated",
+    "h.identity_weight_total AS identity_weight_total",
+    "h.metadata_weight_total AS metadata_weight_total",
+    "h.metadata_transfer_weight_total AS metadata_transfer_weight_total",
+    "h.diff_weight_total AS diff_weight_total",
+    "h.operator_source_count AS operator_source_count",
+    "h.operator_selected_count AS operator_selected_count",
+    "h.operator_returned_count AS operator_returned_count",
+    "h.operator_input_overflow AS operator_input_overflow",
+    "h.operator_truncated AS operator_truncated",
+    "h.operator_transfer_weight_total AS operator_transfer_weight_total",
+    "h.transfer_weight_total AS transfer_weight_total",
   ];
 
   const auditSelect = [
@@ -829,8 +880,8 @@ export function buildStagedAuditListComposedSql(where: string): string {
   ];
   const diffSelect = [
     "CASE WHEN d.diff_admitted = 1 THEN 1 ELSE 0 END AS diff_admitted",
-    "CASE WHEN d.diff_admitted = 1 AND d.diff_before IS NOT NULL THEN hex(CAST(d.diff_before AS BLOB)) ELSE NULL END AS diff_before_hex",
-    "CASE WHEN d.diff_admitted = 1 AND d.diff_after IS NOT NULL THEN hex(CAST(d.diff_after AS BLOB)) ELSE NULL END AS diff_after_hex",
+    "CASE WHEN d.diff_admitted = 1 THEN d.diff_before_hex ELSE NULL END AS diff_before_hex",
+    "CASE WHEN d.diff_admitted = 1 THEN d.diff_after_hex ELSE NULL END AS diff_after_hex",
   ];
   const operatorSelect = [
     "o.id AS operator_id_hex",
@@ -869,21 +920,23 @@ export function buildStagedAuditListComposedSql(where: string): string {
     operatorJsonInput,
     ...operator.ctes.map(renderStagedSqlCte),
     renderStagedSqlCte({ name: "operator_rows", body: operator.select }),
+    diffTotals,
+    operatorSource,
+    header,
   ];
 
   const selects = [
     "SELECT 0 AS kind, 0 AS seq,",
     "  " + headerSelect.join(",\n  ") + ",",
     "  " + nullFields(auditFields.concat(diffFields, operatorFields)),
-    "FROM metadata m CROSS JOIN operator_rows o",
-    "WHERE m.kind = 0 AND o.kind = 0",
+    "FROM header h",
     "UNION ALL",
     "SELECT 1 AS kind, m.seq,",
     "  " + nullFields(headerFields) + ",",
     "  " + auditSelect.join(",\n  ") + ",",
     "  " + diffSelect.join(",\n  ") + ",",
     "  " + nullFields(operatorFields),
-    "FROM metadata m LEFT JOIN diff d ON m.id_hex = hex(CAST(d.id AS BLOB))",
+    "FROM metadata m LEFT JOIN diff d ON m.id_hex = d.id_hex",
     "WHERE m.kind = 1",
     "UNION ALL",
     "SELECT 2 AS kind, o.seq,",
