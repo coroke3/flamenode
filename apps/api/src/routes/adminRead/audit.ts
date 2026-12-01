@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { parseAuditDiff } from "@flamenode/server-core/audit/diff";
 import type {
   AdminAuditDetailResponse,
   AdminAuditListResponse,
@@ -45,6 +46,78 @@ const AUDIT_ROW_COLUMNS =
   "length(before_json) AS before_len, length(after_json) AS after_len, length(inverse_patch_json) AS inverse_len";
 
 type AuditLengthColumns = { before_len: number | null; after_len: number | null; inverse_len: number | null };
+
+// Staged #467 handoff: one replacement list statement, never a per-row or
+// fourth D1 request. Not wired into GET /audit and not a public DTO. The
+// existing filter predicates are fixed trusted SQL fragments, with all
+// request values bound separately. Rowids/ranks are statement-local only.
+// These conservative weights cover the additional admitted TEXT pair under
+// faithful UTF-8 decoding; they do not bound the existing metadata/actor
+// transfer, actual D1 provider envelope, malformed UTF-8 expansion or CPU.
+export const STAGED_DIFF_ROW_WEIGHT_LIMIT = 16 * 1024;
+export const STAGED_DIFF_TOTAL_WEIGHT_LIMIT = 32 * 1024;
+
+export function buildStagedAuditListDiffSql(where: string): string {
+  const columns = ["a.before_json", "a.after_json"];
+  const storage = columns.map(col => `(${col} IS NULL OR (typeof(${col}) = 'text' AND instr(CAST(${col} AS BLOB), X'00') = 0))`).join(" AND ");
+  const bytes = columns.map(col => `coalesce(length(CAST(${col} AS BLOB)), 0)`).join(" + ");
+  const eligible = `weight BETWEEN 128 AND ${STAGED_DIFF_ROW_WEIGHT_LIMIT}`;
+  const admitted = `(${eligible} AND cumulative <= ${STAGED_DIFF_TOTAL_WEIGHT_LIMIT})`;
+  // Preserve selected metadata and CURRENT's unspecified timestamp ties.
+  // Individually ineligible rows contribute zero; among eligible rows the
+  // cumulative budget admits only a newest-first prefix. Every rejected
+  // row remains present with an explicit unavailable receipt.
+  return `WITH selected AS MATERIALIZED (
+    SELECT rowid AS rid, row_number() OVER (ORDER BY created_at DESC) AS seq
+    FROM audit_logs${where} ORDER BY created_at DESC LIMIT ?
+  ), sized AS MATERIALIZED (
+    SELECT s.rid, s.seq,
+      CASE WHEN a.operation = 'UPDATE' AND ${storage}
+      THEN 128 + 6 * (${bytes}) ELSE NULL END AS weight
+    FROM selected s CROSS JOIN audit_logs a ON a.rowid = s.rid
+  ), budgeted AS MATERIALIZED (
+    SELECT rid, seq, weight,
+      sum(CASE WHEN ${eligible} THEN weight ELSE 0 END)
+        OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cumulative
+    FROM sized
+  )
+  SELECT ${AUDIT_ROW_COLUMNS},
+    CASE WHEN ${admitted} THEN 1 ELSE 0 END AS diff_admitted,
+    CASE WHEN ${admitted} THEN a.before_json ELSE NULL END AS diff_before,
+    CASE WHEN ${admitted} THEN a.after_json ELSE NULL END AS diff_after
+  FROM budgeted b CROSS JOIN audit_logs a ON a.rowid = b.rid ORDER BY b.seq`;
+}
+
+type StagedAuditDiffReceipt = {
+  diff_admitted: number;
+  diff_before: string | null;
+  diff_after: string | null;
+};
+type StagedAuditDiffSummary =
+  | { status: "known"; count: number; keys: string[] }
+  | { status: "unavailable" };
+
+// Use the exact shared CURRENT algorithm, not stored changed_keys_json,
+// SQLite value equality, or canonicalized nested objects. Bodies never
+// belong in the public list DTO. Keep unknown distinct from a real empty
+// diff; CURRENT's malformed-JSON empty result is preserved when admitted.
+export function summarizeStagedAuditListDiff(row: StagedAuditDiffReceipt): StagedAuditDiffSummary {
+  if (row.diff_admitted !== 1) return { status: "unavailable" };
+  const encoder = new TextEncoder();
+  let weight = 128;
+  for (const raw of [row.diff_before, row.diff_after]) {
+    if (raw === null) continue;
+    if (typeof raw !== "string" || raw.includes("\u0000")) return { status: "unavailable" };
+    weight += 6 * encoder.encode(raw).length;
+    if (weight > STAGED_DIFF_ROW_WEIGHT_LIMIT) return { status: "unavailable" };
+  }
+  try {
+    const keys = parseAuditDiff(row.diff_before, row.diff_after).changedKeys;
+    return { status: "known", count: keys.length, keys: keys.slice(0, 6) };
+  } catch {
+    return { status: "unavailable" };
+  }
+}
 
 export const adminAuditRoutes = new Hono<AppEnv>();
 

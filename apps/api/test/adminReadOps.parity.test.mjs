@@ -610,6 +610,101 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.match(await readPayload("a-red", "after"), /REDACTED/, "redacted body stays reachable via the chunk endpoint");
   });
 
+  test("MIG-0626 staged audit list diff admission preserves CURRENT summaries and masks unavailable bodies", async () => {
+    const { buildStagedAuditListDiffSql, summarizeStagedAuditListDiff,
+      STAGED_DIFF_ROW_WEIGHT_LIMIT, STAGED_DIFF_TOTAL_WEIGHT_LIMIT } =
+      await import("../src/routes/adminRead/audit.ts");
+    const db = createSqlite();
+    try {
+      const put = db.prepare("INSERT INTO audit_logs (id,table_name,target_id,operation,actor_user_id,created_at,before_json,after_json,changed_keys_json) VALUES (?, 'videos', ?, ?, 'u_carol', ?, ?, ?, ?)");
+      const query = db.prepare(buildStagedAuditListDiffSql(" WHERE target_id = ?"));
+      // Expected keys are independently fixed CURRENT outcomes. Wrong stored
+      // metadata must never determine the admitted summary.
+      const fixtures = [
+        [null, null, []],
+        [null, "", []],
+        ["{}", '{"a":null}', ["a"]],
+        ['{"a":1}', '{"a":1}', []],
+        ['{"a":1}', '{"a":2}', ["a"]],
+        ['{"a":1}', '{"a":x}', []],
+        ["[1]", "[2]", ["value"]],
+        ["1", "1.0", []],
+        ['{"a":9007199254740992}', '{"a":9007199254740993}', []],
+        ['{"a":1,"a":2}', '{"a":2}', []],
+        ['{"a":{"x":1,"y":2}}', '{"a":{"y":2,"x":1}}', ["a"]],
+        ['{"__proto__":0}', '{"__proto__":1}', ["__proto__"]],
+        ["{}", '{"z":1,"a":2,"b":3,"c":4,"d":5,"e":6,"f":7,"😀":8}', ["a","b","c","d","e","f","z","😀"]],
+        ["{}", '{"a":"日本😀\\u0000"}', ["a"]],
+        ['{"a":1}', "a\u0000b", null],
+        [Buffer.from([1,2]), null, null],
+        ["x".repeat(20000), null, null],
+        ["{}", "{}", null, "CREATE"],
+      ];
+      for (const [i, [before, after, , op = "UPDATE"]] of fixtures.entries()) {
+        put.run("f"+i, "fixture", op, T0+i, before, after, '["wrong"]');
+      }
+      const reference = db.prepare("SELECT id, operation, changed_keys_json, length(before_json) AS before_len, length(after_json) AS after_len FROM audit_logs WHERE target_id = ? ORDER BY created_at DESC LIMIT ?");
+      for (const limit of [1,5,18,100]) {
+        const rows = query.all("fixture",limit);
+        assert.deepEqual(canon(rows.map(({id,operation,changed_keys_json,before_len,after_len})=>
+          ({id,operation,changed_keys_json,before_len,after_len}))), canon(reference.all("fixture",limit)));
+        for (const row of rows) {
+          const [before,after,keys] = fixtures[Number(row.id.slice(1))];
+          assert.equal(row.diff_admitted,keys===null?0:1);
+          if (keys===null) {
+            assert.deepEqual([row.diff_before,row.diff_after],[null,null]);
+            assert.deepEqual(summarizeStagedAuditListDiff(row),{status:"unavailable"});
+          } else {
+            assert.deepEqual([row.diff_before,row.diff_after],[before,after]);
+            assert.deepEqual(summarizeStagedAuditListDiff(row),
+              {status:"known",count:keys.length,keys:keys.slice(0,6)});
+          }
+        }
+      }
+      // Exercise cumulative transfer admission, including escape expansion,
+      // astral UTF-8, a first row above the per-row cap and 100 selected rows.
+      for (const size of [0,1,100,700,1000,1500,2600,2700,10000]) {
+        for (const count of [0,1,2,5,20,100]) {
+          for (const glyph of ["a","日","😀","\u0001"]) {
+            db.exec("DELETE FROM audit_logs WHERE target_id='budget'");
+            const value=JSON.stringify({v:glyph.repeat(size)});
+            for(let i=0;i<count;i++)put.run("b"+i,"budget","UPDATE",T0+i,null,value,null);
+            const rows=query.all("budget",100);
+            assert.equal(rows.length,count);
+            assert.deepEqual(rows.map(row=>row.id),Array.from({length:count},(_,i)=>"b"+(count-i-1)));
+            const weight=128+6*Buffer.byteLength(value,"utf8");
+            let cumulative=0, returned=0;
+            for (const row of rows) {
+              if(weight<=STAGED_DIFF_ROW_WEIGHT_LIMIT)cumulative+=weight;
+              const admitted=weight<=STAGED_DIFF_ROW_WEIGHT_LIMIT && cumulative<=STAGED_DIFF_TOTAL_WEIGHT_LIMIT;
+              assert.equal(row.diff_admitted,admitted?1:0);
+              assert.equal(row.diff_before,null);
+              if(admitted){
+                returned+=weight;
+                assert.equal(row.diff_after,value);
+                assert.deepEqual(summarizeStagedAuditListDiff(row),{status:"known",count:1,keys:["v"]});
+              }else{
+                assert.equal(row.diff_after,null);
+                assert.deepEqual(summarizeStagedAuditListDiff(row),{status:"unavailable"});
+              }
+            }
+            assert.ok(returned<=STAGED_DIFF_TOTAL_WEIGHT_LIMIT);
+          }
+        }
+      }
+      for (const invalid of [
+        {diff_admitted:0,diff_before:"{}",diff_after:"{}"},
+        {diff_admitted:1,diff_before:undefined,diff_after:null},
+        {diff_admitted:1,diff_before:"x\u0000y",diff_after:null},
+        {diff_admitted:1,diff_before:"x".repeat(3000),diff_after:null},
+        {diff_admitted:"1",diff_before:null,diff_after:null},
+      ]) assert.deepEqual(summarizeStagedAuditListDiff(invalid),{status:"unavailable"});
+      assert.equal(db.prepare("PRAGMA quick_check").get().quick_check,"ok");
+    } finally {
+      db.close();
+    }
+  });
+
   test("S2 budget: oversized payload rows return lengths only (no bodies) and stay under 64 KiB", async () => {
     const big = "あ".repeat(40_000);
     for (let i = 0; i < 100; i += 1) {
