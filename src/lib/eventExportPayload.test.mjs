@@ -290,6 +290,89 @@ test("公開DTOのcustom_answers_by_keyにprototype予約キーを混入させ�
   }
 });
 
+
+test("SEC-575: legacy starts preserves member alignment and bounds repeated chapter matching", () => {
+  const base = snapshot.videos[0];
+  // Independent reference of the previous per-member filter/min traversal.
+  function reference(video) {
+    const earliest = chapters => {
+      let time = null;
+      for (const c of chapters) {
+        if (!Number.isFinite(c.chapter_time) || c.chapter_time < 0) continue;
+        time = time == null ? c.chapter_time : Math.min(time, c.chapter_time);
+      }
+      return time == null ? "" : String(time);
+    };
+    if (video.members.length) return video.members.map(member => {
+      const name = member.name.trim();
+      return earliest(video.chapters.filter(c => member.x_user_id
+        ? c.x_user_id === member.x_user_id
+        : c.x_user_id == null && name.length > 0 && c.chapter_label.trim() === name));
+    }).join(",");
+    return video.id.startsWith("legacy_") ? earliest(video.chapters.filter(c =>
+      c.x_user_id == null || (video.creator_x_user_id != null && c.x_user_id === video.creator_x_user_id))) : "";
+  }
+  function check(video) {
+    const payload = buildLegacyEventExportPayload({ ...snapshot, videos: [video] })[0];
+    assert.equal(payload.starts, reference(video));
+    assert.equal(payload.member, video.members.map(m => m.name).join(","));
+    assert.equal(payload.memberid, video.members.map(m => m.x_user_id ? "@" + m.x_user_id : "").join(","));
+    assert.equal(payload.ends, video.members.map(() => "").join(","));
+    return payload;
+  }
+  const ids = [null, "", "x", "X", " x ", "creator", "x\0", "雪", "__proto__", "constructor"];
+  const names = ["", " ", "\t", "\u00a0", " A ", "A", "a", "雪", "\u3000雪\t", "__proto__", "constructor", "A\0"];
+  const times = [0, -0, 1, 12.75, -1, NaN, Infinity, -Infinity, null, "3", 1e21];
+  let seed = 0x5ec575;
+  const rand = n => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % n; };
+  for (let i = 0; i < 512; i++) {
+    const video = { ...base, id: i % 3 === 0 ? "legacy_fixture" : "ordinary_fixture",
+      creator_x_user_id: ids[rand(ids.length)],
+      members: Array.from({ length: rand(16) }, (_, j) => ({
+        x_user_id: ids[rand(ids.length)], name: names[rand(names.length)], role_label: null, order_index: j,
+      })),
+      chapters: Array.from({ length: rand(32) }, (_, j) => ({
+        id: "ch-" + j, x_user_id: ids[rand(ids.length)], chapter_label: names[rand(names.length)],
+        chapter_time: times[rand(times.length)], note: null,
+      })),
+    };
+    const before = check(video);
+    const after = check({ ...video, chapters: video.chapters.slice().reverse() });
+    assert.deepEqual(after, before, "chapter order does not alter legacy payload");
+  }
+  const directed = { ...base,
+    members: [
+      ["x", " A "], ["X", " A "], [null, " A "], ["", "A"],
+      [null, " "], ["x", "other"], ["no", "A"], [null, "__proto__"],
+    ].map(([x_user_id, name], order_index) => ({ x_user_id, name, order_index, role_label: null })),
+    chapters: [
+      ["x", "not A", 8], ["x", "not A", 0], ["X", "A", 5],
+      [null, "\u00a0A ", 7], ["", "A", 1], [null, "A", NaN],
+      [null, "A", -1], [null, "__proto__", 2],
+    ].map(([x_user_id, chapter_label, chapter_time], i) => ({
+      id: "ch-" + i, x_user_id, chapter_label, chapter_time, note: null,
+    })),
+  };
+  assert.equal(check(directed).starts, "0,5,7,7,,0,,2");
+  // Count visits to chapter identities in the actual legacy payload builder;
+  // avoid a timing assertion, which depends on host load and isn't Workerd CPU.
+  for (const n of [10, 100, 1000]) {
+    let reads = 0;
+    const video = { ...base,
+      members: Array.from({ length: n }, (_, i) => ({
+        x_user_id: "x" + i, name: "member" + i, order_index: i, role_label: null,
+      })),
+      chapters: Array.from({ length: n }, (_, i) => ({
+        id: "ch-" + i, get x_user_id() { reads++; return "x" + i; },
+        chapter_time: i, chapter_label: "member" + i, note: null,
+      })),
+    };
+    const payload = buildLegacyEventExportPayload({ ...snapshot, videos: [video] })[0];
+    assert.equal(payload.starts, Array.from({ length: n }, (_, i) => String(i)).join(","));
+    assert.equal(reads, n, "one chapter identity read per chapter");
+  }
+});
+
 test("形式dispatcherはv5を既定契約のまま保ちlegacyだけ配列へ変換する", () => {
   const v5 = buildEventExportPayloadForFormat(
     snapshot,

@@ -356,28 +356,44 @@ function earliestChapterTime(
   return earliest == null ? "" : String(earliest);
 }
 
-function firstMemberChapter(
-  video: EventExportVideoSnapshot,
-  member: EventExportMemberSnapshot,
-): string {
-  const memberName = member.name.trim();
-  return earliestChapterTime(
-    video.chapters.filter((chapter) => {
-      if (member.x_user_id) return chapter.x_user_id === member.x_user_id;
-      return (
-        chapter.x_user_id == null &&
-        memberName.length > 0 &&
-        chapter.chapter_label.trim() === memberName
-      );
-    }),
-  );
-}
-
 function legacyStarts(video: EventExportVideoSnapshot): string {
   if (video.members.length > 0) {
-    return video.members
-      .map((member) => firstMemberChapter(video, member))
-      .join(",");
+    // Index only identities requested by members. Preserve exact X-ID matching,
+    // and use trimmed names only for anonymous members and NULL chapter IDs.
+    const memberIds = new Set<string>();
+    const anonymousNames = new Set<string>();
+    const members = video.members.map((member) => {
+      const name = member.name.trim();
+      const id = member.x_user_id;
+      if (id) memberIds.add(id);
+      else if (name.length > 0) anonymousNames.add(name);
+      return { id, name };
+    });
+    const byId = new Map<string, number>();
+    const byName = new Map<string, number>();
+    for (const chapter of video.chapters) {
+      const id = chapter.x_user_id;
+      let key: string;
+      let times: Map<string, number>;
+      if (id != null && memberIds.has(id)) {
+        key = id;
+        times = byId;
+      } else if (id == null && anonymousNames.size > 0) {
+        key = chapter.chapter_label.trim();
+        if (!anonymousNames.has(key)) continue;
+        times = byName;
+      } else {
+        continue;
+      }
+      const time = chapter.chapter_time;
+      if (!Number.isFinite(time) || time < 0) continue;
+      const previous = times.get(key);
+      times.set(key, previous === undefined ? time : Math.min(previous, time));
+    }
+    return members.map(({ id, name }) => {
+      const time = id ? byId.get(id) : byName.get(name);
+      return time === undefined ? "" : String(time);
+    }).join(",");
   }
 
   // メンバーがない通常作品のchapterを旧 `starts` とみなす根拠はない。
