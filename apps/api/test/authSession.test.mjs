@@ -687,7 +687,7 @@ test("T03: banned user is resolved with is_banned=1 and rejected by requireAuth"
 });
 
 
-test("SEC-713: local Workerd D1 BAN transport diagnostic before compact projection adoption", { timeout:120_000 }, async () => {
+test("SEC-713: local Workerd D1 BAN and role transport diagnostics before compact projection adoption", { timeout:120_000 }, async () => {
   const fs=await import("node:fs");
   const path=await import("node:path");
   const net=await import("node:net");
@@ -728,6 +728,32 @@ const cases = [
   ["large TEXT", "replace(hex(zeroblob(90000)), '0','x')", 0],
   ["large BLOB", "zeroblob(180000)", 0],
 ];
+const roleCases = [
+  ["admin", "'admin'", "admin"], ["moderator", "'moderator'", "moderator"],
+  ["user", "'user'", "user"], ["null", "NULL", "user"],
+  ["upper", "'ADMIN'", "user"], ["space", "'admin '", "user"],
+  ["empty", "''", "user"], ["BOM", "char(65279)||'admin'", "user"],
+  ["admin NUL", "'admin'||char(0)", null],
+  ["moderator NUL tail", "'moderator'||char(0)||'tail'", null],
+  ["admin NUL huge", "'admin'||char(0)||replace(hex(zeroblob(90000)),'0','x')", null],
+  ["leading NUL", "char(0)||'admin'", "user"],
+  ["malformed", "CAST(X'61646D696EFF80' AS TEXT)", "user"],
+  ["BLOB admin", "X'61646D696E'", "user"],
+  ["BLOB moderator", "X'6D6F64657261746F72'", "user"],
+  ["large text", "replace(hex(zeroblob(90000)),'0','x')", "user"],
+  ["large blob", "zeroblob(180000)", "user"],
+  ["number", "1", "user"],
+];
+const rawRole = 'u."role" AS user_role,';
+// Preserve exact roles and the NUL boundary without retaining a large suffix.
+// Never derive authority from a raw prefix: the actual resolver still compares
+// the provider-decoded value to "admin" or "moderator" exactly.
+const compactRole = [
+  'CASE WHEN typeof(u."role") = \'text\' AND CAST(u."role" AS BLOB) IN (CAST(\'admin\' AS BLOB),CAST(\'moderator\' AS BLOB)) THEN u."role"',
+  'WHEN typeof(u."role") = \'text\' AND substr(CAST(u."role" AS BLOB),1,6)=CAST(\'admin\'||char(0) AS BLOB) THEN \'admin\'||char(0)',
+  'WHEN typeof(u."role") = \'text\' AND substr(CAST(u."role" AS BLOB),1,10)=CAST(\'moderator\'||char(0) AS BLOB) THEN \'moderator\'||char(0)',
+  'ELSE \'user\' END AS user_role,',
+].join(" ");
 const raw = 'u."is_banned" AS user_is_banned,';
 const compact = 'CASE WHEN typeof(u."is_banned") IN (\'integer\',\'real\') AND u."is_banned" = 1 THEN 1 ELSE 0 END AS user_is_banned,';
 async function run(db, sql) {
@@ -743,16 +769,27 @@ function describeValue(row) {
     size:typeof v==="string"||Array.isArray(v)?v.length:null,
   };
 }
-async function request(db, token, mode) {
+function describeRole(row) {
+  if (row === null) return {kind:"missing"};
+  const value=row.user_role;
+  return {
+    kind:value===null?"null":Array.isArray(value)?"array":typeof value,
+    role:value==="admin"||value==="moderator"?value:"user",
+    size:typeof value==="string"||Array.isArray(value)?value.length:null,
+  };
+}
+async function request(db, token, mode, field="ban") {
   let reads = 0, receipt = null, providerFailed = false, session = null;
+  const oldProjection=field==="role"?rawRole:raw;
+  const proposedProjection=field==="role"?compactRole:compact;
   // Only the hypothetical SQL projection changes. Both requests execute the
   // existing session middleware/requireAuth and actual D1 .first() transport.
   const observed = {
     prepare(sql) {
-      if (!/^\s*SELECT\b/i.test(sql) || sql.split(raw).length !== 2) {
+      if (!/^\s*SELECT\b/i.test(sql) || sql.split(oldProjection).length !== 2) {
         throw new Error("SEC713_UNEXPECTED_QUERY");
       }
-      const statement = db.prepare(mode==="compact"?sql.replace(raw,compact):sql);
+      const statement = db.prepare(mode==="compact"?sql.replace(oldProjection,proposedProjection):sql);
       return {bind(...args) {
         const bound = statement.bind(...args);
         return {async first() {
@@ -760,7 +797,7 @@ async function request(db, token, mode) {
           let row;
           try { row = await bound.first(); }
           catch (error) { providerFailed=true; throw error; }
-          receipt=describeValue(row);
+          receipt=field==="role"?describeRole(row):describeValue(row);
           return row;
         }};
       }};
@@ -801,7 +838,24 @@ async function probe(db) {
     results.push({label,banned,stored:{kind:before.kind,bytes:before.bytes,hexPrefix:before.hex.slice(0,32)},
       unchanged:before.kind===after.kind&&before.bytes===after.bytes&&before.hex===after.hex,receipts});
   }
-  return {results,productionRowsScanned:0};
+  // Reuse this same disposable Worker and tables; isolate role from BAN.
+  await run(db,'UPDATE "user" SET is_banned=0 WHERE id=\'probe\'');
+  const storedRole=()=>db.prepare('SELECT typeof(role) AS kind,length(CAST(role AS BLOB)) AS bytes,hex(CAST(role AS BLOB)) AS hex FROM "user" WHERE id=\'probe\'').first();
+  const roleResults=[];
+  for(const [label,expr,expectedRole] of roleCases){
+    await run(db,'UPDATE "user" SET role='+expr+' WHERE id=\'probe\'');
+    const before=await storedRole();
+    const receipts=[];
+    for(const token of ["valid","expired","missing"]){
+      const old=await request(db,token,"raw","role");
+      const proposed=await request(db,token,"compact","role");
+      receipts.push({token,old,proposed,parity:JSON.stringify(old.outcome)===JSON.stringify(proposed.outcome)});
+    }
+    const after=await storedRole();
+    roleResults.push({label,expectedRole,stored:{kind:before.kind,bytes:before.bytes,hexPrefix:before.hex===null?null:before.hex.slice(0,32)},
+      unchanged:before.kind===after.kind&&before.bytes===after.bytes&&before.hex===after.hex,receipts});
+  }
+  return {results,roleResults,productionRowsScanned:0};
 }
 export default {async fetch(request,env) {
   const path=new URL(request.url).pathname;
@@ -845,7 +899,8 @@ export default {async fetch(request,env) {
     assert.ok(ready,"local wrangler did not start: "+log);
     const response=await fetch(base+"/probe",{signal:AbortSignal.timeout(45_000)});
     const result=await response.json();
-    console.log("SEC713_ACTUAL_LOCAL_D1_BAN_TRANSPORT",JSON.stringify(result));
+    console.log("SEC713_ACTUAL_LOCAL_D1_BAN_TRANSPORT",JSON.stringify({results:result.results,productionRowsScanned:result.productionRowsScanned}));
+    console.log("SEC713_ACTUAL_LOCAL_D1_ROLE_TRANSPORT",JSON.stringify({results:result.roleResults,productionRowsScanned:result.productionRowsScanned}));
     assert.equal(response.status,200,JSON.stringify(result));
     assert.equal(result.productionRowsScanned,0);
     assert.equal(result.results.length,18);
@@ -896,6 +951,56 @@ export default {async fetch(request,env) {
         // Anomalous values are deliberately diagnostic, not accepted parity.
         // A raw-provider failure becoming a valid session blocks adoption of
         // the detached source candidate even if this diagnostic test passes.
+      }
+    }
+    assert.equal(result.roleResults.length,18);
+    assert.deepEqual(result.roleResults.map(r=>r.label),[
+      "admin","moderator","user","null","upper","space","empty","BOM",
+      "admin NUL","moderator NUL tail","admin NUL huge","leading NUL",
+      "malformed","BLOB admin","BLOB moderator","large text","large blob","number",
+    ]);
+    const ordinaryRoles=new Set(["admin","moderator","user","null","upper","space","empty","number"]);
+    for(const row of result.roleResults){
+      assert.equal(row.unchanged,true,row.label);
+      if(row.label==="admin NUL huge") assert.equal(row.stored.bytes,180006,row.label);
+      if(row.label==="large text"||row.label==="large blob") assert.equal(row.stored.bytes,180000,row.label);
+      if(row.label==="admin NUL") assert.deepEqual(row.stored,{kind:"text",bytes:6,hexPrefix:"61646D696E00"});
+      if(row.label==="moderator NUL tail") assert.deepEqual(row.stored,{kind:"text",bytes:14,hexPrefix:"6D6F64657261746F72007461696C"});
+      if(row.label==="malformed") assert.deepEqual(row.stored,{kind:"text",bytes:7,hexPrefix:"61646D696EFF80"});
+      if(row.label.startsWith("BLOB")) assert.equal(row.stored.kind,"blob",row.label);
+      assert.deepEqual(row.receipts.map(x=>x.token),["valid","expired","missing"]);
+      for(const {token,old,proposed,parity} of row.receipts){
+        const label=row.label+" / "+token;
+        for(const attempt of [old,proposed]){
+          assert.equal(attempt.reads,1,label);
+          assert.equal(attempt.outcome.cache,"private, no-store",label);
+          if(attempt.providerFailed){
+            assert.equal(attempt.receipt,null,label);
+            assert.deepEqual(attempt.outcome.session,{state:"unavailable",user:null},label);
+            assert.equal(attempt.outcome.status,503,label);
+            assert.deepEqual(attempt.outcome.body,{error:"database_unavailable"},label);
+          }else if(token!=="valid"){
+            assert.deepEqual(attempt.outcome.session,{state:"none",user:null},label);
+            assert.equal(attempt.outcome.status,401,label);
+            assert.deepEqual(attempt.outcome.body,{error:"Unauthorized"},label);
+          }else{
+            const user={id:"probe",name:"Synthetic",email:null,image:null,role:attempt.receipt.role,is_banned:0,active_x_user_id:"probe_x"};
+            assert.deepEqual(attempt.outcome.session,{state:"user",user},label);
+            assert.equal(attempt.outcome.status,200,label);
+            assert.deepEqual(attempt.outcome.body,{user},label);
+          }
+        }
+        assert.equal(proposed.providerFailed,false,label);
+        if(token==="missing") assert.deepEqual(proposed.receipt,{kind:"missing"},label);
+        else {
+          assert.equal(proposed.receipt.kind,"string",label);
+          assert.ok(proposed.receipt.size<=10,label);
+          if(row.expectedRole!==null) assert.equal(proposed.receipt.role,row.expectedRole,label);
+        }
+        assert.equal(parity,JSON.stringify(old.outcome)===JSON.stringify(proposed.outcome),label);
+        if(ordinaryRoles.has(row.label)) assert.equal(parity,true,label);
+        // Any anomalous raw/proposed mismatch (including privilege changes or
+        // unavailable -> user) is a blocker even when this diagnostic passes.
       }
     }
   } finally {
