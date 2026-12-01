@@ -711,6 +711,7 @@ if (runUnderRootTsx(import.meta.url)) {
       buildStagedAuditListMetadataSql,
       STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT,
       STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT,
+      STAGED_AUDIT_METADATA_HEADER_WEIGHT,
     } = await import("../src/routes/adminRead/audit.ts");
     const db = createSqlite();
     try {
@@ -842,7 +843,7 @@ if (runUnderRootTsx(import.meta.url)) {
       // otherwise admissible metadata is not masked by the later cutoff.
       const prefixTarget = "prefix-escaped-identity";
       add("prefix-ordinary", prefixTarget, T0 + 51, { reason: "retain this metadata" });
-      add(String.fromCharCode(1).repeat(3000), prefixTarget, T0 + 50, { reason: "later" });
+      add(String.fromCharCode(1).repeat(2500), prefixTarget, T0 + 50, { reason: "later" });
       const prefixRows = query.all(prefixTarget, 10);
       const prefixHeader = prefixRows[0];
       assert.equal(prefixHeader.selected_count, 2);
@@ -859,7 +860,7 @@ if (runUnderRootTsx(import.meta.url)) {
         actor: JSON.stringify({ name: "immutable actor" }), reason: "keep prefix",
       });
       for (let i = 0; i < 4; i++) {
-        add(String.fromCharCode(1).repeat(3000) + i, rejectedTailTarget, T0 + 69 - i, {
+        add(String.fromCharCode(1).repeat(2500) + i, rejectedTailTarget, T0 + 69 - i, {
           reason: "outside returned prefix",
         });
       }
@@ -878,9 +879,33 @@ if (runUnderRootTsx(import.meta.url)) {
       }]);
       assert.equal(rejectedTailHeader.identity_weight_total, retained[0].identity_weight);
       assert.equal(rejectedTailHeader.transfer_weight_total,
-        retained[0].identity_weight + retained[0].metadata_weight);
+        STAGED_AUDIT_METADATA_HEADER_WEIGHT + retained[0].identity_weight + retained[0].metadata_weight);
       assert.ok(rejectedTailHeader.transfer_weight_total <= STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT);
       assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
+
+      // The receipt must cover the entire local JSON record array, including
+      // repeated object keys, masked null fields, numeric scalars, and header.
+      const serializedBytes = rows => new TextEncoder().encode(JSON.stringify(rows)).length;
+      for (const count of [0, 1, 25, 50, 75, 100]) {
+        for (const wide of [false, true]) {
+          const target = "complete-envelope-" + count + "-" + wide;
+          for (let i = 0; i < count; i++) add(target + "-" + i, target, T0 + 200 + i, {
+            reason: wide ? "日".repeat(20000) : "short",
+          });
+          const rows = query.all(target, 100);
+          const header = rows[0];
+          const returned = rows.filter(row => row.kind === 1);
+          assert.equal(header.selected_count, count);
+          assert.deepEqual(returned.map(row => row.seq), returned.map((_, i) => i + 1));
+          assert.equal(header.truncated, Number(returned.length < count));
+          assert.equal(header.transfer_weight_total, STAGED_AUDIT_METADATA_HEADER_WEIGHT +
+            header.identity_weight_total + header.metadata_weight_total);
+          assert.ok(serializedBytes(rows) <= header.transfer_weight_total);
+          assert.ok(header.transfer_weight_total <= STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT);
+          if (count > 0) assert.ok(returned.length > 0);
+          if (wide) assert.ok(returned.every(row => row.details_unavailable === 1 && row.reason === null));
+        }
+      }
 
       // Instrument the JSON construction boundary itself in this isolated
       // SQLite world. If a raw overflow reaches json_quote, fail the test.

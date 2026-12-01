@@ -129,6 +129,12 @@ export function summarizeStagedAuditListDiff(row: StagedAuditDiffReceipt): Stage
 export const STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT = 8 * 1024;
 export const STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT = 16 * 1024;
 export const STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT = 4 * 1024;
+// Conservative local JSON record-shape allowances (keys, fixed scalars,
+// null fields, array delimiters). Not a provider wire-size guarantee.
+export const STAGED_AUDIT_METADATA_HEADER_WEIGHT = 1024;
+const STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD = 1024;
+const STAGED_AUDIT_METADATA_ROW_BUDGET =
+  STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT - STAGED_AUDIT_METADATA_HEADER_WEIGHT;
 
 export function buildStagedAuditListMetadataSql(where: string): string {
   const identityColumns = [
@@ -161,7 +167,7 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     "typeof(a.payload_size_bytes) = 'integer' AND " +
     "(a.expires_at IS NULL OR typeof(a.expires_at) = 'integer')";
   const metadataStorage = metadataColumns.map(safeText).join(" AND ");
-  const identityWeight = "128 + " + identityColumns.map(quoteBytes).join(" + ");
+  const identityWeight = STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD + " + " + identityColumns.map(quoteBytes).join(" + ");
   const metadataWeight = "64 + " + metadataColumns.map(quoteBytes).join(" + ");
   // For ordinary faithfully decoded TEXT, JSON quoting adds at least its
   // two quote bytes; NULL is four bytes. This lower bound rejects oversized
@@ -188,7 +194,7 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     // fit and JSON escaping expands past the identity limit. The total
     // includes refused identities, so an uncapped weight could otherwise
     // suppress metadata for a previously admitted prefix.
-    "    " + boundedWeight(identityColumns, 128, identityStorage,
+    "    " + boundedWeight(identityColumns, STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD, identityStorage,
       "min((" + identityWeight + "), " + (STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT + 1) + ")",
       STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT) + " AS identity_weight,",
     "    " + boundedWeight(metadataColumns, 64, metadataStorage, metadataWeight,
@@ -205,20 +211,20 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     // metadata budget. The cutoff remains independent of metadata admission.
     "), cutoff AS MATERIALIZED (",
     "  SELECT min(seq) AS seq FROM budgeted WHERE identity_weight > " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
-      " OR identity_cumulative > " + STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT,
+      " OR identity_cumulative > " + STAGED_AUDIT_METADATA_ROW_BUDGET,
     "), identity_total AS MATERIALIZED (",
     "  SELECT coalesce(sum(identity_weight), 0) AS weight FROM budgeted",
     "  WHERE seq < coalesce((SELECT seq FROM cutoff), 2147483647)",
     "), admitted AS MATERIALIZED (",
     "  SELECT *,",
     "    CASE WHEN identity_weight <= " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
-      " AND identity_cumulative <= " + STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT +
+      " AND identity_cumulative <= " + STAGED_AUDIT_METADATA_ROW_BUDGET +
       " THEN 1 ELSE 0 END AS identity_admitted,",
     "    CASE WHEN identity_weight <= " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
-      " AND identity_cumulative <= " + STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT +
+      " AND identity_cumulative <= " + STAGED_AUDIT_METADATA_ROW_BUDGET +
       " AND metadata_weight BETWEEN 64 AND " + STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT +
       " AND (SELECT weight FROM identity_total) + metadata_cumulative <= " +
-      STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT + " THEN 1 ELSE 0 END AS metadata_admitted",
+      STAGED_AUDIT_METADATA_ROW_BUDGET + " THEN 1 ELSE 0 END AS metadata_admitted",
     "  FROM budgeted",
     "), prefix AS MATERIALIZED (",
     "  SELECT * FROM admitted",
@@ -231,7 +237,7 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     "  CASE WHEN (SELECT count(*) FROM selected) > (SELECT count(*) FROM prefix) THEN 1 ELSE 0 END AS truncated,",
     "  coalesce((SELECT sum(identity_weight) FROM prefix), 0) AS identity_weight_total,",
     "  coalesce((SELECT sum(CASE WHEN metadata_admitted = 1 THEN metadata_weight ELSE 0 END) FROM prefix), 0) AS metadata_weight_total,",
-    "  coalesce((SELECT sum(identity_weight + CASE WHEN metadata_admitted = 1 THEN metadata_weight ELSE 0 END) FROM prefix), 0) AS transfer_weight_total,",
+    "  " + STAGED_AUDIT_METADATA_HEADER_WEIGHT + " + coalesce((SELECT sum(identity_weight + CASE WHEN metadata_admitted = 1 THEN metadata_weight ELSE 0 END) FROM prefix), 0) AS transfer_weight_total,",
     "  NULL AS id, NULL AS table_name, NULL AS target_id, NULL AS operation,",
     "  NULL AS actor_user_id, NULL AS actor_x_user_id, NULL AS retention_class,",
     "  NULL AS restore_strategy, NULL AS restore_status, NULL AS payload_size_bytes,",
