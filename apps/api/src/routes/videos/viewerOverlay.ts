@@ -88,6 +88,13 @@ function isBoundedViewerVideoId(value: unknown): value is string {
 const MAX_APPROVED_X_IDS_JSON_BYTES = 52 * 1024;
 const APPROVED_X_IDS_JSON_OVERHEAD_BYTES = 4 * 1024;
 const MAX_VIEWER_FIRST_ROW_JSON_BYTES = 64 * 1024;
+// RH-031: keep visibility_status bounded before the first D1 JSON transfer.
+// 4,095 raw bytes expand to at most 24,572 JSON bytes under worst-case control escaping.
+const MAX_VIEWER_VISIBILITY_STATUS_RAW_BYTES = 4095;
+const INVALID_VIEWER_VISIBILITY_STATUS_SQL = `(
+  typeof(v."visibility_status") = 'text' AND
+  length(CAST(v."visibility_status" AS BLOB)) > ${MAX_VIEWER_VISIBILITY_STATUS_RAW_BYTES}
+)`;
 
 function boundedApprovedXIdsJsonSql(): string {
   return `(WITH approved_entries AS MATERIALIZED (
@@ -610,7 +617,11 @@ SELECT
       'invalid_video_id', CASE WHEN ${INVALID_VIDEO_ID_SQL} THEN 1 ELSE 0 END,
       'primary_event_id', CASE WHEN ${INVALID_PRIMARY_EVENT_ID_SQL} THEN NULL ELSE v."primary_event_id" END,
       'invalid_primary_event_id', CASE WHEN ${INVALID_PRIMARY_EVENT_ID_SQL} THEN 1 ELSE 0 END,
-      'visibility_status', v."visibility_status",
+      'visibility_status', CASE
+        WHEN ${INVALID_VIEWER_VISIBILITY_STATUS_SQL} THEN NULL
+        ELSE v."visibility_status" END,
+      'invalid_visibility_status', CASE
+        WHEN ${INVALID_VIEWER_VISIBILITY_STATUS_SQL} THEN 1 ELSE 0 END,
       've_json', ${boundedViewerEventIdsJsonSql()},
       'staff_json', ${boundedViewerStaffJsonSql()}
    )
@@ -722,7 +733,8 @@ SELECT
           invalid_video_id: number;
           primary_event_id: string | null;
           invalid_primary_event_id: number;
-          visibility_status: string;
+          visibility_status: string | number | null;
+          invalid_visibility_status: number;
           ve_json: unknown;
           staff_json: unknown;
         };
@@ -743,7 +755,11 @@ SELECT
             return c.json({ error: "viewer_overlay_unavailable" }, 503, UNAVAILABLE_HEADERS);
           }
           // A stale R2 artifact must not grant public chapter editing after
-          // the canonical D1 video has been made private.
+          // the canonical D1 video has been made private. Oversized TEXT is
+          // represented by a compact sentinel before D1 JSON construction.
+          if (videoData.invalid_visibility_status !== 0) {
+            return c.json({ error: "viewer_overlay_unavailable" }, 503, UNAVAILABLE_HEADERS);
+          }
           matchesPublicD1Video = videoData.visibility_status === "public";
           const boundedStaffRows = parseBoundedViewerStaffRows(videoData.staff_json);
           if (!boundedStaffRows) {

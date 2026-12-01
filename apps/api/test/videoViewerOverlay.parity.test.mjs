@@ -871,6 +871,69 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("RH-031: updated oversized visibility TEXT is bounded before the first D1 video JSON row", async () => {
+    for (const [label, badValue] of [
+      ["plain TEXT", "v".repeat(180_000)],
+      ["JSON-escaped control TEXT", "\u0001".repeat(180_000)],
+    ]) {
+      const { env, sqlite, d1 } = setupTestEnv();
+      sqlite.prepare('UPDATE "videos" SET "visibility_status" = ? WHERE "id" = ?')
+        .run(badValue, "vid-pub");
+      const originalPrepare = env.DB.prepare.bind(env.DB);
+      let inspected = 0;
+      env.DB.prepare = (sql) => {
+        const stmt = originalPrepare(sql);
+        if (!sql.includes("AS video_json") || !sql.includes("AS user_json")) return stmt;
+        assert.ok(sql.includes('length(CAST(v."visibility_status" AS BLOB))'), label);
+        const bind = stmt.bind.bind(stmt);
+        stmt.bind = (...params) => {
+          const bound = bind(...params);
+          const first = bound.first.bind(bound);
+          bound.first = async () => {
+            const raw = await first();
+            inspected++;
+            assert.ok(raw?.video_json, label);
+            assert.ok(Buffer.byteLength(raw.video_json, "utf8") < 12_000, label + ": oversized status must not cross the D1 boundary");
+            const video = JSON.parse(raw.video_json);
+            assert.equal(video.visibility_status, null, label);
+            assert.equal(video.invalid_visibility_status, 1, label);
+            return raw;
+          };
+          return bound;
+        };
+        return stmt;
+      };
+      const beforeWrites = d1.stats.writes;
+      const beforeBatches = d1.stats.batches;
+      d1.stats.statements = 0;
+      const response = await app.request("/api/videos/vid-pub/viewer-overlay?editChapterId=chap-pub", {
+        headers: { cookie: "authjs.session-token=tok-staff" },
+      }, env);
+      assert.equal(inspected, 1, label);
+      assert.equal(response.status, 503, label);
+      assert.equal(response.headers.get("Cache-Control"), "private, no-store, no-cache, must-revalidate");
+      assert.equal(response.headers.get("Retry-After"), "3");
+      assert.deepEqual(await response.json(), { error: "viewer_overlay_unavailable" });
+      assert.ok(d1.stats.statements <= 3, label);
+      assert.equal(d1.stats.writes, beforeWrites, label);
+      assert.equal(d1.stats.batches, beforeBatches, label);
+    }
+  });
+
+  test("RH-031: BLOB visibility storage retains the existing provider-error/degraded outcome", async () => {
+    const { env, sqlite, d1 } = setupTestEnv();
+    sqlite.prepare('UPDATE "videos" SET "visibility_status" = ? WHERE "id" = ?')
+      .run(Buffer.from("public"), "vid-pub");
+    const response = await app.request("/api/videos/vid-pub/viewer-overlay?editChapterId=chap-pub", {
+      headers: { cookie: "authjs.session-token=tok-staff" },
+    }, env);
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.authUnavailable, true);
+    assert.deepEqual(body.editablePublicChapters, []);
+    assert.ok(d1.stats.statements <= 3);
+  });
+
   test("RH-031: canonical video IDs are bounded before the first D1 video JSON row, including YouTube lookup", async () => {
     const aliasArtifact = {
       schema_version: 1,
