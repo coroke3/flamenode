@@ -2311,10 +2311,12 @@ test("U03a SA-088: stage/general question policy changes fail the same audited b
         trustedActiveXId: "x_owner",
       };
       const readAndPlan = async (submittedYoutubeId = null) => {
+        const reads = w.d1.stats.reads;
         const receipt = await readSlotSubmissionCompleteReceipt(db, {
           ...readInput, submittedYoutubeId,
         });
         assert.ok(receipt);
+        assert.equal(w.d1.stats.reads - reads, 1, "complete receipt is still one D1 read");
         const resolved = resolveSlotSubmissionCompleteReceipt(receipt, {
           requestedEventIds: readInput.requestedEventIds, isAdmin: false,
         });
@@ -2366,6 +2368,56 @@ test("U03a SA-088: stage/general question policy changes fail the same audited b
       assert.equal(w.sqlite.prepare("SELECT title FROM videos WHERE id='v_slot'").get().title, "Concurrent");
       assert.equal(w.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE target_id='v_slot' AND table_name='videos'").get().n, 1);
 
+      // Ordinary SQLite JSON rounds adjacent REAL values; raw score and SQL-origin
+      // token must both stay bound to the actual preflight snapshot.
+      const scoreUpdate = w.sqlite.prepare("UPDATE videos SET score=? WHERE id='v_slot'");
+      for (const [beforeScore, afterScore] of [[1, 1 + Number.EPSILON], [1e100, 1.0000000000000002e100], [0.1, 0.10000000000000002], [5e-324, 1e-323]]) {
+        scoreUpdate.run(beforeScore);
+        const staleScore = await readAndPlan();
+        assert.equal(staleScore.receipt.video.existing.kind, "found");
+        assert.equal(staleScore.receipt.video.existing.row.score, beforeScore);
+        scoreUpdate.run(afterScore);
+        const beforeStaleScore = snapshotDb(w.sqlite);
+        await assert.rejects(
+          () => execute(staleScore.assertions, staleScore.receipt.video.existing.row, "Ignored score"),
+          /malformed JSON/i,
+        );
+        assert.deepEqual(snapshotDb(w.sqlite), beforeStaleScore);
+      }
+      scoreUpdate.run(0);
+
+      const creditUpdate = w.sqlite.prepare("UPDATE videos SET credit=? WHERE id='v_slot'");
+      for (const [beforeCredit, afterCredit] of [[null, ""], ["a\u0000x", "a\u0000y"]]) {
+        creditUpdate.run(beforeCredit);
+        const staleCredit = await readAndPlan();
+        assert.equal(staleCredit.receipt.video.existing.kind, "found");
+        assert.equal(staleCredit.receipt.video.existing.row.credit, beforeCredit);
+        creditUpdate.run(afterCredit);
+        const beforeStaleCredit = snapshotDb(w.sqlite);
+        await assert.rejects(
+          () => execute(staleCredit.assertions, staleCredit.receipt.video.existing.row, "Ignored credit"),
+          /malformed JSON/i,
+        );
+        assert.deepEqual(snapshotDb(w.sqlite), beforeStaleCredit);
+      }
+      creditUpdate.run(null);
+
+      // A business/audit row that JS cannot represent exactly is not a usable
+      // receipt. No mutation is attempted for these legacy storage controls.
+      w.sqlite.exec("UPDATE videos SET score_updated_at=9007199254740993 WHERE id='v_slot'");
+      await assert.rejects(() => readAndPlan(), /slot_submission_existing_video_receipt_invalid/);
+      w.sqlite.exec("UPDATE videos SET score_updated_at=NULL, credit=CAST(x'80' AS TEXT) WHERE id='v_slot'");
+      await assert.rejects(() => readAndPlan(), /slot_submission_existing_video_receipt_invalid/);
+      w.sqlite.exec("UPDATE videos SET credit=x'00' WHERE id='v_slot'");
+      await assert.rejects(() => readAndPlan(), /slot_submission_existing_video_receipt_invalid/);
+      creditUpdate.run(null);
+
+      // An accidentally mutated decoded row is also rejected before DML.
+      const mismatched = await readAndPlan();
+      mismatched.receipt.video.existing.row.title = "not the SQL before-image";
+      assert.throws(() => buildSlotSubmissionCompleteAssertions(assertionInput, mismatched.receipt, mismatched.resolved),
+        /slot_submission_existing_video_receipt_invalid/);
+
       // A concurrent active-X switch invalidates the authenticated identity
       // receipt even when the approved-X set itself has not changed.
       const staleActiveX = await readAndPlan();
@@ -2378,7 +2430,7 @@ test("U03a SA-088: stage/general question policy changes fail the same audited b
       assert.deepEqual(snapshotDb(w.sqlite), beforeStaleActiveX);
       assert.equal(w.sqlite.prepare("SELECT title FROM videos WHERE id='v_slot'").get().title, "Concurrent");
       assert.equal(w.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE target_id='v_slot' AND table_name='videos'").get().n, 1);
-      assert.equal(w.d1.stats.batches, 3);
+      assert.equal(w.d1.stats.batches, 9);
       assert.ok(w.d1.stats.maxBinds <= 100);
     } finally {
       w.sqlite.close();

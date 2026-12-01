@@ -1167,6 +1167,8 @@ export type SlotSubmissionCompleteReadReceipt = {
   eventSelection: SlotSubmissionEventSelectionReceipt;
   video: {
     existing: SlotSubmissionVideoEventReceipt["existing"];
+    /** SQL-origin full-row token; never regenerate it from JS business values. */
+    existingFreshness: { json: string; score: number } | null;
     eventRows: unknown[][];
     generalQuestionRows: unknown[][];
     stageQuestionRows: unknown[][];
@@ -1192,8 +1194,62 @@ type SlotSubmissionCompleteProjection = Record<string, unknown> & {
   general_question_rows_json: string | null;
   stage_question_rows_json: string | null;
   existing_video_json: string | null;
+  existing_video_score: number | null;
   youtube_duplicate: number;
 };
+
+/** Encode the exact storage class and SQL-origin value for every video column.
+ * TEXT uses bytes, INTEGER uses decimal text, and REAL includes an opaque
+ * high-precision diagnostic token plus a separately projected numeric score.
+ * The token is compared inside SQLite, never reconstructed from JS values.
+ */
+function slotSubmissionVideoFreshnessJson(alias: "v" | "current_video"): SQL {
+  const tuples = Object.values(getTableColumns(videos)).map((column) => {
+    const ref = sql`${sql.identifier(alias)}.${sql.identifier(column.name)}`;
+    return sql`json_array(typeof(${ref}), CASE typeof(${ref})
+      WHEN 'text' THEN hex(CAST(${ref} AS BLOB))
+      WHEN 'integer' THEN CAST(${ref} AS TEXT)
+      WHEN 'real' THEN printf('%!.26g', ${ref})
+      ELSE NULL END)`;
+  });
+  return sql`json_array(${sql.join(tuples, sql`, `)})`;
+}
+
+/** Decode a separate business row from the same exact receipt. Values which
+ * cannot be represented losslessly by the declared JS row shape are rejected
+ * rather than used as an inaccurate audit before-image. Provider/legacy-data
+ * acceptance is still required before mounting SA-088.
+ */
+function decodeSlotSubmissionVideoFreshness(json: unknown, score: unknown): SlotSubmissionExistingVideo {
+  const invalid = (): never => { throw new Error("slot_submission_existing_video_receipt_invalid"); };
+  if (typeof json !== "string" || typeof score !== "number" || !Number.isFinite(score)) return invalid();
+  let parsed: unknown;
+  try { parsed = JSON.parse(json); } catch { return invalid(); }
+  const columns = Object.entries(getTableColumns(videos));
+  if (!Array.isArray(parsed) || parsed.length !== columns.length) return invalid();
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  return Object.fromEntries(columns.map(([key, column], index) => {
+    const tuple = parsed[index];
+    if (!Array.isArray(tuple) || tuple.length !== 2) return invalid();
+    const [kind, value] = tuple;
+    if (column.name === "score") {
+      if (kind !== "real" || typeof value !== "string" || !value) return invalid();
+      return [key, score];
+    }
+    if (kind === "null" && value === null && !column.notNull) return [key, null];
+    if (column.dataType === "string" && kind === "text" && typeof value === "string" && /^(?:[0-9A-F]{2})*$/.test(value)) {
+      const bytes = new Uint8Array(value.length / 2);
+      for (let i = 0; i < bytes.length; i += 1) bytes[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16);
+      try { return [key, decoder.decode(bytes)]; } catch { return invalid(); }
+    }
+    if (column.dataType === "number" && kind === "integer" && typeof value === "string") {
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || String(n) !== value) return invalid();
+      return [key, n];
+    }
+    return invalid();
+  })) as unknown as SlotSubmissionExistingVideo;
+}
 
 /**
  * SA-088 U03a: combine the slot/group/part, event-selection, existing-video,
@@ -1224,10 +1280,6 @@ export async function readSlotSubmissionCompleteReceipt(
   }
 
   const slotColumnNames = SLOT_RECEIPT_COLUMNS.split(",").map((name) => name.trim());
-  const videoColumnEntries = Object.entries(getTableColumns(videos));
-  const videoJsonValues = videoColumnEntries.map(([, column]) =>
-    sql`v.${sql.identifier(column.name)}`,
-  );
   const requestedJson = JSON.stringify(input.requestedEventIds);
   // CURRENT treats an empty YouTube ID as no duplicate probe.
   const submittedYoutubeId = input.submittedYoutubeId || null;
@@ -1469,10 +1521,8 @@ export async function readSlotSubmissionCompleteReceipt(
         FROM stage_question_rows
         ORDER BY event_id COLLATE BINARY ASC, sort_order ASC
       )) AS stage_question_rows_json,
-      (SELECT json_array(${sql.join(videoJsonValues, sql`, `)})
-       FROM ${videos} AS v
-       WHERE v.id = (SELECT video_id FROM anchor)
-       LIMIT 1) AS existing_video_json,
+      CASE WHEN v.id IS NULL THEN NULL ELSE ${slotSubmissionVideoFreshnessJson("v")} END AS existing_video_json,
+      v.score AS existing_video_score,
       CASE WHEN ${submittedYoutubeId} IS NULL THEN 0 ELSE EXISTS (
         SELECT 1 FROM ${videos} candidate
         WHERE candidate.youtube_video_id = ${submittedYoutubeId}
@@ -1482,7 +1532,8 @@ export async function readSlotSubmissionCompleteReceipt(
         LIMIT 1
       ) END AS youtube_duplicate
     FROM (SELECT 1) singleton
-    LEFT JOIN anchor ON 1 = 1`);
+    LEFT JOIN anchor ON 1 = 1
+    LEFT JOIN ${videos} AS v ON v.id = anchor.video_id`);
 
   if (rows.length !== 1) throw new Error("slot_submission_complete_receipt_invalid");
   const projection = rows[0];
@@ -1604,26 +1655,24 @@ export async function readSlotSubmissionCompleteReceipt(
   );
 
   let existing: SlotSubmissionVideoEventReceipt["existing"];
+  let existingFreshness: SlotSubmissionCompleteReadReceipt["video"]["existingFreshness"] = null;
   if (!anchor.video_id) {
-    if (projection.existing_video_json !== null) {
+    if (projection.existing_video_json !== null || projection.existing_video_score !== null) {
       throw new Error("slot_submission_video_event_receipt_invalid");
     }
     existing = { kind: "none" };
   } else if (projection.existing_video_json === null) {
-    existing = { kind: "missing" };
-  } else {
-    const tuple = parseArray(
-      projection.existing_video_json,
-      "slot_submission_video_event_receipt_invalid",
-    );
-    if (tuple.length !== videoColumnEntries.length) {
+    if (projection.existing_video_score !== null) {
       throw new Error("slot_submission_video_event_receipt_invalid");
     }
-    const video = Object.fromEntries(videoColumnEntries.map(([key], index) => [key, tuple[index]])) as unknown as SlotSubmissionExistingVideo;
+    existing = { kind: "missing" };
+  } else {
+    const video = decodeSlotSubmissionVideoFreshness(projection.existing_video_json, projection.existing_video_score);
     if (video.id !== anchor.video_id) {
       throw new Error("slot_submission_video_event_receipt_invalid");
     }
     existing = { kind: "found", row: video };
+    existingFreshness = { json: projection.existing_video_json, score: video.score };
   }
   if (projection.youtube_duplicate !== 0 && projection.youtube_duplicate !== 1) {
     throw new Error("slot_submission_video_event_receipt_invalid");
@@ -1634,6 +1683,7 @@ export async function readSlotSubmissionCompleteReceipt(
     eventSelection,
     video: {
       existing,
+      existingFreshness,
       eventRows,
       generalQuestionRows,
       stageQuestionRows,
@@ -1769,30 +1819,28 @@ export function buildSlotSubmissionCompleteAssertions(
 
   if (receipt.video.existing.kind === "found") {
     const row = receipt.video.existing.row;
-    const columns = Object.entries(getTableColumns(videos));
-    if (row.id !== input.videoId || receipt.slot.anchor.video_id !== input.videoId) {
+    const freshness = receipt.video.existingFreshness;
+    if (row.id !== input.videoId || receipt.slot.anchor.video_id !== input.videoId || !freshness) {
       throw new Error("slot_submission_existing_video_receipt_invalid");
     }
-    const values = columns.map(([key]) => (row as unknown as Record<string, unknown>)[key]);
-    if (!values.every((value) =>
-      value === null || typeof value === "string" ||
-      (typeof value === "number" && Number.isFinite(value))
+    // Keep the business/audit row tied to the SQL receipt as well; do not let
+    // a subsequently mutated JS row become an inaccurate before-image.
+    const decoded = decodeSlotSubmissionVideoFreshness(freshness.json, freshness.score);
+    if (!Object.keys(getTableColumns(videos)).every((key) =>
+      Object.is((row as unknown as Record<string, unknown>)[key], (decoded as unknown as Record<string, unknown>)[key])
     )) {
       throw new Error("slot_submission_existing_video_receipt_invalid");
     }
-    const expected = JSON.stringify(values);
-    const actual = sql`(
-      SELECT json_array(${sql.join(
-        columns.map(([, column]) => sql`current_video.${sql.identifier(column.name)}`),
-        sql`, `,
-      )})
-      FROM ${videos} AS current_video
+    assertions.push(assertCondition(sql`EXISTS (
+      SELECT 1 FROM ${videos} AS current_video
       WHERE current_video.id = ${input.videoId}
+        AND typeof(current_video.score) = 'real'
+        AND current_video.score IS ${freshness.score}
+        AND ${slotSubmissionVideoFreshnessJson("current_video")} = ${freshness.json}
       LIMIT 1
-    )`;
-    assertions.push(assertCondition(sql`${actual} = ${expected}`));
+    )`));
   } else if (receipt.video.existing.kind === "none") {
-    if (receipt.slot.anchor.video_id !== null) {
+    if (receipt.slot.anchor.video_id !== null || receipt.video.existingFreshness !== null) {
       throw new Error("slot_submission_existing_video_receipt_invalid");
     }
     // A generated ID must still be absent when the audited INSERT executes.
