@@ -686,6 +686,232 @@ test("T03: banned user is resolved with is_banned=1 and rejected by requireAuth"
   assert.equal(response.body.error, "Forbidden");
 });
 
+
+test("SEC-713: local Workerd D1 BAN transport diagnostic before compact projection adoption", { timeout:120_000 }, async () => {
+  const fs=await import("node:fs");
+  const path=await import("node:path");
+  const net=await import("node:net");
+  const {fileURLToPath}=await import("node:url");
+  const {spawn,spawnSync}=await import("node:child_process");
+  const root=fileURLToPath(new URL("../../../",import.meta.url));
+  const wrangler=path.join(root,"node_modules","wrangler","bin","wrangler.js");
+  assert.ok(fs.existsSync(wrangler),"wrangler CLI missing from root node_modules");
+  async function freePort() {
+    const server=net.createServer();
+    await new Promise((resolve,reject)=>{
+      server.once("error",reject);
+      server.listen(0,"127.0.0.1",resolve);
+    });
+    const port=server.address().port;
+    await new Promise(resolve=>server.close(resolve));
+    return port;
+  }
+  const dir=fs.mkdtempSync(path.join(path.dirname(fileURLToPath(import.meta.url)),".sec713-ban-d1-"));
+  let child;
+  try {
+    // Disposable loopback Worker, reduced session schema, no remote bindings.
+    fs.writeFileSync(path.join(dir,"probe.mjs"),String.raw`import { Hono } from "hono";
+import { sessionMiddleware, requireAuth } from "../../src/auth/session.ts";
+
+const cases = [
+  ["zero", "0", 0], ["one", "1", 1], ["null", "NULL", 0],
+  ["numeric text", "'1'", 1], ["fraction", "1.5", 0], ["negative", "-1", 0],
+  ["near one", "1.0000000000000002", 0],
+  ["safe integer max", "9007199254740991", 0],
+  ["unsafe integer", "9007199254740992", 0],
+  ["int64 max", "9223372036854775807", 0],
+  ["int64 min", "-9223372036854775808", 0],
+  ["positive infinity", "1e999", 0], ["negative infinity", "-1e999", 0],
+  ["raw NUL TEXT", "CAST(X'31007461696C' AS TEXT)", 0],
+  ["malformed UTF8 TEXT", "CAST(X'FF80' AS TEXT)", 0],
+  ["BLOB", "X'31'", 0],
+  ["large TEXT", "replace(hex(zeroblob(90000)), '0','x')", 0],
+  ["large BLOB", "zeroblob(180000)", 0],
+];
+const raw = 'u."is_banned" AS user_is_banned,';
+const compact = 'CASE WHEN typeof(u."is_banned") IN (\'integer\',\'real\') AND u."is_banned" = 1 THEN 1 ELSE 0 END AS user_is_banned,';
+async function run(db, sql) {
+  const result = await db.prepare(sql).run();
+  if (!result.success) throw new Error("SEC713_FIXTURE_WRITE_FAILED");
+}
+function describeValue(row) {
+  if (row === null) return {kind:"missing"};
+  const v = row.user_is_banned;
+  return {
+    kind:v===null?"null":Array.isArray(v)?"array":typeof v,
+    one:v===1, numeric:typeof v==="number"?String(v):null,
+    size:typeof v==="string"||Array.isArray(v)?v.length:null,
+  };
+}
+async function request(db, token, mode) {
+  let reads = 0, receipt = null, providerFailed = false, session = null;
+  // Only the hypothetical SQL projection changes. Both requests execute the
+  // existing session middleware/requireAuth and actual D1 .first() transport.
+  const observed = {
+    prepare(sql) {
+      if (!/^\s*SELECT\b/i.test(sql) || sql.split(raw).length !== 2) {
+        throw new Error("SEC713_UNEXPECTED_QUERY");
+      }
+      const statement = db.prepare(mode==="compact"?sql.replace(raw,compact):sql);
+      return {bind(...args) {
+        const bound = statement.bind(...args);
+        return {async first() {
+          reads++;
+          let row;
+          try { row = await bound.first(); }
+          catch (error) { providerFailed=true; throw error; }
+          receipt=describeValue(row);
+          return row;
+        }};
+      }};
+    },
+  };
+  const app = new Hono();
+  app.use("*", sessionMiddleware({now:()=>1000}));
+  app.use("*", async (c,next) => {
+    session={state:c.get("sessionState"),user:c.get("user")};
+    await next();
+  });
+  app.get("/auth", requireAuth(), c=>c.json({user:c.get("user")}));
+  const response=await app.request("https://fixture.invalid/auth",{
+    headers:{cookie:"__Secure-authjs.session-token="+token},
+  },{DB:observed});
+  return {reads,receipt,providerFailed,outcome:{
+    session,status:response.status,cache:response.headers.get("cache-control"),
+    body:await response.json(),
+  }};
+}
+async function probe(db) {
+  await run(db,'CREATE TABLE "user" (id TEXT PRIMARY KEY, name TEXT, email TEXT, image TEXT, role TEXT DEFAULT \'user\', is_banned INTEGER DEFAULT 0, active_x_user_id TEXT)');
+  await run(db,'CREATE TABLE "session" ("sessionToken" TEXT PRIMARY KEY,"userId" TEXT NOT NULL REFERENCES "user"(id),expires INTEGER NOT NULL)');
+  await run(db,'INSERT INTO "user" VALUES (\'probe\',\'Synthetic\',NULL,NULL,\'user\',0,\'probe_x\')');
+  await run(db,'INSERT INTO "session" VALUES (\'valid\',\'probe\',2000),(\'expired\',\'probe\',1000)');
+  const stored = () => db.prepare('SELECT typeof(is_banned) AS kind,length(CAST(is_banned AS BLOB)) AS bytes,hex(CAST(is_banned AS BLOB)) AS hex FROM "user" WHERE id=\'probe\'').first();
+  const results=[];
+  for (const [label,expr,banned] of cases) {
+    await run(db,'UPDATE "user" SET is_banned='+expr+' WHERE id=\'probe\'');
+    const before=await stored();
+    const receipts=[];
+    for (const token of ["valid","expired","missing"]) {
+      const old=await request(db,token,"raw");
+      const proposed=await request(db,token,"compact");
+      receipts.push({token,old,proposed,parity:JSON.stringify(old.outcome)===JSON.stringify(proposed.outcome)});
+    }
+    const after=await stored();
+    results.push({label,banned,stored:{kind:before.kind,bytes:before.bytes,hexPrefix:before.hex.slice(0,32)},
+      unchanged:before.kind===after.kind&&before.bytes===after.bytes&&before.hex===after.hex,receipts});
+  }
+  return {results,productionRowsScanned:0};
+}
+export default {async fetch(request,env) {
+  const path=new URL(request.url).pathname;
+  if(path==="/health") return new Response("ok");
+  if(path!=="/probe") return new Response("not found",{status:404});
+  try {return Response.json(await probe(env.DB));}
+  catch(error) {return Response.json({error:String(error)},{status:500});}
+}};`);
+    const config=path.join(dir,"wrangler.toml");
+    fs.writeFileSync(config,[
+      'name = "flamenode-sec713-ban-d1"',
+      'main = "./probe.mjs"',
+      'compatibility_date = "2026-07-21"',
+      'compatibility_flags = ["nodejs_compat"]',
+      'workers_dev = false',
+      '',
+      '[[d1_databases]]',
+      'binding = "DB"',
+      'database_name = "sec713-ban-d1"',
+      'database_id = "00000000-0000-0000-0000-000000000000"',
+      '',
+    ].join("\n"));
+    const port=await freePort(),inspectorPort=await freePort();
+    assert.notEqual(port,inspectorPort);
+    const base="http://127.0.0.1:"+port;
+    let log="",spawnError;
+    child=spawn(process.execPath,[wrangler,"dev","--local","--config",config,
+      "--persist-to",path.join(dir,"state"),"--port",String(port),"--ip","127.0.0.1",
+      "--inspector-port",String(inspectorPort)],{
+      cwd:root,stdio:["ignore","pipe","pipe"],
+      env:{...process.env,WRANGLER_SEND_METRICS:"false"},
+    });
+    child.on("error",error=>{spawnError=error;});
+    for(const stream of [child.stdout,child.stderr]) stream.on("data",chunk=>{log=(log+chunk).slice(-4000);});
+    const deadline=Date.now()+60_000;
+    let ready=false;
+    while(Date.now()<deadline&&child.exitCode===null&&!spawnError){
+      try {if((await fetch(base+"/health",{signal:AbortSignal.timeout(1000)})).ok){ready=true;break;}} catch {}
+      await new Promise(resolve=>setTimeout(resolve,150));
+    }
+    assert.ok(ready,"local wrangler did not start: "+log);
+    const response=await fetch(base+"/probe",{signal:AbortSignal.timeout(45_000)});
+    const result=await response.json();
+    console.log("SEC713_ACTUAL_LOCAL_D1_BAN_TRANSPORT",JSON.stringify(result));
+    assert.equal(response.status,200,JSON.stringify(result));
+    assert.equal(result.productionRowsScanned,0);
+    assert.equal(result.results.length,18);
+    assert.deepEqual(result.results.map(r=>r.label),[
+      "zero","one","null","numeric text","fraction","negative","near one",
+      "safe integer max","unsafe integer","int64 max","int64 min","positive infinity","negative infinity",
+      "raw NUL TEXT","malformed UTF8 TEXT","BLOB","large TEXT","large BLOB",
+    ]);
+    const ordinary=new Set(["zero","one","null","numeric text","fraction","negative","near one"]);
+    for(const row of result.results){
+      assert.equal(row.unchanged,true,row.label);
+      if(row.label==="large TEXT"||row.label==="large BLOB") assert.equal(row.stored.bytes,180000,row.label);
+      if(row.label==="raw NUL TEXT") assert.deepEqual(row.stored,{kind:"text",bytes:6,hexPrefix:"31007461696C"});
+      if(row.label==="malformed UTF8 TEXT") assert.deepEqual(row.stored,{kind:"text",bytes:2,hexPrefix:"FF80"});
+      if(row.label==="int64 max"||row.label==="int64 min") assert.equal(row.stored.kind,"integer",row.label);
+      if(row.label.endsWith("infinity")) assert.equal(row.stored.kind,"real",row.label);
+      assert.deepEqual(row.receipts.map(x=>x.token),["valid","expired","missing"]);
+      for(const {token,old,proposed,parity} of row.receipts){
+        const label=row.label+" / "+token;
+        for(const attempt of [old,proposed]){
+          assert.equal(attempt.reads,1,label);
+          assert.equal(attempt.outcome.cache,"private, no-store",label);
+          if(attempt.providerFailed){
+            assert.equal(attempt.receipt,null,label);
+            assert.deepEqual(attempt.outcome.session,{state:"unavailable",user:null},label);
+            assert.equal(attempt.outcome.status,503,label);
+            assert.deepEqual(attempt.outcome.body,{error:"database_unavailable"},label);
+          }else if(token!=="valid"){
+            assert.deepEqual(attempt.outcome.session,{state:"none",user:null},label);
+            assert.equal(attempt.outcome.status,401,label);
+          }else{
+            const banned=attempt.receipt.one?1:0;
+            const user={id:"probe",name:"Synthetic",email:null,image:null,role:"user",is_banned:banned,active_x_user_id:"probe_x"};
+            assert.deepEqual(attempt.outcome.session,{state:"user",user},label);
+            assert.equal(attempt.outcome.status,banned?403:200,label);
+            assert.deepEqual(attempt.outcome.body,banned?{error:"Forbidden",message:"User is banned"}:{user},label);
+          }
+        }
+        assert.equal(proposed.providerFailed,false,label);
+        if(token==="missing") assert.deepEqual(proposed.receipt,{kind:"missing"},label);
+        else {
+          assert.equal(proposed.receipt.kind,"number",label);
+          assert.equal(proposed.receipt.numeric,String(row.banned),label);
+        }
+        assert.equal(proposed.outcome.status,token==="valid"?(row.banned?403:200):401,label);
+        assert.equal(parity,JSON.stringify(old.outcome)===JSON.stringify(proposed.outcome),label);
+        if(ordinary.has(row.label)) assert.equal(parity,true,label);
+        // Anomalous values are deliberately diagnostic, not accepted parity.
+        // A raw-provider failure becoming a valid session blocks adoption of
+        // the detached source candidate even if this diagnostic test passes.
+      }
+    }
+  } finally {
+    if(child&&child.exitCode===null&&child.pid){
+      if(process.platform==="win32") spawnSync("taskkill",["/pid",String(child.pid),"/T","/F"],{stdio:"ignore"});
+      else child.kill("SIGTERM");
+      await new Promise(resolve=>{
+        if(child.exitCode!==null)return resolve();
+        const timer=setTimeout(()=>{if(child.exitCode===null)child.kill("SIGKILL");resolve();},2500);
+        child.once("exit",()=>{clearTimeout(timer);resolve();});
+      });
+    }
+    fs.rmSync(dir,{recursive:true,force:true,maxRetries:20,retryDelay:300});
+  }
+});
+
 test("T04: tampered cookie is rejected with at most 1 D1 query", async (t) => {
   const d1 = createTestD1();
   t.after(() => d1.close());
