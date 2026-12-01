@@ -709,6 +709,7 @@ if (runUnderRootTsx(import.meta.url)) {
   test("MIG-0626 staged audit metadata receipt keeps an oversized first row addressable before transfer", async () => {
     const {
       buildStagedAuditListMetadataSql,
+      isStagedAuditMetadataNumericReceiptSafe,
       STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT,
       STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT,
       STAGED_AUDIT_METADATA_HEADER_WEIGHT,
@@ -773,37 +774,80 @@ if (runUnderRootTsx(import.meta.url)) {
       // D1's JavaScript Number receipt must be exact for every returned INTEGER.
       // Audit rows are immutable in this fixture; insert exact SQL integer literals
       // rather than UPDATE-ing an existing audit row after creation.
-      const addNumeric = (id, createdAt, payloadSize, expiresAt) => sqlite.exec(
+      const addNumeric = (id, createdAt, payloadSize, expiresAt, target = id) => db.exec(
         `INSERT INTO audit_logs (
           id,table_name,target_id,operation,actor_user_id,created_at,
           payload_size_bytes,expires_at,before_json,after_json,inverse_patch_json,
           changed_keys_json,actor_snapshot_json,reason,context,
           restore_unavailable_reason_code,restore_unavailable_message
         ) VALUES (
-          '${id}','videos','${id}','UPDATE','u_carol',${createdAt},${payloadSize},${expiresAt},
+          '${id}','videos','${target}','UPDATE','u_carol',${createdAt},${payloadSize},${expiresAt},
           '{}','{}','{}',NULL,NULL,'numeric receipt',NULL,NULL,NULL
         )`,
       );
-      addNumeric("safe-numeric", "9007199254740991", "9007199254740991", "9007199254740991");
-      const safeNumeric = query.all("safe-numeric", 10).find(row => row.kind === 1);
-      assert.ok(safeNumeric, "MAX_SAFE_INTEGER remains admissible");
-      assert.equal(safeNumeric.created_at, Number.MAX_SAFE_INTEGER);
-      assert.equal(safeNumeric.payload_size_bytes, Number.MAX_SAFE_INTEGER);
-      assert.equal(safeNumeric.expires_at, Number.MAX_SAFE_INTEGER);
-
-      const unsafeNumericCases = [
-        ["created_at", "9007199254740993", "0", "NULL"],
-        ["payload_size_bytes", String(T0 + 26), "9007199254740993", "NULL"],
-        ["expires_at", String(T0 + 27), "0", "9007199254740993"],
-      ];
-      for (const [field, createdAt, payloadSize, expiresAt] of unsafeNumericCases) {
-        const id = "unsafe-" + field;
-        addNumeric(id, createdAt, payloadSize, expiresAt);
+      for (const [id, literal, expected] of [
+        ["safe-numeric", "9007199254740991", Number.MAX_SAFE_INTEGER],
+        ["safe-negative-numeric", "-9007199254740991", Number.MIN_SAFE_INTEGER],
+      ]) {
+        // Representability only; negative size/date semantics are not a public DTO decision.
+        addNumeric(id, literal, literal, literal);
         const rows = query.all(id, 10);
-        assert.equal(rows[0].selected_count, 1, field + " fixture is selected");
-        assert.equal(rows[0].first_identity_unavailable, 1, field + " rejects an unsafe integer receipt");
-        assert.equal(rows[0].truncated, 1, field + " fails closed instead of returning a rounded Number");
-        assert.equal(rows.filter(row => row.kind === 1).length, 0, field + " returns no rounded detail row");
+        const safeNumeric = rows.find(row => row.kind === 1);
+        assert.ok(safeNumeric, id + " remains admissible");
+        assert.equal(safeNumeric.created_at, expected);
+        assert.equal(safeNumeric.payload_size_bytes, expected);
+        assert.equal(safeNumeric.expires_at, expected);
+        assert.equal(isStagedAuditMetadataNumericReceiptSafe(safeNumeric), true);
+      }
+      assert.equal(ordinary.expires_at, null);
+      assert.equal(isStagedAuditMetadataNumericReceiptSafe(ordinary), true);
+      const unsafeNumericLiterals = [
+        ["pos53", "9007199254740992"], ["posadj", "9007199254740993"],
+        ["neg53", "-9007199254740992"], ["negadj", "-9007199254740993"],
+        ["int64max", "9223372036854775807"], ["int64min", "-9223372036854775808"],
+        ["real", "1.5"],
+      ];
+      for (const field of ["created_at", "payload_size_bytes", "expires_at"]) {
+        for (const [name, literal] of unsafeNumericLiterals) {
+          const id = "unsafe-" + field + "-" + name;
+          addNumeric(id, field === "created_at" ? literal : String(T0 + 26),
+            field === "payload_size_bytes" ? literal : "0",
+            field === "expires_at" ? literal : "NULL");
+          const rows = query.all(id, 10);
+          assert.equal(rows[0].selected_count, 1, id + " fixture is selected");
+          assert.equal(rows[0].identity_cutoff, 1);
+          assert.equal(rows[0].first_identity_unavailable, 1);
+          assert.equal(rows[0].truncated, 1);
+          assert.equal(rows.filter(row => row.kind === 1).length, 0, id + " returns no rounded detail row");
+        }
+      }
+      // A later unsafe row must stop the prefix, not hide the first safe row or skip ahead.
+      const numericPrefixTarget = "numeric-prefix";
+      addNumeric("numeric-prefix-safe", String(T0 + 100), "0", "NULL", numericPrefixTarget);
+      addNumeric("numeric-prefix-unsafe", String(T0 + 99), "9007199254740993", "NULL", numericPrefixTarget);
+      addNumeric("numeric-prefix-older", String(T0 + 98), "0", "NULL", numericPrefixTarget);
+      const numericPrefixRows = query.all(numericPrefixTarget, 10);
+      assert.equal(numericPrefixRows[0].selected_count, 3);
+      assert.equal(numericPrefixRows[0].identity_cutoff, 2);
+      assert.equal(numericPrefixRows[0].first_identity_unavailable, 0);
+      assert.equal(numericPrefixRows[0].truncated, 1);
+      assert.deepEqual(numericPrefixRows.filter(row => row.kind === 1).map(row => row.id), ["numeric-prefix-safe"]);
+
+      // Synthetic provider-decoded receipts: no silent coercion of missing/invalid numbers.
+      const decodedBase = { created_at: 0, payload_size_bytes: 0, expires_at: null };
+      assert.equal(isStagedAuditMetadataNumericReceiptSafe(decodedBase), true);
+      for (const field of Object.keys(decodedBase)) {
+        for (const value of [
+          Number.MIN_SAFE_INTEGER, -1, 0, 1, Number.MAX_SAFE_INTEGER,
+          Number.MIN_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER + 1, 1.5, -1.5,
+          NaN, Infinity, -Infinity, "1", 1n, undefined, null, {}, [],
+        ]) {
+          assert.equal(isStagedAuditMetadataNumericReceiptSafe({ ...decodedBase, [field]: value }),
+            Number.isSafeInteger(value) || (field === "expires_at" && value === null), field);
+        }
+      }
+      for (const invalid of [null, undefined, [], 1, "x", {}, true]) {
+        assert.equal(isStagedAuditMetadataNumericReceiptSafe(invalid), false);
       }
 
       // Raw size fits but JSON escaping does not: the second-stage quoted

@@ -136,6 +136,17 @@ const STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD = 1024;
 const STAGED_AUDIT_METADATA_ROW_BUDGET =
   STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT - STAGED_AUDIT_METADATA_HEADER_WEIGHT;
 
+/** Staged decoded identity guard; the SQL safe-integer preflight remains primary. */
+export function isStagedAuditMetadataNumericReceiptSafe(row: unknown): boolean {
+  if (typeof row !== "object" || row === null || Array.isArray(row)) return false;
+  const value = row as Record<string, unknown>;
+  const safeInteger = (candidate: unknown): candidate is number =>
+    typeof candidate === "number" && Number.isSafeInteger(candidate);
+  return safeInteger(value.created_at) &&
+    safeInteger(value.payload_size_bytes) &&
+    (value.expires_at === null || safeInteger(value.expires_at));
+}
+
 export function buildStagedAuditListMetadataSql(where: string): string {
   const identityColumns = [
     "a.id", "a.table_name", "a.target_id", "a.operation",
