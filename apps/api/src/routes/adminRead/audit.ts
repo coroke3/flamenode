@@ -743,7 +743,8 @@ export function buildStagedAuditListComposedSql(where: string): string {
   if (!input) throw new Error("staged audit operator input CTE missing");
   input.body = "SELECT ids FROM operator_json_input";
   const operator = renameStagedSqlCtes(operatorParsed, "operator_");
-  if (operatorSql.includes("?")) throw new Error("composed operator SQL must not add a bind");
+  const flattenedOperatorSql = operator.ctes.map(cte => cte.body).join("\n") + "\n" + operator.select;
+  if (flattenedOperatorSql.includes("?")) throw new Error("composed operator SQL must not add a bind");
 
   const headerFields = [
     "selected_count", "identity_cutoff", "first_identity_unavailable", "metadata_truncated",
