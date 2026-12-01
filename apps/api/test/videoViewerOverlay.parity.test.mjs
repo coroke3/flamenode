@@ -2782,4 +2782,210 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(ctx.d1.stats.statements, 0, id);
     }
   });
+
+  test("SEC-715: local Workerd D1 second-statement BAN/ToS receipt transport", { timeout: 120_000 }, async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const net = await import("node:net");
+    const { fileURLToPath } = await import("node:url");
+    const { spawn } = await import("node:child_process");
+    const root = fileURLToPath(new URL("../../../", import.meta.url));
+    const wrangler = path.join(root, "node_modules", "wrangler", "bin", "wrangler.js");
+    assert.ok(fs.existsSync(wrangler), "wrangler CLI missing from root node_modules");
+    async function freePort() {
+      const server = net.createServer();
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      const port = server.address().port;
+      await new Promise(resolve => server.close(resolve));
+      return port;
+    }
+    const dir = fs.mkdtempSync(path.join(path.dirname(fileURLToPath(import.meta.url)), ".sec715-workerd-receipt-"));
+    let child;
+    try {
+      const workerSource = [
+        "const authCtes = [",
+        "  \"WITH required_major AS (SELECT id, published_at FROM terms_versions WHERE severity = 'major' AND published_at IS NOT NULL ORDER BY published_at DESC, updated_at DESC LIMIT 1)\",",
+        "  \", current_video AS MATERIALIZED (SELECT id, primary_event_id, visibility_status FROM videos WHERE id = ? LIMIT 1)\",",
+        "  \", current_video_event_ids AS MATERIALIZED (SELECT event_id FROM (SELECT cv.primary_event_id AS event_id, 0 AS priority FROM current_video cv WHERE cv.primary_event_id IS NOT NULL UNION ALL SELECT ve.event_id AS event_id, 1 AS priority FROM video_events ve INNER JOIN current_video cv ON cv.id = ve.video_id WHERE ve.event_id IS NOT NULL AND ve.event_id IS NOT cv.primary_event_id) ORDER BY priority, event_id LIMIT 4)\",",
+        "  \", viewer_user AS MATERIALIZED (SELECT u.id, u.role, COALESCE(u.is_banned, 0) AS is_banned, COALESCE(u.is_tos_accepted, 0) AS is_tos_accepted, CASE WHEN EXISTS (SELECT 1 FROM required_major WHERE published_at <> 0) AND u.is_tos_accepted = 1 AND NOT (EXISTS (SELECT 1 FROM terms_versions accepted_terms WHERE accepted_terms.id = u.accepted_terms_version_id AND accepted_terms.published_at IS NOT NULL AND (accepted_terms.id = (SELECT id FROM required_major) OR accepted_terms.published_at > (SELECT published_at FROM required_major))) OR EXISTS (SELECT 1 FROM user_tos_consents consent INNER JOIN terms_versions consent_terms ON consent_terms.id = consent.terms_version_id WHERE consent.user_id = u.id AND consent_terms.published_at IS NOT NULL AND (consent_terms.id = (SELECT id FROM required_major) OR consent_terms.published_at > (SELECT published_at FROM required_major)))) THEN 1 ELSE 0 END AS terms_reaccept_required, u.active_x_user_id FROM user u WHERE u.id = ?)\",",
+        "  \", current_staff_rows AS MATERIALIZED (SELECT CASE WHEN typeof(es.permission_preset) = 'text' AND length(CAST(es.permission_preset AS BLOB)) <= 64 AND instr(CAST(es.permission_preset AS BLOB), X'00') = 0 THEN es.permission_preset ELSE NULL END AS permission_preset, CASE WHEN typeof(es.custom_permission_keys_json) = 'text' AND length(CAST(es.custom_permission_keys_json AS BLOB)) <= 4096 AND instr(CAST(es.custom_permission_keys_json AS BLOB), X'00') = 0 THEN es.custom_permission_keys_json ELSE NULL END AS custom_permission_keys_json FROM event_staff es INNER JOIN x_user_account_links l ON l.x_user_id = es.x_user_id INNER JOIN x_users xu ON xu.id = l.x_user_id AND xu.approval_status = 'approved' INNER JOIN viewer_user vu ON vu.id = l.auth_user_id WHERE es.event_id IN (SELECT event_id FROM current_video_event_ids) LIMIT 101)\",",
+        "  \", current_staff_stats AS MATERIALIZED (SELECT COUNT(*) AS row_count FROM current_staff_rows)\",",
+        "  \", current_viewer_base AS MATERIALIZED (SELECT vu.id, vu.role, vu.is_banned, vu.is_tos_accepted, vu.terms_reaccept_required, CASE WHEN vu.active_x_user_id IS ? AND ? IS NOT NULL AND EXISTS (SELECT 1 FROM x_user_account_links active_link INNER JOIN x_users active_x ON active_x.id = active_link.x_user_id WHERE active_link.auth_user_id = vu.id AND active_link.x_user_id = ? AND active_x.approval_status = 'approved') AND (? = 0 OR (SELECT COUNT(*) FROM (SELECT fallback_link.x_user_id FROM x_user_account_links fallback_link INNER JOIN x_users fallback_x ON fallback_x.id = fallback_link.x_user_id WHERE fallback_link.auth_user_id = vu.id AND fallback_x.approval_status = 'approved' LIMIT 2)) = 1) THEN 1 ELSE 0 END AS active_x_stable, CASE WHEN vu.role = 'admin' THEN 1 WHEN (SELECT row_count FROM current_staff_stats) <= 100 AND EXISTS (SELECT 1 FROM current_staff_rows staff WHERE staff.permission_preset IN ('owner', 'manager', 'content_editor') OR (staff.permission_preset = 'custom' AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(staff.custom_permission_keys_json) = 'text' AND length(CAST(staff.custom_permission_keys_json AS BLOB)) <= 4096 AND instr(CAST(staff.custom_permission_keys_json AS BLOB), X'00') = 0 AND json_valid(staff.custom_permission_keys_json) THEN CASE WHEN json_type(staff.custom_permission_keys_json) = 'array' THEN staff.custom_permission_keys_json ELSE '[]' END ELSE '[]' END) permission WHERE permission.type = 'text' AND permission.value IN ('video.member_chapters', 'video.chapter_admin')))) THEN 1 ELSE 0 END AS current_can_administer_chapters FROM viewer_user vu)\",",
+        "  \", current_viewer AS MATERIALIZED (SELECT base.*, CASE WHEN ? = 1 AND base.current_can_administer_chapters = 1 THEN 1 ELSE 0 END AS can_administer_chapters, CASE WHEN ? = 1 AND base.is_banned = 0 AND base.is_tos_accepted = 1 AND base.terms_reaccept_required = 0 AND base.active_x_stable = 1 AND EXISTS (SELECT 1 FROM current_video cv WHERE cv.visibility_status = 'public') THEN 1 ELSE 0 END AS can_manage_public_view, CASE WHEN ? = 1 AND base.is_banned = 0 AND base.current_can_administer_chapters = 1 THEN 1 ELSE 0 END AS can_read_all_private, CASE WHEN ? = 1 AND base.is_banned = 0 THEN 1 ELSE 0 END AS can_read_owned_private FROM current_viewer_base base)\"",
+        "].join(\"\\n\");",
+        "function buildSql(mode) {",
+        "  const ban = mode === \"compact\" ? \"CASE WHEN typeof(is_banned) IN ('integer','real') AND is_banned = 1 THEN 1 ELSE 0 END\" : \"is_banned\";",
+        "  const tos = mode === \"compact\" ? \"CASE WHEN typeof(is_tos_accepted) IN ('integer','real') AND is_tos_accepted = 1 THEN 1 ELSE 0 END\" : \"is_tos_accepted\";",
+        "  return authCtes + \"\\nSELECT (SELECT \" + ban + \" FROM current_viewer LIMIT 1) AS current_is_banned, \" +",
+        "    \"(SELECT \" + tos + \" FROM current_viewer LIMIT 1) AS current_is_tos_accepted, \" +",
+        "    \"(SELECT can_manage_public_view FROM current_viewer LIMIT 1) AS can_manage_public_view, \" +",
+        "    \"(SELECT can_read_all_private FROM current_viewer LIMIT 1) AS can_read_all_private, \" +",
+        "    \"(SELECT can_read_owned_private FROM current_viewer LIMIT 1) AS can_read_owned_private, \" +",
+        "    \"(SELECT active_x_stable FROM current_viewer LIMIT 1) AS active_x_stable, \" +",
+        "    \"(SELECT terms_reaccept_required FROM current_viewer LIMIT 1) AS terms_reaccept_required\";",
+        "}",
+        "async function run(db, sql, params = []) {",
+        "  const statement = db.prepare(sql);",
+        "  const result = params.length ? await statement.bind(...params).run() : await statement.run();",
+        "  if (result.success !== true) throw new Error(\"SEC715_FIXTURE_WRITE_FAILED\");",
+        "}",
+        "function shape(value) {",
+        "  if (value === null) return { kind: \"null\", one: false };",
+        "  if (Array.isArray(value)) return { kind: \"array\", length: value.length, one: false };",
+        "  if (value instanceof Uint8Array) return { kind: \"uint8array\", length: value.length, one: false };",
+        "  if (value instanceof ArrayBuffer) return { kind: \"arraybuffer\", length: value.byteLength, one: false };",
+        "  if (typeof value === \"string\") return { kind: \"string\", bytes: new TextEncoder().encode(value).length, prefix: value.slice(0, 12), one: false };",
+        "  return { kind: typeof value, value: typeof value === \"number\" ? String(value) : value, one: value === 1 };",
+        "}",
+        "async function read(db, mode) {",
+        "  let stage = \"prepare\", reads = 0;",
+        "  try {",
+        "    const statement = db.prepare(buildSql(mode));",
+        "    stage = \"bind\";",
+        "    const bound = statement.bind(\"vid\", \"probe\", \"probe_x\", \"probe_x\", \"probe_x\", 0, 0, 1, 1, 1);",
+        "    stage = \"first\";",
+        "    reads++;",
+        "    const row = await bound.first();",
+        "    if (!row) throw new Error(\"SEC715_EMPTY_SECOND_RECEIPT\");",
+        "    return { failed: false, reads, receipt: { isBanned: shape(row.current_is_banned), isTosAccepted: shape(row.current_is_tos_accepted) }, authorization: { canManagePublicView: row.can_manage_public_view, canReadAllPrivate: row.can_read_all_private, canReadOwnedPrivate: row.can_read_owned_private, activeXStable: row.active_x_stable, termsReacceptRequired: row.terms_reaccept_required } };",
+        "  } catch (error) {",
+        "    return { failed: true, reads, stage, code: error && error.code ? String(error.code) : null, name: error && error.name ? String(error.name) : \"Error\" };",
+        "  }",
+        "}",
+        "async function fingerprint(db, column) {",
+        "  return db.prepare(\"SELECT typeof(\" + column + \") AS kind, length(CAST(\" + column + \" AS BLOB)) AS bytes, hex(substr(CAST(\" + column + \" AS BLOB), 1, 8)) AS prefix FROM \\\"user\\\" WHERE id = 'probe'\").first();",
+        "}",
+        "async function probe(db) {",
+        "  await run(db, \"CREATE TABLE \\\"user\\\" (id TEXT PRIMARY KEY, role TEXT, is_banned INTEGER, is_tos_accepted INTEGER, accepted_terms_version_id TEXT, active_x_user_id TEXT)\");",
+        "  await run(db, \"CREATE TABLE terms_versions (id TEXT PRIMARY KEY, severity TEXT, published_at INTEGER, updated_at INTEGER)\");",
+        "  await run(db, \"CREATE TABLE user_tos_consents (user_id TEXT, terms_version_id TEXT)\");",
+        "  await run(db, \"CREATE TABLE videos (id TEXT PRIMARY KEY, primary_event_id TEXT, visibility_status TEXT)\");",
+        "  await run(db, \"CREATE TABLE video_events (video_id TEXT, event_id TEXT)\");",
+        "  await run(db, \"CREATE TABLE event_staff (event_id TEXT, x_user_id TEXT, permission_preset TEXT, custom_permission_keys_json TEXT)\");",
+        "  await run(db, \"CREATE TABLE x_user_account_links (auth_user_id TEXT, x_user_id TEXT)\");",
+        "  await run(db, \"CREATE TABLE x_users (id TEXT PRIMARY KEY, approval_status TEXT)\");",
+        "  await run(db, \"INSERT INTO \\\"user\\\" VALUES ('probe', 'user', 0, 1, NULL, 'probe_x')\");",
+        "  await run(db, \"INSERT INTO videos VALUES ('vid', 'evt', 'public')\");",
+        "  await run(db, \"INSERT INTO x_users VALUES ('probe_x', 'approved')\");",
+        "  await run(db, \"INSERT INTO x_user_account_links VALUES ('probe', 'probe_x')\");",
+        "  const results = [];",
+        "  for (const column of [\"is_banned\", \"is_tos_accepted\"]) {",
+        "    for (const kind of [\"int64-max\", \"large-text\", \"large-blob\"]) {",
+        "      await run(db, \"UPDATE \\\"user\\\" SET is_banned = 0, is_tos_accepted = 1 WHERE id = 'probe'\");",
+        "      if (kind === \"int64-max\") await run(db, \"UPDATE \\\"user\\\" SET \" + column + \" = 9223372036854775807 WHERE id = 'probe'\");",
+        "      else if (kind === \"large-text\") await run(db, \"UPDATE \\\"user\\\" SET \" + column + \" = ? WHERE id = 'probe'\", [\"x\".repeat(180000)]);",
+        "      else await run(db, \"UPDATE \\\"user\\\" SET \" + column + \" = ? WHERE id = 'probe'\", [new Uint8Array(180000).fill(1)]);",
+        "      const before = await fingerprint(db, column);",
+        "      const raw = await read(db, \"raw\");",
+        "      const compact = await read(db, \"compact\");",
+        "      const after = await fingerprint(db, column);",
+        "      results.push({ column, kind, before, after, raw, compact });",
+        "    }",
+        "  }",
+        "  return { results };",
+        "}",
+        "export default { async fetch(request, env) {",
+        "  const pathname = new URL(request.url).pathname;",
+        "  if (pathname === \"/health\") return new Response(\"ok\");",
+        "  if (pathname !== \"/probe\") return new Response(\"not found\", { status: 404 });",
+        "  try { return Response.json(await probe(env.DB)); }",
+        "  catch (error) { return Response.json({ error: String(error && error.message || error) }, { status: 500 }); }",
+        "} };"
+      ].join("\n");
+      fs.writeFileSync(path.join(dir, "probe.mjs"), workerSource);
+      const config = path.join(dir, "wrangler.toml");
+      fs.writeFileSync(config, [
+        'name = "flamenode-sec715-second-receipt"',
+        'main = "./probe.mjs"',
+        'compatibility_date = "2026-07-21"',
+        'compatibility_flags = ["nodejs_compat"]',
+        'workers_dev = false',
+        '',
+        '[[d1_databases]]',
+        'binding = "DB"',
+        'database_name = "sec715-second-receipt"',
+        'database_id = "00000000-0000-0000-0000-000000000000"',
+        '',
+      ].join("\n"));
+      const port = await freePort();
+      const inspectorPort = await freePort();
+      assert.notEqual(port, inspectorPort);
+      const base = "http://127.0.0.1:" + port;
+      let log = "", spawnError;
+      child = spawn(process.execPath, [wrangler, "dev", "--local", "--config", config,
+        "--persist-to", path.join(dir, "state"), "--port", String(port), "--ip", "127.0.0.1",
+        "--inspector-port", String(inspectorPort)], {
+        cwd: root, stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
+      });
+      child.on("error", error => { spawnError = error; });
+      for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { log = (log + chunk).slice(-4000); });
+      const deadline = Date.now() + 60_000;
+      let ready = false;
+      while (Date.now() < deadline && child.exitCode === null && !spawnError) {
+        try {
+          if ((await fetch(base + "/health", { signal: AbortSignal.timeout(1000) })).ok) {
+            ready = true;
+            break;
+          }
+        } catch {}
+        await new Promise(resolve => setTimeout(resolve, 150));
+      }
+      assert.ok(ready, "local Wrangler did not start: " + log);
+      const response = await fetch(base + "/probe", { signal: AbortSignal.timeout(45_000) });
+      const result = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(result));
+      assert.equal(result.results.length, 6);
+      for (const item of result.results) {
+        const label = item.column + " / " + item.kind;
+        assert.deepEqual(item.after, item.before, label + ": raw storage unchanged");
+        assert.equal(item.compact.failed, false, label + ": compact final receipt succeeds");
+        assert.equal(item.compact.reads, 1, label + ": one D1 first() call");
+        assert.equal(item.compact.authorization.canManagePublicView, 0, label + ": no public editor grant");
+        assert.equal(item.compact.authorization.canReadAllPrivate, 0, label + ": no staff-wide private grant");
+        assert.equal(item.compact.authorization.activeXStable, 1, label + ": canonical active-X control");
+        assert.equal(item.compact.receipt.isBanned.kind, "number", label + ": compact BAN is numeric");
+        assert.equal(item.compact.receipt.isTosAccepted.kind, "number", label + ": compact ToS is numeric");
+        assert.equal(item.compact.receipt.isBanned.value, "0", label + ": compact BAN preserves strict-one false");
+        assert.equal(item.compact.receipt.isTosAccepted.value,
+          item.column === "is_tos_accepted" ? "0" : "1", label + ": compact ToS decision");
+        if (item.raw.failed) {
+          assert.equal(item.raw.stage, "first", label + ": raw transport failure occurs at D1 first()");
+          assert.equal(item.raw.reads, 1, label + ": one raw D1 first() call");
+        } else {
+          assert.equal(item.raw.reads, 1, label + ": one raw D1 first() call");
+          assert.equal(item.raw.receipt.isBanned.one, item.compact.receipt.isBanned.one, label + ": BAN strict-one parity");
+          assert.equal(item.raw.receipt.isTosAccepted.one, item.compact.receipt.isTosAccepted.one, label + ": ToS strict-one parity");
+          assert.deepEqual(item.raw.authorization, item.compact.authorization,
+            label + ": unchanged CTE authorization predicates");
+        }
+      }
+      console.log("SEC715_SECOND_RECEIPT_WORKERD", JSON.stringify(result.results.map(item => ({
+        column: item.column, kind: item.kind, stored: item.before,
+        raw: item.raw, compact: item.compact,
+      }))));
+    } finally {
+      if (child && child.exitCode === null && child.pid) {
+        if (process.platform === "win32") {
+          const { spawnSync } = await import("node:child_process");
+          spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+        } else {
+          child.kill("SIGTERM");
+        }
+        await new Promise(resolve => {
+          if (child.exitCode !== null) return resolve();
+          const timer = setTimeout(() => {
+            if (child.exitCode === null) child.kill("SIGKILL");
+            resolve();
+          }, 2500);
+          child.once("exit", () => { clearTimeout(timer); resolve(); });
+        });
+      }
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 300 });
+    }
+  });
+
 }
