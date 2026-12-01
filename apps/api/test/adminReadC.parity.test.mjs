@@ -879,91 +879,124 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
   test("#924 finds an order-preserving partition within the 99 JSON-bind budget", async () => {
-    const videoId = "av-924-ordered-partition";
-    const path = "/videos/" + videoId + "/members";
-    // Greedy maximal-prefix groups require 100 chunks; a different contiguous
-    // order-preserving partition has a proven upper bound of exactly 99.
-    const jsonBytes = [545124,796967,880561,377806,203988,728324,739083,536800,506473,151782,523257,338965];
-    const ids = jsonBytes.map((bytes,index) => String.fromCharCode(65 + index).repeat(bytes - 2));
-    assert.deepEqual(ids.map(id => Buffer.byteLength(JSON.stringify(id))), jsonBytes);
-    assert.ok(Buffer.byteLength(JSON.stringify(ids)) > 2_000_000);
-
-    sqlite.exec("SAVEPOINT member_id_ordered_partition");
-    try {
-      const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
-      insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
-      for (const [index,id] of ids.entries()) {
-        insert(sqlite, "video_members", {
-          id, video_id: videoId, name: "Partition " + index, comment: "final only",
-          order_index: index, is_public_member: 1, can_edit: 0,
-        });
-      }
-
-      const baseD1 = createD1(sqlite);
-      const prepare = baseD1.prepare;
-      const finalBinds = [];
-      const finalSqls = [];
-      const d1 = {
-        ...baseD1,
-        prepare(sql) {
-          const stmt = prepare(sql);
-          return {
-            ...stmt,
-            bind(...args) {
-              if (sql.includes("FROM video_chapters c")) {
-                finalBinds.push(args);
-                finalSqls.push(sql);
-              }
-              const bound = stmt.bind(...args);
-              return { ...bound, async all() { return await bound.all(); } };
-            },
-          };
+    const fixtures = [
+      {
+        suffix: "",
+        buildIds() {
+          // Prior counterexample: a different contiguous partition is provably
+          // feasible even using the generic UTF-8-safe upper bound.
+          const jsonBytes = [545124,796967,880561,377806,203988,728324,739083,536800,506473,151782,523257,338965];
+          const ids = jsonBytes.map((bytes,index) => String.fromCharCode(65 + index).repeat(bytes - 2));
+          assert.deepEqual(ids.map(id => Buffer.byteLength(JSON.stringify(id))), jsonBytes);
+          return ids;
         },
-      };
+      },
+      {
+        suffix: "-ascii-edge",
+        buildIds() {
+          // Generic upper-bound DP reports >99 and greedy costs 100, but
+          // ASCII has no UTF-8 boundary waste. A contiguous partition fits 99.
+          const delta = {29:-1,30:1,59:-2,60:1,89:-2,90:1,99:-2};
+          const ids = Array.from({ length: 99 }, (_, index) => {
+            const rawLength = 65536 + (delta[index + 1] ?? 0) - 3;
+            return String(index + 1).padStart(3, "0") + "x".repeat(rawLength - 3);
+          });
+          assert.equal(new Set(ids).size, 99);
+          assert.equal(ids.reduce((total,id) => total + Buffer.byteLength(id), 0), 6_487_763);
+          const costs = ranges => ranges.map(([start,end]) => {
+            const bytes = Buffer.byteLength(JSON.stringify(ids.slice(start,end)));
+            assert.ok(bytes <= 1_999_000);
+            return Math.ceil(bytes / 65536);
+          });
+          assert.deepEqual(costs([[0,30],[30,60],[60,90],[90,99]]), [31,30,30,9]);
+          assert.deepEqual(costs([[0,29],[29,59],[59,89],[89,99]]), [29,30,30,10]);
+          return ids;
+        },
+      },
+    ];
+    for (const fixture of fixtures) {
+      const videoId = "av-924-ordered-partition" + fixture.suffix;
+      const path = "/videos/" + videoId + "/members";
+      const ids = fixture.buildIds();
+      assert.ok(Buffer.byteLength(JSON.stringify(ids)) > 2_000_000);
 
-      const res = await call(path, "tok-root", { d1 });
-      assert.equal(res.status, 200);
-      assert.equal(res.stats.writes, 0);
-      assert.equal(res.stats.batches, 0);
-      assert.equal(res.stats.statements, 3);
-      assert.equal(res.headers.get("cache-control"), "private, no-store");
-      assert.equal(finalBinds.length, 1);
-      assert.equal(finalSqls.length, 1);
+      sqlite.exec("SAVEPOINT member_id_ordered_partition");
+      try {
+        const base = sqlite.prepare("SELECT * FROM videos WHERE id='av-overflow'").get();
+        insert(sqlite, "videos", { ...base, id: videoId, youtube_video_id: null });
+        for (const [index,id] of ids.entries()) {
+          insert(sqlite, "video_members", {
+            id, video_id: videoId, name: "Partition " + index, comment: "final only",
+            order_index: index, is_public_member: 1, can_edit: 0,
+          });
+        }
 
-      const bindArgs = finalBinds[0];
-      assert.equal(bindArgs[0], videoId);
-      const chunks = bindArgs.slice(1);
-      assert.equal(chunks.length, 99);
-      assert.equal(bindArgs.length, 100, "video ID plus JSON chunks use exactly 100 binds");
-      assert.ok(chunks.every(chunk => Buffer.byteLength(chunk) <= 64 * 1024));
-      const values = finalSqls[0].match(/member_id_json_groups\(payload\) AS \(VALUES ([\s\S]*?)\),\s*member_ids AS MATERIALIZED/);
-      assert.ok(values, "SQL contains independently reconstructed JSON groups");
-      const groupChunkCounts = [...values[1].matchAll(/\(([^()]*)\)/g)]
-        .map(match => (match[1].match(/\?/g) ?? []).length);
-      assert.ok(groupChunkCounts.length > 1);
-      assert.equal(groupChunkCounts.reduce((total,count) => total + count,0), chunks.length);
+        const baseD1 = createD1(sqlite);
+        const prepare = baseD1.prepare;
+        const finalBinds = [];
+        const finalSqls = [];
+        const d1 = {
+          ...baseD1,
+          prepare(sql) {
+            const stmt = prepare(sql);
+            return {
+              ...stmt,
+              bind(...args) {
+                if (sql.includes("FROM video_chapters c")) {
+                  finalBinds.push(args);
+                  finalSqls.push(sql);
+                }
+                const bound = stmt.bind(...args);
+                return { ...bound, async all() { return await bound.all(); } };
+              },
+            };
+          },
+        };
 
-      let chunkOffset = 0;
-      let idOffset = 0;
-      for (const chunkCount of groupChunkCounts) {
-        const json = chunks.slice(chunkOffset,chunkOffset + chunkCount).join("");
-        assert.ok(Buffer.byteLength(json) <= 1_999_000);
-        const group = JSON.parse(json);
-        assert.ok(group.length > 0);
-        assert.deepEqual(group, ids.slice(idOffset,idOffset + group.length),
-          "groups remain contiguous and preserve provider-decoded ID order");
-        chunkOffset += chunkCount;
-        idOffset += group.length;
+        const res = await call(path, "tok-root", { d1 });
+        assert.equal(res.status, 200);
+        assert.equal(res.stats.writes, 0);
+        assert.equal(res.stats.batches, 0);
+        assert.equal(res.stats.statements, 3);
+        assert.equal(res.headers.get("cache-control"), "private, no-store");
+        assert.equal(finalBinds.length, 1);
+        assert.equal(finalSqls.length, 1);
+
+        const bindArgs = finalBinds[0];
+        assert.equal(bindArgs[0], videoId);
+        const chunks = bindArgs.slice(1);
+        assert.equal(chunks.length, 99);
+        assert.equal(bindArgs.length, 100, "video ID plus JSON chunks use exactly 100 binds");
+        assert.ok(chunks.every(chunk => Buffer.byteLength(chunk) <= 64 * 1024));
+        const values = finalSqls[0].match(/member_id_json_groups\(payload\) AS \(VALUES ([\s\S]*?)\),\s*member_ids AS MATERIALIZED/);
+        assert.ok(values, "SQL contains independently reconstructed JSON groups");
+        const groupChunkCounts = [...values[1].matchAll(/\(([^()]*)\)/g)]
+          .map(match => (match[1].match(/\?/g) ?? []).length);
+        assert.ok(groupChunkCounts.length > 1);
+        assert.equal(groupChunkCounts.reduce((total,count) => total + count,0), chunks.length);
+
+        let chunkOffset = 0;
+        let idOffset = 0;
+        for (const chunkCount of groupChunkCounts) {
+          const json = chunks.slice(chunkOffset,chunkOffset + chunkCount).join("");
+          assert.ok(Buffer.byteLength(json) <= 1_999_000);
+          const group = JSON.parse(json);
+          assert.ok(group.length > 0);
+          assert.deepEqual(group, ids.slice(idOffset,idOffset + group.length),
+            "groups remain contiguous and preserve provider-decoded ID order");
+          chunkOffset += chunkCount;
+          idOffset += group.length;
+        }
+        assert.equal(chunkOffset,chunks.length);
+        assert.equal(idOffset,ids.length);
+
+        const parsed = AdminVideoMembersResponseSchema.parse(res.body);
+        assert.deepEqual(parsed.initialMembers.map(member => member.name),
+          ids.map((_,index) => "Partition " + index));
+        assert.ok(parsed.initialMembers.every(member => member.chapters.length === 0));
+      } finally {
+        sqlite.exec("ROLLBACK TO member_id_ordered_partition; RELEASE member_id_ordered_partition");
       }
-      assert.equal(chunkOffset,chunks.length);
-      assert.equal(idOffset,ids.length);
-
-      const parsed = AdminVideoMembersResponseSchema.parse(res.body);
-      assert.deepEqual(parsed.initialMembers.map(member => member.name),
-        ids.map((_,index) => "Partition " + index));
-      assert.ok(parsed.initialMembers.every(member => member.chapters.length === 0));
-    } finally {
-      sqlite.exec("ROLLBACK TO member_id_ordered_partition; RELEASE member_id_ordered_partition");
     }
   });
 

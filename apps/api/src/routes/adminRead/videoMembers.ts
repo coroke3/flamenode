@@ -262,16 +262,22 @@ function chunkJsonFragments(fragments: Iterable<string>): string[] {
   return chunks;
 }
 
-function jsonStringByteLength(value: string): number {
+function measureJsonString(value: string): { bytes: number; asciiOnly: boolean } {
   let bytes = 0;
+  let asciiOnly = true;
   for (const fragment of jsonStringFragments(value)) {
-    bytes += utf8ByteLength(fragment);
+    const fragmentBytes = utf8ByteLength(fragment);
+    bytes += fragmentBytes;
+    // For a JSON-encoded fragment, equal UTF-8 byte and UTF-16 unit
+    // lengths prove that every encoded code point is ASCII. Escaped
+    // control characters and lone surrogates are also ASCII on the wire.
+    asciiOnly &&= fragmentBytes === fragment.length;
     if (bytes > MAX_MEMBER_ID_JSON_GROUP_BYTES - 2) {
       // One JSON-escaped ID cannot fit in an independently parsed D1 payload.
       throw new Error("member_ids_too_large");
     }
   }
-  return bytes;
+  return { bytes, asciiOnly };
 }
 
 function greedyMemberIdsJsonGroups(ids: readonly string[], idBytes: readonly number[]): string[][] {
@@ -317,10 +323,12 @@ function memberIdsJsonGroups(ids: readonly string[]): string[][] {
   // Only 100 decoded IDs are admitted by the first read. Keep this O(n^2)
   // partition search bounded and compute each escaped ID length exactly once.
   const idBytes: number[] = [];
+  const prefixNonAscii = [0];
   let aggregateBytes = 2; // one JSON array's brackets and commas are a lower bound for all groups
   for (let index = 0; index < ids.length; index++) {
-    const bytes = jsonStringByteLength(ids[index]!);
+    const { bytes, asciiOnly } = measureJsonString(ids[index]!);
     idBytes.push(bytes);
+    prefixNonAscii.push(prefixNonAscii[index]! + (asciiOnly ? 0 : 1));
     aggregateBytes += bytes + (index > 0 ? 1 : 0);
     // Reject oversized inventories while measuring IDs; never scan/materialize
     // the remaining decoded inventory once even the global lower bound exceeds 99.
@@ -340,6 +348,8 @@ function memberIdsJsonGroups(ids: readonly string[]): string[][] {
   // indivisible UTF-8 code point is at most four bytes, every non-final
   // chunk leaves at most three bytes unused; ceil(bytes / (chunkSize - 3))
   // is therefore a safe upper bound on its exact chunk count.
+  // All-ASCII groups have no indivisible multibyte boundary: their
+  // lower bound is exact. Brackets and commas are ASCII as well.
   const lower = new Array<number>(count + 1).fill(Number.POSITIVE_INFINITY);
   const upper = new Array<number>(count + 1).fill(Number.POSITIVE_INFINITY);
   const previous = new Array<number>(count + 1).fill(-1);
@@ -355,7 +365,9 @@ function memberIdsJsonGroups(ids: readonly string[]): string[][] {
       const lowerCandidate = lower[start]! + Math.ceil(groupBytes / MAX_MEMBER_ID_JSON_CHUNK_BYTES);
       if (lowerCandidate < lower[end]!) lower[end] = lowerCandidate;
 
-      const upperCandidate = upper[start]! + Math.ceil(groupBytes / (MAX_MEMBER_ID_JSON_CHUNK_BYTES - 3));
+      const groupAsciiOnly = prefixNonAscii[end] === prefixNonAscii[start];
+      const safeChunkBytes = MAX_MEMBER_ID_JSON_CHUNK_BYTES - (groupAsciiOnly ? 0 : 3);
+      const upperCandidate = upper[start]! + Math.ceil(groupBytes / safeChunkBytes);
       if (upperCandidate < upper[end]!) {
         upper[end] = upperCandidate;
         previous[end] = start;
