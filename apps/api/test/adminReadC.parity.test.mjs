@@ -1217,6 +1217,98 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("#924 local Workerd D1 decoded-member receipt and CURRENT chapter parity", {timeout:120_000}, async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const net = await import("node:net");
+    const { fileURLToPath } = await import("node:url");
+    const { spawn, spawnSync } = await import("node:child_process");
+    const root = fileURLToPath(new URL("../../../",import.meta.url));
+    const wrangler = path.join(root,"node_modules","wrangler","bin","wrangler.js");
+    assert.ok(fs.existsSync(wrangler),"wrangler CLI missing from root node_modules");
+    async function freePort() {
+      const server = net.createServer();
+      await new Promise((resolve,reject) => {
+        server.once("error",reject);
+        server.listen(0,"127.0.0.1",resolve);
+      });
+      const port = server.address().port;
+      await new Promise(resolve=>server.close(resolve));
+      return port;
+    }
+    const dir = fs.mkdtempSync(path.join(path.dirname(fileURLToPath(import.meta.url)),".sec924-member-d1-"));
+    let child;
+    try {
+      fs.writeFileSync(path.join(dir,"probe.mjs"),"import { adminVideoMembersRoutes } from \"../../src/routes/adminRead/videoMembers.ts\";\nimport { extractVideoMemberIdFromChapterId } from \"../../../../src/lib/video/memberChapterProjection.ts\";\n\nconst videoId = \"local-924\";\nasync function run(db, sql, args = []) {\n  const stmt = db.prepare(sql);\n  const result = await (args.length ? stmt.bind(...args) : stmt).run();\n  if (!result.success) throw new Error(\"SEC924_FIXTURE_WRITE_FAILED\");\n}\nasync function all(db, sql, args = []) {\n  const stmt = db.prepare(sql);\n  const result = await (args.length ? stmt.bind(...args) : stmt).all();\n  if (!result.success || !Array.isArray(result.results)) throw new Error(\"SEC924_FIXTURE_READ_FAILED\");\n  return result.results;\n}\nconst hex = value => Array.from(new TextEncoder().encode(value), b => b.toString(16).padStart(2,\"0\")).join(\"\");\nasync function probe(db) {\n  for (const sql of [\n    \"CREATE TABLE videos (id TEXT PRIMARY KEY, title TEXT NOT NULL, youtube_video_id TEXT, collaboration_type TEXT)\",\n    \"CREATE TABLE video_members (id TEXT PRIMARY KEY, video_id TEXT NOT NULL, name TEXT NOT NULL, x_user_id TEXT, role TEXT, comment TEXT, order_index INTEGER NOT NULL, can_edit INTEGER NOT NULL, is_public_member INTEGER NOT NULL)\",\n    \"CREATE INDEX video_members_video_order_idx ON video_members(video_id,order_index)\",\n    \"CREATE TABLE video_chapters (id TEXT PRIMARY KEY, video_id TEXT NOT NULL, chapter_time INTEGER NOT NULL, chapter_label TEXT NOT NULL, note TEXT)\",\n    \"CREATE INDEX video_chapters_video_time_idx ON video_chapters(video_id,chapter_time)\",\n  ]) await run(db,sql);\n  await run(db,\"INSERT INTO videos VALUES (?, 'Local fixture', NULL, NULL)\",[videoId]);\n  const raw = [\n    { id:hex(\"member-normal\"), name:\"Normal\", rank:0, visible:1 },\n    { id:hex(\"member-nul\") + \"00\" + hex(\"tail\"), name:\"NUL\", rank:1, visible:1 },\n    { id:hex(\"member-bad\") + \"ff\" + hex(\"tail\"), name:\"Invalid UTF8\", rank:2, visible:1 },\n    { id:hex(\"member-hidden\"), name:\"Hidden\", rank:3, visible:0 },\n  ];\n  for (const m of raw) {\n    await run(db,\"INSERT INTO video_members VALUES (CAST(X'\"+m.id+\"' AS TEXT),?,?,NULL,NULL,NULL,?,0,?)\",[videoId,m.name,m.rank,m.visible]);\n  }\n  // Every source byte string and its candidate decoded prefix/replacement are\n  // separate fixtures. The oracle below reads actual D1 results, not assumed\n  // node:sqlite behavior or a fixed expected decoder mode.\n  const chapters = [\n    [raw[0].id,\":member:raw\",10,\"Normal chapter\"],\n    [raw[1].id,\":member:raw\",20,\"NUL raw chapter\"],\n    [hex(\"member-nul\"),\":member:prefix\",21,\"NUL prefix chapter\"],\n    [raw[2].id,\":member:raw\",30,\"Invalid raw chapter\"],\n    [hex(\"member-bad\\ufffdtail\"),\":legacy:decoded\",31,\"Invalid replacement chapter\"],\n    [raw[3].id,\":member:hidden\",40,\"Hidden chapter\"],\n    [hex(\"unrelated\"),\":member:foreign\",50,\"Foreign chapter\"],\n  ];\n  for (const [id,suffix,time,label] of chapters) {\n    await run(db,\"INSERT INTO video_chapters VALUES (CAST(X'\"+id+hex(suffix)+\"' AS TEXT),?,?,?,?)\",[videoId,time,label,label]);\n  }\n  const stored = await all(db,\"SELECT hex(CAST(id AS BLOB)) AS hex, typeof(id) AS kind FROM video_members WHERE video_id=? ORDER BY order_index,id\",[videoId]);\n  const members = await all(db,\"SELECT * FROM video_members WHERE video_id=? AND is_public_member=1 ORDER BY order_index,id LIMIT 101\",[videoId]);\n  const ids = members.map(m=>m.id);\n  // Same CURRENT page predicates and decoded-ID bind, using the real D1 binding.\n  const currentChapters = await all(db,\"SELECT * FROM video_chapters WHERE video_id=? AND EXISTS (SELECT 1 FROM json_each(?) AS member_ids WHERE instr(video_chapters.id, CAST(member_ids.value AS TEXT)||':legacy:')=1 OR instr(video_chapters.id, CAST(member_ids.value AS TEXT)||':member:')=1) ORDER BY chapter_time,id\",[videoId,JSON.stringify(ids)]);\n  const byId = new Map();\n  for (const row of currentChapters) {\n    const memberId = extractVideoMemberIdFromChapterId(row.id);\n    if (!memberId) continue;\n    const list = byId.get(memberId) ?? [];\n    list.push({time:Math.floor(row.chapter_time/60)+\":\"+String(row.chapter_time%60).padStart(2,\"0\"),label:row.chapter_label,note:row.note??\"\"});\n    byId.set(memberId,list);\n  }\n  const expected = {\n    video:{id:videoId,title:\"Local fixture\",youtube_video_id:null,collaboration_type:null},\n    initialMembers:members.map(m=>({\n      name:m.name,x_user_id:m.x_user_id??\"\",role:m.role??\"\",comment:m.comment??\"\",\n      order_index:m.order_index,can_edit:m.can_edit,is_public_member:m.is_public_member,\n      chapters:byId.get(m.id)??[],\n    })),\n  };\n  const traces = [];\n  const observed = {\n    prepare(sql) {\n      return {bind(...args) {\n        const bound = db.prepare(sql).bind(...args);\n        return {async all() {\n          const result = await bound.all();\n          const rows = result.results ?? [];\n          traces.push({phase:sql.includes(\"identityBudget AS MATERIALIZED\")?\"first\":\"final\",\n            binds:args.length,\n            maxBindBytes:Math.max(...args.map(a=>typeof a===\"string\"?new TextEncoder().encode(a).byteLength:0)),\n            keys:rows.map(r=>Object.keys(r).sort()),\n            kinds:rows.map(r=>r.k),\n            rowsRead:result.meta?.rows_read??null,\n            duration:result.meta?.duration??null});\n          return result;\n        }};\n      }};\n    },\n  };\n  const path = \"/\"+videoId+\"/members\";\n  // Route-only test deliberately excludes outer auth middleware. D1 writes\n  // and setup above are exclusively to the disposable local database.\n  const response = await adminVideoMembersRoutes.request(path,{}, {DB:observed});\n  const body = await response.json();\n  const normal = traces.splice(0);\n  await run(db,\"UPDATE video_members SET order_index=? WHERE id=?\",[\"x\".repeat(180000),\"member-normal\"]);\n  const badStored = (await all(db,\"SELECT typeof(order_index) AS kind,length(CAST(order_index AS BLOB)) AS bytes FROM video_members WHERE id=?\",[\"member-normal\"]))[0];\n  const bad = await adminVideoMembersRoutes.request(path,{}, {DB:observed});\n  const badStatus = bad.status;\n  await bad.body?.cancel();\n  return {stored, ids, currentChapters:currentChapters.map(c=>({id:c.id,label:c.chapter_label})),\n    expected,status:response.status,body,normal,badStored,badStatus,bad:traces};\n}\nexport default {async fetch(request,env) {\n  const path = new URL(request.url).pathname;\n  if (path===\"/health\") return new Response(\"ok\");\n  if (path!==\"/probe\") return new Response(\"not found\",{status:404});\n  try {return Response.json(await probe(env.DB));}\n  catch(error) {return Response.json({error:String(error)}, {status:500});}\n}};");
+      const config = path.join(dir,"wrangler.toml");
+      fs.writeFileSync(config,[
+        'name = "flamenode-sec924-member-d1"',
+        'main = "./probe.mjs"',
+        'compatibility_date = "2026-07-21"',
+        'compatibility_flags = ["nodejs_compat"]',
+        'workers_dev = false',
+        '',
+        '[[d1_databases]]',
+        'binding = "DB"',
+        'database_name = "sec924-member-d1"',
+        'database_id = "00000000-0000-0000-0000-000000000000"',
+        '',
+      ].join("\n"));
+      const port = await freePort(), inspectorPort = await freePort();
+      assert.notEqual(port,inspectorPort);
+      const base = "http://127.0.0.1:"+port;
+      let log = "", spawnError;
+      child = spawn(process.execPath,[wrangler,"dev","--local","--config",config,
+        "--persist-to",path.join(dir,"state"),"--port",String(port),"--ip","127.0.0.1",
+        "--inspector-port",String(inspectorPort)],{
+        cwd:root,stdio:["ignore","pipe","pipe"],env:{...process.env,WRANGLER_SEND_METRICS:"false"},
+      });
+      child.on("error",error=>{spawnError=error;});
+      for (const stream of [child.stdout,child.stderr]) stream.on("data",chunk=>{log=(log+chunk).slice(-4000);});
+      const deadline = Date.now()+60_000;
+      let ready = false;
+      while (Date.now()<deadline && child.exitCode===null && !spawnError) {
+        try {if ((await fetch(base+"/health",{signal:AbortSignal.timeout(1000)})).ok) {ready=true;break;}} catch {}
+        await new Promise(resolve=>setTimeout(resolve,150));
+      }
+      assert.ok(ready,"local wrangler did not start: "+log);
+      const response = await fetch(base+"/probe",{signal:AbortSignal.timeout(40_000)});
+      const receipt = await response.json();
+      console.log("SEC924_ACTUAL_LOCAL_D1_MEMBER_RECEIPT",JSON.stringify(receipt));
+      assert.equal(response.status,200,JSON.stringify(receipt));
+      assert.deepEqual(receipt.stored.map(r=>r.kind),["text","text","text","text"]);
+      assert.deepEqual(receipt.stored.map(r=>r.hex),[
+        "6D656D6265722D6E6F726D616C","6D656D6265722D6E756C007461696C",
+        "6D656D6265722D626164FF7461696C","6D656D6265722D68696464656E",
+      ]);
+      assert.equal(receipt.ids.length,3);
+      assert.equal(receipt.status,200);
+      assert.deepEqual(receipt.body,receipt.expected);
+      assert.deepEqual(receipt.normal.map(r=>r.phase),["first","final"]);
+      assert.ok(receipt.normal[0].keys.every(keys=>keys.join(",")==="id,k"));
+      assert.equal(receipt.normal[0].binds,1);
+      assert.equal(receipt.normal[1].binds,2);
+      assert.ok(receipt.normal.every(r=>r.maxBindBytes<=65536));
+      assert.deepEqual(receipt.badStored,{kind:"text",bytes:180000});
+      assert.ok(receipt.badStatus>=500,"wrong storage class must not return an editable snapshot");
+      assert.deepEqual(receipt.bad.map(r=>r.phase),["first","final"]);
+      assert.ok(receipt.bad[0].keys.every(keys=>keys.join(",")==="id,k"));
+      assert.deepEqual(receipt.bad[1].kinds,[4]);
+    } finally {
+      if (child && child.exitCode===null && child.pid) {
+        if (process.platform==="win32") spawnSync("taskkill",["/pid",String(child.pid),"/T","/F"],{stdio:"ignore"});
+        else child.kill("SIGTERM");
+        await new Promise(resolve=>{
+          if (child.exitCode!==null) return resolve();
+          const timer=setTimeout(()=>{if(child.exitCode===null)child.kill("SIGKILL");resolve();},2500);
+          child.once("exit",()=>{clearTimeout(timer);resolve();});
+        });
+      }
+      fs.rmSync(dir,{recursive:true,force:true,maxRetries:20,retryDelay:300});
+    }
+  });
+
   test("T01 users/[id]/edit: equals CURRENT AdminUserEditPage logic", async () => {
     const userId = "u_alice";
     const res = await call(`/users/${userId}/edit`, "tok-root");
