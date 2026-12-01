@@ -1681,10 +1681,12 @@ export function cpuFromProfile(profile, initialResolutionMs = 0.1) {
     if (!Number.isSafeInteger(id) || !names.has(id)
       || !Number.isSafeInteger(us) || us < 0 || us > remainingUs) invalid();
     remainingUs -= us;
+    // An idle sample observes the stack at the sample instant, not the
+    // whole preceding interval. Include every interval in uncertainty.
+    maxDeltaUs = Math.max(maxDeltaUs, us);
     if (names.get(id) === "(idle)") continue;
     // The validated profile lifetime bounds the sum to a safe integer.
     busyUs += us;
-    maxDeltaUs = Math.max(maxDeltaUs, us);
   }
   // No positive sampled time is missing measurement evidence, not zero CPU.
   // Positive idle-only sampling still supplies a valid zero-busy receipt.
@@ -1698,7 +1700,7 @@ export function cpuFromProfile(profile, initialResolutionMs = 0.1) {
   return {cpuMs: busyUs / 1000, resolutionMs: resolutionUs / 1000};
 }
 // Never substitute nominal sampler resolution for the observed largest
-// non-idle quantum. Validate before aggregate() can filter bad measurements.
+// interval across all samples. Validate before aggregate() can filter bad measurements.
 export function aggregateBackgroundSamples(rows, noiseMs, baselineResolutionMs) {
   if (!Number.isFinite(noiseMs) || noiseMs < 0
     || !Number.isFinite(baselineResolutionMs) || baselineResolutionMs < 0.1
