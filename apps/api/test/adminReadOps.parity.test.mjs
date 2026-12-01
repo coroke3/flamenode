@@ -1014,6 +1014,77 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0626 staged audit operator receipts bound alias fan-out and complete transfer", async () => {
+    const { STAGED_AUDIT_OPERATOR_SQL } = await import("../src/routes/adminRead/audit.ts");
+    const db = createSqlite();
+    try {
+      const addUser = (id, name, active = null) => insert(db, "user", {
+        id, name, email: id + "@example.test", active_x_user_id: active,
+        role: "user", created_at: T0,
+      });
+      const addX = (id, x_name) => insert(db, "x_users", { id, x_name });
+      addX("unique-x", "resolved");
+      for (let i = 0; i < 64; i++) {
+        const alias = Array.from({ length: 6 }, (_, b) => i & (1 << b) ? "A" : "a").join("");
+        addX(alias, "alias-" + i);
+      }
+      addUser("op-good", "ordinary", "UNIQUE-X");
+      addUser("op-null", null);
+      addUser("op-no-x", "ordinary", "absent-x");
+      addUser("op-amb", "ambiguous", "aaaaaa");
+      addUser("op-wide", "x".repeat(60000));
+      addUser("op-escape", String.fromCharCode(1).repeat(900));
+      addUser("op-nul", "x" + String.fromCharCode(0) + "y");
+      addUser("op-bad-active", "invalid", "a".repeat(60000));
+      const query = db.prepare(STAGED_AUDIT_OPERATOR_SQL);
+      const run = ids => {
+        const rows = query.all(JSON.stringify(ids));
+        const [header, ...details] = rows;
+        assert.equal(header.kind, 0);
+        assert.equal(header.selected_count, ids.length > 100 ? 0 : ids.length);
+        assert.equal(header.returned_count, details.length);
+        assert.equal(header.input_overflow, Number(ids.length > 100));
+        assert.equal(header.truncated, Number(details.length < ids.length));
+        assert.deepEqual(details.map(row => row.id), ids.slice(0, details.length));
+        assert.ok(Buffer.byteLength(JSON.stringify(rows), "utf8") <= header.transfer_weight_total);
+        assert.ok(header.transfer_weight_total <= 16384);
+        for (const row of details) {
+          assert.equal(row.kind, 1);
+          if (row.state !== "known") {
+            assert.deepEqual([row.name, row.active_x_user_id, row.x_name], [null, null, null]);
+          }
+        }
+        return details;
+      };
+      const ordinary = run(["op-good", "op-null", "op-no-x", "op-amb", "op-missing",
+        "op-wide", "op-escape", "op-nul", "op-bad-active"]);
+      assert.deepEqual(ordinary.map(row => row.state), [
+        "known", "known", "known", "ambiguous", "missing_user",
+        "unavailable", "unavailable", "unavailable", "unavailable",
+      ]);
+      assert.deepEqual([ordinary[0].name, ordinary[0].active_x_user_id, ordinary[0].x_name],
+        ["ordinary", "UNIQUE-X", "resolved"]);
+      assert.equal(ordinary[1].active_x_user_id, null);
+      assert.equal(ordinary[2].active_x_user_id, "absent-x");
+      assert.equal(ordinary[2].x_name, null);
+      assert.deepEqual(run([]), []);
+      assert.deepEqual(run(["op-good", "z".repeat(1000), "op-null"]).map(row => row.id), ["op-good"]);
+      const ids = Array.from({ length: 100 }, (_, i) => "op-bulk-" + i);
+      ids.forEach(id => addUser(id, "x".repeat(300)));
+      const aggregate = run(ids);
+      assert.ok(aggregate.length > 0 && aggregate.length < ids.length);
+      const partial = run(ids.slice(0, 12));
+      assert.ok(partial.some(row => row.state === "known"));
+      assert.ok(partial.some(row => row.state === "unavailable"));
+      assert.deepEqual(run([...ids, "op-extra"]), []);
+      const plan = db.prepare("EXPLAIN QUERY PLAN " + STAGED_AUDIT_OPERATOR_SQL)
+        .all(JSON.stringify(["op-good", "op-amb"]));
+      assert.ok(plan.some(row => /SEARCH x USING (?:COVERING )?INDEX x_users_lower_id_idx/.test(row.detail)));
+    } finally {
+      db.close();
+    }
+  });
+
   test("S2 budget: oversized payload rows return lengths only (no bodies) and stay under 64 KiB", async () => {
     const big = "あ".repeat(40_000);
     for (let i = 0; i < 100; i += 1) {

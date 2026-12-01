@@ -282,6 +282,81 @@ export function buildStagedAuditListMetadataSql(where: string): string {
   ].join("\n");
 }
 
+// #955 operator projection candidate, NOT mounted into GET /audit.
+// Bind exactly one JSON array of prevalidated unique, nonempty, admitted actor
+// IDs. The caller still needs a decoded receipt validator and #467 contract.
+// A case-insensitive legacy match may have many aliases: probe at most two,
+// never choose an arbitrary X name. Ambiguity is not CURRENT last-wins parity.
+// No rowids leave SQL. Reserve identities first, then metadata, using 512
+// bytes per row/header and six times raw TEXT bytes (conservative JSON size
+// under faithful UTF-8 decoding). Row <= 4096, aggregate <= 16384. This can
+// truncate identities or mask names; neither means missing. Provider wire,
+// invalid UTF-8, combined envelope and Workerd CPU are separate gates.
+export const STAGED_AUDIT_OPERATOR_SQL = `WITH input AS MATERIALIZED (SELECT ? AS ids),
+selected AS MATERIALIZED (
+  SELECT CAST(j.key AS INTEGER) + 1 AS seq, j.value AS id
+  FROM input CROSS JOIN json_each(CASE WHEN json_array_length(ids) <= 100 THEN ids ELSE '[]' END) j
+  ORDER BY seq LIMIT 100
+), identities AS MATERIALIZED (
+  SELECT seq, id, CASE WHEN typeof(id) = 'text' AND length(CAST(id AS BLOB)) > 0
+    AND instr(CAST(id AS BLOB), X'00') = 0
+    AND 512 + 6 * length(CAST(id AS BLOB)) <= 4096
+    THEN 512 + 6 * length(CAST(id AS BLOB)) ELSE 4097 END AS iw
+  FROM selected
+), ranked AS MATERIALIZED (
+  SELECT *, sum(iw) OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) AS cumulative
+  FROM identities
+), prefix AS MATERIALIZED (
+  SELECT seq, id, iw FROM ranked
+  WHERE seq < coalesce((SELECT min(seq) FROM ranked WHERE iw > 4096 OR cumulative > 15872), 101)
+), probed AS MATERIALIZED (
+  SELECT p.seq, p.id, p.iw, u.rowid AS urid,
+    CASE WHEN u.rowid IS NULL OR u.active_x_user_id IS NULL THEN 1
+      WHEN typeof(u.active_x_user_id) = 'text' AND length(CAST(u.active_x_user_id AS BLOB)) <= 4096
+        AND instr(CAST(u.active_x_user_id AS BLOB), X'00') = 0 THEN 1 ELSE 0 END AS active_ok,
+    CASE WHEN typeof(u.active_x_user_id) = 'text' AND length(CAST(u.active_x_user_id AS BLOB)) <= 4096
+        AND instr(CAST(u.active_x_user_id AS BLOB), X'00') = 0
+      THEN (SELECT json_group_array(rid) FROM (
+        SELECT x.rowid AS rid FROM x_users x WHERE lower(x.id) = lower(u.active_x_user_id) LIMIT 2
+      )) ELSE '[]' END AS matches
+  FROM prefix p LEFT JOIN "user" u ON u.id = p.id
+), classified AS MATERIALIZED (
+  SELECT p.seq, p.id, p.iw, p.urid, x.rowid AS xrid,
+    CASE WHEN p.urid IS NULL THEN 'missing_user'
+      WHEN p.active_ok = 0 THEN 'unavailable'
+      WHEN json_array_length(p.matches) = 2 THEN 'ambiguous'
+      WHEN (u.name IS NULL OR (typeof(u.name) = 'text' AND instr(CAST(u.name AS BLOB), X'00') = 0))
+        AND (x.rowid IS NULL OR (typeof(x.id) = 'text' AND length(CAST(x.id AS BLOB)) <= 4096
+          AND instr(CAST(x.id AS BLOB), X'00') = 0 AND typeof(x.x_name) = 'text'
+          AND instr(CAST(x.x_name AS BLOB), X'00') = 0)) THEN 'known'
+      ELSE 'unavailable' END AS state,
+    64 + 6 * (coalesce(length(CAST(u.name AS BLOB)), 0)
+      + coalesce(length(CAST(u.active_x_user_id AS BLOB)), 0)
+      + coalesce(length(CAST(x.x_name AS BLOB)), 0)) AS mw
+  FROM probed p LEFT JOIN "user" u ON u.rowid = p.urid
+  LEFT JOIN x_users x ON x.rowid = CASE WHEN json_array_length(p.matches) = 1 THEN json_extract(p.matches, '$[0]') END
+), budgeted AS MATERIALIZED (
+  SELECT *, sum(CASE WHEN state = 'known' AND iw + mw <= 4096 THEN mw ELSE 0 END)
+    OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) AS cumulative_metadata
+  FROM classified
+), admitted AS MATERIALIZED (
+  SELECT *, CASE WHEN state = 'known' AND iw + mw <= 4096
+      AND cumulative_metadata + (SELECT coalesce(sum(iw), 0) FROM prefix) <= 15872 THEN 1 ELSE 0 END AS ok
+  FROM budgeted
+)
+SELECT 0 AS kind, 0 AS seq, NULL AS id, NULL AS state, NULL AS name, NULL AS active_x_user_id, NULL AS x_name,
+  (SELECT count(*) FROM selected) AS selected_count,
+  (SELECT count(*) FROM prefix) AS returned_count,
+  CASE WHEN (SELECT json_array_length(ids) FROM input) > 100 THEN 1 ELSE 0 END AS input_overflow,
+  CASE WHEN (SELECT json_array_length(ids) FROM input) > 100 OR (SELECT count(*) FROM selected) > (SELECT count(*) FROM prefix) THEN 1 ELSE 0 END AS truncated,
+  512 + (SELECT coalesce(sum(iw + CASE WHEN ok = 1 THEN mw ELSE 0 END), 0) FROM admitted) AS transfer_weight_total
+UNION ALL
+SELECT 1, a.seq, a.id, CASE WHEN a.state = 'known' AND a.ok = 0 THEN 'unavailable' ELSE a.state END,
+  CASE WHEN a.ok = 1 THEN u.name END, CASE WHEN a.ok = 1 THEN u.active_x_user_id END, CASE WHEN a.ok = 1 THEN x.x_name END,
+  NULL, NULL, NULL, NULL, NULL
+FROM admitted a LEFT JOIN "user" u ON u.rowid = a.urid LEFT JOIN x_users x ON x.rowid = a.xrid
+ORDER BY kind, seq`;
+
 export const adminAuditRoutes = new Hono<AppEnv>();
 
 // ---- GET /audit (audit/page.tsx) ----
