@@ -642,3 +642,20 @@ npm run benchmark:api-cpu -- --mode wrangler --d1 replay --only MIG-0626-U06-RES
 ```
 
 **Combined-source prerequisite:** these #505 per-check routes are not present on the standalone #456 branch until #505 is merged. Before then, run diagnostics only in a temporary combined checkout containing the exact reviewed #505 U06 route source and the #456 harness. Do not copy #505 runtime code into #456. `--d1 replay` measures the Workerd application path with deterministic recorded D1 results; it is not actual Cloudflare D1 provider latency/billed-transfer evidence. Neither these fixture checks nor a skipped optional benchmark job constitute CPU acceptance. Quiet-host BASELINE, at least 50 valid samples per required kind, warm S2 <7 ms, D-12/T17, full 155-scenario campaign, provider/tail evidence and qualified independent review remain separate gates.
+
+
+## MIG-0639 U07 — quiet-host BASELINE preflight
+
+The default and partial scenario inventories still contain exactly the same entries, and the published/report inventory order remains unchanged. Execution now runs the mandatory `BASELINE` warm block first, using the same target, standard warmup count, measured sample count, and profiler resolution as the rest of the campaign.
+
+The gate is unchanged: every required warm kind must have the requested number of valid samples, standard warmup receipts must be valid, and the warm-only BASELINE maximum plus observed sampling resolution must be strictly below 4ms. If any required baseline evidence is invalid/unavailable or the upper bound is >=4ms:
+
+- Stop before measuring the remaining route scenarios and before starting any cold phase.
+- Preserve the BASELINE evidence and its STOP reason.
+- List every skipped scenario in JSON `notMeasuredScenarios` with a per-result `notMeasuredReason`; do not synthesize zero CPU samples or claim route verdicts.
+- Report `baselineGateStoppedEarly`, `baselineGateStopReason`, `scenarioExecutionOrder`, and `selectedPlanComplete=false`. Cold sample count is zero.
+- Keep environment restrictions (Wrangler/replay/Linux/full-plan/warmup) ahead of the baseline STOP classification.
+
+When BASELINE qualifies, the complete selected warm plan and existing cold collection continue unchanged. This is a resource-saving preflight only: it does not change the 4ms gate, S2/S3/S4 thresholds, required 50 samples, default 155-scenario inventory, host selection, or any production route. A stopped run is diagnostic and cannot complete MIG-0639.
+
+The existing CLI test covers both branches with a synthetic target. Isolated extracted-source verification is not native Workerd or CPU acceptance; the qualifying quiet Linux full campaign and the separate D-12/T17, provider/tail/Auth.js, combined-route, and independent Lead gates remain required.
