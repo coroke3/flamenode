@@ -145,6 +145,65 @@ function assertSnapshotWritePaths(snapshots: readonly Pick<ProducedSnapshot, "ke
   }
 }
 
+/**
+ * Preflight every destination before the writer creates directories or touches
+ * any payload. lstat (not stat) is intentional: an existing symlink must not
+ * be followed for either a directory component or a final file. Hard-linked
+ * output files are also rejected so truncating a build target cannot mutate
+ * an unrelated path that shares its inode.
+ *
+ * The normal build wrapper owns a fresh private staging directory. This guard
+ * additionally protects the exported writer and direct --out callers that
+ * reuse an existing destination. As with ordinary path-based Node writes, a
+ * hostile process racing filesystem mutations between preflight and write is
+ * outside this helper's contract; callers should use private staging dirs.
+ */
+function assertSafeSnapshotWriteTargets(
+  outDir: string,
+  snapshots: readonly Pick<ProducedSnapshot, "key">[],
+  hasRules: boolean,
+): void {
+  const root = path.resolve(outDir);
+  const lstatIfPresent = (target: string): ReturnType<typeof fs.lstatSync> | null => {
+    try {
+      return fs.lstatSync(target);
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+        return null;
+      }
+      throw error;
+    }
+  };
+
+  const rootStat = lstatIfPresent(root);
+  if (rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
+    throw new Error("snapshot writer: unsafe output target");
+  }
+
+  const targets = [
+    ...snapshots.map(({ key }) => key),
+    "manifest.json",
+    ...(hasRules ? ["rules-current.json"] : []),
+  ];
+  for (const relative of targets) {
+    const parts = relative.split("/");
+    let current = root;
+    for (const part of parts.slice(0, -1)) {
+      current = path.join(current, part);
+      const stat = lstatIfPresent(current);
+      if (stat && (stat.isSymbolicLink() || !stat.isDirectory())) {
+        throw new Error("snapshot writer: unsafe output target");
+      }
+    }
+
+    const target = path.join(root, ...parts);
+    const stat = lstatIfPresent(target);
+    if (stat && (stat.isSymbolicLink() || !stat.isFile() || stat.nlink > 1)) {
+      throw new Error("snapshot writer: unsafe output target");
+    }
+  }
+}
+
 export interface ProduceReport {
   generation: string;
   keys: number;
@@ -689,6 +748,9 @@ export function writeSnapshotDir(outDir: string, result: ProduceResult): Record<
   // Check the entire key set before touching any output, not during the loop.
   assertUniqueSnapshotKeys(result.snapshots);
   assertSnapshotWritePaths(result.snapshots);
+  // Validate payload, manifest and optional rules destinations as one set,
+  // before mkdir/write can create or alter any part of the output tree.
+  assertSafeSnapshotWriteTargets(outDir, result.snapshots, result.rules !== null);
   for (const snapshot of result.snapshots) {
     const file = path.join(outDir, snapshot.key);
     fs.mkdirSync(path.dirname(file), { recursive: true });

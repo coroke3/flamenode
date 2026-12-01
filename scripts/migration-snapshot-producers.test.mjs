@@ -2691,6 +2691,75 @@ test("MIG-0509 regression: snapshot writer rejects noncanonical build-local path
   }
 });
 
+test("MIG-0509 regression: snapshot writer rejects symlink and hardlink targets before any write", () => {
+  const generation = "gen-safe-path-writer";
+  const snapshots = [
+    wrapSnapshot("snapshot/event-index/current.json", generation, {id:"current"}),
+    wrapSnapshot("snapshot/event-detail/index.json", generation, {id:"detail"}),
+  ];
+  const result = {
+    ...produced.result,
+    snapshots,
+    manifest: {schemaVersion:1,generation,allowedKeys:snapshots.map(x=>x.key),blockedKeys:[]},
+    rules: {title:"test-only"},
+  };
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),"mig0509-safe-path-writer-"));
+  try {
+    const outsideDir = path.join(root,"outside-dir");
+    fs.mkdirSync(outsideDir);
+    const outsidePayload = path.join(outsideDir,"current.json");
+    fs.writeFileSync(outsidePayload,"outside payload");
+
+    if (process.platform !== "win32") {
+      const linkedParent = path.join(root,"linked-parent");
+      fs.mkdirSync(linkedParent);
+      fs.symlinkSync(outsideDir,path.join(linkedParent,"snapshot"),"dir");
+      assert.throws(()=>writeSnapshotDir(linkedParent,result),/unsafe output target/);
+      assert.equal(fs.readFileSync(outsidePayload,"utf8"),"outside payload",
+        "a symlinked kind directory cannot redirect a payload write");
+      assert.equal(fs.existsSync(path.join(linkedParent,"manifest.json")),false,
+        "all destinations are checked before any output is written");
+
+      const realRoot = path.join(root,"real-root");
+      const linkedRoot = path.join(root,"linked-root");
+      fs.mkdirSync(realRoot);
+      fs.symlinkSync(realRoot,linkedRoot,"dir");
+      assert.throws(()=>writeSnapshotDir(linkedRoot,result),/unsafe output target/);
+      assert.deepEqual(fs.readdirSync(realRoot),[],
+        "a symlinked output root is rejected before writes");
+    }
+
+    const linkedManifest = path.join(root,"linked-manifest");
+    fs.mkdirSync(path.join(linkedManifest,"snapshot","event-index"),{recursive:true});
+    const existingPayload = path.join(linkedManifest,"snapshot","event-index","current.json");
+    fs.writeFileSync(existingPayload,"old payload");
+    const manifestSentinel = path.join(root,"manifest-sentinel.json");
+    fs.writeFileSync(manifestSentinel,"outside manifest");
+    if (process.platform !== "win32") {
+      fs.symlinkSync(manifestSentinel,path.join(linkedManifest,"manifest.json"),"file");
+      assert.throws(()=>writeSnapshotDir(linkedManifest,result),/unsafe output target/);
+      assert.equal(fs.readFileSync(existingPayload,"utf8"),"old payload",
+        "a later manifest symlink is detected before an earlier payload is overwritten");
+      assert.equal(fs.readFileSync(manifestSentinel,"utf8"),"outside manifest");
+    }
+
+    const hardlinkedManifest = path.join(root,"hardlinked-manifest");
+    fs.mkdirSync(path.join(hardlinkedManifest,"snapshot","event-index"),{recursive:true});
+    const hardlinkPayload = path.join(hardlinkedManifest,"snapshot","event-index","current.json");
+    fs.writeFileSync(hardlinkPayload,"old hardlink payload");
+    const hardlinkSentinel = path.join(root,"hardlink-sentinel.json");
+    fs.writeFileSync(hardlinkSentinel,"outside hardlink");
+    fs.linkSync(hardlinkSentinel,path.join(hardlinkedManifest,"manifest.json"));
+    assert.throws(()=>writeSnapshotDir(hardlinkedManifest,result),/unsafe output target/);
+    assert.equal(fs.readFileSync(hardlinkPayload,"utf8"),"old hardlink payload",
+      "hardlink rejection is preflighted before payload writes");
+    assert.equal(fs.readFileSync(hardlinkSentinel,"utf8"),"outside hardlink",
+      "hardlinked unrelated content is never truncated");
+  } finally {
+    fs.rmSync(root,{recursive:true,force:true});
+  }
+});
+
 test("MIG-0509 regression: mirror rejects missing result arrays instead of treating them as empty", async () => {
   const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
   const scratch = new DatabaseSync(":memory:");
