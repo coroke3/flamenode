@@ -240,13 +240,14 @@ export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): 
              UNION SELECT primary_event_id FROM v WHERE primary_event_id IS NOT NULL),
       staff_attached_ev AS (
         SELECT event_id FROM video_events WHERE video_id = ?1
+          AND event_id IS NOT (SELECT primary_event_id FROM v)
         ORDER BY event_id LIMIT ${MAX_ATOMIC_VIDEO_EVENTS}
       ),
       staff_ev AS (
         SELECT event_id FROM (
           SELECT event_id FROM staff_attached_ev
           UNION
-          SELECT primary_event_id AS event_id FROM v WHERE primary_event_id IS NOT NULL
+          SELECT primary_event_id AS event_id FROM v WHERE primary_event_id IS NOT NULL AND primary_event_id <> ''
         ) q
         ORDER BY CASE WHEN event_id = (SELECT primary_event_id FROM v) THEN 0 ELSE 1 END, event_id
         LIMIT ${MAX_ATOMIC_VIDEO_EVENTS}

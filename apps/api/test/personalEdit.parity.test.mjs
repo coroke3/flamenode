@@ -1376,6 +1376,9 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(linkedCount, 81);
     const insertStaff = sqlite.prepare("INSERT INTO event_staff (id, event_id, x_user_id, display_name, permission_preset, custom_permission_keys_json) VALUES (?, ?, ?, ?, ?, ?)");
     const clearStaff = () => sqlite.prepare("DELETE FROM event_staff WHERE id LIKE ?").run("u0717-%");
+    const getPrimary = sqlite.prepare("SELECT primary_event_id FROM videos WHERE id=?");
+    const setPrimary = sqlite.prepare("UPDATE videos SET primary_event_id=? WHERE id=?");
+    const originalPrimary = getPrimary.get("ed-staff-boundary").primary_event_id;
     const paths = [
       url("ed-staff-boundary", "", "event"),
       url("ed-staff-boundary", "/permissions", "event"),
@@ -1419,7 +1422,24 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.deepEqual(response.body, { error: "unavailable" }, path);
         readOnly(response, path);
       }
+      // CURRENT treats both null and empty-string primary IDs as absent.
+      // An empty legacy value must not take a slot away from the fourth attachment.
+      clearStaff();
+      insertStaff.run("u0717-fourth-grant", "u0717-d", "many_0", "Fourth grant", "manager", null);
+      for (const primary of ["", null]) {
+        setPrimary.run(primary, "ed-staff-boundary");
+        const expected = await refEdit("many", "ed-staff-boundary", "event");
+        const actual = await call(paths[0], "tok-many");
+        assert.equal(expected.status, 200);
+        assert.equal(actual.status, expected.status);
+        assert.equal(expected.body.access.canOfferEventMode, true);
+        assert.equal(actual.body.access.canOfferEventMode, expected.body.access.canOfferEventMode);
+        assert.equal(actual.body.access.privilegeMode, expected.body.access.privilegeMode);
+        assert.equal(actual.body.kind, expected.body.kind);
+        readOnly(actual, paths[0]);
+      }
     } finally {
+      setPrimary.run(originalPrimary, "ed-staff-boundary");
       clearStaff();
     }
   });
