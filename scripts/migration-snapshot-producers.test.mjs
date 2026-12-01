@@ -2769,8 +2769,6 @@ test("MIG-0509 regression: Windows snapshot paths reject reserved device basenam
     "snapshot/event-detail/COM1.json",
     "snapshot/user-profile/LPT9.works.2.json",
     "snapshot/CON/current.json",
-    "snapshot/user-profile/COM¹.json",
-    "snapshot/user-profile/LPT².collabs.1.json",
   ];
   for (const key of reserved) {
     assert.throws(
@@ -2780,6 +2778,15 @@ test("MIG-0509 regression: Windows snapshot paths reject reserved device basenam
     );
     // These legacy route-safe IDs remain valid on POSIX targets.
     assert.doesNotThrow(() => assertSnapshotWritePaths([{key}], "linux"), key);
+  }
+  // The current canonical key grammar is ASCII-only, so superscript forms
+  // are rejected as invalid paths on every platform before device-name checks.
+  for (const key of [
+    "snapshot/user-profile/COM¹.json",
+    "snapshot/user-profile/LPT².collabs.1.json",
+  ]) {
+    assert.throws(() => assertSnapshotWritePaths([{key}], "win32"), /invalid build-local snapshot key/);
+    assert.throws(() => assertSnapshotWritePaths([{key}], "linux"), /invalid build-local snapshot key/);
   }
   const ordinary = [
     "snapshot/video-detail/console.json",
