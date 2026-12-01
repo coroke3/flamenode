@@ -1415,6 +1415,32 @@ test("MIG-0733: audit target and actor links preserve text without misleading pa
   }
 });
 
+test("MIG-0733: exact audit history links never broaden or trim stored filters", () => {
+  const base="https://flamenode.test";
+  const api={payload:async()=>({status:"unavailable"})};
+  const invalid=[""," "," x","x ","\t","\u00a0x","x\uFEFF","\ud800","\udc00"];
+  const renderDetail=(table_name,target_id)=>renderToStaticMarkup(React.createElement(AuditDetailContent,{
+    id:detailFixture.row.id,state:{status:"ok",data:{...detailFixture,row:{...detailFixture.row,table_name,target_id}}},api,
+  }));
+  for(const id of invalid){
+    assert.deepEqual(auditTargetLinks("slots",id),{},JSON.stringify(id));
+    const link=renderToStaticMarkup(React.createElement(AuditTargetLink,{tableName:"slots",recordId:id}));
+    assert.doesNotMatch(link,/href=/);
+    for(const [table,record] of [["slots",id],[id,"normal"]]){
+      const html=renderDetail(table,record);
+      assert.match(html,/同じ target_id を一覧表示できません/);
+      assert.doesNotMatch(html,/href="\/admin\/audit\?table=/);
+    }
+  }
+  for(const id of [".","..","legacy%2Fid","日本語","a/b","a?b#c","x y","😀"]){
+    const href=auditTargetLinks("slots",id).adminHref;
+    const query=parseAuditListQuery(new URL(href,base).search);
+    assert.equal(query.table,"slots");
+    assert.equal(query.record,id);
+    assert.match(renderDetail("slots",id),/同じ target_id を一覧表示<\/a>/);
+  }
+});
+
 test("MIG-0733: immutable audit-time identity across all three list views", () => {
   const api = {list:async()=>({status:"unavailable"}), payload:async()=>({status:"unavailable"})};
   const historic = {

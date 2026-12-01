@@ -77,6 +77,17 @@ export function auditQueryComponent(value: string): string | null {
   try { return encodeURIComponent(value); } catch { return null; }
 }
 
+/** The audit list trims both filters and drops empty values before SQL.
+ * Only generate an exact-history link when both original values survive.
+ * This is a navigation guard, not a new persisted identity rule.
+ */
+export function auditHistoryHref(tableName: string, id: string): string | undefined {
+  if (!tableName || !id || tableName.trim() !== tableName || id.trim() !== id) return undefined;
+  const table = auditQueryComponent(tableName);
+  const record = auditQueryComponent(id);
+  return table === null || record === null ? undefined : "/admin/audit?table=" + table + "&record=" + record;
+}
+
 /** Local path guard for audit-related links, not a storage or provider rule. */
 export function auditPathSegment(id: string): string | null {
   // WHATWG URL removes dot segments; React Router turns a literal %2F

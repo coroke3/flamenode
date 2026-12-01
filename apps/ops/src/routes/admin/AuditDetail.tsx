@@ -6,7 +6,7 @@ import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { formatUnix, formatRelative } from "./adminFormat.js";
 import { AuditRestoreForm } from "./AuditRestoreForm.js";
 import { AuditDetailLink } from "./AuditTargetLink.js";
-import { auditPathSegment, auditQueryComponent } from "../../lib/auditListQuery.js";
+import { auditHistoryHref, auditPathSegment } from "../../lib/auditListQuery.js";
 import { AuditDiffGrid, parseAuditChanges } from "./AuditDiffGrid.js";
 
 const STATUS_LABELS:Record<string,string> = {
@@ -129,10 +129,7 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
   },[api,id,detail]);
   const targetLink=Object.hasOwn(TARGET_LINKS,row.table_name)
     ? TARGET_LINKS[row.table_name]?.(row.target_id) : undefined;
-  const tableQuery=auditQueryComponent(row.table_name);
-  const recordQuery=auditQueryComponent(row.target_id);
-  const historyHref=tableQuery===null||recordQuery===null?undefined:
-    "/admin/audit?table="+tableQuery+"&record="+recordQuery;
+  const historyHref=auditHistoryHref(row.table_name,row.target_id);
   const changedKeys=jsonKeys(row.changed_keys_json);
   const actorSnapshot=actorSnapshotJson(row.actor_snapshot_json);
   return <>

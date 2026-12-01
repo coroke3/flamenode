@@ -1,5 +1,5 @@
 import * as React from "react";
-import { auditDetailHref, auditPathSegment, auditQueryComponent } from "../../lib/auditListQuery.js";
+import { auditDetailHref, auditHistoryHref, auditPathSegment, auditQueryComponent } from "../../lib/auditListQuery.js";
 
 /** Preserve CURRENT AuditTargetLink routes and unknown-table plain-text behavior. */
 export function auditTargetLinks(tableName:string,id:string):{
@@ -14,7 +14,10 @@ export function auditTargetLinks(tableName:string,id:string):{
     case "users": return segment===null?{}:{adminHref:"/admin/users/"+segment};
     case "x_users": return {adminHref:"/admin/users?view=xid&q="+v,
       ...(segment===null?{}:{publicHref:"/user/"+segment})};
-    case "slots": return {adminHref:"/admin/audit?table=slots&record="+v};
+    case "slots": {
+      const adminHref=auditHistoryHref("slots",id);
+      return adminHref===undefined?{}:{adminHref};
+    }
     case "x_identity_requests": return {adminHref:"/admin/x-link-requests?record="+v};
     default:return {};
   }
