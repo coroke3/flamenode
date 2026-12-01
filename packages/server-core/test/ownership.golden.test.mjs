@@ -390,32 +390,48 @@ test("SEC-933: coherent actor admission preserves exact TEXT identity and operab
   }
 });
 
-test("SEC-933: transfer final batch fences revocation of the actor's third-owner link", async () => {
-  let competingLinks;
-  const { sqlite, db, stats } = transferWorld(s => {
-    s.exec("DELETE FROM x_user_account_links WHERE x_user_id='x_charlie' AND auth_user_id='admin-1'");
-    competingLinks = s.prepare("SELECT * FROM x_user_account_links ORDER BY x_user_id, auth_user_id").all();
-  });
-  try {
-    sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status) VALUES ('x_charlie', 'Charlie', 'approved')").run();
-    sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_charlie', 'u_x_charlie', 'owner', ?, ?)").run(NOW, NOW);
-    sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_charlie', 'admin-1', 'manager', ?, ?)").run(NOW, NOW);
-    sqlite.prepare("INSERT INTO event_staff (id, event_id, x_user_id, display_name, permission_preset, is_public, created_at, updated_at) VALUES ('staff-3', 'evt-1', 'x_charlie', 'Charlie', 'owner', 0, ?, ?)").run(NOW, NOW);
+test("SEC-933: transfer final batch fences revocation or NUL-alias substitution of the actor's third-owner link", async () => {
+  // The source is distinct from the third owner. A self-link check alone
+  // cannot detect substitution of the actor's independent authority.
+  for (const linkRole of ["owner", "manager"]) {
+    for (const suffix of ["", "00", "0061", "00ff"]) {
+      const label = linkRole + "/" + (suffix || "revoked");
+      const alias = Buffer.from("785f636861726c6965" + suffix, "hex");
+      const linkRows = s => s.prepare("SELECT typeof(x_user_id) AS kind, hex(CAST(x_user_id AS BLOB)) AS raw_id, auth_user_id, link_role FROM x_user_account_links ORDER BY x_user_id, auth_user_id").all();
+      let competingLinks;
+      const { sqlite, db, stats } = transferWorld(s => {
+        s.exec("DELETE FROM x_user_account_links WHERE x_user_id='x_charlie' AND auth_user_id='admin-1'");
+        if (suffix) {
+          s.prepare("INSERT INTO x_users (id,x_name,approval_status) VALUES (CAST(? AS TEXT),'Legacy','approved')").run(alias);
+          s.prepare("INSERT INTO x_user_account_links (x_user_id,auth_user_id,link_role,created_at,updated_at) VALUES (CAST(? AS TEXT),'admin-1',?,?,?)").run(alias, linkRole, NOW, NOW);
+        }
+        competingLinks = linkRows(s);
+      });
+      try {
+        sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status) VALUES ('x_charlie', 'Charlie', 'approved')").run();
+        sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_charlie', 'u_x_charlie', 'owner', ?, ?)").run(NOW, NOW);
+        sqlite.prepare("INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES ('x_charlie', 'admin-1', ?, ?, ?)").run(linkRole, NOW, NOW);
+        sqlite.prepare("INSERT INTO event_staff (id, event_id, x_user_id, display_name, permission_preset, is_public, created_at, updated_at) VALUES ('staff-3', 'evt-1', 'x_charlie', 'Charlie', 'owner', 0, ?, ?)").run(NOW, NOW);
 
-    // The coherent pre-admission succeeds. The synthetic competing revoke is
-    // committed immediately before the D1 batch, so only the final-batch
-    // actor predicate can prevent an unauthorized transfer.
-    await assertActorMayAssignOwner({ db, eventId: "evt-1", actorUserId: "admin-1", isSiteAdmin: false });
-    const before = transferRawSnapshot(sqlite);
-    await assert.rejects(
-      transferEventOwnership({ ...transferArgs(db), isSiteAdmin: false }),
-      error => error.message === "event ownership transfer mutation failed" && Boolean(error.cause),
-    );
-    assert.equal(stats.batches, 1);
-    assert.deepEqual(transferRawSnapshot(sqlite), before);
-    assert.deepEqual(sqlite.prepare("SELECT * FROM x_user_account_links ORDER BY x_user_id, auth_user_id").all(), competingLinks);
-    assert.equal(auditCount(sqlite), 0);
-  } finally { sqlite.close(); }
+        await assertActorMayAssignOwner({ db, eventId: "evt-1", actorUserId: "admin-1", isSiteAdmin: false });
+        const before = transferRawSnapshot(sqlite);
+        await assert.rejects(
+          transferEventOwnership({ ...transferArgs(db), isSiteAdmin: false }),
+          error => error.message === "event ownership transfer mutation failed" && Boolean(error.cause), label,
+        );
+        assert.equal(stats.batches, 1, label);
+        assert.deepEqual(transferRawSnapshot(sqlite), before, label);
+        assert.deepEqual(linkRows(sqlite), competingLinks, label);
+        assert.equal(auditCount(sqlite), 0, label);
+        assert.equal(sqlite.prepare("SELECT count(*) AS n FROM x_user_account_links WHERE auth_user_id='admin-1' AND x_user_id='x_charlie'").get().n, 0, label);
+        if (suffix) {
+          assert.ok(competingLinks.some(row => row.auth_user_id === "admin-1" &&
+            row.kind === "text" && row.raw_id === alias.toString("hex").toUpperCase() &&
+            row.link_role === linkRole), label);
+        }
+      } finally { sqlite.close(); }
+    }
+  }
 });
 
 

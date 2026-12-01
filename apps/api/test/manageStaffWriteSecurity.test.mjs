@@ -1673,54 +1673,70 @@ test("SEC-933: transfer preserves confirmation and CAS for decoded legacy link a
   }
 });
 
-// SEC-933: actor-owner admission must retain CURRENT's decoded approved-link
-// membership when the actor's only owner link is a NUL-suffixed legacy TEXT ID.
-// This exercises the same request-local preparation used by the route, without
-// depending on the separate manage-page access gate.
-test("SEC-933: owner admission preserves decoded NUL alias compatibility", async () => {
+// The native node:sqlite fixture decodes an embedded NUL to a prefix;
+// the actual local D1 approved-link reader retains the entire TEXT value.
+// An alias-only link cannot confer owner authority through either direct
+// admission or the transfer preflight, even when this test adapter aliases it.
+test("SEC-933: owner admission denies NUL aliases despite native prefix decoding", async () => {
   for (const linkRole of ["owner", "manager"]) {
-    const user = MEMBER;
-    const label = "actor-only-alias/" + linkRole;
-    const s = setup({ user });
-    try {
-      const alias = Buffer.from("6f776e65725f780061", "hex");
-      s.sqlite.exec(`
-        INSERT INTO "user" (id,name,role,is_banned) VALUES ('other-account','Other','user',0);
-        UPDATE x_user_account_links SET auth_user_id='other-account' WHERE x_user_id='owner_x';
-        INSERT INTO x_users (id,x_name,approval_status) VALUES ('target_x','Target','approved');
-        INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role)
-          VALUES ('other-account','target_x','owner');
-        INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,is_public,created_at,updated_at)
-          VALUES ('s-target','ev-1','target_x','Target','reviewer',0,1,1);
-      `);
-      s.sqlite.prepare("INSERT INTO x_users (id,x_name,approval_status) VALUES (CAST(? AS TEXT),'Legacy','approved')").run(alias);
-      s.sqlite.prepare("INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES (?,CAST(? AS TEXT),?)")
-        .run(user.id, alias, linkRole);
+    for (const suffix of ["00", "0061", "00ff"]) {
+      const user = MEMBER;
+      const label = "actor-only-alias/" + linkRole + "/" + suffix;
+      const s = setup({ user });
+      try {
+        const alias = Buffer.from("6f776e65725f78" + suffix, "hex");
+        s.sqlite.exec(`
+          INSERT INTO "user" (id,name,role,is_banned) VALUES ('other-account','Other','user',0);
+          UPDATE x_user_account_links SET auth_user_id='other-account' WHERE x_user_id='owner_x';
+          INSERT INTO x_users (id,x_name,approval_status) VALUES ('target_x','Target','approved');
+          INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role)
+            VALUES ('other-account','target_x','owner');
+          INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,is_public,created_at,updated_at)
+            VALUES ('s-target','ev-1','target_x','Target','reviewer',0,1,1);
+        `);
+        s.sqlite.prepare("INSERT INTO x_users (id,x_name,approval_status) VALUES (CAST(? AS TEXT),'Legacy','approved')").run(alias);
+        s.sqlite.prepare("INSERT INTO x_user_account_links (auth_user_id,x_user_id,link_role) VALUES (?,CAST(? AS TEXT),?)")
+          .run(user.id, alias, linkRole);
 
-      const actorCanonicalLinkCount = s.sqlite.prepare(
-        "SELECT count(*) AS n FROM x_user_account_links WHERE auth_user_id=? AND x_user_id='owner_x'"
-      ).get(user.id).n;
-      assert.equal(actorCanonicalLinkCount, 0, label);
-      assert.ok((await getApprovedXIdsForUser(drizzle(s.db, { schema }), user.id)).includes("owner_x"), label);
+        const actorCanonicalLinkCount = s.sqlite.prepare(
+          "SELECT count(*) AS n FROM x_user_account_links WHERE auth_user_id=? AND x_user_id='owner_x'"
+        ).get(user.id).n;
+        assert.equal(actorCanonicalLinkCount, 0, label);
+        const db = drizzle(s.db, { schema });
+        // Characterize the adapter mismatch explicitly rather than treating its
+        // prefix-decoded membership as the production authorization oracle.
+        assert.ok((await getApprovedXIdsForUser(db, user.id)).includes("owner_x"), label);
+        assert.deepEqual(s.sqlite.prepare("SELECT typeof(x_user_id) AS kind, hex(CAST(x_user_id AS BLOB)) AS raw_id FROM x_user_account_links WHERE auth_user_id=?").all(user.id).map(row => ({ ...row })),
+          [{ kind: "text", raw_id: alias.toString("hex").toUpperCase() }], label);
+        await assert.rejects(assertActorMayAssignOwner({
+          db, eventId: "ev-1", actorUserId: user.id, isSiteAdmin: false,
+        }), error => error.message === "代表権限を付与できるのはイベント代表者または管理者だけです。", label);
 
-      const preparation = await prepareOwnershipTransfer({
-        db: drizzle(s.db, { schema }),
-        eventId: "ev-1",
-        fromStaffId: "s-owner",
-        toStaffId: "s-target",
-        actorUserId: user.id,
-        isSiteAdmin: false,
-      });
-      assert.equal(preparation.actorEligible, true, label);
-      assert.equal(s.stats.batches, 0, label);
-      assert.equal(s.count("audit_logs"), 0, label);
-      assert.equal(s.count("static_rebuild_queue"), 0, label);
-      assert.equal(s.count("event_staff"), 2, label);
-      assert.equal(s.sqlite.prepare(
-        "SELECT count(*) AS n FROM x_user_account_links WHERE auth_user_id=? AND x_user_id='owner_x'"
-      ).get(user.id).n, 0, label);
-    } finally {
-      s.sqlite.close();
+        const preparation = await prepareOwnershipTransfer({
+          db: drizzle(s.db, { schema }),
+          eventId: "ev-1",
+          fromStaffId: "s-owner",
+          toStaffId: "s-target",
+          actorUserId: user.id,
+          isSiteAdmin: false,
+        });
+        assert.equal(preparation.actorEligible, false, label);
+        await assert.rejects(transferEventOwnership({
+          db, eventId: "ev-1", fromStaffId: "s-owner", toStaffId: "s-target",
+          actorUserId: user.id, isSiteAdmin: false, reason: "SEC-933 regression",
+          confirmText: "TRANSFER ev-1", selfConfirmText: "SELF CHANGE ev-1",
+          preparation,
+        }), error => error.message === "代表権限を付与できるのはイベント代表者または管理者だけです。", label);
+        assert.equal(s.stats.batches, 0, label);
+        assert.equal(s.count("audit_logs"), 0, label);
+        assert.equal(s.count("static_rebuild_queue"), 0, label);
+        assert.equal(s.count("event_staff"), 2, label);
+        assert.equal(s.sqlite.prepare(
+          "SELECT count(*) AS n FROM x_user_account_links WHERE auth_user_id=? AND x_user_id='owner_x'"
+        ).get(user.id).n, 0, label);
+      } finally {
+        s.sqlite.close();
+      }
     }
   }
 });

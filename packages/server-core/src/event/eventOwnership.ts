@@ -250,11 +250,12 @@ export async function validateEventStaffUniqueness(args: {
  * unrestricted (CURRENT semantics); operability separately requires an
  * approved canonical owner identity and an owner-role anchor.
  *
- * CURRENT's approved-link reader compares the provider-decoded X ID in JS.
- * Preserve its NUL-prefix TEXT compatibility here while keeping the event
- * owner and its operable owner-role anchor on exact canonical TEXT equality.
- * The transfer's separate final self-link receipt retains its fail-closed
- * legacy-alias policy.
+ * CURRENT compares provider-decoded X IDs exactly. The actual local
+ * Workerd/D1 probe retains raw NUL and suffix bytes (unlike node:sqlite's
+ * prefix decoder). Never turn a distinct legacy identity into owner authority
+ * by stripping a NUL suffix. Keep the canonical owner and its anchor on exact
+ * TEXT equality; the separate self-confirmation/final self-link fence remains
+ * unchanged. Remote-provider and other malformed identity parity stay gated.
  */
 function actorMayAssignOwnerSql(args: {
   eventId: string;
@@ -292,15 +293,8 @@ function actorMayAssignOwnerSql(args: {
           AND typeof(actor_link.x_user_id) = 'text'
           AND typeof(linked_actor_xu.id) = 'text'
           AND linked_actor_xu.approval_status = 'approved'
-          AND CASE
-            WHEN instr(CAST(actor_link.x_user_id AS BLOB), X'00') > 0
-            THEN substr(
-              CAST(actor_link.x_user_id AS BLOB),
-              1,
-              instr(CAST(actor_link.x_user_id AS BLOB), X'00') - 1
-            )
-            ELSE CAST(actor_link.x_user_id AS BLOB)
-          END = CAST(actor_owner.x_user_id AS BLOB)
+          AND instr(actor_link.x_user_id, char(0)) = 0
+          AND CAST(actor_link.x_user_id AS BLOB) = CAST(actor_owner.x_user_id AS BLOB)
       )
   )`;
 }
