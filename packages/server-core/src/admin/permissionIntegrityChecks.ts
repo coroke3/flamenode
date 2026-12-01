@@ -39,6 +39,88 @@ function decodeCustomTextHex(value: unknown): string {
   }
 }
 
+/** Unmounted U05 successor: stop admission at 101 custom identities, return an explicit header even when empty, and withhold payload on refusal. */
+export const STAGED_CUSTOM_PERMISSION_RECEIPT_SQL = `WITH candidates AS MATERIALIZED (
+  SELECT rowid AS rid FROM event_staff WHERE permission_preset = 'custom' LIMIT ${CUSTOM_JSON_MAX_ROWS + 1}
+), cardinality AS MATERIALIZED (
+  SELECT count(*) AS selected_count FROM candidates
+), sized AS MATERIALIZED (
+  SELECT c.rid,
+    COALESCE(length(CAST(s.id AS BLOB)), 0) + COALESCE(length(CAST(s.event_id AS BLOB)), 0) +
+    COALESCE(length(CAST(s.x_user_id AS BLOB)), 0) + COALESCE(length(CAST(s.custom_permission_keys_json AS BLOB)), 0) AS raw_bytes,
+    CASE WHEN typeof(s.id) = 'text' AND instr(CAST(s.id AS BLOB), X'00') = 0
+      AND typeof(s.event_id) = 'text' AND instr(CAST(s.event_id AS BLOB), X'00') = 0
+      AND typeof(s.x_user_id) = 'text' AND instr(CAST(s.x_user_id AS BLOB), X'00') = 0
+      AND (s.custom_permission_keys_json IS NULL OR
+        (typeof(s.custom_permission_keys_json) = 'text' AND instr(CAST(s.custom_permission_keys_json AS BLOB), X'00') = 0))
+      THEN 1 ELSE 0 END AS storage_ok
+  FROM cardinality n CROSS JOIN candidates c CROSS JOIN event_staff s ON s.rowid = c.rid
+  WHERE n.selected_count <= ${CUSTOM_JSON_MAX_ROWS}
+), totals AS MATERIALIZED (
+  SELECT coalesce(sum(raw_bytes), 0) AS raw_bytes, coalesce(min(storage_ok), 1) AS storage_ok FROM sized
+), header AS MATERIALIZED (
+  SELECT n.selected_count, min(t.raw_bytes, ${CUSTOM_JSON_MAX_TRANSFER_BYTES + 1}) AS raw_bytes,
+    CASE WHEN n.selected_count <= ${CUSTOM_JSON_MAX_ROWS} AND t.storage_ok = 1
+      AND ${CUSTOM_JSON_HEADER_ENVELOPE_BYTES} + ${CUSTOM_JSON_ROW_ENVELOPE_BYTES} * n.selected_count + 2 * t.raw_bytes <= ${CUSTOM_JSON_MAX_TRANSFER_BYTES} THEN 1 ELSE 0 END AS complete
+  FROM cardinality n CROSS JOIN totals t
+)
+SELECT 0 AS kind, 0 AS seq, h.selected_count AS total_count, h.raw_bytes AS total_raw_bytes, h.complete,
+  NULL AS id_hex, NULL AS event_id_hex, NULL AS x_user_id_hex, NULL AS custom_permission_keys_json_hex FROM header h
+UNION ALL
+SELECT 1, row_number() OVER (ORDER BY z.rid), NULL, NULL, NULL,
+  hex(CAST(s.id AS BLOB)), hex(CAST(s.event_id AS BLOB)), hex(CAST(s.x_user_id AS BLOB)),
+  CASE WHEN s.custom_permission_keys_json IS NULL THEN NULL ELSE hex(CAST(s.custom_permission_keys_json AS BLOB)) END
+FROM header h CROSS JOIN sized z CROSS JOIN event_staff s ON s.rowid = z.rid
+WHERE h.complete = 1
+ORDER BY kind, seq`;
+
+/** Staged only: an explicit header distinguishes an empty set from a lost result. */
+export type StagedCustomPermissionRow = {
+  id: string; event_id: string; x_user_id: string;
+  permission_preset: "custom"; custom_permission_keys_json: string | null;
+};
+export function decodeStagedCustomPermissionReceipt(rawRows: unknown): StagedCustomPermissionRow[] {
+  const fail = (): never => { throw new IntegrityCheckUnavailableError(); };
+  try {
+    const fields = ["kind", "seq", "total_count", "total_raw_bytes", "complete", "id_hex", "event_id_hex", "x_user_id_hex", "custom_permission_keys_json_hex"];
+    const read = (row: unknown): unknown[] => {
+      if (!row || typeof row !== "object" || (Array.isArray(row) && row.length !== fields.length)) return fail();
+      return fields.map((name, index) => {
+        const value = Object.getOwnPropertyDescriptor(row, Array.isArray(row) ? String(index) : name);
+        if (!value || !("value" in value)) return fail();
+        return value.value;
+      });
+    };
+    if (!Array.isArray(rawRows) || rawRows.length < 1 || rawRows.length > CUSTOM_JSON_MAX_ROWS + 1) return fail();
+    const [kind, seq, count, rawBytes, complete, ...headerPayload] = read(rawRows[0]);
+    if (kind !== 0 || seq !== 0 || complete !== 1 ||
+        typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 || count > CUSTOM_JSON_MAX_ROWS ||
+        typeof rawBytes !== "number" || !Number.isSafeInteger(rawBytes) || rawBytes < 0 ||
+        rawRows.length !== count + 1 || headerPayload.some(value => value !== null) ||
+        CUSTOM_JSON_HEADER_ENVELOPE_BYTES + CUSTOM_JSON_ROW_ENVELOPE_BYTES * count + 2 * rawBytes > CUSTOM_JSON_MAX_TRANSFER_BYTES) return fail();
+    const result: StagedCustomPermissionRow[] = [];
+    const seen = new Set<string>();
+    let observed = 0;
+    for (let index = 1; index < rawRows.length; index += 1) {
+      const [rowKind, rowSeq, rowCount, rowBytes, rowComplete, id, eventId, xId, json] = read(rawRows[index]);
+      if (rowKind !== 1 || rowSeq !== index || rowCount !== null || rowBytes !== null || rowComplete !== null ||
+          typeof id !== "string" || typeof eventId !== "string" || typeof xId !== "string" ||
+          (json !== null && typeof json !== "string")) return fail();
+      observed += (id.length + eventId.length + xId.length + (json?.length ?? 0)) / 2;
+      if (observed > rawBytes) return fail();
+      const decodedId = decodeCustomTextHex(id);
+      if (seen.has(decodedId)) return fail();
+      seen.add(decodedId);
+      result.push({ id: decodedId, event_id: decodeCustomTextHex(eventId), x_user_id: decodeCustomTextHex(xId),
+        permission_preset: "custom", custom_permission_keys_json: json === null ? null : decodeCustomTextHex(json) });
+    }
+    if (observed !== rawBytes) return fail();
+    return result;
+  } catch {
+    return fail();
+  }
+}
+
 function text(value: unknown): string {
   return value == null ? "" : String(value);
 }

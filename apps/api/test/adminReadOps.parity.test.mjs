@@ -4229,6 +4229,88 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0626 U05: staged custom receipt has an explicit empty header and masks overflow", async () => {
+    const { STAGED_CUSTOM_PERMISSION_RECEIPT_SQL, decodeStagedCustomPermissionReceipt, IntegrityCheckUnavailableError } =
+      await import("@flamenode/server-core/admin/permissionIntegrityChecks");
+    const prefix = "mig0626-staged-custom-";
+    const query = sqlite.prepare(STAGED_CUSTOM_PERMISSION_RECEIPT_SQL);
+    const add = (id, json, preset = "custom") => {
+      const row = { id: prefix + id, event_id: "ev1", x_user_id: prefix + "x-" + id,
+        permission_preset: preset, custom_permission_keys_json: json };
+      ins("event_staff", { ...row, display_name: "synthetic", created_at: T0, updated_at: T0 });
+      return row;
+    };
+    const reset = () => sqlite.prepare("DELETE FROM event_staff WHERE id LIKE ?").run(prefix + "%");
+    const reject = rows => assert.throws(() => decodeStagedCustomPermissionReceipt(rows), IntegrityCheckUnavailableError);
+    sqlite.exec("SAVEPOINT mig0626_staged_custom_receipt");
+    try {
+      sqlite.exec("UPDATE event_staff SET permission_preset = 'public_staff'");
+      for (const count of [0, 1, 49, 50, 100, 101, 620]) {
+        reset();
+        for (let i = 0; i < 105; i++) add("owner-" + i, "x".repeat(600), "owner");
+        const expected = Array.from({ length: count }, (_, i) => add(String(i), i % 2 ? null : "日本語😀"));
+        const rows = query.all();
+        const header = rows[0];
+        assert.equal(header.kind, 0);
+        assert.equal(header.total_count, Math.min(count, 101));
+        if (count <= 100) {
+          const rawBytes = expected.reduce((sum, row) => sum + [row.id, row.event_id, row.x_user_id, row.custom_permission_keys_json]
+            .reduce((n, value) => n + Buffer.byteLength(value ?? ""), 0), 0);
+          assert.equal(header.complete, 1);
+          assert.equal(header.total_raw_bytes, rawBytes);
+          assert.deepEqual(canon(decodeStagedCustomPermissionReceipt(rows)), expected);
+          assert.deepEqual(canon(decodeStagedCustomPermissionReceipt(rows.map(row => Object.values(row)))), expected);
+          assert.ok(Buffer.byteLength(JSON.stringify(rows)) <= 1024 + 256 * count + 2 * rawBytes);
+        } else {
+          assert.equal(header.complete, 0);
+          assert.equal(rows.length, 1);
+          assert.ok(Buffer.byteLength(JSON.stringify(rows)) < 1024);
+          reject(rows);
+        }
+      }
+      reset();
+      const exactId = "exact";
+      const rawIdentity = Buffer.byteLength(prefix + exactId + "ev1" + prefix + "x-" + exactId);
+      const room = (48 * 1024 - 1024 - 256) / 2 - rawIdentity;
+      add(exactId, " ".repeat(room));
+      const exact = query.all();
+      assert.equal(exact[0].complete, 1);
+      assert.equal(decodeStagedCustomPermissionReceipt(exact).length, 1);
+      sqlite.prepare("UPDATE event_staff SET custom_permission_keys_json = custom_permission_keys_json || ' ' WHERE id = ?").run(prefix + exactId);
+      const oversized = query.all();
+      assert.equal(oversized[0].complete, 0);
+      assert.equal(oversized.length, 1);
+      reject(oversized);
+      reset();
+      add("mut-a", "{not json");
+      add("mut-b", null);
+      for (const mutate of [
+        rows => rows.shift(), rows => rows.pop(), rows => { rows[0].complete = 0; },
+        rows => { rows[0].total_count = "2"; }, rows => { rows[0].total_raw_bytes++; },
+        rows => { rows[0].total_raw_bytes--; }, rows => { rows[0].id_hex = ""; },
+        rows => { rows[1].seq = 2; }, rows => { rows[1].total_count = 2; },
+        rows => { rows[1].id_hex = rows[2].id_hex; }, rows => { delete rows[1].custom_permission_keys_json_hex; },
+        rows => { rows[1].id_hex = "80" + rows[1].id_hex.slice(2); },
+        rows => { rows[1].id_hex = "00" + rows[1].id_hex.slice(2); },
+      ]) {
+        const rows = query.all();
+        mutate(rows);
+        reject(rows);
+      }
+      reject([]);
+      for (const [expression, complete] of [["CAST(X'80' AS TEXT)", 1], ["CAST(X'610062' AS TEXT)", 0], ["X'6162'", 0]]) {
+        reset();
+        add("bad", null);
+        sqlite.exec("UPDATE event_staff SET custom_permission_keys_json = " + expression + " WHERE id = '" + prefix + "bad'");
+        const rows = query.all();
+        assert.equal(rows[0].complete, complete);
+        reject(rows);
+      }
+    } finally {
+      sqlite.exec("ROLLBACK TO mig0626_staged_custom_receipt; RELEASE mig0626_staged_custom_receipt");
+    }
+  });
+
   test("MIG-0626 U05: integrity diagnosis bounds the full UTF-8 response and preserves in-budget issues", async () => {
     const { runIntegrityCheckById } = await import("@flamenode/server-core/admin/integrityChecks");
     const checkId = "audit_videos_orphan";
