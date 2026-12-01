@@ -69,9 +69,15 @@ END`;
 // dropping leading zeroes preserves its Number value. A significant length
 // above 256 hex / 342 octal / 1024 binary digits proves overflow to Infinity.
 // Shorter literals keep all significant digits, including rounding boundaries.
-// Keep NUL-containing, non-TEXT and other ambiguous values on the old path.
+// D1 Workers Binding API reads BLOB as an array of bytes. Two or more
+// bytes stringify with a comma and cannot be a JS numeric string; use the
+// same nonnumeric marker without transferring the BLOB. Empty and one-byte
+// arrays can coerce to numbers, so preserve those values exactly.
+// Keep NUL-containing TEXT and other ambiguous values on the old path.
 // This preserves numeric comparison decisions, NOT a universal row bound.
 export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
+  WHEN typeof(s."cost_guard_exception_until") = 'blob'
+    AND length(s."cost_guard_exception_until") > 1 THEN '!'
   WHEN typeof(s."cost_guard_exception_until") = 'text'
     AND length(CAST(s."cost_guard_exception_until" AS BLOB)) > 8192
     AND instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00') = 0

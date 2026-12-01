@@ -6,7 +6,7 @@ import { buildUnmountedAuthConfig, linkDiscordAccountAtomically } from "../src/a
 import { Hono } from "hono";
 import { createXidRoutes } from "../src/routes/xid/index.ts";
 import { evaluateCostGuardCore } from "@flamenode/domain/admin";
-import { COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL, evaluateCostGuardSnapshot, loadCostGuardSettingsRow } from "../src/middleware/costGuard.ts";
+import { evaluateCostGuardSnapshot, loadCostGuardSettingsRow } from "../src/middleware/costGuard.ts";
 import { loadTosState } from "../src/middleware/writeOrigin.ts";
 const u04arLinkAudit = sqliteTable("u04ar_link_audit", {
   id: text("id").primaryKey(),
@@ -497,8 +497,8 @@ async function probeCostGuardNul(db) {
   return decisions;
 }
 
-// Test-only provider diagnostic: the candidate is injected only into the
-// two existing SELECTs. Do not adopt a runtime BLOB compaction from this receipt.
+// Verify the actual production joined and standalone receipt projections
+// against the legacy raw SELECT on disposable local Workerd/D1.
 async function probeCostGuardExpiryBlob(db) {
   const feature = "admin_announcement_broadcast";
   const now = 1760000000;
@@ -521,9 +521,6 @@ async function probeCostGuardExpiryBlob(db) {
     ["large numeric bytes", "CAST(replace(hex(zeroblob(4097)),'0','9') AS BLOB)", "blob", 8194],
     ["large zero BLOB", "zeroblob(180000)", "blob", 180000],
   ];
-  const col = 's."cost_guard_exception_until"';
-  const original = COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL;
-  const candidate = "CASE WHEN typeof("+col+")='blob' AND length("+col+")>1 THEN '!' ELSE ("+original+") END";
   // Evaluate all of these decision contexts using each actually returned expiry
   // value; the contexts themselves are synthetic evaluator inputs, not extra
   // mounted requests. Include strict greater-than and exception-first behavior.
@@ -545,15 +542,10 @@ async function probeCostGuardExpiryBlob(db) {
     if (ArrayBuffer.isView(value)) return {kind:value.constructor.name,size:value.byteLength};
     return {kind:typeof value,size:null};
   }
-  async function observe(kind, read, compact) {
-    let prepares=0, reads=0, rewrites=0, stage="prepare";
+  async function observe(kind, read) {
+    let prepares=0, reads=0, stage="prepare";
     const wrapped = {prepare(sql) {
       prepares++;
-      if (compact) {
-        if (sql.split(original).length!==2) throw new Error("COSTGUARD_EXPIRY_REWRITE_ANCHOR");
-        sql=sql.replace(original,candidate);
-        rewrites++;
-      }
       stage="prepare";
       const stmt=db.prepare(sql);
       return {bind(...args) {
@@ -571,7 +563,7 @@ async function probeCostGuardExpiryBlob(db) {
     let row;
     try { row=await read(wrapped); }
     catch {
-      return {kind,prepares,reads,rewrites,failedAt:stage,decoded:null,decisions:null};
+      return {kind,prepares,reads,failedAt:stage,decoded:null,decisions:null};
     }
     if (!row) throw new Error("COSTGUARD_EXPIRY_MISSING_FIXTURE_ROW");
     const decoded=describe(row.cost_guard_exception_until);
@@ -584,7 +576,7 @@ async function probeCostGuardExpiryBlob(db) {
       }
       return [label,evaluateCostGuardSnapshot({row:input},feature,at).denied];
     });
-    return {kind,prepares,reads,rewrites,failedAt:null,decoded,decisions};
+    return {kind,prepares,reads,failedAt:null,decoded,decisions};
   }
   const rawRead = adapter=>adapter.prepare(
     "SELECT operation_mode,disabled_features_json,cost_guard_exception_until,cost_guard_exception_features_json FROM system_settings WHERE id=? LIMIT 1"
@@ -598,20 +590,17 @@ async function probeCostGuardExpiryBlob(db) {
       const checkSql="SELECT typeof(cost_guard_exception_until) AS kind,length(CAST(cost_guard_exception_until AS BLOB)) AS bytes,CASE WHEN cost_guard_exception_until IS ("+literal+") THEN 1 ELSE 0 END AS exact FROM system_settings WHERE id='default'";
       const before=await one(db,checkSql);
       if (!before||before.kind!==storage||before.exact!==1||(storage==="blob"&&before.bytes!==bytes)) throw new Error("COSTGUARD_EXPIRY_STORAGE:"+label);
-      const legacy=await observe("legacy",rawRead,false);
-      const joined=await observe("joined",joinedRead,false);
-      const standalone=await observe("standalone",loadCostGuardSettingsRow,false);
-      const proposedJoined=await observe("proposedJoined",joinedRead,true);
-      const proposedStandalone=await observe("proposedStandalone",loadCostGuardSettingsRow,true);
+      const legacy=await observe("legacy",rawRead);
+      const joined=await observe("joined",joinedRead);
+      const standalone=await observe("standalone",loadCostGuardSettingsRow);
       const after=await one(db,checkSql);
       const storageUnchanged=JSON.stringify(before)===JSON.stringify(after);
       const multi=storage==="blob"&&bytes>1;
       const marker=(r)=>r.failedAt===null&&r.decoded.kind==="string"&&r.decoded.size===1&&r.decoded.marker===true;
       results.push({label,storage,bytes,storageUnchanged,multi,
-        observations:[legacy,joined,standalone,proposedJoined,proposedStandalone],
-        existingParity:sameOutcome(legacy,joined)&&sameOutcome(legacy,standalone),
-        candidateParity:sameOutcome(legacy,proposedJoined)&&sameOutcome(legacy,proposedStandalone),
-        candidateMarker:multi?marker(proposedJoined)&&marker(proposedStandalone):null});
+        observations:[legacy,joined,standalone],
+        runtimeParity:sameOutcome(legacy,joined)&&sameOutcome(legacy,standalone),
+        runtimeMarker:multi?marker(joined)&&marker(standalone):null});
     }
   } finally {
     await run(db,"UPDATE system_settings SET operation_mode='normal',disabled_features_json=NULL,cost_guard_exception_until=NULL,cost_guard_exception_features_json=NULL WHERE id='default'");
