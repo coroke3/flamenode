@@ -751,7 +751,8 @@ if (runUnderRootTsx(import.meta.url)) {
         "changed_keys_json", "actor_snapshot_json", "reason", "context",
         "restore_unavailable_reason_code", "restore_unavailable_message",
       ]) assert.equal(wide[field], null, field + " must be masked in SQL before D1 returns it");
-      assert.ok(wide.metadata_weight > STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT);
+      assert.equal(wide.metadata_weight, STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT + 1,
+        "raw-size overflow uses the early rejection sentinel, not an escaped oversized string");
       assert.ok(wideHeader.transfer_weight_total <= STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT);
       assert.deepEqual([wide.before_len, wide.after_len, wide.inverse_len], [2, 2, 2]);
 
@@ -767,6 +768,29 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(ordinary.context, "context");
       assert.equal(ordinary.actor_snapshot_json, JSON.stringify({ discord_name: "immutable actor" }));
       assert.equal(ordinary.changed_keys_json, '["title"]');
+
+      // Raw size fits but JSON escaping does not: the second-stage quoted
+      // weight still denies the verbose fields without dropping the identity.
+      const controlHeavy = String.fromCharCode(1).repeat(1500);
+      add("escaped-overflow", "escaped-overflow", T0 + 21, { reason: controlHeavy });
+      const escaped = query.all("escaped-overflow", 10).find(row => row.kind === 1);
+      assert.equal(escaped.id, "escaped-overflow");
+      assert.equal(escaped.details_unavailable, 1);
+      assert.equal(escaped.reason, null);
+      assert.ok(escaped.metadata_weight > STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT + 1,
+        "JSON-escaped size, not just raw length, governs admission");
+
+      // The aggregate raw lower bound must reject even when every individual
+      // column would fit. Neither field is admitted or quoted for sizing.
+      add("raw-aggregate-overflow", "raw-aggregate-overflow", T0 + 22, {
+        reason: "r".repeat(4300), context: "c".repeat(4300),
+      });
+      const rawAggregate = query.all("raw-aggregate-overflow", 10).find(row => row.kind === 1);
+      assert.equal(rawAggregate.id, "raw-aggregate-overflow");
+      assert.equal(rawAggregate.details_unavailable, 1);
+      assert.equal(rawAggregate.metadata_weight, STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT + 1);
+      assert.equal(rawAggregate.reason, null);
+      assert.equal(rawAggregate.context, null);
 
       // Each row fits the per-row ceiling, but the cumulative metadata budget
       // admits only a newest-first prefix. The identity receipt remains for
@@ -813,6 +837,29 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(badIdentity.filter(row => row.kind === 1).length, 0,
         "an unaddressable first identity is an explicit failure receipt, never an empty success");
       assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
+
+      // Instrument the JSON construction boundary itself in this isolated
+      // SQLite world. If a raw overflow reaches json_quote, fail the test.
+      // Ordinary native JSON quoting and escaping were exercised above;
+      // this spy only observes execution order for ASCII fixtures.
+      const quotedInputs = [];
+      db.function("json_quote", (value) => {
+        assert.equal(typeof value, "string");
+        assert.ok(value.length <= STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT,
+          "oversized TEXT must never reach JSON construction");
+        quotedInputs.push(value);
+        return JSON.stringify(value);
+      });
+      const observedQuery = db.prepare(buildStagedAuditListMetadataSql(" WHERE target_id = ?"));
+      const observedWide = observedQuery.all("wide", 10);
+      const observedAggregate = observedQuery.all("raw-aggregate-overflow", 10);
+      assert.equal(observedWide.find(row => row.kind === 1).metadata_weight,
+        STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT + 1);
+      assert.equal(observedAggregate.find(row => row.kind === 1).metadata_weight,
+        STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT + 1);
+      assert.ok(quotedInputs.length > 0, "bounded identity sizing actually used the instrumented function");
+      assert.ok(!quotedInputs.some(value => value.length >= 4300),
+        "aggregate raw overflow skips every verbose metadata quote");
     } finally {
       db.close();
     }

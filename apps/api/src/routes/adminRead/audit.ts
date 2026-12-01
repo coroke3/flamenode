@@ -144,10 +144,13 @@ export function buildStagedAuditListMetadataSql(where: string): string {
   const nullable = new Set([
     "a.actor_x_user_id", ...metadataColumns,
   ]);
+  // The outer raw-byte gate bounds all inputs before any JSON construction.
+  // Nested CASE also prevents json_quote from being called on a BLOB or
+  // a NUL-bearing value; do not rely on evaluation order of AND operands.
   const safeText = (column: string): string => {
-    const valid = "(typeof(" + column + ") = 'text' AND " +
-      "instr(CAST(" + column + " AS BLOB), X'00') = 0 AND " +
-      "json_valid(json_quote(" + column + ")) = 1)";
+    const valid = "(CASE WHEN typeof(" + column + ") = 'text' THEN " +
+      "CASE WHEN instr(CAST(" + column + " AS BLOB), X'00') = 0 THEN " +
+      "json_valid(json_quote(" + column + ")) = 1 ELSE 0 END ELSE 0 END)";
     return nullable.has(column) ? "(" + column + " IS NULL OR " + valid + ")" : valid;
   };
   const quoteBytes = (column: string): string =>
@@ -160,17 +163,31 @@ export function buildStagedAuditListMetadataSql(where: string): string {
   const metadataStorage = metadataColumns.map(safeText).join(" AND ");
   const identityWeight = "128 + " + identityColumns.map(quoteBytes).join(" + ");
   const metadataWeight = "64 + " + metadataColumns.map(quoteBytes).join(" + ");
+  // For ordinary faithfully decoded TEXT, JSON quoting adds at least its
+  // two quote bytes; NULL is four bytes. This lower bound rejects oversized
+  // inputs without constructing even a temporary escaped JSON string.
+  const rawQuoteLowerBound = (columns: string[], overhead: number): string =>
+    overhead + " + " + columns.map(column =>
+      "(CASE WHEN " + column + " IS NULL THEN 4 ELSE " +
+      "2 + length(CAST(" + column + " AS BLOB)) END)",
+    ).join(" + ");
+  const boundedWeight = (
+    columns: string[], overhead: number, storage: string,
+    quotedWeight: string, limit: number,
+  ): string =>
+    "CASE WHEN (" + rawQuoteLowerBound(columns, overhead) + ") <= " + limit +
+    " THEN CASE WHEN " + storage + " THEN (" + quotedWeight + ")" +
+    " ELSE " + (limit + 1) + " END ELSE " + (limit + 1) + " END";
   return [
     "WITH selected AS MATERIALIZED (",
     "  SELECT rowid AS rid, row_number() OVER (ORDER BY created_at DESC) AS seq",
     "  FROM audit_logs" + where + " ORDER BY created_at DESC LIMIT ?",
     "), sized AS MATERIALIZED (",
     "  SELECT s.rid, s.seq,",
-    "    CASE WHEN " + identityStorage + " AND (" + identityWeight + ") <= " +
-      STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT + " THEN (" + identityWeight + ") ELSE " +
-      (STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT + 1) + " END AS identity_weight,",
-    "    CASE WHEN " + metadataStorage + " THEN (" + metadataWeight + ") ELSE " +
-      (STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT + 1) + " END AS metadata_weight",
+    "    " + boundedWeight(identityColumns, 128, identityStorage, identityWeight,
+      STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT) + " AS identity_weight,",
+    "    " + boundedWeight(metadataColumns, 64, metadataStorage, metadataWeight,
+      STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT) + " AS metadata_weight",
     "  FROM selected s CROSS JOIN audit_logs a ON a.rowid = s.rid",
     "), budgeted AS MATERIALIZED (",
     "  SELECT rid, seq, identity_weight, metadata_weight,",
