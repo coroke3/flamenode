@@ -2058,15 +2058,14 @@ if (runUnderRootTsx(import.meta.url)) {
           injected += 1;
           scenario.mutate(sqlite);
           if (scenario.scalar) {
-            // Diagnostic only: keep the complete statement-2 authorization
-            // CTEs unchanged. Compare the current raw final receipt with a
-            // candidate that compacts only the two JS strict-one decisions.
+            // The production final projection is compact; raw mode restores the
+            // previous receipt only as a differential baseline. Authorization CTEs stay identical.
             let selectedSql = sql;
             for (const column of ["is_banned", "is_tos_accepted"]) {
               const raw = `(SELECT ${column} FROM current_viewer LIMIT 1) AS current_${column}`;
               const compact = `(SELECT CASE WHEN typeof(${column}) IN ('integer','real') AND ${column} = 1 THEN 1 ELSE 0 END FROM current_viewer LIMIT 1) AS current_${column}`;
-              assert.equal(selectedSql.split(raw).length, 2, column + ": exact final projection");
-              if (receiptMode === "compact") selectedSql = selectedSql.replace(raw, compact);
+              assert.equal(selectedSql.split(compact).length, 2, column + ": exact compact production projection");
+              if (receiptMode === "raw") selectedSql = selectedSql.replace(compact, raw);
             }
             const statement = prepare(selectedSql);
             return {
@@ -2158,9 +2157,8 @@ if (runUnderRootTsx(import.meta.url)) {
       await runRace(scenario, "?editChapterId=chap-pub");
     }
 
-    // SEC-715: a legacy oversized scalar can appear after the first statement.
-    // Characterize the actual mounted SQLite adapter before adopting a compact
-    // runtime receipt. This does not establish Cloudflare transport parity.
+    // SEC-715: compare the production compact receipt with the former raw receipt
+    // after a concurrent mutation between statements. Local SQLite is not remote D1 evidence.
     for (const scalar of ["is_banned", "is_tos_accepted"]) {
       for (const [kind, value] of [
         ["TEXT", "x".repeat(180_000)],
@@ -2186,9 +2184,9 @@ if (runUnderRootTsx(import.meta.url)) {
       }
     }
 
-    // The raw node:sqlite transport can reject int64-max while the compact
-    // projection succeeds. Characterize this separately; do not mistake it
-    // for CURRENT/remote D1 parity or a reason to weaken the error branch.
+    // The raw node:sqlite transport can reject int64-max while the compact production
+    // projection succeeds. Keep the adapter-only divergence explicit; do not treat
+    // it as evidence about remote Cloudflare D1 or weaken the authorization predicates.
     for (const scalar of ["is_banned", "is_tos_accepted"]) {
       const scenario = {
         name: "late int64-max " + scalar,

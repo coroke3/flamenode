@@ -1039,6 +1039,7 @@ current_viewer AS MATERIALIZED (
            ) p) AS lib_playlist_json`
         : "";
 
+      // Preserve JS strict `=== 1` decisions but never transfer raw legacy BAN/ToS TEXT or BLOB scalars.
       const stmt2Sql = `${viewerAuthorizationCtes}
 SELECT
   ${chaptersSubquery},
@@ -1056,8 +1057,8 @@ SELECT
      )) AS interactions_json
   ${libPlaylistSubquery},
   (SELECT id FROM current_viewer LIMIT 1) AS current_user_id,
-  (SELECT is_banned FROM current_viewer LIMIT 1) AS current_is_banned,
-  (SELECT is_tos_accepted FROM current_viewer LIMIT 1) AS current_is_tos_accepted,
+  (SELECT CASE WHEN typeof(is_banned) IN ('integer','real') AND is_banned = 1 THEN 1 ELSE 0 END FROM current_viewer LIMIT 1) AS current_is_banned,
+  (SELECT CASE WHEN typeof(is_tos_accepted) IN ('integer','real') AND is_tos_accepted = 1 THEN 1 ELSE 0 END FROM current_viewer LIMIT 1) AS current_is_tos_accepted,
   (SELECT terms_reaccept_required FROM current_viewer LIMIT 1) AS current_terms_reaccept_required,
   (SELECT active_x_stable FROM current_viewer LIMIT 1) AS current_active_x_stable,
   (SELECT can_manage_public_view FROM current_viewer LIMIT 1) AS current_can_manage_public_view,
