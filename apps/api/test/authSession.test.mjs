@@ -796,7 +796,6 @@ function describeRole(row) {
 async function request(db, token, mode, field="ban") {
   let reads = 0, receipt = null, providerFailed = false, session = null;
   const oldProjection=field==="role"?rawRole:raw;
-  const proposedProjection=field==="role"?compactRole:compact;
   // Only the hypothetical SQL projection changes. Both requests execute the
   // existing session middleware/requireAuth and actual D1 .first() transport.
   const observed = {
@@ -808,15 +807,15 @@ async function request(db, token, mode, field="ban") {
         : [];
       const actualProjection = field === "ban"
         ? (matches.length === 1 ? matches[0][0] : null)
-        : (sql.split(oldProjection).length === 2 ? oldProjection : null);
+        : (sql.split(compactRole).length === 2 ? compactRole : null);
       if (!/^\s*SELECT\b/i.test(sql) || actualProjection === null) {
         throw new Error("SEC713_UNEXPECTED_QUERY");
       }
-      // The BAN compact half executes the current runtime SQL unchanged;
-      // reconstruct the legacy half. Role is still raw in the runtime.
-      const selectedSql = field === "ban"
-        ? (mode === "raw" ? sql.replace(actualProjection, oldProjection) : sql)
-        : (mode === "compact" ? sql.replace(actualProjection, proposedProjection) : sql);
+      // Compact mode executes the current runtime SQL unchanged; raw mode
+      // reconstructs only the legacy projection for comparison.
+      const selectedSql = mode === "raw"
+        ? sql.replace(actualProjection, oldProjection)
+        : sql;
       const statement = db.prepare(selectedSql);
       return {bind(...args) {
         const bound = statement.bind(...args);
@@ -987,7 +986,6 @@ export default {async fetch(request,env) {
       "admin NUL","moderator NUL tail","admin NUL huge","leading NUL",
       "malformed","BLOB admin","BLOB moderator","large text","large blob","number",
     ]);
-    const ordinaryRoles=new Set(["admin","moderator","user","null","upper","space","empty","number"]);
     for(const row of result.roleResults){
       assert.equal(row.unchanged,true,row.label);
       if(row.label==="admin NUL huge") assert.equal(row.stored.bytes,180006,row.label);
@@ -1036,9 +1034,8 @@ export default {async fetch(request,env) {
           if(row.expectedRole!==null) assert.equal(proposed.receipt.role,row.expectedRole,label);
         }
         assert.equal(parity,JSON.stringify(old.outcome)===JSON.stringify(proposed.outcome),label);
-        if(ordinaryRoles.has(row.label)) assert.equal(parity,true,label);
-        // Any anomalous raw/proposed mismatch (including privilege changes or
-        // unavailable -> user) is a blocker even when this diagnostic passes.
+        assert.equal(parity,true,label);
+        // Every stored role shape must preserve the legacy resolver outcome.
       }
     }
   } finally {

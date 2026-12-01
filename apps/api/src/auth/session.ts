@@ -268,6 +268,17 @@ export function extractSessionToken(
 export const MAX_LEGACY_SESSION_ACTIVE_X_ID_CODEPOINTS = 128;
 export const MAX_LEGACY_SESSION_ACTIVE_X_ID_BYTES = 512;
 
+// Preserve exact role-comparison behavior while bounding legacy TEXT/BLOB transfer.
+const SESSION_ROLE_PROJECTION = [
+  "CASE WHEN typeof(u.\"role\") = 'text' AND CAST(u.\"role\" AS BLOB) IN (CAST('admin' AS BLOB),CAST('moderator' AS BLOB)) THEN u.\"role\"",
+  "WHEN typeof(u.\"role\") = 'text' AND substr(CAST(u.\"role\" AS BLOB),1,6)=CAST('admin'||char(0) AS BLOB) THEN 'admin'||char(0)",
+  "WHEN typeof(u.\"role\") = 'text' AND substr(CAST(u.\"role\" AS BLOB),1,10)=CAST('moderator'||char(0) AS BLOB) THEN 'moderator'||char(0)",
+  "WHEN typeof(u.\"role\") = 'text' AND CAST(u.\"role\" AS BLOB) IN (CAST(char(65279)||'admin' AS BLOB),CAST(char(65279)||'moderator' AS BLOB)) THEN u.\"role\"",
+  "WHEN typeof(u.\"role\") = 'text' AND substr(CAST(u.\"role\" AS BLOB),1,9)=CAST(char(65279)||'admin'||char(0) AS BLOB) THEN char(65279)||'admin'||char(0)",
+  "WHEN typeof(u.\"role\") = 'text' AND substr(CAST(u.\"role\" AS BLOB),1,13)=CAST(char(65279)||'moderator'||char(0) AS BLOB) THEN char(65279)||'moderator'||char(0)",
+  "ELSE 'user' END AS user_role,",
+].join(" ");
+
 type SessionDiagnostic =
   | "INVALID_ACTIVE_X_ID_VALUE"
   | "D1_LOOKUP_FAILED"
@@ -318,7 +329,7 @@ export async function resolveSessionUser(
           u."name" AS user_name,
           u."email" AS user_email,
           u."image" AS user_image,
-          u."role" AS user_role,
+          ${SESSION_ROLE_PROJECTION}
           CASE WHEN typeof(u."is_banned") IN ('integer','real')
             AND u."is_banned" = 1 THEN 1 ELSE 0 END AS user_is_banned,
           CASE WHEN u."active_x_user_id" IS NOT NULL
@@ -345,7 +356,7 @@ export async function resolveSessionUser(
         user_name: string | null;
         user_email: string | null;
         user_image: string | null;
-        user_role: string | null;
+        user_role: string;
         user_is_banned: number | null;
         user_active_x_user_id: string | null;
         user_active_x_id_invalid: number;
