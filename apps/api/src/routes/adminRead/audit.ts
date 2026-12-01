@@ -514,6 +514,12 @@ ORDER BY kind, seq`;
 // #955 U01 composed list receipt candidate. One shared selected CTE feeds
 // identity/metadata, before/after diff and actor lookup. This is still staged:
 // GET /audit does not call it and no public DTO/route is changed.
+
+// #955 U01 composed list receipt candidate. One shared materialized selection
+// feeds identity/metadata, before/after diff and operator lookup. All component
+// CTEs are flattened into one WITH clause: nesting independent builders as
+// MATERIALIZED subqueries exceeds SQLite parser depth before execution.
+// This remains staged; GET /audit and the public DTO do not call it.
 export const STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT = 48 * 1024;
 
 /** Decode the provider-safe hex diff pair before applying CURRENT's exact diff algorithm. */
@@ -535,6 +541,110 @@ export function summarizeStagedAuditListDiffHex(row: unknown): StagedAuditDiffSu
   });
 }
 
+type StagedSqlCte = { name: string; body: string };
+type StagedSqlWith = { ctes: StagedSqlCte[]; select: string };
+
+/** Parse only the generated fixed-shape WITH clauses above; never request SQL. */
+function splitStagedSqlWith(source: string, label: string): StagedSqlWith {
+  const sql = source.trim();
+  if (!/^WITH\b/i.test(sql)) throw new Error("staged audit WITH clause missing: " + label);
+  let cursor = 4;
+  const skipSpace = () => {
+    while (cursor < sql.length && /\s/.test(sql[cursor] ?? "")) cursor += 1;
+  };
+  const readWord = (): string => {
+    const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(sql.slice(cursor));
+    if (!match) throw new Error("staged audit CTE name missing: " + label);
+    cursor += match[0].length;
+    return match[0];
+  };
+  const ctes: StagedSqlCte[] = [];
+  for (;;) {
+    skipSpace();
+    const name = readWord();
+    skipSpace();
+    if (!/^AS\b/i.test(sql.slice(cursor))) {
+      throw new Error("staged audit CTE AS missing: " + label + "/" + name);
+    }
+    cursor += 2;
+    skipSpace();
+    if (/^NOT\s+MATERIALIZED\b/i.test(sql.slice(cursor))) {
+      cursor += "NOT MATERIALIZED".length;
+      skipSpace();
+    } else if (/^MATERIALIZED\b/i.test(sql.slice(cursor))) {
+      cursor += "MATERIALIZED".length;
+      skipSpace();
+    }
+    if (sql[cursor] !== "(") throw new Error("staged audit CTE body missing: " + label + "/" + name);
+    cursor += 1;
+    const bodyStart = cursor;
+    let depth = 1;
+    let quote: string | null = null;
+    while (cursor < sql.length && depth > 0) {
+      const char = sql[cursor] ?? "";
+      if (quote !== null) {
+        if (char === quote) {
+          if (sql[cursor + 1] === quote) cursor += 2;
+          else { quote = null; cursor += 1; }
+        } else cursor += 1;
+        continue;
+      }
+      if (char === "'" || char === "\"" || char.charCodeAt(0) === 96) {
+        quote = char;
+        cursor += 1;
+      } else if (char === "(") {
+        depth += 1;
+        cursor += 1;
+      } else if (char === ")") {
+        depth -= 1;
+        if (depth > 0) cursor += 1;
+      } else {
+        cursor += 1;
+      }
+    }
+    if (depth !== 0) throw new Error("staged audit CTE parentheses unbalanced: " + label + "/" + name);
+    const body = sql.slice(bodyStart, cursor);
+    cursor += 1;
+    ctes.push({ name, body });
+    skipSpace();
+    if (sql[cursor] === ",") {
+      cursor += 1;
+      continue;
+    }
+    const select = sql.slice(cursor).trim();
+    if (!/^SELECT\b/i.test(select)) throw new Error("staged audit final SELECT missing: " + label);
+    return { ctes, select };
+  }
+}
+
+function renameStagedSqlCtes(
+  parsed: StagedSqlWith,
+  prefix: string,
+  preserve: readonly string[] = [],
+): StagedSqlWith {
+  const preserved = new Set(preserve);
+  const mapping = new Map(parsed.ctes
+    .filter(cte => !preserved.has(cte.name))
+    .map(cte => [cte.name, prefix + cte.name]));
+  const rename = (source: string): string => {
+    let result = source;
+    for (const [name, replacement] of mapping) {
+      result = result.replace(new RegExp("\\b" + name + "\\b", "g"), replacement);
+    }
+    return result;
+  };
+  return {
+    ctes: parsed.ctes
+      .filter(cte => !preserved.has(cte.name))
+      .map(cte => ({ name: mapping.get(cte.name)!, body: rename(cte.body) })),
+    select: rename(parsed.select),
+  };
+}
+
+function renderStagedSqlCte(cte: StagedSqlCte): string {
+  return cte.name + " AS MATERIALIZED (\n" + cte.body + "\n)";
+}
+
 /**
  * Compose the staged identity/metadata, diff and operator projections into one
  * SQLite statement. Only the shared selected CTE owns the request filter/limit;
@@ -553,28 +663,13 @@ export function buildStagedAuditListComposedSql(where: string): string {
     }
     return source.slice(0, index) + after + source.slice(index + before.length);
   };
-  const stripSelected = (source: string, label: string): string => {
-    const prefix = /^WITH selected AS MATERIALIZED \([\s\S]*?\),\s*/;
-    if (!prefix.test(source)) throw new Error("staged audit selected CTE missing: " + label);
-    return source.replace(prefix, "WITH ");
-  };
 
-  // These builders are the independently tested source of the allocation and
-  // fail-closed rules. Remove only their duplicate selected CTE; the nested
-  // queries now consume the one outer, materialized selection.
-  const metadataSql = stripSelected(buildStagedAuditListMetadataSql(""), "metadata");
-  const diffSql = stripSelected(buildStagedAuditListDiffSql(""), "diff");
+  const metadataParsed = splitStagedSqlWith(buildStagedAuditListMetadataSql(""), "metadata");
+  const metadata = renameStagedSqlCtes(metadataParsed, "metadata_", ["selected"]);
+  const diffParsed = splitStagedSqlWith(buildStagedAuditListDiffSql(""), "diff");
+  const diff = renameStagedSqlCtes(diffParsed, "diff_", ["selected"]);
 
-  // The composed query passes actor IDs as their exact ASCII-hex bytes. This
-  // avoids JSON1/provider replacement of malformed UTF-8 IDs. Reserve 1 KiB
-  // per operator identity + a 1 KiB header for the wider combined row shape.
   let operatorSql = STAGED_AUDIT_OPERATOR_SQL;
-  operatorSql = replaceOnce(
-    operatorSql,
-    "WITH input AS MATERIALIZED (SELECT ? AS ids),",
-    "WITH input AS MATERIALIZED (SELECT ids FROM operator_input),",
-    "operator input",
-  );
   operatorSql = replaceOnce(
     operatorSql,
     "CAST(j.key AS INTEGER) + 1 AS seq, j.value AS id",
@@ -643,6 +738,11 @@ export function buildStagedAuditListComposedSql(where: string): string {
     "SELECT 1, a.seq, a.id_hex, CASE WHEN a.state = 'known' AND a.ok = 0 THEN 'unavailable' ELSE a.state END,",
     "operator output id",
   );
+  const operatorParsed = splitStagedSqlWith(operatorSql, "operator");
+  const input = operatorParsed.ctes.find(cte => cte.name === "input");
+  if (!input) throw new Error("staged audit operator input CTE missing");
+  input.body = "SELECT ids FROM operator_json_input";
+  const operator = renameStagedSqlCtes(operatorParsed, "operator_");
   if (operatorSql.includes("?")) throw new Error("composed operator SQL must not add a bind");
 
   const headerFields = [
@@ -735,14 +835,14 @@ export function buildStagedAuditListComposedSql(where: string): string {
     "o.x_name_hex AS operator_x_name_hex",
   ];
 
-  const selectedSql = [
+  const selected = [
     "selected AS MATERIALIZED (",
     "  SELECT rowid AS rid, row_number() OVER (ORDER BY created_at DESC) AS seq",
     "  FROM audit_logs" + where + " ORDER BY created_at DESC LIMIT ?",
     ")",
   ].join("\n");
-  const operatorInputSql = [
-    "operator_input AS MATERIALIZED (",
+  const operatorJsonInput = [
+    "operator_json_input AS MATERIALIZED (",
     "  SELECT coalesce(json_group_array(actor_user_id_hex), '[]') AS ids",
     "  FROM (",
     "    SELECT actor_user_id_hex, min(seq) AS seq",
@@ -752,19 +852,16 @@ export function buildStagedAuditListComposedSql(where: string): string {
     ")",
   ].join("\n");
 
-  const ctes = [
-    "WITH " + selectedSql + ",",
-    "metadata AS MATERIALIZED (",
-    metadataSql,
-    "),",
-    "diff AS MATERIALIZED (",
-    diffSql,
-    "),",
-    operatorInputSql + ",",
-    "operator_rows AS MATERIALIZED (",
-    operatorSql,
-    ")",
-  ].join("\n");
+  const allCtes = [
+    selected,
+    ...metadata.ctes.map(renderStagedSqlCte),
+    renderStagedSqlCte({ name: "metadata", body: metadata.select }),
+    ...diff.ctes.map(renderStagedSqlCte),
+    renderStagedSqlCte({ name: "diff", body: diff.select }),
+    operatorJsonInput,
+    ...operator.ctes.map(renderStagedSqlCte),
+    renderStagedSqlCte({ name: "operator_rows", body: operator.select }),
+  ];
 
   const selects = [
     "SELECT 0 AS kind, 0 AS seq,",
@@ -787,7 +884,7 @@ export function buildStagedAuditListComposedSql(where: string): string {
     "FROM operator_rows o WHERE o.kind = 1",
     "ORDER BY kind, seq",
   ].join("\n");
-  return ctes + "\n" + selects;
+  return "WITH " + allCtes.join(",\n") + "\n" + selects;
 }
 
 // Staged lossless actor-snapshot byte reader for #954 coordination.

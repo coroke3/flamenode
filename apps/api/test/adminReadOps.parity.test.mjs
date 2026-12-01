@@ -1303,6 +1303,8 @@ if (runUnderRootTsx(import.meta.url)) {
       const sql = buildStagedAuditListComposedSql(" WHERE target_id = ?");
       assert.equal((sql.match(/\?/g) ?? []).length, 2,
         "only the target filter and selected-row limit are bound; operator IDs are derived inside SQL");
+      assert.equal((sql.match(/\bWITH\b/gi) ?? []).length, 1,
+        "all staged projections are flattened into one top-level WITH clause");
       const query = db.prepare(sql);
       const rows = query.all("composed", 100);
       const header = rows[0];
