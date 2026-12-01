@@ -1552,7 +1552,7 @@ test("MIG-0603: atomic grant fails closed when joined approved staff exceeds 256
     // still caps joined rows, so a second raw approved alias for the same
     // normalized subject is conservatively rejected. This characterizes the
     // bounded fail-closed behavior; it is NOT a claim of CURRENT parity.
-    const duplicateAlias = "\\tmgr_x";
+    const duplicateAlias = "\tmgr_x";
     assert.equal(duplicateAlias.trim(), "mgr_x");
     insert(sqlite, "x_users", {
       id: duplicateAlias, x_name: "Duplicate manager alias", approval_status: "approved",
