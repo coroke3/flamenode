@@ -1019,6 +1019,11 @@ if (runUnderRootTsx(import.meta.url)) {
       ["emoji", Array(14).fill("🙂".repeat(1000))],
       ["escaped controls", Array(24).fill("\u0001".repeat(2000))],
       ["NUL prefix", ["{}\0" + "a".repeat(180_000), "{}"]],
+      ["leading NUL", ["\0" + "a".repeat(180_000), "{}"]],
+      ["BOM then NUL", ["\ufeff\0" + "a".repeat(180_000), "{}"]],
+      ["wide before NUL", ["a".repeat(60_000) + "\0tail", "{}"]],
+      ["wide multibyte before NUL", ["{}", "界".repeat(20_000) + "\0tail", "{}"]],
+      ["BOM before wide NUL", ["\ufeff" + "a".repeat(60_000) + "\0tail", "{}"]],
       ["BOM boundary", ["\ufeff" + "a".repeat(cap), "{}"]],
       ["malformed UTF-8 TEXT", [{ rawText: Buffer.alloc(20_000, 0x80) }]],
       ["BLOB", [Buffer.alloc(20_000, 0x61)]],
@@ -1112,6 +1117,16 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.ok(columns.every(key=>excluded[0][key]===null),label);
           assert.equal(res.body.truncated,true,label);
           assert.equal(res.body.rows.length,label==="combined text"?0:1,label);
+        }
+        if(["wide before NUL","wide multibyte before NUL","BOM before wide NUL"].includes(label)){
+          assert.equal(excluded.length,1,label+": count only the proven bytes before the first NUL");
+          assert.equal(receipts[0].at(-1).__payload_admitted,0,label);
+          assert.ok(columns.every(key=>excluded[0][key]===null),label);
+          assert.equal(res.body.truncated,true,label);
+          assert.equal(res.body.rows.length,label==="wide multibyte before NUL"?1:0,label);
+        }
+        if(["NUL prefix","leading NUL","BOM then NUL"].includes(label)){
+          assert.equal(excluded.length,0,label+": bytes after NUL must not cause early exclusion");
         }
         if(label==="wide escaped text"){
           assert.equal(excluded.length,0,label+": raw-byte lower bound cannot see JSON escape expansion");

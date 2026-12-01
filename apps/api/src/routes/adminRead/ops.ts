@@ -161,14 +161,16 @@ function categoryCondition(category: string): string | null {
 }
 
 // A lower bound across every forwarded TEXT field; exact JS DTO sizing remains authoritative.
-// Invalid UTF-8 replacement expansion, BLOB/NUL and non-TEXT values provide no evidence.
-// Allow for a decoder that removes one leading UTF-8 BOM.
+// For TEXT containing NUL, count only the bytes before the first NUL: a decoder
+// may truncate there. Allow for removal of one leading UTF-8 BOM as well.
+// BLOB/non-TEXT and invalid UTF-8 replacement expansion remain outside the guarantee.
 const NOTIFICATION_ROW_LOWER_BYTES = [
   "id", "type", "status", "payload_json", "event_id", "recipient_user_id",
   "last_error", "dedupe_key", "r_id", "r_discord_id", "r_name",
 ].map((column) => `CASE
-  WHEN typeof(${column}) = 'text' AND instr(${column}, char(0)) = 0
-  THEN length(CAST(${column} AS BLOB)) -
+  WHEN typeof(${column}) = 'text'
+  THEN COALESCE(NULLIF(instr(CAST(${column} AS BLOB), X'00'), 0) - 1,
+    length(CAST(${column} AS BLOB))) -
     CASE WHEN substr(CAST(${column} AS BLOB), 1, 3) = X'EFBBBF' THEN 3 ELSE 0 END
   ELSE 0 END`).join(" + ");
 const NOTIFICATION_LIST_COLUMNS = ["id","type","status","payload_json","event_id","recipient_user_id","attempt_count","next_attempt_at","created_at","last_error","dedupe_key","r_id","r_discord_id","r_name","r_notifications_enabled"] as const;
