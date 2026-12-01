@@ -406,8 +406,20 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.ok(!finalSqls[0].includes("FROM chosen m"), "chapter matching remains against provider-decoded IDs");
         assert.equal((finalSqls[0].match(/\?/g) ?? []).length, bindArgs.length, "one SQL placeholder per bounded bind");
         const routeSource = readFileSync(new URL("../src/routes/adminRead/videoMembers.ts", import.meta.url), "utf8");
-        assert.match(routeSource, /completedChunks \+ Math\.ceil\(groupBytes \/ MAX_MEMBER_ID_JSON_CHUNK_BYTES\)/);
-        assert.match(routeSource, /completedChunks \+ chunks\.length > MAX_MEMBER_ID_JSON_CHUNKS/);
+        assert.ok(routeSource.includes("if (Math.ceil(aggregateBytes / MAX_MEMBER_ID_JSON_CHUNK_BYTES) > MAX_MEMBER_ID_JSON_CHUNKS)"),
+          "reject the global lower bound before allocating partition state");
+        assert.ok(routeSource.includes("if (groupBytes > MAX_MEMBER_ID_JSON_GROUP_BYTES) continue;"),
+          "each independently parsed JSON group stays within the D1 string budget");
+        assert.ok(routeSource.includes("const safeChunkBytes = MAX_MEMBER_ID_JSON_CHUNK_BYTES - (groupAsciiOnly ? 0 : 3);"),
+          "multibyte code points reserve the maximum three-byte boundary slack");
+        assert.ok(routeSource.includes("if (upper[count]! > MAX_MEMBER_ID_JSON_CHUNKS) return exactMemberIdsJsonGroups(ids, idBytes, prefixBytes);"),
+          "ambiguous fast-path partitions use the exact bounded fallback");
+        assert.ok(routeSource.includes("if (chunks.length !== exactGroupChunkCount(start, end))"),
+          "the exact fallback verifies its predicted chunk count after UTF-8 chunking");
+        assert.ok(routeSource.includes("if (totalChunks > MAX_MEMBER_ID_JSON_CHUNKS) throw new Error(\"member_ids_too_large\");"),
+          "the exact fallback enforces the aggregate chunk ceiling");
+        assert.ok(routeSource.includes("if (completedChunks > MAX_MEMBER_ID_JSON_CHUNKS) throw new Error(\"member_ids_too_large\");"),
+          "the fast path enforces the same aggregate chunk ceiling");
         assert.doesNotMatch(routeSource, /const encodedIds = ids\.map/);
         const parsed = AdminVideoMembersResponseSchema.parse(res.body);
         assert.equal(parsed.initialMembers.length, 1);
