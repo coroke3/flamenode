@@ -1602,9 +1602,10 @@ test("MIG-0733: only genuine SQL NULL permits live actor fallback", () => {
   assert.doesNotMatch(malformedField,/LIVE_NAME|LIVE_X_NAME|@new/);
 
   const genuineNull = renderRow({actor_snapshot_json:null},liveOperators);
-  assert.match(genuineNull,/LIVE_NAME/);
-  assert.match(genuineNull,/LIVE_X_NAME/);
+  assert.match(genuineNull,/LIVE_X_NAME/,"CURRENT prefers the active X display name when present");
   assert.match(genuineNull,/@new/);
+  const noLiveXName = renderRow({actor_snapshot_json:null},[{...liveOperators[0],x_name:null}]);
+  assert.match(noLiveXName,/LIVE_NAME/,"the live Discord name is used when the X display name is absent");
 
   const validNullFields = renderRow({
     actor_snapshot_json:'{"discord_name":null,"x_user_id":null,"x_name":null}',
