@@ -1003,6 +1003,92 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0626 U06: notification payload lower-bound prefix preserves displayed rows and counts", async () => {
+    const cap = 48 * 1024;
+    const fixtures = [
+      ["empty", []],
+      ["ordinary", ["{}", "日本語", "🙂"]],
+      ["wide first", ["a".repeat(180_000), "{}"]],
+      ["wide second", ["{}", "a".repeat(60_000), "{}"]],
+      ["cumulative", Array(20).fill("a".repeat(3000))],
+      ["Japanese", Array(12).fill("界".repeat(1800))],
+      ["emoji", Array(14).fill("🙂".repeat(1000))],
+      ["escaped controls", Array(24).fill("\u0001".repeat(2000))],
+      ["NUL prefix", ["{}\0" + "a".repeat(180_000), "{}"]],
+      ["BOM boundary", ["\ufeff" + "a".repeat(cap), "{}"]],
+      ["LIMIT", Array.from({length:110},(_,i)=>String(i))],
+    ];
+    const columns = ["id","type","status","payload_json","event_id","recipient_user_id","attempt_count","next_attempt_at","created_at","last_error","dedupe_key","r_id","r_discord_id","r_name","r_notifications_enabled"];
+    for (const [label, values] of fixtures) {
+      sqlite.exec("SAVEPOINT notification_payload_prefix");
+      try {
+        for (const [i, value] of values.entries()) {
+          const id = "prefix-probe-" + i;
+          notif(id,"video_bulk","sent",{at:T0+10000+values.length-i,event:"ev5",recipient:i%2?"u_alice":null});
+          sqlite.prepare("UPDATE notification_outbox SET payload_json=? WHERE id=?").run(value,id);
+        }
+        const sp={status:"sent",type:"video_bulk",event:"ev5"};
+        const reference=await refNotifications(sp);
+        let used=0;
+        const expected=[];
+        for (const entry of reference.rows) {
+          const bytes=Buffer.byteLength(JSON.stringify(entry),"utf8");
+          if (used+bytes>cap) break;
+          used+=bytes;
+          expected.push(entry);
+        }
+        const truncated=expected.length<reference.rows.length;
+        const d1=createD1(sqlite);
+        const receipts=[];
+        const prepare=d1.prepare;
+        d1.prepare=(sql)=>{
+          const stmt=prepare(sql);
+          const bind=stmt.bind;
+          stmt.bind=(...args)=>{
+            const bound=bind(...args);
+            const all=bound.all;
+            bound.all=async()=>{
+              const result=await all();
+              if(sql.includes("AS __payload_admitted")) receipts.push(result.results);
+              return result;
+            };
+            return bound;
+          };
+          return stmt;
+        };
+        const res=await get("/ops/notifications?"+new URLSearchParams(sp),{d1});
+        assert.deepEqual(res.body,{...reference,rows:expected,truncated},label);
+        assert.equal(res.stats.statements,3,label);
+        assert.equal(res.stats.writes,0,label);
+        assert.equal(res.stats.batches,0,label);
+        assert.equal(receipts.length,1,label);
+        assert.ok(receipts[0].length<=100,label);
+        const excluded=receipts[0].filter(row=>row.__payload_admitted===0);
+        assert.ok(excluded.length<=1,label);
+        if(excluded.length){
+          assert.equal(receipts[0].at(-1).__payload_admitted,0,label);
+          assert.ok(columns.every(key=>excluded[0][key]===null),label);
+        }
+        assert.ok(res.body.rows.every(row=>!Object.hasOwn(row,"__payload_admitted")),label);
+        if(label==="wide first"){
+          assert.equal(receipts[0].length,1,label);
+          assert.equal(excluded.length,1,label);
+        }
+        if(label==="wide second"){
+          assert.equal(receipts[0].length,2,label);
+          assert.equal(excluded.length,1,label);
+        }
+        if(label==="cumulative"){
+          assert.equal(receipts[0].length,17,label);
+          assert.equal(excluded.length,1,label);
+          assert.equal(receipts[0].slice(0,-1).reduce((sum,row)=>sum+Buffer.byteLength(row.payload_json),0),48000,label);
+        }
+      } finally {
+        sqlite.exec("ROLLBACK TO notification_payload_prefix; RELEASE notification_payload_prefix");
+      }
+    }
+  });
+
   test("T05 notifications: a failing list/count query degrades like CURRENT (200, empty rows, fixed error code)", async () => {
     const d1 = createD1(sqlite);
     const prepare = d1.prepare;

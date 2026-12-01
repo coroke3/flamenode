@@ -160,7 +160,17 @@ function categoryCondition(category: string): string | null {
   }
 }
 
+// A lower bound only: keep exact JS row sizing for all admitted rows.
+// NUL-containing or non-TEXT values are deliberately not used as evidence.
+// Allow for a decoder that removes one leading UTF-8 BOM.
+const NOTIFICATION_PAYLOAD_LOWER_BYTES = `CASE
+  WHEN typeof(payload_json) = 'text' AND instr(payload_json, char(0)) = 0
+  THEN length(CAST(payload_json AS BLOB)) -
+    CASE WHEN substr(CAST(payload_json AS BLOB), 1, 3) = X'EFBBBF' THEN 3 ELSE 0 END
+  ELSE 0 END`;
+const NOTIFICATION_LIST_COLUMNS = ["id","type","status","payload_json","event_id","recipient_user_id","attempt_count","next_attempt_at","created_at","last_error","dedupe_key","r_id","r_discord_id","r_name","r_notifications_enabled"] as const;
 interface NotificationJoinRow {
+  __payload_admitted: number;
   id: string;
   type: string;
   status: string | null;
@@ -237,13 +247,24 @@ adminOpsRoutes.get("/notifications", async (c) => {
   try {
     const [list, operational] = await Promise.all([
       c.env.DB.prepare(
-        "SELECT n.id AS id, n.type AS type, n.status AS status, n.payload_json AS payload_json, n.event_id AS event_id, " +
-          "n.recipient_user_id AS recipient_user_id, n.attempt_count AS attempt_count, n.next_attempt_at AS next_attempt_at, " +
-          "n.created_at AS created_at, n.last_error AS last_error, n.dedupe_key AS dedupe_key, " +
-          "u.id AS r_id, u.discord_id AS r_discord_id, u.name AS r_name, u.is_notification_enabled AS r_notifications_enabled " +
-          'FROM notification_outbox n LEFT JOIN "user" u ON u.id = n.recipient_user_id' +
-          where +
-          " ORDER BY n.created_at DESC LIMIT ?",
+        `WITH selected AS MATERIALIZED (
+          SELECT n.id AS id, n.type AS type, n.status AS status, n.payload_json AS payload_json, n.event_id AS event_id,
+            n.recipient_user_id AS recipient_user_id, n.attempt_count AS attempt_count, n.next_attempt_at AS next_attempt_at,
+            n.created_at AS created_at, n.last_error AS last_error, n.dedupe_key AS dedupe_key,
+            u.id AS r_id, u.discord_id AS r_discord_id, u.name AS r_name, u.is_notification_enabled AS r_notifications_enabled
+          FROM notification_outbox n LEFT JOIN "user" u ON u.id = n.recipient_user_id
+          ${where} ORDER BY n.created_at DESC LIMIT ?
+        ), measured AS MATERIALIZED (
+          SELECT *, ROW_NUMBER() OVER (ORDER BY created_at DESC) AS seq,
+            ${NOTIFICATION_PAYLOAD_LOWER_BYTES} AS lower_bytes FROM selected
+        ), prefix AS (
+          SELECT *, SUM(lower_bytes) OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) AS prefix_bytes FROM measured
+        )
+        SELECT ${NOTIFICATION_LIST_COLUMNS.map(column =>
+          `CASE WHEN prefix_bytes <= ${MAX_OPS_LIST_BYTES} THEN ${column} END AS ${column}`).join(", ")},
+          CASE WHEN prefix_bytes <= ${MAX_OPS_LIST_BYTES} THEN 1 ELSE 0 END AS __payload_admitted
+        FROM prefix WHERE prefix_bytes - lower_bytes <= ${MAX_OPS_LIST_BYTES}
+        ORDER BY seq`,
       )
         .bind(...params, MAX_NOTIFICATIONS)
         .all<NotificationJoinRow>(),
@@ -275,7 +296,13 @@ adminOpsRoutes.get("/notifications", async (c) => {
     };
     let used = 0;
     for (const row of list.results) {
-      const { r_id, r_discord_id, r_name, r_notifications_enabled, ...rest } = row;
+      const { __payload_admitted, r_id, r_discord_id, r_name, r_notifications_enabled, ...rest } = row;
+      if (__payload_admitted === 0) {
+        // Exactly the first proven excluded row; no raw fields cross the D1 boundary.
+        truncated = true;
+        break;
+      }
+      if (__payload_admitted !== 1) throw new Error("invalid notification payload admission receipt");
       const entry = {
         ...rest,
         recipient:
