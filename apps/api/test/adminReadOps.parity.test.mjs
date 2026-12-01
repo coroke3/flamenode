@@ -4298,6 +4298,20 @@ if (runUnderRootTsx(import.meta.url)) {
         reject(rows);
       }
       reject([]);
+      reset();
+      add("access-a", "{}", "custom");
+      add("access-b", null, "custom");
+      const accessorHeader = query.all();
+      const originalHeader = accessorHeader[0];
+      let accessorReads = 0;
+      Object.defineProperty(accessorHeader, "0", { configurable: true, get() { accessorReads += 1; return originalHeader; } });
+      reject(accessorHeader);
+      assert.equal(accessorReads, 0, "header array accessor is not invoked");
+      const accessorPayload = query.all();
+      const originalPayload = accessorPayload[1];
+      Object.defineProperty(accessorPayload, "1", { configurable: true, get() { accessorReads += 1; return originalPayload; } });
+      reject(accessorPayload);
+      assert.equal(accessorReads, 0, "payload array accessor is not invoked");
       for (const [expression, complete] of [["CAST(X'80' AS TEXT)", 1], ["CAST(X'610062' AS TEXT)", 0], ["X'6162'", 0]]) {
         reset();
         add("bad", null);
