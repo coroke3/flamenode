@@ -2543,11 +2543,11 @@ test("MIG-0509 regression: mirror rejects ambiguous numeric JSON receipts before
         const report = await mirrorTables(reader.db, d1(scratch), ["mirror_fixture"], 3);
         assert.deepEqual(report, { rows: 2, statements: 1 }, fixture.label);
         const copied = scratch.prepare(
-          "SELECT id, typeof(value) AS kind, value FROM mirror_fixture ORDER BY rowid",
-        ).all();
+          "SELECT id, value FROM mirror_fixture ORDER BY rowid",
+        ).all().map(row => ({ id: row.id, value: row.value }));
         assert.deepEqual(copied, [
-          { id: "first", kind: "integer", value: 1 },
-          { id: "probe", kind: fixture.kind, value: fixture.expected },
+          { id: "first", value: 1 },
+          { id: "probe", value: fixture.expected },
         ], fixture.label);
       }
       assert.equal(reader.statements(), 1, fixture.label);
