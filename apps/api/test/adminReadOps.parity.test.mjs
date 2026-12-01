@@ -4340,13 +4340,32 @@ if (runUnderRootTsx(import.meta.url)) {
         .map(row => row.id);
       assert.deepEqual(currentCustomIds, insertedCustomIds,
         "the CURRENT mixed query exposes the interleaved custom rows in its SQLite scan order");
-      const stagedOrderedRows = decode(query.all());
+      const stagedOrderedRows = decodeStagedCustomPermissionReceipt(query.all());
       assert.deepEqual(stagedOrderedRows.map(row => row.id), currentCustomIds,
         "staged rowid order matches CURRENT's custom subsequence");
       assert.deepEqual(stagedOrderedRows.slice(0, 50).map(row => row.id), currentCustomIds.slice(0, 50),
         "the visible 50-issue sample keeps CURRENT order");
       reset();
 
+      // A mixed 500-row CURRENT prefix can be exhausted by unrelated owner/manager rows.
+      // The per-ID custom diagnostic intentionally scopes its complete-set receipt to
+      // custom rows, so those unrelated presets do not consume its 100-row budget.
+      reset();
+      for (let i = 0; i < 500; i += 1) {
+        add("mixed-prefix-" + String(i).padStart(3, "0"), "{not json", i % 2 ? "owner" : "manager");
+      }
+      add("custom-after-mixed-cap", "{not json", "custom");
+      const legacyMixedPrefix = sqlite.prepare(
+        "SELECT id,event_id,x_user_id,permission_preset,custom_permission_keys_json " +
+        "FROM event_staff WHERE permission_preset IN ('owner', 'manager', 'custom') LIMIT 500"
+      ).all();
+      assert.equal(legacyMixedPrefix.length, 500);
+      assert.equal(legacyMixedPrefix.filter(row => row.permission_preset === "custom").length, 0,
+        "CURRENT's mixed prefix can omit a custom row after 500 unrelated preset rows");
+      const customOnlyCompleteSet = decodeStagedCustomPermissionReceipt(query.all());
+      assert.deepEqual(customOnlyCompleteSet.map(row => row.id), [prefix + "custom-after-mixed-cap"],
+        "the selected custom diagnostic does not spend its completeness budget on owner/manager rows");
+      reset();
       for (const [expression, complete] of [["CAST(X'80' AS TEXT)", 1], ["CAST(X'610062' AS TEXT)", 0], ["X'6162'", 0]]) {
         reset();
         add("bad", null);
