@@ -198,6 +198,14 @@ const XID_ACTOR_USER_IMAGE_OMITTED_SQL = `CASE WHEN typeof(u."image") = 'text'
   AND CAST(u."active_x_user_id" AS BLOB) = CAST(r.canonical_id AS BLOB)
   AND CAST(r.direct_id AS BLOB) = CAST(r.canonical_id AS BLOB)
   THEN 1 ELSE 0 END`;
+// The actor X display name is also audit-only on an exact direct no-op.
+// Keep the same raw byte proof and decoded receipt validation as the icon.
+const XID_ACTOR_NAME_OMITTED_SQL = `CASE WHEN typeof(active_x."x_name") = 'text'
+  AND length(CAST(active_x."x_name" AS BLOB)) > ${EXTRA_TEXT_CAPS.actorXName}
+  AND typeof(u."active_x_user_id") = 'text'
+  AND CAST(u."active_x_user_id" AS BLOB) = CAST(r.canonical_id AS BLOB)
+  AND CAST(r.direct_id AS BLOB) = CAST(r.canonical_id AS BLOB)
+  THEN 1 ELSE 0 END`;
 const XID_INVALID_SNAPSHOT_SQL = [
   ...XID_USER_TEXT_COLUMNS.map(([name, bytes]) =>
     name === 'image'
@@ -208,7 +216,9 @@ const XID_INVALID_SNAPSHOT_SQL = [
   ...XID_EXTRA_TEXT_COLUMNS.map(([column, bytes]) =>
     column === 'active_x."icon_url"'
       ? `(${unsafeTextExpr(column, bytes)} AND (${XID_ACTOR_ICON_OMITTED_SQL}) = 0)`
-      : unsafeTextExpr(column, bytes)),
+      : column === 'active_x."x_name"'
+        ? `(${unsafeTextExpr(column, bytes)} AND (${XID_ACTOR_NAME_OMITTED_SQL}) = 0)`
+        : unsafeTextExpr(column, bytes)),
   ...XID_EXTRA_NUMBER_COLUMNS.map(unsafeNumericExpr),
 ].join(' OR ');
 
@@ -217,6 +227,7 @@ type RawUserRow = Record<string, string | number | null> & {
   active_x_user_id: string | null;
   invalid_gate_snapshot: number;
   actor_icon_omitted: number;
+  actor_name_omitted: number;
   actor_user_image_omitted: number;
   linked_approval_status?: string | null;
   resolved_x_user_id?: string | null;
@@ -354,6 +365,7 @@ async function loadSelectedIdentity(
     SELECT
       CASE WHEN ${XID_INVALID_SNAPSHOT_SQL} THEN 1 ELSE 0 END AS invalid_gate_snapshot,
       ${XID_ACTOR_ICON_OMITTED_SQL} AS actor_icon_omitted,
+      ${XID_ACTOR_NAME_OMITTED_SQL} AS actor_name_omitted,
       ${XID_ACTOR_USER_IMAGE_OMITTED_SQL} AS actor_user_image_omitted,
       ${XID_USER_SQL_PROJECTION},
       ${TERMS_REACCEPT_REQUIRED_CASE_SQL} AS derived_terms_reaccept_required,
@@ -388,7 +400,7 @@ async function loadSelectedIdentity(
 
   if (!row) return null;
   const {
-    invalid_gate_snapshot, actor_icon_omitted, actor_user_image_omitted,
+    invalid_gate_snapshot, actor_icon_omitted, actor_name_omitted, actor_user_image_omitted,
     linked_approval_status, resolved_x_user_id, derived_terms_reaccept_required,
     actor_x_name, actor_x_icon_url,
     cg_settings_id, cg_operation_mode, cg_disabled_features_json,
@@ -406,6 +418,19 @@ async function loadSelectedIdentity(
   }
   if (actor_icon_omitted === 1 && (
     actor_x_icon_url !== null ||
+    typeof user.active_x_user_id !== "string" ||
+    user.active_x_user_id !== requestedXId ||
+    user.active_x_user_id !== resolved_x_user_id ||
+    !isSessionSafeSelectedXId(user.active_x_user_id) ||
+    normalizeXId(user.active_x_user_id) !== resolved_x_user_id
+  )) {
+    throw new Error("invalid_sa098_actor_receipt");
+  }
+  if (actor_name_omitted !== 0 && actor_name_omitted !== 1) {
+    throw new Error("invalid_sa098_actor_receipt");
+  }
+  if (actor_name_omitted === 1 && (
+    actor_x_name !== null ||
     typeof user.active_x_user_id !== "string" ||
     user.active_x_user_id !== requestedXId ||
     user.active_x_user_id !== resolved_x_user_id ||
@@ -453,7 +478,7 @@ async function loadSelectedIdentity(
       is_tos_accepted: user.is_tos_accepted === 1 ? 1 : 0,
       terms_reaccept_required: derived_terms_reaccept_required === 1 ? 1 : 0,
     },
-    actorSnapshotJson: actor_icon_omitted === 1 || actor_user_image_omitted === 1 ? null : JSON.stringify(actorSnapshotFromRow({
+    actorSnapshotJson: actor_icon_omitted === 1 || actor_name_omitted === 1 || actor_user_image_omitted === 1 ? null : JSON.stringify(actorSnapshotFromRow({
       discord_id: typeof user.discord_id === "string" ? user.discord_id : null,
       discord_name: typeof user.name === "string" ? user.name : null,
       active_x_user_id: typeof user.active_x_user_id === "string" ? user.active_x_user_id : null,

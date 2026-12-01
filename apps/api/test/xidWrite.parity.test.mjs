@@ -856,6 +856,29 @@ if (runUnderRootTsx(import.meta.url)) {
     const longUrl = "https://cdn.example/" + "x".repeat(2100);
     const hugeControls = "\u0001".repeat(180_000);
     const cases = [
+      { label: "actor name 768 ASCII bytes", icon: "https://cdn.example/icon", actorName: "n".repeat(768), invalid: 0, status: 200, current: true },
+      { label: "actor name 769 ASCII bytes", icon: "https://cdn.example/icon", actorName: "n".repeat(769), nameOmitted: 1, invalid: 0, status: 200, current: true },
+      { label: "actor name 768 UTF-8 bytes", icon: "https://cdn.example/icon", actorName: "\u754c".repeat(256), invalid: 0, status: 200, current: true },
+      { label: "actor name 771 UTF-8 bytes", icon: "https://cdn.example/icon", actorName: "\u754c".repeat(257), nameOmitted: 1, invalid: 0, status: 200, current: true },
+      { label: "actor name 768 emoji UTF-8 bytes", icon: "https://cdn.example/icon", actorName: "\u{1f642}".repeat(192), invalid: 0, status: 200, current: true },
+      { label: "actor name 772 emoji UTF-8 bytes", icon: "https://cdn.example/icon", actorName: "\u{1f642}".repeat(193), nameOmitted: 1, invalid: 0, status: 200, current: true },
+      { label: "all oversized actor fields exact", icon: longUrl, actorImage: longUrl, actorName: hugeControls, omitted: 1, actorImageOmitted: 1, nameOmitted: 1, invalid: 0, status: 200, current: true },
+      { label: "actor name BLOB remains invalid", icon: "https://cdn.example/icon", actorName: Buffer.alloc(769, 120), nameInvalid: true, invalid: 1, status: 503, reason: "db_unavailable" },
+      { label: "actor name on different target is not exempt", icon: "https://cdn.example/icon", actorName: "n".repeat(769), nameInvalid: true, invalid: 1, status: 503, requested: "x_new_owner_target",
+        change: w => {
+          insert(w.sqlite, "x_users", { id: "x_new_owner_target", x_name: "New target", approval_status: "approved" });
+          insert(w.sqlite, "x_user_account_links", { auth_user_id: "u_owner", x_user_id: "x_new_owner_target", link_role: "manager" });
+        } },
+      { label: "actor name alias-only is not exempt", icon: "https://cdn.example/icon", actorName: "n".repeat(769), nameInvalid: true, invalid: 1, status: 503, requested: "x_owner_alias",
+        change: w => insert(w.sqlite, "x_user_aliases", { alias_x_id: "x_owner_alias", x_user_id: "x_owner" }) },
+      { label: "actor name omission still denies TOS", icon: "https://cdn.example/icon", actorName: "n".repeat(769), nameOmitted: 1, invalid: 0, status: 403, reason: "tos_required",
+        change: w => w.sqlite.exec('UPDATE "user" SET is_tos_accepted = 0 WHERE id = \'u_owner\'') },
+      { label: "actor name omission still denies CostGuard", icon: "https://cdn.example/icon", actorName: "n".repeat(769), nameOmitted: 1, invalid: 0, status: 503, reason: "cost_guard_blocked",
+        change: w => w.sqlite.prepare("UPDATE system_settings SET disabled_features_json = ? WHERE id = 'default'").run(JSON.stringify(["xid_links"])) },
+      { label: "actor name omission still requires link", icon: "https://cdn.example/icon", actorName: "n".repeat(769), nameOmitted: 1, invalid: 0, status: 403,
+        change: w => w.sqlite.exec("DELETE FROM x_user_account_links WHERE auth_user_id = 'u_owner' AND x_user_id = 'x_owner'") },
+      { label: "actor name omission still requires approval", icon: "https://cdn.example/icon", actorName: "n".repeat(769), nameOmitted: 1, invalid: 0, status: 403,
+        change: w => w.sqlite.exec("UPDATE x_users SET approval_status = 'pending' WHERE id = 'x_owner'") },
       { label: "ordinary exact", icon: "https://cdn.example/icon", omitted: 0, invalid: 0, status: 200, current: true },
       { label: "valid long exact", icon: longUrl, omitted: 1, invalid: 0, status: 200, current: true },
       { label: "valid long actor image exact", icon: "https://cdn.example/icon", actorImage: longUrl, actorImageOmitted: 1, invalid: 0, status: 200, current: true },
@@ -890,6 +913,9 @@ if (runUnderRootTsx(import.meta.url)) {
         if (fixture.actorImage !== undefined) {
           w.sqlite.prepare('UPDATE "user" SET image = ? WHERE id = ?').run(fixture.actorImage, "u_owner");
         }
+        if (fixture.actorName !== undefined) {
+          w.sqlite.prepare("UPDATE x_users SET x_name = ? WHERE id = ?").run(fixture.actorName, "x_owner");
+        }
         fixture.change?.(w);
         const before = snapshot(w);
         let receipt;
@@ -917,6 +943,9 @@ if (runUnderRootTsx(import.meta.url)) {
         });
         assert.equal(response.status, fixture.status, fixture.label);
         assert.equal(receipt?.actor_icon_omitted, fixture.omitted ?? 0, fixture.label);
+        assert.equal(receipt?.actor_name_omitted, fixture.nameOmitted ?? 0, fixture.label);
+        if (fixture.nameOmitted || fixture.nameInvalid) assert.equal(receipt.actor_x_name, null, fixture.label);
+        else if (fixture.actorName !== undefined) assert.equal(receipt.actor_x_name, fixture.actorName, fixture.label);
         assert.equal(receipt?.actor_user_image_omitted, fixture.actorImageOmitted ?? 0, fixture.label);
         assert.equal(receipt?.invalid_gate_snapshot, fixture.invalid, fixture.label);
         if (fixture.omitted || fixture.iconInvalid) assert.equal(receipt.actor_x_icon_url, null, fixture.label);
@@ -932,6 +961,7 @@ if (runUnderRootTsx(import.meta.url)) {
         }
         assert.equal(w.d1.stats.reads - reads, 2, fixture.label);
         assert.equal(w.d1.stats.batches - batches, 0, fixture.label);
+        if (fixture.actorName !== undefined) assert.deepEqual(w.sqlite.prepare("SELECT x_name FROM x_users WHERE id = ?").get("x_owner").x_name, fixture.actorName, fixture.label);
         assert.deepEqual(snapshot(w), before, fixture.label);
         assert.equal(w.bucket.ops.puts.length + w.bucket.ops.deletes.length, 0, fixture.label);
         if (fixture.current) {
