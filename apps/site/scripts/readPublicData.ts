@@ -736,6 +736,13 @@ export function openD1HttpReader(options: {
       } catch {
         throw new Error("D1 API request failed (network or timeout)");
       }
+      // A well-formed success envelope is not proof of a complete direct read.
+      // Reject unexpected 2xx, partial receipts and adapter-followed redirects
+      // before consuming the body; retain ordinary non-2xx error-code handling.
+      if (response.redirected || (response.ok && (response.status !== 200 || response.headers.has("content-range")))) {
+        try { void response.body?.cancel().catch(() => {}); } catch { /* Preserve the controlled rejection. */ }
+        throw new Error(`D1 API query failed (status=${response.status}, incomplete or redirected response)`);
+      }
       const body = await readD1HttpJsonResponse(response) as {
         success?: boolean;
         result?: { success?: boolean; results?: T[] }[];

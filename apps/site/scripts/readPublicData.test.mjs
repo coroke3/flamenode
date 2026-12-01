@@ -820,6 +820,83 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     }
   });
 
+  it("SEC-558: D1 requires a complete direct 200 without awaiting terminal cancellation", async () => {
+    const sql = `SELECT id, slug, name, description, group_type, icon_url, accent_color, sort_order
+       FROM event_groups
+       WHERE visibility_status = 'public'
+       ORDER BY sort_order ASC, name ASC
+       LIMIT ?`;
+    const envelope = JSON.stringify({ success: true, result: [{ success: true, results: [] }] });
+    const payload = new TextEncoder().encode(envelope);
+    const pending = Symbol("pending");
+    const cases = [
+      [200, {"content-range": "bytes 0-9/100"}, false],
+      [201, {}, false], [202, {}, false], [203, {}, false],
+      [206, {"content-range": "bytes 0-9/100"}, false], [226, {}, false],
+      [200, {}, true], [404, {}, true], [204, {}, false], [205, {}, false],
+    ];
+    for (const fixedEventsIndex of [false, true]) {
+      for (const [status, headers, redirected] of cases) {
+        for (const rejectCancel of [false, true]) {
+          let settle, cancels = 0, calls = 0;
+          const cancellation = new Promise((resolve, reject) => { settle = rejectCancel ? reject : resolve; });
+          const noBody = status === 204 || status === 205;
+          let streamController;
+          const body = noBody ? null : new ReadableStream({
+            start(controller) { streamController = controller; controller.enqueue(payload); },
+            cancel() { cancels++; return cancellation; },
+          });
+          const response = new Response(body, {status, headers});
+          if (redirected) Object.defineProperty(response, "redirected", {value: true});
+          const reader = MIGRATED.openD1HttpReader({
+            accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN,
+            fixedEventsIndex, maxStatements: 1,
+            fetchFn: async (_url, init) => {
+              calls++;
+              assert.equal(init.redirect, "error");
+              assert.deepEqual(JSON.parse(init.body), {sql, params: [50]});
+              return response;
+            },
+          });
+          const read = () => reader.db.prepare(sql).bind(50).all();
+          const result = read().then(value => ({value}), failure => ({error: failure.message}));
+          try {
+            const observed = await Promise.race([result, new Promise(resolve => setImmediate(() => resolve(pending)))]);
+            assert.deepEqual(observed, {error: `D1 API query failed (status=${status}, incomplete or redirected response)`});
+            assert.equal(cancels, noBody ? 0 : 1);
+            assert.equal(body?.locked ?? false, false);
+            assert.equal(reader.statements(), 1);
+            assert.equal(calls, 1);
+            await assert.rejects(read(), /exceeded 1 statements/);
+            assert.equal(calls, 1);
+          } finally {
+            settle(rejectCancel ? new Error("cancel rejected") : undefined);
+            // Consume late cancellation rejection even in a negative control.
+            await cancellation.catch(() => undefined);
+            try { streamController?.close(); } catch { /* Already cancelled or closed. */ }
+            await result;
+          }
+        }
+      }
+      // Preserve valid empty direct reads and normal sanitized non-2xx errors.
+      for (const [status, body, expected] of [
+        [200, envelope, {results: []}],
+        [401, JSON.stringify({success: false, errors: [{code: 10001, message: TOKEN}]}),
+          "D1 API query failed (status=401, codes=10001)"],
+        [503, JSON.stringify({success: false, errors: [null, {}, {code: 7, message: TOKEN}]}),
+          "D1 API query failed (status=503, codes=7)"],
+      ]) {
+        const reader = MIGRATED.openD1HttpReader({
+          accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN, fixedEventsIndex,
+          fetchFn: async () => new Response(body, {status}),
+        });
+        const actual = await reader.db.prepare(sql).bind(50).all().catch(error => error.message);
+        assert.deepEqual(actual, expected);
+        assert.equal(reader.statements(), 1);
+      }
+    }
+  });
+
   it("SEC-558: D1 JSON body admission counts decoded stream bytes and cancels overflow", async () => {
     assert.equal(MIGRATED.MAX_D1_HTTP_RESPONSE_BYTES, 50_000_000);
     const encoder = new TextEncoder();
