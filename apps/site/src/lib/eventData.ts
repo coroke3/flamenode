@@ -125,7 +125,7 @@ export async function loadEventBuildData(
     warnSkippedEvent(`[event] index unavailable: ${describe(error)}`);
   }
   const read = async (ids: string[], key: (id: string) => string): Promise<Record<string, unknown>> => {
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     for (const id of ids) {
       try {
         out[id] = await loadEventPayloadSnapshot(source, key(id), options);

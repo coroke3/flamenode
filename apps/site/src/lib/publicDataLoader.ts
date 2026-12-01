@@ -441,8 +441,8 @@ export async function loadPublicXIconMapPayload(
  * (`staticEvents*Core`, imported by `eventData.ts`) so the visibility fences cannot drift.
  */
 export const EVENT_INDEX_KEY = "snapshot/event-index/current.json";
-export const EVENT_DETAIL_KEY_PATTERN = /^snapshot\/event-detail\/([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})\.json$/;
-export const EVENT_RELEASE_KEY_PATTERN = /^snapshot\/event-release\/([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})\.json$/;
+export const EVENT_DETAIL_KEY_PATTERN = /^snapshot\/event-detail\/([a-zA-Z0-9_-]{1,128})\.json$/;
+export const EVENT_RELEASE_KEY_PATTERN = /^snapshot\/event-release\/([a-zA-Z0-9_-]{1,128})\.json$/;
 export const eventDetailKey = (id: string): string => `snapshot/event-detail/${id}.json`;
 export const eventReleaseKey = (id: string): string => `snapshot/event-release/${id}.json`;
 
