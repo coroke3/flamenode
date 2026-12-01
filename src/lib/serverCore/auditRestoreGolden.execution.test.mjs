@@ -1580,6 +1580,7 @@ if (runTestWithTsx(import.meta.url)) {
     ];
     for (const [entity, spec, targetId] of scenarios) {
       let roleAfterConcurrentChange = null;
+      let resourceBeforeBatch = null;
       const [, actual] = await runScenario("sec719_role_revoked_" + entity, {
         ...spec,
         hooks: {
@@ -1588,6 +1589,9 @@ if (runTestWithTsx(import.meta.url)) {
             roleAfterConcurrentChange = sqlite.prepare(
               'SELECT role FROM "user" WHERE id=?'
             ).get("u-actor").role;
+            resourceBeforeBatch = entity === "event"
+              ? sqlite.prepare("SELECT visibility_status FROM events WHERE id=?").get(targetId).visibility_status
+              : sqlite.prepare("SELECT visibility_status FROM videos WHERE id=?").get(targetId).visibility_status;
           },
         },
       });
@@ -1601,8 +1605,11 @@ if (runTestWithTsx(import.meta.url)) {
       assert.equal(actual.audit_logs.filter(row => row.operation === "RESTORE").length, 0,
         entity + ": failed authority assertion must precede the restore audit insert");
       const rows = entity === "event" ? actual.events : actual.videos;
-      assert.equal(rows.find(row => row.id === targetId)?.visibility_status, "private",
-        entity + ": the resource mutation must roll back");
+      assert.equal(rows.find(row => row.id === targetId)?.visibility_status, resourceBeforeBatch,
+        entity + ": the resource mutation must roll back to the exact pre-batch state");
+      assert.equal(Boolean(actual.manifest_after?.entities?.some(entry =>
+        entry.entity_type === entity && entry.entity_id === targetId
+      )), false, entity + ": the precommitted R2 visibility fence must be compensated");
       assert.equal(actual.static_rebuild_queue.length, 0,
         entity + ": no rebuild work may be published for a denied restore");
       assert.equal(actual.public_visibility_fences.length, 0,

@@ -2792,6 +2792,13 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
+          {
             "sql": "update \"announcements\" set \"title\" = ?, \"body\" = ?, \"severity\" = ?, \"is_published\" = ?, \"publish_at\" = ?, \"expire_at\" = ?, \"target_audience\" = ?, \"created_by_user_id\" = ?, \"updated_at\" = ? where (\"announcements\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"body\" = ? AND \"severity\" = ? AND \"is_published\" = ? AND \"publish_at\" IS NULL AND \"expire_at\" IS NULL AND \"target_audience\" = ? AND \"created_by_user_id\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
               "Old title",
@@ -3106,6 +3113,13 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
+          {
             "sql": "insert into \"announcements\" (\"id\", \"title\", \"body\", \"severity\", \"is_published\", \"publish_at\", \"expire_at\", \"target_audience\", \"created_by_user_id\", \"created_at\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             "params": [
               "ann-1",
@@ -3413,6 +3427,13 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
+          {
             "sql": "delete from \"event_staff\" where (\"event_staff\".\"id\" = ? and \"event_staff\".\"event_id\" = ? and \n      ? = 1 AND (\n        ? = 1\n        OR ? = 'owner'\n        OR (\n          SELECT COUNT(*) FROM event_staff\n          WHERE event_id = ? AND permission_preset = 'owner'\n        ) > 1\n      )\n     and \"id\" = ? AND \"event_id\" = ? AND \"x_user_id\" = ? AND \"display_name\" = ? AND \"permission_preset\" = ? AND \"custom_permission_keys_json\" IS NULL AND \"is_public\" = ? AND \"public_role_label\" IS NULL AND \"approved_by_auth_user_id\" IS NULL AND \"approved_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
               "es-1",
@@ -3709,6 +3730,13 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
           {
             "sql": "\n    SELECT CASE\n      WHEN (\n        SELECT COALESCE(json_group_array(json(row_json)), json('[]'))\n        FROM (\n          SELECT json_object(\n            'id', id,\n            'video_id', video_id,\n            'x_user_id', x_user_id,\n            'name', name,\n            'role', role,\n            'comment', comment,\n            'order_index', order_index,\n            'can_edit', can_edit,\n            'is_public_member', is_public_member,\n            'edit_granted_by_auth_user_id', edit_granted_by_auth_user_id,\n            'edit_granted_at', edit_granted_at,\n            'edit_updated_at', edit_updated_at\n          ) AS row_json\n          FROM video_members\n          WHERE video_id = ?\n            AND is_public_member = 1\n          ORDER BY order_index ASC, id ASC\n        )\n      ) = json(?)\n      THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
@@ -4077,6 +4105,13 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
           {
             "sql": "update \"announcements\" set \"title\" = ?, \"body\" = ?, \"severity\" = ?, \"is_published\" = ?, \"publish_at\" = ?, \"expire_at\" = ?, \"target_audience\" = ?, \"created_by_user_id\" = ?, \"updated_at\" = ? where (\"announcements\".\"id\" = ? and 1 = 1)",
             "params": [
@@ -4586,6 +4621,13 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
+          {
             "sql": "update \"event_staff\" set \"event_id\" = ?, \"x_user_id\" = ?, \"display_name\" = ?, \"permission_preset\" = ?, \"custom_permission_keys_json\" = ?, \"is_public\" = ?, \"public_role_label\" = ?, \"approved_by_auth_user_id\" = ?, \"approved_at\" = ?, \"updated_at\" = ? where (\"event_staff\".\"id\" = ? and \"event_staff\".\"event_id\" = ? and \n      ? = 1 AND (\n        ? = 1\n        OR ? = 'owner'\n        OR (\n          SELECT COUNT(*) FROM event_staff\n          WHERE event_id = ? AND permission_preset = 'owner'\n        ) > 1\n      )\n     and \"id\" = ? AND \"event_id\" = ? AND \"x_user_id\" = ? AND \"display_name\" = ? AND \"permission_preset\" = ? AND \"custom_permission_keys_json\" IS NULL AND \"is_public\" = ? AND \"public_role_label\" IS NULL AND \"approved_by_auth_user_id\" IS NULL AND \"approved_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
               "evt-1",
@@ -4922,6 +4964,13 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
           {
             "sql": "update \"events\" set \"title\" = ?, \"event_type\" = ?, \"explanation\" = ?, \"youtube_description_template\" = ?, \"required_video_fields_json\" = ?, \"icon_url\" = ?, \"img_url\" = ?, \"accent_color\" = ?, \"visibility_status\" = ?, \"allow_user_video_event_links\" = ?, \"allow_unslotted_posts\" = ?, \"allow_user_video_edits\" = ?, \"user_video_edit_permission_keys_json\" = ?, \"slot_type\" = ?, \"slot_visibility_mode\" = ?, \"start_time\" = ?, \"end_time\" = ?, \"entry_start_time\" = ?, \"entry_end_time\" = ?, \"updated_at\" = ?, \"max_slots_per_video\" = ?, \"max_slot_reservation_groups_per_xid\" = ?, \"slot_interval_minutes\" = ?, \"review_settings\" = ?, \"editable_fields\" = ?, \"repeat_rules\" = ?, \"slot_part_gap_minutes\" = ?, \"parts_json\" = ?, \"public_api_enabled\" = ? where (\"events\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"event_type\" = ? AND \"explanation\" IS NULL AND \"youtube_description_template\" IS NULL AND \"required_video_fields_json\" IS NULL AND \"icon_url\" IS NULL AND \"img_url\" IS NULL AND \"accent_color\" IS NULL AND \"visibility_status\" = ? AND \"allow_user_video_event_links\" = ? AND \"allow_unslotted_posts\" = ? AND \"allow_user_video_edits\" = ? AND \"user_video_edit_permission_keys_json\" IS NULL AND \"slot_type\" = ? AND \"slot_visibility_mode\" = ? AND \"start_time\" IS NULL AND \"end_time\" IS NULL AND \"entry_start_time\" IS NULL AND \"entry_end_time\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ? AND \"max_slots_per_video\" = ? AND \"max_slot_reservation_groups_per_xid\" = ? AND \"slot_interval_minutes\" IS NULL AND \"review_settings\" IS NULL AND \"editable_fields\" IS NULL AND \"repeat_rules\" IS NULL AND \"slot_part_gap_minutes\" = ? AND \"parts_json\" IS NULL AND \"public_api_enabled\" = ?)",
             "params": [
@@ -5519,6 +5568,13 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
+          {
             "sql": "update \"events\" set \"title\" = ?, \"event_type\" = ?, \"explanation\" = ?, \"youtube_description_template\" = ?, \"required_video_fields_json\" = ?, \"icon_url\" = ?, \"img_url\" = ?, \"accent_color\" = ?, \"visibility_status\" = ?, \"allow_user_video_event_links\" = ?, \"allow_unslotted_posts\" = ?, \"allow_user_video_edits\" = ?, \"user_video_edit_permission_keys_json\" = ?, \"slot_type\" = ?, \"slot_visibility_mode\" = ?, \"start_time\" = ?, \"end_time\" = ?, \"entry_start_time\" = ?, \"entry_end_time\" = ?, \"updated_at\" = ?, \"max_slots_per_video\" = ?, \"max_slot_reservation_groups_per_xid\" = ?, \"slot_interval_minutes\" = ?, \"review_settings\" = ?, \"editable_fields\" = ?, \"repeat_rules\" = ?, \"slot_part_gap_minutes\" = ?, \"parts_json\" = ?, \"public_api_enabled\" = ? where (\"events\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"event_type\" = ? AND \"explanation\" IS NULL AND \"youtube_description_template\" IS NULL AND \"required_video_fields_json\" IS NULL AND \"icon_url\" IS NULL AND \"img_url\" IS NULL AND \"accent_color\" IS NULL AND \"visibility_status\" = ? AND \"allow_user_video_event_links\" = ? AND \"allow_unslotted_posts\" = ? AND \"allow_user_video_edits\" = ? AND \"user_video_edit_permission_keys_json\" IS NULL AND \"slot_type\" = ? AND \"slot_visibility_mode\" = ? AND \"start_time\" IS NULL AND \"end_time\" IS NULL AND \"entry_start_time\" IS NULL AND \"entry_end_time\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ? AND \"max_slots_per_video\" = ? AND \"max_slot_reservation_groups_per_xid\" = ? AND \"slot_interval_minutes\" IS NULL AND \"review_settings\" IS NULL AND \"editable_fields\" IS NULL AND \"repeat_rules\" IS NULL AND \"slot_part_gap_minutes\" = ? AND \"parts_json\" IS NULL AND \"public_api_enabled\" = ?)",
             "params": [
               "Event Private",
@@ -6080,6 +6136,13 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
+          {
             "sql": "update \"events\" set \"title\" = ?, \"event_type\" = ?, \"explanation\" = ?, \"youtube_description_template\" = ?, \"required_video_fields_json\" = ?, \"icon_url\" = ?, \"img_url\" = ?, \"accent_color\" = ?, \"visibility_status\" = ?, \"allow_user_video_event_links\" = ?, \"allow_unslotted_posts\" = ?, \"allow_user_video_edits\" = ?, \"user_video_edit_permission_keys_json\" = ?, \"slot_type\" = ?, \"slot_visibility_mode\" = ?, \"start_time\" = ?, \"end_time\" = ?, \"entry_start_time\" = ?, \"entry_end_time\" = ?, \"updated_at\" = ?, \"max_slots_per_video\" = ?, \"max_slot_reservation_groups_per_xid\" = ?, \"slot_interval_minutes\" = ?, \"review_settings\" = ?, \"editable_fields\" = ?, \"repeat_rules\" = ?, \"slot_part_gap_minutes\" = ?, \"parts_json\" = ?, \"public_api_enabled\" = ? where (\"events\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"event_type\" = ? AND \"explanation\" IS NULL AND \"youtube_description_template\" IS NULL AND \"required_video_fields_json\" IS NULL AND \"icon_url\" IS NULL AND \"img_url\" IS NULL AND \"accent_color\" IS NULL AND \"visibility_status\" = ? AND \"allow_user_video_event_links\" = ? AND \"allow_unslotted_posts\" = ? AND \"allow_user_video_edits\" = ? AND \"user_video_edit_permission_keys_json\" IS NULL AND \"slot_type\" = ? AND \"slot_visibility_mode\" = ? AND \"start_time\" IS NULL AND \"end_time\" IS NULL AND \"entry_start_time\" IS NULL AND \"entry_end_time\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ? AND \"max_slots_per_video\" = ? AND \"max_slot_reservation_groups_per_xid\" = ? AND \"slot_interval_minutes\" IS NULL AND \"review_settings\" IS NULL AND \"editable_fields\" IS NULL AND \"repeat_rules\" IS NULL AND \"slot_part_gap_minutes\" = ? AND \"parts_json\" IS NULL AND \"public_api_enabled\" = ?)",
             "params": [
               "Event One (old)",
@@ -6634,6 +6697,13 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
           {
             "sql": "update \"videos\" set \"primary_event_id\" = ?, \"creator_x_user_id\" = ?, \"submitted_by_user_id\" = ?, \"collaboration_type\" = ?, \"part\" = ?, \"source_type\" = ?, \"creator_display_name\" = ?, \"creator_display_name_yomi\" = ?, \"creator_icon_url\" = ?, \"creator_youtube_channel_url\" = ?, \"creator_profile_text\" = ?, \"creator_other_social_links\" = ?, \"title\" = ?, \"music\" = ?, \"credit\" = ?, \"music_reference_url\" = ?, \"closing_comment\" = ?, \"youtube_video_id\" = ?, \"intro_comment\" = ?, \"highlights\" = ?, \"production_story\" = ?, \"visibility_status\" = ?, \"scheduling_type\" = ?, \"scheduled_time\" = ?, \"app_like_count\" = ?, \"score\" = ?, \"score_updated_at\" = ?, \"updated_at\" = ? where (\"videos\".\"id\" = ? and \"id\" = ? AND \"primary_event_id\" = ? AND \"creator_x_user_id\" = ? AND \"submitted_by_user_id\" = ? AND \"collaboration_type\" = ? AND \"part\" IS NULL AND \"source_type\" = ? AND \"creator_display_name\" = ? AND \"creator_display_name_yomi\" IS NULL AND \"creator_icon_url\" IS NULL AND \"creator_youtube_channel_url\" IS NULL AND \"creator_profile_text\" IS NULL AND \"creator_other_social_links\" IS NULL AND \"title\" = ? AND \"music\" IS NULL AND \"credit\" IS NULL AND \"music_reference_url\" IS NULL AND \"closing_comment\" IS NULL AND \"youtube_video_id\" = ? AND \"intro_comment\" IS NULL AND \"highlights\" IS NULL AND \"production_story\" IS NULL AND \"visibility_status\" = ? AND \"scheduling_type\" = ? AND \"scheduled_time\" IS NULL AND \"app_like_count\" = ? AND \"score\" = ? AND \"score_updated_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
@@ -7507,6 +7577,13 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
+          {
             "sql": "update \"videos\" set \"primary_event_id\" = ?, \"creator_x_user_id\" = ?, \"submitted_by_user_id\" = ?, \"collaboration_type\" = ?, \"part\" = ?, \"source_type\" = ?, \"creator_display_name\" = ?, \"creator_display_name_yomi\" = ?, \"creator_icon_url\" = ?, \"creator_youtube_channel_url\" = ?, \"creator_profile_text\" = ?, \"creator_other_social_links\" = ?, \"title\" = ?, \"music\" = ?, \"credit\" = ?, \"music_reference_url\" = ?, \"closing_comment\" = ?, \"youtube_video_id\" = ?, \"intro_comment\" = ?, \"highlights\" = ?, \"production_story\" = ?, \"visibility_status\" = ?, \"scheduling_type\" = ?, \"scheduled_time\" = ?, \"app_like_count\" = ?, \"score\" = ?, \"score_updated_at\" = ?, \"updated_at\" = ? where (\"videos\".\"id\" = ? and \"id\" = ? AND \"primary_event_id\" = ? AND \"creator_x_user_id\" = ? AND \"submitted_by_user_id\" = ? AND \"collaboration_type\" = ? AND \"part\" IS NULL AND \"source_type\" = ? AND \"creator_display_name\" = ? AND \"creator_display_name_yomi\" IS NULL AND \"creator_icon_url\" IS NULL AND \"creator_youtube_channel_url\" IS NULL AND \"creator_profile_text\" IS NULL AND \"creator_other_social_links\" IS NULL AND \"title\" = ? AND \"music\" IS NULL AND \"credit\" IS NULL AND \"music_reference_url\" IS NULL AND \"closing_comment\" IS NULL AND \"youtube_video_id\" = ? AND \"intro_comment\" IS NULL AND \"highlights\" IS NULL AND \"production_story\" IS NULL AND \"visibility_status\" = ? AND \"scheduling_type\" = ? AND \"scheduled_time\" IS NULL AND \"app_like_count\" = ? AND \"score\" = ? AND \"score_updated_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
               "evt-1",
@@ -8335,6 +8412,13 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
+          {
             "sql": "update \"videos\" set \"submitted_by_user_id\" = ?, \"collaboration_type\" = ?, \"part\" = ?, \"creator_display_name\" = ?, \"creator_display_name_yomi\" = ?, \"creator_icon_url\" = ?, \"creator_youtube_channel_url\" = ?, \"creator_profile_text\" = ?, \"creator_other_social_links\" = ?, \"title\" = ?, \"music\" = ?, \"credit\" = ?, \"music_reference_url\" = ?, \"closing_comment\" = ?, \"intro_comment\" = ?, \"highlights\" = ?, \"production_story\" = ?, \"visibility_status\" = ?, \"scheduling_type\" = ?, \"scheduled_time\" = ?, \"app_like_count\" = ?, \"score\" = ?, \"score_updated_at\" = ?, \"updated_at\" = ? where (\"videos\".\"id\" = ? and \"id\" = ? AND \"primary_event_id\" = ? AND \"creator_x_user_id\" = ? AND \"submitted_by_user_id\" = ? AND \"collaboration_type\" = ? AND \"part\" IS NULL AND \"source_type\" = ? AND \"creator_display_name\" = ? AND \"creator_display_name_yomi\" IS NULL AND \"creator_icon_url\" IS NULL AND \"creator_youtube_channel_url\" IS NULL AND \"creator_profile_text\" IS NULL AND \"creator_other_social_links\" IS NULL AND \"title\" = ? AND \"music\" IS NULL AND \"credit\" IS NULL AND \"music_reference_url\" IS NULL AND \"closing_comment\" IS NULL AND \"youtube_video_id\" = ? AND \"intro_comment\" IS NULL AND \"highlights\" IS NULL AND \"production_story\" IS NULL AND \"visibility_status\" = ? AND \"scheduling_type\" = ? AND \"scheduled_time\" IS NULL AND \"app_like_count\" = ? AND \"score\" = ? AND \"score_updated_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
               "u-recipient",
@@ -9154,6 +9238,13 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
           {
             "sql": "update \"videos\" set \"primary_event_id\" = ?, \"creator_x_user_id\" = ?, \"submitted_by_user_id\" = ?, \"collaboration_type\" = ?, \"part\" = ?, \"source_type\" = ?, \"creator_display_name\" = ?, \"creator_display_name_yomi\" = ?, \"creator_icon_url\" = ?, \"creator_youtube_channel_url\" = ?, \"creator_profile_text\" = ?, \"creator_other_social_links\" = ?, \"title\" = ?, \"music\" = ?, \"credit\" = ?, \"music_reference_url\" = ?, \"closing_comment\" = ?, \"youtube_video_id\" = ?, \"intro_comment\" = ?, \"highlights\" = ?, \"production_story\" = ?, \"visibility_status\" = ?, \"scheduling_type\" = ?, \"scheduled_time\" = ?, \"app_like_count\" = ?, \"score\" = ?, \"score_updated_at\" = ?, \"updated_at\" = ? where (\"videos\".\"id\" = ? and \"id\" = ? AND \"primary_event_id\" = ? AND \"creator_x_user_id\" = ? AND \"submitted_by_user_id\" = ? AND \"collaboration_type\" = ? AND \"part\" IS NULL AND \"source_type\" = ? AND \"creator_display_name\" = ? AND \"creator_display_name_yomi\" IS NULL AND \"creator_icon_url\" IS NULL AND \"creator_youtube_channel_url\" IS NULL AND \"creator_profile_text\" IS NULL AND \"creator_other_social_links\" IS NULL AND \"title\" = ? AND \"music\" IS NULL AND \"credit\" IS NULL AND \"music_reference_url\" IS NULL AND \"closing_comment\" IS NULL AND \"youtube_video_id\" = ? AND \"intro_comment\" IS NULL AND \"highlights\" IS NULL AND \"production_story\" IS NULL AND \"visibility_status\" = ? AND \"scheduling_type\" = ? AND \"scheduled_time\" IS NULL AND \"app_like_count\" = ? AND \"score\" = ? AND \"score_updated_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
@@ -10478,6 +10569,13 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
+          {
             "sql": "update \"events\" set \"title\" = ?, \"event_type\" = ?, \"explanation\" = ?, \"youtube_description_template\" = ?, \"required_video_fields_json\" = ?, \"icon_url\" = ?, \"img_url\" = ?, \"accent_color\" = ?, \"visibility_status\" = ?, \"allow_user_video_event_links\" = ?, \"allow_unslotted_posts\" = ?, \"allow_user_video_edits\" = ?, \"user_video_edit_permission_keys_json\" = ?, \"slot_type\" = ?, \"slot_visibility_mode\" = ?, \"start_time\" = ?, \"end_time\" = ?, \"entry_start_time\" = ?, \"entry_end_time\" = ?, \"updated_at\" = ?, \"max_slots_per_video\" = ?, \"max_slot_reservation_groups_per_xid\" = ?, \"slot_interval_minutes\" = ?, \"review_settings\" = ?, \"editable_fields\" = ?, \"repeat_rules\" = ?, \"slot_part_gap_minutes\" = ?, \"parts_json\" = ?, \"public_api_enabled\" = ? where (\"events\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"event_type\" = ? AND \"explanation\" IS NULL AND \"youtube_description_template\" IS NULL AND \"required_video_fields_json\" IS NULL AND \"icon_url\" IS NULL AND \"img_url\" IS NULL AND \"accent_color\" IS NULL AND \"visibility_status\" = ? AND \"allow_user_video_event_links\" = ? AND \"allow_unslotted_posts\" = ? AND \"allow_user_video_edits\" = ? AND \"user_video_edit_permission_keys_json\" IS NULL AND \"slot_type\" = ? AND \"slot_visibility_mode\" = ? AND \"start_time\" IS NULL AND \"end_time\" IS NULL AND \"entry_start_time\" IS NULL AND \"entry_end_time\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ? AND \"max_slots_per_video\" = ? AND \"max_slot_reservation_groups_per_xid\" = ? AND \"slot_interval_minutes\" IS NULL AND \"review_settings\" IS NULL AND \"editable_fields\" IS NULL AND \"repeat_rules\" IS NULL AND \"slot_part_gap_minutes\" = ? AND \"parts_json\" IS NULL AND \"public_api_enabled\" = ?)",
             "params": [
               "Event One",
@@ -10916,6 +11014,13 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
           {
             "sql": "update \"videos\" set \"primary_event_id\" = ?, \"creator_x_user_id\" = ?, \"submitted_by_user_id\" = ?, \"collaboration_type\" = ?, \"part\" = ?, \"source_type\" = ?, \"creator_display_name\" = ?, \"creator_display_name_yomi\" = ?, \"creator_icon_url\" = ?, \"creator_youtube_channel_url\" = ?, \"creator_profile_text\" = ?, \"creator_other_social_links\" = ?, \"title\" = ?, \"music\" = ?, \"credit\" = ?, \"music_reference_url\" = ?, \"closing_comment\" = ?, \"youtube_video_id\" = ?, \"intro_comment\" = ?, \"highlights\" = ?, \"production_story\" = ?, \"visibility_status\" = ?, \"scheduling_type\" = ?, \"scheduled_time\" = ?, \"app_like_count\" = ?, \"score\" = ?, \"score_updated_at\" = ?, \"updated_at\" = ? where (\"videos\".\"id\" = ? and \"id\" = ? AND \"primary_event_id\" = ? AND \"creator_x_user_id\" = ? AND \"submitted_by_user_id\" = ? AND \"collaboration_type\" = ? AND \"part\" IS NULL AND \"source_type\" = ? AND \"creator_display_name\" = ? AND \"creator_display_name_yomi\" IS NULL AND \"creator_icon_url\" IS NULL AND \"creator_youtube_channel_url\" IS NULL AND \"creator_profile_text\" IS NULL AND \"creator_other_social_links\" IS NULL AND \"title\" = ? AND \"music\" IS NULL AND \"credit\" IS NULL AND \"music_reference_url\" IS NULL AND \"closing_comment\" IS NULL AND \"youtube_video_id\" = ? AND \"intro_comment\" IS NULL AND \"highlights\" IS NULL AND \"production_story\" IS NULL AND \"visibility_status\" = ? AND \"scheduling_type\" = ? AND \"scheduled_time\" IS NULL AND \"app_like_count\" = ? AND \"score\" = ? AND \"score_updated_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
@@ -11386,6 +11491,13 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
+          {
             "sql": "update \"events\" set \"title\" = ?, \"event_type\" = ?, \"explanation\" = ?, \"youtube_description_template\" = ?, \"required_video_fields_json\" = ?, \"icon_url\" = ?, \"img_url\" = ?, \"accent_color\" = ?, \"visibility_status\" = ?, \"allow_user_video_event_links\" = ?, \"allow_unslotted_posts\" = ?, \"allow_user_video_edits\" = ?, \"user_video_edit_permission_keys_json\" = ?, \"slot_type\" = ?, \"slot_visibility_mode\" = ?, \"start_time\" = ?, \"end_time\" = ?, \"entry_start_time\" = ?, \"entry_end_time\" = ?, \"updated_at\" = ?, \"max_slots_per_video\" = ?, \"max_slot_reservation_groups_per_xid\" = ?, \"slot_interval_minutes\" = ?, \"review_settings\" = ?, \"editable_fields\" = ?, \"repeat_rules\" = ?, \"slot_part_gap_minutes\" = ?, \"parts_json\" = ?, \"public_api_enabled\" = ? where (\"events\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"event_type\" = ? AND \"explanation\" IS NULL AND \"youtube_description_template\" IS NULL AND \"required_video_fields_json\" IS NULL AND \"icon_url\" IS NULL AND \"img_url\" IS NULL AND \"accent_color\" IS NULL AND \"visibility_status\" = ? AND \"allow_user_video_event_links\" = ? AND \"allow_unslotted_posts\" = ? AND \"allow_user_video_edits\" = ? AND \"user_video_edit_permission_keys_json\" IS NULL AND \"slot_type\" = ? AND \"slot_visibility_mode\" = ? AND \"start_time\" IS NULL AND \"end_time\" IS NULL AND \"entry_start_time\" IS NULL AND \"entry_end_time\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ? AND \"max_slots_per_video\" = ? AND \"max_slot_reservation_groups_per_xid\" = ? AND \"slot_interval_minutes\" IS NULL AND \"review_settings\" IS NULL AND \"editable_fields\" IS NULL AND \"repeat_rules\" IS NULL AND \"slot_part_gap_minutes\" = ? AND \"parts_json\" IS NULL AND \"public_api_enabled\" = ?)",
             "params": [
               "Event One",
@@ -11783,6 +11895,13 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
+          {
             "sql": "update \"announcements\" set \"title\" = ?, \"body\" = ?, \"severity\" = ?, \"is_published\" = ?, \"publish_at\" = ?, \"expire_at\" = ?, \"target_audience\" = ?, \"created_by_user_id\" = ?, \"updated_at\" = ? where (\"announcements\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"body\" = ? AND \"severity\" = ? AND \"is_published\" = ? AND \"publish_at\" IS NULL AND \"expire_at\" IS NULL AND \"target_audience\" = ? AND \"created_by_user_id\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
               "Old title",
@@ -12108,6 +12227,13 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
           {
             "sql": "update \"events\" set \"title\" = ?, \"event_type\" = ?, \"explanation\" = ?, \"youtube_description_template\" = ?, \"required_video_fields_json\" = ?, \"icon_url\" = ?, \"img_url\" = ?, \"accent_color\" = ?, \"visibility_status\" = ?, \"allow_user_video_event_links\" = ?, \"allow_unslotted_posts\" = ?, \"allow_user_video_edits\" = ?, \"user_video_edit_permission_keys_json\" = ?, \"slot_type\" = ?, \"slot_visibility_mode\" = ?, \"start_time\" = ?, \"end_time\" = ?, \"entry_start_time\" = ?, \"entry_end_time\" = ?, \"updated_at\" = ?, \"max_slots_per_video\" = ?, \"max_slot_reservation_groups_per_xid\" = ?, \"slot_interval_minutes\" = ?, \"review_settings\" = ?, \"editable_fields\" = ?, \"repeat_rules\" = ?, \"slot_part_gap_minutes\" = ?, \"parts_json\" = ?, \"public_api_enabled\" = ? where (\"events\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"event_type\" = ? AND \"explanation\" IS NULL AND \"youtube_description_template\" IS NULL AND \"required_video_fields_json\" IS NULL AND \"icon_url\" IS NULL AND \"img_url\" IS NULL AND \"accent_color\" IS NULL AND \"visibility_status\" = ? AND \"allow_user_video_event_links\" = ? AND \"allow_unslotted_posts\" = ? AND \"allow_user_video_edits\" = ? AND \"user_video_edit_permission_keys_json\" IS NULL AND \"slot_type\" = ? AND \"slot_visibility_mode\" = ? AND \"start_time\" IS NULL AND \"end_time\" IS NULL AND \"entry_start_time\" IS NULL AND \"entry_end_time\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ? AND \"max_slots_per_video\" = ? AND \"max_slot_reservation_groups_per_xid\" = ? AND \"slot_interval_minutes\" IS NULL AND \"review_settings\" IS NULL AND \"editable_fields\" IS NULL AND \"repeat_rules\" IS NULL AND \"slot_part_gap_minutes\" = ? AND \"parts_json\" IS NULL AND \"public_api_enabled\" = ?)",
             "params": [
@@ -12806,6 +12932,13 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor",
+              "admin"
+            ]
+          },
           {
             "sql": "update \"events\" set \"title\" = ?, \"event_type\" = ?, \"explanation\" = ?, \"youtube_description_template\" = ?, \"required_video_fields_json\" = ?, \"icon_url\" = ?, \"img_url\" = ?, \"accent_color\" = ?, \"visibility_status\" = ?, \"allow_user_video_event_links\" = ?, \"allow_unslotted_posts\" = ?, \"allow_user_video_edits\" = ?, \"user_video_edit_permission_keys_json\" = ?, \"slot_type\" = ?, \"slot_visibility_mode\" = ?, \"start_time\" = ?, \"end_time\" = ?, \"entry_start_time\" = ?, \"entry_end_time\" = ?, \"updated_at\" = ?, \"max_slots_per_video\" = ?, \"max_slot_reservation_groups_per_xid\" = ?, \"slot_interval_minutes\" = ?, \"review_settings\" = ?, \"editable_fields\" = ?, \"repeat_rules\" = ?, \"slot_part_gap_minutes\" = ?, \"parts_json\" = ?, \"public_api_enabled\" = ? where (\"events\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"event_type\" = ? AND \"explanation\" IS NULL AND \"youtube_description_template\" IS NULL AND \"required_video_fields_json\" IS NULL AND \"icon_url\" IS NULL AND \"img_url\" IS NULL AND \"accent_color\" IS NULL AND \"visibility_status\" = ? AND \"allow_user_video_event_links\" = ? AND \"allow_unslotted_posts\" = ? AND \"allow_user_video_edits\" = ? AND \"user_video_edit_permission_keys_json\" IS NULL AND \"slot_type\" = ? AND \"slot_visibility_mode\" = ? AND \"start_time\" IS NULL AND \"end_time\" IS NULL AND \"entry_start_time\" IS NULL AND \"entry_end_time\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ? AND \"max_slots_per_video\" = ? AND \"max_slot_reservation_groups_per_xid\" = ? AND \"slot_interval_minutes\" IS NULL AND \"review_settings\" IS NULL AND \"editable_fields\" IS NULL AND \"repeat_rules\" IS NULL AND \"slot_part_gap_minutes\" = ? AND \"parts_json\" IS NULL AND \"public_api_enabled\" = ?)",
             "params": [
