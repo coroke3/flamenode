@@ -1181,8 +1181,8 @@ test("MIG-0733: diff displays field labels, added/removed/changed and malformed 
   }));
   assert.match(html,/作品タイトル/);assert.match(html,/変更/);
   assert.match(html,/old/);assert.match(html,/new/);
-  assert.match(html,/<code style="white-space:pre-wrap;word-break:break-all">old<\\/code>/,"before diff values wrap like CURRENT");
-  assert.match(html,/<code style="white-space:pre-wrap;word-break:break-all">new<\\/code>/,"after diff values wrap like CURRENT");
+  assert.ok(html.includes('<code style="white-space:pre-wrap;word-break:break-all">old</code>'),"before diff values wrap like CURRENT");
+  assert.ok(html.includes('<code style="white-space:pre-wrap;word-break:break-all">new</code>'),"after diff values wrap like CURRENT");
   const important=renderToStaticMarkup(React.createElement(AuditDiffGrid,{
     before:'{"visibility_status":"private"}',after:'{"visibility_status":"public"}',
   }));
