@@ -831,21 +831,24 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     const pending = Symbol("pending");
     const cases = [
       [200, {"content-range": "bytes 0-9/100"}, false],
+      [200, {"content-range": ""}, false],
       [201, {}, false], [202, {}, false], [203, {}, false],
-      [206, {"content-range": "bytes 0-9/100"}, false], [226, {}, false],
+      [206, {}, false], [206, {"content-range": "bytes 0-9/100"}, false],
+      [207, {}, false], [208, {}, false], [226, {}, false],
       [200, {}, true], [404, {}, true], [204, {}, false], [205, {}, false],
     ];
     for (const fixedEventsIndex of [false, true]) {
       for (const [status, headers, redirected] of cases) {
         for (const rejectCancel of [false, true]) {
-          let settle, cancels = 0, calls = 0;
+          let settle, cancels = 0, calls = 0, pulls = 0;
           const cancellation = new Promise((resolve, reject) => { settle = rejectCancel ? reject : resolve; });
           const noBody = status === 204 || status === 205;
           let streamController;
           const body = noBody ? null : new ReadableStream({
             start(controller) { streamController = controller; controller.enqueue(payload); },
+            pull() { pulls++; },
             cancel() { cancels++; return cancellation; },
-          });
+          }, {highWaterMark: 0});
           const response = new Response(body, {status, headers});
           if (redirected) Object.defineProperty(response, "redirected", {value: true});
           const reader = MIGRATED.openD1HttpReader({
@@ -864,6 +867,7 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
             const observed = await Promise.race([result, new Promise(resolve => setImmediate(() => resolve(pending)))]);
             assert.deepEqual(observed, {error: `D1 API query failed (status=${status}, incomplete or redirected response)`});
             assert.equal(cancels, noBody ? 0 : 1);
+            assert.equal(pulls, 0, "rejected receipts must not request body chunks");
             assert.equal(body?.locked ?? false, false);
             assert.equal(reader.statements(), 1);
             assert.equal(calls, 1);
