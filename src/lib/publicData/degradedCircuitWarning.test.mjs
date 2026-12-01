@@ -1168,8 +1168,10 @@ function registerTests(test, equal, runtime) {
         await f.miss(f.now());
         for (let i=0;i<postMissHits;i++) await f.hit();
         pause.resume(); await closing;
-        equal(f.values.has(f.openKey), postMissHits < 3);
-        equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length, postMissHits === 3 ? 1 : 0);
+        // The miss invalidates the in-flight GET receipt before DELETE is issued.
+        // All post-miss hits remain earned, but a later request must re-probe.
+        equal(f.values.has(f.openKey), true);
+        equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length, 0);
         if (postMissHits < 3) {
           for (let i=postMissHits;i<3;i++) await f.hit();
         }
@@ -1204,12 +1206,15 @@ function registerTests(test, equal, runtime) {
           for (let i = 0; i < freshHits; i++) await f.hit();
           equal(f.values.get(f.openKey), "1");
           paused.resume(); await closing;
-          const stillOpen = outcome !== "acknowledged" && freshHits < 3;
+          // A failed-before-mutation DELETE leaves OPEN in place until the
+          // per-key slot is available for the later request's retry.
+          const stillOpen = outcome !== "acknowledged" &&
+            (freshHits < 3 || (outcome === "open-delete-before" && freshHits === 3));
           const deletes = () => f.writes.filter(x => x[0] === "delete" && x[1] === f.openKey).length;
           equal(f.snapshot().open, stillOpen);
           equal(f.snapshot().closeInFlight, false);
           equal(f.values.has(f.openKey), stillOpen && outcome === "open-delete-before");
-          equal(deletes(), outcome === "open-delete-before" && freshHits === 3 ? 2 : 1);
+          equal(deletes(), 1);
           if (stillOpen) {
             for (let i = freshHits; i < 3; i++) {
               equal(f.snapshot().open, true);
@@ -1573,7 +1578,10 @@ function registerKnownMarkerDeadlineTests(test, equal, runtime) {
           f.tick(delta + 1);
           f.replaceRemoteMarker(true);
           await f.hit();
-          const closes = path === "put" || delta < 0;
+          // A positive GET preserves the old deadline; the probe itself may
+          // cross that deadline. A PUT at age=89s still needs the full 1s
+          // write slot, so it cannot close at deadline-1ms.
+          const closes = path === "put" && (age < 89000 || delta >= 0);
           equal(openDeletes(f), closes ? 1 : 0);
           equal(f.values.has(f.openKey), !closes);
           equal(f.rateViolations.length, 0);
