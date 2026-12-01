@@ -1010,6 +1010,10 @@ if (runUnderRootTsx(import.meta.url)) {
       ["ordinary", ["{}", "日本語", "🙂"]],
       ["wide first", ["a".repeat(180_000), "{}"]],
       ["wide second", ["{}", "a".repeat(60_000), "{}"]],
+      ["wide last_error", ["{}", { payloadText: "{}", errorText: "e".repeat(180_000) }, "{}"]],
+      ["wide joined name", ["{}", { payloadText: "{}", recipientName: "n".repeat(180_000) }, "{}"]],
+      ["combined text", [{ payloadText: "a".repeat(30_000), errorText: "e".repeat(30_000) }, "{}"]],
+      ["wide escaped text", ["{}", { payloadText: "{}", errorText: "\u0001".repeat(12_000) }, "{}"]],
       ["cumulative", Array(20).fill("a".repeat(3000))],
       ["Japanese", Array(12).fill("界".repeat(1800))],
       ["emoji", Array(14).fill("🙂".repeat(1000))],
@@ -1029,6 +1033,12 @@ if (runUnderRootTsx(import.meta.url)) {
           notif(id,"video_bulk","sent",{at:T0+10000+values.length-i,event:"ev5",recipient:i%2?"u_alice":null});
           if (value && typeof value === "object" && value.rawText instanceof Buffer) {
             sqlite.prepare("UPDATE notification_outbox SET payload_json=CAST(? AS TEXT) WHERE id=?").run(value.rawText,id);
+          } else if (value && typeof value === "object" && typeof value.payloadText === "string") {
+            sqlite.prepare("UPDATE notification_outbox SET payload_json=?, last_error=? WHERE id=?")
+              .run(value.payloadText,value.errorText ?? null,id);
+            if (typeof value.recipientName === "string") {
+              sqlite.prepare('UPDATE "user" SET name=? WHERE id=?').run(value.recipientName,"u_alice");
+            }
           } else {
             sqlite.prepare("UPDATE notification_outbox SET payload_json=? WHERE id=?").run(value,id);
           }
@@ -1062,7 +1072,19 @@ if (runUnderRootTsx(import.meta.url)) {
           };
           return stmt;
         };
-        const res=await get("/ops/notifications?"+new URLSearchParams(sp),{d1});
+        const stringify = JSON.stringify;
+        let oversizedWholeRows = 0;
+        let res;
+        JSON.stringify = function (value, ...args) {
+          const wire = stringify(value, ...args);
+          if (typeof value?.id === "string" && value.id.startsWith("prefix-probe-")
+            && Object.hasOwn(value, "recipient") && typeof wire === "string"
+            && Buffer.byteLength(wire,"utf8") > cap) oversizedWholeRows++;
+          return wire;
+        };
+        try { res=await get("/ops/notifications?"+new URLSearchParams(sp),{d1}); }
+        finally { JSON.stringify=stringify; }
+        if (label !== "BLOB") assert.equal(oversizedWholeRows,0,label+": no oversized complete string row serialization");
         assert.deepEqual(res.body,{...reference,rows:expected,truncated},label);
         assert.equal(res.stats.statements,3,label);
         assert.equal(res.stats.writes,0,label);
@@ -1083,6 +1105,11 @@ if (runUnderRootTsx(import.meta.url)) {
         if(label==="wide second"){
           assert.equal(receipts[0].length,2,label);
           assert.equal(excluded.length,1,label);
+        }
+        if(["wide last_error","wide joined name","combined text","wide escaped text"].includes(label)){
+          assert.equal(excluded.length,0,label+": payload-only SQL lower bound must not mask the row");
+          assert.equal(res.body.truncated,true,label);
+          assert.equal(res.body.rows.length,label==="combined text"?0:1,label);
         }
         if(label==="cumulative"){
           assert.equal(receipts[0].length,17,label);

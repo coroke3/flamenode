@@ -316,8 +316,20 @@ adminOpsRoutes.get("/notifications", async (c) => {
               }
             : null,
       };
+      const remaining = MAX_OPS_LIST_BYTES - used;
+      // A JSON object's serialized size is at least its braces plus the escaped
+      // content of its string fields. Reject that lower bound before serializing
+      // a potentially huge joined row (including decoded legacy TEXT).
+      // Non-string provider values still use the exact existing DTO sizing.
+      const strings = [...Object.values(rest), ...Object.values(entry.recipient ?? {})]
+        .filter((value): value is string => typeof value === "string");
+      const textUnits = strings.reduce((sum, value) => sum + value.length, 0);
+      if (textUnits * 6 > remaining && !boundedDiagnosticStringsFit({}, strings, remaining)) {
+        truncated = true;
+        break;
+      }
       const size = utf8Size(entry);
-      if (used + size > MAX_OPS_LIST_BYTES) {
+      if (size > remaining) {
         truncated = true;
         break;
       }
