@@ -16,6 +16,23 @@ import {
 import { makeCheck, type IntegrityCheckResult, type IntegrityIssue } from "./integrityChecks.ts";
 
 const DISPLAY_LIMIT = 50;
+const CUSTOM_JSON_MAX_ROWS = 100;
+const CUSTOM_JSON_MAX_TRANSFER_BYTES = 48 * 1024;
+const CUSTOM_JSON_ROW_ENVELOPE_BYTES = 256;
+const CUSTOM_JSON_HEADER_ENVELOPE_BYTES = 1024;
+
+export class IntegrityCheckUnavailableError extends Error {
+  constructor() { super("integrity_check_unavailable"); this.name = "IntegrityCheckUnavailableError"; }
+}
+
+function decodeCustomTextHex(value: unknown): string {
+  if (typeof value !== "string" || value.length > CUSTOM_JSON_MAX_TRANSFER_BYTES ||
+      value.length % 2 !== 0 || !/^(?:[0-9a-f]{2})*$/i.test(value)) throw new IntegrityCheckUnavailableError();
+  const bytes = new Uint8Array(value.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) bytes[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16);
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
+  catch { throw new IntegrityCheckUnavailableError(); }
+}
 
 function text(value: unknown): string {
   return value == null ? "" : String(value);
@@ -67,7 +84,7 @@ export async function buildPermissionIntegrityChecks(
     managerResolved.has(key),
   );
 
-  const [sqlChecks, duplicateX, staffRows] = await Promise.all([
+  const [sqlChecks, duplicateX, staffRowsRaw] = await Promise.all([
     Promise.all([
       (!selectedId || selectedId === "staff_missing_subject_ids") ? makeCheck({
         db,
@@ -149,10 +166,10 @@ export async function buildPermissionIntegrityChecks(
       .groupBy(sql`event_id`, sql`x_user_id`)
       .having(sql`COUNT(*) > 1`)
       .limit(DISPLAY_LIMIT) : Promise.resolve([]),
-    // The custom JSON diagnostic deliberately retains the canonical JS parser
-    // until its alias/depth/NUL data policy is settled. Its legacy 500-row
-    // input cap remains an explicit S2 blocker, not an accepted bound.
-    (!selectedId || selectedId === "staff_custom_json_invalid") ? db
+    // The no-selection compatibility helper retains CURRENT's mixed prefix.
+    // The per-ID custom API filters in SQL and returns only a complete bounded
+    // ASCII-hex receipt; overflow never becomes a partial clean result.
+    (!selectedId) ? db
       .select({
         id: sql<string>`id`,
         event_id: sql<string>`event_id`,
@@ -162,8 +179,79 @@ export async function buildPermissionIntegrityChecks(
       })
       .from(sql`event_staff`)
       .where(sql`permission_preset IN ('owner', 'manager', 'custom')`)
-      .limit(500) : Promise.resolve([]),
+      .limit(500)
+      : selectedId === "staff_custom_json_invalid" ? (() => {
+        const rowBytes = sql<number>`COALESCE(length(CAST(id AS BLOB)), 0)
+          + COALESCE(length(CAST(event_id AS BLOB)), 0)
+          + COALESCE(length(CAST(x_user_id AS BLOB)), 0)
+          + COALESCE(length(CAST(custom_permission_keys_json AS BLOB)), 0)`;
+        const textSafe = sql<number>`CASE WHEN
+          typeof(id) = 'text' AND instr(CAST(id AS BLOB), X'00') = 0
+          AND typeof(event_id) = 'text' AND instr(CAST(event_id AS BLOB), X'00') = 0
+          AND typeof(x_user_id) = 'text' AND instr(CAST(x_user_id AS BLOB), X'00') = 0
+          AND (custom_permission_keys_json IS NULL OR
+            (typeof(custom_permission_keys_json) = 'text'
+              AND instr(CAST(custom_permission_keys_json AS BLOB), X'00') = 0))
+          THEN 1 ELSE 0 END`;
+        const totalCount = sql<number>`COUNT(*) OVER()`;
+        const totalRawBytes = sql<number>`SUM(${rowBytes}) OVER()`;
+        // Hex fields are ASCII; reserve their exact 2x raw bytes plus a
+        // conservative fixed JSON envelope before transferring any payload.
+        const complete = sql<number>`CASE WHEN
+          ${totalCount} <= ${CUSTOM_JSON_MAX_ROWS}
+          AND (2 * ${totalRawBytes}
+            + ${CUSTOM_JSON_ROW_ENVELOPE_BYTES} * ${totalCount}
+            + ${CUSTOM_JSON_HEADER_ENVELOPE_BYTES}) <= ${CUSTOM_JSON_MAX_TRANSFER_BYTES}
+          AND MIN(${textSafe}) OVER() = 1
+          THEN 1 ELSE 0 END`;
+        return db.select({
+          complete,
+          total_count: sql<number>`CASE WHEN ${totalCount} > ${CUSTOM_JSON_MAX_ROWS}
+            THEN ${CUSTOM_JSON_MAX_ROWS + 1} ELSE ${totalCount} END`,
+          total_raw_bytes: sql<number>`CASE WHEN ${totalRawBytes} > ${CUSTOM_JSON_MAX_TRANSFER_BYTES}
+            THEN ${CUSTOM_JSON_MAX_TRANSFER_BYTES + 1} ELSE ${totalRawBytes} END`,
+          id_hex: sql<string | null>`CASE WHEN ${complete} = 1 THEN hex(CAST(id AS BLOB)) ELSE NULL END`,
+          event_id_hex: sql<string | null>`CASE WHEN ${complete} = 1 THEN hex(CAST(event_id AS BLOB)) ELSE NULL END`,
+          x_user_id_hex: sql<string | null>`CASE WHEN ${complete} = 1 THEN hex(CAST(x_user_id AS BLOB)) ELSE NULL END`,
+          custom_permission_keys_json_hex: sql<string | null>`CASE WHEN ${complete} = 1
+            AND custom_permission_keys_json IS NOT NULL
+            THEN hex(CAST(custom_permission_keys_json AS BLOB)) ELSE NULL END`,
+        })
+          .from(sql`event_staff`)
+          .where(sql`permission_preset = 'custom'`)
+          .limit(CUSTOM_JSON_MAX_ROWS);
+      })() : Promise.resolve([]),
   ]);
+  type CustomJsonReceipt = {
+    complete: number; total_count: number; total_raw_bytes: number;
+    id_hex: string | null; event_id_hex: string | null; x_user_id_hex: string | null;
+    custom_permission_keys_json_hex: string | null;
+  };
+  type StaffDiagnosticRow = {
+    id: string; event_id: string; x_user_id: string;
+    permission_preset: EventStaffPreset; custom_permission_keys_json: string | null;
+  };
+  const staffRows: StaffDiagnosticRow[] = selectedId === "staff_custom_json_invalid"
+    ? (() => {
+      const rows = staffRowsRaw as unknown as CustomJsonReceipt[];
+      if (rows.length > CUSTOM_JSON_MAX_ROWS || (rows.length > 0 && (
+        Number(rows[0]!.total_count) !== rows.length ||
+        rows.some((row) => Number(row.complete) !== 1 ||
+          Number(row.total_count) !== rows.length ||
+          Number(row.total_raw_bytes) < 0 ||
+          Number(row.total_raw_bytes) > CUSTOM_JSON_MAX_TRANSFER_BYTES)
+      ))) throw new IntegrityCheckUnavailableError();
+      return rows.map((row) => ({
+        id: decodeCustomTextHex(row.id_hex),
+        event_id: decodeCustomTextHex(row.event_id_hex),
+        x_user_id: decodeCustomTextHex(row.x_user_id_hex),
+        permission_preset: "custom",
+        custom_permission_keys_json: row.custom_permission_keys_json_hex === null
+          ? null : decodeCustomTextHex(row.custom_permission_keys_json_hex),
+      }));
+    })()
+    : staffRowsRaw as unknown as StaffDiagnosticRow[];
+
   // Keep the established three-result compatibility Promise.all shape used by the
   // CURRENT optimization contract. Selected preset reads remain one D1 statement.
   const [ownerRows, managerRows] = await Promise.all([
@@ -212,9 +300,8 @@ export async function buildPermissionIntegrityChecks(
   let managerCount = Number(managerRows[0]?.total_count ?? 0);
   let invalidCustomCount = 0;
 
-  // Per-ID custom JSON uses the canonical JS resolver. SQL retains CURRENT's
-  // mixed owner/manager/custom prefix but returns JSON only for custom rows;
-  // the loop skips unrelated presets before parsing. The no-selection path is unchanged.
+  // The per-ID custom set is complete and strictly decoded before the canonical
+  // JS parser runs; no mixed-prefix or provider-replacement ambiguity remains.
   const selectedPreset = selectedId === "staff_custom_json_invalid" ? "custom" : null;
   for (const row of staffRows) {
     const preset = text(row.permission_preset) as EventStaffPreset;

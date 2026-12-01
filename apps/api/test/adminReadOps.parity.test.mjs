@@ -3802,112 +3802,103 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("MIG-0626 U05: selected staff preset diagnostics use bounded preset-specific reads", async () => {
+  test("MIG-0626 U05: selected custom diagnostics use a complete <=100-row hex receipt", async () => {
     const { buildPermissionIntegrityChecks } = await import("@flamenode/server-core/admin/permissionIntegrityChecks");
-    let jsonAccesses = 0;
-    let queries = 0;
-    let orderedQueries = 0;
-    const customRows = [
-      { id: "owner", event_id: "ev1", x_user_id: "owner-x", permission_preset: "owner",
-        get custom_permission_keys_json() { throw new Error("owner JSON must not be accessed"); } },
-      { id: "manager", event_id: "ev1", x_user_id: "manager-x", permission_preset: "manager",
-        get custom_permission_keys_json() { throw new Error("manager JSON must not be accessed"); } },
-      ...Array.from({ length: 498 }, (_, i) => ({
-        id: "custom-" + i, event_id: "ev1", x_user_id: "custom-x-" + i, permission_preset: "custom",
-        get custom_permission_keys_json() { jsonAccesses++; return "{not json"; },
-      })),
-    ];
+    const hex = value => Buffer.from(value, "utf8").toString("hex").toUpperCase();
+    let jsonReads = 0, queries = 0, orderedQueries = 0;
+    const customRows = Array.from({ length: 5 }, (_, i) => ({
+      complete: 1, total_count: 5, total_raw_bytes: 100,
+      id_hex: hex("custom-" + i), event_id_hex: hex("ev1"), x_user_id_hex: hex("custom-x-" + i),
+      get custom_permission_keys_json_hex() { jsonReads++; return hex("{not json"); },
+    }));
     const db = {
       select(columns) {
         queries++;
-        const boundedPresetQuery = Object.hasOwn(columns, "total_count");
-        if (boundedPresetQuery) {
-          assert.deepEqual(Object.keys(columns), ["id", "event_id", "x_user_id", "total_count"]);
-          return { from: () => ({ where: () => ({
-            orderBy: () => {
-              orderedQueries++;
-              return { limit: async (limit) => {
-                assert.equal(limit, 50);
-                return [{ id: "manager", event_id: "ev1", x_user_id: "manager-x", total_count: 1 }];
-              } };
-            },
-          }) }) };
+        if (Object.hasOwn(columns, "complete")) {
+          assert.deepEqual(Object.keys(columns), [
+            "complete", "total_count", "total_raw_bytes", "id_hex", "event_id_hex",
+            "x_user_id_hex", "custom_permission_keys_json_hex",
+          ]);
+          return { from: () => ({ where: () => ({ limit: async limit => {
+            assert.equal(limit, 100); return customRows;
+          } }) }) };
         }
-        assert.deepEqual(Object.keys(columns), ["id", "event_id", "x_user_id", "permission_preset", "custom_permission_keys_json"]);
+        assert.deepEqual(Object.keys(columns), ["id", "event_id", "x_user_id", "total_count"]);
         return { from: () => ({ where: () => ({
-          limit: async (limit) => {
-            assert.equal(limit, 500, "custom parser input cap remains a documented S2 blocker");
-            return customRows;
-          },
+          orderBy: () => { orderedQueries++; return { limit: async limit => {
+            assert.equal(limit, 50);
+            return [{ id: "manager", event_id: "ev1", x_user_id: "manager-x", total_count: 1 }];
+          } }; },
         }) }) };
       },
     };
-    const owner = await buildPermissionIntegrityChecks(db, "staff_owner_missing_permissions");
-    assert.deepEqual(owner, []);
+    assert.deepEqual(await buildPermissionIntegrityChecks(db, "staff_owner_missing_permissions"), []);
     assert.equal(queries, 0);
     const manager = await buildPermissionIntegrityChecks(db, "staff_manager_has_dangerous_permissions");
-    assert.equal(manager.length, 1);
     assert.equal(manager[0].count, 1);
     assert.deepEqual(manager[0].issues, [{
       id: "manager", title: "@manager-x", description: "危険権限: video.permissions", adminHref: "/manage/events/ev1/staff",
     }]);
-    assert.equal(jsonAccesses, 0);
+    assert.equal(jsonReads, 0);
     assert.equal(orderedQueries, 1);
     const custom = await buildPermissionIntegrityChecks(db, "staff_custom_json_invalid");
-    assert.equal(custom.length, 1);
-    assert.equal(custom[0].count, 498);
-    assert.equal(custom[0].issues.length, 50);
-    assert.equal(custom[0].moreCount, 448);
-    assert.equal(jsonAccesses, 498, "custom rows still use the canonical JS parser");
+    assert.equal(custom[0].count, 5);
+    assert.equal(custom[0].issues.length, 5);
+    assert.equal(custom[0].moreCount, 0);
+    assert.equal(jsonReads, 5);
     assert.equal(queries, 2);
   });
 
   test("MIG-0626 U05: preset SQL counts all matches and formats only 50 ordered samples", async () => {
-    const { buildPermissionIntegrityChecks } = await import("@flamenode/server-core/admin/permissionIntegrityChecks");
+    const { buildPermissionIntegrityChecks, IntegrityCheckUnavailableError } = await import("@flamenode/server-core/admin/permissionIntegrityChecks");
+    const hex = value => Buffer.from(value, "utf8").toString("hex").toUpperCase();
     for (const preset of ["custom", "manager"]) {
-      for (const total of [0, 1, 49, 50, 51, 500]) {
-        let displayReads = 0;
-        let jsonReads = 0;
+      for (const total of [0, 1, 49, 50, 51, 100, 101, 500]) {
+        let displayReads = 0, jsonReads = 0;
         const visible = Math.min(total, 50);
-        const returnedRows = preset === "custom" ? total : visible;
-        const rows = Array.from({ length: returnedRows }, (_, i) => ({
-          permission_preset: preset,
+        const customRows = Array.from({ length: Math.min(total, 100) }, (_, i) => ({
+          complete: Number(total <= 100), total_count: total,
+          total_raw_bytes: total <= 100 ? total * 20 : 49153,
+          get id_hex() { displayReads++; return total <= 100 ? hex("id-" + i) : null; },
+          get event_id_hex() { displayReads++; return total <= 100 ? hex("ev 1") : null; },
+          get x_user_id_hex() { displayReads++; return total <= 100 ? hex("x-" + i) : null; },
+          get custom_permission_keys_json_hex() { jsonReads++; return total <= 100 ? hex("{not json") : null; },
+        }));
+        const managerRows = Array.from({ length: visible }, (_, i) => ({
           total_count: total,
           get id() { displayReads++; return "id-" + i; },
           get event_id() { displayReads++; return "ev 1"; },
           get x_user_id() { displayReads++; return "x-" + i; },
-          get custom_permission_keys_json() { jsonReads++; return "{not json"; },
         }));
         const db = {
           select(columns) {
-            const boundedPresetQuery = Object.hasOwn(columns, "total_count");
+            if (Object.hasOwn(columns, "complete")) return {
+              from: () => ({ where: () => ({ limit: async limit => {
+                assert.equal(limit, 100); return customRows;
+              } }) }),
+            };
             return { from: () => ({ where: () => ({
-              orderBy: () => ({ limit: async (limit) => {
-                assert.equal(limit, 50, preset + " " + total);
-                return rows;
+              orderBy: () => ({ limit: async limit => {
+                assert.equal(limit, 50); return managerRows;
               } }),
-              limit: async (limit) => {
-                assert.equal(limit, 500, preset + " " + total);
-                return rows;
-              },
             }) }) };
           },
         };
         const checkId = preset === "custom" ? "staff_custom_json_invalid" : "staff_manager_has_dangerous_permissions";
-        const result = await buildPermissionIntegrityChecks(db, checkId);
-        assert.equal(displayReads, visible * 3, preset + " " + total);
-        assert.equal(jsonReads, preset === "custom" ? total : 0);
-        if (total === 0) {
-          assert.deepEqual(result, []);
+        if (preset === "custom" && total > 100) {
+          await assert.rejects(() => buildPermissionIntegrityChecks(db, checkId), IntegrityCheckUnavailableError);
+          assert.equal(displayReads, 0);
+          assert.equal(jsonReads, 0);
           continue;
         }
-        assert.equal(result.length, 1);
-        assert.equal(result[0].id, checkId);
+        const result = await buildPermissionIntegrityChecks(db, checkId);
+        assert.equal(displayReads, preset === "custom" ? total * 3 : visible * 3);
+        assert.equal(jsonReads, preset === "custom" ? total : 0);
+        if (total === 0) { assert.deepEqual(result, []); continue; }
         assert.equal(result[0].count, total);
         assert.equal(result[0].moreCount, total - visible);
         assert.deepEqual(result[0].issues, Array.from({ length: visible }, (_, i) => ({
-          id: "id-" + i,
-          title: "@x-" + i,
+          id: "id-" + i, title: "@x-" + i,
           description: preset === "custom" ? "JSON 不正 event:ev 1" : "危険権限: video.permissions",
           adminHref: "/manage/events/ev%201/staff",
         })));
@@ -3915,64 +3906,48 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("MIG-0626 U05: selected custom diagnostics preserve the mixed CURRENT 500-row population", async () => {
-    const { buildPermissionIntegrityChecks } = await import("@flamenode/server-core/admin/permissionIntegrityChecks");
-    for (const [ownerCount, managerCount, customCount, expectedCustom] of [
-      [499, 0, 5, 1],
-      [500, 0, 5, 0],
-      [0, 500, 5, 0],
-      [0, 0, 5, 5],
+  test("MIG-0626 U05: selected custom diagnostics ignore other presets and fail closed above 100", async () => {
+    const { buildPermissionIntegrityChecks, IntegrityCheckUnavailableError } = await import("@flamenode/server-core/admin/permissionIntegrityChecks");
+    const hex = value => Buffer.from(value, "utf8").toString("hex").toUpperCase();
+    for (const [ownerCount, managerCount, customCount] of [
+      [499, 0, 5], [500, 0, 5], [0, 500, 5], [0, 0, 5], [0, 0, 101],
     ]) {
       let jsonReads = 0;
-      const nonCustom = (preset, prefix, count) => Array.from({ length: count }, (_, i) => ({
-        id: prefix + i,
-        event_id: "ev1",
-        x_user_id: prefix + "x-" + i,
-        permission_preset: preset,
-        get custom_permission_keys_json() {
-          throw new Error(preset + " JSON must not be accessed by the custom check");
-        },
-      }));
-      const custom = Array.from({ length: customCount }, (_, i) => ({
-        id: "custom-" + i,
-        event_id: "ev1",
-        x_user_id: "custom-x-" + i,
-        permission_preset: "custom",
-        get custom_permission_keys_json() {
-          jsonReads++;
-          return "{not json";
-        },
-      }));
-      const rows = [
-        ...nonCustom("owner", "owner-", ownerCount),
-        ...nonCustom("manager", "manager-", managerCount),
-        ...custom,
+      const unrelated = [
+        ...Array.from({length:ownerCount},(_,i)=>({permission_preset:"owner",get custom_permission_keys_json(){throw Error("owner JSON accessed")}})),
+        ...Array.from({length:managerCount},(_,i)=>({permission_preset:"manager",get custom_permission_keys_json(){throw Error("manager JSON accessed")}})),
       ];
-      let queries = 0;
-      const db = {
-        select(columns) {
-          queries++;
-          assert.deepEqual(Object.keys(columns), [
-            "id", "event_id", "x_user_id", "permission_preset", "custom_permission_keys_json",
-          ]);
-          return { from: () => ({ where: () => ({ limit: async (limit) => {
-            assert.equal(limit, 500);
-            return rows.slice(0, limit);
-          } }) }) };
-        },
-      };
-      const result = await buildPermissionIntegrityChecks(db, "staff_custom_json_invalid");
-      assert.equal(queries, 1);
-      assert.equal(jsonReads, expectedCustom);
-      if (expectedCustom === 0) {
-        assert.deepEqual(result, []);
-        continue;
+      const rows = Array.from({length:Math.min(customCount,100)},(_,i)=>({
+        complete:Number(customCount<=100),total_count:customCount,
+        total_raw_bytes:customCount<=100?customCount*24:49153,
+        id_hex:customCount<=100?hex("custom-"+i):null,
+        event_id_hex:customCount<=100?hex("ev1"):null,
+        x_user_id_hex:customCount<=100?hex("custom-x-"+i):null,
+        get custom_permission_keys_json_hex(){if(customCount>100)return null;jsonReads++;return hex("{not json");},
+      }));
+      let queries=0;
+      const db={select(columns){
+        queries++;
+        assert.deepEqual(Object.keys(columns),[
+          "complete","total_count","total_raw_bytes","id_hex","event_id_hex","x_user_id_hex","custom_permission_keys_json_hex",
+        ]);
+        return {from:()=>({where:()=>({limit:async limit=>{assert.equal(limit,100);return rows;}})})};
+      }};
+      assert.equal(unrelated.length,ownerCount+managerCount);
+      if(customCount>100){
+        await assert.rejects(()=>buildPermissionIntegrityChecks(db,"staff_custom_json_invalid"),IntegrityCheckUnavailableError);
+        assert.equal(jsonReads,0);
+      }else{
+        const result=await buildPermissionIntegrityChecks(db,"staff_custom_json_invalid");
+        assert.equal(result.length,customCount===0?0:1);
+        if(customCount>0){
+          assert.equal(result[0].count,customCount);
+          assert.equal(result[0].issues.length,Math.min(customCount,50));
+          assert.equal(result[0].moreCount,Math.max(0,customCount-50));
+        }
+        assert.equal(jsonReads,customCount);
       }
-      assert.equal(result.length, 1);
-      assert.equal(result[0].id, "staff_custom_json_invalid");
-      assert.equal(result[0].count, expectedCustom);
-      assert.equal(result[0].issues.length, expectedCustom);
-      assert.equal(result[0].moreCount, 0);
+      assert.equal(queries,1);
     }
   });
 
@@ -4013,9 +3988,8 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("MIG-0626 U05: characterize staff permission diagnostic parsing and the remaining 500-row transfer gap", async () => {
-    // Explicit characterization of CURRENT; 500 is NOT an accepted S2
-    // limit or a complete database-wide integrity count.
+  test("MIG-0626 U05: staff custom diagnostics fail closed at the row and byte limits", async () => {
+    // The selected custom check admits only a complete <=100-row receipt.
     const prefix = "mig0626-staff-characterization-";
     const endpoint = "/api/admin-read/ops/integrity/";
     const add = (suffix, json, preset = "custom") => ins("event_staff", {
@@ -4148,12 +4122,28 @@ if (runUnderRootTsx(import.meta.url)) {
       const huge = JSON.stringify(["event.basic", "z".repeat(70_000)]);
       add("large-valid", huge);
       const large = await measure(invalid);
-      readOnly(large);
-      assert.deepEqual(large.body, { ran: true, results: [] });
+      readOnly(large, 503);
+      assert.deepEqual(large.body, { error: "unavailable" });
       assert.deepEqual(large.projections.map((p) => p.rows), [1]);
-      assert.ok(large.projections[0].bytes > 64 * 1024);
+      assert.ok(large.projections[0].bytes < 48 * 1024,
+        "oversized JSON is masked in SQL before D1 transfers the receipt");
 
       sqlite.exec("UPDATE event_staff SET permission_preset = 'public_staff'");
+      sqlite.exec("INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,custom_permission_keys_json,created_at,updated_at) " +
+        "VALUES ('" + prefix + "bad-utf8','ev1','bad-utf8-x','synthetic','custom',CAST(X'80' AS TEXT),1700000000,1700000000)");
+      const malformed = await measure(invalid);
+      readOnly(malformed, 503);
+      assert.deepEqual(malformed.body, { error: "unavailable" });
+      assert.deepEqual(malformed.projections.map((p) => p.rows), [1]);
+
+      sqlite.exec("UPDATE event_staff SET permission_preset = 'public_staff'");
+      sqlite.exec("INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,custom_permission_keys_json,created_at,updated_at) " +
+        "VALUES ('" + prefix + "nul-json','ev1','nul-json-x','synthetic','custom',CAST(X'7B006E6F74206A736F6E' AS TEXT),1700000000,1700000000)");
+      const nul = await measure(invalid);
+      readOnly(nul, 503);
+      assert.deepEqual(nul.body, { error: "unavailable" });
+      assert.deepEqual(nul.projections.map((p) => p.rows), [1]);
+
       // All 620 rows are invalid, so this demonstrates an incomplete count
       // independently of the existing SELECT's unspecified row order.
       const allIds = Array.from({ length: 620 }, (_, i) => "bulk-" + i);
@@ -4163,17 +4153,12 @@ if (runUnderRootTsx(import.meta.url)) {
       ).get().n;
       assert.equal(fullInvalid, 620);
       const bulk = await measure(invalid);
-      readOnly(bulk);
-      assert.deepEqual(bulk.projections.map((p) => p.rows), [500]);
-      assert.equal(bulk.body.results.length, 1);
-      const observed = bulk.body.results[0];
-      assert.equal(observed.count, 500, "CURRENT incomplete count; update when full scan/snapshot contract is approved");
-      assert.equal(observed.moreCount, 450);
-      assert.equal(observed.issues.length, 50);
-      assert.equal(new Set(observed.issues.map((r) => r.id)).size, 50);
-      const allowed = new Set(allIds.map((suffix) => JSON.stringify(issue(suffix))));
-      assert.ok(observed.issues.every((row) => allowed.has(JSON.stringify(row))));
-      assert.ok(observed.count < fullInvalid, "characterization of known gap, NOT acceptance");
+      readOnly(bulk, 503);
+      assert.deepEqual(bulk.body, { error: "unavailable" },
+        "a 100-row prefix of 620 custom rows is never presented as a complete result");
+      assert.deepEqual(bulk.projections.map((p) => p.rows), [100]);
+      assert.ok(bulk.projections[0].bytes < 48 * 1024,
+        "overflow receipt contains no custom JSON or identity payload");
       const denied = await measure(invalid, "tok-alice");
       readOnly(denied, 403, 1);
       assert.deepEqual(denied.projections, []);

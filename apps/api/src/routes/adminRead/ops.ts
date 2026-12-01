@@ -14,6 +14,7 @@ import type {
 } from "@flamenode/contracts";
 import { derivePlaylistSyncHealth } from "./playlistHealth.ts";
 import { INTEGRITY_CHECK_IDS, runIntegrityCheckById } from "@flamenode/server-core/admin/integrityChecks";
+import { IntegrityCheckUnavailableError } from "@flamenode/server-core/admin/permissionIntegrityChecks";
 import { HEALTH_CHECK_IDS, runBoundedLikeCountDriftCandidate, runBoundedNotificationFailedVolumeCandidate, runBoundedReservationGroupUserMixCandidate, runHealthCheckById } from "@flamenode/server-core/admin/healthChecks";
 import { dbMiddleware } from "../../middleware/db.ts";
 import { loadWorkerMonitoring } from "./workerMonitoring.ts";
@@ -573,7 +574,13 @@ adminOpsRoutes.get("/integrity/:checkId", dbMiddleware, async (c) => {
   if (!id || !INTEGRITY_CHECK_IDS.some((checkId) => checkId === id)) {
     return c.json({ error: "not_found" }, 404);
   }
-  const result = await runIntegrityCheckById(c.get("db"), id);
+  let result;
+  try {
+    result = await runIntegrityCheckById(c.get("db"), id);
+  } catch (error) {
+    if (error instanceof IntegrityCheckUnavailableError) return c.json({ error: "unavailable" }, 503);
+    throw error;
+  }
   const body: AdminIntegrityResponse = { ran: true, results: result ? [result] : [] };
   // Bound the exact escaped UTF-8 envelope before serializing it as a whole.
   // Do not truncate identifiers, action links or integrity counts.
