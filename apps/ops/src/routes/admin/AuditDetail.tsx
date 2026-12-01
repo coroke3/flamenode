@@ -6,6 +6,7 @@ import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { formatUnix, formatRelative } from "./adminFormat.js";
 import { AuditRestoreForm } from "./AuditRestoreForm.js";
 import { AuditDetailLink } from "./AuditTargetLink.js";
+import { auditPathSegment, auditQueryComponent } from "../../lib/auditListQuery.js";
 import { AuditDiffGrid, parseAuditChanges } from "./AuditDiffGrid.js";
 
 const STATUS_LABELS:Record<string,string> = {
@@ -24,10 +25,14 @@ function auditStatusClass(status:string):string {
   const modifier=STATUS_CLASSES[status]??"";
   return modifier ? "fn-badge "+modifier : "fn-badge";
 }
-const TARGET_LINKS:Record<string,(id:string)=>string> = {
-  videos:id=>"/admin/videos/"+encodeURIComponent(id),
-  events:id=>"/manage/events/"+encodeURIComponent(id)+"/edit",
-  users:id=>"/admin/users/"+encodeURIComponent(id),
+function targetPath(prefix:string,id:string,suffix=""):string|undefined {
+  const segment=auditPathSegment(id);
+  return segment===null?undefined:prefix+segment+suffix;
+}
+const TARGET_LINKS:Record<string,(id:string)=>string|undefined> = {
+  videos:id=>targetPath("/admin/videos/",id),
+  events:id=>targetPath("/manage/events/",id,"/edit"),
+  users:id=>targetPath("/admin/users/",id),
   x_identity_requests:()=>"/admin/x-link-requests",
   notification_outbox:()=>"/admin/notifications?status=failed",
   system_settings:()=>"/admin/cost-guard",
@@ -124,7 +129,10 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
   },[api,id,detail]);
   const targetLink=Object.hasOwn(TARGET_LINKS,row.table_name)
     ? TARGET_LINKS[row.table_name]?.(row.target_id) : undefined;
-  const historyHref="/admin/audit?table="+encodeURIComponent(row.table_name)+"&record="+encodeURIComponent(row.target_id);
+  const tableQuery=auditQueryComponent(row.table_name);
+  const recordQuery=auditQueryComponent(row.target_id);
+  const historyHref=tableQuery===null||recordQuery===null?undefined:
+    "/admin/audit?table="+tableQuery+"&record="+recordQuery;
   const changedKeys=jsonKeys(row.changed_keys_json);
   const actorSnapshot=actorSnapshotJson(row.actor_snapshot_json);
   return <>
@@ -134,7 +142,8 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
         前 ({formatUnix(detail.prev.created_at)})</AuditDetailLink>}
       {detail.next&&<AuditDetailLink id={detail.next.id}>
         次 ({formatUnix(detail.next.created_at)})</AuditDetailLink>}
-      <a href={historyHref}>同じ target_id を一覧表示</a>
+      {historyHref?<a href={historyHref}>同じ target_id を一覧表示</a>:
+        <span className="fn-muted">同じ target_id を一覧表示できません</span>}
     </nav>
     <section className="fn-panel" aria-label="基本情報">
       <Meta label="ID" value={row.id}/><Meta label="テーブル" value={row.table_name}/>
@@ -142,7 +151,7 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
       <Meta label="対象レコード ID" value={row.target_id}
         href={historyHref}/>
       <Meta label="実行者 user_id" value={row.actor_user_id}
-        href={"/admin/users/"+encodeURIComponent(row.actor_user_id)}/>
+        href={targetPath("/admin/users/",row.actor_user_id)}/>
       {row.context&&<Meta label="コンテキスト" value={row.context}/>}
       {row.reason&&<Meta label="理由" value={row.reason}/>}
       <div className="fn-panel-actions">

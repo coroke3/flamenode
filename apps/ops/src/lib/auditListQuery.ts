@@ -68,10 +68,21 @@ export function auditViewHref(query: AuditListQuery, view: AuditView): string {
  * read/navigation guard, not a persistence rule or a recovery contract.
  */
 export function auditDetailSegment(id: string): string | null {
-  if (!id || id === "." || id === ".." || /^(?:restore|settings)$/i.test(id)) return null;
-  // React Router turns a literal %2F in a decoded param into a slash.
-  if (/%2F/.test(id)) return null;
-  try { return encodeURIComponent(id); } catch { return null; }
+  if (/^(?:restore|settings)$/i.test(id)) return null;
+  return auditPathSegment(id);
+}
+
+/** Do not substitute replacement characters for an unencodable identity. */
+export function auditQueryComponent(value: string): string | null {
+  try { return encodeURIComponent(value); } catch { return null; }
+}
+
+/** Local path guard for audit-related links, not a storage or provider rule. */
+export function auditPathSegment(id: string): string | null {
+  // WHATWG URL removes dot segments; React Router turns a literal %2F
+  // in a decoded param into a slash. Neither preserves the original ID.
+  if (!id || id === "." || id === ".." || /%2F/.test(id)) return null;
+  return auditQueryComponent(id);
 }
 
 export function auditDetailHref(id: string): string | null {

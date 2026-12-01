@@ -1371,6 +1371,50 @@ test("MIG-0733: CURRENT target links preserve admin/public routes and unknown ta
   assert.doesNotMatch(unknown,/href=/);
 });
 
+test("MIG-0733: audit target and actor links preserve text without misleading path navigation", () => {
+  const base="https://flamenode.test";
+  const api={payload:async()=>({status:"unavailable"})};
+  assert.equal(new URL("/admin/users/.",base).pathname,"/admin/users/");
+  assert.equal(new URL("/manage/events/../edit",base).pathname,"/manage/edit");
+  for(const id of ["",".","..","legacy%2Fid","\ud800","\udc00"]){
+    for(const tableName of ["videos","events","users"]){
+      assert.deepEqual(auditTargetLinks(tableName,id),{},JSON.stringify([tableName,id]));
+      const html=renderToStaticMarkup(React.createElement(AuditTargetLink,{tableName,recordId:id}));
+      assert.doesNotMatch(html,/href=/);
+    }
+    const detail={...detailFixture,row:{...detailFixture.row,table_name:"videos",target_id:id,actor_user_id:id}};
+    const html=renderToStaticMarkup(React.createElement(AuditDetailContent,{
+      id:detail.row.id,state:{status:"ok",data:detail},api,
+    }));
+    assert.doesNotMatch(html,/href="\/admin\/(?:users|videos)\//);
+    assert.match(html,/監査ログ/);
+  }
+  for(const id of [".","..","legacy%2Fid"]){
+    const links=auditTargetLinks("x_users",id);
+    assert.equal(new URL(links.adminHref,base).searchParams.get("q"),id);
+    assert.equal(links.publicHref,undefined);
+    assert.equal(new URL(auditTargetLinks("slots",id).adminHref,base).searchParams.get("record"),id);
+  }
+  for(const id of ["\ud800","\udc00"]){
+    for(const tableName of ["unknown","slots","x_identity_requests","x_users"]){
+      assert.deepEqual(auditTargetLinks(tableName,id),{});
+    }
+    for(const view of ["table","timeline","cards"]){
+      const html=renderToStaticMarkup(React.createElement(AuditListContent,{
+        query:parseAuditListQuery("?view="+view),
+        state:{status:"ok",data:{...sample,rows:[row({table_name:"videos",target_id:id})]}},api,
+      }));
+      assert.match(html,/監査ログ/);
+      assert.doesNotMatch(html,/href="\/admin\/videos\//);
+    }
+  }
+  for(const id of ["normal","a/b","日本語","restore","settings","a?b#c","literal%2e"]){
+    const links=auditTargetLinks("events",id);
+    assert.equal(links.adminHref,"/manage/events/"+encodeURIComponent(id)+"/edit");
+    assert.equal(links.publicHref,"/event/"+encodeURIComponent(id));
+  }
+});
+
 test("MIG-0733: immutable audit-time identity across all three list views", () => {
   const api = {list:async()=>({status:"unavailable"}), payload:async()=>({status:"unavailable"})};
   const historic = {

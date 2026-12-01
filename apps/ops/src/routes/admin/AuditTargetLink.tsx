@@ -1,16 +1,19 @@
 import * as React from "react";
-import { auditDetailHref } from "../../lib/auditListQuery.js";
+import { auditDetailHref, auditPathSegment, auditQueryComponent } from "../../lib/auditListQuery.js";
 
 /** Preserve CURRENT AuditTargetLink routes and unknown-table plain-text behavior. */
 export function auditTargetLinks(tableName:string,id:string):{
   adminHref?:string;publicHref?:string;
 } {
-  const v=encodeURIComponent(id);
+  const v=auditQueryComponent(id);
+  if(v===null)return {};
+  const segment=auditPathSegment(id);
   switch(tableName) {
-    case "videos": return {adminHref:"/admin/videos/"+v};
-    case "events": return {adminHref:"/manage/events/"+v+"/edit",publicHref:"/event/"+v};
-    case "users": return {adminHref:"/admin/users/"+v};
-    case "x_users": return {adminHref:"/admin/users?view=xid&q="+v,publicHref:"/user/"+v};
+    case "videos": return segment===null?{}:{adminHref:"/admin/videos/"+segment};
+    case "events": return segment===null?{}:{adminHref:"/manage/events/"+segment+"/edit",publicHref:"/event/"+segment};
+    case "users": return segment===null?{}:{adminHref:"/admin/users/"+segment};
+    case "x_users": return {adminHref:"/admin/users?view=xid&q="+v,
+      ...(segment===null?{}:{publicHref:"/user/"+segment})};
     case "slots": return {adminHref:"/admin/audit?table=slots&record="+v};
     case "x_identity_requests": return {adminHref:"/admin/x-link-requests?record="+v};
     default:return {};
