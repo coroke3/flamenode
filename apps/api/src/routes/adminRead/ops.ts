@@ -197,6 +197,7 @@ export const adminOpsRoutes = new Hono<AppEnv>();
 
 // ---- /ops/notifications (notifications/page.tsx) ----
 // D1: session + list (recipient lookup joined in) + operational counts (incl. unhealthy leases) = 3 statements.
+// CURRENT lookupNotificationRecipients filters out empty recipient IDs; never join them.
 // CURRENT shows String(cause) when a query fails; this returns the fixed code "query_failed" instead.
 adminOpsRoutes.get("/notifications", async (c) => {
   // CURRENT ignores ambiguous array-valued searchParams, even repeated equal keys.
@@ -257,7 +258,7 @@ adminOpsRoutes.get("/notifications", async (c) => {
             n.recipient_user_id AS recipient_user_id, n.attempt_count AS attempt_count, n.next_attempt_at AS next_attempt_at,
             n.created_at AS created_at, n.last_error AS last_error, n.dedupe_key AS dedupe_key,
             u.id AS r_id, u.discord_id AS r_discord_id, u.name AS r_name, u.is_notification_enabled AS r_notifications_enabled
-          FROM notification_outbox n LEFT JOIN "user" u ON u.id = n.recipient_user_id
+          FROM notification_outbox n LEFT JOIN "user" u ON u.id = n.recipient_user_id AND n.recipient_user_id <> ''
           ${where} ORDER BY n.created_at DESC LIMIT ?
         ), measured AS MATERIALIZED (
           SELECT *, ROW_NUMBER() OVER (ORDER BY created_at DESC) AS seq,

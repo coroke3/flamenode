@@ -938,6 +938,61 @@ if (runUnderRootTsx(import.meta.url)) {
     const base = (await get("/ops/notifications")).body;
     assert.equal(base.rows.length, 100);
     assert.deepEqual(base.counts, { pending: 2, processing: 3, failed: 1, deadLetter: 1, unhealthyLease: 2 });
+
+    // CURRENT recipient lookup filters Boolean IDs before querying users.
+    // A legacy empty ID remains in the outbox DTO, but has no recipient lookup.
+    sqlite.exec("SAVEPOINT notification_empty_recipient_parity");
+    try {
+      ins("user", { id: "", name: "empty-id name", discord_id: "empty-id-discord",
+        is_notification_enabled: 0, created_at: T0 });
+      const type = "video_empty_recipient_probe";
+      notif("empty-recipient-probe", type, "sent", { at: T0+20003, event: "ev5", recipient: "" });
+      notif("valid-recipient-probe", type, "sent", { at: T0+20002, event: "ev5", recipient: "u_alice" });
+      notif("null-recipient-probe", type, "sent", { at: T0+20001, event: "ev5", recipient: null });
+      const sp = { status: "sent", type, event: "ev5" };
+      for (const name of ["empty-id name", "界".repeat(20_000)]) {
+        sqlite.prepare('UPDATE "user" SET name=? WHERE id=?').run(name, "");
+        const d1 = createD1(sqlite);
+        const prepare = d1.prepare;
+        const receipts = [];
+        d1.prepare = (sql) => {
+          const stmt = prepare(sql);
+          const bind = stmt.bind;
+          stmt.bind = (...args) => {
+            const bound = bind(...args);
+            const all = bound.all;
+            bound.all = async () => {
+              const result = await all();
+              if (sql.includes("AS __payload_admitted")) receipts.push(result.results);
+              return result;
+            };
+            return bound;
+          };
+          return stmt;
+        };
+        const r = await get("/ops/notifications?" + new URLSearchParams(sp), { d1 });
+        assert.equal(r.status, 200);
+        assert.equal(r.headers.get("cache-control"), "private, no-store");
+        assert.deepEqual(r.body, await refNotifications(sp));
+        assert.equal(r.body.rows.length, 3);
+        assert.equal(r.body.truncated, false);
+        assert.equal(r.body.rows[0].recipient_user_id, "");
+        assert.equal(r.body.rows[0].recipient, null);
+        assert.equal(r.body.rows[1].recipient.userId, "u_alice");
+        assert.equal(r.body.rows[2].recipient, null);
+        assert.equal(receipts.length, 1);
+        const empty = receipts[0].find(row => row.id === "empty-recipient-probe");
+        assert.equal(empty.__payload_admitted, 1);
+        for (const key of ["r_id", "r_discord_id", "r_name", "r_notifications_enabled"]) {
+          assert.equal(empty[key], null, key);
+        }
+        assert.equal(r.stats.statements, 3);
+        assert.equal(r.stats.writes, 0);
+        assert.equal(r.stats.batches, 0);
+      }
+    } finally {
+      sqlite.exec("ROLLBACK TO notification_empty_recipient_parity; RELEASE notification_empty_recipient_parity");
+    }
   });
 
   test("MIG-0626 notification filters ignore repeated keys and preserve CURRENT UTF-16 search bounds", async () => {
