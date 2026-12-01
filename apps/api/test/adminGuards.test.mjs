@@ -395,6 +395,85 @@ test("MIG-0689: joined feature-list receipts stay bounded and preserve CostGuard
   }
 });
 
+// The raw stored bytes and the legacy provider-decoded row are different inputs.
+// Pin this local adapter diagnostic without relaxing malformed configuration denial.
+test("MIG-0689: raw-NUL CostGuard receipts compare the legacy SELECT and both compact paths", async () => {
+  const { evaluateCostGuardCore } = await import("@flamenode/domain/admin");
+  const { evaluateCostGuardSnapshot, loadCostGuardSettingsRow } = await import("../src/middleware/costGuard.ts");
+  const { loadTosState } = await import("../src/middleware/writeOrigin.ts");
+  const feature = "admin_announcement_broadcast";
+  const now = Math.floor(Date.now() / 1000);
+  const allow = JSON.stringify([feature]);
+  const unrelated = JSON.stringify(["reserve_slot"]);
+  const escaped = JSON.stringify(["reserve_slot\u0000suffix"]);
+  // [label, mode, disabled, expiry, exception, decoded-prefix decision, compact decision].
+  const cases = [
+    ["mode raw NUL", "normal\u0000suffix", null, null, null, null, "maintenance_mode"],
+    ["disabled unrelated raw NUL", "normal", unrelated + "\u0000suffix", null, null, null, "cost_guard_blocked"],
+    ["disabled empty raw NUL", "normal", "\u0000suffix", null, null, null, "cost_guard_blocked"],
+    ["exception raw NUL", "maintenance", null, now + 3600, allow + "\u0000suffix", null, "cost_guard_blocked"],
+    ["disabled matching raw NUL", "normal", allow + "\u0000suffix", null, null, "cost_guard_blocked", "cost_guard_blocked"],
+    ["expired exception raw NUL", "normal", null, now - 60, allow + "\u0000suffix", null, "cost_guard_blocked"],
+    ["disabled escaped NUL", "normal", escaped, null, null, "cost_guard_blocked", "cost_guard_blocked"],
+    ["exception escaped NUL", "maintenance", null, now + 3600, escaped, "cost_guard_blocked", "cost_guard_blocked"],
+    ["healthy normal", "normal", null, null, null, null, null],
+    ["healthy unrelated", "normal", unrelated, null, null, null, null],
+    ["healthy exception", "maintenance", null, now + 3600, allow, null, null],
+    ["healthy maintenance", "maintenance", null, null, null, "maintenance_mode", "maintenance_mode"],
+  ];
+  const decisions = [];
+  const columns = ["operation_mode", "disabled_features_json", "cost_guard_exception_features_json"];
+  for (const [label, mode, disabled, expiry, exception, prefixDenied, compactDenied] of cases) {
+    const app = setup({ cookieSession: true });
+    app.sqlite.prepare("UPDATE system_settings SET operation_mode=?, disabled_features_json=?, cost_guard_exception_until=?, cost_guard_exception_features_json=? WHERE id='default'")
+      .run(mode, disabled, expiry, exception);
+    const raw = app.sqlite.prepare("SELECT " + columns.map(c => "hex(CAST(" + c + " AS BLOB)) AS " + c).join(",") + " FROM system_settings WHERE id='default'").get();
+    // This is the old standalone CostGuard projection, through the same D1 adapter.
+    const legacy = await app.db.prepare(
+      "SELECT operation_mode, disabled_features_json, cost_guard_exception_until, cost_guard_exception_features_json FROM system_settings WHERE id=? LIMIT 1"
+    ).bind("default").first();
+    assert.ok(legacy, label);
+    let truncated = false;
+    for (const [column, value] of columns.map((c, i) => [c, [mode, disabled, exception][i]])) {
+      assert.equal(raw[column], Buffer.from(value ?? "", "utf8").toString("hex").toUpperCase(), label + " stored bytes " + column);
+      const decoded = legacy[column];
+      if (typeof value === "string" && value.includes("\u0000")) {
+        assert.ok(decoded === value || decoded === value.split("\u0000", 1)[0], label + " unexpected decoder result " + column);
+        truncated ||= decoded !== value;
+      } else {
+        assert.equal(decoded, value, label + " legacy value " + column);
+      }
+    }
+    const old = evaluateCostGuardCore({
+      feature, now, operationMode: legacy.operation_mode,
+      disabledFeaturesJson: legacy.disabled_features_json,
+      exceptionUntil: legacy.cost_guard_exception_until,
+      exceptionFeaturesJson: legacy.cost_guard_exception_features_json,
+    });
+    const oldDenied = old.blocked ? (old.reason === "mode" ? "maintenance_mode" : "cost_guard_blocked") : null;
+    assert.equal(oldDenied, truncated ? prefixDenied : compactDenied, label + " legacy decision");
+    const joined = await loadTosState(app.db, ADMIN.id, undefined, true);
+    const standalone = await loadCostGuardSettingsRow(app.db);
+    assert.ok(joined?.cost_guard_settings && standalone, label);
+    assert.deepEqual({ ...standalone }, joined.cost_guard_settings, label + " joined/standalone parity");
+    assert.equal(evaluateCostGuardSnapshot({ row: joined.cost_guard_settings }, feature, now).denied, compactDenied, label);
+    assert.equal(evaluateCostGuardSnapshot({ row: standalone }, feature, now).denied, compactDenied, label);
+    const before = app.stats.reads;
+    const res = await app.request("POST", "/api/admin/announcements", { ...VALID, id: "costguard-nul" });
+    assert.equal(res.status, compactDenied ? 503 : 200, label);
+    assert.equal(res.headers.get("cache-control"), "private, no-store", label);
+    if (compactDenied) assert.equal((await res.json()).reason, compactDenied, label);
+    assert.equal(app.stats.reads - before, 2, label + " session plus admission");
+    assert.equal(app.stats.batches, compactDenied ? 0 : 1, label);
+    assert.equal(app.sqlite.prepare("SELECT COUNT(*) AS n FROM announcements").get().n, compactDenied ? 0 : 1, label);
+    assert.equal(app.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, compactDenied ? 0 : 1, label);
+    decisions.push({ label, truncated, oldDenied, compactDenied });
+    app.sqlite.close();
+  }
+  // Evidence only: actual Workerd/D1 decoding and Lead parity disposition remain separate gates.
+  console.log("MIG_0689_COSTGUARD_NUL_LOCAL", JSON.stringify(decisions));
+});
+
 test("MIG-0689: invalid audit settings receipts never earn a preload read credit", async () => {
   const { isValidPreloadedAuditSettings } = await import("@flamenode/server-core/audit/logger");
   const { mapAuditSettings } = await import("@flamenode/server-core/audit/settings");
