@@ -12,7 +12,7 @@ import {
   validateXIdentityRequestShape,
 } from "@flamenode/domain/xid";
 import type { ServerCoreDb } from "../db.ts";
-import { formatOpsActorSection, type NotificationActor } from "../notifications/actor.ts";
+import { formatOpsActorSection, overlayNotificationActorActiveX, type NotificationActor } from "../notifications/actor.ts";
 import { escapeDiscordMention, type DiscordBlock } from "../notifications/discordText.ts";
 import { assertValidWebhookPayload, sanitizeDiscordThreadName } from "../notifications/xidRequestChannel.ts";
 import { mutateWithAudit, type AtomicAuditMutationInput } from "../audit/mutate.ts";
@@ -683,7 +683,10 @@ export async function prepareXIdLinkApprovalMutation(
       const channel = await input.loadChannel();
       return {
         resolveActor: channel.resolveActor,
-        overlayRequester: channel.overlayRequester,
+        overlayRequester: (requester) => overlayNotificationActorActiveX(
+          channel.overlayRequester ? channel.overlayRequester(requester) : requester,
+          requesterPostApprovalActiveX,
+        ),
         build: (requester, operator) => channel.build({
           target: "account",
           threadXId: approveXIdLabel,

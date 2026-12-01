@@ -2147,10 +2147,14 @@ test("SA-090 unmounted approval host wires request-scoped ports and preserves co
           return {
             resolveActor: async (userId) => {
               events.push(["resolve-actor", userId]);
-              return null;
+              return userId === "u_nox"
+                ? { userId, discordId: null, discordName: null, activeXId: null, activeXName: null }
+                : null;
             },
-            build: async () => {
-              events.push(["build-channel"]);
+            build: async (channelInput) => {
+              events.push(["build-channel", channelInput.requester?.activeXId]);
+              assert.equal(channelInput.requester?.activeXId, "approvalhostx",
+                "CURRENT overlays the newly selected Active X into the pre-commit requester actor");
               return null;
             },
           };
@@ -2207,6 +2211,7 @@ test("SA-090 unmounted approval host wires request-scoped ports and preserves co
     assert.equal(bindReceipts[1].prepared, null, "retry uses the fresh approved row, not the old plan");
     assert.equal(events.filter(([kind]) => kind === "build-dm").length, 1);
     assert.equal(events.filter(([kind]) => kind === "load-channel").length, 1);
+    assert.deepEqual(events.filter(([kind]) => kind === "build-channel"), [["build-channel", "approvalhostx"]]);
     assert.equal(events.filter(([kind]) => kind === "load-wake-host").length, 1);
     assert.deepEqual(events.filter(([kind]) => kind === "load-wake-host").map(x => x.slice(1)), [
       ["u_admin", "approved", "pending"],
@@ -2214,7 +2219,7 @@ test("SA-090 unmounted approval host wires request-scoped ports and preserves co
     const request = sqlite.prepare(
       "SELECT status, slot_bind_status FROM x_identity_requests WHERE id = ?",
     ).get("approval-host-bind-failure");
-    assert.deepEqual(request, { status: "approved", slot_bind_status: "pending" });
+    assert.deepEqual({ ...request }, { status: "approved", slot_bind_status: "pending" });
     assert.equal(sqlite.prepare(
       "SELECT COUNT(*) AS count FROM audit_logs WHERE context = 'x-identity-request' AND target_id = ?",
     ).get("approval-host-bind-failure").count, 4);
