@@ -757,7 +757,7 @@ SELECT
           // A stale R2 artifact must not grant public chapter editing after
           // the canonical D1 video has been made private. Oversized TEXT is
           // represented by a compact sentinel before D1 JSON construction.
-          if (videoData.invalid_visibility_status !== 0) {
+          if (videoData.invalid_visibility_status === 1) {
             return c.json({ error: "viewer_overlay_unavailable" }, 503, UNAVAILABLE_HEADERS);
           }
           matchesPublicD1Video = videoData.visibility_status === "public";
