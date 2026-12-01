@@ -42,6 +42,27 @@ function eventHref(id: string): string {
   return `/manage/events/${encodeURIComponent(id)}`;
 }
 
+/** Build an audit detail link only when the existing Ops route can round-trip
+ * the exact legacy ID. This is a navigation guard, not a storage rule:
+ * preserve the original ID and omit the link rather than normalizing it.
+ */
+function auditHref(id: string): string | undefined {
+  if (
+    !id ||
+    id === "." ||
+    id === ".." ||
+    /^(?:restore|settings)$/i.test(id) ||
+    id.includes("\u0000") ||
+    id.includes("\\") ||
+    /%(?:2f|5c)/i.test(id)
+  ) return undefined;
+  try {
+    return "/admin/audit/" + encodeURIComponent(id);
+  } catch {
+    return undefined;
+  }
+}
+
 function finalize(
   base: Omit<IntegrityCheckResult, "moreCount">,
 ): IntegrityCheckResult {
@@ -887,7 +908,7 @@ function baseIntegrityChecks(db: DB): Array<{ id: string; run: () => Promise<Int
         id: text(r.id),
         title: `audit #${text(r.id)}`,
         description: `target_id:${text(r.target_id)} の動画が見つかりません。`,
-        adminHref: `/admin/audit/${text(r.id)}`,
+        adminHref: auditHref(text(r.id)),
       }),
     }) },
     { id: "audit_events_orphan", run: () => makeCheck({
@@ -911,7 +932,7 @@ function baseIntegrityChecks(db: DB): Array<{ id: string; run: () => Promise<Int
         id: text(r.id),
         title: `audit #${text(r.id)}`,
         description: `target_id:${text(r.target_id)} のイベントが見つかりません。`,
-        adminHref: `/admin/audit/${text(r.id)}`,
+        adminHref: auditHref(text(r.id)),
       }),
     }) },
     { id: "audit_x_users_orphan", run: () => makeCheck({
@@ -935,7 +956,7 @@ function baseIntegrityChecks(db: DB): Array<{ id: string; run: () => Promise<Int
         id: text(r.id),
         title: `audit #${text(r.id)}`,
         description: `target_id:@${text(r.target_id)} の X ID が見つかりません。`,
-        adminHref: `/admin/audit/${text(r.id)}`,
+        adminHref: auditHref(text(r.id)),
       }),
     }) },
   ];

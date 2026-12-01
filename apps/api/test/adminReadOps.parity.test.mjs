@@ -4796,4 +4796,62 @@ if (runUnderRootTsx(import.meta.url)) {
       c.clean();
     });
   }
+
+  test("MIG-0626 U05: orphan audit detail links preserve exact IDs and fail closed for unsafe path segments", async () => {
+    const { runIntegrityCheckById } = await import("@flamenode/server-core/admin/integrityChecks");
+    const fixtures = [
+      { id: "plain-video", href: "/admin/audit/plain-video" },
+      { id: "audit/link-日本", href: "/admin/audit/audit%2Flink-%E6%97%A5%E6%9C%AC" },
+      { id: "a?b#c", href: "/admin/audit/a%3Fb%23c" },
+      { id: "literal%2e", href: "/admin/audit/literal%252e" },
+      { id: "space here", href: "/admin/audit/space%20here" },
+      { id: "😀", href: "/admin/audit/%F0%9F%98%80" },
+      { id: "", href: undefined },
+      { id: ".", href: undefined },
+      { id: "..", href: undefined },
+      { id: "restore", href: undefined },
+      { id: "RESTORE", href: undefined },
+      { id: "settings", href: undefined },
+      { id: "Settings", href: undefined },
+      { id: "legacy%2Fid", href: undefined },
+      { id: "legacy%2fid", href: undefined },
+      { id: "legacy%5Cid", href: undefined },
+      { id: "legacy%5cid", href: undefined },
+      { id: "legacy\\id", href: undefined },
+      { id: "legacy\u0000id", href: undefined },
+      { id: "\ud800", href: undefined },
+    ];
+    const checkByTable = {
+      videos: "audit_videos_orphan",
+      events: "audit_events_orphan",
+      x_users: "audit_x_users_orphan",
+    };
+    const rows = fixtures.map((fixture, index) => ({
+      id: fixture.id,
+      target_id: "missing-target-" + index,
+      total_count: fixtures.length,
+    }));
+    const fakeDb = {
+      select() {
+        const query = {
+          from() { return query; },
+          where() { return query; },
+          limit() { return Promise.resolve(rows); },
+        };
+        return query;
+      },
+    };
+    for (const table of ["videos", "events", "x_users"]) {
+      const checkId = checkByTable[table];
+      const result = await runIntegrityCheckById(fakeDb, checkId);
+      assert.ok(result, checkId);
+      assert.equal(result.count, fixtures.length, checkId);
+      assert.deepEqual(result.issues.map((issue) => issue.id), fixtures.map((fixture) => fixture.id), checkId);
+      for (let index = 0; index < fixtures.length; index += 1) {
+        assert.equal(result.issues[index].adminHref, fixtures[index].href,
+          checkId + " " + JSON.stringify(fixtures[index].id));
+      }
+    }
+  });
+
 }
