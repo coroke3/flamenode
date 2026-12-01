@@ -146,15 +146,31 @@ export function assertSnapshotWritePaths(
 ): void {
   // Only canonical build-local snapshot paths, never raw R2 keys or aliases.
   // All current producer keys have one kind directory and a JSON filename.
+  const windowsPrefixes = new Map<string, string>();
   for (const { key } of snapshots) {
     if (typeof key !== "string" || !key.endsWith(".json") ||
         !/^snapshot\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.json$/.test(key)) {
       throw new Error("snapshot writer: invalid build-local snapshot key");
     }
-    // Check every path component: reserved device names are invalid as both
+    const parts = key.split("/");
+    // Check every component: reserved device names are invalid as both
     // directories and filenames on Windows, including dotted profile-page IDs.
-    if (platform === "win32" && key.split("/").some(isWindowsReservedDeviceBasename)) {
+    if (platform === "win32" && parts.some(isWindowsReservedDeviceBasename)) {
       throw new Error("snapshot writer: reserved Windows device basename");
+    }
+    if (platform === "win32") {
+      // A case-insensitive filesystem aliases both complete paths and parent
+      // directories. Reject either form before any directory or payload write.
+      let prefix = "";
+      for (const part of parts) {
+        prefix = prefix ? prefix + "/" + part : part;
+        const folded = prefix.toLowerCase(); // canonical key grammar is ASCII-only
+        const prior = windowsPrefixes.get(folded);
+        if (prior !== undefined && prior !== prefix) {
+          throw new Error("snapshot writer: case-insensitive path collision");
+        }
+        windowsPrefixes.set(folded, prefix);
+      }
     }
   }
 }

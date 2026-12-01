@@ -2633,7 +2633,8 @@ test("MIG-0509 regression: snapshot writer rejects noncanonical build-local path
     "snapshot/top/current.json", "snapshot/trending/current.json",
     "snapshot/users-index/current.json", "snapshot/public-x-icon-map/current.json",
     "snapshot/event-index/current.json", "snapshot/event-detail/index.json",
-    "snapshot/event-detail/Index.json", "snapshot/event-release/-event.json",
+    ...(process.platform === "win32" ? [] : ["snapshot/event-detail/Index.json"]),
+    "snapshot/event-release/-event.json",
     "snapshot/video-detail/_video.json", "snapshot/user-profile/index.json",
     "snapshot/user-profile/__proto__.works.2.json", "snapshot/user-profile/index.collabs.5.json",
   ];
@@ -2798,6 +2799,32 @@ test("MIG-0509 regression: Windows snapshot paths reject reserved device basenam
   assert.doesNotThrow(
     () => assertSnapshotWritePaths(ordinary.map(key => ({key})), "win32"),
   );
+});
+
+test("MIG-0509 regression: Windows snapshot paths reject case-insensitive file and directory aliases", async () => {
+  const { assertSnapshotWritePaths } = await import("../apps/site/scripts/produceSnapshots.ts");
+  const collisions = [
+    [
+      "snapshot/event-detail/index.json",
+      "snapshot/event-detail/Index.json",
+    ],
+    [
+      "snapshot/event-detail/index.json",
+      "snapshot/Event-detail/other.json",
+    ],
+  ];
+  for (const keys of collisions) {
+    assert.throws(
+      () => assertSnapshotWritePaths(keys.map(key => ({key})), "win32"),
+      /case-insensitive path collision/,
+      keys.join(" <> "),
+    );
+    // Case-sensitive filesystems retain the distinct legacy IDs/paths.
+    assert.doesNotThrow(
+      () => assertSnapshotWritePaths(keys.map(key => ({key})), "linux"),
+      keys.join(" <> "),
+    );
+  }
 });
 
 test("MIG-0509 regression: mirror rejects missing result arrays instead of treating them as empty", async () => {
