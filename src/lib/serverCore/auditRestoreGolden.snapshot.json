@@ -2792,10 +2792,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -3113,10 +3112,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -3427,10 +3425,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -3731,10 +3728,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -4106,10 +4102,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -4621,10 +4616,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -4965,10 +4959,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -5568,10 +5561,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -6136,10 +6128,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -6698,10 +6689,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -7577,10 +7567,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -8412,10 +8401,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -9239,10 +9227,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -10569,10 +10556,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -11015,10 +11001,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -11491,10 +11476,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -11895,10 +11879,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -12228,10 +12211,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
@@ -12933,10 +12915,9 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = ?\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "u-actor",
-              "admin"
+              "u-actor"
             ]
           },
           {
