@@ -299,6 +299,30 @@ function actorMayAssignOwnerSql(args: {
   )`;
 }
 
+/**
+ * Match CURRENT's exact approved-link membership for the transfer source at
+ * the atomic mutation boundary. Workerd D1 returns complete NUL-containing
+ * TEXT values; never strip a NUL suffix and turn a distinct legacy identity
+ * into self authority. Raw non-round-trippable identities fail closed.
+ */
+export function actorSourceSelfLinkSql(args: {
+  actorUserId: string;
+  sourceXUserId: string;
+}): SQL {
+  return sql`EXISTS (
+    SELECT 1
+    FROM x_user_account_links AS self_link
+    INNER JOIN x_users AS self_xu
+      ON typeof(self_xu.id) = 'text'
+      AND typeof(self_link.x_user_id) = 'text'
+      AND CAST(self_xu.id AS BLOB) = CAST(self_link.x_user_id AS BLOB)
+    WHERE typeof(self_link.auth_user_id) = 'text'
+      AND CAST(self_link.auth_user_id AS BLOB) = CAST(${args.actorUserId} AS BLOB)
+      AND CAST(self_link.x_user_id AS BLOB) = CAST(${args.sourceXUserId} AS BLOB)
+      AND self_xu.approval_status = 'approved'
+  )`;
+}
+
 export async function assertActorMayAssignOwner(args: {
   db: ServerCoreDb;
   eventId: string;
@@ -1114,35 +1138,13 @@ export async function transferEventOwnership(args: {
           WHERE event_id = ${args.eventId}
             AND id IN (${args.fromStaffId}, ${args.toStaffId})
             AND (${transferSnapshotMatches(from!)} OR ${transferSnapshotMatches(to!)})) = 2
-        -- The self-confirmation decision must still describe the source X ID
-        -- at the mutation boundary, including approved links of either role.
-        -- The raw receipt intentionally fails closed for a pre-existing
-        -- NUL alias; the decoded-prefix receipt catches a late alias added
-        -- after confirmation. Both must agree with the original decision.
-        AND EXISTS (
-          SELECT 1 FROM x_user_account_links AS self_link
-          INNER JOIN x_users AS self_xu ON self_xu.id = self_link.x_user_id
-          WHERE self_link.auth_user_id = ${args.actorUserId}
-            AND self_link.x_user_id = ${from!.x_user_id}
-            AND self_xu.approval_status = 'approved'
-        ) = ${actorIsFrom ? 1 : 0}
-        AND EXISTS (
-          SELECT 1 FROM x_user_account_links AS self_link
-          INNER JOIN x_users AS self_xu ON self_xu.id = self_link.x_user_id
-          WHERE self_link.auth_user_id = ${args.actorUserId}
-            AND typeof(self_link.x_user_id) = 'text'
-            AND typeof(self_xu.id) = 'text'
-            AND CASE
-              WHEN instr(CAST(self_link.x_user_id AS BLOB), X'00') > 0
-              THEN substr(
-                CAST(self_link.x_user_id AS BLOB),
-                1,
-                instr(CAST(self_link.x_user_id AS BLOB), X'00') - 1
-              )
-              ELSE CAST(self_link.x_user_id AS BLOB)
-            END = CAST(${from!.x_user_id} AS BLOB)
-            AND self_xu.approval_status = 'approved'
-        ) = ${actorIsFrom ? 1 : 0}
+        -- Match the exact provider-decoded approved-link decision made above.
+        -- Workerd preserves embedded NUL bytes; a prefix match would turn a
+        -- distinct legacy identity into self authority or deny a valid transfer.
+        AND ${actorSourceSelfLinkSql({
+          actorUserId: args.actorUserId,
+          sourceXUserId: from!.x_user_id,
+        })} = ${actorIsFrom ? 1 : 0}
         -- Recheck current actor eligibility in the same atomic batch.
         AND ${actorEligibility}
       `))],
