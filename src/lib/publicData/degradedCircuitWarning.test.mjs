@@ -556,7 +556,11 @@ function registerTests(test, equal, runtime) {
     equal(f.snapshot().inflight, true);
     equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length, 0);
     pause.resume(); await repair;
-    // The three hits above suffice; the repair request finishes the close.
+    // Hits accrued during repair remain eligible, but the acknowledged marker
+    // owns its per-key write slot. A later request retries after the slot.
+    equal(f.snapshot().open, true);
+    equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length, 0);
+    f.tick(1000); await f.hit();
     equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length, 1);
     equal(f.values.has(f.openKey), false);
     equal(f.snapshot().open, false);
@@ -596,6 +600,10 @@ function registerTests(test, equal, runtime) {
     const f = make();
     await f.miss(f.now());
     await f.hit(); await f.hit(); await f.hit();
+    equal(f.snapshot().open, true);
+    equal(f.values.has(f.openKey), true);
+    equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length, 0);
+    f.tick(1000); await f.hit();
     equal(f.snapshot().open, false);
     equal(f.values.has(f.openKey), false);
     equal(f.rateViolations.length, 0);
@@ -609,6 +617,9 @@ function registerTests(test, equal, runtime) {
     f.tick(1000); await f.miss(f.now());
     equal(f.snapshot().stage, "cleanup");
     await f.hit(); await f.hit(); await f.hit();
+    equal(f.snapshot().open, true);
+    equal(f.values.has(f.openKey), true);
+    f.tick(1000); await f.hit();
     equal(f.snapshot().open, false);
     equal(f.snapshot().stage, null);
     equal(f.values.has(f.openKey), false);
@@ -760,9 +771,12 @@ function registerTests(test, equal, runtime) {
     equal(f.snapshot().stage, "marker");
     equal(f.writes.filter(x=>x[0]==="delete"&&x[1]===f.openKey).length, 0);
     pause.resume(); await repairing;
+    equal(f.values.has(f.openKey), true);
+    equal(f.snapshot().open, true);
+    equal(f.snapshot().stage, null);
+    f.tick(1000); await f.hit();
     equal(f.values.has(f.openKey), false);
     equal(f.snapshot().open, false);
-    equal(f.snapshot().stage, null);
     equal(f.rateViolations.length, 0);
   });
   test("SEC-798: acknowledgement beyond write-start TTL needs a fresh probe", async () => {
@@ -809,6 +823,7 @@ function registerTests(test, equal, runtime) {
     equal(f.snapshot().stage, "marker");
     equal(f.values.has(f.openKey), false);
     pause.resume(); await closing;
+    f.tick(1000); await f.miss(f.now());
     equal(f.values.get(f.openKey), "1");
     equal(f.snapshot().open, true);
     equal(f.snapshot().stage, null);
@@ -974,13 +989,18 @@ function registerTests(test, equal, runtime) {
           pause.resume(); await flushing;
           equal(f.values.get(f.missKey), "1");
           equal(f.snapshot().pending, 0);
-          equal(f.snapshot().open, earnedHits < 3);
-          equal(f.values.has(f.openKey), earnedHits < 3);
+          const closeDeferredByMarkerWrite = markerPhase !== "existing GET";
+          equal(f.snapshot().open, closeDeferredByMarkerWrite || earnedHits < 3);
+          equal(f.values.has(f.openKey), closeDeferredByMarkerWrite || earnedHits < 3);
           equal(f.writes.filter(x=>x[0]==="put"&&x[1]===f.openKey).length,
             markerPhase === "existing GET" ? 0 : 1);
           if (earnedHits < 3) {
             for (let i=earnedHits; i<2; i++) await f.hit();
             equal(f.values.has(f.openKey), true);
+            await f.hit();
+          }
+          if (f.snapshot().open) {
+            f.tick(1000);
             await f.hit();
           }
           equal(f.values.has(f.openKey), false);
@@ -1108,6 +1128,10 @@ function registerTests(test, equal, runtime) {
       await f.hit();
       equal(f.values.has(f.openKey), true);
       await f.hit();
+      if (f.snapshot().open) {
+        f.tick(1000);
+        await f.hit();
+      }
       equal(f.values.has(f.openKey), false);
       equal(f.rateViolations.length, 0);
     });
@@ -1124,6 +1148,10 @@ function registerTests(test, equal, runtime) {
       await f.hit();
       equal(f.values.has(f.openKey), true);
       await f.hit();
+      if (f.snapshot().open) {
+        f.tick(1000);
+        await f.hit();
+      }
       equal(f.values.has(f.openKey), false);
       equal(f.rateViolations.length, 0);
     });
@@ -1145,6 +1173,10 @@ function registerTests(test, equal, runtime) {
         if (postMissHits < 3) {
           for (let i=postMissHits;i<3;i++) await f.hit();
         }
+        if (f.snapshot().open) {
+          f.tick(1000);
+          await f.hit();
+        }
         equal(f.values.has(f.openKey), false);
         equal(f.rateViolations.length, 0);
       });
@@ -1161,6 +1193,9 @@ function registerTests(test, equal, runtime) {
           equal(f.values.get(f.openKey), "1");
           equal(f.values.get(f.missKey), "20");
           await f.hit(); await f.hit();
+          // The OPEN marker was just acknowledged; wait for the per-key slot
+          // before starting the deliberately paused DELETE.
+          f.tick(1000);
           const paused = f.pause("delete", f.openKey);
           const closing = f.hit();
           await paused.started;
@@ -1180,6 +1215,10 @@ function registerTests(test, equal, runtime) {
               equal(f.snapshot().open, true);
               await f.hit();
             }
+          }
+          if (f.snapshot().open) {
+            f.tick(1000);
+            await f.hit();
           }
           equal(f.snapshot().open, false);
           equal(f.values.has(f.openKey), false);
