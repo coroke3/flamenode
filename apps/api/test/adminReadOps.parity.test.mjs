@@ -1030,14 +1030,14 @@ if (runUnderRootTsx(import.meta.url)) {
       addX("unique-x", "resolved");
       addX("bad-x", "unused");
       db.exec("INSERT INTO x_users (id,x_name) VALUES ('invalid-x-name', CAST(X'80' AS TEXT))");
-      for (let i = 0; i < 64; i++) {
-        const alias = Array.from({ length: 6 }, (_, b) => i & (1 << b) ? "A" : "a").join("");
+      for (let i = 0; i < 4096; i++) {
+        const alias = Array.from({ length: 12 }, (_, b) => i & (1 << b) ? "A" : "a").join("");
         addX(alias, "alias-" + i);
       }
       addUser("op-good", "ordinary", "UNIQUE-X");
       addUser("op-null", null);
       addUser("op-no-x", "ordinary", "absent-x");
-      addUser("op-amb", "ambiguous", "aaaaaa");
+      addUser("op-amb", "ambiguous", "aaaaaaaaaaaa");
       addUser("op-wide", "x".repeat(60000));
       addUser("op-escape", String.fromCharCode(1).repeat(900));
       addUser("op-nul", "x" + String.fromCharCode(0) + "y");
