@@ -1781,3 +1781,127 @@ test("SA-091 raw authority traversal sentinel precedes approval filtering and DI
     });
   }
 });
+
+
+test("SA-090 U05x-B1 existing-link approval preserves an existing account-link row", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "x_identity_requests", {
+      id: "approve-existing-link",
+      request_type: "existing_link",
+      requested_by_auth_user_id: "u_owner",
+      requested_x_id: "x_owner",
+      status: "pending",
+      requested_at: 10,
+      updated_at: 10,
+    });
+    const beforeLink = sqlite.prepare(
+      "SELECT * FROM x_user_account_links WHERE auth_user_id = ? AND x_user_id = ?",
+    ).get("u_owner", "x_owner");
+    const beforeXUser = sqlite.prepare("SELECT * FROM x_users WHERE id = ?").get("x_owner");
+    assert.ok(beforeLink);
+    assert.ok(beforeXUser);
+
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const request = sqlite.prepare("SELECT * FROM x_identity_requests WHERE id = ?")
+      .get("approve-existing-link");
+    const prepared = await prepareXIdLinkApprovalMutation(db, {
+      request,
+      actorUserId: "u_admin",
+      actorXUserId: null,
+      now: 202,
+      buildDm: async () => null,
+      loadChannel: async () => ({ resolveActor: async () => null, build: async () => null }),
+    });
+    assert.equal(prepared.ok, true);
+    if (!prepared.ok) throw new Error(prepared.message);
+    assert.equal(prepared.submittedXUserId, "x_owner");
+    assert.equal(prepared.bindTargetXUserId, "x_owner");
+    assert.equal(prepared.notificationXUserId, "x_owner");
+    assert.deepEqual(prepared.mutation.audits.map(row => row.table_name), ["x_identity_requests"]);
+    assert.equal(prepared.mutation.notificationWakeSource, undefined);
+    assert.equal(prepared.mutation.staticRebuildWakeSource, "admin");
+    assert.equal(d1.stats.batches, 0, "preparation must not execute writes");
+
+    const loadWakeHost = async () => ({
+      readEnv: () => null,
+      readWaitUntil: () => null,
+      readKv: () => null,
+    });
+    await mutateWithAudit(db, prepared.mutation, loadWakeHost);
+
+    assert.equal(d1.stats.batches, 1);
+    const afterLink = sqlite.prepare(
+      "SELECT * FROM x_user_account_links WHERE auth_user_id = ? AND x_user_id = ?",
+    ).get("u_owner", "x_owner");
+    const afterXUser = sqlite.prepare("SELECT * FROM x_users WHERE id = ?").get("x_owner");
+    assert.deepEqual({ ...afterLink }, { ...beforeLink }, "existing link role/provenance must not be overwritten");
+    assert.deepEqual({ ...afterXUser }, { ...beforeXUser }, "approved canonical X row must remain unchanged");
+    assert.equal(sqlite.prepare(
+      "SELECT COUNT(*) AS count FROM x_user_account_links WHERE auth_user_id = ? AND x_user_id = ?",
+    ).get("u_owner", "x_owner").count, 1);
+    assert.equal(sqlite.prepare(
+      "SELECT status FROM x_identity_requests WHERE id = ?",
+    ).get("approve-existing-link").status, "approved");
+    assert.equal(sqlite.prepare(
+      "SELECT slot_bind_status FROM x_identity_requests WHERE id = ?",
+    ).get("approve-existing-link").slot_bind_status, "pending");
+    assert.equal(sqlite.prepare(
+      "SELECT COUNT(*) AS count FROM audit_logs WHERE table_name = 'x_identity_requests' AND target_id = ?",
+    ).get("approve-existing-link").count, 1);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM notification_outbox").get().count, 0);
+    const targets = sqlite.prepare(
+      "SELECT target_type, target_id FROM static_rebuild_queue ORDER BY target_type, target_id",
+    ).all().map(row => row.target_type + ":" + row.target_id);
+    assert.deepEqual(targets, ["member_suggestions:global"]);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SA-090 U05x-B1 existing-link approval rejects a missing X user before notification preparation", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "x_identity_requests", {
+      id: "approve-missing-existing-link",
+      request_type: "existing_link",
+      requested_by_auth_user_id: "u_owner",
+      requested_x_id: "missing-x",
+      status: "pending",
+      requested_at: 10,
+      updated_at: 10,
+    });
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const request = sqlite.prepare("SELECT * FROM x_identity_requests WHERE id = ?")
+      .get("approve-missing-existing-link");
+    const auditCountBefore = sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs").get().count;
+    let notificationCalls = 0;
+    const prepared = await prepareXIdLinkApprovalMutation(db, {
+      request,
+      actorUserId: "u_admin",
+      actorXUserId: null,
+      now: 203,
+      buildDm: async () => { notificationCalls++; return null; },
+      loadChannel: async () => {
+        notificationCalls++;
+        return { resolveActor: async () => null, build: async () => null };
+      },
+    });
+    assert.deepEqual(prepared, {
+      ok: false,
+      message: "既存連携申請の X ID が見つからないか、統合済みで無効です。",
+    });
+    assert.equal(notificationCalls, 0);
+    assert.equal(d1.stats.batches, 0);
+    assert.equal(sqlite.prepare(
+      "SELECT status FROM x_identity_requests WHERE id = ?",
+    ).get("approve-missing-existing-link").status, "pending");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs").get().count, auditCountBefore);
+  } finally {
+    sqlite.close();
+  }
+});
