@@ -390,7 +390,7 @@ export function decodeStagedAuditOperatorTextHex(value: unknown): string | null 
     bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
   }
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     return undefined;
   }

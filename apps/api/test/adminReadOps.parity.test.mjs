@@ -1044,6 +1044,7 @@ if (runUnderRootTsx(import.meta.url)) {
       addUser("op-bad-active", "invalid", "a".repeat(60000));
       addUser("op-invalid-x", "ordinary", "invalid-x-name");
       addUser("op-unicode", "日本語😀", "UNIQUE-X");
+      addUser("op-bom", String.fromCharCode(0xfeff) + "leading BOM", "UNIQUE-X");
       db.exec("INSERT INTO \"user\" (id,name,email,active_x_user_id,role,created_at) VALUES ('op-invalid-name',CAST(X'80' AS TEXT),'op-invalid-name@example.test',NULL,'user',1700000000)");
       db.exec("INSERT INTO \"user\" (id,name,email,active_x_user_id,role,created_at) VALUES ('op-invalid-active','ordinary','op-invalid-active@example.test',CAST(X'80' AS TEXT),'user',1700000000)");
 
@@ -1071,12 +1072,12 @@ if (runUnderRootTsx(import.meta.url)) {
       const ordinary = run([
         "op-good", "op-null", "op-no-x", "op-amb", "op-missing",
         "op-wide", "op-escape", "op-nul", "op-bad-active",
-        "op-invalid-name", "op-invalid-x", "op-invalid-active", "op-unicode",
+        "op-invalid-name", "op-invalid-x", "op-invalid-active", "op-unicode", "op-bom",
       ]);
       assert.deepEqual(ordinary.map(row => row.state), [
         "known", "known", "known", "ambiguous", "missing_user",
         "unavailable", "unavailable", "unavailable", "unavailable",
-        "unavailable", "unavailable", "unavailable", "known",
+        "unavailable", "unavailable", "unavailable", "known", "known",
       ]);
       assert.deepEqual([ordinary[0].name, ordinary[0].active_x_user_id, ordinary[0].x_name],
         ["ordinary", "UNIQUE-X", "resolved"]);
@@ -1084,6 +1085,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(ordinary[2].active_x_user_id, "absent-x");
       assert.equal(ordinary[2].x_name, null);
       assert.equal(ordinary[12].name, "日本語😀");
+      assert.equal(ordinary[13].name, String.fromCharCode(0xfeff) + "leading BOM");
       assert.deepEqual(run([]), []);
       assert.deepEqual(run(["op-good", "z".repeat(1000), "op-null"]).map(row => row.id), ["op-good"]);
       const ids = Array.from({ length: 100 }, (_, i) => "op-bulk-" + i);
@@ -1098,6 +1100,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(decodeStagedAuditOperatorTextHex(""), "");
       assert.equal(decodeStagedAuditOperatorTextHex("E697A5"), "日");
       assert.equal(decodeStagedAuditOperatorTextHex("F09F9880"), "😀");
+      assert.equal(decodeStagedAuditOperatorTextHex("EFBBBF6E616D65"), String.fromCharCode(0xfeff) + "name");
       assert.equal(decodeStagedAuditOperatorTextHex(null), null);
       for (const invalid of ["80", "E3", "C0AF", "EDA080", "F4908080", "GG", "0", "AA".repeat(4097), 1, undefined]) {
         assert.equal(decodeStagedAuditOperatorTextHex(invalid), undefined, String(invalid).slice(0, 12));
