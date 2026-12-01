@@ -8,6 +8,10 @@ import { adminReadJsonBody } from "./jsonBody.ts";
 // Session + at most two data statements. The final statement returns the complete
 // video/member/chapter snapshot. Never use a partial snapshot for replacement saves.
 const MAX_VIDEO_MEMBERS = 100;
+const MAX_MEMBER_CHAPTERS = 30; // CURRENT src/lib/video/memberInputs.ts memberChapterSchema.max(30)
+// Preserve the complete admin edit snapshot for CURRENT's 100-member x 30-chapter maximum.
+// D-12 records this read as a complete-snapshot exception; the N+1 sentinel fails closed.
+const MAX_VIDEO_CHAPTERS = MAX_VIDEO_MEMBERS * MAX_MEMBER_CHAPTERS;
 const MAX_MEMBER_ID_JSON_CHUNK_BYTES = 64 * 1024;
 const MAX_MEMBER_ID_JSON_CHUNKS = 99; // one of the 100 D1 binds is reserved for videoId
 const MAX_MEMBER_ID_JSON_GROUP_BYTES = 1_999_000; // 1,000 bytes below D1's 2,000,000-byte string limit
@@ -46,6 +50,17 @@ const chosen = `chosen AS MATERIALIZED (
   FROM video_members m INNER JOIN videos v ON v.id=m.video_id
   WHERE m.video_id=(SELECT video_id FROM params) AND m.is_public_member=1
   ORDER BY m.order_index,m.id LIMIT ${MAX_VIDEO_MEMBERS + 1})`;
+const chapterCandidates = `chapterCandidates AS MATERIALIZED (
+  SELECT c.id,c.chapter_time,c.chapter_label,c.note
+  FROM video_chapters c
+  WHERE c.video_id=(SELECT video_id FROM params)
+    AND EXISTS (SELECT 1 FROM videos WHERE id=(SELECT video_id FROM params))
+    AND (SELECT count(*) FROM chosen)<=${MAX_VIDEO_MEMBERS}
+    AND EXISTS (SELECT 1 FROM member_ids m
+      WHERE instr(c.id,CAST(m.id AS TEXT)||':member:')=1
+         OR instr(c.id,CAST(m.id AS TEXT)||':legacy:')=1)
+  ORDER BY c.chapter_time,c.id
+  LIMIT ${MAX_VIDEO_CHAPTERS + 1})`;
 const snapshotProjections = [
   `SELECT 0 AS k,v.id,v.title AS name,v.youtube_video_id,v.collaboration_type,
     NULL AS x_user_id,NULL AS role,NULL AS comment,NULL AS order_index,NULL AS can_edit,
@@ -54,12 +69,7 @@ const snapshotProjections = [
   `SELECT 1,m.id,m.name,NULL,NULL,m.x_user_id,m.role,m.comment,m.order_index,m.can_edit,m.is_public_member,NULL,NULL
     FROM chosen INNER JOIN video_members m ON m.id=chosen.id WHERE 1=1`,
   `SELECT 2,c.id,c.chapter_label,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,c.chapter_time,c.note
-    FROM video_chapters c WHERE c.video_id=(SELECT video_id FROM params)
-    AND EXISTS (SELECT 1 FROM videos WHERE id=(SELECT video_id FROM params))
-    AND (SELECT count(*) FROM chosen)<=${MAX_VIDEO_MEMBERS}
-    AND EXISTS (SELECT 1 FROM member_ids m
-      WHERE instr(c.id,CAST(m.id AS TEXT)||':member:')=1
-         OR instr(c.id,CAST(m.id AS TEXT)||':legacy:')=1)`,
+    FROM chapterCandidates c WHERE 1=1`,
 ] as const;
 // Match the actual Worker binding result types. Unexpected legacy storage
 // classes fail closed rather than being coerced into a misleading DTO. For a
@@ -144,6 +154,7 @@ function finalSqlForMemberIds(groupChunkCounts: readonly number[]): string {
     "  FROM member_id_json_groups AS group_row, json_each(group_row.payload) AS member",
     "),",
     chosen + ",",
+    chapterCandidates + ",",
     "snapshotState AS MATERIALIZED (SELECT CASE",
     "  WHEN NOT EXISTS (SELECT 1 FROM videos WHERE id=(SELECT video_id FROM params)) THEN 0",
     "  WHEN (SELECT count(*) FROM chosen)>" + MAX_VIDEO_MEMBERS + " THEN 1 ELSE 2 END AS state),",
@@ -152,17 +163,20 @@ function finalSqlForMemberIds(groupChunkCounts: readonly number[]): string {
     "),",
     "snapshotBudget AS MATERIALIZED (SELECT " + MAX_FINAL_SNAPSHOT_ENVELOPE_BYTES +
       " + COUNT(*) * " + MAX_FINAL_SNAPSHOT_ROW_OVERHEAD_BYTES +
-      " + COALESCE(SUM(" + snapshotWireBytes + "),0) AS wire_bytes, COUNT(*) AS row_count FROM snapshot)",
+      " + COALESCE(SUM(" + snapshotWireBytes + "),0) AS wire_bytes, COUNT(*) AS row_count, " +
+      "COALESCE(SUM(CASE WHEN k=2 THEN 1 ELSE 0 END),0) AS chapter_count FROM snapshot)",
     // Gate each output arm separately. A cross join to the compound snapshot
     // can otherwise materialize the wide payload before checking the budget.
     snapshotProjections.map(sql => sql + " AND (SELECT state FROM snapshotState)=2" +
-      " AND (SELECT wire_bytes FROM snapshotBudget)<=" + MAX_FINAL_SNAPSHOT_WIRE_BYTES).join("\nUNION ALL\n"),
+      " AND (SELECT wire_bytes FROM snapshotBudget)<=" + MAX_FINAL_SNAPSHOT_WIRE_BYTES +
+      " AND (SELECT chapter_count FROM snapshotBudget)<=" + MAX_VIDEO_CHAPTERS).join("\nUNION ALL\n"),
     "UNION ALL",
     // Exactly one state receipt, including when no editable rows are returned.
     // k=5 carries the complete SQL projection count in order_index; k=6 is missing video.
     "SELECT CASE WHEN (SELECT state FROM snapshotState)=0 THEN 6 WHEN (SELECT state FROM snapshotState)=1 THEN 3",
-    " WHEN wire_bytes>" + MAX_FINAL_SNAPSHOT_WIRE_BYTES + " THEN 4 ELSE 5 END,'',NULL,NULL,NULL,NULL,NULL,NULL,",
-    " CASE WHEN (SELECT state FROM snapshotState)=2 AND wire_bytes<=" + MAX_FINAL_SNAPSHOT_WIRE_BYTES + " THEN row_count ELSE NULL END,",
+    " WHEN wire_bytes>" + MAX_FINAL_SNAPSHOT_WIRE_BYTES + " OR chapter_count>" + MAX_VIDEO_CHAPTERS + " THEN 4 ELSE 5 END,'',NULL,NULL,NULL,NULL,NULL,NULL,",
+    " CASE WHEN (SELECT state FROM snapshotState)=2 AND wire_bytes<=" + MAX_FINAL_SNAPSHOT_WIRE_BYTES +
+      " AND chapter_count<=" + MAX_VIDEO_CHAPTERS + " THEN row_count ELSE NULL END,",
     " NULL,NULL,NULL,NULL FROM snapshotBudget",
     "ORDER BY k,order_index,chapter_time,id",
   ].join("\n");
