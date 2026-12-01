@@ -119,6 +119,119 @@ export function summarizeStagedAuditListDiff(row: StagedAuditDiffReceipt): Stage
   }
 }
 
+
+/**
+ * Staged compact metadata projection for the first-oversized-row S2 gap.
+ * This is a separate 16 KiB allocation; the staged before/after diff pair
+ * owns the remaining 32 KiB of the 48 KiB list-row transfer envelope.
+ * It is deliberately not mounted into GET /audit or the public DTO yet.
+ */
+export const STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT = 8 * 1024;
+export const STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT = 16 * 1024;
+export const STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT = 4 * 1024;
+
+export function buildStagedAuditListMetadataSql(where: string): string {
+  const identityColumns = [
+    "a.id", "a.table_name", "a.target_id", "a.operation",
+    "a.actor_user_id", "a.actor_x_user_id", "a.retention_class",
+    "a.restore_strategy", "a.restore_status",
+  ];
+  const metadataColumns = [
+    "a.changed_keys_json", "a.actor_snapshot_json", "a.reason",
+    "a.context", "a.restore_unavailable_reason_code",
+    "a.restore_unavailable_message",
+  ];
+  const nullable = new Set([
+    "a.actor_x_user_id", ...metadataColumns,
+  ]);
+  const safeText = (column: string): string => {
+    const valid = "(typeof(" + column + ") = 'text' AND " +
+      "instr(CAST(" + column + " AS BLOB), X'00') = 0 AND " +
+      "json_valid(json_quote(" + column + ")) = 1)";
+    return nullable.has(column) ? "(" + column + " IS NULL OR " + valid + ")" : valid;
+  };
+  const quoteBytes = (column: string): string =>
+    "(CASE WHEN " + column + " IS NULL THEN 4 ELSE " +
+    "length(CAST(json_quote(" + column + ") AS BLOB)) END)";
+  const identityStorage = identityColumns.map(safeText).join(" AND ") +
+    " AND typeof(a.created_at) = 'integer' AND " +
+    "typeof(a.payload_size_bytes) = 'integer' AND " +
+    "(a.expires_at IS NULL OR typeof(a.expires_at) = 'integer')";
+  const metadataStorage = metadataColumns.map(safeText).join(" AND ");
+  const identityWeight = "128 + " + identityColumns.map(quoteBytes).join(" + ");
+  const metadataWeight = "64 + " + metadataColumns.map(quoteBytes).join(" + ");
+  return [
+    "WITH selected AS MATERIALIZED (",
+    "  SELECT rowid AS rid, row_number() OVER (ORDER BY created_at DESC) AS seq",
+    "  FROM audit_logs" + where + " ORDER BY created_at DESC LIMIT ?",
+    "), sized AS MATERIALIZED (",
+    "  SELECT s.rid, s.seq,",
+    "    CASE WHEN " + identityStorage + " AND (" + identityWeight + ") <= " +
+      STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT + " THEN (" + identityWeight + ") ELSE " +
+      (STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT + 1) + " END AS identity_weight,",
+    "    CASE WHEN " + metadataStorage + " THEN (" + metadataWeight + ") ELSE " +
+      (STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT + 1) + " END AS metadata_weight",
+    "  FROM selected s CROSS JOIN audit_logs a ON a.rowid = s.rid",
+    "), budgeted AS MATERIALIZED (",
+    "  SELECT rid, seq, identity_weight, metadata_weight,",
+    "    sum(identity_weight) OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS identity_cumulative,",
+    "    sum(CASE WHEN metadata_weight BETWEEN 64 AND " + STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT +
+      " THEN metadata_weight ELSE 0 END) OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS metadata_cumulative",
+    "  FROM sized",
+    "), identity_total AS MATERIALIZED (",
+    "  SELECT coalesce(sum(identity_weight), 0) AS weight FROM sized",
+    "), admitted AS MATERIALIZED (",
+    "  SELECT *,",
+    "    CASE WHEN identity_weight <= " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
+      " AND identity_cumulative <= " + STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT +
+      " THEN 1 ELSE 0 END AS identity_admitted,",
+    "    CASE WHEN identity_weight <= " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
+      " AND identity_cumulative <= " + STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT +
+      " AND metadata_weight BETWEEN 64 AND " + STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT +
+      " AND (SELECT weight FROM identity_total) + metadata_cumulative <= " +
+      STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT + " THEN 1 ELSE 0 END AS metadata_admitted",
+    "  FROM budgeted",
+    "), cutoff AS MATERIALIZED (",
+    "  SELECT min(seq) AS seq FROM admitted WHERE identity_admitted = 0",
+    "), prefix AS MATERIALIZED (",
+    "  SELECT * FROM admitted",
+    "  WHERE identity_admitted = 1 AND seq < coalesce((SELECT seq FROM cutoff), 2147483647)",
+    ")",
+    "SELECT 0 AS kind, 0 AS seq,",
+    "  (SELECT count(*) FROM selected) AS selected_count,",
+    "  (SELECT seq FROM cutoff) AS identity_cutoff,",
+    "  CASE WHEN (SELECT seq FROM cutoff) = 1 THEN 1 ELSE 0 END AS first_identity_unavailable,",
+    "  CASE WHEN (SELECT count(*) FROM selected) > (SELECT count(*) FROM prefix) THEN 1 ELSE 0 END AS truncated,",
+    "  coalesce((SELECT sum(identity_weight) FROM prefix), 0) AS identity_weight_total,",
+    "  coalesce((SELECT sum(CASE WHEN metadata_admitted = 1 THEN metadata_weight ELSE 0 END) FROM prefix), 0) AS metadata_weight_total,",
+    "  coalesce((SELECT sum(identity_weight + CASE WHEN metadata_admitted = 1 THEN metadata_weight ELSE 0 END) FROM prefix), 0) AS transfer_weight_total,",
+    "  NULL AS id, NULL AS table_name, NULL AS target_id, NULL AS operation,",
+    "  NULL AS actor_user_id, NULL AS actor_x_user_id, NULL AS retention_class,",
+    "  NULL AS restore_strategy, NULL AS restore_status, NULL AS payload_size_bytes,",
+    "  NULL AS expires_at, NULL AS created_at, NULL AS before_len, NULL AS after_len, NULL AS inverse_len,",
+    "  NULL AS changed_keys_json, NULL AS actor_snapshot_json, NULL AS reason, NULL AS context,",
+    "  NULL AS restore_unavailable_reason_code, NULL AS restore_unavailable_message,",
+    "  NULL AS details_unavailable, NULL AS identity_weight, NULL AS metadata_weight",
+    "UNION ALL",
+    "SELECT 1 AS kind, p.seq, NULL, NULL, NULL, NULL, NULL, NULL, NULL,",
+    "  a.id, a.table_name, a.target_id, a.operation, a.actor_user_id, a.actor_x_user_id,",
+    "  a.retention_class, a.restore_strategy, a.restore_status, a.payload_size_bytes,",
+    "  a.expires_at, a.created_at,",
+    "  length(a.before_json) AS before_len, length(a.after_json) AS after_len,",
+    "  length(a.inverse_patch_json) AS inverse_len,",
+    "  CASE WHEN p.metadata_admitted = 1 THEN a.changed_keys_json ELSE NULL END,",
+    "  CASE WHEN p.metadata_admitted = 1 THEN a.actor_snapshot_json ELSE NULL END,",
+    "  CASE WHEN p.metadata_admitted = 1 THEN a.reason ELSE NULL END,",
+    "  CASE WHEN p.metadata_admitted = 1 THEN a.context ELSE NULL END,",
+    "  CASE WHEN p.metadata_admitted = 1 THEN a.restore_unavailable_reason_code ELSE NULL END,",
+    "  CASE WHEN p.metadata_admitted = 1 THEN a.restore_unavailable_message ELSE NULL END,",
+    "  CASE WHEN p.metadata_admitted = 1 THEN 0 ELSE 1 END AS details_unavailable,",
+    "  p.identity_weight, p.metadata_weight",
+    "FROM prefix p CROSS JOIN audit_logs a ON a.rowid = p.rid",
+    "ORDER BY kind, seq",
+  ].join("\n");
+}
+
 export const adminAuditRoutes = new Hono<AppEnv>();
 
 // ---- GET /audit (audit/page.tsx) ----

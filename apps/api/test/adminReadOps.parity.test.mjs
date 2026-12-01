@@ -705,6 +705,119 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0626 staged audit metadata receipt keeps an oversized first row addressable before transfer", async () => {
+    const {
+      buildStagedAuditListMetadataSql,
+      STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT,
+      STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT,
+    } = await import("../src/routes/adminRead/audit.ts");
+    const db = createSqlite();
+    try {
+      const put = db.prepare(
+        "INSERT INTO audit_logs (id,table_name,target_id,operation,actor_user_id,created_at," +
+        "before_json,after_json,inverse_patch_json,changed_keys_json,actor_snapshot_json,reason,context," +
+        "restore_unavailable_reason_code,restore_unavailable_message) " +
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      );
+      const query = db.prepare(buildStagedAuditListMetadataSql(" WHERE target_id = ?"));
+      const add = (id, target, at, fields = {}) => put.run(
+        id, "videos", target, "UPDATE", "u_carol", at,
+        fields.before ?? "{}", fields.after ?? "{}", fields.inverse ?? "{}",
+        fields.changed ?? null, fields.actor ?? null, fields.reason ?? null,
+        fields.context ?? null, fields.reasonCode ?? null, fields.unavailable ?? null,
+      );
+
+      const huge = "x".repeat(60000);
+      add("wide-first", "wide", T0 + 10, {
+        before: "{}", after: "{}",
+        changed: JSON.stringify(["wide"]),
+        actor: JSON.stringify({ discord_name: huge }),
+        reason: huge, context: huge, unavailable: huge,
+      });
+      const wideRows = query.all("wide", 10);
+      const wideHeader = wideRows[0];
+      const wide = wideRows.find(row => row.kind === 1);
+      assert.equal(wideHeader.kind, 0);
+      assert.equal(wideHeader.selected_count, 1);
+      assert.equal(wideHeader.first_identity_unavailable, 0);
+      assert.equal(wideHeader.truncated, 0);
+      assert.ok(wide);
+      assert.equal(wide.id, "wide-first", "oversized first row keeps its stable audit ID");
+      assert.equal(wide.actor_user_id, "u_carol", "immutable actor ID remains available");
+      assert.equal(wide.target_id, "wide");
+      assert.equal(wide.details_unavailable, 1);
+      for (const field of [
+        "changed_keys_json", "actor_snapshot_json", "reason", "context",
+        "restore_unavailable_reason_code", "restore_unavailable_message",
+      ]) assert.equal(wide[field], null, field + " must be masked in SQL before D1 returns it");
+      assert.ok(wide.metadata_weight > STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT);
+      assert.ok(wideHeader.transfer_weight_total <= STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT);
+      assert.deepEqual([wide.before_len, wide.after_len, wide.inverse_len], [2, 2, 2]);
+
+      add("ordinary", "ordinary", T0 + 20, {
+        changed: '["title"]',
+        actor: JSON.stringify({ discord_name: "immutable actor" }),
+        reason: "approved", context: "context",
+      });
+      const ordinaryRows = query.all("ordinary", 10);
+      const ordinary = ordinaryRows.find(row => row.kind === 1);
+      assert.equal(ordinary.details_unavailable, 0);
+      assert.equal(ordinary.reason, "approved");
+      assert.equal(ordinary.context, "context");
+      assert.equal(ordinary.actor_snapshot_json, JSON.stringify({ discord_name: "immutable actor" }));
+      assert.equal(ordinary.changed_keys_json, '["title"]');
+
+      // Each row fits the per-row ceiling, but the cumulative metadata budget
+      // admits only a newest-first prefix. The identity receipt remains for
+      // every selected row, so the unavailable suffix is never a false empty.
+      for (let i = 0; i < 6; i++) add("aggregate-" + i, "aggregate", T0 + 100 + i, {
+        changed: JSON.stringify(["k".repeat(900)]),
+        actor: JSON.stringify({ name: "a".repeat(900) }),
+        reason: "r".repeat(900),
+        context: "c".repeat(900),
+      });
+      const aggregateRows = query.all("aggregate", 10);
+      const aggregateHeader = aggregateRows[0];
+      const aggregate = aggregateRows.filter(row => row.kind === 1);
+      assert.equal(aggregate.length, 6);
+      assert.deepEqual(aggregate.map(row => row.id), [
+        "aggregate-5", "aggregate-4", "aggregate-3",
+        "aggregate-2", "aggregate-1", "aggregate-0",
+      ]);
+      const unavailableAt = aggregate.findIndex(row => row.details_unavailable === 1);
+      assert.ok(unavailableAt > 0 && unavailableAt < aggregate.length);
+      assert.ok(aggregate.slice(0, unavailableAt).every(row => row.details_unavailable === 0));
+      assert.ok(aggregate.slice(unavailableAt).every(row => row.details_unavailable === 1));
+      assert.ok(aggregateHeader.transfer_weight_total <= STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT);
+      assert.ok(aggregateHeader.metadata_weight_total <= STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT);
+
+      add("bad-metadata", "bad-metadata", T0 + 30, {
+        changed: '["ok"]', actor: JSON.stringify({ name: "ok" }),
+        reason: Buffer.from([0x80, 0x81]),
+        context: "nul" + String.fromCharCode(0) + "tail",
+      });
+      const badRows = query.all("bad-metadata", 10);
+      const bad = badRows.find(row => row.kind === 1);
+      assert.ok(bad);
+      assert.equal(bad.id, "bad-metadata");
+      assert.equal(bad.details_unavailable, 1);
+      assert.equal(bad.reason, null, "BLOB metadata is not transferred");
+      assert.equal(bad.context, null, "NUL metadata is not transferred");
+
+      add("bad-identity", "t".repeat(5000), T0 + 40, { reason: "small" });
+      const badIdentity = query.all("t".repeat(5000), 10);
+      assert.equal(badIdentity[0].selected_count, 1);
+      assert.equal(badIdentity[0].first_identity_unavailable, 1);
+      assert.equal(badIdentity[0].truncated, 1);
+      assert.equal(badIdentity.filter(row => row.kind === 1).length, 0,
+        "an unaddressable first identity is an explicit failure receipt, never an empty success");
+      assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
+    } finally {
+      db.close();
+    }
+  });
+
   test("S2 budget: oversized payload rows return lengths only (no bodies) and stay under 64 KiB", async () => {
     const big = "あ".repeat(40_000);
     for (let i = 0; i < 100; i += 1) {
