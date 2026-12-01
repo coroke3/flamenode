@@ -375,9 +375,10 @@ export function requireInspectorResult(reply, method) {
 
 /**
  * Convert one complete V8 CPUProfile into busy milliseconds and the largest
- * non-idle sample quantum. Validate every node/sample/delta before returning,
- * so malformed profiles cannot become a numeric zero. Measurement eligibility
- * additionally requires positive observed sampled time (see below).
+ * observed sample interval. Busy CPU uses non-idle samples only, but uncertainty
+ * includes every interval because an idle-ending interval can contain work
+ * between samples. Validate every node/sample/delta before returning; measured
+ * eligibility separately requires positive observed sampled time.
  */
 function decodeCpuProfileUs(profile) {
   const invalid = () => { throw new Error("CPU profiler returned malformed profile"); };
@@ -409,11 +410,11 @@ function decodeCpuProfileUs(profile) {
       || !Number.isSafeInteger(deltaUs) || deltaUs < 0 || deltaUs > remainingUs) invalid();
     remainingUs -= deltaUs;
     // The validated duration bounds the integer sum to a safe integer.
-    // Validate idle deltas too; only non-idle work contributes to busy time/resolution.
-    if (functionById.get(sampleId) !== "(idle)") {
-      busyUs += deltaUs;
-      if (deltaUs > maxDeltaUs) maxDeltaUs = deltaUs;
-    }
+    // The stack is observed only at sample time: an interval ending in idle may
+    // still contain work before that sample. Count every delta as uncertainty,
+    // but only non-idle samples as observed busy CPU.
+    if (deltaUs > maxDeltaUs) maxDeltaUs = deltaUs;
+    if (functionById.get(sampleId) !== "(idle)") busyUs += deltaUs;
   }
   return { busyUs, maxDeltaUs, unsampledTailUs: remainingUs,
     sampledUs: profile.endTime - profile.startTime - remainingUs };
@@ -3796,7 +3797,7 @@ async function createWranglerTarget(plan, opts) {
 
   // The sampler on this host does not tick every SAMPLING_US. Retain the
   // largest per-profile sampling uncertainty (requested interval or largest
-  // observed non-idle delta, plus the uncovered tail) across measured requests.
+  // observed sample delta, idle or non-idle, plus the uncovered tail) across measured requests.
   // This is conservative under the existing sampling model, not proof of actual CPU.
   let quantumMs = SAMPLING_US / 1000;
   let countQuantum = false;
@@ -3903,7 +3904,7 @@ async function createWranglerTarget(plan, opts) {
     supportsCacheApi: true,
     get resolutionMs() { return quantumMs; },
     digits: 2,
-    cpuSource: `V8 sampling profiler (${SAMPLING_US}us interval, non-idle samples) attached to wrangler dev --local (workerd) via inspector; local D1/R2 SIMULATOR CPU INCLUDED (--d1 sim); local, not production`,
+    cpuSource: `V8 sampling profiler (${SAMPLING_US}us interval, busy CPU from non-idle samples; uncertainty from all sample intervals) attached to wrangler dev --local (workerd) via inspector; local D1/R2 SIMULATOR CPU INCLUDED (--d1 sim); local, not production`,
     supportsCold: true,
     diagnosticToolVersionReceipt: () => spawnSync(process.execPath, [wranglerBin, "--version"], DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS),
     ...(opts.operationModeKv === true ? {

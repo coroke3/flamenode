@@ -5343,13 +5343,13 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
     timeDeltas: [5000, 2000, 3000],
   };
   const stopped = requireInspectorResult({ id: 2, result: { profile: validProfile } }, "Profiler.stop");
-  assert.deepEqual(summarizeCpuProfile(stopped.profile), { busyMs: 5, maxDeltaMs: 3 });
+  assert.deepEqual(summarizeCpuProfile(stopped.profile), { busyMs: 5, maxDeltaMs: 5 });
   assert.deepEqual(summarizeCpuProfile({
     startTime: 0, endTime: 1100,
     nodes: [{ id: 1, callFrame: { functionName: "(idle)" } }],
     samples: [1],
     timeDeltas: [1000],
-  }), { busyMs: 0, maxDeltaMs: 0 }, "a complete idle-only profile remains a valid zero-work receipt");
+  }), { busyMs: 0, maxDeltaMs: 1 }, "a complete idle-only profile remains a valid zero-work receipt with a measured 1ms interval");
   assert.deepEqual(summarizeCpuProfile({
     startTime: 100, endTime: 100,
     nodes: [{ id: 1, callFrame: { functionName: "handler" } }],
@@ -5360,7 +5360,7 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
   // Structurally valid receipts may still supply no actual sampled time.
   // A positive idle-only delta is evidence, and must not be rejected.
   assert.deepEqual(summarizeMeasuredCpuProfile(validProfile, 100),
-    { busyMs: 5, maxDeltaMs: 3, unsampledTailMs: 0, resolutionMs: 3 });
+    { busyMs: 5, maxDeltaMs: 5, unsampledTailMs: 0, resolutionMs: 5 });
   for (const interval of [0, 1, 1000, 1_000_000]) {
     for (const samples of [[1], [2], [1, 2, 1]]) {
       const zeroOnly = { ...validProfile, startTime: 0, endTime: interval,
@@ -5377,7 +5377,7 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
       for (const samplingUs of [1, 100, 500, 1000, 2000]) {
         assert.deepEqual(summarizeMeasuredCpuProfile(positive, samplingUs), {
           ...sampled, unsampledTailMs,
-          resolutionMs: (Math.max(samplingUs, samples.includes(2) && samples.length === 1 ? 1 : 0) + interval - 1) / 1000,
+          resolutionMs: (Math.max(samplingUs, 1) + interval - 1) / 1000,
         });
       }
     }
@@ -5396,14 +5396,41 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
     assert.equal(judge(measured.busyMs, budgetMs, { resolutionMs: 0.1, kind }), "PASS");
     assert.equal(judge(measured.busyMs, budgetMs, { resolutionMs: measured.resolutionMs, kind }), "INCONCLUSIVE");
   }
+  // A long delta ending in idle is still uncertainty: work may have run between samples.
+  const sparseIdleGap = {
+    startTime: 0, endTime: 7101,
+    nodes: [
+      { id: 1, callFrame: { functionName: "(idle)" } },
+      { id: 2, callFrame: { functionName: "handler" } },
+    ],
+    samples: [2, 1],
+    timeDeltas: [100, 7001],
+  };
+  const sparseMeasured = summarizeMeasuredCpuProfile(sparseIdleGap, 100);
+  assert.deepEqual(sparseMeasured,
+    { busyMs: 0.1, maxDeltaMs: 7.001, unsampledTailMs: 0, resolutionMs: 7.001 });
+  assert.equal(judge(sparseMeasured.busyMs, 7, { resolutionMs: 0.1 }), "PASS",
+    "busy-only uncertainty would have admitted this S2 sample");
+  assert.equal(judge(sparseMeasured.busyMs, 7, { resolutionMs: sparseMeasured.resolutionMs }), "INCONCLUSIVE",
+    "the full idle-ending interval prevents a false CPU PASS");
+  const idleOnlyGap = {
+    startTime: 0, endTime: 7001,
+    nodes: [{ id: 1, callFrame: { functionName: "(idle)" } }],
+    samples: [1], timeDeltas: [7001],
+  };
+  const idleOnlyMeasured = summarizeMeasuredCpuProfile(idleOnlyGap, 100);
+  assert.deepEqual(idleOnlyMeasured,
+    { busyMs: 0, maxDeltaMs: 7.001, unsampledTailMs: 0, resolutionMs: 7.001 });
+  assert.equal(judge(0, 7, { resolutionMs: idleOnlyMeasured.resolutionMs }), "INCONCLUSIVE");
+
   // The uncovered tail adds to, not substitutes for, the requested interval
-  // and observed non-idle quantum; retain exact arithmetic near safe bounds.
+  // and observed sample interval; retain exact arithmetic near safe bounds.
   assert.deepEqual(summarizeMeasuredCpuProfile({ ...validProfile,
     endTime: validProfile.endTime + 1000 }, 5000),
-    { busyMs: 5, maxDeltaMs: 3, unsampledTailMs: 1, resolutionMs: 6 });
+    { busyMs: 5, maxDeltaMs: 5, unsampledTailMs: 1, resolutionMs: 6 });
   assert.deepEqual(summarizeMeasuredCpuProfile({ ...validProfile,
     startTime: Number.MAX_SAFE_INTEGER - 10_001, endTime: Number.MAX_SAFE_INTEGER }, 100),
-    { busyMs: 5, maxDeltaMs: 3, unsampledTailMs: 0.001, resolutionMs: 3.001 });
+    { busyMs: 5, maxDeltaMs: 5, unsampledTailMs: 0.001, resolutionMs: 5.001 });
   assert.throws(() => summarizeMeasuredCpuProfile({ ...validProfile, timeDeltas: [0, -1, 0] }, 100),
     /malformed profile/, "structural validation runs before measurement eligibility");
 
@@ -5480,11 +5507,11 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
   // trailing interval; do not accept an impossible total, even if idle.
   for (const gap of [0, 1, 1000, 100_000]) {
     assert.deepEqual(summarizeCpuProfile({ ...validProfile, endTime: validProfile.endTime + gap }),
-      { busyMs: 5, maxDeltaMs: 3 });
+      { busyMs: 5, maxDeltaMs: 5 });
   }
   assert.deepEqual(summarizeCpuProfile({ ...validProfile,
     startTime: Number.MAX_SAFE_INTEGER - 10_000, endTime: Number.MAX_SAFE_INTEGER,
-  }), { busyMs: 5, maxDeltaMs: 3 });
+  }), { busyMs: 5, maxDeltaMs: 5 });
   for (const fault of [
     { startTime: undefined }, { endTime: undefined }, { startTime: null }, { endTime: null },
     { startTime: "100" }, { endTime: "10100" }, { startTime: NaN }, { endTime: Infinity },
