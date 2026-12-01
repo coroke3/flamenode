@@ -168,29 +168,131 @@ test("MIG-0603: approved-X and staff joined authorization preserves CURRENT deny
   }
 });
 
-test("MIG-0603: joined approved-X lookup preserves CURRENT whitespace trimming and cannot leak link failures", async () => {
+test("MIG-0603: joined approved-X lookup matches CURRENT ECMAScript trimming and excludes empty subjects", async () => {
   const sqlite = createSqlite();
   try {
     seed(sqlite);
-    // CURRENT approvedXIdsWhere trims IDs returned from the approved X link
-    // read. The joined version must match staff's unpadded X ID, too.
-    sqlite.exec("UPDATE x_user_account_links SET x_user_id=' mgr_x ' WHERE x_user_id='mgr_x'");
-    sqlite.exec("UPDATE x_users SET id=' mgr_x ' WHERE id='mgr_x'");
     const d1 = createVideoStatusD1(sqlite);
     const db = drizzle(d1, { schema });
     const manager = { id: "u_mgr", role: "user" };
-    assert.equal(await canEditEvent(db, manager, "evA", "video.status"), true,
-      "canonical CURRENT resolver still grants linked, approved padded X");
-    const start = d1.stats.statements;
-    assert.deepEqual(await checkManageVideoStatusAccess(db, manager, "evA", "v1"), { ok: true });
-    assert.equal(d1.stats.statements - start, 2, "joined permission + exact link only");
-    sqlite.exec("DROP TABLE video_events");
-    const unauth = { id: "u_plain", role: "user" };
-    assert.deepEqual(await checkManageVideoStatusAccess(db, unauth, "evA", "v1"), {
+    const plain = { id: "u_plain", role: "user" };
+    const denyPermission = {
       ok: false, message: "このイベントの作品審査権限がありません。",
-    }, "an unauthorized caller must be denied before querying the missing link table");
+    };
+    const setManagerLink = sqlite.prepare(
+      'UPDATE x_user_account_links SET x_user_id = ? WHERE auth_user_id = "u_mgr"',
+    );
+    const trimCharacters = [
+      "\u0009", "\u000A", "\u000B", "\u000C", "\u000D", "\u0020",
+      "\u00A0", "\u1680", "\u2000", "\u2001", "\u2002", "\u2003",
+      "\u2004", "\u2005", "\u2006", "\u2007", "\u2008", "\u2009",
+      "\u200A", "\u2028", "\u2029", "\u202F", "\u205F", "\u3000",
+      "\uFEFF",
+    ];
+    const paddedIds = trimCharacters.map((char) => char + "mgr_x" + char);
+    paddedIds.push("\t\u00A0\u3000\uFEFFmgr_x\u2028\u2000");
+    for (let i = 0; i < paddedIds.length; i++) {
+      const raw = paddedIds[i];
+      insert(sqlite, "x_users", {
+        id: raw, x_name: "Legacy manager " + i, approval_status: "approved",
+      });
+      setManagerLink.run(raw);
+      assert.equal(
+        await canEditEvent(db, manager, "evA", "video.status"),
+        true,
+        "CURRENT String.trim grants every ECMAScript-padded approved X ID: " + i,
+      );
+      const start = d1.stats.statements;
+      assert.deepEqual(
+        await checkManageVideoStatusAccess(db, manager, "evA", "v1"),
+        { ok: true },
+        "joined preflight preserves CURRENT for padded X ID: " + i,
+      );
+      assert.equal(
+        d1.stats.statements - start, 2,
+        "one joined grant read plus exact video link, with no extra pre-read: " + i,
+      );
+      setManagerLink.run("mgr_x");
+      sqlite.prepare("DELETE FROM x_users WHERE id = ?").run(raw);
+    }
+
+    // CURRENT trims only the ends and does not treat U+200B as whitespace.
+    for (const raw of ["\u200Bmgr_x\u200B", "\u00A0mgr\u00A0_x\u3000"]) {
+      insert(sqlite, "x_users", {
+        id: raw, x_name: "Untrimmed legacy manager", approval_status: "approved",
+      });
+      setManagerLink.run(raw);
+      assert.equal(
+        await canEditEvent(db, manager, "evA", "video.status"),
+        false,
+        "CURRENT does not trim U+200B or internal whitespace",
+      );
+      const start = d1.stats.statements;
+      assert.deepEqual(
+        await checkManageVideoStatusAccess(db, manager, "evA", "v1"),
+        denyPermission,
+      );
+      assert.equal(
+        d1.stats.statements - start, 1,
+        "a nonmatching normalized ID is denied before the exact video link",
+      );
+      setManagerLink.run("mgr_x");
+      sqlite.prepare("DELETE FROM x_users WHERE id = ?").run(raw);
+    }
+
+    // A legacy empty staff subject and a matching approved link are valid TEXT
+    // values, but CURRENT filters the normalized empty ID before staff lookup.
+    // The link and staff IDs both have corresponding x_users rows.
+    insert(sqlite, "x_users", {
+      id: "", x_name: "Empty legacy X", approval_status: "approved",
+    });
+    insert(sqlite, "x_user_account_links", {
+      x_user_id: "", auth_user_id: "u_plain", link_role: "owner",
+      created_at: 1, updated_at: 1,
+    });
+    insert(sqlite, "event_staff", {
+      id: "empty-x-staff", event_id: "evA", x_user_id: "",
+      display_name: "Empty legacy staff", permission_preset: "owner",
+      custom_permission_keys_json: null, is_public: 0, public_role_label: null,
+      created_at: 1, updated_at: 1,
+    });
+    const emptySubjects = ["", " ", "\t", "\u00A0", "\u3000", "\uFEFF", "\t\u00A0\u3000\uFEFF"];
+    for (let i = 0; i < emptySubjects.length; i++) {
+      const raw = emptySubjects[i];
+      if (i > 0) {
+        insert(sqlite, "x_users", {
+          id: raw, x_name: "Whitespace-only legacy X " + i, approval_status: "approved",
+        });
+        sqlite.prepare(
+          'UPDATE x_user_account_links SET x_user_id = ? WHERE auth_user_id = "u_plain"',
+        ).run(raw);
+      }
+      assert.equal(
+        await canEditEvent(db, plain, "evA", "video.status"),
+        false,
+        "CURRENT drops empty/whitespace-only normalized X IDs: " + i,
+      );
+      const start = d1.stats.statements;
+      assert.deepEqual(
+        await checkManageVideoStatusAccess(db, plain, "evA", "v1"),
+        denyPermission,
+        "empty normalized X ID cannot match an empty event_staff subject: " + i,
+      );
+      assert.equal(
+        d1.stats.statements - start, 1,
+        "empty normalized subject is denied before the exact video link: " + i,
+      );
+    }
+
+    sqlite.exec("DROP TABLE video_events");
+    assert.deepEqual(
+      await checkManageVideoStatusAccess(db, plain, "evA", "v1"),
+      denyPermission,
+      "unauthorized caller is denied before querying the missing link table",
+    );
     assert.equal(d1.stats.batches, 0);
     assert.equal(d1.stats.writes, 0);
+    assert.ok(d1.stats.maxBinds <= 100);
   } finally {
     sqlite.close();
   }
@@ -1304,6 +1406,107 @@ test("MIG-0603: reviewer cannot borrow admin-only CostGuard feature to bypass di
 });
 
 
+test("MIG-0603: atomic manage grant matches CURRENT Unicode trim and rejects a revoked link in-batch", async () => {
+  const sqlite = createSqlite();
+  try {
+    seed(sqlite);
+    sqlite.exec('UPDATE "user" SET is_tos_accepted=1');
+    enableStatusCostGuard(sqlite);
+    const d1 = createVideoStatusD1(sqlite);
+    const db = drizzle(d1, { schema });
+    const manager = { id: "u_mgr", role: "user" };
+    const denyPermission = {
+      ok: false, message: "このイベントの作品審査権限がありません。",
+    };
+    const padded = "\u00A0mgr_x\u3000";
+    insert(sqlite, "x_users", {
+      id: padded, x_name: "Legacy padded manager", approval_status: "approved",
+    });
+    sqlite.prepare(
+      'UPDATE x_user_account_links SET x_user_id = ? WHERE auth_user_id = "u_mgr"',
+    ).run(padded);
+
+    assert.equal(await canEditEvent(db, manager, "evA", "video.status"), true);
+    const snapshot = await loadManageVideoStatusSnapshot(db, manager, "evA", "v1");
+    assert.equal(snapshot.ok, true, "Unicode-padded approved X remains a valid preload grant");
+    const allowStart = d1.stats.statements;
+    await db.batch([
+      planManageVideoStatusCommitAssertion(
+        db, manager, "evA", "v1", "tok-mgr", "manage_video_status",
+        snapshot.rebuildEventIds,
+      ),
+      db.run(sql.raw("UPDATE videos SET visibility_status='public' WHERE id='v1'")),
+      db.run(sql.raw(
+        "INSERT INTO audit_logs (id,table_name,target_id,operation,actor_user_id,created_at) " +
+        "VALUES ('unicode-x-audit','videos','v1','UPDATE','u_mgr',1000)",
+      )),
+      db.run(sql.raw(
+        "INSERT INTO notification_outbox (id,type,payload_json,status,created_at) " +
+        "VALUES ('unicode-x-outbox','video_posted','{}','pending',1000)",
+      )),
+    ].map((item) => preparedStatusTestBatchItem(db, item)));
+    assert.equal(d1.stats.statements - allowStart, 4,
+      "grant and status/audit/outbox writes stay in one batch with no extra pre-read");
+    assert.equal(
+      sqlite.prepare("SELECT visibility_status FROM videos WHERE id='v1'").get().visibility_status,
+      "public",
+    );
+    assert.equal(sqlite.prepare(
+      "SELECT COUNT(*) AS n FROM audit_logs WHERE id='unicode-x-audit'",
+    ).get().n, 1);
+    assert.equal(sqlite.prepare(
+      "SELECT COUNT(*) AS n FROM notification_outbox WHERE id='unicode-x-outbox'",
+    ).get().n, 1);
+
+    // The actor's approved X link is revoked after preload. The stale snapshot
+    // must not authorize the commit-time grant fence or any later side effect.
+    sqlite.exec("UPDATE videos SET visibility_status='pending' WHERE id='v1'");
+    sqlite.exec('DELETE FROM x_user_account_links WHERE auth_user_id = "u_mgr"');
+    assert.equal(await canEditEvent(db, manager, "evA", "video.status"), false);
+    const preflightStart = d1.stats.statements;
+    assert.deepEqual(await checkManageVideoStatusAccess(db, manager, "evA", "v1"), denyPermission);
+    assert.equal(d1.stats.statements - preflightStart, 1,
+      "revoked link is denied before the exact video link");
+    const writesBeforeDeny = d1.stats.writes;
+    const denyStart = d1.stats.statements;
+    await assert.rejects(db.batch([
+      planManageVideoStatusCommitAssertion(
+        db, manager, "evA", "v1", "tok-mgr", "manage_video_status",
+        snapshot.rebuildEventIds,
+      ),
+      db.run(sql.raw("UPDATE videos SET visibility_status='public' WHERE id='v1'")),
+      db.run(sql.raw(
+        "INSERT INTO audit_logs (id,table_name,target_id,operation,actor_user_id,created_at) " +
+        "VALUES ('unicode-x-stale-audit','videos','v1','UPDATE','u_mgr',1001)",
+      )),
+      db.run(sql.raw(
+        "INSERT INTO notification_outbox (id,type,payload_json,status,created_at) " +
+        "VALUES ('unicode-x-stale-outbox','video_posted','{}','pending',1001)",
+      )),
+    ].map((item) => preparedStatusTestBatchItem(db, item))),
+    /malformed JSON|not-valid-json/,
+    "revoked approved-X link must abort the first atomic statement",
+    );
+    assert.equal(d1.stats.statements - denyStart, 1,
+      "no later DML or fourth pre-read occurs after stale grant denial");
+    assert.equal(d1.stats.writes, writesBeforeDeny,
+      "revoked grant has no status, audit or outbox side effects");
+    assert.equal(
+      sqlite.prepare("SELECT visibility_status FROM videos WHERE id='v1'").get().visibility_status,
+      "pending",
+    );
+    assert.equal(sqlite.prepare(
+      "SELECT COUNT(*) AS n FROM audit_logs WHERE id='unicode-x-stale-audit'",
+    ).get().n, 0);
+    assert.equal(sqlite.prepare(
+      "SELECT COUNT(*) AS n FROM notification_outbox WHERE id='unicode-x-stale-outbox'",
+    ).get().n, 0);
+    assert.ok(d1.stats.maxBinds <= 100);
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("MIG-0603: atomic grant fails closed when joined approved staff exceeds 256 after preload", async () => {
   const sqlite = createSqlite();
   try {
@@ -1315,9 +1518,15 @@ test("MIG-0603: atomic grant fails closed when joined approved staff exceeds 256
     const manager = { id: "u_mgr", role: "user" };
     function addStaff(i) {
       const xId = "commit_cap_x_" + i;
+      const linkedXId = " " + xId + "　";
+      // CURRENT normalizes the approved link, while the staff row stores the
+      // canonical ID. The atomic count fence must include every padded row.
       insert(sqlite, "x_users", { id: xId, x_name: xId, approval_status: "approved" });
+      insert(sqlite, "x_users", {
+        id: linkedXId, x_name: "Linked " + xId, approval_status: "approved",
+      });
       insert(sqlite, "x_user_account_links", {
-        x_user_id: xId, auth_user_id: "u_mgr", link_role: "manager",
+        x_user_id: linkedXId, auth_user_id: "u_mgr", link_role: "manager",
       });
       insert(sqlite, "event_staff", {
         id: "commit_cap_staff_" + i, event_id: "evA", x_user_id: xId,

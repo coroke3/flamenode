@@ -38,10 +38,10 @@ export const MAX_VIDEO_STATUS_NOTIFICATION_PAYLOAD_BYTES = 8 * 1024;
 export const MAX_VIDEO_STATUS_NOTIFICATION_ID_LENGTH = 128;
 
 
-// Match String.prototype.trim() used by CURRENT's video-status notification
-// recipient resolution. SQLite trim(X) removes only U+0020 by default:
-// imported recipient IDs padded with tabs, NBSP, ideographic spaces or BOM
-// would otherwise silently suppress an authorized notification.
+// Match String.prototype.trim() used by CURRENT's approved-X ID and
+// video-status notification recipient resolution. SQLite trim(X) removes
+// only U+0020 by default; imported IDs padded with tabs, NBSP, ideographic
+// spaces or BOM would otherwise change authorization or suppress notices.
 // This is a fixed server-owned constant; never accept trim characters from
 // request JSON. U+200B intentionally is NOT in the ECMAScript trim set.
 const ECMASCRIPT_TRIM_CHARS =
@@ -353,7 +353,8 @@ async function hasManageVideoStatusGrant(
     .from(eventStaff)
     .innerJoin(
       xUserAccountLinks,
-      sql`${eventStaff.x_user_id} = trim(${xUserAccountLinks.x_user_id})`,
+      sql`${eventStaff.x_user_id} = trim(${xUserAccountLinks.x_user_id}, ${ECMASCRIPT_TRIM_CHARS})
+        AND trim(${xUserAccountLinks.x_user_id}, ${ECMASCRIPT_TRIM_CHARS}) <> ''`,
     )
     .innerJoin(xUsers, eq(xUsers.id, xUserAccountLinks.x_user_id))
     .where(
@@ -555,7 +556,8 @@ export function planManageVideoStatusCommitAssertion(
       : sql`EXISTS (
       SELECT 1 FROM ${eventStaff}
       INNER JOIN ${xUserAccountLinks}
-        ON ${eventStaff.x_user_id} = trim(${xUserAccountLinks.x_user_id})
+        ON ${eventStaff.x_user_id} = trim(${xUserAccountLinks.x_user_id}, ${ECMASCRIPT_TRIM_CHARS})
+        AND trim(${xUserAccountLinks.x_user_id}, ${ECMASCRIPT_TRIM_CHARS}) <> ''
       INNER JOIN ${xUsers}
         ON ${xUsers.id} = ${xUserAccountLinks.x_user_id}
       WHERE ${eventStaff.event_id} = ${eventId}
@@ -691,7 +693,8 @@ export function planManageVideoStatusCommitAssertion(
           THEN 1 ELSE 0 END AS oversized_custom
         FROM "event_staff" bounded_staff
         INNER JOIN "x_user_account_links" bounded_link
-          ON bounded_staff."x_user_id" = trim(bounded_link."x_user_id")
+          ON bounded_staff."x_user_id" = trim(bounded_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS})
+          AND trim(bounded_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS}) <> ''
         INNER JOIN "x_users" bounded_x
           ON bounded_x."id" = bounded_link."x_user_id"
         WHERE bounded_staff."event_id" = ${eventId}
