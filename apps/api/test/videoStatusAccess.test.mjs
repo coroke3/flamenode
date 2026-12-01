@@ -1548,6 +1548,57 @@ test("MIG-0603: atomic grant fails closed when joined approved staff exceeds 256
       "public", "exactly 256 approved staff rows still allow the update");
     sqlite.exec("UPDATE videos SET visibility_status='pending'");
 
+    // CURRENT deduplicates approved X IDs after String.trim(). This candidate
+    // still caps joined rows, so a second raw approved alias for the same
+    // normalized subject is conservatively rejected. This characterizes the
+    // bounded fail-closed behavior; it is NOT a claim of CURRENT parity.
+    const duplicateAlias = "\\tmgr_x";
+    assert.equal(duplicateAlias.trim(), "mgr_x");
+    insert(sqlite, "x_users", {
+      id: duplicateAlias, x_name: "Duplicate manager alias", approval_status: "approved",
+    });
+    insert(sqlite, "x_user_account_links", {
+      x_user_id: duplicateAlias, auth_user_id: "u_mgr", link_role: "manager",
+    });
+    const aliasPreflightStart = d1.stats.statements;
+    await assert.rejects(
+      checkManageVideoStatusAccess(db, manager, "evA", "v1"),
+      /manage_video_status_staff_read_limit_exceeded/,
+      "256 distinct staff plus one duplicate normalized link alias exceeds the joined-row cap",
+    );
+    assert.equal(d1.stats.statements - aliasPreflightStart, 1,
+      "duplicate-alias overflow is denied before the exact video association read");
+
+    const aliasWritesBefore = d1.stats.writes;
+    const aliasCommitStart = d1.stats.statements;
+    await assert.rejects(db.batch([
+      planManageVideoStatusCommitAssertion(
+        db, manager, "evA", "v1", "tok-mgr", "manage_video_status", ["evA"],
+      ),
+      db.run(sql`UPDATE videos SET visibility_status='public' WHERE id='v1'`),
+      db.run(sql`INSERT INTO audit_logs
+        (id,table_name,target_id,operation,actor_user_id,created_at)
+        VALUES ('staff-alias-audit','videos','v1','UPDATE','u_mgr',1000)`),
+      db.run(sql`INSERT INTO notification_outbox
+        (id,type,payload_json,status,created_at)
+        VALUES ('staff-alias-outbox','video_posted','{}','pending',1000)`),
+    ].map(item => preparedStatusTestBatchItem(db, item))),
+    /malformed JSON|not-valid-json/,
+    "commit-time fence rejects a duplicate alias added after the valid 256-row preload");
+    assert.equal(d1.stats.statements - aliasCommitStart, 1,
+      "duplicate-alias overflow aborts in the first atomic D1 statement");
+    assert.equal(d1.stats.writes, aliasWritesBefore,
+      "duplicate-alias overflow has no video, audit or outbox writes");
+    assert.equal(sqlite.prepare("SELECT visibility_status FROM videos WHERE id='v1'").get().visibility_status,
+      "pending");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE id='staff-alias-audit'").get().n, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox WHERE id='staff-alias-outbox'").get().n, 0);
+
+    sqlite.prepare(
+      "DELETE FROM x_user_account_links WHERE x_user_id=? AND auth_user_id='u_mgr'",
+    ).run(duplicateAlias);
+    sqlite.prepare("DELETE FROM x_users WHERE id=?").run(duplicateAlias);
+
     // Another writer links the 257th approved staff row AFTER the successful
     // preload; the stale preflight grant must no longer authorize a mutation.
     addStaff(255);
