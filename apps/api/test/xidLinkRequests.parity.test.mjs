@@ -258,6 +258,14 @@ test("SA-090/091 T08 middleware carries the exact authorizing X identity and den
   assert.equal(reviewer.status, 200);
   assert.deepEqual(await reviewer.json(), { actorXUserId: "x_staff" });
 
+  // The selected Active X is not always the identity that grants this permission.
+  // Middleware must carry the resolver's granting X into the audit context.
+  const differentSelectedX = await requestAs({
+    id: "u_multi", role: "user", active_x_user_id: "x_m1",
+  });
+  assert.equal(differentSelectedX.status, 200);
+  assert.deepEqual(await differentSelectedX.json(), { actorXUserId: "x_staff" });
+
   const denied = await requestAs({ id: "u_other", role: "user", active_x_user_id: "x_other" });
   assert.equal(denied.status, 403);
   assert.deepEqual(await denied.json(), {
