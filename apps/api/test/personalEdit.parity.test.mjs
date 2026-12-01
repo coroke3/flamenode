@@ -1371,7 +1371,7 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("U02e: primary-first four-event staff projection and overflow guard", async () => {
+  test("U02e: primary-first four-event compact staff receipt and byte-budget guard", async () => {
     const linkedCount = sqlite.prepare("SELECT COUNT(*) AS n FROM x_user_account_links WHERE auth_user_id = ?").get("u_many").n;
     assert.equal(linkedCount, 81);
     const insertStaff = sqlite.prepare("INSERT INTO event_staff (id, event_id, x_user_id, display_name, permission_preset, custom_permission_keys_json) VALUES (?, ?, ?, ?, ?, ?)");
@@ -1405,17 +1405,56 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(actual.body.access.canOfferEventMode, true);
       readOnly(actual, paths[0]);
 
+      const assertAccessParity = async () => {
+        const expected = [
+          await refEdit("many", "ed-staff-boundary", "event"),
+          await refPermissions("many", "ed-staff-boundary", "event"),
+          await refFormOptions("many", "ed-staff-boundary", "event"),
+        ];
+        for (let index = 0; index < paths.length; index += 1) {
+          const response = await call(paths[index], "tok-many");
+          assert.equal(response.status, expected[index].status ?? 200, paths[index]);
+          assert.deepEqual(canon(response.body), canon(expected[index].body), paths[index]);
+          readOnly(response, paths[index]);
+        }
+      };
+
       clearStaff();
-      // Exactly 100 relevant rows are complete; the 101st must reject every access projection.
-      for (let i = 0; i < 100; i += 1) {
+      // More than 100 relevant rows remain complete: the one-statement receipt aggregates by event.
+      for (let i = 0; i < 101; i += 1) {
         insertStaff.run(`u0717-relevant-${i}`, i < 81 ? "u0717-zprimary" : "u0717-a", `many_${i % 81}`, `Relevant ${i}`, "manager", null);
       }
-      for (const path of paths) {
-        const response = await call(path, "tok-many");
-        assert.equal(response.status, 200, path);
-        readOnly(response, path);
+      await assertAccessParity();
+
+      clearStaff();
+      // 81 approved X IDs x all four CURRENT primary-first events = 324 raw rows, but at most four compact receipts.
+      // Cycle every preset and include all seven legacy aliases plus canonical/admin-only keys in custom rows.
+      const aggregateEvents = ["u0717-zprimary", "u0717-a", "u0717-b", "u0717-c"];
+      const aggregatePresets = ["owner", "manager", "slot_manager", "content_editor", "reviewer", "xid_reviewer", "public_staff", "custom"];
+      const customKeys = JSON.stringify([
+        "videos.title", "videos.review_data", "videos.music_credit", "videos.members",
+        "video.chapter_admin", "videos.primary_event", "videos.youtube_id",
+        "video.identity", "xid.link_requests", "unknown.permission", 42,
+      ]);
+      for (let eventIndex = 0; eventIndex < aggregateEvents.length; eventIndex += 1) {
+        for (let i = 0; i < 81; i += 1) {
+          const preset = i === 0 ? "manager" : aggregatePresets[i % aggregatePresets.length];
+          insertStaff.run(
+            `u0717-aggregate-${eventIndex}-${i}`,
+            aggregateEvents[eventIndex],
+            `many_${i}`,
+            `Aggregate ${eventIndex}-${i}`,
+            preset,
+            preset === "custom" ? customKeys : null,
+          );
+        }
       }
-      insertStaff.run("u0717-relevant-101", "u0717-a", "many_19", "Relevant 101", "manager", null);
+      await assertAccessParity();
+
+      clearStaff();
+      // Large custom JSON is not parsed/returned; the complete-set header fails closed before JSON1 expansion.
+      const oversizedCustom = JSON.stringify(["x".repeat(48 * 1024)]);
+      insertStaff.run("u0717-oversized-custom", "u0717-zprimary", "many_0", "Oversized custom", "custom", oversizedCustom);
       for (const path of paths) {
         const response = await call(path, "tok-many");
         assert.equal(response.status, 503, path);
