@@ -1433,9 +1433,8 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(expected.status, 200);
         assert.equal(actual.status, expected.status);
         assert.equal(expected.body.access.canOfferEventMode, true);
-        assert.equal(actual.body.access.canOfferEventMode, expected.body.access.canOfferEventMode);
-        assert.equal(actual.body.access.privilegeMode, expected.body.access.privilegeMode);
-        assert.equal(actual.body.kind, expected.body.kind);
+        assert.deepEqual(canon(actual.body), canon(expected.body),
+          `complete CURRENT/Hono response parity for primary_event_id=${String(primary)}`);
         readOnly(actual, paths[0]);
       }
     } finally {
