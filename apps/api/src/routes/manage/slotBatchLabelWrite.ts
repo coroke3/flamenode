@@ -1,12 +1,11 @@
 /**
- * MIG-0656 U02c-0: SA-064 complete label-write Hono candidate, UNMOUNTED.
- *
- * Parent router MUST put Origin -> session -> writeGuard -> dbMiddleware on
- * this path before mount. This module enforces manage_slot_update CostGuard,
- * approved linked event.slots permission, bounded JSON, 3-row CAS, strict
- * before/after audit and the durable slot-change projection queue in one D1
- * batch. Under D-0603-1/D-13-41, wake=0 by design; parent middleware replay,
- * actual D1 parity and human review still gate mount.
+ * MIG-0656 U02c-0: SA-064 complete label-write Hono route, mounted by
+ * manage/index.ts behind Origin -> session -> writeGuard -> dbMiddleware.
+ * This module enforces manage_slot_update CostGuard, approved linked
+ * event.slots permission, bounded JSON, 3-row CAS, strict before/after audit
+ * and the durable slot-change projection queue in one D1 batch. Under
+ * D-0603-1/D-13-41, wake=0 by design; actual D1 parity and human review still
+ * gate production cutover.
  */
 import { Hono } from "hono";
 import { SlotBatchLabelsBodySchema } from "@flamenode/contracts";

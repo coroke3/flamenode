@@ -1,8 +1,9 @@
 /**
- * MIG-0656 U03p: SA-058 bounded Hono generated-slot chunk, UNMOUNTED.
- * NOT an entire 100-row operation, a resume-token protocol or a ready API.
- * Future parent must supply Origin -> Auth.js session -> TOS/writeGuard -> DB;
- * candidate enforces CostGuard + scoped event.slots permission.
+ * MIG-0656 U03p: SA-058 bounded Hono generated-slot chunk, mounted by
+ * manage/index.ts behind Origin -> Auth.js session -> TOS/writeGuard -> DB.
+ * This endpoint performs one chunk only; it is not the entire 100-row
+ * operation or an approved resume-token/idempotent retry protocol. The handler
+ * enforces CostGuard and scoped event.slots permission after the parent guard.
  * One preread plus one strict-audited D1 batch that revalidates the scope,
  * then executes the collision
  * assertion, <=3 INSERTs and static projections; no direct Queue wake.

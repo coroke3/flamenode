@@ -1,9 +1,9 @@
 /**
  * MIG-0656 U03f/U04: SA-056 and SA-057 Hono mutation handlers.
  *
- * Mounted by manage/index.ts under /api/manage/events/:id/slots.
- * D-15-10 parent must guarantee Origin BEFORE Auth.js session, requireAuth,
- * TOS/writeGuard, DB/audit preloads and event.slots-scoped staff permission.
+ * Mounted by manage/index.ts under /api/manage/events/:id/slots. The D-15-10
+ * parent applies Origin BEFORE Auth.js session, requireAuth, TOS/writeGuard
+ * and DB/audit preloads; this handler checks event.slots-scoped permission.
  *
  * Max S3 prereads: anchor+approved-linked staff, exact RAW group (if grouped),
  * complete video audit before + submitted refs (if video). One atomic audited

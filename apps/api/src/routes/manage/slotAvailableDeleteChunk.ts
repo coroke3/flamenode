@@ -1,10 +1,10 @@
 /**
- * MIG-0656 U03n: SA-059 one-invocation / three-row Hono candidate, UNMOUNTED.
+ * MIG-0656 U03n: SA-059 one-invocation / three-row Hono route, mounted by
+ * manage/index.ts behind the D-15-10 Origin -> Auth.js -> TOS/writeGuard -> DB
+ * parent stack; this handler then applies CostGuard and event.slots permission.
  *
  * This is intentionally NOT the all-available-slots API or a retry protocol.
  * A caller must never infer all-event completion from moreAtSnapshot=false.
- * The future mounted parent MUST apply Origin -> Auth.js -> TOS/writeGuard ->
- * DB before this CostGuard and event.slots-scoped permission check.
  *
  * One scoped D1 preread and one atomic mutateWithAudit D1 batch with
  * a pre-mutation scope recheck (pre-read TOCTOU revocation protection). No writes

@@ -1,13 +1,13 @@
 /**
- * MIG-0656 U02c-1: SA-061/062 available delete Hono candidates, UNMOUNTED.
- *
- * Only use after the parent Origin-before-session, writeGuard(TOS), DB adapter.
+ * MIG-0656 U02c-1: SA-061/062 available-delete Hono routes, mounted by
+ * manage/index.ts behind the Origin-before-session, Auth.js, writeGuard(TOS)
+ * and DB parent middleware.
  * This feature enforces CostGuard manage_slot_delete, event.slots approved
  * linked staff, and a 3-row authoritative CAS snapshot. Strict per-row
  * DELETE audits, slot projections and exact changes commit in the same
  * mutateWithAudit D1 batch. D-0603-1/D-13-41 intentionally specify
- * no immediate Queue wake. Do not mount before parent middleware integration,
- * D1 parity and independent review.
+ * no immediate Queue wake. D1/provider parity and independent review remain
+ * acceptance gates before production cutover.
  */
 import { Hono, type Context } from "hono";
 import { SlotBatchIdsBodySchema } from "@flamenode/contracts";

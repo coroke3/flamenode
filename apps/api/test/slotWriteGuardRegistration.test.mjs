@@ -1,4 +1,4 @@
-// MIG-0656 U02c-1b: D-15-10 scoped guard registration WITHOUT mounting slot writes.
+// MIG-0656 U02c-1b/U03g: D-15-10 guard registration and mounted slot-write reachability.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -102,24 +102,25 @@ test("MIG-0656 U02c-1b: all 9 slot write handlers are mounted with scoped guards
 });
 
 
-const SUBMITTED_DANGER_PATHS = CANDIDATES.slice(-2).map(([, path]) => path);
-// Verify mounted paths pass the full REAL parent Auth.js+TOS+DB stack and reach handlers.
-const PARENT_GUARDED_MOUNTED_PATHS = [
-  ...SUBMITTED_DANGER_PATHS,
-  "/api/manage/events/ev-1/slots/generate-chunk",
-  "/api/manage/events/ev-1/slots/delete-available-chunk",
-];
+const PARENT_GUARDED_MOUNTED_PATHS = CANDIDATES;
 const EXPECTED_HANDLER_STATUS_WITHOUT_SLOTS_TABLE = new Map([
-  ["/api/manage/events/ev-1/slots/generate-chunk", 400],
-  ["/api/manage/events/ev-1/slots/delete-available-chunk", 503],
-  ["/api/manage/events/ev-1/slots/a/force-release-submitted", 503],
-  ["/api/manage/events/ev-1/slots/a/release-video-keep-reservation", 503],
+  ["POST /api/manage/events/ev-1/slots/batch-delete", 400],
+  ["POST /api/manage/events/ev-1/slots/batch-release", 400],
+  ["POST /api/manage/events/ev-1/slots/generate-chunk", 400],
+  ["POST /api/manage/events/ev-1/slots/delete-available-chunk", 503],
+  ["PATCH /api/manage/events/ev-1/slots/labels", 400],
+  ["DELETE /api/manage/events/ev-1/slots/a", 503],
+  ["POST /api/manage/events/ev-1/slots/a/release", 503],
+  ["POST /api/manage/events/ev-1/slots/a/force-release-submitted", 503],
+  ["POST /api/manage/events/ev-1/slots/a/release-video-keep-reservation", 503],
 ]);
 
 /**
- * Drive the actual manageRoutes parent stack with a real secure Auth.js
- * database-session cookie and the SQLite-backed D1 adapter. Keep business
- * handlers UNMOUNTED: successful guard passage must end in 404, not writes.
+ * Drive all nine actual manageRoutes write handlers through the real secure
+ * Auth.js database-session cookie and SQLite-backed D1 parent stack. The
+ * fixture intentionally has no slots table and sends no body: handlers stop
+ * at validation or their first bounded read, while batch/audit/queue effects
+ * must remain zero. This proves parent-guard reachability, not write acceptance.
  */
 function realAuthHarness() {
   const { db, sqlite, stats } = createAdminD1();
@@ -130,20 +131,21 @@ function realAuthHarness() {
     .run(token, "admin-1", Date.now() + 60_000);
   const app = new Hono();
   app.route("/api/manage", manageRoutes);
-  const post = (path, override = {}) => app.request(SITE + path, {
-    method: "POST",
+  const request = (method, path, override = {}) => app.request(SITE + path, {
+    method,
     headers: {
       Origin: SITE,
       Cookie: "__Secure-authjs.session-token=" + token,
       ...(override.headers ?? {}),
     },
+    ...(override.body === undefined ? {} : { body: override.body }),
   }, { DB: db, NEXT_PUBLIC_SITE_URL: SITE });
   const effects = () => ({
     batches: stats.batches,
     audits: sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n,
     queue: sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n,
   });
-  return { db, sqlite, stats, post, effects, token };
+  return { db, sqlite, stats, request, effects, token };
 }
 
 test("MIG-0656 U03g-3: signed-in requests with unconfigured site Origin fail before D1", async () => {
@@ -151,10 +153,10 @@ test("MIG-0656 U03g-3: signed-in requests with unconfigured site Origin fail bef
   try {
     const app = new Hono();
     app.route("/api/manage", manageRoutes);
-    for (const path of PARENT_GUARDED_MOUNTED_PATHS) {
+    for (const [method, path] of PARENT_GUARDED_MOUNTED_PATHS) {
       const before = h.stats.prepares;
       const res = await app.request(SITE + path, {
-        method: "POST",
+        method,
         headers: { Origin: SITE, Cookie: "__Secure-authjs.session-token=" + h.token },
       }, { DB: h.db, NEXT_PUBLIC_SITE_URL: "" });
       assert.equal(res.status, 503, path);
@@ -171,9 +173,9 @@ test("MIG-0656 U03g-3: signed-in requests with a missing D1 binding return 503, 
   try {
     const app = new Hono();
     app.route("/api/manage", manageRoutes);
-    for (const path of PARENT_GUARDED_MOUNTED_PATHS) {
+    for (const [method, path] of PARENT_GUARDED_MOUNTED_PATHS) {
       const res = await app.request(SITE + path, {
-        method: "POST",
+        method,
         headers: { Origin: SITE, Cookie: "__Secure-authjs.session-token=" + h.token },
       }, { NEXT_PUBLIC_SITE_URL: SITE });
       assert.equal(res.status, 503, path);
@@ -188,9 +190,9 @@ test("MIG-0656 U03g-3: signed-in requests with a missing D1 binding return 503, 
 test("MIG-0656 U03g-2: hostile Origin with a valid Auth.js cookie aborts before the session D1 lookup", async () => {
   const h = realAuthHarness();
   try {
-    for (const path of PARENT_GUARDED_MOUNTED_PATHS) {
+    for (const [method, path] of PARENT_GUARDED_MOUNTED_PATHS) {
       const before = h.stats.prepares;
-      const res = await h.post(path, { headers: { Origin: "https://evil.example" } });
+      const res = await h.request(method, path, { headers: { Origin: "https://evil.example" } });
       assert.equal(res.status, 403, path);
       assert.equal((await res.json()).reason, "invalid_origin");
       assert.equal(res.headers.get("Cache-Control"), "private, no-store");
@@ -203,9 +205,9 @@ test("MIG-0656 U03g-2: hostile Origin with a valid Auth.js cookie aborts before 
 test("MIG-0656 U03g: real Auth.js session + accepted TOS passes both guards into mounted handlers", async () => {
   const h = realAuthHarness();
   try {
-    for (const path of PARENT_GUARDED_MOUNTED_PATHS) {
-      const res = await h.post(path);
-      assert.equal(res.status, EXPECTED_HANDLER_STATUS_WITHOUT_SLOTS_TABLE.get(path), path + ": reaches mounted handler");
+    for (const [method, path] of PARENT_GUARDED_MOUNTED_PATHS) {
+      const res = await h.request(method, path);
+      assert.equal(res.status, EXPECTED_HANDLER_STATUS_WITHOUT_SLOTS_TABLE.get(method + " " + path), path + ": reaches mounted handler");
       assert.equal(res.headers.get("Cache-Control"), "private, no-store");
     }
     assert.deepEqual(h.effects(), { batches: 0, audits: 0, queue: 0 });
@@ -216,23 +218,23 @@ test("MIG-0656 U03g: real Auth.js session enforces CURRENT TOS and latest major 
   const h = realAuthHarness();
   try {
     h.sqlite.prepare('UPDATE "user" SET is_tos_accepted=0 WHERE id=?').run("admin-1");
-    for (const path of PARENT_GUARDED_MOUNTED_PATHS) {
-      const res = await h.post(path);
+    for (const [method, path] of PARENT_GUARDED_MOUNTED_PATHS) {
+      const res = await h.request(method, path);
       assert.equal(res.status, 403, path);
       assert.equal((await res.json()).reason, "tos_required");
     }
     h.sqlite.prepare('UPDATE "user" SET is_tos_accepted=1 WHERE id=?').run("admin-1");
     h.sqlite.prepare('INSERT INTO terms_versions (id, severity, published_at, updated_at) VALUES (?,?,?,?)')
       .run("current-major", "major", 1000, 1000);
-    for (const path of PARENT_GUARDED_MOUNTED_PATHS) {
-      const res = await h.post(path);
+    for (const [method, path] of PARENT_GUARDED_MOUNTED_PATHS) {
+      const res = await h.request(method, path);
       assert.equal(res.status, 403, path);
       assert.equal((await res.json()).reason, "tos_reaccept_required");
     }
     h.sqlite.prepare('UPDATE "user" SET accepted_terms_version_id=? WHERE id=?')
       .run("current-major", "admin-1");
-    for (const path of PARENT_GUARDED_MOUNTED_PATHS) {
-      assert.equal((await h.post(path)).status, EXPECTED_HANDLER_STATUS_WITHOUT_SLOTS_TABLE.get(path), path);
+    for (const [method, path] of PARENT_GUARDED_MOUNTED_PATHS) {
+      assert.equal((await h.request(method, path)).status, EXPECTED_HANDLER_STATUS_WITHOUT_SLOTS_TABLE.get(method + " " + path), path);
     }
     assert.deepEqual(h.effects(), { batches: 0, audits: 0, queue: 0 });
   } finally { h.sqlite.close(); }
@@ -242,14 +244,14 @@ test("MIG-0656 U03g: real banned/expired sessions cannot reach guarded mounted w
   const h = realAuthHarness();
   try {
     h.sqlite.prepare('UPDATE "user" SET is_banned=1 WHERE id=?').run("admin-1");
-    for (const path of PARENT_GUARDED_MOUNTED_PATHS) {
-      assert.equal((await h.post(path)).status, 403, path);
+    for (const [method, path] of PARENT_GUARDED_MOUNTED_PATHS) {
+      assert.equal((await h.request(method, path)).status, 403, path);
     }
     h.sqlite.prepare('UPDATE "user" SET is_banned=0 WHERE id=?').run("admin-1");
     h.sqlite.prepare('UPDATE "session" SET expires=? WHERE sessionToken=?')
       .run(Date.now() - 60_000, h.token);
-    for (const path of PARENT_GUARDED_MOUNTED_PATHS) {
-      assert.equal((await h.post(path)).status, 401, path);
+    for (const [method, path] of PARENT_GUARDED_MOUNTED_PATHS) {
+      assert.equal((await h.request(method, path)).status, 401, path);
     }
     assert.deepEqual(h.effects(), { batches: 0, audits: 0, queue: 0 });
   } finally { h.sqlite.close(); }

@@ -1,7 +1,7 @@
 /**
- * MIG-0656 U02c-3: SA-063 batch release Hono candidate, UNMOUNTED.
- * The parent D-15-10 Origin -> session -> writeGuard -> db stack MUST be
- * registered and tested BEFORE this module can be mounted in manage/index.
+ * MIG-0656 U02c-3: SA-063 batch-release Hono route, mounted by
+ * manage/index.ts behind the tested D-15-10 Origin -> session -> writeGuard
+ * -> DB parent stack.
  * CURRENT parity: 3-row bound group selection, CAS+same-batch phantom
  * assertion, long audits, post-audit DM outbox, rebuild queue. Zero wakes.
  */

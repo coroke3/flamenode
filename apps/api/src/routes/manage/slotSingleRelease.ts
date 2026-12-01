@@ -1,7 +1,7 @@
 /**
- * MIG-0656 U02c-5d: SA-060 single reserved-slot release Hono candidate.
- * UNMOUNTED. Only the D-15-10 guarded parent can safely activate it:
- * Origin before session, writeGuard/TOS, db, then CostGuard and event.slots.
+ * MIG-0656 U02c-5d: SA-060 single reserved-slot release Hono route, mounted
+ * by manage/index.ts behind D-15-10 Origin-before-session, Auth.js,
+ * writeGuard/TOS and DB; the handler then applies CostGuard and event.slots.
  * CURRENT SA-060 allows the whole raw reservation group up to 20 members.
  *
  * One scoped D1 read, one mutateWithAudit D1 batch with phantom-group
