@@ -1905,3 +1905,90 @@ test("SA-090 U05x-B1 existing-link approval rejects a missing X user before noti
     sqlite.close();
   }
 });
+
+
+test("SA-090 U05x-B1c existing-link approval creates a missing owner link to an existing pending X", async () => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    const beforeXUser = sqlite.prepare("SELECT * FROM x_users WHERE id = ?").get("x_pend");
+    const beforeUser = sqlite.prepare("SELECT * FROM user WHERE id = ?").get("u_nox");
+    assert.ok(beforeXUser);
+    assert.equal(beforeXUser.approval_status, "pending");
+    assert.ok(beforeUser);
+    assert.equal(beforeUser.active_x_user_id, null);
+    assert.equal(sqlite.prepare(
+      "SELECT COUNT(*) AS count FROM x_user_account_links WHERE auth_user_id = ? AND x_user_id = ?",
+    ).get("u_nox", "x_pend").count, 0);
+
+    insert(sqlite, "x_identity_requests", {
+      id: "approve-existing-link-missing-link",
+      request_type: "existing_link",
+      requested_by_auth_user_id: "u_nox",
+      requested_x_id: "x_pend",
+      status: "pending",
+      requested_at: 10,
+      updated_at: 10,
+    });
+    const d1 = atomicD1(sqlite);
+    const db = drizzle(d1);
+    const request = sqlite.prepare("SELECT * FROM x_identity_requests WHERE id = ?")
+      .get("approve-existing-link-missing-link");
+    const prepared = await prepareXIdLinkApprovalMutation(db, {
+      request,
+      actorUserId: "u_admin",
+      actorXUserId: null,
+      now: 204,
+      buildDm: async () => null,
+      loadChannel: async () => ({ resolveActor: async () => null, build: async () => null }),
+    });
+    assert.equal(prepared.ok, true);
+    if (!prepared.ok) throw new Error(prepared.message);
+    assert.equal(prepared.submittedXUserId, "x_pend");
+    assert.equal(prepared.bindTargetXUserId, "x_pend");
+    assert.equal(prepared.notificationXUserId, "x_pend");
+    assert.deepEqual(prepared.mutation.audits.map(row => row.table_name), [
+      "x_users", "x_user_account_links", "user", "x_identity_requests",
+    ]);
+    assert.equal(prepared.mutation.notificationWakeSource, undefined);
+    assert.equal(prepared.mutation.staticRebuildWakeSource, "admin");
+    assert.equal(d1.stats.batches, 0, "preparation must not execute writes");
+    assert.deepEqual({ ...sqlite.prepare("SELECT * FROM x_users WHERE id = ?").get("x_pend") }, { ...beforeXUser });
+    assert.deepEqual({ ...sqlite.prepare("SELECT * FROM user WHERE id = ?").get("u_nox") }, { ...beforeUser });
+
+    const loadWakeHost = async () => ({
+      readEnv: () => null,
+      readWaitUntil: () => null,
+      readKv: () => null,
+    });
+    await mutateWithAudit(db, prepared.mutation, loadWakeHost);
+
+    assert.equal(d1.stats.batches, 1);
+    const afterXUser = sqlite.prepare("SELECT * FROM x_users WHERE id = ?").get("x_pend");
+    const afterUser = sqlite.prepare("SELECT * FROM user WHERE id = ?").get("u_nox");
+    const afterLink = sqlite.prepare(
+      "SELECT * FROM x_user_account_links WHERE auth_user_id = ? AND x_user_id = ?",
+    ).get("u_nox", "x_pend");
+    assert.equal(afterXUser.approval_status, "approved");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM x_users WHERE id = ?").get("x_pend").count, 1);
+    assert.equal(afterLink.link_role, "owner");
+    assert.equal(afterLink.created_by_request_id, "approve-existing-link-missing-link");
+    assert.equal(afterUser.active_x_user_id, "x_pend");
+    assert.equal(sqlite.prepare(
+      "SELECT status FROM x_identity_requests WHERE id = ?",
+    ).get("approve-existing-link-missing-link").status, "approved");
+    assert.equal(sqlite.prepare(
+      "SELECT slot_bind_status FROM x_identity_requests WHERE id = ?",
+    ).get("approve-existing-link-missing-link").slot_bind_status, "pending");
+    assert.equal(sqlite.prepare(
+      "SELECT COUNT(*) AS count FROM audit_logs WHERE context = 'x-identity-request' AND actor_user_id = 'u_admin'",
+    ).get().count, 4);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM notification_outbox").get().count, 0);
+    const targets = sqlite.prepare(
+      "SELECT target_type, target_id FROM static_rebuild_queue ORDER BY target_type, target_id",
+    ).all().map(row => row.target_type + ":" + row.target_id);
+    assert.deepEqual(targets, ["member_suggestions:global", "user:x_pend", "users_index:global"]);
+  } finally {
+    sqlite.close();
+  }
+});
