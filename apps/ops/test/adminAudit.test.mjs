@@ -152,16 +152,20 @@ test("MIG-0733 U04: every audit read rejects followed redirects before status/bo
 });
 
 test("MIG-0733 U04: redirected first-page 404 is not SQL NULL; direct responses keep CURRENT mapping", async () => {
-  const redirected404 = {
-    status: 404, redirected: true, bodyUsed: false,
-    async json() { this.bodyUsed = true; return null; },
-  };
-  const rejected = await createAdminAuditApi(async (_url, init) => {
-    assert.equal(init.redirect, "error");
-    return redirected404;
-  }).payload("aud-1", "before");
-  assert.deepEqual(rejected, {status:"unavailable"});
-  assert.equal(redirected404.bodyUsed, false);
+  for (const [status, body] of [
+    [401, null], [403, {redirect:"/entry"}], [404, null], [501, null],
+  ]) {
+    const redirected = {
+      status, redirected: true, bodyUsed: false,
+      async json() { this.bodyUsed = true; return body; },
+    };
+    const rejected = await createAdminAuditApi(async (_url, init) => {
+      assert.equal(init.redirect, "error");
+      return redirected;
+    }).payload("aud-1", "before");
+    assert.deepEqual(rejected, {status:"unavailable"}, "redirected " + status);
+    assert.equal(redirected.bodyUsed, false, "redirected " + status + " body is not read");
+  }
 
   const direct404 = await createAdminAuditApi(async () =>
     new Response(null, {status:404})).payload("aud-1", "before");

@@ -77,7 +77,7 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
   };
   return {
     async detail(id,signal) {
-      const result = await getValidated<AdminAuditDetailResponse>(fetchFn,
+      const result = await getValidated<AdminAuditDetailResponse>(readFetch,
         "/api/admin-read/audit/" + encodeURIComponent(id), AdminAuditDetailResponseSchema, signal);
       if (result.status !== "ok") return result;
       // The detail query selects a single exact audit ID. Never associate another
