@@ -1013,6 +1013,24 @@ test("MIG-0733 U02: detail page shows neighbor navigation, raw payload and gated
   assert.doesNotMatch(diff,/inverse_patch_json/);
 });
 
+test("MIG-0733 U05: malformed changed-key snapshots render only string keys",()=>{
+  const api=createAdminAuditApi(async()=>{throw Error("unexpected fetch");});
+  const render=(changed_keys_json)=>renderToStaticMarkup(React.createElement(AuditDetailContent,{
+    id:"aud-1",api,state:{status:"ok",data:{...detailFixture,
+      row:{...detailFixture.row,changed_keys_json}}},
+  }));
+  const mixed=render(JSON.stringify(["title",42,null,{secret:"private"},"role"]));
+  assert.ok(mixed.includes("変更されたキー (2)"));
+  assert.ok(mixed.includes("<code>title</code>"));
+  assert.ok(mixed.includes("<code>role</code>"));
+  assert.ok(!mixed.includes("<code>42</code>"));
+  assert.ok(!mixed.includes("private"));
+  assert.ok(!mixed.includes("[object Object]"));
+  for(const raw of ["{bad",JSON.stringify({key:"title"}),"null","false","0"]){
+    assert.doesNotMatch(render(raw),/変更されたキー/,"non-array/malformed changed-key JSON is omitted");
+  }
+});
+
 test("MIG-0733 U02: null and epoch-zero expiry omit metadata without a stray React zero",()=>{
   const api=createAdminAuditApi(async()=>{throw Error("unexpected fetch");});
   for(const expires_at of [null,0,-1,1,1735689600]){
