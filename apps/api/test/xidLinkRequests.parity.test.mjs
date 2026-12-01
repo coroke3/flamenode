@@ -2199,10 +2199,17 @@ test("SA-090 unmounted approval host wires request-scoped ports and preserves co
       { DB: d1, NEXT_PUBLIC_SITE_URL: site },
     );
     assert.equal(response.status, 503);
-    // Assert durable state and host callback receipts before checking the
-    // public response. If the executor returns the generic 503, these values
-    // distinguish a pre-commit failure from a post-commit bind/reconciliation
-    // failure without relying on logs that intentionally hide provider errors.
+    // Trace notification preparation before checking the batch. If the
+    // generic 503 is still pre-commit, this identifies the last host port
+    // reached without exposing provider exception text.
+    assert.deepEqual(events.slice(0, 4), [
+      ["build-dm", "u_admin", "u_nox", "x_id_approved"],
+      ["load-channel", "u_admin"],
+      ["resolve-actor", "u_nox"],
+      ["build-channel", "approvalhostx"],
+    ], "CURRENT requester Active X overlay and notification preparation must finish before commit");
+    // Assert durable state and bind receipts before checking the public
+    // response. These distinguish pre-commit from post-commit bind retry.
     assert.equal(d1.stats.batches, 1, "identity approval/audit/outbox/rebuild batch must commit once");
     const committedRequest = sqlite.prepare(
       "SELECT status, slot_bind_status FROM x_identity_requests WHERE id = ?",
@@ -2217,9 +2224,6 @@ test("SA-090 unmounted approval host wires request-scoped ports and preserves co
       ok: false,
       message: "承認は完了しましたが、予約枠の反映は再試行待ちです。",
     });
-    assert.equal(events.filter(([kind]) => kind === "build-dm").length, 1);
-    assert.equal(events.filter(([kind]) => kind === "load-channel").length, 1);
-    assert.deepEqual(events.filter(([kind]) => kind === "build-channel"), [["build-channel", "approvalhostx"]]);
     assert.equal(events.filter(([kind]) => kind === "load-wake-host").length, 1);
     assert.deepEqual(events.filter(([kind]) => kind === "load-wake-host").map(x => x.slice(1)), [
       ["u_admin", "approved", "pending"],
