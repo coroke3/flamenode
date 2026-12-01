@@ -1,4 +1,5 @@
 import type { EditAccess, EditCollabSubject, EditCollabSummary, EditNotice, EditSections } from "@flamenode/contracts";
+import { MAX_ATOMIC_VIDEO_EVENTS } from "@flamenode/domain/video/atomicLimits";
 import {
   canAttachInitialYoutubeToSlottedVideo,
   canUseEventPrivilegeFromAccessContext,
@@ -21,9 +22,6 @@ import type { CollabRow, EditData, VideoAccessRow } from "./data.ts";
 // CURRENT: app/(auth)/dashboard/edit/[id]/page.tsx and permissions/page.tsx (the permission part of the loaders),
 // src/lib/auth/ownership.ts (resolveVideoEditAccessContext, loadEffectiveOwnerEditableFieldSet, canEditVideo with an
 // accessContext), src/lib/video/collabPerms.ts. The decisions themselves are the domain package's pure functions.
-
-/** CURRENT MAX_ATOMIC_VIDEO_EVENTS (src/lib/video/atomicLimits.ts): the access snapshot keeps 4 events. */
-const MAX_ATOMIC_VIDEO_EVENTS = 4;
 
 export type PrivilegeMode = CanEditVideoPrivilegeMode;
 

@@ -1,4 +1,5 @@
 import { MAX_JSON_COLUMN_BYTES } from "../context.ts";
+import { MAX_ATOMIC_VIDEO_EVENTS } from "@flamenode/domain/video/atomicLimits";
 import type { ArmRows } from "../entry/rows.ts";
 
 // MIG-0630: ONE data statement per edit request (ZERO_1102 S2: session + context + this = 3 D1 statements, 2 binds; the form scope adds ?3 now and ?4 offset).
@@ -10,7 +11,7 @@ import type { ArmRows } from "../entry/rows.ts";
 export const MAX_EDIT_MEMBERS = 100;
 /** video_events rows (CURRENT: unbounded). One extra row detects an incomplete edit-page event list. */
 export const MAX_EDIT_EVENTS = 100;
-/** event_staff rows of the viewer's approved X IDs on the attached events. */
+/** event_staff rows of the viewer's approved X IDs on CURRENT's primary-first four-event access set. */
 export const MAX_EDIT_STAFF_ROWS = 100;
 /** video_members rows of the collab permission list (CURRENT: unbounded). One extra row detects a cut. */
 export const MAX_EDIT_COLLAB_SUBJECTS = 100;
@@ -181,14 +182,17 @@ export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): 
     ['staff', `SELECT 'staff' AS k, json_object('event_id', q.event_id, 'permission_preset', q.permission_preset,
          'custom_permission_keys_json', q.custom_permission_keys_json) AS j FROM (
        SELECT event_id, permission_preset, custom_permission_keys_json FROM event_staff
-       WHERE event_id IN (SELECT event_id FROM ev) AND x_user_id IN (SELECT x FROM appr)
-       ORDER BY event_id, id LIMIT ${MAX_EDIT_STAFF_ROWS}) q`],
+       WHERE event_id IN (SELECT event_id FROM staff_ev) AND x_user_id IN (SELECT x FROM appr)
+       ORDER BY CASE WHEN event_id = (SELECT primary_event_id FROM v) THEN 0 ELSE 1 END, event_id, id LIMIT ${MAX_EDIT_STAFF_ROWS}) q`],
     ['mine', `SELECT 'mine' AS k, json_object(
          'has_edit', EXISTS (SELECT 1 FROM video_members WHERE video_id = ?1 AND can_edit = 1
            AND x_user_id IN (SELECT x FROM appr)),
          'no_edit', EXISTS (SELECT 1 FROM (
            SELECT can_edit FROM video_members WHERE video_id = ?1 AND x_user_id IN (SELECT x FROM appr)
-           ORDER BY id LIMIT ${MAX_MEMBERSHIP_PROBE_ROWS}) m WHERE m.can_edit = 0)) AS j`],
+           ORDER BY id LIMIT ${MAX_MEMBERSHIP_PROBE_ROWS}) m WHERE m.can_edit = 0),
+         'staff_truncated', EXISTS (SELECT 1 FROM event_staff
+           WHERE event_id IN (SELECT event_id FROM staff_ev) AND x_user_id IN (SELECT x FROM appr)
+           LIMIT 1 OFFSET ${MAX_EDIT_STAFF_ROWS})) AS j`],
     ['pol_event', `SELECT 'pol_event' AS k, json_object('allow_user_video_edits', q.allow_user_video_edits,
          'user_video_edit_permission_keys_json', q.user_video_edit_permission_keys_json) AS j FROM (
        SELECT allow_user_video_edits, user_video_edit_permission_keys_json FROM events
@@ -234,6 +238,19 @@ export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): 
   return `WITH v AS (SELECT ${selectedVideoColumns.join(", ")} FROM videos WHERE id = ?1 LIMIT 1),
       ev AS (SELECT event_id FROM video_events WHERE video_id = ?1
              UNION SELECT primary_event_id FROM v WHERE primary_event_id IS NOT NULL),
+      staff_attached_ev AS (
+        SELECT event_id FROM video_events WHERE video_id = ?1
+        ORDER BY event_id LIMIT ${MAX_ATOMIC_VIDEO_EVENTS}
+      ),
+      staff_ev AS (
+        SELECT event_id FROM (
+          SELECT event_id FROM staff_attached_ev
+          UNION
+          SELECT primary_event_id AS event_id FROM v WHERE primary_event_id IS NOT NULL
+        ) q
+        ORDER BY CASE WHEN event_id = (SELECT primary_event_id FROM v) THEN 0 ELSE 1 END, event_id
+        LIMIT ${MAX_ATOMIC_VIDEO_EVENTS}
+      ),
       appr AS (SELECT CAST(value AS TEXT) AS x FROM json_each(?2) WHERE value IS NOT NULL)${extra ? `,
       ${extra.ctes}` : ""}
     ${selected.join("\n    UNION ALL\n    ")}`;
@@ -281,7 +298,8 @@ function hasCompleteSoftwareLabels(arms: ArmRows): boolean {
 export function editDataOf(arms: ArmRows): EditData {
   const of = <T>(key: string) => (arms.get(key) ?? []) as T[];
   const one = <T>(key: string) => (of<T>(key)[0] ?? null) as T | null;
-  const mine = one<{ has_edit: number; no_edit: number }>("mine");
+  const mine = one<{ has_edit: number; no_edit: number; staff_truncated: number }>("mine");
+  if (mine?.staff_truncated !== 0) throw new Error("edit_staff_read_limit_exceeded");
   const videoEventRows = of<{ id: string }>("vevent");
   return {
     video: one<VideoRow>("video"),
