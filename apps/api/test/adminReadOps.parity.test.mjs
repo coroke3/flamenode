@@ -4797,7 +4797,7 @@ if (runUnderRootTsx(import.meta.url)) {
     });
   }
 
-  test("MIG-0626 U05: orphan audit detail links preserve exact IDs and fail closed for unsafe path segments", async () => {
+  test("MIG-0626 U05: orphan audit links preserve TEXT IDs and fail closed for unsafe or non-TEXT IDs", async () => {
     const { runIntegrityCheckById } = await import("@flamenode/server-core/admin/integrityChecks");
     const fixtures = [
       { id: "plain-video", href: "/admin/audit/plain-video" },
@@ -4806,6 +4806,8 @@ if (runUnderRootTsx(import.meta.url)) {
       { id: "literal%2e", href: "/admin/audit/literal%252e" },
       { id: "space here", href: "/admin/audit/space%20here" },
       { id: "😀", href: "/admin/audit/%F0%9F%98%80" },
+      { id: [97, 117, 100, 105, 116, 45, 98, 108, 111, 98], expectedId: "97,117,100,105,116,45,98,108,111,98", href: undefined },
+      { id: 42, expectedId: "42", href: undefined },
       { id: "", href: undefined },
       { id: ".", href: undefined },
       { id: "..", href: undefined },
@@ -4846,7 +4848,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const result = await runIntegrityCheckById(fakeDb, checkId);
       assert.ok(result, checkId);
       assert.equal(result.count, fixtures.length, checkId);
-      assert.deepEqual(result.issues.map((issue) => issue.id), fixtures.map((fixture) => fixture.id), checkId);
+      assert.deepEqual(result.issues.map((issue) => issue.id), fixtures.map((fixture) => fixture.expectedId ?? fixture.id), checkId);
       for (let index = 0; index < fixtures.length; index += 1) {
         assert.equal(result.issues[index].adminHref, fixtures[index].href,
           checkId + " " + JSON.stringify(fixtures[index].id));

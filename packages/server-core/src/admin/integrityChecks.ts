@@ -46,7 +46,9 @@ function eventHref(id: string): string {
  * the exact legacy ID. This is a navigation guard, not a storage rule:
  * preserve the original ID and omit the link rather than normalizing it.
  */
-function auditHref(id: string): string | undefined {
+function auditHref(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const id = value;
   if (
     !id ||
     id === "." ||
@@ -908,7 +910,7 @@ function baseIntegrityChecks(db: DB): Array<{ id: string; run: () => Promise<Int
         id: text(r.id),
         title: `audit #${text(r.id)}`,
         description: `target_id:${text(r.target_id)} の動画が見つかりません。`,
-        adminHref: auditHref(text(r.id)),
+        adminHref: auditHref(r.id),
       }),
     }) },
     { id: "audit_events_orphan", run: () => makeCheck({
@@ -932,7 +934,7 @@ function baseIntegrityChecks(db: DB): Array<{ id: string; run: () => Promise<Int
         id: text(r.id),
         title: `audit #${text(r.id)}`,
         description: `target_id:${text(r.target_id)} のイベントが見つかりません。`,
-        adminHref: auditHref(text(r.id)),
+        adminHref: auditHref(r.id),
       }),
     }) },
     { id: "audit_x_users_orphan", run: () => makeCheck({
@@ -956,7 +958,7 @@ function baseIntegrityChecks(db: DB): Array<{ id: string; run: () => Promise<Int
         id: text(r.id),
         title: `audit #${text(r.id)}`,
         description: `target_id:@${text(r.target_id)} の X ID が見つかりません。`,
-        adminHref: auditHref(text(r.id)),
+        adminHref: auditHref(r.id),
       }),
     }) },
   ];
