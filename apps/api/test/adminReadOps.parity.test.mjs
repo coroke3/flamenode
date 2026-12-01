@@ -771,19 +771,34 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(ordinary.changed_keys_json, '["title"]');
 
       // D1's JavaScript Number receipt must be exact for every returned INTEGER.
-      add("safe-numeric", "safe-numeric", T0 + 25, { reason: "safe" });
-      sqlite.exec("UPDATE audit_logs SET created_at = 9007199254740991, payload_size_bytes = 9007199254740991, expires_at = 9007199254740991 WHERE id = 'safe-numeric'");
+      // Audit rows are immutable in this fixture; insert exact SQL integer literals
+      // rather than UPDATE-ing an existing audit row after creation.
+      const addNumeric = (id, createdAt, payloadSize, expiresAt) => sqlite.exec(
+        `INSERT INTO audit_logs (
+          id,table_name,target_id,operation,actor_user_id,created_at,
+          payload_size_bytes,expires_at,before_json,after_json,inverse_patch_json,
+          changed_keys_json,actor_snapshot_json,reason,context,
+          restore_unavailable_reason_code,restore_unavailable_message
+        ) VALUES (
+          '${id}','videos','${id}','UPDATE','u_carol',${createdAt},${payloadSize},${expiresAt},
+          '{}','{}','{}',NULL,NULL,'numeric receipt',NULL,NULL,NULL
+        )`,
+      );
+      addNumeric("safe-numeric", "9007199254740991", "9007199254740991", "9007199254740991");
       const safeNumeric = query.all("safe-numeric", 10).find(row => row.kind === 1);
       assert.ok(safeNumeric, "MAX_SAFE_INTEGER remains admissible");
       assert.equal(safeNumeric.created_at, Number.MAX_SAFE_INTEGER);
       assert.equal(safeNumeric.payload_size_bytes, Number.MAX_SAFE_INTEGER);
       assert.equal(safeNumeric.expires_at, Number.MAX_SAFE_INTEGER);
 
-      for (const field of ["created_at", "payload_size_bytes", "expires_at"]) {
+      const unsafeNumericCases = [
+        ["created_at", "9007199254740993", "0", "NULL"],
+        ["payload_size_bytes", String(T0 + 26), "9007199254740993", "NULL"],
+        ["expires_at", String(T0 + 27), "0", "9007199254740993"],
+      ];
+      for (const [field, createdAt, payloadSize, expiresAt] of unsafeNumericCases) {
         const id = "unsafe-" + field;
-        add(id, id, T0 + 26, { reason: "must not cross the Number boundary" });
-        // A SQL integer literal preserves the exact 64-bit value before D1/JS decoding.
-        sqlite.exec(`UPDATE audit_logs SET ${field} = 9007199254740993 WHERE id = '${id}'`);
+        addNumeric(id, createdAt, payloadSize, expiresAt);
         const rows = query.all(id, 10);
         assert.equal(rows[0].selected_count, 1, field + " fixture is selected");
         assert.equal(rows[0].first_identity_unavailable, 1, field + " rejects an unsafe integer receipt");
