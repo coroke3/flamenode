@@ -709,6 +709,7 @@ if (runUnderRootTsx(import.meta.url)) {
   test("MIG-0626 staged audit metadata receipt keeps an oversized first row addressable before transfer", async () => {
     const {
       buildStagedAuditListMetadataSql,
+      decodeStagedAuditMetadataIds,
       isStagedAuditMetadataNumericReceiptSafe,
       STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT,
       STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT,
@@ -722,7 +723,15 @@ if (runUnderRootTsx(import.meta.url)) {
         "restore_unavailable_reason_code,restore_unavailable_message) " +
         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       );
-      const query = db.prepare(buildStagedAuditListMetadataSql(" WHERE target_id = ?"));
+      const rawQuery = db.prepare(buildStagedAuditListMetadataSql(" WHERE target_id = ?"));
+      // Existing valid-row assertions operate on the strictly decoded IDs.
+      // Keep raw receipts for transfer accounting and malformed-byte controls.
+      const query = { all: (...args) => rawQuery.all(...args).map(row => {
+        if (row.kind !== 1) return row;
+        const ids = decodeStagedAuditMetadataIds(row);
+        assert.ok(ids, "existing valid fixture must have an exact ID receipt");
+        return { ...row, ...ids };
+      }) };
       const add = (id, target, at, fields = {}) => put.run(
         id, "videos", target, "UPDATE", "u_carol", at,
         fields.before ?? "{}", fields.after ?? "{}", fields.inverse ?? "{}",
@@ -770,6 +779,43 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(ordinary.context, "context");
       assert.equal(ordinary.actor_snapshot_json, JSON.stringify({ discord_name: "immutable actor" }));
       assert.equal(ordinary.changed_keys_json, '["title"]');
+
+      // SQLite accepts invalid UTF-8 TEXT independently of JSON/JS decoding.
+      // The raw projection must carry the exact ASCII hex, not replacement text.
+      db.exec("INSERT INTO audit_logs (id,table_name,target_id,operation,actor_user_id,created_at) " +
+        "VALUES (CAST(X'80' AS TEXT),'videos','bad-id-bytes','UPDATE','u_carol',1700000000)," +
+        "('bad-actor','videos','bad-actor-bytes','UPDATE',CAST(X'80' AS TEXT),1700000000)," +
+        "(CAST(X'EFBBBFE697A5F09F9880' AS TEXT),'videos','valid-id-bytes','UPDATE',CAST(X'EFBFBD' AS TEXT),1700000000)");
+      const rawDetails = target => {
+        const rows = rawQuery.all(target, 10);
+        assert.equal(rows[0].selected_count, 1);
+        assert.equal(rows[0].truncated, 0);
+        assert.ok(Buffer.byteLength(JSON.stringify(rows), "utf8") <= rows[0].transfer_weight_total);
+        const detail = rows.find(row => row.kind === 1);
+        assert.ok(detail);
+        assert.equal(Object.hasOwn(detail, "id"), false);
+        assert.equal(Object.hasOwn(detail, "actor_user_id"), false);
+        return detail;
+      };
+      const badId = rawDetails("bad-id-bytes");
+      assert.equal(badId.id_hex, "80");
+      assert.equal(decodeStagedAuditMetadataIds(badId), null);
+      const badActor = rawDetails("bad-actor-bytes");
+      assert.equal(badActor.actor_user_id_hex, "80");
+      assert.equal(decodeStagedAuditMetadataIds(badActor), null);
+      const validIds = rawDetails("valid-id-bytes");
+      assert.deepEqual(decodeStagedAuditMetadataIds(validIds),
+        { id: "\ufeff日😀", actor_user_id: "\ufffd" });
+      assert.equal(validIds.actor_user_id_hex, "EFBFBD", "real U+FFFD is not invalid UTF-8");
+      assert.deepEqual(decodeStagedAuditMetadataIds({kind:1,id_hex:"",actor_user_id_hex:""}),
+        {id:"",actor_user_id:""}, "empty legacy strings are preserved, not made routable");
+      for (const invalid of [null, {}, [], {kind:0,id_hex:"61",actor_user_id_hex:"62"},
+        {kind:1,id_hex:"61",actor_user_id_hex:null},
+        {kind:1,id_hex:"00",actor_user_id_hex:"62"},
+        {kind:1,id_hex:"61",actor_user_id_hex:"EDA080"},
+        {kind:1,id_hex:"GG",actor_user_id_hex:"62"}]) {
+        assert.equal(decodeStagedAuditMetadataIds(invalid), null);
+      }
 
       // D1's JavaScript Number receipt must be exact for every returned INTEGER.
       // Audit rows are immutable in this fixture; insert exact SQL integer literals
@@ -972,9 +1018,10 @@ if (runUnderRootTsx(import.meta.url)) {
           for (let i = 0; i < count; i++) add(target + "-" + i, target, T0 + 200 + i, {
             reason: wide ? "日".repeat(20000) : "short",
           });
-          const rows = query.all(target, 100);
+          const rows = rawQuery.all(target, 100);
           const header = rows[0];
           const returned = rows.filter(row => row.kind === 1);
+          assert.ok(returned.every(row => decodeStagedAuditMetadataIds(row) !== null));
           assert.equal(header.selected_count, count);
           assert.deepEqual(returned.map(row => row.seq), returned.map((_, i) => i + 1));
           assert.equal(header.truncated, Number(returned.length < count));

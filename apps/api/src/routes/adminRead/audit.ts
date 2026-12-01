@@ -147,7 +147,24 @@ export function isStagedAuditMetadataNumericReceiptSafe(row: unknown): boolean {
     (value.expires_at === null || safeInteger(value.expires_at));
 }
 
+/** Staged only: decode the exact SQLite bytes, not a provider-replaced TEXT ID.
+ * Empty strings are preserved here; route/addressability and operator admission
+ * are separate caller contracts. A malformed receipt is never a missing actor.
+ */
+export function decodeStagedAuditMetadataIds(row: unknown): { id: string; actor_user_id: string } | null {
+  if (typeof row !== "object" || row === null || Array.isArray(row)) return null;
+  const value = row as Record<string, unknown>;
+  if (value.kind !== 1) return null;
+  const id = decodeStagedAuditOperatorTextHex(value.id_hex);
+  const actor = decodeStagedAuditOperatorTextHex(value.actor_user_id_hex);
+  if (typeof id !== "string" || typeof actor !== "string" ||
+      id.includes("\0") || actor.includes("\0")) return null;
+  return { id, actor_user_id: actor };
+}
+
 export function buildStagedAuditListMetadataSql(where: string): string {
+  // Keep the two exact lookup identities ASCII-hex on the provider boundary.
+  const hexIdentities = new Set(["a.id", "a.actor_user_id"]);
   const identityColumns = [
     "a.id", "a.table_name", "a.target_id", "a.operation",
     "a.actor_user_id", "a.actor_x_user_id", "a.retention_class",
@@ -165,14 +182,22 @@ export function buildStagedAuditListMetadataSql(where: string): string {
   // Nested CASE also prevents json_quote from being called on a BLOB or
   // a NUL-bearing value; do not rely on evaluation order of AND operands.
   const safeText = (column: string): string => {
+    if (hexIdentities.has(column)) {
+      // Raw type/NUL checks are sufficient for ASCII hex transfer; fatal UTF-8
+      // validation happens on the decoded receipt, not through SQLite JSON1.
+      return "(typeof(" + column + ") = 'text' AND instr(CAST(" + column + " AS BLOB), X'00') = 0)";
+    }
     const valid = "(CASE WHEN typeof(" + column + ") = 'text' THEN " +
       "CASE WHEN instr(CAST(" + column + " AS BLOB), X'00') = 0 THEN " +
       "json_valid(json_quote(" + column + ")) = 1 ELSE 0 END ELSE 0 END)";
     return nullable.has(column) ? "(" + column + " IS NULL OR " + valid + ")" : valid;
   };
   const quoteBytes = (column: string): string =>
-    "(CASE WHEN " + column + " IS NULL THEN 4 ELSE " +
-    "length(CAST(json_quote(" + column + ") AS BLOB)) END)";
+    // Sixfold raw bytes covers both ASCII hex and eventual JSON escaping
+    // of faithfully decoded text. This is provisional admission, not an ID cap.
+    hexIdentities.has(column) ? "(2 + 6 * length(CAST(" + column + " AS BLOB)))" :
+      "(CASE WHEN " + column + " IS NULL THEN 4 ELSE " +
+      "length(CAST(json_quote(" + column + ") AS BLOB)) END)";
   // D1/Workers exposes SQLite INTEGER values as JavaScript Numbers. Signed 64-bit
   // values outside the safe-integer range can round to a different timestamp or
   // payload size at the provider boundary; reject the identity receipt instead.
@@ -255,8 +280,8 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     "  coalesce((SELECT sum(identity_weight) FROM prefix), 0) AS identity_weight_total,",
     "  coalesce((SELECT sum(CASE WHEN metadata_admitted = 1 THEN metadata_weight ELSE 0 END) FROM prefix), 0) AS metadata_weight_total,",
     "  " + STAGED_AUDIT_METADATA_HEADER_WEIGHT + " + coalesce((SELECT sum(identity_weight + CASE WHEN metadata_admitted = 1 THEN metadata_weight ELSE 0 END) FROM prefix), 0) AS transfer_weight_total,",
-    "  NULL AS id, NULL AS table_name, NULL AS target_id, NULL AS operation,",
-    "  NULL AS actor_user_id, NULL AS actor_x_user_id, NULL AS retention_class,",
+    "  NULL AS id_hex, NULL AS table_name, NULL AS target_id, NULL AS operation,",
+    "  NULL AS actor_user_id_hex, NULL AS actor_x_user_id, NULL AS retention_class,",
     "  NULL AS restore_strategy, NULL AS restore_status, NULL AS payload_size_bytes,",
     "  NULL AS expires_at, NULL AS created_at, NULL AS before_len, NULL AS after_len, NULL AS inverse_len,",
     "  NULL AS changed_keys_json, NULL AS actor_snapshot_json, NULL AS reason, NULL AS context,",
@@ -264,7 +289,8 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     "  NULL AS details_unavailable, NULL AS identity_weight, NULL AS metadata_weight",
     "UNION ALL",
     "SELECT 1 AS kind, p.seq, NULL, NULL, NULL, NULL, NULL, NULL, NULL,",
-    "  a.id, a.table_name, a.target_id, a.operation, a.actor_user_id, a.actor_x_user_id,",
+    "  hex(CAST(a.id AS BLOB)), a.table_name, a.target_id, a.operation,",
+    "  hex(CAST(a.actor_user_id AS BLOB)), a.actor_x_user_id,",
     "  a.retention_class, a.restore_strategy, a.restore_status, a.payload_size_bytes,",
     "  a.expires_at, a.created_at,",
     "  length(a.before_json) AS before_len, length(a.after_json) AS after_len,",
