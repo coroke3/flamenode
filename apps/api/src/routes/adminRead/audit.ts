@@ -170,10 +170,12 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     "a.actor_user_id", "a.actor_x_user_id", "a.retention_class",
     "a.restore_strategy", "a.restore_status",
   ];
+  // Actor snapshots never cross the provider as TEXT. The list returns only
+  // their storage class and raw byte length; detail recovers exact bytes via
+  // the bounded, row-identity-fenced hex chunk query below.
   const metadataColumns = [
-    "a.changed_keys_json", "a.actor_snapshot_json", "a.reason",
-    "a.context", "a.restore_unavailable_reason_code",
-    "a.restore_unavailable_message",
+    "a.changed_keys_json", "a.reason", "a.context",
+    "a.restore_unavailable_reason_code", "a.restore_unavailable_message",
   ];
   const nullable = new Set([
     "a.actor_x_user_id", ...metadataColumns,
@@ -210,7 +212,7 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     " AND (a.expires_at IS NULL OR " + safeInteger("a.expires_at") + ")";
   const metadataStorage = metadataColumns.map(safeText).join(" AND ");
   const identityWeight = STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD + " + " + identityColumns.map(quoteBytes).join(" + ");
-  const metadataWeight = "64 + " + metadataColumns.map(quoteBytes).join(" + ");
+  const metadataWeight = "128 + " + metadataColumns.map(quoteBytes).join(" + ");
   // For ordinary faithfully decoded TEXT, JSON quoting adds at least its
   // two quote bytes; NULL is four bytes. This lower bound rejects oversized
   // inputs without constructing even a temporary escaped JSON string.
@@ -239,7 +241,7 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     "    " + boundedWeight(identityColumns, STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD, identityStorage,
       "min((" + identityWeight + "), " + (STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT + 1) + ")",
       STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT) + " AS identity_weight,",
-    "    " + boundedWeight(metadataColumns, 64, metadataStorage, metadataWeight,
+    "    " + boundedWeight(metadataColumns, 128, metadataStorage, metadataWeight,
       STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT) + " AS metadata_weight",
     "  FROM selected s CROSS JOIN audit_logs a ON a.rowid = s.rid",
     "), budgeted AS MATERIALIZED (",
@@ -284,7 +286,7 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     "  NULL AS actor_user_id_hex, NULL AS actor_x_user_id, NULL AS retention_class,",
     "  NULL AS restore_strategy, NULL AS restore_status, NULL AS payload_size_bytes,",
     "  NULL AS expires_at, NULL AS created_at, NULL AS before_len, NULL AS after_len, NULL AS inverse_len,",
-    "  NULL AS changed_keys_json, NULL AS actor_snapshot_json, NULL AS reason, NULL AS context,",
+    "  NULL AS changed_keys_json, NULL AS actor_snapshot_storage, NULL AS actor_snapshot_byte_length, NULL AS reason, NULL AS context,",
     "  NULL AS restore_unavailable_reason_code, NULL AS restore_unavailable_message,",
     "  NULL AS details_unavailable, NULL AS identity_weight, NULL AS metadata_weight",
     "UNION ALL",
@@ -296,7 +298,8 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     "  length(a.before_json) AS before_len, length(a.after_json) AS after_len,",
     "  length(a.inverse_patch_json) AS inverse_len,",
     "  CASE WHEN p.metadata_admitted = 1 THEN a.changed_keys_json ELSE NULL END,",
-    "  CASE WHEN p.metadata_admitted = 1 THEN a.actor_snapshot_json ELSE NULL END,",
+    "  CASE WHEN a.actor_snapshot_json IS NULL THEN 'null' WHEN typeof(a.actor_snapshot_json) IN ('text','blob') THEN typeof(a.actor_snapshot_json) ELSE 'unsupported' END AS actor_snapshot_storage,",
+    "  CASE WHEN typeof(a.actor_snapshot_json) IN ('text','blob') THEN length(CAST(a.actor_snapshot_json AS BLOB)) ELSE NULL END AS actor_snapshot_byte_length,",
     "  CASE WHEN p.metadata_admitted = 1 THEN a.reason ELSE NULL END,",
     "  CASE WHEN p.metadata_admitted = 1 THEN a.context ELSE NULL END,",
     "  CASE WHEN p.metadata_admitted = 1 THEN a.restore_unavailable_reason_code ELSE NULL END,",
@@ -757,7 +760,7 @@ export function buildStagedAuditListComposedSql(where: string): string {
     "id_hex", "table_name", "target_id", "operation", "actor_user_id_hex",
     "actor_x_user_id", "retention_class", "restore_strategy", "restore_status",
     "payload_size_bytes", "expires_at", "created_at", "before_len", "after_len",
-    "inverse_len", "changed_keys_json", "actor_snapshot_json", "reason", "context",
+    "inverse_len", "changed_keys_json", "actor_snapshot_storage", "actor_snapshot_byte_length", "reason", "context",
     "restore_unavailable_reason_code", "restore_unavailable_message",
     "details_unavailable", "identity_weight", "metadata_weight",
   ];
@@ -814,7 +817,8 @@ export function buildStagedAuditListComposedSql(where: string): string {
     "m.after_len AS after_len",
     "m.inverse_len AS inverse_len",
     "m.changed_keys_json AS changed_keys_json",
-    "m.actor_snapshot_json AS actor_snapshot_json",
+    "m.actor_snapshot_storage AS actor_snapshot_storage",
+    "m.actor_snapshot_byte_length AS actor_snapshot_byte_length",
     "m.reason AS reason",
     "m.context AS context",
     "m.restore_unavailable_reason_code AS restore_unavailable_reason_code",
@@ -896,21 +900,87 @@ export function buildStagedAuditListComposedSql(where: string): string {
 // SQLite storage classes. No provider TEXT decoder participates in this path.
 export const STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES = 2048;
 
-export const STAGED_AUDIT_SNAPSHOT_CHUNK_SQL = `SELECT
-  CASE
-    WHEN actor_snapshot_json IS NULL THEN 'null'
-    WHEN typeof(actor_snapshot_json) IN ('text', 'blob') THEN typeof(actor_snapshot_json)
-    ELSE 'unsupported'
-  END AS storage,
-  CASE WHEN typeof(actor_snapshot_json) IN ('text', 'blob')
-    THEN length(CAST(actor_snapshot_json AS BLOB)) ELSE NULL END AS byte_length,
-  CASE WHEN typeof(actor_snapshot_json) IN ('text', 'blob')
-      AND ? BETWEEN 0 AND length(CAST(actor_snapshot_json AS BLOB))
-    THEN hex(substr(CAST(actor_snapshot_json AS BLOB), ? + 1, ${STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES}))
-    ELSE NULL END AS chunk_hex
-FROM audit_logs
-WHERE id = ?
-LIMIT 1`;
+export type StagedAuditSnapshotReceipt =
+  | { status: "null" }
+  | { status: "inline"; storage: "text" | "blob"; byteLength: number; hex: string }
+  | { status: "deferred"; storage: "text" | "blob"; byteLength: number }
+  | { status: "unavailable"; reason: "unsupported_storage" | "invalid_receipt" };
+
+/**
+ * The composed list returns only raw storage class/byte length. It deliberately
+ * does not ask D1 to decode historical actor bytes as TEXT; every present value
+ * is deferred to the exact-byte detail reader.
+ */
+export function decodeStagedAuditSnapshotReceipt(row: unknown): StagedAuditSnapshotReceipt {
+  const invalid = (): StagedAuditSnapshotReceipt => ({ status: "unavailable", reason: "invalid_receipt" });
+  if (typeof row !== "object" || row === null || Array.isArray(row)) return invalid();
+  const read = (key: string): unknown => {
+    const descriptor = Object.getOwnPropertyDescriptor(row, key);
+    return descriptor && "value" in descriptor ? descriptor.value : undefined;
+  };
+  const storage = read("actor_snapshot_storage");
+  const byteLength = read("actor_snapshot_byte_length");
+  if (storage === "null") return byteLength === null ? { status: "null" } : invalid();
+  if (storage === "unsupported") {
+    return byteLength === null
+      ? { status: "unavailable", reason: "unsupported_storage" }
+      : invalid();
+  }
+  if ((storage !== "text" && storage !== "blob") ||
+      typeof byteLength !== "number" || !Number.isSafeInteger(byteLength) || byteLength < 0) {
+    return invalid();
+  }
+  return { status: "deferred", storage, byteLength };
+}
+
+export type StagedAuditSnapshotPin = {
+  id: string;
+  createdAt: number;
+  actorUserId: string;
+  expiresAt: number | null;
+  storage: "null" | "unsupported" | "text" | "blob";
+  byteLength: number | null;
+};
+
+/**
+ * A chunk read is fenced by the exact immutable audit-row identity and the
+ * first receipt's storage/length. The application contract makes
+ * actor_snapshot_json write-once for a row. Expired/deleted/replaced rows fail
+ * closed; no partial reconstruction may be retained after a failed chunk.
+ */
+export const STAGED_AUDIT_SNAPSHOT_CHUNK_SQL = [
+  "SELECT",
+  "  id AS audit_id,",
+  "  created_at,",
+  "  actor_user_id,",
+  "  expires_at,",
+  "  CASE",
+  "    WHEN actor_snapshot_json IS NULL THEN 'null'",
+  "    WHEN typeof(actor_snapshot_json) IN ('text', 'blob') THEN typeof(actor_snapshot_json)",
+  "    ELSE 'unsupported'",
+  "  END AS storage,",
+  "  CASE WHEN typeof(actor_snapshot_json) IN ('text', 'blob')",
+  "    THEN length(CAST(actor_snapshot_json AS BLOB)) ELSE NULL END AS byte_length,",
+  "  CASE WHEN typeof(actor_snapshot_json) IN ('text', 'blob')",
+  "      AND ? BETWEEN 0 AND length(CAST(actor_snapshot_json AS BLOB))",
+  "    THEN hex(substr(CAST(actor_snapshot_json AS BLOB), ? + 1, " +
+    STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES + "))",
+  "    ELSE NULL END AS chunk_hex",
+  "FROM audit_logs",
+  "WHERE typeof(id) = 'text' AND id = ?",
+  "  AND typeof(created_at) = 'integer' AND created_at = ?",
+  "  AND typeof(actor_user_id) = 'text' AND actor_user_id = ?",
+  "  AND expires_at IS ?",
+  "  AND (expires_at IS NULL OR (typeof(expires_at) = 'integer' AND expires_at >= ?))",
+  "  AND (CASE",
+  "    WHEN actor_snapshot_json IS NULL THEN 'null'",
+  "    WHEN typeof(actor_snapshot_json) IN ('text', 'blob') THEN typeof(actor_snapshot_json)",
+  "    ELSE 'unsupported'",
+  "  END) = ?",
+  "  AND (CASE WHEN typeof(actor_snapshot_json) IN ('text', 'blob')",
+  "    THEN length(CAST(actor_snapshot_json AS BLOB)) ELSE NULL END) IS ?",
+  "LIMIT 1",
+].join("\n");
 
 export type StagedAuditSnapshotChunk =
   | { status: "null" }
@@ -935,28 +1005,63 @@ export function parseStagedAuditSnapshotChunkOffset(value: unknown): number | nu
 /**
  * Validate the provider-safe ASCII-hex receipt without decoding UTF-8.
  * Every byte, including NUL/BOM/malformed UTF-8 and BLOB bytes, remains intact.
+ * The decoder rechecks every pinned row field and rejects an expired pin.
  * Missing rows, accessors, inconsistent lengths and out-of-range offsets fail closed.
  */
-export function decodeStagedAuditSnapshotChunk(row: unknown, offset: number): StagedAuditSnapshotChunk {
+export function decodeStagedAuditSnapshotChunk(
+  row: unknown,
+  offset: number,
+  pin: StagedAuditSnapshotPin,
+  now: number,
+): StagedAuditSnapshotChunk {
   const unavailable = (): StagedAuditSnapshotChunk => ({ status: "unavailable" });
-  const invalid = Symbol("invalid");
   if (parseStagedAuditSnapshotChunkOffset(offset) === null ||
-      typeof row !== "object" || row === null || Array.isArray(row)) return unavailable();
+      !Number.isSafeInteger(now) ||
+      typeof row !== "object" || row === null || Array.isArray(row) ||
+      typeof pin !== "object" || pin === null || Array.isArray(pin)) return unavailable();
 
-  const read = (key: string): unknown => {
-    const descriptor = Object.getOwnPropertyDescriptor(row, key);
-    return descriptor && "value" in descriptor ? descriptor.value : invalid;
+  const read = (source: object, key: string): unknown => {
+    const descriptor = Object.getOwnPropertyDescriptor(source, key);
+    return descriptor && "value" in descriptor ? descriptor.value : undefined;
   };
-  const storage = read("storage");
-  const byteLength = read("byte_length");
-  const chunkHex = read("chunk_hex");
+  const pinId = read(pin, "id");
+  const pinCreatedAt = read(pin, "createdAt");
+  const pinActorUserId = read(pin, "actorUserId");
+  const pinExpiresAt = read(pin, "expiresAt");
+  const pinStorage = read(pin, "storage");
+  const pinByteLength = read(pin, "byteLength");
+  if (typeof pinId !== "string" || pinId.length === 0 ||
+      typeof pinCreatedAt !== "number" || !Number.isSafeInteger(pinCreatedAt) ||
+      typeof pinActorUserId !== "string" || pinActorUserId.length === 0 ||
+      !(pinExpiresAt === null || (typeof pinExpiresAt === "number" && Number.isSafeInteger(pinExpiresAt))) ||
+      !(pinStorage === "null" || pinStorage === "unsupported" || pinStorage === "text" || pinStorage === "blob") ||
+      !(pinByteLength === null || (typeof pinByteLength === "number" && Number.isSafeInteger(pinByteLength) && pinByteLength >= 0)) ||
+      ((pinStorage === "text" || pinStorage === "blob") !== (pinByteLength !== null)) ||
+      (pinExpiresAt !== null && pinExpiresAt < now)) return unavailable();
+
+  const auditId = read(row, "audit_id");
+  const createdAt = read(row, "created_at");
+  const actorUserId = read(row, "actor_user_id");
+  const expiresAt = read(row, "expires_at");
+  const storage = read(row, "storage");
+  const byteLength = read(row, "byte_length");
+  const chunkHex = read(row, "chunk_hex");
+  if (auditId !== pinId || createdAt !== pinCreatedAt || actorUserId !== pinActorUserId ||
+      expiresAt !== pinExpiresAt || storage !== pinStorage || byteLength !== pinByteLength) {
+    return unavailable();
+  }
+  if (typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) ||
+      !(expiresAt === null || (typeof expiresAt === "number" && Number.isSafeInteger(expiresAt))) ||
+      (expiresAt !== null && expiresAt < now)) return unavailable();
 
   if (storage === "null" || storage === "unsupported") {
-    return byteLength === null && chunkHex === null ? { status: storage } : unavailable();
+    if (offset !== 0 || chunkHex !== null) return unavailable();
+    return { status: storage };
   }
   if (storage !== "text" && storage !== "blob") return unavailable();
   if (typeof byteLength !== "number" || !Number.isSafeInteger(byteLength) || byteLength < 0 ||
-      (offset > byteLength || (byteLength > 0 && offset === byteLength)) || typeof chunkHex !== "string" ||
+      (offset > byteLength || (byteLength > 0 && offset === byteLength)) ||
+      typeof chunkHex !== "string" ||
       chunkHex.length > STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES * 2 ||
       chunkHex.length % 2 !== 0 || !/^(?:[0-9a-f]{2})*$/i.test(chunkHex)) return unavailable();
 

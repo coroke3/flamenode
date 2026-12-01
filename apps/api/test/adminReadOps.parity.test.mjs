@@ -710,6 +710,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const {
       buildStagedAuditListMetadataSql,
       decodeStagedAuditMetadataIds,
+      decodeStagedAuditSnapshotReceipt,
       isStagedAuditMetadataNumericReceiptSafe,
       STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT,
       STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT,
@@ -759,7 +760,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(wide.target_id, "wide");
       assert.equal(wide.details_unavailable, 1);
       for (const field of [
-        "changed_keys_json", "actor_snapshot_json", "reason", "context",
+        "changed_keys_json", "reason", "context",
         "restore_unavailable_reason_code", "restore_unavailable_message",
       ]) assert.equal(wide[field], null, field + " must be masked in SQL before D1 returns it");
       assert.equal(wide.metadata_weight, STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT + 1,
@@ -777,7 +778,13 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(ordinary.details_unavailable, 0);
       assert.equal(ordinary.reason, "approved");
       assert.equal(ordinary.context, "context");
-      assert.equal(ordinary.actor_snapshot_json, JSON.stringify({ discord_name: "immutable actor" }));
+      assert.equal(ordinary.actor_snapshot_storage, "text");
+      assert.equal(ordinary.actor_snapshot_byte_length,
+        Buffer.byteLength(JSON.stringify({ discord_name: "immutable actor" }), "utf8"));
+      assert.deepEqual(decodeStagedAuditSnapshotReceipt(ordinary), {
+        status: "deferred", storage: "text",
+        byteLength: Buffer.byteLength(JSON.stringify({ discord_name: "immutable actor" }), "utf8"),
+      });
       assert.equal(ordinary.changed_keys_json, '["title"]');
 
       // SQLite accepts invalid UTF-8 TEXT independently of JSON/JS decoding.
@@ -998,10 +1005,15 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(rejectedTailHeader.truncated, 1);
       assert.equal(rejectedTailHeader.first_identity_unavailable, 0);
       assert.deepEqual(retained.map(row => ({
-        id: row.id, reason: row.reason, actor: row.actor_snapshot_json, unavailable: row.details_unavailable,
+        id: row.id, reason: row.reason, snapshot: decodeStagedAuditSnapshotReceipt(row),
+        unavailable: row.details_unavailable,
       })), [{
         id: "retained-prefix", reason: "keep prefix",
-        actor: JSON.stringify({ name: "immutable actor" }), unavailable: 0,
+        snapshot: {
+          status: "deferred", storage: "text",
+          byteLength: Buffer.byteLength(JSON.stringify({ name: "immutable actor" }), "utf8"),
+        },
+        unavailable: 0,
       }]);
       assert.equal(rejectedTailHeader.identity_weight_total, retained[0].identity_weight);
       assert.equal(rejectedTailHeader.transfer_weight_total,
@@ -1166,7 +1178,7 @@ if (runUnderRootTsx(import.meta.url)) {
 
 
 
-  test("MIG-0626 staged actor snapshot byte chunks preserve raw SQLite bytes without text decoding", async () => {
+  test("MIG-0626 staged actor snapshot byte chunks preserve raw bytes and enforce the immutable row fence", async () => {
     const {
       STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES,
       STAGED_AUDIT_SNAPSHOT_CHUNK_SQL,
@@ -1175,11 +1187,46 @@ if (runUnderRootTsx(import.meta.url)) {
     } = await import("../src/routes/adminRead/audit.ts");
     const db = createSqlite();
     try {
-      // Shadow the canonical TEXT-affinity table with a no-affinity fixture so
-      // SQLite INTEGER/REAL storage classes can be tested as unsupported.
-      db.exec("CREATE TEMP TABLE audit_logs (id TEXT PRIMARY KEY, actor_snapshot_json)");
-      const put = db.prepare("INSERT INTO audit_logs (id, actor_snapshot_json) VALUES (?, ?)");
-      const add = (id, value) => put.run(id, value);
+      // A no-affinity snapshot column preserves TEXT/BLOB/INTEGER/REAL storage
+      // classes. The remaining columns model the immutable audit-row fence.
+      db.exec("CREATE TEMP TABLE audit_logs (id TEXT PRIMARY KEY, created_at INTEGER, actor_user_id TEXT, expires_at INTEGER, actor_snapshot_json)");
+      const put = db.prepare(
+        "INSERT INTO audit_logs (id,created_at,actor_user_id,expires_at,actor_snapshot_json) VALUES (?,?,?,?,?)",
+      );
+      const pins = new Map();
+      const pinFor = id => pins.get(id);
+      const capturePin = id => {
+        const raw = db.prepare(
+          "SELECT id,created_at,actor_user_id,expires_at," +
+          "CASE WHEN actor_snapshot_json IS NULL THEN 'null' " +
+          "WHEN typeof(actor_snapshot_json) IN ('text','blob') THEN typeof(actor_snapshot_json) " +
+          "ELSE 'unsupported' END AS storage," +
+          "CASE WHEN typeof(actor_snapshot_json) IN ('text','blob') " +
+          "THEN length(CAST(actor_snapshot_json AS BLOB)) ELSE NULL END AS byte_length " +
+          "FROM audit_logs WHERE id=?",
+        ).get(id);
+        pins.set(id, {
+          id: raw.id, createdAt: raw.created_at, actorUserId: raw.actor_user_id,
+          expiresAt: raw.expires_at, storage: raw.storage, byteLength: raw.byte_length,
+        });
+      };
+      const add = (id, value, overrides = {}) => {
+        const createdAt = Object.hasOwn(overrides, "createdAt") ? overrides.createdAt : T0;
+        const actorUserId = Object.hasOwn(overrides, "actorUserId") ? overrides.actorUserId : "actor-" + id;
+        const expiresAt = Object.hasOwn(overrides, "expiresAt") ? overrides.expiresAt : T0 + 3600;
+        put.run(id, createdAt, actorUserId, expiresAt, value);
+        capturePin(id);
+      };
+      const query = db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL);
+      const read = (id, offset, now = T0, pin = pinFor(id)) => {
+        if (!pin) return { status: "unavailable" };
+        const row = query.get(
+          offset, offset, pin.id, pin.createdAt, pin.actorUserId,
+          pin.expiresAt, now, pin.storage, pin.byteLength,
+        );
+        return decodeStagedAuditSnapshotChunk(row, offset, pin, now);
+      };
+
       const textCases = [
         ["snapshot-empty-text", ""],
         ["snapshot-nul-text", "left\u0000right"],
@@ -1192,15 +1239,14 @@ if (runUnderRootTsx(import.meta.url)) {
       add("snapshot-empty-blob", Buffer.alloc(0));
       add("snapshot-blob", Buffer.from([0x00, 0x80, 0xef, 0xbb, 0xbf, 0xff, 0x41]));
       db.exec(
-        "INSERT INTO audit_logs (id,actor_snapshot_json) VALUES ('snapshot-invalid-utf8',CAST(X'80C0AFE381' AS TEXT))",
+        "INSERT INTO audit_logs (id,created_at,actor_user_id,expires_at,actor_snapshot_json) " +
+        "VALUES ('snapshot-invalid-utf8',1700000000,'actor-snapshot-invalid-utf8',1700003600,CAST(X'80C0AFE381' AS TEXT))",
       );
+      capturePin("snapshot-invalid-utf8");
       add("snapshot-sql-null", null);
       add("snapshot-integer", 42);
       add("snapshot-real", 1.5);
 
-      const query = db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL);
-      const read = (id, offset) =>
-        decodeStagedAuditSnapshotChunk(query.get(offset, offset, id), offset);
       const readAllHex = (id) => {
         let offset = 0;
         const chunks = [];
@@ -1237,28 +1283,72 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(read("snapshot-integer", 0), { status: "unsupported" });
       assert.deepEqual(read("snapshot-real", 0), { status: "unsupported" });
       assert.deepEqual(read("snapshot-missing", 0), { status: "unavailable" });
-      assert.deepEqual(read("snapshot-one-over", 2049), { status: "unavailable" }, "non-empty snapshot cannot start a chunk at EOF");
-      assert.equal(read("snapshot-empty-text", 0).status, "chunk", "empty TEXT still has one explicit empty receipt");
+      assert.deepEqual(read("snapshot-one-over", 2049), { status: "unavailable" },
+        "non-empty snapshot cannot start a chunk at EOF");
+      assert.equal(read("snapshot-empty-text", 0).status, "chunk",
+        "empty TEXT still has one explicit empty receipt at offset zero");
       assert.equal(parseStagedAuditSnapshotChunkOffset(0), 0);
       for (const invalid of [-1, 1.5, "0", Number.NaN, Number.POSITIVE_INFINITY, 9007199254740992]) {
         assert.equal(parseStagedAuditSnapshotChunkOffset(invalid), null);
       }
 
-      assert.equal(
-        decodeStagedAuditSnapshotChunk({ storage: "text", byte_length: 2, chunk_hex: "41" }, 0).status,
-        "unavailable",
-      );
-      assert.equal(
-        decodeStagedAuditSnapshotChunk({ storage: "blob", byte_length: 1, chunk_hex: "GG" }, 0).status,
-        "unavailable",
-      );
+      const stablePin = pinFor("snapshot-one-over");
+      assert.equal(read("snapshot-one-over", 0, T0, { ...stablePin, createdAt: stablePin.createdAt + 1 }).status,
+        "unavailable", "created_at is part of the immutable row fence");
+      assert.equal(read("snapshot-one-over", 0, T0, { ...stablePin, actorUserId: "other-actor" }).status,
+        "unavailable", "actor_user_id is part of the immutable row fence");
+      assert.equal(read("snapshot-one-over", 0, T0, { ...stablePin, expiresAt: stablePin.expiresAt + 1 }).status,
+        "unavailable", "expires_at is part of the immutable row fence");
+      assert.equal(read("snapshot-one-over", 0, T0, { ...stablePin, byteLength: stablePin.byteLength + 1 }).status,
+        "unavailable", "raw byte length is pinned");
+      assert.equal(read("snapshot-one-over", 0, T0, { ...stablePin, storage: "blob" }).status,
+        "unavailable", "SQLite storage class is pinned");
+      assert.equal(read("snapshot-one-over", 0, stablePin.expiresAt + 1, stablePin).status,
+        "unavailable", "an expired row cannot continue a chunk sequence");
+
+      add("snapshot-reinsert", "same");
+      const oldReinsertPin = pinFor("snapshot-reinsert");
+      db.prepare("DELETE FROM audit_logs WHERE id=?").run("snapshot-reinsert");
+      add("snapshot-reinsert", "same", { createdAt: T0 + 1 });
+      assert.equal(read("snapshot-reinsert", 0, T0, oldReinsertPin).status, "unavailable",
+        "delete/reinsert under the same ID cannot splice a new row into a reconstruction");
+
+      add("snapshot-mutate-storage", "abc");
+      const storagePin = pinFor("snapshot-mutate-storage");
+      db.prepare("UPDATE audit_logs SET actor_snapshot_json=CAST('abc' AS BLOB) WHERE id=?")
+        .run("snapshot-mutate-storage");
+      assert.equal(read("snapshot-mutate-storage", 0, T0, storagePin).status, "unavailable");
+      add("snapshot-mutate-length", "abc");
+      const lengthPin = pinFor("snapshot-mutate-length");
+      db.prepare("UPDATE audit_logs SET actor_snapshot_json='abcd' WHERE id=?").run("snapshot-mutate-length");
+      assert.equal(read("snapshot-mutate-length", 0, T0, lengthPin).status, "unavailable");
+      add("snapshot-mutate-actor", "abc");
+      const actorPin = pinFor("snapshot-mutate-actor");
+      db.prepare("UPDATE audit_logs SET actor_user_id='other' WHERE id=?").run("snapshot-mutate-actor");
+      assert.equal(read("snapshot-mutate-actor", 0, T0, actorPin).status, "unavailable");
+      add("snapshot-mutate-expiry", "abc");
+      const expiryPin = pinFor("snapshot-mutate-expiry");
+      db.prepare("UPDATE audit_logs SET expires_at=expires_at+1 WHERE id=?").run("snapshot-mutate-expiry");
+      assert.equal(read("snapshot-mutate-expiry", 0, T0, expiryPin).status, "unavailable");
+
+      const validPin = pinFor("snapshot-empty-text");
+      const validReceipt = {
+        audit_id: validPin.id, created_at: validPin.createdAt,
+        actor_user_id: validPin.actorUserId, expires_at: validPin.expiresAt,
+        storage: validPin.storage, byte_length: validPin.byteLength, chunk_hex: "",
+      };
+      assert.equal(decodeStagedAuditSnapshotChunk({ ...validReceipt, chunk_hex: "41" }, 0, validPin, T0).status,
+        "unavailable", "a receipt cannot claim more bytes than the pinned object");
+      assert.equal(decodeStagedAuditSnapshotChunk({ ...validReceipt, audit_id: "other" }, 0, validPin, T0).status,
+        "unavailable");
       let getterCalls = 0;
-      const accessorReceipt = { byte_length: 1, chunk_hex: "41" };
+      const accessorReceipt = { ...validReceipt };
       Object.defineProperty(accessorReceipt, "storage", {
         get() { getterCalls += 1; return "text"; },
       });
-      assert.equal(decodeStagedAuditSnapshotChunk(accessorReceipt, 0).status, "unavailable");
+      assert.equal(decodeStagedAuditSnapshotChunk(accessorReceipt, 0, validPin, T0).status, "unavailable");
       assert.equal(getterCalls, 0, "receipt accessors are never invoked");
+      assert.equal(decodeStagedAuditSnapshotChunk(validReceipt, 0, validPin, T0).status, "chunk");
       assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
     } finally {
       db.close();
@@ -1272,6 +1362,7 @@ if (runUnderRootTsx(import.meta.url)) {
       decodeStagedAuditOperatorFields,
       decodeStagedAuditOperatorTextHex,
       summarizeStagedAuditListDiffHex,
+      decodeStagedAuditSnapshotReceipt,
       STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT,
     } = await import("../src/routes/adminRead/audit.ts");
     const db = createSqlite();
@@ -1293,8 +1384,12 @@ if (runUnderRootTsx(import.meta.url)) {
       });
 
       add("compose-known", "composed", 1, { before: '{"a":1}', after: '{"a":2}' });
-      add("compose-empty", "composed", 2, { before: '{"a":1}', after: '{"a":1}' });
-      add("compose-unavailable", "composed", 3, { before: "x".repeat(3000), after: null });
+      add("compose-empty", "composed", 2, {
+        before: '{"a":1}', after: '{"a":1}', actor: "",
+      });
+      add("compose-unavailable", "composed", 3, {
+        before: "x".repeat(3000), after: null, actor: Buffer.from([0x00, 0x80, 0xff]),
+      });
       add("compose-wide-metadata", "composed", 4, {
         before: '{"a":1}', after: '{"a":2}', reason: "r".repeat(60_000),
         actor: '{"discord_name":"stored historical actor"}',
@@ -1340,6 +1435,17 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(byId.get("compose-wide-metadata").details_unavailable, 1);
       assert.equal(byId.get("compose-wide-metadata").reason, null,
         "oversized metadata is masked before it crosses the adapter while identity remains addressable");
+      assert.deepEqual(decodeStagedAuditSnapshotReceipt(byId.get("compose-known")), { status: "null" });
+      assert.deepEqual(decodeStagedAuditSnapshotReceipt(byId.get("compose-empty")), {
+        status: "deferred", storage: "text", byteLength: 0,
+      });
+      assert.deepEqual(decodeStagedAuditSnapshotReceipt(byId.get("compose-unavailable")), {
+        status: "deferred", storage: "blob", byteLength: 3,
+      });
+      assert.deepEqual(decodeStagedAuditSnapshotReceipt(byId.get("compose-wide-metadata")), {
+        status: "deferred", storage: "text",
+        byteLength: Buffer.byteLength('{"discord_name":"stored historical actor"}', "utf8"),
+      });
 
       const operatorRows = rows.filter(row => row.kind === 2);
       assert.equal(operatorRows.length, 1);
@@ -1365,7 +1471,7 @@ if (runUnderRootTsx(import.meta.url)) {
           changed_keys_json: row.changed_keys_json,
           actor_user_id: decodeStagedAuditOperatorTextHex(row.actor_user_id_hex),
           actor_x_user_id: row.actor_x_user_id,
-          actor_snapshot_json: row.actor_snapshot_json,
+          actorSnapshotReceipt: decodeStagedAuditSnapshotReceipt(row),
           reason: row.reason,
           context: row.context,
           retention_class: row.retention_class,
