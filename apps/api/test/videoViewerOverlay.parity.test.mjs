@@ -1536,7 +1536,7 @@ if (runUnderRootTsx(import.meta.url)) {
       { name: "numeric accepted", value: 1, kind: "normal", accepted: true },
       { name: "short nonnumeric TEXT", value: "true", kind: "normal", accepted: false },
       { name: "large malformed TEXT", value: "x".repeat(180_000), kind: "oversized" },
-      { name: "escaped JSON expansion", value: "\\u0001".repeat(12_000), kind: "oversized" },
+      { name: "escaped JSON expansion", value: "\u0001".repeat(12_000), kind: "oversized" },
       { name: "large BLOB", value: Buffer.alloc(180_000, 1), kind: "provider_error" },
     ];
     for (const scenario of scenarios) {
