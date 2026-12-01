@@ -509,6 +509,287 @@ ORDER BY kind, seq`;
 
 
 
+
+
+// #955 U01 composed list receipt candidate. One shared selected CTE feeds
+// identity/metadata, before/after diff and actor lookup. This is still staged:
+// GET /audit does not call it and no public DTO/route is changed.
+export const STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT = 48 * 1024;
+
+/** Decode the provider-safe hex diff pair before applying CURRENT's exact diff algorithm. */
+export function summarizeStagedAuditListDiffHex(row: unknown): StagedAuditDiffSummary {
+  const unavailable = (): StagedAuditDiffSummary => ({ status: "unavailable" });
+  if (typeof row !== "object" || row === null || Array.isArray(row)) return unavailable();
+  const read = (key: string): unknown => {
+    const descriptor = Object.getOwnPropertyDescriptor(row, key);
+    return descriptor && "value" in descriptor ? descriptor.value : undefined;
+  };
+  if (read("diff_admitted") !== 1) return unavailable();
+  const before = decodeStagedAuditOperatorTextHex(read("diff_before_hex"));
+  const after = decodeStagedAuditOperatorTextHex(read("diff_after_hex"));
+  if (before === undefined || after === undefined) return unavailable();
+  return summarizeStagedAuditListDiff({
+    diff_admitted: 1,
+    diff_before: before,
+    diff_after: after,
+  });
+}
+
+/**
+ * Compose the staged identity/metadata, diff and operator projections into one
+ * SQLite statement. Only the shared selected CTE owns the request filter/limit;
+ * all row joins are statement-local and no rowid/cursor leaves SQL.
+ *
+ * The result is a typed three-kind receipt: 0=header, 1=audit row, 2=operator.
+ * Before/after bodies cross the provider boundary as ASCII hex only. Combined
+ * conservative allocations are 16 KiB metadata + 16 KiB diff + 16 KiB operator.
+ * This is a local/adaptor budget, not actual Cloudflare D1 wire or Workerd proof.
+ */
+export function buildStagedAuditListComposedSql(where: string): string {
+  const replaceOnce = (source: string, before: string, after: string, label: string): string => {
+    const index = source.indexOf(before);
+    if (index < 0 || source.indexOf(before, index + before.length) >= 0) {
+      throw new Error("staged audit composition marker mismatch: " + label);
+    }
+    return source.slice(0, index) + after + source.slice(index + before.length);
+  };
+  const stripSelected = (source: string, label: string): string => {
+    const prefix = /^WITH selected AS MATERIALIZED \([\s\S]*?\),\s*/;
+    if (!prefix.test(source)) throw new Error("staged audit selected CTE missing: " + label);
+    return source.replace(prefix, "WITH ");
+  };
+
+  // These builders are the independently tested source of the allocation and
+  // fail-closed rules. Remove only their duplicate selected CTE; the nested
+  // queries now consume the one outer, materialized selection.
+  const metadataSql = stripSelected(buildStagedAuditListMetadataSql(""), "metadata");
+  const diffSql = stripSelected(buildStagedAuditListDiffSql(""), "diff");
+
+  // The composed query passes actor IDs as their exact ASCII-hex bytes. This
+  // avoids JSON1/provider replacement of malformed UTF-8 IDs. Reserve 1 KiB
+  // per operator identity + a 1 KiB header for the wider combined row shape.
+  let operatorSql = STAGED_AUDIT_OPERATOR_SQL;
+  operatorSql = replaceOnce(
+    operatorSql,
+    "WITH input AS MATERIALIZED (SELECT ? AS ids),",
+    "WITH input AS MATERIALIZED (SELECT ids FROM operator_input),",
+    "operator input",
+  );
+  operatorSql = replaceOnce(
+    operatorSql,
+    "CAST(j.key AS INTEGER) + 1 AS seq, j.value AS id",
+    "CAST(j.key AS INTEGER) + 1 AS seq, j.value AS id_hex",
+    "operator selected id",
+  );
+  operatorSql = replaceOnce(
+    operatorSql,
+    "SELECT seq, id, CASE WHEN typeof(id) = 'text' AND length(CAST(id AS BLOB)) > 0\n" +
+      "    AND instr(CAST(id AS BLOB), X'00') = 0\n" +
+      "    AND 512 + 6 * length(CAST(id AS BLOB)) <= 4096\n" +
+      "    THEN 512 + 6 * length(CAST(id AS BLOB)) ELSE 4097 END AS iw\n" +
+      "  FROM selected",
+    "SELECT seq, id_hex, CASE WHEN typeof(id_hex) = 'text' AND length(id_hex) > 0 AND length(id_hex) % 2 = 0\n" +
+      "    AND id_hex NOT GLOB '*[^0-9A-Fa-f]*'\n" +
+      "    AND 1024 + 3 * length(id_hex) <= 4096\n" +
+      "    THEN 1024 + 3 * length(id_hex) ELSE 4097 END AS iw\n" +
+      "  FROM selected",
+    "operator hex identity budget",
+  );
+  operatorSql = replaceOnce(
+    operatorSql,
+    "SELECT seq, id, iw FROM ranked",
+    "SELECT seq, id_hex, iw FROM ranked",
+    "operator prefix",
+  );
+  operatorSql = replaceOnce(
+    operatorSql,
+    "SELECT p.seq, p.id, p.iw, u.rowid AS urid,",
+    "SELECT p.seq, p.id_hex, p.iw, u.rowid AS urid,",
+    "operator probe",
+  );
+  operatorSql = replaceOnce(
+    operatorSql,
+    "FROM prefix p LEFT JOIN \"user\" u ON u.id = p.id",
+    "FROM prefix p LEFT JOIN \"user\" u ON hex(CAST(u.id AS BLOB)) = p.id_hex",
+    "operator exact id join",
+  );
+  operatorSql = replaceOnce(
+    operatorSql,
+    "SELECT p.seq, p.id, p.iw, p.urid, x.rowid AS xrid,",
+    "SELECT p.seq, p.id_hex, p.iw, p.urid, x.rowid AS xrid,",
+    "operator classify",
+  );
+  operatorSql = replaceOnce(
+    operatorSql,
+    "cumulative > 15872",
+    "cumulative > 15360",
+    "operator identity prefix budget",
+  );
+  operatorSql = replaceOnce(
+    operatorSql,
+    "cumulative_metadata + (SELECT coalesce(sum(iw), 0) FROM prefix) <= 15872",
+    "cumulative_metadata + (SELECT coalesce(sum(iw), 0) FROM prefix) <= 15360",
+    "operator combined prefix budget",
+  );
+  operatorSql = replaceOnce(
+    operatorSql,
+    "512 + (SELECT coalesce(sum(iw + CASE WHEN ok = 1 THEN mw ELSE 0 END), 0) FROM admitted) AS transfer_weight_total",
+    "1024 + (SELECT coalesce(sum(iw + CASE WHEN ok = 1 THEN mw ELSE 0 END), 0) FROM admitted) AS transfer_weight_total",
+    "operator header allowance",
+  );
+  operatorSql = replaceOnce(
+    operatorSql,
+    "SELECT 1, a.seq, a.id, CASE WHEN a.state = 'known' AND a.ok = 0 THEN 'unavailable' ELSE a.state END,",
+    "SELECT 1, a.seq, a.id_hex, CASE WHEN a.state = 'known' AND a.ok = 0 THEN 'unavailable' ELSE a.state END,",
+    "operator output id",
+  );
+  if (operatorSql.includes("?")) throw new Error("composed operator SQL must not add a bind");
+
+  const headerFields = [
+    "selected_count", "identity_cutoff", "first_identity_unavailable", "metadata_truncated",
+    "identity_weight_total", "metadata_weight_total", "metadata_transfer_weight_total",
+    "diff_weight_total", "operator_source_count", "operator_selected_count",
+    "operator_returned_count", "operator_input_overflow", "operator_truncated",
+    "operator_transfer_weight_total", "transfer_weight_total",
+  ];
+  const auditFields = [
+    "id_hex", "table_name", "target_id", "operation", "actor_user_id_hex",
+    "actor_x_user_id", "retention_class", "restore_strategy", "restore_status",
+    "payload_size_bytes", "expires_at", "created_at", "before_len", "after_len",
+    "inverse_len", "changed_keys_json", "actor_snapshot_json", "reason", "context",
+    "restore_unavailable_reason_code", "restore_unavailable_message",
+    "details_unavailable", "identity_weight", "metadata_weight",
+  ];
+  const diffFields = ["diff_admitted", "diff_before_hex", "diff_after_hex"];
+  const operatorFields = [
+    "operator_id_hex", "operator_state", "operator_name_hex",
+    "operator_active_x_user_id_hex", "operator_x_name_hex",
+  ];
+  const nullFields = (fields: string[]): string =>
+    fields.map(field => "NULL AS " + field).join(",\n  ");
+
+  const metadataTransfer = "(SELECT transfer_weight_total FROM metadata WHERE kind = 0)";
+  const diffWeight =
+    "(SELECT coalesce(sum(CASE WHEN diff_admitted = 1 THEN 128 + 6 * " +
+    "(coalesce(length(CAST(diff_before AS BLOB)), 0) + coalesce(length(CAST(diff_after AS BLOB)), 0)) " +
+    "ELSE 0 END), 0) FROM diff)";
+  const operatorTransfer = "(SELECT transfer_weight_total FROM operator_rows WHERE kind = 0)";
+  const combinedTransfer = metadataTransfer + " + " + diffWeight + " + " + operatorTransfer;
+
+  const headerSelect = [
+    "(SELECT selected_count FROM metadata WHERE kind = 0) AS selected_count",
+    "(SELECT identity_cutoff FROM metadata WHERE kind = 0) AS identity_cutoff",
+    "(SELECT first_identity_unavailable FROM metadata WHERE kind = 0) AS first_identity_unavailable",
+    "(SELECT truncated FROM metadata WHERE kind = 0) AS metadata_truncated",
+    "(SELECT identity_weight_total FROM metadata WHERE kind = 0) AS identity_weight_total",
+    "(SELECT metadata_weight_total FROM metadata WHERE kind = 0) AS metadata_weight_total",
+    metadataTransfer + " AS metadata_transfer_weight_total",
+    diffWeight + " AS diff_weight_total",
+    "(SELECT count(DISTINCT actor_user_id_hex) FROM metadata WHERE kind = 1) AS operator_source_count",
+    "(SELECT selected_count FROM operator_rows WHERE kind = 0) AS operator_selected_count",
+    "(SELECT returned_count FROM operator_rows WHERE kind = 0) AS operator_returned_count",
+    "(SELECT input_overflow FROM operator_rows WHERE kind = 0) AS operator_input_overflow",
+    "(SELECT truncated FROM operator_rows WHERE kind = 0) AS operator_truncated",
+    operatorTransfer + " AS operator_transfer_weight_total",
+    "CASE WHEN (" + combinedTransfer + ") <= " + STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT +
+      " THEN (" + combinedTransfer + ") ELSE " +
+      (STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT + 1) + " END AS transfer_weight_total",
+  ];
+
+  const auditSelect = [
+    "m.id_hex AS id_hex",
+    "m.table_name AS table_name",
+    "m.target_id AS target_id",
+    "m.operation AS operation",
+    "m.actor_user_id_hex AS actor_user_id_hex",
+    "m.actor_x_user_id AS actor_x_user_id",
+    "m.retention_class AS retention_class",
+    "m.restore_strategy AS restore_strategy",
+    "m.restore_status AS restore_status",
+    "m.payload_size_bytes AS payload_size_bytes",
+    "m.expires_at AS expires_at",
+    "m.created_at AS created_at",
+    "m.before_len AS before_len",
+    "m.after_len AS after_len",
+    "m.inverse_len AS inverse_len",
+    "m.changed_keys_json AS changed_keys_json",
+    "m.actor_snapshot_json AS actor_snapshot_json",
+    "m.reason AS reason",
+    "m.context AS context",
+    "m.restore_unavailable_reason_code AS restore_unavailable_reason_code",
+    "m.restore_unavailable_message AS restore_unavailable_message",
+    "m.details_unavailable AS details_unavailable",
+    "m.identity_weight AS identity_weight",
+    "m.metadata_weight AS metadata_weight",
+  ];
+  const diffSelect = [
+    "CASE WHEN d.diff_admitted = 1 THEN 1 ELSE 0 END AS diff_admitted",
+    "CASE WHEN d.diff_admitted = 1 AND d.diff_before IS NOT NULL THEN hex(CAST(d.diff_before AS BLOB)) ELSE NULL END AS diff_before_hex",
+    "CASE WHEN d.diff_admitted = 1 AND d.diff_after IS NOT NULL THEN hex(CAST(d.diff_after AS BLOB)) ELSE NULL END AS diff_after_hex",
+  ];
+  const operatorSelect = [
+    "o.id AS operator_id_hex",
+    "o.state AS operator_state",
+    "o.name_hex AS operator_name_hex",
+    "o.active_x_user_id_hex AS operator_active_x_user_id_hex",
+    "o.x_name_hex AS operator_x_name_hex",
+  ];
+
+  const selectedSql = [
+    "selected AS MATERIALIZED (",
+    "  SELECT rowid AS rid, row_number() OVER (ORDER BY created_at DESC) AS seq",
+    "  FROM audit_logs" + where + " ORDER BY created_at DESC LIMIT ?",
+    ")",
+  ].join("\n");
+  const operatorInputSql = [
+    "operator_input AS MATERIALIZED (",
+    "  SELECT coalesce(json_group_array(actor_user_id_hex), '[]') AS ids",
+    "  FROM (",
+    "    SELECT actor_user_id_hex, min(seq) AS seq",
+    "    FROM metadata WHERE kind = 1",
+    "    GROUP BY actor_user_id_hex ORDER BY seq LIMIT 101",
+    "  )",
+    ")",
+  ].join("\n");
+
+  const ctes = [
+    "WITH " + selectedSql + ",",
+    "metadata AS MATERIALIZED (",
+    metadataSql,
+    "),",
+    "diff AS MATERIALIZED (",
+    diffSql,
+    "),",
+    operatorInputSql + ",",
+    "operator_rows AS MATERIALIZED (",
+    operatorSql,
+    ")",
+  ].join("\n");
+
+  const selects = [
+    "SELECT 0 AS kind, 0 AS seq,",
+    "  " + headerSelect.join(",\n  ") + ",",
+    "  " + nullFields(auditFields.concat(diffFields, operatorFields)),
+    "FROM metadata m CROSS JOIN operator_rows o",
+    "WHERE m.kind = 0 AND o.kind = 0",
+    "UNION ALL",
+    "SELECT 1 AS kind, m.seq,",
+    "  " + nullFields(headerFields) + ",",
+    "  " + auditSelect.join(",\n  ") + ",",
+    "  " + diffSelect.join(",\n  ") + ",",
+    "  " + nullFields(operatorFields),
+    "FROM metadata m LEFT JOIN diff d ON m.id_hex = hex(CAST(d.id AS BLOB))",
+    "WHERE m.kind = 1",
+    "UNION ALL",
+    "SELECT 2 AS kind, o.seq,",
+    "  " + nullFields(headerFields.concat(auditFields, diffFields)) + ",",
+    "  " + operatorSelect.join(",\n  "),
+    "FROM operator_rows o WHERE o.kind = 1",
+    "ORDER BY kind, seq",
+  ].join("\n");
+  return ctes + "\n" + selects;
+}
+
 // Staged lossless actor-snapshot byte reader for #954 coordination.
 // This primitive is deliberately not mounted into GET /audit or exposed as a
 // public DTO. It transports only a bounded SQLite byte slice as ASCII hex;

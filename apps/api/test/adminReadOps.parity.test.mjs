@@ -1265,6 +1265,156 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0626 staged composed audit list uses one statement and the combined 48 KiB budget", async () => {
+    const {
+      buildStagedAuditListComposedSql,
+      decodeStagedAuditOperatorFields,
+      decodeStagedAuditOperatorTextHex,
+      summarizeStagedAuditListDiffHex,
+      STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT,
+    } = await import("../src/routes/adminRead/audit.ts");
+    const db = createSqlite();
+    try {
+      insert(db, "x_users", { id: "compose-x", x_name: "resolved" });
+      insert(db, "user", {
+        id: "u_compose", name: "Composed Operator", email: "compose@example.test",
+        active_x_user_id: "COMPOSE-X", role: "user", created_at: T0,
+      });
+      const add = (id, target, at, fields = {}) => insert(db, "audit_logs", {
+        id, table_name: "videos", target_id: target, operation: "UPDATE",
+        actor_user_id: "u_compose", created_at: T0 + at,
+        before_json: fields.before === undefined ? null : fields.before,
+        after_json: fields.after === undefined ? null : fields.after,
+        changed_keys_json: fields.changed === undefined ? '["legacy-wrong"]' : fields.changed,
+        actor_snapshot_json: fields.actor === undefined ? null : fields.actor,
+        reason: fields.reason === undefined ? null : fields.reason,
+        context: fields.context === undefined ? null : fields.context,
+      });
+
+      add("compose-known", "composed", 1, { before: '{"a":1}', after: '{"a":2}' });
+      add("compose-empty", "composed", 2, { before: '{"a":1}', after: '{"a":1}' });
+      add("compose-unavailable", "composed", 3, { before: "x".repeat(3000), after: null });
+      add("compose-wide-metadata", "composed", 4, {
+        before: '{"a":1}', after: '{"a":2}', reason: "r".repeat(60_000),
+        actor: '{"discord_name":"stored historical actor"}',
+      });
+
+      const sql = buildStagedAuditListComposedSql(" WHERE target_id = ?");
+      assert.equal((sql.match(/\?/g) ?? []).length, 2,
+        "only the target filter and selected-row limit are bound; operator IDs are derived inside SQL");
+      const query = db.prepare(sql);
+      const rows = query.all("composed", 100);
+      const header = rows[0];
+      assert.equal(header.kind, 0);
+      assert.equal(header.selected_count, 4);
+      assert.equal(header.metadata_truncated, 0);
+      assert.equal(header.operator_source_count, 1);
+      assert.equal(header.operator_selected_count, 1);
+      assert.equal(header.operator_returned_count, 1);
+      assert.equal(header.operator_input_overflow, 0);
+      assert.equal(header.operator_truncated, 0);
+      assert.ok(header.metadata_transfer_weight_total <= 16 * 1024);
+      assert.ok(header.diff_weight_total <= 16 * 1024);
+      assert.ok(header.operator_transfer_weight_total <= 16 * 1024);
+      assert.ok(header.transfer_weight_total <= STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT);
+      assert.ok(Buffer.byteLength(JSON.stringify(rows), "utf8") <= header.transfer_weight_total,
+        "the complete typed result set, including null receipt columns, fits the combined reservation");
+
+      const auditRows = rows.filter(row => row.kind === 1);
+      assert.equal(auditRows.length, 4);
+      const byId = new Map(auditRows.map(row => [decodeStagedAuditOperatorTextHex(row.id_hex), row]));
+      assert.deepEqual([...byId.keys()], [
+        "compose-wide-metadata", "compose-unavailable", "compose-empty", "compose-known",
+      ]);
+      assert.deepEqual(summarizeStagedAuditListDiffHex(byId.get("compose-known")),
+        { status: "known", count: 1, keys: ["a"] });
+      assert.deepEqual(summarizeStagedAuditListDiffHex(byId.get("compose-empty")),
+        { status: "known", count: 0, keys: [] });
+      assert.deepEqual(summarizeStagedAuditListDiffHex(byId.get("compose-unavailable")),
+        { status: "unavailable" });
+      assert.deepEqual(summarizeStagedAuditListDiffHex(byId.get("compose-wide-metadata")),
+        { status: "known", count: 1, keys: ["a"] });
+      assert.equal(byId.get("compose-wide-metadata").details_unavailable, 1);
+      assert.equal(byId.get("compose-wide-metadata").reason, null,
+        "oversized metadata is masked before it crosses the adapter while identity remains addressable");
+
+      const operatorRows = rows.filter(row => row.kind === 2);
+      assert.equal(operatorRows.length, 1);
+      assert.equal(decodeStagedAuditOperatorTextHex(operatorRows[0].operator_id_hex), "u_compose");
+      assert.deepEqual(decodeStagedAuditOperatorFields({
+        state: operatorRows[0].operator_state,
+        name_hex: operatorRows[0].operator_name_hex,
+        active_x_user_id_hex: operatorRows[0].operator_active_x_user_id_hex,
+        x_name_hex: operatorRows[0].operator_x_name_hex,
+      }), {
+        state: "known", name: "Composed Operator",
+        active_x_user_id: "COMPOSE-X", x_name: "resolved",
+      });
+
+      const response = {
+        limit: 100,
+        truncated: Boolean(header.metadata_truncated),
+        rows: auditRows.map(row => ({
+          id: decodeStagedAuditOperatorTextHex(row.id_hex),
+          table_name: row.table_name,
+          target_id: row.target_id,
+          operation: row.operation,
+          changed_keys_json: row.changed_keys_json,
+          actor_user_id: decodeStagedAuditOperatorTextHex(row.actor_user_id_hex),
+          actor_x_user_id: row.actor_x_user_id,
+          actor_snapshot_json: row.actor_snapshot_json,
+          reason: row.reason,
+          context: row.context,
+          retention_class: row.retention_class,
+          restore_strategy: row.restore_strategy,
+          restore_status: row.restore_status,
+          restore_unavailable_reason_code: row.restore_unavailable_reason_code,
+          restore_unavailable_message: row.restore_unavailable_message,
+          payload_size_bytes: row.payload_size_bytes,
+          expires_at: row.expires_at,
+          created_at: row.created_at,
+          payload: { before: row.before_len, after: row.after_len, inverse: row.inverse_len },
+          diffSummary: summarizeStagedAuditListDiffHex(row),
+        })),
+        operators: operatorRows.map(row => {
+          const decoded = decodeStagedAuditOperatorFields({
+            state: row.operator_state,
+            name_hex: row.operator_name_hex,
+            active_x_user_id_hex: row.operator_active_x_user_id_hex,
+            x_name_hex: row.operator_x_name_hex,
+          });
+          return {
+            id: decodeStagedAuditOperatorTextHex(row.operator_id_hex),
+            name: decoded.name,
+            active_x_user_id: decoded.active_x_user_id,
+            x_name: decoded.x_name,
+          };
+        }),
+      };
+      assert.ok(Buffer.byteLength(JSON.stringify(response), "utf8") < 64 * 1024,
+        "the reconstructed list envelope stays below the 64 KiB HTTP ceiling");
+
+      for (let i = 0; i < 100; i += 1) {
+        add("compose-stress-" + i, "stress", 100 + i, {
+          before: '{"v":0}', after: '{"v":1}', changed: '["v"]',
+        });
+      }
+      const stressRows = query.all("stress", 100);
+      const stressHeader = stressRows[0];
+      assert.equal(stressHeader.kind, 0);
+      assert.equal(stressHeader.selected_count, 100);
+      assert.equal(stressHeader.metadata_truncated, 1);
+      assert.ok(stressRows.some(row => row.kind === 1));
+      assert.ok(stressRows.filter(row => row.kind === 1).length < 100);
+      assert.ok(stressHeader.transfer_weight_total <= STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT);
+      assert.ok(Buffer.byteLength(JSON.stringify(stressRows), "utf8") <= stressHeader.transfer_weight_total);
+      assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
+    } finally {
+      db.close();
+    }
+  });
+
   test("S2 budget: oversized payload rows return lengths only (no bodies) and stay under 64 KiB", async () => {
     const big = "あ".repeat(40_000);
     for (let i = 0; i < 100; i += 1) {
