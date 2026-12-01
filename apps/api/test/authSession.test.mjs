@@ -100,6 +100,10 @@ function createTestD1() {
     },
     setActiveX: (userId, xId) => sqlite.prepare('UPDATE "user" SET active_x_user_id = ? WHERE id = ?').run(xId, userId),
     setActiveXTextBytes: (userId, bytes) => sqlite.prepare('UPDATE "user" SET active_x_user_id = CAST(? AS TEXT) WHERE id = ?').run(bytes, userId),
+    setBan: (userId, value) => sqlite.prepare('UPDATE "user" SET is_banned = ? WHERE id = ?').run(value, userId),
+    readBan: (userId) => sqlite.prepare(
+      'SELECT is_banned AS value, typeof(is_banned) AS kind, hex(CAST(is_banned AS BLOB)) AS bytes, total_changes() AS changes FROM "user" WHERE id = ?',
+    ).get(userId),
     close: () => sqlite.close(),
   };
 
@@ -1036,6 +1040,73 @@ export default {async fetch(request,env) {
       });
     }
     fs.rmSync(dir,{recursive:true,force:true,maxRetries:20,retryDelay:300});
+  }
+});
+
+test("SEC-713: compact BAN receipt preserves strict numeric-one semantics and session ordering", async (t) => {
+  const d1 = createTestD1();
+  t.after(() => d1.close());
+  const projected = [];
+  const inspectingD1 = {
+    prepare(sql) {
+      const prepared = d1.prepare(sql);
+      return {
+        bind(...args) {
+          const statement = prepared.bind(...args);
+          return {
+            async first() {
+              const row = await statement.first();
+              projected.push(row);
+              return row;
+            },
+          };
+        },
+      };
+    },
+  };
+  const cases = [
+    ["zero", 0], ["one", 1], ["two", 2], ["negative", -1],
+    ["null", null], ["fraction", 1.5],
+    ["numeric text", "1"], ["numeric leading zero", "01"],
+    ["numeric exponent", "1e0"], ["numeric padded", " 1 "],
+    ["non-numeric text", "true"], ["raw NUL suffix", "1\\u0000suffix"],
+    ["raw NUL prefix", "\\u00001"], ["binary one", Buffer.from([1])],
+    ["text-like BLOB", Buffer.from("1")],
+    ["large TEXT", "x".repeat(180_000)], ["large BLOB", Buffer.alloc(180_000, 1)],
+    ["large numeric padding", "1" + " ".repeat(180_000)],
+    ["positive overflow", "1e999"], ["negative overflow", "-1e999"],
+    ["non-numeric NaN", "NaN"], ["non-numeric Infinity", "Infinity"],
+  ];
+  for (const [label, value] of cases) {
+    d1.setBan(USERS.valid.id, value);
+    const before = d1.readBan(USERS.valid.id);
+    // Compare the actual legacy SELECT result, not the bound fixture value:
+    // SQLite INTEGER affinity and provider decoding can differ.
+    const expected = before.value === 1 ? 1 : 0;
+    for (const [session, active] of [
+      [SESSIONS.valid.sessionToken, true],
+      [SESSIONS.expired.sessionToken, false],
+      [SESSIONS.deletedToken, false],
+    ]) {
+      projected.length = 0;
+      d1.resetQueryCount();
+      const user = await resolveSessionUser(inspectingD1, session, { now: BASELINE_NOW_MS });
+      assert.equal(d1.getQueryCount(), 1, label + " one read");
+      assert.equal(projected.length, 1, label + " one receipt");
+      if (session === SESSIONS.deletedToken) {
+        assert.equal(projected[0], null, label + " missing row");
+      } else {
+        assert.equal(projected[0].user_is_banned, expected, label + " numeric receipt");
+      }
+      if (active) {
+        assert.equal(user?.id, USERS.valid.id, label);
+        assert.equal(user?.is_banned, expected, label + " decision");
+        assert.equal(user?.active_x_user_id, USERS.valid.active_x_user_id, label + " identity");
+      } else {
+        assert.equal(user, null, label + " expired/missing session");
+      }
+      assert.deepEqual(d1.readBan(USERS.valid.id), before, label + " unchanged storage");
+    }
   }
 });
 

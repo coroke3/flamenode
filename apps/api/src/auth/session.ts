@@ -319,7 +319,8 @@ export async function resolveSessionUser(
           u."email" AS user_email,
           u."image" AS user_image,
           u."role" AS user_role,
-          u."is_banned" AS user_is_banned,
+          CASE WHEN typeof(u."is_banned") IN ('integer','real')
+            AND u."is_banned" = 1 THEN 1 ELSE 0 END AS user_is_banned,
           CASE WHEN u."active_x_user_id" IS NOT NULL
             AND (typeof(u."active_x_user_id") <> 'text'
               OR instr(u."active_x_user_id", char(0)) > 0
