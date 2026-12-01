@@ -46,24 +46,27 @@ const MAX_GENERATE_COUNT = 100;
 const INTERVAL_PRESETS = [5, 6, 10, 15, 30] as const;
 
 /** Parse a local datetime as JST, validating the calendar without Date overflow normalization. */
-function parseJstMinute(value: string): number | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value);
+function parseJstSeconds(value: string): number | null {
+  const normalized = value.trim();
+  if (!normalized) return null;
+  // Match CURRENT parseJstDatetimeLocalStrict: seconds are optional, but
+  // years below 100 and malformed/out-of-range calendar values are rejected.
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(normalized);
   if (!match) return null;
-  const [year, month, day, hour, minute] = match.slice(1).map(Number);
-  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31 ||
-      hour > 23 || minute > 59) return null;
-  // Date.UTC(y, ...) converts years 0–99 to 1900–1999. Preserve the
-  // literal year, including values below 100, before adjusting from JST.
+  const [year, month, day, hour, minute, second = 0] = match.slice(1).map(Number);
+  if (year < 100 || month < 1 || month > 12 || day < 1 || day > 31 ||
+      hour > 23 || minute > 59 || second > 59) return null;
+  // Preserve the literal year and round-trip to reject Date normalisation.
   const calendar = new Date(0);
   calendar.setUTCFullYear(year, month - 1, day);
-  calendar.setUTCHours(hour, minute, 0, 0);
+  calendar.setUTCHours(hour, minute, second, 0);
   const utc = calendar.getTime() - 9 * 60 * 60 * 1000;
   if (!Number.isFinite(utc)) return null;
   const roundTrip = new Date(utc + 9 * 60 * 60 * 1000);
   if (roundTrip.getUTCFullYear() !== year || roundTrip.getUTCMonth() + 1 !== month ||
       roundTrip.getUTCDate() !== day || roundTrip.getUTCHours() !== hour ||
-      roundTrip.getUTCMinutes() !== minute) return null;
-  return utc / 60000;
+      roundTrip.getUTCMinutes() !== minute || roundTrip.getUTCSeconds() !== second) return null;
+  return Math.floor(utc / 1000);
 }
 
 function coercedInteger(raw: FormDataEntryValue | null, min: number, max: number): number | null {
@@ -79,13 +82,13 @@ export function parseSlotGenerateForm(data: FormData, mode: "time" | "count"): S
   if (mode === "time") {
     const start = data.get("start_at");
     const end = data.get("end_at");
-    const interval = decimalInteger(data.get("interval_minutes"), 1, 1440);
-    const from = typeof start === "string" ? parseJstMinute(start) : null;
-    const to = typeof end === "string" ? parseJstMinute(end) : null;
+    const interval = coercedInteger(data.get("interval_minutes"), 1, 1440);
+    const from = typeof start === "string" ? parseJstSeconds(start) : null;
+    const to = typeof end === "string" ? parseJstSeconds(end) : null;
     if (from === null || to === null || to <= from || interval === null) {
       return { ok: false, message: "開始・終了日時と枠の間隔を正しく指定してください。" };
     }
-    const count = Math.floor((to - from) / interval);
+    const count = Math.floor((to - from) / (interval * 60));
     if (count < 1 || count > MAX_GENERATE_COUNT) {
       return { ok: false, message: "1回に生成できる枠は1〜100件です。" };
     }

@@ -21,6 +21,15 @@ test("MIG-0722 U02b-1: JST timed generation is bounded and calendar-validated", 
     start_at: "2026-11-08T10:00", end_at: "2026-11-08T11:40", interval_minutes: "1",
   }), "time");
   assert.equal(validHundred.ok, true, "100 one-minute slots is allowed");
+
+  assert.equal(parseSlotGenerateForm(data({
+    start_at: "2026-11-08T10:00:30", end_at: "2026-11-08T10:10:30",
+    interval_minutes: "5",
+  }), "time").ok, true, "CURRENT accepts optional seconds and preserves their duration");
+  assert.equal(parseSlotGenerateForm(data({
+    start_at: "2026-11-08T10:00:30", end_at: "2026-11-08T10:05:00",
+    interval_minutes: "5",
+  }), "time").ok, false, "seconds must affect the exact generated-slot count");
   for (const overrides of [
     { end_at: "2026-11-08T10:00" },
     { end_at: "2026-11-08T09:55" },
@@ -29,6 +38,8 @@ test("MIG-0722 U02b-1: JST timed generation is bounded and calendar-validated", 
     { start_at: "2026-02-30T10:00" },
     { start_at: "2026-11-08T24:00" },
     { start_at: "2026-11-08T10:00Z" },
+    { start_at: "0099-01-01T00:00" },
+    { start_at: "2026-11-08T10:00:60" },
     { interval_minutes: "0" },
     { interval_minutes: "1441" },
     { interval_minutes: "1.5" },
