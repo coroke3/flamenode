@@ -2556,6 +2556,26 @@ test("MIG-0509 regression: mirror rejects ambiguous numeric JSON receipts before
   }
 });
 
+test("MIG-0509 regression: duplicate raw snapshot keys fail closed before manifest composition", async () => {
+  const { assertUniqueSnapshotKeys } = await import("../apps/site/scripts/produceSnapshots.ts");
+  assert.doesNotThrow(() => assertUniqueSnapshotKeys([
+    { key: "users/index.json" },
+    { key: "events/index.json" },
+    { key: "videos/index.json" },
+  ]));
+  assert.throws(
+    () => assertUniqueSnapshotKeys([{ key: "users/index.json" }, { key: "users/index.json" }]),
+    /duplicate snapshot keys \(1\); refusing manifest/,
+  );
+  assert.throws(
+    () => assertUniqueSnapshotKeys([
+      { key: "events/index.json" }, { key: "events/index.json" },
+      { key: "users/index.json" }, { key: "users/index.json" },
+    ]),
+    /duplicate snapshot keys \(2\); refusing manifest/,
+  );
+});
+
 test("MIG-0509 regression: mirror rejects missing result arrays instead of treating them as empty", async () => {
   const { mirrorTables } = await import("../apps/site/scripts/mirrorTables.ts");
   const scratch = new DatabaseSync(":memory:");

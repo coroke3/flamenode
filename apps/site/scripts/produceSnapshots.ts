@@ -121,6 +121,19 @@ export interface ProducedSnapshot {
   sha256: string;
 }
 
+/** A manifest and output directory can represent only one payload per raw R2 key. */
+export function assertUniqueSnapshotKeys(snapshots: readonly Pick<ProducedSnapshot, "key">[]): void {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const snapshot of snapshots) {
+    if (seen.has(snapshot.key)) duplicates.add(snapshot.key);
+    else seen.add(snapshot.key);
+  }
+  if (duplicates.size > 0) {
+    throw new Error(`snapshot producer: duplicate snapshot keys (${duplicates.size}); refusing manifest`);
+  }
+}
+
 export interface ProduceReport {
   generation: string;
   keys: number;
@@ -579,6 +592,11 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
       add(eventReleaseKey(id), evObjects.get(eventReleaseObjectKey(id)));
     }
     for (const id of videoIds) add(videoDetailKey(id), evObjects.get(`videos/${id}.json`));
+
+    // The output writer and manifest are keyed by the raw R2 object key. Separate
+    // build-local maps can preserve colliding list/detail payloads, but cannot publish
+    // two objects at one key; fail closed until the namespace decision is explicit.
+    assertUniqueSnapshotKeys(out);
 
     // Visibility fence: creators that exist but are not publicly listable are named in blockedKeys so the loader
     // refuses them even if an object were ever left in the directory.
