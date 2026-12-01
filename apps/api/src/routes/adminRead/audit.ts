@@ -507,6 +507,93 @@ SELECT 1, a.seq, a.id, CASE WHEN a.state = 'known' AND a.ok = 0 THEN 'unavailabl
 FROM admitted a LEFT JOIN "user" u ON u.rowid = a.urid LEFT JOIN x_users x ON x.rowid = a.xrid
 ORDER BY kind, seq`;
 
+
+
+// Staged lossless actor-snapshot byte reader for #954 coordination.
+// This primitive is deliberately not mounted into GET /audit or exposed as a
+// public DTO. It transports only a bounded SQLite byte slice as ASCII hex;
+// the consumer must reassemble and validate the complete receipt before JSON
+// parsing. SQL NULL remains distinct from empty TEXT/BLOB and unsupported
+// SQLite storage classes. No provider TEXT decoder participates in this path.
+export const STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES = 2048;
+
+export const STAGED_AUDIT_SNAPSHOT_CHUNK_SQL = \`SELECT
+  CASE
+    WHEN actor_snapshot_json IS NULL THEN 'null'
+    WHEN typeof(actor_snapshot_json) IN ('text', 'blob') THEN typeof(actor_snapshot_json)
+    ELSE 'unsupported'
+  END AS storage,
+  CASE WHEN typeof(actor_snapshot_json) IN ('text', 'blob')
+    THEN length(CAST(actor_snapshot_json AS BLOB)) ELSE NULL END AS byte_length,
+  CASE WHEN typeof(actor_snapshot_json) IN ('text', 'blob')
+      AND ? BETWEEN 0 AND length(CAST(actor_snapshot_json AS BLOB))
+    THEN hex(substr(CAST(actor_snapshot_json AS BLOB), ? + 1, \${STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES}))
+    ELSE NULL END AS chunk_hex
+FROM audit_logs
+WHERE id = ?
+LIMIT 1\`;
+
+export type StagedAuditSnapshotChunk =
+  | { status: "null" }
+  | { status: "unsupported" }
+  | {
+      status: "chunk";
+      storage: "text" | "blob";
+      byteLength: number;
+      offset: number;
+      chunkHex: string;
+      nextOffset: number | null;
+    }
+  | { status: "unavailable" };
+
+/** Accept only an exact nonnegative byte offset; never clamp or coerce it. */
+export function parseStagedAuditSnapshotChunkOffset(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : null;
+}
+
+/**
+ * Validate the provider-safe ASCII-hex receipt without decoding UTF-8.
+ * Every byte, including NUL/BOM/malformed UTF-8 and BLOB bytes, remains intact.
+ * Missing rows, accessors, inconsistent lengths and out-of-range offsets fail closed.
+ */
+export function decodeStagedAuditSnapshotChunk(row: unknown, offset: number): StagedAuditSnapshotChunk {
+  const unavailable = (): StagedAuditSnapshotChunk => ({ status: "unavailable" });
+  const invalid = Symbol("invalid");
+  if (parseStagedAuditSnapshotChunkOffset(offset) === null ||
+      typeof row !== "object" || row === null || Array.isArray(row)) return unavailable();
+
+  const read = (key: string): unknown => {
+    const descriptor = Object.getOwnPropertyDescriptor(row, key);
+    return descriptor && "value" in descriptor ? descriptor.value : invalid;
+  };
+  const storage = read("storage");
+  const byteLength = read("byte_length");
+  const chunkHex = read("chunk_hex");
+
+  if (storage === "null" || storage === "unsupported") {
+    return byteLength === null && chunkHex === null ? { status: storage } : unavailable();
+  }
+  if (storage !== "text" && storage !== "blob") return unavailable();
+  if (typeof byteLength !== "number" || !Number.isSafeInteger(byteLength) || byteLength < 0 ||
+      offset > byteLength || typeof chunkHex !== "string" ||
+      chunkHex.length > STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES * 2 ||
+      chunkHex.length % 2 !== 0 || !/^(?:[0-9a-f]{2})*$/i.test(chunkHex)) return unavailable();
+
+  const expectedBytes = Math.min(STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES, byteLength - offset);
+  if (chunkHex.length !== expectedBytes * 2) return unavailable();
+  const next = offset + expectedBytes;
+  return {
+    status: "chunk",
+    storage,
+    byteLength,
+    offset,
+    chunkHex,
+    nextOffset: next < byteLength ? next : null,
+  };
+}
+
 export const adminAuditRoutes = new Hono<AppEnv>();
 
 // ---- GET /audit (audit/page.tsx) ----

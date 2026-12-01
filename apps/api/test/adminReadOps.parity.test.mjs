@@ -1165,6 +1165,106 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
 
+
+  test("MIG-0626 staged actor snapshot byte chunks preserve raw SQLite bytes without text decoding", async () => {
+    const {
+      STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES,
+      STAGED_AUDIT_SNAPSHOT_CHUNK_SQL,
+      decodeStagedAuditSnapshotChunk,
+      parseStagedAuditSnapshotChunkOffset,
+    } = await import("../src/routes/adminRead/audit.ts");
+    const db = createSqlite();
+    try {
+      const put = db.prepare(
+        "INSERT INTO audit_logs (id,table_name,target_id,operation,actor_user_id,created_at,actor_snapshot_json) " +
+        "VALUES (?, 'videos', 'snapshot-target', 'UPDATE', 'u_carol', ?, ?)",
+      );
+      const add = (id, value, at) => put.run(id, T0 + at, value);
+      const textCases = [
+        ["snapshot-empty-text", ""],
+        ["snapshot-nul-text", "left\u0000right"],
+        ["snapshot-unicode", '{"name":"日本語😀","bom":"\uFEFF","replacement":"\uFFFD"}'],
+        ["snapshot-exact-chunk", "x".repeat(STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES)],
+        ["snapshot-one-over", "y".repeat(STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES + 1)],
+        ["snapshot-three-chunks", "z".repeat(STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES * 2 + 1)],
+      ];
+      for (const [index, [id, value]] of textCases.entries()) add(id, value, index + 1);
+      add("snapshot-empty-blob", Buffer.alloc(0), 20);
+      add("snapshot-blob", Buffer.from([0x00, 0x80, 0xef, 0xbb, 0xbf, 0xff, 0x41]), 21);
+      db.exec(
+        "INSERT INTO audit_logs (id,table_name,target_id,operation,actor_user_id,created_at,actor_snapshot_json) " +
+        "VALUES ('snapshot-invalid-utf8','videos','snapshot-target','UPDATE','u_carol',1700000030,CAST(X'80C0AFE381' AS TEXT))",
+      );
+      add("snapshot-sql-null", null, 31);
+      add("snapshot-integer", 42, 32);
+      add("snapshot-real", 1.5, 33);
+
+      const query = db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL);
+      const read = (id, offset) =>
+        decodeStagedAuditSnapshotChunk(query.get(offset, offset, id), offset);
+      const readAllHex = (id) => {
+        let offset = 0;
+        const chunks = [];
+        for (let count = 0; count < 10_000; count += 1) {
+          const receipt = read(id, offset);
+          assert.equal(receipt.status, "chunk", id + " offset " + offset);
+          chunks.push(receipt.chunkHex);
+          if (receipt.nextOffset === null) return chunks.join("");
+          assert.equal(receipt.nextOffset, offset + receipt.chunkHex.length / 2);
+          offset = receipt.nextOffset;
+        }
+        assert.fail("chunk loop did not terminate");
+      };
+
+      for (const [id, value] of textCases) {
+        assert.equal(readAllHex(id), Buffer.from(value, "utf8").toString("hex").toUpperCase(), id);
+      }
+      assert.equal(readAllHex("snapshot-empty-blob"), "");
+      assert.equal(readAllHex("snapshot-blob"), "0080EFBBBFFF41");
+      assert.equal(readAllHex("snapshot-invalid-utf8"), "80C0AFE381");
+
+      const exact = read("snapshot-exact-chunk", 0);
+      assert.equal(exact.chunkHex.length, STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES * 2);
+      assert.equal(exact.nextOffset, null);
+      const over = read("snapshot-one-over", 0);
+      assert.equal(over.chunkHex.length, STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES * 2);
+      assert.equal(over.nextOffset, STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES);
+      const tail = read("snapshot-one-over", STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES);
+      assert.equal(tail.chunkHex, "79");
+      assert.equal(tail.nextOffset, null);
+      assert.equal(read("snapshot-three-chunks", STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES * 2).chunkHex, "7A");
+
+      assert.deepEqual(read("snapshot-sql-null", 0), { status: "null" });
+      assert.deepEqual(read("snapshot-integer", 0), { status: "unsupported" });
+      assert.deepEqual(read("snapshot-real", 0), { status: "unsupported" });
+      assert.deepEqual(read("snapshot-missing", 0), { status: "unavailable" });
+      assert.deepEqual(read("snapshot-one-over", 2049), { status: "unavailable" });
+      assert.equal(parseStagedAuditSnapshotChunkOffset(0), 0);
+      for (const invalid of [-1, 1.5, "0", Number.NaN, Number.POSITIVE_INFINITY, 9007199254740992]) {
+        assert.equal(parseStagedAuditSnapshotChunkOffset(invalid), null);
+      }
+
+      assert.equal(
+        decodeStagedAuditSnapshotChunk({ storage: "text", byte_length: 2, chunk_hex: "41" }, 0).status,
+        "unavailable",
+      );
+      assert.equal(
+        decodeStagedAuditSnapshotChunk({ storage: "blob", byte_length: 1, chunk_hex: "GG" }, 0).status,
+        "unavailable",
+      );
+      let getterCalls = 0;
+      const accessorReceipt = { byte_length: 1, chunk_hex: "41" };
+      Object.defineProperty(accessorReceipt, "storage", {
+        get() { getterCalls += 1; return "text"; },
+      });
+      assert.equal(decodeStagedAuditSnapshotChunk(accessorReceipt, 0).status, "unavailable");
+      assert.equal(getterCalls, 0, "receipt accessors are never invoked");
+      assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
+    } finally {
+      db.close();
+    }
+  });
+
   test("S2 budget: oversized payload rows return lengths only (no bodies) and stay under 64 KiB", async () => {
     const big = "あ".repeat(40_000);
     for (let i = 0; i < 100; i += 1) {
