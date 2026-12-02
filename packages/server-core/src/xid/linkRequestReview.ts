@@ -2045,6 +2045,83 @@ type XIdSlotBindAuthority =
   | { kind: "no_target" }
   | { kind: "deferred"; reason: "stale_request" | "authority_overflow" | "resolution_overflow" | "read_failed" };
 
+/** Staged authority receipt fence. Compare multisets, not distinct sets:
+ * a duplicate added/removed after the read must also invalidate a receipt.
+ * The actual side repeats the exact capped SELECT used by the domain policy.
+ * The expected JSON is a single bound parameter; both sides use SQLite's
+ * json_array to avoid depending on JavaScript JSON escaping or row order.
+ */
+function planXIdSlotBindAuthorityReceiptAssertion(
+  db: ServerCoreDb,
+  query: SQL,
+  expectedJson: string,
+  projection: "authority" | "resolution",
+): BatchItem<"sqlite"> {
+  const actualRow = projection === "authority"
+    ? sql`json_array(kind, identity_id)`
+    : sql`json_array(kind, identity_id, target_id, approval_status)`;
+  const expectedRow = projection === "authority"
+    ? sql`json_array(json_extract(value, '$[0]'), json_extract(value, '$[1]'))`
+    : sql`json_array(json_extract(value, '$[0]'), json_extract(value, '$[1]'),
+        json_extract(value, '$[2]'), json_extract(value, '$[3]'))`;
+  return db.run(assertCondition(sql`
+    NOT EXISTS (
+      WITH current_rows AS (${query}),
+      actual_counts AS (
+        SELECT ${actualRow} COLLATE BINARY AS row_key, count(*) AS n
+        FROM current_rows GROUP BY row_key
+      ), expected_counts AS (
+        SELECT ${expectedRow} COLLATE BINARY AS row_key, count(*) AS n
+        FROM json_each(${expectedJson}) GROUP BY row_key
+      ), missing AS (
+        SELECT row_key, n FROM expected_counts
+        EXCEPT SELECT row_key, n FROM actual_counts
+      ), extra AS (
+        SELECT row_key, n FROM actual_counts
+        EXCEPT SELECT row_key, n FROM expected_counts
+      )
+      SELECT 1 FROM missing UNION ALL SELECT 1 FROM extra
+    )
+  `));
+}
+
+type XIdSlotBindAuthorityRequest = Pick<XIdLinkApprovalRequestRow, "status" | "slot_bind_status" |
+  "request_type" | "requested_x_id" | "target_x_user_id" | "requested_by_auth_user_id">;
+type XIdSlotBindReadyAuthority = Extract<XIdSlotBindAuthority, { kind: "ready" }>;
+
+// Conservative staged envelope; not a provider CPU or query scan bound.
+const XID_SLOT_BIND_AUTHORITY_FENCE_MAX_BYTES = 64 * 1024;
+
+/** Existing read-only result shape remains unchanged. */
+export function prepareXIdSlotBindAuthority(
+  db: ServerCoreDb,
+  request: XIdSlotBindAuthorityRequest,
+): Promise<XIdSlotBindAuthority> {
+  return readXIdSlotBindAuthority(db, request);
+}
+
+/** Staged ready receipt plus the two exact multiset fences. The caller MUST
+ * run both preMutationAssertions in the same atomic D1 batch as the separate
+ * exact request/target marker fence, full-slot CAS, audit and rebuild queue.
+ * Count all three assertions in the explicit query budget. A ready receipt
+ * is not permission to write or complete a marker. Actor authorization,
+ * request marker, exact approved target and executor/recovery stay separate.
+ */
+export async function prepareXIdSlotBindAuthorityWithAssertions(
+  db: ServerCoreDb,
+  request: XIdSlotBindAuthorityRequest,
+): Promise<Exclude<XIdSlotBindAuthority, { kind: "ready" }> | {
+  kind: "ready";
+  authority: XIdSlotBindReadyAuthority;
+  preMutationAssertions: readonly BatchItem<"sqlite">[];
+}> {
+  let assertions: readonly BatchItem<"sqlite">[] | undefined;
+  const authority = await readXIdSlotBindAuthority(db, request, value => { assertions = value; });
+  if (authority.kind !== "ready") return authority;
+  if (!assertions) return { kind: "deferred", reason: "read_failed" };
+  return { kind: "ready", authority, preMutationAssertions: assertions };
+}
+
 /**
  * Read-only candidate for an already authorized, freshly read approved
  * request. Bounds the two authority lists and both canonical result sets;
@@ -2054,10 +2131,10 @@ type XIdSlotBindAuthority =
  * freshness. The future execution host must enforce those gates.
  * At most three D1 read statements here, NOT whole-request S3 acceptance.
  */
-export async function prepareXIdSlotBindAuthority(
+async function readXIdSlotBindAuthority(
   db: ServerCoreDb,
-  request: Pick<XIdLinkApprovalRequestRow, "status" | "slot_bind_status" |
-    "request_type" | "requested_x_id" | "target_x_user_id" | "requested_by_auth_user_id">,
+  request: XIdSlotBindAuthorityRequest,
+  captureAssertions?: (assertions: readonly BatchItem<"sqlite">[]) => void,
 ): Promise<XIdSlotBindAuthority> {
   if (request.status !== "approved" || request.slot_bind_status !== "pending" ||
       typeof request.requested_by_auth_user_id !== "string" || !request.requested_by_auth_user_id ||
@@ -2078,10 +2155,7 @@ export async function prepareXIdSlotBindAuthority(
   try {
     // Keep the two original cap+1 subqueries in one statement. UNION ALL
     // preserves duplicate observations: deduplication could hide overflow.
-    const authorityRows = await db.select({
-      kind: sql<string>`"receipt"."kind"`,
-      identity_id: sql<string | null>`"receipt"."identity_id"`,
-    }).from(sql`(
+    const authorityQuery = sql`
       SELECT 'approved' AS kind, identity_id FROM (
         SELECT u.id AS identity_id FROM x_user_account_links AS l
         INNER JOIN x_users AS u ON u.id = l.x_user_id
@@ -2096,32 +2170,35 @@ export async function prepareXIdSlotBindAuthority(
           AND request_type IN (${sql.join(SLOT_BIND_AUTHORITY_REQUEST_TYPES.map(type => sql`${type}`), sql`, `)})
           AND requested_x_id IS NOT NULL LIMIT ${cap + 1}
       )
-    ) AS "receipt"`);
+    `;
+    const authorityRows = await db.select({
+      kind: sql<string>`"receipt"."kind"`,
+      identity_id: sql<string | null>`"receipt"."identity_id"`,
+    }).from(sql`(${authorityQuery}) AS "receipt"`);
     if (authorityRows.length > cap) {
       return { kind: "deferred", reason: "authority_overflow" };
     }
     const approved: string[] = [];
     const pending: string[] = [];
+    const authorityReceipt: [string, string][] = [];
     for (const row of authorityRows) {
       // Both SQL branches select non-NULL TEXT identity fields. Never
       // coerce a malformed receipt or silently drop it as empty authority.
-      if ((row.kind !== "approved" && row.kind !== "pending") || typeof row.identity_id !== "string") {
+      const { kind, identity_id: rawIdentity } = row;
+      if ((kind !== "approved" && kind !== "pending") || typeof rawIdentity !== "string") {
         throw new Error("invalid_slot_bind_authority_receipt");
       }
-      const identity = normalizeXId(row.identity_id);
-      if (identity) (row.kind === "approved" ? approved : pending).push(identity);
+      // Use one captured scalar pair for both domain decisions and the fence.
+      authorityReceipt.push([kind, rawIdentity]);
+      const identity = normalizeXId(rawIdentity);
+      if (identity) (kind === "approved" ? approved : pending).push(identity);
     }
     const candidates = [...new Set([targetCandidate, ...approved, ...pending])];
     if (candidates.length > cap) return { kind: "deferred", reason: "authority_overflow" };
     // Bind the candidate list once and reuse it for both capped branches.
     // With 80 candidates, this statement has at most 82 parameters.
     // Keep the original SQLite normalization, LEFT JOIN and collision policy.
-    const resolutionRows = await db.select({
-      kind: sql<string>`"receipt"."kind"`,
-      identity_id: sql<string | null>`"receipt"."identity_id"`,
-      target_id: sql<string | null>`"receipt"."target_id"`,
-      approval_status: sql<string | null>`"receipt"."approval_status"`,
-    }).from(sql`(
+    const resolutionQuery = sql`
       WITH candidates(id) AS (VALUES ${sql.join(candidates.map(candidate => sql`(${candidate})`), sql`, `)})
       SELECT 'alias' AS kind, identity_id, target_id, approval_status FROM (
         SELECT a.alias_x_id AS identity_id, u.id AS target_id, u.approval_status AS approval_status
@@ -2137,24 +2214,34 @@ export async function prepareXIdSlotBindAuthority(
         WHERE lower(trim(ltrim(trim(id), '@'))) IN (SELECT id FROM candidates)
         LIMIT ${cap + 1}
       )
-    ) AS "receipt"`);
+    `;
+    const resolutionRows = await db.select({
+      kind: sql<string>`"receipt"."kind"`,
+      identity_id: sql<string | null>`"receipt"."identity_id"`,
+      target_id: sql<string | null>`"receipt"."target_id"`,
+      approval_status: sql<string | null>`"receipt"."approval_status"`,
+    }).from(sql`(${resolutionQuery}) AS "receipt"`);
     if (resolutionRows.length > cap) {
       return { kind: "deferred", reason: "resolution_overflow" };
     }
     const aliasRows: Array<{ alias_x_id: string | null; target_x_user_id: string | null;
       target_approval_status: string | null }> = [];
     const directRows: Array<{ id: string; approval_status: string | null }> = [];
+    const resolutionReceipt: [string, string, string | null, string | null][] = [];
     for (const row of resolutionRows) {
-      if (row.kind === "alias" && typeof row.identity_id === "string" &&
-          ((row.target_id === null && row.approval_status === null) ||
-            (typeof row.target_id === "string" && typeof row.approval_status === "string"))) {
+      const { kind, identity_id, target_id, approval_status } = row;
+      if (kind === "alias" && typeof identity_id === "string" &&
+          ((target_id === null && approval_status === null) ||
+            (typeof target_id === "string" && typeof approval_status === "string"))) {
         // A legitimate LEFT JOIN miss has both target columns NULL. A
         // partially missing or non-text receipt is not evidence of absence.
-        aliasRows.push({ alias_x_id: row.identity_id, target_x_user_id: row.target_id,
-          target_approval_status: row.approval_status });
-      } else if (row.kind === "direct" && typeof row.identity_id === "string" &&
-          row.target_id === null && typeof row.approval_status === "string") {
-        directRows.push({ id: row.identity_id, approval_status: row.approval_status });
+        resolutionReceipt.push([kind, identity_id, target_id, approval_status]);
+        aliasRows.push({ alias_x_id: identity_id, target_x_user_id: target_id,
+          target_approval_status: approval_status });
+      } else if (kind === "direct" && typeof identity_id === "string" &&
+          target_id === null && typeof approval_status === "string") {
+        resolutionReceipt.push([kind, identity_id, null, approval_status]);
+        directRows.push({ id: identity_id, approval_status });
       } else {
         throw new Error("invalid_slot_bind_resolution_receipt");
       }
@@ -2199,6 +2286,28 @@ export async function prepareXIdSlotBindAuthority(
       throw new Error("invalid_slot_bind_target_receipt");
     }
     if (target.approval_status !== "approved") return { kind: "no_target" };
+    if (captureAssertions) {
+      const receipts = [authorityReceipt, resolutionReceipt];
+      // Reject ambiguous embedded NUL decoding and oversized JSON before
+      // constructing bound statements. Existing read-only callers retain
+      // their original domain outcomes; only the staged fence defers.
+      if (receipts.some(rows => rows.some(row => row.some(value =>
+        typeof value === "string" && value.includes("\u0000"))))) {
+        return { kind: "deferred", reason: "read_failed" };
+      }
+      const authorityJson = JSON.stringify(authorityReceipt);
+      const resolutionJson = JSON.stringify(resolutionReceipt);
+      const maxBytes = XID_SLOT_BIND_AUTHORITY_FENCE_MAX_BYTES;
+      if (authorityJson.length + resolutionJson.length > maxBytes ||
+          new TextEncoder().encode(authorityJson).byteLength +
+          new TextEncoder().encode(resolutionJson).byteLength > maxBytes) {
+        return { kind: "deferred", reason: "authority_overflow" };
+      }
+      captureAssertions([
+        planXIdSlotBindAuthorityReceiptAssertion(db, authorityQuery, authorityJson, "authority"),
+        planXIdSlotBindAuthorityReceiptAssertion(db, resolutionQuery, resolutionJson, "resolution"),
+      ]);
+    }
     // CURRENT keeps unresolved submitted identities as distinct authority.
     return {
       kind: "ready", submittedXUserId, bindTargetXUserId,

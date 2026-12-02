@@ -1936,8 +1936,8 @@ test("U05x-C2h staged slot-bind page preserves the SELECT and budgets only valid
 });
 
 test("U05x-C2d staged authority reads exact canonical identities and defers incomplete receipts", async () => {
-  const { prepareXIdSlotBindAuthority, XID_SLOT_BIND_AUTHORITY_MAX_ROWS: cap } =
-    await import("../src/xid/linkRequestReview.ts");
+  const { prepareXIdSlotBindAuthority, prepareXIdSlotBindAuthorityWithAssertions,
+    XID_SLOT_BIND_AUTHORITY_MAX_ROWS: cap } = await import("../src/xid/linkRequestReview.ts");
   const sqlite = new DatabaseSync(":memory:");
   try {
     sqlite.exec("CREATE TABLE x_users (id TEXT PRIMARY KEY, approval_status TEXT);" +
@@ -1984,6 +1984,55 @@ test("U05x-C2d staged authority reads exact canonical identities and defers inco
       q.params.filter(value => value === cap+1).length === 2));
     assert.match(queries[1].sql, /WITH candidates\(id\) AS \(VALUES/i);
     assert.equal(queries[2].params.at(-1),1);
+    // Staged authority fences reuse the exact read queries. Both assertions
+    // must accompany the request/target marker and mutation batch.
+    const fenced = await prepareXIdSlotBindAuthorityWithAssertions(drizzle(d1), request);
+    assert.equal(fenced.kind, "ready");
+    assert.deepEqual(fenced.authority, ready(true));
+    assert.equal(fenced.preMutationAssertions.length, 2);
+    const fenceSql = fenced.preMutationAssertions.map(statement =>
+      new SQLiteSyncDialect().sqlToQuery(statement.getSQL()));
+    assert.deepEqual(fenceSql.map(query => query.params.length), [8, 4 + 1]);
+    const fenceFaults = [
+      [null, true, "unchanged"],
+      ["INSERT INTO x_user_account_links VALUES ('other-user','canonical')", true, "irrelevant account"],
+      ["INSERT INTO x_identity_requests VALUES ('applicant','other','rejected','new_link')", true, "irrelevant request"],
+      ["DELETE FROM x_user_account_links WHERE auth_user_id='applicant' AND x_user_id='canonical'", false, "approved link removed"],
+      ["INSERT INTO x_user_account_links VALUES ('applicant','canonical')", false, "approved duplicate"],
+      ["INSERT INTO x_user_account_links VALUES ('applicant','other')", false, "approved link added"],
+      ["INSERT INTO x_identity_requests VALUES ('applicant',' @OLD ','pending','alias')", false, "pending duplicate"],
+      ["DELETE FROM x_identity_requests WHERE requested_x_id=' @OLD '", false, "pending removed"],
+      ["INSERT INTO x_identity_requests VALUES ('applicant','unknown','pending','new_link')", false, "pending added"],
+      ["UPDATE x_user_aliases SET x_user_id='other' WHERE alias_x_id='old'", false, "alias retarget"],
+      ["INSERT INTO x_user_aliases VALUES ('old','canonical')", false, "alias duplicate"],
+      ["INSERT INTO x_user_aliases VALUES (' OLD ','other')", false, "alias collision"],
+      ["UPDATE x_users SET approval_status='approved' WHERE id='old'", false, "direct lifecycle changed"],
+      ["UPDATE x_users SET approval_status='rejected' WHERE id='canonical'", false, "target demotion"],
+    ];
+    for (const [fault, allowed, label] of fenceFaults) {
+      sqlite.exec("SAVEPOINT authority_fence_case");
+      try {
+        if (fault) sqlite.exec(fault);
+        const check = () => fenceSql.forEach(query => sqlite.prepare(query.sql).get(...query.params));
+        if (allowed) check();
+        else assert.throws(check, /malformed JSON/, label);
+      } finally {
+        sqlite.exec("ROLLBACK TO authority_fence_case; RELEASE authority_fence_case");
+      }
+    }
+    // Exact multiset, including duplicate count and NULL/Unicode values;
+    // failed capture must not create a writable receipt.
+    const huge = "字".repeat(24000);
+    assert.deepEqual(await (async () => {
+      reads = 0; corruptAt = 1; corrupt = rows => [...rows, ["pending", huge]];
+      try { return await prepareXIdSlotBindAuthorityWithAssertions(drizzle(d1), request); }
+      finally { corruptAt = 0; }
+    })(), { kind: "deferred", reason: "authority_overflow" });
+    assert.deepEqual(await (async () => {
+      reads = 0; corruptAt = 1; corrupt = rows => [...rows, ["pending", "x\u0000y"]];
+      try { return await prepareXIdSlotBindAuthorityWithAssertions(drizzle(d1), request); }
+      finally { corruptAt = 0; }
+    })(), { kind: "deferred", reason: "read_failed" });
     assert.deepEqual(await read({request_type:"alias",requested_x_id:"alias2",target_x_user_id:" @OLD "}),
       {...ready(true),submittedXUserId:"alias2"});
     for (const id of ["missing","pending","imported"]) {
