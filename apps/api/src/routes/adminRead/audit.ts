@@ -586,13 +586,63 @@ export type StagedAuditComposedListReceipt = {
   operators: Record<string, unknown>[];
 };
 
+const STAGED_AUDIT_COMPOSED_HEADER_FIELDS = [
+  "selected_count", "identity_cutoff", "first_identity_unavailable", "metadata_truncated",
+  "identity_weight_total", "metadata_weight_total", "metadata_transfer_weight_total",
+  "diff_weight_total", "operator_source_count", "operator_selected_count",
+  "operator_returned_count", "operator_input_overflow", "operator_truncated",
+  "operator_transfer_weight_total", "transfer_weight_total",
+];
+const STAGED_AUDIT_COMPOSED_AUDIT_FIELDS = [
+  "id_hex", "table_name", "target_id", "operation", "actor_user_id_hex",
+  "actor_x_user_id", "retention_class", "restore_strategy", "restore_status",
+  "payload_size_bytes", "expires_at", "created_at", "before_len", "after_len",
+  "inverse_len", "changed_keys_json", "actor_snapshot_storage", "actor_snapshot_byte_length", "reason", "context",
+  "restore_unavailable_reason_code", "restore_unavailable_message",
+  "details_unavailable", "identity_weight", "metadata_weight",
+];
+const STAGED_AUDIT_COMPOSED_DIFF_FIELDS = ["diff_admitted", "diff_before_hex", "diff_after_hex"];
+const STAGED_AUDIT_COMPOSED_OPERATOR_FIELDS = [
+  "operator_id_hex", "operator_state", "operator_name_hex",
+  "operator_active_x_user_id_hex", "operator_x_name_hex",
+];
+const STAGED_AUDIT_COMPOSED_FIELD_GROUPS = [
+  STAGED_AUDIT_COMPOSED_HEADER_FIELDS,
+  STAGED_AUDIT_COMPOSED_AUDIT_FIELDS,
+  STAGED_AUDIT_COMPOSED_DIFF_FIELDS,
+  STAGED_AUDIT_COMPOSED_OPERATOR_FIELDS,
+];
+const STAGED_AUDIT_COMPOSED_COLUMN_COUNT = 2 +
+  STAGED_AUDIT_COMPOSED_FIELD_GROUPS.reduce((count, fields) => count + fields.length, 0);
+
+// The three UNION arms share the same fixed columns. Reject unexpected
+// properties, non-scalar values and any payload in an inactive NULL arm
+// before copying; those bytes are not covered by the SQL reservations.
 function copyStagedAuditComposedRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  if (Object.keys(value).length !== STAGED_AUDIT_COMPOSED_COLUMN_COUNT) return null;
+  const kindField = Object.getOwnPropertyDescriptor(value, "kind");
+  const seqField = Object.getOwnPropertyDescriptor(value, "seq");
+  if (!kindField || !kindField.enumerable || !("value" in kindField) ||
+      !seqField || !seqField.enumerable || !("value" in seqField)) return null;
+  const kind = kindField.value;
+  const seq = seqField.value;
+  if ((kind !== 0 && kind !== 1 && kind !== 2) ||
+      typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) return null;
   const copied = Object.create(null) as Record<string, unknown>;
-  for (const key of Object.keys(value)) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (!descriptor || !("value" in descriptor)) return null;
-    copied[key] = descriptor.value;
+  copied.kind = kind;
+  copied.seq = seq;
+  for (const fields of STAGED_AUDIT_COMPOSED_FIELD_GROUPS) {
+    const active = fields === STAGED_AUDIT_COMPOSED_HEADER_FIELDS ? kind === 0 :
+      fields === STAGED_AUDIT_COMPOSED_OPERATOR_FIELDS ? kind === 2 : kind === 1;
+    for (const key of fields) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) return null;
+      const scalar = descriptor.value;
+      if (scalar !== null && (!active || (typeof scalar !== "string" &&
+          (typeof scalar !== "number" || !Number.isFinite(scalar))))) return null;
+      copied[key] = scalar;
+    }
   }
   return copied;
 }
@@ -1195,26 +1245,10 @@ export function buildStagedAuditListComposedSql(where: string): string {
     "  FROM operator_admitted a",
     ")"
   ].join("\n");
-  const headerFields = [
-    "selected_count", "identity_cutoff", "first_identity_unavailable", "metadata_truncated",
-    "identity_weight_total", "metadata_weight_total", "metadata_transfer_weight_total",
-    "diff_weight_total", "operator_source_count", "operator_selected_count",
-    "operator_returned_count", "operator_input_overflow", "operator_truncated",
-    "operator_transfer_weight_total", "transfer_weight_total",
-  ];
-  const auditFields = [
-    "id_hex", "table_name", "target_id", "operation", "actor_user_id_hex",
-    "actor_x_user_id", "retention_class", "restore_strategy", "restore_status",
-    "payload_size_bytes", "expires_at", "created_at", "before_len", "after_len",
-    "inverse_len", "changed_keys_json", "actor_snapshot_storage", "actor_snapshot_byte_length", "reason", "context",
-    "restore_unavailable_reason_code", "restore_unavailable_message",
-    "details_unavailable", "identity_weight", "metadata_weight",
-  ];
-  const diffFields = ["diff_admitted", "diff_before_hex", "diff_after_hex"];
-  const operatorFields = [
-    "operator_id_hex", "operator_state", "operator_name_hex",
-    "operator_active_x_user_id_hex", "operator_x_name_hex",
-  ];
+  const headerFields = STAGED_AUDIT_COMPOSED_HEADER_FIELDS;
+  const auditFields = STAGED_AUDIT_COMPOSED_AUDIT_FIELDS;
+  const diffFields = STAGED_AUDIT_COMPOSED_DIFF_FIELDS;
+  const operatorFields = STAGED_AUDIT_COMPOSED_OPERATOR_FIELDS;
   const nullFields = (fields: string[]): string =>
     fields.map(field => "NULL AS " + field).join(",\n  ");
 

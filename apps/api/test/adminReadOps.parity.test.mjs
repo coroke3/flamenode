@@ -2005,6 +2005,26 @@ if (runUnderRootTsx(import.meta.url)) {
         copied => { copied[3].operator_state = "missing_user"; copied[3].operator_name_hex = "AA"; },
         copied => { copied[3].operator_state = "known"; copied[3].operator_name_hex = "AA".repeat(700); },
       );
+      // All three SQL UNION arms have the same fixed scalar projection.
+      // Unexpected fields and populated inactive columns are outside the
+      // reported reservation, even if all component totals still agree.
+      rejectedReceipts.push(
+        copied => { copied[0].unexpected_payload = "x".repeat(65536); },
+        copied => { copied[1].unexpected_payload = null; },
+        copied => { copied[3].unexpected_payload = "x"; },
+        copied => { copied[0].operator_name_hex = "41"; },
+        copied => { copied[1].operator_state = "known"; },
+        copied => { copied[1].selected_count = 2; },
+        copied => { copied[3].id_hex = "41"; },
+        copied => { copied[3].diff_admitted = 1; },
+        copied => { delete copied[0].operator_id_hex; },
+        copied => { delete copied[1].operator_state; copied[1].unexpected_payload = null; },
+        copied => { delete copied[3].before_len; },
+        copied => { copied[1].target_id = { toJSON() { throw Error("PRIVATE_VALUE"); } }; },
+        copied => { copied[1].reason = []; },
+        copied => { copied[3].operator_name_hex = true; },
+        copied => { Object.defineProperty(copied[1], "operator_state", { enumerable: false }); },
+      );
       for (const mutate of rejectedReceipts) {
         const rejected = mutateReceipt(mutate);
         assert.equal(rejected.status, "unavailable");
