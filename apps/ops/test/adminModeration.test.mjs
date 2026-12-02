@@ -323,9 +323,11 @@ test("MIG-0731 U03 form: correct SA-044 path, body, no-store and safe failure ha
   }), { status: "unavailable" });
   assert.equal(calls.length, 1);
   const invalid = createAdminModerationApi(async () => resp(200, { ok: "yes" }));
+  // A malformed write receipt may follow a committed mutation; it is unverified,
+  // not a known no-commit application error. Read-side unavailable is unchanged.
   assert.deepEqual(await invalid.resolveCase("c1", {
     status: "resolved", video_status: "", private_note: "",
-  }), { status: "unavailable" });
+  }), { status: "unverified" });
   const anonymous = createAdminModerationApi(async () => resp(401, { ok: false }));
   assert.deepEqual(await anonymous.resolveCase("c1", {
     status: "resolved", video_status: "", private_note: "",
