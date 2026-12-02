@@ -3644,6 +3644,21 @@ test("U02 delimited parser preserves CURRENT CR/LF/CRLF logical records and quot
     const mixed = records[0] + "\r" + records[1] + "\r\n" + records[2] + "\n" + records[3];
     assert.deepEqual(parseDelimited(mixed, delimiter), expected);
     assert.deepEqual(parseDelimited(serializeDelimited(expected, delimiter), delimiter), expected);
+    // Preserve even CURRENT's permissive/non-RFC quote handling and UTF-16
+    // code units; long quoted and ordinary runs must not change field values.
+    const long = "ab日😀".repeat(20_000);
+    for (const input of [
+      "", "\uFEFF", '""', 'a""b', 'a"b"c', '"""', '"unterminated',
+      delimiter + delimiter, '"a""b"' + delimiter + '""', '""\r\n""\r',
+      '\uFEFFa"b\r\nc"' + delimiter + '"x""y"\r\n',
+      "\uD800" + delimiter + "\uDFFF", long + delimiter + '"' + long + '\r\n""tail"',
+      '"' + long + '\r\n' + delimiter + long, "first\r\n" + long,
+    ]) {
+      for (const maxRows of [undefined, 0, 1, 2, 4]) {
+        assert.deepEqual(parseDelimited(input, delimiter, { maxRows }),
+          current.parseDelimited(input, delimiter, { maxRows }));
+      }
+    }
   }
 });
 

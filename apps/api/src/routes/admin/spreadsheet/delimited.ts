@@ -40,25 +40,37 @@ export function parseDelimited(
   };
 
   while (i < len) {
-    const ch = text[i];
-
     if (inQuotes) {
-      if (ch === '"') {
-        const next = text[i + 1];
-        if (next === '"') {
-          field += '"';
-          i += 2;
-          continue;
-        }
-        inQuotes = false;
+      // Quoted CR/LF and delimiters are ordinary data. Append the whole run,
+      // preserving CURRENT's permissive unclosed and mid-field quote rules.
+      const quote = text.indexOf('"', i);
+      if (quote < 0) {
+        field += text.slice(i);
+        break;
+      }
+      if (quote > i) field += text.slice(i, quote);
+      i = quote + 1;
+      if (text[i] === '"') {
+        field += '"';
         i += 1;
         continue;
       }
-      field += ch;
-      i += 1;
+      inQuotes = false;
       continue;
     }
 
+    // Copy an ordinary unquoted run once instead of creating a string
+    // concatenation for every UTF-16 code unit in a long imported cell.
+    const start = i;
+    while (i < len) {
+      const ch = text[i];
+      if (ch === '"' || ch === delimiter || ch === "\r" || ch === "\n") break;
+      i += 1;
+    }
+    if (i > start) field += text.slice(start, i);
+    if (i === len) break;
+
+    const ch = text[i];
     if (ch === '"') {
       inQuotes = true;
       i += 1;
@@ -72,18 +84,12 @@ export function parseDelimited(
       continue;
     }
 
-    if (ch === "\r" || ch === "\n") {
-      cur.push(field);
-      if (pushRow()) return rows;
-      cur = [];
-      field = "";
-      // CRLF is one record separator; bare CR and LF also separate records.
-      i += ch === "\r" && text[i + 1] === "\n" ? 2 : 1;
-      continue;
-    }
-
-    field += ch;
-    i += 1;
+    cur.push(field);
+    if (pushRow()) return rows;
+    cur = [];
+    field = "";
+    // CRLF is one record separator; bare CR and LF also separate records.
+    i += ch === "\r" && text[i + 1] === "\n" ? 2 : 1;
   }
 
   if (field.length > 0 || cur.length > 0) {
