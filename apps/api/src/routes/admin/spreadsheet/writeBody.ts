@@ -1,6 +1,7 @@
 /**
  * MIG-0638 U01b: framework-neutral bounded JSON reader for spreadsheet writes/import.
- * Exact CURRENT implementation: src/lib/admin/spreadsheet/routeHandler.ts (excluding Next.js guard/response code).
+ * CURRENT source port: src/lib/admin/spreadsheet/routeHandler.ts (excluding Next.js guard/response code).
+ * Intentional scoped deviation: initiate incomplete-body cancellation without waiting for cleanup.
  * Must be called only after Hono admin/write guards; no routes are mounted by this module.
  */
 export const SPREADSHEET_JSON_BODY_MAX_BYTES = 8 * 1024 * 1024;
@@ -43,14 +44,17 @@ export async function readSpreadsheetJsonBody<T>(req: Request): Promise<T> {
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let byteLength = 0;
   let text = "";
+  let reachedEof = false;
 
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        reachedEof = true;
+        break;
+      }
       byteLength += value.byteLength;
       if (byteLength > SPREADSHEET_JSON_BODY_MAX_BYTES) {
-        await reader.cancel().catch(() => undefined);
         throw new Error("payload_too_large");
       }
       text += decoder.decode(value, { stream: true });
@@ -59,6 +63,12 @@ export async function readSpreadsheetJsonBody<T>(req: Request): Promise<T> {
     if (!text.trim()) throw invalidJson();
     return JSON.parse(text) as T;
   } catch (error) {
+    // An incomplete body must be disposed of, but a stalled cancellation
+    // must not delay the original rejection or reader lock release.
+    // Completed bodies (including malformed JSON) need no cancellation.
+    if (!reachedEof) {
+      try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
+    }
     if (error instanceof Error && error.message === "payload_too_large") {
       throw error;
     }
