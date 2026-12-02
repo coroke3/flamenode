@@ -1640,9 +1640,13 @@ export function prepareStagedAuditSnapshotPinFromListRow(
     const actorUserId = read("actor_user_id");
     // Verify the decoded IDs still match the provider's exact ASCII-hex
     // identities; never pin a different row through a substituted ID.
+    const idHex = read("id_hex");
+    const actorUserIdHex = read("actor_user_id_hex");
     if (typeof id !== "string" || typeof actorUserId !== "string" ||
-        decodeStagedAuditOperatorTextHex(read("id_hex")) !== id ||
-        decodeStagedAuditOperatorTextHex(read("actor_user_id_hex")) !== actorUserId) return null;
+        typeof idHex !== "string" || typeof actorUserIdHex !== "string" ||
+        idHex.length + actorUserIdHex.length > STAGED_AUDIT_SNAPSHOT_PIN_ID_BYTES * 2 ||
+        decodeStagedAuditOperatorTextHex(idHex) !== id ||
+        decodeStagedAuditOperatorTextHex(actorUserIdHex) !== actorUserId) return null;
     const receipt = decodeStagedAuditSnapshotReceipt(row);
     if (receipt.status !== "deferred") return null;
     const candidate = {
@@ -1677,65 +1681,69 @@ export function decodeStagedAuditSnapshotChunk(
   now: number,
 ): StagedAuditSnapshotChunk {
   const unavailable = (): StagedAuditSnapshotChunk => ({ status: "unavailable" });
-  if (parseStagedAuditSnapshotChunkOffset(offset) === null ||
-      !Number.isSafeInteger(now) ||
-      typeof row !== "object" || row === null || Array.isArray(row) ||
-      typeof pin !== "object" || pin === null || Array.isArray(pin)) return unavailable();
+  try {
+    if (parseStagedAuditSnapshotChunkOffset(offset) === null ||
+        !Number.isSafeInteger(now) ||
+        typeof row !== "object" || row === null || Array.isArray(row) ||
+        typeof pin !== "object" || pin === null || Array.isArray(pin)) return unavailable();
 
-  const read = (source: object, key: string): unknown => {
-    const descriptor = Object.getOwnPropertyDescriptor(source, key);
-    return descriptor && "value" in descriptor ? descriptor.value : undefined;
-  };
-  const bindings = prepareStagedAuditSnapshotChunkBindings(pin, offset, now);
-  if (!bindings) return unavailable();
-  const [, pinId, pinCreatedAt, pinActorUserId, pinExpiresAt, , pinStorage, pinByteLength] = bindings;
+    const read = (source: object, key: string): unknown => {
+      const descriptor = Object.getOwnPropertyDescriptor(source, key);
+      return descriptor && "value" in descriptor ? descriptor.value : undefined;
+    };
+    const bindings = prepareStagedAuditSnapshotChunkBindings(pin, offset, now);
+    if (!bindings) return unavailable();
+    const [, pinId, pinCreatedAt, pinActorUserId, pinExpiresAt, , pinStorage, pinByteLength] = bindings;
 
-  // Keep the same byte-exact identities as the admitted list receipt.
-  // Reject malformed/oversized provider data before allocating decode buffers.
-  const auditIdHex = read(row, "audit_id_hex");
-  const actorUserIdHex = read(row, "actor_user_id_hex");
-  if (typeof auditIdHex !== "string" || typeof actorUserIdHex !== "string" ||
-      auditIdHex.length + actorUserIdHex.length > STAGED_AUDIT_SNAPSHOT_PIN_ID_BYTES * 2) {
+    // Keep the same byte-exact identities as the admitted list receipt.
+    // Reject malformed/oversized provider data before allocating decode buffers.
+    const auditIdHex = read(row, "audit_id_hex");
+    const actorUserIdHex = read(row, "actor_user_id_hex");
+    if (typeof auditIdHex !== "string" || typeof actorUserIdHex !== "string" ||
+        auditIdHex.length + actorUserIdHex.length > STAGED_AUDIT_SNAPSHOT_PIN_ID_BYTES * 2) {
+      return unavailable();
+    }
+    const auditId = decodeStagedAuditOperatorTextHex(auditIdHex);
+    const createdAt = read(row, "created_at");
+    const actorUserId = decodeStagedAuditOperatorTextHex(actorUserIdHex);
+    const expiresAt = read(row, "expires_at");
+    const storage = read(row, "storage");
+    const byteLength = read(row, "byte_length");
+    const chunkHex = read(row, "chunk_hex");
+    const chunkOffset = read(row, "chunk_offset");
+    if (chunkOffset !== offset || auditId !== pinId || createdAt !== pinCreatedAt || actorUserId !== pinActorUserId ||
+        expiresAt !== pinExpiresAt || storage !== pinStorage || byteLength !== pinByteLength) {
+      return unavailable();
+    }
+    if (typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) ||
+        !(expiresAt === null || (typeof expiresAt === "number" && Number.isSafeInteger(expiresAt))) ||
+        (expiresAt !== null && expiresAt < now)) return unavailable();
+
+    if (storage === "null" || storage === "unsupported") {
+      if (offset !== 0 || chunkHex !== null) return unavailable();
+      return { status: storage };
+    }
+    if (storage !== "text" && storage !== "blob") return unavailable();
+    if (typeof byteLength !== "number" || !Number.isSafeInteger(byteLength) || byteLength < 0 ||
+        (offset > byteLength || (byteLength > 0 && offset === byteLength)) ||
+        typeof chunkHex !== "string" ||
+        chunkHex.length > STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES * 2 ||
+        chunkHex.length % 2 !== 0 || !/^(?:[0-9a-f]{2})*$/i.test(chunkHex)) return unavailable();
+
+    const expectedBytes = Math.min(STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES, byteLength - offset);
+    if (chunkHex.length !== expectedBytes * 2) return unavailable();
+    const next = offset + expectedBytes;
+    return {
+      status: "chunk",
+      storage,
+      byteLength,
+      offset,
+      chunkHex,
+      nextOffset: next < byteLength ? next : null,
+    };
+  } catch {
     return unavailable();
   }
-  const auditId = decodeStagedAuditOperatorTextHex(auditIdHex);
-  const createdAt = read(row, "created_at");
-  const actorUserId = decodeStagedAuditOperatorTextHex(actorUserIdHex);
-  const expiresAt = read(row, "expires_at");
-  const storage = read(row, "storage");
-  const byteLength = read(row, "byte_length");
-  const chunkHex = read(row, "chunk_hex");
-  const chunkOffset = read(row, "chunk_offset");
-  if (chunkOffset !== offset || auditId !== pinId || createdAt !== pinCreatedAt || actorUserId !== pinActorUserId ||
-      expiresAt !== pinExpiresAt || storage !== pinStorage || byteLength !== pinByteLength) {
-    return unavailable();
-  }
-  if (typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) ||
-      !(expiresAt === null || (typeof expiresAt === "number" && Number.isSafeInteger(expiresAt))) ||
-      (expiresAt !== null && expiresAt < now)) return unavailable();
-
-  if (storage === "null" || storage === "unsupported") {
-    if (offset !== 0 || chunkHex !== null) return unavailable();
-    return { status: storage };
-  }
-  if (storage !== "text" && storage !== "blob") return unavailable();
-  if (typeof byteLength !== "number" || !Number.isSafeInteger(byteLength) || byteLength < 0 ||
-      (offset > byteLength || (byteLength > 0 && offset === byteLength)) ||
-      typeof chunkHex !== "string" ||
-      chunkHex.length > STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES * 2 ||
-      chunkHex.length % 2 !== 0 || !/^(?:[0-9a-f]{2})*$/i.test(chunkHex)) return unavailable();
-
-  const expectedBytes = Math.min(STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES, byteLength - offset);
-  if (chunkHex.length !== expectedBytes * 2) return unavailable();
-  const next = offset + expectedBytes;
-  return {
-    status: "chunk",
-    storage,
-    byteLength,
-    offset,
-    chunkHex,
-    nextOffset: next < byteLength ? next : null,
-  };
 }
 
 /**

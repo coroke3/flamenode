@@ -1531,6 +1531,21 @@ if (runUnderRootTsx(import.meta.url)) {
       });
       assert.equal(decodeStagedAuditSnapshotChunk(accessorReceipt, 0, validPin, T0).status, "unavailable");
       assert.equal(getterCalls, 0, "receipt accessors are never invoked");
+      // Direct decoder calls must fail closed, not just the async adapter.
+      for (const key of Object.keys(validReceipt)) {
+        const trapped = new Proxy(validReceipt, {
+          getOwnPropertyDescriptor(target, property) {
+            if (property === key) throw Error("PRIVATE_PROVIDER_RECEIPT");
+            return Reflect.getOwnPropertyDescriptor(target, property);
+          },
+        });
+        assert.deepEqual(decodeStagedAuditSnapshotChunk(trapped, 0, validPin, T0),
+          { status: "unavailable" });
+      }
+      const revokedReceipt = Proxy.revocable(validReceipt, {});
+      revokedReceipt.revoke();
+      assert.deepEqual(decodeStagedAuditSnapshotChunk(revokedReceipt.proxy, 0, validPin, T0),
+        { status: "unavailable" });
       assert.equal(decodeStagedAuditSnapshotChunk(validReceipt, 0, validPin, T0).status, "chunk");
       assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
     } finally {
@@ -1623,6 +1638,27 @@ if (runUnderRootTsx(import.meta.url)) {
       Object.defineProperty(getterRow, "id_hex", {get(){pinGetterCalls++; return row.id_hex;}});
       assert.equal(prepareStagedAuditSnapshotPinFromListRow(getterRow, T0), null);
       assert.equal(pinGetterCalls, 0);
+      // The pin preparer accepts no identity pair above the standalone
+      // 511-byte bound, even when the decoded fields agree with the raw hex.
+      for (const [id, actor, accepted] of [
+        ["a".repeat(510), "b", true],
+        ["a".repeat(511), "b", false],
+        ["a".repeat(507), "😀", true],
+        ["a".repeat(508), "😀", false],
+        ["a".repeat(508), "\uFEFF", true],
+        ["a".repeat(509), "\uFEFF", false],
+      ]) {
+        const synthetic = {...row, id, actor_user_id: actor,
+          id_hex: Buffer.from(id).toString("hex").toUpperCase(),
+          actor_user_id_hex: Buffer.from(actor).toString("hex").toUpperCase()};
+        const prepared = prepareStagedAuditSnapshotPinFromListRow(synthetic, T0);
+        if (accepted) {
+          assert.equal(prepared?.id, id);
+          assert.equal(prepared?.actorUserId, actor);
+        } else {
+          assert.equal(prepared, null);
+        }
+      }
       assert.deepEqual([prepares, binds, reads], beforePin);
       assert.deepEqual(await readStagedAuditSnapshotChunk(d1, pin, 0, T0), {
         status: "chunk", storage: "text", byteLength: pin.byteLength, offset: 0,
