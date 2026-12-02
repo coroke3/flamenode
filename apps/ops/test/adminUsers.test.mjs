@@ -117,8 +117,9 @@ test("MIG-0731 U01: GET validates untrusted response and rejects malformed/denie
 test("MIG-0731 U01: list receipts match the exact Hono view, search and page capacity", async () => {
   const read = (body, query) => createAdminUsersApi(async () => response(200, body)).getUsers(query);
   const query = { q: "test", status: "admin", page: "3.8" };
-  const base = { ...fixture, status: "admin", paging: { page: 3, pageSize: 50, total: 101 } };
-  const rows = n => Array.from({ length: n }, (_, i) => ({ ...fixture.users[0], id: "u-" + i }));
+  const base = { ...fixture, status: "admin", users: [{ ...fixture.users[0], role: "admin" }],
+    paging: { page: 3, pageSize: 50, total: 101 } };
+  const rows = n => Array.from({ length: n }, (_, i) => ({ ...base.users[0], id: "u-" + i }));
   assert.equal((await read(base, query)).status, "ok");
   for (const patch of [
     { view: "permissions" }, { q: "other" }, { status: "" },
@@ -148,6 +149,35 @@ test("MIG-0731 U01: list receipts match the exact Hono view, search and page cap
       { status: "unavailable" });
   }
   assert.deepEqual(await read({ ...fixture, xUsers: [x] }, { q: "test" }), { status: "unavailable" });
+});
+
+test("MIG-0731 U01: Discord status receipts match projected Hono predicates", async () => {
+  const filters = [
+    ["active", { is_banned: 0 }, { is_banned: 1 }],
+    ["banned", { is_banned: 1 }, { is_banned: 0 }],
+    ["admin", { role: "admin" }, { role: "moderator" }],
+    ["moderator", { role: "moderator" }, { role: "admin" }],
+    ["can_create_events", { can_create_events: 1 }, { can_create_events: 0 }],
+    ["no_active_x", { active_x_user_id: null }, { active_x_user_id: "" }],
+    ["no_active_x", { active_x_user_id: null }, { active_x_user_id: "x1" }],
+  ];
+  const read = (status, users, total = users.length, page = 1, degraded = false) =>
+    createAdminUsersApi(async () => response(200, {
+      ...fixture, status, users, paging: { page, pageSize: 50, total }, degraded,
+    })).getUsers({ q: "test", status, page: String(page) });
+  for (const [status, good, bad] of filters) {
+    const first = { ...fixture.users[0], ...good };
+    const second = { ...fixture.users[0], ...bad, id: "u2" };
+    assert.equal((await read(status, [first])).status, "ok");
+    assert.deepEqual(await read(status, [second]), { status: "unavailable" });
+    assert.deepEqual(await read(status, [first, second]), { status: "unavailable" });
+    assert.equal((await read(status, [], 1, 2)).status, "ok");
+    assert.equal((await read(status, [], 0, 1, true)).status, "ok");
+  }
+  // TOS is not projected; unknown status filters do not restrict Hono's query.
+  for (const status of ["", "tos_not_accepted", "unknown", "constructor", "__proto__", "ADMIN"]) {
+    assert.equal((await read(status, fixture.users)).status, "ok");
+  }
 });
 
 test("MIG-0731 U01: list rejects incomplete pages and contradictory degraded receipts", async () => {

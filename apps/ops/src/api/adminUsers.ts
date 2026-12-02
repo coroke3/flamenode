@@ -83,6 +83,21 @@ function hasAscendingXId<T>(rows: readonly T[], idOf: (row: T) => string): boole
   return true;
 }
 
+/** Only verify status predicates whose exact producer fields are present.
+ * Do not guess TOS, Discord identity, or text-search membership from the DTO.
+ * Unknown status values are unfiltered by Hono. */
+function matchesProjectedDiscordStatus(row: AdminUsersResponse["users"][number], status: string): boolean {
+  switch (status) {
+    case "active": return row.is_banned === 0;
+    case "banned": return row.is_banned === 1;
+    case "admin": return row.role === "admin";
+    case "moderator": return row.role === "moderator";
+    case "can_create_events": return row.can_create_events === 1;
+    case "no_active_x": return row.active_x_user_id === null;
+    default: return true;
+  }
+}
+
 function validUserList(data: AdminUsersResponse, query: UsersQuery): boolean {
   const view = normalizeUsersTab(query.view);
   const q = view === "permissions" ? "" : query.q || "";
@@ -104,7 +119,8 @@ function validUserList(data: AdminUsersResponse, query: UsersQuery): boolean {
     Math.max(0, data.paging.total - (page - 1) * USER_PAGE_SIZE));
   if (rows.length !== expected ||
       rows.some(row => !row.id) || new Set(rows.map(row => row.id)).size !== rows.length) return false;
-  if (view === "discord" && !hasDescendingTimestamp(data.users, row => row.created_at)) return false;
+  if (view === "discord" && (!hasDescendingTimestamp(data.users, row => row.created_at) ||
+      !data.users.every(row => matchesProjectedDiscordStatus(row, status)))) return false;
   if (view === "xid" && !hasAscendingXId(data.xUsers, row => row.id)) return false;
   // The producer only loads policy settings on the permissions view.
   // Degraded responses never contain settings, even on that view.
