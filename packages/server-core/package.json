@@ -118,7 +118,8 @@
     "./video/slotGrouping": "./src/video/slotGrouping.ts",
     "./video/memberSubmissionBaseline": "./src/video/memberSubmissionBaseline.ts",
     "./video/memberChapterIdentity": "./src/video/memberChapterIdentity.ts",
-    "./video/softwareLabels": "./src/video/softwareLabels.ts"
+    "./video/softwareLabels": "./src/video/softwareLabels.ts",
+    "./video/computeEditSections": "./src/video/computeEditSections.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

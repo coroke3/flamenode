@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   computeAllowedVideoEditSections,
-} from "@flamenode/server-core";
+} from "@flamenode/server-core/video/computeEditSections";
 import {
   hasAnyVideoEditSection,
 } from "@flamenode/domain/video";
