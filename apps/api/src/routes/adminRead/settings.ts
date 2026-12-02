@@ -243,22 +243,39 @@ adminSettingsRoutes.get("/permissions/simulator", async (c) => {
 const MAX_API_ENDPOINT_ROWS = 100;
 
 adminSettingsRoutes.get("/api-endpoints", async (c) => {
-  const [enabled, options] = await Promise.all([
-    c.env.DB.prepare(
-      "SELECT id, id AS event_id, public_api_enabled, updated_at, created_at, title AS event_title, " +
-        "visibility_status AS event_visibility_status FROM events WHERE public_api_enabled = 1 " +
-        "ORDER BY updated_at DESC, created_at DESC LIMIT ?",
-    )
-      .bind(MAX_API_ENDPOINT_ROWS)
-      .all<AdminApiEndpointsResponse["rows"][number]>(),
-    c.env.DB.prepare(
-      "SELECT id, title, public_api_enabled AS enabled FROM events WHERE visibility_status = 'public' " +
-        "ORDER BY created_at DESC LIMIT ?",
-    )
-      .bind(MAX_API_ENDPOINT_ROWS)
-      .all<AdminApiEndpointsResponse["eventOptions"][number]>(),
-  ]);
-  const body: AdminApiEndpointsResponse = { rows: enabled.results, eventOptions: options.results };
+  // Keep both CURRENT predicates, sort keys and limits independent, but read
+  // both lists in one statement snapshot. No JSON aggregation of titles.
+  const { results } = await c.env.DB.prepare(
+    `WITH enabled AS MATERIALIZED (
+  SELECT id, public_api_enabled, updated_at, created_at, title, visibility_status
+  FROM events WHERE public_api_enabled = 1
+  ORDER BY updated_at DESC, created_at DESC LIMIT ?
+), options AS MATERIALIZED (
+  SELECT id, title, public_api_enabled, created_at FROM events
+  WHERE visibility_status = 'public' ORDER BY created_at DESC LIMIT ?
+)
+SELECT 0 AS kind, id, title, public_api_enabled, updated_at, created_at, visibility_status FROM enabled
+UNION ALL
+SELECT 1 AS kind, id, title, public_api_enabled, NULL, created_at, NULL FROM options
+ORDER BY kind, updated_at DESC, created_at DESC`,
+  ).bind(MAX_API_ENDPOINT_ROWS, MAX_API_ENDPOINT_ROWS).all<
+    | { kind: 0; id: string; title: string; public_api_enabled: number; updated_at: number; created_at: number; visibility_status: string }
+    | { kind: 1; id: string; title: string; public_api_enabled: number; updated_at: null; created_at: number; visibility_status: null }
+  >();
+  const body: AdminApiEndpointsResponse = { rows: [], eventOptions: [] };
+  for (const row of results) {
+    if (row.kind === 0) {
+      body.rows.push({
+        id: row.id, event_id: row.id, public_api_enabled: row.public_api_enabled,
+        updated_at: row.updated_at, created_at: row.created_at,
+        event_title: row.title, event_visibility_status: row.visibility_status,
+      });
+    } else if (row.kind === 1) {
+      body.eventOptions.push({ id: row.id, title: row.title, enabled: row.public_api_enabled });
+    } else {
+      throw new Error("admin_api_endpoints_invalid_receipt");
+    }
+  }
   return c.json(body);
 });
 

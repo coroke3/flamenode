@@ -3177,6 +3177,38 @@ if (runUnderRootTsx(import.meta.url)) {
     const r = await get("/api-endpoints");
     assert.deepEqual(r.body, canon({ rows: enabledRows, eventOptions: publicEvents }));
     assert.deepEqual(r.body.rows.map((x) => x.id), ["api-2", "api-1"]);
+    assert.equal(r.stats.statements, 2, "session plus one tagged event read");
+    assert.equal(r.stats.writes, 0);
+
+    // Independently saturate both lists; overlapping public enabled rows
+    // must appear once in each appropriate projection, not be deduplicated
+    // across the lists. Preserve the CURRENT predicates and separate LIMITs.
+    try {
+      for (let i = 0; i < 240; i++) {
+        ins("events", {
+          id: "api-fused-" + i, title: "作品 " + i,
+          visibility_status: i % 3 === 0 ? "private" : "public",
+          public_api_enabled: i % 4 === 0 ? 0 : 1,
+          created_at: T0 + 20000 + i, updated_at: T0 + 30000 + (239 - i),
+        });
+      }
+      const expectedEnabled = await refDb
+        .select({ id: S.events.id, event_id: S.events.id, public_api_enabled: S.events.public_api_enabled, updated_at: S.events.updated_at, created_at: S.events.created_at, event_title: S.events.title, event_visibility_status: S.events.visibility_status })
+        .from(S.events).where(eq(S.events.public_api_enabled, 1)).orderBy(desc(S.events.updated_at), desc(S.events.created_at)).limit(100);
+      const expectedOptions = await refDb
+        .select({ id: S.events.id, title: S.events.title, enabled: S.events.public_api_enabled })
+        .from(S.events).where(eq(S.events.visibility_status, "public")).orderBy(desc(S.events.created_at)).limit(100);
+      const full = await get("/api-endpoints");
+      assert.deepEqual(full.body, canon({ rows: expectedEnabled, eventOptions: expectedOptions }));
+      assert.equal(full.body.rows.length, 100);
+      assert.equal(full.body.eventOptions.length, 100);
+      assert.ok(full.body.rows.some(row => row.event_visibility_status === "private"));
+      assert.ok(full.body.eventOptions.some(row => row.enabled === 0));
+      assert.equal(full.stats.statements, 2);
+      assert.equal(full.stats.writes, 0);
+    } finally {
+      sqlite.exec("DELETE FROM events WHERE id LIKE 'api-fused-%'");
+    }
   });
 
   test("T02 youtube quota equals CURRENT page maths (env fallback, stored row, bad env, query failure)", async () => {
