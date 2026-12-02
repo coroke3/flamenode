@@ -2638,7 +2638,12 @@ test("MIG-0514 RH-014 exact event path admission and redirect metadata fail clos
     return { ok: true, status: 200, type: "basic", redirected: false,
       json: async () => { reads++; return dto; } };
   };
-  for (const bad of ["", ".", "..", "\uD800", "\uDC00", "a\uD800b", null, 3, {}]) {
+  // CURRENT and Hono RH-014 both trim and cap at 128 UTF-16 units.
+  // The response does not echo the event ID, so a normalization-changing
+  // path must never reach the provider, even if it would return a valid DTO.
+  for (const bad of ["", ".", "..", "\uD800", "\uDC00", "a\uD800b", null, 3, {},
+    " event", "event ", " 日本語 ", "\tname", "name\n", "\u00a0name",
+    "a".repeat(129), "😀".repeat(65), "a".repeat(127) + "😀"]) {
     assert.deepEqual(await fetchSlotViewerOverlay(bad, undefined, respond), unavailableSlotViewerOverlay());
   }
   const aborted = new AbortController();
@@ -2646,7 +2651,8 @@ test("MIG-0514 RH-014 exact event path admission and redirect metadata fail clos
   assert.deepEqual(await fetchSlotViewerOverlay("event", aborted.signal, respond), unavailableSlotViewerOverlay());
   assert.deepEqual(calls, []);
   assert.equal(reads, 0);
-  const valid = ["event", "event/1", "a\\b", "%2e%2e", "a?b#c", " 日本語 ", "😀", "a..b"];
+  const valid = ["event", "event/1", "a\\b", "%2e%2e", "a?b#c", "日本語", "a b", "😀", "a..b",
+    "a".repeat(128), "😀".repeat(64), "a".repeat(126) + "😀"];
   for (const id of valid) {
     assert.deepEqual(await fetchSlotViewerOverlay(id, undefined, respond), parseSlotViewerOverlay(dto));
     const [path, init] = calls.at(-1);
@@ -2668,6 +2674,7 @@ test("MIG-0514 RH-014 exact event path admission and redirect metadata fail clos
     { ok: true, status: "200", type: "basic" },
     { ok: true, status: null, type: "basic" },
     { ok: true, status: 0, type: "opaque" },
+    { ok: true, status: 200, type: "opaque" },
     { ok: false, status: 200, type: "basic" },
     ...[301,302,303,304,307,308].map(status => ({ ok: true, status, type: "basic" })),
   ]) {

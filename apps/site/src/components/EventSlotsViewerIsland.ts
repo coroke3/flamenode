@@ -156,9 +156,12 @@ export async function fetchSlotViewerOverlay(
   timeoutMs = SLOT_VIEWER_OVERLAY_TIMEOUT_MS,
 ): Promise<SlotViewerOverlaySnapshot> {
   if (signal?.aborted) return unavailableSlotViewerOverlay();
-  // Use the same exact resource admission as the reservation mutations.
-  // Empty/dot segments normalize to a different endpoint; malformed UTF-16
-  // must also fail before a controller, timer or network request is created.
+  // Both CURRENT and Hono RH-014 normalize the decoded ID via trim().slice(0, 128).
+  // An overlay has no event ID in its body; never let another event's receipt
+  // annotate this event's public slot IDs. The bound is UTF-16 code units,
+  // not UTF-8 bytes; preserve exact valid IDs and the shared URL encoder.
+  if (typeof eventId !== "string" || !eventId ||
+      eventId !== eventId.trim().slice(0, 128)) return unavailableSlotViewerOverlay();
   let encodedEventId: string;
   try { encodedEventId = encodeSlotResourceSegment(eventId); }
   catch { return unavailableSlotViewerOverlay(); }
@@ -191,7 +194,8 @@ export async function fetchSlotViewerOverlay(
         // A partial/accepted/otherwise unexpected success response is not
         // evidence of current viewer permissions, even if its JSON looks valid.
         if (controller.signal.aborted || response.status !== 200 || !response.ok ||
-            response.redirected || response.type === "opaqueredirect") return unavailableSlotViewerOverlay();
+            response.redirected || response.type === "opaqueredirect" ||
+            response.type === "opaque") return unavailableSlotViewerOverlay();
         const payload = await response.json();
         if (controller.signal.aborted) return unavailableSlotViewerOverlay();
         return parseSlotViewerOverlay(payload) ?? unavailableSlotViewerOverlay();
