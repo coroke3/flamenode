@@ -616,6 +616,35 @@ test("U02b cache adapter rejects mismatched cache receipts and repairs the verif
   await assertBundleCacheSuccess(stalledResult, statsA, "MISS");
   assert.deepEqual(stalled.log.map(x => x[0]), ["match", "put"]);
   assert.equal(stalledCancels, 1, "non-cooperative cache body cancellation is initiated once");
+
+  // Cache API lookup is also only an optimization: a non-settling match and
+  // a non-settling best-effort repair must not pin the verified response.
+  const stalledMatch = { log: [], async match(key) {
+    this.log.push(["match", key.url, key.method]);
+    return new Promise(() => {});
+  }, async put(key) {
+    this.log.push(["put", key.url, key.method]);
+    return new Promise(() => {});
+  } };
+  const matchStarted = Date.now();
+  const matchResult = await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, stalledMatch);
+  await assertBundleCacheSuccess(matchResult, statsA, "MISS");
+  assert.deepEqual(stalledMatch.log.map(x => x[0]), ["match", "put"]);
+  assert.ok(Date.now() - matchStarted < 2000, "non-settling match and put must respect the shared cache deadline");
+
+  // A normal miss followed by a stuck put returns without waiting for the write.
+  const stalledPut = { log: [], async match(key) {
+    this.log.push(["match", key.url, key.method]);
+    return undefined;
+  }, async put(key) {
+    this.log.push(["put", key.url, key.method]);
+    return new Promise(() => {});
+  } };
+  const putStarted = Date.now();
+  const putResult = await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, stalledPut);
+  await assertBundleCacheSuccess(putResult, statsA, "MISS");
+  assert.deepEqual(stalledPut.log.map(x => x[0]), ["match", "put"]);
+  assert.ok(Date.now() - putStarted < 2000, "best-effort cache put must not delay the response");
 });
 
 test("U02b descriptor capture preserves generated, frozen and null-prototype data fields", async () => {

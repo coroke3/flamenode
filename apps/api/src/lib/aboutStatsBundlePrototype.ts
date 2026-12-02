@@ -179,15 +179,16 @@ export type AboutStatsBundleCache = {
 // Cache keys identify verified releases, but a cache receipt is not itself
 // proof of the response contents. Compare the small canonical response with
 // a bounded streaming read; never expose cached headers or unverified bytes.
-const CACHE_BODY_VERIFY_TIMEOUT_MS = 250;
+const CACHE_OPERATION_TIMEOUT_MS = 250;
+const CACHE_OPERATION_TIMED_OUT = Symbol("cache-operation-timed-out");
 
 async function matchesAboutStatsBundleCache(
   cached: Response,
   expected: Response,
+  deadline: Promise<typeof CACHE_OPERATION_TIMED_OUT>,
 ): Promise<boolean> {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let complete = false;
-  let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     if (cached.status !== expected.status ||
         cached.headers.get("Content-Type") !== expected.headers.get("Content-Type") ||
@@ -216,16 +217,11 @@ async function matchesAboutStatsBundleCache(
       }
       return false;
     };
-    // A Cache API stream is only an optimization. A non-cooperative read must
-    // fall back to the canonical response instead of pinning the request.
-    const deadline = new Promise<boolean>(resolve => {
-      timeout = setTimeout(() => resolve(false), CACHE_BODY_VERIFY_TIMEOUT_MS);
-    });
-    return await Promise.race([verifyBody(), deadline]);
+    // A Cache API body is an optimization; it must not pin the request.
+    return (await Promise.race([verifyBody(), deadline])) === true;
   } catch {
     return false;
   } finally {
-    if (timeout !== undefined) clearTimeout(timeout);
     // A bad receipt must not delay serving verified content on cleanup.
     if (reader) {
       if (!complete) {
@@ -248,19 +244,28 @@ export async function createAboutStatsBundleCachedResponse(
   const result = await createAboutStatsBundlePrototypeResponse(descriptor, expectedActivationEpoch, origin);
   if (!cache || !result.cacheKey) return { response: result.response, cacheState: "BYPASS" };
   const key = new Request(result.cacheKey, { method: "GET" });
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<typeof CACHE_OPERATION_TIMED_OUT>(resolve => {
+    timeout = setTimeout(() => resolve(CACHE_OPERATION_TIMED_OUT), CACHE_OPERATION_TIMEOUT_MS);
+  });
   try {
-    const cached = await cache.match(key);
-    if (cached && await matchesAboutStatsBundleCache(cached, result.response)) {
+    const cached = await Promise.race([cache.match(key), deadline]);
+    if (cached !== CACHE_OPERATION_TIMED_OUT && cached &&
+        await matchesAboutStatsBundleCache(cached, result.response, deadline)) {
       // Return the verified canonical response, not provider-controlled headers.
       return { response: result.response, cacheState: "HIT" };
     }
   } catch {
     // Preserve the current route's best-effort Cache API policy.
+  } finally {
+    if (timeout !== undefined) clearTimeout(timeout);
   }
+  // Cache writes are optional. Never wait for a provider write to return the
+  // already verified canonical response; consume late rejections as well.
   try {
-    await cache.put(key, result.response.clone());
+    void cache.put(key, result.response.clone()).catch(() => undefined);
   } catch {
-    // A cache failure must not turn verified data into an error response.
+    // A synchronous cache adapter failure is also non-fatal.
   }
   return { response: result.response, cacheState: "MISS" };
 }
