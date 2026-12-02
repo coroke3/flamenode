@@ -1,6 +1,6 @@
 /** CURRENT event update composition, shared without changing section or form semantics. */
 import { eventCustomQuestions, videoCustomAnswers, type events } from "@flamenode/db/schema";
-import { and, eq, or } from "drizzle-orm";
+import { and, eq, notExists, or } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import type { ServerCoreDb } from "../db.ts";
 import type { WriteAuditLogInput } from "../audit/types.ts";
@@ -344,11 +344,18 @@ export function buildStageQuestionD1MutationBatch(input: {
         retention_class: "normal" as const, strict: true,
       })));
     } else if (step.kind === "delete_questions") {
-      mutationStatements.push(input.db.delete(eventCustomQuestions).where(or(
-        ...step.rows.map(row => and(
+      mutationStatements.push(input.db.delete(eventCustomQuestions).where(and(
+        or(...step.rows.map(row => and(
           eq(eventCustomQuestions.id, row.id),
           eq(eventCustomQuestions.updated_at, row.updated_at),
-        )),
+        ))),
+        // A late answer may appear after the capped snapshot read. Do not
+        // delete its question (and orphan that answer) unless every answer
+        // currently referencing the question was included in the audited
+        // delete plan above. This correlated guard adds no D1 statement.
+        notExists(input.db.select({ question_id: videoCustomAnswers.question_id })
+          .from(videoCustomAnswers)
+          .where(eq(videoCustomAnswers.question_id, eventCustomQuestions.id))),
       )));
       audits.push(...step.rows.map(row => ({
         table_name: "event_custom_questions", target_id: row.id,
