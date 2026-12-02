@@ -1773,8 +1773,12 @@ if (runUnderRootTsx(import.meta.url)) {
         "the diff intermediate must not materialize unrelated verbose audit columns");
       assert.match(sql, /diff_sized AS MATERIALIZED \([\s\S]*?FROM metadata_prefix s CROSS JOIN audit_logs a ON a\.rowid = s\.rid/,
         "composed diff sizing must not process identities outside the admitted prefix");
-      assert.match(sql, /metadata_metadata_sized AS MATERIALIZED \([\s\S]*?FROM metadata_identity_prefix p CROSS JOIN audit_logs a ON a\.rowid = p\.rid/,
+      assert.match(sql, /metadata_detail_sizing AS MATERIALIZED \([\s\S]*?FROM metadata_identity_prefix p CROSS JOIN audit_logs a ON a\.rowid = p\.rid/,
         "verbose metadata sizing must not process identities outside the admitted prefix");
+      assert.match(sql, /metadata_detail_budget AS MATERIALIZED \([\s\S]*?FROM metadata_detail_sizing\s*\)/,
+        "composed CTE renaming must keep the sizing reference nonrecursive");
+      assert.doesNotMatch(sql, /\bmetadata_metadata_(?:sized|budgeted)\b/,
+        "metadata CTE references must not be renamed twice");
       assert.match(sql, /operator_profiles AS MATERIALIZED/,
         "operator profiles use the shallow direct-prefix pipeline");
       assert.doesNotMatch(sql, /operator_json_input/,

@@ -264,20 +264,22 @@ export function buildStagedAuditListMetadataSql(where: string, composed = false)
     "  WHERE b.seq < coalesce(c.seq, 2147483647)",
     "), identity_total AS MATERIALIZED (",
     "  SELECT coalesce(sum(identity_weight), 0) AS weight FROM identity_prefix",
-    "), metadata_sized AS MATERIALIZED (",
+    // Distinct names avoid a second rename of sized/budgeted references
+    // when the composed builder prefixes the standalone CTE names.
+    "), detail_sizing AS MATERIALIZED (",
     "  SELECT p.*,",
     "    " + boundedWeight(metadataColumns, 128, metadataStorage, metadataWeight,
       STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT) + " AS metadata_weight",
     "  FROM identity_prefix p CROSS JOIN audit_logs a ON a.rowid = p.rid",
-    "), metadata_budgeted AS MATERIALIZED (",
+    "), detail_budget AS MATERIALIZED (",
     "  SELECT *, sum(CASE WHEN metadata_weight BETWEEN 64 AND " + STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT +
       " THEN metadata_weight ELSE 0 END) OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS metadata_cumulative",
-    "  FROM metadata_sized",
+    "  FROM detail_sizing",
     "), prefix AS MATERIALIZED (",
     "  SELECT b.*, CASE WHEN b.metadata_weight BETWEEN 64 AND " + STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT +
       " AND identity_total.weight + b.metadata_cumulative <= " +
       STAGED_AUDIT_METADATA_ROW_BUDGET + " THEN 1 ELSE 0 END AS metadata_admitted",
-    "  FROM metadata_budgeted b CROSS JOIN identity_total",
+    "  FROM detail_budget b CROSS JOIN identity_total",
     "), selected_summary AS MATERIALIZED (",
     "  SELECT count(*) AS selected_count FROM selected",
     "), prefix_summary AS MATERIALIZED (",
