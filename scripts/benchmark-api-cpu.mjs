@@ -791,6 +791,37 @@ export function createBenchmarkJsonReport(meta, results) {
           && meta.notMeasuredScenarios[i] === id)))) {
     throw new Error("benchmark JSON campaign completion receipts differ");
   }
+  // CLI exports include the planned baseline-first order (even if preflight
+  // stops before the remaining routes). Recompute that decision from the
+  // actual baseline observations; do not let contradictory metadata certify
+  // a stopped or noisy campaign. Minimal arithmetic reports omit this field.
+  if (Object.hasOwn(meta, "scenarioExecutionOrder")) {
+    const planned = baselineFirstExecutionOrder(results);
+    const order = meta.scenarioExecutionOrder;
+    const ids = planned.map(row => row.id);
+    if (ids.some(id => typeof id !== "string" || !id)
+      || new Set(ids).size !== ids.length
+      || !Array.isArray(order) || order.length !== ids.length
+      || !ids.every((id, i) => Object.hasOwn(order, i) && order[i] === id)
+      || !Number.isSafeInteger(meta.samplesPerKind) || meta.samplesPerKind < 1
+      || declaredWarmupCount === null) {
+      throw new Error("benchmark JSON campaign execution order or counts differ");
+    }
+    const preflight = evaluateBaselinePreflight({ ...planned[0] }, {
+      resolutionMs: meta.resolutionMs, standardWarmupCount: declaredWarmupCount,
+      measuredCount: meta.samplesPerKind,
+    });
+    if (meta.baselineGateStopReason !== preflight.stopReason
+      || meta.baselineGateStoppedEarly !== (preflight.stopReason !== null)
+      || !Object.is(meta.noiseFloorMs, preflight.noiseFloorMs)
+      || !Object.is(meta.baselineColdMaxMs, preflight.baselineColdMaxMs)
+      || !Object.is(meta.baselineUpperBoundMs, preflight.baselineUpperBoundMs)
+      || meta.quietBaseline !== preflight.quietBaseline
+      || planned.slice(1).some(row => preflight.stopReason === null
+        ? row.notMeasuredReason !== undefined : row.notMeasuredReason !== preflight.stopReason)) {
+      throw new Error("benchmark JSON baseline preflight receipts differ");
+    }
+  }
   return {
     meta: { ...meta, sampleEvidenceVersion: 1,
       sampleEvidenceFields: ["cpuMs", "status", "unexpected", "bytes", "d1"] },

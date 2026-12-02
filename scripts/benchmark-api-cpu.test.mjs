@@ -6421,6 +6421,58 @@ test("MIG-0639: raw JSON receipts reject same-size contradictory aggregates", ()
     [makeStopped(), secondStopped]), /campaign completion receipts differ/);
   assert.doesNotThrow(() => createBenchmarkJsonReport({ measuredScenarioCount: 1,
     selectedPlanComplete: true, notMeasuredScenarios: [] }, [makeMeasured()]));
+  // CLI metadata must agree with a freshly recomputed baseline preflight.
+  // Inventory order differs from planned execution order, and a stopped
+  // baseline-only campaign has no remaining unmeasured route.
+  const makeCampaign = (cpu, { warmupInvalid = false, baselineOnly = false } = {}) => {
+    const measured = id => ({ id, runtimeClass: "S2",
+      samples: WARM_KINDS.flatMap(kind => Array.from({ length: MIN_SAMPLES }, () =>
+        ({ kind, cpuMs: cpu, status: 200, unexpected: false, bytes: 0, d1: 0 }))),
+      standardWarmupReceipts: [] });
+    const baseline = measured("BASELINE");
+    if (warmupInvalid) baseline.standardWarmupReceipts.push({ kind: "normal", status: 200, cpuMs: 1, unexpected: false });
+    const opts = { resolutionMs: 0.1, standardWarmupCount: 0, measuredCount: MIN_SAMPLES };
+    const preflight = evaluateBaselinePreflight(baseline, opts);
+    if (!preflight.stopReason) baseline.samples.push({ kind: "cold", cpuMs: 10, status: 200, bytes: 0, d1: 0 });
+    const route = id => preflight.stopReason
+      ? createUnmeasuredScenarioResult({ id, runtimeClass: "S2" }, preflight.stopReason)
+      : measured(id);
+    const results = baselineOnly ? [baseline] : [route("A"), baseline, route("B")];
+    const evidence = applyBudgetVerdicts(results, opts);
+    const meta = { scenarioExecutionOrder: baselineOnly ? ["BASELINE"] : ["BASELINE", "A", "B"],
+      samplesPerKind: MIN_SAMPLES, warmupDiscarded: 0, resolutionMs: 0.1,
+      baselineGateStopReason: preflight.stopReason, baselineGateStoppedEarly: preflight.stopReason !== null,
+      ...evidence };
+    return { meta, results };
+  };
+  for (const factory of [() => makeCampaign(1), () => makeCampaign(3.9),
+    () => makeCampaign(1, { warmupInvalid: true }), () => makeCampaign(4, { baselineOnly: true })]) {
+    const ok = factory();
+    assert.doesNotThrow(() => createBenchmarkJsonReport(ok.meta, ok.results));
+    for (const patch of [
+      { baselineGateStopReason: "invented" }, { baselineGateStoppedEarly: !ok.meta.baselineGateStoppedEarly },
+      { noiseFloorMs: 99 }, { baselineColdMaxMs: 99 }, { baselineUpperBoundMs: 99 },
+      { quietBaseline: !ok.meta.quietBaseline },
+    ]) assert.throws(() => createBenchmarkJsonReport({ ...ok.meta, ...patch }, ok.results),
+      /baseline preflight receipts differ/);
+    for (const patch of [
+      { scenarioExecutionOrder: [] }, { scenarioExecutionOrder: new Array(ok.results.length) },
+      { scenarioExecutionOrder: ["A", "BASELINE", "B"] }, { samplesPerKind: 0 },
+      { samplesPerKind: "50" },
+    ]) assert.throws(() => createBenchmarkJsonReport({ ...ok.meta, ...patch }, ok.results),
+      /campaign execution order or counts differ/);
+  }
+  const stopped = makeCampaign(4);
+  stopped.results[0].notMeasuredReason = "wrong-stop-reason";
+  assert.throws(() => createBenchmarkJsonReport(stopped.meta, stopped.results), /baseline preflight receipts differ/);
+  const falseStop = makeCampaign(1);
+  falseStop.results[0] = createUnmeasuredScenarioResult({ id: "A", runtimeClass: "S2" }, "STOP_BASELINE");
+  applyBudgetVerdicts(falseStop.results, { resolutionMs: 0.1, standardWarmupCount: 0, measuredCount: MIN_SAMPLES });
+  assert.throws(() => createBenchmarkJsonReport(falseStop.meta, falseStop.results), /baseline preflight receipts differ/);
+  const duplicate = makeCampaign(1);
+  duplicate.results[2].id = "A";
+  duplicate.meta.scenarioExecutionOrder = ["BASELINE", "A", "A"];
+  assert.throws(() => createBenchmarkJsonReport(duplicate.meta, duplicate.results), /campaign execution order or counts differ/);
   const empty = { id: "STOPPED", runtimeClass: "S2", samples: [],
     agg: aggregate([], { runtimeClass: "S2", resolutionMs: 0.1 }), notMeasuredReason: "STOP_BASELINE" };
   assert.doesNotThrow(() => createBenchmarkJsonReport({}, [empty]));
