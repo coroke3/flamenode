@@ -260,6 +260,9 @@ export async function preflightLegacyImportPlan(
   const errors: string[] = [];
   const planEventIds = unique(plan.events.map((row) => row.id));
   const planVideoIds = unique(plan.videos.map((row) => row.id));
+  // Keep ordered arrays for SQL and diagnostics; membership needs only a Set.
+  const planEventIdSet = new Set(planEventIds);
+  const planVideoIdSet = new Set(planVideoIds);
   if (planEventIds.length !== plan.events.length) errors.push("plan内でイベントIDが重複しています。");
   if (planVideoIds.length !== plan.videos.length) errors.push("plan内で作品IDが重複しています。");
   const mappedDecisionLabels = new Map(
@@ -325,7 +328,7 @@ export async function preflightLegacyImportPlan(
     ) {
       errors.push(`カスタム質問回答 ${key} と質問定義のevent/keyが一致しません。`);
     }
-    if (!planVideoIds.includes(answer.video_id)) {
+    if (!planVideoIdSet.has(answer.video_id)) {
       errors.push(`カスタム質問回答 ${key} の作品がplanにありません。`);
     }
     if (!videoEventKeys.has(`${answer.video_id}:${answer.event_id}`)) {
@@ -343,11 +346,12 @@ export async function preflightLegacyImportPlan(
     }
   }
 
+  const eventsWithOwner = new Set<string>();
+  for (const staff of plan.eventStaff) {
+    if (staff.permission_preset === "owner") eventsWithOwner.add(staff.event_id);
+  }
   for (const event of plan.events) {
-    const ownerCount = plan.eventStaff.filter(
-      (staff) => staff.event_id === event.id && staff.permission_preset === "owner",
-    ).length;
-    if (ownerCount < 1) errors.push(`イベント ${event.id} にownerがありません。`);
+    if (!eventsWithOwner.has(event.id)) errors.push(`イベント ${event.id} にownerがありません。`);
   }
 
   const [existingEvents, existingVideos] = await Promise.all([
@@ -442,6 +446,20 @@ export async function preflightLegacyImportPlan(
     rows.push(answer);
     existingAnswersByVideo.set(answer.video_id, rows);
   }
+  // Index only after the same D1 observations. Preserve source order within
+  // each video, including duplicates, so validation and error order stay intact.
+  const plannedAnswersByVideo = new Map<string, typeof effectiveAnswers>();
+  for (const answer of effectiveAnswers) {
+    const rows = plannedAnswersByVideo.get(answer.video_id) ?? [];
+    rows.push(answer);
+    plannedAnswersByVideo.set(answer.video_id, rows);
+  }
+  const plannedEventIdsByVideo = new Map<string, Set<string>>();
+  for (const relation of plan.videoEvents) {
+    const ids = plannedEventIdsByVideo.get(relation.video_id) ?? new Set<string>();
+    ids.add(relation.event_id);
+    plannedEventIdsByVideo.set(relation.video_id, ids);
+  }
   const changedAnswers: ExistingAnswer[] = [];
   for (const videoId of mutableVideoIds) {
     const currentRows = existingAnswersByVideo.get(videoId) ?? [];
@@ -465,7 +483,7 @@ export async function preflightLegacyImportPlan(
         },
       ]),
     );
-    for (const planned of effectiveAnswers.filter((answer) => answer.video_id === videoId)) {
+    for (const planned of plannedAnswersByVideo.get(videoId) ?? []) {
       const key = answerKey(planned.video_id, planned.event_id, planned.question_id);
       const current = currentRows.find(
         (answer) => answerKey(answer.video_id, answer.event_id, answer.question_id) === key,
@@ -486,13 +504,9 @@ export async function preflightLegacyImportPlan(
         `作品 ${videoId} の既存分を含むカスタム質問回答が最大${MAX_LEGACY_CUSTOM_ANSWERS_PER_VIDEO}件を超えます。`,
       );
     }
-    const nextEventIds = new Set(
-      plan.videoEvents
-        .filter((relation) => relation.video_id === videoId)
-        .map((relation) => relation.event_id),
-    );
+    const nextEventIds = plannedEventIdsByVideo.get(videoId);
     for (const next of nextRows.values()) {
-      if (!nextEventIds.has(next.event_id)) {
+      if (!nextEventIds?.has(next.event_id)) {
         errors.push(
           `作品 ${videoId} のカスタム質問回答 ${next.question_id} は適用後のイベント関連に含まれません。`,
         );
@@ -518,7 +532,7 @@ export async function preflightLegacyImportPlan(
     ...plan.videoEvents.map((row) => row.event_id),
     ...plan.eventCustomQuestions.map((row) => row.event_id),
   ]);
-  const externalEventIds = referencedEventIds.filter((id) => !planEventIds.includes(id));
+  const externalEventIds = referencedEventIds.filter((id) => !planEventIdSet.has(id));
   const existingExternalEvents = await existingEventIds(db, externalEventIds);
   externalEventIds.forEach((id) => {
     if (!existingExternalEvents.has(id)) {

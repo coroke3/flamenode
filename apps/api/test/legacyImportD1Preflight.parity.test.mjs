@@ -155,3 +155,49 @@ test("RH-002 U02 D1 preflight: a provider failure is propagated but never brande
     return true;
   });
 });
+
+
+test("RH-002 U02 preflight indexes preserve per-video answers, owner checks and validation order", async () => {
+  const incoming = plan();
+  incoming.events.push({ id: "e-a" }, { id: "e-b" });
+  incoming.videos.push({ id: "v-b", primary_event_id: "e-b" }, { id: "v-a", primary_event_id: "e-a" });
+  incoming.eventStaff.push({ event_id: "e-b", permission_preset: "owner" },
+    { event_id: "e-a", permission_preset: "editor" }, { event_id: "e-a", permission_preset: "owner" });
+  incoming.videoFieldDecisions.push({ action: "custom_question", source_key: "notes", question_label: "Notes" });
+  for (const id of ["a", "b"]) {
+    incoming.eventCustomQuestions.push({ id: "q-" + id, event_id: "e-" + id,
+      question_key: "legacy_import_notes", source_key: "notes", label: "Notes",
+      type: "textarea", required: 0, options_json: null, placeholder: null,
+      max_length: 1000, is_active: 1, visibility: "review" });
+    incoming.videoEvents.push({ video_id: "v-" + id, event_id: "e-" + id });
+    incoming.videoCustomAnswers.push({ video_id: "v-" + id, event_id: "e-" + id,
+      question_id: "q-" + id, question_key: "legacy_import_notes", answer_text: "value", answer_json: null });
+  }
+  let reads = 0;
+  const db = { select() { reads++; return { from() { return { where() {
+    const result = Promise.resolve([]);
+    result.limit = () => Promise.resolve([]);
+    return result;
+  } }; } }; } };
+  for (const strategy of ["create_only", "skip_existing", "replace_imported"]) {
+    const before = reads;
+    assert.deepEqual(await preflightLegacyImportPlan(db, structuredClone(incoming), strategy),
+      { existingEventIds: [], existingVideoIds: [] });
+    assert.equal(reads - before, 5, "same five read-only statements");
+  }
+  // Deliberately interleave answers in a different order from the videos.
+  // Missing relations must be reported once in input order, then again in
+  // video order by the post-apply relationship check, with owner error between.
+  incoming.videoEvents.length = 0;
+  incoming.eventStaff = incoming.eventStaff.filter(staff => staff.event_id !== "e-a" || staff.permission_preset !== "owner");
+  await assert.rejects(preflightLegacyImportPlan(db, incoming, "create_only"), cause => {
+    const messages = legacyImportPreflightValidationMessage(cause)?.split("\n") ?? [];
+    assert.equal(messages.length, 5);
+    assert.match(messages[0], /v-a:e-a:q-a/);
+    assert.match(messages[1], /v-b:e-b:q-b/);
+    assert.match(messages[2], /イベント e-a にownerがありません/);
+    assert.match(messages[3], /作品 v-b のカスタム質問回答 q-b/);
+    assert.match(messages[4], /作品 v-a のカスタム質問回答 q-a/);
+    return true;
+  });
+});
