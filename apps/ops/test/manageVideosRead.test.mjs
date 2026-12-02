@@ -111,3 +111,41 @@ test("MIG-0724 U02 T05: deny approve UI when staff lacks video.status; no previo
   const forbidden = render({ status: "forbidden" });
   assert.doesNotMatch(forbidden.body.textContent, /作品・審査/);
 });
+
+test("MIG-0724 U02: each selected status receipt and its review flag must match the requested filter", async () => {
+  const statuses = ["pending", "public", "private", "voided", "legacy_unknown"];
+  for (const [filter, expected] of [
+    ["", ""], ["review", "pending"], ["pending", "pending"], ["public", "public"],
+    ["private", "private"], ["closed", "voided"], ["voided", "voided"],
+  ]) {
+    const header = { statusFilter: filter, isReviewFilter: expected === "pending" };
+    for (const status of statuses) {
+      for (const offset of [0, 100]) {
+        let calls = 0;
+        const api = create(async () => {
+          const currentOffset = calls++ * 100;
+          return response(200, page(currentOffset,
+            offset === 100 && currentOffset === 0
+              ? Array.from({ length: 100 }, (_, i) => ({ ...row("v" + i), visibility_status: expected || "public" }))
+              : [{ ...row("last"), visibility_status: status }], header));
+        });
+        const result = await api.getList("event/1", filter);
+        const permitted = !expected || expected === status;
+        assert.equal(result.status, permitted ? "ok" : "unavailable", filter + "/" + status + "/" + offset);
+        assert.equal(calls, offset === 100 ? 2 : 1);
+        if (permitted) assert.equal(result.data.rows.at(-1).visibility_status, status);
+      }
+    }
+    for (const count of [0, 1, 100]) {
+      let calls = 0;
+      const api = create(async () => {
+        calls++;
+        return response(200, page(0, Array.from({ length: count }, (_, i) => ({
+          ...row("b" + i), visibility_status: expected || "public",
+        })), { ...header, isReviewFilter: !header.isReviewFilter }));
+      });
+      assert.equal((await api.getList("event/1", filter)).status, "unavailable");
+      assert.equal(calls, 1, "wrong review flag cannot trigger another page");
+    }
+  }
+});

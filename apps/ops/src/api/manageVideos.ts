@@ -25,9 +25,13 @@ function validPage(raw: unknown, eventId: string, filter: string, offset: number
   if (page.event.id !== eventId || page.statusFilter !== filter ||
     page.offset !== offset || page.pageSize !== PAGE_SIZE || page.rows.length > PAGE_SIZE ||
     page.pendingCount < 0 || !Number.isSafeInteger(page.pendingCount)) return null;
+  // Match CURRENT/Hono group aliases; the all filter also admits legacy statuses.
+  const expectedStatus = filter === "review" ? "pending" : filter === "closed" ? "voided" : filter;
+  if (page.isReviewFilter !== (expectedStatus === "pending")) return null;
   // A malformed page must never be interpreted as authorized event data.
   for (const row of page.rows) {
-    if (!row.id || !Number.isSafeInteger(row.created_at) || row.required_unanswered_count < 0 ||
+    if ((expectedStatus !== "" && row.visibility_status !== expectedStatus) ||
+      !row.id || !Number.isSafeInteger(row.created_at) || row.required_unanswered_count < 0 ||
       !Number.isSafeInteger(row.required_unanswered_count)) return null;
   }
   return page;
