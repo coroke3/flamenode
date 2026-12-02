@@ -2493,6 +2493,53 @@ test("MIG-0603 SA-043/044 rejects incomplete CAS snapshots and malformed preflig
       await assert.rejects(fn([accessor(row, key)]), error);
       await assert.rejects(fn([Object.create(row)]), error);
     }
+    // Descriptor-level receipts can present a valid first identity/status
+    // and a different value when the complete canonical row is copied.
+    // Neither the ready result nor the direct planner may adopt that drift.
+    const drift = (row, key, changed) => {
+      let count = 0;
+      return new Proxy({ ...row }, {
+        getOwnPropertyDescriptor(target, property) {
+          const descriptor = Reflect.getOwnPropertyDescriptor(target, property);
+          if (property === key && ++count > 1) return { ...descriptor, value: changed };
+          return descriptor;
+        },
+      });
+    };
+    await assert.rejects(create([{ ...createRow, video: drift(video, "id", "other-video") }]),
+      /moderation_create_preflight_invalid_receipt/);
+    for (const [key, changed] of [["id", "other-case"], ["status", "resolved"], ["video_id", "other-video"]]) {
+      await assert.rejects(resolve([{ ...resolveRow, current: drift(current, key, changed) }]),
+        /moderation_resolution_preflight_invalid_receipt/);
+    }
+    await assert.rejects(resolve([{ ...resolveRow, video: drift(video, "id", "other-video") }]),
+      /moderation_resolution_preflight_invalid_receipt/);
+    for (const [key, changed] of [["id", "other-case"], ["status", "resolved"]]) {
+      assert.throws(() => planAdminModerationResolution(fakeDb([]), drift(current, key, changed), {
+        ...resolveInput, privateNote: "", actorUserId: "u_admin", now: 200,
+      }), /moderation_resolution_plan_invalid_receipt/);
+    }
+    for (const [fn, row, error] of [
+      [create, createRow, /moderation_create_preflight_invalid_receipt/],
+      [resolve, resolveRow, /moderation_resolution_preflight_invalid_receipt/],
+    ]) {
+      for (const length of [NaN, -1, 0.5, 1.5, "1", null, undefined, Infinity]) {
+        const malformed = new Proxy([row], {
+          get(target, key, receiver) {
+            return key === "length" ? length : Reflect.get(target, key, receiver);
+          },
+        });
+        await assert.rejects(fn(malformed), error);
+      }
+      let lengthReads = 0;
+      const stable = new Proxy([row], {
+        get(target, key, receiver) {
+          return key === "length" ? (++lengthReads === 1 ? 1 : 0) : Reflect.get(target, key, receiver);
+        },
+      });
+      assert.equal((await fn(stable)).kind, "ready");
+      assert.equal(lengthReads, 1, "capture cardinality once");
+    }
     // Terminal cases retain CURRENT's no-video-lookup precedence.
     const terminal = accessor({ current: { ...current, status: "resolved" }, video: null }, "video");
     assert.deepEqual(await resolve([terminal]), { kind: "unchanged", message: "case は既にこの状態です。" });

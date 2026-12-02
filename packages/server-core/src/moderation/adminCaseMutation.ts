@@ -29,8 +29,12 @@ function moderationReceiptField(row: unknown, key: string, error: string): unkno
 }
 
 function singleModerationReceipt(rows: unknown, error: string): object | null {
-  if (!Array.isArray(rows) || rows.length > 1) throw new Error(error);
-  if (rows.length === 0) return null;
+  if (!Array.isArray(rows)) throw new Error(error);
+  // Capture the cardinality once. Invalid array-like length receipts cannot
+  // be interpreted as either an empty result or a single authorized row.
+  const length = rows.length;
+  if (length !== 0 && length !== 1) throw new Error(error);
+  if (length === 0) return null;
   const item = Object.getOwnPropertyDescriptor(rows, "0");
   if (!item || !Object.hasOwn(item, "value") || typeof item.value !== "object" ||
       item.value === null || Array.isArray(item.value)) throw new Error(error);
@@ -120,6 +124,8 @@ export function planAdminModerationResolution(
       : { kind: "rejected", message: `status=${status} は更新対象外です。` };
   }
   const before = snapshotModerationRow<ModerationCaseRow>(current, MODERATION_CASE_COLUMNS, error);
+  // Bind the complete CAS row to the identity/state already checked above.
+  if (before.id !== input.caseId || before.status !== status) throw new Error(error);
   const after: ModerationCaseRow = {
     ...before, status: input.status,
     private_note: input.privateNote || before.private_note,
@@ -196,6 +202,7 @@ export async function loadAdminModerationCreatePreflight(
     return { kind: "rejected", message: "同じ種類の open case が既に存在します。既存 case を更新してください。" };
   }
   const snapshot = snapshotModerationRow<ModerationVideoRow>(video, MODERATION_VIDEO_COLUMNS, error);
+  if (snapshot.id !== input.videoId) throw new Error(error);
   return moderationTarget(snapshot, input.nextVideoStatus);
 }
 
@@ -238,6 +245,8 @@ export async function loadAdminModerationResolutionPreflight(
   }
   const currentSnapshot = snapshotModerationRow<ModerationCaseRow>(current, MODERATION_CASE_COLUMNS, error);
   const videoSnapshot = snapshotModerationRow<ModerationVideoRow>(video, MODERATION_VIDEO_COLUMNS, error);
+  if (currentSnapshot.id !== input.caseId || currentSnapshot.status !== status ||
+      currentSnapshot.video_id !== videoId || videoSnapshot.id !== videoId) throw new Error(error);
   const result = moderationTarget(videoSnapshot, input.nextVideoStatus);
   return result.kind === "ready" ? { ...result, current: currentSnapshot } : result;
 }
