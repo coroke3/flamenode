@@ -6280,6 +6280,84 @@ test("MIG-0639 / MIG-0626 U06: independent CURRENT health response contract rece
   assert.equal(healthDiagnosticBodyContractMismatch({ expectLikeCountDrift: {}, expectReservationGroupUserMix: {} }, "{}", headers), true);
 });
 
+// Exact CURRENT-only D1 vectors for the isolated, deterministic fixture.
+// The two like-count queries are sequential; notification reads use
+// Promise.all and may appear in either order. This is diagnostic only.
+function currentCombinedHealthReceiptMismatch(scenarioId, kind, receipt) {
+  if (!["normal", "limit", "zero"].includes(kind)) return true;
+  let expected;
+  if (scenarioId === LIKE_COUNT_DRIFT_SCENARIO_ID) {
+    // 11 boundary videos (10 positive stored), six X-like groups;
+    // zero control updates stored counts to the X-like group counts.
+    expected = kind === "normal" ? [1, 130, 126]
+      : kind === "limit" ? [1, 517, 506] : [1, 126, 126];
+  } else if (scenarioId === NOTIFICATION_FAILED_VOLUME_SCENARIO_ID) {
+    expected = kind === "zero" ? [1, 0, 1] : [1, 1, 10];
+  } else if (scenarioId === RESERVATION_GROUP_USER_MIX_SCENARIO_ID) {
+    expected = [1, kind === "normal" ? 19 : kind === "limit" ? 500 : 0];
+  } else return true;
+  const rows = receipt?.d1PerQueryRows;
+  if (!Array.isArray(rows) || receipt.d1 !== expected.length || rows.length !== expected.length
+    || !expected.every((_, i) => Object.hasOwn(rows, i) && Number.isSafeInteger(rows[i]) && rows[i] >= 0)
+    || rows[0] !== 1 || receipt.d1RowsReturned !== expected.reduce((sum, n) => sum + n, 0)) return true;
+  const actual = scenarioId === NOTIFICATION_FAILED_VOLUME_SCENARIO_ID
+    ? [rows[0], ...rows.slice(1).sort((a, b) => a - b)] : rows;
+  return !expected.every((n, i) => actual[i] === n);
+}
+
+test("MIG-0639 / MIG-0626 U06: exact CURRENT D1 vectors distinguish all fixture phases", () => {
+  const cases = [
+    [LIKE_COUNT_DRIFT_SCENARIO_ID, "normal", [1, 130, 126]],
+    [LIKE_COUNT_DRIFT_SCENARIO_ID, "limit", [1, 517, 506]],
+    [LIKE_COUNT_DRIFT_SCENARIO_ID, "zero", [1, 126, 126]],
+    [NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, "normal", [1, 1, 10]],
+    [NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, "limit", [1, 1, 10]],
+    [NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, "zero", [1, 0, 1]],
+    [RESERVATION_GROUP_USER_MIX_SCENARIO_ID, "normal", [1, 19]],
+    [RESERVATION_GROUP_USER_MIX_SCENARIO_ID, "limit", [1, 500]],
+    [RESERVATION_GROUP_USER_MIX_SCENARIO_ID, "zero", [1, 0]],
+  ];
+  for (const [id, kind, vector] of cases) {
+    const make = (rows = vector) => ({ d1: rows.length, d1PerQueryRows: [...rows],
+      d1RowsReturned: rows.reduce((sum, n) => sum + n, 0) });
+    const good = make();
+    assert.equal(currentCombinedHealthReceiptMismatch(id, kind, good), false);
+    assert.equal(currentCombinedHealthReceiptMismatch(id, "invalid", good), true);
+    assert.equal(currentCombinedHealthReceiptMismatch("unknown", kind, good), true);
+    const bounded = make([1, kind === "zero" ? 1 : 5]);
+    assert.equal(currentCombinedHealthReceiptMismatch(id, kind, bounded), true);
+    const corruptions = [
+      r => { r.d1++; },
+      r => { r.d1RowsReturned++; },
+      r => { r.d1PerQueryRows[0] = 0; r.d1PerQueryRows[1]++; },
+      r => { delete r.d1PerQueryRows[1]; },
+      r => { r.d1PerQueryRows[1] = NaN; },
+      r => { r.d1PerQueryRows[1] = Infinity; },
+      r => { r.d1PerQueryRows[1] = String(r.d1PerQueryRows[1]); },
+      r => { r.d1PerQueryRows[1]++; r.d1RowsReturned++; },
+      r => { r.d1PerQueryRows.push(0); r.d1++; },
+    ];
+    for (const corrupt of corruptions) {
+      const r = make();
+      corrupt(r);
+      assert.equal(currentCombinedHealthReceiptMismatch(id, kind, r), true);
+    }
+    if (vector.length === 3) {
+      const swapped = make([vector[0], vector[2], vector[1]]);
+      const before = [...swapped.d1PerQueryRows];
+      assert.equal(currentCombinedHealthReceiptMismatch(id, kind, swapped),
+        id !== NOTIFICATION_FAILED_VOLUME_SCENARIO_ID && vector[1] !== vector[2]);
+      assert.deepEqual(swapped.d1PerQueryRows, before);
+      if (id === LIKE_COUNT_DRIFT_SCENARIO_ID) {
+        // A plausible larger total or the same total distributed across
+        // different queries is not proof that CURRENT ran this fixture.
+        const sameTotal = make([vector[0], vector[1] + 1, vector[2] - 1]);
+        assert.equal(currentCombinedHealthReceiptMismatch(id, kind, sameTotal), true);
+      }
+    }
+  }
+});
+
 // Explicit combined-source diagnostic. #456 alone intentionally does not
 // mount #505's bounded candidates; CURRENT must not pass bounded mode.
 // Run only in a disposable combined checkout with the selected route mapping
@@ -6313,25 +6391,8 @@ test("MIG-0639 / MIG-0626 U06: combined-checkout actual bounded route recorder p
         // receipt, not merely fail on startup/fixture/HTTP/import errors.
         // Exercise every route and repeat the normal seed after the limit.
         if (expectCurrent && kind !== "invalid") {
-          const rows = receipt.d1PerQueryRows;
-          assert.ok(Array.isArray(rows) && rows.every(n => Number.isSafeInteger(n) && n >= 0), label + " valid row vector");
-          assert.equal(rows.length, receipt.d1, label + " execution vector length");
-          assert.equal(rows[0], 1, label + " session rows");
-          assert.equal(receipt.d1RowsReturned, rows.reduce((sum, n) => sum + n, 0), label + " row sum");
-          if (scenario.id === LIKE_COUNT_DRIFT_SCENARIO_ID) {
-            assert.equal(receipt.d1, 3, label + " CURRENT two diagnostic reads");
-            assert.ok(receipt.d1RowsReturned > expected.expectedD1RowsReturned, label + " CURRENT excess rows");
-          } else if (scenario.id === NOTIFICATION_FAILED_VOLUME_SCENARIO_ID) {
-            assert.equal(receipt.d1, 3, label + " CURRENT two diagnostic reads");
-            // CURRENT's empty sample query returns no rows, whereas the
-            // bounded candidate must return one explicit zero-count receipt.
-            assert.deepEqual(rows.slice(1).sort((a,b) => a-b),
-              kind === "zero" ? [0, 1] : [1, 10], label + " CURRENT count and sample rows");
-          } else {
-            assert.equal(scenario.id, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, label + " known check");
-            assert.equal(receipt.d1, 2, label + " CURRENT one diagnostic read");
-            assert.deepEqual(rows, [1, expected.expectedMixedGroupCount], label + " CURRENT all matching groups");
-          }
+          assert.equal(currentCombinedHealthReceiptMismatch(scenario.id, kind, receipt), false,
+            label + " exact CURRENT D1 execution vector and total");
           assert.equal(receipt.responseBodyMismatch, true, label + " bounded receipt rejects CURRENT");
           continue;
         }
