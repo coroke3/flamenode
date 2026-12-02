@@ -308,7 +308,11 @@ test("MIG-0731 U02: detail receipts match Hono list limits, audit identity and i
     operation: "UPDATE", actor_user_id: user.id, target_id: user.id };
   const req = { id: "r1", requested_x_id: "x1", link_type: "new",
     target_x_user_id: null, status: "pending", requested_at: 1700000000 };
-  const rows = (seed, length) => Array.from({length}, (_, i) => ({ ...seed, id: seed.id + "-" + i }));
+  // SQLite BINARY orders linked X IDs by raw text, not numeric suffix.
+  // Keep the positive boundary fixtures ordered even past 9 and 99.
+  const rows = (seed, length) => Array.from({ length }, (_, i) => ({
+    ...seed, id: seed.id + "-" + String(i).padStart(3, "0"),
+  }));
   const limits = [
     ["xIds", detailFixture.xIds[0], 100],
     ["recentVideos", detailFixture.recentVideos[0], 20],
