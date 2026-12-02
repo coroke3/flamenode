@@ -341,8 +341,8 @@ Before writing code, capture one row for every impacted RH/SA (actual current so
 ### MIG-0651 — video submit / update APIs
 - 読む: `video/{createFreeVideo,submitSlotVideo,updateVideo}.ts`、`videoSavePlan.ts` の planner / atomic executor、`API_MATRIX.md:84,86`、D-0603-1 / D-15-3 / D-16-1。
 - 変更: SA-086 / 088 の submit route と、SA-089 の shared server-core mutation executor + CURRENT bridge + `PATCH /api/videos/:videoId` candidate。SA-089 は #473 の member/helper・shared-file owner handoff 後に mount。
-- 試験: permission / omitted-vs-clear / CAS rollback / audit / member+answer / R2 icon compensation / Queue parity、8 MiB 境界、request-wide S3 <=3 + batch 1、official warm Workerd max <8ms、wake 0。
-- DONE: SA-086 / 088 / 089 の CURRENT parity、forms 5件、server-core boundary、必須CIと独立最終レビューが PASS。
+- 試験: 既存 T01〜T07（SA-086/088 を含む3 actionの再投稿・拒否・成功・body 上限・wake parity）を維持。追加 U04-T01〜T13: permission / omitted-vs-clear / CAS rollback / audit / member+answer / R2 icon compensation / Queue parity、Lead-approved URL/body ID 一致・不一致・欠落・重複、8 MiB 境界（既存 bodyLimit suite を含む）、request-wide S3 <=3 + batch 1、official warm Workerd max <8ms、wake 0。
+- DONE: SA-086 / 088 / 089 の CURRENT parity、既存 T01〜T07 + 追加 U04-T01〜T13、forms 5件、server-core boundary、必須CIと独立最終レビューが PASS。SA-089 URL/body identity rule と #473 owner handoff が未解決なら mount しない。
 
 ### MIG-0652 — event create / update / delete / rename APIs
 - 読む: `event-admin.ts:223,553,1096`、`event-admin-danger.ts:99`、core `visibility/eventTransition.ts`、D-15-5 / D-15-10。

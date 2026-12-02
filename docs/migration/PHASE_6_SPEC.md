@@ -2518,26 +2518,44 @@ Phase 6 共通契約のとおり（core への移動は bridge なので revert 
 - **U04b SA-089 Hono candidate:** add `PATCH /api/videos/:videoId` in `apps/api/src/routes/videos/update.ts`, using the existing video write stack with feature `edit_video` and `limitVideoActionBody("SA-089")` at the CURRENT 8 MiB cap. CURRENT `writeGuard({ feature: "edit_video" })` does not require an approved Active X; therefore the Hono stack must omit the `activeX` requirement (do not pass false/false) and run `costGuardMiddleware("edit_video")` after identity. Supply the same `approvedXIds` input to `resolveVideoEditAccessContext` using the canonical request-local projection or `getApprovedXIds`; count that read in the request-wide S3 budget. Preserve the CURRENT FormData field contract and denial order. Reuse the U04a core mutation function with `wakeMode: "noop"` and no Queue host loader, shared domain/contract validators, and Hono icon adapter extracted from SA-086. Keep the route unmounted until the owner-gated `index.ts` update is safe. Do not call `src/lib/actions/video/updateVideo.ts` from Hono and do not edit auth/session/origin middleware.
 - **U04c SA-089 mount + parity:** after the #473 owner gate is resolved, extend `videoWriteStack` with an explicit `edit_video` case (no approved-Active-X gate; separate CostGuard after identity), add exactly one mount for `PATCH /api/videos/:videoId`, export the contract, and add the route parity suite. Hono writes durable `youtube_sync` / static rebuild rows in the same atomic D1 batch but omits both notification/static-rebuild wake sources and the Queue host loader (`wake=0`, D-0603-1); cron recovers the durable rows. CURRENT Next retains the `staticRebuildWakeSource: "web"` post-commit wake and the YouTube sync wake. R2 icon upload occurs before the D1 batch and only the uploaded key is compensated on failure; replaced-icon cleanup remains best-effort after commit.
 
+- **U04 HTTP target identity — Lead decision required before mount:** CURRENT `updateVideoCore` reads and trims `String(formData.get("video_id") ?? "")` and rejects empty. TARGET adds URL `:videoId`. Preserve one canonical ID throughout authorization, target reads, mutation plan, CAS, audit, R2 key/compensation and response. Proposed compatibility baseline for review: require one nonempty body `video_id` matching the decoded URL identity after the approved CURRENT-compatible normalization; reject missing, ambiguous duplicate or mismatching IDs with zero D1 writes/batches and zero R2 effects. If the Lead chooses URL-only identity or an optional redundant body ID instead, record that explicit D-16-1 contract disposition and exact error/status/precedence before implementation/mount. Do not silently use different identities for authorization and execution. The proposal is not a new adopted public contract.
+
 #### Test cases
+
+**Existing SA-086 / SA-088 / shared acceptance (retain the historical T01–T07 identifiers and obligations).** Existing #511 suite/checkpoint IDs and historical evidence are not reassigned to SA-089. Record exact case/commit mapping if a suite uses a more granular test name.
+
 | ID | 入力/操作 | 期待 |
 | --- | --- | --- |
-| T01 | admin / event privilege / normal owner / collaborator × section permissions, including no-Active-X CURRENT-allowed cases | CURRENT と全件一致。拒否時は D1 write 0 |
-| T02 | omitted / explicit clear / null / default FormData fields、yomi、slotted part、initial YouTube attach | CURRENT と field 単位で一致 |
-| T03 | invalid / duplicate YouTube、event part・event limit、custom answer・stage permission validation | CURRENT と同じ拒否順・文言・status |
-| T04 | member / chapter / software / event link / derived row update | canonical IDs、順序、row values、audit before/after が CURRENT と一致 |
-| T05 | stale video/event/member/question CAS と batch failure | strict audit / all mutation / Queue rows が一括 rollback。部分 commit 0 |
-| T06 | public/private、creator/member identity、event projection の fan-out | Queue target type / ID / reason / priority / order が CURRENT と一致 |
-| T07 | icon keep / none / existing / upload、invalid file、R2 put failure、D1 failure、replaced icon cleanup | 2 MiB icon cap、R2 key isolation、uploaded-key compensation、旧 icon の best-effort cleanup が維持 |
-| T08 | body 8 MiB exactly / +1 byte、multipart boundary、duplicate scalar keys | exactly 8 MiB は通る、+1 は 413、重複/不正 form は fail-closed |
-| T09 | cross-origin / anonymous / banned / ToS / CostGuard / no approved Active X | CURRENT guard order・status・message。D1 writes 0 |
-| T10 | full real-cookie Hono request read meter + atomic batch | session/guard/approvedXIds を含む request-wide D1 pre-reads <=3、mutating D1 batch exactly 1。helper 単体 read count で代用しない |
-| T11 | Queue / YouTube sync wake count | Hono wake=0、durable D1 rows が同じ batch。CURRENT Next static-rebuild / YouTube sync wakes は維持 |
-| T12 | `src/components/forms/*.contract.test.mjs` の既存5件 | すべて PASS |
+| T01 | 投稿済みの枠で再投稿 | CURRENT と同じ拒否 |
+| T02 | 不正な YouTube URL・重複 | CURRENT と同じエラー |
+| T03 | 編集できない section を含む更新 | CURRENT と同じ拒否、書き込み 0 |
+| T04 | 各 SA の成功 | video・member・回答・slot・監査・queue 行が CURRENT と field 単位で一致 |
+| T05 | body 8 MiB ちょうど / +1 byte | 通る / 413 |
+| T06 | 別 origin・未ログイン・BAN・Active X 無し | CURRENT と同じ拒否、書き込み 0 |
+| T07 | wake 数 | CURRENT n 回 vs Hono 0（`DOCUMENTED DIFFERENCE D-0603-1`） |
+
+**Additional SA-089 U04 acceptance (new IDs, separate from T01–T07).** All of these are additive; the previous three-action acceptance stays mandatory.
+
+| ID | 入力/操作 | 期待 |
+| --- | --- | --- |
+| U04-T01 | admin / event privilege / normal owner / collaborator × section permissions, including no-Active-X CURRENT-allowed cases | CURRENT と全件一致。拒否時は D1 write 0 |
+| U04-T02 | omitted / explicit clear / null / default FormData fields、yomi、slotted part、initial YouTube attach | CURRENT と field 単位で一致 |
+| U04-T03 | invalid / duplicate YouTube、event part・event limit、custom answer・stage permission validation | CURRENT と同じ拒否順・文言・status |
+| U04-T04 | member / chapter / software / event link / derived row update | canonical IDs、順序、row values、audit before/after が CURRENT と一致 |
+| U04-T05 | stale video/event/member/question CAS と batch failure | strict audit / all mutation / Queue rows が一括 rollback。部分 commit 0 |
+| U04-T06 | public/private、creator/member identity、event projection の fan-out | Queue target type / ID / reason / priority / order が CURRENT と一致 |
+| U04-T07 | icon keep / none / existing / upload、invalid file、R2 put failure、D1 failure、replaced icon cleanup | 2 MiB icon cap、R2 key isolation、uploaded-key compensation、旧 icon の best-effort cleanup が維持 |
+| U04-T08 | body 8 MiB exactly / +1 byte、multipart boundary、duplicate scalar keys | exactly 8 MiB は通る、+1 は 413、重複/不正 form は fail-closed |
+| U04-T09 | cross-origin / anonymous / banned / ToS / CostGuard / no approved Active X | CURRENT guard order・status・message。D1 writes 0 |
+| U04-T10 | full real-cookie Hono request read meter + atomic batch | session/guard/approvedXIds を含む request-wide D1 pre-reads <=3、mutating D1 batch exactly 1。helper 単体 read count で代用しない |
+| U04-T11 | Queue / YouTube sync wake count | Hono wake=0、durable D1 rows が同じ batch。CURRENT Next static-rebuild / YouTube sync wakes は維持 |
+| U04-T12 | `src/components/forms/*.contract.test.mjs` の既存5件 | すべて PASS |
+| U04-T13 | SA-089 URL `:videoId` vs FormData `video_id`: exact match, missing/empty, mismatch, duplicate, whitespace/encoding edge cases | Resolve one target under the Lead-approved HTTP identity rule below; invalid/ambiguous/mismatched IDs fail before target-dependent writes or R2 effects. For success, auth/read/CAS/audit/R2/mutation use the same ID; verify CURRENT-compatible error order and the explicitly approved transport error/status. |
 
 #### Commands
 ```bash
 npm run build --workspace=@flamenode/api
-node --test apps/api/test/videoUpdate.parity.test.mjs apps/api/test/videoSubmit.parity.test.mjs
+node --test apps/api/test/videoUpdate.parity.test.mjs apps/api/test/videoSubmit.parity.test.mjs apps/api/test/bodyLimit.test.mjs
 npm run test --workspace=@flamenode/server-core
 node scripts/check-server-core-boundaries.mjs
 npm run check:slot-domain-limits
@@ -2553,19 +2571,21 @@ npm run check:project-docs
 - CPU は `ZERO_1102.md` §5 の公式非本番 Worker/tail で warm max <8ms を判定し、normal / limit / invalid / cold を各50回以上記録する。cold は別集計。MIG-0606 harness / authorized quiet nonproduction runner が使えない間は **未計測** と記録し、推定値や Node/SQLite wall time で合格にしない。
 
 #### Ledger updates
-- `API_MATRIX.md` SA-089 に PATCH method、FormData request、response contract、8 MiB cap、guard stack、Hono wake=0 を記録。
+- `API_MATRIX.md` SA-086 / SA-088 / SA-089 に全3 actionの Hono endpoint、body 上限、CURRENT guard / permission / atomic mutation / Queue parity を記録。SA-089 には追加で PATCH method、Lead-approved URL/body identity rule、FormData request、response/error contract、8 MiB cap、guard stack、Hono wake=0 を記録。
 - `FILE_MIGRATION_MATRIX.md` に U04 の新規 core / Hono adapter / route / contract / test と CURRENT bridge を追加し、既存 SA-089 / MIG-0304 first-owner 行を保持する。
 - `STATUS.md` は通常 writer checkpoint で編集しない。DONE / next READY の統合時だけ更新する。
 - UX/FN: dashboard edit / submission fields、FN-PER-002、FN-PER-003、FN-PLAT-003、FN-X-002。既存 UX/FN ID を変更・削除しない。
 
 #### DONE checklist
-- [ ] U01〜U04c が完了し、T01〜T12 が PASS
+- [ ] U01〜U04c が完了し、既存 T01〜T07 と追加 U04-T01〜U04-T13 がすべて PASS。過去の T01〜T07 証跡は新規 U04-Txx の代用にしない。
 - [ ] SA-089 CURRENT vs Hono parity が field / error / audit / Queue / R2 単位で一致
 - [ ] request-wide S3 <=3 + atomic batch 1、公式 warm Workerd max <8ms
 - [ ] server-core boundary / API build / typecheck / critical / unit / integration / form contract がすべて PASS
 - [ ] independent final-head review と exact-head mandatory CI が PASS。Phase / production cutover は別ゲート
 
 #### STOP
+- SA-088 / U03 の枠予約・提出 transaction 境界を変更する必要が出た場合 STOP。MIG-0657 owner の versioned predicate と既存 acceptance を保ち、別途判断を求める。
+- SA-089 の URL / body identity rule、重複 scalar / mismatch / missing ID の拒否順・status が Lead に採択されていない場合、candidate は unmounted のまま。仕様の意味変更を既成事実化しない。
 - MIG-0650 の member mutation dependency または shared manifest / route-index の owner handoff が無い場合、その path は編集せず U04a/U04c を BLOCKED。
 - request-wide S3 <=3 を満たすため `writeOrigin.ts` / `session.ts` / shared auth semantics を変える必要がある場合 STOP。MIG-0689 / MIG-0714 owner と別途調整し、MIG-0651 で横取りしない。
 - permission / visibility / transaction / audit order / Queue targets / CURRENT error contract の意味変更が必要なら STOP。
