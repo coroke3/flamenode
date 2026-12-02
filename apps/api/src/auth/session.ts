@@ -293,6 +293,29 @@ function logSessionDiagnostic(code: SessionDiagnostic): void {
   }
 }
 
+/**
+ * The SQL projection always supplies numeric 0 for a valid persisted NULL
+ * or TEXT selection. Do not treat an absent/malformed marker or a malformed
+ * decoded D1 value as a successful session. Keep the exact decoded spelling
+ * (including genuine replacement characters) and stop on the first violation.
+ */
+function validSessionActiveXReceipt(value: unknown, invalid: unknown): boolean {
+  if (invalid !== 0) return false;
+  if (value === null) return true;
+  if (typeof value !== "string") return false;
+  let codepoints = 0;
+  for (const point of value) {
+    if (++codepoints > MAX_LEGACY_SESSION_ACTIVE_X_ID_CODEPOINTS || point === "\0") {
+      return false;
+    }
+    // A D1 UTF-8 decoder yields Unicode scalar values or U+FFFD, not
+    // unpaired UTF-16 surrogates. Avoid accepting a malformed adapter value.
+    const unit = point.charCodeAt(0);
+    if (point.length === 1 && unit >= 0xd800 && unit <= 0xdfff) return false;
+  }
+  return true;
+}
+
 export interface ResolveSessionOptions {
   now?: number;
 }
@@ -372,20 +395,11 @@ export async function resolveSessionUser(
       return null;
     }
 
-    // D1 replaces malformed UTF-8 TEXT with U+FFFD, so SQLite length(TEXT)
-    // can undercount the returned codepoints. Recheck the decoded value,
-    // without normalizing its spelling. 128 decoded Unicode codepoints also
-    // bound UTF-8 to 512 bytes; stop after the first excess codepoint.
-    let activeXCodepoints = 0;
-    for (const _ of row.user_active_x_user_id ?? "") {
-      if (++activeXCodepoints > MAX_LEGACY_SESSION_ACTIVE_X_ID_CODEPOINTS) break;
-    }
-
-    // The invalid marker must never become a successful session with null Active X.
-    // Keep the success path inside the D1 catch, but handle the marker after it
-    // so provider exceptions need not be inspected or mistaken for our own error.
-    if (row.user_active_x_id_invalid !== 1 &&
-        activeXCodepoints <= MAX_LEGACY_SESSION_ACTIVE_X_ID_CODEPOINTS) {
+    // Recheck the decoded receipt after expiry, before constructing a user.
+    // SQLite can undercount codepoints in malformed UTF-8; 128 valid decoded
+    // scalar values also bound UTF-8 to 512 bytes. Handle an invalid receipt
+    // after the D1 catch to retain the fixed identity diagnostic.
+    if (validSessionActiveXReceipt(row.user_active_x_user_id, row.user_active_x_id_invalid)) {
       const role =
         row.user_role === "admin" || row.user_role === "moderator"
           ? row.user_role
