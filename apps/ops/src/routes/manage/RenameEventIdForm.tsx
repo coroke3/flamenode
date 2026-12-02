@@ -20,18 +20,54 @@ export function RenameEventIdForm({
   const [busy, startTransition] = React.useTransition();
   const [error, setError] = React.useState<string | null>(null);
 
+  // EventEdit retires this subtree on authority/resource/refresh changes.
+  // A committed lifetime token also survives StrictMode cleanup/setup correctly.
+  const activeLifetimeRef = React.useRef<object | null>(null);
+  const submitInFlightRef = React.useRef(false);
+  React.useLayoutEffect(() => {
+    const lifetime = {};
+    activeLifetimeRef.current = lifetime;
+    return () => {
+      if (activeLifetimeRef.current === lifetime) activeLifetimeRef.current = null;
+    };
+  }, [eventId, renameEvent]);
+
   const submit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setError(null);
+    if (busy || submitInFlightRef.current) return;
+    const lifetime = activeLifetimeRef.current;
+    if (!lifetime) return;
     const formData = new FormData(event.currentTarget);
+    if (formData.get("old_event_id") !== eventId || formData.get("confirm") !== eventId) {
+      setError("イベント ID と完全一致する文字列を入力してください。");
+      return;
+    }
+    const nextId = formData.get("new_event_id");
+    if (typeof nextId !== "string" || nextId !== nextId.trim() ||
+        !/^[A-Za-z0-9_-]{1,64}$/.test(nextId) || nextId === eventId) {
+      setError("現在とは異なる有効なイベントIDを入力してください。");
+      return;
+    }
+    setError(null);
+    submitInFlightRef.current = true;
     startTransition(async () => {
-      const result = await renameEvent(formData);
-      if (!result.ok || !result.eventId) {
-        setError(result.message ?? "イベントIDの変更に失敗しました。");
-        return;
+      try {
+        const result = await renameEvent(formData);
+        if (activeLifetimeRef.current !== lifetime) return;
+        if (!result.ok || !result.eventId) {
+          setError(result.message ?? "イベントIDの変更に失敗しました。");
+          return;
+        }
+        onReplace("/manage/events/" + encodeURIComponent(result.eventId) + "/edit");
+        if (activeLifetimeRef.current === lifetime) onRefresh();
+      } catch {
+        // Do not infer rollback or automatically repeat a destructive write.
+        if (activeLifetimeRef.current === lifetime) {
+          setError("処理結果を確認できませんでした。画面を再取得して状態を確認してください。");
+        }
+      } finally {
+        submitInFlightRef.current = false;
       }
-      onReplace("/manage/events/" + encodeURIComponent(result.eventId) + "/edit");
-      onRefresh();
     });
   };
 

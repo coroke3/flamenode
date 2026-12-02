@@ -1622,6 +1622,87 @@ test("MIG-0721 U02d: delete form rejects a nonmatching confirmation and navigate
   });
 });
 
+test("MIG-0721 U02d: danger forms reject invalid and duplicate submits, and retire delayed receipts across A-B-A", async () => {
+  for (const scenario of [
+    { component: RenameEventIdForm, port: "renameEvent", success: { ok: true, eventId: "new-event" },
+      expected: ["replace:/manage/events/new-event/edit", "refresh"] },
+    { component: DeleteEventForm, port: "deleteEvent", success: { ok: true },
+      expected: ["navigate:/manage"] },
+  ]) {
+    await withDom("https://flamenode.test/manage/events/event-1/edit", async ({ dom, container, root }) => {
+      const requests = [];
+      const effects = [];
+      const write = formData => new Promise((resolve, reject) => requests.push({ formData, resolve, reject }));
+      const mount = key => React.act(async () => root.render(React.createElement(React.StrictMode, null,
+        React.createElement(scenario.component, {
+          key, eventId: "event-1", redirectHref: "/manage",
+          [scenario.port]: write,
+          onReplace: href => effects.push("replace:" + href),
+          onRefresh: () => effects.push("refresh"),
+          onNavigate: href => effects.push("navigate:" + href),
+        }))));
+      const setValue = (input, value) => {
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, value);
+        input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      };
+      const fill = (confirmation, nextId = "new-event") => React.act(async () => {
+        if (scenario.port === "renameEvent") {
+          setValue(container.querySelector('[name="new_event_id"]'), nextId);
+          setValue(container.querySelector('[name="confirm"]'), confirmation);
+        } else {
+          setValue(container.querySelector('form input[type="text"]'), confirmation);
+        }
+      });
+      const submit = (count = 1) => React.act(async () => {
+        const form = container.querySelector("form");
+        for (let i = 0; i < count; i++) {
+          form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+        }
+      });
+      const alert = () => container.querySelector('[role="alert"]');
+      await mount("A");
+      await fill("wrong");
+      await submit();
+      assert.equal(requests.length, 0, scenario.port + ": programmatic confirmation bypass");
+      assert.match(alert().textContent, /完全一致/);
+      if (scenario.port === "renameEvent") {
+        for (const invalid of ["event-1", ".", "bad/id", " new-event "]) {
+          await fill("event-1", invalid);
+          await submit();
+          assert.equal(requests.length, 0, invalid);
+          assert.match(alert().textContent, /有効なイベントID/);
+        }
+      }
+      await fill("event-1");
+      await submit(2);
+      assert.equal(requests.length, 1, "single-flight before React commits pending state");
+      assert.equal(container.querySelector('button[type="submit"]').disabled, true);
+      await mount("B");
+      await fill("event-1");
+      await submit();
+      assert.equal(requests.length, 2);
+      await mount("A");
+      await fill("event-1");
+      await submit();
+      assert.equal(requests.length, 3, "fresh A lifetime is not the previous A");
+      await React.act(async () => requests[0].resolve(scenario.success));
+      await React.act(async () => requests[1].reject(new Error("retired transport")));
+      assert.deepEqual(effects, [], "retired success/rejection cannot navigate or refresh");
+      assert.equal(alert(), null);
+      assert.equal(container.querySelector('button[type="submit"]').disabled, true);
+      await React.act(async () => requests[2].reject(new Error("current transport")));
+      assert.match(alert().textContent, /処理結果を確認できませんでした/);
+      assert.deepEqual(effects, []);
+      assert.equal(requests.length, 3, "never automatically retry an unknown write outcome");
+      await submit(2);
+      assert.equal(requests.length, 4, "explicit retry is possible after the request settles");
+      await React.act(async () => requests[3].resolve(scenario.success));
+      assert.deepEqual(effects, scenario.expected);
+      assert.equal(alert(), null);
+    });
+  }
+});
+
 test("MIG-0721 U02d: EventEdit exposes danger forms only for admin with both explicit mutation ports", async () => {
   async function mount({ isAdmin, withPorts }) {
     const pending = [];

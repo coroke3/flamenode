@@ -30,8 +30,23 @@ export function DeleteEventForm({
   const [busy, startTransition] = React.useTransition();
   const [error, setError] = React.useState<string | null>(null);
 
+  // EventEdit retires this subtree on authority/resource/refresh changes.
+  // A committed lifetime token also survives StrictMode cleanup/setup correctly.
+  const activeLifetimeRef = React.useRef<object | null>(null);
+  const submitInFlightRef = React.useRef(false);
+  React.useLayoutEffect(() => {
+    const lifetime = {};
+    activeLifetimeRef.current = lifetime;
+    return () => {
+      if (activeLifetimeRef.current === lifetime) activeLifetimeRef.current = null;
+    };
+  }, [eventId, deleteEvent, redirectHref]);
+
   const onSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (busy || submitInFlightRef.current) return;
+    const lifetime = activeLifetimeRef.current;
+    if (!lifetime) return;
     if (confirm !== eventId) {
       setError("イベント ID と完全一致する文字列を入力してください。");
       return;
@@ -40,13 +55,24 @@ export function DeleteEventForm({
     const formData = new FormData();
     formData.set("event_id", eventId);
     formData.set("confirm", confirm);
+    submitInFlightRef.current = true;
     startTransition(async () => {
-      const result = await deleteEvent(formData);
-      if (!result.ok) {
-        setError(result.message ?? "非公開化に失敗しました。");
-        return;
+      try {
+        const result = await deleteEvent(formData);
+        if (activeLifetimeRef.current !== lifetime) return;
+        if (!result.ok) {
+          setError(result.message ?? "非公開化に失敗しました。");
+          return;
+        }
+        onNavigate(redirectHref);
+      } catch {
+        // A rejected transport receipt does not establish rollback.
+        if (activeLifetimeRef.current === lifetime) {
+          setError("処理結果を確認できませんでした。画面を再取得して状態を確認してください。");
+        }
+      } finally {
+        submitInFlightRef.current = false;
       }
-      onNavigate(redirectHref);
     });
   };
 
