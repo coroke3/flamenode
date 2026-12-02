@@ -4,7 +4,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { dom, flush } from "./helpers.mjs";
 
-const { VideoCollabPermsManager } = await import("../.test-dist/apps/app/src/components/VideoCollabPermsManager.js");
+const { VideoCollabPermsManager, createPermissionWriteFence } = await import("../.test-dist/apps/app/src/components/VideoCollabPermsManager.js");
 
 const editor = (overrides = {}) => ({
   x_user_id: "already", user_id: null, display_name: "共同作者", can_edit: 1,
@@ -131,6 +131,7 @@ test("MIG-0715 U03 rejected permissions show Hono message and never report a ref
     await press(button(m.container, "解除する"));
     assert.match(m.container.textContent, /権限がありません/);
     assert.equal(m.refreshed, 0);
+    assert.equal(button(m.container, "変更").disabled, false, "explicit denial is a known outcome");
     await m.unmount();
   } finally { globalThis.fetch = priorFetch; }
 });
@@ -148,6 +149,79 @@ test("MIG-0715 U03 uncertain network result is not retried or reported as a succ
     assert.match(m.container.textContent, /処理結果を確認できませんでした/);
     await m.unmount();
   } finally { globalThis.fetch = priorFetch; }
+});
+
+test("MIG-0715 U03: write fence is sticky after an uncertain receipt", () => {
+  const fence = createPermissionWriteFence();
+  assert.equal(fence.begin(), true);
+  assert.equal(fence.begin(), false);
+  fence.finish();
+  assert.equal(fence.begin(), true, "known outcome permits another operation");
+  fence.requireReload();
+  fence.finish();
+  assert.equal(fence.needsReload(), true);
+  for (let i = 0; i < 3; i++) {
+    assert.equal(fence.begin(), false);
+    fence.finish();
+  }
+  assert.equal(createPermissionWriteFence().begin(), true, "fresh lifecycle");
+});
+
+test("MIG-0715 U03: unknown grant/revoke stops all further writes in the mounted manager", async () => {
+  const priorFetch = globalThis.fetch;
+  const receipts = [
+    ["network", () => { throw Error("connection reset"); }],
+    ["unavailable", () => new Response("unavailable", { status: 503 })],
+    ["malformed", () => new Response(JSON.stringify({ ok: "true" }), { status: 200 })],
+    ["false-success", () => new Response(JSON.stringify({ ok: true }), { status: 503 })],
+  ];
+  try {
+    for (const operation of ["grant", "revoke"]) {
+      for (const [label, receipt] of receipts) {
+        let requests = 0;
+        globalThis.fetch = async () => { requests++; return receipt(); };
+        const m = await mount();
+        try {
+          await press(button(m.container, operation === "grant" ? "公開メンバー @second" : "変更"));
+          await press(button(m.container, operation === "grant" ? "付与のみ" : "解除する"));
+          assert.equal(requests, 1, label);
+          assert.equal(m.refreshed, 0, label + ": unknown is not a successful save");
+          assert.match(m.container.textContent, /処理結果を確認できませんでした/);
+          assert.match(m.container.textContent, /再読み込みまでは変更操作を停止/);
+          assert.equal(m.container.querySelector("[role='alertdialog']"), null);
+          for (const name of ["公開メンバー @second", "変更", "非公開編集者を追加"]) {
+            assert.equal(button(m.container, name).disabled, true, name);
+            await press(button(m.container, name));
+          }
+          await m.rerender({ videoTitle: "same-owner ordinary rerender" });
+          assert.equal(button(m.container, "変更").disabled, true);
+          assert.equal(button(m.container, "公開メンバー @second").disabled, true);
+          assert.equal(requests, 1, label + ": no additional mutation");
+          assert.equal(m.refreshed, 0);
+        } finally { await m.unmount(); }
+      }
+    }
+  } finally { globalThis.fetch = priorFetch; }
+});
+
+test("MIG-0715 U03: confirmed save with failed refresh stops further writes without denying success", async () => {
+  const priorFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests++;
+    return new Response(JSON.stringify({ ok: true, message: "反映しました。" }), { status: 200 });
+  };
+  const m = await mount({ onRefresh: () => { throw Error("refresh failed"); } });
+  try {
+    await press(button(m.container, "変更"));
+    await press(button(m.container, "解除する"));
+    assert.match(m.container.textContent, /反映しました。/);
+    assert.match(m.container.textContent, /一覧を更新できなかったため/);
+    assert.equal(button(m.container, "変更").disabled, true);
+    assert.equal(button(m.container, "公開メンバー @second").disabled, true);
+    await press(button(m.container, "変更"));
+    assert.equal(requests, 1);
+  } finally { await m.unmount(); globalThis.fetch = priorFetch; }
 });
 
 test("MIG-0715 U03: video, privilege and host authority changes retire grant/revoke dialogs before any write", async () => {

@@ -250,6 +250,23 @@ export function VideoCollabPermsManager(props: Props): React.ReactElement {
   );
 }
 
+// Keep the uncertain-write fence synchronous as well as visible. Finishing a
+// request must not clear an unknown outcome; a fresh manager lifecycle is required.
+export function createPermissionWriteFence() {
+  let inFlight = false;
+  let reloadRequired = false;
+  return {
+    begin() {
+      if (inFlight || reloadRequired) return false;
+      inFlight = true;
+      return true;
+    },
+    finish() { inFlight = false; },
+    requireReload() { reloadRequired = true; },
+    needsReload() { return reloadRequired; },
+  };
+}
+
 function VideoCollabPermsManagerForOwner({
   videoId,
   videoTitle,
@@ -269,7 +286,8 @@ function VideoCollabPermsManagerForOwner({
     refreshRef.current = onRefresh;
   }, [onRefresh]);
   const [pending, startTransition] = React.useTransition();
-  const permissionInFlightRef = React.useRef(false);
+  const [writeFence] = React.useState(createPermissionWriteFence);
+  const [reloadRequired, setReloadRequired] = React.useState(false);
   const [message, setMessage] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [grantDialog, setGrantDialog] = React.useState<GrantDialogState | null>(null);
@@ -292,14 +310,20 @@ function VideoCollabPermsManagerForOwner({
     return !already;
   });
 
+  const blockUntilReload = () => {
+    writeFence.requireReload();
+    setReloadRequired(true);
+    setGrantDialog(null);
+    setRevokeDialog(null);
+  };
+
   const runPermissionChange = (
     action: () => Promise<VideoCollabResult>,
     successMessage: string,
     failureMessage: string,
   ) => {
     // pending の描画前に確認ボタンが再度押されても、付与・解除を重複送信しない。
-    if (!activeRef.current || pending || permissionInFlightRef.current) return;
-    permissionInFlightRef.current = true;
+    if (!activeRef.current || pending || !writeFence.begin()) return;
     setError(null);
     setMessage(null);
     startTransition(async () => {
@@ -311,7 +335,8 @@ function VideoCollabPermsManagerForOwner({
         } catch {
           if (!activeRef.current) return;
           // 通信が途切れた場合は未保存と断定せず、再送前に現在の権限を確認させる。
-          setError("編集権限の処理結果を確認できませんでした。通信状態と最新の権限を確認してから再試行してください。");
+          blockUntilReload();
+          setError("編集権限の処理結果を確認できませんでした。最新の権限を確認するためページを再読み込みしてください。再読み込みまでは変更操作を停止しています。");
           return;
         }
         // The request may already have committed on the server. Do not retry
@@ -328,17 +353,18 @@ function VideoCollabPermsManagerForOwner({
         } catch {
           // 保存後の表示更新失敗で、成功した権限変更を失敗へ戻さない。
           if (activeRef.current) {
-            setMessage(`${savedMessage} 一覧を更新できなかったため、ページを再読み込みして確認してください。`);
+            blockUntilReload();
+            setMessage(`${savedMessage} 一覧を更新できなかったため、ページを再読み込みして確認してください。再読み込みまでは変更操作を停止しています。`);
           }
         }
       } finally {
-        permissionInFlightRef.current = false;
+        writeFence.finish();
       }
     });
   };
 
   const submitUpsert = (draft: VideoCollabSubject | NewSubjectDraft, options: { notify: boolean }) => {
-    if (!activeRef.current || notificationPreview === null) return;
+    if (!activeRef.current || writeFence.needsReload() || notificationPreview === null) return;
     const xUserId = resolvedSubjectXId(draft);
     if (!xUserId) {
       setError("X ID は英数字とアンダースコア20文字以内で入力してください。");
@@ -355,7 +381,7 @@ function VideoCollabPermsManagerForOwner({
   };
 
   const submitRevoke = (subject: VideoCollabSubject) => {
-    if (!activeRef.current) return;
+    if (!activeRef.current || writeFence.needsReload()) return;
     const xUserId = resolvedSubjectXId(subject);
     if (!xUserId) {
       setError("編集権限を解除するには有効な X ID が必要です。");
@@ -375,7 +401,7 @@ function VideoCollabPermsManagerForOwner({
     subject: VideoCollabSubject | NewSubjectDraft,
     displayName: string,
   ) => {
-    if (!activeRef.current) return;
+    if (!activeRef.current || writeFence.needsReload()) return;
     if (!hasResolvableSubject(subject)) {
       setError("X ID は英数字とアンダースコア20文字以内で入力してください。");
       return;
@@ -409,8 +435,8 @@ function VideoCollabPermsManagerForOwner({
           <button
             type="button"
             className="fn-btn fn-btn-ghost fn-btn-sm"
-            disabled={pending}
-            onClick={() => setRevokeDialog({ subject: s })}
+            disabled={pending || reloadRequired}
+            onClick={() => { if (!writeFence.needsReload()) setRevokeDialog({ subject: s }); }}
           >
             変更
           </button>
@@ -482,7 +508,7 @@ function VideoCollabPermsManagerForOwner({
                   <button
                     type="button"
                     className={styles.candidateBtn}
-                    disabled={pending}
+                    disabled={pending || reloadRequired}
                     onClick={() =>
                       openGrantDialog(
                         {
@@ -511,7 +537,7 @@ function VideoCollabPermsManagerForOwner({
       ) : null}
 
       <AddHiddenEditorForm
-        pending={pending}
+        pending={pending || reloadRequired}
         onAdd={(draft) => openGrantDialog(draft, draft.display_name)}
       />
 
@@ -527,7 +553,7 @@ function VideoCollabPermsManagerForOwner({
       ) : null}
 
       <PermissionDialog
-        open={!!grantDialog}
+        open={!!grantDialog && !reloadRequired}
         title="作品編集に参加させますか？"
         message={
           grantDialog
@@ -560,7 +586,7 @@ function VideoCollabPermsManagerForOwner({
       />
 
       <PermissionDialog
-        open={!!revokeDialog}
+        open={!!revokeDialog && !reloadRequired}
         title="編集権限を変更しますか？"
         message={
           revokeDialog
