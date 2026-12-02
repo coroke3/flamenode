@@ -104,7 +104,9 @@ function isPublicUserRow(
   // In enforce mode, a present non-TEXT identity is not evidence that the
   // row is unrelated to a blocked X user. Preserve the old coercion only
   // when no visibility context is supplied (off/observe compatibility).
-  if (context && typeof rawId !== "string") return false;
+  // Exact empty string is the legacy no-X-identity marker; non-empty
+  // whitespace is malformed and must fail closed in enforce mode.
+  if (context && (typeof rawId !== "string" || (rawId !== "" && !rawId.trim()))) return false;
   const id = typeof rawId === "string"
     ? rawId.trim().toLowerCase()
     : String(rawId).trim().toLowerCase();
@@ -146,7 +148,7 @@ function isPublicXReferenceRow(
     if (raw == null || raw === "") continue;
     if (typeof raw !== "string") return false;
     const id = raw.trim().toLowerCase();
-    if (id && context.blockedUserIds.has(id)) return false;
+    if (!id || context.blockedUserIds.has(id)) return false;
   }
   return true;
 }

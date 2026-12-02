@@ -145,8 +145,10 @@ test("enforced X fences inspect both reference fields and reject malformed prese
     { id: "member-empty-primary", x_user_id: "", x_id: "blockeduser" },
     { id: "member-second-blocked", x_user_id: "visible", x_id: "blockeduser" },
     { id: "member-malformed-primary", x_user_id: { legacy: "bad" }, x_id: "visible" },
+    { id: "member-whitespace-primary", x_user_id: "   ", x_id: "visible" },
     { id: "member-internal", x_user_id: null, display_name: "No X identity" },
     { id: "member-safe", x_user_id: "visible", x_id: "also-visible" },
+    { id: "member-exact-empty-primary", x_user_id: "", x_id: "visible" },
   ];
   const chapters = members.map((member) => ({
     id: "chapter-" + member.id,
@@ -157,17 +159,22 @@ test("enforced X fences inspect both reference fields and reject malformed prese
     public_members: members,
     member_chapters: chapters,
   }, context);
-  assert.deepEqual(filtered?.public_members, [members[3], members[4]]);
-  assert.deepEqual(filtered?.member_chapters, [chapters[3], chapters[4]]);
+  assert.deepEqual(filtered?.public_members, [members[4], members[5], members[6]]);
+  assert.deepEqual(filtered?.member_chapters, [chapters[4], chapters[5], chapters[6]]);
 
   const users = filterPublicArtifactPayload("users_index", {
     items: [
       { x_id: { legacy: "bad" }, id: "visible", approval_status: "approved" },
       { x_id: null, id: "blockeduser", approval_status: "approved" },
+      { x_id: "   ", id: "blockeduser", approval_status: "approved" },
+      { x_id: "", id: "blockeduser", approval_status: "approved" },
       { x_id: "visible", approval_status: "approved" },
     ],
   }, context);
-  assert.deepEqual(users?.items, [{ x_id: "visible", approval_status: "approved" }]);
+  assert.deepEqual(users?.items, [
+    { x_id: "", id: "blockeduser", approval_status: "approved" },
+    { x_id: "visible", approval_status: "approved" },
+  ]);
 });
 
 test("event release filter removes fenced videos and adjusts the public count", () => {
