@@ -927,6 +927,17 @@ export function parseArgs(argv) {
       throw new Error("--operation-mode-kv requires --mode wrangler --d1 sim and cannot combine with --only or --include-pending");
     }
     if (out.samples < 1 || (!out.skipCold && out.coldSamples < 1)) throw new Error("KV diagnostic requires nonzero samples");
+    // Two three-kind baselines and the three KV warm phases retain one
+    // observation per logical request, including discarded warmup receipts.
+    // Cold has one observation per requested start. Control/seed calls are
+    // not observations. Dry-run allocates no campaign-sized receipt arrays.
+    if (!out.dryRun) {
+      const warm = BigInt(out.samples) + BigInt(out.warmup);
+      const cold = out.skipCold ? 0n : BigInt(out.coldSamples);
+      if (9n * warm + cold > BigInt(MAX_BENCHMARK_CAMPAIGN_INVOCATIONS)) {
+        throw new Error("KV diagnostic campaign invocation capacity exceeded; no measurement started");
+      }
+    }
   }
   return out;
 }

@@ -2967,6 +2967,20 @@ test("MIG-0639: numeric CLI preflight rejects unsafe counts and invalid local en
   assert.throws(() => parseArgs([...kv, "--sampling-us", "0"]), /must be positive/);
   assert.throws(() => parseArgs([...kv, "--samples", "0"]), /nonzero samples/);
   assert.equal(parseArgs([...kv, "--samples", "1", "--warmup", "0", "--skip-cold"]).warmup, 0);
+  // Two baselines (six requests/round) plus three KV phases = nine.
+  // 9 * (10,000 + 10) + 9,910 = exactly 100,000.
+  for (const output of [[], ["--out", "report.json"]]) {
+    const boundary = [...kv, ...output, "--samples", "10000", "--warmup", "10"];
+    assert.doesNotThrow(() => parseArgs([...boundary, "--cold-samples", "9910"]));
+    assert.throws(() => parseArgs([...boundary, "--cold-samples", "9911"]), /campaign invocation capacity exceeded/);
+    for (const flag of ["--samples", "--warmup", "--cold-samples"]) {
+      assert.throws(() => parseArgs([...kv, ...output, flag, String(Number.MAX_SAFE_INTEGER)]), /campaign invocation capacity exceeded/);
+    }
+    const skip = [...kv, ...output, "--skip-cold", "--cold-samples", String(Number.MAX_SAFE_INTEGER), "--warmup", "0"];
+    assert.doesNotThrow(() => parseArgs([...skip, "--samples", "11111"]));
+    assert.throws(() => parseArgs([...skip, "--samples", "11112"]), /campaign invocation capacity exceeded/);
+    assert.doesNotThrow(() => parseArgs([...kv, ...output, "--dry-run", "--samples", String(Number.MAX_SAFE_INTEGER)]));
+  }
 });
 
 test("MIG-0639: benchmark plan rejects unknown ids and invalid inventory before acquisition", () => {
