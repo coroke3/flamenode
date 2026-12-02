@@ -102,3 +102,81 @@ export function buildVideoChapterBulkInsertSql(
   ];
 }
 
+/**
+ * Candidate SA-085 managed chapter full-set CAS. Evaluate inside the same
+ * atomic batch as the already-authorized member-set guard, before any DML.
+ * Do not mount until legacy/provider parity and CPU/batch budgets are proven.
+ * The owner IDs are the exact public member snapshot, not submitted IDs.
+ */
+export function buildVideoManagedChapterSetGuardSql(
+  videoId: string,
+  memberIds: readonly string[],
+  expectedRows: readonly (typeof videoChapters.$inferSelect)[],
+): ReturnType<typeof sql> {
+  // Reuse the planner's literal prefix contract, including overlapping and
+  // legacy IDs. Never interpolate IDs as SQL or use LIKE wildcards.
+  if (Array.from(memberIds).some(id => typeof id !== "string") ||
+      new Set(memberIds).size !== memberIds.length ||
+      memberIds.length > 100 ||
+      jsonUtf8ByteLength(memberIds) > VIDEO_CHAPTER_JSON_MAX_BYTES) {
+    throw new RangeError("video_managed_chapter_guard_invalid_owners");
+  }
+  const nullableText = (value: unknown) => value === null || typeof value === "string";
+  const ids = new Set<string>();
+  const snapshot = Array.from(expectedRows, row => {
+    if (!row || typeof row.id !== "string" || ids.has(row.id) ||
+        row.video_id !== videoId ||
+        !memberIds.some(id => row.id.startsWith(id + ":legacy:") ||
+          row.id.startsWith(id + ":member:")) ||
+        !nullableText(row.x_user_id) || typeof row.chapter_label !== "string" ||
+        !nullableText(row.note) || !nullableText(row.visibility) ||
+        typeof row.chapter_time !== "number" || !Number.isFinite(row.chapter_time) ||
+        !Number.isSafeInteger(row.created_at) || !Number.isSafeInteger(row.updated_at)) {
+      throw new RangeError("video_managed_chapter_guard_invalid_snapshot");
+    }
+    ids.add(row.id);
+    return {
+      id: row.id, video_id: row.video_id, x_user_id: row.x_user_id,
+      chapter_time: row.chapter_time, chapter_label: row.chapter_label,
+      note: row.note, visibility: row.visibility,
+      created_at: row.created_at, updated_at: row.updated_at,
+    };
+  });
+  const chunks = chunkRowsByJsonByteSize(snapshot);
+  const { source } = buildChunkValueUnion(chunks.length ? chunks : [[]]);
+
+  // Count catches additions (including when the expected snapshot is empty).
+  // Exact PK lookups catch removals and same-count replacements/edits. Keep
+  // timestamps in the CAS even though the UI content comparator ignores them.
+  // The text comparisons are binary and NULL-safe; no giant JSON aggregate.
+  return sql`
+    SELECT CASE
+      WHEN (
+        SELECT count(*) FROM video_chapters AS scoped
+        WHERE scoped.video_id = ${videoId}
+          AND EXISTS (
+            SELECT 1 FROM json_each(${JSON.stringify(memberIds)}) AS owner
+            WHERE instr(scoped.id, CAST(owner.value AS TEXT) || ':legacy:') = 1
+               OR instr(scoped.id, CAST(owner.value AS TEXT) || ':member:') = 1
+          )
+      ) = ${snapshot.length}
+      AND NOT EXISTS (
+        SELECT 1 FROM (${source}) AS expected
+        WHERE NOT EXISTS (
+          SELECT 1 FROM video_chapters AS actual
+          WHERE actual.id = json_extract(expected.value, '$.id') COLLATE BINARY
+            AND actual.video_id IS json_extract(expected.value, '$.video_id') COLLATE BINARY
+            AND actual.x_user_id IS json_extract(expected.value, '$.x_user_id') COLLATE BINARY
+            AND actual.chapter_time IS json_extract(expected.value, '$.chapter_time')
+            AND actual.chapter_label IS json_extract(expected.value, '$.chapter_label') COLLATE BINARY
+            AND actual.note IS json_extract(expected.value, '$.note') COLLATE BINARY
+            AND actual.visibility IS json_extract(expected.value, '$.visibility') COLLATE BINARY
+            AND actual.created_at IS json_extract(expected.value, '$.created_at')
+            AND actual.updated_at IS json_extract(expected.value, '$.updated_at')
+        )
+      )
+      THEN 1
+      ELSE json_extract('video-managed-chapter-conflict', '$')
+    END
+  `;
+}

@@ -6,6 +6,7 @@ import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import {
   buildVideoChapterBulkDeleteSql,
   buildVideoChapterBulkInsertSql,
+  buildVideoManagedChapterSetGuardSql,
 } from "../src/video/memberChapterSql.ts";
 import {
   VIDEO_CHAPTER_JSON_MAX_BYTES,
@@ -125,4 +126,68 @@ test("MIG-0650 U03d-2c: original Next SQL builders are removed, while its planne
   assert.doesNotMatch(source, /function buildChunkValueUnion\s*\(/);
   assert.doesNotMatch(source, /function buildVideoChapterBulkInsertSql\s*\(/);
   assert.doesNotMatch(source, /function buildVideoChapterBulkDeleteSql\s*\(/);
+});
+
+test("MIG-0650 SA-085 candidate managed chapter CAS catches full-set and same-ID races", () => {
+  const db = database();
+  try {
+    db.exec("CREATE TABLE outbox (id TEXT PRIMARY KEY)");
+    const rows = [
+      chapter("a:member:0", "v1", { note: null }),
+      chapter("a:legacy:1", "v1", { x_user_id: null, note: "a\u0000b", visibility: "private" }),
+      chapter("a:member:0:member:2", "v1", { chapter_label: "nested" }),
+    ];
+    const unrelated = [
+      chapter("manual", "v1"),
+      chapter("a:member:other", "v2"),
+    ];
+    execute(db, buildVideoChapterBulkInsertSql([...rows, ...unrelated])[0]);
+    const guard = dialect.sqlToQuery(buildVideoManagedChapterSetGuardSql("v1", ["a", "a:member:0"], rows));
+    const run = () => db.prepare(guard.sql).get(...guard.params);
+    assert.equal(Object.values(run())[0], 1);
+    assert.ok(guard.params.length <= 100);
+    assert.ok(guard.params.filter(x => typeof x === "string").every(x => new TextEncoder().encode(x).byteLength <= VIDEO_CHAPTER_JSON_MAX_BYTES));
+    const race = mutate => {
+      db.exec("BEGIN");
+      try {
+        db.exec("INSERT INTO outbox VALUES ('would-rollback')");
+        mutate();
+        assert.throws(run, /malformed JSON|video-managed-chapter-conflict|JSON path/i);
+      } finally { db.exec("ROLLBACK"); }
+      assert.equal(db.prepare("SELECT count(*) AS n FROM outbox").get().n, 0);
+      assert.equal(Object.values(run())[0], 1);
+    };
+    race(() => execute(db, buildVideoChapterBulkInsertSql([chapter("a:member:added")])[0]));
+    race(() => db.prepare("DELETE FROM video_chapters WHERE id = ?").run(rows[0].id));
+    for (const [column, value] of [
+      ["x_user_id", "ALICE"], ["chapter_time", 99.5], ["chapter_label", "different"],
+      ["note", ""], ["visibility", "private"], ["created_at", 999], ["updated_at", 999],
+      ["video_id", "v3"],
+    ]) {
+      race(() => db.prepare("UPDATE video_chapters SET " + column + " = ? WHERE id = ?").run(value, rows[0].id));
+    }
+    race(() => db.prepare("UPDATE video_chapters SET id = ? WHERE id = ?").run("a:member:replacement", rows[0].id));
+    db.exec("UPDATE video_chapters SET note = 'unrelated edit' WHERE id = 'manual'");
+    assert.equal(Object.values(run())[0], 1);
+    const empty = dialect.sqlToQuery(buildVideoManagedChapterSetGuardSql("v1", ["unused"], []));
+    assert.equal(Object.values(db.prepare(empty.sql).get(...empty.params))[0], 1);
+    execute(db, buildVideoChapterBulkInsertSql([chapter("unused:legacy:new")])[0]);
+    assert.throws(() => db.prepare(empty.sql).get(...empty.params), /malformed JSON|JSON path/i);
+  } finally { db.close(); }
+});
+
+test("MIG-0650 SA-085 candidate rejects foreign/duplicate/malformed chapter snapshots before SQL", () => {
+  const row = chapter("a:member:0");
+  for (const rows of [
+    [row, row], [chapter("manual")], [chapter("a:member:0", "v2")],
+    [{ ...row, chapter_time: NaN }], [{ ...row, updated_at: Infinity }],
+    [{ ...row, note: 42 }], Array(1),
+  ]) {
+    assert.throws(() => buildVideoManagedChapterSetGuardSql("v1", ["a"], rows),
+      /video_managed_chapter_guard_invalid_snapshot/);
+  }
+  for (const owners of [["a", "a"], Array(1), Array.from({ length: 101 }, (_, i) => String(i))]) {
+    assert.throws(() => buildVideoManagedChapterSetGuardSql("v1", owners, []),
+      /video_managed_chapter_guard_invalid_owners/);
+  }
 });
