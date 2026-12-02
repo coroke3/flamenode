@@ -6,4 +6,6 @@
 export {
   planAdminModerationCreate,
   planAdminModerationResolution,
+  loadAdminModerationCreatePreflight,
+  loadAdminModerationResolutionPreflight,
 } from "@flamenode/server-core/moderation/adminCaseMutation";

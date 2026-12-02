@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { drizzle } from "drizzle-orm/d1";
 import { sql } from "drizzle-orm";
+import { loadAdminModerationCreatePreflight, loadAdminModerationResolutionPreflight } from "../src/routes/admin/moderation.ts";
 import * as schema from "@flamenode/db/schema";
 import { createSqlite, insert } from "./support/personalHarness.mjs";
 import { seed } from "./support/manageSeed.mjs";
@@ -2351,4 +2352,70 @@ test("MIG-0603: atomic notice builder rejects malformed or oversized server-owne
   } finally {
     sqlite.close();
   }
+});
+
+test("MIG-0603 SA-043/044 staged moderation preflight preserves CURRENT ordering in one read", async () => {
+  const sqlite = createSqlite();
+  try {
+    seed(sqlite);
+    const d1 = createVideoStatusD1(sqlite);
+    const db = drizzle(d1, { schema });
+    const admin = { id: "u_admin", role: "admin" };
+    const staff = { id: "u_mgr", role: "user" };
+    const addCase = (id, video_id, case_type, status) => insert(sqlite, "video_moderation_cases", {
+      id, video_id, case_type, status, public_reason: null, private_note: "note",
+      due_at: null, locked_until: null, attempt_count: 0, related_x_user_id: null,
+      created_by_user_id: "u_admin", resolved_by_user_id: status === "open" ? null : "u_admin",
+      created_at: 100, resolved_at: status === "open" ? null : 200,
+    });
+    addCase("mc-open", "v1", "rights", "open");
+    addCase("mc-terminal", "v2", "rights", "resolved");
+    // A disposable imported orphan models the historical missing-video branch.
+    sqlite.exec("PRAGMA foreign_keys=OFF");
+    addCase("mc-orphan", "missing-video", "rights", "open");
+    addCase("mc-terminal-orphan", "missing-video", "rights", "resolved");
+    sqlite.exec("PRAGMA foreign_keys=ON");
+    const [video] = await db.select().from(schema.videos).where(sql`id = 'v1'`).limit(1);
+    const [caseRow] = await db.select().from(schema.videoModerationCases).where(sql`id = 'mc-open'`).limit(1);
+    const reject = message => ({ kind: "rejected", message });
+    const unchanged = { kind: "unchanged", message: "case は既にこの状態です。" };
+    const oneRead = async (fn, expected) => {
+      const start = d1.stats.statements;
+      assert.deepEqual(await fn(), expected);
+      assert.equal(d1.stats.statements - start, 1);
+    };
+    const create = (videoId, caseType, nextVideoStatus = null, user = admin) =>
+      loadAdminModerationCreatePreflight(db, user, { videoId, caseType, nextVideoStatus });
+    const resolve = (caseId, status, nextVideoStatus = null, user = admin) =>
+      loadAdminModerationResolutionPreflight(db, user, { caseId, status, nextVideoStatus });
+    const start = d1.stats.statements;
+    assert.deepEqual(await create("v1", "rights", "public", staff), reject("管理者権限が必要です。"));
+    assert.deepEqual(await resolve("mc-open", "resolved", "public", staff), reject("管理者権限が必要です。"));
+    assert.equal(d1.stats.statements, start, "non-admin never looks up a case or video");
+    await oneRead(() => create("missing-video", "rights"), reject("対象作品が見つかりません。"));
+    await oneRead(() => create("v1", "rights"), reject("同じ種類の open case が既に存在します。既存 case を更新してください。"));
+    for (const next of [null, "pending", "public", "private", "voided"]) {
+      await oneRead(() => create("v1", "void", next),
+        { kind: "ready", video, visibilityChanged: Boolean(next && next !== video.visibility_status) });
+      await oneRead(() => resolve("mc-open", "resolved", next),
+        { kind: "ready", video, current: caseRow, visibilityChanged: Boolean(next && next !== video.visibility_status) });
+    }
+    const [terminalVideo] = await db.select().from(schema.videos).where(sql`id = 'v2'`).limit(1);
+    await oneRead(() => create("v2", "rights"), { kind: "ready", video: terminalVideo, visibilityChanged: false });
+    await oneRead(() => resolve("missing-case", "resolved"), reject("case が見つかりません。"));
+    await oneRead(() => resolve("mc-orphan", "resolved"), reject("対象作品が見つかりません。"));
+    for (const id of ["mc-terminal", "mc-terminal-orphan"]) {
+      await oneRead(() => resolve(id, "resolved", "public"), unchanged);
+      await oneRead(() => resolve(id, "rejected", "public"), reject("status=resolved は更新対象外です。"));
+    }
+    assert.equal(d1.stats.batches, 0);
+    assert.equal(d1.stats.writes, 0);
+    assert.equal(sqlite.prepare("SELECT status FROM video_moderation_cases WHERE id='mc-open'").get().status, "open");
+    // Even authorized requests cannot interpret a failed provider read as ready.
+    const failing = drizzle({ prepare() { throw new Error("synthetic provider failure"); } }, { schema });
+    await assert.rejects(loadAdminModerationCreatePreflight(failing, admin,
+      { videoId: "v1", caseType: "rights", nextVideoStatus: null }));
+    await assert.rejects(loadAdminModerationResolutionPreflight(failing, admin,
+      { caseId: "mc-open", status: "resolved", nextVideoStatus: null }));
+  } finally { sqlite.close(); }
 });

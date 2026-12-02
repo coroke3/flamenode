@@ -5,9 +5,10 @@
  * fresh rows, enforce all guards and execute the complete audited batch.
  * Do not register in the active Hono router.
  */
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
-import { videoModerationCases } from "@flamenode/db/schema";
+import { videoModerationCases, videos } from "@flamenode/db/schema";
+import { validateVideoPublicEligibility, type SessionUserLike } from "@flamenode/domain/video";
 import type { ModerationCaseType, ModerationCaseResolutionStatus } from "@flamenode/domain/admin";
 import type { ServerCoreDb } from "../db.ts";
 import type { WriteAuditLogInput } from "../audit/types.ts";
@@ -103,4 +104,90 @@ export function planAdminModerationResolution(
       reason: input.privateNote || `ケース状態を ${input.status} に変更`, strict: true,
     }],
   } };
+}
+
+type ModerationVideoRow = typeof videos.$inferSelect;
+type ModerationPreflightRejected = { kind: "rejected"; message: string };
+type ModerationPreflightReady = {
+  kind: "ready"; video: ModerationVideoRow; visibilityChanged: boolean;
+};
+
+/** Caller must first complete Origin, session, identity/ToS and the
+ * action-specific CostGuard. The role recheck below is defense-in-depth,
+ * not a durable grant. Neither function executes or authorizes a mutation.
+ * No route is mounted; full-row/actor bounds and commit-time assertions,
+ * rebuild/notification planning and provider acceptance remain separate.
+ */
+function moderationTarget(
+  video: ModerationVideoRow, nextVideoStatus: string | null,
+): ModerationPreflightReady | ModerationPreflightRejected {
+  if (nextVideoStatus) {
+    const eligibility = validateVideoPublicEligibility(video, nextVideoStatus);
+    if (!eligibility.ok) return { kind: "rejected", message: eligibility.message };
+  }
+  return {
+    kind: "ready", video,
+    visibilityChanged: Boolean(nextVideoStatus && nextVideoStatus !== video.visibility_status),
+  };
+}
+
+/** SA-043: one statement for exact video and duplicate-open observation.
+ * CURRENT checks missing video before duplicate case, then eligibility.
+ * The conditional INSERT still must recheck duplicate-open at commit.
+ */
+export async function loadAdminModerationCreatePreflight(
+  db: ServerCoreDb,
+  user: SessionUserLike,
+  input: { videoId: string; caseType: ModerationCaseType; nextVideoStatus: string | null },
+): Promise<ModerationPreflightReady | ModerationPreflightRejected> {
+  if (user.role !== "admin") return { kind: "rejected", message: "管理者権限が必要です。" };
+  const target = (await db.select({
+    video: videos,
+    duplicateOpen: sql<number>`CASE WHEN EXISTS (
+      SELECT 1 FROM "video_moderation_cases"
+      WHERE "video_id" = ${input.videoId} AND "case_type" = ${input.caseType} AND "status" = 'open'
+    ) THEN 1 ELSE 0 END`,
+  }).from(videos).where(eq(videos.id, input.videoId)).limit(1))[0];
+  if (!target) return { kind: "rejected", message: "対象作品が見つかりません。" };
+  if (target.video.id !== input.videoId ||
+      (target.duplicateOpen !== 0 && target.duplicateOpen !== 1)) {
+    throw new Error("moderation_create_preflight_invalid_receipt");
+  }
+  if (target.duplicateOpen === 1) {
+    return { kind: "rejected", message: "同じ種類の open case が既に存在します。既存 case を更新してください。" };
+  }
+  return moderationTarget(target.video, input.nextVideoStatus);
+}
+
+/** SA-044: one statement for case and its video only while open.
+ * The LEFT JOIN must not hide an orphan or a terminal case. CURRENT's
+ * same-terminal no-op and other-terminal rejection precede video lookup
+ * and eligibility. A ready snapshot still requires the full case CAS.
+ */
+export async function loadAdminModerationResolutionPreflight(
+  db: ServerCoreDb,
+  user: SessionUserLike,
+  input: { caseId: string; status: ModerationCaseResolutionStatus; nextVideoStatus: string | null },
+): Promise<(ModerationPreflightReady & { current: ModerationCaseRow }) |
+  ModerationPreflightRejected | { kind: "unchanged"; message: string }> {
+  if (user.role !== "admin") return { kind: "rejected", message: "管理者権限が必要です。" };
+  const target = (await db.select({ current: videoModerationCases, video: videos })
+    .from(videoModerationCases)
+    .leftJoin(videos, and(
+      eq(videos.id, videoModerationCases.video_id),
+      eq(videoModerationCases.status, "open"),
+    ))
+    .where(eq(videoModerationCases.id, input.caseId)).limit(1))[0];
+  if (!target) return { kind: "rejected", message: "case が見つかりません。" };
+  const current = target.current;
+  if (current.id !== input.caseId) throw new Error("moderation_resolution_preflight_invalid_receipt");
+  if (current.status !== "open") {
+    return current.status === input.status
+      ? { kind: "unchanged", message: "case は既にこの状態です。" }
+      : { kind: "rejected", message: `status=${current.status} は更新対象外です。` };
+  }
+  if (!target.video) return { kind: "rejected", message: "対象作品が見つかりません。" };
+  if (target.video.id !== current.video_id) throw new Error("moderation_resolution_preflight_invalid_receipt");
+  const result = moderationTarget(target.video, input.nextVideoStatus);
+  return result.kind === "ready" ? { ...result, current } : result;
 }
