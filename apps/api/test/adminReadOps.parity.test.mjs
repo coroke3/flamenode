@@ -2390,6 +2390,92 @@ if (runUnderRootTsx(import.meta.url)) {
       });
       assert.equal(decodeStagedAuditComposedListReceipt(accessorSlotRows).status, "unavailable");
       assert.equal(receiptGetterCalls, 0);
+      // Saturate all three independent reservations in the same receipt.
+      // Eight different operators exercise the cumulative profile budget,
+      // not just the one-operator stress fixture. Each overflow must mask
+      // only its own component and leave the other two reservations intact.
+      {
+        const cap = 16 * 1024;
+        const target = "compose-cap";
+        const count = 8;
+        const id = i => "cap-a" + i;
+        const actor = i => "cap-u" + i;
+        const bytes = text => Buffer.byteLength(text, "utf8");
+        const fill = (size, token, quoted) => {
+          const weight = quoted ? bytes(JSON.stringify(token)) - 2 : bytes(token);
+          return token.repeat(Math.floor(size / weight)) + "x".repeat(size % weight);
+        };
+        const after = (size, token) => JSON.stringify({ x: fill(size - 8, token, true) });
+        const setReason = db.prepare("UPDATE audit_logs SET reason=? WHERE id=?");
+        const setName = db.prepare('UPDATE "user" SET name=? WHERE id=?');
+        const setAfter = db.prepare("UPDATE audit_logs SET after_json=? WHERE id=?");
+        for (let i = 0; i < count; i++) {
+          insert(db, "user", { id: actor(i), name: "", email: actor(i) + "@example.test",
+            role: "user", created_at: T0 });
+          add(id(i), target, 6000 - i, { actorUserId: actor(i), before: "{}",
+            after: after(318, "x"), reason: "", changed: null, actor: "{}" });
+        }
+        const read = () => {
+          const raw = query.all(target, 100);
+          const decoded = decodeStagedAuditComposedListReceipt(raw);
+          const h = raw[0];
+          assert.equal(decoded.status, "available");
+          assert.equal(decoded.rows.length, count);
+          assert.equal(decoded.operators.length, count);
+          assert.equal(h.transfer_weight_total, h.metadata_transfer_weight_total +
+            h.diff_weight_total + h.operator_transfer_weight_total);
+          assert.ok(h.transfer_weight_total <= STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT);
+          assert.ok(bytes(JSON.stringify(raw)) <= h.transfer_weight_total);
+          return { h, rows: raw.filter(row => row.kind === 1),
+            operators: raw.filter(row => row.kind === 2) };
+        };
+        for (const token of ["\u96ea", "\u0001"]) {
+          for (let i = 0; i < count; i++) {
+            setReason.run("", id(i));
+            setName.run("", actor(i));
+            setAfter.run(after(318, token), id(i));
+          }
+          const baseline = read().h;
+          const metadataSlack = cap - baseline.metadata_transfer_weight_total;
+          const operatorSlack = Math.floor((cap - baseline.operator_transfer_weight_total) / 6);
+          assert.ok(metadataSlack >= 0 && operatorSlack >= 0);
+          for (let i = 0; i < count; i++) {
+            setReason.run(fill(Math.floor(metadataSlack / count) + Number(i < metadataSlack % count), token, true), id(i));
+            setName.run(fill(Math.floor(operatorSlack / count) + Number(i < operatorSlack % count), token, false), actor(i));
+          }
+          const full = read();
+          assert.equal(full.h.metadata_transfer_weight_total, cap);
+          assert.equal(full.h.diff_weight_total, cap);
+          assert.equal(full.h.operator_transfer_weight_total, cap - 4);
+          assert.equal(full.h.transfer_weight_total, 3 * cap - 4);
+          assert.ok(full.rows.every(row => row.details_unavailable === 0 && row.diff_admitted === 1));
+          assert.ok(full.operators.every(row => row.operator_state === "known"));
+          const reason = full.rows[count - 1].reason;
+          setReason.run(reason + "x", id(count - 1));
+          const metadataOverflow = read();
+          assert.equal(metadataOverflow.rows[count - 1].details_unavailable, 1);
+          assert.equal(metadataOverflow.rows[count - 1].reason, null);
+          assert.equal(metadataOverflow.h.diff_weight_total, cap);
+          assert.equal(metadataOverflow.h.operator_transfer_weight_total, cap - 4);
+          setReason.run(reason, id(count - 1));
+          setAfter.run(after(319, token), id(count - 1));
+          const diffOverflow = read();
+          assert.equal(diffOverflow.rows[count - 1].diff_admitted, 0);
+          assert.equal(diffOverflow.rows[count - 1].diff_after_hex, null);
+          assert.equal(diffOverflow.h.metadata_transfer_weight_total, cap);
+          assert.equal(diffOverflow.h.operator_transfer_weight_total, cap - 4);
+          setAfter.run(after(318, token), id(count - 1));
+          const name = db.prepare('SELECT name FROM "user" WHERE id=?').get(actor(count - 1)).name;
+          setName.run(name + "x", actor(count - 1));
+          const operatorOverflow = read();
+          assert.equal(operatorOverflow.operators[count - 1].operator_state, "unavailable");
+          assert.equal(operatorOverflow.operators[count - 1].operator_name_hex, null);
+          assert.equal(operatorOverflow.h.metadata_transfer_weight_total, cap);
+          assert.equal(operatorOverflow.h.diff_weight_total, cap);
+          setName.run(name, actor(count - 1));
+          assert.deepEqual(read(), full);
+        }
+      }
       assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
     } finally {
       db.close();
