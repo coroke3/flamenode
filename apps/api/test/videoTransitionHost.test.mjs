@@ -466,6 +466,74 @@ test("MIG-0603: manifest receipt metadata is captured once and failed text relea
   }
 });
 
+test("MIG-0603: actual manifest UTF-8 bytes remain bounded even with understated size", async () => {
+  const manifest = { schema_version: 1, revision: 1, generated_at: 1, entities: [] };
+  const limit = 1024 * 1024;
+  const base = JSON.stringify({ ...manifest, padding: "" });
+  for (const char of ["a", "é", "界", "😀"]) {
+    for (const delta of [-1, 0, 1]) {
+      const available = limit + delta - Buffer.byteLength(base);
+      const padding = char.repeat(Math.floor(available / Buffer.byteLength(char))) +
+        "a".repeat(available % Buffer.byteLength(char));
+      const text = JSON.stringify({ ...manifest, padding });
+      assert.equal(Buffer.byteLength(text), limit + delta);
+      for (const mode of ["read", "create", "match"]) {
+        let gets = 0, puts = 0, texts = 0, cancels = 0, mutations = 0;
+        let settle;
+        const pending = new Promise(resolve => { settle = resolve; });
+        const bucket = {
+          async get() {
+            gets++;
+            return { etag: "live", size: 1, body: { cancel() { cancels++; return pending; } },
+              async text() { texts++; return text; } };
+          },
+          async put(_key, _body, opts) {
+            puts++;
+            if (delta > 0 || puts === 1) {
+              if (mode === "create") assert.equal(opts.onlyIf.get("If-None-Match"), "*");
+              if (mode === "match") assert.deepEqual(opts.onlyIf, { etagMatches: "prior" });
+              return null;
+            }
+            assert.deepEqual(opts.onlyIf, { etagMatches: "live" });
+            return { etag: "next" };
+          },
+        };
+        const host = createVideoVisibilityTransitionHost({ env: { BUCKET: bucket } });
+        let timer;
+        try {
+          const op = mode === "read" ? host.manifest.read() : host.manifest.write(manifest, {
+            ifMatchEtag: mode === "create" ? null : "prior",
+            mutateOnConflict: latest => { mutations++; assert.deepEqual(latest, manifest); return latest; },
+          });
+          const bounded = Promise.race([op, new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("cleanup_wait")), 5000);
+          })]);
+          if (delta > 0) {
+            await assert.rejects(bounded, { message: "public_visibility_manifest_too_large" });
+            assert.equal(gets, mode === "read" ? 1 : 3);
+            assert.equal(puts, mode === "read" ? 0 : 3);
+            assert.equal(cancels, gets);
+            assert.equal(mutations, 0, "oversized conflict receipt must never reach the mutator");
+          } else {
+            const result = await bounded;
+            if (mode === "read") assert.deepEqual(result, { manifest, etag: "live" });
+            assert.equal(gets, 1);
+            assert.equal(puts, mode === "read" ? 0 : 2);
+            assert.equal(cancels, 0);
+            assert.equal(mutations, mode === "read" ? 0 : 1);
+          }
+          assert.equal(texts, gets);
+        } finally { clearTimeout(timer); settle(); }
+      }
+    }
+  }
+  // Missing size continues to use the shared reader's actual-byte fallback.
+  const host = createVideoVisibilityTransitionHost({ env: { BUCKET: { get: async () => ({
+    etag: "live", text: async () => base + " ".repeat(limit),
+  }) } } });
+  await assert.rejects(host.manifest.read(), { message: "public_visibility_manifest_too_large" });
+});
+
 test("MIG-0603: invalid explicit match ETags fail before any provider call", async () => {
   const manifest = { schema_version: 1, revision: 1, generated_at: 1, entities: [] };
   let puts = 0, gets = 0;
