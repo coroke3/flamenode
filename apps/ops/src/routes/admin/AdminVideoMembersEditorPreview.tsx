@@ -62,24 +62,29 @@ export function bindPreviewSaveFormData(
     const ids = formData.getAll("video_id");
     const flags = formData.getAll("is_collab");
     const members = formData.getAll("members_json");
+    // Match the standalone HTTP adapter's bounded collection admission.
+    // Reject wrong shapes/counts before private indexed access or iteration.
+    if (!Array.isArray(ids) || !Array.isArray(flags) || !Array.isArray(members)) return null;
+    const idCount = ids.length;
+    const flagCount = flags.length;
+    const memberCount = members.length;
+    if (idCount !== 1 || (flagCount !== 1 && flagCount !== 2) || memberCount !== 1) return null;
+    // Bind each admitted value once, including only the present checkbox.
+    const sourceId: unknown = ids[0];
+    const firstFlag: unknown = flags[0];
+    const secondFlag: unknown = flagCount === 2 ? flags[1] : undefined;
+    const memberJson: unknown = members[0];
     let unexpectedField = false;
     formData.forEach((_, key) => {
       if (key !== "video_id" && key !== "is_collab" && key !== "members_json") {
         unexpectedField = true;
       }
     });
-    // A mock/legacy FormData.getAll can supply a getter-backed collection.
-    // The checked video, flag and members values must be exactly the values
-    // forwarded to the injected save port; never reread an array index.
-    const sourceId: unknown = ids[0];
-    const firstFlag: unknown = flags[0];
-    const secondFlag: unknown = flags[1];
-    const memberJson: unknown = members[0];
-    const off = flags.length === 1 && firstFlag === "false";
-    const on = flags.length === 2 && firstFlag === "false" && secondFlag === "true";
-    if (unexpectedField || ids.length !== 1 || sourceId !== expectedVideoId ||
-        members.length !== 1 || typeof memberJson !== "string" ||
-        !(on || (off && memberJson === "[]"))) return null;
+    const off = flagCount === 1 && firstFlag === "false";
+    const on = flagCount === 2 && firstFlag === "false" && secondFlag === "true";
+    if (unexpectedField || ids.length !== idCount || flags.length !== flagCount ||
+        members.length !== memberCount || sourceId !== expectedVideoId ||
+        typeof memberJson !== "string" || !(on || (off && memberJson === "[]"))) return null;
     // A raw UTF-16 length below 256Ki does NOT ensure the exact nested JSON
     // wire envelope fits the provisional SA-085 Hono byte ceiling. Check
     // both limits BEFORE JSON.parse and BEFORE invoking an injected save port,
@@ -145,7 +150,7 @@ export function bindPreviewPermissionInput(
     // Never trust an injected array's iterator; inspect only its bounded
     // indexed rows and never forward row objects or accessors to the port.
     const count = sourceIntents.length;
-    if (count < 1 || count > MAX_COLLABORATOR_PERMISSION_BATCH) return null;
+    if (!Number.isSafeInteger(count) || count < 1 || count > MAX_COLLABORATOR_PERMISSION_BATCH) return null;
     const intents: PermissionInput["intents"] = [];
     const seen = new Set<string>();
     for (let i = 0; i < count; i += 1) {
@@ -163,6 +168,8 @@ export function bindPreviewPermissionInput(
       seen.add(xid);
       intents.push({ x_user_id: xid, display_name: name, intent });
     }
+    // A changing collection is not a complete authorized intent batch.
+    if (sourceIntents.length !== count) return null;
     return {
       videoId: expectedVideoId,
       ...(mode ? { edit_privilege_mode: mode } : {}),

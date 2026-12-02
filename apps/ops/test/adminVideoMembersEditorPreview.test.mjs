@@ -480,3 +480,81 @@ test("MIG-0730 U02dk: legal multibyte member JSON that exceeds the wire budget i
   assert.equal(bindPreviewSaveFormData(form, "v1")?.get("members_json"), small,
     "valid canonical small input still passes unchanged");
 });
+
+test("MIG-0730 U02: preview permission collection must have a stable bounded integer count", () => {
+  const input = intents => ({ videoId: "v1", notify: true, intents });
+  const row = { x_user_id: "alice", display_name: "Alice", intent: "on" };
+  for (const count of [NaN, Infinity, -Infinity, -1, 0, 0.5, 1.5, "1", null, undefined, 101, Number.MAX_SAFE_INTEGER]) {
+    let reads = 0;
+    const rows = new Proxy([row], { get(target, key, receiver) {
+      if (key === "length") return count;
+      if (key === "0") reads++;
+      return Reflect.get(target, key, receiver);
+    } });
+    assert.equal(bindPreviewPermissionInput(input(rows), "v1"), null);
+    assert.equal(reads, 0);
+  }
+  for (const changed of [0, 2, 101, NaN, "1"]) {
+    let lengthReads = 0;
+    const rows = new Proxy([row], { get(target, key, receiver) {
+      if (key === "length") return ++lengthReads === 1 ? 1 : changed;
+      return Reflect.get(target, key, receiver);
+    } });
+    assert.equal(bindPreviewPermissionInput(input(rows), "v1"), null);
+    assert.equal(lengthReads, 2);
+  }
+  for (const n of [1, 2, 99, 100]) {
+    const rows = Array.from({ length: n }, (_, i) => ({ ...row, x_user_id: "alice_" + i }));
+    assert.deepEqual(bindPreviewPermissionInput(input(rows), "v1"), input(rows));
+  }
+});
+
+test("MIG-0730 U02: preview save admits only stable bounded FormData collections", () => {
+  const base = () => ({ video_id: ["v1"], is_collab: ["false"], members_json: ["[]"] });
+  const bind = (collections, forEach = () => {}) =>
+    bindPreviewSaveFormData({ getAll: key => collections[key], forEach }, "v1");
+  for (const field of ["video_id", "is_collab", "members_json"]) {
+    for (const bad of [null, undefined, {}, { 0: base()[field][0], length: 1 }]) {
+      let iterated = 0;
+      assert.equal(bind({ ...base(), [field]: bad }, () => iterated++), null);
+      assert.equal(iterated, 0);
+    }
+    for (const count of [0, 3, 1.5, "1", NaN, Infinity]) {
+      let reads = 0, iterated = 0;
+      const collections = base();
+      collections[field] = new Proxy(collections[field], { get(target, key, receiver) {
+        if (key === "length") return count;
+        if (key === "0" || key === "1") reads++;
+        return Reflect.get(target, key, receiver);
+      } });
+      assert.equal(bind(collections, () => iterated++), null);
+      assert.equal(reads, 0);
+      assert.equal(iterated, 0);
+    }
+    for (const changed of [0, 2, "1", NaN]) {
+      let reads = 0;
+      const collections = base();
+      collections[field] = new Proxy(collections[field], { get(target, key, receiver) {
+        if (key === "length") return ++reads === 1 ? 1 : changed;
+        return Reflect.get(target, key, receiver);
+      } });
+      assert.equal(bind(collections), null);
+      assert.equal(reads, 2);
+    }
+  }
+  let absentCheckboxReads = 0;
+  const off = base();
+  off.is_collab = new Proxy(off.is_collab, { get(target, key, receiver) {
+    if (key === "1") { absentCheckboxReads++; throw Error("absent checkbox"); }
+    return Reflect.get(target, key, receiver);
+  } });
+  assert.deepEqual([...bind(off).entries()], [
+    ["video_id", "v1"], ["is_collab", "false"], ["members_json", "[]"],
+  ]);
+  assert.equal(absentCheckboxReads, 0);
+  const on = base();
+  on.is_collab.push("true");
+  assert.deepEqual([...bind(on).entries()], [
+    ["video_id", "v1"], ["is_collab", "false"], ["is_collab", "true"], ["members_json", "[]"],
+  ]);
+});
