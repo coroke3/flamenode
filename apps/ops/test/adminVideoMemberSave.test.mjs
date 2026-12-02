@@ -27,6 +27,7 @@ test("MIG-0730 U02g: path-authoritative SA-085 PUT; literal checkbox order, no b
   assert.equal(calls[0].init.method, "PUT");
   assert.equal(calls[0].init.credentials, "same-origin");
   assert.equal(calls[0].init.cache, "no-store");
+  assert.equal(calls[0].init.redirect, "error");
   assert.deepEqual(calls[0].init.headers, {
     accept: "application/json", "content-type": "application/json",
   });
@@ -600,4 +601,37 @@ test("MIG-0730 U02dt: a non-401 body cannot forge the anonymous transport classi
   const success = await saveAdminVideoMembers("video-1", form(), async () =>
     reply({ ok: true, videoId: "video-1", reason: "unauthenticated" }));
   assert.deepEqual(success, { ok: true }, "untrusted extra success fields are not forwarded");
+});
+
+
+test("MIG-0730: redirected mutation is unknown, never acknowledged or retried; latch releases", async () => {
+  const call = fetchFn => saveAdminVideoMembers("video-1", form(), fetchFn);
+  for (const [status, redirected] of [[200,true],[401,true],[403,true],[302,false],[303,false],[307,false],[308,false]]) {
+    let calls=0, bodyReads=0;
+    const result=await call(async(path,init)=>{
+      calls++;
+      assert.equal(path, "/api/videos/video-1/members");
+      assert.equal(init.redirect,"error");
+      return {status,redirected,json:async()=>{
+        bodyReads++;
+        return {ok:true,videoId:"video-1",message:"PRIVATE_REDIRECT_CANARY"};
+      }};
+    });
+    assert.deepEqual(result,{ok:false,message:"保存結果を確認できませんでした。最新状態を再取得してください。"});
+    assert.equal(calls,1);
+    assert.equal(bodyReads,0);
+    assert.deepEqual(await call(async(_path,init)=>{
+      assert.equal(init.redirect,"error");
+      return reply({ok:true,videoId:"video-1"});
+    }),{ok:true},"an explicit later action may acquire the released latch");
+  }
+  let calls=0;
+  assert.deepEqual(await call(async(_path,init)=>{
+    calls++;
+    assert.equal(init.redirect,"error");
+    throw Error("redirect rejected");
+  }),{ok:false,message:"保存結果を確認できませんでした。最新状態を再取得してください。"});
+  assert.equal(calls,1);
+  assert.deepEqual(await call(async()=>reply({ok:false},401)),
+    {ok:false,reason:"unauthenticated",message:"再ログインが必要です。"});
 });

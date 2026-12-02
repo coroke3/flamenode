@@ -140,6 +140,8 @@ export async function saveAdminVideoMembers(
         method: "PUT",
         credentials: "same-origin",
         cache: "no-store",
+        // A 307/308 may replay the mutation at another destination. Never follow.
+        redirect: "error",
         headers: { accept: "application/json", "content-type": "application/json" },
         body: parsed.body,
       },
@@ -149,6 +151,11 @@ export async function saveAdminVideoMembers(
     // Keep this candidate's existing ok/message port shape; the real host
     // will map the explicit reason to its current-authority navigation.
     const status = response.status;
+    // A legacy/injected fetch port can ignore redirect:error. A followed
+    // response is not an authoritative receipt, including a followed 401.
+    if (response.redirected || (status >= 300 && status < 400)) {
+      return { ok: false, message: UNVERIFIED };
+    }
     if (status === 401) {
       return { ok: false, reason: "unauthenticated", message: ANONYMOUS };
     }

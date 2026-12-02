@@ -123,6 +123,8 @@ export async function applyAdminVideoMemberPermissionBatch(
         method: "POST",
         credentials: "same-origin",
         cache: "no-store",
+        // A 307/308 may replay the mutation at another destination. Never follow.
+        redirect: "error",
         headers: { accept: "application/json", "content-type": "application/json" },
         body: JSON.stringify(parsed.body),
       },
@@ -132,6 +134,11 @@ export async function applyAdminVideoMemberPermissionBatch(
     // D-17-3: HTTP 401 takes precedence over any body, including a forged
     // success receipt. Only the eventual current-authority host may redirect.
     const status = response.status;
+    // A legacy/injected fetch port can ignore redirect:error. A followed
+    // response is not an authoritative receipt, including a followed 401.
+    if (response.redirected || (status >= 300 && status < 400)) {
+      return { ok: false, message: FAILURE };
+    }
     if (status === 401) {
       return { ok: false, reason: "unauthenticated", message: ANONYMOUS };
     }
