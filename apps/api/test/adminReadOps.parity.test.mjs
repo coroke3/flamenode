@@ -3494,6 +3494,56 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.match(byId.banned_user_videos.note, /検査自体の実行に失敗/);
     assert.equal(byId.access_token_not_null.count, 1);
     assert.doesNotMatch(failed.text, /secret-internal/);
+
+    // Missing groups are not proof of zero findings. Use actual SQLite
+    // results and corrupt just one grouped response at the D1 boundary.
+    const corruptions = [
+      rows => [],
+      rows => rows.filter(row => row.check_id !== "banned_user_videos"),
+      rows => rows.filter(row => row.check_id !== "orphan_approved_xid"),
+      rows => [...rows, { ...rows[0] }],
+      rows => rows.map((row, i) => i === 0 ? { ...row, total_count: -1 } : row),
+      rows => rows.map((row, i) => i === 0 ? { ...row, total_count: "1" } : row),
+      rows => rows.map((row, i) => i === 0 ? { ...row, total_count: 100 } : row),
+      rows => rows.map((row, i) => i === 0 ? { ...row, check_id: "foreign" } : row),
+      rows => rows.map((row, i) => i === 0 ? { ...row, a: null, total_count: 1 } : row),
+      rows => rows.map((row, i) => i === 0 ? Object.create(row) : row),
+      rows => { const result = rows.slice(); delete result[0]; return result; },
+      rows => rows.map((row, i) => i === 0 ? Object.defineProperty({ ...row }, "total_count", {
+        get() { throw new Error("private receipt getter"); },
+      }) : row),
+    ];
+    for (const corrupt of corruptions) {
+      const faulty = createD1(sqlite);
+      const prepareFaulty = faulty.prepare;
+      faulty.prepare = (sql) => {
+        const statement = prepareFaulty(sql);
+        if (!sql.includes("'banned_user_videos'")) return statement;
+        return {
+          ...statement,
+          async all() {
+            const result = await statement.all();
+            return { ...result, results: corrupt(result.results) };
+          },
+        };
+      };
+      const receipt = await call("/api/admin-read/ops/security?run=1", ADMIN, { d1: faulty });
+      assert.equal(receipt.status, 200);
+      assert.equal(receipt.headers.get("cache-control"), "private, no-store");
+      assert.equal(receipt.stats.statements, 3);
+      assert.equal(receipt.stats.writes, 0);
+      const checks = Object.fromEntries(receipt.body.results.map(row => [row.id, row]));
+      for (const id of ["banned_user_videos", "tos_not_accepted_user_videos", "banned_user_chapters", "orphan_approved_xid"]) {
+        assert.equal(checks[id].status, "warn");
+        assert.equal(checks[id].count, 1);
+        assert.deepEqual(checks[id].samples, []);
+        assert.match(checks[id].note, /検査自体の実行に失敗/);
+      }
+      for (const id of ["access_token_not_null", "rejected_xid_active", "unapproved_creator_videos"]) {
+        assert.deepEqual(checks[id], ref.find(row => row.id === id));
+      }
+      assert.doesNotMatch(receipt.text, /private receipt getter|super-secret-token-value/);
+    }
   });
 
   test("T02 workers monitoring equals CURRENT loadWorkerMonitoring (7 D1 statements -> 2, KV failures)", async () => {

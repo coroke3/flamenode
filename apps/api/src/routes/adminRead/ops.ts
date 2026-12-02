@@ -930,10 +930,75 @@ const SECURITY_SELECTS: Record<Exclude<SecurityCheckId, "custom_page_dangerous_h
     "AND NOT EXISTS (SELECT 1 FROM x_user_account_links link WHERE link.x_user_id = x_users.id) LIMIT 10)",
 };
 
-function securityResult(id: SecurityCheckId, rows: Array<{ total_count: number | null; a: string | null; b: string | null }>): SecurityResult {
-  const count = Number(rows[0]?.total_count ?? 0);
+type DynamicSecurityCheckId = keyof typeof SECURITY_SELECTS;
+type SecurityReceiptRow = { check_id: DynamicSecurityCheckId; total_count: number; a: string | null; b: string | null };
+
+/** The bounded sample SELECTs keep their existing predicates and LIMITs.
+ * Materialize them once and add a zero-count sentinel only for a missing
+ * group, so an empty provider receipt cannot masquerade as healthy.
+ * The token aggregate already returns exactly one row on valid execution.
+ */
+function securityGroupQuery(group: readonly DynamicSecurityCheckId[]): string {
+  const catalog = group.map(id => "('" + id + "')").join(", ");
+  return "WITH selected AS MATERIALIZED (" + group.map(id => SECURITY_SELECTS[id]).join(" UNION ALL ") +
+    "), checks(check_id) AS (VALUES " + catalog + ") " +
+    "SELECT check_id, total_count, a, b FROM selected UNION ALL " +
+    "SELECT checks.check_id, 0, NULL, NULL FROM checks " +
+    "WHERE NOT EXISTS (SELECT 1 FROM selected WHERE selected.check_id = checks.check_id)";
+}
+
+function validateSecurityGroup(raw: unknown, group: readonly DynamicSecurityCheckId[]): Map<string, SecurityReceiptRow[]> | null {
+  try {
+    if (!Array.isArray(raw)) return null;
+    const length = Object.getOwnPropertyDescriptor(raw, "length")?.value;
+    const cap = group.reduce((n, id) => n + (id === "access_token_not_null" ? 1 : 10), 0);
+    if (!Number.isSafeInteger(length) || length < group.length || length > cap) return null;
+    const result = new Map<string, SecurityReceiptRow[]>();
+    for (let index = 0; index < length; index++) {
+      const slot = Object.getOwnPropertyDescriptor(raw, String(index));
+      if (!slot || !("value" in slot)) return null;
+      const row = slot.value;
+      if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+      const read = (key: string): unknown => {
+        const field = Object.getOwnPropertyDescriptor(row, key);
+        if (!field || !("value" in field)) throw new Error("invalid_security_receipt");
+        return field.value;
+      };
+      const id = read("check_id");
+      const count = read("total_count");
+      const a = read("a"), b = read("b");
+      if (typeof id !== "string" || !group.some(key => key === id) ||
+          typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return null;
+      if (id === "access_token_not_null" || count === 0) {
+        if (a !== null || b !== null) return null;
+      } else if (typeof a !== "string" ||
+                 (id === "orphan_approved_xid" ? b !== null : typeof b !== "string")) {
+        return null;
+      }
+      const rows = result.get(id) ?? [];
+      rows.push({ check_id: id, total_count: count, a, b } as SecurityReceiptRow);
+      result.set(id, rows);
+    }
+    for (const id of group) {
+      const rows = result.get(id);
+      if (!rows) return null;
+      const count = rows[0].total_count;
+      const expected = id === "access_token_not_null" ? 1 : Math.max(1, Math.min(10, count));
+      if (rows.length !== expected || rows.some(row => row.total_count !== count)) return null;
+      if (id !== "access_token_not_null" && count > 0 &&
+          new Set(rows.map(row => row.a)).size !== rows.length) return null;
+    }
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+function securityResult(id: SecurityCheckId, rows: SecurityReceiptRow[]): SecurityResult {
+  const count = rows[0].total_count;
   const label = SECURITY_LABELS[id];
-  const sample = (fn: (r: { a: string | null; b: string | null }) => string) => rows.slice(0, 5).map(fn);
+  const sample = (fn: (r: { a: string | null; b: string | null }) => string) =>
+    count === 0 ? [] : rows.slice(0, 5).map(fn);
   switch (id) {
     case "access_token_not_null":
       return {
@@ -994,10 +1059,11 @@ adminOpsRoutes.get("/security", async (c) => {
   const byId = new Map<string, SecurityResult>();
   for (const group of groups) {
     try {
-      const { results } = await c.env.DB.prepare(group.map((id) => SECURITY_SELECTS[id]).join(" UNION ALL "))
-        .all<{ check_id: string; total_count: number | null; a: string | null; b: string | null }>();
+      const { results } = await c.env.DB.prepare(securityGroupQuery(group)).all();
+      const receipt = validateSecurityGroup(results, group);
+      if (!receipt) throw new Error("invalid_security_group_receipt");
       for (const id of group) {
-        byId.set(id, securityResult(id, results.filter((row) => row.check_id === id)));
+        byId.set(id, securityResult(id, receipt.get(id)!));
       }
     } catch {
       console.error("[adminRead] security check group failed");
