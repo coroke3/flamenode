@@ -90,6 +90,7 @@ export function buildFreeVideoCustomAnswerInsertPlan(
   // text limits or selected-option checks. Replay also rejects malformed,
   // noncanonical checkbox JSON and stale/out-of-order draft snapshots.
   const form = new FormData();
+  let replayImpossible = false;
   for (const draft of drafts) {
     const key = `custom_answer:${eventId}:${draft.question_key}`;
     if (draft.answer_text !== null) {
@@ -107,9 +108,20 @@ export function buildFreeVideoCustomAnswerInsertPlan(
           JSON.stringify(selections) !== draft.answer_json) {
         throw new Error("video_custom_answer_draft_invalid");
       }
+      // Even canonical JSON cannot be a valid replay when the selected
+      // array exceeds the question's distinct normalized options, or when
+      // the question is scalar. Avoid appending an arbitrarily long invalid
+      // array. Still validate every later draft's JSON shape/canonical form
+      // before reporting a policy mismatch, preserving error precedence.
+      const question = known.get(draft.question_id)!;
+      if (question.type !== "checkbox" || selections.length > question.options.length) {
+        replayImpossible = true;
+        continue;
+      }
       for (const selection of selections as string[]) form.append(key, selection);
     }
   }
+  if (replayImpossible) throw new Error("video_custom_answer_draft_policy_invalid");
   const replay = validateSubmissionCustomAnswers(form, questions);
   if (!replay.ok || replay.drafts.length !== drafts.length ||
       replay.drafts.some((answer, i) => (

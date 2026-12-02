@@ -133,6 +133,42 @@ test("MIG-0651 custom-answer plan: a caller cannot bypass required, options, len
   assert.equal(recorded.inserted, null, "invalid input creates no mutation statement");
 });
 
+test("MIG-0651 custom-answer plan: impossible checkbox replay preserves malformed-draft precedence", () => {
+  const { db, recorded } = fixture();
+  const options = Array.from({ length: 50 }, (_, i) => "option-" + i);
+  const multi = question("multi", { type: "checkbox", options_json: JSON.stringify(options), sort_order: 0 });
+  const later = question("later", { type: "checkbox", options_json: '["X"]', sort_order: 1 });
+  const scalar = question("scalar", { sort_order: 2 });
+  const qs = sorted(multi, later, scalar);
+  const checkbox = (values, q = "multi") => ({
+    ...draft(q), answer_text: null, answer_json: JSON.stringify(values),
+  });
+  for (const values of [Array(10000).fill(options[0]), [...options, options[0]], [...options, "foreign"]]) {
+    const invalid = checkbox(values);
+    assert.throws(() => buildFreeVideoCustomAnswerInsertPlan(db, {
+      ...args, questions: qs, drafts: [invalid],
+    }), /video_custom_answer_draft_policy_invalid/);
+    // A malformed later JSON draft was rejected before replay in CURRENT.
+    for (const answer_json of ["{invalid", '["X",3]', '[ "X" ]', "[]"]) {
+      assert.throws(() => buildFreeVideoCustomAnswerInsertPlan(db, {
+        ...args, questions: qs, drafts: [invalid, { ...checkbox(["X"], "later"), answer_json }],
+      }), /video_custom_answer_draft_invalid$/);
+    }
+  }
+  assert.throws(() => buildFreeVideoCustomAnswerInsertPlan(db, {
+    ...args, questions: qs, drafts: [checkbox(["option-0"], "scalar")],
+  }), /video_custom_answer_draft_policy_invalid/);
+  assert.equal(recorded.run.length, 0);
+  assert.equal(recorded.inserted, null);
+  const valid = checkbox(options);
+  const plan = buildFreeVideoCustomAnswerInsertPlan(db, {
+    ...args, questions: qs, drafts: [valid, checkbox(["X"], "later")],
+  });
+  assert.deepEqual(plan.expectedChanges, [null, 2]);
+  assert.equal(recorded.inserted[0].answer_json, valid.answer_json);
+  assert.equal(recorded.inserted[1].answer_json, '["X"]');
+});
+
 test("MIG-0651 custom-answer plan: reject mismatched normalized options; allow legacy type fallback", () => {
   const { db } = fixture();
   const select = question("q-select", { type: "select", options_json: '["A","B"]' });
