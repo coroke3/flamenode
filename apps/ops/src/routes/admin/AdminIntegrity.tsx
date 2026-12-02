@@ -82,6 +82,18 @@ export function integrityDirectIssueHref(
   }
 }
 
+// The current main router has the protected Manage event overview, but not
+// the Admin video or audit detail routes. Stage only the two producer checks
+// whose issue ID is exactly the event ID; the other destinations stay deferred.
+function integrityPreviewEventHref(
+  checkId: string,
+  issue: { id: string; adminHref?: string },
+): string | undefined {
+  if (checkId !== "events_invalid_visibility_status" &&
+      checkId !== "events_public_api_non_public") return undefined;
+  return integrityDirectIssueHref(checkId, issue);
+}
+
 /** Presentation-only subset of the pinned MIG-0626 result, not a runtime DTO schema. */
 type IntegrityPresentationRow = {
   id: string;
@@ -90,7 +102,7 @@ type IntegrityPresentationRow = {
   severity: "danger" | "warning" | "info";
   description: string;
   count: number;
-  issues: readonly { id: string; title: string; description: string }[];
+  issues: readonly { id: string; title: string; description: string; adminHref?: string }[];
   moreCount: number;
   recommendation: string;
   sqlPreview?: string;
@@ -154,12 +166,17 @@ export function IntegrityResultsPreview({ results }: {
           </header>
           {result.count === 0 ? <p role="status" style={{ margin: 0, padding: "10px 12px", background: "var(--accent-success-soft, #dcfce7)", color: "var(--accent-success, #166534)", borderRadius: "var(--radius-sm)", fontWeight: 700 }}>問題なし</p> :
             <div style={{ display: "grid", gap: 8, padding: 10, border: "1px solid var(--border-subtle)", borderRadius: "var(--radius-sm)", background: "var(--bg-elevated)", overflowWrap: "anywhere" }}>
-              {result.issues.map((issue, index) => <div key={`${index}:${issue.id}`} style={{ display: "grid", gap: 4, paddingBottom: 8, borderBottom: "1px solid var(--border-subtle)" }}>
-                <strong style={{ fontSize: 13 }}>{issue.title || issue.id}</strong>
-                <span className="fn-muted" style={{ fontFamily: "monospace", fontSize: 11 }}>{issue.id}</span>
-                <p style={{ margin: 0, fontSize: 12 }}>{issue.description}</p>
-                {/* Navigation stays deferred until the accepted producer and router are re-pinned. */}
-              </div>)}
+              {result.issues.map((issue, index) => {
+                const href = integrityPreviewEventHref(result.id, issue);
+                return <div key={`${index}:${issue.id}`} style={{ display: "grid", gap: 4, paddingBottom: 8, borderBottom: "1px solid var(--border-subtle)" }}>
+                  <strong style={{ fontSize: 13 }}>{issue.title || issue.id}</strong>
+                  <span className="fn-muted" style={{ fontFamily: "monospace", fontSize: 11 }}>{issue.id}</span>
+                  <p style={{ margin: 0, fontSize: 12 }}>{issue.description}</p>
+                  {href && <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <OpsLink href={href} className="fn-btn fn-btn-ghost fn-btn-sm">管理画面</OpsLink>
+                  </div>}
+                </div>;
+              })}
               {result.moreCount > 0 && <p className="fn-muted" style={{ margin: 0, fontSize: 12 }}>他 {result.moreCount} 件あります。表示は最大{result.id === "slots_duplicate_start_time" ? 5 : 50}件です。</p>}
             </div>}
           <section style={{ display: "grid", gap: 6, fontSize: 12, lineHeight: 1.65, overflowWrap: "anywhere" }}>

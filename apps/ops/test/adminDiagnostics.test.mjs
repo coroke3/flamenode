@@ -2483,6 +2483,63 @@ test("MIG-0736 U03b staged integrity cards retain read-only evidence and exact b
   } finally { invalid.window.close(); }
 });
 
+test("MIG-0736 U03b staged integrity cards link only the current protected event overview", () => {
+  // Pinned main router: /manage -> events/:id -> ManageEventOverviewRoute.
+  // All video/audit and related-row links remain deferred even if a producer
+  // supplied a plausible URL. No actual Ops route is registered by this test.
+  const routes = [{ path: "/manage", children: [
+    { path: "events/:id", id: "overview" },
+    { path: "events/:id/staff", id: "staff" },
+  ] }];
+  const prefix = "/manage/events/";
+  const ids = ["event-1", "日本語", "a/b", "a?b", "a#b", "a%3Fb", "new", "templates"];
+  const valid = ids.map(id => ({ id, adminHref: prefix + encodeURIComponent(id) }));
+  const invalid = [
+    { id: "wrong-event", adminHref: prefix + "other" },
+    { id: "staff-target", adminHref: prefix + "staff-target/staff" },
+    { id: "external", adminHref: "https://example.invalid/manage/events/external" },
+    { id: "raw-slash/a", adminHref: prefix + "raw-slash/a" },
+    { id: "literal%2F", adminHref: prefix + "literal%252F" },
+    { id: "..", adminHref: prefix + ".." },
+    { id: "query-target", adminHref: prefix + "query-target?run=1" },
+    { id: "fragment-target", adminHref: prefix + "fragment-target#fragment" },
+    { id: "script-target", adminHref: "javascript:alert(1)" },
+    { id: "missing-target" },
+  ];
+  const issues = [...valid, ...invalid].map(issue => ({
+    ...issue, title: "issue:" + issue.id, description: "read-only evidence",
+  }));
+  const eventChecks = ["events_invalid_visibility_status", "events_public_api_non_public"];
+  const deferredChecks = ["videos_creator_x_missing", "audit_events_orphan", "slots_orphan_video",
+    "staff_missing_subject_ids", "video_events_duplicate"];
+  const rows = [...eventChecks, ...deferredChecks].map(id => ({
+    id, title: id, area: "events", severity: "danger", description: "description",
+    recommendation: "recommendation", count: issues.length, issues, moreCount: 0,
+  }));
+  const dom = new JSDOM(render(h(IntegrityResultsPreview, { results: rows }), "/admin/health/integrity?run=1"));
+  try {
+    const cards = [...dom.window.document.querySelectorAll('[aria-label="診断詳細"] article')];
+    assert.equal(cards.length, rows.length);
+    for (const [index, card] of cards.entries()) {
+      assert.equal(card.querySelectorAll("span.fn-muted").length, issues.length);
+      for (const issue of issues) assert.ok(card.textContent.includes("issue:" + issue.id));
+      const links = [...card.querySelectorAll("a")];
+      if (index >= eventChecks.length) {
+        assert.equal(links.length, 0, rows[index].id);
+        continue;
+      }
+      assert.deepEqual(links.map(link => link.getAttribute("href")), valid.map(issue => issue.adminHref));
+      for (const [i, link] of links.entries()) {
+        assert.equal(link.textContent, "管理画面");
+        const match = matchRoutes(routes, link.getAttribute("href"))?.at(-1);
+        assert.equal(match?.route.id, "overview");
+        assert.equal(match?.params.id, valid[i].id);
+      }
+    }
+    assert.equal(dom.window.document.querySelectorAll("button, form, script, iframe").length, 0);
+  } finally { dom.window.close(); }
+});
+
 test("MIG-0736 U03b staged integrity destinations bind only direct producer identities", () => {
   const groups = {
     "/admin/videos/": ["videos_primary_event_missing_event", "videos_primary_event_not_in_video_events",
