@@ -201,3 +201,67 @@ test("RH-002 U02 preflight indexes preserve per-video answers, owner checks and 
     return true;
   });
 });
+
+
+test("RH-002 U02 preflight indexed answer lookup preserves first-row audit decisions", async () => {
+  const incoming = plan();
+  incoming.events.push({ id: "e" });
+  incoming.videos.push({ id: "v", primary_event_id: "e" });
+  incoming.eventStaff.push({ event_id: "e", permission_preset: "owner" });
+  incoming.videoFieldDecisions.push({ action: "custom_question", source_key: "notes", question_label: "Notes" });
+  incoming.eventCustomQuestions.push({ id: "q", event_id: "e",
+    question_key: "legacy_import_notes", source_key: "notes", label: "Notes",
+    type: "textarea", required: 0, options_json: null, placeholder: null,
+    max_length: 1000, is_active: 1, visibility: "review" });
+  incoming.videoEvents.push({ video_id: "v", event_id: "e" });
+  incoming.videoCustomAnswers.push({ video_id: "v", event_id: "e", question_id: "q",
+    question_key: "legacy_import_notes", answer_text: "new", answer_json: null });
+  const row = (answer_text, updated_at) => ({
+    video_id: "v", event_id: "e", question_id: "q", answer_text, answer_json: null,
+    created_at: 1, updated_at,
+  });
+  // Synthetic anomalous receipts intentionally repeat a key that the real
+  // database normally constrains. Preserve CURRENT's first-match audit
+  // decision rather than silently substituting the last duplicate.
+  const first = row("new", 2);
+  const later = row("old", 3);
+  const makeDb = (answers, auditRows = []) => {
+    const receipts = [[], [{ id: "v", submittedBy: "system_legacy_import", youtubeVideoId: null }],
+      [], [], answers, auditRows];
+    let reads = 0;
+    return {
+      get reads() { return reads; },
+      select() {
+        assert.ok(reads < receipts.length, "unexpected extra read");
+        const rows = receipts[reads++];
+        return { from() { return { where() {
+          const result = Promise.resolve(rows);
+          result.limit = () => Promise.resolve(rows);
+          return result;
+        } }; } };
+      },
+    };
+  };
+  const unchanged = makeDb([first, later]);
+  assert.deepEqual(await preflightLegacyImportPlan(unchanged, structuredClone(incoming), "replace_imported"),
+    { existingEventIds: [], existingVideoIds: ["v"] });
+  assert.equal(unchanged.reads, 5, "first matching row needs no audit read");
+  const missingProof = makeDb([later, first]);
+  await assert.rejects(preflightLegacyImportPlan(missingProof, structuredClone(incoming), "replace_imported"),
+    /カスタム質問回答 v:e:q の最新状態を旧形式インポート由来と確認できない/);
+  assert.equal(missingProof.reads, 6, "changed first matching row requires proof");
+  const matchingProof = makeDb([later, first], [{
+    targetId: "v:e:q", context: "legacy_import:custom-answer",
+    afterJson: JSON.stringify(later), createdAt: 10,
+  }]);
+  assert.deepEqual(await preflightLegacyImportPlan(matchingProof, structuredClone(incoming), "replace_imported"),
+    { existingEventIds: [], existingVideoIds: ["v"] });
+  assert.equal(matchingProof.reads, 6);
+  const wrongProof = makeDb([later, first], [{
+    targetId: "v:e:q", context: "legacy_import:custom-answer",
+    afterJson: JSON.stringify(first), createdAt: 10,
+  }]);
+  await assert.rejects(preflightLegacyImportPlan(wrongProof, structuredClone(incoming), "replace_imported"),
+    /カスタム質問回答 v:e:q の最新状態を旧形式インポート由来と確認できない/);
+  assert.equal(wrongProof.reads, 6);
+});

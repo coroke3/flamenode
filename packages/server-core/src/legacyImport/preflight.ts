@@ -472,22 +472,25 @@ export async function preflightLegacyImportPlan(
       errors.push(`未作成の作品 ${videoId} にカスタム質問回答が存在します。`);
     }
 
-    const nextRows = new Map(
-      currentRows.map((answer) => [
-        answerKey(answer.video_id, answer.event_id, answer.question_id),
-        {
-          event_id: answer.event_id,
-          question_id: answer.question_id,
-          answer_text: answer.answer_text,
-          answer_json: answer.answer_json,
-        },
-      ]),
-    );
+    // CURRENT's find() takes the first existing row for audit decisions,
+    // while its nextRows Map takes the last value for the same key. Keep
+    // these two semantics distinct, including anomalous duplicate receipts.
+    const firstRowsByKey = new Map<string, ExistingAnswer>();
+    const nextRows = new Map<string, Pick<ExistingAnswer,
+      "event_id" | "question_id" | "answer_text" | "answer_json">>();
+    for (const answer of currentRows) {
+      const key = answerKey(answer.video_id, answer.event_id, answer.question_id);
+      if (!firstRowsByKey.has(key)) firstRowsByKey.set(key, answer);
+      nextRows.set(key, {
+        event_id: answer.event_id,
+        question_id: answer.question_id,
+        answer_text: answer.answer_text,
+        answer_json: answer.answer_json,
+      });
+    }
     for (const planned of plannedAnswersByVideo.get(videoId) ?? []) {
       const key = answerKey(planned.video_id, planned.event_id, planned.question_id);
-      const current = currentRows.find(
-        (answer) => answerKey(answer.video_id, answer.event_id, answer.question_id) === key,
-      );
+      const current = firstRowsByKey.get(key);
       if (current && (!existingVideos.has(videoId) || strategy !== "replace_imported")) {
         errors.push(`カスタム質問回答 ${key} は既に存在するため作成できません。`);
       } else if (
