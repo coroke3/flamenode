@@ -2198,6 +2198,52 @@ test("U03a SA-088: stage/general question policy changes fail the same audited b
       assert.deepEqual(resolved.targetEventIds, selection.targetEventIds);
       assert.deepEqual(resolved.videoEvent, videoEvent);
 
+      // SQLite JSON1 can represent REAL Infinity as an overflowing JSON
+      // number. Preserve strict decoder semantics across the fused receipt's
+      // intermediate serialization, including nullable fields.
+      const infinities = JSON.parse(w.sqlite.prepare(
+        "SELECT json_array(1e999,-1e999) AS value").get().value);
+      assert.deepEqual(infinities, [Infinity, -Infinity]);
+      const resolve = receipt => resolveSlotSubmissionCompleteReceipt(receipt, {
+        requestedEventIds: input.requestedEventIds, isAdmin: input.isAdmin,
+      });
+      for (const value of infinities) {
+        const badEvent = structuredClone(combined);
+        badEvent.video.eventRows.find(tuple => tuple[0] === "ev_closed")[3] = value;
+        assert.throws(() => resolve(badEvent), /slot_submission_event_policy_projection_invalid/);
+        const badGeneral = structuredClone(combined);
+        badGeneral.video.generalQuestionRows.push(["q-overflow-fixture", "ev_closed",
+          "general_fixture", "General", "text", 0, null, value, 0, "review", 100]);
+        assert.throws(() => resolve(badGeneral), /video_custom_question_projection_invalid/);
+        const badStage = structuredClone(combined);
+        badStage.video.stageQuestionRows.push(["q-stage-overflow-fixture", "ev_closed",
+          "stage_permission_fixture", "Stage", value, null, 0, 1, 0, 100]);
+        assert.throws(() => resolve(badStage), /slot_submission_stage_question_projection_invalid/);
+      }
+      const duplicate = structuredClone(combined);
+      duplicate.video.eventRows.push([...duplicate.video.eventRows.find(tuple => tuple[0] === "ev_closed")]);
+      assert.throws(() => resolve(duplicate), /slot_submission_event_policy_projection_invalid/);
+      const ignored = structuredClone(combined);
+      ignored.video.eventRows.push(["ev_never_selected", "Ignored", null, Infinity, null],
+        ["ev_never_selected", "Duplicate ignored", null, -Infinity, null]);
+      ignored.video.generalQuestionRows.push(["q-ignored", "ev_never_selected",
+        "general", "Ignored", "text", 0, null, Infinity, 0, "review", 100]);
+      ignored.video.stageQuestionRows.push(["q-stage-ignored", "ev_never_selected",
+        "stage_permission", "Ignored", -Infinity, null, 0, 1, 0, 100]);
+      assert.deepEqual(resolve(ignored), resolved, "unselected malformed tuples stay opaque");
+      const nullable = structuredClone(combined);
+      nullable.video.eventRows.find(tuple => tuple[0] === "ev_closed")[3] = null;
+      nullable.video.generalQuestionRows.push(["q-nullable-fixture", "ev_closed",
+        "general_fixture", "General", "text", 0, null, null, 0, "review", 100]);
+      nullable.video.stageQuestionRows.push(["q-stage-nullable-fixture", "ev_closed",
+        "stage_permission_fixture", "Stage", null, null, 0, 1, 0, 100]);
+      const nullableResolved = resolve(nullable);
+      assert.equal(nullableResolved.videoEvent.event.slot_part_gap_minutes, null);
+      assert.ok(JSON.parse(nullableResolved.videoEvent.generalQuestionPolicyJson)
+        .some(tuple => tuple[0] === "q-nullable-fixture" && tuple[7] === null));
+      assert.ok(nullableResolved.videoEvent.stageQuestions
+        .some(row => row.id === "q-stage-nullable-fixture" && row.description === null));
+
       // Empty YouTube input is CURRENT's null/no-probe case.
       const emptyYoutube = await readSlotSubmissionCompleteReceipt(db, {
         ...input, submittedYoutubeId: "",

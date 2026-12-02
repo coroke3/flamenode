@@ -1715,6 +1715,15 @@ export async function readSlotSubmissionCompleteReceipt(
   };
 }
 
+// JSON.parse accepts overflowing JSON numbers as Infinity. JSON.stringify
+// would turn them into null, bypassing the downstream nullable-field checks.
+// Validate only selected policy tuples, after CURRENT event selection.
+function assertFiniteSlotPolicyTuple(tuple: readonly unknown[], code: string): void {
+  if (tuple.some(value => typeof value === "number" && !Number.isFinite(value))) {
+    throw new Error(code);
+  }
+}
+
 /** Resolve the one-query candidate projections only after earlier CURRENT
  * denial/validation stages have been applied by the caller.
  */
@@ -1732,7 +1741,12 @@ export function resolveSlotSubmissionCompleteReceipt(
   const expected = new Set(ids);
   const eventById = new Map<string, unknown[]>();
   for (const tuple of receipt.video.eventRows) {
-    if (typeof tuple[0] === "string") eventById.set(tuple[0], tuple);
+    if (typeof tuple[0] !== "string" || !expected.has(tuple[0])) continue;
+    if (eventById.has(tuple[0])) {
+      throw new Error("slot_submission_event_policy_projection_invalid");
+    }
+    assertFiniteSlotPolicyTuple(tuple, "slot_submission_event_policy_projection_invalid");
+    eventById.set(tuple[0], tuple);
   }
   const eventTuples = ids.flatMap((id) => {
     const tuple = eventById.get(id);
@@ -1744,6 +1758,9 @@ export function resolveSlotSubmissionCompleteReceipt(
   const generalRows = receipt.video.generalQuestionRows.filter(
     (tuple) => typeof tuple[1] === "string" && expected.has(tuple[1]),
   );
+  for (const tuple of generalRows) {
+    assertFiniteSlotPolicyTuple(tuple, "video_custom_question_projection_invalid");
+  }
   const eventIndex = new Map(ids.map((id, index) => [id, index]));
   generalRows.sort((a, b) => {
     const aId = a[1] as string;
@@ -1767,6 +1784,9 @@ export function resolveSlotSubmissionCompleteReceipt(
   const stageRows = receipt.video.stageQuestionRows.filter(
     (tuple) => typeof tuple[1] === "string" && expected.has(tuple[1]),
   );
+  for (const tuple of stageRows) {
+    assertFiniteSlotPolicyTuple(tuple, "slot_submission_stage_question_projection_invalid");
+  }
   const stageQuestionPolicyJson = JSON.stringify(stageRows);
   const stageQuestions = decodeSlotSubmissionStageQuestionProjection(
     stageQuestionPolicyJson,
