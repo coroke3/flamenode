@@ -37,7 +37,8 @@ function validateReleaseRows(eventId: string, rows: readonly SlotLabelWriteRow[]
         row.event_id !== eventId || row.status !== "reserved" ||
         (row.reservation_group_id !== null && typeof row.reservation_group_id !== "string") ||
         typeof row.version !== "number" || !Number.isSafeInteger(row.version) ||
-        row.version < 0 || typeof row.updated_at !== "number" ||
+        row.version < 0 || row.version >= Number.MAX_SAFE_INTEGER ||
+        typeof row.updated_at !== "number" ||
         !Number.isSafeInteger(row.updated_at) ||
         (row.reserved_by_user_id !== null && typeof row.reserved_by_user_id !== "string") ||
         (row.x_user_id !== null && typeof row.x_user_id !== "string") ||

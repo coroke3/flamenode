@@ -279,3 +279,31 @@ test("SA-056/057: malformed selection rejects before SQL and mutation helper is 
   const index=await readFile(new URL("../src/routes/manage/index.ts",import.meta.url),"utf8");
   assert.doesNotMatch(index,/slotSubmittedDangerMutation/);
 });
+
+test("SA-056/057: unsafe successor rejects the complete group and video detach plan", () => {
+  for (const kind of ["force-release", "keep-reservation"]) {
+    for (const size of [1, 20]) {
+      for (const version of [Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER]) {
+        const rows = Array.from({ length: size }, (_, i) => slot("s" + i, {
+          sort_order: i, version: i === size - 1 ? version : 1,
+        }));
+        const { db } = fixture(rows);
+        try {
+          const before = db.prepare("SELECT * FROM slots ORDER BY id").all();
+          const videoBefore = getVideo(db);
+          const input = { kind, eventId: "ev", updatedAt: 250,
+            selection: selection(kind, rows, rows.map(row => row.id)) };
+          if (version === Number.MAX_SAFE_INTEGER) {
+            assert.throws(() => buildSubmittedDangerAtomicPlan(input), /slot_submitted_danger_invalid_row/);
+            assert.deepEqual(db.prepare("SELECT * FROM slots ORDER BY id").all(), before);
+            assert.deepEqual(getVideo(db), videoBefore);
+          } else {
+            assert.deepEqual(execute(db, buildSubmittedDangerAtomicPlan(input)), [size, 1]);
+            for (const row of rows) assert.equal(getSlot(db, row.id).version, row.version + 1);
+            assert.equal(getVideo(db).scheduling_type, "manual");
+          }
+        } finally { db.close(); }
+      }
+    }
+  }
+});

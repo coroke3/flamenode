@@ -186,3 +186,32 @@ test("MIG-0656 U02b-3: invalid inputs are rejected before any SQL is built", () 
     {kind:"release-reserved",eventId:"event_1",rows:[a]},
   ]) assert.throws(()=>buildSlotBatchCasMutation(input));
 });
+
+test("MIG-0656: batch updates preserve safe successor versions without restricting deletes", () => {
+  for (const kind of ["update-labels", "release-reserved", "delete-available"]) {
+    for (const size of [1, 3]) {
+      for (const version of [Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER]) {
+        const rows = Array.from({ length: size }, (_, i) => makeRow("s" + i, {
+          status: kind === "release-reserved" ? "reserved" : "available",
+          version: i === size - 1 ? version : 1,
+        }));
+        const db = setup(rows);
+        try {
+          const before = db.prepare("SELECT * FROM slots ORDER BY id").all();
+          const input = { kind, eventId: "event_1", rows, updatedAt: 200, label: "new" };
+          if (kind !== "delete-available" && version === Number.MAX_SAFE_INTEGER) {
+            assert.throws(() => buildSlotBatchAtomicPlan(input), /slot_batch_mutation_invalid_snapshot/);
+            assert.deepEqual(db.prepare("SELECT * FROM slots ORDER BY id").all(), before);
+          } else {
+            assert.equal(run(db, input), size);
+            if (kind === "delete-available") {
+              assert.equal(db.prepare("SELECT COUNT(*) AS n FROM slots").get().n, 0);
+            } else {
+              for (const row of rows) assert.equal(read(db, row.id).version, row.version + 1);
+            }
+          }
+        } finally { db.close(); }
+      }
+    }
+  }
+});

@@ -44,6 +44,9 @@ export function buildSlotBatchCasMutation(input: SlotBatchMutationInput): SQL {
         row.id !== row.id.trim() || ids.has(row.id) ||
         row.event_id !== eventId ||
         !Number.isSafeInteger(row.version) || row.version < 0 ||
+        // Deletes have no successor; updates must keep the next version
+        // within the same safe-integer contract as the read-time receipt.
+        (input.kind !== "delete-available" && row.version >= Number.MAX_SAFE_INTEGER) ||
         !Number.isSafeInteger(row.updated_at) ||
         (row.reserved_x_id_snapshot !== null &&
          typeof row.reserved_x_id_snapshot !== "string")) {

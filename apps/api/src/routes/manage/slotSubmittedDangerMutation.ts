@@ -61,6 +61,7 @@ export function buildSubmittedDangerAtomicPlan(input: {
         row.id !== row.id.trim() || ids.has(row.id) ||
         row.event_id !== eventId || row.status !== "submitted" ||
         !Number.isSafeInteger(row.version) || row.version < 0 ||
+        row.version >= Number.MAX_SAFE_INTEGER ||
         !Number.isSafeInteger(row.updated_at) ||
         !Number.isSafeInteger(row.sort_order) ||
         (row.start_time !== null && !Number.isSafeInteger(row.start_time)) ||

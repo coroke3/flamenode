@@ -172,3 +172,24 @@ test("SA-060: query plans remain bounded and do not mount a write route", async 
   const index = await readFile(new URL("../src/routes/manage/index.ts", import.meta.url), "utf8");
   assert.doesNotMatch(index, /slotSingleReleaseMutation/);
 });
+
+test("SA-060: reserved group release requires a safe successor on every row", () => {
+  for (const size of [1, 20]) {
+    for (const version of [Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER]) {
+      const rows = makeGroup(size);
+      rows[rows.length - 1].version = version;
+      const db = setup(rows);
+      try {
+        const before = db.prepare("SELECT * FROM slots ORDER BY id").all();
+        const input = { eventId: "ev", rows, updatedAt: 200 };
+        if (version === Number.MAX_SAFE_INTEGER) {
+          assert.throws(() => buildSlotSingleReleaseAtomicPlan(input), /slot_single_release_invalid_snapshot/);
+          assert.deepEqual(db.prepare("SELECT * FROM slots ORDER BY id").all(), before);
+        } else {
+          assert.equal(atomicTransaction(db, buildSlotSingleReleaseAtomicPlan(input)), size);
+          for (const row of rows) assert.equal(read(db, row.id).version, row.version + 1);
+        }
+      } finally { db.close(); }
+    }
+  }
+});
