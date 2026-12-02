@@ -339,10 +339,10 @@ Before writing code, capture one row for every impacted RH/SA (actual current so
 - DONE: SA-082..085 の parity、権限判定が全件一致。
 
 ### MIG-0651 — video submit / update APIs
-- 読む: `video/{createFreeVideo,submitSlotVideo,updateVideo}.ts`、`API_MATRIX.md:84,86`、D-15-3（body 上限）。
-- 変更: `+apps/api/src/routes/videos/submit.ts`、必要な helper の core 化、`bodyLimit.ts`（先に無ければ）。
-- 試験: 再投稿・重複 URL・編集不可 section の拒否、8 MiB の境界、wake 0。
-- DONE: SA-086 / 088 / 089 の parity、forms の契約 test が PASS のまま。
+- 読む: `video/{createFreeVideo,submitSlotVideo,updateVideo}.ts`、`videoSavePlan.ts` の planner / atomic executor、`API_MATRIX.md:84,86`、D-0603-1 / D-15-3 / D-16-1。
+- 変更: SA-086 / 088 の submit route と、SA-089 の shared server-core mutation executor + CURRENT bridge + `PATCH /api/videos/:videoId` candidate。SA-089 は #473 の member/helper・shared-file owner handoff 後に mount。
+- 試験: permission / omitted-vs-clear / CAS rollback / audit / member+answer / R2 icon compensation / Queue parity、8 MiB 境界、request-wide S3 <=3 + batch 1、official warm Workerd max <8ms、wake 0。
+- DONE: SA-086 / 088 / 089 の CURRENT parity、forms 5件、server-core boundary、必須CIと独立最終レビューが PASS。
 
 ### MIG-0652 — event create / update / delete / rename APIs
 - 読む: `event-admin.ts:223,553,1096`、`event-admin-danger.ts:99`、core `visibility/eventTransition.ts`、D-15-5 / D-15-10。
