@@ -688,7 +688,17 @@ export function createBenchmarkJsonReport(meta, results) {
         throw new Error("benchmark JSON sample and aggregate warmup receipts differ");
       }
     }
+    // Retain every standard kind even when it was not measured. Named
+    // kinds exist only when there are corresponding observations.
+    if (!Object.hasOwn(BUDGETS_MS, agg.runtimeClass)
+      || (runtimeClass !== undefined && runtimeClass !== agg.runtimeClass)
+      || !Object.is(agg.budgetMs, BUDGETS_MS[agg.runtimeClass])) {
+      throw new Error("benchmark JSON aggregate runtime budget differs");
+    }
     const byKind = new Map(Object.keys(agg.kinds).map(kind => [kind, []]));
+    if (!KINDS.every(kind => byKind.has(kind))) {
+      throw new Error("benchmark JSON sample kind missing from aggregate");
+    }
     for (const sample of samples) {
       const rows = byKind.get(sample.kind);
       if (!rows) throw new Error("benchmark JSON sample kind missing from aggregate");
@@ -701,6 +711,9 @@ export function createBenchmarkJsonReport(meta, results) {
       ]);
     }
     for (const [kind, rows] of byKind) {
+      if (!KINDS.includes(kind) && rows.length === 0) {
+        throw new Error("benchmark JSON unexpected aggregate kind");
+      }
       const summary = agg.kinds[kind];
       if (rows.length !== summary.n + summary.invalidCpuSamples
         || (kind === "cold" && (!Array.isArray(summary.coldStarts)

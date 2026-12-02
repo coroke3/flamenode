@@ -6345,6 +6345,40 @@ test("MIG-0639: raw JSON receipts reject same-size contradictory aggregates", ()
     mutate(result);
     assert.throws(() => createBenchmarkJsonReport({}, [result]), /aggregate (receipt values|maxima) differ/);
   }
+  // Missing empty standard kinds used to pass count/maxima checks.
+  for (const runtimeClass of ["S2", "S3", "S4"]) {
+    const stopped = () => ({ id: "STOPPED", runtimeClass, samples: [],
+      agg: aggregate([], { runtimeClass, resolutionMs: 0.1 }), notMeasuredReason: "STOP_BASELINE" });
+    const named = () => {
+      const samples = [{ kind: "scheduled-warm", cpuMs: 1, status: 200, bytes: 0, d1: 0 }];
+      return { id: "NAMED", runtimeClass, samples,
+        agg: aggregate(samples, { runtimeClass, resolutionMs: 0.1 }) };
+    };
+    for (const factory of [stopped, named]) {
+      assert.doesNotThrow(() => createBenchmarkJsonReport({}, [factory()]));
+      for (const kind of KINDS) {
+        const r = factory();
+        delete r.agg.kinds[kind];
+        assert.throws(() => createBenchmarkJsonReport({}, [r]), /kind missing from aggregate/);
+      }
+      const extra = factory();
+      extra.agg.kinds["unexpected-warm"] = { ...extra.agg.kinds.limit };
+      assert.throws(() => createBenchmarkJsonReport({}, [extra]), /unexpected aggregate kind/);
+      for (const mutate of [
+        r => { r.runtimeClass = runtimeClass === "S2" ? "S3" : "S2"; },
+        r => { r.agg.budgetMs += 1; },
+        r => { r.agg.runtimeClass = "unknown"; },
+        r => { r.agg.runtimeClass = "toString"; },
+      ]) {
+        const r = factory();
+        mutate(r);
+        assert.throws(() => createBenchmarkJsonReport({}, [r]), /aggregate runtime budget differs/);
+      }
+      const absent = factory();
+      absent.expectedWarmKinds = ["realtime-warm"];
+      assert.doesNotThrow(() => createBenchmarkJsonReport({}, [absent]));
+    }
+  }
   const empty = { id: "STOPPED", runtimeClass: "S2", samples: [],
     agg: aggregate([], { runtimeClass: "S2", resolutionMs: 0.1 }), notMeasuredReason: "STOP_BASELINE" };
   assert.doesNotThrow(() => createBenchmarkJsonReport({}, [empty]));
