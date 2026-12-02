@@ -1705,6 +1705,82 @@ test("U05x-C2c SA-090 shared candidate read retains CURRENT exact SQL, row cap, 
   } finally { sqlite.close(); }
 });
 
+test("U05x-C2h staged slot-bind page preserves the SELECT and budgets only validated full rows", async () => {
+  const { prepareXIdSlotBindCandidatePage } = await import("../src/xid/linkRequestReview.ts");
+  const columns = Object.values(getTableColumns(slots)).map(column => column.name);
+  const makeRow = (id, patch = {}) => ({
+    id, event_id: "event-a", reserved_by_user_id: "applicant", x_user_id: null,
+    reserved_x_id_snapshot: "@@MiXeD  ", display_name: null, slot_label: null,
+    start_time: 1, sort_order: 0, reservation_group_id: null, video_id: null,
+    status: "reserved", updated_at: 10, version: 1, ...patch,
+  });
+  const authority = { kind: "ready", submittedXUserId: "mixed",
+    bindTargetXUserId: "canonical", allowNullSnapshot: false };
+  const input = { requestedAuthUserId: "applicant", authority, maxRowsPerChunk: 3,
+    actorXValidationQueryCount: 1, callerQueryCountBeforePage: 17, preMutationAssertionCount: 2 };
+  let reads = 0, batches = 0, query;
+  const execute = (receipt, patch = {}) => {
+    reads = 0; batches = 0; query = null;
+    const statement = (sqlText, params = []) => ({
+      bind: (...values) => statement(sqlText, values),
+      async raw() {
+        reads++; query = { sql: sqlText, params };
+        if (receipt instanceof Error) throw receipt;
+        return receipt.map(row => columns.map(name => row[name]));
+      },
+    });
+    return prepareXIdSlotBindCandidatePage(drizzle({
+      prepare: text => statement(text), batch() { batches++; throw Error("read-only"); },
+    }), { ...input, ...patch });
+  };
+  const valid = Array.from({ length: 30 }, (_, i) => makeRow("s" + i, { event_id: "e" + Math.floor(i / 3) }));
+  const plan = await execute(valid);
+  assert.equal(plan.kind, "planned");
+  const expected = planXIdSlotBindBatchBudget(groupXIdSlotBindChunks(valid, 3), {
+    actorXValidationQueryCount: 1, callerQueryCount: 18, preMutationAssertionCount: 2,
+  });
+  assert.deepEqual(plan.chunks, expected.chunks);
+  assert.equal(plan.deferred, expected.deferred);
+  assert.equal(reads, 1); assert.equal(batches, 0);
+  const compiled = buildXIdSlotBindCandidateQuery(db, {
+    requestedAuthUserId: "applicant", submittedXUserId: "mixed", allowNullSnapshot: false,
+  }).toSQL();
+  assert.deepEqual(query, compiled);
+  assert.deepEqual(await execute([]), { kind: "empty" });
+  assert.equal(reads, 1);
+  for (const bad of [
+    [...valid, makeRow("overflow")], [valid[0], valid[0]],
+    [makeRow("")], [makeRow("x", { event_id: "" })],
+    [makeRow("x", { reserved_by_user_id: "other" })],
+    [makeRow("x", { x_user_id: "already" })],
+    [makeRow("x", { status: "submitted" })],
+    [makeRow("x", { reserved_x_id_snapshot: null })],
+    [makeRow("x", { reserved_x_id_snapshot: " @mixed " })],
+    [makeRow("x", { reserved_x_id_snapshot: "mixed\n" })],
+    [makeRow("x", { reserved_x_id_snapshot: "mixed\u0000" })],
+    [makeRow("x", { version: Number.MAX_SAFE_INTEGER })],
+    [makeRow("x", { version: 1.5 })],
+    [makeRow("x", { updated_at: "10" })],
+    [makeRow("x", { display_name: 123 })],
+  ]) {
+    assert.deepEqual(await execute(bad), { kind: "deferred", reason: "invalid_receipt" });
+    assert.equal(reads, 1); assert.equal(batches, 0);
+  }
+  assert.equal((await execute([makeRow("null", { reserved_x_id_snapshot: null })], {
+    authority: { ...authority, allowNullSnapshot: true },
+  })).kind, "planned");
+  assert.deepEqual(await execute(Error("PRIVATE_PROVIDER_ERROR")), { kind: "deferred", reason: "read_failed" });
+  assert.deepEqual(await execute(valid, { callerQueryCountBeforePage: 49 }), { kind: "deferred", reason: "budget" });
+  assert.equal(reads, 1);
+  assert.deepEqual(await execute(valid, { callerQueryCountBeforePage: 50 }), { kind: "deferred", reason: "budget" });
+  assert.equal(reads, 0);
+  for (const patch of [{ callerQueryCountBeforePage: -1 }, { maxRowsPerChunk: 0 },
+    { preMutationAssertionCount: -1 }, { authority: { kind: "no_target" } }]) {
+    assert.deepEqual(await execute(valid, patch), { kind: "deferred", reason: "invalid_input" });
+    assert.equal(reads, 0); assert.equal(batches, 0);
+  }
+});
+
 test("U05x-C2d staged authority reads exact canonical identities and defers incomplete receipts", async () => {
   const { prepareXIdSlotBindAuthority, XID_SLOT_BIND_AUTHORITY_MAX_ROWS: cap } =
     await import("../src/xid/linkRequestReview.ts");

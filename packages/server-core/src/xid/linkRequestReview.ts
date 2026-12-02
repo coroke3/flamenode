@@ -2295,7 +2295,11 @@ export function groupXIdSlotBindChunks<T extends { event_id: string }>(
  */
 export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
   chunks: readonly (readonly T[])[],
-  options: { actorXValidationQueryCount: 0 | 1 },
+  options: {
+    actorXValidationQueryCount: 0 | 1;
+    callerQueryCount?: number;
+    preMutationAssertionCount?: number;
+  },
 ): { chunks: T[][]; deferred: number } {
   const accepted: T[][] = [];
   let acceptedSlotCount = 0;
@@ -2322,13 +2326,14 @@ export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
     const budget = planD1AuditMutationBudget({
       mutationStatementCount,
       mutationAssertionCount: mutationStatementCount,
+      preMutationAssertionCount: options.preMutationAssertionCount,
       auditEntryCount: slotCount,
       postAuditStatementCount: 0,
       distinctActorCount: 1,
       actorXValidationQueryCount: options.actorXValidationQueryCount,
       preloadedSettings: false,
       preloadedActorCount: 0,
-      callerQueryCount: D1_RESERVED_CALLER_QUERIES,
+      callerQueryCount: options.callerQueryCount ?? D1_RESERVED_CALLER_QUERIES,
     });
     if (!budget.withinLimit || budget.totalQueryCount > D1_MAX_BATCH_QUERIES) {
       break;
@@ -2343,6 +2348,104 @@ export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
   };
 }
 
+
+/** Staged, read-only page admission. A valid empty page is not authority to
+ * complete the request marker; a planned prefix is not permission to write.
+ * The future execution host must recheck full authority, marker and row CAS
+ * within its atomic mutation, and supply its actual invocation query budget.
+ */
+export async function prepareXIdSlotBindCandidatePage(
+  db: ServerCoreDb,
+  input: {
+    requestedAuthUserId: string;
+    authority: Extract<XIdSlotBindAuthority, { kind: "ready" }>;
+    maxRowsPerChunk: number;
+    actorXValidationQueryCount: 0 | 1;
+    callerQueryCountBeforePage: number;
+    preMutationAssertionCount: number;
+  },
+): Promise<
+  | { kind: "empty" }
+  | { kind: "planned"; chunks: (typeof slots.$inferSelect)[][]; deferred: number }
+  | { kind: "deferred"; reason: "invalid_input" | "invalid_receipt" | "read_failed" | "budget" }
+> {
+  const { authority } = input;
+  // callerQueryCountBeforePage includes all consumed and reserved non-batch
+  // queries except this single candidate SELECT. Do not use the legacy
+  // caller reserve as a measurement for this new staged host.
+  if (authority?.kind !== "ready" || typeof input.requestedAuthUserId !== "string" ||
+      !input.requestedAuthUserId || typeof authority.submittedXUserId !== "string" ||
+      !authority.submittedXUserId || typeof authority.bindTargetXUserId !== "string" ||
+      !authority.bindTargetXUserId || typeof authority.allowNullSnapshot !== "boolean" ||
+      !Number.isSafeInteger(input.maxRowsPerChunk) || input.maxRowsPerChunk < 1 ||
+      input.maxRowsPerChunk > XID_SLOT_BIND_PAGE_SIZE ||
+      (input.actorXValidationQueryCount !== 0 && input.actorXValidationQueryCount !== 1) ||
+      !Number.isSafeInteger(input.callerQueryCountBeforePage) || input.callerQueryCountBeforePage < 0 ||
+      !Number.isSafeInteger(input.preMutationAssertionCount) || input.preMutationAssertionCount < 0) {
+    return { kind: "deferred", reason: "invalid_input" };
+  }
+  if (input.callerQueryCountBeforePage >= D1_MAX_BATCH_QUERIES) {
+    return { kind: "deferred", reason: "budget" };
+  }
+  let rows: (typeof slots.$inferSelect)[];
+  try {
+    rows = await buildXIdSlotBindCandidateQuery(db, {
+      requestedAuthUserId: input.requestedAuthUserId,
+      submittedXUserId: authority.submittedXUserId,
+      allowNullSnapshot: authority.allowNullSnapshot,
+    });
+  } catch {
+    return { kind: "deferred", reason: "read_failed" };
+  }
+  try {
+    if (!Array.isArray(rows) || rows.length > XID_SLOT_BIND_PAGE_SIZE) {
+      return { kind: "deferred", reason: "invalid_receipt" };
+    }
+    const ids = new Set<string>();
+    const nullableText = (value: unknown) => value === null || typeof value === "string";
+    const nullableInteger = (value: unknown) => value === null || Number.isSafeInteger(value);
+    for (const row of rows) {
+      if (!row || typeof row.id !== "string" || !row.id || ids.has(row.id) ||
+          typeof row.event_id !== "string" || !row.event_id ||
+          row.reserved_by_user_id !== input.requestedAuthUserId ||
+          row.status !== "reserved" || row.x_user_id !== null ||
+          !Number.isSafeInteger(row.version) || row.version < 0 || row.version >= Number.MAX_SAFE_INTEGER ||
+          !Number.isSafeInteger(row.updated_at) ||
+          ![row.display_name, row.slot_label, row.reservation_group_id, row.video_id].every(nullableText) ||
+          ![row.start_time, row.sort_order].every(nullableInteger)) {
+        return { kind: "deferred", reason: "invalid_receipt" };
+      }
+      const snapshot = row.reserved_x_id_snapshot;
+      if (snapshot === null) {
+        if (!authority.allowNullSnapshot) return { kind: "deferred", reason: "invalid_receipt" };
+      } else {
+        // SQLite lower(trim(ltrim(snapshot,'@'))) uses ASCII folding and
+        // U+0020 trim, not JavaScript normalizeXId. Keep legacy raw data;
+        // defer embedded NUL receipts rather than guess provider decoding.
+        if (typeof snapshot !== "string" || snapshot.includes("\u0000")) {
+          return { kind: "deferred", reason: "invalid_receipt" };
+        }
+        const key = snapshot.replace(/^@+/, "").replace(/^ +/, "").replace(/ +$(?![\s\S])/, "")
+          .replace(/[A-Z]/g, char => char.toLowerCase());
+        if (key !== authority.submittedXUserId) return { kind: "deferred", reason: "invalid_receipt" };
+      }
+      ids.add(row.id);
+    }
+    if (rows.length === 0) return { kind: "empty" };
+    const { chunks, deferred } = planXIdSlotBindBatchBudget(
+      groupXIdSlotBindChunks(rows, input.maxRowsPerChunk),
+      {
+        actorXValidationQueryCount: input.actorXValidationQueryCount,
+        callerQueryCount: input.callerQueryCountBeforePage + 1,
+        preMutationAssertionCount: input.preMutationAssertionCount,
+      },
+    );
+    return chunks.length === 0 ? { kind: "deferred", reason: "budget" }
+      : { kind: "planned", chunks, deferred };
+  } catch {
+    return { kind: "deferred", reason: "invalid_receipt" };
+  }
+}
 
 /**
  * U05x-C2b: prepare one accepted slot-bind page in shared server-core.
