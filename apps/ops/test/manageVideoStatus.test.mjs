@@ -74,3 +74,75 @@ test("MIG-0724 U04: successful response retains safe typed fields for UI, never 
     pendingPublicReflection: true,
   }, "expected output should retain CURRENT message without rewriting");
 });
+
+
+test("MIG-0724 U04: reject dot/invalid resource IDs and redirect mutation receipts without retry", async () => {
+  for (const mode of ["approve", "approveAndNext", "setStatus"]) {
+    for (const eventId of [".", "..", "\uD800", "\uDC00"]) {
+      let requests = 0;
+      const api = createManageVideoStatusActions(async () => {
+        requests++;
+        return result(200, { ok: true });
+      }, eventId);
+      // Override get for lone surrogates, since native FormData normalizes
+      // strings to USVString before returning them.
+      const fd = form({ status: "public" });
+      const get = fd.get.bind(fd);
+      fd.get = key => key === "event_id" ? eventId : get(key);
+      assert.equal((await api[mode](fd)).ok, false);
+      assert.equal(requests, 0);
+    }
+    for (const videoId of [".", "..", " . ", " .. "]) {
+      let requests = 0;
+      const api = createManageVideoStatusActions(async () => {
+        requests++;
+        return result(200, { ok: true });
+      }, "event/1");
+      assert.equal((await api[mode](form({ video_id: videoId, status: "public" }))).ok, false);
+      assert.equal(requests, 0);
+    }
+    for (const [status, redirected] of [
+      [200, true], [401, true], [403, true], [404, true], [503, true],
+      [301, false], [302, false], [303, false], [304, false], [307, false], [308, false],
+    ]) {
+      let requests = 0, bodyReads = 0;
+      const api = createManageVideoStatusActions(async (_path, init) => {
+        requests++;
+        assert.equal(init.redirect, "error");
+        return { status, redirected, json: async () => {
+          bodyReads++; return { ok: true, nextHref: "/manage/events/else/videos/other" };
+        } };
+      }, "event/1");
+      const res = await api[mode](form({ status: "public" }));
+      assert.equal(res.ok, false);
+      assert.equal(res.retryable, true);
+      assert.equal(res.nextHref, undefined);
+      assert.equal(requests, 1);
+      assert.equal(bodyReads, 0);
+    }
+    let requests = 0;
+    const blocked = createManageVideoStatusActions(async (_path, init) => {
+      requests++;
+      assert.equal(init.redirect, "error");
+      throw new TypeError("redirect refused");
+    }, "event/1");
+    assert.equal((await blocked[mode](form({ status: "public" }))).retryable, true);
+    assert.equal(requests, 1);
+
+    for (const [eventId, videoId] of [
+      ["event/1", "vid/1"], ["日本語😀", "v?#"], ["%2e", "%2e%2e"], ["...", "a\\b"],
+    ]) {
+      let requests = 0;
+      const api = createManageVideoStatusActions(async (path, init) => {
+        requests++;
+        const expected = "/api/manage/events/" + encodeURIComponent(eventId) +
+          "/videos/" + encodeURIComponent(videoId) + "/status";
+        assert.equal(path, expected);
+        assert.equal(init.redirect, "error");
+        return result(200, { ok: true });
+      }, eventId);
+      assert.equal((await api[mode](form({ event_id: eventId, video_id: videoId, status: "public" }))).ok, true);
+      assert.equal(requests, 1);
+    }
+  }
+});

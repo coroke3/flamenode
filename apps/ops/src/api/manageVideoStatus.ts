@@ -22,6 +22,12 @@ function validMutationResponse(body: unknown): ReviewActionResult | null {
     ...(data.pendingPublicReflection === true ? { pendingPublicReflection: true } : {}),
   };
 }
+/** encodeURIComponent leaves exact dot segments unchanged and throws on malformed UTF-16. */
+function encodeStatusResourceId(id: string): string | null {
+  if (!id || id === "." || id === "..") return null;
+  try { return encodeURIComponent(id); } catch { return null; }
+}
+
 export function createManageVideoStatusActions(fetchFn: OpsFetch, eventId: string): {
   approve: ReviewAction;
   approveAndNext: ReviewAction;
@@ -44,15 +50,25 @@ export function createManageVideoStatusActions(fetchFn: OpsFetch, eventId: strin
       reason: String(fd.get("reason") ?? "").trim(),
       and_next: mode === "approveAndNext" ? "1" : "0",
     };
-    const path = `/api/manage/events/${encodeURIComponent(eventId)}/videos/${encodeURIComponent(videoId)}/status`;
+    const encodedEventId = encodeStatusResourceId(eventId);
+    const encodedVideoId = encodeStatusResourceId(videoId);
+    if (encodedEventId === null || encodedVideoId === null) {
+      return { ok: false, message: "イベントまたは作品の指定が正しくありません。" };
+    }
+    const path = `/api/manage/events/${encodedEventId}/videos/${encodedVideoId}/status`;
     try {
       const response = await fetchFn(path, {
         method: "POST",
         credentials: "same-origin",
         cache: "no-store",
+        redirect: "error",
         headers: { accept: "application/json", "content-type": "application/json" },
         body: JSON.stringify(payload),
       });
+      // Never follow a redirect for a mutation, or acknowledge an already-followed response.
+      if (response.redirected || (response.status >= 300 && response.status < 400)) {
+        return { ok: false, message: "通信状態を確認し、作品の現在の状態を再取得してください。", retryable: true };
+      }
       // Reject success-looking JSON on failed HTTP responses. Do not automatically retry writes.
       if (response.status === 401) return { ok: false, message: "ログイン状態を再確認してください。", retryable: true };
       if (response.status === 403) return { ok: false, message: "このイベントの作品審査権限がありません。", retryable: true };
