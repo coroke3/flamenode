@@ -101,6 +101,30 @@ test("SA-064 U02c-0: 2-row label edit writes one audited D1 batch and full queue
   assert.ok(s.stats.reads<=2, "costguard+single full snapshot must fit two pre-reads in this stub");
 });
 
+test("SA-064: malformed full audit snapshot stops before any D1 mutation batch", async () => {
+  for (const operation of ["batch"]) {
+    for (const [column, bad] of [["sort_order", "invalid"], ["start_time", 1.5]]) {
+      const s = setup();
+      try {
+        s.sqlite.prepare("UPDATE slots SET " + column + " = ? WHERE id = ?").run(bad, "a");
+        const ids = ["a","b","c"];
+        const before = ids.map(id => s.slot(id));
+        const response = await (s.patch());
+        assert.equal(response.status, 503, await response.clone().text());
+        assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+        const body = await response.json();
+        assert.equal(body.ok, false);
+        assert.equal(body.message, "枠の更新に失敗しました。再読み込み後にお試しください。");
+        assert.deepEqual(ids.map(id => s.slot(id)), before);
+        assert.equal(s.stats.batches, 0);
+        assert.equal(s.count("audit_logs"), 0);
+        assert.equal(s.count("static_rebuild_queue"), 0);
+        
+      } finally { s.sqlite.close(); }
+    }
+  }
+});
+
 test("SA-064 U02c-0: role and approved linked event.slots permission are fail closed", async () => {
   const denied=setup({actor:user});
   const no=await denied.patch();

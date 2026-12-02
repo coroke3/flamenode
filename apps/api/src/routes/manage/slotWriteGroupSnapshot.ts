@@ -4,7 +4,7 @@
  * execute inside the SAME strict audited batch as release + notification +
  * static rebuild queue. This module has no authorization or side effects.
  */
-import { parseSlotRows, type SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
+import { isCompleteSlotAuditRow, parseSlotRows, type SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
 import { SLOT_CHUNK_COST_GUARD_SELECT } from "./slotChunkCostGuard.ts";
 import {
   planBatchReservedRelease, type SlotWriteSelectionResult,
@@ -68,9 +68,10 @@ export type SlotBatchReleaseRead = {
   grouped_slots_json: string | null;
 };
 function parseGroupRows(raw: string | null): SlotLabelWriteRow[] {
+  if (raw !== null && typeof raw !== "string") throw new Error("slot_release_invalid_group_snapshot");
   const parsed: unknown = JSON.parse(raw ?? "[]");
   if (!Array.isArray(parsed) || parsed.length > 4 ||
-    parsed.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
+    parsed.some(row => !isCompleteSlotAuditRow(row))) {
     throw new Error("slot_release_invalid_group_snapshot");
   }
   return parsed as SlotLabelWriteRow[];

@@ -100,6 +100,30 @@ test("SA-062 U02c-1: delete two slots with strict audits and 3 projection target
   assert.ok(s.stats.reads<=2,"CostGuard+bounded event/staff/rows query");
 });
 
+test("SA-061/062: malformed full audit snapshot stops before any D1 mutation batch", async () => {
+  for (const operation of ["single","batch"]) {
+    for (const [column, bad] of [["sort_order", "invalid"], ["start_time", 1.5]]) {
+      const s = setup();
+      try {
+        s.sqlite.prepare("UPDATE slots SET " + column + " = ? WHERE id = ?").run(bad, "a");
+        const ids = ["a","b","reserved","submitted"];
+        const before = ids.map(id => s.slot(id));
+        const response = await (operation === "single" ? s.deleteOne("a") : s.del());
+        assert.equal(response.status, 503, await response.clone().text());
+        assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+        const body = await response.json();
+        assert.equal(body.ok, false);
+        assert.equal(body.message, "枠の削除に失敗しました。再読み込み後にお試しください。");
+        assert.deepEqual(ids.map(id => s.slot(id)), before);
+        assert.equal(s.stats.batches, 0);
+        assert.equal(s.count("audit_logs"), 0);
+        assert.equal(s.count("static_rebuild_queue"), 0);
+        
+      } finally { s.sqlite.close(); }
+    }
+  }
+});
+
 test("SA-062 U02c-1: unauthorized, anonymous and approved linked slot manager",async()=>{
   const denied=setup({actor:user});
   const d=await denied.del();

@@ -115,6 +115,30 @@ test("SA-063 U02c-3: release whole group, 2 long audits, 1 DM and 3 projections 
   assert.equal(s.stats.batches,1);
   assert.ok(s.stats.reads<=2,"CostGuard + one scoped group snapshot only");
 });
+test("SA-063: malformed full audit snapshot stops before any D1 mutation batch", async () => {
+  for (const operation of ["batch"]) {
+    for (const [column, bad] of [["sort_order", "invalid"], ["start_time", 1.5]]) {
+      const s = setup();
+      try {
+        s.sqlite.prepare("UPDATE slots SET " + column + " = ? WHERE id = ?").run(bad, "b");
+        const ids = ["a","b","solo","submitted"];
+        const before = ids.map(id => s.getSlot(id));
+        const response = await (s.post());
+        assert.equal(response.status, 503, await response.clone().text());
+        assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+        const body = await response.json();
+        assert.equal(body.ok, false);
+        assert.equal(typeof body.message, "string");
+        assert.deepEqual(ids.map(id => s.getSlot(id)), before);
+        assert.equal(s.stats.batches, 0);
+        assert.equal(s.count("audit_logs"), 0);
+        assert.equal(s.count("static_rebuild_queue"), 0);
+        assert.equal(s.count("notification_outbox"), 0);
+      } finally { s.sqlite.close(); }
+    }
+  }
+});
+
 test("SA-063 U02c-3: unauthorized and anonymous users never release or notify",async()=>{
   const denied=setup({actor:STAFF});
   assert.equal((await denied.post()).status,404);

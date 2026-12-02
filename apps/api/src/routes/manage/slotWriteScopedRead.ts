@@ -61,10 +61,34 @@ export const SLOT_BATCH_WRITE_SNAPSHOT_SQL = `
     ${SLOT_CHUNK_COST_GUARD_SELECT}
 `;
 
+/** The SELECT projects all fourteen audit columns, not just the CAS fields.
+ * Missing/extra fields or non-round-trippable integers must never be audited
+ * as if they were a complete before-image. Preserve raw nullable text and
+ * legacy status strings; operation-specific eligibility is checked separately.
+ */
+export function isCompleteSlotAuditRow(item: unknown): item is SlotLabelWriteRow {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const row = item as Record<string, unknown>;
+  if (Object.keys(row).length !== SLOT_COLUMNS.length ||
+      !SLOT_COLUMNS.every(key => Object.prototype.hasOwnProperty.call(row, key))) return false;
+  const nullableText = [
+    "reserved_by_user_id", "x_user_id", "reserved_x_id_snapshot",
+    "display_name", "slot_label", "reservation_group_id", "video_id",
+  ];
+  return typeof row.id === "string" && row.id.length > 0 &&
+    typeof row.event_id === "string" && row.event_id.length > 0 &&
+    typeof row.status === "string" &&
+    nullableText.every(key => row[key] === null || typeof row[key] === "string") &&
+    (row.start_time === null || Number.isSafeInteger(row.start_time)) &&
+    Number.isSafeInteger(row.sort_order) &&
+    Number.isSafeInteger(row.updated_at) &&
+    Number.isSafeInteger(row.version) && (row.version as number) >= 0;
+}
+
 export function parseSlotRows(value: string | null): SlotLabelWriteRow[] {
+  if (value !== null && typeof value !== "string") throw new Error("slot_label_invalid_snapshot");
   const parsed: unknown = JSON.parse(value ?? "[]");
-  if (!Array.isArray(parsed) || parsed.length > 3 || parsed.some((item) =>
-      !item || typeof item !== "object" || Array.isArray(item))) {
+  if (!Array.isArray(parsed) || parsed.length > 3 || parsed.some(item => !isCompleteSlotAuditRow(item))) {
     throw new Error("slot_label_invalid_snapshot");
   }
   return parsed as SlotLabelWriteRow[];

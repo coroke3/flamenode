@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { SLOT_BATCH_RELEASE_SNAPSHOT_SQL, selectBatchReservedReleaseSnapshot } from "../src/routes/manage/slotWriteGroupSnapshot.ts";
-import { SLOT_BATCH_WRITE_SNAPSHOT_SQL } from "../src/routes/manage/slotWriteScopedRead.ts";
+import { SLOT_BATCH_WRITE_SNAPSHOT_SQL, parseSlotRows } from "../src/routes/manage/slotWriteScopedRead.ts";
 
 const cols=["id","event_id","reserved_by_user_id","x_user_id","reserved_x_id_snapshot",
   "display_name","slot_label","start_time","sort_order","reservation_group_id",
@@ -42,6 +42,42 @@ test("SA-063 U02c-2a: snapshot SQL columns match SA-062/064 audited snapshot",()
   assert.equal(canonical.length,14);
   assert.deepEqual(names(SLOT_BATCH_RELEASE_SNAPSHOT_SQL),[...canonical,...canonical].sort());
 });
+test("MIG-0656: reject incomplete or malformed fourteen-column audit receipts before selection", () => {
+  const anchor = row("a", { group: "g" });
+  const sibling = row("b", { group: "g" });
+  const nullable = ["reserved_by_user_id", "x_user_id", "reserved_x_id_snapshot",
+    "display_name", "slot_label", "reservation_group_id", "video_id"];
+  const malformed = [
+    ...cols.map(key => { const value = { ...anchor }; delete value[key]; return value; }),
+    ...nullable.flatMap(key => [0, true, [], {}].map(value => ({ ...anchor, [key]: value }))),
+    ...["start_time", "sort_order", "updated_at", "version"].flatMap(key =>
+      ["1", 1.5, Number.MAX_SAFE_INTEGER + 1, true, []].map(value => ({ ...anchor, [key]: value }))),
+    ...["sort_order", "updated_at", "version", "status", "id", "event_id"].map(key => ({ ...anchor, [key]: null })),
+    { ...anchor, version: -1 }, { ...anchor, extra: "not in projection" },
+    { ...anchor, id: "" }, { ...anchor, event_id: "" }, [], null,
+  ];
+  for (const value of malformed) {
+    const raw = JSON.stringify([value]);
+    assert.throws(() => parseSlotRows(raw), /slot_label_invalid_snapshot/);
+    assert.throws(() => selectBatchReservedReleaseSnapshot("e1", ["a"], {
+      slots_json: JSON.stringify([anchor]), grouped_slots_json: raw,
+    }), /slot_release_invalid_group_snapshot/);
+  }
+  for (const raw of ["null", "{}", "not-json", JSON.stringify([anchor, anchor, anchor, anchor])]) {
+    assert.throws(() => parseSlotRows(raw));
+  }
+  assert.deepEqual(parseSlotRows("[]"), []);
+  assert.deepEqual(parseSlotRows(null), []);
+  const legacy = { ...anchor, status: "legacy_status", sort_order: -2, start_time: -1,
+    display_name: " 名前 ", reservation_group_id: " g\u3000", slot_label: "" };
+  assert.deepEqual(parseSlotRows(JSON.stringify([legacy])), [legacy]);
+  const valid = selectBatchReservedReleaseSnapshot("e1", ["a"], {
+    slots_json: JSON.stringify([anchor]), grouped_slots_json: JSON.stringify([anchor, sibling]),
+  });
+  assert.equal(valid.ok, true);
+  assert.deepEqual(valid.rows, [anchor, sibling]);
+});
+
 test("SA-063 U02c-2a: one read expands raw whitespace-preserved group",()=>{
   const db=setup([row("a",{group:"g  "}),row("b",{group:"g  "}),row("solo")]);
   try{
