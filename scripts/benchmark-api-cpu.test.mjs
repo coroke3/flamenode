@@ -6038,11 +6038,14 @@ test("MIG-0639: JSON receipt capacity rejects oversized campaigns before acquiri
 });
 
 // Explicit combined-source diagnostic. #456 alone intentionally does not
-// mount #505's bounded candidates; the existing CURRENT route must not pass.
+// mount #505's bounded candidates; CURRENT must not pass bounded mode.
 // Run only in a disposable combined checkout with the selected route mapping
 // reviewed/approved separately. No Workerd, remote bindings or CPU verdict.
 test("MIG-0639 / MIG-0626 U06: combined-checkout actual bounded route recorder preflight", { skip: process.env.FLAMENODE_BENCH_COMBINED_MIG0626 !== "1" }, async () => {
   const plan = { adminToken: "mig0626-combined-local-preflight" };
+  const control = process.env.FLAMENODE_BENCH_COMBINED_MIG0626_EXPECT_CURRENT ?? "0";
+  assert.ok(control === "0" || control === "1", "combined preflight mode must be 0 or 1");
+  const expectCurrent = control === "1";
   const scenarios = [buildAdminLikeCountDriftScenario(),
     buildAdminNotificationFailedVolumeScenario(), buildAdminReservationGroupUserMixScenario()];
   // One fresh migrated in-memory target per check prevents the fixtures from
@@ -6059,6 +6062,29 @@ test("MIG-0639 / MIG-0626 U06: combined-checkout actual bounded route recorder p
         // Check only fixed safe fields; never print the replay SQL/rows,
         // credentials or any response bodies on assertion failure.
         assert.equal(receipt.status, expected.expectedStatus, label + " HTTP status");
+        // Explicit CURRENT negative control must fail for the intended D1
+        // receipt, not merely fail on startup/fixture/HTTP/import errors.
+        // Exercise every route and repeat the normal seed after the limit.
+        if (expectCurrent && kind !== "invalid") {
+          const rows = receipt.d1PerQueryRows;
+          assert.ok(Array.isArray(rows) && rows.every(n => Number.isSafeInteger(n) && n >= 0), label + " valid row vector");
+          assert.equal(rows.length, receipt.d1, label + " execution vector length");
+          assert.equal(rows[0], 1, label + " session rows");
+          assert.equal(receipt.d1RowsReturned, rows.reduce((sum, n) => sum + n, 0), label + " row sum");
+          if (scenario.id === LIKE_COUNT_DRIFT_SCENARIO_ID) {
+            assert.equal(receipt.d1, 3, label + " CURRENT two diagnostic reads");
+            assert.ok(receipt.d1RowsReturned > expected.expectedD1RowsReturned, label + " CURRENT excess rows");
+          } else if (scenario.id === NOTIFICATION_FAILED_VOLUME_SCENARIO_ID) {
+            assert.equal(receipt.d1, 3, label + " CURRENT two diagnostic reads");
+            assert.deepEqual(rows.slice(1).sort((a,b) => a-b), [1, 10], label + " CURRENT count and ten rows");
+          } else {
+            assert.equal(scenario.id, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, label + " known check");
+            assert.equal(receipt.d1, 2, label + " CURRENT one diagnostic read");
+            assert.deepEqual(rows, [1, expected.expectedMixedGroupCount], label + " CURRENT all matching groups");
+          }
+          assert.equal(receipt.responseBodyMismatch, true, label + " bounded receipt rejects CURRENT");
+          continue;
+        }
         assert.equal(receipt.d1, expected.expectedD1Statements, label + " D1 executions");
         assert.deepEqual(receipt.d1PerQueryRows, expected.expectedD1PerQueryRows, label + " D1 returned rows");
         assert.equal(receipt.d1RowsReturned, expected.expectedD1RowsReturned, label + " D1 total rows");
