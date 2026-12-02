@@ -250,11 +250,13 @@ test("MIG-0731 U02: detail receipts match Hono list limits, audit identity and i
     for (const n of [0, 1, limit - 1, limit, limit + 1]) {
       await read({ ...detailFixture, [key]: rows(seed, n) }, n <= limit ? "ok" : "unavailable");
     }
+    // All five Hono lists use primary-key rows; reject ambiguous identities
+    // instead of silently deduplicating a malformed privileged receipt.
+    await read({ ...detailFixture, [key]: [{ ...seed, id: "" }] }, "unavailable");
+    await read({ ...detailFixture, [key]: [seed, seed] }, "unavailable");
+    await read({ ...detailFixture, [key]: [seed, { ...seed, id: seed.id + "/&" }] }, "ok");
+    await read({ ...detailFixture, [key]: rows(seed, limit - 1).concat(rows(seed, 1)) }, "unavailable");
   }
-  // The joined link primary key means a duplicate detail receipt cannot be
-  // counted as two distinct linked identities, even when it is under the cap.
-  await read({ ...detailFixture, xIds: [detailFixture.xIds[0], detailFixture.xIds[0]] }, "unavailable");
-  await read({ ...detailFixture, xIds: rows(detailFixture.xIds[0], 99).concat(rows(detailFixture.xIds[0], 1)) }, "unavailable");
   // An audit can occur on both sides; unrelated actor/target on the other
   // side is valid, and does not justify a cross-list deduplication.
   await read({ ...detailFixture, recentByOperator: [audit], recentOnUser: [audit] }, "ok");

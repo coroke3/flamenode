@@ -80,9 +80,15 @@ function validUserDetail(data: AdminUserDetailResponse, id: string): boolean {
   if (data.user.id !== id || data.xIds.length > LINKED_X_LIMIT ||
       data.recentVideos.length > 20 || data.linkRequests.length > 10 ||
       data.recentByOperator.length > 15 || data.recentOnUser.length > 15) return false;
-  // CURRENT's account-link primary key and joined X-user primary key imply
-  // distinct IDs; duplicate rows cannot establish even a lower-bound count.
-  if (new Set(data.xIds.map(row => row.id)).size !== data.xIds.length) return false;
+  // Each producer list selects distinct primary-key rows. Empty IDs cannot
+  // identify a navigable record; repeated IDs would repeat privileged data
+  // and React keys. Audit rows may legitimately appear in BOTH timelines,
+  // so validate the lists separately rather than deduplicating across them.
+  for (const rows of [data.xIds, data.recentVideos, data.linkRequests,
+    data.recentByOperator, data.recentOnUser]) {
+    if (rows.some(row => !row.id) ||
+        new Set(rows.map(row => row.id)).size !== rows.length) return false;
+  }
   if (!data.recentByOperator.every(row => row.actor_user_id === id) ||
       !data.recentOnUser.every(row => row.target_id === id)) return false;
   if (![data.likeCount, data.bookmarkCount].every(count => Number.isSafeInteger(count) && count >= 0)) return false;
