@@ -113,7 +113,7 @@ test("adaptive observations above documented limits are flagged but remain NOT_V
   const report = buildKvUsageReport({
     date: DATE,
     operationsRows: operations({ read: 100_001, write: 1_001, delete: 1_001, list: 1_001 }),
-    storageRows: storage([{ namespaceId: "ns-large", byteCount: 1024 ** 3 + 1, keyCount: 1 }]),
+    storageRows: storage([{ namespaceId: "ns-large", byteCount: 1_000_000_001, keyCount: 1 }]),
   });
   assert.equal(report.status, "NOT_VERIFIED");
   assert.equal(report.observedStatus, "POTENTIAL_OVER_LIMIT");

@@ -3,14 +3,15 @@ import { fileURLToPath } from "node:url";
 
 export const KV_FREE_TIER_LIMITS = Object.freeze({
   readsPerDay: 100_000,
-  writesPerDay: 1_000,
+  writesToDifferentKeysPerDay: 1_000,
   deletesPerDay: 1_000,
   listRequestsPerDay: 1_000,
   sameKeyWritesPerSecond: 1,
   operationsPerWorkerInvocation: 1_000,
   namespacesPerAccount: 1_000,
-  storageBytesPerAccount: 1024 ** 3,
-  storageBytesPerNamespace: 1024 ** 3,
+  // Use the conservative decimal byte ceiling for the published 1 GB quota.
+  storageBytesPerAccount: 1_000_000_000,
+  storageBytesPerNamespace: 1_000_000_000,
 });
 
 export const KV_ANALYTICS_QUERY = [
@@ -164,7 +165,7 @@ export function buildKvUsageReport({ date, operationsRows, storageRows }) {
 
   const operations = {
     read: comparison(totals.read, KV_FREE_TIER_LIMITS.readsPerDay),
-    write: comparison(totals.write, KV_FREE_TIER_LIMITS.writesPerDay, "adaptive_write_operation_estimate_not_distinct_key_count"),
+    write: comparison(totals.write, KV_FREE_TIER_LIMITS.writesToDifferentKeysPerDay, "adaptive_write_operation_estimate_not_distinct_key_count"),
     delete: comparison(totals.delete, KV_FREE_TIER_LIMITS.deletesPerDay),
     list: comparison(totals.list, KV_FREE_TIER_LIMITS.listRequestsPerDay),
   };
@@ -231,17 +232,19 @@ export async function fetchKvAnalytics({ accountId, apiToken, date, fetchImpl = 
   }
   if (typeof fetchImpl !== "function") return baseReport(date, "fetch_unavailable");
 
+  const normalizedAccountId = accountId.trim();
+  const normalizedApiToken = apiToken.trim();
   let response;
   try {
     response = await fetchImpl(GRAPHQL_ENDPOINT, {
       method: "POST",
       headers: {
-        Authorization: "Bearer " + apiToken,
+        Authorization: "Bearer " + normalizedApiToken,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
         query: KV_ANALYTICS_QUERY,
-        variables: { accountTag: accountId, start: date, end: date },
+        variables: { accountTag: normalizedAccountId, start: date, end: date },
       }),
     });
   } catch {
