@@ -187,9 +187,11 @@ export async function fetchSlotViewerOverlay(
           signal: controller.signal,
         });
         // A late fetch/JSON result must never restore expired permissions.
-        if (controller.signal.aborted || !response.ok || response.redirected ||
-            response.type === "opaqueredirect" ||
-            (response.status >= 300 && response.status < 400)) return unavailableSlotViewerOverlay();
+        // RH-014 returns a complete private snapshot only on HTTP 200.
+        // A partial/accepted/otherwise unexpected success response is not
+        // evidence of current viewer permissions, even if its JSON looks valid.
+        if (controller.signal.aborted || response.status !== 200 || !response.ok ||
+            response.redirected || response.type === "opaqueredirect") return unavailableSlotViewerOverlay();
         const payload = await response.json();
         if (controller.signal.aborted) return unavailableSlotViewerOverlay();
         return parseSlotViewerOverlay(payload) ?? unavailableSlotViewerOverlay();

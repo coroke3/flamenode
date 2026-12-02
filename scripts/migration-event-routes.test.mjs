@@ -804,7 +804,7 @@ test("MIG-0514 U03a read-only viewer notice hydrates privately and never replace
   const privateNotice = "X IDの連携を確認してください";
   globalThis.fetch = async (url, init) => {
     calls.push({ url, init });
-    if (String(url).endsWith("/viewer-overlay")) return { ok: true, json: async () => ({
+    if (String(url).endsWith("/viewer-overlay")) return { ok: true, status: 200, json: async () => ({
       loggedIn: true, authUnavailable: false, isBanned: false,
       needsTermsAcceptance: false, canReserveSlot: true, canPost: true,
       operatorOverrideAllowed: false, viewerXId: "x-private", viewerXIdNotice: privateNotice,
@@ -884,7 +884,7 @@ test("MIG-0514 U03a contradictory RH-014 actor relation cannot paint a public ow
   const detail = detailOf("autumn-collab-2026");
   const previousFetch = globalThis.fetch;
   globalThis.fetch = async (url) => String(url).endsWith("/viewer-overlay")
-    ? { ok: true, json: async () => ({
+    ? { ok: true, status: 200, json: async () => ({
         loggedIn: true, authUnavailable: false, isBanned: false,
         needsTermsAcceptance: false, canReserveSlot: true, canPost: true,
         operatorOverrideAllowed: false, viewerXId: "current-x", viewerXIdNotice: null,
@@ -1127,7 +1127,7 @@ test("MIG-0514 U03b: RH-014 mounts only after the first successful RH-020 baseli
   globalThis.fetch = (url) => {
     if (String(url).endsWith("/viewer-overlay")) {
       privateCalls++;
-      return Promise.resolve({ ok: true, json: async () => overlay(false) });
+      return Promise.resolve({ ok: true, status: 200, json: async () => overlay(false) });
     }
     publicCalls++;
     if (publicCalls === 1) return Promise.resolve({ ok: false, status: 503 });
@@ -1203,7 +1203,7 @@ test("MIG-0514 U03b: RH-020 revalidation clears previous viewer ownership for th
     if (path.endsWith("/viewer-overlay")) {
       privateReads++;
       if (privateReads === 1) return Promise.resolve({
-        ok: true, json: async () => overlay(true),
+        ok: true, status: 200, json: async () => overlay(true),
       });
       return new Promise((resolve) => pendingPrivate.push(resolve));
     }
@@ -1251,7 +1251,7 @@ test("MIG-0514 U03b: RH-020 revalidation clears previous viewer ownership for th
       "old private owner cannot be painted on the new public reservation");
 
     await act(async () => pendingPrivate.shift()({
-      ok: true, json: async () => overlay(false),
+      ok: true, status: 200, json: async () => overlay(false),
     }));
     await settle();
     assert.equal(container.querySelectorAll(".sl.taken").length, 1);
@@ -1355,7 +1355,7 @@ test("MIG-0514 U03b: reused Island never leaks previous event slots or private o
     requests.push(u);
     if (u.endsWith("/viewer-overlay")) {
       if (u.includes("different-event")) return Promise.resolve({ ok: false, status: 503 });
-      return Promise.resolve({ ok: true, json: async () => ({
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({
         loggedIn: true, authUnavailable: false, isBanned: false,
         needsTermsAcceptance: false, canReserveSlot: true, canPost: true,
         operatorOverrideAllowed: false, viewerXId: "owner-a",
@@ -1442,7 +1442,7 @@ test("MIG-0514 U03n: BFCache parent requires a fresh public baseline before remo
     {id:"s1",status:"reserved",display_name:name},
     {id:"s2",status:"available"},{id:"s3",status:"available"},{id:"s4",status:"available"}
   ]})});
-  const resolvePrivate = (request, owned, notice) => request.resolve({ok:true,json:async()=>({
+  const resolvePrivate = (request, owned, notice) => request.resolve({ok:true,status:200,json:async()=>({
     loggedIn:true,authUnavailable:false,isBanned:false,needsTermsAcceptance:false,
     canReserveSlot:true,canPost:true,operatorOverrideAllowed:false,viewerXId:null,viewerXIdNotice:notice,
     slots:[{id:"s1",viewer_relation:owned?"unassigned":"none",is_owned_by_viewer:owned}]
@@ -1540,7 +1540,7 @@ test("MIG-0514 U03z: same-event visibility replacement masks old public and priv
     { id: "s1", status: "reserved", display_name: name },
     { id: "s2", status: "available" }, { id: "s3", status: "available" }, { id: "s4", status: "available" },
   ] }) });
-  const privateResult = (request, owned, notice) => request.resolve({ ok: true, json: async () => ({
+  const privateResult = (request, owned, notice) => request.resolve({ ok: true, status: 200, json: async () => ({
     loggedIn: true, authUnavailable: false, isBanned: false, needsTermsAcceptance: false,
     canReserveSlot: true, canPost: true, operatorOverrideAllowed: false, viewerXId: null, viewerXIdNotice: notice,
     slots: [{ id: "s1", viewer_relation: owned ? "unassigned" : "none", is_owned_by_viewer: owned }],

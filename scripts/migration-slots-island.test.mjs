@@ -716,7 +716,7 @@ test("U01 RH-014 hard deadline settles even if fetch or JSON ignores AbortSignal
   let bodySignal;
   const neverJson = async (_url, init) => {
     bodySignal = init.signal;
-    return { ok: true, json: () => new Promise(() => {}) };
+    return { ok: true, status: 200, json: () => new Promise(() => {}) };
   };
   const body = await withTestDeadline(
     fetchSlotViewerOverlay("e", undefined, neverJson, 5),
@@ -746,7 +746,7 @@ test("U01 abort wins even when a fetch implementation ignores AbortSignal", asyn
   // Promise resolves after timeout without observing the signal: fail closed.
   const lateResponse = async () => {
     await new Promise((resolve) => setTimeout(resolve, 15));
-    return { ok: true, json: async () => privileged };
+    return { ok: true, status: 200, json: async () => privileged };
   };
   const late = await fetchSlotViewerOverlay("e", undefined, lateResponse, 2);
   assert.equal(late.authUnavailable, true);
@@ -754,7 +754,7 @@ test("U01 abort wins even when a fetch implementation ignores AbortSignal", asyn
   assert.deepEqual(late.slots, []);
 
   // Also reject when only the body parsing completes after the deadline.
-  const slowJson = async () => ({ ok: true, json: async () => {
+  const slowJson = async () => ({ ok: true, status: 200, json: async () => {
     await new Promise((resolve) => setTimeout(resolve, 15));
     return privileged;
   } });
@@ -845,7 +845,7 @@ test("U01 Active X changed event invalidates old identity before refetch resolve
     await React.act(async () => root.render(React.createElement(Harness)));
     assert.equal(requests.length, 1);
     await React.act(async () => {
-      requests[0].resolve({ ok: true, json: async () => makeOverlay("old") });
+      requests[0].resolve({ ok: true, status: 200, json: async () => makeOverlay("old") });
       await new Promise((resolve) => setTimeout(resolve, 10));
     });
     assert.equal(snapshot.canTakeSlot, true);
@@ -858,7 +858,7 @@ test("U01 Active X changed event invalidates old identity before refetch resolve
     assert.equal(snapshot.canTakeSlot, false);
     assert.equal(snapshot.slots[0].is_owned_by_viewer, false);
     await React.act(async () => {
-      requests[1].resolve({ ok: true, json: async () => makeOverlay("new") });
+      requests[1].resolve({ ok: true, status: 200, json: async () => makeOverlay("new") });
       await new Promise((resolve) => setTimeout(resolve, 10));
     });
     assert.equal(snapshot.overlay.viewerXId, "new");
@@ -873,12 +873,12 @@ test("U01 Active X changed event invalidates old identity before refetch resolve
     });
     assert.equal(requests.length, 4);
     await React.act(async () => {
-      requests[3].resolve({ ok: true, json: async () => makeOverlay("latest") });
+      requests[3].resolve({ ok: true, status: 200, json: async () => makeOverlay("latest") });
       await new Promise((resolve) => setTimeout(resolve, 10));
     });
     assert.equal(snapshot.overlay.viewerXId, "latest");
     await React.act(async () => {
-      requests[2].resolve({ ok: true, json: async () => makeOverlay("stale") });
+      requests[2].resolve({ ok: true, status: 200, json: async () => makeOverlay("stale") });
       await new Promise((resolve) => setTimeout(resolve, 10));
     });
     assert.equal(snapshot.overlay.viewerXId, "latest", "stale response must not restore ownership");
@@ -931,7 +931,7 @@ test("U03h mutation receipts expire on Active X refresh, public snapshot, event 
   const root = createRoot(dom.window.document.getElementById("root"));
   const render = () => React.act(async () => root.render(React.createElement(Harness)));
   const settle = (index, overlay) => React.act(async () => {
-    requests[index].resolve({ ok: true, json: async () => overlay });
+    requests[index].resolve({ ok: true, status: 200, json: async () => overlay });
     await new Promise(resolve => setTimeout(resolve, 10));
   });
   try {
@@ -1051,7 +1051,7 @@ test("U03i RH-014 overlay and mutation receipts cannot revive on pending A-B-A o
   const root = createRoot(dom.window.document.getElementById("root"));
   const render = () => React.act(async () => root.render(React.createElement(Harness)));
   const settle = (request, label) => React.act(async () => {
-    request.resolve({ ok: true, json: async () => makeOverlay(label) });
+    request.resolve({ ok: true, status: 200, json: async () => makeOverlay(label) });
     await new Promise(resolve => setTimeout(resolve, 10));
   });
   const assertHidden = start => {
@@ -1317,7 +1317,7 @@ test("U03k host serializes mutations and reconciles only a committed current vie
     await new Promise(resolve => setTimeout(resolve, 10));
   });
   const settleOverlay = (index, id) => React.act(async () => {
-    requests[index].resolve({ ok: true, json: async () => makeOverlay(id) });
+    requests[index].resolve({ ok: true, status: 200, json: async () => makeOverlay(id) });
     await new Promise(resolve => setTimeout(resolve, 10));
   });
   const presentation = { operation: "reserve", requestedCount: 1, canPost: true };
@@ -2593,6 +2593,12 @@ test("MIG-0514 RH-014 exact event path admission and redirect metadata fail clos
   for (const meta of [
     { ok: true, status: 0, type: "opaqueredirect" },
     { ok: true, status: 200, type: "basic", redirected: true },
+    ...Array.from({ length: 99 }, (_, i) => ({ ok: true, status: 201 + i, type: "basic" })),
+    { ok: true, status: undefined, type: "basic" },
+    { ok: true, status: "200", type: "basic" },
+    { ok: true, status: null, type: "basic" },
+    { ok: true, status: 0, type: "opaque" },
+    { ok: false, status: 200, type: "basic" },
     ...[301,302,303,304,307,308].map(status => ({ ok: true, status, type: "basic" })),
   ]) {
     let attempted = 0, bodyReads = 0;
