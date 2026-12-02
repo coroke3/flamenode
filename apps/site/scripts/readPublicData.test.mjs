@@ -955,6 +955,39 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     assert.equal(reader.statements(), 1);
   });
 
+  it("SEC-558: D1 JSON decoding is independent of transport chunk segmentation", async () => {
+    const encoder = new TextEncoder();
+    // Initial BOM, a supplementary scalar across the internal 64 KiB block,
+    // an embedded BOM and escaped controls must retain Response.json parity.
+    const payload = encoder.encode("\uFEFF" + JSON.stringify({
+      value: "a".repeat(65521) + "😀" + "中\uFEFF\t\u0000" + "z".repeat(300),
+    }));
+    const malformed = new Uint8Array(payload);
+    const scalarStart = malformed.findIndex(byte => byte === 0xf0);
+    assert.equal(scalarStart, 65534, "scalar spans the internal decode-block boundary");
+    malformed[scalarStart + 1] = 0x20;
+    for (const bytes of [payload, malformed, Uint8Array.from([0x22,0xf0,0x9f,0x92,0x22])]) {
+      const expected = await new Response(bytes).json();
+      for (const widths of [[1], [2, 8191, 65535], [bytes.byteLength + 1]]) {
+        let offset = 0, index = 0, empty = false;
+        const stream = new ReadableStream({
+          pull(controller) {
+            if (offset === bytes.byteLength) { controller.close(); return; }
+            if (!empty) { empty = true; controller.enqueue(new Uint8Array()); return; }
+            empty = false;
+            const end = Math.min(offset + widths[index++ % widths.length], bytes.byteLength);
+            controller.enqueue(bytes.subarray(offset, end));
+            offset = end;
+          },
+        }, { highWaterMark: 0 });
+        const actual = await MIGRATED.readD1HttpJsonResponse(new Response(stream), bytes.byteLength);
+        assert.deepEqual(actual, expected);
+        assert.equal(stream.locked, false);
+      }
+    }
+    assert.equal(await MIGRATED.readD1HttpJsonResponse(new Response(new Uint8Array()), 0), null);
+  });
+
   it("SEC-558: stalled response cancellation cannot delay overflow rejection", async () => {
     for (const rejectCancel of [false, true]) {
       let settleCancel;

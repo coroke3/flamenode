@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { rebuildTarget } from "../workers/json-generator/rebuild.ts";
 import { PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY } from "../workers/shared/publicVisibilityManifest.ts";
 import { reconcileStaticArtifacts } from "../workers/json-generator/staticArtifactTracking.ts";
-import { buildPublicSite, runBuildCommand } from "../apps/site/scripts/buildPublicSite.ts";
+import { buildPublicSite, runBuildCommand, safeBuildEnv } from "../apps/site/scripts/buildPublicSite.ts";
 import { captureEnv, parsePublicBuildGenerationReceipt, produceSnapshots, main as snapshotMain, parseSnapshotCliArgs, writeSnapshotDir, wrapSnapshot, sitemapVideoMatchesDetail, readPublicVideoIds, limitedDb, overlayDb, LIST_FIRST_PAGE_SIZE, MAX_SNAPSHOT_BYTES } from "../apps/site/scripts/produceSnapshots.ts";
 import {
   loadAboutStatsSnapshot,
@@ -2633,7 +2633,7 @@ test("MIG-0509 regression: snapshot writer rejects noncanonical build-local path
     "snapshot/top/current.json", "snapshot/trending/current.json",
     "snapshot/users-index/current.json", "snapshot/public-x-icon-map/current.json",
     "snapshot/event-index/current.json", "snapshot/event-detail/index.json",
-    ...(process.platform === "win32" ? [] : ["snapshot/event-detail/Index.json"]),
+    // Case-distinct aliases have their own native-filesystem fixture below.
     "snapshot/event-release/-event.json",
     "snapshot/video-detail/_video.json", "snapshot/user-profile/index.json",
     "snapshot/user-profile/__proto__.works.2.json", "snapshot/user-profile/index.collabs.5.json",
@@ -2825,6 +2825,88 @@ test("MIG-0509 regression: Windows snapshot paths reject case-insensitive file a
       keys.join(" <> "),
     );
   }
+});
+
+test("MIG-0509 regression: snapshot case collision checks use the actual sibling parent", async () => {
+  const { assertSnapshotFilesystemCase } = await import("../apps/site/scripts/produceSnapshots.ts");
+  const root = path.resolve(os.tmpdir(), "mig0509-case-simulated");
+  const snapshots = [
+    "snapshot/event-detail/index.json",
+    "snapshot/event-detail/Index.json",
+    "snapshot/Event-detail/foo.json",
+    "snapshot/Event-detail/Foo.json",
+    "snapshot/video-detail/ordinary.json",
+  ].map(key => ({key}));
+  assert.doesNotThrow(() => assertSnapshotFilesystemCase(root, [snapshots[0],snapshots[4]],
+    () => assert.fail("noncolliding paths must not probe")));
+  const parent = path.join(root,"snapshot");
+  const lower = path.join(parent,"event-detail");
+  const upper = path.join(parent,"Event-detail");
+  const seen = [];
+  assert.throws(() => assertSnapshotFilesystemCase(root, snapshots, dir => {
+    seen.push(dir);
+    return false;
+  }), /case-insensitive path collision/);
+  assert.deepEqual(seen,[parent],"directory aliases reject before probing child directories");
+  seen.length = 0;
+  assert.doesNotThrow(() => assertSnapshotFilesystemCase(root,snapshots,dir => {
+    seen.push(dir);
+    return true;
+  }));
+  assert.equal(seen[0],parent);
+  assert.deepEqual(new Set(seen),new Set([parent,lower,upper]));
+  assert.equal(seen.length,3);
+  seen.length = 0;
+  assert.throws(() => assertSnapshotFilesystemCase(root,snapshots,dir => {
+    seen.push(dir);
+    return dir !== upper;
+  }),/case-insensitive path collision/);
+  assert.equal(seen.at(-1),upper,"case-sensitive parent does not prove all children");
+  assert.throws(() => assertSnapshotFilesystemCase(root,snapshots,() => {
+    throw new Error("probe refused");
+  }),/probe refused/);
+});
+
+test("MIG-0509 regression: writer checks case aliases on its native destination before overwriting", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),"mig0509-native-case-"));
+  try {
+    for (const [label,keys,parentRelative] of [
+      ["file",["snapshot/event-detail/index.json","snapshot/event-detail/Index.json"],"snapshot/event-detail"],
+      ["directory",["snapshot/event-detail/index.json","snapshot/Event-detail/other.json"],"snapshot"],
+    ]) {
+      const out = path.join(root,label);
+      const parent = path.join(out,parentRelative);
+      fs.mkdirSync(path.dirname(path.join(out,keys[0])),{recursive:true});
+      // Independent native lookup control in the very directory whose sibling
+      // names collide. The Win32 lexical policy remains deliberately stricter.
+      const control = path.join(parent,"independent-case-a");
+      fs.writeFileSync(control,"probe",{flag:"wx"});
+      const insensitive = process.platform === "win32" ||
+        fs.existsSync(path.join(parent,"independent-case-A"));
+      fs.unlinkSync(control);
+      const generation = "native-case-" + label;
+      const snapshots = keys.map(key => wrapSnapshot(key,generation,{key}));
+      const result = {
+        ...produced.result, snapshots,
+        manifest:{schemaVersion:1,generation,allowedKeys:keys,blockedKeys:[]},
+        rules:{title:"new rules"},
+      };
+      const before = [[keys[0],"previous payload"],["manifest.json","previous manifest"],
+        ["rules-current.json","previous rules"],["sentinel.txt","keep"]];
+      for (const [key,value] of before) fs.writeFileSync(path.join(out,key),value);
+      if (insensitive) {
+        assert.throws(() => writeSnapshotDir(out,result),/case-insensitive path collision/);
+        for (const [key,value] of before) assert.equal(fs.readFileSync(path.join(out,key),"utf8"),value,key);
+      } else {
+        const env = writeSnapshotDir(out,result);
+        for (const snapshot of snapshots) assert.equal(fs.readFileSync(path.join(out,snapshot.key),"utf8"),snapshot.json);
+        assert.deepEqual(JSON.parse(fs.readFileSync(env.FLAMENODE_SNAPSHOT_MANIFEST_FILE,"utf8")),result.manifest);
+        assert.equal(fs.readFileSync(path.join(out,"sentinel.txt"),"utf8"),"keep");
+      }
+      assert.equal(fs.readdirSync(parent).some(name => name.startsWith(".snapshot-case-probe-")),false,
+        "temporary probe is removed in both outcomes");
+    }
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
 });
 
 test("MIG-0509 regression: mirror rejects missing result arrays instead of treating them as empty", async () => {
@@ -3859,5 +3941,51 @@ test("SEC-952: batched producer fails closed when a marked public mutation lands
       "only the injected source mutation and its same-transaction generation marker write the source");
   } finally {
     sqlite.close();
+  }
+});
+
+test("MIG-0509 regression: reused snapshot output clears stale rules and rejects unsafe rules targets", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mig0509-rules-reuse-"));
+  const key = "snapshot/top/current.json";
+  const makeResult = (generation, rules) => ({
+    ...produced.result,
+    snapshots: [wrapSnapshot(key, generation, { generation })],
+    manifest: { schemaVersion: 1, generation, allowedKeys: [key], blockedKeys: [] },
+    rules,
+  });
+  try {
+    for (const [initial, next] of [[true, false], [false, false], [true, true], [false, true]]) {
+      const out = path.join(root, `transition-${initial}-${next}`);
+      const oldEnv = writeSnapshotDir(out, makeResult("old", initial ? { version: "old" } : null));
+      fs.writeFileSync(path.join(out, "sentinel.txt"), "keep");
+      const nextEnv = writeSnapshotDir(out, makeResult("new", next ? { version: "new" } : null));
+      const child = safeBuildEnv(oldEnv, out, "new");
+      const rulesFile = path.join(out, "rules-current.json");
+      assert.equal(fs.existsSync(rulesFile), next);
+      assert.equal(nextEnv.FLAMENODE_RULES_SNAPSHOT_FILE, next ? rulesFile : undefined);
+      assert.equal(child.FLAMENODE_RULES_SNAPSHOT_FILE, next ? rulesFile : undefined);
+      if (next) assert.deepEqual(JSON.parse(fs.readFileSync(rulesFile, "utf8")), { version: "new" });
+      assert.equal(JSON.parse(fs.readFileSync(path.join(out, key), "utf8")).generation, "new");
+      assert.equal(JSON.parse(fs.readFileSync(path.join(out, "manifest.json"), "utf8")).generation, "new");
+      assert.equal(fs.readFileSync(path.join(out, "sentinel.txt"), "utf8"), "keep");
+    }
+    for (const kind of ["directory", "hardlink", ...(process.platform === "win32" ? [] : ["symlink"])]) {
+      const out = path.join(root, kind);
+      const old = makeResult("old", null);
+      writeSnapshotDir(out, old);
+      const outside = path.join(root, `${kind}-sentinel`);
+      fs.writeFileSync(outside, "outside");
+      const rulesFile = path.join(out, "rules-current.json");
+      if (kind === "directory") fs.mkdirSync(rulesFile);
+      else if (kind === "hardlink") fs.linkSync(outside, rulesFile);
+      else fs.symlinkSync(outside, rulesFile, "file");
+      assert.throws(() => writeSnapshotDir(out, makeResult("new", null)), /unsafe output target/);
+      assert.equal(fs.readFileSync(path.join(out, key), "utf8"), old.snapshots[0].json);
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out, "manifest.json"), "utf8")), old.manifest);
+      assert.equal(fs.readFileSync(outside, "utf8"), "outside");
+      assert.ok(fs.lstatSync(rulesFile));
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

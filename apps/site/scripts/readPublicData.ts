@@ -439,6 +439,7 @@ export const D1_HTTP_TIMEOUT_MS = 15_000;
 // to this query-result limit (the documented REST exception is import/export).
 // Count bytes from Fetch's decoded body stream; Content-Length may describe gzip bytes.
 export const MAX_D1_HTTP_RESPONSE_BYTES = 50_000_000;
+const D1_HTTP_DECODE_BLOCK_BYTES = 64 * 1024;
 export const D1_HTTP_ENV = {
   accountId: "CLOUDFLARE_ACCOUNT_ID",
   databaseId: "FLAMENODE_D1_DATABASE_ID",
@@ -661,6 +662,11 @@ export async function readD1HttpJsonResponse(
   }
   const decoder = new TextDecoder("utf-8");
   const chunks: string[] = [];
+  // Transport segmentation is not a resource bound: tiny and empty chunks
+  // could otherwise grow the decoded-string array independently of byte count.
+  // Decode fixed-size blocks; at 50 MB there are at most 763 array entries.
+  const decodeBlock = new Uint8Array(Math.min(maxBytes, D1_HTTP_DECODE_BLOCK_BYTES));
+  let used = 0;
   let bytes = 0;
   let complete = false;
   try {
@@ -673,9 +679,20 @@ export async function readD1HttpJsonResponse(
       if (!(value instanceof Uint8Array)) return null;
       bytes += value.byteLength;
       if (bytes > maxBytes) return null;
-      chunks.push(decoder.decode(value, { stream: true }));
+      for (let offset = 0; offset < value.byteLength;) {
+        const take = Math.min(decodeBlock.length - used, value.byteLength - offset);
+        decodeBlock.set(value.subarray(offset, offset + take), used);
+        used += take;
+        offset += take;
+        if (used === decodeBlock.length) {
+          chunks.push(decoder.decode(decodeBlock, { stream: true }));
+          used = 0;
+        }
+      }
     }
-    chunks.push(decoder.decode());
+    // One decoder preserves split UTF-8/BOM and replacement semantics across
+    // blocks; final decode also flushes an incomplete trailing scalar.
+    chunks.push(decoder.decode(decodeBlock.subarray(0, used)));
     try {
       return JSON.parse(chunks.join(""));
     } catch {

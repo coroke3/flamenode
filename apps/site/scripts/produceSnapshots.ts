@@ -176,6 +176,62 @@ export function assertSnapshotWritePaths(
 }
 
 /**
+ * Probe an actual parent directory, not process.platform or the filesystem
+ * containing the output root. Per-directory case semantics can differ.
+ * Only called after the complete lexical and existing-target preflight.
+ * The temporary entry is private/unique and removed before any payload write.
+ */
+function probeSnapshotDirectoryCase(directory: string): boolean {
+  fs.mkdirSync(directory, { recursive: true });
+  const probe = fs.mkdtempSync(path.join(directory, ".snapshot-case-probe-a-"));
+  try {
+    const alternate = path.join(directory, path.basename(probe).replace(
+      ".snapshot-case-probe-a-", ".snapshot-case-probe-A-"));
+    try {
+      fs.lstatSync(alternate);
+      return false;
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+        return true;
+      }
+      throw error;
+    }
+  } finally {
+    fs.rmdirSync(probe);
+  }
+}
+
+/**
+ * Check only parents with case-distinct ASCII sibling names. All keys
+ * have already passed assertSnapshotWritePaths. Check ancestors first:
+ * never probe through a directory pair that might itself alias.
+ * Ordinary noncolliding builds do not perform any filesystem probes.
+ */
+export function assertSnapshotFilesystemCase(
+  outDir: string,
+  snapshots: readonly Pick<ProducedSnapshot, "key">[],
+  caseSensitive: (directory: string) => boolean,
+): void {
+  const entries = new Map<string, string>();
+  const parents = new Set<string>();
+  for (const { key } of snapshots) {
+    let parent = "";
+    for (const part of key.split("/")) {
+      const folded = parent + "/" + part.toLowerCase();
+      const prior = entries.get(folded);
+      if (prior !== undefined && prior !== part) parents.add(parent);
+      entries.set(folded, part);
+      parent = parent ? parent + "/" + part : part;
+    }
+  }
+  for (const parent of [...parents].sort((a, b) => a.length - b.length)) {
+    if (!caseSensitive(path.resolve(outDir, parent))) {
+      throw new Error("snapshot writer: case-insensitive path collision");
+    }
+  }
+}
+
+/**
  * Preflight every destination before the writer creates directories or touches
  * any payload. lstat (not stat) is intentional: an existing symlink must not
  * be followed for either a directory component or a final file. Hard-linked
@@ -194,7 +250,6 @@ export function assertSnapshotWritePaths(
 function assertSafeSnapshotWriteTargets(
   outDir: string,
   snapshots: readonly Pick<ProducedSnapshot, "key">[],
-  hasRules: boolean,
 ): void {
   const root = path.resolve(outDir);
   const lstatIfPresent = (target: string): ReturnType<typeof fs.lstatSync> | null => {
@@ -216,7 +271,7 @@ function assertSafeSnapshotWriteTargets(
   const targets = [
     ...snapshots.map(({ key }) => key),
     "manifest.json",
-    ...(hasRules ? ["rules-current.json"] : []),
+    "rules-current.json",
   ];
   for (const relative of targets) {
     const parts = relative.split("/");
@@ -781,26 +836,40 @@ export function writeSnapshotDir(outDir: string, result: ProduceResult): Record<
   // Check the entire key set before touching any output, not during the loop.
   assertUniqueSnapshotKeys(result.snapshots);
   assertSnapshotWritePaths(result.snapshots);
-  // Validate payload, manifest and optional rules destinations as one set,
-  // before mkdir/write can create or alter any part of the output tree.
-  assertSafeSnapshotWriteTargets(outDir, result.snapshots, result.rules !== null);
+  // Validate payload, manifest and rules destinations as one set, even
+  // when rules are absent: an old writer-owned rules file must be removed.
+  // Do not touch any output until every destination has been checked.
+  assertSafeSnapshotWriteTargets(outDir, result.snapshots);
+  // Win32 already rejects case-fold aliases lexically. Other platforms
+  // preserve case-distinct keys only when their actual parent permits them.
+  // The probe may create empty parent directories, but cannot write any
+  // snapshot payload, manifest or rules before all collisions are checked.
+  if (process.platform !== "win32") {
+    assertSnapshotFilesystemCase(outDir, result.snapshots, probeSnapshotDirectoryCase);
+  }
   for (const snapshot of result.snapshots) {
     const file = path.join(outDir, snapshot.key);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, snapshot.json);
   }
   const manifestFile = path.join(outDir, "manifest.json");
-  fs.writeFileSync(manifestFile, JSON.stringify(result.manifest, null, 2));
   const env: Record<string, string> = {
     FLAMENODE_SNAPSHOT_DIR: outDir,
     FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile,
     FLAMENODE_SNAPSHOT_GENERATION: result.manifest.generation,
   };
+  const rulesFile = path.join(outDir, "rules-current.json");
   if (result.rules !== null) {
-    const rulesFile = path.join(outDir, "rules-current.json");
     fs.writeFileSync(rulesFile, JSON.stringify(result.rules));
     env.FLAMENODE_RULES_SNAPSHOT_FILE = rulesFile;
+  } else {
+    // A direct --out caller may reuse its directory. Rules are a plain file,
+    // outside the verified manifest; leaving the old file would make a later
+    // safeBuildEnv() select stale terms even though this result has no rules.
+    fs.rmSync(rulesFile, { force: true });
   }
+  // Publish the manifest only after handling the optional rules artifact.
+  fs.writeFileSync(manifestFile, JSON.stringify(result.manifest, null, 2));
   return env;
 }
 
