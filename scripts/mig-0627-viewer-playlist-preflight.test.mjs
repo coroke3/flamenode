@@ -1,6 +1,6 @@
 // MIG-0627 U02d viewer/event-playlist PREP only: actual mounted Hono route,
 // in-memory SQLite D1 and fake R2. No runtime reader retirement or deployment.
-// T06 characterizes a privacy gap; it must NOT be interpreted as safe behavior.
+// T06 enforces removal of individually revoked playlist videos in visibility-enforce mode.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { runUnderRootTsx } from "../apps/api/test/support/personalHarness.mjs";
@@ -137,15 +137,22 @@ if (runUnderRootTsx(import.meta.url)) {
     assertZeroDb(h);
   });
 
-  test("MIG-0627 U02d viewer T06: KNOWN GAP - revoked video persists inside stale playlist", async (t) => {
+  test("MIG-0627 U02d viewer T06: enforce mode removes individually revoked videos from a still-public playlist", async (t) => {
     const h = harness(t, "enforce");
     await putBase(h);
+    await h.storage.put(playlistKey, {
+      ...playlist,
+      items: [
+        ...playlist.items,
+        { id: "vid-third", title: "Third Video", display_name: "Third Author", youtube_video_id: "youtube_third" },
+      ],
+    });
     await putManifest(h, [fenced("video", "vid-other")]);
     const { response, payload } = await h.request();
     assert.equal(response.status, 200);
-    // This currently reproduces the bug, not a desired security contract:
-    // artifactVisibility has no event_slots case to remove fenced video IDs.
-    assert.deepEqual(payload.playlistItems.map((item) => item.id), ["vid-main", "vid-other"]);
+    assert.deepEqual(payload.playlistItems.map((item) => item.id), ["vid-main", "vid-third"]);
+    assert.equal(payload.playlistLabel, "Public Event 上映順");
+    assert.doesNotMatch(JSON.stringify(payload), /vid-other|Other Video|Other Author|youtube_other/);
     assert.equal(h.reads.filter((key) => key === manifestKey).length, 2);
     assertPrivate(response);
     assertZeroDb(h);
