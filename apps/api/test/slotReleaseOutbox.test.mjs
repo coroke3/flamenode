@@ -213,3 +213,41 @@ test("MIG-0656: CURRENT #660 malformed legacy UTF-16 rendering parity (予約グ
     assert.equal(payload.event_id, "ev-1");
   }
 });
+
+test("MIG-0656: trimmed legacy notification groups reject mixed subjects in every order before planning SQL", () => {
+  for (const [ownerA, ownerB, xA, xB] of [
+    [null, "u1", "x1", "x1"], ["", "u1", "x1", "x1"],
+    [null, null, "x1", "x2"], ["", "", "x1", null],
+    [null, "", null, null], ["u1", "u2", "x1", "x1"],
+    ["u1", "u1", "x1", "x2"],
+  ]) {
+    const a = row("a", "g ", ownerA, { x_user_id: xA });
+    const b = row("b", "g", ownerB, { x_user_id: xB });
+    for (const mixed of [[a,b], [b,a]]) {
+      for (const rows of [mixed, [row("unrelated"), ...mixed]]) {
+        let ids = 0;
+        assert.throws(() => buildSlotReleaseOutboxStatements({
+          ...opts(rows), makeId: () => "id-" + (++ids),
+        }), /slot_release_notification_mixed_owners/);
+        assert.equal(ids, 0, "validate all subjects before constructing notification plans");
+      }
+    }
+  }
+  for (const owner of [null, ""]) {
+    for (const x of [null, "x1"]) {
+      const rows = [row("a", "g ", owner, { x_user_id: x }),
+        row("b", "g", owner, { x_user_id: x })];
+      assert.deepEqual(buildSlotReleaseOutboxStatements(opts(rows)),
+        { statements: [], dedupeKeys: [] });
+    }
+  }
+  const db = setup();
+  try {
+    const valid = buildSlotReleaseOutboxStatements(opts([row("a", "g "), row("b", "g")]));
+    assert.deepEqual(valid.dedupeKeys, ["slot_force_released:ev-1:a:g:3"]);
+    assert.equal(run(db, valid.statements[0]), 1);
+    const stored = db.prepare("SELECT recipient_user_id,payload_json FROM notification_outbox").get();
+    assert.equal(stored.recipient_user_id, "u1");
+    assert.match(JSON.parse(stored.payload_json).content, /対象枠数: 2/);
+  } finally { db.close(); }
+});

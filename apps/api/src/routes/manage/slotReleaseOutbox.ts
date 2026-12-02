@@ -84,16 +84,23 @@ export function buildSlotReleaseOutboxStatements(input: {
     existing.push(row);
     groups.set(groupKey, existing);
   }
+  // Validate every grouped notification subject before constructing any
+  // SQL or invoking makeId. The no-recipient shortcut must not make mixed
+  // owners acceptable merely because a different legacy row comes first.
+  for (const group of groups.values()) {
+    const representative = group[0]!;
+    if (group.some(row =>
+        row.reserved_by_user_id !== representative.reserved_by_user_id ||
+        row.x_user_id !== representative.x_user_id)) {
+      throw new Error("slot_release_notification_mixed_owners");
+    }
+  }
   const statements: SQL[] = [], dedupeKeys: string[] = [];
   for (const group of groups.values()) {
     const representative = group[0]!;
     const recipient = representative.reserved_by_user_id;
     if (!recipient) continue;
     const groupId = representative.reservation_group_id?.trim() || null;
-    if (group.some(row => row.reserved_by_user_id !== recipient ||
-        row.x_user_id !== representative.x_user_id)) {
-      throw new Error("slot_release_notification_mixed_owners");
-    }
     const dedupeKey = "slot_force_released:" + input.eventId + ":" +
       representative.id + ":" + (groupId ?? "solo") + ":" + representative.version;
     const payloadJson = JSON.stringify(slotReleaseNotificationPayload(
