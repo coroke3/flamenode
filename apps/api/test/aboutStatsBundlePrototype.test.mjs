@@ -607,27 +607,42 @@ test("U02b cache adapter rejects mismatched cache receipts and repairs the verif
   // A stream that never settles its first read and a cleanup promise that
   // never settles must still become a cache miss and return verified bytes.
   const stalled = bundleCacheFixture();
-  let stalledCancels = 0;
+  let stalledReads = 0, stalledCancels = 0, stalledReleases = 0;
   const stalledBody = new ReadableStream({
     pull() { return new Promise(() => {}); },
+    cancel() { return new Promise(() => {}); },
   });
-  // Observe the reader-level cancellation request. The underlying stream's
-  // cancel callback may be deferred while its pull promise is unresolved.
-  const getStalledReader = stalledBody.getReader.bind(stalledBody);
-  stalledBody.getReader = () => {
+  const stalledResponse = new Response(stalledBody, { headers });
+  // bundleCacheFixture.match() normally clones the stored Response. A clone
+  // uses a different tee branch, so instrumenting the original body's
+  // getReader() would not observe the reader actually used by the adapter.
+  // Return this exact one-shot response instead, as a Cache API hit receipt.
+  const observedBody = stalledResponse.body;
+  const getStalledReader = observedBody.getReader.bind(observedBody);
+  observedBody.getReader = () => {
     const reader = getStalledReader();
+    const read = reader.read.bind(reader);
     const cancel = reader.cancel.bind(reader);
+    const release = reader.releaseLock.bind(reader);
+    reader.read = () => { stalledReads++; return read(); };
     reader.cancel = reason => {
       stalledCancels++;
       return cancel(reason);
     };
+    reader.releaseLock = () => { stalledReleases++; return release(); };
     return reader;
   };
-  stalled.data.set(canonical.cacheKey, new Response(stalledBody, { headers }));
+  stalled.cache.match = async key => {
+    stalled.log.push(["match", key.url, key.method]);
+    return stalledResponse;
+  };
   const stalledResult = await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, stalled.cache);
   await assertBundleCacheSuccess(stalledResult, statsA, "MISS");
   assert.deepEqual(stalled.log.map(x => x[0]), ["match", "put"]);
+  assert.equal(stalledReads, 1, "the instrumented reader is the actual stalled cache read");
   assert.equal(stalledCancels, 1, "reader cancellation is requested once without awaiting cleanup");
+  assert.equal(stalledReleases, 1, "the stalled reader lock is released");
+  assert.equal(observedBody.locked, false);
 
   // Cache API lookup is also only an optimization: a non-settling match and
   // a non-settling best-effort repair must not pin the verified response.
