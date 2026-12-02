@@ -188,6 +188,23 @@ function validAuditDetailScope(data: AdminAuditDetailResponse, id: string): bool
   return true;
 }
 
+/** CURRENT and Hono select at most 50 distinct restore runs, newest first.
+ * Equal timestamps have no specified tie order. The same audit log can have
+ * multiple restore attempts, and a missing joined log is valid history.
+ */
+function validAuditRestoreHistory(data: AdminAuditRestoreResponse): boolean {
+  const { runs } = data;
+  if (runs.length > 50) return false;
+  const ids = new Set<string>();
+  for (let index = 0; index < runs.length; index += 1) {
+    const run = runs[index];
+    if (ids.has(run.id) ||
+        (index > 0 && runs[index - 1].executed_at < run.executed_at)) return false;
+    ids.add(run.id);
+  }
+  return true;
+}
+
 export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(input, init)): AuditAuditApi {
   // Audit reads must never accept a followed redirect as a schema-shaped payload.
   // Keep this local to the audit API; shared getJson semantics for other Ops routes remain unchanged.
@@ -207,8 +224,11 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       // row's metadata or restore eligibility with the requested payload.
       return validAuditDetailScope(result.data, id) ? result : { status: "unavailable" };
     },
-    runs(signal) {
-      return getValidated(readFetch,"/api/admin-read/audit/restore",AdminAuditRestoreResponseSchema,signal);
+    async runs(signal) {
+      const result = await getValidated<AdminAuditRestoreResponse>(readFetch,
+        "/api/admin-read/audit/restore", AdminAuditRestoreResponseSchema, signal);
+      if (result.status !== "ok") return result;
+      return validAuditRestoreHistory(result.data) ? result : { status: "unavailable" };
     },
     settings(signal) {
       return getValidated(readFetch,"/api/admin-read/audit-settings",AdminAuditSettingsResponseSchema,signal);

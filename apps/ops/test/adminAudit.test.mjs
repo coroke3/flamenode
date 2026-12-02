@@ -860,6 +860,37 @@ test("MIG-0733 U02/U03: detail, restore run and audit settings endpoints use val
   const invalid=createAdminAuditApi(async()=>new Response(JSON.stringify({rows:[]}),{status:200}));
   assert.equal((await invalid.detail("a")).status,"unavailable");
   assert.equal((await invalid.settings()).status,"unavailable");
+
+  // Restore history is a bounded SQL result, not an arbitrary client slice.
+  const makeRun = (index, executed_at = 1735776000 - index) => ({
+    id: "run-" + index, audit_log_id: "aud-1", status: "success",
+    executed_at, executed_by_user_id: "admin", reason: "repair",
+    error_message: null, log: index % 2 ? null : { table_name: "videos", target_id: "v1" },
+  });
+  const full = Array.from({ length: 50 }, (_, i) => makeRun(i));
+  const readHistory = async (runs, expected) => {
+    const signal = new AbortController().signal;
+    let reads = 0;
+    const api = createAdminAuditApi(async (url, init) => {
+      reads += 1;
+      assert.equal(url, "/api/admin-read/audit/restore");
+      assert.equal(init.cache, "no-store");
+      assert.equal(init.credentials, "same-origin");
+      assert.equal(init.signal, signal);
+      return new Response(JSON.stringify({ runs }), { status: 200 });
+    });
+    assert.deepEqual(await api.runs(signal),
+      expected === "ok" ? { status: "ok", data: { runs } } : { status: "unavailable" });
+    assert.equal(reads, 1);
+  };
+  await readHistory([], "ok");
+  await readHistory(full, "ok");
+  await readHistory([makeRun(9, 10), makeRun(1, 10), makeRun(5, 10)], "ok");
+  await readHistory([makeRun(0, -1), makeRun(1, -2)], "ok");
+  await readHistory([...full, makeRun(50)], "unavailable");
+  await readHistory([makeRun(0), makeRun(0, 1735775999)], "unavailable");
+  await readHistory([makeRun(1), makeRun(0)], "unavailable");
+  await readHistory([...full.slice(0, 48), full[49], full[48]], "unavailable");
 });
 
 test("MIG-0733 U02: audit detail must match the exact requested ID before payload reads", async () => {
