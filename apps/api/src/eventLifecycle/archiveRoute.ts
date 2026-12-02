@@ -51,8 +51,15 @@ export function validateEventArchiveRequest(
   ) {
     return { ok: false, message: "イベントIDが不正です。" };
   }
-  const rawId = typeof body.event_id === "string" ? body.event_id.trim() : "";
-  const confirm = typeof body.confirm === "string" ? body.confirm.trim() : "";
+  // CURRENT FormData converts scalar strings to USVString before trim.
+  // JSON can carry escaped lone UTF-16 surrogates. Normalize only the
+  // body fields, never the authoritative URI ID or its percent encoding.
+  const formText = (value: unknown): string => typeof value === "string"
+    ? value.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g,
+        part => part.length === 2 ? part : "\uFFFD").trim()
+    : "";
+  const rawId = formText(body.event_id);
+  const confirm = formText(body.confirm);
   if (!rawId) return { ok: false, message: "event_id が必要です。" };
   if (rawId !== eventId) {
     return { ok: false, message: "イベントIDが一致しません。" };

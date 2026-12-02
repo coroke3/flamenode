@@ -45,6 +45,28 @@ test("MIG-0652 U04 SA-024 T05: missing or invalid confirmation is rejected", () 
   }
 });
 
+test("MIG-0652 U04 SA-024: scalar JSON confirmation preserves CURRENT FormData Unicode conversion", () => {
+  const values = ["legacy\uD800", "legacy\uDC00", "\uDBFF\uDFFF", "\uD83D\uDE00", "\uFFFD",
+    " \uD800\uD83D\uDE00\uDC00 ", "\u3000旧イベント\uFFFD\u3000", "literal%2Fid"];
+  const formText = value => {
+    const form = new FormData();
+    form.append("value", value);
+    return String(form.get("value")).trim();
+  };
+  for (const raw of values) {
+    const uriId = formText(raw);
+    for (const confirm of values) {
+      const transported = JSON.parse(JSON.stringify({ event_id: raw, confirm }));
+      const expected = formText(confirm) === uriId
+        ? { ok: true, eventId: uriId }
+        : { ok: false, message: "確認のため、イベント ID と同じ文字列を入力してください。" };
+      assert.deepEqual(accepted(uriId, transported), expected);
+    }
+    assert.deepEqual(accepted(uriId + "-other", { event_id: raw, confirm: raw }),
+      { ok: false, message: "イベントIDが一致しません。" });
+  }
+});
+
 test("MIG-0652 U04 SA-024 T06: unmounted router cannot write without parent session/DB", async () => {
   const response = await eventLifecycleRoutes.request("https://example.org/e1", {
     method: "DELETE",

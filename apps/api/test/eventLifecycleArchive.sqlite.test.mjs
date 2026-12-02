@@ -938,6 +938,7 @@ test("MIG-0652 U04 SQLite T28: percent-encoded Unicode, spaces, slash and litera
     "旧イベント 2020",
     "legacy/a",
     "literal%2Fid",
+    "legacy\uFFFD\uD83D\uDE00",
     "x".repeat(65),
   ];
   for (const eventId of legacyIds) {
@@ -952,7 +953,10 @@ test("MIG-0652 U04 SQLite T28: percent-encoded Unicode, spaces, slash and litera
       return true;
     } } };
     let response;
-    try { response = await f.request(); } finally { globalThis.caches = priorCache; }
+    try {
+      const raw = eventId === "legacy\uFFFD\uD83D\uDE00" ? "legacy\uD800\uD83D\uDE00" : eventId;
+      response = await f.request(eventId, { event_id: raw, confirm: raw });
+    } finally { globalThis.caches = priorCache; }
     assert.equal(response.status, 200, "transport failed for " + JSON.stringify(eventId));
     assert.deepEqual(await response.json(), { ok: true, pendingPublicReflection: true });
     assert.equal(response.headers.get("cache-control"), "private, no-store");
@@ -983,29 +987,37 @@ test("MIG-0652 U04 SQLite T28: percent-encoded Unicode, spaces, slash and litera
   }
 });
 
-test("MIG-0652 U04 SQLite T29: URL-decoded legacy ID cannot be forged by an encoded-looking JSON body", async () => {
-  const eventId = "legacy/a";
-  const f = setup({
-    eventId,
-    enforceOrigin: true, enforceSession: true, enforceWriteGuard: true,
-  });
-  const response = await f.request(eventId, {
-    event_id: "legacy%2Fa",
-    confirm: "legacy%2Fa",
-  });
-  assert.equal(response.status, 400);
-  assert.deepEqual(await response.json(), {
-    ok: false, message: "イベントIDが一致しません。",
-  });
-  assert.equal(f.d1.stats.batches, 0);
-  assert.deepEqual(f.timeline, []);
-  assert.equal(
-    f.sqlite.prepare("SELECT visibility_status FROM events WHERE id = ?").get(eventId)?.visibility_status,
-    "public",
-  );
-  assert.equal(f.read("audit_logs").length, 0);
-  assert.equal(f.read("public_visibility_fences").length, 0);
-  assert.equal(f.read("static_rebuild_queue").length, 0);
+test("MIG-0652 U04 SQLite T29: canonicalized JSON cannot override URI identity or bypass confirmation", async () => {
+  for (const scenario of [
+    { id: "legacy/a", event_id: "legacy%2Fa", confirm: "legacy%2Fa", message: "イベントIDが一致しません。" },
+    { id: "legacy\uFFFD/a", event_id: "other\uD800/a", confirm: "other\uD800/a", message: "イベントIDが一致しません。" },
+    { id: "legacy\uFFFD/a", event_id: "legacy\uD800/a", confirm: "wrong\uDC00/a",
+      message: "確認のため、イベント ID と同じ文字列を入力してください。" },
+  ]) {
+    const eventId = scenario.id;
+    const f = setup({
+      eventId,
+      enforceOrigin: true, enforceSession: true, enforceWriteGuard: true,
+    });
+    try {
+      const response = await f.request(eventId, {
+        event_id: scenario.event_id,
+        confirm: scenario.confirm,
+      });
+      assert.equal(response.status, 400);
+      assert.deepEqual(await response.json(), { ok: false, message: scenario.message });
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      assert.equal(f.d1.stats.batches, 0);
+      assert.deepEqual(f.timeline, []);
+      assert.equal(
+        f.sqlite.prepare("SELECT visibility_status FROM events WHERE id = ?").get(eventId)?.visibility_status,
+        "public",
+      );
+      assert.equal(f.read("audit_logs").length, 0);
+      assert.equal(f.read("public_visibility_fences").length, 0);
+      assert.equal(f.read("static_rebuild_queue").length, 0);
+    } finally { f.sqlite.close(); }
+  }
 });
 
 test("MIG-0652 U04 SQLite T30: audited archive stays within D1 Free invocation query budget under real auth guards", async () => {
