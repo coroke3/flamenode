@@ -61,6 +61,46 @@ test("MIG-0731 U03a: protected GET/no-store, malformed and denied DTO fail close
   const unauthorized = createAdminModerationApi(async () => resp(401, {}));
   assert.deepEqual(await unauthorized.list(filters), { status: "anonymous" });
 });
+test("MIG-0731 U03a: moderation receipt matches the exact Hono filters and 100-row cap", async () => {
+  const row = fixture.cases[0];
+  const filters = { type: "rights", status: "resolved", overdue: true };
+  const matching = { ...fixture, type: "rights", status: "resolved",
+    cases: [{ ...row, status: "resolved" }] };
+  let calls = 0;
+  const read = async (data, query, expected) => {
+    const client = createAdminModerationApi(async (path, init) => {
+      calls++;
+      assert.equal(path, moderationReadPath(query));
+      assert.equal(init.method, "GET");
+      assert.equal(init.cache, "no-store");
+      return resp(200, data);
+    });
+    const before = calls;
+    assert.equal((await client.list(query)).status, expected);
+    assert.equal(calls, before + 1);
+  };
+  const seed = matching.cases[0];
+  for (const length of [0, 1, 99, 100, 101]) {
+    await read({ ...matching, cases: Array.from({ length }, (_, i) => ({ ...seed, id: "case/" + i })) },
+      filters, length <= 100 ? "ok" : "unavailable");
+  }
+  for (const patch of [{ type: "all" }, { status: "open" }, { overdue: false },
+    { now: -1 }, { now: now + 0.5 }, { now: Number.MAX_SAFE_INTEGER + 1 }]) {
+    await read({ ...matching, ...patch }, filters, "unavailable");
+  }
+  for (const patch of [{ id: "" }, { status: "open" }, { case_type: "void" },
+    { due_at: null }, { due_at: now }, { due_at: now + 1 }]) {
+    await read({ ...matching, cases: [{ ...seed, ...patch }] }, filters, "unavailable");
+  }
+  await read({ ...matching, cases: [seed, seed] }, filters, "unavailable");
+  await read({ ...matching, cases: [seed, { ...seed, id: "case/a&b" }] }, filters, "ok");
+  // No type predicate under all; status=all has the CURRENT open fallback.
+  await read({ ...fixture, overdue: false, cases: [{ ...row, case_type: "legacy", due_at: null }] },
+    { type: "all", status: "all", overdue: false }, "ok");
+  await read({ ...fixture, overdue: false, cases: [] },
+    { type: "unknown", status: "unknown", overdue: false }, "ok");
+});
+
 test("MIG-0731 U03a: unmounted display includes overdue + escaped private note, never write form", () => {
   const markup = renderToStaticMarkup(React.createElement(AdminModerationContent, {
     data: fixture, filters: { type: "all", status: "open", overdue: true },
@@ -297,7 +337,7 @@ test("MIG-0731 U03 SEC: mounted candidate hides all private cases before fixed d
     const client = createAdminModerationApi(async (_path, init) => {
       if (init.method === "GET") {
         gets++;
-        return resp(200, { ...fixture, cases: [...fixture.cases, { ...fixture.cases[0], id: "case/2", private_note: "SECOND_PRIVATE_NOTE" }] });
+        return resp(200, { ...fixture, overdue: false, cases: [...fixture.cases, { ...fixture.cases[0], id: "case/2", private_note: "SECOND_PRIVATE_NOTE" }] });
       }
       posts++;
       return reply();

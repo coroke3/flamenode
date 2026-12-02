@@ -24,13 +24,32 @@ export function moderationReadPath(filters: ModerationFilters): string {
   if (filters.overdue) params.set("overdue", "1");
   return "/api/admin-read/moderation?" + params.toString();
 }
+/** Match Hono's exact bounded GET receipt, not just its structural schema. */
+const MODERATION_LIMIT = 100;
+function validModerationReceipt(data: AdminModerationResponse, filters: ModerationFilters): boolean {
+  // Hono and CURRENT both map unknown status (including "all") to "open".
+  const type = types.has(filters.type) ? filters.type : "all";
+  const status = statuses.has(filters.status) ? filters.status : "open";
+  if (data.type !== type || data.status !== status || data.overdue !== filters.overdue ||
+      !Number.isSafeInteger(data.now) || data.now < 0 || data.cases.length > MODERATION_LIMIT) return false;
+  const ids = new Set<string>();
+  for (const row of data.cases) {
+    if (!row.id || ids.has(row.id) || row.status !== status ||
+        (type !== "all" && row.case_type !== type) ||
+        (filters.overdue && (row.due_at === null || !(row.due_at < data.now)))) return false;
+    ids.add(row.id);
+  }
+  return true;
+}
+
 export function createAdminModerationApi(fetchFn: OpsFetch = (path, init) => fetch(path, init)) {
   return {
     async list(filters: ModerationFilters, signal?: AbortSignal): Promise<OpsResult<AdminModerationResponse>> {
       const result = await getJson<unknown>(fetchFn, moderationReadPath(filters), signal);
       if (result.status !== "ok") return result;
       const parsed = AdminModerationResponseSchema.safeParse(result.data);
-      return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
+      return parsed.success && validModerationReceipt(parsed.data, filters)
+        ? { status: "ok", data: parsed.data } : { status: "unavailable" };
     },
     /** SA-044 host owned by MIG-0603 (#523). Not called from a mounted Ops route. */
     async resolveCase(caseId: string, body: {
