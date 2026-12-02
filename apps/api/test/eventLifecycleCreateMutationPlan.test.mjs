@@ -2261,3 +2261,42 @@ test("MIG-0652 U03s: combined event-stage budget fails closed for overspend and 
   }), { ok: false, reason: "invalid_base" });
   assert.equal(f.d1.stats.batches, 0);
 });
+
+
+test("MIG-0652 U03t SQLite: late answer inserted after snapshot prevents orphan question deletion", async () => {
+  const f = await stageDeleteSqliteFixture();
+  const { buildStageQuestionD1MutationBatch } =
+    await import("@flamenode/server-core/event/updatePayload");
+  const stage = buildStageQuestionD1MutationBatch({
+    db: f.db,
+    eventId: event.id,
+    existing: [f.before],
+    next: [],
+    deletedAnswers: f.answers,
+    actorUserId: "u_admin",
+    callerQueryCount: 18,
+  });
+  assert.equal(stage.ok, true);
+  // Simulate a concurrent answer writer after the capped snapshot read but
+  // before the single atomic delete/audit batch executes.
+  insert(f.sqlite, "video_custom_answers", {
+    video_id: "v_stage_late",
+    event_id: event.id,
+    question_id: f.before.id,
+    answer_text: "late answer",
+    answer_json: null,
+    created_at: now,
+    updated_at: now,
+  });
+  await assert.rejects(mutateWithAudit(f.db, {
+    mutationStatements: stage.mutationStatements,
+    expectedMutationChanges: stage.expectedMutationChanges,
+    audits: stage.audits,
+  }));
+  assert.equal(f.d1.stats.batches, 1);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM video_custom_answers").get().n, 3);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM event_custom_questions").get().n, 1);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 0);
+  assert.equal(f.sqlite.prepare("SELECT answer_text FROM video_custom_answers WHERE video_id = ?")
+    .get("v_stage_late").answer_text, "late answer");
+});
