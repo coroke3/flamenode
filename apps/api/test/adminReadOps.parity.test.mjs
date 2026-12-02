@@ -3379,12 +3379,49 @@ if (runUnderRootTsx(import.meta.url)) {
       const query = new URLSearchParams(sp).toString();
       const r = await get(`/ops/youtube-playlists${query ? `?${query}` : ""}`);
       assert.deepEqual(r.body, await refPlaylists(sp), JSON.stringify(sp));
+      assert.equal(r.stats.statements, 2, "session plus one configured-prefix/count query");
     }
     const base = (await get("/ops/youtube-playlists")).body;
     assert.equal(base.rows[0].health.level, "critical");
     assert.ok(base.rows.some((x) => x.health.reason === "overdue") && base.rows.some((x) => x.health.reason === "unknown_status"));
     const ev1 = base.rows.find((x) => x.event_id === "ev1");
     assert.deepEqual([ev1.linked_count, ev1.eligible_count, ev1.synced_count], [4, 4, 2]);
+    // Mutate the backing DB after the data SELECT has returned. A second
+    // aggregate query would observe the rival state; the fused statement
+    // must preserve its original snapshot and leave later requests fresh.
+    sqlite.exec("SAVEPOINT mig0626_playlist_snapshot");
+    try {
+      const d1 = createD1(sqlite);
+      const prepare = d1.prepare;
+      let injected = 0;
+      d1.prepare = sql => {
+        const prepared = prepare(sql);
+        if (!sql.includes("admitted_ids AS MATERIALIZED")) return prepared;
+        const bind = prepared.bind;
+        prepared.bind = (...params) => {
+          const bound = bind(...params);
+          const all = bound.all;
+          bound.all = async () => {
+            const receipt = await all();
+            injected++;
+            sqlite.exec("DELETE FROM video_events WHERE event_id = 'ev1'");
+            return receipt;
+          };
+          return bound;
+        };
+        return prepared;
+      };
+      const snapshot = await get("/ops/youtube-playlists", { d1 });
+      const original = snapshot.body.rows.find(row => row.event_id === "ev1");
+      assert.equal(injected, 1);
+      assert.equal(snapshot.stats.statements, 2);
+      assert.deepEqual([original.linked_count, original.eligible_count, original.synced_count], [4, 4, 2]);
+      const next = (await get("/ops/youtube-playlists")).body.rows.find(row => row.event_id === "ev1");
+      assert.deepEqual([next.linked_count, next.eligible_count, next.synced_count], [0, 0, 0]);
+    } finally {
+      sqlite.exec("ROLLBACK TO mig0626_playlist_snapshot; RELEASE mig0626_playlist_snapshot");
+    }
+
 
     // local health copy == real module on a grid of inputs
     const { derivePlaylistSyncHealth: local } = await import("../src/routes/adminRead/playlistHealth.ts");
@@ -3392,6 +3429,115 @@ if (runUnderRootTsx(import.meta.url)) {
     for (const enabled of [0, 1, true, false]) for (const syncStatus of [null, "", "idle", "synced", "failed", "deferred", "scanning", "x"]) for (const next of [null, nows - 8000, nows + 5]) for (const last of [null, nows]) for (const scan of [null, nows]) for (const error of [null, " ", "e"]) for (const [eligible, synced, linked] of [[1, 1, 1], [2, 1, 3], [3, 3, 2], [-1, 0, 0], [Number.NaN, 0, 0]]) {
       const input = { enabled, syncStatus, nextSyncAt: next, lastSyncedAt: last, lastFullScanAt: scan, lastError: error, eligibleCount: eligible, syncedCount: synced, linkedCount: linked, now: nows };
       assert.deepEqual(local(input), derivePlaylistSyncHealth(input));
+    }
+  });
+
+  test("MIG-0626 S2 playlist diagnostics bound visible D1 text and the entire JSON envelope", async () => {
+    const endpoint = "/api/admin-read/ops/youtube-playlists?status=failed";
+    const limit = 64 * 1024;
+    sqlite.exec("SAVEPOINT mig0626_playlist_envelope");
+    try {
+      const read = (options = {}) => call(endpoint, ADMIN, options);
+      const update = sqlite.prepare("UPDATE event_youtube_playlist_sync SET last_error=? WHERE event_id='ev2'");
+      update.run("");
+      const baseline = await read();
+      assert.equal(baseline.status, 200);
+      assert.ok(baseline.body.rows.some(row => row.event_id === "ev2"));
+      const remaining = limit - Buffer.byteLength(baseline.text, "utf8");
+      assert.ok(remaining > 0);
+      for (const [value, unit] of [["a", 1], ["あ", 3], ["😀", 4], ["\u0001", 6], ["\"", 2], ["\\", 2]]) {
+        const text = value.repeat(Math.floor(remaining / unit)) + "a".repeat(remaining % unit);
+        update.run(text);
+        const exact = await read();
+        assert.equal(exact.status, 200);
+        assert.equal(exact.headers.get("cache-control"), "private, no-store");
+        assert.equal(Buffer.byteLength(exact.text, "utf8"), limit);
+        assert.equal(exact.body.rows.find(row => row.event_id === "ev2").last_error, text);
+        assert.equal(exact.stats.statements, 2);
+        assert.equal(exact.stats.writes, 0);
+        assert.equal(exact.stats.batches, 0);
+        update.run(text + "a");
+        const over = await read();
+        assert.equal(over.status, 503);
+        assert.equal(over.headers.get("cache-control"), "private, no-store");
+        assert.deepEqual(over.body, { error: "unavailable" });
+        assert.ok(over.stats.statements <= 3);
+        assert.equal(over.stats.writes, 0);
+      }
+      const canary = "PRIVATE_PLAYLIST_OVERSIZE_0626";
+      update.run(canary + "x".repeat(70_000));
+      const d1 = createD1(sqlite);
+      const prepare = d1.prepare;
+      let rawReceipt;
+      d1.prepare = sql => {
+        const prepared = prepare(sql);
+        if (!sql.includes("AS __raw_text_overflow")) return prepared;
+        const bind = prepared.bind;
+        prepared.bind = (...params) => {
+          const bound = bind(...params);
+          const all = bound.all;
+          bound.all = async () => {
+            const result = await all();
+            rawReceipt = result.results;
+            return result;
+          };
+          return bound;
+        };
+        return prepared;
+      };
+      const refused = await read({ d1 });
+      assert.equal(refused.status, 503);
+      assert.deepEqual(refused.body, { error: "unavailable" });
+      assert.equal(refused.stats.statements, 2, "one combined query even for a refused set");
+      assert.equal(refused.stats.writes, 0);
+      assert.ok(rawReceipt.length > 0);
+      for (const row of rawReceipt) {
+        assert.equal(row.__raw_text_overflow, 1);
+        assert.ok(Object.entries(row).every(([key, value]) => key === "__raw_text_overflow" || value === null));
+      }
+      assert.doesNotMatch(JSON.stringify(rawReceipt), new RegExp(canary));
+      assert.doesNotMatch(refused.text, new RegExp(canary));
+      // Repeated scalar keys for these two CURRENT pages use the first
+      // trimmed value, unlike announcements/rules/health.
+      update.run("");
+      const repeated = await call(endpoint + "&status=synced", ADMIN);
+      assert.deepEqual(repeated.body, (await read()).body);
+      const hugeFilter = await call("/api/admin-read/ops/youtube-playlists?status=" + "z".repeat(limit), ADMIN);
+      assert.equal(hugeFilter.status, 503);
+      assert.deepEqual(hugeFilter.body, { error: "unavailable" });
+      assert.equal(hugeFilter.stats.statements, 1);
+      // The 101st row only establishes hasMore and never contributes its
+      // oversized last_error to the displayed prefix or D1 text transfer.
+      sqlite.exec("DELETE FROM event_youtube_playlist_sync");
+      for (let i = 0; i < 101; i++) {
+        const id = "mig0626-playlist-cap-" + String(i).padStart(3, "0");
+        ins("events", { id, title: id, start_time: T0, updated_at: T0 });
+        ins("event_youtube_playlist_sync", {
+          event_id: id, playlist_id: "PL" + i, enabled: 1, sync_mode: "append",
+          sync_interval_minutes: 1440, sync_status: "failed", next_sync_at: T0 + i,
+          last_synced_at: T0, last_full_scan_at: T0,
+          last_error: i === 100 ? canary + "x".repeat(70_000) : null,
+        });
+      }
+      rawReceipt = undefined;
+      const prefix = await read({ d1: (() => {
+        // Fresh counters while retaining the same receipt capture wrapper.
+        d1.stats.statements = d1.stats.writes = d1.stats.batches = 0;
+        return d1;
+      })() });
+      assert.equal(prefix.status, 200);
+      assert.equal(prefix.body.rows.length, 100);
+      assert.equal(prefix.body.hasMore, true);
+      assert.equal(prefix.stats.statements, 2);
+      assert.ok(prefix.body.rows.every(row => row.last_error === null));
+      assert.ok(prefix.body.rows.every(row => row.linked_count === 0 &&
+        row.eligible_count === 0 && row.synced_count === 0), "empty relations have zero counts");
+      assert.equal(rawReceipt.length, 101);
+      assert.ok(Object.entries(rawReceipt.at(-1)).every(([key, value]) => key === "__raw_text_overflow" ? value === 0 : value === null));
+      assert.doesNotMatch(JSON.stringify(rawReceipt), new RegExp(canary));
+      assert.ok(Buffer.byteLength(prefix.text, "utf8") <= limit);
+    } finally {
+      sqlite.exec("ROLLBACK TO mig0626_playlist_envelope; RELEASE mig0626_playlist_envelope");
     }
   });
 

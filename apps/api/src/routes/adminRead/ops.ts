@@ -1111,14 +1111,101 @@ adminOpsRoutes.get("/security", async (c) => {
 });
 
 // ---- /ops/youtube-playlists (youtube-sync/playlists/page.tsx) ----
-// D1: session + configured events (LIMIT 101) + per-event counts for the visible <= 100 events (one statement,
-// ids passed as one json_each bind; CURRENT chunks the same ids by 80). Rows are ordered by derived health priority.
+// D1: session + ONE configured-prefix/count read (LIMIT 101, aggregate <=100).
+// Both configuration and counts use the same SQLite statement snapshot.
 const MAX_PLAYLIST_SYNC_ROWS = 100;
+
+/** Preserve the CURRENT selected prefix/order, but do not transfer the
+ * 101st sentinel's payload or an over-budget visible set. Charge actual
+ * SQLite TEXT/BLOB bytes even in legacy numeric-affinity fields. The later
+ * exact JSON envelope guard includes counts, health, escaping and filters.
+ * The raw cap is not a claim about the complete hosted D1 wire envelope.
+ */
+function buildYoutubePlaylistConfigSql(where: string): string {
+  return `WITH selected AS MATERIALIZED (
+      SELECT s.event_id AS event_id, e.title AS event_title, s.playlist_id AS playlist_id, s.enabled AS enabled,
+      s.sync_mode AS sync_mode, s.sync_interval_minutes AS sync_interval_minutes, s.sync_status AS sync_status,
+      s.next_sync_at AS next_sync_at, s.last_synced_at AS last_synced_at, s.last_full_scan_at AS last_full_scan_at,
+      s.last_error AS last_error FROM event_youtube_playlist_sync s INNER JOIN events e ON e.id = s.event_id${where} ORDER BY CASE s.sync_status WHEN 'failed' THEN 4 WHEN 'deferred' THEN 3 WHEN 'scanning' THEN 2 ELSE 1 END DESC, s.next_sync_at ASC, e.title ASC LIMIT ?
+    ), numbered AS MATERIALIZED (
+      SELECT selected.*, ROW_NUMBER() OVER (
+        ORDER BY CASE sync_status WHEN 'failed' THEN 4 WHEN 'deferred' THEN 3 WHEN 'scanning' THEN 2 ELSE 1 END DESC,
+          next_sync_at ASC, event_title ASC
+      ) AS ordinal FROM selected
+    ), admission AS (
+      SELECT COALESCE(SUM(CASE WHEN typeof(event_id) IN ('text','blob') THEN length(CAST(event_id AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(event_title) IN ('text','blob') THEN length(CAST(event_title AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(playlist_id) IN ('text','blob') THEN length(CAST(playlist_id AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(enabled) IN ('text','blob') THEN length(CAST(enabled AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(sync_mode) IN ('text','blob') THEN length(CAST(sync_mode AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(sync_interval_minutes) IN ('text','blob') THEN length(CAST(sync_interval_minutes AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(sync_status) IN ('text','blob') THEN length(CAST(sync_status AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(next_sync_at) IN ('text','blob') THEN length(CAST(next_sync_at AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(last_synced_at) IN ('text','blob') THEN length(CAST(last_synced_at AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(last_full_scan_at) IN ('text','blob') THEN length(CAST(last_full_scan_at AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(last_error) IN ('text','blob') THEN length(CAST(last_error AS BLOB)) ELSE 0 END), 0) AS raw_text_bytes,
+        ? AS max_raw_text_bytes
+      FROM numbered WHERE ordinal <= ${MAX_PLAYLIST_SYNC_ROWS}
+    ), admitted_ids AS MATERIALIZED (
+      SELECT numbered.event_id FROM numbered CROSS JOIN admission
+      WHERE numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS}
+        AND admission.raw_text_bytes <= admission.max_raw_text_bytes
+        AND numbered.event_id <> ''
+    ), counts AS MATERIALIZED (
+      SELECT ve.event_id,
+        COUNT(DISTINCT CASE WHEN v.id IS NOT NULL AND v.visibility_status <> 'voided' THEN v.id END) AS linked_count,
+        COUNT(DISTINCT CASE WHEN v.visibility_status = 'public' AND v.youtube_video_id IS NOT NULL
+          AND v.youtube_video_id <> '' THEN v.id END) AS eligible_count,
+        COUNT(DISTINCT CASE WHEN i.playlist_item_id IS NOT NULL AND v.visibility_status = 'public' THEN v.id END) AS synced_count
+      FROM video_events ve
+      LEFT JOIN videos v ON v.id = ve.video_id
+      LEFT JOIN event_youtube_playlist_items i ON i.event_id = ve.event_id AND i.youtube_video_id = v.youtube_video_id
+      WHERE ve.event_id IN (SELECT event_id FROM admitted_ids)
+      GROUP BY ve.event_id
+    )
+    SELECT
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.event_id ELSE NULL END AS event_id,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.event_title ELSE NULL END AS event_title,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.playlist_id ELSE NULL END AS playlist_id,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.enabled ELSE NULL END AS enabled,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.sync_mode ELSE NULL END AS sync_mode,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.sync_interval_minutes ELSE NULL END AS sync_interval_minutes,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.sync_status ELSE NULL END AS sync_status,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.next_sync_at ELSE NULL END AS next_sync_at,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.last_synced_at ELSE NULL END AS last_synced_at,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.last_full_scan_at ELSE NULL END AS last_full_scan_at,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.last_error ELSE NULL END AS last_error,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN COALESCE(counts.linked_count, 0) ELSE NULL END AS linked_count,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN COALESCE(counts.eligible_count, 0) ELSE NULL END AS eligible_count,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN COALESCE(counts.synced_count, 0) ELSE NULL END AS synced_count,
+      CASE WHEN admission.raw_text_bytes > admission.max_raw_text_bytes THEN 1 ELSE 0 END AS __raw_text_overflow
+    FROM numbered CROSS JOIN admission LEFT JOIN counts ON counts.event_id = numbered.event_id
+    ORDER BY numbered.ordinal`;
+}
+
+function playlistResponseFits(body: AdminYoutubePlaylistsResponse): boolean {
+  const strings: string[] = [];
+  const blank = (record: object) => Object.fromEntries(Object.entries(record).map(([key, value]) => {
+    if (typeof value !== "string") return [key, value];
+    strings.push(value);
+    return [key, ""];
+  }));
+  const shell = {
+    ...body,
+    filters: blank(body.filters),
+    rows: body.rows.map(({ health, ...row }) => ({ ...blank(row), health: blank(health) })),
+  };
+  return boundedDiagnosticStringsFit(shell, strings);
+}
 
 adminOpsRoutes.get("/youtube-playlists", async (c) => {
   const first = (name: string) => (c.req.query(name) ?? "").trim();
   const enabledFilter = first("enabled");
   const statusFilter = first("status");
+  // An over-budget echoed filter cannot yield a complete in-budget result.
+  if (!playlistResponseFits({ filters: { enabled: enabledFilter, status: statusFilter }, hasMore: false, rows: [] })) {
+    return c.json({ error: "unavailable" }, 503);
+  }
   const now = Math.floor(Date.now() / 1000);
 
   const conds: string[] = [];
@@ -1132,53 +1219,24 @@ adminOpsRoutes.get("/youtube-playlists", async (c) => {
     params.push(statusFilter);
   }
   const where = conds.length > 0 ? " WHERE " + conds.join(" AND ") : "";
-  const config = await c.env.DB.prepare(
-    "SELECT s.event_id AS event_id, e.title AS event_title, s.playlist_id AS playlist_id, s.enabled AS enabled, " +
-      "s.sync_mode AS sync_mode, s.sync_interval_minutes AS sync_interval_minutes, s.sync_status AS sync_status, " +
-      "s.next_sync_at AS next_sync_at, s.last_synced_at AS last_synced_at, s.last_full_scan_at AS last_full_scan_at, " +
-      "s.last_error AS last_error FROM event_youtube_playlist_sync s INNER JOIN events e ON e.id = s.event_id" +
-      where +
-      " ORDER BY CASE s.sync_status WHEN 'failed' THEN 4 WHEN 'deferred' THEN 3 WHEN 'scanning' THEN 2 ELSE 1 END DESC, " +
-      "s.next_sync_at ASC, e.title ASC LIMIT ?",
-  )
-    .bind(...params, MAX_PLAYLIST_SYNC_ROWS + 1)
-    .all<Omit<AdminYoutubePlaylistsResponse["rows"][number], "linked_count" | "eligible_count" | "synced_count" | "health">>();
-  const visible = config.results.slice(0, MAX_PLAYLIST_SYNC_ROWS);
+  type PlaylistConfigRow = Omit<AdminYoutubePlaylistsResponse["rows"][number], "health"> & { __raw_text_overflow: number };
+  const config = await c.env.DB.prepare(buildYoutubePlaylistConfigSql(where))
+    .bind(...params, MAX_PLAYLIST_SYNC_ROWS + 1, MAX_OPS_HTTP_BYTES)
+    .all<PlaylistConfigRow>();
+  if (config.success !== true || !Array.isArray(config.results) ||
+      config.results.length > MAX_PLAYLIST_SYNC_ROWS + 1 ||
+      config.results.some(row => row.__raw_text_overflow !== 0)) {
+    return c.json({ error: "unavailable" }, 503);
+  }
+  const visible = config.results.slice(0, MAX_PLAYLIST_SYNC_ROWS)
+    .map(({ __raw_text_overflow: _overflow, ...row }) => row);
   const hasMore = config.results.length > MAX_PLAYLIST_SYNC_ROWS;
 
   let rows: AdminYoutubePlaylistsResponse["rows"] = [];
   if (visible.length > 0) {
-    const eventIds = Array.from(new Set(visible.map((row) => row.event_id).filter(Boolean)));
-    const aggregate = await c.env.DB.prepare(
-      `SELECT ve.event_id AS event_id,
-         COUNT(DISTINCT CASE WHEN v.id IS NOT NULL AND v.visibility_status <> 'voided' THEN v.id END) AS linked_count,
-         COUNT(DISTINCT CASE WHEN v.visibility_status = 'public' AND v.youtube_video_id IS NOT NULL
-           AND v.youtube_video_id <> '' THEN v.id END) AS eligible_count,
-         COUNT(DISTINCT CASE WHEN i.playlist_item_id IS NOT NULL AND v.visibility_status = 'public' THEN v.id END) AS synced_count
-       FROM video_events ve
-       LEFT JOIN videos v ON v.id = ve.video_id
-       LEFT JOIN event_youtube_playlist_items i ON i.event_id = ve.event_id AND i.youtube_video_id = v.youtube_video_id
-       WHERE ve.event_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))
-       GROUP BY ve.event_id`,
-    )
-      .bind(JSON.stringify(eventIds))
-      .all<{ event_id: string; linked_count: number | null; eligible_count: number | null; synced_count: number | null }>();
-    const counts = new Map(
-      aggregate.results.map((row) => [
-        row.event_id,
-        {
-          linked_count: Number(row.linked_count ?? 0),
-          eligible_count: Number(row.eligible_count ?? 0),
-          synced_count: Number(row.synced_count ?? 0),
-        },
-      ]),
-    );
     rows = visible
       .map((row, originalIndex) => {
-        const withCounts = {
-          ...row,
-          ...(counts.get(row.event_id) ?? { linked_count: 0, eligible_count: 0, synced_count: 0 }),
-        };
+        const withCounts = row;
         return {
           row: withCounts,
           originalIndex,
@@ -1204,6 +1262,8 @@ adminOpsRoutes.get("/youtube-playlists", async (c) => {
     hasMore,
     rows,
   };
+  // No partial list or truncation DTO has been approved for this endpoint.
+  if (!playlistResponseFits(body)) return c.json({ error: "unavailable" }, 503);
   return c.json(body);
 });
 
