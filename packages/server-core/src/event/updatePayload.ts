@@ -4,7 +4,7 @@ import { and, eq, getTableColumns, isNull, notExists, sql, type SQL } from "driz
 import type { BatchItem } from "drizzle-orm/batch";
 import type { ServerCoreDb } from "../db.ts";
 import type { WriteAuditLogInput } from "../audit/types.ts";
-import { planAtomicAuditMutationBudget, type AtomicAuditMutationInput } from "../audit/mutate.ts";
+import { assertCondition, planAtomicAuditMutationBudget, type AtomicAuditMutationInput } from "../audit/mutate.ts";
 import { MAX_STAGE_PERMISSION_QUESTIONS } from "@flamenode/domain/event/limits";
 import {
   buildVideoFormSettingsJson,
@@ -353,6 +353,10 @@ function hasInvalidEntries(rows: readonly unknown[]): boolean {
   return false;
 }
 
+// Existing bounded event-question snapshot ceiling; do not confuse this
+// total persisted-row limit with the four submitted stage questions.
+const EVENT_QUESTION_SNAPSHOT_ROW_LIMIT = 18;
+
 export function buildStageQuestionD1MutationBatch(input: {
   db: ServerCoreDb;
   eventId: string;
@@ -368,6 +372,7 @@ export function buildStageQuestionD1MutationBatch(input: {
       ok: true;
       mutationStatements: BatchItem<"sqlite">[];
       expectedMutationChanges: number[];
+      postMutationAssertions: BatchItem<"sqlite">[];
       audits: WriteAuditLogInput[];
       budget: ReturnType<typeof planAtomicAuditMutationBudget>;
     } {
@@ -388,7 +393,7 @@ export function buildStageQuestionD1MutationBatch(input: {
   }
   // A scoped SELECT must have used LIMIT 19 for the CURRENT 18-row cap.
   // Never turn a truncated or oversized server snapshot into a mutation plan.
-  if (input.existing.length > 18) return { ok: false, reason: "snapshot_limit" };
+  if (input.existing.length > EVENT_QUESTION_SNAPSHOT_ROW_LIMIT) return { ok: false, reason: "snapshot_limit" };
   if (!input.actorUserId.trim()) return { ok: false, reason: "actor_identity" };
   // The source primary keys must be unique before creating composite CAS ORs
   // and one strict audit per row. Duplicate key entries would otherwise make
@@ -475,9 +480,22 @@ export function buildStageQuestionD1MutationBatch(input: {
       })));
     }
   }
+  // A concurrent general-question writer may consume the remaining
+  // capacity without changing our stage snapshot. Check the actual total
+  // after all mutations and before strict audit insertion in the same batch.
+  // An index walk can stop at the 19th matching row; no extra pre-read.
+  // Deletion-only/update-only legacy overcap events are not made uneditable.
+  const postMutationAssertions: BatchItem<"sqlite">[] = newIds.size > 0
+    ? [input.db.run(assertCondition(sql`NOT EXISTS (
+        SELECT 1 FROM ${eventCustomQuestions}
+        WHERE ${eventCustomQuestions.event_id} = ${input.eventId}
+        LIMIT 1 OFFSET ${EVENT_QUESTION_SNAPSHOT_ROW_LIMIT}
+      )`))]
+    : [];
   const budget = planAtomicAuditMutationBudget({
     mutationStatements,
     expectedMutationChanges: stage.expectedMutationChanges,
+    postMutationAssertions,
     audits,
     callerQueryCount: input.callerQueryCount,
   });
@@ -486,6 +504,7 @@ export function buildStageQuestionD1MutationBatch(input: {
     ok: true,
     mutationStatements,
     expectedMutationChanges: stage.expectedMutationChanges,
+    postMutationAssertions,
     audits,
     budget,
   };
@@ -504,6 +523,7 @@ export function combineEventStageD1MutationBatch(input: {
     ok: true;
     mutationStatements: BatchItem<"sqlite">[];
     expectedMutationChanges: number[];
+    postMutationAssertions: readonly BatchItem<"sqlite">[];
     audits: WriteAuditLogInput[];
   };
   callerQueryCount: number;
@@ -519,6 +539,7 @@ export function combineEventStageD1MutationBatch(input: {
     } {
   const baseExpected = input.base.expectedMutationChanges;
   if (!Array.isArray(baseExpected) ||
+      !Array.isArray(input.stage.postMutationAssertions) ||
       baseExpected.length !== input.base.mutationStatements.length ||
       input.stage.expectedMutationChanges.length !== input.stage.mutationStatements.length ||
       [...baseExpected, ...input.stage.expectedMutationChanges].some(
@@ -533,7 +554,9 @@ export function combineEventStageD1MutationBatch(input: {
     expectedMutationChanges: [...baseExpected, ...input.stage.expectedMutationChanges],
     audits: [...input.base.audits, ...input.stage.audits],
     preMutationAssertions: input.base.preMutationAssertions,
-    postMutationAssertions: input.base.postMutationAssertions,
+    postMutationAssertions: input.stage.postMutationAssertions.length === 0
+      ? input.base.postMutationAssertions
+      : [...(input.base.postMutationAssertions ?? []), ...input.stage.postMutationAssertions],
     postAuditStatements: input.base.postAuditStatements,
     preloaded: input.base.preloaded,
     callerQueryCount: input.callerQueryCount,

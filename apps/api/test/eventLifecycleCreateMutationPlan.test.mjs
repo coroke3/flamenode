@@ -2263,6 +2263,84 @@ test("MIG-0652 U03s: combined event-stage budget fails closed for overspend and 
 });
 
 
+
+test("MIG-0652 U03t SQLite: final aggregate question cap is atomic across concurrent writers", async () => {
+  const { sql } = await import("drizzle-orm");
+  const { buildStageQuestionD1MutationBatch, combineEventStageD1MutationBatch } =
+    await import("@flamenode/server-core/event/updatePayload");
+  const { assertAtomicAuditMutationBindLimits } = await import("@flamenode/server-core/audit/mutate");
+  for (const scenario of [
+    { name: "concurrent writer still fits", general: 15, late: true, next: "add", final: 18, ok: true },
+    { name: "concurrent writer fills final slot", general: 16, late: true, next: "add", final: 18, ok: false },
+    { name: "legacy overcap deletion only", general: 19, late: false, next: "delete", final: 19, ok: true },
+    { name: "legacy overcap replacement stays overcap", general: 19, late: false, next: "replace", final: 20, ok: false },
+  ]) {
+    const f = await eventStageCombinedSqliteFixture();
+    try {
+      const generalRow = i => ({ ...f.before, id: "general_cap_" + i,
+        question_key: "general_cap_" + i, label: "General " + i });
+      for (let i = 0; i < scenario.general; i++) {
+        insert(f.sqlite, "event_custom_questions", generalRow(i));
+      }
+      const newRow = { ...f.before, id: "stage_new_cap_guard", question_key: "stage_permission_new_cap_guard",
+        label: "New stage", updated_at: now };
+      const next = scenario.next === "add" ? [f.before, newRow]
+        : scenario.next === "replace" ? [newRow] : [];
+      const beforePlanning = f.d1.stats.statements;
+      const stage = buildStageQuestionD1MutationBatch({
+        db: f.db, eventId: event.id, actorUserId: "u_admin", callerQueryCount: 18,
+        existing: [f.before], next, deletedAnswers: [],
+      });
+      assert.equal(stage.ok, true, scenario.name);
+      const hasInsert = scenario.next !== "delete";
+      assert.equal(stage.postMutationAssertions.length, hasInsert ? 1 : 0);
+      assert.equal(stage.budget.postMutationAssertionCount, hasInsert ? 1 : 0);
+      const baseAssertion = f.db.run(sql`SELECT 1`);
+      const base = { ...f.base, postMutationAssertions: [baseAssertion] };
+      const combined = combineEventStageD1MutationBatch({ base, stage, callerQueryCount: 18 });
+      assert.equal(combined.ok, true, scenario.name);
+      assert.deepEqual(combined.plan.postMutationAssertions,
+        [baseAssertion, ...stage.postMutationAssertions]);
+      assert.equal(combined.budget.postMutationAssertionCount, hasInsert ? 2 : 1);
+      assert.doesNotThrow(() => assertAtomicAuditMutationBindLimits(f.db, combined.plan));
+      const callerAtLimit = 18 + combined.budget.limit - combined.budget.totalQueryCount;
+      assert.equal(combineEventStageD1MutationBatch({ base, stage, callerQueryCount: callerAtLimit }).ok, true);
+      assert.deepEqual(combineEventStageD1MutationBatch({
+        base, stage, callerQueryCount: callerAtLimit + 1,
+      }), { ok: false, reason: "query_budget" });
+      assert.equal(f.d1.stats.statements, beforePlanning, "assertion planning submits no reads");
+      assert.equal(f.d1.stats.batches, 0);
+
+      if (scenario.late) {
+        // A separate writer changes a general question after the stage/event
+        // snapshots were taken without changing the event CAS timestamp.
+        insert(f.sqlite, "event_custom_questions", generalRow(scenario.general));
+      }
+      const state = () => [
+        f.sqlite.prepare("SELECT * FROM events WHERE id=?").get(event.id),
+        f.sqlite.prepare("SELECT * FROM event_custom_questions ORDER BY id").all(),
+        f.sqlite.prepare("SELECT * FROM audit_logs ORDER BY rowid").all(),
+      ];
+      const before = state();
+      if (scenario.ok) {
+        const auditIds = await mutateWithAudit(f.db, combined.plan);
+        assert.equal(auditIds.length, combined.plan.audits.length, scenario.name);
+        assert.equal(state()[0].title, f.eventAfter.title);
+        assert.equal(Boolean(state()[1].find(row => row.id === newRow.id)), hasInsert);
+      } else {
+        await assert.rejects(mutateWithAudit(f.db, combined.plan), scenario.name);
+        assert.deepEqual(state(), before, "all event/question/audit DML must roll back: " + scenario.name);
+      }
+      assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM event_custom_questions WHERE event_id=?").get(event.id).n,
+        scenario.final, scenario.name);
+      assert.equal(f.d1.stats.batches, 1);
+      assert.ok(f.d1.stats.maxBinds <= 100);
+    } finally {
+      f.sqlite.close();
+    }
+  }
+});
+
 test("MIG-0652 U03t SQLite: late answer inserted after snapshot prevents orphan question deletion", async () => {
   const f = await stageDeleteSqliteFixture();
   const { buildStageQuestionD1MutationBatch } =
