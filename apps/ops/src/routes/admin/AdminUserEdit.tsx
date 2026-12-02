@@ -2,7 +2,7 @@ import * as React from "react";
 import { useParams } from "react-router-dom";
 import type { AdminUserEditResponse } from "@flamenode/contracts";
 import { createAdminUsersApi } from "../../api/adminUsers.js";
-import { createAdminUserEditMutations, type UserEditResult } from "../../api/adminUserEdits.js";
+import { createAdminUserEditMutations, encodeAdminWriteId, type UserEditResult } from "../../api/adminUserEdits.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
 import { ConfirmDialog } from "../../components/shared/ConfirmDialog.js";
@@ -146,11 +146,14 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
         {truncated ? <p role="alert">連携 X ID が取得上限を超えています。一覧には一部のみ表示されます。</p> : null}
         {xUserIds.length === 0 ? <p className="fn-muted fn-text-sm" style={{ marginTop: 6 }}>連携済 X ID がありません。</p> :
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-            {xUserIds.map((id) =>
-              <button key={id} type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy}
-                onClick={() => { void run(() => writes.refreshXIcon(id), "@" + id + " のアイコンを再計算しました。"); }}>
-                @{id}
-              </button>)}
+            {xUserIds.map((id) => encodeAdminWriteId(id) === null
+              ? <span key={id} className="fn-muted fn-text-sm">
+                  @{id}（操作できないID）
+                </span>
+              : <button key={id} type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy}
+                  onClick={() => { void run(() => writes.refreshXIcon(id), "@" + id + " のアイコンを再計算しました。"); }}>
+                  @{id}
+                </button>)}
           </div>}
       </section>
       <ConfirmDialog

@@ -1,6 +1,7 @@
 /** MIG-0731 U03: unmounted SA-044 form candidate. Backend owned by MIG-0603. */
 import * as React from "react";
 import { createAdminModerationApi } from "../../api/adminModeration.js";
+import { encodeAdminWriteId } from "../../api/adminUserEdits.js";
 import { storeModerationSaveNotice } from "./ModerationFlashNotice.js";
 
 const api = createAdminModerationApi();
@@ -43,9 +44,11 @@ export function ModerationCaseStatusForm({ caseId, onSaved, onAccessRevoked, can
     return () => { mountedRef.current = false; };
   }, []);
   const [error, setError] = React.useState<string | null>(null);
+  // Match resolveCase admission, including its existing whitespace-only rejection.
+  const addressable = encodeAdminWriteId(caseId) !== null && Boolean(caseId.trim());
 
   async function submit(form: HTMLFormElement): Promise<void> {
-    if (busyRef.current || revokedRef.current || !mountedRef.current || !canSubmit()) return;
+    if (!addressable || busyRef.current || revokedRef.current || !mountedRef.current || !canSubmit()) return;
     const parsed = parseModerationFormInput(new FormData(form));
     if (!parsed.ok) { setError("入力値が不正です。"); return; }
     busyRef.current = true;
@@ -78,6 +81,8 @@ export function ModerationCaseStatusForm({ caseId, onSaved, onAccessRevoked, can
       if (mountedRef.current && !revokedRef.current && canSubmit()) setBusy(false);
     }
   }
+
+  if (!addressable) return <span className="fn-muted fn-text-sm">操作できないケースIDです。</span>;
 
   return <form onSubmit={(event) => {
     event.preventDefault();

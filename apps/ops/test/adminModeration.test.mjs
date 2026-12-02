@@ -580,3 +580,25 @@ test("MIG-0731 U03 SEC: same-key GET authority loss fences concurrently pending 
     }
   });
 });
+
+
+test("MIG-0731 U03: unaddressable case IDs never expose a mutation form", () => {
+  const invalid = ["", ".", "..", " \t ", "  ", "\u0000", "c\n1", "\u007f", "\ud800"];
+  const valid = ["c1", "case/1", "%2e", " 日本語😀 "];
+  const client = { resolveCase() { assert.fail("SSR must not call client"); } };
+  const render = caseId => renderToStaticMarkup(React.createElement(ModerationCaseStatusForm, {
+    caseId, client, onSaved() { assert.fail("SSR must not save"); },
+    onAccessRevoked() { assert.fail("SSR must not revoke"); },
+  }));
+  for (const id of invalid) {
+    const html = render(id);
+    assert.match(html, /操作できないケースIDです/);
+    assert.doesNotMatch(html, /<form\b|<button\b|<select\b/);
+  }
+  for (const id of valid) {
+    const html = render(id);
+    assert.match(html, /<form\b/);
+    assert.match(html, /name="video_status"/);
+    assert.doesNotMatch(html, /操作できないケースIDです/);
+  }
+});

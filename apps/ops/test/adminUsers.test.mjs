@@ -1365,3 +1365,25 @@ test("MIG-0731 U04: permission editor preserves selected scope payload and CURRE
     }
   }
 });
+
+
+test("MIG-0731 U02: invalid legacy linked IDs are visible but cannot request icon refresh", () => {
+  const invalid = [".", "..", "\u0000", "x\n1", "\u007f", "\ud800"];
+  const valid = ["x1", "x/1", "%2e", "日本語😀", " x "];
+  const html = renderToStaticMarkup(adminPageElement(AdminUserEditContent, {
+    data: { user: { id: "u1", name: "Tester", role: "user", is_banned: 0,
+      can_create_events: 1, is_notification_enabled: 1 },
+      xUserIds: [...invalid, ...valid], truncated: false },
+    onSaved() { assert.fail("SSR must not save"); },
+    onAccessRevoked() { assert.fail("SSR must not revoke"); },
+  }));
+  const dom = new JSDOM(html);
+  try {
+    const doc = dom.window.document;
+    const icons = [...doc.querySelectorAll("button")].filter(button => button.textContent.startsWith("@"));
+    assert.deepEqual(icons.map(button => button.textContent), valid.map(id => "@" + id));
+    assert.ok(icons.every(button => !button.disabled));
+    assert.equal((doc.body.textContent.match(/操作できないID/g) ?? []).length, invalid.length);
+    assert.ok(doc.body.textContent.includes("@..（操作できないID）"));
+  } finally { dom.window.close(); }
+});
