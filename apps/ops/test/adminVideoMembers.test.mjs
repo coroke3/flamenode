@@ -35,6 +35,7 @@ test("MIG-0730 U02a: encoded GET forwards no-store, same-origin and AbortSignal"
   assert.equal(request.init.method, "GET");
   assert.equal(request.init.credentials, "same-origin");
   assert.equal(request.init.cache, "no-store");
+  assert.equal(request.init.redirect, "error");
   assert.equal(request.init.headers.accept, "application/json");
   assert.equal(request.init.signal, controller.signal);
 });
@@ -262,4 +263,72 @@ test("MIG-0730: complete multilingual streamed read is atomic across body failur
       assert.deepEqual(result, { status: "unavailable" }, mode + " must not expose any partial receipt");
     }
   }
+});
+
+test("MIG-0730: member GET refuses redirects before reading any private receipt", async () => {
+  const cases = [
+    [200, true, "basic"], [401, true, "basic"], [403, true, "basic"],
+    [302, false, "basic"], [307, false, "basic"], [308, false, "basic"],
+    [200, false, "opaqueredirect"],
+  ];
+  for (const [status, redirected, type] of cases) {
+    let requests = 0, reads = 0;
+    const result = await readAdminVideoMembers("v1", async (path, init) => {
+      requests++;
+      assert.equal(path, "/api/admin-read/videos/v1/members");
+      assert.equal(init.redirect, "error");
+      return { status, redirected, type, json: async () => {
+        reads++;
+        return snapshot("v1", [member(0, { name: "PRIVATE_REDIRECT" })]);
+      } };
+    });
+    assert.deepEqual(result, { status: "unavailable" });
+    assert.equal(requests, 1);
+    assert.equal(reads, 0);
+  }
+  for (const field of ["redirected", "type"]) {
+    let reads = 0;
+    const response = { status: 200, json: async () => { reads++; return snapshot(); } };
+    Object.defineProperty(response, field, { get() { throw Error("PRIVATE_METADATA"); } });
+    assert.deepEqual(await readAdminVideoMembers("v1", async () => response),
+      { status: "unavailable" });
+    assert.equal(reads, 0);
+  }
+  assert.deepEqual(await readAdminVideoMembers("v1", async () => {
+    throw Error("redirect rejected");
+  }), { status: "unavailable" });
+});
+
+test("MIG-0730: member GET binds a stable integer count before schema traversal", async () => {
+  const read = rows => readAdminVideoMembers("v1", async () => ({
+    status: 200, json: async () => snapshot("v1", rows),
+  }));
+  for (const count of [NaN, Infinity, -1, 1.5, "1", 101]) {
+    let rowReads = 0;
+    const rows = new Proxy([member()], {
+      get(target, key, receiver) {
+        if (key === "length") return count;
+        if (key === "0") { rowReads++; throw Error("PRIVATE_ROW"); }
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    assert.deepEqual(await read(rows), { status: "unavailable" });
+    assert.equal(rowReads, 0);
+  }
+  let lengthReads = 0, rowReads = 0;
+  const changing = new Proxy([member()], {
+    get(target, key, receiver) {
+      if (key === "length") return ++lengthReads === 1 ? 1 : 101;
+      if (key === "0") rowReads++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  assert.deepEqual(await read(changing), { status: "unavailable" });
+  assert.equal(rowReads, 1);
+  assert.equal(lengthReads, 2);
+  const ordinary = [member(0), member(1)];
+  Object.defineProperty(ordinary, Symbol.iterator, { value() { throw Error("untrusted iterator"); } });
+  const accepted = await read(ordinary);
+  assert.equal(accepted.status, "ok");
+  assert.deepEqual(accepted.data.initialMembers, [member(0), member(1)]);
 });

@@ -25,8 +25,17 @@ export async function readAdminVideoMembers(
     return { status: "unavailable" };
   }
 
+  // This private receipt must come from the requested endpoint, not a
+  // followed redirect. Keep the shared GET status/403 mapping untouched.
+  const directFetch: OpsFetch = async (path, init) => {
+    const response = await fetchFn(path, { ...init, redirect: "error" });
+    if (response.redirected || response.type === "opaqueredirect") {
+      throw new Error("admin_video_members_redirect");
+    }
+    return response;
+  };
   const response = await getJson<unknown>(
-    fetchFn, `/api/admin-read/videos/${encoded}/members`, signal,
+    directFetch, `/api/admin-read/videos/${encoded}/members`, signal,
   );
   if (response.status !== "ok") return response;
   // Do not parse an unbounded array on a malformed 200. CURRENT returns 404
@@ -43,14 +52,19 @@ export async function readAdminVideoMembers(
       return { status: "unavailable" };
     }
     const members = (body as { initialMembers?: unknown }).initialMembers;
-    if (!Array.isArray(members) || members.length > MAX_VIDEO_MEMBERS) {
+    if (!Array.isArray(members)) return { status: "unavailable" };
+    const count = members.length;
+    if (!Number.isSafeInteger(count) || count < 0 || count > MAX_VIDEO_MEMBERS) {
       return { status: "unavailable" };
     }
-    // Parse the same bounded member array. A mocked JSON getter can otherwise
-    // change the initialMembers payload after the 100-row early gate.
+    // Bind the admitted top-level rows to an ordinary bounded array before
+    // schema validation. An injected array may change length or iteration.
+    const boundedMembers: unknown[] = [];
+    for (let i = 0; i < count; i += 1) boundedMembers.push(members[i]);
+    if (members.length !== count) return { status: "unavailable" };
     parsed = AdminVideoMembersResponseSchema.safeParse({
       video: (body as { video?: unknown }).video,
-      initialMembers: members,
+      initialMembers: boundedMembers,
     });
   } catch {
     return { status: "unavailable" };
