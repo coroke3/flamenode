@@ -3689,7 +3689,7 @@ if (runUnderRootTsx(import.meta.url)) {
       ["/api/admin-read/ops/integrity/", INTEGRITY_CHECK_IDS],
     ];
     // Three CURRENT health checks are static receipts; they must never
-    // attempt a diagnostic D1 read. Thirteen use Promise.all for count/sample,
+    // attempt a diagnostic D1 read. Fourteen use Promise.all for count/sample,
     // so a failed first query does not cancel an already-started sibling.
     const staticHealth = new Set([
       "video_statistics_columns", "chapter_non_chapter_marker", "public_api_event_flag",
@@ -3701,6 +3701,7 @@ if (runUnderRootTsx(import.meta.url)) {
       "public_video_without_youtube_id", "voided_video_visible",
       "missing_video_youtube_metadata", "videos_outro_comment_legacy",
       "orphan_video_member", "notification_processing_stuck",
+      "notification_failed_volume",
       "open_moderation_cases_overdue",
       "x_id_merge_pending_stale",
     ]);
