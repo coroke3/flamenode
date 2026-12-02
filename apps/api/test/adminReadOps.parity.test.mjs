@@ -1537,6 +1537,85 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(stressHeader.transfer_weight_total <= STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT);
       assert.ok(Buffer.byteLength(JSON.stringify(stressRows), "utf8") <= stressHeader.transfer_weight_total);
 
+      // Verify the actual SQL's normal, empty and truncated raw receipts
+      // before interpreting adversarial mutations of the same typed shape.
+      const decodedExisting = decodeStagedAuditComposedListReceipt(rows);
+      assert.equal(decodedExisting.status, "truncated");
+      assert.deepEqual(decodedExisting.rows.map(row => row.id), [...byId.keys()]);
+      assert.deepEqual(decodedExisting.operators.map(row => row.id), ["u_compose"]);
+      const decodedStress = decodeStagedAuditComposedListReceipt(stressRows);
+      assert.equal(decodedStress.status, "truncated");
+      assert.equal(decodedStress.rows.length, stressRows.filter(row => row.kind === 1).length);
+      const decodedEmpty = decodeStagedAuditComposedListReceipt(query.all("decoder-empty", 100));
+      assert.equal(decodedEmpty.status, "available");
+      assert.deepEqual(decodedEmpty.rows, []);
+      assert.deepEqual(decodedEmpty.operators, []);
+
+      add("decoder-new", "decoder-clean", 4000);
+      add("decoder-old", "decoder-clean", 3999, { actorUserId: "u_decoder_missing" });
+      const cleanRows = query.all("decoder-clean", 100);
+      const clean = decodeStagedAuditComposedListReceipt(cleanRows);
+      assert.equal(clean.status, "available");
+      assert.deepEqual(clean.rows.map(row => row.id), ["decoder-new", "decoder-old"]);
+      assert.deepEqual(clean.operators.map(row => row.id), ["u_compose", "u_decoder_missing"]);
+      const mutateReceipt = mutate => {
+        const copied = cleanRows.map(row => ({ ...row }));
+        mutate(copied);
+        return decodeStagedAuditComposedListReceipt(copied);
+      };
+      const rejectedReceipts = [
+        copied => Object.assign(copied[0], { identity_cutoff: 1, first_identity_unavailable: 1 }),
+        copied => { copied.splice(1, 4); copied[0].identity_cutoff = 99;
+          Object.assign(copied[0], { operator_source_count: 0, operator_selected_count: 0, operator_returned_count: 0 }); },
+        copied => Object.assign(copied[0], { operator_source_count: 0, operator_selected_count: 0 }),
+        copied => { copied.splice(3, 2);
+          Object.assign(copied[0], { operator_source_count: 0, operator_selected_count: 0, operator_returned_count: 0 }); },
+        copied => { copied[3].operator_id_hex = copied[4].operator_id_hex; },
+        copied => { [copied[3].operator_id_hex, copied[4].operator_id_hex] =
+          [copied[4].operator_id_hex, copied[3].operator_id_hex]; },
+        copied => { copied[0].metadata_truncated = 1; },
+        copied => { copied[0].selected_count = 101; },
+      ];
+      for (const mutate of rejectedReceipts) {
+        const rejected = mutateReceipt(mutate);
+        assert.equal(rejected.status, "unavailable");
+        assert.deepEqual(rejected.rows, []);
+        assert.deepEqual(rejected.operators, []);
+      }
+
+      // Genuine operator budget truncation is not a contradictory receipt:
+      // keep the audit prefix, and report that fewer operator rows were returned.
+      const budgeted = mutateReceipt(copied => {
+        copied.pop();
+        Object.assign(copied[0], { operator_returned_count: 1, operator_truncated: 1 });
+      });
+      assert.equal(budgeted.status, "truncated");
+      assert.deepEqual(budgeted.rows.map(row => row.id), ["decoder-new", "decoder-old"]);
+      assert.deepEqual(budgeted.operators.map(row => row.id), ["u_compose"]);
+
+      // D1 numeric receipts are part of the stable row pin. A provider value
+      // outside the safe integer contract or a duplicate identity cuts the
+      // addressable prefix, rather than advertising a recoverable wrong row.
+      for (const [field, value] of [
+        ["created_at", Number.MAX_SAFE_INTEGER + 1],
+        ["expires_at", "1700000000"],
+        ["payload_size_bytes", 1.5],
+      ]) {
+        for (const index of [1, 2]) {
+          const invalid = mutateReceipt(copied => { copied[index][field] = value; });
+          assert.equal(invalid.status, "truncated");
+          assert.equal(invalid.header.identity_cutoff, index);
+          assert.equal(invalid.header.first_identity_unavailable, Number(index === 1));
+          assert.deepEqual(invalid.rows.map(row => row.id), index === 1 ? [] : ["decoder-new"]);
+          assert.deepEqual(invalid.operators.map(row => row.id), index === 1 ? [] : ["u_compose"]);
+        }
+      }
+      const duplicateIdentity = mutateReceipt(copied => { copied[2].id_hex = copied[1].id_hex; });
+      assert.equal(duplicateIdentity.status, "truncated");
+      assert.equal(duplicateIdentity.header.identity_cutoff, 2);
+      assert.deepEqual(duplicateIdentity.rows.map(row => row.id), ["decoder-new"]);
+      assert.deepEqual(duplicateIdentity.operators.map(row => row.id), ["u_compose"]);
+
       // A malformed identity is a prefix boundary, not a row that may be
       // silently dropped while the receipt still claims a complete result.
       // The operator projection is filtered to actors in the addressable prefix.
