@@ -154,7 +154,7 @@ test("U03d SA-065..068 preserve complete success and guard/race DTOs through rea
 test("U03d SA-065..068 reject undecodable or contradictory HTTP results without retry", async () => {
   const cases = [
     [() => new Response("<html>unavailable</html>", { status: 503 }), SyntaxError],
-    [() => new Response(null, { status: 204 }), SyntaxError],
+    [() => new Response(null, { status: 204 }), TypeError],
     [() => Response.json({ ok: "true" }), TypeError],
     [() => Response.json({ ok: true, slotId: "s", slotCount: 1, groupSize: 1 }, { status: 503 }), TypeError],
     [() => { throw new TypeError("network failure"); }, TypeError],
@@ -167,6 +167,49 @@ test("U03d SA-065..068 reject undecodable or contradictory HTTP results without 
         return respond();
       }), error, id);
       assert.equal(requests, 1, `${id}: ambiguous commit outcome must not auto-retry`);
+    }
+  }
+});
+
+test("U03 SA-065..068 non-final or contradictory HTTP receipts cannot settle a reservation", async () => {
+  const payloads = [
+    { ok: true, slotId: "s", slotCount: 1, groupSize: 1 },
+    { ok: false, reason: "tos_required", message: "未確定" },
+  ];
+  const statuses = [0, 100, 199, ...Array.from({ length: 99 }, (_, i) => 201 + i),
+    600, NaN, 200.5, "200"];
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    for (const status of statuses) {
+      for (const payload of payloads) {
+        let calls = 0, bodyReads = 0;
+        const outcome = await runSlotMutation(settlementPresentations[index],
+          () => mutate(async () => {
+            calls++;
+            return { status, ok: status >= 200 && status < 300, redirected: false,
+              json: async () => { bodyReads++; return payload; } };
+          }), () => { throw new Error("unconfirmed receipt must not navigate"); });
+        assert.equal(outcome.kind, "communication-error", id + " HTTP " + status);
+        assert.equal(outcome.refresh, true);
+        assert.equal(calls, 1);
+        assert.equal(bodyReads, 0);
+      }
+    }
+    for (const metadata of [
+      { status: 200, ok: false },
+      { status: 409, ok: true },
+      { status: 200, ok: true, type: "opaqueredirect" },
+    ]) {
+      let bodyReads = 0;
+      await assert.rejects(mutate(async () => ({
+        ...metadata, redirected: false, json: async () => { bodyReads++; return payloads[0]; },
+      })), TypeError);
+      assert.equal(bodyReads, 0);
+    }
+    // Guard and conflict semantics remain unchanged for valid final receipts.
+    for (const [status, payload] of [[200, payloads[0]], [401, { ok: false, reason: "unauthenticated" }],
+      [403, payloads[1]], [409, { ok: false, message: "競合" }],
+      [503, { ok: false, reason: "db_unavailable" }]]) {
+      assert.deepEqual(await mutate(async () => Response.json(payload, { status })), { status, result: payload });
     }
   }
 });

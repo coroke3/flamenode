@@ -102,8 +102,17 @@ async function post(
   });
   // A custom fetch adapter can ignore redirect:error. Never treat a
   // redirected receipt (even a typed denial) as a response from this action.
-  if (response.redirected || (response.status >= 300 && response.status < 400)) {
+  if (response.redirected || response.type === "opaqueredirect" ||
+      (response.status >= 300 && response.status < 400)) {
     throw new TypeError("Invalid slot reservation response: redirected");
+  }
+  // A non-final 2xx (including Accepted and Partial Content) cannot
+  // certify either a committed mutation or an explicit domain denial.
+  // Retain the existing typed HTTP error/guard path for actual 4xx/5xx.
+  if (!Number.isInteger(response.status) || response.status < 200 || response.status > 599 ||
+      (response.status > 200 && response.status < 300) ||
+      response.ok !== (response.status === 200)) {
+    throw new TypeError("Invalid slot reservation response: unconfirmed HTTP status");
   }
   const result = parseResult(await response.json());
   // A 409 guard/concurrent reservation returns {ok:false, message}; preserve it
