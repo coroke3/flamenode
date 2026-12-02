@@ -285,3 +285,29 @@ test("MIG-0656: complete CAS keeps unchanged Unicode/NUL/NULL and any-status lab
     }), /slot_batch_mutation_invalid_snapshot/);
   }
 });
+
+test("MIG-0656: nullable sort_order stays exact across bounded delete, release and label CAS", () => {
+  for (const kind of ["delete-available","release-reserved","update-labels"]) {
+    for (const drift of [false,true]) {
+      const row = makeRow("a",{sort_order:null,
+        status:kind==="release-reserved"?"reserved":"available"});
+      const db = setup([row]);
+      try {
+        if (drift) db.prepare("UPDATE slots SET sort_order=0 WHERE id='a'").run();
+        const changed = run(db,{kind,eventId:"event_1",rows:[row],updatedAt:201,label:"new"});
+        assert.equal(changed,drift?0:1,kind);
+        const saved = read(db,"a");
+        if (drift) {
+          assert.equal(saved.sort_order,0);
+          assert.equal(saved.version,row.version);
+          assert.equal(saved.status,row.status);
+          assert.equal(saved.slot_label,row.slot_label);
+        } else if (kind==="delete-available") assert.equal(saved,undefined);
+        else {
+          assert.equal(saved.sort_order,null);
+          assert.equal(saved.version,row.version+1);
+        }
+      } finally {db.close();}
+    }
+  }
+});

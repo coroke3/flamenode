@@ -250,3 +250,25 @@ test("SA-059 SQL uses bound snapshot and mutation helper is not imported directl
   const index=await readFile(new URL("../src/routes/manage/index.ts",import.meta.url),"utf8");
   assert.doesNotMatch(index,/slotAvailableDeleteChunkMutation/);
 });
+
+test("SA-059: nullable legacy sort_order is selected and deleted without rewriting its audit image", () => {
+  for (const drift of [false, true]) {
+    const {db} = setup([slot("a", {sort_order:null}), slot("b", {sort_order:1}),
+      slot("c", {sort_order:null}), slot("d", {sort_order:null})]);
+    try {
+      const selected = read(db);
+      assert.equal(selected.ok,true);
+      assert.deepEqual(selected.rows.map(row => row.sort_order),[null,1,null]);
+      assert.equal(selected.hasMore,true);
+      if (drift) {
+        db.prepare("UPDATE slots SET sort_order=0 WHERE id='c'").run();
+        assert.throws(() => commitChunk(db,selected), /exact_changed_rows_mismatch/);
+        assert.equal(count(db),4);
+        assert.equal(db.prepare("SELECT sort_order FROM slots WHERE id='c'").get().sort_order,0);
+      } else {
+        assert.equal(commitChunk(db,selected).changed,3);
+        assert.deepEqual(read(db).rows.map(row => [row.id,row.sort_order]),[["d",null]]);
+      }
+    } finally {db.close();}
+  }
+});

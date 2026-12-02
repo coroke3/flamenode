@@ -372,3 +372,30 @@ test("SA-056/057: complete video CAS binds one JSON receipt and fences all thirt
     }
   }
 });
+
+test("SA-056/057: nullable sort_order preserves submitted-group compatibility and CAS", () => {
+  for (const kind of ["force-release","keep-reservation"]) {
+    for (const drift of [false,true]) {
+      const rows=[slot("a",{sort_order:null}),slot("b",{sort_order:1})];
+      const {db}=fixture(rows);
+      try {
+        const p=buildSubmittedDangerAtomicPlan({
+          kind,eventId:"ev",selection:selection(kind,rows,["a","b"]),updatedAt:250,
+        });
+        if (drift) {
+          db.prepare("UPDATE slots SET sort_order=0 WHERE id='a'").run();
+          assert.throws(()=>execute(db,p),/malformed JSON/i);
+          assert.equal(getSlot(db,"a").status,"submitted");
+          assert.equal(getSlot(db,"b").status,"submitted");
+          assert.equal(getVideo(db).scheduling_type,"slotted");
+        } else {
+          assert.deepEqual(execute(db,p),[2,1]);
+          assert.equal(getSlot(db,"a").sort_order,null);
+          assert.equal(getSlot(db,"b").sort_order,1);
+          assert.equal(getSlot(db,"a").status,kind==="force-release"?"available":"reserved");
+          assert.equal(getVideo(db).scheduling_type,"manual");
+        }
+      } finally {db.close();}
+    }
+  }
+});

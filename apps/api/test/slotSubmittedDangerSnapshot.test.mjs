@@ -277,3 +277,18 @@ test("SA-056/057: only three read-only bounded SQL statements and never mounted"
   const index=await readFile(new URL("../src/routes/manage/index.ts",import.meta.url),"utf8");
   assert.doesNotMatch(index,/slotSubmittedDangerSnapshot/);
 });
+
+test("SA-056/057: scoped SQL decoder preserves nullable sort_order in the complete group",()=>{
+  const db=setup([slot("s0",{sort_order:null}),slot("s1",{sort_order:1})]);
+  try {
+    for (const kind of ["force-release","keep-reservation"]) {
+      const result=read(db,{kind});
+      assert.equal(result.authorized.ok,true);
+      assert.equal(result.authorized.anchor.sort_order,null);
+      assert.equal(result.selection.ok,true);
+      assert.equal(result.selection.rows.find(row=>row.id==="s0").sort_order,null);
+      assert.equal(result.selection.rows.find(row=>row.id==="s1").sort_order,1);
+      assert.equal(result.reads,3);
+    }
+  } finally {db.close();}
+});

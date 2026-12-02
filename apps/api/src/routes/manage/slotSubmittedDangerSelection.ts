@@ -51,7 +51,8 @@ function completeRow(row: unknown, eventId: string): row is SlotLabelWriteRow {
   return typeof r.id === "string" && !!r.id.trim() && r.id === r.id.trim() &&
     r.event_id === eventId && r.status === "submitted" &&
     Number.isSafeInteger(r.version) && (r.version as number) >= 0 &&
-    Number.isSafeInteger(r.updated_at) && Number.isSafeInteger(r.sort_order) &&
+    Number.isSafeInteger(r.updated_at) &&
+    (r.sort_order === null || Number.isSafeInteger(r.sort_order)) &&
     (r.start_time === null || Number.isSafeInteger(r.start_time)) &&
     nullableText.every(key => r[key] === null || typeof r[key] === "string");
 }

@@ -63,7 +63,7 @@ export function buildSubmittedDangerAtomicPlan(input: {
         !Number.isSafeInteger(row.version) || row.version < 0 ||
         row.version >= Number.MAX_SAFE_INTEGER ||
         !Number.isSafeInteger(row.updated_at) ||
-        !Number.isSafeInteger(row.sort_order) ||
+        (row.sort_order !== null && !Number.isSafeInteger(row.sort_order)) ||
         (row.start_time !== null && !Number.isSafeInteger(row.start_time)) ||
         row.reservation_group_id !== anchor.reservation_group_id ||
         row.reserved_by_user_id !== anchor.reserved_by_user_id ||

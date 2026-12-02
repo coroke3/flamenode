@@ -48,7 +48,7 @@ function validateReleaseRows(eventId: string, rows: readonly SlotLabelWriteRow[]
         (row.slot_label !== null && typeof row.slot_label !== "string") ||
         (row.video_id !== null && typeof row.video_id !== "string") ||
         (row.start_time !== null && !Number.isSafeInteger(row.start_time)) ||
-        !Number.isSafeInteger(row.sort_order) ||
+        (row.sort_order !== null && !Number.isSafeInteger(row.sort_order)) ||
         row.reserved_by_user_id !== anchor.reserved_by_user_id ||
         row.x_user_id !== anchor.x_user_id ||
         (activeGroup !== null && row.reservation_group_id !== activeGroup)) {

@@ -60,7 +60,7 @@ function isCompleteRow(item: unknown, eventId: string): item is SlotLabelWriteRo
     row.status === "available" &&
     Number.isSafeInteger(row.version) && (row.version as number) >= 0 &&
     Number.isSafeInteger(row.updated_at) &&
-    Number.isSafeInteger(row.sort_order) &&
+    (row.sort_order === null || Number.isSafeInteger(row.sort_order)) &&
     (row.start_time === null || Number.isSafeInteger(row.start_time)) &&
     optionalText.every(k => row[k] === null || typeof row[k] === "string");
 }

@@ -100,7 +100,8 @@ function isSlotRow(value: unknown, eventId: string): value is SlotLabelWriteRow 
     row.id === row.id.trim() && row.event_id === eventId &&
     typeof row.status === "string" &&
     Number.isSafeInteger(row.version) && (row.version as number) >= 0 &&
-    Number.isSafeInteger(row.updated_at) && Number.isSafeInteger(row.sort_order) &&
+    Number.isSafeInteger(row.updated_at) &&
+    (row.sort_order === null || Number.isSafeInteger(row.sort_order)) &&
     (row.start_time === null || Number.isSafeInteger(row.start_time)) &&
     ["reserved_by_user_id", "x_user_id", "reserved_x_id_snapshot",
       "display_name", "slot_label", "reservation_group_id", "video_id"]

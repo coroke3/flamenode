@@ -239,3 +239,26 @@ test("SA-060: reserved group release requires a safe successor on every row", ()
     }
   }
 });
+
+test("SA-060: nullable sort_order is retained and concurrent NULL-to-zero drift rolls back", () => {
+  for (const size of [1,20]) {
+    for (const drift of [false,true]) {
+      const rows = makeGroup(size,{sort_order:null});
+      const db = setup(rows);
+      try {
+        const plan = buildSlotSingleReleaseAtomicPlan({eventId:"ev",rows,updatedAt:200});
+        if (drift) {
+          db.prepare("UPDATE slots SET sort_order=0 WHERE id=?").run(rows.at(-1).id);
+          assert.throws(() => atomicTransaction(db,plan),/malformed JSON/i);
+          for (const row of rows) assert.equal(read(db,row.id).status,"reserved");
+        } else {
+          assert.equal(atomicTransaction(db,plan),size);
+          for (const row of rows) {
+            assert.equal(read(db,row.id).sort_order,null);
+            assert.equal(read(db,row.id).status,"available");
+          }
+        }
+      } finally {db.close();}
+    }
+  }
+});

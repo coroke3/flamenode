@@ -52,7 +52,7 @@ test("MIG-0656: reject incomplete or malformed fourteen-column audit receipts be
     ...nullable.flatMap(key => [0, true, [], {}].map(value => ({ ...anchor, [key]: value }))),
     ...["start_time", "sort_order", "updated_at", "version"].flatMap(key =>
       ["1", 1.5, Number.MAX_SAFE_INTEGER + 1, true, []].map(value => ({ ...anchor, [key]: value }))),
-    ...["sort_order", "updated_at", "version", "status", "id", "event_id"].map(key => ({ ...anchor, [key]: null })),
+    ...["updated_at", "version", "status", "id", "event_id"].map(key => ({ ...anchor, [key]: null })),
     { ...anchor, version: -1 }, { ...anchor, extra: "not in projection" },
     { ...anchor, id: "" }, { ...anchor, event_id: "" }, [], null,
   ];
@@ -71,6 +71,8 @@ test("MIG-0656: reject incomplete or malformed fourteen-column audit receipts be
   const legacy = { ...anchor, status: "legacy_status", sort_order: -2, start_time: -1,
     display_name: " 名前 ", reservation_group_id: " g\u3000", slot_label: "" };
   assert.deepEqual(parseSlotRows(JSON.stringify([legacy])), [legacy]);
+  const nullableOrder = { ...legacy, sort_order: null };
+  assert.deepEqual(parseSlotRows(JSON.stringify([nullableOrder])), [nullableOrder]);
   const valid = selectBatchReservedReleaseSnapshot("e1", ["a"], {
     slots_json: JSON.stringify([anchor]), grouped_slots_json: JSON.stringify([anchor, sibling]),
   });

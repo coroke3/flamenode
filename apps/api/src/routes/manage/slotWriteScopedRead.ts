@@ -22,7 +22,8 @@ export type SlotLabelWriteRow = {
   display_name: string | null;
   slot_label: string | null;
   start_time: number | null;
-  sort_order: number;
+  // SQLite's DEFAULT 0 does not imply NOT NULL on legacy rows.
+  sort_order: number | null;
   reservation_group_id: string | null;
   video_id: string | null;
   status: string;
@@ -80,7 +81,7 @@ export function isCompleteSlotAuditRow(item: unknown): item is SlotLabelWriteRow
     typeof row.status === "string" &&
     nullableText.every(key => row[key] === null || typeof row[key] === "string") &&
     (row.start_time === null || Number.isSafeInteger(row.start_time)) &&
-    Number.isSafeInteger(row.sort_order) &&
+    (row.sort_order === null || Number.isSafeInteger(row.sort_order)) &&
     Number.isSafeInteger(row.updated_at) &&
     Number.isSafeInteger(row.version) && (row.version as number) >= 0;
 }
