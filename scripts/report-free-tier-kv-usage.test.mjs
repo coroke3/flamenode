@@ -132,7 +132,7 @@ test("completed-day selection uses UTC and rejects the current UTC day", () => {
   });
 });
 
-test("GraphQL request is read-only POST and never echoes the API token", async () => {
+test("GraphQL success with errors:null is read-only and never echoes the API token", async () => {
   let request;
   const report = await fetchKvAnalytics({
     accountId: "account-id",
@@ -152,6 +152,7 @@ test("GraphQL request is read-only POST and never echoes the API token", async (
                 }],
               },
             },
+            errors: null,
           };
         },
       };
@@ -161,6 +162,8 @@ test("GraphQL request is read-only POST and never echoes the API token", async (
   assert.equal(request.options.headers.Authorization, "Bearer sensitive-token");
   assert.match(request.url, /\/graphql$/);
   assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.reason, "dashboard_billing_reconciliation_required");
+  assert.equal(report.analytics.source, "Cloudflare GraphQL Analytics API");
   assert.equal(JSON.stringify(report).includes("sensitive-token"), false);
 });
 

@@ -262,8 +262,9 @@ export async function fetchKvAnalytics({ accountId, apiToken, date, fetchImpl = 
   } catch {
     return baseReport(date, "analytics_response_not_json");
   }
+  // Cloudflare GraphQL success responses may include errors: null.
   if (!payload || typeof payload !== "object" ||
-      (payload.errors !== undefined && !Array.isArray(payload.errors))) {
+      (payload.errors !== undefined && payload.errors !== null && !Array.isArray(payload.errors))) {
     return baseReport(date, "malformed_analytics_response");
   }
   if (Array.isArray(payload.errors) && payload.errors.length > 0) {
