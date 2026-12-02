@@ -4,7 +4,7 @@ import { JSDOM } from "jsdom";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import {
   playlistPagePath, playlistResultHref, playlistSettingsBody, queueManagePlaylist,
   readManagePlaylist, saveManagePlaylist,
@@ -284,9 +284,16 @@ async function withPlaylistRoute(fetchFn, run) {
   for (const key of keys) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: key === "IS_REACT_ACT_ENVIRONMENT" ? true : key === "window" ? dom.window : dom.window[key] });
   const node = dom.window.document.getElementById("root");
   const root = createRoot(node);
+  let navigateTo;
+  function RouteProbe() {
+    navigateTo = useNavigate();
+    const location = useLocation();
+    return React.createElement("output", { id: "playlist-location" }, location.pathname + location.search);
+  }
   try {
     await React.act(async () => root.render(
       React.createElement(MemoryRouter, { initialEntries: ["/manage/events/event-a/youtube-playlist"] },
+        React.createElement(RouteProbe),
         React.createElement(Routes, null,
           React.createElement(Route, {
             path: "/manage/events/:id/youtube-playlist",
@@ -295,7 +302,7 @@ async function withPlaylistRoute(fetchFn, run) {
         ),
       ),
     ));
-    await run({ node, dom });
+    await run({ node, dom, navigateTo: (path) => navigateTo(path) });
   } finally {
     try { await React.act(async () => root.unmount()); }
     finally {
@@ -346,4 +353,49 @@ test("MIG-0725 review P2: foreign response on same-event refresh removes previou
     await React.act(async () => form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true })));
     assert.equal(calls.filter(call => call[1] !== "GET").length, 1);
   });
+});
+
+
+test("MIG-0725 U01: retired event save/sync receipts cannot navigate or refresh a new route instance", async () => {
+  const eventB = { ...fixture, event: { ...fixture.event, id: "event-b", title: "EVENT_B" } };
+  for (const method of ["PUT", "POST"]) {
+    for (const status of [200, 409, 404]) {
+      for (const returnToA of [false, true]) {
+        let resolveWrite;
+        const pendingWrite = new Promise(resolve => { resolveWrite = resolve; });
+        const calls = [];
+        await withPlaylistRoute(async (path, init) => {
+          calls.push([init.method, path]);
+          if (init.method !== "GET") return pendingWrite;
+          return response(200, path.includes("/event-b/") ? eventB : routeFixture);
+        }, async ({ node, dom, navigateTo }) => {
+          assert.match(node.textContent, /OWN_EVENT/);
+          const forms = node.querySelectorAll("form");
+          assert.equal(forms.length, 2);
+          const form = forms[method === "PUT" ? 0 : 1];
+          await React.act(async () => {
+            form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+          });
+          assert.equal(calls.filter(([verb]) => verb !== "GET").length, 1);
+          await React.act(async () => navigateTo("/manage/events/event-b/youtube-playlist"));
+          assert.match(node.textContent, /EVENT_B/);
+          if (returnToA) {
+            await React.act(async () => navigateTo("/manage/events/event-a/youtube-playlist"));
+            assert.match(node.textContent, /OWN_EVENT/);
+          }
+          const expectedPath = "/manage/events/" + (returnToA ? "event-a" : "event-b") + "/youtube-playlist";
+          const before = calls.slice();
+          const payload = status === 200
+            ? (method === "PUT" ? { ok: true, saved: true } : { ok: true, queued: true })
+            : { ok: false, message: "RETIRED_RECEIPT" };
+          await React.act(async () => { resolveWrite(response(status, payload)); });
+          assert.equal(node.querySelector("#playlist-location").textContent, expectedPath);
+          assert.match(node.textContent, returnToA ? /OWN_EVENT/ : /EVENT_B/);
+          assert.doesNotMatch(node.textContent, /RETIRED_RECEIPT|設定を保存し、同期を予約しました|^同期を予約しました。/);
+          assert.deepEqual(calls, before);
+          assert.ok(node.querySelector('button[type="submit"]:not([disabled])'));
+        });
+      }
+    }
+  }
 });

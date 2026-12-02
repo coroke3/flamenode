@@ -174,8 +174,14 @@ function PlaylistForEvent({ eventId, fetchFn }: { eventId: string; fetchFn: OpsF
   const [refreshKey, setRefreshKey] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
   const inFlight = React.useRef(false);
-  const currentId = React.useRef(eventId);
-  currentId.current = eventId;
+  // The parent keys this component by event ID. A retired instance still
+  // closes over its old ID, so comparing IDs cannot reject a late write receipt.
+  const mountedGeneration = React.useRef<object | null>(null);
+  React.useLayoutEffect(() => {
+    const generation = {};
+    mountedGeneration.current = generation;
+    return () => { mountedGeneration.current = null; };
+  }, []);
   // useApiResult retains successful data on transient same-key failures.
   // A foreign-event 200 is not a transient failure: quarantine the prior form
   // until a valid same-event response arrives. The ref also guards submission
@@ -192,7 +198,8 @@ function PlaylistForEvent({ eventId, fetchFn }: { eventId: string; fetchFn: OpsF
   }, [authRedirect]);
 
   async function mutate(action: "saved" | "queued", form?: FormData): Promise<void> {
-    if (identityRejectedRef.current || inFlight.current || result.status !== "ok" || !result.data.canEdit) return;
+    const generation = mountedGeneration.current;
+    if (!generation || identityRejectedRef.current || inFlight.current || result.status !== "ok" || !result.data.canEdit) return;
     if (action === "queued" && result.data.config?.enabled !== 1) return;
     inFlight.current = true;
     setBusy(true);
@@ -204,7 +211,7 @@ function PlaylistForEvent({ eventId, fetchFn }: { eventId: string; fetchFn: OpsF
     } catch {
       outcome = { status: "unavailable" };
     }
-    if (currentId.current !== eventId) return;
+    if (mountedGeneration.current !== generation) return;
     inFlight.current = false;
     setBusy(false);
     if (outcome.status === "anonymous" || outcome.status === "forbidden") {
