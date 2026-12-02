@@ -1,0 +1,25 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { buildStageQuestionD1MutationBatch } from "../src/event/updatePayload.ts";
+
+test("stage-question mutation planner rejects sparse snapshots before iteration or SQL planning", () => {
+  const sparse = new Array(1);
+  const cases = [
+    { name: "existing questions", existing: sparse, next: [], deletedAnswers: [] },
+    { name: "next questions", existing: [], next: sparse, deletedAnswers: [] },
+    { name: "deleted answers", existing: [], next: [], deletedAnswers: sparse },
+  ];
+
+  for (const item of cases) {
+    const result = buildStageQuestionD1MutationBatch({
+      db: {},
+      eventId: "event-1",
+      existing: item.existing,
+      next: item.next,
+      deletedAnswers: item.deletedAnswers,
+      actorUserId: "admin-1",
+      callerQueryCount: 0,
+    });
+    assert.deepEqual(result, { ok: false, reason: "event_scope" }, item.name);
+  }
+});
