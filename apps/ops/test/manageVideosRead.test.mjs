@@ -149,3 +149,58 @@ test("MIG-0724 U02: each selected status receipt and its review flag must match 
     }
   }
 });
+
+test("MIG-0724 U02: invalid event and video segments fail closed before requests or link rendering", async () => {
+  const badIds = ["", ".", "..", "\uD800", "\uDC00", "a\uD800z", "\uDC00x"];
+  const validIds = ["a/b", "a\\b", "%2e%2e", "a?b#c", " a ", "日本語", "😀", "a..b"];
+  const requests = [];
+  const api = create(async (path, init) => {
+    requests.push({ path, init });
+    return response(404, {});
+  });
+  const render = (eventId, result) => new JSDOM(renderToStaticMarkup(h(MemoryRouter, null,
+    h(EventVideosContent, { eventId, statusFilter: "review", result, refresh() {} })))).window.document;
+  for (const id of badIds) {
+    assert.deepEqual(await api.getList(id, "review"), { status: "unavailable" });
+    assert.equal(requests.length, 0);
+    const invalidEvent = render(id, { status: "unavailable" });
+    assert.ok(invalidEvent.querySelector('[role="alert"]'));
+    assert.match(invalidEvent.body.textContent, /イベントIDが不正/);
+    assert.equal(invalidEvent.querySelectorAll("a,button").length, 0);
+    for (const offset of [0, 100]) {
+      let n = 0;
+      const first = page(0, Array.from({ length: 100 }, (_, i) => row("v" + i)));
+      const result = await create(async () => {
+        const current = n++ * 100;
+        return response(200, current === 0 && offset === 100
+          ? first : page(current, [row(id)]));
+      }).getList("event/1", "review");
+      assert.deepEqual(result, { status: "unavailable" });
+      assert.equal(n, offset === 100 ? 2 : 1);
+    }
+    const malformedRow = render("event/1", { status: "ok", data: page(0, [row(id)]) });
+    assert.ok(malformedRow.querySelector('[role="alert"]'));
+    assert.equal(malformedRow.querySelectorAll("a,button").length, 0);
+    assert.doesNotMatch(malformedRow.body.textContent, /作品・審査/);
+  }
+  const controller = new AbortController();
+  controller.abort();
+  assert.deepEqual(await api.getList("event/1", "review", controller.signal), { status: "unavailable" });
+  assert.equal(requests.length, 0);
+  for (const id of validIds) {
+    assert.deepEqual(await api.getList(id, "review"), { status: "notFound" });
+    const { path, init } = requests.at(-1);
+    const pathname = "/api/manage/events/" + encodeURIComponent(id) + "/videos";
+    assert.equal(path, pathname + "?status=review&offset=0");
+    assert.equal(new URL(path, "https://flamenode.test").pathname, pathname);
+    assert.equal(init.method, "GET");
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.cache, "no-store");
+    const result = await create(async () => response(200, page(0, [row(id)]))).getList("event/1", "review");
+    assert.equal(result.status, "ok");
+    assert.equal(result.data.rows[0].id, id);
+    const valid = render("event/1", result);
+    assert.ok(valid.querySelector('a[href="/dashboard/edit/' + encodeURIComponent(id) + '?privileged=event"]'));
+  }
+  assert.equal(requests.length, validIds.length);
+});

@@ -18,6 +18,14 @@ export function normalizeVideoFilter(raw: string | null | undefined): string {
   if (VIDEO_FILTERS.some(f => f.value === raw) || STATUSES.some(s => s === raw)) return raw;
   return "review";
 }
+/** Admit an exact route segment before a read or protected queue link.
+ * WHATWG URLs normalize dot segments; encodeURIComponent throws on
+ * unpaired UTF-16 surrogates. Preserve every other encoded legacy ID.
+ */
+export function encodeManageVideoSegment(value: string): string | null {
+  if (typeof value !== "string" || !value || value === "." || value === "..") return null;
+  try { return encodeURIComponent(value); } catch { return null; }
+}
 function validPage(raw: unknown, eventId: string, filter: string, offset: number): ManageVideosResponse | null {
   const parsed = ManageVideosResponseSchema.safeParse(raw);
   if (!parsed.success) return null;
@@ -31,7 +39,7 @@ function validPage(raw: unknown, eventId: string, filter: string, offset: number
   // A malformed page must never be interpreted as authorized event data.
   for (const row of page.rows) {
     if ((expectedStatus !== "" && row.visibility_status !== expectedStatus) ||
-      !row.id || !Number.isSafeInteger(row.created_at) || row.required_unanswered_count < 0 ||
+      encodeManageVideoSegment(row.id) === null || !Number.isSafeInteger(row.created_at) || row.required_unanswered_count < 0 ||
       !Number.isSafeInteger(row.required_unanswered_count)) return null;
   }
   return page;
@@ -51,9 +59,10 @@ export function createManageVideosApi(fetchFn: OpsFetch) {
   return {
     async getList(eventId: string, rawFilter: string | null | undefined, signal?: AbortSignal):
       Promise<OpsResult<ManageVideosResponse>> {
-      if (!eventId || signal?.aborted) return { status: "unavailable" };
+      if (signal?.aborted) return { status: "unavailable" };
+      const eventPath = encodeManageVideoSegment(eventId);
+      if (eventPath === null) return { status: "unavailable" };
       const filter = normalizeVideoFilter(rawFilter);
-      const eventPath = encodeURIComponent(eventId);
       const seen = new Set<string>();
       let first: ManageVideosResponse | null = null;
       const combined: ManageVideosResponse["rows"] = [];

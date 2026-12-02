@@ -3,7 +3,7 @@ import * as React from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import type { ManageVideosResponse } from "@flamenode/contracts";
 import type { OpsResult } from "../../api/read.js";
-import { createManageVideosApi, normalizeVideoFilter, VIDEO_FILTERS } from "../../api/manageVideos.js";
+import { createManageVideosApi, encodeManageVideoSegment, normalizeVideoFilter, VIDEO_FILTERS } from "../../api/manageVideos.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
@@ -33,7 +33,10 @@ export function EventVideosContent({
   refresh: () => void;
   quickApproveAction?: ReviewAction;
 }): React.ReactElement {
-  const encodedId = ENCODE(eventId);
+  const encodedId = encodeManageVideoSegment(eventId);
+  if (encodedId === null) return <section role="alert" className="fn-public-container fn-page">
+    イベントIDが不正です。
+  </section>;
   if (result.status === "anonymous") return <AccessRedirect target="/entry" />;
   if (result.status === "forbidden") return <AccessRedirect target="/dashboard" />;
   if (result.status === "notFound") return <NotFoundView />;
@@ -46,6 +49,14 @@ export function EventVideosContent({
   // No stale list of event A or a different filter may ever render as event B.
   if (data.event.id !== eventId || data.statusFilter !== statusFilter) {
     return <p role="status" aria-busy="true">読み込み中...</p>;
+  }
+  // The client validates every row on both pages. Also guard the direct
+  // presentation boundary so malformed injected/stale receipts cannot crash
+  // SSR or render a review/content link which normalizes to another path.
+  if (data.rows.some(row => encodeManageVideoSegment(row.id) === null)) {
+    return <section role="alert" className="fn-public-container fn-page">
+      作品一覧を取得できません。時間をおいて再読み込みしてください。
+    </section>;
   }
   const backHref = `/manage/events/${encodedId}`;
   return <div className="fn-public-container fn-page" data-fn-video-queue>
