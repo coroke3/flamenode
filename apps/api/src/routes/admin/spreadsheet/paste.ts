@@ -1,8 +1,5 @@
 /** MIG-0638 U02: unmounted CURRENT import source port. */
-import {
-  matchSpreadsheetColumnName,
-  parseSpreadsheetCellInput,
-} from "./cellFormat.ts";
+import { parseSpreadsheetCellInput } from "./cellFormat.ts";
 import {
   detectDelimiter,
   parseDelimited,
@@ -66,18 +63,24 @@ export function parseSpreadsheetPaste(
 
   if (options.hasHeader) {
     const headerCells = grid[0] ?? [];
-    columnIndexMap = headerCells.map((h) =>
-      matchSpreadsheetColumnName(h, tableColumns),
-    );
-    dataRows = grid.slice(1);
-
-    headerCells.forEach((h, i) => {
-      if (!h.trim()) return;
-      if (!columnIndexMap[i]) {
-        invalidColumns.push(h.trim());
-        warnings.push(`取り込み対象外の列: ${h.trim()}`);
+    // CURRENT selects the first case-insensitive match in schema order.
+    // Index the same order once, including repeated/unknown headers.
+    const firstColumnByLower = new Map<string, string>();
+    for (const name of tableColumns) {
+      const lower = name.toLowerCase();
+      if (!firstColumnByLower.has(lower)) firstColumnByLower.set(lower, name);
+    }
+    columnIndexMap = headerCells.map((h) => {
+      const trimmedHeader = h.trim();
+      if (!trimmedHeader) return null;
+      const column = firstColumnByLower.get(trimmedHeader.toLowerCase()) ?? null;
+      if (!column) {
+        invalidColumns.push(trimmedHeader);
+        warnings.push(`取り込み対象外の列: ${trimmedHeader}`);
       }
+      return column;
     });
+    dataRows = grid.slice(1);
   } else if (grid[0] && grid[0].length > tableColumns.length) {
     invalidColumns.push("__extra_columns__");
     warnings.push(
@@ -88,13 +91,19 @@ export function parseSpreadsheetPaste(
   const mappedColumns = columnIndexMap.filter((c): c is string => c != null);
   const rows: Record<string, string | null>[] = [];
 
+  // Preserve the legacy two-pass insertion/prototype behavior for unusual
+  // caller-supplied schema names. Ordinary positional columns need one pass.
+  const legacyPositionalPass = !options.hasHeader &&
+    tableColumns.some(col => !col || col === "__proto__");
   for (const line of dataRows) {
     if (line.every((c) => !String(c ?? "").trim())) continue;
     const row: Record<string, string | null> = {};
-    for (let i = 0; i < columnIndexMap.length; i++) {
-      const col = columnIndexMap[i];
-      if (!col) continue;
-      row[col] = parseSpreadsheetCellInput(line[i]);
+    if (options.hasHeader || legacyPositionalPass) {
+      for (let i = 0; i < columnIndexMap.length; i++) {
+        const col = columnIndexMap[i];
+        if (!col) continue;
+        row[col] = parseSpreadsheetCellInput(line[i]);
+      }
     }
     if (!options.hasHeader) {
       for (let i = 0; i < tableColumns.length; i++) {

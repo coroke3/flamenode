@@ -849,6 +849,46 @@ test("U02 CURRENT CSV/TSV import parses quoted cells, headers, unknown columns a
   }), /column_not_editable:notes/);
 });
 
+test("U02 paste mapping retains CURRENT first-match and positional semantics", async () => {
+  const { parseSpreadsheetPaste } = await import("../src/routes/admin/spreadsheet/paste.ts");
+  const header = parseSpreadsheetPaste(
+    ' ID ,id, unknown , ,NaMe,NAME,Ω,constructor,toString\nfirst,second,x,y,one,two,greek,c,t',
+    ["id", "ID", "Name", "NAME", "ω", "constructor", "toString"],
+    { hasHeader: true, delimiter: "csv" },
+  );
+  assert.deepEqual(header.mappedColumns, ["id", "id", "Name", "Name", "ω", "constructor", "toString"]);
+  assert.deepEqual(header.invalidColumns, ["unknown"]);
+  assert.deepEqual(header.warnings, ["取り込み対象外の列: unknown"]);
+  assert.deepEqual(header.rows, [{ id: "second", Name: "two", ω: "greek", constructor: "c", toString: "t" }]);
+  const positional = parseSpreadsheetPaste('first,second,NULL,ignored\nthird," spaced ",\n, , ',
+    ["id", "id", "notes"], { hasHeader: false, delimiter: "csv" });
+  assert.deepEqual(positional.rows, [{ id: "second", notes: null }, { id: "spaced", notes: null }]);
+  assert.deepEqual(positional.invalidColumns, ["__extra_columns__"]);
+  assert.deepEqual(positional.warnings, ["列数がテーブルより多いです (4 > 3)"]);
+  const missing = parseSpreadsheetPaste("a\tb", ["id", "name", "notes"],
+    { hasHeader: false, delimiter: "tsv", maxRows: 1 });
+  assert.deepEqual(missing.rows, [{ id: "a", name: "b", notes: null }]);
+  const repeated = parseSpreadsheetPaste("unknown,UNKNOWN,unknown\na,b,c", ["id"],
+    { hasHeader: true, delimiter: "csv" });
+  assert.deepEqual(repeated.invalidColumns, ["unknown", "UNKNOWN", "unknown"]);
+  assert.deepEqual(repeated.warnings, ["取り込み対象外の列: unknown", "取り込み対象外の列: UNKNOWN", "取り込み対象外の列: unknown"]);
+  assert.deepEqual(repeated.rows, [{}]);
+  const unusual = parseSpreadsheetPaste("a,b,c,d", ["", "id", "id", ""],
+    { hasHeader: false, delimiter: "csv" });
+  assert.deepEqual(Object.keys(unusual.rows[0]), ["id", ""]);
+  assert.deepEqual(unusual.rows, [{ id: "c", "": "d" }]);
+  const prototype = parseSpreadsheetPaste("NULL,x", ["__proto__", "id"],
+    { hasHeader: false, delimiter: "csv" }).rows[0];
+  assert.equal(Object.getPrototypeOf(prototype), null);
+  assert.equal(Object.hasOwn(prototype, "__proto__"), true);
+  assert.equal(prototype.__proto__, null);
+  const rows = Array.from({ length: 500 }, (_, i) => [String(i), "NULL", "x"].join("\t"));
+  const full = parseSpreadsheetPaste(rows.join("\n"), ["id", "nullable", "text"],
+    { hasHeader: false, delimiter: "tsv", maxRows: 500 });
+  assert.equal(full.rows.length, 500);
+  assert.deepEqual(full.rows[499], { id: "499", nullable: null, text: "x" });
+});
+
 test("U02 CURRENT import applies 500-row preview ceiling and 2M-char payload limit", async () => {
   const { prepareSpreadsheetImportRows } = await import("../src/routes/admin/spreadsheet/importPrepCore.ts");
   const base = { columnNames: ["id"], hasHeader: true, delimiter: "csv" };
