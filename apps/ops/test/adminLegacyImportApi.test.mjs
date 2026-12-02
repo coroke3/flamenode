@@ -434,15 +434,47 @@ test("MIG-0737 U02: mapping decisions enforce CURRENT count, source keys, labels
 });
 
 
-test("MIG-0737 U02: success receipt retains optional CURRENT plan hash for completion binding", async () => {
-  const done = { ok: true, mode: "apply", continuation_required: false,
-    result: { complete: true }, progress: { stage: "complete", index: 0, completed: 1, total: 1 } };
-  for (const plan_hash of [credential.planHash, "other-plan", undefined]) {
-    const result = await applyLegacyImportStep(async () => json(200, { ...done, plan_hash }), credential, now);
-    assert.equal(result.status, "ok");
-    assert.equal(result.data.plan_hash, plan_hash);
+test("MIG-0737 U02: terminal apply receipt is bound to the submitted plan and complete progress", async () => {
+  const done = { ok: true, mode: "apply", plan_hash: credential.planHash,
+    continuation_required: false, expires_at: now + 60,
+    result: { complete: true, inserted: 3 },
+    progress: { stage: "complete", index: 0, completed: 3, total: 3 } };
+  const accepted = await applyLegacyImportStep(async (_, init) => {
+    assert.equal(init.body.get("mode"), "apply");
+    assert.equal(init.body.get("plan_hash"), credential.planHash);
+    return json(200, done);
+  }, credential, now);
+  assert.deepEqual(accepted, { status: "ok", data: done });
+
+  const invalid = [
+    { plan_hash: undefined }, { plan_hash: "other-plan" }, { plan_hash: "" },
+    { mode: undefined }, { mode: "preview" },
+    { continuation_required: undefined }, { continuation_required: true },
+    { kind: "committed_progress_pending" },
+    { errors: ["private-error-canary"] }, { errors: [""] },
+    { expires_at: undefined }, { expires_at: now }, { expires_at: now - 1 },
+    { expires_at: Number.MAX_SAFE_INTEGER + 1 },
+    { progress: undefined },
+    { progress: { stage: "events", index: 0, completed: 0, total: 1 } },
+    { progress: { stage: "complete", index: 1, completed: 3, total: 3 } },
+    { progress: { stage: "complete", index: 0, completed: 2, total: 3 } },
+    { result: undefined }, { result: null }, { result: [] },
+    { result: { complete: false } }, { result: { complete: "true" } },
+  ];
+  for (const patch of invalid) {
+    let requests = 0;
+    const out = await applyLegacyImportStep(async (_, init) => {
+      requests++;
+      assert.equal(init.body.get("plan_hash"), credential.planHash);
+      return json(200, { ...done, ...patch });
+    }, credential, now);
+    assert.deepEqual(out, { status: "unavailable" }, JSON.stringify(patch));
+    assert.equal(requests, 1, "an invalid receipt must not trigger another POST");
   }
-  assert.deepEqual(await applyLegacyImportStep(async () => json(200, { ...done, plan_hash: "" }), credential, now), { status: "unavailable" });
+
+  const warning = { ...done, warnings: ["notice"], result: { ...done.result, imported: 3 } };
+  assert.deepEqual(await applyLegacyImportStep(async () => json(200, warning), credential, now),
+    { status: "ok", data: warning });
 });
 
 
