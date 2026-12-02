@@ -650,13 +650,43 @@ function matchesColdStartReceipt(actual, expected) {
     && matchesReturnedRowScalarRecord(actualRecorder, expectedRecorder);
 }
 
+// Warmup CPU is discarded from budget math, not from the acceptance evidence.
+// The exported validity flag and normalized receipt order must agree with the
+// original campaign, including named warm modes and explicitly unmeasured rows.
+function matchesStandardWarmupEvidence(actual, expected) {
+  if (!actual || typeof actual !== "object" || Array.isArray(actual)
+    || !Object.hasOwn(actual, "receipts")) return false;
+  const { receipts: actualRows, ...actualSummary } = actual;
+  const { receipts: expectedRows, ...expectedSummary } = expected;
+  return matchesReturnedRowScalarRecord(actualSummary, expectedSummary)
+    && Array.isArray(actualRows) && actualRows.length === expectedRows.length
+    && expectedRows.every((row, i) => Object.hasOwn(actualRows, i)
+      && matchesReturnedRowScalarRecord(actualRows[i], row));
+}
+
 export function createBenchmarkJsonReport(meta, results) {
+  const declaredWarmupCount = Object.hasOwn(meta, "warmupDiscarded")
+    ? meta.warmupDiscarded : null;
+  if (Object.hasOwn(meta, "warmupDiscarded")
+    && (!Number.isSafeInteger(declaredWarmupCount) || declaredWarmupCount < 0)) {
+    throw new Error("benchmark JSON invalid declared warmup count");
+  }
   let count = 0;
   const countValue = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
-  const reportResults = results.map(({ id, title, runtimeClass, agg, samples, notMeasuredReason }) => {
+  const reportResults = results.map(({ id, title, runtimeClass, agg, samples, notMeasuredReason,
+    standardWarmupReceipts, expectedWarmKinds }) => {
     count += samples.length;
     if (count > MAX_BENCHMARK_REPORT_SAMPLES) {
       throw new Error("benchmark JSON sample receipt capacity exceeded; no report written");
+    }
+    if (declaredWarmupCount !== null || agg.standardWarmupEvidence !== undefined) {
+      const expectedCount = declaredWarmupCount ?? agg.standardWarmupEvidence?.expectedPerKind;
+      if (!Number.isSafeInteger(expectedCount) || expectedCount < 0
+        || !matchesStandardWarmupEvidence(agg.standardWarmupEvidence,
+          standardWarmupEvidence(standardWarmupReceipts, expectedCount,
+            [...new Set([...WARM_KINDS, ...(expectedWarmKinds ?? [])])]))) {
+        throw new Error("benchmark JSON sample and aggregate warmup receipts differ");
+      }
     }
     const byKind = new Map(Object.keys(agg.kinds).map(kind => [kind, []]));
     for (const sample of samples) {

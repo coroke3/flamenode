@@ -6223,6 +6223,73 @@ test("MIG-0639: raw JSON receipts reject same-size contradictory aggregates", ()
   assert.doesNotThrow(() => createBenchmarkJsonReport({}, [empty]));
 });
 
+test("MIG-0639: JSON report reconciles declared warmup receipts and named modes", () => {
+  const kinds = [...WARM_KINDS, "scheduled-warm", "realtime-warm"];
+  const make = (count = 2, named = true, mutate = () => {}) => {
+    const expectedWarmKinds = named ? kinds.slice(WARM_KINDS.length) : [];
+    const standardWarmupReceipts = [...WARM_KINDS, ...expectedWarmKinds].flatMap((kind, i) =>
+      Array.from({ length: count }, (_, j) => ({ kind, status: 200, cpuMs: i + j / 10,
+        unexpected: false, privateValue: "DO-NOT-EXPORT" })));
+    const result = { id: "BASELINE", runtimeClass: "S2", samples: [], expectedWarmKinds, standardWarmupReceipts };
+    mutate(result);
+    applyBudgetVerdicts([result], { resolutionMs: 0.1, standardWarmupCount: count });
+    return result;
+  };
+  const meta = { warmupDiscarded: 2 };
+  const healthy = make();
+  const json = JSON.stringify(createBenchmarkJsonReport(meta, [healthy]));
+  assert.equal(json.includes("DO-NOT-EXPORT"), false);
+  assert.equal(healthy.agg.standardWarmupEvidence.valid, true);
+  assert.equal(healthy.agg.standardWarmupEvidence.receipts.length, 10);
+  assert.doesNotThrow(() => createBenchmarkJsonReport({}, [healthy]));
+  for (const corrupt of [
+    r => { r.agg.standardWarmupEvidence.valid = false; },
+    r => { r.agg.standardWarmupEvidence.expectedPerKind = 3; },
+    r => { delete r.agg.standardWarmupEvidence; },
+    r => { delete r.agg.standardWarmupEvidence.receipts[0]; },
+    r => { r.agg.standardWarmupEvidence.receipts.reverse(); },
+    r => { r.agg.standardWarmupEvidence.receipts[0].cpuMs = 99; },
+    r => { r.agg.standardWarmupEvidence.receipts[0].status = 201; },
+    r => { r.agg.standardWarmupEvidence.receipts[0].unexpected = true; },
+    r => { r.agg.standardWarmupEvidence.receipts[0].kind = "limit"; },
+    r => { r.agg.standardWarmupEvidence.receipts[0].extra = 1; },
+    r => { r.standardWarmupReceipts[0].cpuMs = 99; },
+    r => { r.standardWarmupReceipts.reverse(); },
+    r => { r.expectedWarmKinds.pop(); },
+  ]) {
+    const result = make();
+    corrupt(result);
+    assert.throws(() => createBenchmarkJsonReport(meta, [result]), /aggregate warmup receipts differ/);
+  }
+  for (const badCount of [null, undefined, -1, NaN, Infinity, 1.5, "2"]) {
+    assert.throws(() => createBenchmarkJsonReport({ warmupDiscarded: badCount }, [make()]), /invalid declared warmup count/);
+  }
+  assert.throws(() => createBenchmarkJsonReport({ warmupDiscarded: 3 }, [make()]), /aggregate warmup receipts differ/);
+  for (const mutate of [
+    r => { r.standardWarmupReceipts.pop(); },
+    r => { delete r.standardWarmupReceipts[0]; },
+    r => { r.standardWarmupReceipts[0].cpuMs = NaN; },
+    r => { r.standardWarmupReceipts[0].status = 0; },
+    r => { r.standardWarmupReceipts[0].unexpected = "false"; },
+    r => { r.standardWarmupReceipts.reverse(); },
+    r => { r.standardWarmupReceipts = []; },
+  ]) {
+    const result = make(2, true, mutate);
+    assert.equal(result.agg.standardWarmupEvidence.valid, false);
+    assert.doesNotThrow(() => createBenchmarkJsonReport(meta, [result]));
+    result.agg.standardWarmupEvidence.valid = true;
+    assert.throws(() => createBenchmarkJsonReport(meta, [result]), /aggregate warmup receipts differ/);
+  }
+  const noWarmups = make(0, false);
+  assert.equal(noWarmups.agg.standardWarmupEvidence.valid, true);
+  assert.doesNotThrow(() => createBenchmarkJsonReport({ warmupDiscarded: 0 }, [noWarmups]));
+  const skipped = createUnmeasuredScenarioResult({ id: "SKIPPED", runtimeClass: "S2",
+    warmModes: { "scheduled-warm": {} } }, "STOP_BASELINE");
+  applyBudgetVerdicts([skipped], { resolutionMs: 0.1, standardWarmupCount: 2 });
+  assert.equal(skipped.agg.standardWarmupEvidence.valid, false);
+  assert.doesNotThrow(() => createBenchmarkJsonReport(meta, [skipped]));
+});
+
 test("MIG-0639: JSON report checks original D1 row totals, coverage and ordered vectors", () => {
   const kinds = ["normal", "limit", "invalid", "cold", "scheduled-warm", "realtime-warm"];
   for (const kind of kinds) {
