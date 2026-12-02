@@ -1,6 +1,6 @@
 /** CURRENT event update composition, shared without changing section or form semantics. */
 import { eventCustomQuestions, videoCustomAnswers, type events } from "@flamenode/db/schema";
-import { and, eq, getTableColumns, isNull, notExists, or, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, isNull, notExists, sql, type SQL } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import type { ServerCoreDb } from "../db.ts";
 import type { WriteAuditLogInput } from "../audit/types.ts";
@@ -259,6 +259,61 @@ function fullSnapshotPredicate(table: typeof eventCustomQuestions | typeof video
   if (predicates.some(predicate => predicate === undefined)) return sql`0`;
   return and(...predicates);
 }
+/** One JSON tuple bind per server-owned before-image. Keep a single DELETE
+ * and the adjacent expectedChanges assertion even at the 20/18 row caps.
+ * Static schema columns determine every identifier/path; user values stay bound.
+ * Invalid/incomplete snapshots have no matching receipt and fail the count CAS.
+ */
+function buildBoundedSnapshotDelete(
+  db: ServerCoreDb,
+  table: typeof eventCustomQuestions | typeof videoCustomAnswers,
+  rows: readonly Record<string, unknown>[],
+  primaryKeys: readonly string[],
+  additionalPredicate?: SQL,
+): BatchItem<"sqlite"> {
+  const columns = Object.entries(getTableColumns(table));
+  const indexes = primaryKeys.map(key => columns.findIndex(([name]) => name === key));
+  if (indexes.some(index => index < 0) || rows.length === 0) {
+    throw new Error("stage_delete_snapshot_schema_invalid");
+  }
+  // All fields of these two canonical tables are nullable TEXT or INTEGER
+  // scalars. Reject a missing, unsupported or non-round-trippable before-image
+  // rather than JSON-coercing it to a different persisted value.
+  const receipts = rows.map(row => {
+    const tuple = columns.map(([key]) => row[key]);
+    const complete = columns.every(([key, column], index) => {
+      if (!Object.hasOwn(row, key)) return false;
+      const value = tuple[index];
+      return value === null ||
+        (column.dataType === "string" && typeof value === "string" && !/[\uD800-\uDFFF]/u.test(value)) ||
+        (column.dataType === "number" && typeof value === "number" && Number.isSafeInteger(value));
+    });
+    return complete ? JSON.stringify(tuple) : "null";
+  });
+  // The JSON paths below are generated solely from fixed schema column indices.
+  const path = (index: number) => sql.raw("'"+String.fromCharCode(36)+"["+index+"]'");
+  const tuples = sql.join(receipts.map(receipt => sql`(${receipt})`), sql`, `);
+  const keys = sql.join(indexes.map(index => sql`${columns[index][1]}`), sql`, `);
+  const keyValues = sql.join(indexes.map(index => sql`json_extract(value, ${path(index)})`), sql`, `);
+  const comparisons = columns.map(([, column], index) => {
+    const jsonValue = sql`json_extract(e.value, ${path(index)})`;
+    const jsonType = sql`json_type(e.value, ${path(index)})`;
+    const typedEqual = column.dataType === "string"
+      ? sql`${jsonType} = 'text' AND typeof(${column}) = 'text'
+          AND CAST(${column} AS BLOB) = CAST(${jsonValue} AS BLOB)`
+      : column.dataType === "number"
+        ? sql`${jsonType} = 'integer' AND typeof(${column}) = 'integer'
+            AND ${column} IS ${jsonValue}`
+        : sql`0`;
+    return sql`((${jsonType} = 'null' AND ${column} IS NULL) OR (${typedEqual}))`;
+  });
+  return db.run(sql`WITH snapshots(value) AS MATERIALIZED (VALUES ${tuples})
+    DELETE FROM ${table}
+    WHERE (${keys}) IN (SELECT ${keyValues} FROM snapshots)
+    AND EXISTS (SELECT 1 FROM snapshots e WHERE ${sql.join(comparisons, sql` AND `)} )
+    ${additionalPredicate ? sql`AND (${additionalPredicate})` : sql``}`);
+}
+
 function hasInvalidEntries(rows: readonly unknown[]): boolean {
   for (let index = 0; index < rows.length; index += 1) {
     if (!Object.hasOwn(rows, index)) return true;
@@ -341,17 +396,9 @@ export function buildStageQuestionD1MutationBatch(input: {
   const audits: WriteAuditLogInput[] = [];
   for (const step of stage.operations) {
     if (step.kind === "delete_answers") {
-      mutationStatements.push(input.db.delete(videoCustomAnswers).where(or(
-        ...step.rows.map(row => {
-          const beforeImage = fullSnapshotPredicate(videoCustomAnswers, row);
-          return beforeImage && and(
-            eq(videoCustomAnswers.video_id, row.video_id),
-            eq(videoCustomAnswers.event_id, row.event_id),
-            eq(videoCustomAnswers.question_id, row.question_id),
-            beforeImage,
-          );
-        }),
-      )));
+      mutationStatements.push(buildBoundedSnapshotDelete(
+        input.db, videoCustomAnswers, step.rows, ["video_id", "event_id", "question_id"],
+      ));
       audits.push(...step.rows.map(row => ({
         table_name: "video_custom_answers",
         target_id: `${row.video_id}:${row.event_id}:${row.question_id}`,
@@ -361,22 +408,13 @@ export function buildStageQuestionD1MutationBatch(input: {
         retention_class: "normal" as const, strict: true,
       })));
     } else if (step.kind === "delete_questions") {
-      mutationStatements.push(input.db.delete(eventCustomQuestions).where(and(
-        or(...step.rows.map(row => {
-          const beforeImage = fullSnapshotPredicate(eventCustomQuestions, row);
-          return beforeImage && and(
-            eq(eventCustomQuestions.id, row.id),
-            beforeImage,
-          );
-        })),
-        // A late answer may appear after the capped snapshot read. Do not
-        // delete its question (and orphan that answer) unless every answer
-        // currently referencing the question was included in the audited
-        // delete plan above. This correlated guard adds no D1 statement.
+      mutationStatements.push(buildBoundedSnapshotDelete(
+        input.db, eventCustomQuestions, step.rows, ["id"],
+        // Retain the late-answer guard after every planned answer DELETE.
         notExists(input.db.select({ question_id: videoCustomAnswers.question_id })
           .from(videoCustomAnswers)
           .where(eq(videoCustomAnswers.question_id, eventCustomQuestions.id))),
-      )));
+      ));
       audits.push(...step.rows.map(row => ({
         table_name: "event_custom_questions", target_id: row.id,
         operation: "DELETE" as const, before: row, after: null,

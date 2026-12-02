@@ -2375,3 +2375,72 @@ test("MIG-0652 U03t SQLite: incomplete before-image fails closed without partial
   assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM event_custom_questions").get().n, 1);
   assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 0);
 });
+
+test("MIG-0652 U03t SQLite: cap-sized full before-image deletes fit D1 bind ceiling and retain atomic CAS", async () => {
+  const { buildStageQuestionD1MutationBatch } =
+    await import("@flamenode/server-core/event/updatePayload");
+  const { assertAtomicAuditMutationBindLimits } =
+    await import("@flamenode/server-core/audit/mutate");
+  for (const scenario of ["unchanged", "last answer same-second edit",
+    "last question same-second edit", "late answer"]) {
+    const f = createAtomicCreateHarness();
+    try {
+      seedCreateActor(f.sqlite);
+      insert(f.sqlite, "events", event);
+      // Legacy existing stage questions can exceed the new four-question cap.
+      // This deletes those rows; it never creates more than the allowed four.
+      const existing = Array.from({ length: 18 }, (_, i) => ({
+        ...makeStageQuestionDiffRow("stage_permission_legacy_" + i),
+        id: "stage_cap_q" + i, event_id: event.id, label: "Legacy stage " + i,
+        description: "description", placeholder: "placeholder", options_json: "[]",
+        max_length: 3000, created_at: now - 100, updated_at: now - 10,
+      }));
+      const deletedAnswers = Array.from({ length: 20 }, (_, i) => ({
+        video_id: "stage_cap_v" + i, event_id: event.id,
+        question_id: existing[i % existing.length].id,
+        answer_text: "Answer " + i, answer_json: "[]",
+        created_at: now - 100, updated_at: now - 10,
+      }));
+      for (const row of existing) insert(f.sqlite, "event_custom_questions", row);
+      for (const row of deletedAnswers) insert(f.sqlite, "video_custom_answers", row);
+      const stage = buildStageQuestionD1MutationBatch({
+        db: f.db, eventId: event.id, existing, next: [], deletedAnswers,
+        actorUserId: "u_admin", callerQueryCount: 18,
+      });
+      assert.equal(stage.ok, true, scenario);
+      assert.equal(stage.mutationStatements.length, 2, scenario);
+      assert.deepEqual(stage.expectedMutationChanges, [20, 18], scenario);
+      assert.equal(stage.audits.length, 38, scenario);
+      assert.doesNotThrow(() => assertAtomicAuditMutationBindLimits(f.db, stage), scenario);
+      if (scenario === "last answer same-second edit") {
+        f.sqlite.prepare("UPDATE video_custom_answers SET answer_text = ? WHERE video_id = ?")
+          .run("Changed", deletedAnswers[19].video_id);
+      } else if (scenario === "last question same-second edit") {
+        f.sqlite.prepare("UPDATE event_custom_questions SET label = ? WHERE id = ?")
+          .run("Changed", existing[17].id);
+      } else if (scenario === "late answer") {
+        insert(f.sqlite, "video_custom_answers", {
+          ...deletedAnswers[0], video_id: "stage_cap_late", question_id: existing[17].id,
+        });
+      }
+      const snapshot = () => [
+        f.sqlite.prepare("SELECT * FROM event_custom_questions ORDER BY id").all(),
+        f.sqlite.prepare("SELECT * FROM video_custom_answers ORDER BY video_id,event_id,question_id").all(),
+        f.sqlite.prepare("SELECT * FROM audit_logs ORDER BY rowid").all(),
+      ];
+      const before = snapshot();
+      if (scenario === "unchanged") {
+        const ids = await mutateWithAudit(f.db, stage);
+        assert.equal(ids.length, 38, scenario);
+        assert.deepEqual(snapshot().map(rows => rows.length), [0, 0, 38], scenario);
+      } else {
+        await assert.rejects(mutateWithAudit(f.db, stage), scenario);
+        assert.deepEqual(snapshot(), before, scenario);
+      }
+      assert.equal(f.d1.stats.batches, 1, scenario);
+      assert.ok(f.d1.stats.maxBinds <= 100, scenario);
+    } finally {
+      f.sqlite.close();
+    }
+  }
+});
