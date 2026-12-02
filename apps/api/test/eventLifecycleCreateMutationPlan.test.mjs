@@ -2300,3 +2300,51 @@ test("MIG-0652 U03t SQLite: late answer inserted after snapshot prevents orphan 
   assert.equal(f.sqlite.prepare("SELECT answer_text FROM video_custom_answers WHERE video_id = ?")
     .get("v_stage_late").answer_text, "late answer");
 });
+
+test("MIG-0652 U03t SQLite: same-second answer content edit fails full before-image CAS", async () => {
+  const f = await stageDeleteSqliteFixture();
+  const { buildStageQuestionD1MutationBatch } =
+    await import("@flamenode/server-core/event/updatePayload");
+  const stage = buildStageQuestionD1MutationBatch({
+    db: f.db, eventId: event.id, existing: [f.before], next: [],
+    deletedAnswers: f.answers, actorUserId: "u_admin", callerQueryCount: 18,
+  });
+  assert.equal(stage.ok, true);
+  f.sqlite.prepare("UPDATE video_custom_answers SET answer_text = ? WHERE video_id = ?")
+    .run("edited within same second", f.answers[0].video_id);
+  await assert.rejects(mutateWithAudit(f.db, {
+    mutationStatements: stage.mutationStatements,
+    expectedMutationChanges: stage.expectedMutationChanges,
+    audits: stage.audits,
+  }));
+  assert.equal(f.d1.stats.batches, 1);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM video_custom_answers").get().n, 2);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM event_custom_questions").get().n, 1);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 0);
+  assert.equal(f.sqlite.prepare("SELECT answer_text FROM video_custom_answers WHERE video_id = ?")
+    .get(f.answers[0].video_id).answer_text, "edited within same second");
+});
+
+test("MIG-0652 U03t SQLite: same-second question content edit rolls back answer deletes", async () => {
+  const f = await stageDeleteSqliteFixture();
+  const { buildStageQuestionD1MutationBatch } =
+    await import("@flamenode/server-core/event/updatePayload");
+  const stage = buildStageQuestionD1MutationBatch({
+    db: f.db, eventId: event.id, existing: [f.before], next: [],
+    deletedAnswers: f.answers, actorUserId: "u_admin", callerQueryCount: 18,
+  });
+  assert.equal(stage.ok, true);
+  f.sqlite.prepare("UPDATE event_custom_questions SET label = ? WHERE id = ?")
+    .run("edited within same second", f.before.id);
+  await assert.rejects(mutateWithAudit(f.db, {
+    mutationStatements: stage.mutationStatements,
+    expectedMutationChanges: stage.expectedMutationChanges,
+    audits: stage.audits,
+  }));
+  assert.equal(f.d1.stats.batches, 1);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM video_custom_answers").get().n, 2);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM event_custom_questions").get().n, 1);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 0);
+  assert.equal(f.sqlite.prepare("SELECT label FROM event_custom_questions WHERE id = ?")
+    .get(f.before.id).label, "edited within same second");
+});
