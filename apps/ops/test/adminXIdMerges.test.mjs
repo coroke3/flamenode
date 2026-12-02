@@ -228,6 +228,25 @@ test("U02a: selected impact preserves CURRENT table detail, zero counts, work ID
   assert.match(zero, /作品への直接参照はありません/);
 });
 
+
+test("U02a: an ineligible selected request never presents an uncalculated impact as zero", () => {
+  const render = (row) => renderToStaticMarkup(React.createElement(MemoryRouter, null,
+    React.createElement(AdminXIdMergesContent, { data: { ...requests, requests: [row] } })));
+  for (const status of ["pending", "approved"]) {
+    for (const source_x_user_id of [null, ""]) {
+      const html = render({ ...merge, status, source_x_user_id, impact: [], preview: [] });
+      assert.match(html, /統合元が不明のため影響範囲を確認できません。/);
+      assert.doesNotMatch(html, /統合前の確認|作品への直接参照はありません|影響行はありません。|作品一覧: 0件/);
+      assert.match(html, new RegExp(">" + status + "<"));
+      assert.match(html, /監査/);
+    }
+  }
+  const zero = render({ ...merge, impact: completeImpact(), preview: [] });
+  assert.match(zero, /統合前の確認/);
+  assert.match(zero, /影響行はありません。/);
+  assert.match(zero, /作品への直接参照はありません/);
+});
+
 test("MIG-0732 U02a: server-issued IDs retain exact link identity or render a non-link", () => {
   // The three destinations have different identity contracts; do not
   // reject otherwise readable rows or use an impact-specific cap for audit.

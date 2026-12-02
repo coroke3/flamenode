@@ -84,7 +84,8 @@ export function AdminXIdMerges(): React.ReactElement {
 
 export function AdminXIdMergesContent({ data }: { data: AdminXIdMergesResponse }): React.ReactElement {
   const view = data.view;
-  const selected = data.requests.find(row => row.id === data.selectedImpactId &&
+  // The server does not calculate impact without a source identity.
+  const selected = data.requests.find(row => row.id === data.selectedImpactId && !!row.source_x_user_id &&
     (row.status === "pending" || row.status === "approved")) ?? null;
   return <div>
     <ConsolePageHeader title="X ID統合管理"
@@ -170,7 +171,8 @@ function MergeRequestList({ data }: { data: AdminXIdMergesResponse }): React.Rea
                 {row.impact.map(item => <li key={item.key}><code>{item.key}</code>: {item.count}</li>)}
               </ul>
             </details> :
-            <span className="fn-muted fn-text-sm">完了・却下済み、または未計算</span>}
+            <span className="fn-muted fn-text-sm">{!row.source_x_user_id && (row.status === "pending" || row.status === "approved")
+              ? "統合元が不明のため影響範囲を確認できません。" : "完了・却下済み、または未計算"}</span>}
             {row.status === "done" && row.revert_deadline_at ? <div className="fn-muted fn-text-sm">差し戻し期限: {formatMergeTime(row.revert_deadline_at)}</div> : null}
           </td>
           <td>{formatMergeTime(row.updated_at)}</td>
