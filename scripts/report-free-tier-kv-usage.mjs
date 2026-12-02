@@ -15,7 +15,7 @@ export const KV_FREE_TIER_LIMITS = Object.freeze({
 });
 
 export const KV_ANALYTICS_QUERY = [
-  "query FlameNodeKvBudget($accountTag: string!, $start: Date!, $end: Date!) {",
+  "query FlameNodeKvBudget($accountTag: String!, $start: Date!, $end: Date!) {",
   "  viewer {",
   "    accounts(filter: { accountTag: $accountTag }) {",
   "      kvOperationsAdaptiveGroups(filter: { date_geq: $start, date_leq: $end }, limit: 10000) {",
