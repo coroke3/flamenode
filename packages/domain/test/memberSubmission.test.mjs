@@ -58,3 +58,74 @@ test("MIG-0651: invalid chapters and duplicate X IDs fail before D1 work", () =>
   assert.equal(duplicate.ok,false);
   assert.match(duplicate.message,/同じ X ID/);
 });
+
+
+test("MIG-0651 SA-089: member comparison is canonical and keeps chapter permission separate", async () => {
+  const {
+    memberListPayloadChanged,
+    memberSubmissionPayloadChanged,
+    memberChaptersPayloadChanged,
+  } = await import("@flamenode/domain/video");
+  const chapter = (time_seconds, label, note, order_index) => ({
+    time_seconds, label, note, order_index,
+  });
+  const member = (overrides = {}) => ({
+    name: " Alice ",
+    x_user_id: " @ALICE ",
+    role: " Editor ",
+    comment: " note ",
+    chapters: [{ time: "1:00", label: "Intro", note: "first" }],
+    ...overrides,
+  });
+  const base = {
+    members: [member()],
+    chaptersByIndex: new Map([[0, [chapter(60, "Intro", "first", 0)]]]),
+  };
+  const normalizedEquivalent = {
+    members: [member({
+      name: "Alice", x_user_id: "alice", role: "Editor", comment: "note",
+    })],
+    chaptersByIndex: new Map([[0, [chapter(60, "Intro", "first", 0)]]]),
+  };
+  assert.equal(memberListPayloadChanged(base, normalizedEquivalent), false,
+    "trim and canonical X-ID normalization preserve CURRENT comparison semantics");
+  assert.equal(memberSubmissionPayloadChanged(base, normalizedEquivalent), false);
+  assert.equal(memberChaptersPayloadChanged(base, normalizedEquivalent), false);
+
+  const chaptersOnly = {
+    members: [member({
+      chapters: [{ time: "2:00", label: "Outro", note: "last" }],
+    })],
+    chaptersByIndex: new Map([[0, [chapter(120, "Outro", "last", 0)]]]),
+  };
+  assert.equal(memberListPayloadChanged(base, chaptersOnly), false,
+    "member profile comparison must not treat chapter-only edits as member-list edits");
+  assert.equal(memberSubmissionPayloadChanged(base, chaptersOnly), true);
+  assert.equal(memberChaptersPayloadChanged(base, chaptersOnly), true);
+
+  const membersOnly = {
+    members: [member({ name: "Bob" })],
+    chaptersByIndex: new Map([[0, [chapter(60, "Intro", "first", 0)]]]),
+  };
+  assert.equal(memberListPayloadChanged(base, membersOnly), true);
+  assert.equal(memberSubmissionPayloadChanged(base, membersOnly), true);
+  assert.equal(memberChaptersPayloadChanged(base, membersOnly), false,
+    "chapter permission comparison must ignore member profile changes");
+
+  const reorderedMap = {
+    members: [member()],
+    chaptersByIndex: new Map([
+      [1, [chapter(120, "Second", "", 0)]],
+      [0, [chapter(60, "First", "", 0)]],
+    ]),
+  };
+  const sameMapDifferentInsertionOrder = {
+    members: [member()],
+    chaptersByIndex: new Map([
+      [0, [chapter(60, "First", "", 0)]],
+      [1, [chapter(120, "Second", "", 0)]],
+    ]),
+  };
+  assert.equal(memberChaptersPayloadChanged(reorderedMap, sameMapDifferentInsertionOrder), false,
+    "chapter map insertion order is not a payload change");
+});
