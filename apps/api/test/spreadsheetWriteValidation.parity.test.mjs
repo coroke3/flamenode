@@ -713,6 +713,74 @@ test("U02 preview token binds operator, table, schema and payload and rejects ex
 });
 
 
+test("U02 verified import payload hash is reused only for its immutable exact row snapshot and domain", async (t) => {
+  const { buildSpreadsheetImportPreviewBinding, issueSpreadsheetImportPreviewToken,
+    verifySpreadsheetImportPreviewTokenEnvelope, verifySpreadsheetImportPreviewPayloadForBinding,
+    verifySpreadsheetImportPreviewToken } = await import("../src/routes/admin/spreadsheet/importPreviewToken.ts");
+  const secret = "synthetic-preview-secret-for-payload-reuse-test";
+  const originalRows = [{ id: "one", label: "日本語🙂" }, { label: null, id: "two" }];
+  const input = { operatorUserId: "operator", table: "software_catalog", mode: "upsert",
+    columns: ["id", "label"], primaryKeys: ["id"], schemaColumns: [
+      { name: "id", type: "TEXT", notNull: true, pk: 1 },
+      { name: "label", type: "TEXT", notNull: false, pk: 0 },
+    ], rows: originalRows };
+  const binding = await buildSpreadsheetImportPreviewBinding(input);
+  const { token } = await issueSpreadsheetImportPreviewToken(binding, secret, {
+    now: 1800000000, nonce: "12345678-1234-4234-8234-123456789abc",
+  });
+  const envelope = await verifySpreadsheetImportPreviewTokenEnvelope(token, secret, binding, { now: 1800000001 });
+  assert.ok(envelope);
+  let payloadDigests = 0, schemaDigests = 0;
+  const digest = globalThis.crypto.subtle.digest;
+  t.mock.method(globalThis.crypto.subtle, "digest", function (algorithm, data) {
+    const value = JSON.parse(new TextDecoder().decode(data));
+    if (Object.hasOwn(value, "rows")) payloadDigests++;
+    else if (Object.hasOwn(value, "columns")) schemaDigests++;
+    return digest.call(this, algorithm, data);
+  });
+  const proof = await verifySpreadsheetImportPreviewPayloadForBinding(envelope, originalRows);
+  assert.ok(proof);
+  assert.deepEqual([payloadDigests, schemaDigests], [1, 0]);
+  assert.ok(Object.isFrozen(proof.rows));
+  assert.ok(proof.rows.every(Object.isFrozen));
+  assert.notEqual(proof.rows, originalRows);
+  originalRows[0].label = "altered";
+  originalRows.reverse();
+  assert.throws(() => { proof.rows[0].label = "tampered"; }, TypeError);
+  assert.throws(() => proof.rows.reverse(), TypeError);
+  const verifiedInput = { ...input, rows: proof.rows };
+  const reused = await buildSpreadsheetImportPreviewBinding(verifiedInput, proof);
+  assert.deepEqual(reused, binding);
+  assert.deepEqual([payloadDigests, schemaDigests], [1, 1]);
+  assert.ok(await verifySpreadsheetImportPreviewToken(token, secret, reused, { now: 1800000001 }));
+
+  // Same contents but different reference must recompute; a different
+  // table/mode must recompute even when the verified array is reused.
+  for (const next of [
+    { ...verifiedInput, rows: proof.rows.map(row => ({ ...row })) },
+    { ...verifiedInput, table: "announcements" },
+    { ...verifiedInput, mode: "insert" },
+    { ...verifiedInput, rows: originalRows },
+  ]) {
+    const before = payloadDigests;
+    const actual = await buildSpreadsheetImportPreviewBinding(next, proof);
+    assert.equal(payloadDigests, before + 1);
+    assert.deepEqual(actual, await buildSpreadsheetImportPreviewBinding(next));
+  }
+  const changedSchema = await buildSpreadsheetImportPreviewBinding({
+    ...verifiedInput, schemaColumns: [...input.schemaColumns].reverse(),
+  }, proof);
+  assert.equal(changedSchema.payloadHash, binding.payloadHash);
+  assert.notEqual(changedSchema.schemaFingerprint, binding.schemaFingerprint);
+  assert.equal(await verifySpreadsheetImportPreviewToken(token, secret, changedSchema, { now: 1800000001 }), null);
+  const beforeForged = payloadDigests;
+  assert.deepEqual(await buildSpreadsheetImportPreviewBinding(verifiedInput, { rows: proof.rows }),
+    binding, "a plain object cannot forge proof");
+  assert.equal(payloadDigests, beforeForged + 1);
+  assert.equal(await verifySpreadsheetImportPreviewPayloadForBinding(envelope, originalRows), null);
+  assert.equal(await verifySpreadsheetImportPreviewPayloadForBinding(envelope, [{ id: "one", label: {} }]), null);
+});
+
 test("U02 nonce SQL enforces one-time, exact preview claims and expiry on real SQLite", async () => {
   const { DatabaseSync } = await import("node:sqlite");
   const { buildSpreadsheetPreviewNonceConsumeSql } =

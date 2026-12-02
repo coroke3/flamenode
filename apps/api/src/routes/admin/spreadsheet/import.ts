@@ -36,7 +36,7 @@ import {
   requireSpreadsheetImportPreviewSecret,
   verifySpreadsheetImportPreviewToken,
   verifySpreadsheetImportPreviewTokenEnvelope,
-  verifySpreadsheetImportPreviewTokenPayload,
+  verifySpreadsheetImportPreviewPayloadForBinding,
   type SpreadsheetImportPreviewClaims,
 } from "./importPreviewToken.ts";
 import type { SpreadsheetDelimiterMode } from "./paste.ts";
@@ -220,6 +220,7 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     const nowSeconds = Math.floor(Date.now() / 1000);
     let secret: string | null = null;
     let authenticatedEnvelope: SpreadsheetImportPreviewClaims | null = null;
+    let verifiedPayload: Awaited<ReturnType<typeof verifySpreadsheetImportPreviewPayloadForBinding>> = null;
     let ctx: SpreadsheetWriteTableContext;
     let foreignKeys: readonly SpreadsheetForeignKey[];
     let rows: Record<string, string | null>[];
@@ -265,9 +266,11 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
           hasHeader,
           delimiter,
         });
-        if (!(await verifySpreadsheetImportPreviewTokenPayload(envelope, parsed.rows))) {
+        verifiedPayload = await verifySpreadsheetImportPreviewPayloadForBinding(envelope, parsed.rows);
+        if (!verifiedPayload) {
           return c.json({ error: "preview_required" }, 409, PRIVATE_HEADERS);
         }
+        const verifiedRows = verifiedPayload.rows;
         let combinedCatalog: Awaited<ReturnType<typeof resolveSpreadsheetSoftwareCatalogImportUpsert>> = null;
         let combinedAliases: Awaited<ReturnType<typeof resolveSpreadsheetSoftwareAliasesImportUpsert>> = null;
         let combinedAnnouncements: Awaited<ReturnType<typeof resolveSpreadsheetAnnouncementsImportUpsert>> = null;
@@ -276,32 +279,32 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         let combinedVideoEvents: Awaited<ReturnType<typeof resolveSpreadsheetVideoEventsImportUpsert>> = null;
         if (table === "software_catalog" &&
             envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "id") {
-          combinedCatalog = await resolveSpreadsheetSoftwareCatalogImportUpsert(countedDb, parsed.rows);
+          combinedCatalog = await resolveSpreadsheetSoftwareCatalogImportUpsert(countedDb, verifiedRows);
         } else if (table === "software_aliases" &&
             envelope.primaryKeys.length === 2 &&
             envelope.primaryKeys[0] === "software_id" &&
             envelope.primaryKeys[1] === "normalized_alias") {
-          combinedAliases = await resolveSpreadsheetSoftwareAliasesImportUpsert(countedDb, parsed.rows);
+          combinedAliases = await resolveSpreadsheetSoftwareAliasesImportUpsert(countedDb, verifiedRows);
         } else if (table === "announcements" &&
             envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "id") {
-          combinedAnnouncements = await resolveSpreadsheetAnnouncementsImportUpsert(countedDb, parsed.rows);
+          combinedAnnouncements = await resolveSpreadsheetAnnouncementsImportUpsert(countedDb, verifiedRows);
         } else if (table === "video_chapters" &&
             envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "id") {
-          combinedVideoChapters = await resolveSpreadsheetVideoChaptersImportUpsert(countedDb, parsed.rows);
+          combinedVideoChapters = await resolveSpreadsheetVideoChaptersImportUpsert(countedDb, verifiedRows);
         } else if (table === "video_youtube_metadata" &&
             envelope.primaryKeys.length === 1 && envelope.primaryKeys[0] === "video_id") {
-          combinedVideoYoutubeMetadata = await resolveSpreadsheetVideoYoutubeMetadataImportUpsert(countedDb, parsed.rows);
+          combinedVideoYoutubeMetadata = await resolveSpreadsheetVideoYoutubeMetadataImportUpsert(countedDb, verifiedRows);
         } else if (table === "video_events" &&
             envelope.primaryKeys.length === 2 &&
             envelope.primaryKeys[0] === "video_id" &&
             envelope.primaryKeys[1] === "event_id") {
-          combinedVideoEvents = await resolveSpreadsheetVideoEventsImportUpsert(countedDb, parsed.rows);
+          combinedVideoEvents = await resolveSpreadsheetVideoEventsImportUpsert(countedDb, verifiedRows);
         }
         const combined = combinedCatalog ?? combinedAliases ?? combinedAnnouncements ?? combinedVideoChapters ?? combinedVideoYoutubeMetadata ?? combinedVideoEvents;
         const resolved = combined ?? await resolveSpreadsheetWriteTableContext(countedDb, table);
         ctx = resolved.ctx;
         foreignKeys = resolved.foreignKeys;
-        rows = parsed.rows;
+        rows = verifiedRows;
         warnings = parsed.warnings;
         mappedColumns = parsed.mappedColumns;
         invalidColumns = parsed.invalidColumns;
@@ -380,7 +383,7 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         enumValues: col.enumValues ? [...col.enumValues] : undefined,
       })),
       rows,
-    });
+    }, verifiedPayload);
 
     if (dryRun) {
       const issued = await issueSpreadsheetImportPreviewToken(previewBinding, signingSecret);

@@ -130,13 +130,42 @@ export function requireSpreadsheetImportPreviewSecret(
   return secret;
 }
 
+// Request-local proof: only the exact captured row array and digest domain
+// can reuse the earlier payload hash. No module/global cache or raw hash
+// override. The class is not exported and its fields cannot be forged.
+class VerifiedSpreadsheetImportPayload {
+  #rows: Record<string, string | null>[];
+  #table: string;
+  #mode: SpreadsheetPreviewImportMode;
+  #hash: string;
+
+  constructor(rows: Record<string, string | null>[], table: string,
+    mode: SpreadsheetPreviewImportMode, hash: string) {
+    this.#rows = rows;
+    this.#table = table;
+    this.#mode = mode;
+    this.#hash = hash;
+    Object.freeze(this);
+  }
+
+  get rows() { return this.#rows; }
+
+  static hashFor(proof: VerifiedSpreadsheetImportPayload | null | undefined,
+    input: SpreadsheetImportPreviewBindingInput): string | null {
+    if (typeof proof !== "object" || proof === null || !(#rows in proof)) return null;
+    return proof.#rows === input.rows && proof.#table === input.table &&
+      proof.#mode === input.mode ? proof.#hash : null;
+  }
+}
+
 export async function buildSpreadsheetImportPreviewBinding(
   input: SpreadsheetImportPreviewBindingInput,
+  verifiedPayload?: VerifiedSpreadsheetImportPayload | null,
 ): Promise<SpreadsheetImportPreviewBinding> {
   const columns = [...input.columns];
   const primaryKeys = [...input.primaryKeys];
   const [payloadHash, schemaFingerprint] = await Promise.all([
-    buildStableSha256Token({
+    VerifiedSpreadsheetImportPayload.hashFor(verifiedPayload, input) ?? buildStableSha256Token({
       table: input.table,
       mode: input.mode,
       rows: input.rows,
@@ -294,6 +323,27 @@ export async function verifySpreadsheetImportPreviewTokenPayload(
     rows,
   });
   return payloadHash === claims.payloadHash;
+}
+
+/** Only the already authenticated envelope is eligible. Capture ordinary
+ * own string/null cells before hashing, and freeze the exact array and each
+ * row before any async lookup. Later binding may reuse only this snapshot.
+ * Even a forged proof-shaped plain object cannot bypass the hash builder. */
+export async function verifySpreadsheetImportPreviewPayloadForBinding(
+  claims: SpreadsheetImportPreviewClaims,
+  rows: readonly Record<string, string | null>[],
+): Promise<VerifiedSpreadsheetImportPayload | null> {
+  const captured: Record<string, string | null>[] = [];
+  for (const row of rows) {
+    const entries = Object.entries(row);
+    if (entries.some(([, value]) => typeof value !== "string" && value !== null)) return null;
+    captured.push(Object.freeze(Object.fromEntries(entries)));
+  }
+  Object.freeze(captured);
+  // Snapshot the digest domain/expected hash before awaiting WebCrypto.
+  const { table, mode, payloadHash } = claims;
+  if (!(await verifySpreadsheetImportPreviewTokenPayload({ ...claims, table, mode, payloadHash }, captured))) return null;
+  return new VerifiedSpreadsheetImportPayload(captured, table, mode, payloadHash);
 }
 
 export async function verifySpreadsheetImportPreviewToken(
