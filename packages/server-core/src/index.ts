@@ -10,3 +10,5 @@ export type {
   RethrowFrameworkControl,
   WaitUntilPort,
 } from "./ports.ts";
+
+export { computeAllowedVideoEditSections } from "./video/computeEditSections.ts";
