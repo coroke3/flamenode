@@ -369,6 +369,48 @@ test("MIG-0730 U02cz: read-only SSR uses only the bounded member snapshot", () =
   assert.equal(traversed, 0);
 });
 
+test("MIG-0730 U02: direct read view shares the GET's bounded stable integer member count", () => {
+  const render = initialMembers => renderToStaticMarkup(wrap(
+    React.createElement(AdminVideoMembersReadView, {
+      videoId: "v1", data: snapshot("v1", initialMembers),
+    }),
+  ));
+  for (const length of [NaN, Infinity, -1, 0.5, 1.5, "1", 101, Number.MAX_SAFE_INTEGER]) {
+    let indexed = 0;
+    const rows = new Proxy([member("PRIVATE_LENGTH")], {
+      get(target, key, receiver) {
+        if (key === "length") return length;
+        if (key === "0") indexed++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const html = render(rows);
+    assert.match(html, /参加者データを表示できません/);
+    assert.doesNotMatch(html, /PRIVATE_LENGTH|公開参加者（|公開ページ/);
+    assert.equal(indexed, 0, String(length));
+  }
+  let lengths = 0, indexed = 0;
+  const changing = new Proxy([member("PRIVATE_CHANGED")], {
+    get(target, key, receiver) {
+      if (key === "length") return ++lengths === 1 ? 1 : 101;
+      if (key === "0") indexed++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const html = render(changing);
+  assert.match(html, /参加者データを表示できません/);
+  assert.doesNotMatch(html, /PRIVATE_CHANGED|公開参加者（|公開ページ/);
+  assert.equal(lengths, 2);
+  assert.equal(indexed, 1);
+  const valid = [member("VALID_BOUND")];
+  valid[Symbol.iterator] = function* () { throw Error("PRIVATE_ITERATOR"); };
+  assert.match(render(valid), /VALID_BOUND/);
+  for (const count of [0, 100]) {
+    assert.match(render(Array.from({ length: count }, (_, i) => member("Valid " + i))),
+      new RegExp("公開参加者（" + count + "人）"));
+  }
+});
+
 test("MIG-0730 U02dm: MIG-0729 tabs integration receives only authorized video metadata", () => {
   const calls = [];
   const FakeAdminVideoTabs = props => {

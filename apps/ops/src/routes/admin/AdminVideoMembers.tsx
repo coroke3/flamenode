@@ -1,8 +1,7 @@
 // MIG-0730 U02b candidate: unmounted read-only view; SA-085 write remains with MIG-0650.
 import * as React from "react";
-import { AdminVideoMembersResponseSchema, type AdminVideoMembersResponse } from "@flamenode/contracts";
-import { MAX_VIDEO_MEMBERS } from "@flamenode/domain/video/atomicLimits";
-import { readAdminVideoMembers } from "../../api/adminVideoMembers.js";
+import type { AdminVideoMembersResponse } from "@flamenode/contracts";
+import { parseAdminVideoMembersReceipt, readAdminVideoMembers } from "../../api/adminVideoMembers.js";
 import type { OpsFetch, OpsResult } from "../../api/read.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
@@ -37,31 +36,10 @@ export function AdminVideoMembersReadView({ videoId, data, managementTabs }: {
   let encodedVideoId: string;
   try { encodedVideoId = encodeURIComponent(videoId); }
   catch { return <p role="alert">参加者データを表示できません。</p>; }
-  // Defense in depth: direct callers may inject objects with throwing
-  // getters or revoked proxies instead of a JSON-decoded DTO. Keep those
-  // malformed snapshots out of React's render-error path and out of the DOM.
-  // Preserve the early 101-row cap before any nested member traversal.
-  let parsed: ReturnType<typeof AdminVideoMembersResponseSchema.safeParse>;
-  try {
-    const rawMembers: unknown = data && typeof data === "object" && !Array.isArray(data)
-      ? (data as { initialMembers?: unknown }).initialMembers
-      : undefined;
-    if (!Array.isArray(rawMembers) || rawMembers.length > MAX_VIDEO_MEMBERS) {
-      return <p role="alert">参加者データを表示できません。</p>;
-    }
-    // Schema traversal must use the same bounded array checked above.
-    parsed = AdminVideoMembersResponseSchema.safeParse({
-      video: (data as { video?: unknown }).video,
-      initialMembers: rawMembers,
-    });
-  } catch {
-    return <p role="alert">参加者データを表示できません。</p>;
-  }
-  if (!parsed.success || parsed.data.video.id !== videoId ||
-      parsed.data.initialMembers.some(member => member.is_public_member !== 1)) {
-    return <p role="alert">参加者データを表示できません。</p>;
-  }
-  const verified = parsed.data;
+  // Reuse the GET boundary even for direct view callers. Do not traverse a
+  // changing/oversized member collection or expose a partial private snapshot.
+  const verified = parseAdminVideoMembersReceipt(data, videoId);
+  if (!verified) return <p role="alert">参加者データを表示できません。</p>;
   const detailHref = "/admin/videos/" + encodedVideoId;
   const isCollab = verified.video.collaboration_type === "collab" || verified.initialMembers.length > 0;
   return (

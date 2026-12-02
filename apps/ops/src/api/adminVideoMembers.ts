@@ -4,6 +4,37 @@ import { AdminVideoMembersResponseSchema, type AdminVideoMembersResponse } from 
 import { MAX_VIDEO_MEMBERS } from "@flamenode/domain/video/atomicLimits";
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
 
+/**
+ * Admit the same bounded public-member snapshot for both the GET adapter and
+ * the read-only view. A direct view caller must not bypass the count guard.
+ */
+export function parseAdminVideoMembersReceipt(
+  body: unknown, videoId: string,
+): AdminVideoMembersResponse | null {
+  try {
+    if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+    const members = (body as { initialMembers?: unknown }).initialMembers;
+    if (!Array.isArray(members)) return null;
+    const count = members.length;
+    if (!Number.isSafeInteger(count) || count < 0 || count > MAX_VIDEO_MEMBERS) return null;
+    // Copy only admitted numeric indexes, never an injected iterator/map or
+    // a second collection from a getter. Reject a changed count before Zod.
+    const boundedMembers: unknown[] = [];
+    for (let i = 0; i < count; i += 1) boundedMembers.push(members[i]);
+    if (members.length !== count) return null;
+    const parsed = AdminVideoMembersResponseSchema.safeParse({
+      video: (body as { video?: unknown }).video,
+      initialMembers: boundedMembers,
+    });
+    if (!parsed.success || parsed.data.video.id !== videoId ||
+        parsed.data.initialMembers.some(member => member.is_public_member !== 1)) return null;
+    return parsed.data;
+  } catch {
+    // Throwing getters and revoked proxies are not authoritative receipts.
+    return null;
+  }
+}
+
 /** Only CURRENT's publicly displayed member rows belong in this editor. */
 export async function readAdminVideoMembers(
   videoId: string,
@@ -38,45 +69,11 @@ export async function readAdminVideoMembers(
     directFetch, `/api/admin-read/videos/${encoded}/members`, signal,
   );
   if (response.status !== "ok") return response;
-  // Do not parse an unbounded array on a malformed 200. CURRENT returns 404
-  // when the authoritative D1 public-member query contains >100 rows.
-  const body = response.data;
-  // Even an injected GET adapter can return a non-JSON object at runtime.
-  // Throwing accessors or revoked proxies must not reject the read Promise
-  // and leave the Ops page loading forever. Preserve the 100-row early gate.
-  let parsed: ReturnType<typeof AdminVideoMembersResponseSchema.safeParse>;
-  try {
-    // Array.isArray itself throws on revoked Proxies; keep the top-level
-    // object/array rejection inside this same fail-closed exception boundary.
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return { status: "unavailable" };
-    }
-    const members = (body as { initialMembers?: unknown }).initialMembers;
-    if (!Array.isArray(members)) return { status: "unavailable" };
-    const count = members.length;
-    if (!Number.isSafeInteger(count) || count < 0 || count > MAX_VIDEO_MEMBERS) {
-      return { status: "unavailable" };
-    }
-    // Bind the admitted top-level rows to an ordinary bounded array before
-    // schema validation. An injected array may change length or iteration.
-    const boundedMembers: unknown[] = [];
-    for (let i = 0; i < count; i += 1) boundedMembers.push(members[i]);
-    if (members.length !== count) return { status: "unavailable" };
-    parsed = AdminVideoMembersResponseSchema.safeParse({
-      video: (body as { video?: unknown }).video,
-      initialMembers: boundedMembers,
-    });
-  } catch {
-    return { status: "unavailable" };
-  }
-  if (!parsed.success || parsed.data.video.id !== videoId ||
-      parsed.data.initialMembers.some((member) => member.is_public_member !== 1)) {
-    // A hidden edit-only member must never become a public participant input.
-    return { status: "unavailable" };
-  }
+  const parsed = parseAdminVideoMembersReceipt(response.data, videoId);
+  if (!parsed) return { status: "unavailable" };
   // Zod can synchronously visit getters supplied by an injected legacy/mock
   // json() port. If validation revokes the request, the prior private snapshot
   // must not be published even though getJson checked before parsing began.
   if (signal?.aborted) return { status: "unavailable" };
-  return { status: "ok", data: parsed.data };
+  return { status: "ok", data: parsed };
 }

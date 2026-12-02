@@ -366,6 +366,41 @@ test("MIG-0730 U02ct: permission batch does not trust custom array iteration", a
   assert.equal(requests, 1);
 });
  
+test("MIG-0730 U02: permission batch rejects invalid or changing intent counts before HTTP", async () => {
+  const row = { x_user_id: "alice", display_name: "Alice", intent: "on" };
+  let calls = 0;
+  const fetchFn = async () => { calls++; return json({ ok: true, videoId: "video-1" }); };
+  for (const length of [NaN, Infinity, -1, 0, 0.5, 1.5, "1", 101, Number.MAX_SAFE_INTEGER]) {
+    let indexed = 0;
+    const intents = new Proxy([row], {
+      get(target, key, receiver) {
+        if (key === "length") return length;
+        if (key === "0") indexed++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    assert.deepEqual(await applyAdminVideoMemberPermissionBatch(input({ intents }), fetchFn),
+      { ok: false, message: "権限変更の入力に誤りがあります。" });
+    assert.equal(indexed, 0, String(length));
+    assert.equal(calls, 0);
+  }
+  let lengths = 0, indexed = 0;
+  const changing = new Proxy([row], {
+    get(target, key, receiver) {
+      if (key === "length") return ++lengths === 1 ? 1 : 2;
+      if (key === "0") indexed++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  assert.deepEqual(await applyAdminVideoMemberPermissionBatch(input({ intents: changing }), fetchFn),
+    { ok: false, message: "権限変更の入力に誤りがあります。" });
+  assert.equal(lengths, 2);
+  assert.equal(indexed, 1);
+  assert.equal(calls, 0);
+  assert.deepEqual(await applyAdminVideoMemberPermissionBatch(input({ intents: [row] }), fetchFn), { ok: true });
+  assert.equal(calls, 1);
+});
+
 test("MIG-0730 U02cx: SA-084 injected HTTP receipt fields are validated once", async () => {
   const reads = { ok: 0, videoId: 0, message: 0 };
   const receipt = {};

@@ -57,7 +57,7 @@ function validatedBatch(input: AdminPermissionBatchInput): {
   // hostile array's custom Symbol.iterator could yield arbitrary extra rows,
   // bypass the length gate or never terminate.
   const count = sourceIntents.length;
-  if (count < 1 || count > MAX_COLLABORATOR_PERMISSION_BATCH) return null;
+  if (!Number.isSafeInteger(count) || count < 1 || count > MAX_COLLABORATOR_PERMISSION_BATCH) return null;
   const rows: AdminPermissionBatchInput["intents"] = [];
   for (let i = 0; i < count; i += 1) rows.push(sourceIntents[i]!);
 
@@ -78,6 +78,9 @@ function validatedBatch(input: AdminPermissionBatchInput): {
     intents.push({ x_user_id: xid, display_name: display, intent });
   }
 
+  // Do not submit a partial batch if an injected collection changed while
+  // its validated indexed rows were being captured and normalized.
+  if (sourceIntents.length !== count) return null;
   let encodedId: string;
   try { encodedId = encodeURIComponent(videoId); }
   catch { return null; }
