@@ -331,3 +331,79 @@ test("MIG-0603 U02b moderation decoders share bounded JSON and sanitized transpo
     finally { await reader.cancel(); reader.releaseLock(); }
   }
 });
+
+test("MIG-0603: all four status/case decoders return 413 without awaiting cancellation", async () => {
+  const expected = {ok:false,status:413,message:"リクエストが大きすぎます。"};
+  for (const parse of [
+    parseAdminVideoStatusInput, parseManageVideoStatusInput,
+    parseAdminModerationCreateInput, request => parseAdminModerationUpdateInput(request,"c1"),
+  ]) {
+    for (const mode of ["pending","reject","throw","resolve"]) {
+      let cancelled = 0;
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(65536));
+          controller.enqueue(new Uint8Array(0));
+          controller.enqueue(new Uint8Array(1));
+        },
+        cancel() {
+          cancelled++;
+          if (mode === "pending") return new Promise(() => {});
+          if (mode === "reject") return Promise.reject(Error("PRIVATE_CANCEL"));
+          if (mode === "throw") throw Error("PRIVATE_CANCEL");
+        },
+      });
+      const request = new Request("https://site.example/api/videos/status", {
+        method:"POST",body:stream,duplex:"half",headers:{"content-length":"1"},
+      });
+      let timer;
+      try {
+        const result = await Promise.race([
+          parse(request),
+          new Promise((_, reject) => {timer = setTimeout(() => reject(Error("413 stalled")),1000);}),
+        ]);
+        assert.deepEqual(result,expected);
+        assert.equal(cancelled,1);
+        assert.equal(request.body.locked,false);
+      } finally { clearTimeout(timer); }
+    }
+  }
+});
+test("MIG-0603: status/case decoders release acquired reader and preserve exact byte limits", async () => {
+  for (const [parse, valid] of [
+    [parseAdminVideoStatusInput,{video_id:"v",status:"public"}],
+    [parseManageVideoStatusInput,{event_id:"e",video_id:"v",status:"public"}],
+    [parseAdminModerationCreateInput,{video_id:"v",case_type:"void"}],
+    [request=>parseAdminModerationUpdateInput(request,"c1"),{status:"resolved"}],
+  ]) {
+    const baseline = await parse(statusRequest(valid));
+    assert.equal(baseline.ok,true);
+    for (const size of [65535,65536,65537]) {
+      const plain = JSON.stringify({...valid,extra:"日本語😀"});
+      const encoder = new TextEncoder();
+      const data = encoder.encode(plain + " ".repeat(size - encoder.encode(plain).byteLength));
+      const stream = new ReadableStream({
+        start(c) {
+          for (let i=0;i<data.length;i+=257) {
+            c.enqueue(new Uint8Array(0));
+            c.enqueue(data.subarray(i,i+257));
+          }
+          c.close();
+        },
+      });
+      const request = new Request("https://site.example/api/videos/status",{
+        method:"POST",body:stream,duplex:"half",
+      });
+      assert.deepEqual(await parse(request),size>65536
+        ? {ok:false,status:413,message:"リクエストが大きすぎます。"}:baseline);
+      assert.equal(request.body.locked,false);
+    }
+    const broken = new Request("https://site.example/api/videos/status",{
+      method:"POST",duplex:"half",body:new ReadableStream({
+        start(c){c.error(Error("PRIVATE_BODY_ERROR"));},
+      }),
+    });
+    assert.deepEqual(await parse(broken),{ok:false,status:400,message:"入力が不正です。"});
+    assert.equal(broken.body.locked,false);
+  }
+});

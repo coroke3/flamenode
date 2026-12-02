@@ -28,7 +28,7 @@ import {
   normalizeModerationXUserId,
   parseModerationDueAt,
 } from "@flamenode/domain/admin";
-import { BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "../admin/body.ts";
+import { BODY_TOO_LARGE_MESSAGE, MAX_ADMIN_JSON_BODY_BYTES, type AdminJsonBody } from "../admin/body.ts";
 
 export type VideoStatusInputResult<T> =
   | { ok: true; input: T }
@@ -41,15 +41,58 @@ function invalid(status: 400 | 413, message = INVALID_INPUT_MESSAGE) {
 }
 
 /**
- * The bounded reader can reject if a client aborts its stream, the underlying
- * reader errors, or another consumer already locked the body. None of these
- * untrusted transport errors may escape into the framework error reporter.
+ * Reuse the shared 64 KiB limit and error contract. Copy nonempty chunks into
+ * bounded storage, release the reader on every acquired-lock path, and never
+ * wait for a provider cancellation promise to return an already-known 413.
+ * Keep this local to MIG-0603; shared reader ownership is unchanged.
  */
-async function readStatusJsonBody(request: Request) {
+async function readStatusJsonBody(request: Request): Promise<AdminJsonBody> {
   try {
-    return await readAdminJsonBody(request);
+    const declared = request.headers.get("content-length");
+    if (declared !== null) {
+      const length = Number(declared);
+      if (Number.isFinite(length) && length > MAX_ADMIN_JSON_BODY_BYTES) {
+        return { kind: "too_large" };
+      }
+    }
+    if (!request.body) return { kind: "invalid" };
+    const reader = request.body.getReader();
+    let bytes = new Uint8Array(0);
+    let total = 0;
+    let complete = false;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          complete = true;
+          break;
+        }
+        if (value.byteLength > MAX_ADMIN_JSON_BODY_BYTES - total) {
+          return { kind: "too_large" };
+        }
+        if (value.byteLength === 0) continue;
+        const required = total + value.byteLength;
+        if (required > bytes.byteLength) {
+          const grown = new Uint8Array(Math.min(MAX_ADMIN_JSON_BODY_BYTES,
+            Math.max(1024, bytes.byteLength * 2, required)));
+          grown.set(bytes.subarray(0, total));
+          bytes = grown;
+        }
+        bytes.set(value, total);
+        total = required;
+      }
+    } finally {
+      if (!complete) {
+        try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
+      }
+      reader.releaseLock();
+    }
+    const parsed = JSON.parse(new TextDecoder().decode(bytes.subarray(0, total)));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? { kind: "ok", value: parsed }
+      : { kind: "invalid" };
   } catch {
-    return { kind: "invalid" as const };
+    return { kind: "invalid" };
   }
 }
 
