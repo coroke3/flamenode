@@ -106,9 +106,12 @@ function validUserList(data: AdminUsersResponse, query: UsersQuery): boolean {
       rows.some(row => !row.id) || new Set(rows.map(row => row.id)).size !== rows.length) return false;
   if (view === "discord" && !hasDescendingTimestamp(data.users, row => row.created_at)) return false;
   if (view === "xid" && !hasAscendingXId(data.xUsers, row => row.id)) return false;
-  if (data.degraded && (data.paging.total !== 0 ||
-      data.permissionSettings.default_editable_fields !== null ||
-      data.permissionSettings.upcoming_editable_fields !== null)) return false;
+  // The producer only loads policy settings on the permissions view.
+  // Degraded responses never contain settings, even on that view.
+  if ((view !== "permissions" || data.degraded) &&
+      (data.permissionSettings.default_editable_fields !== null ||
+        data.permissionSettings.upcoming_editable_fields !== null)) return false;
+  if (data.degraded && data.paging.total !== 0) return false;
   return data.xUsers.every(row => Number.isSafeInteger(row.linked_auth_user_count) &&
     Number.isSafeInteger(row.active_holder_count) && row.linked_auth_user_count >= 0 &&
     row.active_holder_count >= 0 && row.active_holder_count <= row.linked_auth_user_count);

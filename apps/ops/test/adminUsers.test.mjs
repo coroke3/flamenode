@@ -170,6 +170,18 @@ test("MIG-0731 U01: list rejects incomplete pages and contradictory degraded rec
         { view, page: String(page) }), { status: "unavailable" });
     }
     assert.equal((await read(payload(3, 0, 0, true), { view, page: "3" })).status, "ok");
+    // Only the permissions view may contain policy values, even on a
+    // healthy or out-of-range user-list receipt. Empty strings are non-null.
+    for (const [page, total, count] of [[1, 1, 1], [2, 1, 0], [1, 0, 0]]) {
+      for (const key of ["default_editable_fields", "upcoming_editable_fields"]) {
+        for (const value of ["", "title", "[]"]) {
+          const mixed = { ...payload(page, total, count), permissionSettings: {
+            ...fixture.permissionSettings, [key]: value,
+          } };
+          assert.deepEqual(await read(mixed, { view, page: String(page) }), { status: "unavailable" });
+        }
+      }
+    }
     for (const bad of [payload(1, 1, 1, true), payload(2, 1, 0, true),
       { ...payload(1, 0, 0, true), permissionSettings: {
         ...fixture.permissionSettings, default_editable_fields: "title",
@@ -180,6 +192,14 @@ test("MIG-0731 U01: list rejects incomplete pages and contradictory degraded rec
   const permissions = { ...fixture, view: "permissions", q: "", users: [],
     paging: { page: 1, pageSize: 50, total: 0 }, degraded: true };
   assert.equal((await read(permissions, { view: "permissions" })).status, "ok");
+  for (const values of [
+    { default_editable_fields: "", upcoming_editable_fields: null },
+    { default_editable_fields: null, upcoming_editable_fields: "title" },
+    { default_editable_fields: "title,members", upcoming_editable_fields: "[]" },
+  ]) {
+    const healthy = { ...permissions, degraded: false, permissionSettings: values };
+    assert.deepEqual(await read(healthy, { view: "permissions" }), { status: "ok", data: healthy });
+  }
   assert.deepEqual(await read({ ...permissions, permissionSettings: {
     ...permissions.permissionSettings, upcoming_editable_fields: "title",
   } }, { view: "permissions" }), { status: "unavailable" });
