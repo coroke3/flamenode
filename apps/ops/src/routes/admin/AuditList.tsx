@@ -373,10 +373,13 @@ export function AuditDiff({ row, api }: { row: AuditRow; api: AuditAuditApi }): 
     {open && <div className="fn-panel" role="region" aria-label="変更差分">
       {state.status === "loading" ? <p role="status">差分を読み込み中...</p>
         : state.status === "unavailable" ? <p role="alert">差分の取得に失敗しました。</p>
-        : <div><AuditDiffGrid before={state.before} after={state.after}/><div className="fn-grid">
-          <section><h4>変更前</h4><pre style={{whiteSpace:"pre-wrap", overflowWrap:"anywhere"}}>{state.before ?? "(null)"}</pre></section>
-          <section><h4>変更後</h4><pre style={{whiteSpace:"pre-wrap", overflowWrap:"anywhere"}}>{state.after ?? "(null)"}</pre></section>
-        </div></div>}
+        : <div><AuditDiffGrid before={state.before} after={state.after}/><details>
+          <summary style={{cursor:"pointer",color:"var(--text-muted)"}}>JSON全文を表示</summary>
+          <div className="fn-grid" style={{marginTop:8}}>
+            <section><h4>変更前</h4><pre style={{maxHeight:260,overflow:"auto",whiteSpace:"pre-wrap",wordBreak:"break-all"}}>{state.before ?? "(null)"}</pre></section>
+            <section><h4>変更後</h4><pre style={{maxHeight:260,overflow:"auto",whiteSpace:"pre-wrap",wordBreak:"break-all"}}>{state.after ?? "(null)"}</pre></section>
+          </div>
+        </details></div>}
     </div>}
   </>;
 }

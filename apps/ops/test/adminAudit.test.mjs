@@ -792,6 +792,21 @@ test("MIG-0733 U01: open list diff pins row/API/opening and payload lengths befo
     assert.equal(pending[0].expected,7);
     await finish(0,'"first"');
     assert.match(target.textContent,/"first"/);
+    const raw=target.querySelector('details');
+    assert.ok(raw,"CURRENT exposes raw JSON through native disclosure");
+    assert.equal(raw.open,false,"full JSON is collapsed initially");
+    assert.equal(raw.querySelector('summary').textContent,"JSON全文を表示");
+    const rawFields=[...raw.querySelectorAll('pre')];
+    assert.deepEqual(rawFields.map(pre=>pre.textContent),['"first"','(null)']);
+    for(const pre of rawFields){
+      assert.equal(pre.style.maxHeight,"260px");
+      assert.equal(pre.style.overflow,"auto");
+      assert.equal(pre.style.whiteSpace,"pre-wrap");
+      assert.equal(pre.style.wordBreak,"break-all");
+    }
+    raw.querySelector('summary').click();
+    assert.equal(raw.open,true);
+    assert.equal(pending.length,1,"raw disclosure does not fetch additional payload");
     frames.length=0;
     await render(second,firstApi);
     assert.equal(pending.length,3);
@@ -802,6 +817,10 @@ test("MIG-0733 U01: open list diff pins row/API/opening and payload lengths befo
     assert.match(target.textContent,/差分を読み込み中/);
     await finish(1,'"other"');await finish(2,"");
     assert.match(target.textContent,/"other"/);
+    const nextRaw=target.querySelector('details');
+    assert.ok(nextRaw);
+    assert.equal(nextRaw.open,false,"a new receipt resets raw disclosure");
+    assert.deepEqual([...nextRaw.querySelectorAll('pre')].map(pre=>pre.textContent),['"other"',""]);
     frames.length=0;
     await render(second,secondApi);
     assert.equal(pending.length,5);
@@ -810,6 +829,7 @@ test("MIG-0733 U01: open list diff pins row/API/opening and payload lengths befo
     await finish(3,null);await finish(4,"");
     assert.match(target.textContent,/差分の取得に失敗しました/);
     assert.doesNotMatch(target.textContent,/"other"/);
+    assert.equal(target.querySelector('details'),null,"failed receipts never expose stale raw JSON");
     await click("閉じる");await click("差分");
     assert.equal(pending.length,7);
     assert.match(target.textContent,/差分を読み込み中/);
