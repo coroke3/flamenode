@@ -2564,3 +2564,70 @@ test("MIG-0514 RH-014 exact event path admission and redirect metadata fail clos
     assert.equal(bodyReads, 0);
   }
 });
+
+test("U03ad complete action rows produce exact staged reserve, release, extend and merge dialog intents", async () => {
+  const { buildSlotDialogCandidates, parseSlotViewerOverlay } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const ids = ["before", "l1", "l2", "gap", "r", "after"];
+  const layout = ids.map((id, i) => ({ id, start_time: null, sort_order: i + 1 }));
+  const live = { truncated: false, slots: ids.map(id => ({
+    id, status: ["l1", "l2", "r"].includes(id) ? "reserved" : "available",
+  })) };
+  const owner = (id, group_key) => ({ id, display_name: "Creator", reserved_x_id: "creator",
+    group_key, x_user_id: "actor", viewer_relation: "active", is_owned_by_viewer: true });
+  const flags = { loggedIn: true, authUnavailable: false, isBanned: false,
+    needsTermsAcceptance: false, canReserveSlot: true, canPost: true,
+    operatorOverrideAllowed: true, viewerXId: "creator", viewerXIdNotice: null };
+  const overlay = parseSlotViewerOverlay({ ...flags, slots: [
+    owner("l1", "left"), owner("l2", "left"), owner("r", "right"),
+  ] });
+  const slotLabels = new Map(ids.map((id, i) => [id, "#" + (i+1)]));
+  const args = { layout, live, overlay, slotLabels, slotId: "l2",
+    publicReadCurrent: true, canManageOwnSlots: true, visibilityMode: "anonymous",
+    eventMaxSlots: 3, slotGapSec: 900, canReserve: true, canTakeSlot: true,
+    consecutiveGuidance: "同じ部のみ", reservationLimitMessage: "上限があります" };
+  const run = changes => buildSlotDialogCandidates({ ...args, ...changes });
+  const group = run({});
+  assert.equal(group.reserve, null);
+  assert.deepEqual(group.release, { operation: "release", slotId: "l2",
+    group: { slotLabel: "#3", size: 2, position: 2 } });
+  assert.deepEqual(group.backward, { operation: "extend", slotId: "l1",
+    direction: "backward", operatorOverrideRequired: false });
+  assert.deepEqual(group.forward, { operation: "extend", slotId: "l2",
+    direction: "forward", operatorOverrideRequired: false });
+  assert.equal(group.merge, null);
+  const gap = run({ slotId: "gap" });
+  assert.deepEqual(gap.merge, { operation: "merge", gapSlotId: "gap",
+    defaultName: "Creator", operatorOverrideRequired: true });
+  assert.equal(gap.mergeOverflowMessage, null);
+  assert.deepEqual(gap.reserve, { operation: "reserve", slotId: "gap", slotLabel: "#4",
+    slots: layout.map(row => ({ ...row, status: live.slots.find(x => x.id === row.id).status,
+      label: slotLabels.get(row.id) })),
+    eventMaxSlots: 3, effectiveMaxSlots: 20, slotGapSec: 900, operatorOverrideAllowed: true,
+    canReserve: true, viewerXId: "creator", consecutiveGuidance: "同じ部のみ",
+    reservationLimitMessage: "上限があります" });
+  assert.equal(gap.release, null);
+  assert.equal(gap.backward, null);
+  assert.equal(gap.forward, null);
+  const regular = { ...overlay, operatorOverrideAllowed: false };
+  const overflow = run({ slotId: "gap", overlay: regular });
+  assert.equal(overflow.reserve.effectiveMaxSlots, 3);
+  assert.equal(overflow.merge, null);
+  assert.equal(overflow.mergeOverflowMessage, "結合すると4枠となり、イベント上限3枠を超えます");
+  for (const patch of [
+    { canTakeSlot: false }, { overlay: { ...overlay, canReserveSlot: false } },
+    { canReserve: false, overlay: regular },
+  ]) assert.equal(run({ slotId: "gap", ...patch }).reserve, null);
+  assert.equal(run({ slotId: "gap", canReserve: false }).reserve.operatorOverrideAllowed, true);
+  assert.equal(run({ slotId: "r" }).release.group, undefined);
+  for (const patch of [
+    { slotId: "absent" }, { publicReadCurrent: false }, { canManageOwnSlots: false },
+    { visibilityMode: "public_name" }, { live: { ...live, truncated: true } },
+    { overlay: { ...overlay, actionRowsComplete: false } },
+    { slotLabels: new Map() }, { slotLabels: new Map([...slotLabels, ["gap", " "]]) },
+    { eventMaxSlots: 0 }, { eventMaxSlots: 21 }, { eventMaxSlots: 1.5 },
+    { slotGapSec: NaN }, { slotGapSec: -1 },
+  ]) assert.equal(run(patch), null);
+  assert.deepEqual(layout.map(row => row.id), ids);
+  assert.equal(slotLabels.get("gap"), "#4");
+});

@@ -14,7 +14,7 @@ import {
   reserveSlot,
   mergeSlotGroup,
   deriveSlotReserveSelection,
-  type deriveSlotGroupActions,
+  deriveSlotGroupActions,
   type SlotMutationOutcome,
   type SlotMutationPresentation,
 } from "../lib/slotReservation.ts";
@@ -23,6 +23,7 @@ import type {
   SlotViewerOverlaySlot,
 } from "../../../../src/lib/slots/slotViewerOverlayCore.ts";
 
+import { MAX_SLOTS_PER_VIDEO } from "../../../../src/lib/slots/limits.ts";
 import type { LiveSlots } from "../lib/liveSlots.ts";
 import type { SlotLayoutRow } from "../lib/eventDetail.ts";
 
@@ -678,6 +679,84 @@ export type SlotNameFormIntent =
       slotGapSec: number; operatorOverrideAllowed: boolean; canReserve: boolean;
       viewerXId: string | null; consecutiveGuidance: string; reservationLimitMessage?: string }
   | { operation: "merge"; gapSlotId: string; operatorOverrideRequired: boolean; defaultName?: string };
+
+/**
+ * U03ad: adapt the complete, current action rows into the existing dialog
+ * controllers' intents. The caller supplies canonical public slot labels,
+ * CURRENT-normalized event limits and guidance for this same read epoch.
+ * This is a staged presentation adapter, not a mounted action or authority.
+ * The existing receipt-scoped hosts still gate open and submission.
+ */
+export function buildSlotDialogCandidates(args: Parameters<typeof buildSlotActionRows>[0] & {
+  slotId: string;
+  slotLabels: ReadonlyMap<string, string>;
+  eventMaxSlots: number;
+  slotGapSec: number;
+  canReserve: boolean;
+  canTakeSlot: boolean;
+  consecutiveGuidance: string;
+  reservationLimitMessage?: string;
+}): {
+  reserve: Extract<SlotNameFormIntent, { operation: "reserve" }> | null;
+  release: Extract<SlotGroupConfirmationIntent, { operation: "release" }> | null;
+  backward: Extract<SlotGroupConfirmationIntent, { operation: "extend" }> | null;
+  forward: Extract<SlotGroupConfirmationIntent, { operation: "extend" }> | null;
+  merge: Extract<SlotNameFormIntent, { operation: "merge" }> | null;
+  mergeOverflowMessage: string | null;
+} | null {
+  const { slotId, slotLabels, eventMaxSlots, slotGapSec, canReserve, canTakeSlot, overlay } = args;
+  if (!Number.isSafeInteger(eventMaxSlots) || eventMaxSlots < 1 ||
+      eventMaxSlots > MAX_SLOTS_PER_VIDEO ||
+      !Number.isFinite(slotGapSec) || slotGapSec < 0) return null;
+  const rows = buildSlotActionRows(args);
+  if (!rows) return null;
+  const target = rows.find(row => row.id === slotId);
+  if (!target) return null;
+  // Do not infer labels from opaque IDs or use private display names as
+  // public slot labels. A missing label is an incomplete presentation receipt.
+  const labeled = [];
+  for (const row of rows) {
+    const label = slotLabels.get(row.id);
+    if (typeof label !== "string" || !label.trim()) return null;
+    labeled.push({ id: row.id, status: row.status, start_time: row.start_time,
+      sort_order: row.sort_order, label });
+  }
+  const slotLabel = slotLabels.get(slotId)!;
+  const operatorOverrideAllowed = overlay.operatorOverrideAllowed === true;
+  const effectiveMaxSlots = operatorOverrideAllowed ? MAX_SLOTS_PER_VIDEO : eventMaxSlots;
+  const group = deriveSlotGroupActions({
+    slots: rows, slotId, canManageOwnSlots: args.canManageOwnSlots,
+    publicReadCurrent: args.publicReadCurrent, eventMaxSlots, effectiveMaxSlots,
+    slotGapSec, operatorOverrideAllowed, canReserve,
+  });
+  const reserve = target.status === "available" && canTakeSlot &&
+    overlay.canReserveSlot === true && (canReserve || operatorOverrideAllowed) ? {
+      operation: "reserve" as const, slotId, slotLabel, slots: labeled,
+      eventMaxSlots, effectiveMaxSlots, slotGapSec, operatorOverrideAllowed,
+      canReserve, viewerXId: overlay.viewerXId, consecutiveGuidance: args.consecutiveGuidance,
+      ...(args.reservationLimitMessage === undefined ? {} : {
+        reservationLimitMessage: args.reservationLimitMessage,
+      }),
+    } : null;
+  const extension = (candidate: typeof group.forward) => candidate
+    ? { operation: "extend" as const, ...candidate } : null;
+  return {
+    reserve,
+    release: group.release ? {
+      operation: "release", slotId: group.release.slotId,
+      ...(group.release.isGroup ? {
+        group: { slotLabel, size: group.release.groupSize, position: group.release.groupPosition },
+      } : {}),
+    } : null,
+    backward: extension(group.backward),
+    forward: extension(group.forward),
+    merge: group.merge?.ok === true ? {
+      operation: "merge", gapSlotId: group.merge.gapSlotId,
+      defaultName: group.merge.defaultName, operatorOverrideRequired: group.merge.operatorOverrideRequired,
+    } : null,
+    mergeOverflowMessage: group.merge?.ok === false ? group.merge.overflowMessage : null,
+  };
+}
 
 type SlotNameSubmission =
   | { kind: "stale" }
