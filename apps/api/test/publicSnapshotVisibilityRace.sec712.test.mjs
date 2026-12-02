@@ -311,4 +311,78 @@ if (runUnderRootTsx(import.meta.url)) {
       "GET " + manifestKey, "GET " + playlistKey, "GET " + manifestKey,
     ]);
   });
+
+  test("SEC-712 epoch: unusable ETags and malformed HEAD receipts never admit an enforce snapshot", async () => {
+    const invalid = [undefined, null, "", " ", "\t", "\r\n", "\u00a0", "\ufeff",
+      " \t\u3000", 0, false, {}, []];
+    for (const etag of invalid) {
+      for (const kind of ["head", "get-only"]) {
+        const h = fixture();
+        h.setEtag(etag);
+        const bucket = kind === "head" ? h.bucket : { get: key => h.bucket.get(key) };
+        // An invalid initial receipt must not fetch an artifact or attempt HEAD.
+        for (const [key, targetType] of [[playlistKey, "event_slots"],
+          [slotsKey, "event_slots"], [videoKey, "video"]]) {
+          h.clear();
+          const result = await loadPublicSnapshot({ bucket, key, targetType, guardModeRaw: "enforce" });
+          assert.deepEqual(result, { kind: "unavailable" });
+          assert.deepEqual(h.calls, ["GET " + manifestKey]);
+        }
+        h.clear();
+        assert.equal(await revalidatePublicSnapshotManifest(bucket, etag), false);
+        assert.deepEqual(h.calls, []);
+      }
+    }
+    for (const malformed of [Object.assign([], { etag: '"manifest-v1"' }),
+      Object.assign(() => {}, { etag: '"manifest-v1"' }),
+      null, undefined, false, 0, "", {}, { etag: " " }]) {
+      const h = fixture();
+      h.bucket.head = async key => {
+        h.calls.push("HEAD " + key);
+        return malformed;
+      };
+      assert.deepEqual(await loadPublicSnapshot(options(h.bucket)), { kind: "unavailable" });
+      assert.deepEqual(h.calls, ["GET " + manifestKey, "GET " + playlistKey, "HEAD " + manifestKey]);
+    }
+    // Only the same opaque token is valid, with no trimming or rewriting.
+    for (const etag of ["manifest-v1", '"manifest-v1"', "etag with spaces", " etag "]) {
+      for (const kind of ["head", "get-only"]) {
+        const h = fixture();
+        h.setEtag(etag);
+        const bucket = kind === "head" ? h.bucket : { get: key => h.bucket.get(key) };
+        const result = await loadPublicSnapshot(options(bucket));
+        assert.equal(result.kind, "ok");
+        assert.equal(result.manifestEtag, etag);
+        assert.deepEqual(h.calls, ["GET " + manifestKey, "GET " + playlistKey,
+          (kind === "head" ? "HEAD " : "GET ") + manifestKey]);
+        h.clear();
+        h.setEtag(etag + " ");
+        assert.equal(await revalidatePublicSnapshotManifest(bucket, etag), false);
+        assert.deepEqual(h.calls, [(kind === "head" ? "HEAD " : "GET ") + manifestKey]);
+      }
+    }
+    for (const mode of ["off", "observe"]) {
+      const h = fixture();
+      h.setEtag(" ");
+      const result = await loadPublicSnapshot(options(h.bucket, mode));
+      assert.equal(result.kind, "ok");
+      assert.equal(Object.hasOwn(result, "manifestEtag"), false);
+      assert.deepEqual(h.calls, mode === "off" ? ["GET " + playlistKey] :
+        ["GET " + manifestKey, "GET " + playlistKey]);
+    }
+    // Read a native-like HEAD method once and preserve its receiver.
+    const h = fixture();
+    let methodReads = 0;
+    Object.defineProperty(h.bucket, "head", { get() {
+      methodReads++;
+      return async function(key) {
+        assert.equal(this, h.bucket);
+        h.calls.push("HEAD " + key);
+        return { etag: '"manifest-v1"' };
+      };
+    } });
+    assert.equal(await revalidatePublicSnapshotManifest(h.bucket, '"manifest-v1"'), true);
+    assert.equal(methodReads, 1);
+    assert.deepEqual(h.calls, ["HEAD " + manifestKey]);
+  });
 }

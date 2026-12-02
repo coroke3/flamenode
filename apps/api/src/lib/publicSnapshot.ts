@@ -50,17 +50,31 @@ export async function readBoundedR2Json(
   }
 }
 
+/** Treat an ETag as an opaque token; validate it without normalizing it. */
+function hasUsableManifestEtag(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 /** Request-local admission epoch, not a cached manifest or cross-object CAS. */
 export async function revalidatePublicSnapshotManifest(
   bucket: R2Bucket | undefined,
   manifestEtag: string | null | undefined,
 ): Promise<boolean> {
-  if (!bucket || typeof manifestEtag !== "string" || !manifestEtag) return false;
+  if (!bucket || !hasUsableManifestEtag(manifestEtag)) return false;
   try {
-    const latestEtag = typeof bucket.head === "function"
-      ? (await bucket.head(PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY))?.etag ?? null
-      : (await readVisibilityManifestObject(bucket)).etag;
-    return latestEtag === manifestEtag;
+    const head = bucket.head;
+    let latestEtag: unknown;
+    if (typeof head === "function") {
+      const receipt = await head.call(bucket, PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY);
+      // Matching an attached property on a malformed binding response is not
+      // a positive R2 metadata receipt. Keep the GET-only fallback for
+      // bindings without a callable HEAD, not for a failed HEAD result.
+      if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return false;
+      latestEtag = receipt.etag;
+    } else {
+      latestEtag = (await readVisibilityManifestObject(bucket)).etag;
+    }
+    return hasUsableManifestEtag(latestEtag) && latestEtag === manifestEtag;
   } catch {
     return false;
   }
@@ -91,7 +105,7 @@ export async function loadPublicSnapshot(options: {
     try {
       const manifestResult = await readVisibilityManifestObject(bucket);
       if (guardMode === "enforce") {
-        if (typeof manifestResult.etag !== "string" || !manifestResult.etag) {
+        if (!hasUsableManifestEtag(manifestResult.etag)) {
           return { kind: "unavailable" };
         }
         initialManifestEtag = manifestResult.etag;
