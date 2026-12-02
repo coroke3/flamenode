@@ -1859,6 +1859,36 @@ if (runUnderRootTsx(import.meta.url)) {
           [copied[4].operator_id_hex, copied[3].operator_id_hex]; },
         copied => { copied[0].metadata_truncated = 1; },
         copied => { copied[0].selected_count = 101; },
+        copied => { copied[0].transfer_weight_total = 0; },
+        copied => { copied[0].transfer_weight_total -= 1; },
+        copied => { copied[0].metadata_transfer_weight_total += 1; copied[0].transfer_weight_total += 1; },
+        copied => { copied[0].identity_weight_total += 1; },
+        copied => { copied[0].metadata_weight_total += 1; },
+        copied => { delete copied[0].diff_weight_total; },
+        copied => { copied[0].diff_weight_total = "0"; },
+        copied => { copied[0].identity_weight_total = -1; },
+        copied => { copied[0].metadata_weight_total = 0.5; },
+        copied => {
+          const h = copied[0];
+          h.transfer_weight_total += 16 * 1024 + 1 - h.diff_weight_total;
+          h.diff_weight_total = 16 * 1024 + 1;
+        },
+        copied => {
+          const h = copied[0];
+          h.transfer_weight_total += 16 * 1024 + 1 - h.operator_transfer_weight_total;
+          h.operator_transfer_weight_total = 16 * 1024 + 1;
+        },
+        copied => {
+          const h = copied[0];
+          h.transfer_weight_total -= h.operator_transfer_weight_total;
+          h.operator_transfer_weight_total = 0;
+        },
+        copied => {
+          const h = copied[0];
+          h.identity_weight_total += 16 * 1024 + 1 - h.metadata_transfer_weight_total;
+          h.transfer_weight_total += 16 * 1024 + 1 - h.metadata_transfer_weight_total;
+          h.metadata_transfer_weight_total = 16 * 1024 + 1;
+        },
       ];
       for (const mutate of rejectedReceipts) {
         const rejected = mutateReceipt(mutate);

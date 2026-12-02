@@ -570,7 +570,8 @@ export function summarizeStagedAuditListDiffHex(row: unknown): StagedAuditDiffSu
  * returned, and operator profiles are restricted to actors in the valid
  * addressable prefix. The transfer weight and source counts describe the
  * original SQL/provider receipt, not the enriched decoded object or HTTP DTO.
- * Inconsistent raw header/row counts or operator ordering fail closed.
+ * Inconsistent raw header/row counts, component weight totals or operator ordering fail closed.
+ * Weight checks validate the SQL receipt arithmetic, not actual provider wire bytes.
  */
 export type StagedAuditComposedListReceipt = {
   status: "available" | "truncated" | "unavailable";
@@ -634,6 +635,10 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
   const operatorReturnedCount = readStagedAuditComposedValue(header, "operator_returned_count");
   const operatorInputOverflow = readStagedAuditComposedValue(header, "operator_input_overflow");
   const operatorTruncated = readStagedAuditComposedValue(header, "operator_truncated");
+  const identityWeight = readStagedAuditComposedValue(header, "identity_weight_total");
+  const metadataWeight = readStagedAuditComposedValue(header, "metadata_weight_total");
+  const metadataTransferWeight = readStagedAuditComposedValue(header, "metadata_transfer_weight_total");
+  const diffWeight = readStagedAuditComposedValue(header, "diff_weight_total");
   const operatorTransferWeight = readStagedAuditComposedValue(header, "operator_transfer_weight_total");
   const transferWeight = readStagedAuditComposedValue(header, "transfer_weight_total");
   if (!safeCount(selectedCount) || selectedCount > 100 ||
@@ -641,8 +646,15 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
       !flag(firstIdentityUnavailable) || !flag(metadataTruncated) ||
       !safeCount(operatorSourceCount) || !safeCount(operatorSelectedCount) ||
       !safeCount(operatorReturnedCount) || !flag(operatorInputOverflow) ||
-      !flag(operatorTruncated) || !safeCount(operatorTransferWeight) ||
-      !safeCount(transferWeight) || transferWeight > STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT) {
+      !flag(operatorTruncated) ||
+      !safeCount(identityWeight) || !safeCount(metadataWeight) ||
+      !safeCount(metadataTransferWeight) ||
+      metadataTransferWeight > STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT ||
+      metadataTransferWeight !== STAGED_AUDIT_METADATA_HEADER_WEIGHT + identityWeight + metadataWeight ||
+      !safeCount(diffWeight) || diffWeight > STAGED_DIFF_TOTAL_WEIGHT_LIMIT ||
+      !safeCount(operatorTransferWeight) || operatorTransferWeight < 1024 || operatorTransferWeight > 16 * 1024 ||
+      !safeCount(transferWeight) || transferWeight > STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT ||
+      transferWeight !== metadataTransferWeight + diffWeight + operatorTransferWeight) {
     return unavailable(header);
   }
 
