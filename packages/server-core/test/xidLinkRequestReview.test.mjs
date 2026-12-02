@@ -2207,3 +2207,118 @@ test("U05x-C2d staged authority reads exact canonical identities and defers inco
     assert.equal(reads,1);
   } finally { sqlite.close(); }
 });
+
+test("U05x-C2m guarded completion uses fresh authority, absence and full request CAS", async () => {
+  const { prepareXIdSlotBindGuardedCompletion } = await import("../src/xid/linkRequestReview.ts");
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    const columns = Object.keys(getTableColumns(xIdentityRequests));
+    const ints = new Set(["revert_deadline_at", "decided_at", "slot_bind_attempt_count",
+      "slot_bind_updated_at", "requested_at", "updated_at"]);
+    const quote = name => '"' + name.replaceAll('"', '""') + '"';
+    sqlite.exec("CREATE TABLE x_identity_requests (" + columns.map(name => quote(name) +
+      (name === "id" ? " TEXT PRIMARY KEY" : ints.has(name) ? " INTEGER" : " TEXT")).join(",") +
+      "); CREATE TABLE x_users (id TEXT PRIMARY KEY, approval_status TEXT);" +
+      "CREATE TABLE x_user_account_links (auth_user_id TEXT, x_user_id TEXT);" +
+      "CREATE TABLE x_user_aliases (alias_x_id TEXT, x_user_id TEXT);" +
+      "CREATE TABLE slots (id TEXT PRIMARY KEY, reserved_by_user_id TEXT, status TEXT, x_user_id TEXT, reserved_x_id_snapshot TEXT);" +
+      "CREATE TABLE audit_write (id TEXT PRIMARY KEY);" +
+      "INSERT INTO x_users VALUES ('canonical','approved'),('other','approved');" +
+      "INSERT INTO x_user_account_links VALUES ('applicant','canonical');" +
+      "INSERT INTO x_user_aliases VALUES ('old','canonical');");
+    const requestRow = { ...Object.fromEntries(columns.map(name => [name, null])),
+      id:"req", request_type:"existing_link", requested_by_auth_user_id:"applicant",
+      requested_x_id:" @OLD ", status:"approved", decision_reason:"approved",
+      slot_bind_status:"pending", slot_bind_attempt_count:2, slot_bind_updated_at:20,
+      requested_at:1, updated_at:10 };
+    sqlite.prepare("INSERT INTO x_identity_requests VALUES (" + columns.map(() => "?").join(",") + ")")
+      .run(...columns.map(name => requestRow[name]));
+    let reads = 0, batches = 0;
+    const statement = (text, params = []) => ({
+      bind: (...values) => statement(text, values),
+      async raw() {
+        reads++;
+        const stmt = sqlite.prepare(text);
+        stmt.setReturnArrays(true);
+        return stmt.all(...params);
+      },
+    });
+    const host = drizzle({ prepare: text => statement(text),
+      batch() { batches++; throw Error("planning must not execute"); } });
+    const input = { requestId:"req", expectedToken:{ attemptCount:2, updatedAt:20 },
+      actorUserId:"reviewer", actorXUserId:null, now:30, callerQueryCountBeforeRead:18 };
+    const plan = await prepareXIdSlotBindGuardedCompletion(host, input);
+    assert.equal(plan.kind, "prepared");
+    assert.equal(reads, 5); assert.equal(batches, 0);
+    assert.equal(plan.mutation.callerQueryCount, 23);
+    assert.equal(plan.mutation.preMutationAssertions.length, 4);
+    assert.deepEqual(plan.mutation.expectedMutationChanges, [1]);
+    assert.deepEqual(plan.mutation.audits[0].before, requestRow);
+    assert.deepEqual(plan.mutation.audits[0].after, { ...requestRow,
+      slot_bind_status:"complete", slot_bind_updated_at:30 });
+    const dialect = new SQLiteSyncDialect();
+    const assertions = plan.mutation.preMutationAssertions.map(s => dialect.sqlToQuery(s.getSQL()));
+    const update = plan.mutation.mutationStatements[0].toSQL();
+    const changes = dialect.sqlToQuery(assertChanges(1));
+    assert.ok([...assertions, update, changes].every(q => q.params.length <= 100));
+    assert.match(assertions[3].sql, /NOT EXISTS/i);
+    const faults = [
+      [null, true],
+      ["INSERT INTO slots VALUES ('s','applicant','reserved',NULL,'@@OLD ')", false],
+      ["INSERT INTO slots VALUES ('s','applicant','reserved',NULL,NULL)", false],
+      ["INSERT INTO slots VALUES ('s','other','reserved',NULL,'old')", true],
+      ["INSERT INTO slots VALUES ('s','applicant','available',NULL,'old')", true],
+      ["INSERT INTO slots VALUES ('s','applicant','reserved','canonical','old')", true],
+      ["INSERT INTO slots VALUES ('s','applicant','reserved',NULL,'different')", true],
+      ["UPDATE x_identity_requests SET slot_bind_attempt_count=3", false],
+      ["UPDATE x_identity_requests SET decision_reason='changed'", false],
+      ["UPDATE x_identity_requests SET decided_at=5", false],
+      ["INSERT INTO x_user_account_links VALUES ('applicant','other')", false],
+      ["INSERT INTO x_user_aliases VALUES ('old','other')", false],
+      ["UPDATE x_users SET approval_status='pending' WHERE id='canonical'", false],
+    ];
+    for (const [fault, allowed] of faults) {
+      sqlite.exec("SAVEPOINT completion_case");
+      try {
+        if (fault) sqlite.exec(fault);
+        const before = sqlite.prepare("SELECT * FROM x_identity_requests").get();
+        const dispatch = () => {
+          sqlite.exec("SAVEPOINT mutation");
+          try {
+            for (const q of assertions) sqlite.prepare(q.sql).get(...q.params);
+            sqlite.prepare(update.sql).run(...update.params);
+            sqlite.prepare(changes.sql).get(...changes.params);
+            sqlite.exec("INSERT INTO audit_write VALUES ('req'); RELEASE mutation");
+          } catch (error) {
+            sqlite.exec("ROLLBACK TO mutation; RELEASE mutation");
+            throw error;
+          }
+        };
+        if (allowed) {
+          dispatch();
+          assert.equal(sqlite.prepare("SELECT slot_bind_status AS s FROM x_identity_requests").get().s,"complete");
+        } else {
+          assert.throws(dispatch, /malformed JSON/);
+          assert.deepEqual(sqlite.prepare("SELECT * FROM x_identity_requests").get(),before);
+        }
+        assert.equal(sqlite.prepare("SELECT count(*) AS n FROM audit_write").get().n,allowed?1:0);
+      } finally { sqlite.exec("ROLLBACK TO completion_case; RELEASE completion_case"); }
+    }
+    reads=0;
+    assert.deepEqual(await prepareXIdSlotBindGuardedCompletion(host, {
+      ...input, callerQueryCountBeforeRead:50,
+    }), { kind:"deferred", reason:"budget" });
+    assert.equal(reads,0);
+    assert.deepEqual(await prepareXIdSlotBindGuardedCompletion(host, {
+      ...input, expectedToken:{attemptCount:3,updatedAt:20},
+    }), { kind:"deferred", reason:"stale_request" });
+    assert.equal(reads,1);
+    sqlite.exec("INSERT INTO slots VALUES ('s','applicant','reserved',NULL,'old')");
+    reads=0;
+    assert.deepEqual(await prepareXIdSlotBindGuardedCompletion(host,input), {kind:"remaining"});
+    assert.equal(reads,5);
+    sqlite.exec("DELETE FROM slots; DELETE FROM x_user_aliases");
+    assert.deepEqual(await prepareXIdSlotBindGuardedCompletion(host,input), {kind:"no_target"});
+    assert.equal(batches,0);
+  } finally { sqlite.close(); }
+});

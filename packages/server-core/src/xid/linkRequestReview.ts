@@ -2332,10 +2332,13 @@ export const XID_SLOT_BIND_PAGE_SIZE = 30;
  * spacing behavior); it does not grant permission or authorize a write.
  * Keep the full row projection for the subsequent audited CAS plan.
  */
-export function buildXIdSlotBindCandidateQuery(
-  db: ServerCoreDb,
-  args: { requestedAuthUserId: string; submittedXUserId: string; allowNullSnapshot: boolean },
-) {
+type XIdSlotBindCandidateScope = {
+  requestedAuthUserId: string;
+  submittedXUserId: string;
+  allowNullSnapshot: boolean;
+};
+
+function xIdSlotBindCandidateCondition(args: XIdSlotBindCandidateScope): SQL {
   // Migration 0053 preserves legacy raw snapshots.  New reservations store
   // normalized IDs, but old rows may still contain casing, @ prefixes, or
   // surrounding whitespace.  Match by the same identity key as normalizeXId
@@ -2349,17 +2352,22 @@ export function buildXIdSlotBindCandidateQuery(
         normalizedSnapshotCondition,
       )!
     : normalizedSnapshotCondition;
+  return and(
+    eq(slots.reserved_by_user_id, args.requestedAuthUserId),
+    eq(slots.status, "reserved"),
+    isNull(slots.x_user_id),
+    snapshotCondition,
+  )!;
+}
+
+export function buildXIdSlotBindCandidateQuery(
+  db: ServerCoreDb,
+  args: XIdSlotBindCandidateScope,
+) {
   return db
     .select()
     .from(slots)
-    .where(
-      and(
-        eq(slots.reserved_by_user_id, args.requestedAuthUserId),
-        eq(slots.status, "reserved"),
-        isNull(slots.x_user_id),
-        snapshotCondition,
-      )!,
-    )
+    .where(xIdSlotBindCandidateCondition(args))
     .orderBy(
       asc(slots.event_id),
       asc(slots.start_time),
@@ -2942,4 +2950,164 @@ export async function executeXIdSlotBindAtomicPage(
     return { kind: "outcome_unknown" };
   }
   return { kind: "committed", eventIds: prepared.eventIds, deferred: prepared.deferred };
+}
+
+export type XIdSlotBindGuardedCompletionInput = {
+  requestId: string;
+  // The exact token earned by this authorized binder. Never refresh it
+  // from a later request read after another binder has taken ownership.
+  expectedToken: XIdSlotBindCasToken;
+  actorUserId: string;
+  actorXUserId: string | null;
+  now: number;
+  // All consumed and reserved queries outside this unit. This unit reserves
+  // the fresh full request read, three authority reads and one absence probe.
+  callerQueryCountBeforeRead: number;
+};
+
+type XIdSlotBindCompletionPreparation =
+  | XIdSlotBindAtomicPageDeferred
+  | { kind: "remaining" | "no_target" }
+  | { kind: "prepared"; mutation: AtomicAuditMutationInput };
+
+/** Copy only the complete current schema projection, not extra provider
+ * properties or inherited/accessor fields, for the CAS and audit image.
+ */
+function snapshotXIdSlotBindCompletionRequest(
+  candidate: XIdLinkApprovalRequestRow,
+): XIdLinkApprovalRequestRow | null {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+  const row = Object.fromEntries(Object.keys(getTableColumns(xIdentityRequests)).map(key => {
+    const descriptor = Object.getOwnPropertyDescriptor(candidate, key);
+    if (!descriptor || !("value" in descriptor)) throw new Error("invalid_request_snapshot");
+    return [key, descriptor.value];
+  })) as XIdLinkApprovalRequestRow;
+  const nullableText = (value: unknown) => value === null || typeof value === "string";
+  const nullableInteger = (value: unknown) => value === null || Number.isSafeInteger(value);
+  if (!Object.values(row).every(value => nullableText(value) || Number.isSafeInteger(value)) ||
+      typeof row.id !== "string" || !row.id ||
+      typeof row.requested_by_auth_user_id !== "string" || !row.requested_by_auth_user_id ||
+      typeof row.request_type !== "string" || typeof row.status !== "string" ||
+      typeof row.slot_bind_status !== "string" ||
+      !Number.isSafeInteger(row.slot_bind_attempt_count) || row.slot_bind_attempt_count < 0 ||
+      !Number.isSafeInteger(row.requested_at) || !Number.isSafeInteger(row.updated_at) ||
+      ![row.requested_x_id, row.source_x_user_id, row.target_x_user_id, row.parent_request_id,
+        row.restore_snapshot_json, row.decision_reason, row.decided_by_auth_user_id].every(nullableText) ||
+      ![row.revert_deadline_at, row.decided_at, row.slot_bind_updated_at].every(nullableInteger)) {
+    return null;
+  }
+  return row;
+}
+
+/**
+ * Staged completion for an already authorized host. A previously empty
+ * page, lost acknowledgement, or no_target result never completes a marker.
+ * Re-read the exact request/token and authority, probe for one eligible
+ * slot, then repeat absence and all authority checks inside the same D1
+ * batch as the full-request CAS and strict completion audit.
+ */
+export async function prepareXIdSlotBindGuardedCompletion(
+  db: ServerCoreDb,
+  input: XIdSlotBindGuardedCompletionInput,
+): Promise<XIdSlotBindCompletionPreparation> {
+  const { requestId, actorUserId, actorXUserId, now, callerQueryCountBeforeRead } = input;
+  const token = { ...input.expectedToken };
+  if (typeof requestId !== "string" || !requestId ||
+      typeof actorUserId !== "string" || !actorUserId.trim() ||
+      (actorXUserId !== null && (typeof actorXUserId !== "string" || !actorXUserId.trim())) ||
+      !Number.isSafeInteger(now) || now < 0 ||
+      !Number.isSafeInteger(token.attemptCount) || token.attemptCount < 1 ||
+      typeof token.updatedAt !== "number" || !Number.isSafeInteger(token.updatedAt) || token.updatedAt < 0 ||
+      !Number.isSafeInteger(callerQueryCountBeforeRead) || callerQueryCountBeforeRead < 0) {
+    return { kind: "deferred", reason: "invalid_input" };
+  }
+  const callerQueryCount = callerQueryCountBeforeRead + 5;
+  if (callerQueryCount > D1_MAX_BATCH_QUERIES || !planD1AuditMutationBudget({
+    mutationStatementCount: 1, mutationAssertionCount: 1,
+    preMutationAssertionCount: 4, auditEntryCount: 1, distinctActorCount: 1,
+    actorXValidationQueryCount: actorXUserId === null ? 0 : 1,
+    callerQueryCount,
+  }).withinLimit) return { kind: "deferred", reason: "budget" };
+
+  let current: XIdLinkApprovalRequestRow | null;
+  try {
+    const rows = await db.select().from(xIdentityRequests)
+      .where(eq(xIdentityRequests.id, requestId)).limit(1);
+    if (!Array.isArray(rows) || rows.length > 1) return { kind: "deferred", reason: "invalid_receipt" };
+    if (rows.length === 0) return { kind: "deferred", reason: "stale_request" };
+    current = snapshotXIdSlotBindCompletionRequest(rows[0]!);
+    if (!current || current.id !== requestId) return { kind: "deferred", reason: "invalid_receipt" };
+  } catch {
+    return { kind: "deferred", reason: "read_failed" };
+  }
+  if (current.status !== "approved" || current.slot_bind_status !== "pending" ||
+      current.slot_bind_attempt_count !== token.attemptCount ||
+      current.slot_bind_updated_at !== token.updatedAt) {
+    return { kind: "deferred", reason: "stale_request" };
+  }
+
+  try {
+    const ready = await prepareXIdSlotBindAuthorityWithAssertions(db, current);
+    if (ready.kind !== "ready") return ready;
+    if (ready.preMutationAssertions.length !== 2) return { kind: "deferred", reason: "invalid_plan" };
+    const marker = planXIdSlotBindPageMarkerAssertion(db, {
+      request: current, expectedToken: token, authority: ready.authority,
+    });
+    const condition = xIdSlotBindCandidateCondition({
+      requestedAuthUserId: current.requested_by_auth_user_id,
+      submittedXUserId: ready.authority.submittedXUserId,
+      allowNullSnapshot: ready.authority.allowNullSnapshot,
+    });
+    let candidates: { id: string }[];
+    try {
+      candidates = await db.select({ id: slots.id }).from(slots).where(condition).limit(1);
+    } catch {
+      return { kind: "deferred", reason: "read_failed" };
+    }
+    if (!Array.isArray(candidates) || candidates.length > 1 ||
+        (candidates.length === 1 && (!candidates[0] || typeof candidates[0].id !== "string" ||
+          !candidates[0].id))) return { kind: "deferred", reason: "invalid_receipt" };
+    if (candidates.length !== 0) return { kind: "remaining" };
+    const absence = db.run(assertCondition(sql`
+      NOT EXISTS (SELECT 1 FROM ${slots} WHERE ${condition})
+    `));
+    const update = { slot_bind_status: "complete" as const, slot_bind_updated_at: now };
+    const plan = planXIdSlotBindComplete(db, {
+      current, expectedSlotBindUpdatedAt: token.updatedAt,
+      expectedSlotBindAttemptCount: token.attemptCount, actorUserId, actorXUserId, update,
+    });
+    const mutation: AtomicAuditMutationInput = {
+      ...plan,
+      // Exact full before-image CAS, including every nullable request field
+      // and the original token. No partial or refreshed marker predicate.
+      mutationStatements: [
+        db.update(xIdentityRequests).set(update).where(expectedRowCondition({ expectedCurrent: current })),
+      ],
+      preMutationAssertions: [marker, ...ready.preMutationAssertions, absence],
+      callerQueryCount,
+    };
+    if (!planAtomicAuditMutationBudget(mutation).withinLimit) return { kind: "deferred", reason: "budget" };
+    return { kind: "prepared", mutation };
+  } catch {
+    return { kind: "deferred", reason: "invalid_plan" };
+  }
+}
+
+export type XIdSlotBindGuardedCompletionOutcome =
+  | XIdSlotBindAtomicPageDeferred
+  | { kind: "remaining" | "no_target" | "committed" | "outcome_unknown" };
+
+/** No automatic replay, no queue wake and no host authorization shortcut. */
+export async function executeXIdSlotBindGuardedCompletion(
+  db: ServerCoreDb,
+  input: XIdSlotBindGuardedCompletionInput,
+): Promise<XIdSlotBindGuardedCompletionOutcome> {
+  const prepared = await prepareXIdSlotBindGuardedCompletion(db, input);
+  if (prepared.kind !== "prepared") return prepared;
+  try {
+    await mutateWithAudit(db, prepared.mutation);
+  } catch {
+    return { kind: "outcome_unknown" };
+  }
+  return { kind: "committed" };
 }
