@@ -1221,7 +1221,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const read = (id, offset, now = T0, pin = pinFor(id)) => {
         if (!pin) return { status: "unavailable" };
         const row = query.get(
-          offset, offset, pin.id, pin.createdAt, pin.actorUserId,
+          offset, pin.id, pin.createdAt, pin.actorUserId,
           pin.expiresAt, now, pin.storage, pin.byteLength,
         );
         return decodeStagedAuditSnapshotChunk(row, offset, pin, now);
@@ -1279,6 +1279,39 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(tail.nextOffset, null);
       assert.equal(read("snapshot-three-chunks", STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES * 2).chunkHex, "7A");
 
+      // An equal-length receipt from another offset of the same immutable
+      // row must not be spliced into a lossless reconstruction.
+      const size = STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES;
+      add("snapshot-distinct-chunks", "a".repeat(size) + "b".repeat(size) + "c");
+      const distinctPin = pinFor("snapshot-distinct-chunks");
+      const fetchDistinct = offset => query.get(
+        offset, distinctPin.id, distinctPin.createdAt, distinctPin.actorUserId,
+        distinctPin.expiresAt, T0, distinctPin.storage, distinctPin.byteLength,
+      );
+      const firstChunk = fetchDistinct(0);
+      const secondChunk = fetchDistinct(size);
+      assert.equal(firstChunk.chunk_offset, 0);
+      assert.equal(secondChunk.chunk_offset, size);
+      assert.equal(firstChunk.chunk_hex, "61".repeat(size));
+      assert.equal(secondChunk.chunk_hex, "62".repeat(size));
+      assert.equal(decodeStagedAuditSnapshotChunk(firstChunk, 0, distinctPin, T0).status, "chunk");
+      assert.equal(decodeStagedAuditSnapshotChunk(secondChunk, size, distinctPin, T0).status, "chunk");
+      assert.deepEqual(decodeStagedAuditSnapshotChunk(firstChunk, size, distinctPin, T0), { status: "unavailable" });
+      assert.deepEqual(decodeStagedAuditSnapshotChunk(secondChunk, 0, distinctPin, T0), { status: "unavailable" });
+      for (const badOffset of [undefined, null, "0", -1, 0.5, NaN, Infinity, 1, size]) {
+        assert.deepEqual(decodeStagedAuditSnapshotChunk(
+          { ...firstChunk, chunk_offset: badOffset }, 0, distinctPin, T0,
+        ), { status: "unavailable" });
+      }
+      let offsetGetterCalls = 0;
+      const offsetAccessor = { ...firstChunk };
+      Object.defineProperty(offsetAccessor, "chunk_offset", {
+        get() { offsetGetterCalls += 1; return 0; },
+      });
+      assert.deepEqual(decodeStagedAuditSnapshotChunk(offsetAccessor, 0, distinctPin, T0), { status: "unavailable" });
+      assert.equal(offsetGetterCalls, 0);
+      assert.equal(readAllHex("snapshot-distinct-chunks"), Buffer.from("a".repeat(size) + "b".repeat(size) + "c").toString("hex").toUpperCase());
+
       assert.deepEqual(read("snapshot-sql-null", 0), { status: "null" });
       assert.deepEqual(read("snapshot-integer", 0), { status: "unsupported" });
       assert.deepEqual(read("snapshot-real", 0), { status: "unsupported" });
@@ -1335,7 +1368,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const validReceipt = {
         audit_id: validPin.id, created_at: validPin.createdAt,
         actor_user_id: validPin.actorUserId, expires_at: validPin.expiresAt,
-        storage: validPin.storage, byte_length: validPin.byteLength, chunk_hex: "",
+        storage: validPin.storage, byte_length: validPin.byteLength, chunk_offset: 0, chunk_hex: "",
       };
       assert.equal(decodeStagedAuditSnapshotChunk({ ...validReceipt, chunk_hex: "41" }, 0, validPin, T0).status,
         "unavailable", "a receipt cannot claim more bytes than the pinned object");
@@ -5254,7 +5287,7 @@ if (runUnderRootTsx(import.meta.url)) {
         byteLength: receipt.byteLength,
       };
       const chunkRow = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
-        0, 0, pin.id, pin.createdAt, pin.actorUserId,
+        0, pin.id, pin.createdAt, pin.actorUserId,
         pin.expiresAt, T0, pin.storage, pin.byteLength,
       ).first();
       assert.ok(chunkRow, "the pinned historical snapshot is addressable through the Workerd D1 binding");
@@ -5269,12 +5302,18 @@ if (runUnderRootTsx(import.meta.url)) {
       const readPinnedSnapshotBytes = async (pin) => {
         const chunks = [];
         let offset = 0;
+        let previousRow = null;
         while (true) {
           const row = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
-            offset, offset, pin.id, pin.createdAt, pin.actorUserId,
+            offset, pin.id, pin.createdAt, pin.actorUserId,
             pin.expiresAt, T0, pin.storage, pin.byteLength,
           ).first();
           assert.ok(row, "each Workerd chunk reselects the pinned audit row");
+          assert.equal(row.chunk_offset, offset);
+          if (previousRow) {
+            assert.deepEqual(decodeStagedAuditSnapshotChunk(previousRow, offset, pin, T0), { status: "unavailable" });
+          }
+          previousRow = row;
           const decoded = decodeStagedAuditSnapshotChunk(row, offset, pin, T0);
           assert.equal(decoded.status, "chunk");
           chunks.push(Buffer.from(decoded.chunkHex, "hex"));
@@ -5284,7 +5323,7 @@ if (runUnderRootTsx(import.meta.url)) {
         return { bytes: Buffer.concat(chunks), chunkCount: chunks.length };
       };
 
-      const blobBytes = new Uint8Array(2050);
+      const blobBytes = new Uint8Array(4098);
       blobBytes.set([0x00, 0xef, 0xbb, 0xbf, 0x80, 0xff, 0xef, 0xbf, 0xbd], 0);
       for (let i = 9; i < blobBytes.length; i += 1) {
         blobBytes[i] = (i * 73 + 19) & 0xff;
@@ -5311,8 +5350,8 @@ if (runUnderRootTsx(import.meta.url)) {
         byteLength: blobReceipt.byteLength,
       };
       const blobRecovered = await readPinnedSnapshotBytes(blobPin);
-      assert.equal(blobRecovered.chunkCount, 2,
-        "a 2,050-byte BLOB crosses the 2,048-byte chunk boundary");
+      assert.equal(blobRecovered.chunkCount, 3,
+        "a 4,098-byte BLOB exercises two full equal-length chunks and a tail");
       assert.deepEqual(blobRecovered.bytes, Buffer.from(blobBytes),
         "Workerd D1 preserves BLOB NUL, BOM, malformed UTF-8 and genuine U+FFFD bytes exactly");
 
@@ -5364,7 +5403,7 @@ if (runUnderRootTsx(import.meta.url)) {
         null, null, null, null, replacedSnapshot, "first reason", "first context", null, null,
       ).run();
       const firstPinnedRow = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
-        0, 0, replacedPin.id, replacedPin.createdAt, replacedPin.actorUserId,
+        0, replacedPin.id, replacedPin.createdAt, replacedPin.actorUserId,
         replacedPin.expiresAt, T0, replacedPin.storage, replacedPin.byteLength,
       ).first();
       assert.ok(firstPinnedRow);
@@ -5380,7 +5419,7 @@ if (runUnderRootTsx(import.meta.url)) {
         null, null, null, null, replacementSnapshot, "replacement reason", "replacement context", null, null,
       ).run();
       const stalePinnedRow = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
-        0, 0, replacedPin.id, replacedPin.createdAt, replacedPin.actorUserId,
+        0, replacedPin.id, replacedPin.createdAt, replacedPin.actorUserId,
         replacedPin.expiresAt, T0, replacedPin.storage, replacedPin.byteLength,
       ).first();
       assert.equal(stalePinnedRow, null,
@@ -5391,7 +5430,7 @@ if (runUnderRootTsx(import.meta.url)) {
       );
       const replacementPin = { ...replacedPin, createdAt: T0 + 6 };
       const replacementRow = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
-        0, 0, replacementPin.id, replacementPin.createdAt, replacementPin.actorUserId,
+        0, replacementPin.id, replacementPin.createdAt, replacementPin.actorUserId,
         replacementPin.expiresAt, T0, replacementPin.storage, replacementPin.byteLength,
       ).first();
       const replacementChunk = decodeStagedAuditSnapshotChunk(replacementRow, 0, replacementPin, T0);
@@ -5415,13 +5454,13 @@ if (runUnderRootTsx(import.meta.url)) {
         null, null, null, null, expirySnapshot, "expiry reason", "expiry context", null, null,
       ).run();
       const atExpiryRow = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
-        0, 0, expiryPin.id, expiryPin.createdAt, expiryPin.actorUserId,
+        0, expiryPin.id, expiryPin.createdAt, expiryPin.actorUserId,
         expiryPin.expiresAt, expiresAt, expiryPin.storage, expiryPin.byteLength,
       ).first();
       assert.ok(atExpiryRow, "the pinned row remains readable at the inclusive expiry second");
       assert.equal(decodeStagedAuditSnapshotChunk(atExpiryRow, 0, expiryPin, expiresAt).status, "chunk");
       const afterExpiryRow = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
-        0, 0, expiryPin.id, expiryPin.createdAt, expiryPin.actorUserId,
+        0, expiryPin.id, expiryPin.createdAt, expiryPin.actorUserId,
         expiryPin.expiresAt, expiresAt + 1, expiryPin.storage, expiryPin.byteLength,
       ).first();
       assert.equal(afterExpiryRow, null, "the next second after expiry is rejected by the D1 query");

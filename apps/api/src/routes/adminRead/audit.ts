@@ -1276,7 +1276,9 @@ export type StagedAuditSnapshotPin = {
  * closed; no partial reconstruction may be retained after a failed chunk.
  */
 export const STAGED_AUDIT_SNAPSHOT_CHUNK_SQL = [
+  "WITH requested(chunk_offset) AS (VALUES (?))",
   "SELECT",
+  "  requested.chunk_offset AS chunk_offset,",
   "  id AS audit_id,",
   "  created_at,",
   "  actor_user_id,",
@@ -1289,11 +1291,11 @@ export const STAGED_AUDIT_SNAPSHOT_CHUNK_SQL = [
   "  CASE WHEN typeof(actor_snapshot_json) IN ('text', 'blob')",
   "    THEN length(CAST(actor_snapshot_json AS BLOB)) ELSE NULL END AS byte_length,",
   "  CASE WHEN typeof(actor_snapshot_json) IN ('text', 'blob')",
-  "      AND ? BETWEEN 0 AND length(CAST(actor_snapshot_json AS BLOB))",
-  "    THEN hex(substr(CAST(actor_snapshot_json AS BLOB), ? + 1, " +
+  "      AND requested.chunk_offset BETWEEN 0 AND length(CAST(actor_snapshot_json AS BLOB))",
+  "    THEN hex(substr(CAST(actor_snapshot_json AS BLOB), requested.chunk_offset + 1, " +
     STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES + "))",
   "    ELSE NULL END AS chunk_hex",
-  "FROM audit_logs",
+  "FROM audit_logs CROSS JOIN requested",
   "WHERE typeof(id) = 'text' AND id = ?",
   "  AND typeof(created_at) = 'integer' AND created_at = ?",
   "  AND typeof(actor_user_id) = 'text' AND actor_user_id = ?",
@@ -1333,6 +1335,8 @@ export function parseStagedAuditSnapshotChunkOffset(value: unknown): number | nu
  * Validate the provider-safe ASCII-hex receipt without decoding UTF-8.
  * Every byte, including NUL/BOM/malformed UTF-8 and BLOB bytes, remains intact.
  * The decoder rechecks every pinned row field and rejects an expired pin.
+ * The single bound offset drives both the SQL slice and its receipt; reject
+ * a stale/equal-length chunk returned for any other requested position.
  * Missing rows, accessors, inconsistent lengths and out-of-range offsets fail closed.
  */
 export function decodeStagedAuditSnapshotChunk(
@@ -1373,7 +1377,8 @@ export function decodeStagedAuditSnapshotChunk(
   const storage = read(row, "storage");
   const byteLength = read(row, "byte_length");
   const chunkHex = read(row, "chunk_hex");
-  if (auditId !== pinId || createdAt !== pinCreatedAt || actorUserId !== pinActorUserId ||
+  const chunkOffset = read(row, "chunk_offset");
+  if (chunkOffset !== offset || auditId !== pinId || createdAt !== pinCreatedAt || actorUserId !== pinActorUserId ||
       expiresAt !== pinExpiresAt || storage !== pinStorage || byteLength !== pinByteLength) {
     return unavailable();
   }
