@@ -851,21 +851,29 @@ async function parseLegacyVideoReplacementSnapshot(
   const error = "旧形式インポートの作品置換snapshotを確認できません。";
   if (!validVideoAnswerTargetIds(answerTargetIds)) return fixedFailure(error);
   const sets = VIDEO_REPLACEMENT_SNAPSHOT_SETS;
-  const proofRows = readRows.filter((row) => row.kind === "proof");
-  const answerProofRows = readRows.filter((row) => row.kind === "answer_proof");
   const knownKinds = new Set<string>(["proof", ...sets.map((set) => set.kind),
     ...(answerTargetIds.length > 0 ? ["answer_proof"] : [])]);
-  if (readRows.some((row) => !knownKinds.has(row.kind) || typeof row.payload !== "string") ||
-      proofRows.length !== 1 ||
-      answerProofRows.length > answerTargetIds.length * 2 ||
-      sets.some((set) => readRows.filter((row) => row.kind === set.kind).length > set.cap)) {
+  // Preserve SQL order within each kind and keep the original receipt bytes
+  // for the global size check and later transaction-time CAS.
+  const byKind = new Map<string, ReadRow[]>();
+  if (readRows.some((row) => {
+    if (!knownKinds.has(row.kind) || typeof row.payload !== "string") return true;
+    const group = byKind.get(row.kind) ?? [];
+    group.push(row);
+    byKind.set(row.kind, group);
+    return false;
+  }) ||
+      (byKind.get("proof")?.length ?? 0) !== 1 ||
+      (byKind.get("answer_proof")?.length ?? 0) > answerTargetIds.length * 2 ||
+      sets.some((set) => (byKind.get(set.kind)?.length ?? 0) > set.cap)) {
     return fixedFailure(error);
   }
   // Reject inconsistent or oversized provider payloads as well as SQL overflow.
   if (new TextEncoder().encode(JSON.stringify(readRows)).byteLength > MAX_LEGACY_IMPORT_STEP_BYTES) {
     return fixedFailure(error);
   }
-  const payloads = (kind: string) => readRows.filter((row) => row.kind === kind)
+  const proofRows = byKind.get("proof")!;
+  const payloads = (kind: string) => (byKind.get(kind) ?? [])
     .map((row) => row.payload as string);
   const records = (kind: string) => payloads(kind).map((payload) => parseJsonRecord(payload, error));
   const videoRows = records("video");

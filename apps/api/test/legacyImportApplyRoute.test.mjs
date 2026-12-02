@@ -2212,6 +2212,31 @@ test("MIG-0645 U02al Hono: new video rows, provenance, queue and receipt are ato
     assert.equal(snapshot.beforeAnswers.length, 1);
     assert.equal(snapshot.beforeMetadata.length, 1);
     assert.equal(snapshot.answerProofs.length, 1);
+    // Preserve exact raw per-kind order/bytes even if a read-only adapter
+    // presents interleaved kinds, and retain all fail-closed caps.
+    const answerTargets = ["created-video:ev-1:question-0"];
+    const receiptGroups = [
+      ...Object.entries(snapshot.raw).map(([kind, values]) => values.map(payload => ({ kind, payload }))),
+      snapshot.answerProofs.map(value => ({ kind: "answer_proof", payload: JSON.stringify(value) })),
+    ];
+    const interleaved = [];
+    for (let i = 0; i < Math.max(...receiptGroups.map(group => group.length)); i++) {
+      for (const group of receiptGroups) if (group[i]) interleaved.push(group[i]);
+    }
+    let adapterReads = 0;
+    const readReceipt = (rows, targets = answerTargets) => readLegacyVideoReplacementSnapshot({
+      async all() { adapterReads++; return rows; },
+    }, video.id, targets);
+    assert.deepEqual(await readReceipt(interleaved), snapshot);
+    for (const rows of [
+      [...interleaved, { kind: "unexpected", payload: "{}" }],
+      [...interleaved, { kind: "members", payload: null }],
+      [...interleaved, interleaved.find(row => row.kind === "proof")],
+      [...interleaved, interleaved.find(row => row.kind === "metadata")],
+      [...interleaved, ...Array(2).fill(interleaved.find(row => row.kind === "answer_proof"))],
+    ]) await assert.rejects(readReceipt(rows));
+    await assert.rejects(readReceipt(interleaved, []));
+    assert.equal(adapterReads, 7);
     await assert.rejects(readLegacyVideoReplacementSnapshot(serverDb, "missing-video"));
 
     // Change one field in each of the seven independently hashed projections.
