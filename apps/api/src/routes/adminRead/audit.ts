@@ -148,8 +148,9 @@ export function isStagedAuditMetadataNumericReceiptSafe(row: unknown): boolean {
 }
 
 /** Staged only: decode the exact SQLite bytes, not a provider-replaced TEXT ID.
- * Empty strings are preserved here; route/addressability and operator admission
- * are separate caller contracts. A malformed receipt is never a missing actor.
+ * Empty identities cannot be addressed by the row-fenced snapshot reader, so
+ * reject them before a list receipt can advertise deferred recovery. A malformed
+ * receipt is never a missing actor.
  */
 export function decodeStagedAuditMetadataIds(row: unknown): { id: string; actor_user_id: string } | null {
   if (typeof row !== "object" || row === null || Array.isArray(row)) return null;
@@ -158,6 +159,7 @@ export function decodeStagedAuditMetadataIds(row: unknown): { id: string; actor_
   const id = decodeStagedAuditOperatorTextHex(value.id_hex);
   const actor = decodeStagedAuditOperatorTextHex(value.actor_user_id_hex);
   if (typeof id !== "string" || typeof actor !== "string" ||
+      id.length === 0 || actor.length === 0 ||
       id.includes("\0") || actor.includes("\0")) return null;
   return { id, actor_user_id: actor };
 }
@@ -187,7 +189,7 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     if (hexIdentities.has(column)) {
       // Raw type/NUL checks are sufficient for ASCII hex transfer; fatal UTF-8
       // validation happens on the decoded receipt, not through SQLite JSON1.
-      return "(typeof(" + column + ") = 'text' AND instr(CAST(" + column + " AS BLOB), X'00') = 0)";
+      return "(typeof(" + column + ") = 'text' AND length(CAST(" + column + " AS BLOB)) > 0 AND instr(CAST(" + column + " AS BLOB), X'00') = 0)";
     }
     const valid = "(CASE WHEN typeof(" + column + ") = 'text' THEN " +
       "CASE WHEN instr(CAST(" + column + " AS BLOB), X'00') = 0 THEN " +

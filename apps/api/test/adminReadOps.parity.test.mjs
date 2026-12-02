@@ -5450,4 +5450,65 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0626 staged audit identities reject empty TEXT before deferred snapshot recovery", () => {
+    const {
+      buildStagedAuditListComposedSql,
+      decodeStagedAuditMetadataIds,
+    } = require("../src/routes/adminRead/audit.ts");
+    const db = createSqlite();
+    try {
+      const add = (id, target, actor, createdAt) => insert(db, "audit_logs", {
+        id,
+        table_name: "videos",
+        target_id: target,
+        operation: "UPDATE",
+        actor_user_id: actor,
+        actor_x_user_id: null,
+        actor_snapshot_json: "{}",
+        changed_keys_json: null,
+        reason: null,
+        context: null,
+        retention_class: "normal",
+        restore_strategy: "none",
+        restore_status: "not_restorable",
+        restore_unavailable_reason_code: null,
+        restore_unavailable_message: null,
+        payload_size_bytes: 0,
+        expires_at: null,
+        created_at: createdAt,
+      });
+      add("", "empty-audit-id", "actor-valid", T0 + 1);
+      add("audit-valid", "empty-actor-id", "", T0 + 2);
+
+      const sql = buildStagedAuditListComposedSql(" WHERE target_id = ?");
+      for (const target of ["empty-audit-id", "empty-actor-id"]) {
+        const rows = db.prepare(sql).all(target, 100);
+        assert.equal(rows[0].kind, 0, target);
+        assert.equal(rows[0].selected_count, 1, target);
+        assert.equal(rows[0].first_identity_unavailable, 1, target);
+        assert.equal(rows[0].metadata_truncated, 1, target);
+        assert.equal(rows.filter(row => row.kind === 1).length, 0,
+          target + " must not advertise an unaddressable audit row");
+        assert.equal(rows.filter(row => row.kind === 2).length, 0,
+          target + " must not create an operator profile from an unaddressable identity");
+      }
+
+      const auditHex = Buffer.from("audit-valid").toString("hex");
+      const actorHex = Buffer.from("actor-valid").toString("hex");
+      assert.equal(decodeStagedAuditMetadataIds({
+        kind: 1, id_hex: "", actor_user_id_hex: actorHex,
+      }), null, "empty audit IDs are not valid recovery identities");
+      assert.equal(decodeStagedAuditMetadataIds({
+        kind: 1, id_hex: auditHex, actor_user_id_hex: "",
+      }), null, "empty actor IDs are not valid recovery identities");
+      assert.deepEqual(decodeStagedAuditMetadataIds({
+        kind: 1, id_hex: auditHex, actor_user_id_hex: actorHex,
+      }), { id: "audit-valid", actor_user_id: "actor-valid" });
+      assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
+    } finally {
+      db.close();
+    }
+  });
+
 }
