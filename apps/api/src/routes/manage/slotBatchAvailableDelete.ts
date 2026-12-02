@@ -118,7 +118,9 @@ slotBatchAvailableDeleteRoutes.post("/batch-delete", costGuardMiddleware("manage
   if (!EVENT_ID_PATTERN.test(eventId)) {
     return c.json({ ok: false, message: "イベントIDが不正です。" }, 400);
   }
-  const body = await readAdminJsonBody(c.req.raw);
+  // A failed or interrupted body read is not a parsed-input error or a D1 conflict.
+  const body = await readAdminJsonBody(c.req.raw).catch(() => null);
+  if (body === null) return c.json({ ok: false, message: WRITE_FAILED }, 503);
   if (body.kind === "too_large") return c.json({ ok: false, message: BODY_TOO_LARGE_MESSAGE }, 413);
   if (body.kind !== "ok") return c.json({ ok: false, message: "入力エラー" }, 400);
   const validated = SlotBatchIdsBodySchema.safeParse(body.value);

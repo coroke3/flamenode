@@ -344,3 +344,66 @@ test("MIG-0656: SA-058 through SA-064 scoped read failures keep fixed private re
     }
   }
 });
+
+test("MIG-0656: interrupted JSON bodies keep fixed private failure receipts on four mounted slot routes", async () => {
+  const cases = [
+    ["POST", "/generate-chunk", "枠の生成"],
+    ["POST", "/batch-delete", "枠の削除"],
+    ["POST", "/batch-release", "予約枠の解放"],
+    ["PATCH", "/labels", "枠の更新"],
+  ];
+  const faults = [
+    [false, () => new Error("private-canary")],
+    [true, () => new Error("malformed JSON: private-canary")],
+    [true, () => new Error("UNIQUE constraint failed: private-canary")],
+    [false, () => "private-canary"],
+    [true, () => null],
+  ];
+  for (const [method, suffix, prefix] of cases) {
+    const h = realAuthHarness();
+    try {
+      const path = "/api/manage/events/ev-1/slots" + suffix;
+      const app = new Hono();
+      app.route("/api/manage", manageRoutes);
+      const beforeInvalid = h.stats.reads;
+      const malformed = await h.request(method, path, {
+        headers: { "Content-Type": "application/json" }, body: "{",
+      });
+      assert.equal(malformed.status, 400, path);
+      assert.deepEqual(await malformed.json(), { ok: false, message: "入力エラー" });
+      const guardReads = h.stats.reads - beforeInvalid;
+      assert.ok(guardReads <= 3);
+      for (const [partial, failure] of faults) {
+        let pulls = 0;
+        const body = new ReadableStream({
+          pull(controller) {
+            if (partial && pulls++ === 0) {
+              controller.enqueue(new TextEncoder().encode('{"partial":'));
+            } else {
+              controller.error(failure());
+            }
+          },
+        });
+        const before = h.stats.reads;
+        const request = new Request(SITE + path, {
+          method, headers: { Origin: SITE, Cookie: "__Secure-authjs.session-token=" + h.token,
+            "Content-Type": "application/json" }, body, duplex: "half",
+        });
+        const res = await app.fetch(request, { DB: h.db, NEXT_PUBLIC_SITE_URL: SITE });
+        assert.equal(res.status, 503, path);
+        assert.equal(res.headers.get("Cache-Control"), "private, no-store");
+        assert.deepEqual(await res.json(), {
+          ok: false, message: prefix + "に失敗しました。再読み込み後にお試しください。",
+        });
+        assert.equal(h.stats.reads - before, guardReads, path + ": no scoped read");
+        assert.deepEqual(h.effects(), { batches: 0, audits: 0, queue: 0 });
+      }
+      const oversize = await h.request(method, path, {
+        headers: { "Content-Type": "application/json" }, body: " ".repeat(65537),
+      });
+      assert.equal(oversize.status, 413, path);
+      assert.deepEqual(await oversize.json(), { ok: false, message: "リクエストが大きすぎます。" });
+      assert.deepEqual(h.effects(), { batches: 0, audits: 0, queue: 0 });
+    } finally { h.sqlite.close(); }
+  }
+});
