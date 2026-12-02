@@ -12,7 +12,7 @@ import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
   baselineFirstExecutionOrder, evaluateBaselinePreflight, createUnmeasuredScenarioResult, runWarmCampaign,
-  assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport, verifyBenchmarkAcceptanceReport,
+  assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport, verifyBenchmarkAcceptanceReport, benchmarkScenarioHttpStatuses,
   buildBenchmarkCampaignScenarios, reconcileBenchmarkCampaignSelection, reconcileBenchmarkCampaignVerdicts,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, enforceCpuCampaignHostContract, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, healthDiagnosticBodyContractMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
@@ -7220,14 +7220,15 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
   let sequence = 0;
   const results = plan.map(s => {
     const named = Object.keys(s.warmModes ?? {});
-    const receipt = kind => ({ kind, cpuMs: 0.5, status: kind === "invalid" ? 400 : 200, unexpected: false,
+    const receipt = (kind, i = 0) => ({ kind, cpuMs: 0.5,
+      status: benchmarkScenarioHttpStatuses(s, kind, i, "fixture")[0], unexpected: false,
       bytes: 2, d1: 1, d1RowsReturned: 2, d1PerQueryRows: [2] });
     return { id: s.id, title: s.title, runtimeClass: s.runtimeClass, expectedWarmKinds: named,
-      standardWarmupReceipts: [...WARM_KINDS, ...named].flatMap(kind => Array.from({ length: 10 }, () => receipt(kind))),
-      samples: [...WARM_KINDS, ...named].flatMap(kind => Array.from({ length: MIN_SAMPLES }, () => receipt(kind)))
-        .concat(Array.from({ length: MIN_SAMPLES }, () => {
+      standardWarmupReceipts: [...WARM_KINDS, ...named].flatMap(kind => Array.from({ length: 10 }, (_, i) => receipt(kind, i))),
+      samples: [...WARM_KINDS, ...named].flatMap(kind => Array.from({ length: MIN_SAMPLES }, (_, i) => receipt(kind, i)))
+        .concat(Array.from({ length: MIN_SAMPLES }, (_, round) => {
           const i = ++sequence;
-          return { ...receipt("cold"), coldGeneration: "b" + i, coldProcessId: 10, requestOrdinal: 1,
+          return { ...receipt("cold", round), coldGeneration: "b" + i, coldProcessId: 10, requestOrdinal: 1,
             isFirstIsolateRequest: true, coldRecorder: { threadId: i, requestOrdinal: 1 } };
         })) };
   });
@@ -7277,6 +7278,27 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     assert.throws(() => verifyBenchmarkAcceptanceReport(changed({ samplesByKind: { ...route.samplesByKind,
       normal: [bad, ...route.samplesByKind.normal.slice(1)] } }), approved), /invalid observation receipt/);
   }
+  // A syntactically valid but wrong status used to survive all aggregate
+  // checks if the supplied expectation flag remained false.
+  for (const [id, kind] of [["RH-017", "normal"], ["RH-017", "limit"], ["RH-017", "invalid"],
+    ["RH-017", "cold"], ["RH-013", "scheduled-warm"], ["RH-013", "realtime-warm"], ["BASELINE", "invalid"],
+    [plan.find(s => s.expectedHttpStatuses && s.expectedHttpStatuses.invalid[0] === 401).id, "invalid"]]) {
+    const i = report.results.findIndex(r => r.id === id);
+    const r = report.results[i], original = r.samplesByKind[kind][0];
+    const replacement = original[1] === 418 ? 200 : 418;
+    const corrupt = { ...r, samplesByKind: { ...r.samplesByKind, [kind]: [
+      [original[0], replacement, ...original.slice(2)], ...r.samplesByKind[kind].slice(1)] } };
+    const replaced = { ...report, results: report.results.map((row, j) => i === j ? corrupt : row) };
+    assert.throws(() => verifyBenchmarkAcceptanceReport(replaced, approved), /HTTP status differs from source expectation/);
+    if (kind !== "cold") {
+      const warmup = r.agg.standardWarmupEvidence;
+      const first = warmup.receipts.findIndex(receipt => receipt.kind === kind);
+      const mutated = { ...r, agg: { ...r.agg, standardWarmupEvidence: { ...warmup,
+        receipts: warmup.receipts.map((receipt, j) => j === first ? { ...receipt, status: replacement } : receipt) } } };
+      assert.throws(() => verifyBenchmarkAcceptanceReport({ ...report, results: report.results.map((row, j) => i === j ? mutated : row) },
+        approved), /HTTP status differs from source expectation/);
+    }
+  }
   const normal = route.agg.kinds.normal;
   assert.throws(() => verifyBenchmarkAcceptanceReport(changed({ agg: { ...route.agg, kinds: { ...route.agg.kinds,
     normal: { ...normal, d1PerQueryRowsBySample: [[-1], ...normal.d1PerQueryRowsBySample.slice(1)] } } } }), approved),
@@ -7289,4 +7311,27 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
   assert.throws(() => verifyBenchmarkAcceptanceReport(changed({ agg: { ...route.agg, kinds: { ...route.agg.kinds,
     cold: { ...cold, coldStarts: [cold.coldStarts[1], ...cold.coldStarts.slice(1)] } } } }), approved),
     /recomputed campaign fails acceptance/);
+});
+
+test("MIG-0639: offline HTTP expectation derives from source request factories", () => {
+  const plan = buildBenchmarkCampaignScenarios({ adminToken: "status-fixture" });
+  assert.equal(plan.length, 155);
+  const rh013 = plan.find(s => s.id === "RH-013");
+  // Check the helper does not consume RH-013 fixture or IP state. The
+  // global cursor may already be advanced by other tests.
+  const before = rh013.kinds.invalid(0, "before").headers["cf-connecting-ip"];
+  assert.deepEqual(benchmarkScenarioHttpStatuses(rh013, "normal", 0, "offline"), [200]);
+  assert.deepEqual(benchmarkScenarioHttpStatuses(rh013, "invalid", 0, "offline"), [400]);
+  const after = rh013.kinds.invalid(0, "after").headers["cf-connecting-ip"];
+  const serial = ip => { const parts = ip.split(".").map(Number); return parts[2] * 256 + parts[3]; };
+  assert.equal((serial(after) - serial(before) + 65536) % 65536, 1);
+  for (const scenario of plan) for (const kind of WARM_KINDS) {
+    for (const [index, runTag] of [[0, "k1w"], [49, "k2"], [99, "c99"]]) {
+      assert.deepEqual(benchmarkScenarioHttpStatuses(scenario, kind, index, runTag),
+        scenario.kinds[kind](index, runTag).expect, scenario.id + "/" + kind);
+      if (kind === "normal") assert.deepEqual(benchmarkScenarioHttpStatuses(scenario, "cold", index, runTag),
+        scenario.kinds.normal(index, runTag).expect);
+    }
+  }
+  for (const kind of Object.keys(rh013.warmModes)) assert.deepEqual(benchmarkScenarioHttpStatuses(rh013, kind, 0, "named"), [200]);
 });

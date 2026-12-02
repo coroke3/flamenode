@@ -914,6 +914,25 @@ export function createBenchmarkJsonReport(meta, results) {
   };
 }
 
+// The generic factory uses the same ROUTE_EXPECT entry for its requests.
+// Core factories may construct per-request specs; inspect only the expectation,
+// with RH-013's in-process fixture/IP cursor restored even if a factory throws.
+// Never dispatch the generated request or execute its setup.
+export function benchmarkScenarioHttpStatuses(scenario, kind, index, runTag) {
+  if (Object.hasOwn(scenario.warmModes ?? {}, kind)) return [200];
+  const sourceKind = kind === "cold" ? "normal" : kind;
+  if (Object.hasOwn(scenario.expectedHttpStatuses ?? {}, sourceKind)) {
+    return scenario.expectedHttpStatuses[sourceKind];
+  }
+  const seeded = rh013Seeded, ipSeq = rh013IpSeq;
+  try {
+    return scenario.kinds[sourceKind](index, runTag).expect;
+  } finally {
+    rh013Seeded = seeded;
+    rh013IpSeq = ipSeq;
+  }
+}
+
 /**
  * Offline consistency checker for an externally approved full default campaign.
  * It accepts parsed v1 JSON, not live sample objects. This is NOT attestation:
@@ -968,6 +987,20 @@ export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expect
     warmup: meta.warmupDiscarded, coldSamples: meta.coldSamples, skipCold: false });
   assertBenchmarkReportCapacity(plan, { mode: inputs.mode, samples: meta.samplesPerKind,
     coldSamples: meta.coldSamples, skipCold: false });
+  // Match the exact baseline-first warm tag sequence and cold round tags
+  // used by runScenario/runCold. Generic status tables avoid regenerating
+  // large multipart/limit fixtures for every offline observation.
+  const warmOffsets = new Map(baselineFirstExecutionOrder(plan).map((scenario, i) =>
+    [scenario.id, i * WARM_KINDS.length]));
+  const checkStatus = (scenario, kind, index, status, warmup = false) => {
+    const runTag = kind === "cold"
+      ? tag("c" + scenario.id.replace(/[^A-Za-z0-9]/g, ""), index)
+      : tag("k", warmOffsets.get(scenario.id) + WARM_KINDS.indexOf(kind) + 1) + (warmup ? "w" : "");
+    const expected = benchmarkScenarioHttpStatuses(scenario, kind, index, runTag);
+    if (!Array.isArray(expected) || !expected.length
+      || !Array.from(expected).every(value => Number.isSafeInteger(value) && value >= 100 && value <= 599)
+      || !expected.includes(status)) fail("HTTP status differs from source expectation");
+  };
   const reconstructed = plan.map((scenario, index) => {
     const row = exported[index];
     const named = Object.keys(scenario.warmModes ?? {});
@@ -992,6 +1025,7 @@ export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expect
         if (!Array.isArray(tuple) || tuple.length !== 5 || !Number.isFinite(tuple[0]) || tuple[0] < 0
           || !Number.isSafeInteger(tuple[1]) || tuple[1] < 100 || tuple[1] > 599 || tuple[2] !== false
           || !count(tuple[3]) || !count(tuple[4]) || !Array.isArray(vector) || vector.length !== tuple[4]) fail("invalid observation receipt");
+        checkStatus(scenario, kind, i, tuple[1]);
         let total = 0;
         for (const value of vector) {
           if (!count(value) || value > Number.MAX_SAFE_INTEGER - total) fail("invalid D1 row vector");
@@ -1012,6 +1046,13 @@ export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expect
     const warmup = row.agg.standardWarmupEvidence;
     if (!warmup || !Array.isArray(warmup.receipts)
       || warmup.receipts.length !== meta.warmupDiscarded * (WARM_KINDS.length + named.length)) fail("invalid warmup receipt count");
+    const warmKinds = [...WARM_KINDS, ...named];
+    for (let i = 0; i < warmup.receipts.length; i++) {
+      const receipt = warmup.receipts[i];
+      const kind = warmKinds[Math.floor(i / meta.warmupDiscarded)];
+      if (receipt?.kind !== kind || !validMeasuredHttpReceipt(receipt)) fail("invalid warmup observation receipt");
+      checkStatus(scenario, kind, i % meta.warmupDiscarded, receipt.status, true);
+    }
     return { id: scenario.id, title: scenario.title, runtimeClass: scenario.runtimeClass,
       expectedWarmKinds: named, samples, standardWarmupReceipts: warmup.receipts };
   });
@@ -2807,6 +2848,7 @@ export function buildRouteScenarios() {
     return {
       id, title: `${method} ${pattern}`, runtimeClass: opts.cls ?? (method === "GET" || method === "OPTIONS" ? "S2" : "S3"),
       ...(opts.prepare ? { prepareKind: opts.prepare } : {}),
+      expectedHttpStatuses: expected,
       kinds: { normal: make("normal"), limit: make("limit"), invalid: make("invalid") },
     };
   });
