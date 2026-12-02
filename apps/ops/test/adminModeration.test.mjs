@@ -333,7 +333,7 @@ test("MIG-0731 U03 form: correct SA-044 path, body, no-store and safe failure ha
   const proxyError = createAdminModerationApi(async () => resp(501, { ok: true }));
   assert.deepEqual(await proxyError.resolveCase("c1", {
     status: "resolved", video_status: "", private_note: "",
-  }), { status: "unavailable" });
+  }), { status: "unverified" });
 });
 test("MIG-0731 U03 form: mirrors CURRENT status/video/note controls but remains unmounted", () => {
   const html = renderToStaticMarkup(React.createElement(ModerationCaseStatusForm, {
@@ -468,7 +468,7 @@ test("MIG-0731 U03: SA-044 rejects unsafe target IDs and redirect/opaque receipt
         async json() { reads++; return { ok: true, message: "PRIVATE_REDIRECT_CANARY" }; },
       };
     });
-    assert.deepEqual(await api.resolveCase("case/1", body), { status: "unavailable" });
+    assert.deepEqual(await api.resolveCase("case/1", body), { status: "unverified" });
     assert.equal(calls, before + 1);
     assert.equal(reads, 0);
   }

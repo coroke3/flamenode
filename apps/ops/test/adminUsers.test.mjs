@@ -669,7 +669,7 @@ test("MIG-0731 U02b: writes preserve exact Hono routes, JSON keys and fail-close
   const denial = createAdminUserEditMutations(async () => response(401, {}));
   assert.deepEqual(await denial.setRole("u1", "admin"), { status: "anonymous" });
   const malformed = createAdminUserEditMutations(async () => response(200, { ok: "yes" }));
-  assert.deepEqual(await malformed.setRole("u1", "admin"), { status: "unavailable" });
+  assert.deepEqual(await malformed.setRole("u1", "admin"), { status: "unverified" });
 });
 
 test("MIG-0731 U04: CURRENT detail navigation preserves encoded video and audit record links", () => {
@@ -995,7 +995,7 @@ test("MIG-0731 U04: admin write rejects redirected/opaque receipts before JSON o
       () => writes.refreshXIcon("x1"),
       () => createEditableFieldsMutations(fetchFn).save(payload),
     ];
-    for (const action of actions) assert.deepEqual(await action(), { status: "unavailable" });
+    for (const action of actions) assert.deepEqual(await action(), { status: "unverified" });
     assert.equal(calls, actions.length);
     assert.equal(bodyReads, 0);
   }
@@ -1005,7 +1005,7 @@ test("MIG-0731 U04: admin write rejects redirected/opaque receipts before JSON o
     assert.equal(init.redirect, "error");
     throw Error("PRIVATE_NETWORK_CANARY");
   });
-  assert.deepEqual(await writes.setRole("u1", "moderator"), { status: "unavailable" });
+  assert.deepEqual(await writes.setRole("u1", "moderator"), { status: "unverified" });
   assert.equal(calls, 1);
 });
 
