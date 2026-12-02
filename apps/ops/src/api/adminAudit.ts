@@ -127,6 +127,59 @@ function parseAuditActorSnapshotReceipt(value: unknown): AuditActorSnapshotRecei
   return null;
 }
 
+
+// #954/#955 staged transport handoff. This mirrors the existing #505
+// STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES and StagedAuditSnapshotChunk receipt.
+// Do not mount an HTTP endpoint or reconstruct/render an actor from a
+// partial byte sequence. The server must authenticate and fence the row.
+const STAGED_ACTOR_CHUNK_BYTES = 2048;
+
+export type StagedAuditActorSnapshotChunk =
+  | { status: "chunk"; storage: "text" | "blob"; byteLength: number;
+      offset: number; chunkHex: string; nextOffset: number | null }
+  | { status: "unavailable" };
+
+/** Validate one complete raw-byte page against the first deferred receipt.
+ * The returned hex remains raw bytes, not a guessed D1 TEXT/BLOB decoder.
+ * A deferred receipt never becomes SQL NULL, including a zero-byte value.
+ * A caller must pin the row and discard its entire staged reconstruction
+ * if any page fails; this helper deliberately retains no previous pages.
+ */
+export function decodeStagedAuditActorSnapshotChunk(
+  value: unknown,
+  expected: unknown,
+  requestedOffset: unknown,
+): StagedAuditActorSnapshotChunk {
+  const unavailable = (): StagedAuditActorSnapshotChunk => ({ status: "unavailable" });
+  try {
+    const pin = parseAuditActorSnapshotReceipt(expected);
+    if (pin?.status !== "deferred" || typeof requestedOffset !== "number" ||
+        !Number.isSafeInteger(requestedOffset) || requestedOffset < 0 ||
+        requestedOffset > pin.byteLength ||
+        (pin.byteLength > 0 && requestedOffset === pin.byteLength) ||
+        typeof value !== "object" || value === null || Array.isArray(value)) return unavailable();
+    const fields = ["status", "storage", "byteLength", "offset", "chunkHex", "nextOffset"];
+    if (Object.keys(value).length !== fields.length ||
+        !fields.every(key => Object.hasOwn(value, key))) return unavailable();
+    const read = (key: string): unknown => {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      return descriptor && "value" in descriptor ? descriptor.value : undefined;
+    };
+    const status = read("status"), storage = read("storage"), byteLength = read("byteLength"),
+      offset = read("offset"), chunkHex = read("chunkHex"), nextOffset = read("nextOffset");
+    const size = Math.min(STAGED_ACTOR_CHUNK_BYTES, pin.byteLength - requestedOffset);
+    const end = requestedOffset + size;
+    if (status !== "chunk" || storage !== pin.storage || byteLength !== pin.byteLength ||
+        offset !== requestedOffset || typeof chunkHex !== "string" ||
+        chunkHex.length !== size * 2 || !/^(?:[0-9a-f]{2})*$/i.test(chunkHex) ||
+        nextOffset !== (end < pin.byteLength ? end : null)) return unavailable();
+    return { status: "chunk", storage: pin.storage, byteLength: pin.byteLength,
+      offset: requestedOffset, chunkHex, nextOffset: end < pin.byteLength ? end : null };
+  } catch {
+    return unavailable();
+  }
+}
+
 export type AuditPayloadField = "before" | "after" | "inverse";
 export type AuditAuditApi = AuditMutations & {
   list: (query: AuditListQuery, signal?: AbortSignal) => Promise<OpsResult<AdminAuditListResponseWithDiffSummary>>;

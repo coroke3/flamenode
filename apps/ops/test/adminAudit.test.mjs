@@ -13,7 +13,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { parseAuditListQuery, auditListApiPath, auditViewHref, auditDetailHref, auditDetailSegment } from "../.test-dist/apps/ops/src/lib/auditListQuery.js";
-import { createAdminAuditApi, validAuditListScope } from "../.test-dist/apps/ops/src/api/adminAudit.js";
+import { createAdminAuditApi, validAuditListScope, decodeStagedAuditActorSnapshotChunk } from "../.test-dist/apps/ops/src/api/adminAudit.js";
 import { AuditListContent, parseChangedKeys, parseAuditActorSnapshot } from "../.test-dist/apps/ops/src/routes/admin/AuditList.js";
 import { AdminAuditDetailRoute, OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
 import { createOpsApi } from "../.test-dist/apps/ops/src/api/account.js";
@@ -239,6 +239,57 @@ test("MIG-0733 U01: list validates the optional actorSnapshotReceipt handoff", a
       }), { status: 200 })).list(parseAuditListQuery(""));
     assert.equal(result.status, "unavailable", JSON.stringify(receipt));
   }
+});
+
+
+test("MIG-0733 #954/#955 staged actor snapshot byte pages validate the exact #505 receipt without guessing text decoding", () => {
+  const unavailable = { status: "unavailable" };
+  const raw = "EFBBBF" + "00FF80E282ACF09F9880".repeat(412);
+  for (const storage of ["text", "blob"]) {
+    for (const byteLength of [0, 1, 2047, 2048, 2049, 4096, 4097, raw.length / 2]) {
+      const bytes = raw.slice(0, byteLength * 2).padEnd(byteLength * 2, "A");
+      const pin = { status: "deferred", storage, byteLength };
+      const pages = [];
+      for (let offset = 0; ; ) {
+        const size = Math.min(2048, byteLength - offset);
+        const end = offset + size;
+        const receipt = { status: "chunk", storage, byteLength, offset,
+          chunkHex: bytes.slice(offset * 2, end * 2), nextOffset: end < byteLength ? end : null };
+        assert.deepEqual(decodeStagedAuditActorSnapshotChunk(receipt, pin, offset), receipt);
+        for (const change of [
+          {status: "null"}, {storage: storage === "text" ? "blob" : "text"},
+          {byteLength: byteLength + 1}, {offset: offset + 1},
+          {chunkHex: receipt.chunkHex + "00"}, {chunkHex: "G" + receipt.chunkHex.slice(1)},
+          {nextOffset: receipt.nextOffset === null ? end : null}, {extra: true},
+        ]) {
+          assert.deepEqual(decodeStagedAuditActorSnapshotChunk({...receipt, ...change}, pin, offset), unavailable);
+        }
+        if (size) assert.deepEqual(decodeStagedAuditActorSnapshotChunk(
+          {...receipt, chunkHex: receipt.chunkHex.slice(2)}, pin, offset), unavailable);
+        for (const invalid of [null, [], {status:"null"}, {status:"unsupported"}, unavailable,
+          Object.create(receipt), {...receipt, get chunkHex(){throw Error("PRIVATE");}}]) {
+          assert.deepEqual(decodeStagedAuditActorSnapshotChunk(invalid, pin, offset), unavailable);
+        }
+        const revoked = Proxy.revocable(receipt, {}); revoked.revoke();
+        assert.deepEqual(decodeStagedAuditActorSnapshotChunk(revoked.proxy, pin, offset), unavailable);
+        assert.deepEqual(decodeStagedAuditActorSnapshotChunk(receipt, {status:"null"}, offset), unavailable);
+        assert.deepEqual(decodeStagedAuditActorSnapshotChunk(receipt, pin, String(offset)), unavailable);
+        if (offset > 0) assert.deepEqual(decodeStagedAuditActorSnapshotChunk(receipt, pin, 0), unavailable);
+        pages.push(receipt.chunkHex);
+        if (receipt.nextOffset === null) break;
+        offset = receipt.nextOffset;
+      }
+      assert.equal(pages.join(""), bytes);
+      if (byteLength > 0) assert.deepEqual(decodeStagedAuditActorSnapshotChunk(
+        {status:"chunk", storage, byteLength, offset:byteLength, chunkHex:"", nextOffset:null}, pin, byteLength), unavailable);
+    }
+  }
+  const hugePin = {status:"deferred", storage:"blob", byteLength:Number.MAX_SAFE_INTEGER};
+  const offset = Number.MAX_SAFE_INTEGER - 1;
+  const last = {status:"chunk", storage:"blob", byteLength:hugePin.byteLength,
+    offset, chunkHex:"00", nextOffset:null};
+  assert.deepEqual(decodeStagedAuditActorSnapshotChunk(last, hugePin, offset), last);
+  assert.deepEqual(decodeStagedAuditActorSnapshotChunk(last, hugePin, Number.MAX_SAFE_INTEGER), unavailable);
 });
 
 test("MIG-0733 U04: every audit read rejects followed redirects before status/body mapping", async () => {
