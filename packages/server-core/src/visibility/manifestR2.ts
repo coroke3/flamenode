@@ -39,7 +39,9 @@ export async function readVisibilityManifestObject(
   etag: string | null;
 }> {
   const object = await bucket.get(PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY);
-  if (!object) {
+  // Only native R2's explicit not-found sentinel may mean an empty
+  // manifest. A missing/malformed adapter acknowledgement is not absence.
+  if (object === null) {
     return {
       manifest: emptyPublicVisibilityBlockedEntitiesManifest(
         Math.floor(Date.now() / 1000),
@@ -47,12 +49,15 @@ export async function readVisibilityManifestObject(
       etag: null,
     };
   }
+  if (typeof object !== "object" || Array.isArray(object)) {
+    throw new Error("public_visibility_manifest_malformed");
+  }
   // R2 exposes the exact object size before the body is read. Reject oversized
   // manifests before text() can allocate a large string in the Worker.
   const hasKnownSize = typeof object.size === "number";
   if (
     hasKnownSize &&
-    (!Number.isFinite(object.size) ||
+    (!Number.isSafeInteger(object.size) ||
       object.size! < 0 ||
       object.size! > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES)
   ) {

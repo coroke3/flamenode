@@ -64,6 +64,53 @@ test("worker rejects oversized R2 metadata before text buffering", async () => {
   assert.equal(textCalls, 0);
 });
 
+test("manifest GET only explicit null represents missing, malformed receipts never clear fences", async () => {
+  const key = "visibility/blocked-entities.v1.json";
+  const absent = await readVisibilityManifestObject({ async get(k) {
+    assert.equal(k, key);
+    return null;
+  } });
+  assert.equal(absent.manifest.revision, 0);
+  assert.deepEqual(absent.manifest.entities, []);
+  assert.equal(absent.etag, null);
+  for (const value of [undefined, false, true, 0, 1, NaN, "", "success", 0n, [], [1],
+    Symbol("invalid"), () => {}]) {
+    let reads = 0;
+    await assert.rejects(() => readVisibilityManifestObject({ async get(k) {
+      reads++;
+      assert.equal(k, key);
+      return value;
+    } }), /public_visibility_manifest_malformed/);
+    assert.equal(reads, 1);
+  }
+
+  const committed = {
+    schema_version: 1, revision: 3, generated_at: 100,
+    entities: [{ entity_type: "x_user", entity_id: "Fixture",
+      fence_token: "owned", blocked_at: 100, reason: null }],
+  };
+  const text = JSON.stringify(committed);
+  const bytes = new TextEncoder().encode(text).byteLength;
+  // Old structural doubles may omit size; native R2 includes an integer.
+  for (const metadata of [{}, {size: bytes}]) {
+    let textCalls = 0;
+    const result = await readVisibilityManifestObject({ async get() {
+      return { ...metadata, etag: "current", async text() { textCalls++; return text; } };
+    } });
+    assert.deepEqual(result, { manifest: committed, etag: "current" });
+    assert.equal(textCalls, 1);
+  }
+  for (const size of [NaN, Infinity, -1, 0.5, bytes + 0.5, 1024 * 1024 + 1]) {
+    let cancelled = 0, textCalls = 0;
+    await assert.rejects(() => readVisibilityManifestObject({ async get() {
+      return { size, async text() { textCalls++; return text; },
+        body: { async cancel() { cancelled++; throw new Error("synthetic cleanup"); } } };
+    } }), /public_visibility_manifest_too_large/);
+    assert.equal(cancelled, 1);
+    assert.equal(textCalls, 0);
+  }
+});
+
 test("conditional manifest PUT treats R2 null as a CAS failure", async () => {
   let calls = 0;
   const bucket = {
