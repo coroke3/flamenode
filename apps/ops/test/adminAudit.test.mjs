@@ -193,6 +193,23 @@ test("MIG-0733 U01: list validates the optional actorSnapshotReceipt handoff", a
     }
   }
 
+  const receiptOnly = {
+    ...sample,
+    rows: [row({
+      actorSnapshotReceipt: { status: "deferred", storage: "text", byteLength: 64 },
+    })],
+  };
+  delete receiptOnly.rows[0].actor_snapshot_json;
+  const receiptOnlyResult = await createAdminAuditApi(async () =>
+    new Response(JSON.stringify(receiptOnly), { status: 200 })).list(parseAuditListQuery(""));
+  assert.equal(receiptOnlyResult.status, "ok",
+    "new receipt-bearing responses may omit the legacy raw snapshot field");
+  if (receiptOnlyResult.status === "ok") {
+    assert.equal(receiptOnlyResult.data.rows[0].actor_snapshot_json, null);
+    assert.deepEqual(receiptOnlyResult.data.rows[0].actorSnapshotReceipt,
+      { status: "deferred", storage: "text", byteLength: 64 });
+  }
+
   const legacy = await createAdminAuditApi(async () =>
     new Response(JSON.stringify(sample), { status: 200 })).list(parseAuditListQuery(""));
   assert.equal(legacy.status, "ok");

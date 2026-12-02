@@ -194,13 +194,25 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
     async list(query, signal) {
       const result = await getJson<unknown>(readFetch, auditListApiPath(query), signal);
       if (result.status !== "ok") return result;
-      const parsed = AdminAuditListResponseSchema.safeParse(result.data);
-      if (!parsed.success || typeof result.data !== "object" || result.data === null ||
+      if (typeof result.data !== "object" || result.data === null || Array.isArray(result.data) ||
           !Array.isArray((result.data as Record<string, unknown>).rows)) {
         return { status: "unavailable" };
       }
       const rawRows = (result.data as { rows: unknown[] }).rows;
-      if (rawRows.length !== parsed.data.rows.length) return { status: "unavailable" };
+      const schemaRows = rawRows.map(rawRow => {
+        if (typeof rawRow !== "object" || rawRow === null || Array.isArray(rawRow) ||
+            !Object.hasOwn(rawRow, "actorSnapshotReceipt") ||
+            Object.hasOwn(rawRow, "actor_snapshot_json")) {
+          return rawRow;
+        }
+        // The receipt-bearing API may omit the old raw TEXT field. Supply a
+        // schema-only SQL-NULL placeholder; ActorLabel consumes the receipt first.
+        return { ...rawRow, actor_snapshot_json: null };
+      });
+      const parsed = AdminAuditListResponseSchema.safeParse({ ...result.data, rows: schemaRows });
+      if (!parsed.success || rawRows.length !== parsed.data.rows.length) {
+        return { status: "unavailable" };
+      }
       const rows: AdminAuditListResponseWithDiffSummary["rows"] = [];
       for (let index = 0; index < parsed.data.rows.length; index += 1) {
         const parsedRow = parsed.data.rows[index];
