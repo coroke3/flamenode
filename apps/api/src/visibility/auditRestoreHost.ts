@@ -163,7 +163,18 @@ export function createAuditRestoreHost(c: Context<AppEnv>): AuditRestoreHost {
                     throw new Error("public_visibility_manifest_precondition_failed");
                   }
                 }
-                return bucket.put(key, value, putOptions);
+                const receipt = await bucket.put(key, value, putOptions);
+                // The native R2 contract is R2Object on success, null for a
+                // lost conditional write. The shared helper treats every
+                // non-null result as success; malformed adapter receipts must
+                // not accidentally authorize continuation into the D1 phase.
+                if (receipt === null) return null;
+                if (typeof receipt !== "object" || receipt === undefined ||
+                    Array.isArray(receipt) || typeof receipt.etag !== "string" ||
+                    receipt.etag.trim().length === 0) {
+                  throw new Error("public_visibility_manifest_put_failed");
+                }
+                return receipt;
               },
             },
             manifest,

@@ -541,6 +541,45 @@ test("U01 CAS blank or malformed ETag options cannot silently overwrite an R2 fe
   }
 });
 
+test("U01 CAS rejects malformed R2 PUT success receipts without reporting a committed fence", async () => {
+  const manifest = { schema_version: 1, revision: 0, generated_at: 1, entities: [] };
+  const secret = "SYNTHETIC_PRIVATE_PUT_RECEIPT_0662";
+  const hostile = Object.defineProperty({}, "etag", {
+    get() { throw new Error(secret); },
+  });
+  for (const result of [false, true, 0, 1, "", "success", undefined, [], {},
+    { etag: null }, { etag: false }, { etag: "" }, { etag: " \t " }, hostile]) {
+    let puts = 0;
+    const current = host({ BUCKET: {
+      put: async (_key, _body, options) => {
+        puts++;
+        assert.equal(options.onlyIf.etagMatches, "before");
+        assert.equal(options.httpMetadata.cacheControl, "no-store");
+        return result;
+      },
+    } });
+    await assert.rejects(current.manifest.write(manifest, { ifMatchEtag: "before" }), error => {
+      assert.equal(error.message, "public_visibility_manifest_put_failed");
+      assert.equal(error.cause, undefined);
+      assert.doesNotMatch(String(error.stack), new RegExp(secret));
+      return true;
+    });
+    assert.equal(puts, 3, "existing bounded retry policy is preserved");
+  }
+  // A real null conditional result remains a conflict, not a success receipt.
+  let attempts = 0;
+  const conflict = host({ BUCKET: { put: async () => { attempts++; return null; } } });
+  await assert.rejects(conflict.manifest.write(manifest, { ifMatchEtag: "before" }),
+    { message: "public_visibility_manifest_precondition_failed" });
+  assert.equal(attempts, 3);
+  for (const initial of [null, "before", undefined]) {
+    let writes = 0;
+    const success = host({ BUCKET: { put: async () => { writes++; return { etag: "after" }; } } });
+    await success.manifest.write(manifest, initial === undefined ? {} : { ifMatchEtag: initial });
+    assert.equal(writes, 1);
+  }
+});
+
 test("U01 #717 throwing conditional-options getters fail closed before R2 PUT", async () => {
   const secret = "CONDITIONAL_OPTIONS_PROVIDER_SECRET_0662";
   const manifest = { schema_version: 1, revision: 0, generated_at: 1, entities: [] };
