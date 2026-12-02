@@ -18,7 +18,7 @@ FlameNode を Cloudflare の無料枠を中心に運用し、従量課金が発�
 | D1 | Free は rows read 5,000,000/day、rows written 100,000/day、storage 5GB total。 | フルスキャン禁止、インデックス必須、一覧は事前生成 JSON を優先する。 |
 | Durable Objects | Free でも SQLite backend の Durable Objects を利用できる。Requests 100,000/day、Duration 13,000 GB-s/day、SQLite rows read 5,000,000/day、rows written 100,000/day が目安。 | 閲覧数の短期集約先に使う。ただし1再生ごとに Worker/DO request は消費するため、バースト時はサンプリングまたは停止する。 |
 | R2 Standard | Free は storage 10GB-month、Class A 1,000,000/month、Class B 10,000,000/month、egress free。 | 動画本体は保存せず YouTube 埋め込み。R2 はアイコン画像、静的JSON、軽量エクスポートに限定する。 |
-| Workers KV | Free は reads 100,000/day、writes/deletes/list 1,000/day、storage 1GB。 | 高頻度更新には使わず、Worker cursor・機能フラグ・軽量キャッシュに限定する。 |
+| Workers KV | Free は reads 100,000/day、writes/deletes/list 1,000/day、same-key writes 1/sec、1,000 operations/Worker invocation、1,000 namespaces/account、storage 1GB/account・1GB/namespace（2026-12-03再確認）。 | 高頻度更新には使わず、Worker cursor・機能フラグ・軽量キャッシュに限定する。使用量はread-only analytics reportとDashboard/billing照合で確認する。 |
 | Queues | Free は 10,000 operations/day、メッセージ保持24時間。通常1メッセージの配送に write/read/delete の3操作がかかる。 | YouTube 同期や通知のキューに使う場合は1日約3,000件程度を安全圏にし、重い一括投入は避ける。 |
 
 ## 3. 基本方針
@@ -126,7 +126,7 @@ Durable Object が危険水位に入った場合は即停止ではなく、閲�
 
 ### 6-2. 使用量確認（D1スナップショットなし）
 
-Cloudflare 使用量は Cloudflare Dashboard を運用者が確認する。アプリ内に実測collectorや信頼できる推定器がないため、`cost_usage_snapshots` テーブルは最終schemaに存在せず、KVにも使用量履歴を保存しない。
+Cloudflare 使用量の正本は Cloudflare Dashboard / billing とする。アプリ内collector、自動しきい値判定、DB/KVへの使用量履歴保存は引き続き行わず、`cost_usage_snapshots` テーブルも作らない。運用者は `npm run report:free-tier-kv` でKVのGraphQL analyticsをread-only取得できるが、これは一時的なCLIレポートでありadaptive estimateでbilling-authoritativeではない。レポートは常に `NOT_VERIFIED` とし、ownerが同じUTC日をDashboard / billingと照合して記録するまで受入PASSにしない。`operation_mode` は変更しない。
 
 ## 7. 管理画面
 
@@ -204,4 +204,7 @@ Cloudflare 使用量は Cloudflare Dashboard を運用者が確認する。ア�
 - Cloudflare Durable Objects Pricing: https://developers.cloudflare.com/durable-objects/platform/pricing/
 - Cloudflare R2 Pricing: https://developers.cloudflare.com/r2/pricing/
 - Cloudflare Workers KV Limits: https://developers.cloudflare.com/kv/platform/limits/
+- Cloudflare Workers KV Pricing: https://developers.cloudflare.com/kv/platform/pricing/
+- Cloudflare Workers KV Metrics and analytics: https://developers.cloudflare.com/kv/observability/metrics-analytics/
+- Cloudflare GraphQL Analytics API authentication: https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/
 - Cloudflare Queues Pricing: https://developers.cloudflare.com/queues/platform/pricing/

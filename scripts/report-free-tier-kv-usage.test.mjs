@@ -1,0 +1,203 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildKvUsageReport,
+  fetchKvAnalytics,
+  getPreviousUtcDate,
+  runCli,
+  validateCompletedUtcDate,
+} from "./report-free-tier-kv-usage.mjs";
+
+const DATE = "2026-12-02";
+const operations = (overrides = {}) => [
+  ["read", 120],
+  ["write", 12],
+  ["delete", 3],
+  ["list", 4],
+].map(([actionType, requests]) => ({
+  dimensions: { actionType },
+  sum: { requests: overrides[actionType] ?? requests },
+}));
+const storage = (rows = [
+  { namespaceId: "ns-a", byteCount: 100, keyCount: 2 },
+  { namespaceId: "ns-b", byteCount: 250, keyCount: 5 },
+]) => rows.map((row) => ({
+  dimensions: { date: DATE, namespaceId: row.namespaceId },
+  max: { byteCount: row.byteCount, keyCount: row.keyCount },
+}));
+
+test("aggregates all operation types and namespace storage without promoting PASS", () => {
+  const report = buildKvUsageReport({ date: DATE, operationsRows: operations(), storageRows: storage() });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.analytics.operations.read.adaptiveEstimate, 120);
+  assert.equal(report.analytics.operations.write.adaptiveEstimate, 12);
+  assert.equal(report.analytics.operations.delete.adaptiveEstimate, 3);
+  assert.equal(report.analytics.operations.list.adaptiveEstimate, 4);
+  assert.equal(report.analytics.storage.account.adaptiveMaxBytes, 350);
+  assert.equal(report.analytics.storage.account.adaptiveMaxKeys, 7);
+  assert.equal(report.analytics.storage.namespacesWithReportedStorage, 2);
+  assert.deepEqual(report.analytics.storage.namespaces.map((item) => item.namespaceId), ["ns-a", "ns-b"]);
+  assert.equal(report.analytics.unverifiedLimits.sameKeyWriteRate.status, "NOT_VERIFIED");
+});
+
+test("missing operation dataset or missing action rows never becomes zero", () => {
+  const missingDataset = buildKvUsageReport({ date: DATE, operationsRows: null, storageRows: storage() });
+  assert.equal(missingDataset.status, "NOT_VERIFIED");
+  assert.equal(missingDataset.reason, "missing_operations_dataset");
+  assert.equal(missingDataset.analytics, null);
+
+  const missingAction = buildKvUsageReport({
+    date: DATE,
+    operationsRows: operations().filter((row) => row.dimensions.actionType !== "list"),
+    storageRows: storage(),
+  });
+  assert.equal(missingAction.status, "NOT_VERIFIED");
+  assert.equal(missingAction.reason, "missing_action_rows");
+  assert.deepEqual(missingAction.details.missingActionTypes, ["list"]);
+  assert.equal(missingAction.analytics, null);
+});
+
+test("missing storage dataset never becomes zero", () => {
+  const report = buildKvUsageReport({ date: DATE, operationsRows: operations(), storageRows: [] });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.reason, "missing_storage_dataset");
+  assert.equal(report.analytics, null);
+});
+
+test("malformed operation values and malformed account payloads fail closed", async () => {
+  const malformedRow = buildKvUsageReport({
+    date: DATE,
+    operationsRows: operations({ read: "NaN" }),
+    storageRows: storage(),
+  });
+  assert.equal(malformedRow.status, "NOT_VERIFIED");
+  assert.equal(malformedRow.reason, "malformed_operation_count");
+
+  const malformedPayload = await fetchKvAnalytics({
+    accountId: "account-id",
+    apiToken: "token",
+    date: DATE,
+    fetchImpl: async () => ({ ok: true, async json() { return { data: { viewer: {} } }; } }),
+  });
+  assert.equal(malformedPayload.status, "NOT_VERIFIED");
+  assert.equal(malformedPayload.reason, "account_analytics_data_missing_or_ambiguous");
+});
+
+test("unknown action types fail closed instead of being silently ignored", () => {
+  const report = buildKvUsageReport({
+    date: DATE,
+    operationsRows: [...operations(), { dimensions: { actionType: "purge" }, sum: { requests: 8 } }],
+    storageRows: storage(),
+  });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.reason, "unknown_action_type");
+  assert.equal(report.details.actionType, "purge");
+});
+
+test("namespace storage is summed once per namespace for the account estimate", () => {
+  const report = buildKvUsageReport({
+    date: DATE,
+    operationsRows: operations(),
+    storageRows: storage([
+      { namespaceId: "ns-one", byteCount: 1024, keyCount: 4 },
+      { namespaceId: "ns-two", byteCount: 2048, keyCount: 6 },
+      { namespaceId: "ns-three", byteCount: 4096, keyCount: 8 },
+    ]),
+  });
+  assert.equal(report.analytics.storage.account.adaptiveMaxBytes, 7168);
+  assert.equal(report.analytics.storage.namespacesWithReportedStorage, 3);
+  assert.equal(report.analytics.storage.namespaces[1].adaptiveMaxBytes, 2048);
+});
+
+test("adaptive observations above documented limits are flagged but remain NOT_VERIFIED", () => {
+  const report = buildKvUsageReport({
+    date: DATE,
+    operationsRows: operations({ read: 100_001, write: 1_001, delete: 1_001, list: 1_001 }),
+    storageRows: storage([{ namespaceId: "ns-large", byteCount: 1024 ** 3 + 1, keyCount: 1 }]),
+  });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(report.analytics.operations.read.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(report.analytics.operations.write.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(report.analytics.storage.account.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(report.analytics.storage.namespaces[0].observedStatus, "POTENTIAL_OVER_LIMIT");
+});
+
+test("completed-day selection uses UTC and rejects the current UTC day", () => {
+  assert.equal(getPreviousUtcDate(new Date("2026-12-03T00:10:00.000Z")), "2026-12-02");
+  assert.deepEqual(validateCompletedUtcDate(DATE, new Date("2026-12-03T00:10:00.000Z")), { valid: true });
+  assert.deepEqual(validateCompletedUtcDate("2026-12-03", new Date("2026-12-03T00:10:00.000Z")), {
+    valid: false,
+    reason: "utc_day_not_completed",
+  });
+});
+
+test("GraphQL request is read-only POST and never echoes the API token", async () => {
+  let request;
+  const report = await fetchKvAnalytics({
+    accountId: "account-id",
+    apiToken: "sensitive-token",
+    date: DATE,
+    fetchImpl: async (url, options) => {
+      request = { url, options };
+      return {
+        ok: true,
+        async json() {
+          return {
+            data: {
+              viewer: {
+                accounts: [{
+                  kvOperationsAdaptiveGroups: operations(),
+                  kvStorageAdaptiveGroups: storage(),
+                }],
+              },
+            },
+          };
+        },
+      };
+    },
+  });
+  assert.equal(request.options.method, "POST");
+  assert.equal(request.options.headers.Authorization, "Bearer sensitive-token");
+  assert.match(request.url, /\/graphql$/);
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(JSON.stringify(report).includes("sensitive-token"), false);
+});
+
+test("GraphQL errors and incomplete dataset responses remain NOT_VERIFIED", async () => {
+  const graphqlError = await fetchKvAnalytics({
+    accountId: "account-id",
+    apiToken: "token",
+    date: DATE,
+    fetchImpl: async () => ({ ok: true, async json() { return { errors: [{ message: "denied" }] }; } }),
+  });
+  assert.equal(graphqlError.status, "NOT_VERIFIED");
+  assert.equal(graphqlError.reason, "analytics_graphql_error");
+
+  const missingRows = await fetchKvAnalytics({
+    accountId: "account-id",
+    apiToken: "token",
+    date: DATE,
+    fetchImpl: async () => ({
+      ok: true,
+      async json() {
+        return { data: { viewer: { accounts: [{ kvOperationsAdaptiveGroups: operations() }] } } };
+      },
+    }),
+  });
+  assert.equal(missingRows.status, "NOT_VERIFIED");
+  assert.equal(missingRows.reason, "missing_storage_dataset");
+});
+
+test("CLI with missing credentials reports NOT_VERIFIED without making a request", async () => {
+  let called = false;
+  const report = await runCli({
+    env: { CLOUDFLARE_ACCOUNT_ID: "account-id" },
+    argv: [],
+    now: new Date("2026-12-03T00:10:00.000Z"),
+    fetchImpl: async () => { called = true; throw new Error("must not call"); },
+  });
+  assert.equal(called, false);
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.reason, "missing_account_id_or_api_token");
+});

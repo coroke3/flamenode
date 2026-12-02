@@ -19,6 +19,7 @@ import {
   QUEUE_NAMES,
   QUEUE_BINDING_NAMES,
 } from "../src/lib/queues/wakeBudget.ts";
+import { KV_FREE_TIER_LIMITS } from "./report-free-tier-kv-usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OFFICIAL_FREE_LIMITS = Object.freeze({
@@ -108,6 +109,12 @@ console.log(
         soft: D1_QUERY_SOFT_LIMIT,
         hard: D1_QUERY_HARD_LIMIT,
         freeLimit: OFFICIAL_FREE_LIMITS.d1StatementsPerInvocation,
+      },
+      kv: {
+        status: "NOT_VERIFIED",
+        limits: KV_FREE_TIER_LIMITS,
+        reportCommand: "npm run report:free-tier-kv",
+        reason: "Static configuration checks cannot measure account-wide KV usage; missing metrics are not zero.",
       },
       workersCpuMsPerRequest: OFFICIAL_FREE_LIMITS.workersCpuMsPerRequest,
       staticAssetsRunWorkerFirst: false,
