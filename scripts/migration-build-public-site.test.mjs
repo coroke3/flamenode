@@ -43,6 +43,47 @@ test("MIG-0509 U02: stream budget enforces 2MiB without trusting content-length"
   await assert.rejects(readR2Json({accountId:"bad",bucket:opts.bucket,key:opts.key,token:opts.token}),/R2 read requires/);
 });
 
+test("MIG-0509 U02: R2 fragmented response keeps exact bytes and failure precedence",async()=>{
+  const enc=new TextEncoder();
+  const data={value:"a".repeat(4081)+"😀中\uFEFF\t\u0000"+"z".repeat(8192)};
+  const payload=enc.encode("\uFEFF"+JSON.stringify(data));
+  // The first supplementary code point spans the initial 4096-byte growth boundary.
+  assert.equal(payload.findIndex(byte=>byte===0xf0),4094);
+  const malformed=Uint8Array.from([0x22,0xff,0x22]);
+  function stream(bytes,widths,{fail=false}={}){
+    let offset=0,index=0,empty=false;
+    return new ReadableStream({
+      pull(controller){
+        if(offset===bytes.length){
+          if(fail)controller.error(new Error("private provider detail"));
+          else controller.close();
+          return;
+        }
+        if(!empty){empty=true;controller.enqueue(new Uint8Array());return;}
+        empty=false;
+        const end=Math.min(bytes.length,offset+widths[index++%widths.length]);
+        controller.enqueue(bytes.subarray(offset,end));offset=end;
+      },
+    },{highWaterMark:0});
+  }
+  for(const widths of [[1],[2,4093,7],[payload.byteLength]]){
+    const body=stream(payload,widths);
+    assert.deepEqual(await readR2Json({...opts,maxBytes:payload.byteLength,
+      fetchFn:async()=>new Response(body,{headers:{"content-length":"1"}})}),data);
+    assert.equal(body.locked,false);
+  }
+  for(const [bytes,budget,fail,message] of [
+    [malformed,3,false,"R2 object is not valid UTF-8 JSON"],
+    [malformed,2,false,"R2 object exceeds build JSON byte budget"],
+    [malformed,3,true,"R2 read failed (stream)"],
+    [new Uint8Array(),1,false,"R2 object is not valid UTF-8 JSON"],
+  ]){
+    const body=stream(bytes,[1],{fail});
+    await assert.rejects(readR2Json({...opts,maxBytes:budget,fetchFn:async()=>new Response(body)}),{message});
+    assert.equal(body.locked,false);
+  }
+});
+
 test("MIG-0509 U02/U03: CLI mutually excludes trending-file and --trending-r2",()=>{
   assert.throws(()=>parseSnapshotCliArgs(["--sqlite","x","--out","z","--generation","g",
     "--trending-file","a","--trending-r2"]),/expected exactly one/);
