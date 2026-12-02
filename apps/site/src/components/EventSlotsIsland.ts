@@ -6,6 +6,7 @@ import { buildEventSlotsModel, type SlotsLivePhase } from "../lib/eventSlots.ts"
 import { fetchLiveSlots, type LiveSlots } from "../lib/liveSlots.ts";
 import { IslandWrapper } from "./IslandWrapper.ts";
 import { EventSlotsViewerIsland } from "./EventSlotsViewerIsland.ts";
+import { mergeSlotStatusBoardViewer } from "../lib/slotStatusBoardViewer.ts";
 import { slotLayoutOf } from "../lib/eventDetail.ts";
 import { computeEventStatus, isAcceptingEntries } from "../../../../src/lib/utils/eventStatusCore.ts";
 
@@ -18,59 +19,6 @@ export interface EventSlotsIslandProps {
 const REFRESH_MS = 30_000;
 /** RH-020 is best effort; never leave the public grid waiting on a hung request. */
 const LIVE_READ_TIMEOUT_MS = 5_000;
-
-type ViewerStatusBoardSlot = {
-  id: string;
-  is_owned_by_viewer?: boolean;
-  viewer_relation?: "active" | "unassigned" | "account_other" | "none";
-  display_name?: string | null;
-  reserved_x_id?: string | null;
-  profile_x_user_id?: string | null;
-  group_key?: string | null;
-};
-
-/**
- * RH-014 identity is a private viewer overlay, never a public-name source.
- * Merge only complete owned rows while the RH-020 public generation is fresh.
- */
-export function mergeSlotStatusBoardViewer(
-  board: NonNullable<EventSlotsViewModel["statusBoard"]> | undefined,
-  slots: readonly ViewerStatusBoardSlot[],
-  canManageOwnSlots: boolean,
-  stalePublicNotice: boolean,
-): NonNullable<EventSlotsViewModel["statusBoard"]> | undefined {
-  if (!board || !canManageOwnSlots || stalePublicNotice) return board;
-  // CURRENT RH-014 reveals a same-account alternate-X (account_other) holder's
-  // name/X identity, but does not grant ownership or an opaque private group key.
-  // Active/unassigned rows are owned; contradictory relation/ownership receipts
-  // and relation=none never contribute private fields.
-  const revealable = new Map(
-    slots.filter((slot) => {
-      const relation = slot.viewer_relation;
-      const relationAllowsOwnership = relation === "active" || relation === "unassigned";
-      return (relationAllowsOwnership || relation === "account_other") &&
-        slot.is_owned_by_viewer === relationAllowsOwnership;
-    }).map((slot) => [slot.id, slot]),
-  );
-  if (revealable.size === 0) return board;
-  let changed = false;
-  const nextSlots = board.slots.map((slot) => {
-    const privateSlot = revealable.get(slot.id);
-    if (!privateSlot || (slot.status !== "reserved" && slot.status !== "submitted")) return slot;
-    const ownedByViewer = privateSlot.is_owned_by_viewer === true;
-    changed = true;
-    return {
-      ...slot,
-      displayName: privateSlot.display_name ?? slot.displayName,
-      reservedXId: privateSlot.reserved_x_id ?? null,
-      profileXUserId: privateSlot.profile_x_user_id ?? null,
-      groupKey: ownedByViewer ? privateSlot.group_key ?? slot.groupKey : slot.groupKey,
-      ownedByViewer,
-    };
-  });
-  return changed ? { ...board, slots: nextSlots } : board;
-}
-
 
 /**
  * `/event/[id]/slots` as one Island (MIG-0502 U03). Server HTML: header + the slot time grid with every slot

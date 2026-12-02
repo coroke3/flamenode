@@ -2758,7 +2758,7 @@ test("U03ad complete action rows produce exact staged reserve, release, extend a
 
 
 test("U03af SlotStatusBoard preserves CURRENT account_other identity without granting ownership", async () => {
-  const { mergeSlotStatusBoardViewer } = await import("../apps/site/src/components/EventSlotsIsland.ts");
+  const { mergeSlotStatusBoardViewer } = await import("../apps/site/src/lib/slotStatusBoardViewer.ts");
   const board = {
     slots: [
       { id: "mine", time: "10:00", date: "12/03", status: "reserved", displayName: null,
