@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import type { getDatabase } from "../cloudflare.ts";
 import {
   eventCustomQuestions,
@@ -392,10 +392,34 @@ export async function buildReplaceStagePermissionAnswersPlan(
         })
         .filter((item): item is NonNullable<typeof item> => item !== null);
 
-  return buildVideoCustomAnswerReplacePlan(db, {
+  const replacePlan = buildVideoCustomAnswerReplacePlan(db, {
     existing,
     inserted: values,
     actorUserId: args.actorUserId,
     context: "video-save:stage-permission",
   });
+  if (values.length === 0) return replacePlan;
+
+  // Revalidate target questions in the same atomic batch as answer INSERT.
+  // A deleted, moved, renamed or deactivated question cannot receive a stale answer.
+  const targetPredicate = or(...values.map((row) => {
+    const question = stageQuestions.find((candidate) => candidate.id === row.question_id);
+    if (!question) throw new Error("video_stage_answer_question_snapshot_invalid");
+    return and(
+      eq(eventCustomQuestions.id, row.question_id),
+      eq(eventCustomQuestions.event_id, row.event_id),
+      eq(eventCustomQuestions.question_key, question.question_key),
+      eq(eventCustomQuestions.is_active, 1),
+    );
+  }));
+  const assertion = db.run(sql`SELECT CASE WHEN (
+    SELECT COUNT(*) FROM ${eventCustomQuestions} WHERE ${targetPredicate}
+  ) = ${values.length} THEN 1 ELSE json_extract('not-valid-json', '
+}
+) END`);
+  return {
+    statements: [assertion, ...replacePlan.statements],
+    expectedChanges: [null, ...replacePlan.expectedChanges],
+    audits: replacePlan.audits,
+  };
 }
