@@ -701,6 +701,29 @@ function fitsStagedAuditComposedReceiptBudget(records: readonly Record<string, u
   return true;
 }
 
+function isStagedAuditComposedScalarReceiptSafe(row: Record<string, unknown>): boolean {
+  // The metadata SQL emits six required TEXT columns, one nullable identity
+  // TEXT column, and three SQLite length() receipts. Do not infer raw SQLite
+  // byte counts from provider-decoded TEXT or restrict legacy enum values.
+  for (const key of ["table_name", "target_id", "operation", "retention_class",
+    "restore_strategy", "restore_status"]) {
+    const value = row[key];
+    if (typeof value !== "string" || value.includes("\0")) return false;
+  }
+  for (const key of ["actor_x_user_id", "changed_keys_json", "reason", "context",
+    "restore_unavailable_reason_code", "restore_unavailable_message"]) {
+    const value = row[key];
+    if (value !== null && (typeof value !== "string" || value.includes("\0"))) return false;
+  }
+  for (const key of ["before_len", "after_len", "inverse_len"]) {
+    const value = row[key];
+    if (value !== null && (typeof value !== "number" ||
+        !Number.isSafeInteger(value) || value < 0)) return false;
+  }
+  const snapshot = decodeStagedAuditSnapshotReceipt(row);
+  return snapshot.status !== "unavailable" || snapshot.reason !== "invalid_receipt";
+}
+
 export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAuditComposedListReceipt {
   const unavailable = (header: Record<string, unknown> | null = null): StagedAuditComposedListReceipt => ({
     status: "unavailable", header, rows: [], operators: [],
@@ -798,6 +821,7 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
   let receivedMetadataWeight = 0;
   let eligibleMetadataWeight = 0;
   for (const row of auditRows) {
+    if (!isStagedAuditComposedScalarReceiptSafe(row)) return unavailable(header);
     const identity = readStagedAuditComposedValue(row, "identity_weight");
     const metadata = readStagedAuditComposedValue(row, "metadata_weight");
     const detailsUnavailable = readStagedAuditComposedValue(row, "details_unavailable");

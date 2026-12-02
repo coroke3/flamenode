@@ -2042,6 +2042,43 @@ if (runUnderRootTsx(import.meta.url)) {
         copied[1].target_id = "漢".repeat(Math.ceil(copied[0].transfer_weight_total / 3));
       });
       assert.deepEqual(understated, {status: "unavailable", header: null, rows: [], operators: []});
+      // Valid fixed columns can still contradict the SQL storage contract.
+      // Keep legacy string/enum contents and SQL NULL/unsupported snapshots
+      // distinct; only impossible scalar types or snapshot pairs are rejected.
+      rejectedReceipts.push(
+        copied => { copied[1].table_name = 42; },
+        copied => { copied[1].target_id = null; },
+        copied => { copied[1].operation = "UPDATE\u0000"; },
+        copied => { copied[1].retention_class = 1; },
+        copied => { copied[1].restore_strategy = null; },
+        copied => { copied[1].restore_status = 0; },
+        copied => { copied[1].actor_x_user_id = 12; },
+        copied => { copied[1].context = "\u0000"; },
+        copied => { copied[1].before_len = -1; },
+        copied => { copied[1].after_len = 0.5; },
+        copied => { copied[1].inverse_len = "1"; },
+        copied => { copied[1].actor_snapshot_storage = "integer"; },
+        copied => { copied[1].actor_snapshot_storage = "null"; copied[1].actor_snapshot_byte_length = 0; },
+        copied => { copied[1].actor_snapshot_storage = "unsupported"; copied[1].actor_snapshot_byte_length = 1; },
+        copied => { copied[1].actor_snapshot_storage = "text"; copied[1].actor_snapshot_byte_length = null; },
+        copied => { copied[1].actor_snapshot_storage = "blob"; copied[1].actor_snapshot_byte_length = -1; },
+        copied => { copied[1].actor_snapshot_storage = "text"; copied[1].actor_snapshot_byte_length = "0"; },
+      );
+      for (const [storage, byteLength] of [
+        ["null", null], ["unsupported", null], ["text", 0], ["blob", 0],
+        ["text", 1000000], ["blob", 1000000],
+      ]) {
+        const validSnapshot = mutateReceipt(copied => {
+          copied[1].actor_snapshot_storage = storage;
+          copied[1].actor_snapshot_byte_length = byteLength;
+          copied[1].operation = "legacy_operation";
+          copied[1].actor_x_user_id = "";
+          copied[1].before_len = 0;
+        });
+        assert.equal(validSnapshot.status, "available");
+        assert.equal(validSnapshot.rows[0].actor_snapshot_storage, storage);
+        assert.equal(validSnapshot.rows[0].actor_snapshot_byte_length, byteLength);
+      }
       for (const mutate of rejectedReceipts) {
         const rejected = mutateReceipt(mutate);
         assert.equal(rejected.status, "unavailable");
