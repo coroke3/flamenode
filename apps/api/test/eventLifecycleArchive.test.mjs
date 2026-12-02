@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import {
   eventLifecycleRoutes,
+  eventArchiveNextRevision,
   validateEventArchiveRequest,
 } from "../src/eventLifecycle/archiveRoute.ts";
 
@@ -65,6 +66,37 @@ test("MIG-0652 U04 SA-024: scalar JSON confirmation preserves CURRENT FormData U
     assert.deepEqual(accepted(uriId + "-other", { event_id: raw, confirm: raw }),
       { ok: false, message: "イベントIDが一致しません。" });
   }
+});
+
+test("MIG-0652 SA-024: archive requires a complete lossless before-image and an advancing safe revision", async () => {
+  const { getTableColumns } = await import("drizzle-orm");
+  const { events } = await import("@flamenode/db/schema");
+  const columns = getTableColumns(events);
+  const valid = Object.fromEntries(Object.entries(columns).map(([key, column]) => [
+    key, column.dataType === "string" ? (column.notNull ? "ok" : null) : (column.notNull ? 1 : null),
+  ]));
+  valid.id = "e";
+  valid.updated_at = 100;
+  valid.title = "旧イベント\u0000😀";
+  assert.equal(eventArchiveNextRevision(valid, "e", 200), 200);
+  assert.equal(eventArchiveNextRevision(valid, "e", 99), 101);
+  assert.equal(eventArchiveNextRevision({ ...valid, updated_at: Number.MAX_SAFE_INTEGER - 1 }, "e", 200), Number.MAX_SAFE_INTEGER);
+  for (const value of [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1, 1.5, NaN, Infinity, null, "100"]) {
+    assert.equal(eventArchiveNextRevision({ ...valid, updated_at: value }, "e", 200), null);
+  }
+  for (const clock of [NaN, Infinity, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(eventArchiveNextRevision(valid, "e", clock), null);
+  }
+  for (const [key, column] of Object.entries(columns)) {
+    const incomplete = { ...valid };
+    delete incomplete[key];
+    assert.equal(eventArchiveNextRevision(incomplete, "e", 200), null, key);
+    if (key === "id" || key === "updated_at") continue;
+    const bad = column.dataType === "string" ? "\uD800" : 1.5;
+    assert.equal(eventArchiveNextRevision({ ...valid, [key]: bad }, "e", 200), null, key);
+    if (column.notNull) assert.equal(eventArchiveNextRevision({ ...valid, [key]: null }, "e", 200), null, key);
+  }
+  assert.equal(eventArchiveNextRevision(valid, "other", 200), null);
 });
 
 test("MIG-0652 U04 SA-024 T06: unmounted router cannot write without parent session/DB", async () => {

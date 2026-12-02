@@ -1363,3 +1363,41 @@ test("MIG-0652 U04: same-revision non-visibility writers invalidate the archive 
     }
   }
 });
+
+test("MIG-0652 U04: invalid revision or lossy INTEGER snapshot fails before R2 and atomic archive", async () => {
+  for (const status of ["public", "private"]) {
+    for (const [column, value] of [
+      ["updated_at", Number.MAX_SAFE_INTEGER],
+      ["updated_at", Number.MAX_SAFE_INTEGER + 1],
+      ["updated_at", 100.5],
+      ["slot_part_gap_minutes", 1.5],
+      ["slot_part_gap_minutes", Number.MAX_SAFE_INTEGER + 1],
+    ]) {
+      const f = setup({ status, enforceOrigin: true, enforceSession: true, enforceWriteGuard: true });
+      try {
+        f.sqlite.prepare('UPDATE events SET "' + column + '" = ? WHERE id = ?').run(value, EVENT);
+        // Compare exact storage receipts: reading an unsafe INTEGER through
+        // node:sqlite's number conversion can throw or round it.
+        const receipt = () => f.sqlite.prepare(
+          'SELECT visibility_status, CAST(updated_at AS TEXT) AS revision, typeof("' + column +
+          '") AS storage_type, hex(CAST("' + column + '" AS BLOB)) AS storage_hex FROM events WHERE id = ?',
+        ).get(EVENT);
+        const before = receipt();
+        const response = await f.request();
+        assert.equal(response.status, 500, status + "/" + column + "/" + value);
+        assert.equal(response.headers.get("cache-control"), "private, no-store");
+        assert.deepEqual(await response.json(), {
+          ok: false, message: "イベント非公開化に失敗しました。状態を再取得してもう一度お試しください。",
+        });
+        assert.deepEqual(receipt(), before);
+        assert.equal(f.d1.stats.batches, 0);
+        assert.equal(f.read("public_visibility_fences").length, 0);
+        assert.equal(f.read("audit_logs").length, 0);
+        assert.equal(f.read("static_rebuild_queue").length, 0);
+        assert.deepEqual(f.timeline, []);
+      } finally {
+        f.sqlite.close();
+      }
+    }
+  }
+});

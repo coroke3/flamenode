@@ -70,6 +70,35 @@ export function validateEventArchiveRequest(
   return { ok: true, eventId };
 }
 
+/**
+ * Admit only losslessly representable canonical TEXT/INTEGER audit cells
+ * before any visibility fence or queue planning. A rounded revision cannot
+ * establish monotonic CAS or an accurate strict before/after image.
+ */
+export function eventArchiveNextRevision(
+  before: typeof events.$inferSelect,
+  eventId: string,
+  wallNow: number,
+): number | null {
+  if (!before || before.id !== eventId || !Number.isSafeInteger(wallNow)) return null;
+  for (const [key, column] of Object.entries(getTableColumns(events))) {
+    if (!Object.hasOwn(before, key)) return null;
+    const value = before[key as keyof typeof before];
+    if (value === null) {
+      if (column.notNull) return null;
+    } else if (column.dataType === "string") {
+      // Unicode mode matches isolated surrogates, not valid pairs.
+      if (typeof value !== "string" || /[\uD800-\uDFFF]/u.test(value)) return null;
+    } else if (column.dataType === "number") {
+      if (typeof value !== "number" || !Number.isSafeInteger(value)) return null;
+    } else {
+      return null;
+    }
+  }
+  const now = Math.max(wallNow, before.updated_at + 1);
+  return Number.isSafeInteger(now) && now > before.updated_at ? now : null;
+}
+
 export const eventLifecycleRoutes = new Hono<AppEnv>();
 
 // Defence-in-depth: if accidentally mounted without the admin parent, do not
@@ -110,7 +139,10 @@ eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archi
     const before = (await db.select().from(events).where(eq(events.id, eventId)).limit(1))[0];
     if (!before) return c.json({ ok: false, message: "イベントが見つかりません。" }, 404);
 
-    const now = Math.max(Math.floor(Date.now() / 1000), before.updated_at + 1);
+    const now = eventArchiveNextRevision(before, eventId, Math.floor(Date.now() / 1000));
+    if (now === null) {
+      return c.json({ ok: false, message: ARCHIVE_MUTATION_FAILURE }, 500);
+    }
     const after = { ...before, visibility_status: "private" as const, updated_at: now };
     // The shared visibility planner may read D1 to reuse an active fence token.
     // Resolve it before spreading statements or touching the R2 manifest.
@@ -134,15 +166,21 @@ eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archi
         // Strict audit captures the entire event before/after image, not
         // only the visibility fields. A writer that does not advance the
         // revision must not make the audit describe stale untouched columns.
-        // Use one NULL-safe, binary comparison per selected schema column
-        // in this same UPDATE. No additional pre-read or batch statement.
+        // Match storage class and bytes rather than SQLite affinity-coerced
+        // equality; a lossy provider receipt must not attest a different row.
+        // Keep the indexed URI ID predicate and one bind per nonnull cell.
         .where(and(
           eq(events.id, eventId),
           ...Object.entries(getTableColumns(events))
             .filter(([key]) => key !== "id")
-            .map(([key, column]) =>
-              sql`${column} COLLATE BINARY IS ${before[key as keyof typeof before]}`,
-            ),
+            .map(([key, column]) => {
+              const value = before[key as keyof typeof before];
+              if (value === null) return sql`${column} IS NULL`;
+              if (column.dataType === "string") {
+                return sql`typeof(${column}) = 'text' AND CAST(${column} AS BLOB) = CAST(${value} AS BLOB)`;
+              }
+              return sql`typeof(${column}) = 'integer' AND ${column} IS ${value}`;
+            }),
         )),
       ...visibilityTransition.mutationStatements,
       ...queue.statements,
