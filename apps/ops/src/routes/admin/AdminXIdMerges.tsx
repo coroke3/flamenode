@@ -10,10 +10,32 @@ import { FnTable } from "../../components/shared/FnTable.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
 import { AdminUserManagementTabs } from "../../components/admin/AdminUserManagementTabs.js";
 
-function time(value: number | null): string {
-  return value != null && Number.isSafeInteger(value) && value > 0
-    ? new Date(value * 1000).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })
-    : "—";
+// CURRENT formatUnix: minute precision, zero-padded date and explicit JST.
+const mergeTimeFormatter = new Intl.DateTimeFormat("ja-JP", {
+  timeZone: "Asia/Tokyo",
+  year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit",
+});
+
+export function formatMergeTime(value: number | null): string {
+  if (value == null || !Number.isFinite(value)) return "-";
+  const date = new Date(value * 1000);
+  return Number.isNaN(date.getTime()) ? "-" : mergeTimeFormatter.format(date);
+}
+
+export function mergeStatusTone(status: string, view: XMergeView): string {
+  if (view === "reverts") {
+    return status === "pending" ? "fn-badge-danger" :
+      status === "done" ? "fn-badge-accent" : "fn-badge-soft";
+  }
+  return status === "done" ? "fn-badge-accent" :
+    status === "approved" ? "fn-badge-warning" :
+    status === "rejected" ? "fn-badge-soft" : "fn-badge-danger";
+}
+
+export function isMergeRevertExpired(deadline: number | null, now: number): boolean {
+  // CURRENT treats an absent or zero deadline as expired; equality is not expired.
+  return !deadline || deadline < now;
 }
 // Do not silently normalize a persisted ID into a different destination.
 function mergePath(id: string): string | undefined {
@@ -136,7 +158,7 @@ function MergeRequestList({ data }: { data: AdminXIdMergesResponse }): React.Rea
         const changedImpact = row.impact.filter(item => item.count > 0);
         const previewHref = canPreview && row.id !== data.selectedImpactId ? mergePath(row.id) : undefined;
         return <tr key={row.id}>
-          <td><span className="fn-badge">{row.status}</span></td>
+          <td><span className={"fn-badge " + mergeStatusTone(row.status, "requests")}>{row.status}</span></td>
           <td><div>@{row.source_x_user_id ?? "?"} → @{row.target_x_user_id ?? "?"}</div>
             <span className="fn-muted fn-text-sm">{row.source_name ?? "?"} → {row.target_name ?? "?"}</span></td>
           <td>{canPreview && row.id !== data.selectedImpactId ?
@@ -149,9 +171,9 @@ function MergeRequestList({ data }: { data: AdminXIdMergesResponse }): React.Rea
               </ul>
             </details> :
             <span className="fn-muted fn-text-sm">完了・却下済み、または未計算</span>}
-            {row.status === "done" && row.revert_deadline_at ? <div className="fn-muted fn-text-sm">差し戻し期限: {time(row.revert_deadline_at)}</div> : null}
+            {row.status === "done" && row.revert_deadline_at ? <div className="fn-muted fn-text-sm">差し戻し期限: {formatMergeTime(row.revert_deadline_at)}</div> : null}
           </td>
-          <td>{time(row.updated_at)}</td>
+          <td>{formatMergeTime(row.updated_at)}</td>
           <td><MergeAuditLink id={row.id} /></td>
         </tr>;
       })}
@@ -166,9 +188,9 @@ function MergeRevertList({ data }: { data: AdminXIdMergesResponse }): React.Reac
     <FnTable><thead><tr><th>状態</th><th>親統合申請</th><th>期限</th><th>復元情報</th><th>監査</th></tr></thead>
       <tbody>{data.reverts.map(row =>
         <tr key={row.id}>
-          <td><span className="fn-badge">{row.status}</span></td>
+          <td><span className={"fn-badge " + mergeStatusTone(row.status, "reverts")}>{row.status}</span></td>
           <td className="fn-mono">{row.parent_request_id ?? "—"}</td>
-          <td>{time(row.revert_deadline_at)}{row.revert_deadline_at != null && row.revert_deadline_at < data.now ? "（期限切れ）" : ""}</td>
+          <td>{row.revert_deadline_at ? formatMergeTime(row.revert_deadline_at) : "—"}{isMergeRevertExpired(row.revert_deadline_at, data.now) ? "（期限切れ）" : ""}</td>
           <td>{row.has_restore_snapshot ? "復元情報あり" : "復元情報なし"}</td>
           <td><MergeAuditLink id={row.id} /></td>
         </tr>

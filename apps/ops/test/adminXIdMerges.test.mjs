@@ -7,7 +7,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM, VirtualConsole } from "jsdom";
 import { createXIdMergesApi, xMergeReadPath } from "../.test-dist/apps/ops/src/api/xidMerges.js";
-import { AdminXIdMerges, AdminXIdMergesContent } from "../.test-dist/apps/ops/src/routes/admin/AdminXIdMerges.js";
+import { AdminXIdMerges, AdminXIdMergesContent, formatMergeTime, mergeStatusTone, isMergeRevertExpired } from "../.test-dist/apps/ops/src/routes/admin/AdminXIdMerges.js";
 import { useApiResult } from "../.test-dist/apps/ops/src/routes/useApiResult.js";
 
 const IMPACT_SPECS = [["videos.creator_x_user_id","作品投稿者"],["video_members.x_user_id","合作メンバー"],["video_chapters.x_user_id","チャプター"],["video_interactions.x_user_id","いいね/保存"],["x_user_account_links.x_user_id","認証ユーザー紐付け"],["event_staff.x_user_id","イベントスタッフ"],["x_user_aliases.x_user_id","alias所有"],["x_user_aliases.alias_x_id","alias参照"],["slots.x_user_id","予約枠"],["slot_reservation_groups.x_user_id","連続枠グループ"],["slots.reserved_x_id_snapshot","予約主体スナップショット"],["video_moderation_cases.related_x_user_id","審査・モデレーション案件"],["user.active_x_user_id","利用中のActive X"]];
@@ -464,5 +464,38 @@ test("MIG-0732 U02a: explicit authorization loss clears mounted X merge data on 
         else delete globalThis[key];
       }
     }
+  }
+});
+
+
+test("MIG-0732 U02a: CURRENT request/revert badge, JST minute and missing-deadline parity", () => {
+  const now = Date.UTC(2020, 0, 1, 0, 0) / 1000;
+  const render = data => renderToStaticMarkup(React.createElement(MemoryRouter, null,
+    React.createElement(AdminXIdMergesContent, { data })));
+  const expectedRequest = { pending: "danger", approved: "warning", done: "accent", rejected: "soft" };
+  const expectedRevert = { pending: "danger", approved: "soft", done: "accent", rejected: "soft" };
+  for (const [view, expected] of [["requests", expectedRequest], ["reverts", expectedRevert]]) {
+    for (const [status, tone] of Object.entries(expected)) {
+      assert.equal(mergeStatusTone(status, view), "fn-badge-" + tone);
+      const data = view === "requests"
+        ? { ...requests, selectedImpactId: "", now, requests: [{ ...merge, status, updated_at: now, impact: [], preview: [] }] }
+        : { ...reverts, now, reverts: [{ ...revert, status }] };
+      const html = render(data);
+      assert.ok(html.includes('class="fn-badge fn-badge-' + tone + '">' + status + '</span>'));
+      assert.doesNotMatch(html, /name="confirm"|<form\b|restore_snapshot_json/);
+    }
+  }
+  assert.equal(formatMergeTime(Date.UTC(2019, 11, 31, 14, 59, 59) / 1000), "2019/12/31 23:59");
+  assert.equal(formatMergeTime(Date.UTC(2019, 11, 31, 15, 0) / 1000), "2020/01/01 00:00");
+  assert.equal(formatMergeTime(0), "1970/01/01 09:00");
+  for (const invalid of [null, Infinity, NaN, Number.MAX_SAFE_INTEGER]) {
+    assert.equal(formatMergeTime(invalid), "-");
+  }
+  for (const [deadline, expired] of [[null, true], [0, true], [now - 1, true], [now, false], [now + 1, false]]) {
+    assert.equal(isMergeRevertExpired(deadline, now), expired);
+    const html = render({ ...reverts, now, reverts: [{ ...revert, revert_deadline_at: deadline }] });
+    assert.equal(html.includes("（期限切れ）"), expired);
+    if (!deadline) assert.match(html, /—（期限切れ）/);
+    assert.doesNotMatch(html, /name="confirm"|<form\b|restore_snapshot_json/);
   }
 });
