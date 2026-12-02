@@ -81,14 +81,23 @@ END`;
 // overflow and rounding). For still-oversized validated decimals, discard
 // only redundant integer leading zeroes, fractional trailing zeroes, and
 // exponent leading zeroes. Omit a zero exponent or an exponent on zero;
-// no significant digit truncation, numeric cast or exponent arithmetic.
+// preserve the prior compact receipt if it fits 8192 ASCII bytes.
+// Otherwise normalize the already-validated decimal to scientific notation.
+// Binary64 rounding midpoints have at most 768 significant decimal digits:
+// an odd integer of at most 54 bits times 2^k, k >= -1075, so
+// (2^54-1)*5^1075 has 768 digits; integer midpoints have <=309.
+// Retain the first 768 significant digits and one nonzero sticky digit
+// if the (trailing-zero-stripped) tail is nonempty. This preserves the
+// relation to every rounding midpoint and signed zero. Never cast to REAL.
+// The adjusted decimal exponent is an exact INTEGER; >18 exponent digits
+// dominate any SQLite string length. Exponents outside [-324,308] are
+// certainly signed zero/infinity. Newly compacted receipts are <=777 bytes.
 // D1 Workers Binding API reads BLOB as an array of bytes. Two or more
 // bytes stringify with a comma and cannot be a JS numeric string; use the
 // same nonnumeric marker without transferring the BLOB. Empty and one-byte
 // arrays can coerce to numbers, so preserve those values exactly.
-// Keep NUL-containing TEXT, and retain all nonredundant decimal digits.
-// A valid significant digit sequence can still be unbounded. This preserves
-// numeric comparison decisions, NOT a universal row bound.
+// Keep raw NUL-containing TEXT unchanged. This bounds valid no-NUL decimal
+// receipts, not all legacy storage values or the complete admission row.
 export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
   WHEN typeof(s."cost_guard_exception_until") = 'blob'
     AND length(s."cost_guard_exception_until") > 1 THEN '!'
@@ -146,12 +155,39 @@ export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
                     ELSE substr(mantissa,instr(mantissa,'.')+1) END,'0'),
                   exponent_sign, ltrim(digits,'0')
               )
-              SELECT CASE WHEN substr(v,1,1)='-' THEN '-' ELSE '' END ||
+              SELECT CASE WHEN
+                (CASE WHEN substr(v,1,1)='-' THEN 1 ELSE 0 END)
+                + max(1,length(whole))
+                + CASE WHEN fraction='' THEN 0 ELSE 1+length(fraction) END
+                + CASE WHEN (whole='' AND fraction='') OR exponent_value IS NULL OR exponent_value=''
+                  THEN 0 ELSE 1+length(exponent_sign)+length(exponent_value) END <= 8192
+              THEN CASE WHEN substr(v,1,1)='-' THEN '-' ELSE '' END ||
                 CASE WHEN whole='' THEN '0' ELSE whole END ||
                 CASE WHEN fraction='' THEN '' ELSE '.' || fraction END ||
                 CASE WHEN (whole='' AND fraction='') OR exponent_value IS NULL OR exponent_value=''
                   THEN '' ELSE 'e' || exponent_sign || exponent_value END
-              FROM decimal_fields
+              ELSE (
+                WITH significant_fields(sign, sig, base_exp, exp_sign, exp_digits) AS MATERIALIZED (
+                  SELECT CASE WHEN substr(v,1,1)='-' THEN '-' ELSE '' END,
+                    rtrim(ltrim(whole || fraction,'0'),'0'),
+                    CASE WHEN whole<>'' THEN length(whole)-1
+                      ELSE -(length(fraction)-length(ltrim(fraction,'0')))-1 END,
+                    exponent_sign, exponent_value
+                ), adjusted(sign, sig, exp) AS MATERIALIZED (
+                  SELECT sign, sig, CASE WHEN length(exp_digits)>18 THEN
+                    CASE WHEN exp_sign='-' THEN -1000000000000000000 ELSE 1000000000000000000 END
+                    ELSE base_exp + CASE WHEN exp_sign='-' THEN -1 ELSE 1 END
+                      * CAST(COALESCE(NULLIF(exp_digits,''),'0') AS INTEGER) END
+                  FROM significant_fields
+                ), bounded(sign, sig, exp) AS MATERIALIZED (
+                  SELECT sign, CASE WHEN length(sig)>768 THEN substr(sig,1,768)||'1' ELSE sig END, exp
+                  FROM adjusted
+                )
+                SELECT CASE WHEN sig='' OR exp < -324 THEN sign || '0'
+                  WHEN exp > 308 THEN sign || 'Infinity'
+                  ELSE sign || substr(sig,1,1) || '.' || substr(sig,2) || 'e' || CAST(exp AS TEXT) END
+                FROM bounded
+              ) END FROM decimal_fields
             ) END ELSE '!' END FROM exponent_digits
         ) END FROM radix
     )

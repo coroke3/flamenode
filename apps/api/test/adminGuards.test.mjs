@@ -434,25 +434,43 @@ test("MIG-0689: long expiry text outside the numeric grammar is compacted withou
     ["-000." + zeroes + "e" + nines, "-0"],
     ["+" + zeroes + "12.3400" + zeroes + "E+" + zeroes + "5", "12.34e5"],
     ["1e-" + zeroes + "1", "1e-1"],
-    ["." + zeroes + "1", "0." + zeroes + "1"],
+    ["." + zeroes + "1", "0"],
     ["1." + zeroes + "e-0000", "1"],
     ["0e" + nines, "0"],
     [zeroes + "1.00000000000000011102230246251565404236316680908203125",
       "1.00000000000000011102230246251565404236316680908203125"],
     [zeroes + "17976931348623157e292", "17976931348623157e292"],
     [zeroes + "4.9406564584124654e-324", "4.9406564584124654e-324"],
-    ["1".repeat(9000), "1".repeat(9000)],
-    ["1e" + nines, "1e" + nines],
+    ["1".repeat(9000), "Infinity"],
+    ["1e" + nines, "Infinity"],
   ]);
+  // Exercise exact midpoint ties and the smallest nonzero tail on either
+  // side, including the max 768-digit midpoint and signed subnormal zero.
+  const midpointInputs = [];
+  for (const [numerator, scale] of [
+    [1n, 1075], [2n ** 54n - 1n, 1075],
+    [2n ** 53n + 1n, 53], [(2n ** 54n - 1n) << 970n, 0],
+  ]) {
+    const digits = numerator * 5n ** BigInt(scale);
+    const extra = 8200;
+    const shifted = digits * 10n ** BigInt(extra);
+    for (const delta of [-1n, 0n, 1n]) for (const sign of ["", "-"]) {
+      midpointInputs.push(sign + (shifted + delta).toString() + "e-" + (scale + extra));
+    }
+  }
+  const significantInputs = [...midpointInputs,
+    "0." + zeroes + "1e10001", "-0." + zeroes + "1e9677",
+    "1" + zeroes + "e-10000", "-1e-" + nines,
+    "1".repeat(8192), "1".repeat(8193)];
   const valid = ["", "0", "-0", "-1", "+1.2e+23", "1E309", "-1E309",
     "Infinity", "+Infinity", "-Infinity", ".1", "-.1", "1.", "1.e2", ".1E-2",
     "1e-99999999", "0xFFFFFFFF", "0O37777777777", "0b1",
     "0x" + "e".repeat(256), "0x" + "F".repeat(256),
     "0".repeat(10000) + "1", "0." + "0".repeat(10000) + "1",
     "1e" + "0".repeat(10000) + "1", "1e-" + "9".repeat(10000),
-    ...longDecimals.keys()]
+    ...longDecimals.keys(), ...significantInputs]
     .map(value => pad + value + pad);
-  // Valid nonredundant decimal digits can still be large; do not round or cast.
+  // Bound valid no-NUL decimal receipts without changing binary64 rounding.
   for (const raw of [...invalid, ...valid]) {
     update.run(typeof raw === "string" ? Buffer.from(raw) : raw, allow);
     const original = legacy.get().v;
@@ -465,6 +483,10 @@ test("MIG-0689: long expiry text outside the numeric grammar is compacted withou
     assert.equal(app.stats.reads, 2, "one read per projection path");
     const compact = standalone.cost_guard_exception_until;
     if (invalid.includes(raw)) assert.equal(compact, "!");
+    if (valid.includes(raw) && typeof compact === "string") {
+      assert.ok(compact.length <= 8192, "bounded valid decimal/radix receipt");
+      assert.ok(Object.is(Number(compact), Number(original)), "exact provider-decoded Number including signed zero");
+    }
     for (const threshold of [-Infinity, -1, 0, 1, now, Number.MAX_SAFE_INTEGER, Number.MAX_VALUE, Infinity]) {
       const expected = evaluateCostGuardCore({ feature, operationMode: "maintenance",
         disabledFeaturesJson: "!", exceptionUntil: original,
@@ -483,7 +505,13 @@ test("MIG-0689: long expiry text outside the numeric grammar is compacted withou
   for (const raw of [...invalid, ...valid, pad + "1\0x"]) {
     const result = query.get(typeof raw === "string" ? Buffer.from(raw) : raw);
     if (invalid.includes(raw)) assert.equal(result.compact, "!");
-    if (valid.includes(raw)) assert.equal(Number(result.compact), Number(raw));
+    if (valid.includes(raw)) {
+      assert.ok(Object.is(Number(result.compact), Number(raw)), "exact binary64 value");
+      assert.ok(result.compact.length <= 8192);
+      if (significantInputs.includes(raw.trim()) && raw.trim().length > 8192) {
+        assert.ok(result.compact.length <= 777, "new significant-decimal compaction");
+      }
+    }
     if (typeof raw === "string" && longDecimals.has(raw.trim())) {
       assert.equal(result.compact, longDecimals.get(raw.trim()));
       assert.ok(Object.is(Number(result.compact), Number(result.legacy)));
