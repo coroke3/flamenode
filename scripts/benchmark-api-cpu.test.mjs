@@ -6123,6 +6123,45 @@ test("MIG-0639: JSON receipt capacity rejects oversized campaigns before acquiri
   assert.throws(() => createBenchmarkJsonReport({}, [{ id: "A", agg: { kinds: {} }, samples: new Array(100_001) }]), /capacity exceeded/);
 });
 
+test("MIG-0639 / MIG-0626 U06: zero-match controls retain explicit bounded D1 receipts", () => {
+  const headers = new Headers({ "content-type": "application/json", "cache-control": "private, no-store" });
+  for (const [scenario, field, mismatch, id, label, zeroSetupLength] of [
+    [buildAdminNotificationFailedVolumeScenario(), "expectNotificationFailedVolume",
+      notificationFailedVolumeResponseMismatch, "notification_failed_volume",
+      "notification_outbox failed 件数", 2],
+    [buildAdminReservationGroupUserMixScenario(), "expectReservationGroupUserMix",
+      reservationGroupUserMixResponseMismatch, "reservation_group_user_mix",
+      "reservation_group_id 内に別ユーザー混在", 1],
+  ]) {
+    assert.deepEqual(Object.keys(scenario.kinds), WARM_KINDS);
+    const zero = scenario.diagnosticControls.zero();
+    assert.equal(zero.fixtureReceipt.kind, "zero");
+    assert.equal(zero[field].count, 0);
+    assert.deepEqual(zero[field].samples, []);
+    assert.equal(zero.fixtureReceipt.expectedD1Statements, 2);
+    assert.deepEqual(zero.fixtureReceipt.expectedD1PerQueryRows, [1, 1]);
+    assert.equal(zero.fixtureReceipt.expectedD1RowsReturned, 2);
+    assert.equal(zero.setup.length, zeroSetupLength);
+    assert.ok(zero.setup[0].sql.startsWith("DELETE FROM "));
+    assert.ok(zero.setup.every(step => !step.sql.includes("n < 0")));
+    assert.ok(zero.setup.every(step => !step.sql.includes("'failed', 5") && !step.sql.includes("INSERT INTO slots")));
+    if (id === "notification_failed_volume") {
+      assert.ok(zero.setup[1].sql.includes("'sent', 1"));
+      assert.equal(zero.fixtureReceipt.nonfailedNotifications, 5);
+    }
+    const body = JSON.stringify({ status: "all", results: [{ id, label, status: "ok",
+      count: 0, samples: [] }], error: null });
+    assert.equal(mismatch(zero, body, headers, 2, [1, 1]), false);
+    assert.equal(mismatch(zero, body, headers, 2, [1, 0]), true);
+    assert.equal(mismatch(zero, body, headers, 3, [1, 1, 0]), true);
+    assert.equal(mismatch(zero, body, headers, 2, [1, 2]), true);
+    assert.equal(mismatch(zero, body.replace('"count":0', '"count":1'), headers, 2, [1, 1]), true);
+    assert.equal(mismatch(zero, body, new Headers({ "content-type": "application/json" }), 2, [1, 1]), true);
+    assert.equal(scenario.kinds.normal()[field].count, 19);
+    assert.equal(scenario.kinds.limit()[field].count, 500);
+  }
+});
+
 // Explicit combined-source diagnostic. #456 alone intentionally does not
 // mount #505's bounded candidates; CURRENT must not pass bounded mode.
 // Run only in a disposable combined checkout with the selected route mapping
@@ -6139,8 +6178,11 @@ test("MIG-0639 / MIG-0626 U06: combined-checkout actual bounded route recorder p
   for (const scenario of scenarios) {
     const target = await createInprocTarget(plan);
     try {
-      for (const [i, kind] of ["normal", "limit", "normal", "invalid"].entries()) {
-        const spec = scenario.kinds[kind](i, "combined-preflight");
+      const kinds = ["normal", "limit", ...(scenario.diagnosticControls?.zero ? ["zero"] : []),
+        "normal", "invalid"];
+      for (const [i, kind] of kinds.entries()) {
+        const spec = kind === "zero" ? scenario.diagnosticControls.zero()
+          : scenario.kinds[kind](i, "combined-preflight");
         const label = scenario.id + "/" + kind + "/" + i;
         if (spec.setup) await target.exec(spec.setup);
         const receipt = await target.recordForReplay(spec);
@@ -6162,7 +6204,10 @@ test("MIG-0639 / MIG-0626 U06: combined-checkout actual bounded route recorder p
             assert.ok(receipt.d1RowsReturned > expected.expectedD1RowsReturned, label + " CURRENT excess rows");
           } else if (scenario.id === NOTIFICATION_FAILED_VOLUME_SCENARIO_ID) {
             assert.equal(receipt.d1, 3, label + " CURRENT two diagnostic reads");
-            assert.deepEqual(rows.slice(1).sort((a,b) => a-b), [1, 10], label + " CURRENT count and ten rows");
+            // CURRENT's empty sample query returns no rows, whereas the
+            // bounded candidate must return one explicit zero-count receipt.
+            assert.deepEqual(rows.slice(1).sort((a,b) => a-b),
+              kind === "zero" ? [0, 1] : [1, 10], label + " CURRENT count and sample rows");
           } else {
             assert.equal(scenario.id, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, label + " known check");
             assert.equal(receipt.d1, 2, label + " CURRENT one diagnostic read");

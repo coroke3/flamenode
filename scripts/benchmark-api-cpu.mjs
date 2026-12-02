@@ -1544,8 +1544,9 @@ export function buildAdminNotificationFailedVolumeScenario() {
       // An unrelated failed row invalidates the exact count receipt.
       setup: [
         { sql: "DELETE FROM notification_outbox WHERE id LIKE ?", params: [prefix + "%"] },
-        numberedRows(count, "INSERT INTO notification_outbox (id,recipient_user_id,type,payload_json,delivery_route,status,attempt_count,created_at) " +
-          "SELECT ? || n, 'bench-admin', 'video_approved', '{}', 'dm', 'failed', 5, 1000 + n FROM seq", [prefix]),
+        // numberedRows seeds at one; never call it for a zero-match control.
+        ...(count > 0 ? [numberedRows(count, "INSERT INTO notification_outbox (id,recipient_user_id,type,payload_json,delivery_route,status,attempt_count,created_at) " +
+          "SELECT ? || n, 'bench-admin', 'video_approved', '{}', 'dm', 'failed', 5, 1000 + n FROM seq", [prefix])] : []),
         numberedRows(5, "INSERT INTO notification_outbox (id,recipient_user_id,type,payload_json,delivery_route,status,attempt_count,created_at) " +
           "SELECT ? || 'sent-' || n, 'bench-admin', 'video_approved', '{}', 'dm', 'sent', 1, 10000 + n FROM seq", [prefix]),
       ],
@@ -1563,6 +1564,8 @@ export function buildAdminNotificationFailedVolumeScenario() {
     id: NOTIFICATION_FAILED_VOLUME_SCENARIO_ID,
     title: "GET " + NOTIFICATION_FAILED_VOLUME_ROUTE + " (19/500 failed notifications)",
     runtimeClass: "S2",
+    // Combined recorder preflight only; not a measured kind or inventory entry.
+    diagnosticControls: { zero: () => makeValid(0, "zero") },
     kinds: {
       normal: () => makeValid(19, "normal"),
       limit: () => makeValid(500, "limit"),
@@ -1597,12 +1600,12 @@ export function buildAdminReservationGroupUserMixScenario() {
       // the event/X references are part of the shared benchmark seed.
       setup: [
         { sql: "DELETE FROM slots WHERE id LIKE ?", params: [prefix + "%"] },
-        numberedRows(count,
+        ...(count > 0 ? [numberedRows(count,
           "INSERT INTO slots (id,event_id,status,reservation_group_id,reserved_by_user_id,x_user_id,updated_at) " +
           "SELECT ? || printf('%04d', n) || '-a', 'bench-evt', 'reserved', ? || printf('%04d', n), 'bench-admin', 'bench-x', 1000 + n FROM seq " +
           "UNION ALL " +
           "SELECT ? || printf('%04d', n) || '-b', 'bench-evt', 'reserved', ? || printf('%04d', n), 'bench-target', 'bench-x', 1000 + n FROM seq",
-          [prefix, prefix, prefix, prefix]),
+          [prefix, prefix, prefix, prefix])] : []),
       ],
       expect: [200],
       expectReservationGroupUserMix: {
@@ -1621,6 +1624,8 @@ export function buildAdminReservationGroupUserMixScenario() {
     id: RESERVATION_GROUP_USER_MIX_SCENARIO_ID,
     title: "GET " + RESERVATION_GROUP_USER_MIX_ROUTE + " (19/500 mixed reservation groups)",
     runtimeClass: "S2",
+    // Combined recorder preflight only; not a measured kind or inventory entry.
+    diagnosticControls: { zero: () => makeValid(0, "zero") },
     kinds: {
       normal: () => makeValid(19, "normal"),
       limit: () => makeValid(500, "limit"),
