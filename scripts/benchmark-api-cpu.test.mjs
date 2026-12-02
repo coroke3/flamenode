@@ -1174,8 +1174,12 @@ test("D1 returned-row proxy counts first/all/raw/batch and preserves per-query s
       assert.equal(k.unexpectedStatus, 1);
       assert.equal(agg.overallMax, kind === "cold" ? null : rows.length);
       assert.equal(agg.coldMax, kind === "cold" ? rows.length : null);
-      for (const [i, row] of rows.entries())
-        assert.equal(k.d1PerQueryRowsBySample[i], row.d1PerQueryRows ?? null);
+      for (const [i, row] of rows.entries()) {
+        const actual = k.d1PerQueryRowsBySample[i];
+        const expected = row.d1PerQueryRows ?? null;
+        assert.deepEqual(actual, expected);
+        if (Array.isArray(expected)) assert.notEqual(actual, expected, "aggregate must detach the ordered row vector");
+      }
       const rendered = renderMarkdown([{ id: "fixture", title: c.label, runtimeClass: "S2", agg }],
         { digits: 2, label: "test only" });
       const line = rendered.split("\n").find(s => s.includes(" | " + kind + " | "));
