@@ -161,7 +161,7 @@ test("U02b runtime preflight rejects oversized strings and byte declarations bef
   }
 });
 
-test("U02b runtime preflight stops before descriptor serialization on actual UTF-8 overflow or wrong byte count", async () => {
+test("U02b runtime preflight stops before encoding on impossible canonical length or wrong byte count", async () => {
   const good = descriptor();
   const long = "\u96ea".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES / 2);
   for (const candidate of [
@@ -170,8 +170,67 @@ test("U02b runtime preflight stops before descriptor serialization on actual UTF
   ]) {
     const { resolved, sizes } = await observePrototypeEncoding(candidate);
     assert.equal(resolved, null);
-    assert.deepEqual(sizes, [candidate.payloadJson.length]);
+    assert.deepEqual(sizes, []);
   }
+});
+
+
+test("U02b runtime admits every canonical v1 key order at the 87-byte maximum", async () => {
+  const fields = ["publicVideos", "creators", "events"];
+  for (const first of fields) for (const second of fields.filter(key => key !== first)) {
+    const third = fields.find(key => key !== first && key !== second);
+    for (const value of [0, 1, Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER]) {
+      const stats = Object.fromEntries([first,second,third].map(key => [key,value]));
+      const good = descriptor(stats,7,"\u96ea".repeat(128));
+      assert.equal(good.payloadBytes, Buffer.byteLength(good.payloadJson));
+      assert.ok(good.payloadBytes <= 87);
+      if (value === Number.MAX_SAFE_INTEGER) assert.equal(good.payloadBytes,87);
+      const resolved = await resolveAboutStatsBundlePrototype(good,7,ORIGIN);
+      assert.deepEqual(resolved?.stats,stats);
+      assert.equal(resolved?.releaseId,good.releaseId);
+      assert.match(resolved?.cacheKey,/__flamenode_bundle=7\./);
+    }
+  }
+});
+
+test("U02b self-digested invalid stats are rejected before UTF-8 allocation or SHA-256", async () => {
+  const good = descriptor();
+  const raw = good.payloadJson;
+  const malformed = [
+    "", "null", "[]", "{}", "{", raw+" ", "\uFEFF"+raw,
+    '{"publicVideos":-0,"creators":42,"events":15}',
+    '{"publicVideos":120.0,"creators":42,"events":15}',
+    '{"publicVideos":1.2e2,"creators":42,"events":15}',
+    '{"public\\u0056ideos":120,"creators":42,"events":15}',
+    '{"publicVideos":119,"publicVideos":120,"creators":42,"events":15}',
+    JSON.stringify({...statsA,events:1.5}),
+    JSON.stringify({...statsA,events:Number.MAX_SAFE_INTEGER+1}),
+    JSON.stringify({...statsA,events:"\u96ea"}),
+    JSON.stringify({...statsA,extra:1}),
+    raw + " ".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES - raw.length),
+    "\u96ea".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES/2),
+    "[".repeat(32768)+"]".repeat(32768),
+  ];
+  const originalDigest = crypto.subtle.digest;
+  let hashes = 0;
+  crypto.subtle.digest = function(...args) {
+    hashes++;
+    return originalDigest.apply(this,args);
+  };
+  try {
+    for (const payloadJson of malformed) {
+      const digest = createHash("sha256").update(payloadJson,"utf8").digest("hex");
+      const candidate = {...good,payloadJson,payloadBytes:Buffer.byteLength(payloadJson),
+        contentId:digest,payloadSha256:digest,releaseId:"7."+digest};
+      const { resolved,sizes } = await observePrototypeEncoding(candidate);
+      assert.equal(resolved,null);
+      assert.deepEqual(sizes,[]);
+    }
+    assert.equal(hashes,0,"invalid schema cannot trigger hashing");
+    const result = await resolveAboutStatsBundlePrototype(good,7,ORIGIN);
+    assert.deepEqual(result?.stats,statsA);
+    assert.equal(hashes,1,"valid content still requires cryptographic verification");
+  } finally { crypto.subtle.digest=originalDigest; }
 });
 
 test("U02b prototype rejects malformed, missing, fractional and negative count payloads", async () => {

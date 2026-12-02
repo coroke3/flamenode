@@ -45,6 +45,15 @@ const UNAVAILABLE_HEADERS = {
   "X-Content-Type-Options": "nosniff",
 } as const;
 
+// Every admitted v1 payload is canonical JSON containing only three nonnegative
+// safe integers. Even the maximum counts serialize to this many ASCII bytes,
+// independently of key order. Keep the separate 64 KiB descriptor ceiling.
+const MAX_CANONICAL_ABOUT_STATS_BYTES = JSON.stringify({
+  publicVideos: Number.MAX_SAFE_INTEGER,
+  creators: Number.MAX_SAFE_INTEGER,
+  events: Number.MAX_SAFE_INTEGER,
+}).length;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -109,13 +118,17 @@ export async function resolveAboutStatsBundlePrototype(
       || descriptor.contentId !== descriptor.payloadSha256
       || descriptor.releaseId !== `${expectedActivationEpoch}.${descriptor.contentId}`
       || typeof descriptor.payloadJson !== "string"
-      // UTF-8 bytes cannot be fewer than UTF-16 code units. Reject this cheap
-      // lower bound before allocating an encoded buffer or serializing metadata.
-      || descriptor.payloadJson.length > ABOUT_STATS_BUNDLE_MAX_BYTES
+      // Canonical v1 stats are ASCII and much smaller than the artifact cap.
+      || descriptor.payloadJson.length > MAX_CANONICAL_ABOUT_STATS_BYTES
       || !Number.isSafeInteger(descriptor.payloadBytes)
       || typeof descriptor.payloadBytes !== "number"
       || descriptor.payloadBytes < 0
-      || descriptor.payloadBytes > ABOUT_STATS_BUNDLE_MAX_BYTES) return null;
+      || descriptor.payloadBytes !== descriptor.payloadJson.length) return null;
+
+    // Reject malformed or noncanonical JSON before encoding, descriptor
+    // serialization or hashing. A matching self-digest is not schema proof.
+    const payload: unknown = JSON.parse(descriptor.payloadJson);
+    if (!isAboutStats(payload) || JSON.stringify(payload) !== descriptor.payloadJson) return null;
 
     const parsedOrigin = new URL(origin);
     if ((parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:")
@@ -131,9 +144,6 @@ export async function resolveAboutStatsBundlePrototype(
 
     const digest = await sha256Hex(payloadBytes);
     if (digest !== descriptor.payloadSha256 || digest !== descriptor.contentId) return null;
-
-    const payload: unknown = JSON.parse(descriptor.payloadJson);
-    if (!isAboutStats(payload) || JSON.stringify(payload) !== descriptor.payloadJson) return null;
 
     // The key is derived only from trusted descriptor fields, never request query input.
     const cacheKey = new URL(
