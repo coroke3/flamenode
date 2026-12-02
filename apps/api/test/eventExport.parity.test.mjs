@@ -918,6 +918,22 @@ if (runUnderRootTsx(import.meta.url)) {
       sqlite.exec("UPDATE events SET public_api_enabled=0 WHERE id='export-event'");
       assert.equal(await check("export-event", 1), null);
       sqlite.exec("UPDATE events SET public_api_enabled=1 WHERE id='export-event'; UPDATE videos SET visibility_status='public' WHERE id='public-video'");
+      // Preserve raw REAL precision; SQLite json_array can round these values.
+      sqlite.prepare("UPDATE videos SET score=? WHERE id='public-video'").run(0.12345678901234567);
+      const precision = await check("export-event", 8);
+      assert.equal(precision.videos[0].score, 0.12345678901234567);
+      const nulId = "ss-nul\u0000tail";
+      sqlite.prepare("INSERT INTO videos (id,title,submitted_by_user_id,creator_display_name,primary_event_id,visibility_status,scheduled_time) VALUES (?,?,'submitter','Creator','export-event','public',1700000001)").run(nulId,"ambiguous");
+      let beforeBad = d1.stats.statements;
+      await assert.rejects(loadEventExportSnapshotSingleReadCandidate(db,"export-event"), /event_export_snapshot_invalid_receipt/);
+      assert.equal(d1.stats.statements-beforeBad,1);
+      sqlite.prepare("DELETE FROM videos WHERE id=?").run(nulId);
+      const originalTitle = sqlite.prepare("SELECT title FROM videos WHERE id='public-video'").get().title;
+      sqlite.prepare("UPDATE videos SET title=? WHERE id='public-video'").run("prefix\u0000ambiguous-suffix");
+      beforeBad = d1.stats.statements;
+      await assert.rejects(loadEventExportSnapshotSingleReadCandidate(db,"export-event"), /event_export_snapshot_invalid_receipt/);
+      assert.equal(d1.stats.statements-beforeBad,1);
+      sqlite.prepare("UPDATE videos SET title=? WHERE id='public-video'").run(originalTitle);
       const insertBulk = sqlite.prepare("INSERT INTO videos (id,title,submitted_by_user_id,creator_display_name,primary_event_id,visibility_status,scheduled_time) VALUES (?,?,'submitter','Creator','export-event','public',?)");
       for (let i=0;i<501;i++) insertBulk.run("ss-bulk-"+i,"bulk "+i,1700000300+i);
       const bounded = await check("export-event", 8);
