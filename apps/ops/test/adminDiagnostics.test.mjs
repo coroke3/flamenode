@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, matchRoutes, useNavigate } from "react-router-dom";
 import { JSDOM } from "jsdom";
+import { AdminIntegrityResponseSchema } from "@flamenode/contracts";
 import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, getAdminDeepHealthCandidate, getAdminIntegrityCandidate, hasCompleteHealthResults, hasCompleteIntegrityResults } from "../.test-dist/apps/ops/src/api/adminDiagnostics.js";
 import { AdminHealth, AdminHealthView, AdminHealthCandidate } from "../.test-dist/apps/ops/src/routes/admin/AdminHealth.js";
 import { AdminSecurity, AdminSecurityView } from "../.test-dist/apps/ops/src/routes/admin/AdminSecurity.js";
@@ -2613,6 +2614,94 @@ const integrityCandidateRow = (id, count = 0, marker = "candidate-fixture") => {
     issues: Array.from({ length: samples }, (_, i) => ({ id: String(i), title: "issue", description: marker })) };
 };
 const integrityCandidateBase = () => integrityCandidateIds.slice(0, 29).map(id => integrityCandidateRow(id));
+// Detect the real shared contract, not a branch name or a locally copied schema.
+// A partially updated schema must fail this test rather than silently skip.
+function canonicalIntegrityContractReady() {
+  const catalog = { ran: false, results: [], checkIds: integrityCandidateIds };
+  const parsed = AdminIntegrityResponseSchema.safeParse(catalog);
+  const catalogReady = parsed.success &&
+    JSON.stringify(parsed.data.checkIds) === JSON.stringify(integrityCandidateIds);
+  const selected = AdminIntegrityResponseSchema.safeParse({
+    ran: true, results: [integrityCandidateRow(integrityCandidateIds[0])],
+  });
+  assert.equal(catalogReady, selected.success, "catalog and selected response must land together");
+  return catalogReady;
+}
+
+test("MIG-0736 U03b canonical shared contract gate and serial adapter integration", async t => {
+  const prefix = "/api/admin-read/ops/integrity";
+  const catalog = { ran: false, results: [], checkIds: integrityCandidateIds };
+  const firstPath = prefix + "?run=1";
+  const invalid = { status: "ok", data: { diagnosticError: "invalid_receipt" } };
+  const ready = canonicalIntegrityContractReady();
+  if (!ready) {
+    assert.equal(AdminIntegrityResponseSchema.safeParse({ ran: false, results: [] }).success, true);
+    const calls = [];
+    const result = await getAdminIntegrityCandidate(async path => {
+      calls.push(path);
+      return response(200, catalog);
+    }, AdminIntegrityResponseSchema);
+    assert.deepEqual(result, invalid);
+    assert.deepEqual(calls, [firstPath], "pre-gate catalog must not trigger a selected check");
+  }
+  await t.test("actual canonical selected-check receipts (requires MIG-0626)", async sub => {
+    if (!ready) {
+      sub.skip("MIG-0626 selected-check contract not yet installed; integration NOT RUN");
+      return;
+    }
+    const eventId = "event:日本語/a?b";
+    const eventHref = "/manage/events/" + encodeURIComponent(eventId);
+    const rows = integrityCandidateIds.map((id, index) => {
+      if (id === "events_invalid_visibility_status") {
+        const row = integrityCandidateRow(id, 1);
+        return [{ ...row, issues: [{ ...row.issues[0], id: eventId, adminHref: eventHref,
+          publicHref: "/events/" + encodeURIComponent(eventId) }] }];
+      }
+      return id.startsWith("staff_") && index % 2 === 0 ? []
+        : [integrityCandidateRow(id, id.startsWith("staff_") ? 1 : 0)];
+    });
+    const paths = [firstPath, ...integrityCandidateIds.map(id => prefix + "/" + encodeURIComponent(id))];
+    const collect = async (mutate = (_i, dto) => dto) => {
+      const calls = [];
+      const result = await getAdminIntegrityCandidate(async (path, init) => {
+        const index = calls.length;
+        calls.push(path);
+        assert.equal(path, paths[index]);
+        assert.equal(init.method, "GET");
+        assert.equal(init.cache, "no-store");
+        const dto = index === 0 ? catalog : { ran: true, results: rows[index - 1] };
+        return response(200, mutate(index, dto));
+      }, AdminIntegrityResponseSchema);
+      return { calls, result };
+    };
+    const complete = await collect();
+    assert.deepEqual(complete.calls, paths);
+    assert.deepEqual(complete.result, { status: "ok", data: { ran: true, results: rows.flat() } });
+    assert.equal(hasCompleteIntegrityResults(complete.result.data.results), true);
+    const dom = new JSDOM(render(h(AdminIntegrityCandidateView, {
+      data: complete.result, shouldRun: true, onRefresh() {},
+    }), "/admin/health/integrity?run=1"));
+    try {
+      const link = [...dom.window.document.querySelectorAll("article a")];
+      assert.equal(link.length, 1);
+      assert.equal(link[0].getAttribute("href"), eventHref);
+      assert.equal(link[0].textContent, "管理画面");
+    } finally { dom.window.close(); }
+
+    const eventStep = integrityCandidateIds.indexOf("events_invalid_visibility_status") + 1;
+    for (const bad of [
+      dto => ({ ...dto, checkIds: [] }),
+      dto => ({ ...dto, results: [{ ...dto.results[0], count: -1 }] }),
+      dto => ({ ...dto, results: [{ ...dto.results[0], issues: [{ ...dto.results[0].issues[0], adminHref: 123 }] }] }),
+      dto => ({ ...dto, results: [{ ...dto.results[0], id: "wrong" }] }),
+    ]) {
+      const rejected = await collect((index, dto) => index === eventStep ? bad(dto) : dto);
+      assert.deepEqual(rejected.result, invalid);
+      assert.deepEqual(rejected.calls, paths.slice(0, eventStep + 1));
+    }
+  });
+});
+
 test("MIG-0736 U03b complete integrity presentation requires the ordered base catalog and consistent optional rows", () => {
   const base = integrityCandidateBase();
   const staff = integrityCandidateIds.slice(29).map(id => integrityCandidateRow(id, 1));
@@ -2692,7 +2781,9 @@ test("MIG-0736 U03b staged integrity controller runs serially only on explicit a
   const path = "/admin/health/integrity";
   const prefix = "/api/admin-read/ops/integrity";
   const catalog = { ran: false, results: [], checkIds: integrityCandidateIds };
-  // Fixture schema only: the canonical future Zod schema is not on main yet.
+  // Exercise the default canonical schema as soon as MIG-0626 lands.
+  // Before that, keep the existing isolated mounted fixture coverage.
+  const canonicalReady = canonicalIntegrityContractReady();
   const schema = { safeParse(value) {
     return value && typeof value.ran === "boolean" && Array.isArray(value.results)
       ? { success: true, data: value } : { success: false };
@@ -2728,7 +2819,7 @@ test("MIG-0736 U03b staged integrity controller runs serially only on explicit a
     };
     function Harness() {
       navigate = useNavigate();
-      return h(AdminIntegrityCandidate, { schema, fetchFn });
+      return h(AdminIntegrityCandidate, canonicalReady ? { fetchFn } : { schema, fetchFn });
     }
     const go = async to => { await React.act(async () => { navigate(to); }); };
     const refresh = async () => {

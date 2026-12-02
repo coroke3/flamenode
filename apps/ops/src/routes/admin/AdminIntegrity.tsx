@@ -1,7 +1,7 @@
 /** MIG-0736 U02c: isolated integrity screen; backend parity/route mount waits for MIG-0626. */
 import * as React from "react";
 import { useSearchParams } from "react-router-dom";
-import type { AdminIntegrityResponse } from "@flamenode/contracts";
+import { AdminIntegrityResponseSchema, type AdminIntegrityResponse } from "@flamenode/contracts";
 import type { OpsFetch } from "../../api/read.js";
 import {
   getAdminIntegrity, getAdminIntegrityCandidate, hasCompleteIntegrityResults,
@@ -281,15 +281,19 @@ export function AdminIntegrityCandidateView({ data, shouldRun, onRefresh }: {
 }
 
 /**
- * MIG-0736 U03b staged controller. The merged canonical schema must be
- * supplied by its future route; no main-era schema substitution or mount.
+ * MIG-0736 U03b staged controller. Use the canonical shared schema by
+ * default; the current pre-run-only schema rejects a catalog before any
+ * selected check. The route remains unregistered until MIG-0626 acceptance.
+ * Schema injection is retained only for isolated pre-integration fixtures.
  * Explicit reruns use a new read key, hiding the preceding complete receipt
  * before the new collection starts, even if a transient request fails.
  */
-export function AdminIntegrityCandidate({ schema, fetchFn = fetch }: {
-  schema: IntegrityCandidateSchema<IntegrityPresentationRow>;
+export function AdminIntegrityCandidate({
+  schema = AdminIntegrityResponseSchema, fetchFn = fetch,
+}: {
+  schema?: IntegrityCandidateSchema<IntegrityPresentationRow>;
   fetchFn?: OpsFetch;
-}): React.ReactElement {
+} = {}): React.ReactElement {
   const [params] = useSearchParams();
   const [generation, setGeneration] = React.useState(0);
   const run = params.getAll("run");
