@@ -1100,3 +1100,35 @@ test("MIG-0731 U02: editor uses CURRENT save notice only for successful write re
     }
   }
 });
+
+
+test("MIG-0731 U02: detail/edit reads reject unsafe exact path IDs before transport", async () => {
+  const requests = [];
+  const api = createAdminUsersApi(async (path, init) => {
+    requests.push({ path, init });
+    return response(404, {});
+  });
+  const unsafe = [".", "..", "\u0000", "u\n1", "\u007f", "\ud800", "\udc00", "u\ud800"];
+  const safe = ["u1", "u/1", "u 1", "u\\1", "日本語😀", "%2e", "%2e%2e", "u?x#&", " u "];
+  for (const [method, suffix] of [["getUserDetail", ""], ["getUserEdit", "/edit"]]) {
+    const before = requests.length;
+    assert.deepEqual(await api[method](""), { status: "notFound" });
+    for (const id of unsafe) {
+      assert.deepEqual(await api[method](id), { status: "unavailable" });
+    }
+    assert.equal(requests.length, before, "unsafe IDs must not reach fetch");
+    for (const id of safe) {
+      const signal = new AbortController().signal;
+      const count = requests.length;
+      assert.deepEqual(await api[method](id, signal), { status: "notFound" });
+      assert.equal(requests.length, count + 1);
+      const { path, init } = requests[count];
+      assert.equal(path, "/api/admin-read/users/" + encodeURIComponent(id) + suffix);
+      assert.equal(new URL(path, "https://flamenode.invalid").pathname, path);
+      assert.equal(init.method, "GET");
+      assert.equal(init.credentials, "same-origin");
+      assert.equal(init.cache, "no-store");
+      assert.equal(init.signal, signal);
+    }
+  }
+});

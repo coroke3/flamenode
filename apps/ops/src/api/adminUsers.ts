@@ -96,13 +96,27 @@ function validUserDetail(data: AdminUserDetailResponse, id: string): boolean {
   return !!data.user.active_x_user_id || (data.likeCount === 0 && data.bookmarkCount === 0);
 }
 
+/** Keep a user ID in one URL path segment. Dot segments are normalized by
+ * browser URL resolution even when encodeURIComponent is used. Malformed
+ * UTF-16 must return an unavailable result, not reject the read promise.
+ * Match the existing guarded write ID admission without changing server IDs.
+ */
+function encodeUserReadId(id: string): string | null {
+  if (typeof id !== "string" || !id || id === "." || id === ".." ||
+      /[\u0000-\u001f\u007f]/.test(id)) return null;
+  try { return encodeURIComponent(id); }
+  catch { return null; }
+}
+
 /** A malformed or misplaced 200 response must never be rendered as a privileged user list. */
 export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(path, init)) {
   return {
     async getUserEdit(id: string, signal?: AbortSignal): Promise<OpsResult<AdminUserEditResponse>> {
       if (!id) return { status: "notFound" };
+      const encoded = encodeUserReadId(id);
+      if (encoded === null) return { status: "unavailable" };
       const result = await getJson<unknown>(fetchFn,
-        "/api/admin-read/users/" + encodeURIComponent(id) + "/edit", signal);
+        "/api/admin-read/users/" + encoded + "/edit", signal);
       if (result.status !== "ok") return result;
       const parsed = AdminUserEditResponseSchema.safeParse(result.data);
       if (!parsed.success || parsed.data.user.id !== id) return { status: "unavailable" };
@@ -116,8 +130,10 @@ export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(pa
     },
     async getUserDetail(id: string, signal?: AbortSignal): Promise<OpsResult<AdminUserDetailResponse>> {
       if (!id) return { status: "notFound" };
+      const encoded = encodeUserReadId(id);
+      if (encoded === null) return { status: "unavailable" };
       const result = await getJson<unknown>(fetchFn,
-        "/api/admin-read/users/" + encodeURIComponent(id), signal);
+        "/api/admin-read/users/" + encoded, signal);
       if (result.status !== "ok") return result;
       const parsed = AdminUserDetailResponseSchema.safeParse(result.data);
       return parsed.success && validUserDetail(parsed.data, id)
