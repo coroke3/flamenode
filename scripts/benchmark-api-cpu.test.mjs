@@ -6040,3 +6040,44 @@ test("MIG-0639 / MIG-0626 U06: combined-checkout actual bounded route recorder p
     }
   }
 });
+
+
+test("MIG-0639: raw JSON receipts reject same-size contradictory aggregates", () => {
+  const samples = [
+    { kind: "normal", cpuMs: 1, status: 200, unexpected: false, bytes: 10, d1: 0 },
+    { kind: "normal", cpuMs: 3, status: 200, unexpected: false, bytes: 20, d1: 2 },
+    { kind: "normal", cpuMs: NaN, status: 503, unexpected: true, bytes: -1, d1: null },
+    { kind: "limit", cpuMs: 2, status: 200, unexpected: false, bytes: 30, d1: 1 },
+    { kind: "cold", cpuMs: 40, status: 200, unexpected: false, bytes: 0, d1: 0 },
+  ];
+  const make = () => ({ id: "A", runtimeClass: "S2",
+    samples, agg: aggregate(samples, { runtimeClass: "S2", resolutionMs: 0.1 }) });
+  assert.doesNotThrow(() => createBenchmarkJsonReport({}, [make()]));
+  for (const mutate of [
+    r => { r.agg.kinds.normal.p50 += 1; },
+    r => { r.agg.kinds.normal.p95 += 1; },
+    r => { r.agg.kinds.normal.p99 += 1; },
+    r => { r.agg.kinds.normal.max += 1; },
+    r => { r.agg.kinds.normal.n += 1; r.agg.kinds.normal.invalidCpuSamples -= 1; },
+    r => { r.agg.kinds.normal.unexpectedStatus = 0; },
+    r => { r.agg.kinds.normal.meetsMinSamples = true; },
+    r => { r.agg.kinds.normal.maxBytes = 20; },
+    r => { r.agg.kinds.normal.maxD1Statements = 2; },
+    r => { r.agg.kinds.normal.maxBytesCoverage.completeSamples += 1; },
+    r => { r.agg.kinds.normal.maxD1StatementsCoverage.missingSamples -= 1; },
+    r => { r.agg.kinds.normal.maxBytesCoverage.invalidSamples = -1; },
+    r => { r.agg.kinds.limit.maxBytes = 29; },
+    r => { r.agg.kinds.cold.maxD1Statements = null; },
+    r => { r.agg.overallMax = r.agg.coldMax; },
+    r => { r.agg.coldMax = r.agg.overallMax; },
+    r => { r.samples = samples.map((sample, i) => i === 0 ? { ...sample, cpuMs: 2 } : sample); },
+    r => { r.samples = samples.map((sample, i) => i === 3 ? { ...sample, bytes: 31 } : sample); },
+  ]) {
+    const result = make();
+    mutate(result);
+    assert.throws(() => createBenchmarkJsonReport({}, [result]), /aggregate (receipt values|maxima) differ/);
+  }
+  const empty = { id: "STOPPED", runtimeClass: "S2", samples: [],
+    agg: aggregate([], { runtimeClass: "S2", resolutionMs: 0.1 }), notMeasuredReason: "STOP_BASELINE" };
+  assert.doesNotThrow(() => createBenchmarkJsonReport({}, [empty]));
+});

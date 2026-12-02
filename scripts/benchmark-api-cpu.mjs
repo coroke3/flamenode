@@ -610,6 +610,33 @@ export function createBenchmarkJsonReport(meta, results) {
         || (kind === "cold" && rows.length !== summary.coldStarts.length)) {
         throw new Error("benchmark JSON sample and aggregate receipt counts differ");
       }
+      // Recompute independently from the serialized tuple representation.
+      // Count agreement alone cannot prove the CPU distribution or maxima.
+      const stats = summarize(rows.map(row => row[0]));
+      const validCountMax = index => rows.length > 0 && rows.every(row => row[index] !== null)
+        ? rows.reduce((max, row) => Math.max(max, row[index]), 0) : null;
+      const matchesCountCoverage = (index, coverage) => coverage != null
+        && coverage.samples === rows.length
+        && coverage.completeSamples === rows.filter(row => row[index] !== null).length
+        && Number.isSafeInteger(coverage.missingSamples) && coverage.missingSamples >= 0
+        && Number.isSafeInteger(coverage.invalidSamples) && coverage.invalidSamples >= 0
+        && coverage.missingSamples + coverage.invalidSamples === rows.length - coverage.completeSamples;
+      if (Object.keys(stats).some(key => !Object.is(stats[key], summary[key]))
+        || summary.invalidCpuSamples !== rows.filter(row => row[0] === null).length
+        || summary.unexpectedStatus !== rows.filter(row => row[2]).length
+        || summary.meetsMinSamples !== (stats.n >= MIN_SAMPLES && summary.invalidCpuSamples === 0)
+        || !Object.is(summary.maxBytes, validCountMax(3))
+        || !Object.is(summary.maxD1Statements, validCountMax(4))
+        || !matchesCountCoverage(3, summary.maxBytesCoverage)
+        || !matchesCountCoverage(4, summary.maxD1StatementsCoverage)) {
+        throw new Error("benchmark JSON sample and aggregate receipt values differ");
+      }
+    }
+    const warmMaxima = [...byKind.keys()].filter(kind => kind !== "cold")
+      .map(kind => agg.kinds[kind].max).filter(max => max != null);
+    if (!Object.is(agg.overallMax, warmMaxima.length ? Math.max(...warmMaxima) : null)
+      || !Object.is(agg.coldMax, agg.kinds.cold.max)) {
+      throw new Error("benchmark JSON sample and aggregate maxima differ");
     }
     return { id, title, runtimeClass, agg, samplesByKind: Object.fromEntries(byKind),
       ...(notMeasuredReason ? { notMeasuredReason } : {}) };
