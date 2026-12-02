@@ -444,7 +444,7 @@ test("U02: synthetic responder answers only bounded fixed bodies for allow-liste
     "https://api.github.com/x"]) assert.equal(respond(new URL(url), {}), null, url);
 });
 
-async function loadJobWrapper() {
+async function loadJobWrapper({ clearResult = () => ({ success: true }), batchResult = list => list.map(() => ({ success: true })) } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fn-bg-jobs-test-"));
   fs.mkdirSync(path.join(dir, "workers", "stub"), { recursive: true });
   fs.writeFileSync(path.join(dir, "entry.mjs"), "export default { async scheduled() {}, async queue() {} };");
@@ -460,10 +460,15 @@ async function loadJobWrapper() {
   const calls = [];
   const original = globalThis.fetch;
   globalThis.fetch = async (...a) => { calls.push(a); throw Error("real fetch reached"); };
-  const stmts = [];
+  const stmts = [], clears = [];
   const db = {
-    prepare: q => ({ q, bind(...b) { return { q, b, run: async () => ({}) }; }, run: async () => ({}) }),
-    batch: async list => { stmts.push(list.map(s => s.q)); return []; },
+    prepare: q => ({ q, bind(...b) { return { q, b, run: async () => ({ success: true }) }; },
+      run: async () => {
+        if (!q.startsWith("DELETE FROM ")) return { success: true };
+        clears.push(q);
+        return clearResult(q);
+      } }),
+    batch: async list => { stmts.push(list.map(s => s.q)); return batchResult(list, stmts.length); },
   };
   const env = { DB: db, KV: { delete: async () => {}, put: async () => {} }, R2: {} };
   const mod = await import(pathToFileURL(path.join(dir, "wrapper.mjs")).href + "?t=" + Math.random());
@@ -471,7 +476,7 @@ async function loadJobWrapper() {
     const res = await mod.default.fetch(new Request("http://127.0.0.1" + p, { method: "POST", ...init }), env, {});
     return { status: res.status, text: await res.text() };
   };
-  return { call, calls, stmts, restore: () => { globalThis.fetch = original; fs.rmSync(dir, { recursive: true, force: true }); } };
+  return { call, calls, stmts, clears, restore: () => { globalThis.fetch = original; fs.rmSync(dir, { recursive: true, force: true }); } };
 }
 
 test("U02: named-job route lets only allow-listed synthetic hosts through, and only while a job runs", async () => {
@@ -503,6 +508,45 @@ test("U02: seed route clears tables one by one and seeds in bounded batches", as
     assert.equal(r.status, 200, r.text);
     assert.deepEqual(w.stmts.map(b => b.length), [40, 5], "at most 40 statements per D1 batch");
     assert.equal(w.stmts[0][0], "INSERT INTO t VALUES (?)");
+  } finally { w.restore(); }
+});
+
+test("MIG-0610: normal seed rejects unsuccessful or incomplete D1 receipts before measurement", async () => {
+  const good = list => list.map(() => ({ success: true }));
+  const sql = Array.from({ length: 45 }, (_, i) => ["INSERT INTO t VALUES (?)", i]);
+  const spec = { body: JSON.stringify({ clearTables: ["a", "b"], sql }) };
+  const cases = [
+    ["clear false", { clearResult: () => ({ success: false }) }, 1, 0],
+    ["clear absent", { clearResult: () => undefined }, 1, 0],
+    ["clear nonboolean", { clearResult: () => ({ success: "true" }) }, 1, 0],
+    ["clear rejection", { clearResult: () => { throw Error("clear failure"); } }, 1, 0],
+    ["batch absent", { batchResult: () => null }, 2, 1],
+    ["batch empty", { batchResult: () => [] }, 2, 1],
+    ["batch short", { batchResult: list => good(list).slice(1) }, 2, 1],
+    ["batch long", { batchResult: list => [...good(list), { success: true }] }, 2, 1],
+    ["batch failed", { batchResult: list => [{ success: false }, ...good(list).slice(1)] }, 2, 1],
+    ["batch sparse", { batchResult: list => { const r = good(list); delete r[0]; return r; } }, 2, 1],
+    ["batch nonboolean", { batchResult: list => [{ success: 1 }, ...good(list).slice(1)] }, 2, 1],
+    ["batch rejection", { batchResult: () => { throw Error("batch failure"); } }, 2, 1],
+    ["second batch failed", { batchResult: (list, n) => n === 2 ? [{ success: false }, ...good(list).slice(1)] : good(list) }, 2, 2],
+  ];
+  for (const [label, options, deletes, batches] of cases) {
+    const w = await loadJobWrapper(options);
+    try {
+      const r = await w.call("/__bench/seed", spec);
+      assert.equal(r.status, 500, label);
+      assert.equal(JSON.parse(r.text).reason, "seed_failed", label);
+      assert.equal(w.clears.length, deletes, label);
+      assert.equal(w.stmts.length, batches, label);
+    } finally { w.restore(); }
+  }
+  const w = await loadJobWrapper();
+  try {
+    const r = await w.call("/__bench/seed", spec);
+    assert.equal(r.status, 200);
+    assert.deepEqual(JSON.parse(r.text), { ok: true });
+    assert.equal(w.clears.length, 2);
+    assert.deepEqual(w.stmts.map(b => b.length), [40, 5]);
   } finally { w.restore(); }
 });
 
