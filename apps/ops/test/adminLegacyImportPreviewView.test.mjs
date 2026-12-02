@@ -3,7 +3,7 @@ import { test } from "node:test";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { JSDOM } from "jsdom";
-import { AdminLegacyImportPreviewView } from "../.test-dist/apps/ops/src/routes/admin/AdminLegacyImportPreviewView.js";
+import { AdminLegacyImportPreviewView, compatibleLegacyImportProgress } from "../.test-dist/apps/ops/src/routes/admin/AdminLegacyImportPreviewView.js";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   url: "https://flamenode.test/admin/import",
@@ -925,4 +925,90 @@ test("MIG-0737 U02: incremental selection shares estimate cap and retires stale 
     assert.deepEqual([reads, secondReads, oversizedReads], [2, 1, 0]);
     assert.equal((ui.host.textContent.match(/推定 1 行/g) ?? []).length, 2);
   } finally { await ui.cleanup(); }
+});
+
+
+test("MIG-0737 U02: fixed-plan progress cannot regress or change its stage/index projection", () => {
+  const previous = {stage:"events",index:1,completed:4,total:9};
+  const cases = [
+    [previous,true],
+    [{...previous,index:2,completed:5},true],
+    [{...previous,index:3,completed:6},true],
+    [{...previous,index:0,completed:3},false],
+    [{...previous,index:1,completed:5},false],
+    [{...previous,index:2,completed:4},false],
+    [{...previous,total:10},false],
+    [{...previous,stage:"softwares",index:1,completed:5},false],
+    [{...previous,stage:"custom_questions",index:0,completed:5},true],
+    [{...previous,stage:"custom_questions",index:1,completed:5},false],
+    [{...previous,stage:"videos",index:0,completed:5},false],
+    [{...previous,stage:"videos",index:0,completed:6},true],
+    [{...previous,stage:"complete",index:0,completed:9},true],
+  ];
+  for(const [next,accepted] of cases) assert.equal(compatibleLegacyImportProgress(previous,next),accepted,JSON.stringify(next));
+});
+
+test("MIG-0737 U02: contradictory continuation or recovery receipt cannot renew apply or replace last confirmed progress", async () => {
+  const prior = {stage:"events",index:1,completed:4,total:9};
+  const candidates = [
+    [200,{...step,progress:{...prior,total:10}}],
+    [200,{...step,progress:{...prior,index:0,completed:3}}],
+    [200,{...step,progress:{...prior,index:2,completed:4}}],
+    [200,{...step,progress:{...prior,stage:"videos",index:0,completed:5}}],
+    [200,{...step,continuation_required:false,result:{complete:true},
+      progress:{stage:"complete",index:0,completed:10,total:10}}],
+    [409,{...committedPending,progress:{...prior,stage:"softwares",index:1,completed:5}}],
+    [503,{...committedPending,progress:{...prior,stage:"custom_questions",index:1,completed:5}}],
+  ];
+  for(const [status,payload] of candidates){
+    const requests=[];
+    const fetchFn=async(_path,init)=>{
+      requests.push(init.body.get("mode"));
+      if(requests.length===1)return reply(200,preview());
+      if(requests.length===2)return reply(200,{...step,progress:prior,expires_at:expires()});
+      if(requests.length===3)return reply(status,payload);
+      throw Error("unexpected repeat");
+    };
+    const ui=await mount({fetchFn,allowApply:true,confirmApply:()=>true});
+    try{
+      await chooseFiles(ui,[file]);
+      await click(ui,"サーバーでプレビュー");
+      await click(ui,"確認して1ステップ反映");
+      assert.match(ui.host.textContent,/反映進捗: 4\/9/);
+      await click(ui,"続きの1ステップを承認して実行");
+      assert.match(ui.host.textContent,/前回確認済みの進捗と一致しません/);
+      assert.match(ui.host.textContent,/反映進捗: 4\/9/);
+      assert.doesNotMatch(ui.host.textContent,/ステップ保存済み（進捗復旧中）|反映処理が終了/);
+      assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,true);
+      await React.act(async()=>ui.host.querySelector("[data-legacy-apply]").click());
+      await flush();
+      assert.deepEqual(requests,["preview","apply","apply"]);
+    }finally{await ui.cleanup();}
+  }
+});
+
+test("MIG-0737 U02: coherent replay and forward multi-stage cursor keep the existing explicit continuation policy", async () => {
+  const prior={stage:"events",index:1,completed:4,total:9};
+  const next={stage:"videos",index:0,completed:6,total:9};
+  const requests=[];
+  const receipts=[prior,prior,next];
+  const fetchFn=async(_path,init)=>{
+    const mode=init.body.get("mode");
+    requests.push(mode);
+    return mode==="preview"?reply(200,preview()):reply(200,{...step,
+      progress:receipts.shift(),expires_at:expires()});
+  };
+  const ui=await mount({fetchFn,allowApply:true,confirmApply:()=>true});
+  try{
+    await chooseFiles(ui,[file]);
+    await click(ui,"サーバーでプレビュー");
+    await click(ui,"確認して1ステップ反映");
+    await click(ui,"続きの1ステップを承認して実行");
+    assert.match(ui.host.textContent,/反映進捗: 4\/9/);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,false);
+    await click(ui,"続きの1ステップを承認して実行");
+    assert.match(ui.host.textContent,/反映進捗: 6\/9/);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,false);
+    assert.deepEqual(requests,["preview","apply","apply","apply"]);
+  }finally{await ui.cleanup();}
 });

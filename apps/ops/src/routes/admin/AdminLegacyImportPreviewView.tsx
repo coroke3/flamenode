@@ -11,6 +11,26 @@ import {
   type LegacyImportStep,
 } from "../../api/adminLegacyImport.js";
 
+type ImportProgress = NonNullable<LegacyImportStep["progress"]>;
+const IMPORT_STAGE_ORDER: readonly string[] = [
+  "system_user", "x_users", "softwares", "events", "custom_questions", "videos", "complete",
+];
+
+/** RH-002 projects progress over the same fixed plan: each stage has at least
+ * one step, and completed is the sum of prior stage sizes plus current index.
+ * An equal receipt may be a replay, and a different authorized session may
+ * advance several steps. Do not require exactly one increment. */
+export function compatibleLegacyImportProgress(previous: ImportProgress, next: ImportProgress): boolean {
+  const from = IMPORT_STAGE_ORDER.indexOf(previous.stage);
+  const to = IMPORT_STAGE_ORDER.indexOf(next.stage);
+  if (from < 0 || to < from || next.total !== previous.total ||
+      next.completed < previous.completed) return false;
+  const advanced = next.completed - previous.completed;
+  return to === from
+    ? next.index - previous.index === advanced
+    : advanced >= to - from + next.index;
+}
+
 type FileRange = { start: string; end: string };
 
 type FieldCandidate = NonNullable<LegacyImportPreview["video_custom_field_candidates"]>[number];
@@ -529,6 +549,17 @@ export function AdminLegacyImportPreviewView({
         Math.floor(Date.now() / 1000), signalController.signal);
       if (id !== generation.current || signalController.signal.aborted ||
           activeFetch.current !== fetchFn) return;
+      // The previous accepted progress belongs to the same preview plan.
+      // A shape-valid response can still contradict that plan's fixed total
+      // or move its cursor backwards. Keep the last confirmed display, and
+      // never restore the credential or record a completed chunk from it.
+      const nextProgress = result.status === "ok" ? result.data.progress
+        : result.status === "committedProgressPending" ? result.progress : undefined;
+      if (progress && nextProgress &&
+          !compatibleLegacyImportProgress(progress, nextProgress)) {
+        setMessage("反映結果を確認できません。前回確認済みの進捗と一致しません。自動再送は行いません。操作前にサーバー状態を確認してください。");
+        return;
+      }
       if (result.status === "committedProgressPending") {
         setApplyStatus(result);
         setMessage("このステップは保存済み。進捗復旧中。保存済みの処理は再送しません。サーバーの進捗復旧を確認してから続行してください。");
