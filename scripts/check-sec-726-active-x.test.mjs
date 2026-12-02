@@ -145,11 +145,22 @@ test("SEC-726 local preflight fails closed for no path, missing file or missing 
 test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and aggregate-only output", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sec726-remote;quoted-"));
   const capture = path.join(dir, "args.json");
+  const cwd = path.join(dir, "foreign-cwd");
+  const fixtureScript = path.join(dir, "scripts/check-sec-726-active-x.mjs");
+  const foreignCapture = path.join(cwd, "unexpected-cli");
   try {
+    // A disposable checkout holds exact copies of the reviewed runner, helper
+    // and query. Only that checkout may supply the fake Wrangler dependency.
     fs.mkdirSync(path.join(dir, "scripts/sql"), { recursive: true });
-    // A poisoned working-directory SQL must not replace the reviewed script-local query.
-    fs.writeFileSync(path.join(dir, "scripts/sql/check-sec-726-active-x.sql"),
-      'DELETE FROM "user";\n');
+    fs.copyFileSync(SCRIPT, fixtureScript);
+    fs.copyFileSync(path.join(ROOT, "scripts/remote-d1-utils.mjs"), path.join(dir, "scripts/remote-d1-utils.mjs"));
+    fs.copyFileSync(SQL_PATH, path.join(dir, "scripts/sql/check-sec-726-active-x.sql"));
+    fs.mkdirSync(path.join(cwd, "scripts/sql"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "scripts/sql/check-sec-726-active-x.sql"), 'DELETE FROM "user";\n');
+    fs.mkdirSync(path.join(cwd, "node_modules/wrangler/bin"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "node_modules/wrangler/bin/wrangler.js"),
+      'require("node:fs").writeFileSync(' + JSON.stringify(foreignCapture) + ', "executed"); process.exit(9);');
+    fs.writeFileSync(path.join(cwd, "wrangler.toml"), 'database_id = "99999999-9999-4999-8999-999999999999"\n');
     fs.mkdirSync(path.join(dir, "node_modules/wrangler/bin"), { recursive: true });
     fs.writeFileSync(path.join(dir, "node_modules/wrangler/bin/wrangler.js"), [
       'const fs = require("node:fs");',
@@ -169,10 +180,11 @@ test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and a
       NODE_NO_WARNINGS: "1",
       FLAMENODE_D1_DATABASE_ID: "11111111-1111-4111-8111-111111111111", CLOUDFLARE_D1_DATABASE_ID: "",
     };
-    const result = spawnSync(process.execPath, [SCRIPT, "--remote"], {
-      cwd: dir, env, encoding: "utf8",
+    const result = spawnSync(process.execPath, [fixtureScript, "--remote"], {
+      cwd, env, encoding: "utf8",
     });
     assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.existsSync(foreignCapture), false, "foreign-cwd Wrangler must never execute");
     assert.match(result.stdout, /unsafe_selected_legacy_ids=0/);
     const args = JSON.parse(fs.readFileSync(capture, "utf8"));
     assert.deepEqual(args.slice(0, 6),
@@ -180,15 +192,15 @@ test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and a
     assert.match(args[6], /^SELECT COUNT\(\*\) AS unsafe_selected_legacy_ids/);
     assert.doesNotMatch(args[6], /\b(?:UPDATE|DELETE|INSERT|DROP|ALTER|PRAGMA)\b/i);
     // Malformed aggregate output ("  ") must not silently coerce to zero.
-    const malformed = spawnSync(process.execPath, [SCRIPT, "--remote"], {
-      cwd: dir, env: { ...env, SEC726_MALFORMED: "1" }, encoding: "utf8",
+    const malformed = spawnSync(process.execPath, [fixtureScript, "--remote"], {
+      cwd, env: { ...env, SEC726_MALFORMED: "1" }, encoding: "utf8",
     });
     assert.equal(malformed.status, 2);
     assert.match(malformed.stderr, /BLOCKED/);
     assert.doesNotMatch(malformed.stdout, /unsafe_selected_legacy_ids=0/);
     for (const mode of ["nonzero", "malformed-json"]) {
-      const failed = spawnSync(process.execPath, [SCRIPT, "--remote"], {
-        cwd: dir, env: { ...env, SEC726_PROVIDER_CASE: mode }, encoding: "utf8",
+      const failed = spawnSync(process.execPath, [fixtureScript, "--remote"], {
+        cwd, env: { ...env, SEC726_PROVIDER_CASE: mode }, encoding: "utf8",
       });
       assert.equal(failed.status, 2, mode);
       assert.equal(failed.stdout, "", mode);
@@ -196,8 +208,8 @@ test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and a
         "[check:sec-726-active-x] BLOCKED: unable to verify selected identity safety.\n", mode);
       assert.doesNotMatch(failed.stdout + failed.stderr, /PRIVATE_|selected_identity/, mode);
     }
-    const noisySuccess = spawnSync(process.execPath, [SCRIPT, "--remote"], {
-      cwd: dir, env: { ...env, SEC726_PROVIDER_CASE: "success-stderr" }, encoding: "utf8",
+    const noisySuccess = spawnSync(process.execPath, [fixtureScript, "--remote"], {
+      cwd, env: { ...env, SEC726_PROVIDER_CASE: "success-stderr" }, encoding: "utf8",
     });
     assert.equal(noisySuccess.status, 0);
     assert.equal(noisySuccess.stdout, result.stdout, "successful aggregate output stays unchanged");
@@ -221,8 +233,8 @@ test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and a
       [{ success: true, results: [{ "Total queries executed": 1 }, aggregate(0)] }],
     ];
     for (const response of invalidReceipts) {
-      const failed = spawnSync(process.execPath, [SCRIPT, "--remote"], {
-        cwd: dir, env: { ...env, SEC726_RECEIPT_JSON: JSON.stringify(response) }, encoding: "utf8",
+      const failed = spawnSync(process.execPath, [fixtureScript, "--remote"], {
+        cwd, env: { ...env, SEC726_RECEIPT_JSON: JSON.stringify(response) }, encoding: "utf8",
       });
       assert.equal(failed.status, 2);
       assert.equal(failed.stdout, "");
@@ -235,8 +247,8 @@ test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and a
       [[receipt("7")], 1], [[receipt(0, { errors: [] })], 0],
       [[receipt(0, { error: null })], 0],
     ]) {
-      const result = spawnSync(process.execPath, [SCRIPT, "--remote"], {
-        cwd: dir, env: { ...env, SEC726_RECEIPT_JSON: JSON.stringify(response) }, encoding: "utf8",
+      const result = spawnSync(process.execPath, [fixtureScript, "--remote"], {
+        cwd, env: { ...env, SEC726_RECEIPT_JSON: JSON.stringify(response) }, encoding: "utf8",
       });
       assert.equal(result.status, expected);
       assert.match(result.stdout, /unsafe_selected_legacy_ids=/);
@@ -261,8 +273,8 @@ test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and a
     ]) {
       fs.rmSync(capture, { force: true });
       fs.writeFileSync(path.join(dir, "wrangler.toml"), config);
-      const noTarget = spawnSync(process.execPath, [SCRIPT, "--remote"], {
-        cwd: dir, env: { ...env, FLAMENODE_D1_DATABASE_ID: primary, CLOUDFLARE_D1_DATABASE_ID: fallback }, encoding: "utf8",
+      const noTarget = spawnSync(process.execPath, [fixtureScript, "--remote"], {
+        cwd, env: { ...env, FLAMENODE_D1_DATABASE_ID: primary, CLOUDFLARE_D1_DATABASE_ID: fallback }, encoding: "utf8",
       });
       assert.equal(noTarget.status, 2, label);
       assert.equal(noTarget.stdout, "", label);
@@ -276,12 +288,13 @@ test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and a
       [id, "22222222-2222-4222-8222-222222222222", id],
     ]) {
       fs.rmSync(capture, { force: true });
-      const selected = spawnSync(process.execPath, [SCRIPT, "--remote"], {
-        cwd: dir, env: { ...env, FLAMENODE_D1_DATABASE_ID: primary, CLOUDFLARE_D1_DATABASE_ID: fallback }, encoding: "utf8",
+      const selected = spawnSync(process.execPath, [fixtureScript, "--remote"], {
+        cwd, env: { ...env, FLAMENODE_D1_DATABASE_ID: primary, CLOUDFLARE_D1_DATABASE_ID: fallback }, encoding: "utf8",
       });
       assert.equal(selected.status, 0, selected.stderr);
       assert.equal(JSON.parse(fs.readFileSync(capture, "utf8"))[2], expected);
     }
+    assert.equal(fs.existsSync(foreignCapture), false, "all remote cases used the fixture checkout");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

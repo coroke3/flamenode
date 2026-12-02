@@ -23,7 +23,9 @@ import {
 } from "./remote-d1-utils.mjs";
 
 const SCRIPT = "check:sec-726-active-x";
-const ROOT = process.cwd();
+// Anchor both the Wrangler executable/config and SQL to the same reviewed
+// checkout. An unrelated invocation cwd must not select a different CLI.
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
 // SQL source is anchored to this reviewed file, never to an untrusted cwd.
 const SQL_PATH = fileURLToPath(new URL("./sql/check-sec-726-active-x.sql", import.meta.url));
 
