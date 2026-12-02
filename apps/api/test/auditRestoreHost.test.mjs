@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createAuditRestoreHost } from "../src/visibility/auditRestoreHost.ts";
-import { upsertBlockedEntityInManifest } from "@flamenode/server-core/visibility/manifestCore";
+import { PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES, upsertBlockedEntityInManifest } from "@flamenode/server-core/visibility/manifestCore";
 import { RANDOM_VIDEO_POOL_OBJECT_KEY } from "@flamenode/server-core/publicData/randomVideoPoolCore";
 import { YOUTUBE_RELATED_BLOCKLIST_OBJECT_KEY } from "@flamenode/server-core/publicData/staticYoutubeRelatedBlocklistCore";
 
@@ -613,6 +613,115 @@ test("U01 CAS read port rejects malformed existing-object receipts before body c
     });
     assert.equal(texts, 0);
   }
+});
+
+test("U01 CAS read snapshots size once and rejects invalid size before text", async () => {
+  const manifest = { schema_version: 1, revision: 2, generated_at: 1, entities: [] };
+  const encoded = JSON.stringify(manifest);
+  const max = PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES;
+  const secret = "PRIVATE_SIZE_METADATA_0662";
+  const malformedSizes = [null, NaN, Infinity, -Infinity, -1, 0.5, max + 1,
+    Number.MAX_SAFE_INTEGER + 1, String(max), false, [], {}];
+  for (const mode of ["direct", "create", "update"]) {
+    for (const size of malformedSizes) {
+      let gets = 0, puts = 0, reads = 0, cancels = 0, sizeReads = 0, mutations = 0;
+      const current = host({ BUCKET: {
+        get: async () => {
+          gets++;
+          return {
+            etag: "existing",
+            get size() { sizeReads++; return size; },
+            text: async () => { reads++; return encoded; },
+            body: { cancel: async () => { cancels++; } },
+          };
+        },
+        put: async () => { puts++; return null; },
+      } });
+      const run = mode === "direct" ? () => current.manifest.read()
+        : () => current.manifest.write(manifest, {
+          ifMatchEtag: mode === "create" ? null : "stale",
+          mutateOnConflict: latest => { mutations++; return latest; },
+        });
+      await assert.rejects(run, { message: "public_visibility_manifest_too_large" });
+      assert.equal(gets, mode === "direct" ? 1 : 3);
+      assert.equal(sizeReads, gets);
+      assert.equal(cancels, gets);
+      assert.equal(reads, 0);
+      assert.equal(puts, mode === "direct" ? 0 : 3);
+      assert.equal(mutations, 0);
+    }
+  }
+  for (const size of [undefined, Buffer.byteLength(encoded), max]) {
+    let sizeReads = 0, texts = 0;
+    const object = Object.create({ get size() {
+      return ++sizeReads === 1 ? size : max + 1;
+    } });
+    object.etag = "stable";
+    object.text = async function () { assert.equal(this, object); texts++; return encoded; };
+    assert.deepEqual(await host({ BUCKET: { get: async () => object } }).manifest.read(),
+      { manifest, etag: "stable" });
+    assert.equal(sizeReads, 1);
+    assert.equal(texts, 1);
+  }
+  let texts = 0, cancels = 0;
+  const broken = {
+    etag: "existing",
+    get size() { throw Error(secret); },
+    text: async () => { texts++; return encoded; },
+    body: { cancel: async () => { cancels++; throw Error(secret); } },
+  };
+  await assert.rejects(host({ BUCKET: { get: async () => broken } }).manifest.read(), error => {
+    assert.equal(error.message, "public_visibility_manifest_read_failed");
+    assert.doesNotMatch(String(error.stack), new RegExp(secret));
+    assert.equal(error.cause, undefined);
+    return true;
+  });
+  assert.equal(texts, 0);
+  assert.equal(cancels, 1);
+  // JSON.parse otherwise coerces a non-string provider return into text.
+  for (const size of [undefined, Buffer.byteLength(encoded)]) {
+    let coerced = 0, read = 0;
+    const malformed = {
+      etag: "existing", size,
+      text: async () => {
+        read++;
+        return { toString() { coerced++; return encoded; } };
+      },
+    };
+    await assert.rejects(host({ BUCKET: { get: async () => malformed } }).manifest.read(),
+      { message: "public_visibility_manifest_malformed" });
+    assert.equal(read, 1);
+    assert.equal(coerced, 0);
+  }
+});
+
+test("U01 CAS PUT acknowledgement reads a native-like ETag exactly once", async () => {
+  const manifest = { schema_version: 1, revision: 0, generated_at: 1, entities: [] };
+  for (const condition of [null, "before", undefined]) {
+    let reads = 0, puts = 0;
+    const object = Object.create({ get etag() {
+      if (++reads !== 1) throw Error("PRIVATE_ACK_SECOND_READ");
+      return "after";
+    } });
+    const current = host({ BUCKET: { put: async () => { puts++; return object; } } });
+    await current.manifest.write(manifest, condition === undefined ? {} : { ifMatchEtag: condition });
+    assert.equal(reads, 1);
+    assert.equal(puts, 1);
+  }
+  // A blank first ETag cannot become success by returning a valid second value.
+  let reads = 0, puts = 0;
+  const current = host({ BUCKET: { put: async () => {
+    puts++;
+    let perReceipt = 0;
+    return Object.create({ get etag() {
+      reads++;
+      return ++perReceipt === 1 ? "" : "unsafe";
+    } });
+  } } });
+  await assert.rejects(current.manifest.write(manifest, { ifMatchEtag: "before" }),
+    { message: "public_visibility_manifest_put_failed" });
+  assert.equal(puts, 3);
+  assert.equal(reads, 3);
 });
 
 test("U01 CAS rejects malformed R2 PUT success receipts without reporting a committed fence", async () => {

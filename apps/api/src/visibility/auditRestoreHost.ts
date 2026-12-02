@@ -19,6 +19,7 @@ import {
 } from "@flamenode/server-core/publicData/eventDetailCore";
 import {
   emptyPublicVisibilityBlockedEntitiesManifest,
+  PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES,
   resolvePublicVisibilityGuardMode,
 } from "@flamenode/server-core/visibility/manifestCore";
 import {
@@ -81,11 +82,25 @@ function auditManifestReadPort(bucket: R2Bucket) {
         if (typeof etag !== "string" || etag.trim().length === 0) {
           throw new Error("public_visibility_manifest_precondition_failed");
         }
+        // The shared reader checks size several times. Bind those checks
+        // to one native metadata receipt, not a changing accessor. Only
+        // missing size retains the legacy adapter's post-read byte check.
+        const size = object.size;
+        if (size !== undefined &&
+            (!Number.isSafeInteger(size) || size < 0 || size > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES)) {
+          throw new Error("public_visibility_manifest_too_large");
+        }
         return {
           etag,
-          get size() { return object.size; },
+          size,
           get body() { return object.body; },
-          text: () => object.text(),
+          text: async () => {
+            const text = await object.text();
+            if (typeof text !== "string") {
+              throw new Error("public_visibility_manifest_malformed");
+            }
+            return text;
+          },
         };
       } catch (error) {
         // Preserve the original fixed/sanitized error even if a malformed
@@ -95,6 +110,20 @@ function auditManifestReadPort(bucket: R2Bucket) {
       }
     },
   };
+}
+
+// Capture the acknowledgement ETag once, just like the GET port. The
+// shared loop needs only success/null, never a second provider property read.
+function validateAuditManifestPutReceipt(receipt: R2Object | null): R2Object | null {
+  if (receipt === null) return null;
+  if (typeof receipt !== "object" || Array.isArray(receipt)) {
+    throw new Error("public_visibility_manifest_put_failed");
+  }
+  const etag = receipt.etag;
+  if (typeof etag !== "string" || etag.trim().length === 0) {
+    throw new Error("public_visibility_manifest_put_failed");
+  }
+  return receipt;
 }
 
 // Matches CURRENT nextVideoPublicCacheKeyHost. Shared producer keys are
@@ -202,13 +231,7 @@ export function createAuditRestoreHost(c: Context<AppEnv>): AuditRestoreHost {
                 // lost conditional write. The shared helper treats every
                 // non-null result as success; malformed adapter receipts must
                 // not accidentally authorize continuation into the D1 phase.
-                if (receipt === null) return null;
-                if (typeof receipt !== "object" || receipt === undefined ||
-                    Array.isArray(receipt) || typeof receipt.etag !== "string" ||
-                    receipt.etag.trim().length === 0) {
-                  throw new Error("public_visibility_manifest_put_failed");
-                }
-                return receipt;
+                return validateAuditManifestPutReceipt(receipt);
               },
             },
             manifest,
