@@ -117,6 +117,41 @@ test("MIG-0725 U01: write failures fail closed, no arbitrary redirects accepted"
   assert.equal(new URLSearchParams(playlistResultHref("a/b", "saved", tooLong).split("?")[1]).get("error").length, 500);
 });
 
+test("MIG-0725 U01: canonical 400/409/413 playlist denials retain CURRENT error query", async () => {
+  const form = new FormData();
+  for (const [action, invoke, success] of [
+    ["saved", fetchFn => saveManagePlaylist(fetchFn, "event-a", form), { ok: true, saved: true }],
+    ["queued", fetchFn => queueManagePlaylist(fetchFn, "event-a"), { ok: true, queued: true }],
+  ]) {
+    for (const [status, message] of [
+      [400, "YouTube再生リストのURLまたはIDが正しくありません。"],
+      [409, "再生リスト同期が実行中です。完了後にもう一度お試しください。"],
+      [413, "入力が大きすぎます。"],
+    ]) {
+      const result = await invoke(async () => response(status, { ok: false, message }));
+      assert.deepEqual(result, { status: "error", message });
+      const query = new URLSearchParams(playlistResultHref("event-a", action, result).split("?")[1]);
+      assert.equal(query.get("error"), message);
+      assert.equal(query.has(action), false);
+      assert.deepEqual(await invoke(async () => response(status, success)), { status: "unavailable" });
+      assert.deepEqual(await invoke(async () => response(status, { ok: false })), { status: "unavailable" });
+      assert.deepEqual(await invoke(async () => new Response("invalid json", { status })), { status: "unavailable" });
+      assert.deepEqual(await invoke(async () => response(status, { ok: false, message: "x".repeat(600) })),
+        { status: "error", message: "x".repeat(500) });
+    }
+    for (const status of [408, 429, 500, 503]) {
+      let reads = 0;
+      assert.deepEqual(await invoke(async () => ({
+        status, redirected: false, json: async () => { reads++; return { ok: false, message: "unknown" }; },
+      })), { status: "unavailable" });
+      assert.equal(reads, 0);
+    }
+    assert.deepEqual(await invoke(async () => ({
+      status: 409, redirected: true, json: async () => { throw new Error("must not read"); },
+    })), { status: "unavailable" });
+  }
+});
+
 test("MIG-0725 U01: POST sync only requires an event and returns queued=1", async () => {
   let request;
   const queued = await queueManagePlaylist(async (path, init) => {

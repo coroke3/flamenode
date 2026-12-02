@@ -6,7 +6,7 @@ import {
 } from "@flamenode/contracts";
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
 
-/** MIG-0725 U01: provisional endpoints until MIG-0655 is integrated. */
+/** MIG-0725 U01: playlist endpoints and result schemas from merged MIG-0655. */
 export const playlistPagePath = (eventId: string): string =>
   "/manage/events/" + encodeURIComponent(eventId) + "/youtube-playlist";
 
@@ -64,7 +64,10 @@ async function sendPlaylistWrite(
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 403) return { status: "forbidden" };
     if (response.status === 404) return { status: "notFound" };
-    if (response.status !== 200) return { status: "unavailable" };
+    // MIG-0655 reports input/lease/conflict denials using the canonical error DTO.
+    // Do not infer success from a non-200 receipt or parse unknown outcomes (e.g. 408/5xx).
+    const explicitDenial = response.status === 400 || response.status === 409 || response.status === 413;
+    if (response.status !== 200 && !explicitDenial) return { status: "unavailable" };
     const payload: unknown = await response.json();
     if (signal?.aborted) return { status: "unavailable" };
     const parsed = method === "PUT"
@@ -74,6 +77,7 @@ async function sendPlaylistWrite(
     if (!parsed.data.ok) {
       return { status: "error", message: parsed.data.message.slice(0, 500) };
     }
+    if (explicitDenial) return { status: "unavailable" };
     return { status: "success" };
   } catch {
     return { status: "unavailable" };
