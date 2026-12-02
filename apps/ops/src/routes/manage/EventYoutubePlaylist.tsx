@@ -56,19 +56,20 @@ function formatTime(unix: number | null | undefined): string {
 }
 
 /** U01 presentation stays unmounted until MIG-0719 shell and MIG-0655 write APIs land. */
-export function EventYoutubePlaylistBody({ data, search, onSave, onQueue, busy = false }: {
+export function EventYoutubePlaylistBody({ data, search, onSave, onQueue, busy = false, writeUncertain = false }: {
   data: ManagePlaylistResponse;
   search: URLSearchParams;
   onSave: (form: FormData) => void;
   onQueue: () => void;
   busy?: boolean;
+  writeUncertain?: boolean;
 }): React.ReactElement {
   const eventHref = playlistEventOverviewPath(data.event.id);
   if (eventHref === null) return <div role="alert">イベントを表示できません。URLを確認してください。</div>;
   const config = data.config;
   const playlistId = config?.playlist_id ?? "";
   const playlistHref = youtubePlaylistHref(playlistId);
-  const canEdit = data.canEdit;
+  const canEdit = data.canEdit && !writeUncertain;
   const level = data.syncHealth.level;
   return (
     <div className="manage-youtube-playlist">
@@ -77,9 +78,10 @@ export function EventYoutubePlaylistBody({ data, search, onSave, onQueue, busy =
         <h1 className="fn-page-title">YouTube再生リスト同期</h1>
         <p>{data.event.title}の公開作品を、指定した再生リストへ差分同期します。</p>
       </header>
-      {search.get("saved") === "1" ? <p role="status" className="fn-alert fn-alert-success">設定を保存し、同期を予約しました。Queueが有効ならすぐ処理を開始します。</p> : null}
-      {search.get("queued") === "1" ? <p role="status" className="fn-alert fn-alert-success">同期を予約しました。Queueが有効ならすぐ処理を開始します。</p> : null}
-      {search.has("error") ? <p role="alert" className="fn-alert fn-alert-danger">{search.get("error")}</p> : null}
+      {writeUncertain ? <p role="alert" className="fn-alert fn-alert-danger">操作結果を確認できません。同じ操作を繰り返さず、現在の同期状態を確認してください。</p> : null}
+      {!writeUncertain && search.get("saved") === "1" ? <p role="status" className="fn-alert fn-alert-success">設定を保存し、同期を予約しました。Queueが有効ならすぐ処理を開始します。</p> : null}
+      {!writeUncertain && search.get("queued") === "1" ? <p role="status" className="fn-alert fn-alert-success">同期を予約しました。Queueが有効ならすぐ処理を開始します。</p> : null}
+      {!writeUncertain && search.has("error") ? <p role="alert" className="fn-alert fn-alert-danger">{search.get("error")}</p> : null}
 
       <section className="manage-section">
         <h2 className="fn-console-eyebrow">同期設定</h2>
@@ -120,7 +122,7 @@ export function EventYoutubePlaylistBody({ data, search, onSave, onQueue, busy =
             <p>追加のみはイベントの公開作品だけを追加し、YouTube側の手動追加を削除しません。完全同期はイベント外や重複する項目も整理します。投稿枠付き作品は投稿枠順を優先し、既存項目の順序補正はWorkerの上限内で少量ずつ続行します。YouTube側では「手動」並び順を指定してください。</p>
           </div>
           {canEdit ? <button type="submit" className="fn-btn fn-btn-primary" disabled={busy}>保存して同期を予約</button>
-            : <p className="fn-muted fn-text-sm">公開設定の編集権限がないため、現在の設定は閲覧のみです。</p>}
+            : <p className="fn-muted fn-text-sm">{writeUncertain ? "操作結果が未確定のため、現在の表示は閲覧のみです。" : "公開設定の編集権限がないため、現在の設定は閲覧のみです。"}</p>}
         </form>
       </section>
 
@@ -186,16 +188,18 @@ function PlaylistForEvent({ eventId, fetchFn }: { eventId: string; fetchFn: OpsF
     mountedGeneration.current = generation;
     return () => { mountedGeneration.current = null; };
   }, []);
-  // useApiResult retains successful data on transient same-key failures.
-  // A foreign-event 200 is not a transient failure: quarantine the prior form
-  // until a valid same-event response arrives. The ref also guards submission
-  // before React commits the error render.
-  const identityRejectedRef = React.useRef(false);
-  const [identityRejected, setIdentityRejected] = React.useState(false);
-  const result = useApiResult((signal) => readManagePlaylist(fetchFn, eventId, signal, (matches) => {
-    identityRejectedRef.current = !matches;
-    setIdentityRejected(!matches);
-  }), eventId, refreshKey);
+  const [writeDisposition, setWriteDisposition] = React.useState<"unknown" | "terminal" | null>(null);
+  const receiptRef = React.useRef<ManagePlaylistResponse | null>(null);
+  const consumedReceipt = React.useRef<ManagePlaylistResponse | null>(null);
+  // After a known write, require a NEW read key so a transient refresh
+  // failure cannot resurrect the consumed editable snapshot.
+  const result = useApiResult((signal) => readManagePlaylist(fetchFn, eventId, signal),
+    JSON.stringify([eventId, refreshKey]));
+  React.useLayoutEffect(() => {
+    receiptRef.current = writeDisposition === null && !inFlight.current &&
+      result.status === "ok" && result.data !== consumedReceipt.current ? result.data : null;
+    return () => { receiptRef.current = null; };
+  }, [result, writeDisposition]);
   const authRedirect = playlistAuthRedirect(eventId, result);
   React.useEffect(() => {
     if (authRedirect) window.location.assign(authRedirect);
@@ -203,8 +207,13 @@ function PlaylistForEvent({ eventId, fetchFn }: { eventId: string; fetchFn: OpsF
 
   async function mutate(action: "saved" | "queued", form?: FormData): Promise<void> {
     const generation = mountedGeneration.current;
-    if (!generation || identityRejectedRef.current || inFlight.current || result.status !== "ok" || !result.data.canEdit) return;
+    if (!generation || inFlight.current || result.status !== "ok" || !result.data.canEdit ||
+        receiptRef.current !== result.data || consumedReceipt.current === result.data) return;
     if (action === "queued" && result.data.config?.enabled !== 1) return;
+    // Consume the exact accepted receipt synchronously, including before
+    // React commits the disabled controls. Never re-arm it on settlement.
+    consumedReceipt.current = result.data;
+    receiptRef.current = null;
     inFlight.current = true;
     setBusy(true);
     let outcome: PlaylistMutationResult;
@@ -219,22 +228,31 @@ function PlaylistForEvent({ eventId, fetchFn }: { eventId: string; fetchFn: OpsF
     inFlight.current = false;
     setBusy(false);
     if (outcome.status === "anonymous" || outcome.status === "forbidden") {
+      setWriteDisposition("terminal");
       window.location.assign(outcome.status === "anonymous"
         ? "/entry?next=" + encodeURIComponent(playlistPagePath(eventId)) : AUTH_UNAVAILABLE);
       return;
     }
     if (outcome.status === "notFound") {
+      setWriteDisposition("terminal");
       navigate("/manage", { replace: true });
       return;
     }
-    navigate(playlistResultHref(eventId, action, outcome));
+    if (outcome.status === "unavailable") {
+      // Transport uncertainty is not a denial and may follow a committed
+      // write. No automatic replay or refresh can certify its outcome.
+      setWriteDisposition("unknown");
+      return;
+    }
     setRefreshKey((previous) => previous + 1);
+    navigate(playlistResultHref(eventId, action, outcome));
   }
-  if (result.status === "loading" || authRedirect) return <div role="status" aria-busy="true">読み込み中...</div>;
+  if (result.status === "loading" || authRedirect || writeDisposition === "terminal") return <div role="status" aria-busy="true">読み込み中...</div>;
   if (result.status === "notFound") return <NotFoundView />;
-  if (identityRejected || result.status !== "ok") return <div role="alert">同期設定を取得できませんでした。再読み込みしてください。</div>;
-  return <EventYoutubePlaylistBody key={result.data.event.id} data={result.data} search={search}
-    busy={busy} onSave={(form) => { void mutate("saved", form); }} onQueue={() => { void mutate("queued"); }} />;
+  if (result.status !== "ok") return <div role="alert">同期設定を取得できませんでした。再読み込みしてください。</div>;
+  return <EventYoutubePlaylistBody key={refreshKey} data={result.data} search={search}
+    busy={busy} writeUncertain={writeDisposition === "unknown"}
+    onSave={(form) => { void mutate("saved", form); }} onQueue={() => { void mutate("queued"); }} />;
 }
 
 export function EventYoutubePlaylist({ fetchFn = DEFAULT_FETCH }: { fetchFn?: OpsFetch }): React.ReactElement {

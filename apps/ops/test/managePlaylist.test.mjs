@@ -455,3 +455,83 @@ test("MIG-0725 U01: retired event save/sync receipts cannot navigate or refresh 
     }
   }
 });
+
+
+test("MIG-0725 U01: unknown write outcome consumes the editable receipt without replay or GET", async () => {
+  for (const method of ["PUT", "POST"]) {
+    for (const kind of ["503", "throw", "malformed"]) {
+      const calls = [];
+      await withPlaylistRoute(async (_path, init) => {
+        calls.push(init.method);
+        if (init.method === "GET") return response(200, routeFixture);
+        if (kind === "throw") throw new Error("private provider failure");
+        if (kind === "malformed") return response(200, { ok: true });
+        return response(503, { ok: false, message: "unconfirmed" });
+      }, async ({ node, dom, navigateTo }) => {
+        await React.act(async () => navigateTo("/manage/events/event-a/youtube-playlist?saved=1"));
+        assert.match(node.textContent, /設定を保存し、同期を予約しました/);
+        const forms = [...node.querySelectorAll("form")];
+        const form = forms[method === "PUT" ? 0 : 1];
+        await React.act(async () => {
+          form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+          form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+        });
+        assert.deepEqual(calls, ["GET", method]);
+        assert.match(node.querySelector('[role="alert"]').textContent, /操作結果を確認できません/);
+        assert.doesNotMatch(node.textContent, /設定を保存し、同期を予約しました|private provider failure/);
+        assert.match(node.textContent, /OWN_EVENT/);
+        assert.equal(node.querySelectorAll('button[type="submit"]').length, 0);
+        assert.ok(node.querySelector('input[name="playlist_id"]').disabled);
+        await React.act(async () => {
+          for (const old of forms) old.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+          node.querySelector("form").dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+        });
+        assert.deepEqual(calls, ["GET", method]);
+      });
+    }
+  }
+});
+
+test("MIG-0725 U01: confirmed receipt requires a fresh GET before any new write", async () => {
+  for (const method of ["PUT", "POST"]) {
+    for (const status of [200, 409]) {
+      for (const freshStatus of [200, 503]) {
+        let resolveRead;
+        const pendingRead = new Promise(resolve => { resolveRead = resolve; });
+        let reads = 0;
+        const calls = [];
+        const fresh = { ...routeFixture, config: { ...routeFixture.config, playlist_id: "FRESH_PLAYLIST" } };
+        await withPlaylistRoute(async (_path, init) => {
+          calls.push(init.method);
+          if (init.method === "GET") return ++reads === 1 ? response(200, routeFixture) : pendingRead;
+          return response(status, status === 200
+            ? (method === "PUT" ? { ok: true, saved: true } : { ok: true, queued: true })
+            : { ok: false, message: "EXPLICIT_DENIAL" });
+        }, async ({ node, dom }) => {
+          const oldForms = [...node.querySelectorAll("form")];
+          const oldInput = node.querySelector('input[name="playlist_id"]');
+          oldInput.value = "STALE_EDIT";
+          await React.act(async () => {
+            oldForms[method === "PUT" ? 0 : 1].dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+          });
+          assert.deepEqual(calls, ["GET", method, "GET"]);
+          assert.equal(node.querySelector("form"), null);
+          await React.act(async () => {
+            for (const form of oldForms) form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+          });
+          assert.deepEqual(calls, ["GET", method, "GET"]);
+          await React.act(async () => resolveRead(response(freshStatus, freshStatus === 200 ? fresh : {})));
+          if (freshStatus !== 200) {
+            assertIdentityRejected(node);
+          } else {
+            const input = node.querySelector('input[name="playlist_id"]');
+            assert.ok(input && !input.disabled && input !== oldInput);
+            assert.equal(input.value, "FRESH_PLAYLIST");
+            assert.match(node.textContent, status === 409 ? /EXPLICIT_DENIAL/ : /同期を予約しました/);
+          }
+          assert.deepEqual(calls, ["GET", method, "GET"]);
+        });
+      }
+    }
+  }
+});
