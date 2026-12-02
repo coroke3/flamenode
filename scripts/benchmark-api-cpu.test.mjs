@@ -6782,3 +6782,97 @@ test("MIG-0639: JSON report checks original D1 row totals, coverage and ordered 
     agg: aggregate([], { runtimeClass: "S2", resolutionMs: 0.1 }), notMeasuredReason: "STOP_BASELINE" };
   assert.doesNotThrow(() => createBenchmarkJsonReport({}, [empty]));
 });
+
+test("MIG-0639: CLI JSON reconciles final route verdicts, noise and environment gates", () => {
+  const make = ({ baselineCpu = 0.5, routeCpu = 1, mode = "wrangler", d1 = "replay",
+    platform = "linux", partial = false, skipCold = false, requestedColdSamples = MIN_SAMPLES,
+    warmup = 10, cleanupFailed = false, provenancePassed = true, badRouteWarmup = false,
+    named = false, omitNamed = false } = {}) => {
+    const supportsCold = mode === "wrangler";
+    let sequence = 0;
+    const receipt = (kind, cpuMs) => ({ kind, cpuMs, status: 200, unexpected: false,
+      bytes: 2, d1: 0, d1RowsReturned: 0, d1PerQueryRows: [] });
+    const measured = (id, cpuMs, namedKinds = []) => ({ id, title: id, runtimeClass: "S2",
+      expectedWarmKinds: namedKinds,
+      standardWarmupReceipts: [...WARM_KINDS, ...namedKinds].flatMap(kind =>
+        Array.from({ length: warmup }, () => receipt(kind, cpuMs))),
+      samples: [...WARM_KINDS, ...namedKinds].flatMap(kind =>
+        kind === "scheduled-warm" && omitNamed ? [] :
+          Array.from({ length: MIN_SAMPLES }, () => receipt(kind, cpuMs))) });
+    const baseline = measured("BASELINE", baselineCpu);
+    const options = { resolutionMs: 0.1, standardWarmupCount: warmup, measuredCount: MIN_SAMPLES };
+    const preflight = evaluateBaselinePreflight(baseline, options);
+    const route = preflight.stopReason
+      ? createUnmeasuredScenarioResult({ id: "A", runtimeClass: "S2" }, preflight.stopReason)
+      : measured("A", routeCpu, named ? ["scheduled-warm"] : []);
+    if (badRouteWarmup) route.standardWarmupReceipts[0].unexpected = true;
+    const results = [route, baseline];
+    const coldSamples = supportsCold && !skipCold && !preflight.stopReason ? requestedColdSamples : 0;
+    for (const row of results) for (let i = 0; i < coldSamples; i++) {
+      sequence++;
+      row.samples.push({ ...receipt("cold", 2), coldGeneration: "b" + sequence,
+        coldProcessId: 10, requestOrdinal: 1, isFirstIsolateRequest: true,
+        coldRecorder: { threadId: sequence, requestOrdinal: 1 } });
+    }
+    const evidence = applyBudgetVerdicts(results, options);
+    const environment = enforceCpuMeasurementEnvironment(results, { mode, d1, platform,
+      only: partial ? ["A"] : null, skipCold, coldSamples: requestedColdSamples, warmup,
+      baselineGateStopReason: preflight.stopReason });
+    for (const row of results) if (row.id !== "BASELINE" && row.agg.verdict === "PASS") {
+      if (cleanupFailed) row.agg.verdict = "STOP_EXCEPTION";
+      else if (!provenancePassed) row.agg.verdict = "STOP_PROVENANCE";
+    }
+    const meta = { scenarioExecutionOrder: ["BASELINE", "A"], samplesPerKind: MIN_SAMPLES,
+      warmupDiscarded: warmup, resolutionMs: 0.1, ...evidence,
+      baselineGateStopReason: preflight.stopReason, baselineGateStoppedEarly: preflight.stopReason !== null,
+      mode: mode === "wrangler" ? `wrangler (--d1 ${d1})` : mode,
+      platform: platform + "/x64", cleanupFailed, reportProvenanceChecksPassed: provenancePassed,
+      coldSamples, measurementGateInputs: { mode, d1, platform, partial, skipCold, supportsCold,
+        requestedColdSamples }, measurementEnvironmentEligible: environment.eligible,
+      measurementEnvironmentStopReason: environment.stopReason,
+      invalidStandardWarmupScenarios: results.filter(row => !row.notMeasuredReason
+        && !row.agg.standardWarmupEvidence.valid).map(row => row.id) };
+    return { meta, results };
+  };
+  const controls = [
+    [{}, "PASS"], [{ routeCpu: 8 }, "FAIL"], [{ routeCpu: 6.95 }, "INCONCLUSIVE"],
+    [{ baselineCpu: 4 }, "STOP_BASELINE"], [{ badRouteWarmup: true }, "STOP_SAMPLES"],
+    [{ named: true }, "PASS"], [{ named: true, omitNamed: true }, "STOP_SAMPLES"],
+    [{ mode: "inproc" }, "STOP_PROXY"], [{ d1: "sim" }, "STOP_D1_SIM"],
+    [{ platform: "win32" }, "STOP_PLATFORM"], [{ partial: true }, "STOP_PARTIAL"],
+    [{ warmup: 9 }, "STOP_WARMUP"], [{ skipCold: true }, "STOP_COLD"],
+    [{ requestedColdSamples: 49 }, "STOP_COLD"], [{ cleanupFailed: true }, "STOP_EXCEPTION"],
+    [{ provenancePassed: false }, "STOP_PROVENANCE"],
+    [{ cleanupFailed: true, provenancePassed: false }, "STOP_EXCEPTION"],
+    [{ routeCpu: 8, cleanupFailed: true, provenancePassed: false }, "FAIL"],
+    [{ badRouteWarmup: true, partial: true, cleanupFailed: true }, "STOP_SAMPLES"],
+  ];
+  for (const [opts, verdict] of controls) {
+    const { meta, results } = make(opts);
+    assert.equal(results[0].agg.verdict, verdict);
+    const before = JSON.stringify(results);
+    assert.equal(createBenchmarkJsonReport(meta, results).results[0].agg.verdict, verdict);
+    assert.equal(JSON.stringify(results), before, "report must not mutate original observations");
+    const stale = { ...results[0], agg: { ...results[0].agg, verdict: verdict === "PASS" ? "FAIL" : "PASS" } };
+    assert.throws(() => createBenchmarkJsonReport(meta, [stale, results[1]]), /route verdict or noise differs/);
+    const wrongNoise = { ...results[0], agg: { ...results[0].agg, noiseMs: 999 } };
+    assert.throws(() => createBenchmarkJsonReport(meta, [wrongNoise, results[1]]), /route verdict or noise differs/);
+    assert.throws(() => createBenchmarkJsonReport({ ...meta,
+      measurementEnvironmentEligible: !meta.measurementEnvironmentEligible }, results), /environment verdict differs/);
+    assert.throws(() => createBenchmarkJsonReport({ ...meta, measurementEnvironmentStopReason: "invented" },
+      results), /environment verdict differs/);
+  }
+  const { meta, results } = make();
+  for (const patch of [
+    { measurementGateInputs: undefined },
+    { measurementGateInputs: { ...meta.measurementGateInputs, partial: "false" } },
+    { measurementGateInputs: { ...meta.measurementGateInputs, requestedColdSamples: -1 } },
+    { mode: "inproc" }, { platform: "win32/x64" }, { cleanupFailed: undefined },
+    { reportProvenanceChecksPassed: undefined },
+  ]) assert.throws(() => createBenchmarkJsonReport({ ...meta, ...patch }, results), /invalid campaign gate inputs/);
+  assert.throws(() => createBenchmarkJsonReport({ ...meta, coldSamples: 49 }, results), /campaign cold count differs/);
+  assert.throws(() => createBenchmarkJsonReport({ ...meta, invalidStandardWarmupScenarios: ["A"] },
+    results), /invalid warmup summary differs/);
+  assert.throws(() => createBenchmarkJsonReport(meta, [results[0],
+    { ...results[1], agg: { ...results[1].agg, verdict: "PASS" } }]), /route verdict or noise differs/);
+});

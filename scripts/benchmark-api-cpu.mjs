@@ -664,6 +664,67 @@ function matchesStandardWarmupEvidence(actual, expected) {
       && matchesReturnedRowScalarRecord(actualRows[i], row));
 }
 
+// Only a full CLI-shaped report can assert environment eligibility. Keep the
+// structured inputs (including requested rather than completed cold count) so
+// the serializer can replay the same gates without parsing display labels.
+function reconcileBenchmarkCampaignVerdicts(meta, results) {
+  const inputs = meta.measurementGateInputs;
+  if (!Object.hasOwn(meta, "scenarioExecutionOrder")
+    || !inputs || typeof inputs !== "object" || Array.isArray(inputs)
+    || !["wrangler", "inproc"].includes(inputs.mode)
+    || !["replay", "sim"].includes(inputs.d1)
+    || typeof inputs.platform !== "string" || !inputs.platform
+    || typeof inputs.partial !== "boolean" || typeof inputs.skipCold !== "boolean"
+    || typeof inputs.supportsCold !== "boolean"
+    || !Number.isSafeInteger(inputs.requestedColdSamples) || inputs.requestedColdSamples < 0
+    || typeof meta.cleanupFailed !== "boolean" || typeof meta.reportProvenanceChecksPassed !== "boolean"
+    || typeof meta.platform !== "string" || !meta.platform.startsWith(inputs.platform + "/")
+    || meta.mode !== (inputs.mode === "wrangler" ? `wrangler (--d1 ${inputs.d1})` : inputs.mode)) {
+    throw new Error("benchmark JSON invalid campaign gate inputs");
+  }
+  const expectedCold = inputs.supportsCold && !inputs.skipCold && !meta.baselineGateStoppedEarly
+    ? inputs.requestedColdSamples : 0;
+  if (meta.coldSamples !== expectedCold) {
+    throw new Error("benchmark JSON campaign cold count differs");
+  }
+  // Recompute from raw observations on separate result objects: never mutate
+  // the published aggregates or repeat a measurement/target operation.
+  const expected = results.map(row => ({ ...row }));
+  applyBudgetVerdicts(expected, { resolutionMs: meta.resolutionMs,
+    standardWarmupCount: meta.warmupDiscarded, measuredCount: meta.samplesPerKind });
+  const environment = enforceCpuMeasurementEnvironment(expected, {
+    mode: inputs.mode, d1: inputs.d1, platform: inputs.platform,
+    only: inputs.partial ? [] : null, skipCold: inputs.skipCold,
+    coldSamples: inputs.requestedColdSamples, warmup: meta.warmupDiscarded,
+    baselineGateStopReason: meta.baselineGateStopReason,
+  });
+  if (meta.measurementEnvironmentEligible !== environment.eligible
+    || meta.measurementEnvironmentStopReason !== environment.stopReason) {
+    throw new Error("benchmark JSON campaign environment verdict differs");
+  }
+  const invalidWarmups = expected.filter(row => !row.notMeasuredReason
+    && !row.agg.standardWarmupEvidence.valid).map(row => row.id);
+  if (!Array.isArray(meta.invalidStandardWarmupScenarios)
+    || meta.invalidStandardWarmupScenarios.length !== invalidWarmups.length
+    || !invalidWarmups.every((id, i) => Object.hasOwn(meta.invalidStandardWarmupScenarios, i)
+      && meta.invalidStandardWarmupScenarios[i] === id)) {
+    throw new Error("benchmark JSON campaign invalid warmup summary differs");
+  }
+  for (const [i, row] of expected.entries()) {
+    // Match actual CLI order: budget -> environment -> cleanup -> provenance.
+    // Cleanup/provenance downgrade PASS only; preserve FAIL and specific STOP.
+    let verdict = row.agg.verdict;
+    if (row.id !== "BASELINE" && verdict === "PASS") {
+      if (meta.cleanupFailed) verdict = "STOP_EXCEPTION";
+      else if (!meta.reportProvenanceChecksPassed) verdict = "STOP_PROVENANCE";
+    }
+    if (!Object.is(results[i].agg.noiseMs, row.agg.noiseMs)
+      || results[i].agg.verdict !== verdict) {
+      throw new Error("benchmark JSON campaign route verdict or noise differs");
+    }
+  }
+}
+
 export function createBenchmarkJsonReport(meta, results) {
   const declaredWarmupCount = Object.hasOwn(meta, "warmupDiscarded")
     ? meta.warmupDiscarded : null;
@@ -821,6 +882,11 @@ export function createBenchmarkJsonReport(meta, results) {
         ? row.notMeasuredReason !== undefined : row.notMeasuredReason !== preflight.stopReason)) {
       throw new Error("benchmark JSON baseline preflight receipts differ");
     }
+  }
+  if (Object.hasOwn(meta, "measurementGateInputs")
+    || Object.hasOwn(meta, "measurementEnvironmentEligible")
+    || Object.hasOwn(meta, "measurementEnvironmentStopReason")) {
+    reconcileBenchmarkCampaignVerdicts(meta, results);
   }
   return {
     meta: { ...meta, sampleEvidenceVersion: 1,
@@ -4999,6 +5065,9 @@ export async function main(argv) {
     notMeasuredScenarios: results.filter(r => r.notMeasuredReason).map(r => r.id),
     selectedPlanComplete: results.every(r => !r.notMeasuredReason),
     invalidStandardWarmupScenarios: results.filter(r => !r.notMeasuredReason && !r.agg.standardWarmupEvidence.valid).map(r => r.id),
+    measurementGateInputs: { mode: opts.mode, d1: opts.d1, platform: process.platform,
+      partial: opts.only !== null, skipCold: opts.skipCold, supportsCold: target.supportsCold === true,
+      requestedColdSamples: opts.coldSamples },
     measurementEnvironmentEligible: environmentEvidence?.eligible ?? false,
     measurementEnvironmentStopReason: environmentEvidence?.stopReason ?? null,
     requiredWarmBaselineUnderMs: QUIET_BASELINE_MAX_MS,
