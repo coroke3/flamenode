@@ -2348,3 +2348,30 @@ test("MIG-0652 U03t SQLite: same-second question content edit rolls back answer 
   assert.equal(f.sqlite.prepare("SELECT label FROM event_custom_questions WHERE id = ?")
     .get(f.before.id).label, "edited within same second");
 });
+
+test("MIG-0652 U03t SQLite: incomplete before-image fails closed without partial deletion", async () => {
+  const f = await stageDeleteSqliteFixture();
+  const { buildStageQuestionD1MutationBatch } =
+    await import("@flamenode/server-core/event/updatePayload");
+  const incompleteAnswer = { ...f.answers[0] };
+  delete incompleteAnswer.answer_text;
+  const stage = buildStageQuestionD1MutationBatch({
+    db: f.db,
+    eventId: event.id,
+    existing: [f.before],
+    next: [],
+    deletedAnswers: [incompleteAnswer, f.answers[1]],
+    actorUserId: "u_admin",
+    callerQueryCount: 18,
+  });
+  assert.equal(stage.ok, true);
+  await assert.rejects(mutateWithAudit(f.db, {
+    mutationStatements: stage.mutationStatements,
+    expectedMutationChanges: stage.expectedMutationChanges,
+    audits: stage.audits,
+  }));
+  assert.equal(f.d1.stats.batches, 1);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM video_custom_answers").get().n, 2);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM event_custom_questions").get().n, 1);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 0);
+});
