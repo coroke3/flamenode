@@ -188,3 +188,10 @@ Budget = **max CPU < 8 ms** (not p95) with `judge(maxMs, 8, {kind:'lt', resoluti
 ## Rollback
 
 Revert PR #455. Only local scripts and docs changed; no Worker, `wrangler.toml`, Cron, Queue, D1, R2, secret or Cloudflare configuration was touched.
+
+
+## 2026-12-03 T00b2 — fixture and report integrity corrections (not CPU acceptance)
+
+The local background benchmark harness now fails closed on unsuccessful D1 fixture DELETE/batch receipts, validates every `SELECT 1 AS x` calibration result for the only supported counts (1 and 17), and requires the host seed request to receive HTTP 200 with the exact `{ok:true}` JSON acknowledgement. Persisted campaign completeness now includes per-worker baseline receipts; the report gate recomputes noise and profiler resolution from those receipts instead of trusting summary fields. Missing baseline receipts in historical campaign-shaped reports remain LEGACY/diagnostic; malformed supplied receipts are INVALID. The D1 trace recorder rejects non-enumerable data fields on admitted plain records/arrays before `structuredClone`, so replay cannot silently omit fields observed during capture.
+
+Bounded evidence from the prepared source/test candidate: isolated V8 seed/calibration/baseline checks 51 + 63 + 126 assertions PASS; reduced native Node 22.16.0 helper/structuredClone tests 2,084 cases / 8,333 assertions PASS. These do not represent the full repository test module, a live D1 provider, Workerd, G18 or a CPU measurement. Historical MIG-0609 simulator-inclusive numbers above remain historical and are not upgraded by this harness work. The actual MIG-0610 T00 D1-replay campaign, every-job 50+ sample measurement and strict max <8ms acceptance remain NOT_RUN.
