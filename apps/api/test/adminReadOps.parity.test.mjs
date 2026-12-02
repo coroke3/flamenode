@@ -5534,12 +5534,69 @@ if (runUnderRootTsx(import.meta.url)) {
         decodeStagedAuditOperatorFields,
         summarizeStagedAuditListDiffHex,
         decodeStagedAuditSnapshotReceipt,
+        readStagedAuditList,
+        prepareStagedAuditSnapshotPinFromListRow,
+        readStagedAuditSnapshotChunk,
         STAGED_AUDIT_SNAPSHOT_CHUNK_SQL,
         decodeStagedAuditSnapshotChunk,
       } = await import("../src/routes/adminRead/audit.ts");
 
       const sql = buildStagedAuditListComposedSql(" WHERE target_id = ?");
-      const result = await db.prepare(sql).bind("target-雪", 100).all();
+      // Count actual Workerd D1 calls through the staged adapters. Keep the
+      // raw provider result for the existing envelope/order assertions,
+      // without issuing a second list or chunk query.
+      let prepares = 0, binds = 0, reads = 0;
+      let lastListResult, lastChunkRow;
+      const trackedDb = {
+        prepare(statement) {
+          prepares++;
+          const prepared = db.prepare(statement);
+          return {
+            bind(...args) {
+              binds++;
+              const bound = prepared.bind(...args);
+              return {
+                async all() {
+                  reads++;
+                  lastListResult = await bound.all();
+                  return lastListResult;
+                },
+                async first() {
+                  reads++;
+                  lastChunkRow = await bound.first();
+                  return lastChunkRow;
+                },
+              };
+            },
+          };
+        },
+      };
+      const counters = () => [prepares, binds, reads];
+      const oneRead = before => assert.deepEqual(counters(), before.map(value => value + 1));
+      const readTarget = async target => {
+        const before = counters();
+        const result = await readStagedAuditList(trackedDb,
+          name => name === "record" ? target : name === "limit" ? "100" : undefined);
+        oneRead(before);
+        assert.equal(result.limit, 100);
+        assert.equal(result.receipt.status, "available");
+        assert.equal(lastListResult.success, true);
+        return result.receipt;
+      };
+      const preparePin = (row, now = T0) => {
+        const before = counters();
+        const pin = prepareStagedAuditSnapshotPinFromListRow(row, now);
+        assert.deepEqual(counters(), before, "pin preparation never calls D1");
+        return pin;
+      };
+      const readChunk = async (pin, offset) => {
+        const before = counters();
+        const result = await readStagedAuditSnapshotChunk(trackedDb, pin, offset, T0);
+        oneRead(before);
+        return result;
+      };
+      const decodedList = await readTarget("target-雪");
+      const result = lastListResult;
       assert.equal(result.success, true);
       assert.ok(Array.isArray(result.results));
       const rows = result.results;
@@ -5574,20 +5631,19 @@ if (runUnderRootTsx(import.meta.url)) {
         storage: "text",
         byteLength: Buffer.byteLength(snapshot, "utf8"),
       });
-      const pin = {
-        id: decodedIds[1],
-        createdAt: auditRows[1].created_at,
-        actorUserId: actorId,
-        expiresAt: auditRows[1].expires_at,
-        storage: "text",
-        byteLength: receipt.byteLength,
-      };
-      const chunkRow = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
-        0, pin.id, pin.createdAt, pin.actorUserId,
-        pin.expiresAt, T0, pin.storage, pin.byteLength,
-      ).first();
-      assert.ok(chunkRow, "the pinned historical snapshot is addressable through the Workerd D1 binding");
-      const chunk = decodeStagedAuditSnapshotChunk(chunkRow, 0, pin, T0);
+      const decodedRow = decodedList.rows.find(row => row.id === decodedIds[1]);
+      assert.ok(decodedRow);
+      const pin = preparePin(decodedRow);
+      assert.deepEqual(pin, {
+        id: decodedIds[1], createdAt: T0 + 1, actorUserId: actorId,
+        expiresAt: null, storage: "text", byteLength: receipt.byteLength,
+      });
+      assert.equal(preparePin(decodedList.rows.find(row => row.id === "audit-newest")), null,
+        "genuine SQL NULL needs no chunk pin");
+      assert.equal(preparePin({ ...decodedRow, id: "audit-newest" }), null,
+        "substituting the decoded ID cannot redirect a chunk read");
+      const chunk = await readChunk(pin, 0);
+      assert.ok(lastChunkRow, "the pinned historical snapshot is addressable through the Workerd D1 binding");
       assert.equal(chunk.status, "chunk");
       assert.equal(chunk.chunkHex.toUpperCase(), Buffer.from(snapshot, "utf8").toString("hex").toUpperCase());
       assert.equal(Buffer.from(chunk.chunkHex, "hex").toString("utf8"), snapshot,
@@ -5600,17 +5656,14 @@ if (runUnderRootTsx(import.meta.url)) {
         let offset = 0;
         let previousRow = null;
         while (true) {
-          const row = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
-            offset, pin.id, pin.createdAt, pin.actorUserId,
-            pin.expiresAt, T0, pin.storage, pin.byteLength,
-          ).first();
+          const decoded = await readChunk(pin, offset);
+          const row = lastChunkRow;
           assert.ok(row, "each Workerd chunk reselects the pinned audit row");
           assert.equal(row.chunk_offset, offset);
           if (previousRow) {
             assert.deepEqual(decodeStagedAuditSnapshotChunk(previousRow, offset, pin, T0), { status: "unavailable" });
           }
           previousRow = row;
-          const decoded = decodeStagedAuditSnapshotChunk(row, offset, pin, T0);
           assert.equal(decoded.status, "chunk");
           chunks.push(Buffer.from(decoded.chunkHex, "hex"));
           if (decoded.nextOffset === null) break;
@@ -5629,22 +5682,19 @@ if (runUnderRootTsx(import.meta.url)) {
         "normal", "none", "not_restorable", blobBytes.byteLength, null, T0 + 3,
         null, null, null, null, blobBytes, "blob reason", "blob context", null, null,
       ).run();
-      const blobList = await db.prepare(sql).bind("target-blob", 100).all();
-      assert.equal(blobList.success, true);
+      const blobDecodedList = await readTarget("target-blob");
+      const blobList = lastListResult;
       const blobAuditRow = blobList.results.find(row => row.kind === 1);
       assert.ok(blobAuditRow, "the BLOB snapshot row remains addressable in the Workerd list");
       const blobReceipt = decodeStagedAuditSnapshotReceipt(blobAuditRow);
       assert.deepEqual(blobReceipt, {
         status: "deferred", storage: "blob", byteLength: blobBytes.byteLength,
       });
-      const blobPin = {
-        id: decodeStagedAuditOperatorTextHex(blobAuditRow.id_hex),
-        createdAt: blobAuditRow.created_at,
-        actorUserId: decodeStagedAuditOperatorTextHex(blobAuditRow.actor_user_id_hex),
-        expiresAt: blobAuditRow.expires_at,
-        storage: "blob",
-        byteLength: blobReceipt.byteLength,
-      };
+      const blobPin = preparePin(blobDecodedList.rows[0]);
+      assert.deepEqual(blobPin, {
+        id: "audit-blob-snapshot", createdAt: T0 + 3, actorUserId: actorId,
+        expiresAt: null, storage: "blob", byteLength: blobReceipt.byteLength,
+      });
       const blobRecovered = await readPinnedSnapshotBytes(blobPin);
       assert.equal(blobRecovered.chunkCount, 3,
         "a 4,098-byte BLOB exercises two full equal-length chunks and a tail");
@@ -5659,8 +5709,8 @@ if (runUnderRootTsx(import.meta.url)) {
         "normal", "none", "not_restorable", Buffer.byteLength(nulTextSnapshot, "utf8"),
         null, T0 + 4, null, null, null, null, nulTextSnapshot, "text reason", "text context", null, null,
       ).run();
-      const nulTextList = await db.prepare(sql).bind("target-text-nul", 100).all();
-      assert.equal(nulTextList.success, true);
+      const nulTextDecodedList = await readTarget("target-text-nul");
+      const nulTextList = lastListResult;
       const nulTextAuditRow = nulTextList.results.find(row => row.kind === 1);
       assert.ok(nulTextAuditRow, "the embedded-NUL TEXT snapshot remains addressable");
       const nulTextReceipt = decodeStagedAuditSnapshotReceipt(nulTextAuditRow);
@@ -5669,14 +5719,11 @@ if (runUnderRootTsx(import.meta.url)) {
         storage: "text",
         byteLength: Buffer.byteLength(nulTextSnapshot, "utf8"),
       });
-      const nulTextPin = {
-        id: decodeStagedAuditOperatorTextHex(nulTextAuditRow.id_hex),
-        createdAt: nulTextAuditRow.created_at,
-        actorUserId: decodeStagedAuditOperatorTextHex(nulTextAuditRow.actor_user_id_hex),
-        expiresAt: nulTextAuditRow.expires_at,
-        storage: "text",
-        byteLength: nulTextReceipt.byteLength,
-      };
+      const nulTextPin = preparePin(nulTextDecodedList.rows[0]);
+      assert.deepEqual(nulTextPin, {
+        id: "audit-text-nul-snapshot", createdAt: T0 + 4, actorUserId: actorId,
+        expiresAt: null, storage: "text", byteLength: nulTextReceipt.byteLength,
+      });
       const nulTextRecovered = await readPinnedSnapshotBytes(nulTextPin);
       assert.equal(nulTextRecovered.chunkCount, 1);
       assert.deepEqual(nulTextRecovered.bytes, Buffer.from(nulTextSnapshot, "utf8"),
@@ -5749,6 +5796,13 @@ if (runUnderRootTsx(import.meta.url)) {
         "normal", "none", "not_restorable", 64, expiresAt, expiryPin.createdAt,
         null, null, null, null, expirySnapshot, "expiry reason", "expiry context", null, null,
       ).run();
+      const expiryList = await readTarget("target-expiring");
+      assert.deepEqual(preparePin(expiryList.rows[0], expiresAt), expiryPin);
+      assert.equal(preparePin(expiryList.rows[0], expiresAt + 1), null);
+      const beforeExpired = counters();
+      assert.deepEqual(await readStagedAuditSnapshotChunk(trackedDb, expiryPin, 0, expiresAt + 1),
+        { status: "unavailable" });
+      assert.deepEqual(counters(), beforeExpired, "expired input is rejected before D1");
       const atExpiryRow = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
         0, expiryPin.id, expiryPin.createdAt, expiryPin.actorUserId,
         expiryPin.expiresAt, expiresAt, expiryPin.storage, expiryPin.byteLength,
