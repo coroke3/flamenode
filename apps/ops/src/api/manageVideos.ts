@@ -55,6 +55,17 @@ function sameHeader(a: ManageVideosResponse, b: ManageVideosResponse): boolean {
     a.filterLabel === b.filterLabel &&
     a.isReviewFilter === b.isReviewFilter;
 }
+// CURRENT and Hono use created_at DESC, id DESC (SQLite BINARY). JS's
+// UTF-16 string comparison reverses some BMP/supplementary Unicode pairs.
+// Compare UTF-8 bytes only on timestamp ties; route admission already rejects
+// malformed surrogate strings. Do not reorder an incoherent server receipt.
+function descendingBinaryId(previous: Uint8Array, next: Uint8Array): boolean {
+  const length = Math.min(previous.length, next.length);
+  for (let i = 0; i < length; i++) {
+    if (previous[i] !== next[i]) return previous[i]! > next[i]!;
+  }
+  return previous.length > next.length;
+}
 export function createManageVideosApi(fetchFn: OpsFetch) {
   return {
     async getList(eventId: string, rawFilter: string | null | undefined, signal?: AbortSignal):
@@ -66,6 +77,8 @@ export function createManageVideosApi(fetchFn: OpsFetch) {
       const seen = new Set<string>();
       let first: ManageVideosResponse | null = null;
       const combined: ManageVideosResponse["rows"] = [];
+      const encoder = new TextEncoder();
+      let previous: { createdAt: number; id: Uint8Array } | null = null;
       for (let offset = 0; offset < MAX_ROWS; offset += PAGE_SIZE) {
         if (signal?.aborted) return { status: "unavailable" };
         const url = `/api/manage/events/${eventPath}/videos?status=${encodeURIComponent(filter)}&offset=${offset}`;
@@ -76,6 +89,12 @@ export function createManageVideosApi(fetchFn: OpsFetch) {
         if (!first) first = page;
         for (const row of page.rows) {
           if (seen.has(row.id)) return { status: "unavailable" };
+          const id = encoder.encode(row.id);
+          if (previous && (row.created_at > previous.createdAt ||
+              (row.created_at === previous.createdAt && !descendingBinaryId(previous.id, id)))) {
+            return { status: "unavailable" };
+          }
+          previous = { createdAt: row.created_at, id };
           seen.add(row.id);
           combined.push(row);
         }
