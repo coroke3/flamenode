@@ -368,54 +368,60 @@ Phase 6 共通契約のとおり。
 
 ### MIG-0606: API CPU benchmark
 - **Model:** small
-- **Readiness:** NEEDS_REFINEMENT — U02 の測定条件は固定したが、MIG-0639 U07 の warm-only BASELINE-first gate が main に統合され、Lead が exact-head の checker / command 結果を確認するまでは小型モデルの実行を開始しない。STATUS 上の全依存も DONE 必須。
-- **Depends on:** MIG-0603..0605, MIG-0626, MIG-0629, MIG-0634..0648, MIG-0650..0657, MIG-0659..0664 / **Decisions:** D-06 DECIDED, D-12 DECIDED, D-13-58 DECIDED, D-14-7 DECIDED, D-15-15 DECIDED, D-16-13 DECIDED, D-17-12 DECIDED
+- **Readiness:** NEEDS_REFINEMENT — MIG-0639 U07 の main 統合、STATUS 上の全依存 DONE、Lead による exact-source の計測範囲・証跡再利用可否・checker / command 確認が必要。汎用 `--only` の STOP_PARTIAL を解除せず、正式計測を重複させない。
+- **Depends on:** MIG-0603..MIG-0605, MIG-0626, MIG-0629, MIG-0634..MIG-0648, MIG-0650..MIG-0657, MIG-0659..MIG-0664 / **Decisions:** D-06 DECIDED, D-12 DECIDED, D-13-58 DECIDED, D-14-7 DECIDED, D-15-15 DECIDED, D-16-13 DECIDED, D-17-12 DECIDED
 - **Recipe:** R-BUILD
 - **Runtime:** N
-- **Verified against:** `923d781edf23621e0433593a8651453be4c1bae9` (2026-12-02)
+- **Verified against:** `623e6b4d1f06d2179753726f03f0a2e5c337eb2f` (2026-12-02)
 
 #### Source snapshot
 - `ZERO_1102.md:30-38` — S2 `<7ms`, S3 `<8ms`, S4 `<=2ms`; judge warm CPU by maximum plus profiler resolution, not p95.
 - `package.json:30-31,128` — Node engine `>=22 <23`; Wrangler is pinned to `4.118.0`.
-- `scripts/benchmark-api-cpu.mjs:101-129` — default mode is `wrangler`, default D1 mode is `replay`, and the CLI supports `--samples`, `--cold-samples`, `--warmup`, `--sampling-us`, `--only`, `--skip-cold`, and `--out`.
-- `API_CPU_BENCHMARK.md:22-29,53-59,178-183` — four input kinds, 50 samples, 10 warmups, cold-isolate semantics, and historical Windows noise. The historical BASELINE maxima 7.2ms / 12.5ms are not U02 acceptance evidence.
+- `scripts/benchmark-api-cpu.mjs` (CLI `parseArgs`) — default mode is `wrangler`, default D1 mode is `replay`, and the CLI supports `--samples`, `--cold-samples`, `--warmup`, `--sampling-us`, `--only`, `--skip-cold`, and `--out`.
+- `API_CPU_BENCHMARK.md` sections 2, 4, 8 — four input kinds, 50 samples, 10 warmups, cold-isolate semantics, and historical Windows noise. The historical BASELINE maxima 7.2ms / 12.5ms are not U02 acceptance evidence.
 - `MIG-0639` PR #456 branch `scripts/benchmark-api-cpu.mjs:266-267,601-617,4121-4147,4664-4688` — defines the warm-only BASELINE-first gate, strict 4ms upper bound, early stop before route/cold work, and separate cold maximum. This implementation is not on `main` at the verified snapshot; U02 must wait for that dependency to merge.
 - `docs/migration/work-items/MIG-0639.md:3-15` — confirms the Linux quiet-host preflight and that a skipped optional benchmark is not CPU acceptance.
-- U02 covers the 31-method inventory in `API_CPU_BENCHMARK.md` (RH-010/011 excluded; RH-013 remains with its owning task) plus the existing SA-004..008 scenarios. It does not measure SA-085 or replace that task's separately authorized non-production Workerd / D1 acceptance.
+- Section 7 of `API_CPU_BENCHMARK.md` inventories 31 RH methods, including RH-013. RH-010/011 are excluded; RH-013 is measured by its owning task, leaving 30 RH methods for U02. The historical SA-004..008 and S4 rows are separate, and BASELINE is mandatory. Do not interpret this RH count as the complete Phase 6 S3 campaign: preserve the prior Work Order's Phase 6 S3 write coverage and upper-bound fixtures (D-12, MIG-0631 T17, F-7 spreadsheet events, D-13-51 like-count drift, D-13-43 visibility writes and D-13-54 SA-010 dry run) unless an explicit disposition assigns qualifying evidence to another owner. SA-085's separately authorized non-production Workerd / D1 acceptance remains distinct.
+- At #456 exact HEAD `e8fff58f82e7121d5896276adc88da7a2a8732b9`, RH-002/004/005/006/008 are absent from the mounted scenario inventory and `buildPendingScenarios()` is empty. The unfiltered default currently has 155 scenarios and does not enable every opt-in variant. `enforceCpuMeasurementEnvironment()` explicitly returns STOP_PARTIAL for any `--only` selection (L714–740); `selectBenchmarkScenarios()` retains BASELINE (L4593–4604). After all dependencies are DONE, map every RH/SA/variant obligation to its exact scenario ID, method/path and fixture, or qualifying separately owned evidence. Approve the exact complete measurement inventory and expected dry-run ID set/count at the final merged source. `--only` is suitable for mapping diagnostics, not formal CPU acceptance. Do not weaken STOP_PARTIAL.
 
 #### Owned paths
 - `scripts/benchmark-api-cpu.mjs` — bounded local Workerd benchmark runner and scenario inventory.
 - `scripts/benchmark-api-cpu.test.mjs` — scenario, aggregation, baseline-gate, and verdict tests.
 - `docs/migration/cloudflare/API_CPU_BENCHMARK.md` — method, host conditions, noise gate, and per-method evidence.
 - `docs/migration/work-items/MIG-0606.md` — task checkpoint and evidence.
+- `docs/migration/API_MATRIX.md` — only CPU-measurement evidence cells for the explicitly selected RH/SA rows, after the corresponding owner/Lead handoff; do not edit contract, ownership or unrelated rows. Reconcile shared ledger changes serially at integration.
 
 #### Micro-units
 - **U01 — harness:** DONE via merged PR #341. Preserve the existing local Workerd / D1-R2 replay harness.
-- **U02 — full 31-method campaign:** BLOCKED until every dependency above is DONE and MIG-0639 U07's BASELINE-first implementation is on `main`.
+- **U02 — complete Lead-approved evidence reconciliation / campaign:** BLOCKED until every dependency above is DONE and MIG-0639 U07's BASELINE-first implementation is on `main`.
+  0. On the merged exact source, resolve the required inventory and variants as described above. First assess the existing MIG-0639 full-campaign artifacts; reuse qualifying rows instead of repeating measurements only with Lead-recorded source equivalence (runner, routes, fixtures, runtime and dependencies), timing/acceptance disposition and complete required coverage. A pre-merge or incomplete-dependency receipt is not automatically eligible. No qualifying reuse receipt currently exists. If reuse is insufficient, the Lead must approve one full default campaign covering the remaining obligations or a separately implemented named MIG-0606 campaign with exact-set eligibility and tests that preserve generic STOP_PARTIAL. An unfiltered default run is not authorized solely by this document. Do not start a new campaign until that decision and any missing coverage are resolved.
   1. Run on a quiet Linux x86_64 host. Record `uname -a`, `lscpu`, `node --version`, `npx wrangler --version`, and `git rev-parse HEAD`. Stop concurrent CPU-heavy work. Use Node 22.x and Wrangler 4.118.0.
-  2. Run the full campaign in `wrangler` mode with D1 replay. The runner must measure warm BASELINE first. `baselineUpperBoundMs` is the warm-only BASELINE maximum plus profiler resolution and must be strictly `<4ms`. Require valid warmup evidence and at least 50 valid samples for each warm kind before any route/cold result is accepted.
+  2. For a separately approved new campaign, run `wrangler` mode with D1 replay using the approved full or named plan. The runner must measure warm BASELINE first. `baselineUpperBoundMs` is the warm-only BASELINE maximum plus profiler resolution and must be strictly `<4ms`. Require valid warmup evidence and at least 50 valid samples for each warm kind before any route/cold result is accepted.
   3. Only after BASELINE passes may the runner measure the selected routes and 50 cold-isolate reloads per scenario. Keep `coldMax` separate from the warm noise floor and budget verdict.
-  4. **期待:** `quietBaseline=true`, `baselineUpperBoundMs<4`, `measurementEnvironmentEligible=true`, complete selected plan, no invalid warmup/sample evidence, no unexpected status, 50 valid warm samples per warm kind, and 50 cold reloads per scenario. Every remaining scenario is measured or has an explicit `NOT_MEASURED` reason.
+  4. **期待:** verify the JSON receipt (not shell exit alone): `quietBaseline=true`, `baselineUpperBoundMs<4`, `measurementEnvironmentEligible=true`, `selectedPlanComplete=true`, `reportProvenanceChecksPassed=true`, `cleanupFailed=false`, exact approved ID set and fixture mapping, no invalid warmup/sample evidence or STOP verdicts, no unexpected status, 50 valid warm samples per required warm kind and 50 independently verified first-isolate cold samples per scenario. Retain raw CPU observations and recomputable distributions; do not accept an aggregate-only receipt. Record explicit NOT_MEASURED reasons and keep U02 blocked for missing required evidence. Budget FAIL/INCONCLUSIVE are not PASS.
   5. **STOP:** if BASELINE evidence is invalid/unavailable or `baselineUpperBoundMs>=4`, stop before route and cold work. Mark remaining scenarios `NOT_MEASURED`; do not repeat noisy runs and cherry-pick the lowest maximum.
 
 ```bash
 node --test scripts/benchmark-api-cpu.test.mjs
 node scripts/benchmark-api-cpu.mjs --dry-run
-node scripts/benchmark-api-cpu.mjs --mode wrangler --d1 replay --samples 50 --cold-samples 50 --warmup 10 --sampling-us 100 --out /tmp/mig-0606-full.json
+# Optional scope mapping only (no measurement, no formal acceptance):
+# node scripts/benchmark-api-cpu.mjs --dry-run --only "$MIG0606_SCENARIOS"
 ```
 
 #### Test cases
-- T01: dry-run lists the complete selected RH / SA inventory and BASELINE without starting Workerd or making remote calls.
+- T01: use dry-run to verify exact approved campaign IDs/count including BASELINE and map every RH/SA/variant requirement to its fixture or separate qualified receipt. Generic `--only` remains diagnostic-only; no subset receipt or default dry-run alone certifies acceptance. Missing obligations/fixtures block execution. A named campaign, if chosen, needs its own exact-set eligibility and regression proving generic STOP_PARTIAL is unchanged.
 - T02: warm-only BASELINE evidence is complete and `baselineUpperBoundMs<4`; invalid evidence or `>=4ms` stops before route/cold work.
 - T03: each warm kind has 10 discarded warmups and at least 50 valid measured samples; expected HTTP statuses match.
 - T04: cold evidence contains 50 isolate reloads per scenario; first-isolate request evidence is explicit; cold maximum is separate.
 - T05: over-budget methods are reported with their owning MIG and reason; no endpoint implementation is changed in this task.
+- T06: reuse is rejected when the source, runtime, dependency completion/timing disposition, coverage or raw receipt is unproven; report JSON is independently checked, including STOP and cold evidence. No duplicate eligible campaign for an already covered obligation.
 
 #### Commands
 ```bash
 node --test scripts/benchmark-api-cpu.test.mjs
 node scripts/benchmark-api-cpu.mjs --dry-run
-node scripts/benchmark-api-cpu.mjs --mode wrangler --d1 replay --samples 50 --cold-samples 50 --warmup 10 --sampling-us 100 --out /tmp/mig-0606-full.json
+# Optional scope mapping only (no measurement, no formal acceptance):
+# node scripts/benchmark-api-cpu.mjs --dry-run --only "$MIG0606_SCENARIOS"
 npm run check:migration-work-items
 npm run check:project-docs
 MIGRATION_FILE_BASE_SHA=$(git rev-parse origin/main) node scripts/check-migration-file-progress.mjs
@@ -423,12 +429,12 @@ node scripts/check-migration-docs.mjs
 ```
 
 #### Ledger updates
-- `API_CPU_BENCHMARK.md`: attach the full JSON report, host/runtime metadata, BASELINE warm maximum, profiler resolution, upper bound, warm per-method p50/p95/p99/max, cold maximum, D1 statement counts, response bytes, and every `NOT_MEASURED` reason.
+- `API_CPU_BENCHMARK.md`: attach the full versioned JSON report with raw per-observation CPU values, validity/status, cold identity, host/runtime metadata, BASELINE warm maximum, profiler resolution, upper bound, warm per-method p50/p95/p99/max, cold maximum, D1 statement counts, response bytes and every `NOT_MEASURED` reason. Record the exact approved source/plan, coverage crosswalk and reuse disposition; do not duplicate another owner's report.
 - `API_MATRIX.md`: update per-method maximum and owner MIG only from a qualifying run; do not turn inconclusive or unmeasured rows into PASS.
 - Keep the MIG-0606 STATUS row BLOCKED and its file-migration row IN_PROGRESS until all dependencies and acceptance checks are complete.
 
 #### DONE checklist
-- Every dependency listed above is DONE and MIG-0639 U07's BASELINE-first gate is present on `main`.
+- Every dependency listed above is DONE and MIG-0639 U07's BASELINE-first gate is present on `main`; the Lead-approved exact scenario/fixture mapping, full or named-plan dry-run inventory/count, reuse disposition and raw JSON receipts are complete.
 - Linux x86_64 host, Node 22.x, Wrangler 4.118.0, CPU model, kernel, and exact commit are recorded.
 - Warm BASELINE upper bound is strictly `<4ms`; warmup and sample evidence is valid; each warm kind has 50 measured samples; each cold scenario has 50 reloads with first-isolate evidence.
 - Warm maximum plus profiler resolution is judged against S2 `<7ms`, S3 `<8ms`, and S4 `<=2ms`; every over-budget method has an owner MIG and reason.
@@ -436,14 +442,15 @@ node scripts/check-migration-docs.mjs
 - No remote D1, production Cache API, Worker deployment, route, secret, or production data operation was performed.
 
 #### STOP
-- Any dependency is not DONE, or MIG-0639 U07's BASELINE-first implementation is not on `main`.
+- Any dependency is not DONE, MIG-0639 U07's BASELINE-first implementation is not on `main`, or required scenario/fixture ownership, exact inventory, receipt-reuse decision or formal eligibility contract is unresolved. No new measurement command is authorized by this work-order draft; the Lead supplies the exact approved command after resolving those gates.
 - Host is not Linux x86_64, provenance is incomplete, warmup/sample evidence is invalid, or BASELINE upper bound is unavailable or `>=4ms`.
-- Any expected status differs, any selected scenario is silently omitted, or cold first-isolate evidence is missing.
+- Any expected status differs, any required scenario is missing, provenance/cleanup fails, a STOP verdict occurs, raw observations are unavailable, or cold first-isolate evidence is missing. A zero exit code is not acceptance.
 - The run would require `--mode inproc`, `--d1 sim`, remote D1/Cache, a deployed Worker, secrets, route changes, or production access.
 - SA-085 official Workerd CPU / whole-request D1 read-count acceptance is requested; that remains a separate task and approval gate.
 
 #### Rollback
 - Revert this documentation-only Work Order refinement. It changes no runtime code, database, route, secret, deployment, or production resource.
+
 ### MIG-0609: 残る背景処理の CPU を測る（D-09）
 - **Model:** lead
 - **Readiness:** NEEDS_REFINEMENT — READY（D-14-1: 待ち条件だった MIG-0606 の harness は #341 `77f65d69` で main にある。計測は LOCAL だけ。実装は Sonnet、review は Opus）
@@ -1284,7 +1291,7 @@ PRをrevert。
 - U07: MIG-0660 へ分割（D-15-9）
 - 触らない: `app/**`, `src/lib/actions/**`
 #### Micro-units
-- **U05 integrity per check**（R-CORE → R-API）: 3 file を core へ移す（bridge の1行目 `// Compatibility bridge (MIG-0626, D-10): ...`）。core に `INTEGRITY_CHECK_IDS`（28 個、`runIntegrityChecks` の順）と `runIntegrityCheckById(db, id)` を足す（`runIntegrityChecks` は残し、同じ定義を使う）。`GET /api/admin-read/ops/integrity/:checkId`: 未知の id は 404、1 request = session + 1 文。`?run=1` の 501 は SPA が check id を1つずつ呼ぶ形に置き換え、`GET /ops/integrity` は `{ ran:false, results:[], checkIds }` を返す。
+- **U05 integrity per check**（R-CORE → R-API）: 3 file を core へ移す（bridge の1行目 `// Compatibility bridge (MIG-0626, D-10): ...`）。core に `INTEGRITY_CHECK_IDS`（36 個：base 29 件 + permission 7 件、`runIntegrityChecks` の順）と `runIntegrityCheckById(db, id)` を足す（`runIntegrityChecks` は残し、同じ定義を使う）。`GET /api/admin-read/ops/integrity/:checkId`: 未知の id は 404、1 request = session + 1 文。`?run=1` の 501 は SPA が check id を1つずつ呼ぶ形に置き換え、`GET /ops/integrity` は `{ ran:false, results:[], checkIds }` を返す。
 - **U06 deep health per check**（D-13-51）: 同じ形で `HEALTH_CHECK_IDS`（22 個）と `runHealthCheckById(db, id)`、`GET /api/admin-read/ops/health/checks/:checkId`。`?deep=1` の 501 は `checkIds` を返す形に置き換える。
 - **U07 RH-017**: MIG-0660 へ分割（D-15-9）。
 #### Test cases
@@ -2526,30 +2533,43 @@ Phase 6 共通契約のとおり（core への移動は bridge なので revert 
 
 ### MIG-0651: 動画の投稿・更新の API（SA-086, SA-088, SA-089）
 - **Model:** lead
-- **Readiness:** NEEDS_REFINEMENT — READY（D-15-1: MIG-0603 U03c を分割。MIG-0633 は DONE。body 上限は D-15-3。実装は Sonnet、review は Opus）
+- **Readiness:** NEEDS_REFINEMENT — READY（2026-12-02: SA-089 U04 を下記 U04a〜U04c に分割。lead 専用のまま。owner handoff / S3 / Workerd の証跡が揃うまで READY_FOR_SMALL_MODEL にしない）
 - **Recipe:** R-API, R-CORE
 - **Runtime:** S3
 - **Depends on:** MIG-0602, MIG-0633 / **Decisions:** D-0603-1 DECIDED, D-13-41, D-15-1, D-15-3, D-16-1（HTTP 契約。MIG-0716 / 0717 が契約先行で使う）
-- **Verified against:** `0a0f62a` (2026-10-26)
+- **Verified against:** `923d781edf23621e0433593a8651453be4c1bae9` (2026-12-02)
+
 #### Source snapshot
-- CURRENT: `src/lib/actions/video/createFreeVideo.ts:60`（SA-086、430 行）, `src/lib/actions/video/submitSlotVideo.ts:719`（SA-088、732 行）, `src/lib/actions/video/updateVideo.ts:802`（SA-089、815 行）。guard は `createFreeVideo.ts:61`、`submitSlotVideo.ts:93`、`updateVideo.ts:72`（`feature: "edit_video"`）。
-- 3 file の `src/lib/**` import は 28〜39 個（`video/*`, `slots/*`, `slot/reservationGroupsCore`, `queues/{wakeBudget,youtubeSyncWake}`, `db/{software,youtubeChannelCandidates}`, `socialLinks`, `youtube/id`, `notifications/*`, `staticRebuild/*`）。可視性の planner は使っていない（`rg planVideoVisibility` が 0 件）。
-- domain は `API_MATRIX.md:84,86`（`requiredFields.ts`, `assertAllowedVideoFieldChanges`, `buildVideoAuditSnapshot`, `resolveAllowedVideoEditSections`）。権限は core `canEditVideo`（`packages/server-core/src/auth/ownership.ts:539`）。
-- body 上限: CURRENT は `next.config.mjs` の `serverActions.bodySizeLimit`（8mb）。Hono 側は `apps/api/src/middleware/bodyLimit.ts`（MIG-0636 U01 の仕様、D-15-3）。
-- 呼び出し元: `src/components/forms/VideoForm.tsx`, `UnslottedPostForm.tsx`（MIG-0703 が SPA から呼ぶ）。
+- CURRENT SA-086: `src/lib/actions/video/createFreeVideo.ts:60`。CURRENT SA-088: `src/lib/actions/video/submitSlotVideo.ts:719`。CURRENT SA-089: `src/lib/actions/video/updateVideo.ts:69` (`updateVideoCore`), `:72` (`writeGuard({ feature: "edit_video" })`), `:739` (`buildVideoUpdatePlan`), `:765` (`applyVideoUpdatePlan`), `:779` (旧アイコン cleanup), `:788` (public reflection result), `:802` (exported action)。
+- CURRENT SA-089 guard: `src/lib/auth/writeGuard.ts:142-256`。呼び出しは `feature: "edit_video"` のみで、`requireActiveXId` / `requireApprovedActiveXId` / `identityRequirement` は指定していない。CURRENT order は session/user -> identity -> CostGuard -> `getApprovedXIds` -> edit-section resolution。Hono に投稿用 `post_video_unslotted` の approved-Active-X gate を流用してはならない。event staff/admin など Active X なしでも CURRENT が許すケースを拒否しない。
+- SA-089 planner/executor: `src/lib/video/videoSavePlan.ts:75` (`VideoSavePlan`), `:101` (`buildVideoUpdatePayload`), `:198` (`buildVideoUpdatePlan`), `:309` (`computeStagePermissionDeleteIds`), `:319` (`applyVideoUpdatePlan`), `:557` (static rebuild queue plan), `:561` (atomic executor), `:566` (Next post-commit effects)。`src/lib/video/videoSavePlanCore.ts` は domain `buildVideoAuditSnapshot` の compatibility bridge。MIG-0304 first-owner を維持する。
+- CURRENT update order: writeGuard -> target read -> request-local edit access snapshot -> software label / event / stage / member baselines -> FormData defaults and parse -> field/section permission checks -> part/event and YouTube duplicate checks -> event/answer planning -> icon resolution -> update plan -> atomic video/member/software/event/answer/derived-row/audit/Queue write -> icon cleanup -> pending-public-reflection result. Preserve error precedence and every omitted-vs-clear distinction.
+- `applyVideoUpdatePlan` reads existing event IDs with `MAX_ATOMIC_VIDEO_EVENTS + 1`, composes optimistic video CAS + strict audit + derived rows + software + members/chapters + event links + stage/general answers + static rebuild queue, then executes one atomic D1 plan. `executeVideoAtomicWritePlan` passes a shared `Set<QueueWakeKind>` to `mutateWithAudit`; when `staticRebuildWakeSource` is present, `mutateWithAudit` resolves the injected `QueueWakeHostLoader` and sends the static-rebuild wake only after the D1 batch commits. The same set is then used by the CURRENT `sendYoutubeSyncPendingWakeBestEffort` post-commit task. `runPostCommitBestEffort`, the YouTube wake, and `revalidatePath` remain in the CURRENT wrapper; the core extraction must preserve the static-rebuild wake receipt/set contract without importing Next ports.
+- CURRENT `src/lib/video/resolveVideoCreatorIcon.ts` imports `server-only` / `getEnv()` and writes R2; it must not be imported by Hono. The #511 SA-086 Hono adapter was extracted at source/test checkpoint `f2515ead461c55fa7841e255b8226c3887ee2d66` into `apps/api/src/routes/videos/videoIcon.ts` (`loadAllowedXMediaIcons`, `resolveHonoVideoCreatorIcon`, `rollbackUploadedVideoIcon`). `submit.ts` imports that adapter and passes `existingIconUrl: null` to preserve SA-086 create defaults; U04 reuses the same Hono-only adapter for SA-089 update, passing the target's current icon URL. The Next server-only resolver remains separate.
+- Live owner boundaries (not main integration): PR #511 / MIG-0651 owns its current SA-089 candidate helpers and additive package exports. PR #473 / MIG-0650 owns member write/canonicalization helpers including `src/lib/video/replaceVideoMembers.ts`, `packages/server-core/src/video/replaceVideoMembers.ts`, `src/lib/video/atomicWritePlan.ts`, `apps/api/src/routes/videos/index.ts`, `packages/server-core/package.json`, and `packages/contracts/src/index.ts`. Those files are not available as main dependencies until #473 merges or its owner records an explicit handoff. Do not duplicate or edit those paths from #511.
+- Source snapshot is based on current main. PR-only helper modules are candidates, not main dependencies; re-check their exact branch head and tree before using them.
+
 #### Owned paths
-- 新規: `+apps/api/src/routes/videos/submit.ts`, `+packages/contracts/src/videoSubmit.ts`, `+apps/api/test/videoSubmit.parity.test.mjs`
-- 新規（D-15-3。MIG-0636 が先に merge していればそちらを使い、作らない）: `+apps/api/src/middleware/bodyLimit.ts`, `+apps/api/test/bodyLimit.test.mjs`
-- 変更（bridge）: U01 の表で core へ移す `src/lib/video/*.ts`・`src/lib/slots/*.ts` など, `packages/server-core/package.json`（exports）
-- 変更: `apps/api/src/routes/videos/index.ts`（mount 1 行）, `packages/contracts/src/index.ts`, `docs/migration/API_MATRIX.md`
-- 触らない: `src/lib/actions/**`, `apps/api/src/middleware/writeOrigin.ts`, `apps/api/src/auth/session.ts`, MIG-0650 の owned paths
+- Existing U01–U03 paths remain as already recorded in the MIG-0651 owner work-item.
+- U04 new: `packages/server-core/src/video/updateMutation.ts`; `packages/server-core/test/updateMutation.test.mjs`; `apps/api/src/routes/videos/videoIcon.ts`; `apps/api/src/routes/videos/update.ts`; `packages/contracts/src/videoUpdate.ts`; `apps/api/test/videoUpdate.parity.test.mjs`.
+- U04 changed: `src/lib/video/videoSavePlan.ts` (CURRENT compatibility wrapper; preserve exported signatures); `apps/api/src/routes/videos/submit.ts` (use the shared Hono icon adapter).
+- Shared owner-gated paths: `packages/server-core/package.json` (one additive `./video/updateMutation` export), `packages/contracts/src/index.ts` (one additive video-update contract export), and `apps/api/src/routes/videos/index.ts` (one route mount and `edit_video` write-stack option). Change these only after #473 merges or its owner explicitly hands off; preserve every existing additive export and route.
+- Do not change: `src/lib/actions/video/updateVideo.ts`; `src/lib/video/videoSavePlanCore.ts` / MIG-0304 domain audit snapshot; `src/lib/video/replaceVideoMembers.ts` and MIG-0650 member/atomic-write paths before handoff; `apps/api/src/middleware/writeOrigin.ts`; `apps/api/src/auth/session.ts`; production bindings or secrets.
+
 #### Micro-units
-- **U01 inventory + core move**: 3 SA の import を「core に既にある / bridge で移す / Hono では使わない（`revalidatePath` など）」に分けて work item に表で書く。移すものは bridge 付き、中身は変えない。1 PR の差分が大きくなる場合は U01 だけで先に PR を出してよい（R-CORE）。
-- **U02 SA-086**: `POST /api/videos/free`。
-- **U03 SA-088**: `POST /api/slots/:slotId/video`（枠の所有・締切・Active X は CURRENT の順）。
-- **U04 SA-089**: `PATCH /api/videos/:videoId`（編集 section の許可は `resolveAllowedVideoEditSections`）。
-- write stack は MIG-0650 と同じ `videoWriteStack`（CURRENT の guard option をそのまま）。3 route とも `bodyLimit` を通す（上限は SA ごとの表。CURRENT 8 MiB）。queue 行・通知行は同じ batch、YouTube sync の wake も 0（`youtube_sync` の D1 行は CURRENT と同じ batch に書く。回収は sync-jobs の cron `7,52 * * * *`、`workers/sync-jobs/wrangler.toml:12`）。
+- **U01 inventory + core move:** keep the existing three-SA import inventory and compatibility bridges. Reuse the exact #511 owner-branch helpers for update payload, edit-section resolution, and static rebuild flags only after verifying their published tree and exact-head CI; do not recreate them on main or copy their logic.
+- **U02 SA-086:** `POST /api/videos/free`; preserve multipart validation, 8 MiB body cap, active-X/required-field/duplicate checks, atomic audit/Queue writes, R2 icon compensation, and Hono wake=0.
+- **U03 SA-088:** `POST /api/slots/:slotId/video`; preserve slot ownership, group identity, deadline and Active X denial order, full slot/video/member/question audit and one atomic batch. Reuse MIG-0657's versioned predicate only after its owner merge/handoff; do not duplicate its SQL.
+- **U04a SA-089 shared mutation boundary:** after MIG-0650 member-write dependencies are on main or explicitly handed off, move only the D1 read / mutation-plan assembly / single atomic execution portion of `applyVideoUpdatePlan` into `packages/server-core/src/video/updateMutation.ts`. Keep the CURRENT `applyVideoUpdatePlan(db, plan): Promise<boolean>` signature as a bridge wrapper. The core accepts a Drizzle handle, explicit `wakeMode: "current" | "noop"`, and an optional injected `QueueWakeHostLoader` port; it creates and passes the existing `Set<QueueWakeKind>` to `mutateWithAudit`, then returns `{ staticRebuildEnqueued, wakeSentKinds }` after commit. In `current` mode, set `staticRebuildWakeSource: "web"` only when the queue batch has rows and pass the lazy Next loader; in `noop` mode omit both wake sources and the loader so `mutateWithAudit` does not resolve a Queue host or send a wake. Keep the core free of Next, Hono, env, bindings, `server-only`, and `revalidatePath` imports. The two callers are the unchanged Next wrapper and the new Hono update route in this same PR; do not create a one-caller abstraction. The Next wrapper retains `runPostCommitBestEffort`, uses the returned `wakeSentKinds` for `sendYoutubeSyncPendingWakeBestEffort`, and performs `revalidatePath` / Next public-reflection handling. Hono uses `noop` and relies on the durable D1 Queue rows plus cron recovery. If any dependency used by the atomic builder remains Next-only or is owned by #473 without handoff, STOP and record the exact path/owner instead of copying or widening the helper.
+- **U04b SA-089 Hono candidate:** add `PATCH /api/videos/:videoId` in `apps/api/src/routes/videos/update.ts`, using the existing video write stack with feature `edit_video` and `limitVideoActionBody("SA-089")` at the CURRENT 8 MiB cap. CURRENT `writeGuard({ feature: "edit_video" })` does not require an approved Active X; therefore the Hono stack must omit the `activeX` requirement (do not pass false/false) and run `costGuardMiddleware("edit_video")` after identity. Supply the same `approvedXIds` input to `resolveVideoEditAccessContext` using the canonical request-local projection or `getApprovedXIds`; count that read in the request-wide S3 budget. Preserve the CURRENT FormData field contract and denial order. Reuse the U04a core mutation function with `wakeMode: "noop"` and no Queue host loader, shared domain/contract validators, and Hono icon adapter extracted from SA-086. Keep the route unmounted until the owner-gated `index.ts` update is safe. Do not call `src/lib/actions/video/updateVideo.ts` from Hono and do not edit auth/session/origin middleware.
+- **U04c SA-089 mount + parity:** after the #473 owner gate is resolved, extend `videoWriteStack` with an explicit `edit_video` case (no approved-Active-X gate; separate CostGuard after identity), add exactly one mount for `PATCH /api/videos/:videoId`, export the contract, and add the route parity suite. Hono writes durable `youtube_sync` / static rebuild rows in the same atomic D1 batch but omits both notification/static-rebuild wake sources and the Queue host loader (`wake=0`, D-0603-1); cron recovers the durable rows. CURRENT Next retains the `staticRebuildWakeSource: "web"` post-commit wake and the YouTube sync wake. R2 icon upload occurs before the D1 batch and only the uploaded key is compensated on failure; replaced-icon cleanup remains best-effort after commit.
+
+- **U04 HTTP target identity — Lead decision required before mount:** CURRENT `updateVideoCore` reads and trims `String(formData.get("video_id") ?? "")` and rejects empty. TARGET adds URL `:videoId`. Preserve one canonical ID throughout authorization, target reads, mutation plan, CAS, audit, R2 key/compensation and response. Proposed compatibility baseline for review: require one nonempty body `video_id` matching the decoded URL identity after the approved CURRENT-compatible normalization; reject missing, ambiguous duplicate or mismatching IDs with zero D1 writes/batches and zero R2 effects. If the Lead chooses URL-only identity or an optional redundant body ID instead, record that explicit D-16-1 contract disposition and exact error/status/precedence before implementation/mount. Do not silently use different identities for authorization and execution. The proposal is not a new adopted public contract.
+
 #### Test cases
+
+**Existing SA-086 / SA-088 / shared acceptance (retain the historical T01–T07 identifiers and obligations).** Existing #511 suite/checkpoint IDs and historical evidence are not reassigned to SA-089. Record exact case/commit mapping if a suite uses a more granular test name.
+
 | ID | 入力/操作 | 期待 |
 | --- | --- | --- |
 | T01 | 投稿済みの枠で再投稿 | CURRENT と同じ拒否 |
@@ -2559,27 +2579,67 @@ Phase 6 共通契約のとおり（core への移動は bridge なので revert 
 | T05 | body 8 MiB ちょうど / +1 byte | 通る / 413 |
 | T06 | 別 origin・未ログイン・BAN・Active X 無し | CURRENT と同じ拒否、書き込み 0 |
 | T07 | wake 数 | CURRENT n 回 vs Hono 0（`DOCUMENTED DIFFERENCE D-0603-1`） |
+
+**Additional SA-089 U04 acceptance (new IDs, separate from T01–T07).** All of these are additive; the previous three-action acceptance stays mandatory.
+
+| ID | 入力/操作 | 期待 |
+| --- | --- | --- |
+| U04-T01 | admin / event privilege / normal owner / collaborator × section permissions, including no-Active-X CURRENT-allowed cases | CURRENT と全件一致。拒否時は D1 write 0 |
+| U04-T02 | omitted / explicit clear / null / default FormData fields、yomi、slotted part、initial YouTube attach | CURRENT と field 単位で一致 |
+| U04-T03 | invalid / duplicate YouTube、event part・event limit、custom answer・stage permission validation | CURRENT と同じ拒否順・文言・status |
+| U04-T04 | member / chapter / software / event link / derived row update | canonical IDs、順序、row values、audit before/after が CURRENT と一致 |
+| U04-T05 | stale video/event/member/question CAS と batch failure | strict audit / all mutation / Queue rows が一括 rollback。部分 commit 0 |
+| U04-T06 | public/private、creator/member identity、event projection の fan-out | Queue target type / ID / reason / priority / order が CURRENT と一致 |
+| U04-T07 | icon keep / none / existing / upload、invalid file、R2 put failure、D1 failure、replaced icon cleanup | 2 MiB icon cap、R2 key isolation、uploaded-key compensation、旧 icon の best-effort cleanup が維持 |
+| U04-T08 | body 8 MiB exactly / +1 byte、multipart boundary、duplicate scalar keys | exactly 8 MiB は通る、+1 は 413、重複/不正 form は fail-closed |
+| U04-T09 | cross-origin / anonymous / banned / ToS / CostGuard / no approved Active X | CURRENT guard order・status・message。D1 writes 0 |
+| U04-T10 | full real-cookie Hono request read meter + atomic batch | session/guard/approvedXIds を含む request-wide D1 pre-reads <=3、mutating D1 batch exactly 1。helper 単体 read count で代用しない |
+| U04-T11 | Queue / YouTube sync wake count | Hono wake=0、durable D1 rows が同じ batch。CURRENT Next static-rebuild / YouTube sync wakes は維持 |
+| U04-T12 | `src/components/forms/*.contract.test.mjs` の既存5件 | すべて PASS |
+| U04-T13 | SA-089 URL `:videoId` vs FormData `video_id`: exact match, missing/empty, mismatch, duplicate, whitespace/encoding edge cases | Resolve one target under the Lead-approved HTTP identity rule below; invalid/ambiguous/mismatched IDs fail before target-dependent writes or R2 effects. For success, auth/read/CAS/audit/R2/mutation use the same ID; verify CURRENT-compatible error order and the explicitly approved transport error/status. |
+
 #### Commands
 ```bash
 npm run build --workspace=@flamenode/api
-node --test apps/api/test/videoSubmit.parity.test.mjs apps/api/test/bodyLimit.test.mjs
+node --test apps/api/test/videoUpdate.parity.test.mjs apps/api/test/videoSubmit.parity.test.mjs apps/api/test/bodyLimit.test.mjs
 npm run test --workspace=@flamenode/server-core
 node scripts/check-server-core-boundaries.mjs
 npm run check:slot-domain-limits
+npm run test --workspace=@flamenode/domain
 npm run test:critical
-npm run typecheck && npm run test:unit && npm run test:integration
+npm run typecheck
+npm run test:unit
+npm run test:integration
+npm run check:migration-work-items
+npm run check:project-docs
 ```
+- S3 は request 全体で事前 D1 reads <=3 + atomic batch 1回。S4 session read を含める。approved X list / member / event / question reads を含む。helper 単体 read count は受入証拠にしない。
+- CPU は `ZERO_1102.md` §5 の公式非本番 Worker/tail で warm max <8ms を判定し、normal / limit / invalid / cold を各50回以上記録する。cold は別集計。MIG-0606 harness / authorized quiet nonproduction runner が使えない間は **未計測** と記録し、推定値や Node/SQLite wall time で合格にしない。
+
 #### Ledger updates
-`API_MATRIX.md` の SA-086 / 088 / 089 に Hono endpoint と body 上限。`FILE_MIGRATION_MATRIX.md` に新規 file と bridge の行。
+- `API_MATRIX.md` SA-086 / SA-088 / SA-089 に全3 actionの Hono endpoint、body 上限、CURRENT guard / permission / atomic mutation / Queue parity を記録。SA-089 には追加で PATCH method、Lead-approved URL/body identity rule、FormData request、response/error contract、8 MiB cap、guard stack、Hono wake=0 を記録。
+- `FILE_MIGRATION_MATRIX.md` に U04 の新規 core / Hono adapter / route / contract / test と CURRENT bridge を追加し、既存 SA-089 / MIG-0304 first-owner 行を保持する。
+- `STATUS.md` は通常 writer checkpoint で編集しない。DONE / next READY の統合時だけ更新する。
+- UX/FN: dashboard edit / submission fields、FN-PER-002、FN-PER-003、FN-PLAT-003、FN-X-002。既存 UX/FN ID を変更・削除しない。
+
 #### DONE checklist
-- [ ] U01〜U04 が DONE、T01〜T07 が PASS
-- [ ] `src/components/forms/*.contract.test.mjs` 5 件が PASS のまま
+- [ ] U01〜U04c が完了し、既存 T01〜T07 と追加 U04-T01〜U04-T13 がすべて PASS。過去の T01〜T07 証跡は新規 U04-Txx の代用にしない。
+- [ ] SA-089 CURRENT vs Hono parity が field / error / audit / Queue / R2 単位で一致
+- [ ] request-wide S3 <=3 + atomic batch 1、公式 warm Workerd max <8ms
+- [ ] server-core boundary / API build / typecheck / critical / unit / integration / form contract がすべて PASS
+- [ ] independent final-head review と exact-head mandatory CI が PASS。Phase / production cutover は別ゲート
+
 #### STOP
-- 枠の予約・提出の transaction 境界を変える必要が出たら止める。
-- `writeOrigin.ts` / `session.ts` を変える必要が出たら止める。
-- R2 の本番書き込み・Queue binding が必要になったら止める。
+- SA-088 / U03 の枠予約・提出 transaction 境界を変更する必要が出た場合 STOP。MIG-0657 owner の versioned predicate と既存 acceptance を保ち、別途判断を求める。
+- SA-089 の URL / body identity rule、重複 scalar / mismatch / missing ID の拒否順・status が Lead に採択されていない場合、candidate は unmounted のまま。仕様の意味変更を既成事実化しない。
+- MIG-0650 の member mutation dependency または shared manifest / route-index の owner handoff が無い場合、その path は編集せず U04a/U04c を BLOCKED。
+- request-wide S3 <=3 を満たすため `writeOrigin.ts` / `session.ts` / shared auth semantics を変える必要がある場合 STOP。MIG-0689 / MIG-0714 owner と別途調整し、MIG-0651 で横取りしない。
+- permission / visibility / transaction / audit order / Queue targets / CURRENT error contract の意味変更が必要なら STOP。
+- R2 bucket binding / secret / production data / Remote D1 / Worker Route / deploy の変更はしない。既存 binding の nonproduction test で検証できない場合 STOP。
+- S3 / official CPU / real-cookie evidence が取れない場合、route candidate は unmounted / Draft のままにする。
+
 #### Rollback
-Phase 6 共通契約のとおり。
+U04a〜U04c の core module / CURRENT bridge / Hono icon adapter / route / mount / contract / test / ledger を同一PRでrevertする。CURRENT `updateVideo` Server Action 本体、MIG-0304 domain audit snapshot、MIG-0650 member helpers は変更しない。R2 upload failure はこのrequestで作成したkeyのみを削除し、既存icon objectを削除しない。Production / Remote D1 / Worker Route / secrets / deployment / data operation は対象外。
 
 ### MIG-0652: イベントの作成・更新・削除・ID 変更の API（SA-021..024）
 - **Model:** lead
