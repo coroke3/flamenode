@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   chunkRowsByJsonByteSize,
   jsonUtf8ByteLength,
+  serializeManagedChapterSnapshotRows,
   VIDEO_CHAPTER_JSON_MAX_BYTES,
   VIDEO_CHAPTER_JSON_MAX_BINDS,
 } from "../src/video/chapterJsonChunking.ts";
@@ -93,4 +94,28 @@ test("MIG-0650 U03d-2a: legacy Next source remains a compatibility re-export, no
   assert.match(oldFile, /export \{[\s\S]*VIDEO_CHAPTER_JSON_MAX_BYTES[\s\S]*\} from "@flamenode\/server-core\/video\/chapterJsonChunking"/);
   assert.doesNotMatch(oldFile, /const JSON_ENCODER = new TextEncoder/);
   assert.doesNotMatch(oldFile, /export function chunkRowsByJsonByteSize/);
+});
+
+test("MIG-0650 SA-085: managed CAS bind overflow releases payloads and preserves late row-size errors", () => {
+  const exact = ["x".repeat(250)]; // ["..."] plus outer [] = 256 bytes.
+  for (const limit of [1, 2, 89, 90]) {
+    const rows = Array.from({ length: limit }, () => exact);
+    const expected = originalChunk(rows, 256).map(chunk => JSON.stringify(chunk));
+    assert.equal(expected.length, limit);
+    assert.deepEqual(serializeManagedChapterSnapshotRows(rows, 256, limit), expected);
+    assert.throws(() => serializeManagedChapterSnapshotRows([...rows, exact], 256, limit),
+      { message: "video_chapter_json_bind_limit_exceeded" });
+    assert.throws(() => serializeManagedChapterSnapshotRows([...rows, exact, ["x".repeat(251)]], 256, limit),
+      { message: "video_chapter_json_row_too_large" });
+  }
+  assert.deepEqual(serializeManagedChapterSnapshotRows([], 256, 1), ["[]"]);
+  const mixed = [[null, 1.25, "日本語😀"], ["\\\"\n\t\u0000", "\uD800"], ["x".repeat(120)]];
+  for (const limit of [256, 300, 1024]) {
+    const expected = originalChunk(mixed, limit).map(chunk => JSON.stringify(chunk));
+    assert.deepEqual(serializeManagedChapterSnapshotRows(mixed, limit, 90), expected);
+  }
+  for (const [bytes, binds] of [[255, 1], [1000001, 1], [256, 0], [256, 91], [NaN, 1], [256, 1.5]]) {
+    assert.throws(() => serializeManagedChapterSnapshotRows([], bytes, binds),
+      { message: "video_chapter_json_chunk_limit_invalid" });
+  }
 });

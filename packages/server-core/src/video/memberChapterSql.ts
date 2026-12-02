@@ -9,6 +9,7 @@ import { videoChapters } from "@flamenode/db/schema";
 import {
   chunkRowsByJsonByteSize,
   jsonUtf8ByteLength,
+  serializeManagedChapterSnapshotRows,
   VIDEO_CHAPTER_JSON_MAX_BINDS,
   VIDEO_CHAPTER_JSON_MAX_BYTES,
 } from "./chapterJsonChunking.ts";
@@ -110,31 +111,7 @@ export function buildVideoChapterBulkInsertSql(
  * generic insert/delete builders (including their legacy inputs) untouched.
  */
 function buildManagedChapterSnapshotSource(rows: readonly (readonly unknown[])[]) {
-  const encoder = new TextEncoder();
-  const payloads: string[] = [];
-  let parts: string[] = [];
-  let bytes = 2;
-  const flush = () => {
-    payloads.push("[" + parts.join(",") + "]");
-    parts = [];
-    bytes = 2;
-  };
-  for (const row of rows) {
-    const json = JSON.stringify(row);
-    const rowBytes = encoder.encode(json).byteLength;
-    if (rowBytes + 2 > VIDEO_CHAPTER_JSON_MAX_BYTES) {
-      throw new Error("video_chapter_json_row_too_large");
-    }
-    if (parts.length > 0 && bytes + 1 + rowBytes > VIDEO_CHAPTER_JSON_MAX_BYTES) {
-      flush();
-    }
-    parts.push(json);
-    bytes += (parts.length > 1 ? 1 : 0) + rowBytes;
-  }
-  if (parts.length > 0 || payloads.length === 0) flush();
-  if (payloads.length > VIDEO_CHAPTER_JSON_MAX_BINDS) {
-    throw new Error("video_chapter_json_bind_limit_exceeded");
-  }
+  const payloads = serializeManagedChapterSnapshotRows(rows);
   return sql.join(
     payloads.map(payload => sql`SELECT value FROM json_each(${payload})`),
     sql` UNION ALL `,
