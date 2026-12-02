@@ -161,7 +161,7 @@ test("MIG-0731 U01: list rejects incomplete pages and contradictory degraded rec
       users: view === "discord" ? Array.from({ length: count }, (_, i) =>
         ({ ...fixture.users[0], id: "u-" + i })) : [],
       xUsers: view === "xid" ? Array.from({ length: count }, (_, i) =>
-        ({ ...xRow, id: "x-" + i })) : [],
+        ({ ...xRow, id: "x-" + String(i).padStart(3, "0") })) : [],
     });
     for (const [page, total, count] of [[1, 0, 0], [1, 1, 1], [1, 50, 50],
       [1, 51, 50], [2, 51, 1], [2, 50, 0], [100, 3, 0]]) {
@@ -292,7 +292,7 @@ test("MIG-0731 U02: detail/edit receipts require exact ID and bounded unique lin
   for (const id of ["other", "U1", "u1 "]) {
     assert.deepEqual(await read(base).getUserEdit(id), { status: "unavailable" });
   }
-  const ids = Array.from({ length: 100 }, (_, i) => "x-" + i);
+  const ids = Array.from({ length: 100 }, (_, i) => "x-" + String(i).padStart(3, "0"));
   for (const patch of [{ xUserIds: [] }, { xUserIds: ids }, { xUserIds: ids, truncated: true }]) {
     assert.equal((await read({ ...base, ...patch }).getUserEdit("u1")).status, "ok");
   }
@@ -416,6 +416,55 @@ test("MIG-0731 U01/U02: chronological receipts preserve the producer's raw desce
   ]) {
     await read({ ...fixture, paging: { ...fixture.paging, total: values.length },
       users: makeRows(fixture.users[0], "created_at", values) }, "list", expected);
+  }
+});
+
+test("MIG-0731 U01/U02: X-ID list, detail and edit receipts preserve SQLite BINARY ordering", async () => {
+  const xRow = { id: "x", x_name: "X", icon_url: null, approval_status: "approved",
+    primary_auth_user_id: null, primary_auth_user_name: null,
+    linked_auth_user_count: 2, active_holder_count: 1 };
+  const edit = { user: { id: "u1", name: null, role: "user", is_banned: 0,
+    can_create_events: 1, is_notification_enabled: 1 }, truncated: false };
+  // A binary UTF-8 oracle, not JS localeCompare or UTF-16 order.
+  const ordered = ids => [...ids].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  const seeds = ["0", "A", "Z", "_", "a", "a0", "a00", "aa", "z",
+    "e\u0301", "\u00e9", "日本語", "\ue000", "\uffff", "\u{10000}", "\u{1f600}"];
+  const unicode = ordered(seeds);
+  assert.ok(unicode.indexOf("\ue000") < unicode.indexOf("\u{10000}"));
+  const read = async (kind, ids, expected, truncated = false) => {
+    const payload = kind === "list" ? { ...fixture, view: "xid", q: "", users: [],
+      paging: { page: 1, pageSize: 50, total: ids.length },
+      xUsers: ids.map(id => ({ ...xRow, id })) }
+      : kind === "detail" ? { ...detailFixture, xIds: ids.map(id => ({ ...detailFixture.xIds[0], id })) }
+      : { ...edit, xUserIds: ids, truncated };
+    const path = kind === "list" ? "/api/admin-read/users?view=xid"
+      : kind === "detail" ? "/api/admin-read/users/u1" : "/api/admin-read/users/u1/edit";
+    let calls = 0;
+    const api = createAdminUsersApi(async (url, init) => {
+      calls++;
+      assert.equal(url, path);
+      assert.equal(init.method, "GET");
+      assert.equal(init.cache, "no-store");
+      return response(200, payload);
+    });
+    const result = kind === "list" ? await api.getUsers({ view: "xid" })
+      : kind === "detail" ? await api.getUserDetail("u1") : await api.getUserEdit("u1");
+    assert.equal(calls, 1);
+    if (expected) assert.deepEqual(result, { status: "ok", data: payload });
+    else assert.deepEqual(result, { status: "unavailable" });
+  };
+  for (const kind of ["list", "detail", "edit"]) {
+    for (const ids of [[], ["x"], unicode, ["A", "a"], ["a", "a0"], ["\ue000", "\u{10000}"]]) {
+      await read(kind, ids, true);
+    }
+    for (const ids of [["a", "A"], ["a0", "a"], ["\u{10000}", "\ue000"],
+      [...unicode].reverse(), ["a", "a"]]) await read(kind, ids, false);
+    const cap = kind === "list" ? 50 : 100;
+    const full = Array.from({ length: cap }, (_, i) => "x-" + String(i).padStart(3, "0"));
+    await read(kind, full, true, kind === "edit");
+    const swapped = [...full];
+    [swapped[cap - 2], swapped[cap - 1]] = [swapped[cap - 1], swapped[cap - 2]];
+    await read(kind, swapped, false, kind === "edit");
   }
 });
 

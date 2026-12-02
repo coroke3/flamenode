@@ -64,6 +64,25 @@ function hasDescendingTimestamp<T>(rows: readonly T[], timestamp: (row: T) => nu
   return true;
 }
 
+/** Hono orders all three X-ID collections by the raw TEXT primary key.
+ * SQLite BINARY compares UTF-8 bytes; localeCompare and UTF-16 code-unit
+ * ordering differ for legacy Unicode IDs. Never sort or normalize a receipt.
+ */
+function hasAscendingXId<T>(rows: readonly T[], idOf: (row: T) => string): boolean {
+  const encoder = new TextEncoder();
+  let previous: Uint8Array | undefined;
+  for (const row of rows) {
+    const bytes = encoder.encode(idOf(row));
+    if (previous) {
+      let i = 0;
+      while (i < previous.length && i < bytes.length && previous[i] === bytes[i]) i++;
+      if (i === bytes.length || (i < previous.length && previous[i] > bytes[i])) return false;
+    }
+    previous = bytes;
+  }
+  return true;
+}
+
 function validUserList(data: AdminUsersResponse, query: UsersQuery): boolean {
   const view = normalizeUsersTab(query.view);
   const q = view === "permissions" ? "" : query.q || "";
@@ -86,6 +105,7 @@ function validUserList(data: AdminUsersResponse, query: UsersQuery): boolean {
   if (rows.length !== expected ||
       rows.some(row => !row.id) || new Set(rows.map(row => row.id)).size !== rows.length) return false;
   if (view === "discord" && !hasDescendingTimestamp(data.users, row => row.created_at)) return false;
+  if (view === "xid" && !hasAscendingXId(data.xUsers, row => row.id)) return false;
   if (data.degraded && (data.paging.total !== 0 ||
       data.permissionSettings.default_editable_fields !== null ||
       data.permissionSettings.upcoming_editable_fields !== null)) return false;
@@ -111,7 +131,8 @@ function validUserDetail(data: AdminUserDetailResponse, id: string): boolean {
   }
   // Each history is ordered independently by its selected SQL timestamp.
   // Do not sort, fill, or deduplicate across timelines to repair a receipt.
-  if (!hasDescendingTimestamp(data.recentVideos, row => row.created_at) ||
+  if (!hasAscendingXId(data.xIds, row => row.id) ||
+      !hasDescendingTimestamp(data.recentVideos, row => row.created_at) ||
       !hasDescendingTimestamp(data.linkRequests, row => row.requested_at) ||
       !hasDescendingTimestamp(data.recentByOperator, row => row.created_at) ||
       !hasDescendingTimestamp(data.recentOnUser, row => row.created_at)) return false;
@@ -167,7 +188,8 @@ export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(pa
       const { xUserIds, truncated } = parsed.data;
       if (xUserIds.length > LINKED_X_LIMIT ||
           (truncated && xUserIds.length !== LINKED_X_LIMIT) ||
-          xUserIds.some(x => !x) || new Set(xUserIds).size !== xUserIds.length) {
+          xUserIds.some(x => !x) || new Set(xUserIds).size !== xUserIds.length ||
+          !hasAscendingXId(xUserIds, id => id)) {
         return { status: "unavailable" };
       }
       return { status: "ok", data: parsed.data };
