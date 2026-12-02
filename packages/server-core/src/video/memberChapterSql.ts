@@ -128,7 +128,10 @@ function useSimpleManagedChapterOwners(memberIds: readonly string[]): boolean {
     !/[^ -~]/.test(id) && !id.includes(":member") && !id.includes(":legacy"));
 }
 
-function managedChapterOwnerMatcher(memberIds: readonly string[], simpleOwners: boolean) {
+export function managedChapterOwnerMatcher(
+  memberIds: readonly string[],
+  simpleOwners = useSimpleManagedChapterOwners(memberIds),
+) {
   if (!simpleOwners) {
     return (chapterId: string) => memberIds.some(id =>
       chapterId.startsWith(id + ":legacy:") || chapterId.startsWith(id + ":member:"));

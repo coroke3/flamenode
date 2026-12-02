@@ -673,3 +673,48 @@ test("MIG-0650 U03as pending X placeholders cannot seed unapproved profile metad
   assert.deepEqual(valid.expectedChanges, [null, 1]);
   assert.match(valid.queries[1].sql, /INSERT INTO x_users/);
 });
+
+test("MIG-0650 SA-085: indexed owner validation preserves nested and legacy chapter identity", () => {
+  const owners = [member("root", "alice"), member("root:member:inner", "bob"),
+    member("旧:legacy:owner", "carol"), member(" spaced ", "dan")];
+  const base = {
+    beforeSnapshotRows: owners, afterSnapshotRows: owners,
+    existingPublicCount: owners.length, chaptersChanged: true,
+  };
+  const old = [chapter("root:legacy:archive:member:9"),
+    chapter("root:member:inner:legacy:1", { x_user_id: "bob" }),
+    chapter("旧:legacy:owner:member:0", { x_user_id: "carol" })];
+  const next = [chapter("root:member:0"),
+    chapter("root:member:inner:member:29", { x_user_id: "bob" }),
+    chapter("旧:legacy:owner:member:1", { x_user_id: "carol" }),
+    chapter(" spaced :member:2", { x_user_id: "dan" })];
+  const plan = build({ ...base, existingManagedChapters: old, nextManagedChapters: next });
+  assert.deepEqual(plan.expectedChanges, [null, old.length, next.length]);
+  for (const invalid of [
+    chapter("root:member:inner:member:29", { x_user_id: "alice" }),
+    chapter("root:member:inner:member:30", { x_user_id: "bob" }),
+    chapter("root:member:inner:member:01", { x_user_id: "bob" }),
+    chapter("root:member:inner:legacy:1", { x_user_id: "bob" }),
+    chapter("root:member:0:member:1"),
+    chapter("root:member:"),
+    chapter("root:member:9:"),
+  ]) {
+    const c = collector();
+    assert.throws(() => buildVideoMemberWriteMutationBatch(c.db, {
+      videoId: "video-1", ...base, hiddenCarryRows: [], newXUsers: [],
+      existingManagedChapters: old, nextManagedChapters: [invalid], membersChanged: false,
+    }), /video_member_write_unowned_next_chapter/);
+    assert.equal(c.queries.length, 0);
+  }
+  const maxOwners = Array.from({ length: 100 }, (_, i) => member("member_" + i, "x_" + i));
+  const maxChapters = maxOwners.flatMap(owner => Array.from({ length: 30 }, (_, i) =>
+    chapter(owner.id + ":member:" + i, { x_user_id: owner.x_user_id })));
+  const max = build({
+    beforeSnapshotRows: maxOwners, afterSnapshotRows: maxOwners,
+    existingPublicCount: maxOwners.length, existingManagedChapters: [],
+    nextManagedChapters: maxChapters, chaptersChanged: true,
+  });
+  assert.equal(max.expectedChanges[0], null);
+  assert.equal(max.expectedChanges.slice(1).reduce((sum, count) => sum + count, 0), 3000);
+  assert.ok(max.queries.slice(1).every(q => /INSERT INTO video_chapters/i.test(q.sql)));
+});

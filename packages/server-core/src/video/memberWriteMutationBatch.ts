@@ -30,6 +30,7 @@ import { managedChapterRowsEqual } from "./memberChapterAudit.ts";
 import {
   buildVideoChapterBulkDeleteSql,
   buildVideoChapterBulkInsertSql,
+  managedChapterOwnerMatcher,
 } from "./memberChapterSql.ts";
 
 type MemberRow = typeof videoMembers.$inferSelect;
@@ -148,21 +149,22 @@ export function buildVideoMemberWriteMutationBatch(
   if (chaptersChanged) {
     const beforeMemberIds = beforeSnapshotRows.map(row => row.id);
     const nextChapterCountByMemberId = new Map<string, number>();
-    const oldChapterIsManaged = (id: string): boolean =>
-      beforeMemberIds.some(memberId =>
-        id.startsWith(memberId + ":legacy:") ||
-        id.startsWith(memberId + ":member:"));
+    // Reuse the full-set guard's literal owner matcher, including its legacy
+    // fallback. This only validates the plan; it does not wire the guard SQL.
+    const oldChapterIsManaged = managedChapterOwnerMatcher(beforeMemberIds);
     if (existingManagedChapters.some(row => !oldChapterIsManaged(row.id))) {
       throw new RangeError("video_member_write_unowned_existing_chapter");
     }
+    const nextMembersById = new Map(afterSnapshotRows.map(member => [member.id, member]));
     for (const row of nextManagedChapters) {
-      const owner = afterSnapshotRows.find(member => {
-        const prefix = member.id + ":member:";
-        if (!row.id.startsWith(prefix)) return false;
-        const suffix = row.id.slice(prefix.length);
-        return /^(0|[1-9][0-9]*)$/.test(suffix) &&
-          Number(suffix) < 30;
-      });
+      // The accepted numeric suffix cannot contain ":member:", so only the
+      // last literal marker can separate the owner and index. This remains
+      // exact for legacy IDs containing earlier or overlapping markers.
+      const marker = row.id.lastIndexOf(":member:");
+      const suffix = marker < 0 ? "" : row.id.slice(marker + ":member:".length);
+      const owner = /^(0|[1-9][0-9]*)$/.test(suffix) && Number(suffix) < 30
+        ? nextMembersById.get(row.id.slice(0, marker))
+        : undefined;
       if (!owner || row.x_user_id !== owner.x_user_id ||
           row.visibility !== "public") {
         throw new RangeError("video_member_write_unowned_next_chapter");
