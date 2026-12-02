@@ -152,7 +152,17 @@ export async function putVisibilityManifestWithCas(
         body,
         putOptions,
       );
-      if (result != null) return;
+      if (result !== null) {
+        // Native R2 returns an object on a successful PUT and null on a
+        // conditional conflict. Do not treat a boolean, primitive, missing
+        // result or array from a malformed adapter as a committed fence.
+        // Keep the structural object contract (including existing test
+        // doubles); acknowledgement shape alone does not prove durability.
+        if (typeof result !== "object" || Array.isArray(result)) {
+          throw new Error("public_visibility_manifest_put_failed");
+        }
+        return;
+      }
       // R2 resolves a failed onlyIf precondition with null instead of
       // throwing. Never report a lost CAS as a committed write.
       if (!mutateOnConflict && condition !== null) {

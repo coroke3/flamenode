@@ -98,6 +98,47 @@ test("manifest PUT succeeds when R2 returns an object result", async () => {
   assert.equal(calls, 1);
 });
 
+test("manifest CAS cannot report malformed non-object PUT receipts as committed fences", async () => {
+  const invalid = [false, true, 0, 1, NaN, "", "success", undefined, [], [1], Symbol("invalid"), () => {}];
+  for (const initial of [null, "etag-1", undefined]) {
+    for (const result of invalid) {
+      let gets = 0;
+      let mutations = 0;
+      const puts = [];
+      const bucket = {
+        async get() { gets += 1; throw new Error("unexpected conflict read"); },
+        async put(key, body, options) { puts.push({ key, body, options }); return result; },
+      };
+      await assert.rejects(
+        () => putVisibilityManifestWithCas(bucket, manifest, initial, latest => {
+          mutations += 1; return latest;
+        }),
+        { message: "public_visibility_manifest_put_failed" },
+      );
+      assert.equal(puts.length, 3);
+      assert.equal(gets, 0, "only an actual null acknowledgement starts conflict handling");
+      assert.equal(mutations, 0);
+      for (const put of puts) {
+        assert.equal(put.key, "visibility/blocked-entities.v1.json");
+        assert.equal(put.body, JSON.stringify(manifest));
+        assert.equal(put.options.httpMetadata.cacheControl, "no-store");
+        if (initial === null) {
+          assert.equal(put.options.onlyIf.get("if-none-match"), "*");
+        } else {
+          assert.deepEqual(put.options.onlyIf, initial === undefined ? undefined : { etagMatches: initial });
+        }
+      }
+    }
+    for (const result of [{}, { etag: "stored" }, new (class { get etag() { return "stored"; } })()]) {
+      let puts = 0;
+      await putVisibilityManifestWithCas({
+        async put() { puts += 1; return result; },
+      }, manifest, initial);
+      assert.equal(puts, 1, "structural object acknowledgements remain supported");
+    }
+  }
+});
+
 test("concurrent first upserts merge both blocked entities after create CAS loss", async () => {
   let object = null;
   let version = 0;
