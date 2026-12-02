@@ -41,6 +41,23 @@ export function buildPublicArtifactVisibilityContext(
   };
 }
 
+// Fence writers preserve exact stored IDs (with case folding for X users).
+// Retain the existing trimmed-row lookup, but never discard an exact match
+// for a legacy stored ID before consulting the manifest. Do not normalize
+// manifest entries: distinct stored IDs may differ only in whitespace.
+function isBlockedArtifactIdentity(
+  rawId: unknown,
+  blockedIds: ReadonlySet<string> | undefined,
+  foldCase = false,
+): boolean {
+  if (!blockedIds || typeof rawId !== "string" || rawId === "") return false;
+  const exact = foldCase ? rawId.toLowerCase() : rawId;
+  if (blockedIds.has(exact)) return true;
+  const trimmed = rawId.trim();
+  return trimmed !== rawId && trimmed !== "" &&
+    blockedIds.has(foldCase ? trimmed.toLowerCase() : trimmed);
+}
+
 function asRecord(value: unknown): PayloadRecord | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as PayloadRecord)
@@ -60,8 +77,7 @@ function isPublicVideoRow(
 ): boolean {
   const row = asRecord(value);
   if (!row) return false;
-  const id = typeof row.id === "string" ? row.id.trim() : "";
-  if (id && context?.blockedVideoIds.has(id)) return false;
+  if (isBlockedArtifactIdentity(row.id, context?.blockedVideoIds)) return false;
   if (
     row.visibility_status != null &&
     row.visibility_status !== "public"
@@ -78,8 +94,7 @@ function isPublicEventRow(
 ): boolean {
   const row = asRecord(value);
   if (!row) return false;
-  const id = typeof row.id === "string" ? row.id.trim() : "";
-  if (id && context?.blockedEventIds.has(id)) return false;
+  if (isBlockedArtifactIdentity(row.id, context?.blockedEventIds)) return false;
   return row.visibility_status == null || row.visibility_status === "public";
 }
 
@@ -89,8 +104,7 @@ function isPublicEventGroupRow(
 ): boolean {
   const row = asRecord(value);
   if (!row) return false;
-  const id = typeof row.id === "string" ? row.id.trim() : "";
-  if (id && context?.blockedEventGroupIds.has(id)) return false;
+  if (isBlockedArtifactIdentity(row.id, context?.blockedEventGroupIds)) return false;
   return row.visibility_status == null || row.visibility_status === "public";
 }
 
@@ -107,10 +121,12 @@ function isPublicUserRow(
   // Exact empty string is the legacy no-X-identity marker; non-empty
   // whitespace is malformed and must fail closed in enforce mode.
   if (context && (typeof rawId !== "string" || (rawId !== "" && !rawId.trim()))) return false;
-  const id = typeof rawId === "string"
-    ? rawId.trim().toLowerCase()
-    : String(rawId).trim().toLowerCase();
-  if (id && context?.blockedUserIds.has(id)) return false;
+  if (typeof rawId === "string") {
+    if (isBlockedArtifactIdentity(rawId, context?.blockedUserIds, true)) return false;
+  } else if (!context) {
+    // Preserve the historical off/observe coercion for malformed legacy rows.
+    String(rawId);
+  }
   if (
     row.approval_status != null &&
     (typeof row.approval_status !== "string" ||
@@ -147,8 +163,7 @@ function isPublicXReferenceRow(
   for (const raw of [row.x_user_id, row.x_id]) {
     if (raw == null || raw === "") continue;
     if (typeof raw !== "string") return false;
-    const id = raw.trim().toLowerCase();
-    if (!id || context.blockedUserIds.has(id)) return false;
+    if (!raw.trim() || isBlockedArtifactIdentity(raw, context.blockedUserIds, true)) return false;
   }
   return true;
 }
@@ -293,8 +308,7 @@ export function filterPublicArtifactPayload<T>(
       if (!normalizeStaticEventPlaylist(root)) return null;
       // Off/observe intentionally supply no enforcement context; preserve their historical no-op behavior.
       if (!context) return payload;
-      const eventId = typeof root.event_id === "string" ? root.event_id.trim() : "";
-      if (eventId && context?.blockedEventIds.has(eventId)) return null;
+      if (isBlockedArtifactIdentity(root.event_id, context.blockedEventIds)) return null;
       return withFilteredRows(root, ["items"], (row) =>
         isPublicVideoRow(row, context),
       ) as T;
