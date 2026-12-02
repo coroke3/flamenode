@@ -244,6 +244,32 @@ test("MIG-0737 U01: CSV and TSV download clicks are GET-only and revoke blob URL
   }
 });
 
+test("MIG-0737 U01: followed page and export receipts never expose rows or a file", async () => {
+  const observed = observeExports();
+  let bodyReads = 0;
+  const ui = await mount(async (path, init) => {
+    assert.equal(init.redirect, "error");
+    if (path.includes("/tables")) return json(200, catalog);
+    if (path.includes("/export")) return {
+      status: 200, redirected: true, headers: new Headers({ "content-type": "text/csv" }),
+      blob: async () => { bodyReads++; return new Blob(["private-export"]); },
+    };
+    return { status: 200, redirected: true, json: async () => { bodyReads++; return page("videos", 1); } };
+  }, "videos");
+  try {
+    assert.equal(ui.host.querySelectorAll("tbody tr").length, 0);
+    assert.match(ui.host.textContent, /データを取得できませんでした/);
+    await React.act(async () => exportButton(ui.host, "CSV ダウンロード").click());
+    await flush();
+    assert.equal(bodyReads, 0);
+    assert.deepEqual(observed.effects, { created: [], downloaded: [], revoked: [], copied: [], fallback: [] });
+    assert.doesNotMatch(ui.host.textContent, /private-export|ダウンロードしました/);
+  } finally {
+    await ui.cleanup();
+    observed.restore();
+  }
+});
+
 test("MIG-0737 U01: export JSON response is not downloaded", async () => {
   let downloaded = 0;
   const oldCreate = URL.createObjectURL;
