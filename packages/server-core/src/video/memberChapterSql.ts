@@ -10,6 +10,7 @@ import {
   chunkRowsByJsonByteSize,
   jsonUtf8ByteLength,
   VIDEO_CHAPTER_JSON_MAX_BINDS,
+  VIDEO_CHAPTER_JSON_MAX_BYTES,
 } from "./chapterJsonChunking.ts";
 
 type ChapterBulkStatement = {
@@ -145,6 +146,30 @@ export function buildVideoManagedChapterSetGuardSql(
   const chunks = chunkRowsByJsonByteSize(snapshot);
   const { source } = buildChunkValueUnion(chunks.length ? chunks : [[]]);
 
+  // Match the existing managedChapterOwnerPredicate read planner. For
+  // ordinary printable ASCII IDs without nested/partial marker tokens,
+  // the first marker's literal prefix is sufficient to select candidates.
+  // Confirm instr(...)=1, even for unusual chapter IDs; preserve the
+  // original correlated predicate for legacy/overlapping owner IDs.
+  const ownerPayload = JSON.stringify(memberIds);
+  const prefixMatch = (marker: ReturnType<typeof sql>) => {
+    const prefix = sql`CAST(substr(scoped.id, 1,
+      instr(scoped.id, ${marker}) - 1) AS TEXT)`;
+    return sql`(instr(scoped.id, ${marker}) > 0
+      AND ${prefix} COLLATE BINARY IN (
+        SELECT CAST(value AS TEXT) FROM json_each(${ownerPayload})
+      )
+      AND instr(scoped.id, ${prefix} || ${marker}) = 1)`;
+  };
+  const ownerPredicate = memberIds.every(id =>
+    !/[^ -~]/.test(id) && !id.includes(":member") && !id.includes(":legacy"))
+    ? sql`(${prefixMatch(sql`':member:'`)} OR ${prefixMatch(sql`':legacy:'`)})`
+    : sql`EXISTS (
+        SELECT 1 FROM json_each(${ownerPayload}) AS owner
+        WHERE instr(scoped.id, CAST(owner.value AS TEXT) || ':legacy:') = 1
+           OR instr(scoped.id, CAST(owner.value AS TEXT) || ':member:') = 1
+      )`;
+
   // Count catches additions (including when the expected snapshot is empty).
   // Exact PK lookups catch removals and same-count replacements/edits. Keep
   // timestamps in the CAS even though the UI content comparator ignores them.
@@ -154,11 +179,7 @@ export function buildVideoManagedChapterSetGuardSql(
       WHEN (
         SELECT count(*) FROM video_chapters AS scoped
         WHERE scoped.video_id = ${videoId}
-          AND EXISTS (
-            SELECT 1 FROM json_each(${JSON.stringify(memberIds)}) AS owner
-            WHERE instr(scoped.id, CAST(owner.value AS TEXT) || ':legacy:') = 1
-               OR instr(scoped.id, CAST(owner.value AS TEXT) || ':member:') = 1
-          )
+          AND ${ownerPredicate}
       ) = ${snapshot.length}
       AND NOT EXISTS (
         SELECT 1 FROM (${source}) AS expected

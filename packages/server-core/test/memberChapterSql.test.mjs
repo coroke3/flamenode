@@ -191,3 +191,56 @@ test("MIG-0650 SA-085 candidate rejects foreign/duplicate/malformed chapter snap
       /video_managed_chapter_guard_invalid_owners/);
   }
 });
+
+test("MIG-0650 SA-085 candidate chapter guard prefix optimization retains literal scope", () => {
+  const db = database();
+  try {
+    const rows = [
+      "a:member:0", "a:legacy:0", "A:member:0",
+      "a%:member:0", "a_:legacy:0", "a':member:0", "a\\:legacy:0",
+      "a::member:0", "a:member:0:member:1", "a:legacy:0:legacy:1",
+      "a:member:日本語", "a:legacy:\u0000tail",
+      "a\u0000:member:0", "a:member", "a:legacy", "a:MEMBER:0",
+      "日本語:member:0", "manual",
+    ].map(id => chapter(id));
+    execute(db, buildVideoChapterBulkInsertSql([...rows, chapter("a:member:other", "v2")])[0]);
+    for (const [owners, optimized] of [
+      [[], true], [["a"], true], [["A"], true], [["a%", "a_"], true],
+      [["a'", "a\\"], true], [["a:"], true],
+      [["a", "a:member:0"], false], [["a:legacy:0"], false],
+      [["日本語"], false], [["a\u0000"], false],
+    ]) {
+      const expected = rows.filter(row => owners.some(id =>
+        row.id.startsWith(id + ":member:") || row.id.startsWith(id + ":legacy:")));
+      const guard = dialect.sqlToQuery(buildVideoManagedChapterSetGuardSql("v1", owners, expected));
+      const run = () => db.prepare(guard.sql).get(...guard.params);
+      assert.equal(Object.values(run())[0], 1);
+      assert.equal(guard.params.length, optimized ? 5 : 4);
+      assert.equal(guard.sql.includes("COLLATE BINARY IN"), optimized);
+      // Scope must also reject a missing expected row, not just allow the
+      // known-good snapshot. Do not require a nonempty result for empty owners.
+      if (expected.length) {
+        const missing = dialect.sqlToQuery(buildVideoManagedChapterSetGuardSql("v1", owners, expected.slice(1)));
+        assert.throws(() => db.prepare(missing.sql).get(...missing.params), /malformed JSON|JSON path/i);
+      }
+    }
+  } finally { db.close(); }
+});
+
+test("MIG-0650 SA-085 candidate chapter guard keeps multiple bounded JSON binds in one statement", () => {
+  const db = database();
+  try {
+    const rows = Array.from({ length: 1200 }, (_, i) =>
+      chapter("a:member:" + i, "v1", { note: "日本語🗻".repeat(110), chapter_time: i }));
+    execute(db, buildVideoChapterBulkInsertSql(rows)[0]);
+    const guard = dialect.sqlToQuery(buildVideoManagedChapterSetGuardSql("v1", ["a"], rows));
+    assert.ok(guard.params.length > 5 && guard.params.length <= 100);
+    for (const value of guard.params) {
+      if (typeof value === "string") assert.ok(new TextEncoder().encode(value).length <= VIDEO_CHAPTER_JSON_MAX_BYTES);
+    }
+    assert.ok(guard.sql.includes("UNION ALL"));
+    assert.equal(Object.values(db.prepare(guard.sql).get(...guard.params))[0], 1);
+    db.prepare("UPDATE video_chapters SET note = ? WHERE id = ?").run("changed", rows.at(-1).id);
+    assert.throws(() => db.prepare(guard.sql).get(...guard.params), /malformed JSON|JSON path/i);
+  } finally { db.close(); }
+});
