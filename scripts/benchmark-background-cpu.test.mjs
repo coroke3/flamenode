@@ -11,9 +11,10 @@ import {
   createStrictJobInputRecorder, createStrictJobInputReplay,
   captureStrictScoreDiagnostic, replayStrictScoreDiagnostic, scoreDiagnosticJobSource,
   auditCleanupDiagnosticJobSource, captureStrictAuditCleanupDiagnostic, replayStrictAuditCleanupDiagnostic,
+  auditCleanupDiagnosticStateSql, assertAuditCleanupDiagnosticState, runAuditCleanupDiagnosticPair, auditCleanupDiagnosticWrapperSource,
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
-  WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource, backgroundCampaignReceipt,
+  WORKERS, JOBS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource, backgroundCampaignReceipt,
   MAX_BACKGROUND_PHASE_SAMPLES, decodeBackgroundResponseBody, validBackgroundReceipt,
   BACKGROUND_D1_COUNT_SEMANTICS, createBackgroundD1Counter,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown,
@@ -2617,4 +2618,59 @@ test("MIG-0610 T00b2: audit cleanup pinned source admits exact nine-operation ca
       }}),/effect invalidated/);
     }
   } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+
+test("MIG-0610 T00b2: audit cleanup diagnostic is explicit and separate from CPU campaigns",()=>{
+  assert.equal(parseArgs(["--audit-cleanup-diagnostic","--port","8791"]).auditCleanupDiagnostic,true);
+  for(const arg of ["--run","--dry-run","--probe","--score-diagnostic","--samples","--render"]){
+    const args=["--audit-cleanup-diagnostic",arg];
+    if(arg==="--samples")args.push("50");if(arg==="--render")args.push("old.json");
+    assert.throws(()=>parseArgs(args),/diagnostic/);
+  }
+  for(const port of ["0","9240","65536","1.5"])
+    assert.throws(()=>parseArgs(["--audit-cleanup-diagnostic","--port",port]),/invalid local port/);
+  const source=read("workers/cleanup/index.ts");
+  const generated=auditCleanupDiagnosticWrapperSource(source,REPO,"audit-build");
+  assert.match(generated,/LOCAL AUDIT CLEANUP DIAGNOSTIC ONLY/);
+  assert.match(generated,/\/__bench\/audit-diagnostic/);
+  assert.doesNotMatch(generated,/Profiler\.start|Date\.now\(\)|crypto\.randomUUID\(\)/);
+  const fixed=Math.floor(FIXED_TIME/1000);
+  const fixture=JOBS.find(j=>j.id==="audit-cleanup").seed("normal",fixed);
+  assert.ok(fixture.sql.some(row=>row.includes(fixed-400*86400)));
+});
+
+function auditProjectionFixture(kind,phase){
+  const n=kind==="limit"?600:1,bad=kind==="invalid",after=phase==="capture"&&!bad;
+  const remain=after?Math.max(0,n-500):n;
+  return [{settingsTotal:1,settingsMatch:1,eventsTotal:1,eventsMatch:1,
+    outboxTotal:remain*2,sent:remain,failed:remain,importsTotal:remain,importsMatch:remain,
+    playlistTotal:after?(n===600?700:0):2*n,staleRunning:bad?0:remain,
+    staleSkipped:after&&n===600?500:0,staleInvalid:bad?n:0,done:after?(n===600?100:0):n,
+    auditTotal:after?(n===600?1300:1):3*n,restorablePending:bad?0:remain,
+    restorableExpired:after&&n===600?500:0,restorableInvalid:bad?n:0,
+    expiredRows:after?(n===600?100:0):n,compactBefore:bad?0:remain,
+    compactAfter:after?Math.min(n,500):0,compactInvalid:bad?n:0}];
+}
+test("MIG-0610 T00b2: audit cleanup persisted projection rejects incorrect effects without assuming LIMIT order",()=>{
+  for(const kind of ["normal","limit","invalid"])for(const phase of ["seed","capture"]){
+    const rows=auditProjectionFixture(kind,phase);
+    assert.deepEqual(assertAuditCleanupDiagnosticState(rows,kind,phase),rows[0]);
+    const other=structuredClone(rows);other[0].sent++;
+    assert.throws(()=>assertAuditCleanupDiagnosticState(other,kind,phase),/state/);
+    for(const key of ["settingsMatch","eventsMatch","importsMatch","playlistTotal","auditTotal","compactBefore","compactAfter"]){
+      const bad=structuredClone(rows);bad[0][key]++;
+      assert.throws(()=>assertAuditCleanupDiagnosticState(bad,kind,phase),/state/);
+    }
+    assert.throws(()=>assertAuditCleanupDiagnosticState([],kind,phase),/state/);
+    assert.throws(()=>assertAuditCleanupDiagnosticState([{...rows[0],extra:0}],kind,phase),/state/);
+    assert.match(auditCleanupDiagnosticStateSql(kind),/^SELECT /);
+  }
+  const alternative=auditProjectionFixture("limit","capture");
+  Object.assign(alternative[0],{staleSkipped:0,done:600,restorablePending:0,restorableExpired:100,expiredRows:600});
+  assert.deepEqual(assertAuditCleanupDiagnosticState(alternative,"limit","capture"),alternative[0]);
+  for(const patch of [{done:601},{staleSkipped:501},{expiredRows:99},{restorablePending:101},{restorableExpired:501},{expiredRows:599}]){
+    const bad=structuredClone(alternative);Object.assign(bad[0],patch);
+    assert.throws(()=>assertAuditCleanupDiagnosticState(bad,"limit","capture"),/distribution/);
+  }
 });

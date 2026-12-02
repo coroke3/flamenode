@@ -72,9 +72,8 @@ export const JOBS = Object.freeze([
     id: "audit-cleanup", worker: "content", label: "Retention / audit cleanup", limit: 500,
     modules: ["workers/cleanup/index.ts"],
     run: "async (env, ctx, kind, imp) => { const m = await imp('workers/cleanup/index.ts'); return await m.runCleanupWithRetry(env); }",
-    seed: kind => {
+    seed: (kind, now = seedNow()) => {
       const n = kind === "limit" ? 600 : 1;
-      const now = seedNow();
       const old = now - 400 * 86400;
       // invalid = rows that match NO retention predicate (too new / wrong status) and a corrupt retention setting.
       const bad = kind === "invalid";
@@ -1300,6 +1299,114 @@ export async function replayStrictAuditCleanupDiagnostic({capture,kind,nowMs,sql
   } catch(error) {d1.abort();inputs.abort();throw error;}
 }
 
+// Independent persisted-state projection for the restricted cleanup fixture.
+// Unordered SQL LIMIT may choose different valid IDs. Verify category counts,
+// changed fields and total coverage without inventing a provider ordering.
+export function auditCleanupDiagnosticStateSql(kind) {
+  if (!["normal","limit","invalid"].includes(kind)) throw Error("invalid audit cleanup state kind");
+  const now=Math.floor(FIXED_TIME/1000),old=now-400*86400,bad=kind==="invalid";
+  const at=bad?now:old,expiry=bad?"expires_at IS NULL":"expires_at = "+old;
+  const playlist="event_youtube_playlist_sync_runs";
+  const pbase="event_id='bench-event' AND playlist_id='PLbench' AND trigger='scheduled' AND dispatch_source='cron' AND started_at="+at+" AND created_at="+at;
+  const abase="table_name='videos' AND target_id='v' AND operation='UPDATE' AND actor_user_id='bench-user'";
+  const columns=[];
+  const add=(key,table,where="1")=>columns.push("(SELECT COUNT(*) FROM "+table+" WHERE "+where+") AS "+key);
+  add("settingsTotal","system_settings");
+  add("settingsMatch","system_settings","id='default' AND audit_compact_after_days="+(bad?-5:30));
+  add("eventsTotal","events");
+  add("eventsMatch","events","id='bench-event' AND title='Bench event'");
+  add("outboxTotal","notification_outbox");
+  for(const status of ["sent","failed"])add(status,"notification_outbox","id LIKE '"+status+"-%' AND status='"+status+"' AND recipient_user_id='bench-user' AND type='dm' AND payload_json='{}' AND created_at="+at);
+  add("importsTotal","spreadsheet_import_runs");
+  add("importsMatch","spreadsheet_import_runs","operator_user_id='bench-user' AND table_name='videos' AND mode='insert' AND "+(bad?"consumed_at IS NULL AND expires_at="+(now+86400)+" AND created_at="+(now-10):"consumed_at="+(old+5)+" AND expires_at="+(old+10)+" AND created_at="+old));
+  add("playlistTotal",playlist);
+  add("staleRunning",playlist,pbase+" AND run_id LIKE 'stale-%' AND status='running' AND finished_at IS NULL");
+  add("staleSkipped",playlist,pbase+" AND run_id LIKE 'stale-%' AND status='skipped' AND finished_at="+now+" AND duration_ms="+((now-old)*1000)+" AND detail_code='lease_expired'");
+  add("staleInvalid",playlist,pbase+" AND run_id LIKE 'stale-%' AND status='succeeded' AND finished_at IS NULL");
+  add("done",playlist,pbase+" AND run_id LIKE 'done-%' AND status='succeeded' AND "+(bad?"finished_at IS NULL":"finished_at="+old));
+  add("auditTotal","audit_logs");
+  for(const [key,status] of [["restorablePending","restorable"],["restorableExpired","expired"],["restorableInvalid","not_restorable"]])
+    add(key,"audit_logs",abase+" AND id LIKE 'restorable-%' AND restore_status='"+status+"' AND "+expiry+" AND created_at="+now);
+  add("expiredRows","audit_logs",abase+" AND id LIKE 'expired-%' AND "+expiry+" AND created_at="+now);
+  add("compactBefore","audit_logs",abase+" AND id LIKE 'compact-%' AND created_at="+old+" AND before_json='{\"title\":\"before\"}'");
+  add("compactAfter","audit_logs",abase+" AND id LIKE 'compact-%' AND created_at="+old+" AND before_json IS NULL AND after_json IS NULL AND inverse_patch_json IS NULL");
+  add("compactInvalid","audit_logs",abase+" AND id LIKE 'compact-%' AND created_at="+now+" AND before_json IS NULL AND after_json IS NULL AND inverse_patch_json IS NULL");
+  return "SELECT "+columns.join(", ");
+}
+export function assertAuditCleanupDiagnosticState(rows,kind,phase) {
+  if(!["normal","limit","invalid"].includes(kind)||!["seed","capture"].includes(phase))
+    throw Error("invalid audit cleanup state identity");
+  const count=kind==="limit"?600:1,bad=kind==="invalid",after=phase==="capture"&&!bad;
+  const remain=after?count-Math.min(count,500):count;
+  const expected={settingsTotal:1,settingsMatch:1,eventsTotal:1,eventsMatch:1,
+    outboxTotal:remain*2,sent:remain,failed:remain,importsTotal:remain,importsMatch:remain,
+    playlistTotal:after?(kind==="limit"?700:0):count*2,
+    staleRunning:bad?0:remain,staleSkipped:0,staleInvalid:bad?count:0,done:after?0:count,
+    auditTotal:after?(kind==="limit"?1300:1):count*3,
+    restorablePending:bad?0:remain,restorableExpired:0,restorableInvalid:bad?count:0,
+    expiredRows:after?0:count,compactBefore:bad?0:remain,
+    compactAfter:after?Math.min(count,500):0,compactInvalid:bad?count:0};
+  measureD1TracePart(rows);
+  if(!Array.isArray(rows)||rows.length!==1||Reflect.ownKeys(rows).length!==2)
+    throw Error("audit cleanup state row count mismatch");
+  const row=d1TraceOwnValue(rows,"0"), keys=Object.keys(expected);
+  if(!row||![Object.prototype,null].includes(Object.getPrototypeOf(row))||Reflect.ownKeys(row).length!==keys.length)
+    throw Error("audit cleanup state shape mismatch");
+  const variable=after&&kind==="limit"?new Set(["staleSkipped","done","restorablePending","restorableExpired","expiredRows"]):new Set();
+  const got={};
+  for(const key of keys){
+    const v=d1TraceOwnValue(row,key);
+    if(!Number.isSafeInteger(v)||v<0||(!variable.has(key)&&v!==expected[key]))
+      throw Error("audit cleanup state mismatch: "+key);
+    got[key]=v;
+  }
+  if(variable.size&&(got.staleSkipped>500||got.done<100||got.done>600||got.staleSkipped+got.done!==600||
+      got.restorablePending>100||got.restorableExpired>500||got.expiredRows<100||got.expiredRows>600||
+      got.restorablePending+got.restorableExpired+got.expiredRows!==700))
+    throw Error("audit cleanup bounded state distribution mismatch");
+  return got;
+}
+export async function runAuditCleanupDiagnosticPair({kind,sql,createTarget}) {
+  const nowMs=FIXED_TIME;
+  auditCleanupDiagnosticContract(kind,nowMs,sql);
+  if(typeof createTarget!=="function")throw Error("missing local audit cleanup target");
+  let capture,captureState;
+  for(const mode of ["capture","replay"]){
+    const target=await createTarget(mode);
+    try{
+      await target.auditSeed(kind);
+      const seeded=assertAuditCleanupDiagnosticState(await target.auditState(kind),kind,"seed");
+      const reply=await target.auditRequest({mode,kind,nowMs,...(mode==="replay"?{capture}:{})});
+      if(!reply||reply.ok!==true||reply.verdict!=="NOT_MEASURED"||reply.mode!==mode)
+        throw Error("audit cleanup diagnostic response mismatch");
+      if(mode==="capture"){
+        assertAuditCleanupDiagnosticCapture(reply.value,kind,nowMs,sql);
+        capture=structuredClone(reply.value);
+      }else assertAuditCleanupDiagnosticResult(reply.value,auditCleanupDiagnosticContract(kind,nowMs,sql).result);
+      const state=assertAuditCleanupDiagnosticState(await target.auditState(kind),kind,mode==="capture"?"capture":"seed");
+      if(mode==="capture")captureState=state;
+      else if(JSON.stringify(state)!==JSON.stringify(seeded))throw Error("audit cleanup replay changed projected state");
+    }finally{await target.cleanup();}
+  }
+  return {job:"audit-cleanup",kind,verdict:"NOT_MEASURED",projectedStateVerified:true,
+    replayProjectionUnchanged:true,captureState,result:capture.result};
+}
+const AUDIT_CLEANUP_DIAGNOSTIC_DEPENDENCIES = Object.freeze({
+  "workers/cleanup/retention.ts":"591f9f12890da77aa9ff925e5d14f21eeaa7eb4e",
+  "workers/shared/safeLog.ts":"abcc639bfe5d02218cb5e506551a760a03a7c595",
+  "workers/shared/abort.ts":"881ecee465ce0e87e3359ef9735977be355db86a",
+});
+function readAuditCleanupDiagnosticSource(rootDir=ROOT){
+  for(const [rel,sha] of Object.entries(AUDIT_CLEANUP_DIAGNOSTIC_DEPENDENCIES)){
+    const bytes=fs.readFileSync(path.join(rootDir,rel));
+    if(createHash("sha1").update("blob "+bytes.length+"\0").update(bytes).digest("hex")!==sha)
+      throw Error("audit cleanup dependency drift: "+rel);
+  }
+  const source=fs.readFileSync(path.join(rootDir,"workers/cleanup/index.ts"),"utf8");
+  auditCleanupDiagnosticJobSource(source,rootDir);
+  return source;
+}
+
 // Bound each requested phase before any Worker, D1 fixture or profiler starts.
 // The default/minimum 50-sample campaign and small explicit probes remain valid.
 export const MAX_BACKGROUND_PHASE_SAMPLES = 500;
@@ -1312,6 +1419,7 @@ export function parseArgs(args) {
     if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--run") opts.run = true;
     else if (arg === "--score-diagnostic") opts.scoreDiagnostic = true;
+    else if (arg === "--audit-cleanup-diagnostic") opts.auditCleanupDiagnostic = true;
     else if (arg === "--samples") opts.samples = Number(value());
     else if (arg === "--cold-samples") opts.coldSamples = Number(value());
     else if (arg === "--warmup") opts.warmup = Number(value());
@@ -1323,10 +1431,12 @@ export function parseArgs(args) {
     else if (arg === "--only") opts.only = value().split(",");
     else throw Error("Unsupported argument (remote options prohibited): " + arg);
   }
-  if (opts.scoreDiagnostic) {
+  if (opts.scoreDiagnostic || opts.auditCleanupDiagnostic) {
+    if (opts.scoreDiagnostic && opts.auditCleanupDiagnostic) throw Error("choose exactly one restricted diagnostic");
+    const flag = opts.scoreDiagnostic ? "--score-diagnostic" : "--audit-cleanup-diagnostic";
     for (let i=0; i<args.length; i++) {
       if (args[i] === "--port" || args[i] === "--out") { i++; continue; }
-      if (args[i] !== "--score-diagnostic") throw Error("score diagnostic accepts only --port and --out");
+      if (args[i] !== flag) throw Error((opts.scoreDiagnostic ? "score diagnostic" : "audit cleanup diagnostic") + " accepts only --port and --out");
     }
     if (!Number.isInteger(opts.port) || opts.port < 1024 || opts.port > 65535 || opts.port === opts.inspectorPort)
       throw Error("invalid local port");
@@ -1683,6 +1793,54 @@ export function createBackgroundD1Counter(env) {
   return { env: { ...env, DB: facade }, receipt: () => invalid ? null : count };
 }
 
+// Dedicated, unprofiled local Worker. The generated cleanup body contains
+// TypeScript annotations, so localTarget writes a .ts entry for this mode.
+export function auditCleanupDiagnosticWrapperSource(source,rootDir=ROOT,buildTag="b0"){
+  const job=auditCleanupDiagnosticJobSource(source,rootDir);
+  const kinds=["normal","limit","invalid"];
+  const specs=Object.fromEntries(kinds.map(kind=>[kind,jobById("audit-cleanup").seed(kind,Math.floor(FIXED_TIME/1000))]));
+  const stateSql=Object.fromEntries(kinds.map(kind=>[kind,auditCleanupDiagnosticStateSql(kind)]));
+  const constants={FIXED_TIME,AUDIT_CLEANUP_DIAGNOSTIC_UUID,D1_TRACE_TOTAL_BUDGET,D1_TRACE_PART_BUDGET,D1_TRACE_TEXT_LIMIT,
+    D1_TRACE_BINARY_BIND_LIMIT,D1_TRACE_MAX_ITEMS,D1_TRACE_ENTRY_OVERHEAD,D1_TRACE_SETTLEMENT_MODE,D1_TRACE_CAUSAL_MODE,JOB_INPUT_TAPE_LIMIT,JOB_INPUT_KINDS};
+  const functions=[requireD1SettlementMode,d1TraceTextBytes,d1TraceOwnValue,d1TraceBufferBytes,measureD1TracePart,
+    validateD1TraceInput,canonicalD1TraceBind,canonicalD1TraceBinds,canonicalD1TraceMethodArgs,strictD1BatchStatements,
+    validateD1TraceResult,createStrictD1TraceReplay,createStrictD1TraceRecorder,validateJobInput,jobInputPorts,
+    createStrictJobInputRecorder,createStrictJobInputReplay,strictScoreScope,auditCleanupDiagnosticContract,
+    assertAuditCleanupDiagnosticResult,assertAuditCleanupDiagnosticCapture,captureStrictAuditCleanupDiagnostic,
+    replayStrictAuditCleanupDiagnostic,scoreDiagnosticWireJson,readScoreDiagnosticText];
+  return [
+    "// LOCAL AUDIT CLEANUP DIAGNOSTIC ONLY",job.source,
+    ...Object.entries(constants).map(([key,value])=>"const "+key+" = "+JSON.stringify(value)+";"),
+    ...functions.map(fn=>fn.toString()),
+    "const seeds="+JSON.stringify(specs)+";const stateSql="+JSON.stringify(stateSql)+";",
+    "const expectedSql="+JSON.stringify(job.sql)+";",
+    "let busy=false,outbound=0;",
+    "globalThis.fetch=async()=>{outbound++;throw Error('external HTTP forbidden');};",
+    "export default {async fetch(req,env){",
+    " const url=new URL(req.url);if(url.pathname==='/__bench/build')return new Response("+JSON.stringify(buildTag)+");",
+    " if(req.method!=='POST'||!['/__bench/audit-seed','/__bench/audit-state','/__bench/audit-diagnostic'].includes(url.pathname))return new Response('Not found',{status:404});",
+    " if(busy)return Response.json({ok:false},{status:409});busy=true;const before=outbound;",
+    " try{",
+    "  if(url.pathname==='/__bench/audit-seed'||url.pathname==='/__bench/audit-state'){",
+    "   const kind=await readScoreDiagnosticText(req,7);if(!Object.hasOwn(seeds,kind))throw Error('invalid fixture');",
+    "   if(url.pathname==='/__bench/audit-state'){const r=await env.DB.prepare(stateSql[kind]).all();if(r.success!==true||!Array.isArray(r.results))throw Error('state read failed');",
+    "    return new Response(scoreDiagnosticWireJson({ok:true,rows:r.results}),{headers:{'content-type':'application/json'}});}",
+    "   const spec=seeds[kind];for(const t of spec.clearTables){const r=await env.DB.prepare('DELETE FROM '+JSON.stringify(t)).run();if(r.success!==true)throw Error('seed delete failed');}",
+    "   for(let i=0;i<spec.sql.length;i+=40){const chunk=spec.sql.slice(i,i+40);const r=await env.DB.batch(chunk.map(([q,...b])=>env.DB.prepare(q).bind(...b)));if(!Array.isArray(r)||r.length!==chunk.length||r.some(x=>x.success!==true))throw Error('seed batch failed');}",
+    "   return Response.json({ok:true});",
+    "  }",
+    "  const input=JSON.parse(await readScoreDiagnosticText(req));const {mode,kind,nowMs,capture}=input;",
+    "  const keys=mode==='capture'?['mode','kind','nowMs']:mode==='replay'?['mode','kind','nowMs','capture']:[];",
+    "  if(!keys.length||!input||Object.keys(input).length!==keys.length||keys.some(k=>!Object.hasOwn(input,k)))throw Error('diagnostic request shape');",
+    "  const spec={kind,nowMs,sql:expectedSql,invoke:auditCleanupDiagnosticJob};",
+    "  const value=mode==='capture'?await captureStrictAuditCleanupDiagnostic({...spec,db:env.DB}):await replayStrictAuditCleanupDiagnostic({...spec,capture});",
+    "  if(outbound!==before)throw Error('diagnostic external effect');",
+    "  return new Response(scoreDiagnosticWireJson({ok:true,verdict:'NOT_MEASURED',mode,value}),{headers:{'content-type':'application/json'}});",
+    " }catch{return Response.json({ok:false,verdict:'NOT_MEASURED',reason:'audit_cleanup_diagnostic_failed'},{status:422});}finally{busy=false;}",
+    "}};",
+  ].join("\n");
+}
+
 export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0", scoreSource = null) {
   if (scoreSource !== null) return scoreDiagnosticWrapperSource(scoreSource,rootDir,buildTag);
   const fullPath = path.join(rootDir, entry).replaceAll("\\", "/");
@@ -1934,26 +2092,28 @@ async function localTarget(worker, opts) {
   const wranglerBin = path.join(path.dirname(require.resolve("wrangler/package.json")), "bin", "wrangler.js");
   const WebSocket = createRequire(require.resolve("wrangler/package.json"))("ws");
   const scoreSource=opts.scoreDiagnostic?fs.readFileSync(path.join(ROOT,"workers/score-recalc/index.ts"),"utf8"):null;
-  const buildTag=opts.scoreDiagnostic?randomUUID():"b0";
+  const auditSource=opts.auditCleanupDiagnostic?readAuditCleanupDiagnosticSource():null;
+  const diagnostic=Boolean(opts.scoreDiagnostic||opts.auditCleanupDiagnostic);
+  const buildTag=diagnostic?randomUUID():"b0";
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "fn-background-bench-"));
   const state = path.join(workDir, "state");
-  let mig = opts.scoreDiagnostic ? null : await materializeD1CompatibleMigrations(path.join(ROOT,"migrations"));
+  let mig = diagnostic ? null : await materializeD1CompatibleMigrations(path.join(ROOT,"migrations"));
   const toml = path.join(workDir, "wrangler.toml");
-  const workerPath = path.join(workDir, "worker.mjs");
+  const workerPath = path.join(workDir, auditSource!==null?"worker.ts":"worker.mjs");
   let child, socket, seq = 0, log = "", build = 0, spawnFailed = false;
   const pending = new Map();
   const cleanup = async () => {
     try { socket?.terminate(); } catch { /* ignore */ }
-    if(opts.scoreDiagnostic) await terminateScoreDiagnosticGroup(child);
+    if(diagnostic) await terminateScoreDiagnosticGroup(child);
     else{kill(child);await sleep(1000);}
     fs.rmSync(workDir, {recursive:true, force:true, maxRetries:10, retryDelay:300});
   };
   try {
     if (!mig) mig = await materializeD1CompatibleMigrations(path.join(ROOT,"migrations"));
-    fs.writeFileSync(workerPath, wrapperSource(worker.entry, ROOT, JOBS.filter(j => j.worker === worker.id), buildTag, scoreSource));
+    fs.writeFileSync(workerPath, auditSource!==null?auditCleanupDiagnosticWrapperSource(auditSource,ROOT,buildTag):wrapperSource(worker.entry, ROOT, JOBS.filter(j => j.worker === worker.id), buildTag, scoreSource));
     fs.writeFileSync(toml, [
       'name = "flamenode-background-bench-local"',
-      'main = "worker.mjs"',
+      "main = "+JSON.stringify(path.basename(workerPath)),
       'compatibility_date = "2025-01-09"',
       'compatibility_flags = ["nodejs_compat"]',
       "[vars]", 'BUILD_COMMIT_SHA = "'+"a".repeat(40)+'"',
@@ -1966,7 +2126,7 @@ async function localTarget(worker, opts) {
     progress("migrations apply (" + worker.id + ")");
     const migrationArgs = [wranglerBin,"d1","migrations","apply","flamenode_db",
       "--local","--config",toml,"--persist-to",state];
-    if (opts.scoreDiagnostic) {
+    if (diagnostic) {
       await runScoreDiagnosticMigration(process.execPath, migrationArgs, {cwd:workDir});
     } else {
       const apply = spawnSync(process.execPath, migrationArgs, {cwd:workDir, encoding:"utf8", timeout:120000});
@@ -1977,10 +2137,10 @@ async function localTarget(worker, opts) {
       "--persist-to",state,"--port",String(opts.port),"--ip","127.0.0.1",
       "--inspector-port",String(opts.inspectorPort)], {
       cwd:workDir, env:{...process.env,WRANGLER_SEND_METRICS:"false"},stdio:["ignore","pipe","pipe"],detached:process.platform!=="win32" });
-    if (opts.scoreDiagnostic) child.on("error", () => { spawnFailed = true; });
+    if (diagnostic) child.on("error", () => { spawnFailed = true; });
     const logChunk = d => {
       log += d.toString().slice(-400);
-      if (opts.scoreDiagnostic) log = log.slice(-2000);
+      if (diagnostic) log = log.slice(-2000);
     };
     child.stdout.on("data", logChunk);
     child.stderr.on("data", logChunk);
@@ -1988,9 +2148,9 @@ async function localTarget(worker, opts) {
     let ready = false;
     const startupDeadline=performance.now()+60000;
     for(let n=0;n<300;n++){
-      if(opts.scoreDiagnostic&&(spawnFailed||performance.now()>=startupDeadline||child.exitCode!==null||child.signalCode!==null))break;
+      if(diagnostic&&(spawnFailed||performance.now()>=startupDeadline||child.exitCode!==null||child.signalCode!==null))break;
       try{
-        if(opts.scoreDiagnostic){
+        if(diagnostic){
           const remaining=Math.max(1,Math.min(1000,Math.floor(startupDeadline-performance.now())));
           const r=await fetch(base+"/__bench/build",{signal:AbortSignal.timeout(remaining),redirect:"error"});
           ready=r.ok&&await readScoreDiagnosticText(r,36)===buildTag;
@@ -2000,8 +2160,8 @@ async function localTarget(worker, opts) {
       if(ready)break;
       await sleep(150);
     }
-    if (!ready || (opts.scoreDiagnostic && spawnFailed)) throw Error(opts.scoreDiagnostic ? "score diagnostic target startup failed" : "localhost Wrangler startup failed: "+log.slice(-500));
-    if(opts.scoreDiagnostic){
+    if (!ready || (diagnostic && spawnFailed)) throw Error(diagnostic ? "score diagnostic target startup failed" : "localhost Wrangler startup failed: "+log.slice(-500));
+    if(diagnostic){
       const request=async(route,body)=>{
         if(spawnFailed||child.exitCode!==null||child.signalCode!==null)throw Error("score diagnostic target exited");
         const r=await fetch(base+route,{method:"POST",body,headers:{"content-type":"application/json"},
@@ -2015,6 +2175,9 @@ async function localTarget(worker, opts) {
       // If removal fails, the outer catch must still terminate the live target.
       fs.rmSync(mig.workspace,{recursive:true,force:true});
       mig = null;
+      if(auditSource!==null)return {auditSeed:async kind=>{await request("/__bench/audit-seed",kind);},
+        auditState:async kind=>(await request("/__bench/audit-state",kind)).rows,
+        auditRequest:input=>request("/__bench/audit-diagnostic",scoreDiagnosticWireJson(input)),cleanup};
       return {scoreSeed:async kind=>{await request("/__bench/score-seed",kind);},
         scoreState:async()=> (await request("/__bench/score-state","{}")).rows,
         scoreRequest:input=>request("/__bench/score-diagnostic",scoreDiagnosticWireJson(input)),cleanup};
@@ -2377,6 +2540,17 @@ export function emitBackgroundReport(report, opts, writeFile = fs.writeFileSync,
 
 export async function main(args) {
   const opts = parseArgs(args), scenarios = plan();
+  if(opts.auditCleanupDiagnostic){
+    if(process.platform!=="linux")throw Error("audit cleanup diagnostic requires Linux process-group isolation");
+    const worker=WORKERS.find(w=>w.id==="content");
+    const job=auditCleanupDiagnosticJobSource(readAuditCleanupDiagnosticSource());
+    const cases=[];
+    for(const kind of ["normal","limit","invalid"])
+      cases.push(await runAuditCleanupDiagnosticPair({kind,sql:job.sql,createTarget:()=>localTarget(worker,opts)}));
+    const report={label:"LOCAL ONLY - AUDIT CLEANUP DIAGNOSTIC",verdict:"NOT_MEASURED",cases};
+    if(opts.out)fs.writeFileSync(opts.out,JSON.stringify(report,null,2));
+    console.log(JSON.stringify(report,null,2));return;
+  }
   if(opts.scoreDiagnostic){
     if(process.platform!=="linux")throw Error("score diagnostic requires Linux process-group isolation");
     const worker=WORKERS.find(w=>w.id==="sync");
