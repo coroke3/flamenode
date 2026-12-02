@@ -72,6 +72,22 @@ async function readAuditJsonBody(request: Request): Promise<AdminJsonBody> {
   }
 }
 
+// CURRENT receives these scalar values through FormData (USVString).
+// An escaped lone UTF-16 surrogate is legal JSON, but native D1 TEXT is
+// Unicode/UTF-8. Apply the FormData conversion before schema validation
+// so the requested ID, confirmation and audit reason share exact semantics.
+// This object was just produced by JSON.parse and is local to this request.
+function normalizeAuditRestoreFormText(value: Record<string, unknown>): Record<string, unknown> {
+  for (const key of ["audit_id", "reason", "confirm_text"] as const) {
+    const field = value[key];
+    if (typeof field === "string") {
+      value[key] = field.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g,
+        part => part.length === 2 ? part : "\uFFFD");
+    }
+  }
+  return value;
+}
+
 // SA-009 updateAuditLogSettingsAction
 auditAdminRoutes.post("/settings", async (c) => {
   // SA-009 mutates privileged retention policy and returns admin-only outcomes.
@@ -139,7 +155,7 @@ auditAdminRoutes.post("/dry-run", async (c) => {
     );
   }
 
-  const parsed = AuditDryRunSchema.safeParse(read.value);
+  const parsed = AuditDryRunSchema.safeParse(normalizeAuditRestoreFormText(read.value));
   if (!parsed.success) {
     return c.json<AuditLogDryRunResult>(
       {
@@ -250,7 +266,7 @@ auditRestoreCandidateRoutes.post("/restore", async (c) => {
     return c.json<AuditRestoreResponse>({ ok: false, message: "入力エラー" }, 400);
   }
 
-  const parsed = AuditRestoreSchema.safeParse(read.value);
+  const parsed = AuditRestoreSchema.safeParse(normalizeAuditRestoreFormText(read.value));
   if (!parsed.success) {
     return c.json<AuditRestoreResponse>(
       { ok: false, message: parsed.error.issues[0]?.message ?? "入力エラー" }, 400,

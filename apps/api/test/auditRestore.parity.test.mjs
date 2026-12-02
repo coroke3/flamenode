@@ -996,6 +996,63 @@ test("T03 #730 mounted dry-run hides unregistered stored table and never mutates
   assert.equal(ctx.stats.batches, 0);
 });
 
+test("MIG-0662 SA-010/011 scalar audit restore text follows native CURRENT FormData", async () => {
+  for (const [suffix, reason] of [
+    ["\uD800", " \uD800 reason \uDC00 "],
+    ["\uDC00", "\uD800\uD800\uDC00"],
+    ["😀", "日本語😀"],
+    ["a\u0000b", "before\u0000after"],
+    ["normal", "x".repeat(499) + "\uD800"],
+  ]) {
+    const ctx = setup({ useRealSessionMiddleware: true });
+    try {
+      seedRestorableAnnouncement(ctx.sqlite);
+      const rawId = "audit-" + suffix;
+      const form = new FormData();
+      form.set("audit_id", rawId);
+      form.set("reason", reason);
+      form.set("confirm_text", "RESTORE " + rawId);
+      const expectedId = form.get("audit_id").trim();
+      const expectedReason = form.get("reason").trim();
+      ctx.sqlite.prepare("UPDATE audit_logs SET id=? WHERE id='audit-1'").run(expectedId);
+
+      const input = { audit_id: rawId, reason, confirm_text: "RESTORE " + rawId };
+      const dry = await ctx.request(input, undefined, {}, "/api/admin/audit/dry-run");
+      assert.equal(dry.status, 200);
+      assert.equal(dry.headers.get("Cache-Control"), "private, no-store");
+      assert.equal((await dry.json()).ok, true);
+      assert.equal(ctx.stats.batches, 0);
+      assert.equal(ctx.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_restore_runs").get().n, 0);
+
+      const denied = await ctx.request({ ...input, confirm_text: "RESTORE wrong" });
+      assert.equal(denied.status, 200);
+      assert.equal((await denied.json()).ok, false);
+      assert.equal(ctx.stats.batches, 0);
+
+      const response = await ctx.request(input);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+      const result = await response.json();
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(ctx.stats.batches, 1);
+      const run = ctx.sqlite.prepare(
+        "SELECT status,hex(CAST(audit_log_id AS BLOB)) AS id_hex,hex(CAST(reason AS BLOB)) AS reason_hex FROM audit_restore_runs"
+      ).get();
+      const audit = ctx.sqlite.prepare(
+        "SELECT hex(CAST(reason AS BLOB)) AS reason_hex,hex(CAST(context AS BLOB)) AS context_hex FROM audit_logs WHERE operation='RESTORE'"
+      ).get();
+      const hex = value => Buffer.from(value, "utf8").toString("hex").toUpperCase();
+      assert.equal(run.status, "success");
+      assert.equal(run.id_hex, hex(expectedId));
+      assert.equal(run.reason_hex, hex(expectedReason));
+      assert.equal(audit.reason_hex, hex(expectedReason));
+      assert.equal(audit.context_hex, hex("restore:" + expectedId));
+      assert.equal(ctx.sqlite.prepare("SELECT restore_status FROM audit_logs WHERE id=?").get(expectedId).restore_status, "restored");
+      assert.equal(ctx.sqlite.prepare("SELECT title FROM announcements WHERE id='anc-1'").get().title, "Old Title");
+    } finally { ctx.sqlite.close(); }
+  }
+});
+
 test("T03 missing audit log matches CURRENT 200 ok:false and no restore row", async () => {
   const ctx = setup();
   const res = await ctx.request({ audit_id: "missing", reason: "test", confirm_text: "RESTORE missing" });
