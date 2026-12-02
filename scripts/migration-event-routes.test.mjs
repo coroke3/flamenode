@@ -603,7 +603,17 @@ test("U03af SlotStatusBoard shows exact statuses and supports keyboard slot prev
     { id: "s4", status: "available" },
   ], truncated: false });
   const model = buildEventSlotsModel(detail, NOW, "ready", live);
-  const html = renderToString(h(EventSlotsView, { model }));
+  // CURRENT RH-014 account_other may reveal an X ID without a display name.
+  const modelWithAccountOther = {
+    ...model,
+    statusBoard: {
+      ...model.statusBoard,
+      slots: model.statusBoard.slots.map((slot) => slot.id === "s1"
+        ? { ...slot, displayName: null, reservedXId: "other-x", profileXUserId: "other-profile", ownedByViewer: false }
+        : slot),
+    },
+  };
+  const html = renderToString(h(EventSlotsView, { model: modelWithAccountOther }));
   const staticDom = new JSDOM(html);
   assert.equal(staticDom.window.document.querySelectorAll("[data-slot-preview][role='button']").length, 0,
     "JS-disabled static HTML must not expose inert preview controls");
@@ -615,7 +625,7 @@ test("U03af SlotStatusBoard shows exact statuses and supports keyboard slot prev
   dom.window.document.body.appendChild(container);
   const root = createRoot(container);
   try {
-    await act(async () => root.render(h(EventSlotsView, { model })));
+    await act(async () => root.render(h(EventSlotsView, { model: modelWithAccountOther })));
     const cells = [...container.querySelectorAll("[data-slot-preview]")];
     assert.equal(cells.length, 4);
     assert.equal(cells[1].getAttribute("aria-pressed"), "true", "first available slot is the initial preview");
@@ -633,6 +643,8 @@ test("U03af SlotStatusBoard shows exact statuses and supports keyboard slot prev
     assert.equal(cells[1].getAttribute("aria-pressed"), "false");
     assert.match(text(container.querySelector(".ev-slots-board-eyebrow")), /選択中の枠/);
     assert.match(text(container.querySelector(".ev-slots-board-slot-details")), /確保済み/);
+    assert.match(text(container.querySelector(".ev-slots-board-slot-details")), /@other-x/);
+    assert.equal(container.querySelector(".ev-slots-board-slot-details a")?.getAttribute("href"), "/user/other-profile");
   } finally {
     await act(async () => root.unmount());
     container.remove();

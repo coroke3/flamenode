@@ -2757,13 +2757,17 @@ test("U03ad complete action rows produce exact staged reserve, release, extend a
 });
 
 
-test("U03af SlotStatusBoard merges private RH-014 identity only for fresh, viewer-owned reserved rows", async () => {
+test("U03af SlotStatusBoard preserves CURRENT account_other identity without granting ownership", async () => {
   const { mergeSlotStatusBoardViewer } = await import("../apps/site/src/components/EventSlotsIsland.ts");
   const board = {
     slots: [
       { id: "mine", time: "10:00", date: "12/03", status: "reserved", displayName: null,
         reservedXId: null, profileXUserId: null, groupKey: null, ownedByViewer: false },
-      { id: "other", time: "10:05", date: "12/03", status: "reserved", displayName: "公開名",
+      { id: "other", time: "10:05", date: "12/03", status: "reserved", displayName: null,
+        reservedXId: null, profileXUserId: null, groupKey: null, ownedByViewer: false },
+      { id: "none", time: "10:07", date: "12/03", status: "reserved", displayName: "公開名",
+        reservedXId: null, profileXUserId: null, groupKey: null, ownedByViewer: false },
+      { id: "bad", time: "10:08", date: "12/03", status: "reserved", displayName: null,
         reservedXId: null, profileXUserId: null, groupKey: null, ownedByViewer: false },
       { id: "open", time: "10:10", date: "12/03", status: "open", displayName: null,
         reservedXId: null, profileXUserId: null, groupKey: null, ownedByViewer: false },
@@ -2774,23 +2778,42 @@ test("U03af SlotStatusBoard merges private RH-014 identity only for fresh, viewe
     parts: [],
   };
   const overlay = [
-    { id: "mine", is_owned_by_viewer: true, display_name: "自分", reserved_x_id: "private-x",
-      profile_x_user_id: "private-profile", group_key: "own-group" },
-    { id: "other", is_owned_by_viewer: false, display_name: "漏えい名", reserved_x_id: "other-secret",
-      profile_x_user_id: "other-profile", group_key: "other-group" },
-    { id: "open", is_owned_by_viewer: true, display_name: "古い所有者", reserved_x_id: "released-secret",
+    { id: "mine", is_owned_by_viewer: true, viewer_relation: "active",
+      display_name: "自分", reserved_x_id: "private-x", profile_x_user_id: "private-profile",
+      group_key: "own-group" },
+    { id: "other", is_owned_by_viewer: false, viewer_relation: "account_other",
+      display_name: null, reserved_x_id: "other-x", profile_x_user_id: "other-profile",
+      group_key: null },
+    { id: "none", is_owned_by_viewer: false, viewer_relation: "none",
+      display_name: "漏えい名", reserved_x_id: "none-secret", profile_x_user_id: "none-profile",
+      group_key: null },
+    { id: "bad", is_owned_by_viewer: true, viewer_relation: "none",
+      display_name: "矛盾名", reserved_x_id: "bad-secret", profile_x_user_id: "bad-profile",
+      group_key: "bad-group" },
+    { id: "open", is_owned_by_viewer: true, viewer_relation: "active",
+      display_name: "古い所有者", reserved_x_id: "released-secret",
       profile_x_user_id: "released-profile", group_key: "released-group" },
   ];
   assert.equal(mergeSlotStatusBoardViewer(board, overlay, false, false), board);
   assert.equal(mergeSlotStatusBoardViewer(board, overlay, true, true), board);
   const merged = mergeSlotStatusBoardViewer(board, overlay, true, false);
   assert.notEqual(merged, board);
+
   assert.equal(merged.slots[0].displayName, "自分");
   assert.equal(merged.slots[0].reservedXId, "private-x");
   assert.equal(merged.slots[0].profileXUserId, "private-profile");
   assert.equal(merged.slots[0].groupKey, "own-group");
   assert.equal(merged.slots[0].ownedByViewer, true);
-  assert.equal(merged.slots[1].displayName, "公開名");
-  assert.equal(merged.slots[1].reservedXId, null);
-  assert.equal(merged.slots[2].reservedXId, null, "an available row cannot inherit a stale private claim");
+
+  // CURRENT RH-014 explicitly reveals the same-account alternate-X holder.
+  assert.equal(merged.slots[1].displayName, null);
+  assert.equal(merged.slots[1].reservedXId, "other-x");
+  assert.equal(merged.slots[1].profileXUserId, "other-profile");
+  assert.equal(merged.slots[1].groupKey, null);
+  assert.equal(merged.slots[1].ownedByViewer, false);
+
+  assert.equal(merged.slots[2].displayName, "公開名");
+  assert.equal(merged.slots[2].reservedXId, null, "relation=none must not merge private identity");
+  assert.equal(merged.slots[3].reservedXId, null, "contradictory owned/relation receipt must fail closed");
+  assert.equal(merged.slots[4].reservedXId, null, "an available row cannot inherit a stale private claim");
 });
