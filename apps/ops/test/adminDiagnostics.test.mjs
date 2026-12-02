@@ -1612,7 +1612,7 @@ test("MIG-0736 Worker detail links are bound to their CURRENT job and pipeline i
   }
 });
 
-test("MIG-0736 diagnostic transport refuses redirected and non-JSON receipts before reading their bodies", async () => {
+test("MIG-0736 diagnostic transport refuses unexpected 2xx, redirected and non-JSON receipts before reading their bodies", async () => {
   const cases = [
     [(fn, signal) => getAdminHealth(fn, false, signal), { status: "all", results, error: null }],
     [(fn, signal) => getAdminHealth(fn, true, signal), { status: "all", results, error: null }],
@@ -1641,6 +1641,10 @@ test("MIG-0736 diagnostic transport refuses redirected and non-JSON receipts bef
         status: 200, headers: new Headers(mime === undefined ? {} : { "content-type": mime }),
       })),
       ...[200, 401, 403, 404, 501, 503].map(status => ({ status, redirected: true, headers: new Headers({ "content-type": "application/json" }) })),
+      // Only 200 is a complete receipt, including for otherwise valid JSON.
+      // Exhaust the entire other-2xx range; even empty/partial success must
+      // replace old diagnostics and must not attempt body parsing.
+      ...Array.from({ length: 99 }, (_, i) => ({ status: 201 + i, headers: new Headers({ "content-type": "application/json" }) })),
       ...[301, 302, 303, 304, 307, 308].map(status => ({ status, headers: new Headers() })),
       { status: 0, type: "opaqueredirect", headers: new Headers() },
     ];
@@ -1705,7 +1709,7 @@ test("MIG-0736 invalid successful diagnostic receipt is distinct from transient 
   }
 });
 
-test("MIG-0736 invalid 200 replaces old diagnosis and explicit same-key retry recovers", async () => {
+test("MIG-0736 invalid successful receipt replaces old diagnosis and explicit same-key retry recovers", async () => {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://flamenode.test" });
   const keys = ["window", "document", "navigator", "HTMLElement", "Node", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"];
   const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -1768,6 +1772,9 @@ test("MIG-0736 invalid 200 replaces old diagnosis and explicit same-key retry re
         confirmHealthy("fresh-receipt-0");
         const invalidReceipts = [
           () => response(200, { status: "all", ran: true, error: null }),
+          () => new Response(null, { status: 204 }),
+          () => response(201, healthy("invalid-private")),
+          () => response(206, healthy("invalid-private")),
           () => new Response(JSON.stringify(healthy("invalid-private")), { status: 200, headers: { "content-type": "text/html" } }),
           () => ({ status: 0, type: "opaqueredirect", headers: new Headers(), json: async () => healthy("invalid-private") }),
           () => ({ status: 200, redirected: true, headers: new Headers({ "content-type": "application/json" }), json: async () => healthy("invalid-private") }),

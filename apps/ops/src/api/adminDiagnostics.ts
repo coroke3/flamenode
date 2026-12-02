@@ -34,6 +34,8 @@ async function validatedDiagnosticRead<T>(
   const result = await getJson<unknown>(async (input, init) => {
     // Do not follow a redirected diagnosis (including browser opaque manual
     // redirects). No result or authorization hint from that target is trusted.
+    // Only 200 is a complete diagnostic receipt: other 2xx responses must
+    // invalidate the previous receipt, not be retained as transport failures.
     const response = await fetchFn(input, { ...init, redirect: "manual" });
     received200 = response.status === 200;
     const mime = received200
@@ -41,6 +43,7 @@ async function validatedDiagnosticRead<T>(
       : undefined;
     if (response.redirected || response.type === "opaqueredirect" ||
         (response.status >= 300 && response.status < 400) ||
+        (response.status > 200 && response.status < 300) ||
         (received200 && mime !== "application/json")) {
       untrustedReceipt = true;
       throw new Error("untrusted diagnostic receipt");
