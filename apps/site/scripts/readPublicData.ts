@@ -84,6 +84,21 @@ const NON_POINT_EVENT_PERIOD_SQL = `(
   OR (start_time IS NOT NULL AND end_time IS NOT NULL)
 )`;
 
+const EVENTS_INDEX_SQL = `SELECT ${EVENT_INDEX_COLUMNS.join(", ")},
+         (SELECT COUNT(*) FROM (
+           SELECT 1 FROM events
+           WHERE visibility_status = 'public'
+             AND ${NON_POINT_EVENT_PERIOD_SQL}
+           LIMIT ?
+         )) AS __snapshot_total
+         FROM events
+         WHERE visibility_status = 'public'
+           AND ${NON_POINT_EVENT_PERIOD_SQL}
+         -- Match CURRENT workers/json-generator/rebuild.ts::rebuildEventsIndex.
+         -- Do not impose additional tie-breakers here: they change legacy ordering.
+         ORDER BY start_time DESC
+         LIMIT ?`;
+
 function normalizeNumber(value: unknown): number | null {
   // Match CURRENT rebuild.ts for group sort_order and latest event times.
   const number = typeof value === "number" ? value : Number(value);
@@ -100,6 +115,26 @@ function latestEventStart(events: readonly Record<string, unknown>[]): number | 
     }
   }
   return latest;
+}
+
+// All these SQL families return a dense, bounded array of row objects.
+// Keep the adapter boundary strict even outside the fixed REST transport.
+function checkedEnrichmentRows<T>(
+  response: { results?: T[] } | null | undefined,
+  maxRows: number,
+  family: "staff" | "group" | "junction",
+): T[] {
+  const rows = response?.results;
+  if (!Array.isArray(rows) || rows.length > maxRows) {
+    throw new Error(`Events index invalid ${family} row receipt`);
+  }
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (!Object.hasOwn(rows, i) || !row || typeof row !== "object" || Array.isArray(row)) {
+      throw new Error(`Events index invalid ${family} row receipt`);
+    }
+  }
+  return rows;
 }
 
 export async function attachPublicOperatorNames(
@@ -147,7 +182,7 @@ export async function attachPublicOperatorNames(
       .bind(...chunk, PUBLIC_STAFF_MAX_PER_EVENT)
       .all<{ event_id: string; display_name: string }>();
 
-    for (const staff of result.results ?? []) {
+    for (const staff of checkedEnrichmentRows(result, chunk.length * PUBLIC_STAFF_MAX_PER_EVENT, "staff")) {
       const eventId = String(staff.event_id ?? "").trim();
       const displayName = String(staff.display_name ?? "").trim();
       if (!eventId || !displayName) continue;
@@ -177,7 +212,7 @@ export async function readEventGroupSections(db: D1Like): Promise<PublicEventGro
     .bind(EVENT_GROUP_MAX_ROWS)
     .all<Record<string, unknown>>();
 
-  const groupRows = groups.results ?? [];
+  const groupRows = checkedEnrichmentRows(groups, EVENT_GROUP_MAX_ROWS, "group");
   if (groupRows.length === 0) return [];
 
   const groupIds = groupRows
@@ -216,7 +251,12 @@ export async function readEventGroupSections(db: D1Like): Promise<PublicEventGro
     )
     .all<Record<string, unknown>>();
 
-  const enrichedRows = await attachPublicOperatorNames(db, junctionRows.results ?? []);
+  const junction = checkedEnrichmentRows(
+    junctionRows,
+    Math.min(groupIds.length * EVENT_GROUP_EVENT_MAX_PER_GROUP, EVENT_GROUP_EVENT_MAX_ROWS),
+    "junction",
+  );
+  const enrichedRows = await attachPublicOperatorNames(db, junction);
 
   for (const row of enrichedRows) {
     const groupId = String(row.group_id ?? "").trim();
@@ -245,6 +285,19 @@ export async function readEventGroupSections(db: D1Like): Promise<PublicEventGro
   });
 }
 
+/** COUNT(*) must return one nonnegative safe integer, even on injected adapters. */
+function checkedEventsIndexCount(rows: unknown, errorMessage: string): number {
+  const row = Array.isArray(rows) && rows.length === 1 && Object.hasOwn(rows, 0) ? rows[0] : undefined;
+  if (!row || typeof row !== "object" || Array.isArray(row) || !Object.hasOwn(row, "total")) {
+    throw new Error(errorMessage);
+  }
+  const total = (row as { total: unknown }).total;
+  if (typeof total !== "number" || !Number.isSafeInteger(total) || total < 0) {
+    throw new Error(errorMessage);
+  }
+  return total;
+}
+
 export async function buildEventsIndexData(
   db: D1Like,
   options?: { generatedAt?: number; rowLimit?: number },
@@ -265,7 +318,7 @@ export async function buildEventsIndexData(
     )
     .all<{ total: number }>();
 
-  const totalCount = countResult.results?.[0]?.total ?? 0;
+  const totalCount = checkedEventsIndexCount(countResult?.results, "Events index invalid count receipt");
   if (totalCount > rowLimit) {
     throw new Error(
       `Events index row count exceeds limit: ${totalCount} > ${rowLimit}`,
@@ -273,23 +326,53 @@ export async function buildEventsIndexData(
   }
 
   const [rowsResult, groupSections] = await Promise.all([
-    db
-      .prepare(
-        `SELECT ${EVENT_INDEX_COLUMNS.join(", ")}
-         FROM events
-         WHERE visibility_status = 'public'
-           AND ${NON_POINT_EVENT_PERIOD_SQL}
-         -- Match CURRENT workers/json-generator/rebuild.ts::rebuildEventsIndex.
-         -- Do not impose additional tie-breakers here: they change legacy ordering.
-         ORDER BY start_time DESC
-         LIMIT ?`,
-      )
-      .bind(rowLimit)
-      .all<Record<string, unknown>>(),
+    db.prepare(EVENTS_INDEX_SQL).bind(rowLimit + 1, rowLimit).all<Record<string, unknown>>(),
     readEventGroupSections(db),
   ]);
 
-  const rawItems = rowsResult.results ?? [];
+  const rowsWithReceipt = rowsResult?.results;
+  if (!Array.isArray(rowsWithReceipt)) {
+    throw new Error("Events index changed while reading: invalid bounded row count receipt");
+  }
+  if (rowsWithReceipt.length > rowLimit) {
+    throw new Error(`Events index row count exceeds limit: ${rowsWithReceipt.length} > ${rowLimit}`);
+  }
+  let boundedTotal = 0;
+  if (rowsWithReceipt.length > 0) {
+    const firstRow = rowsWithReceipt[0];
+    const receipt = firstRow && typeof firstRow === "object" && !Array.isArray(firstRow) &&
+      Object.hasOwn(firstRow, "__snapshot_total")
+      ? (firstRow as Record<string, unknown>).__snapshot_total
+      : undefined;
+    if (typeof receipt !== "number" || !Number.isSafeInteger(receipt) || receipt < 0 ||
+        receipt > rowLimit + 1) {
+      throw new Error("Events index changed while reading: invalid bounded row count receipt");
+    }
+    // Require every row to be an own array slot; inherited indices must not
+    // turn a sparse or malformed adapter receipt into a valid list.
+    for (let index = 0; index < rowsWithReceipt.length; index += 1) {
+      if (!Object.hasOwn(rowsWithReceipt, index)) {
+        throw new Error("Events index changed while reading: invalid bounded row count receipt");
+      }
+      const row = rowsWithReceipt[index];
+      if (!row || typeof row !== "object" || Array.isArray(row) ||
+          !Object.hasOwn(row, "__snapshot_total") || row.__snapshot_total !== receipt) {
+        throw new Error("Events index changed while reading: invalid bounded row count receipt");
+      }
+    }
+    if (receipt > rowLimit) {
+      throw new Error(`Events index row count exceeds limit: ${receipt} > ${rowLimit}`);
+    }
+    boundedTotal = receipt;
+  }
+  if (boundedTotal !== totalCount || boundedTotal !== rowsWithReceipt.length) {
+    throw new Error("Events index changed while reading: count/list receipt mismatch");
+  }
+  const rawItems = rowsWithReceipt.map((row) => {
+    const item = { ...row };
+    delete item.__snapshot_total;
+    return item;
+  });
   const enrichedItems = (await attachPublicOperatorNames(
     db,
     rawItems,
@@ -352,6 +435,11 @@ export const MAX_D1_HTTP_STATEMENTS = 19;
 // explicit override bounded so NaN/Infinity cannot silently disable the budget.
 export const MAX_D1_HTTP_STATEMENTS_OVERRIDE = 200;
 export const D1_HTTP_TIMEOUT_MS = 15_000;
+// Cloudflare caps D1 query responses at 50 MB. The REST query endpoint is subject
+// to this query-result limit (the documented REST exception is import/export).
+// Count bytes from Fetch's decoded body stream; Content-Length may describe gzip bytes.
+export const MAX_D1_HTTP_RESPONSE_BYTES = 50_000_000;
+const D1_HTTP_DECODE_BLOCK_BYTES = 64 * 1024;
 export const D1_HTTP_ENV = {
   accountId: "CLOUDFLARE_ACCOUNT_ID",
   databaseId: "FLAMENODE_D1_DATABASE_ID",
@@ -450,14 +538,187 @@ export function isReadOnlyStatement(sql: string): boolean {
     && !FORBIDDEN_SQL_EXEC_CALL.test(withoutFinalSemicolon);
 }
 
+// SEC-558: independent, frozen SQL admission for the standalone events-index REST CLI.
+// Do not learn query shapes from runtime requests or normalize their text. The
+// batched snapshot producer has a separate policy; the generic reader stays usable.
+type EventsIndexReadKind = "staff" | "group" | "junction" | "count" | "index";
+const fixedEventsIndexReads = new Map<string, { arity: number; kind: EventsIndexReadKind }>();
+const registerEventsIndexRead = (sql: string, arity: number, kind: EventsIndexReadKind): void => {
+  if (fixedEventsIndexReads.has(sql)) throw new Error("duplicate fixed events-index SQL");
+  fixedEventsIndexReads.set(sql, { arity, kind });
+};
+const fixedStaffSql = `WITH ranked_public_staff AS (
+           SELECT event_id, display_name,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY event_id
+                    ORDER BY created_at ASC, id ASC
+                  ) AS staff_rank
+           FROM event_staff
+           WHERE is_public = 1
+             AND event_id IN (__BIND_IDS__)
+         )
+         SELECT event_id, display_name
+         FROM ranked_public_staff
+         WHERE staff_rank <= ?
+         ORDER BY event_id ASC, staff_rank ASC`;
+const fixedJunctionSql = `WITH ranked_group_events AS (
+         SELECT ege.event_group_id AS group_id,
+                e.id AS id, e.title AS title, e.explanation AS explanation, e.icon_url AS icon_url, e.img_url AS img_url, e.accent_color AS accent_color, e.event_type AS event_type, e.slot_type AS slot_type, e.slot_visibility_mode AS slot_visibility_mode, e.max_slots_per_video AS max_slots_per_video, e.start_time AS start_time, e.end_time AS end_time, e.entry_start_time AS entry_start_time, e.entry_end_time AS entry_end_time, e.visibility_status AS visibility_status, e.created_at AS created_at,
+                ROW_NUMBER() OVER (
+                  PARTITION BY ege.event_group_id
+                  ORDER BY e.start_time DESC, e.created_at DESC, e.id ASC
+                ) AS group_rank
+         FROM event_group_events ege
+         INNER JOIN events e ON e.id = ege.event_id
+         WHERE ege.event_group_id IN (__BIND_IDS__)
+           AND e.visibility_status = 'public'
+           AND (
+  (start_time IS NULL AND end_time IS NULL)
+  OR (start_time IS NOT NULL AND end_time IS NOT NULL)
+)
+       )
+       SELECT group_id, id, title, explanation, icon_url, img_url, accent_color, event_type, slot_type, slot_visibility_mode, max_slots_per_video, start_time, end_time, entry_start_time, entry_end_time, visibility_status, created_at
+       FROM ranked_group_events
+       WHERE group_rank <= ?
+       ORDER BY group_id ASC, start_time DESC, created_at DESC, id ASC
+       LIMIT ?`;
+for (let n = 1; n <= 90; n++) {
+  registerEventsIndexRead(fixedStaffSql.replace("__BIND_IDS__", Array(n).fill("?").join(",")), n + 1, "staff");
+}
+for (let n = 1; n <= 50; n++) {
+  registerEventsIndexRead(fixedJunctionSql.replace("__BIND_IDS__", Array(n).fill("?").join(",")), n + 2, "junction");
+}
+registerEventsIndexRead(`SELECT id, slug, name, description, group_type, icon_url, accent_color, sort_order
+       FROM event_groups
+       WHERE visibility_status = 'public'
+       ORDER BY sort_order ASC, name ASC
+       LIMIT ?`, 1, "group");
+registerEventsIndexRead(`SELECT COUNT(*) AS total
+       FROM events
+       WHERE visibility_status = 'public'
+         AND (
+  (start_time IS NULL AND end_time IS NULL)
+  OR (start_time IS NOT NULL AND end_time IS NOT NULL)
+)`, 0, "count");
+// Keep the admission text independent from the producer template above.
+// Producer SQL changes must fail closed until this literal is reviewed separately.
+registerEventsIndexRead(`SELECT id, title, explanation, icon_url, img_url, accent_color, event_type, slot_type, slot_visibility_mode, max_slots_per_video, start_time, end_time, entry_start_time, entry_end_time, visibility_status, created_at,
+         (SELECT COUNT(*) FROM (
+           SELECT 1 FROM events
+           WHERE visibility_status = 'public'
+             AND (
+  (start_time IS NULL AND end_time IS NULL)
+  OR (start_time IS NOT NULL AND end_time IS NOT NULL)
+)
+           LIMIT ?
+         )) AS __snapshot_total
+         FROM events
+         WHERE visibility_status = 'public'
+           AND (
+  (start_time IS NULL AND end_time IS NULL)
+  OR (start_time IS NOT NULL AND end_time IS NOT NULL)
+)
+         -- Match CURRENT workers/json-generator/rebuild.ts::rebuildEventsIndex.
+         -- Do not impose additional tie-breakers here: they change legacy ordering.
+         ORDER BY start_time DESC
+         LIMIT ?`, 2, "index");
+
+function isFixedEventsIndexRead(sql: string, params: readonly unknown[]): boolean {
+  const rule = fixedEventsIndexReads.get(sql);
+  if (!rule || !Array.isArray(params) || params.length !== rule.arity || params.length > 100) return false;
+  for (let i = 0; i < params.length; i++) if (!Object.hasOwn(params, i)) return false;
+  // IDs are legacy database values bound as data, not route IDs or identifiers.
+  const validId = (value: unknown): boolean => typeof value === "string" && value.length > 0 && value.trim() === value;
+  switch (rule.kind) {
+    case "count": return true;
+    case "group": return params[0] === 50;
+    case "index": return typeof params[0] === "number" && Number.isSafeInteger(params[0]) &&
+      typeof params[1] === "number" && Number.isSafeInteger(params[1]) &&
+      params[1] >= 1 && params[1] <= 200 && params[0] === params[1] + 1;
+    case "staff": return params.slice(0, -1).every(validId) && params.at(-1) === 20;
+    case "junction": return params.slice(0, -2).every(validId) && params.at(-2) === 20 && params.at(-1) === 1000;
+  }
+}
+
+/**
+ * Match Response.json() decoding while bounding the decoded response body before
+ * parsing. Returning null preserves the reader's existing sanitized failure path.
+ */
+export async function readD1HttpJsonResponse(
+  response: Response,
+  maxBytes = MAX_D1_HTTP_RESPONSE_BYTES,
+): Promise<unknown | null> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_D1_HTTP_RESPONSE_BYTES) {
+    throw new RangeError(
+      "D1 API response byte budget must be an integer from 0 to " + MAX_D1_HTTP_RESPONSE_BYTES,
+    );
+  }
+  let reader: ReadableStreamDefaultReader<Uint8Array>;
+  try {
+    if (!response.body) return null;
+    reader = response.body.getReader();
+  } catch {
+    return null;
+  }
+  const decoder = new TextDecoder("utf-8");
+  const chunks: string[] = [];
+  // Transport segmentation is not a resource bound: tiny and empty chunks
+  // could otherwise grow the decoded-string array independently of byte count.
+  // Decode fixed-size blocks; at 50 MB there are at most 763 array entries.
+  const decodeBlock = new Uint8Array(Math.min(maxBytes, D1_HTTP_DECODE_BLOCK_BYTES));
+  let used = 0;
+  let bytes = 0;
+  let complete = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        complete = true;
+        break;
+      }
+      if (!(value instanceof Uint8Array)) return null;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) return null;
+      for (let offset = 0; offset < value.byteLength;) {
+        const take = Math.min(decodeBlock.length - used, value.byteLength - offset);
+        decodeBlock.set(value.subarray(offset, offset + take), used);
+        used += take;
+        offset += take;
+        if (used === decodeBlock.length) {
+          chunks.push(decoder.decode(decodeBlock, { stream: true }));
+          used = 0;
+        }
+      }
+    }
+    // One decoder preserves split UTF-8/BOM and replacement semantics across
+    // blocks; final decode also flushes an incomplete trailing scalar.
+    chunks.push(decoder.decode(decodeBlock.subarray(0, used)));
+    try {
+      return JSON.parse(chunks.join(""));
+    } catch {
+      return null;
+    }
+  } catch {
+    return null;
+  } finally {
+    if (!complete) {
+      // Request cancellation without waiting for a potentially stalled underlying source.
+      // The consumer is done; the Fetch abort signal still bounds network reads.
+      try { void reader.cancel().catch(() => {}); } catch { /* Preserve the sanitized parse/read failure. */ }
+    }
+    try { reader.releaseLock(); } catch { /* The response body may already be errored. */ }
+  }
+}
+
 export function openD1HttpReader(options: {
   accountId: string;
   databaseId: string;
   token: string;
   fetchFn?: typeof fetch;
   maxStatements?: number;
+  fixedEventsIndex?: boolean;
 }): { db: D1Like; statements: () => number } {
-  const { accountId, databaseId, token } = options;
+  const { accountId, databaseId, token, fixedEventsIndex = false } = options;
   if (!/^[0-9a-f]{32}$/i.test(accountId) || !D1_ID.test(databaseId) || !token) {
     throw new Error(
       `D1 API mode needs ${D1_HTTP_ENV.accountId}, ${D1_HTTP_ENV.databaseId} and ${D1_HTTP_ENV.token}`,
@@ -465,8 +726,9 @@ export function openD1HttpReader(options: {
   }
   const fetchFn = options.fetchFn ?? fetch;
   const max = options.maxStatements ?? MAX_D1_HTTP_STATEMENTS;
-  if (!Number.isSafeInteger(max) || max < 1 || max > MAX_D1_HTTP_STATEMENTS_OVERRIDE) {
-    throw new RangeError(`D1 API statement budget must be an integer from 1 to ${MAX_D1_HTTP_STATEMENTS_OVERRIDE}`);
+  const ceiling = fixedEventsIndex ? MAX_D1_HTTP_STATEMENTS : MAX_D1_HTTP_STATEMENTS_OVERRIDE;
+  if (!Number.isSafeInteger(max) || max < 1 || max > ceiling) {
+    throw new RangeError(`D1 API statement budget must be an integer from 1 to ${ceiling}`);
   }
   const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database/${databaseId}/query`;
   let count = 0;
@@ -474,12 +736,16 @@ export function openD1HttpReader(options: {
     bind: (...next: unknown[]) => statement(sql, next),
     async all<T>() {
       if (!isReadOnlyStatement(sql)) throw new Error("D1 API mode refuses a non-read statement");
+      if (fixedEventsIndex && !isFixedEventsIndexRead(sql, params)) {
+        throw new Error("D1 API mode refuses SQL or binds outside the fixed events-index policy");
+      }
       if (count >= max) throw new Error(`D1 API mode exceeded ${max} statements`);
       count += 1;
       let response: Response;
       try {
         response = await fetchFn(url, {
           method: "POST",
+          redirect: "error",
           headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
           body: JSON.stringify({ sql, params }),
           signal: AbortSignal.timeout(D1_HTTP_TIMEOUT_MS),
@@ -487,13 +753,25 @@ export function openD1HttpReader(options: {
       } catch {
         throw new Error("D1 API request failed (network or timeout)");
       }
-      const body = (await response.json().catch(() => null)) as {
+      // A well-formed success envelope is not proof of a complete direct read.
+      // Reject unexpected 2xx, partial receipts and adapter-followed redirects
+      // before consuming the body; retain ordinary non-2xx error-code handling.
+      if (response.redirected || (response.ok && (response.status !== 200 || response.headers.has("content-range")))) {
+        try { void response.body?.cancel().catch(() => {}); } catch { /* Preserve the controlled rejection. */ }
+        throw new Error(`D1 API query failed (status=${response.status}, incomplete or redirected response)`);
+      }
+      const body = await readD1HttpJsonResponse(response) as {
         success?: boolean;
         result?: { success?: boolean; results?: T[] }[];
         errors?: { code?: number; message?: string }[];
       } | null;
-      const first = body?.result?.[0];
-      if (!response.ok || !body?.success || !first?.success || !Array.isArray(first.results)) {
+      // This client sends one SQL statement per request. Never interpret a
+      // malformed envelope or a multi-statement receipt as a successful read.
+      const first = Array.isArray(body?.result) && body.result.length === 1 ? body.result[0] : undefined;
+      // Success may omit the errors field or supply an empty array, but must
+      // not contradict itself with a nonempty or malformed error collection.
+      const noErrors = body?.errors === undefined || (Array.isArray(body.errors) && body.errors.length === 0);
+      if (!response.ok || body?.success !== true || !noErrors || first?.success !== true || !Array.isArray(first.results)) {
         // Cloudflare errors are untrusted JSON. A malformed error collection
         // must still report a controlled D1 API failure, not throw TypeError.
         // Limit work on untrusted error arrays, not just the final message:
@@ -505,6 +783,26 @@ export function openD1HttpReader(options: {
           .slice(0, 8)
           .join(",");
         throw new Error(`D1 API query failed (status=${response.status}${codes ? `, codes=${codes}` : ""})`);
+      }
+      // Preserve the fixed CLI's transport-level COUNT rejection and use the
+      // same admission rule as the builder's generic adapter boundary.
+      if (fixedEventsIndex && fixedEventsIndexReads.get(sql)?.kind === "count") {
+        checkedEventsIndexCount(first.results, "D1 API invalid events-index count receipt");
+      }
+      // Bound response cardinality as well as request count. The SQL templates
+      // already impose these per-family limits; reject an inconsistent REST
+      // receipt before the CLI can serialize an oversized snapshot.
+      if (fixedEventsIndex) {
+        const kind = fixedEventsIndexReads.get(sql)?.kind;
+        const maxRows = kind === "staff" ? (params.length - 1) * 20
+          : kind === "junction" ? Math.min((params.length - 2) * 20, 1000)
+          : kind === "group" ? 50
+          : kind === "count" ? 1
+          : kind === "index" ? params.at(-1) as number
+          : 0;
+        if (first.results.length > maxRows) {
+          throw new Error("D1 API events-index row receipt exceeds limit");
+        }
       }
       return { results: first.results };
     },
@@ -557,6 +855,7 @@ async function openCliSource(
       databaseId: env[D1_HTTP_ENV.databaseId]?.trim() ?? "",
       token: env[D1_HTTP_ENV.token]?.trim() ?? "",
       fetchFn,
+      fixedEventsIndex: true,
     });
     return { db, close: () => undefined };
   }
