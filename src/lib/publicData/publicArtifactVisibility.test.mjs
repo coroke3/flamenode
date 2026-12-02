@@ -394,3 +394,68 @@ test("SEC-712: visibility filtering cannot repair an invalid complete playlist",
     assert.deepEqual(original, before, `${name}: source remains unchanged`);
   }
 });
+
+test("SEC-712: exact legacy fence identities survive trimmed artifact lookups", () => {
+  const context = buildPublicArtifactVisibilityContext({
+    schema_version: 1, revision: 1, generated_at: 1,
+    entities: [
+      { entity_type: "video", entity_id: " v-hidden ", fence_token: "v", blocked_at: 1 },
+      { entity_type: "event", entity_id: " e-hidden ", fence_token: "e", blocked_at: 1 },
+      { entity_type: "event_group", entity_id: " g-hidden ", fence_token: "g", blocked_at: 1 },
+      { entity_type: "x_user", entity_id: " BlockedUser ", fence_token: "x", blocked_at: 1 },
+      { entity_type: "video", entity_id: "v-canonical", fence_token: "vc", blocked_at: 1 },
+    ],
+  });
+  const videos = [
+    { id: " v-hidden ", title: "Hidden" },
+    { id: "v-hidden", title: "Distinct stored ID" },
+    { id: " v-canonical ", title: "Existing trimmed lookup" },
+    { id: "v-safe", title: "Safe" },
+  ];
+  const events = [{ id: " e-hidden " }, { id: "e-hidden" }];
+  const groups = [{ id: " g-hidden ", events }, { id: "g-hidden", events }];
+  const users = [
+    { x_id: " BLOCKEDUSER ", approval_status: "approved" },
+    { id: " blockeduser ", approval_status: "approved" },
+    { x_id: "blockeduser", approval_status: "approved" },
+    { x_id: "", id: " blockeduser ", approval_status: "approved" },
+  ];
+  const top = { items: videos, active_events: events, creators: users };
+  const before = structuredClone(top);
+  const filtered = filterPublicArtifactPayload("top", top, context);
+  assert.deepEqual(filtered?.items, [videos[1], videos[3]]);
+  assert.deepEqual(filtered?.active_events, [events[1]]);
+  assert.deepEqual(filtered?.creators, [users[2], users[3]]);
+  assert.deepEqual(top, before);
+  assert.equal(filterPublicArtifactPayload("top", top), top);
+  const index = filterPublicArtifactPayload("events_index", { items: events, group_sections: groups }, context);
+  assert.deepEqual(index?.items, [events[1]]);
+  assert.deepEqual(index?.group_sections, [{ id: "g-hidden", events: [events[1]] }]);
+  assert.equal(filterPublicArtifactPayload("video", { video: videos[0] }, context), null);
+  assert.equal(filterPublicArtifactPayload("event", { event: events[0] }, context), null);
+  assert.equal(filterPublicArtifactPayload("user", { user: users[0] }, context), null);
+
+  const members = [
+    { id: "member-hidden", x_user_id: " BLOCKEDUSER " },
+    { id: "member-secondary", x_user_id: "visible", x_id: " blockeduser " },
+    { id: "member-safe", x_user_id: "blockeduser" },
+  ];
+  const chapters = members.map(member => ({ video_member_id: member.id }));
+  const detail = filterPublicArtifactPayload("video", {
+    video: videos[3], public_members: members, member_chapters: chapters,
+  }, context);
+  assert.deepEqual(detail?.public_members, [members[2]]);
+  assert.deepEqual(detail?.member_chapters, [chapters[2]]);
+  const staff = filterPublicArtifactPayload("event", { event: events[1], public_staff: members }, context);
+  assert.deepEqual(staff?.public_staff, [members[2]]);
+
+  // The viewer normalizes playlist row IDs only after the raw fence lookup.
+  // Avoid duplicate normalized IDs in the input: they are independently invalid.
+  const playlist = {
+    schema_version: 1, event_id: "e-safe", complete: true,
+    items: [videos[0], videos[2], videos[3]].map(row => ({ ...row, display_name: "Author" })),
+  };
+  assert.deepEqual(filterPublicArtifactPayload("event_slots", playlist, context)?.items, [playlist.items[2]]);
+  assert.equal(filterPublicArtifactPayload("event_slots", { ...playlist, event_id: " e-hidden " }, context), null);
+  assert.equal(filterPublicArtifactPayload("event_slots", playlist), playlist);
+});
