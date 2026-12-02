@@ -146,3 +146,99 @@ test("MIG-0722 U03a-3: actual form and write intent share CURRENT exact JST-seco
   assert.equal(planSlotGenerate("ev1",{mode:"time",start_at:"2026-11-08T10:00:30",
     end_at:"2026-11-08T10:05:30",interval_minutes:"5"}),null);
 });
+
+test("MIG-0722 U03a: generation intent snapshots all shared fields and never forwards a later getter value", () => {
+  for (const body of [
+    { mode: "count", count: 3, start_index: 1, label_prefix: "No." },
+    { mode: "time", start_at: "2026-12-03T10:00", end_at: "2026-12-03T10:15", interval_minutes: 5 },
+  ]) {
+    const fields = ["mode", "count", "start_index", "label_prefix", "start_at", "end_at", "interval_minutes"];
+    for (const changedField of fields) {
+      const reads = new Map();
+      const input = {};
+      for (const key of fields) Object.defineProperty(input, key, { get() {
+        const n = (reads.get(key) ?? 0) + 1;
+        reads.set(key, n);
+        return key === changedField && n > 1 ? { forged: true } : body[key];
+      } });
+      assert.deepEqual(planSlotGenerate("ev1", input),
+        { action: "generateSlotsBatch", eventId: "ev1", body });
+      assert.deepEqual([...reads.values()], Array(7).fill(1));
+    }
+    for (const field of fields) {
+      const input = { ...body };
+      Object.defineProperty(input, field, { get() { throw new Error("private getter"); } });
+      assert.equal(planSlotGenerate("ev1", input), null);
+    }
+  }
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  assert.equal(planSlotGenerate("ev1", revoked.proxy), null);
+});
+
+test("MIG-0722 U03a: list intent binds kind, exact target and label before staging", () => {
+  for (const [kind, action] of [
+    ["delete", "deleteSlot"], ["release", "releaseSlot"],
+    ["force-release-submitted", "forceReleaseSubmittedSlot"],
+    ["release-submitted-video", "releaseSubmittedVideoKeepReservation"],
+  ]) {
+    let kindReads = 0, idReads = 0;
+    const op = {
+      get kind() { return ++kindReads === 1 ? kind : "delete"; },
+      get slotId() { return ++idReads === 1 ? "slot-a" : "other-slot"; },
+    };
+    assert.deepEqual(planSlotListAction("ev1", op), { action, eventId: "ev1", slotId: "slot-a", body: {} });
+    assert.equal(kindReads, 1);
+    assert.equal(idReads, 1);
+  }
+  let labelReads = 0, kindReads = 0, batchReads = 0;
+  const op = {
+    get kind() { return ++kindReads === 1 ? "batch-label" : "batch-delete"; },
+    get slotIds() { return ++batchReads === 1 ? ["a", " a ", "b"] : ["other"]; },
+    get label() { return ++labelReads === 1 ? " label " : "forged"; },
+  };
+  assert.deepEqual(planSlotListAction("ev1", op),
+    { action: "batchUpdateSlotLabels", eventId: "ev1", body: { slot_ids: ["a", "b"], label: "label" } });
+  assert.deepEqual([kindReads, batchReads, labelReads], [1, 1, 1]);
+  for (const field of ["kind", "slotId", "slotIds", "label"]) {
+    const single = field === "slotId";
+    const bad = single ? { kind: "delete", slotId: "a" } : { kind: "batch-label", slotIds: ["a"], label: "ok" };
+    Object.defineProperty(bad, field, { get() { throw new Error("private getter"); } });
+    assert.equal(planSlotListAction("ev1", bad), null);
+  }
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  assert.equal(planSlotListAction("ev1", revoked.proxy), null);
+});
+
+test("MIG-0722 U03a: indexed batch collection cannot change target set during validation", () => {
+  const plan = slotIds => planSlotListAction("ev1", { kind: "batch-delete", slotIds });
+  for (const count of [NaN, Infinity, -1, 0, 1.5, "1", undefined, 0x100000000]) {
+    let indexed = 0;
+    const rows = new Proxy(["a"], { get(target, key, receiver) {
+      if (key === "length") return count;
+      if (key === "0") indexed++;
+      return Reflect.get(target, key, receiver);
+    } });
+    assert.equal(plan(rows), null);
+    assert.equal(indexed, 0);
+  }
+  for (const changed of [0, 2, NaN, "1"]) {
+    let reads = 0;
+    const rows = new Proxy(["a"], { get(target, key, receiver) {
+      if (key === "length") return ++reads === 1 ? 1 : changed;
+      return Reflect.get(target, key, receiver);
+    } });
+    assert.equal(plan(rows), null);
+    assert.equal(reads, 2);
+  }
+  const rows = ["a", " a ", "b", "c"];
+  rows[Symbol.iterator] = function* () { yield "forged"; throw new Error("unexpected iterator"); };
+  assert.deepEqual(plan(rows)?.body, { slot_ids: ["a", "b", "c"] });
+  assert.equal(plan(["a", , "b"]), null);
+  const inherited = ["a", , "b"];
+  Object.setPrototypeOf(inherited, Object.assign(Object.create(Array.prototype), { 1: "other" }));
+  assert.equal(plan(inherited), null);
+  assert.deepEqual(plan(Array(501).fill("a"))?.body, { slot_ids: ["a"] });
+  assert.equal(plan(["a", "b", "c", "d", "a"]), null);
+});

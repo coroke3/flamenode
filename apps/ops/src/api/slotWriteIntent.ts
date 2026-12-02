@@ -67,15 +67,22 @@ export function parseSlotGenerateJstSeconds(value: unknown): number | null {
 /** Normalize batch IDs exactly as MIG-0656 U01: trim, de-duplicate, then cap at 3. */
 function slotIds(input: unknown): string[] | null {
   if (!Array.isArray(input)) return null;
+  // The UI sends a real array, not an iterator or a changing collection.
+  // Preserve CURRENT's trim/dedupe-before-three rule without reading a
+  // second value or accepting a partial batch from an injected adapter.
+  const count = input.length;
+  if (!Number.isSafeInteger(count) || count < 1 || count > 0xffffffff) return null;
   const normalized: string[] = [];
-  for (const raw of input) {
+  for (let i = 0; i < count; i++) {
+    if (!Object.hasOwn(input, i)) return null;
+    const raw: unknown = input[i];
     if (typeof raw !== "string") return null;
     const id = raw.trim();
     if (!validId(id)) return null;
     if (!normalized.includes(id)) normalized.push(id);
     if (normalized.length > 3) return null;
   }
-  return normalized.length > 0 ? normalized : null;
+  return input.length === count && normalized.length > 0 ? normalized : null;
 }
 
 /** Stages one of the CURRENT 9 action bodies; no route/method is assumed. */
@@ -83,42 +90,44 @@ export function planSlotGenerate(
   eventId: string, request: SlotGenerateRequest,
 ): SlotWriteIntent | null {
   if (!validId(eventId) || !request || typeof request !== "object") return null;
-  // CURRENT's batchSchema validates shared fields even for inactive modes.
-  // Reject malformed extra fields rather than silently accepting them.
-  // MIG-0656 must also enforce this at the authoritative Hono boundary.
-  const shared = request as unknown as Record<string, unknown>;
-  if ((shared.count !== undefined && !validInteger(shared.count, 1, 100)) ||
-      (shared.start_index !== undefined && !validInteger(shared.start_index, 0, 9999)) ||
-      (shared.interval_minutes !== undefined &&
-        !validInteger(shared.interval_minutes, 1, 1440)) ||
-      (shared.label_prefix != null &&
-        (typeof shared.label_prefix !== "string" ||
-          shared.label_prefix.trim().length > 40)) ||
-      (shared.start_at != null && typeof shared.start_at !== "string") ||
-      (shared.end_at != null && typeof shared.end_at !== "string")) return null;
-  if (request.mode === "time") {
-    const start = parseSlotGenerateJstSeconds(request.start_at);
-    const end = parseSlotGenerateJstSeconds(request.end_at);
-    if (start === null || end === null || end <= start ||
-        !validInteger(request.interval_minutes, 1, 1440)) return null;
-    const count = Math.floor((end - start) / (request.interval_minutes * 60));
-    if (count < 1 || count > 100) return null;
-    return { action: "generateSlotsBatch", eventId, body: {
-      mode: "time", start_at: request.start_at, end_at: request.end_at,
-      interval_minutes: request.interval_minutes,
-    } };
+  try {
+    // Snapshot each field once. A legacy/injected request can change getters
+    // between validation and construction; the staged body must contain
+    // exactly the validated values. Inactive fields still use the shared
+    // CURRENT constraints, and only active fields are emitted.
+    const { mode, count, start_index, interval_minutes, label_prefix, start_at, end_at } =
+      request as unknown as Record<string, unknown>;
+    if ((count !== undefined && !validInteger(count, 1, 100)) ||
+        (start_index !== undefined && !validInteger(start_index, 0, 9999)) ||
+        (interval_minutes !== undefined && !validInteger(interval_minutes, 1, 1440)) ||
+        (label_prefix != null &&
+          (typeof label_prefix !== "string" || label_prefix.trim().length > 40)) ||
+        (start_at != null && typeof start_at !== "string") ||
+        (end_at != null && typeof end_at !== "string")) return null;
+    if (mode === "time") {
+      if (typeof start_at !== "string" || typeof end_at !== "string" ||
+          !validInteger(interval_minutes, 1, 1440)) return null;
+      const start = parseSlotGenerateJstSeconds(start_at);
+      const end = parseSlotGenerateJstSeconds(end_at);
+      if (start === null || end === null || end <= start) return null;
+      const generated = Math.floor((end - start) / (interval_minutes * 60));
+      if (generated < 1 || generated > 100) return null;
+      return { action: "generateSlotsBatch", eventId, body: {
+        mode, start_at, end_at, interval_minutes,
+      } };
+    }
+    if (mode === "count" && validInteger(count, 1, 100) &&
+        validInteger(start_index, 0, 9999) &&
+        typeof label_prefix === "string" && label_prefix.trim().length <= 40) {
+      return { action: "generateSlotsBatch", eventId, body: {
+        mode, count, start_index, label_prefix: label_prefix.trim(),
+      } };
+    }
+    return null;
+  } catch {
+    // An invalid/inaccessible request must not become a write intent.
+    return null;
   }
-  if (request.mode === "count" &&
-      validInteger(request.count, 1, 100) &&
-      validInteger(request.start_index, 0, 9999) &&
-      typeof request.label_prefix === "string" &&
-      request.label_prefix.trim().length <= 40) {
-    return { action: "generateSlotsBatch", eventId, body: {
-      mode: "count", count: request.count,
-      start_index: request.start_index, label_prefix: request.label_prefix.trim(),
-    } };
-  }
-  return null;
 }
 
 export function planSlotClearAvailable(eventId: string): SlotWriteIntent | null {
@@ -130,36 +139,44 @@ export function planSlotListAction(
   eventId: string, operation: SlotListOperation,
 ): SlotWriteIntent | null {
   if (!validId(eventId) || !operation || typeof operation !== "object") return null;
-  if ("slotId" in operation) {
-    if (!validId(operation.slotId)) return null;
-    switch (operation.kind) {
-      case "delete":
-        return { action: "deleteSlot", eventId, slotId: operation.slotId, body: {} };
-      case "release":
-        return { action: "releaseSlot", eventId, slotId: operation.slotId, body: {} };
-      case "force-release-submitted":
-        return { action: "forceReleaseSubmittedSlot", eventId, slotId: operation.slotId, body: {} };
-      case "release-submitted-video":
-        return { action: "releaseSubmittedVideoKeepReservation",
-          eventId, slotId: operation.slotId, body: {} };
+  try {
+    const kind = operation.kind;
+    if ("slotId" in operation) {
+      const slotId = operation.slotId;
+      if (!validId(slotId)) return null;
+      switch (kind) {
+        case "delete":
+          return { action: "deleteSlot", eventId, slotId, body: {} };
+        case "release":
+          return { action: "releaseSlot", eventId, slotId, body: {} };
+        case "force-release-submitted":
+          return { action: "forceReleaseSubmittedSlot", eventId, slotId, body: {} };
+        case "release-submitted-video":
+          return { action: "releaseSubmittedVideoKeepReservation", eventId, slotId, body: {} };
+        default: return null;
+      }
+    }
+    if (!("slotIds" in operation)) return null;
+    const ids = slotIds(operation.slotIds);
+    if (!ids) return null;
+    switch (kind) {
+      case "batch-delete":
+        return { action: "batchDeleteAvailableSlots", eventId, body: { slot_ids: ids } };
+      case "batch-release":
+        return { action: "batchReleaseReservedSlots", eventId, body: { slot_ids: ids } };
+      case "batch-label": {
+        // A saved discriminant does not narrow the original TypeScript union;
+        // read the label once from the selected batch operation.
+        const rawLabel: unknown = (operation as { label?: unknown }).label;
+        if (typeof rawLabel !== "string") return null;
+        const label = rawLabel.trim();
+        if (!label || label.length > 200) return null;
+        return { action: "batchUpdateSlotLabels", eventId,
+          body: { slot_ids: ids, label } };
+      }
       default: return null;
     }
-  }
-  if (!("slotIds" in operation)) return null;
-  const ids = slotIds(operation.slotIds);
-  if (!ids) return null;
-  switch (operation.kind) {
-    case "batch-delete":
-      return { action: "batchDeleteAvailableSlots", eventId, body: { slot_ids: ids } };
-    case "batch-release":
-      return { action: "batchReleaseReservedSlots", eventId, body: { slot_ids: ids } };
-    case "batch-label": {
-      if (typeof operation.label !== "string") return null;
-      const label = operation.label.trim();
-      if (!label || label.length > 200) return null;
-      return { action: "batchUpdateSlotLabels", eventId,
-        body: { slot_ids: ids, label } };
-    }
-    default: return null;
+  } catch {
+    return null;
   }
 }
