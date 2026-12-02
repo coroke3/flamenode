@@ -173,11 +173,13 @@ export async function fetchSlotViewerOverlay(
         const response = await fetcher(`/api/events/${encodeURIComponent(eventId)}/slots/viewer-overlay`, {
           cache: "no-store",
           credentials: "same-origin",
+          // RH-014 is a private event-specific receipt, not a navigation.
+          redirect: "error",
           headers: { Accept: "application/json" },
           signal: controller.signal,
         });
         // A late fetch/JSON result must never restore expired permissions.
-        if (controller.signal.aborted || !response.ok) return unavailableSlotViewerOverlay();
+        if (controller.signal.aborted || !response.ok || response.redirected) return unavailableSlotViewerOverlay();
         const payload = await response.json();
         if (controller.signal.aborted) return unavailableSlotViewerOverlay();
         return parseSlotViewerOverlay(payload) ?? unavailableSlotViewerOverlay();

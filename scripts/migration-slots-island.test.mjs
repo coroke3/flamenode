@@ -2375,3 +2375,68 @@ test("U03w mounted name dialog retires on Active X switch and BFCache; late deni
     dom.window.close();
   }
 });
+
+test("MIG-0514 RH-014 rejects redirected private viewer receipts without a second native GET", { timeout: 10000 }, async () => {
+  const { fetchSlotViewerOverlay, parseSlotViewerOverlay, unavailableSlotViewerOverlay } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const dto = {
+    loggedIn: true, authUnavailable: false, isBanned: false, needsTermsAcceptance: false,
+    canReserveSlot: true, canPost: true, operatorOverrideAllowed: true,
+    viewerXId: "other-event", viewerXIdNotice: null,
+    slots: [{ id: "overlap", display_name: "Other event", reserved_x_id: "other-event",
+      profile_x_user_id: "x1", submitted_icon_url: null, is_owned_by_viewer: true,
+      viewer_relation: "active", group_key: "g1", x_user_id: "x1" }],
+  };
+  const path = "/api/events/e/slots/viewer-overlay";
+  const requests = [];
+  let redirectStatus = 0, redirectTarget = "/other-event";
+  const send = (res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(dto));
+  };
+  const other = createServer((req, res) => {
+    requests.push(["other", req.method, req.url]);
+    send(res);
+  });
+  const server = createServer((req, res) => {
+    requests.push(["source", req.method, req.url]);
+    if (req.url === path && redirectStatus) {
+      res.writeHead(redirectStatus, { Location: redirectTarget });
+      res.end();
+    } else send(res);
+  });
+  try {
+    server.listen(0, "127.0.0.1");
+    other.listen(0, "127.0.0.1");
+    await Promise.all([once(server, "listening"), once(other, "listening")]);
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const otherOrigin = `http://127.0.0.1:${other.address().port}`;
+    const native = (url, init) => fetch(new URL(url, origin), init);
+    assert.deepEqual(await fetchSlotViewerOverlay("e", undefined, native), parseSlotViewerOverlay(dto));
+    assert.deepEqual(requests, [["source", "GET", path]]);
+    for (const target of ["/other-event", `${otherOrigin}/other-event`]) {
+      redirectTarget = target;
+      for (const status of [301, 302, 303, 307, 308]) {
+        redirectStatus = status;
+        requests.length = 0;
+        assert.deepEqual(await fetchSlotViewerOverlay("e", undefined, native), unavailableSlotViewerOverlay());
+        assert.deepEqual(requests, [["source", "GET", path]], `${status} ${target}: no second native GET`);
+        // A custom fetch adapter can ignore redirect:error. Its redirected
+        // response must still be rejected before private JSON is consumed.
+        requests.length = 0;
+        let bodyReads = 0;
+        const ignoring = async (url, init) => {
+          assert.equal(init.redirect, "error");
+          const response = await fetch(new URL(url, origin), { ...init, redirect: "follow" });
+          return { ok: response.ok, redirected: response.redirected,
+            json: async () => { bodyReads++; return response.json(); } };
+        };
+        assert.deepEqual(await fetchSlotViewerOverlay("e", undefined, ignoring), unavailableSlotViewerOverlay());
+        assert.deepEqual(requests, [["source", "GET", path], [target.startsWith("http") ? "other" : "source", "GET", "/other-event"]]);
+        assert.equal(bodyReads, 0);
+      }
+    }
+  } finally {
+    await Promise.all([server, other].map(s => new Promise(resolve => s.close(resolve))));
+  }
+});
