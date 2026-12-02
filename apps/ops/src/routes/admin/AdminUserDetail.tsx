@@ -3,7 +3,7 @@ import { useParams } from "react-router-dom";
 import type {
   AdminUserDetailAuditRow, AdminUserDetailResponse,
 } from "@flamenode/contracts";
-import { createAdminUsersApi, LINKED_X_LIMIT } from "../../api/adminUsers.js";
+import { adminAuditHref, adminResourceHref, createAdminUsersApi, LINKED_X_LIMIT } from "../../api/adminUsers.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
 import { FnTable } from "../../components/shared/FnTable.js";
@@ -44,7 +44,7 @@ function AuditRows({ rows, empty, timeline }: {
         {timeline === "target"
           ? (a.actor_user_id ?? "-")
           : a.target_id
-            ? <a href={"/admin/audit?record=" + encodeURIComponent(a.target_id)}>{a.target_id}</a>
+            ? <a href={adminAuditHref("record", a.target_id)}>{a.target_id}</a>
             : "—"}
       </td>
     </tr>)}</tbody>
@@ -145,7 +145,7 @@ export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse
                   ? <span className="fn-badge fn-badge-warning">待ち</span>
                   : <span className="fn-badge fn-badge-danger">却下</span>}
             </div>
-            <a className="fn-btn fn-btn-ghost fn-btn-sm" href={"/user/" + encodeURIComponent(x.id)}>
+            <a className="fn-btn fn-btn-ghost fn-btn-sm" href={adminResourceHref("/user/", x.id)}>
               Xプロフィールを確認
             </a>
           </section>)}
@@ -156,7 +156,7 @@ export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse
       {recentVideos.length === 0 ? <p className="fn-muted fn-text-sm">投稿はありません。</p> :
         <ul className="fn-console-list">{recentVideos.map((v) => <li key={v.id} className="fn-console-list-item">
           <span className="fn-badge fn-badge-soft">{v.status}</span>
-          <a className="fn-console-list-link" href={"/admin/videos/" + encodeURIComponent(v.id)}>{v.title}</a>
+          <a className="fn-console-list-link" href={adminResourceHref("/admin/videos/", v.id)}>{v.title}</a>
           <span className="fn-td-muted">{formatAdminVideoDate(v.created_at)}</span>
         </li>)}</ul>}
     </section>

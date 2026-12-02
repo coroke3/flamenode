@@ -108,6 +108,24 @@ function encodeUserReadId(id: string): string | null {
   catch { return null; }
 }
 
+/** An unaddressable persisted ID stays visible as text, not a navigable URL. */
+export function adminResourceHref(
+  prefix: "/admin/users/" | "/admin/videos/" | "/user/",
+  id: string,
+): string | undefined {
+  const encoded = encodeUserReadId(id);
+  return encoded === null ? undefined : prefix + encoded;
+}
+
+/** Query IDs do not have the browser's dot-segment semantics. Keep their exact
+ * original encoding; a malformed UTF-16 value has no lossless URL encoding.
+ */
+export function adminAuditHref(key: "actor" | "record", id: string): string | undefined {
+  if (!id) return undefined;
+  try { return "/admin/audit?" + key + "=" + encodeURIComponent(id); }
+  catch { return undefined; }
+}
+
 /** A malformed or misplaced 200 response must never be rendered as a privileged user list. */
 export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(path, init)) {
   return {

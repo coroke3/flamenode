@@ -1132,3 +1132,54 @@ test("MIG-0731 U02: detail/edit reads reject unsafe exact path IDs before transp
     }
   }
 });
+
+
+test("MIG-0731 U02/U04: unaddressable legacy IDs remain visible without unsafe navigation", () => {
+  const safe = "u/a &?#😀";
+  const invalid = "\ud800";
+  const x = { id: "x1", x_name: "Legacy linked X", icon_url: null, approval_status: "approved",
+    primary_auth_user_id: ".", primary_auth_user_name: "Legacy owner",
+    linked_auth_user_count: 1, active_holder_count: 0 };
+  const audit = { id: "a1", created_at: 1700000000, table_name: "users",
+    operation: "UPDATE", actor_user_id: "u1", target_id: invalid };
+  const list = renderToStaticMarkup(React.createElement(React.Fragment, null,
+    React.createElement(DiscordRows, { rows: [
+      { ...fixture.users[0], id: "..", name: "Legacy user", active_x_user_id: invalid },
+      { ...fixture.users[0], id: safe, name: "Valid user", active_x_user_id: safe },
+    ] }),
+    React.createElement(XIdRows, { rows: [
+      x, { ...x, id: "x2", primary_auth_user_id: null },
+      { ...x, id: "x3", primary_auth_user_id: safe },
+    ] })));
+  const detail = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, {
+    data: { ...detailFixture,
+      xIds: [{ ...detailFixture.xIds[0], id: "..", x_name: "Legacy profile" },
+        { ...detailFixture.xIds[0], id: safe }],
+      recentVideos: [{ ...detailFixture.recentVideos[0], id: invalid, title: "Legacy video" },
+        { ...detailFixture.recentVideos[0], id: safe, title: "Valid video" }],
+      recentByOperator: [audit, { ...audit, id: "a2", target_id: safe }],
+    },
+  }));
+  const dom = new JSDOM(list + detail);
+  try {
+    const doc = dom.window.document;
+    const links = [...doc.querySelectorAll("a")];
+    const hrefs = links.map(a => a.getAttribute("href"));
+    const encoded = encodeURIComponent(safe);
+    for (const href of ["/admin/users/" + encoded, "/user/" + encoded,
+      "/admin/videos/" + encoded, "/admin/audit?actor=" + encoded,
+      "/admin/audit?record=" + encoded, "/admin/x-link-requests",
+      "/admin/audit?actor=.."]) assert.ok(hrefs.includes(href), href);
+    for (const href of ["/admin/users/..", "/admin/users/.", "/user/..", "/admin/videos/undefined",
+      "/admin/audit?record=undefined"]) assert.ok(!hrefs.includes(href), href);
+    for (const name of ["Legacy user", "Legacy linked X", "Legacy owner", "Legacy profile", "Legacy video"]) {
+      assert.ok(doc.body.textContent.includes(name), name);
+    }
+    const legacyVideo = links.find(a => a.textContent === "Legacy video");
+    assert.ok(legacyVideo);
+    assert.equal(legacyVideo.hasAttribute("href"), false);
+    assert.equal(links.filter(a => !a.hasAttribute("href")).length, 6);
+  } finally {
+    dom.window.close();
+  }
+});

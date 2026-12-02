@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useSearchParams } from "react-router-dom";
 import type { AdminUserRow, AdminUsersResponse, AdminXUserRow } from "@flamenode/contracts";
-import { createAdminUsersApi, normalizeUsersTab, usersPageHref } from "../../api/adminUsers.js";
+import { adminAuditHref, adminResourceHref, createAdminUsersApi, normalizeUsersTab, usersPageHref } from "../../api/adminUsers.js";
 import { AdminUserManagementTabs } from "../../components/admin/AdminUserManagementTabs.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
@@ -49,7 +49,7 @@ export function DiscordRows({ rows }: { rows: AdminUserRow[] }): React.ReactElem
             </td>
             <td>{user.active_x_user_id
               ? <><strong>{user.active_x_name ?? "@" + user.active_x_user_id}</strong>
-                  <a style={{ display: "block" }} href={"/user/" + encodeURIComponent(user.active_x_user_id)}>
+                  <a style={{ display: "block" }} href={adminResourceHref("/user/", user.active_x_user_id)}>
                     {"@" + user.active_x_user_id}
                   </a></>
               : "—"}</td>
@@ -64,10 +64,10 @@ export function DiscordRows({ rows }: { rows: AdminUserRow[] }): React.ReactElem
             </td>
             <td>{formatAdminUserCreatedRelative(user.created_at)}</td>
             <td>
-              <a className="fn-btn fn-btn-ghost fn-btn-sm" href={"/admin/users/" + encodeURIComponent(user.id)}>詳細</a>
+              <a className="fn-btn fn-btn-ghost fn-btn-sm" href={adminResourceHref("/admin/users/", user.id)}>詳細</a>
               <a className="fn-btn fn-btn-ghost fn-btn-sm"
                 title="このユーザーが実行した管理操作の監査ログ"
-                href={"/admin/audit?actor=" + encodeURIComponent(user.id)}>監査</a>
+                href={adminAuditHref("actor", user.id)}>監査</a>
             </td>
           </tr>
         ))}
@@ -108,7 +108,7 @@ export function XIdRows({ rows }: { rows: AdminXUserRow[] }): React.ReactElement
           </td>
           <td><a className="fn-btn fn-btn-ghost fn-btn-sm"
             href={x.primary_auth_user_id
-              ? "/admin/users/" + encodeURIComponent(x.primary_auth_user_id)
+              ? adminResourceHref("/admin/users/", x.primary_auth_user_id)
               : "/admin/x-link-requests"}>
             {x.primary_auth_user_id ? "詳細" : "申請を見る"}
           </a></td>
