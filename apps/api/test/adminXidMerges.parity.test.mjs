@@ -1209,6 +1209,80 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0644 SA-093/094/095: conflict responses never reflect unknown receipt status", async () => {
+    const side = createSide();
+    seedMergeScenario(side.sqlite);
+    const originalPrepare = side.d1.prepare;
+    try {
+      const created = await callHono(side, "", { from_x_user_id: "src_x", to_x_user_id: "tgt_x" });
+      assert.equal(created.status, 200);
+      const id = created.body.id;
+      const now = Math.floor(Date.now() / 1000);
+      const revertId = "status-conflict-revert";
+      insert(side.sqlite, "x_identity_requests", {
+        id: revertId, request_type: "revert_merge", status: "pending",
+        requested_by_auth_user_id: "u_root", parent_request_id: id,
+        revert_deadline_at: now + 3600, requested_at: now, updated_at: now,
+      });
+      const state = () => ({
+        requests: side.sqlite.prepare("SELECT * FROM x_identity_requests ORDER BY id").all(),
+        audits: side.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n,
+        bucket: [...side.bucket.store.entries()],
+        wakes: [...side.queueWakes],
+        writes: side.d1.stats.writes,
+        batches: side.d1.stats.batches,
+      });
+      const before = state();
+      const valid = ["approved", "rejected", "done", "cancelled"];
+      const invalid = ["PRIVATE_STATUS_CANARY", "", "approved ", "APPROVED", "pending\u0000PRIVATE_STATUS_CANARY",
+        "unknown\nPRIVATE_STATUS_CANARY", null, 0, 1.5];
+      for (const [path, expectedId] of [
+        ["/" + id + "/approve", id], ["/" + id + "/reject", id],
+        ["/reverts/" + revertId + "/reject", revertId],
+      ]) {
+        for (const status of [...valid, ...invalid]) {
+          let attempts = 0;
+          side.d1.prepare = sqlText => {
+            const prepared = originalPrepare(sqlText);
+            if (!sqlText.startsWith("SELECT id, request_type, requested_by_auth_user_id")) return prepared;
+            return {
+              ...prepared,
+              bind(...params) {
+                const bound = prepared.bind(...params);
+                return {
+                  ...bound,
+                  async first() {
+                    const result = await bound.first();
+                    assert.equal(result.id, expectedId);
+                    attempts += 1;
+                    return { ...result, status };
+                  },
+                };
+              },
+            };
+          };
+          const reads = side.d1.stats.reads;
+          const response = await callHono(side, path, {});
+          const message = valid.includes(status)
+            ? "status=" + status + " は変更できません。"
+            : "状態不明の申請は変更できません。";
+          assert.equal(attempts, 1);
+          assert.equal(response.status, 409);
+          assert.equal(response.headers.get("cache-control"), "private, no-store");
+          assert.deepEqual(response.body, { ok: false, message });
+          assert.equal(side.d1.stats.reads - reads, 4);
+          assert.deepEqual(state(), before);
+        }
+      }
+      side.d1.prepare = originalPrepare;
+      assert.equal((await callHono(side, "/" + id + "/approve", {})).status, 200);
+      assert.equal(side.sqlite.prepare("SELECT status FROM x_identity_requests WHERE id=?").get(id).status, "approved");
+    } finally {
+      side.d1.prepare = originalPrepare;
+      side.sqlite.close();
+    }
+  });
+
   test("MIG-0644 SA-097 backwards clock correction retains eligible parent lookup", async () => {
     const side = createSide();
     const NOW = Math.floor(Date.now() / 1000);

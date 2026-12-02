@@ -396,6 +396,20 @@ async function loadXIdentityRequest(
   return snapshotSingleRequest(row, id);
 }
 
+// Only the canonical, non-pending status literals may appear in a conflict
+// response. SQLite text affinity alone does not enforce the Drizzle enum.
+function requestStatusConflictMessage(status: unknown): string {
+  switch (status) {
+    case "approved":
+    case "rejected":
+    case "done":
+    case "cancelled":
+      return `status=${status} は変更できません。`;
+    default:
+      return "状態不明の申請は変更できません。";
+  }
+}
+
 async function handleRequestDecision(
   c: Context<AppEnv>,
   requestType: "merge" | "revert_merge",
@@ -412,7 +426,7 @@ async function handleRequestDecision(
     return fail(c, 404, "対象の申請が見つかりません。");
   }
   if (current.status !== "pending") {
-    return fail(c, 409, `status=${current.status} は変更できません。`);
+    return fail(c, 409, requestStatusConflictMessage(current.status));
   }
 
   const db = c.get("db");
