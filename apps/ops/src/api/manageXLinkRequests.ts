@@ -4,6 +4,16 @@ import { ManageXLinkRequestsResponseSchema, type ManageXLinkRequestsResponse } f
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
 import { send, type OpsWriteResult } from "./write.js";
 
+/** Mirror the Hono pending LIMIT and require unambiguous row identities.
+ * This is a receipt consistency check, never an authorization decision.
+ */
+function validQueueReceipt(data: ManageXLinkRequestsResponse): boolean {
+  const rows = data.rows;
+  return rows.length <= 100 &&
+    rows.every(row => row.id.trim().length > 0) &&
+    new Set(rows.map(row => row.id)).size === rows.length;
+}
+
 /** Server-side manageGate is the authority. A 404 must never reveal request contents. */
 export async function readManageXLinkRequests(
   fetchFn: OpsFetch,
@@ -19,8 +29,9 @@ export async function readManageXLinkRequests(
   }, "/api/manage/x-link-requests", signal);
   if (result.status !== "ok") return result;
   const parsed = ManageXLinkRequestsResponseSchema.safeParse(result.data);
-  // An ill-formed 200 response is not permission to render partial request records.
-  return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
+  // Never expose a partial, oversized or ambiguous queue as a successful receipt.
+  return parsed.success && validQueueReceipt(parsed.data)
+    ? { status: "ok", data: parsed.data } : { status: "unavailable" };
 }
 
 /** Provisional SA-090/091 result; matches MIG-0605's strict XIdLinkReviewResultSchema. */

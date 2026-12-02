@@ -47,6 +47,26 @@ test("U03a refuses malformed or partial sensitive X ID pending records", async (
   }
 });
 
+test("U03a rejects oversized or ambiguous pending queue receipts before exposing private rows", async () => {
+  const read = (rows) => readManageXLinkRequests(async () => response(200, { rows }));
+  const rows = Array.from({ length: 100 }, (_, index) => ({ ...row, id: "req/" + index }));
+  assert.deepEqual(await read(rows), { status: "ok", data: { rows } });
+  const invalid = [
+    [...rows, { ...row, id: "req/100" }],
+    [row, row],
+    [row, { ...row, requested_x_id: "foreign" }],
+    ...["", " ", "\t\n", "\u3000", "\ufeff"].map(id => [{ ...row, id }]),
+  ];
+  for (const batch of invalid) {
+    const result = await read(batch);
+    assert.deepEqual(result, { status: "unavailable" });
+    assert.equal("data" in result, false);
+  }
+  // Preserve case and encoding distinctions; do not invent a new ID grammar.
+  const distinct = ["a/b", "a%2Fb", "A/B", "constructor", "__proto__"].map(id => ({ ...row, id }));
+  assert.deepEqual(await read(distinct), { status: "ok", data: { rows: distinct } });
+});
+
 test("U03a unauthorized or unavailable reads never expose prior request rows", async () => {
   const outcomes = [
     [401, "anonymous"], [403, "forbidden"], [404, "notFound"],
