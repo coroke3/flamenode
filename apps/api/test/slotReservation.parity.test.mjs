@@ -3645,8 +3645,8 @@ if (runUnderRootTsx(import.meta.url)) {
               message: "枠の状態が変更されたか、安全な保存を完了できませんでした。画面を更新してもう一度お試しください。",
             }, label);
             assert.equal(pulls, faultPhase === "locked" ? 0 : faultPhase === "first" ? 1 : 2, label);
-            if (operation === "release" && faultPhase !== "locked") {
-              assert.equal(request.body.locked, false, label + " release reader lock");
+            if (faultPhase !== "locked") {
+              assert.equal(request.body.locked, false, label + " slot body reader lock");
             }
             assert.deepEqual(captured, [["[slot-reservation] " + operation + " failed"]], label);
             assert.equal(w.d1.stats.reads, 2, label + " only session and fused gate");
@@ -3663,63 +3663,72 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("MIG-0657 SA-066: oversized optional body denies without waiting for cancellation", async () => {
-    const path = "/api/events/ev1/slots/s20/release";
-    for (const cleanup of ["pending", "reject", "throw", "resolve"]) {
-      const w = world();
-      insert(w.sqlite, "session", {
-        sessionToken: "slot-release-overflow", userId: "u_owner",
-        expires: NOW_SEC * 1000 + 60000,
-      });
-      const before = state(w);
-      const thaw = freeze();
-      let settle, timeout, cancelCalls = 0;
-      let inFlight;
-      const pending = new Promise(resolve => { settle = resolve; });
-      try {
-        const body = new ReadableStream({
-          pull(controller) {
-            // One byte above the existing 64 KiB administrative JSON cap.
-            controller.enqueue(new Uint8Array(65537));
-          },
-          cancel() {
-            cancelCalls++;
-            if (cleanup === "pending") return pending;
-            if (cleanup === "reject") return Promise.reject(new Error("cleanup failed"));
-            if (cleanup === "throw") throw new Error("cleanup failed");
-          },
-        }, { highWaterMark: 0 });
-        const request = new Request(SITE + path, {
-          method: "POST", duplex: "half", body,
-          headers: {
-            Origin: SITE, cookie: "__Secure-authjs.session-token=slot-release-overflow",
-            "content-type": "application/json", "content-length": "0",
-          },
+  test("MIG-0657 SA-066: all four slot writes settle oversized bodies before stream cleanup", async () => {
+    const operations = [
+      ["reserve", "/api/events/ev1/slots/s20/reserve"],
+      ["release", "/api/events/ev1/slots/s20/release"],
+      ["extend", "/api/events/ev1/slots/s20/extend"],
+      ["merge", "/api/events/ev1/slot-groups/merge"],
+    ];
+    for (const [operation, path] of operations) {
+      for (const cleanup of ["pending", "reject", "throw", "resolve"]) {
+        const w = world();
+        const sessionToken = "slot-" + operation + "-overflow";
+        insert(w.sqlite, "session", {
+          sessionToken, userId: "u_owner",
+          expires: NOW_SEC * 1000 + 60000,
         });
-        inFlight = app.request(request, undefined, { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE });
-        const response = await Promise.race([
-          inFlight,
-          new Promise(resolve => { timeout = setTimeout(() => resolve(null), 5000); }),
-        ]);
-        assert.ok(response, cleanup + " overflow response must not wait for cancel()");
-        assert.equal(response.status, 413, cleanup);
-        assert.equal(response.headers.get("cache-control"), "private, no-store", cleanup);
-        assert.deepEqual(await response.json(), {
-          ok: false, message: "リクエストが大きすぎます。",
-        }, cleanup);
-        assert.equal(cancelCalls, 1, cleanup);
-        assert.equal(request.body.locked, false, cleanup);
-        assert.equal(w.d1.stats.reads, 2, cleanup + " only session and fused gate");
-        assert.equal(w.d1.stats.batches, 0, cleanup);
-        assert.deepEqual(state(w), before, cleanup + " no slot/audit/outbox/queue changes");
-      } finally {
-        clearTimeout(timeout);
-        settle();
-        // If the prior implementation blocked, allow it to finish before
-        // disposing the database. Do not leak a pending test operation.
-        if (inFlight) await inFlight.catch(() => undefined);
-        thaw();
-        w.sqlite.close();
+        const before = state(w);
+        const thaw = freeze();
+        let settle, timeout, cancelCalls = 0;
+        let inFlight;
+        const pending = new Promise(resolve => { settle = resolve; });
+        try {
+          const body = new ReadableStream({
+            pull(controller) {
+              // One byte above the existing 64 KiB administrative JSON cap.
+              controller.enqueue(new Uint8Array(65537));
+            },
+            cancel() {
+              cancelCalls++;
+              if (cleanup === "pending") return pending;
+              if (cleanup === "reject") return Promise.reject(new Error("cleanup failed"));
+              if (cleanup === "throw") throw new Error("cleanup failed");
+            },
+          }, { highWaterMark: 0 });
+          const request = new Request(SITE + path, {
+            method: "POST", duplex: "half", body,
+            headers: {
+              Origin: SITE, cookie: "__Secure-authjs.session-token=" + sessionToken,
+              "content-type": "application/json", "content-length": "0",
+            },
+          });
+          inFlight = app.request(request, undefined, { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE });
+          const response = await Promise.race([
+            inFlight,
+            new Promise(resolve => { timeout = setTimeout(() => resolve(null), 5000); }),
+          ]);
+          const label = operation + "/" + cleanup;
+          assert.ok(response, label + " overflow response must not wait for cancel()");
+          assert.equal(response.status, 413, label);
+          assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+          assert.deepEqual(await response.json(), {
+            ok: false, message: "リクエストが大きすぎます。",
+          }, label);
+          assert.equal(cancelCalls, 1, label);
+          assert.equal(request.body.locked, false, label + " reader lock released");
+          assert.equal(w.d1.stats.reads, 2, label + " only session and fused gate");
+          assert.equal(w.d1.stats.batches, 0, label);
+          assert.deepEqual(state(w), before, label + " no slot/audit/outbox/queue changes");
+        } finally {
+          clearTimeout(timeout);
+          settle();
+          // If a regression blocks on cancellation, settle it before disposing
+          // the database; the assertion above still reports the timeout.
+          if (inFlight) await inFlight.catch(() => undefined);
+          thaw();
+          w.sqlite.close();
+        }
       }
     }
   });

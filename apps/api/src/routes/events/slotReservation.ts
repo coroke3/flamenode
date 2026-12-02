@@ -36,7 +36,6 @@ import {
   auditPreloaded,
   BODY_TOO_LARGE_MESSAGE,
   MAX_ADMIN_JSON_BODY_BYTES,
-  readAdminJsonBody,
 } from "../admin/body.ts";
 
 // Route-local accessor for Hono's request-scoped variable storage. The
@@ -349,8 +348,9 @@ function mutationContext(c: Context<AppEnv>): SlotMutationContext {
   };
 }
 
-async function readOptionalJsonBody(
+async function readSlotJsonBody(
   request: Request,
+  optional: boolean,
 ): Promise<{ kind: "ok"; value: Record<string, unknown> } | { kind: "invalid" } | { kind: "too_large" }> {
   const declared = request.headers.get("content-length");
   if (declared !== null) {
@@ -359,7 +359,9 @@ async function readOptionalJsonBody(
       return { kind: "too_large" };
     }
   }
-  if (!request.body) return { kind: "ok", value: {} };
+  if (!request.body) {
+    return optional ? { kind: "ok", value: {} } : { kind: "invalid" };
+  }
 
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -377,14 +379,16 @@ async function readOptionalJsonBody(
       chunks.push(value);
     }
   } finally {
-    // Cancellation can remain pending on a tee or an interrupted provider.
-    // Never wait for cleanup to return the first error/413 to the caller.
+    // A tee/provider cancellation may remain pending. Settle the first
+    // response without awaiting cleanup and always release this reader lock.
     if (!complete) {
       try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
     }
     reader.releaseLock();
   }
-  if (total === 0) return { kind: "ok", value: {} };
+  if (total === 0) {
+    return optional ? { kind: "ok", value: {} } : { kind: "invalid" };
+  }
 
   const bytes = new Uint8Array(total);
   let offset = 0;
@@ -402,6 +406,14 @@ async function readOptionalJsonBody(
   }
 }
 
+function readRequiredJsonBody(request: Request) {
+  return readSlotJsonBody(request, false);
+}
+
+function readOptionalJsonBody(request: Request) {
+  return readSlotJsonBody(request, true);
+}
+
 export function createSlotReservationRoutes(
   options: { session?: MiddlewareHandler<AppEnv> } = {},
 ): Hono<AppEnv> {
@@ -417,7 +429,7 @@ export function createSlotReservationRoutes(
 
       // Body-stream failures belong to the same fixed private failure boundary.
       try {
-        const input = await readAdminJsonBody(c.req.raw);
+        const input = await readRequiredJsonBody(c.req.raw);
         if (input.kind === "too_large") return fail(c, 413, BODY_TOO_LARGE_MESSAGE);
         if (input.kind !== "ok") return fail(c, 400, "入力エラー");
 
@@ -482,7 +494,7 @@ export function createSlotReservationRoutes(
 
       // Body-stream failures belong to the same fixed private failure boundary.
       try {
-        const input = await readAdminJsonBody(c.req.raw);
+        const input = await readRequiredJsonBody(c.req.raw);
         if (input.kind === "too_large") return fail(c, 413, BODY_TOO_LARGE_MESSAGE);
         if (input.kind !== "ok") return fail(c, 400, "入力エラー");
 
@@ -515,7 +527,7 @@ export function createSlotReservationRoutes(
 
       // Body-stream failures belong to the same fixed private failure boundary.
       try {
-        const input = await readAdminJsonBody(c.req.raw);
+        const input = await readRequiredJsonBody(c.req.raw);
         if (input.kind === "too_large") return fail(c, 413, BODY_TOO_LARGE_MESSAGE);
         if (input.kind !== "ok") return fail(c, 400, "入力エラー");
 
