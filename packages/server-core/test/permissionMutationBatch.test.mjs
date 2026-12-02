@@ -45,7 +45,7 @@ test("SA-084 D1 mutation plan preserves guard-before-DML order and exact changes
   ], ["alice", "charlie"], 1);
   const c = collector();
   const out = buildPermissionMutationBatch(c.db, {
-    videoId: "v1", xids: ["alice", "bob", "charlie"],
+    videoId: "v1", xids: ["alice", "bob", "charlie"], grantXids: ["alice", "bob"],
     existingRows: [publicRow, hiddenRow], currentHiddenEditorCount: 1, plan,
   });
   assert.equal(out.statements.length, 6);
@@ -68,7 +68,7 @@ test("SA-084 public-only editor grant avoids hidden count guard, bulk insert and
   ], [["alice", [old]]], ["alice"], 100);
   const c = collector();
   const out = buildPermissionMutationBatch(c.db, {
-    videoId: "v1", xids: ["alice"], existingRows: [old],
+    videoId: "v1", xids: ["alice"], grantXids: ["alice"], existingRows: [old],
     currentHiddenEditorCount: 100, plan,
   });
   assert.deepEqual(out.expectedChanges, [null, 1]);
@@ -83,7 +83,7 @@ test("SA-084 pure builder never interpolates malicious X ID into SQL text", () =
   ], [], [id], 0);
   const c = collector();
   buildPermissionMutationBatch(c.db, {
-    videoId: "v1", xids: [id], existingRows: [],
+    videoId: "v1", xids: [id], grantXids: [], existingRows: [],
     currentHiddenEditorCount: 0, plan,
   });
   assert.equal(c.queries.length, 1);
@@ -98,7 +98,7 @@ test("SA-084 no-op permission intent retains only snapshot CAS and schedules no 
   ], [["alice", [old]]], ["alice"], 0);
   const c = collector();
   const out = buildPermissionMutationBatch(c.db, {
-    videoId: "v1", xids: ["alice"], existingRows: [old],
+    videoId: "v1", xids: ["alice"], grantXids: ["alice"], existingRows: [old],
     currentHiddenEditorCount: 0, plan,
   });
   assert.deepEqual(out.expectedChanges, [null]);
@@ -114,7 +114,7 @@ test("SA-084 new pending X profile requires exact DML row-change assertion", () 
   ], [], [], 0);
   const c = collector();
   const out = buildPermissionMutationBatch(c.db, {
-    videoId: "v1", xids: ["new-x"], existingRows: [],
+    videoId: "v1", xids: ["new-x"], grantXids: ["new-x"], existingRows: [],
     currentHiddenEditorCount: 0, plan,
   });
   const index = c.queries.findIndex(q => /INSERT INTO x_users/i.test(q.sql));
@@ -123,10 +123,11 @@ test("SA-084 new pending X profile requires exact DML row-change assertion", () 
   assert.ok(c.queries[index].params.some(p => typeof p === "string" && p.includes('"id":"new-x"')), "bulk X profile must be bound as JSON");
 });
 
-test("SA-084 shared batch: SQLite stale snapshot aborts earlier outbox write, fresh grant commits", () => {
+test("SA-084 shared batch: raced rejection of an existing X profile rolls back the grant and prior outbox writes", () => {
   const sqlite = new DatabaseSync(":memory:");
   try {
-    sqlite.exec(`CREATE TABLE video_members (
+    sqlite.exec(`CREATE TABLE x_users (id TEXT PRIMARY KEY, approval_status TEXT);
+    CREATE TABLE video_members (
       id TEXT PRIMARY KEY, video_id TEXT, x_user_id TEXT, name TEXT,
       role TEXT, comment TEXT, order_index INTEGER, can_edit INTEGER,
       is_public_member INTEGER, edit_granted_by_auth_user_id TEXT,
@@ -140,12 +141,69 @@ test("SA-084 shared batch: SQLite stale snapshot aborts earlier outbox write, fr
       row.edit_granted_by_auth_user_id, row.edit_granted_at, row.edit_updated_at,
     ];
     insert.run(...values(original));
+    sqlite.prepare("INSERT INTO x_users (id, approval_status) VALUES (?, ?)").run("alice", "approved");
     const plan = makePlan([
       ["alice", { displayName: "Alice", intent: "on" }],
     ], [["alice", [original]]], ["alice"], 0);
     const c = collector();
     const batch = buildPermissionMutationBatch(c.db, {
-      videoId: "v1", xids: ["alice"], existingRows: [original],
+      videoId: "v1", xids: ["alice"], grantXids: ["alice"],
+      existingRows: [original], currentHiddenEditorCount: 0, plan,
+    });
+    assert.deepEqual(batch.expectedChanges, [null, 1], "profile freshness stays inside the existing member CAS statement");
+    assert.equal(batch.statements.length, 2, "no extra D1 batch statement is added");
+    const execute = () => {
+      c.queries.forEach((query, index) => {
+        const stmt = sqlite.prepare(query.sql);
+        if (batch.expectedChanges[index] === null) stmt.get(...query.params);
+        else assert.equal(stmt.run(...query.params).changes, batch.expectedChanges[index]);
+      });
+    };
+
+    // A separate moderation write rejects the existing profile after preflight.
+    sqlite.exec("UPDATE x_users SET approval_status = 'rejected' WHERE id = 'alice'");
+    sqlite.exec("BEGIN");
+    try {
+      sqlite.exec("INSERT INTO notification_outbox VALUES ('should-rollback')");
+      assert.throws(execute, /./, "grant must not commit from a stale approved-profile snapshot");
+      sqlite.exec("COMMIT");
+      assert.fail("stale rejected profile must abort the atomic grant");
+    } catch {
+      sqlite.exec("ROLLBACK");
+    }
+    assert.equal(sqlite.prepare("SELECT count(*) AS n FROM notification_outbox").get().n, 0);
+    assert.equal(sqlite.prepare("SELECT can_edit FROM video_members WHERE id = 'pub'").get().can_edit, 0);
+    assert.equal(sqlite.prepare("SELECT approval_status FROM x_users WHERE id = 'alice'").get().approval_status, "rejected");
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SA-084 shared batch: SQLite stale snapshot aborts earlier outbox write, fresh grant commits", () => {
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec(`CREATE TABLE x_users (id TEXT PRIMARY KEY, approval_status TEXT);
+    CREATE TABLE video_members (
+      id TEXT PRIMARY KEY, video_id TEXT, x_user_id TEXT, name TEXT,
+      role TEXT, comment TEXT, order_index INTEGER, can_edit INTEGER,
+      is_public_member INTEGER, edit_granted_by_auth_user_id TEXT,
+      edit_granted_at INTEGER, edit_updated_at INTEGER
+    ); CREATE TABLE notification_outbox (id TEXT PRIMARY KEY)`);
+    const original = member("pub", "alice", 1, 0);
+    const insert = sqlite.prepare(`INSERT INTO video_members VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const values = row => [
+      row.id, row.video_id, row.x_user_id, row.name, row.role, row.comment,
+      row.order_index, row.can_edit, row.is_public_member,
+      row.edit_granted_by_auth_user_id, row.edit_granted_at, row.edit_updated_at,
+    ];
+    insert.run(...values(original));
+    sqlite.prepare("INSERT INTO x_users (id, approval_status) VALUES (?, ?)").run("alice", "approved");
+    const plan = makePlan([
+      ["alice", { displayName: "Alice", intent: "on" }],
+    ], [["alice", [original]]], ["alice"], 0);
+    const c = collector();
+    const batch = buildPermissionMutationBatch(c.db, {
+      videoId: "v1", xids: ["alice"], grantXids: ["alice"], existingRows: [original],
       currentHiddenEditorCount: 0, plan,
     });
     assert.deepEqual(batch.expectedChanges, [null, 1]);

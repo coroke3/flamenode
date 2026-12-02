@@ -12,15 +12,31 @@ type VideoMemberRow = typeof videoMembers.$inferSelect;
  * MIG-0650 U01: canonical D1 compare-and-swap precondition for collaborator
  * permissions. Pure SQL construction, with no host / Next / D1 side effects.
  *
- * The snapshot and the X ID filter deliberately match CURRENT SA-082..084:
+ * The snapshot and X ID filter deliberately match CURRENT SA-082..084:
  * a case-insensitive X ID selection, then an exact member row comparison.
+ * Grant targets also recheck rejected-profile state inside this same atomic
+ * assertion so a post-preflight rejection cannot be bypassed.
  */
 export function buildPermissionSetGuardSql(
   videoId: string,
   xids: readonly string[],
   expectedRows: readonly VideoMemberRow[],
+  grantXids: readonly string[] = [],
 ) {
   const xidsPayload = JSON.stringify([...xids].sort());
+  const grantApprovalGuard = grantXids.length === 0
+    ? sql`1 = 1`
+    : sql`
+      NOT EXISTS (
+        SELECT 1
+        FROM x_users
+        WHERE approval_status = 'rejected'
+          AND lower(id) IN (
+            SELECT lower(CAST(value AS TEXT))
+            FROM json_each(${JSON.stringify([...grantXids].sort())})
+          )
+      )
+    `;
   const expectedPayload = JSON.stringify(
     [...expectedRows]
       .sort((left, right) => compareSqliteBinaryText(left.id, right.id))
@@ -41,6 +57,7 @@ export function buildPermissionSetGuardSql(
           ORDER BY id ASC
         )
       ) = json(${expectedPayload})
+      AND ${grantApprovalGuard}
       THEN 1
       ELSE json_extract('video-permission-set-conflict', '$')
     END

@@ -18,16 +18,18 @@ type VideoMemberRow = typeof videoMembers.$inferSelect;
  * and static rebuild statements are appended. Never execute these promises
  * independently: the caller must submit all in ONE strict atomic audit batch.
  *
- * The two CAS assertions are ordered before every DML statement. The X profile
- * upsert's expectedChanges is exact: a concurrent rejection yields zero rows
- * and aborts the entire batch, while a concurrent valid pending/approved row
- * remains idempotently writable. A null expectation is only for CAS reads.
+ * The member-set CAS (including grant-target rejected-profile freshness) and
+ * hidden-count assertion are ordered before every DML statement. The X profile
+ * upsert's expectedChanges is exact: a concurrent rejection of a new profile
+ * yields zero rows and aborts the entire batch. A null expectation is only
+ * for CAS reads.
  */
 export function buildPermissionMutationBatch(
   db: ServerCoreDb,
   input: {
     videoId: string;
     xids: readonly string[];
+    grantXids: readonly string[];
     existingRows: readonly VideoMemberRow[];
     currentHiddenEditorCount: number;
     plan: ReturnType<typeof planVideoPermissionChanges>;
@@ -36,10 +38,10 @@ export function buildPermissionMutationBatch(
   statements: BatchItem<"sqlite">[];
   expectedChanges: Array<number | null>;
 } {
-  const { videoId, xids, existingRows, currentHiddenEditorCount, plan } = input;
+  const { videoId, xids, grantXids, existingRows, currentHiddenEditorCount, plan } = input;
   const statements: BatchItem<"sqlite">[] = [];
   const expectedChanges: Array<number | null> = [];
-  statements.push(db.run(buildPermissionSetGuardSql(videoId, xids, existingRows)));
+  statements.push(db.run(buildPermissionSetGuardSql(videoId, xids, existingRows, grantXids)));
   expectedChanges.push(null);
   if (plan.insertHiddenRows.length > 0 || plan.deleteHiddenIds.length > 0) {
     statements.push(db.run(buildHiddenEditorCountGuardSql(videoId, currentHiddenEditorCount)));

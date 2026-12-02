@@ -96,12 +96,13 @@ async function applyPermissionIntentsToVideo(
   });
   if (preparation.kind === "error") return { ok: false, message: preparation.message };
   if (preparation.kind === "terminal") return preparation.result;
-  const { xids, existingRows, currentHiddenEditorCount, plan } = preparation;
+  const { xids, grantXids, existingRows, currentHiddenEditorCount, plan } = preparation;
   const { newXUsers, grantedNames, revokedNames, notifyXids, unchanged } = plan;
 
   const mutation = buildPermissionMutationBatch(db, {
     videoId: video.id,
     xids,
+    grantXids,
     existingRows,
     currentHiddenEditorCount,
     plan,

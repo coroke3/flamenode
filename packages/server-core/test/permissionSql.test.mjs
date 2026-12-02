@@ -29,6 +29,11 @@ function world() {
     '"' + c + '" ' + (["order_index", "can_edit", "is_public_member",
       "edit_granted_at", "edit_updated_at"].includes(c) ? "INTEGER" : "TEXT")
   )).join(", ") + ")");
+  sqlite.exec(`CREATE TABLE x_users (
+    id TEXT PRIMARY KEY, x_name TEXT, icon_url TEXT, profile_text TEXT,
+    portfolio_contact TEXT, youtube_channel_url TEXT, other_social_links TEXT,
+    creative_start_date TEXT, approval_status TEXT
+  )`);
   const add = (row) => sqlite.prepare(
     "INSERT INTO video_members (" + COLS.join(", ") + ") VALUES (" +
       COLS.map(() => "?").join(", ") + ")",
@@ -135,14 +140,40 @@ test("MIG-0650 SA-082..084: hidden removal is bounded by video ID and public fla
   }
 });
 
+test("MIG-0650 SA-082..084: rejected existing profile after preflight aborts grant CAS but not revoke CAS", () => {
+  const w = world();
+  try {
+    const before = member("m1", "v1", "ALICE");
+    w.add(before);
+    w.sqlite.prepare("INSERT INTO x_users (id, approval_status) VALUES (?, ?)").run("alice", "approved");
+    const grantGuard = buildPermissionSetGuardSql("v1", ["alice"], [before], ["ALICE"]);
+    assert.doesNotThrow(() => w.execGuard(grantGuard), "approved profile passes the grant precondition");
+
+    // A different request rejects the profile after this request's preflight.
+    w.sqlite.prepare("UPDATE x_users SET approval_status = 'rejected' WHERE id = ?").run("alice");
+    w.sqlite.exec("CREATE TABLE notification_outbox (id TEXT PRIMARY KEY)");
+    w.sqlite.exec("BEGIN");
+    w.sqlite.exec("INSERT INTO notification_outbox VALUES ('pending-notice')");
+    try {
+      assert.throws(() => w.execGuard(grantGuard), /./, "stale grant must fail closed inside the atomic batch");
+    } finally {
+      w.sqlite.exec("ROLLBACK");
+    }
+    assert.deepEqual(w.sqlite.prepare("SELECT id FROM notification_outbox").all(), []);
+    assert.equal(w.sqlite.prepare("SELECT can_edit FROM video_members WHERE id = 'm1'").get().can_edit, 1);
+    assert.equal(w.sqlite.prepare("SELECT approval_status FROM x_users WHERE id = 'alice'").get().approval_status, "rejected");
+
+    // Revoke-only work keeps CURRENT's ability to remove an existing grant.
+    assert.doesNotThrow(() => w.execGuard(buildPermissionSetGuardSql("v1", ["alice"], [before], [])));
+  } finally {
+    w.sqlite.close();
+  }
+});
+
 test("MIG-0650 SA-082..084: X profile bulk upsert never revives rejected status", () => {
   const w = world();
   try {
-    w.sqlite.exec(`CREATE TABLE x_users (
-      id TEXT PRIMARY KEY, x_name TEXT, icon_url TEXT, profile_text TEXT,
-      portfolio_contact TEXT, youtube_channel_url TEXT, other_social_links TEXT,
-      creative_start_date TEXT, approval_status TEXT
-    )`);
+
     w.sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status) VALUES (?, ?, ?)")
       .run("rejected", "Original", "rejected");
     const inserts = [
@@ -229,11 +260,7 @@ test("MIG-0650 SA-082..084: exact permission CAS permits the matched SQLite writ
 test("MIG-0650 rejected X profile race rolls back preceding writes in one strict transaction", () => {
   const w = world();
   try {
-    w.sqlite.exec(`CREATE TABLE x_users (
-      id TEXT PRIMARY KEY, x_name TEXT, icon_url TEXT, profile_text TEXT,
-      portfolio_contact TEXT, youtube_channel_url TEXT, other_social_links TEXT,
-      creative_start_date TEXT, approval_status TEXT
-    )`);
+
     w.sqlite.exec("CREATE TABLE notification_outbox (id TEXT PRIMARY KEY)");
     // The preflight observed no profile, but a competing writer rejected it.
     w.sqlite.prepare("INSERT INTO x_users (id, x_name, approval_status) VALUES (?, ?, ?)")

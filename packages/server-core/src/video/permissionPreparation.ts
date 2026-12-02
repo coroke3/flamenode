@@ -68,6 +68,6 @@ export async function preparePermissionWrite(
   }
   return {
     kind: "write_required" as const,
-    xids, existingRows, currentHiddenEditorCount, plan,
+    xids, grantXids, existingRows, currentHiddenEditorCount, plan,
   };
 }
