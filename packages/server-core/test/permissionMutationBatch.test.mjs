@@ -241,3 +241,49 @@ test("SA-084 shared batch: SQLite stale snapshot aborts earlier outbox write, fr
     sqlite.close();
   }
 });
+
+
+test("SA-084 shared batch rejects mutation targets outside its guarded member set before SQL preparation", () => {
+  const pub = member("pub", "alice", 1, 0);
+  const hidden = member("hidden", "charlie", 0, 1);
+  const valid = makePlan([
+    ["alice", { displayName: "Alice", intent: "on" }],
+    ["bob", { displayName: "Bob", intent: "on" }],
+    ["charlie", { displayName: "Charlie", intent: "off" }],
+  ], [["alice", [pub]], ["charlie", [hidden]]], ["alice", "charlie"], 1);
+  const base = { videoId: "v1", xids: ["alice", "bob", "charlie"],
+    grantXids: ["alice", "bob"], existingRows: [pub, hidden],
+    currentHiddenEditorCount: 1, plan: valid };
+  const update = valid.updateRows[0];
+  const insert = valid.insertHiddenRows[0];
+  const cases = [
+    { existingRows: [pub, hidden, { ...pub }] },
+    { existingRows: [pub, { ...hidden, video_id: "v2" }] },
+    { plan: { ...valid, updateRows: [{ ...update, id: "other-video-member", video_id: "v2" }] } },
+    { plan: { ...valid, updateRows: [{ ...update, id: "unselected-same-video-member" }] } },
+    { plan: { ...valid, updateRows: [{ ...update, video_id: "v2" }] } },
+    { plan: { ...valid, updateRows: [{ ...update, name: "not written by permission SQL" }] } },
+    { plan: { ...valid, updateRows: [{ ...update, is_public_member: 0 }] } },
+    { plan: { ...valid, updateRows: [update, update] } },
+    { plan: { ...valid, updateRows: Array(1) } },
+    { plan: { ...valid, deleteHiddenIds: ["unselected-hidden"] } },
+    { plan: { ...valid, deleteHiddenIds: ["pub"] } },
+    { plan: { ...valid, deleteHiddenIds: ["hidden", "hidden"] } },
+    { plan: { ...valid, updateRows: [update, { ...hidden, can_edit: 0 }] } },
+    { plan: { ...valid, insertHiddenRows: [{ ...insert, video_id: "v2" }] } },
+    { plan: { ...valid, insertHiddenRows: [{ ...insert, is_public_member: 1 }] } },
+    { plan: { ...valid, insertHiddenRows: [{ ...insert, id: "pub" }] } },
+    { plan: { ...valid, insertHiddenRows: [{ ...insert, id: "hidden" }] } },
+    { plan: { ...valid, insertHiddenRows: [insert, insert] } },
+  ];
+  for (const overrides of cases) {
+    const c = collector();
+    assert.throws(() => buildPermissionMutationBatch(c.db, { ...base, ...overrides }),
+      /permission_mutation_target_mismatch/);
+    assert.equal(c.queries.length, 0);
+  }
+  const c = collector();
+  assert.deepEqual(buildPermissionMutationBatch(c.db, base).expectedChanges,
+    [null, null, 1, 1, 1, 1]);
+  assert.equal(c.queries.length, 6);
+});

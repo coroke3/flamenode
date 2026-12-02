@@ -39,6 +39,40 @@ export function buildPermissionMutationBatch(
   expectedChanges: Array<number | null>;
 } {
   const { videoId, xids, grantXids, existingRows, currentHiddenEditorCount, plan } = input;
+  // The SQL guard proves only the selected member set. In particular, the
+  // permission UPDATE itself matches by primary key, not by video ID.
+  // Reject an inconsistent internal plan before preparing any SQL, so no
+  // mutation/audit can name a member outside that guarded before-image.
+  const beforeById = new Map<string, VideoMemberRow>();
+  const affectedIds = new Set<string>();
+  const invalid = () => { throw new Error("permission_mutation_target_mismatch"); };
+  for (const row of existingRows) {
+    if (!row || typeof row.id !== "string" || row.video_id !== videoId ||
+        beforeById.has(row.id)) invalid();
+    beforeById.set(row.id, row);
+  }
+  const claim = (id: string) => {
+    if (typeof id !== "string" || affectedIds.has(id)) invalid();
+    affectedIds.add(id);
+  };
+  const unchangedFields = [
+    "video_id", "x_user_id", "name", "role", "comment", "order_index", "is_public_member",
+  ] as const;
+  for (const row of plan.updateRows) {
+    if (!row) invalid();
+    const before = beforeById.get(row.id);
+    if (!before || unchangedFields.some(field => row[field] !== before[field])) invalid();
+    claim(row.id);
+  }
+  for (const id of plan.deleteHiddenIds) {
+    if (beforeById.get(id)?.is_public_member !== 0) invalid();
+    claim(id);
+  }
+  for (const row of plan.insertHiddenRows) {
+    if (!row || row.video_id !== videoId || row.is_public_member !== 0 ||
+        beforeById.has(row.id)) invalid();
+    claim(row.id);
+  }
   const statements: BatchItem<"sqlite">[] = [];
   const expectedChanges: Array<number | null> = [];
   statements.push(db.run(buildPermissionSetGuardSql(videoId, xids, existingRows, grantXids)));
