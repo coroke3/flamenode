@@ -2854,21 +2854,38 @@ export function planXIdSlotBindSnapshotPage(
   // No silent truncation or partial audit if the caller supplies an invalid
   // page. Check the schema-derived conservative bind bound before building.
   const columnCount = Object.keys(getTableColumns(slots)).length;
-  let count = 0;
-  for (const chunk of input.chunks) {
+  // Capture a dense vector of own data-valued entries, just as the row
+  // snapshot captures own scalar fields. Array.flat skips holes (and can
+  // invoke accessors); a short flattened vector would silently change the
+  // chunk boundaries, expected changes and audit count. Never reread caller
+  // chunks after admission or invoke their map/flat/iterator methods.
+  const rawRows: (typeof slots.$inferSelect)[] = [];
+  const chunkSizes: number[] = [];
+  const chunkCount = input.chunks.length;
+  for (let index = 0; index < chunkCount; index++) {
+    const entry = Object.getOwnPropertyDescriptor(input.chunks, index);
+    const chunk = entry && "value" in entry ? entry.value : null;
     if (!Array.isArray(chunk) || chunk.length < 1 || chunk.length > 3 ||
-        chunk.length * columnCount + 2 > D1_MAX_BIND_PARAMETERS) {
+        chunk.length * columnCount + 2 > D1_MAX_BIND_PARAMETERS ||
+        rawRows.length + chunk.length > XID_SLOT_BIND_PAGE_SIZE) {
       throw new Error("Invalid X ID slot-bind snapshot page");
     }
-    count += chunk.length;
-    if (count > XID_SLOT_BIND_PAGE_SIZE) throw new Error("Invalid X ID slot-bind snapshot page");
+    const size = chunk.length;
+    for (let rowIndex = 0; rowIndex < size; rowIndex++) {
+      const row = Object.getOwnPropertyDescriptor(chunk, rowIndex);
+      if (!row || !("value" in row)) {
+        throw new Error("Invalid X ID slot-bind snapshot page");
+      }
+      rawRows.push(row.value);
+    }
+    chunkSizes.push(size);
   }
-  const rows = snapshotXIdSlotBindRows(input.chunks.flat(), input.requestedAuthUserId, authority);
+  const rows = snapshotXIdSlotBindRows(rawRows, input.requestedAuthUserId, authority);
   if (!rows) throw new Error("Invalid X ID slot-bind snapshot page");
   let offset = 0;
-  const chunks = input.chunks.map(chunk => {
-    const copied = rows.slice(offset, offset + chunk.length);
-    offset += chunk.length;
+  const chunks = chunkSizes.map(size => {
+    const copied = rows.slice(offset, offset + size);
+    offset += size;
     if (copied.some(row => row.event_id !== copied[0]!.event_id)) {
       throw new Error("Invalid X ID slot-bind snapshot page");
     }

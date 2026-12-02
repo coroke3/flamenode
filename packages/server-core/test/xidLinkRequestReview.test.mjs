@@ -1782,6 +1782,49 @@ test("U05x-C2j staged slot snapshot CAS protects every column and rolls back ear
   assert.equal(stable.audits[0].after.display_name, "name");
 });
  
+test("U05x-C2j staged page rejects sparse or accessor chunk vectors before SQL planning", async () => {
+  const { planXIdSlotBindSnapshotPage } = await import("../src/xid/linkRequestReview.ts");
+  const first = { id: "a", event_id: "event-a", reserved_by_user_id: "applicant", x_user_id: null,
+    reserved_x_id_snapshot: "mixed", display_name: null, slot_label: null,
+    start_time: 10, sort_order: null, reservation_group_id: "group", video_id: null,
+    status: "reserved", updated_at: 10, version: 1 };
+  const second = { ...first, id: "b" };
+  const input = { requestedAuthUserId: "applicant",
+    authority: { kind: "ready", submittedXUserId: "mixed", bindTargetXUserId: "canonical", allowNullSnapshot: true },
+    actorUserId: "reviewer", actorXUserId: null, now: 30 };
+  let touches = 0, getters = 0;
+  const noDb = new Proxy({}, { get() { touches++; throw Error("unexpected SQL planning"); } });
+  const accessor = (value) => Object.defineProperty([], 0, {
+    enumerable: true, configurable: true, get() { getters++; return value; },
+  });
+  const inherited = (value) => {
+    const vector = new Array(1);
+    Object.setPrototypeOf(vector, Object.assign(Object.create(Array.prototype), { 0: value }));
+    return vector;
+  };
+  for (const chunks of [
+    [[first, ,]], [[, first]], [[first, , second]], [[first, ,], [second]],
+    [ , [first]], [[first], ,], [[first], [ , ]],
+    [accessor(first)], accessor([first]), [inherited(first)], inherited([first]),
+  ]) {
+    assert.throws(() => planXIdSlotBindSnapshotPage(noDb, { ...input, chunks }),
+      /Invalid X ID slot-bind snapshot page/);
+  }
+  assert.equal(touches, 0);
+  assert.equal(getters, 0);
+  const inner = [first, second];
+  const outer = [inner];
+  for (const vector of [inner, outer]) {
+    for (const method of ["flat", "map", Symbol.iterator]) {
+      Object.defineProperty(vector, method, { value() { throw Error("caller method"); } });
+    }
+  }
+  const plan = planXIdSlotBindSnapshotPage(db, { ...input, chunks: outer });
+  assert.deepEqual(plan.expectedMutationChanges, [2]);
+  assert.deepEqual(plan.audits.map(audit => audit.before), [first, second]);
+  assert.deepEqual(plan.eventIds, ["event-a"]);
+});
+
 test("U05x-C2i staged page marker assertion aborts stale marker or target before slot and audit writes", async () => {
   const { planXIdSlotBindPageMarkerAssertion } = await import("../src/xid/linkRequestReview.ts");
   const request = { id: "req", request_type: "alias", status: "approved",
