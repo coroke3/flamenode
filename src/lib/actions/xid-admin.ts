@@ -4,17 +4,13 @@ import { revalidatePath } from "next/cache";
 import { unstable_rethrow } from "next/navigation";
 import {
   and,
-  asc,
   desc,
   eq,
   inArray,
   isNotNull,
-  isNull,
   ne,
-  or,
-  sql,
 } from "drizzle-orm";
-import { beginXIdSlotBindAttempt, completeXIdSlotBind, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdSlotBindPage, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications, type XIdSlotBindCasToken } from "@flamenode/server-core/xid/linkRequestReview";
+import { buildXIdSlotBindCandidateQuery, XID_SLOT_BIND_PAGE_SIZE, beginXIdSlotBindAttempt, completeXIdSlotBind, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdSlotBindPage, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications, type XIdSlotBindCasToken } from "@flamenode/server-core/xid/linkRequestReview";
 import { canManageXIdLinkRequests } from "@/lib/auth/ownership";
 import { writeGuard } from "@/lib/auth/writeGuard";
 import type { DB } from "@/lib/db/client";
@@ -62,7 +58,7 @@ type XIdLinkOperator = Extract<XIdLinkOperatorResult, { ok: true }>;
 type SlotRow = typeof slots.$inferSelect;
 
 /** 承認時に一括で x_user_id を埋める reserved 枠の上限（D1 batch 予算保護）。 */
-const RESERVED_SLOT_BIND_CAP = 30;
+const RESERVED_SLOT_BIND_CAP = XID_SLOT_BIND_PAGE_SIZE;
 /** 1回のWeb Action/retryで読むbind page数。残件はpendingのままrecoveryへ渡す。 */
 const MAX_SLOT_BIND_PAGES_PER_REQUEST = 2;
 const SLOT_BIND_REQUEST_TYPES = ["new_link", "existing_link", "alias"] as const;
@@ -277,19 +273,6 @@ async function bindReservedSlotsOnXApproval(args: {
     requestedAuthUserId: args.requestedAuthUserId,
     bindTargetXUserId: args.bindTargetXUserId,
   });
-  // Migration 0053 preserves legacy raw snapshots.  New reservations store
-  // normalized IDs, but old rows may still contain casing, @ prefixes, or
-  // surrounding whitespace.  Match by the same identity key as normalizeXId
-  // so an approved reservation is not stranded during bind/recovery.
-  const normalizedSnapshotCondition = sql`
-    lower(trim(ltrim(${slots.reserved_x_id_snapshot}, '@'))) = ${args.submittedXUserId}
-  `;
-  const snapshotCondition = allowNullSnapshot
-    ? or(
-        isNull(slots.reserved_x_id_snapshot),
-        normalizedSnapshotCondition,
-      )!
-    : normalizedSnapshotCondition;
   const allAffectedEventIds = new Set<string>();
   let complete = false;
   // Keep the CAS token owned by this binder. Re-reading the latest token at
@@ -298,24 +281,11 @@ async function bindReservedSlotsOnXApproval(args: {
   let lastSlotBindToken: XIdSlotBindCasToken | null = null;
 
   for (let page = 0; page < MAX_SLOT_BIND_PAGES_PER_REQUEST; page += 1) {
-    const candidateRows = await args.db
-      .select()
-      .from(slots)
-      .where(
-        and(
-          eq(slots.reserved_by_user_id, args.requestedAuthUserId),
-          eq(slots.status, "reserved"),
-          isNull(slots.x_user_id),
-          snapshotCondition,
-        )!,
-      )
-      .orderBy(
-        asc(slots.event_id),
-        asc(slots.start_time),
-        asc(slots.sort_order),
-        asc(slots.id),
-      )
-      .limit(RESERVED_SLOT_BIND_CAP);
+    const candidateRows = await buildXIdSlotBindCandidateQuery(args.db, {
+      requestedAuthUserId: args.requestedAuthUserId,
+      submittedXUserId: args.submittedXUserId,
+      allowNullSnapshot,
+    });
 
     if (candidateRows.length === 0) {
       complete = true;

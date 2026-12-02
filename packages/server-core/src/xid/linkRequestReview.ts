@@ -1,4 +1,4 @@
-import { and, eq, getTableColumns, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, getTableColumns, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { eventStaff, notificationOutbox, slots, users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
 import { resolveStaffPermissionKeys } from "@flamenode/domain/auth/permissions/resolver";
@@ -2031,6 +2031,54 @@ export async function completeXIdSlotBind(
     },
   }));
   return true;
+}
+
+/** CURRENT page cap: the caller owns the separate per-request page/batch budget. */
+export const XID_SLOT_BIND_PAGE_SIZE = 30;
+
+/**
+ * SA-090: one bounded, read-only candidate query, reusable by CURRENT and
+ * the staged host. The caller must first resolve the approved canonical
+ * target and determine whether NULL-snapshot auto-binding is authorized.
+ * This preserves the existing SQLite normalization (including legacy
+ * spacing behavior); it does not grant permission or authorize a write.
+ * Keep the full row projection for the subsequent audited CAS plan.
+ */
+export function buildXIdSlotBindCandidateQuery(
+  db: ServerCoreDb,
+  args: { requestedAuthUserId: string; submittedXUserId: string; allowNullSnapshot: boolean },
+) {
+  // Migration 0053 preserves legacy raw snapshots.  New reservations store
+  // normalized IDs, but old rows may still contain casing, @ prefixes, or
+  // surrounding whitespace.  Match by the same identity key as normalizeXId
+  // so an approved reservation is not stranded during bind/recovery.
+  const normalizedSnapshotCondition = sql`
+    lower(trim(ltrim(${slots.reserved_x_id_snapshot}, '@'))) = ${args.submittedXUserId}
+  `;
+  const snapshotCondition = args.allowNullSnapshot
+    ? or(
+        isNull(slots.reserved_x_id_snapshot),
+        normalizedSnapshotCondition,
+      )!
+    : normalizedSnapshotCondition;
+  return db
+    .select()
+    .from(slots)
+    .where(
+      and(
+        eq(slots.reserved_by_user_id, args.requestedAuthUserId),
+        eq(slots.status, "reserved"),
+        isNull(slots.x_user_id),
+        snapshotCondition,
+      )!,
+    )
+    .orderBy(
+      asc(slots.event_id),
+      asc(slots.start_time),
+      asc(slots.sort_order),
+      asc(slots.id),
+    )
+    .limit(XID_SLOT_BIND_PAGE_SIZE);
 }
 
 /**

@@ -11,9 +11,9 @@ test("xid-admin approveはidentity後にreserved slotをx_user_idへbindする",
   const admin = read("../actions/xid-admin.ts");
   assert.match(admin, /bindTargetXUserId/);
   assert.match(admin, /bindReservedSlotsOnXApproval/);
-  assert.match(admin, /eq\(slots\.status, "reserved"\)/);
-  assert.match(admin, /isNull\(slots\.x_user_id\)/);
-  assert.match(admin, /reserved_x_id_snapshot/);
+  assert.match(admin, /await buildXIdSlotBindCandidateQuery\(args\.db,/);
+  assert.doesNotMatch(admin, /eq\(slots\.status, "reserved"\)/);
+  assert.doesNotMatch(admin, /isNull\(slots\.x_user_id\)/);
   assert.match(admin, /canBindUnassignedSlotsAfterApproval/);
   assert.match(admin, /canAutoBindUnassignedReservation/);
   assert.match(admin, /slot_bind_status/);
@@ -21,6 +21,10 @@ test("xid-admin approveはidentity後にreserved slotをx_user_idへbindする",
   const core = read("../../../packages/server-core/src/xid/linkRequestReview.ts");
   assert.match(admin, /planXIdSlotBindPage/);
   assert.match(admin, /versionedWhere: versionedSlotWhere/);
+  assert.match(core, /export function buildXIdSlotBindCandidateQuery/);
+  assert.match(core, /eq\(slots\.status, "reserved"\)/);
+  assert.match(core, /isNull\(slots\.x_user_id\)/);
+  assert.match(core, /reserved_x_id_snapshot/);
   assert.match(core, /export function planXIdSlotBindPage/);
   assert.match(core, /versionedWhere\(eventId, chunk, "reserved"\)/);
   assert.match(core, /reason: "slot bind on X approve"/);
@@ -56,7 +60,10 @@ test("xid-admin slot bindはeventごとにMAX_ATOMIC_SLOT_ROWSでchunkする", (
   const admin = read("../actions/xid-admin.ts");
   assert.match(admin, /MAX_ATOMIC_SLOT_ROWS/);
   assert.match(admin, /groupSlotBindChunks/);
-  assert.match(admin, /RESERVED_SLOT_BIND_CAP = 30/);
+  assert.match(admin, /RESERVED_SLOT_BIND_CAP = XID_SLOT_BIND_PAGE_SIZE/);
+  const core = read("../../../packages/server-core/src/xid/linkRequestReview.ts");
+  assert.match(core, /XID_SLOT_BIND_PAGE_SIZE = 30/);
+  assert.match(core, /\.limit\(XID_SLOT_BIND_PAGE_SIZE\)/);
   assert.match(admin, /MAX_SLOT_BIND_PAGES_PER_REQUEST = 2/);
   assert.match(admin, /for \(let page = 0; page < MAX_SLOT_BIND_PAGES_PER_REQUEST/);
   assert.match(admin, /planSlotBindBatchBudget/);

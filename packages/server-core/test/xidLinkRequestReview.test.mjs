@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { drizzle } from "drizzle-orm/d1";
-import { and, eq, getTableColumns, or, sql } from "drizzle-orm";
-import { beginXIdSlotBindAttempt, completeXIdSlotBind, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdSlotBindPage, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
+import { and, asc, eq, getTableColumns, isNull, or, sql } from "drizzle-orm";
+import { buildXIdSlotBindCandidateQuery, XID_SLOT_BIND_PAGE_SIZE, beginXIdSlotBindAttempt, completeXIdSlotBind, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdLinkRejection, planXIdSiblingCancellation, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdSlotBindPage, planXIdSlotBindAttempt, planXIdSlotBindComplete, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications } from "../src/xid/linkRequestReview.ts";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { assertChanges } from "../src/audit/mutate.ts";
 import { D1_RESERVED_CALLER_QUERIES, planD1AuditMutationBudget } from "../src/audit/mutateBudget.ts";
@@ -1643,3 +1643,64 @@ test("U05x-C slot-bind budget includes queue state invalidation and strict actor
   assert.equal(adminNextCandidate.withinLimit, false);
 });
 
+test("U05x-C2c SA-090 shared candidate read retains CURRENT exact SQL, row cap, order and raw snapshot matching", () => {
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    const columns = Object.values(getTableColumns(slots)).map(column => column.name);
+    const integerFields = new Set(["start_time","sort_order","updated_at","version"]);
+    const q = name => '"' + name.replaceAll('"','""') + '"';
+    sqlite.exec("CREATE TABLE slots (" + columns.map(name =>
+      q(name) + (integerFields.has(name) ? " INTEGER" : " TEXT")).join(",") + ")");
+    const insert = sqlite.prepare("INSERT INTO slots (" + columns.map(q).join(",") +
+      ") VALUES (" + columns.map(() => "?").join(",") + ")");
+    const put = (id, overrides = {}) => {
+      const row = { id, event_id:"a", reserved_by_user_id:"applicant", status:"reserved",
+        x_user_id:null, reserved_x_id_snapshot:"mixed", start_time:10, sort_order:0,
+        updated_at:1, version:1, ...overrides };
+      insert.run(...columns.map(name => row[name] ?? null));
+    };
+    put("first",{start_time:null,reserved_x_id_snapshot:"@@MiXeD  "});
+    put("second",{start_time:1,reserved_x_id_snapshot:"MIXED"});
+    put("third",{start_time:1,sort_order:1,reserved_x_id_snapshot:"@mixed"});
+    put("a-tie",{start_time:10});
+    put("b-tie",{start_time:10});
+    put("null",{start_time:0,reserved_x_id_snapshot:null});
+    put("blank",{reserved_x_id_snapshot:""});
+    put("leading-at",{reserved_x_id_snapshot:" @mixed "});
+    put("other-x",{reserved_x_id_snapshot:"other"});
+    put("other-owner",{reserved_by_user_id:"another"});
+    put("available",{status:"available"});
+    put("submitted",{status:"submitted"});
+    put("already-bound",{x_user_id:"mixed"});
+    for (let i=0;i<35;i++) put("p"+String(i).padStart(2,"0"),{event_id:"zz",start_time:i});
+    const before = sqlite.prepare("SELECT * FROM slots ORDER BY id").all();
+    for (const allowNullSnapshot of [false,true]) {
+      const input = {requestedAuthUserId:"applicant",submittedXUserId:"mixed",allowNullSnapshot};
+      const compiled = buildXIdSlotBindCandidateQuery(db,input).toSQL();
+      // CURRENT expression before extraction (not JS normalization).
+      const matching = sql`lower(trim(ltrim(${slots.reserved_x_id_snapshot}, '@'))) = ${input.submittedXUserId}`;
+      const original = db.select().from(slots).where(and(
+        eq(slots.reserved_by_user_id,input.requestedAuthUserId),eq(slots.status,"reserved"),
+        isNull(slots.x_user_id),allowNullSnapshot?or(isNull(slots.reserved_x_id_snapshot),matching):matching,
+      )).orderBy(asc(slots.event_id),asc(slots.start_time),asc(slots.sort_order),asc(slots.id)).limit(30).toSQL();
+      assert.deepEqual(compiled.params,original.params);
+      const rows = sqlite.prepare(compiled.sql).all(...compiled.params);
+      const reference = sqlite.prepare(original.sql).all(...original.params);
+      assert.deepEqual(rows,reference);
+      const expected = ["first",...(allowNullSnapshot?["null"]:[]),"second","third","a-tie","b-tie"];
+      expected.push(...Array.from({length:30-expected.length},(_,i)=>"p"+String(i).padStart(2,"0")));
+      assert.equal(XID_SLOT_BIND_PAGE_SIZE,30);
+      assert.deepEqual(rows.map(row=>row.id),expected);
+      assert.equal(rows[0].reserved_x_id_snapshot,"@@MiXeD  ");
+      assert.equal(Object.keys(rows[0]).length,columns.length);
+      assert.ok(rows.every(row=>row.x_user_id===null && row.status==="reserved" && row.reserved_by_user_id==="applicant"));
+    }
+    for (const [requestedAuthUserId,submittedXUserId] of [
+      ["applicant","missing"],["missing","mixed"],["applicant","mixed' OR 1=1 --"],
+    ]) {
+      const compiled=buildXIdSlotBindCandidateQuery(db,{requestedAuthUserId,submittedXUserId,allowNullSnapshot:false}).toSQL();
+      assert.deepEqual(sqlite.prepare(compiled.sql).all(...compiled.params),[]);
+    }
+    assert.deepEqual(sqlite.prepare("SELECT * FROM slots ORDER BY id").all(),before);
+  } finally { sqlite.close(); }
+});
