@@ -73,14 +73,23 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
  * control; matching a descriptor to itself is not a cross-deployment fence.
  */
 export async function resolveAboutStatsBundlePrototype(
-  descriptor: unknown,
+  inputDescriptor: unknown,
   expectedActivationEpoch: unknown,
   origin: string,
 ): Promise<ResolvedAboutStatsBundle | null> {
   try {
-    if (!isRecord(descriptor)) return null;
-    const keys = Object.keys(descriptor);
+    if (!isRecord(inputDescriptor)) return null;
+    const keys = Object.keys(inputDescriptor);
     if (keys.length !== DESCRIPTOR_KEYS.length || !DESCRIPTOR_KEYS.every(key => keys.includes(key))) return null;
+    // The generated module is readonly in TypeScript, not at runtime. Capture
+    // own data fields once before awaiting the digest so a concurrent mutation
+    // cannot pair verified bytes with a different payload or release identity.
+    const descriptor: Record<string, unknown> = Object.create(null);
+    for (const key of DESCRIPTOR_KEYS) {
+      const field = Object.getOwnPropertyDescriptor(inputDescriptor, key);
+      if (!field || !field.enumerable || !("value" in field)) return null;
+      descriptor[key] = field.value;
+    }
     if (!Number.isSafeInteger(expectedActivationEpoch) || typeof expectedActivationEpoch !== "number"
       || expectedActivationEpoch <= 0) return null;
     if (descriptor.key !== ABOUT_STATS_BUNDLE_KEY

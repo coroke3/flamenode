@@ -541,6 +541,65 @@ test("U02b cache adapter isolates A, B and rollback by epoch and content", async
 });
 
 
+test("U02b descriptor capture preserves generated, frozen and null-prototype data fields", async () => {
+  const expected = await resolveAboutStatsBundlePrototype(descriptor(), 7, ORIGIN);
+  assert.ok(expected);
+  for (const candidate of [
+    descriptor(), Object.freeze(descriptor()), Object.assign(Object.create(null), descriptor()),
+  ]) {
+    assert.deepEqual(await resolveAboutStatsBundlePrototype(candidate, 7, ORIGIN), expected);
+  }
+});
+
+for (const [name, mutate] of [
+  ["payload", candidate => { candidate.payloadJson = JSON.stringify(statsB); }],
+  ["release identity", candidate => { candidate.releaseId = "8." + candidate.contentId; candidate.activationEpoch = 8; }],
+  ["all fields", candidate => Object.assign(candidate, descriptor(statsB, 8))],
+  ["deleted fields", candidate => { delete candidate.payloadJson; delete candidate.releaseId; }],
+]) {
+  test("U02b descriptor capture survives " + name + " mutation while digest is pending", async () => {
+    const expected = await resolveAboutStatsBundlePrototype(descriptor(), 7, ORIGIN);
+    assert.ok(expected);
+    const candidate = descriptor();
+    const pending = resolveAboutStatsBundlePrototype(candidate, 7, ORIGIN);
+    mutate(candidate);
+    assert.deepEqual(await pending, expected);
+  });
+}
+
+test("U02b descriptor capture rejects own enumerable accessors without invoking them", async () => {
+  const candidate = descriptor();
+  const payload = candidate.payloadJson;
+  let reads = 0;
+  Object.defineProperty(candidate, "payloadJson", {
+    enumerable: true, get() { reads++; return payload; },
+  });
+  assert.equal(await resolveAboutStatsBundlePrototype(candidate, 7, ORIGIN), null);
+  assert.equal(reads, 0);
+});
+
+test("U02b descriptor capture never invokes an inherited serialization hook", async () => {
+  const candidate = Object.assign(Object.create({
+    toJSON() { throw new Error("unexpected serialization hook"); },
+  }), descriptor());
+  const expected = await resolveAboutStatsBundlePrototype(descriptor(), 7, ORIGIN);
+  assert.ok(expected);
+  assert.deepEqual(await resolveAboutStatsBundlePrototype(candidate, 7, ORIGIN), expected);
+});
+
+test("U02b descriptor mutation during digest cannot seed the original cache key with different stats", async () => {
+  const candidate = descriptor();
+  const f = bundleCacheFixture();
+  const expected = await resolveAboutStatsBundlePrototype(descriptor(), 7, ORIGIN);
+  assert.ok(expected);
+  const pending = createAboutStatsBundleCachedResponse(candidate, 7, ORIGIN, f.cache);
+  candidate.payloadJson = JSON.stringify(statsB);
+  await assertBundleCacheSuccess(await pending, statsA, "MISS");
+  await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, f.cache), statsA, "HIT");
+  assert.deepEqual(f.log.map(x => x[0]), ["match", "put", "match"]);
+  assert.ok(f.log.every(x => x[1] === expected.cacheKey));
+});
+
 async function reserveLoopbackPort() {
   const server = createServer();
   await new Promise((resolve, reject) => {
