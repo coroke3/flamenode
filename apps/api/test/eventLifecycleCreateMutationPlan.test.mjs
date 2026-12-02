@@ -2376,13 +2376,76 @@ test("MIG-0652 U03t SQLite: incomplete before-image fails closed without partial
   assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 0);
 });
 
+test("MIG-0652 U03t SQLite: typed stage UPDATE rejects coercion and preserves strict audit", async () => {
+  const { buildStageQuestionD1MutationBatch } =
+    await import("@flamenode/server-core/event/updatePayload");
+  const { assertAtomicAuditMutationBindLimits } =
+    await import("@flamenode/server-core/audit/mutate");
+  const replacementCharacter = String.fromCodePoint(0xfffd);
+  const nulText = String.fromCodePoint(0x1f600) + String.fromCharCode(0) + "tail";
+  for (const scenario of [
+    { name: "valid replacement character", label: replacementCharacter, ok: true },
+    { name: "invalid surrogate before-image", label: replacementCharacter,
+      planned: { label: String.fromCharCode(0xd800) }, ok: false },
+    { name: "numeric string before-image", label: "Original", planned: { required: "0" }, ok: false },
+    { name: "valid NUL text", label: nulText, ok: true },
+    { name: "NUL suffix drift", label: nulText, drift: "suffix", ok: false },
+    { name: "TEXT-to-BLOB storage drift", label: "Original", drift: "blob", ok: false },
+    { name: "NULL-to-empty before-image", label: "Original", planned: { description: "" }, ok: false },
+  ]) {
+    const f = stageUpdateSqliteFixture();
+    try {
+      f.sqlite.prepare("UPDATE event_custom_questions SET label = ? WHERE id = ?")
+        .run(scenario.label, f.before.id);
+      const beforeRow = { ...f.before, label: scenario.label };
+      const planned = { ...beforeRow, ...scenario.planned };
+      const next = { ...beforeRow, id: "generated_replacement", label: "Updated stage",
+        required: 1, updated_at: beforeRow.updated_at + 10 };
+      const plan = buildStageQuestionD1MutationBatch({
+        db: f.db, eventId: event.id, existing: [planned], next: [next],
+        deletedAnswers: [], actorUserId: "u_admin", callerQueryCount: 18,
+      });
+      assert.equal(plan.ok, true, scenario.name);
+      assert.deepEqual(plan.expectedMutationChanges, [1], scenario.name);
+      assert.equal(plan.audits.length, 1, scenario.name);
+      assert.doesNotThrow(() => assertAtomicAuditMutationBindLimits(f.db, plan), scenario.name);
+      if (scenario.drift === "suffix") {
+        f.sqlite.prepare("UPDATE event_custom_questions SET label = ? WHERE id = ?")
+          .run(nulText.slice(0, -4) + "TAIL", beforeRow.id);
+      } else if (scenario.drift === "blob") {
+        f.sqlite.prepare("UPDATE event_custom_questions SET label = CAST(? AS BLOB) WHERE id = ?")
+          .run(beforeRow.label, beforeRow.id);
+      }
+      const snapshot = () => [
+        f.sqlite.prepare("SELECT *, typeof(label) AS label_type, hex(CAST(label AS BLOB)) AS label_hex FROM event_custom_questions").all(),
+        f.sqlite.prepare("SELECT * FROM audit_logs ORDER BY rowid").all(),
+      ];
+      const previous = snapshot();
+      if (scenario.ok) {
+        const ids = await mutateWithAudit(f.db, plan);
+        assert.equal(ids.length, 1, scenario.name);
+        const audit = f.sqlite.prepare("SELECT before_json, after_json FROM audit_logs").get();
+        assert.equal(JSON.parse(audit.before_json).label, scenario.label, scenario.name);
+        assert.equal(JSON.parse(audit.after_json).label, "Updated stage", scenario.name);
+      } else {
+        await assert.rejects(mutateWithAudit(f.db, plan), scenario.name);
+        assert.deepEqual(snapshot(), previous, scenario.name);
+      }
+      assert.equal(f.d1.stats.batches, 1, scenario.name);
+      assert.ok(f.d1.stats.maxBinds <= 100, scenario.name);
+    } finally {
+      f.sqlite.close();
+    }
+  }
+});
+
 test("MIG-0652 U03t SQLite: cap-sized full before-image deletes fit D1 bind ceiling and retain atomic CAS", async () => {
   const { buildStageQuestionD1MutationBatch } =
     await import("@flamenode/server-core/event/updatePayload");
   const { assertAtomicAuditMutationBindLimits } =
     await import("@flamenode/server-core/audit/mutate");
   for (const scenario of ["unchanged", "last answer same-second edit",
-    "last question same-second edit", "late answer", "unpaired surrogate snapshot", "embedded NUL drift"]) {
+    "last question same-second edit", "late answer", "unpaired surrogate snapshot", "embedded NUL drift", "provider read snapshot"]) {
     const f = createAtomicCreateHarness();
     try {
       seedCreateActor(f.sqlite);
@@ -2391,20 +2454,35 @@ test("MIG-0652 U03t SQLite: cap-sized full before-image deletes fit D1 bind ceil
       // This deletes those rows; it never creates more than the allowed four.
       const existing = Array.from({ length: 18 }, (_, i) => ({
         ...makeStageQuestionDiffRow("stage_permission_legacy_" + i),
-        id: "stage_cap_q" + i, event_id: event.id, label: "Legacy stage " + i + (i === 17 ? String.fromCodePoint(0x1f600) : ""),
-        description: "description", placeholder: "placeholder", options_json: "[]",
+        id: "stage_cap_q" + i, event_id: event.id, label: String.fromCodePoint(0x754c).repeat(120),
+        description: String.fromCodePoint(0x754c).repeat(1000),
+        placeholder: String.fromCodePoint(0x754c).repeat(500), options_json: "[]",
         max_length: 3000, created_at: now - 100, updated_at: now - 10,
       }));
       const deletedAnswers = Array.from({ length: 20 }, (_, i) => ({
         video_id: "stage_cap_v" + i, event_id: event.id,
         question_id: existing[i % existing.length].id,
-        answer_text: "Answer " + i + (i === 19 ? String.fromCodePoint(0x1f600) + String.fromCharCode(0) + "tail" : ""), answer_json: "[]",
+        answer_text: i === 19
+          ? String.fromCodePoint(0x754c).repeat(2993) + String.fromCodePoint(0x1f600) + String.fromCharCode(0) + "tail"
+          : String.fromCodePoint(0x754c).repeat(3000),
+        answer_json: "[]",
         created_at: now - 100, updated_at: now - 10,
       }));
       for (const row of existing) insert(f.sqlite, "event_custom_questions", row);
       for (const row of deletedAnswers) insert(f.sqlite, "video_custom_answers", row);
       const plannedDeletedAnswers = deletedAnswers.map(row => ({ ...row }));
-      if (scenario === "unpaired surrogate snapshot") {
+      // The SQLite binding can truncate returned TEXT at embedded NUL even
+      // though the stored bytes are intact. If so, reject the lossy receipt;
+      // if a future provider preserves every byte, the same receipt may commit.
+      if (scenario === "provider read snapshot") {
+        const read = await f.d1.prepare("SELECT * FROM video_custom_answers WHERE video_id = ?")
+          .bind(deletedAnswers[19].video_id).first();
+        assert.ok(read, scenario);
+        plannedDeletedAnswers[19] = read;
+        const raw = f.sqlite.prepare("SELECT hex(CAST(answer_text AS BLOB)) AS h FROM video_custom_answers WHERE video_id = ?")
+          .get(deletedAnswers[19].video_id);
+        assert.equal(raw.h, Buffer.from(deletedAnswers[19].answer_text).toString("hex").toUpperCase(), scenario);
+      } else if (scenario === "unpaired surrogate snapshot") {
         plannedDeletedAnswers[19].answer_text = String.fromCharCode(0xd800);
       }
       const stage = buildStageQuestionD1MutationBatch({
@@ -2424,7 +2502,7 @@ test("MIG-0652 U03t SQLite: cap-sized full before-image deletes fit D1 bind ceil
           .run("Changed", existing[17].id);
       } else if (scenario === "embedded NUL drift") {
         f.sqlite.prepare("UPDATE video_custom_answers SET answer_text = ? WHERE video_id = ?")
-          .run("Answer 19 changed", deletedAnswers[19].video_id);
+          .run(deletedAnswers[19].answer_text.slice(0, -4) + "TAIL", deletedAnswers[19].video_id);
       } else if (scenario === "late answer") {
         insert(f.sqlite, "video_custom_answers", {
           ...deletedAnswers[0], video_id: "stage_cap_late", question_id: existing[17].id,
@@ -2432,11 +2510,12 @@ test("MIG-0652 U03t SQLite: cap-sized full before-image deletes fit D1 bind ceil
       }
       const snapshot = () => [
         f.sqlite.prepare("SELECT * FROM event_custom_questions ORDER BY id").all(),
-        f.sqlite.prepare("SELECT * FROM video_custom_answers ORDER BY video_id,event_id,question_id").all(),
+        f.sqlite.prepare("SELECT *, hex(CAST(answer_text AS BLOB)) AS answer_text_hex FROM video_custom_answers ORDER BY video_id,event_id,question_id").all(),
         f.sqlite.prepare("SELECT * FROM audit_logs ORDER BY rowid").all(),
       ];
       const before = snapshot();
-      if (scenario === "unchanged") {
+      if (scenario === "unchanged" || (scenario === "provider read snapshot" &&
+          plannedDeletedAnswers[19].answer_text === deletedAnswers[19].answer_text)) {
         const ids = await mutateWithAudit(f.db, stage);
         assert.equal(ids.length, 38, scenario);
         assert.deepEqual(snapshot().map(rows => rows.length), [0, 0, 38], scenario);

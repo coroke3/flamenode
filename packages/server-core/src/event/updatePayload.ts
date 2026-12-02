@@ -251,12 +251,24 @@ export function projectStageQuestionUpdate<
  * deleted/overwritten and audited using a stale snapshot.
  */
 function fullSnapshotPredicate(table: typeof eventCustomQuestions | typeof videoCustomAnswers, snapshot: Record<string, unknown>) {
-  const columns = getTableColumns(table);
-  const predicates = Object.entries(columns).map(([key, column]) => {
-    if (!Object.hasOwn(snapshot, key) || snapshot[key] === undefined) return undefined;
-    return snapshot[key] === null ? isNull(column) : eq(column, snapshot[key] as never);
-  });
-  if (predicates.some(predicate => predicate === undefined)) return sql`0`;
+  const predicates: SQL[] = [];
+  for (const [key, column] of Object.entries(getTableColumns(table))) {
+    if (!Object.hasOwn(snapshot, key)) return sql`0`;
+    const value = snapshot[key];
+    if (value === null) {
+      predicates.push(isNull(column));
+    } else if (column.dataType === "string" && typeof value === "string" && isWellFormedSnapshotText(value)) {
+      // Do not accept a driver-coerced or non-TEXT before-image. Compare
+      // bytes, including any embedded NUL, exactly as the DELETE CAS does.
+      predicates.push(sql`typeof(${column}) = 'text' AND CAST(${column} AS BLOB) = CAST(${value} AS BLOB)`);
+    } else if (column.dataType === "number" && typeof value === "number" && Number.isSafeInteger(value)) {
+      predicates.push(sql`typeof(${column}) = 'integer' AND ${column} IS ${value}`);
+    } else {
+      // SQLite affinity and UTF-8 encoding can otherwise make an invalid
+      // snapshot compare equal to a different persisted value.
+      return sql`0`;
+    }
+  }
   return and(...predicates);
 }
 /** Accept valid UTF-16 surrogate pairs; reject only unpaired code units so
