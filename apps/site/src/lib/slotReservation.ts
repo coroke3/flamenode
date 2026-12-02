@@ -100,6 +100,11 @@ async function post(
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
+  // A custom fetch adapter can ignore redirect:error. Never treat a
+  // redirected receipt (even a typed denial) as a response from this action.
+  if (response.redirected || (response.status >= 300 && response.status < 400)) {
+    throw new TypeError("Invalid slot reservation response: redirected");
+  }
   const result = parseResult(await response.json());
   // A 409 guard/concurrent reservation returns {ok:false, message}; preserve it
   // for the CURRENT SlotGrid's error/redirect handling instead of throwing.
@@ -109,10 +114,22 @@ async function post(
   return { status: response.status, result };
 }
 
-const slotPath = (eventId: string, slotId: string) =>
-  `/api/events/${encodeURIComponent(eventId)}/slots/${encodeURIComponent(slotId)}`;
+/** Encode a single exact resource segment; empty and dot segments would
+ * address a different route after browser URL normalization. Preserve all
+ * other encodable IDs for the server's canonical schema/authorization gate.
+ */
+function encodeSlotResourceSegment(id: string): string {
+  if (typeof id !== "string" || !id || id === "." || id === "..") {
+    throw new TypeError("Invalid slot reservation resource ID");
+  }
+  try { return encodeURIComponent(id); }
+  catch { throw new TypeError("Invalid slot reservation resource ID"); }
+}
 
-export function reserveSlot(
+const slotPath = (eventId: string, slotId: string) =>
+  `/api/events/${encodeSlotResourceSegment(eventId)}/slots/${encodeSlotResourceSegment(slotId)}`;
+
+export async function reserveSlot(
   eventId: string,
   slotId: string,
   input: ReserveSlotInput,
@@ -125,7 +142,7 @@ export function reserveSlot(
   }, fetcher);
 }
 
-export function releaseSlot(
+export async function releaseSlot(
   eventId: string,
   slotId: string,
   fetcher: typeof fetch = fetch,
@@ -133,7 +150,7 @@ export function releaseSlot(
   return post(`${slotPath(eventId, slotId)}/release`, undefined, fetcher);
 }
 
-export function extendSlot(
+export async function extendSlot(
   eventId: string,
   slotId: string,
   input: ExtendSlotInput,
@@ -145,12 +162,12 @@ export function extendSlot(
   }, fetcher);
 }
 
-export function mergeSlotGroup(
+export async function mergeSlotGroup(
   eventId: string,
   input: MergeSlotGroupInput,
   fetcher: typeof fetch = fetch,
 ): Promise<SlotReservationResponse> {
-  return post(`/api/events/${encodeURIComponent(eventId)}/slot-groups/merge`, {
+  return post(`/api/events/${encodeSlotResourceSegment(eventId)}/slot-groups/merge`, {
     gap_slot_id: input.gap_slot_id,
     display_name: input.display_name,
     ...(input.operator_override === undefined ? {} : { operator_override: input.operator_override }),

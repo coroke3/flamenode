@@ -2440,3 +2440,71 @@ test("MIG-0514 RH-014 rejects redirected private viewer receipts without a secon
     await Promise.all([server, other].map(s => new Promise(resolve => s.close(resolve))));
   }
 });
+
+
+test("U03ab reservation resource IDs cannot normalize to another URL or throw synchronously", async () => {
+  const input = { display_name: "制作者", consecutive_count: 2 };
+  const extend = { direction: "forward" };
+  const merge = { gap_slot_id: "gap", display_name: "制作者" };
+  const invalid = ["", ".", "..", "\ud800", "\udfff", "x\ud800y", null, undefined, 123];
+  let requests = 0;
+  const fetcher = async () => { requests++; return Response.json({ ok: true }); };
+  for (const id of invalid) {
+    const calls = [
+      () => reserveSlot(id, "s", input, fetcher),
+      () => reserveSlot("e", id, input, fetcher),
+      () => releaseSlot(id, "s", fetcher),
+      () => releaseSlot("e", id, fetcher),
+      () => extendSlot(id, "s", extend, fetcher),
+      () => extendSlot("e", id, extend, fetcher),
+      () => mergeSlotGroup(id, merge, fetcher),
+    ];
+    for (const call of calls) {
+      let promise;
+      assert.doesNotThrow(() => { promise = call(); });
+      assert.ok(promise instanceof Promise);
+      await assert.rejects(promise, TypeError);
+    }
+  }
+  assert.equal(requests, 0);
+  for (const id of ["ordinary", "my/event", "slot?#", "日本語😀", "%2e", "%2E%2E", "...", " a ", "a\\b", "x\0y"]) {
+    const encoded = encodeURIComponent(id);
+    const srv = server(200, { ok: true });
+    await reserveSlot(id, id, input, srv.fetcher);
+    await releaseSlot(id, id, srv.fetcher);
+    await extendSlot(id, id, extend, srv.fetcher);
+    await mergeSlotGroup(id, merge, srv.fetcher);
+    assert.deepEqual(srv.calls.map(call => call.url), [
+      "/api/events/" + encoded + "/slots/" + encoded + "/reserve",
+      "/api/events/" + encoded + "/slots/" + encoded + "/release",
+      "/api/events/" + encoded + "/slots/" + encoded + "/extend",
+      "/api/events/" + encoded + "/slot-groups/merge",
+    ]);
+    for (const call of srv.calls) {
+      assert.equal(new URL(call.url, "https://flamenode.invalid").pathname, call.url);
+    }
+  }
+});
+
+test("U03ab all four mutation ports reject redirected receipts before JSON or guard mapping", async () => {
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    for (const [status, redirected] of [[200,true],[401,true],[403,true],[409,true],[301,false],[302,false],[303,false],[307,false],[308,false]]) {
+      let requests = 0, bodyReads = 0;
+      const fetcher = async (_path, init) => {
+        requests++;
+        assert.equal(init.redirect, "error");
+        return { status, redirected, ok: status === 200, json: async () => {
+          bodyReads++;
+          return status === 200 ? { ok: true, slotId: "other" } :
+            { ok: false, reason: "unauthenticated", message: "PRIVATE_REDIRECT_CANARY" };
+        } };
+      };
+      const outcome = await runSlotMutation(settlementPresentations[index],
+        () => mutate(fetcher), () => { throw Error("redirected receipt consulted navigation"); });
+      assert.deepEqual(outcome, { kind: "communication-error",
+        message: "通信エラーが発生しました。状態を再取得してもう一度お試しください。", refresh: true }, id);
+      assert.equal(requests, 1);
+      assert.equal(bodyReads, 0);
+    }
+  }
+});
