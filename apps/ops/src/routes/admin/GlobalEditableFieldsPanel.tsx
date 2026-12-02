@@ -65,19 +65,22 @@ export function GlobalEditableFieldsPanel({
   const [upcomingFields, setUpcomingFields] = React.useState(() => fieldsSetFromCsv(settings.upcoming_editable_fields));
   const [busy, setBusy] = React.useState(false);
   const busyRef = React.useRef(false);
+  const [unverified, setUnverified] = React.useState(false);
+  const unverifiedRef = React.useRef(false);
+  const locked = busy || unverified;
   const [message, setMessage] = React.useState("");
   const [error, setError] = React.useState("");
   const skipSync = React.useRef(false);
   React.useEffect(() => {
-    if (busy) return;
+    if (busy || unverified) return;
     if (skipSync.current) { skipSync.current = false; return; }
     setDefaultFields(fieldsSetFromCsv(settings.default_editable_fields));
     setUpcomingFields(fieldsSetFromCsv(settings.upcoming_editable_fields));
-  }, [settings.default_editable_fields, settings.upcoming_editable_fields, busy]);
+  }, [settings.default_editable_fields, settings.upcoming_editable_fields, busy, unverified]);
 
   async function save(event: React.FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (!acquirePermissionSaveLock(busyRef)) return;
+    if (unverifiedRef.current || !acquirePermissionSaveLock(busyRef)) return;
     setBusy(true);
     setError("");
     setMessage("");
@@ -89,6 +92,12 @@ export function GlobalEditableFieldsPanel({
       }
       if (result.status === "forbidden") {
         onAccessRevoked("/dashboard");
+        return;
+      }
+      if (result.status === "unverified") {
+        unverifiedRef.current = true;
+        setUnverified(true);
+        setError("保存結果を確認できません。再送信せず、ページを再読み込みして現在の設定を確認してください。");
         return;
       }
       if (result.status !== "ok" || !isValidPermissionSaveResponse(result.data)) {
@@ -107,7 +116,9 @@ export function GlobalEditableFieldsPanel({
       setMessage(result.data.message || "一般作品権限を保存しました。");
       onSaved?.();
     } catch {
-      setError("保存処理を完了できませんでした。再度お試しください。");
+      unverifiedRef.current = true;
+      setUnverified(true);
+      setError("保存結果を確認できません。再送信せず、ページを再読み込みして現在の設定を確認してください。");
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -165,7 +176,7 @@ export function GlobalEditableFieldsPanel({
       <form onSubmit={(event) => { void save(event); }}>
         <div style={{ display: "grid", gap: 12 }}>
           {GENERAL_EDITABLE_FIELD_GROUPS.map((group) => (
-            <fieldset key={group.label} disabled={busy}
+            <fieldset key={group.label} disabled={locked}
               style={{ minWidth: 0, border: "1px solid var(--border-subtle)", borderRadius: 12, padding: 12 }}>
               <legend>{group.label} <span className="fn-badge fn-badge-soft">{group.fields.length}項目</span></legend>
               <p className="fn-muted fn-text-sm">{group.description}</p>
@@ -185,7 +196,7 @@ export function GlobalEditableFieldsPanel({
                           onChange={(event) => {
                             // The fieldset disables after React commits. The lock also
                             // fences a same-tick change after submission has started.
-                            if (busyRef.current) return;
+                            if (busyRef.current || unverifiedRef.current) return;
                             const checked = event.currentTarget.checked;
                             scope.setter((previous) => {
                               const next = new Set(previous);
@@ -206,9 +217,9 @@ export function GlobalEditableFieldsPanel({
           チェックを外した項目は、作品所有者の通常権限では編集できません。
           管理者または必要なイベント運営権限を持つメンバーのみ編集できます。
         </p>
-        <button type="submit" className="fn-btn fn-btn-primary" disabled={busy}>
+        <button type="submit" className="fn-btn fn-btn-primary" disabled={locked}>
           <Icon name="check" size={12} aria-hidden />
-          {busy ? "保存中..." : "保存"}
+          {busy ? "保存中..." : unverified ? "結果確認が必要" : "保存"}
         </button>
       </form>
     </section>

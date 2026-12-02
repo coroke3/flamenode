@@ -38,6 +38,8 @@ export function ModerationCaseStatusForm({ caseId, onSaved, onAccessRevoked, can
   const [busy, setBusy] = React.useState(false);
   const busyRef = React.useRef(false);
   const revokedRef = React.useRef(false);
+  const [unverified, setUnverified] = React.useState(false);
+  const unverifiedRef = React.useRef(false);
   const mountedRef = React.useRef(false);
   React.useLayoutEffect(() => {
     mountedRef.current = true;
@@ -48,7 +50,7 @@ export function ModerationCaseStatusForm({ caseId, onSaved, onAccessRevoked, can
   const addressable = encodeAdminWriteId(caseId) !== null && Boolean(caseId.trim());
 
   async function submit(form: HTMLFormElement): Promise<void> {
-    if (!addressable || busyRef.current || revokedRef.current || !mountedRef.current || !canSubmit()) return;
+    if (!addressable || busyRef.current || revokedRef.current || unverifiedRef.current || !mountedRef.current || !canSubmit()) return;
     const parsed = parseModerationFormInput(new FormData(form));
     if (!parsed.ok) { setError("入力値が不正です。"); return; }
     busyRef.current = true;
@@ -62,6 +64,12 @@ export function ModerationCaseStatusForm({ caseId, onSaved, onAccessRevoked, can
         return;
       }
       if (!mountedRef.current || !canSubmit()) return;
+      if (result.status === "unverified") {
+        unverifiedRef.current = true;
+        setUnverified(true);
+        setError("更新結果を確認できません。再送信せず、一覧を再読み込みして状態を確認してください。");
+        return;
+      }
       if (result.status !== "ok" || !result.data.ok) {
         setError(result.status === "ok"
           ? (result.data.message ?? "更新に失敗しました。")
@@ -75,7 +83,11 @@ export function ModerationCaseStatusForm({ caseId, onSaved, onAccessRevoked, can
       });
       onSaved();
     } catch {
-      if (mountedRef.current && canSubmit()) setError("更新に失敗しました。再度お試しください。");
+      if (mountedRef.current && canSubmit()) {
+        unverifiedRef.current = true;
+        setUnverified(true);
+        setError("更新結果を確認できません。再送信せず、一覧を再読み込みして状態を確認してください。");
+      }
     } finally {
       busyRef.current = false;
       if (mountedRef.current && !revokedRef.current && canSubmit()) setBusy(false);
@@ -89,13 +101,13 @@ export function ModerationCaseStatusForm({ caseId, onSaved, onAccessRevoked, can
     void submit(event.currentTarget);
   }} style={{ display: "grid", gap: 4, minWidth: 190 }}>
     <input type="hidden" name="id" value={caseId} />
-    <select name="status" className="fn-select fn-input-sm" defaultValue="resolved" disabled={busy}>
+    <select name="status" className="fn-select fn-input-sm" defaultValue="resolved" disabled={busy || unverified}>
       <option value="resolved">解決</option>
       <option value="rejected">却下</option>
       <option value="cancelled">キャンセル</option>
       <option value="expired">期限切れ</option>
     </select>
-    <select name="video_status" className="fn-select fn-input-sm" defaultValue="" disabled={busy}>
+    <select name="video_status" className="fn-select fn-input-sm" defaultValue="" disabled={busy || unverified}>
       <option value="">作品状態は変更しない</option>
       <option value="pending">承認待ち</option>
       <option value="public">公開</option>
@@ -103,10 +115,10 @@ export function ModerationCaseStatusForm({ caseId, onSaved, onAccessRevoked, can
       <option value="voided">無効</option>
     </select>
     <textarea name="private_note" className="fn-input" rows={2}
-      placeholder="対応メモ" maxLength={2000} disabled={busy} />
+      placeholder="対応メモ" maxLength={2000} disabled={busy || unverified} />
     {error ? <p role="alert" className="fn-text-danger">{error}</p> : null}
-    <button type="submit" className="fn-btn fn-btn-primary fn-btn-sm" disabled={busy}>
-      {busy ? "更新中…" : "更新"}
+    <button type="submit" className="fn-btn fn-btn-primary fn-btn-sm" disabled={busy || unverified}>
+      {busy ? "更新中…" : unverified ? "結果確認が必要" : "更新"}
     </button>
   </form>;
 }
