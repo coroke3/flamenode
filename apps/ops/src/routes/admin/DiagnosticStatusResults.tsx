@@ -2,6 +2,8 @@
 import * as React from "react";
 import type { AdminHealthResponse } from "@flamenode/contracts";
 import { FnTable } from "../../components/shared/FnTable.js";
+import type { OpsResult } from "../../api/read.js";
+import { useApiResult, type OpsLoader } from "../useApiResult.js";
 
 export type DiagnosticFilter = "all" | "warn" | "info" | "ok";
 export type DiagnosticResult = AdminHealthResponse["results"][number];
@@ -34,6 +36,41 @@ export function DiagnosticErrorNotice({ children }: { children: React.ReactNode 
       }}>
       {children}
     </div>
+  );
+}
+
+/** Keep D-17-3 same-key retention, but distinguish an old receipt from the
+ * latest completed diagnostic attempt. A failed refresh must not silently
+ * present the preceding all-clear as a fresh diagnosis.
+ */
+export function isRetainedDiagnosticResult<T>(
+  data: { status: "loading" } | OpsResult<T>,
+  attempt: { key: string; receipt: OpsResult<T> } | null,
+  key: string,
+): boolean {
+  return data.status === "ok" && attempt !== null && attempt.key === key &&
+    attempt.receipt !== data;
+}
+
+export function useDiagnosticResult<T>(load: OpsLoader<T>, key: string, refreshKey = 0) {
+  const [attempt, setAttempt] = React.useState<{ key: string; receipt: OpsResult<T> } | null>(null);
+  const data = useApiResult<T>(async signal => {
+    let receipt: OpsResult<T>;
+    try { receipt = await load(signal); }
+    catch { receipt = { status: "unavailable" }; }
+    // The shared hook owns cancellation, key isolation and retention.
+    // Never let an obsolete completion change the freshness notice.
+    if (!signal.aborted) setAttempt({ key, receipt });
+    return receipt;
+  }, key, refreshKey);
+  return { data, retained: isRetainedDiagnosticResult(data, attempt, key) };
+}
+
+export function DiagnosticRefreshNotice(): React.ReactElement {
+  return (
+    <p role="alert" className="fn-muted" style={{ marginTop: 14 }}>
+      最新状態を取得できませんでした。前回取得した結果を表示しています。再チェックしてください。
+    </p>
   );
 }
 

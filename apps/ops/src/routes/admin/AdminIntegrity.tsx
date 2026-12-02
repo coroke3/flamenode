@@ -12,6 +12,7 @@ import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js"
 import { AdminSectionTabs } from "../../components/shared/AdminSectionTabs.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
+import { DiagnosticRefreshNotice, useDiagnosticResult } from "./DiagnosticStatusResults.js";
 
 /**
  * U03b staged audit-issue navigation only. Use the returned href as evidence
@@ -230,12 +231,14 @@ function IntegrityPageFrame({ shouldRun, onRefresh, children }: {
 
 
 /** Deliberately does not invent check results: the current Hono run=1 still returns 501. */
-export function AdminIntegrityView({ data, shouldRun, onRefresh }: {
+export function AdminIntegrityView({ data, shouldRun, onRefresh, retained = false }: {
   data: OpsDataState<DiagnosticReceipt<AdminIntegrityResponse>>;
   shouldRun: boolean;
   onRefresh: () => void;
+  retained?: boolean;
 }): React.ReactElement {
   return <IntegrityPageFrame shouldRun={shouldRun} onRefresh={onRefresh}>
+    {retained && data.status === "ok" && !isInvalidDiagnosticReceipt(data.data) ? <DiagnosticRefreshNotice /> : null}
 {data.status === "loading" ? <p role="status">読み込み中…</p>
             : data.status === "unavailable" || (data.status === "ok" && isInvalidDiagnosticReceipt(data.data)) ? (
               <div role="alert" className="fn-card" style={{ marginTop: 18, borderColor: "var(--accent-danger)" }}>
@@ -314,11 +317,11 @@ export function AdminIntegrity({ fetchFn = fetch }: { fetchFn?: OpsFetch }): Rea
   // CURRENT rejects array-valued run parameters, including repeated "1".
   const run = params.getAll("run");
   const shouldRun = run.length === 1 && run[0] === "1";
-  const data = useApiResult(
+  const { data, retained } = useDiagnosticResult(
     (signal) => getAdminIntegrity(fetchFn, shouldRun, signal),
     shouldRun ? "admin-integrity:run" : "admin-integrity:idle",
     refreshKey,
   );
   return <AdminIntegrityView data={data} shouldRun={shouldRun}
-    onRefresh={() => setRefreshKey((key) => key + 1)} />;
+    retained={retained} onRefresh={() => setRefreshKey((key) => key + 1)} />;
 }

@@ -6,8 +6,8 @@ import type { OpsFetch } from "../../api/read.js";
 import { getAdminSecurity, isInvalidDiagnosticReceipt, type DiagnosticReceipt } from "../../api/adminDiagnostics.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
-import { useApiResult, type OpsDataState } from "../useApiResult.js";
-import { DiagnosticErrorNotice, DiagnosticStatusResults, normalizeDiagnosticFilter, type DiagnosticFilter } from "./DiagnosticStatusResults.js";
+import type { OpsDataState } from "../useApiResult.js";
+import { DiagnosticErrorNotice, DiagnosticRefreshNotice, DiagnosticStatusResults, normalizeDiagnosticFilter, useDiagnosticResult, type DiagnosticFilter } from "./DiagnosticStatusResults.js";
 
 // CURRENT runSecurityChecks and the mounted Hono /ops/security?run=1
 // both return these ten check identities, including the two static INFO rows.
@@ -65,12 +65,13 @@ function hasCompleteSecurityResults(results: AdminSecurityResponse["results"]): 
 }
 
 export function AdminSecurityView({
-  data, shouldRun, initialFilter, onRefresh,
+  data, shouldRun, initialFilter, onRefresh, retained = false,
 }: {
   data: OpsDataState<DiagnosticReceipt<AdminSecurityResponse>>;
   shouldRun: boolean;
   initialFilter: DiagnosticFilter;
   onRefresh: () => void;
+  retained?: boolean;
 }): React.ReactElement {
   return (
     <div>
@@ -88,8 +89,11 @@ export function AdminSecurityView({
         </section>
       ) : data.status === "loading" ? <p role="status">読み込み中…</p>
         : data.status === "ok" && !isInvalidDiagnosticReceipt(data.data) && data.data.error === null && data.data.ran && hasCompleteSecurityResults(data.data.results) ? (
-          <DiagnosticStatusResults kind="security" results={data.data.results}
-            initialFilter={initialFilter} onRefresh={onRefresh} />
+          <>
+            {retained ? <DiagnosticRefreshNotice /> : null}
+            <DiagnosticStatusResults kind="security" results={data.data.results}
+              initialFilter={initialFilter} onRefresh={onRefresh} />
+          </>
         ) : <>
         <DiagnosticErrorNotice>
           {data.status === "anonymous" ? "ログインが必要です。"
@@ -98,7 +102,7 @@ export function AdminSecurityView({
         </DiagnosticErrorNotice>
           {/* Missing, duplicate or contradictory rows in a successful response
               are rejected receipts too; recover only by explicit user retry. */}
-          {data.status === "ok" && (isInvalidDiagnosticReceipt(data.data) || data.data.error === null) ? (
+          {(data.status === "unavailable" || (data.status === "ok" && (isInvalidDiagnosticReceipt(data.data) || data.data.error === null))) ? (
             <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={onRefresh}>
               最新状態を再チェック
             </button>
@@ -116,11 +120,11 @@ export function AdminSecurity({ fetchFn = fetch }: { fetchFn?: OpsFetch }): Reac
   const status = params.getAll("status");
   const shouldRun = run.length === 1 && run[0] === "1";
   const initialFilter = normalizeDiagnosticFilter(status.length === 1 ? status[0] : null);
-  const data = useApiResult(
+  const { data, retained } = useDiagnosticResult(
     (signal) => getAdminSecurity(fetchFn, shouldRun, signal),
     shouldRun ? "admin-security:run" : "admin-security:idle",
     refreshKey,
   );
   return <AdminSecurityView data={data} shouldRun={shouldRun} initialFilter={initialFilter}
-    onRefresh={() => setRefreshKey((key) => key + 1)} />;
+    retained={retained} onRefresh={() => setRefreshKey((key) => key + 1)} />;
 }

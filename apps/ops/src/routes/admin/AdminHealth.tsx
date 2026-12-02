@@ -7,18 +7,17 @@ import { getAdminHealth, getAdminDeepHealthCandidate, hasCompleteHealthResults, 
 import { AdminSectionTabs } from "../../components/shared/AdminSectionTabs.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
-import { useApiResult, type OpsDataState } from "../useApiResult.js";
-import { DiagnosticErrorNotice, DiagnosticStatusResults, normalizeDiagnosticFilter, type DiagnosticFilter } from "./DiagnosticStatusResults.js";
+import type { OpsDataState } from "../useApiResult.js";
+import { DiagnosticErrorNotice, DiagnosticRefreshNotice, DiagnosticStatusResults, normalizeDiagnosticFilter, useDiagnosticResult, type DiagnosticFilter } from "./DiagnosticStatusResults.js";
 
 export function AdminHealthView({
-  data, fullRun, initialFilter, onRefresh, retryUnavailable = false,
+  data, fullRun, initialFilter, onRefresh, retained = false,
 }: {
   data: OpsDataState<DiagnosticReceipt<AdminHealthResponse>>;
   fullRun: boolean;
   initialFilter: DiagnosticFilter;
   onRefresh: () => void;
-  /** A staged, explicitly restarted full collection has no fresh result on transport failure. */
-  retryUnavailable?: boolean;
+  retained?: boolean;
 }): React.ReactElement {
   return (
     <div>
@@ -42,8 +41,11 @@ export function AdminHealthView({
           Until U03, never display an empty deep response as an all-clear. */}
       {data.status === "loading" ? <p role="status">読み込み中…</p>
         : data.status === "ok" && !isInvalidDiagnosticReceipt(data.data) && data.data.error === null && hasCompleteHealthResults(data.data.results, fullRun) ? (
-          <DiagnosticStatusResults kind="health" results={data.data.results}
-            initialFilter={initialFilter} onRefresh={onRefresh} />
+          <>
+            {retained ? <DiagnosticRefreshNotice /> : null}
+            <DiagnosticStatusResults kind="health" results={data.data.results}
+              initialFilter={initialFilter} onRefresh={onRefresh} />
+          </>
         ) : (
           <>
           <DiagnosticErrorNotice>
@@ -55,7 +57,7 @@ export function AdminHealthView({
           </DiagnosticErrorNotice>
           {/* A schema-valid but incomplete 200 is also a rejected receipt.
               Keep the staged empty deep catalog distinct from a failed run. */}
-          {((retryUnavailable && fullRun && data.status === "unavailable") ||
+          {(data.status === "unavailable" ||
             (data.status === "ok" && (isInvalidDiagnosticReceipt(data.data) ||
               (data.data.error === null && (!fullRun || data.data.results.length > 0))))) ? (
             <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={onRefresh}>
@@ -82,7 +84,7 @@ function AdminHealthPage({ fetchFn, candidateDeep }: { fetchFn: OpsFetch; candid
   // Only the staged serial full-run path discards all previous results on
   // explicit refresh. Operational reads keep the existing same-key semantics.
   const stagedDeep = candidateDeep && fullRun;
-  const data = useApiResult(
+  const { data, retained } = useDiagnosticResult(
     (signal) => stagedDeep
       ? getAdminDeepHealthCandidate(fetchFn, signal)
       : getAdminHealth(fetchFn, fullRun, signal),
@@ -91,7 +93,7 @@ function AdminHealthPage({ fetchFn, candidateDeep }: { fetchFn: OpsFetch; candid
     stagedDeep ? 0 : refreshKey,
   );
   return <AdminHealthView data={data} fullRun={fullRun} initialFilter={initialFilter}
-    retryUnavailable={stagedDeep} onRefresh={() => setRefreshKey((key) => key + 1)} />;
+    retained={retained} onRefresh={() => setRefreshKey((key) => key + 1)} />;
 }
 
 export function AdminHealth({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {

@@ -3,7 +3,7 @@ import * as React from "react";
 import type { AdminWorkersResponse } from "@flamenode/contracts";
 import type { OpsFetch } from "../../api/read.js";
 import type { OpsDataState } from "../useApiResult.js";
-import { useApiResult } from "../useApiResult.js";
+import { DiagnosticRefreshNotice, useDiagnosticResult } from "./DiagnosticStatusResults.js";
 import { getAdminWorkers, isInvalidDiagnosticReceipt, type DiagnosticReceipt } from "../../api/adminDiagnostics.js";
 import { AdminSectionTabs } from "../../components/shared/AdminSectionTabs.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
@@ -142,9 +142,10 @@ function hasCompleteMonitoringSnapshot(snapshot: Snapshot): boolean {
   return snapshot.overallLevel === (critical ? "critical" : warning ? "warn" : "ok");
 }
 
-export function AdminWorkersView({ data, onRefresh }: {
+export function AdminWorkersView({ data, onRefresh, retained = false }: {
   data: OpsDataState<DiagnosticReceipt<AdminWorkersResponse>>;
   onRefresh: () => void;
+  retained?: boolean;
 }): React.ReactElement {
   const receipt = data.status === "ok" && !isInvalidDiagnosticReceipt(data.data) ? data.data : null;
   const receivedSnapshot = receipt?.error === null ? receipt.snapshot : null;
@@ -170,6 +171,7 @@ export function AdminWorkersView({ data, onRefresh }: {
                 : "監視情報の取得に失敗しました。"}
             </div>
           : null}
+      {snapshot && retained ? <DiagnosticRefreshNotice /> : null}
       {snapshot ? <MonitoringContent snapshot={snapshot} /> : null}
     </div>
   );
@@ -177,8 +179,8 @@ export function AdminWorkersView({ data, onRefresh }: {
 
 export function AdminWorkers({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {
   const [refreshKey, setRefreshKey] = React.useState(0);
-  const data = useApiResult((signal) => getAdminWorkers(fetchFn, signal), "admin-workers", refreshKey);
-  return <AdminWorkersView data={data} onRefresh={() => setRefreshKey((key) => key + 1)} />;
+  const { data, retained } = useDiagnosticResult((signal) => getAdminWorkers(fetchFn, signal), "admin-workers", refreshKey);
+  return <AdminWorkersView data={data} retained={retained} onRefresh={() => setRefreshKey((key) => key + 1)} />;
 }
 
 function queueWakeKindLabel(kind: string): string {

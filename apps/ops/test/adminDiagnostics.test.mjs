@@ -12,7 +12,7 @@ import { AdminHealth, AdminHealthView, AdminHealthCandidate } from "../.test-dis
 import { AdminSecurity, AdminSecurityView } from "../.test-dist/apps/ops/src/routes/admin/AdminSecurity.js";
 import { AdminWorkers, AdminWorkersView } from "../.test-dist/apps/ops/src/routes/admin/AdminWorkers.js";
 import { AdminIntegrity, AdminIntegrityView, AdminIntegrityCandidate, AdminIntegrityCandidateView, integrityAuditIssueHref, integrityDirectIssueHref, IntegrityResultsPreview, summarizeIntegrityResults } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
-import { DiagnosticStatusResults, normalizeDiagnosticFilter } from "../.test-dist/apps/ops/src/routes/admin/DiagnosticStatusResults.js";
+import { DiagnosticStatusResults, normalizeDiagnosticFilter, isRetainedDiagnosticResult } from "../.test-dist/apps/ops/src/routes/admin/DiagnosticStatusResults.js";
 import { OpsLink } from "../.test-dist/apps/ops/src/components/shared/OpsLink.js";
 
 const h = (type, props, ...children) => React.createElement(type, props, ...children);
@@ -93,6 +93,18 @@ const securityResults = securityIds.map((id, i) => ({
   ...(i > 2 ? { label: "check " + id } : {}),
 }));
 
+
+test("MIG-0736 freshness identifies only retained receipts from the active read scope", () => {
+  const current = { status: "ok", data: { results: [] } };
+  const other = { status: "ok", data: { results: [] } };
+  for (const state of [current, other, { status: "loading" }, { status: "forbidden" }, { status: "unavailable" }]) {
+    for (const attempt of [null, { key: "other", receipt: current }, { key: "active", receipt: current },
+      { key: "active", receipt: { status: "unavailable" } }, { key: "active", receipt: { status: "forbidden" } }]) {
+      assert.equal(isRetainedDiagnosticResult(state, attempt, "active"),
+        state.status === "ok" && attempt !== null && attempt.key === "active" && attempt.receipt !== state);
+    }
+  }
+});
 
 test("U01 health checks no-store GET, default vs deep URL, and preserves abort signal", async () => {
   const calls = [];
@@ -1098,6 +1110,7 @@ test("MIG-0736 integrity explicit run and refresh discard obsolete receipts", as
       // A malformed 200 replaces the same-key pre-run receipt, unlike a transient 503.
       await finish(await refresh(), 503, {});
       assertMessage("status", "診断は実行されませんでした。");
+      assertMessage("alert", "最新状態を取得できませんでした。前回取得した結果を表示しています。再チェックしてください。");
       await finish(await refresh(), 200, { ran: true, results: [{ id: "private-integrity-marker" }] });
       assertMessage("alert", "診断結果を取得できませんでした。");
       assert.doesNotMatch(target.textContent, /診断は実行されませんでした/);
@@ -1588,6 +1601,7 @@ test("MIG-0736 Worker refresh rejects late receipts after authority loss", async
       // A transient failure retains the last successful same-key snapshot.
       await finish(await refresh(), 503, {});
       assert.ok(target.textContent.includes("recovered-worker"));
+      assert.match(target.textContent, /前回取得した結果を表示しています/);
       assert.equal(target.querySelectorAll("table").length, 3);
       // But a successful HTTP receipt whose DTO or JSON is invalid must clear
       // it. An older successful read cannot replace the rejected receipt.
@@ -1607,6 +1621,7 @@ test("MIG-0736 Worker refresh rejects late receipts after authority loss", async
         await finish(older, 200, { snapshot: snapshot(late), error: null });
         assertNoSnapshot("監視情報の取得に失敗しました。", prior, late);
         await show(await refresh(), "valid-worker-" + i);
+        assert.doesNotMatch(target.textContent, /前回取得した結果を表示しています/);
       }
       // Unmount aborts the outstanding request as well.
       const departing = await refresh();
@@ -1922,9 +1937,11 @@ test("MIG-0736 invalid successful receipt replaces old diagnosis and explicit sa
         // Real transient failures preserve the last successful same-key receipt.
         await finish(await retry(), response(503, {}));
         confirmHealthy("fresh-receipt-" + invalidReceipts.length);
+        assert.match(target.textContent, /前回取得した結果を表示しています/, path);
         const offline = await retry();
         await React.act(async () => offline.reject(new Error("offline")));
         confirmHealthy("fresh-receipt-" + invalidReceipts.length);
+        assert.match(target.textContent, /前回取得した結果を表示しています/, path);
         // A newer manual refresh wins over an obsolete malformed response.
         const obsolete = await retry();
         const current = await retry();
@@ -1932,10 +1949,11 @@ test("MIG-0736 invalid successful receipt replaces old diagnosis and explicit sa
         await finish(current, response(200, healthy("fresh-after-race")));
         await finish(obsolete, new Response("{", { status: 200 }));
         confirmHealthy("fresh-after-race");
+        assert.doesNotMatch(target.textContent, /前回取得した結果を表示しています/, path);
         // Denial clears the prior receipt and never offers the invalid-receipt retry.
         await finish(await retry(), new Response("{", { status: 403 }));
         assert.match(target.textContent, /閲覧権限がありません/, path);
-        assert.doesNotMatch(target.textContent, /fresh-after-race|WARN はありません|最新状態を再チェック/, path);
+        assert.doesNotMatch(target.textContent, /fresh-after-race|WARN はありません|最新状態を再チェック|前回取得した結果を表示しています/, path);
         assert.equal(target.querySelector("table"), null, path);
       } finally {
         await React.act(async () => root.unmount());
