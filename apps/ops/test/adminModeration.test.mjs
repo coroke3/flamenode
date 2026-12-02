@@ -318,7 +318,7 @@ test("MIG-0731 U03: SPA filter preserves GET semantics and strips unselected ove
 test("MIG-0731 U03: SA-044 rejects unsafe target IDs and redirect/opaque receipts before decoding", async () => {
   const body = { status: "resolved", video_status: "", private_note: "PRIVATE_NOTE_CANARY" };
   let calls = 0;
-  const invalid = createAdminModerationApi(async () => { calls++; return response(200, { ok: true }); });
+  const invalid = createAdminModerationApi(async () => { calls++; return resp(200, { ok: true }); });
   for (const id of ["", " ", ".", "..", "c\u0000x", "c\nx", "c\u007fx", "\uD800", "\uDC00", null, undefined, 1]) {
     assert.deepEqual(await invalid.resolveCase(id, body), { status: "unavailable" }, String(id));
   }
@@ -347,6 +347,9 @@ test("MIG-0731 U03: SA-044 rejects unsafe target IDs and redirect/opaque receipt
     assert.equal(calls, before + 1);
     assert.equal(reads, 0);
   }
+  const before = calls;
+  assert.deepEqual(await invalid.resolveCase("case/1", body), { status: "ok", data: { ok: true } });
+  assert.equal(calls, before + 1);
 });
 
 test("MIG-0731 U03 SEC: SA-044 HTTP authorization denial precedes body parsing", async () => {
