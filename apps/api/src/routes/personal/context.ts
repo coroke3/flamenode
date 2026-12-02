@@ -122,10 +122,19 @@ export function approvedXIdsOf(
 export const MAX_JSON_COLUMN_BYTES = 64 * 1024;
 export const MAX_REQUEST_HISTORY = 50;
 
+/** Bound the UTF-8 wire size, not the number of UTF-16 code units. */
+export function isJsonColumnWithinBytes(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > MAX_JSON_COLUMN_BYTES) return false;
+  // Every code unit encodes to at most three bytes (a surrogate pair uses four total).
+  // Only borderline strings need a native encode; the temporary buffer is bounded.
+  return value.length <= Math.floor(MAX_JSON_COLUMN_BYTES / 3) ||
+    new TextEncoder().encodeInto(value, new Uint8Array(MAX_JSON_COLUMN_BYTES)).read === value.length;
+}
+
 /** Parses a json_group_array / json_object column produced by D1; throws (-> 503) when it exceeds the bound. */
 export function parseJsonColumn<T>(value: unknown, fallback: T): T {
   if (value == null) return fallback;
-  if (typeof value !== "string" || value.length > MAX_JSON_COLUMN_BYTES) {
+  if (!isJsonColumnWithinBytes(value)) {
     throw new Error("json_column_invalid");
   }
   return JSON.parse(value) as T;

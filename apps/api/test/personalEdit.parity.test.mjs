@@ -971,6 +971,42 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("SEC-924 / U02e: shared UTF-8 parser preserves compact staff receipts and missing-video gate", async () => {
+    const { editStatementSql, parseDataRows } = await import("../src/routes/personal/edit/data.ts");
+    const old = sqlite.prepare("SELECT upcoming_editable_fields FROM system_settings WHERE id = 'default'").get();
+    assert.ok(old);
+    const set = sqlite.prepare("UPDATE system_settings SET upcoming_editable_fields = ? WHERE id = 'default'");
+    // Use the real edit projection over the migrated schema. The pol_sys arm
+    // is shared by edit/permissions/form; the compact staff receipt must
+    // survive the byte-limit change without changing the SQL or its binds.
+    const select = sqlite.prepare(editStatementSql("edit"));
+    const read = id => select.all({ "?1": id, "?2": JSON.stringify(["x_alice"]) });
+    const policy = rs => rs.find(row => row.k === "pol_sys");
+    try {
+      set.run("");
+      const baseline = read("ed-own1");
+      const base = policy(baseline);
+      assert.ok(base);
+      const overhead = Buffer.byteLength(base.j);
+      for (const delta of [-1, 0, 1]) {
+        const target = 64 * 1024 + delta;
+        const count = Math.floor((target - overhead) / 3);
+        set.run("界".repeat(count) + "x".repeat(target - overhead - count * 3));
+        const result = read("ed-own1");
+        const current = policy(result);
+        assert.equal(Buffer.byteLength(current.j), target);
+        assert.ok(current.j.length <= 64 * 1024, "distinguish bytes from UTF-16 length");
+        assert.deepEqual(result.filter(row => row.k === "staff" || row.k === "staff_meta"),
+          baseline.filter(row => row.k === "staff" || row.k === "staff_meta"));
+        if (delta > 0) assert.throws(() => parseDataRows(result, 700), /json_column_invalid/);
+        else assert.deepEqual(parseDataRows(result, 700).get("pol_sys"), [JSON.parse(current.j)]);
+        assert.equal(policy(read("no-such-video")), undefined, "unrelated settings must not mask the 404");
+      }
+    } finally {
+      set.run(old.upcoming_editable_fields);
+    }
+  });
+
   test("U02b form-options projects only access-critical video columns", async () => {
     const baseline = await call(formUrl("ed-own1"), "tok-alice");
     assert.equal(baseline.status, 200);
