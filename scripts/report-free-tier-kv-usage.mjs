@@ -181,10 +181,20 @@ export function buildKvUsageReport({ date, operationsRows, storageRows }) {
     namespacesWithReportedStorage: namespaces.length,
     namespaces,
   };
+  // Reported storage namespaces are a lower bound: empty namespaces may
+  // be absent from analytics, but a lower bound already above the limit is
+  // sufficient to flag a potential account-level quota breach.
+  const reportedNamespaceCount = namespaces.length;
+  const namespaceCountOverLimit =
+    reportedNamespaceCount > KV_FREE_TIER_LIMITS.namespacesPerAccount;
+  const namespaceCountStatus = namespaceCountOverLimit
+    ? "POTENTIAL_OVER_LIMIT"
+    : "NOT_VERIFIED";
   const comparisons = [
     ...Object.values(operations).map((item) => item.observedStatus),
     storage.account.observedStatus,
     ...namespaces.map((item) => item.observedStatus),
+    ...(namespaceCountOverLimit ? [namespaceCountStatus] : []),
   ];
 
   return {
@@ -215,8 +225,11 @@ export function buildKvUsageReport({ date, operationsRows, storageRows }) {
         },
         namespacesPerAccount: {
           limit: KV_FREE_TIER_LIMITS.namespacesPerAccount,
-          status: "NOT_VERIFIED",
-          reason: "Storage analytics cannot prove the count of empty namespaces.",
+          status: namespaceCountStatus,
+          observedMinimumCount: reportedNamespaceCount,
+          reason: namespaceCountOverLimit
+            ? "Reported namespace rows alone exceed the limit; the actual count may be higher."
+            : "Storage analytics may omit empty namespaces, so the reported count is only a lower bound.",
         },
       },
     },

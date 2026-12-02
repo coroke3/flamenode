@@ -87,7 +87,7 @@ binding 名・consumer 設定は tracked `wrangler.toml` / `workers/*/wrangler.t
 - 環境変数: `CLOUDFLARE_ACCOUNT_ID` と `CLOUDFLARE_API_TOKEN`。tokenは対象Accountに限定し、`Account Analytics: Read` のみを付与する。trusted shell / secret managerから注入し、repository・GitHub Actions secrets・CLI引数・ログへ保存しない。
 - GraphQLの `kvOperationsAdaptiveGroups` と `kvStorageAdaptiveGroups` だけを照会する。KV binding / REST APIでのread/write/delete/list、namespace・binding・route変更は行わない。
 - 出力の `adaptiveEstimate` / `adaptiveMaxBytes` は観測推定値。`observedStatus` は潜在的な超過を示すだけで、下回ってもPASSではない。欠損dataset/action row、未知action、malformed response、GraphQL/API errorはすべて `NOT_VERIFIED`。
-- same-key 1 write/sec、1 Worker invocation 1,000 operations、empty namespaceを含むnamespace総数は、このaccount/day datasetでは検証できず `NOT_VERIFIED` のまま。write件数はdistinct key数ではないため、日次write比較も推定の警告に限る。
+- same-key 1 write/sec と 1 Worker invocation 1,000 operations は、このaccount/day datasetでは検証できず `NOT_VERIFIED` のまま。namespace数は報告されたstorage行だけを下限として扱い、1,000件を超えれば `POTENTIAL_OVER_LIMIT`、1,000件以下でも空namespaceが省略され得るため `NOT_VERIFIED`。write件数はdistinct key数ではないため、日次write比較も推定の警告に限る。
 - 別途ownerが同じUTC日についてWorkers KV DashboardのMetricsとusage/billing viewを照合し、差異・画面値・確認時刻を記録する。analyticsだけでbudget gateをPASSにせず、`operation_mode` やCostGuardを自動変更しない。
 
 job lockはD1の`worker_leases`、queue/outboxの取得はlease tokenと期限を使う。各Cronは固定上限、最大retry、dead-letterを守る。副作用endpointはPOST・Bearer・`WORKER_ADMIN_TOKEN`が揃わない限り拒否し、`/health`は副作用を持たない。

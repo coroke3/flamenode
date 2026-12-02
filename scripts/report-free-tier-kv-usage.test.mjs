@@ -123,6 +123,34 @@ test("adaptive observations above documented limits are flagged but remain NOT_V
   assert.equal(report.analytics.storage.namespaces[0].observedStatus, "POTENTIAL_OVER_LIMIT");
 });
 
+test("namespace lower bound warns above 1000 but stays unverified at or below the limit", () => {
+  const makeStorage = (count) => Array.from({ length: count }, (_, index) => ({
+    dimensions: { date: DATE, namespaceId: `ns-${index}` },
+    max: { byteCount: 0, keyCount: 0 },
+  }));
+
+  const atLimit = buildKvUsageReport({
+    date: DATE,
+    operationsRows: operations(),
+    storageRows: makeStorage(1_000),
+  });
+  assert.equal(atLimit.status, "NOT_VERIFIED");
+  assert.equal(atLimit.analytics.unverifiedLimits.namespacesPerAccount.status, "NOT_VERIFIED");
+  assert.equal(atLimit.analytics.unverifiedLimits.namespacesPerAccount.observedMinimumCount, 1_000);
+  assert.equal(atLimit.observedStatus, "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS");
+
+  const overLimit = buildKvUsageReport({
+    date: DATE,
+    operationsRows: operations(),
+    storageRows: makeStorage(1_001),
+  });
+  assert.equal(overLimit.status, "NOT_VERIFIED");
+  assert.equal(overLimit.analytics.unverifiedLimits.namespacesPerAccount.status, "POTENTIAL_OVER_LIMIT");
+  assert.equal(overLimit.analytics.unverifiedLimits.namespacesPerAccount.observedMinimumCount, 1_001);
+  assert.match(overLimit.analytics.unverifiedLimits.namespacesPerAccount.reason, /alone exceed the limit/);
+  assert.equal(overLimit.observedStatus, "POTENTIAL_OVER_LIMIT");
+});
+
 test("completed-day selection uses UTC and rejects the current UTC day", () => {
   assert.equal(getPreviousUtcDate(new Date("2026-12-03T00:10:00.000Z")), "2026-12-02");
   assert.deepEqual(validateCompletedUtcDate(DATE, new Date("2026-12-03T00:10:00.000Z")), { valid: true });
