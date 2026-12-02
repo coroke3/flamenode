@@ -49,7 +49,7 @@ export function isRetainedDiagnosticResult<T>(
   key: string,
 ): boolean {
   return data.status === "ok" && attempt !== null && attempt.key === key &&
-    attempt.receipt !== data;
+    attempt.receipt.status === "unavailable";
 }
 
 export function useDiagnosticResult<T>(load: OpsLoader<T>, key: string, refreshKey = 0) {

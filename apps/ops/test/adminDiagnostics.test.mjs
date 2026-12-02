@@ -101,7 +101,7 @@ test("MIG-0736 freshness identifies only retained receipts from the active read 
     for (const attempt of [null, { key: "other", receipt: current }, { key: "active", receipt: current },
       { key: "active", receipt: { status: "unavailable" } }, { key: "active", receipt: { status: "forbidden" } }]) {
       assert.equal(isRetainedDiagnosticResult(state, attempt, "active"),
-        state.status === "ok" && attempt !== null && attempt.key === "active" && attempt.receipt !== state);
+        state.status === "ok" && attempt !== null && attempt.key === "active" && attempt.receipt.status === "unavailable");
     }
   }
 });
@@ -1881,7 +1881,11 @@ test("MIG-0736 invalid successful receipt replaces old diagnosis and explicit sa
         await React.act(async () => root.render(h(MemoryRouter, { initialEntries: [path] }, h(Component, { fetchFn }))));
         assert.equal(pending.length, 1, path);
         assert.equal(pending[0].url, endpoint);
-        await finish(pending[0], response(200, healthy("fresh-receipt-0")));
+        await finish(pending[0], response(503, {}));
+        assert.match(target.textContent, /診断結果を取得できませんでした/, path);
+        assert.equal(target.querySelector("table"), null, path);
+        assert.doesNotMatch(target.textContent, /前回取得した結果を表示しています/, path);
+        await finish(await retry(), response(200, healthy("fresh-receipt-0")));
         confirmHealthy("fresh-receipt-0");
         const invalidReceipts = [
           () => response(200, { status: "all", ran: true, error: null }),
@@ -1947,7 +1951,7 @@ test("MIG-0736 invalid successful receipt replaces old diagnosis and explicit sa
         const current = await retry();
         assert.equal(obsolete.init.signal.aborted, true);
         await finish(current, response(200, healthy("fresh-after-race")));
-        await finish(obsolete, new Response("{", { status: 200 }));
+        await finish(obsolete, response(503, {}));
         confirmHealthy("fresh-after-race");
         assert.doesNotMatch(target.textContent, /前回取得した結果を表示しています/, path);
         // Denial clears the prior receipt and never offers the invalid-receipt retry.
