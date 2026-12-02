@@ -692,82 +692,136 @@ export function buildStagedAuditListComposedSql(where: string): string {
     "hex composed after diff",
   );
 
-  let operatorSql = STAGED_AUDIT_OPERATOR_SQL;
-  operatorSql = replaceOnce(
-    operatorSql,
-    "CAST(j.key AS INTEGER) + 1 AS seq, j.value AS id",
-    "CAST(j.key AS INTEGER) + 1 AS seq, j.value AS id_hex",
-    "operator selected id",
-  );
-  operatorSql = replaceOnce(
-    operatorSql,
-    "SELECT seq, id, CASE WHEN typeof(id) = 'text' AND length(CAST(id AS BLOB)) > 0\n" +
-      "    AND instr(CAST(id AS BLOB), X'00') = 0\n" +
-      "    AND 512 + 6 * length(CAST(id AS BLOB)) <= 4096\n" +
-      "    THEN 512 + 6 * length(CAST(id AS BLOB)) ELSE 4097 END AS iw\n" +
-      "  FROM selected",
-    "SELECT seq, id_hex, CASE WHEN typeof(id_hex) = 'text' AND length(id_hex) > 0 AND length(id_hex) % 2 = 0\n" +
-      "    AND id_hex NOT GLOB '*[^0-9A-Fa-f]*'\n" +
-      "    AND 1024 + 3 * length(id_hex) <= 4096\n" +
-      "    THEN 1024 + 3 * length(id_hex) ELSE 4097 END AS iw\n" +
-      "  FROM selected",
-    "operator hex identity budget",
-  );
-  operatorSql = replaceOnce(
-    operatorSql,
-    "SELECT seq, id, iw FROM ranked",
-    "SELECT seq, id_hex, iw FROM ranked",
-    "operator prefix",
-  );
-  operatorSql = replaceOnce(
-    operatorSql,
-    "SELECT p.seq, p.id, p.iw, u.rowid AS urid,",
-    "SELECT p.seq, p.id_hex, p.iw, u.rowid AS urid,",
-    "operator probe",
-  );
-  operatorSql = replaceOnce(
-    operatorSql,
-    "FROM prefix p LEFT JOIN \"user\" u ON u.id = p.id",
-    "FROM prefix p LEFT JOIN \"user\" u ON hex(CAST(u.id AS BLOB)) = p.id_hex",
-    "operator exact id join",
-  );
-  operatorSql = replaceOnce(
-    operatorSql,
-    "SELECT p.seq, p.id, p.iw, p.urid, x.rowid AS xrid,",
-    "SELECT p.seq, p.id_hex, p.iw, p.urid, x.rowid AS xrid,",
-    "operator classify",
-  );
-  operatorSql = replaceOnce(
-    operatorSql,
-    "cumulative > 15872",
-    "cumulative > 15360",
-    "operator identity prefix budget",
-  );
-  operatorSql = replaceOnce(
-    operatorSql,
-    "cumulative_metadata + (SELECT coalesce(sum(iw), 0) FROM prefix) <= 15872",
-    "cumulative_metadata + (SELECT coalesce(sum(iw), 0) FROM prefix) <= 15360",
-    "operator combined prefix budget",
-  );
-  operatorSql = replaceOnce(
-    operatorSql,
-    "512 + (SELECT coalesce(sum(iw + CASE WHEN ok = 1 THEN mw ELSE 0 END), 0) FROM admitted) AS transfer_weight_total",
-    "1024 + (SELECT coalesce(sum(iw + CASE WHEN ok = 1 THEN mw ELSE 0 END), 0) FROM admitted) AS transfer_weight_total",
-    "operator header allowance",
-  );
-  operatorSql = replaceOnce(
-    operatorSql,
-    "SELECT 1, a.seq, a.id, CASE WHEN a.state = 'known' AND a.ok = 0 THEN 'unavailable' ELSE a.state END,",
-    "SELECT 1, a.seq, a.id_hex, CASE WHEN a.state = 'known' AND a.ok = 0 THEN 'unavailable' ELSE a.state END,",
-    "operator output id",
-  );
-  const operatorParsed = splitStagedSqlWith(operatorSql, "operator");
-  const input = operatorParsed.ctes.find(cte => cte.name === "input");
-  if (!input) throw new Error("staged audit operator input CTE missing");
-  input.body = "SELECT ids FROM operator_json_input";
-  const operator = renameStagedSqlCtes(operatorParsed, "operator_");
-  const flattenedOperatorSql = operator.ctes.map(cte => cte.body).join("\n") + "\n" + operator.select;
-  if (flattenedOperatorSql.includes("?")) throw new Error("composed operator SQL must not add a bind");
+  // Build operator profiles directly from the admitted audit prefix. The
+  // standalone JSON-input pipeline adds nested json_each/aggregate subqueries
+  // that exceed SQLite's depth limit when composed with metadata and diff.
+  const operatorCtes = [
+    [
+      "operator_ids AS MATERIALIZED (",
+      "  SELECT id_hex, min(seq) AS first_seq",
+      "  FROM (",
+      "    SELECT hex(CAST(a.actor_user_id AS BLOB)) AS id_hex, p.seq",
+      "    FROM metadata_prefix p CROSS JOIN audit_logs a ON a.rowid = p.rid",
+      "  ) AS actor_rows",
+      "  GROUP BY id_hex ORDER BY first_seq LIMIT 101",
+      ")",
+    ].join("\n"),
+    [
+      "operator_selected AS MATERIALIZED (",
+      "  SELECT id_hex, row_number() OVER (ORDER BY first_seq) AS seq",
+      "  FROM operator_ids ORDER BY first_seq LIMIT 100",
+      ")",
+    ].join("\n"),
+    [
+      "operator_identity AS MATERIALIZED (",
+      "  SELECT id_hex, seq,",
+      "    CASE WHEN typeof(id_hex) = 'text' AND length(id_hex) > 0 AND length(id_hex) % 2 = 0",
+      "      AND id_hex NOT GLOB '*[^0-9A-Fa-f]*' AND 1024 + 3 * length(id_hex) <= 4096",
+      "      THEN 1024 + 3 * length(id_hex) ELSE 4097 END AS iw,",
+      "    sum(CASE WHEN typeof(id_hex) = 'text' AND length(id_hex) > 0 AND length(id_hex) % 2 = 0",
+      "      AND id_hex NOT GLOB '*[^0-9A-Fa-f]*' AND 1024 + 3 * length(id_hex) <= 4096",
+      "      THEN 1024 + 3 * length(id_hex) ELSE 4097 END)",
+      "      OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) AS cumulative",
+      "  FROM operator_selected",
+      ")",
+    ].join("\n"),
+    [
+      "operator_prefix AS MATERIALIZED (",
+      "  SELECT *, sum(iw) OVER () AS total_iw",
+      "  FROM operator_identity",
+      "  WHERE seq < coalesce((",
+      "    SELECT min(seq) FROM operator_identity WHERE iw > 4096 OR cumulative > 15360",
+      "  ), 101)",
+      ")",
+    ].join("\n"),
+    [
+      "operator_probed AS MATERIALIZED (",
+      "  SELECT p.seq, p.id_hex, p.iw, p.total_iw,",
+      "    u.rowid AS user_rowid, u.name AS user_name, u.active_x_user_id,",
+      "    CASE WHEN typeof(u.active_x_user_id) = 'text'",
+      "        AND length(CAST(u.active_x_user_id AS BLOB)) <= 4096",
+      "        AND instr(CAST(u.active_x_user_id AS BLOB), X'00') = 0",
+      "      THEN (SELECT count(*) FROM (",
+      "        SELECT x2.rowid FROM x_users x2",
+      "        WHERE lower(x2.id) = lower(u.active_x_user_id) LIMIT 2",
+      "      )) ELSE 0 END AS match_count,",
+      "    CASE WHEN typeof(u.active_x_user_id) = 'text'",
+      "        AND length(CAST(u.active_x_user_id AS BLOB)) <= 4096",
+      "        AND instr(CAST(u.active_x_user_id AS BLOB), X'00') = 0",
+      "      THEN (SELECT x2.rowid FROM x_users x2",
+      "        WHERE lower(x2.id) = lower(u.active_x_user_id) LIMIT 1)",
+      "      ELSE NULL END AS x_rowid",
+      "  FROM operator_prefix p",
+      "  LEFT JOIN \"user\" u ON hex(CAST(u.id AS BLOB)) = p.id_hex",
+      ")",
+    ].join("\n"),
+    [
+      "operator_profiles AS MATERIALIZED (",
+      "  SELECT p.seq, p.id_hex, p.iw, p.total_iw,",
+      "    CASE WHEN p.user_rowid IS NULL THEN 'missing_user'",
+      "      WHEN p.active_x_user_id IS NOT NULL AND NOT (",
+      "        typeof(p.active_x_user_id) = 'text'",
+      "        AND length(CAST(p.active_x_user_id AS BLOB)) <= 4096",
+      "        AND instr(CAST(p.active_x_user_id AS BLOB), X'00') = 0",
+      "      ) THEN 'unavailable'",
+      "      WHEN p.match_count >= 2 THEN 'ambiguous'",
+      "      WHEN (p.user_name IS NULL OR (typeof(p.user_name) = 'text'",
+      "        AND instr(CAST(p.user_name AS BLOB), X'00') = 0))",
+      "        AND (x.rowid IS NULL OR (typeof(x.id) = 'text'",
+      "          AND length(CAST(x.id AS BLOB)) <= 4096",
+      "          AND instr(CAST(x.id AS BLOB), X'00') = 0",
+      "          AND typeof(x.x_name) = 'text'",
+      "          AND instr(CAST(x.x_name AS BLOB), X'00') = 0))",
+      "        THEN 'known' ELSE 'unavailable' END AS state,",
+      "    64 + 6 * (coalesce(length(CAST(p.user_name AS BLOB)), 0)",
+      "      + coalesce(length(CAST(p.active_x_user_id AS BLOB)), 0)",
+      "      + coalesce(length(CAST(x.x_name AS BLOB)), 0)) AS mw,",
+      "    p.user_name AS name, p.active_x_user_id, x.x_name",
+      "  FROM operator_probed p LEFT JOIN x_users x ON x.rowid = p.x_rowid",
+      ")",
+    ].join("\n"),
+    [
+      "operator_budgeted AS MATERIALIZED (",
+      "  SELECT *, sum(CASE WHEN state = 'known' AND iw + mw <= 4096 THEN mw ELSE 0 END)",
+      "    OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) AS cumulative_metadata",
+      "  FROM operator_profiles",
+      ")",
+    ].join("\n"),
+    [
+      "operator_admitted AS MATERIALIZED (",
+      "  SELECT *, CASE WHEN state = 'known' AND iw + mw <= 4096",
+      "      AND cumulative_metadata + total_iw <= 15360 THEN 1 ELSE 0 END AS ok",
+      "  FROM operator_budgeted",
+      ")",
+    ].join("\n"),
+  ];
+  const operatorRows = [
+    "operator_rows AS MATERIALIZED (",
+    "  SELECT 0 AS kind, 0 AS seq, NULL AS id, NULL AS state,",
+    "    NULL AS name_hex, NULL AS active_x_user_id_hex, NULL AS x_name_hex,",
+    "    CASE WHEN (SELECT count(*) FROM operator_ids) > 100 THEN 100",
+    "      ELSE (SELECT count(*) FROM operator_ids) END AS selected_count,",
+    "    (SELECT count(*) FROM operator_prefix) AS returned_count,",
+    "    CASE WHEN (SELECT count(*) FROM operator_ids) > 100 THEN 1 ELSE 0 END AS input_overflow,",
+    "    CASE WHEN (SELECT count(*) FROM operator_ids) > 100 OR",
+    "      (CASE WHEN (SELECT count(*) FROM operator_ids) > 100 THEN 100",
+    "        ELSE (SELECT count(*) FROM operator_ids) END) >",
+    "      (SELECT count(*) FROM operator_prefix) THEN 1 ELSE 0 END AS truncated,",
+    "    1024 + (SELECT coalesce(sum(iw + CASE WHEN ok = 1 THEN mw ELSE 0 END), 0)",
+    "      FROM operator_admitted) AS transfer_weight_total",
+    "  UNION ALL",
+    "  SELECT 1, a.seq, a.id_hex,",
+    "    CASE WHEN a.state = 'known' AND a.ok = 0 THEN 'unavailable' ELSE a.state END,",
+    "    CASE WHEN a.ok = 1 AND a.name IS NOT NULL THEN hex(CAST(a.name AS BLOB)) END,",
+    "    CASE WHEN a.ok = 1 AND a.active_x_user_id IS NOT NULL THEN hex(CAST(a.active_x_user_id AS BLOB)) END,",
+    "    CASE WHEN a.ok = 1 AND a.x_name IS NOT NULL THEN hex(CAST(a.x_name AS BLOB)) END,",
+    "    NULL, NULL, NULL, NULL, NULL",
+    "  FROM operator_admitted a",
+    ")",
+  ].join("\n");
+  if ((operatorCtes.join("\n") + "\n" + operatorRows).includes("?")) {
+    throw new Error("composed operator SQL must not add a bind");
+  }
 
   const headerFields = [
     "selected_count", "identity_cutoff", "first_identity_unavailable", "metadata_truncated",
@@ -917,9 +971,8 @@ export function buildStagedAuditListComposedSql(where: string): string {
     renderStagedSqlCte({ name: "metadata", body: metadata.select }),
     ...diff.ctes.map(renderStagedSqlCte),
     renderStagedSqlCte({ name: "diff", body: diff.select }),
-    operatorJsonInput,
-    ...operator.ctes.map(renderStagedSqlCte),
-    renderStagedSqlCte({ name: "operator_rows", body: operator.select }),
+    ...operatorCtes,
+    operatorRows,
     diffTotals,
     operatorSource,
     header,

@@ -1413,6 +1413,10 @@ if (runUnderRootTsx(import.meta.url)) {
         "the composed diff CTE carries only its join identity and bounded hex pair");
       assert.doesNotMatch(sql, /actor_snapshot_json,\s*reason,\s*context|restore_unavailable_message,\s*payload_size_bytes/,
         "the diff intermediate must not materialize unrelated verbose audit columns");
+      assert.match(sql, /operator_profiles AS MATERIALIZED/,
+        "operator profiles use the shallow direct-prefix pipeline");
+      assert.doesNotMatch(sql, /operator_json_input/,
+        "the composed statement does not nest the standalone JSON operator pipeline");
       const query = db.prepare(sql);
       const rows = query.all("composed", 100);
       const header = rows[0];
