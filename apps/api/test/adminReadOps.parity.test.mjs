@@ -1915,6 +1915,42 @@ if (runUnderRootTsx(import.meta.url)) {
           h.metadata_transfer_weight_total = 16 * 1024 + 1;
         },
       ];
+      // Metadata header sums must agree with the raw admitted rows.
+      // Keep valid SQL truncation distinct from contradictory provider data.
+      rejectedReceipts.push(
+        copied => {
+          copied[0].identity_weight_total++;
+          copied[0].metadata_transfer_weight_total++;
+          copied[0].transfer_weight_total++;
+        },
+        copied => {
+          copied[0].metadata_weight_total++;
+          copied[0].metadata_transfer_weight_total++;
+          copied[0].transfer_weight_total++;
+        },
+        copied => { copied[1].identity_weight++; },
+        copied => { copied[1].identity_weight = 4097; },
+        copied => { copied[1].identity_weight = 1023; },
+        copied => { delete copied[1].identity_weight; },
+        copied => { copied[1].metadata_weight = "148"; },
+        copied => { copied[1].metadata_weight = 63; },
+        copied => { copied[1].metadata_weight = 8193; },
+        copied => { copied[1].details_unavailable = 1; },
+        copied => { copied[1].details_unavailable = 2; },
+        copied => { delete copied[1].details_unavailable; },
+        copied => { copied[1].reason = 42; },
+        copied => { delete copied[1].context; },
+        copied => {
+          const h = copied[0], row = copied[1];
+          h.metadata_weight_total -= row.metadata_weight;
+          h.metadata_transfer_weight_total -= row.metadata_weight;
+          h.transfer_weight_total -= row.metadata_weight;
+          row.metadata_weight = 8193;
+          row.details_unavailable = 1;
+          // The metadata fields should have been masked by SQL.
+          row.reason = "unexpected visible data";
+        },
+      );
       // Header arithmetic alone is not sufficient: the reported diff
       // component must equal the actual admitted raw ASCII-hex pairs.
       rejectedReceipts.push(
@@ -1940,6 +1976,23 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.deepEqual(rejected.rows, []);
         assert.deepEqual(rejected.operators, []);
       }
+
+      // An individually oversized metadata row legitimately consumes no
+      // metadata reservation; its identity and independent diff remain.
+      const masked = mutateReceipt(copied => {
+        const h = copied[0], row = copied[1];
+        h.metadata_weight_total -= row.metadata_weight;
+        h.metadata_transfer_weight_total -= row.metadata_weight;
+        h.transfer_weight_total -= row.metadata_weight;
+        row.metadata_weight = 8193;
+        row.details_unavailable = 1;
+        for (const field of ["changed_keys_json", "reason", "context",
+          "restore_unavailable_reason_code", "restore_unavailable_message"]) row[field] = null;
+      });
+      assert.equal(masked.status, "available");
+      assert.equal(masked.rows[0].details_unavailable, 1);
+      assert.equal(masked.rows[0].changed_keys_json, null);
+      assert.equal(masked.rows[1].details_unavailable, 0);
 
       // Even malformed UTF-8 is a well-formed raw hex receipt. Preserve its
       // bytes and leave the summary unavailable rather than changing list admission.

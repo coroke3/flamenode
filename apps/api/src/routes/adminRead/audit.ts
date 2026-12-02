@@ -683,6 +683,46 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
       firstIdentityUnavailable !== Number(expectedCutoff === 1) ||
       metadataTruncated !== Number(expectedCutoff !== null)) return unavailable(header);
 
+  // Reconcile the SQL's metadata reservation against the returned prefix.
+  // Refused metadata can carry a weight above the row cap; it contributes
+  // zero to the cumulative eligible weight and must have masked fields.
+  // Do not re-encode provider TEXT to infer its original SQLite byte count.
+  let receivedIdentityWeight = 0;
+  let receivedMetadataWeight = 0;
+  let eligibleMetadataWeight = 0;
+  for (const row of auditRows) {
+    const identity = readStagedAuditComposedValue(row, "identity_weight");
+    const metadata = readStagedAuditComposedValue(row, "metadata_weight");
+    const detailsUnavailable = readStagedAuditComposedValue(row, "details_unavailable");
+    if (!safeCount(identity) ||
+        identity < STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD ||
+        identity > STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT ||
+        !safeCount(metadata) || metadata < 64 || !flag(detailsUnavailable)) {
+      return unavailable(header);
+    }
+    receivedIdentityWeight += identity;
+    if (receivedIdentityWeight > identityWeight) return unavailable(header);
+    const eligible = metadata <= STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT;
+    if (eligible) eligibleMetadataWeight += metadata;
+    const admitted = eligible &&
+      identityWeight + eligibleMetadataWeight <= STAGED_AUDIT_METADATA_ROW_BUDGET;
+    if (detailsUnavailable !== Number(!admitted)) return unavailable(header);
+    for (const field of [
+      "changed_keys_json", "reason", "context",
+      "restore_unavailable_reason_code", "restore_unavailable_message",
+    ]) {
+      const value = readStagedAuditComposedValue(row, field);
+      if (value !== null && (!admitted || typeof value !== "string")) return unavailable(header);
+    }
+    if (admitted) {
+      receivedMetadataWeight += metadata;
+      if (receivedMetadataWeight > metadataWeight) return unavailable(header);
+    }
+  }
+  if (receivedIdentityWeight !== identityWeight || receivedMetadataWeight !== metadataWeight) {
+    return unavailable(header);
+  }
+
   // The composed diff CTE is restricted to the same admitted prefix. Its
   // reservation is exactly 128 + 3 times the ASCII-hex length per admitted
   // row, including an admitted pair of SQL NULLs. Reject contradictory raw
