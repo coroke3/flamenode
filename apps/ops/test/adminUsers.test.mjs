@@ -150,6 +150,41 @@ test("MIG-0731 U01: list receipts match the exact Hono view, search and page cap
   assert.deepEqual(await read({ ...fixture, xUsers: [x] }, { q: "test" }), { status: "unavailable" });
 });
 
+test("MIG-0731 U01: list rejects incomplete pages and contradictory degraded receipts", async () => {
+  const read = (body, query) => createAdminUsersApi(async () => response(200, body)).getUsers(query);
+  const xRow = { id: "x", x_name: "X", icon_url: null, approval_status: "approved",
+    primary_auth_user_id: null, primary_auth_user_name: null,
+    linked_auth_user_count: 2, active_holder_count: 1 };
+  for (const view of ["discord", "xid"]) {
+    const payload = (page, total, count, degraded = false) => ({
+      ...fixture, view, q: "", degraded, paging: { page, pageSize: 50, total },
+      users: view === "discord" ? Array.from({ length: count }, (_, i) =>
+        ({ ...fixture.users[0], id: "u-" + i })) : [],
+      xUsers: view === "xid" ? Array.from({ length: count }, (_, i) =>
+        ({ ...xRow, id: "x-" + i })) : [],
+    });
+    for (const [page, total, count] of [[1, 0, 0], [1, 1, 1], [1, 50, 50],
+      [1, 51, 50], [2, 51, 1], [2, 50, 0], [100, 3, 0]]) {
+      assert.equal((await read(payload(page, total, count), { view, page: String(page) })).status, "ok");
+      if (count > 0) assert.deepEqual(await read(payload(page, total, count - 1),
+        { view, page: String(page) }), { status: "unavailable" });
+    }
+    assert.equal((await read(payload(3, 0, 0, true), { view, page: "3" })).status, "ok");
+    for (const bad of [payload(1, 1, 1, true), payload(2, 1, 0, true),
+      { ...payload(1, 0, 0, true), permissionSettings: {
+        ...fixture.permissionSettings, default_editable_fields: "title",
+      } }]) {
+      assert.deepEqual(await read(bad, { view, page: String(bad.paging.page) }), { status: "unavailable" });
+    }
+  }
+  const permissions = { ...fixture, view: "permissions", q: "", users: [],
+    paging: { page: 1, pageSize: 50, total: 0 }, degraded: true };
+  assert.equal((await read(permissions, { view: "permissions" })).status, "ok");
+  assert.deepEqual(await read({ ...permissions, permissionSettings: {
+    ...permissions.permissionSettings, upcoming_editable_fields: "title",
+  } }, { view: "permissions" }), { status: "unavailable" });
+});
+
 test("MIG-0731 U01: permissions preserve repeated checkbox keys as JSON arrays", () => {
   assert.deepEqual(permissionsPayload(new Set(["members", "title"]), new Set(["chapters"])), {
     default_editable_fields: ["title", "members"],

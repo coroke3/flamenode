@@ -66,9 +66,16 @@ function validUserList(data: AdminUsersResponse, query: UsersQuery): boolean {
       view !== "xid" && data.xUsers.length !== 0 ||
       view === "permissions" && data.paging.total !== 0) return false;
   const rows = view === "discord" ? data.users : data.xUsers;
-  if (rows.length > USER_PAGE_SIZE ||
-      rows.length > Math.max(0, data.paging.total - (page - 1) * USER_PAGE_SIZE) ||
+  // The Hono COUNT and page rows use the same predicate in one statement.
+  // A short in-range page is as contradictory as an oversized one. Legitimate
+  // out-of-range pages and the explicit empty degraded receipt remain valid.
+  const expected = Math.min(USER_PAGE_SIZE,
+    Math.max(0, data.paging.total - (page - 1) * USER_PAGE_SIZE));
+  if (rows.length !== expected ||
       rows.some(row => !row.id) || new Set(rows.map(row => row.id)).size !== rows.length) return false;
+  if (data.degraded && (data.paging.total !== 0 ||
+      data.permissionSettings.default_editable_fields !== null ||
+      data.permissionSettings.upcoming_editable_fields !== null)) return false;
   return data.xUsers.every(row => Number.isSafeInteger(row.linked_auth_user_count) &&
     Number.isSafeInteger(row.active_holder_count) && row.linked_auth_user_count >= 0 &&
     row.active_holder_count >= 0 && row.active_holder_count <= row.linked_auth_user_count);
