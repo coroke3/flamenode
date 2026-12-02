@@ -1744,6 +1744,37 @@ test("MIG-0736 diagnostic transport refuses unexpected 2xx, redirected and non-J
   }
 });
 
+test("MIG-0736 U01/U02a security and worker reads reject catalog fields before schema projection", async () => {
+  const cases = [
+    [(fn, signal) => getAdminSecurity(fn, true, signal), "/api/admin-read/ops/security?run=1",
+      { status: "all", ran: true, results: securityResults, error: null }],
+    [(fn, signal) => getAdminWorkers(fn, signal), "/api/admin-read/ops/workers",
+      { snapshot: workerMonitoringFixture(), error: null }],
+  ];
+  const invalid = { status: "ok", data: { diagnosticError: "invalid_receipt" } };
+  for (const [read, path, dto] of cases) {
+    const controller = new AbortController();
+    for (const checkIds of [null, false, "", 0, {}, [], deepIds, ["unknown"], [...deepIds, deepIds[0]]]) {
+      let calls = 0;
+      const result = await read(async (input, init) => {
+        calls++;
+        assert.equal(input, path);
+        assert.equal(init.signal, controller.signal);
+        assert.equal(init.method, "GET");
+        assert.equal(init.redirect, "manual");
+        assert.equal(init.cache, "no-store");
+        return response(200, { ...dto, checkIds });
+      }, controller.signal);
+      assert.deepEqual(result, invalid);
+      assert.equal(calls, 1);
+    }
+    const valid = await read(async () => response(200, dto));
+    assert.equal(valid.status, "ok");
+    assert.equal(valid.data.diagnosticError, undefined);
+    assert.deepEqual(await read(async () => response(403, {})), { status: "forbidden" });
+  }
+});
+
 test("MIG-0736 invalid successful diagnostic receipt is distinct from transient transport failure", async () => {
   for (const read of [
     (fn, signal) => getAdminHealth(fn, false, signal),

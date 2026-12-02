@@ -148,7 +148,7 @@ export function getAdminSecurity(
   return validatedDiagnosticRead(
     fetchFn,
     "/api/admin-read/ops/security?run=1",
-    unfilteredDiagnosticSchema(AdminSecurityResponseSchema),
+    selectedDiagnosticSchema(unfilteredDiagnosticSchema(AdminSecurityResponseSchema)),
     signal,
   );
 }
@@ -160,7 +160,8 @@ export function getAdminWorkers(
 ): Promise<OpsResult<DiagnosticReceipt<AdminWorkersResponse>>> {
   // An invalid successful receipt must replace stale monitoring data rather
   // than be retained as a transient transport failure by useApiResult.
-  return validatedDiagnosticRead(fetchFn, "/api/admin-read/ops/workers", AdminWorkersResponseSchema, signal);
+  return validatedDiagnosticRead(fetchFn, "/api/admin-read/ops/workers",
+    selectedDiagnosticSchema(AdminWorkersResponseSchema), signal);
 }
 
 /** U02c: never run whole-table integrity scans without explicit run=1.
@@ -266,9 +267,9 @@ function isConsistentHealthResult({ id, status, count, samples }: AdminHealthRes
   }
 }
 
-// The catalog and the selected-check response are distinct protocol stages.
-// Check the raw JSON before schema parsing: main's health schema strips
-// unknown keys, and a future integrity schema accepts an optional catalog.
+// A catalog is valid only on the explicitly supported health/integrity
+// catalog reads, never on a selected check or the direct security/worker reads.
+// Check the raw JSON before schema parsing: schemas can strip unknown keys.
 function selectedDiagnosticSchema<T>(
   schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } },
 ) {
