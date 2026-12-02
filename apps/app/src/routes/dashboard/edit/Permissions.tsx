@@ -27,17 +27,31 @@ export function createPermissionDocumentRetirement() {
   let retired = false;
   let attempted = false;
   const listeners = new Set<() => void>();
+  const observedTargets = new WeakSet<EventTarget>();
+  const retire = () => {
+    if (retired) return;
+    retired = true;
+    for (const listener of [...listeners]) listener();
+  };
+  // Observe once for the document lifetime, even between route mounts.
+  // Event handlers retain only this boolean store, never a component, read
+  // receipt or reload callback. A detached route cannot trigger navigation.
+  const observe = (target: EventTarget) => {
+    if (observedTargets.has(target)) return;
+    target.addEventListener(ACTIVE_X_CHANGED_EVENT, retire);
+    target.addEventListener("pageshow", (event: Event) => {
+      if ((event as PageTransitionEvent).persisted === true) retire();
+    });
+    observedTargets.add(target);
+  };
   return {
     isRetired: () => retired,
+    observe,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
-    retire() {
-      if (retired) return;
-      retired = true;
-      for (const listener of [...listeners]) listener();
-    },
+    retire,
     claimAutomaticReload() {
       if (!retired || attempted) return false;
       attempted = true;
@@ -78,6 +92,7 @@ export function Permissions({
   reload = reloadDocument,
   hostAdapterForTest,
   retirementForTest,
+  retirementEventsForTest,
 }: {
   load?: typeof getEditPermissions;
   reload?: () => void;
@@ -85,6 +100,7 @@ export function Permissions({
   hostAdapterForTest?: ManagerHostInput;
   /** Isolate document lifetimes in mounted tests, never set by the live router. */
   retirementForTest?: PermissionDocumentRetirement;
+  retirementEventsForTest?: EventTarget;
 }): React.ReactElement {
   useDocumentTitle("編集権限の管理");
   const { id } = useParams<{ id: string }>();
@@ -92,8 +108,9 @@ export function Permissions({
   const modes = params.getAll("privileged");
   // Use a document-scoped store rather than route state: leaving and
   // revisiting this route after a failed reload must not re-enable reads.
-  // The store only observes events while this candidate is mounted; the
-  // production host still needs its own trusted authority lifecycle.
+  // After the first committed visit, observe for the remaining document
+  // lifetime. Initial authority before that visit still belongs to the
+  // production host; this fence is not a global authorization decision.
   const retirement = retirementForTest ?? (typeof document === "undefined"
     ? serverRetirement : permissionDocumentRetirementFor(document));
   const documentRetired = React.useSyncExternalStore(
@@ -103,17 +120,10 @@ export function Permissions({
     try { reload(); } catch { /* The retired view provides an explicit retry. */ }
   }, [reload]);
   React.useEffect(() => {
-    const retire = retirement.retire;
-    const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) retire();
-    };
-    window.addEventListener(ACTIVE_X_CHANGED_EVENT, retire);
-    window.addEventListener("pageshow", onPageShow);
-    return () => {
-      window.removeEventListener(ACTIVE_X_CHANGED_EVENT, retire);
-      window.removeEventListener("pageshow", onPageShow);
-    };
-  }, [retirement]);
+    retirement.observe(retirementEventsForTest ?? window);
+    // useSyncExternalStore owns the component subscription. The observer
+    // intentionally survives route unmount; the document owns its lifetime.
+  }, [retirement, retirementEventsForTest]);
   React.useEffect(() => {
     if (!documentRetired || !retirement.claimAutomaticReload()) return;
     // The resource and manager have unmounted before this passive effect.

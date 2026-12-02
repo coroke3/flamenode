@@ -22,16 +22,19 @@ async function mountPermissions(path, load, reload = () => {}, hostAdapterForTes
   const container = dom.window.document.createElement("div");
   const root = createRoot(container);
   const retirementForTest = createPermissionDocumentRetirement();
+  const retirementEventsForTest = new dom.window.EventTarget();
   await act(async () => {
     root.render(React.createElement(MemoryRouter, { initialEntries: [path] },
       React.createElement(Routes, null,
         React.createElement(Route, {
           path: "/dashboard/edit/:id/permissions",
-          element: React.createElement(Permissions, { load, reload, hostAdapterForTest, retirementForTest }),
+          element: React.createElement(Permissions, {
+            load, reload, hostAdapterForTest, retirementForTest, retirementEventsForTest,
+          }),
         }))));
   });
   await flush();
-  return { container, unmount: () => act(async () => root.unmount()) };
+  return { container, retirementEvents: retirementEventsForTest, unmount: () => act(async () => root.unmount()) };
 }
 
 async function press(container, label) {
@@ -633,7 +636,7 @@ test("MIG-0715 U03b: authority events retire private controls before hard reload
         assert.ok(m.container.querySelector("#video-collab-perms"));
         assert.ok(m.container.querySelector('nav[aria-label="作品管理メニュー"]'));
         assert.match(m.container.textContent, /private-before/);
-        await act(async () => dom.window.dispatchEvent(show(false)));
+        await act(async () => m.retirementEvents.dispatchEvent(show(false)));
         assert.equal(reloads.length, 0, "ordinary pageshow does not retire authority");
         assert.match(m.container.textContent, /private-before/);
         // A committed write starts a refresh; its late successful receipt
@@ -643,7 +646,7 @@ test("MIG-0715 U03b: authority events retire private controls before hard reload
         await press(m.container, "解除する");
         assert.equal(writes, writesBefore + 1);
         assert.equal(requests.length, 2);
-        await act(async () => dom.window.dispatchEvent(event()));
+        await act(async () => m.retirementEvents.dispatchEvent(event()));
         assert.deepEqual(reloads, ["reload"]);
         assert.deepEqual(atReload, [{ manager: false, menu: false, private: false, aborted: true }]);
         assert.equal(requests[1].signal.aborted, true);
@@ -654,8 +657,8 @@ test("MIG-0715 U03b: authority events retire private controls before hard reload
         assert.doesNotMatch(m.container.textContent, /private-late/);
         assert.equal(m.container.querySelector("#video-collab-perms"), null);
         await act(async () => {
-          dom.window.dispatchEvent(activeX());
-          dom.window.dispatchEvent(show(true));
+          m.retirementEvents.dispatchEvent(activeX());
+          m.retirementEvents.dispatchEvent(show(true));
         });
         assert.equal(reloads.length, 1, "one automatic reload per retired document");
         await press(m.container, "ページを再読み込み");
@@ -664,8 +667,8 @@ test("MIG-0715 U03b: authority events retire private controls before hard reload
         assert.equal(requests.length, 2, "no replacement read in retired scope");
         assert.equal(writes, writesBefore + 1, "no replay");
       } finally { await m.unmount(); }
-      await act(async () => dom.window.dispatchEvent(activeX()));
-      assert.equal(reloads.length, 2, "unmounted route removes its listeners");
+      await act(async () => m.retirementEvents.dispatchEvent(activeX()));
+      assert.equal(reloads.length, 2, "unmounted route cannot trigger reload");
     }
     const pending = [];
     let attempts = 0;
@@ -674,7 +677,7 @@ test("MIG-0715 U03b: authority events retire private controls before hard reload
       () => { attempts++; throw new Error("blocked"); }, managerHostForTest);
     try {
       assert.equal(pending.length, 1);
-      await act(async () => dom.window.dispatchEvent(activeX()));
+      await act(async () => m.retirementEvents.dispatchEvent(activeX()));
       assert.equal(attempts, 1);
       assert.equal(pending[0].signal.aborted, true);
       await act(async () => pending[0].resolve(ok(permissionReceipt("A", "late-initial"))));
@@ -686,11 +689,42 @@ test("MIG-0715 U03b: authority events retire private controls before hard reload
   } finally { globalThis.fetch = previousFetch; }
 });
 
+test("MIG-0715 U03b: document observer is idempotent and does not retain a route callback", () => {
+  for (const trigger of [ACTIVE_X_CHANGED_EVENT, "pageshow"]) {
+    const retirement = createPermissionDocumentRetirement();
+    const events = new dom.window.EventTarget();
+    let registrations = 0, notifications = 0;
+    const add = events.addEventListener.bind(events);
+    events.addEventListener = (...args) => { registrations++; return add(...args); };
+    const unsubscribe = retirement.subscribe(() => { notifications++; });
+    retirement.observe(events);
+    retirement.observe(events);
+    assert.equal(registrations, 2);
+    const ordinary = new dom.window.Event("pageshow");
+    Object.defineProperty(ordinary, "persisted", { value: false });
+    events.dispatchEvent(ordinary);
+    assert.equal(retirement.isRetired(), false);
+    assert.equal(notifications, 0);
+    unsubscribe();
+    const changed = new dom.window.Event(trigger);
+    if (trigger === "pageshow") Object.defineProperty(changed, "persisted", { value: true });
+    events.dispatchEvent(changed);
+    assert.equal(retirement.isRetired(), true);
+    assert.equal(notifications, 0, "unsubscribed component is not called");
+    assert.equal(retirement.claimAutomaticReload(), true);
+    assert.equal(retirement.claimAutomaticReload(), false);
+    retirement.observe(events);
+    assert.equal(registrations, 2);
+  }
+});
+
 test("MIG-0715 U03b: retirement belongs to a document, not a mounted permission route", async () => {
   const documentA = dom.window.document.implementation.createHTMLDocument("A");
   const documentB = dom.window.document.implementation.createHTMLDocument("B");
   const retirement = permissionDocumentRetirementFor(documentA);
   const fresh = permissionDocumentRetirementFor(documentB);
+  const eventsA = new dom.window.EventTarget();
+  const eventsB = new dom.window.EventTarget();
   assert.equal(permissionDocumentRetirementFor(documentA), retirement);
   assert.notEqual(fresh, retirement);
   assert.equal(retirement.claimAutomaticReload(), false);
@@ -706,7 +740,7 @@ test("MIG-0715 U03b: retirement belongs to a document, not a mounted permission 
   };
   const reload = () => { reloads++; throw new Error("blocked"); };
   function Probe() { navigate = useNavigate(); return null; }
-  function App({ store }) {
+  function App({ store, events }) {
     return React.createElement(MemoryRouter, { initialEntries: ["/dashboard/edit/A/permissions?privileged=admin"] },
       React.createElement(React.Fragment, null,
         React.createElement(Routes, null,
@@ -714,6 +748,7 @@ test("MIG-0715 U03b: retirement belongs to a document, not a mounted permission 
             path: "/dashboard/edit/:id/permissions",
             element: React.createElement(Permissions, {
               load, reload, hostAdapterForTest: managerHostForTest, retirementForTest: store,
+              retirementEventsForTest: events,
             }),
           }),
           React.createElement(Route, { path: "/outside", element: React.createElement("p", null, "outside") })),
@@ -721,12 +756,12 @@ test("MIG-0715 U03b: retirement belongs to a document, not a mounted permission 
   }
   const go = async path => { await act(async () => navigate(path)); await flush(); };
   try {
-    await act(async () => root.render(React.createElement(App, { store: retirement })));
+    await act(async () => root.render(React.createElement(App, { store: retirement, events: eventsA })));
     await flush();
     assert.equal(requests.length, 1);
     assert.match(container.textContent, /private-before-A/);
     assert.ok(container.querySelector("#video-collab-perms"));
-    await act(async () => dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT)));
+    await act(async () => eventsA.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT)));
     await flush();
     assert.equal(reloads, 1);
     assert.equal(retirement.isRetired(), true);
@@ -745,13 +780,31 @@ test("MIG-0715 U03b: retirement belongs to a document, not a mounted permission 
     assert.equal(reloads, 2);
     assert.equal(requests.length, 1);
     assert.equal(fresh.isRetired(), false, "a different document has an independent lifetime");
-    await act(async () => root.render(React.createElement(App, { key: "new-document", store: fresh })));
+    await act(async () => root.render(React.createElement(App, { key: "new-document", store: fresh, events: eventsB })));
     await flush();
     assert.equal(requests.length, 2);
     assert.equal(requests[1].videoId, "A");
     assert.match(container.textContent, /private-before-A/);
     assert.ok(container.querySelector("#video-collab-perms"));
     assert.equal(reloads, 2);
+    // No permission route is mounted during the authority transition.
+    await go("/outside");
+    const ordinary = new dom.window.Event("pageshow");
+    Object.defineProperty(ordinary, "persisted", { value: false });
+    await act(async () => eventsB.dispatchEvent(ordinary));
+    assert.equal(fresh.isRetired(), false);
+    const restored = new dom.window.Event("pageshow");
+    Object.defineProperty(restored, "persisted", { value: true });
+    await act(async () => eventsB.dispatchEvent(restored));
+    assert.equal(fresh.isRetired(), true);
+    assert.equal(container.textContent, "outside");
+    assert.equal(reloads, 2, "document observer must not navigate an unrelated route");
+    await go("/dashboard/edit/B/permissions?privileged=admin");
+    assert.equal(requests.length, 2, "no private GET after an off-route authority event");
+    assert.equal(reloads, 3, "first revisit performs the one automatic reload");
+    assert.equal(container.querySelector("#video-collab-perms"), null);
+    assert.equal(container.querySelector('nav[aria-label="作品管理メニュー"]'), null);
+    assert.doesNotMatch(container.textContent, /private-before/);
   } finally { await act(async () => root.unmount()); }
 });
 
