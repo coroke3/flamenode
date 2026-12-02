@@ -248,39 +248,36 @@ export function buildStagedAuditListMetadataSql(where: string, composed = false)
     // suppress metadata for a previously admitted prefix.
     "    " + boundedWeight(identityColumns, identityOverhead, identityStorage,
       "min((" + identityWeight + "), " + (STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT + 1) + ")",
-      STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT) + " AS identity_weight,",
-    "    " + boundedWeight(metadataColumns, 128, metadataStorage, metadataWeight,
-      STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT) + " AS metadata_weight",
+      STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT) + " AS identity_weight",
     "  FROM selected s CROSS JOIN audit_logs a ON a.rowid = s.rid",
     "), budgeted AS MATERIALIZED (",
-    "  SELECT rid, seq, identity_weight, metadata_weight,",
-    "    sum(identity_weight) OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS identity_cumulative,",
-    "    sum(CASE WHEN metadata_weight BETWEEN 64 AND " + STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT +
-      " THEN metadata_weight ELSE 0 END) OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS metadata_cumulative",
+    "  SELECT rid, seq, identity_weight,",
+    "    sum(identity_weight) OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS identity_cumulative",
     "  FROM sized",
-    // Reserve identity bytes only for the prefix that can actually be returned.
-    // Rows at/after the first identity cutoff must not consume that prefix's
-    // metadata budget. The cutoff remains independent of metadata admission.
+    // Metadata for a rejected identity suffix cannot affect any returned row.
+    // Materialize the identity prefix first, then size only those rows.
     "), cutoff AS MATERIALIZED (",
     "  SELECT min(seq) AS seq FROM budgeted WHERE identity_weight > " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
       " OR identity_cumulative > " + STAGED_AUDIT_METADATA_ROW_BUDGET,
-    "), identity_total AS MATERIALIZED (",
-    "  SELECT coalesce(sum(b.identity_weight), 0) AS weight FROM budgeted b CROSS JOIN cutoff c",
+    "), identity_prefix AS MATERIALIZED (",
+    "  SELECT b.rid, b.seq, b.identity_weight FROM budgeted b CROSS JOIN cutoff c",
     "  WHERE b.seq < coalesce(c.seq, 2147483647)",
-    "), admitted AS MATERIALIZED (",
-    "  SELECT b.*,",
-    "    CASE WHEN b.identity_weight <= " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
-      " AND b.identity_cumulative <= " + STAGED_AUDIT_METADATA_ROW_BUDGET +
-      " THEN 1 ELSE 0 END AS identity_admitted,",
-    "    CASE WHEN b.identity_weight <= " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
-      " AND b.identity_cumulative <= " + STAGED_AUDIT_METADATA_ROW_BUDGET +
-      " AND b.metadata_weight BETWEEN 64 AND " + STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT +
+    "), identity_total AS MATERIALIZED (",
+    "  SELECT coalesce(sum(identity_weight), 0) AS weight FROM identity_prefix",
+    "), metadata_sized AS MATERIALIZED (",
+    "  SELECT p.*,",
+    "    " + boundedWeight(metadataColumns, 128, metadataStorage, metadataWeight,
+      STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT) + " AS metadata_weight",
+    "  FROM identity_prefix p CROSS JOIN audit_logs a ON a.rowid = p.rid",
+    "), metadata_budgeted AS MATERIALIZED (",
+    "  SELECT *, sum(CASE WHEN metadata_weight BETWEEN 64 AND " + STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT +
+      " THEN metadata_weight ELSE 0 END) OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS metadata_cumulative",
+    "  FROM metadata_sized",
+    "), prefix AS MATERIALIZED (",
+    "  SELECT b.*, CASE WHEN b.metadata_weight BETWEEN 64 AND " + STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT +
       " AND identity_total.weight + b.metadata_cumulative <= " +
       STAGED_AUDIT_METADATA_ROW_BUDGET + " THEN 1 ELSE 0 END AS metadata_admitted",
-    "  FROM budgeted b CROSS JOIN identity_total CROSS JOIN cutoff c",
-    "), prefix AS MATERIALIZED (",
-    "  SELECT a.* FROM admitted a CROSS JOIN cutoff c",
-    "  WHERE a.identity_admitted = 1 AND a.seq < coalesce(c.seq, 2147483647)",
+    "  FROM metadata_budgeted b CROSS JOIN identity_total",
     "), selected_summary AS MATERIALIZED (",
     "  SELECT count(*) AS selected_count FROM selected",
     "), prefix_summary AS MATERIALIZED (",

@@ -1773,12 +1773,19 @@ if (runUnderRootTsx(import.meta.url)) {
         "the diff intermediate must not materialize unrelated verbose audit columns");
       assert.match(sql, /diff_sized AS MATERIALIZED \([\s\S]*?FROM metadata_prefix s CROSS JOIN audit_logs a ON a\.rowid = s\.rid/,
         "composed diff sizing must not process identities outside the admitted prefix");
+      assert.match(sql, /metadata_metadata_sized AS MATERIALIZED \([\s\S]*?FROM metadata_identity_prefix p CROSS JOIN audit_logs a ON a\.rowid = p\.rid/,
+        "verbose metadata sizing must not process identities outside the admitted prefix");
       assert.match(sql, /operator_profiles AS MATERIALIZED/,
         "operator profiles use the shallow direct-prefix pipeline");
       assert.doesNotMatch(sql, /operator_json_input/,
         "the composed statement does not nest the standalone JSON operator pipeline");
       const query = db.prepare(sql);
       const rows = query.all("composed", 100);
+      // Changes to a rejected identity's verbose metadata cannot affect
+      // the selected count, admitted prefix, weights, or operator/diff receipts.
+      db.prepare("UPDATE audit_logs SET reason=?, context=? WHERE id=?")
+        .run("tail".repeat(2500), "oversized tail metadata", "compose-rejected-identity");
+      assert.deepEqual(query.all("composed", 100), rows);
       const header = rows[0];
       assert.equal(header.kind, 0);
       assert.equal(header.selected_count, 5);
