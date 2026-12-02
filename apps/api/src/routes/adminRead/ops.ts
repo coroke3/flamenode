@@ -1113,6 +1113,8 @@ adminOpsRoutes.get("/security", async (c) => {
 // ---- /ops/youtube-playlists (youtube-sync/playlists/page.tsx) ----
 // D1: session + ONE configured-prefix/count read (LIMIT 101, aggregate <=100).
 // Both configuration and counts use the same SQLite statement snapshot.
+// Playlist items are not unique by YouTube video ID. The indexed EXISTS
+// avoids multiplying linked/eligible rows by duplicate playlist entries.
 const MAX_PLAYLIST_SYNC_ROWS = 100;
 
 /** Preserve the CURRENT selected prefix/order, but do not transfer the
@@ -1156,10 +1158,13 @@ function buildYoutubePlaylistConfigSql(where: string): string {
         COUNT(DISTINCT CASE WHEN v.id IS NOT NULL AND v.visibility_status <> 'voided' THEN v.id END) AS linked_count,
         COUNT(DISTINCT CASE WHEN v.visibility_status = 'public' AND v.youtube_video_id IS NOT NULL
           AND v.youtube_video_id <> '' THEN v.id END) AS eligible_count,
-        COUNT(DISTINCT CASE WHEN i.playlist_item_id IS NOT NULL AND v.visibility_status = 'public' THEN v.id END) AS synced_count
+        COUNT(DISTINCT CASE WHEN v.visibility_status = 'public' AND EXISTS (
+          SELECT 1 FROM event_youtube_playlist_items i
+          WHERE i.event_id = ve.event_id AND i.youtube_video_id = v.youtube_video_id
+            AND i.playlist_item_id IS NOT NULL
+        ) THEN v.id END) AS synced_count
       FROM video_events ve
       LEFT JOIN videos v ON v.id = ve.video_id
-      LEFT JOIN event_youtube_playlist_items i ON i.event_id = ve.event_id AND i.youtube_video_id = v.youtube_video_id
       WHERE ve.event_id IN (SELECT event_id FROM admitted_ids)
       GROUP BY ve.event_id
     )

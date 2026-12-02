@@ -3336,6 +3336,19 @@ if (runUnderRootTsx(import.meta.url)) {
     sqlite.exec("INSERT OR IGNORE INTO video_events (video_id, event_id) VALUES ('va6', 'ev3')");
     ins("event_youtube_playlist_items", { event_id: "ev1", playlist_item_id: "pi1", youtube_video_id: "ytva2", seen_at: T0 });
     ins("event_youtube_playlist_items", { event_id: "ev1", playlist_item_id: "pi2", youtube_video_id: "ytva3", seen_at: T0 });
+    // Real YouTube playlists may repeat a video: the unique key is the
+    // playlist item ID, not the YouTube video ID. Preserve CURRENT distinct
+    // video counts without constructing the multiplied join relation.
+    for (let i = 0; i < 64; i++) {
+      ins("event_youtube_playlist_items", { event_id: "ev1",
+        playlist_item_id: "mig0626-duplicate-" + i, youtube_video_id: "ytva2", seen_at: T0 });
+    }
+    // A matching YouTube ID in another event must not count for this one.
+    ins("event_youtube_playlist_items", { event_id: "ev1",
+      playlist_item_id: "mig0626-unrelated-event", youtube_video_id: "ytva6", seen_at: T0 });
+    ins("event_youtube_playlist_items", { event_id: "ev3",
+      playlist_item_id: "mig0626-unrelated-video", youtube_video_id: "ytva2", seen_at: T0 });
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM event_youtube_playlist_items WHERE event_id='ev1' AND youtube_video_id='ytva2'").get().n, 65);
 
     const refPlaylists = async (sp) => {
       const first = (v) => (typeof v === "string" ? v.trim() : "");
