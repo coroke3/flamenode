@@ -798,15 +798,17 @@ test("MIG-0731 U02: linked-X cap is a lower bound, never an exact total or a tru
     const atLimit=length===100;
     const label=linkedXCountPresentation(length);
     assert.deepEqual(label,{summary:length+" 件"+(atLimit?"以上":""),heading:length+(atLimit?"以上":""),atLimit});
-    assert.match(html, /<dt>Discord \/ Auth 主体<\/dt><dd>[^<]*<p class="fn-muted fn-text-sm">ログイン、BAN、TOS、通知、管理権限の主体。<\/p><\/dd>/);
-    assert.match(html, /<dt>Active X ID<\/dt><dd>[^<]*<p class="fn-muted fn-text-sm">作品一覧、いいね、セーブ、ライブラリの現在の操作主体。<\/p><\/dd>/);
-    assert.ok(html.includes('<dt>紐づく X ID</dt><dd>'+label.summary+'<p class="fn-muted fn-text-sm">作者、プロフィール、アイコン、公開表示の主体。</p></dd>'));
-    assert.ok(html.includes("<h2>連携 X ID ("+label.heading+")</h2>"));
+    assert.equal((html.match(/<section class="fn-card fn-console-card">/g) ?? []).length, 7);
+    assert.equal((html.match(/<h2 class="fn-console-card-title">/g) ?? []).length, 7);
+    assert.match(html, /<dl class="fn-console-kv-grid"><div><dt class="fn-muted fn-text-xs fn-bold">Discord \/ Auth 主体<\/dt><dd class="fn-console-kv-value"><span class="fn-console-kv-value--mono">[^<]*<\/span><p class="fn-muted fn-text-sm fn-console-kv-value">ログイン、BAN、TOS、通知、管理権限の主体。<\/p><\/dd><\/div>/);
+    assert.match(html, /<div><dt class="fn-muted fn-text-xs fn-bold">Active X ID<\/dt><dd class="fn-console-kv-value"><span class="fn-console-kv-value--mono">[^<]*<\/span><p class="fn-muted fn-text-sm fn-console-kv-value">作品一覧、いいね、セーブ、ライブラリの現在の操作主体。<\/p><\/dd><\/div>/);
+    assert.ok(html.includes('<div><dt class="fn-muted fn-text-xs fn-bold">紐づく X ID</dt><dd class="fn-console-kv-value"><span class="fn-console-kv-value--bold">'+label.summary+'</span><p class="fn-muted fn-text-sm fn-console-kv-value">作者、プロフィール、アイコン、公開表示の主体。</p></dd></div></dl>'));
+    assert.ok(html.includes('<h2 class="fn-console-card-title">連携 X ID ('+label.heading+')</h2>'));
     assert.equal(html.includes("正確な総件数は未取得です。"),atLimit);
     assert.equal((html.match(/class="fn-console-xid-card/g)??[]).length,length);
     assert.equal(html.includes("未連携です。"),length===0);
     if(atLimit){
-      assert.doesNotMatch(html,/<dd>100 件<p\b|<h2>連携 X ID \(100\)<\/h2>|残りの|100件を超えています/);
+      assert.doesNotMatch(html,/<span class="fn-console-kv-value--bold">100 件<\/span>|<h2 class="fn-console-card-title">連携 X ID \(100\)<\/h2>|残りの|100件を超えています/);
     }
     assert.doesNotMatch(html,/<form\b/);
   }

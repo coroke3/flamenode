@@ -27,7 +27,7 @@ function AuditRows({ rows, empty, timeline }: {
   empty: string;
   timeline: "target" | "operator";
 }): React.ReactElement {
-  if (rows.length === 0) return <p className="fn-muted">{empty}</p>;
+  if (rows.length === 0) return <p className="fn-muted fn-text-sm">{empty}</p>;
   return <FnTable>
     <thead><tr>
       <th>日時</th><th>テーブル</th><th>操作</th>
@@ -80,16 +80,25 @@ export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse
         <a style={{ marginLeft: 16 }} href={"/admin/users/" + encodeURIComponent(user.id) + "/edit"}>編集</a>
       </nav>
     </header>
-    <section className="fn-card" style={{ padding: 20, marginTop: 16 }}>
-      <h2>IDの主体整理</h2>
-      <dl>
-        <dt>Discord / Auth 主体</dt><dd>{user.discord_id ?? user.id}<p className="fn-muted fn-text-sm">ログイン、BAN、TOS、通知、管理権限の主体。</p></dd>
-        <dt>Active X ID</dt><dd>{user.active_x_user_id ? "@" + user.active_x_user_id : "未設定"}<p className="fn-muted fn-text-sm">作品一覧、いいね、セーブ、ライブラリの現在の操作主体。</p></dd>
-        <dt>紐づく X ID</dt><dd>{linkedX.summary}<p className="fn-muted fn-text-sm">作者、プロフィール、アイコン、公開表示の主体。</p></dd>
+    <section className="fn-card fn-console-card">
+      <h2 className="fn-console-card-title">IDの主体整理</h2>
+      <dl className="fn-console-kv-grid">
+        <div>
+          <dt className="fn-muted fn-text-xs fn-bold">Discord / Auth 主体</dt>
+          <dd className="fn-console-kv-value"><span className="fn-console-kv-value--mono">{user.discord_id ?? user.id}</span><p className="fn-muted fn-text-sm fn-console-kv-value">ログイン、BAN、TOS、通知、管理権限の主体。</p></dd>
+        </div>
+        <div>
+          <dt className="fn-muted fn-text-xs fn-bold">Active X ID</dt>
+          <dd className="fn-console-kv-value"><span className="fn-console-kv-value--mono">{user.active_x_user_id ? "@" + user.active_x_user_id : "未設定"}</span><p className="fn-muted fn-text-sm fn-console-kv-value">作品一覧、いいね、セーブ、ライブラリの現在の操作主体。</p></dd>
+        </div>
+        <div>
+          <dt className="fn-muted fn-text-xs fn-bold">紐づく X ID</dt>
+          <dd className="fn-console-kv-value"><span className="fn-console-kv-value--bold">{linkedX.summary}</span><p className="fn-muted fn-text-sm fn-console-kv-value">作者、プロフィール、アイコン、公開表示の主体。</p></dd>
+        </div>
       </dl>
     </section>
-    <section className="fn-card" style={{ padding: 20, marginTop: 16 }}>
-      <h2>権限と状態</h2>
+    <section className="fn-card fn-console-card">
+      <h2 className="fn-console-card-title">権限と状態</h2>
       <div className="fn-console-badge-row">
         <span className={"fn-badge " + (user.role === "admin" ? "fn-badge-accent"
           : user.role === "moderator" ? "fn-badge-warning" : "fn-badge-soft")}>
@@ -118,10 +127,10 @@ export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse
         </> : null}
       </div>
     </section>
-    <section className="fn-card" style={{ padding: 20, marginTop: 16 }}>
-      <h2>連携 X ID ({linkedX.heading})</h2>
+    <section className="fn-card fn-console-card">
+      <h2 className="fn-console-card-title">連携 X ID ({linkedX.heading})</h2>
       {linkedX.atLimit ? <p className="fn-muted">取得上限の{LINKED_X_LIMIT}件を表示しています。正確な総件数は未取得です。</p> : null}
-      {xIds.length === 0 ? <p className="fn-muted">未連携です。</p> :
+      {xIds.length === 0 ? <p className="fn-muted fn-text-sm">未連携です。</p> :
         <div className="fn-console-xid-grid">{xIds.map((x, i) =>
           <section key={x.id + "-user-xid-" + i}
             className={"fn-console-xid-card" + (user.active_x_user_id === x.id
@@ -144,8 +153,8 @@ export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse
           </section>)}
         </div>}
     </section>
-    <section className="fn-card" style={{ padding: 20, marginTop: 16 }}>
-      <h2>投稿作品 ({recentVideos.length})</h2>
+    <section className="fn-card fn-console-card">
+      <h2 className="fn-console-card-title">投稿作品 ({recentVideos.length})</h2>
       {recentVideos.length === 0 ? <p className="fn-muted fn-text-sm">投稿はありません。</p> :
         <ul className="fn-console-list">{recentVideos.map((v) => <li key={v.id} className="fn-console-list-item">
           <span className="fn-badge fn-badge-soft">{v.status}</span>
@@ -153,9 +162,9 @@ export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse
           <span className="fn-td-muted">{formatAdminVideoDate(v.created_at)}</span>
         </li>)}</ul>}
     </section>
-    <section className="fn-card" style={{ padding: 20, marginTop: 16 }}>
-      <h2>X ID 連携申請履歴 ({linkRequests.length})</h2>
-      {linkRequests.length === 0 ? <p className="fn-muted">申請はありません。</p> :
+    <section className="fn-card fn-console-card">
+      <h2 className="fn-console-card-title">X ID 連携申請履歴 ({linkRequests.length})</h2>
+      {linkRequests.length === 0 ? <p className="fn-muted fn-text-sm">申請はありません。</p> :
         <FnTable>
           <thead><tr><th>申請 X ID</th><th>種別</th><th>target</th><th>状態</th><th>申請日時</th></tr></thead>
           <tbody>{linkRequests.map((r) => <tr key={r.id}>
@@ -171,12 +180,12 @@ export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse
           </tr>)}</tbody>
         </FnTable>}
     </section>
-    <section className="fn-card" style={{ padding: 20, marginTop: 16 }}>
-      <h2>このユーザーへの管理操作 (target_id 一致)</h2>
+    <section className="fn-card fn-console-card">
+      <h2 className="fn-console-card-title">このユーザーへの管理操作 (target_id 一致)</h2>
       <AuditRows rows={data.recentOnUser} empty="該当する履歴はありません。" timeline="target" />
     </section>
-    <section className="fn-card" style={{ padding: 20, marginTop: 16 }}>
-      <h2>このユーザーが実行した管理操作 (operator 一致)</h2>
+    <section className="fn-card fn-console-card">
+      <h2 className="fn-console-card-title">このユーザーが実行した管理操作 (operator 一致)</h2>
       <AuditRows rows={data.recentByOperator} empty="該当する履歴はありません。" timeline="operator" />
     </section>
   </div>;
