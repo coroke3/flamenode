@@ -667,7 +667,7 @@ function matchesStandardWarmupEvidence(actual, expected) {
 // Only a full CLI-shaped report can assert environment eligibility. Keep the
 // structured inputs (including requested rather than completed cold count) so
 // the serializer can replay the same gates without parsing display labels.
-function reconcileBenchmarkCampaignVerdicts(meta, results) {
+export function reconcileBenchmarkCampaignVerdicts(meta, results) {
   const inputs = meta.measurementGateInputs;
   if (!Object.hasOwn(meta, "scenarioExecutionOrder")
     || !inputs || typeof inputs !== "object" || Array.isArray(inputs)
@@ -854,6 +854,7 @@ export function createBenchmarkJsonReport(meta, results) {
       throw new Error("benchmark JSON sample and aggregate maxima differ");
     }
     return { id, title, runtimeClass, agg, samplesByKind: Object.fromEntries(byKind),
+      ...(Array.isArray(expectedWarmKinds) ? { expectedWarmKinds: [...expectedWarmKinds] } : {}),
       ...(notMeasuredReason ? { notMeasuredReason } : {}) };
   });
   // Reconcile optional campaign metadata with the same exported rows. A
@@ -903,6 +904,7 @@ export function createBenchmarkJsonReport(meta, results) {
   if (Object.hasOwn(meta, "measurementGateInputs")
     || Object.hasOwn(meta, "measurementEnvironmentEligible")
     || Object.hasOwn(meta, "measurementEnvironmentStopReason")) {
+    reconcileBenchmarkCampaignSelection(meta, results);
     reconcileBenchmarkCampaignVerdicts(meta, results);
   }
   return {
@@ -5070,17 +5072,47 @@ export function selectBenchmarkScenarios(scenarios, only = null) {
   return scenarios.filter(scenario => selected.has(scenario.id) || scenario.id === "BASELINE");
 }
 
+// Resolve the same source-defined inventory for measurement and serialization.
+// No scenario request generator, Worker or database is invoked here.
+export function buildBenchmarkCampaignScenarios(ctx, { only = null, includePending = false } = {}) {
+  return selectBenchmarkScenarios(buildScenarios({
+    ...ctx, authJsSession: only?.some(id => id === "AUTHJS-SESSION-FRESH" || id === "AUTHJS-SESSION-ACCESS") === true,
+  }, { includePending,
+    includeEventPlaylist: only?.includes("RH-031-PLAYLIST") === true,
+    includeAdminLikeCountDrift: only?.includes(LIKE_COUNT_DRIFT_SCENARIO_ID) === true,
+    includeAdminNotificationFailedVolume: only?.includes(NOTIFICATION_FAILED_VOLUME_SCENARIO_ID) === true,
+    includeAdminReservationGroupUserMix: only?.includes(RESERVATION_GROUP_USER_MIX_SCENARIO_ID) === true,
+  }), only);
+}
+
+export function reconcileBenchmarkCampaignSelection(meta, results) {
+  const inputs = meta.measurementGateInputs;
+  const only = inputs?.only;
+  if (!inputs || typeof inputs.includePending !== "boolean"
+    || (only !== null && (!Array.isArray(only) || !only.length
+      || Array.from(only).some(id => typeof id !== "string" || !id)))
+    || inputs.partial !== (only !== null)) {
+    throw new Error("benchmark JSON invalid campaign selection receipt");
+  }
+  const planned = buildBenchmarkCampaignScenarios({ adminToken: "report-plan-only" }, inputs);
+  if (results.length !== planned.length || !planned.every((scenario, i) => {
+    if (!Object.hasOwn(results, i)) return false;
+    const row = results[i], warm = Object.keys(scenario.warmModes ?? {});
+    return row?.id === scenario.id && row.title === scenario.title
+      && row.runtimeClass === scenario.runtimeClass
+      && Array.isArray(row.expectedWarmKinds) && row.expectedWarmKinds.length === warm.length
+      && warm.every((kind, j) => Object.hasOwn(row.expectedWarmKinds, j) && row.expectedWarmKinds[j] === kind);
+  })) {
+    throw new Error("benchmark JSON campaign inventory or named warm modes differ");
+  }
+}
+
 export async function main(argv) {
   const opts = parseArgs(argv);
   const plan = { adminToken: `bench-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`,
     ...(opts.only?.some(id => id === "AUTHJS-SESSION-FRESH" || id === "AUTHJS-SESSION-ACCESS") ? { authJsSession: true } : {}) };
   if (opts.operationModeKv) return runOperationModeKvCli(plan, opts);
-  const scenarios = selectBenchmarkScenarios(buildScenarios(plan, { includePending: opts.includePending,
-    includeEventPlaylist: opts.only?.includes("RH-031-PLAYLIST") === true,
-    includeAdminLikeCountDrift: opts.only?.includes(LIKE_COUNT_DRIFT_SCENARIO_ID) === true,
-    includeAdminNotificationFailedVolume: opts.only?.includes(NOTIFICATION_FAILED_VOLUME_SCENARIO_ID) === true,
-    includeAdminReservationGroupUserMix: opts.only?.includes(RESERVATION_GROUP_USER_MIX_SCENARIO_ID) === true,
-  }), opts.only);
+  const scenarios = buildBenchmarkCampaignScenarios(plan, opts);
 
   if (opts.dryRun) {
     // This repeats seven synthetic values; the printed maximum and verdict
@@ -5156,7 +5188,8 @@ export async function main(argv) {
     selectedPlanComplete: results.every(r => !r.notMeasuredReason),
     invalidStandardWarmupScenarios: results.filter(r => !r.notMeasuredReason && !r.agg.standardWarmupEvidence.valid).map(r => r.id),
     measurementGateInputs: { mode: opts.mode, d1: opts.d1, platform: process.platform, arch: architecture,
-      partial: opts.only !== null, skipCold: opts.skipCold, supportsCold: target.supportsCold === true,
+      partial: opts.only !== null, only: opts.only, includePending: opts.includePending,
+      skipCold: opts.skipCold, supportsCold: target.supportsCold === true,
       requestedColdSamples: opts.coldSamples },
     measurementEnvironmentEligible: environmentEvidence?.eligible ?? false,
     measurementEnvironmentStopReason: environmentEvidence?.stopReason ?? null,

@@ -13,6 +13,7 @@ import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
   baselineFirstExecutionOrder, evaluateBaselinePreflight, createUnmeasuredScenarioResult, runWarmCampaign,
   assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport,
+  buildBenchmarkCampaignScenarios, reconcileBenchmarkCampaignSelection, reconcileBenchmarkCampaignVerdicts,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, enforceCpuCampaignHostContract, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, healthDiagnosticBodyContractMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
@@ -6976,19 +6977,19 @@ test("MIG-0639: CLI JSON reconciles final route verdicts, noise and environment 
     const { meta, results } = make(opts);
     assert.equal(results[0].agg.verdict, verdict);
     const before = JSON.stringify(results);
-    assert.equal(createBenchmarkJsonReport(meta, results).results[0].agg.verdict, verdict);
+    assert.doesNotThrow(() => reconcileBenchmarkCampaignVerdicts(meta, results));
     assert.equal(JSON.stringify(results), before, "report must not mutate original observations");
     const stale = { ...results[0], agg: { ...results[0].agg, verdict: verdict === "PASS" ? "FAIL" : "PASS" } };
-    assert.throws(() => createBenchmarkJsonReport(meta, [stale, results[1]]), /route verdict or noise differs/);
+    assert.throws(() => reconcileBenchmarkCampaignVerdicts(meta, [stale, results[1]]), /route verdict or noise differs/);
     const wrongNoise = { ...results[0], agg: { ...results[0].agg, noiseMs: 999 } };
-    assert.throws(() => createBenchmarkJsonReport(meta, [wrongNoise, results[1]]), /route verdict or noise differs/);
-    assert.throws(() => createBenchmarkJsonReport({ ...meta,
+    assert.throws(() => reconcileBenchmarkCampaignVerdicts(meta, [wrongNoise, results[1]]), /route verdict or noise differs/);
+    assert.throws(() => reconcileBenchmarkCampaignVerdicts({ ...meta,
       measurementEnvironmentEligible: !meta.measurementEnvironmentEligible }, results), /environment verdict differs/);
-    assert.throws(() => createBenchmarkJsonReport({ ...meta, measurementEnvironmentStopReason: "invented" },
+    assert.throws(() => reconcileBenchmarkCampaignVerdicts({ ...meta, measurementEnvironmentStopReason: "invented" },
       results), /environment verdict differs/);
-    assert.throws(() => createBenchmarkJsonReport({ ...meta, hostContractPassed: !meta.hostContractPassed },
+    assert.throws(() => reconcileBenchmarkCampaignVerdicts({ ...meta, hostContractPassed: !meta.hostContractPassed },
       results), /host contract differs/);
-    assert.throws(() => createBenchmarkJsonReport({ ...meta, hostContractFailures: ["invented"] },
+    assert.throws(() => reconcileBenchmarkCampaignVerdicts({ ...meta, hostContractFailures: ["invented"] },
       results), /host contract differs/);
   }
   const { meta, results } = make();
@@ -7001,9 +7002,9 @@ test("MIG-0639: CLI JSON reconciles final route verdicts, noise and environment 
     { measurementGateInputs: { ...meta.measurementGateInputs, arch: "arm64" } },
     { samplingUs: 0 }, { samplingUs: "100" },
     { reportProvenanceChecksPassed: undefined },
-  ]) assert.throws(() => createBenchmarkJsonReport({ ...meta, ...patch }, results), /invalid campaign gate inputs/);
-  assert.throws(() => createBenchmarkJsonReport({ ...meta, coldSamples: 49 }, results), /campaign cold count differs/);
-  assert.throws(() => createBenchmarkJsonReport({ ...meta, invalidStandardWarmupScenarios: ["A"] },
+  ]) assert.throws(() => reconcileBenchmarkCampaignVerdicts({ ...meta, ...patch }, results), /invalid campaign gate inputs/);
+  assert.throws(() => reconcileBenchmarkCampaignVerdicts({ ...meta, coldSamples: 49 }, results), /campaign cold count differs/);
+  assert.throws(() => reconcileBenchmarkCampaignVerdicts({ ...meta, invalidStandardWarmupScenarios: ["A"] },
     results), /invalid warmup summary differs/);
   for (const patch of [
     { worktreeAtStart: "dirty" }, { worktreeAtEnd: "unknown" },
@@ -7011,25 +7012,25 @@ test("MIG-0639: CLI JSON reconciles final route verdicts, noise and environment 
     { provenanceFailures: ["git-start"] }, { provenanceFailures: undefined },
     { sourceProvenanceScope: "immutable checkout proof" },
     { reportProvenanceChecksPassed: false },
-  ]) assert.throws(() => createBenchmarkJsonReport({ ...meta, ...patch }, results), /campaign source provenance differs/);
+  ]) assert.throws(() => reconcileBenchmarkCampaignVerdicts({ ...meta, ...patch }, results), /campaign source provenance differs/);
   for (const patch of [
     { commitAtStart: "invalid" }, { commitAtEnd: undefined },
     { worktreeAtEnd: "unknown-typo" }, { worktreeAtStart: undefined },
     { wrangler: " 4.118.0" }, { wrangler: "" }, { wrangler: "x".repeat(65537) },
-  ]) assert.throws(() => createBenchmarkJsonReport({ ...meta, ...patch }, results), /invalid source provenance receipt/);
+  ]) assert.throws(() => reconcileBenchmarkCampaignVerdicts({ ...meta, ...patch }, results), /invalid source provenance receipt/);
   const dirty = make({ provenancePassed: false });
-  assert.equal(createBenchmarkJsonReport(dirty.meta, dirty.results).results[0].agg.verdict, "STOP_PROVENANCE");
+  assert.doesNotThrow(() => reconcileBenchmarkCampaignVerdicts(dirty.meta, dirty.results));
   // A stale clean boolean and a simultaneously upgraded PASS must not hide
   // the observed dirty worktree. Preserve diagnostic FAIL and other STOPs.
   const falsePass = { ...dirty.results[0], agg: { ...dirty.results[0].agg, verdict: "PASS" } };
-  assert.throws(() => createBenchmarkJsonReport({ ...dirty.meta, reportProvenanceChecksPassed: true },
+  assert.throws(() => reconcileBenchmarkCampaignVerdicts({ ...dirty.meta, reportProvenanceChecksPassed: true },
     [falsePass, dirty.results[1]]), /campaign source provenance differs/);
   const failed = make({ provenancePassed: false, routeCpu: 8 });
-  assert.equal(createBenchmarkJsonReport(failed.meta, failed.results).results[0].agg.verdict, "FAIL");
+  assert.doesNotThrow(() => reconcileBenchmarkCampaignVerdicts(failed.meta, failed.results));
   const proxy = make({ mode: "inproc" });
-  assert.throws(() => createBenchmarkJsonReport({ ...proxy.meta, wrangler: "4.118.0" }, proxy.results),
+  assert.throws(() => reconcileBenchmarkCampaignVerdicts({ ...proxy.meta, wrangler: "4.118.0" }, proxy.results),
     /invalid source provenance receipt/);
-  assert.throws(() => createBenchmarkJsonReport(meta, [results[0],
+  assert.throws(() => reconcileBenchmarkCampaignVerdicts(meta, [results[0],
     { ...results[1], agg: { ...results[1].agg, verdict: "PASS" } }]), /route verdict or noise differs/);
 });
 
@@ -7082,4 +7083,77 @@ test("MIG-0639: approved full campaign requires exact MIG-0606 host/toolchain/sa
     assert.deepEqual(gate.hostContractFailures, ["host-architecture"]);
     assert.equal(results[1].agg.verdict, stopReason);
   }
+});
+
+test("MIG-0639: campaign report binds the exact source inventory and named warm modes", () => {
+  const ctx = { adminToken: "plan-test" };
+  const build = (only = null, includePending = false) => buildBenchmarkCampaignScenarios(ctx, { only, includePending });
+  const rows = plan => plan.map(s => ({ id: s.id, title: s.title, runtimeClass: s.runtimeClass,
+    expectedWarmKinds: Object.keys(s.warmModes ?? {}) }));
+  const metaFor = (only = null, includePending = false) => ({ measurementGateInputs: { only, includePending, partial: only !== null } });
+  const standard = rows(build());
+  assert.equal(standard.length, 155);
+  assert.deepEqual(standard, rows(buildScenarios(ctx)));
+  assert.doesNotThrow(() => reconcileBenchmarkCampaignSelection(metaFor(), standard));
+  const rh013 = standard.findIndex(s => s.id === "RH-013");
+  assert.deepEqual(standard[rh013].expectedWarmKinds, ["scheduled-warm", "realtime-warm"]);
+  for (const corrupt of [
+    standard.slice(1), [...standard, standard[0]], [...standard].reverse(),
+    standard.map((r,i) => i === rh013 ? { ...r, expectedWarmKinds: [] } : r),
+    standard.map((r,i) => i === rh013 ? { ...r, expectedWarmKinds: ["realtime-warm", "scheduled-warm"] } : r),
+    standard.map((r,i) => i === rh013 ? { ...r, expectedWarmKinds: [, "realtime-warm"] } : r),
+    standard.map((r,i) => i === rh013 ? { ...r, runtimeClass: "S4" } : r),
+    standard.map((r,i) => i === rh013 ? { ...r, title: "different fixture" } : r),
+    standard.map((r,i) => i === rh013 ? { ...r, id: "RH-999" } : r),
+    [, ...standard.slice(1)],
+  ]) assert.throws(() => reconcileBenchmarkCampaignSelection(metaFor(), corrupt),
+    /campaign inventory or named warm modes differ/);
+  for (const only of [["RH-013"], ["S4"], ["BASELINE"], ["RH-031-PLAYLIST"],
+    ["AUTHJS-SESSION-FRESH", "AUTHJS-SESSION-ACCESS"],
+    [LIKE_COUNT_DRIFT_SCENARIO_ID, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, RESERVATION_GROUP_USER_MIX_SCENARIO_ID]]) {
+    const selected = rows(build(only));
+    assert.doesNotThrow(() => reconcileBenchmarkCampaignSelection(metaFor(only), selected));
+    assert.throws(() => reconcileBenchmarkCampaignSelection(metaFor(), selected),
+      /campaign inventory or named warm modes differ/);
+  }
+  assert.doesNotThrow(() => reconcileBenchmarkCampaignSelection(metaFor(null, true), rows(build(null, true))));
+  assert.throws(() => reconcileBenchmarkCampaignSelection(metaFor(["RH-999"]), standard), /unknown --only scenario id/);
+  for (const patch of [{ only: undefined }, { only: [] }, { only: [, "RH-013"] },
+    { only: [1] }, { only: [""] }, { includePending: undefined }, { partial: true }]) {
+    assert.throws(() => reconcileBenchmarkCampaignSelection({ measurementGateInputs: {
+      ...metaFor().measurementGateInputs, ...patch } }, standard), /invalid campaign selection receipt/);
+  }
+  // Keep all planned scenarios even when the noisy baseline stops measurement.
+  const plan = build(), baseline = plan.find(s => s.id === "BASELINE");
+  const baselineResult = { ...rows([baseline])[0], standardWarmupReceipts: [],
+    samples: WARM_KINDS.map(kind => ({ kind, cpuMs: 4, status: 200, unexpected: false,
+      bytes: 0, d1: 0, d1RowsReturned: 0, d1PerQueryRows: [] })) };
+  const opts = { resolutionMs: 0.1, standardWarmupCount: 0, measuredCount: 1 };
+  const preflight = evaluateBaselinePreflight(baselineResult, opts);
+  const results = plan.map(s => s.id === "BASELINE" ? baselineResult : createUnmeasuredScenarioResult(s, preflight.stopReason));
+  const evidence = applyBudgetVerdicts(results, opts);
+  const env = enforceCpuMeasurementEnvironment(results, { mode: "wrangler", d1: "replay", platform: "linux",
+    coldSamples: MIN_SAMPLES, warmup: 0, baselineGateStopReason: preflight.stopReason });
+  const sha = "a".repeat(40), clean = { commit: sha, worktree: "clean" };
+  const provenance = benchmarkReportProvenance(results, clean, clean,
+    () => ({ status: 0, signal: null, stdout: "4.118.0" }), true);
+  const host = enforceCpuCampaignHostContract(results, env, { arch: "x64", nodeVersion: "v22.23.5",
+    wranglerVersion: provenance.wrangler, samplingUs: 100 });
+  const meta = { ...evidence, ...provenance, scenarioExecutionOrder: baselineFirstExecutionOrder(plan).map(s => s.id),
+    samplesPerKind: 1, warmupDiscarded: 0, resolutionMs: 0.1, baselineGateStopReason: preflight.stopReason,
+    baselineGateStoppedEarly: true, mode: "wrangler (--d1 replay)", node: "v22.23.5", platform: "linux/x64",
+    samplingUs: 100, cleanupFailed: false, coldSamples: 0, invalidStandardWarmupScenarios: [],
+    measurementGateInputs: { ...metaFor().measurementGateInputs, mode: "wrangler", d1: "replay", platform: "linux",
+      arch: "x64", supportsCold: true, skipCold: false, requestedColdSamples: MIN_SAMPLES },
+    measurementEnvironmentEligible: host.eligible, measurementEnvironmentStopReason: host.stopReason,
+    hostContractPassed: host.hostContractPassed, hostContractFailures: host.hostContractFailures };
+  const report = createBenchmarkJsonReport(meta, results);
+  assert.equal(report.results.length, 155);
+  assert.deepEqual(report.results[rh013].expectedWarmKinds, ["scheduled-warm", "realtime-warm"]);
+  assert.equal(report.results[rh013].agg.verdict, "STOP_BASELINE");
+  const subset = results.filter(r => r.id === "BASELINE" || r.id === "RH-013");
+  assert.throws(() => createBenchmarkJsonReport({ ...meta, scenarioExecutionOrder: ["BASELINE", "RH-013"] }, subset),
+    /campaign inventory or named warm modes differ/);
+  assert.throws(() => createBenchmarkJsonReport({ ...meta, measurementGateInputs: {
+    ...meta.measurementGateInputs, only: ["RH-013"], partial: false } }, results), /invalid campaign selection receipt/);
 });
