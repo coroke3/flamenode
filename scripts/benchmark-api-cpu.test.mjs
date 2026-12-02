@@ -15,7 +15,7 @@ import {
   assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport, verifyBenchmarkAcceptanceReport, benchmarkScenarioHttpStatuses,
   buildBenchmarkCampaignScenarios, reconcileBenchmarkCampaignSelection, reconcileBenchmarkCampaignVerdicts,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
-  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, enforceCpuCampaignHostContract, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, healthDiagnosticBodyContractMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
+  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, enforceCpuCampaignHostContract, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, healthDiagnosticBodyContractMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, requireBenchmarkOkReceipt, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
 async function loadReplayWorker(generation, script, body) {
@@ -5298,6 +5298,31 @@ test("MIG-0639: replay evidence compares actual statements, returned rows and or
   assert.equal(replayEvidenceMismatch(rec, good), true);
 });
 
+test("MIG-0639: exact plain-text control receipts gate fixture writes and replay registration", async () => {
+  const operations = ["exec", "script upload", "r2", "cache-clear"];
+  for (const operation of operations) {
+    const good = new Response("ok", { status: 200 });
+    await assert.doesNotReject(() => requireBenchmarkOkReceipt(good, operation));
+    assert.equal(good.bodyUsed, true);
+    for (const [status, body] of [[200, ""], [200, "OK"], [200, "ok\n"], [200, " ok"], [200, '{"ok":true}'],
+      [200, "unavailable"], [201, "ok"], [202, "ok"], [204, null], [400, "ok"], [503, "ok"]]) {
+      await assert.rejects(() => requireBenchmarkOkReceipt(new Response(body, { status }), operation),
+        new RegExp("benchmark " + operation + " failed"));
+    }
+    const consumed = new Response("ok");
+    await consumed.text();
+    await assert.rejects(() => requireBenchmarkOkReceipt(consumed, operation));
+  }
+  const source = fs.readFileSync(fileURLToPath(new URL("./benchmark-api-cpu.mjs", import.meta.url)), "utf8");
+  assert.match(source, /await requireBenchmarkOkReceipt\(res, "exec"\)/);
+  assert.match(source, /await requireBenchmarkOkReceipt\(reg, "script upload"\);\s*headers\.set\("x-bench-script", id\);/);
+  assert.match(source, /await requireBenchmarkOkReceipt\(response, "r2"\)/);
+  assert.match(source, /await requireBenchmarkOkReceipt\(await post\("\/__bench\/cache-clear"\), "cache-clear"\)/);
+  // KV diagnostic endpoints return structured JSON, not a plain-text acknowledgement.
+  assert.match(source, /requireBenchmarkControl\(response, "operation-mode-kv-seed"\);/);
+  assert.match(source, /requireBenchmarkControl\(response, "operation-mode-kv-receipt"\);/);
+});
+
 test("MIG-0639: failed R2/cache-clear control responses stop benchmark setup", () => {
   assert.doesNotThrow(() => requireBenchmarkControl(new Response("ok"), "r2"));
   assert.throws(
@@ -5305,8 +5330,8 @@ test("MIG-0639: failed R2/cache-clear control responses stop benchmark setup", (
     /benchmark cache-clear failed: HTTP 503/,
   );
   const source = fs.readFileSync(fileURLToPath(new URL("./benchmark-api-cpu.mjs", import.meta.url)), "utf8");
-  assert.match(source, /requireBenchmarkControl\(response, "r2"\)/);
-  assert.match(source, /requireBenchmarkControl\(await post\("\/__bench\/cache-clear"\), "cache-clear"\)/);
+  assert.match(source, /requireBenchmarkOkReceipt\(response, "r2"\)/);
+  assert.match(source, /requireBenchmarkOkReceipt\(await post\("\/__bench\/cache-clear"\), "cache-clear"\)/);
 });
 
 test("MIG-0639: R2 HEAD records metadata/null without a GET and replays warm/cold with the same bytes", async () => {

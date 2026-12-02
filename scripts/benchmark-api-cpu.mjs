@@ -4192,6 +4192,15 @@ export function requireBenchmarkControl(response, operation) {
   }
 }
 
+// Plain-text control endpoints must acknowledge completion, not just return 2xx.
+// Consume the complete receipt before registering a measured request.
+export async function requireBenchmarkOkReceipt(response, operation) {
+  requireBenchmarkControl(response, operation);
+  if (response.status !== 200 || await response.text() !== "ok") {
+    throw new Error("benchmark " + operation + " failed: invalid control receipt");
+  }
+}
+
 // Both independent resources must be released, even when the first close
 // fails. Preserve the first failure if both fail (including non-Error throws).
 export async function closeBenchmarkResources(first, second) {
@@ -4407,7 +4416,7 @@ async function createWranglerTarget(plan, opts) {
   const exec = async (list) => {
     for (let i = 0; i < list.length; i += 40) {
       const res = await post("/__bench/exec", json({ list: list.slice(i, i + 40) }));
-      if (!res.ok) throw new Error(`exec failed: ${res.status} ${await res.text()}`);
+      await requireBenchmarkOkReceipt(res, "exec");
     }
   };
   await exec(SEED(plan.adminToken));
@@ -4497,7 +4506,7 @@ async function createWranglerTarget(plan, opts) {
     else if (rec) {
       const id = `s${(scriptSeq += 1)}`;
       const reg = await post("/__bench/script", json({ id, script: snapshotReplayScript(rec.script) }));
-      if (!reg.ok) throw new Error(`script upload failed: ${reg.status}`);
+      await requireBenchmarkOkReceipt(reg, "script upload");
       headers.set("x-bench-script", id);
     }
     requireInspectorResult(await call("Profiler.start"), "Profiler.start");
@@ -4611,11 +4620,11 @@ async function createWranglerTarget(plan, opts) {
       const response = body == null
         ? await post(q, undefined, "DELETE")
         : await post(q, body, "PUT");
-      requireBenchmarkControl(response, "r2");
+      await requireBenchmarkOkReceipt(response, "r2");
     },
     exec,
     clearCache: async () => {
-      requireBenchmarkControl(await post("/__bench/cache-clear"), "cache-clear");
+      await requireBenchmarkOkReceipt(await post("/__bench/cache-clear"), "cache-clear");
     },
     record: async () => null,
     run,
