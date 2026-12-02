@@ -250,7 +250,7 @@ export function projectStageQuestionUpdate<
  * timestamps may have second precision, so a same-second edit must not be
  * deleted/overwritten and audited using a stale snapshot.
  */
-function fullSnapshotPredicate(table: any, snapshot: Record<string, unknown>) {
+function fullSnapshotPredicate(table: typeof eventCustomQuestions | typeof videoCustomAnswers, snapshot: Record<string, unknown>) {
   const columns = getTableColumns(table);
   const predicates = Object.entries(columns).map(([key, column]) => {
     if (!Object.hasOwn(snapshot, key) || snapshot[key] === undefined) return undefined;
