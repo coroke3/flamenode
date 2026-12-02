@@ -6408,6 +6408,113 @@ test("MIG-0639 / MIG-0626 U06: exact CURRENT D1 vectors distinguish all fixture 
   }
 });
 
+// Reconcile the actual local recorder transcript with the independent D1
+// receipt for the opt-in read-only diagnostic routes. Never log raw entries.
+function combinedHealthReadTranscriptMismatch(receipt) {
+  try {
+    const script = receipt?.script, expected = receipt?.d1PerQueryRows;
+    if (!Array.isArray(script) || !Array.isArray(expected) ||
+        !Number.isSafeInteger(receipt.d1) || receipt.d1 < 0 ||
+        expected.length !== receipt.d1) return true;
+    const actual = [];
+    for (let i = 0; i < script.length; i++) {
+      if (!Object.hasOwn(script, i)) return true;
+      const entry = script[i];
+      const identity = JSON.parse(entry.identity);
+      if (!Array.isArray(identity) || identity[0] !== "array" || !Array.isArray(identity[1])) return true;
+      const parts = identity[1], tag = parts[0];
+      if (!Array.isArray(tag) || tag.length !== 2 || tag[0] !== "string") return true;
+      const kind = tag[1];
+      // Captured host inputs are not D1 executions. Only the recorder's
+      // known input kinds may appear between diagnostic reads.
+      if (["input.Date.now", "input.randomUUID", "input.Date.construct", "input.Date.call"].includes(kind)) {
+        if (parts.length !== 2 || parts[1]?.[0] !== "array") return true;
+        continue;
+      }
+      if (!["d1.first", "d1.all", "d1.raw"].includes(kind) ||
+          parts.length !== 4 || parts[1]?.[0] !== "string" ||
+          parts[2]?.[0] !== "array" || parts[3]?.[0] !== "array" ||
+          !Object.hasOwn(entry, "result")) return true;
+      // Match recorded result shape independently of the recorder's
+      // counters. This is an adapter receipt check, not a SQL write audit.
+      const result = entry.result;
+      if (kind === "d1.first") {
+        if (result !== null && (!result || typeof result !== "object" || Array.isArray(result))) return true;
+        actual.push(result === null ? 0 : 1);
+      } else {
+        const rows = kind === "d1.raw" ? result : result?.results;
+        if (!Array.isArray(rows)) return true;
+        for (let j = 0; j < rows.length; j++) {
+          if (!Object.hasOwn(rows, j) || !rows[j] || typeof rows[j] !== "object" ||
+              Array.isArray(rows[j]) !== (kind === "d1.raw")) return true;
+        }
+        actual.push(rows.length);
+      }
+    }
+    return actual.length !== receipt.d1 ||
+      actual.some((n, i) => !Object.hasOwn(expected, i) || n !== expected[i]) ||
+      actual.reduce((sum, n) => sum + n, 0) !== receipt.d1RowsReturned;
+  } catch {
+    return true;
+  }
+}
+
+test("MIG-0639 / MIG-0626 U06: diagnostic recorder read transcript matches the row receipt", () => {
+  const entry = (kind, result) => ({
+    identity: replayIdentity(kind.startsWith("input.") ? [kind, []] : [kind, "SELECT test", [], []]),
+    result,
+  });
+  const make = (script, vector) => ({
+    script, d1: vector.length, d1PerQueryRows: vector,
+    d1RowsReturned: vector.reduce((sum, n) => sum + n, 0),
+  });
+  const session = entry("d1.first", { id: "synthetic" });
+  const input = entry("input.Date.now", 100);
+  const rows = entry("d1.raw", [[1], [2], [3], [4], [5]]);
+  const summary = entry("d1.all", { results: [{ count: 0 }] });
+  const empty = entry("d1.raw", []);
+  for (const [script, vector] of [
+    [[session, input, rows], [1, 5]],
+    [[input, session, summary, empty], [1, 1, 0]],
+    [[session, summary], [1, 1]],
+    [[session], [1]],
+    [[session, entry("d1.first", null)], [1, 0]],
+  ]) {
+    const receipt = make(script, vector);
+    assert.equal(combinedHealthReadTranscriptMismatch(receipt), false);
+    const corrupt = [
+      { ...receipt, script: undefined },
+      { ...receipt, script: [...script, entry("r2.get", null)] },
+      { ...receipt, script: [...script, entry("d1.run", { results: [] })] },
+      { ...receipt, script: [...script, entry("d1.batch", [])] },
+      { ...receipt, script: [...script, { identity: "bad", result: null }] },
+      { ...receipt, script: [...script, entry("input.unknown", 0)] },
+      { ...receipt, script: script.slice(0, -1) },
+      { ...receipt, d1: receipt.d1 + 1 },
+      { ...receipt, d1RowsReturned: receipt.d1RowsReturned + 1 },
+      { ...receipt, d1PerQueryRows: [...vector, 0] },
+      { ...receipt, d1PerQueryRows: vector.map((n, i) => i === 0 ? String(n) : n) },
+      { ...receipt, d1PerQueryRows: [ , ...vector.slice(1)] },
+      { ...receipt, script: [ , ...script.slice(1)] },
+    ];
+    // An input-only final record need not change D1 accounting; all test
+    // scripts above end with a D1 read.
+    for (const bad of corrupt) assert.equal(combinedHealthReadTranscriptMismatch(bad), true);
+  }
+  const mismatch = [
+    make([session, entry("d1.raw", [{ count: 5 }])], [1, 1]),
+    make([session, entry("d1.raw", [, [1]])], [1, 2]),
+    make([session, entry("d1.all", { results: [[5]] })], [1, 1]),
+    make([session, entry("d1.all", { results: null })], [1, 0]),
+    make([entry("d1.first", false)], [1]),
+    make([{ identity: session.identity }], [1]),
+    make([{ ...session, identity: replayIdentity(["d1.first", "SELECT test"]) }], [1]),
+    make([session, rows, summary], [1, 1, 5]),
+  ];
+  for (const receipt of mismatch) assert.equal(combinedHealthReadTranscriptMismatch(receipt), true);
+  assert.equal(combinedHealthReadTranscriptMismatch(null), true);
+});
+
 // Explicit combined-source diagnostic. #456 alone intentionally does not
 // mount #505's bounded candidates; CURRENT must not pass bounded mode.
 // Run only in a disposable combined checkout with the selected route mapping
@@ -6437,6 +6544,7 @@ test("MIG-0639 / MIG-0626 U06: combined-checkout actual bounded route recorder p
         // credentials or any response bodies on assertion failure.
         assert.equal(receipt.status, expected.expectedStatus, label + " HTTP status");
         assert.equal(receipt.healthDiagnosticBodyMismatch, false, label + " independent private HTTP contract");
+        assert.equal(combinedHealthReadTranscriptMismatch(receipt), false, label + " recorded D1 read transcript");
         // Explicit CURRENT negative control must fail for the intended D1
         // receipt, not merely fail on startup/fixture/HTTP/import errors.
         // Exercise every route and repeat the normal seed after the limit.
