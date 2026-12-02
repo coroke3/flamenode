@@ -285,6 +285,11 @@ test("MIG-0689: joined feature-list receipts stay bounded and preserve CostGuard
     expiryPad + "not-a-number" + expiryPad,
     "x".repeat(180_000),
     "garbage".repeat(30_000),
+    // These three characters are not ECMAScript whitespace or numeric syntax.
+    // They now have a bounded nonnumeric receipt; the deny decision is unchanged.
+    "0x" + "F".repeat(18_000) + "\u0085",
+    "0x" + "F".repeat(18_000) + "\u180e",
+    "0x" + "F".repeat(18_000) + "\u200b",
   ];
   const unicodeExpiryPad = "\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff".repeat(900);
   const radixExpiries = new Map([
@@ -329,10 +334,10 @@ test("MIG-0689: joined feature-list receipts stay bounded and preserve CostGuard
     // INTEGER affinity preserves hex and malformed numeric TEXT. Do not CAST:
     // JS compares a whitespace-padded hexadecimal expiry as its numeric value.
     ["maintenance", malformed, expiryPad + "0xFFFFFFFF" + expiryPad, allow],
-    ...impossibleExpiries.map((expiry) => ["maintenance", null, expiry, allow]),
+    ...impossibleExpiries.slice(0, 3).map((expiry) => ["maintenance", null, expiry, allow]),
     // Strict ASCII radix literals retain the exact JS Number value.
     ...Array.from(radixExpiries.keys(), (expiry) => ["maintenance", null, expiry, allow]),
-    // Non-ECMAScript whitespace must not be silently removed.
+    // Non-ECMAScript whitespace is rejected via the nonnumeric receipt, not trimmed.
     ["maintenance", malformed, "0x" + "F".repeat(18_000) + "\u0085", allow],
     ["maintenance", malformed, "0x" + "F".repeat(18_000) + "\u180e", allow],
     ["maintenance", malformed, "0x" + "F".repeat(18_000) + "\u200b", allow],
