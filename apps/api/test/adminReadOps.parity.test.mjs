@@ -3490,11 +3490,12 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(refused.body, { error: "unavailable" });
       assert.equal(refused.stats.statements, 2, "one combined query even for a refused set");
       assert.equal(refused.stats.writes, 0);
-      assert.ok(rawReceipt.length > 0);
-      for (const row of rawReceipt) {
-        assert.equal(row.__raw_text_overflow, 1);
-        assert.ok(Object.entries(row).every(([key, value]) => key === "__raw_text_overflow" || value === null));
-      }
+      assert.equal(rawReceipt.length, 1, "overflow returns only the receipt header");
+      assert.equal(rawReceipt[0].__raw_text_overflow, 1);
+      assert.equal(rawReceipt[0].__ordinal, 0);
+      assert.ok(Number.isSafeInteger(rawReceipt[0].__selected_count));
+      assert.ok(Object.entries(rawReceipt[0]).every(([key, value]) =>
+        ["__raw_text_overflow", "__ordinal", "__selected_count"].includes(key) || value === null));
       assert.doesNotMatch(JSON.stringify(rawReceipt), new RegExp(canary));
       assert.doesNotMatch(refused.text, new RegExp(canary));
       // Repeated scalar keys for these two CURRENT pages use the first
@@ -3533,11 +3534,75 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(prefix.body.rows.every(row => row.linked_count === 0 &&
         row.eligible_count === 0 && row.synced_count === 0), "empty relations have zero counts");
       assert.equal(rawReceipt.length, 101);
-      assert.ok(Object.entries(rawReceipt.at(-1)).every(([key, value]) => key === "__raw_text_overflow" ? value === 0 : value === null));
+      assert.equal(rawReceipt[0].__selected_count, 101);
+      assert.equal(rawReceipt[0].__ordinal, 0);
+      assert.equal(rawReceipt[0].__raw_text_overflow, 0);
+      assert.ok(Object.entries(rawReceipt[0]).every(([key, value]) =>
+        ["__raw_text_overflow", "__ordinal", "__selected_count"].includes(key) || value === null));
+      assert.deepEqual(rawReceipt.slice(1).map(row => row.__ordinal), Array.from({length: 100}, (_, i) => i + 1));
       assert.doesNotMatch(JSON.stringify(rawReceipt), new RegExp(canary));
       assert.ok(Buffer.byteLength(prefix.text, "utf8") <= limit);
     } finally {
       sqlite.exec("ROLLBACK TO mig0626_playlist_envelope; RELEASE mig0626_playlist_envelope");
+    }
+  });
+
+  test("MIG-0626 playlist receipts reject omitted and contradictory rows before formatting", async () => {
+    const endpoint = "/api/admin-read/ops/youtube-playlists";
+    const faults = [
+      rows => [],
+      rows => rows.slice(1),
+      rows => rows.slice(0, -1),
+      rows => [rows[0], ...rows.slice(1).reverse()],
+      rows => [{ ...rows[0], __selected_count: 0 }, ...rows.slice(1)],
+      rows => [{ ...rows[0], event_title: "unexpected" }, ...rows.slice(1)],
+      rows => [rows[0], { ...rows[1], __ordinal: 0 }, ...rows.slice(2)],
+      rows => [rows[0], { ...rows[1], linked_count: -1 }, ...rows.slice(2)],
+      rows => [rows[0], { ...rows[1], event_id: undefined }, ...rows.slice(2)],
+      rows => [rows[0], rows[1], { ...rows[2], event_id: rows[1].event_id }, ...rows.slice(3)],
+    ];
+    const baseline = await call(endpoint, ADMIN);
+    assert.equal(baseline.status, 200);
+    assert.ok(baseline.body.rows.length >= 2);
+    for (const fault of faults) {
+      const d1 = createD1(sqlite);
+      const prepare = d1.prepare;
+      let injected = 0;
+      d1.prepare = sql => {
+        const prepared = prepare(sql);
+        if (!sql.includes("AS __selected_count")) return prepared;
+        const bind = prepared.bind;
+        prepared.bind = (...params) => {
+          const bound = bind(...params);
+          const all = bound.all;
+          bound.all = async () => {
+            const receipt = await all();
+            injected++;
+            return { ...receipt, results: fault(receipt.results) };
+          };
+          return bound;
+        };
+        return prepared;
+      };
+      const response = await call(endpoint, ADMIN, { d1 });
+      assert.equal(injected, 1);
+      assert.equal(response.status, 503);
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual(response.body, { error: "unavailable" });
+      assert.equal(response.stats.statements, 2);
+      assert.equal(response.stats.writes, 0);
+      assert.equal(response.stats.batches, 0);
+    }
+    sqlite.exec("SAVEPOINT mig0626_playlist_empty_receipt");
+    try {
+      sqlite.exec("DELETE FROM event_youtube_playlist_sync");
+      const empty = await call(endpoint, ADMIN);
+      assert.equal(empty.status, 200);
+      assert.deepEqual(empty.body.rows, []);
+      assert.equal(empty.body.hasMore, false);
+      assert.equal(empty.stats.statements, 2);
+    } finally {
+      sqlite.exec("ROLLBACK TO mig0626_playlist_empty_receipt; RELEASE mig0626_playlist_empty_receipt");
     }
   });
 

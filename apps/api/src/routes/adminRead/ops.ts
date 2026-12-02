@@ -1163,6 +1163,11 @@ function buildYoutubePlaylistConfigSql(where: string): string {
       WHERE ve.event_id IN (SELECT event_id FROM admitted_ids)
       GROUP BY ve.event_id
     )
+    SELECT NULL AS event_id, NULL AS event_title, NULL AS playlist_id, NULL AS enabled, NULL AS sync_mode, NULL AS sync_interval_minutes, NULL AS sync_status, NULL AS next_sync_at, NULL AS last_synced_at, NULL AS last_full_scan_at, NULL AS last_error, NULL AS linked_count, NULL AS eligible_count, NULL AS synced_count,
+      CASE WHEN admission.raw_text_bytes > admission.max_raw_text_bytes THEN 1 ELSE 0 END AS __raw_text_overflow,
+      0 AS __ordinal, (SELECT COUNT(*) FROM numbered) AS __selected_count
+    FROM admission
+    UNION ALL
     SELECT
       CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.event_id ELSE NULL END AS event_id,
       CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.event_title ELSE NULL END AS event_title,
@@ -1178,9 +1183,60 @@ function buildYoutubePlaylistConfigSql(where: string): string {
       CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN COALESCE(counts.linked_count, 0) ELSE NULL END AS linked_count,
       CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN COALESCE(counts.eligible_count, 0) ELSE NULL END AS eligible_count,
       CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN COALESCE(counts.synced_count, 0) ELSE NULL END AS synced_count,
-      CASE WHEN admission.raw_text_bytes > admission.max_raw_text_bytes THEN 1 ELSE 0 END AS __raw_text_overflow
+      0 AS __raw_text_overflow, numbered.ordinal AS __ordinal, NULL AS __selected_count
     FROM numbered CROSS JOIN admission LEFT JOIN counts ON counts.event_id = numbered.event_id
-    ORDER BY numbered.ordinal`;
+    WHERE numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes
+    ORDER BY __ordinal`;
+}
+
+type PlaylistConfigRow = Omit<AdminYoutubePlaylistsResponse["rows"][number], "health">;
+const PLAYLIST_RECEIPT_FIELDS = [
+  "event_id", "event_title", "playlist_id", "enabled", "sync_mode",
+  "sync_interval_minutes", "sync_status", "next_sync_at", "last_synced_at",
+  "last_full_scan_at", "last_error", "linked_count", "eligible_count", "synced_count",
+] as const;
+
+/** The single SELECT always emits a count header, even for a genuine empty list.
+ * Never interpret a missing/truncated receipt as a successful empty/partial list.
+ * Return only the explicitly projected fields; no provider extras enter the DTO.
+ */
+function decodePlaylistConfigReceipt(raw: unknown): { rows: PlaylistConfigRow[]; hasMore: boolean } | null {
+  try {
+    if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_PLAYLIST_SYNC_ROWS + 1) return null;
+    const own = (record: unknown, key: string) => {
+      if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error("invalid receipt");
+      const property = Object.getOwnPropertyDescriptor(record, key);
+      if (!property || !("value" in property)) throw new Error("invalid receipt");
+      return property.value;
+    };
+    const header = raw[0];
+    const count = own(header, "__selected_count");
+    if (!Number.isSafeInteger(count) || count < 0 || count > MAX_PLAYLIST_SYNC_ROWS + 1 ||
+        own(header, "__ordinal") !== 0 || own(header, "__raw_text_overflow") !== 0 ||
+        PLAYLIST_RECEIPT_FIELDS.some(key => own(header, key) !== null) ||
+        raw.length !== Math.min(count, MAX_PLAYLIST_SYNC_ROWS) + 1) return null;
+    const rows: PlaylistConfigRow[] = [];
+    const ids = new Set<string>();
+    for (let i = 1; i < raw.length; i++) {
+      const record = raw[i];
+      if (own(record, "__ordinal") !== i || own(record, "__selected_count") !== null ||
+          own(record, "__raw_text_overflow") !== 0) return null;
+      const row = Object.fromEntries(PLAYLIST_RECEIPT_FIELDS.map(key => [key, own(record, key)]));
+      if (typeof row.event_id !== "string" || typeof row.event_title !== "string" ||
+          typeof row.sync_mode !== "string" || typeof row.sync_status !== "string" ||
+          (row.playlist_id !== null && typeof row.playlist_id !== "string") ||
+          (row.last_error !== null && typeof row.last_error !== "string") ||
+          !Number.isFinite(row.enabled) || !Number.isFinite(row.sync_interval_minutes) ||
+          [row.next_sync_at, row.last_synced_at, row.last_full_scan_at].some(v => v !== null && !Number.isFinite(v)) ||
+          [row.linked_count, row.eligible_count, row.synced_count].some(v => !Number.isSafeInteger(v) || v < 0) ||
+          ids.has(row.event_id)) return null;
+      ids.add(row.event_id);
+      rows.push(row as PlaylistConfigRow);
+    }
+    return { rows, hasMore: count > MAX_PLAYLIST_SYNC_ROWS };
+  } catch {
+    return null;
+  }
 }
 
 function playlistResponseFits(body: AdminYoutubePlaylistsResponse): boolean {
@@ -1219,18 +1275,12 @@ adminOpsRoutes.get("/youtube-playlists", async (c) => {
     params.push(statusFilter);
   }
   const where = conds.length > 0 ? " WHERE " + conds.join(" AND ") : "";
-  type PlaylistConfigRow = Omit<AdminYoutubePlaylistsResponse["rows"][number], "health"> & { __raw_text_overflow: number };
   const config = await c.env.DB.prepare(buildYoutubePlaylistConfigSql(where))
     .bind(...params, MAX_PLAYLIST_SYNC_ROWS + 1, MAX_OPS_HTTP_BYTES)
-    .all<PlaylistConfigRow>();
-  if (config.success !== true || !Array.isArray(config.results) ||
-      config.results.length > MAX_PLAYLIST_SYNC_ROWS + 1 ||
-      config.results.some(row => row.__raw_text_overflow !== 0)) {
-    return c.json({ error: "unavailable" }, 503);
-  }
-  const visible = config.results.slice(0, MAX_PLAYLIST_SYNC_ROWS)
-    .map(({ __raw_text_overflow: _overflow, ...row }) => row);
-  const hasMore = config.results.length > MAX_PLAYLIST_SYNC_ROWS;
+    .all<Record<string, unknown>>();
+  const decoded = config.success === true ? decodePlaylistConfigReceipt(config.results) : null;
+  if (!decoded) return c.json({ error: "unavailable" }, 503);
+  const { rows: visible, hasMore } = decoded;
 
   let rows: AdminYoutubePlaylistsResponse["rows"] = [];
   if (visible.length > 0) {
