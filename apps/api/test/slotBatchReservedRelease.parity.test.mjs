@@ -24,8 +24,22 @@ const slot=(id,props={})=>({
 });
 
 function setup({actor=ADMIN,staff=false,mode="normal",onFirst,mutate,
-  parentSessionState,cookieToken=SESSION_TOKEN}={}) {
+  transformSnapshot,parentSessionState,cookieToken=SESSION_TOKEN}={}) {
   const {db,sqlite,stats}=createAdminD1({onFirst});
+  if (transformSnapshot) {
+    const prepare = db.prepare;
+    db.prepare = sql => {
+      const prepared = prepare(sql);
+      if (!sql.includes("AS grouped_slots_json")) return prepared;
+      return {
+        ...prepared,
+        bind: (...params) => {
+          const statement = prepared.bind(...params);
+          return { ...statement, first: async () => transformSnapshot(await statement.first()) };
+        },
+      };
+    };
+  }
   seedBase(sqlite,{settings:mode});
   seedEvent(sqlite);
   sqlite.exec([
@@ -136,6 +150,38 @@ test("SA-063: malformed full audit snapshot stops before any D1 mutation batch",
         assert.equal(s.count("notification_outbox"), 0);
       } finally { s.sqlite.close(); }
     }
+  }
+});
+
+test("SA-063: contradictory selected/group receipts fail before any release, audit or notification", async () => {
+  for (const [key, value] of [
+    ["reserved_x_id_snapshot", null], ["display_name", "other"],
+    ["slot_label", null], ["start_time", 123], ["sort_order", null],
+    ["video_id", "other-video"], ["updated_at", 99],
+  ]) {
+    const s = setup({ transformSnapshot: receipt => {
+      // Keep the actual group receipt and stored row unchanged. Corrupt
+      // only the selected projection: the former full DML CAS could still
+      // succeed because selection preferred the group projection.
+      const selected = JSON.parse(receipt.slots_json);
+      selected[0][key] = value;
+      return { ...receipt, slots_json: JSON.stringify(selected) };
+    } });
+    try {
+      const ids = ["a", "b", "solo", "submitted"];
+      const before = ids.map(id => s.getSlot(id));
+      const response = await s.post();
+      assert.equal(response.status, 409, key);
+      assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+      assert.deepEqual(await response.json(), {
+        ok: false, message: "指定した枠の状態が変わりました。再試行してください。",
+      });
+      assert.deepEqual(ids.map(id => s.getSlot(id)), before);
+      assert.equal(s.stats.batches, 0);
+      assert.equal(s.count("audit_logs"), 0);
+      assert.equal(s.count("static_rebuild_queue"), 0);
+      assert.equal(s.count("notification_outbox"), 0);
+    } finally { s.sqlite.close(); }
   }
 });
 

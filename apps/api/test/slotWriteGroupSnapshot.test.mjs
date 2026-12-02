@@ -80,6 +80,37 @@ test("MIG-0656: reject incomplete or malformed fourteen-column audit receipts be
   assert.deepEqual(valid.rows, [anchor, sibling]);
 });
 
+test("SA-063: overlapping projections of one SELECT must agree on every audit field", () => {
+  const anchor = { ...row("a", { group: "g\u3000" }), sort_order: null,
+    display_name: "旧\u0000😀", slot_label: "", start_time: -1 };
+  const sibling = row("b", { group: "g\u3000" });
+  const conflict = { ok: false, message: "指定した枠の状態が変わりました。再試行してください。" };
+  const select = (selected, grouped) => selectBatchReservedReleaseSnapshot("e1", ["a"], {
+    slots_json: JSON.stringify([selected]), grouped_slots_json: JSON.stringify(grouped),
+  });
+  // Property order is not part of the row's identity.
+  const reordered = Object.fromEntries(Object.entries(anchor).reverse());
+  assert.deepEqual(select(anchor, [sibling, reordered]), { ok: true, rows: [reordered, sibling] });
+  for (const [key, value] of [
+    ["reserved_x_id_snapshot", null], ["display_name", "旧\u0000X"],
+    ["slot_label", null], ["start_time", null], ["sort_order", 0],
+    ["video_id", "different-video"], ["updated_at", 101],
+  ]) {
+    const altered = { ...anchor, [key]: value };
+    assert.deepEqual(select(anchor, [altered, sibling]), conflict, key);
+    assert.deepEqual(select(altered, [anchor, sibling]), conflict, key + " reverse");
+  }
+  // Even a conflicting copy that the raw-group filter would drop is not
+  // a valid receipt from the same SELECT.
+  assert.deepEqual(select(anchor, [anchor, sibling, { ...anchor, reservation_group_id: "other" }]), conflict);
+  const solo = { ...anchor, reservation_group_id: "\u3000" };
+  assert.deepEqual(select(solo, []), { ok: true, rows: [solo] });
+  assert.deepEqual(select(solo, [{ ...solo, reservation_group_id: "other" }]), conflict);
+  // Preserve the existing group-size/eligibility error precedence.
+  const over = [anchor, sibling, row("c", { group: "g\u3000" }), row("d", { group: "g\u3000" })];
+  assert.match(select(anchor, over).message, /3 件以内/);
+});
+
 test("SA-063 U02c-2a: one read expands raw whitespace-preserved group",()=>{
   const db=setup([row("a",{group:"g  "}),row("b",{group:"g  "}),row("solo")]);
   try{

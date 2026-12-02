@@ -91,5 +91,18 @@ export function selectBatchReservedReleaseSnapshot(
     row.reservation_group_id !== null && active.has(row.reservation_group_id));
   // Any hidden phantom member is still rejected by same-batch precondition
   // before release mutation, even if another blank group occupies the LIMIT 4.
-  return planBatchReservedRelease(eventId, selectedIds, selected, relevant);
+  const result = planBatchReservedRelease(eventId, selectedIds, selected, relevant);
+  if (!result.ok) return result;
+  // Both projections are from the SAME SELECT. The generic selection
+  // planner checks ownership/status/version, but the strict audit also
+  // consumes the remaining fields. Do not silently prefer a contradictory
+  // group image over a selected image (even one filtered as irrelevant).
+  const selectedById = new Map(selected.map(row => [row.id, row]));
+  if (grouped.some(row => {
+    const picked = selectedById.get(row.id);
+    return picked !== undefined && SLOT_COLUMNS.some(key => row[key] !== picked[key]);
+  })) {
+    return { ok: false, message: "指定した枠の状態が変わりました。再試行してください。" };
+  }
+  return result;
 }
