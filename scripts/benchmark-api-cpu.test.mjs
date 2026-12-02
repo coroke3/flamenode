@@ -12,7 +12,7 @@ import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
   baselineFirstExecutionOrder, evaluateBaselinePreflight, createUnmeasuredScenarioResult, runWarmCampaign,
-  assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport,
+  assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport, verifyBenchmarkAcceptanceReport,
   buildBenchmarkCampaignScenarios, reconcileBenchmarkCampaignSelection, reconcileBenchmarkCampaignVerdicts,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, enforceCpuCampaignHostContract, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, healthDiagnosticBodyContractMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
@@ -7210,4 +7210,83 @@ test("MIG-0639: declared measurements require actual HTTP status and explicit ex
   delete arithmetic[1].samples[0].unexpected;
   assert.equal(applyBudgetVerdicts(arithmetic, { resolutionMs: 0.1 }).quietBaseline, true);
   assert.equal(arithmetic[1].agg.verdict, "PASS");
+});
+
+test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 receipts", () => {
+  // A wholly synthetic complete source plan. Never a measured CPU result.
+  const plan = buildBenchmarkCampaignScenarios({ adminToken: "offline-fixture" });
+  const sha = "a".repeat(40);
+  const approved = { expectedCommit: sha, expectedScenarioIds: plan.map(s => s.id) };
+  let sequence = 0;
+  const results = plan.map(s => {
+    const named = Object.keys(s.warmModes ?? {});
+    const receipt = kind => ({ kind, cpuMs: 0.5, status: kind === "invalid" ? 400 : 200, unexpected: false,
+      bytes: 2, d1: 1, d1RowsReturned: 2, d1PerQueryRows: [2] });
+    return { id: s.id, title: s.title, runtimeClass: s.runtimeClass, expectedWarmKinds: named,
+      standardWarmupReceipts: [...WARM_KINDS, ...named].flatMap(kind => Array.from({ length: 10 }, () => receipt(kind))),
+      samples: [...WARM_KINDS, ...named].flatMap(kind => Array.from({ length: MIN_SAMPLES }, () => receipt(kind)))
+        .concat(Array.from({ length: MIN_SAMPLES }, () => {
+          const i = ++sequence;
+          return { ...receipt("cold"), coldGeneration: "b" + i, coldProcessId: 10, requestOrdinal: 1,
+            isFirstIsolateRequest: true, coldRecorder: { threadId: i, requestOrdinal: 1 } };
+        })) };
+  });
+  const opts = { resolutionMs: 0.1, standardWarmupCount: 10, measuredCount: MIN_SAMPLES };
+  const evidence = applyBudgetVerdicts(results, opts);
+  const inputs = { mode: "wrangler", d1: "replay", platform: "linux", arch: "x64", only: null, partial: false,
+    includePending: false, skipCold: false, supportsCold: true, requestedColdSamples: MIN_SAMPLES };
+  const env = enforceCpuMeasurementEnvironment(results, { ...inputs, coldSamples: MIN_SAMPLES, warmup: 10 });
+  const clean = { commit: sha, worktree: "clean" };
+  const provenance = benchmarkReportProvenance(results, clean, clean,
+    () => ({ status: 0, signal: null, stdout: "4.118.0" }), true);
+  const host = enforceCpuCampaignHostContract(results, env, { arch: "x64", nodeVersion: "v22.23.5",
+    wranglerVersion: provenance.wrangler, samplingUs: 100 });
+  const meta = { ...evidence, ...provenance, label: "LOCAL MEASUREMENT - NOT A PRODUCTION VALUE",
+    scenarioExecutionOrder: baselineFirstExecutionOrder(plan).map(s => s.id),
+    samplesPerKind: MIN_SAMPLES, warmupDiscarded: 10, resolutionMs: 0.1, baselineGateStopReason: null,
+    baselineGateStoppedEarly: false, mode: "wrangler (--d1 replay)", node: "v22.23.5", platform: "linux/x64",
+    samplingUs: 100, cleanupFailed: false, coldSamples: MIN_SAMPLES, invalidStandardWarmupScenarios: [],
+    measuredScenarioCount: plan.length, selectedPlanComplete: true, notMeasuredScenarios: [],
+    requiredWarmBaselineUnderMs: 4, measurementGateInputs: inputs,
+    measurementEnvironmentEligible: host.eligible, measurementEnvironmentStopReason: host.stopReason,
+    hostContractPassed: host.hostContractPassed, hostContractFailures: host.hostContractFailures };
+  const report = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results)));
+  assert.deepEqual(verifyBenchmarkAcceptanceReport(report, approved),
+    { localBudgetConsistency: true, commit: sha, scenarioCount: 155 });
+  for (const approval of [undefined, { ...approved, expectedCommit: "b".repeat(40) },
+    { ...approved, expectedScenarioIds: approved.expectedScenarioIds.slice(1) },
+    { ...approved, expectedScenarioIds: [...approved.expectedScenarioIds].reverse() }]) {
+    assert.throws(() => verifyBenchmarkAcceptanceReport(report, approval), /benchmark acceptance receipt/);
+  }
+  for (const patch of [{ sampleEvidenceVersion: 2 }, { selectedPlanComplete: undefined },
+    { measuredScenarioCount: 0 }, { quietBaseline: false }, { cleanupFailed: true },
+    { reportProvenanceChecksPassed: false }, { measurementEnvironmentEligible: false },
+    { hostContractPassed: false }, { resolutionMs: 0 }, { samplesPerKind: 49 }, { warmupDiscarded: 9 },
+    { measurementGateInputs: { ...inputs, partial: true, only: ["S4"] } }]) {
+    assert.throws(() => verifyBenchmarkAcceptanceReport({ ...report, meta: { ...report.meta, ...patch } }, approved),
+      /benchmark acceptance receipt/);
+  }
+  const route = report.results[0];
+  const changed = patch => ({ ...report, results: [{ ...route, ...patch }, ...report.results.slice(1)] });
+  assert.throws(() => verifyBenchmarkAcceptanceReport(changed({ id: "invented" }), approved), /inventory or verdict differs/);
+  assert.throws(() => verifyBenchmarkAcceptanceReport(changed({ agg: { ...route.agg, verdict: "FAIL" } }), approved),
+    /inventory or verdict differs/);
+  const tuple = route.samplesByKind.normal[0];
+  for (const bad of [[null, ...tuple.slice(1)], [tuple[0], 0, ...tuple.slice(2)],
+    [tuple[0], tuple[1], null, ...tuple.slice(3)], [tuple[0], tuple[1], false, null, tuple[4]]]) {
+    assert.throws(() => verifyBenchmarkAcceptanceReport(changed({ samplesByKind: { ...route.samplesByKind,
+      normal: [bad, ...route.samplesByKind.normal.slice(1)] } }), approved), /invalid observation receipt/);
+  }
+  const normal = route.agg.kinds.normal;
+  assert.throws(() => verifyBenchmarkAcceptanceReport(changed({ agg: { ...route.agg, kinds: { ...route.agg.kinds,
+    normal: { ...normal, d1PerQueryRowsBySample: [[-1], ...normal.d1PerQueryRowsBySample.slice(1)] } } } }), approved),
+    /invalid D1 row vector/);
+  assert.throws(() => verifyBenchmarkAcceptanceReport(changed({ samplesByKind: { ...route.samplesByKind,
+    normal: [[0.6, ...tuple.slice(1)], ...route.samplesByKind.normal.slice(1)] } }), approved), /aggregates differ/);
+  assert.throws(() => verifyBenchmarkAcceptanceReport(changed({ agg: { ...route.agg, kinds: { ...route.agg.kinds,
+    normal: { ...normal, p95: 99 } } } }), approved), /aggregates differ/);
+  const cold = route.agg.kinds.cold;
+  assert.throws(() => verifyBenchmarkAcceptanceReport(changed({ agg: { ...route.agg, kinds: { ...route.agg.kinds,
+    cold: { ...cold, coldStarts: [cold.coldStarts[1], ...cold.coldStarts.slice(1)] } } } }), approved),
+    /recomputed campaign fails acceptance/);
 });

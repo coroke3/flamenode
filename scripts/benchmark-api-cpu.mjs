@@ -915,6 +915,125 @@ export function createBenchmarkJsonReport(meta, results) {
 }
 
 /**
+ * Offline consistency checker for an externally approved full default campaign.
+ * It accepts parsed v1 JSON, not live sample objects. This is NOT attestation:
+ * a fabricated but self-consistent receipt cannot establish a real measurement.
+ * The caller must separately establish exact-source/fixture equivalence,
+ * authorization, dependency/timing disposition and any provider evidence.
+ */
+export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expectedScenarioIds } = {}) {
+  const fail = reason => { throw new Error("benchmark acceptance receipt: " + reason); };
+  const { meta, results: exported } = report ?? {};
+  const inputs = meta?.measurementGateInputs;
+  const empty = value => Array.isArray(value) && value.length === 0;
+  const count = value => Number.isSafeInteger(value) && value >= 0;
+  const same = (a, b) => {
+    // Compare JSON values, not object insertion order.
+    if (Object.is(a, b)) return true;
+    if (a === null || b === null || typeof a !== "object" || typeof b !== "object"
+      || Array.isArray(a) !== Array.isArray(b)) return false;
+    if (Array.isArray(a)) return a.length === b.length
+      && Array.from(b).every((value, i) => Object.hasOwn(a, i) && same(a[i], value));
+    const keys = Object.keys(b);
+    return Object.keys(a).length === keys.length
+      && keys.every(key => Object.hasOwn(a, key) && same(a[key], b[key]));
+  };
+  if (typeof expectedCommit !== "string" || !/^[a-f0-9]{40}$/.test(expectedCommit)
+    || !Array.isArray(expectedScenarioIds) || !expectedScenarioIds.length
+    || Array.from(expectedScenarioIds).some(id => typeof id !== "string" || !id)
+    || new Set(expectedScenarioIds).size !== expectedScenarioIds.length) fail("external source/plan approval required");
+  if (!meta || !Array.isArray(exported) || meta.sampleEvidenceVersion !== 1
+    || !same(meta.sampleEvidenceFields, ["cpuMs", "status", "unexpected", "bytes", "d1"])
+    || meta.commit !== expectedCommit || meta.commitAtStart !== expectedCommit || meta.commitAtEnd !== expectedCommit
+    || meta.label !== "LOCAL MEASUREMENT - NOT A PRODUCTION VALUE"
+    || inputs?.mode !== "wrangler" || inputs.d1 !== "replay" || inputs.only !== null
+    || inputs.partial !== false || inputs.includePending !== false || inputs.skipCold !== false
+    || meta.quietBaseline !== true || meta.baselineGateStoppedEarly !== false || meta.baselineGateStopReason !== null
+    || meta.measurementEnvironmentEligible !== true || meta.measurementEnvironmentStopReason !== null
+    || meta.hostContractPassed !== true || !empty(meta.hostContractFailures)
+    || meta.reportProvenanceChecksPassed !== true || !empty(meta.provenanceFailures) || meta.cleanupFailed !== false
+    || meta.selectedPlanComplete !== true || meta.measuredScenarioCount !== exported.length
+    || !empty(meta.notMeasuredScenarios) || !empty(meta.invalidStandardWarmupScenarios)
+    || meta.requiredWarmBaselineUnderMs !== QUIET_BASELINE_MAX_MS
+    || !count(meta.samplesPerKind) || meta.samplesPerKind < MIN_SAMPLES
+    || !count(meta.warmupDiscarded) || meta.warmupDiscarded < 10
+    || !count(meta.coldSamples) || meta.coldSamples < MIN_SAMPLES
+    || !Number.isFinite(meta.resolutionMs) || meta.resolutionMs < meta.samplingUs / 1000) {
+    fail("missing or ineligible full-campaign metadata");
+  }
+  const plan = buildBenchmarkCampaignScenarios({ adminToken: "report-verification-only" }, inputs);
+  if (!same(expectedScenarioIds, plan.map(row => row.id))
+    || exported.length !== plan.length) fail("external approved plan differs from source inventory");
+  assertBenchmarkCampaignCapacity(plan, { mode: inputs.mode, samples: meta.samplesPerKind,
+    warmup: meta.warmupDiscarded, coldSamples: meta.coldSamples, skipCold: false });
+  assertBenchmarkReportCapacity(plan, { mode: inputs.mode, samples: meta.samplesPerKind,
+    coldSamples: meta.coldSamples, skipCold: false });
+  const reconstructed = plan.map((scenario, index) => {
+    const row = exported[index];
+    const named = Object.keys(scenario.warmModes ?? {});
+    const kinds = [...WARM_KINDS, ...named, "cold"];
+    if (!row || row.id !== scenario.id || row.title !== scenario.title
+      || row.runtimeClass !== scenario.runtimeClass || !same(row.expectedWarmKinds, named)
+      || Object.hasOwn(row, "notMeasuredReason")
+      || !row.agg || !row.agg.kinds || !row.samplesByKind
+      || !same(Object.keys(row.samplesByKind).sort(), [...kinds].sort())
+      || !same(Object.keys(row.agg.kinds).sort(), [...kinds].sort())
+      || row.agg.verdict !== (row.id === "BASELINE" ? "NOISE_FLOOR" : "PASS")) fail("scenario inventory or verdict differs");
+    const samples = [];
+    for (const kind of kinds) {
+      const tuples = row.samplesByKind[kind];
+      const summary = row.agg.kinds[kind];
+      const n = kind === "cold" ? meta.coldSamples : meta.samplesPerKind;
+      if (!Array.isArray(tuples) || tuples.length !== n
+        || !Array.isArray(summary?.d1PerQueryRowsBySample) || summary.d1PerQueryRowsBySample.length !== n
+        || (kind === "cold" && (!Array.isArray(summary.coldStarts) || summary.coldStarts.length !== n))) fail("sample receipt counts differ");
+      for (let i = 0; i < n; i++) {
+        const tuple = tuples[i], vector = summary.d1PerQueryRowsBySample[i];
+        if (!Array.isArray(tuple) || tuple.length !== 5 || !Number.isFinite(tuple[0]) || tuple[0] < 0
+          || !Number.isSafeInteger(tuple[1]) || tuple[1] < 100 || tuple[1] > 599 || tuple[2] !== false
+          || !count(tuple[3]) || !count(tuple[4]) || !Array.isArray(vector) || vector.length !== tuple[4]) fail("invalid observation receipt");
+        let total = 0;
+        for (const value of vector) {
+          if (!count(value) || value > Number.MAX_SAFE_INTEGER - total) fail("invalid D1 row vector");
+          total += value;
+        }
+        const sample = { kind, cpuMs: tuple[0], status: tuple[1], unexpected: tuple[2],
+          bytes: tuple[3], d1: tuple[4], d1RowsReturned: total, d1PerQueryRows: vector };
+        if (kind === "cold") {
+          const receipt = summary.coldStarts[i];
+          if (!receipt || receipt.verified !== true) fail("invalid cold receipt");
+          Object.assign(sample, { coldGeneration: receipt.generation, coldProcessId: receipt.processId,
+            requestOrdinal: receipt.requestOrdinal, isFirstIsolateRequest: receipt.verified,
+            coldRecorder: receipt.recorder });
+        }
+        samples.push(sample);
+      }
+    }
+    const warmup = row.agg.standardWarmupEvidence;
+    if (!warmup || !Array.isArray(warmup.receipts)
+      || warmup.receipts.length !== meta.warmupDiscarded * (WARM_KINDS.length + named.length)) fail("invalid warmup receipt count");
+    return { id: scenario.id, title: scenario.title, runtimeClass: scenario.runtimeClass,
+      expectedWarmKinds: named, samples, standardWarmupReceipts: warmup.receipts };
+  });
+  const options = { resolutionMs: meta.resolutionMs, standardWarmupCount: meta.warmupDiscarded,
+    measuredCount: meta.samplesPerKind };
+  applyBudgetVerdicts(reconstructed, options);
+  const environment = enforceCpuMeasurementEnvironment(reconstructed, { ...inputs, only: inputs.only,
+    coldSamples: inputs.requestedColdSamples, warmup: meta.warmupDiscarded, baselineGateStopReason: null });
+  const host = enforceCpuCampaignHostContract(reconstructed, environment, { arch: inputs.arch, nodeVersion: meta.node,
+    wranglerVersion: meta.wrangler, samplingUs: meta.samplingUs });
+  if (!host.eligible || reconstructed.some(row => row.agg.verdict !== (row.id === "BASELINE" ? "NOISE_FLOOR" : "PASS"))) {
+    fail("recomputed campaign fails acceptance");
+  }
+  // Re-run the writer's metadata and receipt consistency checks on the
+  // reconstructed observations, then compare all published aggregate fields
+  // against the recomputed JSON form (including distributions and row counts).
+  const recomputed = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, reconstructed)));
+  if (!same(recomputed.results, exported)) fail("recomputed observations or aggregates differ");
+  return { localBudgetConsistency: true, commit: expectedCommit, scenarioCount: plan.length };
+}
+
+/**
  * Apply the run-level acceptance gate after all samples are collected.
  * A quiet BASELINE is mandatory: warm max < 4ms, with >= 50 valid samples in
  * each warm kind. Cold startup never changes the warm noise or budget verdict.
