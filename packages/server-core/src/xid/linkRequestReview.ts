@@ -17,7 +17,7 @@ import type { ServerCoreDb } from "../db.ts";
 import { formatOpsActorSection, overlayNotificationActorActiveX, type NotificationActor } from "../notifications/actor.ts";
 import { escapeDiscordMention, type DiscordBlock } from "../notifications/discordText.ts";
 import { assertValidWebhookPayload, sanitizeDiscordThreadName } from "../notifications/xidRequestChannel.ts";
-import { assertCondition, mutateWithAudit, type AtomicAuditMutationInput } from "../audit/mutate.ts";
+import { assertCondition, mutateWithAudit, planAtomicAuditMutationBudget, type AtomicAuditMutationInput } from "../audit/mutate.ts";
 import { D1_MAX_BATCH_QUERIES, D1_MAX_BIND_PARAMETERS, D1_RESERVED_CALLER_QUERIES, planD1AuditMutationBudget } from "../audit/mutateBudget.ts";
 import { buildStaticRebuildQueueBatch, STATIC_REBUILD_BULK_UPSERT_ROWS } from "../staticRebuild/enqueue.ts";
 import type { EnqueueStaticRebuildInput } from "../staticRebuild/types.ts";
@@ -2798,4 +2798,148 @@ export function planXIdSlotBindSnapshotPage(
       expectedRowCondition({ expectedCurrent: snapshotsById.get(row.id)! }),
     ))!,
   });
+}
+
+export type XIdSlotBindAtomicPageInput = {
+  // Trusted, already-authorized host snapshot AFTER acquiring the exact token.
+  request: Parameters<typeof planXIdSlotBindPageMarkerAssertion>[1]["request"];
+  expectedToken: XIdSlotBindCasToken;
+  actorUserId: string;
+  actorXUserId: string | null;
+  now: number;
+  // All consumed and reserved non-page queries in this invocation, including
+  // the host's authorization, attempt marker, and any reserved recovery.
+  // This unit conservatively adds its three authority reads and page SELECT.
+  callerQueryCountBeforeAuthority: number;
+};
+type XIdSlotBindAtomicPageDeferred = {
+  kind: "deferred";
+  reason: "invalid_input" | "budget" | "stale_request" | "authority_overflow" |
+    "resolution_overflow" | "read_failed" | "invalid_receipt" | "invalid_plan";
+};
+type XIdSlotBindAtomicPagePreparation =
+  | XIdSlotBindAtomicPageDeferred
+  | { kind: "empty" | "no_target" }
+  | { kind: "prepared"; mutation: AtomicAuditMutationInput; eventIds: string[]; deferred: number };
+
+/**
+ * Staged, one-page atomic assembly. Derive all assertions, rows and queue
+ * targets here from one captured request/token; never accept a caller's
+ * ready/planned receipt or caller-supplied mutation statements.
+ * The trusted host still owns actor authorization, attempt acquisition,
+ * request-wide budget accounting and recovery/completion. No route mounted.
+ */
+export async function prepareXIdSlotBindAtomicPage(
+  db: ServerCoreDb,
+  input: XIdSlotBindAtomicPageInput,
+): Promise<XIdSlotBindAtomicPagePreparation> {
+  const request = { ...input.request };
+  const expectedToken = { ...input.expectedToken };
+  const { actorUserId, actorXUserId, now, callerQueryCountBeforeAuthority } = input;
+  if (typeof request.id !== "string" || !request.id ||
+      request.status !== "approved" || request.slot_bind_status !== "pending" ||
+      typeof actorUserId !== "string" || !actorUserId.trim() ||
+      (actorXUserId !== null && (typeof actorXUserId !== "string" || !actorXUserId.trim())) ||
+      !Number.isSafeInteger(now) || now < 0 ||
+      !Number.isSafeInteger(callerQueryCountBeforeAuthority) || callerQueryCountBeforeAuthority < 0 ||
+      !Number.isSafeInteger(expectedToken.attemptCount) || expectedToken.attemptCount < 1 ||
+      typeof expectedToken.updatedAt !== "number" || !Number.isSafeInteger(expectedToken.updatedAt) ||
+      expectedToken.updatedAt < 0 || request.slot_bind_attempt_count !== expectedToken.attemptCount ||
+      request.slot_bind_updated_at !== expectedToken.updatedAt) {
+    return { kind: "deferred", reason: "invalid_input" };
+  }
+  const actorXValidationQueryCount = actorXUserId === null ? 0 : 1;
+  const authorityReadReserve = 3;
+  const preMutationAssertionCount = 3;
+  // One slot UPDATE, one queue UPSERT, one build-generation UPDATE; all
+  // three have changes assertions. Admission is deliberately conservative
+  // even if the page is empty or the authority read stops early.
+  const callerQueryCount = callerQueryCountBeforeAuthority + authorityReadReserve + 1;
+  if (callerQueryCount > D1_MAX_BATCH_QUERIES || !planD1AuditMutationBudget({
+    mutationStatementCount: 3, mutationAssertionCount: 3,
+    preMutationAssertionCount, auditEntryCount: 1, distinctActorCount: 1,
+    actorXValidationQueryCount, callerQueryCount,
+  }).withinLimit) return { kind: "deferred", reason: "budget" };
+
+  try {
+    const ready = await prepareXIdSlotBindAuthorityWithAssertions(db, request);
+    if (ready.kind !== "ready") return ready;
+    if (ready.preMutationAssertions.length !== 2) {
+      return { kind: "deferred", reason: "invalid_plan" };
+    }
+    const marker = planXIdSlotBindPageMarkerAssertion(db, {
+      request, expectedToken, authority: ready.authority,
+    });
+    const page = await prepareXIdSlotBindCandidatePage(db, {
+      requestedAuthUserId: request.requested_by_auth_user_id,
+      authority: ready.authority,
+      maxRowsPerChunk: 3,
+      actorXValidationQueryCount,
+      callerQueryCountBeforePage: callerQueryCountBeforeAuthority + authorityReadReserve,
+      preMutationAssertionCount,
+    });
+    if (page.kind !== "planned") return page;
+    const plan = planXIdSlotBindSnapshotPage(db, {
+      chunks: page.chunks, requestedAuthUserId: request.requested_by_auth_user_id,
+      authority: ready.authority, actorUserId, actorXUserId, now,
+    });
+    const queue = await buildStaticRebuildQueueBatch(db, plan.rebuildTargets);
+    // The current <=30 event page needs exactly one bulk UPSERT and the
+    // singleton generation UPDATE. Do not silently accept lost invalidation.
+    if (plan.eventIds.length === 0 || queue.acceptedTargetCount !== plan.eventIds.length ||
+        queue.statements.length !== 2 || queue.expectedChanges.length !== 2 ||
+        queue.expectedChanges[0] !== plan.eventIds.length || queue.expectedChanges[1] !== 1) {
+      return { kind: "deferred", reason: "invalid_plan" };
+    }
+    const mutation: AtomicAuditMutationInput = {
+      preMutationAssertions: [marker, ...ready.preMutationAssertions],
+      mutationStatements: [...plan.mutationStatements, ...queue.statements],
+      expectedMutationChanges: [...plan.expectedMutationChanges, ...queue.expectedChanges],
+      audits: plan.audits,
+      callerQueryCount,
+      staticRebuildWakeSource: "admin",
+    };
+    // Check the actual assembled statement/audit count as well as admission.
+    // mutateWithAudit independently enforces the bind and query ceilings.
+    if (!planAtomicAuditMutationBudget(mutation).withinLimit) {
+      return { kind: "deferred", reason: "budget" };
+    }
+    return { kind: "prepared", mutation, eventIds: plan.eventIds, deferred: page.deferred };
+  } catch {
+    return { kind: "deferred", reason: "invalid_plan" };
+  }
+}
+
+export type XIdSlotBindAtomicPageOutcome =
+  | XIdSlotBindAtomicPageDeferred
+  | { kind: "empty" | "no_target" }
+  | { kind: "committed"; eventIds: string[]; deferred: number }
+  | { kind: "outcome_unknown" };
+
+/**
+ * Staged one-page executor for an authorized host. All three authority
+ * fences, full-row CAS, strict audits and queue invalidations run in the
+ * existing atomic batch. A lost acknowledgement is deliberately not
+ * retried here: the host must reconcile fresh durable state before replay.
+ * Empty/no_target/committed are NOT authorization to complete the marker.
+ */
+export async function executeXIdSlotBindAtomicPage(
+  db: ServerCoreDb,
+  input: XIdSlotBindAtomicPageInput & {
+    loadWakeHost: QueueWakeHostLoader;
+    wakeSentKinds?: AtomicAuditMutationInput["wakeSentKinds"];
+  },
+): Promise<XIdSlotBindAtomicPageOutcome> {
+  const { loadWakeHost, wakeSentKinds } = input;
+  if (typeof loadWakeHost !== "function") return { kind: "deferred", reason: "invalid_input" };
+  const prepared = await prepareXIdSlotBindAtomicPage(db, input);
+  if (prepared.kind !== "prepared") return prepared;
+  try {
+    await mutateWithAudit(db, { ...prepared.mutation, wakeSentKinds }, loadWakeHost);
+  } catch {
+    // Conservative even for a failure before D1 dispatch: never infer a
+    // rollback from a provider exception or immediately repeat this plan.
+    return { kind: "outcome_unknown" };
+  }
+  return { kind: "committed", eventIds: prepared.eventIds, deferred: prepared.deferred };
 }

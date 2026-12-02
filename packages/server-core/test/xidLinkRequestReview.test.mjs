@@ -1984,6 +1984,65 @@ test("U05x-C2d staged authority reads exact canonical identities and defers inco
       q.params.filter(value => value === cap+1).length === 2));
     assert.match(queries[1].sql, /WITH candidates\(id\) AS \(VALUES/i);
     assert.equal(queries[2].params.at(-1),1);
+    // Compose the three fences, full-row slot CAS and both queue updates
+    // using the actual read-only Drizzle port; planning performs no D1 batch.
+    const { prepareXIdSlotBindAtomicPage, executeXIdSlotBindAtomicPage } =
+      await import("../src/xid/linkRequestReview.ts");
+    const slotColumns = Object.keys(getTableColumns(slots));
+    const slotInts = new Set(["start_time", "sort_order", "updated_at", "version"]);
+    const quote = name => '"' + name.replaceAll('"', '""') + '"';
+    sqlite.exec("CREATE TABLE slots (" + slotColumns.map(name => quote(name) +
+      (name === "id" ? " TEXT PRIMARY KEY" : slotInts.has(name) ? " INTEGER" : " TEXT")).join(",") + ")");
+    const slotRow = { id: "slot", event_id: "event", reserved_by_user_id: "applicant",
+      x_user_id: null, reserved_x_id_snapshot: "@@OLD ", display_name: null, slot_label: null,
+      start_time: 10, sort_order: 0, reservation_group_id: null, video_id: null,
+      status: "reserved", updated_at: 10, version: 1 };
+    sqlite.prepare("INSERT INTO slots VALUES (" + slotColumns.map(() => "?").join(",") + ")")
+      .run(...slotColumns.map(name => slotRow[name]));
+    const pageInput = { request: { ...request, id: "approved-request",
+      slot_bind_attempt_count: 1, slot_bind_updated_at: 20, updated_at: 10 },
+      expectedToken: { attemptCount: 1, updatedAt: 20 }, actorUserId: "reviewer",
+      actorXUserId: null, now: 30, callerQueryCountBeforeAuthority: 18 };
+    reads = 0; queries.length = 0;
+    const atomic = await prepareXIdSlotBindAtomicPage(drizzle(d1), pageInput);
+    assert.equal(atomic.kind, "prepared");
+    assert.equal(reads, 4);
+    assert.equal(atomic.mutation.preMutationAssertions.length, 3);
+    assert.equal(atomic.mutation.mutationStatements.length, 3);
+    assert.deepEqual(atomic.mutation.expectedMutationChanges, [1, 1, 1]);
+    assert.deepEqual(atomic.eventIds, ["event"]);
+    assert.equal(atomic.deferred, 0);
+    assert.equal(atomic.mutation.callerQueryCount, 22);
+    assert.equal(atomic.mutation.staticRebuildWakeSource, "admin");
+    assert.deepEqual(atomic.mutation.audits[0].before, slotRow);
+    assert.deepEqual(atomic.mutation.audits[0].after,
+      { ...slotRow, x_user_id: "canonical", updated_at: 30, version: 2 });
+    const dialect = new SQLiteSyncDialect();
+    const composed = atomic.mutation.preMutationAssertions.map(statement => dialect.sqlToQuery(statement.getSQL()));
+    assert.match(composed[0].sql, /slot_bind_attempt_count/i);
+    assert.match(composed[1].sql, /x_user_account_links/i);
+    assert.match(composed[2].sql, /x_user_aliases/i);
+    assert.ok(composed.every(query => query.params.length <= 100));
+    const queueSql = atomic.mutation.mutationStatements.slice(1).map(statement => dialect.sqlToQuery(statement.getSQL()));
+    assert.match(queueSql[0].sql, /INSERT INTO static_rebuild_queue/i);
+    assert.match(queueSql[1].sql, /UPDATE public_build_state/i);
+    assert.deepEqual(await prepareXIdSlotBindAtomicPage(drizzle(d1), {
+      ...pageInput, callerQueryCountBeforeAuthority: 50,
+    }), { kind: "deferred", reason: "budget" });
+    assert.equal(reads, 4);
+    assert.deepEqual(await prepareXIdSlotBindAtomicPage(drizzle(d1), {
+      ...pageInput, expectedToken: { attemptCount: 2, updatedAt: 20 },
+    }), { kind: "deferred", reason: "invalid_input" });
+    assert.equal(reads, 4);
+    // No wake host, no dispatch or authority read.
+    assert.deepEqual(await executeXIdSlotBindAtomicPage(drizzle(d1), pageInput),
+      { kind: "deferred", reason: "invalid_input" });
+    assert.equal(reads, 4);
+    sqlite.exec("DELETE FROM slots");
+    reads = 0;
+    assert.deepEqual(await prepareXIdSlotBindAtomicPage(drizzle(d1), pageInput), { kind: "empty" });
+    assert.equal(reads, 4);
+    sqlite.exec("DROP TABLE slots");
     // Staged authority fences reuse the exact read queries. Both assertions
     // must accompany the request/target marker and mutation batch.
     const fenced = await prepareXIdSlotBindAuthorityWithAssertions(drizzle(d1), request);
