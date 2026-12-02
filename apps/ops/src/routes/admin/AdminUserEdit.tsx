@@ -34,13 +34,16 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
   const { user, xUserIds, truncated } = data;
   const [busy, setBusy] = React.useState(false);
   const busyRef = React.useRef(false);
+  const [unverified, setUnverified] = React.useState(false);
+  const unverifiedRef = React.useRef(false);
+  const locked = busy || unverified;
   const [banReason, setBanReason] = React.useState("");
   const [banConfirmReason, setBanConfirmReason] = React.useState<string | null>(null);
   React.useEffect(() => { setBanConfirmReason(null); }, [user.id, user.is_banned]);
   const [error, setError] = React.useState("");
   const [success, setSuccess] = React.useState<{ message: string; pendingPublicReflection?: boolean } | null>(null);
   async function run(action: () => Promise<UserEditResult>, message: string): Promise<void> {
-    if (!acquireAdminUserWriteLock(busyRef)) return;
+    if (unverifiedRef.current || !acquireAdminUserWriteLock(busyRef)) return;
     setBusy(true);
     setError("");
     setSuccess(null);
@@ -54,6 +57,12 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
         onAccessRevoked("/dashboard");
         return;
       }
+      if (result.status === "unverified") {
+        unverifiedRef.current = true;
+        setUnverified(true);
+        setError("保存結果を確認できません。再送信せず、ページを再読み込みして現在の状態を確認してください。");
+        return;
+      }
       if (result.status !== "ok" || !result.data.ok) {
         setError(result.status === "ok"
           ? (result.data.message ?? "操作に失敗しました。")
@@ -63,7 +72,9 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
       setSuccess({ message, pendingPublicReflection: result.data.pendingPublicReflection });
       onSaved();
     } catch {
-      setError("操作を処理できませんでした。再度お試しください。");
+      unverifiedRef.current = true;
+      setUnverified(true);
+      setError("保存結果を確認できません。再送信せず、ページを再読み込みして現在の状態を確認してください。");
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -92,7 +103,7 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
         <h2 style={headingStyle}>ロール</h2>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           {(["user", "moderator", "admin"] as const).map((role) =>
-            <button key={role} type="button" disabled={busy} aria-pressed={user.role === role}
+            <button key={role} type="button" disabled={locked} aria-pressed={user.role === role}
               className={"fn-btn fn-btn-sm " + (user.role === role ? "fn-btn-primary" : "fn-btn-ghost")}
               onClick={() => { void run(() => writes.setRole(user.id, role), "ロールを " + role + " に変更しました。"); }}>
               {role}
@@ -103,27 +114,27 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
         <h2 style={headingStyle}>BAN 状態</h2>
         <p style={helpStyle}>現在: {user.is_banned === 1 ? "BAN 中" : "通常"}</p>
         {user.is_banned === 1 ?
-          <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy}
+          <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={locked}
             onClick={() => { void run(() => writes.setBanned(user.id, 0), "BAN を解除しました。"); }}>
             BAN を解除
           </button> :
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
             <input className="fn-input" type="text" value={banReason} maxLength={500}
-              placeholder="BAN 理由 (必須)" aria-label="BAN 理由"
+              placeholder="BAN 理由 (必須)" aria-label="BAN 理由" disabled={locked}
               onChange={(event) => {
                 setBanReason(event.target.value);
                 setBanConfirmReason(null);
               }} />
             <button type="button" className="fn-btn fn-btn-danger fn-btn-sm"
-              disabled={busy || !banReason.trim()}
-              onClick={() => { if (!busy && banReason.trim()) setBanConfirmReason(banReason.trim()); }}>BAN</button>
+              disabled={locked || !banReason.trim()}
+              onClick={() => { if (!locked && banReason.trim()) setBanConfirmReason(banReason.trim()); }}>BAN</button>
           </div>}
       </section>
       <section>
         <h2 style={headingStyle}>開催権限</h2>
         <p style={helpStyle}>ON のユーザーは将来のイベント作成権限候補として扱います。開催申請フローは作成しません。</p>
         <button type="button" className={"fn-btn fn-btn-sm " + (user.can_create_events === 1 ? "fn-btn-primary" : "fn-btn-ghost")}
-          disabled={busy} aria-pressed={user.can_create_events === 1}
+          disabled={locked} aria-pressed={user.can_create_events === 1}
           onClick={() => { void run(
             () => writes.setCanCreateEvents(user.id, inverse(user.can_create_events)),
             "開催権限を更新しました。"); }}>
@@ -133,7 +144,7 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
       <section>
         <h2 style={headingStyle}>通知</h2>
         <button type="button" className={"fn-btn fn-btn-sm " + (user.is_notification_enabled === 1 ? "fn-btn-primary" : "fn-btn-ghost")}
-          disabled={busy} aria-pressed={user.is_notification_enabled === 1}
+          disabled={locked} aria-pressed={user.is_notification_enabled === 1}
           onClick={() => { void run(
             () => writes.setNotifications(user.id, inverse(user.is_notification_enabled)),
             "通知設定を更新しました。"); }}>
@@ -150,7 +161,7 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
               ? <span key={id} className="fn-muted fn-text-sm">
                   @{id}（操作できないID）
                 </span>
-              : <button key={id} type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy}
+              : <button key={id} type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={locked}
                   onClick={() => { void run(() => writes.refreshXIcon(id), "@" + id + " のアイコンを再計算しました。"); }}>
                   @{id}
                 </button>)}
@@ -163,9 +174,9 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
         confirmLabel="BAN する"
         cancelLabel="キャンセル"
         tone="danger"
-        busy={!canConfirmUserBan(banReason, banConfirmReason, busy, user.is_banned === 1)}
+        busy={!canConfirmUserBan(banReason, banConfirmReason, locked, user.is_banned === 1)}
         onConfirm={() => {
-          if (!canConfirmUserBan(banReason, banConfirmReason, busy, user.is_banned === 1)) return;
+          if (!canConfirmUserBan(banReason, banConfirmReason, locked, user.is_banned === 1)) return;
           const reason = banConfirmReason!;
           setBanConfirmReason(null);
           void run(() => writes.setBanned(user.id, 1, reason), "BAN しました。");

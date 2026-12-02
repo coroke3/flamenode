@@ -5,7 +5,7 @@ import type { OpsFetch } from "./read.js";
 
 export type UserAdminRole = "user" | "moderator" | "admin";
 export type AdminGuardedWriteResult<T extends { ok: boolean }> =
-  OpsWriteResult<T> | { status: "forbidden" };
+  OpsWriteResult<T> | { status: "forbidden" } | { status: "unverified" };
 export type UserEditResult = AdminGuardedWriteResult<AdminOpsResult>;
 
 /**
@@ -20,14 +20,18 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
   body: object,
 ): Promise<AdminGuardedWriteResult<T>> {
   let forbidden = false;
+  let unverified = false;
+  let responseStatus: number | null = null;
   const result = await send<T>(async (url, init) => {
     // These privileged requests must not follow 307/308 and replay a write
     // body at another destination. A followed denial/success is not proof
     // of this operation's result; never decode its body or retry the write.
     const response = await fetchFn(url, { ...init, redirect: "error" });
     const status = response.status;
+    responseStatus = status;
     if (response.redirected || response.type === "opaqueredirect" || response.type === "opaque" ||
         status === 0 || (status >= 300 && status < 400)) {
+      unverified = true;
       throw new Error("unexpected_admin_write_receipt");
     }
     if (status === 403) {
@@ -35,9 +39,20 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
       // The status alone revokes access; do not await or interpret the denied body.
       return new Response(null, { status: 403 });
     }
+    // Hono returns 200 on success and 400/404/409/413 for known application
+    // rejections. Any other status (including 202 and 5xx) is not a commit receipt.
+    if (status !== 401 && status !== 200 && ![400, 404, 409, 413].includes(status)) {
+      unverified = true;
+      return new Response(null, { status: 503 });
+    }
     return response;
   }, method, path, body);
-  return forbidden ? { status: "forbidden" } : result;
+  if (forbidden) return { status: "forbidden" };
+  if (unverified || result.status === "unavailable" ||
+      (result.status === "ok" && responseStatus === 200 && !result.data.ok)) {
+    return { status: "unverified" };
+  }
+  return result;
 }
 
 /** Encode an exact persisted ID, never a browser-normalized dot segment.
