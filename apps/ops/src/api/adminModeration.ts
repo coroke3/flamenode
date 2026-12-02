@@ -33,10 +33,14 @@ function validModerationReceipt(data: AdminModerationResponse, filters: Moderati
   if (data.type !== type || data.status !== status || data.overdue !== filters.overdue ||
       !Number.isSafeInteger(data.now) || data.now < 0 || data.cases.length > MODERATION_LIMIT) return false;
   const ids = new Set<string>();
+  // Hono returns ORDER BY c.created_at DESC; preserve ties and raw timestamps.
+  let previousCreatedAt = Infinity;
   for (const row of data.cases) {
     if (!row.id || ids.has(row.id) || row.status !== status ||
         (type !== "all" && row.case_type !== type) ||
         (filters.overdue && (row.due_at === null || !(row.due_at < data.now)))) return false;
+    if (!Number.isFinite(row.created_at) || row.created_at > previousCreatedAt) return false;
+    previousCreatedAt = row.created_at;
     ids.add(row.id);
   }
   return true;

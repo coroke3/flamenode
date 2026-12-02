@@ -101,6 +101,35 @@ test("MIG-0731 U03a: moderation receipt matches the exact Hono filters and 100-r
     { type: "unknown", status: "unknown", overdue: false }, "ok");
 });
 
+test("MIG-0731 U03a: moderation read preserves raw created_at descending order and ties", async () => {
+  const filters = { type: "all", status: "open", overdue: true };
+  const cases = [
+    [[], "ok"], [[0], "ok"], [[-1], "ok"], [[now, now, 0, -1], "ok"],
+    [[now * 1000, now, 0], "ok"], [[now, now * 1000], "unavailable"],
+    [[0, 1], "unavailable"], [[now, now - 2, now - 1], "unavailable"],
+    [[-2, -1], "unavailable"], [[now - 1, now - 1, now - 1], "ok"],
+    [[NaN], "unavailable"], [[Infinity], "unavailable"],
+    [[-Infinity], "unavailable"],
+    [Array.from({ length: 100 }, (_, i) => now - i), "ok"],
+    [Array.from({ length: 100 }, (_, i) => now - i + (i === 99 ? 2 : 0)), "unavailable"],
+  ];
+  for (const [timestamps, expected] of cases) {
+    let calls = 0;
+    const client = createAdminModerationApi(async (path, init) => {
+      calls++;
+      assert.equal(path, moderationReadPath(filters));
+      assert.equal(init.method, "GET");
+      assert.equal(init.cache, "no-store");
+      return resp(200, { ...fixture, cases: timestamps.map((created_at, i) =>
+        ({ ...fixture.cases[0], id: "case/" + i, created_at })) });
+    });
+    const result = await client.list(filters);
+    assert.equal(result.status, expected, JSON.stringify(timestamps));
+    if (result.status === "ok") assert.deepEqual(result.data.cases.map(row => row.created_at), timestamps);
+    assert.equal(calls, 1);
+  }
+});
+
 test("MIG-0731 U03a: unmounted display includes overdue + escaped private note, never write form", () => {
   const markup = renderToStaticMarkup(React.createElement(AdminModerationContent, {
     data: fixture, filters: { type: "all", status: "open", overdue: true },
