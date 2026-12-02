@@ -2382,3 +2382,97 @@ test("U05x-C2m guarded completion uses fresh authority, absence and full request
     assert.equal(batches,0);
   } finally { sqlite.close(); }
 });
+
+test("U05x-C2n staged guarded attempt uses complete request CAS, bounded token and explicit budget", async () => {
+  const { prepareXIdSlotBindGuardedAttempt } = await import("../src/xid/linkRequestReview.ts");
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    const columns = Object.keys(getTableColumns(xIdentityRequests));
+    const ints = new Set(["revert_deadline_at", "decided_at", "slot_bind_attempt_count",
+      "slot_bind_updated_at", "requested_at", "updated_at"]);
+    const quote = name => '"' + name.replaceAll('"', '""') + '"';
+    sqlite.exec("CREATE TABLE x_identity_requests (" + columns.map(name => quote(name) +
+      (name === "id" ? " TEXT PRIMARY KEY" : ints.has(name) ? " INTEGER" : " TEXT")).join(",") +
+      "); CREATE TABLE audit_write (receipt TEXT NOT NULL);");
+    const row = { ...Object.fromEntries(columns.map(name => [name, null])),
+      id: "req", request_type: "existing_link", status: "approved", requested_by_auth_user_id: "applicant",
+      requested_x_id: "old", target_x_user_id: "canonical", decision_reason: "日本語",
+      slot_bind_status: "pending", slot_bind_attempt_count: 2, slot_bind_updated_at: null,
+      requested_at: 1, updated_at: 10 };
+    sqlite.prepare("INSERT INTO x_identity_requests VALUES (" + columns.map(() => "?").join(",") + ")")
+      .run(...columns.map(name => row[name]));
+    let reads = 0, batches = 0;
+    const statement = (text, params = []) => ({
+      bind: (...values) => statement(text, values),
+      async raw() {
+        reads++;
+        const stmt = sqlite.prepare(text);
+        stmt.setReturnArrays(true);
+        return stmt.all(...params);
+      },
+    });
+    const host = drizzle({ prepare: text => statement(text),
+      batch() { batches++; throw Error("planning must not execute"); } });
+    const input = { requestId: row.id, actorUserId: "reviewer", actorXUserId: null,
+      now: 30, callerQueryCountBeforeRead: 18 };
+    const planned = await prepareXIdSlotBindGuardedAttempt(host, input);
+    assert.equal(planned.kind, "prepared");
+    assert.equal(reads, 1); assert.equal(batches, 0);
+    assert.deepEqual(planned.token, { updatedAt: 30, attemptCount: 3 });
+    assert.equal(planned.mutation.callerQueryCount, 19);
+    assert.deepEqual(planned.mutation.expectedMutationChanges, [1]);
+    assert.deepEqual(planned.mutation.audits[0].before, row);
+    assert.deepEqual(planned.mutation.audits[0].after, { ...row, slot_bind_attempt_count: 3,
+      slot_bind_updated_at: 30 });
+    const update = planned.mutation.mutationStatements[0].toSQL();
+    const changes = new SQLiteSyncDialect().sqlToQuery(assertChanges(1));
+    assert.ok(update.params.length <= 100);
+    for (const field of [null, ...columns, "nul_suffix", "audit_fault", "missing"]) {
+      sqlite.exec("SAVEPOINT attempt_case");
+      try {
+        if (field === "missing") sqlite.exec("DELETE FROM x_identity_requests");
+        else if (field === "nul_suffix") sqlite.prepare("UPDATE x_identity_requests SET decision_reason=?").run(row.decision_reason + "\u0000tail");
+        else if (field !== null && field !== "audit_fault") {
+          const changed = ints.has(field) ? (row[field] ?? 0) + 1 : String(row[field] ?? "") + "-drift";
+          sqlite.prepare("UPDATE x_identity_requests SET " + quote(field) + "=?").run(changed);
+        }
+        const before = sqlite.prepare("SELECT *, hex(CAST(decision_reason AS BLOB)) AS reason_hex FROM x_identity_requests").all();
+        const dispatch = () => {
+          sqlite.exec("SAVEPOINT mutation");
+          try {
+            sqlite.prepare(update.sql).run(...update.params);
+            sqlite.prepare(changes.sql).get(...changes.params);
+            sqlite.prepare("INSERT INTO audit_write VALUES (?)").run(field === "audit_fault" ? null :
+              JSON.stringify(planned.mutation.audits[0]));
+            sqlite.exec("RELEASE mutation");
+          } catch (error) {
+            sqlite.exec("ROLLBACK TO mutation; RELEASE mutation");
+            throw error;
+          }
+        };
+        if (field === null) {
+          dispatch();
+          assert.equal(sqlite.prepare("SELECT slot_bind_attempt_count AS n FROM x_identity_requests").get().n, 3);
+          assert.throws(dispatch, /malformed JSON/);
+        } else {
+          assert.throws(dispatch);
+          assert.deepEqual(sqlite.prepare("SELECT *, hex(CAST(decision_reason AS BLOB)) AS reason_hex FROM x_identity_requests").all(), before);
+        }
+        assert.equal(sqlite.prepare("SELECT count(*) AS n FROM audit_write").get().n, field === null ? 1 : 0);
+      } finally { sqlite.exec("ROLLBACK TO attempt_case; RELEASE attempt_case"); }
+    }
+    reads = 0;
+    assert.deepEqual(await prepareXIdSlotBindGuardedAttempt(host, {
+      ...input, callerQueryCountBeforeRead: 44,
+    }), { kind: "deferred", reason: "budget" });
+    assert.equal(reads, 0);
+    assert.equal((await prepareXIdSlotBindGuardedAttempt(host, {
+      ...input, callerQueryCountBeforeRead: 43,
+    })).kind, "prepared");
+    assert.equal(reads, 1);
+    sqlite.prepare("UPDATE x_identity_requests SET slot_bind_attempt_count=?").run(Number.MAX_SAFE_INTEGER);
+    assert.deepEqual(await prepareXIdSlotBindGuardedAttempt(host, input),
+      { kind: "deferred", reason: "invalid_receipt" });
+    assert.equal(batches, 0);
+  } finally { sqlite.close(); }
+});
