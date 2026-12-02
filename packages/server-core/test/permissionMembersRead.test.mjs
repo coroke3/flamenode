@@ -26,6 +26,9 @@ function fixture() {
       return {
         bind(...params) {
           return {
+            async all() {
+              return { results: sqlite.prepare(query).all(...params) };
+            },
             async raw() {
               const statement = sqlite.prepare(query);
               statement.setReturnArrays(true);
@@ -62,7 +65,7 @@ test("MIG-0650 shared member read casefolds, sorts public/editor before hidden, 
     assert.equal(result.existingRows.length, 3);
     assert.deepEqual(result.rowsByXid.get("alice")?.map(row => row.id), ["p", "h1", "h2"]);
     assert.equal(result.currentHiddenEditorCount, 3, "hidden count covers all X identities on the selected video");
-    assert.equal(reads.length, 2, "exactly one member query and one count query");
+    assert.equal(reads.length, 1, "selected members and count share one snapshot");
     assert.match(reads[0], /json_each/i);
     assert.doesNotMatch(reads[0], /ALICE/);
   } finally { sqlite.close(); }
@@ -78,7 +81,7 @@ test("MIG-0650 shared member read treats hostile identifier as bound data", asyn
       assert.equal(result.existingRows.length, 0);
       assert.equal(result.currentHiddenEditorCount, 0);
     }
-    assert.equal(reads.length, 2);
+    assert.equal(reads.length, 1);
     assert.doesNotMatch(reads[0], /OR 1=1/);
   } finally { sqlite.close(); }
 });
@@ -92,7 +95,7 @@ test("MIG-0650 shared member read rejects 201 selected rows before count query",
       ok: false,
       message: "同じ X ID の権限行が多すぎるため、安全に更新できません。重複データを整理してください。",
     });
-    assert.equal(reads.length, 1, "fail closed without a second read");
+    assert.equal(reads.length, 1, "overflow sentinel requires only one read");
   } finally { sqlite.close(); }
 });
 
@@ -107,6 +110,43 @@ test("MIG-0650 shared member read with empty target performs no membership match
       assert.equal(result.rowsByXid.size, 0);
       assert.equal(result.currentHiddenEditorCount, 0);
     }
-    assert.equal(reads.length, 2, "preserves CURRENT two bounded reads");
+    assert.equal(reads.length, 1, "empty selection still returns the count receipt");
   } finally { sqlite.close(); }
+});
+
+test("MIG-0650 shared member read returns hidden count for empty selection and 200/201 boundaries", async () => {
+  const { sqlite, db, reads, insert } = fixture();
+  try {
+    for (let i = 0; i < 200; i++) insert("member-" + i, "v1", "alice", i % 2);
+    insert("outside", "v1", "unselected", 0);
+    insert("foreign", "v2", "alice", 0);
+    const empty = await loadPermissionMembersRead(db, "v1", []);
+    assert.equal(empty.ok, true);
+    assert.deepEqual(empty.existingRows, []);
+    assert.equal(empty.currentHiddenEditorCount, 101);
+    const full = await loadPermissionMembersRead(db, "v1", ["ALICE"]);
+    assert.equal(full.ok, true);
+    assert.equal(full.existingRows.length, 200);
+    assert.equal(full.currentHiddenEditorCount, 101);
+    assert.deepEqual(Object.keys(full.existingRows[0]).sort(), [...columns].sort(),
+      "transport sentinel fields must never enter member audit rows");
+    insert("overflow", "v1", "alice", 0);
+    const overflow = await loadPermissionMembersRead(db, "v1", ["alice"]);
+    assert.equal(overflow.ok, false);
+    assert.equal(reads.length, 3);
+  } finally { sqlite.close(); }
+});
+
+test("MIG-0650 shared member read fails closed on absent or contradictory count receipts", async () => {
+  for (const receipts of [[], [{row_kind:1,hidden_count:null}],
+    [{row_kind:1,hidden_count:-1}], [{row_kind:1,hidden_count:1.5}],
+    [{row_kind:1,hidden_count:"1"}], [{row_kind:1,hidden_count:undefined}],
+    [{row_kind:1,hidden_count:0},{row_kind:1,hidden_count:0}],
+    [{row_kind:2,hidden_count:0}], [null]]) {
+    let reads = 0;
+    const db = { async all() { reads++; return receipts; } };
+    await assert.rejects(loadPermissionMembersRead(db, "v1", ["alice"]),
+      /permission_members_read_invalid_receipt/);
+    assert.equal(reads, 1);
+  }
 });

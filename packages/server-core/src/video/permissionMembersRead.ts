@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { videoMembers } from "@flamenode/db/schema";
 import { MAX_VIDEO_MEMBERS, MAX_VIDEO_HIDDEN_EDITORS } from "@flamenode/domain/video/atomicLimits";
 import { normalizeXId } from "@flamenode/domain/xid";
@@ -6,6 +6,9 @@ import { compareSqliteBinaryText } from "./memberSetSnapshot.ts";
 import type { ServerCoreDb } from "../db.ts";
 
 type MemberRow = typeof videoMembers.$inferSelect;
+type MemberReadReceipt =
+  | (MemberRow & { row_kind: 0; hidden_count: null })
+  | { row_kind: 1; hidden_count: number | null };
 
 export type PermissionMembersRead =
   | { ok: false; message: string }
@@ -28,20 +31,59 @@ export async function loadPermissionMembersRead(
 ): Promise<PermissionMembersRead> {
   const xidsPayload = JSON.stringify(xids);
   const existingRowLimit = MAX_VIDEO_MEMBERS + MAX_VIDEO_HIDDEN_EDITORS + 1;
-  const existingRows = await db
-    .select()
-    .from(videoMembers)
-    .where(
-      and(
-        eq(videoMembers.video_id, videoId),
-        isNotNull(videoMembers.x_user_id),
-        sql`lower(${videoMembers.x_user_id}) IN (
+  // One D1 read, one SQLite snapshot. Return raw selected columns (not
+  // JSON-encoded member TEXT) plus exactly one count receipt even when no
+  // member matches. Materialize at most 201 selected rows once; the overflow
+  // sentinel preserves the earlier fail-closed path without counting editors.
+  const receipts = await db.all<MemberReadReceipt>(sql`
+    WITH selected AS MATERIALIZED (
+      SELECT id, video_id, x_user_id, name, role, comment,
+             order_index, can_edit, is_public_member,
+             edit_granted_by_auth_user_id, edit_granted_at, edit_updated_at
+      FROM video_members
+      WHERE video_id = ${videoId} AND x_user_id IS NOT NULL
+        AND lower(x_user_id) IN (
           SELECT lower(CAST(value AS TEXT)) FROM json_each(${xidsPayload})
-        )`,
-      )!,
+        )
+      LIMIT ${existingRowLimit}
     )
-    .limit(existingRowLimit);
-  if (existingRows.length >= existingRowLimit) {
+    SELECT 0 AS row_kind, selected.*, NULL AS hidden_count FROM selected
+    UNION ALL
+    SELECT 1, NULL, NULL, NULL, NULL, NULL, NULL,
+           NULL, NULL, NULL, NULL, NULL, NULL,
+           CASE WHEN (SELECT COUNT(*) FROM selected) >= ${existingRowLimit} THEN NULL
+                ELSE (SELECT COUNT(*) FROM video_members
+                      WHERE video_id = ${videoId} AND is_public_member = 0)
+           END
+  `);
+  const existingRows: MemberRow[] = [];
+  let currentHiddenEditorCount: number | null | undefined;
+  if (!Array.isArray(receipts) || receipts.length > existingRowLimit + 1) {
+    throw new Error("permission_members_read_invalid_receipt");
+  }
+  for (const receipt of receipts) {
+    if (!receipt || typeof receipt !== "object") {
+      throw new Error("permission_members_read_invalid_receipt");
+    }
+    if (receipt.row_kind === 1) {
+      if (currentHiddenEditorCount !== undefined ||
+          (receipt.hidden_count !== null &&
+            (!Number.isSafeInteger(receipt.hidden_count) || receipt.hidden_count < 0))) {
+        throw new Error("permission_members_read_invalid_receipt");
+      }
+      currentHiddenEditorCount = receipt.hidden_count;
+    } else if (receipt.row_kind === 0 && receipt.hidden_count === null) {
+      const { row_kind: _, hidden_count: __, ...row } = receipt;
+      existingRows.push(row);
+    } else {
+      throw new Error("permission_members_read_invalid_receipt");
+    }
+  }
+  if (existingRows.length > existingRowLimit || currentHiddenEditorCount === undefined ||
+      (currentHiddenEditorCount === null) !== (existingRows.length === existingRowLimit)) {
+    throw new Error("permission_members_read_invalid_receipt");
+  }
+  if (currentHiddenEditorCount === null) {
     return {
       ok: false,
       message: "同じ X ID の権限行が多すぎるため、安全に更新できません。重複データを整理してください。",
@@ -65,19 +107,5 @@ export async function loadPermissionMembersRead(
     );
   }
 
-  const currentHiddenCountRow = await db
-    .select({ count: sql<number>`count(*)` })
-    .from(videoMembers)
-    .where(
-      and(
-        eq(videoMembers.video_id, videoId),
-        eq(videoMembers.is_public_member, 0),
-      )!,
-    );
-  return {
-    ok: true,
-    existingRows,
-    rowsByXid,
-    currentHiddenEditorCount: Number(currentHiddenCountRow[0]?.count ?? 0),
-  };
+  return { ok: true, existingRows, rowsByXid, currentHiddenEditorCount };
 }

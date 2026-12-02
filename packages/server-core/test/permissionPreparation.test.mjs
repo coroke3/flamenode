@@ -48,6 +48,9 @@ function fixture() {
       return {
         bind(...params) {
           return {
+            async all() {
+              return { results: sqlite.prepare(query).all(...params) };
+            },
             async raw() {
               const statement = sqlite.prepare(query);
               statement.setReturnArrays(true);
