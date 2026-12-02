@@ -49,6 +49,7 @@ test("MIG-0725 U01: GET checks the complete existing Hono playlist contract", as
   assert.equal(ok.data.event.id, "a/b");
   assert.equal(request.path, "/api/manage/events/a%2Fb/youtube-playlist");
   assert.equal(request.init.method, "GET");
+  assert.equal(request.init.redirect, "error");
   assert.equal(request.init.cache, "no-store");
   assert.equal(request.init.credentials, "same-origin");
   assert.equal(request.init.signal, signal);
@@ -81,6 +82,7 @@ test("MIG-0725 U01 T01: PUT JSON settings and CURRENT saved/error query mapping"
   assert.equal(saved.status, "success");
   assert.equal(request.path, "/api/manage/events/a%2Fb/youtube-playlist");
   assert.equal(request.init.method, "PUT");
+  assert.equal(request.init.redirect, "error");
   assert.equal(request.init.credentials, "same-origin");
   assert.equal(request.init.cache, "no-store");
   assert.equal(request.init.headers["content-type"], "application/json");
@@ -124,10 +126,56 @@ test("MIG-0725 U01: POST sync only requires an event and returns queued=1", asyn
   assert.equal(queued.status, "success");
   assert.equal(request.path, "/api/manage/events/a%2Fb/youtube-playlist/sync");
   assert.equal(request.init.method, "POST");
+  assert.equal(request.init.redirect, "error");
   assert.deepEqual(JSON.parse(request.init.body), {});
   assert.equal(playlistResultHref("a/b", "queued", queued),
     "/manage/events/a%2Fb/youtube-playlist?queued=1");
   assert.equal((await queueManagePlaylist(async () => response(200, {ok: true, saved:true}), "a/b")).status, "unavailable");
+});
+
+test("MIG-0725 U01: playlist GET/PUT/POST refuse followed receipts before status or body mapping", async () => {
+  const form = new FormData();
+  form.set("playlist_id", "PL123");
+  const signal = new AbortController().signal;
+  for (const [method, suffix, invoke, payload] of [
+    ["GET", "", fetchFn => readManagePlaylist(fetchFn, "a/b", signal), fixture],
+    ["PUT", "", fetchFn => saveManagePlaylist(fetchFn, "a/b", form, signal), { ok: true, saved: true }],
+    ["POST", "/sync", fetchFn => queueManagePlaylist(fetchFn, "a/b", signal), { ok: true, queued: true }],
+  ]) {
+    for (const [status, redirected] of [
+      [200, true], [401, true], [403, true], [404, true], [501, true],
+      [301, false], [302, false], [303, false], [307, false], [308, false],
+    ]) {
+      let calls = 0, bodyReads = 0;
+      const got = await invoke(async (path, init) => {
+        calls++;
+        assert.equal(path, "/api/manage/events/a%2Fb/youtube-playlist" + suffix);
+        assert.equal(init.method, method);
+        assert.equal(init.redirect, "error");
+        assert.equal(init.cache, "no-store");
+        assert.equal(init.credentials, "same-origin");
+        assert.equal(init.signal, signal);
+        return { status, redirected, json: async () => { bodyReads++; return payload; } };
+      });
+      assert.deepEqual(got, { status: "unavailable" });
+      assert.equal(calls, 1);
+      assert.equal(bodyReads, 0);
+    }
+    assert.deepEqual(await invoke(async (_path, init) => {
+      assert.equal(init.redirect, "error");
+      throw new Error("redirect refused");
+    }), { status: "unavailable" });
+    assert.equal((await invoke(async () => response(200, payload))).status,
+      method === "GET" ? "ok" : "success");
+    for (const [status, expected] of [[401, "anonymous"], [403, "forbidden"], [404, "notFound"]]) {
+      assert.equal((await invoke(async () => response(status, {}))).status, expected);
+    }
+  }
+  const matches = [];
+  assert.deepEqual(await readManagePlaylist(async () => ({
+    status: 200, redirected: true, json: async () => fixture,
+  }), "a/b", signal, value => matches.push(value)), { status: "unavailable" });
+  assert.deepEqual(matches, []);
 });
 
 test("MIG-0725 U01 T01/T02: CURRENT banner, form disabled for read-only staff, sync gating", () => {

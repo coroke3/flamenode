@@ -19,7 +19,12 @@ export async function readManagePlaylist(
   signal?: AbortSignal,
   onIdentityCheck?: (matches: boolean) => void,
 ): Promise<OpsResult<ManagePlaylistResponse>> {
-  const result = await getJson<unknown>(fetchFn, playlistApiPath(eventId), signal);
+  // Only the requested private playlist endpoint may supply its receipt.
+  const result = await getJson<unknown>(async (path, init) => {
+    const response = await fetchFn(path, { ...init, redirect: "error" });
+    if (response.redirected) throw new Error("playlist_read_redirected");
+    return response;
+  }, playlistApiPath(eventId), signal);
   if (result.status !== "ok") return result;
   const parsed = ManagePlaylistResponseSchema.safeParse(result.data);
   if (!parsed.success) return { status: "unavailable" };
@@ -46,13 +51,16 @@ async function sendPlaylistWrite(
   try {
     const response = await fetchFn(playlistApiPath(eventId) + suffix, {
       method,
+      redirect: "error",
       credentials: "same-origin",
       cache: "no-store",
       headers: { accept: "application/json", "content-type": "application/json" },
       body: JSON.stringify(body),
       signal,
     });
-    if (signal?.aborted) return { status: "unavailable" };
+    // A followed receipt cannot prove the original mutation's outcome.
+    // Refuse redirects at fetch and before any status/body interpretation.
+    if (signal?.aborted || response.redirected) return { status: "unavailable" };
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 403) return { status: "forbidden" };
     if (response.status === 404) return { status: "notFound" };
