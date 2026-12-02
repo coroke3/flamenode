@@ -1,5 +1,4 @@
-import { and, asc, eq, getTableColumns, inArray, isNotNull, isNull, ne, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
-import { alias } from "drizzle-orm/sqlite-core";
+import { and, asc, eq, getTableColumns, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { eventStaff, notificationOutbox, slots, users, xIdentityRequests, xUserAccountLinks, xUserAliases, xUsers } from "@flamenode/db/schema";
 import { resolveStaffPermissionKeys } from "@flamenode/domain/auth/permissions/resolver";
@@ -2053,7 +2052,7 @@ type XIdSlotBindAuthority =
  * and provider failure are deferred, never equivalent to no target.
  * Neither ready nor no_target proves transaction-time identity/marker
  * freshness. The future execution host must enforce those gates.
- * At most five SELECTs here, NOT whole-request S3 acceptance.
+ * At most three D1 read statements here, NOT whole-request S3 acceptance.
  */
 export async function prepareXIdSlotBindAuthority(
   db: ServerCoreDb,
@@ -2073,46 +2072,81 @@ export async function prepareXIdSlotBindAuthority(
 
   const cap = XID_SLOT_BIND_AUTHORITY_MAX_ROWS;
   try {
-    const [approvedRows, pendingRows] = await Promise.all([
-      db.select({ x_user_id: xUsers.id })
-        .from(xUserAccountLinks)
-        .innerJoin(xUsers, eq(xUsers.id, xUserAccountLinks.x_user_id))
-        .where(and(eq(xUserAccountLinks.auth_user_id, request.requested_by_auth_user_id),
-          eq(xUsers.approval_status, "approved"))!).limit(cap + 1),
-      db.select({ requested_x_id: xIdentityRequests.requested_x_id })
-        .from(xIdentityRequests)
-        .where(and(eq(xIdentityRequests.requested_by_auth_user_id, request.requested_by_auth_user_id),
-          eq(xIdentityRequests.status, "pending"),
-          inArray(xIdentityRequests.request_type, [...SLOT_BIND_AUTHORITY_REQUEST_TYPES]),
-          isNotNull(xIdentityRequests.requested_x_id))!).limit(cap + 1),
-    ]);
-    if (approvedRows.length + pendingRows.length > cap) {
+    // Keep the two original cap+1 subqueries in one statement. UNION ALL
+    // preserves duplicate observations: deduplication could hide overflow.
+    const authorityRows = await db.select({
+      kind: sql<string>`"receipt"."kind"`,
+      identity_id: sql<string | null>`"receipt"."identity_id"`,
+    }).from(sql`(
+      SELECT 'approved' AS kind, identity_id FROM (
+        SELECT u.id AS identity_id FROM x_user_account_links AS l
+        INNER JOIN x_users AS u ON u.id = l.x_user_id
+        WHERE l.auth_user_id = ${request.requested_by_auth_user_id}
+          AND u.approval_status = 'approved' LIMIT ${cap + 1}
+      )
+      UNION ALL
+      SELECT 'pending', identity_id FROM (
+        SELECT requested_x_id AS identity_id FROM x_identity_requests
+        WHERE requested_by_auth_user_id = ${request.requested_by_auth_user_id}
+          AND status = 'pending'
+          AND request_type IN (${sql.join(SLOT_BIND_AUTHORITY_REQUEST_TYPES.map(type => sql`${type}`), sql`, `)})
+          AND requested_x_id IS NOT NULL LIMIT ${cap + 1}
+      )
+    ) AS "receipt"`);
+    if (authorityRows.length > cap) {
       return { kind: "deferred", reason: "authority_overflow" };
     }
-    const approved = approvedRows.map(row => normalizeXId(row.x_user_id)).filter(Boolean);
-    const pending = pendingRows.map(row => normalizeXId(row.requested_x_id)).filter(Boolean);
+    const approved: string[] = [];
+    const pending: string[] = [];
+    for (const row of authorityRows) {
+      if (row.kind !== "approved" && row.kind !== "pending") {
+        throw new Error("invalid_slot_bind_authority_receipt");
+      }
+      const identity = normalizeXId(row.identity_id);
+      if (identity) (row.kind === "approved" ? approved : pending).push(identity);
+    }
     const candidates = [...new Set([targetCandidate, ...approved, ...pending])];
     if (candidates.length > cap) return { kind: "deferred", reason: "authority_overflow" };
-    // Same SQL normalization and domain collision policy as requestIdentity.
-    // LIMIT cap+1 detects overflow, never chooses an arbitrary identity.
-    const normalized = (column: SQLWrapper) => sql`lower(trim(ltrim(trim(${column}), '@')))`;
-    const whereCandidates = (column: SQLWrapper) => sql`${normalized(column)} IN (${sql.join(
-      candidates.map(candidate => sql`${candidate}`), sql`, `,
-    )})`;
-    const aliasTarget = alias(xUsers, "slot_bind_alias_target");
-    const [aliasRows, directRows] = await Promise.all([
-      db.select({
-        alias_x_id: xUserAliases.alias_x_id,
-        target_x_user_id: aliasTarget.id,
-        target_approval_status: aliasTarget.approval_status,
-      }).from(xUserAliases)
-        .leftJoin(aliasTarget, sql`${normalized(aliasTarget.id)} = ${normalized(xUserAliases.x_user_id)}`)
-        .where(whereCandidates(xUserAliases.alias_x_id)).limit(cap + 1),
-      db.select({ id: xUsers.id, approval_status: xUsers.approval_status })
-        .from(xUsers).where(whereCandidates(xUsers.id)).limit(cap + 1),
-    ]);
-    if (aliasRows.length + directRows.length > cap) {
+    // Bind the candidate list once and reuse it for both capped branches.
+    // With 80 candidates, this statement has at most 82 parameters.
+    // Keep the original SQLite normalization, LEFT JOIN and collision policy.
+    const resolutionRows = await db.select({
+      kind: sql<string>`"receipt"."kind"`,
+      identity_id: sql<string | null>`"receipt"."identity_id"`,
+      target_id: sql<string | null>`"receipt"."target_id"`,
+      approval_status: sql<string | null>`"receipt"."approval_status"`,
+    }).from(sql`(
+      WITH candidates(id) AS (VALUES ${sql.join(candidates.map(candidate => sql`(${candidate})`), sql`, `)})
+      SELECT 'alias' AS kind, identity_id, target_id, approval_status FROM (
+        SELECT a.alias_x_id AS identity_id, u.id AS target_id, u.approval_status AS approval_status
+        FROM x_user_aliases AS a
+        LEFT JOIN x_users AS u
+          ON lower(trim(ltrim(trim(u.id), '@'))) = lower(trim(ltrim(trim(a.x_user_id), '@')))
+        WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) IN (SELECT id FROM candidates)
+        LIMIT ${cap + 1}
+      )
+      UNION ALL
+      SELECT 'direct', identity_id, NULL, approval_status FROM (
+        SELECT id AS identity_id, approval_status FROM x_users
+        WHERE lower(trim(ltrim(trim(id), '@'))) IN (SELECT id FROM candidates)
+        LIMIT ${cap + 1}
+      )
+    ) AS "receipt"`);
+    if (resolutionRows.length > cap) {
       return { kind: "deferred", reason: "resolution_overflow" };
+    }
+    const aliasRows: Array<{ alias_x_id: string | null; target_x_user_id: string | null;
+      target_approval_status: string | null }> = [];
+    const directRows: Array<{ id: string; approval_status: string | null }> = [];
+    for (const row of resolutionRows) {
+      if (row.kind === "alias") {
+        aliasRows.push({ alias_x_id: row.identity_id, target_x_user_id: row.target_id,
+          target_approval_status: row.approval_status });
+      } else if (row.kind === "direct" && typeof row.identity_id === "string" && row.target_id === null) {
+        directRows.push({ id: row.identity_id, approval_status: row.approval_status });
+      } else {
+        throw new Error("invalid_slot_bind_resolution_receipt");
+      }
     }
     const resolve = (candidate: string) => decideCanonicalXUserResolution({
       candidate, aliases: aliasRows, directRows,

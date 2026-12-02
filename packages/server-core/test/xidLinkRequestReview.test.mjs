@@ -1744,15 +1744,18 @@ test("U05x-C2d staged authority reads exact canonical identities and defers inco
     });
     assert.equal(cap,80);
     assert.deepEqual(await read(),ready(true));
-    assert.equal(reads,5);
-    assert.ok(maxBinds <= 81);
-    assert.ok(queries.slice(0,4).every(q => /limit \?/i.test(q.sql) && q.params.at(-1) === cap+1));
-    assert.equal(queries[4].params.at(-1),1);
+    assert.equal(reads,3);
+    assert.ok(maxBinds <= 82);
+    assert.ok(queries.slice(0,2).every(q => /union all/i.test(q.sql) &&
+      (q.sql.match(/limit \?/gi) ?? []).length === 2 &&
+      q.params.filter(value => value === cap+1).length === 2));
+    assert.match(queries[1].sql, /WITH candidates\(id\) AS \(VALUES/i);
+    assert.equal(queries[2].params.at(-1),1);
     assert.deepEqual(await read({request_type:"alias",requested_x_id:"alias2",target_x_user_id:" @OLD "}),
       {...ready(true),submittedXUserId:"alias2"});
     for (const id of ["missing","pending","imported"]) {
       assert.deepEqual(await read({requested_x_id:id}),{kind:"no_target"});
-      assert.ok(reads <= 5);
+      assert.ok(reads <= 3);
     }
     for (const patch of [{status:"pending"},{slot_bind_status:"complete"},{requested_by_auth_user_id:""}]) {
       assert.deepEqual(await read(patch),{kind:"deferred",reason:"stale_request"});
@@ -1769,20 +1772,34 @@ test("U05x-C2d staged authority reads exact canonical identities and defers inco
     sqlite.exec("INSERT INTO x_user_aliases VALUES (' OLD ','other')");
     assert.deepEqual(await read(),{kind:"no_target"});
     sqlite.exec("DELETE FROM x_user_aliases WHERE alias_x_id=' OLD '");
-    for (let i=1;i<=5;i++) assert.deepEqual(await read({},i),{kind:"deferred",reason:"read_failed"});
+    for (let i=1;i<=3;i++) assert.deepEqual(await read({},i),{kind:"deferred",reason:"read_failed"});
     const insertPending = sqlite.prepare("INSERT INTO x_identity_requests VALUES ('applicant',?,'pending','new_link')");
     for(let i=0;i<cap;i++) insertPending.run("old");
     assert.deepEqual(await read(),{kind:"deferred",reason:"authority_overflow"});
-    assert.equal(reads,2);
+    assert.equal(reads,1);
     sqlite.exec("DELETE FROM x_identity_requests WHERE requested_x_id='old'");
     const insertAlias = sqlite.prepare("INSERT INTO x_user_aliases VALUES ('old','canonical')");
     for(let i=0;i<cap;i++) insertAlias.run();
     assert.deepEqual(await read(),{kind:"deferred",reason:"resolution_overflow"});
-    assert.equal(reads,4);
+    assert.equal(reads,2);
     sqlite.exec("DELETE FROM x_user_aliases WHERE alias_x_id='old'");
     sqlite.exec("INSERT INTO x_user_aliases VALUES ('old','canonical')");
     assert.deepEqual(await read(),ready(true));
-    assert.equal(reads,5);
+    assert.equal(reads,3);
     assert.equal(sqlite.prepare("SELECT count(*) AS n FROM x_identity_requests").get().n,5);
+    // Exercise 80 distinct candidate binds without duplicating the list.
+    sqlite.exec("DELETE FROM x_identity_requests WHERE requested_by_auth_user_id='applicant'");
+    const addPending = sqlite.prepare("INSERT INTO x_identity_requests VALUES ('applicant',?,'pending','new_link')");
+    for (let i=0;i<78;i++) addPending.run("unknown-"+i);
+    assert.deepEqual(await read(),ready(false));
+    assert.equal(reads,3);
+    assert.equal(maxBinds,82);
+    assert.equal(queries[1].params.length,82);
+    assert.equal(new Set(queries[1].params.slice(0,-2)).size,80);
+    // One more distinct input defers before resolution, even though the
+    // two lists themselves still fit the raw authority row cap.
+    addPending.run("another-unknown");
+    assert.deepEqual(await read(),{kind:"deferred",reason:"authority_overflow"});
+    assert.equal(reads,1);
   } finally { sqlite.close(); }
 });
