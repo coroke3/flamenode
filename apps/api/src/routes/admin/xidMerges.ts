@@ -187,6 +187,14 @@ function mergeManifestBucket(bucket: VisibilityManifestBucket): VisibilityManife
             try {
               const text = await object.text();
               if (typeof text !== "string") throw new Error("public_visibility_manifest_malformed");
+              // The shared reader skips its byte check when R2 advertises size.
+              // On this privileged, low-frequency mutation path, verify the
+              // received UTF-8 bytes against that captured metadata before JSON
+              // parsing or CAS; missing-size doubles keep the shared fallback.
+              if (text.length > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES ||
+                  (size !== undefined && new TextEncoder().encode(text).byteLength !== size)) {
+                throw new Error("public_visibility_manifest_size_mismatch");
+              }
               return text;
             } catch {
               await releaseFailedMergeManifestRead(object);

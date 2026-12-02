@@ -1385,6 +1385,43 @@ if (runUnderRootTsx(import.meta.url)) {
           bucket: [...side.bucket.store.entries()], wakes: [...side.queueWakes],
         }, before);
       }
+      // Metadata can understate or overstate a valid JSON receipt. Even a
+      // schema-valid manifest must not reach CAS or the atomic identity batch
+      // unless its supplied byte count matches the actual UTF-8 body.
+      const unicodeText = JSON.stringify({ schema_version: 1, revision: 1, generated_at: 1,
+        entities: [], extra: "日本語😀" });
+      const oversizedText = text + " ".repeat(1024 * 1024);
+      for (const [actualText, declaredSize] of [
+        [text, Buffer.byteLength(text) - 1],
+        [text, Buffer.byteLength(text) + 1],
+        [text, 0],
+        [unicodeText, unicodeText.length],
+        [oversizedText, Buffer.byteLength(text)],
+        [oversizedText, undefined],
+      ]) {
+        let gets = 0, reads = 0, cancels = 0, puts = 0;
+        side.bucket.get = async () => {
+          gets++;
+          return { etag: "existing", size: declaredSize,
+            text: async () => { reads++; return actualText; },
+            body: { cancel: async () => { cancels++; } },
+          };
+        };
+        side.bucket.put = async () => { puts++; throw Error("unexpected write"); };
+        const result = await callHono(side, "/" + id + "/execute", { confirm: "MERGE" });
+        assert.equal(result.status, 409);
+        assert.deepEqual(result.body, { ok: false, id, message: "X ID統合を安全に確定できませんでした。" });
+        assert.equal(result.headers.get("cache-control"), "private, no-store");
+        assert.ok(gets >= 1);
+        assert.equal(reads, gets);
+        assert.equal(cancels, gets);
+        assert.equal(puts, 0);
+        assert.deepEqual({
+          writes: side.d1.stats.writes, batches: side.d1.stats.batches,
+          requests: side.sqlite.prepare("SELECT * FROM x_identity_requests ORDER BY id").all(),
+          bucket: [...side.bucket.store.entries()], wakes: [...side.queueWakes],
+        }, before);
+      }
       // A rejected native text() also releases the body; failure to cancel
       // must not replace the route's fixed response or reach the D1 batch.
       let gets = 0, reads = 0, cancels = 0, puts = 0;
