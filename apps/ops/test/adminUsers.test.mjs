@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { createRoot } from "react-dom/client";
+import { JSDOM } from "jsdom";
 import { MemoryRouter } from "react-router-dom";
 import {
   normalizeUsersTab, usersListPath, usersPageHref, createAdminUsersApi,
@@ -926,5 +928,107 @@ test("MIG-0731 U02: both user pages retain all CURRENT resource tabs and encoded
     }
     assert.equal((nav.match(/aria-current="page"/g) ?? []).length, 1);
     assert.equal(new URL(expected[2][0], "https://example.test").searchParams.get("actor"), id);
+  }
+});
+
+test("MIG-0731 U02: editor uses CURRENT save notice only for successful write receipts", async () => {
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://flamenode.invalid/admin/users/u1/edit" });
+  const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "IS_REACT_ACT_ENVIRONMENT", "fetch"];
+  const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  const replies = [
+    { status: 200, body: { ok: true, pendingPublicReflection: true }, success: true, pending: true },
+    { status: 200, body: { ok: true, pendingPublicReflection: false }, success: true, pending: false },
+    { status: 200, body: { ok: true }, success: true, pending: false },
+    { status: 409, body: { ok: false, message: "<img src=x onerror=alert(1)>" }, error: "<img src=x onerror=alert(1)>" },
+    { status: 200, body: { ok: true, pendingPublicReflection: true }, success: true, pending: true },
+    { status: 500, body: { ok: true }, error: "操作を処理できませんでした。再度お試しください。" },
+    { status: 200, body: { ok: true, pendingPublicReflection: true }, success: true, pending: true },
+    { status: 401, body: { ok: true }, destination: "/entry" },
+    { status: 200, body: { ok: true, pendingPublicReflection: true }, success: true, pending: true },
+    { status: 403, body: { ok: false, message: "denied" }, destination: "/dashboard" },
+  ];
+  // Exercise each independent editor action through its real JSON adapter.
+  const actions = [
+    { label: "moderator", path: "/api/admin/users/u1/role", body: { role: "moderator" }, message: /moderator/ },
+    { label: "通知ON", path: "/api/admin/users/u1/notifications", body: { is_notification_enabled: 0 }, message: /通知設定を更新/ },
+    { label: "開催権限OFF", path: "/api/admin/users/u1/can-create-events", body: { can_create_events: 1 }, message: /開催権限を更新/ },
+    { label: "@x/1", path: "/api/admin/x-users/x%2F1/icon-refresh", body: {}, message: /@x\/1/ },
+    { label: "BAN を解除", path: "/api/admin/users/u1/banned", body: { is_banned: 0 }, message: /BAN を解除/ },
+  ];
+  const requests = [], revocations = [];
+  let saved = 0, index = 0, settle;
+  const fakeFetch = async (path, init) => {
+    requests.push({ path, init });
+    const reply = replies[index];
+    return new Promise(resolve => { settle = () => resolve(response(reply.status, reply.body)); });
+  };
+  for (const name of names) Object.defineProperty(globalThis, name, {
+    configurable: true, writable: true,
+    value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "fetch" ? fakeFetch : dom.window[name],
+  });
+  const target = dom.window.document.getElementById("root");
+  const root = createRoot(target);
+  const canonicalNotice = "公開ページへの反映は、静的データの再生成が完了するまでしばらく時間がかかることがあります。";
+  try {
+    let mount = 0;
+    const mountEditor = async () => React.act(async () => root.render(adminPageElement(AdminUserEditContent, {
+      key: ++mount,
+      data: { user: { id: "u1", name: "Tester", role: "user", is_banned: 1,
+        can_create_events: 0, is_notification_enabled: 1 }, xUserIds: ["x/1"], truncated: false },
+      onSaved() { saved++; }, onAccessRevoked(destination) {
+        revocations.push(destination);
+        // Simulate the host unmount after the component emits its denial callback.
+        root.render(React.createElement("p", null, destination));
+      },
+    })));
+    await mountEditor();
+    assert.equal(target.querySelector('.fn-success[role="status"]'), null);
+    for (const [i, reply] of replies.entries()) {
+      index = i;
+      const before = saved;
+      const beforeRevocations = revocations.length;
+      const action = actions[i % actions.length];
+      const button = [...target.querySelectorAll("button")].find(node => node.textContent === action.label);
+      assert.ok(button);
+      await React.act(async () => { button.click(); button.click(); });
+      assert.equal(requests.length, i + 1, "same-tick duplicate click must not write");
+      assert.equal(requests[i].path, action.path);
+      assert.deepEqual(JSON.parse(requests[i].init.body), action.body);
+      assert.equal(button.disabled, true, "pending write keeps controls disabled");
+      assert.equal(target.querySelector('.fn-success[role="status"]'), null, "clear previous success before the new response");
+      assert.equal(target.querySelector('[role="alert"]'), null, "clear previous error before the new response");
+      assert.equal(saved, before, "never refresh before a successful response");
+      assert.equal(revocations.length, beforeRevocations);
+      await React.act(async () => settle());
+      const notice = target.querySelector('.fn-success[role="status"]');
+      assert.equal(Boolean(notice), Boolean(reply.success));
+      if (notice) {
+        assert.match(notice.textContent, action.message);
+        assert.equal(notice.textContent.split(canonicalNotice).length - 1, reply.pending ? 1 : 0);
+        assert.equal(notice.querySelectorAll("svg").length, 1);
+      }
+      assert.equal(saved - before, reply.success ? 1 : 0);
+      const alert = target.querySelector('[role="alert"]');
+      if (reply.error) {
+        assert.equal(alert?.textContent.trim(), reply.error);
+        assert.equal(alert.style.fontSize, "12px");
+        assert.equal(alert.querySelectorAll("svg").length, 1);
+        assert.equal(alert.querySelector("svg").getAttribute("aria-hidden"), "true");
+        assert.equal(alert.querySelector("img,script"), null, "server error must render only as text");
+      } else assert.equal(alert, null);
+      assert.deepEqual(revocations.slice(beforeRevocations), reply.destination ? [reply.destination] : []);
+      if (reply.destination) {
+        assert.equal(target.querySelector("button"), null);
+        assert.equal(target.textContent, reply.destination);
+        if (i + 1 < replies.length) await mountEditor();
+      } else assert.equal(button.disabled, false);
+    }
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    for (const name of names) {
+      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
+      else delete globalThis[name];
+    }
   }
 });

@@ -7,6 +7,8 @@ import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
 import { ConfirmDialog } from "../../components/shared/ConfirmDialog.js";
 import { AdminUserTabs } from "../../components/admin/AdminUserTabs.js";
+import { SaveSuccessNotice } from "../../components/shared/SaveSuccessNotice.js";
+import { Icon } from "../../components/shared/Icon.js";
 
 const readApi = createAdminUsersApi();
 const writes = createAdminUserEditMutations();
@@ -36,12 +38,12 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
   const [banConfirmReason, setBanConfirmReason] = React.useState<string | null>(null);
   React.useEffect(() => { setBanConfirmReason(null); }, [user.id, user.is_banned]);
   const [error, setError] = React.useState("");
-  const [success, setSuccess] = React.useState("");
+  const [success, setSuccess] = React.useState<{ message: string; pendingPublicReflection?: boolean } | null>(null);
   async function run(action: () => Promise<UserEditResult>, message: string): Promise<void> {
     if (!acquireAdminUserWriteLock(busyRef)) return;
     setBusy(true);
     setError("");
-    setSuccess("");
+    setSuccess(null);
     try {
       const result = await action();
       if (result.status === "anonymous") {
@@ -58,7 +60,7 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
           : "操作を処理できませんでした。再度お試しください。");
         return;
       }
-      setSuccess(message + (result.data.pendingPublicReflection ? "（公開画面への反映は保留中です）" : ""));
+      setSuccess({ message, pendingPublicReflection: result.data.pendingPublicReflection });
       onSaved();
     } catch {
       setError("操作を処理できませんでした。再度お試しください。");
@@ -78,8 +80,14 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
     </header>
     <AdminUserTabs userId={user.id} active="edit" />
     <div className="fn-card" style={{ padding: 20, marginTop: 16, display: "flex", flexDirection: "column", gap: 18 }}>
-      {error ? <p role="alert" className="fn-text-danger">{error}</p> : null}
-      {success ? <p role="status">{success}</p> : null}
+      {error ? <p role="alert" style={{ color: "var(--accent-danger)", fontSize: 12 }}>
+        <Icon name="warning" size={12} aria-hidden /> {error}
+      </p> : null}
+      {success ? <SaveSuccessNotice
+        message={<><Icon name="check" size={12} aria-hidden /> {success.message}</>}
+        pendingPublicReflection={success.pendingPublicReflection}
+        style={{ color: "var(--accent-primary)", fontSize: 12 }}
+      /> : null}
       <section>
         <h2 style={headingStyle}>ロール</h2>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
