@@ -108,13 +108,15 @@ function validCredential(c: LegacyPreviewCredential, now: number): boolean {
     Number.isSafeInteger(c.expiresAt) && c.expiresAt > now;
 }
 
-/** Read an abortable receipt; retain the strict byte bound for error bodies. */
+/** Decode every receipt as strict UTF-8. Success retains its existing size
+ * contract; error bodies keep the strict byte bound. Replacement decoding
+ * must not silently change an opaque plan/token or a committed receipt. */
 async function readImportJson(response: Response, signal?: AbortSignal, maxBytes?: number): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) return null;
   const cancel = () => { void reader.cancel().catch(() => undefined); };
   signal?.addEventListener("abort", cancel, { once: true });
-  const decoder = new TextDecoder("utf-8", { fatal: maxBytes !== undefined });
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   let size = 0;
   let text = "";
   try {
@@ -167,8 +169,9 @@ async function submit(
     }
     const status = response.status;
     // Injected ports may ignore redirect:error. Inspect status only once
-    // and do not consume a followed, opaque-manual or returned redirect.
+    // and do not consume a followed, opaque, network-error or returned redirect.
     if (signal?.aborted || response.redirected || response.type === "opaqueredirect" ||
+        response.type === "opaque" || status === 0 ||
         (status >= 300 && status < 400) || signal?.aborted) {
       discardResponseBody(response);
       return { status: "unavailable" };
@@ -185,9 +188,8 @@ async function submit(
         default: return { status: "unavailable" };
       }
     }
-    const parsed: unknown = status === 200
-      ? signal ? await readImportJson(response, signal) : await response.json()
-      : await readImportJson(response, signal, MAX_ERROR_RESPONSE_BYTES);
+    const parsed = await readImportJson(response, signal,
+      status === 200 ? undefined : MAX_ERROR_RESPONSE_BYTES);
     if (signal?.aborted) return { status: "unavailable" };
     return { status: "ok", data: { httpStatus: status, body: parsed } };
   } catch {

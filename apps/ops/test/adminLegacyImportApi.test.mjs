@@ -647,6 +647,8 @@ test("MIG-0737 U02: redirected import receipts never disclose credentials or cla
       ...[200, 401, 403, 404, 409, 413, 422, 501, 503].map(status => ({ status, redirected: true })),
       ...[301, 302, 303, 304, 307, 308].map(status => ({ status })),
       { status: 0, type: "opaqueredirect" }, { status: 200, type: "opaqueredirect" },
+      { status: 0, type: "error" },
+      ...[0, 200, 401, 403, 404, 409, 413, 422, 501, 503].map(status => ({ status, type: "opaque" })),
     ]) {
       let calls = 0, reads = 0, cancels = 0;
       const out = await invoke(async (_, init) => {
@@ -776,5 +778,55 @@ test("MIG-0737 U02: abort during HTTP 200 receipt body releases the stream witho
       : await applyLegacyImportStep(fetchFn, credential, now, signal);
     assert.deepEqual(out, { status: "ok", data: body });
     assert.equal(response.body.locked, false);
+  }
+});
+
+test("MIG-0737 U02: every success receipt uses strict UTF-8 without imposing the error-body limit", { timeout: 5000 }, async () => {
+  const encoder = new TextEncoder();
+  const invalidSequences = [
+    [0x80], [0xc0, 0xaf], [0xe3, 0x81], [0xed, 0xa0, 0x80], [0xf4, 0x90, 0x80, 0x80],
+  ];
+  const streamResponse = (bytes, chunkSize) => new Response(new ReadableStream({
+    start(controller) {
+      for (let i = 0; i < bytes.length; i += chunkSize) controller.enqueue(bytes.slice(i, i + chunkSize));
+      controller.close();
+    },
+  }), { status: 200 });
+  for (const mode of ["preview", "apply"]) {
+    for (const withSignal of [false, true]) {
+      const signal = withSignal ? new AbortController().signal : undefined;
+      const invoke = async response => {
+        let calls = 0;
+        const fetchFn = async (_, init) => {
+          calls++;
+          assert.equal(init.redirect, "error");
+          assert.equal(init.signal, signal);
+          assert.equal(init.body.get("mode"), mode);
+          return response;
+        };
+        const out = mode === "preview"
+          ? await previewLegacyImport(fetchFn, new FormData(), [file], [], signal, now)
+          : await applyLegacyImportStep(fetchFn, credential, now, signal);
+        assert.equal(calls, 1, "never replay a possibly committed request");
+        assert.equal(response.body.locked, false);
+        return out;
+      };
+      const body = mode === "preview"
+        ? { ...preview, preview_token: "MALFORMED_UTF8_MARKER" }
+        : { ...result, warnings: ["MALFORMED_UTF8_MARKER"] };
+      const [prefix, suffix] = JSON.stringify(body).split("MALFORMED_UTF8_MARKER");
+      for (const invalid of invalidSequences) {
+        const bytes = Uint8Array.from([...encoder.encode(prefix), ...invalid, ...encoder.encode(suffix)]);
+        for (const chunkSize of [1, 17, bytes.length]) {
+          assert.deepEqual(await invoke(streamResponse(bytes, chunkSize)), { status: "unavailable" });
+        }
+      }
+      // An actual encoded U+FFFD is a valid character, not malformed UTF-8.
+      // Large success receipts still do not inherit the error-body byte cap.
+      const valid = { ...(mode === "preview" ? preview : result),
+        warnings: ["\uFFFD 日本語😀", "a".repeat(65536)] };
+      const bytes = encoder.encode(JSON.stringify(valid));
+      assert.deepEqual(await invoke(streamResponse(bytes, 17)), { status: "ok", data: valid });
+    }
   }
 });
