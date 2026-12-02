@@ -18,7 +18,7 @@ import { formatOpsActorSection, overlayNotificationActorActiveX, type Notificati
 import { escapeDiscordMention, type DiscordBlock } from "../notifications/discordText.ts";
 import { assertValidWebhookPayload, sanitizeDiscordThreadName } from "../notifications/xidRequestChannel.ts";
 import { assertCondition, mutateWithAudit, type AtomicAuditMutationInput } from "../audit/mutate.ts";
-import { D1_MAX_BATCH_QUERIES, D1_RESERVED_CALLER_QUERIES, planD1AuditMutationBudget } from "../audit/mutateBudget.ts";
+import { D1_MAX_BATCH_QUERIES, D1_MAX_BIND_PARAMETERS, D1_RESERVED_CALLER_QUERIES, planD1AuditMutationBudget } from "../audit/mutateBudget.ts";
 import { buildStaticRebuildQueueBatch, STATIC_REBUILD_BULK_UPSERT_ROWS } from "../staticRebuild/enqueue.ts";
 import type { EnqueueStaticRebuildInput } from "../staticRebuild/types.ts";
 import type { QueueWakeHostLoader } from "../ports.ts";
@@ -2349,6 +2349,56 @@ export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
 }
 
 
+// Use the same captured full scalar projection for admission, SQL CAS and audit.
+// Do not read inherited/accessor fields or retain extra provider properties.
+function snapshotXIdSlotBindRows(
+  rows: readonly (typeof slots.$inferSelect)[],
+  requestedAuthUserId: string,
+  authority: Extract<XIdSlotBindAuthority, { kind: "ready" }>,
+): (typeof slots.$inferSelect)[] | null {
+  const ids = new Set<string>();
+  const snapshots: (typeof slots.$inferSelect)[] = [];
+  const columns = Object.keys(getTableColumns(slots));
+  const nullableText = (value: unknown) => value === null || typeof value === "string";
+  const nullableInteger = (value: unknown) => value === null || Number.isSafeInteger(value);
+  for (const candidate of rows) {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+    const row = Object.fromEntries(columns.map(key => {
+      const descriptor = Object.getOwnPropertyDescriptor(candidate, key);
+      if (!descriptor || !("value" in descriptor)) throw new Error("Invalid slot snapshot field");
+      return [key, descriptor.value];
+    })) as typeof slots.$inferSelect;
+    if (!Object.values(row).every(value => value === null || typeof value === "string" || Number.isSafeInteger(value))) return null;
+    if (!row || typeof row.id !== "string" || !row.id || ids.has(row.id) ||
+        typeof row.event_id !== "string" || !row.event_id ||
+        row.reserved_by_user_id !== requestedAuthUserId ||
+        row.status !== "reserved" || row.x_user_id !== null ||
+        !Number.isSafeInteger(row.version) || row.version < 0 || row.version >= Number.MAX_SAFE_INTEGER ||
+        !Number.isSafeInteger(row.updated_at) ||
+        ![row.display_name, row.slot_label, row.reservation_group_id, row.video_id].every(nullableText) ||
+        ![row.start_time, row.sort_order].every(nullableInteger)) {
+      return null;
+    }
+    const snapshot = row.reserved_x_id_snapshot;
+    if (snapshot === null) {
+      if (!authority.allowNullSnapshot) return null;
+    } else {
+      // SQLite lower(trim(ltrim(snapshot,'@'))) uses ASCII folding and
+      // U+0020 trim, not JavaScript normalizeXId. Keep legacy raw data;
+      // defer embedded NUL receipts rather than guess provider decoding.
+      if (typeof snapshot !== "string" || snapshot.includes("\u0000")) {
+        return null;
+      }
+      const key = snapshot.replace(/^@+/, "").replace(/^ +/, "").replace(/ +$(?![\s\S])/, "")
+        .replace(/[A-Z]/g, char => char.toLowerCase());
+      if (key !== authority.submittedXUserId) return null;
+    }
+    ids.add(row.id);
+    snapshots.push(row);
+  }
+  return snapshots;
+}
+
 /** Staged, read-only page admission. A valid empty page is not authority to
  * complete the request marker; a planned prefix is not permission to write.
  * The future execution host must recheck full authority, marker and row CAS
@@ -2378,7 +2428,7 @@ export async function prepareXIdSlotBindCandidatePage(
       !authority.submittedXUserId || typeof authority.bindTargetXUserId !== "string" ||
       !authority.bindTargetXUserId || typeof authority.allowNullSnapshot !== "boolean" ||
       !Number.isSafeInteger(input.maxRowsPerChunk) || input.maxRowsPerChunk < 1 ||
-      input.maxRowsPerChunk > XID_SLOT_BIND_PAGE_SIZE ||
+      input.maxRowsPerChunk > 3 ||
       (input.actorXValidationQueryCount !== 0 && input.actorXValidationQueryCount !== 1) ||
       !Number.isSafeInteger(input.callerQueryCountBeforePage) || input.callerQueryCountBeforePage < 0 ||
       !Number.isSafeInteger(input.preMutationAssertionCount) || input.preMutationAssertionCount < 0) {
@@ -2401,39 +2451,11 @@ export async function prepareXIdSlotBindCandidatePage(
     if (!Array.isArray(rows) || rows.length > XID_SLOT_BIND_PAGE_SIZE) {
       return { kind: "deferred", reason: "invalid_receipt" };
     }
-    const ids = new Set<string>();
-    const nullableText = (value: unknown) => value === null || typeof value === "string";
-    const nullableInteger = (value: unknown) => value === null || Number.isSafeInteger(value);
-    for (const row of rows) {
-      if (!row || typeof row.id !== "string" || !row.id || ids.has(row.id) ||
-          typeof row.event_id !== "string" || !row.event_id ||
-          row.reserved_by_user_id !== input.requestedAuthUserId ||
-          row.status !== "reserved" || row.x_user_id !== null ||
-          !Number.isSafeInteger(row.version) || row.version < 0 || row.version >= Number.MAX_SAFE_INTEGER ||
-          !Number.isSafeInteger(row.updated_at) ||
-          ![row.display_name, row.slot_label, row.reservation_group_id, row.video_id].every(nullableText) ||
-          ![row.start_time, row.sort_order].every(nullableInteger)) {
-        return { kind: "deferred", reason: "invalid_receipt" };
-      }
-      const snapshot = row.reserved_x_id_snapshot;
-      if (snapshot === null) {
-        if (!authority.allowNullSnapshot) return { kind: "deferred", reason: "invalid_receipt" };
-      } else {
-        // SQLite lower(trim(ltrim(snapshot,'@'))) uses ASCII folding and
-        // U+0020 trim, not JavaScript normalizeXId. Keep legacy raw data;
-        // defer embedded NUL receipts rather than guess provider decoding.
-        if (typeof snapshot !== "string" || snapshot.includes("\u0000")) {
-          return { kind: "deferred", reason: "invalid_receipt" };
-        }
-        const key = snapshot.replace(/^@+/, "").replace(/^ +/, "").replace(/ +$(?![\s\S])/, "")
-          .replace(/[A-Z]/g, char => char.toLowerCase());
-        if (key !== authority.submittedXUserId) return { kind: "deferred", reason: "invalid_receipt" };
-      }
-      ids.add(row.id);
-    }
+    const snapshots = snapshotXIdSlotBindRows(rows, input.requestedAuthUserId, authority);
+    if (!snapshots) return { kind: "deferred", reason: "invalid_receipt" };
     if (rows.length === 0) return { kind: "empty" };
     const { chunks, deferred } = planXIdSlotBindBatchBudget(
-      groupXIdSlotBindChunks(rows, input.maxRowsPerChunk),
+      groupXIdSlotBindChunks(snapshots, input.maxRowsPerChunk),
       {
         actorXValidationQueryCount: input.actorXValidationQueryCount,
         callerQueryCount: input.callerQueryCountBeforePage + 1,
@@ -2601,5 +2623,70 @@ export function planXIdSlotBindPage(
   };
 }
 
-
-
+/**
+ * Staged SA-090 full-snapshot page CAS. The current three-row event chunk
+ * bound is retained here until a measured new bound is accepted. With the
+ * current 14-column slot schema, each UPDATE has at most 42 WHERE binds
+ * plus two SET binds, without any extra read or assertion statement.
+ * The existing per-statement expected changes MUST be checked atomically.
+ * Marker and full canonical/account-link/NULL authority remain separate
+ * preMutationAssertions; this planner does not execute a mutation.
+ */
+export function planXIdSlotBindSnapshotPage(
+  db: ServerCoreDb,
+  input: {
+    chunks: readonly (readonly (typeof slots.$inferSelect)[])[];
+    requestedAuthUserId: string;
+    authority: Extract<XIdSlotBindAuthority, { kind: "ready" }>;
+    actorUserId: string;
+    actorXUserId: string | null;
+    now: number;
+  },
+): XIdSlotBindPagePlan {
+  const { authority } = input;
+  if (authority?.kind !== "ready" || typeof authority.submittedXUserId !== "string" ||
+      !authority.submittedXUserId || typeof authority.bindTargetXUserId !== "string" ||
+      !authority.bindTargetXUserId || typeof authority.allowNullSnapshot !== "boolean" ||
+      typeof input.requestedAuthUserId !== "string" || !input.requestedAuthUserId ||
+      typeof input.actorUserId !== "string" || !input.actorUserId ||
+      (input.actorXUserId !== null && typeof input.actorXUserId !== "string") ||
+      !Number.isSafeInteger(input.now) || input.now < 0 ||
+      !Array.isArray(input.chunks) || input.chunks.length === 0 ||
+      input.chunks.length > XID_SLOT_BIND_PAGE_SIZE) {
+    throw new Error("Invalid X ID slot-bind snapshot page");
+  }
+  // No silent truncation or partial audit if the caller supplies an invalid
+  // page. Check the schema-derived conservative bind bound before building.
+  const columnCount = Object.keys(getTableColumns(slots)).length;
+  let count = 0;
+  for (const chunk of input.chunks) {
+    if (!Array.isArray(chunk) || chunk.length < 1 || chunk.length > 3 ||
+        chunk.length * columnCount + 2 > D1_MAX_BIND_PARAMETERS) {
+      throw new Error("Invalid X ID slot-bind snapshot page");
+    }
+    count += chunk.length;
+    if (count > XID_SLOT_BIND_PAGE_SIZE) throw new Error("Invalid X ID slot-bind snapshot page");
+  }
+  const rows = snapshotXIdSlotBindRows(input.chunks.flat(), input.requestedAuthUserId, authority);
+  if (!rows) throw new Error("Invalid X ID slot-bind snapshot page");
+  let offset = 0;
+  const chunks = input.chunks.map(chunk => {
+    const copied = rows.slice(offset, offset + chunk.length);
+    offset += chunk.length;
+    if (copied.some(row => row.event_id !== copied[0]!.event_id)) {
+      throw new Error("Invalid X ID slot-bind snapshot page");
+    }
+    return copied;
+  });
+  const snapshotsById = new Map(rows.map(row => [row.id, row]));
+  return planXIdSlotBindPage(db, {
+    chunks,
+    bindTargetXUserId: authority.bindTargetXUserId,
+    actorUserId: input.actorUserId,
+    actorXUserId: input.actorXUserId,
+    now: input.now,
+    versionedWhere: (_eventId, chunk) => or(...chunk.map(row =>
+      expectedRowCondition({ expectedCurrent: snapshotsById.get(row.id)! }),
+    ))!,
+  });
+}

@@ -1705,6 +1705,83 @@ test("U05x-C2c SA-090 shared candidate read retains CURRENT exact SQL, row cap, 
   } finally { sqlite.close(); }
 });
 
+test("U05x-C2j staged slot snapshot CAS protects every column and rolls back earlier chunks", async () => {
+  const { planXIdSlotBindSnapshotPage } = await import("../src/xid/linkRequestReview.ts");
+  const first = { id: "a", event_id: "event-a", reserved_by_user_id: "applicant", x_user_id: null,
+    reserved_x_id_snapshot: "@@MiXeD ", display_name: "name", slot_label: null,
+    start_time: 10, sort_order: 0, reservation_group_id: "group", video_id: null,
+    status: "reserved", updated_at: 10, version: 1 };
+  const second = { ...first, id: "b", event_id: "event-b", reserved_x_id_snapshot: null };
+  const input = { chunks: [[first], [second]], requestedAuthUserId: "applicant",
+    authority: { kind: "ready", submittedXUserId: "mixed", bindTargetXUserId: "canonical", allowNullSnapshot: true },
+    actorUserId: "reviewer", actorXUserId: null, now: 30 };
+  const plan = planXIdSlotBindSnapshotPage(db, input);
+  const compiled = plan.mutationStatements.map(statement => statement.toSQL());
+  assert.deepEqual(plan.expectedMutationChanges, [1, 1]);
+  assert.deepEqual(plan.eventIds, ["event-a", "event-b"]);
+  assert.deepEqual(plan.audits.map(audit => audit.before), [first, second]);
+  assert.deepEqual(plan.audits.map(audit => audit.after),
+    [first, second].map(row => ({ ...row, x_user_id: "canonical", updated_at: 30, version: 2 })));
+  const columns = Object.keys(getTableColumns(slots));
+  assert.deepEqual([...columns].sort(), Object.keys(first).sort());
+  const ints = new Set(["start_time", "sort_order", "updated_at", "version"]);
+  const quote = name => '"' + name.replaceAll('"', '""') + '"';
+  const changes = { id: "moved", event_id: "other", reserved_by_user_id: "other",
+    x_user_id: "already", reserved_x_id_snapshot: "mixed", display_name: "other",
+    slot_label: "label", start_time: 11, sort_order: 1, reservation_group_id: null,
+    video_id: "video", status: "submitted", updated_at: 11, version: 2 };
+  for (const field of [null, ...columns]) {
+    const sqlite = new DatabaseSync(":memory:");
+    try {
+      sqlite.exec("CREATE TABLE slots (" + columns.map(name => quote(name) +
+        (name === "id" ? " TEXT PRIMARY KEY" : ints.has(name) ? " INTEGER" : " TEXT")).join(",") +
+        "); CREATE TABLE audit_write (id TEXT PRIMARY KEY)");
+      const insert = sqlite.prepare("INSERT INTO slots (" + columns.map(quote).join(",") +
+        ") VALUES (" + columns.map(() => "?").join(",") + ")");
+      for (const row of [first, second]) insert.run(...columns.map(name => row[name]));
+      if (field) sqlite.prepare("UPDATE slots SET " + quote(field) + "=? WHERE id='b'").run(changes[field]);
+      const before = sqlite.prepare("SELECT * FROM slots ORDER BY id").all();
+      const execute = () => {
+        sqlite.exec("BEGIN");
+        try {
+          for (let i = 0; i < compiled.length; i++) {
+            sqlite.prepare(compiled[i].sql).run(...compiled[i].params);
+            const assertion = new SQLiteSyncDialect().sqlToQuery(assertChanges(plan.expectedMutationChanges[i]));
+            sqlite.prepare(assertion.sql).get(...assertion.params);
+          }
+          for (const audit of plan.audits) sqlite.prepare("INSERT INTO audit_write VALUES (?)").run(audit.target_id);
+          sqlite.exec("COMMIT");
+        } catch (error) { sqlite.exec("ROLLBACK"); throw error; }
+      };
+      if (field) {
+        assert.throws(execute, /malformed JSON/, field);
+        assert.deepEqual(sqlite.prepare("SELECT * FROM slots ORDER BY id").all(), before, field);
+      } else {
+        execute();
+        assert.deepEqual(sqlite.prepare("SELECT x_user_id, version, updated_at FROM slots ORDER BY id").all()
+          .map(row => ({ ...row })), [{ x_user_id: "canonical", version: 2, updated_at: 30 },
+            { x_user_id: "canonical", version: 2, updated_at: 30 }]);
+      }
+      assert.equal(sqlite.prepare("SELECT count(*) AS n FROM audit_write").get().n, field ? 0 : 2);
+    } finally { sqlite.close(); }
+  }
+  const max = planXIdSlotBindSnapshotPage(db, { ...input, chunks: [[first,
+    { ...first, id: "a2" }, { ...first, id: "a3" }]] });
+  assert.ok(max.mutationStatements[0].toSQL().params.length <= 44);
+  assert.deepEqual(max.expectedMutationChanges, [3]);
+  for (const bad of [[], [[]], [[first, second]], [[first], [first]],
+    [[first, { ...first, id: "a2" }, { ...first, id: "a3" }, { ...first, id: "a4" }]],
+    [[{ ...first, reserved_by_user_id: "foreign" }]], [[{ ...first, display_name: undefined }]],
+    [[{ ...first, get slot_label() { throw Error("private"); } }]]]) {
+    assert.throws(() => planXIdSlotBindSnapshotPage(db, { ...input, chunks: bad }));
+  }
+  const copied = { ...first, extra: "not an audit column" };
+  const stable = planXIdSlotBindSnapshotPage(db, { ...input, chunks: [[copied]] });
+  copied.display_name = "changed";
+  assert.deepEqual(stable.audits[0].before, first);
+  assert.equal(stable.audits[0].after.display_name, "name");
+});
+ 
 test("U05x-C2i staged page marker assertion aborts stale marker or target before slot and audit writes", async () => {
   const { planXIdSlotBindPageMarkerAssertion } = await import("../src/xid/linkRequestReview.ts");
   const request = { id: "req", request_type: "alias", status: "approved",
