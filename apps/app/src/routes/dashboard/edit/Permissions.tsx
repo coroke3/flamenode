@@ -19,6 +19,17 @@ type ManagerHost = ManagerHostInput & { onRefresh: () => void };
 
 const reloadDocument = () => window.location.reload();
 
+/** Scope a committed private read to the exact resource, ordered query tuple
+ * and host authority generation. The host key is opaque, non-secret, and
+ * never sent to the API or treated as an authorization credential.
+ * A missing adapter is its own scope; adding/removing one requires a fresh GET.
+ */
+export function permissionsReadScopeKey(
+  videoId: string, modes: readonly string[], authorityKey?: string,
+): string {
+  return JSON.stringify([videoId, modes, authorityKey ?? null]);
+}
+
 /** MIG-0715: route remains unregistered until MIG-0650 is DONE; no live host adapter is supplied yet. */
 export function Permissions({
   load = getEditPermissions,
@@ -35,10 +46,14 @@ export function Permissions({
   const [params] = useSearchParams();
   const modes = params.getAll("privileged");
   if (!id) return <NotFound />;
-  // Resource and exact ordered query tuple own the whole read lifecycle. A
-  // new resource/mode must render loading before any passive-effect cleanup.
-  // JSON encoding distinguishes duplicate values and embedded separators.
-  return <PermissionsForResource key={JSON.stringify([id, modes])} id={id} modes={modes} load={load} reload={reload} hostAdapterForTest={hostAdapterForTest} />;
+  // The authority generation must own the READ as well as the manager.
+  // Merely remounting the manager with a new key would reuse the previous
+  // principal's private receipt and enable writes before a fresh GET.
+  // Remount the whole resource scope in the same commit, including removal
+  // of the test host. An ordinary refetch or new adapter object with the
+  // same opaque key does not invalidate the current read.
+  const readScope = permissionsReadScopeKey(id, modes, hostAdapterForTest?.authorityKey);
+  return <PermissionsForResource key={readScope} id={id} modes={modes} load={load} reload={reload} hostAdapterForTest={hostAdapterForTest} />;
 }
 
 function PermissionsForResource({ id, modes, load, reload, hostAdapterForTest }: {

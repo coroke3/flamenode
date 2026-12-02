@@ -6,7 +6,7 @@ import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-rou
 import { dom, flush, ok } from "./helpers.mjs";
 
 const { getEditPermissions, encodeCollaboratorVideoId } = await import("../.test-dist/apps/app/src/api/videoCollaborators.js");
-const { Permissions } = await import("../.test-dist/apps/app/src/routes/dashboard/edit/Permissions.js");
+const { Permissions, permissionsReadScopeKey } = await import("../.test-dist/apps/app/src/routes/dashboard/edit/Permissions.js");
 const { ACTIVE_X_CHANGED_EVENT } = await import("../.test-dist/apps/app/src/lib/activeXSwitchEvents.js");
 const { getVideoPermissionNotificationUrlEnv } = await import("../.test-dist/apps/app/src/lib/videoPermissionNotification.js");
 const managerHostForTest = {
@@ -861,5 +861,125 @@ test("MIG-0715: 5xx collaborator receipts are unknown even with a denial envelop
     }
     assert.deepEqual(await call(async () => writeResponse(401, { ok: false })), { status: "anonymous" });
     assert.deepEqual(await call(async () => writeResponse(200, { ok: true })), { status: "ok", data: { ok: true } });
+  }
+});
+
+test("MIG-0715: the read scope key preserves the exact ordered query and opaque authority", () => {
+  const scopes = [
+    ["A", [], undefined], ["A", [], ""], ["A", [], "epoch"],
+    ["A", [], "epoch\u0000"], ["A", ["admin", "event"], "epoch"],
+    ["A", ["event", "admin"], "epoch"], ["A", ["admin\u0000event"], "epoch"],
+    ["A", ["admin", "admin"], "epoch"], ["A", ["admin"], "epoch"],
+    ["B", [], "epoch"], ["A", [], " epoch "], ["A", [], "😀"],
+  ];
+  const keys = scopes.map(args => permissionsReadScopeKey(...args));
+  assert.equal(new Set(keys).size, scopes.length);
+  assert.equal(permissionsReadScopeKey("A", ["admin"], "epoch"),
+    permissionsReadScopeKey("A", ["admin"], "epoch"));
+});
+
+test("MIG-0715: an authority generation change retires private receipts before passive effects", async () => {
+  const container = dom.window.document.createElement("div");
+  const root = createRoot(container);
+  const requests = [], commits = [];
+  let writes = 0;
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    writes++;
+    return res(200, { ok: true, message: "解除しました。" });
+  };
+  const load = options => new Promise(resolve => requests.push({ ...options, resolve }));
+  const host = authorityKey => ({ ...managerHostForTest, authorityKey });
+  const admin = title => ({ ...permissionReceipt("A", title), privilegeMode: "admin" });
+  const menu = () => container.querySelector('nav[aria-label="作品管理メニュー"]');
+  const manager = () => container.querySelector("#video-collab-perms");
+  const reload = () => {};
+  function Probe({ epoch }) {
+    React.useLayoutEffect(() => {
+      commits.push({ epoch, text: container.textContent, menu: Boolean(menu()), manager: Boolean(manager()) });
+    }, [epoch]);
+    return null;
+  }
+  const render = async adapter => {
+    await act(async () => {
+      root.render(React.createElement(MemoryRouter, { initialEntries: ["/dashboard/edit/A/permissions?privileged=admin"] },
+        React.createElement(React.Fragment, null,
+          React.createElement(Routes, null, React.createElement(Route, {
+            path: "/dashboard/edit/:id/permissions",
+            element: React.createElement(Permissions, { load, reload, hostAdapterForTest: adapter }),
+          })),
+          React.createElement(Probe, { epoch: adapter?.authorityKey }))));
+    });
+    await flush();
+  };
+  const complete = async (i, data) => {
+    await act(async () => { requests[i].resolve(data); });
+    await flush();
+  };
+  const retired = pattern => {
+    assert.equal(commits.at(-1).menu, false, "no old admin tab in the authority-change commit");
+    assert.equal(commits.at(-1).manager, false, "no old write controls in the authority-change commit");
+    assert.doesNotMatch(commits.at(-1).text, pattern);
+    assert.doesNotMatch(container.textContent, pattern);
+    assert.equal(manager(), null);
+  };
+  try {
+    await render(host("epoch-A"));
+    assert.equal(requests.length, 1);
+    await complete(0, ok(admin("old-A")));
+    assert.ok(manager());
+    assert.ok(menu());
+    assert.match(container.textContent, /private-old-A/);
+    // Object identity is not the authority generation.
+    await render(host("epoch-A"));
+    assert.equal(requests.length, 1);
+    assert.match(container.textContent, /private-old-A/);
+    // Start an ordinary post-write GET that deliberately ignores AbortSignal.
+    await press(container, "変更");
+    await press(container, "解除する");
+    assert.equal(writes, 1);
+    assert.equal(requests.length, 2);
+    assert.match(container.textContent, /private-old-A/);
+    assert.equal(manager(), null);
+    await render(host("epoch-B"));
+    assert.equal(requests.length, 3);
+    assert.equal(requests[1].signal.aborted, true);
+    retired(/private-old-A/);
+    await complete(1, ok(admin("late-A-refresh")));
+    assert.doesNotMatch(container.textContent, /private-late-A-refresh/);
+    // A -> B -> A must not resurrect the first A read or B's late response.
+    await render(host("epoch-A"));
+    assert.equal(requests.length, 4);
+    assert.equal(requests[2].signal.aborted, true);
+    retired(/private-old-A|private-late-A-refresh/);
+    await complete(2, ok(admin("late-B")));
+    assert.doesNotMatch(container.textContent, /private-late-B/);
+    await complete(3, ok(admin("fresh-A")));
+    assert.ok(manager());
+    assert.ok(menu());
+    assert.match(container.textContent, /private-fresh-A/);
+    // Removal of the host also retires the read. A failed GET cannot keep
+    // the old snapshot read-only because the authority has changed.
+    await render(undefined);
+    assert.equal(requests.length, 5);
+    retired(/private-fresh-A/);
+    await complete(4, { status: "unavailable" });
+    assert.doesNotMatch(container.textContent, /private-fresh-A/);
+    assert.equal(manager(), null);
+    await render(host("epoch-C"));
+    assert.equal(requests.length, 6);
+    await complete(5, ok({ kind: "no_access", privilegeMode: "normal" }));
+    assert.match(container.textContent, /編集権限がありません/);
+    assert.equal(menu(), null);
+    assert.equal(manager(), null);
+    for (const request of requests) {
+      assert.equal(request.videoId, "A");
+      assert.deepEqual(request.privilegeModes, ["admin"]);
+      assert.equal(Object.hasOwn(request, "authorityKey"), false);
+    }
+    assert.equal(writes, 1, "authority refresh never replays a mutation");
+  } finally {
+    await act(async () => root.unmount());
+    globalThis.fetch = previousFetch;
   }
 });
