@@ -364,15 +364,25 @@ async function readOptionalJsonBody(
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MAX_ADMIN_JSON_BODY_BYTES) {
-      await reader.cancel().catch(() => undefined);
-      return { kind: "too_large" };
+  let complete = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        complete = true;
+        break;
+      }
+      total += value.byteLength;
+      if (total > MAX_ADMIN_JSON_BODY_BYTES) return { kind: "too_large" };
+      chunks.push(value);
     }
-    chunks.push(value);
+  } finally {
+    // Cancellation can remain pending on a tee or an interrupted provider.
+    // Never wait for cleanup to return the first error/413 to the caller.
+    if (!complete) {
+      try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
+    }
+    reader.releaseLock();
   }
   if (total === 0) return { kind: "ok", value: {} };
 
