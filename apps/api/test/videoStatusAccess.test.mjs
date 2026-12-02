@@ -1533,6 +1533,23 @@ test("MIG-0603: atomic grant caps unique approved staff and preserves normalized
         display_name: xId, permission_preset: "public_staff",
       });
     }
+    // Event-wide staff volume is not the count of the actor's approved
+    // subjects. Exercise the indexed membership shape with unrelated grants
+    // before the existing 256/257 and normalized-alias commit regressions.
+    for (let i = 0; i < 1024; i++) {
+      const xId = "unrelated_cap_x_" + i;
+      insert(sqlite, "x_users", { id: xId, x_name: xId, approval_status: "approved" });
+      insert(sqlite, "event_staff", {
+        id: "unrelated_cap_staff_" + i, event_id: "evA", x_user_id: xId,
+        display_name: xId, permission_preset: "reviewer",
+      });
+    }
+    const outsiderStart = d1.stats.statements;
+    assert.deepEqual(await checkManageVideoStatusAccess(
+      db, { id: "u_outsider", role: "user" }, "evA", "v1",
+    ), { ok: false, message: "このイベントの作品審査権限がありません。" });
+    assert.equal(d1.stats.statements - outsiderStart, 1,
+      "unrelated granting staff must not authorize or trigger a target read");
     // The manager's canonical granting staff row plus 255 additional
     // approved-but-unprivileged rows is the *inclusive* valid preflight limit.
     for (let i = 0; i < 255; i++) addStaff(i);

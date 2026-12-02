@@ -16,7 +16,7 @@ import { mergeVideoRebuildEventIds, type SessionUserLike } from "@flamenode/doma
 import type { ServerCoreDb } from "../db.ts";
 
 // Bound the number of unique event_staff subjects matched by approved X IDs.
-// Correlated EXISTS prevents duplicate raw account-link aliases inflating this cap.
+// Set membership prevents duplicate raw account-link aliases inflating this cap.
 export const MANAGE_VIDEO_STATUS_STAFF_ROW_LIMIT = 256;
 // Cap SQLite JSON1 work on legacy custom grants before any parse. The complete
 // canonical 20-key permission array fits within 1KiB. Oversize values cause
@@ -311,6 +311,22 @@ export function planUnboundAtomicVideoStatusNotificationInsert(
  * nor be exposed to a failure reading video_events before permission denial.
  * The site-admin branch bypasses staff roles, never the association.
  */
+/** Resolve normalized approved subjects once per membership subquery.
+ * The IN shape permits the (event_id,x_user_id) staff index to seek by
+ * subject, rather than scanning every unrelated event staff row and
+ * rechecking the actor's links for each row. IN deduplicates raw aliases.
+ * This is not a hard bound on the actor's total approved-link population.
+ */
+function approvedStatusSubjectIds(userId: string) {
+  return sql`SELECT trim(approved_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS})
+    FROM ${xUserAccountLinks} approved_link
+    INNER JOIN ${xUsers} approved_x
+      ON approved_x."id" = approved_link."x_user_id"
+    WHERE approved_link."auth_user_id" = ${userId}
+      AND approved_x."approval_status" = 'approved'
+      AND trim(approved_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS}) <> ''`;
+}
+
 async function hasManageVideoStatusGrant(
   db: ServerCoreDb,
   user: SessionUserLike,
@@ -355,18 +371,8 @@ async function hasManageVideoStatusGrant(
       and(
         eq(eventStaff.event_id, eventId),
         // CURRENT approvedXIdsWhere() deduplicates trimmed IDs before
-        // matching event_staff. EXISTS keeps one result per staff row even
-        // when legacy account links contain multiple raw aliases.
-        sql`EXISTS (
-          SELECT 1
-          FROM ${xUserAccountLinks} approved_link
-          INNER JOIN ${xUsers} approved_x
-            ON approved_x."id" = approved_link."x_user_id"
-          WHERE approved_link."auth_user_id" = ${user.id}
-            AND approved_x."approval_status" = 'approved'
-            AND trim(approved_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS}) <> ''
-            AND trim(approved_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS}) = ${eventStaff.x_user_id}
-        )`,
+        // matching event_staff. Indexed set membership preserves that result.
+        sql`${eventStaff.x_user_id} IN (${approvedStatusSubjectIds(user.id)})`,
       )!,
     )
     .limit(MANAGE_VIDEO_STATUS_STAFF_ROW_LIMIT + 1);
@@ -681,8 +687,8 @@ export function planManageVideoStatusCommitAssertion(
       ${user.role === "admin" ? sql`AND ${users.role} = 'admin'` : sql``}
   )`;
   // Commit-time bound mirrors hasManageVideoStatusGrant()'s preflight
-  // LIMIT 257 unique-staff fail-closed rule. EXISTS prevents duplicate raw
-  // aliases from inflating the count. A concurrent writer may add a 257th
+  // LIMIT 257 unique-staff fail-closed rule. Set membership prevents duplicate
+  // raw aliases from inflating the count. A concurrent writer may add a 257th
   // distinct approved staff row AFTER the authorized preload. A single
   // permission-granting row must not silently authorize an incomplete set.
   // Recheck the per-custom-row byte ceiling in this same bounded scan. A
@@ -699,17 +705,7 @@ export function planManageVideoStatusCommitAssertion(
           THEN 1 ELSE 0 END AS oversized_custom
         FROM "event_staff" bounded_staff
         WHERE bounded_staff."event_id" = ${eventId}
-          AND EXISTS (
-            SELECT 1
-            FROM "x_user_account_links" bounded_link
-            INNER JOIN "x_users" bounded_x
-              ON bounded_x."id" = bounded_link."x_user_id"
-            WHERE bounded_link."auth_user_id" = ${user.id}
-              AND bounded_x."approval_status" = 'approved'
-              AND trim(bounded_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS}) <> ''
-              AND bounded_staff."x_user_id" =
-                trim(bounded_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS})
-          )
+          AND bounded_staff."x_user_id" IN (${approvedStatusSubjectIds(user.id)})
         LIMIT ${MANAGE_VIDEO_STATUS_STAFF_ROW_LIMIT + 1}
       ) approved_staff
     )`;
