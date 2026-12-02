@@ -213,6 +213,23 @@ function isConsistentHealthResult({ id, status, count, samples }: AdminHealthRes
   }
 }
 
+// The catalog and the selected-check response are distinct protocol stages.
+// Check the raw JSON before schema parsing: main's health schema strips
+// unknown keys, and a future integrity schema accepts an optional catalog.
+function selectedDiagnosticSchema<T>(
+  schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } },
+) {
+  return {
+    safeParse(value: unknown) {
+      if (typeof value === "object" && value !== null &&
+          Object.prototype.hasOwnProperty.call(value, "checkIds")) {
+        return { success: false as const };
+      }
+      return schema.safeParse(value);
+    },
+  };
+}
+
 /**
  * MIG-0736 U03a preparation: collect the pinned MIG-0626 (#505) deep-health
  * catalog and one receipt per allowlisted check, serially. NOT wired to the
@@ -249,11 +266,12 @@ export async function getAdminDeepHealthCandidate(
   if (catalog.status !== "ok" || isInvalidDiagnosticReceipt(catalog.data)) return catalog;
 
   const results: AdminHealthResponse["results"] = [];
+  const selectedSchema = selectedDiagnosticSchema(AdminHealthResponseSchema);
   for (const id of FULL_CHECK_IDS) {
     if (signal?.aborted) return { status: "unavailable" };
     const receipt = await validatedDiagnosticRead(
       fetchFn, `/api/admin-read/ops/health/checks/${encodeURIComponent(id)}`,
-      AdminHealthResponseSchema, signal,
+      selectedSchema, signal,
     );
     if (receipt.status !== "ok" || isInvalidDiagnosticReceipt(receipt.data)) return receipt;
     const { status, error, results: rows } = receipt.data;
@@ -400,10 +418,11 @@ export async function getAdminIntegrityCandidate<R extends IntegrityCandidateRow
   if (catalog.status !== "ok" || isInvalidDiagnosticReceipt(catalog.data)) return catalog;
 
   const results: R[] = [];
+  const selectedSchema = selectedDiagnosticSchema(schema);
   for (const id of INTEGRITY_CHECK_IDS) {
     if (signal?.aborted) return { status: "unavailable" };
     const receipt = await validatedDiagnosticRead(
-      fetchFn, `/api/admin-read/ops/integrity/${encodeURIComponent(id)}`, schema, signal,
+      fetchFn, `/api/admin-read/ops/integrity/${encodeURIComponent(id)}`, selectedSchema, signal,
     );
     if (receipt.status !== "ok" || isInvalidDiagnosticReceipt(receipt.data)) return receipt;
     const { ran, results: rows } = receipt.data;

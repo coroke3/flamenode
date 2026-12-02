@@ -1914,6 +1914,10 @@ test("U03a staged deep-health collector requires exact catalog and serial same-I
       () => response(200, valid({ ...row, count: -1 })),
       () => response(200, { ...valid(row), error: "query_failed" }),
       () => response(200, { ...valid(row), status: "warn" }),
+      // A selected check must not masquerade as a catalog, even if the
+      // current Zod schema would strip its unexpected checkIds property.
+      ...[[], [row.id], deepIds, ["foreign"], null, "invalid"].map(checkIds =>
+        () => response(200, { ...valid(row), checkIds })),
       () => new Response("{", { status: 200 }),
     ]) {
       const called = [];
@@ -2178,7 +2182,15 @@ test("U03b staged integrity collector preserves zero-finding omission and exact 
       receipt([{ ...row, moreCount: Number.MAX_SAFE_INTEGER + 1 }]),
       receipt([{ ...row, issues: row.issues.slice(1), moreCount: row.moreCount + 1 }]),
       receipt([{ ...row, issues: [...row.issues, row.issues[0]], moreCount: 0 }]),
-      ...(optional(id) ? [receipt([makeRow(id, 0)])] : []),
+      ...[[], [id], ids, ["foreign"], null, "invalid"].map(checkIds =>
+        ({ ...receipt([row]), checkIds })),
+      ...(optional(id) ? [
+        receipt([makeRow(id, 0)]),
+        // An empty staff result is a valid zero finding only as a selected
+        // receipt, not when a catalog is embedded in the response.
+        { ...receipt([]), checkIds: [] },
+        { ...receipt([]), checkIds: ids },
+      ] : []),
     ]) {
       assert.deepEqual(await run(i => i === step ? response(200, bad) : undefined), {
         called: paths.slice(0, step + 1), result: invalid,
