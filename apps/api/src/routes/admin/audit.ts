@@ -193,14 +193,19 @@ auditAdminRoutes.post("/dry-run", async (c) => {
 // three explicitly reviewed domain diagnostics on mutation_failed. Hono must
 // not erase those safe codes, while continuing to reject untrusted SQL,
 // Drizzle and provider exception messages from the older shared-core build.
+// Unknown mutation outcomes require a fresh authorized read, not an assertion
+// of rollback or a recommendation to replay the write.
 // Exact-string matching is intentional: never match prefixes or substrings.
 const ALLOWED_AUDIT_RESTORE_FAILURE_MESSAGES = new Set([
   "video_members_set_snapshot_invalid",
   "video_members_set_target_mismatch",
   "復元を確定できませんでした。変更はロールバックされました: video_status_rebuild_event_limit_exceeded",
 ]);
+// A failed receipt is not evidence that a provider rolled back. For example,
+// the audited D1 batch may already be committed when its acknowledgement is
+// lost. Only the reviewed exact domain diagnostics above are retained.
 const GENERIC_AUDIT_RESTORE_FAILURE_MESSAGE =
-  "復元を確定できませんでした。変更はロールバックされました。";
+  "復元状態を確定できませんでした。監査ログを再取得してください。";
 
 export function safeAuditRestoreFailureMessage(result: {
   ok: boolean;

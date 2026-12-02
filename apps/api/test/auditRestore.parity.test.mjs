@@ -34,7 +34,7 @@ test("T03 #730 mutation-failed HTTP message preserves reviewed codes but rejects
     "video_members_set_target_mismatch",
     "復元を確定できませんでした。変更はロールバックされました: video_status_rebuild_event_limit_exceeded",
   ];
-  const generic = "復元を確定できませんでした。変更はロールバックされました。";
+  const generic = "復元状態を確定できませんでした。監査ログを再取得してください。";
   for (const allowed of safeMessages) {
     assert.equal(safeAuditRestoreFailureMessage(failed(allowed)), allowed,
       "Hono retains only the exact, intentionally public shared-core code");
@@ -46,12 +46,19 @@ test("T03 #730 mutation-failed HTTP message preserves reviewed codes but rejects
     "https://provider.example/internal?authorization=private",
     "Error: video_members_set_snapshot_invalid",
     "video_status_rebuild_event_limit_exceeded",
+    "復元を確定できませんでした。変更はロールバックされました。",
+    "復元状態を確定できませんでした。監査ログを再取得してください。" + " params: private",
     "",
     undefined,
+    null,
+    false,
+    { message: "private" },
   ]) {
     assert.equal(safeAuditRestoreFailureMessage(failed(unsafe)), generic,
       "unknown SQL/provider error is never exposed to the caller");
   }
+  assert.equal(safeAuditRestoreFailureMessage(failed(generic)), generic,
+    "the shared terminal-state unverified message is preserved exactly");
   assert.equal(safeAuditRestoreFailureMessage({
     ok: false, reason_code: "adapter_missing",
     message: "テーブル「SENSITIVE_STORED_AUDIT_CANARY params: hidden」の復元アダプターがありません。",
@@ -64,6 +71,51 @@ test("T03 #730 mutation-failed HTTP message preserves reviewed codes but rejects
   assert.equal(safeAuditRestoreFailureMessage({
     ok: true, message: "復元しました。",
   }), "復元しました。", "successful responses remain unchanged");
+});
+
+
+test("T03 lost D1 commit acknowledgement never claims rollback or replays a committed restore", async () => {
+  const ctx = setup({ useRealSessionMiddleware: true });
+  seedRestorableAnnouncement(ctx.sqlite);
+  const originalBatch = ctx.db.batch.bind(ctx.db);
+  let attempted = 0;
+  const marker = "MIG0662_SYNTHETIC_LOST_COMMIT_ACK";
+  ctx.db.batch = async (statements) => {
+    attempted++;
+    // The actual fake D1 transaction commits before the acknowledgement fails.
+    // This models ambiguous transport outcome; not a native D1 fault claim.
+    await originalBatch(statements);
+    throw new Error(marker);
+  };
+  try {
+    const response = await ctx.request(body());
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+    const result = await response.json();
+    assert.equal(result.ok, false);
+    assert.equal(result.message, "復元状態を確定できませんでした。監査ログを再取得してください。");
+    assert.equal(JSON.stringify(result).includes(marker), false);
+    assert.equal(result.message.includes("ロールバック"), false);
+    assert.equal(attempted, 1, "no automatic replay");
+    assert.equal(ctx.stats.batches, 1);
+    const committed = changes(ctx.sqlite);
+    assert.equal(committed.row.title, "Old Title", "restore did commit");
+    assert.equal(committed.restored, "restored");
+    assert.equal(committed.runs.filter(row => row.status === "success").length, 1);
+    // An explicit subsequent authorized request must be rejected as already
+    // restored by durable history, never create another mutation batch.
+    const again = await ctx.request(body());
+    assert.equal(again.status, 200);
+    assert.equal(again.headers.get("Cache-Control"), "private, no-store");
+    const retried = await again.json();
+    assert.equal(retried.ok, false);
+    assert.equal(retried.message, "この監査ログはすでに復元済みです。");
+    assert.equal(attempted, 1);
+    assert.equal(ctx.stats.batches, 1);
+    assert.deepEqual(changes(ctx.sqlite), committed);
+  } finally {
+    ctx.sqlite.close();
+  }
 });
 
 // D1 fake read-trace: observe table names only (never SQL bind values or tokens).
@@ -1873,7 +1925,7 @@ test("T03 #730 authenticated restore masks SQL params and provider metadata on D
     assert.equal(failedMutation, true, "execute a genuinely failing SQLite batch");
     assert.equal(ctx.stats.batches, 1, "rolled-back D1 mutation is one atomic batch");
     assert.equal(result.ok, false);
-    assert.equal(result.message, "復元を確定できませんでした。変更はロールバックされました。");
+    assert.equal(result.message, "復元状態を確定できませんでした。監査ログを再取得してください。");
     assert.ok(result.restore_run_id, "failed-run audit identity is preserved");
     assert.equal(JSON.stringify(result).includes(marker), false);
     assert.equal(JSON.stringify(result).includes(privateUrl), false);
@@ -1960,7 +2012,7 @@ test("T04 R2 CAS succeeds but D1 batch fails: event/video remain public, compens
     assert.equal(response.headers.get("Cache-Control"), "private, no-store");
     const result = await response.json();
     assert.equal(result.ok, false, "no false restore success after D1 failure");
-    assert.match(result.message, /復元を確定できませんでした/);
+    assert.equal(result.message, "復元状態を確定できませんでした。監査ログを再取得してください。");
     assert.equal(ctx.sqlite.prepare(
       `SELECT visibility_status FROM ${scenario.table} WHERE id = ?`,
     ).get(scenario.entityId).visibility_status, "public", "failed D1 batch cannot change publication");
@@ -2148,7 +2200,7 @@ test("T04 exhausted R2 CAS refuses event/video restore before D1 mutation", asyn
     assert.equal(response.headers.get("Cache-Control"), "private, no-store");
     const result = await response.json();
     assert.equal(result.ok, false, "lost R2 CAS cannot report a successful restore");
-    assert.match(result.message, /復元を確定できませんでした/);
+    assert.equal(result.message, "復元状態を確定できませんでした。監査ログを再取得してください。");
     assert.equal(ctx.sqlite.prepare(
       `SELECT visibility_status FROM ${scenario.table} WHERE id = ?`,
     ).get(scenario.entityId).visibility_status, "public");
@@ -2229,7 +2281,7 @@ test("T04 double failure: R2 precommit survives D1 rollback and unavailable comp
     assert.equal(JSON.stringify(result).includes(providerSecret), false,
       "provider failure secret cannot reach the HTTP response");
     assert.equal(result.ok, false, "compensation failure must never report restore success");
-    assert.match(result.message, /復元を確定できませんでした/);
+    assert.equal(result.message, "復元状態を確定できませんでした。監査ログを再取得してください。");
     assert.equal(ctx.sqlite.prepare(
       `SELECT visibility_status FROM ${scenario.table} WHERE id = ?`,
     ).get(scenario.entityId).visibility_status, "public");
