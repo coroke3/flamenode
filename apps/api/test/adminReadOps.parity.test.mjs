@@ -1363,6 +1363,7 @@ if (runUnderRootTsx(import.meta.url)) {
       decodeStagedAuditOperatorTextHex,
       summarizeStagedAuditListDiffHex,
       decodeStagedAuditSnapshotReceipt,
+      decodeStagedAuditComposedListReceipt,
       STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT,
     } = await import("../src/routes/adminRead/audit.ts");
     const db = createSqlite();
@@ -1535,6 +1536,83 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(stressRows.filter(row => row.kind === 1).length < 100);
       assert.ok(stressHeader.transfer_weight_total <= STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT);
       assert.ok(Buffer.byteLength(JSON.stringify(stressRows), "utf8") <= stressHeader.transfer_weight_total);
+
+      // A malformed identity is a prefix boundary, not a row that may be
+      // silently dropped while the receipt still claims a complete result.
+      // The operator projection is filtered to actors in the addressable prefix.
+      insert(db, "user", {
+        id: "u_other", name: "Other Operator", email: "other@example.test",
+        role: "user", created_at: T0,
+      });
+      db.exec(
+        "INSERT INTO \"user\" (id,name,email,role,created_at) VALUES " +
+        "(CAST(X'82' AS TEXT),'Invalid UTF8 Operator','invalid-utf8@example.test','user'," + T0 + ")",
+      );
+      db.exec(
+        "INSERT INTO audit_logs (id,table_name,target_id,operation,actor_user_id,created_at) VALUES " +
+        "(CAST(X'80' AS TEXT),'videos','bad-first-id','UPDATE','u_other'," + (T0 + 5000) + ")," +
+        "('bad-first-id-tail','videos','bad-first-id','UPDATE','u_compose'," + (T0 + 4999) + ")," +
+        "('later-id-first','videos','bad-later-id','UPDATE','u_compose'," + (T0 + 5100) + ")," +
+        "(CAST(X'81' AS TEXT),'videos','bad-later-id','UPDATE','u_other'," + (T0 + 5099) + ")," +
+        "('later-id-tail','videos','bad-later-id','UPDATE','u_other'," + (T0 + 5098) + ")," +
+        "('bad-first-actor-head','videos','bad-first-actor','UPDATE',CAST(X'82' AS TEXT)," + (T0 + 5200) + ")," +
+        "('bad-first-actor-tail','videos','bad-first-actor','UPDATE','u_compose'," + (T0 + 5199) + ")," +
+        "('later-actor-first','videos','bad-later-actor','UPDATE','u_compose'," + (T0 + 5300) + ")," +
+        "('later-actor-invalid','videos','bad-later-actor','UPDATE',CAST(X'82' AS TEXT)," + (T0 + 5299) + ")," +
+        "('later-actor-tail','videos','bad-later-actor','UPDATE','u_other'," + (T0 + 5298) + ")",
+      );
+
+      const firstBadId = decodeStagedAuditComposedListReceipt(query.all("bad-first-id", 100));
+      assert.equal(firstBadId.status, "truncated");
+      assert.equal(firstBadId.header?.first_identity_unavailable, 1);
+      assert.equal(firstBadId.header?.identity_cutoff, 1);
+      assert.equal(firstBadId.header?.metadata_truncated, 1);
+      assert.deepEqual(firstBadId.rows, [], "an unaddressable first ID is never an empty success");
+      assert.deepEqual(firstBadId.operators, [], "operators after an unaddressable first row are withheld");
+      assert.equal(firstBadId.header?.operator_returned_count, 0);
+      assert.equal(firstBadId.header?.operator_truncated, 1);
+
+      const laterBadId = decodeStagedAuditComposedListReceipt(query.all("bad-later-id", 100));
+      assert.equal(laterBadId.status, "truncated");
+      assert.equal(laterBadId.header?.first_identity_unavailable, 0);
+      assert.equal(laterBadId.header?.identity_cutoff, 2);
+      assert.equal(laterBadId.header?.metadata_truncated, 1);
+      assert.deepEqual(laterBadId.rows.map(row => row.id), ["later-id-first"],
+        "later rows are cut off rather than leaving a gap in the list");
+      assert.deepEqual(laterBadId.operators.map(row => row.id), ["u_compose"],
+        "operator profiles are limited to the addressable audit prefix");
+      assert.equal(laterBadId.header?.operator_returned_count, 1);
+      assert.equal(laterBadId.header?.operator_truncated, 1);
+
+      const firstBadActor = decodeStagedAuditComposedListReceipt(query.all("bad-first-actor", 100));
+      assert.equal(firstBadActor.status, "truncated");
+      assert.equal(firstBadActor.header?.first_identity_unavailable, 1);
+      assert.equal(firstBadActor.header?.identity_cutoff, 1);
+      assert.deepEqual(firstBadActor.rows, [], "a malformed first actor ID is not a valid row");
+      assert.deepEqual(firstBadActor.operators, [], "a malformed first actor ID cannot produce an operator");
+
+      const laterBadActor = decodeStagedAuditComposedListReceipt(query.all("bad-later-actor", 100));
+      assert.equal(laterBadActor.status, "truncated");
+      assert.equal(laterBadActor.header?.identity_cutoff, 2);
+      assert.deepEqual(laterBadActor.rows.map(row => row.id), ["later-actor-first"]);
+      assert.deepEqual(laterBadActor.operators.map(row => row.id), ["u_compose"]);
+      assert.equal(laterBadActor.header?.operator_returned_count, 1);
+      assert.equal(laterBadActor.header?.operator_truncated, 1);
+
+      // Array slots and row fields must be own data properties; never invoke
+      // a provider-supplied getter while interpreting a composed receipt.
+      let receiptGetterCalls = 0;
+      const accessorHeader = Object.defineProperty({}, "kind", {
+        enumerable: true, get() { receiptGetterCalls += 1; return 0; },
+      });
+      assert.equal(decodeStagedAuditComposedListReceipt([accessorHeader]).status, "unavailable");
+      const accessorSlotRows = [];
+      Object.defineProperty(accessorSlotRows, "0", {
+        configurable: true, enumerable: true,
+        get() { receiptGetterCalls += 1; return accessorHeader; },
+      });
+      assert.equal(decodeStagedAuditComposedListReceipt(accessorSlotRows).status, "unavailable");
+      assert.equal(receiptGetterCalls, 0);
       assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
     } finally {
       db.close();

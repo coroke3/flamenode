@@ -562,6 +562,166 @@ export function summarizeStagedAuditListDiffHex(row: unknown): StagedAuditDiffSu
   });
 }
 
+
+/**
+ * Decode the composed one-statement receipt without allowing an invalid
+ * identity to turn a selected audit prefix into an apparently complete list.
+ * A malformed ID or actor ID cuts the list at that row; later rows are never
+ * returned, and operator profiles are restricted to actors in the valid
+ * addressable prefix. The original transfer weight remains a conservative
+ * upper bound because filtering can only remove bytes.
+ */
+export type StagedAuditComposedListReceipt = {
+  status: "available" | "truncated" | "unavailable";
+  header: Record<string, unknown> | null;
+  rows: Record<string, unknown>[];
+  operators: Record<string, unknown>[];
+};
+
+function copyStagedAuditComposedRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const copied = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.keys(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor || !("value" in descriptor)) return null;
+    copied[key] = descriptor.value;
+  }
+  return copied;
+}
+
+function readStagedAuditComposedValue(row: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(row, key);
+  return descriptor && "value" in descriptor ? descriptor.value : undefined;
+}
+
+export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAuditComposedListReceipt {
+  const unavailable = (header: Record<string, unknown> | null = null): StagedAuditComposedListReceipt => ({
+    status: "unavailable", header, rows: [], operators: [],
+  });
+  if (!Array.isArray(rawRows)) return unavailable();
+  const lengthDescriptor = Object.getOwnPropertyDescriptor(rawRows, "length");
+  const length = lengthDescriptor && "value" in lengthDescriptor ? lengthDescriptor.value : undefined;
+  if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 1 || length > 512) {
+    return unavailable();
+  }
+
+  const records: Record<string, unknown>[] = [];
+  for (let index = 0; index < length; index += 1) {
+    const slot = Object.getOwnPropertyDescriptor(rawRows, String(index));
+    if (!slot || !("value" in slot)) return unavailable();
+    const record = copyStagedAuditComposedRecord(slot.value);
+    if (!record) return unavailable();
+    records.push(record);
+  }
+
+  const header = records[0];
+  if (readStagedAuditComposedValue(header, "kind") !== 0 ||
+      readStagedAuditComposedValue(header, "seq") !== 0 ||
+      records.slice(1).some(row => readStagedAuditComposedValue(row, "kind") === 0)) {
+    return unavailable(header);
+  }
+
+  const safeCount = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  const flag = (value: unknown): value is number => value === 0 || value === 1;
+  const selectedCount = readStagedAuditComposedValue(header, "selected_count");
+  const identityCutoff = readStagedAuditComposedValue(header, "identity_cutoff");
+  const firstIdentityUnavailable = readStagedAuditComposedValue(header, "first_identity_unavailable");
+  const metadataTruncated = readStagedAuditComposedValue(header, "metadata_truncated");
+  const operatorSourceCount = readStagedAuditComposedValue(header, "operator_source_count");
+  const operatorSelectedCount = readStagedAuditComposedValue(header, "operator_selected_count");
+  const operatorReturnedCount = readStagedAuditComposedValue(header, "operator_returned_count");
+  const operatorInputOverflow = readStagedAuditComposedValue(header, "operator_input_overflow");
+  const operatorTruncated = readStagedAuditComposedValue(header, "operator_truncated");
+  const operatorTransferWeight = readStagedAuditComposedValue(header, "operator_transfer_weight_total");
+  const transferWeight = readStagedAuditComposedValue(header, "transfer_weight_total");
+  if (!safeCount(selectedCount) ||
+      !(identityCutoff === null || (safeCount(identityCutoff) && identityCutoff > 0)) ||
+      !flag(firstIdentityUnavailable) || !flag(metadataTruncated) ||
+      !safeCount(operatorSourceCount) || !safeCount(operatorSelectedCount) ||
+      !safeCount(operatorReturnedCount) || !flag(operatorInputOverflow) ||
+      !flag(operatorTruncated) || !safeCount(operatorTransferWeight) ||
+      !safeCount(transferWeight) || transferWeight > STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT) {
+    return unavailable(header);
+  }
+
+  const auditRows: Record<string, unknown>[] = [];
+  const operatorRows: Record<string, unknown>[] = [];
+  let phase = 0;
+  for (const record of records.slice(1)) {
+    const kind = readStagedAuditComposedValue(record, "kind");
+    if (kind === 1 && phase <= 1) {
+      phase = 1;
+      auditRows.push(record);
+    } else if (kind === 2) {
+      phase = 2;
+      operatorRows.push(record);
+    } else {
+      return unavailable(header);
+    }
+  }
+  if (auditRows.length > selectedCount || operatorRows.length !== operatorReturnedCount ||
+      (auditRows.length < selectedCount && metadataTruncated === 0 && identityCutoff === null)) {
+    return unavailable(header);
+  }
+  for (let index = 0; index < auditRows.length; index += 1) {
+    if (readStagedAuditComposedValue(auditRows[index], "seq") !== index + 1) return unavailable(header);
+  }
+  for (let index = 0; index < operatorRows.length; index += 1) {
+    if (readStagedAuditComposedValue(operatorRows[index], "seq") !== index + 1) return unavailable(header);
+  }
+
+  const addressableActorIds = new Set<string>();
+  const decodedRows: Record<string, unknown>[] = [];
+  let firstUnaddressableSeq: number | null = null;
+  for (const row of auditRows) {
+    const seq = readStagedAuditComposedValue(row, "seq");
+    const ids = decodeStagedAuditMetadataIds(row);
+    if (!safeCount(seq) || seq < 1 || !ids) {
+      firstUnaddressableSeq = safeCount(seq) && seq > 0 ? seq : decodedRows.length + 1;
+      break;
+    }
+    addressableActorIds.add(ids.actor_user_id);
+    decodedRows.push({ ...row, ...ids });
+  }
+
+  const decodedOperators: Record<string, unknown>[] = [];
+  const seenOperatorIds = new Set<string>();
+  let operatorRowsDropped = false;
+  for (const row of operatorRows) {
+    const id = decodeStagedAuditOperatorTextHex(readStagedAuditComposedValue(row, "operator_id_hex"));
+    if (typeof id !== "string" || !addressableActorIds.has(id) || seenOperatorIds.has(id)) {
+      operatorRowsDropped = true;
+      continue;
+    }
+    seenOperatorIds.add(id);
+    decodedOperators.push({ ...row, id });
+  }
+
+  const decodedHeader: Record<string, unknown> = { ...header };
+  if (firstUnaddressableSeq !== null) {
+    const priorCutoff = identityCutoff as number | null;
+    decodedHeader.identity_cutoff = priorCutoff === null
+      ? firstUnaddressableSeq
+      : Math.min(priorCutoff, firstUnaddressableSeq);
+    decodedHeader.first_identity_unavailable =
+      firstIdentityUnavailable === 1 || firstUnaddressableSeq === 1 ? 1 : 0;
+    decodedHeader.metadata_truncated = 1;
+  }
+  if (operatorRowsDropped || decodedOperators.length !== operatorRows.length) {
+    decodedHeader.operator_truncated = 1;
+  }
+  decodedHeader.operator_returned_count = decodedOperators.length;
+
+  const truncated = decodedHeader.metadata_truncated === 1 || decodedHeader.operator_truncated === 1;
+  return {
+    status: truncated ? "truncated" : "available",
+    header: decodedHeader,
+    rows: decodedRows,
+    operators: decodedOperators,
+  };
+}
+
 type StagedSqlCte = { name: string; body: string };
 type StagedSqlWith = { ctes: StagedSqlCte[]; select: string };
 
