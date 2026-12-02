@@ -1086,3 +1086,56 @@ test("MIG-0603 SA-043/044 staged case plans preserve strict audit, uniqueness an
     assert.deepEqual(read("vmc-1"), resolved);
   } finally { sqlite.close(); }
 });
+
+test("MIG-0603: compound case and visibility failures cannot be certified by a status-only reread", async () => {
+  for (const extra of [
+    { extraStatements: ["case-update"], extraExpected: [1], extraAudits: [{ table_name: "video_moderation_cases" }] },
+    { extraAudits: [{ table_name: "video_moderation_cases" }] },
+    { extraExpected: [1] },
+  ]) for (const hasFence of [false, true]) for (const failure of ["audit", "generic"]) {
+    const calls = [];
+    const result = await executeVideoVisibilityStatusMutation({
+      db: {}, videoId: "v-1", requestedStatus: "voided",
+      transition: transition({ fenceToken: hasFence ? "fence-1" : null }),
+      reason: "case", logTag: "admin-video-status", ...extra,
+    }, host({
+      mutate: async () => { calls.push("mutate"); throw Error("private SQL"); },
+      compensate: async () => { calls.push("compensate"); },
+      confirmCompensation: async () => { calls.push("confirm"); return true; },
+      isAuditMutationError: () => { calls.push("classify"); return failure === "audit"; },
+      rereadStatus: async () => { calls.push("reread"); return "voided"; },
+      log: (level, tag, details) => calls.push(["log", level, tag, details]),
+    }, calls));
+    assert.deepEqual(result, {
+      ok: false, message: "状態の確認に失敗しました。状態を再取得してから操作してください。",
+      errorCode: "status_unverified", traceId: "trace-1", retryable: false,
+    });
+    assert.deepEqual(calls.map(c => Array.isArray(c) ? c[0] : c), hasFence
+      ? ["precommit", "mutate", "compensate", "confirm", "log"] : ["mutate", "log"]);
+    assert.equal(calls.at(-1)[3].error_code, "status_compound_mutation_failed");
+    assert.doesNotMatch(JSON.stringify({ result, calls }), /private SQL/);
+  }
+});
+
+test("MIG-0603: empty extra arrays retain existing status-only CAS behavior and compound success retains full payload", async () => {
+  const calls = [];
+  const base = {
+    db: {}, videoId: "v-1", requestedStatus: "private",
+    transition: transition({ fenceToken: null }), reason: null, logTag: "admin-video-status",
+    extraStatements: [], extraExpected: [], extraAudits: [],
+  };
+  const already = await executeVideoVisibilityStatusMutation(base, host({
+    mutate: async () => { throw Error("CAS"); },
+    isAuditMutationError: () => true, rereadStatus: async () => "private",
+  }));
+  assert.equal(already.ok, true);
+  assert.equal(already.message, "すでに同じ状態へ更新されています。");
+  const audit = { table_name: "video_moderation_cases", target_id: "case-1" };
+  const ok = await executeVideoVisibilityStatusMutation({
+    ...base, extraStatements: ["case-update"], extraExpected: [1], extraAudits: [audit],
+  }, host({}, calls));
+  assert.equal(ok.ok, true);
+  assert.deepEqual(calls[0][1].mutationStatements, ["video-update", "case-update"]);
+  assert.deepEqual(calls[0][1].expectedMutationChanges, [1, 1]);
+  assert.deepEqual(calls[0][1].audits, [...base.transition.audits, audit]);
+});

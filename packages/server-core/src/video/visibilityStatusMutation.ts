@@ -256,6 +256,23 @@ export async function executeVideoVisibilityStatusMutation<DB>(
         retryable: false,
       };
     }
+    // A compound write (for example a void moderation case plus visibility)
+    // cannot be certified by a reread of the video's status alone. A CAS
+    // failure may have rolled back the case/outbox/audit even if a concurrent
+    // request already set the desired visibility. Never infer success or
+    // advertise retryability without reconciling the entire operation.
+    if (input.extraStatements?.length || input.extraAudits?.length || input.extraExpected?.length) {
+      logFailure("warn", `[${logTag}] compound mutation outcome unverified`, {
+        traceId, error_code: "status_compound_mutation_failed",
+      });
+      return {
+        ok: false,
+        message: "状態の確認に失敗しました。状態を再取得してから操作してください。",
+        errorCode: "status_unverified",
+        traceId,
+        retryable: false,
+      };
+    }
     // Provider exceptions may have throwing message/coercion/prototype hooks.
     // Preserve ordinary classification order, but an uninspectable failure
     // cannot justify a status oracle or an automatic retry.
