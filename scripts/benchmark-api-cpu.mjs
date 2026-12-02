@@ -679,6 +679,12 @@ export function createBenchmarkJsonReport(meta, results) {
     if (count > MAX_BENCHMARK_REPORT_SAMPLES) {
       throw new Error("benchmark JSON sample receipt capacity exceeded; no report written");
     }
+    if (notMeasuredReason !== undefined && (typeof notMeasuredReason !== "string"
+      || notMeasuredReason.length === 0 || id === "BASELINE" || samples.length !== 0
+      || (standardWarmupReceipts !== undefined && (!Array.isArray(standardWarmupReceipts)
+        || standardWarmupReceipts.length !== 0)))) {
+      throw new Error("benchmark JSON contradictory unmeasured scenario receipt");
+    }
     if (declaredWarmupCount !== null || agg.standardWarmupEvidence !== undefined) {
       const expectedCount = declaredWarmupCount ?? agg.standardWarmupEvidence?.expectedPerKind;
       if (!Number.isSafeInteger(expectedCount) || expectedCount < 0
@@ -772,6 +778,19 @@ export function createBenchmarkJsonReport(meta, results) {
     return { id, title, runtimeClass, agg, samplesByKind: Object.fromEntries(byKind),
       ...(notMeasuredReason ? { notMeasuredReason } : {}) };
   });
+  // Reconcile optional campaign metadata with the same exported rows. A
+  // stopped campaign remains diagnostic, never a complete selected plan.
+  const notMeasured = reportResults.filter(row => row.notMeasuredReason !== undefined).map(row => row.id);
+  if ((Object.hasOwn(meta, "measuredScenarioCount")
+      && meta.measuredScenarioCount !== reportResults.length - notMeasured.length)
+    || (Object.hasOwn(meta, "selectedPlanComplete")
+      && meta.selectedPlanComplete !== (notMeasured.length === 0))
+    || (Object.hasOwn(meta, "notMeasuredScenarios")
+      && (!Array.isArray(meta.notMeasuredScenarios) || meta.notMeasuredScenarios.length !== notMeasured.length
+        || !notMeasured.every((id, i) => Object.hasOwn(meta.notMeasuredScenarios, i)
+          && meta.notMeasuredScenarios[i] === id)))) {
+    throw new Error("benchmark JSON campaign completion receipts differ");
+  }
   return {
     meta: { ...meta, sampleEvidenceVersion: 1,
       sampleEvidenceFields: ["cpuMs", "status", "unexpected", "bytes", "d1"] },

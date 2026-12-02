@@ -6379,6 +6379,48 @@ test("MIG-0639: raw JSON receipts reject same-size contradictory aggregates", ()
       assert.doesNotThrow(() => createBenchmarkJsonReport({}, [absent]));
     }
   }
+  // Not-measured is an explicit absence of observations, not a label that
+  // can coexist with measured or warmup receipts or contradictory metadata.
+  const makeStopped = () => ({ id: "STOPPED", runtimeClass: "S2", samples: [],
+    agg: aggregate([], { runtimeClass: "S2", resolutionMs: 0.1 }), notMeasuredReason: "STOP_BASELINE" });
+  const makeMeasured = () => ({ id: "MEASURED", runtimeClass: "S2", samples,
+    agg: aggregate(samples, { runtimeClass: "S2", resolutionMs: 0.1 }) });
+  const meta = { measuredScenarioCount: 1, selectedPlanComplete: false,
+    notMeasuredScenarios: ["STOPPED"] };
+  assert.doesNotThrow(() => createBenchmarkJsonReport(meta, [makeMeasured(), makeStopped()]));
+  for (const mutate of [
+    r => { r.notMeasuredReason = "STOP_BASELINE"; },
+    r => { r.notMeasuredReason = ""; },
+    r => { r.notMeasuredReason = null; },
+    r => { r.notMeasuredReason = false; },
+  ]) {
+    const r = makeMeasured();
+    mutate(r);
+    assert.throws(() => createBenchmarkJsonReport({}, [r]), /contradictory unmeasured scenario/);
+  }
+  for (const mutate of [
+    r => { r.id = "BASELINE"; },
+    r => { r.standardWarmupReceipts = [{ kind: "normal", cpuMs: 1 }]; },
+    r => { r.standardWarmupReceipts = null; },
+  ]) {
+    const r = makeStopped();
+    mutate(r);
+    assert.throws(() => createBenchmarkJsonReport({}, [r]), /contradictory unmeasured scenario/);
+  }
+  for (const patch of [
+    { measuredScenarioCount: 2 }, { measuredScenarioCount: "1" },
+    { selectedPlanComplete: true }, { selectedPlanComplete: 0 },
+    { notMeasuredScenarios: [] }, { notMeasuredScenarios: ["MEASURED"] },
+    { notMeasuredScenarios: new Array(1) }, { notMeasuredScenarios: null },
+  ]) assert.throws(() => createBenchmarkJsonReport({ ...meta, ...patch },
+    [makeMeasured(), makeStopped()]), /campaign completion receipts differ/);
+  const secondStopped = { ...makeStopped(), id: "SECOND" };
+  assert.doesNotThrow(() => createBenchmarkJsonReport({ measuredScenarioCount: 0,
+    selectedPlanComplete: false, notMeasuredScenarios: ["STOPPED", "SECOND"] }, [makeStopped(), secondStopped]));
+  assert.throws(() => createBenchmarkJsonReport({ notMeasuredScenarios: ["SECOND", "STOPPED"] },
+    [makeStopped(), secondStopped]), /campaign completion receipts differ/);
+  assert.doesNotThrow(() => createBenchmarkJsonReport({ measuredScenarioCount: 1,
+    selectedPlanComplete: true, notMeasuredScenarios: [] }, [makeMeasured()]));
   const empty = { id: "STOPPED", runtimeClass: "S2", samples: [],
     agg: aggregate([], { runtimeClass: "S2", resolutionMs: 0.1 }), notMeasuredReason: "STOP_BASELINE" };
   assert.doesNotThrow(() => createBenchmarkJsonReport({}, [empty]));
