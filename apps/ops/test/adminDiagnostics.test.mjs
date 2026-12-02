@@ -1600,6 +1600,65 @@ test("MIG-0736 Worker detail links are bound to their CURRENT job and pipeline i
   }
 });
 
+test("MIG-0736 diagnostic transport refuses redirected and non-JSON receipts before reading their bodies", async () => {
+  const cases = [
+    [(fn, signal) => getAdminHealth(fn, false, signal), { status: "all", results, error: null }],
+    [(fn, signal) => getAdminHealth(fn, true, signal), { status: "all", results, error: null }],
+    [(fn, signal) => getAdminSecurity(fn, true, signal), { status: "all", ran: true, results: securityResults, error: null }],
+    [(fn, signal) => getAdminWorkers(fn, signal), { snapshot: workerMonitoringFixture(), error: null }],
+    [(fn, signal) => getAdminIntegrity(fn, true, signal), { ran: false, results: [] }],
+  ];
+  const invalid = { status: "ok", data: { diagnosticError: "invalid_receipt" } };
+  for (const [read, dto] of cases) {
+    for (const mime of ["application/json", "Application/JSON; charset=utf-8", "application/json ; charset=UTF-8"]) {
+      let calls = 0;
+      assert.equal((await read(async (_, init) => {
+        calls++;
+        assert.equal(init.redirect, "manual");
+        assert.equal(init.method, "GET");
+        assert.equal(init.cache, "no-store");
+        assert.equal(init.credentials, "same-origin");
+        return new Response(JSON.stringify(dto), { status: 200, headers: { "content-type": mime } });
+      })).status, "ok");
+      assert.equal(calls, 1);
+    }
+    const denied = [
+      ...[undefined, "text/plain", "text/html", "application/problem+json", "application/jsonp", "application/json, text/html"].map(mime => ({
+        status: 200, headers: new Headers(mime === undefined ? {} : { "content-type": mime }),
+      })),
+      ...[200, 401, 403, 404, 501, 503].map(status => ({ status, redirected: true, headers: new Headers({ "content-type": "application/json" }) })),
+      ...[301, 302, 303, 304, 307, 308].map(status => ({ status, headers: new Headers() })),
+      { status: 0, type: "opaqueredirect", headers: new Headers() },
+    ];
+    for (const receipt of denied) {
+      let calls = 0, bodyReads = 0;
+      assert.deepEqual(await read(async (_, init) => {
+        calls++;
+        assert.equal(init.redirect, "manual");
+        return { ...receipt, json: async () => { bodyReads++; return dto; } };
+      }), invalid);
+      assert.equal(calls, 1);
+      assert.equal(bodyReads, 0);
+    }
+    const before = new AbortController();
+    before.abort();
+    let called = 0;
+    assert.deepEqual(await read(async () => { called++; return response(200, dto); }, before.signal), { status: "unavailable" });
+    assert.equal(called, 0);
+    for (const redirected of [true, false]) {
+      const controller = new AbortController();
+      assert.deepEqual(await read(async () => {
+        controller.abort();
+        return { status: 200, redirected, headers: new Headers({ "content-type": "text/html" }), json: async () => dto };
+      }, controller.signal), { status: "unavailable" });
+    }
+    assert.deepEqual(await read(async () => response(503, {})), { status: "unavailable" });
+    assert.deepEqual(await read(async () => response(401, {})), { status: "anonymous" });
+    assert.deepEqual(await read(async () => response(403, { redirect: "/dashboard" })), { status: "forbidden", redirect: "/dashboard" });
+    assert.deepEqual(await read(async () => response(501, {})), { status: "unsupported" });
+  }
+});
+
 test("MIG-0736 invalid successful diagnostic receipt is distinct from transient transport failure", async () => {
   for (const read of [
     (fn, signal) => getAdminHealth(fn, false, signal),
@@ -1684,6 +1743,7 @@ test("MIG-0736 invalid 200 replaces old diagnosis and explicit same-key retry re
         assert.equal(request.init.method, "GET");
         assert.equal(request.init.credentials, "same-origin");
         assert.equal(request.init.cache, "no-store");
+        assert.equal(request.init.redirect, "manual");
         return request;
       };
       try {
@@ -1694,6 +1754,10 @@ test("MIG-0736 invalid 200 replaces old diagnosis and explicit same-key retry re
         confirmHealthy("fresh-receipt-0");
         const invalidReceipts = [
           () => response(200, { status: "all", ran: true, error: null }),
+          () => new Response(JSON.stringify(healthy("invalid-private")), { status: 200, headers: { "content-type": "text/html" } }),
+          () => ({ status: 0, type: "opaqueredirect", headers: new Headers(), json: async () => healthy("invalid-private") }),
+          () => ({ status: 200, redirected: true, headers: new Headers({ "content-type": "application/json" }), json: async () => healthy("invalid-private") }),
+          () => ({ status: 403, redirected: true, headers: new Headers(), json: async () => ({ redirect: "/dashboard" }) }),
           () => new Response("{", { status: 200 }),
           () => new Response(new ReadableStream({ start(controller) {
             controller.error(new Error("provider-only-marker"));

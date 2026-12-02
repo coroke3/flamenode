@@ -28,10 +28,23 @@ async function validatedDiagnosticRead<T>(
   schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } },
   signal?: AbortSignal,
 ): Promise<OpsResult<DiagnosticReceipt<T>>> {
+  if (signal?.aborted) return { status: "unavailable" };
   let received200 = false;
+  let untrustedReceipt = false;
   const result = await getJson<unknown>(async (input, init) => {
-    const response = await fetchFn(input, init);
+    // Do not follow a redirected diagnosis (including browser opaque manual
+    // redirects). No result or authorization hint from that target is trusted.
+    const response = await fetchFn(input, { ...init, redirect: "manual" });
     received200 = response.status === 200;
+    const mime = received200
+      ? response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase()
+      : undefined;
+    if (response.redirected || response.type === "opaqueredirect" ||
+        (response.status >= 300 && response.status < 400) ||
+        (received200 && mime !== "application/json")) {
+      untrustedReceipt = true;
+      throw new Error("untrusted diagnostic receipt");
+    }
     return response;
   }, path, signal);
   const invalidReceipt = (): OpsResult<DiagnosticReceipt<T>> =>
@@ -40,11 +53,13 @@ async function validatedDiagnosticRead<T>(
   // A 200 with an unreadable/incomplete body is not a fresh diagnosis.
   // A real pre-header network error or non-200 transient failure remains
   // unavailable. Do not turn cancellation into a diagnostic error.
-  if (result.status === "unavailable" && received200 && !signal?.aborted) {
+  if (signal?.aborted) return { status: "unavailable" };
+  if (untrustedReceipt || (result.status === "unavailable" && received200)) {
     return invalidReceipt();
   }
   if (result.status !== "ok") return result;
   const parsed = schema.safeParse(result.data);
+  if (signal?.aborted) return { status: "unavailable" };
   return parsed.success ? { status: "ok", data: parsed.data } : invalidReceipt();
 }
 
