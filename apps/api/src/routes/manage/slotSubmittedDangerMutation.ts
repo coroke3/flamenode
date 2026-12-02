@@ -167,12 +167,17 @@ export function buildSubmittedDangerAtomicPlan(input: {
     const completeJson = complete ? JSON.stringify(complete) : null;
     // Column identifiers and json_extract paths are derived solely from the
     // hard-coded canonical 30-field list, never from caller input.
+    // Bind the complete before-image once, not once per audit column.
+    // The same statement-local receipt supplies all thirty comparisons.
+    // Preserve the existing IS/JSON1 semantics and exact reference fence.
     const completeCas = completeJson ? sql`
-      AND (SELECT COUNT(*) FROM videos AS v WHERE v.id = ${videoId}
+      AND (SELECT COUNT(*) FROM videos AS v
+        CROSS JOIN (SELECT ${completeJson} AS before_json) AS receipt
+        WHERE v.id = ${videoId}
         AND ${sql.join(
           SUBMITTED_VIDEO_AUDIT_COLUMNS.map(name => sql`
             ${sql.raw('v."' + name + '"')}
-              IS json_extract(${completeJson}, ${sql.raw("'$." + name + "'")})
+              IS json_extract(receipt.before_json, ${sql.raw("'$." + name + "'")})
           `),
           sql` AND `,
         )}) = 1

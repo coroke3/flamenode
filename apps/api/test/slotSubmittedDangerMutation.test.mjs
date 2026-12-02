@@ -6,6 +6,7 @@ import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { readFile } from "node:fs/promises";
 import { selectSubmittedDangerSnapshot } from "../src/routes/manage/slotSubmittedDangerSelection.ts";
 import { buildSubmittedDangerAtomicPlan } from "../src/routes/manage/slotSubmittedDangerMutation.ts";
+import { SUBMITTED_VIDEO_AUDIT_COLUMNS } from "../src/routes/manage/slotSubmittedVideoAudit.ts";
 
 const dialect = new SQLiteSyncDialect();
 const fields = [
@@ -304,6 +305,70 @@ test("SA-056/057: unsafe successor rejects the complete group and video detach p
           }
         } finally { db.close(); }
       }
+    }
+  }
+});
+
+test("SA-056/057: complete video CAS binds one JSON receipt and fences all thirty fields", () => {
+  const integerColumns = new Set(["scheduled_time", "app_like_count", "score_updated_at", "created_at", "updated_at"]);
+  const fullVideo = {
+    ...Object.fromEntries(SUBMITTED_VIDEO_AUDIT_COLUMNS.map(name => [name, null])),
+    ...video(), primary_event_id: "ev", submitted_by_user_id: "owner",
+    collaboration_type: "individual", source_type: "youtube", creator_display_name: "雪😀",
+    title: "Title", intro_comment: "prefix\0suffix", production_story: "雪".repeat(4000),
+    visibility_status: "public", app_like_count: 0, score: 2.5, created_at: 10,
+  };
+  const summary = video();
+  for (const kind of ["force-release", "keep-reservation"]) {
+    for (const drift of [null, "late-ref", "audit-failure", ...SUBMITTED_VIDEO_AUDIT_COLUMNS]) {
+      const rows = Array.from({ length: 20 }, (_, i) => slot("s" + i, { sort_order: i }));
+      const { db, add } = fixture(rows, summary);
+      try {
+        // Extend the existing reduced SQLite fixture to the canonical audit
+        // projection. The normal mounted suite already uses all 30 columns.
+        for (const name of SUBMITTED_VIDEO_AUDIT_COLUMNS) {
+          if (Object.hasOwn(summary, name)) continue;
+          const type = integerColumns.has(name) ? "INTEGER" : name === "score" ? "REAL" : "TEXT";
+          db.exec('ALTER TABLE videos ADD COLUMN "' + name + '" ' + type);
+          db.prepare('UPDATE videos SET "' + name + '" = ?').run(fullVideo[name]);
+        }
+        const plan = buildSubmittedDangerAtomicPlan({
+          kind, eventId: "ev", updatedAt: 450,
+          selection: { ...selection(kind, rows, rows.map(row => row.id), summary),
+            videoAuditBefore: fullVideo },
+        });
+        const receipt = JSON.stringify(fullVideo);
+        const compiled = q(plan.preMutationAssertions[1]);
+        assert.equal(compiled.params.length, 10, "one complete receipt plus existing references/summary");
+        assert.equal(compiled.params.filter(value => value === receipt).length, 1);
+        assert.equal(plan.preMutationAssertions.length, 2);
+        assert.deepEqual(plan.expectedMutationChanges, [20, 1]);
+        assert.ok(plan.mutationStatements.every(statement => q(statement).params.length <= 5));
+        if (drift === "late-ref") {
+          add(slot("late", { reservation_group_id: "other" }));
+        } else if (drift !== null && drift !== "audit-failure") {
+          const old = fullVideo[drift];
+          const value = integerColumns.has(drift) || drift === "score"
+            ? (old === null ? 1 : old + 1)
+            : (old === null ? "changed" : old + "!");
+          db.prepare('UPDATE videos SET "' + drift + '" = ?').run(value);
+        }
+        const snapshot = () => [
+          db.prepare("SELECT * FROM slots ORDER BY id").all(),
+          db.prepare("SELECT *, hex(CAST(intro_comment AS BLOB)) AS comment_hex FROM videos").all(),
+        ];
+        const before = snapshot();
+        if (drift === null) {
+          assert.deepEqual(execute(db, plan), [20, 1]);
+          assert.equal(getVideo(db).scheduling_type, "manual");
+          assert.ok(db.prepare("SELECT status FROM slots").all()
+            .every(row => row.status === (kind === "force-release" ? "available" : "reserved")));
+        } else {
+          assert.throws(() => execute(db, plan, { failAudit: drift === "audit-failure" }),
+            drift === "audit-failure" ? /simulated_strict_audit_failure/ : /malformed JSON/i, String(drift));
+          assert.deepEqual(snapshot(), before, String(drift));
+        }
+      } finally { db.close(); }
     }
   }
 });
