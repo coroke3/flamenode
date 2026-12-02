@@ -44,6 +44,11 @@ function validateReleaseRows(eventId: string, rows: readonly SlotLabelWriteRow[]
         (row.x_user_id !== null && typeof row.x_user_id !== "string") ||
         (row.reserved_x_id_snapshot !== null &&
           typeof row.reserved_x_id_snapshot !== "string") ||
+        (row.display_name !== null && typeof row.display_name !== "string") ||
+        (row.slot_label !== null && typeof row.slot_label !== "string") ||
+        (row.video_id !== null && typeof row.video_id !== "string") ||
+        (row.start_time !== null && !Number.isSafeInteger(row.start_time)) ||
+        !Number.isSafeInteger(row.sort_order) ||
         row.reserved_by_user_id !== anchor.reserved_by_user_id ||
         row.x_user_id !== anchor.x_user_id ||
         (activeGroup !== null && row.reservation_group_id !== activeGroup)) {
@@ -77,6 +82,8 @@ export function buildSlotSingleReleaseAtomicPlan(input: {
     reservation_group_id: row.reservation_group_id,
     reserved_by_user_id: row.reserved_by_user_id, x_user_id: row.x_user_id,
     reserved_x_id_snapshot: row.reserved_x_id_snapshot,
+    display_name: row.display_name, slot_label: row.slot_label,
+    start_time: row.start_time, sort_order: row.sort_order, video_id: row.video_id,
   })));
   const groupKeys = JSON.stringify(activeGroup ? [activeGroup] : []);
 
@@ -93,7 +100,12 @@ export function buildSlotSingleReleaseAtomicPlan(input: {
         json_extract(j.value, '$.reservation_group_id') AS reservation_group_id,
         json_extract(j.value, '$.reserved_by_user_id') AS reserved_by_user_id,
         json_extract(j.value, '$.x_user_id') AS x_user_id,
-        json_extract(j.value, '$.reserved_x_id_snapshot') AS reserved_x_id_snapshot
+        json_extract(j.value, '$.reserved_x_id_snapshot') AS reserved_x_id_snapshot,
+        json_extract(j.value, '$.display_name') AS display_name,
+        json_extract(j.value, '$.slot_label') AS slot_label,
+        json_extract(j.value, '$.start_time') AS start_time,
+        json_extract(j.value, '$.sort_order') AS sort_order,
+        json_extract(j.value, '$.video_id') AS video_id
       FROM json_each(${expected}) AS j
     ),
     actual AS (
@@ -118,6 +130,13 @@ export function buildSlotSingleReleaseAtomicPlan(input: {
           AND s.reserved_by_user_id IS e.reserved_by_user_id
           AND s.x_user_id IS e.x_user_id
           AND s.reserved_x_id_snapshot IS e.reserved_x_id_snapshot
+          -- The strict long audit and notification planner use the complete
+          -- fourteen-column before image, not only its reservation identity.
+          AND s.display_name IS e.display_name COLLATE BINARY
+          AND s.slot_label IS e.slot_label COLLATE BINARY
+          AND s.start_time IS e.start_time
+          AND s.sort_order IS e.sort_order
+          AND s.video_id IS e.video_id COLLATE BINARY
       ) = ${rows.length}
     THEN 1 ELSE json_extract('invalid-slot-single-release-snapshot', '$') END
   `;

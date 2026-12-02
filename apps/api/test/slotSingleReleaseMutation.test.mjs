@@ -111,6 +111,52 @@ test("SA-060: stale version, updated_at, status, owner and raw group reject all 
   }
 });
 
+test("SA-060: same-revision drift of the remaining audit fields rejects the entire release", () => {
+  const cases = [
+    ["display_name", null, "Changed"],
+    ["display_name", "氏名\u0000旧😀", "氏名\u0000新😀"],
+    ["slot_label", "Keep", null],
+    ["slot_label", "枠\u0000旧😀", "枠\u0000新😀"],
+    ["start_time", null, 124],
+    ["start_time", 123, null],
+    ["sort_order", 1, 2],
+    ["video_id", null, "video-2"],
+    ["video_id", "video-1", null],
+  ];
+  for (const size of [1, 20]) {
+    for (const [field, initial, changed] of cases) {
+      const rows = makeGroup(size);
+      const last = rows[rows.length - 1];
+      last[field] = initial;
+      const db = setup([...rows, makeRow("outside", { event_id: "other" })]);
+      try {
+        const plan = buildSlotSingleReleaseAtomicPlan({ eventId: "ev", rows, updatedAt: 200 });
+        const pre = compile(plan.preMutationAssertions[0]);
+        assert.ok(pre.params.length <= 6);
+        assert.equal(plan.preMutationAssertions.length, 1);
+        // Check the unchanged original image before simulating another writer.
+        assertValid(db, plan);
+        db.prepare("UPDATE slots SET " + field + "=? WHERE id=?").run(changed, last.id);
+        const before = db.prepare("SELECT * FROM slots ORDER BY id").all();
+        assert.throws(() => atomicTransaction(db, plan), /malformed JSON/i, field);
+        assert.deepEqual(db.prepare("SELECT * FROM slots ORDER BY id").all(), before);
+        // Restore the before-image; an identical full snapshot still commits.
+        db.prepare("UPDATE slots SET " + field + "=? WHERE id=?").run(initial, last.id);
+        assert.equal(atomicTransaction(db, plan), size);
+        assert.equal(read(db, "outside").status, "reserved");
+      } finally { db.close(); }
+    }
+  }
+  for (const invalid of [
+    { display_name: 0 }, { slot_label: undefined }, { video_id: false },
+    { start_time: "123" }, { start_time: NaN }, { sort_order: 1.5 },
+  ]) {
+    assert.throws(() => buildSlotSingleReleaseAtomicPlan({
+      eventId: "ev", rows: [makeRow("slot", invalid)], updatedAt: 200,
+    }), /slot_single_release_invalid_snapshot/);
+  }
+});
+
 test("SA-060: raw group ids differ; Unicode-blank IDs are solo", () => {
   const grouped = [makeRow("a", { reservation_group_id: "g  " }),
     makeRow("b", { reservation_group_id: "g  " })];
