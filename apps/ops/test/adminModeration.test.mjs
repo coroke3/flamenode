@@ -315,6 +315,40 @@ test("MIG-0731 U03: SPA filter preserves GET semantics and strips unselected ove
 });
 
 
+test("MIG-0731 U03: SA-044 rejects unsafe target IDs and redirect/opaque receipts before decoding", async () => {
+  const body = { status: "resolved", video_status: "", private_note: "PRIVATE_NOTE_CANARY" };
+  let calls = 0;
+  const invalid = createAdminModerationApi(async () => { calls++; return response(200, { ok: true }); });
+  for (const id of ["", " ", ".", "..", "c\u0000x", "c\nx", "c\u007fx", "\uD800", "\uDC00", null, undefined, 1]) {
+    assert.deepEqual(await invalid.resolveCase(id, body), { status: "unavailable" }, String(id));
+  }
+  assert.equal(calls, 0);
+  for (const receipt of [
+    { status: 307 }, { status: 308 }, { status: 302 },
+    { status: 0, type: "opaqueredirect" }, { status: 0, type: "opaque" },
+    { status: 200, redirected: true }, { status: 401, redirected: true },
+    { status: 403, redirected: true },
+  ]) {
+    let reads = 0;
+    const before = calls;
+    const api = createAdminModerationApi(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/admin/moderation/cases/case%2F1/status");
+      assert.equal(init.method, "POST");
+      assert.equal(init.redirect, "error");
+      assert.deepEqual(JSON.parse(init.body), body);
+      return {
+        ok: receipt.status === 200,
+        ...receipt,
+        async json() { reads++; return { ok: true, message: "PRIVATE_REDIRECT_CANARY" }; },
+      };
+    });
+    assert.deepEqual(await api.resolveCase("case/1", body), { status: "unavailable" });
+    assert.equal(calls, before + 1);
+    assert.equal(reads, 0);
+  }
+});
+
 test("MIG-0731 U03 SEC: SA-044 HTTP authorization denial precedes body parsing", async () => {
   const body = { status: "resolved", video_status: "", private_note: "" };
   const controls = [

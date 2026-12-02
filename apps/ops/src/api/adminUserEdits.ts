@@ -21,8 +21,16 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
 ): Promise<AdminGuardedWriteResult<T>> {
   let forbidden = false;
   const result = await send<T>(async (url, init) => {
-    const response = await fetchFn(url, init);
-    if (response.status === 403) {
+    // These privileged requests must not follow 307/308 and replay a write
+    // body at another destination. A followed denial/success is not proof
+    // of this operation's result; never decode its body or retry the write.
+    const response = await fetchFn(url, { ...init, redirect: "error" });
+    const status = response.status;
+    if (response.redirected || response.type === "opaqueredirect" || response.type === "opaque" ||
+        status === 0 || (status >= 300 && status < 400)) {
+      throw new Error("unexpected_admin_write_receipt");
+    }
+    if (status === 403) {
       forbidden = true;
       // The status alone revokes access; do not await or interpret the denied body.
       return new Response(null, { status: 403 });
@@ -32,15 +40,30 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
   return forbidden ? { status: "forbidden" } : result;
 }
 
+/** Encode an exact persisted ID, never a browser-normalized dot segment.
+ * Retain existing slash/space encoding and server-authoritative ID semantics.
+ * An invalid UTF-16 value or unsafe control must not reject the save promise.
+ */
+export function encodeAdminWriteId(id: string): string | null {
+  if (typeof id !== "string" || !id || id === "." || id === ".." ||
+      /[\u0000-\u001f\u007f]/.test(id)) return null;
+  try { return encodeURIComponent(id); }
+  catch { return null; }
+}
+
 export function createAdminUserEditMutations(fetchFn: OpsFetch = (path, init) => fetch(path, init)) {
-  const write = async (path: string, body: object): Promise<UserEditResult> => {
+  const write = async (path: string | null, body: object): Promise<UserEditResult> => {
+    if (path === null) return { status: "unavailable" };
     const result = await sendAdminGuardedWrite<AdminOpsResult>(fetchFn, "POST", path, body);
     if (result.status !== "ok") return result;
     const parsed = AdminOpsResultSchema.safeParse(result.data);
     return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
   };
-  const userPath = (id: string, action: string) =>
-    "/api/admin/users/" + encodeURIComponent(id) + "/" + action;
+  const targetPath = (prefix: string, id: string, action: string): string | null => {
+    const encoded = encodeAdminWriteId(id);
+    return encoded === null ? null : prefix + encoded + "/" + action;
+  };
+  const userPath = (id: string, action: string) => targetPath("/api/admin/users/", id, action);
   return {
     setRole: (id: string, role: UserAdminRole) =>
       id ? write(userPath(id, "role"), { role }) : Promise.resolve({ status: "unavailable" } as const),
@@ -55,7 +78,7 @@ export function createAdminUserEditMutations(fetchFn: OpsFetch = (path, init) =>
       id ? write(userPath(id, "can-create-events"), { can_create_events })
         : Promise.resolve({ status: "unavailable" } as const),
     refreshXIcon: (xId: string) =>
-      xId ? write("/api/admin/x-users/" + encodeURIComponent(xId) + "/icon-refresh", {})
+      xId ? write(targetPath("/api/admin/x-users/", xId, "icon-refresh"), {})
         : Promise.resolve({ status: "unavailable" } as const),
   };
 }

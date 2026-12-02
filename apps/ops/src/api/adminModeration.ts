@@ -3,7 +3,7 @@ import {
   AdminModerationResponseSchema, type AdminModerationResponse,
 } from "@flamenode/contracts";
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
-import { sendAdminGuardedWrite, type AdminGuardedWriteResult } from "./adminUserEdits.js";
+import { encodeAdminWriteId, sendAdminGuardedWrite, type AdminGuardedWriteResult } from "./adminUserEdits.js";
 import { AdminOpsResultSchema, type AdminOpsResult } from "@flamenode/contracts";
 
 export type ModerationFilters = { type: string; status: string; overdue: boolean };
@@ -57,8 +57,9 @@ export function createAdminModerationApi(fetchFn: OpsFetch = (path, init) => fet
       video_status: "" | "pending" | "public" | "private" | "voided";
       private_note: string;
     }): Promise<AdminGuardedWriteResult<AdminOpsResult>> {
-      if (!caseId.trim()) return { status: "unavailable" };
-      const path = "/api/admin/moderation/cases/" + encodeURIComponent(caseId) + "/status";
+      const encoded = encodeAdminWriteId(caseId);
+      if (encoded === null || !caseId.trim()) return { status: "unavailable" };
+      const path = "/api/admin/moderation/cases/" + encoded + "/status";
       const result = await sendAdminGuardedWrite<AdminOpsResult>(fetchFn, "POST", path, body);
       if (result.status !== "ok") return result;
       const parsed = AdminOpsResultSchema.safeParse(result.data);

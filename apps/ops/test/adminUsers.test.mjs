@@ -651,6 +651,74 @@ test("MIG-0731 U04: every privileged user mutation invalidates access on 403 reg
     { status: "ok", data: { ok: false, message: "Invalid role" } });
 });
 
+test("MIG-0731 U04: admin write rejects redirected/opaque receipts before JSON or authority classification", async () => {
+  const payload = permissionsPayload(new Set(["title"]), new Set());
+  const receipts = [
+    ...[300, 301, 302, 303, 304, 307, 308, 399].map(status => ({ status })),
+    { status: 0, type: "opaqueredirect" },
+    { status: 0, type: "opaque" },
+    { status: 0, type: "error" },
+    ...[200, 400, 401, 403, 404, 409, 500].map(status => ({ status, redirected: true })),
+  ];
+  for (const receipt of receipts) {
+    let calls = 0, bodyReads = 0;
+    const fetchFn = async (path, init) => {
+      calls++;
+      assert.equal(init.redirect, "error");
+      assert.equal(init.credentials, "same-origin");
+      assert.equal(init.cache, "no-store");
+      assert.equal(init.method, path === "/api/admin/permissions/editable-fields" ? "PUT" : "POST");
+      return {
+        ok: receipt.status === 200,
+        ...receipt,
+        async json() { bodyReads++; return { ok: true, message: "PRIVATE_REDIRECT_CANARY" }; },
+      };
+    };
+    const writes = createAdminUserEditMutations(fetchFn);
+    const actions = [
+      () => writes.setRole("u1", "moderator"),
+      () => writes.setBanned("u1", 1, "reason"),
+      () => writes.setBanned("u1", 0),
+      () => writes.setNotifications("u1", 0),
+      () => writes.setCanCreateEvents("u1", 1),
+      () => writes.refreshXIcon("x1"),
+      () => createEditableFieldsMutations(fetchFn).save(payload),
+    ];
+    for (const action of actions) assert.deepEqual(await action(), { status: "unavailable" });
+    assert.equal(calls, actions.length);
+    assert.equal(bodyReads, 0);
+  }
+  let calls = 0;
+  const writes = createAdminUserEditMutations(async (_path, init) => {
+    calls++;
+    assert.equal(init.redirect, "error");
+    throw Error("PRIVATE_NETWORK_CANARY");
+  });
+  assert.deepEqual(await writes.setRole("u1", "moderator"), { status: "unavailable" });
+  assert.equal(calls, 1);
+});
+
+test("MIG-0731 U04: malformed write target IDs settle without transport or retargeting", async () => {
+  let calls = 0;
+  const writes = createAdminUserEditMutations(async () => {
+    calls++;
+    return response(200, { ok: true });
+  });
+  for (const id of ["", ".", "..", "u\u0000x", "u\nx", "u\u007fx", "\uD800", "\uDC00", null, undefined, 1]) {
+    for (const action of [
+      () => writes.setRole(id, "moderator"),
+      () => writes.setBanned(id, 1, "reason"),
+      () => writes.setBanned(id, 0),
+      () => writes.setNotifications(id, 1),
+      () => writes.setCanCreateEvents(id, 0),
+      () => writes.refreshXIcon(id),
+    ]) assert.deepEqual(await action(), { status: "unavailable" }, String(id));
+  }
+  assert.equal(calls, 0);
+  assert.deepEqual(await writes.setRole("u/1", "moderator"), { status: "ok", data: { ok: true } });
+  assert.equal(calls, 1);
+});
+
 test("MIG-0731 U04: permission policy writes fail closed on 403 without changing shared transport", async () => {
   const payload = permissionsPayload(new Set(["title"]), new Set());
   const calls = [];
