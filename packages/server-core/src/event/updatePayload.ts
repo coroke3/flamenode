@@ -1,6 +1,6 @@
 /** CURRENT event update composition, shared without changing section or form semantics. */
 import { eventCustomQuestions, videoCustomAnswers, type events } from "@flamenode/db/schema";
-import { and, eq, getTableColumns, isNull, notExists, or } from "drizzle-orm";
+import { and, eq, getTableColumns, isNull, notExists, or, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import type { ServerCoreDb } from "../db.ts";
 import type { WriteAuditLogInput } from "../audit/types.ts";
@@ -256,7 +256,7 @@ function fullSnapshotPredicate(table: typeof eventCustomQuestions | typeof video
     if (!Object.hasOwn(snapshot, key) || snapshot[key] === undefined) return undefined;
     return snapshot[key] === null ? isNull(column) : eq(column, snapshot[key] as never);
   });
-  if (predicates.some(predicate => predicate === undefined)) return undefined;
+  if (predicates.some(predicate => predicate === undefined)) return sql`0`;
   return and(...predicates);
 }
 function hasInvalidEntries(rows: readonly unknown[]): boolean {
