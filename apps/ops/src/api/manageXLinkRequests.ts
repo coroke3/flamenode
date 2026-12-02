@@ -47,6 +47,13 @@ function isReviewResult(value: unknown): value is XIdLinkReviewResult {
     (data.message === undefined || typeof data.message === "string");
 }
 
+/** A queue row may be reviewed only if CURRENT's trimmed transport preserves its exact ID. */
+export function isExactReviewRequestId(id: string): boolean {
+  if (!id || id !== id.trim() || id === "." || id === "..") return false;
+  try { encodeURIComponent(id); return true; }
+  catch { return false; }
+}
+
 /**
  * Contract-first only. No mounted caller until MIG-0605 completes.
  * The API must authorize xid.link_requests and enforce its own CAS/audit.

@@ -2,7 +2,7 @@
 import * as React from "react";
 import type { ManageXLinkRequest, ManageXLinkRequestsResponse } from "@flamenode/contracts";
 import type { OpsFetch, OpsResult } from "../../api/read.js";
-import { readManageXLinkRequests, type XIdLinkReviewWriteResult } from "../../api/manageXLinkRequests.js";
+import { isExactReviewRequestId, readManageXLinkRequests, type XIdLinkReviewWriteResult } from "../../api/manageXLinkRequests.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { ManageXIcon } from "../../components/shared/ManageXIcon.js";
 import { FnTable } from "../../components/shared/FnTable.js";
@@ -123,6 +123,10 @@ function isLinkRequest(row: ManageXLinkRequest): boolean {
   return row.request_type === "new_link" || row.request_type === "existing_link";
 }
 
+function isReviewableLinkRequest(row: ManageXLinkRequest): boolean {
+  return isLinkRequest(row) && isExactReviewRequestId(row.id);
+}
+
 /**
  * Contract-first candidate: absent reviewActions means read-only.
  * A future authorized host may inject a stable adapter only after MIG-0605.
@@ -205,7 +209,7 @@ export function ManageXLinkRequestsBody({ data: readOnlyData, reviewActions: pro
   }, [reviewActions, epoch, reviewMode]);
 
   React.useLayoutEffect(() => {
-    if (rejectingId !== null && !data.rows.some(row => row.id === rejectingId && isLinkRequest(row))) {
+    if (rejectingId !== null && !data.rows.some(row => row.id === rejectingId && isReviewableLinkRequest(row))) {
       setRejectingId(null);
       setReason("");
     }
@@ -230,7 +234,7 @@ export function ManageXLinkRequestsBody({ data: readOnlyData, reviewActions: pro
     const adapter = actionsRef.current;
     const token = generation.current;
     if (!adapter || !token || denied.current || inFlight.current ||
-        !isLinkRequest(row) || acknowledgedRef.current.has(row.id) ||
+        !isReviewableLinkRequest(row) || acknowledgedRef.current.has(row.id) ||
         quarantinedRef.current.has(row.id)) return;
     // Synchronous global queue fence: the old finally may release only its own
     // operation, never a newer one. Context rotation is not server cancellation.
@@ -303,7 +307,7 @@ export function ManageXLinkRequestsBody({ data: readOnlyData, reviewActions: pro
           <thead><tr><th>申請 ID</th><th>X ID</th><th>種別</th><th>申請者</th><th>申請日時</th>{reviewActions ? <th>操作</th> : null}</tr></thead>
           <tbody>{data.rows.map((row) => <Row key={row.id} row={row}>
             {reviewActions ? <td>
-              {isLinkRequest(row) ? <>
+              {isReviewableLinkRequest(row) ? <>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <button type="button" className="fn-btn fn-btn-primary fn-btn-sm"
                     disabled={pending || acknowledged.has(row.id) || quarantined.has(row.id)}
@@ -331,7 +335,7 @@ export function ManageXLinkRequestsBody({ data: readOnlyData, reviewActions: pro
                       disabled={pending} onClick={closeReject}>キャンセル</button>
                   </div>
                 </div> : null}
-              </> : "—"}
+              </> : isLinkRequest(row) ? <p className="fn-text-sm">申請IDを確認できないため操作できません。</p> : "—"}
             </td> : null}
           </Row>)}</tbody>
         </FnTable>}

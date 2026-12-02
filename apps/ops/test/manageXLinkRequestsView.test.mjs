@@ -607,3 +607,33 @@ test("U03b malformed requested or target X IDs suppress only their preview links
     }
   }
 });
+
+
+test("U03c only exact transport-identical request IDs can show review controls", async () => {
+  const invalid = ["", " ", " req/1", "req/1 ", "\treq/1", "req/1\u3000", ".", "..", "\ud800", "req\udfff"];
+  const valid = ["req/1", "req%2F1", "REQ/1", "...", "%2e", "日本語", "😀", "constructor", "__proto__"];
+  const rows = [...invalid, ...valid].map((id) => ({ ...row, id }));
+  const calls = [];
+  const adapter = reviewAdapter({
+    approve: async id => { calls.push(["approve", id]); return success; },
+    reject: async (id, reason) => { calls.push(["reject", id, reason]); return success; },
+  });
+  // Injected host fixture deliberately includes impossible/ambiguous identities:
+  // the ordinary GET reader rejects empty/duplicate IDs independently.
+  await withReviewBody(adapter, async ({ node, dom }) => {
+    const rendered = [...node.querySelectorAll("tbody tr")];
+    assert.equal(rendered.length, rows.length);
+    for (let i = 0; i < invalid.length; i++) {
+      assert.equal(rendered[i].querySelectorAll("button").length, 0);
+      assert.match(rendered[i].textContent, /申請IDを確認できないため操作できません/);
+      assert.match(rendered[i].textContent, /Discord Staff/);
+    }
+    assert.deepEqual(calls, []);
+    for (let i = 0; i < valid.length; i++) {
+      const index = invalid.length + i;
+      assert.equal(rendered[index].querySelectorAll("button").length, 2);
+      await React.act(async () => button(node, "承認", index).click());
+    }
+    assert.deepEqual(calls, valid.map(id => ["approve", id]));
+  }, rows);
+});
