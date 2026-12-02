@@ -1915,12 +1915,42 @@ if (runUnderRootTsx(import.meta.url)) {
           h.metadata_transfer_weight_total = 16 * 1024 + 1;
         },
       ];
+      // Header arithmetic alone is not sufficient: the reported diff
+      // component must equal the actual admitted raw ASCII-hex pairs.
+      rejectedReceipts.push(
+        copied => { copied[0].diff_weight_total++; copied[0].transfer_weight_total++; },
+        copied => { copied[0].diff_weight_total--; copied[0].transfer_weight_total--; },
+        copied => { copied[1].diff_admitted = 2; },
+        copied => { copied[1].diff_admitted = "1"; },
+        copied => { delete copied[1].diff_admitted; },
+        copied => { copied[1].diff_admitted = 0; copied[1].diff_before_hex = "00"; },
+        copied => { copied[1].diff_before_hex = "0"; },
+        copied => { copied[1].diff_after_hex = "GG"; },
+        copied => { delete copied[1].diff_before_hex; },
+        copied => { copied[1].diff_after_hex = 123; },
+        copied => { copied[1].diff_before_hex = "AA".repeat(2700); },
+        copied => {
+          copied[1].diff_before_hex = "AA".repeat(1400);
+          copied[1].diff_after_hex = "BB".repeat(1400);
+        },
+      );
       for (const mutate of rejectedReceipts) {
         const rejected = mutateReceipt(mutate);
         assert.equal(rejected.status, "unavailable");
         assert.deepEqual(rejected.rows, []);
         assert.deepEqual(rejected.operators, []);
       }
+
+      // Even malformed UTF-8 is a well-formed raw hex receipt. Preserve its
+      // bytes and leave the summary unavailable rather than changing list admission.
+      const rawBadUtf8 = mutateReceipt(copied => {
+        copied[1].diff_before_hex = "FF";
+        copied[0].diff_weight_total += 6;
+        copied[0].transfer_weight_total += 6;
+      });
+      assert.equal(rawBadUtf8.status, "available");
+      assert.equal(rawBadUtf8.rows[0].diff_before_hex, "FF");
+      assert.deepEqual(summarizeStagedAuditListDiffHex(rawBadUtf8.rows[0]), { status: "unavailable" });
 
       // Genuine operator budget truncation is not a contradictory receipt:
       // keep the audit prefix, and report that fewer operator rows were returned.

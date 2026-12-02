@@ -683,6 +683,38 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
       firstIdentityUnavailable !== Number(expectedCutoff === 1) ||
       metadataTruncated !== Number(expectedCutoff !== null)) return unavailable(header);
 
+  // The composed diff CTE is restricted to the same admitted prefix. Its
+  // reservation is exactly 128 + 3 times the ASCII-hex length per admitted
+  // row, including an admitted pair of SQL NULLs. Reject contradictory raw
+  // receipts before decoding identities or JSON; malformed UTF-8 bytes are
+  // still valid hex and remain the summary decoder's responsibility.
+  let receivedDiffWeight = 0;
+  for (const row of auditRows) {
+    const admitted = readStagedAuditComposedValue(row, "diff_admitted");
+    const before = readStagedAuditComposedValue(row, "diff_before_hex");
+    const after = readStagedAuditComposedValue(row, "diff_after_hex");
+    if (admitted === 0) {
+      if (before !== null || after !== null) return unavailable(header);
+      continue;
+    }
+    if (admitted !== 1) return unavailable(header);
+    const hexLength = (value: unknown): number | null => {
+      if (value === null) return 0;
+      if (typeof value !== "string" ||
+          value.length > Math.floor((STAGED_DIFF_ROW_WEIGHT_LIMIT - 128) / 3) ||
+          value.length % 2 !== 0 || !/^[0-9a-f]*$/i.test(value)) return null;
+      return value.length;
+    };
+    const beforeLength = hexLength(before);
+    const afterLength = hexLength(after);
+    if (beforeLength === null || afterLength === null) return unavailable(header);
+    const weight = 128 + 3 * (beforeLength + afterLength);
+    if (weight > STAGED_DIFF_ROW_WEIGHT_LIMIT) return unavailable(header);
+    receivedDiffWeight += weight;
+    if (receivedDiffWeight > diffWeight) return unavailable(header);
+  }
+  if (receivedDiffWeight !== diffWeight) return unavailable(header);
+
   // The raw operator source is the first-occurrence order of distinct actor
   // bytes in the SQL-admitted audit prefix. Compare hex before UTF-8 decoding:
   // malformed bytes can be a real stored identity, but never an addressable one.
