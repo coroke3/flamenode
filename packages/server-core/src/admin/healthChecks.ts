@@ -434,6 +434,7 @@ export async function runBoundedReservationGroupUserMixCandidate(db: AnyDb): Pro
   let remainingBytes = RESERVATION_GROUP_DIAGNOSTIC_MAX_SAMPLE_BYTES;
   const encoder = new TextEncoder();
   const samples: string[] = [];
+  const seenGroupIds = new Set<string>();
   for (const row of rows) {
     if (diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 1, "total_count")) !== count ||
         diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 2, "sample_ok")) !== 1) {
@@ -453,6 +454,8 @@ export async function runBoundedReservationGroupUserMixCandidate(db: AnyDb): Pro
     if (remainingBytes < 0) {
       throw new Error("oversized reservation-group diagnostic identifier");
     }
+    if (seenGroupIds.has(group)) throw new Error("duplicate reservation-group diagnostic identifier");
+    seenGroupIds.add(group);
     samples.push(group);
   }
   return {
@@ -665,6 +668,7 @@ export async function runBoundedLikeCountDriftCandidate(db: AnyDb): Promise<Heal
   if (invalidCount !== 0) throw new Error("invalid like-count diagnostic input");
   const driftCount = diagnosticNonNegativeSafeInteger(readDiagnosticRowField(first, 1, "drift_count"));
   const samples: string[] = [];
+  const seenVideoIds = new Set<string>();
   if (rows.length !== Math.max(1, Math.min(driftCount, 5))) {
     throw new Error("invalid like-count diagnostic sample count");
   }
@@ -713,6 +717,8 @@ export async function runBoundedLikeCountDriftCandidate(db: AnyDb): Promise<Heal
     ) {
       throw new Error("invalid like-count diagnostic receipt");
     }
+    if (seenVideoIds.has(idValue)) throw new Error("duplicate like-count diagnostic sample identifier");
+    seenVideoIds.add(idValue);
     samples.push(
       "video:" + idValue +
       " stored:" + stored +
@@ -955,6 +961,7 @@ export async function runBoundedNotificationFailedVolumeCandidate(db: AnyDb): Pr
   let remaining = FAILED_NOTIFICATION_MAX_SAMPLE_BYTES;
   const encoder = new TextEncoder();
   const samples: string[] = [];
+  const seenNotificationIds = new Set<string>();
   for (const [index, row] of rows.entries()) {
     if (diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 2, "total_count")) !== count ||
         diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 3, "sample_ok")) !== 1) {
@@ -979,6 +986,12 @@ export async function runBoundedNotificationFailedVolumeCandidate(db: AnyDb): Pr
       remaining -= encoder.encode(value).byteLength;
       if (remaining < 0) throw new Error("oversized failed-notification diagnostic text");
     }
+    // `id` was validated as text in the field loop above. Distinct SQL PKs
+    // must not collapse to the same provider-decoded identifier.
+    if (typeof id !== "string" || seenNotificationIds.has(id)) {
+      throw new Error("duplicate or invalid failed-notification diagnostic identifier");
+    }
+    seenNotificationIds.add(id);
     samples.push(`${id} (${type})`);
   }
   return {

@@ -3658,6 +3658,76 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0626 U06: staged health receipts reject duplicate decoded identities", async () => {
+    const {
+      runBoundedReservationGroupUserMixCandidate,
+      runBoundedLikeCountDriftCandidate,
+      runBoundedNotificationFailedVolumeCandidate,
+    } = await import("@flamenode/server-core/admin/healthChecks");
+    const like = (id, count, stored = 6) => ["0", String(count), id,
+      Buffer.byteLength(id, "utf8"), String(stored), "0", String(stored), "5", "0", 0];
+    const group = (id, count) => [id, count, 1];
+    const notification = (id, count, seq, type = "video_approved") => [id, type, count, 1, seq];
+    const utf8 = "\u901a\u77e5\u{1f600}";
+    const groups = [
+      {
+        runner: runBoundedReservationGroupUserMixCandidate,
+        keys: ["reservation_group_id", "total_count", "sample_ok"],
+        rows: [
+          [[group(null, 0)], true],
+          [[group("a", 2), group(utf8, 2)], true],
+          [Array.from({ length: 5 }, (_, i) => group("g" + i, 7)), true],
+          [[group("a", 2), group("a", 2)], false],
+          [[group(utf8, 2), group(utf8, 2)], false],
+        ],
+        count: row => row[1],
+      },
+      {
+        runner: runBoundedLikeCountDriftCandidate,
+        keys: ["invalid_count", "drift_count", "id", "id_bytes", "stored", "actual", "diff",
+          "threshold", "ratio_threshold", "ratio_triggered"],
+        rows: [
+          [[["0", "0", null, null, null, null, null, null, null, null]], true],
+          [[like("a", 2), like(utf8, 2)], true],
+          [Array.from({ length: 5 }, (_, i) => like("v" + i, 7)), true],
+          [[like("a", 2), like("a", 2)], false],
+          [[like(utf8, 2, 6), like(utf8, 2, 7)], false],
+        ],
+        count: row => Number(row[1]),
+      },
+      {
+        runner: runBoundedNotificationFailedVolumeCandidate,
+        keys: ["notification_id", "notification_type", "total_count", "sample_ok", "seq"],
+        rows: [
+          [[[null, null, 0, 1, null]], true],
+          [[notification("a", 2, 1), notification(utf8, 2, 2)], true],
+          [Array.from({ length: 5 }, (_, i) => notification("n" + i, 7, i + 1)), true],
+          [[notification("a", 2, 1), notification("a", 2, 2)], false],
+          [[notification(utf8, 2, 1), notification(utf8, 2, 2, "video_bulk")], false],
+        ],
+        count: row => row[2],
+      },
+    ];
+    for (const { runner, keys, rows, count } of groups) {
+      for (const [arrays, accepted] of rows) {
+        for (const named of [false, true]) {
+          const receipt = named ? arrays.map(values =>
+            Object.fromEntries(values.map((value, i) => [keys[i], value]))) : arrays;
+          let calls = 0;
+          const db = { all: async () => { calls++; return receipt; } };
+          if (accepted) {
+            const result = await runner(db);
+            assert.equal(result.count, count(arrays[0]));
+            assert.equal(result.samples.length, Math.min(result.count, 5));
+          } else {
+            await assert.rejects(() => runner(db), /duplicate .*diagnostic identifier|duplicate .*diagnostic sample identifier/);
+          }
+          assert.equal(calls, 1);
+        }
+      }
+    }
+  });
+
   test("MIG-0626 U06: retention diagnosis bounds the entire UTF-8 JSON response without changing samples or count", async () => {
     const path = "/api/admin-read/ops/health/checks/audit_logs_retention_candidates";
     const prefix = "retention-byte-bound-";
