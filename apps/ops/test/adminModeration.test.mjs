@@ -116,6 +116,30 @@ test("MIG-0731 U03a: unmounted display includes overdue + escaped private note, 
 });
 
 
+test("MIG-0731 U03a: shared CURRENT moderation table and empty state", () => {
+  const filters = { type: "all", status: "open", overdue: false };
+  const render = cases => renderToStaticMarkup(React.createElement(AdminModerationContent, {
+    data: { ...fixture, overdue: false, cases }, filters,
+  }));
+  for (const html of [render(fixture.cases), render([])]) {
+    assert.match(html, /class="fn-hscroll-surface"/);
+    assert.match(html, /class="fn-table-scroll fn-scroll-affordance"/);
+    assert.match(html, /横にスクロールして全体を表示できます/);
+    assert.match(html, /<table class="fn-table"/);
+    assert.match(html, /<th>理由\/メモ<\/th>/);
+    assert.match(html, /closed case は必要時だけフィルタで開きます。/);
+  }
+  const full = render(fixture.cases);
+  assert.match(full, /<div class="fn-muted" style="font-size:11px">attempt 1<\/div>/);
+  assert.match(full, /max-width:320px/);
+  assert.match(full, /white-space:pre-wrap;font-size:12px/);
+  assert.match(full, /&lt;script&gt;private&lt;\/script&gt;/);
+  const empty = render([]);
+  assert.match(empty, /<td colSpan="7"/i);
+  assert.match(empty, /<span class="fn-muted fn-text-sm">該当するケースはありません。<\/span>/);
+  assert.doesNotMatch(empty, /更新操作は未移植|private&lt;/);
+});
+
 test("MIG-0731 U03a: CURRENT deadline JST and open/terminal badge parity", () => {
   const boundary = Date.UTC(2023, 11, 31, 15, 0, 0) / 1000;
   for (const status of ["open", "resolved", "rejected", "expired", "cancelled"]) {
@@ -324,11 +348,12 @@ test("MIG-0731 U03 SEC: mounted candidate hides all private cases before fixed d
     [() => resp(200, { ok: "invalid" }), null],
   ]) {
     const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://flamenode.invalid/admin/moderation" });
-    const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "sessionStorage", "IS_REACT_ACT_ENVIRONMENT"];
+    const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "sessionStorage", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"];
     const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
     for (const name of names) Object.defineProperty(globalThis, name, {
       configurable: true, writable: true,
-      value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : dom.window[name],
+      value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "ResizeObserver"
+        ? class { observe() {} disconnect() {} } : dom.window[name],
     });
     const target = dom.window.document.getElementById("root");
     const root = createRoot(target);
@@ -414,11 +439,12 @@ test("MIG-0731 U03 SEC: same-key GET authority loss fences concurrently pending 
     ["authorized GET and successful receipt", null, "authorized", null],
   ]) await t.test(name, async () => {
     const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://flamenode.invalid/admin/moderation" });
-    const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "sessionStorage", "IS_REACT_ACT_ENVIRONMENT"];
+    const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "sessionStorage", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"];
     const previous = Object.fromEntries(names.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
     for (const key of names) Object.defineProperty(globalThis, key, {
       configurable: true, writable: true,
-      value: key === "IS_REACT_ACT_ENVIRONMENT" ? true : dom.window[key],
+      value: key === "IS_REACT_ACT_ENVIRONMENT" ? true : key === "ResizeObserver"
+        ? class { observe() {} disconnect() {} } : dom.window[key],
     });
     const target = dom.window.document.getElementById("root");
     const root = createRoot(target);

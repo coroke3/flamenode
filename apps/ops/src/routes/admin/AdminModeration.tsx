@@ -7,6 +7,7 @@ import {
   createAdminModerationApi, moderationFilters, type ModerationFilters,
 } from "../../api/adminModeration.js";
 import { useApiResult } from "../useApiResult.js";
+import { FnTable } from "../../components/shared/FnTable.js";
 import { ModerationCaseStatusForm } from "./ModerationCaseStatusForm.js";
 import { MODERATION_FLASH_KEY, ModerationFlashNotice } from "./ModerationFlashNotice.js";
 
@@ -66,7 +67,7 @@ export function AdminModerationContent({ data, filters, onSaved, onAccessRevoked
   return <div className="fn-public-container fn-page">
     <header className="fn-page-head">
       <h1 className="fn-page-title">モデレーション</h1>
-      <p>重複、権利、void、X ID再申請などのケースを最大100件表示します。</p>
+      <p>重複、権利、void、X ID再申請などの未解決ケースを最大100件表示します。closed case は必要時だけフィルタで開きます。</p>
     </header>
     <form method="get" action="/admin/moderation"
       key={filters.type + ":" + filters.status + ":" + filters.overdue}
@@ -91,8 +92,8 @@ export function AdminModerationContent({ data, filters, onSaved, onAccessRevoked
       </label>
       <button type="submit" className="fn-btn fn-btn-primary fn-btn-sm">絞り込み</button>
     </form>
-    <div style={{ overflowX: "auto", marginTop: 18 }}>
-      <table className="fn-table" style={{ width: "100%" }}>
+    <section style={{ marginTop: 18 }}>
+      <FnTable>
         <thead><tr>
           <th>状態</th><th>作品</th><th>種別</th><th>期限/ロック</th>
           <th>関連X ID</th><th>理由/メモ</th><th>操作</th>
@@ -101,33 +102,33 @@ export function AdminModerationContent({ data, filters, onSaved, onAccessRevoked
           const overdue = row.status === "open" && row.due_at !== null && row.due_at < data.now;
           return <tr key={row.id}>
             <td><span className={"fn-badge " + (overdue ? "fn-badge-danger" : row.status === "open" ? "fn-badge-warning" : "fn-badge-soft")}>
-              {row.status}</span><small style={{ display: "block" }}>attempt {row.attempt_count}</small></td>
+              {row.status}</span><div className="fn-muted" style={{ fontSize: 11 }}>attempt {row.attempt_count}</div></td>
             <td><a href={"/admin/videos/" + encodeURIComponent(row.video_id)}>
               {row.video_title ?? row.video_id}</a>
-              <small style={{ display: "block" }}>{row.video_status ?? "video missing"}</small></td>
+              <div className="fn-muted" style={{ fontSize: 11 }}>{row.video_status ?? "video missing"}</div></td>
             <td><code>{row.case_type}</code></td>
-            <td><small>due: {formatSeconds(row.due_at)}</small>
-              <small style={{ display: "block" }}>lock: {formatSeconds(row.locked_until)}</small></td>
+            <td className="fn-muted" style={{ fontSize: 11 }}><div>due: {formatSeconds(row.due_at)}</div>
+              <div>lock: {formatSeconds(row.locked_until)}</div></td>
             <td>{row.related_x_user_id ?
               <a href={"/user/" + encodeURIComponent(row.related_x_user_id)}>
                 {"@" + row.related_x_user_id}</a> : "—"}
-              {row.related_x_name ? <small style={{ display: "block" }}>{row.related_x_name}</small> : null}</td>
-            <td><details><summary>理由とメモ</summary>
-              <p style={{ whiteSpace: "pre-wrap" }}>公開理由: {row.public_reason || "—"}</p>
-              <p style={{ whiteSpace: "pre-wrap" }}>内部メモ: {row.private_note || "—"}</p>
+              {row.related_x_name ? <div className="fn-muted" style={{ fontSize: 11 }}>{row.related_x_name}</div> : null}</td>
+            <td style={{ maxWidth: 320 }}><details><summary>理由とメモ</summary>
+              <p style={{ whiteSpace: "pre-wrap", fontSize: 12 }}>公開理由: {row.public_reason || "—"}</p>
+              <p style={{ whiteSpace: "pre-wrap", fontSize: 12 }}>内部メモ: {row.private_note || "—"}</p>
             </details></td>
             <td>{row.status === "open"
               ? onSaved && onAccessRevoked
                 ? <ModerationCaseStatusForm caseId={row.id} onSaved={onSaved}
                     onAccessRevoked={onAccessRevoked} canSubmit={canSubmit} client={client} />
                 : <span aria-label="未移植操作">更新操作は未移植</span>
-              : <a href={"/admin/audit?table=video_moderation_cases&record=" +
+              : <a className="fn-btn fn-btn-ghost fn-btn-sm" href={"/admin/audit?table=video_moderation_cases&record=" +
                   encodeURIComponent(row.id)}>監査</a>}</td>
           </tr>;
         })}{data.cases.length === 0 ?
-          <tr><td colSpan={7}>該当するケースはありません。</td></tr> : null}</tbody>
-      </table>
-    </div>
+          <tr><td colSpan={7} style={{ padding: 18, textAlign: "center" }}><span className="fn-muted fn-text-sm">該当するケースはありません。</span></td></tr> : null}</tbody>
+      </FnTable>
+    </section>
   </div>;
 }
 
