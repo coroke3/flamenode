@@ -20,10 +20,10 @@ const fixture = {
 const response = (status, body) => new Response(JSON.stringify(body), {
   status, headers: { "content-type": "application/json" },
 });
-const render = (data, query = "") => renderToStaticMarkup(
+const render = (data) => renderToStaticMarkup(
   React.createElement(MemoryRouter, null,
     React.createElement(ManageNotificationsBody, {
-      data, search: new URLSearchParams(query), change: () => {},
+      data, change: () => {},
     }),
   ),
 );
@@ -36,6 +36,50 @@ test("MIG-0725 U02: preserve CURRENT GET filter names and encode special IDs", (
   assert.equal(notificationCenterPath(new URLSearchParams("notif=&status=")),
     "/api/manage/notifications?notif=&status=");
   assert.equal(notificationCenterPath(new URLSearchParams()), "/api/manage/notifications");
+});
+
+test("MIG-0725 U02: repeated keys are absent like CURRENT and filters reflect the validated receipt", async () => {
+  const cases = [
+    ["event=a%2Fb&event=other&notif=video&status=failed",
+      "/api/manage/notifications?notif=video&status=failed",
+      { eventFilter: "", notifFilter: "video", statusFilter: "failed" }],
+    ["event=a%2Fb&notif=video&notif=video&status=sent",
+      "/api/manage/notifications?event=a%2Fb&status=sent",
+      { eventFilter: "a/b", notifFilter: "all", statusFilter: "sent" }],
+    ["event=a%2Fb&notif=x_id&status=sent&status=failed",
+      "/api/manage/notifications?event=a%2Fb&notif=x_id",
+      { eventFilter: "a/b", notifFilter: "x_id", statusFilter: "" }],
+    ["event=&event=a%2Fb&notif=&notif=video&status=&status=sent",
+      "/api/manage/notifications",
+      { eventFilter: "", notifFilter: "all", statusFilter: "" }],
+    ["event=%20a%2Fb%20&notif=slot&status=%20failed%20",
+      "/api/manage/notifications?event=+a%2Fb+&notif=slot&status=+failed+",
+      { eventFilter: "a/b", notifFilter: "slot", statusFilter: "failed" }],
+  ];
+  for (const [query, path, normalized] of cases) {
+    const search = new URLSearchParams(query);
+    assert.equal(notificationCenterPath(search), path);
+    const data = { ...fixture, ...normalized };
+    let calls = 0;
+    const result = await readManageNotifications(async (url, init) => {
+      calls++;
+      assert.equal(url, path);
+      assert.equal(init.method, "GET");
+      return response(200, data);
+    }, search);
+    assert.equal(result.status, "ok");
+    assert.equal(calls, 1);
+    for (const [name, field] of [["event", "eventFilter"], ["notif", "notifFilter"], ["status", "statusFilter"]]) {
+      const wrong = await readManageNotifications(async () => response(200, {
+        ...data, [field]: "foreign",
+      }), search);
+      assert.deepEqual(wrong, { status: "unavailable" }, name);
+      const html = render(data);
+      const select = html.match(new RegExp('<select[^>]*name="' + name + '"[^>]*>([\\s\\S]*?)</select>'))?.[1];
+      assert.ok(select !== undefined, name);
+      assert.ok(select.includes('value="' + normalized[field] + '" selected=""'), name + ": " + select);
+    }
+  }
 });
 
 test("MIG-0725 U02: GET is no-store/same-origin and validates entire contract", async () => {
@@ -152,14 +196,14 @@ test("MIG-0725 U02: reject wrong notification scope and inconsistent bounded rec
 
 test("MIG-0725 U02 T04: filter select and event deep link are rendered safely", () => {
   const html = render({
-    ...fixture, notifications: [{
+    ...fixture, notifFilter: "video", statusFilter: "failed", notifications: [{
       id: "n1", type: "video_submitted", status: "dead_letter",
       payload_json: JSON.stringify({ content: "<script>bad()</script>\nnext" }),
       attempt_count: 2, last_error: "timeout", dedupe_key: null,
       recipient_user_id: "user1", event_id: "a/b", created_at: 1700000000,
       recipient: { userName: "投稿者", discordId: "123", notificationsEnabled: true },
     }], failedCount: 1,
-  }, "event=a%2Fb&notif=video&status=failed");
+  });
   assert.match(html, /name="event"[^>]*>/);
   assert.match(html, /name="notif"[^>]*>/);
   assert.match(html, /name="status"[^>]*>/);

@@ -2,6 +2,12 @@ import { ManageNotificationCenterResponseSchema, type ManageNotificationCenterRe
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
 import { isTerminalNotificationFailure } from "@flamenode/domain/admin";
 
+/** Next.js CURRENT receives an array for repeated keys and treats it as absent. */
+function notificationFilterValue(search: URLSearchParams, name: string): string {
+  const values = search.getAll(name);
+  return values.length === 1 ? values[0] : "";
+}
+
 /**
  * MIG-0725 U02: CURRENT GET-form parameters, including empty values, are the
  * single source of truth for both the URL and the Hono request.
@@ -9,7 +15,7 @@ import { isTerminalNotificationFailure } from "@flamenode/domain/admin";
 export function notificationCenterPath(search: URLSearchParams): string {
   const query = new URLSearchParams();
   for (const name of ["event", "notif", "status"]) {
-    if (search.has(name)) query.set(name, search.get(name) ?? "");
+    if (search.getAll(name).length === 1) query.set(name, notificationFilterValue(search, name));
   }
   const suffix = query.toString();
   return "/api/manage/notifications" + (suffix ? "?" + suffix : "");
@@ -20,11 +26,11 @@ export function notificationCenterPath(search: URLSearchParams): string {
  * not a complete authorization allowlist for an unfiltered notification read.
  */
 function validNotificationReceipt(data: ManageNotificationCenterResponse, search: URLSearchParams): boolean {
-  const event = (search.get("event") ?? "").trim();
-  const rawNotif = search.get("notif");
+  const event = notificationFilterValue(search, "event").trim();
+  const rawNotif = notificationFilterValue(search, "notif");
   const notif = rawNotif === "video" || rawNotif === "x_id" || rawNotif === "slot" ||
     rawNotif === "chapter" || rawNotif === "other" ? rawNotif : "all";
-  const status = (search.get("status") ?? "").trim();
+  const status = notificationFilterValue(search, "status").trim();
   if (data.eventFilter !== event || data.notifFilter !== notif || data.statusFilter !== status) return false;
   const rows = data.notifications;
   if (rows.length > 50 || (data.schemaMissing && rows.length !== 0) ||

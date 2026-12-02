@@ -388,13 +388,14 @@ function NotificationEventLink({ id, titles }: {
 }
 
 /** U02 presentation: the Hono response has already passed schema validation. */
-export function ManageNotificationsBody({ data, search, change }: {
+export function ManageNotificationsBody({ data, change }: {
   data: ManageNotificationCenterResponse;
-  search: URLSearchParams;
   change: (name: "event" | "notif" | "status", value: string) => void;
 }): React.ReactElement {
-  const statusValue = search.get("status") ?? "";
-  const notifValue = search.get("notif") ?? "";
+  // The receipt has already been matched to the normalized request. Display
+  // those filters rather than the raw URL (whitespace or repeated keys).
+  const statusValue = data.statusFilter;
+  const notifValue = data.notifFilter;
   return (
     <div className="manage-notifications">
       <ActiveXNotice activeXUserId={data.activeXUserId} manageStaffXUserIds={data.manageStaffXUserIds} />
@@ -417,7 +418,7 @@ export function ManageNotificationsBody({ data, search, change }: {
       <form method="get" className="manage-notification-filters" onSubmit={(event) => event.preventDefault()}>
         {!data.isAdmin ? (
           <label>イベント
-            <select className="fn-input fn-input-sm" name="event" value={search.get("event") ?? ""}
+            <select className="fn-input fn-input-sm" name="event" value={data.eventFilter}
               onChange={(event) => change("event", event.currentTarget.value)}>
               <option value="">すべての担当イベント</option>
               {data.managedEvents.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
@@ -498,7 +499,7 @@ function ManageNotificationsForQuery({ fetchFn, search, setSearch }: {
   if (result.status === "forbidden") return <div role="alert">この画面へのアクセス権限がありません。<a href="/dashboard">ダッシュボードへ</a></div>;
   if (result.status !== "ok") return <div role="alert">通知を取得できませんでした。再読み込みしてください。</div>;
   return (
-    <ManageNotificationsBody data={result.data} search={search} change={(name, value) => {
+    <ManageNotificationsBody data={result.data} change={(name, value) => {
       const next = new URLSearchParams(search);
       next.set(name, value);
       setSearch(next);
