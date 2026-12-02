@@ -109,19 +109,18 @@ export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
     AND length(s."cost_guard_exception_until") > 1 THEN '!'
   WHEN typeof(s."cost_guard_exception_until") = 'text'
     AND length(CAST(s."cost_guard_exception_until" AS BLOB)) > 8192
-    AND instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00') BETWEEN 1 AND 8192
-  THEN CAST(substr(CAST(s."cost_guard_exception_until" AS BLOB), 1,
-    instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00')) AS TEXT)
-  WHEN typeof(s."cost_guard_exception_until") = 'text'
-    AND length(CAST(s."cost_guard_exception_until" AS BLOB)) > 8192
   THEN (
+    WITH expiry_meta(nul) AS MATERIALIZED (
+      SELECT instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00')
+    )
+    SELECT CASE WHEN nul BETWEEN 1 AND 8192
+      THEN CAST(substr(CAST(s."cost_guard_exception_until" AS BLOB), 1, nul) AS TEXT)
+      ELSE (
     WITH expiry_input(raw, nul, budget) AS MATERIALIZED (
-      SELECT CASE WHEN instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00') = 0
+      SELECT CASE WHEN nul = 0
         THEN s."cost_guard_exception_until"
-        ELSE CAST(substr(CAST(s."cost_guard_exception_until" AS BLOB), 1,
-          instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00')-1) AS TEXT) END,
-        instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00'),
-        CASE WHEN instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00') = 0 THEN 8192 ELSE 8191 END
+        ELSE CAST(substr(CAST(s."cost_guard_exception_until" AS BLOB), 1, nul-1) AS TEXT) END,
+        nul, CASE WHEN nul = 0 THEN 8192 ELSE 8191 END
     ), compacted(receipt, nul) AS MATERIALIZED (
       SELECT CASE
     WHEN raw GLOB '*[GHJKLMNPQRSTUVWYZghjklmpqrsuvwz_:@!?;,/(){}=]*'
@@ -213,6 +212,7 @@ export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
       END, nul FROM expiry_input
     )
     SELECT receipt || CASE WHEN nul > 0 THEN char(0) ELSE '' END FROM compacted
+      ) END FROM expiry_meta
   )
   ELSE s."cost_guard_exception_until"
 END`;
