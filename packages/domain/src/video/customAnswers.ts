@@ -73,11 +73,27 @@ export function validateSubmissionCustomAnswers(
   for (const question of questions) {
     if (!question.is_active) continue;
     const key = `custom_answer:${question.event_id}:${question.question_key}`;
-    const values = Array.from(new Set(
-      formData.getAll(key).map((entry) =>
-        typeof entry === "string" ? entry.trim() : "",
-      ).filter(Boolean),
-    ));
+    // CURRENT uses only the first nonblank string for scalar questions.
+    // Avoid trimming/copying every ignored duplicate or trailing value.
+    // Checkbox answers retain first-occurrence order and validate each
+    // distinct selection before retaining it; invalid selections fail closed.
+    const values: string[] = [];
+    const seen = question.type === "checkbox" ? new Set<string>() : null;
+    for (const entry of formData.getAll(key)) {
+      if (typeof entry !== "string") continue;
+      const value = entry.trim();
+      if (!value) continue;
+      if (seen === null) {
+        values.push(value);
+        break;
+      }
+      if (seen.has(value)) continue;
+      if (!question.options.includes(value)) {
+        return { ok: false, message: `${question.label}は選択肢から選んでください。` };
+      }
+      seen.add(value);
+      values.push(value);
+    }
     if (question.required && values.length === 0) {
       return { ok: false, message: `${question.label}を入力してください。` };
     }
@@ -97,9 +113,6 @@ export function validateSubmissionCustomAnswers(
       }
       answerText = values[0]!;
     } else if (question.type === "checkbox") {
-      if (values.some((value) => !question.options.includes(value))) {
-        return { ok: false, message: `${question.label}は選択肢から選んでください。` };
-      }
       answerJson = JSON.stringify(values);
     } else {
       continue;

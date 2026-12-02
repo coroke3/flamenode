@@ -88,3 +88,33 @@ test("MIG-0651 pure custom answers: options JSON matches CURRENT clipping, dedup
   assert.equal(parseSubmissionQuestionType("invalid"), "textarea");
   assert.equal(parseSubmissionQuestionType("checkbox"), "checkbox");
 });
+
+
+test("MIG-0651 pure custom answers: scalar tails and checkbox streaming retain CURRENT precedence", () => {
+  const ignoredFile = new Blob(["ignored file"], { type: "text/plain" });
+  for (const type of ["text", "textarea", "select", "radio"]) {
+    const form = input([["name", ignoredFile], ["name", "\uFEFF\u00A0"], ["name", " A "]]);
+    for (let i = 0; i < 512; i++) form.append("custom_answer:event-a:name", "invalid-" + i);
+    const actual = validateSubmissionCustomAnswers(form, [q("name", { type, options: ["A"] })]);
+    assert.equal(actual.ok, true);
+    assert.equal(actual.drafts[0].answer_text, "A");
+    assert.equal(actual.drafts[0].answer_json, null);
+  }
+  const checkbox = input([["name", ignoredFile], ["name", " "], ["name", " B "]]);
+  for (let i = 0; i < 512; i++) checkbox.append("custom_answer:event-a:name", "B");
+  checkbox.append("custom_answer:event-a:name", "A");
+  checkbox.append("custom_answer:event-a:name", "\uFEFFA ");
+  const questions = [q("name", { type: "checkbox", required: true, options: ["A", "B"] })];
+  assert.equal(validateSubmissionCustomAnswers(checkbox, questions).drafts[0].answer_json, '["B","A"]');
+  checkbox.append("custom_answer:event-a:name", "not-an-option");
+  assert.deepEqual(validateSubmissionCustomAnswers(checkbox, questions),
+    { ok: false, message: "nameは選択肢から選んでください。" });
+  assert.deepEqual(validateSubmissionCustomAnswers(input([["name", ignoredFile], ["name", "\u00A0"]]), questions),
+    { ok: false, message: "nameを入力してください。" });
+  const qs = Array.from({ length: 5 }, (_, i) => q("a" + i));
+  const late = input([...qs.map(x => [x.question_key, "ok"]), ["name", "A"], ["name", "wrong"]]);
+  assert.deepEqual(validateSubmissionCustomAnswers(late, [...qs, ...questions]),
+    { ok: false, message: "nameは選択肢から選んでください。" });
+  assert.deepEqual(validateSubmissionCustomAnswers(late, [...qs, q("name", { type: "select", options: ["A"] })]),
+    { ok: false, message: "カスタム質問の回答は最大4件まで保存できます。" });
+});
