@@ -66,8 +66,26 @@ function createManifestHost(env: AppEnv["Bindings"]): VisibilityManifestHost {
       // not an unconditional overwrite of another writer's R2 fence.
       const hasConditionalOption =
         options != null && Object.prototype.hasOwnProperty.call(options, "ifMatchEtag");
+      const manifestBucket = bucket as unknown as VisibilityManifestBucket;
       await putVisibilityManifestWithCas(
-        bucket as unknown as VisibilityManifestBucket,
+        {
+          get: (key) => manifestBucket.get(key),
+          put: async (key, body, putOptions) => {
+            const receipt = await manifestBucket.put(key, body, putOptions);
+            // A native R2 conditional conflict resolves to null. Only a
+            // positively acknowledged R2Object with a usable ETag establishes
+            // a successful fence write; malformed receipts are not conflicts.
+            if (receipt === null) return null;
+            if (typeof receipt !== "object" || Array.isArray(receipt)) {
+              throw new Error("public_visibility_manifest_put_failed");
+            }
+            const etag = (receipt as { etag?: unknown }).etag;
+            if (typeof etag !== "string" || etag.trim().length === 0) {
+              throw new Error("public_visibility_manifest_put_failed");
+            }
+            return receipt;
+          },
+        },
         manifest,
         hasConditionalOption ? options?.ifMatchEtag ?? null : undefined,
         options?.mutateOnConflict,

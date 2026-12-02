@@ -285,3 +285,89 @@ test("explicit undefined create-if-absent retries must preserve pre-existing for
   assert.ok(puts.every((option) => option.onlyIf && option.httpMetadata.cacheControl === "no-store"),
     "there must never be an unconditional overwrite");
 });
+
+
+test("MIG-0603: malformed R2 PUT acknowledgements never establish a successful fence", async () => {
+  const manifest = { schema_version: 1, revision: 1, generated_at: 1, entities: [] };
+  const malformed = [undefined, false, true, 0, 1, "", "etag", [], {},
+    { etag: undefined }, { etag: null }, { etag: false }, { etag: 0 },
+    { etag: "" }, { etag: " \t " }, { etag: [] }, { etag: {} }];
+  for (const mode of ["omit", "undefined", "null", "match"]) {
+    const options = mode === "omit" ? undefined : {
+      ifMatchEtag: mode === "match" ? "etag-before" : mode === "null" ? null : undefined,
+    };
+    for (const receipt of malformed) {
+      const puts = [];
+      let reads = 0;
+      const bucket = {
+        async get() { reads++; return null; },
+        async put(key, body, opts) {
+          assert.equal(this, bucket);
+          puts.push({ key, body, opts });
+          return receipt;
+        },
+      };
+      const host = createVideoVisibilityTransitionHost({
+        env: { BUCKET: bucket, PUBLIC_VISIBILITY_GUARD_MODE: "enforce" },
+      });
+      await assert.rejects(host.manifest.write(manifest, options), {
+        message: "public_visibility_manifest_put_failed",
+      });
+      assert.equal(puts.length, 3);
+      assert.equal(reads, 0, "malformed ack is not a CAS conflict");
+      for (const { key, body, opts } of puts) {
+        assert.equal(key, "visibility/blocked-entities.v1.json");
+        assert.deepEqual(JSON.parse(body), manifest);
+        assert.equal(opts.httpMetadata.cacheControl, "no-store");
+        if (mode === "omit") assert.equal(opts.onlyIf, undefined);
+        else if (mode === "match") assert.deepEqual(opts.onlyIf, { etagMatches: "etag-before" });
+        else assert.equal(opts.onlyIf.get("If-None-Match"), "*");
+      }
+    }
+
+    let puts = 0, reads = 0, etagReads = 0;
+    const validReceipt = { get etag() { etagReads++; return "etag-next"; } };
+    const bucket = {
+      async get() { reads++; return null; },
+      async put() { puts++; return validReceipt; },
+    };
+    const host = createVideoVisibilityTransitionHost({
+      env: { BUCKET: bucket, PUBLIC_VISIBILITY_GUARD_MODE: "enforce" },
+    });
+    await host.manifest.write(manifest, options);
+    assert.equal(puts, 1);
+    assert.equal(reads, 0);
+    assert.equal(etagReads, 1);
+  }
+
+  // Literal null still enters the existing conflict-recovery path. An
+  // invalid subsequent acknowledgement must not be converted to success.
+  for (const malformedAfterConflict of [false, {}, { etag: "" }, undefined]) {
+    const puts = [];
+    let reads = 0, mutations = 0;
+    const bucket = {
+      async get() {
+        reads++;
+        const body = JSON.stringify(manifest);
+        return { etag: "etag-conflict", text: async () => body };
+      },
+      async put(_key, _body, opts) {
+        puts.push(opts);
+        return puts.length === 1 ? null : malformedAfterConflict;
+      },
+    };
+    const host = createVideoVisibilityTransitionHost({
+      env: { BUCKET: bucket, PUBLIC_VISIBILITY_GUARD_MODE: "enforce" },
+    });
+    await assert.rejects(host.manifest.write(manifest, {
+      ifMatchEtag: null,
+      mutateOnConflict(latest) { mutations++; return latest; },
+    }), { message: "public_visibility_manifest_put_failed" });
+    assert.equal(reads, 1);
+    assert.equal(mutations, 1);
+    assert.equal(puts.length, 3);
+    assert.equal(puts[0].onlyIf.get("If-None-Match"), "*");
+    assert.deepEqual(puts[1].onlyIf, { etagMatches: "etag-conflict" });
+    assert.deepEqual(puts[2].onlyIf, { etagMatches: "etag-conflict" });
+  }
+});
