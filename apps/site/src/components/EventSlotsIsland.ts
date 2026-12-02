@@ -19,6 +19,48 @@ const REFRESH_MS = 30_000;
 /** RH-020 is best effort; never leave the public grid waiting on a hung request. */
 const LIVE_READ_TIMEOUT_MS = 5_000;
 
+type ViewerStatusBoardSlot = {
+  id: string;
+  is_owned_by_viewer?: boolean;
+  display_name?: string | null;
+  reserved_x_id?: string | null;
+  profile_x_user_id?: string | null;
+  group_key?: string | null;
+};
+
+/**
+ * RH-014 identity is a private viewer overlay, never a public-name source.
+ * Merge only complete owned rows while the RH-020 public generation is fresh.
+ */
+export function mergeSlotStatusBoardViewer(
+  board: NonNullable<EventSlotsViewModel["statusBoard"]> | undefined,
+  slots: readonly ViewerStatusBoardSlot[],
+  canManageOwnSlots: boolean,
+  stalePublicNotice: boolean,
+): NonNullable<EventSlotsViewModel["statusBoard"]> | undefined {
+  if (!board || !canManageOwnSlots || stalePublicNotice) return board;
+  const owned = new Map(
+    slots.filter((slot) => slot.is_owned_by_viewer === true).map((slot) => [slot.id, slot]),
+  );
+  if (owned.size === 0) return board;
+  let changed = false;
+  const nextSlots = board.slots.map((slot) => {
+    const privateSlot = owned.get(slot.id);
+    if (!privateSlot || (slot.status !== "reserved" && slot.status !== "submitted")) return slot;
+    changed = true;
+    return {
+      ...slot,
+      displayName: privateSlot.display_name ?? slot.displayName,
+      reservedXId: privateSlot.reserved_x_id ?? null,
+      profileXUserId: privateSlot.profile_x_user_id ?? null,
+      groupKey: privateSlot.group_key ?? null,
+      ownedByViewer: true,
+    };
+  });
+  return changed ? { ...board, slots: nextSlots } : board;
+}
+
+
 /**
  * `/event/[id]/slots` as one Island (MIG-0502 U03). Server HTML: header + the slot time grid with every slot
  * "読み込み中" (no slot state is baked). After mount it reads RH-020 and refreshes every 30 s; a failed read
@@ -215,16 +257,25 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
                 ? viewer.slots.filter((slot) => slot.is_owned_by_viewer).map((slot) => slot.id)
                 : [],
             );
-            const viewerModel: EventSlotsViewModel = owned.size === 0 ? model : {
+            const statusBoard = mergeSlotStatusBoardViewer(
+              model.statusBoard,
+              viewer.slots,
+              viewer.canManageOwnSlots,
+              stalePublicNotice,
+            );
+            const viewerModel: EventSlotsViewModel = owned.size === 0 && statusBoard === model.statusBoard ? model : {
               ...model,
               days: model.days.map((day) => ({
                 ...day,
                 blocks: day.blocks.map((block) =>
-                  block.kind === "slot" && block.state === "taken" && owned.has(block.id)
+                  block.kind === "slot" &&
+                    (block.state === "reserved" || block.state === "submitted") &&
+                    owned.has(block.id)
                     ? { ...block, ownedByViewer: true }
                     : block,
                 ),
               })),
+              statusBoard,
             };
             // The public view owns the .ev-scope styles and visible slot grid;
             // keep its stale-refresh notice inside that root.

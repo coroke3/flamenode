@@ -51,6 +51,7 @@ const skipUi = uiBuilt ? false : "packages/ui/dist missing: build @flamenode/ui 
 const { EventsIndexIsland } = uiBuilt ? await import("../apps/site/src/components/EventsIndexIsland.ts") : {};
 const { EventDetailIsland } = uiBuilt ? await import("../apps/site/src/components/EventDetailIsland.ts") : {};
 const { EventSlotsIsland } = uiBuilt ? await import("../apps/site/src/components/EventSlotsIsland.ts") : {};
+const { EventSlotsView } = uiBuilt ? await import("@flamenode/ui") : {};
 const { EventReleaseIsland, modeFromHash } = uiBuilt ? await import("../apps/site/src/components/EventReleaseIsland.ts") : {};
 
 const DIST = path.resolve("apps/site/dist");
@@ -534,19 +535,43 @@ test("U03 slots built HTML: noindex, header, time grid with no slot state", { sk
   assert.ok(slotsSrc.includes("noIndex: true") && slotsSrc.includes("枠確保"));
 });
 
-test("U03 slots model: live fills names and counts; failed read keeps the grid and says so (T05)", () => {
+test("U03af slots model preserves reserved/submitted states and suppresses incomplete counts", () => {
   const detail = detailOf("autumn-collab-2026");
-  const live = parseLiveSlots({ slots: [{ id: "s1", status: "reserved", display_name: "おたこ" }, { id: "s2", status: "available" }, { id: "s3", status: "submitted" }], truncated: false });
+  const live = parseLiveSlots({ slots: [
+    { id: "s1", status: "reserved", display_name: "おたこ" },
+    { id: "s2", status: "available" },
+    { id: "s3", status: "submitted", display_name: "提出者" },
+    { id: "s4", status: "available" },
+  ], truncated: false });
   const ready = buildEventSlotsModel(detail, NOW, "ready", live);
   assert.ok(ready.accentStyle?.["--event-accent"]);
   assert.equal(buildEventSlotsModel(detailOf("past-event-2020"), NOW, "loading", null).accentStyle, undefined);
   assert.deepEqual(ready.stats, { filled: 2, total: 4, ratio: 50 });
   const cells = ready.days.flatMap((d) => d.blocks).filter((b) => b.kind === "slot");
-  assert.deepEqual(cells.map((c) => [c.id, c.state, c.name]), [["s1", "taken", "おたこ"], ["s2", "open", null], ["s3", "taken", null], ["s4", "unknown", null]]);
+  assert.deepEqual(cells.map((c) => [c.id, c.state, c.name]), [
+    ["s1", "reserved", "おたこ"], ["s2", "open", null],
+    ["s3", "submitted", "提出者"], ["s4", "open", null],
+  ]);
   assert.equal(ready.days[0].filled, "2 / 4");
+  assert.equal(ready.statusBoard?.eventTitle, detail.event.title);
+  assert.equal(ready.statusBoard?.slotFormatLabel, "時間枠");
+  assert.equal(ready.statusBoard?.parts.reduce((sum, part) => sum + part.total, 0), 4);
+  assert.equal(ready.statusBoard?.parts.reduce((sum, part) => sum + (part.filled ?? 0), 0), 2);
   assert.equal(ready.entryBadge.label, "受付中");
   assert.equal(ready.statusLabel, "開始前");
   assert.equal(buildEventSlotsModel(detailOf("past-event-2020"), NOW, "ready", { slots: [], truncated: false }).entryBadge, null);
+
+  const partialLive = parseLiveSlots({ slots: live.slots.slice(0, 3), truncated: false });
+  const partial = buildEventSlotsModel(detail, NOW, "ready", partialLive);
+  assert.equal(partial.stats, null, "missing RH-020 rows are not inferred to be empty");
+  assert.ok(partial.days.every((day) => day.filled === null));
+  assert.equal(partial.statusBoard?.slots[3].status, "unknown");
+  assert.ok(partial.statusBoard?.parts.every((part) => part.filled === null));
+
+  const truncated = buildEventSlotsModel(detail, NOW, "ready", { ...live, truncated: true });
+  assert.equal(truncated.stats, null, "truncated RH-020 reads cannot produce a complete count");
+  assert.ok(truncated.statusBoard?.parts.every((part) => part.filled === null));
+
   const failed = buildEventSlotsModel(detail, NOW, "unavailable", null);
   assert.equal(failed.stats, null);
   assert.ok(failed.days.flatMap((d) => d.blocks).filter((b) => b.kind === "slot").every((c) => c.state === "unknown"));
@@ -568,6 +593,63 @@ test("fetchLiveSlots: ok, non-ok and thrown reads", async () => {
   assert.equal(await fetchLiveSlots("a", undefined, async () => ({ ok: false })), null);
   assert.equal(await fetchLiveSlots("a", undefined, async () => { throw new Error("net"); }), null);
 });
+
+test("U03af SlotStatusBoard shows exact statuses and supports keyboard slot preview after hydration", { skip: skipUi }, async () => {
+  const detail = detailOf("autumn-collab-2026");
+  const live = parseLiveSlots({ slots: [
+    { id: "s1", status: "reserved", display_name: "おたこ" },
+    { id: "s2", status: "available" },
+    { id: "s3", status: "submitted", display_name: "提出者" },
+    { id: "s4", status: "available" },
+  ], truncated: false });
+  const model = buildEventSlotsModel(detail, NOW, "ready", live);
+  const html = renderToString(h(EventSlotsView, { model }));
+  const staticDom = new JSDOM(html);
+  assert.equal(staticDom.window.document.querySelectorAll("[data-slot-preview][role='button']").length, 0,
+    "JS-disabled static HTML must not expose inert preview controls");
+  assert.equal(staticDom.window.document.querySelectorAll(".ev-slots-board").length, 1);
+  assert.equal(staticDom.window.document.querySelectorAll("[data-slot-preview].submitted").length, 1);
+  staticDom.window.close();
+
+  const container = dom.window.document.createElement("div");
+  dom.window.document.body.appendChild(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(h(EventSlotsView, { model })));
+    const cells = [...container.querySelectorAll("[data-slot-preview]")];
+    assert.equal(cells.length, 4);
+    assert.equal(cells[1].getAttribute("aria-pressed"), "true", "first available slot is the initial preview");
+    assert.ok(cells[0].classList.contains("reserved"));
+    assert.ok(cells[2].classList.contains("submitted"));
+    await act(async () => {
+      cells[2].dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    assert.equal(cells[2].getAttribute("aria-pressed"), "true");
+    assert.match(text(container.querySelector(".ev-slots-board-slot-details")), /提出済み/);
+    await act(async () => {
+      cells[0].dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    assert.equal(cells[0].getAttribute("aria-pressed"), "true");
+    assert.equal(cells[1].getAttribute("aria-pressed"), "false");
+    assert.match(text(container.querySelector(".ev-slots-board-eyebrow")), /選択中の枠/);
+    assert.match(text(container.querySelector(".ev-slots-board-slot-details")), /確保済み/);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+test("RH-020 parser normalizes CURRENT public_video_id and Hono video_id without accepting conflicts", () => {
+  const current = parseLiveSlots({ slots: [{ id: "s1", status: "submitted", public_video_id: "video-current" }], truncated: false });
+  const hono = parseLiveSlots({ slots: [{ id: "s1", status: "submitted", video_id: "video-hono" }], truncated: false });
+  assert.equal(current?.slots[0].public_video_id, "video-current");
+  assert.equal(hono?.slots[0].public_video_id, "video-hono");
+  assert.equal(parseLiveSlots({
+    slots: [{ id: "s1", status: "submitted", public_video_id: "video-a", video_id: "video-b" }],
+    truncated: false,
+  }), null);
+});
+
 
 // ---------- U04 release ----------
 test("U04 release built HTML: order, JST date groups, links, member line", { skip }, () => {

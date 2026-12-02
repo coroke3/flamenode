@@ -18,11 +18,14 @@ export function parseLiveSlots(value: unknown): LiveSlots | null {
     // instead of displaying corrupt or changed API data as occupied slots.
     if (typeof r.id !== "string" ||
         (r.status !== "available" && r.status !== "reserved" && r.status !== "submitted")) return null;
+    if (r.public_video_id !== undefined && r.video_id !== undefined && r.public_video_id !== r.video_id) return null;
+    const rawVideoId = r.public_video_id !== undefined ? r.public_video_id : r.video_id;
+    if (rawVideoId !== undefined && rawVideoId !== null && typeof rawVideoId !== "string") return null;
     slots.push({
       id: r.id,
       status: r.status,
       display_name: typeof r.display_name === "string" ? r.display_name : null,
-      public_video_id: typeof r.public_video_id === "string" ? r.public_video_id : null,
+      public_video_id: rawVideoId ?? null,
     });
   }
   return { slots, truncated: (value as { truncated?: unknown }).truncated === true };

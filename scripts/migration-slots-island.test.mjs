@@ -2755,3 +2755,42 @@ test("U03ad complete action rows produce exact staged reserve, release, extend a
   assert.deepEqual(layout.map(row => row.id), ids);
   assert.equal(slotLabels.get("gap"), "#4");
 });
+
+
+test("U03af SlotStatusBoard merges private RH-014 identity only for fresh, viewer-owned reserved rows", async () => {
+  const { mergeSlotStatusBoardViewer } = await import("../apps/site/src/components/EventSlotsIsland.ts");
+  const board = {
+    slots: [
+      { id: "mine", time: "10:00", date: "12/03", status: "reserved", displayName: null,
+        reservedXId: null, profileXUserId: null, groupKey: null, ownedByViewer: false },
+      { id: "other", time: "10:05", date: "12/03", status: "reserved", displayName: "公開名",
+        reservedXId: null, profileXUserId: null, groupKey: null, ownedByViewer: false },
+      { id: "open", time: "10:10", date: "12/03", status: "open", displayName: null,
+        reservedXId: null, profileXUserId: null, groupKey: null, ownedByViewer: false },
+    ],
+    eventTitle: "公開イベント",
+    slotFormatLabel: "時間枠",
+    deadlineLabel: null,
+    parts: [],
+  };
+  const overlay = [
+    { id: "mine", is_owned_by_viewer: true, display_name: "自分", reserved_x_id: "private-x",
+      profile_x_user_id: "private-profile", group_key: "own-group" },
+    { id: "other", is_owned_by_viewer: false, display_name: "漏えい名", reserved_x_id: "other-secret",
+      profile_x_user_id: "other-profile", group_key: "other-group" },
+    { id: "open", is_owned_by_viewer: true, display_name: "古い所有者", reserved_x_id: "released-secret",
+      profile_x_user_id: "released-profile", group_key: "released-group" },
+  ];
+  assert.equal(mergeSlotStatusBoardViewer(board, overlay, false, false), board);
+  assert.equal(mergeSlotStatusBoardViewer(board, overlay, true, true), board);
+  const merged = mergeSlotStatusBoardViewer(board, overlay, true, false);
+  assert.notEqual(merged, board);
+  assert.equal(merged.slots[0].displayName, "自分");
+  assert.equal(merged.slots[0].reservedXId, "private-x");
+  assert.equal(merged.slots[0].profileXUserId, "private-profile");
+  assert.equal(merged.slots[0].groupKey, "own-group");
+  assert.equal(merged.slots[0].ownedByViewer, true);
+  assert.equal(merged.slots[1].displayName, "公開名");
+  assert.equal(merged.slots[1].reservedXId, null);
+  assert.equal(merged.slots[2].reservedXId, null, "an available row cannot inherit a stale private claim");
+});

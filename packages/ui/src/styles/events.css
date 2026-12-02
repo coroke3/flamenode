@@ -241,3 +241,213 @@
 :where(.ev-scope) .rl-type{display:inline-flex;align-items:center;gap:6px;color:var(--ink)}
 @media (max-width:768px){:where(.ev-scope) .rl-item{grid-template-columns:52px minmax(0,1fr) auto;grid-template-areas:'t ti a' 't cr a';row-gap:2px;column-gap:12px;padding:10px 12px 4px}:where(.ev-scope) .rl-item>:nth-child(1){grid-area:t;text-align:left!important;font-size:16px!important}:where(.ev-scope) .rl-item>:nth-child(2),:where(.ev-scope) .rl-item>:nth-child(3){display:none}:where(.ev-scope) .rl-item>.c-cre{grid-area:cr;font-size:12px!important;color:var(--ink-muted)}:where(.ev-scope) .rl-item>:nth-child(5){grid-area:ti;font-size:15px!important}:where(.ev-scope) .rl-item>.c-act{grid-area:a}:where(.ev-scope) .rl-tickbox{margin:4px 12px 10px}}
 @media (prefers-reduced-motion:reduce){:where(.ev-scope) .rl-tick[data-scroll="true"]{animation:none}}
+
+
+/* MIG-0514 U03af: responsive selected-slot board, scoped to the event screen. */
+.ev-slots-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 28px;
+  margin-top: 24px;
+}
+
+.ev-slots-main {
+  min-width: 0;
+}
+
+.ev-slots-board {
+  display: grid;
+  min-width: 0;
+  gap: 16px;
+  padding: 20px;
+  border: 1px solid var(--hairline, var(--border-subtle));
+  background: var(--surface-raised, var(--bg-surface));
+  color: var(--ink, var(--text-primary));
+}
+
+.ev-slots-board-eyebrow,
+.ev-slots-board-section-title {
+  margin: 0;
+  color: var(--ink-muted, var(--text-muted));
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+
+.ev-slots-board-selected {
+  display: grid;
+  gap: 5px;
+  padding: 16px;
+  background: var(--surface-subtle, var(--bg-elevated));
+}
+
+.ev-slots-board-selected strong {
+  color: var(--ink, var(--text-primary));
+  font-family: var(--font-display, inherit);
+  font-size: clamp(34px, 4vw, 48px);
+  font-weight: 900;
+  line-height: 1;
+}
+
+.ev-slots-board-selected small {
+  color: var(--ink-muted, var(--text-muted));
+  font-size: 12px;
+}
+
+.ev-slots-board-selected[data-status="reserved"] {
+  box-shadow: inset 3px 0 0 var(--status-reserved, var(--ink-muted));
+}
+
+.ev-slots-board-selected[data-status="submitted"] {
+  box-shadow: inset 3px 0 0 var(--status-submitted, var(--ink));
+}
+
+.ev-slots-board-selected[data-status="available"] {
+  box-shadow: inset 3px 0 0 var(--event-accent, var(--ink));
+}
+
+.ev-slots-board-slot-details,
+.ev-slots-board-event-details {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+}
+
+.ev-slots-board-slot-details div,
+.ev-slots-board-event-details div {
+  display: grid;
+  grid-template-columns: minmax(72px, 0.42fr) minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.ev-slots-board-slot-details dt,
+.ev-slots-board-event-details dt {
+  color: var(--ink-muted, var(--text-muted));
+  font-size: 11px;
+}
+
+.ev-slots-board-slot-details dd,
+.ev-slots-board-event-details dd {
+  min-width: 0;
+  margin: 0;
+  color: var(--ink, var(--text-primary));
+  font-size: 12px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.ev-slots-board-slot-details a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ev-slots-board-summary {
+  display: grid;
+  gap: 8px;
+  padding: 14px 0;
+  border-top: 1px solid var(--hairline, var(--border-subtle));
+  border-bottom: 1px solid var(--hairline, var(--border-subtle));
+}
+
+.ev-slots-board-summary-head,
+.ev-slots-board-part-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--ink-muted, var(--text-muted));
+  font-size: 11px;
+}
+
+.ev-slots-board-summary-head strong,
+.ev-slots-board-part-head strong {
+  color: var(--ink, var(--text-primary));
+  font-size: 13px;
+}
+
+.ev-slots-board-summary p {
+  margin: 0;
+}
+
+.ev-slots-board-bar {
+  height: 5px;
+  overflow: hidden;
+  background: var(--surface-subtle, var(--bg-elevated));
+}
+
+.ev-slots-board-bar span {
+  display: block;
+  height: 100%;
+  background: var(--event-accent, var(--ink));
+  transition: width 160ms ease;
+}
+
+.ev-slots-board-parts {
+  display: grid;
+  gap: 12px;
+}
+
+.ev-slots-board-part {
+  display: grid;
+  gap: 7px;
+}
+
+.ev-slots-board-part-head em {
+  color: var(--ink-muted, var(--text-muted));
+  font-size: 10px;
+  font-style: normal;
+}
+
+.ev-slots-board-hint {
+  margin: 0;
+  line-height: 1.7;
+}
+
+:where(.ev-scope) .srow2 > .sl[role="button"] {
+  cursor: pointer;
+}
+
+:where(.ev-scope) .srow2 > .sl[role="button"]:focus-visible {
+  outline: 2px solid var(--ink, var(--text-primary));
+  outline-offset: 3px;
+}
+
+:where(.ev-scope) .srow2 > .sl.pick {
+  box-shadow: inset 0 0 0 2px var(--event-accent, var(--ink));
+}
+
+:where(.ev-scope) .srow2 > .sl.reserved {
+  border-style: solid;
+}
+
+:where(.ev-scope) .srow2 > .sl.submitted {
+  border-style: double;
+  border-width: 3px;
+}
+
+@media (min-width: 1024px) {
+  .ev-slots-layout {
+    grid-template-columns: minmax(0, 1fr) 320px;
+    align-items: start;
+  }
+
+  .ev-slots-board {
+    position: sticky;
+    top: calc(var(--header-h, 64px) + 18px);
+  }
+}
+
+@media (min-width: 1280px) {
+  .ev-slots-layout {
+    grid-template-columns: minmax(0, 1fr) 360px;
+    gap: 36px;
+  }
+}
+
+@media (max-width: 640px) {
+  .ev-slots-board {
+    padding: 14px;
+  }
+}
