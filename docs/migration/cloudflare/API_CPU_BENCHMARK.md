@@ -1,6 +1,6 @@
 # FlameNode API CPU Benchmark (MIG-0606)
 
-> Status: U01 harness DONE-pending-review / U02 (31 methods) NOT RUN
+> Status: U01 historical harness / U02 BLOCKED, NOT RUN
 > Measured: 2026-10-23 (LOCAL, one Windows 11 developer machine)
 > Source of truth: `scripts/benchmark-api-cpu.mjs`, `docs/migration/ZERO_1102.md` section 3 and 5
 > Production mutation: none (no deploy, no Route, no `--remote`, no Cloudflare account call)
@@ -11,7 +11,7 @@
 
 Budgets are judged by the **maximum**, not p95 (ZERO_1102 section 3): S2 read `< 7ms`, S3 mutation `< 8ms`, S4 session resolution `<= 2ms` (inside S2/S3). p50/p95/p99 are recorded and never decide pass or fail.
 
-The harness gives one of these verdicts per method, from the max over all four input kinds:
+The historical U01 harness in section 5 used the max over all four input kinds. U02 must instead use the warm-only maximum and warm-only BASELINE, and report cold separately (section 8). The table below describes the historical U01 arithmetic:
 
 | verdict | rule |
 | --- | --- |
@@ -19,7 +19,7 @@ The harness gives one of these verdicts per method, from the max over all four i
 | FAIL | `max - noise floor` is at or above the budget (noise floor = max of a zero-work `BASELINE` route in the same run; noise can only inflate a reading) |
 | INCONCLUSIVE | over budget but within the noise floor, or too close to the budget for the clock |
 
-## 2. Input kinds (ZERO_1102 section 5), 50 samples each (10 warm-up requests discarded)
+## 2. Historical U01 input kinds (ZERO_1102 section 5), 50 samples each (10 warm-up requests discarded)
 
 | kind | meaning here |
 | --- | --- |
@@ -28,7 +28,7 @@ The harness gives one of these verdicts per method, from the max over all four i
 | invalid | rejected input (400/401/404/409/503 as the route defines); the expected status of every request is checked and a mismatch is counted as `unexpected status` |
 | cold | first request after the worker isolate was reloaded (`wrangler dev` rebuild, new build id). 50 reloads. After each reload one request per endpoint is sent in rotated order, so only the first endpoint of a round is the very first request of its isolate; the others are first-hit-of-that-route in a fresh isolate |
 
-`unexpected status` was 0 in every row of every run below.
+`unexpected status` was 0 in every row of the historical runs below. U02 requires independently verified first-isolate receipts for every cold observation: the #456 successor starts a fresh process per scenario/sample, not the historical rotated round.
 
 ## 3. How to run (all local)
 
@@ -56,7 +56,7 @@ Measured on this host, and the reason U02 cannot be judged here:
 6. About-stats uses a fixed Cache API key; the harness clears it before each sample so the R2-miss path is what is measured (the hit path is cheaper).
 7. In-process mode (`--mode inproc`) measures `performance.now()` wall time around `app.fetch` in Node (`process.cpuUsage()` was rejected: it ticks in about 15.6 ms steps on Windows). It has no workerd, no Cache API and no cold kind. Treat it as a lower-bound proxy for application code only.
 
-Consequence: the verdict column from `--mode wrangler` is **machine output with a known noise problem**. Only effects much larger than the noise floor and reproduced in both runs (SA-007, SA-008) are evidence. Before U02 verdicts are trusted, run on a quiet machine (or repeat enough that the minimum of per-run maxima is stable) and report the BASELINE row with them.
+Consequence: the Windows results in section 5 are historical and are not U02 acceptance. U02 must use the warm-only BASELINE-first gate in section 8: `baselineUpperBoundMs` (warm BASELINE maximum + profiler resolution) must be strictly `<4ms`. If BASELINE evidence is invalid, unavailable, or `>=4ms`, stop before route/cold measurement and mark remaining scenarios `NOT_MEASURED`. Do not repeat noisy runs and select the lowest maximum.
 
 ## 5. Results (U01 exercise on the endpoints that exist today)
 
@@ -177,7 +177,8 @@ None of these is attributed to a code defect yet. Do not rewrite endpoints from 
 
 ## 8. U02 plan
 
-1. After MIG-0603..0605 merge, add one entry per remaining RH method to `buildScenarios()` (path, three request kinds, expected statuses, seeds). `apps/api/src/**` stays untouched.
-2. Run on a quiet host (or repeat runs and report the lowest stable max), keep the BASELINE row beside every table, and record owner MIG and reason for any method over budget.
-3. Fill `API_MATRIX.md` per-method CPU max only from a run whose BASELINE noise floor is well below the budget.
-4. Unmeasurable locally and still open: real D1 binding cost, Cache API production cost, workerd's real per-request CPU accounting. Production Workers Observability (MIG-0902) is the only source for those and needs separate approval.
+1. U02 is blocked until every dependency listed for MIG-0606 in `PHASE_6_SPEC.md` / `STATUS.md` is DONE and MIG-0639 U07's BASELINE-first implementation is merged to `main`. Section 7 inventories 31 RH methods including RH-013; excluding owner-measured RH-013 leaves 30 RH methods, in addition to SA-004..008, S4 and mandatory BASELINE. Preserve the original Phase 6 S3 and upper-bound obligations, and map each to an exact scenario/fixture or separately owned qualifying receipt. RH-002/004/005/006/008 are absent from the pinned #456 inventory; opt-in variants are not automatically covered by the default plan. The current generic `--only` path returns STOP_PARTIAL and cannot certify CPU acceptance. First assess reuse of a complete MIG-0639 campaign after dependencies are DONE, with Lead-recorded source equivalence, timing disposition and exact coverage. If reuse cannot cover all obligations, require explicit Lead approval of one complete default campaign or a separately implemented named MIG-0606 campaign with exact-set eligibility, preserving generic STOP_PARTIAL. Dry-run is a mapping check only. No new measurement is authorized before scope/eligibility and missing coverage are resolved. This local campaign is not SA-085 acceptance.
+2. Host: Linux x86_64; Node 22.x (`package.json` engine `>=22 <23`); Wrangler `4.118.0`. Record `uname -a`, `lscpu`, `node --version`, `npx wrangler --version`, and `git rev-parse HEAD`. Stop concurrent CPU-heavy workloads. Use `--mode wrangler --d1 replay --sampling-us 100`; do not use `--mode inproc` or `--d1 sim` for acceptance.
+3. Samples: discard 10 warm-up requests and collect at least 50 valid measured samples for each warm input kind (normal, exact-limit, invalid); collect 50 cold-isolate reloads per scenario. The runner must measure BASELINE first. Accept the host only when `baselineUpperBoundMs = warm-only BASELINE maximum + profiler resolution <4ms`. If warm sample/warmup evidence is invalid, the upper bound is unavailable, or it is `>=4ms`, stop before route and cold work and mark remaining scenarios `NOT_MEASURED`. Do not cherry-pick the lowest maximum from repeated noisy runs.
+4. For an approved new campaign, once BASELINE passes run the complete approved plan with `--mode wrangler --d1 replay --samples 50 --cold-samples 50 --warmup 10 --sampling-us 100` and a new output JSON path; no generic `--only` acceptance command. Judge warm CPU by maximum plus profiler resolution against S2 `<7ms`, S3 `<8ms`, and S4 `<=2ms`. Keep cold maximum separate. Check JSON rather than exit status: exact approved IDs, `quietBaseline`, `measurementEnvironmentEligible`, `selectedPlanComplete`, `reportProvenanceChecksPassed`, no cleanup failure, invalid warmups, unexpected statuses or STOP verdicts, all required warm/cold counts and first-isolate receipts, and versioned raw observations sufficient to recompute each distribution. Record and reject incomplete evidence; keep budget FAIL/INCONCLUSIVE distinct from PASS.
+5. Record every over-budget method with its owning MIG and reason; do not change `apps/api/src/**` in this task. Local `wrangler dev --local` Workerd with D1/R2 replay does not measure real D1 binding or deployed Worker CPU. `wrangler tail cpuTime` / real D1 / production Cache acceptance is separate and requires its own authorized non-production runner; no remote or production action is part of U02.
