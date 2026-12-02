@@ -148,6 +148,12 @@ function exactCollaboratorWriteFetch(fetchFn: FetchLike): FetchLike {
     if (response.redirected || (response.status >= 300 && response.status < 400)) {
       throw new Error("untrusted collaborator write redirect");
     }
+    // A server/upstream failure can occur after a mutation commits. Even a
+    // valid-looking { ok: false } envelope is not a definitive denial here.
+    // Route the unknown outcome through the manager's sticky no-resend fence.
+    if (response.status >= 500 && response.status < 600) {
+      throw new Error("unknown collaborator write outcome");
+    }
     return response;
   };
 }

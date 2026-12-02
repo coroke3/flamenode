@@ -174,6 +174,9 @@ test("MIG-0715 U03: unknown grant/revoke stops all further writes in the mounted
     ["unavailable", () => new Response("unavailable", { status: 503 })],
     ["malformed", () => new Response(JSON.stringify({ ok: "true" }), { status: 200 })],
     ["false-success", () => new Response(JSON.stringify({ ok: true }), { status: 503 })],
+    ["ambiguous-denial", () => new Response(JSON.stringify({ ok: false, message: "not confirmed" }), {
+      status: 503, headers: { "content-type": "application/json" },
+    })],
   ];
   try {
     for (const operation of ["grant", "revoke"]) {

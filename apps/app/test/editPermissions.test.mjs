@@ -833,3 +833,33 @@ test("MIG-0715: a redirect or followed redirect cannot acknowledge a collaborato
     assert.deepEqual(await call(async () => writeResponse(401, { ok: false })), { status: "anonymous" });
   }
 });
+
+
+test("MIG-0715: 5xx collaborator receipts are unknown even with a denial envelope", async () => {
+  for (const call of [
+    fetchFn => upsertVideoCollaborator({ videoId: "v", xUserId: "valid", displayName: "A", canEdit: true, notify: false }, fetchFn),
+    fetchFn => applyVideoCollaboratorPermissionsBatch({ videoId: "v", notify: false, intents: [{ x_user_id: "valid", display_name: "A", intent: "off" }] }, fetchFn),
+  ]) {
+    for (const status of [500, 502, 503, 504, 599]) {
+      for (const envelope of [{ ok: false, message: "not confirmed" }, { ok: true }]) {
+        let requests = 0, bodyReads = 0;
+        const result = await call(async (_url, init) => {
+          requests++;
+          assert.equal(init.redirect, "error");
+          return { status, redirected: false, ok: false,
+            json: async () => { bodyReads++; return envelope; } };
+        });
+        assert.deepEqual(result, { status: "unavailable" });
+        assert.equal(requests, 1);
+        assert.equal(bodyReads, 0, "5xx cannot acknowledge a write");
+      }
+    }
+    for (const status of [200, 400, 403, 409, 422]) {
+      const denial = { ok: false, message: "explicit denial" };
+      assert.deepEqual(await call(async () => writeResponse(status, denial)),
+        { status: "ok", data: denial });
+    }
+    assert.deepEqual(await call(async () => writeResponse(401, { ok: false })), { status: "anonymous" });
+    assert.deepEqual(await call(async () => writeResponse(200, { ok: true })), { status: "ok", data: { ok: true } });
+  }
+});
