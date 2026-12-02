@@ -111,6 +111,85 @@ test("manifest GET only explicit null represents missing, malformed receipts nev
   }
 });
 
+
+test("manifest GET captures size once and never coerces malformed body receipts", async () => {
+  const encoded = JSON.stringify(manifest);
+  const bytes = new TextEncoder().encode(encoded).byteLength;
+  for (const size of [1024 * 1024 + 1, 1.5, NaN, Infinity, -1]) {
+    for (const cleanup of ["normal", "body", "cancel"]) {
+      let sizeReads = 0, textReads = 0, cancels = 0;
+      const object = {
+        get size() { return ++sizeReads === 1 ? size : bytes; },
+        text: async () => { textReads++; return encoded; },
+        body: { async cancel() { cancels++; } },
+      };
+      if (cleanup === "body") Object.defineProperty(object, "body", {
+        get() { throw new Error("synthetic body accessor"); },
+      });
+      if (cleanup === "cancel") Object.defineProperty(object.body, "cancel", {
+        get() { throw new Error("synthetic cancel accessor"); },
+      });
+      await assert.rejects(() => readVisibilityManifestObject({ async get() { return object; } }),
+        { message: "public_visibility_manifest_too_large" });
+      assert.equal(sizeReads, 1);
+      assert.equal(textReads, 0);
+      assert.equal(cancels, cleanup === "normal" ? 1 : 0);
+    }
+  }
+  let reads = 0;
+  const nativeLike = {
+    get size() { return ++reads === 1 ? bytes : 1024 * 1024 + 1; },
+    etag: "valid",
+    async text() { return encoded; },
+  };
+  assert.deepEqual(await readVisibilityManifestObject({ async get() { return nativeLike; } }),
+    { manifest, etag: "valid" });
+  assert.equal(reads, 1);
+  let coerced = 0;
+  const coercible = { toString() { coerced++; return encoded; } };
+  for (const size of [undefined, bytes]) {
+    for (const body of [undefined, null, false, 0, [], {}, new String(encoded), coercible]) {
+      await assert.rejects(() => readVisibilityManifestObject({ async get() {
+        return { size, etag: "valid", async text() { return body; } };
+      } }), { message: "public_visibility_manifest_malformed" });
+    }
+  }
+  assert.equal(coerced, 0);
+  // Preserve old structural doubles that omit or do not supply numeric
+  // metadata: they must still pass the actual UTF-8 body-size check.
+  for (const size of [undefined, "unknown"]) {
+    await assert.rejects(() => readVisibilityManifestObject({ async get() {
+      return { size, async text() { return "雪".repeat(350000); } };
+    } }), { message: "public_visibility_manifest_too_large" });
+  }
+});
+
+test("malformed GET during CAS conflict never reaches the mutator or changes the retry condition", async () => {
+  for (const initial of [null, "stale"]) {
+    for (const invalid of [undefined, false, 0, "", [], {}]) {
+      let reads = 0, mutations = 0;
+      const conditions = [];
+      // Empty object is a malformed text() receipt too; return a coercible
+      // object rather than rely on an unspecified missing-method TypeError.
+      const malformed = invalid && !Array.isArray(invalid) && typeof invalid === "object"
+        ? { etag: "latest", async text() { return { toString: () => JSON.stringify(manifest) }; } }
+        : invalid;
+      await assert.rejects(() => putVisibilityManifestWithCas({
+        async get() { reads++; return malformed; },
+        async put(_key, _body, options) {
+          conditions.push(options.onlyIf instanceof Headers ? options.onlyIf.get("if-none-match") : options.onlyIf);
+          return null;
+        },
+      }, manifest, initial, latest => { mutations++; return latest; }),
+      { message: "public_visibility_manifest_malformed" });
+      const expected = initial === null ? "*" : { etagMatches: initial };
+      assert.deepEqual(conditions, [expected, expected, expected]);
+      assert.equal(reads, 3);
+      assert.equal(mutations, 0);
+    }
+  }
+});
+
 test("conditional manifest PUT treats R2 null as a CAS failure", async () => {
   let calls = 0;
   const bucket = {
