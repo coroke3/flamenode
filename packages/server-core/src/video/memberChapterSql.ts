@@ -136,12 +136,14 @@ export function buildVideoManagedChapterSetGuardSql(
       throw new RangeError("video_managed_chapter_guard_invalid_snapshot");
     }
     ids.add(row.id);
-    return {
-      id: row.id, video_id: row.video_id, x_user_id: row.x_user_id,
-      chapter_time: row.chapter_time, chapter_label: row.chapter_label,
-      note: row.note, visibility: row.visibility,
-      created_at: row.created_at, updated_at: row.updated_at,
-    };
+    // Fixed internal tuple, not a public DTO. Keep this order in sync with
+    // the nine json_extract paths below. Avoid repeating field names for
+    // every chapter in the D1 bind; retain every value, including nulls.
+    return [
+      row.id, row.video_id, row.x_user_id,
+      row.chapter_time, row.chapter_label, row.note, row.visibility,
+      row.created_at, row.updated_at,
+    ] as const;
   });
   const chunks = chunkRowsByJsonByteSize(snapshot);
   const { source } = buildChunkValueUnion(chunks.length ? chunks : [[]]);
@@ -185,15 +187,15 @@ export function buildVideoManagedChapterSetGuardSql(
         SELECT 1 FROM (${source}) AS expected
         WHERE NOT EXISTS (
           SELECT 1 FROM video_chapters AS actual
-          WHERE actual.id = json_extract(expected.value, '$.id') COLLATE BINARY
-            AND actual.video_id IS json_extract(expected.value, '$.video_id') COLLATE BINARY
-            AND actual.x_user_id IS json_extract(expected.value, '$.x_user_id') COLLATE BINARY
-            AND actual.chapter_time IS json_extract(expected.value, '$.chapter_time')
-            AND actual.chapter_label IS json_extract(expected.value, '$.chapter_label') COLLATE BINARY
-            AND actual.note IS json_extract(expected.value, '$.note') COLLATE BINARY
-            AND actual.visibility IS json_extract(expected.value, '$.visibility') COLLATE BINARY
-            AND actual.created_at IS json_extract(expected.value, '$.created_at')
-            AND actual.updated_at IS json_extract(expected.value, '$.updated_at')
+          WHERE actual.id = json_extract(expected.value, '$[0]') COLLATE BINARY
+            AND actual.video_id IS json_extract(expected.value, '$[1]') COLLATE BINARY
+            AND actual.x_user_id IS json_extract(expected.value, '$[2]') COLLATE BINARY
+            AND actual.chapter_time IS json_extract(expected.value, '$[3]')
+            AND actual.chapter_label IS json_extract(expected.value, '$[4]') COLLATE BINARY
+            AND actual.note IS json_extract(expected.value, '$[5]') COLLATE BINARY
+            AND actual.visibility IS json_extract(expected.value, '$[6]') COLLATE BINARY
+            AND actual.created_at IS json_extract(expected.value, '$[7]')
+            AND actual.updated_at IS json_extract(expected.value, '$[8]')
         )
       )
       THEN 1

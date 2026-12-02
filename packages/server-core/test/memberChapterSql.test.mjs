@@ -244,3 +244,44 @@ test("MIG-0650 SA-085 candidate chapter guard keeps multiple bounded JSON binds 
     assert.throws(() => db.prepare(guard.sql).get(...guard.params), /malformed JSON|JSON path/i);
   } finally { db.close(); }
 });
+
+test("MIG-0650 SA-085 candidate CAS uses compact ordered tuples without losing any stored field", () => {
+  const db = database();
+  try {
+    const rows = [
+      chapter("owner:member:0", "v1", { x_user_id: null, chapter_time: 1.25,
+        chapter_label: "日本語😀", note: "quoted'\\\u0000tail", visibility: null,
+        created_at: 0, updated_at: 9007199254740991 }),
+      chapter("owner:legacy:1", "v1", { x_user_id: "other", chapter_time: 5e-324,
+        chapter_label: "", note: null, visibility: "private", created_at: -1, updated_at: 1 }),
+    ];
+    const guard = dialect.sqlToQuery(buildVideoManagedChapterSetGuardSql("v1", ["owner"], rows));
+    const expected = rows.map(row => [row.id, row.video_id, row.x_user_id, row.chapter_time,
+      row.chapter_label, row.note, row.visibility, row.created_at, row.updated_at]);
+    assert.deepEqual(JSON.parse(guard.params.at(-1)), expected);
+    assert.ok(new TextEncoder().encode(guard.params.at(-1)).length <
+      new TextEncoder().encode(JSON.stringify(rows)).length);
+    for (let i = 0; i < 9; i++) assert.ok(guard.sql.includes("json_extract(expected.value, '$[" + i + "]')"));
+    execute(db, buildVideoChapterBulkInsertSql(rows)[0]);
+    const run = () => db.prepare(guard.sql).get(...guard.params);
+    assert.equal(Object.values(run())[0], 1);
+    for (const mutation of [
+      "UPDATE video_chapters SET note = CAST(x'EDA080' AS TEXT) WHERE id = 'owner:member:0'",
+      "UPDATE video_chapters SET note = x'610062' WHERE id = 'owner:member:0'",
+      "UPDATE video_chapters SET updated_at = 1.25 WHERE id = 'owner:member:0'",
+      "UPDATE video_chapters SET chapter_time = 'not numeric' WHERE id = 'owner:member:0'",
+      "UPDATE video_chapters SET x_user_id = '' WHERE id = 'owner:member:0'",
+      "UPDATE video_chapters SET visibility = '' WHERE id = 'owner:member:0'",
+    ]) {
+      db.exec("BEGIN");
+      try {
+        db.exec(mutation);
+        assert.throws(run, /malformed JSON|JSON path/i);
+      } finally { db.exec("ROLLBACK"); }
+      assert.equal(Object.values(run())[0], 1);
+    }
+    const empty = dialect.sqlToQuery(buildVideoManagedChapterSetGuardSql("v1", [], []));
+    assert.deepEqual(JSON.parse(empty.params.at(-1)), []);
+    assert.equal(Object.values(db.prepare(empty.sql).get(...empty.params))[0], 1);
+  } finally { db.close(); }
+});
