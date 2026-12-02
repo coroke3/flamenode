@@ -109,17 +109,18 @@ export async function listSlots(
       seen.add(slot.id);
       rows.push(slot);
     }
-    // Reject incomplete snapshots: the unfiltered total and each status count
-    // describe the same collection as the paginated rows. A short final page
-    // must match that count exactly. At the 500-row cap, additional records
-    // are expected and intentionally omitted.
+    // Counts and rows are produced by the same SQL statement on every page.
+    // A short final page must match the first admitted count exactly. A full
+    // page that reaches that count is also terminal: requesting the next
+    // empty page adds no rows or completeness evidence for that snapshot.
+    // At the 500-row cap, additional records are intentionally omitted.
     const expectedMatches = filter === "all" ? first.total : (first.counts[filter] ?? 0);
     if (!Number.isSafeInteger(expectedMatches) || expectedMatches < 0 ||
         rows.length > expectedMatches ||
         (data.slots.length < PAGE_SIZE && rows.length !== expectedMatches)) {
       return { status: "unavailable" };
     }
-    if (data.slots.length < PAGE_SIZE) break;
+    if (rows.length === expectedMatches) break;
   }
   if (first === null) return { status: "unavailable" };
   return { status: "ok", data: { ...first, slots: rows, offset: 0, atLimit: rows.length === MAX_PAGES * PAGE_SIZE } };

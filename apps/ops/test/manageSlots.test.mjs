@@ -68,6 +68,40 @@ test("MIG-0722 U01: exactly 500 rows never requests an unsupported offset 500", 
   assert.ok(requests.every(({ path }) => !path.includes("offset=500")));
 });
 
+test("MIG-0722 U01: complete full pages stop without an extra empty-page GET", async () => {
+  for (const filter of ["all", "available", "reserved", "submitted"]) {
+    for (const count of [0, 1, 99, 100, 101, 199, 200, 201, 299, 300, 301,
+      399, 400, 401, 499, 500, 501]) {
+      const calls = [];
+      const bucket = filter === "all" ? "available" : filter;
+      const counts = filter === "all" ? { available: count }
+        : { [bucket]: count, legacy: 37 };
+      const total = Object.values(counts).reduce((sum, value) => sum + value, 0);
+      const expectedPages = Math.max(1, Math.min(5, Math.ceil(count / 100)));
+      const result = await listSlots("ev1", filter, async (path, init) => {
+        const offset = calls.length * 100;
+        calls.push(path);
+        assert.equal(path, "/api/manage/events/ev1/slots?status=" + filter + "&offset=" + offset);
+        assert.equal(init.method, "GET");
+        assert.equal(init.cache, "no-store");
+        assert.equal(init.credentials, "same-origin");
+        assert.ok(calls.length <= expectedPages, "unexpected empty-page GET");
+        return json(200, page(offset, Array.from(
+          { length: Math.min(100, Math.max(0, count - offset)) },
+          (_, i) => slot(offset + i, { status: bucket }),
+        ), { statusFilter: filter, total, counts }));
+      });
+      const label = filter + "/" + count;
+      assert.equal(result.status, "ok", label);
+      assert.equal(calls.length, expectedPages, label);
+      assert.equal(result.data.slots.length, Math.min(count, 500), label);
+      assert.equal(result.data.atLimit, count >= 500, label);
+      assert.deepEqual(result.data.counts, counts, label);
+      assert.equal(result.data.total, total, label);
+    }
+  }
+});
+
 test("MIG-0722 U01 T05: normalize invalid status to all, filter and encode event id", async () => {
   for (const [raw, expected] of [
     [null, "all"], ["", "all"], ["bad", "all"], ["constructor", "all"],
