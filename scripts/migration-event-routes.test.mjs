@@ -557,6 +557,27 @@ test("U03af slots model preserves reserved/submitted states and suppresses incom
   assert.equal(ready.statusBoard?.slotFormatLabel, "時間枠");
   assert.equal(ready.statusBoard?.parts.reduce((sum, part) => sum + part.total, 0), 4);
   assert.equal(ready.statusBoard?.parts.reduce((sum, part) => sum + (part.filled ?? 0), 0), 2);
+
+  // Non-contiguous CURRENT sort_order values must be used consistently by the
+  // grid and status board for timeless/count slots (not array position).
+  const sparseDetail = {
+    ...detail,
+    slots: detail.slots.map((slot, index) => ({
+      ...slot,
+      start_time: null,
+      sort_order: 10 + index * 10,
+    })),
+  };
+  const sparseLive = parseLiveSlots({
+    slots: sparseDetail.slots.map((slot) => ({ id: slot.id, status: "available" })),
+    truncated: false,
+  });
+  const sparse = buildEventSlotsModel(sparseDetail, NOW, "ready", sparseLive);
+  const sparseGridLabels = sparse.days.flatMap((day) => day.blocks)
+    .filter((block) => block.kind === "slot").map((block) => block.time);
+  assert.deepEqual(sparseGridLabels, ["#10", "#20", "#30", "#40"]);
+  assert.deepEqual(sparse.statusBoard?.slots.map((slot) => slot.time), sparseGridLabels);
+
   assert.equal(ready.entryBadge.label, "受付中");
   assert.equal(ready.statusLabel, "開始前");
   assert.equal(buildEventSlotsModel(detailOf("past-event-2020"), NOW, "ready", { slots: [], truncated: false }).entryBadge, null);
@@ -609,7 +630,7 @@ test("U03af SlotStatusBoard shows exact statuses and supports keyboard slot prev
     statusBoard: {
       ...model.statusBoard,
       slots: model.statusBoard.slots.map((slot) => slot.id === "s1"
-        ? { ...slot, displayName: null, reservedXId: "other-x", profileXUserId: "other-profile", ownedByViewer: false }
+        ? { ...slot, displayName: "別X名", reservedXId: "other-x", profileXUserId: "other-profile", ownedByViewer: false }
         : slot),
     },
   };

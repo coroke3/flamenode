@@ -2782,7 +2782,7 @@ test("U03af SlotStatusBoard preserves CURRENT account_other identity without gra
       display_name: "自分", reserved_x_id: "private-x", profile_x_user_id: "private-profile",
       group_key: "own-group" },
     { id: "other", is_owned_by_viewer: false, viewer_relation: "account_other",
-      display_name: null, reserved_x_id: "other-x", profile_x_user_id: "other-profile",
+      display_name: "別X名", reserved_x_id: "other-x", profile_x_user_id: "other-profile",
       group_key: null },
     { id: "none", is_owned_by_viewer: false, viewer_relation: "none",
       display_name: "漏えい名", reserved_x_id: "none-secret", profile_x_user_id: "none-profile",
@@ -2806,7 +2806,7 @@ test("U03af SlotStatusBoard preserves CURRENT account_other identity without gra
   assert.equal(merged.slots[0].ownedByViewer, true);
 
   // CURRENT RH-014 explicitly reveals the same-account alternate-X holder.
-  assert.equal(merged.slots[1].displayName, null);
+  assert.equal(merged.slots[1].displayName, "別X名");
   assert.equal(merged.slots[1].reservedXId, "other-x");
   assert.equal(merged.slots[1].profileXUserId, "other-profile");
   assert.equal(merged.slots[1].groupKey, null);

@@ -161,12 +161,9 @@ function SlotStatusBoard({
     ? board.slots.filter((slot) => slot.groupKey === selected.groupKey)
     : [];
   const groupIndex = selected ? groupSlots.findIndex((slot) => slot.id === selected.id) : -1;
-  // account_other may expose an X ID without a display name, as in CURRENT RH-014.
-  // The adapter has already restricted these fields to revealable viewer relations.
-  const canShowIdentity = Boolean(
-    selected?.displayName?.trim() || selected?.reservedXId?.trim() ||
-    selected?.profileXUserId?.trim() || selected?.ownedByViewer === true,
-  );
+  // Match CURRENT SlotStatusBoard: show identity when a display name is present
+  // or the slot is owned by this viewer; an X ID alone does not reveal the row.
+  const canShowIdentity = Boolean(selected?.displayName?.trim()) || selected?.ownedByViewer === true;
   const ratio = stats && stats.total > 0 ? stats.ratio : null;
   const eyebrow = manuallySelected ? "選択中の枠" : selected?.status === "open" ? "次の空き枠" : "枠の詳細";
   return (

@@ -72,7 +72,9 @@ export function buildEventSlotsModel(
     for (const row of part.rows) {
       counter += 1;
       day.ids.push(row.id);
-      const time = row.start_time != null ? formatUnix(row.start_time, { timeOnly: true }) : `#${counter}`;
+      // CURRENT SlotGrid uses slot_label ?? #sort_order. The public snapshot
+      // does not carry slot_label yet, so keep the known sort-order fallback.
+      const time = row.start_time != null ? formatUnix(row.start_time, { timeOnly: true }) : `#${row.sort_order ?? counter}`;
       const liveRow = liveById?.get(row.id);
       const state = phase === "loading" ? "pending" : !liveRow ? "unknown"
         : liveRow.status === "available" ? "open" : liveRow.status;
