@@ -67,6 +67,8 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
     }
   }
   const inverse = (value: number) => value === 1 ? 0 as const : 1 as const;
+  const headingStyle = { fontSize: 13, fontWeight: 700, marginBottom: 8 };
+  const helpStyle = { fontSize: 12, color: "var(--text-muted)" };
   return <div className="fn-public-container fn-page">
     <header className="fn-page-head">
       <a href={"/admin/users/" + encodeURIComponent(user.id)}>ユーザー詳細へ</a>
@@ -81,10 +83,10 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
       {error ? <p role="alert" className="fn-text-danger">{error}</p> : null}
       {success ? <p role="status">{success}</p> : null}
       <section>
-        <h2>ロール</h2>
+        <h2 style={headingStyle}>ロール</h2>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           {(["user", "moderator", "admin"] as const).map((role) =>
-            <button key={role} type="button" disabled={busy}
+            <button key={role} type="button" disabled={busy} aria-pressed={user.role === role}
               className={"fn-btn fn-btn-sm " + (user.role === role ? "fn-btn-primary" : "fn-btn-ghost")}
               onClick={() => { void run(() => writes.setRole(user.id, role), "ロールを " + role + " に変更しました。"); }}>
               {role}
@@ -92,8 +94,8 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
         </div>
       </section>
       <section>
-        <h2>BAN 状態</h2>
-        <p>現在: {user.is_banned === 1 ? "BAN 中" : "通常"}</p>
+        <h2 style={headingStyle}>BAN 状態</h2>
+        <p style={helpStyle}>現在: {user.is_banned === 1 ? "BAN 中" : "通常"}</p>
         {user.is_banned === 1 ?
           <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy}
             onClick={() => { void run(() => writes.setBanned(user.id, 0), "BAN を解除しました。"); }}>
@@ -112,9 +114,10 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
           </div>}
       </section>
       <section>
-        <h2>開催権限</h2>
-        <p>ON のユーザーは将来のイベント作成権限候補として扱います。開催申請フローは作成しません。</p>
-        <button type="button" className="fn-btn fn-btn-sm" disabled={busy}
+        <h2 style={headingStyle}>開催権限</h2>
+        <p style={helpStyle}>ON のユーザーは将来のイベント作成権限候補として扱います。開催申請フローは作成しません。</p>
+        <button type="button" className={"fn-btn fn-btn-sm " + (user.can_create_events === 1 ? "fn-btn-primary" : "fn-btn-ghost")}
+          disabled={busy} aria-pressed={user.can_create_events === 1}
           onClick={() => { void run(
             () => writes.setCanCreateEvents(user.id, inverse(user.can_create_events)),
             "開催権限を更新しました。"); }}>
@@ -122,8 +125,9 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
         </button>
       </section>
       <section>
-        <h2>通知</h2>
-        <button type="button" className="fn-btn fn-btn-sm" disabled={busy}
+        <h2 style={headingStyle}>通知</h2>
+        <button type="button" className={"fn-btn fn-btn-sm " + (user.is_notification_enabled === 1 ? "fn-btn-primary" : "fn-btn-ghost")}
+          disabled={busy} aria-pressed={user.is_notification_enabled === 1}
           onClick={() => { void run(
             () => writes.setNotifications(user.id, inverse(user.is_notification_enabled)),
             "通知設定を更新しました。"); }}>
@@ -131,10 +135,10 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
         </button>
       </section>
       <section>
-        <h2>連携 X ID のアイコン再計算</h2>
-        <p>各 X ID について、最新の対象作品アイコンから再設定します。</p>
+        <h2 style={headingStyle}>連携 X ID のアイコン再計算</h2>
+        <p style={helpStyle}>各 X ID について、同 creator_x_user_id の最新作品の icon_url から `x_users.icon_url` を再設定します。</p>
         {truncated ? <p role="alert">連携 X ID が取得上限を超えています。一覧には一部のみ表示されます。</p> : null}
-        {xUserIds.length === 0 ? <p className="fn-muted">連携済 X ID がありません。</p> :
+        {xUserIds.length === 0 ? <p className="fn-muted fn-text-sm" style={{ marginTop: 6 }}>連携済 X ID がありません。</p> :
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
             {xUserIds.map((id) =>
               <button key={id} type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy}

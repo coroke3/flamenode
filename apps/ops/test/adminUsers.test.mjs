@@ -359,6 +359,36 @@ test("MIG-0731 U02b BAN confirmation is bound to unchanged reason and current us
   assert.doesNotMatch(markup, /role="alertdialog"/);
 });
 
+test("MIG-0731 U04: CURRENT edit controls expose selected role and toggle state", () => {
+  const roleNames = ["user", "moderator", "admin"];
+  for (const role of roleNames) {
+    for (const canCreate of [0, 1]) {
+      for (const notifications of [0, 1]) {
+        const html = renderToStaticMarkup(React.createElement(AdminUserEditContent, {
+          data: { user: { id: "u1", name: "Tester", role, is_banned: 0,
+            can_create_events: canCreate, is_notification_enabled: notifications },
+            xUserIds: [], truncated: false },
+          onSaved() {}, onAccessRevoked() {},
+        }));
+        const buttons = [...html.matchAll(/<button\b([^>]*)>([^<]*)<\/button>/g)];
+        const check = (label, selected) => {
+          const matches = buttons.filter(([, , text]) => text === label);
+          assert.equal(matches.length, 1, label);
+          const attrs = matches[0][1];
+          assert.ok(attrs.includes('aria-pressed="' + selected + '"'), label);
+          assert.ok(attrs.includes('class="fn-btn fn-btn-sm fn-btn-' + (selected ? "primary" : "ghost") + '"'), label);
+        };
+        for (const r of roleNames) check(r, role === r);
+        check("開催権限" + (canCreate ? "ON" : "OFF"), canCreate === 1);
+        check("通知" + (notifications ? "ON" : "OFF"), notifications === 1);
+        assert.match(html, /同 creator_x_user_id の最新作品の icon_url から/);
+        assert.match(html, /x_users\.icon_url/);
+        assert.match(html, /連携済 X ID がありません。/);
+      }
+    }
+  }
+});
+
 test("MIG-0731 U02b: admin mutations use a synchronous single-flight guard", () => {
   const lock = { current: false };
   assert.equal(acquireAdminUserWriteLock(lock), true);
