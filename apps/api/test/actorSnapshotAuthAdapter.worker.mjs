@@ -520,6 +520,18 @@ async function probeCostGuardExpiryBlob(db) {
     ["malformed bytes", "X'00FF80'", "blob", 3],
     ["large numeric bytes", "CAST(replace(hex(zeroblob(4097)),'0','9') AS BLOB)", "blob", 8194],
     ["large zero BLOB", "zeroblob(180000)", "blob", 180000],
+    // Raw NUL in the expiry field was not covered by the three other settings
+    // decoder probes. Use SQL literals so binding cannot hide the stored bytes.
+    ["NUL future prefix", "CAST(X'313736303030303030310078' AS TEXT)", "text", 12],
+    ["NUL expired prefix", "CAST(X'313736303030303030300078' AS TEXT)", "text", 12],
+    ["NUL Infinity prefix", "CAST(X'496E66696E6974790078' AS TEXT)", "text", 10],
+    ["NUL empty prefix", "CAST(X'0078' AS TEXT)", "text", 2],
+    ["NUL trailing future", "CAST(X'3137363030303030303100' AS TEXT)", "text", 11],
+    ["NUL large future prefix", "CAST(X'3137363030303030303100' || replace(hex(zeroblob(4097)),'0','9') AS TEXT)", "text", 8205],
+    ["NUL large first", "CAST(X'00' || replace(hex(zeroblob(4097)),'0','9') AS TEXT)", "text", 8195],
+    ["NUL large padding prefix", "CAST('1760000001' || replace(hex(zeroblob(4097)),'0',' ') || char(0) || 'x' AS TEXT)", "text", 8206],
+    ["NUL boundary 8192", "CAST(replace(hex(zeroblob(4095)),'0',' ') || '1' || char(0) || 'x' AS TEXT)", "text", 8193],
+    ["NUL boundary 8193", "CAST(replace(hex(zeroblob(4095)),'0',' ') || '01' || char(0) || 'x' AS TEXT)", "text", 8194],
   ];
   // Evaluate all of these decision contexts using each actually returned expiry
   // value; the contexts themselves are synthetic evaluator inputs, not extra
@@ -537,7 +549,7 @@ async function probeCostGuardExpiryBlob(db) {
   ];
   function describe(value) {
     if (value === null) return {kind:"null",size:0};
-    if (typeof value === "string") return {kind:"string",size:new TextEncoder().encode(value).byteLength,marker:value==="!"};
+    if (typeof value === "string") return {kind:"string",size:new TextEncoder().encode(value).byteLength,marker:value==="!", ...(value.includes("\u0000") ? {containsNul:true} : {})};
     if (Array.isArray(value)) return {kind:"array",size:value.length};
     if (ArrayBuffer.isView(value)) return {kind:value.constructor.name,size:value.byteLength};
     return {kind:typeof value,size:null};
@@ -589,7 +601,7 @@ async function probeCostGuardExpiryBlob(db) {
       await run(db,"UPDATE system_settings SET operation_mode='maintenance',disabled_features_json=NULL,cost_guard_exception_features_json=?,cost_guard_exception_until="+literal+" WHERE id='default'",[allow]);
       const checkSql="SELECT typeof(cost_guard_exception_until) AS kind,length(CAST(cost_guard_exception_until AS BLOB)) AS bytes,CASE WHEN cost_guard_exception_until IS ("+literal+") THEN 1 ELSE 0 END AS exact FROM system_settings WHERE id='default'";
       const before=await one(db,checkSql);
-      if (!before||before.kind!==storage||before.exact!==1||(storage==="blob"&&before.bytes!==bytes)) throw new Error("COSTGUARD_EXPIRY_STORAGE:"+label);
+      if (!before||before.kind!==storage||before.exact!==1||((storage==="blob"||storage==="text")&&before.bytes!==bytes)) throw new Error("COSTGUARD_EXPIRY_STORAGE:"+label);
       const legacy=await observe("legacy",rawRead);
       const joined=await observe("joined",joinedRead);
       const standalone=await observe("standalone",loadCostGuardSettingsRow);

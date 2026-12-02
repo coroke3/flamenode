@@ -96,11 +96,19 @@ END`;
 // bytes stringify with a comma and cannot be a JS numeric string; use the
 // same nonnumeric marker without transferring the BLOB. Empty and one-byte
 // arrays can coerce to numbers, so preserve those values exactly.
-// Keep raw NUL-containing TEXT unchanged. This bounds valid no-NUL decimal
-// receipts, not all legacy storage values or the complete admission row.
+// For oversized TEXT with an early raw NUL, preserve the exact byte prefix
+// including that NUL; later bytes cannot affect Number on a full decoder (NaN)
+// or a prefix-only decoder. Do not drop the NUL itself or change the prefix.
+// A first NUL beyond the 8192-byte budget still uses the original receipt.
+// This is not a complete legacy-row or provider/CPU bound.
 export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
   WHEN typeof(s."cost_guard_exception_until") = 'blob'
     AND length(s."cost_guard_exception_until") > 1 THEN '!'
+  WHEN typeof(s."cost_guard_exception_until") = 'text'
+    AND length(CAST(s."cost_guard_exception_until" AS BLOB)) > 8192
+    AND instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00') BETWEEN 1 AND 8192
+  THEN CAST(substr(CAST(s."cost_guard_exception_until" AS BLOB), 1,
+    instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00')) AS TEXT)
   WHEN typeof(s."cost_guard_exception_until") = 'text'
     AND length(CAST(s."cost_guard_exception_until" AS BLOB)) > 8192
     AND instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00') = 0

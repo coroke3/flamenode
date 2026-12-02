@@ -521,6 +521,24 @@ test("MIG-0689: long expiry text outside the numeric grammar is compacted withou
       assert.equal(result.compact > threshold, result.legacy > threshold);
     }
   }
+  // Compare stored bytes independently of node:sqlite's TEXT decoder,
+  // which can truncate at NUL. Keep the NUL in the bounded receipt.
+  const nulQuery = app.sqlite.prepare(
+    'SELECT hex(CAST((' + COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL +
+    ') AS BLOB)) AS compact_hex, s.cost_guard_exception_until AS legacy, ' +
+    COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL + ' AS compact FROM (SELECT CAST(? AS TEXT) AS cost_guard_exception_until) s');
+  for (const prefix of ["", "1760000001", "Infinity", "0xff", "-0",
+    " ".repeat(8190) + "1", " ".repeat(8191) + "1"]) {
+    for (const suffix of ["", "9".repeat(8193)]) {
+      const raw = Buffer.from(prefix + "\0" + suffix);
+      const result = nulQuery.get(raw);
+      const expected = raw.length > 8192 && Buffer.byteLength(prefix) < 8192
+        ? Buffer.from(prefix + "\0") : raw;
+      assert.equal(result.compact_hex, expected.toString("hex").toUpperCase());
+      assert.ok(Object.is(Number(result.compact), Number(result.legacy)));
+      assert.ok(Object.is(Number(expected.toString("utf8")), Number(raw.toString("utf8"))));
+    }
+  }
   for (const [raw, expected] of [
     ["0".repeat(8191) + "1", "0".repeat(8191) + "1"],
     ["0".repeat(8192) + "1", "1"],

@@ -233,7 +233,9 @@ test("U04AR/U04AS/U04AT/U04AU: actual Auth.js adapter, Discord-link and Hono Act
     }
     console.log("MIG_0689_COSTGUARD_NUL_WORKERD", JSON.stringify(body.costGuardNul));
     const expiryLabels = ["null","expired integer","future integer","empty BLOB","zero byte","one byte","255 byte",
-      "ASCII decimal","ASCII exponent","ASCII Infinity","ASCII future","ASCII radix","malformed bytes","large numeric bytes","large zero BLOB"];
+      "ASCII decimal","ASCII exponent","ASCII Infinity","ASCII future","ASCII radix","malformed bytes","large numeric bytes","large zero BLOB",
+      "NUL future prefix","NUL expired prefix","NUL Infinity prefix","NUL empty prefix","NUL trailing future",
+      "NUL large future prefix","NUL large first","NUL large padding prefix","NUL boundary 8192","NUL boundary 8193"];
     const expiry = body.costGuardExpiryBlob;
     assert.deepEqual(expiry.map(row=>row.label),expiryLabels);
     for (const row of expiry) {
@@ -254,10 +256,33 @@ test("U04AR/U04AS/U04AT/U04AU: actual Auth.js adapter, Discord-link and Hono Act
             : {kind:"array",size:row.bytes},row.label);
         }
         assert.equal(row.runtimeMarker,row.multi?true:null,row.label);
-      } else {
+      } else if (row.storage!=="text") {
         for (const obs of row.observations.slice(1)) {
           assert.deepEqual(obs.decoded,row.observations[0].decoded,row.label);
         }
+      }
+      if (row.storage==="text") {
+        // Full-NUL and prefix-only provider decoders have different Number
+        // semantics. The candidate preserves each decoder's own decision.
+        const decoded=row.observations[0].decoded;
+        const prefixSizes={"NUL future prefix":10,"NUL expired prefix":10,"NUL Infinity prefix":8,
+          "NUL empty prefix":0,"NUL trailing future":10,"NUL large future prefix":10,
+          "NUL large first":0,"NUL large padding prefix":8204,"NUL boundary 8192":8191,"NUL boundary 8193":8192};
+        const full=decoded.containsNul===true;
+        assert.deepEqual(decoded,full
+          ? {kind:"string",size:row.bytes,marker:false,containsNul:true}
+          : {kind:"string",size:prefixSizes[row.label],marker:false},row.label);
+        const prefixSize=prefixSizes[row.label];
+        const compactSize=row.bytes>8192 && prefixSize<8192 ? prefixSize+1 : row.bytes;
+        for (const obs of row.observations.slice(1)) {
+          assert.deepEqual(obs.decoded,full
+            ? {kind:"string",size:compactSize,marker:false,containsNul:true}
+            : {kind:"string",size:prefixSize,marker:false},row.label);
+        }
+        const prefixAllows=["NUL future prefix","NUL Infinity prefix","NUL trailing future",
+          "NUL large future prefix","NUL large padding prefix"].includes(row.label);
+        assert.deepEqual(row.observations[0].decisions[4],
+          ["maintenance match @epoch", !full&&prefixAllows?null:"maintenance_mode"],row.label);
       }
       if (["null","expired integer","future integer"].includes(row.label)) {
         const expected=row.label==="future integer"?null:"maintenance_mode";
