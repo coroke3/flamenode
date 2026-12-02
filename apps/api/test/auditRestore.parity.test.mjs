@@ -918,10 +918,9 @@ test("T03 #730 real Hono preserves known builder rejection without data mutation
   ).get().n, 0, "no member writes are issued");
 });
 
-// Shared-core capability messages for unregistered tables include the raw
-// database-sourced table name. This HTTP-specific privacy safeguard must
-// operate after the genuine admin/session/CostGuard chain; the underlying
-// audit persistence is still owned by shared-core PR #679 / Issue #730.
+// The older shared-core capability message embedded the stored table name.
+// Merged #679 redacts it before persistence; require both HTTP and persisted
+// diagnostics to be safe after the genuine admin/session/CostGuard chain.
 test("T03 #730 unregistered audit table cannot echo stored canary over authenticated HTTP", async () => {
   const ctx = setup({ useRealSessionMiddleware: true });
   seedRestorableAnnouncement(ctx.sqlite);
@@ -947,6 +946,22 @@ test("T03 #730 unregistered audit table cannot echo stored canary over authentic
   ).get().n, 1);
   assert.equal(changes(ctx.sqlite).row.title, "Current Title",
     "unsupported targets cannot change the real source row");
+  const failed = ctx.sqlite.prepare(
+    "SELECT id, error_message FROM audit_restore_runs WHERE audit_log_id = 'audit-1' AND status = 'failed'",
+  ).get();
+  const unavailable = ctx.sqlite.prepare(
+    "SELECT restore_unavailable_reason_code, restore_unavailable_message FROM audit_logs WHERE id = 'audit-1'",
+  ).get();
+  assert.equal(failed.id, dto.restore_run_id);
+  assert.deepEqual(JSON.parse(failed.error_message), {
+    code: "adapter_missing", message: "復元アダプターが見つかりません。",
+  });
+  assert.deepEqual({ ...unavailable }, {
+    restore_unavailable_reason_code: "adapter_missing",
+    restore_unavailable_message: "復元アダプターが見つかりません。",
+  });
+  assert.equal(failed.error_message.includes(privateCanary), false);
+  assert.equal(unavailable.restore_unavailable_message.includes(privateCanary), false);
 });
 
 // SA-010 is an already mounted read-only preflight, unlike the gated SA-011
@@ -1880,8 +1895,8 @@ test("T04 video restore queues rebuilds for both old and new event/creator IDs",
       "SELECT target_type, target_id FROM static_rebuild_queue WHERE status = 'pending'",
     ).all();
     const keys = new Set(queued.map((row) => row.target_type + ":" + row.target_id));
-    // The parent remains strict even while the shared-core owner works on
-    // the missing after-snapshot queue targets.
+    // #679 is now integrated: both before/after targets are required in
+    // the very same atomic restore batch. Do not mask regressions as TODO.
     assert.ok(keys.has("video:vid-restore"), "video regeneration is queued");
     for (const id of ["ev-old"]) {
       assert.ok(keys.has("event_base:" + id), "old event base must rebuild");
@@ -1903,13 +1918,9 @@ test("T04 video restore queues rebuilds for both old and new event/creator IDs",
       "event_base:ev-new", "event_release:ev-new", "user:creator-new",
     ];
     const missing = requiredNewTargets.filter((key) => !keys.has(key));
-    await t.test("PR #679 restored-target queue fanout must include all new IDs", (subtest) => {
-      if (missing.length > 0) {
-        subtest.todo("PR #679 STOP: missing " + missing.join(", ") +
-          " after successful audited restore; invalidation alone cannot rebuild them");
-        return;
-      }
-      assert.deepEqual(missing, []);
+    await t.test("PR #679 restored-target queue fanout must include all new IDs", () => {
+      assert.deepEqual(missing, [],
+        "both restored-target queues must be durable in the atomic batch, not just invalidated");
     });
   } finally {
     if (previous === undefined) delete globalThis.caches;
@@ -1940,7 +1951,7 @@ test("T04 video restore fails closed when enforced visibility R2 bucket is unava
 
 // #730: a privileged Hono caller must never receive arbitrary SQL/Drizzle
 // exception text. The real secure-cookie session and SQLite rollback are used;
-// the shared-core owner still has to repair CURRENT and internal audit/log paths.
+// merged #679 now also makes failed-run persistence a strict regression gate.
 test("T03 #730 authenticated restore masks SQL params and provider metadata on D1 failure", async (t) => {
   const ctx = setup({ useRealSessionMiddleware: true });
   seedRestorableAnnouncement(ctx.sqlite);
@@ -1997,21 +2008,18 @@ test("T03 #730 authenticated restore masks SQL params and provider metadata on D
       "SELECT COUNT(*) AS n FROM audit_restore_runs WHERE status='failed'",
     ).get().n, 1, "failed-run record still persists separately");
 
-    // A separate TODO subtest tracks the shared-core persistence blocker.
-    // Do not mark the parent HTTP redaction test TODO: otherwise a future
-    // regression in its strict HTTP/rollback assertions could be overlooked.
-    await t.test("#730 failed-run persistence has no SQL/provider canary", (subtest) => {
+    // #679 now sanitizes the shared failure before persistence. Fail the
+    // required test if this property regresses; no conditional TODO waiver.
+    await t.test("#730 failed-run persistence has no SQL/provider canary", () => {
       const stored = ctx.sqlite.prepare(
         "SELECT error_message FROM audit_restore_runs WHERE status='failed' LIMIT 1",
       ).get()?.error_message;
       assert.equal(typeof stored, "string", "failed-run error is recorded for audit");
       const leaked = [marker, privateUrl, "Failed query", "params:"]
         .some((sensitive) => stored.includes(sensitive));
-      if (leaked) {
-        subtest.todo("#730 shared-core failed-run stores raw SQL details; owner #679 must fix");
-      } else {
-        assert.equal(leaked, false, "failed-run error_message must be data-minimized");
-      }
+      assert.equal(leaked, false, "failed-run error_message must be data-minimized");
+      assert.equal(JSON.parse(stored).code, "mutation_failed",
+        "failed-run keeps the fixed reason code without provider details");
     });
     assert.equal(logged.join("\n").includes(marker), false,
       "the Hono error path must not log the canary");
