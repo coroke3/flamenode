@@ -36,6 +36,11 @@ export function youtubePlaylistHref(playlistId: string): string | null {
   return encoded === null ? null : "https://www.youtube.com/playlist?list=" + encoded;
 }
 
+/** The Hono playlist routes emit application/json, with optional parameters. */
+function isPlaylistJsonReceipt(response: Response): boolean {
+  return response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() === "application/json";
+}
+
 export async function readManagePlaylist(
   fetchFn: OpsFetch,
   eventId: string,
@@ -43,11 +48,13 @@ export async function readManagePlaylist(
   onIdentityCheck?: (matches: boolean) => void,
 ): Promise<OpsResult<ManagePlaylistResponse>> {
   const path = playlistApiPath(eventId);
-  if (path === null) return { status: "unavailable" };
+  if (path === null || signal?.aborted) return { status: "unavailable" };
   // Only the requested private playlist endpoint may supply its receipt.
   const result = await getJson<unknown>(async (path, init) => {
     const response = await fetchFn(path, { ...init, redirect: "error" });
-    if (response.redirected) throw new Error("playlist_read_redirected");
+    if (response.redirected || (response.status === 200 && !isPlaylistJsonReceipt(response))) {
+      throw new Error("playlist_read_receipt_invalid");
+    }
     return response;
   }, path, signal);
   if (result.status !== "ok") return result;
@@ -74,7 +81,7 @@ async function sendPlaylistWrite(
   signal?: AbortSignal,
 ): Promise<PlaylistMutationResult> {
   const path = playlistApiPath(eventId);
-  if (path === null) return { status: "unavailable" };
+  if (path === null || signal?.aborted) return { status: "unavailable" };
   try {
     const response = await fetchFn(path + suffix, {
       method,
@@ -95,6 +102,7 @@ async function sendPlaylistWrite(
     // Do not infer success from a non-200 receipt or parse unknown outcomes (e.g. 408/5xx).
     const explicitDenial = response.status === 400 || response.status === 409 || response.status === 413;
     if (response.status !== 200 && !explicitDenial) return { status: "unavailable" };
+    if (!isPlaylistJsonReceipt(response)) return { status: "unavailable" };
     const payload: unknown = await response.json();
     if (signal?.aborted) return { status: "unavailable" };
     const parsed = method === "PUT"

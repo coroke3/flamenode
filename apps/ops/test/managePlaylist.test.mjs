@@ -535,3 +535,61 @@ test("MIG-0725 U01: confirmed receipt requires a fresh GET before any new write"
     }
   }
 });
+
+
+test("MIG-0725 U01: JSON media is required for playlist DTO receipts; auth statuses remain authoritative", async () => {
+  const form = new FormData();
+  const invalidMedia = [null, "", "text/plain", "text/html", "application/jsonp", "application/problem+json", "application/json, text/html"];
+  const validMedia = ["application/json", "Application/JSON; charset=UTF-8", "application/json ; charset=utf-8"];
+  for (const [method, invoke, payload] of [
+    ["GET", fetchFn => readManagePlaylist(fetchFn, "a/b"), fixture],
+    ["PUT", fetchFn => saveManagePlaylist(fetchFn, "a/b", form), { ok: true, saved: true }],
+    ["POST", fetchFn => queueManagePlaylist(fetchFn, "a/b"), { ok: true, queued: true }],
+  ]) {
+    for (const media of invalidMedia) {
+      let reads = 0;
+      const result = await invoke(async () => ({
+        status: 200, redirected: false, headers: new Headers(media === null ? {} : { "content-type": media }),
+        json: async () => { reads++; return payload; },
+      }));
+      assert.deepEqual(result, { status: "unavailable" }, String(media));
+      assert.equal(reads, 0);
+    }
+    for (const media of validMedia) {
+      const result = await invoke(async () => new Response(JSON.stringify(payload), {
+        status: 200, headers: { "content-type": media },
+      }));
+      assert.equal(result.status, method === "GET" ? "ok" : "success");
+    }
+    for (const [status, expected] of [[401, "anonymous"], [403, "forbidden"], [404, "notFound"]]) {
+      const result = await invoke(async () => new Response("not json", { status, headers: { "content-type": "text/html" } }));
+      assert.equal(result.status, expected);
+    }
+    if (method !== "GET") {
+      for (const status of [400, 409, 413]) {
+        for (const media of invalidMedia) {
+          let reads = 0;
+          assert.deepEqual(await invoke(async () => ({
+            status, redirected: false, headers: new Headers(media === null ? {} : { "content-type": media }),
+            json: async () => { reads++; return { ok: false, message: "untrusted" }; },
+          })), { status: "unavailable" });
+          assert.equal(reads, 0);
+        }
+        assert.deepEqual(await invoke(async () => response(status, { ok: false, message: "denied" })), { status: "error", message: "denied" });
+      }
+    }
+  }
+});
+
+test("MIG-0725 U01: already-aborted playlist operations never invoke transport", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  let calls = 0;
+  const fetchFn = async () => { calls++; return response(200, fixture); };
+  const checks = [];
+  assert.deepEqual(await readManagePlaylist(fetchFn, "a/b", controller.signal, value => checks.push(value)), { status: "unavailable" });
+  assert.deepEqual(await saveManagePlaylist(fetchFn, "a/b", new FormData(), controller.signal), { status: "unavailable" });
+  assert.deepEqual(await queueManagePlaylist(fetchFn, "a/b", controller.signal), { status: "unavailable" });
+  assert.equal(calls, 0);
+  assert.deepEqual(checks, []);
+});
