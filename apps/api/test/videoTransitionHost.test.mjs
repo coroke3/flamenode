@@ -456,7 +456,7 @@ test("MIG-0603: manifest receipt metadata is captured once and failed text relea
       if (outcome === "success") {
         assert.deepEqual(await op, { manifest, etag: "first" });
       } else {
-        await assert.rejects(op, { message: outcome === "object" ? "public_visibility_manifest_malformed" : "text_failure" });
+        await assert.rejects(op, { message: outcome === "object" ? "public_visibility_manifest_malformed" : "public_visibility_manifest_read_failed" });
       }
       assert.equal(etags, 1);
       assert.equal(sizes, 1);
@@ -480,4 +480,88 @@ test("MIG-0603: invalid explicit match ETags fail before any provider call", asy
   }
   assert.equal(puts, 0);
   assert.equal(gets, 0);
+});
+
+test("MIG-0603: manifest boundary redacts provider diagnostics and preserves known CAS errors", async () => {
+  const manifest = { schema_version: 1, revision: 1, generated_at: 1, entities: [] };
+  const text = JSON.stringify(manifest);
+  const makeFailure = (kind) => {
+    if (kind === "primitive") return "PRIVATE_PROVIDER_VALUE";
+    if (kind === "message_getter") return Object.defineProperty(new Error(), "message", {
+      get() { throw Error("PRIVATE_MESSAGE_ACCESSOR"); },
+    });
+    if (kind === "prototype") return new Proxy(new Error(), {
+      getPrototypeOf() { throw Error("PRIVATE_PROTOTYPE"); },
+    });
+    const error = new Error(kind === "known" ? "public_visibility_fence_token_mismatch"
+      : kind === "prefix" ? "public_visibility_fence_token_mismatch PRIVATE_SUFFIX" : "PRIVATE_PROVIDER_VALUE",
+      { cause: Error("PRIVATE_CAUSE") });
+    Object.defineProperty(error, "name", { get() { throw Error("PRIVATE_NAME_ACCESSOR"); } });
+    return error;
+  };
+  for (const kind of ["primitive", "message_getter", "prototype", "known", "prefix", "ordinary"]) {
+    for (const where of ["binding_read", "binding_write", "guard", "get", "etag", "size", "text", "put", "ack", "options", "conflict_get", "mutator"]) {
+      let gets = 0, puts = 0, cancels = 0, mutations = 0;
+      const error = makeFailure(kind);
+      const fail = () => { throw error; };
+      const bucket = {
+        async get() {
+          gets++;
+          if (where === "get" || where === "conflict_get") fail();
+          const object = { etag: "present", size: Buffer.byteLength(text),
+            body: { cancel() { cancels++; return Promise.resolve(); } },
+            text: async () => where === "text" ? fail() : text };
+          if (where === "etag" || where === "size") Object.defineProperty(object, where, { get: fail });
+          return object;
+        },
+        async put() {
+          puts++;
+          if (where === "put") fail();
+          if (where === "ack") return Object.defineProperty({}, "etag", { get: fail });
+          return null;
+        },
+      };
+      const env = { BUCKET: bucket };
+      if (where.startsWith("binding")) Object.defineProperty(env, "BUCKET", { get: fail });
+      if (where === "guard") {
+        delete env.BUCKET;
+        Object.defineProperty(env, "PUBLIC_VISIBILITY_GUARD_MODE", { get: fail });
+      }
+      const host = createVideoVisibilityTransitionHost({ env });
+      const options = { ifMatchEtag: null, mutateOnConflict: () => { mutations++; fail(); } };
+      if (where === "options") Object.defineProperty(options, "ifMatchEtag", { get: fail });
+      const reading = ["binding_read", "guard", "get", "etag", "size", "text"].includes(where);
+      const expected = kind === "known" ? "public_visibility_fence_token_mismatch"
+        : reading ? "public_visibility_manifest_read_failed" : "public_visibility_manifest_put_failed";
+      await assert.rejects(reading ? host.manifest.read() : host.manifest.write(manifest, options), failure => {
+        assert.equal(failure.constructor, Error);
+        assert.equal(failure.name, "Error");
+        assert.equal(failure.message, expected);
+        assert.equal(failure.cause, undefined);
+        assert.equal(failure === error, false);
+        assert.doesNotMatch(failure.stack, /PRIVATE_/);
+        return true;
+      });
+      assert.equal(puts, reading || where === "binding_write" || where === "options" ? 0 : 3);
+      assert.equal(gets, ["get", "etag", "size", "text"].includes(where) ? 1
+        : ["conflict_get", "mutator"].includes(where) ? 3 : 0);
+      assert.equal(cancels, ["etag", "size", "text"].includes(where) ? 1 : 0);
+      assert.equal(mutations, where === "mutator" ? 3 : 0);
+    }
+  }
+
+  const saved = console.warn;
+  try {
+    console.warn = () => { throw Error("PRIVATE_TELEMETRY"); };
+    const observe = createVideoVisibilityTransitionHost({
+      env: { PUBLIC_VISIBILITY_GUARD_MODE: "observe" },
+    });
+    const snapshot = await observe.manifest.read();
+    assert.equal(snapshot.etag, null);
+    assert.deepEqual(snapshot.manifest.entities, []);
+    const enforce = createVideoVisibilityTransitionHost({
+      env: { PUBLIC_VISIBILITY_GUARD_MODE: "enforce" },
+    });
+    await assert.rejects(enforce.manifest.read(), { message: "public_visibility_manifest_bucket_missing" });
+  } finally { console.warn = saved; }
 });

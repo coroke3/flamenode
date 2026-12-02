@@ -87,67 +87,97 @@ function videoManifestReadPort(bucket: VisibilityManifestBucket): Pick<Visibilit
   };
 }
 
+// Keep the same fixed R2 error boundary as the audit-restore host. A
+// provider-supplied Error.name/message/cause must never reach compensation
+// diagnostics; exact known domain codes remain useful to the caller.
+const SAFE_VIDEO_MANIFEST_ERROR_CODES = new Set([
+  "public_visibility_manifest_bucket_missing",
+  "public_visibility_manifest_too_large",
+  "public_visibility_manifest_malformed",
+  "public_visibility_manifest_precondition_failed",
+  "public_visibility_fence_token_mismatch",
+]);
+
+function safeVideoManifestError(error: unknown, fallback: string): Error {
+  let message: string | null = null;
+  try {
+    const raw = error instanceof Error ? error.message : null;
+    if (typeof raw === "string") message = raw;
+  } catch { /* untrusted provider accessor */ }
+  return new Error(message && SAFE_VIDEO_MANIFEST_ERROR_CODES.has(message) ? message : fallback);
+}
+
 function createManifestHost(env: AppEnv["Bindings"]): VisibilityManifestHost {
   return {
     async read() {
-      const bucket = env.BUCKET;
-      if (!bucket) {
-        const mode = resolvePublicVisibilityGuardMode(env.PUBLIC_VISIBILITY_GUARD_MODE);
-        if (mode === "enforce") {
-          throw new Error("public_visibility_manifest_bucket_missing");
+      try {
+        const bucket = env.BUCKET;
+        if (!bucket) {
+          const mode = resolvePublicVisibilityGuardMode(env.PUBLIC_VISIBILITY_GUARD_MODE);
+          if (mode === "enforce") {
+            throw new Error("public_visibility_manifest_bucket_missing");
+          }
+          if (mode === "observe") {
+            try {
+              console.warn(JSON.stringify({
+                service: "public-visibility-guard",
+                mode,
+                result: "manifest_bucket_missing",
+              }));
+            } catch { /* telemetry must not change observe-mode behavior */ }
+          }
+          return {
+            manifest: emptyPublicVisibilityBlockedEntitiesManifest(Math.floor(Date.now() / 1000)),
+            etag: null,
+          };
         }
-        if (mode === "observe") {
-          console.warn(JSON.stringify({
-            service: "public-visibility-guard",
-            mode,
-            result: "manifest_bucket_missing",
-          }));
-        }
-        return {
-          manifest: emptyPublicVisibilityBlockedEntitiesManifest(Math.floor(Date.now() / 1000)),
-          etag: null,
-        };
+        return await readVisibilityManifestObject(videoManifestReadPort(bucket as unknown as VisibilityManifestBucket));
+      } catch (error) {
+        throw safeVideoManifestError(error, "public_visibility_manifest_read_failed");
       }
-      return readVisibilityManifestObject(videoManifestReadPort(bucket as unknown as VisibilityManifestBucket));
     },
     async write(manifest, options) {
-      const bucket = env.BUCKET;
-      if (!bucket) throw new Error("public_visibility_manifest_bucket_missing");
-      // Match CURRENT: an explicitly present undefined is create-if-absent,
-      // not an unconditional overwrite of another writer's R2 fence.
-      const hasConditionalOption =
-        options != null && Object.prototype.hasOwnProperty.call(options, "ifMatchEtag");
-      const ifMatchEtag = hasConditionalOption ? options?.ifMatchEtag ?? null : undefined;
-      // Older shared-core versions treat a falsy ETag as unconditional PUT.
-      // Validate the explicit condition before handing it to either version.
-      if (ifMatchEtag != null &&
-          (typeof ifMatchEtag !== "string" || ifMatchEtag.trim().length === 0)) {
-        throw new Error("public_visibility_manifest_precondition_failed");
-      }
-      const manifestBucket = bucket as unknown as VisibilityManifestBucket;
-      await putVisibilityManifestWithCas(
-        {
-          ...videoManifestReadPort(manifestBucket),
-          put: async (key, body, putOptions) => {
-            const receipt = await manifestBucket.put(key, body, putOptions);
-            // A native R2 conditional conflict resolves to null. Only a
-            // positively acknowledged R2Object with a usable ETag establishes
-            // a successful fence write; malformed receipts are not conflicts.
-            if (receipt === null) return null;
-            if (typeof receipt !== "object" || Array.isArray(receipt)) {
-              throw new Error("public_visibility_manifest_put_failed");
-            }
-            const etag = (receipt as { etag?: unknown }).etag;
-            if (typeof etag !== "string" || etag.trim().length === 0) {
-              throw new Error("public_visibility_manifest_put_failed");
-            }
-            return receipt;
+      try {
+        const bucket = env.BUCKET;
+        if (!bucket) throw new Error("public_visibility_manifest_bucket_missing");
+        // Match CURRENT: an explicitly present undefined is create-if-absent,
+        // not an unconditional overwrite of another writer's R2 fence.
+        const hasConditionalOption =
+          options != null && Object.prototype.hasOwnProperty.call(options, "ifMatchEtag");
+        const ifMatchEtag = hasConditionalOption ? options?.ifMatchEtag ?? null : undefined;
+        // Older shared-core versions treat a falsy ETag as unconditional PUT.
+        // Validate the explicit condition before handing it to either version.
+        if (ifMatchEtag != null &&
+            (typeof ifMatchEtag !== "string" || ifMatchEtag.trim().length === 0)) {
+          throw new Error("public_visibility_manifest_precondition_failed");
+        }
+        const manifestBucket = bucket as unknown as VisibilityManifestBucket;
+        await putVisibilityManifestWithCas(
+          {
+            ...videoManifestReadPort(manifestBucket),
+            put: async (key, body, putOptions) => {
+              const receipt = await manifestBucket.put(key, body, putOptions);
+              // A native R2 conditional conflict resolves to null. Only a
+              // positively acknowledged R2Object with a usable ETag establishes
+              // a successful fence write; malformed receipts are not conflicts.
+              if (receipt === null) return null;
+              if (typeof receipt !== "object" || Array.isArray(receipt)) {
+                throw new Error("public_visibility_manifest_put_failed");
+              }
+              const etag = (receipt as { etag?: unknown }).etag;
+              if (typeof etag !== "string" || etag.trim().length === 0) {
+                throw new Error("public_visibility_manifest_put_failed");
+              }
+              return receipt;
+            },
           },
-        },
-        manifest,
-        ifMatchEtag,
-        options?.mutateOnConflict,
-      );
+          manifest,
+          ifMatchEtag,
+          options?.mutateOnConflict,
+        );
+      } catch (error) {
+        throw safeVideoManifestError(error, "public_visibility_manifest_put_failed");
+      }
     },
   };
 }

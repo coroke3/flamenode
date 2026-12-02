@@ -570,13 +570,16 @@ test("Hono R2 compensation confirmation requires a real ETag and no blocked vide
   assert.equal(await host.confirmCompensation("video-one"), true,
     "a persisted R2 snapshot without the target block certifies cleanup");
   mode = "etag-missing";
-  assert.equal(await host.confirmCompensation("video-one"), false,
-    "missing ETag cannot certify a persisted post-compensation manifest");
+  await assert.rejects(host.confirmCompensation("video-one"), {
+    message: "public_visibility_manifest_precondition_failed",
+  }, "malformed existing-object ETag must fail closed");
   mode = "missing";
   assert.equal(await host.confirmCompensation("video-one"), false,
     "missing R2 manifest is not evidence of a confirmed rollback");
   mode = "error";
-  await assert.rejects(host.confirmCompensation("video-one"), /manifest GET failed/,
+  await assert.rejects(host.confirmCompensation("video-one"), {
+    message: "public_visibility_manifest_read_failed",
+  },
     "R2 readback outage must reach shared executor's fail-closed path");
 });
 
