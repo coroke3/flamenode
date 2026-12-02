@@ -554,7 +554,11 @@ export function aggregate(samples, { runtimeClass, resolutionMs, noiseMs = 0 }) 
       maxD1Statements: statements.max,
       maxD1StatementsCoverage: statements.coverage,
       ...returnedRowEvidence(rows),
-      d1PerQueryRowsBySample: rows.map((r) => r.d1PerQueryRows ?? null),
+      // Detach ordered scalar counts from the raw observations. Otherwise a
+      // same-total in-place edit would change both sides of the export check.
+      // slice preserves sparse diagnostic vectors (unlike spread).
+      d1PerQueryRowsBySample: rows.map((r) => Array.isArray(r.d1PerQueryRows)
+        ? r.d1PerQueryRows.slice() : r.d1PerQueryRows ?? null),
     };
   }
   // ZERO_1102 §3 judges every warm request path, including RH-013's named

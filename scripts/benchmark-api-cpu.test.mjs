@@ -6256,6 +6256,10 @@ test("MIG-0639: JSON report checks original D1 row totals, coverage and ordered 
       r => { delete r.agg.kinds[kind].d1PerQueryRowsBySample[0]; },
       r => { r.samples[0] = { ...r.samples[0], d1RowsReturned: 5 }; },
       r => { r.samples[0] = { ...r.samples[0], d1PerQueryRows: [3, 1] }; },
+      r => { r.samples[0].d1PerQueryRows.reverse(); },
+      r => { r.agg.kinds[kind].d1PerQueryRowsBySample[0].reverse(); },
+      r => { r.samples[0].d1PerQueryRows.splice(0, 2, 2, 2); },
+      r => { r.agg.kinds[kind].d1PerQueryRowsBySample[0].splice(0, 2, 0, 4); },
     ]) {
       const r = valid();
       corrupt(r);
@@ -6273,6 +6277,29 @@ test("MIG-0639: JSON report checks original D1 row totals, coverage and ordered 
     ]) {
       const r = make([sample(values)]);
       assert.doesNotThrow(() => createBenchmarkJsonReport({}, [r]), kind);
+    }
+    // Missing and invalid vector entries retain their exact diagnostic
+    // shape, while the aggregate and observation arrays are independent.
+    for (const vector of [[1, 3], [4, NaN], [4, ,], [4, undefined], []]) {
+      const detached = make([sample({ d1RowsReturned: 4, d1PerQueryRows: vector })]);
+      const snapshot = detached.agg.kinds[kind].d1PerQueryRowsBySample[0];
+      assert.equal(snapshot === vector, false, kind);
+      assert.equal(snapshot.length, vector.length, kind);
+      for (let i = 0; i < vector.length; i++) {
+        assert.equal(Object.hasOwn(snapshot, i), Object.hasOwn(vector, i), kind);
+        assert.equal(Object.is(snapshot[i], vector[i]), true, kind);
+      }
+      assert.doesNotThrow(() => createBenchmarkJsonReport({}, [detached]), kind);
+    }
+    for (const corrupt of [
+      r => { r.samples[0].d1PerQueryRows.reverse(); },
+      r => { r.agg.kinds[kind].d1PerQueryRowsBySample[0].reverse(); },
+    ]) {
+      for (const vector of [[4, NaN], [4, ,], [4, undefined]]) {
+        const result = make([sample({ d1RowsReturned: 4, d1PerQueryRows: vector })]);
+        corrupt(result);
+        assert.throws(() => createBenchmarkJsonReport({}, [result]), /aggregate D1 row receipts differ/, kind);
+      }
     }
     const invalid = make([sample({ d1RowsReturned: 4, d1PerQueryRows: [4, NaN] })]);
     invalid.agg.kinds[kind].d1PerQueryRowsBySample[0] = [4, null];
