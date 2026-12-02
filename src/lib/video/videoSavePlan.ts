@@ -3,8 +3,6 @@ import { and, eq } from "drizzle-orm";
 import { videos, videoEvents } from "@/lib/db/schema";
 import type { DB } from "@/lib/db/client";
 import { buildVideoUpdatePayload, type VideoUpdatePayload } from "@flamenode/server-core/video/updatePayload";
-export { buildVideoUpdatePayload };
-export type { VideoUpdatePayload };
 import { buildReplaceVideoSoftwarePlan } from "@/lib/db/software";
 import type { CanEditVideoPrivilegeMode } from "@/lib/auth/ownership";
 import type { GeneralEditableFieldKey } from "@/lib/video/generalEditPermissions";
@@ -51,6 +49,9 @@ import {
   buildVideoAuditSnapshot,
   type VideoAuditSnapshot,
 } from "@/lib/video/videoSavePlanCore";
+
+export { buildVideoUpdatePayload };
+export type { VideoUpdatePayload };
 
 export interface VideoSavePlan {
   videoId: string;

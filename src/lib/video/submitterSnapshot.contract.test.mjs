@@ -6,6 +6,7 @@ import path from "node:path";
 
 const root = fileURLToPath(new URL("../../..", import.meta.url));
 const read = (rel) => readFileSync(path.join(root, rel), "utf8");
+const updatePayload = read("packages/server-core/src/video/updatePayload.ts");
 
 test("ensureSubmissionXUser は削除され作品保存から呼ばれない", () => {
   assert.equal(existsSync(path.join(root, "src/lib/video/ensureSubmissionXUser.ts")), false);
@@ -27,6 +28,10 @@ test("ensureSubmissionXUser は削除され作品保存から呼ばれない", (
       assert.match(rowBuilder, /creator_profile_text:\s*data\.profile_text\s*\?\?\s*null/);
       assert.match(rowBuilder, /creator_other_social_links:\s*creatorOtherSocialLinks/);
       assert.doesNotMatch(rowBuilder, /buildSubmissionXUserPlan|ensureSubmissionXUser/);
+    } else if (file === "src/lib/video/videoSavePlan.ts") {
+      assert.match(source, /buildVideoUpdatePayload/);
+      assert.match(updatePayload, /creator_profile_text/);
+      assert.match(updatePayload, /creator_other_social_links/);
     } else {
       assert.match(source, /creator_profile_text/);
       assert.match(source, /creator_other_social_links/);

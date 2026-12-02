@@ -8,6 +8,7 @@ const create = read("../actions/video/createFreeVideo.ts");
 const submit = read("../actions/video/submitSlotVideo.ts");
 const updateVideoAction = read("../actions/video/updateVideo.ts");
 const update = read("./videoSavePlan.ts");
+  const updatePayload = read("../../../packages/server-core/src/video/updatePayload.ts");
 const adminMembers = read("../actions/video/adminMembers.ts");
 const helperSources = [
   read("./syncVideoEvents.ts"),
@@ -151,8 +152,8 @@ test("作品保存は x_users プロフィール更新 plan を呼ばない", ()
     assert.doesNotMatch(source, /buildSubmissionXUserPlan/);
     assert.doesNotMatch(source, /ensureSubmissionXUser/);
   }
-  assert.match(update, /creator_profile_text/);
-  assert.match(update, /creator_other_social_links/);
+  assert.match(updatePayload, /creator_profile_text/);
+  assert.match(updatePayload, /creator_other_social_links/);
 });
 
 test("メンバー更新は users_index を enqueue する", () => {
