@@ -498,6 +498,54 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("#924 first identity rejects ambiguous or mismatched receipts before the final D1 statement", async () => {
+    const path = "/videos/av-pending-1/members";
+    const alterations = [
+      rows => rows.filter(row => row.k !== 0),
+      rows => [...rows, rows.find(row => row.k === 0)],
+      rows => rows.map(row => row.k === 0 ? { ...row, id: "other-video" } : row),
+      rows => [...rows, { k: 1, id: rows.find(row => row.k === 1).id }],
+      rows => rows.map(row => row.k === 1 ? { ...row, id: 123 } : row),
+      rows => [...rows, { k: 99, id: "" }],
+      rows => [...rows, { k: 2, id: "" }],
+      rows => [...rows, { k: 3, id: "" }],
+      rows => [rows.find(row => row.k === 0), { k: 2, id: "not-sentinel" }],
+      rows => [rows.find(row => row.k === 0), { k: 3, id: "not-sentinel" }],
+      rows => [rows.find(row => row.k === 0), { k: 3, id: "" }, { k: 3, id: "" }],
+      rows => [rows.find(row => row.k === 0), ...Array.from({ length: 101 }, (_, i) => ({ k: 1, id: "member-" + i }))],
+    ];
+    for (const alter of alterations) {
+      const baseD1 = createD1(sqlite);
+      let firstReads = 0;
+      const d1 = {
+        ...baseD1,
+        prepare(sql) {
+          const stmt = baseD1.prepare(sql);
+          return { ...stmt, bind(...args) {
+            const bound = stmt.bind(...args);
+            return { ...bound, async all() {
+              const result = await bound.all();
+              if (!sql.includes("identityBudget AS MATERIALIZED")) return result;
+              firstReads++;
+              assert.equal(result.results.filter(row => row.k === 0).length, 1);
+              assert.ok(result.results.some(row => row.k === 1));
+              return { ...result, results: alter(result.results) };
+            }};
+          }};
+        },
+      };
+      const result = await call(path, "tok-root", { d1 });
+      assert.equal(firstReads, 1);
+      assert.equal(result.status, 503);
+      assert.deepEqual(result.body, { error: "unavailable" });
+      assert.equal(result.headers.get("cache-control"), "private, no-store");
+      assert.equal(result.stats.statements, 2);
+      assert.equal(result.stats.writes, 0);
+      assert.equal(result.stats.batches, 0);
+    }
+    assert.equal((await call(path, "tok-root")).status, 200);
+  });
+
   test("#924 final snapshot receipt rejects incomplete or malformed projections", async () => {
     const path = "/videos/av-pending-1/members";
     const alterations = [
@@ -505,6 +553,10 @@ if (runUnderRootTsx(import.meta.url)) {
       rows => [...rows, rows.find(row => row.k === 5)],
       rows => rows.filter(row => row.k !== 2),
       rows => rows.filter(row => row.k !== 0),
+      rows => rows.map(row => row.k === 0 ? { ...row, id: "other-video" } : row),
+      rows => rows.map(row => row.k === 1 ? { ...row, is_public_member: 0 } : row),
+      rows => rows.map(row => row.k === 1 ? { ...row, is_public_member: "1" } : row),
+      rows => [...rows.map(row => row.k === 5 ? { ...row, order_index: row.order_index + 1 } : row), rows.find(row => row.k === 1)],
       rows => rows.map(row => row.k === 5 ? { ...row, order_index: String(row.order_index) } : row),
       rows => rows.map(row => row.k === 5 ? { ...row, order_index: null } : row),
       rows => rows.map(row => row.k === 5 ? { ...row, order_index: row.order_index + 1 } : row),
@@ -1301,6 +1353,21 @@ if (runUnderRootTsx(import.meta.url)) {
         [{ time: "0:11", label: "Decoded NUL chapter", note: "decoded" }],
         [{ time: "0:21", label: "Decoded invalid chapter", note: "decoded" }],
       ]);
+      // A distinct raw primary key can decode to the existing NUL member's
+      // ID. Do not share the same chapter array across two editable rows.
+      insertRawMember.run(Buffer.from(decodedNul), videoId, "Colliding decoded member", 2);
+      const rawKeys = sqlite.prepare(
+        "SELECT hex(CAST(id AS BLOB)) AS raw, id FROM video_members WHERE video_id = ? ORDER BY order_index, id",
+      ).all(videoId);
+      assert.equal(new Set(rawKeys.map(row => row.raw)).size, 3);
+      assert.deepEqual(rawKeys.map(row => row.id), [decodedNul, decodedInvalid, decodedNul]);
+      const ambiguous = await call(path, "tok-root", { d1: createD1(sqlite) });
+      assert.equal(ambiguous.status, 503);
+      assert.deepEqual(ambiguous.body, { error: "unavailable" });
+      assert.equal(ambiguous.headers.get("cache-control"), "private, no-store");
+      assert.equal(ambiguous.stats.statements, 2, "collision rejected before final snapshot");
+      assert.equal(ambiguous.stats.writes, 0);
+      assert.equal(ambiguous.stats.batches, 0);
     } finally {
       sqlite.exec("ROLLBACK TO member_decoded_ids; RELEASE member_decoded_ids");
     }

@@ -182,10 +182,40 @@ function finalSqlForMemberIds(groupChunkCounts: readonly number[]): string {
   ].join("\n");
 }
 function memberIds(rows: readonly IdentityRow[]): string[] {
-  return rows.filter(row => row.k === 1).map(row => {
-    if (typeof row.id !== "string") throw new Error("member_id_invalid");
-    return row.id;
-  });
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (row.k !== 1) continue;
+    if (typeof row.id !== "string" || seen.has(row.id)) {
+      // Distinct raw SQLite keys can decode to the same string. A Map keyed
+      // by that receipt would attach the same chapter list to both members.
+      // Never offer an ambiguous replacement snapshot to the editor.
+      throw new Error("member_id_invalid");
+    }
+    seen.add(row.id);
+    ids.push(row.id);
+  }
+  return ids;
+}
+
+// A complete first receipt has the requested video and either an ordered
+// inventory or exactly one SQL-generated sentinel, never a mixed projection.
+function classifyFirstIdentity(rows: readonly IdentityRow[], videoId: string): "missing" | "overflow" | "complete" {
+  if (rows.length === 0) return "missing";
+  const videos = rows.filter(row => row.k === 0);
+  if (videos.length !== 1 || videos[0]?.id !== videoId ||
+      rows.some(row => row.k !== 0 && row.k !== 1 && row.k !== 2 && row.k !== 3)) {
+    throw new Error("member_identity_receipt_invalid");
+  }
+  const sentinels = rows.filter(row => row.k === 2 || row.k === 3);
+  if (sentinels.length > 0) {
+    if (rows.length !== 2 || sentinels.length !== 1 || sentinels[0]?.id !== "") {
+      throw new Error("member_identity_receipt_invalid");
+    }
+    return sentinels[0].k === 3 ? "missing" : "overflow";
+  }
+  if (rows.length > MAX_VIDEO_MEMBERS + 1) throw new Error("member_identity_receipt_invalid");
+  return "complete";
 }
 
 // D1 applies its 2,000,000-byte string limit to json_each input as well as bound values.
@@ -521,13 +551,11 @@ export const adminVideoMembersRoutes = new Hono<AppEnv>().get("/:id/members", as
   const videoId = c.req.param("id");
   const db = c.env.DB;
   const { results: first } = await db.prepare(firstSql).bind(videoId).all<IdentityRow>();
-  if (!first.some(row => row.k === 0)) return c.json({ error: "Not Found" }, 404);
-  if (first.some(row => row.k === 3) || first.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) {
-    return c.json({ error: "Not Found" }, 404);
-  }
+  const firstState = classifyFirstIdentity(first, videoId);
+  if (firstState === "missing") return c.json({ error: "Not Found" }, 404);
   // The compact sentinel is returned instead of the member IDs when the first
   // D1 response could exceed the bounded aggregate identity receipt.
-  if (first.some(row => row.k === 2)) throw new Error("member_ids_too_large");
+  if (firstState === "overflow") throw new Error("member_ids_too_large");
   const ids = memberIds(first);
   const idsJsonGroups = memberIdsJsonGroups(ids);
   const finalSql = finalSqlForMemberIds(idsJsonGroups.map((group) => group.length));
@@ -537,6 +565,9 @@ export const adminVideoMembersRoutes = new Hono<AppEnv>().get("/:id/members", as
   if (state === "overflow") throw new Error("member_snapshot_wire_budget_exceeded");
   if (final.filter(row => row.k === 1).length > MAX_VIDEO_MEMBERS) return c.json({ error: "Not Found" }, 404);
   const video = final.find(row => row.k === 0)!;
+  if (video.id !== videoId || final.some(row => row.k === 1 && row.is_public_member !== 1)) {
+    throw new Error("member_snapshot_identity_invalid");
+  }
   const finalIds = memberIds(final);
   if (ids.length !== finalIds.length || ids.some((id,i) => id !== finalIds[i])) {
     throw new Error("member_snapshot_changed");
