@@ -10,6 +10,7 @@ import {
   createStrictD1TraceReplay, createStrictD1TraceRecorder,
   createStrictJobInputRecorder, createStrictJobInputReplay,
   captureStrictScoreDiagnostic, replayStrictScoreDiagnostic, scoreDiagnosticJobSource,
+  auditCleanupDiagnosticJobSource, captureStrictAuditCleanupDiagnostic, replayStrictAuditCleanupDiagnostic,
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource, backgroundCampaignReceipt,
@@ -2569,4 +2570,51 @@ test("MIG-0610: legacy reports cannot be relabeled as complete execution evidenc
       assert.equal(backgroundCampaignReceipt(report), "INVALID");
     }
   }
+});
+
+
+test("MIG-0610 T00b2: audit cleanup pinned source admits exact nine-operation capture/replay", {skip:process.platform!=="linux"}, async () => {
+  const original = read("workers/cleanup/index.ts");
+  const job = auditCleanupDiagnosticJobSource(original,REPO);
+  assert.equal(job.sql.length,9);
+  assert.throws(()=>auditCleanupDiagnosticJobSource(original+"\n",REPO),/source drift/);
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"fn-bg-cleanup-diagnostic-"));
+  try {
+    const filename=path.join(dir,"cleanup.ts");
+    fs.writeFileSync(filename,job.source);
+    const {auditCleanupDiagnosticJob:invoke}=await import(pathToFileURL(filename).href);
+    for(const kind of ["normal","limit","invalid"]) {
+      const changes=kind==="normal"?[1,1,1,1,2,1,2,1]:Array(8).fill(kind==="limit"?500:0);
+      let calls=0;
+      const provider={
+        prepare(sql) {
+          return {
+            first:async()=>{assert.equal(sql,job.sql[calls++]);return {audit_compact_after_days:kind==="invalid"?-5:30};},
+            bind(...binds){return {run:async()=>{assert.equal(sql,job.sql[calls]);assert.ok(binds.length>=2);return {success:true,meta:{changes:changes[calls++-1]}};}};},
+          };
+        },
+        batch(){throw Error("unexpected batch");},exec(){throw Error("unexpected exec");},
+      };
+      const spec={kind,nowMs:FIXED_TIME,sql:job.sql,invoke};
+      const capture=await captureStrictAuditCleanupDiagnostic({...spec,db:provider});
+      assert.equal(calls,9);
+      assert.equal(capture.result.d1_changes,kind==="normal"?10:kind==="limit"?4000:0);
+      assert.deepEqual(await replayStrictAuditCleanupDiagnostic({...spec,capture}),capture.result);
+      assert.equal(calls,9,"replay cannot touch provider");
+      for(const mutate of [
+        x=>{x.trace.pop();},x=>{x.trace[0].result.audit_compact_after_days=15;},
+        x=>{x.trace[1].request.sql+=" ";},x=>{x.trace[1].request.binds[0][1]++;},
+        x=>{x.trace[1].result.meta.changes++;},x=>{[x.inputs[0],x.inputs[1]]=[x.inputs[1],x.inputs[0]];},
+        x=>{x.inputs[2].value++;},x=>{x.result.retry_count=1;},
+      ]) {
+        const bad=structuredClone(capture);mutate(bad);
+        await assert.rejects(()=>replayStrictAuditCleanupDiagnostic({...spec,capture:bad}));
+      }
+      assert.equal(calls,9);
+      await assert.rejects(()=>replayStrictAuditCleanupDiagnostic({...spec,capture,invoke:async(env,ctx,inputs)=>{
+        try{ctx.waitUntil(Promise.resolve());}catch{}
+        return invoke(env,ctx,inputs);
+      }}),/effect invalidated/);
+    }
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });

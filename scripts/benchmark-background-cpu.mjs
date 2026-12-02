@@ -1186,6 +1186,120 @@ export async function replayStrictScoreDiagnostic({ capture, kind, nowMs, expect
   }
 }
 
+// Restricted second T00b2 candidate: pinned cleanup source, nine serial D1
+// operations and explicit time/UUID. Not connected to --run or CPU acceptance.
+const AUDIT_CLEANUP_SOURCE_BLOB = "1a78b34678e38bc0a3c365e4a5065e3f401df339";
+const AUDIT_CLEANUP_DIAGNOSTIC_UUID = "00000000-0000-4000-8000-000000000609";
+export function auditCleanupDiagnosticJobSource(source, rootDir = ROOT) {
+  if (typeof source !== "string") throw Error("missing audit cleanup source");
+  const bytes = Buffer.from(source, "utf8");
+  const blob = createHash("sha1").update("blob " + bytes.length + "\0").update(bytes).digest("hex");
+  if (blob !== AUDIT_CLEANUP_SOURCE_BLOB) throw Error("audit cleanup source drift");
+  const boundary = source.indexOf("export interface Env {");
+  if (boundary < 0) throw Error("audit cleanup source boundary drift");
+  const imports = source.slice(0, boundary), body = source.slice(boundary);
+  if (body.split("Date.now()").length !== 5 || body.split("crypto.randomUUID()").length !== 2)
+    throw Error("audit cleanup logical input drift");
+  const sql = [...body.matchAll(/\.prepare\(\s*\x60([^\x60]+)\x60/g)].map(match => match[1]);
+  if (sql.length !== 9 || !sql[0].startsWith("SELECT audit_compact_after_days") ||
+      sql.slice(1).some(query => !/^(DELETE|UPDATE) /.test(query)))
+    throw Error("audit cleanup SQL inventory drift");
+  const resolved = imports.replace(/from "(\.\.?\/[^"]+)"/g, (_match, rel) =>
+    "from " + JSON.stringify(path.resolve(rootDir, "workers/cleanup", rel).replaceAll("\\", "/")));
+  return { sql, source: resolved + "\nexport async function auditCleanupDiagnosticJob(env, _ctx, inputs) {\n" +
+    body.replace(/^export /gm, "").replaceAll("Date.now()", "inputs.now()")
+      .replaceAll("crypto.randomUUID()", "inputs.randomUUID()") +
+    "\nreturn runCleanupWithRetry(env);\n}\n" };
+}
+function auditCleanupDiagnosticContract(kind, nowMs, sql) {
+  if (!["normal", "limit", "invalid"].includes(kind) || nowMs !== FIXED_TIME ||
+      !Array.isArray(sql) || sql.length !== 9 || Reflect.ownKeys(sql).length !== 10 ||
+      sql.some(query => typeof query !== "string" || !query))
+    throw Error("invalid audit cleanup diagnostic identity");
+  const now = Math.floor(nowMs / 1000), cap = 500;
+  const changes = kind === "normal" ? [1,1,1,1,2,1,2,1] :
+    Array(8).fill(kind === "limit" ? cap : 0);
+  const params = [[], [now-14*86400,cap], [now-30*86400,cap], [now,cap],
+    [now,now-15*60,cap], [now-30*86400,cap], [now,cap], [now,cap], [now-30*86400,cap]];
+  return {
+    inputs: [{kind:"now",value:nowMs},{kind:"randomUUID",value:AUDIT_CLEANUP_DIAGNOSTIC_UUID},{kind:"now",value:nowMs}],
+    requests: sql.map((query,i) => ({op:i===0?"first":"run",sql:query,binds:params[i].map(value=>["num",value]),args:[]})),
+    setting: kind === "invalid" ? -5 : 30,
+    changes,
+    result: {processed:1,failed:0,d1_changes:changes.reduce((sum,n)=>sum+n,0),retry_count:0,external_api_calls:0,quota_stopped:false},
+  };
+}
+function assertAuditCleanupDiagnosticResult(actual, expected) {
+  measureD1TracePart(actual);
+  if (!actual || ![Object.prototype,null].includes(Object.getPrototypeOf(actual)) ||
+      Reflect.ownKeys(actual).length !== Object.keys(expected).length ||
+      Object.keys(expected).some(key => !Object.is(d1TraceOwnValue(actual,key),expected[key])))
+    throw Error("audit cleanup diagnostic output mismatch");
+}
+function assertAuditCleanupDiagnosticCapture(capture, kind, nowMs, sql) {
+  const contract = auditCleanupDiagnosticContract(kind, nowMs, sql);
+  measureD1TracePart(capture,D1_TRACE_TOTAL_BUDGET);
+  if (!capture || ![Object.prototype,null].includes(Object.getPrototypeOf(capture)) ||
+      Reflect.ownKeys(capture).length !== 5 || d1TraceOwnValue(capture,"kind") !== kind ||
+      d1TraceOwnValue(capture,"nowMs") !== nowMs)
+    throw Error("audit cleanup diagnostic capture identity mismatch");
+  assertAuditCleanupDiagnosticResult(d1TraceOwnValue(capture,"result"),contract.result);
+  const inputs = d1TraceOwnValue(capture,"inputs"), trace = d1TraceOwnValue(capture,"trace");
+  const inputReplay = createStrictJobInputReplay(inputs);
+  if (inputs.length !== contract.inputs.length ||
+      contract.inputs.some(entry => !Object.is(inputReplay.inputs[entry.kind](),entry.value)))
+    throw Error("audit cleanup diagnostic input mismatch");
+  inputReplay.seal();
+  validateD1TraceInput(trace,D1_TRACE_SETTLEMENT_MODE);
+  if (trace.length !== contract.requests.length) throw Error("audit cleanup diagnostic D1 count mismatch");
+  for (let i=0;i<trace.length;i++) {
+    const entry=trace[i], request=d1TraceOwnValue(entry,"request"), result=d1TraceOwnValue(entry,"result");
+    if (JSON.stringify(request) !== JSON.stringify(contract.requests[i]))
+      throw Error("audit cleanup diagnostic D1 request mismatch");
+    validateD1TraceResult(request,result);
+    if (i===0) {
+      if (!result || Reflect.ownKeys(result).length !== 1 ||
+          d1TraceOwnValue(result,"audit_compact_after_days") !== contract.setting)
+        throw Error("audit cleanup diagnostic setting mismatch");
+    } else if (d1TraceOwnValue(d1TraceOwnValue(result,"meta"),"changes") !== contract.changes[i-1]) {
+      throw Error("audit cleanup diagnostic per-statement changes mismatch");
+    }
+  }
+}
+export async function captureStrictAuditCleanupDiagnostic({db,kind,nowMs,sql,invoke}) {
+  const contract = auditCleanupDiagnosticContract(kind,nowMs,sql);
+  if (typeof invoke !== "function") throw Error("missing audit cleanup invocation");
+  const d1 = createStrictD1TraceRecorder(db);
+  const inputs = createStrictJobInputRecorder({now:()=>nowMs,randomUUID:()=>AUDIT_CLEANUP_DIAGNOSTIC_UUID,
+    random:()=>{throw Error("unsupported audit cleanup input");}});
+  const scope = strictScoreScope(d1.db);
+  try {
+    const result = await invoke(scope.env,scope.ctx,inputs.inputs);
+    scope.assertClean();
+    assertAuditCleanupDiagnosticResult(result,contract.result);
+    const capture = {kind,nowMs,result:structuredClone(result),trace:d1.seal(),inputs:inputs.seal()};
+    assertAuditCleanupDiagnosticCapture(capture,kind,nowMs,sql);
+    d1.assertSealed(); inputs.assertSealed(); scope.assertClean();
+    return capture;
+  } catch(error) {d1.abort();inputs.abort();throw error;}
+}
+export async function replayStrictAuditCleanupDiagnostic({capture,kind,nowMs,sql,invoke}) {
+  const contract = auditCleanupDiagnosticContract(kind,nowMs,sql);
+  if (typeof invoke !== "function") throw Error("missing audit cleanup invocation");
+  assertAuditCleanupDiagnosticCapture(capture,kind,nowMs,sql);
+  const receipt = structuredClone(capture);
+  assertAuditCleanupDiagnosticCapture(receipt,kind,nowMs,sql);
+  const d1=createStrictD1TraceReplay(receipt.trace), inputs=createStrictJobInputReplay(receipt.inputs);
+  const scope=strictScoreScope(d1.db);
+  try {
+    const result=await invoke(scope.env,scope.ctx,inputs.inputs);
+    scope.assertClean();
+    assertAuditCleanupDiagnosticResult(result,contract.result);
+    d1.seal();inputs.seal();d1.assertSealed();inputs.assertSealed();scope.assertClean();
+    return structuredClone(result);
+  } catch(error) {d1.abort();inputs.abort();throw error;}
+}
+
 // Bound each requested phase before any Worker, D1 fixture or profiler starts.
 // The default/minimum 50-sample campaign and small explicit probes remain valid.
 export const MAX_BACKGROUND_PHASE_SAMPLES = 500;
