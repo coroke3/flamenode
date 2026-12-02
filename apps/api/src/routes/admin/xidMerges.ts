@@ -34,6 +34,8 @@ import { generateId } from "@flamenode/server-core/id";
 import type { QueueWakeHostLoader } from "@flamenode/server-core/ports";
 import { PUBLIC_LISTABLE_X_APPROVAL_STATUSES } from "@flamenode/server-core/publicData/publicXUser";
 import { sql } from "@flamenode/server-core/sql";
+import { cancelR2BodyBestEffort } from "@flamenode/server-core/r2Body";
+import { PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES } from "@flamenode/server-core/visibility/manifestCore";
 import {
   putVisibilityManifestWithCas,
   readVisibilityManifestObject,
@@ -153,15 +155,63 @@ function requireVisibilityBucket(c: Context<AppEnv>): VisibilityManifestBucket {
   return bucket;
 }
 
+// The shared CAS writer treats a falsy non-null ETag as an unconditional
+// write. Only a genuine null GET denotes absence; bind every existing
+// manifest (including a conflict reread) to one validated ETag and size.
+async function releaseFailedMergeManifestRead(object: { body?: unknown }): Promise<void> {
+  try { await cancelR2BodyBestEffort(object); } catch { /* best effort */ }
+}
+
+function mergeManifestBucket(bucket: VisibilityManifestBucket): VisibilityManifestBucket {
+  return {
+    async get(key) {
+      const object = await bucket.get(key);
+      if (object === null) return null;
+      if (typeof object !== "object" || Array.isArray(object)) {
+        throw new Error("public_visibility_manifest_precondition_failed");
+      }
+      try {
+        const etag = object.etag;
+        if (typeof etag !== "string" || etag.trim().length === 0) {
+          throw new Error("public_visibility_manifest_precondition_failed");
+        }
+        const size = object.size;
+        if (size !== undefined &&
+            (!Number.isSafeInteger(size) || size < 0 || size > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES)) {
+          throw new Error("public_visibility_manifest_too_large");
+        }
+        return {
+          etag,
+          size,
+          text: async () => {
+            try {
+              const text = await object.text();
+              if (typeof text !== "string") throw new Error("public_visibility_manifest_malformed");
+              return text;
+            } catch {
+              await releaseFailedMergeManifestRead(object);
+              throw new Error("public_visibility_manifest_read_failed");
+            }
+          },
+        };
+      } catch {
+        await releaseFailedMergeManifestRead(object);
+        throw new Error("public_visibility_manifest_read_failed");
+      }
+    },
+    put: (key, value, options) => bucket.put(key, value, options),
+  };
+}
+
 function xIdMergeHostFor(c: Context<AppEnv>): XIdMergeHost {
   return {
     visibility: {
       listableApprovalStatuses: PUBLIC_LISTABLE_X_APPROVAL_STATUSES,
       manifest: {
-        read: () => readVisibilityManifestObject(requireVisibilityBucket(c)),
+        read: () => readVisibilityManifestObject(mergeManifestBucket(requireVisibilityBucket(c))),
         write: (manifest, options) =>
           putVisibilityManifestWithCas(
-            requireVisibilityBucket(c),
+            mergeManifestBucket(requireVisibilityBucket(c)),
             manifest,
             options?.ifMatchEtag,
             options?.mutateOnConflict,

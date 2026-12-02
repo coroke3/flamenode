@@ -1337,6 +1337,87 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0644 SA-096: malformed existing manifest receipts never enable an unconditional write", async () => {
+    const side = createSide();
+    seedMergeScenario(side.sqlite);
+    const originalGet = side.bucket.get;
+    const originalPut = side.bucket.put;
+    try {
+      const created = await callHono(side, "", { from_x_user_id: "src_x", to_x_user_id: "tgt_x" });
+      assert.equal(created.status, 200);
+      const id = created.body.id;
+      assert.equal((await callHono(side, "/" + id + "/approve", {})).status, 200);
+      const text = JSON.stringify({ schema_version: 1, revision: 1, generated_at: 1, entities: [] });
+      const before = {
+        writes: side.d1.stats.writes, batches: side.d1.stats.batches,
+        requests: side.sqlite.prepare("SELECT * FROM x_identity_requests ORDER BY id").all(),
+        bucket: [...side.bucket.store.entries()], wakes: [...side.queueWakes],
+      };
+      const faults = [
+        { etag: "" }, { etag: " \t" }, { etag: undefined }, { etag: null }, { etag: 1 },
+        { size: -1 }, { size: 0.5 }, { size: 1024 * 1024 + 1 }, { size: "20" },
+        { get etag() { throw Error("PRIVATE_ETAG_CANARY"); } },
+        { get size() { throw Error("PRIVATE_SIZE_CANARY"); } },
+      ];
+      for (const fault of faults) {
+        let gets = 0, reads = 0, cancels = 0, puts = 0;
+        side.bucket.get = async () => {
+          gets++;
+          const object = { etag: "existing", size: Buffer.byteLength(text),
+            text: async () => { reads++; return text; },
+            body: { cancel: async () => { cancels++; } },
+          };
+          Object.defineProperties(object, Object.getOwnPropertyDescriptors(fault));
+          return object;
+        };
+        side.bucket.put = async () => { puts++; throw Error("unexpected write"); };
+        const result = await callHono(side, "/" + id + "/execute", { confirm: "MERGE" });
+        assert.equal(result.status, 409);
+        assert.deepEqual(result.body, { ok: false, id, message: "X ID統合を安全に確定できませんでした。" });
+        assert.equal(result.headers.get("cache-control"), "private, no-store");
+        assert.ok(gets >= 1);
+        assert.equal(reads, 0);
+        assert.equal(cancels, gets);
+        assert.equal(puts, 0);
+        assert.deepEqual({
+          writes: side.d1.stats.writes, batches: side.d1.stats.batches,
+          requests: side.sqlite.prepare("SELECT * FROM x_identity_requests ORDER BY id").all(),
+          bucket: [...side.bucket.store.entries()], wakes: [...side.queueWakes],
+        }, before);
+      }
+      // A rejected native text() also releases the body; failure to cancel
+      // must not replace the route's fixed response or reach the D1 batch.
+      let gets = 0, reads = 0, cancels = 0, puts = 0;
+      side.bucket.get = async () => {
+        gets++;
+        return { etag: "existing", size: Buffer.byteLength(text),
+          text: async () => { reads++; throw Error("PRIVATE_TEXT_CANARY"); },
+          body: { cancel: async () => { cancels++; throw Error("PRIVATE_CANCEL_CANARY"); } },
+        };
+      };
+      side.bucket.put = async () => { puts++; throw Error("unexpected write"); };
+      const failed = await callHono(side, "/" + id + "/execute", { confirm: "MERGE" });
+      assert.equal(failed.status, 409);
+      assert.deepEqual(failed.body, { ok: false, id, message: "X ID統合を安全に確定できませんでした。" });
+      assert.ok(gets >= 1);
+      assert.equal(reads, gets);
+      assert.equal(cancels, gets);
+      assert.equal(puts, 0);
+      assert.deepEqual({
+        writes: side.d1.stats.writes, batches: side.d1.stats.batches,
+        requests: side.sqlite.prepare("SELECT * FROM x_identity_requests ORDER BY id").all(),
+        bucket: [...side.bucket.store.entries()], wakes: [...side.queueWakes],
+      }, before);
+      side.bucket.get = originalGet;
+      side.bucket.put = originalPut;
+      assert.equal((await callHono(side, "/" + id + "/execute", { confirm: "MERGE" })).status, 200);
+    } finally {
+      side.bucket.get = originalGet;
+      side.bucket.put = originalPut;
+      side.sqlite.close();
+    }
+  });
+
   test("SEC: hostile diagnostics cannot replace fixed X merge failure responses", async () => {
     const side = createSide();
     seedMergeScenario(side.sqlite);
