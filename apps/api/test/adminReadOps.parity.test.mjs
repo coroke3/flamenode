@@ -5160,6 +5160,8 @@ if (runUnderRootTsx(import.meta.url)) {
         "Workerd D1 preserves BLOB NUL, BOM, malformed UTF-8 and genuine U+FFFD bytes exactly");
 
       const nulTextSnapshot = "prefix" + String.fromCharCode(0) + "middle" + String.fromCharCode(0xfeff) + "suffix😀";
+      assert.ok(nulTextSnapshot.includes(String.fromCharCode(0)), "the TEXT fixture contains an actual embedded NUL code point");
+      assert.ok(nulTextSnapshot.includes(String.fromCharCode(0xfeff)), "the TEXT fixture contains an actual BOM code point");
       await insertAudit.bind(
         "audit-text-nul-snapshot", "videos", "target-text-nul", "UPDATE", actorId, null,
         "normal", "none", "not_restorable", Buffer.byteLength(nulTextSnapshot, "utf8"),

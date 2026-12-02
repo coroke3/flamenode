@@ -904,12 +904,6 @@ export function buildStagedAuditListComposedSql(where: string): string {
     "  FROM diff",
     ")",
   ].join("\n");
-  const operatorSource = [
-    "operator_source AS MATERIALIZED (",
-    "  SELECT count(DISTINCT actor_user_id_hex) AS operator_source_count",
-    "  FROM metadata WHERE kind = 1",
-    ")",
-  ].join("\n");
   const header = [
     "header AS MATERIALIZED (",
     "  SELECT",
@@ -999,20 +993,6 @@ export function buildStagedAuditListComposedSql(where: string): string {
     "  FROM audit_logs" + where + " ORDER BY created_at DESC LIMIT ?",
     ")",
   ].join("\n");
-  // Source operator IDs from the exact identity-admitted prefix, not the
-  // final metadata UNION. This keeps rejected audit identities from creating
-  // operator profiles and avoids one extra dependency layer in the CTE graph.
-  const operatorJsonInput = [
-    "operator_json_input AS MATERIALIZED (",
-    "  SELECT coalesce(json_group_array(actor_user_id_hex), '[]') AS ids",
-    "  FROM (",
-    "    SELECT hex(CAST(a.actor_user_id AS BLOB)) AS actor_user_id_hex, min(p.seq) AS seq",
-    "    FROM metadata_prefix p CROSS JOIN audit_logs a ON a.rowid = p.rid",
-    "    GROUP BY hex(CAST(a.actor_user_id AS BLOB)) ORDER BY seq LIMIT 101",
-    "  )",
-    ")",
-  ].join("\n");
-
   const allCtes = [
     selected,
     ...metadata.ctes.map(renderStagedSqlCte),
