@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import {
   readStagePermissionCustomAnswers,
   buildReplaceStagePermissionAnswersPlan,
@@ -109,6 +110,13 @@ test("buildReplaceStagePermissionAnswersPlan plans active stage-permission answe
   assert.deepEqual(plan.expectedChanges, [null, 1]);
   assert.ok(calls.assertion, "question existence assertion precedes answer insert");
   assert.strictEqual(plan.statements[0].statement, calls.assertion);
+  const compiled = new SQLiteSyncDialect().sqlToQuery(calls.assertion);
+  assert.match(compiled.sql, /COUNT\(\*\)/);
+  assert.match(compiled.sql, /event_custom_questions/);
+  assert.match(compiled.sql, /question_key/);
+  assert.match(compiled.sql, /is_active/);
+  assert.ok(compiled.params.includes("event-a"));
+  assert.ok(compiled.params.includes("q-stage"));
   assert.deepEqual(calls.inserted, [
     {
       video_id: "video-1",
