@@ -117,6 +117,36 @@ test("buildReplaceStagePermissionAnswersPlan plans active stage-permission answe
   assert.match(compiled.sql, /is_active/);
   assert.ok(compiled.params.includes("event-a"));
   assert.ok(compiled.params.includes("q-stage"));
+  // Execute the actual generated SQL, not just matching its predicate names.
+  // In particular an invalid ELSE expression must fail even on a valid row.
+  const { DatabaseSync } = await import("node:sqlite");
+  for (const [label, interleaving, admitted] of [
+    ["unchanged", "", true],
+    ["unrelated addition", "INSERT INTO event_custom_questions VALUES ('decoy', 'event-b', 'stage_permission', 1)", true],
+    ["deleted", "DELETE FROM event_custom_questions WHERE id = 'q-stage'", false],
+    ["moved", "UPDATE event_custom_questions SET event_id = 'event-b' WHERE id = 'q-stage'", false],
+    ["renamed", "UPDATE event_custom_questions SET question_key = 'stage_permission_renamed' WHERE id = 'q-stage'", false],
+    ["deactivated", "UPDATE event_custom_questions SET is_active = 0 WHERE id = 'q-stage'", false],
+  ]) {
+    const sqlite = new DatabaseSync(":memory:");
+    try {
+      sqlite.exec(`CREATE TABLE event_custom_questions (
+        id TEXT PRIMARY KEY, event_id TEXT NOT NULL, question_key TEXT NOT NULL, is_active INTEGER NOT NULL
+      );
+      INSERT INTO event_custom_questions VALUES
+        ('q-stage', 'event-a', 'stage_permission', 1),
+        ('q-stage-2', 'event-a', 'stage_permission_2', 0);`);
+      if (interleaving) sqlite.exec(interleaving);
+      const statement = sqlite.prepare(compiled.sql);
+      if (admitted) {
+        assert.deepEqual(Object.values(statement.get(...compiled.params)), [1], label);
+      } else {
+        assert.throws(() => statement.get(...compiled.params), /malformed JSON/, label);
+      }
+    } finally {
+      sqlite.close();
+    }
+  }
   assert.deepEqual(calls.inserted, [
     {
       video_id: "video-1",

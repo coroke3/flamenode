@@ -414,9 +414,7 @@ export async function buildReplaceStagePermissionAnswersPlan(
   }));
   const assertion = db.run(sql`SELECT CASE WHEN (
     SELECT COUNT(*) FROM ${eventCustomQuestions} WHERE ${targetPredicate}
-  ) = ${values.length} THEN 1 ELSE json_extract('not-valid-json', '
-}
-) END`);
+  ) = ${values.length} THEN 1 ELSE json_extract('not-valid-json', '$') END`);
   return {
     statements: [assertion, ...replacePlan.statements],
     expectedChanges: [null, ...replacePlan.expectedChanges],
