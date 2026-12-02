@@ -146,7 +146,7 @@ function isPublicXReferenceRow(
     if (raw == null || raw === "") continue;
     if (typeof raw !== "string") return false;
     const id = raw.trim().toLowerCase();
-    if (id && context.blockedUserIds.has(id)) return false;
+    if (!id || context.blockedUserIds.has(id)) return false;
   }
   return true;
 }
