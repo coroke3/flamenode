@@ -2391,10 +2391,14 @@ if (runUnderRootTsx(import.meta.url)) {
         [false, false, null], [true, false, null], [true, true, null],
         [true, false, "valid"], [true, false, "short"],
         [true, false, "wrong-type"], [true, false, "ambiguous"], [true, false, "unicode"],
+        ...["race-version", "race-updated-at", "race-snapshot", "race-status",
+          "race-delete", "race-anchor", "race-group-member"].map(mode => [true, false, mode]),
       ]) {
         const marginal = compactMode !== null;
         const expectsCompact = marginal && compactMode !== "unicode";
-        const badTuple = expectsCompact && compactMode !== "valid";
+        const badTuple = ["short", "wrong-type", "ambiguous"].includes(compactMode);
+        const race = compactMode?.startsWith("race-") ?? false;
+        let competingState = null;
         const a = world();
         const b = world();
         const edgeId = direction === "forward" ? "tie_B" : "tie_a";
@@ -2495,6 +2499,23 @@ if (runUnderRootTsx(import.meta.url)) {
                   if (compactMode === "ambiguous") selected.neighbor = null;
                   return { ...row, alternate_neighbors_json: JSON.stringify(retained) };
                 }
+                if (race) {
+                  // Mutate after the first D1 operation snapshot, before the
+                  // returned tuple is consumed. Isolate each CAS field so
+                  // another predicate cannot accidentally mask its absence.
+                  const changes = {
+                    "race-version": ["UPDATE slots SET version = version + 1 WHERE id = ?", wideId],
+                    "race-updated-at": ["UPDATE slots SET updated_at = updated_at + 1 WHERE id = ?", wideId],
+                    "race-snapshot": ["UPDATE slots SET reserved_x_id_snapshot = 'x_other' WHERE id = ?", wideId],
+                    "race-status": ["UPDATE slots SET status = 'reserved' WHERE id = ?", wideId],
+                    "race-delete": ["DELETE FROM slots WHERE id = ?", wideId],
+                    "race-anchor": ["UPDATE slots SET version = version + 1 WHERE id = ?", "tie_A"],
+                    "race-group-member": ["UPDATE slots SET version = version + 1 WHERE id = ?", edgeId],
+                  };
+                  const [statement, target] = changes[compactMode];
+                  assert.equal(b.sqlite.prepare(statement).run(target).changes, 1);
+                  competingState = state(b);
+                }
               }
               return row;
             };
@@ -2515,12 +2536,19 @@ if (runUnderRootTsx(import.meta.url)) {
           const result = await response.json();
           const success = selectedWide && !occupied;
           assert.equal(expected.result.ok, success);
-          assert.equal(response.status, badTuple ? 503 : success ? 200 : 409);
+          assert.equal(response.status, badTuple ? 503 : race ? 409 : success ? 200 : 409, compactMode ?? "baseline");
           assert.equal(response.headers.get("cache-control"), "private, no-store");
           if (badTuple) {
             assert.equal(result.ok, false);
             assert.equal(result.message, "枠の状態が変更されたか、安全な保存を完了できませんでした。画面を更新してもう一度お試しください。");
             assert.deepEqual(state(b), before, "malformed compact receipt must not mutate");
+          } else if (race) {
+            assert.equal(result.ok, false);
+            assert.equal(result.message, "枠の状態が変更されたか、安全な保存を完了できませんでした。画面を更新してもう一度お試しください。");
+            assert.ok(competingState, "the competitor must have executed after the compact snapshot");
+            assert.notDeepEqual(competingState, before);
+            assert.deepEqual(state(b), competingState,
+              "failed atomic extension must retain only the competitor's state, with no audit/outbox/queue effects");
           } else {
             assert.deepEqual(result, expected.result);
             assert.deepEqual(state(b), state(a), "exact CURRENT audit/CAS state parity");
