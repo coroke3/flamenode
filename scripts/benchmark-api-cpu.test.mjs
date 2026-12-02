@@ -6084,6 +6084,45 @@ test("MIG-0639: inspector open, fetch/body and child-exit waits have finite dead
   await assert.rejects(pendingBody, /timed out/);
   assert.equal(bodyClock.timers.size, 0);
 
+  // A transport/body implementation that ignores AbortSignal must still be
+  // bounded by the helper's own deadline rather than hanging the benchmark.
+  const uncooperativeFetchClock = fakeClock();
+  let uncooperativeFetchSignal;
+  const uncooperativeFetch = fetchWithDeadline("https://bench.invalid/uncooperative-fetch", {}, {
+    timeoutMs: 10, label: "test uncooperative fetch",
+    fetchImpl: (_url, init) => {
+      uncooperativeFetchSignal = init.signal;
+      return new Promise(() => {});
+    },
+    setTimer: uncooperativeFetchClock.setTimer, clearTimer: uncooperativeFetchClock.clearTimer,
+  });
+  uncooperativeFetchClock.runAll();
+  await assert.rejects(uncooperativeFetch, /timed out/);
+  assert.equal(uncooperativeFetchSignal.aborted, true);
+  assert.equal(uncooperativeFetchClock.timers.size, 0);
+
+  const uncooperativeBodyClock = fakeClock();
+  let uncooperativeBodySignal;
+  let markUncooperativeBodyStarted;
+  const uncooperativeBodyStarted = new Promise(resolve => { markUncooperativeBodyStarted = resolve; });
+  const uncooperativeBody = fetchWithDeadline("https://bench.invalid/uncooperative-body", {}, {
+    timeoutMs: 10, label: "test uncooperative body",
+    fetchImpl: async (_url, init) => ({
+      status: 200, statusText: "OK", headers: new Headers(),
+      arrayBuffer: () => {
+        uncooperativeBodySignal = init.signal;
+        markUncooperativeBodyStarted();
+        return new Promise(() => {});
+      },
+    }),
+    setTimer: uncooperativeBodyClock.setTimer, clearTimer: uncooperativeBodyClock.clearTimer,
+  });
+  await uncooperativeBodyStarted;
+  uncooperativeBodyClock.runAll();
+  await assert.rejects(uncooperativeBody, /timed out/);
+  assert.equal(uncooperativeBodySignal.aborted, true);
+  assert.equal(uncooperativeBodyClock.timers.size, 0);
+
   const earlyClock = fakeClock();
   let releaseFetch;
   let earlyBodyCalls = 0;

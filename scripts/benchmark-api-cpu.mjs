@@ -3982,14 +3982,24 @@ export async function fetchWithDeadline(url, init = {}, options = {}) {
   const cancel = options.clearTimer ?? clearTimeout;
   const controller = new AbortController();
   let timedOut = false;
+  let rejectDeadline;
+  // Abort is cooperative: injected transports and nonstandard response bodies may
+  // ignore the signal. Race both header acquisition and body drain against a
+  // rejecting deadline so the advertised timeout remains a hard upper bound.
+  const deadline = new Promise((_, reject) => { rejectDeadline = reject; });
   const timer = schedule(() => {
     timedOut = true;
-    controller.abort(new Error(label + " timed out"));
+    const error = new Error(label + " timed out");
+    controller.abort(error);
+    rejectDeadline(error);
   }, timeoutMs);
   try {
-    const response = await fetchImpl(url, { ...init, signal: controller.signal });
+    const response = await Promise.race([
+      fetchImpl(url, { ...init, signal: controller.signal }),
+      deadline,
+    ]);
     if (timedOut) throw new Error(label + " timed out");
-    const bytes = await response.arrayBuffer();
+    const bytes = await Promise.race([response.arrayBuffer(), deadline]);
     if (timedOut) throw new Error(label + " timed out");
     const headers = new Headers(response.headers);
     headers.delete("content-length");
