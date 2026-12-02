@@ -140,18 +140,26 @@ eventCreateRoutes.post("/", costGuardMiddleware("admin_event_create"), async (c)
     const now = Math.floor(Date.now() / 1000);
     let templateSnapshot: EventTemplateSnapshot | null = null;
     const templateId = data.template_id?.trim();
-    if (templateId) {
-      const template = (await db.select({ settings_json: eventTemplates.settings_json })
-        .from(eventTemplates).where(eq(eventTemplates.id, templateId)).limit(1))[0];
-      if (!template) return c.json({ ok: false, message: "指定したテンプレートが見つかりません。" }, 400);
-      templateSnapshot = parseEventTemplateSnapshot(template.settings_json);
-      if (!templateSnapshot) return c.json({ ok: false, message: "テンプレートの設定データが不正です。" }, 400);
-    }
-    // Read both ID admission predicates in a single bounded snapshot.
-    // Duplicate IDs retain priority; never need the tombstone token itself.
-    // The INSERT uniqueness constraint and planEventCreateAtomicWrite's
-    // pre-mutation tombstone assertion still fence races after this read.
-    const idState = await db.get<{ duplicate: number; rename_tombstone: number }>(sql`
+    // Fuse the optional template lookup with the existing one-row ID
+    // admission query. An unrequested template does not access that table.
+    // Keep an explicit presence flag: a missing row is not an invalid
+    // existing template. Apply CURRENT's template validation before ID
+    // denial, then retain duplicate/owner/question/tombstone precedence.
+    const templateProjection = templateId
+      ? sql`COALESCE(t.template_present, 0) AS template_present, t.template_settings`
+      : sql`0 AS template_present, NULL AS template_settings`;
+    const templateJoin = templateId
+      ? sql`LEFT JOIN (
+          SELECT 1 AS template_present, ${eventTemplates.settings_json} AS template_settings
+          FROM ${eventTemplates} WHERE ${eventTemplates.id} = ${templateId} LIMIT 1
+        ) AS t ON 1 = 1`
+      : sql``;
+    // The INSERT uniqueness constraint and atomic tombstone assertion
+    // still fence races after this shared read snapshot.
+    const idState = await db.get<{
+      duplicate: number; rename_tombstone: number;
+      template_present: number; template_settings: string | null;
+    }>(sql`
       WITH event_create_id AS (
         SELECT EXISTS (SELECT 1 FROM ${events} WHERE ${events.id} = ${id} LIMIT 1) AS duplicate
       ) SELECT duplicate,
@@ -162,14 +170,26 @@ eventCreateRoutes.post("/", costGuardMiddleware("admin_event_create"), async (c)
             AND ${publicVisibilityFences.state} = 'blocked'
             AND ${publicVisibilityFences.reason} = 'event_id_rename_old_cleanup'
           LIMIT 1
-        ) END AS rename_tombstone
-      FROM event_create_id LIMIT 1
+        ) END AS rename_tombstone,
+        ${templateProjection}
+      FROM event_create_id ${templateJoin} LIMIT 1
     `);
     if (!idState ||
         (idState.duplicate !== 0 && idState.duplicate !== 1) ||
         (idState.rename_tombstone !== 0 && idState.rename_tombstone !== 1) ||
-        (idState.duplicate === 1 && idState.rename_tombstone !== 0)) {
+        (idState.duplicate === 1 && idState.rename_tombstone !== 0) ||
+        (idState.template_present !== 0 && idState.template_present !== 1) ||
+        (idState.template_present === 0 && idState.template_settings !== null) ||
+        (!templateId && idState.template_present !== 0)) {
       throw new Error("invalid_event_create_id_state");
+    }
+    if (templateId) {
+      if (idState.template_present === 0) {
+        return c.json({ ok: false, message: "指定したテンプレートが見つかりません。" }, 400);
+      }
+      templateSnapshot = typeof idState.template_settings === "string"
+        ? parseEventTemplateSnapshot(idState.template_settings) : null;
+      if (!templateSnapshot) return c.json({ ok: false, message: "テンプレートの設定データが不正です。" }, 400);
     }
     if (idState.duplicate === 1) return c.json({ ok: false, message: `ID「${id}」は既に存在します。` }, 409);
     const renameTombstone = idState.rename_tombstone === 1;
@@ -221,12 +241,12 @@ eventCreateRoutes.post("/", costGuardMiddleware("admin_event_create"), async (c)
       queue, actorUserId, ownerSnapshot: owner,
       hasRenameTombstone: false, preloaded: auditPreloaded(c),
       // Successful parent stack: session + ToS + CostGuard; this handler:
-      // combined duplicate/tombstone + linked-X resolution + exact owner lookup,
-      // and optional template.
+      // combined optional template/duplicate/tombstone + linked-X resolution
+      // + exact owner lookup.
       // buildEventChangeQueueBatch plans SQL without executing a query.
       // Candidate accounting only; the actual shared admission meter is
       // still required before this router can satisfy S3 and be mounted.
-      callerQueryCount: templateId ? 7 : 6,
+      callerQueryCount: 6,
     });
     if (!plan.ok) return c.json({ ok: false, message: plan.message }, 409);
     await mutateWithAudit(db, plan);

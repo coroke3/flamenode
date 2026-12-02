@@ -218,6 +218,7 @@ function setup({ status = "public", eventId = EVENT, r2 = true, beforeBatch, rol
         ...(cookie === null ? {} : { Cookie: cookie }),
       },
       body: rawBody,
+      ...(rawBody instanceof ReadableStream ? { duplex: "half" } : {}),
     }, env);
   const read = (table, where = "") =>
     sqlite.prepare("SELECT * FROM " + table + " " + where).all();
@@ -281,6 +282,53 @@ test("MIG-0652 U04 SQLite T10: stale updated_at causes full D1 rollback and R2 c
   assert.equal(f.read("audit_logs").length, 0);
   assert.equal(f.read("static_rebuild_queue").length, 0);
   assert.equal(f.bucket.manifest.entities.some((e) => e.entity_id === EVENT), false);
+});
+
+
+test("MIG-0652 U04: same-revision visibility drift rejects the stale archive plan atomically", async () => {
+  for (const [selectedStatus, concurrentStatus] of [["private", "public"], ["public", "private"]]) {
+    const f = setup({
+      status: selectedStatus,
+      beforeBatch: sqlite => {
+        // Deliberately simulate a legacy/independent writer that changes
+        // visibility without advancing the revision. Preserve its update.
+        assert.equal(sqlite.prepare(
+          "UPDATE events SET visibility_status = ? WHERE id = ?"
+        ).run(concurrentStatus, EVENT).changes, 1);
+      },
+    });
+    const oldCache = globalThis.caches;
+    const oldError = console.error;
+    let cacheDeletes = 0;
+    globalThis.caches = { default: { delete: async () => { cacheDeletes++; return true; } } };
+    console.error = () => {};
+    try {
+      const response = await f.request();
+      assert.equal(response.status, 500);
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      assert.equal((await response.json()).ok, false);
+      assert.equal(f.d1.stats.batches, 1, "one attempted audited D1 batch");
+      const row = f.read("events", "WHERE id = '" + EVENT + "'")[0];
+      assert.equal(row.visibility_status, concurrentStatus);
+      assert.equal(row.updated_at, f.timestamp);
+      assert.equal(f.read("audit_logs").length, 0);
+      assert.equal(f.read("static_rebuild_queue").length, 0);
+      assert.equal(f.read("public_visibility_fences").length, 0);
+      assert.equal(cacheDeletes, 0, "no postcommit invalidation on CAS rejection");
+      if (selectedStatus === "private") {
+        assert.deepEqual(f.timeline, ["d1.batch"], "no stale private-plan R2 write");
+        assert.equal(f.bucket.manifest, null);
+      } else {
+        assert.ok(f.timeline.indexOf("r2.put") < f.timeline.indexOf("d1.batch"));
+        assert.equal(f.bucket.manifest.entities.some(entry => entry.entity_id === EVENT), false,
+          "compensate only the failed archive's block");
+      }
+    } finally {
+      globalThis.caches = oldCache;
+      console.error = oldError;
+      f.sqlite.close();
+    }
+  }
 });
 
 test("MIG-0652 U04 SQLite T11: non-admin and maintenance denials cannot mutate D1 or R2", async () => {
@@ -400,6 +448,86 @@ test("MIG-0652 U04 SQLite T16: postcommit cache outage never rolls back an archi
     "postcommit cache failure must never compensate a committed visibility fence");
 });
 
+
+test("MIG-0652 U04: interrupted archive JSON transport fails before event/R2/atomic write", async () => {
+  for (const afterChunk of [false, true]) {
+    const f = setup({ enforceOrigin: true, enforceWriteGuard: true, enforceSession: true });
+    let pulls = 0;
+    const body = new ReadableStream({
+      pull(controller) {
+        if (afterChunk && pulls++ === 0) {
+          controller.enqueue(new TextEncoder().encode('{"event_id":"'));
+          return;
+        }
+        controller.error(new Error("PRIVATE_ARCHIVE_STREAM_CANARY"));
+      },
+    });
+    const before = f.read("events");
+    try {
+      const response = await f.requestRaw(body);
+      assert.equal(response.status, 503);
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual(await response.json(), {
+        ok: false, message: "イベント非公開化に失敗しました。状態を再取得してもう一度お試しください。",
+      });
+      assert.deepEqual(f.read("events"), before);
+      assert.equal(f.d1.stats.batches, 0);
+      assert.deepEqual(f.timeline, []);
+      assert.equal(f.read("audit_logs").length, 0);
+      assert.equal(f.read("static_rebuild_queue").length, 0);
+      assert.equal(f.read("public_visibility_fences").length, 0);
+    } finally { f.sqlite.close(); }
+  }
+});
+
+test("MIG-0652 U04: throwing diagnostics preserve precommit, commit and success receipts", async () => {
+  for (const mode of ["precommit", "commit", "success"]) {
+    const f = setup({
+      ...(mode === "precommit" ? { r2: false } : {}),
+      ...(mode === "commit" ? { beforeBatch: db => db.prepare(
+        "UPDATE events SET updated_at=updated_at+1 WHERE id=?"
+      ).run(EVENT) } : {}),
+    });
+    const oldCache = globalThis.caches;
+    const oldError = console.error;
+    const oldWarn = console.warn;
+    const failure = () => { throw new Error("PRIVATE_ARCHIVE_LOG_CANARY"); };
+    let response;
+    try {
+      globalThis.caches = { default: { delete: async () => { throw Error("PRIVATE_CACHE_CANARY"); } } };
+      console.error = failure;
+      console.warn = failure;
+      response = await f.request();
+      const expected = mode === "precommit" ? 503 : mode === "commit" ? 500 : 200;
+      assert.equal(response.status, expected, mode);
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      const receipt = await response.json();
+      if (mode === "success") {
+        assert.equal(receipt.ok, true);
+        assert.equal(f.read("events")[0].visibility_status, "private");
+        assert.equal(f.read("audit_logs", "WHERE target_id = '" + EVENT + "'").length, 1);
+        assert.ok(f.read("public_visibility_fences").some(row => row.entity_id === EVENT));
+        assert.ok(f.read("static_rebuild_queue").some(row => row.reason === "event_private"));
+      } else {
+        assert.deepEqual(receipt, {
+          ok: false, message: mode === "precommit"
+            ? "イベント非公開化の安全な反映準備に失敗しました。"
+            : "イベント非公開化に失敗しました。状態を再取得してもう一度お試しください。",
+        });
+        assert.equal(f.read("events")[0].visibility_status, "public");
+        assert.equal(f.read("audit_logs", "WHERE target_id = '" + EVENT + "'").length, 0);
+        assert.equal(f.read("public_visibility_fences").length, 0);
+        assert.equal(f.read("static_rebuild_queue").length, 0);
+      }
+      assert.equal(f.d1.stats.batches, mode === "precommit" ? 0 : 1);
+    } finally {
+      console.error = oldError;
+      console.warn = oldWarn;
+      globalThis.caches = oldCache;
+      f.sqlite.close();
+    }
+  }
+});
 
 test("MIG-0652 U04 SQLite T17: strict audit INSERT failure rolls back event, fence and queue then compensates R2", async () => {
   const f = setup({

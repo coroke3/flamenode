@@ -677,7 +677,7 @@ test("MIG-0652 U03: template defaults inherit only when presence flags are absen
     for (const key of ["review_settings", "editable_fields", "repeat_rules"]) assert.equal(row[key], snapshot[key]);
     const questions = sqlite.prepare("SELECT question_key FROM event_custom_questions").all();
     assert.deepEqual(questions.map(q => q.question_key), explicitEmpty ? [] : ["template_0"]);
-    assert.equal(d1.stats.reads, 7, "template costs one read, audit preloads do not reread");
+    assert.equal(d1.stats.reads, 6, "template shares the ID admission read, audit preloads do not reread");
     assert.equal(d1.stats.batches, 1);
   }
 });
@@ -711,7 +711,7 @@ test("MIG-0652 U03: full 18-question template/stage create remains within actual
   assert.equal(response.status, 200);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM event_custom_questions").get().n, 18);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 20);
-  assert.equal(d1.stats.reads, 7);
+  assert.equal(d1.stats.reads, 6);
   assert.equal(d1.stats.batches, 1);
   assert.equal(d1.stats.statements, d1.stats.reads + d1.stats.batchStatements);
   assert.ok(d1.stats.statements <= 50);
@@ -904,6 +904,42 @@ test("MIG-0652 U03: fused ID admission retains duplicate, owner, and tombstone d
     assert.equal(sqlite.prepare("SELECT entity_id FROM public_visibility_fences").get().entity_id, "unrelated-event");
   } finally {
     sqlite.close();
+  }
+});
+
+test("MIG-0652 U03: template shares ID admission while retaining CURRENT denial precedence", async () => {
+  for (const item of [
+    { template: "missing", duplicate: false, status: "pending", result: 400, message: /テンプレートが見つかりません/, reads: 4 },
+    { template: "missing", duplicate: true, status: "approved", result: 400, message: /テンプレートが見つかりません/, reads: 4 },
+    { template: "invalid", duplicate: false, status: "pending", result: 400, message: /テンプレートの設定データが不正/, reads: 4 },
+    { template: "invalid", duplicate: true, status: "approved", result: 400, message: /テンプレートの設定データが不正/, reads: 4 },
+    { template: "valid", duplicate: true, status: "pending", result: 409, message: /既に存在します/, reads: 4 },
+    { template: "valid", duplicate: false, status: "pending", result: 400, message: /承認済み/, reads: 5 },
+    { template: "valid", duplicate: false, status: "approved", result: 503, message: /旧URLの公開データ削除中/, reads: 6 },
+  ]) {
+    const { sqlite, d1, request, externalCalls } = createRouteFixture({ status: item.status });
+    try {
+      if (item.template !== "missing") {
+        seedTemplate(sqlite);
+        if (item.template === "invalid") sqlite.prepare("UPDATE event_templates SET settings_json = ? WHERE id = ?").run("{", "et_test");
+      }
+      if (item.duplicate) insert(sqlite, "events", event);
+      seedRenameTombstone(sqlite);
+      const response = await request({ ...CREATE_BODY, template_id: "et_test" });
+      assert.equal(response.status, item.result, JSON.stringify(item));
+      assert.match((await response.json()).message, item.message);
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      assert.equal(d1.stats.reads, item.reads);
+      assert.equal(d1.stats.batches, 0);
+      assert.equal(externalCalls(), 0);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM events").get().n, item.duplicate ? 1 : 0);
+      for (const table of ["event_staff", "event_custom_questions", "audit_logs", "static_rebuild_queue"]) {
+        assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM " + table).get().n, 0);
+      }
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM public_visibility_fences").get().n, 1);
+    } finally {
+      sqlite.close();
+    }
   }
 });
 

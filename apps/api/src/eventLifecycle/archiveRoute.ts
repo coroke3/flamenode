@@ -78,7 +78,14 @@ eventLifecycleRoutes.use("*", async (c, next) => {
 
 eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archive"), async (c) => {
   c.header("Cache-Control", NO_STORE);
-  const incoming = await readAdminJsonBody(c.req.raw);
+  let incoming: Awaited<ReturnType<typeof readAdminJsonBody>>;
+  try {
+    incoming = await readAdminJsonBody(c.req.raw);
+  } catch {
+    // An interrupted transport is not a malformed JSON receipt. It must
+    // fail before event reads, R2 precommit or an audited write.
+    return c.json({ ok: false, message: ARCHIVE_MUTATION_FAILURE }, 503);
+  }
   if (incoming.kind === "too_large") {
     return c.json({ ok: false, message: BODY_TOO_LARGE_MESSAGE }, 413);
   }
@@ -117,7 +124,14 @@ eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archi
     const mutationStatements = [
       db.update(events)
         .set({ visibility_status: "private", updated_at: now })
-        .where(and(eq(events.id, eventId), eq(events.updated_at, before.updated_at))),
+        // The visibility plan (including whether R2 precommit is required)
+        // is derived from the selected status. A same-second status change
+        // must not pass a revision-only CAS and commit a stale fence plan.
+        .where(and(
+          eq(events.id, eventId),
+          eq(events.updated_at, before.updated_at),
+          eq(events.visibility_status, before.visibility_status),
+        )),
       ...visibilityTransition.mutationStatements,
       ...queue.statements,
     ];
@@ -184,9 +198,11 @@ eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archi
         },
       });
     } catch {
-      console.error(d1CommitStarted
-        ? "[MIG-0652] EVENT_ARCHIVE_COMMIT_FAILED"
-        : "[MIG-0652] EVENT_ARCHIVE_PRECOMMIT_FAILED");
+      try {
+        console.error(d1CommitStarted
+          ? "[MIG-0652] EVENT_ARCHIVE_COMMIT_FAILED"
+          : "[MIG-0652] EVENT_ARCHIVE_PRECOMMIT_FAILED");
+      } catch { /* diagnostics must not replace the fixed failure receipt */ }
       return c.json({
         ok: false,
         message: d1CommitStarted ? ARCHIVE_MUTATION_FAILURE : ARCHIVE_PRECOMMIT_FAILURE,
@@ -198,7 +214,9 @@ eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archi
     try {
       await createEventPostCommitCacheHost().archive(eventId);
     } catch {
-      console.warn("[MIG-0652] EVENT_ARCHIVE_CACHE_INVALIDATION_FAILED");
+      try {
+        console.warn("[MIG-0652] EVENT_ARCHIVE_CACHE_INVALIDATION_FAILED");
+      } catch { /* the D1 commit has already succeeded */ }
     }
     return c.json({
       ok: true,
@@ -206,7 +224,9 @@ eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archi
     }, 200);
   } catch {
     // No provider error is interpolated into the response or logs.
-    console.error("[MIG-0652] EVENT_ARCHIVE_FAILED");
+    try {
+      console.error("[MIG-0652] EVENT_ARCHIVE_FAILED");
+    } catch { /* preserve the original failure receipt */ }
     return c.json({ ok: false, message: ARCHIVE_MUTATION_FAILURE }, 500);
   }
 });
