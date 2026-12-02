@@ -5107,6 +5107,87 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(Buffer.from(chunk.chunkHex, "hex").toString("utf8"), snapshot,
         "the raw UTF-8 BOM and multibyte actor snapshot bytes round-trip without provider TEXT decoding");
 
+      // Re-read through the same local Workerd D1 binding with storage classes
+      // and byte patterns that a provider TEXT decoder must not normalize.
+      const readPinnedSnapshotBytes = async (pin) => {
+        const chunks = [];
+        let offset = 0;
+        while (true) {
+          const row = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
+            offset, offset, pin.id, pin.createdAt, pin.actorUserId,
+            pin.expiresAt, T0, pin.storage, pin.byteLength,
+          ).first();
+          assert.ok(row, "each Workerd chunk reselects the pinned audit row");
+          const decoded = decodeStagedAuditSnapshotChunk(row, offset, pin, T0);
+          assert.equal(decoded.status, "chunk");
+          chunks.push(Buffer.from(decoded.chunkHex, "hex"));
+          if (decoded.nextOffset === null) break;
+          offset = decoded.nextOffset;
+        }
+        return { bytes: Buffer.concat(chunks), chunkCount: chunks.length };
+      };
+
+      const blobBytes = new Uint8Array(2050);
+      blobBytes.set([0x00, 0xef, 0xbb, 0xbf, 0x80, 0xff, 0xef, 0xbf, 0xbd], 0);
+      for (let i = 9; i < blobBytes.length; i += 1) {
+        blobBytes[i] = (i * 73 + 19) & 0xff;
+      }
+      await insertAudit.bind(
+        "audit-blob-snapshot", "videos", "target-blob", "UPDATE", actorId, null,
+        "normal", "none", "not_restorable", blobBytes.byteLength, null, T0 + 3,
+        null, null, null, null, blobBytes, "blob reason", "blob context", null, null,
+      ).run();
+      const blobList = await db.prepare(sql).bind("target-blob", 100).all();
+      assert.equal(blobList.success, true);
+      const blobAuditRow = blobList.results.find(row => row.kind === 1);
+      assert.ok(blobAuditRow, "the BLOB snapshot row remains addressable in the Workerd list");
+      const blobReceipt = decodeStagedAuditSnapshotReceipt(blobAuditRow);
+      assert.deepEqual(blobReceipt, {
+        status: "deferred", storage: "blob", byteLength: blobBytes.byteLength,
+      });
+      const blobPin = {
+        id: decodeStagedAuditOperatorTextHex(blobAuditRow.id_hex),
+        createdAt: blobAuditRow.created_at,
+        actorUserId: decodeStagedAuditOperatorTextHex(blobAuditRow.actor_user_id_hex),
+        expiresAt: blobAuditRow.expires_at,
+        storage: "blob",
+        byteLength: blobReceipt.byteLength,
+      };
+      const blobRecovered = await readPinnedSnapshotBytes(blobPin);
+      assert.equal(blobRecovered.chunkCount, 2,
+        "a 2,050-byte BLOB crosses the 2,048-byte chunk boundary");
+      assert.deepEqual(blobRecovered.bytes, Buffer.from(blobBytes),
+        "Workerd D1 preserves BLOB NUL, BOM, malformed UTF-8 and genuine U+FFFD bytes exactly");
+
+      const nulTextSnapshot = "prefix\\u0000middle\\uFEFFsuffix😀";
+      await insertAudit.bind(
+        "audit-text-nul-snapshot", "videos", "target-text-nul", "UPDATE", actorId, null,
+        "normal", "none", "not_restorable", Buffer.byteLength(nulTextSnapshot, "utf8"),
+        null, T0 + 4, null, null, null, null, nulTextSnapshot, "text reason", "text context", null, null,
+      ).run();
+      const nulTextList = await db.prepare(sql).bind("target-text-nul", 100).all();
+      assert.equal(nulTextList.success, true);
+      const nulTextAuditRow = nulTextList.results.find(row => row.kind === 1);
+      assert.ok(nulTextAuditRow, "the embedded-NUL TEXT snapshot remains addressable");
+      const nulTextReceipt = decodeStagedAuditSnapshotReceipt(nulTextAuditRow);
+      assert.deepEqual(nulTextReceipt, {
+        status: "deferred",
+        storage: "text",
+        byteLength: Buffer.byteLength(nulTextSnapshot, "utf8"),
+      });
+      const nulTextPin = {
+        id: decodeStagedAuditOperatorTextHex(nulTextAuditRow.id_hex),
+        createdAt: nulTextAuditRow.created_at,
+        actorUserId: decodeStagedAuditOperatorTextHex(nulTextAuditRow.actor_user_id_hex),
+        expiresAt: nulTextAuditRow.expires_at,
+        storage: "text",
+        byteLength: nulTextReceipt.byteLength,
+      };
+      const nulTextRecovered = await readPinnedSnapshotBytes(nulTextPin);
+      assert.equal(nulTextRecovered.chunkCount, 1);
+      assert.deepEqual(nulTextRecovered.bytes, Buffer.from(nulTextSnapshot, "utf8"),
+        "Workerd D1 preserves embedded-NUL TEXT and its BOM as exact bytes");
+
       const operatorRows = rows.filter(row => row.kind === 2);
       assert.equal(operatorRows.length, 1);
       assert.deepEqual(decodeStagedAuditOperatorFields({
