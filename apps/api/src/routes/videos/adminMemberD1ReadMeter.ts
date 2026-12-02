@@ -45,6 +45,8 @@ export type AdminMemberD1ReadMeter = {
   readCount: () => number;
   /** Prevent any further request reads after the atomic plan is prepared. */
   close: () => number;
+  /** One-shot write handoff; all attempted reads must already be settled. */
+  seal: (expectedCallerQueryCount: number) => number;
 };
 
 /**
@@ -57,6 +59,7 @@ export function createAdminMemberD1ReadMeter(db: D1Database): AdminMemberD1ReadM
     throw new RangeError("video_admin_member_d1_read_meter_invalid_binding");
   }
   let reads = 0;
+  let pendingReads = 0;
   let closed = false;
   const assertOpen = () => {
     if (closed) throw new RangeError(CLOSED);
@@ -81,7 +84,18 @@ export function createAdminMemberD1ReadMeter(db: D1Database): AdminMemberD1ReadM
           const method = Reflect.get(stmt, property, stmt);
           return (...args: unknown[]) => {
             nextRead();
-            return Reflect.apply(method, stmt, args);
+            pendingReads++;
+            try {
+              // D1 read methods return promises. Preserve synchronous throws
+              // from adapters, and count both fulfilled and rejected attempts.
+              return Promise.resolve(Reflect.apply(method, stmt, args)).then(
+                value => { pendingReads--; return value; },
+                error => { pendingReads--; throw error; },
+              );
+            } catch (error) {
+              pendingReads--;
+              throw error;
+            }
           };
         }
         if (property === "run") return forbidden;
@@ -114,6 +128,20 @@ export function createAdminMemberD1ReadMeter(db: D1Database): AdminMemberD1ReadM
       closed = true;
       return reads;
     },
+    seal: expectedCallerQueryCount => {
+      // This is a one-shot transfer of authority, not just a snapshot of
+      // the counter. Cleanup close() remains safe and idempotent.
+      assertOpen();
+      closed = true;
+      if (!Number.isSafeInteger(expectedCallerQueryCount) ||
+          expectedCallerQueryCount < 0 || reads !== expectedCallerQueryCount) {
+        throw new RangeError("video_admin_member_d1_read_meter_count_mismatch");
+      }
+      if (pendingReads !== 0) {
+        throw new RangeError("video_admin_member_d1_read_meter_pending_reads");
+      }
+      return reads;
+    },
   };
 }
 
@@ -129,12 +157,5 @@ export function sealAdminMemberD1ReadMeter(
   meter: AdminMemberD1ReadMeter,
   expectedCallerQueryCount: number,
 ): number {
-  const actualCount = meter.close();
-  // Close first: invalid expected counts must not leave a live read facade.
-  if (!Number.isSafeInteger(expectedCallerQueryCount) ||
-      expectedCallerQueryCount < 0 ||
-      actualCount !== expectedCallerQueryCount) {
-    throw new RangeError("video_admin_member_d1_read_meter_count_mismatch");
-  }
-  return actualCount;
+  return meter.seal(expectedCallerQueryCount);
 }

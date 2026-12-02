@@ -1936,6 +1936,128 @@ test("MIG-0650 U03bp mismatched or invalid execution read count closes D1 access
   } finally { s.sqlite.close(); }
 });
 
+test("MIG-0650 D1 read-meter seal is one-shot and cannot admit an outstanding read", async () => {
+  const { createAdminMemberD1ReadMeter, sealAdminMemberD1ReadMeter } =
+    await import("../src/routes/videos/adminMemberD1ReadMeter.ts");
+  const pendingError = { name: "RangeError", message: "video_admin_member_d1_read_meter_pending_reads" };
+  const closedError = { name: "RangeError", message: "video_admin_member_d1_read_meter_closed" };
+  const mismatchError = { name: "RangeError", message: "video_admin_member_d1_read_meter_count_mismatch" };
+  const providerError = new Error("synthetic read failure");
+  const fixture = () => {
+    const pending = [];
+    let attempts = 0;
+    const statement = {
+      bind() { return this; },
+      first() { return this.all(); },
+      all() {
+        attempts++;
+        return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+      },
+      raw() {
+        attempts++;
+        throw providerError;
+      },
+    };
+    const meter = createAdminMemberD1ReadMeter({ prepare() { return statement; } });
+    return { meter, pending, stmt: meter.binding.prepare("SELECT 1").bind(1),
+      attempts: () => attempts };
+  };
+  for (const method of ["first", "all"]) {
+    for (const settle of ["resolve", "reject"]) {
+      const f = fixture();
+      const result = f.stmt[method]();
+      const observed = result.then(value => ({value}), error => ({error}));
+      assert.equal(f.meter.readCount(), 1);
+      assert.equal(f.attempts(), 1);
+      assert.throws(() => sealAdminMemberD1ReadMeter(f.meter, 1), pendingError);
+      assert.throws(() => f.stmt[method](), closedError);
+      assert.equal(f.attempts(), 1);
+      f.pending[0][settle](settle === "resolve" ? {id: "v_safe"} : providerError);
+      if (settle === "resolve") assert.deepEqual(await observed, {value: {id: "v_safe"}});
+      else assert.equal((await observed).error, providerError);
+      assert.throws(() => sealAdminMemberD1ReadMeter(f.meter, 1), closedError);
+      assert.equal(f.meter.close(), 1);
+      assert.equal(f.meter.close(), 1);
+    }
+  }
+  {
+    const f = fixture();
+    const a = f.stmt.first(), b = f.stmt.all();
+    f.pending[0].resolve("a");
+    assert.equal(await a, "a");
+    assert.throws(() => sealAdminMemberD1ReadMeter(f.meter, 2), pendingError);
+    f.pending[1].resolve("b");
+    assert.equal(await b, "b");
+    assert.equal(f.meter.readCount(), 2);
+    assert.throws(() => sealAdminMemberD1ReadMeter(f.meter, 2), closedError);
+  }
+  {
+    const f = fixture();
+    const a = f.stmt.first(), b = f.stmt.all();
+    const rejected = assert.rejects(b, error => error === providerError);
+    f.pending[0].resolve("a");
+    f.pending[1].reject(providerError);
+    assert.equal(await a, "a");
+    await rejected;
+    assert.throws(() => f.stmt.raw(), error => error === providerError);
+    assert.equal(f.meter.readCount(), 3);
+    assert.equal(f.attempts(), 3);
+    assert.equal(sealAdminMemberD1ReadMeter(f.meter, 3), 3);
+    assert.throws(() => sealAdminMemberD1ReadMeter(f.meter, 3), closedError);
+    assert.equal(f.meter.close(), 3);
+  }
+  {
+    const f = fixture();
+    assert.throws(() => sealAdminMemberD1ReadMeter(f.meter, 1), mismatchError);
+    assert.throws(() => sealAdminMemberD1ReadMeter(f.meter, 0), closedError);
+    assert.equal(f.attempts(), 0);
+  }
+  {
+    const f = fixture();
+    assert.equal(f.meter.close(), 0);
+    assert.throws(() => sealAdminMemberD1ReadMeter(f.meter, 0), closedError);
+  }
+});
+
+
+test("MIG-0650: read-meter budget, settled reads and sealing remain request-local", async () => {
+  const { createAdminMemberD1ReadMeter, sealAdminMemberD1ReadMeter } =
+    await import("../src/routes/videos/adminMemberD1ReadMeter.ts");
+  const limit = 50;
+  const deferred = [];
+  let attempted = 0;
+  const stmt = {
+    bind() { return this; },
+    first() { attempted++; return Promise.resolve({ id: "safe" }); },
+    all() { attempted++; return Promise.reject(new Error("read failed")); },
+    raw() { attempted++; return new Promise(resolve => deferred.push(resolve)); },
+  };
+  const provider = { prepare() { return stmt; } };
+  const a = createAdminMemberD1ReadMeter(provider);
+  const b = createAdminMemberD1ReadMeter(provider);
+  const sa = a.binding.prepare("SELECT 1");
+  const sb = b.binding.prepare("SELECT 1");
+  for (let i = 0; i < limit - 1; i++) {
+    if (i % 2) await assert.rejects(sa.all(), /read failed/);
+    else assert.deepEqual(await sa.first(), { id: "safe" });
+  }
+  const pending = sa.raw();
+  assert.equal(a.readCount(), limit);
+  assert.equal(b.readCount(), 0);
+  assert.equal(attempted, limit);
+  assert.throws(() => sa.first(), /video_admin_member_d1_read_limit_exceeded/);
+  assert.equal(attempted, limit);
+  assert.deepEqual(await sb.first(), { id: "safe" });
+  assert.equal(sealAdminMemberD1ReadMeter(b, 1), 1);
+  assert.throws(() => sealAdminMemberD1ReadMeter(a, limit), /video_admin_member_d1_read_meter_pending_reads/);
+  deferred[0]([["safe"]]);
+  assert.deepEqual(await pending, [["safe"]]);
+  assert.throws(() => sealAdminMemberD1ReadMeter(a, limit), /video_admin_member_d1_read_meter_closed/);
+  assert.equal(a.close(), limit);
+  assert.equal(b.close(), 1);
+  assert.equal(attempted, limit + 1);
+});
+
 test("MIG-0650 U03bn SELECT-only meter refuses DML even when invoked through first/all/raw", async () => {
   const { createAdminMemberD1ReadMeter } =
     await import("../src/routes/videos/adminMemberD1ReadMeter.ts");
