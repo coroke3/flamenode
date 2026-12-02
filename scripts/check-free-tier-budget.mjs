@@ -6,7 +6,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   parseCronExpressions,
-  parseQueueConsumerBlocks,
+  checkQueueConsumerBudget,
+  checkQueueTopology,
   readWorkerConfigs,
 } from "./free-tier-worker-configs.mjs";
 import {
@@ -16,6 +17,7 @@ import {
 import {
   QUEUE_FREE_TIER_BUDGET,
   QUEUE_NAMES,
+  QUEUE_BINDING_NAMES,
 } from "../src/lib/queues/wakeBudget.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -28,46 +30,31 @@ const OFFICIAL_FREE_LIMITS = Object.freeze({
 });
 
 
-const rootWrangler = fs.readFileSync(path.join(REPO_ROOT, "wrangler.toml"), "utf8");
-assert.match(rootWrangler, /^\[assets\][\s\S]*?^run_worker_first\s*=\s*false\s*$/m);
 const workerConfigs = readWorkerConfigs(REPO_ROOT);
-for (const config of [
-  { filePath: path.join(REPO_ROOT, "wrangler.toml"), text: rootWrangler },
-  ...workerConfigs,
-]) {
+const rootWrangler = workerConfigs[0].text;
+assert.match(rootWrangler, /^\[assets\][\s\S]*?^run_worker_first\s*=\s*false\s*$/m);
+for (const config of workerConfigs) {
   assert.doesNotMatch(
     config.text,
-    /^\[limits\]\s*$|^\s*cpu_ms\s*=/m,
+    /^\s*\[\s*limits\s*\]\s*(?:#.*)?$|^\s*cpu_ms\s*=/m,
     `${path.relative(REPO_ROOT, config.filePath)} must not override the Free CPU budget`,
   );
 }
 const cronCount = workerConfigs.reduce(
   (count, config) => count + parseCronExpressions(config.text).length,
-  parseCronExpressions(rootWrangler).length,
+  0,
 );
 assert.ok(
   cronCount <= OFFICIAL_FREE_LIMITS.workerCronTriggersPerAccount,
   `Cron triggers ${cronCount} exceed the Free account cap of ${OFFICIAL_FREE_LIMITS.workerCronTriggersPerAccount}`,
 );
 
-const consumers = workerConfigs.flatMap((config) =>
-  parseQueueConsumerBlocks(config.text).map((block) => ({
-    file: path.relative(REPO_ROOT, config.filePath),
-    block,
-  })),
-);
-for (const { file, block } of consumers) {
-  const retries = Number(block.match(/^max_retries\s*=\s*(\d+)\s*$/m)?.[1]);
-  const concurrency = Number(block.match(/^max_concurrency\s*=\s*(\d+)\s*$/m)?.[1]);
-  const batchSize = Number(block.match(/^max_batch_size\s*=\s*(\d+)\s*$/m)?.[1]);
-  const deadLetterQueue = block.match(/^dead_letter_queue\s*=\s*["']([^"']+)["']\s*$/m)?.[1];
-  assert.ok(Number.isInteger(retries) && retries <= 3, `${file}: queue retries must stay bounded to at most 3`);
-  assert.equal(concurrency, QUEUE_FREE_TIER_BUDGET.maxConcurrency, `${file}: queue concurrency drift`);
-  assert.ok(Number.isInteger(batchSize) && batchSize <= 10, `${file}: queue batch size exceeds the bounded batch guard`);
-  assert.ok(deadLetterQueue, `${file}: every queue consumer must route exhausted retries to a DLQ`);
-}
+const consumers = checkQueueConsumerBudget(workerConfigs, QUEUE_FREE_TIER_BUDGET.maxConcurrency, REPO_ROOT);
 
-const queueNameCount = Object.keys(QUEUE_NAMES).length;
+const topology = checkQueueTopology(workerConfigs, QUEUE_NAMES, QUEUE_BINDING_NAMES);
+const queueNameCount = topology.queues;
+assert.equal(Object.keys(QUEUE_NAMES).length, queueNameCount, "Canonical Queue inventory drift");
+assert.equal(consumers, topology.consumers, "Queue consumer inventory drift");
 const normalOperations = QUEUE_FREE_TIER_BUDGET.maxNormalOperationsPerDay;
 const reservedOperations = QUEUE_FREE_TIER_BUDGET.reservedOperationsPerDay;
 const normalMessages = QUEUE_FREE_TIER_BUDGET.maxNormalMessagesPerDay;
@@ -107,7 +94,8 @@ console.log(
       cronTriggers: `${cronCount}/${OFFICIAL_FREE_LIMITS.workerCronTriggersPerAccount}`,
       queue: {
         queues: queueNameCount,
-        consumers: consumers.length,
+        consumers,
+        producers: topology.producers,
         normalMessagesPerDay: normalMessages,
         normalOperationsPerDay: normalOperations,
         reservedOperationsPerDay: reservedOperations,
