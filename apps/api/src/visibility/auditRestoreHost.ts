@@ -110,6 +110,18 @@ function auditManifestReadPort(bucket: R2Bucket) {
               if (typeof text !== "string") {
                 throw new Error("public_visibility_manifest_malformed");
               }
+              // The shared reader trusts a supplied size and skips its
+              // decoded-body cap. A contradictory receipt must not bypass it.
+              // At most three UTF-8 bytes per UTF-16 code unit; avoid encoding
+              // the small common case and the obviously oversized case.
+              // With no size the shared reader already checks actual bytes.
+              if (size !== undefined && (
+                text.length > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES ||
+                (text.length * 3 > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES &&
+                  new TextEncoder().encode(text).byteLength > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES)
+              )) {
+                throw new Error("public_visibility_manifest_too_large");
+              }
               return text;
             } catch (error) {
               releaseFailedAuditManifestRead(object);

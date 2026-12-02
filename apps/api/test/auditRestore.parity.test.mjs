@@ -16,6 +16,7 @@ import {
 } from "@flamenode/server-core/publicCache/eventExportKeys";
 import { createAdminD1, seedBase, seedEvent } from "./helpers/sqliteD1.mjs";
 import { publicJsonCacheUrl } from "@flamenode/server-core/publicCache/delete";
+import { PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES } from "@flamenode/server-core/visibility/manifestCore";
 
 const SITE = "https://app.flamenode.example";
 const ADMIN = {
@@ -1279,17 +1280,25 @@ test("T04 successful event audit restore evicts all eight scheduled export varia
 // pins the important safety effect: no audited D1 visibility mutation, no
 // public cache delete and no loss of a preexisting foreign visibility fence.
 // Real Cloudflare R2 returning blank ETag is NOT asserted or assumed.
-test("T04 #659 blank existing R2 ETag refuses event/video restore before D1 commit", async () => {
+test("T04 #659 invalid ETag or oversized manifest body refuses event/video restore before D1 commit", async () => {
   for (const scenario of [
     { kind: "event", auditId: "event-audit", entityId: "ev-1",
       table: "events", seed: seedVisibilityRestore },
     { kind: "video", auditId: "video-audit", entityId: "vid-restore",
       table: "videos", seed: seedVideoVisibilityRestore },
-  ]) {
+  ].flatMap(scenario => ["etag", "understated-body"].map(fault => ({ ...scenario, fault })))) {
     const ctx = setup();
     scenario.seed(ctx);
     const { state, bucket } = visibilityManifestBucket();
-    state.etag = "";
+    if (scenario.fault === "etag") state.etag = "";
+    else {
+      const get = bucket.get;
+      bucket.get = async key => {
+        const object = await get(key);
+        const text = await object.text();
+        return { ...object, text: async () => text + " ".repeat(PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES) };
+      };
+    }
     const foreignBlock = {
       entity_type: "event", entity_id: "foreign-protected-event",
       fence_token: "foreign-block-token-must-survive", blocked_at: 100,
@@ -1304,13 +1313,13 @@ test("T04 #659 blank existing R2 ETag refuses event/video restore before D1 comm
     try {
       const response = await ctx.request({
         audit_id: scenario.auditId,
-        reason: "不正ETagで監査復元を禁止",
+        reason: "不正R2取得結果で監査復元を禁止",
         confirm_text: `RESTORE ${scenario.auditId}`,
       }, { Origin: SITE }, { BUCKET: bucket, PUBLIC_VISIBILITY_GUARD_MODE: "enforce" });
       assert.equal(response.status, 200, scenario.kind);
       assert.equal(response.headers.get("Cache-Control"), "private, no-store");
       const result = await response.json();
-      assert.equal(result.ok, false, scenario.kind + ": malformed R2 ETag must fail closed");
+      assert.equal(result.ok, false, scenario.kind + "/" + scenario.fault + ": malformed R2 receipt must fail closed");
       assert.equal(state.puts, 0,
         scenario.kind + ": never downgrade conditional R2 CAS to unconditional PUT");
       assert.deepEqual(state.manifest, originalManifest,

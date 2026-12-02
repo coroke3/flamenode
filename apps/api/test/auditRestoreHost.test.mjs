@@ -695,6 +695,61 @@ test("U01 CAS read snapshots size once and rejects invalid size before text", as
   }
 });
 
+test("U01 CAS known metadata cannot bypass the decoded UTF-8 manifest cap", async () => {
+  const manifest = { schema_version: 1, revision: 2, generated_at: 1, entities: [] };
+  const encoded = JSON.stringify(manifest);
+  const max = PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES;
+  const prefix = encoded.slice(0, -1) + ',"padding":"';
+  const suffix = '"}';
+  const atBytes = (unit, target) => {
+    const room = target - Buffer.byteLength(prefix + suffix);
+    const unitBytes = Buffer.byteLength(unit);
+    return prefix + unit.repeat(Math.floor(room / unitBytes)) + "a".repeat(room % unitBytes) + suffix;
+  };
+  for (const unit of ["a", "あ", "😀"]) {
+    for (const target of [max - 1, max, max + 1]) {
+      const text = atBytes(unit, target);
+      assert.equal(Buffer.byteLength(text), target);
+      // Use ordinary correct metadata or a small contradictory receipt.
+      // Retain the absent-metadata shared-reader fallback as well.
+      for (const size of [undefined, 1, Math.min(target, max)]) {
+        for (const mode of target > max && size !== undefined
+          ? ["direct", "create", "update"] : ["direct"]) {
+          let gets = 0, puts = 0, cancels = 0, mutations = 0;
+          const current = host({ BUCKET: {
+            get: async () => {
+              gets++;
+              return { etag: "existing", size, text: async () => text,
+                body: { cancel: async () => { cancels++; } } };
+            },
+            put: async (_key, _value, opts) => {
+              puts++;
+              if (mode === "create") assert.equal(opts.onlyIf.get("If-None-Match"), "*");
+              else assert.equal(opts.onlyIf.etagMatches, "stale");
+              return null;
+            },
+          } });
+          if (target <= max) {
+            assert.deepEqual(await current.manifest.read(), { manifest, etag: "existing" });
+            assert.equal(cancels, 0);
+          } else {
+            const run = mode === "direct" ? () => current.manifest.read()
+              : () => current.manifest.write(manifest, {
+                ifMatchEtag: mode === "create" ? null : "stale",
+                mutateOnConflict: latest => { mutations++; return latest; },
+              });
+            await assert.rejects(run, { message: "public_visibility_manifest_too_large" });
+            assert.equal(cancels, size === undefined ? 0 : gets);
+          }
+          assert.equal(gets, mode === "direct" ? 1 : 3);
+          assert.equal(puts, mode === "direct" ? 0 : 3);
+          assert.equal(mutations, 0);
+        }
+      }
+    }
+  }
+});
+
 test("U01 CAS failed manifest text reads release the body without changing the original failure", async () => {
   const manifest = { schema_version: 1, revision: 2, generated_at: 1, entities: [] };
   const encoded = JSON.stringify(manifest);
@@ -780,7 +835,7 @@ test("U01 CAS failed manifest reads cannot wait indefinitely on body cancellatio
   const manifest = { schema_version: 1, revision: 2, generated_at: 1, entities: [] };
   const encoded = JSON.stringify(manifest);
   for (const mode of ["direct", "create", "update"]) {
-    for (const failure of ["etag", "size", "text", "nonstring"]) {
+    for (const failure of ["etag", "size", "text", "nonstring", "understated-body"]) {
       let gets = 0, puts = 0, cancels = 0, mutations = 0, textReads = 0;
       let finish, timer;
       const pending = new Promise(resolve => { finish = resolve; });
@@ -797,6 +852,7 @@ test("U01 CAS failed manifest reads cannot wait indefinitely on body cancellatio
             text: async () => {
               textReads++;
               if (failure === "nonstring") return {};
+              if (failure === "understated-body") return encoded + " ".repeat(PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES);
               throw new Error("PRIVATE_R2_READ_CLEANUP_CANARY");
             },
           };
@@ -804,7 +860,7 @@ test("U01 CAS failed manifest reads cannot wait indefinitely on body cancellatio
         put: async () => { puts++; return null; },
       } });
       const expected = failure === "etag" ? "public_visibility_manifest_precondition_failed"
-        : failure === "size" ? "public_visibility_manifest_too_large"
+        : failure === "size" || failure === "understated-body" ? "public_visibility_manifest_too_large"
         : failure === "nonstring" ? "public_visibility_manifest_malformed"
         : mode === "direct" ? "public_visibility_manifest_read_failed" : "public_visibility_manifest_put_failed";
       const result = assert.rejects(
