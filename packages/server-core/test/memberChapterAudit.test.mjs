@@ -96,3 +96,32 @@ test("MIG-0650 U03d-2b: migration retains one shared chapter logic provider", as
   assert.doesNotMatch(source, /function managedChapterRowsEqual\s*\(/);
   assert.doesNotMatch(source, /function buildChapterAuditSummary\s*\(/);
 });
+
+test("MIG-0650 SA-085: keyed chapter delta retains legacy sort and full-size parity", () => {
+  const duplicate = [row({ id: "same", note: "first" }), row({ id: "same", note: "second" })];
+  assert.equal(managedChapterRowsEqual(duplicate, duplicate.map(r => ({ ...r }))), true);
+  assert.equal(managedChapterRowsEqual(duplicate, [...duplicate].reverse()), false);
+  const distinct = [row({ id: "same", note: "first" }), row({ id: "different", note: "second" })];
+  assert.equal(managedChapterRowsEqual(distinct, duplicate), false);
+  assert.equal(managedChapterRowsEqual(duplicate, distinct), false);
+
+  const legacy = ["\u0000", "\u007f", "日本語", "😀", "\ud800", "\udc00", "\ufffd"]
+    .map((id, i) => row({ id, chapter_time: i }));
+  assert.equal(managedChapterRowsEqual(legacy, legacy.map(r => ({ ...r, updated_at: 9 }))), true);
+  assert.equal(managedChapterRowsEqual(legacy, legacy.map(r =>
+    r.id === "\ud800" ? { ...r, chapter_label: "changed" } : r)), false);
+
+  const full = Array.from({ length: 3000 }, (_, i) => row({
+    id: "vm" + Math.floor(i / 30) + ":member:" + (i % 30), chapter_time: i,
+  }));
+  const reordered = [...full].reverse().map(r => ({ ...r, created_at: 3, updated_at: 4 }));
+  assert.equal(managedChapterRowsEqual(full, reordered), true);
+  assert.equal(managedChapterRowsEqual(reordered, full), true);
+  assert.equal(full[0].id, "vm0:member:0");
+  assert.equal(reordered[0].id, "vm99:member:29");
+  assert.equal(managedChapterRowsEqual(full, [
+    ...reordered.slice(0, -1), { ...reordered.at(-1), id: reordered[0].id },
+  ]), false);
+  reordered[1499].note = "changed";
+  assert.equal(managedChapterRowsEqual(full, reordered), false);
+});

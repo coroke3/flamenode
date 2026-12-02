@@ -150,3 +150,41 @@ test("MIG-0650 shared member read fails closed on absent or contradictory count 
     assert.equal(reads, 1);
   }
 });
+
+test("MIG-0650 fused member read rejects inconsistent selected snapshots before planning", async () => {
+  const member = {
+    row_kind: 0, hidden_count: null, id: "m1", video_id: "v1",
+    x_user_id: "ALICE", name: "Alice", role: null, comment: null,
+    order_index: 0, can_edit: 1, is_public_member: 0,
+    edit_granted_by_auth_user_id: null, edit_granted_at: null, edit_updated_at: null,
+  };
+  const count = n => ({ row_kind: 1, hidden_count: n });
+  for (const receipts of [
+    [{ ...member, video_id: "v2" }, count(1)],
+    [member, { ...member }, count(2)],
+    [{ ...member, x_user_id: null }, count(1)],
+    [{ ...member, id: undefined }, count(1)],
+    [{ ...member, name: undefined }, count(1)],
+    [{ ...member, role: false }, count(1)],
+    [{ ...member, order_index: NaN }, count(1)],
+    [{ ...member, can_edit: "1" }, count(1)],
+    [{ ...member, is_public_member: undefined }, count(1)],
+    [{ ...member, edit_granted_at: Infinity }, count(1)],
+    [{ ...member, edit_updated_at: undefined }, count(1)],
+    [{ ...member, edit_granted_by_auth_user_id: 1 }, count(1)],
+    [member, count(0)],
+  ]) {
+    let reads = 0;
+    const db = { async all() { reads++; return receipts; } };
+    await assert.rejects(loadPermissionMembersRead(db, "v1", ["alice"]),
+      /permission_members_read_invalid_receipt/);
+    assert.equal(reads, 1);
+  }
+  const valid = { ...member, future_transport_field: "not a member column" };
+  const result = await loadPermissionMembersRead({ async all() { return [count(2), valid]; } },
+    "v1", ["alice"]);
+  assert.equal(result.ok, true);
+  assert.equal(result.currentHiddenEditorCount, 2);
+  assert.deepEqual(Object.keys(result.existingRows[0]).sort(), [...columns].sort());
+  assert.equal(result.rowsByXid.get("alice")[0].id, "m1");
+});

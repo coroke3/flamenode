@@ -2,7 +2,7 @@ import { sql } from "drizzle-orm";
 import { videoMembers } from "@flamenode/db/schema";
 import { MAX_VIDEO_MEMBERS, MAX_VIDEO_HIDDEN_EDITORS } from "@flamenode/domain/video/atomicLimits";
 import { normalizeXId } from "@flamenode/domain/xid";
-import { compareSqliteBinaryText } from "./memberSetSnapshot.ts";
+import { compareSqliteBinaryText, toVideoMemberSnapshotRow } from "./memberSetSnapshot.ts";
 import type { ServerCoreDb } from "../db.ts";
 
 type MemberRow = typeof videoMembers.$inferSelect;
@@ -57,6 +57,8 @@ export async function loadPermissionMembersRead(
            END
   `);
   const existingRows: MemberRow[] = [];
+  const selectedIds = new Set<string>();
+  let selectedHiddenEditorCount = 0;
   let currentHiddenEditorCount: number | null | undefined;
   if (!Array.isArray(receipts) || receipts.length > existingRowLimit + 1) {
     throw new Error("permission_members_read_invalid_receipt");
@@ -74,13 +76,30 @@ export async function loadPermissionMembersRead(
       currentHiddenEditorCount = receipt.hidden_count;
     } else if (receipt.row_kind === 0 && receipt.hidden_count === null) {
       const { row_kind: _, hidden_count: __, ...row } = receipt;
-      existingRows.push(row);
+      // Raw D1 receipts must obey the projection's scope, PK uniqueness and
+      // scalar schema before any permission plan can consume their before-image.
+      if (typeof row.id !== "string" || row.video_id !== videoId ||
+          typeof row.x_user_id !== "string" || selectedIds.has(row.id) ||
+          typeof row.name !== "string" ||
+          [row.role, row.comment, row.edit_granted_by_auth_user_id].some(
+            (value) => value !== null && typeof value !== "string",
+          ) ||
+          ![row.order_index, row.can_edit, row.is_public_member].every(Number.isFinite) ||
+          [row.edit_granted_at, row.edit_updated_at].some(
+            (value) => value !== null && !Number.isFinite(value),
+          )) {
+        throw new Error("permission_members_read_invalid_receipt");
+      }
+      selectedIds.add(row.id);
+      if (row.is_public_member === 0) selectedHiddenEditorCount++;
+      existingRows.push(toVideoMemberSnapshotRow(row));
     } else {
       throw new Error("permission_members_read_invalid_receipt");
     }
   }
   if (existingRows.length > existingRowLimit || currentHiddenEditorCount === undefined ||
-      (currentHiddenEditorCount === null) !== (existingRows.length === existingRowLimit)) {
+      (currentHiddenEditorCount === null) !== (existingRows.length === existingRowLimit) ||
+      (currentHiddenEditorCount !== null && currentHiddenEditorCount < selectedHiddenEditorCount)) {
     throw new Error("permission_members_read_invalid_receipt");
   }
   if (currentHiddenEditorCount === null) {
