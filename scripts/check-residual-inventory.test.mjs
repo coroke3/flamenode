@@ -707,3 +707,35 @@ test("T70: duplicate or early count markers cannot hide a damaged row",()=>{
   assert.throws(()=>readInventoryRows(docs.replace(row,row+"\n"+marker+" early\n"+broken)),
     /count marker must be unique/);
 });
+
+
+test("T71: prototype-named TOML vars are ordinary keys and duplicates fail closed",()=>{
+  for(const [path,source] of [["wrangler.toml",web],[fastPath,fast],[contentPath,content],[syncPath,sync]]) {
+    const addVars=(lines)=>source.includes("\n[vars]\n")
+      ? source.replace("\n[vars]\n","\n[vars]\n"+lines+"\n")
+      : source+"\n[vars]\n"+lines+"\n";
+    for(const key of ["__proto__","constructor","toString","hasOwnProperty","__defineGetter__"]) {
+      const single=addVars(key+' = "redacted-example-a"');
+      assert.deepEqual(extractConfigRows(single,path),extractConfigRows(source,path));
+      const duplicate=addVars(key+' = "redacted-example-a"\n'+key+' = "redacted-example-b"');
+      assert.throws(()=>extractConfigRows(duplicate,path),
+        error=>error.message.includes("duplicate vars key "+key)&&!error.message.includes("redacted-example"));
+    }
+  }
+});
+
+test("T72: prototype-named vars participate in Worker Env binding collision checks",()=>{
+  for(const [path,source] of [["wrangler.toml",web],[fastPath,fast],[contentPath,content],[syncPath,sync]]) {
+    for(const key of ["__proto__","constructor","toString","hasOwnProperty","__defineGetter__"]) {
+      const extra='\n[[r2_buckets]]\nbinding = "'+key+'"\nbucket_name = "audit-test-bucket"\n';
+      const bindingOnly=source+extra;
+      assert.ok(extractConfigRows(bindingOnly,path).some(row=>row.kind==="r2.binding"&&row.setting===key));
+      const collision=source.includes("\n[vars]\n")
+        ? source.replace("\n[vars]\n","\n[vars]\n"+key+' = "redacted-example-secret"\n')+extra
+        : source+"\n[vars]\n"+key+' = "redacted-example-secret"\n'+extra;
+      assert.throws(()=>extractConfigRows(collision,path),
+        error=>error.message.includes("binding name collision "+key+" (vars and r2.binding)")&&
+          !error.message.includes("redacted-example"));
+    }
+  }
+});

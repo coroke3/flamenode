@@ -160,7 +160,10 @@ function required(fields,key,where) {
 }
 export function extractConfigRows(source,config) {
   if(!CONFIGS.includes(config)) throw Error("unsupported config: "+config);
-  const blocks=[{section:"",fields:{},line:1}];
+  // TOML bare keys may equal Object.prototype names. Store fields in
+  // dictionaries without inherited setters so duplicate and Env collision
+  // checks also see __proto__ as an ordinary own property.
+  const blocks=[{section:"",fields:Object.create(null),line:1}];
   const singletonSections=new Set();
   source.split(/\r?\n/).forEach((raw,index)=>{
     let line;
@@ -182,7 +185,7 @@ export function extractConfigRows(source,config) {
           throw Error(config+":"+(index+1)+": duplicate TOML section "+m[2]);
         singletonSections.add(m[2]);
       }
-      blocks.push({section:m[2],fields:{},line:index+1});
+      blocks.push({section:m[2],fields:Object.create(null),line:index+1});
       return;
     }
     const block=blocks.at(-1), m=/^([A-Za-z_][\w-]*)\s*=\s*(.+)$/.exec(line);
