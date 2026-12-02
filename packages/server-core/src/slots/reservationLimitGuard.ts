@@ -36,17 +36,33 @@ function logicalReservationCountSql(eventId: string, xIdSnapshot: string) {
   `;
 }
 
+// COUNT(DISTINCT ...) has exactly one nonnegative integer result. A missing
+// or malformed receipt is unavailable, not evidence of zero reservations.
+export function decodeLogicalReservationCount(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error("slot_reservation_count_unavailable");
+  }
+  return value;
+}
+
+export function decodeLogicalReservationCountRows(rows: unknown): number {
+  if (!Array.isArray(rows) || rows.length !== 1 || !rows[0] ||
+      typeof rows[0] !== "object" || Array.isArray(rows[0])) {
+    throw new Error("slot_reservation_count_unavailable");
+  }
+  const field = Object.getOwnPropertyDescriptor(rows[0], "reservation_count");
+  return decodeLogicalReservationCount(field && "value" in field ? field.value : undefined);
+}
+
 export async function loadLogicalReservationCountForXId(
   db: ServerCoreDb,
   args: { eventId: string; xIdSnapshot: string | null },
 ): Promise<number> {
   const xIdSnapshot = normalizeXId(args.xIdSnapshot ?? "");
   if (!xIdSnapshot) return 0;
-  const rows = (await db.all(logicalReservationCountSql(args.eventId, xIdSnapshot))) as Array<{
-    reservation_count?: unknown;
-  }>;
-  const count = Number(rows[0]?.reservation_count ?? 0);
-  return Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+  return decodeLogicalReservationCountRows(
+    await db.all(logicalReservationCountSql(args.eventId, xIdSnapshot)),
+  );
 }
 
 export function buildReservationLimitGuardStatement(

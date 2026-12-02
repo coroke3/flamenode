@@ -1470,6 +1470,65 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0657 U03: selected mandatory count corruption cannot start a reservation batch", async () => {
+    const badCounts = [undefined, null, "", "0", "1", true, false, -1, 0.5,
+      NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, {}, []];
+    for (const [user, field] of [
+      ["u_owner", "active_x_count"], ["u_pend", "pending_x_count"],
+    ]) {
+      for (const bad of badCounts) {
+        const w = world();
+        const thaw = freeze();
+        try {
+          await expectMalformedReservationRejected(w, user, row => {
+            assert.equal(row.invalid_snapshot, 0);
+            assert.equal(row[field], 0, "real SQL produces the clean numeric count before injection");
+            if (bad === undefined) delete row[field];
+            else row[field] = bad;
+          }, { eventId: "ev_limit", slot_id: "lim_3", display_name: "Safe", consecutive_count: 1 });
+        } finally {
+          thaw();
+          w.sqlite.close();
+        }
+      }
+    }
+  });
+
+  test("MIG-0657 U03: fallback count consumes exactly one numeric SQL aggregate row", async () => {
+    const { loadLogicalReservationCountForXId, decodeLogicalReservationCountRows } =
+      await import("../../../packages/server-core/src/slots/reservationLimitGuard.ts");
+    const args = { eventId: "ev_limit", xIdSnapshot: "ΟΣ" };
+    const invalid = [undefined, null, {}, [], [null], [{}], [[]], [1],
+      [{ reservation_count: 0 }, { reservation_count: 1 }],
+      [Object.create({ reservation_count: 0 })],
+      ...[undefined, null, "", "0", "1", true, false, -1, 0.5, NaN,
+        Infinity, Number.MAX_SAFE_INTEGER + 1, {}, []].map(reservation_count => [{ reservation_count }])];
+    for (const rows of invalid) {
+      let reads = 0;
+      await assert.rejects(loadLogicalReservationCountForXId({
+        all: async () => { reads++; return rows; },
+      }, args), /slot_reservation_count_unavailable/);
+      assert.equal(reads, 1);
+    }
+    let getterCalls = 0;
+    const accessor = { get reservation_count() { getterCalls++; return 0; } };
+    assert.throws(() => decodeLogicalReservationCountRows([accessor]), /slot_reservation_count_unavailable/);
+    assert.equal(getterCalls, 0);
+    for (const count of [0, 1, 2, Number.MAX_SAFE_INTEGER]) {
+      let reads = 0;
+      assert.equal(await loadLogicalReservationCountForXId({
+        all: async () => { reads++; return [{ reservation_count: count }]; },
+      }, args), count);
+      assert.equal(reads, 1);
+    }
+    let reads = 0;
+    assert.equal(await loadLogicalReservationCountForXId({
+      all: async () => { reads++; throw new Error("must not read"); },
+    }, { ...args, xIdSnapshot: null }), 0);
+    assert.equal(reads, 0);
+  });
+
   test("T02: pending X-ID reservation cap and legacy normalized snapshot match CURRENT", async () => {
     // u_pend has no approved X link, only a pending new_link(x_pend).
     // This exercises the single_pending CTE and pending_x_count, not the

@@ -45,6 +45,7 @@ import type { QueueWakeHostLoader } from "../ports.ts";
 import { commitSlotMutationPlanCore, type SlotCoreBulkMutation } from "./commitSlotMutationPlan.ts";
 import {
   buildReservationLimitGuardStatement,
+  decodeLogicalReservationCount,
   loadLogicalReservationCountForXId,
 } from "./reservationLimitGuard.ts";
 
@@ -989,9 +990,9 @@ export async function reserveSlotCore(
     if (!countKey) {
       currentReservations = 0;
     } else if (countKey === activeCountKey) {
-      currentReservations = Number(snapshot.active_x_count ?? 0);
+      currentReservations = decodeLogicalReservationCount(snapshot.active_x_count);
     } else if (countKey === snapshot.single_pending_count_key) {
-      currentReservations = Number(snapshot.pending_x_count ?? 0);
+      currentReservations = decodeLogicalReservationCount(snapshot.pending_x_count);
     } else if (countKey === normalizeXId(normalizeXId(ctx.pendingCountHint)) &&
         typeof snapshot.pending_hint_count === "number" &&
         Number.isSafeInteger(snapshot.pending_hint_count) && snapshot.pending_hint_count >= 0) {
