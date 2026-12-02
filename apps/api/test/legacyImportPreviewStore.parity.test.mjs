@@ -213,6 +213,76 @@ test("RH-002 shared R2 preview: split multibyte UTF-8 stream still claims and re
   await claimed.release();
 });
 
+test("RH-002 CURRENT and shared R2 preview: cancellation cannot stall rejection; fragmented receipts preserve the claim", async () => {
+  const current = await import("../../../src/lib/import/legacy/previewStore.ts");
+  const shared = { createLegacyImportPreview, claimLegacyImportPreview, LegacyImportPreviewError };
+  for (const api of [current, shared]) {
+    for (const mode of ["metadata", "stream", "invalid", "fragmented"]) {
+      const { bucket, records, calls } = bucketFixture();
+      const input = previewInput();
+      input.plan.warnings.push("日本語😀" + "a".repeat(9000));
+      const credential = await api.createLegacyImportPreview(bucket, input, { now: 1700000000, previewToken: TOKEN });
+      const entry = [...records.values()][0];
+      const original = entry.data;
+      const originalGet = bucket.get;
+      let body, cancels = 0;
+      let finishCancel;
+      const cancellation = new Promise(resolve => { finishCancel = resolve; });
+      bucket.get = async key => {
+        const object = await originalGet(key);
+        const bytes = new TextEncoder().encode(await object.text());
+        let offset = 0, blank = false;
+        body = new ReadableStream({
+          pull(controller) {
+            if (mode === "stream") { controller.enqueue(new Uint8Array(512 * 1024 + 1)); return; }
+            if (mode === "invalid") { controller.enqueue("invalid non-byte chunk"); return; }
+            if (offset === bytes.length) { controller.close(); return; }
+            if (!blank) { blank = true; controller.enqueue(new Uint8Array()); return; }
+            blank = false;
+            const end = Math.min(offset + 1, bytes.length);
+            controller.enqueue(bytes.subarray(offset, end));
+            offset = end;
+          },
+          cancel() { cancels++; return cancellation; },
+        }, { highWaterMark: 0 });
+        return { ...object, size: mode === "metadata" ? 512 * 1024 + 1 : 1, body,
+          text: async () => { throw new Error("must use streamed receipt"); } };
+      };
+      const pending = api.claimLegacyImportPreview(bucket, {
+        authUserId: "owner-a", previewToken: TOKEN, planHash: credential.planHash,
+      }, { now: 1700000001, claimId: CLAIM });
+      let timer;
+      try {
+        if (mode === "fragmented") {
+          const claimed = await pending;
+          assert.equal(claimed.attempt, 1);
+          assert.equal(body.locked, false);
+          assert.equal(cancels, 0);
+          await claimed.release();
+          assert.equal(JSON.parse([...records.values()][0].data).status, "ready");
+          assert.equal(cancels, 0);
+        } else {
+          const rejected = assert.rejects(pending, error => mode === "invalid"
+            ? error instanceof TypeError
+            : error instanceof api.LegacyImportPreviewError && error.code === "plan_too_large");
+          // Always settle the deliberately stalled cancellation in finally.
+          // A regression fails the assertion, rather than hanging the suite.
+          await Promise.race([rejected, new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("rejection blocked on R2 cancellation")), 1000);
+          })]);
+          assert.equal(cancels, 1);
+          assert.equal(body.locked, false);
+          assert.equal(calls.filter(([method]) => method === "put").length, 1);
+          assert.equal([...records.values()][0].data, original);
+        }
+      } finally {
+        clearTimeout(timer);
+        finishCancel();
+      }
+    }
+  }
+});
+
 test("RH-002 shared R2 preview: wrong owner cannot claim another owner's token", async () => {
   const { bucket, records } = bucketFixture();
   const input = previewInput();
