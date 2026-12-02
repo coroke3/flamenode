@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { parseAdminVideoStatusInput, parseManageVideoStatusInput } from "../src/routes/videos/videoStatusInput.ts";
+import { parseAdminVideoStatusInput, parseManageVideoStatusInput, parseAdminModerationCreateInput, parseAdminModerationUpdateInput } from "../src/routes/videos/videoStatusInput.ts";
 import { test } from "node:test";
 import {
   AdminVideoStatusBodySchema,
@@ -253,5 +253,81 @@ test("MIG-0603 U02a-2: aborted and locked body streams never escape as provider 
       await activeReader.cancel();
       activeReader.releaseLock();
     }
+  }
+});
+
+test("MIG-0603 U02b SA-043: bounded create-case decoder preserves CURRENT domain normalization", async () => {
+  const raw = {
+    video_id: " v1 ", case_type: " rights ",
+    public_reason: " " + "a".repeat(1001) + " ", private_note: " " + "b".repeat(2001) + " ",
+    due_at: "2026-12-02T12:34:56", related_x_user_id: " @@MixedCase ", video_status: " private ",
+    actor_user_id: "client-claim", id: "unexpected",
+  };
+  assert.deepEqual(await parseAdminModerationCreateInput(statusRequest(raw)), {
+    ok: true, input: { videoId: "v1", caseType: "rights", publicReason: "a".repeat(1000),
+      privateNote: "b".repeat(2000), dueAt: Date.UTC(2026,11,2,3,34,56)/1000,
+      relatedXUserId: "mixedcase", nextVideoStatus: "private" },
+  });
+  for (const caseType of ["x_reapply","void","duplicate","rights","operator"]) {
+    const result = await parseAdminModerationCreateInput(statusRequest({
+      video_id: 7, case_type: caseType, public_reason: false, private_note: null,
+      due_at: "2026-02-30T10:00", related_x_user_id: "@@", video_status: "unknown",
+    }));
+    assert.deepEqual(result, { ok: true, input: { videoId: "7", caseType, publicReason: "false",
+      privateNote: "", dueAt: null, relatedXUserId: null, nextVideoStatus: null } });
+  }
+  assert.deepEqual(await parseAdminModerationCreateInput(statusRequest({ case_type: "invalid" })),
+    { ok: false, status: 400, message: "video_id が必要です。" });
+  assert.deepEqual(await parseAdminModerationCreateInput(statusRequest({ video_id: "v", case_type: "invalid" })),
+    { ok: false, status: 400, message: "不正な case_type です。" });
+});
+
+test("MIG-0603 U02b SA-044: path-bound case identity, CURRENT status and note normalization", async () => {
+  for (const status of ["resolved","rejected","cancelled","expired"]) {
+    for (const raw of [{ status }, { status: " " + status + " ", id: " c1 " }]) {
+      assert.deepEqual(await parseAdminModerationUpdateInput(statusRequest({
+        ...raw, private_note: " " + "n".repeat(2001), video_status: "voided", actor_user_id: "spoof",
+      }), "c1"), {
+        ok: true, input: { caseId: "c1", status, privateNote: "n".repeat(2000), nextVideoStatus: "voided" },
+      });
+    }
+  }
+  assert.deepEqual(await parseAdminModerationUpdateInput(statusRequest({status:"open"}), "c1"),
+    {ok:false,status:400,message:"不正な status です。"});
+  assert.deepEqual(await parseAdminModerationUpdateInput(statusRequest({status:"open"}), ""),
+    {ok:false,status:400,message:"id が必要です。"});
+  for (const id of ["different", "", null, false]) {
+    assert.deepEqual(await parseAdminModerationUpdateInput(statusRequest({id,status:"resolved"}),"c1"),
+      {ok:false,status:400,message:"入力が不正です。"});
+  }
+  assert.deepEqual(await parseAdminModerationUpdateInput(statusRequest({status:"resolved"})," c1 "),
+    {ok:false,status:400,message:"入力が不正です。"});
+  assert.deepEqual(await parseAdminModerationUpdateInput(statusRequest({status:"resolved",id:7,video_status:"bad"}),"7"),
+    {ok:true,input:{caseId:"7",status:"resolved",privateNote:"",nextVideoStatus:null}});
+});
+
+test("MIG-0603 U02b moderation decoders share bounded JSON and sanitized transport errors", async () => {
+  for (const [parse, valid, fields] of [
+    [parseAdminModerationCreateInput, {video_id:"v",case_type:"void"},
+      ["video_id","case_type","public_reason","private_note","due_at","related_x_user_id","video_status"]],
+    [request => parseAdminModerationUpdateInput(request,"c1"), {status:"resolved"},
+      ["id","status","private_note","video_status"]],
+  ]) {
+    const invalid = {ok:false,status:400,message:"入力が不正です。"};
+    for (const field of fields) for (const value of [[], {}, ["1"]]) {
+      assert.deepEqual(await parse(statusRequest({...valid,[field]:value})), invalid);
+    }
+    for (const body of ["[]","null","{"]) assert.deepEqual(await parse(statusRequest(body)), invalid);
+    const tooLarge = {ok:false,status:413,message:"リクエストが大きすぎます。"};
+    assert.deepEqual(await parse(statusRequest({...valid,private_note:"あ".repeat(22000)})), tooLarge);
+    assert.deepEqual(await parse(statusRequest(valid,{"content-length":"65537"})), tooLarge);
+    const broken = new ReadableStream({start(controller){controller.error(new Error("PRIVATE_BODY_ERROR"));}});
+    assert.deepEqual(await parse(new Request("https://site.example/api/admin/moderation/cases",{
+      method:"POST",body:broken,duplex:"half",
+    })), invalid);
+    const locked = statusRequest(valid);
+    const reader = locked.body.getReader();
+    try { assert.deepEqual(await parse(locked), invalid); }
+    finally { await reader.cancel(); reader.releaseLock(); }
   }
 });

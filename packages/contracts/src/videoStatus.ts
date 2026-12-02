@@ -67,3 +67,26 @@ export function normalizeManageVideoStatusBody(body: ManageVideoStatusBody) {
     andNext: flag(body.and_next),
   };
 }
+
+/** MIG-0603 U02b: SA-043/044 moderation transport only. CURRENT's shared
+ * domain normalizers own enum admission, optional text truncation and dates.
+ * Unknown fields (including actor/authority claims) are never passed through.
+ */
+export const AdminModerationCreateBodySchema = z.object({
+  video_id: formScalar,
+  case_type: formScalar,
+  public_reason: formScalar,
+  private_note: formScalar,
+  due_at: formScalar,
+  related_x_user_id: formScalar,
+  video_status: formScalar,
+});
+
+export const AdminModerationUpdateBodySchema = z.object({
+  // The route's caseId is authoritative; an optional legacy FormData id
+  // must agree with that path after CURRENT normalization.
+  id: formScalar,
+  status: formScalar,
+  private_note: formScalar,
+  video_status: formScalar,
+});

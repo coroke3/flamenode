@@ -9,6 +9,8 @@
  * bounded JSON -> transport normalization -> CURRENT domain validation.
  */
 import {
+  AdminModerationCreateBodySchema,
+  AdminModerationUpdateBodySchema,
   AdminVideoStatusBodySchema,
   ManageVideoStatusBodySchema,
   normalizeAdminVideoStatusBody,
@@ -18,6 +20,14 @@ import {
   validateAdminVideoStatusInput,
   validateManageVideoStatusInput,
 } from "@flamenode/domain/video";
+import {
+  normalizeModerationCaseType,
+  normalizeModerationResolutionStatus,
+  normalizeModerationText,
+  normalizeModerationVideoStatus,
+  normalizeModerationXUserId,
+  parseModerationDueAt,
+} from "@flamenode/domain/admin";
 import { BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "../admin/body.ts";
 
 export type VideoStatusInputResult<T> =
@@ -69,4 +79,54 @@ export async function parseManageVideoStatusInput(request: Request) {
   const validation = validateManageVideoStatusInput(input);
   if (!validation.ok) return invalid(400, validation.message);
   return { ok: true as const, input };
+}
+
+/** SA-043: decode only. Authorization, exact video lookup, duplicate-open
+ * case detection and the audited visibility transition remain host-owned.
+ */
+export async function parseAdminModerationCreateInput(request: Request) {
+  const body = await readStatusJsonBody(request);
+  if (body.kind === "too_large") return invalid(413, BODY_TOO_LARGE_MESSAGE);
+  if (body.kind !== "ok") return invalid(400);
+  const parsed = AdminModerationCreateBodySchema.safeParse(body.value);
+  if (!parsed.success) return invalid(400);
+  const raw = parsed.data;
+  const videoId = String(raw.video_id ?? "").trim();
+  const caseType = normalizeModerationCaseType(String(raw.case_type ?? ""));
+  if (!videoId) return invalid(400, "video_id が必要です。");
+  if (!caseType) return invalid(400, "不正な case_type です。");
+  return { ok: true as const, input: {
+    videoId,
+    caseType,
+    publicReason: normalizeModerationText(String(raw.public_reason ?? ""), 1000),
+    privateNote: normalizeModerationText(String(raw.private_note ?? ""), 2000),
+    dueAt: parseModerationDueAt(String(raw.due_at ?? "")),
+    relatedXUserId: normalizeModerationXUserId(String(raw.related_x_user_id ?? "")),
+    nextVideoStatus: normalizeModerationVideoStatus(String(raw.video_status ?? "")),
+  } };
+}
+
+/** SA-044: caseId is the decoded route parameter, never selected by a
+ * request body. The optional legacy id is admitted only when it agrees.
+ * This does not authorize the case or determine whether it remains open.
+ */
+export async function parseAdminModerationUpdateInput(request: Request, caseId: string) {
+  const body = await readStatusJsonBody(request);
+  if (body.kind === "too_large") return invalid(413, BODY_TOO_LARGE_MESSAGE);
+  if (body.kind !== "ok") return invalid(400);
+  const parsed = AdminModerationUpdateBodySchema.safeParse(body.value);
+  if (!parsed.success) return invalid(400);
+  const raw = parsed.data;
+  if (!caseId || !caseId.trim()) return invalid(400, "id が必要です。");
+  if (caseId !== caseId.trim() || (Object.hasOwn(raw, "id") && String(raw.id ?? "").trim() !== caseId)) {
+    return invalid(400);
+  }
+  const status = normalizeModerationResolutionStatus(String(raw.status ?? ""));
+  if (!status) return invalid(400, "不正な status です。");
+  return { ok: true as const, input: {
+    caseId,
+    status,
+    privateNote: normalizeModerationText(String(raw.private_note ?? ""), 2000),
+    nextVideoStatus: normalizeModerationVideoStatus(String(raw.video_status ?? "")),
+  } };
 }
