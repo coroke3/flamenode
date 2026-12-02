@@ -652,6 +652,36 @@ function readStagedAuditComposedValue(row: object, key: string): unknown {
   return descriptor && "value" in descriptor ? descriptor.value : undefined;
 }
 
+// This bounds the local serialized raw projection, not the D1 transport
+// envelope or the enriched/public HTTP response. Never trust claimed weights
+// alone when provider-decoded scalar values can have expanded.
+function fitsStagedAuditComposedReceiptBudget(records: readonly Record<string, unknown>[], budget: number): boolean {
+  // The records have already been copied into fixed-shape, null-prototype
+  // objects containing only scalar data. Count array framing and stop before
+  // serializing any row whose unescaped strings alone cannot fit.
+  let remaining = budget - 2;
+  if (remaining < 0) return false;
+  const encoder = new TextEncoder();
+  const scratch = new Uint8Array(remaining);
+  for (let index = 0; index < records.length; index++) {
+    if (index !== 0 && --remaining < 0) return false;
+    const record = records[index]!;
+    let lowerBound = 0;
+    for (const value of Object.values(record)) {
+      if (typeof value === "string") {
+        lowerBound += value.length;
+        if (lowerBound > remaining) return false;
+      }
+    }
+    const json = JSON.stringify(record);
+    if (json.length > remaining) return false;
+    const { read, written } = encoder.encodeInto(json, scratch.subarray(0, remaining));
+    if (read !== json.length) return false;
+    remaining -= written;
+  }
+  return true;
+}
+
 export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAuditComposedListReceipt {
   const unavailable = (header: Record<string, unknown> | null = null): StagedAuditComposedListReceipt => ({
     status: "unavailable", header, rows: [], operators: [],
@@ -713,6 +743,8 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
       transferWeight !== metadataTransferWeight + diffWeight + operatorTransferWeight) {
     return unavailable(header);
   }
+
+  if (!fitsStagedAuditComposedReceiptBudget(records, transferWeight)) return unavailable();
 
   const auditRows: Record<string, unknown>[] = [];
   const operatorRows: Record<string, unknown>[] = [];

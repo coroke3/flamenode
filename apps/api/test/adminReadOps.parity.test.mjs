@@ -2025,6 +2025,20 @@ if (runUnderRootTsx(import.meta.url)) {
         copied => { copied[3].operator_name_hex = true; },
         copied => { Object.defineProperty(copied[1], "operator_state", { enumerable: false }); },
       );
+      // Even a fixed-shape scalar can exceed its claimed transfer reservation.
+      // ASCII, multibyte, escaped controls and lone surrogate strings must
+      // fail closed without carrying the oversized provider data forward.
+      for (const oversized of ["x".repeat(49153), "漢".repeat(17000),
+        "\u0000".repeat(9000), "\ud800".repeat(9000)]) {
+        const rejected = mutateReceipt(copied => { copied[1].target_id = oversized; });
+        assert.deepEqual(rejected, {status: "unavailable", header: null, rows: [], operators: []});
+      }
+      const understated = mutateReceipt(copied => {
+        // All column names, tags, masks and header component totals remain
+        // unchanged; only the provider's admitted string expands.
+        copied[1].target_id = "漢".repeat(Math.ceil(copied[0].transfer_weight_total / 3));
+      });
+      assert.deepEqual(understated, {status: "unavailable", header: null, rows: [], operators: []});
       for (const mutate of rejectedReceipts) {
         const rejected = mutateReceipt(mutate);
         assert.equal(rejected.status, "unavailable");
