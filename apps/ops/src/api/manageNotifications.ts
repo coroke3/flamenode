@@ -43,7 +43,13 @@ export async function readManageNotifications(
   search: URLSearchParams,
   signal?: AbortSignal,
 ): Promise<OpsResult<ManageNotificationCenterResponse>> {
-  const result = await getJson<unknown>(fetchFn, notificationCenterPath(search), signal);
+  // The requested private notification endpoint must supply the receipt.
+  // Do not follow redirects or interpret a followed response's body/status.
+  const result = await getJson<unknown>(async (path, init) => {
+    const response = await fetchFn(path, { ...init, redirect: "error" });
+    if (response.redirected) throw new Error("notification_center_redirected");
+    return response;
+  }, notificationCenterPath(search), signal);
   if (result.status !== "ok") return result;
   const parsed = ManageNotificationCenterResponseSchema.safeParse(result.data);
   // A schema-valid but misplaced or contradictory receipt is also unavailable.

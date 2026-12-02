@@ -49,9 +49,48 @@ test("MIG-0725 U02: GET is no-store/same-origin and validates entire contract", 
   assert.equal(result.data.managedEvents[0].id, "a/b");
   assert.equal(request.path, "/api/manage/notifications?event=a%2Fb");
   assert.equal(request.init.method, "GET");
+  assert.equal(request.init.redirect, "error");
   assert.equal(request.init.cache, "no-store");
   assert.equal(request.init.credentials, "same-origin");
   assert.equal(request.init.signal, control.signal);
+});
+
+test("MIG-0725 U02: private notification GET refuses redirects before status or body mapping", async () => {
+  const search = new URLSearchParams("event=a%2Fb&notif=all&status=&unused=ignored");
+  const signal = new AbortController().signal;
+  for (const [status, redirected] of [
+    [200, true], [401, true], [403, true], [404, true], [501, true],
+    [301, false], [302, false], [303, false], [307, false], [308, false],
+  ]) {
+    let calls = 0, bodyReads = 0;
+    const result = await readManageNotifications(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/manage/notifications?event=a%2Fb&notif=all&status=");
+      assert.equal(init.method, "GET");
+      assert.equal(init.redirect, "error");
+      assert.equal(init.credentials, "same-origin");
+      assert.equal(init.cache, "no-store");
+      assert.equal(init.signal, signal);
+      return { status, redirected, json: async () => { bodyReads++; return fixture; } };
+    }, search, signal);
+    assert.deepEqual(result, { status: "unavailable" });
+    assert.equal(calls, 1);
+    assert.equal(bodyReads, 0);
+  }
+  assert.deepEqual(await readManageNotifications(async (_path, init) => {
+    assert.equal(init.redirect, "error");
+    throw new Error("redirect refused");
+  }, search, signal), { status: "unavailable" });
+  assert.equal((await readManageNotifications(async () => response(200, fixture), search, signal)).status, "ok");
+  assert.deepEqual(await readManageNotifications(async () => response(200, {
+    ...fixture, eventFilter: "other-event",
+  }), search, signal), { status: "unavailable" });
+  assert.deepEqual(await readManageNotifications(async () => response(403, {
+    reason: "manage_access_required", redirect: "/dashboard",
+  }), search, signal), { status: "forbidden", reason: "manage_access_required", redirect: "/dashboard" });
+  for (const [status, expected] of [[401, "anonymous"], [404, "notFound"], [501, "unsupported"]]) {
+    assert.deepEqual(await readManageNotifications(async () => response(status, {}), search, signal), { status: expected });
+  }
 });
 
 test("MIG-0725 U02 T03: inaccessible event 404 remains 404 and no data leaks", async () => {
