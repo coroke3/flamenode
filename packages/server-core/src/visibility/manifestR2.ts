@@ -147,6 +147,13 @@ export async function putVisibilityManifestWithCas(
   let lastError: unknown;
   for (let attempt = 0; attempt < MANIFEST_PUT_MAX_RETRIES; attempt += 1) {
     try {
+      // A successful PUT must not make the next read reject our own revision.
+      // In particular, a create-conflict merge or mutator can advance the
+      // last safe integer to an unsafe one. Never overwrite that manifest.
+      const revision = candidate.revision;
+      if (!Number.isSafeInteger(revision) || revision < 0) {
+        throw new Error("public_visibility_manifest_malformed");
+      }
       const body = JSON.stringify(candidate);
       if (utf8ByteLength(body) > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES) {
         throw new Error("public_visibility_manifest_too_large");

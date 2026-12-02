@@ -332,6 +332,86 @@ test("concurrent first upserts merge both blocked entities after create CAS loss
   );
 });
 
+test("manifest PUT never writes a revision its own reader would reject", async () => {
+  const invalid = [Number.MAX_SAFE_INTEGER + 1, -1, 0.5, NaN, Infinity, -Infinity, "1", null, undefined];
+  for (const etag of [undefined, null, "previous"]) {
+    for (const revision of invalid) {
+      let puts = 0, gets = 0;
+      const bucket = {
+        async put() { puts++; return {}; },
+        async get() { gets++; return null; },
+      };
+      const candidate = { ...manifest, revision };
+      assert.equal(normalizePublicVisibilityBlockedEntitiesManifest(candidate), null);
+      await assert.rejects(() => putVisibilityManifestWithCas(bucket, candidate, etag),
+        { message: "public_visibility_manifest_malformed" });
+      assert.equal(puts, 0);
+      assert.equal(gets, 0);
+    }
+    for (const revision of [0, 1, Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER]) {
+      let puts = 0;
+      await putVisibilityManifestWithCas({
+        async put(key, body) {
+          puts++;
+          assert.equal(normalizePublicVisibilityBlockedEntitiesManifest(JSON.parse(body)).revision, revision);
+          return {};
+        },
+        async get() { throw new Error("unexpected read"); },
+      }, { ...manifest, revision }, etag);
+      assert.equal(puts, 1);
+    }
+  }
+});
+
+test("manifest CAS create and release retries stop before publishing an unsafe revision", async () => {
+  const entry = { entity_type: "event", entity_id: "owner-event", fence_token: "owner-token",
+    blocked_at: 100, reason: null };
+  const incoming = { entity_type: "video", entity_id: "new-video", fence_token: "new-token",
+    blocked_at: 101, reason: null };
+  for (const revision of [Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER]) {
+    for (const mode of ["create", "release"]) {
+      let gets = 0, puts = 0, successfulPuts = 0;
+      const committed = { ...manifest, revision, entities: [entry] };
+      let saved = JSON.stringify(committed);
+      const initial = saved;
+      const bucket = {
+        async get() {
+          gets++;
+          const text = saved;
+          return { etag: "winner", text: async () => text };
+        },
+        async put(key, body, options) {
+          puts++;
+          if (puts === 1) return null;
+          assert.equal(options.onlyIf.etagMatches, "winner");
+          assert.ok(normalizePublicVisibilityBlockedEntitiesManifest(JSON.parse(body)));
+          saved = body;
+          successfulPuts++;
+          return {};
+        },
+      };
+      const candidate = { ...manifest, entities: mode === "create" ? [incoming] : [] };
+      const mutate = mode === "release" ? latest => releaseBlockedEntityInManifest(
+        latest, "event", "owner-event", "owner-token", 101) : undefined;
+      const write = () => putVisibilityManifestWithCas(bucket, candidate,
+        mode === "create" ? null : "stale", mutate);
+      if (revision === Number.MAX_SAFE_INTEGER) {
+        await assert.rejects(write, { message: "public_visibility_manifest_malformed" });
+        assert.equal(puts, 1, "only the initial losing CAS may reach R2");
+        assert.equal(successfulPuts, 0);
+        assert.equal(saved, initial);
+      } else {
+        await write();
+        assert.equal(puts, 2);
+        assert.equal(successfulPuts, 1);
+        assert.equal(JSON.parse(saved).revision, Number.MAX_SAFE_INTEGER);
+        assert.deepEqual(JSON.parse(saved).entities, mode === "create" ? [entry, incoming] : []);
+      }
+      assert.equal(gets, 1);
+    }
+  }
+});
+
 test("manifest CAS rejects invalid initial ETags before any bucket operation", async () => {
   for (const etag of ["", " ", "\t\r\n", "\u00a0", "\ufeff", false, 0, NaN, {}, [], 42]) {
     let calls = 0;
