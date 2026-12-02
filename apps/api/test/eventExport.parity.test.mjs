@@ -837,6 +837,98 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(next.headers.ETag, first.headers.ETag);
     assert.equal(d1.stats.writes, 0);
   });
+
+  test("SEC-575 staged single-statement export matches CURRENT relations and rejects revoked visibility", async () => {
+    const { drizzle: drizzleD1 } = await import("drizzle-orm/d1");
+    const { loadEventExportSnapshot, loadEventExportSnapshotSingleReadCandidate } =
+      await import("@flamenode/server-core/eventExport/data");
+    const { buildEventExportPayloadForFormat } = await import("@flamenode/server-core/eventExport/payload");
+    const db = drizzleD1(d1, { schema });
+    reset();
+    sqlite.exec("SAVEPOINT export_single_statement");
+    try {
+      sqlite.exec(`
+        INSERT INTO events (id, title, visibility_status, created_at, updated_at, max_slots_per_video, public_api_enabled)
+          VALUES ('empty-575', 'Empty', 'public', 100, 100, 1, 1);
+        INSERT INTO event_staff (id, event_id, x_user_id, display_name, is_public, created_at, updated_at)
+          VALUES ('ss-public', 'export-event', 'ss-x', 'Public staff', 1, 100, 100),
+                 ('ss-private', 'export-event', 'ss-private-x', 'Private staff', 0, 101, 101);
+        INSERT INTO video_members (id, video_id, x_user_id, name, role, order_index, is_public_member)
+          VALUES ('ss-m1', 'public-video', 'ss-x', '公開メンバー', 'music', 1, 1),
+                 ('ss-m2', 'public-video', NULL, 'Anonymous', NULL, 2, 1),
+                 ('ss-m3', 'public-video', NULL, 'private-member-canary', NULL, 3, 0);
+        INSERT INTO software_catalog (id, name, normalized_name)
+          VALUES ('ss-soft1', 'Z software', 'ss-soft1'), ('ss-soft2', 'A software', 'ss-soft2');
+        INSERT INTO video_softwares (video_id, software_id, raw_label, order_index)
+          VALUES ('public-video', 'ss-soft1', 'Z label', 0), ('public-video', 'ss-soft2', 'A label', 1);
+        INSERT INTO event_custom_questions (id, event_id, question_key, label, sort_order, visibility, is_active)
+          VALUES ('ss-q1','export-event','public_q','Public',1,'public',1),
+                 ('ss-q2','export-event','review_q','Review',2,'review',1),
+                 ('ss-q3','export-event','private_q','private-question-canary',3,'private',1),
+                 ('ss-q4','export-event','inactive_q','inactive-question-canary',4,'public',0);
+        INSERT INTO video_custom_answers (video_id,event_id,question_id,answer_text,answer_json)
+          VALUES ('public-video','export-event','ss-q1','quoted "雪"',NULL),
+                 ('public-video','export-event','ss-q2',NULL,'["yes","no"]'),
+                 ('public-video','export-event','ss-q3','private-answer-canary',NULL),
+                 ('public-video','export-event','ss-q4','inactive-answer-canary',NULL);
+        INSERT INTO video_chapters (id,video_id,x_user_id,chapter_time,chapter_label,note,visibility,created_at,updated_at)
+          VALUES ('ss-c1','public-video','ss-x',0.5,'Public chapter',NULL,'public',100,100),
+                 ('ss-c2','public-video','ss-x',1.25,'private-chapter-canary',NULL,'private',100,100);
+        INSERT INTO video_events (video_id,event_id) VALUES ('public-video','export-event'), ('public-video','hidden-event');
+        INSERT INTO videos (id,title,submitted_by_user_id,creator_display_name,primary_event_id,visibility_status,scheduled_time)
+          VALUES ('ss-shared','Shared','submitter','Creator','hidden-event','public',1700000130);
+        INSERT INTO video_events (video_id,event_id) VALUES ('ss-shared','export-event');
+      `);
+      const check = async (id, expectedReads) => {
+        const start = d1.stats.statements;
+        const old = await loadEventExportSnapshot(db, id);
+        assert.equal(d1.stats.statements - start, expectedReads);
+        const before = d1.stats.statements;
+        const next = await loadEventExportSnapshotSingleReadCandidate(db, id);
+        assert.equal(d1.stats.statements - before, 1, "one logical D1 read");
+        assert.deepEqual(next, old, "exact same snapshot values and ordering");
+        if (next) {
+          for (const format of ["v5", "legacy"]) {
+            assert.equal(JSON.stringify(buildEventExportPayloadForFormat(next, format, 1700000200, "scheduled")),
+              JSON.stringify(buildEventExportPayloadForFormat(old, format, 1700000200, "scheduled")));
+          }
+        }
+        return next;
+      };
+      for (const id of ["hidden-event", "disabled-event", "missing-575"]) assert.equal(await check(id, 1), null);
+      assert.deepEqual((await check("empty-575", 3)).videos, []);
+      const first = await check("export-event", 8);
+      assert.equal(first.videos.length, 2);
+      assert.equal(first.event.public_staff.length, 1);
+      assert.equal(first.videos[0].members.length, 2);
+      assert.equal(first.videos[0].answers.length, 2);
+      assert.equal(first.videos[0].chapters.length, 1);
+      assert.equal(first.videos[0].softwares.length, 2);
+      assert.deepEqual(first.videos[0].event_ids, ["export-event"]);
+      const fixtureText = JSON.stringify(first);
+      assert.doesNotMatch(fixtureText, /private-member-canary|private-answer-canary|inactive-answer-canary|private-chapter-canary/);
+      // Simulate independently revoked fields without changing the event's timestamp.
+      sqlite.exec("UPDATE event_staff SET is_public=0 WHERE id='ss-public'; UPDATE video_members SET is_public_member=0 WHERE id='ss-m1'; UPDATE video_chapters SET visibility='private' WHERE id='ss-c1'");
+      const after = await check("export-event", 8);
+      assert.equal(after.event.public_staff.length, 0);
+      assert.equal(after.videos[0].members.length, 1);
+      assert.equal(after.videos[0].chapters.length, 0);
+      sqlite.exec("UPDATE videos SET visibility_status='private' WHERE id='public-video'");
+      assert.deepEqual((await check("export-event", 8)).videos.map(v=>v.id), ["ss-shared"]);
+      sqlite.exec("UPDATE events SET public_api_enabled=0 WHERE id='export-event'");
+      assert.equal(await check("export-event", 1), null);
+      sqlite.exec("UPDATE events SET public_api_enabled=1 WHERE id='export-event'; UPDATE videos SET visibility_status='public' WHERE id='public-video'");
+      const insertBulk = sqlite.prepare("INSERT INTO videos (id,title,submitted_by_user_id,creator_display_name,primary_event_id,visibility_status,scheduled_time) VALUES (?,?,'submitter','Creator','export-event','public',?)");
+      for (let i=0;i<501;i++) insertBulk.run("ss-bulk-"+i,"bulk "+i,1700000300+i);
+      const bounded = await check("export-event", 8);
+      assert.equal(bounded.videos.length,500);
+      assert.equal(bounded.truncated,true);
+      assert.equal(d1.stats.writes,0);
+    } finally {
+      sqlite.exec("ROLLBACK TO export_single_statement; RELEASE export_single_statement");
+    }
+  });
+
   test("T06: upper bound 500 public videos; record response byte budget (64 KiB)", async () => {
     reset();
     const stmt = sqlite.prepare("INSERT INTO videos (id, title, submitted_by_user_id, creator_display_name, primary_event_id, visibility_status, scheduled_time) VALUES (?, ?, 'submitter', 'creator', 'export-event', 'public', ?)");
