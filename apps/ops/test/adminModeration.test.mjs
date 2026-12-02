@@ -602,3 +602,35 @@ test("MIG-0731 U03: unaddressable case IDs never expose a mutation form", () => 
     assert.doesNotMatch(html, /操作できないケースIDです/);
   }
 });
+
+
+test("MIG-0731 U03: moderation preserves legacy case rows without malformed or normalized navigation", () => {
+  const row = fixture.cases[0];
+  const safe = "a/b &?#+😀";
+  const cases = [
+    { ...row, id: "safe/" + safe, video_id: safe, related_x_user_id: safe, video_title: "Safe video", status: "resolved" },
+    { ...row, id: "..", video_id: "..", related_x_user_id: ".", video_title: "Legacy dot video", status: "resolved" },
+    { ...row, id: "legacy\ud800", video_id: "\ud800", related_x_user_id: "x\n1", video_title: "Legacy malformed video", status: "resolved" },
+    { ...row, id: "missing", video_id: "", related_x_user_id: null, video_title: "Missing video ID", status: "resolved" },
+  ];
+  const html = renderToStaticMarkup(React.createElement(AdminModerationContent, {
+    data: { ...fixture, status: "resolved", cases },
+    filters: { type: "all", status: "resolved", overdue: true },
+  }));
+  const dom = new JSDOM(html);
+  try {
+    const rows = [...dom.window.document.querySelectorAll("tbody tr")];
+    assert.equal(rows.length, cases.length);
+    const hrefs = row => [...row.querySelectorAll("a")].map(a => a.getAttribute("href"));
+    assert.deepEqual(hrefs(rows[0]), [
+      "/admin/videos/" + encodeURIComponent(safe),
+      "/user/" + encodeURIComponent(safe),
+      "/admin/audit?table=video_moderation_cases&record=" + encodeURIComponent("safe/" + safe),
+    ]);
+    assert.deepEqual(hrefs(rows[1]), [null, null, "/admin/audit?table=video_moderation_cases&record=.."]);
+    assert.deepEqual(hrefs(rows[2]), [null, null, null]);
+    assert.deepEqual(hrefs(rows[3]), [null, "/admin/audit?table=video_moderation_cases&record=missing"]);
+    for (const [i, item] of cases.entries()) assert.ok(rows[i].textContent.includes(item.video_title));
+    assert.equal(dom.window.document.querySelectorAll('form input[name="id"]').length, 0);
+  } finally { dom.window.close(); }
+});

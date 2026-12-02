@@ -6,6 +6,7 @@ import type { OpsResult } from "../../api/read.js";
 import {
   createAdminModerationApi, moderationFilters, type ModerationFilters,
 } from "../../api/adminModeration.js";
+import { adminAuditHref, adminResourceHref } from "../../api/adminUsers.js";
 import { useApiResult } from "../useApiResult.js";
 import { FnTable } from "../../components/shared/FnTable.js";
 import { ModerationCaseStatusForm } from "./ModerationCaseStatusForm.js";
@@ -15,6 +16,11 @@ const api = createAdminModerationApi();
 const navigateOnDenial = (destination: string): void => window.location.assign(destination);
 const typeOptions = ["all", "x_reapply", "void", "duplicate", "rights", "operator"] as const;
 const statusOptions = ["all", "open", "resolved", "rejected", "expired", "cancelled"] as const;
+
+/** Preserve CURRENT audit table scope and query encoding, including legacy IDs. */
+function moderationAuditHref(id: string): string | undefined {
+  return adminAuditHref("record", id)?.replace("/admin/audit?", "/admin/audit?table=video_moderation_cases&");
+}
 
 // CURRENT formatUnix displays deadlines in JST regardless of the host zone.
 const moderationDateFormatter = new Intl.DateTimeFormat("ja-JP", {
@@ -103,14 +109,14 @@ export function AdminModerationContent({ data, filters, onSaved, onAccessRevoked
           return <tr key={row.id}>
             <td><span className={"fn-badge " + (overdue ? "fn-badge-danger" : row.status === "open" ? "fn-badge-warning" : "fn-badge-soft")}>
               {row.status}</span><div className="fn-muted" style={{ fontSize: 11 }}>attempt {row.attempt_count}</div></td>
-            <td><a href={"/admin/videos/" + encodeURIComponent(row.video_id)}>
+            <td><a href={adminResourceHref("/admin/videos/", row.video_id)}>
               {row.video_title ?? row.video_id}</a>
               <div className="fn-muted" style={{ fontSize: 11 }}>{row.video_status ?? "video missing"}</div></td>
             <td><code>{row.case_type}</code></td>
             <td className="fn-muted" style={{ fontSize: 11 }}><div>due: {formatSeconds(row.due_at)}</div>
               <div>lock: {formatSeconds(row.locked_until)}</div></td>
             <td>{row.related_x_user_id ?
-              <a href={"/user/" + encodeURIComponent(row.related_x_user_id)}>
+              <a href={adminResourceHref("/user/", row.related_x_user_id)}>
                 {"@" + row.related_x_user_id}</a> : "—"}
               {row.related_x_name ? <div className="fn-muted" style={{ fontSize: 11 }}>{row.related_x_name}</div> : null}</td>
             <td style={{ maxWidth: 320 }}><details><summary>理由とメモ</summary>
@@ -122,8 +128,7 @@ export function AdminModerationContent({ data, filters, onSaved, onAccessRevoked
                 ? <ModerationCaseStatusForm caseId={row.id} onSaved={onSaved}
                     onAccessRevoked={onAccessRevoked} canSubmit={canSubmit} client={client} />
                 : <span aria-label="未移植操作">更新操作は未移植</span>
-              : <a className="fn-btn fn-btn-ghost fn-btn-sm" href={"/admin/audit?table=video_moderation_cases&record=" +
-                  encodeURIComponent(row.id)}>監査</a>}</td>
+              : <a className="fn-btn fn-btn-ghost fn-btn-sm" href={moderationAuditHref(row.id)}>監査</a>}</td>
           </tr>;
         })}{data.cases.length === 0 ?
           <tr><td colSpan={7} style={{ padding: 18, textAlign: "center" }}><span className="fn-muted fn-text-sm">該当するケースはありません。</span></td></tr> : null}</tbody>
