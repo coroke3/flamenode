@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { parseCronExpressions, parseQueueConsumerBlocks, readWorkerConfigs } from "./free-tier-worker-configs.mjs";
+import { parseCronExpressions, parseQueueConsumerBlocks, readWorkerConfigs, checkQueueConsumerBudget } from "./free-tier-worker-configs.mjs";
 import { WORKER_TARGETS } from "./new-worker-dry-run.mjs";
 
 function withFixture(run) {
@@ -11,12 +11,15 @@ function withFixture(run) {
   try {
     fs.mkdirSync(path.join(root, "workers", "current"), { recursive: true });
     fs.mkdirSync(path.join(root, "workers", "unconfigured"));
+    fs.writeFileSync(path.join(root, "wrangler.toml"), 'name = "legacy-web"\n');
     fs.writeFileSync(path.join(root, "workers", "current", "wrangler.toml"), 'name = "current"\n');
     for (const target of WORKER_TARGETS) {
       const configPath = path.join(root, target.config);
       fs.mkdirSync(path.dirname(configPath), { recursive: true });
       fs.writeFileSync(configPath, `name = "${target.name}"\n`);
     }
+    fs.mkdirSync(path.join(root, "apps", "ops"), { recursive: true });
+    fs.writeFileSync(path.join(root, "apps", "ops", "wrangler.toml"), 'name = "ops"\n');
     run(root);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -27,9 +30,9 @@ test("free-tier audit includes CURRENT and all TARGET Worker configs", () => {
   withFixture((root) => {
     const configs = readWorkerConfigs(root);
     const paths = configs.map(({ filePath }) => path.relative(root, filePath).split(path.sep).join("/"));
-    assert.deepEqual(paths, ["workers/current/wrangler.toml", ...WORKER_TARGETS.map((target) => target.config)]);
+    assert.deepEqual(paths, ["wrangler.toml", "workers/current/wrangler.toml", ...WORKER_TARGETS.map((target) => target.config), "apps/ops/wrangler.toml"]);
     assert.deepEqual(configs.map(({ text }) => text.trim()), [
-      'name = "current"', 'name = "site"', 'name = "api"', 'name = "app"',
+      'name = "legacy-web"', 'name = "current"', 'name = "site"', 'name = "api"', 'name = "app"', 'name = "ops"',
     ]);
   });
 });
@@ -63,4 +66,64 @@ test("free-tier audit passes TARGET limits, cron and consumer declarations to th
     const configs = readWorkerConfigs(root);
     assert.match(configs.find(({ filePath }) => filePath === apiConfig).text, /cpu_ms = 100[\s\S]*crons = \[[\s\S]*\[\[queues\.consumers\]\]/);
   });
+});
+
+test("missing legacy and Ops templates cannot silently shrink the audited set", () => {
+  for (const config of ["wrangler.toml", "apps/ops/wrangler.toml"]) {
+    withFixture((root) => {
+      fs.rmSync(path.join(root, config));
+      assert.throws(() => readWorkerConfigs(root), /ENOENT/);
+    });
+  }
+});
+
+const boundedConsumer = [
+  "  [[ queues . consumers ]] # whitespace is valid TOML",
+  '  queue = "q"',
+  '  dead_letter_queue = "q-dlq"',
+  "  max_retries = 3",
+  "  max_concurrency = 1",
+  "  max_batch_size = 10",
+].join("\n");
+
+test("root and Ops consumers are checked, and whitespace cannot hide them", () => {
+  withFixture((root) => {
+    for (const config of ["wrangler.toml", "apps/ops/wrangler.toml"]) {
+      fs.appendFileSync(path.join(root, config), boundedConsumer + "\n");
+    }
+    assert.equal(checkQueueConsumerBudget(readWorkerConfigs(root), 1, root), 2);
+    for (const config of ["wrangler.toml", "apps/ops/wrangler.toml"]) {
+      const file = path.join(root, config);
+      const original = fs.readFileSync(file, "utf8");
+      for (const size of [0, 11]) {
+        fs.writeFileSync(file, original.replace("max_batch_size = 10", "max_batch_size = " + size));
+        assert.throws(() => checkQueueConsumerBudget(readWorkerConfigs(root), 1, root), /batch size must be between 1 and 10/);
+      }
+      fs.writeFileSync(file, original);
+    }
+  });
+});
+
+test("consumer options cannot be borrowed from a following singleton table", () => {
+  const text = boundedConsumer.replace("  max_batch_size = 10", "[vars]\nmax_batch_size = 10");
+  const configs = [{filePath: "/fixture/wrangler.toml", text}];
+  assert.equal(parseQueueConsumerBlocks(text).length, 1);
+  assert.doesNotMatch(parseQueueConsumerBlocks(text)[0], /max_batch_size/);
+  assert.throws(() => checkQueueConsumerBudget(configs, 1, "/fixture"), /batch size/);
+  assert.throws(() => parseQueueConsumerBlocks('[["queues".consumers]]\nqueue = "q"'), /Unsupported Wrangler table syntax/);
+  assert.throws(() => parseQueueConsumerBlocks("[queues.consumers]"), /array table/);
+});
+
+test("consumer budget rejects duplicate, unsafe or malformed required values", () => {
+  const check = (text) => checkQueueConsumerBudget([{filePath: "/fixture/wrangler.toml", text}], 1, "/fixture");
+  assert.equal(check(boundedConsumer), 1);
+  for (const size of ["0", "11", "01", "9007199254740992", "-1", '"10"']) {
+    assert.throws(() => check(boundedConsumer.replace("max_batch_size = 10", "max_batch_size = " + size)), /batch size/);
+  }
+  for (const [field, value, expected] of [
+    ["max_retries", "4", /retries/], ["max_concurrency", "2", /concurrency/],
+    ["max_batch_size", "10", /batch size/], ["dead_letter_queue", '"q-dlq"', /DLQ/],
+  ]) {
+    assert.throws(() => check(boundedConsumer + "\n" + field + " = " + value), expected);
+  }
 });
