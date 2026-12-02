@@ -2029,7 +2029,10 @@ if (runUnderRootTsx(import.meta.url)) {
       // ASCII, multibyte, escaped controls and lone surrogate strings must
       // fail closed without carrying the oversized provider data forward.
       for (const oversized of ["x".repeat(49153), "漢".repeat(17000),
-        "\u0000".repeat(9000), "\ud800".repeat(9000)]) {
+        "\u0000".repeat(9000), "\ud800".repeat(9000),
+        "\udfff".repeat(9000), "😀".repeat(12500),
+        "\u2028".repeat(17000), "\u0080".repeat(25000),
+        '"'.repeat(25000), "\\".repeat(25000), "\n".repeat(25000)]) {
         const rejected = mutateReceipt(copied => { copied[1].target_id = oversized; });
         assert.deepEqual(rejected, {status: "unavailable", header: null, rows: [], operators: []});
       }

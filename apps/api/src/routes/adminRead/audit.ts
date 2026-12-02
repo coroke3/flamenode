@@ -655,29 +655,48 @@ function readStagedAuditComposedValue(row: object, key: string): unknown {
 // This bounds the local serialized raw projection, not the D1 transport
 // envelope or the enriched/public HTTP response. Never trust claimed weights
 // alone when provider-decoded scalar values can have expanded.
+// Count the fixed ASCII JSON keys, colons, commas and object braces once.
+// All values are own scalar fields in the copied 50-column projection.
+const STAGED_AUDIT_COMPOSED_RECORD_FRAMING_BYTES = 1 +
+  ["kind", "seq", ...STAGED_AUDIT_COMPOSED_FIELD_GROUPS.flat()].reduce(
+    (sum, field) => sum + JSON.stringify(field).length + 2, 0,
+  );
+
 function fitsStagedAuditComposedReceiptBudget(records: readonly Record<string, unknown>[], budget: number): boolean {
-  // The records have already been copied into fixed-shape, null-prototype
-  // objects containing only scalar data. Count array framing and stop before
-  // serializing any row whose unescaped strings alone cannot fit.
-  let remaining = budget - 2;
+  let remaining = budget - 2; // Array brackets.
   if (remaining < 0) return false;
-  const encoder = new TextEncoder();
-  const scratch = new Uint8Array(remaining);
   for (let index = 0; index < records.length; index++) {
-    if (index !== 0 && --remaining < 0) return false;
-    const record = records[index]!;
-    let lowerBound = 0;
-    for (const value of Object.values(record)) {
-      if (typeof value === "string") {
-        lowerBound += value.length;
-        if (lowerBound > remaining) return false;
-      }
+    remaining -= STAGED_AUDIT_COMPOSED_RECORD_FRAMING_BYTES + (index === 0 ? 0 : 1);
+    if (remaining < 0) return false;
+    for (const value of Object.values(records[index]!)) {
+      if (value === null) remaining -= 4;
+      else if (typeof value === "number") remaining -= String(value).length;
+      else if (typeof value === "string") {
+        // Every UTF-16 unit requires at least one serialized byte. Reject
+        // oversized values before scanning and add the exact JSON premium.
+        remaining -= value.length + 2;
+        if (remaining < 0) return false;
+        // The ordinary ASCII/hex path needs no per-character traversal.
+        const first = value.search(/[\x00-\x1f"\\\u0080-\uffff]/);
+        if (first >= 0) {
+          for (let i = first; i < value.length; i++) {
+            const c = value.charCodeAt(i);
+            if (c < 32) remaining -= c === 8 || c === 9 || c === 10 || c === 12 || c === 13 ? 1 : 5;
+            else if (c === 34 || c === 92) remaining--;
+            else if (c < 128) continue;
+            else if (c < 2048) remaining--;
+            else if (c >= 0xd800 && c <= 0xdbff) {
+              const next = value.charCodeAt(i + 1);
+              if (next >= 0xdc00 && next <= 0xdfff) { remaining -= 2; i++; }
+              else remaining -= 5;
+            } else if (c >= 0xdc00 && c <= 0xdfff) remaining -= 5;
+            else remaining -= 2;
+            if (remaining < 0) return false;
+          }
+        }
+      } else return false;
+      if (remaining < 0) return false;
     }
-    const json = JSON.stringify(record);
-    if (json.length > remaining) return false;
-    const { read, written } = encoder.encodeInto(json, scratch.subarray(0, remaining));
-    if (read !== json.length) return false;
-    remaining -= written;
   }
   return true;
 }
