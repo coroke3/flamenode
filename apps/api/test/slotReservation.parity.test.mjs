@@ -1474,15 +1474,29 @@ if (runUnderRootTsx(import.meta.url)) {
   test("MIG-0657 U03: selected mandatory count corruption cannot start a reservation batch", async () => {
     const badCounts = [undefined, null, "", "0", "1", true, false, -1, 0.5,
       NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, {}, []];
-    for (const [user, field] of [
-      ["u_owner", "active_x_count"], ["u_pend", "pending_x_count"],
+    for (const [user, field, pendingXId] of [
+      ["u_owner", "active_x_count", null],
+      ["u_pend", "active_x_count", null],
+      ["u_pend", "pending_x_count", "x_distinct_pending"],
     ]) {
       for (const bad of badCounts) {
         const w = world();
         const thaw = freeze();
         try {
+          // u_pend has an unapproved Active X equal to its default pending
+          // identity, so that fixture selects active_x_count. A distinct
+          // pending identity is needed to exercise pending_x_count.
+          if (pendingXId) {
+            w.sqlite.prepare("UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'")
+              .run(pendingXId);
+          }
           await expectMalformedReservationRejected(w, user, row => {
             assert.equal(row.invalid_snapshot, 0);
+            if (pendingXId) {
+              assert.deepEqual(JSON.parse(row.pending_x_json), [pendingXId]);
+              assert.equal(row.single_pending_count_key, pendingXId);
+              assert.notEqual(pendingXId, ACTIVE[user], "select the pending count instead of the Active X count");
+            }
             assert.equal(row[field], 0, "real SQL produces the clean numeric count before injection");
             if (bad === undefined) delete row[field];
             else row[field] = bad;
@@ -2130,12 +2144,13 @@ if (runUnderRootTsx(import.meta.url)) {
 
   test("S3 #725: a changed pending identity never reuses a stale gate count", async () => {
     const fixtures = [
-      { label: "same JS key, changed raw case", raws: ["\u00c4PEND"], key: "\u00e4pend", sqlKey: "\u00c4pend", reads: 4 },
-      { label: "same JS key, changed raw whitespace", raws: ["\u00c4Pend "], key: "\u00e4pend", sqlKey: "\u00c4pend", reads: 4 },
+      { label: "same JS key, changed raw case", raws: ["\u00c4PEND"], key: "\u00e4pend", sqlKey: "\u00c4pend", reads: 3, hasHintCount: true },
+      { label: "same JS key, changed raw whitespace", raws: ["\u00c4Pend "], key: "\u00e4pend", sqlKey: "\u00c4pend", reads: 3, hasHintCount: true },
+      { label: "same JS key, changed prefixes and Unicode whitespace", raws: ["\u3000@@\u00c4PEND\u00a0"], key: "\u00e4pend", sqlKey: "\u00c4pend", reads: 3, hasHintCount: true },
       { label: "different ASCII key", raws: ["@X_Pend"], key: "x_pend", sqlKey: "x_pend", reads: 3 },
       { label: "different Greek key", raws: ["\u039f\u03a3"], key: "\u03bf\u03c2", sqlKey: "\u039f\u03a3", reads: 4 },
       { label: "removed", raws: [], key: null, sqlKey: null, reads: 3 },
-      { label: "multiple distinct", raws: ["\u00c4Pend", "x_other"], key: null, sqlKey: null, reads: 3 },
+      { label: "multiple distinct", raws: ["\u00c4Pend", "x_other"], key: null, sqlKey: null, reads: 3, hasHintCount: true },
     ];
     const oldRaw = "\u00c4Pend", oldKey = "\u00e4pend";
     for (const fixture of fixtures) {
@@ -2189,11 +2204,11 @@ if (runUnderRootTsx(import.meta.url)) {
             assert.equal(row.invalid_snapshot, 0, label);
             assert.deepEqual(JSON.parse(row.pending_x_json).sort(), [...fixture.raws].sort(), label);
             assert.equal(row.single_pending_count_key, fixture.sqlKey, label);
-            // Same normalized JS key is NOT proof that the old raw hint
-            // survived. When it does survive in an ambiguous set, the hint
-            // may exist but must not become reservation identity authority.
+            // A matching bounded SQL key keeps the advisory count through
+            // equivalent raw changes. Even when an ambiguous pending set
+            // retains it, the receipt must not become identity authority.
             assert.equal(row.pending_hint_count,
-              fixture.raws.includes(oldRaw) ? Number(seededKey === oldKey) : null, label);
+              fixture.hasHintCount ? Number(seededKey === oldKey) : null, label);
           });
           const before = state(b);
           const thawB = freeze();
@@ -2372,7 +2387,7 @@ if (runUnderRootTsx(import.meta.url)) {
 
   test("S3 #725: tied-edge outer wire overflow retains complete fitting receipts only", async () => {
     for (const direction of ["forward", "backward"]) {
-      for (const selectedWide of [false, true]) {
+      for (const [selectedWide, occupied] of [[false, false], [true, false], [true, true]]) {
         const a = world();
         const b = world();
         const edgeId = direction === "forward" ? "tie_B" : "tie_a";
@@ -2392,7 +2407,8 @@ if (runUnderRootTsx(import.meta.url)) {
           for (const id of [primaryId, wideId]) {
             insert(w.sqlite, "slots", {
               id, event_id: "ev1", start_time: NOW_SEC + 1100, sort_order: 0,
-              status: "available", slot_label: "\\".repeat(2048), updated_at: 100, version: 1,
+              status: occupied && id === wideId ? "reserved" : "available",
+              slot_label: "\\".repeat(2048), updated_at: 100, version: 1,
             });
           }
         }
@@ -2428,9 +2444,13 @@ if (runUnderRootTsx(import.meta.url)) {
                 return row;
               }
               snapshotReads++;
-              assert.deepEqual(JSON.parse(row.alternate_neighbors_json), [{
+              const expectedReceipts = [{
                 edge_id: selectedWide ? otherEdge : edgeId, neighbor: null, unavailable_neighbor: 1,
-              }], "the small complete receipt fits; the wide candidate is omitted, never truncated");
+              }];
+              if (occupied) expectedReceipts.push({ edge_id: edgeId, neighbor: null, unavailable_neighbor: 1 });
+              const byEdge = (a, b) => a.edge_id.localeCompare(b.edge_id);
+              assert.deepEqual(JSON.parse(row.alternate_neighbors_json).sort(byEdge), expectedReceipts.sort(byEdge),
+                "complete denial receipts fit; only the wide available candidate still needs a fallback");
               const wide = b.sqlite.prepare("SELECT * FROM slots WHERE id = ?").get(wideId);
               const prior = [
                 { edge_id: selectedWide ? edgeId : otherEdge, neighbor: wide },
@@ -2460,15 +2480,16 @@ if (runUnderRootTsx(import.meta.url)) {
             body: JSON.stringify({ direction }),
           }, { DB: b.d1, NEXT_PUBLIC_SITE_URL: SITE });
           const result = await response.json();
-          assert.equal(expected.result.ok, selectedWide);
-          assert.equal(response.status, selectedWide ? 200 : 409);
+          const success = selectedWide && !occupied;
+          assert.equal(expected.result.ok, success);
+          assert.equal(response.status, success ? 200 : 409);
           assert.equal(response.headers.get("cache-control"), "private, no-store");
           assert.deepEqual(result, expected.result);
           assert.deepEqual(state(b), state(a));
           assert.equal(snapshotReads, 1);
-          assert.equal(fallbackReads, selectedWide ? 1 : 0);
-          assert.equal(b.d1.stats.reads - reads, selectedWide ? 4 : 3);
-          assert.equal(b.d1.stats.batches - batches, selectedWide ? 1 : 0);
+          assert.equal(fallbackReads, success ? 1 : 0);
+          assert.equal(b.d1.stats.reads - reads, success ? 4 : 3);
+          assert.equal(b.d1.stats.batches - batches, success ? 1 : 0);
         } finally {
           thawB();
           a.sqlite.close();
@@ -2480,7 +2501,10 @@ if (runUnderRootTsx(import.meta.url)) {
 
   test("S3 #725: tied-edge inner JSON overflow retains complete bounded receipts", async () => {
     for (const direction of ["forward", "backward"]) {
-      for (const selectedWide of [false, true]) {
+      for (const candidate of ["same_group", "reserved", "submitted", "unicode", "invalid_utf8"]) {
+        const selectedWide = candidate !== "same_group";
+        const compactExternal = candidate === "reserved" || candidate === "submitted";
+        const needsFallback = selectedWide && !compactExternal;
         const a = world();
         const b = world();
         const forward = direction === "forward";
@@ -2490,7 +2514,7 @@ if (runUnderRootTsx(import.meta.url)) {
         const primary = forward ? "tie_a" : "tie_A";
         const externalId = (letter) => forward ? "tie_" + letter + "0" :
           letter === "a" ? "tie_Z" : "tie_" + String.fromCharCode(letter.charCodeAt(0) - 1) + "0";
-        const expectedItems = [];
+        const originalItems = [];
         for (const w of [a, b]) {
           w.sqlite.prepare("UPDATE events SET max_slots_per_video = 20 WHERE id = 'ev1'").run();
           const group = {
@@ -2505,31 +2529,41 @@ if (runUnderRootTsx(import.meta.url)) {
           for (const letter of letters) {
             const edgeId = "tie_" + letter;
             if (letter === marker) {
-              if (w === b) expectedItems.push({ edge_id: edgeId, neighbor: null, unavailable_neighbor: 1 });
+              if (w === b) originalItems.push({ edge_id: edgeId, neighbor: null, unavailable_neighbor: 1 });
               continue;
             }
             const occupied = letter === selected;
             const row = {
               id: externalId(letter), event_id: "ev1", start_time: NOW_SEC + 1100, sort_order: 0,
-              status: occupied ? "reserved" : "available", slot_label: "\\".repeat(occupied ? 2048 : 1900),
+              status: occupied ? candidate === "submitted" ? "submitted" : "reserved" : "available",
+              slot_label: "\\".repeat(occupied ? 2048 : 1900),
               reserved_by_user_id: occupied ? "u_other" : null,
               x_user_id: occupied ? "x_other" : null,
               reserved_x_id_snapshot: occupied ? "x_other" : null,
-              display_name: occupied ? "Other" : null,
+              display_name: occupied ? candidate === "unicode" ? "外部" : "Other" : null,
               reservation_group_id: null, video_id: null, updated_at: 100, version: 1,
             };
             insert(w.sqlite, "slots", row);
+            if (occupied && candidate === "invalid_utf8") {
+              // SQLite can preserve an overlong ASCII encoding in TEXT/JSON.
+              // The byte-length check must keep it on the full-row path.
+              w.sqlite.prepare("UPDATE slots SET display_name = CAST(? AS TEXT) WHERE id = ?")
+                .run(Buffer.from([0xc1, 0xa1]), row.id);
+              row.display_name = w.sqlite.prepare("SELECT display_name FROM slots WHERE id = ?").get(row.id).display_name;
+            }
             if (w === b) {
               // The full projected row has the same fields as SLOT_COLUMNS.
-              expectedItems.push({ edge_id: edgeId, neighbor: row });
+              originalItems.push({ edge_id: edgeId, neighbor: row });
             }
           }
         }
         const selectedEdgeId = "tie_" + selected;
         const markerEdgeId = "tie_" + marker;
-        const fullInnerBytes = expectedItems.reduce((sum, item) =>
+        const fullInnerBytes = originalItems.reduce((sum, item) =>
           sum + Buffer.byteLength(JSON.stringify(item), "utf8") + 1, 2);
         assert.ok(fullInnerBytes > 20 * 1024, "former inner aggregate necessarily overflowed");
+        const expectedItems = originalItems.map(item => compactExternal && item.edge_id === selectedEdgeId
+          ? { edge_id: selectedEdgeId, neighbor: null, unavailable_neighbor: 1 } : item);
         const token = "s3-tied-inner-overflow";
         insert(b.sqlite, "session", {
           sessionToken: token, userId: "u_owner", expires: NOW_SEC * 1000 + 60000,
@@ -2574,7 +2608,7 @@ if (runUnderRootTsx(import.meta.url)) {
                   "every retained item is complete and equals the original neighbor projection");
               }
               assert.ok(retained.some(item => item.edge_id === markerEdgeId && item.unavailable_neighbor === 1));
-              assert.equal(retained.some(item => item.edge_id === selectedEdgeId), !selectedWide);
+              assert.equal(retained.some(item => item.edge_id === selectedEdgeId), !needsFallback);
               return row;
             };
             return bound;
@@ -2598,8 +2632,8 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.deepEqual(state(b), before);
           assert.deepEqual(state(b), state(a));
           assert.equal(snapshotReads, 1);
-          assert.equal(fallbackReads, selectedWide ? 1 : 0);
-          assert.equal(b.d1.stats.reads - reads, selectedWide ? 4 : 3);
+          assert.equal(fallbackReads, needsFallback ? 1 : 0);
+          assert.equal(b.d1.stats.reads - reads, needsFallback ? 4 : 3);
           assert.equal(b.d1.stats.batches - batches, 0);
         } finally {
           thawB();
@@ -2612,13 +2646,16 @@ if (runUnderRootTsx(import.meta.url)) {
 
   test("SEC #716: tied-edge invalid candidate is bounded before mutation, including fallback", async () => {
     for (const direction of ["forward", "backward"]) {
-      for (const [label, omitAlternates] of [
+      for (const [label, omitAlternates, status = "available"] of [
         ["x".repeat(180_000), false],
         ["legacy\u0000label", false],
         ["x".repeat(180_000), true],
         ["legacy\u0000label", true],
         [Infinity, false],
         [-Infinity, true],
+        ["x".repeat(180_000), false, "reserved"],
+        ["legacy\u0000label", false, "submitted"],
+        [Infinity, false, "reserved"],
       ]) {
         const w = world();
         const group = {
@@ -2632,7 +2669,7 @@ if (runUnderRootTsx(import.meta.url)) {
         }
         insert(w.sqlite, "slots", {
           id: "tie_Z", event_id: "ev1", start_time: NOW_SEC + 1100,
-          sort_order: 0, status: "available", slot_label: typeof label === "string" ? label : "Numeric boundary",
+          sort_order: 0, status, slot_label: typeof label === "string" ? label : "Numeric boundary",
           updated_at: 100, version: typeof label === "number" ? label : 1,
         });
         const token = "s3-tied-fallback-session";
@@ -2841,7 +2878,11 @@ if (runUnderRootTsx(import.meta.url)) {
               if (tied) {
                 const jsEdge = direction === "forward" ? "tie_A" : "tie_a";
                 const alternate = JSON.parse(row.alternate_neighbors_json).find(x => x.edge_id === jsEdge);
-                assert.equal(alternate.neighbor.id, "tie_Z");
+                if (mode === "occupied") {
+                  assert.deepEqual(alternate, { edge_id: jsEdge, neighbor: null, unavailable_neighbor: 1 });
+                } else {
+                  assert.equal(alternate.neighbor.id, "tie_Z");
+                }
               }
               return row;
             };

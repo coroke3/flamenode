@@ -706,7 +706,8 @@ function pendingReservationCountKeySql(expr: string): string {
 /**
  * One bounded raw pending-ID hint in the existing reserve admission read.
  * This is NOT the authoritative pending_list: any qualifying raw hint may
- * be used only after the operation snapshot rechecks exact bytes and key.
+ * be used only after the operation snapshot rechecks a matching SQL key
+ * and the caller verifies the final exact JS-normalized count key.
  * Read the indexed newest pending prefix BEFORE filtering request types or
  * normalizing. Sorting an unbounded same-time tie set by id or searching
  * through arbitrary ineligible history would defeat this advisory budget.
@@ -832,8 +833,11 @@ async function loadReserveSnapshot(
           AND (SELECT xid FROM pending_hint) <> ''
           AND (SELECT xid FROM pending_hint) IS NOT (SELECT active_xid FROM pending_hint)
           AND (SELECT xid FROM pending_hint) IS NOT (SELECT xid FROM single_pending)
-          AND EXISTS (SELECT 1 FROM pending_list
-            WHERE CAST("requested_x_id" AS BLOB) = CAST((SELECT raw FROM pending_hint) AS BLOB))
+          -- Equivalent case/whitespace changes need not discard this count.
+          -- Match bounded SQL keys to avoid scanning counts for unrelated
+          -- stale hints; the caller still checks the authoritative JS key.
+          AND EXISTS (SELECT 1 FROM pending_count_keys
+            WHERE CAST("xid" AS BLOB) = CAST((SELECT ${pendingReservationCountKeySql("raw")} FROM pending_hint) AS BLOB))
         THEN ${logicalCountSubquerySql("(SELECT id FROM ev)", "(SELECT xid FROM pending_hint)")}
         ELSE NULL
       END AS pending_hint_count
@@ -1248,8 +1252,7 @@ export async function extendSlotGroupCore(
           THEN json_object('edge_id', edge_id, 'neighbor', NULL, 'invalid_neighbor', 1)
           -- A reserved neighbor already in group_rows is independently
           -- carried and validated by the mandatory group/anchor projection.
-          -- Only its unavailable outcome is needed. Keep all external
-          -- neighbors, including occupied rows, in their existing full form.
+          -- Only its unavailable outcome is needed.
           WHEN neighbor_json IS NOT NULL
             AND json_extract(neighbor_json, '$.status') = 'reserved'
             AND EXISTS (
@@ -1257,6 +1260,15 @@ export async function extendSlotGroupCore(
               WHERE CAST(member."id" AS BLOB) = CAST(json_extract(neighbor_json, '$.id') AS BLOB)
                 AND member."status" = 'reserved'
             )
+          THEN json_object('edge_id', edge_id, 'neighbor', NULL, 'unavailable_neighbor', 1)
+          -- External occupied rows can also use that outcome when their
+          -- entire validated JSON is printable ASCII. Keep non-ASCII/raw
+          -- UTF-8 on the existing full-row path until provider decoding is
+          -- verified; character length alone does not exclude invalid bytes.
+          WHEN neighbor_json IS NOT NULL
+            AND json_extract(neighbor_json, '$.status') IN ('reserved', 'submitted')
+            AND length(neighbor_json) = length(CAST(neighbor_json AS BLOB))
+            AND neighbor_json NOT GLOB '*[^ -~]*'
           THEN json_object('edge_id', edge_id, 'neighbor', NULL, 'unavailable_neighbor', 1)
           ELSE json_object('edge_id', edge_id, 'neighbor', json(neighbor_json))
         END AS item
