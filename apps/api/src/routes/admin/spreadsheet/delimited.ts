@@ -111,17 +111,26 @@ export function detectDelimiter(text: string): DelimiterChar {
   let hasContent = false;
 
   for (let i = 0; i < input.length; i += 1) {
+    if (inQuotes) {
+      // Delimiters and record separators in a quoted run are data. Skip
+      // directly to its next quote, including permissive unclosed fields.
+      const quote = input.indexOf('"', i);
+      if (quote < 0) break;
+      i = quote;
+      if (input[i + 1] === '"') {
+        i += 1;
+      } else {
+        inQuotes = false;
+      }
+      continue;
+    }
+
     const ch = input[i];
     if (ch === '"') {
-      if (inQuotes && input[i + 1] === '"') {
-        i += 1; // Escaped quote belongs to this field.
-      } else {
-        inQuotes = !inQuotes;
-      }
+      inQuotes = true;
       hasContent = true;
       continue;
     }
-    if (inQuotes) continue;
     if (ch === "\r" || ch === "\n") {
       if (hasContent) break;
       tabs = 0;
@@ -130,7 +139,9 @@ export function detectDelimiter(text: string): DelimiterChar {
     }
     if (ch === "\t") tabs += 1;
     else if (ch === ",") commas += 1;
-    if (ch.trim().length > 0) hasContent = true;
+    // Once content has been found, trimming more code units cannot affect
+    // whether the first logical record has ended.
+    if (!hasContent && ch.trim().length > 0) hasContent = true;
   }
   return tabs > commas ? "\t" : ",";
 }

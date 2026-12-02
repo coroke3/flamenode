@@ -3648,6 +3648,16 @@ test("U02 delimited parser preserves CURRENT CR/LF/CRLF logical records and quot
     // code units; long quoted and ordinary runs must not change field values.
     const long = "ab日😀".repeat(20_000);
     for (const input of [
+      "", "\uFEFF", "\t\t\r\n", " \t\t\n\t",
+      '\t"\t\t,"\r\n,a,b', '""\t\r\n,a,b',
+      '"a""b\r\n' + delimiter + 'c"' + delimiter + "d",
+      '"' + long + '\t,\r\n""tail"' + delimiter + "next",
+      '  "' + long + "\t,\r\n", long + "\t,x",
+      "\u00A0\u2028\uFEFF\t\r\n" + "a" + delimiter + "b",
+    ]) {
+      assert.equal(detectDelimiter(input), current.detectDelimiter(input));
+    }
+    for (const input of [
       "", "\uFEFF", '""', 'a""b', 'a"b"c', '"""', '"unterminated',
       delimiter + delimiter, '"a""b"' + delimiter + '""', '""\r\n""\r',
       '\uFEFFa"b\r\nc"' + delimiter + '"x""y"\r\n',
