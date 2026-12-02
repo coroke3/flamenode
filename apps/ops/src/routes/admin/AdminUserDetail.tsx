@@ -7,6 +7,7 @@ import { createAdminUsersApi, LINKED_X_LIMIT } from "../../api/adminUsers.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
 import { FnTable } from "../../components/shared/FnTable.js";
+import { AdminUserTabs } from "../../components/admin/AdminUserTabs.js";
 import { formatAdminUserCreatedRelative } from "./AdminUsers.js";
 
 const api = createAdminUsersApi();
@@ -72,14 +73,11 @@ export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse
       <a href="/admin/users">ユーザー管理へ</a>
       <h1 className="fn-page-title">{user.name ?? user.id}</h1>
       <p>ID: {user.id} / {user.email ?? "email 未取得"} / 登録 {formatAdminUserCreatedRelative(user.created_at)}</p>
-      {user.emailVerified
-        ? <p className="fn-console-note">email認証 {formatAdminUserCreatedRelative(user.emailVerified)}</p>
-        : null}
-      <nav aria-label="ユーザー管理">
-        <span aria-current="page">詳細</span>
-        <a style={{ marginLeft: 16 }} href={"/admin/users/" + encodeURIComponent(user.id) + "/edit"}>編集</a>
-      </nav>
     </header>
+    <AdminUserTabs userId={user.id} active="detail" />
+    {user.emailVerified
+      ? <p className="fn-console-note">email認証 {formatAdminUserCreatedRelative(user.emailVerified)}</p>
+      : null}
     <section className="fn-card fn-console-card">
       <h2 className="fn-console-card-title">IDの主体整理</h2>
       <dl className="fn-console-kv-grid">

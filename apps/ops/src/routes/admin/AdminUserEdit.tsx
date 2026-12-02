@@ -6,6 +6,7 @@ import { createAdminUserEditMutations, type UserEditResult } from "../../api/adm
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
 import { ConfirmDialog } from "../../components/shared/ConfirmDialog.js";
+import { AdminUserTabs } from "../../components/admin/AdminUserTabs.js";
 
 const readApi = createAdminUsersApi();
 const writes = createAdminUserEditMutations();
@@ -74,11 +75,8 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
       <a href={"/admin/users/" + encodeURIComponent(user.id)}>ユーザー詳細へ</a>
       <h1 className="fn-page-title">{user.name ?? user.id} を編集</h1>
       <p>ID: {user.id}</p>
-      <nav aria-label="ユーザー管理">
-        <a href={"/admin/users/" + encodeURIComponent(user.id)}>詳細</a>
-        <span style={{ marginLeft: 16 }} aria-current="page">編集</span>
-      </nav>
     </header>
+    <AdminUserTabs userId={user.id} active="edit" />
     <div className="fn-card" style={{ padding: 20, marginTop: 16, display: "flex", flexDirection: "column", gap: 18 }}>
       {error ? <p role="alert" className="fn-text-danger">{error}</p> : null}
       {success ? <p role="status">{success}</p> : null}

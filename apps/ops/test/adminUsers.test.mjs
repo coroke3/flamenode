@@ -13,6 +13,11 @@ import { AdminUserEditContent, canConfirmUserBan, acquireAdminUserWriteLock } fr
 import { createAdminUserEditMutations } from "../.test-dist/apps/ops/src/api/adminUserEdits.js";
 import { permissionsPayload, fieldsSetFromCsv, isValidPermissionSaveResponse, acquirePermissionSaveLock, createEditableFieldsMutations } from "../.test-dist/apps/ops/src/routes/admin/GlobalEditableFieldsPanel.js";
 
+// Admin detail/edit now use shared SPA resource tabs, so render with a real router.
+const adminPageElement = (Component, props) => React.createElement(MemoryRouter, {
+  initialEntries: ["/admin/users/u1"],
+}, React.createElement(Component, props));
+
 const response = (status, body) => new Response(JSON.stringify(body), {
   status, headers: { "content-type": "application/json" },
 });
@@ -198,7 +203,7 @@ test("MIG-0731 U02a: detail GET uses authorized no-store API and rejects malform
 });
 
 test("MIG-0731 U02a: detail sections render private data only as React-escaped text", () => {
-  const html = renderToStaticMarkup(React.createElement(AdminUserDetailContent, { data: detailFixture }));
+  const html = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, { data: detailFixture }));
   assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.doesNotMatch(html, /<script>/);
   for (const label of ["IDの主体整理", "権限と状態", "連携 X ID", "投稿作品", "連携申請履歴",
@@ -233,7 +238,7 @@ test("MIG-0731 U02b: authorized edit DTO GET is fail-closed and no-store", async
   assert.deepEqual(await missing.getUserEdit("u1"), { status: "notFound" });
   assert.deepEqual(await api.getUserEdit(""), { status: "notFound" });
   assert.equal(calls.length, 1);
-  const markup = renderToStaticMarkup(React.createElement(AdminUserEditContent,
+  const markup = renderToStaticMarkup(adminPageElement(AdminUserEditContent,
     { data: edit, onSaved() {} }));
   for (const label of ["ロール", "BAN 状態", "開催権限", "通知", "アイコン再計算"]) {
     assert.ok(markup.includes(label), label);
@@ -366,7 +371,7 @@ test("MIG-0731 U04: CURRENT detail navigation preserves encoded video and audit 
       operation: "UPDATE", actor_user_id: "u1", target_id: "row/a&b",
     }],
   };
-  const html = renderToStaticMarkup(React.createElement(AdminUserDetailContent, { data }));
+  const html = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, { data }));
   assert.match(html, /href="\/admin\/videos\/video%2Fa%26b"/);
   assert.match(html, /href="\/admin\/audit\?record=row%2Fa%26b"/);
   assert.match(html, /My video/);
@@ -376,7 +381,7 @@ test("MIG-0731 U04: CURRENT detail navigation preserves encoded video and audit 
   assert.match(videos, /<span class="fn-badge fn-badge-soft">public<\/span><a class="fn-console-list-link" href="\/admin\/videos\/video%2Fa%26b">My video<\/a><span class="fn-td-muted">2023\/11\/15<\/span>/);
   assert.match(videos, /<span class="fn-badge fn-badge-soft">private<\/span><a class="fn-console-list-link" href="\/admin\/videos\/private-v">&lt;unsafe&gt;<\/a>/);
   assert.doesNotMatch(videos, /<unsafe>/);
-  const empty = renderToStaticMarkup(React.createElement(AdminUserDetailContent, {
+  const empty = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, {
     data: { ...data, recentVideos: [] },
   })).split("投稿作品 (0)")[1].split("X ID 連携申請履歴")[0];
   assert.match(empty, /投稿はありません。/);
@@ -392,7 +397,7 @@ test("MIG-0731 U02b BAN confirmation is bound to unchanged reason and current us
   assert.equal(canConfirmUserBan("rule violation", null, false, false), false);
   assert.equal(canConfirmUserBan("rule violation", "rule violation", true, false), false);
   assert.equal(canConfirmUserBan("rule violation", "rule violation", false, true), false);
-  const markup = renderToStaticMarkup(React.createElement(AdminUserEditContent, {
+  const markup = renderToStaticMarkup(adminPageElement(AdminUserEditContent, {
     data: { user: { id: "u1", name: "Tester", role: "user", is_banned: 0,
       can_create_events: 0, is_notification_enabled: 1 }, xUserIds: [], truncated: false },
     onSaved() {},
@@ -406,7 +411,7 @@ test("MIG-0731 U04: CURRENT edit controls expose selected role and toggle state"
   for (const role of roleNames) {
     for (const canCreate of [0, 1]) {
       for (const notifications of [0, 1]) {
-        const html = renderToStaticMarkup(React.createElement(AdminUserEditContent, {
+        const html = renderToStaticMarkup(adminPageElement(AdminUserEditContent, {
           data: { user: { id: "u1", name: "Tester", role, is_banned: 0,
             can_create_events: canCreate, is_notification_enabled: notifications },
             xUserIds: [], truncated: false },
@@ -580,7 +585,7 @@ test("MIG-0731 U04: CURRENT Discord role badges and audit link semantics", () =>
 });
 
 test("MIG-0731 U04: CURRENT detail privilege badges distinguish role, BAN, TOS, email, active X", () => {
-  const render = (userChanges) => renderToStaticMarkup(React.createElement(AdminUserDetailContent, {
+  const render = (userChanges) => renderToStaticMarkup(adminPageElement(AdminUserDetailContent, {
     data: { ...detailFixture, user: { ...detailFixture.user, ...userChanges } },
   }));
   const admin = render({ role: "admin", is_banned: 1, is_tos_accepted: 0,
@@ -604,7 +609,7 @@ test("MIG-0731 U04: CURRENT detail privilege badges distinguish role, BAN, TOS, 
 });
 
 test("MIG-0731 U04: CURRENT detail hides Active X library counts when there is no active identity", () => {
-  const html = renderToStaticMarkup(React.createElement(AdminUserDetailContent, {
+  const html = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, {
     data: { ...detailFixture, user: { ...detailFixture.user, active_x_user_id: null },
       likeCount: 0, bookmarkCount: 0 },
   }));
@@ -682,7 +687,7 @@ test("MIG-0731 U04: linked-X detail uses CURRENT cards, active marker, approval 
     ],
     user: { ...detailFixture.user, active_x_user_id: "x/active" },
   };
-  const html = renderToStaticMarkup(React.createElement(AdminUserDetailContent, { data }));
+  const html = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, { data }));
   assert.match(html, /class="fn-console-xid-grid"/);
   assert.match(html, /class="fn-console-xid-card fn-console-xid-card--active"/);
   assert.match(html, /class="fn-badge fn-badge-soft">Active<\/span>/);
@@ -701,7 +706,7 @@ test("MIG-0731 U04: linked-X request table preserves CURRENT status badges, scro
     { id: "r2", requested_x_id: "alias", link_type: "alias", target_x_user_id: "<x>", status: "approved", requested_at: 1700000000 },
     { id: "r3", requested_x_id: null, link_type: null, target_x_user_id: null, status: null, requested_at: 1700000000 },
   ] };
-  const html = renderToStaticMarkup(React.createElement(AdminUserDetailContent, { data }));
+  const html = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, { data }));
   assert.match(html, /class="fn-hscroll-surface"/);
   assert.match(html, /class="fn-table-scroll fn-scroll-affordance"/);
   assert.match(html, /横にスクロールして全体を表示できます/);
@@ -730,7 +735,7 @@ test("MIG-0731 U04: two audit timelines use CURRENT-specific fourth column and a
         operation: "UPDATE", actor_user_id: "u1", target_id: "record/a&b" },
     ],
   };
-  const html = renderToStaticMarkup(React.createElement(AdminUserDetailContent, { data }));
+  const html = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, { data }));
   const target = html.split("このユーザーへの管理操作 (target_id 一致)")[1]
     .split("このユーザーが実行した管理操作 (operator 一致)")[0];
   const operator = html.split("このユーザーが実行した管理操作 (operator 一致)")[1];
@@ -751,7 +756,7 @@ test("MIG-0731 U04: two audit timelines use CURRENT-specific fourth column and a
 });
 
 test("MIG-0731 U04: empty audit timelines do not expose table headers or stale data", () => {
-  const html = renderToStaticMarkup(React.createElement(AdminUserDetailContent, {
+  const html = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, {
     data: { ...detailFixture, recentOnUser: [], recentByOperator: [] },
   }));
   const section = html.split("このユーザーへの管理操作 (target_id 一致)")[1];
@@ -783,14 +788,14 @@ test("MIG-0731 U04: CURRENT detail uses relative audit/registration/application 
     linkRequests: [{ id: "r1", requested_x_id: "x1", link_type: "new",
       target_x_user_id: null, status: "pending", requested_at: now - 120 }],
   };
-  const html = renderToStaticMarkup(React.createElement(AdminUserDetailContent, { data }));
+  const html = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, { data }));
   assert.match(html, /登録 2分前/);
   assert.match(html, /email認証 1時間前/);
   assert.match(html, /Video One/);
   assert.match(html, /2020\/01\/01/);
   const relativeCount = (html.match(/2分前/g) ?? []).length;
   assert.ok(relativeCount >= 3, "registration, application and audit should use relative timestamps");
-  const unverified = renderToStaticMarkup(React.createElement(AdminUserDetailContent, {
+  const unverified = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, {
     data: { ...data, user: { ...data.user, emailVerified: null } },
   }));
   assert.doesNotMatch(unverified, /class="fn-console-note">email認証/);
@@ -867,7 +872,7 @@ test("MIG-0731 U02: linked-X cap is a lower bound, never an exact total or a tru
     const result=await api.getUserDetail("u1");
     assert.equal(result.status,"ok");
     assert.equal(requests,1);
-    const html=renderToStaticMarkup(React.createElement(AdminUserDetailContent,{data:result.data}));
+    const html=renderToStaticMarkup(adminPageElement(AdminUserDetailContent,{data:result.data}));
     const length=xIds.length;
     const atLimit=length===100;
     const label=linkedXCountPresentation(length);
@@ -889,4 +894,37 @@ test("MIG-0731 U02: linked-X cap is a lower bound, never an exact total or a tru
   const duplicate=Array.from({length:100},()=>detailFixture.xIds[0]);
   const api=createAdminUsersApi(async()=>response(200,{...detailFixture,xIds:duplicate}));
   assert.deepEqual(await api.getUserDetail("u1"),{status:"unavailable"});
+});
+
+
+test("MIG-0731 U02: both user pages retain all CURRENT resource tabs and encoded audit actor", () => {
+  const id = "u/a&b?x#%";
+  const encoded = encodeURIComponent(id);
+  const detail = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, {
+    data: { ...detailFixture, user: { ...detailFixture.user, id } },
+  }));
+  const edit = renderToStaticMarkup(adminPageElement(AdminUserEditContent, {
+    data: { user: { id, name: "Tester", role: "user", is_banned: 0,
+      can_create_events: 0, is_notification_enabled: 1 }, xUserIds: [], truncated: false },
+    onSaved() {}, onAccessRevoked() {},
+  }));
+  const expected = [
+    [`/admin/users/${encoded}`, "ユーザー詳細"],
+    [`/admin/users/${encoded}/edit`, "設定編集"],
+    [`/admin/audit?actor=${encoded}`, "操作履歴"],
+  ];
+  for (const [html, activeIndex] of [[detail, 0], [edit, 1]]) {
+    const nav = html.split('aria-label="ユーザー管理メニュー"')[1].split("</nav>")[0];
+    const links = [...nav.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g)];
+    assert.equal(links.length, 3);
+    for (const [index, [href, label]] of expected.entries()) {
+      const [, attrs, body] = links[index];
+      assert.ok(attrs.includes('href="' + href + '"'), href);
+      assert.ok(body.includes(label), label);
+      assert.equal(attrs.includes('aria-current="page"'), index === activeIndex);
+      assert.ok(attrs.includes(index === activeIndex ? "fn-btn-primary" : "fn-btn-ghost"));
+    }
+    assert.equal((nav.match(/aria-current="page"/g) ?? []).length, 1);
+    assert.equal(new URL(expected[2][0], "https://example.test").searchParams.get("actor"), id);
+  }
 });
