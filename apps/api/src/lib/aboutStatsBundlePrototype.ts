@@ -176,6 +176,55 @@ export type AboutStatsBundleCache = {
   put(key: Request, response: Response): Promise<void>;
 };
 
+// Cache keys identify verified releases, but a cache receipt is not itself
+// proof of the response contents. Compare the small canonical response with
+// a bounded streaming read; never expose cached headers or unverified bytes.
+async function matchesAboutStatsBundleCache(
+  cached: Response,
+  expected: Response,
+): Promise<boolean> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let complete = false;
+  try {
+    if (cached.status !== expected.status ||
+        cached.headers.get("Content-Type") !== expected.headers.get("Content-Type") ||
+        cached.headers.get("Cache-Control") !== expected.headers.get("Cache-Control") ||
+        cached.headers.get("X-Content-Type-Options") !== expected.headers.get("X-Content-Type-Options") ||
+        !cached.body) return false;
+    // expected was generated locally from three validated integer counts.
+    const bytes = new Uint8Array(await expected.clone().arrayBuffer());
+    reader = cached.body.getReader();
+    let offset = 0;
+    // Bound transport fragmentation as well as content length. Empty chunks
+    // cannot keep this comparison running indefinitely if reads keep settling.
+    for (let chunks = 0; chunks <= bytes.byteLength + 16; chunks++) {
+      const { done, value } = await reader.read();
+      if (done) {
+        complete = true;
+        return offset === bytes.byteLength;
+      }
+      if (!(value instanceof Uint8Array) || value.byteLength > bytes.byteLength - offset) return false;
+      for (let i = 0; i < value.byteLength; i++) {
+        if (value[i] !== bytes[offset + i]) return false;
+      }
+      offset += value.byteLength;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    // A bad receipt must not delay serving verified content on cleanup.
+    if (reader) {
+      if (!complete) {
+        try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
+      }
+      try { reader.releaseLock(); } catch { /* best effort */ }
+    } else {
+      try { void cached.body?.cancel().catch(() => undefined); } catch { /* best effort */ }
+    }
+  }
+}
+
 /** Unmounted Cache API adapter: validate before matching; cache failures are non-fatal. */
 export async function createAboutStatsBundleCachedResponse(
   descriptor: unknown,
@@ -188,7 +237,10 @@ export async function createAboutStatsBundleCachedResponse(
   const key = new Request(result.cacheKey, { method: "GET" });
   try {
     const cached = await cache.match(key);
-    if (cached) return { response: cached, cacheState: "HIT" };
+    if (cached && await matchesAboutStatsBundleCache(cached, result.response)) {
+      // Return the verified canonical response, not provider-controlled headers.
+      return { response: result.response, cacheState: "HIT" };
+    }
   } catch {
     // Preserve the current route's best-effort Cache API policy.
   }

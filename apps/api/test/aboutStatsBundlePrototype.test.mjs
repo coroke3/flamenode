@@ -453,6 +453,7 @@ function bundleCacheFixture(matchError = false, putError = false) {
   const data = new Map();
   const log = [];
   return {
+    data,
     log,
     cache: {
       async match(key) {
@@ -540,6 +541,69 @@ test("U02b cache adapter isolates A, B and rollback by epoch and content", async
   assert.equal(new Set(f.log.map(x => x[1])).size, 3);
 });
 
+
+
+test("U02b cache adapter rejects mismatched cache receipts and repairs the verified key", async () => {
+  const canonical = await createAboutStatsBundlePrototypeResponse(descriptor(), 7, ORIGIN);
+  const expectedText = await canonical.response.text();
+  const headers = Object.fromEntries(canonical.response.headers);
+  const bytes = new TextEncoder().encode(expectedText);
+  let cancels = 0;
+  const streamResponse = (pull, cancel = () => { cancels++; }) =>
+    new Response(new ReadableStream({ pull, cancel }), { headers });
+  const wrong = [
+    () => Response.json({ stats: statsB }, { headers }),
+    () => new Response(expectedText, { status: 503, headers }),
+    () => new Response(expectedText, { headers: { ...headers, "cache-control": "no-store" } }),
+    () => new Response(expectedText, { headers: { ...headers, "content-type": "text/html" } }),
+    () => new Response(expectedText, { headers: { ...headers, "x-content-type-options": "invalid" } }),
+    () => new Response(null, { headers }),
+    () => new Response(expectedText.slice(0, -1), { headers }),
+    () => new Response(expectedText + " ", { headers }),
+    () => new Response(new Uint8Array([0xff, ...bytes]), { headers }),
+    () => streamResponse(controller => controller.enqueue(new Uint8Array(bytes.length + 1))),
+    () => streamResponse(controller => controller.enqueue(new Uint8Array(0))),
+    () => streamResponse(controller => controller.error(new Error("cache stream failed"))),
+    () => streamResponse(controller => controller.enqueue(Uint8Array.of(0)),
+      () => { cancels++; return new Promise(() => {}); }),
+  ];
+  for (const make of wrong) {
+    const f = bundleCacheFixture();
+    const bad = make();
+    const match = f.cache.match;
+    let first = true;
+    f.cache.match = async key => {
+      if (!first) return match(key);
+      first = false;
+      f.log.push(["match", key.url, key.method]);
+      return bad;
+    };
+    await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, f.cache), statsA, "MISS");
+    assert.deepEqual(f.log.map(x => x[0]), ["match", "put"]);
+    assert.ok(f.log.every(x => x[1] === canonical.cacheKey));
+    await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, f.cache), statsA, "HIT");
+  }
+  assert.ok(cancels >= 3, "overflow, fragmentation and stalled cleanup initiate cancellation");
+  // Legitimate one-byte fragmentation is accepted. Untrusted additional
+  // response headers are not returned even when the body is correct.
+  let index = 0;
+  const f = bundleCacheFixture();
+  f.data.set(canonical.cacheKey, new Response(new ReadableStream({
+    pull(controller) {
+      if (index === bytes.length) controller.close();
+      else controller.enqueue(bytes.subarray(index, ++index));
+    },
+  }), { headers: { ...headers, "x-unverified-cache-header": "foreign" } }));
+  const hit = await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, f.cache);
+  assert.equal(hit.response.headers.get("x-unverified-cache-header"), null);
+  await assertBundleCacheSuccess(hit, statsA, "HIT");
+  assert.deepEqual(f.log.map(x => x[0]), ["match"]);
+  // A failed repair is non-fatal and must not re-serve the mismatched cache.
+  const failure = bundleCacheFixture(false, true);
+  failure.data.set(canonical.cacheKey, Response.json({ stats: statsB }, { headers }));
+  await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, failure.cache), statsA, "MISS");
+  assert.deepEqual(failure.log.map(x => x[0]), ["match", "put"]);
+});
 
 test("U02b descriptor capture preserves generated, frozen and null-prototype data fields", async () => {
   const expected = await resolveAboutStatsBundlePrototype(descriptor(), 7, ORIGIN);
