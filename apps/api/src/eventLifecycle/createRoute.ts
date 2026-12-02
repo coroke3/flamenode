@@ -116,25 +116,28 @@ eventCreateRoutes.use("*", async (c, next) => {
 // The longer handler intentionally follows CURRENT's validation/effect order;
 // no generic CRUD dispatcher or independently committing mutation is involved.
 eventCreateRoutes.post("/", costGuardMiddleware("admin_event_create"), async (c) => {
-  const incoming = await readAdminJsonBody(c.req.raw);
-  if (incoming.kind === "too_large") {
-    return c.json({ ok: false, message: BODY_TOO_LARGE_MESSAGE }, 413);
-  }
-  if (incoming.kind !== "ok") return c.json({ ok: false, message: "入力エラー" }, 400);
-  const formData = readCreateForm(incoming.value);
-  if (!formData) return c.json({ ok: false, message: "入力エラー" }, 400);
-  const parsed = parseEventForm(formData);
-  if (!parsed.ok) return c.json(parsed, 400);
-  const data = parsed.data;
-  const id = data.id?.trim() || generateId("ev");
-  if (!EVENT_ID_PATTERN.test(id)) {
-    return c.json({ ok: false, message: "イベントIDは64文字以内で、英数字・_・-のみ使用できます。" }, 400);
-  }
-
-  const db = c.get("db");
-  const actorUserId = c.get("user")!.id;
-  const now = Math.floor(Date.now() / 1000);
+  // Stream read and form conversion failures belong to the same fixed
+  // private response boundary as provider failures. Keep normal validation
+  // returns and their order; no event read or mutation precedes them.
   try {
+    const incoming = await readAdminJsonBody(c.req.raw);
+    if (incoming.kind === "too_large") {
+      return c.json({ ok: false, message: BODY_TOO_LARGE_MESSAGE }, 413);
+    }
+    if (incoming.kind !== "ok") return c.json({ ok: false, message: "入力エラー" }, 400);
+    const formData = readCreateForm(incoming.value);
+    if (!formData) return c.json({ ok: false, message: "入力エラー" }, 400);
+    const parsed = parseEventForm(formData);
+    if (!parsed.ok) return c.json(parsed, 400);
+    const data = parsed.data;
+    const id = data.id?.trim() || generateId("ev");
+    if (!EVENT_ID_PATTERN.test(id)) {
+      return c.json({ ok: false, message: "イベントIDは64文字以内で、英数字・_・-のみ使用できます。" }, 400);
+    }
+
+    const db = c.get("db");
+    const actorUserId = c.get("user")!.id;
+    const now = Math.floor(Date.now() / 1000);
     let templateSnapshot: EventTemplateSnapshot | null = null;
     const templateId = data.template_id?.trim();
     if (templateId) {
@@ -144,15 +147,32 @@ eventCreateRoutes.post("/", costGuardMiddleware("admin_event_create"), async (c)
       templateSnapshot = parseEventTemplateSnapshot(template.settings_json);
       if (!templateSnapshot) return c.json({ ok: false, message: "テンプレートの設定データが不正です。" }, 400);
     }
-    const duplicate = (await db.select({ id: events.id }).from(events).where(eq(events.id, id)).limit(1))[0];
-    if (duplicate) return c.json({ ok: false, message: `ID「${id}」は既に存在します。` }, 409);
-    const renameTombstone = (await db.select({ token: publicVisibilityFences.fence_token })
-      .from(publicVisibilityFences).where(and(
-        eq(publicVisibilityFences.entity_type, "event"),
-        eq(publicVisibilityFences.entity_id, id),
-        eq(publicVisibilityFences.state, "blocked"),
-        eq(publicVisibilityFences.reason, "event_id_rename_old_cleanup"),
-      )).limit(1))[0];
+    // Read both ID admission predicates in a single bounded snapshot.
+    // Duplicate IDs retain priority; never need the tombstone token itself.
+    // The INSERT uniqueness constraint and planEventCreateAtomicWrite's
+    // pre-mutation tombstone assertion still fence races after this read.
+    const idState = await db.get<{ duplicate: number; rename_tombstone: number }>(sql`
+      WITH event_create_id AS (
+        SELECT EXISTS (SELECT 1 FROM ${events} WHERE ${events.id} = ${id} LIMIT 1) AS duplicate
+      ) SELECT duplicate,
+        CASE WHEN duplicate = 1 THEN 0 ELSE EXISTS (
+          SELECT 1 FROM ${publicVisibilityFences}
+          WHERE ${publicVisibilityFences.entity_type} = 'event'
+            AND ${publicVisibilityFences.entity_id} = ${id}
+            AND ${publicVisibilityFences.state} = 'blocked'
+            AND ${publicVisibilityFences.reason} = 'event_id_rename_old_cleanup'
+          LIMIT 1
+        ) END AS rename_tombstone
+      FROM event_create_id LIMIT 1
+    `);
+    if (!idState ||
+        (idState.duplicate !== 0 && idState.duplicate !== 1) ||
+        (idState.rename_tombstone !== 0 && idState.rename_tombstone !== 1) ||
+        (idState.duplicate === 1 && idState.rename_tombstone !== 0)) {
+      throw new Error("invalid_event_create_id_state");
+    }
+    if (idState.duplicate === 1) return c.json({ ok: false, message: `ID「${id}」は既に存在します。` }, 409);
+    const renameTombstone = idState.rename_tombstone === 1;
     const owner = await loadCreateOwner(db, actorUserId);
     if (!owner.ok) return c.json({ ok: false, message: owner.message }, 400);
 
@@ -201,10 +221,12 @@ eventCreateRoutes.post("/", costGuardMiddleware("admin_event_create"), async (c)
       queue, actorUserId, ownerSnapshot: owner,
       hasRenameTombstone: false, preloaded: auditPreloaded(c),
       // Successful parent stack: session + ToS + CostGuard; this handler:
-      // duplicate + tombstone + linked-X resolution + exact owner lookup,
+      // combined duplicate/tombstone + linked-X resolution + exact owner lookup,
       // and optional template.
       // buildEventChangeQueueBatch plans SQL without executing a query.
-      callerQueryCount: templateId ? 8 : 7,
+      // Candidate accounting only; the actual shared admission meter is
+      // still required before this router can satisfy S3 and be mounted.
+      callerQueryCount: templateId ? 7 : 6,
     });
     if (!plan.ok) return c.json({ ok: false, message: plan.message }, 409);
     await mutateWithAudit(db, plan);
@@ -215,7 +237,9 @@ eventCreateRoutes.post("/", costGuardMiddleware("admin_event_create"), async (c)
       ...(queue.statements.length > 0 ? { pendingPublicReflection: true } : {}),
     }, 200);
   } catch {
-    console.error("[MIG-0652] EVENT_CREATE_FAILED");
+    // Diagnostics are best effort; a failing log sink must not replace the
+    // redacted failure receipt or escape into the parent error handler.
+    try { console.error("[MIG-0652] EVENT_CREATE_FAILED"); } catch { /* best effort */ }
     return c.json({ ok: false, message: CREATE_FAILURE }, 500);
   }
 });

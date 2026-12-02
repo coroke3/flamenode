@@ -654,7 +654,7 @@ test("MIG-0652 U03: real-cookie admin create persists exact fields, owner, audit
   const audits = sqlite.prepare("SELECT table_name, after_json FROM audit_logs").all();
   assert.equal(audits.length, 3);
   assert.deepEqual(JSON.parse(audits.find(a => a.table_name === "events").after_json), { ...row });
-  assert.equal(d1.stats.reads, 7, "session + terms + CostGuard + duplicate + tombstone + linked-X resolution + exact owner");
+  assert.equal(d1.stats.reads, 6, "session + terms + CostGuard + combined ID admission + linked-X resolution + exact owner");
   assert.equal(d1.stats.batches, 1);
   assert.ok(d1.stats.statements <= 50);
   assert.ok(d1.stats.maxBinds <= 100);
@@ -677,7 +677,7 @@ test("MIG-0652 U03: template defaults inherit only when presence flags are absen
     for (const key of ["review_settings", "editable_fields", "repeat_rules"]) assert.equal(row[key], snapshot[key]);
     const questions = sqlite.prepare("SELECT question_key FROM event_custom_questions").all();
     assert.deepEqual(questions.map(q => q.question_key), explicitEmpty ? [] : ["template_0"]);
-    assert.equal(d1.stats.reads, 8, "template costs one read, audit preloads do not reread");
+    assert.equal(d1.stats.reads, 7, "template costs one read, audit preloads do not reread");
     assert.equal(d1.stats.batches, 1);
   }
 });
@@ -711,7 +711,7 @@ test("MIG-0652 U03: full 18-question template/stage create remains within actual
   assert.equal(response.status, 200);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM event_custom_questions").get().n, 18);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 20);
-  assert.equal(d1.stats.reads, 8);
+  assert.equal(d1.stats.reads, 7);
   assert.equal(d1.stats.batches, 1);
   assert.equal(d1.stats.statements, d1.stats.reads + d1.stats.batchStatements);
   assert.ok(d1.stats.statements <= 50);
@@ -863,6 +863,50 @@ test("MIG-0652 U03: duplicate ID and known rename tombstone are denied without p
   }
 });
 
+
+
+test("MIG-0652 U03: fused ID admission retains duplicate, owner, and tombstone denial order", async () => {
+  for (const [duplicate, status, expected, message, reads] of [
+    [true, "pending", 409, /既に存在します/, 4],
+    [true, "approved", 409, /既に存在します/, 4],
+    [false, "pending", 400, /承認済み/, 5],
+    [false, "approved", 503, /旧URLの公開データ削除中/, 6],
+  ]) {
+    const { sqlite, d1, request, externalCalls } = createRouteFixture({ status });
+    try {
+      if (duplicate) insert(sqlite, "events", event);
+      seedRenameTombstone(sqlite);
+      const response = await request();
+      assert.equal(response.status, expected);
+      assert.match((await response.json()).message, message);
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      assert.equal(d1.stats.reads, reads);
+      assert.equal(d1.stats.batches, 0);
+      assert.equal(externalCalls(), 0);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM events").get().n, duplicate ? 1 : 0);
+      for (const table of ["event_staff", "event_custom_questions", "audit_logs", "static_rebuild_queue"]) {
+        assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM " + table).get().n, 0);
+      }
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM public_visibility_fences").get().n, 1);
+    } finally {
+      sqlite.close();
+    }
+  }
+  const { sqlite, d1, request, externalCalls } = createRouteFixture();
+  try {
+    seedRenameTombstone(sqlite);
+    sqlite.prepare("UPDATE public_visibility_fences SET entity_id = ?").run("unrelated-event");
+    const response = await request();
+    assert.equal(response.status, 200);
+    assert.equal(d1.stats.reads, 6);
+    assert.equal(d1.stats.batches, 1);
+    assert.equal(externalCalls(), 0);
+    assert.equal(sqlite.prepare("SELECT entity_id FROM public_visibility_fences").get().entity_id, "unrelated-event");
+  } finally {
+    sqlite.close();
+  }
+});
+
 function seedRenameTombstone(sqlite) {
   insert(sqlite, "public_visibility_fences", { entity_type: "event", entity_id: "ev_create",
     state: "blocked", reason: "event_id_rename_old_cleanup", fence_token: "rename-token",
@@ -944,6 +988,67 @@ test("MIG-0652 U03: preflight provider failure is private, redacted, and perform
   assert.doesNotMatch(await response.text(), /private-provider-secret|SELECT|events/);
   assertNoCreatedRows(sqlite);
   assert.equal(d1.stats.batches, 0);
+});
+
+test("MIG-0652 U03: body-stream and log sink failures stay inside private create boundary", async () => {
+  for (const phase of ["first", "after-valid-prefix", "locked", "provider", "audit"]) {
+    for (const sinkFails of [false, true]) {
+      const f = createRouteFixture(phase === "provider" ? {
+        beforeRead(_sqlite, sql) {
+          if (/from "events"/i.test(sql)) throw new Error("PRIVATE_CREATE_PROVIDER");
+        },
+      } : {});
+      const original = console.error;
+      const logged = [];
+      let lock;
+      try {
+        if (phase === "audit") f.sqlite.exec(
+          "CREATE TRIGGER reject_body_failure_audit BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT, 'PRIVATE_CREATE_AUDIT'); END");
+        console.error = (...args) => {
+          logged.push(args);
+          if (sinkFails) throw new Error("PRIVATE_CREATE_LOG");
+        };
+        let response;
+        let pulls = 0;
+        if (phase === "provider" || phase === "audit") {
+          response = await f.request();
+        } else {
+          const body = new ReadableStream({
+            pull(controller) {
+              pulls++;
+              if (phase === "after-valid-prefix" && pulls === 1) {
+                controller.enqueue(new TextEncoder().encode(JSON.stringify(CREATE_BODY)));
+              } else {
+                controller.error(new Error("PRIVATE_CREATE_BODY"));
+              }
+            },
+          }, { highWaterMark: 0 });
+          const request = new Request(SITE + "/api/admin/events", {
+            method: "POST", duplex: "half", body,
+            headers: { Origin: SITE, Cookie: SESSION_COOKIE, "content-type": "application/json" },
+          });
+          if (phase === "locked") lock = request.body.getReader();
+          response = await f.app.request(request, undefined, f.env);
+          assert.equal(pulls, phase === "locked" ? 0 : phase === "first" ? 1 : 2);
+          assert.equal(f.d1.stats.reads, 3, "no event/template/owner query after body failure");
+        }
+        const label = phase + "/" + sinkFails;
+        assert.equal(response.status, 500, label);
+        assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+        assert.deepEqual(await response.json(), {
+          ok: false, message: "イベント作成に失敗しました。状態を再取得してもう一度お試しください。",
+        }, label);
+        assert.deepEqual(logged, [["[MIG-0652] EVENT_CREATE_FAILED"]], label);
+        assertNoCreatedRows(f.sqlite);
+        assert.equal(f.d1.stats.batches, phase === "audit" ? 1 : 0, label);
+        assert.equal(f.externalCalls(), 0, label);
+      } finally {
+        lock?.releaseLock();
+        console.error = original;
+        f.sqlite.close();
+      }
+    }
+  }
 });
 
 // Shared CURRENT reuse contracts and scoped manifest token-safety regressions.
