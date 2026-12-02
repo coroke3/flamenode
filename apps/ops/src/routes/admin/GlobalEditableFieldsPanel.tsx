@@ -6,6 +6,8 @@ import {
 } from "@flamenode/domain/video";
 import { sendAdminGuardedWrite } from "../../api/adminUserEdits.js";
 import type { OpsFetch } from "../../api/read.js";
+import { SaveSuccessNotice } from "../../components/shared/SaveSuccessNotice.js";
+import { Icon } from "../../components/shared/Icon.js";
 
 /**
  * MIG-0731 U01: CURRENT permissions are serialized as repeated checkbox keys,
@@ -131,6 +133,12 @@ export function GlobalEditableFieldsPanel({
         <li>作品所有者: 作品の creator_x_user_id に紐付くユーザー、または編集権限を付与された合作メンバー</li>
         <li>作品所有者以外: 管理者、または対象操作に必要な権限を持つイベント運営メンバーのみ、明示的な権限モードで編集できます</li>
       </ul>
+      {error ? <p role="alert" style={{ color: "var(--accent-danger)", fontSize: 12, marginBottom: 12 }}>
+        <Icon name="warning" size={12} aria-hidden /> {error}
+      </p> : null}
+      {message ? <SaveSuccessNotice
+        message={<><Icon name="check" size={12} aria-hidden /> {message}</>}
+        style={{ color: "var(--accent-primary)", fontSize: 12, marginBottom: 12 }} /> : null}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 260px), 1fr))", gap: 10, marginBottom: 18 }}>
         {scopes.map((scope) => {
           const selected = values(scope.selected);
@@ -175,6 +183,9 @@ export function GlobalEditableFieldsPanel({
                         <input type="checkbox" name={scope.key} value={field} checked={scope.selected.has(field)}
                           aria-label={`${scope.label}のオーナーが${label}を編集可`}
                           onChange={(event) => {
+                            // The fieldset disables after React commits. The lock also
+                            // fences a same-tick change after submission has started.
+                            if (busyRef.current) return;
                             const checked = event.currentTarget.checked;
                             scope.setter((previous) => {
                               const next = new Set(previous);
@@ -195,9 +206,8 @@ export function GlobalEditableFieldsPanel({
           チェックを外した項目は、作品所有者の通常権限では編集できません。
           管理者または必要なイベント運営権限を持つメンバーのみ編集できます。
         </p>
-        {error ? <p role="alert" className="fn-text-danger">{error}</p> : null}
-        {message ? <p role="status">{message}</p> : null}
         <button type="submit" className="fn-btn fn-btn-primary" disabled={busy}>
+          <Icon name="check" size={12} aria-hidden />
           {busy ? "保存中..." : "保存"}
         </button>
       </form>

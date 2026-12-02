@@ -13,7 +13,7 @@ import { AdminUserDetailContent, linkedXCountPresentation, formatAdminVideoDate 
 import { DiscordRows, XIdRows, UserListContent, formatAdminUserCreatedRelative } from "../.test-dist/apps/ops/src/routes/admin/AdminUsers.js";
 import { AdminUserEditContent, canConfirmUserBan, acquireAdminUserWriteLock } from "../.test-dist/apps/ops/src/routes/admin/AdminUserEdit.js";
 import { createAdminUserEditMutations } from "../.test-dist/apps/ops/src/api/adminUserEdits.js";
-import { permissionsPayload, fieldsSetFromCsv, isValidPermissionSaveResponse, acquirePermissionSaveLock, createEditableFieldsMutations } from "../.test-dist/apps/ops/src/routes/admin/GlobalEditableFieldsPanel.js";
+import { GlobalEditableFieldsPanel, permissionsPayload, fieldsSetFromCsv, isValidPermissionSaveResponse, acquirePermissionSaveLock, createEditableFieldsMutations } from "../.test-dist/apps/ops/src/routes/admin/GlobalEditableFieldsPanel.js";
 
 // Admin detail/edit now use shared SPA resource tabs, so render with a real router.
 const adminPageElement = (Component, props) => React.createElement(MemoryRouter, {
@@ -1240,4 +1240,128 @@ test("MIG-0731 U04: CURRENT permission groups and scope summaries retain all can
   const empty = render({ default_editable_fields: null, upcoming_editable_fields: "" });
   assert.equal((empty.match(/0 \/ 22/g) ?? []).length, 2);
   assert.equal((empty.match(/オーナーも通常モードでは編集不可/g) ?? []).length, 2);
+});
+
+
+test("MIG-0731 U04: permission editor preserves selected scope payload and CURRENT save feedback", async () => {
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+    url: "https://flamenode.invalid/admin/users?view=permissions",
+  });
+  const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "IS_REACT_ACT_ENVIRONMENT", "fetch"];
+  const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  const settings = { default_editable_fields: "title", upcoming_editable_fields: "chapters" };
+  const replies = [
+    { status: 200, body: { ok: true, message: "保存しました", settings: {
+      default_editable_fields: "title,members", upcoming_editable_fields: "title,chapters",
+    } }, success: "保存しました" },
+    { status: 400, body: { ok: false, message: "<img src=x onerror=alert(1)>" }, error: "<img src=x onerror=alert(1)>" },
+    { status: 500, body: { ok: true }, error: "通信に失敗しました。再度お試しください。" },
+    { status: 401, body: { ok: true }, redirect: "/entry" },
+    { status: 403, body: { ok: true }, redirect: "/dashboard" },
+  ];
+  const requests = [], revocations = [];
+  let saved = 0, index = 0, settle;
+  const fakeFetch = async (path, init) => {
+    requests.push({ path, init });
+    const reply = replies[index];
+    return new Promise(resolve => { settle = () => resolve(response(reply.status, reply.body)); });
+  };
+  for (const name of names) Object.defineProperty(globalThis, name, {
+    configurable: true, writable: true,
+    value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "fetch" ? fakeFetch : dom.window[name],
+  });
+  const target = dom.window.document.getElementById("root");
+  const root = createRoot(target);
+  let mount = 0;
+  const mountPanel = async () => React.act(async () => root.render(React.createElement(GlobalEditableFieldsPanel, {
+    key: ++mount, settings,
+    onSaved() { saved++; },
+    onAccessRevoked(destination) {
+      revocations.push(destination);
+      root.render(React.createElement("p", null, destination));
+    },
+  })));
+  const input = (scope, key) => target.querySelector('input[name="' + scope + '"][value="' + key + '"]');
+  const normalSummary = () => target.querySelector('[aria-label="通常作品の選択状況"]');
+  const upcomingSummary = () => target.querySelector('[aria-label="公開前作品の選択状況"]');
+  try {
+    await mountPanel();
+    assert.ok(normalSummary().textContent.includes("1 / 22"));
+    assert.ok(upcomingSummary().textContent.includes("1 / 22"));
+    await React.act(async () => {
+      input("default_editable_fields", "members").click();
+      input("upcoming_editable_fields", "title").click();
+    });
+    assert.ok(normalSummary().textContent.includes("2 / 22"));
+    assert.ok(upcomingSummary().textContent.includes("2 / 22"));
+    for (const [i, reply] of replies.entries()) {
+      index = i;
+      const beforeSaved = saved, beforeRevoked = revocations.length;
+      const form = target.querySelector("form");
+      const payload = Object.fromEntries(["default_editable_fields", "upcoming_editable_fields"].map(scope => [
+        scope, [...form.querySelectorAll('input[name="' + scope + '"]:checked')].map(node => node.value).sort(),
+      ]));
+      if (i === 0) assert.deepEqual(payload, {
+        default_editable_fields: ["members", "title"],
+        upcoming_editable_fields: ["chapters", "title"],
+      });
+      await React.act(async () => {
+        form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+        form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+      });
+      assert.equal(requests.length, i + 1, "one request per submit despite same-tick duplicate");
+      const { path, init } = requests[i];
+      assert.equal(path, "/api/admin/permissions/editable-fields");
+      assert.equal(init.method, "PUT");
+      assert.equal(init.redirect, "error");
+      assert.equal(init.cache, "no-store");
+      assert.equal(init.credentials, "same-origin");
+      const actual = JSON.parse(init.body);
+      for (const scope of Object.keys(payload)) assert.deepEqual([...actual[scope]].sort(), payload[scope]);
+      if (i === 0) assert.deepEqual(actual, {
+        default_editable_fields: ["title", "members"],
+        upcoming_editable_fields: ["title", "chapters"],
+      });
+      assert.equal(form.querySelector('button[type="submit"]').disabled, true);
+      assert.equal(form.querySelectorAll("fieldset:disabled").length, 6);
+      assert.equal(target.querySelector(".fn-success[role=status]"), null);
+      assert.equal(target.querySelector("[role=alert]"), null);
+      assert.equal(saved, beforeSaved);
+      await React.act(async () => settle());
+      const notice = target.querySelector(".fn-success[role=status]");
+      const alert = target.querySelector("[role=alert]");
+      assert.equal(Boolean(notice), Boolean(reply.success));
+      if (reply.success) {
+        assert.equal(notice.textContent.trim(), reply.success);
+        assert.equal(notice.querySelector('svg').getAttribute("aria-hidden"), "true");
+        assert.ok(normalSummary().textContent.includes("2 / 22"));
+        assert.ok(upcomingSummary().textContent.includes("2 / 22"));
+        assert.equal(input("default_editable_fields", "members").checked, true);
+        assert.equal(input("upcoming_editable_fields", "title").checked, true);
+      }
+      assert.equal(Boolean(alert), Boolean(reply.error));
+      if (reply.error) {
+        assert.equal(alert.textContent.trim(), reply.error);
+        assert.equal(alert.querySelector("img,script"), null);
+        assert.equal(alert.querySelector("svg").getAttribute("aria-hidden"), "true");
+      }
+      assert.equal(saved - beforeSaved, reply.success ? 1 : 0);
+      assert.deepEqual(revocations.slice(beforeRevoked), reply.redirect ? [reply.redirect] : []);
+      if (reply.redirect) {
+        assert.equal(target.querySelector("form"), null);
+        assert.equal(target.textContent, reply.redirect);
+        if (i + 1 < replies.length) await mountPanel();
+      } else {
+        assert.equal(form.querySelector('button[type="submit"]').disabled, false);
+        assert.equal(form.querySelectorAll("fieldset:disabled").length, 0);
+      }
+    }
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    for (const name of names) {
+      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
+      else delete globalThis[name];
+    }
+  }
 });
