@@ -2754,3 +2754,83 @@ test("MIG-0610: audit cleanup pair requires matching seed and replay fingerprint
     assert.deepEqual(closed,opened);
   }
 });
+
+
+test("MIG-0610 T00b2: generated audit cleanup HTTP routes run pinned job and fail closed", {skip:process.platform!=="linux"}, async()=>{
+  const pinned=read("workers/cleanup/index.ts");
+  const generated=auditCleanupDiagnosticWrapperSource(pinned,REPO,"audit-build");
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"fn-bg-audit-route-"));
+  const originalFetch=globalThis.fetch,originalNow=Date.now;
+  try{
+    const filename=path.join(dir,"worker.ts");
+    fs.writeFileSync(filename,generated);
+    const {default:worker}=await import(pathToFileURL(filename).href);
+    const job=auditCleanupDiagnosticJobSource(pinned,REPO);
+    const send=(route,body,env={},method="POST")=>worker.fetch(new Request("http://localhost"+route,
+      {method,...(method==="POST"?{body}: {})}),env);
+    const diagnostic=(input,env)=>send("/__bench/audit-diagnostic",JSON.stringify(input),env);
+    assert.equal(await (await send("/__bench/build",null,{},"GET")).text(),"audit-build");
+    for(const route of ["/__bench/job","/__bench/scheduled","/__bench/score-diagnostic"])
+      assert.equal((await send(route,"{}")).status,404);
+    for(const kind of ["normal","limit","invalid"]){
+      const nowMs=FIXED_TIME,changes=kind==="normal"?[1,1,1,1,2,1,2,1]:Array(8).fill(kind==="limit"?500:0);
+      let calls=0;
+      const provider={prepare(sql){return{
+        first:async()=>{assert.equal(sql,job.sql[calls++]);return {audit_compact_after_days:kind==="invalid"?-5:30};},
+        bind(...binds){return {run:async()=>{
+          assert.equal(sql,job.sql[calls]);assert.ok(binds.length>=2);
+          return {success:true,results:[],meta:{changes:changes[calls++-1]}};
+        }};},
+      };},batch(){throw Error("unexpected batch");},exec(){throw Error("unexpected exec");}};
+      const cap=await diagnostic({mode:"capture",kind,nowMs},{DB:provider});
+      assert.equal(cap.status,200);
+      const captured=await cap.json();
+      assert.equal(captured.verdict,"NOT_MEASURED");assert.equal(captured.mode,"capture");
+      assert.equal(captured.value.trace.length,9);assert.equal(calls,9);
+      const replayEnv={get DB(){throw Error("replay must not access native DB");}};
+      const replay=await diagnostic({mode:"replay",kind,nowMs,capture:captured.value},replayEnv);
+      assert.equal(replay.status,200);
+      const body=await replay.json();
+      assert.equal(body.verdict,"NOT_MEASURED");assert.equal(body.mode,"replay");
+      assert.deepEqual(body.value,captured.value.result);
+      const bad=structuredClone(captured.value);bad.trace[1].request.sql+=" ";
+      for(const input of [
+        {mode:"replay",kind,nowMs,capture:bad},
+        {mode:"replay",kind,nowMs:nowMs+1,capture:captured.value},
+        {mode:"capture",kind,nowMs,capture:captured.value},
+        {mode:"unknown",kind,nowMs},
+      ]) assert.equal((await diagnostic(input,replayEnv)).status,422);
+      assert.equal(calls,9);
+    }
+    let reads=0;
+    const noDb={get DB(){reads++;throw Error("unexpected provider access");}};
+    for(const [route,body] of [
+      ["/__bench/audit-diagnostic","x".repeat(2*1024*1024+1)],
+      ["/__bench/audit-diagnostic",Uint8Array.of(0xff)],
+      ["/__bench/audit-seed","invalid!"],["/__bench/audit-state","invalid!"],
+    ]) {
+      assert.equal((await send(route,body,noDb)).status,422);
+      assert.equal(reads,0);
+    }
+    const sqlCalls=[];
+    const seedDb={prepare(sql){return{run:async()=>({success:true}),bind(...args){return [sql,...args]}};},
+      async batch(rows){sqlCalls.push(...rows);return rows.map(()=>({success:true}));}};
+    assert.equal((await send("/__bench/audit-seed","normal",{DB:seedDb})).status,200);
+    assert.ok(sqlCalls.some(row=>row.includes(FIXED_TIME/1000-400*86400)));
+    assert.equal((await send("/__bench/audit-seed","normal",{DB:{...seedDb,batch:async()=>[]}})).status,422);
+    const stateQueries=[];
+    const stateDb={prepare(sql){stateQueries.push(sql);return{all:async()=>({success:true,results:
+      sql.startsWith("SELECT (SELECT COUNT(*)")?auditProjectionFixture("normal","seed"):
+      sql.includes('FROM "events"')?[{id:"bench-event",title:"Bench event"}]:[]})}}};
+    const stateResponse=await send("/__bench/audit-state","normal",{DB:stateDb});
+    assert.equal(stateResponse.status,200);
+    const state=await stateResponse.json();
+    assert.deepEqual(state.rows,auditProjectionFixture("normal","seed"));
+    assert.equal(Object.keys(state.fingerprints).length,7);
+    assert.equal(stateQueries.length,8);
+    assert.equal(state.fingerprints.events.count,1);
+    assert.equal(state.fingerprints.events.sha256,createHash("sha256")
+      .update(JSON.stringify(["events",["id","title"],[["bench-event","Bench event"]]])).digest("hex"));
+    assert.equal(Date.now,originalNow);
+  }finally{globalThis.fetch=originalFetch;fs.rmSync(dir,{recursive:true,force:true});}
+});
