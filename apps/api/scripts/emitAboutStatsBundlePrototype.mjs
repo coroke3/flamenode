@@ -70,11 +70,42 @@ export function createAboutStatsBundleDescriptor(snapshotText, activationEpoch) 
   return descriptor;
 }
 
+// Read at most one byte past the artifact limit, even if the file grows after
+// opening. Decode strictly: replacement decoding can change sourceGeneration
+// without affecting the payload digest. Keep BOM handling consistent with JSON.parse.
+function readBoundedSnapshot(snapshotPath) {
+  const fd = fs.openSync(snapshotPath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error("about-stats bundle: snapshot is not a regular file");
+    if (stat.size > ABOUT_STATS_BUNDLE_MAX_BYTES) {
+      throw new Error("about-stats bundle: snapshot exceeds 64 KiB");
+    }
+    const bytes = Buffer.alloc(ABOUT_STATS_BUNDLE_MAX_BYTES + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const count = fs.readSync(fd, bytes, length, bytes.length - length, null);
+      if (count === 0) break;
+      length += count;
+    }
+    if (length > ABOUT_STATS_BUNDLE_MAX_BYTES) {
+      throw new Error("about-stats bundle: snapshot exceeds 64 KiB");
+    }
+    try {
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length));
+    } catch {
+      throw new Error("about-stats bundle: invalid snapshot UTF-8");
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function emitAboutStatsBundlePrototype({ snapshotPath, outputPath, activationEpoch }) {
   if (typeof snapshotPath !== "string" || typeof outputPath !== "string") {
     throw new Error("usage: emitAboutStatsBundlePrototype(snapshotPath, outputPath, activationEpoch)");
   }
-  const snapshotText = fs.readFileSync(snapshotPath, "utf8");
+  const snapshotText = readBoundedSnapshot(snapshotPath);
   const descriptor = createAboutStatsBundleDescriptor(snapshotText, activationEpoch);
   const output = path.resolve(outputPath);
   fs.mkdirSync(path.dirname(output), { recursive: true });

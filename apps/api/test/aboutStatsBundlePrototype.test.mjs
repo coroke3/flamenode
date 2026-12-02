@@ -172,6 +172,82 @@ test("U02b prototype response preserves the existing RH-026 DTO and success cach
   assert.deepEqual(await result.response.json(), { stats: statsA });
 });
 
+function boundedEmitterFixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-about-stats-bound-"));
+  t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
+  const input = path.join(dir, "input.json");
+  const output = path.join(dir, "output.ts");
+  return { input, output, call: () => emitAboutStatsBundlePrototype({
+    snapshotPath: input, outputPath: output, activationEpoch: 7,
+  }) };
+}
+
+test("U02b bounded emitter accepts the exact 64 KiB byte ceiling", t => {
+  const f = boundedEmitterFixture(t);
+  const raw = snapshot(statsA, "valid");
+  fs.writeFileSync(f.input, raw + " ".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES - Buffer.byteLength(raw)));
+  assert.equal(f.call().descriptor.sourceGeneration, "valid");
+  assert.equal(fs.existsSync(f.output), true);
+});
+
+test("U02b bounded emitter rejects one excess byte before output", t => {
+  const f = boundedEmitterFixture(t);
+  const raw = snapshot(statsA, "valid");
+  fs.writeFileSync(f.input, raw + " ".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES + 1 - Buffer.byteLength(raw)));
+  assert.throws(f.call, /snapshot exceeds 64 KiB/);
+  assert.equal(fs.existsSync(f.output), false);
+});
+
+test("U02b bounded emitter preserves valid replacement characters and Unicode", t => {
+  const f = boundedEmitterFixture(t);
+  const generation = "\uFFFD\u96EA\u{1F680}";
+  fs.writeFileSync(f.input, snapshot(statsA, generation));
+  assert.equal(f.call().descriptor.sourceGeneration, generation);
+});
+
+test("U02b bounded emitter rejects invalid UTF-8 in sourceGeneration before output", t => {
+  const f = boundedEmitterFixture(t);
+  const raw = Buffer.from(snapshot(statsA, "x"));
+  const marker = '"generation":"';
+  const offset = raw.indexOf(marker + 'x"') + marker.length;
+  assert.ok(offset >= marker.length);
+  raw[offset] = 255;
+  fs.writeFileSync(f.input, raw);
+  assert.throws(f.call, /invalid snapshot UTF-8/);
+  assert.equal(fs.existsSync(f.output), false);
+});
+
+test("U02b bounded emitter retains rejection of a leading UTF-8 BOM", t => {
+  const f = boundedEmitterFixture(t);
+  fs.writeFileSync(f.input, "\uFEFF" + snapshot(statsA, "valid"));
+  assert.throws(f.call, /invalid snapshot JSON/);
+  assert.equal(fs.existsSync(f.output), false);
+});
+
+test("U02b bounded emitter rejects growth after the initial size receipt", t => {
+  const f = boundedEmitterFixture(t);
+  fs.writeFileSync(f.input, snapshot(statsA, "valid"));
+  const original = fs.fstatSync;
+  fs.fstatSync = function (fd, ...args) {
+    const receipt = original(fd, ...args);
+    fs.appendFileSync(f.input, " ".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES));
+    return receipt;
+  };
+  try {
+    assert.throws(f.call, /snapshot exceeds 64 KiB/);
+    assert.equal(fs.existsSync(f.output), false);
+  } finally {
+    fs.fstatSync = original;
+  }
+});
+
+test("U02b bounded emitter refuses a directory as snapshot input", t => {
+  const f = boundedEmitterFixture(t);
+  fs.mkdirSync(f.input);
+  assert.throws(f.call, /snapshot is not a regular file/);
+  assert.equal(fs.existsSync(f.output), false);
+});
+
 
 async function reserveLoopbackPort() {
   const server = createServer();
