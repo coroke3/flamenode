@@ -2159,9 +2159,35 @@ export async function prepareXIdSlotBindAuthority(
         throw new Error("invalid_slot_bind_resolution_receipt");
       }
     }
-    const resolve = (candidate: string) => decideCanonicalXUserResolution({
-      candidate, aliases: aliasRows, directRows,
-    }).value;
+    // Group only the validated receipt rows, retaining every duplicate and
+    // their encounter order. The domain policy still decides collisions and
+    // invalid targets; this request-local index does not deduplicate rows.
+    const group = <T>(rows: readonly T[], identity: (row: T) => string | null): Map<string, T[]> => {
+      const byIdentity = new Map<string, T[]>();
+      for (const row of rows) {
+        const id = normalizeXId(identity(row));
+        const existing = byIdentity.get(id);
+        if (existing) existing.push(row);
+        else byIdentity.set(id, [row]);
+      }
+      return byIdentity;
+    };
+    const aliasesByIdentity = group(aliasRows, row => row.alias_x_id);
+    const directByIdentity = group(directRows, row => row.id);
+    const resolvedByCandidate = new Map<string, string | null>();
+    const resolve = (candidate: string): string | null => {
+      if (resolvedByCandidate.has(candidate)) return resolvedByCandidate.get(candidate) ?? null;
+      // normalizeXId is not necessarily idempotent for legacy whitespace
+      // after @. Use the same additional normalization as the domain helper
+      // to select rows, but pass the original candidate to that helper.
+      const id = normalizeXId(candidate);
+      const value = decideCanonicalXUserResolution({
+        candidate, aliases: aliasesByIdentity.get(id) ?? [],
+        directRows: directByIdentity.get(id) ?? [],
+      }).value;
+      resolvedByCandidate.set(candidate, value);
+      return value;
+    };
     const bindTargetXUserId = resolve(targetCandidate);
     if (!bindTargetXUserId) return { kind: "no_target" };
     const targets = await db.select({ id: xUsers.id, approval_status: xUsers.approval_status })

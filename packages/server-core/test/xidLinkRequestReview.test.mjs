@@ -1793,6 +1793,34 @@ test("U05x-C2d staged authority reads exact canonical identities and defers inco
       [3, () => [["canonical", 1]]],
       [3, rows => [...rows, ...rows]],
     ];
+    // Legacy whitespace after @ is not idempotent under normalizeXId.
+    // An existing pending "old" candidate selects the matching SQL rows;
+    // the resolver must retain the extra domain normalization step.
+    assert.deepEqual(await read({ requested_x_id: "@ OLD" }),
+      { ...ready(true), submittedXUserId: " old" });
+    assert.equal(reads, 3);
+    // Same-identity duplicates remain within the raw cap and must not
+    // manufacture ambiguity. Keep both SQL limits and exact target read.
+    sqlite.exec("SAVEPOINT xid_slot_bind_index_parity");
+    try {
+      const addRepeated = sqlite.prepare("INSERT INTO x_identity_requests VALUES ('applicant',?,'pending','new_link')");
+      for (let i = 0; i < cap - 2; i++) addRepeated.run(i % 2 ? " @OLD " : "old");
+      assert.deepEqual(await read(), ready(true));
+      assert.equal(reads, 3);
+      assert.equal(maxBinds, 7); // authority query: two user IDs, three types, two caps
+      assert.equal(queries[1].params.length, 4); // two unique candidates + two caps
+      // A duplicate alias with a different canonical target remains ambiguous.
+      sqlite.exec("INSERT INTO x_user_aliases VALUES (' OLD ','other')");
+      assert.deepEqual(await read(), { kind: "no_target" });
+      assert.equal(reads, 2);
+      sqlite.exec("DELETE FROM x_user_aliases WHERE alias_x_id=' OLD '");
+      // One extra unresolved identity beyond the raw cap defers before resolution.
+      addRepeated.run("unknown");
+      assert.deepEqual(await read(), { kind: "deferred", reason: "authority_overflow" });
+      assert.equal(reads, 1);
+    } finally {
+      sqlite.exec("ROLLBACK TO xid_slot_bind_index_parity; RELEASE xid_slot_bind_index_parity");
+    }
     const storedBefore = sqlite.prepare("SELECT * FROM x_identity_requests ORDER BY rowid").all();
     for (const [stage, transform] of malformed) {
       assert.deepEqual(await read({}, 0, stage, transform), {kind:"deferred",reason:"read_failed"});
