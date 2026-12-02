@@ -6007,3 +6007,36 @@ test("MIG-0639: JSON receipt capacity rejects oversized campaigns before acquiri
     { mode: "wrangler", samples: 25_000, coldSamples: 25_001, skipCold: false }), /capacity exceeded/);
   assert.throws(() => createBenchmarkJsonReport({}, [{ id: "A", agg: { kinds: {} }, samples: new Array(100_001) }]), /capacity exceeded/);
 });
+
+// Explicit combined-source diagnostic. #456 alone intentionally does not
+// mount #505's bounded candidates; the existing CURRENT route must not pass.
+// Run only in a disposable combined checkout with the selected route mapping
+// reviewed/approved separately. No Workerd, remote bindings or CPU verdict.
+test("MIG-0639 / MIG-0626 U06: combined-checkout actual bounded route recorder preflight", { skip: process.env.FLAMENODE_BENCH_COMBINED_MIG0626 !== "1" }, async () => {
+  const plan = { adminToken: "mig0626-combined-local-preflight" };
+  const scenarios = [buildAdminLikeCountDriftScenario(),
+    buildAdminNotificationFailedVolumeScenario(), buildAdminReservationGroupUserMixScenario()];
+  // One fresh migrated in-memory target per check prevents the fixtures from
+  // affecting another check. This gate runs before any native CPU campaign.
+  for (const scenario of scenarios) {
+    const target = await createInprocTarget(plan);
+    try {
+      for (const [i, kind] of ["normal", "limit", "normal", "invalid"].entries()) {
+        const spec = scenario.kinds[kind](i, "combined-preflight");
+        const label = scenario.id + "/" + kind + "/" + i;
+        if (spec.setup) await target.exec(spec.setup);
+        const receipt = await target.recordForReplay(spec);
+        const expected = spec.fixtureReceipt;
+        // Check only fixed safe fields; never print the replay SQL/rows,
+        // credentials or any response bodies on assertion failure.
+        assert.equal(receipt.status, expected.expectedStatus, label + " HTTP status");
+        assert.equal(receipt.d1, expected.expectedD1Statements, label + " D1 executions");
+        assert.deepEqual(receipt.d1PerQueryRows, expected.expectedD1PerQueryRows, label + " D1 returned rows");
+        assert.equal(receipt.d1RowsReturned, expected.expectedD1RowsReturned, label + " D1 total rows");
+        assert.equal(receipt.responseBodyMismatch, false, label + " exact private response");
+      }
+    } finally {
+      await target.close();
+    }
+  }
+});
