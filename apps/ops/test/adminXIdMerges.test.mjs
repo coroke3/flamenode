@@ -216,6 +216,16 @@ test("U02a: selected impact preserves CURRENT table detail, zero counts, work ID
   assert.match(html, /<code>videos\.creator_x_user_id<\/code>: 2/);
   assert.match(html, /<code>event_staff\.x_user_id<\/code>: 0/);
   assert.match(html, /<code>slots\.x_user_id<\/code>: 3/);
+  // Keep the identities visually separate, including on a narrow viewport.
+  assert.match(html, /統合元（実行後は無効化）/);
+  assert.match(html, /統合先（実行後も利用）/);
+  assert.match(html, /minmax\(min\(100%, 220px\), 1fr\)/);
+  assert.match(html, /overflow-wrap:anywhere/);
+  assert.match(html, /role="group" aria-label="統合対象の件数"/);
+  assert.match(html, /class="fn-badge fn-badge-neutral">作品投稿者: 2件<\/span>/);
+  assert.match(html, /class="fn-badge fn-badge-neutral">予約枠: 3件<\/span>/);
+  assert.doesNotMatch(html, /イベントスタッフ: 0件/);
+  assert.match(html, /min-width:680px/);
   assert.match(html, /作品一覧: 50\+件/);
   assert.match(html, /<a[^>]+href="\/admin\/videos\/work-49"[^>]*>Work title 49<\/a>/);
   assert.match(html, />work-49<\/div>/);
@@ -224,6 +234,7 @@ test("U02a: selected impact preserves CURRENT table detail, zero counts, work ID
   assert.doesNotMatch(html, /name="confirm"|restore_snapshot_json/);
   const zero = render({ ...selected, impact: [{ key: "event_staff.x_user_id", label: "イベントスタッフ", count: 0 }], preview: [] });
   assert.match(zero, /<summary>0 行 \/ 影響行はありません。<\/summary>/);
+  assert.doesNotMatch(zero, /aria-label="統合対象の件数"|min-width:680px/);
   assert.match(zero, /<code>event_staff\.x_user_id<\/code>: 0/);
   assert.match(zero, /作品への直接参照はありません/);
 });
