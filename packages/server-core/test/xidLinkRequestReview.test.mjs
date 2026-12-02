@@ -2117,26 +2117,86 @@ test("U05x-C2d staged authority reads exact canonical identities and defers inco
     // Malformed provider scalars must not become empty authority, an
     // unresolvable alias, or a false negative exact-target receipt.
     const malformed = [
+      [2, rows => [["alias", "old", "canonical", "approved", "not-a-candidate"], ...rows]],
+      [2, rows => [["alias", "old", "canonical", "approved", null], ...rows]],
       [1, rows => [[rows[0][0], null], ...rows.slice(1)]],
       [1, rows => [[rows[0][0], 0], ...rows.slice(1)]],
       [1, rows => [[rows[0][0], { private: "CANARY" }], ...rows.slice(1)]],
-      [2, rows => [["alias", null, "canonical", "approved"], ...rows]],
-      [2, rows => [["alias", "old", null, "approved"], ...rows]],
-      [2, rows => [["alias", "old", "canonical", null], ...rows]],
-      [2, rows => [["alias", "old", 1, "approved"], ...rows]],
-      [2, rows => [["direct", "old", null, null], ...rows]],
-      [2, rows => [["direct", "old", null, 1], ...rows]],
+      [2, rows => [["alias", null, "canonical", "approved", "old"], ...rows]],
+      [2, rows => [["alias", "old", null, "approved", "old"], ...rows]],
+      [2, rows => [["alias", "old", "canonical", null, "old"], ...rows]],
+      [2, rows => [["alias", "old", 1, "approved", "old"], ...rows]],
+      [2, rows => [["direct", "old", null, null, "old"], ...rows]],
+      [2, rows => [["direct", "old", null, 1, "old"], ...rows]],
       [3, () => [["wrong-target", "approved"]]],
       [3, () => [["canonical", null]]],
       [3, () => [["canonical", 1]]],
       [3, rows => [...rows, ...rows]],
     ];
-    // Legacy whitespace after @ is not idempotent under normalizeXId.
-    // An existing pending "old" candidate selects the matching SQL rows;
-    // the resolver must retain the extra domain normalization step.
+    // CURRENT target facade normalizes the submitted identity one extra
+    // time for new/existing links, independently of the pending list.
     assert.deepEqual(await read({ requested_x_id: "@ OLD" }),
       { ...ready(true), submittedXUserId: " old" });
     assert.equal(reads, 3);
+    sqlite.exec("SAVEPOINT xid_slot_bind_legacy_lookup");
+    try {
+      // A pending alias lookup is once-normalized to " old"; the CURRENT
+      // resolver map is keyed by "old". Falling back to " old" prevents
+      // NULL-snapshot authority even if another pending row resolves "old".
+      sqlite.exec("INSERT INTO x_identity_requests VALUES ('applicant','@ old','pending','new_link')");
+      assert.deepEqual(await read(), ready(false));
+      assert.equal(reads, 3);
+      const legacyFenced = await prepareXIdSlotBindAuthorityWithAssertions(drizzle(d1), request);
+      assert.equal(legacyFenced.kind, "ready");
+      assert.deepEqual(legacyFenced.authority, ready(false));
+      assert.equal(legacyFenced.preMutationAssertions.length, 2);
+      for (const statement of legacyFenced.preMutationAssertions) {
+        const q = new SQLiteSyncDialect().sqlToQuery(statement.getSQL());
+        assert.ok(q.params.length <= 100);
+        sqlite.prepare(q.sql).get(...q.params);
+      }
+      // A stale receipt cannot survive a pending identity change.
+      sqlite.exec("DELETE FROM x_identity_requests WHERE requested_x_id='@ old'");
+      const stale = new SQLiteSyncDialect().sqlToQuery(legacyFenced.preMutationAssertions[0].getSQL());
+      assert.throws(() => sqlite.prepare(stale.sql).get(...stale.params), /malformed JSON/);
+      assert.deepEqual(await read(), ready(true));
+      // Single malformed alias target: CURRENT's facade lookup misses the
+      // twice-normalized map key even when another group selects the row.
+      assert.deepEqual(await read({request_type:"alias", requested_x_id:"alias2", target_x_user_id:"@ old"}),
+        {kind:"no_target"});
+      assert.equal(reads, 0);
+      sqlite.exec("DELETE FROM x_identity_requests WHERE requested_by_auth_user_id='applicant'");
+      assert.deepEqual(await read({ requested_x_id: "@ OLD" }),
+        { ...ready(true), submittedXUserId: " old" });
+      assert.equal(reads, 3);
+      sqlite.exec("INSERT INTO x_identity_requests VALUES ('applicant','@ old','pending','new_link')");
+      assert.deepEqual(await read(), ready(false));
+      // Exercise the same actual atomic-page preparer, fixture schema and
+      // budget as the normal case above. Explicit matches remain eligible;
+      // NULL snapshots never enter mutation/audit statements.
+      sqlite.exec("CREATE TABLE slots (" + slotColumns.map(name => quote(name) +
+        (name === "id" ? " TEXT PRIMARY KEY" : slotInts.has(name) ? " INTEGER" : " TEXT")).join(",") + ")");
+      const insertSlot = sqlite.prepare("INSERT INTO slots VALUES (" + slotColumns.map(() => "?").join(",") + ")");
+      const legacySlots = [
+        { ...slotRow, id:"unassigned", reserved_x_id_snapshot:null, start_time:1 },
+        { ...slotRow, id:"explicit", start_time:2 },
+      ];
+      for (const row of legacySlots) insertSlot.run(...slotColumns.map(name => row[name]));
+      reads = 0;
+      const legacyPage = await prepareXIdSlotBindAtomicPage(drizzle(d1), pageInput);
+      assert.equal(legacyPage.kind, "prepared");
+      assert.equal(reads, 4);
+      assert.equal(legacyPage.mutation.audits.length, 1);
+      assert.equal(legacyPage.mutation.audits[0].before.id, "explicit");
+      assert.deepEqual(legacyPage.mutation.expectedMutationChanges, [1, 1, 1]);
+      sqlite.exec("DELETE FROM slots WHERE id='explicit'");
+      reads = 0;
+      assert.deepEqual(await prepareXIdSlotBindAtomicPage(drizzle(d1), pageInput), {kind:"empty"});
+      assert.equal(reads, 4);
+      assert.equal(sqlite.prepare("SELECT x_user_id FROM slots WHERE id='unassigned'").get().x_user_id, null);
+    } finally {
+      sqlite.exec("ROLLBACK TO xid_slot_bind_legacy_lookup; RELEASE xid_slot_bind_legacy_lookup");
+    }
     // Same-identity duplicates remain within the raw cap and must not
     // manufacture ambiguity. Keep both SQL limits and exact target read.
     sqlite.exec("SAVEPOINT xid_slot_bind_index_parity");
@@ -2172,7 +2232,7 @@ test("U05x-C2d staged authority reads exact canonical identities and defers inco
     }
     // Legitimate orphan alias, missing exact target and non-approved exact
     // target remain distinct from malformed transport.
-    assert.deepEqual(await read({}, 0, 2, rows => [["alias", "old", null, null], ...rows]), {kind:"no_target"});
+    assert.deepEqual(await read({}, 0, 2, rows => [["alias", "old", null, null, "old"], ...rows]), {kind:"no_target"});
     assert.deepEqual(await read({}, 0, 3, () => []), {kind:"no_target"});
     assert.deepEqual(await read({}, 0, 3, () => [["canonical", "rejected"]]), {kind:"no_target"});
     assert.deepEqual(await read(), ready(true));

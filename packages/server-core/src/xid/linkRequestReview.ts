@@ -2059,11 +2059,12 @@ function planXIdSlotBindAuthorityReceiptAssertion(
 ): BatchItem<"sqlite"> {
   const actualRow = projection === "authority"
     ? sql`json_array(kind, identity_id)`
-    : sql`json_array(kind, identity_id, target_id, approval_status)`;
+    : sql`json_array(kind, identity_id, target_id, approval_status, lookup_id)`;
   const expectedRow = projection === "authority"
     ? sql`json_array(json_extract(value, '$[0]'), json_extract(value, '$[1]'))`
     : sql`json_array(json_extract(value, '$[0]'), json_extract(value, '$[1]'),
-        json_extract(value, '$[2]'), json_extract(value, '$[3]'))`;
+        json_extract(value, '$[2]'), json_extract(value, '$[3]'),
+        json_extract(value, '$[4]'))`;
   return db.run(assertCondition(sql`
     NOT EXISTS (
       WITH current_rows AS (${query}),
@@ -2147,9 +2148,14 @@ async function readXIdSlotBindAuthority(
       !(SLOT_BIND_AUTHORITY_REQUEST_TYPES as readonly string[]).includes(request.request_type)) {
     return { kind: "no_target" };
   }
-  const targetCandidate = request.request_type === "alias"
-    ? normalizeXId(request.target_x_user_id) : submittedXUserId;
-  if (!targetCandidate) return { kind: "no_target" };
+  // CURRENT's single-target facade normalizes once before passing the
+  // candidate to the bulk resolver, which normalizes again and keys its
+  // map by that second value. A legacy "@ name" lookup can miss its map
+  // key; another authority list must never silently repair that miss.
+  const targetLookup = normalizeXId(request.request_type === "alias"
+    ? request.target_x_user_id : submittedXUserId);
+  const targetKey = normalizeXId(targetLookup);
+  if (!targetLookup || targetLookup !== targetKey) return { kind: "no_target" };
 
   const cap = XID_SLOT_BIND_AUTHORITY_MAX_ROWS;
   try {
@@ -2193,15 +2199,23 @@ async function readXIdSlotBindAuthority(
       const identity = normalizeXId(rawIdentity);
       if (identity) (kind === "approved" ? approved : pending).push(identity);
     }
-    const candidates = [...new Set([targetCandidate, ...approved, ...pending])];
+    // CURRENT canonicalizes approved and pending lists independently.
+    // Keep their once-normalized lookup keys (for fallback) separate from
+    // the resolver's twice-normalized SQL/map keys.
+    const approvedKeys = new Set(approved.map(normalizeXId).filter(Boolean));
+    const pendingKeys = new Set(pending.map(normalizeXId).filter(Boolean));
+    const targetKeys = new Set([targetKey]);
+    const candidates = [...new Set([targetKey, ...approvedKeys, ...pendingKeys])];
+    const candidateKeys = new Set(candidates);
     if (candidates.length > cap) return { kind: "deferred", reason: "authority_overflow" };
     // Bind the candidate list once and reuse it for both capped branches.
     // With 80 candidates, this statement has at most 82 parameters.
     // Keep the original SQLite normalization, LEFT JOIN and collision policy.
     const resolutionQuery = sql`
       WITH candidates(id) AS (VALUES ${sql.join(candidates.map(candidate => sql`(${candidate})`), sql`, `)})
-      SELECT 'alias' AS kind, identity_id, target_id, approval_status FROM (
-        SELECT a.alias_x_id AS identity_id, u.id AS target_id, u.approval_status AS approval_status
+      SELECT 'alias' AS kind, identity_id, target_id, approval_status, lookup_id FROM (
+        SELECT a.alias_x_id AS identity_id, u.id AS target_id, u.approval_status AS approval_status,
+          lower(trim(ltrim(trim(a.alias_x_id), '@'))) AS lookup_id
         FROM x_user_aliases AS a
         LEFT JOIN x_users AS u
           ON lower(trim(ltrim(trim(u.id), '@'))) = lower(trim(ltrim(trim(a.x_user_id), '@')))
@@ -2209,8 +2223,9 @@ async function readXIdSlotBindAuthority(
         LIMIT ${cap + 1}
       )
       UNION ALL
-      SELECT 'direct', identity_id, NULL, approval_status FROM (
-        SELECT id AS identity_id, approval_status FROM x_users
+      SELECT 'direct', identity_id, NULL, approval_status, lookup_id FROM (
+        SELECT id AS identity_id, approval_status,
+          lower(trim(ltrim(trim(id), '@'))) AS lookup_id FROM x_users
         WHERE lower(trim(ltrim(trim(id), '@'))) IN (SELECT id FROM candidates)
         LIMIT ${cap + 1}
       )
@@ -2220,28 +2235,32 @@ async function readXIdSlotBindAuthority(
       identity_id: sql<string | null>`"receipt"."identity_id"`,
       target_id: sql<string | null>`"receipt"."target_id"`,
       approval_status: sql<string | null>`"receipt"."approval_status"`,
+      lookup_id: sql<string>`"receipt"."lookup_id"`,
     }).from(sql`(${resolutionQuery}) AS "receipt"`);
     if (resolutionRows.length > cap) {
       return { kind: "deferred", reason: "resolution_overflow" };
     }
-    const aliasRows: Array<{ alias_x_id: string | null; target_x_user_id: string | null;
-      target_approval_status: string | null }> = [];
-    const directRows: Array<{ id: string; approval_status: string | null }> = [];
-    const resolutionReceipt: [string, string, string | null, string | null][] = [];
+    const aliasRows: Array<{ alias_x_id: string; target_x_user_id: string | null;
+      target_approval_status: string | null; lookup_id: string }> = [];
+    const directRows: Array<{ id: string; approval_status: string; lookup_id: string }> = [];
+    const resolutionReceipt: [string, string, string | null, string | null, string][] = [];
     for (const row of resolutionRows) {
-      const { kind, identity_id, target_id, approval_status } = row;
+      const { kind, identity_id, target_id, approval_status, lookup_id } = row;
+      if (typeof lookup_id !== "string" || !candidateKeys.has(lookup_id)) {
+        throw new Error("invalid_slot_bind_resolution_lookup");
+      }
       if (kind === "alias" && typeof identity_id === "string" &&
           ((target_id === null && approval_status === null) ||
             (typeof target_id === "string" && typeof approval_status === "string"))) {
         // A legitimate LEFT JOIN miss has both target columns NULL. A
         // partially missing or non-text receipt is not evidence of absence.
-        resolutionReceipt.push([kind, identity_id, target_id, approval_status]);
+        resolutionReceipt.push([kind, identity_id, target_id, approval_status, lookup_id]);
         aliasRows.push({ alias_x_id: identity_id, target_x_user_id: target_id,
-          target_approval_status: approval_status });
+          target_approval_status: approval_status, lookup_id });
       } else if (kind === "direct" && typeof identity_id === "string" &&
           target_id === null && typeof approval_status === "string") {
-        resolutionReceipt.push([kind, identity_id, null, approval_status]);
-        directRows.push({ id: identity_id, approval_status });
+        resolutionReceipt.push([kind, identity_id, null, approval_status, lookup_id]);
+        directRows.push({ id: identity_id, approval_status, lookup_id });
       } else {
         throw new Error("invalid_slot_bind_resolution_receipt");
       }
@@ -2261,21 +2280,24 @@ async function readXIdSlotBindAuthority(
     };
     const aliasesByIdentity = group(aliasRows, row => row.alias_x_id);
     const directByIdentity = group(directRows, row => row.id);
-    const resolvedByCandidate = new Map<string, string | null>();
-    const resolve = (candidate: string): string | null => {
-      if (resolvedByCandidate.has(candidate)) return resolvedByCandidate.get(candidate) ?? null;
-      // normalizeXId is not necessarily idempotent for legacy whitespace
-      // after @. Use the same additional normalization as the domain helper
-      // to select rows, but pass the original candidate to that helper.
-      const id = normalizeXId(candidate);
-      const value = decideCanonicalXUserResolution({
-        candidate, aliases: aliasesByIdentity.get(id) ?? [],
-        directRows: directByIdentity.get(id) ?? [],
-      }).value;
-      resolvedByCandidate.set(candidate, value);
-      return value;
+    // The combined query is a transport optimization only. Recreate
+    // CURRENT's separate resolver maps using SQL's actual lookup key,
+    // not a JS approximation (SQLite and JS trim/lower can disagree).
+    // The domain helper normalizes the map key once more when matching.
+    const resolveGroup = (keys: ReadonlySet<string>): Map<string, string | null> => {
+      const resolved = new Map<string, string | null>();
+      for (const key of keys) {
+        const id = normalizeXId(key);
+        const value = decideCanonicalXUserResolution({
+          candidate: key,
+          aliases: (aliasesByIdentity.get(id) ?? []).filter(row => keys.has(row.lookup_id)),
+          directRows: (directByIdentity.get(id) ?? []).filter(row => keys.has(row.lookup_id)),
+        }).value;
+        resolved.set(key, value);
+      }
+      return resolved;
     };
-    const bindTargetXUserId = resolve(targetCandidate);
+    const bindTargetXUserId = resolveGroup(targetKeys).get(targetLookup) ?? null;
     if (!bindTargetXUserId) return { kind: "no_target" };
     const targets = await db.select({ id: xUsers.id, approval_status: xUsers.approval_status })
       .from(xUsers).where(eq(xUsers.id, bindTargetXUserId)).limit(1);
@@ -2309,12 +2331,16 @@ async function readXIdSlotBindAuthority(
       ]);
     }
     // CURRENT keeps unresolved submitted identities as distinct authority.
+    // In particular, lookup the original once-normalized value, not its
+    // further-normalized SQL/map key. Preserve CURRENT's fallback.
+    const approvedResolution = resolveGroup(approvedKeys);
+    const pendingResolution = resolveGroup(pendingKeys);
     return {
       kind: "ready", submittedXUserId, bindTargetXUserId,
       allowNullSnapshot: canAutoBindUnassignedReservation({
         bindTargetXId: bindTargetXUserId,
-        approvedXIds: approved.map(id => resolve(id) ?? id),
-        pendingXIds: pending.map(id => resolve(id) ?? id),
+        approvedXIds: approved.map(id => approvedResolution.get(id) ?? id),
+        pendingXIds: pending.map(id => pendingResolution.get(id) ?? id),
       }),
     };
   } catch {
