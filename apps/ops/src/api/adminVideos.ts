@@ -99,6 +99,23 @@ export function adminVideoTotalPages(paging: AdminVideosResponse["paging"]): num
   return Math.ceil(paging.total / paging.pageSize);
 }
 
+/** Both pages of the private list must be direct receipts from the requested
+ * endpoint. The shared getJson adapter still owns direct HTTP/error mapping.
+ * Do not follow a redirect, decode its body, or start an already-aborted read.
+ */
+function adminVideoListFetch(fetchFn: OpsFetch): OpsFetch {
+  return async (path, init) => {
+    if (init?.signal?.aborted) throw new Error("Aborted admin video list read");
+    const response = await fetchFn(path, { ...init, redirect: "manual" });
+    if (response.redirected || response.type === "opaqueredirect" ||
+        response.type === "opaque" || response.status === 0 ||
+        (response.status >= 300 && response.status < 400)) {
+      throw new Error("Unexpected admin video list redirect or opaque receipt");
+    }
+    return response;
+  };
+}
+
 /** Validates the complete DTO instead of trusting arbitrary JSON from a privileged read. */
 export async function loadAdminVideos(
   fetchFn: OpsFetch,
@@ -107,8 +124,9 @@ export async function loadAdminVideos(
 ): Promise<OpsResult<AdminVideosResponse>> {
   const filters = parseAdminVideoFilters(search);
   const href = buildAdminVideoHref(filters, filters.page);
+  const readFetch = adminVideoListFetch(fetchFn);
   const result = await getJson<unknown>(
-    fetchFn,
+    readFetch,
     `/api/admin-read/videos${href.slice("/admin/videos".length)}`,
     signal,
   );
@@ -160,7 +178,7 @@ export async function loadAdminVideos(
   // At most two calls; exactly 100 options with hasMore=false need only one.
   if (!data.degraded && (firstPaging?.hasMore ?? (data.events.length === 100))) {
     const next = await getJson<unknown>(
-      fetchFn,
+      readFetch,
       `/api/admin-read/videos${href.slice("/admin/videos".length) || "?"}${href.includes("?") ? "&" : ""}offset=100`,
       signal,
     );

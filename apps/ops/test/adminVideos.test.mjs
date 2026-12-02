@@ -344,6 +344,61 @@ test("MIG-0729 U01: revocation/absence and offline never return old video data",
 });
 
 
+test("MIG-0729 U01: both private list receipts refuse redirects and opaque responses before decoding", async () => {
+  const search = "?q=%E4%BD%9C%E8%80%85&status=review&event=event-1&page=3";
+  const first = {
+    ...fixture, events: Array.from({ length: 100 }, (_, i) => ({ id: "event-" + i, title: "Event " + i })),
+    eventOptionsPaging: { offset: 0, hasMore: true },
+  };
+  const second = {
+    ...fixture, events: [{ id: "event-100", title: "Event 100" }],
+    eventOptionsPaging: { offset: 100, hasMore: false },
+  };
+  const invalidReceipts = [
+    ...[300, 301, 302, 303, 304, 307, 308, 399].map(status => ({ status, type: "basic", redirected: false })),
+    { status: 0, type: "opaqueredirect", redirected: false },
+    { status: 0, type: "opaque", redirected: false },
+    { status: 0, type: "error", redirected: false },
+    ...[200, 401, 403, 404, 501].map(status => ({ status, type: "basic", redirected: true })),
+  ];
+  for (const badPage of [1, 2]) {
+    for (const receipt of invalidReceipts) {
+      let calls = 0, decoded = 0;
+      const signal = new AbortController().signal;
+      const result = await loadAdminVideos(async (path, init) => {
+        calls++;
+        assert.equal(init.redirect, "manual");
+        assert.equal(init.method, "GET");
+        assert.equal(init.credentials, "same-origin");
+        assert.equal(init.cache, "no-store");
+        assert.equal(init.signal, signal);
+        assert.equal(path, "/api/admin-read/videos" + search + (calls === 2 ? "&offset=100" : ""));
+        if (calls !== badPage) return json(first);
+        return { ...receipt, json: async () => { decoded++; return calls === 1 ? first : second; } };
+      }, search, signal);
+      assert.deepEqual(result, { status: "unavailable" });
+      assert.equal(calls, badPage);
+      assert.equal(decoded, 0);
+    }
+  }
+  const controller = new AbortController();
+  controller.abort();
+  let calls = 0;
+  assert.deepEqual(await loadAdminVideos(async () => {
+    calls++; return json(first);
+  }, search, controller.signal), { status: "unavailable" });
+  assert.equal(calls, 0);
+
+  calls = 0;
+  const valid = await loadAdminVideos(async (_path, init) => {
+    assert.equal(init.redirect, "manual");
+    return json(++calls === 1 ? first : second);
+  }, search);
+  assert.equal(valid.status, "ok");
+  assert.equal(valid.data.events.length, 101);
+  assert.equal(calls, 2);
+});
+
 test("FIX-507: 200 event options use at most two bounded requests (0/99/100/101/200/201)", async () => {
   for (const count of [0, 99, 100, 101, 200, 201]) {
     const events = Array.from({ length: count }, (_, i) => ({
