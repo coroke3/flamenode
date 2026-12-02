@@ -1,6 +1,6 @@
 /** CURRENT event update composition, shared without changing section or form semantics. */
 import { eventCustomQuestions, videoCustomAnswers, type events } from "@flamenode/db/schema";
-import { and, eq, notExists, or } from "drizzle-orm";
+import { and, eq, getTableColumns, isNull, notExists, or } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import type { ServerCoreDb } from "../db.ts";
 import type { WriteAuditLogInput } from "../audit/types.ts";
@@ -245,6 +245,20 @@ export function projectStageQuestionUpdate<
  * stage-question form parser. Caller must combine this with event CAS, queue
  * statements and other question families in ONE mutateWithAudit invocation.
  * This helper is deliberately not a route or DB executor. */
+/**
+ * Compare the complete selected before-image, not only updated_at. SQLite
+ * timestamps may have second precision, so a same-second edit must not be
+ * deleted/overwritten and audited using a stale snapshot.
+ */
+function fullSnapshotPredicate(table: any, snapshot: Record<string, unknown>) {
+  const columns = getTableColumns(table);
+  const predicates = Object.entries(columns).map(([key, column]) => {
+    if (!Object.hasOwn(snapshot, key) || snapshot[key] === undefined) return undefined;
+    return snapshot[key] === null ? isNull(column) : eq(column, snapshot[key] as never);
+  });
+  if (predicates.some(predicate => predicate === undefined)) return undefined;
+  return and(...predicates);
+}
 function hasInvalidEntries(rows: readonly unknown[]): boolean {
   for (let index = 0; index < rows.length; index += 1) {
     if (!Object.hasOwn(rows, index)) return true;
@@ -328,12 +342,15 @@ export function buildStageQuestionD1MutationBatch(input: {
   for (const step of stage.operations) {
     if (step.kind === "delete_answers") {
       mutationStatements.push(input.db.delete(videoCustomAnswers).where(or(
-        ...step.rows.map(row => and(
-          eq(videoCustomAnswers.video_id, row.video_id),
-          eq(videoCustomAnswers.event_id, row.event_id),
-          eq(videoCustomAnswers.question_id, row.question_id),
-          eq(videoCustomAnswers.updated_at, row.updated_at),
-        )),
+        ...step.rows.map(row => {
+          const beforeImage = fullSnapshotPredicate(videoCustomAnswers, row);
+          return beforeImage && and(
+            eq(videoCustomAnswers.video_id, row.video_id),
+            eq(videoCustomAnswers.event_id, row.event_id),
+            eq(videoCustomAnswers.question_id, row.question_id),
+            beforeImage,
+          );
+        }),
       )));
       audits.push(...step.rows.map(row => ({
         table_name: "video_custom_answers",
@@ -345,10 +362,13 @@ export function buildStageQuestionD1MutationBatch(input: {
       })));
     } else if (step.kind === "delete_questions") {
       mutationStatements.push(input.db.delete(eventCustomQuestions).where(and(
-        or(...step.rows.map(row => and(
-          eq(eventCustomQuestions.id, row.id),
-          eq(eventCustomQuestions.updated_at, row.updated_at),
-        ))),
+        or(...step.rows.map(row => {
+          const beforeImage = fullSnapshotPredicate(eventCustomQuestions, row);
+          return beforeImage && and(
+            eq(eventCustomQuestions.id, row.id),
+            beforeImage,
+          );
+        })),
         // A late answer may appear after the capped snapshot read. Do not
         // delete its question (and orphan that answer) unless every answer
         // currently referencing the question was included in the audited
@@ -369,7 +389,7 @@ export function buildStageQuestionD1MutationBatch(input: {
       mutationStatements.push(input.db.update(eventCustomQuestions)
         .set(projected.updateValues).where(and(
           eq(eventCustomQuestions.id, projected.cas.id),
-          eq(eventCustomQuestions.updated_at, projected.cas.updated_at),
+          fullSnapshotPredicate(eventCustomQuestions, step.before),
         )));
       audits.push({
         table_name: "event_custom_questions", target_id: step.before.id,
