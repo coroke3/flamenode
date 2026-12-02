@@ -3111,3 +3111,103 @@ export async function executeXIdSlotBindGuardedCompletion(
   }
   return { kind: "committed" };
 }
+
+/** Staged start for an already authorized host. The CURRENT marker helpers
+ * above remain unchanged until the owner approves the full host cutover.
+ */
+export type XIdSlotBindGuardedAttemptInput = {
+  requestId: string;
+  actorUserId: string;
+  actorXUserId: string | null;
+  now: number;
+  // All other consumed/reserved logical queries in the invocation.
+  callerQueryCountBeforeRead: number;
+};
+
+type XIdSlotBindGuardedAttemptPreparation =
+  | XIdSlotBindAtomicPageDeferred
+  | { kind: "prepared"; mutation: AtomicAuditMutationInput; token: XIdSlotBindCasToken };
+
+/** Read the full request once, reuse the existing strict audit image, and
+ * fence every column when acquiring the attempt. The increment is bounded
+ * to an exactly representable JS/SQLite integer. No write during planning.
+ */
+export async function prepareXIdSlotBindGuardedAttempt(
+  db: ServerCoreDb,
+  input: XIdSlotBindGuardedAttemptInput,
+): Promise<XIdSlotBindGuardedAttemptPreparation> {
+  const { requestId, actorUserId, actorXUserId, now, callerQueryCountBeforeRead } = input;
+  if (typeof requestId !== "string" || !requestId ||
+      typeof actorUserId !== "string" || !actorUserId.trim() ||
+      (actorXUserId !== null && (typeof actorXUserId !== "string" || !actorXUserId.trim())) ||
+      !Number.isSafeInteger(now) || now < 0 ||
+      !Number.isSafeInteger(callerQueryCountBeforeRead) || callerQueryCountBeforeRead < 0) {
+    return { kind: "deferred", reason: "invalid_input" };
+  }
+  const callerQueryCount = callerQueryCountBeforeRead + 1;
+  if (callerQueryCount > D1_MAX_BATCH_QUERIES || !planD1AuditMutationBudget({
+    mutationStatementCount: 1, mutationAssertionCount: 1,
+    auditEntryCount: 1, distinctActorCount: 1,
+    actorXValidationQueryCount: actorXUserId === null ? 0 : 1,
+    callerQueryCount,
+  }).withinLimit) return { kind: "deferred", reason: "budget" };
+
+  let current: XIdLinkApprovalRequestRow | null;
+  try {
+    const rows = await db.select().from(xIdentityRequests)
+      .where(eq(xIdentityRequests.id, requestId)).limit(1);
+    if (!Array.isArray(rows) || rows.length > 1) return { kind: "deferred", reason: "invalid_receipt" };
+    if (rows.length === 0) return { kind: "deferred", reason: "stale_request" };
+    const descriptor = Object.getOwnPropertyDescriptor(rows, "0");
+    if (!descriptor || !("value" in descriptor)) return { kind: "deferred", reason: "invalid_receipt" };
+    current = snapshotXIdSlotBindCompletionRequest(descriptor.value);
+    if (!current || current.id !== requestId) return { kind: "deferred", reason: "invalid_receipt" };
+  } catch {
+    return { kind: "deferred", reason: "read_failed" };
+  }
+  if (current.status !== "approved" || current.slot_bind_status !== "pending" ||
+      !(SLOT_BIND_AUTHORITY_REQUEST_TYPES as readonly string[]).includes(current.request_type)) {
+    return { kind: "deferred", reason: "stale_request" };
+  }
+  if (current.slot_bind_attempt_count >= Number.MAX_SAFE_INTEGER) {
+    return { kind: "deferred", reason: "invalid_receipt" };
+  }
+  try {
+    const token = { attemptCount: current.slot_bind_attempt_count + 1, updatedAt: now };
+    const plan = planXIdSlotBindAttempt(db, { current, actorUserId, actorXUserId, now });
+    const mutation: AtomicAuditMutationInput = {
+      ...plan,
+      mutationStatements: [db.update(xIdentityRequests).set({
+        slot_bind_attempt_count: token.attemptCount, slot_bind_updated_at: token.updatedAt,
+      }).where(expectedRowCondition({ expectedCurrent: current }))],
+      callerQueryCount,
+    };
+    if (!planAtomicAuditMutationBudget(mutation).withinLimit) return { kind: "deferred", reason: "budget" };
+    return { kind: "prepared", mutation, token };
+  } catch {
+    return { kind: "deferred", reason: "invalid_plan" };
+  }
+}
+
+export type XIdSlotBindGuardedAttemptOutcome =
+  | XIdSlotBindAtomicPageDeferred
+  | { kind: "committed"; token: XIdSlotBindCasToken }
+  | { kind: "outcome_unknown" };
+
+/** Return an earned token only after an acknowledged audited commit. A
+ * failed acknowledgement never authorizes replay, a page, or completion.
+ * Actor authorization and durable outcome reconciliation remain host-owned.
+ */
+export async function executeXIdSlotBindGuardedAttempt(
+  db: ServerCoreDb,
+  input: XIdSlotBindGuardedAttemptInput,
+): Promise<XIdSlotBindGuardedAttemptOutcome> {
+  const prepared = await prepareXIdSlotBindGuardedAttempt(db, input);
+  if (prepared.kind !== "prepared") return prepared;
+  try {
+    await mutateWithAudit(db, prepared.mutation);
+  } catch {
+    return { kind: "outcome_unknown" };
+  }
+  return { kind: "committed", token: prepared.token };
+}
