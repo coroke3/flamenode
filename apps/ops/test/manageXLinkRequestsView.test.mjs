@@ -29,7 +29,11 @@ test("U03b pending queue retains CURRENT fields and never shows unverified mutat
   assert.match(html, /req\/1/);
   assert.match(html, /X ID連携/);
   assert.ok(doc.querySelector('a[href="https://x.com/alice"]'));
-  assert.ok(doc.querySelector('a[href="/user/alice"]'));
+  const profile = doc.querySelector('a[href="/user/alice"]');
+  assert.ok(profile);
+  assert.equal(profile.getAttribute("target"), "_blank");
+  assert.ok(profile.relList.contains("noopener"));
+  assert.ok(profile.relList.contains("noreferrer"));
   assert.ok(doc.querySelector('a[href="/manage"]'));
   assert.equal(doc.querySelectorAll("tbody tr").length, 1);
   assert.ok(doc.querySelector('img.x-link-request-avatar[src="https://static.example/avatar.png"]'));
@@ -520,4 +524,17 @@ test("U03c write 403 hides private queue until a fresh authority GET, not ordina
       assert.deepEqual(calls, ["req/1"]);
     });
   }
+});
+
+test("U03b CURRENT profile and X preview links preserve the queue in a new tab", () => {
+  const preview = { ...row, requested_x_id: "alice", target_x_user_id: "target/user", target_icon_url: null };
+  const doc = new JSDOM(render(h(ManageXLinkRequestsBody, { data: { rows: [preview] } }))).window.document;
+  for (const href of ["/user/alice", "/user/target%2Fuser", "https://x.com/alice", "https://x.com/target%2Fuser"]) {
+    const link = doc.querySelector(`a[href="${href}"]`);
+    assert.ok(link, href);
+    assert.equal(link.getAttribute("target"), "_blank", href);
+    assert.ok(link.relList.contains("noopener"), href);
+    assert.ok(link.relList.contains("noreferrer"), href);
+  }
+  assert.equal(doc.querySelectorAll("tbody button").length, 0);
 });

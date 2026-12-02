@@ -53,7 +53,8 @@ function XIdPreview({ id, name, icon, compact = false }: {
       <span style={{ display: "flex", gap: 8, fontSize: 11 }}>
         <a href={"https://x.com/" + encodeURIComponent(normalized)} target="_blank"
           rel="noopener noreferrer">Xで確認</a>
-        <a href={"/user/" + encodeURIComponent(normalized)}>FlameNode</a>
+        <a href={"/user/" + encodeURIComponent(normalized)} target="_blank"
+          rel="noopener noreferrer">FlameNode</a>
       </span>
     </span>
   </span>;
