@@ -16,7 +16,7 @@ import {
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
   WORKERS, JOBS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource, backgroundCampaignReceipt,
-  MAX_BACKGROUND_PHASE_SAMPLES, decodeBackgroundResponseBody, validBackgroundReceipt, validBackgroundSeedResponse,
+  MAX_BACKGROUND_PHASE_SAMPLES, decodeBackgroundResponseBody, validBackgroundReceipt, validBackgroundSeedResponse, waitForBackgroundBuild,
   BACKGROUND_D1_COUNT_SEMANTICS, createBackgroundD1Counter,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown,
 } from "./benchmark-background-cpu.mjs";
@@ -3044,4 +3044,57 @@ test("MIG-0610 T00b2: generated audit cleanup HTTP routes run pinned job and fai
       .update(JSON.stringify(["events",["id","title"],[["bench-event","Bench event"]]])).digest("hex"));
     assert.equal(Date.now,originalNow);
   }finally{globalThis.fetch=originalFetch;fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test("MIG-0610: startup and cold reload require the exact live invocation build", async () => {
+  const tag = "e7bc0451-12f7-4eb8-9c23-26261f7f93d4-1";
+  const foreign = "a7bc0451-12f7-4eb8-9c23-26261f7f93d4-1";
+  const base = "http://127.0.0.1:8789";
+  for (const [label, receipts, expected, expectedCalls] of [
+    ["exact", [{ body: tag }], true, 1],
+    ["stale then exact", [{ body: foreign }, { body: tag }], true, 2],
+    ["old fixed build", [{ body: "b0" }, { body: "b1" }], false, 2],
+    ["ping", [{ body: "ready" }, { body: "ready" }], false, 2],
+    ["wrong status", [{ body: tag, status: 201 }, { body: tag, status: 503 }], false, 2],
+    ["oversized", [{ body: tag + "x" }, { body: "\ufeff" + tag }], false, 2],
+    ["invalid UTF8", [{ body: Uint8Array.of(0xff) }, { body: tag }], true, 2],
+    ["transport then exact", [{ fail: true }, { body: tag }], true, 2],
+    ["exited before receipt", [{ body: tag, exit: true }], false, 1],
+    ["late exact receipt", [{ body: tag, elapsed: 100 }], false, 1],
+    ["already exited", [], false, 0],
+    ["deadline during retry", [{ body: "ready", elapsed: 99 }], false, 1],
+  ]) {
+    let calls = 0, time = 0, live = label !== "already exited", pauses = 0;
+    const ok = await waitForBackgroundBuild({ base, tag, isAlive: () => live,
+      timeoutMs: 100, attempts: 2, intervalMs: 10, clock: () => time,
+      pause: async ms => { pauses++; time += ms; },
+      fetchImpl: async (url, options) => {
+        assert.equal(url, base + "/__bench/build");
+        assert.equal(options.redirect, "error");
+        assert.ok(options.signal instanceof AbortSignal);
+        const item = receipts[calls++];
+        assert.ok(item, label + " unexpected retry");
+        time += item.elapsed ?? 0;
+        if (item.exit) live = false;
+        if (item.fail) throw Error("transport");
+        return new Response(item.body, { status: item.status ?? 200 });
+      },
+    });
+    assert.equal(ok, expected, label);
+    assert.equal(calls, expectedCalls, label);
+    assert.ok(pauses <= 1, label);
+  }
+  // A real fragmented response is admitted only when its exact bytes match.
+  for (const suffix of ["", "x"]) {
+    const bytes = new TextEncoder().encode(tag + suffix);
+    let index = 0;
+    const body = new ReadableStream({ pull(controller) {
+      if (index === bytes.length) controller.close();
+      else controller.enqueue(bytes.subarray(index, ++index));
+    } });
+    assert.equal(await waitForBackgroundBuild({ base, tag, isAlive: () => true,
+      attempts: 1, fetchImpl: async () => new Response(body),
+    }), suffix === "");
+    assert.equal(body.locked, false);
+  }
 });

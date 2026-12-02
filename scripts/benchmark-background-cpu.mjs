@@ -2204,6 +2204,35 @@ export function validBackgroundSeedResponse(status, text) {
   } catch { return false; }
 }
 
+// An HTTP 200 on a reused localhost port is not evidence that the spawned
+// Worker is the intended build. Use an invocation-specific opaque tag and a
+// bounded, exact body receipt before connecting to the inspector.
+export async function waitForBackgroundBuild({
+  base, tag, isAlive, timeoutMs = 60000, attempts = 300, intervalMs = 150,
+  fetchImpl = fetch, clock = () => performance.now(), pause = sleep,
+}) {
+  const deadline = clock() + timeoutMs;
+  for (let n = 0; n < attempts; n++) {
+    const remaining = Math.floor(deadline - clock());
+    if (!isAlive() || remaining <= 0) return false;
+    let matched = false;
+    try {
+      const response = await fetchImpl(base + "/__bench/build", {
+        signal: AbortSignal.timeout(Math.min(1000, remaining)), redirect: "error",
+      });
+      if (response.status === 200 && !response.redirected) {
+        matched = await readScoreDiagnosticText(response, tag.length) === tag;
+      } else {
+        try { void response.body?.cancel().catch(() => {}); } catch { /* best effort */ }
+      }
+    } catch { /* startup/reload not yet ready */ }
+    if (!isAlive() || clock() >= deadline) return false;
+    if (matched) return true;
+    if (n + 1 < attempts) await pause(Math.min(intervalMs, Math.max(0, deadline - clock())));
+  }
+  return false;
+}
+
 async function localTarget(worker, opts) {
   const require = createRequire(path.join(ROOT,"package.json"));
   const wranglerBin = path.join(path.dirname(require.resolve("wrangler/package.json")), "bin", "wrangler.js");
@@ -2211,7 +2240,7 @@ async function localTarget(worker, opts) {
   const scoreSource=opts.scoreDiagnostic?fs.readFileSync(path.join(ROOT,"workers/score-recalc/index.ts"),"utf8"):null;
   const auditSource=opts.auditCleanupDiagnostic?readAuditCleanupDiagnosticSource():null;
   const diagnostic=Boolean(opts.scoreDiagnostic||opts.auditCleanupDiagnostic);
-  const buildTag=diagnostic?randomUUID():"b0";
+  const buildTag=randomUUID();
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "fn-background-bench-"));
   const state = path.join(workDir, "state");
   let mig = diagnostic ? null : await materializeD1CompatibleMigrations(path.join(ROOT,"migrations"));
@@ -2254,30 +2283,18 @@ async function localTarget(worker, opts) {
       "--persist-to",state,"--port",String(opts.port),"--ip","127.0.0.1",
       "--inspector-port",String(opts.inspectorPort)], {
       cwd:workDir, env:{...process.env,WRANGLER_SEND_METRICS:"false"},stdio:["ignore","pipe","pipe"],detached:process.platform!=="win32" });
-    if (diagnostic) child.on("error", () => { spawnFailed = true; });
+    child.on("error", () => { spawnFailed = true; });
+    const isAlive = () => !spawnFailed && Number.isSafeInteger(child.pid) && child.pid > 1 &&
+      child.exitCode === null && child.signalCode === null;
     const logChunk = d => {
       log += d.toString().slice(-400);
-      if (diagnostic) log = log.slice(-2000);
+      log = log.slice(-2000);
     };
     child.stdout.on("data", logChunk);
     child.stderr.on("data", logChunk);
     progress("wrangler dev start (" + worker.id + ")");
-    let ready = false;
-    const startupDeadline=performance.now()+60000;
-    for(let n=0;n<300;n++){
-      if(diagnostic&&(spawnFailed||performance.now()>=startupDeadline||child.exitCode!==null||child.signalCode!==null))break;
-      try{
-        if(diagnostic){
-          const remaining=Math.max(1,Math.min(1000,Math.floor(startupDeadline-performance.now())));
-          const r=await fetch(base+"/__bench/build",{signal:AbortSignal.timeout(remaining),redirect:"error"});
-          ready=r.ok&&await readScoreDiagnosticText(r,36)===buildTag;
-          if (!r.ok) void r.body?.cancel().catch(() => {});
-        }else ready=(await fetch(base+"/__bench/ping",{signal:AbortSignal.timeout(5000)})).ok;
-      }catch{/* local startup */}
-      if(ready)break;
-      await sleep(150);
-    }
-    if (!ready || (diagnostic && spawnFailed)) throw Error(diagnostic ? "score diagnostic target startup failed" : "localhost Wrangler startup failed: "+log.slice(-500));
+    const ready = await waitForBackgroundBuild({ base, tag: buildTag, isAlive });
+    if (!ready) throw Error(diagnostic ? "score diagnostic target startup failed" : "localhost Wrangler startup failed: "+log.slice(-500));
     if(diagnostic){
       const request=async(route,body)=>{
         if(spawnFailed||child.exitCode!==null||child.signalCode!==null)throw Error("score diagnostic target exited");
@@ -2308,6 +2325,7 @@ async function localTarget(worker, opts) {
     const connect = async () => {
       try {socket?.terminate();} catch { /* ignore */ }
       for(let n=0;n<200;n++) {
+        if (!isAlive()) throw Error("local benchmark target exited");
         try {
           const targets=await (await fetch("http://127.0.0.1:"+opts.inspectorPort+"/json",{signal:AbortSignal.timeout(5000)})).json();
           if (!targets[0]?.webSocketDebuggerUrl) throw Error("no local inspector");
@@ -2319,6 +2337,7 @@ async function localTarget(worker, opts) {
           });
           requireBackgroundInspectorResult(await call("Profiler.enable",{},8000), "Profiler.enable");
           requireBackgroundInspectorResult(await call("Profiler.setSamplingInterval",{interval:100},8000), "Profiler.setSamplingInterval");
+          if (!isAlive()) throw Error("local benchmark target exited");
           return;
         } catch {try {socket?.terminate();} catch { /* ignore */ } await sleep(300);}
       }
@@ -2338,13 +2357,11 @@ async function localTarget(worker, opts) {
     };
     const reload=async()=>{
       build++;
-      const tag="b"+build;
+      if (!isAlive()) throw Error("local benchmark target exited");
+      const tag=buildTag+"-"+build;
       fs.writeFileSync(workerPath, wrapperSource(worker.entry, ROOT, JOBS.filter(j => j.worker === worker.id), tag));
-      for(let n=0;n<300;n++) {
-        await sleep(100);
-        try { if ((await (await fetch(base+"/__bench/build")).text())===tag) break; } catch { /* reloading */ }
-        if (n===299) throw Error("local Worker reload did not complete");
-      }
+      if (!await waitForBackgroundBuild({ base, tag, isAlive, intervalMs: 100 }))
+        throw Error("local Worker reload did not complete");
       await connect();
     };
     const seed=async(spec)=>{
