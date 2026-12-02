@@ -14,7 +14,7 @@ import {
   baselineFirstExecutionOrder, evaluateBaselinePreflight, createUnmeasuredScenarioResult, runWarmCampaign,
   assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
-  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
+  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, healthDiagnosticBodyContractMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
 async function loadReplayWorker(generation, script, body) {
@@ -6244,6 +6244,42 @@ test("MIG-0639 / MIG-0626 U06: zero-match controls retain explicit bounded D1 re
   }
 });
 
+test("MIG-0639 / MIG-0626 U06: independent CURRENT health response contract receipt", () => {
+  const headers = { get: name => ({ "content-type": "application/json; charset=utf-8",
+    "cache-control": "private, no-store" })[name] ?? null };
+  const fields = [
+    ["expectLikeCountDrift", "like_count_drift", "like_count 実数差分 (閾値 max(±5, ±5%))", likeCountDriftResponseMismatch],
+    ["expectNotificationFailedVolume", "notification_failed_volume", "notification_outbox failed 件数", notificationFailedVolumeResponseMismatch],
+    ["expectReservationGroupUserMix", "reservation_group_user_mix", "reservation_group_id 内に別ユーザー混在", reservationGroupUserMixResponseMismatch],
+  ];
+  for (const [field, id, label, fullMismatch] of fields) {
+    const expected = { kind: "valid", count: 0, driftCount: 0, samples: [],
+      expectedD1Statements: 2, expectedD1PerQueryRows: [1, 1] };
+    const spec = { [field]: expected };
+    const body = JSON.stringify({ status: "all", results: [{ id, label, status: "ok", count: 0, samples: [] }], error: null });
+    // CURRENT can have a different D1 receipt but must still have the same
+    // private HTTP contract. The independent result cannot turn full mismatch into PASS.
+    assert.equal(fullMismatch(spec, body, headers, 3, [1, 1, 0]), true);
+    assert.equal(healthDiagnosticBodyContractMismatch(spec, body, headers), false);
+    for (const badBody of [body.replace('"count":0', '"count":1'), '{"error":"query_failed"}', body + " ",
+      body.replace('"status":"ok"', '"status":"warn"'), body.replace(id, "wrong-id")]) {
+      assert.equal(healthDiagnosticBodyContractMismatch(spec, badBody, headers), true);
+    }
+    for (const badHeaders of [
+      { get: name => name === "cache-control" ? "public" : headers.get(name) },
+      { get: name => name === "content-type" ? "text/html" : headers.get(name) },
+      { get: () => null },
+    ]) assert.equal(healthDiagnosticBodyContractMismatch(spec, body, badHeaders), true);
+    const invalid = { [field]: { kind: "invalid", expectedD1Statements: 1, expectedD1PerQueryRows: [1] } };
+    assert.equal(healthDiagnosticBodyContractMismatch(invalid, '{"error":"not_found"}', headers), false);
+    assert.equal(healthDiagnosticBodyContractMismatch(invalid, body, headers), true);
+    assert.equal(healthDiagnosticBodyContractMismatch(spec, body, headers), false);
+    assert.deepEqual(spec[field], expected);
+  }
+  assert.equal(healthDiagnosticBodyContractMismatch({}, "{}", headers), true);
+  assert.equal(healthDiagnosticBodyContractMismatch({ expectLikeCountDrift: {}, expectReservationGroupUserMix: {} }, "{}", headers), true);
+});
+
 // Explicit combined-source diagnostic. #456 alone intentionally does not
 // mount #505's bounded candidates; CURRENT must not pass bounded mode.
 // Run only in a disposable combined checkout with the selected route mapping
@@ -6267,11 +6303,12 @@ test("MIG-0639 / MIG-0626 U06: combined-checkout actual bounded route recorder p
           : scenario.kinds[kind](i, "combined-preflight");
         const label = scenario.id + "/" + kind + "/" + i;
         if (spec.setup) await target.exec(spec.setup);
-        const receipt = await target.recordForReplay(spec);
+        const receipt = await target.recordForReplay(spec, { verifyHealthDiagnosticBody: true });
         const expected = spec.fixtureReceipt;
         // Check only fixed safe fields; never print the replay SQL/rows,
         // credentials or any response bodies on assertion failure.
         assert.equal(receipt.status, expected.expectedStatus, label + " HTTP status");
+        assert.equal(receipt.healthDiagnosticBodyMismatch, false, label + " independent private HTTP contract");
         // Explicit CURRENT negative control must fail for the intended D1
         // receipt, not merely fail on startup/fixture/HTTP/import errors.
         // Exercise every route and repeat the normal seed after the limit.

@@ -2035,6 +2035,21 @@ export function reservationGroupUserMixResponseMismatch(spec, body, headers, d1,
   } catch { return true; }
 }
 
+// Combined-source recorder diagnostic only. Compare the HTTP contract
+// independently of the D1 shape, which intentionally differs on CURRENT.
+// Never substitute this result for the full response/receipt mismatch in
+// measured or replayed requests.
+export function healthDiagnosticBodyContractMismatch(spec, body, headers) {
+  const candidates = [
+    [spec.expectLikeCountDrift, likeCountDriftResponseMismatch],
+    [spec.expectNotificationFailedVolume, notificationFailedVolumeResponseMismatch],
+    [spec.expectReservationGroupUserMix, reservationGroupUserMixResponseMismatch],
+  ].filter(([expected]) => expected != null);
+  if (candidates.length !== 1) return true;
+  const [expected, mismatch] = candidates[0];
+  return mismatch(spec, body, headers, expected.expectedD1Statements, expected.expectedD1PerQueryRows);
+}
+
 function hasResponseExpectation(spec) {
   return spec.expectNoop === true || spec.expectPlaylist != null || spec.expectTemplates != null || spec.expectSessionState != null || spec.expectAuthJsSession != null || spec.expectLikeCountDrift != null || spec.expectNotificationFailedVolume != null || spec.expectReservationGroupUserMix != null;
 }
@@ -3257,7 +3272,7 @@ async function buildInprocTarget(plan, sqlite) {
   };
   await exec(SEED(plan.adminToken));
 
-  const fetchOnce = async (spec) => {
+  const fetchOnce = async (spec, verifyHealthDiagnosticBody = false) => {
     requestOrdinal += 1;
     const url = `http://bench.local${spec.path}`;
     stmts = 0;
@@ -3296,7 +3311,7 @@ async function buildInprocTarget(plan, sqlite) {
     // workerd profiler remains active until the complete body is received.
     const buf = await res.arrayBuffer();
     const cpuMs = performance.now() - before;
-    return { status: res.status, bytes: buf.byteLength, cpuMs, d1: stmts, d1RowsReturned, d1PerQueryRows: [...d1PerQueryRows], ...(hasResponseExpectation(spec) ? { responseBodyMismatch: benchmarkResponseMismatch(spec, buf, res.headers, stmts, d1PerQueryRows) } : {}), debug: process.env.BENCH_DEBUG ? Buffer.from(buf).toString("utf8").slice(0, 240) : undefined };
+    return { status: res.status, bytes: buf.byteLength, cpuMs, d1: stmts, d1RowsReturned, d1PerQueryRows: [...d1PerQueryRows], ...(hasResponseExpectation(spec) ? { responseBodyMismatch: benchmarkResponseMismatch(spec, buf, res.headers, stmts, d1PerQueryRows) } : {}), ...(verifyHealthDiagnosticBody ? { healthDiagnosticBodyMismatch: healthDiagnosticBodyContractMismatch(spec, buf, res.headers) } : {}), debug: process.env.BENCH_DEBUG ? Buffer.from(buf).toString("utf8").slice(0, 240) : undefined };
   };
 
   return {
@@ -3314,13 +3329,13 @@ async function buildInprocTarget(plan, sqlite) {
     record: async () => null,
     run: async (spec) => withInprocRequest(() => fetchOnce(spec)),
     /** Execute once (side effects included) and capture D1/R2 results for workerd replay. */
-    recordForReplay: async (spec) => withInprocRequest(async () => {
+    recordForReplay: async (spec, { verifyHealthDiagnosticBody = false } = {}) => withInprocRequest(async () => {
       rec = [];
       recInvalid = false;
       try {
-        const r = await fetchOnce(spec);
+        const r = await fetchOnce(spec, verifyHealthDiagnosticBody);
         if (recInvalid) throw new Error("bench replay recording invalid");
-        return { script: rec, status: r.status, d1: r.d1, d1RowsReturned: r.d1RowsReturned, d1PerQueryRows: r.d1PerQueryRows, ...(hasResponseExpectation(spec) ? { responseBodyMismatch: r.responseBodyMismatch } : {}) };
+        return { script: rec, status: r.status, d1: r.d1, d1RowsReturned: r.d1RowsReturned, d1PerQueryRows: r.d1PerQueryRows, ...(hasResponseExpectation(spec) ? { responseBodyMismatch: r.responseBodyMismatch } : {}), ...(verifyHealthDiagnosticBody ? { healthDiagnosticBodyMismatch: r.healthDiagnosticBodyMismatch } : {}) };
       } finally {
         rec = null;
         recInvalid = false;
