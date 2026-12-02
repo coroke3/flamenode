@@ -98,6 +98,8 @@ export type CollaboratorPrivilegeMode = "normal" | "admin" | "event";
 
 export interface VideoCollaboratorResult {
   ok: boolean;
+  /** Authoritative resource identity on a successful Hono receipt. */
+  videoId?: string;
   message?: string;
   granted?: string[];
   revoked?: string[];
@@ -145,13 +147,18 @@ function writePath(videoId: string): string | null {
 function exactCollaboratorWriteFetch(fetchFn: FetchLike): FetchLike {
   return async (url, init) => {
     const response = await fetchFn(url, { ...init, redirect: "error" });
-    if (response.redirected || (response.status >= 300 && response.status < 400)) {
+    if (response.redirected || response.type === "opaque" || response.type === "opaqueredirect" ||
+        (response.status >= 300 && response.status < 400)) {
       throw new Error("untrusted collaborator write redirect");
     }
     // A server/upstream failure can occur after a mutation commits. Even a
     // valid-looking { ok: false } envelope is not a definitive denial here.
     // Route the unknown outcome through the manager's sticky no-resend fence.
-    if (response.status >= 500 && response.status < 600) {
+    // The staged Hono contract acknowledges completed writes only with 200.
+    // Non-final 2xx, invalid statuses and contradictory metadata are unknown.
+    if (!Number.isInteger(response.status) ||
+        (response.status !== 200 && (response.status < 400 || response.status >= 500)) ||
+        response.ok !== (response.status === 200)) {
       throw new Error("unknown collaborator write outcome");
     }
     return response;
@@ -166,12 +173,14 @@ function privilegeFields(mode: CollaboratorPrivilegeMode | undefined): {
     : {};
 }
 
-function validatedWriteResult(result: WriteResult<VideoCollaboratorResult>): VideoCollaboratorWriteResult {
+function validatedWriteResult(result: WriteResult<VideoCollaboratorResult>, videoId: string): VideoCollaboratorWriteResult {
   if (result.status !== "ok") return result;
   const data = result.data;
   // send() validates the ok boolean. Keep optional message/batch summary strict:
   // malformed 200 responses must never be presented as a successful grant.
   if (
+    (data.ok && data.videoId !== videoId) ||
+    (data.videoId !== undefined && data.videoId !== videoId) ||
     (data.message !== undefined && typeof data.message !== "string") ||
     (data.granted !== undefined && (!Array.isArray(data.granted) || !data.granted.every((x) => typeof x === "string"))) ||
     (data.revoked !== undefined && (!Array.isArray(data.revoked) || !data.revoked.every((x) => typeof x === "string"))) ||
@@ -187,7 +196,8 @@ export async function upsertVideoCollaborator(
 ): Promise<VideoCollaboratorWriteResult> {
   const xId = parseCanonicalXId(input.xUserId);
   if (!xId) return { status: "invalid", message: INVALID_X_ID_MESSAGE };
-  const path = writePath(input.videoId);
+  const videoId = input.videoId;
+  const path = writePath(videoId);
   if (path === null) return { status: "invalid", message: INVALID_VIDEO_ID_MESSAGE };
   return validatedWriteResult(await send<VideoCollaboratorResult>(
     exactCollaboratorWriteFetch(fetchFn),
@@ -199,7 +209,7 @@ export async function upsertVideoCollaborator(
       notify: input.notify,
       ...privilegeFields(input.editPrivilegeMode),
     },
-  ));
+  ), videoId);
 }
 
 /** SA-084 provisional: no client-side optimistic permission changes or retries. */
@@ -218,7 +228,8 @@ export async function applyVideoCollaboratorPermissionsBatch(
       intent: intent.intent,
     });
   }
-  const path = writePath(input.videoId);
+  const videoId = input.videoId;
+  const path = writePath(videoId);
   if (path === null) return { status: "invalid", message: INVALID_VIDEO_ID_MESSAGE };
   return validatedWriteResult(await send<VideoCollaboratorResult>(
     exactCollaboratorWriteFetch(fetchFn),
@@ -229,5 +240,5 @@ export async function applyVideoCollaboratorPermissionsBatch(
       notify: input.notify,
       intents,
     },
-  ));
+  ), videoId);
 }

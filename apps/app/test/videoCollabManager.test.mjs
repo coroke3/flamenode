@@ -67,7 +67,7 @@ test("MIG-0715 U03 grant confirmation preserves notification choice and exact se
   const sent = [];
   globalThis.fetch = async (url, init) => {
     sent.push({ url, init });
-    return new Response(JSON.stringify({ ok: true, message: "作品編集への参加を付与しました。" }), {
+    return new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "作品編集への参加を付与しました。" }), {
       status: 200, headers: { "content-type": "application/json" },
     });
   };
@@ -100,7 +100,7 @@ test("MIG-0715 U03 revoke preserves public membership and passes no notification
   const sent = [];
   globalThis.fetch = async (url, init) => {
     sent.push({ url, init });
-    return new Response(JSON.stringify({ ok: true, message: "反映しました。" }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "反映しました。" }), { status: 200 });
   };
   try {
     const m = await mount();
@@ -173,7 +173,7 @@ test("MIG-0715 U03: unknown grant/revoke stops all further writes in the mounted
     ["network", () => { throw Error("connection reset"); }],
     ["unavailable", () => new Response("unavailable", { status: 503 })],
     ["malformed", () => new Response(JSON.stringify({ ok: "true" }), { status: 200 })],
-    ["false-success", () => new Response(JSON.stringify({ ok: true }), { status: 503 })],
+    ["false-success", () => new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 503 })],
     ["ambiguous-denial", () => new Response(JSON.stringify({ ok: false, message: "not confirmed" }), {
       status: 503, headers: { "content-type": "application/json" },
     })],
@@ -212,7 +212,7 @@ test("MIG-0715 U03: confirmed save with failed refresh stops further writes with
   let requests = 0;
   globalThis.fetch = async () => {
     requests++;
-    return new Response(JSON.stringify({ ok: true, message: "反映しました。" }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "反映しました。" }), { status: 200 });
   };
   const m = await mount({ onRefresh: () => { throw Error("refresh failed"); } });
   try {
@@ -232,7 +232,7 @@ test("MIG-0715 U03: video, privilege and host authority changes retire grant/rev
   const sent = [];
   globalThis.fetch = async (url, init) => {
     sent.push({ url, init });
-    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 200 });
   };
   try {
     for (const patch of [
@@ -283,7 +283,7 @@ test("MIG-0715 U03: same owner rerender preserves dialog; current grant uses lat
     assert.equal(sent[0].url, "/api/videos/vid%201/collaborators/second");
     assert.equal(JSON.parse(sent[0].init.body).edit_privilege_mode, "event");
     await m.rerender({ onRefresh: () => { currentRefreshes++; } });
-    await act(async () => { resolve(new Response(JSON.stringify({ ok: true, message: "現在の成功" }), { status: 200 })); });
+    await act(async () => { resolve(new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "現在の成功" }), { status: 200 })); });
     await flush();
     assert.equal(m.refreshed, 0);
     assert.equal(currentRefreshes, 1);
@@ -306,7 +306,7 @@ test("MIG-0715 U03: A-to-B-to-A retired mutation outcomes never refresh or displ
       await act(async () => {
         if (outcome === "unknown") requests[0].reject(Error("connection reset"));
         else requests[0].resolve(new Response(JSON.stringify({
-          ok: outcome === "success", message: "retired-result",
+          ok: outcome === "success", ...(outcome === "success" ? { videoId: "vid 1" } : {}), message: "retired-result",
         }), { status: outcome === "success" ? 200 : 403 }));
       });
       await flush();
@@ -317,7 +317,7 @@ test("MIG-0715 U03: A-to-B-to-A retired mutation outcomes never refresh or displ
       await press(button(m.container, "解除する"));
       assert.equal(requests.length, 2);
       assert.equal(requests[1].url, "/api/videos/vid%201/collaborators/batch");
-      await act(async () => { requests[1].resolve(new Response(JSON.stringify({ ok: true, message: "current-result" }), { status: 200 })); });
+      await act(async () => { requests[1].resolve(new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "current-result" }), { status: 200 })); });
       await flush();
       assert.equal(m.refreshed, 1);
       assert.match(m.container.textContent, /current-result/);
@@ -341,7 +341,7 @@ test("MIG-0715 U03 preview uses normalized configured origin and preserves notif
   const sent = [];
   globalThis.fetch = async (url, init) => {
     sent.push({ url, init });
-    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 200 });
   };
   const m = await mount();
   try {
@@ -368,7 +368,7 @@ test("MIG-0715 U03 absent or invalid preview configuration blocks grant but not 
   const sent = [];
   globalThis.fetch = async (url, init) => {
     sent.push({ url, init });
-    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 200 });
   };
   try {
     for (const notificationUrlEnv of [
@@ -405,7 +405,7 @@ test("MIG-0715 U03 preview authority rotation retires stale grant confirmation",
   const sent = [];
   globalThis.fetch = async (url, init) => {
     sent.push({ url, init });
-    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 200 });
   };
   const m = await mount();
   try {

@@ -239,9 +239,9 @@ test("MIG-0715 U02 SA-082 grant sends the canonical X ID and CURRENT-equivalent 
     canEdit: true, notify: false, editPrivilegeMode: "admin",
   }, async (url, init) => {
     requests.push({ url, init });
-    return writeResponse(200, { ok: true, message: "作品編集への参加を付与しました。" });
+    return writeResponse(200, { ok: true, videoId: "video A/1", message: "作品編集への参加を付与しました。" });
   });
-  assert.deepEqual(result, { status: "ok", data: { ok: true, message: "作品編集への参加を付与しました。" } });
+  assert.deepEqual(result, { status: "ok", data: { ok: true, videoId: "video A/1", message: "作品編集への参加を付与しました。" } });
   assert.equal(requests.length, 1);
   assert.equal(requests[0].url, "/api/videos/video%20A%2F1/collaborators/mixed_case");
   assert.equal(requests[0].init.redirect, "error");
@@ -271,10 +271,10 @@ test("MIG-0715 U02 SA-084 revoke sends one atomic intent and no implicit notific
     intents: [{ x_user_id: "Person", display_name: "共同作者", intent: "off" }],
   }, async (url, init) => {
     requests.push({ url, init });
-    return writeResponse(200, { ok: true, revoked: ["person"], unchanged: 0 });
+    return writeResponse(200, { ok: true, videoId: "v-id", revoked: ["person"], unchanged: 0 });
   });
   assert.equal(result.status, "ok");
-  assert.deepEqual(result.data, { ok: true, revoked: ["person"], unchanged: 0 });
+  assert.deepEqual(result.data, { ok: true, videoId: "v-id", revoked: ["person"], unchanged: 0 });
   assert.equal(requests[0].url, "/api/videos/v-id/collaborators/batch");
   assert.equal(requests[0].init.method, "POST");
   assert.deepEqual(JSON.parse(requests[0].init.body), {
@@ -600,7 +600,7 @@ test("MIG-0715 U03b: authority events retire private controls before hard reload
   let writes = 0;
   globalThis.fetch = async () => {
     writes++;
-    return res(200, { ok: true, message: "解除しました。" });
+    return res(200, { ok: true, videoId: "A", message: "解除しました。" });
   };
   const show = persisted => {
     const event = new dom.window.Event("pageshow");
@@ -849,6 +849,7 @@ test("MIG-0715 U03b post-write refresh keeps the read view visible without LOADI
   };
   globalThis.fetch = async () => new Response(JSON.stringify({
     ok: true,
+    videoId: "A",
     message: "解除しました。",
   }), { status: 200 });
   const m = await mountPermissions("/dashboard/edit/A/permissions", load, undefined, managerHostForTest);
@@ -882,6 +883,7 @@ test("MIG-0715 U03b failed post-write refresh keeps only a read-only stale inven
   };
   globalThis.fetch = async () => new Response(JSON.stringify({
     ok: true,
+    videoId: "A",
     message: "解除しました。",
   }), { status: 200 });
   const m = await mountPermissions("/dashboard/edit/A/permissions", load, undefined, managerHostForTest);
@@ -914,7 +916,7 @@ test("MIG-0715 U03b invalid post-write receipt evicts stale private data and ret
   };
   globalThis.fetch = async () => {
     writes += 1;
-    return new Response(JSON.stringify({ ok: true, message: "解除しました。" }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "A", message: "解除しました。" }), { status: 200 });
   };
   const m = await mountPermissions("/dashboard/edit/A/permissions", load, undefined, managerHostForTest);
   try {
@@ -972,7 +974,7 @@ test("MIG-0715: exact video resource boundary applies to GET, provisional PUT an
     const writes = [];
     const fetchFn = async (url, init) => {
       writes.push([url, init.method, init.redirect, JSON.parse(init.body)]);
-      return writeResponse(200, { ok: true });
+      return writeResponse(200, { ok: true, videoId });
     };
     assert.equal((await upsertVideoCollaborator({
       videoId, xUserId: "@Valid", displayName: "A", canEdit: true, notify: false,
@@ -1048,7 +1050,41 @@ test("MIG-0715: 5xx collaborator receipts are unknown even with a denial envelop
         { status: "ok", data: denial });
     }
     assert.deepEqual(await call(async () => writeResponse(401, { ok: false })), { status: "anonymous" });
-    assert.deepEqual(await call(async () => writeResponse(200, { ok: true })), { status: "ok", data: { ok: true } });
+    assert.deepEqual(await call(async () => writeResponse(200, { ok: true, videoId: "v" })), { status: "ok", data: { ok: true, videoId: "v" } });
+  }
+});
+
+test("MIG-0715 U04 candidate: only exact-resource final collaborator acknowledgements can settle success", async () => {
+  for (const call of [
+    fetchFn => upsertVideoCollaborator({ videoId: "v", xUserId: "valid", displayName: "A", canEdit: true, notify: false }, fetchFn),
+    fetchFn => applyVideoCollaboratorPermissionsBatch({ videoId: "v", notify: false, intents: [{ x_user_id: "valid", display_name: "A", intent: "off" }] }, fetchFn),
+  ]) {
+    for (const videoId of [undefined, null, 1, "", "other", " v", "v "]) {
+      assert.deepEqual(await call(async () => writeResponse(200, { ok: true, videoId })), { status: "unavailable" });
+    }
+    for (const meta of [
+      ...Array.from({ length: 99 }, (_, i) => ({ status: 201 + i, ok: true })),
+      { status: 0, ok: false }, { status: 199, ok: false },
+      { status: 200.5, ok: true }, { status: "200", ok: true },
+      { status: 600, ok: false }, { status: 200, ok: false },
+      { status: 403, ok: true }, { status: 200, ok: true, type: "opaque" },
+      { status: 200, ok: true, type: "opaqueredirect" },
+    ]) {
+      for (const ok of [true, false]) {
+        let requests = 0, reads = 0;
+        assert.deepEqual(await call(async (_url, init) => {
+          requests++;
+          assert.equal(init.redirect, "error");
+          return { ...meta, json: async () => { reads++; return { ok, videoId: "v" }; } };
+        }), { status: "unavailable" });
+        assert.equal(requests, 1);
+        assert.equal(reads, 0);
+      }
+    }
+    const success = { ok: true, videoId: "v", unchanged: 1 };
+    assert.deepEqual(await call(async () => writeResponse(200, success)), { status: "ok", data: success });
+    assert.deepEqual(await call(async () => writeResponse(403, { ok: false, message: "denied" })),
+      { status: "ok", data: { ok: false, message: "denied" } });
   }
 });
 
@@ -1074,7 +1110,7 @@ test("MIG-0715: an authority generation change retires private receipts before p
   const previousFetch = globalThis.fetch;
   globalThis.fetch = async () => {
     writes++;
-    return res(200, { ok: true, message: "解除しました。" });
+    return res(200, { ok: true, videoId: "A", message: "解除しました。" });
   };
   const load = options => new Promise(resolve => requests.push({ ...options, resolve }));
   const host = authorityKey => ({ ...managerHostForTest, authorityKey });
