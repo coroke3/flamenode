@@ -279,6 +279,8 @@ export async function getAdminDeepHealthCandidate(
  */
 type IntegrityCandidateRow = {
   id: string;
+  area: string;
+  severity: "danger" | "warning" | "info";
   count: number;
   issues: readonly unknown[];
   moreCount: number;
@@ -294,44 +296,48 @@ export type IntegrityCandidateSchema<R extends IntegrityCandidateRow> = {
   safeParse(value: unknown): { success: true; data: IntegrityCandidateResponse<R> } | { success: false };
 };
 
-const INTEGRITY_CHECK_IDS = [
-  "videos_primary_event_missing_event",
-  "videos_primary_event_not_in_video_events",
-  "videos_creator_x_missing",
-  "videos_invalid_visibility_status",
-  "events_invalid_visibility_status",
-  "events_public_api_non_public",
-  "video_events_orphan_video",
-  "video_events_orphan_event",
-  "video_events_duplicate",
-  "video_members_orphan_video",
-  "video_members_x_user_missing",
-  "video_members_invalid_edit_grant",
-  "video_members_private_display_risk",
-  "slots_orphan_event",
-  "slots_orphan_video",
-  "slots_submitted_without_video",
-  "slots_available_with_video",
-  "slots_available_with_reservation_metadata",
-  "slots_group_mixed_status",
-  "slots_reserved_without_owner",
-  "slots_group_mixed_owner",
-  "slots_group_mixed_x_identity",
-  "slots_submitted_group_mixed_video",
-  "slots_duplicate_start_time",
-  "derived_missing_youtube_metadata",
-  "derived_orphan_youtube_metadata",
-  "audit_videos_orphan",
-  "audit_events_orphan",
-  "audit_x_users_orphan",
-  "staff_missing_subject_ids",
-  "staff_custom_without_keys",
-  "staff_non_custom_with_custom_json",
-  "staff_owner_missing_permissions",
-  "staff_manager_has_dangerous_permissions",
-  "staff_custom_json_invalid",
-  "staff_duplicate_x_per_event"
-] as const;
+// Match the exact staged MIG-0626 producer catalog. A check's severity and
+// area are defined by its ID, not by its finding count or server-supplied label.
+// Keep one ordered registry for the allowlist, collector and presentation gate.
+const INTEGRITY_CHECK_METADATA = new Map<string, Pick<IntegrityCandidateRow, "area" | "severity">>([
+  ["videos_primary_event_missing_event", { area: "videos", severity: "danger" }],
+  ["videos_primary_event_not_in_video_events", { area: "videos", severity: "warning" }],
+  ["videos_creator_x_missing", { area: "videos", severity: "danger" }],
+  ["videos_invalid_visibility_status", { area: "videos", severity: "danger" }],
+  ["events_invalid_visibility_status", { area: "events", severity: "danger" }],
+  ["events_public_api_non_public", { area: "events", severity: "danger" }],
+  ["video_events_orphan_video", { area: "video_events", severity: "danger" }],
+  ["video_events_orphan_event", { area: "video_events", severity: "danger" }],
+  ["video_events_duplicate", { area: "video_events", severity: "info" }],
+  ["video_members_orphan_video", { area: "video_members", severity: "danger" }],
+  ["video_members_x_user_missing", { area: "video_members", severity: "warning" }],
+  ["video_members_invalid_edit_grant", { area: "video_members", severity: "danger" }],
+  ["video_members_private_display_risk", { area: "video_members", severity: "info" }],
+  ["slots_orphan_event", { area: "slots", severity: "danger" }],
+  ["slots_orphan_video", { area: "slots", severity: "danger" }],
+  ["slots_submitted_without_video", { area: "slots", severity: "danger" }],
+  ["slots_available_with_video", { area: "slots", severity: "warning" }],
+  ["slots_available_with_reservation_metadata", { area: "slots", severity: "danger" }],
+  ["slots_group_mixed_status", { area: "slots", severity: "danger" }],
+  ["slots_reserved_without_owner", { area: "slots", severity: "danger" }],
+  ["slots_group_mixed_owner", { area: "slots", severity: "warning" }],
+  ["slots_group_mixed_x_identity", { area: "slots", severity: "danger" }],
+  ["slots_submitted_group_mixed_video", { area: "slots", severity: "danger" }],
+  ["slots_duplicate_start_time", { area: "slots", severity: "warning" }],
+  ["derived_missing_youtube_metadata", { area: "derived rows", severity: "warning" }],
+  ["derived_orphan_youtube_metadata", { area: "derived rows", severity: "warning" }],
+  ["audit_videos_orphan", { area: "audit_logs", severity: "info" }],
+  ["audit_events_orphan", { area: "audit_logs", severity: "info" }],
+  ["audit_x_users_orphan", { area: "audit_logs", severity: "info" }],
+  ["staff_missing_subject_ids", { area: "event_staff", severity: "danger" }],
+  ["staff_custom_without_keys", { area: "event_staff", severity: "warning" }],
+  ["staff_non_custom_with_custom_json", { area: "event_staff", severity: "info" }],
+  ["staff_owner_missing_permissions", { area: "event_staff", severity: "danger" }],
+  ["staff_manager_has_dangerous_permissions", { area: "event_staff", severity: "warning" }],
+  ["staff_custom_json_invalid", { area: "event_staff", severity: "warning" }],
+  ["staff_duplicate_x_per_event", { area: "event_staff", severity: "danger" }],
+]);
+const INTEGRITY_CHECK_IDS = [...INTEGRITY_CHECK_METADATA.keys()];
 
 // The base SQL checks always return a row, including count=0. The seven
 // permission/staff checks intentionally omit zero findings (empty results).
@@ -340,7 +346,10 @@ const INTEGRITY_OPTIONAL_IDS = new Set<string>(INTEGRITY_CHECK_IDS.filter(id => 
 
 function isConsistentIntegrityRow(row: IntegrityCandidateRow, id: string): boolean {
   const sampleLimit = id === "slots_duplicate_start_time" ? 5 : 50;
-  return row.id === id && Number.isSafeInteger(row.count) && row.count >= 0 &&
+  const metadata = INTEGRITY_CHECK_METADATA.get(id);
+  return metadata !== undefined && row.id === id &&
+    row.area === metadata.area && row.severity === metadata.severity &&
+    Number.isSafeInteger(row.count) && row.count >= 0 &&
     (!INTEGRITY_OPTIONAL_IDS.has(id) || row.count > 0) && Number.isSafeInteger(row.moreCount) &&
     row.issues.length === Math.min(row.count, sampleLimit) &&
     row.moreCount === row.count - row.issues.length;

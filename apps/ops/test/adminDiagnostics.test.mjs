@@ -1922,6 +1922,112 @@ test("U03a staged deep-health collector requires exact catalog and serial same-I
   }
 });
 
+// Independent fixture inventory transcribed from pinned #505 producers.
+// The area groups and severity groups intentionally use a different layout
+// from the adapter registry, so a mismatch is exercised on all 36 identities.
+const integrityFixtureAreas = {
+  "videos": [
+    "videos_primary_event_missing_event",
+    "videos_primary_event_not_in_video_events",
+    "videos_creator_x_missing",
+    "videos_invalid_visibility_status"
+  ],
+  "events": [
+    "events_invalid_visibility_status",
+    "events_public_api_non_public"
+  ],
+  "video_events": [
+    "video_events_orphan_video",
+    "video_events_orphan_event",
+    "video_events_duplicate"
+  ],
+  "video_members": [
+    "video_members_orphan_video",
+    "video_members_x_user_missing",
+    "video_members_invalid_edit_grant",
+    "video_members_private_display_risk"
+  ],
+  "slots": [
+    "slots_orphan_event",
+    "slots_orphan_video",
+    "slots_submitted_without_video",
+    "slots_available_with_video",
+    "slots_available_with_reservation_metadata",
+    "slots_group_mixed_status",
+    "slots_reserved_without_owner",
+    "slots_group_mixed_owner",
+    "slots_group_mixed_x_identity",
+    "slots_submitted_group_mixed_video",
+    "slots_duplicate_start_time"
+  ],
+  "derived rows": [
+    "derived_missing_youtube_metadata",
+    "derived_orphan_youtube_metadata"
+  ],
+  "audit_logs": [
+    "audit_videos_orphan",
+    "audit_events_orphan",
+    "audit_x_users_orphan"
+  ],
+  "event_staff": [
+    "staff_missing_subject_ids",
+    "staff_custom_without_keys",
+    "staff_non_custom_with_custom_json",
+    "staff_owner_missing_permissions",
+    "staff_manager_has_dangerous_permissions",
+    "staff_custom_json_invalid",
+    "staff_duplicate_x_per_event"
+  ]
+};
+const integrityFixtureSeverities = {
+  "danger": [
+    "videos_primary_event_missing_event",
+    "videos_creator_x_missing",
+    "videos_invalid_visibility_status",
+    "events_invalid_visibility_status",
+    "events_public_api_non_public",
+    "video_events_orphan_video",
+    "video_events_orphan_event",
+    "video_members_orphan_video",
+    "video_members_invalid_edit_grant",
+    "slots_orphan_event",
+    "slots_orphan_video",
+    "slots_submitted_without_video",
+    "slots_available_with_reservation_metadata",
+    "slots_group_mixed_status",
+    "slots_reserved_without_owner",
+    "slots_group_mixed_x_identity",
+    "slots_submitted_group_mixed_video",
+    "staff_missing_subject_ids",
+    "staff_owner_missing_permissions",
+    "staff_duplicate_x_per_event"
+  ],
+  "warning": [
+    "videos_primary_event_not_in_video_events",
+    "video_members_x_user_missing",
+    "slots_available_with_video",
+    "slots_group_mixed_owner",
+    "slots_duplicate_start_time",
+    "derived_missing_youtube_metadata",
+    "derived_orphan_youtube_metadata",
+    "staff_custom_without_keys",
+    "staff_manager_has_dangerous_permissions",
+    "staff_custom_json_invalid"
+  ],
+  "info": [
+    "video_events_duplicate",
+    "video_members_private_display_risk",
+    "audit_videos_orphan",
+    "audit_events_orphan",
+    "audit_x_users_orphan",
+    "staff_non_custom_with_custom_json"
+  ]
+};
+const expectedIntegrityMetadata = id => ({
+  area: Object.keys(integrityFixtureAreas).find(area => integrityFixtureAreas[area].includes(id)),
+  severity: Object.keys(integrityFixtureSeverities).find(severity => integrityFixtureSeverities[severity].includes(id)),
+});
+
 test("U03b staged integrity collector preserves zero-finding omission and exact selected receipts", async () => {
   const ids = [
     "videos_primary_event_missing_event",
@@ -1964,7 +2070,7 @@ test("U03b staged integrity collector preserves zero-finding omission and exact 
   const optional = id => id.startsWith("staff_");
   const sampleLimit = id => id === "slots_duplicate_start_time" ? 5 : 50;
   const makeRow = (id, count) => ({
-    id, title: "fixture", area: "fixture", severity: "warning",
+    id, title: "fixture", ...expectedIntegrityMetadata(id),
     description: "fixture", count, recommendation: "fixture",
     issues: Array.from({ length: Math.min(count, sampleLimit(id)) }, (_, i) => ({
       id: String(i), title: "sample", description: "fixture",
@@ -2045,6 +2151,8 @@ test("U03b staged integrity collector preserves zero-finding omission and exact 
     for (const bad of [
       { ran: false, results: [row] },
       receipt([{ ...row, id: "unexpected" }]), receipt([row, row]),
+      ...["danger", "warning", "info"].filter(severity => severity !== row.severity).map(severity => receipt([{ ...row, severity }])),
+      receipt([{ ...row, area: "unexpected" }]),
       receipt([{ ...row, count: -1 }]),
       receipt([{ ...row, count: Number.MAX_SAFE_INTEGER + 1 }]),
       receipt([{ ...row, moreCount: row.moreCount + 1 }]),
@@ -2380,8 +2488,8 @@ test("MIG-0736 U03b staged integrity destinations bind only direct producer iden
 const integrityCandidateIds = ["videos_primary_event_missing_event","videos_primary_event_not_in_video_events","videos_creator_x_missing","videos_invalid_visibility_status","events_invalid_visibility_status","events_public_api_non_public","video_events_orphan_video","video_events_orphan_event","video_events_duplicate","video_members_orphan_video","video_members_x_user_missing","video_members_invalid_edit_grant","video_members_private_display_risk","slots_orphan_event","slots_orphan_video","slots_submitted_without_video","slots_available_with_video","slots_available_with_reservation_metadata","slots_group_mixed_status","slots_reserved_without_owner","slots_group_mixed_owner","slots_group_mixed_x_identity","slots_submitted_group_mixed_video","slots_duplicate_start_time","derived_missing_youtube_metadata","derived_orphan_youtube_metadata","audit_videos_orphan","audit_events_orphan","audit_x_users_orphan","staff_missing_subject_ids","staff_custom_without_keys","staff_non_custom_with_custom_json","staff_owner_missing_permissions","staff_manager_has_dangerous_permissions","staff_custom_json_invalid","staff_duplicate_x_per_event"];
 const integrityCandidateRow = (id, count = 0, marker = "candidate-fixture") => {
   const samples = Math.min(count, id === "slots_duplicate_start_time" ? 5 : 50);
-  return { id, count, moreCount: count - samples, title: marker, area: "fixture",
-    severity: "warning", description: "description", recommendation: "recommendation",
+  return { id, count, moreCount: count - samples, title: marker, ...expectedIntegrityMetadata(id),
+    description: "description", recommendation: "recommendation",
     issues: Array.from({ length: samples }, (_, i) => ({ id: String(i), title: "issue", description: marker })) };
 };
 const integrityCandidateBase = () => integrityCandidateIds.slice(0, 29).map(id => integrityCandidateRow(id));
@@ -2405,6 +2513,8 @@ test("MIG-0736 U03b complete integrity presentation requires the ordered base ca
   for (let i = 0; i < full.length; i++) {
     const row = full[i];
     for (const bad of [
+      ...["danger", "warning", "info"].filter(severity => severity !== row.severity).map(severity => ({ ...row, severity })),
+      { ...row, area: "unexpected" },
       { ...row, count: -1 }, { ...row, count: NaN }, { ...row, count: 0.5 },
       { ...row, count: Number.MAX_SAFE_INTEGER + 1 }, { ...row, moreCount: 1.5 },
       { ...row, moreCount: row.moreCount + 1 }, { ...row, issues: [...row.issues, {}] },
@@ -2431,6 +2541,7 @@ test("MIG-0736 U03b staged integrity run view never presents a partial or failed
     [{ status: "ok", data: { diagnosticError: "invalid_receipt" } }, "診断結果を取得できませんでした。"],
     [{ status: "ok", data: { ran: false, results: [] } }, "診断結果を取得できませんでした。"],
     [{ status: "ok", data: { ran: true, results: base.slice(0, -1) } }, "診断結果を取得できませんでした。"],
+    [{ status: "ok", data: { ran: true, results: [{ ...base[0], count: 1, issues: [{ id: "danger-id", title: "danger", description: "candidate-fixture" }], severity: "info" }, ...base.slice(1)] } }, "診断結果を取得できませんでした。"],
   ];
   for (const [data, message] of cases) {
     const dom = new JSDOM(render(h(AdminIntegrityCandidateView, { data, shouldRun: true, onRefresh() {} })));
