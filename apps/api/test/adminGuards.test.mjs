@@ -830,7 +830,8 @@ test("write-only checks skip GET/HEAD: a future admin read mounted under /api/ad
 
 // ---------------- generalized guard: requiredRole / activeX ----------------
 
-function guardApp({ user, requiredRole, activeX: activeXOptions, settings = "normal", seed, mountCostGuard = true }) {
+function guardApp({ user, requiredRole, activeX: activeXOptions, settings = "normal", seed, mountCostGuard = true,
+  costFeature = "manage_event_update" }) {
   const activeX = activeXOptions ? { feature: "manage_event_update", ...activeXOptions } : undefined;
   const d1 = createAdminD1();
   seedBase(d1.sqlite, { settings });
@@ -845,7 +846,7 @@ function guardApp({ user, requiredRole, activeX: activeXOptions, settings = "nor
     await next();
   });
   hono.use("*", writeGuardMiddleware(options));
-  if (mountCostGuard) hono.use("*", costGuardMiddleware("manage_event_update"));
+  if (mountCostGuard) hono.use("*", costGuardMiddleware(costFeature));
   hono.post("/w", (c) => c.json({ ok: true, activeX: c.get("activeX") ?? null }));
   const post = () => hono.request("/w", { method: "POST", headers: { Origin: SITE } }, { DB: d1.db });
   return { ...d1, post };
@@ -1071,6 +1072,65 @@ test("activeX check runs AFTER CostGuard (CURRENT order) and adds no D1 read", a
   const withX = guardApp({ user: U("admin", "x1"), activeX: { requireApprovedActiveXId: true }, seed: (s) => s.exec("INSERT INTO x_users (id, approval_status) VALUES ('x1', 'approved'); INSERT INTO x_user_account_links VALUES ('u-1', 'x1')") });
   await withX.post();
   assert.equal(withX.stats.reads, plain.stats.reads);
+});
+
+test("MIG-0689: CostGuard success is scoped to its exact feature", async () => {
+  const a = "manage_event_update", b = "manage_event_archive";
+  for (const [mode, disabled, exceptions, feature, status, reason] of [
+    ["normal", [], [], a, 200],
+    ["normal", [a], [], a, 503, "cost_guard_blocked"],
+    ["normal", [], [], b, 200],
+    ["normal", [b], [], b, 503, "cost_guard_blocked"],
+    ["normal", [a], [], b, 503, "cost_guard_blocked"],
+    ["economy", [b], [], b, 503, "cost_guard_blocked"],
+    ["maintenance", [], [a], a, 200],
+    ["maintenance", [], [a], b, 503, "maintenance_mode"],
+    ["maintenance", [], [a,b], b, 200],
+    ["normal", [b], [a], b, 503, "cost_guard_blocked"],
+    ["normal", [b], [b], b, 200],
+  ]) {
+    const label = JSON.stringify([mode, disabled, exceptions, feature]);
+    const g = guardApp({
+      user: U("admin", "x1"),
+      activeX: { feature: a, requireApprovedActiveXId: true },
+      costFeature: feature,
+      seed: (s) => {
+        s.exec("INSERT INTO x_users (id, approval_status) VALUES ('x1', 'approved'); INSERT INTO x_user_account_links VALUES ('u-1', 'x1')");
+        s.prepare("UPDATE system_settings SET operation_mode=?, disabled_features_json=?, cost_guard_exception_until=?, cost_guard_exception_features_json=? WHERE id='default'")
+          .run(mode, JSON.stringify(disabled), Math.floor(Date.now()/1000)+3600, JSON.stringify(exceptions));
+      },
+    });
+    try {
+      const response = await g.post();
+      assert.equal(response.status, status, label);
+      const body = await response.json();
+      if (reason) {
+        assert.equal(body.reason, reason, label);
+        assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+      } else assert.deepEqual(body.activeX, { activeXId: "x1", approvedXIds: ["x1"] }, label);
+      assert.equal(g.stats.reads, 1, label + ": reuse joined read");
+      assert.equal(g.stats.batches, 0, label);
+    } finally { g.sqlite.close(); }
+  }
+});
+
+test("MIG-0689: a boolean-only CostGuard marker does not bypass standalone admission", async () => {
+  const d1 = createAdminD1();
+  try {
+    seedBase(d1.sqlite);
+    const feature = "manage_event_archive";
+    d1.sqlite.prepare("UPDATE system_settings SET disabled_features_json=? WHERE id='default'").run(JSON.stringify([feature]));
+    const hono = new Hono();
+    hono.use("*", async (ctx, next) => { ctx.set("costGuardEvaluated", true); await next(); });
+    hono.use("*", costGuardMiddleware(feature));
+    hono.post("/w", ctx => ctx.json({ ok: true }));
+    const response = await hono.request("/w", { method: "POST" }, { DB: d1.db });
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).reason, "cost_guard_blocked");
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+    assert.equal(d1.stats.reads, 1);
+    assert.equal(d1.stats.batches, 0);
+  } finally { d1.sqlite.close(); }
 });
 
 test("fail closed: activeX route WITHOUT costGuardMiddleware still denies (and still checks CostGuard first)", async () => {

@@ -673,7 +673,8 @@ export function writeGuardMiddleware(options: WriteGuardMiddlewareOptions) {
       const cost = evaluateCostGuardSnapshot(admissionSnapshot, feature);
       if (cost.denied) return writeGuardDenyResponse(c, cost.denied, 503);
       if (cost.auditSettings) c.set("auditSettings", cost.auditSettings);
-      // costGuardMiddleware on the same route skips the already evaluated snapshot.
+      // Only the exact evaluated feature may reuse this successful decision.
+      c.set("costGuardSnapshot", { ...admissionSnapshot, evaluatedFeature: feature });
       c.set("costGuardEvaluated", true);
       const activeXDeny = evaluateActiveXAccess(options.activeX, activeXState);
       if (activeXDeny) return writeGuardDenyResponse(c, activeXDeny, 403);

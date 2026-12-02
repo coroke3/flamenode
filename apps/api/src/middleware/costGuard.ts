@@ -248,6 +248,8 @@ export type CostGuardSnapshot = {
   row: CostGuardRow | null;
   /** True only when the joined read and the source-specific fallback both failed. */
   unavailable?: boolean;
+  /** Successful Active X CostGuard decision for this feature only. */
+  evaluatedFeature?: WriteFeatureKey;
 };
 
 /** Read the canonical default row; used only on the joined-read fallback path. */
@@ -332,8 +334,10 @@ export async function evaluateCostGuard(
  */
 export function costGuardMiddleware(feature: WriteFeatureKey) {
   return async (c: Context, next: Next): Promise<Response | void> => {
-    // writeGuardMiddleware({ activeX }) already evaluated CostGuard itself.
-    if (c.get("costGuardEvaluated") === true) {
+    const snapshot = c.get("costGuardSnapshot") as CostGuardSnapshot | undefined;
+    // A successful decision for one feature is not authority for another.
+    if (c.get("costGuardEvaluated") === true && snapshot &&
+        snapshot.evaluatedFeature === feature && !snapshot.unavailable && snapshot.row) {
       await next();
       return;
     }
@@ -345,7 +349,6 @@ export function costGuardMiddleware(feature: WriteFeatureKey) {
       return writeGuardDenyResponse(c, "cost_guard_blocked", 503);
     }
     // writeGuardMiddleware already returned 503 db_unavailable without a DB.
-    const snapshot = c.get("costGuardSnapshot") as CostGuardSnapshot | undefined;
     const result = snapshot
       ? evaluateCostGuardSnapshot(snapshot, feature)
       : db
