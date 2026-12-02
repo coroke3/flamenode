@@ -15,7 +15,7 @@ if (runTestWithTsx(import.meta.url)) {
   test("initial YouTube attach exception reaches the update payload", () => {
     assert.match(payloadSource, /allowInitialYoutubeAttach\?: boolean/);
     assert.match(
-      source,
+      payloadSource,
       /allowInitialYoutubeAttach\s*\|\|\s*ownerAllows\("youtube_url",\s*sections\.youtube\)\s*\|\|\s*\(privilegeMode !== "normal" && sections\.youtube\)/,
     );
   });
