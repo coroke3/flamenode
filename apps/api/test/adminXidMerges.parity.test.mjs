@@ -153,13 +153,14 @@ if (runUnderRootTsx(import.meta.url)) {
         if (!entry) return null;
         return {
           etag: entry.etag,
+          size: Buffer.byteLength(entry.text, "utf8"),
           text: async () => entry.text,
           json: async () => JSON.parse(entry.text),
         };
       },
       async head(key) {
         const entry = store.get(key);
-        return entry ? { etag: entry.etag, size: entry.text.length } : null;
+        return entry ? { etag: entry.etag, size: Buffer.byteLength(entry.text, "utf8") } : null;
       },
       async put(key, value, options) {
         const existing = store.get(key);
@@ -235,6 +236,72 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.ok(await originalPut(key, JSON.stringify(winner), { onlyIf: { etagMatches: committed.etag } }));
     assert.ok(await originalPut(key, JSON.stringify(candidate)));
     assert.equal(JSON.parse(bucket.store.get(key).text).entities[0].entity_id, "src_candidate");
+  });
+
+
+  test("MIG-0644: memory R2 reports UTF-8 size and preserves competing fence during CAS retry", async () => {
+    const { putVisibilityManifestWithCas, readVisibilityManifestObject } =
+      await import("@flamenode/server-core/visibility/manifestR2");
+    const key = "visibility/blocked-entities.v1.json";
+    const entry = (entity_id, fence_token, entity_type = "x_user") => ({
+      entity_type, entity_id, fence_token, blocked_at: 100,
+    });
+    const winner = { schema_version: 1, revision: 1, generated_at: 100,
+      entities: [entry("MiXeD", "vf-winner"), entry("雪😀", "vf-unicode")] };
+    const candidate = { ...winner, entities: [entry("mixed", "vf-stale"), entry("東京", "vf-new")] };
+    const bucket = createMemoryBucket();
+    const first = await bucket.put(key, JSON.stringify(winner),
+      { onlyIf: new Headers({ "If-None-Match": "*" }) });
+    const original = { ...bucket.store.get(key) };
+    const size = Buffer.byteLength(original.text, "utf8");
+    assert.ok(size > original.text.length, "UTF-8 size is not UTF-16 length");
+    assert.equal((await bucket.get(key)).size, size);
+    assert.equal((await bucket.head(key)).size, size);
+    assert.equal(await bucket.put(key, JSON.stringify(candidate),
+      { onlyIf: { etagDoesNotMatch: "*" } }), null);
+    assert.deepEqual(bucket.store.get(key), original);
+
+    // First-create conflict merges only missing entity keys, not a stale
+    // case-equivalent X-ID token. Preserve exact existing winner bytes on loss.
+    await putVisibilityManifestWithCas(bucket, candidate, null);
+    const latest = await readVisibilityManifestObject(bucket);
+    assert.equal(latest.manifest.revision, 2);
+    assert.deepEqual(latest.manifest.entities.map(({entity_id, fence_token}) => [entity_id, fence_token]),
+      [["MiXeD", "vf-winner"], ["雪😀", "vf-unicode"], ["東京", "vf-new"]]);
+    assert.notEqual(latest.etag, first.etag);
+
+    // A different API path uses a supplied mutator to reapply its intended
+    // change after a stale update CAS, without losing concurrent entities.
+    let mutatorCalls = 0;
+    const calls = [];
+    const put = bucket.put.bind(bucket);
+    bucket.put = async (k, value, options) => {
+      const before = { ...bucket.store.get(k) };
+      const result = await put(k, value, options);
+      if (result === null) assert.deepEqual(bucket.store.get(k), before);
+      calls.push({ condition: options.onlyIf, result });
+      return result;
+    };
+    await putVisibilityManifestWithCas(bucket, candidate, first.etag, current => {
+      mutatorCalls++;
+      assert.equal(current.revision, 2);
+      assert.deepEqual(current.entities, latest.manifest.entities);
+      return { ...current, revision: current.revision + 1,
+        entities: [...current.entities, entry("unrelated", "vf-added", "video")] };
+    });
+    assert.equal(mutatorCalls, 1);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0].condition, { etagMatches: first.etag });
+    assert.equal(calls[0].result, null);
+    assert.deepEqual(calls[1].condition, { etagMatches: latest.etag });
+    assert.ok(calls[1].result?.etag);
+    const final = await readVisibilityManifestObject(bucket);
+    assert.equal(final.manifest.revision, 3);
+    assert.deepEqual(final.manifest.entities.map(({fence_token}) => fence_token),
+      ["vf-winner", "vf-unicode", "vf-new", "vf-added"]);
+    const text = bucket.store.get(key).text;
+    assert.equal((await bucket.get(key)).size, Buffer.byteLength(text, "utf8"));
+    assert.equal((await bucket.head(key)).size, Buffer.byteLength(text, "utf8"));
   });
 
   function createSide() {
