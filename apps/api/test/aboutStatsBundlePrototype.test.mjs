@@ -305,6 +305,81 @@ for (const [name, raw, incorrectReceiptDigest] of [
   });
 }
 
+
+function atomicEmitterFixture(t, existing = true) {
+  const f = boundedEmitterFixture(t);
+  fs.writeFileSync(f.input, snapshot(statsA));
+  if (existing) f.call();
+  const old = existing ? fs.readFileSync(f.output, "utf8") : null;
+  fs.writeFileSync(f.input, snapshot(statsB));
+  return { ...f, old };
+}
+
+function assertNoEmitterStaging(f) {
+  assert.deepEqual(fs.readdirSync(path.dirname(f.output)).sort(),
+    fs.existsSync(f.output) ? ["input.json", "output.ts"] : ["input.json"]);
+}
+
+test("U02b atomic emitter publishes the complete replacement and removes staging", t => {
+  const f = atomicEmitterFixture(t);
+  const result = f.call();
+  const actual = fs.readFileSync(f.output, "utf8");
+  assert.notEqual(actual, f.old);
+  assert.ok(actual.includes(result.descriptor.contentId));
+  assert.ok(actual.endsWith(" as const;\n"));
+  assertNoEmitterStaging(f);
+});
+
+test("U02b atomic emitter retains the previous descriptor until staging completes", t => {
+  const f = atomicEmitterFixture(t);
+  const write = fs.writeFileSync;
+  let visible;
+  fs.writeFileSync = function (...args) {
+    const result = write.apply(this, args);
+    visible = fs.readFileSync(f.output, "utf8");
+    return result;
+  };
+  try {
+    f.call();
+    assert.equal(visible, f.old);
+  } finally {
+    fs.writeFileSync = write;
+  }
+  assertNoEmitterStaging(f);
+});
+
+for (const existing of [false, true]) {
+  test("U02b atomic emitter partial-write failure preserves " + (existing ? "prior output" : "absence"), t => {
+    const f = atomicEmitterFixture(t, existing);
+    const write = fs.writeFileSync;
+    fs.writeFileSync = function (target) {
+      write.call(this, target, "partial", "utf8");
+      throw new Error("injected write failure");
+    };
+    try {
+      assert.throws(f.call, /injected write failure/);
+    } finally {
+      fs.writeFileSync = write;
+    }
+    if (existing) assert.equal(fs.readFileSync(f.output, "utf8"), f.old);
+    else assert.equal(fs.existsSync(f.output), false);
+    assertNoEmitterStaging(f);
+  });
+}
+
+test("U02b atomic emitter rename failure preserves previous descriptor and cleans staging", t => {
+  const f = atomicEmitterFixture(t);
+  const rename = fs.renameSync;
+  fs.renameSync = function () { throw new Error("injected rename failure"); };
+  try {
+    assert.throws(f.call, /injected rename failure/);
+  } finally {
+    fs.renameSync = rename;
+  }
+  assert.equal(fs.readFileSync(f.output, "utf8"), f.old);
+  assertNoEmitterStaging(f);
+});
+
 async function reserveLoopbackPort() {
   const server = createServer();
   await new Promise((resolve, reject) => {
