@@ -77,11 +77,12 @@ async function reviewXIdLinkRequest(
     let forbidden = false;
     const result = await send<XIdLinkReviewResult>(async (url, init) => {
       const response = await fetchFn(url, { ...init, redirect: "error" });
-      // A followed redirect, timeout, or server error can occur after the
-      // mutation committed. Do not let a success- or denial-shaped body
-      // certify a result from an untrusted receipt.
+      // The canonical review executor completes with HTTP 200. Other 2xx
+      // responses (including 202 Accepted and partial receipts), redirects,
+      // timeouts and server errors cannot certify its outcome.
+      // Preserve D-17-3 handling of explicit 4xx denial bodies.
       if (response.redirected || response.status < 200 ||
-          (response.status >= 300 && response.status < 400) ||
+          (response.status > 200 && response.status < 400) ||
           response.status === 408 || response.status >= 500) {
         throw new Error("x_link_review_outcome_unknown");
       }

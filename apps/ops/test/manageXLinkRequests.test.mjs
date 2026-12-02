@@ -260,3 +260,28 @@ test("U03c SA-090/091: uncertain HTTP receipts never parse a denial or trigger a
       { status: "ok", data: { ok: true } });
   }
 });
+
+
+test("U03c SA-090/091: only HTTP 200 can certify a completed review", async () => {
+  for (const mutate of [approveXIdLinkRequest, rejectXIdLinkRequest]) {
+    for (let status = 201; status < 300; status++) {
+      for (const payload of [{ ok: true }, { ok: false, message: "unconfirmed" }]) {
+        let calls = 0;
+        let bodyReads = 0;
+        const result = await mutate(async (_url, init) => {
+          calls++;
+          assert.equal(init.redirect, "error");
+          return { status, redirected: false, ok: true,
+            json: async () => { bodyReads++; return payload; } };
+        }, "req1");
+        assert.deepEqual(result, { status: "unavailable" }, "HTTP " + status);
+        assert.equal(calls, 1);
+        assert.equal(bodyReads, 0);
+      }
+    }
+    for (const body of [{ ok: true }, { ok: false, message: "explicit denial" }]) {
+      assert.deepEqual(await mutate(async () => response(200, body), "req1"),
+        { status: "ok", data: body });
+    }
+  }
+});
