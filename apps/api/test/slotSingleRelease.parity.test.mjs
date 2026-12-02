@@ -339,3 +339,27 @@ test("MIG-0656 U04q: SA-060 denies absent parent, missing cookie and forged sess
     }finally{s.sqlite.close();}
   }
 });
+
+test("SA-060 U04: malformed persisted anchor or sibling cannot reach any audit/write batch", async () => {
+  for (const id of ["s0","s1","solo"]) for (const [field,value] of [
+    ["start_time",1.25],["sort_order",1.5],["updated_at",1.25],
+  ]) {
+    const s = setup({count:2,mutate:({sqlite})=>{
+      sqlite.prepare("UPDATE slots SET "+field+"=? WHERE id=?").run(value,id);
+    }});
+    try {
+      const before = s.sqlite.prepare("SELECT * FROM slots ORDER BY id").all();
+      const response = await s.post(id==="solo"?"solo":"s0");
+      assert.equal(response.status,409,await response.clone().text());
+      assert.equal(response.headers.get("Cache-Control"),"private, no-store");
+      assert.deepEqual(await response.json(),{
+        ok:false,message:"指定した枠の状態が変わりました。再試行してください。",
+      });
+      assert.deepEqual(s.sqlite.prepare("SELECT * FROM slots ORDER BY id").all(),before);
+      assert.equal(s.stats.batches,0);
+      assert.equal(s.countRows("audit_logs"),0);
+      assert.equal(s.countRows("notification_outbox"),0);
+      assert.equal(s.countRows("static_rebuild_queue"),0);
+    } finally { s.sqlite.close(); }
+  }
+});

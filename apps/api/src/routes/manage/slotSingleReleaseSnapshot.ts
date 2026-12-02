@@ -9,7 +9,7 @@
  * alone does not make any later mutation safe.
  */
 import { MAX_SLOTS_PER_VIDEO } from "@flamenode/domain/slots/limits";
-import type { SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
+import { isCompleteSlotAuditRow, type SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
 import type { SlotWriteSelectionResult } from "./slotWriteSelection.ts";
 import { SLOT_CHUNK_COST_GUARD_SELECT } from "./slotChunkCostGuard.ts";
 
@@ -63,15 +63,9 @@ export type SlotSingleReleaseRead = {
 };
 
 function isRow(value: unknown, eventId: string): value is SlotLabelWriteRow {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const row = value as Partial<SlotLabelWriteRow>;
-  return typeof row.id === "string" && row.id.length > 0 &&
-    row.event_id === eventId &&
-    typeof row.status === "string" &&
-    (row.reservation_group_id === null ||
-      typeof row.reservation_group_id === "string") &&
-    typeof row.version === "number" && Number.isSafeInteger(row.version) && row.version >= 0 &&
-    typeof row.updated_at === "number" && Number.isSafeInteger(row.updated_at);
+  // Same complete fourteen-column audit receipt required by SA-061..064.
+  // Keep raw legacy text, including whitespace group keys, unchanged.
+  return isCompleteSlotAuditRow(value) && value.event_id === eventId;
 }
 
 /**
@@ -118,12 +112,9 @@ export function selectSingleReservedReleaseSnapshot(
     return { ok: false, message: "指定した枠の状態が変わりました。再試行してください。" };
   }
   const selectedAnchor = rows.find(row => row.id === anchor.id);
-  if (!selectedAnchor ||
-      selectedAnchor.version !== anchor.version ||
-      selectedAnchor.updated_at !== anchor.updated_at ||
-      selectedAnchor.status !== anchor.status ||
-      selectedAnchor.reserved_by_user_id !== anchor.reserved_by_user_id ||
-      selectedAnchor.x_user_id !== anchor.x_user_id) {
+  // These two images are from the SAME SQL statement. Require the entire
+  // audit row to agree; a contradictory adapter receipt is not a snapshot.
+  if (!selectedAnchor || COLUMNS.some(key => selectedAnchor[key] !== anchor[key])) {
     return { ok: false, message: "指定した枠の状態が変わりました。再試行してください。" };
   }
   if (rows.some(row => row.status !== "reserved" ||

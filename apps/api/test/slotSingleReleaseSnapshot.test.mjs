@@ -140,3 +140,44 @@ test("SA-060: SQL is read-only with eight bound inputs; no route activation", ()
     readFile(index, "utf8").then(source =>
       assert.doesNotMatch(source, /slotSingleReleaseSnapshot/)));
 });
+
+test("SA-060 U04: complete audit before-images and exact anchor/group agreement", () => {
+  const anchor = slot("s0"), sibling = slot("s1");
+  const choose = (a, rows) => selectSingleReservedReleaseSnapshot("ev", "s0", {
+    anchor_json: JSON.stringify(a), group_json: JSON.stringify(rows),
+  });
+  const changed = { ok: false, message: "指定した枠の状態が変わりました。再試行してください。" };
+  const legacy = { ...sibling, slot_label: " 日本語 ", display_name: " ", start_time: -1,
+    sort_order: -3, reserved_x_id_snapshot: "", video_id: "" };
+  assert.deepEqual(choose(anchor,[anchor,legacy]), {ok:true,rows:[anchor,legacy]});
+  for (const field of columns) {
+    const incomplete = {...sibling};
+    delete incomplete[field];
+    assert.deepEqual(choose(anchor,[anchor,incomplete]),changed,field);
+    const missingAnchor = {...anchor};
+    delete missingAnchor[field];
+    assert.deepEqual(choose(missingAnchor,[anchor,sibling]),changed,field);
+  }
+  for (const changes of [
+    { extra: "unprojected" }, { display_name: 42 }, { slot_label: [] },
+    { reserved_x_id_snapshot: false }, { video_id: {} }, { start_time: 1.25 },
+    { start_time: Number.MAX_SAFE_INTEGER + 1 }, { sort_order: 1.5 },
+    { updated_at: Number.MAX_SAFE_INTEGER + 1 }, { version: -1 },
+  ]) {
+    assert.deepEqual(choose(anchor,[anchor,{...sibling,...changes}]),changed);
+    assert.deepEqual(choose({...anchor,...changes},[anchor,sibling]),changed);
+  }
+  for (const changes of [
+    { display_name: "Other" }, { slot_label: "Other" },
+    { reserved_x_id_snapshot: "other" }, { video_id: "v1" },
+    { start_time: 60 }, { sort_order: 1 },
+  ]) assert.deepEqual(choose(anchor,[{...anchor,...changes},sibling]),changed);
+  // Invalid receipt is rejected even if the bad row is the 21st sentinel.
+  const over = Array.from({length:21},(_,i)=>slot("s"+i));
+  assert.equal(choose(anchor,over).message,"一度に解放できる枠は 20 件までです。");
+  over[20].start_time = 0.5;
+  assert.deepEqual(choose(anchor,over),changed);
+  const solo = slot("s0",{reservation_group_id:null,slot_label:"\u3000"});
+  assert.deepEqual(choose(solo,[]),{ok:true,rows:[solo]});
+  assert.deepEqual(choose({...solo,sort_order:0.5},[]),changed);
+});
