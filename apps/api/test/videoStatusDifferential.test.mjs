@@ -260,7 +260,8 @@ if (runUnderRootTsx(import.meta.url)) {
               condition.get("If-None-Match") === "*" && current) return null;
           if (condition && !(condition instanceof Headers) &&
               condition.etagMatches !== current?.etag) return null;
-          objects.set(key, { text: value, etag: `etag-${++etagVersion}` });
+          const writtenEtag = `etag-${++etagVersion}`;
+          objects.set(key, { text: value, etag: writtenEtag });
           if ((r2Fault === "write-committed-once" ||
                r2Fault === "write-committed-foreign-owner-once") &&
               transientPutFailures++ === 0) {
@@ -292,7 +293,9 @@ if (runUnderRootTsx(import.meta.url)) {
             objects.set(key, { text: JSON.stringify(overwritten), etag: "etag-foreign" });
             events.push(["r2.concurrent-owner", key]);
           }
-          return { key };
+          // A successful native R2 PUT returns metadata for this write, not
+          // the object currently visible after a competing writer wins.
+          return { key, etag: writtenEtag };
         },
       };
       globalThis.__visibilityGoldenContext = {
