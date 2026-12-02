@@ -497,17 +497,17 @@ test("MIG-0731 U03 SEC: SA-044 HTTP authorization denial precedes body parsing",
   const conflict = createAdminModerationApi(async () => resp(409, { ok: false, message: "conflict" }));
   assert.deepEqual(await conflict.resolveCase("c1", body), { status: "ok", data: { ok: false, message: "conflict" } });
   const malformed = createAdminModerationApi(async () => resp(200, { ok: "invalid" }));
-  assert.deepEqual(await malformed.resolveCase("c1", body), { status: "unavailable" });
+  assert.deepEqual(await malformed.resolveCase("c1", body), { status: "unverified" });
 });
 
 test("MIG-0731 U03 SEC: mounted candidate hides all private cases before fixed denial navigation", async () => {
-  for (const [reply, destination] of [
-    [() => resp(403, { ok: false, message: "denied", redirect: "https://evil.invalid" }), "/dashboard"],
-    [() => resp(403, { ok: true }), "/dashboard"],
-    [() => new Response("invalid JSON", { status: 403 }), "/dashboard"],
-    [() => resp(401, { ok: true }), "/entry"],
-    [() => resp(409, { ok: false, message: "conflict" }), null],
-    [() => resp(200, { ok: "invalid" }), null],
+  for (const [reply, destination, unverified] of [
+    [() => resp(403, { ok: false, message: "denied", redirect: "https://evil.invalid" }), "/dashboard", false],
+    [() => resp(403, { ok: true }), "/dashboard", false],
+    [() => new Response("invalid JSON", { status: 403 }), "/dashboard", false],
+    [() => resp(401, { ok: true }), "/entry", false],
+    [() => resp(409, { ok: false, message: "conflict" }), null, false],
+    [() => resp(200, { ok: "invalid" }), null, true],
   ]) {
     const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://flamenode.invalid/admin/moderation" });
     const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "sessionStorage", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"];
@@ -566,7 +566,12 @@ test("MIG-0731 U03 SEC: mounted candidate hides all private cases before fixed d
         assert.deepEqual(navigations, []);
         assert.match(target.textContent, /SECOND_PRIVATE_NOTE/);
         assert.ok(target.querySelector('[role="alert"]'));
-        assert.equal(form.querySelector('button[type="submit"]').disabled, false);
+        assert.equal(form.querySelector('button[type="submit"]').disabled, unverified);
+        if (unverified) {
+          assert.match(target.querySelector('[role="alert"]').textContent, /再送信せず/);
+          await React.act(async () => { submit(); });
+          assert.equal(posts, 1, "unverified moderation write cannot be resubmitted");
+        }
       }
     } finally {
       await React.act(async () => root.unmount());

@@ -653,7 +653,19 @@ test("MIG-0731 U02b: writes preserve exact Hono routes, JSON keys and fail-close
   assert.deepEqual(await actions.setBanned("u1", 1, ""), { status: "unavailable" });
   assert.equal(calls.length, 6, "missing BAN reason must never write");
   const bad = createAdminUserEditMutations(async () => response(500, { ok: true }));
-  assert.deepEqual(await bad.setRole("u1", "user"), { status: "unavailable" });
+  assert.deepEqual(await bad.setRole("u1", "user"), { status: "unverified" });
+  for (const [status, payload] of [
+    [202, { ok: true }], [500, { ok: false, message: "server failed" }],
+    [503, { ok: false, message: "preflight unavailable" }], [200, { ok: false, message: "unexpected" }],
+  ]) {
+    const uncertain = createAdminUserEditMutations(async () => response(status, payload));
+    assert.deepEqual(await uncertain.setRole("u1", "user"), { status: "unverified" },
+      "HTTP " + status + " must not be treated as a retryable application rejection");
+  }
+  const conflict = createAdminUserEditMutations(async () => response(409, { ok: false, message: "conflict" }));
+  assert.deepEqual(await conflict.setRole("u1", "user"), {
+    status: "ok", data: { ok: false, message: "conflict" },
+  }, "known atomic conflict remains an ordinary application error");
   const denial = createAdminUserEditMutations(async () => response(401, {}));
   assert.deepEqual(await denial.setRole("u1", "admin"), { status: "anonymous" });
   const malformed = createAdminUserEditMutations(async () => response(200, { ok: "yes" }));
@@ -1308,7 +1320,7 @@ test("MIG-0731 U02: editor uses CURRENT save notice only for successful write re
     { status: 200, body: { ok: true }, success: true, pending: false },
     { status: 409, body: { ok: false, message: "<img src=x onerror=alert(1)>" }, error: "<img src=x onerror=alert(1)>" },
     { status: 200, body: { ok: true, pendingPublicReflection: true }, success: true, pending: true },
-    { status: 500, body: { ok: true }, error: "操作を処理できませんでした。再度お試しください。" },
+    { status: 409, body: { ok: false, message: "競合しました" }, error: "競合しました" },
     { status: 200, body: { ok: true, pendingPublicReflection: true }, success: true, pending: true },
     { status: 401, body: { ok: true }, destination: "/entry" },
     { status: 200, body: { ok: true, pendingPublicReflection: true }, success: true, pending: true },
@@ -1554,7 +1566,7 @@ test("MIG-0731 U04: permission editor preserves selected scope payload and CURRE
       default_editable_fields: "title,members", upcoming_editable_fields: "title,chapters",
     } }, success: "保存しました" },
     { status: 400, body: { ok: false, message: "<img src=x onerror=alert(1)>" }, error: "<img src=x onerror=alert(1)>" },
-    { status: 500, body: { ok: true }, error: "通信に失敗しました。再度お試しください。" },
+    { status: 409, body: { ok: false, message: "競合しました" }, error: "競合しました" },
     { status: 401, body: { ok: true }, redirect: "/entry" },
     { status: 403, body: { ok: true }, redirect: "/dashboard" },
   ];
@@ -1685,4 +1697,83 @@ test("MIG-0731 U02: invalid legacy linked IDs are visible but cannot request ico
     assert.equal((doc.body.textContent.match(/操作できないID/g) ?? []).length, invalid.length);
     assert.ok(doc.body.textContent.includes("@..（操作できないID）"));
   } finally { dom.window.close(); }
+});
+
+
+test("MIG-0731 U02b: uncertain user mutation receipt is sticky and cannot be resubmitted", async () => {
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://flamenode.invalid/admin/users/u1/edit" });
+  const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "IS_REACT_ACT_ENVIRONMENT", "fetch"];
+  const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  let calls = 0, saved = 0;
+  const fakeFetch = async () => { calls++; return response(503, { ok: false, message: "private provider detail" }); };
+  for (const name of names) Object.defineProperty(globalThis, name, {
+    configurable: true, writable: true,
+    value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "fetch" ? fakeFetch : dom.window[name],
+  });
+  const target = dom.window.document.getElementById("root");
+  const root = createRoot(target);
+  try {
+    await React.act(async () => root.render(adminPageElement(AdminUserEditContent, {
+      data: { user: { id: "u1", name: "Tester", role: "user", is_banned: 0,
+        can_create_events: 0, is_notification_enabled: 1 }, xUserIds: ["x1"], truncated: false },
+      onSaved() { saved++; }, onAccessRevoked() { assert.fail("503 is not an auth denial"); },
+    })));
+    const button = [...target.querySelectorAll("button")].find(node => node.textContent === "moderator");
+    assert.ok(button);
+    await React.act(async () => button.click());
+    assert.equal(calls, 1);
+    assert.equal(saved, 0);
+    assert.match(target.querySelector('[role="alert"]').textContent, /結果を確認できません/);
+    assert.match(target.querySelector('[role="alert"]').textContent, /再送信せず/);
+    assert.ok([...target.querySelectorAll("button")].filter(node => node.textContent !== "ユーザー詳細へ").every(node => node.disabled));
+    assert.equal(target.querySelector('input[aria-label="BAN 理由"]').disabled, true);
+    await React.act(async () => button.click());
+    assert.equal(calls, 1, "uncertain mutation is not automatically retried");
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    for (const name of names) {
+      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
+      else delete globalThis[name];
+    }
+  }
+});
+
+test("MIG-0731 U04: uncertain permission save remains locked until page reload", async () => {
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+    url: "https://flamenode.invalid/admin/users?view=permissions",
+  });
+  const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "IS_REACT_ACT_ENVIRONMENT", "fetch"];
+  const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  let calls = 0, saved = 0;
+  const fakeFetch = async () => { calls++; return response(503, { ok: false, message: "private provider detail" }); };
+  for (const name of names) Object.defineProperty(globalThis, name, {
+    configurable: true, writable: true,
+    value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "fetch" ? fakeFetch : dom.window[name],
+  });
+  const target = dom.window.document.getElementById("root");
+  const root = createRoot(target);
+  try {
+    await React.act(async () => root.render(React.createElement(GlobalEditableFieldsPanel, {
+      settings: { default_editable_fields: "title", upcoming_editable_fields: "chapters" },
+      onSaved() { saved++; }, onAccessRevoked() { assert.fail("503 is not an auth denial"); },
+    })));
+    const form = target.querySelector("form");
+    const submit = () => form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+    await React.act(async () => submit());
+    assert.equal(calls, 1);
+    assert.equal(saved, 0);
+    assert.match(target.querySelector('[role="alert"]').textContent, /結果を確認できません/);
+    assert.equal(form.querySelector('button[type="submit"]').disabled, true);
+    assert.equal(form.querySelectorAll("fieldset:disabled").length, 6);
+    await React.act(async () => submit());
+    assert.equal(calls, 1, "uncertain permission write is not automatically retried");
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    for (const name of names) {
+      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
+      else delete globalThis[name];
+    }
+  }
 });
