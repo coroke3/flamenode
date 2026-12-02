@@ -2185,6 +2185,22 @@ export async function prepareXIdSlotBindAuthorityWithAssertions(
  * freshness. The future execution host must enforce those gates.
  * At most three D1 read statements here, NOT whole-request S3 acceptance.
  */
+/** Capture the exact bounded Drizzle result vector without invoking an
+ * adapter-supplied iterator, getter or inherited index. SQL LIMIT is not
+ * a substitute for receipt admission at the staged host boundary.
+ */
+function captureXIdSlotBindReceiptRows<T>(receipt: unknown, maxRows: number): T[] | null {
+  if (!Array.isArray(receipt) || receipt.length > maxRows) return null;
+  const length = receipt.length;
+  const rows: T[] = [];
+  for (let i = 0; i < length; i++) {
+    const descriptor = Object.getOwnPropertyDescriptor(receipt, String(i));
+    if (!descriptor || !("value" in descriptor)) return null;
+    rows.push(descriptor.value as T);
+  }
+  return rows;
+}
+
 async function readXIdSlotBindAuthority(
   db: ServerCoreDb,
   request: XIdSlotBindAuthorityRequest,
@@ -2234,13 +2250,15 @@ async function readXIdSlotBindAuthority(
       kind: sql<string>`"receipt"."kind"`,
       identity_id: sql<string | null>`"receipt"."identity_id"`,
     }).from(sql`(${authorityQuery}) AS "receipt"`);
-    if (authorityRows.length > cap) {
+    if (Array.isArray(authorityRows) && authorityRows.length > cap) {
       return { kind: "deferred", reason: "authority_overflow" };
     }
+    const capturedAuthority = captureXIdSlotBindReceiptRows<(typeof authorityRows)[number]>(authorityRows, cap);
+    if (!capturedAuthority) throw new Error("invalid_slot_bind_authority_receipt");
     const approved: string[] = [];
     const pending: string[] = [];
     const authorityReceipt: [string, string][] = [];
-    for (const row of authorityRows) {
+    for (const row of capturedAuthority) {
       // Both SQL branches select non-NULL TEXT identity fields. Never
       // coerce a malformed receipt or silently drop it as empty authority.
       const { kind, identity_id: rawIdentity } = row;
@@ -2290,14 +2308,16 @@ async function readXIdSlotBindAuthority(
       approval_status: sql<string | null>`"receipt"."approval_status"`,
       lookup_id: sql<string>`"receipt"."lookup_id"`,
     }).from(sql`(${resolutionQuery}) AS "receipt"`);
-    if (resolutionRows.length > cap) {
+    if (Array.isArray(resolutionRows) && resolutionRows.length > cap) {
       return { kind: "deferred", reason: "resolution_overflow" };
     }
+    const capturedResolution = captureXIdSlotBindReceiptRows<(typeof resolutionRows)[number]>(resolutionRows, cap);
+    if (!capturedResolution) throw new Error("invalid_slot_bind_resolution_receipt");
     const aliasRows: Array<{ alias_x_id: string; target_x_user_id: string | null;
       target_approval_status: string | null; lookup_id: string }> = [];
     const directRows: Array<{ id: string; approval_status: string; lookup_id: string }> = [];
     const resolutionReceipt: [string, string, string | null, string | null, string][] = [];
-    for (const row of resolutionRows) {
+    for (const row of capturedResolution) {
       const { kind, identity_id, target_id, approval_status, lookup_id } = row;
       if (typeof lookup_id !== "string" || !candidateKeys.has(lookup_id)) {
         throw new Error("invalid_slot_bind_resolution_lookup");
@@ -2354,9 +2374,11 @@ async function readXIdSlotBindAuthority(
     if (!bindTargetXUserId) return { kind: "no_target" };
     const targets = await db.select({ id: xUsers.id, approval_status: xUsers.approval_status })
       .from(xUsers).where(eq(xUsers.id, bindTargetXUserId)).limit(1);
-    if (targets.length === 0) return { kind: "no_target" };
-    const [target] = targets;
-    if (targets.length !== 1 || !target || target.id !== bindTargetXUserId ||
+    const capturedTargets = captureXIdSlotBindReceiptRows<(typeof targets)[number]>(targets, 1);
+    if (!capturedTargets) throw new Error("invalid_slot_bind_target_receipt");
+    if (capturedTargets.length === 0) return { kind: "no_target" };
+    const [target] = capturedTargets;
+    if (!target || target.id !== bindTargetXUserId ||
         typeof target.approval_status !== "string") {
       throw new Error("invalid_slot_bind_target_receipt");
     }
@@ -2644,12 +2666,11 @@ export async function prepareXIdSlotBindCandidatePage(
     return { kind: "deferred", reason: "read_failed" };
   }
   try {
-    if (!Array.isArray(rows) || rows.length > XID_SLOT_BIND_PAGE_SIZE) {
-      return { kind: "deferred", reason: "invalid_receipt" };
-    }
-    const snapshots = snapshotXIdSlotBindRows(rows, input.requestedAuthUserId, authority);
+    const capturedRows = captureXIdSlotBindReceiptRows<(typeof slots.$inferSelect)>(rows, XID_SLOT_BIND_PAGE_SIZE);
+    if (!capturedRows) return { kind: "deferred", reason: "invalid_receipt" };
+    const snapshots = snapshotXIdSlotBindRows(capturedRows, input.requestedAuthUserId, authority);
     if (!snapshots) return { kind: "deferred", reason: "invalid_receipt" };
-    if (rows.length === 0) return { kind: "empty" };
+    if (capturedRows.length === 0) return { kind: "empty" };
     const { chunks, deferred } = planXIdSlotBindBatchBudget(
       groupXIdSlotBindChunks(snapshots, input.maxRowsPerChunk),
       {
@@ -3129,9 +3150,10 @@ export async function prepareXIdSlotBindGuardedCompletion(
   try {
     const rows = await db.select().from(xIdentityRequests)
       .where(eq(xIdentityRequests.id, requestId)).limit(1);
-    if (!Array.isArray(rows) || rows.length > 1) return { kind: "deferred", reason: "invalid_receipt" };
-    if (rows.length === 0) return { kind: "deferred", reason: "stale_request" };
-    current = snapshotXIdSlotBindCompletionRequest(rows[0]!);
+    const captured = captureXIdSlotBindReceiptRows<XIdLinkApprovalRequestRow>(rows, 1);
+    if (!captured) return { kind: "deferred", reason: "invalid_receipt" };
+    if (captured.length === 0) return { kind: "deferred", reason: "stale_request" };
+    current = snapshotXIdSlotBindCompletionRequest(captured[0]!);
     if (!current || current.id !== requestId) return { kind: "deferred", reason: "invalid_receipt" };
   } catch {
     return { kind: "deferred", reason: "read_failed" };
@@ -3160,10 +3182,19 @@ export async function prepareXIdSlotBindGuardedCompletion(
     } catch {
       return { kind: "deferred", reason: "read_failed" };
     }
-    if (!Array.isArray(candidates) || candidates.length > 1 ||
-        (candidates.length === 1 && (!candidates[0] || typeof candidates[0].id !== "string" ||
-          !candidates[0].id))) return { kind: "deferred", reason: "invalid_receipt" };
-    if (candidates.length !== 0) return { kind: "remaining" };
+    const capturedCandidates = captureXIdSlotBindReceiptRows<{ id: string }>(candidates, 1);
+    if (!capturedCandidates) return { kind: "deferred", reason: "invalid_receipt" };
+    if (capturedCandidates.length !== 0) {
+      const candidate = capturedCandidates[0];
+      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+        return { kind: "deferred", reason: "invalid_receipt" };
+      }
+      const id = Object.getOwnPropertyDescriptor(candidate, "id");
+      if (!id || !("value" in id) || typeof id.value !== "string" || !id.value) {
+        return { kind: "deferred", reason: "invalid_receipt" };
+      }
+      return { kind: "remaining" };
+    }
     const absence = db.run(assertCondition(sql`
       NOT EXISTS (SELECT 1 FROM ${slots} WHERE ${condition})
     `));
@@ -3252,11 +3283,10 @@ export async function prepareXIdSlotBindGuardedAttempt(
   try {
     const rows = await db.select().from(xIdentityRequests)
       .where(eq(xIdentityRequests.id, requestId)).limit(1);
-    if (!Array.isArray(rows) || rows.length > 1) return { kind: "deferred", reason: "invalid_receipt" };
-    if (rows.length === 0) return { kind: "deferred", reason: "stale_request" };
-    const descriptor = Object.getOwnPropertyDescriptor(rows, "0");
-    if (!descriptor || !("value" in descriptor)) return { kind: "deferred", reason: "invalid_receipt" };
-    current = snapshotXIdSlotBindCompletionRequest(descriptor.value);
+    const captured = captureXIdSlotBindReceiptRows<XIdLinkApprovalRequestRow>(rows, 1);
+    if (!captured) return { kind: "deferred", reason: "invalid_receipt" };
+    if (captured.length === 0) return { kind: "deferred", reason: "stale_request" };
+    current = snapshotXIdSlotBindCompletionRequest(captured[0]!);
     if (!current || current.id !== requestId) return { kind: "deferred", reason: "invalid_receipt" };
   } catch {
     return { kind: "deferred", reason: "read_failed" };

@@ -2519,3 +2519,99 @@ test("U05x-C2n staged guarded attempt uses complete request CAS, bounded token a
     assert.equal(batches, 0);
   } finally { sqlite.close(); }
 });
+
+test("SA-090 staged D1 vectors are bounded, dense own data before slot binding or completion", async () => {
+  const { prepareXIdSlotBindCandidatePage, prepareXIdSlotBindGuardedCompletion,
+    prepareXIdSlotBindGuardedAttempt, prepareXIdSlotBindAuthorityWithAssertions } =
+    await import("../src/xid/linkRequestReview.ts");
+  const requestRow = {
+    ...Object.fromEntries(Object.keys(getTableColumns(xIdentityRequests)).map(key => [key, null])),
+    id:"req", request_type:"existing_link", requested_by_auth_user_id:"applicant",
+    requested_x_id:"old", status:"approved", slot_bind_status:"pending",
+    slot_bind_attempt_count:2, slot_bind_updated_at:20, requested_at:1, updated_at:10,
+  };
+  const slot = {
+    ...Object.fromEntries(Object.keys(getTableColumns(slots)).map(key => [key, null])),
+    id:"s", event_id:"e", reserved_by_user_id:"applicant", status:"reserved",
+    reserved_x_id_snapshot:"old", version:1, updated_at:10,
+  };
+  const authority = { kind:"ready", submittedXUserId:"old", bindTargetXUserId:"canonical",
+    allowNullSnapshot:true };
+  const authorityRows = [{ kind:"approved", identity_id:"canonical" }];
+  const resolutionRows = [
+    {kind:"alias", identity_id:"old", target_id:"canonical", approval_status:"approved", lookup_id:"old"},
+    {kind:"direct", identity_id:"canonical", target_id:null, approval_status:"approved", lookup_id:"canonical"},
+  ];
+  const targetRows = [{id:"canonical", approval_status:"approved"}];
+  let reads = 0, runs = 0, getterCalls = 0;
+  function host(receipts) {
+    reads = 0; runs = 0;
+    return {
+      select() {
+        const chain = {
+          from() { return chain; }, where() { return chain; },
+          orderBy() { return chain; }, limit() { return chain; },
+          then(resolve, reject) {
+            return Promise.resolve(receipts[reads++]).then(resolve, reject);
+          },
+        };
+        return chain;
+      },
+      run(statement) { runs++; return { getSQL: () => statement }; },
+      update() { throw Error("must not plan marker update for malformed receipt"); },
+      batch() { throw Error("must not execute"); },
+    };
+  }
+  const pageInput = { requestedAuthUserId:"applicant", authority, maxRowsPerChunk:3,
+    actorXValidationQueryCount:0, callerQueryCountBeforePage:0, preMutationAssertionCount:3 };
+  const completionInput = { requestId:"req", expectedToken:{attemptCount:2,updatedAt:20},
+    actorUserId:"reviewer", actorXUserId:null, now:30, callerQueryCountBeforeRead:0 };
+  const invalid = value => {
+    const inherited = new Array(1);
+    Object.setPrototypeOf(inherited, Object.assign(Object.create(Array.prototype), {"0":value}));
+    const accessor = new Array(1);
+    Object.defineProperty(accessor,"0",{get(){getterCalls++; return value;}});
+    return [new Array(1), inherited, accessor, {length:0}, [value,value]];
+  };
+  const deferred = {kind:"deferred", reason:"invalid_receipt"};
+  for (const receipt of invalid(requestRow)) {
+    assert.deepEqual(await prepareXIdSlotBindGuardedAttempt(host([receipt]),completionInput),deferred);
+    assert.equal(reads,1); assert.equal(runs,0);
+    assert.deepEqual(await prepareXIdSlotBindGuardedCompletion(host([receipt]),completionInput),deferred);
+    assert.equal(reads,1); assert.equal(runs,0);
+  }
+  for (const receipt of invalid(slot).slice(0,4)) {
+    assert.deepEqual(await prepareXIdSlotBindCandidatePage(host([receipt]),pageInput),deferred);
+    assert.equal(reads,1); assert.equal(runs,0);
+  }
+  // Do not call an adapter's iterator, even if it would hide or add rows.
+  const visible = [slot];
+  visible[Symbol.iterator] = function* () { getterCalls++; yield {...slot,id:"forged"}; };
+  const page = await prepareXIdSlotBindCandidatePage(host([visible]),pageInput);
+  assert.equal(page.kind,"planned"); assert.deepEqual(page.chunks,[[slot]]); assert.equal(reads,1);
+  const authorityInputs = [authorityRows,resolutionRows,targetRows];
+  for (let at=0; at<authorityInputs.length; at++) {
+    for (const receipt of invalid(authorityInputs[at][0]).slice(0,4)) {
+      const receipts = [...authorityInputs]; receipts[at] = receipt;
+      const result = await prepareXIdSlotBindAuthorityWithAssertions(host(receipts),requestRow);
+      assert.deepEqual(result,{kind:"deferred",reason:"read_failed"});
+      assert.equal(reads,at+1); assert.equal(runs,0);
+    }
+  }
+  const absenceRows = [
+    ...invalid({id:"s"}), [Object.create({id:"s"})],
+    [Object.defineProperty({},"id",{get(){getterCalls++;return "s";}})],
+  ];
+  for (const receipt of absenceRows) {
+    assert.deepEqual(await prepareXIdSlotBindGuardedCompletion(host([
+      [requestRow],authorityRows,resolutionRows,targetRows,receipt,
+    ]),completionInput),deferred);
+    assert.equal(reads,5);
+    assert.equal(runs,3,"only authority and marker assertions may be planned");
+  }
+  assert.deepEqual(await prepareXIdSlotBindGuardedCompletion(host([
+    [requestRow],authorityRows,resolutionRows,targetRows,[{id:"s"}],
+  ]),completionInput),{kind:"remaining"});
+  assert.equal(reads,5); assert.equal(runs,3);
+  assert.equal(getterCalls,0);
+});
