@@ -6125,6 +6125,35 @@ test("MIG-0639: JSON receipt capacity rejects oversized campaigns before acquiri
 
 test("MIG-0639 / MIG-0626 U06: zero-match controls retain explicit bounded D1 receipts", () => {
   const headers = new Headers({ "content-type": "application/json", "cache-control": "private, no-store" });
+  const like = buildAdminLikeCountDriftScenario();
+  assert.deepEqual(Object.keys(like.kinds), WARM_KINDS);
+  const healthy = like.diagnosticControls.zero();
+  const normal = like.kinds.normal();
+  assert.equal(healthy.fixtureReceipt.kind, "zero");
+  assert.equal(healthy.fixtureReceipt.healthyVideos, 120);
+  assert.equal(healthy.fixtureReceipt.expectedDriftCount, 0);
+  assert.equal(healthy.expectLikeCountDrift.driftCount, 0);
+  assert.deepEqual(healthy.expectLikeCountDrift.samples, []);
+  assert.equal(healthy.fixtureReceipt.expectedD1Statements, 2);
+  assert.deepEqual(healthy.fixtureReceipt.expectedD1PerQueryRows, [1, 1]);
+  assert.equal(healthy.fixtureReceipt.expectedD1RowsReturned, 2);
+  assert.deepEqual(healthy.setup.slice(0, -1), normal.setup);
+  assert.deepEqual(healthy.setup.at(-1), {
+    sql: "UPDATE videos SET app_like_count = (SELECT COUNT(*) FROM video_interactions AS i WHERE i.video_id = videos.id AND i.interaction_type = 'like') WHERE id LIKE ?",
+    params: ["bench-mig0626-u06-%"],
+  });
+  const healthyBody = JSON.stringify({ status: "all", results: [{
+    id: "like_count_drift", label: "like_count 実数差分 (閾値 max(±5, ±5%))",
+    status: "ok", count: 0, samples: [],
+  }], error: null });
+  assert.equal(likeCountDriftResponseMismatch(healthy, healthyBody, headers, 2, [1, 1]), false);
+  for (const rows of [[1, 0], [1, 5], [1, 126, 126]]) {
+    assert.equal(likeCountDriftResponseMismatch(healthy, healthyBody, headers, rows.length, rows), true);
+  }
+  assert.equal(likeCountDriftResponseMismatch(healthy, healthyBody.replace('"count":0', '"count":1'), headers, 2, [1, 1]), true);
+  assert.equal(likeCountDriftResponseMismatch(healthy, healthyBody, new Headers({ "content-type": "application/json" }), 2, [1, 1]), true);
+  assert.equal(like.kinds.normal().fixtureReceipt.expectedDriftCount, 7);
+  assert.equal(like.kinds.limit().fixtureReceipt.expectedDriftCount, 14);
   for (const [scenario, field, mismatch, id, label, zeroSetupLength] of [
     [buildAdminNotificationFailedVolumeScenario(), "expectNotificationFailedVolume",
       notificationFailedVolumeResponseMismatch, "notification_failed_volume",

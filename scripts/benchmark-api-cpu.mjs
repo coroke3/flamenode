@@ -1495,6 +1495,28 @@ export function buildAdminLikeCountDriftScenario() {
     id: LIKE_COUNT_DRIFT_SCENARIO_ID,
     title: "GET " + LIKE_COUNT_DRIFT_ROUTE + " (X-keyed 120/500 healthy-video fixtures)",
     runtimeClass: "S2",
+    // Keep nonzero eligible X-keyed rows while removing drift. The bounded
+    // summary-only receipt must differ from CURRENT's full two-read vector.
+    // This control is local to the opt-in combined recorder preflight.
+    diagnosticControls: {
+      zero: () => {
+        const spec = makeValid(120, false, 7, "zero");
+        return {
+          ...spec,
+          setup: [...spec.setup, {
+            sql: "UPDATE videos SET app_like_count = (SELECT COUNT(*) FROM video_interactions AS i WHERE i.video_id = videos.id AND i.interaction_type = 'like') WHERE id LIKE ?",
+            params: [LIKE_COUNT_DRIFT_PREFIX + "-%"],
+          }],
+          expectLikeCountDrift: {
+            ...spec.expectLikeCountDrift, driftCount: 0, samples: [], expectedD1PerQueryRows: [1, 1],
+          },
+          fixtureReceipt: {
+            ...spec.fixtureReceipt, expectedDriftCount: 0,
+            expectedD1PerQueryRows: [1, 1], expectedD1RowsReturned: 2,
+          },
+        };
+      },
+    },
     kinds: {
       normal: () => makeValid(120, false, 7, "normal"),
       limit: () => makeValid(500, true, 14, "limit"),
