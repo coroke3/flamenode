@@ -13,7 +13,7 @@ process.env.TSX_TSCONFIG_PATH ??= fileURLToPath(new URL("../../../tsconfig.json"
 if (runTestWithTsx(import.meta.url)) {
   const { createHarness, setCookies, buildAuthConfig } = await loadAuthBaseline();
   const { buildUnmountedAuthConfig } = await import("../src/auth/authjs.ts");
-  const { createUnmountedAuthRoutes } = await import("../src/routes/auth.ts");
+  const { createUnmountedAuthRoutes, handleUnmountedAuthRequest } = await import("../src/routes/auth.ts");
   const { createUnmountedAuthCompleteRoutes } = await import("../src/routes/authComplete.ts");
 
   const origin = AUTH_BASELINE_ENV.AUTH_URL;
@@ -116,6 +116,89 @@ if (runTestWithTsx(import.meta.url)) {
     assert.equal(res.status, 503, "a provider outage cannot be represented as a logged-out 200 session");
     assert.match(res.headers.get("cache-control") ?? "", /no-store/i);
     assert.doesNotMatch(body, new RegExp(providerSentinel));
+  });
+
+  test("MIG-0804 U02: configuration error classification preserves known codes and original unknown errors", async () => {
+    const codes = ["AUTH_DATABASE_UNAVAILABLE", "AUTH_SECRET_MISSING",
+      "AUTH_DISCORD_CONFIG_MISSING", "AUTH_ORIGIN_INVALID", "AUTH_ORIGIN_MISMATCH"];
+    const privateSentinel = "SYNTHETIC_PRIVATE_AUTH_CONFIG_ACCESSOR";
+    const throwField = (object, field) => {
+      Object.defineProperty(object, field, { get() { throw new Error(privateSentinel); } });
+      return object;
+    };
+    const fixtures = [];
+    for (const code of codes) {
+      for (const nested of ["cause", "err"]) {
+        for (const bad of ["message", nested === "cause" ? "err" : "cause"]) {
+          fixtures.push({ known: true, label: code + "/" + nested + "/" + bad,
+            make: () => throwField({ [nested]: new Error(code) }, bad) });
+        }
+      }
+      fixtures.push({ known: true, label: code + "/message once", make: () => {
+        let reads = 0;
+        return { get message() { return ++reads === 1 ? code : "changed"; } };
+      } });
+      fixtures.push({ known: true, label: code + "/cause once", make: () => {
+        let reads = 0;
+        return { get cause() { return ++reads === 1 ? new Error(code) : undefined; } };
+      } });
+      for (const depth of [7, 8]) {
+        fixtures.push({ known: depth === 7, label: code + "/depth " + depth, make: () => {
+          let error = new Error(code);
+          for (let i = 0; i < depth; i++) error = { cause: error };
+          return error;
+        } });
+      }
+    }
+    for (const field of ["message", "cause", "err"]) {
+      fixtures.push({ known: false, label: "unknown/" + field, make: () =>
+        throwField(new Error("unclassified"), field) });
+      fixtures.push({ known: false, label: "proxy/" + field, make: () =>
+        new Proxy({}, { get(_target, key) {
+          if (key === field) throw new Error(privateSentinel);
+          return undefined;
+        } }) });
+    }
+    fixtures.push({ known: false, label: "cyclic unknown", make: () => {
+      const error = new Error("unclassified");
+      error.cause = error;
+      error.err = error;
+      return error;
+    } });
+    for (const route of [
+      { path: "/api/auth/session", method: "GET" },
+      { path: "/api/auth/csrf", method: "GET" },
+      { path: "/api/auth/signout", method: "POST" },
+    ]) {
+      for (const fixture of fixtures) {
+        const error = fixture.make();
+        let configReads = 0, databaseReads = 0;
+        const inputs = {
+          ...credentials(null),
+          get authOrigin() { configReads++; throw error; },
+          get d1() { databaseReads++; throw new Error(privateSentinel); },
+        };
+        const request = new Request(origin + route.path, { method: route.method,
+          headers: { cookie: BASELINE_COOKIES.sessionToken.name + "=" + SESSIONS.valid.sessionToken } });
+        const label = route.path + " " + fixture.label;
+        if (fixture.known) {
+          const response = await createUnmountedAuthRoutes(inputs).request(request);
+          assert.equal(response.status, 503, label);
+          assert.equal(response.headers.get("cache-control"), "no-store", label);
+          assert.deepEqual(response.headers.getSetCookie(), [], label);
+          assert.equal(await response.text(), '{"error":"auth_temporarily_unavailable"}', label);
+        } else {
+          // Inspect the actual handler's exception, before Hono's error handler.
+          let thrown = false, observed;
+          try { await handleUnmountedAuthRequest(request, inputs); }
+          catch (caught) { thrown = true; observed = caught; }
+          assert.equal(thrown, true, label);
+          assert.equal(observed === error, true, label + " original error identity");
+        }
+        assert.equal(configReads, 1, label);
+        assert.equal(databaseReads, 0, label);
+      }
+    }
   });
 
   function countD1Statements(d1) {

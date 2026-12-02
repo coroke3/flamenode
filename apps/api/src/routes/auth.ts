@@ -29,11 +29,17 @@ function isAuthConfigUnavailable(error: unknown): boolean {
     if (!current || typeof current !== "object" || seen.has(current)) continue;
     seen.add(current);
     const candidate = current as { message?: unknown; cause?: unknown; err?: unknown };
-    if (typeof candidate.message === "string" && AUTH_ROUTE_UNAVAILABLE_CODES.has(candidate.message)) {
-      return true;
+    // Error accessors may throw or change their value between reads. Inspect
+    // each field once, without masking a known code on another branch.
+    for (const key of ["message", "cause", "err"] as const) {
+      let value: unknown;
+      try { value = candidate[key]; } catch { continue; }
+      if (key === "message") {
+        if (typeof value === "string" && AUTH_ROUTE_UNAVAILABLE_CODES.has(value)) return true;
+      } else if (value !== undefined) {
+        queue.push(value);
+      }
     }
-    if (candidate.cause !== undefined) queue.push(candidate.cause);
-    if (candidate.err !== undefined) queue.push(candidate.err);
   }
   return false;
 }
