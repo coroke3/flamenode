@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   parseCronExpressions,
   checkQueueConsumerBudget,
+  checkQueueTopology,
   readWorkerConfigs,
 } from "./free-tier-worker-configs.mjs";
 import {
@@ -16,6 +17,7 @@ import {
 import {
   QUEUE_FREE_TIER_BUDGET,
   QUEUE_NAMES,
+  QUEUE_BINDING_NAMES,
 } from "../src/lib/queues/wakeBudget.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -49,7 +51,10 @@ assert.ok(
 
 const consumers = checkQueueConsumerBudget(workerConfigs, QUEUE_FREE_TIER_BUDGET.maxConcurrency, REPO_ROOT);
 
-const queueNameCount = Object.keys(QUEUE_NAMES).length;
+const topology = checkQueueTopology(workerConfigs, QUEUE_NAMES, QUEUE_BINDING_NAMES);
+const queueNameCount = topology.queues;
+assert.equal(Object.keys(QUEUE_NAMES).length, queueNameCount, "Canonical Queue inventory drift");
+assert.equal(consumers, topology.consumers, "Queue consumer inventory drift");
 const normalOperations = QUEUE_FREE_TIER_BUDGET.maxNormalOperationsPerDay;
 const reservedOperations = QUEUE_FREE_TIER_BUDGET.reservedOperationsPerDay;
 const normalMessages = QUEUE_FREE_TIER_BUDGET.maxNormalMessagesPerDay;
@@ -90,6 +95,7 @@ console.log(
       queue: {
         queues: queueNameCount,
         consumers,
+        producers: topology.producers,
         normalMessagesPerDay: normalMessages,
         normalOperationsPerDay: normalOperations,
         reservedOperationsPerDay: reservedOperations,

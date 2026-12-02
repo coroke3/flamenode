@@ -168,3 +168,52 @@ export function checkQueueConsumerBudget(configs, maxConcurrency, repoRoot) {
   }
   return consumers;
 }
+
+/** Source-only topology guard: the wake budget is meaningful only if the
+ * actual producer/consumer declarations use the canonical wake/DLQ pairs.
+ * Retirement of a pair requires an explicit update to this audited contract.
+ */
+export function checkQueueTopology(configs, queueNames, bindingNames) {
+  const pairs = ["notification", "staticRebuild", "youtubeSync"].map((kind) => ({
+    wake: queueNames[kind + "Wake"], dlq: queueNames[kind + "Dlq"],
+    binding: bindingNames[kind + "Wake"],
+  }));
+  const validName = (value) => typeof value === "string" && /^[a-zA-Z0-9_-]+$/.test(value);
+  assert.ok(pairs.every(({ wake, dlq, binding }) => [wake, dlq, binding].every(validName)), "Invalid canonical Queue topology");
+  assert.equal(new Set(pairs.flatMap(({ wake, dlq }) => [wake, dlq])).size, 6, "Canonical Queue names must be distinct");
+  assert.equal(new Set(pairs.map(({ binding }) => binding)).size, 3, "Canonical Queue bindings must be distinct");
+  const byWake = new Map(pairs.map((pair) => [pair.wake, pair]));
+  const byBinding = new Map(pairs.map((pair) => [pair.binding, pair]));
+  const consumers = new Set();
+  const produced = new Set();
+  let producerCount = 0;
+  function name(entries, key) {
+    const raw = entries.get(key)?.raw;
+    const match = typeof raw === "string" && /^(?:"([a-zA-Z0-9_-]+)"|'([a-zA-Z0-9_-]+)')$/.exec(raw);
+    if (!match) throw new Error("Missing or unsupported Queue " + key + " (budget audit)");
+    return match[1] ?? match[2];
+  }
+  for (const { text } of configs) {
+    const bindings = new Set();
+    for (const { name: table, entries } of readBudgetTables(text)) {
+      if (table === "queues.producers") {
+        const binding = name(entries, "binding");
+        const wake = name(entries, "queue");
+        assert.ok(byBinding.get(binding)?.wake === wake, "Queue producer binding/target mismatch (budget audit)");
+        assert.ok(!bindings.has(binding), "Duplicate Queue producer binding in Worker (budget audit)");
+        bindings.add(binding);
+        produced.add(wake);
+        producerCount += 1;
+      } else if (table === "queues.consumers") {
+        const wake = name(entries, "queue");
+        const dlq = name(entries, "dead_letter_queue");
+        assert.ok(byWake.get(wake)?.dlq === dlq, "Queue consumer wake/DLQ mismatch (budget audit)");
+        assert.ok(!consumers.has(wake), "Duplicate Queue consumer across templates (budget audit)");
+        consumers.add(wake);
+      }
+    }
+  }
+  assert.equal(consumers.size, pairs.length, "Missing canonical Queue consumer (budget audit)");
+  assert.equal(produced.size, pairs.length, "Missing canonical Queue producer (budget audit)");
+  return { producers: producerCount, consumers: consumers.size, queues: pairs.length * 2 };
+}

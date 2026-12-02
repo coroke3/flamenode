@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { parseCronExpressions, parseQueueConsumerBlocks, readWorkerConfigs, checkQueueConsumerBudget } from "./free-tier-worker-configs.mjs";
+import { parseCronExpressions, parseQueueConsumerBlocks, readWorkerConfigs, checkQueueConsumerBudget, checkQueueTopology } from "./free-tier-worker-configs.mjs";
 import { WORKER_TARGETS } from "./new-worker-dry-run.mjs";
 
 function withFixture(run) {
@@ -171,4 +171,67 @@ test("malformed Cron arrays and duplicate declarations fail closed", () => {
   assert.throws(() => parseCronExpressions('[triggers]\ncrons = []\n[triggers]\ncrons = []'), /Duplicate Wrangler table/);
   assert.throws(() => parseCronExpressions('[triggers]\nother = "x"'), /Unsupported Cron declaration/);
   assert.throws(() => parseCronExpressions('[[triggers]]\ncrons = []'), /table shape/);
+});
+
+const topologyNames = {
+  notificationWake: "notification-wake", notificationDlq: "notification-dlq",
+  staticRebuildWake: "static-wake", staticRebuildDlq: "static-dlq",
+  youtubeSyncWake: "youtube-wake", youtubeSyncDlq: "youtube-dlq",
+};
+const topologyBindings = {
+  notificationWake: "NOTIFICATION_WAKE_QUEUE", staticRebuildWake: "STATIC_REBUILD_WAKE_QUEUE",
+  youtubeSyncWake: "YOUTUBE_SYNC_WAKE_QUEUE",
+};
+const topologyKeys = Object.keys(topologyBindings);
+const producer = (key) => ['[[queues.producers]]', 'binding = "' + topologyBindings[key] + '"', 'queue = "' + topologyNames[key] + '"'].join("\n");
+const consumer = (key) => boundedConsumer.replace('queue = "q"', 'queue = "' + topologyNames[key] + '"').replace('dead_letter_queue = "q-dlq"', 'dead_letter_queue = "' + topologyNames[key.replace(/Wake$/, "Dlq")] + '"');
+const topologyFixture = () => [
+  { filePath: "root.toml", text: topologyKeys.map(producer).join("\n") },
+  ...topologyKeys.map((key) => ({ filePath: key + ".toml", text: producer(key) + "\n" + consumer(key) })),
+];
+const verifyTopology = (configs) => checkQueueTopology(configs, topologyNames, topologyBindings);
+
+test("Queue topology accepts canonical wake/DLQ pairs and multiple producer Workers", () => {
+  const configs = topologyFixture();
+  assert.deepEqual(verifyTopology(configs), { producers: 6, consumers: 3, queues: 6 });
+  assert.equal(checkQueueConsumerBudget(configs, 1, "."), 3);
+  configs[0].text += '\n[vars]\nqueue = "unrelated"';
+  assert.deepEqual(verifyTopology(configs), { producers: 6, consumers: 3, queues: 6 });
+});
+
+test("Queue topology rejects undeclared targets, swapped pairs and invalid names", () => {
+  const cases = [
+    [0, 'queue = "notification-wake"', 'queue = "unknown-wake"', /producer binding\/target mismatch/],
+    [0, 'queue = "notification-wake"', 'queue = "static-wake"', /producer binding\/target mismatch/],
+    [0, 'queue = "notification-wake"', 'queue = "notification-dlq"', /producer binding\/target mismatch/],
+    [0, 'binding = "NOTIFICATION_WAKE_QUEUE"', 'binding = "UNKNOWN_QUEUE"', /producer binding\/target mismatch/],
+    [1, 'dead_letter_queue = "notification-dlq"', 'dead_letter_queue = "notification-wake"', /consumer wake\/DLQ mismatch/],
+    [1, 'dead_letter_queue = "notification-dlq"', 'dead_letter_queue = "static-dlq"', /consumer wake\/DLQ mismatch/],
+    [1, 'dead_letter_queue = "notification-dlq"', 'dead_letter_queue = "unknown-dlq"', /consumer wake\/DLQ mismatch/],
+    [1, 'dead_letter_queue = "notification-dlq"', 'dead_letter_queue = " "', /unsupported Queue dead_letter_queue/],
+    [1, 'dead_letter_queue = "notification-dlq"', '', /unsupported Queue dead_letter_queue/],
+  ];
+  for (const [index, before, after, error] of cases) {
+    const configs = topologyFixture();
+    assert.ok(configs[index].text.includes(before));
+    configs[index].text = configs[index].text.replace(before, after);
+    assert.throws(() => verifyTopology(configs), error);
+  }
+});
+
+test("Queue topology rejects duplicate consumers, bindings and missing routes", () => {
+  const duplicateConsumer = topologyFixture();
+  duplicateConsumer.push({filePath: "duplicate.toml", text: consumer("notificationWake")});
+  assert.throws(() => verifyTopology(duplicateConsumer), /Duplicate Queue consumer/);
+  const duplicateProducer = topologyFixture();
+  duplicateProducer[0].text += "\n" + producer("notificationWake");
+  assert.throws(() => verifyTopology(duplicateProducer), /Duplicate Queue producer binding/);
+  const missingConsumer = topologyFixture();
+  missingConsumer[1].text = producer("notificationWake");
+  assert.throws(() => verifyTopology(missingConsumer), /Missing canonical Queue consumer/);
+  const missingProducer = topologyFixture();
+  missingProducer[0].text = topologyKeys.filter((key) => key !== "notificationWake").map(producer).join("\n");
+  missingProducer[1].text = consumer("notificationWake");
+  assert.throws(() => verifyTopology(missingProducer), /Missing canonical Queue producer/);
+  assert.throws(() => checkQueueTopology(topologyFixture(), {...topologyNames, notificationDlq: topologyNames.staticRebuildDlq}, topologyBindings), /Canonical Queue names must be distinct/);
 });
