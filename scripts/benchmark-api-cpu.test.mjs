@@ -4091,26 +4091,36 @@ async function migratedDb() {
 const run = (db, steps) => { for (const step of steps) db.prepare(step.sql).run(...step.params); };
 const count = (db, sql, ...p) => db.prepare(sql).get(...p).n;
 
+// Independent fixture-only read counts, deliberately not an HTTP/D1 receipt.
+// Run against the shared seed before any other benchmark scenarios populate it.
+function currentCombinedFixtureDiagnosticRows(db, scenarioId) {
+  if (scenarioId === LIKE_COUNT_DRIFT_SCENARIO_ID) {
+    return [
+      db.prepare("SELECT id, app_like_count FROM videos WHERE app_like_count >= 1").all().length,
+      db.prepare("SELECT video_id, COUNT(*) FROM video_interactions WHERE interaction_type = 'like' GROUP BY video_id").all().length,
+    ];
+  }
+  if (scenarioId === NOTIFICATION_FAILED_VOLUME_SCENARIO_ID) {
+    return [
+      db.prepare("SELECT COUNT(*) FROM notification_outbox WHERE status = 'failed'").all().length,
+      db.prepare("SELECT id, type FROM notification_outbox WHERE status = 'failed' ORDER BY created_at DESC LIMIT 10").all().length,
+    ];
+  }
+  if (scenarioId === RESERVATION_GROUP_USER_MIX_SCENARIO_ID) {
+    return [db.prepare(`SELECT reservation_group_id FROM slots
+      WHERE reservation_group_id IS NOT NULL GROUP BY reservation_group_id
+      HAVING COUNT(DISTINCT reserved_by_user_id) > 1 OR COUNT(DISTINCT x_user_id) > 1`).all().length];
+  }
+  throw new Error("unknown combined health fixture");
+}
+
 test("MIG-0639: boundary fixture SQL executes on the migrated D1 schema and seeds exact row counts", async () => {
   const db = await migratedDb();
   try {
     run(db, SEED("t"));
-    const scenarios = Object.fromEntries(buildScenarios({ adminToken: "t" }).map((x) => [x.id, x]));
-    for (const id of ["RH-020", "RH-021", "RH-022"]) run(db, scenarios[id].kinds.limit(0, "sqlite").setup);
-    assert.equal(count(db, "SELECT COUNT(*) AS n FROM slots WHERE event_id = ?", "live-slots-sqlite-0"), 6000);
-    assert.equal(count(db, "SELECT COUNT(*) AS n FROM slots WHERE event_id = ?", "live-summary-sqlite-0"), 6000);
-    assert.equal(count(db, "SELECT COUNT(*) AS n FROM videos WHERE id LIKE 'live-submissions-sqlite-0-v-%'"), 50);
-    assert.equal(count(db, "SELECT COUNT(*) AS n FROM video_events WHERE event_id = ?", "live-submissions-sqlite-0"), 50);
-    assert.equal(count(db, "SELECT COUNT(*) AS n FROM videos WHERE id LIKE 'live-submissions-sqlite-0-v-%' AND visibility_status = 'public'"), 50);
-    // spreadsheet max page / export fixtures
-    run(db, scenarios["RH-007"].kinds.limit(0, "x").setup);
-    assert.equal(count(db, "SELECT COUNT(*) AS n FROM events WHERE id LIKE 'sp-%'"), 120);
-    run(db, scenarios["RH-007"].kinds.limit(1, "y").setup);
-    assert.equal(count(db, "SELECT COUNT(*) AS n FROM events WHERE id LIKE 'sp-%'"), 120, "spreadsheet rows are idempotent (no table growth per sample)");
-
-    // Exercise the opt-in combined preflight's zero controls on this already
-    // migrated database. These are seed/independent count assertions, not
-    // execution of the unmounted #505 routes or CPU acceptance.
+    // Exercise combined preflight fixtures on the migrated shared seed before
+    // other scenarios populate the tables. Independent SQLite row counts,
+    // not execution of the unmounted #505 routes or CPU acceptance.
     const like = buildAdminLikeCountDriftScenario();
     const notification = buildAdminNotificationFailedVolumeScenario();
     const group = buildAdminReservationGroupUserMixScenario();
@@ -4132,6 +4142,8 @@ test("MIG-0639: boundary fixture SQL executes on the migrated D1 schema and seed
       }],
       [notification, "expectedFailedCount", [19, 500, 0, 19], (_spec, expected) => {
         assert.equal(count(db, "SELECT COUNT(*) AS n FROM notification_outbox WHERE id LIKE 'bench-u06-failed-volume-%' AND status = 'failed'"), expected);
+        assert.equal(count(db, "SELECT COUNT(*) AS n FROM notification_outbox WHERE status = 'failed'"), expected,
+          "a capped CURRENT sample vector alone cannot detect unrelated failed notifications");
         assert.equal(count(db, "SELECT COUNT(*) AS n FROM notification_outbox WHERE id LIKE 'bench-u06-failed-volume-%' AND status = 'sent'"), 5);
       }],
       [group, "expectedMixedGroupCount", [19, 500, 0, 19], (_spec, expected) => {
@@ -4152,10 +4164,31 @@ test("MIG-0639: boundary fixture SQL executes on the migrated D1 schema and seed
         run(db, spec.setup);
         assert.equal(spec.fixtureReceipt[field], counts[i]);
         verify(spec, counts[i]);
+        const diagnosticRows = currentCombinedFixtureDiagnosticRows(db, scenario.id);
+        // The session prefix is the separately expected route count, not an
+        // observed auth request. Only the diagnostic SELECTs above are native.
+        const rows = [1, ...diagnosticRows];
+        assert.equal(currentCombinedHealthReceiptMismatch(scenario.id, spec.fixtureReceipt.kind, {
+          d1: rows.length, d1PerQueryRows: rows, d1RowsReturned: rows.reduce((sum, n) => sum + n, 0),
+        }), false, scenario.id + "/" + spec.fixtureReceipt.kind + " fixture-only diagnostic row counts");
         assert.deepEqual(db.prepare("SELECT app_like_count FROM videos WHERE id = 'bench-vid'").get(), unrelatedVideo);
         assert.equal(count(db, "SELECT COUNT(*) AS n FROM slots WHERE id = 'bench-slot'"), 1);
       }
     }
+    assert.throws(() => currentCombinedFixtureDiagnosticRows(db, "unknown"), /unknown combined health fixture/);
+
+    const scenarios = Object.fromEntries(buildScenarios({ adminToken: "t" }).map((x) => [x.id, x]));
+    for (const id of ["RH-020", "RH-021", "RH-022"]) run(db, scenarios[id].kinds.limit(0, "sqlite").setup);
+    assert.equal(count(db, "SELECT COUNT(*) AS n FROM slots WHERE event_id = ?", "live-slots-sqlite-0"), 6000);
+    assert.equal(count(db, "SELECT COUNT(*) AS n FROM slots WHERE event_id = ?", "live-summary-sqlite-0"), 6000);
+    assert.equal(count(db, "SELECT COUNT(*) AS n FROM videos WHERE id LIKE 'live-submissions-sqlite-0-v-%'"), 50);
+    assert.equal(count(db, "SELECT COUNT(*) AS n FROM video_events WHERE event_id = ?", "live-submissions-sqlite-0"), 50);
+    assert.equal(count(db, "SELECT COUNT(*) AS n FROM videos WHERE id LIKE 'live-submissions-sqlite-0-v-%' AND visibility_status = 'public'"), 50);
+    // spreadsheet max page / export fixtures
+    run(db, scenarios["RH-007"].kinds.limit(0, "x").setup);
+    assert.equal(count(db, "SELECT COUNT(*) AS n FROM events WHERE id LIKE 'sp-%'"), 120);
+    run(db, scenarios["RH-007"].kinds.limit(1, "y").setup);
+    assert.equal(count(db, "SELECT COUNT(*) AS n FROM events WHERE id LIKE 'sp-%'"), 120, "spreadsheet rows are idempotent (no table growth per sample)");
   } finally {
     db.close();
   }
