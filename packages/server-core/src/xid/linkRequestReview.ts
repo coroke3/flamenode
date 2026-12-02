@@ -1,16 +1,19 @@
-import { and, asc, eq, getTableColumns, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, getTableColumns, inArray, isNotNull, isNull, ne, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { alias } from "drizzle-orm/sqlite-core";
 import type { BatchItem } from "drizzle-orm/batch";
-import { eventStaff, notificationOutbox, slots, users, xIdentityRequests, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
+import { eventStaff, notificationOutbox, slots, users, xIdentityRequests, xUserAccountLinks, xUserAliases, xUsers } from "@flamenode/db/schema";
 import { resolveStaffPermissionKeys } from "@flamenode/domain/auth/permissions/resolver";
 import type { SessionUserLike } from "@flamenode/domain/video";
 import { resolveXIdLinkRequestAuthorization, type XAuthorizationEvidence } from "../auth/ownership.ts";
 import {
   buildXIdentityDecisionFields,
+  decideCanonicalXUserResolution,
   isRetryableXIdMutationError,
   normalizeXId,
   processedXIdRequestMessage,
   validateXIdentityRequestShape,
 } from "@flamenode/domain/xid";
+import { canAutoBindUnassignedReservation } from "@flamenode/domain/slots/reservationBind";
 import type { ServerCoreDb } from "../db.ts";
 import { formatOpsActorSection, overlayNotificationActorActiveX, type NotificationActor } from "../notifications/actor.ts";
 import { escapeDiscordMention, type DiscordBlock } from "../notifications/discordText.ts";
@@ -2034,6 +2037,105 @@ export async function completeXIdSlotBind(
 }
 
 /** CURRENT page cap: the caller owns the separate per-request page/batch budget. */
+/** Staged SA-090 authority preparation. An overflow receipt is never
+ * authority to bind or complete a marker. No CURRENT change. */
+export const XID_SLOT_BIND_AUTHORITY_MAX_ROWS = 80;
+const SLOT_BIND_AUTHORITY_REQUEST_TYPES = ["new_link", "existing_link", "alias"] as const;
+type XIdSlotBindAuthority =
+  | { kind: "ready"; submittedXUserId: string; bindTargetXUserId: string; allowNullSnapshot: boolean }
+  | { kind: "no_target" }
+  | { kind: "deferred"; reason: "stale_request" | "authority_overflow" | "resolution_overflow" | "read_failed" };
+
+/**
+ * Read-only candidate for an already authorized, freshly read approved
+ * request. Bounds the two authority lists and both canonical result sets;
+ * checks an exact approved target row separately, like CURRENT. Overflow
+ * and provider failure are deferred, never equivalent to no target.
+ * Neither ready nor no_target proves transaction-time identity/marker
+ * freshness. The future execution host must enforce those gates.
+ * At most five SELECTs here, NOT whole-request S3 acceptance.
+ */
+export async function prepareXIdSlotBindAuthority(
+  db: ServerCoreDb,
+  request: Pick<XIdLinkApprovalRequestRow, "status" | "slot_bind_status" |
+    "request_type" | "requested_x_id" | "target_x_user_id" | "requested_by_auth_user_id">,
+): Promise<XIdSlotBindAuthority> {
+  if (request.status !== "approved" || request.slot_bind_status !== "pending" ||
+      !request.requested_by_auth_user_id) return { kind: "deferred", reason: "stale_request" };
+  const submittedXUserId = normalizeXId(request.requested_x_id);
+  if (!submittedXUserId ||
+      !(SLOT_BIND_AUTHORITY_REQUEST_TYPES as readonly string[]).includes(request.request_type)) {
+    return { kind: "no_target" };
+  }
+  const targetCandidate = request.request_type === "alias"
+    ? normalizeXId(request.target_x_user_id) : submittedXUserId;
+  if (!targetCandidate) return { kind: "no_target" };
+
+  const cap = XID_SLOT_BIND_AUTHORITY_MAX_ROWS;
+  try {
+    const [approvedRows, pendingRows] = await Promise.all([
+      db.select({ x_user_id: xUsers.id })
+        .from(xUserAccountLinks)
+        .innerJoin(xUsers, eq(xUsers.id, xUserAccountLinks.x_user_id))
+        .where(and(eq(xUserAccountLinks.auth_user_id, request.requested_by_auth_user_id),
+          eq(xUsers.approval_status, "approved"))!).limit(cap + 1),
+      db.select({ requested_x_id: xIdentityRequests.requested_x_id })
+        .from(xIdentityRequests)
+        .where(and(eq(xIdentityRequests.requested_by_auth_user_id, request.requested_by_auth_user_id),
+          eq(xIdentityRequests.status, "pending"),
+          inArray(xIdentityRequests.request_type, [...SLOT_BIND_AUTHORITY_REQUEST_TYPES]),
+          isNotNull(xIdentityRequests.requested_x_id))!).limit(cap + 1),
+    ]);
+    if (approvedRows.length + pendingRows.length > cap) {
+      return { kind: "deferred", reason: "authority_overflow" };
+    }
+    const approved = approvedRows.map(row => normalizeXId(row.x_user_id)).filter(Boolean);
+    const pending = pendingRows.map(row => normalizeXId(row.requested_x_id)).filter(Boolean);
+    const candidates = [...new Set([targetCandidate, ...approved, ...pending])];
+    if (candidates.length > cap) return { kind: "deferred", reason: "authority_overflow" };
+    // Same SQL normalization and domain collision policy as requestIdentity.
+    // LIMIT cap+1 detects overflow, never chooses an arbitrary identity.
+    const normalized = (column: SQLWrapper) => sql`lower(trim(ltrim(trim(${column}), '@')))`;
+    const whereCandidates = (column: SQLWrapper) => sql`${normalized(column)} IN (${sql.join(
+      candidates.map(candidate => sql`${candidate}`), sql`, `,
+    )})`;
+    const aliasTarget = alias(xUsers, "slot_bind_alias_target");
+    const [aliasRows, directRows] = await Promise.all([
+      db.select({
+        alias_x_id: xUserAliases.alias_x_id,
+        target_x_user_id: aliasTarget.id,
+        target_approval_status: aliasTarget.approval_status,
+      }).from(xUserAliases)
+        .leftJoin(aliasTarget, sql`${normalized(aliasTarget.id)} = ${normalized(xUserAliases.x_user_id)}`)
+        .where(whereCandidates(xUserAliases.alias_x_id)).limit(cap + 1),
+      db.select({ id: xUsers.id, approval_status: xUsers.approval_status })
+        .from(xUsers).where(whereCandidates(xUsers.id)).limit(cap + 1),
+    ]);
+    if (aliasRows.length + directRows.length > cap) {
+      return { kind: "deferred", reason: "resolution_overflow" };
+    }
+    const resolve = (candidate: string) => decideCanonicalXUserResolution({
+      candidate, aliases: aliasRows, directRows,
+    }).value;
+    const bindTargetXUserId = resolve(targetCandidate);
+    if (!bindTargetXUserId) return { kind: "no_target" };
+    const [target] = await db.select({ approval_status: xUsers.approval_status })
+      .from(xUsers).where(eq(xUsers.id, bindTargetXUserId)).limit(1);
+    if (target?.approval_status !== "approved") return { kind: "no_target" };
+    // CURRENT keeps unresolved submitted identities as distinct authority.
+    return {
+      kind: "ready", submittedXUserId, bindTargetXUserId,
+      allowNullSnapshot: canAutoBindUnassignedReservation({
+        bindTargetXId: bindTargetXUserId,
+        approvedXIds: approved.map(id => resolve(id) ?? id),
+        pendingXIds: pending.map(id => resolve(id) ?? id),
+      }),
+    };
+  } catch {
+    return { kind: "deferred", reason: "read_failed" };
+  }
+}
+
 export const XID_SLOT_BIND_PAGE_SIZE = 30;
 
 /**

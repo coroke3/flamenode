@@ -1704,3 +1704,85 @@ test("U05x-C2c SA-090 shared candidate read retains CURRENT exact SQL, row cap, 
     assert.deepEqual(sqlite.prepare("SELECT * FROM slots ORDER BY id").all(),before);
   } finally { sqlite.close(); }
 });
+
+test("U05x-C2d staged authority reads exact canonical identities and defers incomplete receipts", async () => {
+  const { prepareXIdSlotBindAuthority, XID_SLOT_BIND_AUTHORITY_MAX_ROWS: cap } =
+    await import("../src/xid/linkRequestReview.ts");
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec("CREATE TABLE x_users (id TEXT PRIMARY KEY, approval_status TEXT);" +
+      "CREATE TABLE x_user_account_links (auth_user_id TEXT, x_user_id TEXT);" +
+      "CREATE TABLE x_identity_requests (requested_by_auth_user_id TEXT, requested_x_id TEXT, status TEXT, request_type TEXT);" +
+      "CREATE TABLE x_user_aliases (alias_x_id TEXT, x_user_id TEXT);" +
+      "INSERT INTO x_users VALUES ('canonical','approved'),('other','approved'),('pending','pending'),('imported','imported'),('old','rejected');" +
+      "INSERT INTO x_user_account_links VALUES ('applicant','canonical'),('applicant','pending'),('other-user','other');" +
+      "INSERT INTO x_user_aliases VALUES ('old','canonical'),('alias1','canonical');" +
+      "INSERT INTO x_identity_requests VALUES ('applicant',' @OLD ','pending','alias'),('other-user','other','pending','new_link'),('applicant','other','rejected','new_link'),('applicant','other','pending','merge'),('applicant',NULL,'pending','new_link');");
+    let reads = 0, maxBinds = 0, failureAt = 0;
+    const queries = [];
+    const prepared = (sql, params = []) => ({
+      bind: (...values) => prepared(sql, values),
+      async raw() {
+        reads++;
+        maxBinds = Math.max(maxBinds, params.length);
+        queries.push({ sql, params });
+        if (reads === failureAt) throw Error("PRIVATE_PROVIDER_ERROR");
+        const stmt = sqlite.prepare(sql);
+        stmt.setReturnArrays(true);
+        return stmt.all(...params);
+      },
+    });
+    const d1 = { prepare: sql => prepared(sql), batch() { throw Error("read only"); } };
+    const request = { status:"approved", slot_bind_status:"pending", request_type:"existing_link",
+      requested_x_id:" @OLD ", target_x_user_id:null, requested_by_auth_user_id:"applicant" };
+    const read = async (patch = {}, fail = 0) => {
+      reads = 0; maxBinds = 0; queries.length = 0; failureAt = fail;
+      return prepareXIdSlotBindAuthority(drizzle(d1), { ...request, ...patch });
+    };
+    const ready = allowNullSnapshot => ({
+      kind:"ready", submittedXUserId:"old", bindTargetXUserId:"canonical", allowNullSnapshot,
+    });
+    assert.equal(cap,80);
+    assert.deepEqual(await read(),ready(true));
+    assert.equal(reads,5);
+    assert.ok(maxBinds <= 81);
+    assert.ok(queries.slice(0,4).every(q => /limit \?/i.test(q.sql) && q.params.at(-1) === cap+1));
+    assert.equal(queries[4].params.at(-1),1);
+    assert.deepEqual(await read({request_type:"alias",requested_x_id:"alias2",target_x_user_id:" @OLD "}),
+      {...ready(true),submittedXUserId:"alias2"});
+    for (const id of ["missing","pending","imported"]) {
+      assert.deepEqual(await read({requested_x_id:id}),{kind:"no_target"});
+      assert.ok(reads <= 5);
+    }
+    for (const patch of [{status:"pending"},{slot_bind_status:"complete"},{requested_by_auth_user_id:""}]) {
+      assert.deepEqual(await read(patch),{kind:"deferred",reason:"stale_request"});
+      assert.equal(reads,0);
+    }
+    assert.deepEqual(await read({request_type:"merge"}),{kind:"no_target"});
+    assert.equal(reads,0);
+    sqlite.exec("INSERT INTO x_identity_requests VALUES ('applicant','unknown','pending','existing_link')");
+    assert.deepEqual(await read(),ready(false));
+    sqlite.exec("DELETE FROM x_identity_requests WHERE requested_x_id='unknown'");
+    sqlite.exec("INSERT INTO x_user_account_links VALUES ('applicant','other')");
+    assert.deepEqual(await read(),ready(false));
+    sqlite.exec("DELETE FROM x_user_account_links WHERE auth_user_id='applicant' AND x_user_id='other'");
+    sqlite.exec("INSERT INTO x_user_aliases VALUES (' OLD ','other')");
+    assert.deepEqual(await read(),{kind:"no_target"});
+    sqlite.exec("DELETE FROM x_user_aliases WHERE alias_x_id=' OLD '");
+    for (let i=1;i<=5;i++) assert.deepEqual(await read({},i),{kind:"deferred",reason:"read_failed"});
+    const insertPending = sqlite.prepare("INSERT INTO x_identity_requests VALUES ('applicant',?,'pending','new_link')");
+    for(let i=0;i<cap;i++) insertPending.run("old");
+    assert.deepEqual(await read(),{kind:"deferred",reason:"authority_overflow"});
+    assert.equal(reads,2);
+    sqlite.exec("DELETE FROM x_identity_requests WHERE requested_x_id='old'");
+    const insertAlias = sqlite.prepare("INSERT INTO x_user_aliases VALUES ('old','canonical')");
+    for(let i=0;i<cap;i++) insertAlias.run();
+    assert.deepEqual(await read(),{kind:"deferred",reason:"resolution_overflow"});
+    assert.equal(reads,4);
+    sqlite.exec("DELETE FROM x_user_aliases WHERE alias_x_id='old'");
+    sqlite.exec("INSERT INTO x_user_aliases VALUES ('old','canonical')");
+    assert.deepEqual(await read(),ready(true));
+    assert.equal(reads,5);
+    assert.equal(sqlite.prepare("SELECT count(*) AS n FROM x_identity_requests").get().n,5);
+  } finally { sqlite.close(); }
+});
