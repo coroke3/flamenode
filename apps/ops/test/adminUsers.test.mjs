@@ -45,6 +45,43 @@ test("MIG-0731 U01: q/status/view/page are encoded and pagination preserves CURR
     "/admin/users?view=discord&q=A%26B&status=banned&page=3");
 });
 
+test("MIG-0731 U04: shared CURRENT pagination preserves filters and recovers out-of-range pages", () => {
+  const render = (view, page, total, status = "banned") => {
+    const q = "A&B";
+    const params = new URLSearchParams({ view, q, status, page: String(page) });
+    const data = { ...fixture, view, q, status: view === "discord" ? status : "",
+      paging: { page, pageSize: 50, total }, users: [], xUsers: [] };
+    return renderToStaticMarkup(React.createElement(MemoryRouter, {
+      initialEntries: ["/admin/users?" + params],
+    }, React.createElement(UserListContent, { data, onSaved() {}, onAccessRevoked() {} })));
+  };
+  const middle = render("discord", 5, 501);
+  const nav = middle.split('<nav aria-label="ページ送り"')[1].split("</nav>")[0];
+  assert.match(nav, /201〜250 \/ 全 501 件/);
+  assert.match(nav, /5 \/ 11 ページ/);
+  assert.match(nav, /aria-current="page"/);
+  assert.match(nav, /aria-label="前のページ"/);
+  assert.match(nav, /aria-label="次のページ"/);
+  assert.match(nav, /…/);
+  for (const page of [1, 3, 4, 5, 6, 7, 11]) {
+    assert.ok(nav.includes('href="/admin/users?view=discord&amp;q=A%26B&amp;status=banned&amp;page=' + page + '"'));
+  }
+  const xid = render("xid", 1, 51).split('<nav aria-label="ページ送り"')[1].split("</nav>")[0];
+  assert.match(xid, /aria-disabled="true"/);
+  assert.ok(xid.includes('href="/admin/users?view=xid&amp;q=A%26B&amp;page=2"'));
+  assert.doesNotMatch(xid, /status=/);
+  for (const total of [0, 1, 50]) assert.doesNotMatch(render("discord", 1, total), /aria-label="ページ送り"/);
+  const empty = render("discord", 99, 0);
+  assert.match(empty, /指定のページには表示できるデータがありません/);
+  assert.ok(empty.includes('href="/admin/users?view=discord&amp;q=A%26B&amp;status=banned&amp;page=1"'));
+  assert.match(empty, /最初のページへ/);
+  const pastEnd = render("discord", 9999999999, 101);
+  assert.match(pastEnd, /最後のページへ/);
+  assert.ok(pastEnd.includes('href="/admin/users?view=discord&amp;q=A%26B&amp;status=banned&amp;page=3"'));
+  assert.doesNotMatch(pastEnd, /aria-current="page"|998/);
+  assert.doesNotMatch(render("permissions", 1, 0), /aria-label="ページ送り"/);
+});
+
 test("MIG-0731 U01: GET validates untrusted response and rejects malformed/denied results", async () => {
   const seen = [];
   const api = createAdminUsersApi(async (url, init) => {

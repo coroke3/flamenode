@@ -9,6 +9,8 @@ import { GlobalEditableFieldsPanel } from "./GlobalEditableFieldsPanel.js";
 import { ManageXIcon } from "../../components/shared/ManageXIcon.js";
 import { UserAvatar } from "../../components/shared/UserAvatar.js";
 import { FnTable } from "../../components/shared/FnTable.js";
+import { Pagination } from "../../components/shared/Pagination.js";
+import { OpsLink } from "../../components/shared/OpsLink.js";
 
 const api = createAdminUsersApi();
 const statusOptions = [
@@ -173,11 +175,19 @@ export function UserListContent({ data, onSaved, onAccessRevoked }: {
             {q || status ? <a className="fn-btn fn-btn-ghost" href={"/admin/users?view=" + view}>解除</a> : null}
           </form>
           {view === "xid" ? <XIdRows rows={data.xUsers} /> : <DiscordRows rows={data.users} />}
-          <nav aria-label="ページ切替" style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 16 }}>
-            {page > 1 ? <a href={usersPageHref({ view, q, status }, page - 1)}>前へ</a> : null}
-            <span>{page} / {totalPages} ページ（{data.paging.total}件）</span>
-            {page < totalPages ? <a href={usersPageHref({ view, q, status }, page + 1)}>次へ</a> : null}
-          </nav>
+          {page > totalPages ? (
+            <nav aria-label="ページ送り" className="fn-muted fn-text-sm">
+              <p>指定のページには表示できるデータがありません。（全 {data.paging.total} 件）</p>
+              <OpsLink href={usersPageHref({ view, q, status }, totalPages)}
+                className="fn-btn fn-btn-ghost fn-btn-sm" prefetch={false}>
+                {totalPages === 1 ? "最初のページへ" : "最後のページへ"}
+              </OpsLink>
+            </nav>
+          ) : (
+            <Pagination currentPage={page} totalPages={totalPages}
+              total={data.paging.total} pageSize={data.paging.pageSize} unitLabel="件"
+              buildHref={(nextPage) => usersPageHref({ view, q, status }, nextPage)} />
+          )}
         </>
       )}
     </div>
