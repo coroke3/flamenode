@@ -1698,6 +1698,8 @@ if (runUnderRootTsx(import.meta.url)) {
         "the composed diff CTE carries only its join identity and bounded hex pair");
       assert.doesNotMatch(sql, /actor_snapshot_json,\s*reason,\s*context|restore_unavailable_message,\s*payload_size_bytes/,
         "the diff intermediate must not materialize unrelated verbose audit columns");
+      assert.match(sql, /diff_sized AS MATERIALIZED \([\s\S]*?FROM metadata_prefix s CROSS JOIN audit_logs a ON a\.rowid = s\.rid/,
+        "composed diff sizing must not process identities outside the admitted prefix");
       assert.match(sql, /operator_profiles AS MATERIALIZED/,
         "operator profiles use the shallow direct-prefix pipeline");
       assert.doesNotMatch(sql, /operator_json_input/,
@@ -1722,6 +1724,13 @@ if (runUnderRootTsx(import.meta.url)) {
 
       const auditRows = rows.filter(row => row.kind === 1);
       assert.equal(auditRows.length, 4);
+      const returnedDiffWeight = auditRows.reduce((total, row) =>
+        total + (row.diff_admitted === 1 ? 128 + 3 * (
+          (row.diff_before_hex?.length ?? 0) + (row.diff_after_hex?.length ?? 0)
+        ) : 0), 0);
+      assert.equal(header.diff_weight_total, returnedDiffWeight,
+        "a rejected identity's diff must not consume the returned prefix budget");
+      assert.equal(returnedDiffWeight, 3 * (128 + 6 * 14));
       const byId = new Map(auditRows.map(row => [decodeStagedAuditOperatorTextHex(row.id_hex), row]));
       assert.deepEqual([...byId.keys()], [
         "compose-wide-metadata", "compose-unavailable", "compose-empty", "compose-known",
@@ -1820,6 +1829,22 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(stressRows.filter(row => row.kind === 1).length < 100);
       assert.ok(stressHeader.transfer_weight_total <= STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT);
       assert.ok(Buffer.byteLength(JSON.stringify(stressRows), "utf8") <= stressHeader.transfer_weight_total);
+      const stressAudit = stressRows.filter(row => row.kind === 1);
+      assert.equal(stressHeader.diff_weight_total, stressAudit.length * (128 + 6 * 14));
+      assert.ok(stressAudit.every(row => row.diff_admitted === 1));
+      // A first-row identity cutoff must avoid diff sizing/materialization for
+      // both the rejected row and its otherwise valid suffix.
+      add("diff-cutoff-first", "diff-cutoff", 3998, {
+        tableName: Buffer.from([0x80]), before: '{"a":0}', after: '{"a":1}',
+      });
+      add("diff-cutoff-tail", "diff-cutoff", 3997, {
+        before: '{"a":2}', after: '{"a":3}',
+      });
+      const cutoffRows = query.all("diff-cutoff", 100);
+      assert.equal(cutoffRows[0].selected_count, 2);
+      assert.equal(cutoffRows[0].first_identity_unavailable, 1);
+      assert.equal(cutoffRows[0].diff_weight_total, 0);
+      assert.equal(cutoffRows.length, 1);
 
       // Verify the actual SQL's normal, empty and truncated raw receipts
       // before interpreting adversarial mutations of the same typed shape.

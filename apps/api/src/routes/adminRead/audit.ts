@@ -892,6 +892,18 @@ export function buildStagedAuditListComposedSql(where: string): string {
   const metadata = renameStagedSqlCtes(metadataParsed, "metadata_", ["selected"]);
   const diffParsed = splitStagedSqlWith(buildStagedAuditListDiffSql(""), "diff");
   const diff = renameStagedSqlCtes(diffParsed, "diff_", ["selected"]);
+  // Only rows in the identity-admitted prefix can reach the result. The
+  // discarded suffix cannot affect an earlier row's cumulative diff weight.
+  // Scope sizing, hex materialization and diff totals to this same prefix;
+  // keep the standalone diff builder and the original request filter intact.
+  const diffSized = diff.ctes.find(cte => cte.name === "diff_sized");
+  if (!diffSized) throw new Error("staged audit composition diff_sized missing");
+  diffSized.body = replaceOnce(
+    diffSized.body,
+    "FROM selected s CROSS JOIN audit_logs a ON a.rowid = s.rid",
+    "FROM metadata_prefix s CROSS JOIN audit_logs a ON a.rowid = s.rid",
+    "composed diff admitted prefix",
+  );
   // The composed consumer needs only the audit identity and admitted byte pair.
   // Do not materialize the standalone builder's unrelated verbose audit columns.
   diff.select = replaceOnce(
