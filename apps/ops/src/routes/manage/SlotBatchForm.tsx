@@ -1,5 +1,6 @@
 import * as React from "react";
 import { ConfirmDialog } from "../../components/shared/ConfirmDialog.js";
+import { parseSlotGenerateJstSeconds } from "../../api/slotWriteIntent.js";
 
 /**
  * MIG-0722 U02b-1: unmounted Ops batch form. This view receives explicit
@@ -45,36 +46,6 @@ export type SlotFormParse =
 const MAX_GENERATE_COUNT = 100;
 const INTERVAL_PRESETS = [5, 6, 10, 15, 30] as const;
 
-/** Parse a local datetime as JST, validating the calendar without Date overflow normalization. */
-function parseJstSeconds(value: string): number | null {
-  const normalized = value.trim();
-  if (!normalized) return null;
-  // Match CURRENT parseJstDatetimeLocalStrict: seconds are optional, but
-  // years below 100 and malformed/out-of-range calendar values are rejected.
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(normalized);
-  if (!match) return null;
-  const [, yearRaw, monthRaw, dayRaw, hourRaw, minuteRaw, secondRaw = "0"] = match;
-  const year = Number(yearRaw);
-  const month = Number(monthRaw);
-  const day = Number(dayRaw);
-  const hour = Number(hourRaw);
-  const minute = Number(minuteRaw);
-  const second = Number(secondRaw);
-  if (year < 100 || month < 1 || month > 12 || day < 1 || day > 31 ||
-      hour > 23 || minute > 59 || second > 59) return null;
-  // Preserve the literal year and round-trip to reject Date normalisation.
-  const calendar = new Date(0);
-  calendar.setUTCFullYear(year, month - 1, day);
-  calendar.setUTCHours(hour, minute, second, 0);
-  const utc = calendar.getTime() - 9 * 60 * 60 * 1000;
-  if (!Number.isFinite(utc)) return null;
-  const roundTrip = new Date(utc + 9 * 60 * 60 * 1000);
-  if (roundTrip.getUTCFullYear() !== year || roundTrip.getUTCMonth() + 1 !== month ||
-      roundTrip.getUTCDate() !== day || roundTrip.getUTCHours() !== hour ||
-      roundTrip.getUTCMinutes() !== minute || roundTrip.getUTCSeconds() !== second) return null;
-  return Math.floor(utc / 1000);
-}
-
 function coercedInteger(raw: FormDataEntryValue | null, min: number, max: number): number | null {
   if (typeof raw !== "string") return null;
   // CURRENT uses z.coerce.number().int(); mirror Number() coercion rather
@@ -89,8 +60,8 @@ export function parseSlotGenerateForm(data: FormData, mode: "time" | "count"): S
     const start = data.get("start_at");
     const end = data.get("end_at");
     const interval = coercedInteger(data.get("interval_minutes"), 1, 1440);
-    const from = typeof start === "string" ? parseJstSeconds(start) : null;
-    const to = typeof end === "string" ? parseJstSeconds(end) : null;
+    const from = typeof start === "string" ? parseSlotGenerateJstSeconds(start) : null;
+    const to = typeof end === "string" ? parseSlotGenerateJstSeconds(end) : null;
     if (from === null || to === null || to <= from || interval === null) {
       return { ok: false, message: "開始・終了日時と枠の間隔を正しく指定してください。" };
     }

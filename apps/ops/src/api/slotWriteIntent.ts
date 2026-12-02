@@ -33,24 +33,35 @@ function validInteger(value: unknown, min: number, max: number): value is number
     value >= min && value <= max;
 }
 
-/** Calendar-validated JST local minute. Never accept Date's rollover normalization. */
-function jstMinute(value: unknown): number | null {
+/** Shared form/intent calendar validation. Preserve CURRENT's optional seconds and JST epoch. */
+export function parseSlotGenerateJstSeconds(value: unknown): number | null {
   if (typeof value !== "string") return null;
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value);
+  const normalized = value.trim();
+  if (!normalized) return null;
+  // Match CURRENT parseJstDatetimeLocalStrict: seconds are optional, but
+  // years below 100 and malformed/out-of-range calendar values are rejected.
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(normalized);
   if (!match) return null;
-  const [year, month, day, hour, minute] = match.slice(1).map(Number);
-  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31 ||
-      hour > 23 || minute > 59) return null;
-  const date = new Date(0);
-  date.setUTCFullYear(year, month - 1, day);
-  date.setUTCHours(hour, minute, 0, 0);
-  const timestamp = date.getTime();
-  if (!Number.isFinite(timestamp)) return null;
-  const check = new Date(timestamp);
-  if (check.getUTCFullYear() !== year || check.getUTCMonth() + 1 !== month ||
-      check.getUTCDate() !== day || check.getUTCHours() !== hour ||
-      check.getUTCMinutes() !== minute) return null;
-  return timestamp / 60000 - 9 * 60;
+  const [, yearRaw, monthRaw, dayRaw, hourRaw, minuteRaw, secondRaw = "0"] = match;
+  const year = Number(yearRaw);
+  const month = Number(monthRaw);
+  const day = Number(dayRaw);
+  const hour = Number(hourRaw);
+  const minute = Number(minuteRaw);
+  const second = Number(secondRaw);
+  if (year < 100 || month < 1 || month > 12 || day < 1 || day > 31 ||
+      hour > 23 || minute > 59 || second > 59) return null;
+  // Preserve the literal year and round-trip to reject Date normalisation.
+  const calendar = new Date(0);
+  calendar.setUTCFullYear(year, month - 1, day);
+  calendar.setUTCHours(hour, minute, second, 0);
+  const utc = calendar.getTime() - 9 * 60 * 60 * 1000;
+  if (!Number.isFinite(utc)) return null;
+  const roundTrip = new Date(utc + 9 * 60 * 60 * 1000);
+  if (roundTrip.getUTCFullYear() !== year || roundTrip.getUTCMonth() + 1 !== month ||
+      roundTrip.getUTCDate() !== day || roundTrip.getUTCHours() !== hour ||
+      roundTrip.getUTCMinutes() !== minute || roundTrip.getUTCSeconds() !== second) return null;
+  return Math.floor(utc / 1000);
 }
 
 /** Normalize batch IDs exactly as MIG-0656 U01: trim, de-duplicate, then cap at 3. */
@@ -86,11 +97,11 @@ export function planSlotGenerate(
       (shared.start_at != null && typeof shared.start_at !== "string") ||
       (shared.end_at != null && typeof shared.end_at !== "string")) return null;
   if (request.mode === "time") {
-    const start = jstMinute(request.start_at);
-    const end = jstMinute(request.end_at);
+    const start = parseSlotGenerateJstSeconds(request.start_at);
+    const end = parseSlotGenerateJstSeconds(request.end_at);
     if (start === null || end === null || end <= start ||
         !validInteger(request.interval_minutes, 1, 1440)) return null;
-    const count = Math.floor((end - start) / request.interval_minutes);
+    const count = Math.floor((end - start) / (request.interval_minutes * 60));
     if (count < 1 || count > 100) return null;
     return { action: "generateSlotsBatch", eventId, body: {
       mode: "time", start_at: request.start_at, end_at: request.end_at,

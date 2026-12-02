@@ -113,3 +113,36 @@ test("MIG-0722 U03a-2: inactive mode fields still enforce CURRENT shared constra
     interval_minutes: 5, start_at: "unused", end_at: null,
   }), { action: "generateSlotsBatch", eventId: "ev1", body: count });
 });
+
+test("MIG-0722 U03a-3: actual form and write intent share CURRENT exact JST-second generation bounds", async () => {
+  const { parseSlotGenerateForm } = await import("../.test-dist/apps/ops/src/routes/manage/SlotBatchForm.js");
+  const cases = [
+    ["2026-11-08T10:00:30", "2026-11-08T10:05:30", 5, true],
+    ["2026-11-08T10:00:30", "2026-11-08T10:05:29", 5, false],
+    ["2026-11-08T10:00:00", "2026-11-08T10:05", 5, true],
+    [" 2026-11-08T10:00:30 ", " 2026-11-08T10:05:30 ", 5, true],
+    ["2026-11-08T10:00:01", "2026-11-08T11:40:01", 1, true],
+    ["2026-11-08T10:00:01", "2026-11-08T11:41:00", 1, true],
+    ["2026-11-08T10:00:01", "2026-11-08T11:41:01", 1, false],
+    ["2026-12-31T23:59:30", "2027-01-01T00:00:30", 1, true],
+    ["2028-02-29T23:59:30", "2028-03-01T00:00:30", 1, true],
+    ["2026-02-29T10:00", "2026-03-01T10:05", 1440, false],
+    ["0099-01-01T00:00", "0099-01-01T00:05", 5, false],
+    ["0100-01-01T00:00", "0100-01-01T00:05", 5, true],
+    ["2026-11-08T10:00:60", "2026-11-08T10:05", 5, false],
+    ["2026-11-08T10:00", "2026-11-08T10:05Z", 5, false],
+  ];
+  for (const [start_at,end_at,interval_minutes,allowed] of cases) {
+    const body = { mode:"time",start_at,end_at,interval_minutes };
+    const data = new FormData();
+    for (const [key,value] of Object.entries(body)) data.set(key,String(value));
+    const parsed = parseSlotGenerateForm(data,"time");
+    const plan = planSlotGenerate("ev1",body);
+    assert.equal(parsed.ok,allowed,JSON.stringify(body));
+    assert.equal(plan !== null,allowed,JSON.stringify(body));
+    if (parsed.ok) assert.deepEqual(plan,{action:"generateSlotsBatch",eventId:"ev1",body:parsed.value});
+  }
+  // The wire contract remains typed JSON, not FormData coercion.
+  assert.equal(planSlotGenerate("ev1",{mode:"time",start_at:"2026-11-08T10:00:30",
+    end_at:"2026-11-08T10:05:30",interval_minutes:"5"}),null);
+});
