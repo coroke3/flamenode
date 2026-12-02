@@ -1139,3 +1139,83 @@ test("MIG-0603: empty extra arrays retain existing status-only CAS behavior and 
   assert.deepEqual(calls[0][1].expectedMutationChanges, [1, 1]);
   assert.deepEqual(calls[0][1].audits, [...base.transition.audits, audit]);
 });
+
+
+test("MIG-0603: admitted guard, compound classification and fence identity survive asynchronous caller changes", async () => {
+  for (const mode of ["guarded", "compound", "both", "plain"]) {
+    for (const phase of ["precommit", "mutation", "compensation"]) {
+      for (const outcome of ["success", "failure"]) {
+        if (phase === "compensation" && outcome === "success") continue;
+        const guarded = mode === "guarded" || mode === "both";
+        const compound = mode === "compound" || mode === "both";
+        const input = {
+          db: {}, videoId: "v-1", requestedStatus: "private",
+          transition: transition(), reason: "moderation", logTag: "admin",
+          preMutationAssertions: guarded ? ["original-guard"] : [],
+          extraStatements: compound ? ["case-update"] : [],
+          extraExpected: compound ? [1] : [],
+          extraAudits: compound ? [{ table_name: "video_moderation_cases" }] : [],
+          notificationWakeSource: "admin", staticRebuildWakeSource: "admin",
+        };
+        let calls = 0, rereads = 0, compensation = 0, mutated = false;
+        const change = () => {
+          mutated = true;
+          input.preMutationAssertions.length = 0;
+          input.extraStatements.length = 0;
+          input.extraExpected.length = 0;
+          input.extraAudits.length = 0;
+          input.notificationWakeSource = undefined;
+          input.staticRebuildWakeSource = undefined;
+          input.transition.fenceToken = "foreign-fence";
+          input.transition.depublicizedFromPublic = false;
+          input.transition.queueBatch.statements.length = 0;
+        };
+        const result = await executeVideoVisibilityStatusMutation(input, host({
+          preCommit: async (value) => {
+            assert.equal(value.fenceToken, "fence-1");
+            await Promise.resolve();
+            if (phase === "precommit") change();
+          },
+          mutate: async (_db, payload) => {
+            calls++;
+            assert.deepEqual(payload.preMutationAssertions, guarded ? ["original-guard"] : []);
+            assert.deepEqual(payload.mutationStatements, compound ? ["video-update", "case-update"] : ["video-update"]);
+            assert.deepEqual(payload.expectedMutationChanges, compound ? [1, 1] : [1]);
+            assert.equal(payload.audits.length, compound ? 2 : 1);
+            assert.equal(payload.notificationWakeSource, "admin");
+            assert.equal(payload.staticRebuildWakeSource, "admin");
+            await Promise.resolve();
+            if (phase === "mutation") change();
+            if (outcome === "failure") throw new Error("CAS");
+          },
+          compensate: async (_db, value) => {
+            compensation++;
+            assert.equal(value.fenceToken, "fence-1");
+            assert.equal(value.allowNonPublicRollback, false);
+            await Promise.resolve();
+            if (phase === "compensation") change();
+          },
+          confirmCompensation: async () => true,
+          isAuditMutationError: () => true,
+          rereadStatus: async () => { rereads++; return "private"; },
+        }));
+        assert.equal(mutated, true);
+        assert.equal(calls, 1);
+        assert.equal(compensation, outcome === "failure" ? 1 : 0);
+        if (outcome === "success") {
+          assert.equal(result.ok, true);
+          assert.equal(result.pendingPublicReflection, true);
+          assert.equal(rereads, 0);
+        } else if (guarded || compound) {
+          assert.equal(result.ok, false);
+          assert.equal(result.errorCode, "status_unverified");
+          assert.equal(result.retryable, false);
+          assert.equal(rereads, 0);
+        } else {
+          assert.equal(result.ok, true);
+          assert.equal(rereads, 1);
+        }
+      }
+    }
+  }
+});

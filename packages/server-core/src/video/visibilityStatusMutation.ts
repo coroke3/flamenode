@@ -98,20 +98,33 @@ export async function executeVideoVisibilityStatusMutation<DB>(
     return { ok: false, message: transition.validationError };
   }
 
+  // Capture the admitted execution plan before the first asynchronous fence
+  // operation. Keep failure classification and compensation tied to that
+  // same plan, even if an internal caller retains the input/transition arrays.
+  const preMutationAssertions = input.preMutationAssertions?.slice();
+  const guarded = (preMutationAssertions?.length ?? 0) > 0;
+  const extraStatements = input.extraStatements ?? [];
+  const extraExpected = input.extraExpected ?? [];
+  const extraAudits = input.extraAudits ?? [];
+  const compound = extraStatements.length > 0 || extraExpected.length > 0 || extraAudits.length > 0;
+  const { notificationWakeSource, staticRebuildWakeSource } = input;
+  const { fenceToken, depublicizedFromPublic } = transition;
+  const rebuildEnqueued = transition.queueBatch.statements.length > 0;
+
   // The planner returns notification INSERTs separately from its video/fence
   // and static-rebuild statements. They must enter this SAME audited D1 batch;
   // a wake source alone does not persist an outbox row.
   const mutationStatements = [
     ...transition.mutationStatements,
     ...transition.notificationBatch.statements,
-    ...(input.extraStatements ?? []),
+    ...extraStatements,
   ];
   const expectedMutationChanges = [
     ...transition.expectedMutationChanges,
     ...transition.notificationBatch.expectedChanges,
-    ...(input.extraExpected ?? []),
+    ...extraExpected,
   ];
-  const audits = [...transition.audits, ...(input.extraAudits ?? [])];
+  const audits = [...transition.audits, ...extraAudits];
 
   // A provider error during R2 precommit may have committed a visibility
   // block even when its message contains no public_visibility_* marker.
@@ -119,23 +132,23 @@ export async function executeVideoVisibilityStatusMutation<DB>(
   let preCommitInFlight = false;
   let compensationFailed = false;
   try {
-    if (transition.fenceToken) {
+    if (fenceToken) {
       preCommitInFlight = true;
       await host.preCommit({
         videoId,
-        fenceToken: transition.fenceToken,
+        fenceToken,
         reason,
       });
       preCommitInFlight = false;
     }
 
     await host.mutate(db, {
-      preMutationAssertions: input.preMutationAssertions,
+      preMutationAssertions,
       mutationStatements,
       expectedMutationChanges,
       audits,
-      notificationWakeSource: input.notificationWakeSource,
-      staticRebuildWakeSource: input.staticRebuildWakeSource,
+      notificationWakeSource,
+      staticRebuildWakeSource,
     });
   } catch (error) {
     // Observability is best-effort: a failing diagnostic sink must never
@@ -159,13 +172,13 @@ export async function executeVideoVisibilityStatusMutation<DB>(
       frameworkControlRaised = true;
       frameworkControlError = controlError;
     }
-    if (transition.fenceToken) {
+    if (fenceToken) {
       try {
         await host.compensate(db, {
           videoId,
-          fenceToken: transition.fenceToken,
+          fenceToken,
           traceId,
-          allowNonPublicRollback: !transition.depublicizedFromPublic,
+          allowNonPublicRollback: !depublicizedFromPublic,
         });
         // A best-effort compensator may return after three unsuccessful R2
         // retries. Never interpret its void return as rollback confirmation.
@@ -244,7 +257,7 @@ export async function executeVideoVisibilityStatusMutation<DB>(
     // a NEW authorized request; do not expose a foreign video's current
     // status or allow an automatic CAS retry after permission revocation.
     // Unguarded CURRENT callers keep their established CAS classification.
-    if (input.preMutationAssertions?.length) {
+    if (guarded) {
       logFailure("warn", `[${logTag}] guarded status mutation unverified`, {
         traceId, error_code: "status_guard_or_mutation_failed",
       });
@@ -261,7 +274,7 @@ export async function executeVideoVisibilityStatusMutation<DB>(
     // failure may have rolled back the case/outbox/audit even if a concurrent
     // request already set the desired visibility. Never infer success or
     // advertise retryability without reconciling the entire operation.
-    if (input.extraStatements?.length || input.extraAudits?.length || input.extraExpected?.length) {
+    if (compound) {
       logFailure("warn", `[${logTag}] compound mutation outcome unverified`, {
         traceId, error_code: "status_compound_mutation_failed",
       });
@@ -367,6 +380,6 @@ export async function executeVideoVisibilityStatusMutation<DB>(
 
   return host.markPendingPublicReflection(
     { ok: true, message: "ステータスを更新しました。" },
-    transition.queueBatch.statements.length > 0,
+    rebuildEnqueued,
   );
 }
