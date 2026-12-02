@@ -38,6 +38,18 @@ export async function listSlots(
   } catch {
     return { status: "unavailable" };
   }
+  // Each page must be a direct private receipt. Never follow redirects or
+  // interpret a redirected denial/success as the requested event's response.
+  // getJson continues to own ordinary direct status and transport mapping.
+  const readFetch: OpsFetch = async (path, init) => {
+    const response = await fetchFn(path, { ...init, redirect: "manual" });
+    if (response.redirected || response.type === "opaqueredirect" ||
+        response.type === "opaque" || response.status === 0 ||
+        (response.status >= 300 && response.status < 400)) {
+      throw new Error("Unexpected manage slots redirect or opaque receipt");
+    }
+    return response;
+  };
   const filter = normalizeSlotFilter(status);
   const rows: ManageSlotRow[] = [];
   const seen = new Set<string>();
@@ -49,7 +61,7 @@ export async function listSlots(
     const offset = page * PAGE_SIZE;
     const path = "/api/manage/events/" + encodedEventId +
       "/slots?status=" + filter + "&offset=" + offset;
-    const result = await getJson<unknown>(fetchFn, path, signal);
+    const result = await getJson<unknown>(readFetch, path, signal);
     // A custom fetch may resolve after cancellation; never return stale rows.
     if (signal?.aborted) return { status: "unavailable" };
     if (result.status !== "ok") return result;

@@ -167,6 +167,44 @@ test("MIG-0722 U01: never surface partial slots on failed third request or late 
   assert.equal(requests.length, 2);
 });
 
+test("MIG-0722 U01: every bounded slot page rejects redirects before reading a body", async () => {
+  const badReceipts = [
+    ...[300, 301, 302, 303, 304, 307, 308, 399].map(status => ({ status, type: "basic", redirected: false })),
+    { status: 0, type: "opaqueredirect", redirected: false },
+    { status: 0, type: "opaque", redirected: false },
+    { status: 0, type: "error", redirected: false },
+    ...[200, 401, 403, 404, 501].map(status => ({ status, type: "basic", redirected: true })),
+  ];
+  for (const badPage of [1, 2, 3, 4, 5]) {
+    for (const receipt of badReceipts) {
+      const signal = new AbortController().signal;
+      let decoded = 0;
+      const { fetchFn, requests } = makePagedFetch(500, {
+        respond: ({ offset, init, request }) => {
+          assert.equal(init.redirect, "manual");
+          assert.equal(init.method, "GET");
+          assert.equal(init.credentials, "same-origin");
+          assert.equal(init.cache, "no-store");
+          assert.equal(init.signal, signal);
+          const body = page(offset, Array.from({ length: 100 }, (_, i) => slot(offset + i)),
+            { total: 500, counts: { available: 500 } });
+          if (request === badPage) return { ...receipt, json: async () => { decoded++; return body; } };
+          return json(200, body);
+        },
+      });
+      assert.deepEqual(await listSlots("ev1", "all", fetchFn, signal), { status: "unavailable" });
+      assert.equal(decoded, 0, "invalid receipt body must not be read");
+      assert.equal(requests.length, badPage, "stop at first invalid page, without retry");
+    }
+  }
+  const { fetchFn, requests } = makePagedFetch(500);
+  const result = await listSlots("ev1", "all", fetchFn);
+  assert.equal(result.status, "ok");
+  assert.equal(result.data.slots.length, 500);
+  assert.equal(requests.length, 5);
+  assert.ok(requests.every(({ init }) => init.redirect === "manual"));
+});
+
 test("MIG-0722 U01: cross-event, changed snapshot, invalid offset and duplicate IDs cannot be mixed", async () => {
   const normal = offset => Array.from({ length: 100 }, (_, i) => slot(offset + i));
   const badSecondPages = [
