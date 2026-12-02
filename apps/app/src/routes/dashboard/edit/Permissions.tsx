@@ -19,6 +19,48 @@ type ManagerHost = ManagerHostInput & { onRefresh: () => void };
 
 const reloadDocument = () => window.location.reload();
 
+/** One irreversible permission-view retirement per browser document.
+ * Route/resource remounts are not a new authority generation. The store
+ * has no private data, credentials or reset; only a new document can reset it.
+ */
+export function createPermissionDocumentRetirement() {
+  let retired = false;
+  let attempted = false;
+  const listeners = new Set<() => void>();
+  return {
+    isRetired: () => retired,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    retire() {
+      if (retired) return;
+      retired = true;
+      for (const listener of [...listeners]) listener();
+    },
+    claimAutomaticReload() {
+      if (!retired || attempted) return false;
+      attempted = true;
+      return true;
+    },
+  };
+}
+
+type PermissionDocumentRetirement = ReturnType<typeof createPermissionDocumentRetirement>;
+const permissionRetirements = new WeakMap<Document, PermissionDocumentRetirement>();
+const serverRetirement = createPermissionDocumentRetirement();
+const serverNotRetired = () => false;
+
+export function permissionDocumentRetirementFor(doc: Document): PermissionDocumentRetirement {
+  let retirement = permissionRetirements.get(doc);
+  if (!retirement) {
+    retirement = createPermissionDocumentRetirement();
+    permissionRetirements.set(doc, retirement);
+  }
+  return retirement;
+}
+
+
 /** Scope a committed private read to the exact resource, ordered query tuple
  * and host authority generation. The host key is opaque, non-secret, and
  * never sent to the API or treated as an authorization credential.
@@ -35,27 +77,33 @@ export function Permissions({
   load = getEditPermissions,
   reload = reloadDocument,
   hostAdapterForTest,
+  retirementForTest,
 }: {
   load?: typeof getEditPermissions;
   reload?: () => void;
   /** Explicit test-only host fixture; never supplied by the live router. */
   hostAdapterForTest?: ManagerHostInput;
+  /** Isolate document lifetimes in mounted tests, never set by the live router. */
+  retirementForTest?: PermissionDocumentRetirement;
 }): React.ReactElement {
   useDocumentTitle("編集権限の管理");
   const { id } = useParams<{ id: string }>();
   const [params] = useSearchParams();
   const modes = params.getAll("privileged");
-  // Retire the entire private resource before attempting a document reload.
-  // A browser may reject or silently ignore reload; never restore the old
-  // principal's inventory or write controls in that document. Keep the
-  // latch outside the resource key so same-route navigation cannot reset it.
-  const [documentRetired, setDocumentRetired] = React.useState(false);
-  const reloadAttempted = React.useRef(false);
+  // Use a document-scoped store rather than route state: leaving and
+  // revisiting this route after a failed reload must not re-enable reads.
+  // The store only observes events while this candidate is mounted; the
+  // production host still needs its own trusted authority lifecycle.
+  const retirement = retirementForTest ?? (typeof document === "undefined"
+    ? serverRetirement : permissionDocumentRetirementFor(document));
+  const documentRetired = React.useSyncExternalStore(
+    retirement.subscribe, retirement.isRetired, serverNotRetired,
+  );
   const attemptReload = React.useCallback(() => {
     try { reload(); } catch { /* The retired view provides an explicit retry. */ }
   }, [reload]);
   React.useEffect(() => {
-    const retire = () => setDocumentRetired(true);
+    const retire = retirement.retire;
     const onPageShow = (event: PageTransitionEvent) => {
       if (event.persisted) retire();
     };
@@ -65,13 +113,12 @@ export function Permissions({
       window.removeEventListener(ACTIVE_X_CHANGED_EVENT, retire);
       window.removeEventListener("pageshow", onPageShow);
     };
-  }, []);
+  }, [retirement]);
   React.useEffect(() => {
-    if (!documentRetired || reloadAttempted.current) return;
-    reloadAttempted.current = true;
+    if (!documentRetired || !retirement.claimAutomaticReload()) return;
     // The resource and manager have unmounted before this passive effect.
     attemptReload();
-  }, [documentRetired, attemptReload]);
+  }, [documentRetired, retirement, attemptReload]);
   if (documentRetired) {
     return (
       <div className="fn-public-container fn-page fn-guard-shell">

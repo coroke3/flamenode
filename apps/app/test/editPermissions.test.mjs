@@ -6,7 +6,7 @@ import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-rou
 import { dom, flush, ok } from "./helpers.mjs";
 
 const { getEditPermissions, encodeCollaboratorVideoId } = await import("../.test-dist/apps/app/src/api/videoCollaborators.js");
-const { Permissions, permissionsReadScopeKey } = await import("../.test-dist/apps/app/src/routes/dashboard/edit/Permissions.js");
+const { Permissions, permissionsReadScopeKey, createPermissionDocumentRetirement, permissionDocumentRetirementFor } = await import("../.test-dist/apps/app/src/routes/dashboard/edit/Permissions.js");
 const { ACTIVE_X_CHANGED_EVENT } = await import("../.test-dist/apps/app/src/lib/activeXSwitchEvents.js");
 const { getVideoPermissionNotificationUrlEnv } = await import("../.test-dist/apps/app/src/lib/videoPermissionNotification.js");
 const managerHostForTest = {
@@ -21,12 +21,13 @@ const res = (status, body = null) => new Response(JSON.stringify(body), {
 async function mountPermissions(path, load, reload = () => {}, hostAdapterForTest) {
   const container = dom.window.document.createElement("div");
   const root = createRoot(container);
+  const retirementForTest = createPermissionDocumentRetirement();
   await act(async () => {
     root.render(React.createElement(MemoryRouter, { initialEntries: [path] },
       React.createElement(Routes, null,
         React.createElement(Route, {
           path: "/dashboard/edit/:id/permissions",
-          element: React.createElement(Permissions, { load, reload, hostAdapterForTest }),
+          element: React.createElement(Permissions, { load, reload, hostAdapterForTest, retirementForTest }),
         }))));
   });
   await flush();
@@ -683,6 +684,75 @@ test("MIG-0715 U03b: authority events retire private controls before hard reload
       assert.equal(pending.length, 1);
     } finally { await m.unmount(); }
   } finally { globalThis.fetch = previousFetch; }
+});
+
+test("MIG-0715 U03b: retirement belongs to a document, not a mounted permission route", async () => {
+  const documentA = dom.window.document.implementation.createHTMLDocument("A");
+  const documentB = dom.window.document.implementation.createHTMLDocument("B");
+  const retirement = permissionDocumentRetirementFor(documentA);
+  const fresh = permissionDocumentRetirementFor(documentB);
+  assert.equal(permissionDocumentRetirementFor(documentA), retirement);
+  assert.notEqual(fresh, retirement);
+  assert.equal(retirement.claimAutomaticReload(), false);
+  assert.equal(fresh.isRetired(), false);
+  const container = dom.window.document.createElement("div");
+  const root = createRoot(container);
+  let navigate;
+  let reloads = 0;
+  const requests = [];
+  const load = async options => {
+    requests.push(options);
+    return ok({ ...permissionReceipt(options.videoId, "before-" + options.videoId), privilegeMode: "admin" });
+  };
+  const reload = () => { reloads++; throw new Error("blocked"); };
+  function Probe() { navigate = useNavigate(); return null; }
+  function App({ store }) {
+    return React.createElement(MemoryRouter, { initialEntries: ["/dashboard/edit/A/permissions?privileged=admin"] },
+      React.createElement(React.Fragment, null,
+        React.createElement(Routes, null,
+          React.createElement(Route, {
+            path: "/dashboard/edit/:id/permissions",
+            element: React.createElement(Permissions, {
+              load, reload, hostAdapterForTest: managerHostForTest, retirementForTest: store,
+            }),
+          }),
+          React.createElement(Route, { path: "/outside", element: React.createElement("p", null, "outside") })),
+        React.createElement(Probe)));
+  }
+  const go = async path => { await act(async () => navigate(path)); await flush(); };
+  try {
+    await act(async () => root.render(React.createElement(App, { store: retirement })));
+    await flush();
+    assert.equal(requests.length, 1);
+    assert.match(container.textContent, /private-before-A/);
+    assert.ok(container.querySelector("#video-collab-perms"));
+    await act(async () => dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT)));
+    await flush();
+    assert.equal(reloads, 1);
+    assert.equal(retirement.isRetired(), true);
+    assert.equal(requests[0].signal.aborted, true);
+    await go("/outside");
+    assert.equal(container.textContent, "outside");
+    await go("/dashboard/edit/B/permissions");
+    assert.match(container.textContent, /以前の情報と変更操作は非表示/);
+    assert.equal(container.querySelector("#video-collab-perms"), null);
+    assert.equal(container.querySelector('nav[aria-label="作品管理メニュー"]'), null);
+    assert.equal(requests.length, 1, "route remount must not issue another private GET");
+    assert.equal(reloads, 1, "route remount must not retry automatically");
+    await go("/dashboard/edit/A/permissions?privileged=admin");
+    assert.doesNotMatch(container.textContent, /private-before/);
+    await press(container, "ページを再読み込み");
+    assert.equal(reloads, 2);
+    assert.equal(requests.length, 1);
+    assert.equal(fresh.isRetired(), false, "a different document has an independent lifetime");
+    await act(async () => root.render(React.createElement(App, { key: "new-document", store: fresh })));
+    await flush();
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].videoId, "A");
+    assert.match(container.textContent, /private-before-A/);
+    assert.ok(container.querySelector("#video-collab-perms"));
+    assert.equal(reloads, 2);
+  } finally { await act(async () => root.unmount()); }
 });
 
 test("MIG-0715 U03b manager remains unmounted without an explicit host adapter", async () => {
