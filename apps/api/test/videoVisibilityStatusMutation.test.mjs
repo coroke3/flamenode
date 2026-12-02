@@ -1,3 +1,7 @@
+import { DatabaseSync } from "node:sqlite";
+import { drizzle } from "drizzle-orm/d1";
+import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
+import { planAdminModerationCreate, planAdminModerationResolution } from "../src/routes/admin/moderation.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { executeVideoVisibilityStatusMutation } from "@flamenode/server-core/video/visibilityStatusMutation";
@@ -975,4 +979,106 @@ test("MIG-0603: hostile provider failure classification is nonretryable and neve
     ]);
     assert.doesNotMatch(JSON.stringify({ calls, result }), /PRIVATE_CLASSIFIER_MARKER/);
   }
+});
+
+test("MIG-0603 SA-043/044 staged case plans preserve strict audit, uniqueness and full snapshot CAS", () => {
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec(`
+      CREATE TABLE video_moderation_cases (
+        id TEXT PRIMARY KEY, video_id TEXT NOT NULL, case_type TEXT NOT NULL,
+        status TEXT NOT NULL, public_reason TEXT, private_note TEXT, due_at INTEGER,
+        locked_until INTEGER, attempt_count INTEGER NOT NULL, related_x_user_id TEXT,
+        created_by_user_id TEXT, resolved_by_user_id TEXT, created_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+      CREATE TABLE probe_audit (id TEXT NOT NULL);
+      CREATE TABLE probe_video (status TEXT NOT NULL);
+      INSERT INTO probe_video VALUES ('pending');
+    `);
+    // Compile actual Drizzle statements; the plan itself must not execute.
+    const db = drizzle({ prepare() { throw Error("planner must not execute D1"); } });
+    const dialect = new SQLiteSyncDialect();
+    const read = id => {
+      const row = sqlite.prepare("SELECT * FROM video_moderation_cases WHERE id=?").get(id);
+      return row ? { ...row } : null;
+    };
+    const commit = plan => {
+      sqlite.exec("BEGIN IMMEDIATE");
+      try {
+        sqlite.exec("UPDATE probe_video SET status='private'");
+        for (let i = 0; i < plan.statements.length; i++) {
+          const query = dialect.sqlToQuery(plan.statements[i].getSQL());
+          const changes = Number(sqlite.prepare(query.sql).run(...query.params).changes);
+          assert.equal(changes, plan.expectedChanges[i], "full atomic mutation assertion");
+        }
+        for (const audit of plan.audits) sqlite.prepare("INSERT INTO probe_audit VALUES (?)").run(audit.target_id);
+        sqlite.exec("COMMIT");
+      } catch (error) {
+        sqlite.exec("ROLLBACK");
+        throw error;
+      }
+    };
+    const input = {
+      caseId: "vmc-1", videoId: "v1", caseType: "rights",
+      publicReason: "", privateNote: "prior note", dueAt: 1234,
+      relatedXUserId: "related_x", actorUserId: "admin", now: 100,
+    };
+    const plan = planAdminModerationCreate(db, input);
+    const initial = {
+      id: "vmc-1", video_id: "v1", case_type: "rights", status: "open",
+      public_reason: null, private_note: "prior note", due_at: 1234, locked_until: null,
+      attempt_count: 0, related_x_user_id: "related_x", created_by_user_id: "admin",
+      resolved_by_user_id: null, created_at: 100, resolved_at: null,
+    };
+    assert.deepEqual(plan.expectedChanges, [1]);
+    assert.deepEqual(plan.audits, [{
+      table_name: "video_moderation_cases", target_id: "vmc-1", operation: "CREATE",
+      after: initial, actor_user_id: "admin", retention_class: "long_audit",
+      context: "admin_moderation_create", reason: "運営確認ケースの作成", strict: true,
+    }]);
+    assert.equal(read("vmc-1"), null);
+    commit(plan);
+    assert.deepEqual(read("vmc-1"), initial);
+    sqlite.exec("UPDATE probe_video SET status='pending'");
+    const duplicate = planAdminModerationCreate(db, { ...input, caseId: "vmc-2" });
+    assert.throws(() => commit(duplicate), /full atomic mutation assertion/);
+    assert.equal(read("vmc-2"), null);
+    assert.equal(sqlite.prepare("SELECT status FROM probe_video").get().status, "pending");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM probe_audit").get().n, 1);
+    const resolve = { caseId: "vmc-1", status: "resolved", privateNote: "", actorUserId: "other-admin", now: 200 };
+    const stale = planAdminModerationResolution(db, initial, resolve);
+    assert.equal(stale.kind, "mutation");
+    assert.deepEqual(stale.plan.expectedChanges, [1]);
+    const resolved = { ...initial, status: "resolved", resolved_by_user_id: "other-admin", resolved_at: 200 };
+    assert.deepEqual(stale.plan.audits, [{
+      table_name: "video_moderation_cases", target_id: "vmc-1", operation: "UPDATE",
+      before: initial, after: resolved, actor_user_id: "other-admin", retention_class: "long_audit",
+      context: "admin_moderation_update", reason: "ケース状態を resolved に変更", strict: true,
+    }]);
+    for (const [column, value] of [["private_note", "concurrent note"], ["locked_until", 999], ["attempt_count", 2], ["status", "rejected"]]) {
+      sqlite.prepare("UPDATE video_moderation_cases SET " + column + "=? WHERE id='vmc-1'").run(value);
+      const current = read("vmc-1");
+      assert.throws(() => commit(stale.plan), /full atomic mutation assertion/);
+      assert.deepEqual(read("vmc-1"), current);
+      assert.equal(sqlite.prepare("SELECT status FROM probe_video").get().status, "pending");
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM probe_audit").get().n, 1);
+      sqlite.prepare("UPDATE video_moderation_cases SET " + column + "=? WHERE id='vmc-1'").run(initial[column]);
+    }
+    commit(stale.plan);
+    assert.deepEqual(read("vmc-1"), resolved);
+    assert.deepEqual(planAdminModerationResolution(db, resolved, { ...resolve, privateNote: "ignored" }),
+      { kind: "unchanged", message: "case は既にこの状態です。" });
+    assert.deepEqual(planAdminModerationResolution(db, resolved, { ...resolve, status: "rejected" }),
+      { kind: "rejected", message: "status=resolved は更新対象外です。" });
+    for (const row of [null, { ...initial, id: "foreign" }]) {
+      assert.deepEqual(planAdminModerationResolution(db, row, resolve),
+        { kind: "rejected", message: "case が見つかりません。" });
+    }
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM probe_audit").get().n, 2);
+    // A terminal case does not prevent opening a new case of that type.
+    commit(duplicate);
+    assert.equal(read("vmc-2").status, "open");
+    assert.deepEqual(read("vmc-1"), resolved);
+  } finally { sqlite.close(); }
 });
