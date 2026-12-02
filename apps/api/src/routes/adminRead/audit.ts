@@ -257,31 +257,46 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     "  SELECT min(seq) AS seq FROM budgeted WHERE identity_weight > " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
       " OR identity_cumulative > " + STAGED_AUDIT_METADATA_ROW_BUDGET,
     "), identity_total AS MATERIALIZED (",
-    "  SELECT coalesce(sum(identity_weight), 0) AS weight FROM budgeted",
-    "  WHERE seq < coalesce((SELECT seq FROM cutoff), 2147483647)",
+    "  SELECT coalesce(sum(b.identity_weight), 0) AS weight FROM budgeted b CROSS JOIN cutoff c",
+    "  WHERE b.seq < coalesce(c.seq, 2147483647)",
     "), admitted AS MATERIALIZED (",
-    "  SELECT *,",
-    "    CASE WHEN identity_weight <= " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
-      " AND identity_cumulative <= " + STAGED_AUDIT_METADATA_ROW_BUDGET +
+    "  SELECT b.*,",
+    "    CASE WHEN b.identity_weight <= " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
+      " AND b.identity_cumulative <= " + STAGED_AUDIT_METADATA_ROW_BUDGET +
       " THEN 1 ELSE 0 END AS identity_admitted,",
-    "    CASE WHEN identity_weight <= " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
-      " AND identity_cumulative <= " + STAGED_AUDIT_METADATA_ROW_BUDGET +
-      " AND metadata_weight BETWEEN 64 AND " + STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT +
-      " AND (SELECT weight FROM identity_total) + metadata_cumulative <= " +
+    "    CASE WHEN b.identity_weight <= " + STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT +
+      " AND b.identity_cumulative <= " + STAGED_AUDIT_METADATA_ROW_BUDGET +
+      " AND b.metadata_weight BETWEEN 64 AND " + STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT +
+      " AND identity_total.weight + b.metadata_cumulative <= " +
       STAGED_AUDIT_METADATA_ROW_BUDGET + " THEN 1 ELSE 0 END AS metadata_admitted",
-    "  FROM budgeted",
+    "  FROM budgeted b CROSS JOIN identity_total CROSS JOIN cutoff c",
     "), prefix AS MATERIALIZED (",
-    "  SELECT * FROM admitted",
-    "  WHERE identity_admitted = 1 AND seq < coalesce((SELECT seq FROM cutoff), 2147483647)",
+    "  SELECT a.* FROM admitted a CROSS JOIN cutoff c",
+    "  WHERE a.identity_admitted = 1 AND a.seq < coalesce(c.seq, 2147483647)",
+    "), selected_summary AS MATERIALIZED (",
+    "  SELECT count(*) AS selected_count FROM selected",
+    "), prefix_summary AS MATERIALIZED (",
+    "  SELECT count(*) AS prefix_count,",
+    "    coalesce(sum(identity_weight), 0) AS identity_weight_total,",
+    "    coalesce(sum(CASE WHEN metadata_admitted = 1 THEN metadata_weight ELSE 0 END), 0) AS metadata_weight_total,",
+    "    coalesce(sum(identity_weight + CASE WHEN metadata_admitted = 1 THEN metadata_weight ELSE 0 END), 0) AS transfer_weight",
+    "  FROM prefix",
+    "), metadata_header AS MATERIALIZED (",
+    "  SELECT s.selected_count, c.seq AS identity_cutoff,",
+    "    CASE WHEN c.seq = 1 THEN 1 ELSE 0 END AS first_identity_unavailable,",
+    "    CASE WHEN s.selected_count > p.prefix_count THEN 1 ELSE 0 END AS truncated,",
+    "    p.identity_weight_total, p.metadata_weight_total,",
+    "    " + STAGED_AUDIT_METADATA_HEADER_WEIGHT + " + p.transfer_weight AS transfer_weight_total",
+    "  FROM selected_summary s CROSS JOIN cutoff c CROSS JOIN prefix_summary p",
     ")",
     "SELECT 0 AS kind, 0 AS seq,",
-    "  (SELECT count(*) FROM selected) AS selected_count,",
-    "  (SELECT seq FROM cutoff) AS identity_cutoff,",
-    "  CASE WHEN (SELECT seq FROM cutoff) = 1 THEN 1 ELSE 0 END AS first_identity_unavailable,",
-    "  CASE WHEN (SELECT count(*) FROM selected) > (SELECT count(*) FROM prefix) THEN 1 ELSE 0 END AS truncated,",
-    "  coalesce((SELECT sum(identity_weight) FROM prefix), 0) AS identity_weight_total,",
-    "  coalesce((SELECT sum(CASE WHEN metadata_admitted = 1 THEN metadata_weight ELSE 0 END) FROM prefix), 0) AS metadata_weight_total,",
-    "  " + STAGED_AUDIT_METADATA_HEADER_WEIGHT + " + coalesce((SELECT sum(identity_weight + CASE WHEN metadata_admitted = 1 THEN metadata_weight ELSE 0 END) FROM prefix), 0) AS transfer_weight_total,",
+    "  h.selected_count AS selected_count,",
+    "  h.identity_cutoff AS identity_cutoff,",
+    "  h.first_identity_unavailable AS first_identity_unavailable,",
+    "  h.truncated AS truncated,",
+    "  h.identity_weight_total AS identity_weight_total,",
+    "  h.metadata_weight_total AS metadata_weight_total,",
+    "  h.transfer_weight_total AS transfer_weight_total,",
     "  NULL AS id_hex, NULL AS table_name, NULL AS target_id, NULL AS operation,",
     "  NULL AS actor_user_id_hex, NULL AS actor_x_user_id, NULL AS retention_class,",
     "  NULL AS restore_strategy, NULL AS restore_status, NULL AS payload_size_bytes,",
@@ -289,6 +304,7 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     "  NULL AS changed_keys_json, NULL AS actor_snapshot_storage, NULL AS actor_snapshot_byte_length, NULL AS reason, NULL AS context,",
     "  NULL AS restore_unavailable_reason_code, NULL AS restore_unavailable_message,",
     "  NULL AS details_unavailable, NULL AS identity_weight, NULL AS metadata_weight",
+    "FROM metadata_header h",
     "UNION ALL",
     "SELECT 1 AS kind, p.seq, NULL, NULL, NULL, NULL, NULL, NULL, NULL,",
     "  hex(CAST(a.id AS BLOB)), a.table_name, a.target_id, a.operation,",
@@ -697,24 +713,30 @@ export function buildStagedAuditListComposedSql(where: string): string {
   // that exceed SQLite's depth limit when composed with metadata and diff.
   const operatorCtes = [
     [
+      "operator_actor_rows AS MATERIALIZED (",
+      "  SELECT hex(CAST(a.actor_user_id AS BLOB)) AS id_hex,",
+      "    min(p.seq) AS first_seq, min(p.rid) AS first_rid",
+      "  FROM metadata_prefix p CROSS JOIN audit_logs a ON a.rowid = p.rid",
+      "  GROUP BY hex(CAST(a.actor_user_id AS BLOB))",
+      ")"
+    ].join("\n"),
+    [
       "operator_ids AS MATERIALIZED (",
-      "  SELECT id_hex, min(seq) AS first_seq",
-      "  FROM (",
-      "    SELECT hex(CAST(a.actor_user_id AS BLOB)) AS id_hex, p.seq",
-      "    FROM metadata_prefix p CROSS JOIN audit_logs a ON a.rowid = p.rid",
-      "  ) AS actor_rows",
-      "  GROUP BY id_hex ORDER BY first_seq LIMIT 101",
-      ")",
+      "  SELECT id_hex, first_seq, first_rid",
+      "  FROM operator_actor_rows ORDER BY first_seq LIMIT 101",
+      ")"
     ].join("\n"),
     [
       "operator_selected AS MATERIALIZED (",
-      "  SELECT id_hex, row_number() OVER (ORDER BY first_seq) AS seq",
-      "  FROM operator_ids ORDER BY first_seq LIMIT 100",
-      ")",
+      "  SELECT i.id_hex, a.actor_user_id,",
+      "    row_number() OVER (ORDER BY i.first_seq) AS seq",
+      "  FROM operator_ids i CROSS JOIN audit_logs a ON a.rowid = i.first_rid",
+      "  ORDER BY i.first_seq LIMIT 100",
+      ")"
     ].join("\n"),
     [
       "operator_identity AS MATERIALIZED (",
-      "  SELECT id_hex, seq,",
+      "  SELECT actor_user_id, id_hex, seq,",
       "    CASE WHEN typeof(id_hex) = 'text' AND length(id_hex) > 0 AND length(id_hex) % 2 = 0",
       "      AND id_hex NOT GLOB '*[^0-9A-Fa-f]*' AND 1024 + 3 * length(id_hex) <= 4096",
       "      THEN 1024 + 3 * length(id_hex) ELSE 4097 END AS iw,",
@@ -723,37 +745,40 @@ export function buildStagedAuditListComposedSql(where: string): string {
       "      THEN 1024 + 3 * length(id_hex) ELSE 4097 END)",
       "      OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) AS cumulative",
       "  FROM operator_selected",
-      ")",
+      ")"
+    ].join("\n"),
+    [
+      "operator_cutoff AS MATERIALIZED (",
+      "  SELECT coalesce(min(CASE WHEN iw > 4096 OR cumulative > 15360 THEN seq END), 101) AS cutoff_seq",
+      "  FROM operator_identity",
+      ")"
     ].join("\n"),
     [
       "operator_prefix AS MATERIALIZED (",
-      "  SELECT *, sum(iw) OVER () AS total_iw",
-      "  FROM operator_identity",
-      "  WHERE seq < coalesce((",
-      "    SELECT min(seq) FROM operator_identity WHERE iw > 4096 OR cumulative > 15360",
-      "  ), 101)",
-      ")",
+      "  SELECT i.*, sum(iw) OVER () AS total_iw",
+      "  FROM operator_identity i CROSS JOIN operator_cutoff c",
+      "  WHERE i.seq < c.cutoff_seq",
+      ")"
     ].join("\n"),
     [
-      "operator_probed AS MATERIALIZED (",
+      "operator_user_probe AS MATERIALIZED (",
       "  SELECT p.seq, p.id_hex, p.iw, p.total_iw,",
       "    u.rowid AS user_rowid, u.name AS user_name, u.active_x_user_id,",
       "    CASE WHEN typeof(u.active_x_user_id) = 'text'",
       "        AND length(CAST(u.active_x_user_id AS BLOB)) <= 4096",
       "        AND instr(CAST(u.active_x_user_id AS BLOB), X'00') = 0",
-      "      THEN (SELECT count(*) FROM (",
-      "        SELECT x2.rowid FROM x_users x2",
-      "        WHERE lower(x2.id) = lower(u.active_x_user_id) LIMIT 2",
-      "      )) ELSE 0 END AS match_count,",
+      "      THEN (SELECT x2.rowid FROM x_users x2",
+      "        WHERE lower(x2.id) = lower(u.active_x_user_id) LIMIT 1)",
+      "      ELSE NULL END AS x_rowid,",
       "    CASE WHEN typeof(u.active_x_user_id) = 'text'",
       "        AND length(CAST(u.active_x_user_id AS BLOB)) <= 4096",
       "        AND instr(CAST(u.active_x_user_id AS BLOB), X'00') = 0",
-      "      THEN (SELECT x2.rowid FROM x_users x2",
-      "        WHERE lower(x2.id) = lower(u.active_x_user_id) LIMIT 1)",
-      "      ELSE NULL END AS x_rowid",
+      "      THEN EXISTS (SELECT 1 FROM x_users x2",
+      "        WHERE lower(x2.id) = lower(u.active_x_user_id) LIMIT 1 OFFSET 1)",
+      "      ELSE 0 END AS x_second_match",
       "  FROM operator_prefix p",
-      "  LEFT JOIN \"user\" u ON hex(CAST(u.id AS BLOB)) = p.id_hex",
-      ")",
+      "  LEFT JOIN \"user\" u ON u.id = p.actor_user_id",
+      ")"
     ].join("\n"),
     [
       "operator_profiles AS MATERIALIZED (",
@@ -764,7 +789,7 @@ export function buildStagedAuditListComposedSql(where: string): string {
       "        AND length(CAST(p.active_x_user_id AS BLOB)) <= 4096",
       "        AND instr(CAST(p.active_x_user_id AS BLOB), X'00') = 0",
       "      ) THEN 'unavailable'",
-      "      WHEN p.match_count >= 2 THEN 'ambiguous'",
+      "      WHEN p.x_second_match = 1 THEN 'ambiguous'",
       "      WHEN (p.user_name IS NULL OR (typeof(p.user_name) = 'text'",
       "        AND instr(CAST(p.user_name AS BLOB), X'00') = 0))",
       "        AND (x.rowid IS NULL OR (typeof(x.id) = 'text'",
@@ -777,38 +802,63 @@ export function buildStagedAuditListComposedSql(where: string): string {
       "      + coalesce(length(CAST(p.active_x_user_id AS BLOB)), 0)",
       "      + coalesce(length(CAST(x.x_name AS BLOB)), 0)) AS mw,",
       "    p.user_name AS name, p.active_x_user_id, x.x_name",
-      "  FROM operator_probed p LEFT JOIN x_users x ON x.rowid = p.x_rowid",
-      ")",
+      "  FROM operator_user_probe p LEFT JOIN x_users x ON x.rowid = p.x_rowid",
+      ")"
     ].join("\n"),
     [
       "operator_budgeted AS MATERIALIZED (",
       "  SELECT *, sum(CASE WHEN state = 'known' AND iw + mw <= 4096 THEN mw ELSE 0 END)",
       "    OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) AS cumulative_metadata",
       "  FROM operator_profiles",
-      ")",
+      ")"
     ].join("\n"),
     [
       "operator_admitted AS MATERIALIZED (",
       "  SELECT *, CASE WHEN state = 'known' AND iw + mw <= 4096",
       "      AND cumulative_metadata + total_iw <= 15360 THEN 1 ELSE 0 END AS ok",
       "  FROM operator_budgeted",
-      ")",
+      ")"
+    ].join("\n"),
+    [
+      "operator_source AS MATERIALIZED (",
+      "  SELECT count(*) AS operator_source_count FROM operator_actor_rows",
+      ")"
+    ].join("\n"),
+    [
+      "operator_prefix_summary AS MATERIALIZED (",
+      "  SELECT count(*) AS returned_count FROM operator_prefix",
+      ")"
+    ].join("\n"),
+    [
+      "operator_admitted_summary AS MATERIALIZED (",
+      "  SELECT 1024 + coalesce(sum(iw + CASE WHEN ok = 1 THEN mw ELSE 0 END), 0) AS transfer_weight_total",
+      "  FROM operator_admitted",
+      ")"
+    ].join("\n"),
+    [
+      "operator_summary AS MATERIALIZED (",
+      "  SELECT",
+      "    CASE WHEN s.operator_source_count > 100 THEN 100 ELSE s.operator_source_count END AS selected_count,",
+      "    p.returned_count AS returned_count,",
+      "    CASE WHEN s.operator_source_count > 100 THEN 1 ELSE 0 END AS input_overflow,",
+      "    CASE WHEN s.operator_source_count > 100 OR",
+      "      (CASE WHEN s.operator_source_count > 100 THEN 100 ELSE s.operator_source_count END) > p.returned_count",
+      "      THEN 1 ELSE 0 END AS truncated,",
+      "    a.transfer_weight_total AS transfer_weight_total",
+      "  FROM operator_source s CROSS JOIN operator_prefix_summary p CROSS JOIN operator_admitted_summary a",
+      ")"
     ].join("\n"),
   ];
   const operatorRows = [
     "operator_rows AS MATERIALIZED (",
     "  SELECT 0 AS kind, 0 AS seq, NULL AS id, NULL AS state,",
     "    NULL AS name_hex, NULL AS active_x_user_id_hex, NULL AS x_name_hex,",
-    "    CASE WHEN (SELECT count(*) FROM operator_ids) > 100 THEN 100",
-    "      ELSE (SELECT count(*) FROM operator_ids) END AS selected_count,",
-    "    (SELECT count(*) FROM operator_prefix) AS returned_count,",
-    "    CASE WHEN (SELECT count(*) FROM operator_ids) > 100 THEN 1 ELSE 0 END AS input_overflow,",
-    "    CASE WHEN (SELECT count(*) FROM operator_ids) > 100 OR",
-    "      (CASE WHEN (SELECT count(*) FROM operator_ids) > 100 THEN 100",
-    "        ELSE (SELECT count(*) FROM operator_ids) END) >",
-    "      (SELECT count(*) FROM operator_prefix) THEN 1 ELSE 0 END AS truncated,",
-    "    1024 + (SELECT coalesce(sum(iw + CASE WHEN ok = 1 THEN mw ELSE 0 END), 0)",
-    "      FROM operator_admitted) AS transfer_weight_total",
+    "    s.selected_count AS selected_count,",
+    "    s.returned_count AS returned_count,",
+    "    s.input_overflow AS input_overflow,",
+    "    s.truncated AS truncated,",
+    "    s.transfer_weight_total AS transfer_weight_total",
+    "  FROM operator_summary s",
     "  UNION ALL",
     "  SELECT 1, a.seq, a.id_hex,",
     "    CASE WHEN a.state = 'known' AND a.ok = 0 THEN 'unavailable' ELSE a.state END,",
@@ -817,12 +867,8 @@ export function buildStagedAuditListComposedSql(where: string): string {
     "    CASE WHEN a.ok = 1 AND a.x_name IS NOT NULL THEN hex(CAST(a.x_name AS BLOB)) END,",
     "    NULL, NULL, NULL, NULL, NULL",
     "  FROM operator_admitted a",
-    ")",
+    ")"
   ].join("\n");
-  if ((operatorCtes.join("\n") + "\n" + operatorRows).includes("?")) {
-    throw new Error("composed operator SQL must not add a bind");
-  }
-
   const headerFields = [
     "selected_count", "identity_cutoff", "first_identity_unavailable", "metadata_truncated",
     "identity_weight_total", "metadata_weight_total", "metadata_transfer_weight_total",
@@ -974,7 +1020,6 @@ export function buildStagedAuditListComposedSql(where: string): string {
     ...operatorCtes,
     operatorRows,
     diffTotals,
-    operatorSource,
     header,
   ];
 
