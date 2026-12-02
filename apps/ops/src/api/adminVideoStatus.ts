@@ -51,10 +51,18 @@ async function post(
 ): Promise<AdminVideoMutationResult> {
   try {
     const res = await fetchFn(url, {
-      method: "POST", credentials: "same-origin", cache: "no-store",
+      method: "POST", credentials: "same-origin", cache: "no-store", redirect: "manual",
       headers: { accept: "application/json", "content-type": "application/json" },
       body: JSON.stringify(body),
     });
+    // A write might already have committed before a redirect was returned.
+    // Never follow it (307/308 can replay the POST body) or trust a final
+    // redirected response as the selected mutation receipt. Refetch state,
+    // not the mutation; do not expose the redirect destination or body.
+    if (res.redirected || res.type === "opaqueredirect" || res.type === "opaque" ||
+        res.status === 0 || (res.status >= 300 && res.status < 400)) {
+      throw new Error("Unexpected admin video mutation redirect or opaque receipt");
+    }
     if (res.status === 401) return { ok: false, message: "ログイン状態を再確認してください。", retryable: true };
     if (res.status === 403) return { ok: false, message: "管理者権限がありません。", retryable: true };
     if (res.status === 404 || res.status === 501)

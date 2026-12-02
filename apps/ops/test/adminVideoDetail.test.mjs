@@ -538,6 +538,70 @@ test("MIG-0729 U02: 400/422 validation must not refresh; 409/5xx conflicts do", 
     "HTTP validation failure must never become success even if JSON says ok:true");
 });
 
+test("MIG-0729 U02: all provisional writes refuse redirect and opaque receipts without reading or replaying them", async () => {
+  const form = new FormData();
+  form.set("video_id", "v1");
+  form.set("status", "private");
+  form.set("case_type", "void");
+  form.set("private_note", "PRIVATE_NOTE_CANARY");
+  form.set("review_event_id", "e1");
+  const invalid = {
+    ok: false, message: "通信状態を確認し、作品の現在の状態を再取得してください。", retryable: true,
+  };
+  const receipts = [
+    ...[300, 301, 302, 303, 304, 305, 307, 308, 399].map(status => ({ status, type: "basic", redirected: false })),
+    { status: 0, type: "opaqueredirect", redirected: false },
+    { status: 0, type: "opaque", redirected: false },
+    { status: 0, type: "error", redirected: false },
+    ...[200, 401, 403, 404, 409, 500].map(status => ({ status, type: "basic", redirected: true })),
+  ];
+  for (const [index, kind] of ["approve", "approveAndNext", "setStatus", "moderation"].entries()) {
+    for (const receipt of receipts) {
+      let calls = 0, bodyReads = 0;
+      const fetchFn = async (path, init) => {
+        calls++;
+        assert.equal(path, index === 3 ? "/api/admin/moderation/cases" : "/api/admin/videos/v1/status");
+        assert.equal(init.method, "POST");
+        assert.equal(init.redirect, "manual");
+        assert.equal(init.credentials, "same-origin");
+        assert.equal(init.cache, "no-store");
+        const body = JSON.parse(init.body);
+        assert.equal(body.video_id, "v1");
+        if (kind === "moderation") assert.equal(body.private_note, "PRIVATE_NOTE_CANARY");
+        if (kind === "approveAndNext") assert.equal(body.and_next, "1");
+        return {
+          ...receipt,
+          async json() {
+            bodyReads++;
+            return { ok: true, message: "PRIVATE_REDIRECT_CANARY", nextHref: "/admin/videos/other?event=e1" };
+          },
+        };
+      };
+      const action = kind === "moderation" ? createModerationCaseAction(fetchFn)
+        : createAdminVideoStatusActions(fetchFn)[kind];
+      assert.deepEqual(await action(form), invalid);
+      assert.equal(calls, 1);
+      assert.equal(bodyReads, 0);
+    }
+  }
+  let calls = 0;
+  const success = createAdminVideoStatusActions(async (_path, init) => {
+    calls++;
+    assert.equal(init.redirect, "manual");
+    return json(200, { ok: true, nextHref: "/admin/videos/next?event=e1" });
+  });
+  assert.deepEqual(await success.approveAndNext(form),
+    { ok: true, nextHref: "/admin/videos/next?event=e1" });
+  assert.equal(calls, 1);
+  const failure = createModerationCaseAction(async (_path, init) => {
+    calls++;
+    assert.equal(init.redirect, "manual");
+    throw Error("PRIVATE_NETWORK_CANARY");
+  });
+  assert.deepEqual(await failure(form), invalid);
+  assert.equal(calls, 2);
+});
+
 test("MIG-0729 U02: nextHref must stay within one admin video detail", () => {
   for (const link of ["/admin/videos/next", "/admin/videos/next?event=e1"]) {
     assert.equal(safeAdminNextHref(link), true, link);
