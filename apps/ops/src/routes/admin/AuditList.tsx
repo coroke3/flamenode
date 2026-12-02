@@ -1,6 +1,6 @@
 import * as React from "react";
 import { useLocation } from "react-router-dom";
-import { createAdminAuditApi, type AdminAuditListResponseWithDiffSummary, type AuditAuditApi } from "../../api/adminAudit.js";
+import { createAdminAuditApi, type AdminAuditListResponseWithDiffSummary, type AuditActorSnapshotReceipt, type AuditAuditApi } from "../../api/adminAudit.js";
 import type { OpsFetch, OpsResult } from "../../api/read.js";
 import { auditDetailSegment, auditViewHref, parseAuditListQuery, type AuditListQuery, type AuditView } from "../../lib/auditListQuery.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
@@ -236,10 +236,19 @@ type AuditActorSnapshot = {
 type AuditActorSnapshotParseResult =
   | { status: "null" }
   | { status: "known"; snapshot: AuditActorSnapshot }
+  | { status: "deferred" }
   | { status: "unavailable" };
 
-/** Prefer immutable audit-time identity; only genuine SQL NULL permits a live-operator fallback. */
-export function parseAuditActorSnapshot(raw: string | null): AuditActorSnapshotParseResult {
+/** A present receipt is authoritative; only its SQL-NULL state permits live fallback. */
+export function parseAuditActorSnapshot(
+  raw: string | null,
+  receipt?: AuditActorSnapshotReceipt,
+): AuditActorSnapshotParseResult {
+  if (receipt !== undefined) {
+    if (receipt.status === "null") return { status: "null" };
+    if (receipt.status === "deferred") return { status: "deferred" };
+    return { status: "unavailable" };
+  }
   if (raw === null) return { status: "null" };
   try {
     const value: unknown = JSON.parse(raw);
@@ -267,14 +276,16 @@ export function parseAuditActorSnapshot(raw: string | null): AuditActorSnapshotP
 }
 
 function ActorLabel({ row, operators }: { row: AuditRow; operators: Map<string,Operator> }): React.ReactElement {
-  const parsed = parseAuditActorSnapshot(row.actor_snapshot_json);
+  const parsed = parseAuditActorSnapshot(row.actor_snapshot_json, row.actorSnapshotReceipt);
   const snapshot = parsed.status === "known" ? parsed.snapshot : null;
   // A present-but-unavailable historical value is not SQL NULL. Never replace
   // it with mutable current-user data; fallback is permitted only for SQL NULL.
   const operator = parsed.status === "null" ? operators.get(row.actor_user_id) : undefined;
   const displayName = parsed.status === "unavailable"
     ? "履歴スナップショット利用不可"
-    : snapshot?.discord_name ?? operator?.name ?? row.actor_user_id;
+    : parsed.status === "deferred"
+      ? "履歴スナップショット読込待ち"
+      : snapshot?.discord_name ?? operator?.name ?? row.actor_user_id;
   const xId = snapshot
     ? snapshot.x_user_id
     : parsed.status === "null" ? operator?.active_x_user_id ?? null : null;

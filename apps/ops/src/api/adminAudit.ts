@@ -61,9 +61,17 @@ export type AuditDiffSummary =
   | { status: "known"; count: number; keys: string[] }
   | { status: "unavailable" };
 
+export type AuditActorSnapshotReceipt =
+  | { status: "null" }
+  | { status: "deferred"; storage: "text" | "blob"; byteLength: number }
+  | { status: "unavailable"; reason: "unsupported_storage" | "invalid_receipt" };
+
 export type AdminAuditListResponseWithDiffSummary =
   Omit<AdminAuditListResponse, "rows"> & {
-    rows: Array<AdminAuditListResponse["rows"][number] & { diffSummary?: AuditDiffSummary }>;
+    rows: Array<AdminAuditListResponse["rows"][number] & {
+      diffSummary?: AuditDiffSummary;
+      actorSnapshotReceipt?: AuditActorSnapshotReceipt;
+    }>;
   };
 
 function parseAuditDiffSummary(value: unknown): AuditDiffSummary | null {
@@ -84,6 +92,39 @@ function parseAuditDiffSummary(value: unknown): AuditDiffSummary | null {
     if (keys[index - 1] >= keys[index]) return null;
   }
   return { status: "known", count, keys: [...keys] };
+}
+
+function parseAuditActorSnapshotReceipt(value: unknown): AuditActorSnapshotReceipt | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const read = (key: string): unknown => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    return descriptor && "value" in descriptor ? descriptor.value : undefined;
+  };
+  const hasExactKeys = (expected: string[]): boolean => {
+    const keys = Object.keys(value);
+    return keys.length === expected.length && expected.every(key => Object.hasOwn(value, key));
+  };
+  const status = read("status");
+  if (status === "null") {
+    return hasExactKeys(["status"]) ? { status: "null" } : null;
+  }
+  if (status === "deferred") {
+    if (!hasExactKeys(["status", "storage", "byteLength"])) return null;
+    const storage = read("storage");
+    const byteLength = read("byteLength");
+    if ((storage !== "text" && storage !== "blob") ||
+        typeof byteLength !== "number" || !Number.isSafeInteger(byteLength) || byteLength < 0) {
+      return null;
+    }
+    return { status: "deferred", storage, byteLength };
+  }
+  if (status === "unavailable") {
+    if (!hasExactKeys(["status", "reason"])) return null;
+    const reason = read("reason");
+    if (reason !== "unsupported_storage" && reason !== "invalid_receipt") return null;
+    return { status: "unavailable", reason };
+  }
+  return null;
 }
 
 export type AuditPayloadField = "before" | "after" | "inverse";
@@ -168,14 +209,24 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
           return { status: "unavailable" };
         }
         const summaryDescriptor = Object.getOwnPropertyDescriptor(rawRow, "diffSummary");
-        if (!summaryDescriptor) {
-          rows.push(parsedRow); // Older API head: preserve CURRENT list behavior.
-          continue;
+        const snapshotDescriptor = Object.getOwnPropertyDescriptor(rawRow, "actorSnapshotReceipt");
+        if ((summaryDescriptor && !("value" in summaryDescriptor)) ||
+            (snapshotDescriptor && !("value" in snapshotDescriptor))) {
+          return { status: "unavailable" };
         }
-        if (!("value" in summaryDescriptor)) return { status: "unavailable" };
-        const diffSummary = parseAuditDiffSummary(summaryDescriptor.value);
-        if (!diffSummary) return { status: "unavailable" };
-        rows.push({ ...parsedRow, diffSummary });
+        const diffSummary = summaryDescriptor
+          ? parseAuditDiffSummary(summaryDescriptor.value) : undefined;
+        const actorSnapshotReceipt = snapshotDescriptor
+          ? parseAuditActorSnapshotReceipt(snapshotDescriptor.value) : undefined;
+        if ((summaryDescriptor && !diffSummary) ||
+            (snapshotDescriptor && !actorSnapshotReceipt)) {
+          return { status: "unavailable" };
+        }
+        rows.push({
+          ...parsedRow,
+          ...(summaryDescriptor ? { diffSummary: diffSummary! } : {}),
+          ...(snapshotDescriptor ? { actorSnapshotReceipt: actorSnapshotReceipt! } : {}),
+        });
       }
       return { status: "ok", data: { ...parsed.data, rows } };
     },

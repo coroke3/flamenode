@@ -169,6 +169,61 @@ test("MIG-0733 U01: list preserves and validates the optional diffSummary handof
   }
 });
 
+test("MIG-0733 U01: list validates the optional actorSnapshotReceipt handoff", async () => {
+  const valid = [
+    { status: "null" },
+    { status: "deferred", storage: "text", byteLength: 41 },
+    { status: "deferred", storage: "blob", byteLength: 0 },
+    { status: "unavailable", reason: "unsupported_storage" },
+    { status: "unavailable", reason: "invalid_receipt" },
+  ];
+  for (const receipt of valid) {
+    const payload = {
+      ...sample,
+      rows: [row({
+        actor_snapshot_json: '{"discord_name":"LEGACY_NAME"}',
+        actorSnapshotReceipt: receipt,
+      })],
+    };
+    const result = await createAdminAuditApi(async () =>
+      new Response(JSON.stringify(payload), { status: 200 })).list(parseAuditListQuery(""));
+    assert.equal(result.status, "ok");
+    if (result.status === "ok") {
+      assert.deepEqual(result.data.rows[0].actorSnapshotReceipt, receipt);
+    }
+  }
+
+  const legacy = await createAdminAuditApi(async () =>
+    new Response(JSON.stringify(sample), { status: 200 })).list(parseAuditListQuery(""));
+  assert.equal(legacy.status, "ok");
+  if (legacy.status === "ok") {
+    assert.equal(Object.hasOwn(legacy.data.rows[0], "actorSnapshotReceipt"), false,
+      "older API heads retain the legacy snapshot parser");
+  }
+
+  const invalid = [
+    null,
+    [],
+    { status: "null", reason: "invalid_receipt" },
+    { status: "deferred", storage: "other", byteLength: 1 },
+    { status: "deferred", storage: "text", byteLength: -1 },
+    { status: "deferred", storage: "text", byteLength: 1.5 },
+    { status: "deferred", storage: "text", byteLength: Number.MAX_SAFE_INTEGER + 1 },
+    { status: "deferred", storage: "text", byteLength: 1, inline: "{}" },
+    { status: "unavailable" },
+    { status: "unavailable", reason: "unknown" },
+    { status: "inline", hex: "7b7d" },
+  ];
+  for (const receipt of invalid) {
+    const result = await createAdminAuditApi(async () =>
+      new Response(JSON.stringify({
+        ...sample,
+        rows: [row({ actorSnapshotReceipt: receipt })],
+      }), { status: 200 })).list(parseAuditListQuery(""));
+    assert.equal(result.status, "unavailable", JSON.stringify(receipt));
+  }
+});
+
 test("MIG-0733 U04: every audit read rejects followed redirects before status/body mapping", async () => {
   const requests = [];
   const responses = [];
@@ -1612,6 +1667,48 @@ test("MIG-0733: only genuine SQL NULL permits live actor fallback", () => {
   },liveOperators);
   assert.match(validNullFields,/op1/);
   assert.doesNotMatch(validNullFields,/LIVE_NAME|LIVE_X_NAME|@new/);
+});
+
+test("MIG-0733: actorSnapshotReceipt is authoritative across all three list views", () => {
+  const api = {
+    list: async () => ({ status: "unavailable" }),
+    payload: async () => ({ status: "unavailable" }),
+  };
+  const operators = [
+    { id: "op1", name: "LIVE_DISCORD", x_name: "LIVE_X_NAME", active_x_user_id: "LIVE_X_ID" },
+  ];
+  const legacySnapshot = JSON.stringify({
+    discord_name: "LEGACY_DISCORD",
+    x_name: "LEGACY_X_NAME",
+    x_user_id: "LEGACY_X_ID",
+  });
+  const render = (view, receipt) => renderToStaticMarkup(React.createElement(AuditListContent, {
+    query: parseAuditListQuery("?view=" + view),
+    state: {
+      status: "ok",
+      data: {
+        ...sample,
+        rows: [row({ actor_snapshot_json: legacySnapshot, actorSnapshotReceipt: receipt })],
+        operators,
+      },
+    },
+    api,
+  }));
+
+  for (const view of ["table", "timeline", "cards"]) {
+    const deferred = render(view, { status: "deferred", storage: "text", byteLength: 64 });
+    assert.match(deferred, /履歴スナップショット読込待ち/, view);
+    assert.doesNotMatch(deferred, /LEGACY_DISCORD|LEGACY_X_NAME|LEGACY_X_ID|LIVE_DISCORD|LIVE_X_NAME|LIVE_X_ID/, view);
+
+    const unavailable = render(view, { status: "unavailable", reason: "invalid_receipt" });
+    assert.match(unavailable, /履歴スナップショット利用不可/, view);
+    assert.doesNotMatch(unavailable, /LEGACY_DISCORD|LEGACY_X_NAME|LEGACY_X_ID|LIVE_DISCORD|LIVE_X_NAME|LIVE_X_ID/, view);
+
+    const genuineNull = render(view, { status: "null" });
+    assert.match(genuineNull, /LIVE_X_NAME/, view);
+    assert.match(genuineNull, /@LIVE_X_ID/, view);
+    assert.doesNotMatch(genuineNull, /LEGACY_DISCORD|LEGACY_X_NAME|LEGACY_X_ID/, view);
+  }
 });
 
 test("MIG-0733 U04: read-only audit detail never exposes restore action without explicit acceptance flag", () => {
