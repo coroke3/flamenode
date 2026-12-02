@@ -51,7 +51,10 @@ export function buildSlotBatchCasMutation(input: SlotBatchMutationInput): SQL {
     throw new Error("slot_batch_mutation_invalid_timestamp");
   }
   const label = input.label?.trim();
-  if (kind === "update-labels" && (!label || label.length > 200)) {
+  // A caller bypassing the FormData-compatible wire contract must not
+  // bind ill-formed text and audit a different Unicode value.
+  if (kind === "update-labels" && (!label || label.length > 200 ||
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(label))) {
     throw new Error("slot_batch_mutation_invalid_label");
   }
   const snapshot = JSON.stringify(input.rows.map((row) => ({

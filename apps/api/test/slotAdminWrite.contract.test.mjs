@@ -110,3 +110,19 @@ test("MIG-0656 U01b: valid inactive-mode fields are checked but omitted from out
     mode: "count", count: 1, another_unrecognized_key: "discard",
   }), { mode: "count", count: 1, start_index: 1 });
 });
+
+test("MIG-0656 U01: scalar slot labels retain CURRENT native FormData Unicode semantics", () => {
+  for (const raw of ["\uD800", "\uDC00", " \uD800A\uDC00 ", "\uD800\uD800\uDC00",
+    "日本語😀", "\uDC00\uD800\uDC00", "a\u0000b", "x".repeat(39) + "\uD800"]) {
+    const form = new FormData();
+    form.set("label", raw);
+    const expected = form.get("label").trim();
+    assert.equal(SlotGenerateBodySchema.parse({ mode: "count", label_prefix: raw }).label_prefix, expected);
+    assert.equal(SlotBatchLabelsBodySchema.parse({ slot_ids: ["a"], label: raw }).label, expected);
+  }
+  for (const n of [40, 41, 200, 201]) {
+    const raw = "\uD800".repeat(n);
+    assert.equal(SlotGenerateBodySchema.safeParse({ mode: "count", label_prefix: raw }).success, n <= 40);
+    assert.equal(SlotBatchLabelsBodySchema.safeParse({ slot_ids: ["a"], label: raw }).success, n <= 200);
+  }
+});

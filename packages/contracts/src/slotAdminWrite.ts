@@ -13,7 +13,15 @@ import { z } from "zod";
 const slotCount = z.number().int().min(1).max(100);
 const slotInterval = z.number().int().min(1).max(1440);
 const slotStartIndex = z.number().int().min(0).max(9999);
-const slotLabelPrefix = z.string().trim().max(40).nullish();
+/** CURRENT receives these scalar text fields as FormData USVStrings.
+ * JSON permits isolated UTF-16 surrogates; normalize them before preparing
+ * D1 and strict audit so the same valid UTF-8 bytes reach both.
+ */
+function normalizeSlotFormText(value: string): string {
+  return value.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g,
+    part => part.length === 2 ? part : "\uFFFD");
+}
+const slotLabelPrefix = z.string().trim().max(40).transform(normalizeSlotFormText).nullish();
 
 /**
  * CURRENT has one batchSchema for both generation modes, so the fields of the
@@ -75,7 +83,7 @@ export const SlotBatchIdsBodySchema = z.object({
 export type SlotBatchIdsBody = z.infer<typeof SlotBatchIdsBodySchema>;
 
 export const SlotBatchLabelsBodySchema = SlotBatchIdsBodySchema.and(
-  z.object({ label: z.string().trim().min(1).max(200) }),
+  z.object({ label: z.string().trim().min(1).max(200).transform(normalizeSlotFormText) }),
 );
 export type SlotBatchLabelsBody = z.infer<typeof SlotBatchLabelsBodySchema>;
 

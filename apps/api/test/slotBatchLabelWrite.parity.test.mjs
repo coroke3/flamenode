@@ -333,3 +333,28 @@ test("MIG-0656 U04: fake writeGuard uses the actual canonical 5-field audit acto
     });
   } finally { s.sqlite.close(); }
 });
+
+test("SA-064: escaped JSON surrogate labels preserve CURRENT bytes and strict audit", async () => {
+  for (const label of ["\uD800", "\uDC00", "日本語😀", "a\u0000b", " \uD800\uD800\uDC00 "]) {
+    const s=setup();
+    try {
+      const form=new FormData();
+      form.set("label",label);
+      const expected=form.get("label").trim();
+      const result=await s.patch({slot_ids:["a","b"],label});
+      assert.equal(result.status,200,await result.clone().text());
+      for (const id of ["a","b"]) {
+        const row=s.sqlite.prepare("SELECT version,hex(CAST(slot_label AS BLOB)) AS label_hex FROM slots WHERE id=?").get(id);
+        assert.equal(row.label_hex,Buffer.from(expected,"utf8").toString("hex").toUpperCase());
+        assert.equal(row.version,2);
+        const audit=s.sqlite.prepare("SELECT after_json FROM audit_logs WHERE target_id=?").get(id);
+        assert.equal(JSON.parse(audit.after_json).slot_label,expected);
+      }
+      assert.equal(s.slot("c").slot_label,"old");
+      assert.equal(s.stats.batches,1);
+      assert.ok(s.stats.reads<=2);
+      assert.equal(s.count("audit_logs"),2);
+      assert.equal(s.count("static_rebuild_queue"),3);
+    } finally {s.sqlite.close();}
+  }
+});

@@ -535,3 +535,25 @@ test("MIG-0656 U04s: SA-058 refuses absent parent Auth.js, missing cookie and fo
     }finally{s.sqlite.close();}
   }
 });
+
+test("SA-058: escaped JSON surrogate labels preserve CURRENT bytes and strict audit", async () => {
+  for (const prefix of ["\uD800", "\uDC00", "日本語😀", "a\u0000b", " \uD800\uD800\uDC00 "]) {
+    const s=setup();
+    try {
+      const form=new FormData();
+      form.set("label_prefix",prefix);
+      const expected=form.get("label_prefix").trim()+"1";
+      const result=await s.post({...countInput(1,1),label_prefix:prefix});
+      assert.equal(result.status,200,await result.clone().text());
+      const row=s.sqlite.prepare("SELECT id,hex(CAST(slot_label AS BLOB)) AS label_hex FROM slots").get();
+      assert.equal(row.label_hex,Buffer.from(expected,"utf8").toString("hex").toUpperCase());
+      const audit=s.sqlite.prepare("SELECT after_json FROM audit_logs WHERE target_id=?").get(row.id);
+      assert.equal(JSON.parse(audit.after_json).slot_label,expected);
+      assert.equal(s.stats.batches,1);
+      assert.ok(s.stats.reads<=2);
+      assert.equal(s.n("slots"),1);
+      assert.equal(s.n("audit_logs"),1);
+      assert.equal(s.n("static_rebuild_queue"),3);
+    } finally {s.sqlite.close();}
+  }
+});

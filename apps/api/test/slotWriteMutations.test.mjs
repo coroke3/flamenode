@@ -182,6 +182,8 @@ test("MIG-0656 U02b-3: invalid inputs are rejected before any SQL is built", () 
     {kind:"delete-available",eventId:"event_1",rows:["a","b","c","d"].map(id=>makeRow(id))},
     {kind:"update-labels",eventId:"event_1",rows:[a],updatedAt:1,label:" "},
     {kind:"update-labels",eventId:"event_1",rows:[a],updatedAt:1,label:"x".repeat(201)},
+    {kind:"update-labels",eventId:"event_1",rows:[a],updatedAt:1,label:"\uD800"},
+    {kind:"update-labels",eventId:"event_1",rows:[a],updatedAt:1,label:"a\uDC00b"},
     {kind:"update-labels",eventId:"event_1",rows:[a],updatedAt:1.5,label:"ok"},
     {kind:"release-reserved",eventId:"event_1",rows:[makeRow("a",{version:NaN})],updatedAt:10},
     {kind:"release-reserved",eventId:"event_1",rows:[a]},

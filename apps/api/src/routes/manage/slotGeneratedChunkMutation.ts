@@ -53,7 +53,8 @@ function validateChunk(
         (mode === "time" && row.start_time === null) ||
         (mode === "count" && row.start_time !== null) ||
         (mode === "time" && row.slot_label !== null) ||
-        (mode === "count" && (typeof row.slot_label !== "string" || !row.slot_label.trim())) ||
+        (mode === "count" && (typeof row.slot_label !== "string" || !row.slot_label.trim() ||
+          /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(row.slot_label))) ||
         row.updated_at !== timestamp || orders.has(row.sort_order) ||
         row.reserved_by_user_id !== null || row.x_user_id !== null ||
         row.reserved_x_id_snapshot !== null || row.display_name !== null ||
