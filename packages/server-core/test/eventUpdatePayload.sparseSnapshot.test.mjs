@@ -14,6 +14,8 @@ test("stage-question mutation planner rejects sparse snapshots before iteration 
     { name: "numeric existing row", existing: [1], next: [], deletedAnswers: [] },
     { name: "string next row", existing: [], next: ["invalid"], deletedAnswers: [] },
     { name: "boolean deleted answer", existing: [], next: [], deletedAnswers: [false] },
+    { name: "array existing row", existing: [[]], next: [], deletedAnswers: [] },
+    { name: "Date next row", existing: [], next: [new Date(0)], deletedAnswers: [] },
   ];
 
   for (const item of cases) {
