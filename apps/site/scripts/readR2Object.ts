@@ -40,22 +40,34 @@ export async function readR2Json(options: {
   if(size>maxBytes){discardBody();throw budgetError;}
   if(!response.body)throw new Error("R2 object response body missing");
   const reader=response.body.getReader();
-  let total=0;const chunks:Uint8Array[]=[];
+  let total=0;
+  // Transport segmentation is not a memory bound. Copy each chunk into a
+  // geometrically grown buffer instead of retaining every transport view
+  // (and its possibly larger backing allocation). Never exceed maxBytes.
+  let bytes=new Uint8Array(0);
   try {
     while(true){
       const {done,value}=await reader.read();
       if(done)break;
-      total+=value.byteLength;
-      if(total>maxBytes)throw budgetError;
-      chunks.push(value);
+      if(!(value instanceof Uint8Array))throw new Error("invalid stream chunk");
+      const next=total+value.byteLength;
+      if(next>maxBytes)throw budgetError;
+      if(next>bytes.length){
+        const capacity=Math.min(maxBytes,Math.max(next,bytes.length*2,4096));
+        const grown=new Uint8Array(capacity);
+        grown.set(bytes.subarray(0,total));
+        bytes=grown;
+      }
+      if(value.byteLength)bytes.set(value,total);
+      total=next;
     }
   }catch(error){
     try {void reader.cancel().catch(()=>undefined);} catch { /* Preserve the failure. */ }
     if(error===budgetError)throw budgetError;
     throw new Error("R2 read failed (stream)");
   }finally{reader.releaseLock();}
-  const bytes=new Uint8Array(total);
-  let at=0;for(const chunk of chunks){bytes.set(chunk,at);at+=chunk.length;}
-  try {return JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)) as unknown;}
+  // Decode only after the complete receipt: a later overflow or read error
+  // must still take precedence over malformed UTF-8 in an earlier chunk.
+  try {return JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes.subarray(0,total))) as unknown;}
   catch{throw new Error("R2 object is not valid UTF-8 JSON");}
 }
