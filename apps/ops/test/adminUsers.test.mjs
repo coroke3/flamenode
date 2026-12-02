@@ -139,7 +139,7 @@ test("MIG-0731 U01: list receipts match the exact Hono view, search and page cap
   assert.equal((await read(permissions, { view: "permissions", q: "ignored", status: "ignored", page: "9" })).status, "ok");
   assert.deepEqual(await read({ ...permissions, users: fixture.users }, { view: "permissions" }), { status: "unavailable" });
   const x = { id: "x1", x_name: "X", icon_url: null, approval_status: "approved",
-    primary_auth_user_id: null, primary_auth_user_name: null, linked_auth_user_count: 2, active_holder_count: 1 };
+    primary_auth_user_id: "u1", primary_auth_user_name: null, linked_auth_user_count: 2, active_holder_count: 1 };
   const xid = { ...fixture, view: "xid", users: [], xUsers: [x] };
   assert.equal((await read(xid, { view: "xid", q: "test", status: "ignored" })).status, "ok");
   assert.deepEqual(await read({ ...xid, users: fixture.users }, { view: "xid", q: "test" }), { status: "unavailable" });
@@ -180,10 +180,46 @@ test("MIG-0731 U01: Discord status receipts match projected Hono predicates", as
   }
 });
 
+test("MIG-0731 U01: X-ID primary identity and link counts agree without assuming orphan names", async () => {
+  const row = { id: "x1", x_name: "X", icon_url: null, approval_status: "approved",
+    primary_auth_user_id: null, primary_auth_user_name: null,
+    linked_auth_user_count: 0, active_holder_count: 0 };
+  const read = async (patch) => {
+    let calls = 0;
+    const api = createAdminUsersApi(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/admin-read/users?view=xid");
+      assert.equal(init.cache, "no-store");
+      return response(200, { ...fixture, view: "xid", q: "", users: [], xUsers: [{ ...row, ...patch }] });
+    });
+    const result = await api.getUsers({ view: "xid" });
+    assert.equal(calls, 1);
+    return result;
+  };
+  for (const good of [
+    {},
+    { linked_auth_user_count: 1, primary_auth_user_id: "orphan" },
+    { linked_auth_user_count: 2, active_holder_count: 1, primary_auth_user_id: "orphan", primary_auth_user_name: "Another linked user" },
+    { linked_auth_user_count: 1, primary_auth_user_id: "", primary_auth_user_name: "" },
+    { linked_auth_user_count: 1, primary_auth_user_id: "u1", primary_auth_user_name: null },
+    { linked_auth_user_count: Number.MAX_SAFE_INTEGER, active_holder_count: Number.MAX_SAFE_INTEGER, primary_auth_user_id: "u1" },
+  ]) assert.equal((await read(good)).status, "ok");
+  for (const bad of [
+    { primary_auth_user_id: "u1" },
+    { primary_auth_user_id: "" },
+    { primary_auth_user_name: "" },
+    { primary_auth_user_name: "Unlinked" },
+    { linked_auth_user_count: 1 },
+    { linked_auth_user_count: 2, active_holder_count: 1, primary_auth_user_name: "Name only" },
+    { active_holder_count: 1 },
+    { linked_auth_user_count: 1, active_holder_count: 2, primary_auth_user_id: "u1" },
+  ]) assert.deepEqual(await read(bad), { status: "unavailable" });
+});
+
 test("MIG-0731 U01: list rejects incomplete pages and contradictory degraded receipts", async () => {
   const read = (body, query) => createAdminUsersApi(async () => response(200, body)).getUsers(query);
   const xRow = { id: "x", x_name: "X", icon_url: null, approval_status: "approved",
-    primary_auth_user_id: null, primary_auth_user_name: null,
+    primary_auth_user_id: "u1", primary_auth_user_name: null,
     linked_auth_user_count: 2, active_holder_count: 1 };
   for (const view of ["discord", "xid"]) {
     const payload = (page, total, count, degraded = false) => ({
@@ -475,7 +511,7 @@ test("MIG-0731 U01/U02: chronological receipts preserve the producer's raw desce
 
 test("MIG-0731 U01/U02: X-ID list, detail and edit receipts preserve SQLite BINARY ordering", async () => {
   const xRow = { id: "x", x_name: "X", icon_url: null, approval_status: "approved",
-    primary_auth_user_id: null, primary_auth_user_name: null,
+    primary_auth_user_id: "u1", primary_auth_user_name: null,
     linked_auth_user_count: 2, active_holder_count: 1 };
   const edit = { user: { id: "u1", name: null, role: "user", is_banned: 0,
     can_create_events: 1, is_notification_enabled: 1 }, truncated: false };

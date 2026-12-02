@@ -128,9 +128,18 @@ function validUserList(data: AdminUsersResponse, query: UsersQuery): boolean {
       (data.permissionSettings.default_editable_fields !== null ||
         data.permissionSettings.upcoming_editable_fields !== null)) return false;
   if (data.degraded && data.paging.total !== 0) return false;
-  return data.xUsers.every(row => Number.isSafeInteger(row.linked_auth_user_count) &&
-    Number.isSafeInteger(row.active_holder_count) && row.linked_auth_user_count >= 0 &&
-    row.active_holder_count >= 0 && row.active_holder_count <= row.linked_auth_user_count);
+  return data.xUsers.every(row => {
+    const count = row.linked_auth_user_count;
+    if (!Number.isSafeInteger(count) || count < 0 ||
+        !Number.isSafeInteger(row.active_holder_count) || row.active_holder_count < 0 ||
+        row.active_holder_count > count) return false;
+    // The primary ID and COUNT use the same link predicate. The primary
+    // name is selected with an inner join and may differ for orphan links.
+    // A legacy empty-string ID is not SQL NULL; do not infer its validity.
+    return count === 0
+      ? row.primary_auth_user_id === null && row.primary_auth_user_name === null
+      : row.primary_auth_user_id !== null;
+  });
 }
 
 // Match the current Hono detail producer's independent LIMITs and exact
