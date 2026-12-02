@@ -1666,14 +1666,22 @@ test("MIG-0721 U02d: danger forms reject invalid and duplicate submits, and reti
       assert.equal(requests.length, 0, scenario.port + ": programmatic confirmation bypass");
       assert.match(alert().textContent, /完全一致/);
       if (scenario.port === "renameEvent") {
-        for (const invalid of ["event-1", ".", "bad/id", " new-event "]) {
+        for (const invalid of ["event-1", ".", "bad/id", " new-event ", "x".repeat(65), "日本語"]) {
           await fill("event-1", invalid);
+          assert.equal(container.querySelector('button[type="submit"]').disabled, true, invalid);
           await submit();
           assert.equal(requests.length, 0, invalid);
           assert.match(alert().textContent, /有効なイベントID/);
         }
       }
       await fill("event-1");
+      assert.equal(container.querySelector('button[type="submit"]').disabled, false);
+      if (scenario.port === "renameEvent") {
+        const input = container.querySelector('[name="new_event_id"]');
+        const pattern = new RegExp("^(?:" + input.pattern + ")$", "v");
+        assert.ok(pattern.test("new-event_1"));
+        assert.equal(pattern.test("bad/id"), false);
+      }
       await submit(2);
       assert.equal(requests.length, 1, "single-flight before React commits pending state");
       assert.equal(container.querySelector('button[type="submit"]').disabled, true);

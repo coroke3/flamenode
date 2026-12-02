@@ -4,6 +4,11 @@ import * as React from "react";
 import type { EventFormProps } from "../../components/event/EventForm.js";
 import { Icon } from "../../components/shared/Icon.js";
 
+// Match both the HTML pattern (Unicode sets mode) and the submit-time check.
+function validNewEventId(value: string, eventId: string): boolean {
+  return value === value.trim() && /^[A-Za-z0-9_-]{1,64}$/.test(value) && value !== eventId;
+}
+
 export function RenameEventIdForm({
   eventId,
   renameEvent,
@@ -43,8 +48,7 @@ export function RenameEventIdForm({
       return;
     }
     const nextId = formData.get("new_event_id");
-    if (typeof nextId !== "string" || nextId !== nextId.trim() ||
-        !/^[A-Za-z0-9_-]{1,64}$/.test(nextId) || nextId === eventId) {
+    if (typeof nextId !== "string" || !validNewEventId(nextId, eventId)) {
       setError("現在とは異なる有効なイベントIDを入力してください。");
       return;
     }
@@ -71,12 +75,7 @@ export function RenameEventIdForm({
     });
   };
 
-  const normalizedNewId = newId.trim();
-  const canSubmit =
-    !busy &&
-    normalizedNewId.length > 0 &&
-    normalizedNewId !== eventId &&
-    confirm === eventId;
+  const canSubmit = !busy && validNewEventId(newId, eventId) && confirm === eventId;
 
   return (
     <form onSubmit={submit} style={{ display: "grid", gap: 12, marginTop: 16 }}>
@@ -92,7 +91,7 @@ export function RenameEventIdForm({
           className="fn-input"
           value={newId}
           onChange={(event) => setNewId(event.target.value)}
-          pattern="[A-Za-z0-9_-]{1,64}"
+          pattern={"[A-Za-z0-9_\\-]{1,64}"}
           maxLength={64}
           autoComplete="off"
           placeholder="例: pvsf-2026"
