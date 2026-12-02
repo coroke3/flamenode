@@ -2023,7 +2023,13 @@ export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0",
     "    finally { activeJob = null; }",
     "  }",
     "  if (url.pathname === '/__bench/noop') return new Response('ok');",
-    "  if (url.pathname === '/__bench/d1') { const n = Number(url.searchParams.get('n') || 1); for (let i = 0; i < n; i++) await env.DB.prepare('SELECT 1 AS x').first(); return new Response('ok'); }",
+    "  if (url.pathname === '/__bench/d1') {",
+    "    const raw = url.searchParams.get('n'); const n = raw === null || raw === '1' ? 1 : raw === '17' ? 17 : null;",
+    "    if (n === null) return new Response('invalid calibration count', {status:400});",
+    "    try { for (let i = 0; i < n; i++) { const row = await env.DB.prepare('SELECT 1 AS x').first(); if (row?.x !== 1) throw Error('invalid calibration row'); } }",
+    "    catch { return new Response('invalid calibration read', {status:500}); }",
+    "    return new Response('ok');",
+    "  }",
     "  if (req.method !== 'POST') return new Response('Not found', {status:404});",
     "  const before = outbound;",
     "  counts.acked = 0; counts.retried = 0;",
@@ -2184,6 +2190,16 @@ export async function runScoreDiagnosticMigration(command, args, { cwd, timeoutM
   }
 }
 
+// A successful HTTP status alone does not establish a completed fixture seed.
+export function validBackgroundSeedResponse(status, text) {
+  if (status !== 200 || typeof text !== "string") return false;
+  try {
+    const body = JSON.parse(text);
+    return body !== null && typeof body === "object" && !Array.isArray(body) &&
+      Object.keys(body).length === 1 && Object.hasOwn(body, "ok") && body.ok === true;
+  } catch { return false; }
+}
+
 async function localTarget(worker, opts) {
   const require = createRequire(path.join(ROOT,"package.json"));
   const wranglerBin = path.join(path.dirname(require.resolve("wrangler/package.json")), "bin", "wrangler.js");
@@ -2330,7 +2346,7 @@ async function localTarget(worker, opts) {
     const seed=async(spec)=>{
       const r=await fetch(base+"/__bench/seed",{method:"POST",body:JSON.stringify(spec),headers:{"content-type":"application/json"},signal:AbortSignal.timeout(120000)});
       const text=await r.text();
-      if(!r.ok) throw Error("seed failed: "+text.slice(0,400));
+      if(!validBackgroundSeedResponse(r.status,text)) throw Error("seed failed: "+text.slice(0,400));
     };
     return {run,reload,seed,cleanup,wrangler:spawnSync(process.execPath,[wranglerBin,"--version"],
       {encoding:"utf8"}).stdout.trim()};

@@ -16,7 +16,7 @@ import {
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
   WORKERS, JOBS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource, backgroundCampaignReceipt,
-  MAX_BACKGROUND_PHASE_SAMPLES, decodeBackgroundResponseBody, validBackgroundReceipt,
+  MAX_BACKGROUND_PHASE_SAMPLES, decodeBackgroundResponseBody, validBackgroundReceipt, validBackgroundSeedResponse,
   BACKGROUND_D1_COUNT_SEMANTICS, createBackgroundD1Counter,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown,
 } from "./benchmark-background-cpu.mjs";
@@ -548,6 +548,54 @@ test("MIG-0610: normal seed rejects unsuccessful or incomplete D1 receipts befor
     assert.equal(w.clears.length, 2);
     assert.deepEqual(w.stmts.map(b => b.length), [40, 5]);
   } finally { w.restore(); }
+});
+
+test("MIG-0610: D1 calibration verifies every SELECT receipt and its exact request count", async () => {
+  const w = await loadWrapper("export default { async scheduled() {}, async queue() {} };");
+  try {
+    for (const [suffix, expected] of [["", 1], ["?n=1", 1], ["?n=17", 17]]) {
+      let reads = 0;
+      const r = await w.call({ path: "/__bench/d1" + suffix, body: "{}" },
+        { DB: { prepare(sql) {
+          assert.equal(sql, "SELECT 1 AS x");
+          return { first: async () => { reads++; return { x: 1 }; } };
+        } } });
+      assert.equal(r.status, 200);
+      assert.equal(r.text, "ok");
+      assert.equal(reads, expected);
+    }
+    for (const value of ["0", "2", "-1", "17.5", "017", "NaN", "1000000000", ""]) {
+      let reads = 0;
+      const r = await w.call({ path: "/__bench/d1?n=" + value, body: "{}" },
+        { DB: { prepare() { reads++; throw Error("unexpected prepare"); } } });
+      assert.equal(r.status, 400, value);
+      assert.equal(reads, 0, value);
+    }
+    for (const failed of [null, undefined, {}, { x: "1" }, { x: 0 }, { x: 2 }, "throw"]) {
+      let reads = 0;
+      const r = await w.call({ path: "/__bench/d1?n=17", body: "{}" },
+        { DB: { prepare() { return { first: async () => {
+          reads++;
+          if (reads === 4) {
+            if (failed === "throw") throw Error("D1 failed");
+            return failed;
+          }
+          return { x: 1 };
+        } }; } } });
+      assert.equal(r.status, 500);
+      assert.notEqual(r.text, "ok");
+      assert.equal(reads, 4);
+    }
+  } finally { w.restore(); }
+});
+
+test("MIG-0610: host accepts only an explicit successful fixture seed receipt", () => {
+  assert.equal(validBackgroundSeedResponse(200, '{"ok":true}'), true);
+  assert.equal(validBackgroundSeedResponse(200, ' { "ok" : true } '), true);
+  for (const status of [201, 204, 400, 500])
+    assert.equal(validBackgroundSeedResponse(status, '{"ok":true}'), false);
+  for (const text of ["", "ok", "null", "[]", "true", "{}", '{"ok":false}', '{"ok":"true"}', '{"ok":true,"error":"partial"}', '{"other":true}', undefined])
+    assert.equal(validBackgroundSeedResponse(200, text), false);
 });
 
 test("D-14-1 verdict: max is judged against 8 ms and a noisy baseline makes 4-12 ms INCONCLUSIVE", () => {
