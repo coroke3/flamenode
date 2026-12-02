@@ -68,8 +68,11 @@ function auditManifestBucket(c: Context<AppEnv>, fallback: string): R2Bucket | u
 // A failed native text() may leave the GET body unread or partially consumed.
 // Cleanup is best effort, including throwing body/cancel getters; the
 // original read failure must win and be sanitized by the caller.
-async function releaseFailedAuditManifestRead(object: R2ObjectBody): Promise<void> {
-  try { await cancelR2BodyBestEffort(object); } catch { /* best effort */ }
+function releaseFailedAuditManifestRead(object: R2ObjectBody): void {
+  // A provider body cancellation may never settle. Initiate it once and
+  // contain cleanup failures without delaying the original fail-closed result.
+  // This is not evidence that disposal has completed.
+  try { void cancelR2BodyBestEffort(object).catch(() => undefined); } catch { /* best effort */ }
 }
 
 // A real R2 GET returns null only for absence. An existing object without
@@ -109,7 +112,7 @@ function auditManifestReadPort(bucket: R2Bucket) {
               }
               return text;
             } catch (error) {
-              await releaseFailedAuditManifestRead(object);
+              releaseFailedAuditManifestRead(object);
               throw error;
             }
           },
@@ -117,7 +120,7 @@ function auditManifestReadPort(bucket: R2Bucket) {
       } catch (error) {
         // Preserve the original fixed/sanitized error even if a malformed
         // provider's body or cancel accessor throws during cleanup.
-        await releaseFailedAuditManifestRead(object);
+        releaseFailedAuditManifestRead(object);
         throw error;
       }
     },

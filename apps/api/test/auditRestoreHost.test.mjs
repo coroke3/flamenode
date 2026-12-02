@@ -776,6 +776,62 @@ test("U01 CAS failed manifest text reads release the body without changing the o
   assert.equal(cancelled, 0);
 });
 
+test("U01 CAS failed manifest reads cannot wait indefinitely on body cancellation", async () => {
+  const manifest = { schema_version: 1, revision: 2, generated_at: 1, entities: [] };
+  const encoded = JSON.stringify(manifest);
+  for (const mode of ["direct", "create", "update"]) {
+    for (const failure of ["etag", "size", "text", "nonstring"]) {
+      let gets = 0, puts = 0, cancels = 0, mutations = 0, textReads = 0;
+      let finish, timer;
+      const pending = new Promise(resolve => { finish = resolve; });
+      const current = host({ BUCKET: {
+        get: async () => {
+          gets++;
+          const body = new ReadableStream({
+            cancel() { cancels++; return pending; },
+          });
+          return {
+            body,
+            etag: failure === "etag" ? "" : "existing",
+            size: failure === "size" ? PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES + 1 : Buffer.byteLength(encoded),
+            text: async () => {
+              textReads++;
+              if (failure === "nonstring") return {};
+              throw new Error("PRIVATE_R2_READ_CLEANUP_CANARY");
+            },
+          };
+        },
+        put: async () => { puts++; return null; },
+      } });
+      const expected = failure === "etag" ? "public_visibility_manifest_precondition_failed"
+        : failure === "size" ? "public_visibility_manifest_too_large"
+        : failure === "nonstring" ? "public_visibility_manifest_malformed"
+        : mode === "direct" ? "public_visibility_manifest_read_failed" : "public_visibility_manifest_put_failed";
+      const result = assert.rejects(
+        mode === "direct" ? current.manifest.read() : current.manifest.write(manifest, {
+          ifMatchEtag: mode === "create" ? null : "stale",
+          mutateOnConflict: latest => { mutations++; return latest; },
+        }),
+        { message: expected },
+      );
+      try {
+        await Promise.race([result, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("manifest rejection blocked on R2 body cancellation")), 1000);
+        })]);
+        assert.equal(gets, mode === "direct" ? 1 : 3);
+        assert.equal(cancels, gets, "initiate cleanup once per failed object");
+        assert.equal(puts, mode === "direct" ? 0 : 3);
+        assert.equal(mutations, 0, "malformed conflict receipt never enters the mutator");
+        assert.equal(textReads, failure === "etag" || failure === "size" ? 0 : gets);
+      } finally {
+        clearTimeout(timer);
+        finish();
+        await result;
+      }
+    }
+  }
+});
+
 test("U01 CAS PUT acknowledgement reads a native-like ETag exactly once", async () => {
   const manifest = { schema_version: 1, revision: 0, generated_at: 1, entities: [] };
   for (const condition of [null, "before", undefined]) {
