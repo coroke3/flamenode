@@ -14,7 +14,7 @@ import {
   baselineFirstExecutionOrder, evaluateBaselinePreflight, createUnmeasuredScenarioResult, runWarmCampaign,
   assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
-  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, healthDiagnosticBodyContractMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
+  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, enforceCpuCampaignHostContract, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, healthDiagnosticBodyContractMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
 async function loadReplayWorker(generation, script, body) {
@@ -6787,7 +6787,8 @@ test("MIG-0639: CLI JSON reconciles final route verdicts, noise and environment 
   const make = ({ baselineCpu = 0.5, routeCpu = 1, mode = "wrangler", d1 = "replay",
     platform = "linux", partial = false, skipCold = false, requestedColdSamples = MIN_SAMPLES,
     warmup = 10, cleanupFailed = false, provenancePassed = true, badRouteWarmup = false,
-    named = false, omitNamed = false } = {}) => {
+    named = false, omitNamed = false, arch = "x64", node = "v22.23.5",
+    wrangler = mode === "wrangler" ? "4.118.0" : null, samplingUs = 100 } = {}) => {
     const supportsCold = mode === "wrangler";
     let sequence = 0;
     const receipt = (kind, cpuMs) => ({ kind, cpuMs, status: 200, unexpected: false,
@@ -6822,14 +6823,18 @@ test("MIG-0639: CLI JSON reconciles final route verdicts, noise and environment 
       if (cleanupFailed) row.agg.verdict = "STOP_EXCEPTION";
       else if (!provenancePassed) row.agg.verdict = "STOP_PROVENANCE";
     }
+    const host = enforceCpuCampaignHostContract(results, environment, {
+      arch, nodeVersion: node, wranglerVersion: wrangler, samplingUs });
     const meta = { scenarioExecutionOrder: ["BASELINE", "A"], samplesPerKind: MIN_SAMPLES,
       warmupDiscarded: warmup, resolutionMs: 0.1, ...evidence,
       baselineGateStopReason: preflight.stopReason, baselineGateStoppedEarly: preflight.stopReason !== null,
       mode: mode === "wrangler" ? `wrangler (--d1 ${d1})` : mode,
-      platform: platform + "/x64", cleanupFailed, reportProvenanceChecksPassed: provenancePassed,
-      coldSamples, measurementGateInputs: { mode, d1, platform, partial, skipCold, supportsCold,
-        requestedColdSamples }, measurementEnvironmentEligible: environment.eligible,
-      measurementEnvironmentStopReason: environment.stopReason,
+      platform: platform + "/" + arch, node, wrangler, samplingUs,
+      cleanupFailed, reportProvenanceChecksPassed: provenancePassed,
+      coldSamples, measurementGateInputs: { mode, d1, platform, arch, partial, skipCold, supportsCold,
+        requestedColdSamples }, measurementEnvironmentEligible: host.eligible,
+      measurementEnvironmentStopReason: host.stopReason,
+      hostContractPassed: host.hostContractPassed, hostContractFailures: host.hostContractFailures,
       invalidStandardWarmupScenarios: results.filter(row => !row.notMeasuredReason
         && !row.agg.standardWarmupEvidence.valid).map(row => row.id) };
     return { meta, results };
@@ -6846,6 +6851,15 @@ test("MIG-0639: CLI JSON reconciles final route verdicts, noise and environment 
     [{ cleanupFailed: true, provenancePassed: false }, "STOP_EXCEPTION"],
     [{ routeCpu: 8, cleanupFailed: true, provenancePassed: false }, "FAIL"],
     [{ badRouteWarmup: true, partial: true, cleanupFailed: true }, "STOP_SAMPLES"],
+    [{ arch: "arm64" }, "STOP_HOST_CONTRACT"],
+    [{ node: "v24.0.0" }, "STOP_HOST_CONTRACT"],
+    [{ wrangler: "4.118.1" }, "STOP_HOST_CONTRACT"],
+    [{ samplingUs: 200 }, "STOP_HOST_CONTRACT"],
+    [{ arch: "arm64", cleanupFailed: true }, "STOP_EXCEPTION"],
+    [{ arch: "arm64", provenancePassed: false }, "STOP_PROVENANCE"],
+    [{ arch: "arm64", routeCpu: 8 }, "FAIL"],
+    [{ arch: "arm64", routeCpu: 6.95 }, "INCONCLUSIVE"],
+    [{ arch: "arm64", partial: true }, "STOP_PARTIAL"],
   ];
   for (const [opts, verdict] of controls) {
     const { meta, results } = make(opts);
@@ -6861,6 +6875,10 @@ test("MIG-0639: CLI JSON reconciles final route verdicts, noise and environment 
       measurementEnvironmentEligible: !meta.measurementEnvironmentEligible }, results), /environment verdict differs/);
     assert.throws(() => createBenchmarkJsonReport({ ...meta, measurementEnvironmentStopReason: "invented" },
       results), /environment verdict differs/);
+    assert.throws(() => createBenchmarkJsonReport({ ...meta, hostContractPassed: !meta.hostContractPassed },
+      results), /host contract differs/);
+    assert.throws(() => createBenchmarkJsonReport({ ...meta, hostContractFailures: ["invented"] },
+      results), /host contract differs/);
   }
   const { meta, results } = make();
   for (const patch of [
@@ -6868,6 +6886,9 @@ test("MIG-0639: CLI JSON reconciles final route verdicts, noise and environment 
     { measurementGateInputs: { ...meta.measurementGateInputs, partial: "false" } },
     { measurementGateInputs: { ...meta.measurementGateInputs, requestedColdSamples: -1 } },
     { mode: "inproc" }, { platform: "win32/x64" }, { cleanupFailed: undefined },
+    { measurementGateInputs: { ...meta.measurementGateInputs, supportsCold: false } },
+    { measurementGateInputs: { ...meta.measurementGateInputs, arch: "arm64" } },
+    { samplingUs: 0 }, { samplingUs: "100" },
     { reportProvenanceChecksPassed: undefined },
   ]) assert.throws(() => createBenchmarkJsonReport({ ...meta, ...patch }, results), /invalid campaign gate inputs/);
   assert.throws(() => createBenchmarkJsonReport({ ...meta, coldSamples: 49 }, results), /campaign cold count differs/);
@@ -6875,4 +6896,55 @@ test("MIG-0639: CLI JSON reconciles final route verdicts, noise and environment 
     results), /invalid warmup summary differs/);
   assert.throws(() => createBenchmarkJsonReport(meta, [results[0],
     { ...results[1], agg: { ...results[1].agg, verdict: "PASS" } }]), /route verdict or noise differs/);
+});
+
+test("MIG-0639: approved full campaign requires exact MIG-0606 host/toolchain/sampling pins", () => {
+  const host = { arch: "x64", nodeVersion: "v22.23.5", wranglerVersion: "4.118.0", samplingUs: 100 };
+  const pass = { eligible: true, stopReason: null };
+  const verdicts = ["NOISE_FLOOR", "PASS", "FAIL", "INCONCLUSIVE", "STOP_BASELINE",
+    "STOP_SAMPLES", "STOP_COLD", "STOP_PROVENANCE", "STOP_EXCEPTION"];
+  const rows = () => verdicts.map((verdict, i) => ({
+    id: i === 0 ? "BASELINE" : "RH-" + i, samples: [{ cpuMs: 1 }], agg: { verdict },
+  }));
+  const changes = [
+    [{}, []],
+    [{arch: "arm64"}, ["host-architecture"]],
+    [{arch: undefined}, ["host-architecture"]],
+    [{nodeVersion: "v20.19.0"}, ["node-version"]],
+    [{nodeVersion: "v24.13.0"}, ["node-version"]],
+    [{nodeVersion: "v22.0.0-rc.1"}, ["node-version"]],
+    [{nodeVersion: null}, ["node-version"]],
+    [{wranglerVersion: "4.117.0"}, ["wrangler-version-pin"]],
+    [{wranglerVersion: "4.118.1"}, ["wrangler-version-pin"]],
+    [{wranglerVersion: "4.118.0\n4.117.0"}, ["wrangler-version-pin"]],
+    [{wranglerVersion: null}, ["wrangler-version-pin"]],
+    [{samplingUs: 1}, ["profiler-sampling-us"]],
+    [{samplingUs: 200}, ["profiler-sampling-us"]],
+    [{samplingUs: "100"}, ["profiler-sampling-us"]],
+    [{arch: "arm64", nodeVersion: "v24.0.0", wranglerVersion: "private-marker", samplingUs: 10},
+      ["host-architecture", "node-version", "wrangler-version-pin", "profiler-sampling-us"]],
+  ];
+  for (const [override, failures] of changes) {
+    const results = rows();
+    const sampleReferences = results.map(r => r.samples);
+    const gate = enforceCpuCampaignHostContract(results, pass, {...host, ...override});
+    const expected = failures.length ? "STOP_HOST_CONTRACT" : null;
+    assert.deepEqual(gate, { eligible: !expected, stopReason: expected,
+      hostContractPassed: !expected, hostContractFailures: failures });
+    assert.deepEqual(results.map(r => r.agg.verdict),
+      verdicts.map(v => v === "PASS" && expected ? expected : v));
+    assert.ok(results.every((r,i) => r.samples === sampleReferences[i]));
+    assert.equal(JSON.stringify(gate).includes("private-marker"), false);
+  }
+  for (const stopReason of ["STOP_PROXY", "STOP_PLATFORM", "STOP_D1_SIM", "STOP_PARTIAL", "STOP_WARMUP", "STOP_COLD", "STOP_BASELINE"]) {
+    const results = rows();
+    results[1].agg.verdict = stopReason;
+    const gate = enforceCpuCampaignHostContract(results, {eligible:false, stopReason},
+      {...host, arch:"arm64"});
+    assert.equal(gate.eligible, false);
+    assert.equal(gate.stopReason, stopReason);
+    assert.equal(gate.hostContractPassed, false);
+    assert.deepEqual(gate.hostContractFailures, ["host-architecture"]);
+    assert.equal(results[1].agg.verdict, stopReason);
+  }
 });

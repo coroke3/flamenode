@@ -674,11 +674,15 @@ function reconcileBenchmarkCampaignVerdicts(meta, results) {
     || !["wrangler", "inproc"].includes(inputs.mode)
     || !["replay", "sim"].includes(inputs.d1)
     || typeof inputs.platform !== "string" || !inputs.platform
+    || typeof inputs.arch !== "string" || !inputs.arch
     || typeof inputs.partial !== "boolean" || typeof inputs.skipCold !== "boolean"
-    || typeof inputs.supportsCold !== "boolean"
+    || inputs.supportsCold !== (inputs.mode === "wrangler")
+    || typeof meta.node !== "string" || !meta.node
+    || (meta.wrangler !== null && typeof meta.wrangler !== "string")
+    || !Number.isSafeInteger(meta.samplingUs) || meta.samplingUs < 1
     || !Number.isSafeInteger(inputs.requestedColdSamples) || inputs.requestedColdSamples < 0
     || typeof meta.cleanupFailed !== "boolean" || typeof meta.reportProvenanceChecksPassed !== "boolean"
-    || typeof meta.platform !== "string" || !meta.platform.startsWith(inputs.platform + "/")
+    || meta.platform !== inputs.platform + "/" + inputs.arch
     || meta.mode !== (inputs.mode === "wrangler" ? `wrangler (--d1 ${inputs.d1})` : inputs.mode)) {
     throw new Error("benchmark JSON invalid campaign gate inputs");
   }
@@ -698,9 +702,28 @@ function reconcileBenchmarkCampaignVerdicts(meta, results) {
     coldSamples: inputs.requestedColdSamples, warmup: meta.warmupDiscarded,
     baselineGateStopReason: meta.baselineGateStopReason,
   });
-  if (meta.measurementEnvironmentEligible !== environment.eligible
-    || meta.measurementEnvironmentStopReason !== environment.stopReason) {
+  // Apply the same PASS-only downgrades before evaluating the pinned host.
+  // This preserves prior STOPs, CPU FAIL/INCONCLUSIVE, and cleanup precedence.
+  for (const row of expected) {
+    if (row.id !== "BASELINE" && row.agg.verdict === "PASS") {
+      if (meta.cleanupFailed) row.agg.verdict = "STOP_EXCEPTION";
+      else if (!meta.reportProvenanceChecksPassed) row.agg.verdict = "STOP_PROVENANCE";
+    }
+  }
+  const host = enforceCpuCampaignHostContract(expected, environment, {
+    arch: inputs.arch, nodeVersion: meta.node, wranglerVersion: meta.wrangler,
+    samplingUs: meta.samplingUs,
+  });
+  if (meta.measurementEnvironmentEligible !== host.eligible
+    || meta.measurementEnvironmentStopReason !== host.stopReason) {
     throw new Error("benchmark JSON campaign environment verdict differs");
+  }
+  if (meta.hostContractPassed !== host.hostContractPassed
+    || !Array.isArray(meta.hostContractFailures)
+    || meta.hostContractFailures.length !== host.hostContractFailures.length
+    || !host.hostContractFailures.every((reason, i) => Object.hasOwn(meta.hostContractFailures, i)
+      && meta.hostContractFailures[i] === reason)) {
+    throw new Error("benchmark JSON campaign host contract differs");
   }
   const invalidWarmups = expected.filter(row => !row.notMeasuredReason
     && !row.agg.standardWarmupEvidence.valid).map(row => row.id);
@@ -711,15 +734,8 @@ function reconcileBenchmarkCampaignVerdicts(meta, results) {
     throw new Error("benchmark JSON campaign invalid warmup summary differs");
   }
   for (const [i, row] of expected.entries()) {
-    // Match actual CLI order: budget -> environment -> cleanup -> provenance.
-    // Cleanup/provenance downgrade PASS only; preserve FAIL and specific STOP.
-    let verdict = row.agg.verdict;
-    if (row.id !== "BASELINE" && verdict === "PASS") {
-      if (meta.cleanupFailed) verdict = "STOP_EXCEPTION";
-      else if (!meta.reportProvenanceChecksPassed) verdict = "STOP_PROVENANCE";
-    }
     if (!Object.is(results[i].agg.noiseMs, row.agg.noiseMs)
-      || results[i].agg.verdict !== verdict) {
+      || results[i].agg.verdict !== row.agg.verdict) {
       throw new Error("benchmark JSON campaign route verdict or noise differs");
     }
   }
@@ -1066,6 +1082,41 @@ export function enforceCpuMeasurementEnvironment(results, {
     }
   }
   return { eligible: stopReason === null, stopReason };
+}
+
+/**
+ * The approved MIG-0606 standard campaign pins host/toolchain/sampling
+ * independently of the generic mode/cold and checkout-provenance gates.
+ * Preserve measurements and stronger negative verdicts for diagnostic runs;
+ * a nonempty version string alone is not the required Wrangler version.
+ * The reported versions are observations, not a cryptographic tool attestation.
+ */
+export function enforceCpuCampaignHostContract(results, environment, {
+  arch, nodeVersion, wranglerVersion, samplingUs,
+}) {
+  const failures = [];
+  if (arch !== "x64") failures.push("host-architecture");
+  if (typeof nodeVersion !== "string" || !/^v22\.\d+\.\d+$/.test(nodeVersion)) {
+    failures.push("node-version");
+  }
+  if (wranglerVersion !== "4.118.0") failures.push("wrangler-version-pin");
+  if (samplingUs !== 100) failures.push("profiler-sampling-us");
+  const hostContractPassed = failures.length === 0;
+  // The original environmental STOP takes precedence. Do not overwrite
+  // source/cleanup/sample STOPs or CPU FAIL/INCONCLUSIVE with another reason.
+  if (!hostContractPassed && environment.eligible) {
+    for (const r of results) {
+      if (r.id !== "BASELINE" && r.agg.verdict === "PASS") {
+        r.agg.verdict = "STOP_HOST_CONTRACT";
+      }
+    }
+  }
+  return {
+    eligible: environment.eligible && hostContractPassed,
+    stopReason: environment.stopReason ?? (hostContractPassed ? null : "STOP_HOST_CONTRACT"),
+    hostContractPassed,
+    hostContractFailures: failures,
+  };
 }
 
 export function parseArgs(argv) {
@@ -5044,10 +5095,15 @@ export async function main(argv) {
 
   const provenance = benchmarkReportProvenance(results, sourceAtStart, readBenchmarkCheckout(),
     () => target.diagnosticToolVersionReceipt(), target.name === "wrangler");
+  const architecture = os.arch();
+  environmentEvidence = enforceCpuCampaignHostContract(results, environmentEvidence, {
+    arch: architecture, nodeVersion: process.version,
+    wranglerVersion: provenance.wrangler, samplingUs: opts.samplingUs,
+  });
   const meta = {
     label: "LOCAL MEASUREMENT - NOT A PRODUCTION VALUE",
     startedAt, mode: target.name === "wrangler" ? `wrangler (--d1 ${opts.d1})` : target.name, cpuSource: target.cpuSource,
-    node: process.version, platform: `${process.platform}/${os.arch()}`,
+    node: process.version, platform: `${process.platform}/${architecture}`,
     ...provenance,
     cleanupFailed,
     samplesPerKind: opts.samples,
@@ -5065,11 +5121,14 @@ export async function main(argv) {
     notMeasuredScenarios: results.filter(r => r.notMeasuredReason).map(r => r.id),
     selectedPlanComplete: results.every(r => !r.notMeasuredReason),
     invalidStandardWarmupScenarios: results.filter(r => !r.notMeasuredReason && !r.agg.standardWarmupEvidence.valid).map(r => r.id),
-    measurementGateInputs: { mode: opts.mode, d1: opts.d1, platform: process.platform,
+    measurementGateInputs: { mode: opts.mode, d1: opts.d1, platform: process.platform, arch: architecture,
       partial: opts.only !== null, skipCold: opts.skipCold, supportsCold: target.supportsCold === true,
       requestedColdSamples: opts.coldSamples },
     measurementEnvironmentEligible: environmentEvidence?.eligible ?? false,
     measurementEnvironmentStopReason: environmentEvidence?.stopReason ?? null,
+    hostContractPassed: environmentEvidence.hostContractPassed,
+    hostContractFailures: environmentEvidence.hostContractFailures,
+    samplingUs: opts.samplingUs,
     requiredWarmBaselineUnderMs: QUIET_BASELINE_MAX_MS,
     clockCalibration: target.calibration ?? null,
   };
