@@ -1357,6 +1357,57 @@ function parseReceipt(value: Record<string, unknown>) {
  * Only proven private-to-private video replacement is enabled. Public video replacement
  * and visibility-changing replacements remain fail closed.
  */
+/** Partition the single D1 step receipt without rescanning every row for
+ * each known kind. Preserve the encounter order even across replacement
+ * kinds. Unknown rows (including unrequested answer proofs) fail closed.
+ * All stage, cardinality, byte-budget and marker checks stay at the caller.
+ */
+export function partitionLegacyImportStepReadRows(
+  readRows: readonly ReadRow[],
+  expectsAnswerProofs: boolean,
+) {
+  const markerRows: ReadRow[] = [];
+  const principalRows: ReadRow[] = [];
+  const existingRows: ReadRow[] = [];
+  const eventRows: ReadRow[] = [];
+  const videoRows: ReadRow[] = [];
+  const creatorRows: ReadRow[] = [];
+  const catalogRows: ReadRow[] = [];
+  const eventStaffSnapshotRows: ReadRow[] = [];
+  const replacementEventRows: ReadRow[] = [];
+  const replacementStaffRows: ReadRow[] = [];
+  const replacementAuditRows: ReadRow[] = [];
+  const videoReplacementRows: ReadRow[] = [];
+  const videoReplacementKinds = new Set([
+    ...VIDEO_REPLACEMENT_SNAPSHOT_SETS.map((set) => "video_replacement_" + set.kind),
+    "video_replacement_proof",
+    ...(expectsAnswerProofs ? ["video_replacement_answer_proof"] : []),
+  ]);
+  for (const row of readRows) {
+    if (!row) return null;
+    switch (row.kind) {
+      case "marker": markerRows.push(row); break;
+      case "principal": principalRows.push(row); break;
+      case "existing": existingRows.push(row); break;
+      case "event": eventRows.push(row); break;
+      case "video": videoRows.push(row); break;
+      case "creator": creatorRows.push(row); break;
+      case "software": catalogRows.push(row); break;
+      case "staff": eventStaffSnapshotRows.push(row); break;
+      case "replacement_event": replacementEventRows.push(row); break;
+      case "replacement_staff": replacementStaffRows.push(row); break;
+      case "replacement_audit": replacementAuditRows.push(row); break;
+      default:
+        if (!videoReplacementKinds.has(row.kind)) return null;
+        videoReplacementRows.push(row);
+    }
+  }
+  return {
+    markerRows, principalRows, existingRows, eventRows, videoRows, creatorRows, catalogRows,
+    eventStaffSnapshotRows, replacementEventRows, replacementStaffRows, replacementAuditRows, videoReplacementRows,
+  };
+}
+
 export async function legacyImportD1ApplyStep(
   input: ApplyInput,
 ): Promise<{ progress: LegacyImportApplyProgress; complete: boolean }> {
@@ -1771,24 +1822,15 @@ export async function legacyImportD1ApplyStep(
                   THEN payload ELSE NULL END FROM replacement_audits
             `) as unknown as ReadRow[];
 
-  const markerRows = readRows.filter((row) => row.kind === "marker");
-  const principalRows = readRows.filter((row) => row.kind === "principal");
-  const existingRows = readRows.filter((row) => row.kind === "existing");
-  const eventRows = readRows.filter((row) => row.kind === "event");
-  const videoRows = readRows.filter((row) => row.kind === "video");
-  const creatorRows = readRows.filter((row) => row.kind === "creator");
-  const catalogRows = readRows.filter((row) => row.kind === "software");
+  const groupedReadRows = partitionLegacyImportStepReadRows(readRows, videoAnswerTargetIds.length > 0);
+  if (!groupedReadRows) {
+    return fixedFailure("旧形式インポートのステップ監査を確認できません。");
+  }
+  const {
+    markerRows, principalRows, existingRows, eventRows, videoRows, creatorRows, catalogRows,
+    eventStaffSnapshotRows, replacementEventRows, replacementStaffRows, replacementAuditRows, videoReplacementRows,
+  } = groupedReadRows;
   const videoSupportCount = creatorRows.length + catalogRows.length;
-  const videoReplacementKinds = new Set([
-    ...VIDEO_REPLACEMENT_SNAPSHOT_SETS.map((set) => "video_replacement_" + set.kind),
-    "video_replacement_proof",
-    ...(videoAnswerTargetIds.length > 0 ? ["video_replacement_answer_proof"] : []),
-  ]);
-  const videoReplacementRows = readRows.filter((row) => videoReplacementKinds.has(row.kind));
-  const eventStaffSnapshotRows = readRows.filter((row) => row.kind === "staff");
-  const replacementEventRows = readRows.filter((row) => row.kind === "replacement_event");
-  const replacementStaffRows = readRows.filter((row) => row.kind === "replacement_staff");
-  const replacementAuditRows = readRows.filter((row) => row.kind === "replacement_audit");
   const replacementRowCount = replacementEventRows.length +
     replacementStaffRows.length + replacementAuditRows.length;
   const maxExistingRows = stage === "x_users"
@@ -1798,13 +1840,6 @@ export async function legacyImportD1ApplyStep(
       : stage === "custom_questions"
         ? questions.length * 2
         : 0;
-  if (
-    markerRows.length + principalRows.length + existingRows.length +
-      eventRows.length + videoRows.length + videoSupportCount + videoReplacementRows.length +
-      eventStaffSnapshotRows.length + replacementRowCount !== readRows.length
-  ) {
-    return fixedFailure("旧形式インポートのステップ監査を確認できません。");
-  }
   if (
     markerRows.length > 1 ||
     principalRows.length > 1 ||

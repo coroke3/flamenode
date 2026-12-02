@@ -38,6 +38,7 @@ import {
 import { legacyImportD1ApplyStep } from "../src/routes/admin/legacyImportD1ApplyAdapter.ts";
 import {
   projectLegacyVideoCreate,
+  partitionLegacyImportStepReadRows,
   readLegacyVideoReplacementSnapshot,
   buildLegacyVideoReplacementAssertion,
   prepareLegacyVideoReplacementAnswers,
@@ -62,6 +63,34 @@ async function runBoundTestBatch(serverDb, statements) {
   });
   return client.batch(bound);
 }
+
+test("MIG-0645 U02: D1 step receipt partition preserves mixed replacement order and rejects unknown kinds", () => {
+  const ordinaryKinds = ["marker", "principal", "existing", "event", "video", "creator", "software", "staff", "replacement_event", "replacement_staff", "replacement_audit"];
+  const fields = ["markerRows", "principalRows", "existingRows", "eventRows", "videoRows", "creatorRows", "catalogRows", "eventStaffSnapshotRows", "replacementEventRows", "replacementStaffRows", "replacementAuditRows"];
+  const replacementKinds = ["video_replacement_video", "video_replacement_events",
+    "video_replacement_members", "video_replacement_chapters", "video_replacement_softwares",
+    "video_replacement_metadata", "video_replacement_answers", "video_replacement_proof"];
+  const rows = [...ordinaryKinds, ...replacementKinds, ...ordinaryKinds.slice().reverse(),
+    ...replacementKinds.slice().reverse()].map((kind, i) => ({ kind, payload: i % 3 ? String(i) : null }));
+  const group = partitionLegacyImportStepReadRows(rows, false);
+  for (let i = 0; i < fields.length; i++) {
+    assert.deepEqual(group[fields[i]], rows.filter(row => row.kind === ordinaryKinds[i]));
+    for (const row of group[fields[i]]) assert.ok(rows.includes(row), "retain exact receipt objects");
+  }
+  assert.deepEqual(group.videoReplacementRows, rows.filter(row => replacementKinds.includes(row.kind)));
+  const proof = { kind: "video_replacement_answer_proof", payload: "proof" };
+  const withProof = [proof, ...rows, proof];
+  assert.equal(partitionLegacyImportStepReadRows(withProof, false), null);
+  assert.deepEqual(partitionLegacyImportStepReadRows(withProof, true).videoReplacementRows,
+    [proof, ...group.videoReplacementRows, proof]);
+  for (const kind of ["", "unknown", "__proto__", "constructor", "video_replacement_invalid"]) {
+    assert.equal(partitionLegacyImportStepReadRows([...rows, { kind, payload: "bad" }], true), null);
+  }
+  assert.equal(partitionLegacyImportStepReadRows([rows[0], , rows[1]], true), null);
+  const empty = partitionLegacyImportStepReadRows([], false);
+  assert.deepEqual(Object.keys(empty).sort(), [...fields, "videoReplacementRows"].sort());
+  assert.ok(Object.values(empty).every(group => group.length === 0));
+});
 
 const SITE = "https://app.flamenode.example";
 // CURRENT RH-002 durable run identity; the bearer preview token itself is never persisted.
