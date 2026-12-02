@@ -69,6 +69,10 @@ END`;
 // dropping leading zeroes preserves its Number value. A significant length
 // above 256 hex / 342 octal / 1024 binary digits proves overflow to Infinity.
 // Shorter literals keep all significant digits, including rounding boundaries.
+// After exact ECMAScript edge trimming, a numeric string contains only ASCII
+// characters in the union of decimal, unsigned radix and Infinity grammars.
+// A remaining multibyte character or a character outside that union proves
+// NaN (including interior whitespace). Keep all other ambiguous ASCII values.
 // D1 Workers Binding API reads BLOB as an array of bytes. Two or more
 // bytes stringify with a comma and cannot be a JS numeric string; use the
 // same nonnumeric marker without transferring the BLOB. Empty and one-byte
@@ -102,6 +106,8 @@ export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
           WHEN significant = '' THEN prefix || '0'
           ELSE prefix || significant END
           FROM (SELECT ltrim(digits,'0') AS significant))
+        WHEN length(CAST(v AS BLOB)) <> length(v)
+          OR v GLOB '*[^0-9a-fA-FxXoO+.Inity-]*' THEN '!'
         ELSE v END FROM radix
     )
   END

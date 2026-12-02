@@ -395,6 +395,68 @@ test("MIG-0689: joined feature-list receipts stay bounded and preserve CostGuard
   }
 });
 
+test("MIG-0689: long expiry text outside the numeric alphabet is compacted without changing comparison", async () => {
+  const { evaluateCostGuardCore } = await import("@flamenode/domain/admin");
+  const { COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL, evaluateCostGuardSnapshot,
+    loadCostGuardSettingsRow } = await import("../src/middleware/costGuard.ts");
+  const { loadTosState } = await import("../src/middleware/writeOrigin.ts");
+  const app = setup({ cookieSession: true });
+  const feature = "admin_announcement_broadcast";
+  const allow = JSON.stringify([feature]);
+  const now = 1800000000;
+  const update = app.sqlite.prepare("UPDATE system_settings SET operation_mode='maintenance', disabled_features_json='!', cost_guard_exception_until=CAST(? AS TEXT), cost_guard_exception_features_json=? WHERE id='default'");
+  const legacy = app.sqlite.prepare("SELECT cost_guard_exception_until AS v FROM system_settings WHERE id='default'");
+  const bytes = app.sqlite.prepare("SELECT hex(CAST(cost_guard_exception_until AS BLOB)) AS v FROM system_settings WHERE id='default'");
+  const invalid = [
+    "あ".repeat(180000), "🙂".repeat(10000), "\uff11".repeat(10000),
+    "1\u200b".repeat(10000), "1\u0085".repeat(10000),
+    "1\u180e".repeat(10000), "1\u00a02".repeat(10000),
+    "1 2".repeat(10000), "1*2".repeat(10000), "1[2".repeat(10000),
+    Buffer.concat([Buffer.from(" ".repeat(9000) + "1"), Buffer.from("eda080", "hex")]),
+    Buffer.concat([Buffer.from(" ".repeat(9000) + "1"), Buffer.from("c080", "hex")]),
+  ];
+  const pad = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff".repeat(350);
+  const valid = ["", "0", "-1", "+1.2e+23", "1E309", "+Infinity", "-Infinity",
+    "0xFFFFFFFF", "0O37777777777", "0b1", "0x" + "F".repeat(256)]
+    .map(value => pad + value + pad);
+  // No bound or denial is introduced for ambiguous ASCII numeric strings.
+  const ambiguous = "1e".repeat(10000);
+  for (const raw of [...invalid, ...valid, ambiguous]) {
+    update.run(typeof raw === "string" ? Buffer.from(raw) : raw, allow);
+    const original = legacy.get().v;
+    const originalBytes = bytes.get().v;
+    app.stats.reads = 0;
+    const state = await loadTosState(app.db, "admin-1", undefined, true);
+    const standalone = await loadCostGuardSettingsRow(app.db);
+    assert.ok(state?.cost_guard_settings);
+    assert.deepEqual({ ...standalone }, state.cost_guard_settings);
+    assert.equal(app.stats.reads, 2, "one read per projection path");
+    const compact = standalone.cost_guard_exception_until;
+    if (invalid.includes(raw)) assert.equal(compact, "!");
+    if (raw === ambiguous) assert.equal(compact, original);
+    for (const threshold of [-Infinity, -1, 0, 1, now, Number.MAX_SAFE_INTEGER, Number.MAX_VALUE, Infinity]) {
+      const expected = evaluateCostGuardCore({ feature, operationMode: "maintenance",
+        disabledFeaturesJson: "!", exceptionUntil: original,
+        exceptionFeaturesJson: allow, now: threshold });
+      const denied = expected.blocked ? (expected.reason === "mode" ? "maintenance_mode" : "cost_guard_blocked") : null;
+      assert.equal(evaluateCostGuardSnapshot({ row: standalone }, feature, threshold).denied, denied);
+      assert.equal(compact > threshold, original > threshold);
+    }
+    assert.equal(bytes.get().v, originalBytes, "projection must not mutate persisted bytes");
+  }
+  // The pure expression also runs against an affinity-free TEXT projection,
+  // so INTEGER affinity cannot hide valid or invalid test inputs.
+  const query = app.sqlite.prepare(
+    'SELECT s.cost_guard_exception_until AS legacy, ' + COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL +
+    ' AS compact FROM (SELECT CAST(? AS TEXT) AS cost_guard_exception_until) s');
+  for (const raw of [...invalid, ...valid, ambiguous, pad + "1\0x"]) {
+    const result = query.get(typeof raw === "string" ? Buffer.from(raw) : raw);
+    for (const threshold of [-1, 0, now, Number.MAX_VALUE, Infinity]) {
+      assert.equal(result.compact > threshold, result.legacy > threshold);
+    }
+  }
+});
+
 // The raw stored bytes and the legacy provider-decoded row are different inputs.
 // Pin this local adapter diagnostic without relaxing malformed configuration denial.
 test("MIG-0689: raw-NUL CostGuard receipts compare the legacy SELECT and both compact paths", async () => {
