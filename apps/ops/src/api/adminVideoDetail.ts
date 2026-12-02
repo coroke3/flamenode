@@ -77,18 +77,35 @@ export async function loadAdminVideoDetail(
   event: string | null,
   signal?: AbortSignal,
 ): Promise<AdminVideoDetailResult> {
-  if (!videoId || videoId.length > 256) return { status: "notFound" };
-  const url = `/api/admin-read/videos/${encodeURIComponent(videoId)}${event ? `?event=${encodeURIComponent(event)}` : ""}`;
-  // A received HTTP 200 with an unreadable body is an invalid private
-  // receipt, not an ordinary pre-header/network or non-200 transport failure.
-  // Keep shared getJson authorization and cancellation handling unchanged.
-  let received200 = false;
+  if (signal?.aborted) return { status: "unavailable" };
+  // Apply the same path admission as adminVideoRowLinks. Direct navigation
+  // must not normalize a persisted ID into a different resource.
+  if (!videoId || videoId.length > 256 || videoId === "." || videoId === ".." ||
+      /[\u0000-\u001f\u007f]/.test(videoId) || /%2f/i.test(videoId)) {
+    return { status: "notFound" };
+  }
+  let encodedId: string;
+  try { encodedId = encodeURIComponent(videoId); }
+  catch { return { status: "notFound" }; }
+  let url: string;
+  try {
+    url = "/api/admin-read/videos/" + encodedId + (event ? "?event=" + encodeURIComponent(event) : "");
+  } catch { return { status: "invalid" }; }
+  // Redirects and unreadable HTTP 200 responses are not authoritative private
+  // receipts. Evict same-key cached details and controls instead of preserving
+  // them as for ordinary transient failures. Never read a redirect body.
+  let invalidReceipt = false;
   const response = await getJson<unknown>(async (path, init) => {
-    const received = await fetchFn(path, init);
-    received200 = received.status === 200;
+    const received = await fetchFn(path, { ...init, redirect: "manual" });
+    if (received.redirected || received.type === "opaqueredirect" ||
+        (received.status >= 300 && received.status < 400)) {
+      invalidReceipt = true;
+      throw new Error("Unexpected admin video detail redirect");
+    }
+    invalidReceipt = received.status === 200;
     return received;
   }, url, signal);
-  if (response.status === "unavailable" && received200 && !signal?.aborted) {
+  if (response.status === "unavailable" && invalidReceipt && !signal?.aborted) {
     return { status: "invalid" };
   }
   if (response.status !== "ok") return response;
