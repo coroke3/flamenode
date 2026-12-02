@@ -715,3 +715,66 @@ test("MIG-0737 U02: apply receipt identity stays bound to call-time token and pl
     broken, now), { status: "unavailable" });
   assert.equal(calls, 0);
 });
+
+test("MIG-0737 U02: abort during HTTP 200 receipt body releases the stream without waiting for EOF", { timeout: 5000 }, async () => {
+  const encoder = new TextEncoder();
+  for (const mode of ["preview", "apply"]) {
+    for (const cleanup of ["resolve", "reject", "pending"]) {
+      for (const partial of ["", '{"ok":true,']) {
+        const controller = new AbortController();
+        let ready, unblock, pulls = 0, cancelled = 0, calls = 0;
+        const reading = new Promise(resolve => { ready = resolve; });
+        const stream = new ReadableStream({
+          pull(c) {
+            pulls++;
+            if (partial && pulls === 1) {
+              c.enqueue(encoder.encode(partial));
+              return;
+            }
+            ready();
+            return new Promise(resolve => { unblock = resolve; });
+          },
+          cancel() {
+            cancelled++;
+            unblock?.();
+            if (cleanup === "reject") return Promise.reject(new Error("cancel failed"));
+            if (cleanup === "pending") return new Promise(() => {});
+          },
+        }, { highWaterMark: 0 });
+        const response = new Response(stream, { status: 200 });
+        const fetchFn = async (_, init) => {
+          calls++;
+          assert.equal(init.signal, controller.signal);
+          assert.equal(init.body.get("mode"), mode);
+          return response;
+        };
+        const pending = mode === "preview"
+          ? previewLegacyImport(fetchFn, new FormData(), [file], [], controller.signal, now)
+          : applyLegacyImportStep(fetchFn, credential, now, controller.signal);
+        await reading;
+        controller.abort();
+        assert.deepEqual(await pending, { status: "unavailable" });
+        assert.equal(calls, 1, "no retry on a potentially committed apply");
+        assert.equal(cancelled, 1);
+        assert.equal(response.body.locked, false);
+      }
+    }
+    // Success has historically had no 64 KiB error-envelope limit.
+    const body = { ...(mode === "preview" ? preview : result), warnings: ["日本語😀", "a".repeat(65536)] };
+    const bytes = encoder.encode(JSON.stringify(body));
+    const stream = new ReadableStream({
+      start(c) {
+        for (let i = 0; i < bytes.length; i += 17) c.enqueue(bytes.slice(i, i + 17));
+        c.close();
+      },
+    });
+    const response = new Response(stream, { status: 200 });
+    const signal = new AbortController().signal;
+    const fetchFn = async () => response;
+    const out = mode === "preview"
+      ? await previewLegacyImport(fetchFn, new FormData(), [file], [], signal, now)
+      : await applyLegacyImportStep(fetchFn, credential, now, signal);
+    assert.deepEqual(out, { status: "ok", data: body });
+    assert.equal(response.body.locked, false);
+  }
+});

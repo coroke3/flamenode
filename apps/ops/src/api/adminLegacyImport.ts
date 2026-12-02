@@ -108,13 +108,13 @@ function validCredential(c: LegacyPreviewCredential, now: number): boolean {
     Number.isSafeInteger(c.expiresAt) && c.expiresAt > now;
 }
 
-/** Bound untrusted error bodies before parsing, including responses without Content-Length. */
-async function readBoundedErrorJson(response: Response, signal?: AbortSignal): Promise<unknown> {
+/** Read an abortable receipt; retain the strict byte bound for error bodies. */
+async function readImportJson(response: Response, signal?: AbortSignal, maxBytes?: number): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) return null;
   const cancel = () => { void reader.cancel().catch(() => undefined); };
   signal?.addEventListener("abort", cancel, { once: true });
-  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const decoder = new TextDecoder("utf-8", { fatal: maxBytes !== undefined });
   let size = 0;
   let text = "";
   try {
@@ -123,7 +123,7 @@ async function readBoundedErrorJson(response: Response, signal?: AbortSignal): P
       if (signal?.aborted) return null;
       if (done) return JSON.parse(text + decoder.decode());
       size += value.byteLength;
-      if (size > MAX_ERROR_RESPONSE_BYTES) return null;
+      if (maxBytes !== undefined && size > maxBytes) return null;
       text += decoder.decode(value, { stream: true });
     }
     return null;
@@ -186,8 +186,8 @@ async function submit(
       }
     }
     const parsed: unknown = status === 200
-      ? await response.json()
-      : await readBoundedErrorJson(response, signal);
+      ? signal ? await readImportJson(response, signal) : await response.json()
+      : await readImportJson(response, signal, MAX_ERROR_RESPONSE_BYTES);
     if (signal?.aborted) return { status: "unavailable" };
     return { status: "ok", data: { httpStatus: status, body: parsed } };
   } catch {
