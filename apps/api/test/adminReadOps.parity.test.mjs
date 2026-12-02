@@ -1178,6 +1178,83 @@ if (runUnderRootTsx(import.meta.url)) {
 
 
 
+
+  test("MIG-0626 staged pinned snapshot adapter executes one D1 read and fails closed", async () => {
+    const {
+      STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES: size,
+      STAGED_AUDIT_SNAPSHOT_CHUNK_SQL: query,
+      readStagedAuditSnapshotChunk,
+    } = await import("../src/routes/adminRead/audit.ts");
+    const sqlite = createSqlite();
+    try {
+      sqlite.exec("CREATE TEMP TABLE audit_logs (id TEXT PRIMARY KEY, created_at INTEGER, actor_user_id TEXT, expires_at INTEGER, actor_snapshot_json)");
+      const bytes = Buffer.concat([Buffer.alloc(size, 0x80), Buffer.from([0, 0xff, 0x41])]);
+      sqlite.prepare("INSERT INTO audit_logs VALUES (?,?,?,?,?)").run("audit", T0, "actor", T0+1, bytes);
+      const pin = { id:"audit", createdAt:T0, actorUserId:"actor", expiresAt:T0+1,
+        storage:"blob", byteLength:bytes.length };
+      const statement = sqlite.prepare(query);
+      let prepares=0, binds=0, reads=0;
+      let alterRow = row => row;
+      let duringRead = () => {};
+      const db = { prepare(sql) {
+        prepares++;
+        assert.equal(sql, query);
+        return { bind(...args) {
+          binds++;
+          return { async first() {
+            reads++;
+            const row = statement.get(...args) ?? null;
+            duringRead();
+            return alterRow(row);
+          } };
+        } };
+      } };
+      const read = async (offset, suppliedPin = pin, now = T0) => {
+        const before = [prepares, binds, reads];
+        const result = await readStagedAuditSnapshotChunk(db, suppliedPin, offset, now);
+        return { result, calls: [prepares-before[0], binds-before[1], reads-before[2]] };
+      };
+      const first = await read(0);
+      assert.deepEqual(first.calls,[1,1,1]);
+      assert.equal(first.result.status,"chunk");
+      assert.equal(first.result.chunkHex,"80".repeat(size));
+      assert.equal(first.result.nextOffset,size);
+      const last = await read(size);
+      assert.deepEqual(last.calls,[1,1,1]);
+      assert.equal(last.result.status,"chunk");
+      assert.equal(last.result.chunkHex,"00FF41");
+      assert.equal(last.result.nextOffset,null);
+      assert.deepEqual(Buffer.from(first.result.chunkHex+last.result.chunkHex,"hex"),bytes);
+      for (const [offset, badPin, now] of [
+        [-1,pin,T0], ["0",pin,T0], [bytes.length,pin,T0],
+        [0,{...pin,id:""},T0], [0,{...pin,actorUserId:"a".repeat(512)},T0],
+        [0,pin,T0+2], [0,pin,"now"],
+      ]) {
+        assert.deepEqual(await read(offset,badPin,now), {result:{status:"unavailable"},calls:[0,0,0]});
+      }
+      const mutable = {...pin};
+      duringRead = () => { mutable.id="foreign"; mutable.byteLength=0; };
+      assert.deepEqual(await read(0,mutable), first, "decode uses the same pin as the SQL bind");
+      duringRead = () => {};
+      const stale = statement.get(0,pin.id,pin.createdAt,pin.actorUserId,pin.expiresAt,T0,pin.storage,pin.byteLength);
+      alterRow = () => stale;
+      assert.deepEqual(await read(size),{result:{status:"unavailable"},calls:[1,1,1]});
+      for (const transform of [
+        () => null,
+        () => { throw Error("PRIVATE_PROVIDER_SQL"); },
+        row => new Proxy(row,{getOwnPropertyDescriptor(){throw Error("PRIVATE_ROW");}}),
+      ]) {
+        alterRow=transform;
+        assert.deepEqual(await read(0),{result:{status:"unavailable"},calls:[1,1,1]});
+      }
+      alterRow = row => row;
+      sqlite.exec("DELETE FROM audit_logs WHERE id='audit'");
+      assert.deepEqual(await read(0),{result:{status:"unavailable"},calls:[1,1,1]});
+      assert.deepEqual(await readStagedAuditSnapshotChunk({prepare(){throw Error("PRIVATE_PREPARE");}},pin,0,T0),{status:"unavailable"});
+      assert.deepEqual(await readStagedAuditSnapshotChunk({prepare(){return {bind(){throw Error("PRIVATE_BIND");}};}},pin,0,T0),{status:"unavailable"});
+    } finally { sqlite.close(); }
+  });
+
   test("MIG-0626 staged actor snapshot byte chunks preserve raw bytes and enforce the immutable row fence", async () => {
     const {
       STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES,

@@ -1445,6 +1445,37 @@ export function decodeStagedAuditSnapshotChunk(
   };
 }
 
+/**
+ * Staged one-query adapter for the pinned actor-snapshot byte reader.
+ * The caller must establish current admin authorization and a trusted
+ * immutable row pin before use; this is not an HTTP endpoint or a proof
+ * of the #954 write-once contract. Never retry or return partial bytes.
+ */
+export async function readStagedAuditSnapshotChunk(
+  db: Pick<AppEnv["Bindings"]["DB"], "prepare">,
+  pin: unknown,
+  offset: unknown,
+  now: unknown,
+): Promise<StagedAuditSnapshotChunk> {
+  const unavailable = { status: "unavailable" } as const;
+  const bindings = prepareStagedAuditSnapshotChunkBindings(pin, offset, now);
+  if (!bindings) return unavailable;
+  const [requestedOffset, id, createdAt, actorUserId, expiresAt, requestedAt, storage, byteLength] = bindings;
+  // Use exactly the validated primitives for both the SQL bind and decoder.
+  // Never reread a caller-owned pin after an asynchronous provider call.
+  const stablePin: StagedAuditSnapshotPin = {
+    id, createdAt, actorUserId, expiresAt, storage, byteLength,
+  };
+  try {
+    const row = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL)
+      .bind(...bindings).first<Record<string, unknown>>();
+    return decodeStagedAuditSnapshotChunk(row, requestedOffset, stablePin, requestedAt);
+  } catch {
+    // A provider/decoder failure must not leak errors, identity or raw bytes.
+    return unavailable;
+  }
+}
+
 export const adminAuditRoutes = new Hono<AppEnv>();
 
 // ---- GET /audit (audit/page.tsx) ----
