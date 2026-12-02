@@ -42,7 +42,7 @@ function fakeDb(rows) {
 }
 
 test("MIG-0651 SA-089: CURRENT software module re-exports the read-only server-core helpers", () => {
-  const legacy = readFileSync(new URL("../../../src/lib/db/software.ts", import.meta.url), "utf8");
+  const legacy = readFileSync(new URL("./software.ts", import.meta.url), "utf8");
   assert.match(legacy,
     /export\s+\{\s*getVideoSoftwareLabel,\s*getVideoSoftwareLabels\s*\}\s+from\s+"@flamenode\/server-core\/video\/softwareLabels"/s);
   assert.doesNotMatch(legacy, /export async function getVideoSoftwareLabels/);
