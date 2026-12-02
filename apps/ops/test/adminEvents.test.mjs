@@ -1285,7 +1285,7 @@ test("MIG-0721 U02a: edit GET preserves the canonical DTO and opaque requested e
     assert.equal(new URL(calls[0].path, "https://example.test").pathname, calls[0].path);
     assert.deepEqual(calls[0].init, {
       method: "GET", credentials: "same-origin", cache: "no-store",
-      headers: { accept: "application/json" }, signal,
+      headers: { accept: "application/json" }, signal, redirect: "error",
     });
     assert.equal(result.data.draftAuthUserId, dto.draftAuthUserId);
     assert.equal(Object.hasOwn(result.data, "userId"), false);
@@ -1331,6 +1331,37 @@ test("MIG-0721 U02a: wrong event, invalid schema, JSON and HTTP status fail safe
     { status: "unavailable" });
   assert.deepEqual(await readManageEventEdit("event-1", async () => { throw new Error("network"); }),
     { status: "unavailable" });
+});
+
+test("MIG-0721 U02a: Fetch redirects are rejected before an edit DTO can be consumed", async () => {
+  const valid = editFixture();
+  const redirectStatuses = [301, 302, 303, 307, 308];
+
+  for (const status of redirectStatuses) {
+    let calls = 0;
+    const followed = json(200, valid);
+    Object.defineProperty(followed, "redirected", { value: true });
+    const result = await readManageEventEdit("event-1", async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/manage/events/event-1/edit");
+      assert.equal(init.redirect, "error");
+      return followed;
+    });
+    assert.deepEqual(result, { status: "unavailable" }, "followed redirect must fail closed");
+    assert.equal(followed.bodyUsed, false, "redirected body must not be parsed");
+    assert.equal(calls, 1);
+
+    let blockedCalls = 0;
+    const blocked = await readManageEventEdit("event-1", async (_path, init) => {
+      blockedCalls++;
+      assert.equal(init.redirect, "error");
+      // Native Fetch rejects a redirect in redirect:error mode instead of
+      // returning a Response; model that transport boundary for each 3xx code.
+      throw new TypeError("redirect blocked by Fetch");
+    });
+    assert.deepEqual(blocked, { status: "unavailable" });
+    assert.equal(blockedCalls, 1);
+  }
 });
 
 test("MIG-0721 U02a: abort retires a delayed successful edit response", async () => {

@@ -19,8 +19,16 @@ export async function readManageEventEdit(
   } catch {
     return { status: "unavailable" };
   }
+  // A successful DTO must come from the requested route itself. Fetch's
+  // redirect:"error" rejects real 3xx navigation; the explicit response check
+  // also protects injected/custom fetchers that return a followed response.
+  const noRedirectFetch: OpsFetch = async (path, init) => {
+    const response = await fetchFn(path, { ...init, redirect: "error" });
+    if (response.redirected) throw new Error("unexpected Manage EventEdit redirect");
+    return response;
+  };
   const response = await getJson<unknown>(
-    fetchFn,
+    noRedirectFetch,
     "/api/manage/events/" + encodedId + "/edit",
     signal,
   );
