@@ -5232,4 +5232,222 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0626 staged composed audit receipt round-trips through a local Workerd D1 binding", {
+    timeout: 120_000,
+  }, async () => {
+    const { getPlatformProxy } = await import("wrangler");
+    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const root = mkdtempSync(join(tmpdir(), "flamenode-mig0626-workerd-d1-"));
+    let platform;
+    try {
+      writeFileSync(join(root, "worker.mjs"),
+        "export default { fetch() { return new Response('ok'); } };\n");
+      writeFileSync(join(root, "wrangler.toml"), [
+        'name = "flamenode-mig-0626-workerd-d1-test"',
+        'main = "worker.mjs"',
+        'compatibility_date = "2026-07-21"',
+        'compatibility_flags = ["nodejs_compat"]',
+        "",
+        "[[d1_databases]]",
+        'binding = "DB"',
+        'database_name = "mig-0626-workerd-test"',
+        'database_id = "00000000-0000-0000-0000-000000000000"',
+        "",
+      ].join("\n"));
+      platform = await getPlatformProxy({
+        configPath: join(root, "wrangler.toml"),
+        persist: { path: join(root, "state") },
+        remoteBindings: false,
+        envFiles: [],
+      });
+      const db = platform.env.DB;
+      assert.ok(db, "the isolated Workerd environment exposes its D1 binding");
+
+      const ddl = [
+        "CREATE TABLE audit_logs (" +
+          "id TEXT PRIMARY KEY, table_name TEXT NOT NULL, target_id TEXT NOT NULL, " +
+          "operation TEXT NOT NULL, actor_user_id TEXT NOT NULL, actor_x_user_id TEXT, " +
+          "retention_class TEXT NOT NULL, restore_strategy TEXT NOT NULL, restore_status TEXT NOT NULL, " +
+          "payload_size_bytes INTEGER NOT NULL, expires_at INTEGER, created_at INTEGER NOT NULL, " +
+          "before_json TEXT, after_json TEXT, inverse_patch_json TEXT, changed_keys_json TEXT, " +
+          "actor_snapshot_json TEXT, reason TEXT, context TEXT, " +
+          "restore_unavailable_reason_code TEXT, restore_unavailable_message TEXT)",
+        'CREATE TABLE "user" (id TEXT PRIMARY KEY, name TEXT, active_x_user_id TEXT)',
+        "CREATE TABLE x_users (id TEXT PRIMARY KEY, x_name TEXT)",
+      ];
+      for (const statement of ddl) await db.prepare(statement).run();
+
+      const T0 = 1_700_000_000;
+      const actorId = "actor-雪";
+      const activeXId = "X-雪";
+      const snapshot = "\uFEFF{\"discord_name\":\"履歴😀\"}";
+      await db.prepare('INSERT INTO "user" (id,name,active_x_user_id) VALUES (?,?,?)')
+        .bind(actorId, "運営者😀", activeXId).run();
+      await db.prepare("INSERT INTO x_users (id,x_name) VALUES (?,?)")
+        .bind("x-雪", "X表示😀").run();
+
+      const insertAudit = db.prepare(
+        "INSERT INTO audit_logs (" +
+        "id,table_name,target_id,operation,actor_user_id,actor_x_user_id," +
+        "retention_class,restore_strategy,restore_status,payload_size_bytes,expires_at,created_at," +
+        "before_json,after_json,inverse_patch_json,changed_keys_json,actor_snapshot_json," +
+        "reason,context,restore_unavailable_reason_code,restore_unavailable_message" +
+        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      );
+      const addAudit = async (id, createdAt, before, after, actorSnapshot, reason) => {
+        await insertAudit.bind(
+          id, "videos", "target-雪", "UPDATE", actorId, null,
+          "normal", "none", "not_restorable", 64, null, createdAt,
+          before, after, null, '["legacy-wrong"]', actorSnapshot,
+          reason, "背景😀", null, null,
+        ).run();
+      };
+      await addAudit("audit-older-雪-😀", T0 + 1,
+        '{"雪":"前"}', '{"雪":"後","emoji":"😀"}', snapshot, "理由😀");
+      await addAudit("audit-newest", T0 + 2,
+        '{"v":0}', '{"v":1}', null, "latest");
+
+      const {
+        buildStagedAuditListComposedSql,
+        decodeStagedAuditOperatorTextHex,
+        decodeStagedAuditOperatorFields,
+        summarizeStagedAuditListDiffHex,
+        decodeStagedAuditSnapshotReceipt,
+        STAGED_AUDIT_SNAPSHOT_CHUNK_SQL,
+        decodeStagedAuditSnapshotChunk,
+      } = await import("../src/routes/adminRead/audit.ts");
+
+      const sql = buildStagedAuditListComposedSql(" WHERE target_id = ?");
+      const result = await db.prepare(sql).bind("target-雪", 100).all();
+      assert.equal(result.success, true);
+      assert.ok(Array.isArray(result.results));
+      const rows = result.results;
+      assert.deepEqual(rows.map(row => row.kind), [0, 1, 1, 2],
+        "Workerd D1 preserves header, newest-first audit, then operator row ordering");
+      const header = rows[0];
+      assert.equal(header.selected_count, 2);
+      assert.equal(header.metadata_truncated, 0);
+      assert.ok(header.transfer_weight_total <= 48 * 1024);
+      assert.ok(header.metadata_transfer_weight_total <= 16 * 1024);
+      assert.ok(header.diff_weight_total <= 16 * 1024);
+      assert.ok(header.operator_transfer_weight_total <= 16 * 1024);
+      assert.ok(Buffer.byteLength(JSON.stringify(rows), "utf8") <= header.transfer_weight_total,
+        "the actual Workerd D1 result objects fit the combined conservative receipt reservation");
+
+      const auditRows = rows.filter(row => row.kind === 1);
+      const decodedIds = auditRows.map(row => decodeStagedAuditOperatorTextHex(row.id_hex));
+      assert.deepEqual(decodedIds, ["audit-newest", "audit-older-雪-😀"]);
+      assert.equal(decodeStagedAuditOperatorTextHex(auditRows[1].actor_user_id_hex), actorId,
+        "ASCII-hex identity survives Workerd D1 and strict UTF-8 decoding");
+      assert.deepEqual(summarizeStagedAuditListDiffHex(auditRows[0]),
+        { status: "known", count: 1, keys: ["v"] });
+      const unicodeSummary = summarizeStagedAuditListDiffHex(auditRows[1]);
+      assert.equal(unicodeSummary.status, "known");
+      assert.equal(unicodeSummary.count, 2);
+      assert.ok(unicodeSummary.keys.includes("雪"));
+      assert.ok(unicodeSummary.keys.includes("emoji"));
+
+      const receipt = decodeStagedAuditSnapshotReceipt(auditRows[1]);
+      assert.deepEqual(receipt, {
+        status: "deferred",
+        storage: "text",
+        byteLength: Buffer.byteLength(snapshot, "utf8"),
+      });
+      const pin = {
+        id: decodedIds[1],
+        createdAt: auditRows[1].created_at,
+        actorUserId: actorId,
+        expiresAt: auditRows[1].expires_at,
+        storage: "text",
+        byteLength: receipt.byteLength,
+      };
+      const chunkRow = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
+        0, 0, pin.id, pin.createdAt, pin.actorUserId,
+        pin.expiresAt, T0, pin.storage, pin.byteLength,
+      ).first();
+      assert.ok(chunkRow, "the pinned historical snapshot is addressable through the Workerd D1 binding");
+      const chunk = decodeStagedAuditSnapshotChunk(chunkRow, 0, pin, T0);
+      assert.equal(chunk.status, "chunk");
+      assert.equal(chunk.chunkHex.toUpperCase(), Buffer.from(snapshot, "utf8").toString("hex").toUpperCase());
+      assert.equal(Buffer.from(chunk.chunkHex, "hex").toString("utf8"), snapshot,
+        "the raw UTF-8 BOM and multibyte actor snapshot bytes round-trip without provider TEXT decoding");
+
+      const operatorRows = rows.filter(row => row.kind === 2);
+      assert.equal(operatorRows.length, 1);
+      assert.deepEqual(decodeStagedAuditOperatorFields({
+        state: operatorRows[0].operator_state,
+        name_hex: operatorRows[0].operator_name_hex,
+        active_x_user_id_hex: operatorRows[0].operator_active_x_user_id_hex,
+        x_name_hex: operatorRows[0].operator_x_name_hex,
+      }), {
+        state: "known",
+        name: "運営者😀",
+        active_x_user_id: activeXId,
+        x_name: "X表示😀",
+      });
+
+      const response = {
+        limit: 100,
+        truncated: Boolean(header.metadata_truncated),
+        rows: auditRows.map(row => ({
+          id: decodeStagedAuditOperatorTextHex(row.id_hex),
+          table_name: row.table_name,
+          target_id: row.target_id,
+          operation: row.operation,
+          actor_user_id: decodeStagedAuditOperatorTextHex(row.actor_user_id_hex),
+          actorSnapshotReceipt: decodeStagedAuditSnapshotReceipt(row),
+          reason: row.reason,
+          context: row.context,
+          retention_class: row.retention_class,
+          restore_strategy: row.restore_strategy,
+          restore_status: row.restore_status,
+          restore_unavailable_reason_code: row.restore_unavailable_reason_code,
+          restore_unavailable_message: row.restore_unavailable_message,
+          payload_size_bytes: row.payload_size_bytes,
+          expires_at: row.expires_at,
+          created_at: row.created_at,
+          payload: { before: row.before_len, after: row.after_len, inverse: row.inverse_len },
+          diffSummary: summarizeStagedAuditListDiffHex(row),
+        })),
+        operators: operatorRows.map(row => {
+          const decoded = decodeStagedAuditOperatorFields({
+            state: row.operator_state,
+            name_hex: row.operator_name_hex,
+            active_x_user_id_hex: row.operator_active_x_user_id_hex,
+            x_name_hex: row.operator_x_name_hex,
+          });
+          return {
+            id: decodeStagedAuditOperatorTextHex(row.operator_id_hex),
+            name: decoded.name,
+            active_x_user_id: decoded.active_x_user_id,
+            x_name: decoded.x_name,
+          };
+        }),
+      };
+      assert.ok(Buffer.byteLength(JSON.stringify(response), "utf8") < 64 * 1024,
+        "the reconstructed Workerd D1 list envelope stays below the 64 KiB HTTP ceiling");
+
+      const oversizedId = "x".repeat(5000);
+      await insertAudit.bind(
+        oversizedId, "videos", "oversized-target", "UPDATE", actorId, null,
+        "normal", "none", "not_restorable", 1, null, T0 + 3,
+        null, null, null, null, null, null, null, null, null,
+      ).run();
+      const oversized = await db.prepare(sql).bind("oversized-target", 100).all();
+      assert.equal(oversized.results[0].selected_count, 1);
+      assert.equal(oversized.results[0].first_identity_unavailable, 1);
+      assert.equal(oversized.results[0].metadata_truncated, 1);
+      assert.equal(oversized.results.filter(row => row.kind === 1).length, 0,
+        "an oversized first identity is reported by the explicit header, not an authoritative empty success");
+      assert.ok(Buffer.byteLength(JSON.stringify(oversized.results), "utf8") <=
+        oversized.results[0].transfer_weight_total);
+    } finally {
+      if (platform) await platform.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
 }
