@@ -135,8 +135,22 @@ export function encodeSlotResourceSegment(id: string): string {
   catch { throw new TypeError("Invalid slot reservation resource ID"); }
 }
 
+// The candidate SA-065..068 Hono transport trims decoded route IDs and
+// gap_slot_id. Never send a mutation for a different ID than the caller's
+// committed slot receipt. Keep the shared read-side URL encoder unchanged.
+function exactSlotMutationId(id: string): string {
+  if (typeof id !== "string" || !id || id !== id.trim()) {
+    throw new TypeError("Invalid slot reservation resource ID");
+  }
+  return id;
+}
+
+function encodeSlotMutationResourceSegment(id: string): string {
+  return encodeSlotResourceSegment(exactSlotMutationId(id));
+}
+
 const slotPath = (eventId: string, slotId: string) =>
-  `/api/events/${encodeSlotResourceSegment(eventId)}/slots/${encodeSlotResourceSegment(slotId)}`;
+  `/api/events/${encodeSlotMutationResourceSegment(eventId)}/slots/${encodeSlotMutationResourceSegment(slotId)}`;
 
 export async function reserveSlot(
   eventId: string,
@@ -176,8 +190,8 @@ export async function mergeSlotGroup(
   input: MergeSlotGroupInput,
   fetcher: typeof fetch = fetch,
 ): Promise<SlotReservationResponse> {
-  return post(`/api/events/${encodeSlotResourceSegment(eventId)}/slot-groups/merge`, {
-    gap_slot_id: input.gap_slot_id,
+  return post(`/api/events/${encodeSlotMutationResourceSegment(eventId)}/slot-groups/merge`, {
+    gap_slot_id: exactSlotMutationId(input.gap_slot_id),
     display_name: input.display_name,
     ...(input.operator_override === undefined ? {} : { operator_override: input.operator_override }),
   }, fetcher);

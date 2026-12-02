@@ -2530,7 +2530,8 @@ test("U03ab reservation resource IDs cannot normalize to another URL or throw sy
   const input = { display_name: "制作者", consecutive_count: 2 };
   const extend = { direction: "forward" };
   const merge = { gap_slot_id: "gap", display_name: "制作者" };
-  const invalid = ["", ".", "..", "\ud800", "\udfff", "x\ud800y", null, undefined, 123];
+  const invalid = ["", ".", "..", "\ud800", "\udfff", "x\ud800y", null, undefined, 123,
+    " ", " a", "a ", "\tA", "A\n", "\u3000A", "A\u00a0", "\ufeffA", "A\ufeff"];
   let requests = 0;
   const fetcher = async () => { requests++; return Response.json({ ok: true }); };
   for (const id of invalid) {
@@ -2551,7 +2552,7 @@ test("U03ab reservation resource IDs cannot normalize to another URL or throw sy
     }
   }
   assert.equal(requests, 0);
-  for (const id of ["ordinary", "my/event", "slot?#", "日本語😀", "%2e", "%2E%2E", "...", " a ", "a\\b", "x\0y"]) {
+  for (const id of ["ordinary", "my/event", "slot?#", "日本語😀", "%2e", "%2E%2E", "...", "a b", "a\\b", "x\0y"]) {
     const encoded = encodeURIComponent(id);
     const srv = server(200, { ok: true });
     await reserveSlot(id, id, input, srv.fetcher);
@@ -2567,6 +2568,32 @@ test("U03ab reservation resource IDs cannot normalize to another URL or throw sy
     for (const call of srv.calls) {
       assert.equal(new URL(call.url, "https://flamenode.invalid").pathname, call.url);
     }
+  }
+});
+
+test("U03 SA-065..068 reject trim-changing mutation IDs without changing the viewer encoder", async () => {
+  const { encodeSlotResourceSegment } = await import("../apps/site/src/lib/slotReservation.ts");
+  const edgeIds = [" ", "\t", "\u3000", "\ufeff", " gap", "gap ", "\u00a0gap",
+    "gap\u00a0", "\ufeffgap", "gap\ufeff", "\ngap", "gap\t"];
+  for (const id of edgeIds) {
+    const srv = server(200, { ok: true });
+    await assert.rejects(mergeSlotGroup("e", { gap_slot_id: id, display_name: "制作者" }, srv.fetcher), TypeError);
+    assert.equal(srv.calls.length, 0);
+    assert.equal(encodeSlotResourceSegment(id), encodeURIComponent(id),
+      "shared viewer path encoding is not tightened by the mutation-only guard");
+  }
+  for (const id of ["", null, undefined, 1]) {
+    const srv = server(200, { ok: true });
+    await assert.rejects(mergeSlotGroup("e", { gap_slot_id: id, display_name: "制作者" }, srv.fetcher), TypeError);
+    assert.equal(srv.calls.length, 0);
+  }
+  // Gap IDs are JSON body values, not path segments: do not impose the
+  // URL-specific dot-segment restriction or normalize internal whitespace.
+  for (const id of [".", "..", "gap id", "a/b", "a%2Fb", "日本語😀", "Gap", "gap", "x\0y"]) {
+    const srv = server(200, { ok: true });
+    await mergeSlotGroup("e", { gap_slot_id: id, display_name: "制作者" }, srv.fetcher);
+    assert.equal(srv.calls.length, 1);
+    assert.equal(JSON.parse(srv.calls[0].init.body).gap_slot_id, id);
   }
 });
 
