@@ -2117,6 +2117,111 @@ test("SA-090 U05x-B2 approval executor commits the identity decision before dele
   }
 });
 
+
+test("SA-090/091 decision receipts cannot bind or report a different request", async () => {
+  const requestId = "expected-review";
+  const correct = { id: requestId, request_type: "new_link", status: "approved", slot_bind_status: "pending" };
+  const foreign = { ...correct, id: "different-review" };
+  const terminal = { ...correct, slot_bind_status: "complete" };
+  const cases = [
+    { rows: [foreign] },
+    { rows: [{ ...correct, status: "unknown" }] },
+    { rows: [{ ...correct, status: null }] },
+    { rows: [Object.defineProperty({ ...correct }, "status", {
+      get() { throw new Error("untrusted status accessor"); },
+    })] },
+    { rows: [{ ...foreign, status: "pending" }] },
+    { rows: [terminal, foreign] },
+    { rows: [null] },
+    { rows: [Object.create(terminal)] },
+    { rows: [Object.defineProperty({ ...terminal }, "id", {
+      get() { throw new Error("untrusted receipt accessor"); },
+    })] },
+    { rows: new Array(1) },
+    { rows: null },
+    { rows: [], expected: 404 },
+  ];
+  for (const decision of ["approve", "reject"]) {
+    for (const reconcile of [false, true]) {
+      for (const { rows, expected = 503 } of cases) {
+        const reads = [], effects = [];
+        const unexpected = () => {
+          effects.push("unexpected");
+          throw new Error("invalid receipt reached a side-effect port");
+        };
+        const db = {
+          select(projection) {
+            reads.push(projection);
+            return { from: () => ({ where: () => ({
+              limit: async () => {
+                if (reconcile && reads.length === 1) throw new Error("Network connection lost.");
+                if (reads.length > (reconcile ? 2 : 1)) throw new Error("unexpected retry");
+                return rows;
+              },
+            }) }) };
+          },
+          insert: unexpected, update: unexpected, delete: unexpected, run: unexpected, batch: unexpected,
+        };
+        const input = {
+          requestId, actorUserId: "u_admin", actorXUserId: null, reason: "review",
+          buildDm: unexpected, loadChannel: unexpected, loadWakeHost: unexpected, bindSlots: unexpected,
+        };
+        const outcome = await (decision === "approve"
+          ? executeXIdLinkApproval(db, input) : executeXIdLinkRejection(db, input));
+        assert.equal(outcome.status, expected, decision + "/" + reconcile);
+        assert.equal(outcome.body.ok, false);
+        assert.equal(reads.length, reconcile ? 2 : 1, "no retry of an inconsistent receipt");
+        assert.deepEqual(effects, [], "invalid receipt must not invoke side-effect ports");
+        if (reconcile) assert.ok(Object.hasOwn(reads[1], "id"), "reconciliation projects exact identity");
+      }
+    }
+  }
+  // Approval must not turn a malformed slot-bind marker into a terminal success.
+  for (const reconcile of [false, true]) {
+    for (const row of [
+      { ...correct, slot_bind_status: null },
+      { ...correct, slot_bind_status: "unknown" },
+      { ...correct, slot_bind_status: undefined },
+      Object.defineProperty({ ...correct }, "slot_bind_status", {
+        get() { throw new Error("untrusted slot-bind marker accessor"); },
+      }),
+    ]) {
+      let reads = 0, effects = 0;
+      const unexpected = () => { effects++; throw new Error("unexpected side effect"); };
+      const db = {
+        select() { return { from: () => ({ where: () => ({
+          limit: async () => {
+            reads++;
+            if (reconcile && reads === 1) throw new Error("Network connection lost.");
+            return [row];
+          },
+        }) }) }; },
+        insert: unexpected, update: unexpected, delete: unexpected, run: unexpected, batch: unexpected,
+      };
+      const result = await executeXIdLinkApproval(db, {
+        requestId, actorUserId: "u_admin", actorXUserId: null,
+        buildDm: unexpected, loadChannel: unexpected, loadWakeHost: unexpected, bindSlots: unexpected,
+      });
+      assert.equal(result.status, 503);
+      assert.equal(result.body.ok, false);
+      assert.equal(reads, reconcile ? 2 : 1);
+      assert.equal(effects, 0);
+    }
+  }
+  // The combined rejection read also has to return the requested identity.
+  let unexpectedReads = 0;
+  const outcome = await executeXIdLinkRejection({
+    select() { unexpectedReads++; throw new Error("foreign combined receipt must not trigger another read"); },
+  }, {
+    requestId, actorUserId: "u_admin", actorXUserId: null, reason: "review",
+    loadRequest: async () => foreign,
+    buildDm() { assert.fail("wrong request"); }, loadChannel() { assert.fail("wrong request"); },
+    loadWakeHost() { assert.fail("wrong request"); },
+  });
+  assert.equal(outcome.status, 503);
+  assert.equal(unexpectedReads, 0);
+});
+
 test("SA-090 U05x-B2 approval executor reconciles a lost commit acknowledgement without replaying identity writes", async () => {
   const sqlite = createSqlite();
   try {

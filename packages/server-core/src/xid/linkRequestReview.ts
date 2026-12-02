@@ -813,6 +813,42 @@ export type XIdLinkApprovalExecutionInput = {
  * replay the identity approval or its notifications. A failed slot-bind phase
  * gets one bounded retry, then returns a fixed pending result for recovery.
  */
+/** A LIMIT 1 query has three distinct outcomes: missing, exact row, or
+ * invalid receipt. A different ID or contradictory cardinality cannot
+ * authorize preparation, slot binding, or a terminal decision response. */
+function scopedXIdReviewReceipt<T extends { id: string }>(
+  rows: readonly T[],
+  requestId: string,
+): T | null | undefined {
+  if (!Array.isArray(rows) || rows.length > 1) return undefined;
+  if (rows.length === 0) return null;
+  const slot = Object.getOwnPropertyDescriptor(rows, "0");
+  const row = slot && "value" in slot ? slot.value : undefined;
+  if (typeof row !== "object" || row === null || Array.isArray(row)) return undefined;
+  const id = Object.getOwnPropertyDescriptor(row, "id");
+  return id && "value" in id && id.value === requestId ? row as T : undefined;
+}
+
+function hasValidXIdReviewStatus(row: object): boolean {
+  const field = Object.getOwnPropertyDescriptor(row, "status");
+  if (!field || !("value" in field)) return false;
+  const value = field.value;
+  return value === "pending" || value === "approved" || value === "rejected" ||
+    value === "done" || value === "cancelled";
+}
+
+// Only approved receipts use slot_bind_status to distinguish a completed
+// decision from pending reservation recovery. Never treat a corrupt marker
+// as complete merely because it is not exactly "pending".
+function hasValidXIdApprovalStatus(row: object): boolean {
+  if (!hasValidXIdReviewStatus(row)) return false;
+  const status = Object.getOwnPropertyDescriptor(row, "status")!.value;
+  if (status !== "approved") return true;
+  const marker = Object.getOwnPropertyDescriptor(row, "slot_bind_status");
+  return !!marker && "value" in marker &&
+    (marker.value === "pending" || marker.value === "complete");
+}
+
 export async function executeXIdLinkApproval(
   db: ServerCoreDb,
   input: XIdLinkApprovalExecutionInput,
@@ -837,11 +873,14 @@ export async function executeXIdLinkApproval(
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let phase: "request-read" | "prepare" | "atomic-mutation" | "slot-bind" = "request-read";
     try {
-      const request = (
+      const request = scopedXIdReviewReceipt(
         await db.select().from(xIdentityRequests)
-          .where(eq(xIdentityRequests.id, input.requestId)).limit(1)
-      )[0];
-      if (!request) return missing();
+          .where(eq(xIdentityRequests.id, input.requestId)).limit(1),
+        input.requestId,
+      );
+      if (request === undefined) return unavailable();
+      if (request === null) return missing();
+      if (!hasValidXIdApprovalStatus(request)) return unavailable();
 
       const now = input.now ? input.now() : Math.floor(Date.now() / 1000);
       if (request.status !== "pending") {
@@ -915,13 +954,20 @@ export async function executeXIdLinkApproval(
         | null
         | undefined;
       try {
-        current = (
+        current = scopedXIdReviewReceipt(
           await db.select({
+            id: xIdentityRequests.id,
             status: xIdentityRequests.status,
             slot_bind_status: xIdentityRequests.slot_bind_status,
           }).from(xIdentityRequests)
-            .where(eq(xIdentityRequests.id, input.requestId)).limit(1)
-        )[0] ?? null;
+            .where(eq(xIdentityRequests.id, input.requestId)).limit(1),
+          input.requestId,
+        );
+        // An inconsistent returned row is not the same as a failed SELECT.
+        // Do not derive a terminal result or retry from unrelated evidence.
+        if (current === undefined || (current !== null && !hasValidXIdApprovalStatus(current))) {
+          return unavailable();
+        }
       } catch {
         current = undefined;
       }
@@ -1787,9 +1833,13 @@ export async function executeXIdLinkRejection(
     try {
       const request = input.loadRequest
         ? await input.loadRequest(requestId)
-        : (await db.select().from(xIdentityRequests).where(eq(xIdentityRequests.id, requestId)).limit(1))[0];
-      if (!request) return missing();
-      if (request.id !== requestId) throw new Error("X ID rejection request receipt mismatch");
+        : scopedXIdReviewReceipt(
+          await db.select().from(xIdentityRequests).where(eq(xIdentityRequests.id, requestId)).limit(1),
+          requestId,
+        );
+      if (request === null) return missing();
+      if (!request || scopedXIdReviewReceipt([request], requestId) === undefined ||
+          !hasValidXIdReviewStatus(request)) return unavailable();
       if (request.status !== "pending") return alreadyProcessedRejection(request.status);
       if (request.request_type === "merge" || request.request_type === "revert_merge") {
         return rejectedOutcome(409, "統合・差し戻し申請は X ID 統合管理で処理してください。");
@@ -1803,11 +1853,14 @@ export async function executeXIdLinkRejection(
       return rejectedOutcome(200, "却下しました。");
     } catch (error) {
       try {
-        const current = (
-          await db.select({ status: xIdentityRequests.status }).from(xIdentityRequests)
-            .where(eq(xIdentityRequests.id, requestId)).limit(1)
-        )[0];
-        if (!current) return missing();
+        const current = scopedXIdReviewReceipt(
+          await db.select({ id: xIdentityRequests.id, status: xIdentityRequests.status }).from(xIdentityRequests)
+            .where(eq(xIdentityRequests.id, requestId)).limit(1),
+          requestId,
+        );
+        if (current === undefined) return unavailable();
+        if (current === null) return missing();
+        if (!hasValidXIdReviewStatus(current)) return unavailable();
         if (current.status !== "pending") return alreadyProcessedRejection(current.status);
       } catch {
         // The next attempt still performs a fresh full-row lookup. Never use
