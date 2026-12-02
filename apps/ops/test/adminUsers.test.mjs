@@ -76,9 +76,14 @@ test("MIG-0731 U04: shared CURRENT pagination preserves filters and recovers out
   assert.ok(empty.includes('href="/admin/users?view=discord&amp;q=A%26B&amp;status=banned&amp;page=1"'));
   assert.match(empty, /最初のページへ/);
   const pastEnd = render("discord", 9999999999, 101);
-  assert.match(pastEnd, /最後のページへ/);
-  assert.ok(pastEnd.includes('href="/admin/users?view=discord&amp;q=A%26B&amp;status=banned&amp;page=3"'));
-  assert.doesNotMatch(pastEnd, /aria-current="page"|998/);
+  // The selected user-management tab legitimately has aria-current="page".
+  // Scope the no-numbered-page assertion to the recovery navigation only.
+  assert.match(pastEnd, /aria-current="page"/);
+  const recovery = pastEnd.split('<nav aria-label="ページ送り"')[1].split("</nav>")[0];
+  assert.match(recovery, /最後のページへ/);
+  assert.ok(recovery.includes('href="/admin/users?view=discord&amp;q=A%26B&amp;status=banned&amp;page=3"'));
+  assert.equal((recovery.match(/href="/g) ?? []).length, 1);
+  assert.doesNotMatch(recovery, /aria-current="page"|999999999[0-9]|aria-label="(?:前|次)のページ"/);
   assert.doesNotMatch(render("permissions", 1, 0), /aria-label="ページ送り"/);
 });
 
