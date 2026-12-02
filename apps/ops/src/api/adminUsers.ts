@@ -201,6 +201,24 @@ export function adminAuditHref(key: "actor" | "record", id: string): string | un
   catch { return undefined; }
 }
 
+/** MIG-0731 private reads accept only a direct receipt from the requested API.
+ * Keep the shared MIG-0707 result/authorization mapping unchanged.
+ */
+export async function getAdminReadJson(
+  fetchFn: OpsFetch, path: string, signal?: AbortSignal,
+): Promise<OpsResult<unknown>> {
+  if (signal?.aborted) return { status: "unavailable" };
+  return getJson<unknown>(async (url, init) => {
+    const response = await fetchFn(url, { ...init, redirect: "error" });
+    if (response.redirected || response.type === "opaqueredirect" ||
+        response.type === "opaque" || response.status === 0 ||
+        (response.status >= 300 && response.status < 400)) {
+      throw new Error("unexpected_admin_read_receipt");
+    }
+    return response;
+  }, path, signal);
+}
+
 /** A malformed or misplaced 200 response must never be rendered as a privileged user list. */
 export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(path, init)) {
   return {
@@ -208,7 +226,7 @@ export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(pa
       if (!id) return { status: "notFound" };
       const encoded = encodeUserReadId(id);
       if (encoded === null) return { status: "unavailable" };
-      const result = await getJson<unknown>(fetchFn,
+      const result = await getAdminReadJson(fetchFn,
         "/api/admin-read/users/" + encoded + "/edit", signal);
       if (result.status !== "ok") return result;
       const parsed = AdminUserEditResponseSchema.safeParse(result.data);
@@ -226,7 +244,7 @@ export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(pa
       if (!id) return { status: "notFound" };
       const encoded = encodeUserReadId(id);
       if (encoded === null) return { status: "unavailable" };
-      const result = await getJson<unknown>(fetchFn,
+      const result = await getAdminReadJson(fetchFn,
         "/api/admin-read/users/" + encoded, signal);
       if (result.status !== "ok") return result;
       const parsed = AdminUserDetailResponseSchema.safeParse(result.data);
@@ -234,13 +252,17 @@ export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(pa
         ? { status: "ok", data: parsed.data } : { status: "unavailable" };
     },
     async getUsers(query: UsersQuery = {}, signal?: AbortSignal): Promise<UsersReadResult> {
-      if (normalizeUsersTab(query.view) === "links") {
+      // Bind the response scope to the scalar filters actually sent on the wire.
+      const requestedQuery: UsersQuery = {
+        view: query.view, q: query.q, status: query.status, page: query.page,
+      };
+      if (normalizeUsersTab(requestedQuery.view) === "links") {
         return { status: "redirect", to: "/admin/x-link-requests" };
       }
-      const result = await getJson<unknown>(fetchFn, usersListPath(query), signal);
+      const result = await getAdminReadJson(fetchFn, usersListPath(requestedQuery), signal);
       if (result.status !== "ok") return result;
       const parsed = AdminUsersResponseSchema.safeParse(result.data);
-      return parsed.success && validUserList(parsed.data, query)
+      return parsed.success && validUserList(parsed.data, requestedQuery)
         ? { status: "ok", data: parsed.data } : { status: "unavailable" };
     },
   };

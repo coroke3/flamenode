@@ -338,6 +338,76 @@ test("MIG-0731 U02a: detail sections render private data only as React-escaped t
   assert.match(html, /\/admin\/users\/u1\/edit/);
 });
 
+test("MIG-0731: privileged user reads reject followed and opaque receipts before parsing", async () => {
+  const edit = { user: { id: "u1", name: "Tester", role: "user", is_banned: 0,
+    can_create_events: 1, is_notification_enabled: 1 }, xUserIds: ["x1"], truncated: false };
+  const operations = [
+    [api => api.getUsers({ view: "discord", q: "test" }), fixture],
+    [api => api.getUserDetail("u1"), detailFixture],
+    [api => api.getUserEdit("u1"), edit],
+  ];
+  for (const [invoke, payload] of operations) {
+    for (const metadata of [
+      ...[200, 401, 403, 404, 501].map(status => ({ status, redirected: true })),
+      ...[301, 302, 303, 307, 308].map(status => ({ status, redirected: false })),
+      { status: 0, type: "opaque" }, { status: 200, type: "opaque" },
+      { status: 200, type: "opaqueredirect" },
+    ]) {
+      let calls = 0, bodyReads = 0;
+      const api = createAdminUsersApi(async (_path, init) => {
+        calls++;
+        assert.equal(init.method, "GET");
+        assert.equal(init.redirect, "error");
+        assert.equal(init.credentials, "same-origin");
+        assert.equal(init.cache, "no-store");
+        return { ...metadata, json: async () => { bodyReads++; return payload; } };
+      });
+      assert.deepEqual(await invoke(api), { status: "unavailable" });
+      assert.equal(calls, 1);
+      assert.equal(bodyReads, 0);
+    }
+    const api = createAdminUsersApi(async (_path, init) => {
+      assert.equal(init.redirect, "error");
+      return response(200, payload);
+    });
+    assert.equal((await invoke(api)).status, "ok");
+    for (const [status, expected] of [[401, "anonymous"], [403, "forbidden"], [404, "notFound"], [501, "unsupported"]]) {
+      const denied = createAdminUsersApi(async () => response(status, {}));
+      assert.deepEqual(await invoke(denied), { status: expected });
+    }
+  }
+  const controller = new AbortController();
+  controller.abort();
+  let calls = 0;
+  const aborted = createAdminUsersApi(async () => { calls++; return response(200, fixture); });
+  for (const outcome of await Promise.all([
+    aborted.getUsers({ view: "discord", q: "test" }, controller.signal),
+    aborted.getUserDetail("u1", controller.signal), aborted.getUserEdit("u1", controller.signal),
+  ])) assert.deepEqual(outcome, { status: "unavailable" });
+  assert.equal(calls, 0);
+});
+
+test("MIG-0731: list receipt uses the sent query even if caller filters mutate during fetch", async () => {
+  for (const [payload, expected] of [[fixture, "ok"], [{ ...fixture, q: "other" }, "unavailable"]]) {
+    const query = { view: "discord", q: "test", page: "1" };
+    let finish, calls = 0;
+    const api = createAdminUsersApi(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/admin-read/users?view=discord&q=test&page=1");
+      assert.equal(init.redirect, "error");
+      return new Promise(resolve => { finish = resolve; });
+    });
+    const pending = api.getUsers(query);
+    query.q = "other";
+    finish(response(200, payload));
+    const outcome = await pending;
+    assert.equal(outcome.status, expected);
+    assert.equal(calls, 1);
+    if (expected === "ok") assert.equal(outcome.data.q, "test");
+    else assert.equal("data" in outcome, false);
+  }
+});
+
 test("MIG-0731 U02b: authorized edit DTO GET is fail-closed and no-store", async () => {
   const edit = {
     user: { id: "u1", name: "Tester", role: "user", is_banned: 0,

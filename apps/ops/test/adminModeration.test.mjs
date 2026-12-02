@@ -61,6 +61,58 @@ test("MIG-0731 U03a: protected GET/no-store, malformed and denied DTO fail close
   const unauthorized = createAdminModerationApi(async () => resp(401, {}));
   assert.deepEqual(await unauthorized.list(filters), { status: "anonymous" });
 });
+test("MIG-0731: moderation GET rejects redirected or opaque receipts and skips aborted transport", async () => {
+  const filters = { type: "all", status: "open", overdue: true };
+  for (const metadata of [
+    ...[200, 401, 403, 404, 501].map(status => ({ status, redirected: true })),
+    ...[301, 302, 303, 307, 308].map(status => ({ status, redirected: false })),
+    { status: 0, type: "opaque" }, { status: 200, type: "opaque" },
+    { status: 200, type: "opaqueredirect" },
+  ]) {
+    let calls = 0, bodyReads = 0;
+    const api = createAdminModerationApi(async (path, init) => {
+      calls++;
+      assert.equal(path, moderationReadPath(filters));
+      assert.equal(init.redirect, "error");
+      return { ...metadata, json: async () => { bodyReads++; return fixture; } };
+    });
+    assert.deepEqual(await api.list(filters), { status: "unavailable" });
+    assert.equal(calls, 1);
+    assert.equal(bodyReads, 0);
+  }
+  const controller = new AbortController();
+  controller.abort();
+  let calls = 0;
+  const api = createAdminModerationApi(async () => { calls++; return resp(200, fixture); });
+  assert.deepEqual(await api.list(filters, controller.signal), { status: "unavailable" });
+  assert.equal(calls, 0);
+  assert.equal((await api.list(filters)).status, "ok");
+  assert.equal(calls, 1);
+});
+
+test("MIG-0731: moderation receipt is pinned to sent filters despite caller mutation", async () => {
+  const foreign = { ...fixture, type: "rights", status: "resolved", overdue: false,
+    cases: [{ ...fixture.cases[0], status: "resolved" }] };
+  for (const [payload, expected] of [[fixture, "ok"], [foreign, "unavailable"]]) {
+    const filters = { type: "all", status: "open", overdue: true };
+    let finish, calls = 0;
+    const api = createAdminModerationApi(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/admin-read/moderation?type=all&status=open&overdue=1");
+      assert.equal(init.redirect, "error");
+      return new Promise(resolve => { finish = resolve; });
+    });
+    const pending = api.list(filters);
+    Object.assign(filters, { type: "rights", status: "resolved", overdue: false });
+    finish(resp(200, payload));
+    const outcome = await pending;
+    assert.equal(outcome.status, expected);
+    assert.equal(calls, 1);
+    if (expected === "ok") assert.equal(outcome.data.status, "open");
+    else assert.equal("data" in outcome, false);
+  }
+});
+
 test("MIG-0731 U03a: moderation receipt matches the exact Hono filters and 100-row cap", async () => {
   const row = fixture.cases[0];
   const filters = { type: "rights", status: "resolved", overdue: true };

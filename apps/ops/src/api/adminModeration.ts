@@ -2,7 +2,8 @@
 import {
   AdminModerationResponseSchema, type AdminModerationResponse,
 } from "@flamenode/contracts";
-import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+import type { OpsFetch, OpsResult } from "./read.js";
+import { getAdminReadJson } from "./adminUsers.js";
 import { encodeAdminWriteId, sendAdminGuardedWrite, type AdminGuardedWriteResult } from "./adminUserEdits.js";
 import { AdminOpsResultSchema, type AdminOpsResult } from "@flamenode/contracts";
 
@@ -49,10 +50,13 @@ function validModerationReceipt(data: AdminModerationResponse, filters: Moderati
 export function createAdminModerationApi(fetchFn: OpsFetch = (path, init) => fetch(path, init)) {
   return {
     async list(filters: ModerationFilters, signal?: AbortSignal): Promise<OpsResult<AdminModerationResponse>> {
-      const result = await getJson<unknown>(fetchFn, moderationReadPath(filters), signal);
+      const requestedFilters: ModerationFilters = {
+        type: filters.type, status: filters.status, overdue: filters.overdue,
+      };
+      const result = await getAdminReadJson(fetchFn, moderationReadPath(requestedFilters), signal);
       if (result.status !== "ok") return result;
       const parsed = AdminModerationResponseSchema.safeParse(result.data);
-      return parsed.success && validModerationReceipt(parsed.data, filters)
+      return parsed.success && validModerationReceipt(parsed.data, requestedFilters)
         ? { status: "ok", data: parsed.data } : { status: "unavailable" };
     },
     /** SA-044 host owned by MIG-0603 (#523). Not called from a mounted Ops route. */
