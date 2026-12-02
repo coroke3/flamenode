@@ -4091,25 +4091,38 @@ async function migratedDb() {
 const run = (db, steps) => { for (const step of steps) db.prepare(step.sql).run(...step.params); };
 const count = (db, sql, ...p) => db.prepare(sql).get(...p).n;
 
-// Independent fixture-only read counts, deliberately not an HTTP/D1 receipt.
-// Run against the shared seed before any other benchmark scenarios populate it.
-function currentCombinedFixtureDiagnosticRows(db, scenarioId) {
+// Independent fixture-only read counts and first-five samples, deliberately not
+// an HTTP/D1 receipt. Keep CURRENT scan order (do not add ORDER BY to hide drift).
+function currentCombinedFixtureDiagnosticReceipt(db, scenarioId) {
   if (scenarioId === LIKE_COUNT_DRIFT_SCENARIO_ID) {
-    return [
-      db.prepare("SELECT id, app_like_count FROM videos WHERE app_like_count >= 1").all().length,
-      db.prepare("SELECT video_id, COUNT(*) FROM video_interactions WHERE interaction_type = 'like' GROUP BY video_id").all().length,
-    ];
+    const videos = db.prepare("SELECT id, app_like_count AS stored FROM videos WHERE app_like_count >= 1").all();
+    const groups = db.prepare("SELECT video_id, COUNT(*) AS n FROM video_interactions WHERE interaction_type = 'like' GROUP BY video_id").all();
+    const likes = new Map(groups.map(row => [row.video_id, row.n]));
+    let count = 0;
+    const samples = [];
+    for (const { id, stored } of videos) {
+      const actual = likes.get(id) ?? 0;
+      const diff = Math.abs(stored - actual);
+      const ratio = Math.ceil(actual * 0.05);
+      const threshold = Math.max(5, ratio);
+      if (diff < threshold) continue;
+      count++;
+      if (samples.length < 5) samples.push(`video:${id} stored:${stored} actual:${actual} diff:${diff} threshold:${threshold} [${ratio >= 5 ? `ratio(${ratio})` : "abs(5)"}]`);
+    }
+    return { rows: [videos.length, groups.length], count, samples };
   }
   if (scenarioId === NOTIFICATION_FAILED_VOLUME_SCENARIO_ID) {
-    return [
-      db.prepare("SELECT COUNT(*) FROM notification_outbox WHERE status = 'failed'").all().length,
-      db.prepare("SELECT id, type FROM notification_outbox WHERE status = 'failed' ORDER BY created_at DESC LIMIT 10").all().length,
-    ];
+    const counts = db.prepare("SELECT COUNT(*) AS n FROM notification_outbox WHERE status = 'failed'").all();
+    const rows = db.prepare("SELECT id, type FROM notification_outbox WHERE status = 'failed' ORDER BY created_at DESC LIMIT 10").all();
+    return { rows: [counts.length, rows.length], count: counts[0].n,
+      samples: rows.slice(0, 5).map(row => `${row.id} (${row.type})`) };
   }
   if (scenarioId === RESERVATION_GROUP_USER_MIX_SCENARIO_ID) {
-    return [db.prepare(`SELECT reservation_group_id FROM slots
+    const rows = db.prepare(`SELECT reservation_group_id FROM slots
       WHERE reservation_group_id IS NOT NULL GROUP BY reservation_group_id
-      HAVING COUNT(DISTINCT reserved_by_user_id) > 1 OR COUNT(DISTINCT x_user_id) > 1`).all().length];
+      HAVING COUNT(DISTINCT reserved_by_user_id) > 1 OR COUNT(DISTINCT x_user_id) > 1`).all();
+    return { rows: [rows.length], count: rows.length,
+      samples: rows.slice(0, 5).map(row => row.reservation_group_id) };
   }
   throw new Error("unknown combined health fixture");
 }
@@ -4164,10 +4177,14 @@ test("MIG-0639: boundary fixture SQL executes on the migrated D1 schema and seed
         run(db, spec.setup);
         assert.equal(spec.fixtureReceipt[field], counts[i]);
         verify(spec, counts[i]);
-        const diagnosticRows = currentCombinedFixtureDiagnosticRows(db, scenario.id);
+        const diagnostic = currentCombinedFixtureDiagnosticReceipt(db, scenario.id);
+        const expected = spec.expectLikeCountDrift ?? spec.expectNotificationFailedVolume ?? spec.expectReservationGroupUserMix;
+        const label = scenario.id + "/" + spec.fixtureReceipt.kind;
+        assert.equal(diagnostic.count, counts[i], label + " fixture-only diagnostic count");
+        assert.deepEqual(diagnostic.samples, expected.samples, label + " fixture-only CURRENT sample order/content");
         // The session prefix is the separately expected route count, not an
         // observed auth request. Only the diagnostic SELECTs above are native.
-        const rows = [1, ...diagnosticRows];
+        const rows = [1, ...diagnostic.rows];
         assert.equal(currentCombinedHealthReceiptMismatch(scenario.id, spec.fixtureReceipt.kind, {
           d1: rows.length, d1PerQueryRows: rows, d1RowsReturned: rows.reduce((sum, n) => sum + n, 0),
         }), false, scenario.id + "/" + spec.fixtureReceipt.kind + " fixture-only diagnostic row counts");
@@ -4175,7 +4192,7 @@ test("MIG-0639: boundary fixture SQL executes on the migrated D1 schema and seed
         assert.equal(count(db, "SELECT COUNT(*) AS n FROM slots WHERE id = 'bench-slot'"), 1);
       }
     }
-    assert.throws(() => currentCombinedFixtureDiagnosticRows(db, "unknown"), /unknown combined health fixture/);
+    assert.throws(() => currentCombinedFixtureDiagnosticReceipt(db, "unknown"), /unknown combined health fixture/);
 
     const scenarios = Object.fromEntries(buildScenarios({ adminToken: "t" }).map((x) => [x.id, x]));
     for (const id of ["RH-020", "RH-021", "RH-022"]) run(db, scenarios[id].kinds.limit(0, "sqlite").setup);
