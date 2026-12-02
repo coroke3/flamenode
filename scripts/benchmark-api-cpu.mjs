@@ -605,6 +605,29 @@ export function assertBenchmarkCampaignCapacity(scenarios, opts) {
 // Within each kind, tuple position i corresponds to the original observation
 // order and, for cold, to agg.kinds.cold.coldStarts[i]. Null CPU is invalid,
 // never a measured zero. Existing aggregates remain unchanged.
+// Validate the D1 row evidence against the original receipts, not merely the
+// serialized CPU/status/bytes/statement tuples. Keep the v1 tuple schema.
+// Do not normalize NaN, NULL, or sparse malformed vectors into one value.
+function matchesReturnedRowScalarRecord(actual, expected) {
+  if (Object.is(actual, expected)) return true;
+  return actual !== null && expected !== null
+    && typeof actual === "object" && typeof expected === "object"
+    && !Array.isArray(actual) && !Array.isArray(expected)
+    && Object.keys(actual).length === Object.keys(expected).length
+    && Object.entries(expected).every(([key, value]) =>
+      Object.hasOwn(actual, key) && Object.is(actual[key], value));
+}
+
+function matchesReturnedRowVector(actual, expected) {
+  if (Object.is(actual, expected)) return true;
+  if (!Array.isArray(actual) || !Array.isArray(expected) || actual.length !== expected.length) return false;
+  for (let i = 0; i < expected.length; i += 1) {
+    if (Object.hasOwn(actual, i) !== Object.hasOwn(expected, i)
+      || !Object.is(actual[i], expected[i])) return false;
+  }
+  return true;
+}
+
 export function createBenchmarkJsonReport(meta, results) {
   let count = 0;
   const countValue = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -633,6 +656,19 @@ export function createBenchmarkJsonReport(meta, results) {
       }
       // Recompute independently from the serialized tuple representation.
       // Count agreement alone cannot prove the CPU distribution or maxima.
+      // A stale or contradictory row total/vector must not become a
+      // trusted report just because the CPU tuples still agree. Malformed or
+      // missing receipts remain reportable with their original coverage.
+      const originals = samples.filter(sample => sample.kind === kind);
+      const rowEvidence = returnedRowEvidence(originals);
+      const vectors = summary.d1PerQueryRowsBySample;
+      if (!matchesReturnedRowScalarRecord(summary.d1RowsReturned, rowEvidence.d1RowsReturned)
+        || !matchesReturnedRowScalarRecord(summary.d1ReturnedRowsCoverage, rowEvidence.d1ReturnedRowsCoverage)
+        || !Array.isArray(vectors) || vectors.length !== originals.length
+        || !originals.every((sample, i) => Object.hasOwn(vectors, i)
+          && matchesReturnedRowVector(vectors[i], sample.d1PerQueryRows ?? null))) {
+        throw new Error("benchmark JSON sample and aggregate D1 row receipts differ");
+      }
       const stats = summarize(rows.map(row => row[0]));
       const validCountMax = index => rows.length > 0 && rows.every(row => row[index] !== null)
         ? rows.reduce((max, row) => Math.max(max, row[index]), 0) : null;

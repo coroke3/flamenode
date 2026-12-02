@@ -6136,3 +6136,66 @@ test("MIG-0639: raw JSON receipts reject same-size contradictory aggregates", ()
     agg: aggregate([], { runtimeClass: "S2", resolutionMs: 0.1 }), notMeasuredReason: "STOP_BASELINE" };
   assert.doesNotThrow(() => createBenchmarkJsonReport({}, [empty]));
 });
+
+test("MIG-0639: JSON report checks original D1 row totals, coverage and ordered vectors", () => {
+  const kinds = ["normal", "limit", "invalid", "cold", "scheduled-warm", "realtime-warm"];
+  for (const kind of kinds) {
+    const make = (samples) => ({
+      id: "ROW-EVIDENCE", runtimeClass: "S2", samples,
+      agg: aggregate(samples, { runtimeClass: "S2", resolutionMs: 0.1 }),
+    });
+    const sample = (values = {}) => ({ kind, cpuMs: 1, status: 200,
+      unexpected: false, bytes: 10, d1: 2, ...values });
+    const valid = () => make([
+      sample({ d1RowsReturned: 4, d1PerQueryRows: [1, 3] }),
+      sample({ d1RowsReturned: 2, d1PerQueryRows: [2, 0] }),
+    ]);
+    const good = valid();
+    const reported = createBenchmarkJsonReport({}, [good]);
+    assert.equal(reported.meta.sampleEvidenceVersion, 1);
+    assert.deepEqual(reported.results[0].agg.kinds[kind].d1RowsReturned,
+      { min: 2, median: 2, max: 4, total: 6 });
+    for (const corrupt of [
+      r => { r.agg.kinds[kind].d1RowsReturned.min = 1; },
+      r => { r.agg.kinds[kind].d1RowsReturned.median = 3; },
+      r => { r.agg.kinds[kind].d1RowsReturned.max = 5; },
+      r => { r.agg.kinds[kind].d1RowsReturned.total = 7; },
+      r => { r.agg.kinds[kind].d1RowsReturned = null; },
+      r => { r.agg.kinds[kind].d1ReturnedRowsCoverage.completeSamples -= 1; },
+      r => { r.agg.kinds[kind].d1ReturnedRowsCoverage.missingSamples += 1; },
+      r => { r.agg.kinds[kind].d1ReturnedRowsCoverage.invalidSamples += 1; },
+      r => { r.agg.kinds[kind].d1ReturnedRowsCoverage.totalOverflow = true; },
+      r => { r.agg.kinds[kind].d1PerQueryRowsBySample[0] = [3, 1]; },
+      r => { r.agg.kinds[kind].d1PerQueryRowsBySample[0] = [4]; },
+      r => { delete r.agg.kinds[kind].d1PerQueryRowsBySample[0]; },
+      r => { r.samples[0] = { ...r.samples[0], d1RowsReturned: 5 }; },
+      r => { r.samples[0] = { ...r.samples[0], d1PerQueryRows: [3, 1] }; },
+    ]) {
+      const r = valid();
+      corrupt(r);
+      assert.throws(() => createBenchmarkJsonReport({}, [r]), /aggregate D1 row receipts differ/, kind);
+    }
+    // A report with invalid/missing raw receipts is legitimate diagnostic
+    // evidence, as long as it does not invent complete coverage or row sums.
+    for (const values of [
+      {},
+      { d1RowsReturned: null, d1PerQueryRows: [1] },
+      { d1RowsReturned: 4, d1PerQueryRows: [3] },
+      { d1RowsReturned: 4, d1PerQueryRows: [4, NaN] },
+      { d1RowsReturned: 4, d1PerQueryRows: [4, ,] },
+      { d1RowsReturned: 0, d1PerQueryRows: [] },
+    ]) {
+      const r = make([sample(values)]);
+      assert.doesNotThrow(() => createBenchmarkJsonReport({}, [r]), kind);
+    }
+    const invalid = make([sample({ d1RowsReturned: 4, d1PerQueryRows: [4, NaN] })]);
+    invalid.agg.kinds[kind].d1PerQueryRowsBySample[0] = [4, null];
+    assert.throws(() => createBenchmarkJsonReport({}, [invalid]), /aggregate D1 row receipts differ/, kind);
+    const sparse = make([sample({ d1RowsReturned: 4, d1PerQueryRows: [4, ,] })]);
+    sparse.agg.kinds[kind].d1PerQueryRowsBySample[0] = [4, undefined];
+    assert.throws(() => createBenchmarkJsonReport({}, [sparse]), /aggregate D1 row receipts differ/, kind);
+  }
+  const empty = { id: "STOPPED", samples: [],
+    agg: aggregate([], { runtimeClass: "S2", resolutionMs: 0.1 }), notMeasuredReason: "STOP_BASELINE" };
+  assert.doesNotThrow(() => createBenchmarkJsonReport({}, [empty]));
+});
