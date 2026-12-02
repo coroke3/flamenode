@@ -113,6 +113,8 @@ Conservative *bounded exception inventory* for R2 API calls whose first argument
 | `src/lib/db/videoDetailQueries.ts` | `bucket.get(eventPlaylistObjectKey(eventId))` | 1 | Read-only public/API consumer; MIG-0627 review required |
 | `packages/server-core/src/visibility/manifestR2.ts` | `bucket.get(PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY)` | 1 | Visibility revocation state; RETAIN |
 | `packages/server-core/src/visibility/manifestR2.ts` | `bucket.put(PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY)` | 1 | Visibility revocation state; RETAIN |
+| `apps/api/src/routes/admin/xidMerges.ts` | `bucket.get(key)` | 1 | MIG-0644 U02 SA-096/097 visibility manifest bucket wrapper (`readVisibilityManifestObject` / `putVisibilityManifestWithCas` on `visibility/blocked-entities.v1.json`); validates ETag/size/UTF-8 bytes before CAS, RETAIN |
+| `apps/api/src/routes/admin/xidMerges.ts` | `bucket.put(key)` | 1 | MIG-0644 U02 SA-096/097 visibility manifest bucket wrapper (`putVisibilityManifestWithCas` conditional CAS write on `visibility/blocked-entities.v1.json`); RETAIN |
 | `src/lib/import/legacy/previewStore.ts` | `bucket.put(key)` | 5 | Persistent uploaded media or preview object; RETAIN until separately reviewed |
 | `src/lib/import/legacy/previewStore.ts` | `bucket.get(key)` | 2 | Persistent uploaded media or preview object; RETAIN until separately reviewed |
 | `src/lib/video/resolveVideoCreatorIcon.ts` | `bucket.delete(uploadedKey)` | 1 | Generator/producer key; MIG-0907 review required |
