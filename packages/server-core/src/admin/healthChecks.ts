@@ -394,9 +394,8 @@ const RESERVATION_GROUP_DIAGNOSTIC_MAX_SAMPLES = 5;
 const RESERVATION_GROUP_DIAGNOSTIC_MAX_SAMPLE_BYTES = 10_000;
 
 /**
- * U06 Hono-only bounded transfer for the existing mixed-reservation-group
- * diagnosis. Keep CURRENT's Next helper as the independent legacy reference.
- * Count all matching groups; refuse the entire selected sample if oversized.
+ * Staged U06 alternative only. The per-check route continues to use the
+ * CURRENT runner until the corresponding Work Order decision is recorded.
  */
 export async function runBoundedReservationGroupUserMixCandidate(db: AnyDb): Promise<HealthCheckResult> {
   const rows = await db.all(sql`
@@ -558,8 +557,9 @@ export async function runBoundedSlotDuplicateStartTimeCandidate(db: AnyDb): Prom
 }
 
 /**
- * U06 bounded per-check receipt preserving CURRENT's X-keyed like-count semantics.
- * The Auth User writer source remains separate; this route does not perform D-03 cutover.
+ * Staged U06 alternative only; the route uses the CURRENT runner above.
+ * D-13-51 assigns the warm-max decision to MIG-0606 U02; do not mount this
+ * SQL aggregation until that measurement and its owning decision are recorded.
  */
 export async function runBoundedLikeCountDriftCandidate(db: AnyDb): Promise<HealthCheckResult> {
   const rows = await db.all(sql`
@@ -921,9 +921,8 @@ async function checkNotificationFailedVolume(
 
 const FAILED_NOTIFICATION_MAX_SAMPLE_BYTES = 10_000;
 
-/** Hono-only one-statement candidate. Preserve CURRENT's full count, status
- * threshold, newest-first LIMIT 10 sample query and first-five presentation.
- * Refuse oversized samples rather than shortening persisted identifiers. */
+/** Staged U06 alternative only. The per-check route continues to use the
+ * CURRENT two-read runner until the corresponding Work Order decision is recorded. */
 export async function runBoundedNotificationFailedVolumeCandidate(db: AnyDb): Promise<HealthCheckResult> {
   const rows = await db.all(sql`
     WITH selected AS MATERIALIZED (

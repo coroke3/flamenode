@@ -2891,7 +2891,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.doesNotMatch(failed.text, /secret-internal/);
   });
 
-  test("MIG-0626 U06: mixed reservation groups retain full count and five-row D1 transfer", async () => {
+  test("MIG-0626 U06: per-check mixed reservation groups preserve the CURRENT runner", async () => {
     const { runHealthCheckById } = await import("@flamenode/server-core/admin/healthChecks");
     const prefix = "mig0626-mixed-group-";
     const endpoint = "/api/admin-read/ops/health/checks/reservation_group_user_mix";
@@ -2902,62 +2902,21 @@ if (runUnderRootTsx(import.meta.url)) {
       reservation_group_id: prefix + key, reserved_by_user_id: owner, x_user_id: x,
       updated_at: T0,
     });
-    const measure = async (oversized = false, dropReceipt = false) => {
-      const denied = oversized || dropReceipt;
-      const d1 = createD1(sqlite);
-      const prepare = d1.prepare;
-      const projected = [];
-      const projectedIds = [];
-      const sqls = [];
-      d1.prepare = statement => {
-        if (!/WITH\s+mixed\s+AS\s+MATERIALIZED/i.test(statement)) return prepare(statement);
-        sqls.push(statement);
-        const wrap = stmt => ({
-          ...stmt,
-          bind: (...args) => wrap(stmt.bind(...args)),
-          async raw(options) {
-            const rows = await stmt.raw(options);
-            const values = options?.columnNames ? rows.slice(1) : rows;
-            projected.push(values.length);
-            projectedIds.push(values.map(row => row[0]));
-            return dropReceipt ? (options?.columnNames ? rows.slice(0, 1) : []) : rows;
-          },
-          async all() {
-            const result = await stmt.all();
-            projected.push(result.results.length);
-            projectedIds.push(result.results.map(row => row.reservation_group_id));
-            return dropReceipt ? { ...result, results: [] } : result;
-          },
-        });
-        return wrap(prepare(statement));
-      };
-      const receipt = await call(endpoint, ADMIN, { d1 });
-      const legacy = await runHealthCheckById(refDb, "reservation_group_user_mix");
-      assert.equal(receipt.status, denied ? 503 : 200, receipt.text.slice(0, 160));
-      if (denied) {
-        assert.deepEqual(receipt.body, { error: "unavailable" });
-        if (oversized) assert.deepEqual(projectedIds, [Array(Math.min(legacy.count, 5)).fill(null)]);
-        assert.doesNotMatch(receipt.text, /mig0626-bound-/);
-      } else {
-        assert.deepEqual(receipt.body, { status: "all", results: [legacy], error: null });
-        if (legacy.count === 0) assert.deepEqual(projectedIds, [[null]]);
-      }
-      assert.equal(receipt.headers.get("cache-control"), "private, no-store");
-      assert.equal(receipt.stats.statements, 2);
+    const measure = async () => {
+      const receipt = await call(endpoint, ADMIN, { d1: createD1(sqlite) });
+      const current = await runHealthCheckById(refDb, "reservation_group_user_mix");
+      assert.ok(current);
+      assert.equal(receipt.status, 200, receipt.text.slice(0, 160));
+      assert.deepEqual(receipt.body, canon({ status: "all", results: [current], error: null }));
+      assert.equal(receipt.stats.statements, 2, "session plus CURRENT's single GROUP BY read");
       assert.equal(receipt.stats.writes, 0);
+      assert.equal(receipt.headers.get("cache-control"), "private, no-store");
       assert.ok(Buffer.byteLength(receipt.text) <= 64 * 1024);
-      assert.equal(sqls.length, 1);
-      assert.match(sqls[0], /\bLIMIT\s+(?:\?|5)(?!\d)/i);
-      assert.deepEqual(projected, [Math.max(1, Math.min(legacy.count, 5))]);
-      return legacy.count;
+      return current.count;
     };
     try {
       const initial = await measure();
-      // A missing result is not a valid zero-count receipt (nor a valid
-      // positive-count receipt). Keep the existing fixed 503 boundary.
-      assert.equal(await measure(false, true), initial);
-      // NULL is ignored by COUNT(DISTINCT); same identity and cross-event
-      // group membership retain CURRENT's exact semantics.
+      // Same identity and cross-event membership retain CURRENT's exact semantics.
       add("same", "a", "u_alice", xIds[0], "ev1");
       add("same", "b", "u_alice", xIds[0], "ev2");
       add("null", "a", null, null, "ev1");
@@ -2968,30 +2927,11 @@ if (runUnderRootTsx(import.meta.url)) {
         add(key, "a", "u_alice", xIds[0], "ev1");
         add(key, "b", i % 2 ? "u_alice" : "u_bob", i % 2 ? xIds[1] : xIds[0], "ev2");
         if ([0, 4, 5, 119].includes(i)) assert.equal(await measure(), initial + i + 1);
-        if (i === 0) assert.equal(await measure(false, true), initial + 1);
       }
-      // Both groups sort before the ordinary fixture IDs. The first fits
-      // the aggregate ceiling; the second alone is also below it, but
-      // together they exceed it. No selected identifier may cross D1 then.
-      const addBounded = (key, group) => {
-        for (const [suffix, owner] of [["a", "u_alice"], ["b", "u_bob"]]) {
-          ins("slots", {
-            id: prefix + "bound-" + key + "-" + suffix,
-            event_id: "ev1", status: "reserved",
-            reservation_group_id: group, reserved_by_user_id: owner,
-            x_user_id: xIds[0], updated_at: T0,
-          });
-        }
-      };
-      addBounded("one", "!mig0626-bound-a-" + "あ".repeat(2000));
-      assert.equal(await measure(), initial + 121);
-      addBounded("two", "!mig0626-bound-b-" + "a".repeat(5000));
-      assert.equal(await measure(true), initial + 122);
     } finally {
       sqlite.prepare("DELETE FROM slots WHERE substr(id, 1, ?) = ?").run(prefix.length, prefix);
     }
   });
-
 
   test("MIG-0626 U06 staged slot-pair candidate preserves exact count and ordered samples", async () => {
     const { runBoundedSlotDuplicateStartTimeCandidate, runHealthCheckById } = await import("@flamenode/server-core/admin/healthChecks");
@@ -3283,7 +3223,7 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("MIG-0626 U06: failed-notification count and five samples use one bounded read", async () => {
+  test("MIG-0626 U06: per-check failed notifications preserve CURRENT count and newest-first samples", async () => {
     const { runHealthCheckById } = await import("@flamenode/server-core/admin/healthChecks");
     const { drizzle: d1Drizzle } = await import("drizzle-orm/d1");
     const fixture = createSqlite();
@@ -3298,61 +3238,21 @@ if (runUnderRootTsx(import.meta.url)) {
       fixture.exec("CREATE INDEX IF NOT EXISTS mig0626_u06_failed_created_at_desc ON notification_outbox(status, created_at DESC)");
       add("excluded-sent", "video_bulk", "sent", T0 + 999);
       add("excluded-dead-letter", "video_bulk", "dead_letter", T0 + 999);
-      const measure = async (expectedCount, fault = null) => {
-        // Exercise both unordered-scan directions while the composite status/time index is present.
+      const measure = async (expectedCount) => {
+        // CURRENT orders by created_at DESC; tie order remains the underlying query's behavior.
         fixture.exec("PRAGMA reverse_unordered_selects = " + (expectedCount % 2 === 0 ? "OFF" : "ON"));
-        const d1 = createD1(fixture);
-        const prepare = d1.prepare;
-        const transfers = [];
-        d1.prepare = statement => {
-          if (!/WITH\s+selected\s+AS\s+MATERIALIZED/i.test(statement) ||
-              !statement.includes("notification_type")) return prepare(statement);
-          assert.match(statement, /row_number\(\)\s+OVER\s*\(\s*ORDER BY created_at DESC\s*\)/i,
-            "the first-five window must explicitly preserve CURRENT's newest-first order");
-          assert.match(statement, /ORDER BY created_at DESC LIMIT 5/i,
-            "the materialized sample receipt must explicitly select the ordered prefix");
-          const wrap = stmt => ({
-            ...stmt,
-            bind: (...args) => wrap(stmt.bind(...args)),
-            async all() {
-              const receipt = await stmt.all();
-              transfers.push(receipt.results.map(r => [r.notification_id, r.notification_type]));
-              if (fault === "missing") return { ...receipt, results: [] };
-              if (fault === "sequence") return { ...receipt, results: receipt.results.map(r => ({ ...r, seq: 99 })) };
-              return receipt;
-            },
-            async raw(options) {
-              const rows = await stmt.raw(options);
-              const header = options?.columnNames ? rows.slice(0, 1) : [];
-              const values = options?.columnNames ? rows.slice(1) : rows;
-              transfers.push(values.map(r => r.slice(0, 2)));
-              if (fault === "missing") return header;
-              if (fault === "sequence") return [...header, ...values.map(r => [...r.slice(0, 4), 99])];
-              return rows;
-            },
-          });
-          return wrap(prepare(statement));
-        };
-        const result = await call(endpoint, ADMIN, { d1 });
-        assert.equal(result.stats.statements, 2, "session plus one diagnostic read");
-        assert.equal(result.stats.writes, 0);
-        assert.equal(result.headers.get("cache-control"), "private, no-store");
-        assert.equal(transfers.length, 1);
-        assert.equal(transfers[0].length, Math.max(1, Math.min(expectedCount, 5)));
-        if (fault) {
-          assert.equal(result.status, 503, result.text);
-          assert.deepEqual(result.body, { error: "unavailable" });
-          if (fault === "oversized") assert.ok(transfers[0].every(pair => pair.every(v => v === null)));
-        } else {
-          const legacy = await runHealthCheckById(d1Drizzle(createD1(fixture)), "notification_failed_volume");
-          assert.equal(result.status, 200, result.text);
-          assert.equal(legacy.count, expectedCount);
-          assert.deepEqual(result.body, canon({ status: "all", results: [legacy], error: null }));
-          assert.ok(Buffer.byteLength(result.text) <= 64 * 1024);
-        }
+        const receipt = await call(endpoint, ADMIN, { d1: createD1(fixture) });
+        const current = await runHealthCheckById(d1Drizzle(createD1(fixture)), "notification_failed_volume");
+        assert.ok(current);
+        assert.equal(current.count, expectedCount);
+        assert.equal(receipt.status, 200, receipt.text.slice(0, 160));
+        assert.deepEqual(receipt.body, canon({ status: "all", results: [current], error: null }));
+        assert.equal(receipt.stats.statements, 3, "session plus CURRENT's count and ordered sample reads");
+        assert.equal(receipt.stats.writes, 0);
+        assert.equal(receipt.headers.get("cache-control"), "private, no-store");
+        assert.ok(Buffer.byteLength(receipt.text) <= 64 * 1024);
       };
       await measure(0);
-      await measure(0, "missing");
       for (let i = 0; i < 21; i++) {
         const createdAt = i < 5
           ? T0 + 100 + i
@@ -3360,40 +3260,29 @@ if (runUnderRootTsx(import.meta.url)) {
         add("failure-" + i, i % 2 ? "video_bulk" : "chapter_added", "failed", createdAt);
         if ([0, 3, 4, 5, 9, 18, 19, 20].includes(i)) await measure(i + 1);
       }
-      await measure(21, "sequence");
-      await measure(21, "missing");
-      // Neither the large persisted ID nor its neighboring sample texts may
-      // cross the D1 boundary when the selected aggregate is over budget.
-      for (const [i, value] of ["a".repeat(10001), "あ".repeat(3334), "😀".repeat(2501)].entries()) {
-        add("oversized-" + i + value, "video_bulk", "failed", T0 + 200 + i);
-        await measure(22 + i, "oversized");
-      }
+
+      // Preserve CURRENT's full query semantics but refuse an HTTP envelope
+      // that cannot be represented below the fixed 64 KiB response ceiling.
+      const oversizedId = "private-sample-" + "x".repeat(70_000);
+      add(oversizedId, "video_bulk", "failed", T0 + 200);
+      const oversized = await call(endpoint, ADMIN, { d1: createD1(fixture) });
+      assert.equal(oversized.status, 503);
+      assert.deepEqual(oversized.body, { error: "unavailable" });
+      assert.equal(oversized.stats.statements, 3);
+      assert.equal(oversized.stats.writes, 0);
+      assert.equal(oversized.headers.get("cache-control"), "private, no-store");
+      assert.doesNotMatch(oversized.text, /private-sample-/);
     } finally {
       fixture.close();
     }
   });
 
-  test("MIG-0626 U06: per-check like-count preserves CURRENT X-keyed semantics and bounded receipts", async () => {
+  test("MIG-0626 U06: per-check like-count keeps CURRENT X-keyed runner pending MIG-0606 CPU decision", async () => {
     const { runHealthCheckById } = await import("@flamenode/server-core/admin/healthChecks");
     const endpoint = "/api/admin-read/ops/health/checks/like_count_drift";
     const prefix = "mig0626-like-x-";
     const authIds = Array.from({ length: 120 }, (_, i) => prefix + "auth-" + i);
     const xId = (i) => prefix + "x-" + i;
-    const label = "like_count 実数差分 (閾値 max(±5, ±5%))";
-    const currentNote = "保存されているいいね数と video_interactions の実数が大きくズレている作品があります。";
-    const cases = [
-      ["00-zero", 0, 5, 5, 0],
-      ["abs-below", 4, 0, 0, 0],
-      ["04-abs-equal", 5, 0, 0, 0],
-      ["03-abs-above", 6, 0, 0, 0],
-      ["ratio-below", 105, 110, 110, 0],
-      ["ratio-equal", 104, 110, 110, 0],
-      ["02-ratio-above", 103, 110, 110, 0],
-      ["01-ratio-tie", 95, 100, 100, 0],
-      ["auth-only-does-not-mask-x-drift", 6, 0, 6, 0],
-      ["x-count-matches-auth-differs", 5, 5, 0, 0],
-      ["bookmarks-not-likes", 5, 0, 0, 8],
-    ];
     const video = (id, stored) => ins("videos", {
       id, title: id, creator_display_name: "fixture", submitted_by_user_id: "u_carol",
       visibility_status: "private", app_like_count: stored, created_at: T0,
@@ -3404,78 +3293,22 @@ if (runUnderRootTsx(import.meta.url)) {
     const authInteraction = (id, i, type) => ins("video_interactions_auth", {
       auth_user_id: authIds[i], video_id: id, interaction_type: type, created_at: T0,
     });
-    const measure = async (token = ADMIN) => {
-      const d1 = createD1(sqlite);
-      const prepare = d1.prepare;
-      const projections = [];
-      const candidateSql = [];
-      d1.prepare = (statement) => {
-        if (!/WITH\s+observed\s+AS\s+MATERIALIZED/i.test(statement)) return prepare(statement);
-        candidateSql.push(statement);
-        const wrap = (stmt) => {
-          let recorded = false;
-          const record = (rows) => {
-            if (recorded) return;
-            recorded = true;
-            const data = Array.isArray(rows) ? rows : [];
-            projections.push({
-              rows: data.length,
-              bytes: Buffer.byteLength(JSON.stringify(data)),
-              sampleIds: data.map((row) => Array.isArray(row) ? row[2] : row.id),
-            });
-          };
-          return {
-            ...stmt,
-            bind: (...args) => wrap(stmt.bind(...args)),
-            async raw(options) {
-              const rows = await stmt.raw(options);
-              record(options?.columnNames ? rows.slice(1) : rows);
-              return rows;
-            },
-            async all() {
-              const result = await stmt.all();
-              record(result.results ?? result);
-              return result;
-            },
-          };
-        };
-        return wrap(prepare(statement));
-      };
-      return {
-        ...(await call(endpoint, token, { d1 })),
-        projections,
-        sql: candidateSql[0],
-      };
-    };
-    const expected = (status, count, samples) => ({
-      status: "all",
-      results: [{
-        id: "like_count_drift", label, status, count, samples,
-        ...(count > 0 ? { note: currentNote } : {}),
-      }],
-      error: null,
-    });
-    const assertReadOnly = (receipt, statements, projectedRows) => {
-      assert.equal(receipt.status, 200);
+    const measure = async (token = ADMIN) => call(endpoint, token, { d1: createD1(sqlite) });
+    const assertCurrent = async (receipt, statements) => {
+      assert.equal(receipt.status, 200, receipt.text.slice(0, 160));
       assert.equal(receipt.headers.get("cache-control"), "private, no-store");
       assert.equal(receipt.stats.statements, statements);
       assert.equal(receipt.stats.writes, 0);
       assert.ok(Buffer.byteLength(receipt.text) <= 64 * 1024);
-      assert.equal(receipt.projections.length, 1);
-      assert.equal(receipt.projections[0].rows, projectedRows);
-      assert.ok(receipt.projections[0].bytes < 8 * 1024);
-      assert.match(receipt.sql, /FROM\s+"?video_interactions"?\s+AS\s+i/i);
-      assert.doesNotMatch(receipt.sql, /video_interactions_auth/i);
-      assert.match(receipt.sql, /ORDER BY samples\.row_order/i);
-      assert.match(receipt.sql, /ORDER BY row_order\s+LIMIT 5/i);
-      assert.match(receipt.sql, /LIMIT 5/i);
+      const current = await runHealthCheckById(refDb, "like_count_drift");
+      assert.ok(current);
+      assert.deepEqual(receipt.body, canon({ status: "all", results: [current], error: null }));
+      return current;
     };
 
-    sqlite.exec("SAVEPOINT mig0626_like_x_candidate");
+    sqlite.exec("SAVEPOINT mig0626_like_x_current");
     try {
-      sqlite.exec("UPDATE videos SET app_like_count = 0");
-      sqlite.exec("DELETE FROM video_interactions_auth");
-      sqlite.exec("DELETE FROM video_interactions");
+      sqlite.exec("UPDATE videos SET app_like_count = 0; DELETE FROM video_interactions_auth; DELETE FROM video_interactions");
       for (let i = 0; i < 110; i++) {
         ins("x_users", { id: xId(i), x_name: xId(i), approval_status: "approved" });
       }
@@ -3487,9 +3320,22 @@ if (runUnderRootTsx(import.meta.url)) {
       }
 
       const empty = await measure();
-      assertReadOnly(empty, 2, 1);
-      assert.deepEqual(empty.body, expected("ok", 0, []));
+      const emptyCurrent = await assertCurrent(empty, 2);
+      assert.equal(emptyCurrent.count, 0, "no eligible stored-like videos skips CURRENT's interaction read");
 
+      const cases = [
+        ["00-zero", 0, 5, 5, 0],
+        ["abs-below", 4, 0, 0, 0],
+        ["04-abs-equal", 5, 0, 0, 0],
+        ["03-abs-above", 6, 0, 0, 0],
+        ["ratio-below", 105, 110, 110, 0],
+        ["ratio-equal", 104, 110, 110, 0],
+        ["02-ratio-above", 103, 110, 110, 0],
+        ["01-ratio-tie", 95, 100, 100, 0],
+        ["auth-only-does-not-mask-x-drift", 6, 0, 6, 0],
+        ["x-count-matches-auth-differs", 5, 5, 0, 0],
+        ["bookmarks-not-likes", 5, 0, 0, 8],
+      ];
       for (const [suffix, stored, legacyLikes, authLikes, authBookmarks] of cases) {
         const id = prefix + suffix;
         video(id, stored);
@@ -3501,11 +3347,14 @@ if (runUnderRootTsx(import.meta.url)) {
         }
       }
 
-      // The Hono per-check result must preserve CURRENT X-keyed behavior:
-      // it excludes stored=0, trusts X rows, and ignores Auth-only rows.
-      const current = await runHealthCheckById(refDb, "like_count_drift");
-      assert.equal(current?.count, 7);
-      assert.equal(current?.samples.length, 5);
+      const first = await measure();
+      const firstCurrent = await assertCurrent(first, 3);
+      assert.equal(firstCurrent.count, 7);
+      assert.equal(firstCurrent.samples.length, 5);
+      assert.match(firstCurrent.samples[0], /04-abs-equal/);
+      assert.match(firstCurrent.samples[4], /01-ratio-tie/);
+
+      // Independent fixture oracle for the legacy X-keyed population and thresholds.
       const legacyVideoRows = sqlite.prepare(
         "SELECT id, app_like_count AS stored FROM videos WHERE app_like_count >= 1",
       ).all();
@@ -3516,27 +3365,16 @@ if (runUnderRootTsx(import.meta.url)) {
       const legacyDriftIds = new Set();
       for (const row of legacyVideoRows) {
         const actual = legacyMap.get(row.id) ?? 0;
-        const ratioThreshold = Math.ceil(actual / 20);
-        const threshold = Math.max(5, ratioThreshold);
+        const threshold = Math.max(5, Math.ceil(actual / 20));
         if (Math.abs(Number(row.stored) - actual) >= threshold) legacyDriftIds.add(row.id);
       }
-      assert.ok(!legacyVideoRows.some((row) => row.id === prefix + "00-zero"), "legacy excludes stored zero");
+      assert.ok(!legacyVideoRows.some((row) => row.id === prefix + "00-zero"), "CURRENT excludes stored zero");
       assert.ok(legacyDriftIds.has(prefix + "auth-only-does-not-mask-x-drift"), "Auth-only rows do not hide X-keyed drift");
       assert.ok(!legacyDriftIds.has(prefix + "x-count-matches-auth-differs"), "matching X rows remain healthy even when Auth rows differ");
-      assert.ok(legacyDriftIds.has(prefix + "bookmarks-not-likes"), "legacy bookmark rows do not count as likes");
+      assert.ok(legacyDriftIds.has(prefix + "bookmarks-not-likes"), "bookmarks do not count as likes");
 
-      const first = await measure();
-      assertReadOnly(first, 2, 5);
-      assert.deepEqual(first.body, expected("warn", 7, [
-        "video:" + prefix + "04-abs-equal stored:5 actual:0 diff:5 threshold:5 [abs(5)]",
-        "video:" + prefix + "03-abs-above stored:6 actual:0 diff:6 threshold:5 [abs(5)]",
-        "video:" + prefix + "ratio-equal stored:104 actual:110 diff:6 threshold:6 [ratio(6)]",
-        "video:" + prefix + "02-ratio-above stored:103 actual:110 diff:7 threshold:6 [ratio(6)]",
-        "video:" + prefix + "01-ratio-tie stored:95 actual:100 diff:5 threshold:5 [ratio(5)]",
-      ]));
-      assert.deepEqual(first.body.results[0], current, "Hono per-check result must match CURRENT exactly");
-
-      // More than 100 healthy rows plus seven drifts: count all, transfer five.
+      // More than 100 healthy rows plus seven drifts: CURRENT still counts all
+      // eligible videos and returns only the first five in its table scan order.
       for (let i = 0; i < 120; i++) {
         const id = prefix + "zz-healthy-" + String(i).padStart(3, "0");
         video(id, 1);
@@ -3544,137 +3382,30 @@ if (runUnderRootTsx(import.meta.url)) {
         authInteraction(id, 0, "like");
       }
       for (let i = 0; i < 7; i++) video(prefix + "zz-aggregate-" + i, 6);
-      const oldTransferRows = sqlite.prepare(
-        "SELECT id, app_like_count AS stored FROM videos WHERE app_like_count >= 1",
-      ).all();
-      const oldTransferInteractions = sqlite.prepare(
-        "SELECT video_id, COUNT(*) AS cnt FROM video_interactions WHERE interaction_type = 'like' GROUP BY video_id",
-      ).all();
-      assert.ok(oldTransferRows.length > 100);
-      assert.ok(oldTransferInteractions.length > 100);
-      assert.ok(Buffer.byteLength(JSON.stringify(oldTransferRows)) > 0);
-      assert.ok(Buffer.byteLength(JSON.stringify(oldTransferInteractions)) > 0);
-
       const many = await measure();
-      assertReadOnly(many, 2, 5);
-      assert.deepEqual(many.body, expected("warn", 14, [
-        "video:" + prefix + "04-abs-equal stored:5 actual:0 diff:5 threshold:5 [abs(5)]",
-        "video:" + prefix + "03-abs-above stored:6 actual:0 diff:6 threshold:5 [abs(5)]",
-        "video:" + prefix + "ratio-equal stored:104 actual:110 diff:6 threshold:6 [ratio(6)]",
-        "video:" + prefix + "02-ratio-above stored:103 actual:110 diff:7 threshold:6 [ratio(6)]",
-        "video:" + prefix + "01-ratio-tie stored:95 actual:100 diff:5 threshold:5 [ratio(5)]",
-      ]));
-      assert.deepEqual(many.body.results[0], await runHealthCheckById(refDb, "like_count_drift"),
-        "bounded Hono receipt must match CURRENT after more than 100 healthy rows");
+      const manyCurrent = await assertCurrent(many, 3);
+      assert.equal(manyCurrent.count, 14);
+      assert.deepEqual(manyCurrent.samples, firstCurrent.samples);
 
-      // Preserve CURRENT's videos table scan order (rowid) for the first five samples.
-      // A later invalid identifier counts as drift but must not displace them;
-      // an invalid identifier inside the first five still fails closed.
-      for (const storage of ["text", "blob"]) {
-        const lateId = prefix + "zzzz-late-" + "x".repeat(256);
-        video(lateId, 6);
-        try {
-          if (storage === "blob") {
-            sqlite.prepare("UPDATE videos SET id = ? WHERE id = ?").run(Buffer.from("late-blob"), lateId);
-          }
-          const late = await measure();
-          assertReadOnly(late, 2, 5);
-          assert.deepEqual(late.body, expected("warn", 15, many.body.results[0].samples));
-          assert.deepEqual(late.projections[0].sampleIds, many.projections[0].sampleIds);
-          assert.doesNotMatch(late.text, /late-blob|xxxxxxxxxxxxxxxxxxxx/);
-        } finally {
-          sqlite.prepare("DELETE FROM videos WHERE title = ?").run(lateId);
-        }
-      }
-
-      const invalidId = prefix + "zz-invalid-counter";
-      video(invalidId, "Infinity");
-      const invalid = await measure();
-      assert.equal(invalid.status, 503);
-      assert.deepEqual(invalid.body, { error: "unavailable" });
-      assert.equal(invalid.headers.get("cache-control"), "private, no-store");
-      assert.equal(invalid.stats.statements, 2);
-      assert.equal(invalid.stats.writes, 0);
-      assert.doesNotMatch(invalid.text, /Infinity|invalid-counter/);
-      sqlite.prepare("DELETE FROM videos WHERE id = ?").run(invalidId);
-
-      sqlite.exec("UPDATE videos SET app_like_count = 0; DELETE FROM video_interactions; DELETE FROM video_interactions_auth");
-      const oversizedId = "!" + "x".repeat(256);
+      // The new route keeps the response envelope bounded even though the
+      // CURRENT checker itself remains unchanged pending MIG-0606 measurement.
+      sqlite.exec("UPDATE videos SET app_like_count = 0; DELETE FROM video_interactions_auth; DELETE FROM video_interactions");
+      const oversizedId = prefix + "oversized-" + "x".repeat(70_000);
       video(oversizedId, 6);
       const oversized = await measure();
       assert.equal(oversized.status, 503);
       assert.deepEqual(oversized.body, { error: "unavailable" });
-      assert.equal(oversized.headers.get("cache-control"), "private, no-store");
-      assert.equal(oversized.stats.statements, 2);
+      assert.equal(oversized.stats.statements, 3);
       assert.equal(oversized.stats.writes, 0);
-      assert.doesNotMatch(oversized.text, /xxxxxxxxxxxxxxxxxxxx/);
-      sqlite.prepare("DELETE FROM videos WHERE id = ?").run(oversizedId);
-
-      // Isolate each sampled identifier: no healthy or later-sort BLOB may
-      // accidentally evade the actual first-five sample projection.
-      sqlite.exec("SAVEPOINT mig0626_like_id_bytes");
-      try {
-        sqlite.exec("UPDATE videos SET app_like_count = 0; DELETE FROM video_interactions; DELETE FROM video_interactions_auth");
-        const fixtureId = prefix + "zz-id-byte-fixture";
-        const idCases = [];
-        for (const unit of ["x", "é", "あ", "🚀"]) {
-          for (const size of [255, 256, 257]) {
-            const width = Buffer.byteLength(unit);
-            const value = "!" + unit.repeat(Math.floor((size - 1) / width)) + "x".repeat((size - 1) % width);
-            assert.equal(Buffer.byteLength(value), size);
-            idCases.push({ raw: Buffer.from(value), decoded: value, storage: "text", size });
-          }
-        }
-        // Stored malformed UTF-8 is within 256 bytes but its local adapter
-        // replacement decoding can exceed that limit. Keep valid decoded
-        // boundary strings intact; never return an over-bound sample.
-        for (const [count, tail] of [[84, 2], [85, 0], [85, 1], [86, 0]]) {
-          const raw = Buffer.concat([Buffer.from("!"), Buffer.alloc(count, 0xff), Buffer.alloc(tail, 120)]);
-          const decoded = "!" + "\uFFFD".repeat(count) + "x".repeat(tail);
-          idCases.push({ raw, decoded, storage: "text", size: raw.length });
-        }
-        for (const size of [0, 7, 256, 257]) {
-          idCases.push({ raw: Buffer.alloc(size, 120), decoded: null, storage: "blob", size });
-        }
-        for (const { raw, decoded, storage, size } of idCases) {
-          video(fixtureId, 6);
-          const valueSql = storage === "text" ? "CAST(? AS TEXT)" : "?";
-          sqlite.prepare("UPDATE videos SET id = " + valueSql + " WHERE id = ?").run(raw, fixtureId);
-          const stored = sqlite.prepare("SELECT typeof(id) AS storage, length(CAST(id AS BLOB)) AS bytes FROM videos WHERE title = ?").get(fixtureId);
-          assert.equal(stored.storage, storage);
-          assert.equal(stored.bytes, size);
-          const receipt = await measure();
-          const accepted = storage === "text" && size <= 256 && Buffer.byteLength(decoded) <= 256;
-          assert.equal(receipt.projections.length, 1);
-          assert.equal(receipt.projections[0].rows, 1);
-          assert.deepEqual(receipt.projections[0].sampleIds, [
-            storage === "text" && size <= 256 ? decoded : null,
-          ], "actual SQL projection");
-          if (accepted) {
-            assertReadOnly(receipt, 2, 1);
-            assert.deepEqual(receipt.body, expected("warn", 1, [
-              "video:" + decoded + " stored:6 actual:0 diff:6 threshold:5 [abs(5)]",
-            ]));
-          } else {
-            assert.equal(receipt.status, 503);
-            assert.deepEqual(receipt.body, { error: "unavailable" });
-            assert.equal(receipt.headers.get("cache-control"), "private, no-store");
-            assert.equal(receipt.stats.statements, 2);
-            assert.equal(receipt.stats.writes, 0);
-          }
-          sqlite.prepare("DELETE FROM videos WHERE title = ?").run(fixtureId);
-        }
-      } finally {
-        sqlite.exec("ROLLBACK TO mig0626_like_id_bytes; RELEASE mig0626_like_id_bytes");
-      }
+      assert.equal(oversized.headers.get("cache-control"), "private, no-store");
+      assert.doesNotMatch(oversized.text, /oversized-/);
 
       const denied = await measure("tok-alice");
       assert.equal(denied.status, 403);
       assert.equal(denied.stats.statements, 1);
       assert.equal(denied.stats.writes, 0);
-      assert.deepEqual(denied.projections, []);
     } finally {
-      sqlite.exec("ROLLBACK TO mig0626_like_x_candidate; RELEASE mig0626_like_x_candidate");
+      sqlite.exec("ROLLBACK TO mig0626_like_x_current; RELEASE mig0626_like_x_current");
     }
   });
 

@@ -15,7 +15,7 @@ import type {
 import { derivePlaylistSyncHealth } from "./playlistHealth.ts";
 import { INTEGRITY_CHECK_IDS, runIntegrityCheckById } from "@flamenode/server-core/admin/integrityChecks";
 import { IntegrityCheckUnavailableError } from "@flamenode/server-core/admin/permissionIntegrityChecks";
-import { HEALTH_CHECK_IDS, runBoundedLikeCountDriftCandidate, runBoundedNotificationFailedVolumeCandidate, runBoundedReservationGroupUserMixCandidate, runHealthCheckById } from "@flamenode/server-core/admin/healthChecks";
+import { HEALTH_CHECK_IDS, runHealthCheckById } from "@flamenode/server-core/admin/healthChecks";
 import { dbMiddleware } from "../../middleware/db.ts";
 import { loadWorkerMonitoring } from "./workerMonitoring.ts";
 import {
@@ -544,15 +544,10 @@ adminOpsRoutes.get("/health/checks/:checkId", dbMiddleware, async (c) => {
   if (!id || !HEALTH_CHECK_IDS.some((checkId) => checkId === id)) {
     return c.json({ error: "not_found" }, 404);
   }
-  // U06 per-check route keeps the CURRENT X-keyed diagnostic semantics in a bounded receipt.
-  // This does not perform or assume the separate D-03 interaction cutover.
-  const result = id === "like_count_drift"
-    ? await runBoundedLikeCountDriftCandidate(c.get("db"))
-    : id === "reservation_group_user_mix"
-      ? await runBoundedReservationGroupUserMixCandidate(c.get("db"))
-      : id === "notification_failed_volume"
-        ? await runBoundedNotificationFailedVolumeCandidate(c.get("db"))
-        : await runHealthCheckById(c.get("db"), id);
+  // Invoke the selected CURRENT check unchanged. Only the serialized HTTP
+  // envelope is bounded here; SQL receipt alternatives remain staged pending
+  // their Work Order decision / CPU gate. This does not perform D-03 cutover.
+  const result = await runHealthCheckById(c.get("db"), id);
   const body: AdminHealthResponse = { status: "all", results: result ? [result] : [], error: null };
   if (!diagnosticResponseFits(body)) {
     return c.json({ error: "unavailable" }, 503);
