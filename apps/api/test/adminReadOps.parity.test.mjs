@@ -1505,12 +1505,14 @@ if (runUnderRootTsx(import.meta.url)) {
 
   test("MIG-0626 staged composed list adapter uses CURRENT filters and one bounded D1 read", async () => {
     const { readStagedAuditList, prepareAuditListFilter, buildStagedAuditListComposedSql,
-      decodeStagedAuditComposedListReceipt } = await import("../src/routes/adminRead/audit.ts");
+      decodeStagedAuditComposedListReceipt, prepareStagedAuditSnapshotPinFromListRow,
+      readStagedAuditSnapshotChunk } = await import("../src/routes/adminRead/audit.ts");
     const db = createSqlite();
     try {
       insert(db, "audit_logs", { id: "adapter-a", table_name: "videos", target_id: "target",
         operation: "UPDATE", actor_user_id: "actor", created_at: T0,
-        before_json: '{"n":1}', after_json: '{"n":2}' });
+        before_json: '{"n":1}', after_json: '{"n":2}',
+        actor_snapshot_json: '{"x_name":"before"}', expires_at: T0 + 10 });
       insert(db, "audit_logs", { id: "adapter-b", table_name: "videos", target_id: "target",
         operation: "DELETE", actor_user_id: "actor", created_at: T0+1 });
       insert(db, "audit_logs", { id: "adapter-c", table_name: "events", target_id: "target",
@@ -1524,6 +1526,9 @@ if (runUnderRootTsx(import.meta.url)) {
           return { async all() {
             reads++;
             return {results: transform(db.prepare(sql).all(...params))};
+          }, async first() {
+            reads++;
+            return db.prepare(sql).get(...params) ?? null;
           } };
         } };
       } };
@@ -1549,6 +1554,43 @@ if (runUnderRootTsx(import.meta.url)) {
           db.prepare(seen.sql).all(...seen.params))});
         assert.notEqual(out.receipt.status,"unavailable");
       }
+      // Use the actual admitted list row rather than manufacturing a pin
+      // separately. Preparing the pin performs no D1 I/O.
+      const { receipt } = await readStagedAuditList(d1, query("table=videos"));
+      const row = receipt.rows.find(r => r.id === "adapter-a");
+      const nullRow = receipt.rows.find(r => r.id === "adapter-b");
+      assert.ok(row);
+      assert.ok(nullRow);
+      const beforePin = [prepares, binds, reads];
+      const pin = prepareStagedAuditSnapshotPinFromListRow(row, T0);
+      assert.deepEqual(pin, {
+        id: "adapter-a", createdAt: T0, actorUserId: "actor",
+        expiresAt: T0 + 10, storage: "text",
+        byteLength: Buffer.byteLength('{"x_name":"before"}'),
+      });
+      assert.deepEqual([prepares, binds, reads], beforePin);
+      assert.equal(prepareStagedAuditSnapshotPinFromListRow(nullRow, T0), null);
+      assert.equal(prepareStagedAuditSnapshotPinFromListRow(row, T0 + 11), null);
+      assert.deepEqual(prepareStagedAuditSnapshotPinFromListRow(row, T0 + 10), pin);
+      for (const invalid of [
+        {...row, kind: 0}, {...row, id: "adapter-b"}, {...row, actor_user_id: "other"},
+        {...row, id_hex: "FF"}, {...row, actor_user_id_hex: "00"},
+        {...row, created_at: String(T0)}, {...row, expires_at: undefined},
+        {...row, actor_snapshot_storage: "unsupported", actor_snapshot_byte_length: null},
+        {...row, actor_snapshot_byte_length: -1},
+        Object.create(row), new Proxy(row, {getOwnPropertyDescriptor(){throw Error("PRIVATE_PROXY");}}),
+      ]) assert.equal(prepareStagedAuditSnapshotPinFromListRow(invalid, T0), null);
+      let pinGetterCalls = 0;
+      const getterRow = {...row};
+      Object.defineProperty(getterRow, "id_hex", {get(){pinGetterCalls++; return row.id_hex;}});
+      assert.equal(prepareStagedAuditSnapshotPinFromListRow(getterRow, T0), null);
+      assert.equal(pinGetterCalls, 0);
+      assert.deepEqual([prepares, binds, reads], beforePin);
+      assert.deepEqual(await readStagedAuditSnapshotChunk(d1, pin, 0, T0), {
+        status: "chunk", storage: "text", byteLength: pin.byteLength, offset: 0,
+        chunkHex: Buffer.from('{"x_name":"before"}').toString("hex").toUpperCase(), nextOffset: null,
+      });
+      assert.deepEqual([prepares, binds, reads], beforePin.map(n => n + 1));
       const unavailable={status:"unavailable",header:null,rows:[],operators:[]};
       for (const corrupt of [
         () => [],

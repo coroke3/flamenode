@@ -1377,6 +1377,48 @@ export function prepareStagedAuditSnapshotChunkBindings(pin: unknown, offset: un
   }
 }
 
+
+/**
+ * Prepare the existing chunk reader's pin from one decoded, admitted list
+ * row. This is internal only: not an authorization check, public cursor or
+ * DTO adoption. SQL NULL and unsupported snapshots need no chunk request.
+ */
+export function prepareStagedAuditSnapshotPinFromListRow(
+  row: unknown,
+  now: unknown,
+): StagedAuditSnapshotPin | null {
+  try {
+    if (typeof row !== "object" || row === null || Array.isArray(row)) return null;
+    const read = (key: string): unknown => {
+      const d = Object.getOwnPropertyDescriptor(row, key);
+      return d && "value" in d ? d.value : undefined;
+    };
+    if (read("kind") !== 1) return null;
+    const id = read("id");
+    const actorUserId = read("actor_user_id");
+    // Verify the decoded IDs still match the provider's exact ASCII-hex
+    // identities; never pin a different row through a substituted ID.
+    if (typeof id !== "string" || typeof actorUserId !== "string" ||
+        decodeStagedAuditOperatorTextHex(read("id_hex")) !== id ||
+        decodeStagedAuditOperatorTextHex(read("actor_user_id_hex")) !== actorUserId) return null;
+    const receipt = decodeStagedAuditSnapshotReceipt(row);
+    if (receipt.status !== "deferred") return null;
+    const candidate = {
+      id, actorUserId, createdAt: read("created_at"), expiresAt: read("expires_at"),
+      storage: receipt.storage, byteLength: receipt.byteLength,
+    };
+    const bindings = prepareStagedAuditSnapshotChunkBindings(candidate, 0, now);
+    if (!bindings) return null;
+    const [, pinnedId, createdAt, pinnedActor, expiresAt] = bindings;
+    return {
+      id: pinnedId, createdAt, actorUserId: pinnedActor, expiresAt,
+      storage: receipt.storage, byteLength: receipt.byteLength,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Validate the provider-safe ASCII-hex receipt without decoding UTF-8.
  * Every byte, including NUL/BOM/malformed UTF-8 and BLOB bytes, remains intact.
