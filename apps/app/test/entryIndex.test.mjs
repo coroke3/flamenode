@@ -273,3 +273,60 @@ test("MIG-0716 U01b: aborted initial entry cycles cannot publish a late result",
     }
   }
 });
+
+test("MIG-0716 U01b: aborted shared personal GETs cannot return stale success or auth decisions", async () => {
+  const cases = [
+    { name: "getSession", payload: { user: user() }, call: (api, signal) => api.getSession(signal) },
+    { name: "getDashboard", payload: {}, call: (api, signal) => api.getDashboard(signal) },
+    { name: "getLibrary", payload: {}, call: (api, signal) => api.getLibrary({}, signal) },
+    { name: "getSettings", payload: {}, call: (api, signal) => api.getSettings({}, signal) },
+    { name: "getOnboarding", payload: {}, call: (api, signal) => api.getOnboarding(signal) },
+    { name: "getEntryIndex", payload: valid(), call: (api, signal) => api.getEntryIndex(signal) },
+  ];
+  for (const item of cases) {
+    const old = new AbortController();
+    old.abort();
+    let calls = 0;
+    const preAborted = createPersonalApi(async () => { calls++; return respond(200, item.payload); });
+    assert.deepEqual(await item.call(preAborted, old.signal), { status: "unavailable" }, item.name);
+    assert.equal(calls, 0, "an already-aborted cycle does not start a GET");
+
+    for (const status of [200, 401, 403, 404, 503]) {
+      const controller = new AbortController();
+      let finishFetch, reads = 0, requests = 0;
+      const deferred = new Promise(resolve => { finishFetch = resolve; });
+      const client = createPersonalApi(async (_target, init) => {
+        requests++;
+        assert.equal(init.signal, controller.signal);
+        return deferred;
+      });
+      const pending = item.call(client, controller.signal);
+      assert.equal(requests, 1);
+      controller.abort();
+      finishFetch({ ...respond(status, null), json: async () => { reads++; return item.payload; } });
+      assert.deepEqual(await pending, { status: "unavailable" }, item.name + " late " + status);
+      assert.equal(reads, 0, "do not parse a superseded response");
+    }
+
+    const controller = new AbortController();
+    let releaseBody, started, requests = 0;
+    const entered = new Promise(resolve => { started = resolve; });
+    const body = new Promise(resolve => { releaseBody = resolve; });
+    const client = createPersonalApi(async () => {
+      if (++requests === 1) return { ...respond(200, null), json: () => { started(); return body; } };
+      return respond(200, item.payload);
+    });
+    const pending = item.call(client, controller.signal);
+    await entered;
+    controller.abort();
+    releaseBody(item.payload);
+    assert.deepEqual(await pending, { status: "unavailable" }, item.name + " late body");
+    assert.equal((await item.call(client, new AbortController().signal)).status, "ok");
+    assert.equal(requests, 2, "the next independent request remains healthy");
+
+    for (const [status, expected] of [[401, "anonymous"], [403, "banned"]]) {
+      const fresh = createPersonalApi(async () => respond(status, {}));
+      assert.deepEqual(await item.call(fresh, new AbortController().signal), { status: expected });
+    }
+  }
+});

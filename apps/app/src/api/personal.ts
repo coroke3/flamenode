@@ -75,6 +75,7 @@ function url(path: string, params: Record<string, string | null | undefined> = {
 }
 
 async function read<T>(fetchFn: FetchLike, target: string, signal?: AbortSignal): Promise<ApiResult<T>> {
+  if (signal?.aborted) return { status: "unavailable" };
   let res: Response;
   try {
     res = await fetchFn(target, {
@@ -90,12 +91,14 @@ async function read<T>(fetchFn: FetchLike, target: string, signal?: AbortSignal)
   }
   // Defense in depth for FetchLike adapters: a followed redirect is never
   // accepted as the response for the requested personal API endpoint.
-  if (res.redirected) return { status: "unavailable" };
+  if (signal?.aborted || res.redirected) return { status: "unavailable" };
   if (res.status === 401) return { status: "anonymous" };
   if (res.status === 403) return { status: "banned" };
   if (res.status !== 200) return { status: "unavailable" };
   try {
-    return { status: "ok", data: (await res.json()) as T };
+    const data = (await res.json()) as T;
+    if (signal?.aborted) return { status: "unavailable" };
+    return { status: "ok", data };
   } catch {
     return { status: "unavailable" };
   }
@@ -144,6 +147,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
     xidProfile: createXidProfileApi(fetchFn),
     async getSession(signal) {
       const r = await read<PersonalSessionResponse>(fetchFn, url("session"), signal);
+      if (signal?.aborted) return { status: "unavailable" };
       return r.status === "ok" ? { status: "ok", user: r.data.user } : r;
     },
     getDashboard: (signal) => read(fetchFn, url("dashboard"), signal),
@@ -160,9 +164,11 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
     },
     async getEntryIndex(signal, offset) {
       const result = await read<unknown>(fetchFn, url("entry", { offset: offset == null ? undefined : String(offset) }), signal);
+      if (signal?.aborted) return { status: "unavailable" };
       if (result.status !== "ok") return result;
       // Do not let a malformed or partial read look like a valid entry state.
       const parsed = EntryIndexResponseSchema.safeParse(result.data);
+      if (signal?.aborted) return { status: "unavailable" };
       return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
     },
   };
