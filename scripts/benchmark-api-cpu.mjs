@@ -581,6 +581,27 @@ export function assertBenchmarkReportCapacity(scenarios, opts) {
   }
 }
 
+// Bound standard campaign work before acquiring a target, even without --out.
+// Count warmups, measured warm observations, named-mode prime requests, and
+// cold observations. These are logical benchmark invocations, not a bound on
+// transport/control calls, fixture bytes, or elapsed time.
+const MAX_BENCHMARK_CAMPAIGN_INVOCATIONS = 100_000;
+
+export function assertBenchmarkCampaignCapacity(scenarios, opts) {
+  const wrangler = opts.mode === "wrangler";
+  const standardKinds = BigInt(scenarios.length) * BigInt(WARM_KINDS.length);
+  const namedKinds = wrangler
+    ? scenarios.reduce((n, s) => n + BigInt(Object.keys(s.warmModes ?? {}).length), 0n) : 0n;
+  const warmIterations = BigInt(opts.samples) + BigInt(opts.warmup);
+  // Each named-mode iteration executes a prime and then a measured request.
+  const warm = warmIterations * (standardKinds + 2n * namedKinds);
+  const cold = wrangler && !opts.skipCold
+    ? BigInt(opts.coldSamples) * BigInt(scenarios.length) : 0n;
+  if (warm + cold > BigInt(MAX_BENCHMARK_CAMPAIGN_INVOCATIONS)) {
+    throw new Error("benchmark campaign invocation capacity exceeded; no measurement started");
+  }
+}
+
 // Within each kind, tuple position i corresponds to the original observation
 // order and, for cold, to agg.kinds.cold.coldStarts[i]. Null CPU is invalid,
 // never a measured zero. Existing aggregates remain unchanged.
@@ -4708,6 +4729,7 @@ export async function main(argv) {
     return;
   }
 
+  assertBenchmarkCampaignCapacity(scenarios, opts);
   if (opts.out) assertBenchmarkReportCapacity(scenarios, opts);
   const sourceAtStart = readBenchmarkCheckout();
   let target;

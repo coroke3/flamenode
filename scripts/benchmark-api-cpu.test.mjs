@@ -12,7 +12,7 @@ import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
   baselineFirstExecutionOrder, evaluateBaselinePreflight, createUnmeasuredScenarioResult, runWarmCampaign,
-  assertBenchmarkReportCapacity, createBenchmarkJsonReport,
+  assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
@@ -6005,6 +6005,35 @@ test("MIG-0639: JSON receipt capacity rejects oversized campaigns before acquiri
     { mode: "wrangler", samples: 25_000, coldSamples: 25_000, skipCold: false }));
   assert.throws(() => assertBenchmarkReportCapacity([{}],
     { mode: "wrangler", samples: 25_000, coldSamples: 25_001, skipCold: false }), /capacity exceeded/);
+  // Normal 155-scenario plan stays eligible; named-mode priming is included.
+  const standard = { mode: "wrangler", samples: 50, coldSamples: 50, warmup: 10, skipCold: false };
+  for (const out of [null, "report.json"]) {
+    assert.doesNotThrow(() => assertBenchmarkCampaignCapacity(scenarios, { ...standard, out }));
+    assert.throws(() => assertBenchmarkCampaignCapacity(scenarios,
+      { ...standard, out, warmup: 1_000_000 }), /campaign invocation capacity exceeded/);
+    assert.throws(() => assertBenchmarkCampaignCapacity(scenarios,
+      { ...standard, out, warmup: Number.MAX_SAFE_INTEGER }), /campaign invocation capacity exceeded/);
+    assert.throws(() => assertBenchmarkCampaignCapacity(scenarios,
+      { ...standard, out, samples: Number.MAX_SAFE_INTEGER }), /campaign invocation capacity exceeded/);
+    assert.throws(() => assertBenchmarkCampaignCapacity(scenarios,
+      { ...standard, out, coldSamples: Number.MAX_SAFE_INTEGER }), /campaign invocation capacity exceeded/);
+  }
+  // One standard scenario: 3 * (25,000 + 10) + 24,970 = 100,000.
+  const boundary = { ...standard, samples: 25_000, coldSamples: 24_970 };
+  assert.doesNotThrow(() => assertBenchmarkCampaignCapacity([{}], boundary));
+  assert.throws(() => assertBenchmarkCampaignCapacity([{}],
+    { ...boundary, coldSamples: 24_971 }), /campaign invocation capacity exceeded/);
+  // One named mode contributes both its prime and measured invocation.
+  const named = [{ warmModes: { "scheduled-warm": {} } }];
+  const namedBoundary = { ...standard, samples: 19_990, coldSamples: 0 };
+  assert.doesNotThrow(() => assertBenchmarkCampaignCapacity(named, namedBoundary));
+  assert.throws(() => assertBenchmarkCampaignCapacity(named,
+    { ...namedBoundary, warmup: 11 }), /campaign invocation capacity exceeded/);
+  // Inproc does not execute named warm/cold paths; skip-cold ignores cold count.
+  assert.doesNotThrow(() => assertBenchmarkCampaignCapacity(named,
+    { ...boundary, mode: "inproc", coldSamples: Number.MAX_SAFE_INTEGER }));
+  assert.doesNotThrow(() => assertBenchmarkCampaignCapacity([{}],
+    { ...boundary, skipCold: true, coldSamples: Number.MAX_SAFE_INTEGER }));
   assert.throws(() => createBenchmarkJsonReport({}, [{ id: "A", agg: { kinds: {} }, samples: new Array(100_001) }]), /capacity exceeded/);
 });
 
