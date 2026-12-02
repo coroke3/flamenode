@@ -22,6 +22,7 @@ function lineOf(source, index) {
 
 // Known R2 bindings. A file may add aliases (see bindingAliases).
 const R2_BINDINGS = ["BUCKET", "R2_STORAGE", "R2", "bucket", "r2", "safeBucket"];
+const R2_METHODS = "get|put|head|delete|list|createMultipartUpload|resumeMultipartUpload";
 // Helpers whose second argument is the R2 object key (bucket/env first).
 // A new helper must call R2 directly, so its own body appears as a dynamic
 // call below and fails CI until reviewed; add its name here at that time.
@@ -43,6 +44,30 @@ function bindingAliases(source) {
     for (const part of match[1].matchAll(/\b(?:BUCKET|R2_STORAGE|R2)\s*:\s*([A-Za-z_$][\w$]*)/g)) names.add(part[1]);
   }
   return names;
+}
+
+/** Same-file extracted R2 methods: `const head = bucket.head` or `const { head: fn } = env.BUCKET`. */
+function extractedMethodAliases(source, bindings) {
+  const methods = new Map();
+  const record = (alias, method) => {
+    const prev = methods.get(alias);
+    methods.set(alias, prev === undefined || prev === method ? method : null);
+  };
+  const assigned = new RegExp(
+    "\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*(?::[^=\\n]+)?=\\s*(?:env\\.)?(?:" +
+    bindings + ")\\s*(?:\\?\\.|!\\.|\\.)\\s*(" + R2_METHODS + ")\\b(?!\\s*(?:\\?\\.|!\\.|\\.|(?:<[^>()]*>)?\\s*\\())",
+    "g",
+  );
+  for (const match of source.matchAll(assigned)) record(match[1], match[2]);
+  const destructured = new RegExp(
+    "\\b(?:const|let|var)\\s*\\{([^}]*)\\}\\s*=\\s*(?:env\\.)?(?:" + bindings + ")\\b(?!\\s*\\.)",
+    "g",
+  );
+  for (const match of source.matchAll(destructured)) {
+    const entry = new RegExp("\\b(" + R2_METHODS + ")(?:\\s*:\\s*([A-Za-z_$][\\w$]*))?\\b", "g");
+    for (const part of match[1].matchAll(entry)) record(part[2] ?? part[1], part[1]);
+  }
+  return methods;
 }
 
 /** Helper names plus same-file import aliases (`import { putJson as pj }`). */
@@ -115,10 +140,31 @@ export function extractArtifactKeys(source, path) {
   const bindings = [...bindingAliases(source)].map(escapeRegExp).join("|");
   // `?.`, `!.` and type arguments are allowed; list/multipart take options or
   // a key and are audited like the other operations.
-  const calls = new RegExp("(?<![\\w$])(?:env\\.)?(?:" + bindings + ")\\s*(?:\\?\\.|!\\.|\\.)\\s*" +
-    "(get|put|head|delete|list|createMultipartUpload|resumeMultipartUpload)\\s*(?:<[^>()]*>)?\\s*\\(\\s*", "g");
+  const calls = new RegExp("(?<![\\w$])(?:env\\.)?(?:" + bindings + ")\\s*(?:\\?\\.|!\\.|\\.)\\s*(" +
+    R2_METHODS + ")\\s*(?:<[^>()]*>)?\\s*\\(\\s*", "g");
   for (const match of source.matchAll(calls)) {
     keyArgument(match.index, source.slice(match.index + match[0].length), "bucket." + match[1]);
+  }
+  const directMethodCalls = new RegExp(
+    "(?<![\\w$])(?:env\\.)?(?:" + bindings + ")\\s*(?:\\?\\.|!\\.|\\.)\\s*(" + R2_METHODS +
+    ")\\s*(?:\\?\\.|!\\.|\\.)\\s*call\\s*(?:<[^>()]*>)?\\s*\\(\\s*(?:env\\.)?(?:" + bindings + ")\\s*,\\s*",
+    "g",
+  );
+  for (const match of source.matchAll(directMethodCalls)) {
+    keyArgument(match.index, source.slice(match.index + match[0].length), "bucket." + match[1]);
+  }
+  const methodAliases = extractedMethodAliases(source, bindings);
+  if (methodAliases.size > 0) {
+    const aliasPattern = [...methodAliases.keys()].map(escapeRegExp).join("|");
+    const extractedCalls = new RegExp(
+      "(?<![\\w$.])(" + aliasPattern +
+      ")\\s*(?:\\?\\.|!\\.|\\.)\\s*call\\s*(?:<[^>()]*>)?\\s*\\(\\s*(?:env\\.)?(?:" + bindings + ")\\s*,\\s*",
+      "g",
+    );
+    for (const match of source.matchAll(extractedCalls)) {
+      const method = methodAliases.get(match[1]);
+      keyArgument(match.index, source.slice(match.index + match[0].length), "bucket." + (method ?? "call"));
+    }
   }
   // Helper calls: skip the first argument (env/bucket), read the second.
   // Member calls (`ns.putJson(`) count too; method declarations are skipped below.
