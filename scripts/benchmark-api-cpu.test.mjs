@@ -12,6 +12,7 @@ import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
   baselineFirstExecutionOrder, evaluateBaselinePreflight, createUnmeasuredScenarioResult, runWarmCampaign,
+  assertBenchmarkReportCapacity, createBenchmarkJsonReport,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
@@ -5949,4 +5950,60 @@ test("MIG-0639: matching malformed replay receipts never certify D1 evidence", (
   }
   assert.equal(replayEvidenceMismatch(null, headersFor(null)), true);
   assert.equal(replayEvidenceMismatch(undefined, headersFor(undefined)), true);
+});
+
+
+test("MIG-0639: JSON report preserves bounded raw observations and cold receipt order", () => {
+  const samples = [
+    { kind: "normal", cpuMs: 0, status: 200, unexpected: false, bytes: 10, d1: 1, body: "PRIVATE-MARKER" },
+    { kind: "cold", cpuMs: 8.5, status: 200, unexpected: false, bytes: 10, d1: 1,
+      coldGeneration: "b1", coldProcessId: 11, requestOrdinal: 1, isFirstIsolateRequest: true },
+    { kind: "normal", cpuMs: 2.5, status: 200, unexpected: false, bytes: 20, d1: 2 },
+    { kind: "normal", cpuMs: NaN, status: 503, unexpected: true, bytes: -1, d1: NaN },
+    { kind: "normal", cpuMs: -1, status: 0, unexpected: true },
+    { kind: "cold", cpuMs: 1.25, status: 200, unexpected: false, bytes: 10, d1: 1,
+      coldGeneration: "b2", coldProcessId: 22, requestOrdinal: 1, isFirstIsolateRequest: true },
+    { kind: "scheduled-warm", cpuMs: 4, status: 200, unexpected: false, bytes: 5, d1: 0 },
+  ];
+  const agg = aggregate(samples, { runtimeClass: "S2", resolutionMs: 0.1 });
+  const unmeasured = { id: "SKIPPED", title: "unmeasured", runtimeClass: "S2", samples: [],
+    agg: aggregate([], { runtimeClass: "S2", resolutionMs: 0.1 }), notMeasuredReason: "STOP_BASELINE" };
+  const raw = JSON.stringify(createBenchmarkJsonReport({ quietBaseline: false },
+    [{ id: "A", title: "route", runtimeClass: "S2", agg, samples }, unmeasured]));
+  const { meta, results } = JSON.parse(raw);
+  assert.equal(meta.sampleEvidenceVersion, 1);
+  assert.deepEqual(meta.sampleEvidenceFields, ["cpuMs", "status", "unexpected", "bytes", "d1"]);
+  assert.equal(meta.quietBaseline, false);
+  assert.equal(raw.includes("PRIVATE-MARKER"), false);
+  assert.deepEqual(results[0].samplesByKind.normal, [[0,200,false,10,1],[2.5,200,false,20,2],
+    [null,503,true,null,null],[null,null,true,null,null]]);
+  assert.deepEqual(results[0].samplesByKind.cold.map(row => row[0]), [8.5, 1.25]);
+  assert.deepEqual(results[0].agg.kinds.cold.coldStarts.map(row => row.generation), ["b1", "b2"]);
+  assert.deepEqual(results[0].samplesByKind["scheduled-warm"], [[4,200,false,5,0]]);
+  for (const [kind, rows] of Object.entries(results[0].samplesByKind)) {
+    const { n, p50, p95, p99, max, invalidCpuSamples, unexpectedStatus } = results[0].agg.kinds[kind];
+    assert.deepEqual(summarize(rows.filter(row => row[0] !== null).map(row => row[0])), { n, p50, p95, p99, max });
+    assert.equal(rows.filter(row => row[0] === null).length, invalidCpuSamples);
+    assert.equal(rows.filter(row => row[2]).length, unexpectedStatus);
+  }
+  assert.equal(results[0].agg.overallMax, 4);
+  assert.equal(results[0].agg.coldMax, 8.5);
+  assert.equal(results[1].notMeasuredReason, "STOP_BASELINE");
+  assert.ok(Object.values(results[1].samplesByKind).every(rows => rows.length === 0));
+  assert.throws(() => createBenchmarkJsonReport({}, [{ id: "A", agg, samples: samples.slice(0, 1) }]), /receipt counts differ/);
+  assert.throws(() => createBenchmarkJsonReport({}, [{ id: "A", agg, samples: [...samples, { kind: "unknown" }] }]), /kind missing/);
+});
+
+test("MIG-0639: JSON receipt capacity rejects oversized campaigns before acquiring a target", () => {
+  const scenarios = Array.from({ length: 155 }, () => ({}));
+  scenarios[0].warmModes = { "scheduled-warm": {}, "realtime-warm": {} };
+  assert.doesNotThrow(() => assertBenchmarkReportCapacity(scenarios,
+    { mode: "wrangler", samples: 50, coldSamples: 50, skipCold: false }));
+  assert.throws(() => assertBenchmarkReportCapacity(scenarios,
+    { mode: "wrangler", samples: Number.MAX_SAFE_INTEGER, coldSamples: 50, skipCold: false }), /capacity exceeded/);
+  assert.doesNotThrow(() => assertBenchmarkReportCapacity([{}],
+    { mode: "wrangler", samples: 25_000, coldSamples: 25_000, skipCold: false }));
+  assert.throws(() => assertBenchmarkReportCapacity([{}],
+    { mode: "wrangler", samples: 25_000, coldSamples: 25_001, skipCold: false }), /capacity exceeded/);
+  assert.throws(() => createBenchmarkJsonReport({}, [{ id: "A", agg: { kinds: {} }, samples: new Array(100_001) }]), /capacity exceeded/);
 });

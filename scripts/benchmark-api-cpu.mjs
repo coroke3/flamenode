@@ -567,6 +567,60 @@ export function aggregate(samples, { runtimeClass, resolutionMs, noiseMs = 0 }) 
   };
 }
 
+// Bound the additional versioned JSON evidence, not the diagnostic dry-run.
+const MAX_BENCHMARK_REPORT_SAMPLES = 100_000;
+
+export function assertBenchmarkReportCapacity(scenarios, opts) {
+  const warmKinds = scenarios.reduce((n, s) => n + WARM_KINDS.length
+    + (opts.mode === "wrangler" ? Object.keys(s.warmModes ?? {}).length : 0), 0);
+  const cold = opts.mode === "wrangler" && !opts.skipCold
+    ? BigInt(opts.coldSamples) * BigInt(scenarios.length) : 0n;
+  const total = BigInt(opts.samples) * BigInt(warmKinds) + cold;
+  if (total > BigInt(MAX_BENCHMARK_REPORT_SAMPLES)) {
+    throw new Error("benchmark JSON sample receipt capacity exceeded; no measurement started");
+  }
+}
+
+// Within each kind, tuple position i corresponds to the original observation
+// order and, for cold, to agg.kinds.cold.coldStarts[i]. Null CPU is invalid,
+// never a measured zero. Existing aggregates remain unchanged.
+export function createBenchmarkJsonReport(meta, results) {
+  let count = 0;
+  const countValue = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const reportResults = results.map(({ id, title, runtimeClass, agg, samples, notMeasuredReason }) => {
+    count += samples.length;
+    if (count > MAX_BENCHMARK_REPORT_SAMPLES) {
+      throw new Error("benchmark JSON sample receipt capacity exceeded; no report written");
+    }
+    const byKind = new Map(Object.keys(agg.kinds).map(kind => [kind, []]));
+    for (const sample of samples) {
+      const rows = byKind.get(sample.kind);
+      if (!rows) throw new Error("benchmark JSON sample kind missing from aggregate");
+      // Do not copy whole sample objects: fixture data or request credentials
+      // must not become part of the new evidence schema.
+      rows.push([
+        Number.isFinite(sample.cpuMs) && sample.cpuMs >= 0 ? sample.cpuMs : null,
+        Number.isSafeInteger(sample.status) && sample.status >= 100 && sample.status <= 599 ? sample.status : null,
+        Boolean(sample.unexpected), countValue(sample.bytes), countValue(sample.d1),
+      ]);
+    }
+    for (const [kind, rows] of byKind) {
+      const summary = agg.kinds[kind];
+      if (rows.length !== summary.n + summary.invalidCpuSamples
+        || (kind === "cold" && rows.length !== summary.coldStarts.length)) {
+        throw new Error("benchmark JSON sample and aggregate receipt counts differ");
+      }
+    }
+    return { id, title, runtimeClass, agg, samplesByKind: Object.fromEntries(byKind),
+      ...(notMeasuredReason ? { notMeasuredReason } : {}) };
+  });
+  return {
+    meta: { ...meta, sampleEvidenceVersion: 1,
+      sampleEvidenceFields: ["cpuMs", "status", "unexpected", "bytes", "d1"] },
+    results: reportResults,
+  };
+}
+
 /**
  * Apply the run-level acceptance gate after all samples are collected.
  * A quiet BASELINE is mandatory: warm max < 4ms, with >= 50 valid samples in
@@ -4627,6 +4681,7 @@ export async function main(argv) {
     return;
   }
 
+  if (opts.out) assertBenchmarkReportCapacity(scenarios, opts);
   const sourceAtStart = readBenchmarkCheckout();
   let target;
   if (opts.mode === "inproc") target = await createInprocTarget(plan);
@@ -4690,7 +4745,7 @@ export async function main(argv) {
   const md = renderMarkdown(results, { digits: target.digits, label: target.name === "inproc" ? "Node proxy, not workerd" : "local workerd, observed profiler resolution" });
   console.log(`# ${meta.label}\n\n${json(meta)}\n\n${md}`);
   if (opts.out) {
-    fs.writeFileSync(opts.out, json({ meta, results: results.map(({ id, title, runtimeClass, agg, notMeasuredReason }) => ({ id, title, runtimeClass, agg, ...(notMeasuredReason ? { notMeasuredReason } : {}) })) }, null, 2));
+    fs.writeFileSync(opts.out, json(createBenchmarkJsonReport(meta, results), null, 2));
   }
   if (meta.cleanupFailed) {
     console.error("WARNING: benchmark target cleanup failed. Results are diagnostic only.");
