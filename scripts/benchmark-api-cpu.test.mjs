@@ -27,6 +27,69 @@ async function loadReplayWorker(generation, script, body) {
   return (await import("data:text/javascript," + encodeURIComponent(stubs + source))).default;
 }
 
+test("MIG-0639: generated D1 calibration and fixture controls reject failed or incomplete receipts", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalIdentity = globalThis.__flamenodeBenchIdentity;
+  try {
+    const worker = await loadReplayWorker("d1-control-receipts", null, 'return new Response("app");');
+    const call = (route, DB, list) => worker.fetch(
+      new Request("http://bench.local" + route, list === undefined ? {} : {
+        method: "POST", body: JSON.stringify({ list }),
+      }), { DB }, {});
+    for (const n of [1, 17]) {
+      let reads = 0;
+      const r = await call("/__bench/d1?n=" + n, { prepare(sql) {
+        assert.equal(sql, "SELECT 1 AS x");
+        return { first: async () => { reads++; return { x: 1 }; } };
+      } });
+      assert.equal(r.status, 200);
+      assert.equal(await r.text(), "ok");
+      assert.equal(reads, n);
+    }
+    for (const suffix of ["", "?n=", "?n=0", "?n=2", "?n=-1", "?n=017", "?n=17.5", "?n=NaN", "?n=1000000000"]) {
+      let reads = 0;
+      const r = await call("/__bench/d1" + suffix, { prepare() { reads++; throw Error("unexpected D1 read"); } });
+      assert.equal(r.status, 400, suffix);
+      assert.equal(reads, 0);
+    }
+    for (const bad of [null, undefined, {}, { x: "1" }, { x: 0 }, { x: 2 }, "throw"]) {
+      let reads = 0;
+      const r = await call("/__bench/d1?n=17", { prepare: () => ({ first: async () => {
+        if (++reads !== 4) return { x: 1 };
+        if (bad === "throw") throw Error("provider rejected");
+        return bad;
+      } }) });
+      assert.equal(r.status, 500);
+      assert.notEqual(await r.text(), "ok");
+      assert.equal(reads, 4);
+    }
+    const list = [{ sql: "INSERT INTO t VALUES (?)", params: [1] }, { sql: "DELETE FROM t WHERE id=?", params: [2] }];
+    for (const bad of [null, undefined, [], [{ success: true }], [{ success: true }, { success: true }, { success: true }],
+      [{ success: false }, { success: true }], [{ success: true }, null], [{ success: "true" }, { success: true }],
+      Array(2), "throw", [{ success: true }, { success: true }]]) {
+      let batches = 0, prepared = 0;
+      const r = await call("/__bench/exec", {
+        prepare: sql => ({ bind: (...params) => { prepared++; return { sql, params }; } }),
+        batch: async stmts => {
+          batches++;
+          assert.deepEqual(stmts, list);
+          if (bad === "throw") throw Error("provider rejected");
+          return bad;
+        },
+      }, list);
+      const good = Array.isArray(bad) && bad.length === 2 && Array.from(bad).every(x => x?.success === true);
+      assert.equal(r.status, good ? 200 : 500);
+      assert.equal((await r.text()) === "ok", good);
+      assert.equal(batches, 1);
+      assert.equal(prepared, 2);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalIdentity === undefined) delete globalThis.__flamenodeBenchIdentity;
+    else globalThis.__flamenodeBenchIdentity = originalIdentity;
+  }
+});
+
 test("MIG-0639 / #918: lazy operation-mode KV workload catalog has exact UTF-8 sizes and strict banner receipts", () => {
   const ids = operationModeMirrorFixtureCases();
   assert.equal(ids.length, 85);

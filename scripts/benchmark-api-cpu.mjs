@@ -3833,9 +3833,18 @@ async function handleRequest(request, env, ctx) {
       return new Response(String(x));
     }
     if (url.pathname === "/__bench/d1") {
-      // Calibration only: n sequential trivial D1 reads = pure local-D1-simulator cost.
-      const n = Number(url.searchParams.get("n") ?? 0);
-      for (let i = 0; i < n; i += 1) await env.DB.prepare("SELECT 1 AS x").first();
+      // Calibration only: the campaign uses exactly 1 or 17 sequential trivial reads.
+      const raw = url.searchParams.get("n");
+      if (raw !== "1" && raw !== "17") return new Response("invalid D1 calibration count", { status: 400 });
+      const n = Number(raw);
+      try {
+        for (let i = 0; i < n; i += 1) {
+          const row = await env.DB.prepare("SELECT 1 AS x").first();
+          if (row?.x !== 1) throw new Error("invalid D1 calibration row");
+        }
+      } catch {
+        return new Response("invalid D1 calibration read", { status: 500 });
+      }
       return new Response("ok");
     }
     if (url.pathname === "/__bench/cache-delete") {
@@ -3855,9 +3864,17 @@ async function handleRequest(request, env, ctx) {
       return new Response("ok");
     }
     if (url.pathname === "/__bench/exec") {
-      const { list } = await request.json();
-      const stmts = list.map((s) => env.DB.prepare(s.sql).bind(...s.params));
-      await env.DB.batch(stmts);
+      try {
+        const { list } = await request.json();
+        const stmts = list.map((s) => env.DB.prepare(s.sql).bind(...s.params));
+        const results = await env.DB.batch(stmts);
+        if (!Array.isArray(results) || results.length !== stmts.length ||
+            Array.from(results).some(result => result?.success !== true)) {
+          throw new Error("invalid D1 fixture batch receipt");
+        }
+      } catch {
+        return new Response("invalid D1 fixture batch", { status: 500 });
+      }
       return new Response("ok");
     }
     if (url.pathname === "/__bench/r2") {
