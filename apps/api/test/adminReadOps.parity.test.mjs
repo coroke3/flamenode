@@ -814,8 +814,8 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(decodeStagedAuditMetadataIds(validIds),
         { id: "\ufeff日😀", actor_user_id: "\ufffd" });
       assert.equal(validIds.actor_user_id_hex, "EFBFBD", "real U+FFFD is not invalid UTF-8");
-      assert.deepEqual(decodeStagedAuditMetadataIds({kind:1,id_hex:"",actor_user_id_hex:""}),
-        {id:"",actor_user_id:""}, "empty legacy strings are preserved, not made routable");
+      assert.equal(decodeStagedAuditMetadataIds({kind:1,id_hex:"",actor_user_id_hex:""}),
+        null, "empty legacy identities remain raw bytes but are not addressable for deferred recovery");
       for (const invalid of [null, {}, [], {kind:0,id_hex:"61",actor_user_id_hex:"62"},
         {kind:1,id_hex:"61",actor_user_id_hex:null},
         {kind:1,id_hex:"00",actor_user_id_hex:"62"},
