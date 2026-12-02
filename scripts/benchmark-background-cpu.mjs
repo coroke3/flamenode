@@ -375,9 +375,13 @@ function d1TraceTextBytes(value) {
   }
   return n;
 }
-function d1TraceOwnValue(obj, key) {
+function d1TraceOwnValue(obj, key, requireEnumerable = false) {
   const d = Object.getOwnPropertyDescriptor(obj, key);
-  if (!d || !Object.hasOwn(d, "value")) throw Error("invalid D1 trace data");
+  // structuredClone does not preserve non-enumerable record properties or
+  // array elements. A consumer could observe them during capture but not replay.
+  // Array length is structural metadata, not a cloned enumerable field.
+  if (!d || !Object.hasOwn(d, "value") || (requireEnumerable && !d.enumerable))
+    throw Error("invalid D1 trace data");
   return d.value;
 }
 function d1TraceBufferBytes(buffer) {
@@ -420,7 +424,7 @@ function measureD1TracePart(value, limit = D1_TRACE_PART_BUDGET) {
         if (key === "length") continue;
         if (typeof key !== "string" || !/^(0|[1-9][0-9]*)$/.test(key) ||
             Number(key) >= length) throw Error("invalid D1 trace array property");
-        visit(d1TraceOwnValue(v, key), depth + 1);
+        visit(d1TraceOwnValue(v, key, true), depth + 1);
       }
     } else {
       const keys = Reflect.ownKeys(v);
@@ -428,7 +432,7 @@ function measureD1TracePart(value, limit = D1_TRACE_PART_BUDGET) {
       for (const key of keys) {
         if (typeof key !== "string") throw Error("invalid D1 trace data");
         charge(16 + d1TraceTextBytes(key));
-        visit(d1TraceOwnValue(v, key), depth + 1);
+        visit(d1TraceOwnValue(v, key, true), depth + 1);
       }
     }
     active.delete(v);
@@ -450,15 +454,15 @@ function validateD1TraceInput(trace, settlementMode) {
     ? ["request", "result", "settlement", "dispatchOrder", "settlementOrder"]
     : ["request", "result", "settlement"];
   for (let i = 0; i < length; i++) {
-    const entry = d1TraceOwnValue(trace, String(i));
+    const entry = d1TraceOwnValue(trace, String(i), true);
     if (!entry || ![Object.prototype, null].includes(Object.getPrototypeOf(entry)) ||
         Reflect.ownKeys(entry).some(key => !allowedKeys.includes(key)))
       throw Error("invalid D1 replay trace");
-    if (d1TraceOwnValue(entry, "settlement") !== settlementMode)
+    if (d1TraceOwnValue(entry, "settlement", true) !== settlementMode)
       throw Error("invalid D1 replay trace: unsupported settlement mode");
     if (causal) {
-      const dispatch = d1TraceOwnValue(entry, "dispatchOrder");
-      const settle = d1TraceOwnValue(entry, "settlementOrder");
+      const dispatch = d1TraceOwnValue(entry, "dispatchOrder", true);
+      const settle = d1TraceOwnValue(entry, "settlementOrder", true);
       if (!Number.isSafeInteger(dispatch) || !Number.isSafeInteger(settle) ||
           dispatch <= lastDispatch || settle <= dispatch || settle >= events.length ||
           events[dispatch] !== undefined || events[settle] !== undefined ||
@@ -468,8 +472,8 @@ function validateD1TraceInput(trace, settlementMode) {
       events[settle] = { kind: "settle", index: i };
       lastDispatch = dispatch;
     }
-    total += D1_TRACE_ENTRY_OVERHEAD + measureD1TracePart(d1TraceOwnValue(entry, "request"));
-    if (Object.hasOwn(entry, "result")) total += measureD1TracePart(d1TraceOwnValue(entry, "result"));
+    total += D1_TRACE_ENTRY_OVERHEAD + measureD1TracePart(d1TraceOwnValue(entry, "request", true));
+    if (Object.hasOwn(entry, "result")) total += measureD1TracePart(d1TraceOwnValue(entry, "result", true));
     if (total > D1_TRACE_TOTAL_BUDGET) throw Error("D1 trace byte budget exceeded");
   }
   // Two unique, in-range events per entry imply a complete event permutation.
@@ -2566,6 +2570,27 @@ function validPersistedG18Golden(g18) {
 
 // Scope is explicit in a new report; historical reports remain diagnostic.
 // FULL/PARTIAL means complete execution evidence for that scope, not CPU PASS.
+// Persist each worker's measured literal-ok baseline receipts. Recompute the
+// noise maximum and resolution floor rather than trusting a row's summary.
+function backgroundBaselineByWorker(report, expectedWorkers) {
+  const entries = report.baselineReceipts;
+  if (!Array.isArray(entries) || entries.length !== expectedWorkers.size) return null;
+  const byWorker = new Map();
+  for (const entry of entries) {
+    if (!entry || !expectedWorkers.has(entry.worker) || byWorker.has(entry.worker) ||
+        !Array.isArray(entry.samples) || entry.samples.length !== report.samples) return null;
+    let noiseMs = 0, resolutionMs = 0.1;
+    for (const sample of entry.samples) {
+      if (!validBackgroundReceipt(sample) || sample.status !== 200 ||
+          sample.responseText !== "ok" || sample.bytes !== 2) return null;
+      noiseMs = Math.max(noiseMs, sample.cpuMs);
+      resolutionMs = Math.max(resolutionMs, sample.resolutionMs);
+    }
+    byWorker.set(entry.worker, { noiseMs, resolutionMs });
+  }
+  return byWorker;
+}
+
 export function backgroundCampaignReceipt(report) {
   if (report?.campaign === undefined) return "LEGACY";
   const only = report.campaign?.only;
@@ -2575,7 +2600,9 @@ export function backgroundCampaignReceipt(report) {
       new Set(only).size !== only.length ||
       only.some(id => typeof id !== "string" || !jobById(id) || jobById(id).golden))) return "INVALID";
   if (!Number.isSafeInteger(report.samples) || report.samples < MIN_SAMPLES ||
-      !Number.isSafeInteger(report.coldSamples) || report.coldSamples < MIN_SAMPLES) return "INVALID";
+      report.samples > MAX_BACKGROUND_PHASE_SAMPLES ||
+      !Number.isSafeInteger(report.coldSamples) || report.coldSamples < MIN_SAMPLES ||
+      report.coldSamples > MAX_BACKGROUND_PHASE_SAMPLES) return "INVALID";
   const jobs = JOBS.filter(j => !j.golden && (only === null || only.includes(j.id)));
   const triggers = only === null ? plan().filter(s => s.kind === "scheduled") : [];
   const matches = (actual, expected) => {
@@ -2589,10 +2616,20 @@ export function backgroundCampaignReceipt(report) {
     return remaining.size === 0;
   };
   if (!matches(report.jobs, jobs) || !matches(report.triggers, triggers)) return "INVALID";
-  if (only === null) {
-    return validPersistedG18Golden(report.g18) ? (semantics === undefined ? "LEGACY" : "FULL") : "INVALID";
+  if (only === null ? !validPersistedG18Golden(report.g18) : report.g18 != null) return "INVALID";
+  // Older reports cannot establish same-run noise/resolution. Keep them
+  // diagnostic instead of fabricating baseline samples from row summaries.
+  if (report.baselineReceipts === undefined) return "LEGACY";
+  const expectedWorkers = new Set([...jobs, ...triggers].map(r => r.worker));
+  const baseline = backgroundBaselineByWorker(report, expectedWorkers);
+  if (!baseline) return "INVALID";
+  for (const row of [...report.jobs, ...report.triggers]) {
+    const reference = baseline.get(row.worker);
+    if (row.noiseMs !== reference.noiseMs ||
+        row.summary.resolutionMs < reference.resolutionMs) return "INVALID";
   }
-  return report.g18 == null ? (semantics === undefined ? "LEGACY" : "PARTIAL") : "INVALID";
+  if (semantics === undefined) return "LEGACY";
+  return only === null ? "FULL" : "PARTIAL";
 }
 
 /** Markdown for BACKGROUND_CPU.md (U03) from a report produced by --run --out. */
@@ -2603,6 +2640,9 @@ export function renderMarkdown(report) {
   const lines = [];
   lines.push("Campaign receipt: " + backgroundCampaignReceipt(report) +
     " (scope/receipt completeness only; row CPU verdicts are diagnostic, not acceptance).", "");
+  lines.push(report.baselineReceipts === undefined
+    ? "Baseline: historical report without persisted same-run samples; diagnostic only."
+    : "Baseline: persisted same-run samples; campaign gate checks scope, noise and resolution.", "");
   const d1Label = report.d1CountSemantics === BACKGROUND_D1_COUNT_SEMANTICS
     ? "max D1 execution requests" : "max D1 legacy/unknown counter";
   lines.push("D1 counter: " + (report.d1CountSemantics === BACKGROUND_D1_COUNT_SEMANTICS
@@ -2686,7 +2726,7 @@ export async function main(args) {
   }
   const results = [], jobResults = [];
   let g18 = null;
-  const calibration = [];
+  const calibration = [], baselineReceipts = [];
   for (const w of WORKERS) {
     if (opts.only && !JOBS.some(j => j.worker === w.id && opts.only.includes(j.id))) continue;
     progress("worker " + w.id);
@@ -2697,6 +2737,10 @@ export async function main(args) {
       const noiseMs = summarize(baseline.map(r => r.cpuMs)).max ?? 0;
       const baselineResolutionMs = baseline.reduce((max, r) => Math.max(max, r.resolutionMs), 0.1);
       if (!opts.probe) {
+        baselineReceipts.push({ worker: w.id, samples: baseline.map(r => ({
+          status: r.status, responseText: r.responseText, bytes: r.bytes,
+          cpuMs: r.cpuMs, resolutionMs: r.resolutionMs,
+        })) });
         for (const n of [1, 17]) {
           const runs = await measureOkSamples(target, { path: "/__bench/d1?n=" + n, body: "{}" },
             opts.warmup, 30, "D1 calibration");
@@ -2728,7 +2772,7 @@ export async function main(args) {
   note: "triggers[] = idle cron end-to-end (no due work); jobs[] = U02 named per-job fixtures incl. the 3 queue consumers; calibration[] = local D1 simulator cost per trivial read",
   kinds: ["normal", "limit", "invalid", "cold"], minSamples: MIN_SAMPLES, samples: opts.samples, coldSamples: opts.coldSamples,
   d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS,
-  campaign: { only: opts.only }, triggers: results, jobs: jobResults, g18, calibration };
+  campaign: { only: opts.only }, triggers: results, jobs: jobResults, g18, calibration, baselineReceipts };
   const reportExitCode = emitBackgroundReport(report, opts);
   if (reportExitCode !== 0) process.exitCode = reportExitCode;
 }

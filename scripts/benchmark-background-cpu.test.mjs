@@ -1336,6 +1336,68 @@ test("MIG-0610 T00: trace admission bounds text, binary, request/result and cumu
 });
 
 
+test("MIG-0610 T00: reject non-enumerable trace fields that structuredClone would discard", async () => {
+  const hidden = (object, key, value) => Object.defineProperty(object, key, {
+    value, enumerable: false,
+  });
+  const sql = "SELECT label FROM fixture";
+  const row = () => hidden({ id: "a" }, "label", "important");
+  const cases = [
+    ["first", () => row()],
+    ["all", () => ({ success: true, results: [row()] })],
+    ["run", () => ({ success: true, meta: hidden({ changes: 1 }, "detail", "important") })],
+    ["raw", () => [hidden(["id"], "1", "important")]],
+    ["batch", () => [{ success: true, results: [row()] }]],
+    ["first", () => ({ nested: [Object.assign(Object.create(null), row()), row()] })],
+  ];
+  const requestFor = op => op === "batch"
+    ? { op, statements: [{ sql, binds: [] }] }
+    : { op, sql, binds: [], args: [] };
+  const call = (db, op) => op === "batch"
+    ? db.batch([db.prepare(sql)]) : db.prepare(sql)[op]();
+  for (const settlementMode of ["serial-v1", "causal-v2"]) {
+    const mode = { settlementMode };
+    const entry = (request, result) => ({
+      settlement: settlementMode, request, result,
+      ...(settlementMode === "causal-v2" ? { dispatchOrder: 0, settlementOrder: 1 } : {}),
+    });
+    for (const [op, buildResult] of cases) {
+      let calls = 0;
+      const result = buildResult();
+      const terminal = async () => { calls++; return result; };
+      const provider = {
+        prepare: () => ({ first: terminal, all: terminal, run: terminal, raw: terminal }),
+        batch: terminal, exec: terminal,
+      };
+      const rec = createStrictD1TraceRecorder(provider, mode);
+      await assert.rejects(async () => call(rec.db, op), /invalid D1 trace data/);
+      assert.equal(calls, 1);
+      assert.throws(() => rec.snapshot(), /incomplete or failed/);
+      await assert.rejects(async () => call(rec.db, op), /already invalid/);
+      assert.equal(calls, 1);
+      assert.throws(() => createStrictD1TraceReplay([entry(requestFor(op), result)], mode),
+        /invalid D1 replay trace/);
+    }
+    const good = { id: "a", label: "important", nested: [1, "日本語😀", null] };
+    const req = requestFor("first");
+    const valid = entry(req, good);
+    for (const key of Object.keys(valid)) {
+      const bad = { ...valid };
+      Object.defineProperty(bad, key, { enumerable: false });
+      assert.throws(() => createStrictD1TraceReplay([bad], mode), /invalid D1 replay trace/);
+    }
+    const badArray = hidden([], "0", valid);
+    assert.throws(() => createStrictD1TraceReplay(badArray, mode), /invalid D1 replay trace/);
+    const badRequest = { ...req };
+    Object.defineProperty(badRequest, "sql", { enumerable: false });
+    assert.throws(() => createStrictD1TraceReplay([entry(badRequest, good)], mode), /invalid D1 replay trace/);
+    const replay = createStrictD1TraceReplay([valid], mode);
+    assert.deepEqual(await replay.db.prepare(sql).first(), good);
+    replay.seal();
+    replay.assertSealed();
+  }
+});
+
 test("MIG-0610 T00: invocation input tape preserves exact logical time, UUID and random order", async () => {
   const ids = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"];
   const times = [1760000000000, 1760000001001];
@@ -2280,8 +2342,12 @@ function campaignFixture(only = null, g18 = only === null ? campaignGoldenFixtur
     summary: { overallMax: 1, resolutionMs: 0.1, verdict: "PASS",
       kinds: Object.fromEntries(["normal", "limit", "invalid", "cold"].map(kind => [kind,
         { n: 50, p50: 0.5, p95: 0.9, max: 1, unexpectedStatus: 0, maxD1Statements: 1 }])) } });
+  const workers = new Set(JOBS.filter(j => !j.golden && (only === null || only.includes(j.id))).map(j => j.worker));
+  if (only === null) for (const item of plan().filter(s => s.kind === "scheduled")) workers.add(item.worker);
+  const baselineReceipts = [...workers].map(worker => ({ worker, samples: Array.from({ length: 50 }, () =>
+    ({ status: 200, responseText: "ok", bytes: 2, cpuMs: 0.1, resolutionMs: 0.1 })) }));
   return { label: "LOCAL ONLY - NOT PRODUCTION", samples: 50, coldSamples: 50,
-    campaign: { only }, g18, d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS,
+    campaign: { only }, g18, baselineReceipts, d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS,
     triggers: only === null ? plan().filter(s => s.kind === "scheduled").map(row) : [],
     jobs: JOBS.filter(j => !j.golden && (only === null || only.includes(j.id))).map(row) };
 }
@@ -2396,6 +2462,59 @@ test("MIG-0610: campaign receipt requires exact scope, inventory and row evidenc
   assert.equal(emitBackgroundReport(partial, { only: ["cache-cleanup", "score-recalc"] }, () => {}, () => {}), 0);
   assert.equal(emitBackgroundReport(partial, { only: ["score-recalc", "audit-cleanup"] }, () => {}, () => {}), 2);
   assert.equal(emitBackgroundReport(partial, { only: ["score-recalc", "score-recalc"] }, () => {}, () => {}), 2);
+});
+
+
+test("MIG-0610: persisted campaign binds each row to its measured worker baseline", () => {
+  const check = (report, expected) => {
+    const persisted = JSON.parse(JSON.stringify(report));
+    assert.equal(backgroundCampaignReceipt(persisted), expected);
+    assert.equal(emitBackgroundReport(persisted, { only: persisted.campaign.only }, () => {}, () => {}),
+      ["FULL", "PARTIAL"].includes(expected) ? 0 : 2);
+  };
+  for (const only of [null, ["score-recalc"], ["score-recalc", "cache-cleanup"]]) {
+    const valid = only === null ? "FULL" : "PARTIAL";
+    check(campaignFixture(only), valid);
+    const legacy = campaignFixture(only); delete legacy.baselineReceipts;
+    check(legacy, "LEGACY");
+    for (const mutate of [
+      r => { r.baselineReceipts = null; },
+      r => { r.baselineReceipts = []; },
+      r => { r.baselineReceipts.pop(); },
+      r => { r.baselineReceipts.push(r.baselineReceipts[0]); },
+      r => { r.baselineReceipts[0].worker = "unknown"; },
+      r => { r.baselineReceipts[0].samples.pop(); },
+      r => { r.baselineReceipts[0].samples.push(r.baselineReceipts[0].samples[0]); },
+      r => { r.baselineReceipts[0].samples[0] = null; },
+      r => { r.baselineReceipts[0].samples[0].status = 503; },
+      r => { r.baselineReceipts[0].samples[0].responseText = "no"; },
+      r => { r.baselineReceipts[0].samples[0].bytes = 3; },
+      r => { r.baselineReceipts[0].samples[0].cpuMs = -1; },
+      r => { r.baselineReceipts[0].samples[0].cpuMs = null; },
+      r => { r.baselineReceipts[0].samples[0].resolutionMs = 0.01; },
+      r => { r.baselineReceipts[0].samples[0].cpuMs = 4; },
+      r => { r.baselineReceipts[0].samples[0].resolutionMs = 0.5; },
+      r => { r.jobs[0].noiseMs = 0.2; },
+    ]) {
+      const r = campaignFixture(only); mutate(r); check(r, "INVALID");
+    }
+    // A slow/noisy run is still complete evidence when the recorded
+    // verdict is consistent; FULL/PARTIAL never means CPU acceptance.
+    const noisy = campaignFixture(only);
+    const worker = noisy.baselineReceipts[0].worker;
+    Object.assign(noisy.baselineReceipts[0].samples[0], { cpuMs: 4, resolutionMs: 5 });
+    for (const row of [...noisy.jobs, ...noisy.triggers].filter(row => row.worker === worker)) {
+      row.noiseMs = 4;
+      row.summary.resolutionMs = 5;
+      row.summary.kinds.limit.max = 6;
+      row.summary.overallMax = 6;
+      row.summary.verdict = "INCONCLUSIVE";
+    }
+    check(noisy, valid);
+    const coarser = campaignFixture(only);
+    coarser.jobs[0].summary.resolutionMs = 0.5;
+    check(coarser, valid);
+  }
 });
 
 test("MIG-0610 T00b2: CLI render drains a backpressured stdout pipe before exit", async () => {
