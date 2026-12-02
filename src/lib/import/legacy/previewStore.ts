@@ -402,7 +402,7 @@ async function readStoredPreviewObject(object: R2ObjectBody): Promise<StoredPrev
       object.size < 0 ||
       object.size > MAX_STORED_PLAN_BYTES)
   ) {
-    await cancelR2BodyBestEffort(object);
+    void cancelR2BodyBestEffort(object).catch(() => undefined);
     throw new LegacyImportPreviewError(
       "保存済みpreview planが大きすぎます。再度プレビューしてください。",
       "plan_too_large",
@@ -415,26 +415,39 @@ async function readStoredPreviewObject(object: R2ObjectBody): Promise<StoredPrev
     const reader = stream.getReader();
     const decoder = new TextDecoder();
     const chunks: string[] = [];
+    // Transport fragmentation must not grow the decoded array independently
+    // of its byte budget. At most 65 strings with a reusable 8 KiB block.
+    const block = new Uint8Array(8 * 1024);
+    let used = 0;
     let bytes = 0;
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (!(value instanceof Uint8Array)) throw new TypeError("invalid R2 stream chunk");
         bytes += value.byteLength;
         if (bytes > MAX_STORED_PLAN_BYTES) {
-          await reader.cancel().catch(() => undefined);
           throw new LegacyImportPreviewError(
             "保存済みpreview planが大きすぎます。再度プレビューしてください。",
             "plan_too_large",
           );
         }
-        chunks.push(decoder.decode(value, { stream: true }));
+        for (let offset = 0; offset < value.byteLength;) {
+          const take = Math.min(block.length - used, value.byteLength - offset);
+          block.set(value.subarray(offset, offset + take), used);
+          used += take;
+          offset += take;
+          if (used === block.length) {
+            chunks.push(decoder.decode(block, { stream: true }));
+            used = 0;
+          }
+        }
       }
-      chunks.push(decoder.decode());
+      chunks.push(decoder.decode(block.subarray(0, used)));
     } catch (cause) {
-      // A failed/aborted stream must release its R2 connection. Preserve the
-      // original read/size error even when cancellation itself also fails.
-      await reader.cancel().catch(() => undefined);
+      // Initiate cleanup once, but never let a stalled or failed cancellation
+      // hide the original read/size error or delay releasing the reader lock.
+      try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
       throw cause;
     } finally {
       reader.releaseLock();
