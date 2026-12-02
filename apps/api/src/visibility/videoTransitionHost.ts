@@ -7,8 +7,10 @@ import type { VideoVisibilityTransitionHost } from "@flamenode/server-core/visib
 import { buildVideoStatusChangeNotificationBatch } from "@flamenode/server-core/notifications/videoStatusNotify";
 import type { ServerCoreDb } from "@flamenode/server-core/db";
 import type { EdgeCachePort } from "@flamenode/server-core/ports";
+import { cancelR2BodyBestEffort } from "@flamenode/server-core/r2Body";
 import {
   emptyPublicVisibilityBlockedEntitiesManifest,
+  PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES,
   resolvePublicVisibilityGuardMode,
 } from "@flamenode/server-core/visibility/manifestCore";
 import {
@@ -36,6 +38,55 @@ export type VideoVisibilityHostOptions = {
   dropIsolateEntry?: (key: string) => void;
 };
 
+// Read the same validated receipt for initial reads and CAS conflict recovery.
+function videoManifestReadPort(bucket: VisibilityManifestBucket): Pick<VisibilityManifestBucket, "get"> {
+  return {
+    get: async (key) => {
+      const object = await bucket.get(key);
+      if (object === null) return null;
+      if (typeof object !== "object" || Array.isArray(object)) {
+        throw new Error("public_visibility_manifest_precondition_failed");
+      }
+      const cleanup = () => {
+        // Cancellation is best effort; a pending provider promise must not
+        // hold the failure response or the bounded CAS retry loop open.
+        try { void cancelR2BodyBestEffort(object).catch(() => undefined); } catch { /* best effort */ }
+      };
+      try {
+        const etag = object.etag;
+        if (typeof etag !== "string" || etag.trim().length === 0) {
+          throw new Error("public_visibility_manifest_precondition_failed");
+        }
+        const size = object.size;
+        if (size !== undefined &&
+            (!Number.isSafeInteger(size) || size < 0 || size > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES)) {
+          throw new Error("public_visibility_manifest_too_large");
+        }
+        return {
+          etag,
+          size,
+          get body() { return object.body; },
+          text: async () => {
+            try {
+              const text = await object.text();
+              if (typeof text !== "string") {
+                throw new Error("public_visibility_manifest_malformed");
+              }
+              return text;
+            } catch (error) {
+              cleanup();
+              throw error;
+            }
+          },
+        };
+      } catch (error) {
+        cleanup();
+        throw error;
+      }
+    },
+  };
+}
+
 function createManifestHost(env: AppEnv["Bindings"]): VisibilityManifestHost {
   return {
     async read() {
@@ -57,7 +108,7 @@ function createManifestHost(env: AppEnv["Bindings"]): VisibilityManifestHost {
           etag: null,
         };
       }
-      return readVisibilityManifestObject(bucket as unknown as VisibilityManifestBucket);
+      return readVisibilityManifestObject(videoManifestReadPort(bucket as unknown as VisibilityManifestBucket));
     },
     async write(manifest, options) {
       const bucket = env.BUCKET;
@@ -66,10 +117,17 @@ function createManifestHost(env: AppEnv["Bindings"]): VisibilityManifestHost {
       // not an unconditional overwrite of another writer's R2 fence.
       const hasConditionalOption =
         options != null && Object.prototype.hasOwnProperty.call(options, "ifMatchEtag");
+      const ifMatchEtag = hasConditionalOption ? options?.ifMatchEtag ?? null : undefined;
+      // Older shared-core versions treat a falsy ETag as unconditional PUT.
+      // Validate the explicit condition before handing it to either version.
+      if (ifMatchEtag != null &&
+          (typeof ifMatchEtag !== "string" || ifMatchEtag.trim().length === 0)) {
+        throw new Error("public_visibility_manifest_precondition_failed");
+      }
       const manifestBucket = bucket as unknown as VisibilityManifestBucket;
       await putVisibilityManifestWithCas(
         {
-          get: (key) => manifestBucket.get(key),
+          ...videoManifestReadPort(manifestBucket),
           put: async (key, body, putOptions) => {
             const receipt = await manifestBucket.put(key, body, putOptions);
             // A native R2 conditional conflict resolves to null. Only a
@@ -87,7 +145,7 @@ function createManifestHost(env: AppEnv["Bindings"]): VisibilityManifestHost {
           },
         },
         manifest,
-        hasConditionalOption ? options?.ifMatchEtag ?? null : undefined,
+        ifMatchEtag,
         options?.mutateOnConflict,
       );
     },

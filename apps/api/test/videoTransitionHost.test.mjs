@@ -371,3 +371,113 @@ test("MIG-0603: malformed R2 PUT acknowledgements never establish a successful f
     assert.deepEqual(puts[2].onlyIf, { etagMatches: "etag-conflict" });
   }
 });
+
+
+test("MIG-0603: initial and conflict GETs reject malformed manifest receipts before mutation", async () => {
+  const manifest = { schema_version: 1, revision: 1, generated_at: 1, entities: [] };
+  const text = JSON.stringify(manifest);
+  const malformed = [
+    [undefined, "precondition_failed"], [false, "precondition_failed"], [0, "precondition_failed"],
+    [[], "precondition_failed"], ["object", "precondition_failed"],
+    [{}, "precondition_failed"], [{ etag: "" }, "precondition_failed"],
+    [{ etag: " \t " }, "precondition_failed"], [{ etag: 17 }, "precondition_failed"],
+    [{ etag: "valid", size: null }, "too_large"], [{ etag: "valid", size: "1" }, "too_large"],
+    [{ etag: "valid", size: -1 }, "too_large"], [{ etag: "valid", size: 1.5 }, "too_large"],
+    [{ etag: "valid", size: 1048577 }, "too_large"],
+  ];
+  for (const [receipt, error] of malformed) {
+    for (const mode of ["read", "create", "match"]) {
+      let gets = 0, puts = 0, texts = 0, cancels = 0, mutations = 0;
+      const object = receipt !== null && typeof receipt === "object" && !Array.isArray(receipt);
+      let settle;
+      const pending = new Promise(resolve => { settle = resolve; });
+      const bucket = {
+        async get() {
+          gets++;
+          if (!object) return receipt;
+          return { ...receipt, body: { cancel: () => { cancels++; return pending; } },
+            text: async () => { texts++; return text; } };
+        },
+        async put(_key, _body, opts) {
+          puts++;
+          if (mode === "match") assert.deepEqual(opts.onlyIf, { etagMatches: "prior" });
+          if (mode === "create") assert.equal(opts.onlyIf.get("If-None-Match"), "*");
+          return null;
+        },
+      };
+      const host = createVideoVisibilityTransitionHost({ env: { BUCKET: bucket } });
+      let timer;
+      try {
+        const op = mode === "read" ? host.manifest.read() : host.manifest.write(manifest, {
+          ifMatchEtag: mode === "match" ? "prior" : null,
+          mutateOnConflict: latest => { mutations++; return latest; },
+        });
+        await assert.rejects(Promise.race([
+          op,
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("cleanup_wait")), 5000); }),
+        ]), { message: "public_visibility_manifest_" + error });
+        assert.equal(gets, mode === "read" ? 1 : 3);
+        assert.equal(puts, mode === "read" ? 0 : 3);
+        assert.equal(texts, 0);
+        assert.equal(cancels, object ? gets : 0);
+        assert.equal(mutations, 0);
+      } finally { clearTimeout(timer); settle(); }
+    }
+  }
+});
+
+test("MIG-0603: manifest receipt metadata is captured once and failed text releases its body", async () => {
+  const manifest = { schema_version: 1, revision: 1, generated_at: 1, entities: [] };
+  const text = JSON.stringify(manifest);
+  for (const outcome of ["success", "reject", "throw", "object"]) {
+    let etags = 0, sizes = 0, texts = 0, cancels = 0;
+    let settle;
+    const pending = new Promise(resolve => { settle = resolve; });
+    const object = {
+      get etag() { return ++etags === 1 ? "first" : ""; },
+      get size() { return ++sizes === 1 ? Buffer.byteLength(text) : 1048577; },
+      body: { cancel() { cancels++; return pending; } },
+      text() {
+        assert.equal(this, object);
+        texts++;
+        if (outcome === "throw") throw new Error("text_failure");
+        if (outcome === "reject") return Promise.reject(new Error("text_failure"));
+        if (outcome === "object") return { toString() { throw new Error("must_not_coerce"); } };
+        return Promise.resolve(text);
+      },
+    };
+    const host = createVideoVisibilityTransitionHost({ env: { BUCKET: { get: async () => object } } });
+    let timer;
+    try {
+      const op = Promise.race([
+        host.manifest.read(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("cleanup_wait")), 5000); }),
+      ]);
+      if (outcome === "success") {
+        assert.deepEqual(await op, { manifest, etag: "first" });
+      } else {
+        await assert.rejects(op, { message: outcome === "object" ? "public_visibility_manifest_malformed" : "text_failure" });
+      }
+      assert.equal(etags, 1);
+      assert.equal(sizes, 1);
+      assert.equal(texts, 1);
+      assert.equal(cancels, outcome === "success" ? 0 : 1);
+    } finally { clearTimeout(timer); settle(); }
+  }
+});
+
+test("MIG-0603: invalid explicit match ETags fail before any provider call", async () => {
+  const manifest = { schema_version: 1, revision: 1, generated_at: 1, entities: [] };
+  let puts = 0, gets = 0;
+  const host = createVideoVisibilityTransitionHost({ env: { BUCKET: {
+    get: async () => { gets++; return null; },
+    put: async () => { puts++; return { etag: "new" }; },
+  } } });
+  for (const etag of ["", " \t ", 0, false, [], {}]) {
+    await assert.rejects(host.manifest.write(manifest, { ifMatchEtag: etag }), {
+      message: "public_visibility_manifest_precondition_failed",
+    });
+  }
+  assert.equal(puts, 0);
+  assert.equal(gets, 0);
+});
