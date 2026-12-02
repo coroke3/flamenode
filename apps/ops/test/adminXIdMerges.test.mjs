@@ -168,7 +168,7 @@ test("U02a: refuse ambiguous impact keys, preview IDs, flags and unsafe aggregat
   const video = merge.preview[0];
   const valid = {
     ...merge,
-    impact: completeImpact({ "videos.creator_x_user_id": 2 }),
+    impact: completeImpact({ "videos.creator_x_user_id": 2, "video_members.x_user_id": 1 }),
     preview: [video, { ...video, id: "vid/2", creator_change: 0, member_rows: 1 }],
   };
   const variants = [
@@ -193,6 +193,53 @@ test("U02a: refuse ambiguous impact keys, preview IDs, flags and unsafe aggregat
     const api = createXIdMergesApi(async () => json(200, { ...requests, requests: [row] }));
     assert.equal((await api.get("requests", "mg1")).status, "ok");
   }
+});
+
+test("U02a: preview rows consume only the same-statement impact totals", async () => {
+  const zero = { ...merge.preview[0], creator_change: 0, member_rows: 0, chapter_rows: 0,
+    slot_rows: 0, interaction_rows: 0, moderation_rows: 0 };
+  const get = async (counts, preview, expected) => {
+    let calls = 0;
+    const api = createXIdMergesApi(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/admin-read/x-id-merges?impact=mg1");
+      assert.equal(init.method, "GET");
+      assert.equal(init.cache, "no-store");
+      return json(200, { ...requests, requests: [{ ...merge, impact: completeImpact(counts), preview }] });
+    });
+    assert.equal((await api.get("requests", "mg1")).status, expected);
+    assert.equal(calls, 1);
+  };
+  for (const [field, key] of [
+    ["creator_change", "videos.creator_x_user_id"],
+    ["member_rows", "video_members.x_user_id"],
+    ["chapter_rows", "video_chapters.x_user_id"],
+    ["slot_rows", "slots.x_user_id"],
+    ["interaction_rows", "video_interactions.x_user_id"],
+    ["moderation_rows", "video_moderation_cases.related_x_user_id"],
+  ]) {
+    const first = { ...zero, [field]: 1 };
+    const two = [first, { ...first, id: "vid/2" }];
+    await get({}, [first], "unavailable");
+    await get({ [key]: 1 }, two, "unavailable");
+    await get({ [key]: 2 }, two, "ok");
+    await get({ [key]: 5 }, two, "ok");
+  }
+  await get({ "videos.creator_x_user_id": 5 }, [zero], "unavailable");
+  // A slot matching both columns is one preview row; exact equality is not required.
+  const slot = { ...zero, slot_rows: 1 };
+  await get({ "slots.x_user_id": 1, "slots.reserved_x_id_snapshot": 1 }, [slot], "ok");
+  await get({ "slots.reserved_x_id_snapshot": 1 }, [slot], "ok");
+  await get({ "slots.x_user_id": 1, "slots.reserved_x_id_snapshot": 1 },
+    [{ ...slot, slot_rows: 2 }], "ok");
+  await get({ "slots.x_user_id": 1, "slots.reserved_x_id_snapshot": 1 },
+    [{ ...slot, slot_rows: 3 }], "unavailable");
+  await get({ "slots.x_user_id": Number.MAX_SAFE_INTEGER },
+    [{ ...slot, slot_rows: Number.MAX_SAFE_INTEGER }, { ...slot, id: "vid/2" }], "unavailable");
+  // Non-video references, unassociated slots and bounded previews need not exhaust totals.
+  await get({ "event_staff.x_user_id": 9, "slots.x_user_id": 2 }, [], "ok");
+  await get({ "videos.creator_x_user_id": 99 },
+    Array.from({ length: 51 }, (_, i) => ({ ...zero, id: "work-" + i, creator_change: 1 })), "ok");
 });
 
 test("U02a: selected eligible impact requires every current count key, including zero", async () => {

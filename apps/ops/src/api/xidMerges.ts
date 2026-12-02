@@ -77,19 +77,43 @@ export function validXMergeSnapshot(data: AdminXIdMergesResponse, view: XMergeVi
     // The server's fixed impact keys and grouped video IDs are unique.
     // Refuse duplicates rather than rendering an inflated summary or ambiguous React rows.
     const impactKeys = new Set<string>();
+    const impactCounts = new Map<string, number>();
     let total = 0;
     for (const item of row.impact) {
       if (!X_MERGE_IMPACT_KEYS.has(item.key) || impactKeys.has(item.key) || !validCount(item.count)) return false;
       impactKeys.add(item.key);
+      impactCounts.set(item.key, item.count);
       total += item.count;
       if (!Number.isSafeInteger(total)) return false;
     }
+    // Counts and preview are emitted by the same SQL statement. Each distinct
+    // video consumes a subset of those totals; slots are an OR-union of two
+    // count categories, so their sum is only an upper bound (overlap is valid).
+    const remaining = [
+      impactCounts.get("videos.creator_x_user_id") ?? 0,
+      impactCounts.get("video_members.x_user_id") ?? 0,
+      impactCounts.get("video_chapters.x_user_id") ?? 0,
+      (impactCounts.get("slots.x_user_id") ?? 0) +
+        (impactCounts.get("slots.reserved_x_id_snapshot") ?? 0),
+      impactCounts.get("video_interactions.x_user_id") ?? 0,
+      impactCounts.get("video_moderation_cases.related_x_user_id") ?? 0,
+    ];
     const previewIds = new Set<string>();
     for (const item of row.preview) {
       if (!item.id || previewIds.has(item.id) ||
           (item.creator_change !== 0 && item.creator_change !== 1) ||
           ![item.member_rows, item.chapter_rows, item.slot_rows,
             item.interaction_rows, item.moderation_rows].every(validCount)) return false;
+      const counts = [item.creator_change, item.member_rows, item.chapter_rows,
+        item.slot_rows, item.interaction_rows, item.moderation_rows];
+      // The affected-video CTE admits only videos with at least one matching
+      // reference. Never render a contradictory zero-reference preview row.
+      if (counts.every(count => count === 0)) return false;
+      for (const [index, count] of counts.entries()) {
+        const budget = remaining[index] ?? 0;
+        if (count > budget) return false;
+        remaining[index] = budget - count;
+      }
       previewIds.add(item.id);
     }
   }
