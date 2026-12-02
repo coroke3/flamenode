@@ -165,3 +165,54 @@ test("MIG-0651 SA-089: direct chapter map comparison preserves exact historical 
   reversed[0][1][29].note += "changed";
   compare(fixture(all), fixture(reversed), true);
 });
+
+
+test("MIG-0651 SA-089: unchanged scalar member payload preserves raw chapter and profile comparisons", async () => {
+  const { memberListPayloadChanged, memberSubmissionPayloadChanged, memberChaptersPayloadChanged } =
+    await import("@flamenode/domain/video");
+  const fixture = members => ({ members, chaptersByIndex: new Map() });
+  const members = Array.from({ length: 100 }, (_, i) => ({
+    name: " Alice " + i + " ",
+    x_user_id: " @ALICE" + i + " ",
+    role: " Editor ",
+    comment: " 日本語 ",
+    chapters: Array.from({ length: 30 }, (_, j) => ({
+      time: " " + j + ":00 ", label: " 章 " + j + " ", note: " 😀 ",
+    })),
+  }));
+  const equivalent = members.map((m, i) => ({
+    name: m.name.trim(), x_user_id: "alice" + i, role: m.role.trim(),
+    comment: m.comment.trim(), chapters: m.chapters.map(c => ({
+      time: c.time.trim(), label: c.label.trim(), note: c.note.trim(),
+    })),
+  }));
+  const base = fixture(members);
+  const same = fixture(equivalent);
+  const check = (other, profileChanged, submissionChanged) => {
+    assert.equal(memberListPayloadChanged(base, other), profileChanged);
+    assert.equal(memberSubmissionPayloadChanged(base, other), submissionChanged);
+    assert.equal(memberChaptersPayloadChanged(base, other), false);
+  };
+  check(same, false, false);
+  equivalent[99].chapters[29].note += "changed";
+  check(same, false, true);
+  equivalent[99].chapters[29].note = members[99].chapters[29].note.trim();
+  equivalent[99].role = "different";
+  check(same, true, true);
+  equivalent[99].role = members[99].role.trim();
+  check(fixture([...equivalent].reverse()), true, true);
+  check(fixture(equivalent.slice(0, 99)), true, true);
+  check(same, false, false);
+
+  const empty = { ...members[0], chapters: [] };
+  const omitted = { ...empty, chapters: undefined };
+  assert.equal(memberSubmissionPayloadChanged(fixture([empty]), fixture([omitted])), false);
+  assert.equal(memberSubmissionPayloadChanged(fixture([empty]), fixture([{ ...empty, chapters: null }])), false);
+  // Legacy null X identity is normalized by the historical fallback.
+  assert.equal(memberListPayloadChanged(fixture([{ ...empty, x_user_id: null }]),
+    fixture([{ ...empty, x_user_id: "" }])), false);
+  // Malformed later fields must not be hidden by an earlier mismatch.
+  const malformed = fixture([{ ...members[0], name: "changed", comment: null }]);
+  assert.throws(() => memberListPayloadChanged(fixture([members[0]]), malformed), TypeError);
+  assert.throws(() => memberSubmissionPayloadChanged(fixture([members[0]]), malformed), TypeError);
+});

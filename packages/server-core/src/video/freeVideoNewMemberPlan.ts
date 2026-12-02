@@ -146,19 +146,26 @@ export async function buildFreeVideoNewMemberPlan(
     }
     return { statements: [], expectedChanges: [], audits: [] };
   }
+  // Capture the exact validated scalar rows before the asynchronous identity
+  // lookup. Never re-read mutable member/chapter DTOs after the await.
+  const captured: Array<{
+    xid: string; name: string; role: string; comment: string;
+    chapters: Array<{ time_seconds: number; label: string; note: string }>;
+  }> = [];
   const candidates = new Set<string>();
   for (const [index, member] of members.entries()) {
-    const xid = normalizeXId(member.x_user_id);
-    if (!member.name?.trim() && !xid) {
+    const { name, x_user_id, role, comment } = member;
+    const xid = normalizeXId(x_user_id);
+    if (!name?.trim() && !xid) {
       throw new Error("free_video_new_member_empty");
     }
-    if (member.x_user_id && !isCanonicalXId(xid)) {
+    if (x_user_id && !isCanonicalXId(xid)) {
       throw new Error("free_video_new_member_xid_invalid");
     }
-    if (!Number.isInteger(index) || typeof member.role !== "string" ||
-        typeof member.comment !== "string" || typeof member.name !== "string" ||
-        member.name.length > 80 || member.role.length > 80 ||
-        member.comment.length > 500) {
+    if (!Number.isInteger(index) || typeof role !== "string" ||
+        typeof comment !== "string" || typeof name !== "string" ||
+        name.length > 80 || role.length > 80 ||
+        comment.length > 500) {
       throw new Error("free_video_new_member_fields_invalid");
     }
     if (xid) candidates.add(xid);
@@ -172,14 +179,18 @@ export async function buildFreeVideoNewMemberPlan(
     if (chapters.length > 0 && !xid) {
       throw new Error("free_video_new_member_chapter_xid_required");
     }
+    const capturedChapters: (typeof captured)[number]["chapters"] = [];
     for (const chapter of chapters) {
-      if (!Number.isFinite(chapter.time_seconds) ||
-          !Number.isSafeInteger(chapter.time_seconds) || chapter.time_seconds < 0 ||
-          !chapter.label?.trim() || chapter.label.length > 120 ||
-          typeof chapter.note !== "string" || chapter.note.length > 1000) {
+      const { time_seconds, label, note } = chapter;
+      if (!Number.isFinite(time_seconds) ||
+          !Number.isSafeInteger(time_seconds) || time_seconds < 0 ||
+          !label?.trim() || label.length > 120 ||
+          typeof note !== "string" || note.length > 1000) {
         throw new Error("free_video_new_member_chapter_invalid");
       }
+      capturedChapters.push({ time_seconds, label, note });
     }
+    captured.push({ xid, name, role, comment, chapters: capturedChapters });
   }
   for (const key of submission.chaptersByIndex.keys()) {
     if (!Number.isSafeInteger(key) || key < 0 || key >= members.length) {
@@ -198,8 +209,8 @@ export async function buildFreeVideoNewMemberPlan(
   }> = [];
   const rows: VideoMemberSnapshotRow[] = [];
   const identities: Array<{ candidate: string; canonical: string; allowAbsent: boolean }> = [];
-  for (const [index, member] of members.entries()) {
-    const original = normalizeXId(member.x_user_id);
+  for (const [index, member] of captured.entries()) {
+    const original = member.xid;
     const resolved = original ? canonical.get(original) : undefined;
     if (original && (!resolved || !["not_found", "resolved_alias", "resolved_canonical"].includes(resolved.reason))) {
       throw new Error("free_video_new_member_identity_unresolvable");
@@ -239,7 +250,7 @@ export async function buildFreeVideoNewMemberPlan(
 
   const chapters: (typeof videoChapters.$inferSelect)[] = [];
   for (const [index, member] of rows.entries()) {
-    const parts = submission.chaptersByIndex.get(index) ?? [];
+    const parts = captured[index]!.chapters;
     for (const [chapterIndex, chapter] of parts.entries()) {
       chapters.push({
         id: `${member.id}:member:${chapterIndex}`,

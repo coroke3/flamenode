@@ -162,6 +162,57 @@ test("MIG-0651 new members: canonical X alias, pending placeholder, public membe
   } finally { sqlite.close(); }
 });
 
+test("MIG-0651 new members: asynchronous lookup cannot replace validated member/chapter rows", async () => {
+  for (const linked of [false, true]) {
+    const sqlite = createSqlite();
+    try {
+      if (linked) insert(sqlite, "x_users", { id: "original", x_name: "Original", approval_status: "approved" });
+      const submission = parsedMemberSubmission([{
+        name: "Original", x_user_id: linked ? "original" : "", role: "Video", comment: "original comment",
+        chapters: linked ? [{ time: "00:12", label: "Original chapter", note: "original note" }] : [],
+      }]);
+      const stats = { reads: 0 };
+      const pending = buildFreeVideoNewMemberPlan(dbFor(sqlite, stats), args(submission));
+      // The synchronous preflight has validated the original DTO. The
+      // resolver awaits D1 for linked members and yields even for no IDs.
+      const member = submission.members[0];
+      member.name = "x".repeat(81);
+      member.role = "changed";
+      member.comment = "changed";
+      member.x_user_id = "unvalidated";
+      const parts = submission.chaptersByIndex.get(0) ?? [];
+      if (parts[0]) {
+        parts[0].time_seconds = -1;
+        parts[0].label = "x".repeat(121);
+        parts[0].note = "changed";
+      }
+      parts.push({ time_seconds: 99, label: "Injected", note: "", order_index: 1 });
+      submission.chaptersByIndex.set(0, parts);
+      submission.members.push({ name: "Injected", x_user_id: "", role: "", comment: "", chapters: [] });
+      submission.chaptersByIndex.set(1, []);
+      const plan = await pending;
+      assert.equal(stats.reads, linked ? 1 : 0);
+      assert.deepEqual(plan.expectedChanges, linked ? [null, 1, 1] : [1]);
+      const audit = plan.audits.find(row => row.table_name === "video_members_set");
+      assert.equal(audit.after.rows.length, 1);
+      assert.equal(audit.after.rows[0].name, "Original");
+      assert.equal(audit.after.rows[0].role, "Video");
+      assert.equal(audit.after.rows[0].comment, "original comment");
+      assert.equal(audit.after.rows[0].x_user_id, linked ? "original" : null);
+      executePrepared(sqlite, plan);
+      const rows = sqlite.prepare("SELECT name,role,comment,x_user_id FROM video_members").all();
+      assert.deepEqual(rows.map(row => ({ ...row })), [{
+        name: "Original", role: "Video", comment: "original comment", x_user_id: linked ? "original" : null,
+      }]);
+      const chapters = sqlite.prepare("SELECT chapter_time,chapter_label,note,x_user_id FROM video_chapters").all();
+      assert.deepEqual(chapters.map(row => ({ ...row })), linked ? [{
+        chapter_time: 12, chapter_label: "Original chapter", note: "original note", x_user_id: "original",
+      }] : []);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM x_users").get().n, linked ? 1 : 0);
+    } finally { sqlite.close(); }
+  }
+});
+
 test("MIG-0651 new members: rejected alias and duplicate canonical IDs fail before any mutation", async () => {
   const sqlite = createSqlite();
   try {

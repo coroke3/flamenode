@@ -34,6 +34,44 @@ function memberComparableSnapshot(members: MemberInput[]): string {
   );
 }
 
+/** Fast path for unchanged, ordinary scalar member payloads. A mismatch or
+ * noncanonical row uses the historical snapshots, preserving their behavior
+ * on legacy values and keeping member-list and raw chapter comparisons separate. */
+function sameTrimmedString(a: unknown, b: unknown): boolean {
+  return typeof a === "string" && typeof b === "string" && a.trim() === b.trim();
+}
+
+function sameMemberPayload(
+  left: MemberInput[],
+  right: MemberInput[],
+  includeChapters: boolean,
+): boolean {
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    const a = left[i];
+    const b = right[i];
+    if (!a || !b ||
+        !sameTrimmedString(a.name, b.name) ||
+        typeof a.x_user_id !== "string" || typeof b.x_user_id !== "string" ||
+        normalizeXId(a.x_user_id) !== normalizeXId(b.x_user_id) ||
+        !sameTrimmedString(a.role, b.role) ||
+        !sameTrimmedString(a.comment, b.comment)) return false;
+    if (!includeChapters) continue;
+    const ac = a.chapters ?? [];
+    const bc = b.chapters ?? [];
+    if (!Array.isArray(ac) || !Array.isArray(bc) || ac.length !== bc.length) return false;
+    for (let j = 0; j < ac.length; j++) {
+      const x = ac[j];
+      const y = bc[j];
+      if (!x || !y ||
+          !sameTrimmedString(x.time, y.time) ||
+          !sameTrimmedString(x.label, y.label) ||
+          !sameTrimmedString(x.note, y.note)) return false;
+    }
+  }
+  return true;
+}
+
 function chaptersByIndexSnapshot(chaptersByIndex: Map<number, ParsedMemberChapter[]>): string {
   const rows: Array<{ index: number; chapters: ParsedMemberChapter[] }> = [];
   for (const [index, chapters] of chaptersByIndex.entries()) {
@@ -93,6 +131,7 @@ export function memberListPayloadChanged(
   baseline: MemberSubmissionBaseline,
   submitted: MemberSubmissionBaseline,
 ): boolean {
+  if (sameMemberPayload(baseline.members, submitted.members, false)) return false;
   return (
     memberListComparableSnapshot(baseline.members) !==
     memberListComparableSnapshot(submitted.members)
@@ -104,8 +143,8 @@ export function memberSubmissionPayloadChanged(
   submitted: MemberSubmissionBaseline,
 ): boolean {
   return (
-    memberComparableSnapshot(baseline.members) !==
-      memberComparableSnapshot(submitted.members) ||
+    (!sameMemberPayload(baseline.members, submitted.members, true) &&
+      memberComparableSnapshot(baseline.members) !== memberComparableSnapshot(submitted.members)) ||
     chapterMapsChanged(baseline.chaptersByIndex, submitted.chaptersByIndex)
   );
 }
