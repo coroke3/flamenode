@@ -1284,3 +1284,70 @@ test("MIG-0652 U04 SQLite T34: repeat archive keeps R2 fence stable while each D
     globalThis.caches = oldCaches;
   }
 });
+
+test("MIG-0652 U04: same-revision non-visibility writers invalidate the archive audit before-image", async () => {
+  for (const status of ["public", "private"]) {
+    for (const change of [
+      { column: "title", next: "Concurrent title" },
+      { column: "title", next: "Event before archive\u0000tail" },
+      { column: "explanation", next: "Concurrent explanation" },
+      { column: "explanation", initial: "Prior explanation", next: null },
+      { column: "slot_part_gap_minutes", next: 12 },
+      { column: "parts_json", next: '[{"label":"Concurrent"}]' },
+    ]) {
+      const f = setup({
+        status, r2: status === "public",
+        enforceOrigin: true, enforceSession: true, enforceWriteGuard: true,
+        beforeBatch: (sqlite) => {
+          assert.equal(sqlite.prepare(
+            'UPDATE events SET "' + change.column + '" = ? WHERE id = ?',
+          ).run(change.next, EVENT).changes, 1);
+        },
+      });
+      if (Object.hasOwn(change, "initial")) {
+        f.sqlite.prepare('UPDATE events SET "' + change.column + '" = ? WHERE id = ?')
+          .run(change.initial, EVENT);
+      }
+      const previousCaches = globalThis.caches;
+      const previousError = console.error;
+      const evicted = [];
+      globalThis.caches = { default: { delete: async (url) => { evicted.push(url); return true; } } };
+      console.error = () => {};
+      let response;
+      try { response = await f.request(); } finally {
+        globalThis.caches = previousCaches;
+        console.error = previousError;
+      }
+      const label = status + "/" + change.column;
+      assert.equal(response.status, 500, label);
+      assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+      assert.deepEqual(await response.json(), {
+        ok: false,
+        message: "イベント非公開化に失敗しました。状態を再取得してもう一度お試しください。",
+      }, label);
+      const event = f.sqlite.prepare(
+        'SELECT visibility_status, updated_at, typeof("' + change.column +
+          '") AS value_type, hex(CAST("' + change.column + '" AS BLOB)) AS value_hex FROM events WHERE id = ?',
+      ).get(EVENT);
+      assert.equal(event.visibility_status, status, label);
+      assert.equal(event.updated_at, f.timestamp, label);
+      assert.equal(event.value_type, change.next === null ? "null" :
+        typeof change.next === "number" ? "integer" : "text", label);
+      assert.equal(event.value_hex, change.next === null ? "" :
+        Buffer.from(String(change.next), "utf8").toString("hex").toUpperCase(), label);
+      assert.equal(f.d1.stats.batches, 1, label);
+      assert.equal(f.read("public_visibility_fences").length, 0, label);
+      assert.equal(f.read("audit_logs").length, 0, label);
+      assert.equal(f.read("static_rebuild_queue").length, 0, label);
+      assert.deepEqual(evicted, [], label);
+      if (status === "public") {
+        assert.deepEqual(f.timeline.slice(0, 3), ["r2.get", "r2.put", "r2.get"], label);
+        assert.ok(f.timeline.slice(f.timeline.indexOf("d1.batch") + 1).includes("r2.put"), label);
+        assert.ok(!f.bucket.manifest?.entities.some(row => row.entity_id === EVENT), label);
+      } else {
+        assert.deepEqual(f.timeline, ["d1.batch"], label);
+      }
+      f.sqlite.close();
+    }
+  }
+});

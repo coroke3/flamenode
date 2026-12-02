@@ -7,7 +7,7 @@
  * have independently passed. Parent /api/admin middleware supplies Origin,
  * authenticated session, admin writeGuard and the D1 adapter exactly once.
  */
-import { and, eq } from "drizzle-orm";
+import { and, eq, getTableColumns, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { events } from "@flamenode/db/schema";
 import {
@@ -124,13 +124,18 @@ eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archi
     const mutationStatements = [
       db.update(events)
         .set({ visibility_status: "private", updated_at: now })
-        // The visibility plan (including whether R2 precommit is required)
-        // is derived from the selected status. A same-second status change
-        // must not pass a revision-only CAS and commit a stale fence plan.
+        // Strict audit captures the entire event before/after image, not
+        // only the visibility fields. A writer that does not advance the
+        // revision must not make the audit describe stale untouched columns.
+        // Use one NULL-safe, binary comparison per selected schema column
+        // in this same UPDATE. No additional pre-read or batch statement.
         .where(and(
           eq(events.id, eventId),
-          eq(events.updated_at, before.updated_at),
-          eq(events.visibility_status, before.visibility_status),
+          ...Object.entries(getTableColumns(events))
+            .filter(([key]) => key !== "id")
+            .map(([key, column]) =>
+              sql`${column} COLLATE BINARY IS ${before[key as keyof typeof before]}`,
+            ),
         )),
       ...visibilityTransition.mutationStatements,
       ...queue.statements,
