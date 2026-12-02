@@ -368,42 +368,88 @@ Phase 6 共通契約のとおり。
 
 ### MIG-0606: API CPU benchmark
 - **Model:** small
-- **Readiness:** NEEDS_REFINEMENT — U01 harness は #341 で merge 済み。U02 は依存 task 全部の DONE と静かな host（`work-items/MIG-0606.md`: local の雑音が 7〜8ms の予算と同じ大きさ）の後。lead が測定条件（host、サンプル数、cold の作り方）を確定したら READY_FOR_SMALL_MODEL
+- **Readiness:** NEEDS_REFINEMENT — MIG-0639 U07 の main 統合、STATUS 上の全依存 DONE、Lead による exact-source の計測範囲・証跡再利用可否・checker / command 確認が必要。汎用 `--only` の STOP_PARTIAL を解除せず、正式計測を重複させない。
+- **Depends on:** MIG-0603..MIG-0605, MIG-0626, MIG-0629, MIG-0634..MIG-0648, MIG-0650..MIG-0657, MIG-0659..MIG-0664 / **Decisions:** D-06 DECIDED, D-12 DECIDED, D-13-58 DECIDED, D-14-7 DECIDED, D-15-15 DECIDED, D-16-13 DECIDED, D-17-12 DECIDED
 - **Recipe:** R-BUILD
 - **Runtime:** N
-- **Depends on:** MIG-0603..MIG-0605, MIG-0626, MIG-0629, MIG-0634..MIG-0648, MIG-0650..MIG-0657, MIG-0659..MIG-0664 / **Decisions:** D-06 DECIDED, D-12 DECIDED, D-13-58, D-14-7, D-15-15, D-16-13, D-17-12
-- **Verified against:** `a1b910b4` (2026-10-25)
+- **Verified against:** `623e6b4d1f06d2179753726f03f0a2e5c337eb2f` (2026-12-02)
+
 #### Source snapshot
-- 予算: `ZERO_1102.md` §3 の**最大値**で判定（参照 S2 < 7ms、更新 S3 < 8ms、session S4 は 2ms 以内）。p50/p95/p99 は記録だけ。入力は §5 の4種類を各 50 回以上。
-- 対象: RH-010/011 と RH-013（MIG-0632 が自分で測る。D-13-58）を除く Hono 実装の RH メソッドと、Phase 6 の S3 書き込み（SA）。harness: `scripts/benchmark-api-cpu.mjs`（`buildScenarios()`）。
-- 指定の上限入力: live slots 6000 枠（D-12）、spreadsheet events 50 行（MIG-0605 F-7）、RH-012 の 500 動画 × 100 member（MIG-0631 T17）、like_count drift（D-13-51）、可視性遷移の書き込み（D-13-43）、SA-010 dry run（D-13-54）。
+- `ZERO_1102.md:30-38` — S2 `<7ms`, S3 `<8ms`, S4 `<=2ms`; judge warm CPU by maximum plus profiler resolution, not p95.
+- `package.json:30-31,128` — Node engine `>=22 <23`; Wrangler is pinned to `4.118.0`.
+- `scripts/benchmark-api-cpu.mjs` (CLI `parseArgs`) — default mode is `wrangler`, default D1 mode is `replay`, and the CLI supports `--samples`, `--cold-samples`, `--warmup`, `--sampling-us`, `--only`, `--skip-cold`, and `--out`.
+- `API_CPU_BENCHMARK.md` sections 2, 4, 8 — four input kinds, 50 samples, 10 warmups, cold-isolate semantics, and historical Windows noise. The historical BASELINE maxima 7.2ms / 12.5ms are not U02 acceptance evidence.
+- `MIG-0639` PR #456 branch `scripts/benchmark-api-cpu.mjs:266-267,601-617,4121-4147,4664-4688` — defines the warm-only BASELINE-first gate, strict 4ms upper bound, early stop before route/cold work, and separate cold maximum. This implementation is not on `main` at the verified snapshot; U02 must wait for that dependency to merge.
+- `docs/migration/work-items/MIG-0639.md:3-15` — confirms the Linux quiet-host preflight and that a skipped optional benchmark is not CPU acceptance.
+- Section 7 of `API_CPU_BENCHMARK.md` inventories 31 RH methods, including RH-013. RH-010/011 are excluded; RH-013 is measured by its owning task, leaving 30 RH methods for U02. The historical SA-004..008 and S4 rows are separate, and BASELINE is mandatory. Do not interpret this RH count as the complete Phase 6 S3 campaign: preserve the prior Work Order's Phase 6 S3 write coverage and upper-bound fixtures (D-12, MIG-0631 T17, F-7 spreadsheet events, D-13-51 like-count drift, D-13-43 visibility writes and D-13-54 SA-010 dry run) unless an explicit disposition assigns qualifying evidence to another owner. SA-085's separately authorized non-production Workerd / D1 acceptance remains distinct.
+- At #456 exact HEAD `e8fff58f82e7121d5896276adc88da7a2a8732b9`, RH-002/004/005/006/008 are absent from the mounted scenario inventory and `buildPendingScenarios()` is empty. The unfiltered default currently has 155 scenarios and does not enable every opt-in variant. `enforceCpuMeasurementEnvironment()` explicitly returns STOP_PARTIAL for any `--only` selection (L714–740); `selectBenchmarkScenarios()` retains BASELINE (L4593–4604). After all dependencies are DONE, map every RH/SA/variant obligation to its exact scenario ID, method/path and fixture, or qualifying separately owned evidence. Approve the exact complete measurement inventory and expected dry-run ID set/count at the final merged source. `--only` is suitable for mapping diagnostics, not formal CPU acceptance. Do not weaken STOP_PARTIAL.
+
 #### Owned paths
-- 変更: `scripts/benchmark-api-cpu.mjs`, `scripts/benchmark-api-cpu.test.mjs`, `docs/migration/cloudflare/API_CPU_BENCHMARK.md`, `docs/migration/work-items/MIG-0606.md`
-- 触らない: `apps/api/src/**`（遅いエンドポイントは担当MIGへ差し戻す）
+- `scripts/benchmark-api-cpu.mjs` — bounded local Workerd benchmark runner and scenario inventory.
+- `scripts/benchmark-api-cpu.test.mjs` — scenario, aggregation, baseline-gate, and verdict tests.
+- `docs/migration/cloudflare/API_CPU_BENCHMARK.md` — method, host conditions, noise gate, and per-method evidence.
+- `docs/migration/work-items/MIG-0606.md` — task checkpoint and evidence.
+- `docs/migration/API_MATRIX.md` — only CPU-measurement evidence cells for the explicitly selected RH/SA rows, after the corresponding owner/Lead handoff; do not edit contract, ownership or unrelated rows. Reconcile shared ledger changes serially at integration.
+
 #### Micro-units
-- **U01 harness**: DONE（#341）。
-- **U02 run**: MIG-0639（D-14-7）が main にある endpoint と D-12 / MIG-0631 T17 の上限入力を測った後の残り。`buildScenarios()` に残りのメソッドを足し、全件を MIG-0639 と同じ host 条件で測って最終表にする。
+- **U01 — harness:** DONE via merged PR #341. Preserve the existing local Workerd / D1-R2 replay harness.
+- **U02 — complete Lead-approved evidence reconciliation / campaign:** BLOCKED until every dependency above is DONE and MIG-0639 U07's BASELINE-first implementation is on `main`.
+  0. On the merged exact source, resolve the required inventory and variants as described above. First assess the existing MIG-0639 full-campaign artifacts; reuse qualifying rows instead of repeating measurements only with Lead-recorded source equivalence (runner, routes, fixtures, runtime and dependencies), timing/acceptance disposition and complete required coverage. A pre-merge or incomplete-dependency receipt is not automatically eligible. No qualifying reuse receipt currently exists. If reuse is insufficient, the Lead must approve one full default campaign covering the remaining obligations or a separately implemented named MIG-0606 campaign with exact-set eligibility and tests that preserve generic STOP_PARTIAL. An unfiltered default run is not authorized solely by this document. Do not start a new campaign until that decision and any missing coverage are resolved.
+  1. Run on a quiet Linux x86_64 host. Record `uname -a`, `lscpu`, `node --version`, `npx wrangler --version`, and `git rev-parse HEAD`. Stop concurrent CPU-heavy work. Use Node 22.x and Wrangler 4.118.0.
+  2. For a separately approved new campaign, run `wrangler` mode with D1 replay using the approved full or named plan. The runner must measure warm BASELINE first. `baselineUpperBoundMs` is the warm-only BASELINE maximum plus profiler resolution and must be strictly `<4ms`. Require valid warmup evidence and at least 50 valid samples for each warm kind before any route/cold result is accepted.
+  3. Only after BASELINE passes may the runner measure the selected routes and 50 cold-isolate reloads per scenario. Keep `coldMax` separate from the warm noise floor and budget verdict.
+  4. **期待:** verify the JSON receipt (not shell exit alone): `quietBaseline=true`, `baselineUpperBoundMs<4`, `measurementEnvironmentEligible=true`, `selectedPlanComplete=true`, `reportProvenanceChecksPassed=true`, `cleanupFailed=false`, exact approved ID set and fixture mapping, no invalid warmup/sample evidence or STOP verdicts, no unexpected status, 50 valid warm samples per required warm kind and 50 independently verified first-isolate cold samples per scenario. Retain raw CPU observations and recomputable distributions; do not accept an aggregate-only receipt. Record explicit NOT_MEASURED reasons and keep U02 blocked for missing required evidence. Budget FAIL/INCONCLUSIVE are not PASS.
+  5. **STOP:** if BASELINE evidence is invalid/unavailable or `baselineUpperBoundMs>=4`, stop before route and cold work. Mark remaining scenarios `NOT_MEASURED`; do not repeat noisy runs and cherry-pick the lowest maximum.
+
+```bash
+node --test scripts/benchmark-api-cpu.test.mjs
+node scripts/benchmark-api-cpu.mjs --dry-run
+# Optional scope mapping only (no measurement, no formal acceptance):
+# node scripts/benchmark-api-cpu.mjs --dry-run --only "$MIG0606_SCENARIOS"
+```
+
 #### Test cases
-| ID | 入力/操作 | 期待 |
-| --- | --- | --- |
-| T01 | 対象の全メソッド | 全件の測定値がある |
-| T02 | 予算超過のメソッド | 担当MIGと理由が記録されている |
+- T01: use dry-run to verify exact approved campaign IDs/count including BASELINE and map every RH/SA/variant requirement to its fixture or separate qualified receipt. Generic `--only` remains diagnostic-only; no subset receipt or default dry-run alone certifies acceptance. Missing obligations/fixtures block execution. A named campaign, if chosen, needs its own exact-set eligibility and regression proving generic STOP_PARTIAL is unchanged.
+- T02: warm-only BASELINE evidence is complete and `baselineUpperBoundMs<4`; invalid evidence or `>=4ms` stops before route/cold work.
+- T03: each warm kind has 10 discarded warmups and at least 50 valid measured samples; expected HTTP statuses match.
+- T04: cold evidence contains 50 isolate reloads per scenario; first-isolate request evidence is explicit; cold maximum is separate.
+- T05: over-budget methods are reported with their owning MIG and reason; no endpoint implementation is changed in this task.
+- T06: reuse is rejected when the source, runtime, dependency completion/timing disposition, coverage or raw receipt is unproven; report JSON is independently checked, including STOP and cold evidence. No duplicate eligible campaign for an already covered obligation.
+
 #### Commands
 ```bash
 node --test scripts/benchmark-api-cpu.test.mjs
 node scripts/benchmark-api-cpu.mjs --dry-run
+# Optional scope mapping only (no measurement, no formal acceptance):
+# node scripts/benchmark-api-cpu.mjs --dry-run --only "$MIG0606_SCENARIOS"
+npm run check:migration-work-items
 npm run check:project-docs
+MIGRATION_FILE_BASE_SHA=$(git rev-parse origin/main) node scripts/check-migration-file-progress.mjs
+node scripts/check-migration-docs.mjs
 ```
+
 #### Ledger updates
-`API_CPU_BENCHMARK.md` に値。`API_MATRIX.md` の各メソッドに測定値。
+- `API_CPU_BENCHMARK.md`: attach the full versioned JSON report with raw per-observation CPU values, validity/status, cold identity, host/runtime metadata, BASELINE warm maximum, profiler resolution, upper bound, warm per-method p50/p95/p99/max, cold maximum, D1 statement counts, response bytes and every `NOT_MEASURED` reason. Record the exact approved source/plan, coverage crosswalk and reuse disposition; do not duplicate another owner's report.
+- `API_MATRIX.md`: update per-method maximum and owner MIG only from a qualifying run; do not turn inconclusive or unmeasured rows into PASS.
+- Keep the MIG-0606 STATUS row BLOCKED and its file-migration row IN_PROGRESS until all dependencies and acceptance checks are complete.
+
 #### DONE checklist
-- [ ] 対象メソッドの測定値（max を含む）と条件が記録され、max が予算未満か、超過の担当MIGが記録されている
-- [ ] 測定値を本番値と書いていない
+- Every dependency listed above is DONE and MIG-0639 U07's BASELINE-first gate is present on `main`; the Lead-approved exact scenario/fixture mapping, full or named-plan dry-run inventory/count, reuse disposition and raw JSON receipts are complete.
+- Linux x86_64 host, Node 22.x, Wrangler 4.118.0, CPU model, kernel, and exact commit are recorded.
+- Warm BASELINE upper bound is strictly `<4ms`; warmup and sample evidence is valid; each warm kind has 50 measured samples; each cold scenario has 50 reloads with first-isolate evidence.
+- Warm maximum plus profiler resolution is judged against S2 `<7ms`, S3 `<8ms`, and S4 `<=2ms`; every over-budget method has an owner MIG and reason.
+- All required tests and migration-document checkers pass on the exact source snapshot.
+- No remote D1, production Cache API, Worker deployment, route, secret, or production data operation was performed.
+
 #### STOP
-- 予算超過を直すためにエンドポイントを書き換え始めたら止める（担当MIGへ）。
-- `--remote`、deploy、Cloudflare account の操作が必要になったら止める。
+- Any dependency is not DONE, MIG-0639 U07's BASELINE-first implementation is not on `main`, or required scenario/fixture ownership, exact inventory, receipt-reuse decision or formal eligibility contract is unresolved. No new measurement command is authorized by this work-order draft; the Lead supplies the exact approved command after resolving those gates.
+- Host is not Linux x86_64, provenance is incomplete, warmup/sample evidence is invalid, or BASELINE upper bound is unavailable or `>=4ms`.
+- Any expected status differs, any required scenario is missing, provenance/cleanup fails, a STOP verdict occurs, raw observations are unavailable, or cold first-isolate evidence is missing. A zero exit code is not acceptance.
+- The run would require `--mode inproc`, `--d1 sim`, remote D1/Cache, a deployed Worker, secrets, route changes, or production access.
+- SA-085 official Workerd CPU / whole-request D1 read-count acceptance is requested; that remains a separate task and approval gate.
+
 #### Rollback
-PRをrevert。
+- Revert this documentation-only Work Order refinement. It changes no runtime code, database, route, secret, deployment, or production resource.
 
 ### MIG-0609: 残る背景処理の CPU を測る（D-09）
 - **Model:** lead
