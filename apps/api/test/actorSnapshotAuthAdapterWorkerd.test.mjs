@@ -235,7 +235,8 @@ test("U04AR/U04AS/U04AT/U04AU: actual Auth.js adapter, Discord-link and Hono Act
     const expiryLabels = ["null","expired integer","future integer","empty BLOB","zero byte","one byte","255 byte",
       "ASCII decimal","ASCII exponent","ASCII Infinity","ASCII future","ASCII radix","malformed bytes","large numeric bytes","large zero BLOB",
       "NUL future prefix","NUL expired prefix","NUL Infinity prefix","NUL empty prefix","NUL trailing future",
-      "NUL large future prefix","NUL large first","NUL large padding prefix","NUL boundary 8192","NUL boundary 8193"];
+      "NUL large future prefix","NUL large first","NUL large padding prefix","NUL boundary 8192","NUL boundary 8193",
+      "NUL late future","NUL late invalid","NUL late radix","NUL late overflow","NUL late signed zero"];
     const expiry = body.costGuardExpiryBlob;
     assert.deepEqual(expiry.map(row=>row.label),expiryLabels);
     for (const row of expiry) {
@@ -267,20 +268,27 @@ test("U04AR/U04AS/U04AT/U04AU: actual Auth.js adapter, Discord-link and Hono Act
         const decoded=row.observations[0].decoded;
         const prefixSizes={"NUL future prefix":10,"NUL expired prefix":10,"NUL Infinity prefix":8,
           "NUL empty prefix":0,"NUL trailing future":10,"NUL large future prefix":10,
-          "NUL large first":0,"NUL large padding prefix":8204,"NUL boundary 8192":8191,"NUL boundary 8193":8192};
+          "NUL large first":0,"NUL large padding prefix":8204,"NUL boundary 8192":8191,"NUL boundary 8193":8192,
+          "NUL late future":8202,"NUL late invalid":8194,"NUL late radix":8196,
+          "NUL late overflow":8194,"NUL late signed zero":8195};
         const full=decoded.containsNul===true;
         assert.deepEqual(decoded,full
           ? {kind:"string",size:row.bytes,marker:false,containsNul:true}
           : {kind:"string",size:prefixSizes[row.label],marker:false},row.label);
         const prefixSize=prefixSizes[row.label];
-        const compactSize=row.bytes>8192 && prefixSize<8192 ? prefixSize+1 : row.bytes;
+        const lateCompactSizes={"NUL large padding prefix":10,"NUL boundary 8193":2,
+          "NUL late future":10,"NUL late invalid":1,"NUL late radix":4,
+          "NUL late overflow":8,"NUL late signed zero":2};
+        const compactPrefixSize=lateCompactSizes[row.label]??prefixSize;
+        const compactSize=row.bytes>8192 ? compactPrefixSize+1 : row.bytes;
+        assert.ok(compactSize<=8192,row.label);
         for (const obs of row.observations.slice(1)) {
           assert.deepEqual(obs.decoded,full
             ? {kind:"string",size:compactSize,marker:false,containsNul:true}
-            : {kind:"string",size:prefixSize,marker:false},row.label);
+            : {kind:"string",size:compactPrefixSize,marker:row.label==="NUL late invalid"},row.label);
         }
         const prefixAllows=["NUL future prefix","NUL Infinity prefix","NUL trailing future",
-          "NUL large future prefix","NUL large padding prefix"].includes(row.label);
+          "NUL large future prefix","NUL large padding prefix","NUL late future","NUL late overflow"].includes(row.label);
         assert.deepEqual(row.observations[0].decisions[4],
           ["maintenance match @epoch", !full&&prefixAllows?null:"maintenance_mode"],row.label);
       }

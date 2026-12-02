@@ -99,8 +99,11 @@ END`;
 // For oversized TEXT with an early raw NUL, preserve the exact byte prefix
 // including that NUL; later bytes cannot affect Number on a full decoder (NaN)
 // or a prefix-only decoder. Do not drop the NUL itself or change the prefix.
-// A first NUL beyond the 8192-byte budget still uses the original receipt.
-// This is not a complete legacy-row or provider/CPU bound.
+// For a late NUL, compact its NUL-free prefix using the same exact Number
+// grammar, reserving one byte for the NUL. Full decoders still yield NaN;
+// prefix-only decoders retain their original binary64 comparison (including
+// signed zero). This bounds the raw expiry receipt, not provider wire bytes,
+// the complete legacy row, or SQL/Workerd CPU.
 export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
   WHEN typeof(s."cost_guard_exception_until") = 'blob'
     AND length(s."cost_guard_exception_until") > 1 THEN '!'
@@ -111,14 +114,22 @@ export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
     instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00')) AS TEXT)
   WHEN typeof(s."cost_guard_exception_until") = 'text'
     AND length(CAST(s."cost_guard_exception_until" AS BLOB)) > 8192
-    AND instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00') = 0
-  THEN CASE
-    WHEN s."cost_guard_exception_until" GLOB '*[GHJKLMNPQRSTUVWYZghjklmpqrsuvwz_:@!?;,/(){}=]*'
-      OR s."cost_guard_exception_until" GLOB '*[xXoO]*[xXoO]*'
+  THEN (
+    WITH expiry_input(raw, nul, budget) AS MATERIALIZED (
+      SELECT CASE WHEN instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00') = 0
+        THEN s."cost_guard_exception_until"
+        ELSE CAST(substr(CAST(s."cost_guard_exception_until" AS BLOB), 1,
+          instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00')-1) AS TEXT) END,
+        instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00'),
+        CASE WHEN instr(CAST(s."cost_guard_exception_until" AS BLOB), X'00') = 0 THEN 8192 ELSE 8191 END
+    ), compacted(receipt, nul) AS MATERIALIZED (
+      SELECT CASE
+    WHEN raw GLOB '*[GHJKLMNPQRSTUVWYZghjklmpqrsuvwz_:@!?;,/(){}=]*'
+      OR raw GLOB '*[xXoO]*[xXoO]*'
     THEN '!'
     ELSE (
       WITH trimmed(v) AS MATERIALIZED (
-        SELECT trim(s."cost_guard_exception_until", char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279))
+        SELECT trim(raw, char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279))
       ), radix(v, prefix, digits) AS MATERIALIZED (
         SELECT v, lower(substr(v,1,2)), substr(v,3) FROM trimmed
       )
@@ -155,7 +166,7 @@ export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
             AND mantissa NOT GLOB '*[^0-9.]*'
             AND mantissa NOT GLOB '*.*.*'
             AND (digits IS NULL OR (length(digits)>0 AND digits NOT GLOB '*[^0-9]*'))
-            THEN CASE WHEN length(v) <= 8192 THEN v ELSE (
+            THEN CASE WHEN length(v) <= budget THEN v ELSE (
               WITH decimal_fields(whole, fraction, exponent_sign, exponent_value) AS MATERIALIZED (
                 SELECT ltrim(CASE WHEN instr(mantissa,'.')=0 THEN mantissa
                   ELSE substr(mantissa,1,instr(mantissa,'.')-1) END,'0'),
@@ -168,7 +179,7 @@ export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
                 + max(1,length(whole))
                 + CASE WHEN fraction='' THEN 0 ELSE 1+length(fraction) END
                 + CASE WHEN (whole='' AND fraction='') OR exponent_value IS NULL OR exponent_value=''
-                  THEN 0 ELSE 1+length(exponent_sign)+length(exponent_value) END <= 8192
+                  THEN 0 ELSE 1+length(exponent_sign)+length(exponent_value) END <= budget
               THEN CASE WHEN substr(v,1,1)='-' THEN '-' ELSE '' END ||
                 CASE WHEN whole='' THEN '0' ELSE whole END ||
                 CASE WHEN fraction='' THEN '' ELSE '.' || fraction END ||
@@ -199,7 +210,10 @@ export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
             ) END ELSE '!' END FROM exponent_digits
         ) END FROM radix
     )
-  END
+      END, nul FROM expiry_input
+    )
+    SELECT receipt || CASE WHEN nul > 0 THEN char(0) ELSE '' END FROM compacted
+  )
   ELSE s."cost_guard_exception_until"
 END`;
 

@@ -532,6 +532,11 @@ async function probeCostGuardExpiryBlob(db) {
     ["NUL large padding prefix", "CAST('1760000001' || replace(hex(zeroblob(4097)),'0',' ') || char(0) || 'x' AS TEXT)", "text", 8206],
     ["NUL boundary 8192", "CAST(replace(hex(zeroblob(4095)),'0',' ') || '1' || char(0) || 'x' AS TEXT)", "text", 8193],
     ["NUL boundary 8193", "CAST(replace(hex(zeroblob(4095)),'0',' ') || '01' || char(0) || 'x' AS TEXT)", "text", 8194],
+    ["NUL late future", "CAST(hex(zeroblob(4096)) || '1760000001' || char(0) || 'x' AS TEXT)", "text", 8204],
+    ["NUL late invalid", "CAST(replace(hex(zeroblob(4097)),'0','x') || char(0) || 'x' AS TEXT)", "text", 8196],
+    ["NUL late radix", "CAST('0x' || hex(zeroblob(4096)) || 'ff' || char(0) || 'x' AS TEXT)", "text", 8198],
+    ["NUL late overflow", "CAST(replace(hex(zeroblob(4097)),'0','9') || char(0) || 'x' AS TEXT)", "text", 8196],
+    ["NUL late signed zero", "CAST('-' || hex(zeroblob(4097)) || char(0) || 'x' AS TEXT)", "text", 8197],
   ];
   // Evaluate all of these decision contexts using each actually returned expiry
   // value; the contexts themselves are synthetic evaluator inputs, not extra

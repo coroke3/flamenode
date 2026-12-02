@@ -516,7 +516,10 @@ test("MIG-0689: long expiry text outside the numeric grammar is compacted withou
       assert.equal(result.compact, longDecimals.get(raw.trim()));
       assert.ok(Object.is(Number(result.compact), Number(result.legacy)));
     }
-    if (typeof raw === "string" && raw.includes("\0")) assert.equal(result.compact, result.legacy);
+    if (typeof raw === "string" && raw.includes("\0")) {
+      assert.ok(Object.is(Number(result.compact), Number(result.legacy)));
+      assert.ok(Buffer.byteLength(result.compact) <= 8192);
+    }
     for (const threshold of [-Infinity, -Number.MAX_VALUE, -1, 0, now, Number.MAX_VALUE, Infinity]) {
       assert.equal(result.compact > threshold, result.legacy > threshold);
     }
@@ -528,15 +531,30 @@ test("MIG-0689: long expiry text outside the numeric grammar is compacted withou
     ') AS BLOB)) AS compact_hex, s.cost_guard_exception_until AS legacy, ' +
     COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL + ' AS compact FROM (SELECT CAST(? AS TEXT) AS cost_guard_exception_until) s');
   for (const prefix of ["", "1760000001", "Infinity", "0xff", "-0",
-    " ".repeat(8190) + "1", " ".repeat(8191) + "1"]) {
+    " ".repeat(8190) + "1", " ".repeat(8191) + "1",
+    " ".repeat(8192) + "1760000001", "0".repeat(8192) + "1760000001",
+    "0x" + "0".repeat(8192) + "ff", "9".repeat(8194), "-0".padEnd(8195, "0"),
+    "1" + "2".repeat(8192) + "e-8192", "x".repeat(8194), ...midpointInputs,
+    Buffer.concat([Buffer.alloc(9000, 32), Buffer.from("f09f92", "hex")])]) {
     for (const suffix of ["", "9".repeat(8193)]) {
-      const raw = Buffer.from(prefix + "\0" + suffix);
+      const prefixBytes = Buffer.from(prefix);
+      const raw = Buffer.concat([prefixBytes, Buffer.from([0]), Buffer.from(suffix)]);
       const result = nulQuery.get(raw);
-      const expected = raw.length > 8192 && Buffer.byteLength(prefix) < 8192
-        ? Buffer.from(prefix + "\0") : raw;
-      assert.equal(result.compact_hex, expected.toString("hex").toUpperCase());
+      const compact = Buffer.from(result.compact_hex, "hex");
+      assert.ok(compact.includes(0), "preserve NUL for full decoders");
+      assert.ok(compact.length <= 8192, "bounded raw expiry receipt");
+      if (prefixBytes.length < 8192) {
+        const expected = raw.length > 8192
+          ? Buffer.concat([prefixBytes, Buffer.from([0])]) : raw;
+        assert.deepEqual(compact, expected);
+      }
       assert.ok(Object.is(Number(result.compact), Number(result.legacy)));
-      assert.ok(Object.is(Number(expected.toString("utf8")), Number(raw.toString("utf8"))));
+      assert.ok(Object.is(Number(compact.toString("utf8")), Number(raw.toString("utf8"))));
+      assert.ok(Object.is(Number(compact.subarray(0, compact.indexOf(0)).toString("utf8")),
+        Number(prefixBytes.toString("utf8"))), "independent prefix-only decoder");
+      for (const threshold of [-Infinity, -Number.MAX_VALUE, -1, 0, 1, now, Number.MAX_VALUE, Infinity]) {
+        assert.equal(result.compact > threshold, result.legacy > threshold);
+      }
     }
   }
   for (const [raw, expected] of [
