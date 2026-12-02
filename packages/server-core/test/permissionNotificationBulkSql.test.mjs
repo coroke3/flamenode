@@ -76,3 +76,32 @@ test("SA-082..084 outbox SQL fails before mutation on invalid batch sizes", () =
     Array.from({ length: 201 }, (_, i) => notification(String(i), String(i))),
   ), /rows_out_of_range/);
 });
+
+
+test("SA-082..084 sparse or non-object outbox rows cannot become ignored JSON1 entries", () => {
+  const row = notification("n1", "key1");
+  for (const count of [1, 2, 200]) {
+    for (const index of new Set([0, Math.floor(count / 2), count - 1])) {
+      for (const invalid of ["hole", undefined, null, 42, []]) {
+        const rows = Array.from({ length: count }, (_, i) => notification("n" + i, "key" + i));
+        if (invalid === "hole") delete rows[index];
+        else rows[index] = invalid;
+        assert.throws(() => buildPermissionNotificationBulkInsertSql(rows), /notification_bulk_invalid_row/);
+      }
+    }
+  }
+  const inherited = Array(2);
+  inherited[0] = row;
+  const prototype = Object.create(Array.prototype);
+  prototype[1] = notification("n2", "key2");
+  Object.setPrototypeOf(inherited, prototype);
+  assert.throws(() => buildPermissionNotificationBulkInsertSql(inherited), /notification_bulk_invalid_row/);
+  const sqlite = world();
+  try {
+    const dense = [row, notification("n2", "key2")];
+    const compiled = dialect.sqlToQuery(buildPermissionNotificationBulkInsertSql(dense));
+    assert.equal(compiled.params.length, 1);
+    assert.deepEqual(JSON.parse(compiled.params[0]), dense);
+    assert.equal(sqlite.prepare(compiled.sql).run(...compiled.params).changes, 2);
+  } finally { sqlite.close(); }
+});

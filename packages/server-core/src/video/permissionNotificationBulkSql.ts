@@ -3,6 +3,28 @@ import type { notificationOutbox } from "@flamenode/db/schema";
 
 type OutboxRow = typeof notificationOutbox.$inferSelect;
 
+/** Capture a dense, ordered internal vector before callbacks or JSON1 DML.
+ * Array#map skips holes; JSON.stringify later turns them into null rows.
+ * INSERT OR IGNORE would silently suppress those rows under NOT NULL checks.
+ */
+export function snapshotPermissionNotificationRows<T>(rows: readonly T[]): T[] {
+  if (!Array.isArray(rows)) throw new Error("notification_bulk_invalid_row");
+  const snapshot: T[] = [];
+  const length = rows.length;
+  for (let index = 0; index < length; index++) {
+    if (!Object.prototype.hasOwnProperty.call(rows, index)) {
+      throw new Error("notification_bulk_invalid_row");
+    }
+    const row = rows[index];
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      throw new Error("notification_bulk_invalid_row");
+    }
+    snapshot.push(row);
+  }
+  return snapshot;
+}
+
+
 /**
  * SA-082..084 bulk permission notification SQL, shared by CURRENT and Hono.
  * This ONLY constructs an unexecuted prepared SQL statement. The host must
@@ -18,7 +40,7 @@ export function buildPermissionNotificationBulkInsertSql(
   if (rows.length === 0 || rows.length > 200) {
     throw new Error("permission_notification_bulk_rows_out_of_range");
   }
-  const payload = JSON.stringify(rows);
+  const payload = JSON.stringify(snapshotPermissionNotificationRows(rows));
   return sql`
     INSERT OR IGNORE INTO notification_outbox (
       id,

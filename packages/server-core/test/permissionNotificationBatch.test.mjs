@@ -116,3 +116,38 @@ test("SA-084 real shared validator fails closed before writing Hono notification
   assert.deepEqual(plan.expectedChanges, [null]);
   assert.equal(plan.rows[0].recipient_user_id, "user-1");
 });
+
+
+test("SA-084 rejects incomplete notification vectors before payload validation or ID generation", () => {
+  for (const count of [1, 2, 200]) {
+    for (const index of new Set([0, Math.floor(count / 2), count - 1])) {
+      for (const invalid of ["hole", undefined, null, 42, []]) {
+        let validated = 0, generated = 0;
+        const rows = Array.from({ length: count }, (_, i) => input("u" + i, "k" + i));
+        if (invalid === "hole") delete rows[index];
+        else rows[index] = invalid;
+        assert.throws(() => preparePermissionNotificationBulkBatch(rows, () => {
+          validated++;
+          return { ok: true };
+        }, { newId: () => String(++generated) }), /notification_bulk_invalid_row/);
+        assert.equal(validated, 0);
+        assert.equal(generated, 0);
+      }
+    }
+  }
+});
+
+test("SA-084 validator callbacks cannot silently remove a later notification from the captured vector", () => {
+  const rows = [input("u1", "k1"), input("u2", "k2")];
+  let validated = 0, generated = 0;
+  const result = preparePermissionNotificationBulkBatch(rows, () => {
+    if (++validated === 1) delete rows[1];
+    return { ok: true };
+  }, { now: 100, newId: () => String(++generated) });
+  assert.equal(validated, 2);
+  assert.equal(generated, 4);
+  assert.deepEqual(result.rows.map(row => row.recipient_user_id), ["u1", "u2"]);
+  assert.deepEqual(result.expectedChanges, [null]);
+  const compiled = new SQLiteSyncDialect().sqlToQuery(result.statement);
+  assert.deepEqual(JSON.parse(compiled.params[0]), result.rows);
+});

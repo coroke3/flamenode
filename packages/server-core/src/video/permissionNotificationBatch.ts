@@ -1,6 +1,9 @@
 import type { notificationOutbox } from "@flamenode/db/schema";
 import type { SQL } from "drizzle-orm";
-import { buildPermissionNotificationBulkInsertSql } from "./permissionNotificationBulkSql.ts";
+import {
+  buildPermissionNotificationBulkInsertSql,
+  snapshotPermissionNotificationRows,
+} from "./permissionNotificationBulkSql.ts";
 
 export type PermissionKnownRecipientNotificationInput = {
   recipientUserId: string;
@@ -45,7 +48,9 @@ export function preparePermissionNotificationBulkBatch(
   if (inputs.length === 0) return { statement: null, expectedChanges: [], rows: [] };
   if (inputs.length > 200) throw new Error("notification_bulk_batch_limit_exceeded");
 
-  const preparedInputs = inputs.map((input) => {
+  // Reject every missing/malformed element before invoking any validator or ID
+  // generator; keep the original vector stable across payload callbacks.
+  const preparedInputs = snapshotPermissionNotificationRows(inputs).map((input) => {
     // The exact JSON bytes to be written must be what the validator checks.
     // Checking the original object first and serializing it again allows a
     // stateful toJSON()/getter to change its value after validation.
