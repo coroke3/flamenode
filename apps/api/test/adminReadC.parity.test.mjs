@@ -344,6 +344,10 @@ if (runUnderRootTsx(import.meta.url)) {
       "日".repeat(21846),
       "🚀".repeat(16383), // astral boundary is exactly 64 KiB
       "🚀".repeat(16384),
+      // The next 4-byte scalar cannot fit in the final byte of a chunk.
+      "a".repeat(65533) + "😀\ufeff\t\"\\",
+      // A surrogate pair crosses the JSON fragment\u2019s 8192-unit boundary.
+      "a".repeat(8191) + "😀" + "中".repeat(20000) + "\ufeff",
     ];
     for (const id of ids) {
       sqlite.exec("SAVEPOINT member_id_bound");
@@ -398,6 +402,18 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(bindArgs[0], videoId);
         const chunks = bindArgs.slice(1);
         assert.equal(chunks.join(""), expectedJson, "SQLite receives the exact CURRENT decoded-ID JSON");
+        // Independent byte-level oracle: retreat from any UTF-8 continuation
+        // byte at the proposed boundary, then decode the complete byte slice.
+        const encoded = Buffer.from(expectedJson);
+        const expectedChunks = [];
+        for (let offset = 0; offset < encoded.length;) {
+          let end = Math.min(offset + 64 * 1024, encoded.length);
+          while (end < encoded.length && (encoded[end] & 0xc0) === 0x80) end--;
+          assert.ok(end > offset);
+          expectedChunks.push(encoded.subarray(offset, end).toString("utf8"));
+          offset = end;
+        }
+        assert.deepEqual(chunks, expectedChunks, "exact greedy UTF-8 chunk boundaries");
         assert.ok(chunks.every(chunk => Buffer.byteLength(chunk) <= 64 * 1024), "each D1 bind is bounded");
         assert.ok(bindArgs.length <= 100, "video ID plus JSON chunks stay within the S2 bind budget");
         assert.equal(chunks.length === 1, expectedBytes === 64 * 1024, "exact boundary uses one bind; oversized arrays are chunked");
@@ -414,6 +430,12 @@ if (runUnderRootTsx(import.meta.url)) {
           "multibyte code points reserve the maximum three-byte boundary slack");
         assert.ok(routeSource.includes("if (upper[count]! > MAX_MEMBER_ID_JSON_CHUNKS) return exactMemberIdsJsonGroups(ids, idBytes, prefixBytes);"),
           "ambiguous fast-path partitions use the exact bounded fallback");
+        assert.ok(routeSource.includes("const continuationBits = new Uint8Array(Math.ceil(byteCapacity / 8));"),
+          "the exact fallback indexes continuation bytes at one bit per encoded byte");
+        assert.ok(!routeSource.includes("new Uint32Array(weightCount + 1)"),
+          "do not allocate the old per-code-point boundary table");
+        assert.ok(routeSource.includes("MAX_MEMBER_ID_JSON_CHUNK_BYTES - 1);"),
+          "the first chunk reserves the opening bracket");
         assert.ok(routeSource.includes("if (chunks.length !== exactGroupChunkCount(start, end))"),
           "the exact fallback verifies its predicted chunk count after UTF-8 chunking");
         assert.ok(routeSource.includes("if (totalChunks > MAX_MEMBER_ID_JSON_CHUNKS) throw new Error(\"member_ids_too_large\");"),

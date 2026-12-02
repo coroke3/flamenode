@@ -244,7 +244,12 @@ function* jsonStringFragments(value: string): Generator<string, void, unknown> {
   yield '"';
 }
 
+// JSON.stringify has already escaped lone surrogates and control characters.
+// Entire ASCII fragments have identical UTF-8 byte and UTF-16 code-unit lengths.
+const NON_ASCII_JSON_FRAGMENT = /[^\x00-\x7f]/;
+
 function utf8ByteLength(value: string): number {
+  if (!NON_ASCII_JSON_FRAGMENT.test(value)) return value.length;
   let bytes = 0;
   for (let offset = 0; offset < value.length;) {
     const codePoint = value.codePointAt(offset);
@@ -268,25 +273,39 @@ function chunkJsonFragments(fragments: Iterable<string>): string[] {
   const chunks: string[] = [];
   let chunk = "";
   let chunkBytes = 0;
-  const append = (piece: string, bytes: number) => {
-    if (chunkBytes + bytes > MAX_MEMBER_ID_JSON_CHUNK_BYTES) {
-      if (chunk) chunks.push(chunk);
-      chunk = "";
-      chunkBytes = 0;
-    }
-    chunk += piece;
-    chunkBytes += bytes;
+  const flush = () => {
+    if (chunk) chunks.push(chunk);
+    chunk = "";
+    chunkBytes = 0;
   };
 
   for (const fragment of fragments) {
+    if (!NON_ASCII_JSON_FRAGMENT.test(fragment)) {
+      // ASCII can be copied in runs: byte length equals code-unit length.
+      for (let offset = 0; offset < fragment.length;) {
+        if (chunkBytes === MAX_MEMBER_ID_JSON_CHUNK_BYTES) flush();
+        const end = Math.min(fragment.length, offset + MAX_MEMBER_ID_JSON_CHUNK_BYTES - chunkBytes);
+        chunk += fragment.slice(offset, end);
+        chunkBytes += end - offset;
+        offset = end;
+      }
+      continue;
+    }
+    // Scan non-ASCII code points only for boundaries, append whole runs.
+    let start = 0;
     for (let offset = 0; offset < fragment.length;) {
       const codePoint = fragment.codePointAt(offset);
       if (codePoint === undefined) throw new Error("member_ids_json_invalid");
-      const piece = String.fromCodePoint(codePoint);
-      const bytes = codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
-      append(piece, bytes);
-      offset += piece.length;
+      const bytes = utf8CodePointBytes(codePoint);
+      if (chunkBytes + bytes > MAX_MEMBER_ID_JSON_CHUNK_BYTES) {
+        chunk += fragment.slice(start, offset);
+        flush();
+        start = offset;
+      }
+      chunkBytes += bytes;
+      offset += codePoint > 0xffff ? 2 : 1;
     }
+    chunk += fragment.slice(start);
   }
   if (chunk) chunks.push(chunk);
   return chunks;
@@ -317,13 +336,13 @@ function utf8CodePointBytes(codePoint: number): number {
 /**
  * Exact bounded fallback for the at-most-100 provider-decoded IDs.
  *
- * Model each JSON string as its UTF-8 code-point widths and append one ASCII
- * separator after every ID. The opening '[' is pre-consumed in the first
- * chunk; the final separator has the same one-byte width as the closing ']'.
- * A sliding window precomputes the next maximal 64 KiB chunk boundary from
- * every code-point position. The first chunk of a group starts with one byte
- * already used, so its boundary is derived from the same window (dropping the
- * final code point only when the unprefixed window is exactly full).
+ * Index the UTF-8 continuation byte positions of each JSON string and append
+ * one unmarked ASCII separator after every ID. The opening '[' is pre-consumed
+ * in the first chunk; the final separator has the same width as closing ']'.
+ * The maximal chunk ends at its byte budget, unless that position is inside a
+ * code point. In that case, retreat at most three bytes to its leading byte.
+ * One bit per encoded byte replaces the per-code-point weights and boundary
+ * tables, limiting the index to 99 * 65536 / 8 = 811008 bytes.
  *
  * This lets an O(n²) partition DP obtain the exact chunk cost of every
  * contiguous group without re-encoding that group. The selected groups are
@@ -335,62 +354,54 @@ function exactMemberIdsJsonGroups(
   prefixBytes: readonly number[],
 ): string[][] {
   const totalEncodedBytes = idBytes.reduce((total, bytes) => total + bytes, 0);
-  // Each code point occupies at least one encoded byte; the extra separators
-  // are one byte each. The global lower-bound guard has already bounded this
-  // allocation to the 99-fragment aggregate budget.
-  const weightCapacity = totalEncodedBytes + ids.length;
-  const weights = new Uint8Array(weightCapacity);
-  const idStart = new Uint32Array(ids.length + 1);
-  let weightCount = 0;
-
+  // The global lower-bound guard has already bounded the indexed bytes to
+  // the 99-fragment aggregate budget. A marked position is inside a scalar,
+  // not a legal UTF-8 chunk boundary. ASCII and leading bytes remain zero.
+  const byteCapacity = totalEncodedBytes + ids.length;
+  const continuationBits = new Uint8Array(Math.ceil(byteCapacity / 8));
+  let byteCount = 0;
   for (let index = 0; index < ids.length; index++) {
-    idStart[index] = weightCount;
     for (const fragment of jsonStringFragments(ids[index]!)) {
+      // ASCII has no continuation bytes to mark. Advance over the whole run.
+      if (!NON_ASCII_JSON_FRAGMENT.test(fragment)) {
+        byteCount += fragment.length;
+        continue;
+      }
       for (let offset = 0; offset < fragment.length;) {
         const codePoint = fragment.codePointAt(offset);
         if (codePoint === undefined) throw new Error("member_ids_json_invalid");
-        weights[weightCount++] = utf8CodePointBytes(codePoint);
+        const width = utf8CodePointBytes(codePoint);
+        for (let trail = 1; trail < width; trail++) {
+          const position = byteCount + trail;
+          const slot = position >>> 3;
+          continuationBits[slot] = continuationBits[slot]! | (1 << (position & 7));
+        }
+        byteCount += width;
         offset += codePoint > 0xffff ? 2 : 1;
       }
     }
     // A trailing comma is a one-byte placeholder for this group's closing ']'.
-    weights[weightCount++] = 1;
+    byteCount++;
+    if (byteCount !== prefixBytes[index + 1]! + index + 1) {
+      throw new Error("member_ids_json_partition_invalid");
+    }
   }
-  idStart[ids.length] = weightCount;
-  const codePointWeights = weights.subarray(0, weightCount);
+  if (byteCount !== byteCapacity) throw new Error("member_ids_json_partition_invalid");
 
-  const nextChunkBoundary = new Uint32Array(weightCount + 1);
-  const firstChunkEnd = new Uint32Array(ids.length);
-  let right = 0;
-  let windowBytes = 0;
-  let idIndex = 0;
-  for (let left = 0; left < weightCount; left++) {
-    while (
-      right < weightCount &&
-      windowBytes + codePointWeights[right]! <= MAX_MEMBER_ID_JSON_CHUNK_BYTES
-    ) {
-      windowBytes += codePointWeights[right++]!;
-    }
-    nextChunkBoundary[left] = right;
-    if (idIndex < ids.length && left === idStart[idIndex]) {
-      // '[' already occupies one byte in the first chunk. If the unprefixed
-      // maximal window is exactly full, its final code point must move on.
-      firstChunkEnd[idIndex] = windowBytes === MAX_MEMBER_ID_JSON_CHUNK_BYTES ? right - 1 : right;
-      idIndex++;
-    }
-    windowBytes -= codePointWeights[left]!;
-  }
-  nextChunkBoundary[weightCount] = weightCount;
-  if (idIndex !== ids.length) throw new Error("member_ids_json_partition_invalid");
+  const chunkEnd = (position: number, capacity: number): number => {
+    let boundary = Math.min(position + capacity, byteCapacity);
+    while (boundary < byteCapacity &&
+      (continuationBits[boundary >>> 3]! & (1 << (boundary & 7))) !== 0) boundary--;
+    if (boundary <= position) throw new Error("member_ids_json_partition_invalid");
+    return boundary;
+  };
 
   const exactGroupChunkCount = (start: number, end: number): number => {
-    let position = firstChunkEnd[start]!;
-    const endPosition = idStart[end]!;
+    let position = chunkEnd(prefixBytes[start]! + start, MAX_MEMBER_ID_JSON_CHUNK_BYTES - 1);
+    const endPosition = prefixBytes[end]! + end;
     let chunks = 1; // the first chunk includes the pre-consumed '['
     while (position < endPosition) {
-      const nextPosition = nextChunkBoundary[position]!;
-      if (nextPosition <= position) throw new Error("member_ids_json_partition_invalid");
-      position = nextPosition;
+      position = chunkEnd(position, MAX_MEMBER_ID_JSON_CHUNK_BYTES);
       chunks++;
     }
     return chunks;
