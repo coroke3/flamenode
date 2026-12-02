@@ -320,6 +320,10 @@ export async function assembleAdminVideoMemberAtomicPlan(
     now: input.now,
     actorUserId: input.actorUserId,
     publicContentChanged: effects.videoPublicContentChanged,
+    authorizedSnapshot: {
+      visibilityStatus: input.target.visibility_status,
+      creatorXUserId: input.target.creator_x_user_id,
+    },
   });
   const plan: MemberAtomicPlan = {
     statements: [...input.membersPlan.statements, ...metadataPlan.statements],

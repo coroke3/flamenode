@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { buildAdminVideoMemberMetadataPlan } from "../src/video/adminMemberMetadataPlan.ts";
 
@@ -49,6 +50,47 @@ test("MIG-0650 U03p: video metadata update scopes bound WHERE by server-read ID"
   assert.match(calls[0].query.sql, /"id" = \?/);
   assert.deepEqual(calls[0].query.params, ["video-1"]);
   assert.deepEqual(plan.expectedChanges, [1], "one row must change inside atomic D1 batch");
+});
+
+test("MIG-0650 SA-085: Hono metadata CAS binds audited revision and fanout snapshot", () => {
+  for (const creator of [null, "", "alice", "旧\u0000名", "😀"]) {
+    const { db, calls } = capture();
+    const plan = buildAdminVideoMemberMetadataPlan(db, args({
+      authorizedSnapshot: { visibilityStatus: "public", creatorXUserId: creator },
+    }));
+    assert.deepEqual(plan.expectedChanges, [1]);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].query.params, ["video-1", 42, "individual", "public", creator]);
+    const sqlite = new DatabaseSync(":memory:");
+    try {
+      sqlite.exec("CREATE TABLE videos(id TEXT PRIMARY KEY, updated_at INTEGER, collaboration_type TEXT, visibility_status TEXT, creator_x_user_id TEXT); CREATE TABLE probe(id TEXT)");
+      const changes = [
+        null, ["updated_at", 43], ["collaboration_type", "collab"],
+        ["visibility_status", "private"], ["creator_x_user_id", creator === null ? "" : null],
+        ["creator_x_user_id", creator === "ALICE" ? "alice" : "ALICE"],
+      ];
+      for (const drift of changes) {
+        sqlite.exec("DELETE FROM videos; DELETE FROM probe");
+        sqlite.prepare("INSERT INTO videos VALUES (?, ?, ?, ?, ?)").run("video-1", 42, "individual", "public", creator);
+        if (drift) sqlite.prepare("UPDATE videos SET " + drift[0] + "=? WHERE id='video-1'").run(drift[1]);
+        const before = sqlite.prepare("SELECT *, hex(CAST(creator_x_user_id AS BLOB)) AS creator_hex FROM videos").get();
+        sqlite.exec("BEGIN");
+        sqlite.prepare("INSERT INTO probe VALUES ('member-write')").run();
+        const result = sqlite.prepare("UPDATE videos SET collaboration_type=?, updated_at=? WHERE " + calls[0].query.sql)
+          .run("collab", 12345, ...calls[0].query.params);
+        assert.equal(result.changes, drift ? 0 : 1);
+        if (drift) {
+          sqlite.exec("ROLLBACK");
+          assert.deepEqual(sqlite.prepare("SELECT *, hex(CAST(creator_x_user_id AS BLOB)) AS creator_hex FROM videos").get(), before);
+          assert.equal(sqlite.prepare("SELECT count(*) AS n FROM probe").get().n, 0);
+        } else {
+          sqlite.exec("COMMIT");
+          assert.equal(sqlite.prepare("SELECT updated_at FROM videos").get().updated_at, 12345);
+          assert.equal(sqlite.prepare("SELECT count(*) AS n FROM probe").get().n, 1);
+        }
+      }
+    } finally { sqlite.close(); }
+  }
 });
 
 test("MIG-0650 U03p: exact CURRENT strict video audit includes pre/post collaboration snapshot", () => {

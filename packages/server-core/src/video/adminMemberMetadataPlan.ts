@@ -6,7 +6,7 @@
  * plan inside the SAME member-set CAS, member/chapter mutations, strict audit
  * and rebuild queue D1 batch. No authorization, D1 execution or Queue wake here.
  */
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { videos } from "@flamenode/db/schema";
 import type { ServerCoreDb } from "../db.ts";
@@ -25,6 +25,12 @@ export function buildAdminVideoMemberMetadataPlan(
     now: number;
     actorUserId: string;
     publicContentChanged: boolean;
+    /** Hono candidate's server-read target used by audit and public fanout.
+     * Omit only on the existing CURRENT bridge; its SQL remains unchanged. */
+    authorizedSnapshot?: {
+      visibilityStatus: string;
+      creatorXUserId: string | null;
+    };
   },
 ): {
   statements: BatchItem<"sqlite">[];
@@ -34,13 +40,27 @@ export function buildAdminVideoMemberMetadataPlan(
   if (!input.publicContentChanged) {
     return { statements: [], expectedChanges: [], audits: [] };
   }
-  const { target, nextCollaborationType, now, actorUserId } = input;
+  const { target, nextCollaborationType, now, actorUserId, authorizedSnapshot } = input;
+  // The Hono candidate derives the audit and public rebuild effects from
+  // this target snapshot. A concurrent metadata/visibility/creator edit
+  // must not pass merely because UPDATE by ID still changes one row.
+  // Keep the same UPDATE and existing exact changes() rollback assertion.
+  // CURRENT's existing caller deliberately retains its original predicate.
+  const condition = authorizedSnapshot === undefined
+    ? eq(videos.id, target.id)
+    : and(
+        eq(videos.id, target.id),
+        sql`${videos.updated_at} IS ${target.updated_at}`,
+        sql`${videos.collaboration_type} COLLATE BINARY IS ${target.collaboration_type}`,
+        sql`${videos.visibility_status} COLLATE BINARY IS ${authorizedSnapshot.visibilityStatus}`,
+        sql`${videos.creator_x_user_id} COLLATE BINARY IS ${authorizedSnapshot.creatorXUserId}`,
+      );
   return {
     statements: [
       db.update(videos).set({
         collaboration_type: nextCollaborationType,
         updated_at: now,
-      }).where(eq(videos.id, target.id)),
+      }).where(condition),
     ],
     expectedChanges: [1],
     audits: [{

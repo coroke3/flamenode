@@ -101,6 +101,8 @@ test("MIG-0650 U03ax: collaboration-only save places video UPDATE, strict audit 
   assert.deepEqual(planned[0].values, {
     collaboration_type: "collab", updated_at: 12345,
   });
+  assert.deepEqual(planned[0].query.params, ["video-1", 42, "individual", "public", "owner"],
+    "authorized metadata and public fanout snapshot must guard the same UPDATE");
   assert.match(planned[1].query.sql, /INSERT INTO static_rebuild_queue/);
   assert.match(planned[1].query.sql, /ON CONFLICT\(target_type, target_id\)/);
 });
