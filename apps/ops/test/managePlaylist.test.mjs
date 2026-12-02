@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import {
-  playlistPagePath, playlistResultHref, playlistSettingsBody, queueManagePlaylist,
+  playlistEventOverviewPath, playlistPagePath, playlistResultHref, playlistSettingsBody, queueManagePlaylist, youtubePlaylistHref,
   readManagePlaylist, saveManagePlaylist,
 } from "../.test-dist/apps/ops/src/api/managePlaylist.js";
 import {
@@ -37,6 +37,62 @@ const render = (data = fixture, query = "") => renderToStaticMarkup(
     data, search: new URLSearchParams(query), busy: false, onSave: () => {}, onQueue: () => {},
   }),
 );
+
+test("MIG-0725 U01: unrepresentable event IDs never fetch or build a different event URL", async () => {
+  const unavailable = { status: "unavailable" };
+  for (const id of ["", ".", "..", "\ud800", "\udfff", "x\ud800", "\udfff\ud800"]) {
+    let calls = 0;
+    const fetchFn = async () => { calls++; throw new Error("unexpected request"); };
+    assert.equal(playlistEventOverviewPath(id), null);
+    assert.equal(playlistPagePath(id), "/manage");
+    assert.equal(playlistResultHref(id, "saved", { status: "success" }), "/manage");
+    assert.deepEqual(await readManagePlaylist(fetchFn, id), unavailable);
+    assert.deepEqual(await saveManagePlaylist(fetchFn, id, new FormData()), unavailable);
+    assert.deepEqual(await queueManagePlaylist(fetchFn, id), unavailable);
+    assert.equal(calls, 0);
+    const html = render({ ...fixture, event: { ...fixture.event, id, title: "UNREPRESENTABLE_EVENT" } });
+    assert.match(html, /イベントを表示できません/);
+    assert.doesNotMatch(html, /UNREPRESENTABLE_EVENT|<form|href="\/manage\/events\//);
+  }
+  for (const id of ["event-a", "a/b", "a%2Fb", "...", "%2e", "%2E%2E", "a?b#c", "\\", "日本語", "😀"]) {
+    const encoded = encodeURIComponent(id);
+    const overview = "/manage/events/" + encoded;
+    const api = "/api" + overview + "/youtube-playlist";
+    assert.equal(playlistEventOverviewPath(id), overview);
+    assert.equal(playlistPagePath(id), overview + "/youtube-playlist");
+    assert.equal(new URL(api, "https://flamenode.test").pathname, api);
+    const calls = [];
+    const data = { ...fixture, event: { ...fixture.event, id } };
+    const fetchFn = async (path, init) => {
+      calls.push([path, init.method]);
+      return response(200, init.method === "GET" ? data : init.method === "PUT"
+        ? { ok: true, saved: true } : { ok: true, queued: true });
+    };
+    assert.equal((await readManagePlaylist(fetchFn, id)).status, "ok");
+    assert.equal((await saveManagePlaylist(fetchFn, id, new FormData())).status, "success");
+    assert.equal((await queueManagePlaylist(fetchFn, id)).status, "success");
+    assert.deepEqual(calls, [[api, "GET"], [api, "PUT"], [api + "/sync", "POST"]]);
+    assert.ok(render(data).includes('href="' + overview + '"'));
+  }
+});
+
+test("MIG-0725 U01: malformed provider IDs suppress only the external link, not the settings screen", () => {
+  for (const id of ["\ud800", "\udfff", "PL\ud800", "\udfff\ud800"]) {
+    assert.equal(youtubePlaylistHref(id), null);
+    const html = render({ ...fixture, config: { ...fixture.config, playlist_id: id } });
+    assert.match(html, /再生リストリンクを表示できません/);
+    assert.match(html, /name="playlist_id"/);
+    assert.doesNotMatch(html, /href="https:\/\/www\.youtube\.com\/playlist/);
+  }
+  for (const id of ["PL123", "PLa/b?c#d", "日本語", "😀"]) {
+    const href = youtubePlaylistHref(id);
+    const url = new URL(href);
+    assert.equal(url.origin, "https://www.youtube.com");
+    assert.equal(url.searchParams.get("list"), id);
+    assert.ok(render({ ...fixture, config: { ...fixture.config, playlist_id: id } }).includes('href="' + href + '"'));
+  }
+  assert.equal(youtubePlaylistHref(""), null);
+});
 
 test("MIG-0725 U01: GET checks the complete existing Hono playlist contract", async () => {
   let request;

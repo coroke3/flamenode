@@ -3,7 +3,7 @@ import type { ManagePlaylistResponse } from "@flamenode/contracts";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { OpsFetch } from "../../api/read.js";
 import {
-  playlistPagePath, playlistResultHref, queueManagePlaylist,
+  playlistEventOverviewPath, playlistPagePath, playlistResultHref, queueManagePlaylist, youtubePlaylistHref,
   readManagePlaylist, saveManagePlaylist,
   type PlaylistMutationResult,
 } from "../../api/managePlaylist.js";
@@ -63,14 +63,17 @@ export function EventYoutubePlaylistBody({ data, search, onSave, onQueue, busy =
   onQueue: () => void;
   busy?: boolean;
 }): React.ReactElement {
+  const eventHref = playlistEventOverviewPath(data.event.id);
+  if (eventHref === null) return <div role="alert">イベントを表示できません。URLを確認してください。</div>;
   const config = data.config;
   const playlistId = config?.playlist_id ?? "";
+  const playlistHref = youtubePlaylistHref(playlistId);
   const canEdit = data.canEdit;
   const level = data.syncHealth.level;
   return (
     <div className="manage-youtube-playlist">
       <header className="fn-page-head">
-        <a href={"/manage/events/" + encodeURIComponent(data.event.id)}>イベント概要へ</a>
+        <a href={eventHref}>イベント概要へ</a>
         <h1 className="fn-page-title">YouTube再生リスト同期</h1>
         <p>{data.event.title}の公開作品を、指定した再生リストへ差分同期します。</p>
       </header>
@@ -134,8 +137,9 @@ export function EventYoutubePlaylistBody({ data, search, onSave, onQueue, busy =
           <dt>次回予定</dt><dd>{config?.next_sync_at == null ? "なし" : formatTime(config.next_sync_at)}</dd>
           <dt>状態詳細</dt><dd>{safeLabel(DETAIL_LABELS, config?.last_error, "なし")}</dd>
         </dl>
-        {playlistId ? <a href={"https://www.youtube.com/playlist?list=" + encodeURIComponent(playlistId)}
-          target="_blank" rel="noopener noreferrer" className="fn-btn fn-btn-ghost fn-btn-sm">YouTubeで再生リストを開く</a> : null}
+        {playlistHref ? <a href={playlistHref}
+          target="_blank" rel="noopener noreferrer" className="fn-btn fn-btn-ghost fn-btn-sm">YouTubeで再生リストを開く</a>
+          : playlistId ? <p className="fn-muted fn-text-sm">再生リストリンクを表示できません。</p> : null}
         {canEdit && config?.enabled === 1 ? (
           <>
             <form onSubmit={(event) => { event.preventDefault(); if (!busy) onQueue(); }}>
@@ -235,6 +239,6 @@ function PlaylistForEvent({ eventId, fetchFn }: { eventId: string; fetchFn: OpsF
 
 export function EventYoutubePlaylist({ fetchFn = DEFAULT_FETCH }: { fetchFn?: OpsFetch }): React.ReactElement {
   const { id } = useParams<{ id: string }>();
-  if (!id) return <NotFoundView />;
+  if (!id || playlistEventOverviewPath(id) === null) return <NotFoundView />;
   return <PlaylistForEvent key={id} eventId={id} fetchFn={fetchFn} />;
 }

@@ -6,12 +6,35 @@ import {
 } from "@flamenode/contracts";
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
 
-/** MIG-0725 U01: playlist endpoints and result schemas from merged MIG-0655. */
-export const playlistPagePath = (eventId: string): string =>
-  "/manage/events/" + encodeURIComponent(eventId) + "/youtube-playlist";
+function encodePlaylistIdentifier(id: string): string | null {
+  if (!id) return null;
+  try { return encodeURIComponent(id); }
+  catch { return null; }
+}
 
-const playlistApiPath = (eventId: string): string =>
-  "/api/manage/events/" + encodeURIComponent(eventId) + "/youtube-playlist";
+/** An empty, dot-segment or ill-formed UTF-16 ID cannot name this event's URL. */
+export function playlistEventOverviewPath(eventId: string): string | null {
+  if (eventId === "." || eventId === "..") return null;
+  const segment = encodePlaylistIdentifier(eventId);
+  return segment === null ? null : "/manage/events/" + segment;
+}
+
+/** MIG-0725 U01: playlist endpoints and result schemas from merged MIG-0655. */
+export const playlistPagePath = (eventId: string): string => {
+  const overview = playlistEventOverviewPath(eventId);
+  return overview === null ? "/manage" : overview + "/youtube-playlist";
+};
+
+function playlistApiPath(eventId: string): string | null {
+  const overview = playlistEventOverviewPath(eventId);
+  return overview === null ? null : "/api" + overview + "/youtube-playlist";
+}
+
+/** The provider link is a fixed origin; do not replace malformed ID bytes. */
+export function youtubePlaylistHref(playlistId: string): string | null {
+  const encoded = encodePlaylistIdentifier(playlistId);
+  return encoded === null ? null : "https://www.youtube.com/playlist?list=" + encoded;
+}
 
 export async function readManagePlaylist(
   fetchFn: OpsFetch,
@@ -19,12 +42,14 @@ export async function readManagePlaylist(
   signal?: AbortSignal,
   onIdentityCheck?: (matches: boolean) => void,
 ): Promise<OpsResult<ManagePlaylistResponse>> {
+  const path = playlistApiPath(eventId);
+  if (path === null) return { status: "unavailable" };
   // Only the requested private playlist endpoint may supply its receipt.
   const result = await getJson<unknown>(async (path, init) => {
     const response = await fetchFn(path, { ...init, redirect: "error" });
     if (response.redirected) throw new Error("playlist_read_redirected");
     return response;
-  }, playlistApiPath(eventId), signal);
+  }, path, signal);
   if (result.status !== "ok") return result;
   const parsed = ManagePlaylistResponseSchema.safeParse(result.data);
   if (!parsed.success) return { status: "unavailable" };
@@ -48,8 +73,10 @@ async function sendPlaylistWrite(
   body: Record<string, string>,
   signal?: AbortSignal,
 ): Promise<PlaylistMutationResult> {
+  const path = playlistApiPath(eventId);
+  if (path === null) return { status: "unavailable" };
   try {
-    const response = await fetchFn(playlistApiPath(eventId) + suffix, {
+    const response = await fetchFn(path + suffix, {
       method,
       redirect: "error",
       credentials: "same-origin",
@@ -106,9 +133,11 @@ export const queueManagePlaylist = (
 export function playlistResultHref(
   eventId: string, action: "saved" | "queued", result: PlaylistMutationResult,
 ): string {
+  const page = playlistPagePath(eventId);
+  if (page === "/manage") return page;
   const query = new URLSearchParams();
   if (result.status === "success") query.set(action, "1");
   else if (result.status === "error") query.set("error", result.message);
   else query.set("error", "操作に失敗しました。再読み込みしてお試しください。");
-  return playlistPagePath(eventId) + "?" + query.toString();
+  return page + "?" + query.toString();
 }
