@@ -859,8 +859,8 @@ if (runUnderRootTsx(import.meta.url)) {
                  ('ss-m3', 'public-video', NULL, 'private-member-canary', NULL, 3, 0);
         INSERT INTO software_catalog (id, name, normalized_name)
           VALUES ('ss-soft1', 'Z software', 'ss-soft1'), ('ss-soft2', 'A software', 'ss-soft2');
-        INSERT INTO video_softwares (video_id, software_id, raw_label, order_index)
-          VALUES ('public-video', 'ss-soft1', 'Z label', 0), ('public-video', 'ss-soft2', 'A label', 1);
+        INSERT INTO video_softwares (video_id, software_id, raw_label)
+          VALUES ('public-video', 'ss-soft1', 'Z label'), ('public-video', 'ss-soft2', 'A label');
         INSERT INTO event_custom_questions (id, event_id, question_key, label, sort_order, visibility, is_active)
           VALUES ('ss-q1','export-event','public_q','Public',1,'public',1),
                  ('ss-q2','export-event','review_q','Review',2,'review',1),
@@ -904,6 +904,10 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(first.videos[0].answers.length, 2);
       assert.equal(first.videos[0].chapters.length, 1);
       assert.equal(first.videos[0].softwares.length, 2);
+      // 0043 removes video_softwares.order_index. The public DTO synthesizes
+      // this order from software name / raw label, not legacy stored order.
+      assert.deepEqual(first.videos[0].softwares.map(({ name, order_index }) => [name, order_index]),
+        [["A software", 0], ["Z software", 1]]);
       assert.deepEqual(first.videos[0].event_ids, ["export-event"]);
       const fixtureText = JSON.stringify(first);
       assert.doesNotMatch(fixtureText, /private-member-canary|private-answer-canary|inactive-answer-canary|private-chapter-canary/);
