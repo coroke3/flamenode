@@ -119,7 +119,8 @@
     "./video/memberSubmissionBaseline": "./src/video/memberSubmissionBaseline.ts",
     "./video/memberChapterIdentity": "./src/video/memberChapterIdentity.ts",
     "./video/softwareLabels": "./src/video/softwareLabels.ts",
-    "./video/computeEditSections": "./src/video/computeEditSections.ts"
+    "./video/computeEditSections": "./src/video/computeEditSections.ts",
+    "./video/staticRebuildFlags": "./src/video/staticRebuildFlags.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
