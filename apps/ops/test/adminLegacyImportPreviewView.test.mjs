@@ -552,7 +552,7 @@ test("MIG-0737 U02: confirmed complete chunk skips only recorded ranges, never s
     }
     applyCount++;
     return applyCount === 1 ? reply(200, step) : reply(200, {
-      ok: true, mode: "apply", plan_hash: "private-hash", continuation_required: false,
+      ok: true, mode: "apply", plan_hash: "private-hash", expires_at: expires(), continuation_required: false,
       result: { complete: true }, progress: { stage: "complete", index: 0, completed: 2, total: 2 },
     });
   } });
@@ -689,7 +689,7 @@ test("MIG-0737 U02: confirmed completion notice selects next range only on expli
         fileName: large.name, sourceRows: 251, startRow, endRow, selectedRows: endRow - startRow + 1,
       }] });
     }
-    return reply(200, { ok: true, mode: "apply", plan_hash: "private-hash", continuation_required: false,
+    return reply(200, { ok: true, mode: "apply", plan_hash: "private-hash", expires_at: expires(), continuation_required: false,
       result: { complete: true }, progress: { stage: "complete", index: 0, completed: 1, total: 1 } });
   } });
   const notice = () => ui.host.querySelector("[data-legacy-chunk-completion-notice]");
@@ -883,7 +883,7 @@ test("MIG-0737 U02: append and remove remap only retained confirmed chunk record
       { fileName: small.name, sourceRows: 1, startRow: 1, endRow: 1, selectedRows: 1 },
       { fileName: large.name, sourceRows: 501, startRow: 1, endRow: 250, selectedRows: 250 },
     ] });
-    return reply(200, { ok: true, mode: "apply", plan_hash: "private-hash", continuation_required: false,
+    return reply(200, { ok: true, mode: "apply", plan_hash: "private-hash", expires_at: expires(), continuation_required: false,
       result: { complete: true }, progress: { stage: "complete", index: 0, completed: 2, total: 2 } });
   } });
   try {
