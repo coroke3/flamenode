@@ -695,6 +695,87 @@ test("U01 CAS read snapshots size once and rejects invalid size before text", as
   }
 });
 
+test("U01 CAS failed manifest text reads release the body without changing the original failure", async () => {
+  const manifest = { schema_version: 1, revision: 2, generated_at: 1, entities: [] };
+  const encoded = JSON.stringify(manifest);
+  const secret = "PRIVATE_MANIFEST_TEXT_FAILURE_0662";
+  for (const mode of ["direct", "create", "update"]) {
+    for (const failure of ["throw", "reject", "getter", "nonstring"]) {
+      for (const cleanup of ["ok", "reject", "body-getter", "cancel-getter", "none"]) {
+        let gets = 0, puts = 0, textReads = 0, bodyReads = 0, cancels = 0, mutations = 0;
+        const current = host({ BUCKET: {
+          get: async () => {
+            gets++;
+            const body = {
+              get cancel() {
+                if (cleanup === "cancel-getter") throw Error(secret);
+                return async function () {
+                  assert.equal(this, body);
+                  cancels++;
+                  if (cleanup === "reject") throw Error(secret);
+                };
+              },
+            };
+            const object = {
+              etag: "existing", size: Buffer.byteLength(encoded),
+              get body() {
+                bodyReads++;
+                if (cleanup === "body-getter") throw Error(secret);
+                return cleanup === "none" ? undefined : body;
+              },
+              get text() {
+                textReads++;
+                if (failure === "getter") throw Error(secret);
+                return function () {
+                  assert.equal(this, object);
+                  if (failure === "throw") throw Error(secret);
+                  if (failure === "reject") return Promise.reject(Error(secret));
+                  return Promise.resolve({ toString() { throw Error(secret); } });
+                };
+              },
+            };
+            return object;
+          },
+          put: async (_key, _value, opts) => {
+            puts++;
+            if (mode === "create") assert.equal(opts.onlyIf.get("If-None-Match"), "*");
+            else assert.equal(opts.onlyIf.etagMatches, "stale");
+            return null;
+          },
+        } });
+        const run = mode === "direct" ? () => current.manifest.read()
+          : () => current.manifest.write(manifest, {
+            ifMatchEtag: mode === "create" ? null : "stale",
+            mutateOnConflict: latest => { mutations++; return latest; },
+          });
+        await assert.rejects(run, error => {
+          const expected = failure === "nonstring" ? "public_visibility_manifest_malformed"
+            : mode === "direct" ? "public_visibility_manifest_read_failed"
+            : "public_visibility_manifest_put_failed";
+          assert.equal(error.message, expected);
+          assert.equal(error.cause, undefined);
+          assert.doesNotMatch(String(error.stack), new RegExp(secret));
+          return true;
+        });
+        assert.equal(gets, mode === "direct" ? 1 : 3);
+        assert.equal(textReads, gets);
+        assert.equal(bodyReads, gets);
+        assert.equal(cancels, ["ok", "reject"].includes(cleanup) ? gets : 0);
+        assert.equal(puts, mode === "direct" ? 0 : 3);
+        assert.equal(mutations, 0);
+      }
+    }
+  }
+  let cancelled = 0, bodyReads = 0;
+  const successful = host({ BUCKET: { get: async () => ({
+    etag: "ok", size: Buffer.byteLength(encoded), text: async () => encoded,
+    get body() { bodyReads++; return { cancel: async () => { cancelled++; } }; },
+  }) } });
+  assert.deepEqual(await successful.manifest.read(), { manifest, etag: "ok" });
+  assert.equal(bodyReads, 0);
+  assert.equal(cancelled, 0);
+});
+
 test("U01 CAS PUT acknowledgement reads a native-like ETag exactly once", async () => {
   const manifest = { schema_version: 1, revision: 0, generated_at: 1, entities: [] };
   for (const condition of [null, "before", undefined]) {
