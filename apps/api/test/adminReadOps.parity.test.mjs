@@ -1502,6 +1502,77 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
 
+
+  test("MIG-0626 staged composed list adapter uses CURRENT filters and one bounded D1 read", async () => {
+    const { readStagedAuditList, prepareAuditListFilter, buildStagedAuditListComposedSql,
+      decodeStagedAuditComposedListReceipt } = await import("../src/routes/adminRead/audit.ts");
+    const db = createSqlite();
+    try {
+      insert(db, "audit_logs", { id: "adapter-a", table_name: "videos", target_id: "target",
+        operation: "UPDATE", actor_user_id: "actor", created_at: T0,
+        before_json: '{"n":1}', after_json: '{"n":2}' });
+      insert(db, "audit_logs", { id: "adapter-b", table_name: "videos", target_id: "target",
+        operation: "DELETE", actor_user_id: "actor", created_at: T0+1 });
+      insert(db, "audit_logs", { id: "adapter-c", table_name: "events", target_id: "target",
+        operation: "CREATE", actor_user_id: "other", created_at: T0+2 });
+      let prepares=0, binds=0, reads=0, transform = rows => rows, seen;
+      const d1 = { prepare(sql) {
+        prepares++;
+        return { bind(...params) {
+          binds++;
+          seen = {sql,params};
+          return { async all() {
+            reads++;
+            return {results: transform(db.prepare(sql).all(...params))};
+          } };
+        } };
+      } };
+      const query = text => {
+        const sp = new URLSearchParams(text);
+        return name => { const values=sp.getAll(name); return values.length===1?values[0]:undefined; };
+      };
+      for (const [input,where,params,limit] of [
+        ["", "", [], 50],
+        ["table=videos&operation=update&limit=1.9", " WHERE table_name = ? AND operation = ?", ["videos","UPDATE"], 1],
+        ["actor=actor&actor=other&operator=actor&limit=2&limit=3", " WHERE actor_user_id = ?", ["actor"], 50],
+        ["actor=&operator=actor&limit=0.1", "", [], 1],
+        ["record=target&restore_status=bogus&since=2024-02-30&until=2023-11-15&limit=999", " WHERE target_id = ? AND created_at <= ?", ["target",1700060399],100],
+        ["record=x%27%20OR%201%3D1%20--", " WHERE target_id = ?", ["x' OR 1=1 --"],50],
+      ]) {
+        const q=query(input);
+        assert.deepEqual(prepareAuditListFilter(q),{where,params,limit});
+        const before=[prepares,binds,reads];
+        const out=await readStagedAuditList(d1,q);
+        assert.deepEqual([prepares-before[0],binds-before[1],reads-before[2]],[1,1,1]);
+        assert.deepEqual(seen,{sql:buildStagedAuditListComposedSql(where),params:[...params,limit]});
+        assert.deepEqual(out,{limit,receipt:decodeStagedAuditComposedListReceipt(
+          db.prepare(seen.sql).all(...seen.params))});
+        assert.notEqual(out.receipt.status,"unavailable");
+      }
+      const unavailable={status:"unavailable",header:null,rows:[],operators:[]};
+      for (const corrupt of [
+        () => [],
+        () => { throw Error("PRIVATE_PROVIDER_ERROR"); },
+        rows => [{...rows[0],selected_count:101}, ...rows.slice(1)],
+        () => db.prepare(buildStagedAuditListComposedSql("")).all(100),
+        () => new Proxy([], {getOwnPropertyDescriptor(){throw Error("PRIVATE_PROXY");}}),
+      ]) {
+        transform=corrupt;
+        const before=reads;
+        assert.deepEqual(await readStagedAuditList(d1,query("limit=1")),{limit:1,receipt:unavailable});
+        assert.equal(reads-before,1);
+      }
+      const before=[prepares,binds,reads];
+      assert.deepEqual(await readStagedAuditList(d1,()=>{throw Error("PRIVATE_INPUT");}),
+        {limit:50,receipt:unavailable});
+      assert.deepEqual([prepares,binds,reads],before);
+      assert.deepEqual(await readStagedAuditList({prepare(){throw Error("PRIVATE_PREPARE");}},query("limit=2")),
+        {limit:2,receipt:unavailable});
+      assert.deepEqual(await readStagedAuditList({prepare(){return {bind(){throw Error("PRIVATE_BIND");}};}},query("limit=2")),
+        {limit:2,receipt:unavailable});
+    } finally { db.close(); }
+  });
+
   test("MIG-0626 staged composed audit list uses one statement and the combined 48 KiB budget", async () => {
     const {
       buildStagedAuditListComposedSql,

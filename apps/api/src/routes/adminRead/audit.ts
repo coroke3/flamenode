@@ -1476,16 +1476,10 @@ export async function readStagedAuditSnapshotChunk(
   }
 }
 
-export const adminAuditRoutes = new Hono<AppEnv>();
-
-// ---- GET /audit (audit/page.tsx) ----
-adminAuditRoutes.get("/", async (c) => {
-  // Match CURRENT Next searchParams: duplicated keys are not scalar filters.
-  // In particular, a repeated actor falls back to a scalar legacy operator.
-  const q = (name: string): string | undefined => {
-    const values = c.req.queries(name);
-    return values?.length === 1 ? values[0] : undefined;
-  };
+/** Shared CURRENT scalar filter preparation; only fixed SQL fragments
+ * are emitted. Caller supplies a trusted scalar query accessor, preserving
+ * duplicate-key and legacy operator fallback semantics. */
+export function prepareAuditListFilter(q: (name: string) => string | undefined) {
   const tableFilter = (q("table") ?? "").trim();
   const operationFilter = (q("operation") ?? "").trim().toUpperCase();
   const actorFilter = (q("actor") ?? q("operator") ?? "").trim();
@@ -1532,6 +1526,53 @@ adminAuditRoutes.get("/", async (c) => {
     params.push(untilUnix);
   }
   const where = conds.length > 0 ? " WHERE " + conds.join(" AND ") : "";
+  return { where, params, limit };
+}
+
+/** Unmounted one-statement audit-list read candidate. Not a public DTO,
+ * authorization boundary, or a #954/#955 contract change. Caller supplies
+ * current authorization and the same scalar-query accessor as CURRENT.
+ * Reject failed or malformed receipts; never retry or fall back to a
+ * second query. Provider/HTTP/Workerd budget proof remains separate.
+ */
+export async function readStagedAuditList(
+  db: Pick<AppEnv["Bindings"]["DB"], "prepare">,
+  q: (name: string) => string | undefined,
+): Promise<{ limit: number; receipt: StagedAuditComposedListReceipt }> {
+  const unavailable = (): StagedAuditComposedListReceipt => ({
+    status: "unavailable", header: null, rows: [], operators: [],
+  });
+  let limit = DEFAULT_AUDIT_LIMIT;
+  try {
+    const filter = prepareAuditListFilter(q);
+    limit = filter.limit;
+    const { results } = await db.prepare(buildStagedAuditListComposedSql(filter.where))
+      .bind(...filter.params, limit).all<Record<string, unknown>>();
+    const receipt = decodeStagedAuditComposedListReceipt(results);
+    // The receipt cannot describe a larger selected prefix than requested.
+    // Do not expose provider headers on rejected receipts.
+    if (receipt.status === "unavailable" || !receipt.header ||
+        typeof receipt.header.selected_count !== "number" ||
+        receipt.header.selected_count > limit) {
+      return { limit, receipt: unavailable() };
+    }
+    return { limit, receipt };
+  } catch {
+    return { limit, receipt: unavailable() };
+  }
+}
+
+export const adminAuditRoutes = new Hono<AppEnv>();
+
+// ---- GET /audit (audit/page.tsx) ----
+adminAuditRoutes.get("/", async (c) => {
+  // Match CURRENT Next searchParams: duplicated keys are not scalar filters.
+  // In particular, a repeated actor falls back to a scalar legacy operator.
+  const q = (name: string): string | undefined => {
+    const values = c.req.queries(name);
+    return values?.length === 1 ? values[0] : undefined;
+  };
+  const { where, params, limit } = prepareAuditListFilter(q);
   // Payload bodies are never selected here (only their lengths); see AdminAuditListRowSchema.
   const { results: dbRows } = await c.env.DB.prepare(
     "SELECT " + AUDIT_ROW_COLUMNS + " FROM audit_logs" + where + " ORDER BY created_at DESC LIMIT ?",
