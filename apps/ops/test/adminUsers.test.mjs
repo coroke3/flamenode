@@ -313,7 +313,10 @@ test("MIG-0731 U02b: writes preserve exact Hono routes, JSON keys and fail-close
 test("MIG-0731 U04: CURRENT detail navigation preserves encoded video and audit record links", () => {
   const data = {
     ...detailFixture,
-    recentVideos: [{ id: "video/a&b", title: "My video", status: "public", created_at: 1700000000 }],
+    recentVideos: [
+      { id: "video/a&b", title: "My video", status: "public", created_at: 1700000000 },
+      { id: "private-v", title: "<unsafe>", status: "private", created_at: 1700000000 },
+    ],
     recentByOperator: [{
       id: "audit1", created_at: 1700000000, table_name: "videos",
       operation: "UPDATE", actor_user_id: "u1", target_id: "row/a&b",
@@ -323,6 +326,17 @@ test("MIG-0731 U04: CURRENT detail navigation preserves encoded video and audit 
   assert.match(html, /href="\/admin\/videos\/video%2Fa%26b"/);
   assert.match(html, /href="\/admin\/audit\?record=row%2Fa%26b"/);
   assert.match(html, /My video/);
+  const videos = html.split("投稿作品 (2)")[1].split("X ID 連携申請履歴")[0];
+  assert.match(videos, /<ul class="fn-console-list">/);
+  assert.equal((videos.match(/class="fn-console-list-item"/g) ?? []).length, 2);
+  assert.match(videos, /<span class="fn-badge fn-badge-soft">public<\/span><a class="fn-console-list-link" href="\/admin\/videos\/video%2Fa%26b">My video<\/a><span class="fn-td-muted">2023\/11\/15<\/span>/);
+  assert.match(videos, /<span class="fn-badge fn-badge-soft">private<\/span><a class="fn-console-list-link" href="\/admin\/videos\/private-v">&lt;unsafe&gt;<\/a>/);
+  assert.doesNotMatch(videos, /<unsafe>/);
+  const empty = renderToStaticMarkup(React.createElement(AdminUserDetailContent, {
+    data: { ...data, recentVideos: [] },
+  })).split("投稿作品 (0)")[1].split("X ID 連携申請履歴")[0];
+  assert.match(empty, /投稿はありません。/);
+  assert.doesNotMatch(empty, /fn-console-list/);
   assert.doesNotMatch(html, /href="\/admin\/videos\/video\/a&amp;b"/);
 });
 

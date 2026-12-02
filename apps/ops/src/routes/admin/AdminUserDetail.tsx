@@ -146,9 +146,11 @@ export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse
     </section>
     <section className="fn-card" style={{ padding: 20, marginTop: 16 }}>
       <h2>投稿作品 ({recentVideos.length})</h2>
-      {recentVideos.length === 0 ? <p className="fn-muted">投稿はありません。</p> :
-        <ul>{recentVideos.map((v) => <li key={v.id}>
-          <a href={"/admin/videos/" + encodeURIComponent(v.id)}>{v.title}</a> / {v.status} / {formatAdminVideoDate(v.created_at)}
+      {recentVideos.length === 0 ? <p className="fn-muted fn-text-sm">投稿はありません。</p> :
+        <ul className="fn-console-list">{recentVideos.map((v) => <li key={v.id} className="fn-console-list-item">
+          <span className="fn-badge fn-badge-soft">{v.status}</span>
+          <a className="fn-console-list-link" href={"/admin/videos/" + encodeURIComponent(v.id)}>{v.title}</a>
+          <span className="fn-td-muted">{formatAdminVideoDate(v.created_at)}</span>
         </li>)}</ul>}
     </section>
     <section className="fn-card" style={{ padding: 20, marginTop: 16 }}>
