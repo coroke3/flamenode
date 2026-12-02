@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import type { SlottedEntryResponse, SlottedEventOption } from "@flamenode/contracts";
 import type { AppEnv } from "../../../env.ts";
 import { loadPersonalContext } from "../context.ts";
-import { groupCustomQuestions, stageSettingsJsonByEvent, STAGE_PERMISSION_QUESTION_KEY, STAGE_PERMISSION_KEY_PREFIX, type CustomQuestionRow, type StageQuestionRow } from "./customQuestions.ts";
+import { groupCustomQuestions, readCompleteEventQuestionRows, MAX_VIDEO_CUSTOM_QUESTIONS_READ, stageSettingsJsonByEvent, STAGE_PERMISSION_QUESTION_KEY, STAGE_PERMISSION_KEY_PREFIX, type CustomQuestionRow, type StageQuestionRow } from "./customQuestions.ts";
 import {
   approvedXRows,
   channelCandidatesOf,
@@ -21,7 +21,6 @@ import {
   jsonBytes,
   loadArmRows,
   MAX_RESPONSE_BYTES,
-  nestedRows,
   nextOffsetOf,
   parseOffset,
   takeWithinBytes,
@@ -268,11 +267,16 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
     throw new Error("slotted_entry_stage_overflow_invalid");
   }
   if (stageOverflow[0].truncated === 1) throw new Error("slotted_entry_stage_options_read_limit_exceeded");
-  const stageRows = nestedRows<StageQuestionRow>(arms, "stage");
+  const optionIds = rawEventOptions.map(option => option.id);
+  const stageRows = readCompleteEventQuestionRows<StageQuestionRow>(
+    armOf(arms, "stage"), optionIds, MAX_STAGE_QUESTIONS_PER_EVENT,
+  );
   const stageSettings = stageSettingsJsonByEvent(stageRows);
   const questionsByEvent = groupCustomQuestions(
-    nestedRows<CustomQuestionRow>(arms, "cq"),
-    rawEventOptions.map((option) => option.id),
+    readCompleteEventQuestionRows<CustomQuestionRow>(
+      armOf(arms, "cq"), optionIds, MAX_VIDEO_CUSTOM_QUESTIONS_READ + 1,
+    ),
+    optionIds,
   );
   const allOptions: SlottedEventOption[] = rawEventOptions.map((option) => ({
     id: option.id,

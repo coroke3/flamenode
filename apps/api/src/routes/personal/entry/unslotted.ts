@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import type { UnslottedEntryResponse, UnslottedEventOption } from "@flamenode/contracts";
 import type { AppEnv } from "../../../env.ts";
 import { loadPersonalContext } from "../context.ts";
-import { groupCustomQuestions, type CustomQuestionRow } from "./customQuestions.ts";
+import { groupCustomQuestions, readCompleteEventQuestionRows, MAX_VIDEO_CUSTOM_QUESTIONS_READ, type CustomQuestionRow } from "./customQuestions.ts";
 import {
   approvedXRows,
   channelCandidatesOf,
@@ -20,7 +20,6 @@ import {
   jsonBytes,
   loadArmRows,
   MAX_RESPONSE_BYTES,
-  nestedRows,
   nextOffsetOf,
   parseOffset,
   takeWithinBytes,
@@ -176,9 +175,12 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
     throw new Error("entry_continuation_invalid");
   }
   const hasMore = more === 1;
+  const optionIds = events.map(event => event.id);
   const questionsByEvent = groupCustomQuestions(
-    nestedRows<CustomQuestionRow>(arms, "cq"),
-    events.map((event) => event.id),
+    readCompleteEventQuestionRows<CustomQuestionRow>(
+      armOf(arms, "cq"), optionIds, MAX_VIDEO_CUSTOM_QUESTIONS_READ + 1,
+    ),
+    optionIds,
   );
   const allOptions: UnslottedEventOption[] = events.map((event) => ({
     id: event.id,

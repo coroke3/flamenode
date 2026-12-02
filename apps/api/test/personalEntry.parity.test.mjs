@@ -1153,6 +1153,82 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("S2 bounds: entry question receipts must cover exactly the option events", async () => {
+    const { readCompleteEventQuestionRows } = await import("../src/routes/personal/entry/customQuestions.ts");
+    assert.deepEqual(readCompleteEventQuestionRows([], [], 19), []);
+    const general = { event_id: "a", rows: [{ event_id: "a", id: "first" }, { event_id: "a", id: "second" }] };
+    const empty = { event_id: "b", rows: [] };
+    assert.deepEqual(readCompleteEventQuestionRows([empty, general], ["a", "b"], 19), general.rows);
+    assert.throws(() => readCompleteEventQuestionRows([general, general], ["a", "a"], 19), /entry_question_receipt_invalid/);
+    assert.throws(() => readCompleteEventQuestionRows([general], ["a"], 1), /entry_question_receipt_invalid/);
+    const foreign = "entry-receipt-foreign-event";
+    const transforms = [
+      (rows, first) => rows.filter(row => row !== first),
+      (rows, first) => [...rows, first],
+      (rows, first) => rows.map(row => row === first ? { event_id: foreign, rows: [] } : row),
+      (rows, first) => rows.map(row => row === first ? { event_id: first.event_id } : row),
+      (rows, first) => rows.map(row => row === first ? { event_id: first.event_id, rows: null } : row),
+      (rows, first) => rows.map(row => row === first ? { event_id: first.event_id, rows: {} } : row),
+      (rows, first) => rows.map(row => row === first ? { event_id: first.event_id, rows: [null] } : row),
+      (rows, first) => rows.map(row => row === first ? { event_id: first.event_id, rows: [[]] } : row),
+      (rows, first) => rows.map(row => row === first ? { event_id: first.event_id, rows: [{ event_id: foreign }] } : row),
+    ];
+    for (const [path, key] of [
+      ["/api/personal/entry/slotted?slot=sl-g1", "cq"],
+      ["/api/personal/entry/slotted?slot=sl-g1", "stage"],
+      ["/api/personal/entry/unslotted", "cq"],
+    ]) {
+      const control = await call(path, "tok-alice");
+      assert.equal(control.status, 200, path);
+      assert.ok(control.body.eventOptions.length > 0, path);
+      for (const transform of transforms) {
+        const base = createD1(sqlite);
+        let observed = 0;
+        const d1 = {
+          ...base,
+          prepare(sql) {
+            const stmt = base.prepare(sql);
+            if (!sql.includes("SELECT '" + key + "' AS k")) return stmt;
+            return {
+              ...stmt,
+              bind(...params) {
+                const bound = stmt.bind(...params);
+                return {
+                  ...bound,
+                  async all() {
+                    const result = await bound.all();
+                    const rows = result.results.filter(row => row.k === key).map(row => JSON.parse(row.j));
+                    assert.ok(rows.length > 0);
+                    const first = rows.find(row => row.rows.length > 0) ?? rows[0];
+                    observed++;
+                    return {
+                      ...result,
+                      results: [
+                        ...result.results.filter(row => row.k !== key),
+                        ...transform(rows, first).map(receipt => ({ k: key, j: JSON.stringify(receipt) })),
+                      ],
+                    };
+                  },
+                };
+              },
+            };
+          },
+        };
+        const r = await call(path, "tok-alice", { d1 });
+        assert.equal(observed, 1);
+        assert.equal(r.status, 503, path + " " + key);
+        assert.deepEqual(r.body, { error: "unavailable" });
+        assert.equal(r.headers.get("cache-control"), "private, no-store");
+        assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes },
+          { statements: 3, batches: 0, writes: 0 });
+        assert.ok(r.stats.maxBinds <= 100);
+      }
+      const recovered = await call(path, "tok-alice");
+      assert.equal(recovered.status, 200);
+      assert.deepEqual(recovered.body, control.body);
+    }
+  });
+
   test("S2 bounds: a page is cut by bytes so the whole response stays <= 64 KiB; the pages concatenate to everything", async () => {
     try {
       for (let i = 0; i < 30; i += 1) {
