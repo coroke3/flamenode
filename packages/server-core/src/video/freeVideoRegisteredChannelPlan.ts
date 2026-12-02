@@ -93,6 +93,14 @@ export async function buildFreeVideoRegisteredChannelPlan(
   if (checkedContent.length > 2000) {
     throw new Error("通知 payload が不正です: payload.content は 2000 文字以内にしてください");
   }
+  // CURRENT's registration template never supplies the optional Discord
+  // delivery fields below. The dispatcher forwards them independently of
+  // content, so a host getter/toJSON must not inject them into this outbox.
+  // Keep unrelated metadata and the existing serialized-byte limit intact.
+  if (["embeds", "allowed_mentions", "tts", "flags", "username",
+       "avatar_url", "applied_tags"].some((key) => Object.hasOwn(serialized, key))) {
+    throw invalid();
+  }
   // CURRENT force=true allows a NULL recipient and ignores DM preferences.
   // Resolve the existing user *inside the eventual audited INSERT*, not in a
   // standalone D1 read. This saves one scarce S3 pre-batch SELECT and is

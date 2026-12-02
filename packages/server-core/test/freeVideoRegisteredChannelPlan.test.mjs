@@ -173,6 +173,20 @@ test("MIG-0651 ops notification: validate and persist the same serialized channe
         toJSON() { return { ...normalized, ...change }; },
       })), /free_video_registered_channel_invalid/);
     }
+    // CURRENT's video-registration template does not emit optional Discord
+    // delivery fields; the dispatcher would forward them even with valid IDs.
+    for (const extra of [
+      { embeds: [{ description: "extra content" }] },
+      { allowed_mentions: { parse: ["everyone"] } },
+      { tts: true }, { flags: 4 }, { username: "other" },
+      { avatar_url: "https://example.test/icon.png" }, { applied_tags: ["123"] },
+    ]) {
+      await assert.rejects(() => buildFreeVideoRegisteredChannelPlan(db, input(extra)),
+        /free_video_registered_channel_invalid/);
+      await assert.rejects(() => buildFreeVideoRegisteredChannelPlan(db, input({
+        toJSON() { return { ...normalized, ...extra }; },
+      })), /free_video_registered_channel_invalid/);
+    }
     for (const bad of [null, 0, "", [], undefined]) {
       await assert.rejects(() => buildFreeVideoRegisteredChannelPlan(db,
         input({ toJSON() { return bad; } })), /free_video_registered_channel_invalid/);
