@@ -2082,6 +2082,51 @@ test("MIG-0509 regression: invalid programmatic batching sizes fail before any d
   assert.equal(scratchCalls, 0);
 });
 
+test("MIG-0509 regression: creator profile and ranked receipts reject malformed or incomplete rows", async () => {
+  const { readUserObjects } = await import("../apps/site/scripts/batchedUserReader.ts");
+  const sqlite = migrated();
+  try {
+    seed(sqlite);
+    const healthy = await readUserObjects(readOnly(sqlite, []), ["creator_a"], NOW);
+    assert.ok(healthy.has("users/creator_a.json"));
+    for (const [kind, corrupt] of [
+      ["profile", () => ({})],
+      ["profile", rows => ({ results: [...rows, { ...rows[0] }] })],
+      ["profile", rows => ({ results: rows.map(row => ({ ...row, id: "foreign" })) })],
+      ["own", () => ({})],
+      ["own", rows => ({ results: rows.map(row => ({ ...row, fn_rank: 2 })) })],
+      ["own", rows => ({ results: rows.map(row => ({ ...row, total_count: 9999 })) })],
+      ["own", rows => ({ results: rows.map(row => ({ ...row, status: "private" })) })],
+      ["collab", () => ({ results: null })],
+    ]) {
+      let injected = false;
+      const adapter = {
+        prepare(sql) {
+          return { bind(...params) {
+            return { async all() {
+              const rows = sqlite.prepare(sql).all(...params);
+              const family = sql.includes("AS fn_member") ? "collab" :
+                sql.includes("AS fn_rank") ? "own" : "profile";
+              if (family === kind) {
+                injected = true;
+                if (kind !== "collab") assert.ok(rows.length > 0, "fixture reaches " + kind);
+                return corrupt(rows);
+              }
+              return { results: rows };
+            } };
+          } };
+        },
+      };
+      await assert.rejects(readUserObjects(adapter, ["creator_a"], NOW), /creator reader:/);
+      assert.equal(injected, true);
+    }
+    assert.deepEqual(await readUserObjects(readOnly(sqlite, []), ["creator_a"], NOW), healthy);
+    assert.equal(sqlite.prepare("PRAGMA quick_check").get().quick_check, "ok");
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("MIG-0509 regression: creator batches respect 100 binds and preserve snapshot bytes", async () => {
   const { readUserObjects } = await import("../apps/site/scripts/batchedUserReader.ts");
   const makeSource = () => {
