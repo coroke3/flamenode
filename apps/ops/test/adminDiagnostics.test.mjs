@@ -1612,14 +1612,16 @@ test("MIG-0736 diagnostic transport refuses redirected and non-JSON receipts bef
   for (const [read, dto] of cases) {
     for (const mime of ["application/json", "Application/JSON; charset=utf-8", "application/json ; charset=UTF-8"]) {
       let calls = 0;
-      assert.equal((await read(async (_, init) => {
+      const result = await read(async (_, init) => {
         calls++;
         assert.equal(init.redirect, "manual");
         assert.equal(init.method, "GET");
         assert.equal(init.cache, "no-store");
         assert.equal(init.credentials, "same-origin");
         return new Response(JSON.stringify(dto), { status: 200, headers: { "content-type": mime } });
-      })).status, "ok");
+      });
+      assert.equal(result.status, "ok");
+      assert.equal(result.data.diagnosticError, undefined, "valid JSON must not yield the local invalid marker");
       assert.equal(calls, 1);
     }
     const denied = [
