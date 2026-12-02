@@ -128,6 +128,34 @@ test("U01 malformed diagnostic DTO and unsupported deep reads fail closed", asyn
     { status: "ok", data: { diagnosticError: "invalid_receipt" } });
   assert.deepEqual(await getAdminSecurity(async () => response(200, { status: "all", ran: true, results: [], error: "unexpected" }), true),
     { status: "ok", data: { diagnosticError: "invalid_receipt" } });
+  // These adapters never send a status filter: each valid server response
+  // must echo "all". A mismatched mode must replace the prior diagnosis.
+  for (const [read, endpoint, rows] of [
+    [fn => getAdminHealth(fn, false), "/api/admin-read/ops/health", operationalResults],
+    [fn => getAdminHealth(fn, true), "/api/admin-read/ops/health?deep=1", deepResults],
+    [fn => getAdminSecurity(fn, true), "/api/admin-read/ops/security?run=1", securityResults],
+  ]) {
+    for (const status of ["all", "warn", "info", "ok"]) {
+      for (const error of [null, "query_failed"]) {
+        let calls = 0;
+        const dto = { status, ran: true, error, results: error ? [] : rows };
+        const actual = await read(async (path, init) => {
+          calls++;
+          assert.equal(path, endpoint);
+          assert.equal(init.cache, "no-store");
+          return response(200, dto);
+        });
+        assert.equal(calls, 1);
+        if (status === "all") {
+          assert.equal(actual.status, "ok");
+          assert.equal(actual.data.status, "all");
+          assert.equal(actual.data.error, error);
+        } else {
+          assert.deepEqual(actual, { status: "ok", data: { diagnosticError: "invalid_receipt" } });
+        }
+      }
+    }
+  }
   assert.deepEqual(await getAdminHealth(async () => response(501, { error: "deep_unsupported" }), true),
     { status: "unsupported" });
   assert.deepEqual(await getAdminSecurity(async () => response(403, { redirect: "/dashboard" }), true),
@@ -1786,6 +1814,10 @@ test("MIG-0736 invalid successful receipt replaces old diagnosis and explicit sa
           () => response(200, { ...healthy("invalid-private"), results: [
             { ...rows[0], count: "0" }, ...rows.slice(1),
           ] }),
+          // Correct row identities alone cannot establish a fresh receipt
+          // for an API response that echoes a different request mode.
+          ...["warn", "info", "ok"].map(status =>
+            () => response(200, { ...healthy("invalid-private"), status })),
           // Schema-valid receipts which fail the existing completeness rules.
           () => { const dto = healthy("invalid-private"); return response(200, {
             ...dto, results: dto.results.slice(0, -1),

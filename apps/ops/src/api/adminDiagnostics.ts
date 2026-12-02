@@ -66,6 +66,23 @@ async function validatedDiagnosticRead<T>(
   return parsed.success ? { status: "ok", data: parsed.data } : invalidReceipt();
 }
 
+// Both public diagnostic adapters request the unfiltered representation.
+// The URL status parameter belongs to the local UI, not the API request.
+// Do not accept a different echoed request mode as a fresh receipt.
+function unfilteredDiagnosticSchema<T extends { status: string }>(
+  schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } },
+) {
+  return {
+    safeParse(value: unknown) {
+      const parsed = schema.safeParse(value);
+      if (!parsed.success || parsed.data.status !== "all") {
+        return { success: false as const };
+      }
+      return parsed;
+    },
+  };
+}
+
 export function getAdminHealth(
   fetchFn: OpsFetch,
   deep: boolean,
@@ -74,7 +91,7 @@ export function getAdminHealth(
   return validatedDiagnosticRead(
     fetchFn,
     `/api/admin-read/ops/health${deep ? "?deep=1" : ""}`,
-    AdminHealthResponseSchema,
+    unfilteredDiagnosticSchema(AdminHealthResponseSchema),
     signal,
   );
 }
@@ -95,7 +112,7 @@ export function getAdminSecurity(
   return validatedDiagnosticRead(
     fetchFn,
     "/api/admin-read/ops/security?run=1",
-    AdminSecurityResponseSchema,
+    unfilteredDiagnosticSchema(AdminSecurityResponseSchema),
     signal,
   );
 }
