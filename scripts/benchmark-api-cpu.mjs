@@ -672,20 +672,19 @@ export function createBenchmarkJsonReport(meta, results) {
       const stats = summarize(rows.map(row => row[0]));
       const validCountMax = index => rows.length > 0 && rows.every(row => row[index] !== null)
         ? rows.reduce((max, row) => Math.max(max, row[index]), 0) : null;
-      const matchesCountCoverage = (index, coverage) => coverage != null
-        && coverage.samples === rows.length
-        && coverage.completeSamples === rows.filter(row => row[index] !== null).length
-        && Number.isSafeInteger(coverage.missingSamples) && coverage.missingSamples >= 0
-        && Number.isSafeInteger(coverage.invalidSamples) && coverage.invalidSamples >= 0
-        && coverage.missingSamples + coverage.invalidSamples === rows.length - coverage.completeSamples;
+      // The serialized tuples collapse missing and invalid counts to null.
+      // Recompute coverage from the originals so swapped classifications
+      // cannot pass simply because their combined count is unchanged.
+      const matchesCountCoverage = (key, coverage) =>
+        matchesReturnedRowScalarRecord(coverage, maximumCountEvidence(originals, key).coverage);
       if (Object.keys(stats).some(key => !Object.is(stats[key], summary[key]))
         || summary.invalidCpuSamples !== rows.filter(row => row[0] === null).length
         || summary.unexpectedStatus !== rows.filter(row => row[2]).length
         || summary.meetsMinSamples !== (stats.n >= MIN_SAMPLES && summary.invalidCpuSamples === 0)
         || !Object.is(summary.maxBytes, validCountMax(3))
         || !Object.is(summary.maxD1Statements, validCountMax(4))
-        || !matchesCountCoverage(3, summary.maxBytesCoverage)
-        || !matchesCountCoverage(4, summary.maxD1StatementsCoverage)) {
+        || !matchesCountCoverage("bytes", summary.maxBytesCoverage)
+        || !matchesCountCoverage("d1", summary.maxD1StatementsCoverage)) {
         throw new Error("benchmark JSON sample and aggregate receipt values differ");
       }
     }

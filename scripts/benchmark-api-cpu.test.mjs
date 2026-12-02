@@ -6006,6 +6006,34 @@ test("MIG-0639: JSON report preserves bounded raw observations and cold receipt 
   assert.ok(Object.values(results[1].samplesByKind).every(rows => rows.length === 0));
   assert.throws(() => createBenchmarkJsonReport({}, [{ id: "A", agg, samples: samples.slice(0, 1) }]), /receipt counts differ/);
   assert.throws(() => createBenchmarkJsonReport({}, [{ id: "A", agg, samples: [...samples, { kind: "unknown" }] }]), /kind missing/);
+  // Null tuples alone cannot distinguish an absent count from an invalid one.
+  for (const kind of ["normal", "limit", "invalid", "cold", "scheduled-warm", "realtime-warm"]) {
+    for (const [key, coverageKey] of [["bytes", "maxBytesCoverage"], ["d1", "maxD1StatementsCoverage"]]) {
+      const make = values => {
+        const samples = values.map(value => ({ kind, cpuMs: 1, status: 200,
+          unexpected: false, bytes: 0, d1: 0, [key]: value }));
+        return { id: "COUNT-COVERAGE", samples, agg: aggregate(samples,
+          { runtimeClass: "S2", resolutionMs: 0.1 }) };
+      };
+      for (const values of [[undefined, undefined, -1, 0], [null, NaN, Infinity, 1],
+        [undefined], [NaN], [0], []]) {
+        const result = make(values);
+        assert.doesNotThrow(() => createBenchmarkJsonReport({}, [result]), kind);
+        const coverage = result.agg.kinds[kind]?.[coverageKey];
+        if (coverage && coverage.missingSamples !== coverage.invalidSamples) {
+          [coverage.missingSamples, coverage.invalidSamples] =
+            [coverage.invalidSamples, coverage.missingSamples];
+          assert.throws(() => createBenchmarkJsonReport({}, [result]),
+            /aggregate receipt values differ/, kind);
+        }
+      }
+      const result = make([undefined, -1, 0]);
+      result.agg.kinds[kind][coverageKey].invalidSamples += 1;
+      result.agg.kinds[kind][coverageKey].missingSamples -= 1;
+      assert.throws(() => createBenchmarkJsonReport({}, [result]),
+        /aggregate receipt values differ/, kind);
+    }
+  }
 });
 
 test("MIG-0639: JSON receipt capacity rejects oversized campaigns before acquiring a target", () => {
