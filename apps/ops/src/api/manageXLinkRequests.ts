@@ -51,7 +51,15 @@ async function reviewXIdLinkRequest(
     // requires revalidation, irrespective of its body or provider message.
     let forbidden = false;
     const result = await send<XIdLinkReviewResult>(async (url, init) => {
-      const response = await fetchFn(url, init);
+      const response = await fetchFn(url, { ...init, redirect: "error" });
+      // A followed redirect, timeout, or server error can occur after the
+      // mutation committed. Do not let a success- or denial-shaped body
+      // certify a result from an untrusted receipt.
+      if (response.redirected || response.status < 200 ||
+          (response.status >= 300 && response.status < 400) ||
+          response.status === 408 || response.status >= 500) {
+        throw new Error("x_link_review_outcome_unknown");
+      }
       if (response.status === 403) {
         forbidden = true;
         // Never parse or wait for the original forbidden response body.

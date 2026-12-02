@@ -294,27 +294,58 @@ test("U03c 401 receipt hides private queue; unmounted receipt cannot refresh or 
   });
 });
 
-test("U03c acknowledged success survives refresh failure; network failure remains retryable without auto-replay", async () => {
-  let calls = 0;
-  let refreshes = 0;
-  const actions = reviewAdapter({
-    approve: async () => { calls++; if (calls === 1) throw new Error("private provider detail"); return success; },
-    onRefresh: () => { refreshes++; throw new Error("private refresh detail"); },
-  });
-  await withReviewBody(actions, async ({ node }) => {
-    await React.act(async () => button(node, "承認").click());
-    assert.equal(calls, 1);
-    assert.equal(refreshes, 0);
-    assert.match(node.querySelector('[role="status"]').textContent, /再読み込み/);
-    assert.doesNotMatch(node.textContent, /private provider detail/);
-    assert.equal(button(node, "承認").disabled, false);
-    await React.act(async () => button(node, "承認").click());
-    assert.equal(calls, 2);
-    assert.equal(refreshes, 1);
-    assert.match(node.querySelector('[role="status"]').textContent, /処理しました.*一覧の再取得に失敗/);
-    assert.doesNotMatch(node.textContent, /private refresh detail/);
-    assert.equal(button(node, "承認").disabled, true);
-  });
+test("U03c unknown result fences only its request; acknowledged success survives refresh failure", async () => {
+  for (const action of ["approve", "reject"]) {
+    for (const failure of ["throw", "unavailable"]) {
+      const calls = [];
+      let refreshes = 0;
+      const mutate = async id => {
+        calls.push(id);
+        if (id === "req/1") {
+          if (failure === "throw") throw new Error("private provider detail");
+          return { status: "unavailable" };
+        }
+        return success;
+      };
+      const actions = reviewAdapter({
+        approve: mutate, reject: mutate,
+        onRefresh: () => { refreshes++; throw new Error("private refresh detail"); },
+      });
+      await withReviewBody(actions, async ({ node, draw }) => {
+        if (action === "reject") await React.act(async () => button(node, "却下").click());
+        await React.act(async () => button(node, action === "approve" ? "承認" : "理由を添えて却下").click());
+        assert.deepEqual(calls, ["req/1"]);
+        assert.equal(refreshes, 0);
+        assert.match(node.querySelector('[role="status"]').textContent, /処理結果を確認できません/);
+        assert.doesNotMatch(node.textContent, /private provider detail/);
+        assert.equal(node.querySelector("textarea"), null);
+        const fenced = () => {
+          assert.equal(button(node, "承認").disabled, true);
+          assert.equal(button(node, "却下").disabled, true);
+          assert.match(node.querySelector("tbody tr").textContent, /再操作停止中/);
+          assert.equal(button(node, "承認", 1).disabled, false);
+        };
+        fenced();
+        await React.act(async () => { button(node, "承認").click(); button(node, "却下").click(); });
+        assert.deepEqual(calls, ["req/1"]);
+        await draw(actions);
+        fenced();
+        const other = { ...actions, authorizationEpoch: "test-authority-next" };
+        await draw(other);
+        fenced();
+        await draw(other, [{ ...row, id: "req/2" }]);
+        await draw(other);
+        fenced();
+        await React.act(async () => button(node, "承認", 1).click());
+        assert.deepEqual(calls, ["req/1", "req/2"]);
+        assert.equal(refreshes, 1);
+        assert.match(node.querySelector('[role="status"]').textContent, /処理しました.*一覧の再取得に失敗/);
+        assert.doesNotMatch(node.textContent, /private refresh detail/);
+        assert.equal(button(node, "承認").disabled, true);
+        assert.equal(button(node, "承認", 1).disabled, true);
+      });
+    }
+  }
 });
 
 test("U03c missing or invalid authority/queue receipt hides private rows and mutation controls", () => {

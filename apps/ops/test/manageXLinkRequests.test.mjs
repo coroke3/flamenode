@@ -119,7 +119,7 @@ test("U03c D-17-3: 401 wins over JSON and non-auth failure messages retain CURRE
       assert.deepEqual(await mutate(async () => response(401, payload), "req1"), { status: "anonymous" });
     }
     assert.deepEqual(await mutate(async () => new Response("not json", { status: 401 }), "req1"), { status: "anonymous" });
-    for (const status of [400, 404, 409, 413, 503]) {
+    for (const status of [400, 404, 409, 413]) {
       const denial = { ok: false, message: "処理できません。" };
       assert.deepEqual(await mutate(async () => response(status, denial), "req1"), { status: "ok", data: denial });
       assert.deepEqual(await mutate(async () => response(status, { ok: true }), "req1"), { status: "unavailable" });
@@ -163,5 +163,41 @@ test("U03c privileged 403 is authoritative before body parsing for both review o
       { status: "forbidden" });
     assert.deepEqual(await mutate(async () => response(409, { ok: false, message: "conflict" }), "req1"),
       { status: "ok", data: { ok: false, message: "conflict" } });
+  }
+});
+
+test("U03c SA-090/091: uncertain HTTP receipts never parse a denial or trigger a redirected write", async () => {
+  for (const mutate of [approveXIdLinkRequest, rejectXIdLinkRequest]) {
+    for (const [status, redirected] of [[0,false], [100,false], [302,false], [307,false],
+      [308,false], [408,false], [500,false], [502,false], [503,false], [504,false],
+      [599,false], [200,true], [401,true], [403,true]]) {
+      for (const payload of [{ ok: false, message: "unconfirmed" }, { ok: true }]) {
+        let calls = 0, bodyReads = 0;
+        const result = await mutate(async (_url, init) => {
+          calls++;
+          assert.equal(init.redirect, "error");
+          assert.equal(init.credentials, "same-origin");
+          assert.equal(init.cache, "no-store");
+          return { status, redirected, ok: status >= 200 && status < 300,
+            json: async () => { bodyReads++; return payload; } };
+        }, "req1");
+        assert.deepEqual(result, { status: "unavailable" });
+        assert.equal(calls, 1);
+        assert.equal(bodyReads, 0);
+      }
+    }
+    assert.deepEqual(await mutate(async (_url, init) => {
+      assert.equal(init.redirect, "error");
+      throw new Error("redirect refused");
+    }, "req1"), { status: "unavailable" });
+    const denied = { ok: false, message: "explicit denial" };
+    for (const status of [200, 400, 404, 409, 413, 422, 429]) {
+      assert.deepEqual(await mutate(async () => response(status, denied), "req1"),
+        { status: "ok", data: denied });
+    }
+    assert.deepEqual(await mutate(async () => response(401, denied), "req1"), { status: "anonymous" });
+    assert.deepEqual(await mutate(async () => response(403, denied), "req1"), { status: "forbidden" });
+    assert.deepEqual(await mutate(async () => response(200, { ok: true }), "req1"),
+      { status: "ok", data: { ok: true } });
   }
 });

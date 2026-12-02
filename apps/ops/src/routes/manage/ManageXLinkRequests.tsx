@@ -107,7 +107,7 @@ type AuthorizedQueue = {
   result: OpsDataState<ManageXLinkRequestsResponse>;
 };
 
-const REVIEW_UNAVAILABLE = "通信または処理中に問題が発生しました。再読み込みしてお試しください。";
+const REVIEW_UNAVAILABLE = "処理結果を確認できません。同じ申請の再操作を停止しました。再読み込みして状態を確認してください。";
 
 function isLinkRequest(row: ManageXLinkRequest): boolean {
   return row.request_type === "new_link" || row.request_type === "existing_link";
@@ -206,6 +206,16 @@ export function ManageXLinkRequestsBody({ data: readOnlyData, reviewActions: pro
     setReason("");
   }
 
+  // Synchronous row-local fence: a later GET or adapter generation in this
+  // mounted queue cannot prove an uncertain POST failed to commit. Other
+  // pending request IDs remain actionable; no automatic replay or refresh.
+  function quarantineUncertain(rowId: string): void {
+    quarantinedRef.current.add(rowId);
+    setQuarantined(new Set(quarantinedRef.current));
+    closeReject();
+    setMessage(REVIEW_UNAVAILABLE);
+  }
+
   async function run(row: ManageXLinkRequest, action: "approve" | "reject"): Promise<void> {
     const adapter = actionsRef.current;
     const token = generation.current;
@@ -236,7 +246,7 @@ export function ManageXLinkRequestsBody({ data: readOnlyData, reviewActions: pro
         return;
       }
       if (result.status !== "ok") {
-        setMessage(REVIEW_UNAVAILABLE);
+        quarantineUncertain(row.id);
         return;
       }
       setMessage(result.data.message ?? (result.data.ok ? "処理しました。" : "処理に失敗しました。"));
@@ -253,7 +263,7 @@ export function ManageXLinkRequestsBody({ data: readOnlyData, reviewActions: pro
         }
       }
     } catch {
-      if (isCurrent() && !denied.current) setMessage(REVIEW_UNAVAILABLE);
+      if (isCurrent() && !denied.current) quarantineUncertain(row.id);
     } finally {
       if (inFlight.current === operation) {
         inFlight.current = null;
@@ -295,6 +305,9 @@ export function ManageXLinkRequestsBody({ data: readOnlyData, reviewActions: pro
                       setReason("");
                     }}>却下</button>
                 </div>
+                {quarantined.has(row.id) ? <p className="fn-text-sm">
+                  再操作停止中。再読み込みして申請の状態を確認してください。
+                </p> : null}
                 {rejectingId === row.id && !acknowledged.has(row.id) && !quarantined.has(row.id) ? <div style={{
                   marginTop: 8, display: "flex", flexDirection: "column", gap: 6, maxWidth: 280,
                 }}>
