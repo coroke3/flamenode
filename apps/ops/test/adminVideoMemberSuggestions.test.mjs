@@ -26,6 +26,7 @@ test("MIG-0730 U02e: exact RH-019 query uses same-origin no-store authenticated 
   assert.equal(seen.init.method, "GET");
   assert.equal(seen.init.credentials, "same-origin");
   assert.equal(seen.init.cache, "no-store");
+  assert.equal(seen.init.redirect, "error");
   assert.deepEqual(seen.init.headers, { accept: "application/json" });
   assert.equal(seen.init.signal, controller.signal);
   assert.deepEqual(found, {
@@ -396,4 +397,65 @@ test("MIG-0730 U02cy: invalid first accessor values cannot become valid after a 
     /member_suggestions_unavailable/,
   );
   assert.equal(reads, 1);
+});
+
+test("MIG-0730 RH-019: redirected and hostile response metadata fail before JSON decoding", async () => {
+  const generic = error => error instanceof Error && error.message === "member_suggestions_unavailable";
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  const receipts = [
+    ...[200, 401, 403, 404, 503].map(status => ({ status, redirected: true })),
+    ...[301, 302, 303, 307, 308].map(status => ({ status })),
+    { status: 0, type: "opaqueredirect" }, { status: 200, type: "opaqueredirect" },
+    { get status() { throw Error("PRIVATE_STATUS"); } },
+    { status: 200, get redirected() { throw Error("PRIVATE_REDIRECT"); } },
+    { status: 200, get type() { throw Error("PRIVATE_TYPE"); } },
+    null, revoked.proxy,
+  ];
+  for (const receipt of receipts) {
+    let calls = 0, reads = 0;
+    const response = receipt === null || receipt === revoked.proxy ? receipt :
+      Object.defineProperty(receipt, "json", { value: async () => { reads++; return result(); } });
+    await assert.rejects(searchAdminVideoMemberXUsers("al", 0, new AbortController().signal,
+      async (path, init) => {
+        calls++;
+        assert.equal(init.redirect, "error");
+        assert.equal(path, "/api/internal/x-users/search?q=al&limit=20&offset=0");
+        return response;
+      }), generic);
+    assert.equal(calls, 1);
+    assert.equal(reads, 0);
+  }
+  const controller = new AbortController();
+  let reads = 0;
+  await assert.rejects(searchAdminVideoMemberXUsers("al", 0, controller.signal,
+    async () => ({
+      status: 200,
+      get redirected() { controller.abort(); return false; },
+      json: async () => { reads++; return result(); },
+    })), generic);
+  assert.equal(reads, 0, "abort during metadata inspection precedes decoding");
+  const recovered = await searchAdminVideoMemberXUsers("al", 0, new AbortController().signal,
+    async () => json(result()));
+  assert.deepEqual(recovered.items, [{ id: "alice", x_name: "Alice", score: 10, matchedBy: "xid_exact" }]);
+});
+
+test("MIG-0730 RH-019: injected array length must be a bounded integer before indexing", async () => {
+  for (const count of [NaN, -1, 0.5, 1.5, "1", null, undefined, Infinity, 21]) {
+    let indices = 0;
+    const items = new Proxy([{ id: "alice", x_name: "Alice" }], {
+      get(target, key, receiver) {
+        if (key === "length") return count;
+        if (key === "0") indices++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    await assert.rejects(searchAdminVideoMemberXUsers("al", 0, new AbortController().signal,
+      async () => ({ status: 200, json: async () => result({ items }) })),
+      /member_suggestions_unavailable/);
+    assert.equal(indices, 0, "invalid lengths must not read candidate rows");
+  }
+  const good = await searchAdminVideoMemberXUsers("al", 0, new AbortController().signal,
+    async () => json(result({ items: Array.from({ length: 20 }, (_, i) => ({ id: "id_" + i, x_name: null })) })));
+  assert.equal(good.items.length, 20);
 });

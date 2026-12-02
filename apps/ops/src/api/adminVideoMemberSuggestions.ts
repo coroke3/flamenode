@@ -38,7 +38,8 @@ function parseSuggestions(
   if (!Array.isArray(rawItems)) throw new Error("member_suggestions_unavailable");
   const count = rawItems.length;
   if (query !== requestedQuery || limit !== SEARCH_LIMIT ||
-      offset !== requestedOffset || count > SEARCH_LIMIT ||
+      offset !== requestedOffset || !Number.isSafeInteger(count) ||
+      count < 0 || count > SEARCH_LIMIT ||
       typeof hasMore !== "boolean" ||
       (nextOffset !== null &&
         (typeof nextOffset !== "number" || !Number.isSafeInteger(nextOffset) ||
@@ -118,6 +119,8 @@ export async function searchAdminVideoMemberXUsers(
         method: "GET",
         credentials: "same-origin",
         cache: "no-store",
+        // Never send an authenticated search to a redirect destination.
+        redirect: "error",
         headers: { accept: "application/json" },
         signal,
       },
@@ -125,12 +128,19 @@ export async function searchAdminVideoMemberXUsers(
   } catch {
     throw new Error("member_suggestions_unavailable");
   }
-  if (signal.aborted || response.status !== 200) {
+  let body: unknown;
+  try {
+    // An injected fetch port may ignore redirect:error or throw while
+    // inspecting response metadata. Reject before decoding any candidates.
+    if (signal.aborted || response.redirected || response.type === "opaqueredirect" ||
+        response.status !== 200) {
+      throw new Error("member_suggestions_unavailable");
+    }
+    if (signal.aborted) throw new Error("member_suggestions_unavailable");
+    body = await response.json();
+  } catch {
     throw new Error("member_suggestions_unavailable");
   }
-  let body: unknown;
-  try { body = await response.json(); }
-  catch { throw new Error("member_suggestions_unavailable"); }
   if (signal.aborted) throw new Error("member_suggestions_unavailable");
   // Do not propagate private/malformed accessor errors from an injected JSON
   // port. A getter may also revoke the AbortSignal during synchronous parsing;
