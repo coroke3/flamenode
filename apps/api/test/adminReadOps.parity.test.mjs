@@ -5451,11 +5451,11 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
 
-  test("MIG-0626 staged audit identities reject empty TEXT before deferred snapshot recovery", () => {
+  test("MIG-0626 staged audit identities reject empty TEXT before deferred snapshot recovery", async () => {
     const {
       buildStagedAuditListComposedSql,
       decodeStagedAuditMetadataIds,
-    } = require("../src/routes/adminRead/audit.ts");
+    } = await import("../src/routes/adminRead/audit.ts");
     const db = createSqlite();
     try {
       const add = (id, target, actor, createdAt) => insert(db, "audit_logs", {
