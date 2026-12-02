@@ -83,6 +83,42 @@ function unfilteredDiagnosticSchema<T extends { status: string }>(
   };
 }
 
+// Main's health schema projects unknown fields away; the merged schema
+// retains checkIds. Use the raw envelope to distinguish protocol stages in
+// both versions, and one catalog validator for both direct and staged reads.
+function hasDiagnosticCatalog(value: unknown): value is { checkIds: unknown } {
+  return typeof value === "object" && value !== null &&
+    Object.prototype.hasOwnProperty.call(value, "checkIds");
+}
+
+function parseDeepHealthCatalog(value: unknown) {
+  const parsed = AdminHealthResponseSchema.safeParse(value);
+  if (!parsed.success) return parsed;
+  const ids = hasDiagnosticCatalog(value) ? value.checkIds : undefined;
+  if (parsed.data.status !== "all" || parsed.data.error !== null ||
+      parsed.data.results.length !== 0 || !Array.isArray(ids) ||
+      ids.length !== FULL_CHECK_IDS.length ||
+      !FULL_CHECK_IDS.every(id => ids.includes(id))) {
+    return { success: false as const };
+  }
+  return parsed;
+}
+
+function healthReadSchema(deep: boolean) {
+  const unfiltered = unfilteredDiagnosticSchema(AdminHealthResponseSchema);
+  return {
+    safeParse(value: unknown) {
+      if (hasDiagnosticCatalog(value)) {
+        // Operational reads never receive a catalog. A legacy direct deep
+        // read may show the valid idle catalog as unsupported, but a mixed
+        // or malformed envelope is an invalid receipt, not an all-clear.
+        return deep ? parseDeepHealthCatalog(value) : { success: false as const };
+      }
+      return unfiltered.safeParse(value);
+    },
+  };
+}
+
 export function getAdminHealth(
   fetchFn: OpsFetch,
   deep: boolean,
@@ -91,7 +127,7 @@ export function getAdminHealth(
   return validatedDiagnosticRead(
     fetchFn,
     `/api/admin-read/ops/health${deep ? "?deep=1" : ""}`,
-    unfilteredDiagnosticSchema(AdminHealthResponseSchema),
+    healthReadSchema(deep),
     signal,
   );
 }
@@ -238,8 +274,7 @@ function selectedDiagnosticSchema<T>(
 ) {
   return {
     safeParse(value: unknown) {
-      if (typeof value === "object" && value !== null &&
-          Object.prototype.hasOwnProperty.call(value, "checkIds")) {
+      if (hasDiagnosticCatalog(value)) {
         return { success: false as const };
       }
       return schema.safeParse(value);
@@ -265,20 +300,7 @@ export async function getAdminDeepHealthCandidate(
   // raw catalog against the pinned upstream allowlist before that stripping.
   const catalog = await validatedDiagnosticRead<AdminHealthResponse>(
     fetchFn, "/api/admin-read/ops/health?deep=1",
-    {
-      safeParse(value: unknown) {
-        const parsed = AdminHealthResponseSchema.safeParse(value);
-        if (!parsed.success) return parsed;
-        const ids = (value as { checkIds?: unknown }).checkIds;
-        if (parsed.data.status !== "all" || parsed.data.error !== null ||
-            parsed.data.results.length !== 0 || !Array.isArray(ids) ||
-            ids.length !== FULL_CHECK_IDS.length ||
-            !FULL_CHECK_IDS.every(id => ids.includes(id))) {
-          return { success: false as const };
-        }
-        return parsed;
-      },
-    }, signal,
+    { safeParse: parseDeepHealthCatalog }, signal,
   );
   if (catalog.status !== "ok" || isInvalidDiagnosticReceipt(catalog.data)) return catalog;
 

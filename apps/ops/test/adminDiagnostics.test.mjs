@@ -163,6 +163,44 @@ test("U01 malformed diagnostic DTO and unsupported deep reads fail closed", asyn
     { status: "forbidden", redirect: "/dashboard" });
 });
 
+test("MIG-0736 direct health read distinguishes a pure deep catalog from mixed receipts", async () => {
+  const invalid = { status: "ok", data: { diagnosticError: "invalid_receipt" } };
+  const catalogs = [deepIds, [...deepIds].reverse(), [], deepIds.slice(1),
+    [...deepIds.slice(1), deepIds[1]], [...deepIds.slice(1), "foreign"], null, "invalid"];
+  for (const deep of [false, true]) {
+    const path = "/api/admin-read/ops/health" + (deep ? "?deep=1" : "");
+    const rows = deep ? deepResults : operationalResults;
+    for (const [index, checkIds] of catalogs.entries()) {
+      for (const resultRows of [[], rows]) {
+        for (const error of [null, "query_failed"]) {
+          const calls = [];
+          const data = await getAdminHealth(async (actual, init) => {
+            calls.push(actual);
+            assert.equal(init.cache, "no-store");
+            return response(200, { status: "all", results: resultRows, error, checkIds });
+          }, deep);
+          assert.deepEqual(calls, [path]);
+          if (deep && index < 2 && resultRows.length === 0 && error === null) {
+            assert.equal(data.status, "ok");
+            assert.equal(data.data.error, null);
+            assert.deepEqual(data.data.results, []);
+          } else {
+            assert.deepEqual(data, invalid);
+          }
+        }
+      }
+    }
+    for (const dto of [
+      { status: "all", results: rows, error: null },
+      { status: "all", results: [], error: null },
+      { status: "all", results: [], error: "query_failed" },
+    ]) {
+      const data = await getAdminHealth(async () => response(200, dto), deep);
+      assert.deepEqual(data, { status: "ok", data: dto });
+    }
+  }
+});
+
 test("U01 CURRENT status filter stays on client; security warning and INFO count are preserved", () => {
   assert.equal(normalizeDiagnosticFilter("warn"), "warn");
   assert.equal(normalizeDiagnosticFilter("unsupported"), "all");
@@ -1819,6 +1857,8 @@ test("MIG-0736 invalid successful receipt replaces old diagnosis and explicit sa
           // for an API response that echoes a different request mode.
           ...["warn", "info", "ok"].map(status =>
             () => response(200, { ...healthy("invalid-private"), status })),
+          ...(Component === AdminHealth ? [[], deepIds, ["foreign"], null].map(checkIds =>
+            () => response(200, { ...healthy("invalid-private"), checkIds })) : []),
           // Schema-valid receipts which fail the existing completeness rules.
           () => { const dto = healthy("invalid-private"); return response(200, {
             ...dto, results: dto.results.slice(0, -1),
