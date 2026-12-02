@@ -10,10 +10,15 @@ function createFakeDb(questions, existingAnswers = []) {
   const calls = {
     deleted: 0,
     inserted: null,
+    assertion: null,
   };
   return {
     calls,
     db: {
+      run(statement) {
+        calls.assertion = statement;
+        return { kind: "assertion", statement };
+      },
       select() {
         selectCount += 1;
         return {
@@ -100,8 +105,10 @@ test("buildReplaceStagePermissionAnswersPlan plans active stage-permission answe
   });
 
   assert.equal(calls.deleted, 0);
-  assert.equal(plan.statements.length, 1);
-  assert.deepEqual(plan.expectedChanges, [1]);
+  assert.equal(plan.statements.length, 2);
+  assert.deepEqual(plan.expectedChanges, [null, 1]);
+  assert.ok(calls.assertion, "question existence assertion precedes answer insert");
+  assert.strictEqual(plan.statements[0].statement, calls.assertion);
   assert.deepEqual(calls.inserted, [
     {
       video_id: "video-1",
