@@ -298,3 +298,25 @@ test("T14 symlinked source roots are rejected; excluded directories remain out o
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("T15 extracted R2 method .call() invocations are audited without flagging KV .call()", () => {
+  const src = [
+    "const head = bucket.head;",
+    'await head.call(bucket, "extracted/literal.json");',
+    "await head.call(bucket, PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY);",
+    "const { put: writeObj } = env.R2;",
+    'await writeObj.call(env.R2, "destructured/call.json", body);',
+    'await bucket.head.call(bucket, "direct/call.json");',
+    "const put = kv.put;",
+    'await put.call(kv, "kv/not-r2.json", "v");',
+  ].join("\n");
+  const hits = extractArtifactKeys(src, "src/extracted.ts");
+  assert.deepEqual(hits.map((h) => [h.kind, h.key]), [
+    ["bucket.head", "extracted/literal.json"],
+    ["bucket.put", "destructured/call.json"],
+    ["bucket.head", "direct/call.json"],
+  ]);
+  assert.deepEqual(hits.unresolved.map((r) => [r.kind, r.expression]), [
+    ["bucket.head", "PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY"],
+  ]);
+});
