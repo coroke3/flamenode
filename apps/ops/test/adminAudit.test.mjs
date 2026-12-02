@@ -13,7 +13,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { parseAuditListQuery, auditListApiPath, auditViewHref, auditDetailHref, auditDetailSegment } from "../.test-dist/apps/ops/src/lib/auditListQuery.js";
-import { createAdminAuditApi } from "../.test-dist/apps/ops/src/api/adminAudit.js";
+import { createAdminAuditApi, validAuditListScope } from "../.test-dist/apps/ops/src/api/adminAudit.js";
 import { AuditListContent, parseChangedKeys, parseAuditActorSnapshot } from "../.test-dist/apps/ops/src/routes/admin/AuditList.js";
 import { AdminAuditDetailRoute, OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
 import { createOpsApi } from "../.test-dist/apps/ops/src/api/account.js";
@@ -112,7 +112,7 @@ test("MIG-0733 U01: list uses same-origin, no-store and validates response (fail
     requests.push([url,init]);
     return new Response(JSON.stringify(sample),{status:200});
   });
-  const result=await api.list(parseAuditListQuery("?actor=u1"));
+  const result=await api.list(parseAuditListQuery("?actor=op1"));
   assert.equal(result.status,"ok");
   assert.equal(result.data.rows.length,1);
   assert.equal(requests[0][1].credentials,"same-origin");
@@ -1816,7 +1816,8 @@ test("MIG-0733 U04: actual OpsRoutes gate all four audit views before fetching a
   }
   const nextListPath="/api/admin-read/audit?actor=op2&limit=25";
   const nextMarker="NEW_AUDIT_CANARY";
-  const nextList={...list,limit:25,rows:[row({actor_user_id:"op2",actor_snapshot_json:JSON.stringify({discord_name:nextMarker,x_name:null,x_user_id:null})})]};
+  const nextList={...list,limit:25,rows:[row({actor_user_id:"op2",actor_snapshot_json:JSON.stringify({discord_name:nextMarker,x_name:null,x_user_id:null})})],
+    operators:[{id:"op2",name:"運営者2",active_x_user_id:null,x_name:null}]};
   try {
     for (const [key,value] of Object.entries(globals)) Object.defineProperty(globalThis,key,{configurable:true,writable:true,value});
     for (const scenario of cases) {
@@ -2006,4 +2007,51 @@ test("MIG-0733 U03: repeated settings form submits do not duplicate an in-flight
     for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
     dom.window.close();
   }
+});
+
+
+test("MIG-0733 U01: private list receipt stays inside exact query, limit and actor scope", async () => {
+  const start = Date.parse("2026-12-02T00:00:00+09:00") / 1000;
+  const end = start + 86399;
+  const query = parseAuditListQuery("?table=videos&operation=update&actor=op1&record=v1&restore_status=not_restorable&since=2026-12-02&until=2026-12-02&limit=2");
+  const valid = { ...sample, limit:2, rows:[row({created_at:end}),row({id:"aud-2",created_at:start})] };
+  const variants = [
+    [valid,true],
+    [{...valid,rows:[valid.rows[0]],truncated:true},true],
+    [{...valid,rows:[],operators:[],truncated:true},true],
+    [{...valid,operators:[]},true],
+    [{...valid,limit:50},false],
+    [{...valid,rows:[...valid.rows,row({id:"aud-3",created_at:start})]},false],
+    [{...valid,rows:[valid.rows[0],valid.rows[0]]},false],
+    [{...valid,operators:[...valid.operators,{...valid.operators[0],id:"OTHER_PRIVATE_ACTOR"}]},false],
+    [{...valid,rows:[],operators:valid.operators},false],
+  ];
+  for(const change of [
+    {table_name:"events"},{operation:"DELETE"},{actor_user_id:"other"},
+    {target_id:"different"},{restore_status:"expired"},
+    {created_at:start-1},{created_at:end+1},
+  ]) variants.push([{...valid,rows:[{...valid.rows[0],...change}],operators:[]},false]);
+  for(const [data,accepted] of variants) {
+    assert.equal(validAuditListScope(data,query),accepted);
+    let reads=0;
+    const result=await createAdminAuditApi(async(url,init)=>{
+      reads++;
+      assert.equal(url,auditListApiPath(query));
+      assert.equal(init.method,"GET");
+      return new Response(JSON.stringify(data),{status:200});
+    }).list(query);
+    assert.equal(result.status,accepted?"ok":"unavailable");
+    assert.equal(reads,1);
+    if(!accepted)assert.deepEqual(result,{status:"unavailable"});
+  }
+  // CURRENT and staged producers differ on calendar rollover; only valid
+  // dates establish a common predicate, not an invented stricter contract.
+  for(const invalid of ["2026-02-30","2026-13-01","not-date"]) {
+    const q=parseAuditListQuery("?since="+invalid);
+    assert.equal(validAuditListScope(sample,q),true);
+  }
+  const leap=parseAuditListQuery("?since=2024-02-29&until=2024-02-29");
+  const at=Date.parse("2024-02-29T23:59:59+09:00")/1000;
+  assert.equal(validAuditListScope({...sample,rows:[row({created_at:at})]},leap),true);
+  assert.equal(validAuditListScope({...sample,rows:[row({created_at:at+1})]},leap),false);
 });

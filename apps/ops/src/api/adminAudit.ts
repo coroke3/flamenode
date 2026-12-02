@@ -138,6 +138,37 @@ const MIG_0626_PAYLOAD_CHUNK_CHARS = 10_000;
 const MAX_PAYLOAD_CHARS = 1_000_000;
 const MAX_PAYLOAD_CHUNKS = 100;
 
+/** Both the current and staged audit producer apply these exact predicates
+ * and the requested row limit. An unrelated row or actor is not a valid
+ * private receipt, even if its individual fields pass the DTO schema.
+ * Invalid date strings are not used as proof of scope: producer versions
+ * differ in their treatment of calendar-overflow dates.
+ */
+export function validAuditListScope(data: AdminAuditListResponse, query: AuditListQuery): boolean {
+  if (data.limit !== query.limit || data.rows.length > query.limit ||
+      new Set(data.rows.map(row => row.id)).size !== data.rows.length) return false;
+  const actors = new Set(data.rows.map(row => row.actor_user_id).filter(Boolean));
+  if (data.operators.some(operator => !actors.has(operator.id))) return false;
+  const boundary = (raw: string, end: boolean): number | null => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return null;
+    const timestamp = Date.parse(raw + (end ? "T23:59:59+09:00" : "T00:00:00+09:00"));
+    if (!Number.isFinite(timestamp)) return null;
+    // Round-trip the JST calendar date rather than accepting JS rollover.
+    const localDay = new Date(timestamp + 9 * 3600 * 1000).toISOString().slice(0, 10);
+    return localDay === raw ? Math.floor(timestamp / 1000) : null;
+  };
+  const since = boundary(query.since, false);
+  const until = boundary(query.until, true);
+  return data.rows.every(row =>
+    (!query.table || row.table_name === query.table) &&
+    (!query.operation || row.operation === query.operation) &&
+    (!query.actor || row.actor_user_id === query.actor) &&
+    (!query.record || row.target_id === query.record) &&
+    (!query.restore_status || row.restore_status === query.restore_status) &&
+    (since === null || row.created_at >= since) &&
+    (until === null || row.created_at <= until));
+}
+
 export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(input, init)): AuditAuditApi {
   // Audit reads must never accept a followed redirect as a schema-shaped payload.
   // Keep this local to the audit API; shared getJson semantics for other Ops routes remain unchanged.
@@ -210,7 +241,8 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
         return { ...rawRow, actor_snapshot_json: null };
       });
       const parsed = AdminAuditListResponseSchema.safeParse({ ...result.data, rows: schemaRows });
-      if (!parsed.success || rawRows.length !== parsed.data.rows.length) {
+      if (!parsed.success || rawRows.length !== parsed.data.rows.length ||
+          !validAuditListScope(parsed.data, query)) {
         return { status: "unavailable" };
       }
       const rows: AdminAuditListResponseWithDiffSummary["rows"] = [];
