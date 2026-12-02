@@ -259,6 +259,22 @@ function fullSnapshotPredicate(table: typeof eventCustomQuestions | typeof video
   if (predicates.some(predicate => predicate === undefined)) return sql`0`;
   return and(...predicates);
 }
+/** Accept valid UTF-16 surrogate pairs; reject only unpaired code units so
+ * supplementary Unicode remains lossless through JSON1 TEXT comparisons.
+ */
+function isWellFormedSnapshotText(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
 /** One JSON tuple bind per server-owned before-image. Keep a single DELETE
  * and the adjacent expectedChanges assertion even at the 20/18 row caps.
  * Static schema columns determine every identifier/path; user values stay bound.
@@ -285,7 +301,7 @@ function buildBoundedSnapshotDelete(
       if (!Object.hasOwn(row, key)) return false;
       const value = tuple[index];
       return value === null ||
-        (column.dataType === "string" && typeof value === "string" && !/[\uD800-\uDFFF]/u.test(value)) ||
+        (column.dataType === "string" && typeof value === "string" && isWellFormedSnapshotText(value)) ||
         (column.dataType === "number" && typeof value === "number" && Number.isSafeInteger(value));
     });
     return complete ? JSON.stringify(tuple) : "null";

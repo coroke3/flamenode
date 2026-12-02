@@ -2382,7 +2382,7 @@ test("MIG-0652 U03t SQLite: cap-sized full before-image deletes fit D1 bind ceil
   const { assertAtomicAuditMutationBindLimits } =
     await import("@flamenode/server-core/audit/mutate");
   for (const scenario of ["unchanged", "last answer same-second edit",
-    "last question same-second edit", "late answer"]) {
+    "last question same-second edit", "late answer", "unpaired surrogate snapshot"]) {
     const f = createAtomicCreateHarness();
     try {
       seedCreateActor(f.sqlite);
@@ -2391,20 +2391,24 @@ test("MIG-0652 U03t SQLite: cap-sized full before-image deletes fit D1 bind ceil
       // This deletes those rows; it never creates more than the allowed four.
       const existing = Array.from({ length: 18 }, (_, i) => ({
         ...makeStageQuestionDiffRow("stage_permission_legacy_" + i),
-        id: "stage_cap_q" + i, event_id: event.id, label: "Legacy stage " + i,
+        id: "stage_cap_q" + i, event_id: event.id, label: "Legacy stage " + i + (i === 17 ? String.fromCodePoint(0x1f600) : ""),
         description: "description", placeholder: "placeholder", options_json: "[]",
         max_length: 3000, created_at: now - 100, updated_at: now - 10,
       }));
       const deletedAnswers = Array.from({ length: 20 }, (_, i) => ({
         video_id: "stage_cap_v" + i, event_id: event.id,
         question_id: existing[i % existing.length].id,
-        answer_text: "Answer " + i, answer_json: "[]",
+        answer_text: "Answer " + i + (i === 19 ? String.fromCodePoint(0x1f600) : ""), answer_json: "[]",
         created_at: now - 100, updated_at: now - 10,
       }));
       for (const row of existing) insert(f.sqlite, "event_custom_questions", row);
       for (const row of deletedAnswers) insert(f.sqlite, "video_custom_answers", row);
+      const plannedDeletedAnswers = deletedAnswers.map(row => ({ ...row }));
+      if (scenario === "unpaired surrogate snapshot") {
+        plannedDeletedAnswers[19].answer_text = String.fromCharCode(0xd800);
+      }
       const stage = buildStageQuestionD1MutationBatch({
-        db: f.db, eventId: event.id, existing, next: [], deletedAnswers,
+        db: f.db, eventId: event.id, existing, next: [], deletedAnswers: plannedDeletedAnswers,
         actorUserId: "u_admin", callerQueryCount: 18,
       });
       assert.equal(stage.ok, true, scenario);
