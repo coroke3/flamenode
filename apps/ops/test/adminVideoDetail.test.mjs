@@ -538,6 +538,38 @@ test("MIG-0729 U02: 400/422 validation must not refresh; 409/5xx conflicts do", 
     "HTTP validation failure must never become success even if JSON says ok:true");
 });
 
+test("MIG-0729 U02: only HTTP 200 is a committed mutation receipt", async () => {
+  const form = new FormData();
+  form.set("video_id", "v1");
+  form.set("status", "private");
+  form.set("case_type", "void");
+  const unknown = {
+    ok: false,
+    message: "通信状態を確認し、作品の現在の状態を再取得してください。",
+    retryable: true,
+  };
+  const statuses = [201, 202, 203, 204, 205, 206, 207, 208, 226];
+  for (const kind of ["approve", "approveAndNext", "setStatus", "moderation"]) {
+    for (const status of statuses) {
+      let calls = 0;
+      const response = status === 204 || status === 205
+        ? new Response(null, { status })
+        : json(status, { ok: true, message: "uncommitted acknowledgement" });
+      const fetchFn = async (_path, init) => {
+        calls++;
+        assert.equal(init.method, "POST");
+        assert.equal(init.redirect, "manual");
+        return response;
+      };
+      const action = kind === "moderation" ? createModerationCaseAction(fetchFn)
+        : createAdminVideoStatusActions(fetchFn)[kind];
+      assert.deepEqual(await action(form), unknown, `HTTP ${status} is not a committed receipt`);
+      assert.equal(calls, 1, "an uncertain status must never replay the mutation");
+      assert.equal(response.bodyUsed, false, "unexpected 2xx body must not be accepted or consumed");
+    }
+  }
+});
+
 test("MIG-0729 U02: all provisional writes refuse redirect and opaque receipts without reading or replaying them", async () => {
   const form = new FormData();
   form.set("video_id", "v1");

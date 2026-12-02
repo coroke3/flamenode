@@ -67,6 +67,12 @@ async function post(
     if (res.status === 403) return { ok: false, message: "管理者権限がありません。", retryable: true };
     if (res.status === 404 || res.status === 501)
       return { ok: false, message: "管理者APIを利用できません。" };
+    // The CURRENT action is synchronous. An unexpected 2xx such as 202
+    // Accepted or 206 Partial Content is not a committed mutation receipt.
+    // Do not parse an optimistic success body; require the canonical 200.
+    if (res.status >= 200 && res.status < 300 && res.status !== 200) {
+      throw new Error("Unexpected non-final admin video mutation status");
+    }
     const parsed = resultFromResponse(await res.json());
     if (!parsed) return { ok: false, message: "管理者APIの応答が不正です。", retryable: true };
     if (res.status < 200 || res.status >= 300) {
