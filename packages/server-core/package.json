@@ -117,7 +117,8 @@
     "./video/freeVideoInsertPlan": "./src/video/freeVideoInsertPlan.ts",
     "./video/slotGrouping": "./src/video/slotGrouping.ts",
     "./video/memberSubmissionBaseline": "./src/video/memberSubmissionBaseline.ts",
-    "./video/memberChapterIdentity": "./src/video/memberChapterIdentity.ts"
+    "./video/memberChapterIdentity": "./src/video/memberChapterIdentity.ts",
+    "./video/softwareLabels": "./src/video/softwareLabels.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
