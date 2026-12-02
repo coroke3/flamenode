@@ -115,6 +115,7 @@
     "./video/freeVideoRebuildTargets": "./src/video/freeVideoRebuildTargets.ts",
     "./video/freeVideoRow": "./src/video/freeVideoRow.ts",
     "./video/freeVideoInsertPlan": "./src/video/freeVideoInsertPlan.ts",
+    "./video/freeVideoCustomQuestionRead": "./src/video/freeVideoCustomQuestionRead.ts",
     "./video/slotGrouping": "./src/video/slotGrouping.ts",
     "./video/memberSubmissionBaseline": "./src/video/memberSubmissionBaseline.ts",
     "./video/memberChapterIdentity": "./src/video/memberChapterIdentity.ts",
