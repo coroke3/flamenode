@@ -739,3 +739,48 @@ test("T72: prototype-named vars participate in Worker Env binding collision chec
     }
   }
 });
+
+
+test("T73: tracked Cron design budget cannot be bypassed by matching ledger edits",()=>{
+  const baseRows=readInventoryRows(docs);
+  assert.equal(baseRows.filter(row=>row.kind==="cron").length,3);
+  // 7,52 is one expression; equal expressions on different Workers count twice.
+  const sourceByPath={[fastPath]:fast,[contentPath]:content,[syncPath]:sync};
+  const append=(markdown,path,expression)=>markdown.replace("**Counts (tracked source only):**",
+    "| "+path+" | cron | triggers.crons | "+expression+" | test owner | test retirement |\n\n**Counts (tracked source only):**");
+  const withCron=(source,expression)=>source.replace(/(crons\s*=\s*\[[^\n]*)(\])/,(_,start,end)=>start+", "+JSON.stringify(expression)+end);
+  let ledger=docs;
+  for(const [path,expression] of [[fastPath,"7,52 * * * *"],[contentPath,"45 * * * *"]]) {
+    const changed=withCron(sourceByPath[path],expression);
+    assert.notEqual(changed,sourceByPath[path]);
+    sourceByPath[path]=changed;
+    ledger=append(ledger,path,expression);
+  }
+  const five=checkResidualInventory({sources:sourceByPath,markdown:ledger});
+  assert.deepEqual(five.missing,[]);
+  assert.deepEqual(five.stale,[]);
+  assert.equal(five.declaredCount,38);
+  assert.equal(readInventoryRows(ledger).filter(row=>row.kind==="cron").length,5);
+  const six={...sourceByPath,[syncPath]:withCron(sync,"59 * * * *")};
+  const ledgerSix=append(ledger,syncPath,"59 * * * *");
+  assert.equal(readInventoryRows(ledgerSix).filter(row=>row.kind==="cron").length,6);
+  assert.throws(()=>checkResidualInventory({sources:six,markdown:ledgerSix}),
+    /tracked Cron expression budget exceeded: 6 > 5/);
+  // An undocumented sixth expression cannot pass either.
+  assert.throws(()=>checkResidualInventory({sources:six,markdown:ledger}),
+    /tracked Cron expression budget exceeded: 6 > 5/);
+});
+
+test("T74: two tracked templates cannot deploy the same named Worker even with matching inventory",()=>{
+  for(const [path,source,name] of [[fastPath,fast,"flamenode-fast-jobs"],
+    [contentPath,content,"flamenode-content-jobs"],[syncPath,sync,"flamenode-sync-jobs"]]) {
+    const changed=source.replace('name = "'+name+'"','name = "flamenode-web"');
+    assert.notEqual(changed,source);
+    const row=docs.split("\n").find(line=>line.includes(path)&&line.includes("| worker.name |"));
+    assert.ok(row);
+    const ledger=docs.replace(row,row.replace(name,"flamenode-web"));
+    assert.notEqual(ledger,docs);
+    assert.throws(()=>checkResidualInventory({sources:{[path]:changed},markdown:ledger}),
+      /duplicate Worker deployment name/);
+  }
+});

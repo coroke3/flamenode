@@ -383,6 +383,23 @@ export function checkResidualInventory({root,markdown,sources}={}) {
   if(untracked.length) throw Error("unreviewed Worker Wrangler configs: "+untracked.join(", "));
   const docs=readInventoryRows(markdown??readFileSync(resolve(base,"docs/migration/RESIDUAL_INVENTORY.md"),"utf8"));
   const code=CONFIGS.flatMap(file=>extractConfigRows(sources?.[file]??readFileSync(resolve(base,file),"utf8"),file));
+  // MIG-0908 / PHASE_8_9_SPEC: enforce the project's Free Tier
+  // design ceiling even when a changed inventory matches the source.
+  // Count expressions, not firings or distinct expression strings:
+  // two Workers with the same schedule consume two declarations.
+  // This is a lower bound for account usage, never a provider quota pass.
+  const cronCount=code.filter(r=>r.kind==="cron").length;
+  const maxTrackedCronExpressions=5;
+  if(cronCount>maxTrackedCronExpressions)
+    throw Error("tracked Cron expression budget exceeded: "+cronCount+" > "+maxTrackedCronExpressions+" (MIG-0908; review required)");
+  // Two templates deploying the same named Worker are not independent
+  // retirement targets, even if both names are documented in the ledger.
+  const workerNames=new Set();
+  for(const row of code) {
+    if(row.kind!=="worker.name") continue;
+    if(workerNames.has(row.value)) throw Error("duplicate Worker deployment name (MIG-0908; review required)");
+    workerNames.add(row.value);
+  }
   const documentation=new Set(docs.map(signature)), declaration=new Set(code.map(signature));
   return {
     missing:code.filter(r=>!documentation.has(signature(r))),
