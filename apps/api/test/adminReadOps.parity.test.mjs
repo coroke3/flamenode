@@ -1313,7 +1313,11 @@ if (runUnderRootTsx(import.meta.url)) {
         ["snapshot-three-chunks", "z".repeat(STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES * 2 + 1)],
       ];
       for (const [id, value] of textCases) add(id, value);
-      add("snapshot-empty-blob", Buffer.alloc(0));
+      // Seed the storage class explicitly rather than relying on an empty
+      // typed-array bind's native SQLite adapter representation.
+      db.prepare("INSERT INTO audit_logs VALUES (?,?,?,?,X'')").run(
+        "snapshot-empty-blob", T0, "actor-snapshot-empty-blob", T0 + 3600);
+      capturePin("snapshot-empty-blob");
       add("snapshot-blob", Buffer.from([0x00, 0x80, 0xef, 0xbb, 0xbf, 0xff, 0x41]));
       db.exec(
         "INSERT INTO audit_logs (id,created_at,actor_user_id,expires_at,actor_snapshot_json) " +
@@ -1478,15 +1482,48 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(read("snapshot-mutate-expiry", 0, T0, expiryPin).status, "unavailable");
 
       const validPin = pinFor("snapshot-empty-text");
+      const idHex = value => Buffer.from(value, "utf8").toString("hex").toUpperCase();
       const validReceipt = {
-        audit_id: validPin.id, created_at: validPin.createdAt,
-        actor_user_id: validPin.actorUserId, expires_at: validPin.expiresAt,
+        audit_id_hex: idHex(validPin.id), created_at: validPin.createdAt,
+        actor_user_id_hex: idHex(validPin.actorUserId), expires_at: validPin.expiresAt,
         storage: validPin.storage, byte_length: validPin.byteLength, chunk_offset: 0, chunk_hex: "",
       };
       assert.equal(decodeStagedAuditSnapshotChunk({ ...validReceipt, chunk_hex: "41" }, 0, validPin, T0).status,
         "unavailable", "a receipt cannot claim more bytes than the pinned object");
-      assert.equal(decodeStagedAuditSnapshotChunk({ ...validReceipt, audit_id: "other" }, 0, validPin, T0).status,
-        "unavailable");
+      for (const key of ["audit_id_hex", "actor_user_id_hex"]) {
+        for (const bad of [undefined, null, 123, "", "0", "GG", "80", "00",
+          "EFBBBF00", "A".repeat(1024), idHex("different")]) {
+          assert.deepEqual(decodeStagedAuditSnapshotChunk(
+            { ...validReceipt, [key]: bad }, 0, validPin, T0), { status: "unavailable" });
+        }
+        let calls = 0;
+        const accessor = { ...validReceipt };
+        Object.defineProperty(accessor, key, { get() { calls++; return validReceipt[key]; } });
+        assert.deepEqual(decodeStagedAuditSnapshotChunk(accessor, 0, validPin, T0),
+          { status: "unavailable" });
+        assert.equal(calls, 0);
+      }
+      // Leading BOM is a real character in the admitted identity, not whitespace.
+      const identityCases = [
+        ["\uFEFFaudit", "\uFEFFactor"],
+        ["\uFEFF", "actor-bom-only"],
+        ["audit-actor-bom", "\uFEFF"],
+        ["audit-mid\uFEFF雪", "actor-mid\uFEFF😀"],
+        ["\uFFFD", "\uFFFD"],
+      ];
+      for (const [id, actor] of identityCases) {
+        const payload = "a".repeat(size - 1) + "雪" + "\u0000\uFEFF😀";
+        add(id, payload, { actorUserId: actor });
+        const pin = pinFor(id);
+        const row = query.get(...prepareStagedAuditSnapshotChunkBindings(pin, 0, T0));
+        assert.equal(row.audit_id_hex, idHex(id));
+        assert.equal(row.actor_user_id_hex, idHex(actor));
+        assert.equal(Object.hasOwn(row, "audit_id"), false);
+        assert.equal(Object.hasOwn(row, "actor_user_id"), false);
+        assert.equal(readAllHex(id), idHex(payload));
+        assert.deepEqual(decodeStagedAuditSnapshotChunk(
+          { ...row, audit_id_hex: idHex(id + "x") }, 0, pin, T0), { status: "unavailable" });
+      }
       let getterCalls = 0;
       const accessorReceipt = { ...validReceipt };
       Object.defineProperty(accessorReceipt, "storage", {
@@ -5948,6 +5985,35 @@ if (runUnderRootTsx(import.meta.url)) {
         }
         return { bytes: Buffer.concat(chunks), chunkCount: chunks.length };
       };
+
+      // Exercise exact list-to-chunk identity recovery using the real local
+      // Workerd D1 binding. BOM in payload alone does not cover identity BOM.
+      for (const [id, actor, target] of [
+        ["\uFEFFaudit-leading-bom", "\uFEFFactor-leading-bom", "target-id-bom"],
+        ["\uFEFF", "actor-id-bom-only", "target-id-bom-only"],
+        ["audit-actor-bom-only", "\uFEFF", "target-actor-bom-only"],
+        ["audit-mid\uFEFF雪", "actor-mid\uFEFF😀", "target-id-mid-bom"],
+      ]) {
+        await db.prepare('INSERT INTO "user" (id,name,active_x_user_id) VALUES (?,?,?)')
+          .bind(actor, "Historical identity control", null).run();
+        const payload = "x".repeat(2047) + "雪" + "\u0000\uFEFF😀";
+        await insertAudit.bind(
+          id, "videos", target, "UPDATE", actor, null,
+          "normal", "none", "not_restorable", Buffer.byteLength(payload, "utf8"), null, T0 + 3,
+          null, null, null, null, payload, "identity reason", null, null, null,
+        ).run();
+        const list = await readTarget(target);
+        const identityPin = preparePin(list.rows[0]);
+        assert.deepEqual(identityPin, { id, createdAt: T0 + 3, actorUserId: actor,
+          expiresAt: null, storage: "text", byteLength: Buffer.byteLength(payload, "utf8") });
+        const recovered = await readPinnedSnapshotBytes(identityPin);
+        assert.equal(recovered.chunkCount, 2);
+        assert.deepEqual(recovered.bytes, Buffer.from(payload, "utf8"));
+        assert.equal(lastChunkRow.audit_id_hex, Buffer.from(id, "utf8").toString("hex").toUpperCase());
+        assert.equal(lastChunkRow.actor_user_id_hex, Buffer.from(actor, "utf8").toString("hex").toUpperCase());
+        assert.equal(Object.hasOwn(lastChunkRow, "audit_id"), false);
+        assert.equal(Object.hasOwn(lastChunkRow, "actor_user_id"), false);
+      }
 
       const blobBytes = new Uint8Array(4098);
       blobBytes.set([0x00, 0xef, 0xbb, 0xbf, 0x80, 0xff, 0xef, 0xbf, 0xbd], 0);

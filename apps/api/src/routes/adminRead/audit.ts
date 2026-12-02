@@ -1528,9 +1528,9 @@ export const STAGED_AUDIT_SNAPSHOT_CHUNK_SQL = [
   "WITH requested(chunk_offset) AS (VALUES (?))",
   "SELECT",
   "  requested.chunk_offset AS chunk_offset,",
-  "  id AS audit_id,",
+  "  hex(CAST(id AS BLOB)) AS audit_id_hex,",
   "  created_at,",
-  "  actor_user_id,",
+  "  hex(CAST(actor_user_id AS BLOB)) AS actor_user_id_hex,",
   "  expires_at,",
   "  CASE",
   "    WHEN actor_snapshot_json IS NULL THEN 'null'",
@@ -1662,8 +1662,9 @@ export function prepareStagedAuditSnapshotPinFromListRow(
 }
 
 /**
- * Validate the provider-safe ASCII-hex receipt without decoding UTF-8.
- * Every byte, including NUL/BOM/malformed UTF-8 and BLOB bytes, remains intact.
+ * Validate the provider-safe ASCII-hex receipt; decode only the bounded
+ * lookup identities with fatal UTF-8 and BOM preservation, never the payload.
+ * Every snapshot byte, including NUL/BOM/malformed UTF-8 and BLOB bytes, remains intact.
  * The decoder rechecks every pinned row field and rejects an expired pin.
  * The single bound offset drives both the SQL slice and its receipt; reject
  * a stale/equal-length chunk returned for any other requested position.
@@ -1689,9 +1690,17 @@ export function decodeStagedAuditSnapshotChunk(
   if (!bindings) return unavailable();
   const [, pinId, pinCreatedAt, pinActorUserId, pinExpiresAt, , pinStorage, pinByteLength] = bindings;
 
-  const auditId = read(row, "audit_id");
+  // Keep the same byte-exact identities as the admitted list receipt.
+  // Reject malformed/oversized provider data before allocating decode buffers.
+  const auditIdHex = read(row, "audit_id_hex");
+  const actorUserIdHex = read(row, "actor_user_id_hex");
+  if (typeof auditIdHex !== "string" || typeof actorUserIdHex !== "string" ||
+      auditIdHex.length + actorUserIdHex.length > STAGED_AUDIT_SNAPSHOT_PIN_ID_BYTES * 2) {
+    return unavailable();
+  }
+  const auditId = decodeStagedAuditOperatorTextHex(auditIdHex);
   const createdAt = read(row, "created_at");
-  const actorUserId = read(row, "actor_user_id");
+  const actorUserId = decodeStagedAuditOperatorTextHex(actorUserIdHex);
   const expiresAt = read(row, "expires_at");
   const storage = read(row, "storage");
   const byteLength = read(row, "byte_length");
