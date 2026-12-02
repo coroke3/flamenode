@@ -1518,6 +1518,57 @@ function scoreDiagnosticWrapperSource(scoreSource,rootDir,buildTag) {
   ].join("\n");
 }
 
+// Local diagnostic counter: attempted terminal executions (including failures).
+// Prepare/bind are not executions; a batch contributes each member once.
+// Ambiguous exec/session/dump are unsupported, not provider billing estimates.
+export const BACKGROUND_D1_COUNT_SEMANTICS = "execution-requests-v1";
+export function createBackgroundD1Counter(env) {
+  let count = 0, invalid = false;
+  const originals = new WeakMap();
+  const reject = () => { invalid = true; throw Error("unsupported background D1 counter operation"); };
+  const add = n => {
+    if (!Number.isSafeInteger(count + n)) return reject();
+    count += n;
+  };
+  const wrap = native => {
+    if (!native || typeof native !== "object") return reject();
+    const stmt = {};
+    for (const name of ["bind", "first", "all", "run", "raw"]) {
+      stmt[name] = (...args) => {
+        const method = native[name];
+        if (typeof method !== "function") return reject();
+        if (name === "bind") return wrap(Reflect.apply(method, native, args));
+        add(1);
+        return Reflect.apply(method, native, args);
+      };
+    }
+    originals.set(stmt, native);
+    return Object.freeze(stmt);
+  };
+  const db = env.DB;
+  if (!db) return { env, receipt: () => count };
+  const facade = Object.freeze({
+    prepare(...args) {
+      if (typeof db.prepare !== "function") return reject();
+      return wrap(Reflect.apply(db.prepare, db, args));
+    },
+    batch(list) {
+      if (!Array.isArray(list) || typeof db.batch !== "function") return reject();
+      const native = [];
+      for (const stmt of list) {
+        if (!originals.has(stmt)) return reject();
+        native.push(originals.get(stmt));
+      }
+      add(native.length);
+      return Reflect.apply(db.batch, db, [native]);
+    },
+    exec: reject,
+    withSession: reject,
+    dump: reject,
+  });
+  return { env: { ...env, DB: facade }, receipt: () => invalid ? null : count };
+}
+
 export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0", scoreSource = null) {
   if (scoreSource !== null) return scoreDiagnosticWrapperSource(scoreSource,rootDir,buildTag);
   const fullPath = path.join(rootDir, entry).replaceAll("\\", "/");
@@ -1533,16 +1584,9 @@ export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0",
     "let entry;",
     "const getEntry = async () => entry ??= (await import(" + JSON.stringify(fullPath) + ")).default;",
     "const fixedTime = " + FIXED_TIME + ";",
-    "const counts = { acked: 0, retried: 0, d1: 0 };",
-    "const countingEnv = env => {",
-    "  if (!env.DB) return env;",
-    "  const db = new Proxy(env.DB, { get(target, prop) {",
-    "    const value = target[prop];",
-    "    if (typeof value !== 'function') return value;",
-    "    return (...args) => { if (prop === 'prepare' || prop === 'batch' || prop === 'exec') counts.d1++; return value.apply(target, args); };",
-    "  } });",
-    "  return { ...env, DB: db };",
-    "};",
+    "const counts = { acked: 0, retried: 0 };",
+    "const d1CountSemantics = " + JSON.stringify(BACKGROUND_D1_COUNT_SEMANTICS) + ";",
+    createBackgroundD1Counter.toString(),
     "// Canonical wake body (parseQueueWakeMessage); invalid = deliberately malformed, must be skipped.",
     "const wakeBody = (wakeKind, valid, i) => valid",
     "  ? { version:1, kind:wakeKind, source:'recovery', requested_at: Math.floor(fixedTime/1000), trace_id:'bench-' + i }",
@@ -1599,12 +1643,13 @@ export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0",
     "    const runner = JOB_RUNNERS[id];",
     "    if (!runner) return Response.json({ ok: false, reason: 'unknown_job' }, { status: 404 });",
     "    const before = outbound, beforeSyn = synthetic;",
-    "    counts.acked = 0; counts.retried = 0; counts.d1 = 0;",
+    "    counts.acked = 0; counts.retried = 0;",
+    "    const measured = createBackgroundD1Counter(env);",
     "    activeJob = id;",
     "    try {",
-    "      const result = await runner(countingEnv(env), ctx, url.searchParams.get('kind') || 'normal', imp);",
+    "      const result = await runner(measured.env, ctx, url.searchParams.get('kind') || 'normal', imp);",
     "      if (outbound > before) return Response.json({ ok: false, reason: 'external_blocked', outbound: outbound - before }, { status: 502 });",
-    "      return Response.json({ ok: true, outbound: 0, synthetic: synthetic - beforeSyn, d1: counts.d1, result: result ?? null });",
+    "      return Response.json({ ok: true, outbound: 0, synthetic: synthetic - beforeSyn, d1: measured.receipt(), d1CountSemantics, result: result ?? null });",
     "    } catch (e) { return Response.json({ ok: false, reason: 'job_failed', error: String(e?.stack ?? e).slice(0, 600), outbound: outbound - before }, { status: 500 }); }",
     "    finally { activeJob = null; }",
     "  }",
@@ -1612,8 +1657,9 @@ export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0",
     "  if (url.pathname === '/__bench/d1') { const n = Number(url.searchParams.get('n') || 1); for (let i = 0; i < n; i++) await env.DB.prepare('SELECT 1 AS x').first(); return new Response('ok'); }",
     "  if (req.method !== 'POST') return new Response('Not found', {status:404});",
     "  const before = outbound;",
-    "  counts.acked = 0; counts.retried = 0; counts.d1 = 0;",
-    "  const benchEnv = countingEnv(env);",
+    "  counts.acked = 0; counts.retried = 0;",
+    "  const measured = createBackgroundD1Counter(env);",
+    "  const benchEnv = measured.env;",
     "  try {",
     "    const current = await getEntry();",
     "    const kind = url.searchParams.get('kind') || 'normal';",
@@ -1625,7 +1671,7 @@ export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0",
     "      await current.queue(batch(url.searchParams.get('wake') || '', kind !== 'invalid', body.count), benchEnv, ctx);",
     "    } else return new Response('Not found', {status:404});",
     "    if (outbound > before) return Response.json({ok:false, reason:'external_blocked', outbound:outbound-before}, {status:502});",
-    "    return Response.json({ok:true, outbound:0, acked:counts.acked, retried:counts.retried, d1:counts.d1});",
+    "    return Response.json({ok:true, outbound:0, acked:counts.acked, retried:counts.retried, d1:measured.receipt(),d1CountSemantics});",
     "  } catch { return Response.json({ok:false, reason:'job_failed', outbound:outbound-before}, {status:500}); }",
     "} };",
   ].join("\n");
@@ -1646,8 +1692,8 @@ export function validateSample(spec, status, responseText) {
   if (status !== 200) return false;
   let body;
   try { body = JSON.parse(responseText); } catch { return false; }
-  if (body?.ok !== true || body.outbound !== 0) return false;
-  if (!spec.path.startsWith("/__bench/queue")) return Number.isSafeInteger(body.d1) && body.d1 >= 0;
+  if (body?.ok !== true || body.outbound !== 0 || !validBackgroundD1Count(body)) return false;
+  if (!spec.path.startsWith("/__bench/queue")) return true;
   if (body.retried !== 0 || body.acked !== spec.count) return false;
   return spec.path.includes("kind=invalid") ? body.d1 === 0 : body.d1 > 0;
 }
@@ -1927,14 +1973,18 @@ export function validateJobSample(job, kind, status, responseText) {
   let body;
   try { body = JSON.parse(responseText); } catch { return false; }
   if (body?.ok !== true || body.outbound !== 0 ||
-      !Number.isSafeInteger(body.d1) || body.d1 < 0) return false;
+      !validBackgroundD1Count(body)) return false;
   try { return job.check(kind, body.result) === true; } catch { return false; }
 }
-// Preserve an unknown/invalid D1 receipt; the validator marks the sample invalid.
+// Unknown/legacy/invalid counts are not synthetic zero.
+function validBackgroundD1Count(body) {
+  return body?.d1CountSemantics === BACKGROUND_D1_COUNT_SEMANTICS &&
+    Number.isSafeInteger(body.d1) && body.d1 >= 0;
+}
 const d1Of = text => {
   try {
-    const count = JSON.parse(text)?.d1;
-    return Number.isSafeInteger(count) && count >= 0 ? count : null;
+    const body = JSON.parse(text);
+    return validBackgroundD1Count(body) ? body.d1 : null;
   } catch { return null; }
 };
 
@@ -2129,6 +2179,8 @@ function validPersistedG18Golden(g18) {
 export function backgroundCampaignReceipt(report) {
   if (report?.campaign === undefined) return "LEGACY";
   const only = report.campaign?.only;
+  const semantics = report.d1CountSemantics;
+  if (semantics !== undefined && semantics !== BACKGROUND_D1_COUNT_SEMANTICS) return "INVALID";
   if (only !== null && (!Array.isArray(only) || only.length === 0 ||
       new Set(only).size !== only.length ||
       only.some(id => typeof id !== "string" || !jobById(id) || jobById(id).golden))) return "INVALID";
@@ -2148,9 +2200,9 @@ export function backgroundCampaignReceipt(report) {
   };
   if (!matches(report.jobs, jobs) || !matches(report.triggers, triggers)) return "INVALID";
   if (only === null) {
-    return validPersistedG18Golden(report.g18) ? "FULL" : "INVALID";
+    return validPersistedG18Golden(report.g18) ? (semantics === undefined ? "LEGACY" : "FULL") : "INVALID";
   }
-  return report.g18 == null ? "PARTIAL" : "INVALID";
+  return report.g18 == null ? (semantics === undefined ? "LEGACY" : "PARTIAL") : "INVALID";
 }
 
 /** Markdown for BACKGROUND_CPU.md (U03) from a report produced by --run --out. */
@@ -2161,7 +2213,12 @@ export function renderMarkdown(report) {
   const lines = [];
   lines.push("Campaign receipt: " + backgroundCampaignReceipt(report) +
     " (scope/receipt completeness only; row CPU verdicts are diagnostic, not acceptance).", "");
-  lines.push("| Job | kind | n | p50 (ms) | p95 (ms) | max (ms) | unexpected | max D1 stmts |");
+  const d1Label = report.d1CountSemantics === BACKGROUND_D1_COUNT_SEMANTICS
+    ? "max D1 execution requests" : "max D1 legacy/unknown counter";
+  lines.push("D1 counter: " + (report.d1CountSemantics === BACKGROUND_D1_COUNT_SEMANTICS
+    ? "attempted terminal executions plus batch members; not billed usage"
+    : "legacy or unknown semantics; not comparable with execution requests") + ".", "");
+  lines.push("| Job | kind | n | p50 (ms) | p95 (ms) | max (ms) | unexpected | " + d1Label + " |");
   lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |");
   for (const r of rows) for (const kind of kinds) {
     const k = r.summary?.kinds?.[kind] ?? {};
@@ -2269,6 +2326,7 @@ export async function main(args) {
     cpu: os.cpus()[0]?.model ?? "unknown", cpuCount: os.cpus().length, wrangler: wranglerVersion() },
   note: "triggers[] = idle cron end-to-end (no due work); jobs[] = U02 named per-job fixtures incl. the 3 queue consumers; calibration[] = local D1 simulator cost per trivial read",
   kinds: ["normal", "limit", "invalid", "cold"], minSamples: MIN_SAMPLES, samples: opts.samples, coldSamples: opts.coldSamples,
+  d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS,
   campaign: { only: opts.only }, triggers: results, jobs: jobResults, g18, calibration };
   const reportExitCode = emitBackgroundReport(report, opts);
   if (reportExitCode !== 0) process.exitCode = reportExitCode;

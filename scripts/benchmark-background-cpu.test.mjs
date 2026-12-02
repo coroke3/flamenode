@@ -14,6 +14,7 @@ import {
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource, backgroundCampaignReceipt,
   MAX_BACKGROUND_PHASE_SAMPLES, decodeBackgroundResponseBody, validBackgroundReceipt,
+  BACKGROUND_D1_COUNT_SEMANTICS, createBackgroundD1Counter,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown,
 } from "./benchmark-background-cpu.mjs";
 import { judge, summarize, MIN_SAMPLES } from "./benchmark-api-cpu.mjs";
@@ -261,7 +262,7 @@ async function loadWrapper(entrySource) {
   globalThis.fetch = async (...args) => { realCalls.push(args); throw Error("real fetch reached"); };
   try {
     const mod = await import(pathToFileURL(path.join(dir, "wrapper.mjs")).href + "?t=" + Math.random());
-    const call = async (spec, env = { DB: { prepare: () => ({}) } }) => {
+    const call = async (spec, env = { DB: { prepare: () => ({ first: async () => ({}) }) } }) => {
       const res = await mod.default.fetch(new Request("http://127.0.0.1" + spec.path,
         { method: "POST", body: spec.body }), env, {});
       return { status: res.status, text: await res.text() };
@@ -292,10 +293,10 @@ test("Queue wake: canonical bodies are processed, malformed bodies are skipped, 
     const ok = b => b && b.version === 1 && KINDS.includes(b.kind) && typeof b.source === "string"
       && Number.isFinite(b.requested_at) && typeof b.trace_id === "string" && b.trace_id.length > 0;
     export default {
-      async scheduled(_c, env) { await env.DB.prepare("SELECT 1"); },
+      async scheduled(_c, env) { await env.DB.prepare("SELECT 1").first(); },
       async queue(batch, env) {
         const wake = batch.messages.find(m => ok(m.body));
-        if (wake) await env.DB.prepare("SELECT 1");
+        if (wake) await env.DB.prepare("SELECT 1").first();
         for (const m of batch.messages) m.ack();
       },
     };`);
@@ -316,8 +317,8 @@ test("Queue wake: canonical bodies are processed, malformed bodies are skipped, 
       assert.equal(validateSample(bad, r.status, r.text), true);
       // A consumer that silently skipped a canonical wake (HTTP 200, d1 = 0) is NOT a valid measurement.
       const good = seedForKind(sc, "normal");
-      assert.equal(validateSample(good, 200, JSON.stringify({ ok: true, outbound: 0, acked: 1, retried: 0, d1: 0 })), false);
-      assert.equal(validateSample(good, 200, JSON.stringify({ ok: true, outbound: 0, acked: 0, retried: 1, d1: 3 })), false);
+      assert.equal(validateSample(good, 200, JSON.stringify({ ok: true, outbound: 0, acked: 1, retried: 0, d1: 0, d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS })), false);
+      assert.equal(validateSample(good, 200, JSON.stringify({ ok: true, outbound: 0, acked: 0, retried: 1, d1: 3, d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS })), false);
     }
     const sched = await w.call(seedForKind(plan().find(s => s.kind === "scheduled"), "normal"));
     assert.equal(sched.status, 200);
@@ -419,7 +420,7 @@ test("U02: check() rejects empty, skipped and partial runs (an idle job is NOT a
   assert.equal(jobById("g18-golden").check("normal", { added: 1, ids: Array(20).fill("a"), hash: "0".repeat(64) }), true);
   assert.equal(jobById("g18-golden").check("normal", { added: 0, ids: [], hash: "" }), false);
   for (const job of MEASURED) assert.equal(job.check("normal", null), false, job.id);
-  const ok = JSON.stringify({ ok: true, outbound: 0, d1: 3, result: { processed: 150, failed: 0, skipped: 0 } });
+  const ok = JSON.stringify({ ok: true, outbound: 0, d1: 3, d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS, result: { processed: 150, failed: 0, skipped: 0 } });
   assert.equal(validateJobSample(score, "limit", 200, ok), true);
   assert.equal(validateJobSample(score, "limit", 500, ok), false);
   assert.equal(validateJobSample(score, "limit", 200, ok.replace('"outbound":0', '"outbound":1')), false);
@@ -447,7 +448,7 @@ async function loadJobWrapper() {
   fs.writeFileSync(path.join(dir, "workers", "stub", "mod.mjs"), `export async function go(env, mode) {
     const status = (await fetch("https://www.googleapis.com/youtube/v3/videos?id=a,b")).status;
     if (mode === "leak") await fetch("https://example.com/leak");
-    await env.DB.prepare("SELECT 1");
+    await env.DB.prepare("SELECT 1").run();
     return { status };
   }`);
   const jobs = [{ id: "stub", modules: ["workers/stub/mod.mjs"],
@@ -1911,7 +1912,7 @@ test("MIG-0610 T00b2: named-job warmup receipt failures invalidate the report wi
       async reload() { reloads++; },
       async run(spec) {
         const kind = /kind=([^&]+)/.exec(spec.path)[1];
-        const responseText = JSON.stringify({ ok: true, outbound: 0, d1: 1, result: {
+        const responseText = JSON.stringify({ ok: true, outbound: 0, d1: 1, d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS, result: {
           failed: 0, processed: kind === "limit" ? 150 : kind === "invalid" ? 0 : 1, skipped: kind === "invalid" ? 1 : 0,
         } });
         const index = calls++;
@@ -2032,7 +2033,7 @@ test("MIG-0610 T00b2: G18 golden distinguishes repeatability from baseline and v
   const changed = makeResult([...ids].reverse());
   assert.notEqual(changed.hash, expected);
   const receipt = result => {
-    const responseText = JSON.stringify({ ok: true, outbound: 0, d1: 1, result });
+    const responseText = JSON.stringify({ ok: true, outbound: 0, d1: 1, d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS, result });
     return { status: 200, responseText, bytes: Buffer.byteLength(responseText, "utf8"), cpuMs: 1, resolutionMs: 0.1 };
   };
   const run = async (rows, deterministic, matchesBaseline) => {
@@ -2080,7 +2081,7 @@ test("MIG-0610 T00b2: G18 golden distinguishes repeatability from baseline and v
 test("MIG-0610 T00b2: scheduled trigger receipts gate warmup, measured and cold evidence", async () => {
   const opts = { warmup: 10, samples: 50, coldSamples: 50 };
   const make = () => {
-    const responseText = JSON.stringify({ ok: true, outbound: 0, d1: 1 });
+    const responseText = JSON.stringify({ ok: true, outbound: 0, d1: 1, d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS });
     return { status: 200, responseText, bytes: Buffer.byteLength(responseText, "utf8"), cpuMs: 1, resolutionMs: 0.1 };
   };
   const withBody = (r, delta) => {
@@ -2185,7 +2186,7 @@ function campaignFixture(only = null, g18 = only === null ? campaignGoldenFixtur
       kinds: Object.fromEntries(["normal", "limit", "invalid", "cold"].map(kind => [kind,
         { n: 50, p50: 0.5, p95: 0.9, max: 1, unexpectedStatus: 0, maxD1Statements: 1 }])) } });
   return { label: "LOCAL ONLY - NOT PRODUCTION", samples: 50, coldSamples: 50,
-    campaign: { only }, g18,
+    campaign: { only }, g18, d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS,
     triggers: only === null ? plan().filter(s => s.kind === "scheduled").map(row) : [],
     jobs: JOBS.filter(j => !j.golden && (only === null || only.includes(j.id))).map(row) };
 }
@@ -2479,4 +2480,93 @@ test("MIG-0610: unsafe and oversized phase counts fail before target acquisition
   assert.throws(() => parseArgs(["--run", "--samples", "49"]), /50\+/);
   assert.equal(parseArgs(["--score-diagnostic"]).scoreDiagnostic, true);
   assert.equal(parseArgs(["--render", "report.json"]).render, "report.json");
+});
+
+
+test("MIG-0610: background D1 execution requests preserve native receiver and batch identity", async () => {
+  const events = [], natives = new WeakSet();
+  const provider = {
+    prepare(sql) {
+      assert.equal(this, provider);
+      const make = binds => {
+        const native = Object.freeze({
+          bind(...args) { assert.equal(this, native); return make(args); },
+          first(...args) { assert.equal(this, native); events.push(["first", sql, binds, args]); return Promise.resolve({ value: 1 }); },
+          all() { assert.equal(this, native); events.push(["all"]); return Promise.resolve({ results: [] }); },
+          raw() { assert.equal(this, native); events.push(["raw"]); return Promise.resolve([]); },
+          run() { assert.equal(this, native); events.push(["run"]); return Promise.reject(Error("native failure")); },
+        });
+        natives.add(native); return native;
+      };
+      return make([]);
+    },
+    batch(stmts) {
+      assert.equal(this, provider);
+      assert.ok(stmts.every(s => natives.has(s)));
+      events.push(["batch", stmts.length]);
+      return Promise.resolve(stmts.map(() => ({ success: true })));
+    },
+    exec() { throw Error("must not reach ambiguous native exec"); },
+  };
+  const env = { DB: provider, KV: {} };
+  const counter = createBackgroundD1Counter(env);
+  assert.equal(counter.env.KV, env.KV);
+  const db = counter.env.DB, s = db.prepare("SELECT ?"), bound = s.bind("x");
+  assert.equal(counter.receipt(), 0);
+  await bound.first("value"); await bound.first("value"); await s.all(); await s.raw();
+  assert.equal(counter.receipt(), 4);
+  await assert.rejects(() => bound.run(), /native failure/);
+  assert.equal(counter.receipt(), 5);
+  assert.deepEqual(await db.batch([s, bound, bound]), [{ success: true }, { success: true }, { success: true }]);
+  assert.equal(counter.receipt(), 8);
+  assert.deepEqual(events, [["first", "SELECT ?", ["x"], ["value"]], ["first", "SELECT ?", ["x"], ["value"]], ["all"], ["raw"], ["run"], ["batch", 3]]);
+  for (const op of [
+    d => d.exec("SELECT 1; SELECT 2"), d => d.withSession(), d => d.dump(),
+    d => d.batch([provider.prepare("SELECT 1")]),
+    d => d.batch([db.prepare("SELECT 1")]), d => d.batch(new Array(1)),
+  ]) {
+    const next = createBackgroundD1Counter(env);
+    assert.equal(next.receipt(), 0);
+    assert.throws(() => op(next.env.DB), /unsupported background D1 counter/);
+    assert.equal(next.receipt(), null);
+    await next.env.DB.prepare("SELECT 1").first();
+    assert.equal(next.receipt(), null);
+  }
+  assert.equal(counter.receipt(), 8);
+  assert.equal(createBackgroundD1Counter({}).receipt(), 0);
+});
+
+test("MIG-0610: execution-count evidence rejects legacy and invalid sample counters", () => {
+  const job = { check: () => true };
+  const scheduled = { path: "/__bench/scheduled" };
+  const queue = { path: "/__bench/queue?kind=normal", count: 1 };
+  const body = { ok: true, outbound: 0, d1: 1, acked: 1, retried: 0 };
+  for (const semantics of [undefined, null, "prepare-count-v0", BACKGROUND_D1_COUNT_SEMANTICS]) {
+    for (const d1 of [0, 1, 1.5, "1", null, -1, Number.MAX_SAFE_INTEGER + 1]) {
+      const json = JSON.stringify({ ...body, d1, d1CountSemantics: semantics });
+      const valid = semantics === BACKGROUND_D1_COUNT_SEMANTICS && (d1 === 0 || d1 === 1);
+      assert.equal(validateJobSample(job, "normal", 200, json), valid);
+      assert.equal(validateSample(scheduled, 200, json), valid);
+      assert.equal(validateSample(queue, 200, json), valid && d1 === 1);
+    }
+  }
+});
+
+test("MIG-0610: legacy reports cannot be relabeled as complete execution evidence", () => {
+  for (const only of [null, ["score-recalc"]]) {
+    const report = campaignFixture(only);
+    assert.equal(backgroundCampaignReceipt(report), only ? "PARTIAL" : "FULL");
+    assert.match(renderMarkdown(report), /max D1 execution requests/);
+    delete report.d1CountSemantics;
+    assert.equal(backgroundCampaignReceipt(report), "LEGACY");
+    assert.match(renderMarkdown(report), /max D1 legacy\/unknown counter/);
+    assert.equal(emitBackgroundReport(report, { only }, () => {}, () => {}), 2);
+    report.d1CountSemantics = "unknown";
+    assert.equal(backgroundCampaignReceipt(report), "INVALID");
+    delete report.d1CountSemantics;
+    if (only === null) {
+      report.g18 = { deterministic: true, matchesBaseline: true };
+      assert.equal(backgroundCampaignReceipt(report), "INVALID");
+    }
+  }
 });
