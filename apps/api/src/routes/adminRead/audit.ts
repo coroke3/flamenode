@@ -157,15 +157,26 @@ export function isStagedAuditMetadataNumericReceiptSafe(row: unknown): boolean {
  * receipt is never a missing actor.
  */
 export function decodeStagedAuditMetadataIds(row: unknown): { id: string; actor_user_id: string } | null {
-  if (typeof row !== "object" || row === null || Array.isArray(row)) return null;
-  const value = row as Record<string, unknown>;
-  if (value.kind !== 1) return null;
-  const id = decodeStagedAuditOperatorTextHex(value.id_hex);
-  const actor = decodeStagedAuditOperatorTextHex(value.actor_user_id_hex);
-  if (typeof id !== "string" || typeof actor !== "string" ||
-      id.length === 0 || actor.length === 0 ||
-      id.includes("\0") || actor.includes("\0")) return null;
-  return { id, actor_user_id: actor };
+  try {
+    if (typeof row !== "object" || row === null || Array.isArray(row)) return null;
+    const read = (key: string): unknown => {
+      const d = Object.getOwnPropertyDescriptor(row, key);
+      return d && "value" in d ? d.value : undefined;
+    };
+    if (read("kind") !== 1) return null;
+    const idHex = read("id_hex"), actorHex = read("actor_user_id_hex");
+    // Match the row-fenced reader's upper bound before either hex allocation.
+    if (typeof idHex !== "string" || typeof actorHex !== "string" ||
+        idHex.length + actorHex.length > STAGED_AUDIT_SNAPSHOT_PIN_ID_BYTES * 2) return null;
+    const id = decodeStagedAuditOperatorTextHex(idHex);
+    const actor = decodeStagedAuditOperatorTextHex(actorHex);
+    if (typeof id !== "string" || typeof actor !== "string" ||
+        id.length === 0 || actor.length === 0 ||
+        id.includes("\0") || actor.includes("\0")) return null;
+    return { id, actor_user_id: actor };
+  } catch {
+    return null;
+  }
 }
 
 export function buildStagedAuditListMetadataSql(where: string, composed = false): string {
@@ -828,6 +839,16 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
         identity < STAGED_AUDIT_COMPOSED_ROW_OVERHEAD ||
         identity > STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT ||
         !safeCount(metadata) || metadata < 64 || !flag(detailsUnavailable)) {
+      return unavailable(header);
+    }
+    // The two raw hex identities account for six times their original
+    // bytes, plus two quotes each. Provider TEXT expansion is not used
+    // for this lower bound. An understated reservation is contradictory,
+    // not an addressable row or a legitimate truncated prefix.
+    const idHex = readStagedAuditComposedValue(row, "id_hex");
+    const actorHex = readStagedAuditComposedValue(row, "actor_user_id_hex");
+    if (typeof idHex === "string" && typeof actorHex === "string" &&
+        STAGED_AUDIT_COMPOSED_ROW_OVERHEAD + 4 + 3 * (idHex.length + actorHex.length) > identity) {
       return unavailable(header);
     }
     receivedIdentityWeight += identity;

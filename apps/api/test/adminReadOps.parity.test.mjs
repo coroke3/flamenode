@@ -824,6 +824,28 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(decodeStagedAuditMetadataIds(invalid), null);
       }
 
+      // No oversized identity or trap-backed value reaches the hex decoder.
+      const exact = {kind:1,id_hex:"61".repeat(510),actor_user_id_hex:"62"};
+      assert.deepEqual(decodeStagedAuditMetadataIds(exact), {id:"a".repeat(510),actor_user_id:"b"});
+      assert.equal(decodeStagedAuditMetadataIds({...exact,id_hex:"61".repeat(511)}), null);
+      assert.deepEqual(decodeStagedAuditMetadataIds({...exact,id_hex:"61".repeat(507),actor_user_id_hex:"F09F9880"}),
+        {id:"a".repeat(507),actor_user_id:"😀"});
+      assert.equal(decodeStagedAuditMetadataIds({...exact,id_hex:"61".repeat(508),actor_user_id_hex:"F09F9880"}), null);
+      let identityGetterCalls = 0;
+      for (const key of ["kind","id_hex","actor_user_id_hex"]) {
+        const accessor = {...exact};
+        Object.defineProperty(accessor,key,{get(){identityGetterCalls++; return exact[key];}});
+        assert.equal(decodeStagedAuditMetadataIds(accessor), null);
+      }
+      assert.equal(identityGetterCalls,0);
+      assert.equal(decodeStagedAuditMetadataIds(Object.create(exact)), null);
+      assert.equal(decodeStagedAuditMetadataIds(new Proxy(exact,{
+        getOwnPropertyDescriptor(){throw Error("PRIVATE_DESCRIPTOR");},
+      })), null);
+      const revokedIdentity = Proxy.revocable(exact,{});
+      revokedIdentity.revoke();
+      assert.equal(decodeStagedAuditMetadataIds(revokedIdentity.proxy), null);
+
       // D1's JavaScript Number receipt must be exact for every returned INTEGER.
       // Audit rows are immutable in this fixture; insert exact SQL integer literals
       // rather than UPDATE-ing an existing audit row after creation.
@@ -2037,6 +2059,10 @@ if (runUnderRootTsx(import.meta.url)) {
         copied => { copied[1].identity_weight++; },
         copied => { copied[1].identity_weight = 4097; },
         copied => { copied[1].identity_weight = 1535; },
+        // The overall envelope still fits but the reported identity weight
+        // cannot account for the provider's raw ID bytes.
+        copied => { copied[1].id_hex = "61".repeat(500); },
+        copied => { copied[1].id_hex = "61".repeat(512); },
         copied => { delete copied[1].identity_weight; },
         copied => { copied[1].metadata_weight = "148"; },
         copied => { copied[1].metadata_weight = 63; },
