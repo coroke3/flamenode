@@ -928,3 +928,44 @@ test("U01 #717 throwing conditional-options getters fail closed before R2 PUT", 
   }
   assert.equal(puts, 0, "poisoned options must not cause any R2 mutation");
 });
+
+test("MIG-0662 U03: integrated manifest CAS preserves duplicate fences and refuses revision overflow", async () => {
+  const shared = { entity_type: "video", entity_id: "same", blocked_at: 1 };
+  const foreign = [
+    { ...shared, fence_token: "writer-a", reason: null },
+    { ...shared, fence_token: "writer-b", reason: null },
+  ];
+  const own = { entity_type: "event", entity_id: "new", fence_token: "writer-c", blocked_at: 2, reason: null };
+  const manifest = { schema_version: 1, revision: 1, generated_at: 2, entities: [own] };
+  for (const revision of [2, Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER]) {
+    const latest = { schema_version: 1, revision, generated_at: 1, entities: foreign };
+    const encoded = JSON.stringify(latest);
+    let reads = 0;
+    const writes = [];
+    const current = host({ BUCKET: {
+      get: async () => {
+        reads++;
+        return { etag: "existing", size: Buffer.byteLength(encoded), text: async () => encoded };
+      },
+      put: async (_key, value, options) => {
+        writes.push({ value: JSON.parse(value), options });
+        return writes.length === 1 ? null : { etag: "next" };
+      },
+    } });
+    const write = current.manifest.write(manifest, { ifMatchEtag: null });
+    if (revision === Number.MAX_SAFE_INTEGER) {
+      await assert.rejects(write, { message: "public_visibility_manifest_malformed" });
+      assert.equal(writes.length, 1, "overflowing successor must never reach R2 PUT");
+    } else {
+      await write;
+      assert.equal(writes.length, 2);
+      assert.deepEqual(writes[1].value.entities, [...foreign, own]);
+      assert.equal(writes[1].value.revision, revision + 1);
+      assert.deepEqual(writes[1].options.onlyIf, { etagMatches: "existing" });
+    }
+    assert.equal(reads, 1);
+    assert.equal(writes[0].options.onlyIf.get("If-None-Match"), "*");
+    assert.equal(writes[0].options.httpMetadata.cacheControl, "no-store");
+    assert.deepEqual(manifest.entities, [own], "never mutate caller receipt during retry");
+  }
+});
