@@ -600,6 +600,118 @@ test("U02b descriptor mutation during digest cannot seed the original cache key 
   assert.ok(f.log.every(x => x[1] === expected.cacheKey));
 });
 
+async function bundleBuildFixture(t, { stats = statsA, existing = true, mutateProduced, mutateAfterRun } = {}) {
+  const { buildAboutStatsBundlePrototype } = await import("../../site/scripts/buildAboutStatsBundlePrototype.mjs");
+  const { wrapSnapshot, writeSnapshotDir } = await import("../../site/scripts/produceSnapshots.ts");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-about-stats-handoff-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const output = path.join(dir, "bundle.ts");
+  if (existing) fs.writeFileSync(output, "prior verified output\n");
+  const prior = existing ? fs.readFileSync(output, "utf8") : null;
+  const env = {
+    FLAMENODE_ABOUT_STATS_ACTIVATION_EPOCH: "7",
+    FLAMENODE_ABOUT_STATS_BUNDLE_OUTPUT: output,
+    WORKERS_CI_COMMIT_SHA: "same-code-sha",
+  };
+  let scratch;
+  let produces = 0;
+  const runs = [];
+  const produce = async (args) => {
+    produces++;
+    scratch = args[args.indexOf("--out") + 1];
+    const generation = args[args.indexOf("--generation") + 1];
+    const entry = wrapSnapshot(ABOUT_STATS_BUNDLE_KEY, generation, stats);
+    const result = {
+      snapshots: [entry],
+      manifest: { schemaVersion: 1, generation, allowedKeys: [entry.key], blockedKeys: [] },
+      publicEventIds: [], rules: null,
+      report: { generation, keys: 1, bytes: Buffer.byteLength(entry.json), d1Statements: 0, elapsedMs: 0, trending: "produced" },
+    };
+    writeSnapshotDir(scratch, result);
+    const file = path.join(scratch, entry.key);
+    if (mutateProduced) await mutateProduced({ file, result });
+    return result;
+  };
+  const run = async command => {
+    runs.push(command.args);
+    assert.equal(command.env.FLAMENODE_SNAPSHOT_DIR, scratch);
+    assert.equal(command.env.FLAMENODE_SNAPSHOT_GENERATION, "same-code-sha");
+    if (existing) assert.equal(fs.readFileSync(output, "utf8"), prior);
+    else assert.equal(fs.existsSync(output), false);
+    if (mutateAfterRun) await mutateAfterRun({ file: path.join(scratch, ABOUT_STATS_BUNDLE_KEY), runs: runs.length });
+  };
+  return {
+    env, output, prior, runs,
+    get produces() { return produces; },
+    get scratch() { return scratch; },
+    call: (args = ["--sqlite", "unused-fixture.sqlite"]) => buildAboutStatsBundlePrototype(args, { env, produce, run }),
+  };
+}
+
+function assertBundleBuildFailure(f, expectedRuns) {
+  assert.equal(f.runs.length, expectedRuns);
+  if (f.scratch) assert.equal(fs.existsSync(f.scratch), false, "build scratch must be removed");
+  if (f.prior === null) assert.equal(fs.existsSync(f.output), false);
+  else assert.equal(fs.readFileSync(f.output, "utf8"), f.prior);
+}
+
+test("U02b build handoff uses producer-written bytes and emits only after both build commands", async t => {
+  const f = await bundleBuildFixture(t, { existing: false });
+  const emitted = await f.call();
+  assert.equal(f.produces, 1);
+  assert.equal(f.runs.length, 2);
+  assert.equal(fs.existsSync(f.scratch), false);
+  assert.equal(emitted.packageVerified, false);
+  assert.equal(emitted.sourceGeneration, "same-code-sha");
+  assert.equal(emitted.contentId, descriptor().contentId);
+  const module = fs.readFileSync(f.output, "utf8");
+  assert.ok(module.includes(emitted.releaseId));
+});
+
+for (const [name, mutate, message] of [
+  ["missing artifact", ({ file }) => fs.unlinkSync(file), /omitted the about-stats snapshot/],
+  ["same-generation substitution", ({ file }) => fs.writeFileSync(file, snapshot(statsB)), /producer receipt mismatch/],
+  ["malformed envelope", ({ file }) => fs.writeFileSync(file, "{broken"), /invalid snapshot JSON/],
+  ["oversized artifact", ({ file }) => fs.appendFileSync(file, " ".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES)), /snapshot exceeds 64 KiB/],
+  ["blocked receipt", ({ result }) => result.manifest.blockedKeys.push(ABOUT_STATS_BUNDLE_KEY), /invalid producer manifest receipt/],
+  ["producer exception", () => { throw new Error("injected producer failure"); }, /injected producer failure/],
+]) {
+  test("U02b build handoff rejects " + name + " before any site command", async t => {
+    const f = await bundleBuildFixture(t, { mutateProduced: mutate });
+    await assert.rejects(f.call(), message);
+    assert.equal(f.produces, 1);
+    assertBundleBuildFailure(f, 0);
+  });
+}
+
+for (const stage of [1, 2]) {
+  test("U02b build handoff rejects artifact substitution after command " + stage, async t => {
+    const f = await bundleBuildFixture(t, {
+      mutateAfterRun: ({ file, runs }) => {
+        if (runs === stage) fs.writeFileSync(file, snapshot(statsB));
+      },
+    });
+    await assert.rejects(f.call(), /producer receipt mismatch/);
+    assertBundleBuildFailure(f, stage);
+  });
+}
+
+test("U02b build handoff preserves prior module on a failing build command", async t => {
+  const f = await bundleBuildFixture(t, { mutateAfterRun: () => { throw new Error("injected build failure"); } });
+  await assert.rejects(f.call(), /injected build failure/);
+  assertBundleBuildFailure(f, 1);
+});
+
+test("U02b build handoff rejects invalid activation and unauthorized publish before production", async t => {
+  const f = await bundleBuildFixture(t);
+  f.env.FLAMENODE_ABOUT_STATS_ACTIVATION_EPOCH = "0";
+  await assert.rejects(f.call(), /positive safe integer/);
+  f.env.FLAMENODE_ABOUT_STATS_ACTIVATION_EPOCH = "7";
+  await assert.rejects(f.call(["--sqlite", "unused-fixture.sqlite", "--publish-api-artifacts"]), /explicit injected R2 bucket/);
+  assert.equal(f.produces, 0);
+  assertBundleBuildFailure(f, 0);
+});
+
 async function reserveLoopbackPort() {
   const server = createServer();
   await new Promise((resolve, reject) => {
