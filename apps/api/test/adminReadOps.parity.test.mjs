@@ -5188,6 +5188,89 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(nulTextRecovered.bytes, Buffer.from(nulTextSnapshot, "utf8"),
         "Workerd D1 preserves embedded-NUL TEXT and its BOM as exact bytes");
 
+      // A deleted/reinserted row with the same ID, actor, storage class and
+      // byte length must not satisfy an older pin when created_at changes.
+      const replacedSnapshot = "first";
+      const replacedPin = {
+        id: "audit-replaced-snapshot",
+        createdAt: T0 + 5,
+        actorUserId: actorId,
+        expiresAt: null,
+        storage: "text",
+        byteLength: Buffer.byteLength(replacedSnapshot, "utf8"),
+      };
+      await insertAudit.bind(
+        replacedPin.id, "videos", "target-replaced", "UPDATE", actorId, null,
+        "normal", "none", "not_restorable", 64, null, replacedPin.createdAt,
+        null, null, null, null, replacedSnapshot, "first reason", "first context", null, null,
+      ).run();
+      const firstPinnedRow = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
+        0, 0, replacedPin.id, replacedPin.createdAt, replacedPin.actorUserId,
+        replacedPin.expiresAt, T0, replacedPin.storage, replacedPin.byteLength,
+      ).first();
+      assert.ok(firstPinnedRow);
+      assert.equal(decodeStagedAuditSnapshotChunk(firstPinnedRow, 0, replacedPin, T0).status, "chunk");
+
+      await db.prepare("DELETE FROM audit_logs WHERE id = ?").bind(replacedPin.id).run();
+      const replacementSnapshot = "other";
+      assert.equal(Buffer.byteLength(replacementSnapshot, "utf8"), replacedPin.byteLength,
+        "the replacement deliberately has the same raw byte length");
+      await insertAudit.bind(
+        replacedPin.id, "videos", "target-replaced", "UPDATE", actorId, null,
+        "normal", "none", "not_restorable", 64, null, T0 + 6,
+        null, null, null, null, replacementSnapshot, "replacement reason", "replacement context", null, null,
+      ).run();
+      const stalePinnedRow = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
+        0, 0, replacedPin.id, replacedPin.createdAt, replacedPin.actorUserId,
+        replacedPin.expiresAt, T0, replacedPin.storage, replacedPin.byteLength,
+      ).first();
+      assert.equal(stalePinnedRow, null,
+        "the prior pin cannot read a same-ID/same-length replacement with a different created_at");
+      assert.deepEqual(
+        decodeStagedAuditSnapshotChunk(stalePinnedRow, 0, replacedPin, T0),
+        { status: "unavailable" },
+      );
+      const replacementPin = { ...replacedPin, createdAt: T0 + 6 };
+      const replacementRow = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
+        0, 0, replacementPin.id, replacementPin.createdAt, replacementPin.actorUserId,
+        replacementPin.expiresAt, T0, replacementPin.storage, replacementPin.byteLength,
+      ).first();
+      const replacementChunk = decodeStagedAuditSnapshotChunk(replacementRow, 0, replacementPin, T0);
+      assert.equal(replacementChunk.status, "chunk");
+      assert.deepEqual(Buffer.from(replacementChunk.chunkHex, "hex"), Buffer.from(replacementSnapshot, "utf8"));
+
+      // Expiry is inclusive at expires_at and rejects the first later second.
+      const expirySnapshot = "expiry";
+      const expiresAt = T0 + 20;
+      const expiryPin = {
+        id: "audit-expiring-snapshot",
+        createdAt: T0 + 19,
+        actorUserId: actorId,
+        expiresAt,
+        storage: "text",
+        byteLength: Buffer.byteLength(expirySnapshot, "utf8"),
+      };
+      await insertAudit.bind(
+        expiryPin.id, "videos", "target-expiring", "UPDATE", actorId, null,
+        "normal", "none", "not_restorable", 64, expiresAt, expiryPin.createdAt,
+        null, null, null, null, expirySnapshot, "expiry reason", "expiry context", null, null,
+      ).run();
+      const atExpiryRow = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
+        0, 0, expiryPin.id, expiryPin.createdAt, expiryPin.actorUserId,
+        expiryPin.expiresAt, expiresAt, expiryPin.storage, expiryPin.byteLength,
+      ).first();
+      assert.ok(atExpiryRow, "the pinned row remains readable at the inclusive expiry second");
+      assert.equal(decodeStagedAuditSnapshotChunk(atExpiryRow, 0, expiryPin, expiresAt).status, "chunk");
+      const afterExpiryRow = await db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL).bind(
+        0, 0, expiryPin.id, expiryPin.createdAt, expiryPin.actorUserId,
+        expiryPin.expiresAt, expiresAt + 1, expiryPin.storage, expiryPin.byteLength,
+      ).first();
+      assert.equal(afterExpiryRow, null, "the next second after expiry is rejected by the D1 query");
+      assert.deepEqual(
+        decodeStagedAuditSnapshotChunk(afterExpiryRow, 0, expiryPin, expiresAt + 1),
+        { status: "unavailable" },
+      );
+
       const operatorRows = rows.filter(row => row.kind === 2);
       assert.equal(operatorRows.length, 1);
       assert.deepEqual(decodeStagedAuditOperatorFields({
