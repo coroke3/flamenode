@@ -2,6 +2,7 @@ import * as React from "react";
 import type { AdminSpreadsheetPageResponse, AdminSpreadsheetTableDef } from "@flamenode/contracts";
 import type { OpsFetch } from "../../api/read.js";
 import {
+  isDirectSpreadsheetResponse,
   loadSpreadsheetCatalog,
   loadSpreadsheetExport,
   loadSpreadsheetPage,
@@ -106,7 +107,9 @@ export function AdminSpreadsheetReadView({
       const response = await pageContext.fetchFn(path, init);
       // The current HTTP 403 is authoritative before optional JSON metadata.
       // Commit using the same read lease; an obsolete response cannot revoke a new export.
-      if (response.status === 403) denialCommitted = commitPageRead(controller, { status: "forbidden" });
+      if (response.status === 403 && isDirectSpreadsheetResponse(response)) {
+        denialCommitted = commitPageRead(controller, { status: "forbidden" });
+      }
       return response;
     };
     const result = await loadSpreadsheetPage(observeDenial, pageContext.selectedTable,

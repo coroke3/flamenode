@@ -49,13 +49,48 @@ test("MIG-0737 U01 RH-009: catalog preserves CURRENT URL, refresh and no-store",
 
 test("MIG-0737 U01 RH-003: table is encoded and page DTO is schema-validated", async () => {
   let path;
-  const fetchFn = async (url) => { path = url; return json(200, page); };
+  const exactPage = { ...page, def: { ...table, table: "video/2026 & A" }, page: 2 };
+  const fetchFn = async (url) => { path = url; return json(200, exactPage); };
   assert.deepEqual(await loadSpreadsheetPage(fetchFn, "video/2026 & A", 2),
-    { status: "ok", data: page });
+    { status: "ok", data: exactPage });
   assert.equal(path, "/api/admin/spreadsheet/data?table=video%2F2026%20%26%20A&page=2");
   assert.deepEqual(await loadSpreadsheetPage(fetchFn, "", 1), { status: "unavailable" });
   assert.deepEqual(await loadSpreadsheetPage(fetchFn, "videos", 0), { status: "unavailable" });
   assert.deepEqual(await loadSpreadsheetPage(fetchFn, "videos", 1.5), { status: "unavailable" });
+});
+
+test("MIG-0737 RH-003/007/009 reject non-direct receipts before body and exact table/page mismatches", async () => {
+  const readers = [
+    [fn => loadSpreadsheetCatalog(fn), catalog],
+    [fn => loadSpreadsheetPage(fn, "videos", 1), page],
+    [fn => loadSpreadsheetExport(fn, "videos", "csv"), null],
+  ];
+  for (const [read, dto] of readers) {
+    for (const meta of [
+      ...[200, 401, 403, 404, 501].map(status => ({ status, redirected: true })),
+      ...["opaque", "opaqueredirect", "error"].map(type => ({ status: 200, type })),
+      ...[0, 199, 200.5, 301, 302, 303, 304, 307, 308, 600, "200"].map(status => ({ status })),
+    ]) {
+      let calls = 0, bodies = 0;
+      assert.deepEqual(await read(async (_, init) => {
+        calls++;
+        assert.equal(init.redirect, "error");
+        return { ...meta, headers: new Headers({ "content-type": "text/csv" }),
+          json: async () => { bodies++; return dto; },
+          blob: async () => { bodies++; return new Blob(["private"]); } };
+      }), { status: "unavailable" });
+      assert.equal(calls, 1);
+      assert.equal(bodies, 0);
+    }
+  }
+  for (const tableName of ["", " videos", "videos ", "\u00a0videos", "\ud800", "x\udc00", null, 1]) {
+    const never = async () => { assert.fail("invalid table must not fetch"); };
+    assert.deepEqual(await loadSpreadsheetPage(never, tableName, 1), { status: "unavailable" });
+    assert.deepEqual(await loadSpreadsheetExport(never, tableName, "csv"), { status: "unavailable" });
+  }
+  for (const wrong of [{ ...page, def: { ...table, table: "events" } }, { ...page, page: 2 }]) {
+    assert.deepEqual(await loadSpreadsheetPage(async () => json(200, wrong), "videos", 1), { status: "unavailable" });
+  }
 });
 
 test("MIG-0737 T01: only explicit 404 spreadsheet_disabled renders disabled state", async () => {

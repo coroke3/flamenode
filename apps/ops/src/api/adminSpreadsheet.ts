@@ -10,6 +10,24 @@ import { getJson, type OpsFetch, type OpsResult } from "./read.js";
 /** MIG-0737 U01: CURRENT RH-003/009 paths; the feature-disabled 404 is distinct from an unknown table. */
 export type SpreadsheetReadResult<T> = OpsResult<T> | { status: "disabled" };
 
+// RH-003/007/009 are direct same-origin administrative reads. An opaque
+// or followed receipt cannot identify the requested endpoint or its denial.
+export function isDirectSpreadsheetResponse(response: Response): boolean {
+  return !response.redirected && response.type !== "opaque" &&
+    response.type !== "opaqueredirect" && response.type !== "error" &&
+    Number.isInteger(response.status) && response.status >= 200 &&
+    response.status < 600 && !(response.status >= 300 && response.status < 400);
+}
+
+// Both Hono and CURRENT trim the decoded table query. Do not request a
+// different table from the one selected by the caller. Invalid UTF-16 must
+// also settle as unavailable, rather than throwing out of the read adapter.
+function encodeSpreadsheetTable(table: string): string | null {
+  if (typeof table !== "string" || !table || table !== table.trim()) return null;
+  try { return encodeURIComponent(table); }
+  catch { return null; }
+}
+
 // A cancelled 404 read must settle even if its optional body reader ignores abort.
 async function classifySpreadsheet404(
   response: Response,
@@ -48,10 +66,11 @@ async function getSpreadsheetJson<T>(
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: { accept: "application/json" },
       signal,
     });
-    if (signal?.aborted) return { status: "unavailable" };
+    if (signal?.aborted || !isDirectSpreadsheetResponse(response)) return { status: "unavailable" };
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 404) return await classifySpreadsheet404(response, signal);
     if (response.status === 501) return { status: "unsupported" };
@@ -84,21 +103,28 @@ export function loadSpreadsheetCatalog(
   );
 }
 
-export function loadSpreadsheetPage(
+export async function loadSpreadsheetPage(
   fetchFn: OpsFetch,
   table: string,
   page: number,
   signal?: AbortSignal,
 ): Promise<SpreadsheetReadResult<AdminSpreadsheetPageResponse>> {
-  if (!table || !Number.isSafeInteger(page) || page < 1) {
-    return Promise.resolve({ status: "unavailable" });
+  const encoded = encodeSpreadsheetTable(table);
+  if (encoded === null || !Number.isSafeInteger(page) || page < 1) {
+    return { status: "unavailable" };
   }
-  return getSpreadsheetJson(
+  const result = await getSpreadsheetJson(
     fetchFn,
-    `/api/admin/spreadsheet/data?table=${encodeURIComponent(table)}&page=${page}`,
+    `/api/admin/spreadsheet/data?table=${encoded}&page=${page}`,
     AdminSpreadsheetPageResponseSchema,
     signal,
   );
+  // The producer echoes the resolved table and normalized page. Bind them
+  // before returning success, including post-mutation reload callers.
+  if (result.status === "ok" && (result.data.def.table !== table || result.data.page !== page)) {
+    return { status: "unavailable" };
+  }
+  return result;
 }
 
 /** MIG-0737 U01 RH-007: bounded CSV/TSV export. A JSON response must never be offered as a download. */
@@ -111,19 +137,21 @@ export async function loadSpreadsheetExport(
   format: "csv" | "tsv",
   signal?: AbortSignal,
 ): Promise<SpreadsheetExportResult> {
-  if (!table || signal?.aborted) return { status: "unavailable" };
+  const encoded = encodeSpreadsheetTable(table);
+  if (encoded === null || signal?.aborted || (format !== "csv" && format !== "tsv")) return { status: "unavailable" };
   try {
     const response = await fetchFn(
-      `/api/admin/spreadsheet/export?table=${encodeURIComponent(table)}&format=${format}&header=1`,
+      `/api/admin/spreadsheet/export?table=${encoded}&format=${format}&header=1`,
       {
         method: "GET",
         credentials: "same-origin",
         cache: "no-store",
+        redirect: "error",
         headers: { accept: format === "csv" ? "text/csv" : "text/tab-separated-values" },
         signal,
       },
     );
-    if (signal?.aborted) return { status: "unavailable" };
+    if (signal?.aborted || !isDirectSpreadsheetResponse(response)) return { status: "unavailable" };
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 403) return { status: "forbidden" };
     if (response.status === 404) return await classifySpreadsheet404(response, signal);
