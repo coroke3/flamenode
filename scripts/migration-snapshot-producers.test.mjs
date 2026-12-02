@@ -946,6 +946,16 @@ test("MIG-0509 regression: public/blocked identity conflicts abort snapshot gene
       verify: "SELECT visibility_status AS value FROM videos WHERE id='a-1'",
       expected: "private",
     },
+    ...[
+      ["creator", "SELECT id FROM x_users WHERE approval_status IS NULL OR approval_status NOT IN", "blocked creator", {}],
+      ["event", "SELECT id FROM events WHERE visibility_status <> 'public'", "hidden event", { id: null }],
+      ["video", "SELECT id FROM videos WHERE visibility_status <> 'public'", "hidden video", { id: 123 }],
+    ].map(([name, query, inventory, malformedRow]) => ({
+      name: "malformed-" + name, query, malformedRow,
+      verify: "SELECT visibility_status AS value FROM videos WHERE id='a-1'",
+      expected: "public", expectedWrites: 0,
+      error: new RegExp("snapshot producer: invalid " + inventory + " ID receipt"),
+    })),
   ];
   const { isReadOnlyStatement } = await import("../apps/site/scripts/readPublicData.ts");
   for (const scenario of scenarios) {
@@ -972,6 +982,7 @@ test("MIG-0509 regression: public/blocked identity conflicts abort snapshot gene
           changed = true;
         }
         const results = sqlite.prepare(sql).all(...params);
+        if (scenario.malformedRow && sql.includes(scenario.query)) results.push(scenario.malformedRow);
         return new Response(JSON.stringify({ success: true, result: [{ success: true, results }] }), { status: 200 });
       };
       await assert.rejects(buildPublicSite([
@@ -995,7 +1006,7 @@ test("MIG-0509 regression: public/blocked identity conflicts abort snapshot gene
           async get() { gets++; throw new Error("unexpected GET"); },
           async put() { puts++; throw new Error("unexpected PUT"); },
         },
-      }), new RegExp("snapshot producer: public/blocked inventory conflict"));
+      }), scenario.error ?? new RegExp("snapshot producer: public/blocked inventory conflict"));
       assert.equal(changed, true);
       assert.equal(sqlite.prepare(scenario.verify).get().value, scenario.expected);
       if (scenario.canonicalVerify) {
@@ -1080,6 +1091,28 @@ test("MIG-0509 regression: raw public video inventory detects overflow before de
   } finally {
     sqlite.close();
   }
+});
+
+test("MIG-0509 regression: malformed public video inventory receipts fail closed", async () => {
+  const malformed = [undefined, null, {}, { results: null }, { results: {} },
+    { results: [{}] }, { results: [{ id: null }] }, { results: [{ id: 7 }] },
+    { results: [{ id: ["x"] }] }, { results: [{ id: "x", extra: true }] },
+    { results: [Object.create({ id: "x" })] }, { results: new Array(1) },
+    { results: [{ id: "valid" }, {}] }];
+  const adapter = (receipt) => ({
+    prepare(sql) {
+      assert.equal(sql, "SELECT id FROM videos WHERE visibility_status = 'public' ORDER BY id ASC LIMIT ?");
+      return { bind(...values) {
+        assert.deepEqual(values, [5001]);
+        return { async all() { return receipt; } };
+      } };
+    },
+  });
+  for (const receipt of malformed) {
+    await assert.rejects(readPublicVideoIds(adapter(receipt)), /snapshot producer: invalid (query result|public video ID) receipt/);
+  }
+  assert.deepEqual(await readPublicVideoIds(adapter({ results: [] })), []);
+  assert.deepEqual(await readPublicVideoIds(adapter({ results: [{ id: "valid" }, { id: "!legacy" }] })), ["valid"]);
 });
 
 test("MIG-0509 regression: 5001 public video rows abort the D1 mirror build before publication", async () => {

@@ -48,14 +48,29 @@ import { DEFAULT_R2_BUILD_BUCKET, readR2Json } from "./readR2Object.ts";
 export const EVENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const ID_LIST_LIMIT = 5000;
+/** A SELECT id inventory must be dense and contain exactly its projected TEXT identity.
+ * Never fabricate an ID from an absent field, NULL, number, or BLOB receipt.
+ * The existing route-safe filtering policy is a separate decision, applied by callers.
+ */
+function verifiedInventoryIds(rows: unknown, inventory: string, limit: number): string[] {
+  if (!Array.isArray(rows)) throw new Error(`snapshot producer: invalid ${inventory} inventory receipt`);
+  if (rows.length > limit) throw new Error(`snapshot producer: ${inventory} inventory exceeds ${limit} rows`);
+  const ids: string[] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row) ||
+        Object.keys(row).length !== 1 || !Object.hasOwn(row, "id") || typeof row.id !== "string") {
+      throw new Error(`snapshot producer: invalid ${inventory} ID receipt`);
+    }
+    ids.push(row.id);
+  }
+  return ids;
+}
+
 /** Fail closed before indexing/generating if source public rows exceed cap or have unsafe IDs. */
 export function verifiedPublicEventIds(rows: readonly Record<string, unknown>[]): string[] {
-  if (rows.length > ID_LIST_LIMIT) throw new Error("snapshot producer: public event inventory exceeds 5000 rows");
-  return rows.map((row) => {
-    if (typeof row.id !== "string" || !EVENT_ID_PATTERN.test(row.id)) {
-      throw new Error("snapshot producer: invalid public event ID");
-    }
-    return row.id;
+  return verifiedInventoryIds(rows, "public event", ID_LIST_LIMIT).map((id) => {
+    if (!EVENT_ID_PATTERN.test(id)) throw new Error("snapshot producer: invalid public event ID");
+    return id;
   });
 }
 /** `snapshot/video-detail/ID.json` (MIG-0507): CURRENT `videos/ID.json`. */
@@ -457,7 +472,11 @@ async function firstRow(db: D1Like, sql: string, ...values: unknown[]): Promise<
 
 async function allRows(db: D1Like, sql: string, ...values: unknown[]): Promise<Record<string, unknown>[]> {
   const stmt = db.prepare(sql).bind(...values) as { all(): Promise<{ results?: Record<string, unknown>[] }> };
-  return (await stmt.all()).results ?? [];
+  const result = await stmt.all();
+  if (!Array.isArray(result?.results)) {
+    throw new Error("snapshot producer: invalid query result receipt");
+  }
+  return result.results;
 }
 
 /** Parse the single-row MIG-0516 source-generation receipt without lossy Number coercion. */
@@ -490,8 +509,7 @@ async function readPublicBuildGeneration(db: D1Like): Promise<string> {
 export async function readPublicVideoIds(db: D1Like): Promise<string[]> {
   const rows = await allRows(db,
     `SELECT id FROM videos WHERE visibility_status = 'public' ORDER BY id ASC LIMIT ?`, ID_LIST_LIMIT + 1);
-  if (rows.length > ID_LIST_LIMIT) throw new Error("snapshot producer: public video inventory exceeds 5000 rows");
-  return rows.map((row) => String(row.id)).filter((id) => VIDEO_ID_PATTERN.test(id));
+  return verifiedInventoryIds(rows, "public video", ID_LIST_LIMIT).filter((id) => VIDEO_ID_PATTERN.test(id));
 }
 
 // CURRENT's static generators call Date.now() directly. A build with --now
@@ -708,21 +726,13 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
       `SELECT id FROM x_users WHERE approval_status IS NULL OR approval_status NOT IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN}) LIMIT ?`,
       BLOCKED_USER_LIMIT + 1,
     );
-    if (blockedRows.length > BLOCKED_USER_LIMIT) {
-      throw new Error("snapshot producer: blocked creator inventory exceeds 5000 rows");
-    }
-    const blocked = blockedRows.map((row) => normalizeXId(String(row.id))).filter((id) => X_ID_PATTERN.test(id));
+    const blocked = verifiedInventoryIds(blockedRows, "blocked creator", BLOCKED_USER_LIMIT)
+      .map((id) => normalizeXId(id)).filter((id) => X_ID_PATTERN.test(id));
     // Read one row beyond each bounded hidden inventory so overflow cannot silently omit a fence.
     const hiddenEventRows = await allRows(remote, `SELECT id FROM events WHERE visibility_status <> 'public' LIMIT ?`, ID_LIST_LIMIT + 1);
-    if (hiddenEventRows.length > ID_LIST_LIMIT) {
-      throw new Error("snapshot producer: hidden event inventory exceeds 5000 rows");
-    }
-    const hiddenEvents = hiddenEventRows.map((row) => String(row.id)).filter((id) => EVENT_ID_PATTERN.test(id));
+    const hiddenEvents = verifiedInventoryIds(hiddenEventRows, "hidden event", ID_LIST_LIMIT).filter((id) => EVENT_ID_PATTERN.test(id));
     const hiddenVideoRows = await allRows(remote, `SELECT id FROM videos WHERE visibility_status <> 'public' LIMIT ?`, ID_LIST_LIMIT + 1);
-    if (hiddenVideoRows.length > ID_LIST_LIMIT) {
-      throw new Error("snapshot producer: hidden video inventory exceeds 5000 rows");
-    }
-    const hiddenVideos = hiddenVideoRows.map((row) => String(row.id)).filter((id) => VIDEO_ID_PATTERN.test(id));
+    const hiddenVideos = verifiedInventoryIds(hiddenVideoRows, "hidden video", ID_LIST_LIMIT).filter((id) => VIDEO_ID_PATTERN.test(id));
     if (batched) {
       const sourceGenerationAtEnd = await readPublicBuildGeneration(remote);
       if (sourceGenerationAtEnd !== sourceGenerationAtStart) {
