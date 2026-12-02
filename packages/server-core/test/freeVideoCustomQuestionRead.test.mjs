@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { drizzle } from "drizzle-orm/sqlite-proxy";
 import { createSqlite, insert } from "../../../apps/api/test/support/personalHarness.mjs";
 import { eventCustomQuestions } from "@flamenode/db/schema";
-import { loadGeneralCustomQuestionsForFreeVideo, loadGeneralCustomQuestionsForSlotSubmission, decodeGeneralCustomQuestionPolicyProjection, MAX_VIDEO_CUSTOM_QUESTIONS_READ, stagePermissionQuestionKeyCondition } from "../src/video/freeVideoCustomQuestionRead.ts";
+import { loadGeneralCustomQuestionsForFreeVideo, loadGeneralCustomQuestionsForSlotSubmission, decodeGeneralCustomQuestionPolicyProjection, decodeGeneralCustomQuestionPolicyForEvents, MAX_VIDEO_CUSTOM_QUESTIONS_READ, stagePermissionQuestionKeyCondition } from "../src/video/freeVideoCustomQuestionRead.ts";
 import { stagePermissionQuestionKeyCondition as packageStagePermissionQuestionKeyCondition } from "@flamenode/server-core/video/freeVideoCustomQuestionRead";
 import { loadEligibleUnslottedVideoRequiredFields } from "../src/video/requiredVideoFields.ts";
 
@@ -125,6 +125,48 @@ test("MIG-0651 SA-086: malformed, foreign and oversized custom policy projection
         "id", "ev-one", "key", "label", "text", 0, null, null, 0, "review", 100,
       ])), "ev-one",
     ), /video_custom_question_projection_limit_or_shape_invalid/);
+});
+
+test("MIG-0651 SA-088: multi-event question receipts enforce global primary-key identity", () => {
+  const tuple = (id, eventId, extra = {}) => {
+    const result = [id, eventId, "question", "質問🙂", "checkbox", 1, '[" A ","A","B"]',
+      30, 2, "review", 100];
+    for (const [index, value] of Object.entries(extra)) result[Number(index)] = value;
+    return result;
+  };
+  const decode = (rows, ids = ["ev-a", "ev-b"]) =>
+    decodeGeneralCustomQuestionPolicyForEvents(JSON.stringify(rows), ids);
+  const a = tuple("q-a", "ev-a");
+  const b = tuple("q-b", "ev-b");
+  const c = tuple("q-c", "ev-a", { 4: "text", 6: null });
+  const expected = [
+    ...decodeGeneralCustomQuestionPolicyProjection(JSON.stringify([a, c]), "ev-a"),
+    ...decodeGeneralCustomQuestionPolicyProjection(JSON.stringify([b]), "ev-b"),
+  ];
+  // Preserve existing encounter/group ordering, normalization and duplicate
+  // requested-event handling without serializing and parsing each group again.
+  assert.deepEqual(decode([a, b, c], ["ev-a", "ev-b", "", "ev-a"]), expected);
+  assert.deepEqual(decode([]), []);
+  assert.deepEqual(decode([], []), []);
+  assert.deepEqual(decode([b]), [expected[2]]);
+  for (const bad of [
+    [a, tuple("q-a", "ev-b")],
+    [a, b, tuple("q-b", "ev-a")],
+    [a, a],
+    [a, tuple("q-other", "ev-foreign")],
+    [a, tuple("", "ev-b")],
+    [a, tuple("invalid", "ev-b", { 5: 2 })],
+    [a, tuple("invalid", "ev-b", { 7: -1 })],
+    [a, tuple("invalid", "ev-b", { 10: 1.25 })],
+  ]) assert.throws(() => decode(bad), /video_custom_question_projection_invalid/);
+  const full = ["ev-a", "ev-b"].flatMap(eventId =>
+    Array.from({ length: MAX_VIDEO_CUSTOM_QUESTIONS_READ }, (_, index) =>
+      tuple(eventId + "-" + index, eventId)));
+  assert.equal(decode(full).length, 2 * MAX_VIDEO_CUSTOM_QUESTIONS_READ);
+  assert.throws(() => decode([...full.slice(0, MAX_VIDEO_CUSTOM_QUESTIONS_READ),
+    tuple("overflow", "ev-a")]), /video_custom_question_projection_limit_or_shape_invalid/);
+  assert.throws(() => decode([...full, tuple("global-overflow", "ev-b")]),
+    /video_custom_question_projection_limit_or_shape_invalid/);
 });
 
 test("MIG-0651 SA-088 general questions: complete multi-event order and per-event limits", async () => {

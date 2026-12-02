@@ -56,10 +56,19 @@ export function decodeGeneralCustomQuestionPolicyProjection(
   } catch {
     throw new Error("video_custom_question_projection_invalid");
   }
+  return decodeGeneralCustomQuestionPolicyTuples(parsed, expectedEventId, new Set<string>());
+}
+
+/** Validate the already parsed tuples; event_custom_questions.id is a global
+ * primary key, so every event in a multi-event receipt shares one seen set. */
+function decodeGeneralCustomQuestionPolicyTuples(
+  parsed: unknown,
+  expectedEventId: string,
+  seen: Set<string>,
+): LoadedGeneralCustomQuestion[] {
   if (!Array.isArray(parsed) || parsed.length > MAX_VIDEO_CUSTOM_QUESTIONS_READ) {
     throw new Error("video_custom_question_projection_limit_or_shape_invalid");
   }
-  const seen = new Set<string>();
   return parsed.map((tuple: unknown) => {
     if (!Array.isArray(tuple) || tuple.length !== 11) {
       throw new Error("video_custom_question_projection_invalid");
@@ -136,8 +145,9 @@ export function decodeGeneralCustomQuestionPolicyForEvents(
       throw new Error("video_custom_question_projection_limit_or_shape_invalid");
     }
   }
+  const seen = new Set<string>();
   return order.flatMap((eventId) =>
-    decodeGeneralCustomQuestionPolicyProjection(JSON.stringify(grouped.get(eventId)), eventId)
+    decodeGeneralCustomQuestionPolicyTuples(grouped.get(eventId), eventId, seen)
   );
 }
 
