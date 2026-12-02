@@ -1,7 +1,7 @@
 import * as React from "react";
 import { AdminPermissionSettingsSchema, type AdminPermissionSettings } from "@flamenode/contracts";
 import {
-  GENERAL_EDITABLE_FIELD_KEYS, GENERAL_EDITABLE_FIELD_LABELS, GENERAL_EDITABLE_FIELD_HELP,
+  GENERAL_EDITABLE_FIELD_KEYS, GENERAL_EDITABLE_FIELD_GROUPS, GENERAL_EDITABLE_FIELD_LABELS, GENERAL_EDITABLE_FIELD_HELP,
   parseGeneralEditableFields, type GeneralEditableFieldKey,
 } from "@flamenode/domain/video";
 import { sendAdminGuardedWrite } from "../../api/adminUserEdits.js";
@@ -14,8 +14,6 @@ import type { OpsFetch } from "../../api/read.js";
  */
 // Keep CURRENT legacy section-key expansion and exact field order from domain.
 type Field = GeneralEditableFieldKey;
-const fields = GENERAL_EDITABLE_FIELD_KEYS.map((key) =>
-  [key, GENERAL_EDITABLE_FIELD_LABELS[key]] as const);
 export function fieldsSetFromCsv(csv: string | null): Set<Field> {
   return parseGeneralEditableFields(csv);
 }
@@ -133,31 +131,62 @@ export function GlobalEditableFieldsPanel({
         <li>作品所有者: 作品の creator_x_user_id に紐付くユーザー、または編集権限を付与された合作メンバー</li>
         <li>作品所有者以外: 管理者、または対象操作に必要な権限を持つイベント運営メンバーのみ、明示的な権限モードで編集できます</li>
       </ul>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 260px), 1fr))", gap: 10, marginBottom: 18 }}>
+        {scopes.map((scope) => {
+          const selected = values(scope.selected);
+          return <section key={scope.key} aria-label={scope.label + "の選択状況"}
+            style={{ border: "1px solid var(--border-subtle)", borderRadius: 12, padding: 14 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <strong>{scope.label}</strong>
+              <span>{selected.length} / {GENERAL_EDITABLE_FIELD_KEYS.length}</span>
+            </div>
+            <p className="fn-muted fn-text-sm">{scope.description}</p>
+            <div aria-hidden style={{ height: 6, borderRadius: 999, background: "var(--bg-elevated)", overflow: "hidden", marginBottom: 8 }}>
+              <div style={{ height: "100%", width: (selected.length / GENERAL_EDITABLE_FIELD_KEYS.length * 100) + "%",
+                background: scope.key === "default_editable_fields" ? "var(--accent-primary)" : "var(--accent-warning, #d97706)" }} />
+            </div>
+            <p className="fn-muted fn-text-sm">オーナーが通常モードで編集できる項目</p>
+            {selected.length === 0
+              ? <p className="fn-muted fn-text-sm">オーナーも通常モードでは編集不可</p>
+              : <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                {selected.map((field) => <span key={field} className="fn-badge fn-badge-soft">{GENERAL_EDITABLE_FIELD_LABELS[field]}</span>)}
+              </div>}
+          </section>;
+        })}
+      </div>
       <form onSubmit={(event) => { void save(event); }}>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))", gap: 16 }}>
-          {scopes.map((scope) => (
-            <fieldset key={scope.key} disabled={busy} style={{ border: "1px solid var(--border-subtle)", padding: 12 }}>
-              <legend>{scope.label}</legend>
-              <p className="fn-muted">{scope.description}</p>
-              {fields.map(([field, label]) => (
-                <label key={field} style={{ display: "flex", alignItems: "center", gap: 8, padding: "4px 0" }}>
-                  <input type="checkbox" name={scope.key} value={field} checked={scope.selected.has(field)}
-                    aria-label={`${scope.label}のオーナーが${label}を編集可`}
-                    onChange={(event) => {
-                      const checked = event.currentTarget.checked;
-                      scope.setter((previous) => {
-                        const next = new Set(previous);
-                        if (checked) next.add(field); else next.delete(field);
-                        return next;
-                      });
-                    }} />
-                  <span>
+        <div style={{ display: "grid", gap: 12 }}>
+          {GENERAL_EDITABLE_FIELD_GROUPS.map((group) => (
+            <fieldset key={group.label} disabled={busy}
+              style={{ minWidth: 0, border: "1px solid var(--border-subtle)", borderRadius: 12, padding: 12 }}>
+              <legend>{group.label} <span className="fn-badge fn-badge-soft">{group.fields.length}項目</span></legend>
+              <p className="fn-muted fn-text-sm">{group.description}</p>
+              {group.fields.map(([field, label]) => (
+                <div key={field} style={{ display: "flex", alignItems: "center", justifyContent: "space-between",
+                  flexWrap: "wrap", gap: 12, padding: "12px 0", borderTop: "1px solid var(--border-subtle)" }}>
+                  <div>
                     <strong style={{ display: "block" }}>{label}</strong>
-                    <small className="fn-muted" style={{ display: "block" }}>
-                      {GENERAL_EDITABLE_FIELD_HELP[field]}
-                    </small>
-                  </span>
-                </label>
+                    <small className="fn-muted">{GENERAL_EDITABLE_FIELD_HELP[field]}</small>
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    {scopes.map((scope) => (
+                      <label key={scope.key} style={{ display: "inline-flex", alignItems: "center", gap: 6,
+                        minHeight: 32, padding: "6px 9px", border: "1px solid var(--border-subtle)", borderRadius: 999 }}>
+                        <input type="checkbox" name={scope.key} value={field} checked={scope.selected.has(field)}
+                          aria-label={`${scope.label}のオーナーが${label}を編集可`}
+                          onChange={(event) => {
+                            const checked = event.currentTarget.checked;
+                            scope.setter((previous) => {
+                              const next = new Set(previous);
+                              if (checked) next.add(field); else next.delete(field);
+                              return next;
+                            });
+                          }} />
+                        {scope.label === "通常作品" ? "通常" : "公開前"}
+                      </label>
+                    ))}
+                  </div>
+                </div>
               ))}
             </fieldset>
           ))}

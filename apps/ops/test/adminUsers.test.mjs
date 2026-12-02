@@ -1183,3 +1183,61 @@ test("MIG-0731 U02/U04: unaddressable legacy IDs remain visible without unsafe n
     dom.window.close();
   }
 });
+
+
+test("MIG-0731 U04: CURRENT permission groups and scope summaries retain all canonical controls", () => {
+  const defaultKeys = ["title", "part", "members"];
+  const upcomingKeys = ["chapters", "event_ids"];
+  const expectedGroups = [
+    ["提出者情報", ["display_name", "icon_url", "profile_text", "youtube_channel_url", "other_social_links"]],
+    ["作品情報", ["title", "youtube_url", "part"]],
+    ["楽曲・クレジット", ["music", "music_reference_url", "credit"]],
+    ["紹介・振り返り", ["intro_comment", "used_software", "highlights", "production_story", "closing_comment"]],
+    ["イベント回答", ["custom_answers", "stage_permission", "event_ids"]],
+    ["合作", ["members", "is_collab", "chapters"]],
+  ];
+  const render = (settings) => renderToStaticMarkup(React.createElement(MemoryRouter, {
+    initialEntries: ["/admin/users?view=permissions"],
+  }, React.createElement(UserListContent, {
+    data: { ...fixture, view: "permissions", degraded: false, permissionSettings: settings },
+    onSaved() { assert.fail("SSR must not save"); },
+    onAccessRevoked() { assert.fail("SSR must not revoke"); },
+  })));
+  const dom = new JSDOM(render({
+    default_editable_fields: "video.basics,members",
+    upcoming_editable_fields: '["chapters","event_ids"]',
+  }));
+  try {
+    const doc = dom.window.document;
+    const fieldsets = [...doc.querySelectorAll("form fieldset")];
+    assert.equal(fieldsets.length, expectedGroups.length);
+    for (const [i, [label, keys]] of expectedGroups.entries()) {
+      const group = fieldsets[i];
+      assert.ok(group.querySelector("legend").textContent.includes(label));
+      assert.ok(group.querySelector("legend").textContent.includes(keys.length + "項目"));
+      assert.equal(group.disabled, false);
+      for (const scope of ["default_editable_fields", "upcoming_editable_fields"]) {
+        const inputs = [...group.querySelectorAll('input[name="' + scope + '"]')];
+        assert.deepEqual(inputs.map(input => input.value), keys);
+        assert.equal(inputs.length, keys.length);
+        for (const input of inputs) {
+          assert.equal(input.checked, (scope === "default_editable_fields" ? defaultKeys : upcomingKeys).includes(input.value));
+          assert.ok(input.getAttribute("aria-label").startsWith(scope === "default_editable_fields" ? "通常作品" : "公開前作品"));
+        }
+      }
+    }
+    assert.equal(doc.querySelectorAll('form input[type="checkbox"]').length, 44);
+    const normal = doc.querySelector('[aria-label="通常作品の選択状況"]');
+    const upcoming = doc.querySelector('[aria-label="公開前作品の選択状況"]');
+    assert.ok(normal.textContent.includes("3 / 22"));
+    assert.ok(upcoming.textContent.includes("2 / 22"));
+    assert.deepEqual([...normal.querySelectorAll(".fn-badge")].map(x => x.textContent), ["タイトル", "部", "メンバー"]);
+    assert.deepEqual([...upcoming.querySelectorAll(".fn-badge")].map(x => x.textContent), ["所属イベント", "チャプター"]);
+    assert.deepEqual(permissionsPayload(fieldsSetFromCsv("video.basics,members"), fieldsSetFromCsv('["chapters","event_ids"]')), {
+      default_editable_fields: defaultKeys, upcoming_editable_fields: ["event_ids", "chapters"],
+    });
+  } finally { dom.window.close(); }
+  const empty = render({ default_editable_fields: null, upcoming_editable_fields: "" });
+  assert.equal((empty.match(/0 \/ 22/g) ?? []).length, 2);
+  assert.equal((empty.match(/オーナーも通常モードでは編集不可/g) ?? []).length, 2);
+});
