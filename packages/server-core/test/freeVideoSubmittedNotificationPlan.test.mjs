@@ -121,6 +121,47 @@ test("MIG-0651 notification: serialized notification payload must match prevalid
     "a hook preserving all trusted fields remains compatible");
 });
 
+test("MIG-0651 notification: free-video DM preserves CURRENT event metadata and delivery fields", async () => {
+  const forbidden = [
+    { embeds: [{ description: "other message" }] },
+    { allowed_mentions: { parse: ["everyone"] } },
+    { tts: true }, { flags: 4 }, { username: "other" },
+    { avatar_url: "https://example.test/icon.png" }, { thread_name: "other" },
+    { applied_tags: ["123"] }, { webhook_target: "event" },
+    { event_id: "event-a" }, { event_id: null }, { event_id: "" },
+  ];
+  const sqlite = createSqlite();
+  try {
+    insert(sqlite, "user", { id: "user-1", is_notification_enabled: 1 });
+    for (const eventId of [null, "event-a"]) {
+      for (const extra of forbidden) {
+        for (const supplied of [
+          { ...payload(), ...extra },
+          { ...payload(), toJSON() { return { ...payload(), ...extra }; } },
+        ]) {
+          const { db, state } = planDb();
+          await assert.rejects(
+            () => buildFreeVideoSubmittedNotificationPlan(db, args({ eventId, payload: supplied })),
+            { message: "free_video_submitted_notification_invalid" },
+          );
+          assert.deepEqual(state, { reads: 0, writes: 0, prepared: 0 });
+        }
+      }
+      // The event column and DM payload deliberately differ. A valid
+      // event-linked receipt must NOT need a payload event_id.
+      const supplied = { ...payload(), event_id: undefined, benign_metadata: "retained" };
+      const plan = await createPlan({ eventId, payload: supplied });
+      assert.equal(execute(sqlite, plan), 1);
+      const row = sqlite.prepare("SELECT * FROM notification_outbox").get();
+      assert.equal(row.event_id, eventId);
+      assert.equal(row.delivery_route, "dm");
+      assert.equal(row.payload_json, JSON.stringify(supplied));
+      assert.equal(Object.hasOwn(JSON.parse(row.payload_json), "event_id"), false);
+      sqlite.prepare("DELETE FROM notification_outbox").run();
+    }
+  } finally { sqlite.close(); }
+});
+
 test("MIG-0651 notification: migrated SQLite commits one pending DM with no pre-batch read", async () => {
   const sqlite = createSqlite();
   try {

@@ -51,7 +51,9 @@ export async function buildFreeVideoSubmittedNotificationPlan(
       checkedContent.length === 0 || checkedContent.length > 2000 ||
       typeof checkedUrl !== "string" ||
       !/^https?:\/\//.test(checkedUrl) ||
-      (checkedEventId !== undefined && checkedEventId !== eventId)) {
+      // CURRENT free-video receipt omits event_id from the payload even
+      // when the separate outbox event_id column is populated.
+      checkedEventId !== undefined) {
     throw new Error("free_video_submitted_notification_invalid");
   }
   let payloadJson: string;
@@ -86,8 +88,16 @@ export async function buildFreeVideoSubmittedNotificationPlan(
       typeof serialized.url !== "string" ||
       serialized.url !== checkedUrl ||
       !/^https?:\/\//.test(serialized.url) ||
-      serialized.event_id !== checkedEventId ||
-      (serialized.event_id !== undefined && serialized.event_id !== eventId)) {
+      Object.hasOwn(serialized, "event_id")) {
+    throw new Error("free_video_submitted_notification_invalid");
+  }
+
+  // The CURRENT free-video DM template supplies content, video_id and
+  // url only. Reject optional fields forwarded by discordApiBodyJson,
+  // plus channel routing metadata, on the exact persisted JSON.
+  if (["embeds", "allowed_mentions", "tts", "flags", "username",
+       "avatar_url", "thread_name", "applied_tags", "webhook_target"]
+      .some((key) => Object.hasOwn(serialized, key))) {
     throw new Error("free_video_submitted_notification_invalid");
   }
 
