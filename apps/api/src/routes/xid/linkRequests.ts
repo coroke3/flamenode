@@ -6,6 +6,7 @@ import type { ServerCoreDb } from "@flamenode/server-core/db";
 import type { QueueWakeHost } from "@flamenode/server-core/ports";
 import {
   createXIdLinkRejectionSnapshotPorts,
+  createXIdLinkApprovalNotificationPorts,
   createXIdLinkReviewAuthorityQuery,
   resolveXIdLinkReviewAuthorityReceipt,
   executeXIdLinkRejection,
@@ -216,6 +217,34 @@ export function createXIdLinkApprovalHostRoutes(
       ...input,
       buildDm: (notification) => ports.buildDm(context, notification),
       loadChannel: () => ports.loadChannel(context),
+      loadWakeHost: () => ports.loadWakeHost(context),
+      bindSlots: (bindingDb, receipt) => ports.bindSlots(context, bindingDb, receipt),
+      ...(ports.now ? { now: ports.now } : {}),
+    }),
+    xidLinkRequestReviewCandidateAuthorizationMiddleware,
+  );
+}
+
+
+/**
+ * SA-090 concrete notification host candidate. Only the queue wake and
+ * bounded slot-bind implementations remain host ports. Create the notification
+ * snapshot inside the authorized execution, never at router creation or from
+ * the request body/Origin header. The shared executor renews it on preparation
+ * retry and owns the audited batch and post-commit effects. Still unmounted.
+ */
+export function createXIdLinkApprovalSnapshotHostRoutes(
+  guard: MiddlewareHandler<AppEnv>,
+  ports: Pick<XIdLinkApprovalHostPorts, "loadWakeHost" | "bindSlots" | "now">,
+): Hono<AppEnv> {
+  return createApprovalRoutes(
+    guard,
+    (db, input, context) => executeXIdLinkApproval(db, {
+      ...input,
+      ...createXIdLinkApprovalNotificationPorts(db, {
+        siteUrl: context.env.NEXT_PUBLIC_SITE_URL,
+        allowLocalPreview: context.env.FLAMENODE_LOCAL_PREVIEW === "1",
+      }, input.actorUserId),
       loadWakeHost: () => ports.loadWakeHost(context),
       bindSlots: (bindingDb, receipt) => ports.bindSlots(context, bindingDb, receipt),
       ...(ports.now ? { now: ports.now } : {}),

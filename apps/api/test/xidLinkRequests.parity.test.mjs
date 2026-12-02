@@ -64,6 +64,7 @@ import {
   createXIdLinkApprovalRoutes,
   createXIdLinkApprovalCandidateRoutes,
   createXIdLinkApprovalHostRoutes,
+  createXIdLinkApprovalSnapshotHostRoutes,
   createXIdLinkRejectionRoutes,
   createXIdLinkRejectionHostRoutes,
   createXIdLinkRejectionCombinedGuard,
@@ -2324,3 +2325,122 @@ test("SA-090 unmounted approval host wires request-scoped ports and preserves co
   }
 });
 
+test("SA-090 concrete snapshot host keeps notification admission and post-commit recovery request-local", async () => {
+  for (const enabled of [0, 1]) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      sqlite.prepare("UPDATE user SET is_notification_enabled=? WHERE id='u_nox'").run(enabled);
+      insert(sqlite, "session", {
+        sessionToken: "tok_snapshot_approval", userId: "u_admin", expires: Date.now() + 3_600_000,
+      });
+      insert(sqlite, "x_identity_requests", {
+        id: "snapshot-host-request", request_type: "new_link", requested_by_auth_user_id: "u_nox",
+        requested_x_id: "SnapshotX", status: "pending", requested_at: 10, updated_at: 10,
+      });
+      const d1 = atomicD1(sqlite);
+      const app = new Hono();
+      const site = "https://app.flamenode.example";
+      const outbox = () => sqlite.prepare("SELECT * FROM notification_outbox ORDER BY delivery_route,id").all();
+      const request = () => sqlite.prepare(
+        "SELECT status,slot_bind_status FROM x_identity_requests WHERE id='snapshot-host-request'",
+      ).get();
+      const effects = [];
+      app.route("/api/xid", createXIdLinkApprovalSnapshotHostRoutes(
+        createXIdLinkRejectionCombinedGuard(),
+        {
+          loadWakeHost: async (context) => {
+            effects.push(["wake", context.env.DB === d1, context.get("user")?.id,
+              request().status, outbox().length]);
+            return {
+              readEnv: () => ({ QUEUE_DISPATCH_ENABLED: "0" }),
+              readWaitUntil: () => null,
+              readKv: () => null,
+            };
+          },
+          bindSlots: async (context, db, receipt) => {
+            effects.push(["bind", context.env.DB === d1, context.get("user")?.id,
+              request().status, outbox().length, receipt.request.status,
+              receipt.prepared === null, receipt.now, db === context.get("db")]);
+            throw new Error("fixture pending slot binding");
+          },
+          now: () => 206,
+        },
+      ));
+      const post = (cookie, origin = site, body = "{}") => app.request(
+        site + "/api/xid/link-requests/snapshot-host-request/approve", {
+          method: "POST",
+          headers: { Origin: origin, "Content-Type": "application/json", ...(cookie ? {
+            Cookie: "__Secure-authjs.session-token=tok_snapshot_approval",
+          } : {}) },
+          body,
+        }, { DB: d1, NEXT_PUBLIC_SITE_URL: site },
+      );
+      for (const [cookie, origin, body, expected] of [
+        [false, site, "{}", 401],
+        [true, "https://foreign.example", "{}", 403],
+        [true, site, '{"actor_x_user_id":"spoof"}', 400],
+      ]) {
+        const denied = await post(cookie, origin, body);
+        assert.equal(denied.status, expected);
+        assert.equal(denied.headers.get("cache-control"), "private, no-store");
+        assert.equal(request().status, "pending");
+        assert.equal(d1.stats.batches, 0);
+        assert.deepEqual(outbox(), []);
+        assert.deepEqual(effects, []);
+      }
+      const response = await post(true);
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), {
+        ok: false, message: "承認は完了しましたが、予約枠の反映は再試行待ちです。",
+      });
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      assert.equal(d1.stats.batches, 1);
+      assert.deepEqual({ ...request() }, { status: "approved", slot_bind_status: "pending" });
+      const committed = outbox();
+      assert.equal(committed.length, 1 + enabled);
+      assert.deepEqual(committed.map(row => row.dedupe_key), [
+        "xid_approve_webhook:snapshot-host-request",
+        ...(enabled ? ["xid_approved:snapshot-host-request"] : []),
+      ]);
+      const channel = committed[0];
+      assert.equal(channel.type, "discord_webhook");
+      assert.equal(channel.recipient_user_id, "u_admin");
+      const channelPayload = JSON.parse(channel.payload_json);
+      assert.equal(channelPayload.url, "/admin/x-link-requests");
+      assert.equal(channelPayload.thread_name, "[X ID承認] @snapshotx / @snapshotx");
+      assert.deepEqual(channelPayload.allowed_mentions, { parse: [] });
+      if (enabled) {
+        assert.equal(committed[1].type, "x_id_approved");
+        assert.equal(committed[1].recipient_user_id, "u_nox");
+        assert.equal(JSON.parse(committed[1].payload_json).url, site + "/dashboard/settings");
+      }
+      assert.deepEqual(effects, [
+        ["wake", true, "u_admin", "approved", 1 + enabled],
+        ["bind", true, "u_admin", "approved", 1 + enabled, "pending", false, 206, true],
+        ["bind", true, "u_admin", "approved", 1 + enabled, "approved", true, 206, true],
+      ]);
+      const audits = sqlite.prepare(
+        "SELECT table_name,target_id,operation FROM audit_logs WHERE context='x-identity-request' AND actor_user_id='u_admin' ORDER BY table_name,target_id",
+      ).all();
+      assert.equal(audits.length, 4);
+      // A second authorized request retries the pending bind only. Changing
+      // the notification preference cannot replay the committed identity/outbox.
+      sqlite.prepare("UPDATE user SET is_notification_enabled=? WHERE id='u_nox'").run(1 - enabled);
+      const retry = await post(true);
+      assert.equal(retry.status, 503);
+      assert.deepEqual(outbox(), committed);
+      assert.equal(d1.stats.batches, 1);
+      assert.equal(effects.filter(([kind]) => kind === "wake").length, 1);
+      assert.deepEqual(effects.slice(3), [
+        ["bind", true, "u_admin", "approved", 1 + enabled, "approved", true, 206, true],
+        ["bind", true, "u_admin", "approved", 1 + enabled, "approved", true, 206, true],
+      ]);
+      assert.deepEqual(sqlite.prepare(
+        "SELECT table_name,target_id,operation FROM audit_logs WHERE context='x-identity-request' AND actor_user_id='u_admin' ORDER BY table_name,target_id",
+      ).all(), audits);
+    } finally {
+      sqlite.close();
+    }
+  }
+});
