@@ -21,6 +21,7 @@ test("U03a queues only a no-store same-origin GET and carries the abort signal",
     calls++;
     assert.equal(url, "/api/manage/x-link-requests");
     assert.equal(init.method, "GET");
+    assert.equal(init.redirect, "error");
     assert.equal(init.credentials, "same-origin");
     assert.equal(init.cache, "no-store");
     assert.equal(init.headers.accept, "application/json");
@@ -67,6 +68,44 @@ test("U03a unauthorized or unavailable reads never expose prior request rows", a
   assert.deepEqual(await readManageXLinkRequests(
     async () => response(200, { rows: [row] }), abort.signal),
     { status: "unavailable" });
+});
+
+test("U03a private queue refuses followed GET receipts before body or auth mapping", async () => {
+  for (const status of [200, 401, 403, 404, 501]) {
+    let calls = 0, bodyReads = 0;
+    const controller = new AbortController();
+    const got = await readManageXLinkRequests(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/manage/x-link-requests");
+      assert.equal(init.method, "GET");
+      assert.equal(init.redirect, "error");
+      assert.equal(init.credentials, "same-origin");
+      assert.equal(init.cache, "no-store");
+      assert.equal(init.signal, controller.signal);
+      return { status, redirected: true,
+        json: async () => { bodyReads++; return { rows: [row], reason: "manage_access_required" }; } };
+    }, controller.signal);
+    assert.deepEqual(got, { status: "unavailable" });
+    assert.equal(calls, 1);
+    assert.equal(bodyReads, 0);
+  }
+  for (const status of [301, 302, 303, 307, 308]) {
+    let bodyReads = 0;
+    const got = await readManageXLinkRequests(async (_path, init) => {
+      assert.equal(init.redirect, "error");
+      return { status, redirected: false,
+        json: async () => { bodyReads++; return { rows: [row] }; } };
+    });
+    assert.deepEqual(got, { status: "unavailable" });
+    assert.equal(bodyReads, 0);
+  }
+  assert.deepEqual(await readManageXLinkRequests(async (_path, init) => {
+    assert.equal(init.redirect, "error");
+    throw new Error("redirect refused");
+  }), { status: "unavailable" });
+  assert.deepEqual(await readManageXLinkRequests(async () =>
+    response(403, { reason: "manage_access_required", redirect: "/dashboard" })),
+    { status: "forbidden", reason: "manage_access_required", redirect: "/dashboard" });
 });
 
 test("U03c SA-090: exact encoded request path, no duplicate id or authority in JSON", async () => {

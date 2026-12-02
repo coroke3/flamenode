@@ -9,7 +9,14 @@ export async function readManageXLinkRequests(
   fetchFn: OpsFetch,
   signal?: AbortSignal,
 ): Promise<OpsResult<ManageXLinkRequestsResponse>> {
-  const result = await getJson<unknown>(fetchFn, "/api/manage/x-link-requests", signal);
+  // This private queue accepts only a receipt from the exact requested endpoint.
+  // Native fetch refuses redirects; injected transports must not certify a
+  // followed response either. Shared Ops GET/status handling stays unchanged.
+  const result = await getJson<unknown>(async (path, init) => {
+    const response = await fetchFn(path, { ...init, redirect: "error" });
+    if (response.redirected) throw new Error("x_link_queue_redirected");
+    return response;
+  }, "/api/manage/x-link-requests", signal);
   if (result.status !== "ok") return result;
   const parsed = ManageXLinkRequestsResponseSchema.safeParse(result.data);
   // An ill-formed 200 response is not permission to render partial request records.
