@@ -7,7 +7,7 @@ import {
   normalizeUsersTab, usersListPath, usersPageHref, createAdminUsersApi,
 } from "../.test-dist/apps/ops/src/api/adminUsers.js";
 import { AdminUserManagementTabs } from "../.test-dist/apps/ops/src/components/admin/AdminUserManagementTabs.js";
-import { AdminUserDetailContent, formatAdminVideoDate } from "../.test-dist/apps/ops/src/routes/admin/AdminUserDetail.js";
+import { AdminUserDetailContent, linkedXCountPresentation, formatAdminVideoDate } from "../.test-dist/apps/ops/src/routes/admin/AdminUserDetail.js";
 import { DiscordRows, XIdRows, UserListContent, formatAdminUserCreatedRelative } from "../.test-dist/apps/ops/src/routes/admin/AdminUsers.js";
 import { AdminUserEditContent, canConfirmUserBan, acquireAdminUserWriteLock } from "../.test-dist/apps/ops/src/routes/admin/AdminUserEdit.js";
 import { createAdminUserEditMutations } from "../.test-dist/apps/ops/src/api/adminUserEdits.js";
@@ -251,6 +251,10 @@ test("MIG-0731 U02: detail receipts match Hono list limits, audit identity and i
       await read({ ...detailFixture, [key]: rows(seed, n) }, n <= limit ? "ok" : "unavailable");
     }
   }
+  // The joined link primary key means a duplicate detail receipt cannot be
+  // counted as two distinct linked identities, even when it is under the cap.
+  await read({ ...detailFixture, xIds: [detailFixture.xIds[0], detailFixture.xIds[0]] }, "unavailable");
+  await read({ ...detailFixture, xIds: rows(detailFixture.xIds[0], 99).concat(rows(detailFixture.xIds[0], 1)) }, "unavailable");
   // An audit can occur on both sides; unrelated actor/target on the other
   // side is valid, and does not justify a cross-list deduplication.
   await read({ ...detailFixture, recentByOperator: [audit], recentOnUser: [audit] }, "ok");
@@ -754,4 +758,43 @@ test("MIG-0731 U04: a healthy authorized permission read still renders the save 
   assert.match(html, /name="upcoming_editable_fields"/);
   assert.match(html, /aria-label="通常作品のオーナーが[^"]+を編集可"/);
   assert.match(html, /aria-label="公開前作品のオーナーが[^"]+を編集可"/);
+});
+
+
+test("MIG-0731 U02: linked-X cap is a lower bound, never an exact total or a truncation claim", async () => {
+  for (const count of [0, 1, 99, 100, 101, 500]) {
+    const all = Array.from({length:count}, (_,i) => ({
+      ...detailFixture.xIds[0], id:"x-"+String(i).padStart(4,"0"),
+    }));
+    // Exact producer SQL orders by linked X ID and returns LIMIT 100.
+    const xIds = all.slice(0,100);
+    const data = {...detailFixture,xIds};
+    let requests=0;
+    const api=createAdminUsersApi(async(path,init)=>{
+      requests++;
+      assert.equal(path,"/api/admin-read/users/u1");
+      assert.equal(init.method,"GET");
+      return response(200,data);
+    });
+    const result=await api.getUserDetail("u1");
+    assert.equal(result.status,"ok");
+    assert.equal(requests,1);
+    const html=renderToStaticMarkup(React.createElement(AdminUserDetailContent,{data:result.data}));
+    const length=xIds.length;
+    const atLimit=length===100;
+    const label=linkedXCountPresentation(length);
+    assert.deepEqual(label,{summary:length+" 件"+(atLimit?"以上":""),heading:length+(atLimit?"以上":""),atLimit});
+    assert.ok(html.includes("<dt>紐づく X ID</dt><dd>"+label.summary+"</dd>"));
+    assert.ok(html.includes("<h2>連携 X ID ("+label.heading+")</h2>"));
+    assert.equal(html.includes("正確な総件数は未取得です。"),atLimit);
+    assert.equal((html.match(/class="fn-console-xid-card/g)??[]).length,length);
+    assert.equal(html.includes("未連携です。"),length===0);
+    if(atLimit){
+      assert.doesNotMatch(html,/<dd>100 件<\/dd>|<h2>連携 X ID \(100\)<\/h2>|残りの|100件を超えています/);
+    }
+    assert.doesNotMatch(html,/<form\b/);
+  }
+  const duplicate=Array.from({length:100},()=>detailFixture.xIds[0]);
+  const api=createAdminUsersApi(async()=>response(200,{...detailFixture,xIds:duplicate}));
+  assert.deepEqual(await api.getUserDetail("u1"),{status:"unavailable"});
 });

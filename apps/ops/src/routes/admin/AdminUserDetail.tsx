@@ -3,7 +3,7 @@ import { useParams } from "react-router-dom";
 import type {
   AdminUserDetailAuditRow, AdminUserDetailResponse,
 } from "@flamenode/contracts";
-import { createAdminUsersApi } from "../../api/adminUsers.js";
+import { createAdminUsersApi, LINKED_X_LIMIT } from "../../api/adminUsers.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
 import { FnTable } from "../../components/shared/FnTable.js";
@@ -50,9 +50,23 @@ function AuditRows({ rows, empty, timeline }: {
   </FnTable>;
 }
 
+/** The existing detail receipt has a bounded list but no total or sentinel.
+ * At the cap, distinguish a guaranteed lower bound from an exact total.
+ * This is not a truncation claim: exactly 100 and more than 100 are ambiguous.
+ */
+export function linkedXCountPresentation(count: number) {
+  const atLimit = count === LINKED_X_LIMIT;
+  return {
+    summary: `${count} 件${atLimit ? "以上" : ""}`,
+    heading: `${count}${atLimit ? "以上" : ""}`,
+    atLimit,
+  };
+}
+
 /** MIG-0731 U02a: read-only CURRENT detail fields, no role/BAN writes. */
 export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse }): React.ReactElement {
   const { user, xIds, recentVideos, linkRequests } = data;
+  const linkedX = linkedXCountPresentation(xIds.length);
   return <div className="fn-public-container fn-page">
     <header className="fn-page-head">
       <a href="/admin/users">ユーザー管理へ</a>
@@ -71,7 +85,7 @@ export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse
       <dl>
         <dt>Discord / Auth 主体</dt><dd>{user.discord_id ?? user.id}</dd>
         <dt>Active X ID</dt><dd>{user.active_x_user_id ? "@" + user.active_x_user_id : "未設定"}</dd>
-        <dt>紐づく X ID</dt><dd>{xIds.length} 件</dd>
+        <dt>紐づく X ID</dt><dd>{linkedX.summary}</dd>
       </dl>
     </section>
     <section className="fn-card" style={{ padding: 20, marginTop: 16 }}>
@@ -105,7 +119,8 @@ export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse
       </div>
     </section>
     <section className="fn-card" style={{ padding: 20, marginTop: 16 }}>
-      <h2>連携 X ID ({xIds.length})</h2>
+      <h2>連携 X ID ({linkedX.heading})</h2>
+      {linkedX.atLimit ? <p className="fn-muted">取得上限の{LINKED_X_LIMIT}件を表示しています。正確な総件数は未取得です。</p> : null}
       {xIds.length === 0 ? <p className="fn-muted">未連携です。</p> :
         <div className="fn-console-xid-grid">{xIds.map((x, i) =>
           <section key={x.id + "-user-xid-" + i}
