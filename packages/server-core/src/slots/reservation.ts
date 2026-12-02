@@ -1261,15 +1261,10 @@ export async function extendSlotGroupCore(
                 AND member."status" = 'reserved'
             )
           THEN json_object('edge_id', edge_id, 'neighbor', NULL, 'unavailable_neighbor', 1)
-          -- External occupied rows can also use that outcome when their
-          -- entire validated JSON is printable ASCII. Keep non-ASCII/raw
-          -- UTF-8 on the existing full-row path until provider decoding is
-          -- verified; character length alone does not exclude invalid bytes.
-          WHEN neighbor_json IS NOT NULL
-            AND json_extract(neighbor_json, '$.status') IN ('reserved', 'submitted')
-            AND length(neighbor_json) = length(CAST(neighbor_json AS BLOB))
-            AND neighbor_json NOT GLOB '*[^ -~]*'
-          THEN json_object('edge_id', edge_id, 'neighbor', NULL, 'unavailable_neighbor', 1)
+          -- Keep external occupied rows on the complete-row path. Turning
+          -- an otherwise omitted row into a fitting denial receipt would
+          -- skip the later bounded lookup, even if that row was released
+          -- after this snapshot. Preserve the existing fallback timing.
           ELSE json_object('edge_id', edge_id, 'neighbor', json(neighbor_json))
         END AS item
         FROM alternate_neighbors WHERE edge_id IS NOT NULL

@@ -2388,8 +2388,10 @@ if (runUnderRootTsx(import.meta.url)) {
   test("S3 #725: tied-edge outer wire overflow retains complete fitting receipts only", async () => {
     for (const direction of ["forward", "backward"]) {
       for (const [selectedWide, occupied, raceMode] of [
-        [false, false, null], [true, false, null], [true, true, null],
+        [false, false, null], [true, false, null],
+        [true, "reserved", null], [true, "submitted", null],
         [true, false, "insert"], [true, false, "reorder"],
+        [true, "reserved", "release"], [true, "submitted", "release"],
       ]) {
         const a = world();
         const b = world();
@@ -2410,11 +2412,15 @@ if (runUnderRootTsx(import.meta.url)) {
             assert.equal(w.sqlite.prepare(
               "UPDATE slots SET start_time = ?, version = version + 1, updated_at = 101 WHERE id = ?",
             ).run(nearRow.start_time, nearId).changes, 1);
+          } else if (raceMode === "release") {
+            assert.equal(w.sqlite.prepare(
+              "UPDATE slots SET status = 'available', version = version + 1, updated_at = 101 WHERE id = ? AND status = ?",
+            ).run(wideId, occupied).changes, 1);
           }
         }
         for (const w of [a, b]) {
-          // The marginal case is large enough to omit a full available row
-          // but would have fitted the retired positional compact receipt.
+          // The marginal case omits the full external row but would have
+          // fitted the retired compact available or occupied receipt.
           w.sqlite.prepare("UPDATE events SET title = ? WHERE id = 'ev1'").run("\\".repeat(raceMode ? 2570 : 4096));
           const group = {
             event_id: "ev1", start_time: NOW_SEC + 1100, sort_order: 0,
@@ -2427,7 +2433,7 @@ if (runUnderRootTsx(import.meta.url)) {
           for (const id of [primaryId, wideId]) {
             insert(w.sqlite, "slots", {
               id, event_id: "ev1", start_time: NOW_SEC + 1100, sort_order: 0,
-              status: occupied && id === wideId ? "reserved" : "available",
+              status: occupied && id === wideId ? occupied : "available",
               slot_label: "\\".repeat(2048), updated_at: 100, version: 1,
             });
           }
@@ -2470,17 +2476,18 @@ if (runUnderRootTsx(import.meta.url)) {
               if (isFallback) {
                 fallbackReads++;
                 assert.equal(competitorApplied, Boolean(raceMode));
-                assert.equal(JSON.parse(row.neighbor_json).id, raceMode ? nearId : wideId);
+                const neighbor = JSON.parse(row.neighbor_json);
+                assert.equal(neighbor.id, raceMode === "insert" || raceMode === "reorder" ? nearId : wideId);
+                assert.equal(neighbor.status, occupied && raceMode !== "release" ? occupied : "available");
                 return row;
               }
               snapshotReads++;
               const expectedReceipts = [{
                 edge_id: selectedWide ? otherEdge : edgeId, neighbor: null, unavailable_neighbor: 1,
               }];
-              if (occupied) expectedReceipts.push({ edge_id: edgeId, neighbor: null, unavailable_neighbor: 1 });
               const byEdge = (a, b) => a.edge_id.localeCompare(b.edge_id);
               assert.deepEqual(JSON.parse(row.alternate_neighbors_json).sort(byEdge), expectedReceipts.sort(byEdge),
-                "complete denial receipts fit; only the wide available candidate still needs a fallback");
+                "group-local denial fits; wide external candidates retain the bounded fallback");
               const wide = b.sqlite.prepare("SELECT * FROM slots WHERE id = ?").get(wideId);
               const prior = [
                 { edge_id: selectedWide ? edgeId : otherEdge, neighbor: wide },
@@ -2515,22 +2522,27 @@ if (runUnderRootTsx(import.meta.url)) {
             body: JSON.stringify({ direction }),
           }, { DB: b.d1, NEXT_PUBLIC_SITE_URL: SITE });
           const result = await response.json();
-          const success = selectedWide && !occupied;
+          const success = selectedWide && (!occupied || raceMode === "release");
           assert.equal(expected.result.ok, success);
           assert.equal(response.status, success ? 200 : 409);
           assert.equal(response.headers.get("cache-control"), "private, no-store");
           assert.deepEqual(result, expected.result);
           assert.deepEqual(state(b), state(a), "CURRENT parity after neighbor insertion/reordering");
           assert.equal(competitorApplied, Boolean(raceMode));
-          if (raceMode) {
+          if (raceMode === "insert" || raceMode === "reorder") {
             assert.equal(expected.result.slotId, nearId);
             assert.equal(result.slotId, nearId);
             assert.equal(b.sqlite.prepare("SELECT status FROM slots WHERE id = ?").get(wideId).status, "available",
               "the stale wide neighbor must not be acquired");
+          } else if (raceMode === "release") {
+            assert.equal(expected.result.slotId, wideId);
+            assert.equal(result.slotId, wideId);
+            assert.equal(b.sqlite.prepare("SELECT reserved_by_user_id FROM slots WHERE id = ?").get(wideId).reserved_by_user_id,
+              "u_owner", "the released external neighbor can now be acquired");
           }
           assert.equal(snapshotReads, 1);
-          assert.equal(fallbackReads, success ? 1 : 0);
-          assert.equal(b.d1.stats.reads - reads, success ? 4 : 3);
+          assert.equal(fallbackReads, selectedWide ? 1 : 0);
+          assert.equal(b.d1.stats.reads - reads, selectedWide ? 4 : 3);
           assert.equal(b.d1.stats.batches - batches, success ? 1 : 0);
         } finally {
           thawB();
@@ -2545,8 +2557,7 @@ if (runUnderRootTsx(import.meta.url)) {
     for (const direction of ["forward", "backward"]) {
       for (const candidate of ["same_group", "reserved", "submitted", "unicode", "invalid_utf8"]) {
         const selectedWide = candidate !== "same_group";
-        const compactExternal = candidate === "reserved" || candidate === "submitted";
-        const needsFallback = selectedWide && !compactExternal;
+        const needsFallback = selectedWide;
         const a = world();
         const b = world();
         const forward = direction === "forward";
@@ -2604,8 +2615,7 @@ if (runUnderRootTsx(import.meta.url)) {
         const fullInnerBytes = originalItems.reduce((sum, item) =>
           sum + Buffer.byteLength(JSON.stringify(item), "utf8") + 1, 2);
         assert.ok(fullInnerBytes > 20 * 1024, "former inner aggregate necessarily overflowed");
-        const expectedItems = originalItems.map(item => compactExternal && item.edge_id === selectedEdgeId
-          ? { edge_id: selectedEdgeId, neighbor: null, unavailable_neighbor: 1 } : item);
+        const expectedItems = originalItems;
         const token = "s3-tied-inner-overflow";
         insert(b.sqlite, "session", {
           sessionToken: token, userId: "u_owner", expires: NOW_SEC * 1000 + 60000,
@@ -2636,7 +2646,7 @@ if (runUnderRootTsx(import.meta.url)) {
                 fallbackReads++;
                 const neighbor = JSON.parse(row.neighbor_json);
                 assert.equal(neighbor.id, externalId(selected));
-                assert.equal(neighbor.status, "reserved");
+                assert.equal(neighbor.status, candidate === "submitted" ? "submitted" : "reserved");
                 return row;
               }
               snapshotReads++;
@@ -2920,11 +2930,8 @@ if (runUnderRootTsx(import.meta.url)) {
               if (tied) {
                 const jsEdge = direction === "forward" ? "tie_A" : "tie_a";
                 const alternate = JSON.parse(row.alternate_neighbors_json).find(x => x.edge_id === jsEdge);
-                if (mode === "occupied") {
-                  assert.deepEqual(alternate, { edge_id: jsEdge, neighbor: null, unavailable_neighbor: 1 });
-                } else {
-                  assert.equal(alternate.neighbor.id, "tie_Z");
-                }
+                assert.equal(alternate.neighbor.id, "tie_Z");
+                assert.equal(alternate.neighbor.status, mode === "occupied" ? "reserved" : "available");
               }
               return row;
             };
