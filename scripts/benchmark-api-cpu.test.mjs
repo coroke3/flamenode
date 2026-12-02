@@ -4103,6 +4103,55 @@ test("MIG-0639: boundary fixture SQL executes on the migrated D1 schema and seed
     assert.equal(count(db, "SELECT COUNT(*) AS n FROM events WHERE id LIKE 'sp-%'"), 120);
     run(db, scenarios["RH-007"].kinds.limit(1, "y").setup);
     assert.equal(count(db, "SELECT COUNT(*) AS n FROM events WHERE id LIKE 'sp-%'"), 120, "spreadsheet rows are idempotent (no table growth per sample)");
+
+    // Exercise the opt-in combined preflight's zero controls on this already
+    // migrated database. These are seed/independent count assertions, not
+    // execution of the unmounted #505 routes or CPU acceptance.
+    const like = buildAdminLikeCountDriftScenario();
+    const notification = buildAdminNotificationFailedVolumeScenario();
+    const group = buildAdminReservationGroupUserMixScenario();
+    const controls = [
+      [like, "expectedDriftCount", [7, 14, 0, 7], (spec, expected) => {
+        const rows = db.prepare(`SELECT v.app_like_count AS stored,
+          (SELECT COUNT(*) FROM video_interactions i
+            WHERE i.video_id = v.id AND i.interaction_type = 'like') AS actual
+          FROM videos v WHERE v.id LIKE 'bench-mig0626-u06-%'`).all();
+        const drift = rows.filter(({ stored, actual }) =>
+          stored >= 1 && Math.abs(stored - actual) >= Math.max(5, Math.ceil(actual * 0.05)));
+        assert.equal(rows.length, 11 + spec.fixtureReceipt.healthyVideos + spec.fixtureReceipt.extraDriftVideos);
+        assert.equal(drift.length, expected);
+        assert.equal(count(db, "SELECT COUNT(*) AS n FROM video_interactions_auth WHERE video_id LIKE 'bench-mig0626-u06-%' AND interaction_type = 'like'"), 6);
+        if (expected === 0) {
+          assert.ok(rows.every(({ stored, actual }) => stored === actual));
+          assert.ok(rows.some(({ stored }) => stored > 0), "zero drift is not an empty video population");
+        }
+      }],
+      [notification, "expectedFailedCount", [19, 500, 0, 19], (_spec, expected) => {
+        assert.equal(count(db, "SELECT COUNT(*) AS n FROM notification_outbox WHERE id LIKE 'bench-u06-failed-volume-%' AND status = 'failed'"), expected);
+        assert.equal(count(db, "SELECT COUNT(*) AS n FROM notification_outbox WHERE id LIKE 'bench-u06-failed-volume-%' AND status = 'sent'"), 5);
+      }],
+      [group, "expectedMixedGroupCount", [19, 500, 0, 19], (_spec, expected) => {
+        assert.equal(count(db, "SELECT COUNT(*) AS n FROM slots WHERE id LIKE 'bench-u06-mixed-group-%'"), expected * 2);
+        assert.equal(count(db, `SELECT COUNT(*) AS n FROM (
+          SELECT reservation_group_id FROM slots WHERE id LIKE 'bench-u06-mixed-group-%'
+            AND reservation_group_id IS NOT NULL GROUP BY reservation_group_id
+          HAVING COUNT(DISTINCT reserved_by_user_id) > 1 OR COUNT(DISTINCT x_user_id) > 1
+        )`), expected);
+      }],
+    ];
+    const unrelatedVideo = db.prepare("SELECT app_like_count FROM videos WHERE id = 'bench-vid'").get();
+    assert.ok(unrelatedVideo, "unrelated video fixture exists before setup");
+    for (const [scenario, field, counts, verify] of controls) {
+      const specs = [scenario.kinds.normal(), scenario.kinds.limit(),
+        scenario.diagnosticControls.zero(), scenario.kinds.normal()];
+      for (const [i, spec] of specs.entries()) {
+        run(db, spec.setup);
+        assert.equal(spec.fixtureReceipt[field], counts[i]);
+        verify(spec, counts[i]);
+        assert.deepEqual(db.prepare("SELECT app_like_count FROM videos WHERE id = 'bench-vid'").get(), unrelatedVideo);
+        assert.equal(count(db, "SELECT COUNT(*) AS n FROM slots WHERE id = 'bench-slot'"), 1);
+      }
+    }
   } finally {
     db.close();
   }
