@@ -2562,3 +2562,69 @@ test("MIG-0603 SA-043/044 rejects incomplete CAS snapshots and malformed preflig
     assert.equal(getterCalls, 0);
   } finally { sqlite.close(); }
 });
+
+test("MIG-0603 SA-043/044 preflight rejects input drift while its exact lookup is in flight", async () => {
+  const sqlite = createSqlite();
+  try {
+    seed(sqlite);
+    const db = drizzle(createVideoStatusD1(sqlite), { schema });
+    const [video] = await db.select().from(schema.videos).where(sql`id = 'v1'`).limit(1);
+    const current = {
+      id: "mc", video_id: "v1", case_type: "rights", status: "open",
+      public_reason: null, private_note: "note", due_at: null, locked_until: null,
+      attempt_count: 0, related_x_user_id: null, created_by_user_id: "u_admin",
+      resolved_by_user_id: null, created_at: 100, resolved_at: null,
+    };
+    const admin = { id: "u_admin", role: "admin" };
+    for (const [load, initial, row, changes, marker] of [
+      [loadAdminModerationCreatePreflight,
+        { videoId: "v1", caseType: "rights", nextVideoStatus: null },
+        { video, duplicateOpen: 0 },
+        [{ videoId: "v2" }, { caseType: "void" }, { nextVideoStatus: "public" }],
+        /moderation_create_preflight_input_changed/],
+      [loadAdminModerationResolutionPreflight,
+        { caseId: "mc", status: "resolved", nextVideoStatus: null },
+        { current, video },
+        [{ caseId: "other-case" }, { status: "rejected" }, { nextVideoStatus: "public" }],
+        /moderation_resolution_preflight_input_changed/],
+      [loadAdminModerationResolutionPreflight,
+        { caseId: "mc", status: "resolved", nextVideoStatus: null },
+        { current: { ...current, status: "rejected" }, video: null },
+        [{ status: "rejected" }],
+        /moderation_resolution_preflight_input_changed/],
+    ]) {
+      for (const change of changes) {
+        const input = { ...initial };
+        let finish, reads = 0, receiptReads = 0;
+        const builder = {
+          from: () => builder, leftJoin: () => builder, where: () => builder,
+          limit: () => { reads++; return new Promise(resolve => { finish = resolve; }); },
+        };
+        const fakeDb = { select: () => builder, update() { throw new Error("unexpected update"); } };
+        const pending = load(fakeDb, admin, input);
+        Object.assign(input, change);
+        // A changed input cannot reinterpret even the row/cardinality receipt.
+        const receipt = new Proxy([row], {
+          get(target, key, receiver) {
+            if (key === "length") receiptReads++;
+            return Reflect.get(target, key, receiver);
+          },
+        });
+        finish(receipt);
+        await assert.rejects(pending, marker);
+        assert.equal(reads, 1);
+        assert.equal(receiptReads, 0);
+      }
+      const input = { ...initial };
+      let reads = 0;
+      const builder = {
+        from: () => builder, leftJoin: () => builder, where: () => builder,
+        limit: () => { reads++; return Promise.resolve([row]); },
+      };
+      const control = await load({ select: () => builder }, admin, input);
+      assert.equal(control.kind, row.current?.status === "rejected" ? "rejected" : "ready");
+      assert.equal(reads, 1);
+      assert.deepEqual(input, initial);
+    }
+  } finally { sqlite.close(); }
+});

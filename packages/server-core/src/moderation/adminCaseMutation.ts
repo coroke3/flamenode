@@ -185,25 +185,32 @@ export async function loadAdminModerationCreatePreflight(
 ): Promise<ModerationPreflightReady | ModerationPreflightRejected> {
   if (user.role !== "admin") return { kind: "rejected", message: "管理者権限が必要です。" };
   const error = "moderation_create_preflight_invalid_receipt";
+  // Bind the duplicate-open lookup and eligibility decision to the same
+  // normalized request. A host must not reuse/mutate it during this read.
+  const { videoId, caseType, nextVideoStatus } = input;
   const rows = await db.select({
     video: videos,
     duplicateOpen: sql<number>`CASE WHEN EXISTS (
       SELECT 1 FROM "video_moderation_cases"
-      WHERE "video_id" = ${input.videoId} AND "case_type" = ${input.caseType} AND "status" = 'open'
+      WHERE "video_id" = ${videoId} AND "case_type" = ${caseType} AND "status" = 'open'
     ) THEN 1 ELSE 0 END`,
-  }).from(videos).where(eq(videos.id, input.videoId)).limit(1);
+  }).from(videos).where(eq(videos.id, videoId)).limit(1);
+  if (input.videoId !== videoId || input.caseType !== caseType ||
+      input.nextVideoStatus !== nextVideoStatus) {
+    throw new Error("moderation_create_preflight_input_changed");
+  }
   const target = singleModerationReceipt(rows, error);
   if (!target) return { kind: "rejected", message: "対象作品が見つかりません。" };
   const video = moderationReceiptField(target, "video", error);
   const duplicateOpen = moderationReceiptField(target, "duplicateOpen", error);
-  if (moderationReceiptField(video, "id", error) !== input.videoId ||
+  if (moderationReceiptField(video, "id", error) !== videoId ||
       (duplicateOpen !== 0 && duplicateOpen !== 1)) throw new Error(error);
   if (duplicateOpen === 1) {
     return { kind: "rejected", message: "同じ種類の open case が既に存在します。既存 case を更新してください。" };
   }
   const snapshot = snapshotModerationRow<ModerationVideoRow>(video, MODERATION_VIDEO_COLUMNS, error);
-  if (snapshot.id !== input.videoId) throw new Error(error);
-  return moderationTarget(snapshot, input.nextVideoStatus);
+  if (snapshot.id !== videoId) throw new Error(error);
+  return moderationTarget(snapshot, nextVideoStatus);
 }
 
 /** SA-044: one statement for case and its video only while open.
@@ -219,21 +226,26 @@ export async function loadAdminModerationResolutionPreflight(
   ModerationPreflightRejected | { kind: "unchanged"; message: string }> {
   if (user.role !== "admin") return { kind: "rejected", message: "管理者権限が必要です。" };
   const error = "moderation_resolution_preflight_invalid_receipt";
+  const { caseId, status: requestedStatus, nextVideoStatus } = input;
   const rows = await db.select({ current: videoModerationCases, video: videos })
     .from(videoModerationCases)
     .leftJoin(videos, and(
       eq(videos.id, videoModerationCases.video_id),
       eq(videoModerationCases.status, "open"),
     ))
-    .where(eq(videoModerationCases.id, input.caseId)).limit(1);
+    .where(eq(videoModerationCases.id, caseId)).limit(1);
+  if (input.caseId !== caseId || input.status !== requestedStatus ||
+      input.nextVideoStatus !== nextVideoStatus) {
+    throw new Error("moderation_resolution_preflight_input_changed");
+  }
   const target = singleModerationReceipt(rows, error);
   if (!target) return { kind: "rejected", message: "case が見つかりません。" };
   const current = moderationReceiptField(target, "current", error);
-  if (moderationReceiptField(current, "id", error) !== input.caseId) throw new Error(error);
+  if (moderationReceiptField(current, "id", error) !== caseId) throw new Error(error);
   const status = moderationReceiptField(current, "status", error);
   if (typeof status !== "string") throw new Error(error);
   if (status !== "open") {
-    return status === input.status
+    return status === requestedStatus
       ? { kind: "unchanged", message: "case は既にこの状態です。" }
       : { kind: "rejected", message: `status=${status} は更新対象外です。` };
   }
@@ -245,8 +257,8 @@ export async function loadAdminModerationResolutionPreflight(
   }
   const currentSnapshot = snapshotModerationRow<ModerationCaseRow>(current, MODERATION_CASE_COLUMNS, error);
   const videoSnapshot = snapshotModerationRow<ModerationVideoRow>(video, MODERATION_VIDEO_COLUMNS, error);
-  if (currentSnapshot.id !== input.caseId || currentSnapshot.status !== status ||
+  if (currentSnapshot.id !== caseId || currentSnapshot.status !== status ||
       currentSnapshot.video_id !== videoId || videoSnapshot.id !== videoId) throw new Error(error);
-  const result = moderationTarget(videoSnapshot, input.nextVideoStatus);
+  const result = moderationTarget(videoSnapshot, nextVideoStatus);
   return result.kind === "ready" ? { ...result, current: currentSnapshot } : result;
 }
