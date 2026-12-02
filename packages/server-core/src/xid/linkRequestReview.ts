@@ -2060,7 +2060,11 @@ export async function prepareXIdSlotBindAuthority(
     "request_type" | "requested_x_id" | "target_x_user_id" | "requested_by_auth_user_id">,
 ): Promise<XIdSlotBindAuthority> {
   if (request.status !== "approved" || request.slot_bind_status !== "pending" ||
-      !request.requested_by_auth_user_id) return { kind: "deferred", reason: "stale_request" };
+      typeof request.requested_by_auth_user_id !== "string" || !request.requested_by_auth_user_id ||
+      (request.requested_x_id !== null && typeof request.requested_x_id !== "string") ||
+      (request.target_x_user_id !== null && typeof request.target_x_user_id !== "string")) {
+    return { kind: "deferred", reason: "stale_request" };
+  }
   const submittedXUserId = normalizeXId(request.requested_x_id);
   if (!submittedXUserId ||
       !(SLOT_BIND_AUTHORITY_REQUEST_TYPES as readonly string[]).includes(request.request_type)) {
@@ -2099,7 +2103,9 @@ export async function prepareXIdSlotBindAuthority(
     const approved: string[] = [];
     const pending: string[] = [];
     for (const row of authorityRows) {
-      if (row.kind !== "approved" && row.kind !== "pending") {
+      // Both SQL branches select non-NULL TEXT identity fields. Never
+      // coerce a malformed receipt or silently drop it as empty authority.
+      if ((row.kind !== "approved" && row.kind !== "pending") || typeof row.identity_id !== "string") {
         throw new Error("invalid_slot_bind_authority_receipt");
       }
       const identity = normalizeXId(row.identity_id);
@@ -2139,10 +2145,15 @@ export async function prepareXIdSlotBindAuthority(
       target_approval_status: string | null }> = [];
     const directRows: Array<{ id: string; approval_status: string | null }> = [];
     for (const row of resolutionRows) {
-      if (row.kind === "alias") {
+      if (row.kind === "alias" && typeof row.identity_id === "string" &&
+          ((row.target_id === null && row.approval_status === null) ||
+            (typeof row.target_id === "string" && typeof row.approval_status === "string"))) {
+        // A legitimate LEFT JOIN miss has both target columns NULL. A
+        // partially missing or non-text receipt is not evidence of absence.
         aliasRows.push({ alias_x_id: row.identity_id, target_x_user_id: row.target_id,
           target_approval_status: row.approval_status });
-      } else if (row.kind === "direct" && typeof row.identity_id === "string" && row.target_id === null) {
+      } else if (row.kind === "direct" && typeof row.identity_id === "string" &&
+          row.target_id === null && typeof row.approval_status === "string") {
         directRows.push({ id: row.identity_id, approval_status: row.approval_status });
       } else {
         throw new Error("invalid_slot_bind_resolution_receipt");
@@ -2153,9 +2164,15 @@ export async function prepareXIdSlotBindAuthority(
     }).value;
     const bindTargetXUserId = resolve(targetCandidate);
     if (!bindTargetXUserId) return { kind: "no_target" };
-    const [target] = await db.select({ approval_status: xUsers.approval_status })
+    const targets = await db.select({ id: xUsers.id, approval_status: xUsers.approval_status })
       .from(xUsers).where(eq(xUsers.id, bindTargetXUserId)).limit(1);
-    if (target?.approval_status !== "approved") return { kind: "no_target" };
+    if (targets.length === 0) return { kind: "no_target" };
+    const [target] = targets;
+    if (targets.length !== 1 || !target || target.id !== bindTargetXUserId ||
+        typeof target.approval_status !== "string") {
+      throw new Error("invalid_slot_bind_target_receipt");
+    }
+    if (target.approval_status !== "approved") return { kind: "no_target" };
     // CURRENT keeps unresolved submitted identities as distinct authority.
     return {
       kind: "ready", submittedXUserId, bindTargetXUserId,

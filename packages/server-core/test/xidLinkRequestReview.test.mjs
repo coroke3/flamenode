@@ -1719,6 +1719,7 @@ test("U05x-C2d staged authority reads exact canonical identities and defers inco
       "INSERT INTO x_user_aliases VALUES ('old','canonical'),('alias1','canonical');" +
       "INSERT INTO x_identity_requests VALUES ('applicant',' @OLD ','pending','alias'),('other-user','other','pending','new_link'),('applicant','other','rejected','new_link'),('applicant','other','pending','merge'),('applicant',NULL,'pending','new_link');");
     let reads = 0, maxBinds = 0, failureAt = 0;
+    let corruptAt = 0, corrupt = rows => rows;
     const queries = [];
     const prepared = (sql, params = []) => ({
       bind: (...values) => prepared(sql, values),
@@ -1729,14 +1730,16 @@ test("U05x-C2d staged authority reads exact canonical identities and defers inco
         if (reads === failureAt) throw Error("PRIVATE_PROVIDER_ERROR");
         const stmt = sqlite.prepare(sql);
         stmt.setReturnArrays(true);
-        return stmt.all(...params);
+        const rows = stmt.all(...params);
+        return reads === corruptAt ? corrupt(rows) : rows;
       },
     });
     const d1 = { prepare: sql => prepared(sql), batch() { throw Error("read only"); } };
     const request = { status:"approved", slot_bind_status:"pending", request_type:"existing_link",
       requested_x_id:" @OLD ", target_x_user_id:null, requested_by_auth_user_id:"applicant" };
-    const read = async (patch = {}, fail = 0) => {
+    const read = async (patch = {}, fail = 0, faultAt = 0, transform = rows => rows) => {
       reads = 0; maxBinds = 0; queries.length = 0; failureAt = fail;
+      corruptAt = faultAt; corrupt = transform;
       return prepareXIdSlotBindAuthority(drizzle(d1), { ...request, ...patch });
     };
     const ready = allowNullSnapshot => ({
@@ -1773,6 +1776,41 @@ test("U05x-C2d staged authority reads exact canonical identities and defers inco
     assert.deepEqual(await read(),{kind:"no_target"});
     sqlite.exec("DELETE FROM x_user_aliases WHERE alias_x_id=' OLD '");
     for (let i=1;i<=3;i++) assert.deepEqual(await read({},i),{kind:"deferred",reason:"read_failed"});
+    // Malformed provider scalars must not become empty authority, an
+    // unresolvable alias, or a false negative exact-target receipt.
+    const malformed = [
+      [1, rows => [[rows[0][0], null], ...rows.slice(1)]],
+      [1, rows => [[rows[0][0], 0], ...rows.slice(1)]],
+      [1, rows => [[rows[0][0], { private: "CANARY" }], ...rows.slice(1)]],
+      [2, rows => [["alias", null, "canonical", "approved"], ...rows]],
+      [2, rows => [["alias", "old", null, "approved"], ...rows]],
+      [2, rows => [["alias", "old", "canonical", null], ...rows]],
+      [2, rows => [["alias", "old", 1, "approved"], ...rows]],
+      [2, rows => [["direct", "old", null, null], ...rows]],
+      [2, rows => [["direct", "old", null, 1], ...rows]],
+      [3, () => [["wrong-target", "approved"]]],
+      [3, () => [["canonical", null]]],
+      [3, () => [["canonical", 1]]],
+      [3, rows => [...rows, ...rows]],
+    ];
+    const storedBefore = sqlite.prepare("SELECT * FROM x_identity_requests ORDER BY rowid").all();
+    for (const [stage, transform] of malformed) {
+      assert.deepEqual(await read({}, 0, stage, transform), {kind:"deferred",reason:"read_failed"});
+      assert.equal(reads, stage);
+      assert.ok(maxBinds <= 82);
+      assert.deepEqual(sqlite.prepare("SELECT * FROM x_identity_requests ORDER BY rowid").all(), storedBefore);
+    }
+    for (const patch of [{requested_x_id: 0}, {target_x_user_id: {}}, {requested_by_auth_user_id: 1}]) {
+      assert.deepEqual(await read(patch), {kind:"deferred",reason:"stale_request"});
+      assert.equal(reads, 0);
+    }
+    // Legitimate orphan alias, missing exact target and non-approved exact
+    // target remain distinct from malformed transport.
+    assert.deepEqual(await read({}, 0, 2, rows => [["alias", "old", null, null], ...rows]), {kind:"no_target"});
+    assert.deepEqual(await read({}, 0, 3, () => []), {kind:"no_target"});
+    assert.deepEqual(await read({}, 0, 3, () => [["canonical", "rejected"]]), {kind:"no_target"});
+    assert.deepEqual(await read(), ready(true));
+    assert.equal(reads, 3);
     const insertPending = sqlite.prepare("INSERT INTO x_identity_requests VALUES ('applicant',?,'pending','new_link')");
     for(let i=0;i<cap;i++) insertPending.run("old");
     assert.deepEqual(await read(),{kind:"deferred",reason:"authority_overflow"});
