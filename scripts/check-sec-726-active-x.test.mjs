@@ -131,6 +131,37 @@ test("SEC-726 counts decoded UTF-8 limits without rejecting admissible replaceme
   });
 });
 
+test("SEC-726 short stored-byte fast path preserves storage and decoded limits", () => {
+  const sql = fs.readFileSync(SQL_PATH, "utf8");
+  // Short-circuit only AFTER all raw storage guards; retain the full decoder
+  // for longer raw strings, which can still be valid decoded identities.
+  assert.match(sql, /THEN 1\s*\/\*[\s\S]*?\*\/\s*WHEN length\(CAST\(active_x_user_id AS BLOB\)\) <= 128 THEN 0\s*ELSE \(/);
+  fixture(({ db }) => {
+    const text = db.prepare('INSERT INTO "user" (active_x_user_id) VALUES (CAST(? AS TEXT))');
+    const blob = db.prepare('INSERT INTO "user" (active_x_user_id) VALUES (?)');
+    const queries = [sql, normalizeRemoteD1Sql(sql)].map(query => db.prepare(query));
+    const cases = [
+      ["empty TEXT", Buffer.alloc(0), text, 0],
+      ["127 raw ASCII bytes", Buffer.alloc(127, 0x61), text, 0],
+      ["128 raw ASCII bytes", Buffer.alloc(128, 0x61), text, 0],
+      ["128 malformed continuation bytes", Buffer.alloc(128, 0x80), text, 0],
+      ["short TEXT with NUL", Buffer.from([0x61, 0, 0x62]), text, 1],
+      ["short BLOB", Buffer.from([0x61]), blob, 1],
+      ["129 raw bytes, 128 decoded codepoints", Buffer.from("c2a2" + "61".repeat(127), "hex"), text, 0],
+      ["129 raw ASCII bytes", Buffer.alloc(129, 0x61), text, 1],
+      ["129 malformed bytes, 129 decoded codepoints", Buffer.from("eda080".repeat(43), "hex"), text, 1],
+      ["512 raw bytes, 128 decoded codepoints", Buffer.from("f09f8c80".repeat(128), "hex"), text, 0],
+    ];
+    for (const [label, bytes, insert, unsafe] of cases) {
+      insert.run(bytes);
+      for (const query of queries) {
+        assert.deepEqual({ ...query.get() }, { unsafe_selected_legacy_ids: unsafe }, label);
+      }
+      db.exec('DELETE FROM "user"');
+    }
+  });
+});
+
 test("SEC-726 local preflight fails closed for no path, missing file or missing table", () => {
   assert.equal(check().status, 2, "no implicit local/remote target");
   assert.equal(check("--database=/does-not-exist/sec726.db").status, 2);

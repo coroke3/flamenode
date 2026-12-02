@@ -7,6 +7,9 @@ WHERE active_x_user_id IS NOT NULL
       OR length(active_x_user_id) > 128
       OR length(CAST(active_x_user_id AS BLOB)) > 512
     THEN 1
+    /* Every decoded scalar, including a replacement, consumes at least one
+       stored byte. Short TEXT needs no recursive decoder after the guards. */
+    WHEN length(CAST(active_x_user_id AS BLOB)) <= 128 THEN 0
     ELSE (
       /* SQLite length(TEXT) can undercount malformed UTF-8. Count the codepoints
          D1's replacement decoder returns, only after the storage checks above.
