@@ -663,7 +663,17 @@ test("MIG-0736 Worker monitoring requires complete identities and a consistent a
   };
   const changeJob = (index, fields) => clean.jobs.map((row, i) => i === index ? { ...row, ...fields } : row);
   const changePipeline = (index, fields) => clean.pipelines.map((row, i) => i === index ? { ...row, ...fields } : row);
+  // The producer emits only these grouped global target types; subsets
+  // (including no history) are valid, but duplicate or foreign IDs are not.
+  const artifactTypes = ["top", "list_recent", "list_popular", "events_index", "search_index"];
+  const allArtifacts = artifactTypes.map((targetType, index) => ({
+    targetType, generatedAt: index === 0 ? null : 1_700_000_000 + index,
+  }));
   const invalid = [
+    { ...clean, artifacts: [allArtifacts[0], { ...allArtifacts[0], generatedAt: 1_700_000_001 }] },
+    { ...clean, artifacts: [{ targetType: "event_detail", generatedAt: null }] },
+    { ...clean, artifacts: [{ targetType: "TOP", generatedAt: null }] },
+    { ...clean, artifacts: [...allArtifacts, allArtifacts[0]] },
     { ...clean, jobs: [] },
     { ...clean, pipelines: [] },
     ...clean.jobs.map((_, i) => ({ ...clean, jobs: clean.jobs.filter((_, j) => i !== j) })),
@@ -692,6 +702,8 @@ test("MIG-0736 Worker monitoring requires complete identities and a consistent a
   for (const snapshot of [
     clean,
     { ...clean, jobs: [...clean.jobs].reverse(), pipelines: [...clean.pipelines].reverse(), artifacts: [] },
+    { ...clean, artifacts: [...allArtifacts].reverse() },
+    { ...clean, artifacts: [allArtifacts[1], allArtifacts[4]] },
     { ...clean, jobs: changeJob(0, { level: "running" }) },
     { ...clean, jobs: changeJob(0, { level: "unknown" }), overallLevel: "warn" },
     { ...clean, jobs: changeJob(0, { level: "warn" }), overallLevel: "warn" },

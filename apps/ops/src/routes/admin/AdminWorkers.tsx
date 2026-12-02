@@ -106,9 +106,21 @@ function statusStyle(level: Exclude<MonitorLevel, "running">): React.CSSProperti
   return { background: "var(--accent-success-soft, #dcfce7)", borderColor: "var(--accent-success, #16a34a)", color: "var(--accent-success, #166534)" };
 }
 
-// Artifact history is intentionally variable and is not part of this identity check.
+// CURRENT and the Hono producer group global, non-deleted artifacts by these
+// five target types. A missing type is valid (no generation history); a
+// duplicate or unknown type is not an attributable history receipt.
+const MONITOR_ARTIFACT_TYPES = new Set([
+  "top", "list_recent", "list_popular", "events_index", "search_index",
+]);
+
 function hasCompleteMonitoringSnapshot(snapshot: Snapshot): boolean {
-  const { jobs, pipelines } = snapshot;
+  const { jobs, pipelines, artifacts } = snapshot;
+  if (artifacts.length > MONITOR_ARTIFACT_TYPES.size) return false;
+  const artifactTypes = new Set(artifacts.map(artifact => artifact.targetType));
+  if (artifactTypes.size !== artifacts.length ||
+      [...artifactTypes].some(type => !MONITOR_ARTIFACT_TYPES.has(type))) {
+    return false;
+  }
   if (jobs.length !== MONITOR_JOB_DETAILS.size || pipelines.length !== MONITOR_PIPELINE_DETAILS.size) {
     return false;
   }
