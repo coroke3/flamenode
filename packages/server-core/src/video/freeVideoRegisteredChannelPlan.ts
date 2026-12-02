@@ -2,7 +2,7 @@ import { sql, type SQL } from "drizzle-orm";
 import { notificationOutbox, users } from "@flamenode/db/schema";
 import type { ServerCoreDb } from "../db.ts";
 import { generateId } from "../id.ts";
-import { assertValidWebhookPayload, sanitizeDiscordThreadName } from "../notifications/xidRequestChannel.ts";
+import { sanitizeDiscordThreadName } from "../notifications/xidRequestChannel.ts";
 import type { UnslottedVideoAtomicPlan } from "./unslottedEventPlans.ts";
 
 /**
@@ -27,24 +27,72 @@ export async function buildFreeVideoRegisteredChannelPlan(
   },
 ): Promise<UnslottedVideoAtomicPlan> {
   const { videoId, actorUserId, eventId, payload, threadName, now } = args;
+  const invalid = () => new Error("free_video_registered_channel_invalid");
   if (!videoId?.trim() || !actorUserId?.trim() ||
       !Number.isSafeInteger(now) || now < 0 ||
       (eventId !== null && !eventId?.trim()) ||
       !threadName?.trim() ||
-      !payload || typeof payload !== "object" || Array.isArray(payload) ||
-      payload.video_id !== videoId ||
-      typeof payload.content !== "string" || payload.content.length === 0 ||
-      (payload.event_id !== undefined && payload.event_id !== eventId) ||
-      typeof payload.url !== "string" || !/^https?:\/\//.test(payload.url)) {
-    throw new Error("free_video_registered_channel_invalid");
+      !payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw invalid();
   }
-  const normalizedPayload = {
-    ...payload,
-    webhook_target: "event" as const,
-    thread_name: sanitizeDiscordThreadName(threadName, "[通知] event"),
-  };
-  // The existing core validator mirrors CURRENT type, content and 8KiB limits.
-  assertValidWebhookPayload("discord_webhook", normalizedPayload);
+  // Bind the validated identity to the exact outbox bytes. Spreading a
+  // host object may read accessors, and JSON.stringify may call toJSON().
+  let checkedVideoId: unknown;
+  let checkedContent: unknown;
+  let checkedUrl: unknown;
+  let checkedEventId: unknown;
+  try {
+    checkedVideoId = payload.video_id;
+    checkedContent = payload.content;
+    checkedUrl = payload.url;
+    checkedEventId = payload.event_id;
+  } catch {
+    throw invalid();
+  }
+  if (checkedVideoId !== videoId ||
+      typeof checkedContent !== "string" || checkedContent.length === 0 ||
+      // CURRENT omits the event field only for an unaffiliated video.
+      checkedEventId !== (eventId ?? undefined) ||
+      typeof checkedUrl !== "string" || !/^https?:\/\//.test(checkedUrl)) {
+    throw invalid();
+  }
+  const checkedThreadName = sanitizeDiscordThreadName(threadName, "[通知] event");
+  let payloadJson: string;
+  try {
+    payloadJson = JSON.stringify({
+      ...payload,
+      webhook_target: "event",
+      thread_name: checkedThreadName,
+    });
+  } catch {
+    throw invalid();
+  }
+  if (typeof payloadJson !== "string") throw invalid();
+  // Mirror the fixed discord_webhook limits in assertValidWebhookPayload.
+  // Its object-only interface serializes internally; checking the already
+  // serialized string avoids validating one JSON and storing another.
+  if (new TextEncoder().encode(payloadJson).byteLength > 8192) {
+    throw new Error("通知 payload が不正です: payload が 8192 バイトを超えています");
+  }
+  let serialized: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(payloadJson);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw invalid();
+    serialized = parsed as Record<string, unknown>;
+  } catch {
+    throw invalid();
+  }
+  if (serialized.video_id !== checkedVideoId ||
+      serialized.content !== checkedContent ||
+      serialized.url !== checkedUrl ||
+      serialized.event_id !== (eventId ?? undefined) ||
+      serialized.webhook_target !== "event" ||
+      serialized.thread_name !== checkedThreadName) {
+    throw invalid();
+  }
+  if (checkedContent.length > 2000) {
+    throw new Error("通知 payload が不正です: payload.content は 2000 文字以内にしてください");
+  }
   // CURRENT force=true allows a NULL recipient and ignores DM preferences.
   // Resolve the existing user *inside the eventual audited INSERT*, not in a
   // standalone D1 read. This saves one scarce S3 pre-batch SELECT and is
@@ -58,7 +106,7 @@ export async function buildFreeVideoRegisteredChannelPlan(
     id: generateId(),
     recipient_user_id: recipientAtWrite,
     type: "discord_webhook",
-    payload_json: JSON.stringify(normalizedPayload),
+    payload_json: payloadJson,
     delivery_route: "channel",
     correlation_id: null,
     status: "pending",

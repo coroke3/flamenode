@@ -42,6 +42,11 @@ test("MIG-0651 ops notification: invalid identity/payload fails before recipient
     { payload: { ...payload(), video_id: "other" } },
     { payload: { ...payload(), url: "//evil.example" } },
     { payload: { ...payload(), event_id: "other" } },
+    { eventId: "event-a", payload: payload() },
+    { eventId: "event-a", payload: { ...payload(), event_id: undefined } },
+    { eventId: "event-a", payload: { ...payload(), event_id: null } },
+    { eventId: null, payload: { ...payload(), event_id: null } },
+    { eventId: "event-a", payload: payload("event-b") },
     { payload: { ...payload(), content: "" } },
     { payload: { ...payload(), content: null } },
   ]) {
@@ -100,9 +105,11 @@ test("MIG-0651 ops notification: missing actor still leaves CURRENT-compatible N
     assert.equal(plan.statements.length, 1);
     const q = plan.statements[0].toSQL();
     assert.equal(sqlite.prepare(q.sql).run(...q.params).changes, 1);
-    const row = sqlite.prepare("SELECT recipient_user_id,delivery_route FROM notification_outbox").get();
+    const row = sqlite.prepare("SELECT recipient_user_id,delivery_route,event_id,payload_json FROM notification_outbox").get();
     assert.equal(row.recipient_user_id, null);
     assert.equal(row.delivery_route, "channel");
+    assert.equal(row.event_id, null);
+    assert.equal(Object.hasOwn(JSON.parse(row.payload_json), "event_id"), false);
   } finally { sqlite.close(); }
 });
 
@@ -140,5 +147,93 @@ test("MIG-0651 ops notification: deleting actor after plan preserves NULL forced
     assert.deepEqual(sqlite.prepare("SELECT recipient_user_id,delivery_route FROM notification_outbox")
       .all().map(row => ({recipient_user_id: row.recipient_user_id, delivery_route: row.delivery_route})),
       [{ recipient_user_id: null, delivery_route: "channel" }]);
+  } finally { sqlite.close(); }
+});
+
+test("MIG-0651 ops notification: validate and persist the same serialized channel payload", async () => {
+  const { assertValidWebhookPayload, sanitizeDiscordThreadName } =
+    await import("../src/notifications/xidRequestChannel.ts");
+  const safe = payload("event-a");
+  const threadName = "[作品登録] @everyone\nTitle / @here";
+  const normalized = { ...safe, webhook_target: "event",
+    thread_name: sanitizeDiscordThreadName(threadName, "[通知] event") };
+  // Use an actual DB builder but never execute or dispatch an invalid plan.
+  const sqlite = createSqlite();
+  try {
+    const stats = { reads: 0 };
+    const db = dbFor(sqlite, stats);
+    const input = extra => args({ eventId: "event-a", threadName, payload: { ...safe, ...extra } });
+    for (const change of [
+      { video_id: "foreign" }, { event_id: "foreign" }, { event_id: undefined },
+      { url: "https://other.example/" }, { content: "different" }, { content: undefined },
+      { webhook_target: "admin" }, { webhook_target: undefined },
+      { thread_name: "@everyone" }, { thread_name: undefined },
+    ]) {
+      await assert.rejects(() => buildFreeVideoRegisteredChannelPlan(db, input({
+        toJSON() { return { ...normalized, ...change }; },
+      })), /free_video_registered_channel_invalid/);
+    }
+    for (const bad of [null, 0, "", [], undefined]) {
+      await assert.rejects(() => buildFreeVideoRegisteredChannelPlan(db,
+        input({ toJSON() { return bad; } })), /free_video_registered_channel_invalid/);
+    }
+    // A host whose initial checked event field is missing must fail too;
+    // otherwise the comparison against serialized undefined is vacuous.
+    for (const event_id of [undefined, null, "event-b", ""]) {
+      await assert.rejects(() => buildFreeVideoRegisteredChannelPlan(db,
+        input({ event_id, toJSON() { return { ...normalized, event_id }; } })),
+        /free_video_registered_channel_invalid/);
+    }
+    const changingEvent = input({});
+    let eventReads = 0;
+    Object.defineProperty(changingEvent.payload, "event_id", {
+      enumerable: true, get() { return ++eventReads === 1 ? "event-a" : undefined; },
+    });
+    await assert.rejects(() => buildFreeVideoRegisteredChannelPlan(db, changingEvent),
+      /free_video_registered_channel_invalid/);
+    const changed = input({});
+    let reads = 0;
+    Object.defineProperty(changed.payload, "video_id", {
+      enumerable: true, get() { return ++reads === 1 ? safe.video_id : "foreign"; },
+    });
+    await assert.rejects(() => buildFreeVideoRegisteredChannelPlan(db, changed),
+      /free_video_registered_channel_invalid/);
+
+    // Compare ordinary valid/invalid payloads against the existing CURRENT
+    // webhook validator, including exact byte cap and content limit.
+    const byteCap = 8192;
+    for (const content of ["x", "あ".repeat(2000), "x".repeat(2000), "x".repeat(2001)]) {
+      const plain = { ...normalized, content, extra: "" };
+      const remaining = byteCap - Buffer.byteLength(JSON.stringify(plain), "utf8");
+      for (const delta of [-1, 0, 1]) {
+        const p = { ...plain, extra: "x".repeat(remaining + delta) };
+        let expectedError;
+        try { assertValidWebhookPayload("discord_webhook", p); }
+        catch (error) { expectedError = error.message; }
+        const create = () => buildFreeVideoRegisteredChannelPlan(db, input({ content, extra: p.extra }));
+        if (expectedError) {
+          await assert.rejects(create, error => error.message === expectedError);
+        } else {
+          const plan = await create();
+          assert.ok(plan.statements[0].toSQL().params.includes(JSON.stringify({
+            ...safe, content, extra: p.extra, webhook_target: "event",
+            thread_name: normalized.thread_name,
+          })));
+        }
+      }
+    }
+    let serializations = 0;
+    const stableFirst = await buildFreeVideoRegisteredChannelPlan(db, input({
+      toJSON() {
+        serializations++;
+        return serializations === 1 ? normalized : { ...normalized, extra: "x".repeat(8192) };
+      },
+    }));
+    assert.equal(serializations, 1, "validate the bytes that will actually be stored");
+    assert.deepEqual(stableFirst.expectedChanges, [null]);
+    assert.equal(stableFirst.audits.length, 0);
+    assert.equal(stableFirst.statements[0].toSQL().params.includes(JSON.stringify(normalized)), true);
+    assert.equal(stats.reads, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 0);
   } finally { sqlite.close(); }
 });
