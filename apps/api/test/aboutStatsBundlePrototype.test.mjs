@@ -543,7 +543,7 @@ test("U02b cache adapter isolates A, B and rollback by epoch and content", async
 
 
 
-test("U02b cache adapter rejects mismatched cache receipts and repairs the verified key", async () => {
+test("U02b cache adapter rejects mismatched cache receipts and repairs the verified key", { timeout: 10000 }, async () => {
   const canonical = await createAboutStatsBundlePrototypeResponse(descriptor(), 7, ORIGIN);
   const expectedText = await canonical.response.text();
   const headers = Object.fromEntries(canonical.response.headers);
@@ -603,6 +603,19 @@ test("U02b cache adapter rejects mismatched cache receipts and repairs the verif
   failure.data.set(canonical.cacheKey, Response.json({ stats: statsB }, { headers }));
   await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, failure.cache), statsA, "MISS");
   assert.deepEqual(failure.log.map(x => x[0]), ["match", "put"]);
+
+  // A stream that never settles its first read and a cleanup promise that
+  // never settles must still become a cache miss and return verified bytes.
+  const stalled = bundleCacheFixture();
+  let stalledCancels = 0;
+  stalled.data.set(canonical.cacheKey, new Response(new ReadableStream({
+    pull() { return new Promise(() => {}); },
+    cancel() { stalledCancels++; return new Promise(() => {}); },
+  }), { headers }));
+  const stalledResult = await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, stalled.cache);
+  await assertBundleCacheSuccess(stalledResult, statsA, "MISS");
+  assert.deepEqual(stalled.log.map(x => x[0]), ["match", "put"]);
+  assert.equal(stalledCancels, 1, "non-cooperative cache body cancellation is initiated once");
 });
 
 test("U02b descriptor capture preserves generated, frozen and null-prototype data fields", async () => {

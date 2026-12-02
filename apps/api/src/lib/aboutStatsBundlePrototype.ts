@@ -179,12 +179,15 @@ export type AboutStatsBundleCache = {
 // Cache keys identify verified releases, but a cache receipt is not itself
 // proof of the response contents. Compare the small canonical response with
 // a bounded streaming read; never expose cached headers or unverified bytes.
+const CACHE_BODY_VERIFY_TIMEOUT_MS = 250;
+
 async function matchesAboutStatsBundleCache(
   cached: Response,
   expected: Response,
 ): Promise<boolean> {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let complete = false;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     if (cached.status !== expected.status ||
         cached.headers.get("Content-Type") !== expected.headers.get("Content-Type") ||
@@ -193,26 +196,36 @@ async function matchesAboutStatsBundleCache(
         !cached.body) return false;
     // expected was generated locally from three validated integer counts.
     const bytes = new Uint8Array(await expected.clone().arrayBuffer());
-    reader = cached.body.getReader();
-    let offset = 0;
-    // Bound transport fragmentation as well as content length. Empty chunks
-    // cannot keep this comparison running indefinitely if reads keep settling.
-    for (let chunks = 0; chunks <= bytes.byteLength + 16; chunks++) {
-      const { done, value } = await reader.read();
-      if (done) {
-        complete = true;
-        return offset === bytes.byteLength;
+    const bodyReader = cached.body.getReader();
+    reader = bodyReader;
+    const verifyBody = async (): Promise<boolean> => {
+      let offset = 0;
+      // Bound transport fragmentation as well as content length. Empty chunks
+      // cannot keep this comparison running indefinitely if reads keep settling.
+      for (let chunks = 0; chunks <= bytes.byteLength + 16; chunks++) {
+        const { done, value } = await bodyReader.read();
+        if (done) {
+          complete = true;
+          return offset === bytes.byteLength;
+        }
+        if (!(value instanceof Uint8Array) || value.byteLength > bytes.byteLength - offset) return false;
+        for (let i = 0; i < value.byteLength; i++) {
+          if (value[i] !== bytes[offset + i]) return false;
+        }
+        offset += value.byteLength;
       }
-      if (!(value instanceof Uint8Array) || value.byteLength > bytes.byteLength - offset) return false;
-      for (let i = 0; i < value.byteLength; i++) {
-        if (value[i] !== bytes[offset + i]) return false;
-      }
-      offset += value.byteLength;
-    }
-    return false;
+      return false;
+    };
+    // A Cache API stream is only an optimization. A non-cooperative read must
+    // fall back to the canonical response instead of pinning the request.
+    const deadline = new Promise<boolean>(resolve => {
+      timeout = setTimeout(() => resolve(false), CACHE_BODY_VERIFY_TIMEOUT_MS);
+    });
+    return await Promise.race([verifyBody(), deadline]);
   } catch {
     return false;
   } finally {
+    if (timeout !== undefined) clearTimeout(timeout);
     // A bad receipt must not delay serving verified content on cleanup.
     if (reader) {
       if (!complete) {
