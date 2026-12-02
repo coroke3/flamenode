@@ -9,7 +9,12 @@ export interface LinkRequestMutationResult { ok: boolean; message?: string }
 export function createXidLinkRequestsApi(fetchFn: OpsFetch, enableMutations = false) {
   return {
     async get(signal?: AbortSignal): Promise<OpsResult<AdminXLinkRequestsResponse>> {
-      const response = await getJson<unknown>(fetchFn, "/api/admin-read/x-link-requests", signal);
+      // Only this protected admin endpoint may supply a read receipt.
+      const response = await getJson<unknown>(async (path, init) => {
+        const receipt = await fetchFn(path, { ...init, redirect: "error" });
+        if (receipt.redirected) throw new Error("admin_x_link_requests_redirected");
+        return receipt;
+      }, "/api/admin-read/x-link-requests", signal);
       if (response.status !== "ok") return response;
       const parsed = AdminXLinkRequestsResponseSchema.safeParse(response.data);
       if (!parsed.success) return { status: "unavailable" };

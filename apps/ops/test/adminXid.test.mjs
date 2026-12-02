@@ -27,9 +27,49 @@ test("MIG-0732 U01: admin read uses the authorized GET with no-store and validat
   assert.deepEqual(await api.get(), { status: "ok", data: body });
   assert.equal(seen[0].path, "/api/admin-read/x-link-requests");
   assert.equal(seen[0].init.method, "GET");
+  assert.equal(seen[0].init.redirect, "error");
   assert.equal(seen[0].init.credentials, "same-origin");
   assert.equal(seen[0].init.cache, "no-store");
 });
+test("MIG-0732 U01: private admin queue refuses redirects before mapping status or body", async () => {
+  const signal = new AbortController().signal;
+  for (const [status, redirected] of [
+    [200, true], [401, true], [403, true], [404, true], [501, true],
+    [301, false], [302, false], [303, false], [307, false], [308, false],
+  ]) {
+    let calls = 0, bodyReads = 0;
+    const api = createXidLinkRequestsApi(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/admin-read/x-link-requests");
+      assert.equal(init.method, "GET");
+      assert.equal(init.redirect, "error");
+      assert.equal(init.cache, "no-store");
+      assert.equal(init.credentials, "same-origin");
+      assert.equal(init.signal, signal);
+      return { status, redirected, json: async () => { bodyReads++; return body; } };
+    });
+    assert.deepEqual(await api.get(signal), { status: "unavailable" });
+    assert.equal(calls, 1);
+    assert.equal(bodyReads, 0);
+    assert.deepEqual(await api.approve("request-1"), { status: "unavailable" });
+    assert.deepEqual(await api.reject("request-1", "reason"), { status: "unavailable" });
+    assert.equal(calls, 1);
+  }
+  const denied = await createXidLinkRequestsApi(async () => json(403, {
+    reason: "admin_access_required", redirect: "/dashboard",
+  })).get(signal);
+  assert.deepEqual(denied, { status: "forbidden", reason: "admin_access_required", redirect: "/dashboard" });
+  assert.deepEqual(await createXidLinkRequestsApi(async () => json(200, body)).get(signal),
+    { status: "ok", data: body });
+  for (const [status, expected] of [[401, "anonymous"], [404, "notFound"], [501, "unsupported"]]) {
+    assert.deepEqual(await createXidLinkRequestsApi(async () => json(status, {})).get(signal), { status: expected });
+  }
+  assert.deepEqual(await createXidLinkRequestsApi(async (_path, init) => {
+    assert.equal(init.redirect, "error");
+    throw new Error("redirect refused");
+  }).get(signal), { status: "unavailable" });
+});
+
 test("MIG-0732 U01: read fails closed for malformed and unavailable response", async () => {
   assert.deepEqual(await createXidLinkRequestsApi(async () => json(200, { pending: "not-an-array" })).get(),
     { status: "unavailable" });

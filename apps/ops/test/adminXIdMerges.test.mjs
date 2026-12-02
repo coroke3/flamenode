@@ -43,10 +43,50 @@ test("U02a: authorized GET query, normalized view, no-store and strict expected 
   ]);
   for (const call of calls) {
     assert.equal(call.init.method, "GET");
+    assert.equal(call.init.redirect, "error");
     assert.equal(call.init.credentials, "same-origin");
     assert.equal(call.init.cache, "no-store");
   }
   assert.equal(xMergeReadPath("requests", "a/b"), "/api/admin-read/x-id-merges?impact=a%2Fb");
+});
+
+test("MIG-0732 U02a: merge and revert GETs refuse followed receipts before status or body mapping", async () => {
+  const signal = new AbortController().signal;
+  for (const [view, impact, expectedPath, payload] of [
+    ["requests", " mg1 ", "/api/admin-read/x-id-merges?impact=mg1", requests],
+    ["reverts", "ignored", "/api/admin-read/x-id-merges?view=reverts", reverts],
+  ]) {
+    for (const [status, redirected] of [
+      [200, true], [401, true], [403, true], [404, true], [501, true],
+      [301, false], [302, false], [303, false], [307, false], [308, false],
+    ]) {
+      let calls = 0, bodyReads = 0;
+      const api = createXIdMergesApi(async (path, init) => {
+        calls++;
+        assert.equal(path, expectedPath);
+        assert.equal(init.method, "GET");
+        assert.equal(init.redirect, "error");
+        assert.equal(init.cache, "no-store");
+        assert.equal(init.credentials, "same-origin");
+        assert.equal(init.signal, signal);
+        return { status, redirected, json: async () => { bodyReads++; return payload; } };
+      });
+      assert.deepEqual(await api.get(view, impact, signal), { status: "unavailable" });
+      assert.equal(calls, 1);
+      assert.equal(bodyReads, 0);
+    }
+    assert.equal((await createXIdMergesApi(async () => json(200, payload)).get(view, impact, signal)).status, "ok");
+    assert.deepEqual(await createXIdMergesApi(async () => json(403, {
+      reason: "admin_access_required", redirect: "/dashboard",
+    })).get(view, impact, signal), { status: "forbidden", reason: "admin_access_required", redirect: "/dashboard" });
+    for (const [status, expected] of [[401, "anonymous"], [404, "notFound"], [501, "unsupported"]]) {
+      assert.deepEqual(await createXIdMergesApi(async () => json(status, {})).get(view, impact, signal), { status: expected });
+    }
+    assert.deepEqual(await createXIdMergesApi(async (_path, init) => {
+      assert.equal(init.redirect, "error");
+      throw new Error("redirect refused");
+    }).get(view, impact, signal), { status: "unavailable" });
+  }
 });
 
 test("U02a: bounded impact transport preserves CURRENT trim-before-slice and exact response echo", async () => {

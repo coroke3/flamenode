@@ -102,7 +102,12 @@ export function createXIdMergesApi(fetchFn: OpsFetch) {
     async get(view: XMergeView, impact = "", signal?: AbortSignal): Promise<OpsResult<AdminXIdMergesResponse>> {
       const path = xMergeReadPath(view, impact);
       if (path === null) return { status: "unavailable" };
-      const response = await getJson<unknown>(fetchFn, path, signal);
+      // Do not classify or parse data from a followed admin-read redirect.
+      const response = await getJson<unknown>(async (input, init) => {
+        const receipt = await fetchFn(input, { ...init, redirect: "error" });
+        if (receipt.redirected) throw new Error("admin_x_id_merges_redirected");
+        return receipt;
+      }, path, signal);
       if (response.status !== "ok") return response;
       const parsed = AdminXIdMergesResponseSchema.safeParse(response.data);
       if (!parsed.success || !validXMergeSnapshot(parsed.data, view, impact)) {
