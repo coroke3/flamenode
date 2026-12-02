@@ -702,6 +702,7 @@ function reconcileBenchmarkCampaignVerdicts(meta, results) {
     coldSamples: inputs.requestedColdSamples, warmup: meta.warmupDiscarded,
     baselineGateStopReason: meta.baselineGateStopReason,
   });
+  reconcileBenchmarkProvenance(meta, inputs.mode === "wrangler");
   // Apply the same PASS-only downgrades before evaluating the pinned host.
   // This preserves prior STOPs, CPU FAIL/INCONCLUSIVE, and cleanup precedence.
   for (const row of expected) {
@@ -4909,7 +4910,7 @@ export function readBenchmarkSourceReceipt(readCommit, readStatus, readIndex) {
   return { commit, worktree };
 }
 
-export function benchmarkReportProvenance(results, start, end, readVersion, requireVersion) {
+function summarizeBenchmarkProvenance(start, end, wrangler, requireVersion) {
   const provenanceFailures = [];
   if (start.commit === null) provenanceFailures.push("git-start");
   if (end.commit === null) provenanceFailures.push("git-end");
@@ -4917,21 +4918,54 @@ export function benchmarkReportProvenance(results, start, end, readVersion, requ
   if (start.worktree !== "clean") provenanceFailures.push(start.worktree === "dirty" ? "git-dirty-start" : "git-status-start");
   if (end.worktree !== "clean") provenanceFailures.push(end.worktree === "dirty" ? "git-dirty-end" : "git-status-end");
   const commit = provenanceFailures.length === 0 ? end.commit : null;
-  const wrangler = requireVersion
-    ? readOperationModeKvCommand(readVersion, value => value.length > 0 && Buffer.byteLength(value, "utf8") <= 64 * 1024)
-    : null;
   if (requireVersion && wrangler === null) provenanceFailures.push("wrangler-version");
-  // Retain raw measurements, negative verdicts and more-specific STOPs.
-  if (provenanceFailures.length) {
-    for (const r of results) {
-      if (r.id !== "BASELINE" && r.agg.verdict === "PASS") r.agg.verdict = "STOP_PROVENANCE";
-    }
-  }
   return { commit, commitAtStart: start.commit, commitAtEnd: end.commit,
     worktreeAtStart: start.worktree, worktreeAtEnd: end.worktree, wrangler,
     reportProvenanceChecksPassed: provenanceFailures.length === 0, provenanceFailures,
     sourceProvenanceScope: "HEAD, Git status and ordinary index tags observed at start/end after checkout-root, Git redirect and replacement-ref checks, with FSMonitor/untracked cache bypassed; not immutable checkout proof" };
 }
+
+export function benchmarkReportProvenance(results, start, end, readVersion, requireVersion) {
+  const wrangler = requireVersion
+    ? readOperationModeKvCommand(readVersion, value => value.length > 0 && Buffer.byteLength(value, "utf8") <= 64 * 1024)
+    : null;
+  const receipt = summarizeBenchmarkProvenance(start, end, wrangler, requireVersion);
+  // Retain raw measurements, negative verdicts and more-specific STOPs.
+  if (!receipt.reportProvenanceChecksPassed) {
+    for (const r of results) {
+      if (r.id !== "BASELINE" && r.agg.verdict === "PASS") r.agg.verdict = "STOP_PROVENANCE";
+    }
+  }
+  return receipt;
+}
+
+// Only compare the actual bounded observations, never re-read Git or run
+// Wrangler during report serialization. A clean receipt is not attestation.
+function reconcileBenchmarkProvenance(meta, requireVersion) {
+  const isCommit = value => value === null || (typeof value === "string" && /^[a-f0-9]{40}$/.test(value));
+  const isWorktree = value => ["clean", "dirty", "unknown"].includes(value);
+  const versionValid = meta.wrangler === null || (typeof meta.wrangler === "string"
+    && meta.wrangler.length > 0 && meta.wrangler === meta.wrangler.trim()
+    && Buffer.byteLength(meta.wrangler, "utf8") <= 64 * 1024);
+  if (!isCommit(meta.commitAtStart) || !isCommit(meta.commitAtEnd)
+    || !isWorktree(meta.worktreeAtStart) || !isWorktree(meta.worktreeAtEnd)
+    || !versionValid || (!requireVersion && meta.wrangler !== null)) {
+    throw new Error("benchmark JSON invalid source provenance receipt");
+  }
+  const expected = summarizeBenchmarkProvenance(
+    { commit: meta.commitAtStart, worktree: meta.worktreeAtStart },
+    { commit: meta.commitAtEnd, worktree: meta.worktreeAtEnd }, meta.wrangler, requireVersion);
+  if (meta.commit !== expected.commit
+    || meta.reportProvenanceChecksPassed !== expected.reportProvenanceChecksPassed
+    || !Array.isArray(meta.provenanceFailures)
+    || meta.provenanceFailures.length !== expected.provenanceFailures.length
+    || !expected.provenanceFailures.every((reason, i) => Object.hasOwn(meta.provenanceFailures, i)
+      && meta.provenanceFailures[i] === reason)
+    || meta.sourceProvenanceScope !== expected.sourceProvenanceScope) {
+    throw new Error("benchmark JSON campaign source provenance differs");
+  }
+}
+
 
 // Do not trust a stale FSMonitor hook or cached untracked inventory when
 // certifying the two bounded checkout observations. No config or index writes.

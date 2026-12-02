@@ -6933,12 +6933,15 @@ test("MIG-0639: CLI JSON reconciles final route verdicts, noise and environment 
     }
     const host = enforceCpuCampaignHostContract(results, environment, {
       arch, nodeVersion: node, wranglerVersion: wrangler, samplingUs });
+    const cleanCommit = "a".repeat(40);
+    const provenance = benchmarkReportProvenance([], { commit: cleanCommit, worktree: provenancePassed ? "clean" : "dirty" },
+      { commit: cleanCommit, worktree: "clean" }, () => ({ status: 0, signal: null, stdout: wrangler }), mode === "wrangler");
     const meta = { scenarioExecutionOrder: ["BASELINE", "A"], samplesPerKind: MIN_SAMPLES,
-      warmupDiscarded: warmup, resolutionMs: 0.1, ...evidence,
+      warmupDiscarded: warmup, resolutionMs: 0.1, ...evidence, ...provenance,
       baselineGateStopReason: preflight.stopReason, baselineGateStoppedEarly: preflight.stopReason !== null,
       mode: mode === "wrangler" ? `wrangler (--d1 ${d1})` : mode,
-      platform: platform + "/" + arch, node, wrangler, samplingUs,
-      cleanupFailed, reportProvenanceChecksPassed: provenancePassed,
+      platform: platform + "/" + arch, node, samplingUs,
+      cleanupFailed,
       coldSamples, measurementGateInputs: { mode, d1, platform, arch, partial, skipCold, supportsCold,
         requestedColdSamples }, measurementEnvironmentEligible: host.eligible,
       measurementEnvironmentStopReason: host.stopReason,
@@ -7002,6 +7005,30 @@ test("MIG-0639: CLI JSON reconciles final route verdicts, noise and environment 
   assert.throws(() => createBenchmarkJsonReport({ ...meta, coldSamples: 49 }, results), /campaign cold count differs/);
   assert.throws(() => createBenchmarkJsonReport({ ...meta, invalidStandardWarmupScenarios: ["A"] },
     results), /invalid warmup summary differs/);
+  for (const patch of [
+    { worktreeAtStart: "dirty" }, { worktreeAtEnd: "unknown" },
+    { commitAtEnd: "b".repeat(40) }, { commit: null },
+    { provenanceFailures: ["git-start"] }, { provenanceFailures: undefined },
+    { sourceProvenanceScope: "immutable checkout proof" },
+    { reportProvenanceChecksPassed: false },
+  ]) assert.throws(() => createBenchmarkJsonReport({ ...meta, ...patch }, results), /campaign source provenance differs/);
+  for (const patch of [
+    { commitAtStart: "invalid" }, { commitAtEnd: undefined },
+    { worktreeAtEnd: "unknown-typo" }, { worktreeAtStart: undefined },
+    { wrangler: " 4.118.0" }, { wrangler: "" }, { wrangler: "x".repeat(65537) },
+  ]) assert.throws(() => createBenchmarkJsonReport({ ...meta, ...patch }, results), /invalid source provenance receipt/);
+  const dirty = make({ provenancePassed: false });
+  assert.equal(createBenchmarkJsonReport(dirty.meta, dirty.results).results[0].agg.verdict, "STOP_PROVENANCE");
+  // A stale clean boolean and a simultaneously upgraded PASS must not hide
+  // the observed dirty worktree. Preserve diagnostic FAIL and other STOPs.
+  const falsePass = { ...dirty.results[0], agg: { ...dirty.results[0].agg, verdict: "PASS" } };
+  assert.throws(() => createBenchmarkJsonReport({ ...dirty.meta, reportProvenanceChecksPassed: true },
+    [falsePass, dirty.results[1]]), /campaign source provenance differs/);
+  const failed = make({ provenancePassed: false, routeCpu: 8 });
+  assert.equal(createBenchmarkJsonReport(failed.meta, failed.results).results[0].agg.verdict, "FAIL");
+  const proxy = make({ mode: "inproc" });
+  assert.throws(() => createBenchmarkJsonReport({ ...proxy.meta, wrangler: "4.118.0" }, proxy.results),
+    /invalid source provenance receipt/);
   assert.throws(() => createBenchmarkJsonReport(meta, [results[0],
     { ...results[1], agg: { ...results[1].agg, verdict: "PASS" } }]), /route verdict or noise differs/);
 });
