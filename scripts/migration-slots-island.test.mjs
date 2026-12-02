@@ -2116,6 +2116,47 @@ test("U03u group action candidates use committed full groups and canonical priva
 });
 
 
+test("U03u group action receipts use original row relations and one shared membership per group", async () => {
+  const { deriveSlotGroupActions } = await import("../apps/site/src/lib/slotReservation.ts");
+  const row = (id, n, status = "reserved", group_key = "g", extra = {}) => ({
+    id, slot_label: "#" + n, start_time: null, sort_order: n, status,
+    group_key, display_name: "Creator", is_owned_by_viewer: status === "reserved",
+    viewer_relation: status === "reserved" ? "active" : "none",
+    reserved_x_id: status === "reserved" ? "x" : null,
+    x_user_id: status === "reserved" ? "actor" : null, ...extra,
+  });
+  const args = { canManageOwnSlots: true, publicReadCurrent: true, eventMaxSlots: 3,
+    effectiveMaxSlots: 20, slotGapSec: 900, operatorOverrideAllowed: true, canReserve: true };
+  const run = (slots, slotId) => deriveSlotGroupActions({ ...args, slots, slotId });
+  const empty = { release: null, backward: null, forward: null, merge: null };
+  const a = row("a", 1);
+  const b = row("b", 2, "reserved", "g", { viewer_relation: "unassigned", x_user_id: null });
+  const gap = row("gap", 3, "available", null);
+  const c = row("c", 4, "reserved", "right");
+  const rows = [c, b, gap, a];
+  assert.deepEqual(run(rows, "b").release, { slotId: "b", groupSize: 2, groupPosition: 2, isGroup: true });
+  assert.deepEqual(run(rows, "a").forward, { slotId: "b", direction: "forward", operatorOverrideRequired: false });
+  assert.equal(run(rows, "gap").merge, null, "do not replace original null actor with display group relation");
+  for (const extra of [
+    { viewer_relation: "account_other", is_owned_by_viewer: false },
+    { status: "submitted" },
+    { is_owned_by_viewer: false },
+  ]) {
+    const bad = [a, { ...b, ...extra }, gap, c];
+    assert.deepEqual(run(bad, "a"), empty);
+    assert.equal(run(bad, "gap").merge, null);
+  }
+  // Deliberately oversized historical grouping, not a valid new reservation.
+  // The existing release result remains intact; extension stays capped.
+  const wide = Array.from({ length: 1200 }, (_, i) => row("wide-" + i, i + 1));
+  const last = wide.at(-1);
+  const result = run([...wide].reverse(), last.id);
+  assert.deepEqual(result, { ...empty, release: {
+    slotId: last.id, groupSize: 1200, groupPosition: 1200, isGroup: true,
+  } });
+  assert.equal(wide[0].id, "wide-0");
+});
+
 test("U03v action rows require complete raw RH-014 identity and a matching nontruncated RH-020 layout", async () => {
   const { parseSlotViewerOverlay, buildSlotActionRows } =
     await import("../apps/site/src/components/EventSlotsViewerIsland.ts");

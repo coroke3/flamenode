@@ -8,9 +8,9 @@ import { countContiguousAvailableForward } from "../../../../src/lib/slots/conti
 import {
   areSlotsInSamePart,
   sortSlotsChronologically,
-  annotateReservationGroups,
+  collapseReservationGroups,
   type SlotBase,
-  type SlotAnnotatedRow,
+  type SlotGroupRow,
 } from "../../../../src/lib/utils/slotGroupingCore.ts";
 
 export interface SlotReservationResult {
@@ -267,21 +267,32 @@ export function deriveSlotGroupActions(args: {
   const result: SlotActionCandidates = { release: null, backward: null, forward: null, merge: null };
   if (!canManageOwnSlots || !publicReadCurrent || new Set(slots.map(row => row.id)).size !== slots.length) return result;
   const ordered = sortSlotsChronologically([...slots]);
-  const annotated = annotateReservationGroups(ordered);
-  const byId = new Map(annotated.map(row => [row.id, row] as const));
+  // The shared collapsed groups carry the same membership/integrity and
+  // ownership as per-slot annotations. Index each group only once instead of
+  // allocating and sorting its member list once for every member.
+  const byId = new Map<string, SlotGroupRow>();
+  for (const group of collapseReservationGroups(ordered)) {
+    for (const id of group.slot_ids) byId.set(id, group);
+  }
   const targetIndex = ordered.findIndex(row => row.id === slotId);
-  const target = annotated[targetIndex];
-  if (!target || target.integrity_error !== null) return result;
-  const isOperable = (row: SlotAnnotatedRow | undefined) => row?.status === "reserved" &&
-    row.is_owned_by_viewer && row.integrity_error === null &&
-    (row.viewer_relation === "active" || row.viewer_relation === "unassigned");
+  const target = ordered[targetIndex];
+  const targetGroup = byId.get(slotId);
+  if (!target || !targetGroup || targetGroup.integrity_error !== null) return result;
+  // Collapsed groups resolve the viewer relation for display. Action checks
+  // must still use each original row's exact relation and status.
+  const isOperable = (row: SlotActionRow | undefined) => {
+    if (!row || row.status !== "reserved") return false;
+    const group = byId.get(row.id);
+    return !!group && group.is_owned_by_viewer && group.integrity_error === null &&
+      (row.viewer_relation === "active" || row.viewer_relation === "unassigned");
+  };
   const override = (size: number) => operatorOverrideAllowed && (!canReserve || size > eventMaxSlots);
   if (isOperable(target)) {
-    result.release = { slotId, groupSize: target.group_size,
-      groupPosition: target.group_position, isGroup: target.is_group };
-    if (target.group_size >= effectiveMaxSlots) return result;
+    result.release = { slotId, groupSize: targetGroup.group_size,
+      groupPosition: targetGroup.slot_ids.indexOf(slotId) + 1, isGroup: targetGroup.is_group };
+    if (targetGroup.group_size >= effectiveMaxSlots) return result;
     for (const direction of ["backward", "forward"] as const) {
-      const edgeId = direction === "backward" ? target.group_first_slot_id : target.group_last_slot_id;
+      const edgeId = direction === "backward" ? targetGroup.slot_ids[0] : targetGroup.slot_ids.at(-1)!;
       const edgeIndex = ordered.findIndex(row => row.id === edgeId);
       if (edgeIndex < 0) continue;
       const edge = ordered[edgeIndex];
@@ -292,7 +303,7 @@ export function deriveSlotGroupActions(args: {
         ? areSlotsInSamePart(neighbor, edge, slotGapSec)
         : areSlotsInSamePart(edge, neighbor, slotGapSec);
       if (contiguous) result[direction] = { slotId: edgeId, direction,
-        operatorOverrideRequired: override(target.group_size + 1) };
+        operatorOverrideRequired: override(targetGroup.group_size + 1) };
     }
     return result;
   }
@@ -300,7 +311,7 @@ export function deriveSlotGroupActions(args: {
   const left = ordered[targetIndex - 1];
   const right = ordered[targetIndex + 1];
   const gap = ordered[targetIndex];
-  if (!left || !right || !isOperable(byId.get(left.id)) || !isOperable(byId.get(right.id))) return result;
+  if (!left || !right || !isOperable(left) || !isOperable(right)) return result;
   // Treat undefined as missing canonical evidence, never as a null actor.
   if (left.x_user_id === undefined || right.x_user_id === undefined ||
       (left.reserved_x_id ?? null) !== (right.reserved_x_id ?? null) ||
