@@ -364,6 +364,61 @@ test("MIG-0731 U02: detail receipts match Hono list limits, audit identity and i
   }
 });
 
+test("MIG-0731 U01/U02: chronological receipts preserve the producer's raw descending order", async () => {
+  const audit = { id: "a", created_at: 0, table_name: "users",
+    operation: "UPDATE", actor_user_id: "u1", target_id: "u1" };
+  const request = { id: "r", requested_x_id: "x1", link_type: "new",
+    target_x_user_id: null, status: "pending", requested_at: 0 };
+  const read = async (body, kind, expected) => {
+    let calls = 0;
+    const api = createAdminUsersApi(async (path, init) => {
+      calls++;
+      assert.equal(path, kind === "list" ? "/api/admin-read/users?view=discord&q=test" : "/api/admin-read/users/u1");
+      assert.equal(init.method, "GET");
+      assert.equal(init.credentials, "same-origin");
+      assert.equal(init.cache, "no-store");
+      return response(200, body);
+    });
+    const result = kind === "list" ? await api.getUsers({ q: "test" }) : await api.getUserDetail("u1");
+    assert.equal(result.status, expected);
+    assert.equal(calls, 1);
+    if (expected === "ok") assert.deepEqual(result.data, body);
+    else assert.deepEqual(result, { status: "unavailable" });
+  };
+  const histories = [
+    ["recentVideos", detailFixture.recentVideos[0], "created_at", 20],
+    ["linkRequests", request, "requested_at", 10],
+    ["recentByOperator", audit, "created_at", 15],
+    ["recentOnUser", audit, "created_at", 15],
+  ];
+  const makeRows = (seed, field, values) => values.map((value, i) => ({
+    ...seed, id: seed.id + "-" + (values.length - i), [field]: value,
+  }));
+  for (const [field, seed, time, cap] of histories) {
+    for (const values of [[], [0], [1700000000000, 1700000000, 0, -1],
+      [50, 50, 0], Array.from({ length: cap }, (_, i) => cap - i)]) {
+      await read({ ...detailFixture, [field]: makeRows(seed, time, values) }, "detail", "ok");
+    }
+    for (const values of [[1, 2], [50, 0, 1], [-2, -1], [0, 1700000000000]]) {
+      await read({ ...detailFixture, [field]: makeRows(seed, time, values) }, "detail", "unavailable");
+    }
+  }
+  // No secondary ordering is mandated for ties. The same audit can occur
+  // in both independently ordered timelines.
+  await read({ ...detailFixture,
+    recentByOperator: makeRows(audit, "created_at", [20, 10]),
+    recentOnUser: makeRows(audit, "created_at", [30, 20, 20]),
+  }, "detail", "ok");
+  for (const [values, expected] of [
+    [[1700000000000, 1700000000, 0, -1], "ok"], [[50, 50], "ok"],
+    [[1, 2], "unavailable"], [[50, 0, 1], "unavailable"],
+    [Array.from({ length: 50 }, (_, i) => 50 - i), "ok"],
+  ]) {
+    await read({ ...fixture, paging: { ...fixture.paging, total: values.length },
+      users: makeRows(fixture.users[0], "created_at", values) }, "list", expected);
+  }
+});
+
 test("MIG-0731 U02b: writes preserve exact Hono routes, JSON keys and fail-closed errors", async () => {
   const calls = [];
   const actions = createAdminUserEditMutations(async (path, init) => {

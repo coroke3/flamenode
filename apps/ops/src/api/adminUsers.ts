@@ -52,6 +52,18 @@ function expectedUsersPage(rawPage: string | null | undefined): number {
     Number.isSafeInteger(offset) && offset >= 0 ? candidate : 1;
 }
 
+/** The producer uses raw numeric timestamp DESC, not displayed date order.
+ * Equal timestamps have no secondary ordering requirement. */
+function hasDescendingTimestamp<T>(rows: readonly T[], timestamp: (row: T) => number): boolean {
+  let previous = Infinity;
+  for (const row of rows) {
+    const value = timestamp(row);
+    if (!Number.isFinite(value) || value > previous) return false;
+    previous = value;
+  }
+  return true;
+}
+
 function validUserList(data: AdminUsersResponse, query: UsersQuery): boolean {
   const view = normalizeUsersTab(query.view);
   const q = view === "permissions" ? "" : query.q || "";
@@ -73,6 +85,7 @@ function validUserList(data: AdminUsersResponse, query: UsersQuery): boolean {
     Math.max(0, data.paging.total - (page - 1) * USER_PAGE_SIZE));
   if (rows.length !== expected ||
       rows.some(row => !row.id) || new Set(rows.map(row => row.id)).size !== rows.length) return false;
+  if (view === "discord" && !hasDescendingTimestamp(data.users, row => row.created_at)) return false;
   if (data.degraded && (data.paging.total !== 0 ||
       data.permissionSettings.default_editable_fields !== null ||
       data.permissionSettings.upcoming_editable_fields !== null)) return false;
@@ -96,6 +109,12 @@ function validUserDetail(data: AdminUserDetailResponse, id: string): boolean {
     if (rows.some(row => !row.id) ||
         new Set(rows.map(row => row.id)).size !== rows.length) return false;
   }
+  // Each history is ordered independently by its selected SQL timestamp.
+  // Do not sort, fill, or deduplicate across timelines to repair a receipt.
+  if (!hasDescendingTimestamp(data.recentVideos, row => row.created_at) ||
+      !hasDescendingTimestamp(data.linkRequests, row => row.requested_at) ||
+      !hasDescendingTimestamp(data.recentByOperator, row => row.created_at) ||
+      !hasDescendingTimestamp(data.recentOnUser, row => row.created_at)) return false;
   if (!data.recentByOperator.every(row => row.actor_user_id === id) ||
       !data.recentOnUser.every(row => row.target_id === id)) return false;
   if (![data.likeCount, data.bookmarkCount].every(count => Number.isSafeInteger(count) && count >= 0)) return false;
