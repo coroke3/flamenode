@@ -1,6 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
 import { drizzle } from "drizzle-orm/d1";
-import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { planAdminModerationCreate, planAdminModerationResolution } from "../src/routes/admin/moderation.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -998,7 +997,6 @@ test("MIG-0603 SA-043/044 staged case plans preserve strict audit, uniqueness an
     `);
     // Compile actual Drizzle statements; the plan itself must not execute.
     const db = drizzle({ prepare() { throw Error("planner must not execute D1"); } });
-    const dialect = new SQLiteSyncDialect();
     const read = id => {
       const row = sqlite.prepare("SELECT * FROM video_moderation_cases WHERE id=?").get(id);
       return row ? { ...row } : null;
@@ -1008,7 +1006,7 @@ test("MIG-0603 SA-043/044 staged case plans preserve strict audit, uniqueness an
       try {
         sqlite.exec("UPDATE probe_video SET status='private'");
         for (let i = 0; i < plan.statements.length; i++) {
-          const query = dialect.sqlToQuery(plan.statements[i].getSQL());
+          const query = db.dialect.sqlToQuery(plan.statements[i].getSQL());
           const changes = Number(sqlite.prepare(query.sql).run(...query.params).changes);
           assert.equal(changes, plan.expectedChanges[i], "full atomic mutation assertion");
         }
@@ -1056,7 +1054,13 @@ test("MIG-0603 SA-043/044 staged case plans preserve strict audit, uniqueness an
       before: initial, after: resolved, actor_user_id: "other-admin", retention_class: "long_audit",
       context: "admin_moderation_update", reason: "ケース状態を resolved に変更", strict: true,
     }]);
-    for (const [column, value] of [["private_note", "concurrent note"], ["locked_until", 999], ["attempt_count", 2], ["status", "rejected"]]) {
+    for (const [column, value] of [
+      ["video_id", "other-video"], ["case_type", "void"], ["status", "rejected"],
+      ["public_reason", "concurrent public reason"], ["private_note", "concurrent note"],
+      ["due_at", 1235], ["locked_until", 999], ["attempt_count", 2],
+      ["related_x_user_id", "other_x"], ["created_by_user_id", "other-creator"],
+      ["resolved_by_user_id", "other-resolver"], ["created_at", 101], ["resolved_at", 201],
+    ]) {
       sqlite.prepare("UPDATE video_moderation_cases SET " + column + "=? WHERE id='vmc-1'").run(value);
       const current = read("vmc-1");
       assert.throws(() => commit(stale.plan), /full atomic mutation assertion/);
