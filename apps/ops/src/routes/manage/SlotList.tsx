@@ -21,9 +21,9 @@ export function slotStatusLabel(value: string): string {
 export function slotTimeLabel(row: ManageSlotRow): string {
   const fallback = row.slot_label ?? "—";
   // CURRENT tests start_time by truthiness; zero is an untimed label, not Unix epoch.
-  if (!row.start_time || !Number.isFinite(row.start_time)) return fallback;
-  // Zod's numeric wire schema does not bound database timestamps. Even a
-  // finite seconds value may overflow Date's TimeClip range and throw in
+  if (!row.start_time) return fallback;
+  // Truthy non-finite values and finite seconds outside Date's TimeClip
+  // range both produce an invalid date in CURRENT. Guard before calling
   // Intl.DateTimeFormat, taking down the entire management screen.
   const date = new Date(row.start_time * 1000);
   return Number.isFinite(date.getTime()) ? TOKYO_TIME.format(date) : "- -";

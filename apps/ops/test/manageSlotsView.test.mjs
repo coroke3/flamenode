@@ -71,10 +71,19 @@ test("MIG-0722 U02a: CURRENT JST part boundaries and gap grouping are preserved"
     ["invalid-nan"],
   ], "CURRENT sorts finite timestamps first and invalid values with untimed rows");
   assert.deepEqual([...partLabels(nonfiniteTimes, 15, ["午前", "午後"]).entries()], [
-    ["finite-epoch", "第1部"], ["finite-later", "第1部"],
+    ["finite-epoch", "午前"], ["finite-later", "午前"],
     ["untimed", "件数枠"], ["invalid-infinity", "件数枠"],
     ["invalid-nan", "件数枠"],
   ], "CURRENT marks non-finite timestamp parts as timeless without grouping them");
+
+  // Configured names apply to timed parts; absent/blank names use the default.
+  for (const configured of [[], [" "], ["  "]]) {
+    assert.deepEqual([...partLabels(nonfiniteTimes, 15, configured).entries()], [
+      ["finite-epoch", "第1部"], ["finite-later", "第1部"],
+      ["untimed", "件数枠"], ["invalid-infinity", "件数枠"], ["invalid-nan", "件数枠"],
+    ]);
+  }
+  assert.equal(partLabels(nonfiniteTimes, 15, [" 午前 "]).get("finite-epoch"), "午前");
 
   const invalidOrders = [
     slot("fractional-a", { start_time: null, sort_order: 1.5 }),
