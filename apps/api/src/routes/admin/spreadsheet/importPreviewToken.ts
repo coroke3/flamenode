@@ -290,9 +290,13 @@ export async function verifySpreadsheetImportPreviewTokenEnvelope(
   ) {
     return null;
   }
-  const claimBytes = fromBase64Url(encodedClaims);
   const signature = fromBase64Url(encodedSignature);
-  if (!claimBytes || !signature) return null;
+  // HMAC-SHA256 always produces 32 bytes. Preserve the legacy base64url
+  // decoder (including equivalent encodings), but avoid key import, HMAC
+  // verification and claims decoding for impossible signature lengths.
+  if (!signature || signature.byteLength !== 32) return null;
+  const claimBytes = fromBase64Url(encodedClaims);
+  if (!claimBytes) return null;
   if (!(await verifySignature(signingSecret, encodedClaims, signature))) return null;
   try {
     const value = JSON.parse(new TextDecoder().decode(claimBytes)) as unknown;
@@ -364,9 +368,13 @@ export async function verifySpreadsheetImportPreviewToken(
   ) {
     return null;
   }
-  const claimBytes = fromBase64Url(encodedClaims);
   const signature = fromBase64Url(encodedSignature);
-  if (!claimBytes || !signature) return null;
+  // HMAC-SHA256 always produces 32 bytes. Preserve the legacy base64url
+  // decoder (including equivalent encodings), but avoid key import, HMAC
+  // verification and claims decoding for impossible signature lengths.
+  if (!signature || signature.byteLength !== 32) return null;
+  const claimBytes = fromBase64Url(encodedClaims);
+  if (!claimBytes) return null;
   if (!(await verifySignature(signingSecret, encodedClaims, signature))) return null;
   try {
     const claims = JSON.parse(new TextDecoder().decode(claimBytes)) as unknown;

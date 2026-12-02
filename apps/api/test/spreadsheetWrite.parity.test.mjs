@@ -3117,6 +3117,21 @@ if (runUnderRootTsx(import.meta.url)) {
     // Count only spreadsheet-preview HMAC verification, not auth/session
     // crypto, and delegate to the real WebCrypto operation.
     let previewVerifications = 0;
+    let previewPayloadDigests = 0;
+    let previewSchemaDigests = 0;
+    const originalDigest = globalThis.crypto.subtle.digest;
+    t.mock.method(globalThis.crypto.subtle, "digest", function (algorithm, data) {
+      // Count only the stable preview-binding payload and schema digests.
+      // The route also hashes unrelated audit/rebuild data.
+      try {
+        const value = JSON.parse(new TextDecoder().decode(data));
+        if (value?.table === "video_events") {
+          if (value.mode === "upsert" && Array.isArray(value.rows)) previewPayloadDigests++;
+          else if (Array.isArray(value.columns) && Array.isArray(value.primaryKeys)) previewSchemaDigests++;
+        }
+      } catch { /* unrelated non-JSON digest input */ }
+      return originalDigest.call(this, algorithm, data);
+    });
     const originalVerify = globalThis.crypto.subtle.verify;
     t.mock.method(globalThis.crypto.subtle, "verify", function (algorithm, key, signature, data) {
       if (new TextDecoder().decode(data).startsWith("flamenode/spreadsheet-import-preview/v1\0")) {
@@ -3153,6 +3168,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const beforeQueue = allQueueRows(honoSqlite);
       const beforeCold = { ...honoD1.stats };
       const beforeColdVerifications = previewVerifications;
+      const beforeColdDigests = [previewPayloadDigests, previewSchemaDigests];
       honoD1.stats.maxBinds = 0;
       const applied = await callHono("POST", "/import", {
         ...input,
@@ -3160,6 +3176,10 @@ if (runUnderRootTsx(import.meta.url)) {
       });
       assert.equal(previewVerifications - beforeColdVerifications, 1,
         "cold apply authenticates the signed envelope exactly once");
+      assert.deepEqual([
+        previewPayloadDigests - beforeColdDigests[0],
+        previewSchemaDigests - beforeColdDigests[1],
+      ], [1, 1], "cold apply computes payload and live schema exactly once each");
       assert.equal(applied.status, 200, applied.text);
       contracts.AdminSpreadsheetImportApplyResponseSchema.parse(applied.body);
       assert.deepEqual(
@@ -3206,12 +3226,17 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(warmPreview.status, 200);
       const beforeWarm = { ...honoD1.stats };
       const beforeWarmVerifications = previewVerifications;
+      const beforeWarmDigests = [previewPayloadDigests, previewSchemaDigests];
       const warmApplied = await callHono("POST", "/import", {
         ...warmInput,
         previewToken: warmPreview.body.previewToken,
       });
       assert.equal(previewVerifications - beforeWarmVerifications, 1,
         "warm apply authenticates the signed envelope exactly once");
+      assert.deepEqual([
+        previewPayloadDigests - beforeWarmDigests[0],
+        previewSchemaDigests - beforeWarmDigests[1],
+      ], [1, 1], "warm apply computes payload and live schema exactly once each");
       assert.equal(warmApplied.status, 200, warmApplied.text);
       contracts.AdminSpreadsheetImportApplyResponseSchema.parse(warmApplied.body);
       assert.deepEqual(

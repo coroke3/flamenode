@@ -102,3 +102,66 @@ test("policy getters return independent objects instead of shared mutable state"
     current.getSpreadsheetColumnPolicy("events", "review_settings").maxLength,
   );
 });
+
+test("MIG-0638: both preview verifiers skip impossible HMAC lengths and preserve valid signatures", async (t) => {
+  const {
+    issueSpreadsheetImportPreviewToken,
+    verifySpreadsheetImportPreviewTokenEnvelope,
+    verifySpreadsheetImportPreviewToken,
+  } = await import("../src/routes/admin/spreadsheet/importPreviewToken.ts");
+  const secret = "test-preview-signature-length-0123456789abcdef";
+  const binding = {
+    operatorUserId: "u_root",
+    table: "video_events",
+    mode: "upsert",
+    columns: ["video_id", "event_id"],
+    primaryKeys: ["video_id", "event_id"],
+    payloadHash: "a".repeat(64),
+    schemaFingerprint: "b".repeat(64),
+  };
+  const now = 1_800_000_000;
+  const issued = await issueSpreadsheetImportPreviewToken(binding, secret, { now });
+  const parts = issued.token.split(".");
+  assert.equal(parts.length, 4);
+  const prefix = parts.slice(0, 3).join(".") + ".";
+  let imports = 0;
+  let verifies = 0;
+  const subtle = globalThis.crypto.subtle;
+  const importKey = subtle.importKey;
+  const verify = subtle.verify;
+  t.mock.method(subtle, "importKey", function (...args) {
+    imports++;
+    return importKey.apply(this, args);
+  });
+  t.mock.method(subtle, "verify", function (...args) {
+    verifies++;
+    return verify.apply(this, args);
+  });
+  const checks = [verifySpreadsheetImportPreviewTokenEnvelope, verifySpreadsheetImportPreviewToken];
+  for (const check of checks) {
+    for (const size of [1, 16, 31, 33, 64, 512, 4096]) {
+      const malformed = prefix + Buffer.alloc(size, 0x5a).toString("base64url");
+      const before = [imports, verifies];
+      assert.equal(await check(malformed, secret, binding, { now }), null, "length " + size);
+      assert.deepEqual([imports, verifies], before, "no cryptographic operations for impossible lengths");
+    }
+    const before = [imports, verifies];
+    const valid = await check(issued.token, secret, binding, { now });
+    assert.deepEqual(valid, issued.claims);
+    assert.deepEqual([imports, verifies], before.map(value => value + 1));
+    // A different final base64url sextet with identical decoded signature
+    // bytes must retain the pre-existing verifier semantics.
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const last = alphabet.indexOf(parts[3].at(-1));
+    const alternate = parts[3].slice(0, -1) + alphabet[(last & 60) + 1];
+    assert.deepEqual(Buffer.from(alternate, "base64url"), Buffer.from(parts[3], "base64url"));
+    assert.deepEqual(await check(prefix + alternate, secret, binding, { now }), issued.claims);
+    // A wrong signature of the correct byte length must still be verified,
+    // not be accepted based on the length gate alone.
+    const wrong = Buffer.from(parts[3], "base64url");
+    wrong[0] ^= 1;
+    const beforeWrong = [imports, verifies];
+    assert.equal(await check(prefix + wrong.toString("base64url"), secret, binding, { now }), null);
+    assert.deepEqual([imports, verifies], beforeWrong.map(value => value + 1));
+  }
+});
