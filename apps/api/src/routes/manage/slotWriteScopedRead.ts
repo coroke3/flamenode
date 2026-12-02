@@ -192,7 +192,10 @@ export function buildSlotChunkSessionAssertion(actorUserId: string, sessionToken
       SELECT 1 FROM "session" s
       WHERE s."sessionToken" = ${sessionToken}
         AND s."userId" = ${actorUserId}
-        AND s."expires" > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
+        -- Avoid Julian-day floating subtraction and truncation at the strict
+        -- millisecond boundary. Both clock reads share SQLite's statement time.
+        AND s."expires" > (CAST(strftime('%s', 'now') AS INTEGER) * 1000
+          + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))
     ) THEN 1 ELSE json_extract('slot-chunk-session-revoked', '$') END
   `;
 }

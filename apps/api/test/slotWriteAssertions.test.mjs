@@ -3,6 +3,7 @@ import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { buildSlotReservedReleasePrecondition } from "../src/routes/manage/slotWriteAssertions.ts";
+import { buildSlotChunkSessionAssertion } from "../src/routes/manage/slotWriteScopedRead.ts";
 
 const dialect = new SQLiteSyncDialect();
 const row = (id, group = null, fields = {}) => ({
@@ -83,4 +84,53 @@ test("MIG-0656 U02b-2a: Unicode whitespace-only group IDs retain CURRENT solo se
       assert.equal(check(db,[b]),1);
     } finally { db.close(); }
   }
+});
+
+test("MIG-0656: chunk session assertion uses exact millisecond expiry", () => {
+  const compiled = dialect.sqlToQuery(buildSlotChunkSessionAssertion("user_1", "token_1"));
+  assert.equal(compiled.params.length, 2, "no extra bind or D1 statement");
+  assert.equal((compiled.sql.match(/'now'/g) ?? []).length, 2,
+    "both time components use the same statement-local SQLite clock");
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("CREATE TABLE session(sessionToken TEXT PRIMARY KEY, userId TEXT, expires INTEGER);" +
+      "INSERT INTO session VALUES('token_1','user_1',0);" +
+      "CREATE TABLE test_clock(value TEXT); INSERT INTO test_clock VALUES('');");
+    // Only substitute SQLite's clock with an explicitly pinned test timestamp.
+    // Every other token, parameter and assertion is actual SQL
+    // compiled from the production helper. No timing-sensitive wall-clock wait.
+    const assertion = db.prepare(compiled.sql.replaceAll("'now'", "(SELECT value FROM test_clock)"));
+    const setClock = db.prepare("UPDATE test_clock SET value=?");
+    const setExpiry = db.prepare("UPDATE session SET expires=?");
+    const check = () => Object.values(assertion.get(...compiled.params))[0];
+    for (const instant of [
+      "1969-12-31T23:59:59.000Z", "1970-01-01T00:00:00.000Z",
+      "2000-02-29T23:59:59.000Z", "2026-12-02T09:00:00.000Z",
+      "2038-01-19T03:14:07.000Z",
+    ]) {
+      const base = Date.parse(instant);
+      for (let i = 0; i < 1000; i++) {
+        const now = base + i;
+        setClock.run(new Date(now).toISOString());
+        setExpiry.run(now - 1);
+        assert.throws(check, /malformed JSON/i);
+        setExpiry.run(now);
+        assert.throws(check, /malformed JSON/i);
+        setExpiry.run(now + 1);
+        assert.equal(check(), 1);
+      }
+    }
+    const now = Date.parse("2026-12-02T09:00:00.000Z");
+    setClock.run(new Date(now).toISOString());
+    // Decimal text admitted by INTEGER affinity and finite REAL values
+    // continue to compare numerically, rather than lexicographically.
+    for (const valid of [now + 1, String(now + 1), now + 0.5]) {
+      setExpiry.run(valid);
+      assert.equal(check(), 1);
+    }
+    db.exec("UPDATE session SET userId='other'");
+    assert.throws(check, /malformed JSON/i);
+    db.exec("DELETE FROM session");
+    assert.throws(check, /malformed JSON/i);
+  } finally { db.close(); }
 });
