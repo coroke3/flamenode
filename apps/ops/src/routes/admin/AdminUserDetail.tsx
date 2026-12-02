@@ -83,9 +83,9 @@ export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse
     <section className="fn-card" style={{ padding: 20, marginTop: 16 }}>
       <h2>IDの主体整理</h2>
       <dl>
-        <dt>Discord / Auth 主体</dt><dd>{user.discord_id ?? user.id}</dd>
-        <dt>Active X ID</dt><dd>{user.active_x_user_id ? "@" + user.active_x_user_id : "未設定"}</dd>
-        <dt>紐づく X ID</dt><dd>{linkedX.summary}</dd>
+        <dt>Discord / Auth 主体</dt><dd>{user.discord_id ?? user.id}<p className="fn-muted fn-text-sm">ログイン、BAN、TOS、通知、管理権限の主体。</p></dd>
+        <dt>Active X ID</dt><dd>{user.active_x_user_id ? "@" + user.active_x_user_id : "未設定"}<p className="fn-muted fn-text-sm">作品一覧、いいね、セーブ、ライブラリの現在の操作主体。</p></dd>
+        <dt>紐づく X ID</dt><dd>{linkedX.summary}<p className="fn-muted fn-text-sm">作者、プロフィール、アイコン、公開表示の主体。</p></dd>
       </dl>
     </section>
     <section className="fn-card" style={{ padding: 20, marginTop: 16 }}>
