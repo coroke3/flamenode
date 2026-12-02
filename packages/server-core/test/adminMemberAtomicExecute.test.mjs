@@ -225,8 +225,9 @@ test("MIG-0650 SA-085 rejects Queue-only plans before audit, D1 or wake", async 
   // represent that suffix without executing any of its DML.
   for (const chunks of [1, 2, 3]) {
     const statements = Array.from({ length: chunks + 1 }, (_, i) => ({ queueIndex: i }));
-    const expectedChanges = [...Array(chunks).fill(1), 1];
-    const targets = Array.from({ length: chunks }, (_, i) => ({
+    const targetCount = (chunks - 1) * 100 + 1;
+    const expectedChanges = [...Array(chunks - 1).fill(100), 1, 1];
+    const targets = Array.from({ length: targetCount }, (_, i) => ({
       targetType: "video", targetId: "video-" + i,
     }));
     const queue = { statements, expectedChanges, acceptedTargetCount: targets.length };
