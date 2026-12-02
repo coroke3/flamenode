@@ -245,6 +245,13 @@ export function projectStageQuestionUpdate<
  * stage-question form parser. Caller must combine this with event CAS, queue
  * statements and other question families in ONE mutateWithAudit invocation.
  * This helper is deliberately not a route or DB executor. */
+function hasSparseEntries(rows: readonly unknown[]): boolean {
+  for (let index = 0; index < rows.length; index += 1) {
+    if (!Object.hasOwn(rows, index)) return true;
+  }
+  return false;
+}
+
 export function buildStageQuestionD1MutationBatch(input: {
   db: ServerCoreDb;
   eventId: string;
@@ -270,6 +277,9 @@ export function buildStageQuestionD1MutationBatch(input: {
   // The caller must still SELECT by event, enforce the 18/20 read caps and
   // authenticate; this is a second defense against accidentally mixed rows.
   if (!input.eventId ||
+      hasSparseEntries(input.existing) ||
+      hasSparseEntries(input.next) ||
+      hasSparseEntries(input.deletedAnswers) ||
       input.existing.some(row => row.event_id !== input.eventId) ||
       input.next.some(row => row.event_id !== input.eventId) ||
       input.deletedAnswers.some(row => row.event_id !== input.eventId)) {
