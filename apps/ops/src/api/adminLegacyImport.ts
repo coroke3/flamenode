@@ -148,11 +148,16 @@ async function submit(
 ): Promise<OpsResult<{ httpStatus: number; body: unknown }>> {
   if (signal?.aborted) return { status: "unavailable" };
   try {
+    // Bind the submitted mode before the asynchronous transport boundary.
+    const mode = form.get("mode");
     const response = await fetchFn("/api/admin/import/legacy", {
       method: "POST",
       body: form,
       cache: "no-store",
       credentials: "same-origin",
+      // A 307/308 could replay private files or an apply credential.
+      // A redirected receipt is never evidence of a successful import step.
+      redirect: "error",
       signal,
       // No content-type: browser generates the FormData multipart boundary.
     });
@@ -160,12 +165,19 @@ async function submit(
       discardResponseBody(response);
       return { status: "unavailable" };
     }
-    const mode = form.get("mode");
-    const knownError = (mode === "apply" && (response.status === 409 || response.status === 503)) ||
-      (mode === "preview" && (response.status === 413 || response.status === 422));
-    if (response.status !== 200 && !knownError) {
+    const status = response.status;
+    // Injected ports may ignore redirect:error. Inspect status only once
+    // and do not consume a followed, opaque-manual or returned redirect.
+    if (signal?.aborted || response.redirected || response.type === "opaqueredirect" ||
+        (status >= 300 && status < 400) || signal?.aborted) {
       discardResponseBody(response);
-      switch (response.status) {
+      return { status: "unavailable" };
+    }
+    const knownError = (mode === "apply" && (status === 409 || status === 503)) ||
+      (mode === "preview" && (status === 413 || status === 422));
+    if (status !== 200 && !knownError) {
+      discardResponseBody(response);
+      switch (status) {
         case 401: return { status: "anonymous" };
         case 403: return { status: "forbidden" };
         case 404: return { status: "notFound" };
@@ -173,11 +185,11 @@ async function submit(
         default: return { status: "unavailable" };
       }
     }
-    const parsed: unknown = response.status === 200
+    const parsed: unknown = status === 200
       ? await response.json()
       : await readBoundedErrorJson(response, signal);
     if (signal?.aborted) return { status: "unavailable" };
-    return { status: "ok", data: { httpStatus: response.status, body: parsed } };
+    return { status: "ok", data: { httpStatus: status, body: parsed } };
   } catch {
     return { status: "unavailable" };
   }
@@ -270,11 +282,17 @@ export async function applyLegacyImportStep(
   nowSeconds: number = Math.floor(Date.now() / 1000),
   signal?: AbortSignal,
 ): Promise<LegacyImportApplyResponse> {
-  if (!validCredential(credential, nowSeconds)) return { status: "unavailable" };
+  // Do not validate one credential and compare a later, caller-mutated plan
+  // hash with the receipt. Read all three values once before the POST.
+  let submitted: LegacyPreviewCredential;
+  try {
+    submitted = { token: credential.token, planHash: credential.planHash, expiresAt: credential.expiresAt };
+  } catch { return { status: "unavailable" }; }
+  if (!validCredential(submitted, nowSeconds)) return { status: "unavailable" };
   const form = new FormData();
   form.set("mode", "apply");
-  form.set("preview_token", credential.token);
-  form.set("plan_hash", credential.planHash);
+  form.set("preview_token", submitted.token);
+  form.set("plan_hash", submitted.planHash);
   const result = await submit(fetchFn, form, signal);
   if (result.status !== "ok") return result;
   if (result.data.httpStatus === 200) {
@@ -284,7 +302,7 @@ export async function applyLegacyImportStep(
     // Terminal completion is no less authoritative than a continuation.
     const progress = recoveryProgressSchema.safeParse(checked.data.progress);
     const step = z.object({ complete: z.boolean() }).safeParse(checked.data.result);
-    if (checked.data.mode !== "apply" || checked.data.plan_hash !== credential.planHash ||
+    if (checked.data.mode !== "apply" || checked.data.plan_hash !== submitted.planHash ||
         checked.data.kind === "committed_progress_pending" || (checked.data.errors?.length ?? 0) !== 0 ||
         checked.data.expires_at === undefined || !Number.isSafeInteger(checked.data.expires_at) ||
         checked.data.expires_at <= nowSeconds || !progress.success || !step.success ||
@@ -295,7 +313,7 @@ export async function applyLegacyImportStep(
     return { status: "ok", data: checked.data };
   }
   const recovery = committedPendingSchema.safeParse(result.data.body);
-  if (!recovery.success || recovery.data.plan_hash !== credential.planHash) return { status: "unavailable" };
+  if (!recovery.success || recovery.data.plan_hash !== submitted.planHash) return { status: "unavailable" };
   // The view needs confirmed progress, never provider messages, credentials or raw result fields.
   return { status: "committedProgressPending", progress: recovery.data.progress };
 }

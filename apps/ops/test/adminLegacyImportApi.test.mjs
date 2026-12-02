@@ -49,6 +49,7 @@ test("MIG-0737 U02: preview POST multipart matches CURRENT, excludes old token",
   assert.equal(init.method, "POST");
   assert.equal(init.credentials, "same-origin");
   assert.equal(init.cache, "no-store");
+  assert.equal(init.redirect, "error");
   assert.equal(init.headers, undefined, "multipart boundary is set by browser");
   assert.equal(init.body.get("mode"), "preview");
   assert.equal(init.body.get("overwrite_existing"), "yes");
@@ -71,6 +72,7 @@ test("MIG-0737 U02: apply contains ONLY preview token + plan hash; no files/choi
   assert.deepEqual(out.data.progress, result.progress);
   assert.equal(call[0], "/api/admin/import/legacy");
   assert.equal(call[1].method, "POST");
+  assert.equal(call[1].redirect, "error");
   assert.deepEqual([...call[1].body.entries()], [
     ["mode", "apply"], ["preview_token", "opaque-token"], ["plan_hash", "opaque-plan-hash"],
   ]);
@@ -634,4 +636,82 @@ test("MIG-0737 U02: ignored and late-aborted response bodies are discarded witho
     Object.defineProperty(throwing.body, "cancel", { value() { throw new Error("cleanup failed"); } });
     assert.deepEqual(await invoke(throwing, new AbortController()), { status: "forbidden" });
   }
+});
+
+test("MIG-0737 U02: redirected import receipts never disclose credentials or claim committed progress", async () => {
+  for (const mode of ["preview", "apply"]) {
+    const invoke = fetchFn => mode === "preview"
+      ? previewLegacyImport(fetchFn, new FormData(), [file], [], undefined, now)
+      : applyLegacyImportStep(fetchFn, credential, now);
+    for (const receipt of [
+      ...[200, 401, 403, 404, 409, 413, 422, 501, 503].map(status => ({ status, redirected: true })),
+      ...[301, 302, 303, 304, 307, 308].map(status => ({ status })),
+      { status: 0, type: "opaqueredirect" }, { status: 200, type: "opaqueredirect" },
+    ]) {
+      let calls = 0, reads = 0, cancels = 0;
+      const out = await invoke(async (_, init) => {
+        calls++;
+        assert.equal(init.redirect, "error");
+        assert.equal(init.body.get("mode"), mode);
+        return { ...receipt, json: async () => { reads++; return mode === "preview" ? preview : result; },
+          body: { getReader() { reads++; throw Error("redirect body decoded"); },
+            cancel() { cancels++; return Promise.resolve(); } } };
+      });
+      assert.deepEqual(out, { status: "unavailable" });
+      assert.equal(calls, 1);
+      assert.equal(reads, 0);
+      assert.equal(cancels, 1);
+    }
+    let calls = 0;
+    assert.deepEqual(await invoke(async (_, init) => {
+      calls++;
+      assert.equal(init.redirect, "error");
+      throw Error("redirect refused");
+    }), { status: "unavailable" });
+    assert.equal(calls, 1, "a refused redirect must not retry");
+  }
+});
+
+test("MIG-0737 U02: response classification is fixed to submitted mode and first HTTP status", async () => {
+  let reads = 0;
+  const correct = await applyLegacyImportStep(async (_, init) => {
+    init.body.set("mode", "preview");
+    const response = json(409, committedPending);
+    Object.defineProperty(response, "status", { get() { reads++; return reads === 1 ? 409 : 200; } });
+    return response;
+  }, credential, now);
+  assert.deepEqual(correct, { status: "committedProgressPending", progress: committedPending.progress });
+  assert.equal(reads, 1);
+  const forged = await previewLegacyImport(async (_, init) => {
+    init.body.set("mode", "apply");
+    return json(409, committedPending);
+  }, new FormData(), [file], [], undefined, now);
+  assert.deepEqual(forged, { status: "unavailable" });
+});
+
+test("MIG-0737 U02: apply receipt identity stays bound to call-time token and plan", async () => {
+  for (const status of [200, 409, 503]) {
+    const body = status === 200 ? result : committedPending;
+    for (const wrongPlan of [false, true]) {
+      const mutable = { ...credential };
+      let calls = 0;
+      const out = await applyLegacyImportStep(async (_, init) => {
+        calls++;
+        assert.equal(init.body.get("preview_token"), credential.token);
+        assert.equal(init.body.get("plan_hash"), credential.planHash);
+        mutable.token = "different-token";
+        mutable.planHash = "different-plan";
+        return json(status, { ...body, plan_hash: wrongPlan ? mutable.planHash : credential.planHash });
+      }, mutable, now);
+      if (wrongPlan) assert.deepEqual(out, { status: "unavailable" });
+      else if (status === 200) assert.equal(out.status, "ok");
+      else assert.deepEqual(out, { status: "committedProgressPending", progress: committedPending.progress });
+      assert.equal(calls, 1);
+    }
+  }
+  let calls = 0;
+  const broken = { ...credential, get planHash() { throw Error("PRIVATE_PLAN"); } };
+  assert.deepEqual(await applyLegacyImportStep(async () => { calls++; return json(200, result); },
+    broken, now), { status: "unavailable" });
+  assert.equal(calls, 0);
 });
