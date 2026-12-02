@@ -36,8 +36,12 @@ export const adminSettingsRoutes = new Hono<AppEnv>();
 
 // ---- /announcements (app/(admin)/admin/announcements/page.tsx) ----
 adminSettingsRoutes.get("/announcements", async (c) => {
-  const audienceQ = c.req.query("audience");
-  const statusQ = c.req.query("status");
+  // CURRENT receives repeated searchParams as arrays, which never match
+  // the scalar filter vocabulary (even when every repeated value is equal).
+  const audienceValues = c.req.queries("audience");
+  const statusValues = c.req.queries("status");
+  const audienceQ = audienceValues?.length === 1 ? audienceValues[0] : undefined;
+  const statusQ = statusValues?.length === 1 ? statusValues[0] : undefined;
   const audience =
     audienceQ === "all" || audienceQ === "creators" || audienceQ === "admins" ? audienceQ : "any";
   const status = statusQ === "published" || statusQ === "draft" ? statusQ : "any";
@@ -78,7 +82,9 @@ adminSettingsRoutes.get("/announcements/:id", async (c) => {
 const RULE_LIST_COLUMNS = "id, version_label, status, severity, published_at, updated_at";
 
 adminSettingsRoutes.get("/rules", async (c) => {
-  const statusQ = c.req.query("status");
+  // Keep the same scalar-only filter contract as CURRENT announcements.
+  const statusValues = c.req.queries("status");
+  const statusQ = statusValues?.length === 1 ? statusValues[0] : undefined;
   const status =
     statusQ === "published" || statusQ === "draft" || statusQ === "archived" ? statusQ : "any";
 

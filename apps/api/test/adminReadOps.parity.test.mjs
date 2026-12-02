@@ -486,6 +486,36 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal((await get("/announcements")).body.items.length, 50);
   });
 
+  test("MIG-0626 settings list filters ignore repeated scalar keys like CURRENT", async () => {
+    const queries = [
+      "audience=all&audience=creators", "audience=admins&audience=admins",
+      "audience=creators&%61udience=admins", "audience=&audience=admins",
+      "audience=%20admins%20", "status=published&status=draft",
+      "status=published&status=published", "status=draft&%73tatus=draft",
+      "status=&status=published", "status=archived&status=published",
+      "status=%20published%20", "status=%70ublished",
+      "audience=admins&status=published&status=draft",
+      "audience=all&audience=creators&status=draft",
+      "audience=creators&audience=creators&status=draft&status=draft",
+      "unrelated=1&unrelated=2&audience=admins&status=published",
+      "audience=admins&status=archived", "status=archived",
+    ];
+    for (const query of queries) {
+      const params = new URLSearchParams(query);
+      const scalarOrArray = key => {
+        const values = params.getAll(key);
+        return values.length === 0 ? undefined : values.length === 1 ? values[0] : values;
+      };
+      const sp = { audience: scalarOrArray("audience"), status: scalarOrArray("status") };
+      const announcements = await get("/announcements?" + query);
+      assert.deepEqual(announcements.body, await refAnnouncements(sp), query);
+      assert.equal(announcements.stats.statements, 2, query);
+      const rules = await get("/rules?" + query);
+      assert.deepEqual(rules.body, await refRules(sp.status), query);
+      assert.equal(rules.stats.statements, 3, query);
+    }
+  });
+
   test("T02 announcement detail equals CURRENT; missing id -> 404", async () => {
     const r = await get("/announcements/ann-07");
     const row = (await refDb.select().from(S.announcements).where(eq(S.announcements.id, "ann-07")).limit(1))[0];
