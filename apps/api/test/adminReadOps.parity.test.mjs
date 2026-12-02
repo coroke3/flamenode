@@ -5430,6 +5430,72 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(Buffer.byteLength(JSON.stringify(response), "utf8") < 64 * 1024,
         "the reconstructed Workerd D1 list envelope stays below the 64 KiB HTTP ceiling");
 
+      // Exercise the same combined 48 KiB admission under Workerd D1 with a
+      // full 100-row selected prefix, not only the two-row happy-path fixture.
+      for (let i = 0; i < 100; i += 1) {
+        await addAudit(
+          "audit-stress-" + String(i).padStart(3, "0"),
+          T0 + 100 + i,
+          '{"v":0}',
+          '{"v":1}',
+          null,
+          "監査😀".repeat(60),
+        );
+      }
+      const stress = await db.prepare(sql).bind("target-雪", 100).all();
+      assert.equal(stress.success, true);
+      const stressRows = stress.results;
+      const stressHeader = stressRows[0];
+      assert.equal(stressHeader.kind, 0);
+      assert.equal(stressHeader.selected_count, 100);
+      assert.equal(stressHeader.metadata_truncated, 1,
+        "the full selected prefix is explicitly marked when metadata reaches its cumulative budget");
+      assert.ok(stressHeader.metadata_transfer_weight_total <= 16 * 1024);
+      assert.ok(stressHeader.diff_weight_total <= 16 * 1024);
+      assert.ok(stressHeader.operator_transfer_weight_total <= 16 * 1024);
+      assert.ok(stressHeader.transfer_weight_total <= 48 * 1024);
+      assert.ok(Buffer.byteLength(JSON.stringify(stressRows), "utf8") <= stressHeader.transfer_weight_total,
+        "the actual 100-row Workerd D1 result stays within the conservative combined reservation");
+      const stressAuditRows = stressRows.filter(row => row.kind === 1);
+      assert.ok(stressAuditRows.length > 0);
+      assert.ok(stressAuditRows.length < 100,
+        "metadata admission returns a bounded prefix rather than transferring all selected rows");
+      assert.equal(
+        decodeStagedAuditOperatorTextHex(stressAuditRows[0].id_hex),
+        "audit-stress-099",
+        "the bounded Workerd prefix remains newest-first",
+      );
+      const stressOperatorRows = stressRows.filter(row => row.kind === 2);
+      assert.equal(stressOperatorRows.length, 1);
+      const stressResponse = {
+        limit: 100,
+        truncated: Boolean(stressHeader.metadata_truncated),
+        rows: stressAuditRows.map(row => ({
+          id: decodeStagedAuditOperatorTextHex(row.id_hex),
+          actor_user_id: decodeStagedAuditOperatorTextHex(row.actor_user_id_hex),
+          actorSnapshotReceipt: decodeStagedAuditSnapshotReceipt(row),
+          reason: row.reason,
+          context: row.context,
+          diffSummary: summarizeStagedAuditListDiffHex(row),
+        })),
+        operators: stressOperatorRows.map(row => {
+          const decoded = decodeStagedAuditOperatorFields({
+            state: row.operator_state,
+            name_hex: row.operator_name_hex,
+            active_x_user_id_hex: row.operator_active_x_user_id_hex,
+            x_name_hex: row.operator_x_name_hex,
+          });
+          return {
+            id: decodeStagedAuditOperatorTextHex(row.operator_id_hex),
+            name: decoded.name,
+            active_x_user_id: decoded.active_x_user_id,
+            x_name: decoded.x_name,
+          };
+        }),
+      };
+      assert.ok(Buffer.byteLength(JSON.stringify(stressResponse), "utf8") < 64 * 1024,
+        "the reconstructed 100-row Workerd D1 DTO envelope remains below 64 KiB");
+
       const oversizedId = "x".repeat(5000);
       await insertAudit.bind(
         oversizedId, "videos", "oversized-target", "UPDATE", actorId, null,
