@@ -347,7 +347,10 @@ if (runUnderRootTsx(import.meta.url)) {
       // The next 4-byte scalar cannot fit in the final byte of a chunk.
       "a".repeat(65533) + "😀\ufeff\t\"\\",
       // A surrogate pair crosses the JSON fragment\u2019s 8192-unit boundary.
+      // CURRENT trims a terminal BOM when extracting the chapter owner.
       "a".repeat(8191) + "😀" + "中".repeat(20000) + "\ufeff",
+      // The same boundary with an internal BOM must retain both chapters.
+      "a".repeat(8191) + "😀" + "中".repeat(20000) + "\ufeffz",
     ];
     for (const id of ids) {
       sqlite.exec("SAVEPOINT member_id_bound");
@@ -371,7 +374,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.ok(expectedBytes >= 64 * 1024, "fixture reaches the D1 bind boundary");
         const d1 = createD1(sqlite);
         const prepare = d1.prepare;
-        let firstRows;
+        let firstRows, finalRows;
         const finalBinds = [];
         const finalSqls = [];
         d1.prepare = sql => {
@@ -385,6 +388,7 @@ if (runUnderRootTsx(import.meta.url)) {
             return { ...bound, async all() {
               const result = await bound.all();
               if (sql.includes("chosenIds AS MATERIALIZED")) firstRows = result.results;
+              if (sql.includes("FROM video_chapters c")) finalRows = result.results;
               return result;
             }};
           }};
@@ -446,10 +450,32 @@ if (runUnderRootTsx(import.meta.url)) {
         const parsed = AdminVideoMembersResponseSchema.parse(res.body);
         assert.equal(parsed.initialMembers.length, 1);
         assert.equal(parsed.initialMembers[0].comment, "final only");
-        assert.deepEqual(parsed.initialMembers[0].chapters, [
+        // Compare the actual CURRENT SQL prefix selection separately from
+        // the shared chapter owner decoder. The latter trims terminal BOM.
+        const currentRows = sqlite.prepare(`
+          SELECT id, chapter_time, chapter_label, note FROM video_chapters
+          WHERE video_id = ? AND EXISTS (
+            SELECT 1 FROM json_each(?) AS member_ids
+            WHERE instr(video_chapters.id, CAST(member_ids.value AS TEXT) || ':legacy:') = 1
+               OR instr(video_chapters.id, CAST(member_ids.value AS TEXT) || ':member:') = 1
+          ) ORDER BY chapter_time, id
+        `).all(videoId, expectedJson);
+        assert.equal(currentRows.length, 2, "CURRENT selects both raw managed chapters");
+        assert.deepEqual(finalRows.filter(row => row.k === 2).map(row => row.id),
+          currentRows.map(row => row.id), "chunked SQL must not lose either raw chapter");
+        const currentChapters = currentRows
+          .filter(row => extractVideoMemberIdFromChapterId(row.id) === id)
+          .map(row => ({
+            time: formatMemberChapterTime(row.chapter_time),
+            label: row.chapter_label,
+            note: row.note ?? "",
+          }));
+        assert.deepEqual(currentChapters, id.endsWith("\ufeff") ? [] : [
           { time: "1:03", label: "Large ID member chapter", note: "member marker" },
           { time: "1:04", label: "Large ID legacy chapter", note: "legacy marker" },
-        ]);
+        ], "explicit CURRENT terminal-BOM negative and internal-BOM positive controls");
+        assert.deepEqual(parsed.initialMembers[0].chapters, currentChapters,
+          "preserve CURRENT decoded chapter ownership, including legacy trimming");
       } finally {
         sqlite.exec("ROLLBACK TO member_id_bound; RELEASE member_id_bound");
       }
