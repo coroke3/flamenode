@@ -338,7 +338,7 @@ test("Queue plan uses the canonical wake kind per worker", () => {
 // U02 named per-job fixtures
 // ---------------------------------------------------------------------------------------------
 import {
-  JOBS, RESET_TABLES, SYNTHETIC_RESPONDER, backgroundVerdict, gen, jobById, validateJobSample,
+  RESET_TABLES, SYNTHETIC_RESPONDER, backgroundVerdict, gen, jobById, validateJobSample,
 } from "./benchmark-background-cpu.mjs";
 
 const MEASURED = JOBS.filter(j => !j.golden);
