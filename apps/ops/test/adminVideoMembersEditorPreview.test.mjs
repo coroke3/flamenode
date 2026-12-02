@@ -263,6 +263,48 @@ test("MIG-0730 U02cz: unmounted editor uses only the bounded participant snapsho
   assert.equal(traversed, 0);
 });
 
+test("MIG-0730 U02: editor uses the same stable bounded participant receipt as GET and read view", () => {
+  const render = initialMembers => html({
+    videoId: "v1", data: snapshot("v1", initialMembers),
+    searchXUsers, applyPermissionBatch, save,
+  });
+  for (const length of [NaN, Infinity, -Infinity, -1, 0.5, 1.5, 101, Number.MAX_SAFE_INTEGER]) {
+    let indexed = 0;
+    const rows = new Proxy([member(0, { name: "PRIVATE_LENGTH" })], {
+      get(target, key, receiver) {
+        if (key === "length") return length;
+        if (key === "0") indexed++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const markup = render(rows);
+    assert.equal(indexed, 0, "invalid length must reject before accessing members");
+    assert.match(markup, /参加者データを表示できません/);
+    assert.doesNotMatch(markup, /PRIVATE_LENGTH|members_json|参加者設定を保存|公開ページ/);
+  }
+  let lengthReads = 0;
+  const changing = new Proxy([member(0, { name: "PRIVATE_CHANGED" })], {
+    get(target, key, receiver) {
+      if (key === "length") return ++lengthReads === 1 ? 1 : 2;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const rejected = render(changing);
+  assert.equal(lengthReads, 2);
+  assert.match(rejected, /参加者データを表示できません/);
+  assert.doesNotMatch(rejected, /PRIVATE_CHANGED|members_json|参加者設定を保存|公開ページ/);
+
+  const stable = [member(0)];
+  Object.defineProperty(stable, Symbol.iterator, {
+    value() { throw new Error("injected iterator must not run"); },
+  });
+  const accepted = render(stable);
+  assert.match(accepted, /Member 0/);
+  assert.match(accepted, /参加者設定を保存/);
+  assert.doesNotMatch(accepted, /参加者データを表示できません/);
+  assert.match(render([]), /参加者設定を保存/);
+});
+
 test("MIG-0730 U02da: truthy non-function write/search ports cannot enable the unmounted editor", () => {
   const valid = { ...dataProps, searchXUsers, applyPermissionBatch, save };
   const active = html(valid);

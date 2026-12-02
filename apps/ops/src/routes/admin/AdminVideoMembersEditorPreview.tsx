@@ -3,7 +3,7 @@
 import * as React from "react";
 import { VideoMembersField } from "@flamenode/ui";
 import type { AdminVideoMembersResponse } from "@flamenode/contracts";
-import { AdminVideoMembersResponseSchema } from "@flamenode/contracts";
+import { parseAdminVideoMembersReceipt } from "../../api/adminVideoMembers.js";
 import { MAX_VIDEO_MEMBERS, MAX_COLLABORATOR_PERMISSION_BATCH } from "@flamenode/domain/video/atomicLimits";
 import { normalizeXId, isCanonicalXId } from "@flamenode/domain/xid";
 import { AdminVideoMembersForm, type AdminVideoMembersSave } from "./AdminVideoMembersForm.js";
@@ -281,35 +281,11 @@ export function AdminVideoMembersEditorPreview({
   }
   try { encodeURIComponent(videoId); }
   catch { return <p role="alert">参加者データを表示できません。</p>; }
-  // Limit the array BEFORE schema traversal. A forged snapshot with 101+ rows
-  // must not cause even one member getter / nested chapter to be inspected.
-  // This preview is callable directly: malicious legacy getters/proxies can
-  // throw during the initialMembers access or Zod traversal. Reject them
-  // without crashing the entire editor or exposing a hidden member row.
-  let parsed: ReturnType<typeof AdminVideoMembersResponseSchema.safeParse>;
-  try {
-    const rawMembers: unknown =
-      data && typeof data === "object" && !Array.isArray(data)
-        ? (data as { initialMembers?: unknown }).initialMembers
-        : undefined;
-    if (!Array.isArray(rawMembers) || rawMembers.length > MAX_VIDEO_MEMBERS) {
-      return <p role="alert">参加者データを表示できません。</p>;
-    }
-    // Do not let an injected getter replace the bounded public list while
-    // Zod traverses it. Both checks must operate on one member snapshot.
-    parsed = AdminVideoMembersResponseSchema.safeParse({
-      video: (data as { video?: unknown }).video,
-      initialMembers: rawMembers,
-    });
-  } catch {
-    return <p role="alert">参加者データを表示できません。</p>;
-  }
-  if (!parsed.success || parsed.data.video.id !== videoId ||
-      parsed.data.initialMembers.some(member => member.is_public_member !== 1)) {
-    return <p role="alert">参加者データを表示できません。</p>;
-  }
-
-  const valid = parsed.data;
+  // Use the same bounded snapshot admission as the GET and read-only view.
+  // No editor, links or write-capable form can consume a changing member
+  // count, an oversized collection or a non-public participant receipt.
+  const valid = parseAdminVideoMembersReceipt(data, videoId);
+  if (!valid) return <p role="alert">参加者データを表示できません。</p>;
   // Reset the member field and collaboration checkbox for a fresh authorized
   // membership snapshot. Changes to title/YouTube metadata alone should not
   // throw away local in-progress edits. Use only validated edit-relevant data,
