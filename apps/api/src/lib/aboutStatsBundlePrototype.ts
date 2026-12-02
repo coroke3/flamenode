@@ -31,6 +31,10 @@ export type ResolvedAboutStatsBundle = {
 };
 
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
+const DESCRIPTOR_KEYS = [
+  "activationEpoch", "contentId", "key", "maxBytes", "payloadBytes", "payloadJson",
+  "payloadSha256", "releaseId", "schemaVersion", "sourceGeneration", "visibility",
+] as const;
 const SUCCESS_HEADERS = {
   "Cache-Control": "public, max-age=300, stale-while-revalidate=1800",
   "X-Content-Type-Options": "nosniff",
@@ -75,6 +79,8 @@ export async function resolveAboutStatsBundlePrototype(
 ): Promise<ResolvedAboutStatsBundle | null> {
   try {
     if (!isRecord(descriptor)) return null;
+    const keys = Object.keys(descriptor);
+    if (keys.length !== DESCRIPTOR_KEYS.length || !DESCRIPTOR_KEYS.every(key => keys.includes(key))) return null;
     if (!Number.isSafeInteger(expectedActivationEpoch) || typeof expectedActivationEpoch !== "number"
       || expectedActivationEpoch <= 0) return null;
     if (descriptor.key !== ABOUT_STATS_BUNDLE_KEY
@@ -82,8 +88,8 @@ export async function resolveAboutStatsBundlePrototype(
       || descriptor.schemaVersion !== ABOUT_STATS_BUNDLE_SCHEMA_VERSION
       || descriptor.maxBytes !== ABOUT_STATS_BUNDLE_MAX_BYTES
       || typeof descriptor.sourceGeneration !== "string"
-      || descriptor.sourceGeneration.trim().length === 0
       || descriptor.sourceGeneration.length > 128
+      || descriptor.sourceGeneration.trim().length === 0
       || descriptor.activationEpoch !== expectedActivationEpoch
       || !Number.isSafeInteger(descriptor.activationEpoch)
       || typeof descriptor.releaseId !== "string"
@@ -94,9 +100,13 @@ export async function resolveAboutStatsBundlePrototype(
       || descriptor.contentId !== descriptor.payloadSha256
       || descriptor.releaseId !== `${expectedActivationEpoch}.${descriptor.contentId}`
       || typeof descriptor.payloadJson !== "string"
+      // UTF-8 bytes cannot be fewer than UTF-16 code units. Reject this cheap
+      // lower bound before allocating an encoded buffer or serializing metadata.
+      || descriptor.payloadJson.length > ABOUT_STATS_BUNDLE_MAX_BYTES
       || !Number.isSafeInteger(descriptor.payloadBytes)
       || typeof descriptor.payloadBytes !== "number"
-      || descriptor.payloadBytes < 0) return null;
+      || descriptor.payloadBytes < 0
+      || descriptor.payloadBytes > ABOUT_STATS_BUNDLE_MAX_BYTES) return null;
 
     const parsedOrigin = new URL(origin);
     if ((parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:")
@@ -105,10 +115,10 @@ export async function resolveAboutStatsBundlePrototype(
 
     const encoder = new TextEncoder();
     const payloadBytes = encoder.encode(descriptor.payloadJson);
-    const descriptorBytes = encoder.encode(JSON.stringify(descriptor));
     if (payloadBytes.byteLength !== descriptor.payloadBytes
-      || payloadBytes.byteLength > ABOUT_STATS_BUNDLE_MAX_BYTES
-      || descriptorBytes.byteLength > ABOUT_STATS_BUNDLE_MAX_BYTES) return null;
+      || payloadBytes.byteLength > ABOUT_STATS_BUNDLE_MAX_BYTES) return null;
+    const descriptorBytes = encoder.encode(JSON.stringify(descriptor));
+    if (descriptorBytes.byteLength > ABOUT_STATS_BUNDLE_MAX_BYTES) return null;
 
     const digest = await sha256Hex(payloadBytes);
     if (digest !== descriptor.payloadSha256 || digest !== descriptor.contentId) return null;

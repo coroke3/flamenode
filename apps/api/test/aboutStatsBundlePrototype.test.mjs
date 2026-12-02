@@ -106,6 +106,73 @@ test("U02b prototype verifies digest, byte count, canonical JSON, descriptor sch
   assert.equal(await resolveAboutStatsBundlePrototype(good, 7, "javascript:alert(1)"), null);
 });
 
+
+async function observePrototypeEncoding(candidate) {
+  const original = TextEncoder.prototype.encode;
+  const sizes = [];
+  TextEncoder.prototype.encode = function (value) {
+    sizes.push(value.length);
+    return original.call(this, value);
+  };
+  try {
+    return { resolved: await resolveAboutStatsBundlePrototype(candidate, 7, ORIGIN), sizes };
+  } finally {
+    TextEncoder.prototype.encode = original;
+  }
+}
+
+test("U02b runtime preflight preserves generated descriptors at maximum valid count and generation bounds", async () => {
+  const counts = { publicVideos: Number.MAX_SAFE_INTEGER, creators: 0, events: Number.MAX_SAFE_INTEGER };
+  const result = await resolveAboutStatsBundlePrototype(descriptor(counts, 7, "\u96ea".repeat(128)), 7, ORIGIN);
+  assert.deepEqual(result?.stats, counts);
+});
+
+test("U02b runtime preflight rejects unknown, inherited and comma-lookalike fields before encoding", async () => {
+  const good = descriptor();
+  const { visibility, ...rest } = good;
+  const { activationEpoch, contentId, ...other } = good;
+  for (const candidate of [
+    { ...good, extra: "x" },
+    Object.assign(Object.create({ visibility }), rest),
+    Object.assign(Object.create({ activationEpoch, contentId }), other, { "activationEpoch,contentId": true }),
+  ]) {
+    const { resolved, sizes } = await observePrototypeEncoding(candidate);
+    assert.equal(resolved, null);
+    assert.deepEqual(sizes, []);
+  }
+  const { response, cacheKey } = await createAboutStatsBundlePrototypeResponse({ ...good, extra: true }, 7, ORIGIN);
+  assert.equal(cacheKey, null);
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  assert.deepEqual(await response.json(), { stats: null });
+});
+
+test("U02b runtime preflight rejects oversized strings and byte declarations before encoding", async () => {
+  const good = descriptor();
+  for (const candidate of [
+    { ...good, sourceGeneration: "x".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES + 1) },
+    { ...good, payloadJson: "x".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES + 1) },
+    { ...good, payloadBytes: ABOUT_STATS_BUNDLE_MAX_BYTES + 1 },
+  ]) {
+    const { resolved, sizes } = await observePrototypeEncoding(candidate);
+    assert.equal(resolved, null);
+    assert.deepEqual(sizes, []);
+  }
+});
+
+test("U02b runtime preflight stops before descriptor serialization on actual UTF-8 overflow or wrong byte count", async () => {
+  const good = descriptor();
+  const long = "\u96ea".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES / 2);
+  for (const candidate of [
+    { ...good, payloadJson: long, payloadBytes: ABOUT_STATS_BUNDLE_MAX_BYTES },
+    { ...good, payloadBytes: good.payloadBytes + 1 },
+  ]) {
+    const { resolved, sizes } = await observePrototypeEncoding(candidate);
+    assert.equal(resolved, null);
+    assert.deepEqual(sizes, [candidate.payloadJson.length]);
+  }
+});
+
 test("U02b prototype rejects malformed, missing, fractional and negative count payloads", async () => {
   for (const payload of [
     null,
