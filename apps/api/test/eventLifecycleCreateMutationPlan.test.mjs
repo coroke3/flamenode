@@ -2382,7 +2382,7 @@ test("MIG-0652 U03t SQLite: cap-sized full before-image deletes fit D1 bind ceil
   const { assertAtomicAuditMutationBindLimits } =
     await import("@flamenode/server-core/audit/mutate");
   for (const scenario of ["unchanged", "last answer same-second edit",
-    "last question same-second edit", "late answer", "unpaired surrogate snapshot"]) {
+    "last question same-second edit", "late answer", "unpaired surrogate snapshot", "embedded NUL drift"]) {
     const f = createAtomicCreateHarness();
     try {
       seedCreateActor(f.sqlite);
@@ -2398,7 +2398,7 @@ test("MIG-0652 U03t SQLite: cap-sized full before-image deletes fit D1 bind ceil
       const deletedAnswers = Array.from({ length: 20 }, (_, i) => ({
         video_id: "stage_cap_v" + i, event_id: event.id,
         question_id: existing[i % existing.length].id,
-        answer_text: "Answer " + i + (i === 19 ? String.fromCodePoint(0x1f600) : ""), answer_json: "[]",
+        answer_text: "Answer " + i + (i === 19 ? String.fromCodePoint(0x1f600) + String.fromCharCode(0) + "tail" : ""), answer_json: "[]",
         created_at: now - 100, updated_at: now - 10,
       }));
       for (const row of existing) insert(f.sqlite, "event_custom_questions", row);
@@ -2422,6 +2422,9 @@ test("MIG-0652 U03t SQLite: cap-sized full before-image deletes fit D1 bind ceil
       } else if (scenario === "last question same-second edit") {
         f.sqlite.prepare("UPDATE event_custom_questions SET label = ? WHERE id = ?")
           .run("Changed", existing[17].id);
+      } else if (scenario === "embedded NUL drift") {
+        f.sqlite.prepare("UPDATE video_custom_answers SET answer_text = ? WHERE video_id = ?")
+          .run("Answer 19 changed", deletedAnswers[19].video_id);
       } else if (scenario === "late answer") {
         insert(f.sqlite, "video_custom_answers", {
           ...deletedAnswers[0], video_id: "stage_cap_late", question_id: existing[17].id,
