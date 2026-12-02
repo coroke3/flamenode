@@ -72,10 +72,18 @@ function main() {
     if (!Array.isArray(rows) || rows.length !== 1) {
       throw new Error("Unexpected aggregate row count.");
     }
-    const raw = rows[0]?.unsafe_selected_legacy_ids;
+    // The reviewed SQL projects exactly one named COUNT(*) column. A row
+    // with extra/missing fields is not that aggregate, even if it contains 0.
+    const row = rows[0];
+    if (typeof row !== "object" || row === null || Array.isArray(row) ||
+        Object.keys(row).length !== 1 || !Object.hasOwn(row, "unsafe_selected_legacy_ids")) {
+      throw new Error("Unexpected aggregate row shape.");
+    }
+    const raw = row.unsafe_selected_legacy_ids;
     // Number(null), Number(false), Number([]) and Number("  ") all yield 0.
     // These are NOT valid D1 COUNT(*) results and must never release cutover.
-    const decimalText = typeof raw === "string" && /^(0|[1-9][0-9]*)$/.test(raw);
+    const decimalText = typeof raw === "string" && raw.length <= 16 &&
+      /^(0|[1-9][0-9]*)$/.test(raw);
     const integerNumber = typeof raw === "number" && Number.isSafeInteger(raw);
     const value = decimalText || integerNumber ? Number(raw) : NaN;
     if (!Number.isSafeInteger(value) || value < 0) {

@@ -219,6 +219,22 @@ test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and a
     const aggregate = (n) => ({ unsafe_selected_legacy_ids: n });
     const receipt = (n, extra = {}) => ({ success: true, results: [aggregate(n)], ...extra });
     const invalidReceipts = [
+      [{ success: true, results: [] }],
+      [{ success: true, results: [null] }],
+      [{ success: true, results: [[]] }],
+      [{ success: true, results: [0] }],
+      [{ success: true, results: [{}] }],
+      [{ success: true, results: [{ unsafe_selected_legacy_ids: 0, unexpected: "PRIVATE_PROVIDER_DETAIL" }] }],
+      [{ success: true, results: [{ unsafe_selected_legacy_ids: "0", "Total queries executed": 1 }] }],
+      [{ success: true, results: [{ unsafe_selected_legacy_ids: 3, unexpected: null }] }],
+      [{ success: true, results: [aggregate(0), aggregate(0)] }],
+      [receipt("0".repeat(17))],
+      [receipt("9".repeat(17))],
+      [receipt("9007199254740992")],
+      [receipt(9007199254740992)],
+      [receipt(false)], [receipt(null)], [receipt([])], [receipt({})],
+      [receipt(" 0")], [receipt("0 ")], [receipt("00")], [receipt("1e0")],
+      [receipt(-1)], [receipt(0.5)],
       [receipt(0, { success: false })],
       [{ results: [aggregate(0)] }],
       [receipt(0, { success: "true" })],
@@ -244,7 +260,8 @@ test("SEC-726 explicit remote read-only path uses argument-vector Wrangler and a
     }
     for (const [response, expected] of [
       [[receipt(0)], 0], [[receipt("0")], 0], [[receipt(3)], 1],
-      [[receipt("7")], 1], [[receipt(0, { errors: [] })], 0],
+      [[receipt("7")], 1], [[receipt(Number.MAX_SAFE_INTEGER)], 1],
+      [[receipt(String(Number.MAX_SAFE_INTEGER))], 1], [[receipt(0, { errors: [] })], 0],
       [[receipt(0, { error: null })], 0],
     ]) {
       const result = spawnSync(process.execPath, [fixtureScript, "--remote"], {
