@@ -1788,6 +1788,24 @@ if (runUnderRootTsx(import.meta.url)) {
       const sql = buildStagedAuditListComposedSql(" WHERE target_id = ?");
       assert.equal((sql.match(/\?/g) ?? []).length, 2,
         "only the target filter and selected-row limit are bound; operator IDs are derived inside SQL");
+      // The lazy fixed SQL template must never retain another request's
+      // WHERE. Every combination preserves the exact unfiltered shape,
+      // bind count, and the shared selected CTE's single request filter.
+      const unfiltered = buildStagedAuditListComposedSql("");
+      const filterAnchor = "  FROM audit_logs ORDER BY created_at DESC LIMIT ?";
+      assert.equal(unfiltered.split(filterAnchor).length, 2);
+      const filterIndex = unfiltered.indexOf(filterAnchor) + "  FROM audit_logs".length;
+      const predicates = ["table_name = ?", "operation = ?", "actor_user_id = ?",
+        "target_id = ?", "restore_status = ?", "created_at >= ?", "created_at <= ?"];
+      for (let mask = 127; mask >= 0; mask--) {
+        const parts = predicates.filter((_, index) => (mask & (1 << index)) !== 0);
+        const where = parts.length ? " WHERE " + parts.join(" AND ") : "";
+        const filtered = buildStagedAuditListComposedSql(where);
+        assert.equal(filtered, unfiltered.slice(0, filterIndex) + where + unfiltered.slice(filterIndex));
+        assert.equal((filtered.match(/\?/g) ?? []).length, parts.length + 1);
+        assert.equal(buildStagedAuditListComposedSql(" WHERE target_id = ?"), sql);
+      }
+      assert.equal(buildStagedAuditListComposedSql(""), unfiltered);
       assert.equal((sql.match(/\bWITH\b/gi) ?? []).length, 1,
         "all staged projections are flattened into one top-level WITH clause");
       assert.match(sql, /SELECT hex\(CAST\(a\.id AS BLOB\)\) AS id_hex,/,

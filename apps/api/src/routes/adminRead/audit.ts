@@ -1133,7 +1133,7 @@ function renderStagedSqlCte(cte: StagedSqlCte): string {
  * conservative allocations are 16 KiB metadata + 16 KiB diff + 16 KiB operator.
  * This is a local/adaptor budget, not actual Cloudflare D1 wire or Workerd proof.
  */
-export function buildStagedAuditListComposedSql(where: string): string {
+function buildStagedAuditListComposedSqlTemplate(): { beforeWhere: string; afterWhere: string } {
   const replaceOnce = (source: string, before: string, after: string, label: string): string => {
     const index = source.indexOf(before);
     if (index < 0 || source.indexOf(before, index + before.length) >= 0) {
@@ -1440,14 +1440,12 @@ export function buildStagedAuditListComposedSql(where: string): string {
     "o.x_name_hex AS operator_x_name_hex",
   ];
 
-  const selected = [
-    "selected AS MATERIALIZED (",
+  const beforeWhere = [
+    "WITH selected AS MATERIALIZED (",
     "  SELECT rowid AS rid, row_number() OVER (ORDER BY created_at DESC) AS seq",
-    "  FROM audit_logs" + where + " ORDER BY created_at DESC LIMIT ?",
-    ")",
+    "  FROM audit_logs",
   ].join("\n");
   const allCtes = [
-    selected,
     ...metadata.ctes.map(renderStagedSqlCte),
     renderStagedSqlCte({ name: "metadata", body: metadata.select }),
     ...diff.ctes.map(renderStagedSqlCte),
@@ -1478,7 +1476,19 @@ export function buildStagedAuditListComposedSql(where: string): string {
     "FROM operator_rows o WHERE o.kind = 1",
     "ORDER BY kind, seq",
   ].join("\n");
-  return "WITH " + allCtes.join(",\n") + "\n" + selects;
+  return {
+    beforeWhere,
+    afterWhere: " ORDER BY created_at DESC LIMIT ?\n),\n" + allCtes.join(",\n") + "\n" + selects,
+  };
+}
+
+// Lazily build the fixed SQL shape once per isolate. No filter values or
+// request-specific statements are retained. The first call still pays the
+// composition cost; subsequent calls only insert the caller's fixed WHERE.
+let stagedAuditComposedSqlTemplate: { beforeWhere: string; afterWhere: string } | undefined;
+export function buildStagedAuditListComposedSql(where: string): string {
+  const template = stagedAuditComposedSqlTemplate ??= buildStagedAuditListComposedSqlTemplate();
+  return template.beforeWhere + where + template.afterWhere;
 }
 
 // Staged lossless actor-snapshot byte reader for #954 coordination.
