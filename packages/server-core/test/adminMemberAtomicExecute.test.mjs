@@ -214,6 +214,52 @@ test("MIG-0650 U03bf rejects spliced or unaccounted-for Queue mutations", () => 
   }
 });
 
+test("MIG-0650 SA-085 rejects Queue-only plans before audit, D1 or wake", async () => {
+  let dbTouches = 0, wakes = 0;
+  const neverDb = new Proxy({}, {
+    get() { dbTouches++; throw new Error("Queue-only plan touched D1"); },
+  });
+  const loadWake = async () => { wakes++; throw new Error("unexpected wake"); };
+  // Include the canonical Queue shape: one or more UPSERT chunks and
+  // a final public-build generation UPDATE. The synthetic statements
+  // represent that suffix without executing any of its DML.
+  for (const chunks of [1, 2, 3]) {
+    const statements = Array.from({ length: chunks + 1 }, (_, i) => ({ queueIndex: i }));
+    const expectedChanges = [...Array(chunks).fill(1), 1];
+    const targets = Array.from({ length: chunks }, (_, i) => ({
+      targetType: "video", targetId: "video-" + i,
+    }));
+    const queue = { statements, expectedChanges, acceptedTargetCount: targets.length };
+    const plan = { statements: [...statements], expectedChanges: [...expectedChanges], audits: [audit] };
+    const input = fixture({
+      assembly: { plan, queue, targets, noOp: false, budget: inspectVideoAtomicWritePlanBudget(plan) },
+    });
+    assert.throws(() => prepareAdminMemberAtomicExecution(input), {
+      name: "RangeError", message: "video_admin_member_atomic_execution_invalid",
+    });
+    await assert.rejects(() => executeAdminMemberAtomicCandidate(neverDb, input, loadWake), {
+      name: "RangeError", message: "video_admin_member_atomic_execution_invalid",
+    });
+    // A genuine member/metadata statement preceding that same exact
+    // Queue suffix keeps the plan and its actual query accounting intact.
+    const validPlan = {
+      statements: [mutation, ...statements],
+      expectedChanges: [null, ...expectedChanges], audits: [audit],
+    };
+    const valid = fixture({
+      assembly: { plan: validPlan, queue, targets, noOp: false,
+        budget: inspectVideoAtomicWritePlanBudget(validPlan) },
+    });
+    const atomic = prepareAdminMemberAtomicExecution(valid);
+    assert.deepEqual(atomic.mutationStatements, validPlan.statements);
+    assert.deepEqual(atomic.expectedMutationChanges, validPlan.expectedChanges);
+    assert.equal(atomic.staticRebuildWakeSource, "admin");
+  }
+  assert.equal(dbTouches, 0);
+  assert.equal(wakes, 0);
+  assert.equal(prepareAdminMemberAtomicExecution(noOp()), null);
+});
+
 test("MIG-0650 U03cf rejects sparse execution vectors before any D1 batch", async () => {
   const baseline = fixture();
   const holes = n => new Array(n);

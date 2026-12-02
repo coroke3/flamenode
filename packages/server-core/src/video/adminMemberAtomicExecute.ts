@@ -129,6 +129,10 @@ export function prepareAdminMemberAtomicExecution(
       audit.actor_user_id !== actorUserId ||
       audit.target_id !== videoId
     ) ||
+    // The canonical assembler creates a nonempty member/metadata plan
+    // BEFORE appending Queue statements. A Queue-only suffix is not a save:
+    // it must not produce strict member audit evidence or a Queue wake.
+    queue.statements.length >= plan.statements.length ||
     // The queue batch must remain the final segment of the SAME write plan.
     queue.statements.some((statement, i) =>
       plan.statements[plan.statements.length - queue.statements.length + i] !== statement ||
