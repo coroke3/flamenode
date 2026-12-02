@@ -478,14 +478,15 @@ test("U01 CAS blank or malformed ETag options cannot silently overwrite an R2 fe
   let puts = 0;
   const current = host({ BUCKET: {
     get: async () => ({
-      etag: "", // malformed/nonstandard R2 object: fail closed at CAS boundary
+      etag: "", // malformed/nonstandard R2 object: fail closed at read boundary
       size: Buffer.byteLength(encoded),
       text: async () => encoded,
     }),
     put: async () => { puts++; return { etag: "overwrote-existing-block" }; },
   } });
-  const loaded = await current.manifest.read();
-  assert.equal(loaded.etag, "", "provider may supply an empty ETag for an existing object");
+  await assert.rejects(current.manifest.read(),
+    { message: "public_visibility_manifest_precondition_failed" },
+    "an existing object with a blank ETag is not a missing manifest");
   for (const bad of ["", " \t ", 0, false, [], {}]) {
     await assert.rejects(
       current.manifest.write(manifest, { ifMatchEtag: bad }),
@@ -538,6 +539,79 @@ test("U01 CAS blank or malformed ETag options cannot silently overwrite an R2 fe
         : condition?.etagMatches === initial),
       "only the original valid conditional PUT can reach R2");
     }
+  }
+});
+
+
+test("U01 CAS read port rejects malformed existing-object receipts before body consumption", async () => {
+  const manifest = { schema_version: 1, revision: 2, generated_at: 1, entities: [] };
+  const encoded = JSON.stringify(manifest);
+  const secret = "SYNTHETIC_R2_GET_PRIVATE_0662";
+  for (const mode of ["direct", "create", "update"]) {
+    for (const invalid of [undefined, "", " \t ", null, 0, false, 1, true, [], {}]) {
+      let gets = 0, texts = 0, cancels = 0, puts = 0, mutations = 0;
+      const object = {
+        etag: invalid, size: Buffer.byteLength(encoded),
+        text: async () => { texts++; return encoded; },
+        body: { cancel: async () => { cancels++; } },
+      };
+      const current = host({ BUCKET: {
+        get: async () => { gets++; return object; },
+        put: async () => { puts++; return null; },
+      } });
+      const action = mode === "direct" ? () => current.manifest.read()
+        : () => current.manifest.write(manifest, {
+          ifMatchEtag: mode === "create" ? null : "stale",
+          mutateOnConflict: latest => { mutations++; return latest; },
+        });
+      await assert.rejects(action, { message: "public_visibility_manifest_precondition_failed" });
+      assert.equal(gets, mode === "direct" ? 1 : 3);
+      assert.equal(cancels, gets);
+      assert.equal(texts, 0);
+      assert.equal(puts, mode === "direct" ? 0 : 3);
+      assert.equal(mutations, 0, "invalid metadata never reaches the conflict mutator");
+    }
+  }
+  for (const invalid of [undefined, false, 0, "", [], true, 1, "bad"]) {
+    await assert.rejects(host({ BUCKET: { get: async () => invalid } }).manifest.read(),
+      { message: "public_visibility_manifest_precondition_failed" });
+  }
+
+  const missing = await host({ BUCKET: { get: async () => null } }).manifest.read();
+  assert.equal(missing.etag, null, "only a literal null GET means absence");
+  assert.deepEqual(missing.manifest.entities, []);
+
+  // A native-like inherited ETag accessor is valid and is read exactly once,
+  // even if another access would return a contradictory value.
+  let etagReads = 0, textReads = 0;
+  const nativeLike = Object.create({ get etag() { return ++etagReads === 1 ? "valid" : ""; } });
+  nativeLike.size = Buffer.byteLength(encoded);
+  nativeLike.text = async function () { assert.equal(this, nativeLike); textReads++; return encoded; };
+  assert.deepEqual(await host({ BUCKET: { get: async () => nativeLike } }).manifest.read(),
+    { manifest, etag: "valid" });
+  assert.equal(etagReads, 1);
+  assert.equal(textReads, 1);
+
+  // Cleanup must neither reflect provider details nor replace the original
+  // failure when a getter or cancellation path itself throws.
+  for (const fault of ["etag", "body", "cancel"]) {
+    let texts = 0;
+    const object = { etag: "", text: async () => { texts++; return encoded; } };
+    if (fault === "etag") Object.defineProperty(object, "etag", {
+      get() { throw new Error(secret); },
+    });
+    else if (fault === "body") Object.defineProperty(object, "body", {
+      get() { throw new Error(secret); },
+    });
+    else object.body = { cancel: async () => { throw new Error(secret); } };
+    await assert.rejects(host({ BUCKET: { get: async () => object } }).manifest.read(), error => {
+      assert.equal(error.message, fault === "etag" ? "public_visibility_manifest_read_failed"
+        : "public_visibility_manifest_precondition_failed");
+      assert.equal(error.cause, undefined);
+      assert.doesNotMatch(String(error.stack), new RegExp(secret));
+      return true;
+    });
+    assert.equal(texts, 0);
   }
 });
 

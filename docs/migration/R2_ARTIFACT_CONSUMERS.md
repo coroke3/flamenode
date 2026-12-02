@@ -113,7 +113,7 @@ Conservative *bounded exception inventory* for R2 API calls whose first argument
 | `src/lib/db/videoDetailQueries.ts` | `bucket.get(eventPlaylistObjectKey(eventId))` | 1 | Read-only public/API consumer; MIG-0627 review required |
 | `packages/server-core/src/visibility/manifestR2.ts` | `bucket.get(PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY)` | 1 | Visibility revocation state; RETAIN |
 | `packages/server-core/src/visibility/manifestR2.ts` | `bucket.put(PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY)` | 1 | Visibility revocation state; RETAIN |
-| `apps/api/src/visibility/auditRestoreHost.ts` | `bucket.get(key)` | 1 | MIG-0662 SA-011 unmounted host CAS adapter; only shared manifestR2.ts conflict recovery for visibility/blocked-entities.v1.json, same bounded retry loop; RETAIN |
+| `apps/api/src/visibility/auditRestoreHost.ts` | `bucket.get(key)` | 1 | MIG-0662 SA-011 unmounted host CAS adapter; shared manifestR2.ts initial read and conflict recovery for visibility/blocked-entities.v1.json, validates existing-object ETag before body read, same bounded retry loop; RETAIN |
 | `apps/api/src/visibility/auditRestoreHost.ts` | `bucket.put(key)` | 1 | MIG-0662 SA-011 unmounted host CAS adapter; only shared manifestR2.ts manifest PUT, validates outgoing ETag on every attempt and preserves no-store; RETAIN |
 | `src/lib/import/legacy/previewStore.ts` | `bucket.put(key)` | 5 | Persistent uploaded media or preview object; RETAIN until separately reviewed |
 | `src/lib/import/legacy/previewStore.ts` | `bucket.get(key)` | 2 | Persistent uploaded media or preview object; RETAIN until separately reviewed |

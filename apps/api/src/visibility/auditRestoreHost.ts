@@ -3,6 +3,7 @@
 import type { Context } from "hono";
 import type { AppEnv } from "../env.ts";
 import type { AuditRestoreHost } from "@flamenode/server-core/audit/restore";
+import { cancelR2BodyBestEffort } from "@flamenode/server-core/r2Body";
 import { RANDOM_VIDEO_POOL_OBJECT_KEY } from "@flamenode/server-core/publicData/randomVideoPoolCore";
 import { YOUTUBE_RELATED_BLOCKLIST_OBJECT_KEY } from "@flamenode/server-core/publicData/staticYoutubeRelatedBlocklistCore";
 import { deletePublicJsonCaches } from "@flamenode/server-core/publicCache/delete";
@@ -61,6 +62,39 @@ function auditManifestBucket(c: Context<AppEnv>, fallback: string): R2Bucket | u
   } catch {
     throw new Error(fallback);
   }
+}
+
+// A real R2 GET returns null only for absence. An existing object without
+// a usable ETag must not masquerade as a first-create snapshot. Validate
+// before consuming its body, and reuse this port for every CAS reread.
+// Capture the ETag exactly once; native R2 fields may be prototype getters.
+function auditManifestReadPort(bucket: R2Bucket) {
+  return {
+    get: async (key: string) => {
+      const object = await bucket.get(key);
+      if (object === null) return null;
+      if (typeof object !== "object" || Array.isArray(object)) {
+        throw new Error("public_visibility_manifest_precondition_failed");
+      }
+      try {
+        const etag = object.etag;
+        if (typeof etag !== "string" || etag.trim().length === 0) {
+          throw new Error("public_visibility_manifest_precondition_failed");
+        }
+        return {
+          etag,
+          get size() { return object.size; },
+          get body() { return object.body; },
+          text: () => object.text(),
+        };
+      } catch (error) {
+        // Preserve the original fixed/sanitized error even if a malformed
+        // provider's body or cancel accessor throws during cleanup.
+        try { await cancelR2BodyBestEffort(object); } catch { /* best effort */ }
+        throw error;
+      }
+    },
+  };
 }
 
 // Matches CURRENT nextVideoPublicCacheKeyHost. Shared producer keys are
@@ -123,7 +157,7 @@ export function createAuditRestoreHost(c: Context<AppEnv>): AuditRestoreHost {
           };
         }
         try {
-          return await readVisibilityManifestObject(bucket);
+          return await readVisibilityManifestObject(auditManifestReadPort(bucket));
         } catch (error) {
           throw safeAuditManifestError(error, "public_visibility_manifest_read_failed");
         }
@@ -150,7 +184,7 @@ export function createAuditRestoreHost(c: Context<AppEnv>): AuditRestoreHost {
           }
           await putVisibilityManifestWithCas(
             {
-              get: (key) => bucket.get(key),
+              ...auditManifestReadPort(bucket),
               put: async (key, value, putOptions) => {
                 // The shared CAS loop may replace the original condition
                 // with an ETag obtained from a subsequent provider GET.
