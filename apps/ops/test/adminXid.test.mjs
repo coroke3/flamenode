@@ -6,7 +6,7 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { JSDOM } from "jsdom";
 import { createXidLinkRequestsApi } from "../.test-dist/apps/ops/src/api/xidLinkRequests.js";
-import { XLinkRequestTable, formatRequestTime } from "../.test-dist/apps/ops/src/components/xid/XLinkRequestTable.js";
+import { XLinkRequestTable, formatRequestTime, xIdProfileSegment } from "../.test-dist/apps/ops/src/components/xid/XLinkRequestTable.js";
 import { AdminXLinkRequests } from "../.test-dist/apps/ops/src/routes/admin/AdminXLinkRequests.js";
 
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -123,6 +123,47 @@ test("MIG-0732 U01: read-only table hides destructive controls; opt-in preserves
   assert.notEqual(formatRequestTime(1_700_000_000), "-");
 });
 
+test("MIG-0732 U01: legacy profile IDs retain rows without unsafe or unrepresentable links", () => {
+  const allowed = ["example", "Name_42", "旧名", "x😀", "a b", "a?b#c", "100%", "a.b"];
+  const denied = ["", ".", "..", " name", "name ", "a/b", "a\\b", "a\u0000b", "a\nb",
+    "a\u007fb", "%2e", ".%2E", "a%2Fb", "a%5Cb", "\ud800", "\udfff", "a\ud800b"];
+  for (const id of allowed) {
+    const segment = xIdProfileSegment(id);
+    assert.equal(segment, encodeURIComponent(id));
+    assert.equal(decodeURIComponent(segment), id);
+    assert.equal(new URL("https://x.com/" + segment).pathname, "/" + segment);
+    assert.equal(new URL("/user/" + segment, "https://flamenode.test").pathname, "/user/" + segment);
+  }
+  for (const id of denied) assert.equal(xIdProfileSegment(id), undefined);
+  const api = createXidLinkRequestsApi(async () => { throw new Error("read-only SSR must not fetch"); });
+  const rows = [
+    ...allowed.map((id, i) => ({ ...pending, id: "allowed-" + i, requested_x_id: id, target_x_user_id: id })),
+    ...denied.map((id, i) => ({ ...pending, id: "denied-" + i, requested_x_id: id, target_x_user_id: id })),
+  ];
+  const dom = new JSDOM(renderToStaticMarkup(React.createElement(XLinkRequestTable, {
+    rows, api, onChanged: () => {},
+  })), { url: "https://flamenode.test/admin/x-link-requests" });
+  try {
+    const rendered = [...dom.window.document.querySelectorAll("tbody tr")];
+    assert.equal(rendered.length, rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      const row = rendered[i];
+      assert.equal(row.cells[0].textContent, rows[i].id);
+      const links = [...row.querySelectorAll("a")].map(a => a.getAttribute("href"));
+      if (i < allowed.length) {
+        const segment = encodeURIComponent(rows[i].requested_x_id);
+        assert.deepEqual(links, ["https://x.com/" + segment, "/user/" + segment,
+          "https://x.com/" + segment, "/user/" + segment]);
+      } else {
+        assert.deepEqual(links, []);
+        assert.match(row.cells[1].textContent, /プロフィールリンクを表示できません/);
+        if (rows[i].target_x_user_id) assert.match(row.cells[2].textContent, /プロフィールリンクを表示できません/);
+      }
+      assert.equal(row.querySelectorAll("button").length, 0);
+    }
+  } finally { dom.window.close(); }
+});
+
 test("MIG-0732 U01: mounted read-only screen retains CURRENT history times and Discord fallback", async (t) => {
   const now = 1_700_000_600;
   t.mock.method(Date, "now", () => now * 1000);
@@ -130,6 +171,7 @@ test("MIG-0732 U01: mounted read-only screen retains CURRENT history times and D
     pending: [
       pending,
       { ...pending, id: "request-2", discord_name: "With image", discord_image: "https://cdn.example.test/avatar.png" },
+      { ...pending, id: "request-legacy", requested_x_id: "a\ud800b", target_x_user_id: ".." },
     ],
     recentRejected: [{
       id: "rejected-1", requested_x_id: "rejected", requested_by_auth_user_id: "auth-2",
@@ -193,6 +235,11 @@ test("MIG-0732 U01: mounted read-only screen retains CURRENT history times and D
     const applicants = tables[0].querySelectorAll("tbody tr");
     assert.equal(applicants[0].cells[3].querySelector("svg[aria-hidden='true']")?.getAttribute("width"), "14");
     assert.equal(applicants[1].cells[3].querySelector("img")?.getAttribute("src"), "https://cdn.example.test/avatar.png");
+    assert.equal(applicants.length, 3);
+    assert.equal(applicants[2].cells[0].textContent, "request-legacy");
+    assert.equal(applicants[2].querySelectorAll("a").length, 0);
+    assert.match(applicants[2].cells[1].textContent, /プロフィールリンクを表示できません/);
+    assert.match(applicants[2].cells[2].textContent, /プロフィールリンクを表示できません/);
     assert.equal(tables[1].querySelector("tbody tr").cells[3].textContent, "5分前");
     const auditTime = tables[2].querySelector("tbody tr").cells[0];
     assert.equal(auditTime.children[0].textContent, formatRequestTime(now - 3600));

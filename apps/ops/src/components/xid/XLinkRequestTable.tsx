@@ -24,9 +24,19 @@ function requestTypeLabel(type: string): string {
   return type;
 }
 
+// Persisted legacy IDs can be unrepresentable as a single profile path
+// segment. Never silently trim, replace or redirect them to another identity.
+export function xIdProfileSegment(xId: string): string | undefined {
+  if (!xId || xId !== xId.trim() || xId === "." || xId === ".." ||
+      /[\/\\\u0000-\u001f\u007f]/.test(xId) || /%(?:2e|2f|5c)/i.test(xId)) return undefined;
+  try { return encodeURIComponent(xId); }
+  catch { return undefined; }
+}
+
 function XIdPreview({ xId, name, iconUrl, compact = false }: {
   xId: string; name?: string | null; iconUrl?: string | null; compact?: boolean;
 }): React.ReactElement {
+  const segment = xIdProfileSegment(xId);
   return (
     <div style={{ display: "flex", alignItems: "center", gap: compact ? 6 : 10 }}>
       <ManageXIcon iconUrl={iconUrl} label={name ?? xId} size={compact ? 24 : 36}
@@ -34,8 +44,10 @@ function XIdPreview({ xId, name, iconUrl, compact = false }: {
       <span>
         <strong>{name ? name + " " : ""}@{xId}</strong>
         <span style={{ display: "flex", gap: 8, fontSize: 11 }}>
-          <a href={"https://x.com/" + encodeURIComponent(xId)} target="_blank" rel="noreferrer">Xで確認</a>
-          <a href={"/user/" + encodeURIComponent(xId)} target="_blank" rel="noreferrer">FlameNode</a>
+          {segment !== undefined ? <>
+            <a href={"https://x.com/" + segment} target="_blank" rel="noreferrer">Xで確認</a>
+            <a href={"/user/" + segment} target="_blank" rel="noreferrer">FlameNode</a>
+          </> : <span className="fn-muted fn-text-sm">プロフィールリンクを表示できません</span>}
         </span>
       </span>
     </div>
