@@ -118,12 +118,57 @@ test("consumer budget rejects duplicate, unsafe or malformed required values", (
   const check = (text) => checkQueueConsumerBudget([{filePath: "/fixture/wrangler.toml", text}], 1, "/fixture");
   assert.equal(check(boundedConsumer), 1);
   for (const size of ["0", "11", "01", "9007199254740992", "-1", '"10"']) {
-    assert.throws(() => check(boundedConsumer.replace("max_batch_size = 10", "max_batch_size = " + size)), /batch size/);
+    assert.throws(() => check(boundedConsumer.replace("max_batch_size = 10", "max_batch_size = " + size)), /batch size|Unsupported Wrangler value syntax/);
   }
-  for (const [field, value, expected] of [
-    ["max_retries", "4", /retries/], ["max_concurrency", "2", /concurrency/],
-    ["max_batch_size", "10", /batch size/], ["dead_letter_queue", '"q-dlq"', /DLQ/],
+  for (const [field, value] of [
+    ["max_retries", "4"], ["max_concurrency", "2"],
+    ["max_batch_size", "10"], ["dead_letter_queue", '"q-dlq"'],
   ]) {
-    assert.throws(() => check(boundedConsumer + "\n" + field + " = " + value), expected);
+    assert.throws(() => check(boundedConsumer + "\n" + field + " = " + value), /Duplicate Wrangler key/);
   }
+});
+
+
+test("Cron audit counts only triggers and handles multiline arrays and comments", () => {
+  const text = [
+    "[vars]", 'crons = ["not-a-trigger"]', "[ triggers ] # real triggers",
+    "crons = [", '  "0 * * * *", # first', "  '7,52 * * * *',", "]",
+    "[assets]", 'directory = "./dist"',
+  ].join("\n");
+  assert.deepEqual(parseCronExpressions(text), ["0 * * * *", "7,52 * * * *"]);
+  assert.deepEqual(parseCronExpressions("[triggers]\ncrons = []"), []);
+  assert.deepEqual(parseCronExpressions('[vars]\ncrons = "not-a-trigger"'), []);
+  assert.deepEqual(parseQueueConsumerBlocks(text), []);
+});
+
+test("unsupported syntax cannot silently hide Cron, Queue or CPU overrides", () => {
+  const cases = [
+    'triggers.crons = ["* * * * *"]',
+    'triggers = { crons = ["* * * * *"] }',
+    '[triggers]\n"crons" = ["* * * * *"]',
+    '[env.preview.triggers]\ncrons = ["* * * * *"]',
+    '[[env.preview.queues.consumers]]\nqueue = "q"',
+    'queues.consumers = [{ queue = "q" }]',
+    '["triggers"]\ncrons = ["* * * * *"]',
+    '[ env.preview.limits ]\ncpu_ms = 100',
+    '[ limits ] # override\ncpu_ms = 100',
+    'limits.cpu_ms = 100',
+    'limits = { cpu_ms = 100 }',
+    '[vars]\ntext = """\n[triggers]\ncrons = []\n"""',
+  ];
+  for (const config of cases) {
+    assert.throws(() => parseCronExpressions(config), /budget audit/);
+    assert.throws(() => parseQueueConsumerBlocks(config), /budget audit/);
+  }
+});
+
+test("malformed Cron arrays and duplicate declarations fail closed", () => {
+  for (const value of [
+    '["one" "two"]', '["one",, "two"]', '["one", 2]', '["one"',
+    '"one"', '[""]', '["   "]', '["\\u0030 * * * *"]',
+  ]) assert.throws(() => parseCronExpressions("[triggers]\ncrons = " + value), /budget audit/);
+  assert.throws(() => parseCronExpressions('[triggers]\ncrons = []\ncrons = []'), /Duplicate Wrangler key/);
+  assert.throws(() => parseCronExpressions('[triggers]\ncrons = []\n[triggers]\ncrons = []'), /Duplicate Wrangler table/);
+  assert.throws(() => parseCronExpressions('[triggers]\nother = "x"'), /Unsupported Cron declaration/);
+  assert.throws(() => parseCronExpressions('[[triggers]]\ncrons = []'), /table shape/);
 });
