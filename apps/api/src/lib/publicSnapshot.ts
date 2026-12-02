@@ -1,6 +1,5 @@
 import { cancelR2BodyBestEffort } from "@flamenode/server-core/r2Body";
 import { readVisibilityManifestObject } from "@flamenode/server-core/visibility/manifestR2";
-import { PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY } from "@flamenode/server-core/visibility/manifestCore";
 import {
   buildPublicArtifactVisibilityContext,
   filterPublicArtifactPayload,
@@ -20,7 +19,7 @@ export function resolveGuardMode(raw?: string | null): PublicVisibilityGuardMode
 }
 
 export type SnapshotReadResult =
-  | { kind: "ok"; data: unknown; manifestEtag?: string }
+  | { kind: "ok"; data: unknown }
   | { kind: "not_found" }
   | { kind: "unavailable" };
 
@@ -50,22 +49,6 @@ export async function readBoundedR2Json(
   }
 }
 
-/** Request-local admission epoch, not a cached manifest or cross-object CAS. */
-export async function revalidatePublicSnapshotManifest(
-  bucket: R2Bucket | undefined,
-  manifestEtag: string | null | undefined,
-): Promise<boolean> {
-  if (!bucket || typeof manifestEtag !== "string" || !manifestEtag) return false;
-  try {
-    const latestEtag = typeof bucket.head === "function"
-      ? (await bucket.head(PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY))?.etag ?? null
-      : (await readVisibilityManifestObject(bucket)).etag;
-    return latestEtag === manifestEtag;
-  } catch {
-    return false;
-  }
-}
-
 export async function loadPublicSnapshot(options: {
   bucket?: R2Bucket;
   key: string;
@@ -80,7 +63,6 @@ export async function loadPublicSnapshot(options: {
 
   const guardMode = resolveGuardMode(guardModeRaw);
   let context: PublicArtifactVisibilityContext | undefined;
-  let initialManifestEtag: string | null = null;
 
   // For events_index, fence entity does not exist so observe mode does not read manifest (CURRENT loader.ts L278-L279).
   // For other targets (like event_release), observe and enforce both read the manifest.
@@ -91,10 +73,9 @@ export async function loadPublicSnapshot(options: {
     try {
       const manifestResult = await readVisibilityManifestObject(bucket);
       if (guardMode === "enforce") {
-        if (typeof manifestResult.etag !== "string" || !manifestResult.etag) {
+        if (!manifestResult.etag) {
           return { kind: "unavailable" };
         }
-        initialManifestEtag = manifestResult.etag;
       }
       context = buildPublicArtifactVisibilityContext(manifestResult.manifest);
     } catch {
@@ -111,20 +92,6 @@ export async function loadPublicSnapshot(options: {
 
   const raw = await readBoundedR2Json(bucket, key, maxBytes);
   if (raw == null) return { kind: "unavailable" };
-
-  // SEC-712: video visibility may be revoked while this playlist GET is in flight.
-  // Only this consumer needs a second manifest commit-point check. The initial
-  // manifest still denies a blocked parent event before fetching the playlist.
-  // HEAD avoids downloading the same 1 MiB bounded manifest body a second time
-  // in Cloudflare. Synthetic buckets without HEAD re-read through the validated
-  // bounded manifest reader; never silently skip the privacy check.
-  const isPublicEventPlaylist =
-    targetType === "event_slots" &&
-    /^events\/[A-Za-z0-9_-]{1,64}\/playlist\.v1\.json$/.test(key);
-  if (guardMode === "enforce" && isPublicEventPlaylist &&
-      !(await revalidatePublicSnapshotManifest(bucket, initialManifestEtag))) {
-    return { kind: "unavailable" };
-  }
 
   const filtered = filterPublicArtifactPayload(
     targetType,
@@ -149,9 +116,5 @@ export async function loadPublicSnapshot(options: {
     }
   }
 
-  // Internal receipt only; consumers must revalidate before committing a
-  // composed response. Never put the manifest ETag into the public DTO.
-  return initialManifestEtag === null
-    ? { kind: "ok", data: filtered }
-    : { kind: "ok", data: filtered, manifestEtag: initialManifestEtag };
+  return { kind: "ok", data: filtered };
 }
