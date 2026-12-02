@@ -1705,6 +1705,83 @@ test("U05x-C2c SA-090 shared candidate read retains CURRENT exact SQL, row cap, 
   } finally { sqlite.close(); }
 });
 
+test("U05x-C2i staged page marker assertion aborts stale marker or target before slot and audit writes", async () => {
+  const { planXIdSlotBindPageMarkerAssertion } = await import("../src/xid/linkRequestReview.ts");
+  const request = { id: "req", request_type: "alias", status: "approved",
+    requested_by_auth_user_id: "applicant", requested_x_id: " @MiXeD ",
+    target_x_user_id: "legacy", slot_bind_status: "pending",
+    slot_bind_attempt_count: 2, slot_bind_updated_at: 30, updated_at: 20 };
+  const expectedToken = { attemptCount: 2, updatedAt: 30 };
+  const authority = { kind: "ready", submittedXUserId: "mixed",
+    bindTargetXUserId: "canonical", allowNullSnapshot: false };
+  const input = { request, expectedToken, authority };
+  const faults = [
+    ["UPDATE x_identity_requests SET id='other'", "request id"],
+    ["UPDATE x_identity_requests SET request_type='existing_link'", "type"],
+    ["UPDATE x_identity_requests SET status='rejected'", "status"],
+    ["UPDATE x_identity_requests SET slot_bind_status='complete'", "marker state"],
+    ["UPDATE x_identity_requests SET requested_by_auth_user_id='other'", "owner"],
+    ["UPDATE x_identity_requests SET requested_x_id='mixed'", "raw submitted identity"],
+    ["UPDATE x_identity_requests SET target_x_user_id=NULL", "alias target"],
+    ["UPDATE x_identity_requests SET slot_bind_attempt_count=3", "attempt"],
+    ["UPDATE x_identity_requests SET slot_bind_updated_at=31", "timestamp"],
+    ["UPDATE x_identity_requests SET slot_bind_updated_at=NULL", "null timestamp"],
+    ["UPDATE x_identity_requests SET updated_at=21", "request update"],
+    ["DELETE FROM x_identity_requests", "missing request"],
+    ["UPDATE x_users SET approval_status='pending' WHERE id='canonical'", "unapproved target"],
+    ["DELETE FROM x_users WHERE id='canonical'", "missing target"],
+  ];
+  const compiled = new SQLiteSyncDialect().sqlToQuery(planXIdSlotBindPageMarkerAssertion(db, input).getSQL());
+  assert.ok(compiled.params.length <= 100);
+  // A planning-only Drizzle client above rejects any actual D1 access.
+  for (const [fault, label] of [[null, "healthy"], ...faults]) {
+    const sqlite = new DatabaseSync(":memory:");
+    try {
+      sqlite.exec("CREATE TABLE x_identity_requests (id TEXT PRIMARY KEY, request_type TEXT, status TEXT, " +
+        "requested_by_auth_user_id TEXT, requested_x_id TEXT, target_x_user_id TEXT, slot_bind_status TEXT, " +
+        "slot_bind_attempt_count INTEGER, slot_bind_updated_at INTEGER, updated_at INTEGER);" +
+        "CREATE TABLE x_users (id TEXT PRIMARY KEY, approval_status TEXT);" +
+        "CREATE TABLE slot_write (id TEXT PRIMARY KEY); CREATE TABLE audit_write (id TEXT PRIMARY KEY);" +
+        "INSERT INTO x_users VALUES ('canonical','approved'),('legacy','approved');");
+      sqlite.prepare("INSERT INTO x_identity_requests VALUES (?,?,?,?,?,?,?,?,?,?)")
+        .run(request.id, request.request_type, request.status, request.requested_by_auth_user_id,
+          request.requested_x_id, request.target_x_user_id, request.slot_bind_status,
+          request.slot_bind_attempt_count, request.slot_bind_updated_at, request.updated_at);
+      if (fault) sqlite.exec(fault);
+      const before = sqlite.prepare("SELECT * FROM x_identity_requests").all();
+      const execute = () => {
+        sqlite.exec("BEGIN");
+        try {
+          sqlite.prepare(compiled.sql).get(...compiled.params);
+          sqlite.exec("INSERT INTO slot_write VALUES ('slot'); INSERT INTO audit_write VALUES ('audit');");
+          sqlite.exec("COMMIT");
+        } catch (error) { sqlite.exec("ROLLBACK"); throw error; }
+      };
+      if (fault) assert.throws(execute, /malformed JSON/, label);
+      else execute();
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM slot_write").get().n, fault ? 0 : 1, label);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_write").get().n, fault ? 0 : 1, label);
+      assert.deepEqual(sqlite.prepare("SELECT * FROM x_identity_requests").all(), before, label);
+    } finally { sqlite.close(); }
+  }
+  for (const patch of [
+    { expectedToken: { ...expectedToken, attemptCount: 3 } },
+    { expectedToken: { ...expectedToken, updatedAt: null } },
+    { request: { ...request, slot_bind_status: "complete" } },
+    { request: { ...request, request_type: "merge" } },
+    { request: { ...request, target_x_user_id: null } },
+    { request: { ...request, requested_x_id: "other" } },
+    { authority: { ...authority, bindTargetXUserId: "" } },
+    { authority: { kind: "no_target" } },
+  ]) assert.throws(() => planXIdSlotBindPageMarkerAssertion(db, { ...input, ...patch }), /Invalid X ID slot-bind page marker/);
+  // NULL target is valid for ordinary link requests and compared NULL-safely.
+  const ordinary = new SQLiteSyncDialect().sqlToQuery(planXIdSlotBindPageMarkerAssertion(db, {
+    ...input, request: { ...request, request_type: "new_link", target_x_user_id: null },
+  }).getSQL());
+  assert.ok(ordinary.params.includes(null));
+  assert.ok(ordinary.params.includes("new_link"));
+});
+
 test("U05x-C2h staged slot-bind page preserves the SELECT and budgets only validated full rows", async () => {
   const { prepareXIdSlotBindCandidatePage } = await import("../src/xid/linkRequestReview.ts");
   const columns = Object.values(getTableColumns(slots)).map(column => column.name);

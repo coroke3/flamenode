@@ -17,7 +17,7 @@ import type { ServerCoreDb } from "../db.ts";
 import { formatOpsActorSection, overlayNotificationActorActiveX, type NotificationActor } from "../notifications/actor.ts";
 import { escapeDiscordMention, type DiscordBlock } from "../notifications/discordText.ts";
 import { assertValidWebhookPayload, sanitizeDiscordThreadName } from "../notifications/xidRequestChannel.ts";
-import { mutateWithAudit, type AtomicAuditMutationInput } from "../audit/mutate.ts";
+import { assertCondition, mutateWithAudit, type AtomicAuditMutationInput } from "../audit/mutate.ts";
 import { D1_MAX_BATCH_QUERIES, D1_RESERVED_CALLER_QUERIES, planD1AuditMutationBudget } from "../audit/mutateBudget.ts";
 import { buildStaticRebuildQueueBatch, STATIC_REBUILD_BULK_UPSERT_ROWS } from "../staticRebuild/enqueue.ts";
 import type { EnqueueStaticRebuildInput } from "../staticRebuild/types.ts";
@@ -2445,6 +2445,66 @@ export async function prepareXIdSlotBindCandidatePage(
   } catch {
     return { kind: "deferred", reason: "invalid_receipt" };
   }
+}
+
+/** Staged SA-090 page fence. Supply the exact request snapshot and the
+ * token earned by this binder after beginning the attempt. This statement
+ * must be executed as a preMutationAssertion in the SAME atomic D1 batch as
+ * the slot updates, audit, and rebuild queue; preparing it performs no I/O.
+ * It checks marker/request identity fields and the approved target, NOT
+ * canonical/alias or account-link authority, NULL-snapshot authority, slot
+ * row freshness, or marker completion. Those remain separate required gates.
+ */
+export function planXIdSlotBindPageMarkerAssertion(
+  db: ServerCoreDb,
+  input: {
+    request: Pick<XIdLinkApprovalRequestRow, "id" | "request_type" | "status" |
+      "requested_by_auth_user_id" | "requested_x_id" | "target_x_user_id" |
+      "slot_bind_status" | "slot_bind_attempt_count" | "slot_bind_updated_at" | "updated_at">;
+    expectedToken: XIdSlotBindCasToken;
+    authority: Extract<XIdSlotBindAuthority, { kind: "ready" }>;
+  },
+): BatchItem<"sqlite"> {
+  const { request, expectedToken, authority } = input;
+  if (!request || !expectedToken || authority?.kind !== "ready" ||
+      request.status !== "approved" || request.slot_bind_status !== "pending" ||
+      !(SLOT_BIND_AUTHORITY_REQUEST_TYPES as readonly string[]).includes(request.request_type) ||
+      typeof request.id !== "string" || !request.id ||
+      typeof request.requested_by_auth_user_id !== "string" || !request.requested_by_auth_user_id ||
+      typeof request.requested_x_id !== "string" ||
+      (request.target_x_user_id !== null && typeof request.target_x_user_id !== "string") ||
+      (request.request_type === "alias" && !request.target_x_user_id) ||
+      typeof authority.submittedXUserId !== "string" || !authority.submittedXUserId ||
+      normalizeXId(request.requested_x_id) !== authority.submittedXUserId ||
+      typeof authority.bindTargetXUserId !== "string" || !authority.bindTargetXUserId ||
+      typeof authority.allowNullSnapshot !== "boolean" ||
+      !Number.isSafeInteger(expectedToken.attemptCount) || expectedToken.attemptCount < 1 ||
+      typeof expectedToken.updatedAt !== "number" || !Number.isSafeInteger(expectedToken.updatedAt) ||
+      expectedToken.updatedAt < 0 || request.slot_bind_attempt_count !== expectedToken.attemptCount ||
+      request.slot_bind_updated_at !== expectedToken.updatedAt ||
+      !Number.isSafeInteger(request.updated_at)) {
+    throw new Error("Invalid X ID slot-bind page marker");
+  }
+  const marker = and(
+    eq(xIdentityRequests.id, request.id),
+    eq(xIdentityRequests.request_type, request.request_type),
+    eq(xIdentityRequests.status, "approved"),
+    eq(xIdentityRequests.slot_bind_status, "pending"),
+    eq(xIdentityRequests.requested_by_auth_user_id, request.requested_by_auth_user_id),
+    eq(xIdentityRequests.requested_x_id, request.requested_x_id),
+    sql`${xIdentityRequests.target_x_user_id} IS ${request.target_x_user_id}`,
+    eq(xIdentityRequests.slot_bind_attempt_count, expectedToken.attemptCount),
+    eq(xIdentityRequests.slot_bind_updated_at, expectedToken.updatedAt),
+    eq(xIdentityRequests.updated_at, request.updated_at),
+  )!;
+  const target = and(
+    eq(xUsers.id, authority.bindTargetXUserId),
+    eq(xUsers.approval_status, "approved"),
+  )!;
+  return db.run(assertCondition(sql`
+    EXISTS (SELECT 1 FROM ${xIdentityRequests} WHERE ${marker})
+    AND EXISTS (SELECT 1 FROM ${xUsers} WHERE ${target})
+  `));
 }
 
 /**
