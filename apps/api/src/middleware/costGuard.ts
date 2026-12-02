@@ -72,12 +72,17 @@ END`;
 // After exact ECMAScript edge trimming, a numeric string contains only ASCII
 // characters in the union of decimal, unsigned radix and Infinity grammars.
 // A remaining multibyte character or a character outside that union proves
-// NaN (including interior whitespace). Keep all other ambiguous ASCII values.
+// NaN (including interior whitespace). After the exact radix and alphabet
+// cases, validate the remaining decimal grammar: optional leading sign,
+// a mantissa with at least one digit and at most one dot, and an optional
+// e/E with signed nonempty decimal digits. Empty and exact signed Infinity
+// remain numeric. Invalid numeric-looking ASCII becomes the fixed marker;
+// valid decimal text stays exact (including overflow and rounding).
 // D1 Workers Binding API reads BLOB as an array of bytes. Two or more
 // bytes stringify with a comma and cannot be a JS numeric string; use the
 // same nonnumeric marker without transferring the BLOB. Empty and one-byte
 // arrays can coerce to numbers, so preserve those values exactly.
-// Keep NUL-containing TEXT and other ambiguous values on the old path.
+// Keep NUL-containing TEXT and valid unbounded decimal strings on the old path.
 // This preserves numeric comparison decisions, NOT a universal row bound.
 export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
   WHEN typeof(s."cost_guard_exception_until") = 'blob'
@@ -108,7 +113,26 @@ export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
           FROM (SELECT ltrim(digits,'0') AS significant))
         WHEN length(CAST(v AS BLOB)) <> length(v)
           OR v GLOB '*[^0-9a-fA-FxXoO+.Inity-]*' THEN '!'
-        ELSE v END FROM radix
+        WHEN v COLLATE BINARY IN ('', 'Infinity', '+Infinity', '-Infinity') THEN v
+        ELSE (
+          WITH unsigned_decimal(body) AS MATERIALIZED (
+            SELECT CASE WHEN substr(v,1,1) IN ('+', '-') THEN substr(v,2) ELSE v END
+          ), decimal_parts(mantissa, exponent) AS MATERIALIZED (
+            SELECT CASE WHEN instr(lower(body),'e')=0 THEN body
+                        ELSE substr(body,1,instr(lower(body),'e')-1) END,
+                   CASE WHEN instr(lower(body),'e')=0 THEN NULL
+                        ELSE substr(body,instr(lower(body),'e')+1) END
+            FROM unsigned_decimal
+          ), exponent_digits(mantissa, digits) AS MATERIALIZED (
+            SELECT mantissa, CASE WHEN substr(exponent,1,1) IN ('+', '-')
+                   THEN substr(exponent,2) ELSE exponent END FROM decimal_parts
+          )
+          SELECT CASE WHEN mantissa GLOB '*[0-9]*'
+            AND mantissa NOT GLOB '*[^0-9.]*'
+            AND mantissa NOT GLOB '*.*.*'
+            AND (digits IS NULL OR (length(digits)>0 AND digits NOT GLOB '*[^0-9]*'))
+            THEN v ELSE '!' END FROM exponent_digits
+        ) END FROM radix
     )
   END
   ELSE s."cost_guard_exception_until"

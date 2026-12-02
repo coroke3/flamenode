@@ -400,7 +400,7 @@ test("MIG-0689: joined feature-list receipts stay bounded and preserve CostGuard
   }
 });
 
-test("MIG-0689: long expiry text outside the numeric alphabet is compacted without changing comparison", async () => {
+test("MIG-0689: long expiry text outside the numeric grammar is compacted without changing comparison", async () => {
   const { evaluateCostGuardCore } = await import("@flamenode/domain/admin");
   const { COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL, evaluateCostGuardSnapshot,
     loadCostGuardSettingsRow } = await import("../src/middleware/costGuard.ts");
@@ -417,16 +417,25 @@ test("MIG-0689: long expiry text outside the numeric alphabet is compacted witho
     "1\u200b".repeat(10000), "1\u0085".repeat(10000),
     "1\u180e".repeat(10000), "1\u00a02".repeat(10000),
     "1 2".repeat(10000), "1*2".repeat(10000), "1[2".repeat(10000),
+    "1e".repeat(10000), "1.".repeat(10000), "+1".repeat(10000),
+    "Infinity".repeat(10000), "0b2".repeat(10000),
+    ...["+", "-", ".", "+.", "1e", "1e+", "1e-", "1e2e3", "1e2.3",
+      "1e2+3", "1.2.3", "1+2", "++1", "1e++2", "+Infinity1",
+      "0x", "0b", "0o", "+0x1", "-0b1", "0x1.0", "0b2", "0o8", "F"].map(
+      value => " ".repeat(8200) + value),
     Buffer.concat([Buffer.from(" ".repeat(9000) + "1"), Buffer.from("eda080", "hex")]),
     Buffer.concat([Buffer.from(" ".repeat(9000) + "1"), Buffer.from("c080", "hex")]),
   ];
   const pad = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff".repeat(350);
-  const valid = ["", "0", "-1", "+1.2e+23", "1E309", "+Infinity", "-Infinity",
-    "0xFFFFFFFF", "0O37777777777", "0b1", "0x" + "F".repeat(256)]
+  const valid = ["", "0", "-0", "-1", "+1.2e+23", "1E309", "-1E309",
+    "Infinity", "+Infinity", "-Infinity", ".1", "-.1", "1.", "1.e2", ".1E-2",
+    "1e-99999999", "0xFFFFFFFF", "0O37777777777", "0b1",
+    "0x" + "e".repeat(256), "0x" + "F".repeat(256),
+    "0".repeat(10000) + "1", "0." + "0".repeat(10000) + "1",
+    "1e" + "0".repeat(10000) + "1", "1e-" + "9".repeat(10000)]
     .map(value => pad + value + pad);
-  // No bound or denial is introduced for ambiguous ASCII numeric strings.
-  const ambiguous = "1e".repeat(10000);
-  for (const raw of [...invalid, ...valid, ambiguous]) {
+  // Valid decimal text can still be large; do not round or cast it here.
+  for (const raw of [...invalid, ...valid]) {
     update.run(typeof raw === "string" ? Buffer.from(raw) : raw, allow);
     const original = legacy.get().v;
     const originalBytes = bytes.get().v;
@@ -438,7 +447,6 @@ test("MIG-0689: long expiry text outside the numeric alphabet is compacted witho
     assert.equal(app.stats.reads, 2, "one read per projection path");
     const compact = standalone.cost_guard_exception_until;
     if (invalid.includes(raw)) assert.equal(compact, "!");
-    if (raw === ambiguous) assert.equal(compact, original);
     for (const threshold of [-Infinity, -1, 0, 1, now, Number.MAX_SAFE_INTEGER, Number.MAX_VALUE, Infinity]) {
       const expected = evaluateCostGuardCore({ feature, operationMode: "maintenance",
         disabledFeaturesJson: "!", exceptionUntil: original,
@@ -454,9 +462,12 @@ test("MIG-0689: long expiry text outside the numeric alphabet is compacted witho
   const query = app.sqlite.prepare(
     'SELECT s.cost_guard_exception_until AS legacy, ' + COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL +
     ' AS compact FROM (SELECT CAST(? AS TEXT) AS cost_guard_exception_until) s');
-  for (const raw of [...invalid, ...valid, ambiguous, pad + "1\0x"]) {
+  for (const raw of [...invalid, ...valid, pad + "1\0x"]) {
     const result = query.get(typeof raw === "string" ? Buffer.from(raw) : raw);
-    for (const threshold of [-1, 0, now, Number.MAX_VALUE, Infinity]) {
+    if (invalid.includes(raw)) assert.equal(result.compact, "!");
+    if (valid.includes(raw)) assert.equal(Number(result.compact), Number(raw));
+    if (typeof raw === "string" && raw.includes("\0")) assert.equal(result.compact, result.legacy);
+    for (const threshold of [-Infinity, -Number.MAX_VALUE, -1, 0, now, Number.MAX_VALUE, Infinity]) {
       assert.equal(result.compact > threshold, result.legacy > threshold);
     }
   }
