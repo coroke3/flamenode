@@ -6006,6 +6006,50 @@ test("MIG-0639: JSON report preserves bounded raw observations and cold receipt 
   assert.ok(Object.values(results[1].samplesByKind).every(rows => rows.length === 0));
   assert.throws(() => createBenchmarkJsonReport({}, [{ id: "A", agg, samples: samples.slice(0, 1) }]), /receipt counts differ/);
   assert.throws(() => createBenchmarkJsonReport({}, [{ id: "A", agg, samples: [...samples, { kind: "unknown" }] }]), /kind missing/);
+  // The original observation order is part of the first-request receipt.
+  const makeCold = () => {
+    const samples = [
+      { kind: "cold", cpuMs: 8, status: 200, bytes: 10, d1: 1, isFirstIsolateRequest: true,
+        coldGeneration: "b1", coldProcessId: 11, requestOrdinal: 1,
+        coldRecorder: { threadId: 31, requestOrdinal: 1 } },
+      { kind: "normal", cpuMs: 1, status: 200, bytes: 2, d1: 0 },
+      { kind: "cold", cpuMs: 2, status: 200, bytes: 20, d1: 2, isFirstIsolateRequest: true,
+        coldGeneration: "b2", coldProcessId: 12, requestOrdinal: 1,
+        coldRecorder: { threadId: 32, requestOrdinal: 1 } },
+      { kind: "cold", cpuMs: NaN, status: 503, unexpected: true },
+    ];
+    return { id: "COLD-PROVENANCE", samples,
+      agg: aggregate(samples, { runtimeClass: "S2", resolutionMs: 0.1 }) };
+  };
+  const receipt = makeCold();
+  assert.doesNotThrow(() => createBenchmarkJsonReport({}, [receipt]));
+  assert.equal(receipt.agg.kinds.cold.verifiedIsolateStarts, 2);
+  assert.equal(receipt.agg.kinds.cold.coldStarts[2].recorder, null);
+  assert.deepEqual(receipt.agg.kinds.cold.coldStarts[0].recorder, { threadId: 31, requestOrdinal: 1 });
+  for (const corrupt of [
+    r => { [r.agg.kinds.cold.coldStarts[0], r.agg.kinds.cold.coldStarts[1]] =
+      [r.agg.kinds.cold.coldStarts[1], r.agg.kinds.cold.coldStarts[0]]; },
+    r => { r.agg.kinds.cold.verifiedIsolateStarts = 3; },
+    r => { r.agg.kinds.normal.verifiedIsolateStarts = 1; },
+    r => { r.agg.kinds.normal.coldStarts = []; },
+    r => { r.agg.kinds.cold.coldStarts[0].generation = "b9"; },
+    r => { r.agg.kinds.cold.coldStarts[0].processId = 99; },
+    r => { r.agg.kinds.cold.coldStarts[0].requestOrdinal = 2; },
+    r => { r.agg.kinds.cold.coldStarts[0].verified = false; },
+    r => { r.agg.kinds.cold.coldStarts[0].recorder.threadId = 99; },
+    r => { r.agg.kinds.cold.coldStarts[0].recorder.requestOrdinal = 2; },
+    r => { r.samples[0].coldRecorder.threadId = 99; },
+    r => { delete r.agg.kinds.cold.coldStarts[0].recorder; },
+    r => { delete r.agg.kinds.cold.coldStarts[0]; },
+    r => { r.agg.kinds.cold.coldStarts[2].verified = true; },
+  ]) {
+    const result = makeCold();
+    corrupt(result);
+    assert.throws(() => createBenchmarkJsonReport({}, [result]), /cold provenance differs/);
+  }
+  const missingCold = makeCold();
+  missingCold.agg.kinds.cold.coldStarts = null;
+  assert.throws(() => createBenchmarkJsonReport({}, [missingCold]), /receipt counts differ/);
   // Null tuples alone cannot distinguish an absent count from an invalid one.
   for (const kind of ["normal", "limit", "invalid", "cold", "scheduled-warm", "realtime-warm"]) {
     for (const [key, coverageKey] of [["bytes", "maxBytesCoverage"], ["d1", "maxD1StatementsCoverage"]]) {

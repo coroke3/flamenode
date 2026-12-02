@@ -512,6 +512,19 @@ function maximumCountEvidence(rows, key) {
   return { max: rows.length > 0 && coverage.completeSamples === rows.length ? max : null, coverage };
 }
 
+// Preserve the recorder's scalar receipt separately from the raw sample.
+// The recorder emits {threadId, requestOrdinal}; diagnostic missing values
+// remain null and do not acquire first-request provenance here.
+function coldStartReceipt(sample) {
+  const recorder = sample.coldRecorder ?? null;
+  return {
+    generation: sample.coldGeneration ?? null, processId: sample.coldProcessId ?? null,
+    requestOrdinal: sample.requestOrdinal ?? null, verified: sample.isFirstIsolateRequest === true,
+    recorder: recorder && typeof recorder === "object" && !Array.isArray(recorder)
+      ? { ...recorder } : recorder,
+  };
+}
+
 /** Group raw samples {kind, cpuMs, status, bytes, d1, d1RowsReturned, d1PerQueryRows} into per-kind summaries. */
 export function aggregate(samples, { runtimeClass, resolutionMs, noiseMs = 0 }) {
   const budget = BUDGETS_MS[runtimeClass];
@@ -535,11 +548,7 @@ export function aggregate(samples, { runtimeClass, resolutionMs, noiseMs = 0 }) 
       // label. Only independently verified first-isolate requests qualify.
       verifiedIsolateStarts: kind === "cold"
         ? rows.filter((r) => r.isFirstIsolateRequest === true).length : 0,
-      coldStarts: kind === "cold" ? rows.map((r) => ({
-        generation: r.coldGeneration ?? null, processId: r.coldProcessId ?? null,
-        requestOrdinal: r.requestOrdinal ?? null, verified: r.isFirstIsolateRequest === true,
-        recorder: r.coldRecorder ?? null,
-      })) : undefined,
+      coldStarts: kind === "cold" ? rows.map(coldStartReceipt) : undefined,
       maxBytes: bytes.max,
       maxBytesCoverage: bytes.coverage,
       maxD1Statements: statements.max,
@@ -628,6 +637,15 @@ function matchesReturnedRowVector(actual, expected) {
   return true;
 }
 
+function matchesColdStartReceipt(actual, expected) {
+  if (!actual || typeof actual !== "object" || Array.isArray(actual)
+    || !Object.hasOwn(actual, "recorder")) return false;
+  const { recorder: actualRecorder, ...actualIdentity } = actual;
+  const { recorder: expectedRecorder, ...expectedIdentity } = expected;
+  return matchesReturnedRowScalarRecord(actualIdentity, expectedIdentity)
+    && matchesReturnedRowScalarRecord(actualRecorder, expectedRecorder);
+}
+
 export function createBenchmarkJsonReport(meta, results) {
   let count = 0;
   const countValue = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -651,7 +669,8 @@ export function createBenchmarkJsonReport(meta, results) {
     for (const [kind, rows] of byKind) {
       const summary = agg.kinds[kind];
       if (rows.length !== summary.n + summary.invalidCpuSamples
-        || (kind === "cold" && rows.length !== summary.coldStarts.length)) {
+        || (kind === "cold" && (!Array.isArray(summary.coldStarts)
+          || rows.length !== summary.coldStarts.length))) {
         throw new Error("benchmark JSON sample and aggregate receipt counts differ");
       }
       // Recompute independently from the serialized tuple representation.
@@ -660,6 +679,15 @@ export function createBenchmarkJsonReport(meta, results) {
       // trusted report just because the CPU tuples still agree. Malformed or
       // missing receipts remain reportable with their original coverage.
       const originals = samples.filter(sample => sample.kind === kind);
+      const verifiedStarts = kind === "cold"
+        ? originals.filter(sample => sample.isFirstIsolateRequest === true).length : 0;
+      if (summary.verifiedIsolateStarts !== verifiedStarts
+        || (kind === "cold"
+          ? !originals.every((sample, i) => Object.hasOwn(summary.coldStarts, i)
+            && matchesColdStartReceipt(summary.coldStarts[i], coldStartReceipt(sample)))
+          : summary.coldStarts !== undefined)) {
+        throw new Error("benchmark JSON sample and aggregate cold provenance differs");
+      }
       const rowEvidence = returnedRowEvidence(originals);
       const vectors = summary.d1PerQueryRowsBySample;
       if (!matchesReturnedRowScalarRecord(summary.d1RowsReturned, rowEvidence.d1RowsReturned)
