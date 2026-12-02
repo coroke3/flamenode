@@ -77,13 +77,18 @@ END`;
 // a mantissa with at least one digit and at most one dot, and an optional
 // e/E with signed nonempty decimal digits. Empty and exact signed Infinity
 // remain numeric. Invalid numeric-looking ASCII becomes the fixed marker;
-// valid decimal text stays exact (including overflow and rounding).
+// valid decimal text keeps its exact Number value (including signed zero,
+// overflow and rounding). For still-oversized validated decimals, discard
+// only redundant integer leading zeroes, fractional trailing zeroes, and
+// exponent leading zeroes. Omit a zero exponent or an exponent on zero;
+// no significant digit truncation, numeric cast or exponent arithmetic.
 // D1 Workers Binding API reads BLOB as an array of bytes. Two or more
 // bytes stringify with a comma and cannot be a JS numeric string; use the
 // same nonnumeric marker without transferring the BLOB. Empty and one-byte
 // arrays can coerce to numbers, so preserve those values exactly.
-// Keep NUL-containing TEXT and valid unbounded decimal strings on the old path.
-// This preserves numeric comparison decisions, NOT a universal row bound.
+// Keep NUL-containing TEXT, and retain all nonredundant decimal digits.
+// A valid significant digit sequence can still be unbounded. This preserves
+// numeric comparison decisions, NOT a universal row bound.
 export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
   WHEN typeof(s."cost_guard_exception_until") = 'blob'
     AND length(s."cost_guard_exception_until") > 1 THEN '!'
@@ -123,15 +128,31 @@ export const COMPACT_COST_GUARD_EXCEPTION_UNTIL_SQL = `CASE
                    CASE WHEN instr(lower(body),'e')=0 THEN NULL
                         ELSE substr(body,instr(lower(body),'e')+1) END
             FROM unsigned_decimal
-          ), exponent_digits(mantissa, digits) AS MATERIALIZED (
+          ), exponent_digits(mantissa, digits, exponent_sign) AS MATERIALIZED (
             SELECT mantissa, CASE WHEN substr(exponent,1,1) IN ('+', '-')
-                   THEN substr(exponent,2) ELSE exponent END FROM decimal_parts
+                   THEN substr(exponent,2) ELSE exponent END,
+                   CASE WHEN substr(exponent,1,1)='-' THEN '-' ELSE '' END
+            FROM decimal_parts
           )
           SELECT CASE WHEN mantissa GLOB '*[0-9]*'
             AND mantissa NOT GLOB '*[^0-9.]*'
             AND mantissa NOT GLOB '*.*.*'
             AND (digits IS NULL OR (length(digits)>0 AND digits NOT GLOB '*[^0-9]*'))
-            THEN v ELSE '!' END FROM exponent_digits
+            THEN CASE WHEN length(v) <= 8192 THEN v ELSE (
+              WITH decimal_fields(whole, fraction, exponent_sign, exponent_value) AS MATERIALIZED (
+                SELECT ltrim(CASE WHEN instr(mantissa,'.')=0 THEN mantissa
+                  ELSE substr(mantissa,1,instr(mantissa,'.')-1) END,'0'),
+                  rtrim(CASE WHEN instr(mantissa,'.')=0 THEN ''
+                    ELSE substr(mantissa,instr(mantissa,'.')+1) END,'0'),
+                  exponent_sign, ltrim(digits,'0')
+              )
+              SELECT CASE WHEN substr(v,1,1)='-' THEN '-' ELSE '' END ||
+                CASE WHEN whole='' THEN '0' ELSE whole END ||
+                CASE WHEN fraction='' THEN '' ELSE '.' || fraction END ||
+                CASE WHEN (whole='' AND fraction='') OR exponent_value IS NULL OR exponent_value=''
+                  THEN '' ELSE 'e' || exponent_sign || exponent_value END
+              FROM decimal_fields
+            ) END ELSE '!' END FROM exponent_digits
         ) END FROM radix
     )
   END
