@@ -256,6 +256,50 @@ test("MIG-0731 U03a: CURRENT filter auto-submits the exact GET form", () => {
   assert.match(markup, /value="1"/);
 });
 
+test("MIG-0731 U03: moderation auto-submit fallback preserves validation and SPA/native GET", () => {
+  for (const [noValidate, valid, cancelled, expected] of [
+    [false, false, false, ["check", "report"]],
+    [false, true, true, ["check", "dispatch"]],
+    [false, true, false, ["check", "dispatch", "native"]],
+    [true, false, true, ["dispatch"]],
+    [true, false, false, ["dispatch", "native"]],
+  ]) {
+    const calls = [];
+    const form = {
+      noValidate, checkValidity() { calls.push("check"); return valid; },
+      reportValidity() { calls.push("report"); },
+      dispatchEvent(event) {
+        calls.push("dispatch");
+        assert.equal(event.type, "submit");
+        assert.equal(event.bubbles, true);
+        assert.equal(event.cancelable, true);
+        if (cancelled) event.preventDefault();
+        return !event.defaultPrevented;
+      },
+      submit() { calls.push("native"); },
+    };
+    requestModerationFilterSubmit(form);
+    assert.deepEqual(calls, expected);
+  }
+  let calls = 0;
+  const modern = { requestSubmit() { assert.equal(this, modern); calls++; },
+    checkValidity() { throw Error("native requestSubmit owns validation"); } };
+  requestModerationFilterSubmit(modern);
+  assert.equal(calls, 1);
+  // Actual DOM fallback event must use the form's realm, not Node's Event.
+  const dom = new JSDOM('<form method="get"><select name="type"><option value="rights" selected>rights</option></select></form>');
+  const form = dom.window.document.querySelector("form");
+  Object.defineProperty(form, "requestSubmit", { value: undefined });
+  let params;
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    params = moderationGetSearchParams(new dom.window.FormData(form)).toString();
+  });
+  requestModerationFilterSubmit(form);
+  assert.equal(params, "type=rights");
+  dom.window.close();
+});
+
 test("MIG-0731 U03 form: correct SA-044 path, body, no-store and safe failure handling", async () => {
   const calls = [];
   const client = createAdminModerationApi(async (path, init) => {

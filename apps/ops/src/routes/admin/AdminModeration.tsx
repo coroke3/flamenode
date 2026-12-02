@@ -35,8 +35,24 @@ function formatSeconds(value: number | null): string {
 }
 
 /** CURRENT AutoSubmitSelect / AutoSubmitCheckbox parity for GET filters. */
-export function requestModerationFilterSubmit(form: Pick<HTMLFormElement, "requestSubmit"> | null): void {
-  form?.requestSubmit();
+export function requestModerationFilterSubmit(form: Pick<HTMLFormElement,
+  "requestSubmit" | "noValidate" | "checkValidity" | "reportValidity" | "dispatchEvent" | "submit" | "ownerDocument"> | null): void {
+  if (!form) return;
+  if (typeof form.requestSubmit === "function") {
+    form.requestSubmit();
+    return;
+  }
+  // CURRENT's GET navigation does not require requestSubmit. Preserve native
+  // constraint validation and the SPA submit handler on older browsers.
+  if (!form.noValidate && typeof form.checkValidity === "function" && !form.checkValidity()) {
+    form.reportValidity?.();
+    return;
+  }
+  const SubmitEvent = form.ownerDocument?.defaultView?.Event ?? Event;
+  const event = new SubmitEvent("submit", { bubbles: true, cancelable: true });
+  // The SPA cancels this event and changes search params. The standalone
+  // GET form has no SPA callback and therefore retains native navigation.
+  if (form.dispatchEvent(event)) form.submit();
 }
 
 /** Complete the flash transition only for an authorized, non-aborted GET success.
@@ -181,6 +197,6 @@ export function AdminModeration({ client = api, navigateOnRevocation = navigateO
     <AdminModerationContent data={result.data} filters={filters}
       client={client} canSubmit={canSubmit} onAccessRevoked={revokeAccess}
       onSaved={() => { if (canSubmit()) setRefreshKey((value) => value + 1); }}
-      onFilterChange={(next) => setParams(next)} />
+      onFilterChange={(next) => { if (next.toString() !== params.toString()) setParams(next); }} />
   </>;
 }
