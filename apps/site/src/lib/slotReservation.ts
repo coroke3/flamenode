@@ -118,7 +118,7 @@ async function post(
  * address a different route after browser URL normalization. Preserve all
  * other encodable IDs for the server's canonical schema/authorization gate.
  */
-function encodeSlotResourceSegment(id: string): string {
+export function encodeSlotResourceSegment(id: string): string {
   if (typeof id !== "string" || !id || id === "." || id === "..") {
     throw new TypeError("Invalid slot reservation resource ID");
   }

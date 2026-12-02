@@ -2508,3 +2508,59 @@ test("U03ab all four mutation ports reject redirected receipts before JSON or gu
     }
   }
 });
+
+test("MIG-0514 RH-014 exact event path admission and redirect metadata fail closed before JSON", async () => {
+  const { fetchSlotViewerOverlay, parseSlotViewerOverlay, unavailableSlotViewerOverlay } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const dto = {
+    loggedIn: true, authUnavailable: false, isBanned: false, needsTermsAcceptance: false,
+    canReserveSlot: true, canPost: true, operatorOverrideAllowed: true,
+    viewerXId: "viewer", viewerXIdNotice: null,
+    slots: [{ id: "s", display_name: "Owner", reserved_x_id: "viewer",
+      profile_x_user_id: "viewer", submitted_icon_url: null, is_owned_by_viewer: true,
+      viewer_relation: "active", group_key: "g", x_user_id: "viewer" }],
+  };
+  let reads = 0;
+  const calls = [];
+  const respond = async (path, init) => {
+    calls.push([path, init]);
+    return { ok: true, status: 200, type: "basic", redirected: false,
+      json: async () => { reads++; return dto; } };
+  };
+  for (const bad of ["", ".", "..", "\uD800", "\uDC00", "a\uD800b", null, 3, {}]) {
+    assert.deepEqual(await fetchSlotViewerOverlay(bad, undefined, respond), unavailableSlotViewerOverlay());
+  }
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.deepEqual(await fetchSlotViewerOverlay("event", aborted.signal, respond), unavailableSlotViewerOverlay());
+  assert.deepEqual(calls, []);
+  assert.equal(reads, 0);
+  const valid = ["event", "event/1", "a\\b", "%2e%2e", "a?b#c", " 日本語 ", "😀", "a..b"];
+  for (const id of valid) {
+    assert.deepEqual(await fetchSlotViewerOverlay(id, undefined, respond), parseSlotViewerOverlay(dto));
+    const [path, init] = calls.at(-1);
+    const expected = "/api/events/" + encodeURIComponent(id) + "/slots/viewer-overlay";
+    assert.equal(path, expected);
+    assert.equal(new URL(path, "https://flamenode.test").pathname, expected);
+    assert.equal(init.redirect, "error");
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.cache, "no-store");
+    assert.equal(init.headers.Accept, "application/json");
+  }
+  assert.equal(calls.length, valid.length);
+  assert.equal(reads, valid.length);
+  for (const meta of [
+    { ok: true, status: 0, type: "opaqueredirect" },
+    { ok: true, status: 200, type: "basic", redirected: true },
+    ...[301,302,303,304,307,308].map(status => ({ ok: true, status, type: "basic" })),
+  ]) {
+    let attempted = 0, bodyReads = 0;
+    const result = await fetchSlotViewerOverlay("event", undefined, async () => {
+      attempted++;
+      return { redirected: false, ...meta, json: async () => { bodyReads++; return dto; } };
+    });
+    assert.deepEqual(result, unavailableSlotViewerOverlay());
+    assert.equal(attempted, 1);
+    assert.equal(bodyReads, 0);
+  }
+});

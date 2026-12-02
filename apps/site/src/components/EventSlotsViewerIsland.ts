@@ -7,6 +7,7 @@ import {
   persistSlotDisplayName,
 } from "../../../../src/lib/slots/slotDisplayNameStorage.ts";
 import {
+  encodeSlotResourceSegment,
   runSlotMutation,
   releaseSlot,
   extendSlot,
@@ -154,6 +155,12 @@ export async function fetchSlotViewerOverlay(
   timeoutMs = SLOT_VIEWER_OVERLAY_TIMEOUT_MS,
 ): Promise<SlotViewerOverlaySnapshot> {
   if (signal?.aborted) return unavailableSlotViewerOverlay();
+  // Use the same exact resource admission as the reservation mutations.
+  // Empty/dot segments normalize to a different endpoint; malformed UTF-16
+  // must also fail before a controller, timer or network request is created.
+  let encodedEventId: string;
+  try { encodedEventId = encodeSlotResourceSegment(eventId); }
+  catch { return unavailableSlotViewerOverlay(); }
   const controller = new AbortController();
   // AbortSignal is advisory: a custom fetch or response.json() may never
   // settle after abort. Resolve the caller independently of network promises.
@@ -170,7 +177,7 @@ export async function fetchSlotViewerOverlay(
   try {
     const result = await Promise.race([
       (async (): Promise<SlotViewerOverlaySnapshot> => {
-        const response = await fetcher(`/api/events/${encodeURIComponent(eventId)}/slots/viewer-overlay`, {
+        const response = await fetcher(`/api/events/${encodedEventId}/slots/viewer-overlay`, {
           cache: "no-store",
           credentials: "same-origin",
           // RH-014 is a private event-specific receipt, not a navigation.
@@ -179,7 +186,9 @@ export async function fetchSlotViewerOverlay(
           signal: controller.signal,
         });
         // A late fetch/JSON result must never restore expired permissions.
-        if (controller.signal.aborted || !response.ok || response.redirected) return unavailableSlotViewerOverlay();
+        if (controller.signal.aborted || !response.ok || response.redirected ||
+            response.type === "opaqueredirect" ||
+            (response.status >= 300 && response.status < 400)) return unavailableSlotViewerOverlay();
         const payload = await response.json();
         if (controller.signal.aborted) return unavailableSlotViewerOverlay();
         return parseSlotViewerOverlay(payload) ?? unavailableSlotViewerOverlay();
