@@ -1186,6 +1186,9 @@ export async function replayStrictScoreDiagnostic({ capture, kind, nowMs, expect
   }
 }
 
+// Bound each requested phase before any Worker, D1 fixture or profiler starts.
+// The default/minimum 50-sample campaign and small explicit probes remain valid.
+export const MAX_BACKGROUND_PHASE_SAMPLES = 500;
 export function parseArgs(args) {
   const opts = { dryRun: false, run: false, samples: MIN_SAMPLES, coldSamples: MIN_SAMPLES,
     warmup: 10, port: 8789, inspectorPort: 9240, out: null, probe: false, only: null, scoreDiagnostic: false };
@@ -1218,7 +1221,9 @@ export function parseArgs(args) {
   if (opts.render) return opts;
   if (opts.dryRun === opts.run) throw Error("choose exactly one of --dry-run and --run");
   for (const k of ["samples", "coldSamples", "warmup", "port", "inspectorPort"])
-    if (!Number.isInteger(opts[k]) || opts[k] < 0) throw Error(k + " must be a non-negative integer");
+    if (!Number.isSafeInteger(opts[k]) || opts[k] < 0) throw Error(k + " must be a non-negative integer within the safe range");
+  for (const k of ["samples", "coldSamples", "warmup"])
+    if (opts[k] > MAX_BACKGROUND_PHASE_SAMPLES) throw Error(k + " exceeds phase sample cap " + MAX_BACKGROUND_PHASE_SAMPLES);
   if (!opts.probe && (opts.samples < MIN_SAMPLES || opts.coldSamples < MIN_SAMPLES)) throw Error("50+ samples per kind required");
   if (opts.probe && !opts.run) throw Error("--probe requires --run");
   if (opts.probe && opts.only === null) throw Error("--probe requires explicit --only measured jobs");
@@ -1886,9 +1891,9 @@ async function localTarget(worker, opts) {
       requireBackgroundInspectorResult(await call("Profiler.start"), "Profiler.start");
       const r=await fetch(base+spec.path,{method:"POST",body:spec.body,
         headers:{"content-type":"application/json"},signal:AbortSignal.timeout(120000)});
-      const responseText=await r.text();
+      const body=await r.arrayBuffer();
       const result=requireBackgroundInspectorResult(await call("Profiler.stop"), "Profiler.stop");
-      return {status:r.status, bytes:responseText.length, responseText,
+      return {status:r.status, ...decodeBackgroundResponseBody(body),
         ...cpuFromProfile(result.profile)};
     };
     const reload=async()=>{
@@ -1933,9 +1938,17 @@ const d1Of = text => {
   } catch { return null; }
 };
 
-function validBackgroundReceipt(r) {
+// Decode the actual complete HTTP payload without replacing invalid UTF-8 or
+// stripping a BOM. The profiler has already stopped after the body was drained.
+// This is decoded HTTP payload size, not provider-billed D1 transfer.
+export function decodeBackgroundResponseBody(body) {
+  const responseText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body);
+  return { bytes: body.byteLength, responseText };
+}
+
+export function validBackgroundReceipt(r) {
   return r != null && typeof r.responseText === "string"
-    && Number.isSafeInteger(r.bytes) && r.bytes === r.responseText.length
+    && Number.isSafeInteger(r.bytes) && r.bytes === Buffer.byteLength(r.responseText, "utf8")
     && Number.isFinite(r.cpuMs) && r.cpuMs >= 0
     && Number.isFinite(r.resolutionMs) && r.resolutionMs >= 0.1;
 }

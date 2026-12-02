@@ -13,6 +13,7 @@ import {
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
   WORKERS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource, backgroundCampaignReceipt,
+  MAX_BACKGROUND_PHASE_SAMPLES, decodeBackgroundResponseBody, validBackgroundReceipt,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown,
 } from "./benchmark-background-cpu.mjs";
 import { judge, summarize, MIN_SAMPLES } from "./benchmark-api-cpu.mjs";
@@ -1896,7 +1897,7 @@ test("MIG-0610 T00b2: named-job warmup receipt failures invalidate the report wi
     r => ({ ...r, responseText: JSON.stringify({ ok: true, outbound: 1 }), bytes: 24 }),
     r => ({ ...r, responseText: "{}", bytes: 2 }),
     r => { const body = JSON.parse(r.responseText); body.result.processed = 999;
-      const responseText = JSON.stringify(body); return { ...r, responseText, bytes: responseText.length }; },
+      const responseText = JSON.stringify(body); return { ...r, responseText, bytes: Buffer.byteLength(responseText, "utf8") }; },
     r => ({ ...r, cpuMs: -1 }),
     r => ({ ...r, cpuMs: NaN }),
     r => ({ ...r, resolutionMs: 0 }),
@@ -1914,7 +1915,7 @@ test("MIG-0610 T00b2: named-job warmup receipt failures invalidate the report wi
           failed: 0, processed: kind === "limit" ? 150 : kind === "invalid" ? 0 : 1, skipped: kind === "invalid" ? 1 : 0,
         } });
         const index = calls++;
-        const r = { status: 200, responseText, bytes: responseText.length, cpuMs: index < 12 && index % 4 < 2 ? 99 : 1, resolutionMs: 0.1 };
+        const r = { status: 200, responseText, bytes: Buffer.byteLength(responseText, "utf8"), cpuMs: index < 12 && index % 4 < 2 ? 99 : 1, resolutionMs: 0.1 };
         return index === badIndex ? alter(r) : r;
       },
     };
@@ -1950,7 +1951,7 @@ test("MIG-0610 T00b2: named-job warmup receipt failures invalidate the report wi
     const body = JSON.parse(r.responseText);
     body.d1 = value;
     const responseText = JSON.stringify(body);
-    return { ...r, responseText, bytes: responseText.length };
+    return { ...r, responseText, bytes: Buffer.byteLength(responseText, "utf8") };
   };
   for (const [kind, index, stage] of [
     ["normal", 1, "warmup"], ["limit", 5, "warmup"], ["invalid", 9, "warmup"],
@@ -2032,7 +2033,7 @@ test("MIG-0610 T00b2: G18 golden distinguishes repeatability from baseline and v
   assert.notEqual(changed.hash, expected);
   const receipt = result => {
     const responseText = JSON.stringify({ ok: true, outbound: 0, d1: 1, result });
-    return { status: 200, responseText, bytes: responseText.length, cpuMs: 1, resolutionMs: 0.1 };
+    return { status: 200, responseText, bytes: Buffer.byteLength(responseText, "utf8"), cpuMs: 1, resolutionMs: 0.1 };
   };
   const run = async (rows, deterministic, matchesBaseline) => {
     const calls = [];
@@ -2080,11 +2081,11 @@ test("MIG-0610 T00b2: scheduled trigger receipts gate warmup, measured and cold 
   const opts = { warmup: 10, samples: 50, coldSamples: 50 };
   const make = () => {
     const responseText = JSON.stringify({ ok: true, outbound: 0, d1: 1 });
-    return { status: 200, responseText, bytes: responseText.length, cpuMs: 1, resolutionMs: 0.1 };
+    return { status: 200, responseText, bytes: Buffer.byteLength(responseText, "utf8"), cpuMs: 1, resolutionMs: 0.1 };
   };
   const withBody = (r, delta) => {
     const responseText = JSON.stringify({ ...JSON.parse(r.responseText), ...delta });
-    return { ...r, responseText, bytes: responseText.length };
+    return { ...r, responseText, bytes: Buffer.byteLength(responseText, "utf8") };
   };
   const faults = [
     ["status", r => ({ ...r, status: 503 })],
@@ -2437,4 +2438,45 @@ test("MIG-0610: persisted FULL campaign validates both G18 payload receipts", ()
   const legacy = campaignFixture(); delete legacy.campaign;
   assert.equal(backgroundCampaignReceipt(legacy), "LEGACY");
   assert.equal(backgroundCampaignReceipt(campaignFixture(["score-recalc"])), "PARTIAL");
+});
+
+
+test("MIG-0610: HTTP response receipts count actual UTF-8 bytes and reject malformed input", async () => {
+  for (const [value, bytes] of [
+    ["ok", 2], ["\u901a\u77e5", 6], ["\u901a\u77e5\u{1f600}", 10],
+    ["e\u0301", 3], ["\ufeffok", 5], ["", 0],
+  ]) {
+    const body = await new Response(value).arrayBuffer();
+    const result = decodeBackgroundResponseBody(body);
+    assert.deepEqual(result, { bytes, responseText: value });
+    const receipt = { ...result, cpuMs: 1, resolutionMs: 0.1 };
+    assert.equal(validBackgroundReceipt(receipt), true);
+    assert.equal(validBackgroundReceipt({ ...receipt, bytes: bytes + 1 }), false);
+    if (value.length !== bytes) {
+      assert.equal(validBackgroundReceipt({ ...receipt, bytes: value.length }), false);
+    }
+  }
+  for (const raw of [[0xff], [0xc0, 0xaf], [0xed, 0xa0, 0x80], [0xf0, 0x9f, 0x98]]) {
+    assert.throws(() => decodeBackgroundResponseBody(Uint8Array.from(raw)), TypeError);
+  }
+});
+
+test("MIG-0610: unsafe and oversized phase counts fail before target acquisition", () => {
+  const modes = [["--run"], ["--dry-run"], ["--run", "--probe", "--only", "score-recalc"]];
+  for (const mode of modes) {
+    for (const [flag, key] of [["--samples", "samples"], ["--cold-samples", "coldSamples"], ["--warmup", "warmup"]]) {
+      for (const value of ["1e100", "9007199254740992", "Infinity", "NaN", "50.5", "-1"]) {
+        assert.throws(() => parseArgs([...mode, flag, value]), /non-negative integer within the safe range/);
+      }
+      for (const value of [String(MAX_BACKGROUND_PHASE_SAMPLES + 1), "9007199254740991"]) {
+        assert.throws(() => parseArgs([...mode, flag, value]), /exceeds phase sample cap/);
+      }
+      assert.equal(parseArgs([...mode, flag, String(MAX_BACKGROUND_PHASE_SAMPLES)])[key], MAX_BACKGROUND_PHASE_SAMPLES);
+    }
+  }
+  assert.equal(parseArgs(["--run"]).samples, MIN_SAMPLES);
+  assert.equal(parseArgs(["--run", "--probe", "--only", "score-recalc", "--samples", "1"]).samples, 1);
+  assert.throws(() => parseArgs(["--run", "--samples", "49"]), /50\+/);
+  assert.equal(parseArgs(["--score-diagnostic"]).scoreDiagnostic, true);
+  assert.equal(parseArgs(["--render", "report.json"]).render, "report.json");
 });
