@@ -5159,7 +5159,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(blobRecovered.bytes, Buffer.from(blobBytes),
         "Workerd D1 preserves BLOB NUL, BOM, malformed UTF-8 and genuine U+FFFD bytes exactly");
 
-      const nulTextSnapshot = "prefix\\u0000middle\\uFEFFsuffix😀";
+      const nulTextSnapshot = "prefix" + String.fromCharCode(0) + "middle" + String.fromCharCode(0xfeff) + "suffix😀";
       await insertAudit.bind(
         "audit-text-nul-snapshot", "videos", "target-text-nul", "UPDATE", actorId, null,
         "normal", "none", "not_restorable", Buffer.byteLength(nulTextSnapshot, "utf8"),
