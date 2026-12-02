@@ -14,5 +14,6 @@ export * from "./memberInputs.ts";
 export * from "./memberSubmission.ts";
 export * from "./memberSubmissionCompare.ts";
 export * from "./videoFormSchema.ts";
+export * from "./socialLinks.ts";
 export * from "./youtubeId.ts";
 export * from "./customAnswers.ts";

@@ -121,7 +121,8 @@
     "./video/memberChapterIdentity": "./src/video/memberChapterIdentity.ts",
     "./video/softwareLabels": "./src/video/softwareLabels.ts",
     "./video/computeEditSections": "./src/video/computeEditSections.ts",
-    "./video/staticRebuildFlags": "./src/video/staticRebuildFlags.ts"
+    "./video/staticRebuildFlags": "./src/video/staticRebuildFlags.ts",
+    "./video/updatePayload": "./src/video/updatePayload.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
