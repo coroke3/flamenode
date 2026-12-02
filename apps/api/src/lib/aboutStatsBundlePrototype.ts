@@ -161,3 +161,32 @@ export async function createAboutStatsBundlePrototypeResponse(
     cacheKey: resolved.cacheKey,
   };
 }
+
+export type AboutStatsBundleCache = {
+  match(key: Request): Promise<Response | undefined>;
+  put(key: Request, response: Response): Promise<void>;
+};
+
+/** Unmounted Cache API adapter: validate before matching; cache failures are non-fatal. */
+export async function createAboutStatsBundleCachedResponse(
+  descriptor: unknown,
+  expectedActivationEpoch: unknown,
+  origin: string,
+  cache: AboutStatsBundleCache | null,
+): Promise<{ response: Response; cacheState: "BYPASS" | "HIT" | "MISS" }> {
+  const result = await createAboutStatsBundlePrototypeResponse(descriptor, expectedActivationEpoch, origin);
+  if (!cache || !result.cacheKey) return { response: result.response, cacheState: "BYPASS" };
+  const key = new Request(result.cacheKey, { method: "GET" });
+  try {
+    const cached = await cache.match(key);
+    if (cached) return { response: cached, cacheState: "HIT" };
+  } catch {
+    // Preserve the current route's best-effort Cache API policy.
+  }
+  try {
+    await cache.put(key, result.response.clone());
+  } catch {
+    // A cache failure must not turn verified data into an error response.
+  }
+  return { response: result.response, cacheState: "MISS" };
+}

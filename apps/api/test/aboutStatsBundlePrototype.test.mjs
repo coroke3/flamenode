@@ -13,6 +13,7 @@ import {
   ABOUT_STATS_BUNDLE_KEY,
   ABOUT_STATS_BUNDLE_MAX_BYTES,
   createAboutStatsBundlePrototypeResponse,
+  createAboutStatsBundleCachedResponse,
   resolveAboutStatsBundlePrototype,
 } from "../src/lib/aboutStatsBundlePrototype.ts";
 import {
@@ -447,6 +448,99 @@ test("U02b atomic emitter rename failure preserves previous descriptor and clean
   assertNoEmitterStaging(f);
 });
 
+
+function bundleCacheFixture(matchError = false, putError = false) {
+  const data = new Map();
+  const log = [];
+  return {
+    log,
+    cache: {
+      async match(key) {
+        log.push(["match", key.url, key.method]);
+        if (matchError) throw new Error("match failure");
+        return data.get(key.url)?.clone();
+      },
+      async put(key, value) {
+        log.push(["put", key.url, key.method]);
+        if (putError) throw new Error("put failure");
+        data.set(key.url, value.clone());
+      },
+    },
+  };
+}
+
+async function assertBundleCacheSuccess(result, stats, state) {
+  assert.equal(result.response.status, 200);
+  assert.equal(result.cacheState, state);
+  assert.equal(result.response.headers.get("Cache-Control"), "public, max-age=300, stale-while-revalidate=1800");
+  assert.equal(result.response.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.deepEqual(await result.response.json(), { stats });
+}
+
+async function assertBundleCacheUnavailable(result) {
+  assert.equal(result.cacheState, "BYPASS");
+  assert.equal(result.response.status, 503);
+  assert.equal(result.response.headers.get("Cache-Control"), "no-store");
+  assert.equal(result.response.headers.get("Retry-After"), "30");
+  assert.deepEqual(await result.response.json(), { stats: null });
+}
+
+test("U02b cache adapter without a cache preserves a verified response", async () => {
+  await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, null), statsA, "BYPASS");
+});
+
+test("U02b cache adapter uses one GET key on miss and hit", async () => {
+  const f = bundleCacheFixture();
+  await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, f.cache), statsA, "MISS");
+  await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, f.cache), statsA, "HIT");
+  assert.deepEqual(f.log.map(x => x[0]), ["match", "put", "match"]);
+  assert.ok(f.log.every(x => x[2] === "GET"));
+  assert.equal(new Set(f.log.map(x => x[1])).size, 1);
+});
+
+for (const [label, match, put] of [["match", true, false], ["put", false, true], ["both", true, true]]) {
+  test("U02b cache adapter " + label + " failure preserves 200", async () => {
+    const f = bundleCacheFixture(match, put);
+    await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, f.cache), statsA, "MISS");
+    assert.deepEqual(f.log.map(x => x[0]), ["match", "put"]);
+  });
+}
+
+test("U02b cache adapter synchronous cache exceptions preserve 200", async () => {
+  const log = [];
+  await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, {
+    match() { log.push("match"); throw new Error("sync match"); },
+    put() { log.push("put"); throw new Error("sync put"); },
+  }), statsA, "MISS");
+  assert.deepEqual(log, ["match", "put"]);
+});
+
+for (const [name, candidate, epoch] of [
+  ["missing", null, 7],
+  ["stale", descriptor(), 8],
+  ["corrupt", { ...descriptor(), payloadJson: JSON.stringify(statsB) }, 7],
+  ["oversized", { ...descriptor(), payloadJson: "x".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES + 1) }, 7],
+  ["extra", { ...descriptor(), extra: true }, 7],
+]) {
+  test("U02b cache adapter rejects " + name + " without accessing a warm cache", async () => {
+    const f = bundleCacheFixture();
+    await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, f.cache), statsA, "MISS");
+    f.log.length = 0;
+    await assertBundleCacheUnavailable(await createAboutStatsBundleCachedResponse(candidate, epoch, ORIGIN, f.cache));
+    assert.deepEqual(f.log, []);
+  });
+}
+
+test("U02b cache adapter isolates A, B and rollback by epoch and content", async () => {
+  const f = bundleCacheFixture();
+  await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(statsA, 7), 7, ORIGIN, f.cache), statsA, "MISS");
+  await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(statsB, 8), 8, ORIGIN, f.cache), statsB, "MISS");
+  await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(statsA, 9), 9, ORIGIN, f.cache), statsA, "MISS");
+  await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(statsA, 9), 9, ORIGIN, f.cache), statsA, "HIT");
+  assert.equal(new Set(f.log.map(x => x[1])).size, 3);
+});
+
+
 async function reserveLoopbackPort() {
   const server = createServer();
   await new Promise((resolve, reject) => {
@@ -515,7 +609,7 @@ test("U02b prototype is packaged with the Hono Worker and switches Cache API fro
       'import { aboutStatsBundleDescriptor as descriptorA } from "./aboutStatsBundleA.ts";',
       'import { aboutStatsBundleDescriptor as descriptorB } from "./aboutStatsBundleB.ts";',
       'import { aboutStatsBundleDescriptor as descriptorRollback } from "./aboutStatsBundleRollback.ts";',
-      'import { createAboutStatsBundlePrototypeResponse } from "../../src/lib/aboutStatsBundlePrototype.ts";',
+      'import { createAboutStatsBundlePrototypeResponse, createAboutStatsBundleCachedResponse } from "../../src/lib/aboutStatsBundlePrototype.ts";',
       "let activeDescriptor = descriptorA;",
       "let expectedActivationEpoch = 7;",
       'worker.get("/__about-stats-bundle-probe/health", c => c.text("ready"));',
@@ -524,20 +618,39 @@ test("U02b prototype is packaged with the Hono Worker and switches Cache API fro
       'worker.get("/__about-stats-bundle-probe/stale-a", async c => { const result = await createAboutStatsBundlePrototypeResponse(descriptorA, expectedActivationEpoch, new URL(c.req.url).origin); return result.response; });',
       'worker.get("/__about-stats-bundle-probe/stale-b", async c => { const result = await createAboutStatsBundlePrototypeResponse(descriptorB, expectedActivationEpoch, new URL(c.req.url).origin); return result.response; });',
       'worker.get("/__about-stats-bundle-probe/current", async c => {',
-      "  const result = await createAboutStatsBundlePrototypeResponse(activeDescriptor, expectedActivationEpoch, new URL(c.req.url).origin);",
-      "  if (!result.cacheKey) return result.response;",
-      "  const cache = caches.default;",
-      "  const key = new Request(result.cacheKey);",
-      "  const cached = await cache.match(key);",
-      "  if (cached) {",
-      '    const hit = new Response(cached.body, { status: cached.status, headers: cached.headers });',
-      '    hit.headers.set("X-Cache-Probe", "HIT");',
-      "    return hit;",
-      "  }",
-      '  const miss = new Response(result.response.body, { status: result.response.status, headers: result.response.headers });',
-      '  miss.headers.set("X-Cache-Probe", "MISS");',
-      "  await cache.put(key, miss.clone());",
-      "  return miss;",
+      "  const result = await createAboutStatsBundleCachedResponse(activeDescriptor, expectedActivationEpoch, new URL(c.req.url).origin, caches.default);",
+      "  const response = new Response(result.response.body, { status: result.response.status, headers: result.response.headers });",
+      '  response.headers.set("X-Cache-Probe", result.cacheState);',
+      "  return response;",
+      "});",
+      // Only this disposable wrapper exposes fault injection; never a production route.
+      'worker.get("/__about-stats-bundle-probe/fault", async c => {',
+      '  const mode = c.req.query("mode");',
+      "  let candidate: unknown = activeDescriptor;",
+      "  let epoch = expectedActivationEpoch;",
+      '  if (mode === "missing") candidate = null;',
+      '  if (mode === "stale") epoch += 1;',
+      '  if (mode === "corrupt") candidate = { ...activeDescriptor, payloadSha256: "0".repeat(64) };',
+      '  if (mode === "oversized") candidate = { ...activeDescriptor, payloadJson: "x".repeat(65537) };',
+      '  if (mode === "extra") candidate = { ...activeDescriptor, extra: true };',
+      "  const calls: string[] = [];",
+      "  const result = await createAboutStatsBundleCachedResponse(candidate, epoch, new URL(c.req.url).origin, {",
+      "    async match(key: Request) {",
+      '      calls.push("match");',
+      '      if (mode === "match" || mode === "both") throw new Error("injected match failure");',
+      '      if (mode === "put") return undefined;',
+      "      return caches.default.match(key);",
+      "    },",
+      "    async put(key: Request, value: Response) {",
+      '      calls.push("put");',
+      '      if (mode === "put" || mode === "both") throw new Error("injected put failure");',
+      "      await caches.default.put(key, value);",
+      "    },",
+      "  });",
+      "  const response = new Response(result.response.body, { status: result.response.status, headers: result.response.headers });",
+      '  response.headers.set("X-Cache-Probe", result.cacheState);',
+      '  response.headers.set("X-Cache-Calls", calls.join(","));',
+      "  return response;",
       "});",
       "export default worker;",
     ].join("\n"), "utf8");
@@ -630,6 +743,29 @@ test("U02b prototype is packaged with the Hono Worker and switches Cache API fro
     assert.equal(bAfterStaleA.headers.get("X-Cache-Probe"), "HIT");
     assert.deepEqual(await bAfterStaleA.json(), { stats: statsB },
       "stale A must not replace or bypass the active B cache entry");
+
+
+    for (const mode of ["missing", "stale", "corrupt", "oversized", "extra"]) {
+      const failure = await fetch(baseUrl + "/__about-stats-bundle-probe/fault?mode=" + mode);
+      assert.equal(failure.status, 503, mode);
+      assert.equal(failure.headers.get("Cache-Control"), "no-store", mode);
+      assert.equal(failure.headers.get("Retry-After"), "30", mode);
+      assert.equal(failure.headers.get("X-Cache-Probe"), "BYPASS", mode);
+      assert.equal(failure.headers.get("X-Cache-Calls"), "", mode);
+      assert.deepEqual(await failure.json(), { stats: null }, mode);
+    }
+    for (const mode of ["match", "put", "both"]) {
+      const failure = await fetch(baseUrl + "/__about-stats-bundle-probe/fault?mode=" + mode);
+      assert.equal(failure.status, 200, mode);
+      assert.equal(failure.headers.get("Cache-Control"), "public, max-age=300, stale-while-revalidate=1800", mode);
+      assert.equal(failure.headers.get("X-Cache-Probe"), "MISS", mode);
+      assert.equal(failure.headers.get("X-Cache-Calls"), "match,put", mode);
+      assert.deepEqual(await failure.json(), { stats: statsB }, mode);
+    }
+    const bAfterFaults = await getCurrent("?after=faults");
+    assert.equal(bAfterFaults.status, 200);
+    assert.equal(bAfterFaults.headers.get("X-Cache-Probe"), "HIT");
+    assert.deepEqual(await bAfterFaults.json(), { stats: statsB });
 
     const activateRollback = await fetch(baseUrl + "/__about-stats-bundle-probe/activate-rollback", { method: "POST" });
     assert.equal(activateRollback.status, 204);
