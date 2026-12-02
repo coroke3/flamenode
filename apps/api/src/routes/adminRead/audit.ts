@@ -1588,9 +1588,19 @@ export async function readStagedAuditList(
   try {
     const filter = prepareAuditListFilter(q);
     limit = filter.limit;
-    const { results } = await db.prepare(buildStagedAuditListComposedSql(filter.where))
+    const result = await db.prepare(buildStagedAuditListComposedSql(filter.where))
       .bind(...filter.params, limit).all<Record<string, unknown>>();
-    const receipt = decodeStagedAuditComposedListReceipt(results);
+    // A failed D1 operation is never an authoritative list, even if the
+    // provider also returns plausible rows. Require own data properties
+    // and do not invoke getters on a malformed adapter result.
+    if (typeof result !== "object" || result === null || Array.isArray(result)) {
+      return { limit, receipt: unavailable() };
+    }
+    const success = Object.getOwnPropertyDescriptor(result, "success");
+    if (success?.value !== true) return { limit, receipt: unavailable() };
+    const results = Object.getOwnPropertyDescriptor(result, "results");
+    if (!results || !("value" in results)) return { limit, receipt: unavailable() };
+    const receipt = decodeStagedAuditComposedListReceipt(results.value);
     // The receipt cannot describe a larger selected prefix than requested.
     // Do not expose provider headers on rejected receipts.
     if (receipt.status === "unavailable" || !receipt.header ||

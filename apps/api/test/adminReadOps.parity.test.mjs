@@ -1518,6 +1518,7 @@ if (runUnderRootTsx(import.meta.url)) {
       insert(db, "audit_logs", { id: "adapter-c", table_name: "events", target_id: "target",
         operation: "CREATE", actor_user_id: "other", created_at: T0+2 });
       let prepares=0, binds=0, reads=0, transform = rows => rows, seen;
+      let wrapResult = results => ({success: true, results});
       const d1 = { prepare(sql) {
         prepares++;
         return { bind(...params) {
@@ -1525,7 +1526,7 @@ if (runUnderRootTsx(import.meta.url)) {
           seen = {sql,params};
           return { async all() {
             reads++;
-            return {results: transform(db.prepare(sql).all(...params))};
+            return wrapResult(transform(db.prepare(sql).all(...params)));
           }, async first() {
             reads++;
             return db.prepare(sql).get(...params) ?? null;
@@ -1604,6 +1605,30 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.deepEqual(await readStagedAuditList(d1,query("limit=1")),{limit:1,receipt:unavailable});
         assert.equal(reads-before,1);
       }
+      // A valid row array with a failed or malformed operation envelope
+      // must not be accepted, retried, or exposed through the decoder.
+      transform = rows => rows;
+      let envelopeGetters = 0;
+      for (const invalidEnvelope of [
+        results => ({success: false, results}),
+        results => ({results}),
+        results => ({success: 1, results}),
+        results => Object.create({success: true, results}),
+        results => ({success: true, get results(){envelopeGetters++; return results;}}),
+        results => ({get success(){envelopeGetters++; return true;}, results}),
+        results => new Proxy({success: true, results}, {
+          getOwnPropertyDescriptor(){throw Error("PRIVATE_ENVELOPE_PROXY");},
+        }),
+        () => null,
+        results => Object.assign([], {success: true, results}),
+      ]) {
+        wrapResult = invalidEnvelope;
+        const before = [prepares,binds,reads];
+        assert.deepEqual(await readStagedAuditList(d1,query("limit=1")), {limit:1,receipt:unavailable});
+        assert.deepEqual([prepares,binds,reads], before.map(value => value + 1));
+      }
+      assert.equal(envelopeGetters, 0);
+      wrapResult = results => ({success: true, results});
       const before=[prepares,binds,reads];
       assert.deepEqual(await readStagedAuditList(d1,()=>{throw Error("PRIVATE_INPUT");}),
         {limit:50,receipt:unavailable});
