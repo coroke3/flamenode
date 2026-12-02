@@ -91,16 +91,18 @@ export async function loadAdminVideoDetail(
   try {
     url = "/api/admin-read/videos/" + encodedId + (event ? "?event=" + encodeURIComponent(event) : "");
   } catch { return { status: "invalid" }; }
-  // Redirects and unreadable HTTP 200 responses are not authoritative private
-  // receipts. Evict same-key cached details and controls instead of preserving
-  // them as for ordinary transient failures. Never read a redirect body.
+  // Redirected, opaque and incomplete successful responses are not authoritative
+  // private receipts. Evict same-key cached details and controls instead of
+  // preserving them as for ordinary transient failures. Never read their bodies.
   let invalidReceipt = false;
   const response = await getJson<unknown>(async (path, init) => {
     const received = await fetchFn(path, { ...init, redirect: "manual" });
     if (received.redirected || received.type === "opaqueredirect" ||
-        (received.status >= 300 && received.status < 400)) {
+        received.type === "opaque" || received.status === 0 ||
+        (received.status >= 300 && received.status < 400) ||
+        (received.status > 200 && received.status < 300)) {
       invalidReceipt = true;
-      throw new Error("Unexpected admin video detail redirect");
+      throw new Error("Unexpected admin video detail receipt");
     }
     invalidReceipt = received.status === 200;
     return received;

@@ -934,7 +934,8 @@ test("MIG-0729 U02: mounted detail rejects another event response before enablin
 });
 
 test("MIG-0729 U02: same-key invalid detail refresh evicts private content and controls but 503 retains CURRENT state", async () => {
-  for (const failure of ["event", "video", "schema", "json", "stream", "redirect", "opaque-redirect", "redirected-200", "503", "network", "403"]) {
+  for (const failure of ["event", "video", "schema", "json", "stream", "redirect", "opaque-redirect",
+    "redirected-200", "opaque", "status-zero", "partial-206", "empty-204", "503", "network", "403"]) {
     await withMutationDom(async ({ dom, root }) => {
       const gets = [], posts = [];
       const initial = {
@@ -961,6 +962,15 @@ test("MIG-0729 U02: same-key invalid detail refresh evicts private content and c
             status: failure === "redirect" ? 307 : failure === "opaque-redirect" ? 0 : 200,
             type: failure === "opaque-redirect" ? "opaqueredirect" : "basic",
             redirected: failure === "redirected-200",
+            json: async () => { throw new Error("PRIVATE_PROVIDER_DETAIL"); },
+          };
+        }
+        if (["opaque", "status-zero", "partial-206", "empty-204"].includes(failure)) {
+          assert.equal(init.redirect, "manual");
+          return {
+            status: failure === "partial-206" ? 206 : failure === "empty-204" ? 204 : 0,
+            type: failure === "opaque" ? "opaque" : "basic",
+            redirected: false,
             json: async () => { throw new Error("PRIVATE_PROVIDER_DETAIL"); },
           };
         }
@@ -1375,6 +1385,44 @@ test("MIG-0729 U01: review presentation distinguishes missing summary from zero"
         });
       }
     }
+  }
+});
+
+test("MIG-0729 U02: opaque and non-200 successful detail receipts invalidate without reading or replay", async () => {
+  const payload = { ...detail, event: null };
+  const receipts = [
+    { status: 0, type: "opaque" },
+    { status: 0, type: "error" },
+    { status: 200, type: "opaque" },
+    { status: 403, type: "opaque" },
+    ...Array.from({ length: 99 }, (_, i) => ({ status: i + 201, type: "basic" })),
+  ];
+  for (const receipt of receipts) {
+    for (const abort of [false, true]) {
+      let calls = 0, bodyReads = 0;
+      const controller = new AbortController();
+      const result = await loadAdminVideoDetail(async (path, init) => {
+        calls++;
+        assert.equal(path, "/api/admin-read/videos/video-1");
+        assert.equal(init.method, "GET");
+        assert.equal(init.redirect, "manual");
+        assert.equal(init.cache, "no-store");
+        assert.equal(init.credentials, "same-origin");
+        assert.equal(init.signal, controller.signal);
+        if (abort) controller.abort();
+        return { ...receipt, redirected: false, json: async () => { bodyReads++; return payload; } };
+      }, "video-1", null, controller.signal);
+      assert.deepEqual(result, { status: abort ? "unavailable" : "invalid" });
+      assert.equal(calls, 1);
+      assert.equal(bodyReads, 0);
+    }
+  }
+  assert.deepEqual(await loadAdminVideoDetail(async () => json(200, payload), "video-1", null),
+    { status: "ok", data: payload });
+  for (const [status, expected] of [[401, "anonymous"], [403, "forbidden"],
+    [404, "notFound"], [501, "unsupported"], [503, "unavailable"]]) {
+    assert.deepEqual(await loadAdminVideoDetail(async () => json(status, {}), "video-1", null),
+      { status: expected });
   }
 });
 
