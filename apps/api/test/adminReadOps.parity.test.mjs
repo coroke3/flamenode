@@ -1743,6 +1743,7 @@ if (runUnderRootTsx(import.meta.url)) {
       summarizeStagedAuditListDiffHex,
       decodeStagedAuditSnapshotReceipt,
       decodeStagedAuditComposedListReceipt,
+      prepareStagedAuditSnapshotPinFromListRow,
       STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT,
     } = await import("../src/routes/adminRead/audit.ts");
     const db = createSqlite();
@@ -1987,6 +1988,39 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(decodedEmpty.status, "available");
       assert.deepEqual(decodedEmpty.rows, []);
       assert.deepEqual(decodedEmpty.operators, []);
+
+      // Exercise the SQL identity budget, not only synthetic decoder inputs.
+      // The fixed reservation includes the exact raw hex identity allowance;
+      // one additional byte must cut off the row before any deferred pin.
+      for (const [index, actor] of ["b", "\u00e9", "\u65e5", "\ud83d\ude00", "\uFEFF", "\uFFFD"].entries()) {
+        for (const overflow of [0, 1]) {
+          const target = `decoder-id-boundary-${index}-${overflow}`;
+          const fixed = 1536 + 4 + ["videos", target, "UPDATE", null,
+            "normal", "none", "not_restorable"].reduce((sum, value) =>
+              sum + Buffer.byteLength(JSON.stringify(value), "utf8"), 0);
+          const combinedBytes = Math.floor((4096 - fixed) / 6) + overflow;
+          const prefix = `boundary-${index}-${overflow}:`;
+          const id = prefix + "a".repeat(combinedBytes - Buffer.byteLength(actor, "utf8") - prefix.length);
+          add(id, target, 4100 + index * 2 + overflow, { actorUserId: actor, actor: "{}" });
+          const raw = query.all(target, 1);
+          const decoded = decodeStagedAuditComposedListReceipt(raw);
+          assert.equal(raw[0].selected_count, 1);
+          if (overflow === 0) {
+            assert.equal(decoded.status, "available");
+            assert.equal(decoded.rows.length, 1);
+            assert.equal(decoded.rows[0].id, id);
+            assert.equal(decoded.rows[0].actor_user_id, actor);
+            assert.equal(decoded.rows[0].identity_weight, fixed + 6 * combinedBytes);
+            assert.equal(prepareStagedAuditSnapshotPinFromListRow(decoded.rows[0], T0)?.id, id);
+          } else {
+            assert.equal(decoded.status, "truncated");
+            assert.equal(decoded.header.identity_cutoff, 1);
+            assert.equal(decoded.header.first_identity_unavailable, 1);
+            assert.deepEqual(decoded.rows, []);
+            assert.deepEqual(decoded.operators, []);
+          }
+        }
+      }
 
       add("decoder-new", "decoder-clean", 4000);
       add("decoder-old", "decoder-clean", 3999, { actorUserId: "u_decoder_missing" });
