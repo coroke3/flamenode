@@ -10,17 +10,18 @@ const makeRow = (id, props = {}) => ({
   id, event_id: "event_1", status: "available", slot_label: "old",
   reserved_by_user_id: null, x_user_id: null,
   reserved_x_id_snapshot: null, display_name: null,
-  reservation_group_id: null, video_id: null, updated_at: 100, version: 2,
+  reservation_group_id: null, video_id: null, start_time: null, sort_order: 0,
+  updated_at: 100, version: 2,
   ...props,
 });
 const columns = [
   "id","event_id","status","slot_label","reserved_by_user_id","x_user_id",
   "reserved_x_id_snapshot","display_name","reservation_group_id","video_id",
-  "updated_at","version",
+  "start_time","sort_order","updated_at","version",
 ];
 function setup(rows) {
   const db = new DatabaseSync(":memory:");
-  db.exec("CREATE TABLE slots (id TEXT PRIMARY KEY, event_id TEXT, status TEXT, slot_label TEXT, reserved_by_user_id TEXT, x_user_id TEXT, reserved_x_id_snapshot TEXT, display_name TEXT, reservation_group_id TEXT, video_id TEXT, updated_at INTEGER, version INTEGER)");
+  db.exec("CREATE TABLE slots (id TEXT PRIMARY KEY, event_id TEXT, status TEXT, slot_label TEXT, reserved_by_user_id TEXT, x_user_id TEXT, reserved_x_id_snapshot TEXT, display_name TEXT, reservation_group_id TEXT, video_id TEXT, start_time INTEGER, sort_order INTEGER, updated_at INTEGER, version INTEGER)");
   const insert = db.prepare("INSERT INTO slots VALUES ("+columns.map(()=>"?").join(",")+")");
   for (const row of rows) insert.run(...columns.map(k => row[k]));
   return db;
@@ -213,5 +214,72 @@ test("MIG-0656: batch updates preserve safe successor versions without restricti
         } finally { db.close(); }
       }
     }
+  }
+});
+
+
+
+test("MIG-0656: batch DML fences all strict-audit fields before committing", () => {
+  const changes = [
+    ["reserved_by_user_id", "other-user"], ["x_user_id", "other-x"],
+    ["reserved_x_id_snapshot", "other-snapshot"], ["display_name", "other-name"],
+    ["slot_label", "other-label"], ["reservation_group_id", "other-group"],
+    ["video_id", "other-video"], ["start_time", 300], ["sort_order", 8],
+    ["updated_at", 101], ["version", 4], ["display_name", Buffer.from("name")],
+    ["slot_label", "prefix\0different"], ["start_time", null], ["sort_order", 0.5],
+  ];
+  for (const kind of ["delete-available", "release-reserved", "update-labels"]) {
+    const status = kind === "release-reserved" ? "reserved" : "available";
+    for (const [column, value] of changes.concat(
+      kind === "update-labels" ? [["status", "submitted"]] : [],
+    )) {
+      const rows = ["a", "b", "c"].map(id => makeRow(id, {
+        status, reserved_by_user_id: "user", x_user_id: "x",
+        reserved_x_id_snapshot: "snapshot", display_name: "name",
+        slot_label: "prefix\0original", start_time: 200, sort_order: 1, video_id: "video",
+      }));
+      const db = setup(rows);
+      try {
+        db.prepare("UPDATE slots SET " + column + "=? WHERE id='c'").run(value);
+        const before = db.prepare("SELECT *, hex(CAST(slot_label AS BLOB)) AS raw_label FROM slots ORDER BY id").all();
+        const plan = buildSlotBatchAtomicPlan({ kind, eventId: "event_1", rows, updatedAt: 201, label: "new" });
+        const compiled = dialect.sqlToQuery(plan.mutationStatement);
+        assert.ok(compiled.params.length <= 4);
+        db.exec("BEGIN");
+        // The full DML predicate is independently necessary even when the
+        // reserved-group precondition also catches some of these changes.
+        assert.equal(db.prepare(compiled.sql).run(...compiled.params).changes, 2, kind + "/" + column);
+        assert.throws(() => db.prepare(
+          "SELECT CASE WHEN changes() = ? THEN 1 ELSE json_extract('not-valid-json', '$') END"
+        ).get(plan.expectedMutationChanges));
+        db.exec("ROLLBACK");
+        assert.deepEqual(db.prepare("SELECT *, hex(CAST(slot_label AS BLOB)) AS raw_label FROM slots ORDER BY id").all(),
+          before, kind + "/" + column);
+      } finally { db.close(); }
+    }
+  }
+});
+
+test("MIG-0656: complete CAS keeps unchanged Unicode/NUL/NULL and any-status label edits", () => {
+  for (const kind of ["delete-available", "release-reserved", "update-labels"]) {
+    const rows = ["a", "b", "c"].map((id, i) => makeRow(id, {
+      status: kind === "update-labels" ? ["available", "reserved", "submitted"][i]
+        : kind === "release-reserved" ? "reserved" : "available",
+      slot_label: ["日本語😀", "prefix\0suffix", null][i],
+      display_name: ["\ufffd", "e\u0301", null][i],
+      start_time: [100, null, 200][i], sort_order: i,
+    }));
+    const db = setup(rows);
+    try {
+      assert.equal(run(db, { kind, eventId: "event_1", rows, updatedAt: 300, label: "new" }), 3);
+    } finally { db.close(); }
+  }
+  const row = makeRow("a");
+  for (const field of columns) {
+    const incomplete = { ...row };
+    delete incomplete[field];
+    assert.throws(() => buildSlotBatchCasMutation({
+      kind: "delete-available", eventId: "event_1", rows: [incomplete],
+    }), /slot_batch_mutation_invalid_snapshot/);
   }
 });

@@ -8,15 +8,11 @@
  */
 import { sql, type SQL } from "@flamenode/server-core/sql";
 import { MAX_ATOMIC_SLOT_WRITE_ROWS } from "./slotWriteSelection.ts";
-import { buildSlotReservedReleasePrecondition, type SlotReleaseSnapshotRow } from "./slotWriteAssertions.ts";
+import { buildSlotReservedReleasePrecondition } from "./slotWriteAssertions.ts";
+import { isCompleteSlotAuditRow, type SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
 
-export type SlotBatchCasRow = {
-  id: string;
-  event_id: string;
-  version: number;
-  updated_at: number;
-  reserved_x_id_snapshot: string | null;
-};
+/** The CAS must prove the complete fourteen-column strict-audit image. */
+export type SlotBatchCasRow = SlotLabelWriteRow;
 
 export type SlotBatchMutationInput = {
   kind: "delete-available" | "release-reserved" | "update-labels";
@@ -40,16 +36,12 @@ export function buildSlotBatchCasMutation(input: SlotBatchMutationInput): SQL {
     throw new Error("slot_batch_mutation_invalid_input");
   }
   for (const row of input.rows) {
-    if (!row || typeof row.id !== "string" || !row.id.trim() ||
+    if (!isCompleteSlotAuditRow(row) || !row.id.trim() ||
         row.id !== row.id.trim() || ids.has(row.id) ||
         row.event_id !== eventId ||
-        !Number.isSafeInteger(row.version) || row.version < 0 ||
         // Deletes have no successor; updates must keep the next version
         // within the same safe-integer contract as the read-time receipt.
-        (input.kind !== "delete-available" && row.version >= Number.MAX_SAFE_INTEGER) ||
-        !Number.isSafeInteger(row.updated_at) ||
-        (row.reserved_x_id_snapshot !== null &&
-         typeof row.reserved_x_id_snapshot !== "string")) {
+        (input.kind !== "delete-available" && row.version >= Number.MAX_SAFE_INTEGER)) {
       throw new Error("slot_batch_mutation_invalid_snapshot");
     }
     ids.add(row.id);
@@ -64,21 +56,58 @@ export function buildSlotBatchCasMutation(input: SlotBatchMutationInput): SQL {
   }
   const snapshot = JSON.stringify(input.rows.map((row) => ({
     id: row.id,
-    version: row.version,
-    updated_at: row.updated_at,
+    event_id: row.event_id,
+    reserved_by_user_id: row.reserved_by_user_id,
+    x_user_id: row.x_user_id,
     reserved_x_id_snapshot: row.reserved_x_id_snapshot,
+    display_name: row.display_name,
+    slot_label: row.slot_label,
+    start_time: row.start_time,
+    sort_order: row.sort_order,
+    reservation_group_id: row.reservation_group_id,
+    video_id: row.video_id,
+    status: row.status,
+    updated_at: row.updated_at,
+    version: row.version,
   })));
 
-  // Use SQLite IS for nullable snapshots. CAS checks happen in the actual
-  // DML, not only in an earlier SELECT, and values remain SQL bind parameters.
+  // Keep the ID lookup and one bound JSON1 receipt. Check each audit column
+  // in the DML itself, including storage class and nullable byte-exact TEXT.
+  // Even if a legacy writer fails to bump a revision, an old before-image
+  // must not authorize a changed row. Any short change count rolls back the
+  // entire caller batch, including audits, notifications and Queue intents.
   const predicate = sql`
     EXISTS (
       SELECT 1 FROM json_each(${snapshot}) AS expected
       WHERE json_extract(expected.value, '$.id') = slots.id
-        AND json_extract(expected.value, '$.version') = slots.version
-        AND json_extract(expected.value, '$.updated_at') = slots.updated_at
-        AND json_extract(expected.value, '$.reserved_x_id_snapshot')
-            IS slots.reserved_x_id_snapshot
+        AND typeof(slots.id) = json_type(expected.value, '$.id')
+        AND CAST(slots.id AS BLOB) IS CAST(json_extract(expected.value, '$.id') AS BLOB)
+        AND typeof(slots.event_id) = json_type(expected.value, '$.event_id')
+        AND CAST(slots.event_id AS BLOB) IS CAST(json_extract(expected.value, '$.event_id') AS BLOB)
+        AND typeof(slots.reserved_by_user_id) = json_type(expected.value, '$.reserved_by_user_id')
+        AND CAST(slots.reserved_by_user_id AS BLOB) IS CAST(json_extract(expected.value, '$.reserved_by_user_id') AS BLOB)
+        AND typeof(slots.x_user_id) = json_type(expected.value, '$.x_user_id')
+        AND CAST(slots.x_user_id AS BLOB) IS CAST(json_extract(expected.value, '$.x_user_id') AS BLOB)
+        AND typeof(slots.reserved_x_id_snapshot) = json_type(expected.value, '$.reserved_x_id_snapshot')
+        AND CAST(slots.reserved_x_id_snapshot AS BLOB) IS CAST(json_extract(expected.value, '$.reserved_x_id_snapshot') AS BLOB)
+        AND typeof(slots.display_name) = json_type(expected.value, '$.display_name')
+        AND CAST(slots.display_name AS BLOB) IS CAST(json_extract(expected.value, '$.display_name') AS BLOB)
+        AND typeof(slots.slot_label) = json_type(expected.value, '$.slot_label')
+        AND CAST(slots.slot_label AS BLOB) IS CAST(json_extract(expected.value, '$.slot_label') AS BLOB)
+        AND typeof(slots.start_time) = json_type(expected.value, '$.start_time')
+        AND slots.start_time IS json_extract(expected.value, '$.start_time')
+        AND typeof(slots.sort_order) = json_type(expected.value, '$.sort_order')
+        AND slots.sort_order IS json_extract(expected.value, '$.sort_order')
+        AND typeof(slots.reservation_group_id) = json_type(expected.value, '$.reservation_group_id')
+        AND CAST(slots.reservation_group_id AS BLOB) IS CAST(json_extract(expected.value, '$.reservation_group_id') AS BLOB)
+        AND typeof(slots.video_id) = json_type(expected.value, '$.video_id')
+        AND CAST(slots.video_id AS BLOB) IS CAST(json_extract(expected.value, '$.video_id') AS BLOB)
+        AND typeof(slots.status) = json_type(expected.value, '$.status')
+        AND CAST(slots.status AS BLOB) IS CAST(json_extract(expected.value, '$.status') AS BLOB)
+        AND typeof(slots.updated_at) = json_type(expected.value, '$.updated_at')
+        AND slots.updated_at IS json_extract(expected.value, '$.updated_at')
+        AND typeof(slots.version) = json_type(expected.value, '$.version')
+        AND slots.version IS json_extract(expected.value, '$.version')
     )
   `;
   if (kind === "delete-available") {
@@ -115,15 +144,7 @@ export function buildSlotBatchCasMutation(input: SlotBatchMutationInput): SQL {
  * mutateWithAudit MUST still supply strict before/after audits + queue and
  * notification effects. This is offline-only, not an API endpoint.
  */
-export type SlotBatchAtomicPlanInput =
-  | (Omit<SlotBatchMutationInput, "kind" | "rows"> & {
-      kind: "release-reserved";
-      rows: readonly SlotReleaseSnapshotRow[];
-    })
-  | (Omit<SlotBatchMutationInput, "kind" | "rows"> & {
-      kind: "delete-available" | "update-labels";
-      rows: readonly SlotBatchCasRow[];
-    });
+export type SlotBatchAtomicPlanInput = SlotBatchMutationInput;
 
 export function buildSlotBatchAtomicPlan(input: SlotBatchAtomicPlanInput): {
   mutationStatement: SQL;
