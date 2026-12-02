@@ -133,6 +133,10 @@ export const STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT = 4 * 1024;
 // null fields, array delimiters). Not a provider wire-size guarantee.
 export const STAGED_AUDIT_METADATA_HEADER_WEIGHT = 1024;
 const STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD = 1024;
+// The composed UNION has every receipt column on every row, including NULLs.
+// Reserve for that wider row shape even when diff and metadata are masked.
+// This is conservative local JSON allocation, not measured D1 wire bytes.
+const STAGED_AUDIT_COMPOSED_ROW_OVERHEAD = 1536;
 const STAGED_AUDIT_METADATA_ROW_BUDGET =
   STAGED_AUDIT_METADATA_TOTAL_WEIGHT_LIMIT - STAGED_AUDIT_METADATA_HEADER_WEIGHT;
 
@@ -164,7 +168,9 @@ export function decodeStagedAuditMetadataIds(row: unknown): { id: string; actor_
   return { id, actor_user_id: actor };
 }
 
-export function buildStagedAuditListMetadataSql(where: string): string {
+export function buildStagedAuditListMetadataSql(where: string, composed = false): string {
+  const identityOverhead = composed
+    ? STAGED_AUDIT_COMPOSED_ROW_OVERHEAD : STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD;
   // Keep the two exact lookup identities ASCII-hex on the provider boundary.
   const hexIdentities = new Set(["a.id", "a.actor_user_id"]);
   const identityColumns = [
@@ -213,7 +219,7 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     " AND " + safeInteger("a.payload_size_bytes") +
     " AND (a.expires_at IS NULL OR " + safeInteger("a.expires_at") + ")";
   const metadataStorage = metadataColumns.map(safeText).join(" AND ");
-  const identityWeight = STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD + " + " + identityColumns.map(quoteBytes).join(" + ");
+  const identityWeight = identityOverhead + " + " + identityColumns.map(quoteBytes).join(" + ");
   const metadataWeight = "128 + " + metadataColumns.map(quoteBytes).join(" + ");
   // For ordinary faithfully decoded TEXT, JSON quoting adds at least its
   // two quote bytes; NULL is four bytes. This lower bound rejects oversized
@@ -240,7 +246,7 @@ export function buildStagedAuditListMetadataSql(where: string): string {
     // fit and JSON escaping expands past the identity limit. The total
     // includes refused identities, so an uncapped weight could otherwise
     // suppress metadata for a previously admitted prefix.
-    "    " + boundedWeight(identityColumns, STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD, identityStorage,
+    "    " + boundedWeight(identityColumns, identityOverhead, identityStorage,
       "min((" + identityWeight + "), " + (STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT + 1) + ")",
       STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT) + " AS identity_weight,",
     "    " + boundedWeight(metadataColumns, 128, metadataStorage, metadataWeight,
@@ -695,7 +701,7 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
     const metadata = readStagedAuditComposedValue(row, "metadata_weight");
     const detailsUnavailable = readStagedAuditComposedValue(row, "details_unavailable");
     if (!safeCount(identity) ||
-        identity < STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD ||
+        identity < STAGED_AUDIT_COMPOSED_ROW_OVERHEAD ||
         identity > STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT ||
         !safeCount(metadata) || metadata < 64 || !flag(detailsUnavailable)) {
       return unavailable(header);
@@ -960,7 +966,7 @@ export function buildStagedAuditListComposedSql(where: string): string {
     return source.slice(0, index) + after + source.slice(index + before.length);
   };
 
-  const metadataParsed = splitStagedSqlWith(buildStagedAuditListMetadataSql(""), "metadata");
+  const metadataParsed = splitStagedSqlWith(buildStagedAuditListMetadataSql("", true), "metadata");
   const metadata = renameStagedSqlCtes(metadataParsed, "metadata_", ["selected"]);
   const diffParsed = splitStagedSqlWith(buildStagedAuditListDiffSql(""), "diff");
   const diff = renameStagedSqlCtes(diffParsed, "diff_", ["selected"]);
@@ -1027,11 +1033,11 @@ export function buildStagedAuditListComposedSql(where: string): string {
       "operator_identity AS MATERIALIZED (",
       "  SELECT actor_user_id, id_hex, seq,",
       "    CASE WHEN typeof(id_hex) = 'text' AND length(id_hex) > 0 AND length(id_hex) % 2 = 0",
-      "      AND id_hex NOT GLOB '*[^0-9A-Fa-f]*' AND 1024 + 3 * length(id_hex) <= 4096",
-      "      THEN 1024 + 3 * length(id_hex) ELSE 4097 END AS iw,",
+      "      AND id_hex NOT GLOB '*[^0-9A-Fa-f]*' AND " + STAGED_AUDIT_COMPOSED_ROW_OVERHEAD + " + 3 * length(id_hex) <= 4096",
+      "      THEN " + STAGED_AUDIT_COMPOSED_ROW_OVERHEAD + " + 3 * length(id_hex) ELSE 4097 END AS iw,",
       "    sum(CASE WHEN typeof(id_hex) = 'text' AND length(id_hex) > 0 AND length(id_hex) % 2 = 0",
-      "      AND id_hex NOT GLOB '*[^0-9A-Fa-f]*' AND 1024 + 3 * length(id_hex) <= 4096",
-      "      THEN 1024 + 3 * length(id_hex) ELSE 4097 END)",
+      "      AND id_hex NOT GLOB '*[^0-9A-Fa-f]*' AND " + STAGED_AUDIT_COMPOSED_ROW_OVERHEAD + " + 3 * length(id_hex) <= 4096",
+      "      THEN " + STAGED_AUDIT_COMPOSED_ROW_OVERHEAD + " + 3 * length(id_hex) ELSE 4097 END)",
       "      OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) AS cumulative",
       "  FROM operator_selected",
       ")"
@@ -1371,9 +1377,9 @@ export type StagedAuditSnapshotPin = {
  * actor_snapshot_json write-once for a row. Expired/deleted/replaced rows fail
  * closed; no partial reconstruction may be retained after a failed chunk.
  */
-// Any admitted list identity consumes its 1024-byte overhead plus two
-// quote bytes and sixfold raw bytes for each of these two identifiers.
-// The remaining identity columns only reduce the available budget.
+// Even the standalone list identity consumes a 1024-byte overhead plus
+// two quote bytes and sixfold raw bytes for each identifier. The composed
+// list's larger overhead and remaining columns only tighten this upper bound.
 const STAGED_AUDIT_SNAPSHOT_PIN_ID_BYTES = Math.floor(
   (STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT - STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD - 4) / 6,
 );

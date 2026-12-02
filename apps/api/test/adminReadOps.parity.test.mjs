@@ -1846,6 +1846,28 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(cutoffRows[0].diff_weight_total, 0);
       assert.equal(cutoffRows.length, 1);
 
+      // The wide UNION row carries many NULL columns even when no metadata
+      // or diff bodies are admitted. Distinct missing actors also require
+      // a full-width operator row; reserve for both kinds, not only text.
+      for (let i = 0; i < 30; i += 1) {
+        add("w" + i, "w", 3500 + i, {
+          actorUserId: "z" + i, reason: "r".repeat(9000), before: "x".repeat(3000),
+        });
+      }
+      const wideNullRows = query.all("w", 100);
+      const wideNullHeader = wideNullRows[0];
+      const wideNullAudit = wideNullRows.filter(row => row.kind === 1);
+      const wideNullOperators = wideNullRows.filter(row => row.kind === 2);
+      assert.equal(wideNullHeader.selected_count, 30);
+      assert.ok(wideNullAudit.length > 0 && wideNullAudit.length < 30);
+      assert.equal(wideNullOperators.length, wideNullAudit.length);
+      assert.ok(wideNullAudit.every(row => row.details_unavailable === 1 && row.diff_admitted === 0));
+      assert.equal(wideNullHeader.diff_weight_total, 0);
+      assert.ok(Buffer.byteLength(JSON.stringify(wideNullRows), "utf8") <= wideNullHeader.transfer_weight_total,
+        "fully shaped masked audit/operator rows fit their composed reservation");
+      assert.ok(wideNullHeader.transfer_weight_total <= STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT);
+      assert.equal(decodeStagedAuditComposedListReceipt(wideNullRows).status, "truncated");
+
       // Verify the actual SQL's normal, empty and truncated raw receipts
       // before interpreting adversarial mutations of the same typed shape.
       const decodedExisting = decodeStagedAuditComposedListReceipt(rows);
@@ -1930,7 +1952,7 @@ if (runUnderRootTsx(import.meta.url)) {
         },
         copied => { copied[1].identity_weight++; },
         copied => { copied[1].identity_weight = 4097; },
-        copied => { copied[1].identity_weight = 1023; },
+        copied => { copied[1].identity_weight = 1535; },
         copied => { delete copied[1].identity_weight; },
         copied => { copied[1].metadata_weight = "148"; },
         copied => { copied[1].metadata_weight = 63; },
