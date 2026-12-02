@@ -37,10 +37,18 @@ function safeIconUrl(raw: string | null): string | null {
   }
 }
 
+/** Preserve the existing display normalization, but never link an unrepresentable ID. */
+function xIdPreviewSegment(normalized: string): string | null {
+  if (!normalized || normalized === "." || normalized === "..") return null;
+  try { return encodeURIComponent(normalized); }
+  catch { return null; }
+}
+
 function XIdPreview({ id, name, icon, compact = false }: {
   id: string; name?: string | null; icon?: string | null; compact?: boolean;
 }): React.ReactElement {
   const normalized = id.replace(/^@/, "");
+  const segment = xIdPreviewSegment(normalized);
   const safeIcon = safeIconUrl(icon ?? null);
   return <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
     <ManageXIcon
@@ -50,12 +58,14 @@ function XIdPreview({ id, name, icon, compact = false }: {
     />
     <span>
       <strong>{name ? name + " " : ""}@{normalized}</strong>
-      <span style={{ display: "flex", gap: 8, fontSize: 11 }}>
-        <a href={"https://x.com/" + encodeURIComponent(normalized)} target="_blank"
-          rel="noopener noreferrer">Xで確認</a>
-        <a href={"/user/" + encodeURIComponent(normalized)} target="_blank"
-          rel="noopener noreferrer">FlameNode</a>
-      </span>
+      {segment === null ? <span className="fn-td-muted">プロフィールリンクを表示できません</span> : (
+        <span style={{ display: "flex", gap: 8, fontSize: 11 }}>
+          <a href={"https://x.com/" + segment} target="_blank"
+            rel="noopener noreferrer">Xで確認</a>
+          <a href={"/user/" + segment} target="_blank"
+            rel="noopener noreferrer">FlameNode</a>
+        </span>
+      )}
     </span>
   </span>;
 }

@@ -569,3 +569,41 @@ test("U03b CURRENT profile and X preview links preserve the queue in a new tab",
   }
   assert.equal(doc.querySelectorAll("tbody button").length, 0);
 });
+
+
+test("U03b malformed requested or target X IDs suppress only their preview links", () => {
+  const invalid = ["", "@", ".", "..", "@.", "@..", "\ud800", "\udfff", "x\ud800", "@\udfff", "\udfff\ud800"];
+  for (const id of invalid) {
+    for (const field of ["requested_x_id", "target_x_user_id"]) {
+      // Empty target IDs intentionally have no preview at all in CURRENT.
+      if (field === "target_x_user_id" && id === "") continue;
+      const data = { rows: [{ ...row, requested_x_id: "alice", target_x_user_id: "target", [field]: id }] };
+      const doc = new JSDOM(render(h(ManageXLinkRequestsBody, { data }))).window.document;
+      const cells = doc.querySelectorAll("tbody td");
+      const invalidCell = cells[field === "requested_x_id" ? 1 : 2];
+      const validCell = cells[field === "requested_x_id" ? 2 : 1];
+      assert.match(invalidCell.textContent, /プロフィールリンクを表示できません/);
+      assert.equal(invalidCell.querySelectorAll("a").length, 0);
+      assert.equal(validCell.querySelectorAll('a[target="_blank"]').length, 2);
+      assert.match(doc.querySelector("tbody").textContent, /Discord Staff/);
+      assert.equal(doc.querySelectorAll("tbody tr").length, 1);
+      assert.equal(doc.querySelectorAll("tbody button").length, 0);
+    }
+  }
+  for (const id of ["@alice", "target/user", "a%2Fb", "%2e", "%2E%2E", "...", "a?b#c", "日本語", "😀"]) {
+    const data = { rows: [{ ...row, requested_x_id: id, target_x_user_id: id }] };
+    const doc = new JSDOM(render(h(ManageXLinkRequestsBody, { data }))).window.document;
+    const encoded = encodeURIComponent(id.replace(/^@/, ""));
+    const cells = doc.querySelectorAll("tbody td");
+    for (const cell of [cells[1], cells[2]]) {
+      const links = [...cell.querySelectorAll("a")];
+      assert.deepEqual(links.map(link => link.getAttribute("href")), ["https://x.com/" + encoded, "/user/" + encoded]);
+      for (const link of links) {
+        assert.equal(link.target, "_blank");
+        assert.ok(link.relList.contains("noopener"));
+        assert.ok(link.relList.contains("noreferrer"));
+      }
+      assert.doesNotMatch(cell.textContent, /プロフィールリンクを表示できません/);
+    }
+  }
+});
