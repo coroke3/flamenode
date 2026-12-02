@@ -608,14 +608,26 @@ test("U02b cache adapter rejects mismatched cache receipts and repairs the verif
   // never settles must still become a cache miss and return verified bytes.
   const stalled = bundleCacheFixture();
   let stalledCancels = 0;
-  stalled.data.set(canonical.cacheKey, new Response(new ReadableStream({
+  const stalledBody = new ReadableStream({
     pull() { return new Promise(() => {}); },
-    cancel() { stalledCancels++; return new Promise(() => {}); },
-  }), { headers }));
+  });
+  // Observe the reader-level cancellation request. The underlying stream's
+  // cancel callback may be deferred while its pull promise is unresolved.
+  const getStalledReader = stalledBody.getReader.bind(stalledBody);
+  stalledBody.getReader = () => {
+    const reader = getStalledReader();
+    const cancel = reader.cancel.bind(reader);
+    reader.cancel = reason => {
+      stalledCancels++;
+      return cancel(reason);
+    };
+    return reader;
+  };
+  stalled.data.set(canonical.cacheKey, new Response(stalledBody, { headers }));
   const stalledResult = await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, stalled.cache);
   await assertBundleCacheSuccess(stalledResult, statsA, "MISS");
   assert.deepEqual(stalled.log.map(x => x[0]), ["match", "put"]);
-  assert.equal(stalledCancels, 1, "non-cooperative cache body cancellation is initiated once");
+  assert.equal(stalledCancels, 1, "reader cancellation is requested once without awaiting cleanup");
 
   // Cache API lookup is also only an optimization: a non-settling match and
   // a non-settling best-effort repair must not pin the verified response.
