@@ -163,11 +163,15 @@ if (runUnderRootTsx(import.meta.url)) {
       },
       async put(key, value, options) {
         const existing = store.get(key);
-        if (options?.onlyIf?.etagMatches !== undefined && existing?.etag !== options.onlyIf.etagMatches) {
-          throw new Error("R2 etag mismatch");
-        }
-        if (options?.onlyIf?.etagDoesNotMatch === "*" && existing) {
-          throw new Error("R2 object already exists");
+        const condition = options?.onlyIf;
+        // Match the R2 conditional PUT result contract used by manifestR2:
+        // create-if-absent is expressed as Headers, and a failed condition
+        // resolves null (no write), rather than throwing a provider error.
+        if (condition instanceof Headers) {
+          if (condition.get("if-none-match") === "*" && existing) return null;
+        } else {
+          if (condition?.etagMatches !== undefined && existing?.etag !== condition.etagMatches) return null;
+          if (condition?.etagDoesNotMatch === "*" && existing) return null;
         }
         version += 1;
         const text = typeof value === "string" ? value : new TextDecoder().decode(value);
@@ -177,6 +181,61 @@ if (runUnderRootTsx(import.meta.url)) {
       },
     };
   }
+
+  test("MIG-0644: memory R2 fixture models lost create/update CAS without overwriting the winner", async () => {
+    const { putVisibilityManifestWithCas, readVisibilityManifestObject } =
+      await import("@flamenode/server-core/visibility/manifestR2");
+    const key = "visibility/blocked-entities.v1.json";
+    const entry = (entity_id, fence_token) => ({
+      entity_type: "x_user", entity_id, fence_token, blocked_at: 100,
+    });
+    const manifest = (entities, revision = 1) => ({
+      schema_version: 1, revision, generated_at: 100, entities,
+    });
+    const winner = manifest([entry("src_winner", "vf-winner")]);
+    const candidate = manifest([entry("src_candidate", "vf-candidate")]);
+    const bucket = createMemoryBucket();
+    const create = { onlyIf: new Headers({ "If-None-Match": "*" }) };
+    const first = await bucket.put(key, JSON.stringify(winner), create);
+    assert.ok(first?.etag);
+    const original = { ...bucket.store.get(key) };
+    assert.equal(await bucket.put(key, JSON.stringify(candidate), create), null);
+    assert.deepEqual(bucket.store.get(key), original);
+    assert.equal(await bucket.put(key, JSON.stringify(candidate), { onlyIf: { etagMatches: "stale" } }), null);
+    assert.deepEqual(bucket.store.get(key), original);
+
+    // Exercise the actual shared CAS helper (not a test-only merge).
+    // The losing initial creation must re-read and preserve the winner.
+    const puts = [];
+    const originalPut = bucket.put.bind(bucket);
+    bucket.put = async (k, value, options) => {
+      const result = await originalPut(k, value, options);
+      puts.push({ condition: options.onlyIf, result });
+      return result;
+    };
+    await putVisibilityManifestWithCas(bucket, candidate, null);
+    assert.equal(puts.length, 2);
+    assert.equal(puts[0].condition.get("if-none-match"), "*");
+    assert.equal(puts[0].result, null);
+    assert.deepEqual(puts[1].condition, { etagMatches: original.etag });
+    assert.ok(puts[1].result?.etag);
+    const saved = await readVisibilityManifestObject(bucket);
+    assert.equal(saved.manifest.revision, 2);
+    assert.deepEqual(saved.manifest.entities.map(({entity_id, fence_token}) => [entity_id, fence_token]),
+      [["src_winner", "vf-winner"], ["src_candidate", "vf-candidate"]]);
+
+    const committed = { ...bucket.store.get(key) };
+    await assert.rejects(() => putVisibilityManifestWithCas(bucket, winner, original.etag),
+      /public_visibility_manifest_precondition_failed/);
+    assert.equal(puts.length, 5, "three stale retries must all lose");
+    assert.ok(puts.slice(2).every(({result}) => result === null));
+    assert.deepEqual(bucket.store.get(key), committed);
+    // Success controls: a current ETag updates; an unconditional write
+    // remains a different operation from an if-absent creation.
+    assert.ok(await originalPut(key, JSON.stringify(winner), { onlyIf: { etagMatches: committed.etag } }));
+    assert.ok(await originalPut(key, JSON.stringify(candidate)));
+    assert.equal(JSON.parse(bucket.store.get(key).text).entities[0].entity_id, "src_candidate");
+  });
 
   function createSide() {
     const sqlite = createSqlite();
