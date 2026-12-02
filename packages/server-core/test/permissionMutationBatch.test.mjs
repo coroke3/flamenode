@@ -166,9 +166,7 @@ test("SA-084 shared batch: raced rejection of an existing X profile rolls back t
     try {
       sqlite.exec("INSERT INTO notification_outbox VALUES ('should-rollback')");
       assert.throws(execute, /./, "grant must not commit from a stale approved-profile snapshot");
-      sqlite.exec("COMMIT");
-      assert.fail("stale rejected profile must abort the atomic grant");
-    } catch {
+    } finally {
       sqlite.exec("ROLLBACK");
     }
     assert.equal(sqlite.prepare("SELECT count(*) AS n FROM notification_outbox").get().n, 0);
