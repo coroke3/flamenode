@@ -2387,28 +2387,35 @@ if (runUnderRootTsx(import.meta.url)) {
 
   test("S3 #725: tied-edge outer wire overflow retains complete fitting receipts only", async () => {
     for (const direction of ["forward", "backward"]) {
-      for (const [selectedWide, occupied, compactMode] of [
+      for (const [selectedWide, occupied, raceMode] of [
         [false, false, null], [true, false, null], [true, true, null],
-        [true, false, "valid"], [true, false, "short"],
-        [true, false, "wrong-type"], [true, false, "ambiguous"], [true, false, "unicode"],
-        ...["race-version", "race-updated-at", "race-snapshot", "race-status",
-          "race-delete", "race-anchor", "race-group-member"].map(mode => [true, false, mode]),
+        [true, false, "insert"], [true, false, "reorder"],
       ]) {
-        const marginal = compactMode !== null;
-        const expectsCompact = marginal && compactMode !== "unicode";
-        const badTuple = ["short", "wrong-type", "ambiguous"].includes(compactMode);
-        const race = compactMode?.startsWith("race-") ?? false;
-        let competingState = null;
         const a = world();
         const b = world();
         const edgeId = direction === "forward" ? "tie_B" : "tie_a";
         const otherEdge = direction === "forward" ? "tie_A" : "tie_b";
         const wideId = selectedWide ? "tie_Z" : direction === "forward" ? "tie_AZ" : "tie_az";
         const primaryId = direction === "forward" ? "tie_z" : "tie_0";
+        const nearId = direction === "forward" ? "tie_M" : "tie__";
+        const nearRow = {
+          id: nearId, event_id: "ev1", start_time: NOW_SEC + 1100,
+          sort_order: 0, status: "available", slot_label: "Nearer neighbor",
+          updated_at: 100, version: 1,
+        };
+        function applyCompetitor(w) {
+          if (raceMode === "insert") {
+            insert(w.sqlite, "slots", nearRow);
+          } else if (raceMode === "reorder") {
+            assert.equal(w.sqlite.prepare(
+              "UPDATE slots SET start_time = ?, version = version + 1, updated_at = 101 WHERE id = ?",
+            ).run(nearRow.start_time, nearId).changes, 1);
+          }
+        }
         for (const w of [a, b]) {
-          // Marginal overflow: a full available receipt is just over budget,
-          // but its complete positional ASCII representation fits.
-          w.sqlite.prepare("UPDATE events SET title = ? WHERE id = 'ev1'").run("\\".repeat(marginal ? 2570 : 4096));
+          // The marginal case is large enough to omit a full available row
+          // but would have fitted the retired positional compact receipt.
+          w.sqlite.prepare("UPDATE events SET title = ? WHERE id = 'ev1'").run("\\".repeat(raceMode ? 2570 : 4096));
           const group = {
             event_id: "ev1", start_time: NOW_SEC + 1100, sort_order: 0,
             status: "reserved", reserved_by_user_id: "u_owner", x_user_id: "x_owner",
@@ -2421,11 +2428,18 @@ if (runUnderRootTsx(import.meta.url)) {
             insert(w.sqlite, "slots", {
               id, event_id: "ev1", start_time: NOW_SEC + 1100, sort_order: 0,
               status: occupied && id === wideId ? "reserved" : "available",
-              slot_label: compactMode === "unicode" && id === wideId
-                ? "\u5916" + "\\".repeat(2045) : "\\".repeat(2048), updated_at: 100, version: 1,
+              slot_label: "\\".repeat(2048), updated_at: 100, version: 1,
+            });
+          }
+          if (raceMode === "reorder") {
+            insert(w.sqlite, "slots", {
+              ...nearRow, start_time: nearRow.start_time + (direction === "forward" ? 100 : -100),
             });
           }
         }
+        // CURRENT's later neighbor lookup must see the competitor's change.
+        // The target sees the same change after its earlier operation snapshot.
+        if (raceMode) applyCompetitor(a);
         const token = "s3-tied-partial-wire";
         insert(b.sqlite, "session", {
           sessionToken: token, userId: "u_owner", expires: NOW_SEC * 1000 + 60000,
@@ -2437,6 +2451,7 @@ if (runUnderRootTsx(import.meta.url)) {
         finally { thawA(); }
         let snapshotReads = 0;
         let fallbackReads = 0;
+        let competitorApplied = false;
         const prepare = b.d1.prepare.bind(b.d1);
         b.d1.prepare = sql => {
           const stmt = prepare(sql);
@@ -2454,7 +2469,8 @@ if (runUnderRootTsx(import.meta.url)) {
               assert.ok(Buffer.byteLength(JSON.stringify(row), "utf8") < 64 * 1024);
               if (isFallback) {
                 fallbackReads++;
-                assert.equal(JSON.parse(row.neighbor_json).id, wideId);
+                assert.equal(competitorApplied, Boolean(raceMode));
+                assert.equal(JSON.parse(row.neighbor_json).id, raceMode ? nearId : wideId);
                 return row;
               }
               snapshotReads++;
@@ -2462,18 +2478,10 @@ if (runUnderRootTsx(import.meta.url)) {
                 edge_id: selectedWide ? otherEdge : edgeId, neighbor: null, unavailable_neighbor: 1,
               }];
               if (occupied) expectedReceipts.push({ edge_id: edgeId, neighbor: null, unavailable_neighbor: 1 });
-              const wide = b.sqlite.prepare("SELECT * FROM slots WHERE id = ?").get(wideId);
-              const columns = [
-                "id", "event_id", "reserved_by_user_id", "x_user_id",
-                "reserved_x_id_snapshot", "display_name", "slot_label", "start_time",
-                "sort_order", "reservation_group_id", "video_id", "status", "updated_at", "version",
-              ];
-              const tuple = columns.map(column => wide[column]);
-              if (expectsCompact) expectedReceipts.push({ edge_id: edgeId, neighbor_tuple: tuple });
               const byEdge = (a, b) => a.edge_id.localeCompare(b.edge_id);
-              const retained = JSON.parse(row.alternate_neighbors_json);
-              assert.deepEqual(retained.sort(byEdge), expectedReceipts.sort(byEdge),
-                "only complete bounded denial or available receipts may be retained");
+              assert.deepEqual(JSON.parse(row.alternate_neighbors_json).sort(byEdge), expectedReceipts.sort(byEdge),
+                "complete denial receipts fit; only the wide available candidate still needs a fallback");
+              const wide = b.sqlite.prepare("SELECT * FROM slots WHERE id = ?").get(wideId);
               const prior = [
                 { edge_id: selectedWide ? edgeId : otherEdge, neighbor: wide },
                 { edge_id: selectedWide ? otherEdge : edgeId, neighbor: null, unavailable_neighbor: 1 },
@@ -2486,36 +2494,10 @@ if (runUnderRootTsx(import.meta.url)) {
               assert.ok(mandatoryBytes <= 58 * 1024, "mandatory row remains valid");
               assert.ok(mandatoryBytes + Buffer.byteLength(JSON.stringify(JSON.stringify(prior)), "utf8") > 58 * 1024,
                 "the original complete optional array would be omitted by the outer budget");
-              if (expectsCompact) {
-                assert.ok(mandatoryBytes + Buffer.byteLength(JSON.stringify(row.alternate_neighbors_json), "utf8") <= 58 * 1024,
-                  "complete compact receipt must fit the original outer budget");
-                const selected = retained.find(item => item.edge_id === edgeId);
-                assert.equal(JSON.stringify(Object.fromEntries(columns.map((column, i) => [column, selected.neighbor_tuple[i]]))),
-                  JSON.stringify(Object.fromEntries(columns.map(column => [column, wide[column]]))),
-                  "restoration retains every field and the audit column order");
-                if (badTuple) {
-                  if (compactMode === "short") selected.neighbor_tuple.pop();
-                  if (compactMode === "wrong-type") selected.neighbor_tuple[7] = "1800001100";
-                  if (compactMode === "ambiguous") selected.neighbor = null;
-                  return { ...row, alternate_neighbors_json: JSON.stringify(retained) };
-                }
-                if (race) {
-                  // Mutate after the first D1 operation snapshot, before the
-                  // returned tuple is consumed. Isolate each CAS field so
-                  // another predicate cannot accidentally mask its absence.
-                  const changes = {
-                    "race-version": ["UPDATE slots SET version = version + 1 WHERE id = ?", wideId],
-                    "race-updated-at": ["UPDATE slots SET updated_at = updated_at + 1 WHERE id = ?", wideId],
-                    "race-snapshot": ["UPDATE slots SET reserved_x_id_snapshot = 'x_other' WHERE id = ?", wideId],
-                    "race-status": ["UPDATE slots SET status = 'reserved' WHERE id = ?", wideId],
-                    "race-delete": ["DELETE FROM slots WHERE id = ?", wideId],
-                    "race-anchor": ["UPDATE slots SET version = version + 1 WHERE id = ?", "tie_A"],
-                    "race-group-member": ["UPDATE slots SET version = version + 1 WHERE id = ?", edgeId],
-                  };
-                  const [statement, target] = changes[compactMode];
-                  assert.equal(b.sqlite.prepare(statement).run(target).changes, 1);
-                  competingState = state(b);
-                }
+              if (raceMode) {
+                assert.equal(competitorApplied, false);
+                applyCompetitor(b);
+                competitorApplied = true;
               }
               return row;
             };
@@ -2523,7 +2505,6 @@ if (runUnderRootTsx(import.meta.url)) {
           };
           return stmt;
         };
-        const before = state(b);
         const reads = b.d1.stats.reads;
         const batches = b.d1.stats.batches;
         const thawB = freeze();
@@ -2536,28 +2517,21 @@ if (runUnderRootTsx(import.meta.url)) {
           const result = await response.json();
           const success = selectedWide && !occupied;
           assert.equal(expected.result.ok, success);
-          assert.equal(response.status, badTuple ? 503 : race ? 409 : success ? 200 : 409, compactMode ?? "baseline");
+          assert.equal(response.status, success ? 200 : 409);
           assert.equal(response.headers.get("cache-control"), "private, no-store");
-          if (badTuple) {
-            assert.equal(result.ok, false);
-            assert.equal(result.message, "枠の状態が変更されたか、安全な保存を完了できませんでした。画面を更新してもう一度お試しください。");
-            assert.deepEqual(state(b), before, "malformed compact receipt must not mutate");
-          } else if (race) {
-            assert.equal(result.ok, false);
-            assert.equal(result.message, "枠の状態が変更されたか、安全な保存を完了できませんでした。画面を更新してもう一度お試しください。");
-            assert.ok(competingState, "the competitor must have executed after the compact snapshot");
-            assert.notDeepEqual(competingState, before);
-            assert.deepEqual(state(b), competingState,
-              "failed atomic extension must retain only the competitor's state, with no audit/outbox/queue effects");
-          } else {
-            assert.deepEqual(result, expected.result);
-            assert.deepEqual(state(b), state(a), "exact CURRENT audit/CAS state parity");
+          assert.deepEqual(result, expected.result);
+          assert.deepEqual(state(b), state(a), "CURRENT parity after neighbor insertion/reordering");
+          assert.equal(competitorApplied, Boolean(raceMode));
+          if (raceMode) {
+            assert.equal(expected.result.slotId, nearId);
+            assert.equal(result.slotId, nearId);
+            assert.equal(b.sqlite.prepare("SELECT status FROM slots WHERE id = ?").get(wideId).status, "available",
+              "the stale wide neighbor must not be acquired");
           }
           assert.equal(snapshotReads, 1);
-          const requiresFallback = success && !expectsCompact;
-          assert.equal(fallbackReads, requiresFallback ? 1 : 0);
-          assert.equal(b.d1.stats.reads - reads, requiresFallback ? 4 : 3);
-          assert.equal(b.d1.stats.batches - batches, success && !badTuple ? 1 : 0);
+          assert.equal(fallbackReads, success ? 1 : 0);
+          assert.equal(b.d1.stats.reads - reads, success ? 4 : 3);
+          assert.equal(b.d1.stats.batches - batches, success ? 1 : 0);
         } finally {
           thawB();
           a.sqlite.close();
