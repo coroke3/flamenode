@@ -195,13 +195,29 @@ function boundedFirstD1SnapshotSql(
  * per-item quote cost minus one charges its escaped content and separator.
  * Recheck the actual packed representation before projecting it.
  */
+function compactAvailableNeighborItemSql(itemSql: string): string {
+  // The available row has already passed the full slot JSON projection.
+  // Restrict this alternate representation to printable ASCII, and preserve
+  // every JSON scalar (including null and numeric text) rather than extracting
+  // and re-serializing SQLite values. Normal fitting snapshots stay unchanged.
+  const tuple = SLOT_COLUMNS.map(field => `json(${itemSql} -> '$.neighbor.${field}')`).join(", ");
+  return `CASE WHEN json_type(${itemSql}, '$.neighbor') = 'object'
+      AND json_extract(${itemSql}, '$.neighbor.status') = 'available'
+      AND length(${itemSql}) = length(CAST(${itemSql} AS BLOB))
+      AND ${itemSql} NOT GLOB '*[^ -~]*'
+    THEN json_object('edge_id', json(${itemSql} -> '$.edge_id'), 'neighbor_tuple', json_array(${tuple}))
+    ELSE ${itemSql} END`;
+}
+
 function packOptionalNeighborArraySql(arraySql: string): string {
   return `(WITH candidate_items AS MATERIALIZED (
     SELECT CAST(key AS INTEGER) AS ordinal, json(value) AS item
     FROM json_each(${arraySql})
+  ), compact_items AS MATERIALIZED (
+    SELECT ordinal, ${compactAvailableNeighborItemSql("item")} AS item FROM candidate_items
   ), item_costs AS MATERIALIZED (
     SELECT ordinal, item, length(CAST(json_quote(item) AS BLOB)) - 1 AS wire_bytes
-    FROM candidate_items
+    FROM compact_items
   ), ranked_items AS MATERIALIZED (
     SELECT ordinal, item,
       SUM(wire_bytes) OVER (ORDER BY wire_bytes, ordinal
@@ -307,6 +323,21 @@ const SLOT_COLUMNS = [
   "updated_at",
   "version",
 ] as const;
+
+// Reconstruct the exact audit column order. A malformed compact receipt is
+// not an absent edge and must never reach the CAS/mutation planner.
+function decodeAvailableNeighborTuple(tuple: unknown): SlotRow | null {
+  if (!Array.isArray(tuple) || tuple.length !== SLOT_COLUMNS.length) return null;
+  for (let i = 0; i < SLOT_COLUMNS.length; i += 1) {
+    const column = SLOT_COLUMNS[i];
+    const value = tuple[i];
+    if (column === "start_time" || column === "sort_order" || column === "updated_at" || column === "version") {
+      if (value !== null && (typeof value !== "number" || !Number.isFinite(value))) return null;
+    } else if (value !== null && typeof value !== "string") return null;
+  }
+  if (typeof tuple[0] !== "string" || typeof tuple[1] !== "string" || tuple[11] !== "available") return null;
+  return Object.fromEntries(SLOT_COLUMNS.map((column, i) => [column, tuple[i]])) as SlotRow;
+}
 
 const NOOP_WAKE_HOST = {
   readEnv: () => null,
@@ -1402,7 +1433,8 @@ export async function extendSlotGroupCore(
   } else {
     const alternatives = parseJsonOrThrow<{
       edge_id: string;
-      neighbor: SlotRow | null;
+      neighbor?: SlotRow | null;
+      neighbor_tuple?: unknown;
       invalid_neighbor?: 1;
       unavailable_neighbor?: 1;
     }[]>(snapshot.alternate_neighbors_json, []);
@@ -1415,7 +1447,19 @@ export async function extendSlotGroupCore(
       if (alternate.invalid_neighbor === 1) {
         return failOutcome(503, GENERIC_MUTATION_ERROR_MESSAGE);
       }
-      candidate = alternate.unavailable_neighbor === 1 ? undefined : alternate.neighbor ?? undefined;
+      if ("neighbor_tuple" in alternate) {
+        // Compact available rows and explicit denial/null receipts are
+        // mutually exclusive. Never treat a malformed tuple as a miss.
+        const decoded = decodeAvailableNeighborTuple(alternate.neighbor_tuple);
+        if (!decoded || decoded.event_id !== edge.event_id ||
+            "neighbor" in alternate || "invalid_neighbor" in alternate ||
+            "unavailable_neighbor" in alternate) {
+          return failOutcome(503, GENERIC_MUTATION_ERROR_MESSAGE);
+        }
+        candidate = decoded;
+      } else {
+        candidate = alternate.unavailable_neighbor === 1 ? undefined : alternate.neighbor ?? undefined;
+      }
     } else {
       callerQueryCount += 1;
       const fallback = await loadOrderedNeighborFallback(rawDb, edge, input.direction);
