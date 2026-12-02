@@ -13,7 +13,7 @@ if (runUnderRootTsx(import.meta.url)) {
   const key = "rules/current.json";
   const visibilityKey = "visibility/blocked-entities.v1.json";
 
-  async function request(t, { objects = {}, mode, token = "tok-carol", breakD1 = false, visibilityGetOverride, seedSqlite } = {}) {
+  async function request(t, { objects = {}, mode, token = "tok-carol", breakD1 = false, visibilityGetOverride, rulesGetOverride, seedSqlite } = {}) {
     const sqlite = createSqlite();
     seed(sqlite);
     if (seedSqlite) seedSqlite(sqlite);
@@ -26,6 +26,9 @@ if (runUnderRootTsx(import.meta.url)) {
         reads.get.push(objectKey);
         if (objectKey === visibilityKey && visibilityGetOverride !== undefined) {
           return visibilityGetOverride;
+        }
+        if (objectKey === key && rulesGetOverride !== undefined) {
+          return rulesGetOverride;
         }
         const object = await bucket.get(objectKey);
         if (!object) return null;
@@ -112,6 +115,66 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(b.response.status, 200);
     assert.equal(b.body.rules, null);
     assert.equal(b.stats.writes, 0);
+  });
+
+
+  test("MIG-0627 U02c T04b: rejected rules GET receipts release body without delaying D1 fallback", { timeout: 10000 }, async (t) => {
+    const missing = await request(t);
+    const max = 64 * 1024;
+    const rules = { version_label: "v-current", body_markdown: "# Current" };
+    for (const mode of ["oversize", "negative", "fractional", "nonnumeric", "throwing_size", "invalid_json"]) {
+      for (const cleanup of ["resolve", "reject", "never", "throw", "getter"]) {
+        let sizeReads = 0, jsonReads = 0, cancels = 0;
+        const receipt = {
+          get size() {
+            sizeReads++;
+            if (mode === "throwing_size") throw new Error("private size");
+            return { oversize: max + 1, negative: -1, fractional: 0.5,
+              nonnumeric: "100", invalid_json: 100 }[mode];
+          },
+          async json() {
+            jsonReads++;
+            throw new Error("private JSON");
+          },
+          body: {
+            get cancel() {
+              if (cleanup === "getter") {
+                cancels++;
+                throw new Error("private cancel getter");
+              }
+              return () => {
+                cancels++;
+                if (cleanup === "throw") throw new Error("private cancel");
+                if (cleanup === "reject") return Promise.reject(new Error("private cancel"));
+                if (cleanup === "never") return new Promise(() => {});
+                return Promise.resolve();
+              };
+            },
+          },
+        };
+        const result = await request(t, { rulesGetOverride: receipt });
+        assert.equal(result.response.status, 200, mode + "/" + cleanup);
+        assert.deepEqual(result.body.rules, missing.body.rules);
+        assert.deepEqual(result.reads, { head: [], get: [key] });
+        assert.equal(result.stats.statements, missing.stats.statements);
+        assert.equal(result.stats.writes, 0);
+        assert.equal(sizeReads, 1);
+        assert.equal(jsonReads, mode === "invalid_json" ? 1 : 0);
+        assert.equal(cancels, 1);
+      }
+    }
+    let sizeReads = 0, jsonReads = 0, cancels = 0;
+    const healthy = await request(t, { rulesGetOverride: {
+      get size() { sizeReads++; return max; },
+      async json() { jsonReads++; return rules; },
+      body: { cancel() { cancels++; return Promise.resolve(); } },
+    } });
+    assert.deepEqual(healthy.body.rules, { versionLabel: rules.version_label, bodyMarkdown: rules.body_markdown });
+    assert.equal(healthy.stats.statements, missing.stats.statements - 1);
+    assert.equal(healthy.stats.writes, 0);
+    assert.equal(sizeReads, 1);
+    assert.equal(jsonReads, 1);
+    assert.equal(cancels, 0, "successfully consumed response is never cancelled");
   });
 
   test("MIG-0627 U02c T05: enforce mode validates committed manifest body before reading rules", async (t) => {

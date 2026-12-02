@@ -30,20 +30,31 @@ export function normalizeRules(payload: unknown): OnboardingRules | null {
 
 async function readRulesObject(bucket: R2Bucket | undefined): Promise<unknown | undefined> {
   if (!bucket) return undefined;
+  let object: R2ObjectBody | null = null;
+  let consumed = false;
   try {
-    const object = await bucket.get(RULES_OBJECT_KEY);
+    object = await bucket.get(RULES_OBJECT_KEY);
     if (!object) return undefined;
-    if (!Number.isSafeInteger(object.size) || object.size < 0 || object.size > MAX_RULES_OBJECT_BYTES) {
-      try {
-        await object.body?.cancel();
-      } catch {
-        // resource cleanup only
-      }
+    // Check the native object's metadata once, before consuming the body.
+    const size = object.size;
+    if (!Number.isSafeInteger(size) || size < 0 || size > MAX_RULES_OBJECT_BYTES) {
       return undefined;
     }
-    return await object.json<unknown>();
+    const value = await object.json<unknown>();
+    consumed = true;
+    return value;
   } catch {
     return undefined;
+  } finally {
+    // Invalid metadata, failed JSON reads and unused oversize objects must
+    // release the stream, but cancellation must never delay the D1 fallback.
+    if (object && !consumed) {
+      try {
+        void object.body?.cancel().catch(() => undefined);
+      } catch {
+        // Resource cleanup is best effort; preserve the fallback outcome.
+      }
+    }
   }
 }
 
