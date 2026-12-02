@@ -45,6 +45,48 @@ export function Permissions({
   const { id } = useParams<{ id: string }>();
   const [params] = useSearchParams();
   const modes = params.getAll("privileged");
+  // Retire the entire private resource before attempting a document reload.
+  // A browser may reject or silently ignore reload; never restore the old
+  // principal's inventory or write controls in that document. Keep the
+  // latch outside the resource key so same-route navigation cannot reset it.
+  const [documentRetired, setDocumentRetired] = React.useState(false);
+  const reloadAttempted = React.useRef(false);
+  const attemptReload = React.useCallback(() => {
+    try { reload(); } catch { /* The retired view provides an explicit retry. */ }
+  }, [reload]);
+  React.useEffect(() => {
+    const retire = () => setDocumentRetired(true);
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) retire();
+    };
+    window.addEventListener(ACTIVE_X_CHANGED_EVENT, retire);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      window.removeEventListener(ACTIVE_X_CHANGED_EVENT, retire);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+  }, []);
+  React.useEffect(() => {
+    if (!documentRetired || reloadAttempted.current) return;
+    reloadAttempted.current = true;
+    // The resource and manager have unmounted before this passive effect.
+    attemptReload();
+  }, [documentRetired, attemptReload]);
+  if (documentRetired) {
+    return (
+      <div className="fn-public-container fn-page fn-guard-shell">
+        <div className="fn-empty fn-guard-card">
+          <h1 className="fn-guard-title">編集権限情報を再確認してください</h1>
+          <p role="alert" className="fn-empty-message">
+            アカウントの切替またはページの復元を検出しました。安全のため以前の情報と変更操作は非表示にしています。ページを再読み込みしてください。
+          </p>
+          <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm fn-mt-md" onClick={attemptReload}>
+            ページを再読み込み
+          </button>
+        </div>
+      </div>
+    );
+  }
   if (!id) return <NotFound />;
   // The authority generation must own the READ as well as the manager.
   // Merely remounting the manager with a new key would reuse the previous
@@ -53,14 +95,13 @@ export function Permissions({
   // of the test host. An ordinary refetch or new adapter object with the
   // same opaque key does not invalidate the current read.
   const readScope = permissionsReadScopeKey(id, modes, hostAdapterForTest?.authorityKey);
-  return <PermissionsForResource key={readScope} id={id} modes={modes} load={load} reload={reload} hostAdapterForTest={hostAdapterForTest} />;
+  return <PermissionsForResource key={readScope} id={id} modes={modes} load={load} hostAdapterForTest={hostAdapterForTest} />;
 }
 
-function PermissionsForResource({ id, modes, load, reload, hostAdapterForTest }: {
+function PermissionsForResource({ id, modes, load, hostAdapterForTest }: {
   id: string;
   modes: readonly string[];
   load: typeof getEditPermissions;
-  reload: () => void;
   hostAdapterForTest?: ManagerHostInput;
 }): React.ReactElement {
   const queryKey = JSON.stringify(modes);
@@ -77,21 +118,6 @@ function PermissionsForResource({ id, modes, load, reload, hostAdapterForTest }:
     setRefreshFailed(false);
     setRefreshKey((value) => value + 1);
   }, []);
-
-  // Auth transitions use hard navigation; the committed Active X signal and
-  // BFCache restore must also retire this private view as a full document.
-  React.useEffect(() => {
-    const onActiveXChanged = () => reload();
-    const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) reload();
-    };
-    window.addEventListener(ACTIVE_X_CHANGED_EVENT, onActiveXChanged);
-    window.addEventListener("pageshow", onPageShow);
-    return () => {
-      window.removeEventListener(ACTIVE_X_CHANGED_EVENT, onActiveXChanged);
-      window.removeEventListener("pageshow", onPageShow);
-    };
-  }, [reload]);
 
   React.useEffect(() => {
     const controller = new AbortController();

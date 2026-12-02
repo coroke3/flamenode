@@ -591,34 +591,99 @@ test("MIG-0715 U03: CURRENT audit footnote retains decorative info icon on autho
   }
 });
 
-test("MIG-0715 U03b: Active X change and BFCache restore hard-remount the permission view", async () => {
-  const reloads = [];
-  const m = await mountPermissions(
-    "/dashboard/edit/A/permissions",
-    async () => ok(permissionReceipt("A", "video")),
-    () => reloads.push("reload"),
-  );
+test("MIG-0715 U03b: authority events retire private controls before hard reload, even if navigation fails", async () => {
+  const previousFetch = globalThis.fetch;
+  let writes = 0;
+  globalThis.fetch = async () => {
+    writes++;
+    return res(200, { ok: true, message: "解除しました。" });
+  };
+  const show = persisted => {
+    const event = new dom.window.Event("pageshow");
+    Object.defineProperty(event, "persisted", { value: persisted });
+    return event;
+  };
+  const activeX = () => new dom.window.Event(ACTIVE_X_CHANGED_EVENT);
   try {
-    dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
-    assert.deepEqual(reloads, ["reload"]);
-
-    const ordinaryPageShow = new dom.window.Event("pageshow");
-    Object.defineProperty(ordinaryPageShow, "persisted", { value: false });
-    dom.window.dispatchEvent(ordinaryPageShow);
-    assert.deepEqual(reloads, ["reload"], "ordinary pageshow is not an authority transition");
-
-    const restoredPageShow = new dom.window.Event("pageshow");
-    Object.defineProperty(restoredPageShow, "persisted", { value: true });
-    dom.window.dispatchEvent(restoredPageShow);
-    assert.deepEqual(reloads, ["reload", "reload"], "BFCache restore retires the old document");
-  } finally {
-    await m.unmount();
-  }
-
-  dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
-  assert.deepEqual(reloads, ["reload", "reload"], "unmounted route removes its invalidation listeners");
+    for (const event of [activeX, () => show(true)]) for (const throws of [false, true]) {
+      const reloads = [], requests = [], atReload = [];
+      let m;
+      const load = options => new Promise(resolve => requests.push({ ...options, resolve }));
+      const reload = () => {
+        reloads.push("reload");
+        atReload.push({
+          manager: Boolean(m.container.querySelector("#video-collab-perms")),
+          menu: Boolean(m.container.querySelector('nav[aria-label="作品管理メニュー"]')),
+          private: /private-before|private-late/.test(m.container.textContent),
+          aborted: requests.at(-1).signal.aborted,
+        });
+        if (throws) throw new Error("navigation denied");
+      };
+      m = await mountPermissions("/dashboard/edit/A/permissions?privileged=admin", load, reload, managerHostForTest);
+      const complete = async (i, title) => {
+        await act(async () => requests[i].resolve(ok({
+          ...permissionReceipt("A", title), privilegeMode: "admin",
+        })));
+        await flush();
+      };
+      try {
+        assert.equal(requests.length, 1);
+        await complete(0, "before");
+        assert.ok(m.container.querySelector("#video-collab-perms"));
+        assert.ok(m.container.querySelector('nav[aria-label="作品管理メニュー"]'));
+        assert.match(m.container.textContent, /private-before/);
+        await act(async () => dom.window.dispatchEvent(show(false)));
+        assert.equal(reloads.length, 0, "ordinary pageshow does not retire authority");
+        assert.match(m.container.textContent, /private-before/);
+        // A committed write starts a refresh; its late successful receipt
+        // must not resurrect private data if hard navigation fails.
+        const writesBefore = writes;
+        await press(m.container, "変更");
+        await press(m.container, "解除する");
+        assert.equal(writes, writesBefore + 1);
+        assert.equal(requests.length, 2);
+        await act(async () => dom.window.dispatchEvent(event()));
+        assert.deepEqual(reloads, ["reload"]);
+        assert.deepEqual(atReload, [{ manager: false, menu: false, private: false, aborted: true }]);
+        assert.equal(requests[1].signal.aborted, true);
+        assert.match(m.container.textContent, /以前の情報と変更操作は非表示/);
+        assert.doesNotMatch(m.container.textContent, /private-before/);
+        assert.equal(m.container.querySelectorAll("button").length, 1);
+        await complete(1, "late");
+        assert.doesNotMatch(m.container.textContent, /private-late/);
+        assert.equal(m.container.querySelector("#video-collab-perms"), null);
+        await act(async () => {
+          dom.window.dispatchEvent(activeX());
+          dom.window.dispatchEvent(show(true));
+        });
+        assert.equal(reloads.length, 1, "one automatic reload per retired document");
+        await press(m.container, "ページを再読み込み");
+        assert.equal(reloads.length, 2);
+        assert.deepEqual(atReload[1], atReload[0]);
+        assert.equal(requests.length, 2, "no replacement read in retired scope");
+        assert.equal(writes, writesBefore + 1, "no replay");
+      } finally { await m.unmount(); }
+      await act(async () => dom.window.dispatchEvent(activeX()));
+      assert.equal(reloads.length, 2, "unmounted route removes its listeners");
+    }
+    const pending = [];
+    let attempts = 0;
+    const m = await mountPermissions("/dashboard/edit/A/permissions",
+      options => new Promise(resolve => pending.push({ ...options, resolve })),
+      () => { attempts++; throw new Error("blocked"); }, managerHostForTest);
+    try {
+      assert.equal(pending.length, 1);
+      await act(async () => dom.window.dispatchEvent(activeX()));
+      assert.equal(attempts, 1);
+      assert.equal(pending[0].signal.aborted, true);
+      await act(async () => pending[0].resolve(ok(permissionReceipt("A", "late-initial"))));
+      await flush();
+      assert.doesNotMatch(m.container.textContent, /private-late-initial/);
+      assert.equal(m.container.querySelector("#video-collab-perms"), null);
+      assert.equal(pending.length, 1);
+    } finally { await m.unmount(); }
+  } finally { globalThis.fetch = previousFetch; }
 });
-
 
 test("MIG-0715 U03b manager remains unmounted without an explicit host adapter", async () => {
   const m = await mountPermissions(
