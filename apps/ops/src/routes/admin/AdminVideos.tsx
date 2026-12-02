@@ -32,6 +32,20 @@ const VISIBILITY_DISPLAY: Record<string, { label: string; badge: string }> = {
   private: { label: "非公開", badge: "fn-badge-soft" },
   voided: { label: "無効化", badge: "fn-badge-danger" },
 };
+/** CURRENT review queue YouTube presence and required-question presentation.
+ * The modern producer includes review metadata; an older/incomplete receipt
+ * does not prove that the unanswered count is zero.
+ */
+export function adminVideoReviewPresentation(video: Pick<AdminVideoRow, "source_type" | "youtube_video_id" | "review">) {
+  const youtubePresent = !!video.youtube_video_id?.trim();
+  return {
+    youtube: youtubePresent ? "あり" : video.source_type === "youtube" ? "URL未設定" : "なし",
+    youtubeMissing: !youtubePresent && video.source_type === "youtube",
+    stage: video.review?.stage_permission_summary ?? "—",
+    unanswered: video.review?.required_unanswered_count ?? null,
+  };
+}
+
 function VideoRow({ video, event, isReview }: {
   video: AdminVideoRow;
   event: string;
@@ -43,6 +57,7 @@ function VideoRow({ video, event, isReview }: {
   // CURRENT only scopes the review queue's detail navigation by event.
   const links = adminVideoRowLinks(video.id, event, isReview);
   const thumbnail = adminVideoThumbnailHref(video.youtube_video_id, "default");
+  const review = isReview ? adminVideoReviewPresentation(video) : null;
   return (
     <tr>
       <td>
@@ -51,9 +66,16 @@ function VideoRow({ video, event, isReview }: {
       <td>
         <strong>{video.title}</strong>
         <div className="fn-text-muted-sm">{video.display_name ?? "—"}</div>
-        {isReview ? (
+        {review ? (
           <div className="fn-text-muted-sm">
-            {video.review?.stage_permission_summary ?? "—"} · 未回答 {video.review?.required_unanswered_count ?? 0}
+            <div>YouTube: <span className="fn-badge fn-badge-soft"
+              title={review.youtubeMissing ? "YouTube URL未設定でも動画情報は公開できます" : undefined}>{review.youtube}</span></div>
+            <div>ステージ許可: {review.stage}</div>
+            <div>必須未回答: {review.unanswered === null
+              ? <span>不明</span>
+              : review.unanswered > 0
+                ? <span className="fn-badge fn-badge-warning">{review.unanswered}</span>
+                : <span className="fn-muted">0</span>}</div>
           </div>
         ) : null}
       </td>

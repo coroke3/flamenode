@@ -20,7 +20,7 @@ import {
 } from "../.test-dist/apps/ops/src/api/adminVideoStatus.js";
 import { CreateModerationCaseForm } from "../.test-dist/apps/ops/src/routes/admin/CreateModerationCaseForm.js";
 import { StatusControls, AdminVideoTabs, AdminVideoDetail, adminVideoPublicHref } from "../.test-dist/apps/ops/src/routes/admin/AdminVideoDetail.js";
-import { AdminVideoManagementTabs, AdminVideos } from "../.test-dist/apps/ops/src/routes/admin/AdminVideos.js";
+import { AdminVideoManagementTabs, AdminVideos, adminVideoReviewPresentation } from "../.test-dist/apps/ops/src/routes/admin/AdminVideos.js";
 import { SaveSuccessNotice } from "../.test-dist/apps/ops/src/components/shared/SaveSuccessNotice.js";
 
 const detail = {
@@ -971,6 +971,9 @@ test("MIG-0729 U01: CURRENT list status badges and review-only event detail navi
     ["review", "pending", "event/1", "審査待ち", "warning", true],
     ["pending", "pending", "event/1", "審査待ち", "warning", true],
     ["review", "pending", "", "審査待ち", "warning", true],
+    ["review", "pending", "", "審査待ち", "warning", true, null, "  ", "youtube"],
+    ["review", "pending", "", "審査待ち", "warning", true, { stage_permission_summary: "確認済み", required_unanswered_count: 0 }, null, "external"],
+    ["review", "pending", "", "審査待ち", "warning", true, { stage_permission_summary: "確認済み", required_unanswered_count: 1 }, " dQw4w9WgXcQ ", "youtube"],
     ["", "constructor", "event/1", "constructor", "soft", false],
   ];
   function LocationProbe() {
@@ -978,7 +981,7 @@ test("MIG-0729 U01: CURRENT list status badges and review-only event detail navi
     return React.createElement("output", { id: "current-path" }, location.pathname + location.search);
   }
   try {
-    for (const [filter, status, event, label, badge, review] of cases) {
+    for (const [caseIndex, [filter, status, event, label, badge, review, receipt = { stage_permission_summary: "pending", required_unanswered_count: 2 }, youtubeId = null, sourceType = "youtube"]] of cases.entries()) {
       const query = new URLSearchParams();
       if (filter) query.set("status", filter);
       if (event) query.set("event", event);
@@ -990,17 +993,16 @@ test("MIG-0729 U01: CURRENT list status badges and review-only event detail navi
         requests.push([path, init?.method]);
         return json(200, {
           q: "", status: filter, event, paging: { page: 1, pageSize: 50, total: 1 },
-          videos: [{ id: "video-1", title: "Test", source_type: "youtube",
-            youtube_video_id: null, display_name: "Creator", status,
+          videos: [{ id: "video-1", title: "Test", source_type: sourceType,
+            youtube_video_id: youtubeId, display_name: "Creator", status,
             created_at: 1_700_000_000,
-            ...(review ? { review: { stage_permission_summary: "pending",
-              required_unanswered_count: 2 } } : {}) }],
+            ...(review && receipt ? { review: receipt } : {}) }],
           events: event ? [{ id: event, title: "Event" }] : [],
           reviewSummaries: review ? "included" : "not_requested", degraded: false,
         });
       };
       await React.act(async () => root.render(React.createElement(MemoryRouter, {
-        key: filter + ":" + event + ":" + status, initialEntries: [listPath],
+        key: caseIndex, initialEntries: [listPath],
       }, React.createElement(LocationProbe), React.createElement(Routes, null,
         React.createElement(Route, { path: "/admin/videos",
           element: React.createElement(AdminVideos, { fetchFn }) }),
@@ -1012,6 +1014,17 @@ test("MIG-0729 U01: CURRENT list status badges and review-only event detail navi
       const chip = row.querySelector("td:nth-child(3) .fn-badge");
       assert.equal(chip?.textContent, label, listPath);
       assert.ok(chip.classList.contains("fn-badge-" + badge), listPath);
+      if (review) {
+        const present = !!youtubeId?.trim();
+        assert.ok(row.textContent.includes("YouTube: " + (present ? "あり" : sourceType === "youtube" ? "URL未設定" : "なし")), listPath);
+        assert.ok(row.textContent.includes("ステージ許可: " + (receipt?.stage_permission_summary ?? "—")), listPath);
+        assert.ok(row.textContent.includes("必須未回答: " + (receipt?.required_unanswered_count ?? "不明")), listPath);
+        assert.equal(!!row.querySelector('td:nth-child(2) [title="YouTube URL未設定でも動画情報は公開できます"]'), !present && sourceType === "youtube");
+        assert.equal(!!row.querySelector("td:nth-child(2) .fn-badge-warning"), (receipt?.required_unanswered_count ?? 0) > 0);
+      } else {
+        assert.doesNotMatch(row.textContent, /必須未回答:|ステージ許可:|YouTube:/);
+      }
+      assert.equal(row.querySelector("form,button"), null, "read-only list never enables review mutation");
       const links = Object.fromEntries([...row.querySelectorAll("a")]
         .map(link => [link.textContent.trim(), link.getAttribute("href")]));
       const target = "/admin/videos/video-1" +
@@ -1271,5 +1284,23 @@ test("MIG-0729 U02: moderation case history matches CURRENT status badges, missi
     else globalThis.document = saved.document;
     if (saved.act === undefined) delete globalThis.IS_REACT_ACT_ENVIRONMENT;
     else globalThis.IS_REACT_ACT_ENVIRONMENT = saved.act;
+  }
+});
+
+
+test("MIG-0729 U01: review presentation distinguishes missing summary from zero", () => {
+  for (const source_type of ["youtube", "external", "legacy"]) {
+    for (const youtube_video_id of [null, "", "  ", " dQw4w9WgXcQ ", "legacy nonempty"]) {
+      const present = Boolean(youtube_video_id?.trim());
+      for (const review of [undefined, { stage_permission_summary: "—", required_unanswered_count: 0 },
+        { stage_permission_summary: "確認済み", required_unanswered_count: 3 }]) {
+        assert.deepEqual(adminVideoReviewPresentation({ source_type, youtube_video_id, review }), {
+          youtube: present ? "あり" : source_type === "youtube" ? "URL未設定" : "なし",
+          youtubeMissing: !present && source_type === "youtube",
+          stage: review?.stage_permission_summary ?? "—",
+          unanswered: review?.required_unanswered_count ?? null,
+        });
+      }
+    }
   }
 });
