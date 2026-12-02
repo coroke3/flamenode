@@ -4,6 +4,7 @@ import { drizzle } from "drizzle-orm/sqlite-proxy";
 import { createSqlite, insert } from "../../../apps/api/test/support/personalHarness.mjs";
 import { eventCustomQuestions } from "@flamenode/db/schema";
 import { loadGeneralCustomQuestionsForFreeVideo, loadGeneralCustomQuestionsForSlotSubmission, decodeGeneralCustomQuestionPolicyProjection, MAX_VIDEO_CUSTOM_QUESTIONS_READ, stagePermissionQuestionKeyCondition } from "../src/video/freeVideoCustomQuestionRead.ts";
+import { stagePermissionQuestionKeyCondition as packageStagePermissionQuestionKeyCondition } from "@flamenode/server-core/video/freeVideoCustomQuestionRead";
 import { loadEligibleUnslottedVideoRequiredFields } from "../src/video/requiredVideoFields.ts";
 
 function setup() {
@@ -226,6 +227,7 @@ test("MIG-0651 / MIG-0652 shared stage-question predicate is exact, case-sensiti
     const rows = await db.select({ id: eventCustomQuestions.id })
       .from(eventCustomQuestions)
       .where(stagePermissionQuestionKeyCondition());
+    assert.equal(packageStagePermissionQuestionKeyCondition, stagePermissionQuestionKeyCondition);
 
     assert.deepEqual(rows.map(row => row.id).sort(), [
       "stage-exact-inactive", "stage-prefixed",
