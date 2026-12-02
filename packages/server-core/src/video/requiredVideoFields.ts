@@ -109,8 +109,7 @@ export async function loadEligibleUnslottedVideoRequiredFields(
           FROM ${eventCustomQuestions}
           WHERE ${eventCustomQuestions.event_id} = ${eventId}
             AND ${eventCustomQuestions.is_active} = 1
-            AND ${eventCustomQuestions.question_key} <> ${"stage_permission"}
-            AND substr(${eventCustomQuestions.question_key}, 1, ${"stage_permission_".length}) <> ${"stage_permission_"}
+            AND NOT (${stagePermissionQuestionKeyCondition()})
           ORDER BY ${eventCustomQuestions.sort_order} ASC, ${eventCustomQuestions.id} ASC
           LIMIT ${MAX_VIDEO_CUSTOM_QUESTIONS_READ + 1}
         )

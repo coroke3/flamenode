@@ -4,7 +4,15 @@ import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import {
   readStagePermissionCustomAnswers,
   buildReplaceStagePermissionAnswersPlan,
+  stagePermissionQuestionKeyCondition,
 } from "./stagePermissionAnswers.ts";
+import { stagePermissionQuestionKeyCondition as sharedStageQuestionKeyCondition } from "@flamenode/server-core/video/freeVideoCustomQuestionRead";
+
+test("MIG-0651 CURRENT stage-question CAS uses the canonical shared key predicate", () => {
+  assert.strictEqual(stagePermissionQuestionKeyCondition, sharedStageQuestionKeyCondition);
+  const query = new SQLiteSyncDialect().sqlToQuery(stagePermissionQuestionKeyCondition());
+  assert.deepEqual(query.params, ["stage_permission", "stage_permission_".length, "stage_permission_"]);
+});
 
 function createFakeDb(questions, existingAnswers = []) {
   let selectCount = 0;

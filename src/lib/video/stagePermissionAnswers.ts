@@ -5,7 +5,6 @@ import {
   videoCustomAnswers,
 } from "../db/schema.ts";
 import {
-  DEFAULT_STAGE_PERMISSION_QUESTION_KEY,
   parseStagePermissionAnswers,
   serializeStagePermissionAnswers,
 } from "./formSettings.ts";
@@ -19,7 +18,7 @@ import { buildVideoCustomAnswerReplacePlan } from "./customAnswerReplacePlan.ts"
 
 type DB = NonNullable<ReturnType<typeof getDatabase>>;
 
-const STAGE_PERMISSION_KEY_PREFIX = `${DEFAULT_STAGE_PERMISSION_QUESTION_KEY}_`;
+import { stagePermissionQuestionKeyCondition } from "@flamenode/server-core/video/freeVideoCustomQuestionRead";
 // D1 currently limits a statement to 100 bound parameters. Keep fixed
 // predicates and future additions below that ceiling for batch review reads.
 const D1_STAGE_READ_BIND_LIMIT = 90;
@@ -42,9 +41,7 @@ export interface ReplaceStagePermissionCustomAnswersArgs {
   now: number;
 }
 
-export function stagePermissionQuestionKeyCondition() {
-  return sql`(${eventCustomQuestions.question_key} = ${DEFAULT_STAGE_PERMISSION_QUESTION_KEY} OR substr(${eventCustomQuestions.question_key}, 1, ${STAGE_PERMISSION_KEY_PREFIX.length}) = ${STAGE_PERMISSION_KEY_PREFIX})`;
-}
+export { stagePermissionQuestionKeyCondition };
 
 function selectStagePermissionQuestions(db: DB, eventIds: string[]) {
   return db

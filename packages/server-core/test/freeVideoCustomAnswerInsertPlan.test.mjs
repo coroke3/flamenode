@@ -181,6 +181,19 @@ test("MIG-0651 custom-answer plan: real SQLite fails closed on concurrent questi
     const query = new SQLiteSyncDialect().sqlToQuery(recorded.run[0]);
     const check = () => sqlite.prepare(query.sql).get(...query.params);
     assert.doesNotThrow(check, "unchanged policy must pass");
+    // The complementary shared predicate excludes exact/prefixed stage keys,
+    // regardless of activation. Near-prefix and case variants remain general.
+    for (const [key, excluded] of [["stage_permission", true], ["stage_permission_", true],
+      ["stage_permission_2", true], ["Stage_permission_2", false], ["stage_permissionX", false]]) {
+      insert(sqlite, "event_custom_questions", {
+        id: "q-stage-key-fixture", event_id: "ev-a", question_key: key,
+        label: "Fixture", type: "text", is_active: 1,
+      });
+      if (excluded) assert.doesNotThrow(check, key);
+      else assert.throws(check, /malformed JSON/, key);
+      sqlite.prepare("DELETE FROM event_custom_questions WHERE id='q-stage-key-fixture'").run();
+    }
+    assert.doesNotThrow(check, "restoring original set passes");
     const set = (col, value) => {
       sqlite.prepare(`UPDATE event_custom_questions SET ${col}=? WHERE id='q-check'`).run(value);
       assert.throws(check, `policy ${col} drift must abort before INSERT`);

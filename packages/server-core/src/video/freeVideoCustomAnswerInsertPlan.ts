@@ -7,12 +7,11 @@ import type { UnslottedVideoAtomicPlan } from "./unslottedEventPlans.ts";
 import {
   MAX_VIDEO_CUSTOM_QUESTIONS_READ,
   serializeGeneralCustomQuestionPolicy,
+  stagePermissionQuestionKeyCondition,
   type LoadedGeneralCustomQuestion,
 } from "./freeVideoCustomQuestionRead.ts";
 
 const EMPTY = (): UnslottedVideoAtomicPlan => ({ statements: [], expectedChanges: [], audits: [] });
-const STAGE_KEY = "stage_permission";
-const STAGE_PREFIX = "stage_permission_";
 
 /**
  * MIG-0651 SA-086 unmounted candidate for *new* video's general answers.
@@ -156,8 +155,7 @@ export function buildFreeVideoCustomAnswerInsertPlan(
       FROM ${eventCustomQuestions}
       WHERE ${eventCustomQuestions.event_id} = ${eventId}
         AND ${eventCustomQuestions.is_active} = 1
-        AND ${eventCustomQuestions.question_key} <> ${STAGE_KEY}
-        AND substr(${eventCustomQuestions.question_key}, 1, ${STAGE_PREFIX.length}) <> ${STAGE_PREFIX}
+        AND NOT (${stagePermissionQuestionKeyCondition()})
       ORDER BY ${eventCustomQuestions.sort_order} ASC, ${eventCustomQuestions.id} ASC
       LIMIT ${MAX_VIDEO_CUSTOM_QUESTIONS_READ + 1}
     )
