@@ -53,6 +53,42 @@ function chaptersByIndexSnapshot(chaptersByIndex: Map<number, ParsedMemberChapte
   );
 }
 
+/** Canonical member-index maps are order-independent. Compare their
+ * existing scalar rows directly rather than sorting and serializing two
+ * complete snapshots. Preserve the historical JSON comparison for legacy
+ * noncanonical keys or scalar values (including nonfinite numbers). */
+function chapterMapsChanged(
+  left: Map<number, ParsedMemberChapter[]>,
+  right: Map<number, ParsedMemberChapter[]>,
+): boolean {
+  const fallback = () => chaptersByIndexSnapshot(left) !== chaptersByIndexSnapshot(right);
+  for (const index of left.keys()) {
+    if (!Number.isSafeInteger(index) || index < 0) return fallback();
+  }
+  for (const index of right.keys()) {
+    if (!Number.isSafeInteger(index) || index < 0) return fallback();
+  }
+  if (left.size !== right.size) return true;
+  for (const [index, leftChapters] of left) {
+    if (!right.has(index)) return true;
+    const rightChapters = right.get(index);
+    if (!Array.isArray(leftChapters) || !Array.isArray(rightChapters)) return fallback();
+    if (leftChapters.length !== rightChapters.length) return true;
+    for (let i = 0; i < leftChapters.length; i++) {
+      const a = leftChapters[i];
+      const b = rightChapters[i];
+      if (!a || !b ||
+          !Number.isFinite(a.time_seconds) || !Number.isFinite(b.time_seconds) ||
+          !Number.isFinite(a.order_index) || !Number.isFinite(b.order_index) ||
+          typeof a.label !== "string" || typeof b.label !== "string" ||
+          typeof a.note !== "string" || typeof b.note !== "string") return fallback();
+      if (a.time_seconds !== b.time_seconds || a.order_index !== b.order_index ||
+          a.label !== b.label || a.note !== b.note) return true;
+    }
+  }
+  return false;
+}
+
 export function memberListPayloadChanged(
   baseline: MemberSubmissionBaseline,
   submitted: MemberSubmissionBaseline,
@@ -70,8 +106,7 @@ export function memberSubmissionPayloadChanged(
   return (
     memberComparableSnapshot(baseline.members) !==
       memberComparableSnapshot(submitted.members) ||
-    chaptersByIndexSnapshot(baseline.chaptersByIndex) !==
-      chaptersByIndexSnapshot(submitted.chaptersByIndex)
+    chapterMapsChanged(baseline.chaptersByIndex, submitted.chaptersByIndex)
   );
 }
 
@@ -79,8 +114,5 @@ export function memberChaptersPayloadChanged(
   baseline: MemberSubmissionBaseline,
   submitted: MemberSubmissionBaseline,
 ): boolean {
-  return (
-    chaptersByIndexSnapshot(baseline.chaptersByIndex) !==
-    chaptersByIndexSnapshot(submitted.chaptersByIndex)
-  );
+  return chapterMapsChanged(baseline.chaptersByIndex, submitted.chaptersByIndex);
 }

@@ -129,3 +129,39 @@ test("MIG-0651 SA-089: member comparison is canonical and keeps chapter permissi
   assert.equal(memberChaptersPayloadChanged(reorderedMap, sameMapDifferentInsertionOrder), false,
     "chapter map insertion order is not a payload change");
 });
+
+
+test("MIG-0651 SA-089: direct chapter map comparison preserves exact historical snapshot equality", async () => {
+  const { memberChaptersPayloadChanged, memberSubmissionPayloadChanged, memberListPayloadChanged } =
+    await import("@flamenode/domain/video");
+  const row = (time_seconds = 60, label = "Intro", note = "", order_index = 0) =>
+    ({ time_seconds, label, note, order_index });
+  const fixture = entries => ({ members: [], chaptersByIndex: new Map(entries) });
+  const compare = (a, b, expected) => {
+    assert.equal(memberChaptersPayloadChanged(a, b), expected);
+    assert.equal(memberSubmissionPayloadChanged(a, b), expected);
+    assert.equal(memberListPayloadChanged(a, b), false);
+  };
+  const original = fixture([[1, [row(120, "Second")]], [0, [row(), row(90, "Next", "", 1)]], [4, []]]);
+  compare(original, fixture([[4, []], [0, [row(), row(90, "Next", "", 1)]], [1, [row(120, "Second")]]]), false);
+  compare(original, fixture([[1, [row(120, "Second")]], [0, [row(), row(90, "Next", "", 1)]]]), true);
+  for (const changed of [row(61), row(60, "Intro "), row(60, "Intro", " "), row(60, "Intro", "", 1)]) {
+    compare(fixture([[0, [row()]]]), fixture([[0, [changed]]]), true);
+  }
+  compare(fixture([[0, [row(), row(90)]]]), fixture([[0, [row(90), row()]]]), true);
+  compare(fixture([[0, [row()]]]), fixture([[1, [row()]]]), true);
+  compare(fixture([[0, []]]), fixture([]), true);
+  compare(fixture([[0, [row(-0)]]]), fixture([[0, [row(0)]]]), false);
+  // Historical JSON semantics for noncanonical numeric values and indices.
+  compare(fixture([[0, [row(NaN)]]]), fixture([[0, [row(Infinity)]]]), false);
+  compare(fixture([[NaN, [row()]]]), fixture([[Infinity, [row()]]]), false);
+  compare(fixture([[-1, [row()]], [2, []]]), fixture([[2, []], [-1, [row()]]]), false);
+  compare(fixture([[0, [row(60, "Intro", "", NaN)]]]), fixture([[0, [row(60, "Intro", "", -Infinity)]]]), false);
+  // Keep map/array insertion and chapter ordering distinct at the full form cap.
+  const rows = Array.from({ length: 30 }, (_, i) => row(i * 60, "章 " + i, "引用 \"😀\"\n", i));
+  const all = Array.from({ length: 100 }, (_, i) => [i, rows.map(r => ({ ...r }))]);
+  const reversed = [...all].reverse().map(([i, rs]) => [i, rs.map(r => ({ ...r }))]);
+  compare(fixture(all), fixture(reversed), false);
+  reversed[0][1][29].note += "changed";
+  compare(fixture(all), fixture(reversed), true);
+});
