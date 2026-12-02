@@ -23,8 +23,19 @@ export function createManageVideoDetailApi(fetchFn: OpsFetch) {
     async getDetail(
       eventId: string, videoId: string, signal?: AbortSignal,
     ): Promise<OpsResult<ManageVideoDetailResponse>> {
-      if (!eventId || !videoId || signal?.aborted) return { status: "unavailable" };
-      const path = `/api/manage/events/${encodeURIComponent(eventId)}/videos/${encodeURIComponent(videoId)}`;
+      if (signal?.aborted || !eventId || !videoId ||
+          eventId === "." || eventId === ".." || videoId === "." || videoId === "..") {
+        return { status: "unavailable" };
+      }
+      // WHATWG URL parsing normalizes literal (even percent-encoded) dot
+      // segments. Malformed UTF-16 also throws in encodeURIComponent. Do not
+      // issue a request for another path or reject the loader promise.
+      let path: string;
+      try {
+        path = `/api/manage/events/${encodeURIComponent(eventId)}/videos/${encodeURIComponent(videoId)}`;
+      } catch {
+        return { status: "unavailable" };
+      }
       const response = await getJson<unknown>(fetchFn, path, signal);
       if (response.status !== "ok") return response;
       if (signal?.aborted) return { status: "unavailable" };

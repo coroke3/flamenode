@@ -130,3 +130,33 @@ test("MIG-0724 U03: approve-next href remains limited to the same event queue", 
     "/manage/events/event%2F1/videos/%2e%2e/dashboard/edit/some-long-escaped-id",
   ]) assert.equal(safeReviewNextHref("event/1", unsafe), null, unsafe);
 });
+
+test("MIG-0724 U03: malformed route IDs fail closed before fetch and ordinary encoded IDs retain their exact path", async () => {
+  const requests = [];
+  const api = createManageVideoDetailApi(async (path, init) => {
+    requests.push([path, init]);
+    return json(404, {});
+  });
+  for (const bad of ["", ".", "..", "\uD800", "\uDC00", "a\uD800z", "\uDC00x"]) {
+    for (const [eventId, videoId] of [[bad, "vid/1"], ["event/1", bad]]) {
+      assert.deepEqual(await api.getDetail(eventId, videoId), { status: "unavailable" });
+      assert.equal(requests.length, 0, "invalid path must never reach fetch");
+    }
+  }
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.deepEqual(await api.getDetail("event/1", "vid/1", aborted.signal), { status: "unavailable" });
+  assert.equal(requests.length, 0);
+  for (const id of ["a/b", "a\\b", "%2e%2e", "a?b#c", " a ", "日本語", "😀", "a..b"]) {
+    const result = await api.getDetail(id, id);
+    assert.deepEqual(result, { status: "notFound" });
+    const [path, init] = requests.at(-1);
+    const expected = "/api/manage/events/" + encodeURIComponent(id) + "/videos/" + encodeURIComponent(id);
+    assert.equal(path, expected);
+    assert.equal(new URL(path, "https://flamenode.test").pathname, expected);
+    assert.equal(init.method, "GET");
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.cache, "no-store");
+  }
+  assert.equal(requests.length, 8);
+});
