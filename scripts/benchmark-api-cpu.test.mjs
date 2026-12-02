@@ -7157,3 +7157,57 @@ test("MIG-0639: campaign report binds the exact source inventory and named warm 
   assert.throws(() => createBenchmarkJsonReport({ ...meta, measurementGateInputs: {
     ...meta.measurementGateInputs, only: ["RH-013"], partial: false } }, results), /invalid campaign selection receipt/);
 });
+
+test("MIG-0639: declared measurements require actual HTTP status and explicit expectation receipts", () => {
+  const options = { resolutionMs: 0.1, measuredCount: MIN_SAMPLES };
+  const env = { mode: "wrangler", d1: "replay", platform: "linux", coldSamples: MIN_SAMPLES, warmup: 10 };
+  const make = () => ["BASELINE", "RH-013", "RH-020"].map((id, i) => ({
+    id, runtimeClass: "S2", expectedWarmKinds: id === "RH-013" ? ["scheduled-warm", "realtime-warm"] : [],
+    samples: [...WARM_KINDS, ...(id === "RH-013" ? ["scheduled-warm", "realtime-warm"] : [])].flatMap(kind =>
+      Array.from({ length: MIN_SAMPLES }, () => ({ kind, cpuMs: 0.5, status: kind === "invalid" ? 400 : 200, unexpected: false })))
+      .concat(hypotheticalColdSamples(MIN_SAMPLES, i * MIN_SAMPLES + 1)),
+  }));
+  const good = make();
+  assert.equal(applyBudgetVerdicts(good, options).quietBaseline, true);
+  assert.equal(enforceCpuMeasurementEnvironment(good, env).eligible, true);
+  assert.equal(good[1].agg.verdict, "PASS");
+  assert.equal(good[2].agg.verdict, "PASS");
+  const faults = [
+    { status: undefined }, { status: null }, { status: 0 }, { status: 99 }, { status: 600 },
+    { status: "200" }, { status: 200.5 }, { status: NaN }, { status: Infinity },
+    { unexpected: undefined }, { unexpected: null }, { unexpected: 0 }, { unexpected: "" }, { unexpected: true },
+  ];
+  for (const affected of [0, 1, 2]) {
+    for (const kind of [...WARM_KINDS, ...(affected === 1 ? ["scheduled-warm", "realtime-warm"] : []), "cold"]) {
+      for (const fault of faults) {
+        const rows = make();
+        Object.assign(rows[affected].samples.find(s => s.kind === kind), fault);
+        const evidence = applyBudgetVerdicts(rows, options);
+        const baselineBad = affected === 0 && kind !== "cold";
+        assert.equal(evidence.quietBaseline, !baselineBad);
+        if (baselineBad) assert.equal(evaluateBaselinePreflight(rows[0], options).stopReason,
+          "BASELINE_WARM_SAMPLE_EVIDENCE_INVALID");
+        const gate = enforceCpuMeasurementEnvironment(rows, env);
+        assert.equal(gate.eligible, kind !== "cold");
+        if (kind === "cold") assert.equal(gate.stopReason, "STOP_COLD");
+        for (const i of [1, 2]) {
+          assert.equal(rows[i].agg.verdict, baselineBad ? "STOP_BASELINE" :
+            kind === "cold" ? "STOP_COLD" : affected === i ? "STOP_SAMPLES" : "PASS");
+        }
+      }
+    }
+  }
+  for (const affected of [0, 1, 2]) {
+    const rows = make();
+    rows[affected].samples.push(...Array.from({ length: MIN_SAMPLES }, () =>
+      ({ kind: "invented-warm", cpuMs: 0.5, status: 200, unexpected: false })));
+    assert.equal(applyBudgetVerdicts(rows, options).quietBaseline, affected !== 0);
+    assert.equal(rows[1].agg.verdict, affected === 0 ? "STOP_BASELINE" : affected === 1 ? "STOP_SAMPLES" : "PASS");
+    assert.equal(rows[2].agg.verdict, affected === 0 ? "STOP_BASELINE" : affected === 2 ? "STOP_SAMPLES" : "PASS");
+  }
+  // Older arithmetic-only call sites do not assert a declared measured count.
+  const arithmetic = make();
+  delete arithmetic[1].samples[0].unexpected;
+  assert.equal(applyBudgetVerdicts(arithmetic, { resolutionMs: 0.1 }).quietBaseline, true);
+  assert.equal(arithmetic[1].agg.verdict, "PASS");
+});

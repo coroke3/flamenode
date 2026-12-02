@@ -945,6 +945,23 @@ function completeWarmKind(row, measuredCount) {
       && measuredCount >= MIN_SAMPLES && row.n === measuredCount));
 }
 
+// A measured receipt needs an actual HTTP status and an explicit successful
+// expectation check. Missing/falsy flags are not evidence of success.
+function validMeasuredHttpReceipt(sample) {
+  return Number.isSafeInteger(sample?.status) && sample.status >= 100 && sample.status <= 599
+    && sample.unexpected === false;
+}
+
+// A declared CLI campaign has an exact warm-kind inventory. The older
+// minimum-only arithmetic helpers intentionally retain their loose contract.
+function completeDeclaredWarmHttpEvidence(row, measuredCount) {
+  if (measuredCount === null) return true;
+  if (!row || !Array.isArray(row.samples)) return false;
+  const required = new Set([...WARM_KINDS, ...(row.expectedWarmKinds ?? [])]);
+  return Array.from(row.samples).every(sample => sample?.kind === "cold"
+    || (required.has(sample?.kind) && validMeasuredHttpReceipt(sample)));
+}
+
 export function applyBudgetVerdicts(results, { resolutionMs, standardWarmupCount = null, measuredCount = null }) {
   const baseline = results.find((r) => r.id === "BASELINE");
   const baseAgg = baseline ? aggregate(baseline.samples, { runtimeClass: "S2", resolutionMs }) : null;
@@ -961,6 +978,7 @@ export function applyBudgetVerdicts(results, { resolutionMs, standardWarmupCount
   const quietBaseline = baselineUpperBoundMs !== null
     && (standardWarmupCount === null || warmupEvidence.get(baseline)?.valid === true)
     && baselineUpperBoundMs < QUIET_BASELINE_MAX_MS
+    && completeDeclaredWarmHttpEvidence(baseline, measuredCount)
     && WARM_KINDS.every((kind) => completeWarmKind(baseAgg.kinds[kind], measuredCount));
 
   for (const r of results) {
@@ -972,7 +990,8 @@ export function applyBudgetVerdicts(results, { resolutionMs, standardWarmupCount
       r.agg.verdict = "NOISE_FLOOR";
     } else if (!quietBaseline) {
       r.agg.verdict = "STOP_BASELINE";
-    } else if ((standardWarmupCount !== null && !warmupEvidence.get(r)?.valid) || ![...new Set([
+    } else if (!completeDeclaredWarmHttpEvidence(r, measuredCount)
+      || (standardWarmupCount !== null && !warmupEvidence.get(r)?.valid) || ![...new Set([
       ...WARM_KINDS, ...(r.expectedWarmKinds ?? []),
       ...Object.keys(r.agg.kinds).filter((kind) => kind !== "cold"),
     ])].every((kind) => completeWarmKind(r.agg.kinds[kind], measuredCount))) {
@@ -999,7 +1018,8 @@ export function evaluateBaselinePreflight(baselineResult, options) {
   const evidence = applyBudgetVerdicts([baselineResult], options);
   if (evidence.quietBaseline) return { ...evidence, stopReason: null };
   const measuredCount = options.measuredCount ?? null;
-  const completeWarm = WARM_KINDS.every(kind => completeWarmKind(baselineResult.agg?.kinds?.[kind], measuredCount));
+  const completeWarm = completeDeclaredWarmHttpEvidence(baselineResult, measuredCount)
+    && WARM_KINDS.every(kind => completeWarmKind(baselineResult.agg?.kinds?.[kind], measuredCount));
   const standardWarmupCount = options.standardWarmupCount ?? null;
   let stopReason;
   if (!completeWarm) stopReason = "BASELINE_WARM_SAMPLE_EVIDENCE_INVALID";
@@ -1034,6 +1054,8 @@ function hasCompleteColdEvidence(results, requested) {
   const recorderThreads = new Set();
   for (const result of results) {
     const cold = result.agg?.kinds?.cold;
+    const raw = Array.isArray(result.samples) ? result.samples.filter(sample => sample?.kind === "cold") : [];
+    if (raw.length !== requested || !raw.every(validMeasuredHttpReceipt)) return false;
     if (cold?.meetsMinSamples !== true || cold.n !== requested
       || cold.verifiedIsolateStarts !== requested || cold.unexpectedStatus !== 0
       || !Array.isArray(cold.coldStarts) || cold.coldStarts.length !== requested) return false;
