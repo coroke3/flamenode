@@ -823,6 +823,12 @@ async function loadReserveSnapshot(
       CASE
         WHEN COALESCE((SELECT "max_slot_reservation_groups_per_xid" FROM ev), 0) > 0
           AND (SELECT "xid" FROM single_pending) IS NOT NULL
+          -- The consumer selects active_x_count before pending_x_count.
+          -- Identical byte keys cannot select the latter; avoid repeating
+          -- the same logical group aggregate. Keep the numeric zero receipt
+          -- (never grow the mandatory wire envelope for the skipped count).
+          AND CAST((SELECT "xid" FROM single_pending) AS BLOB)
+            IS NOT CAST((SELECT active_xid FROM pending_hint) AS BLOB)
         THEN ${logicalCountSubquerySql("(SELECT id FROM ev)", "(SELECT \"xid\" FROM single_pending)")}
         ELSE 0
       END AS pending_x_count,

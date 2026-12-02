@@ -1509,6 +1509,88 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0657 U03: identical Active-X and pending count keys do not repeat the aggregate", async () => {
+    for (const [raw, key, matchesActive] of [
+      ["x_pend", "x_pend", true],
+      ["@X_PEND", "x_pend", true],
+      ["x_distinct_pending", "x_distinct_pending", false],
+    ]) {
+      for (const occupied of [false, true]) {
+        const a = world();
+        const b = world();
+        try {
+          for (const w of [a, b]) {
+            w.sqlite.prepare("UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'").run(raw);
+            if (occupied) {
+              w.sqlite.prepare(
+                "UPDATE slots SET status = 'reserved', reserved_by_user_id = 'u_pend', " +
+                "x_user_id = NULL, reserved_x_id_snapshot = ?, display_name = 'Legacy pending', " +
+                "version = version + 1 WHERE id = 'lim_1' AND event_id = 'ev_limit'",
+              ).run(key);
+            }
+          }
+          assert.equal(ACTIVE.u_pend, "x_pend", "fixture exercises the actual active count key");
+          let snapshots = 0;
+          const prepare = b.d1.prepare.bind(b.d1);
+          b.d1.prepare = sql => {
+            const stmt = prepare(sql);
+            if (!sql.includes("AS pending_x_count")) return stmt;
+            const bind = stmt.bind.bind(stmt);
+            stmt.bind = (...values) => {
+              const bound = bind(...values);
+              const first = bound.first.bind(bound);
+              bound.first = async () => {
+                const row = await first();
+                snapshots++;
+                assert.equal(row.invalid_snapshot, 0);
+                assert.equal(row.single_pending_count_key, key);
+                assert.equal(row.active_x_count, occupied && matchesActive ? 1 : 0);
+                assert.equal(row.pending_x_count, occupied && !matchesActive ? 1 : 0,
+                  "only a distinct pending key needs an independent aggregate");
+                assert.equal(row.pending_hint_count, null);
+                return row;
+              };
+              return bound;
+            };
+            return stmt;
+          };
+          const token = "s3-identical-count-key";
+          insert(b.sqlite, "session", {
+            sessionToken: token, userId: "u_pend", expires: NOW_SEC * 1000 + 60000,
+          });
+          const args = { eventId: "ev_limit", slot_id: "lim_2", display_name: "Count reuse", consecutive_count: 1 };
+          const thawA = freeze();
+          let expected;
+          try { expected = await runCurrent(a, "u_pend", "reserve", args); }
+          finally { thawA(); }
+          const reads = b.d1.stats.reads;
+          const batches = b.d1.stats.batches;
+          const thawB = freeze();
+          try {
+            const response = await app.request(SITE + "/api/events/ev_limit/slots/lim_2/reserve", {
+              method: "POST",
+              headers: { Origin: SITE, cookie: "__Secure-authjs.session-token=" + token, "content-type": "application/json" },
+              body: JSON.stringify({ display_name: args.display_name, consecutive_count: 1 }),
+            }, { DB: b.d1, NEXT_PUBLIC_SITE_URL: SITE });
+            const result = await response.json();
+            assert.equal(expected.result.ok, !occupied);
+            assert.equal(response.status, occupied ? 409 : 200);
+            assert.equal(response.headers.get("cache-control"), "private, no-store");
+            assert.deepEqual(result, expected.result);
+            assert.deepEqual(state(b), state(a), "CURRENT slot/audit/outbox/queue parity");
+            assert.equal(snapshots, 1);
+            assert.equal(b.d1.stats.reads - reads, 3);
+            assert.equal(b.d1.stats.batches - batches, occupied ? 0 : 1);
+          } finally { thawB(); }
+        } finally {
+          a.sqlite.close();
+          b.sqlite.close();
+        }
+      }
+    }
+  });
+
   test("MIG-0657 U03: fallback count consumes exactly one numeric SQL aggregate row", async () => {
     const { loadLogicalReservationCountForXId, decodeLogicalReservationCountRows } =
       await import("../../../packages/server-core/src/slots/reservationLimitGuard.ts");
