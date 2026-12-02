@@ -114,21 +114,35 @@ export function GlobalEditableFieldsPanel({
     }
   }
   const scopes = [
-    { key: "default_editable_fields", label: "通常作品", selected: defaultFields, setter: setDefaultFields },
-    { key: "upcoming_editable_fields", label: "公開前作品", selected: upcomingFields, setter: setUpcomingFields },
+    { key: "default_editable_fields", label: "通常作品",
+      description: "公開済み作品のオーナーが通常モードで編集できる項目です。",
+      selected: defaultFields, setter: setDefaultFields },
+    { key: "upcoming_editable_fields", label: "公開前作品",
+      description: "公開前・非公開作品のオーナーが通常モードで編集できる項目です。",
+      selected: upcomingFields, setter: setUpcomingFields },
   ] as const;
   return (
     <section className="fn-card" style={{ marginTop: 18, padding: 24 }}>
       <h2>一般作品の編集権限</h2>
-      <p className="fn-muted">チェックした項目を作品所有者が通常権限で編集できます。</p>
+      <p className="fn-muted">
+        作品所有者（作者・編集権限付き合作メンバー）が通常モードで編集できる項目を設定します。
+        通常作品と公開前作品で分けて設定します。イベント側で個別設定した場合は、そのイベントの設定が優先されます。
+        この設定によって、作品所有者ではない一般ユーザーへ編集権限が付与されることはありません。
+      </p>
+      <ul className="fn-muted">
+        <li>作品所有者: 作品の creator_x_user_id に紐付くユーザー、または編集権限を付与された合作メンバー</li>
+        <li>作品所有者以外: 管理者、または対象操作に必要な権限を持つイベント運営メンバーのみ、明示的な権限モードで編集できます</li>
+      </ul>
       <form onSubmit={(event) => { void save(event); }}>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))", gap: 16 }}>
           {scopes.map((scope) => (
             <fieldset key={scope.key} disabled={busy} style={{ border: "1px solid var(--border-subtle)", padding: 12 }}>
               <legend>{scope.label}</legend>
+              <p className="fn-muted">{scope.description}</p>
               {fields.map(([field, label]) => (
                 <label key={field} style={{ display: "flex", alignItems: "center", gap: 8, padding: "4px 0" }}>
                   <input type="checkbox" name={scope.key} value={field} checked={scope.selected.has(field)}
+                    aria-label={`${scope.label}のオーナーが${label}を編集可`}
                     onChange={(event) => {
                       const checked = event.currentTarget.checked;
                       scope.setter((previous) => {
@@ -148,6 +162,10 @@ export function GlobalEditableFieldsPanel({
             </fieldset>
           ))}
         </div>
+        <p className="fn-muted">
+          チェックを外した項目は、作品所有者の通常権限では編集できません。
+          管理者または必要なイベント運営権限を持つメンバーのみ編集できます。
+        </p>
         {error ? <p role="alert" className="fn-text-danger">{error}</p> : null}
         {message ? <p role="status">{message}</p> : null}
         <button type="submit" className="fn-btn fn-btn-primary" disabled={busy}>

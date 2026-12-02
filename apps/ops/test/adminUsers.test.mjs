@@ -742,4 +742,16 @@ test("MIG-0731 U04: a healthy authorized permission read still renders the save 
   assert.match(html, /<form\b/);
   assert.match(html, /name="default_editable_fields"/);
   assert.doesNotMatch(html, /読み取りに失敗したため/);
+  assert.ok(html.includes("作品所有者（作者・編集権限付き合作メンバー）"));
+  assert.ok(html.includes("そのイベントの設定が優先されます"));
+  assert.ok(html.includes("作品所有者ではない一般ユーザーへ編集権限が付与されることはありません"));
+  assert.ok(html.includes("作品の creator_x_user_id に紐付くユーザー"));
+  assert.ok(html.includes("明示的な権限モードで編集できます"));
+  assert.ok(html.includes("公開済み作品のオーナーが通常モードで編集できる項目です"));
+  assert.ok(html.includes("公開前・非公開作品のオーナーが通常モードで編集できる項目です"));
+  assert.ok(html.includes("チェックを外した項目は、作品所有者の通常権限では編集できません"));
+  assert.ok(html.includes("管理者または必要なイベント運営権限を持つメンバーのみ編集できます"));
+  assert.match(html, /name="upcoming_editable_fields"/);
+  assert.match(html, /aria-label="通常作品のオーナーが[^"]+を編集可"/);
+  assert.match(html, /aria-label="公開前作品のオーナーが[^"]+を編集可"/);
 });
