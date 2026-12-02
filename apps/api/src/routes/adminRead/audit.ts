@@ -1275,6 +1275,13 @@ export type StagedAuditSnapshotPin = {
  * actor_snapshot_json write-once for a row. Expired/deleted/replaced rows fail
  * closed; no partial reconstruction may be retained after a failed chunk.
  */
+// Any admitted list identity consumes its 1024-byte overhead plus two
+// quote bytes and sixfold raw bytes for each of these two identifiers.
+// The remaining identity columns only reduce the available budget.
+const STAGED_AUDIT_SNAPSHOT_PIN_ID_BYTES = Math.floor(
+  (STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT - STAGED_AUDIT_METADATA_IDENTITY_OVERHEAD - 4) / 6,
+);
+
 export const STAGED_AUDIT_SNAPSHOT_CHUNK_SQL = [
   "WITH requested(chunk_offset) AS (VALUES (?))",
   "SELECT",
@@ -1299,6 +1306,8 @@ export const STAGED_AUDIT_SNAPSHOT_CHUNK_SQL = [
   "WHERE typeof(id) = 'text' AND id = ?",
   "  AND typeof(created_at) = 'integer' AND created_at = ?",
   "  AND typeof(actor_user_id) = 'text' AND actor_user_id = ?",
+  "  AND length(CAST(id AS BLOB)) + length(CAST(actor_user_id AS BLOB)) <= " + STAGED_AUDIT_SNAPSHOT_PIN_ID_BYTES,
+  "  AND instr(CAST(id AS BLOB), X'00') = 0 AND instr(CAST(actor_user_id AS BLOB), X'00') = 0",
   "  AND expires_at IS ?",
   "  AND (expires_at IS NULL OR (typeof(expires_at) = 'integer' AND expires_at >= ?))",
   "  AND (CASE",
@@ -1331,6 +1340,43 @@ export function parseStagedAuditSnapshotChunkOffset(value: unknown): number | nu
     : null;
 }
 
+/** Validate untrusted pin/offset before binding D1; do not rehydrate a list
+ * identity that could never have passed the existing list byte budget. */
+export function prepareStagedAuditSnapshotChunkBindings(pin: unknown, offset: unknown, now: unknown) {
+  try {
+    if (typeof offset !== "number" || parseStagedAuditSnapshotChunkOffset(offset) === null ||
+        typeof now !== "number" || !Number.isSafeInteger(now) ||
+        typeof pin !== "object" || pin === null || Array.isArray(pin)) return null;
+    const read = (key: string): unknown => {
+      const d = Object.getOwnPropertyDescriptor(pin, key);
+      return d && "value" in d ? d.value : undefined;
+    };
+    const id = read("id"), actor = read("actorUserId"), created = read("createdAt"),
+      expires = read("expiresAt"), storage = read("storage"), length = read("byteLength");
+    if (typeof id !== "string" || typeof actor !== "string" || !id || !actor ||
+        id.length + actor.length > STAGED_AUDIT_SNAPSHOT_PIN_ID_BYTES ||
+        id.includes("\0") || actor.includes("\0") ||
+        !isWellFormedAuditOperatorId(id) || !isWellFormedAuditOperatorId(actor)) return null;
+    let bytes = 0;
+    for (const value of [id, actor]) {
+      for (const char of value) {
+        const cp = char.codePointAt(0)!;
+        bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+      }
+    }
+    if (bytes > STAGED_AUDIT_SNAPSHOT_PIN_ID_BYTES ||
+        typeof created !== "number" || !Number.isSafeInteger(created) ||
+        !(expires === null || (typeof expires === "number" && Number.isSafeInteger(expires) && expires >= now)) ||
+        !(storage === "null" || storage === "unsupported" || storage === "text" || storage === "blob") ||
+        !(length === null || (typeof length === "number" && Number.isSafeInteger(length) && length >= 0)) ||
+        ((storage === "text" || storage === "blob") !== (length !== null))) return null;
+    if (length === null ? offset !== 0 : (offset > length || (length > 0 && offset === length))) return null;
+    return [offset, id, created, actor, expires, now, storage, length] as const;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Validate the provider-safe ASCII-hex receipt without decoding UTF-8.
  * Every byte, including NUL/BOM/malformed UTF-8 and BLOB bytes, remains intact.
@@ -1355,20 +1401,9 @@ export function decodeStagedAuditSnapshotChunk(
     const descriptor = Object.getOwnPropertyDescriptor(source, key);
     return descriptor && "value" in descriptor ? descriptor.value : undefined;
   };
-  const pinId = read(pin, "id");
-  const pinCreatedAt = read(pin, "createdAt");
-  const pinActorUserId = read(pin, "actorUserId");
-  const pinExpiresAt = read(pin, "expiresAt");
-  const pinStorage = read(pin, "storage");
-  const pinByteLength = read(pin, "byteLength");
-  if (typeof pinId !== "string" || pinId.length === 0 ||
-      typeof pinCreatedAt !== "number" || !Number.isSafeInteger(pinCreatedAt) ||
-      typeof pinActorUserId !== "string" || pinActorUserId.length === 0 ||
-      !(pinExpiresAt === null || (typeof pinExpiresAt === "number" && Number.isSafeInteger(pinExpiresAt))) ||
-      !(pinStorage === "null" || pinStorage === "unsupported" || pinStorage === "text" || pinStorage === "blob") ||
-      !(pinByteLength === null || (typeof pinByteLength === "number" && Number.isSafeInteger(pinByteLength) && pinByteLength >= 0)) ||
-      ((pinStorage === "text" || pinStorage === "blob") !== (pinByteLength !== null)) ||
-      (pinExpiresAt !== null && pinExpiresAt < now)) return unavailable();
+  const bindings = prepareStagedAuditSnapshotChunkBindings(pin, offset, now);
+  if (!bindings) return unavailable();
+  const [, pinId, pinCreatedAt, pinActorUserId, pinExpiresAt, , pinStorage, pinByteLength] = bindings;
 
   const auditId = read(row, "audit_id");
   const createdAt = read(row, "created_at");

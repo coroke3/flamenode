@@ -1183,6 +1183,7 @@ if (runUnderRootTsx(import.meta.url)) {
       STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES,
       STAGED_AUDIT_SNAPSHOT_CHUNK_SQL,
       decodeStagedAuditSnapshotChunk,
+      prepareStagedAuditSnapshotChunkBindings,
       parseStagedAuditSnapshotChunkOffset,
     } = await import("../src/routes/adminRead/audit.ts");
     const db = createSqlite();
@@ -1220,10 +1221,9 @@ if (runUnderRootTsx(import.meta.url)) {
       const query = db.prepare(STAGED_AUDIT_SNAPSHOT_CHUNK_SQL);
       const read = (id, offset, now = T0, pin = pinFor(id)) => {
         if (!pin) return { status: "unavailable" };
-        const row = query.get(
-          offset, pin.id, pin.createdAt, pin.actorUserId,
-          pin.expiresAt, now, pin.storage, pin.byteLength,
-        );
+        const bindings = prepareStagedAuditSnapshotChunkBindings(pin, offset, now);
+        if (!bindings) return { status: "unavailable" };
+        const row = query.get(...bindings);
         return decodeStagedAuditSnapshotChunk(row, offset, pin, now);
       };
 
@@ -1283,6 +1283,42 @@ if (runUnderRootTsx(import.meta.url)) {
       // row must not be spliced into a lossless reconstruction.
       const size = STAGED_AUDIT_SNAPSHOT_CHUNK_BYTES;
       add("snapshot-distinct-chunks", "a".repeat(size) + "b".repeat(size) + "c");
+      {
+      const validPin = { id: "x", actorUserId: "y", createdAt: T0,
+        expiresAt: T0 + 1, storage: "text", byteLength: 1 };
+      assert.deepEqual(prepareStagedAuditSnapshotChunkBindings(validPin, 0, T0),
+        [0, "x", T0, "y", T0 + 1, T0, "text", 1]);
+      // Identity-only necessary bound: (4096 - 1024 - 4) / 6 = 511 bytes.
+      for (const [id, actor] of [["a".repeat(510), "b"], ["雪".repeat(170), "b"], ["😀".repeat(127), "abc"]]) {
+        assert.ok(prepareStagedAuditSnapshotChunkBindings({ ...validPin, id, actorUserId: actor }, 0, T0));
+      }
+      for (const bad of [
+        { id: "a".repeat(511) }, { actorUserId: "雪".repeat(171) },
+        { id: "😀".repeat(128) }, { id: "a\0b" }, { actorUserId: "x\0y" },
+        { id: "\ud800" }, { actorUserId: "\udc00" }, { id: "" },
+        { createdAt: "1700000000" }, { expiresAt: T0 - 1 },
+        { byteLength: -1 }, { storage: "null" }, { storage: "unsupported" },
+      ]) {
+        const pin = { ...validPin, ...bad };
+        assert.equal(prepareStagedAuditSnapshotChunkBindings(pin, 0, T0), null);
+      }
+      for (const offset of [1, -1, 0.1, "0", Number.MAX_SAFE_INTEGER]) {
+        assert.equal(prepareStagedAuditSnapshotChunkBindings(validPin, offset, T0), null);
+      }
+      let getterCalls = 0;
+      const accessor = { ...validPin };
+      Object.defineProperty(accessor, "id", { get() { getterCalls++; return "x"; } });
+      assert.equal(prepareStagedAuditSnapshotChunkBindings(accessor, 0, T0), null);
+      assert.equal(getterCalls, 0);
+      assert.equal(prepareStagedAuditSnapshotChunkBindings(new Proxy(validPin, {
+        getOwnPropertyDescriptor() { throw new Error("synthetic"); },
+      }), 0, T0), null);
+      // Direct SQL bypass of the preparer must also reject oversized/NUL IDs.
+      for (const [id, actor] of [["a".repeat(511), "b"], ["nul\0id", "b"], ["good", "actor\0id"]]) {
+        put.run(id, T0, actor, T0 + 1, "x");
+        assert.equal(query.get(0, id, T0, actor, T0 + 1, T0, "text", 1), undefined);
+      }
+      }
       const distinctPin = pinFor("snapshot-distinct-chunks");
       const fetchDistinct = offset => query.get(
         offset, distinctPin.id, distinctPin.createdAt, distinctPin.actorUserId,
