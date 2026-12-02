@@ -541,19 +541,28 @@ test("MIG-0737 U02: retiring file selection stops stale row estimates and later 
 test("MIG-0737 U02: confirmed complete chunk skips only recorded ranges, never sends next request", async () => {
   const large = new File(["id,title\n" + Array.from({ length: 501 }, (_, i) => i + ",row").join("\n")], "chunks.csv");
   const requests = [];
-  let range, applyCount = 0;
+  let range, applyCount = 0, plan = 0;
+  // CURRENT has six stages, each at least one step. Model a resumed
+  // plan at its final video step, then a different fresh chunk plan.
+  const lastVideoProgress = { stage: "videos", index: 0, completed: 5, total: 6 };
   const ui = await mount({ allowApply: true, confirmApply: () => true, fetchFn: async (_, init) => {
     requests.push(init.body);
     if (init.body.get("mode") === "preview") {
       const startRow = Number(init.body.get("range_start_0"));
       const endRow = Number(init.body.get("range_end_0"));
       range = { fileName: large.name, sourceRows: 501, startRow, endRow, selectedRows: endRow - startRow + 1 };
-      return reply(200, { ...preview(), file_ranges: [range] });
+      plan++;
+      return reply(200, { ...preview(), plan_hash: "private-hash-" + plan, file_ranges: [range] });
     }
     applyCount++;
-    return applyCount === 1 ? reply(200, step) : reply(200, {
-      ok: true, mode: "apply", plan_hash: "private-hash", expires_at: expires(), continuation_required: false,
-      result: { complete: true }, progress: { stage: "complete", index: 0, completed: 2, total: 2 },
+    const planHash = "private-hash-" + plan;
+    assert.equal(init.body.get("plan_hash"), planHash);
+    const total = plan === 1 ? 6 : 7;
+    return applyCount === 1 ? reply(200, {
+      ...step, plan_hash: planHash, expires_at: expires(), progress: lastVideoProgress,
+    }) : reply(200, {
+      ok: true, mode: "apply", plan_hash: planHash, expires_at: expires(), continuation_required: false,
+      result: { complete: true }, progress: { stage: "complete", index: 0, completed: total, total },
     });
   } });
   const completeCount = () => ui.host.querySelector("[data-legacy-completed-chunks]").textContent;
@@ -566,6 +575,7 @@ test("MIG-0737 U02: confirmed complete chunk skips only recorded ranges, never s
     await click(ui, "サーバーでプレビュー");
     await click(ui, "確認して1ステップ反映");
     assert.match(completeCount(), /0\/3/);
+    assert.match(ui.host.textContent, /反映進捗: 5\/6/);
     await click(ui, "続きの1ステップを承認して実行");
     assert.match(completeCount(), /1\/3/);
     assert.match(ui.host.textContent, /この範囲は反映完了済み/);
@@ -578,6 +588,7 @@ test("MIG-0737 U02: confirmed complete chunk skips only recorded ranges, never s
     await click(ui, "サーバーでプレビュー");
     await click(ui, "確認して1ステップ反映");
     assert.match(completeCount(), /2\/3/);
+    assert.equal(requests.length, 5, "new plan gets one preview and one explicit apply, no replay");
     assert.doesNotMatch(ui.host.innerHTML, /private-token|private-hash/);
     const select = ui.host.querySelector('select[aria-label="提案チャンクサイズ"]');
     await React.act(async () => { select.value = "100"; select.dispatchEvent(new dom.window.Event("change", { bubbles: true })); });
