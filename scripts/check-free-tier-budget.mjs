@@ -113,7 +113,7 @@ console.log(
       kv: {
         status: "NOT_VERIFIED",
         limits: KV_FREE_TIER_LIMITS,
-        reportCommand: "npm run report:free-tier-kv",
+        reportCommand: "node scripts/report-free-tier-kv-usage.mjs",
         reason: "Static configuration checks cannot measure account-wide KV usage; missing metrics are not zero.",
       },
       workersCpuMsPerRequest: OFFICIAL_FREE_LIMITS.workersCpuMsPerRequest,

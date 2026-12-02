@@ -126,7 +126,7 @@ Durable Object が危険水位に入った場合は即停止ではなく、閲�
 
 ### 6-2. 使用量確認（D1スナップショットなし）
 
-Cloudflare 使用量の正本は Cloudflare Dashboard / billing とする。アプリ内collector、自動しきい値判定、DB/KVへの使用量履歴保存は引き続き行わず、`cost_usage_snapshots` テーブルも作らない。運用者は `npm run report:free-tier-kv` でKVのGraphQL analyticsをread-only取得できるが、これは一時的なCLIレポートでありadaptive estimateでbilling-authoritativeではない。レポートは常に `NOT_VERIFIED` とし、ownerが同じUTC日をDashboard / billingと照合して記録するまで受入PASSにしない。`operation_mode` は変更しない。
+Cloudflare 使用量の正本は Cloudflare Dashboard / billing とする。アプリ内collector、自動しきい値判定、DB/KVへの使用量履歴保存は引き続き行わず、`cost_usage_snapshots` テーブルも作らない。運用者は `node scripts/report-free-tier-kv-usage.mjs` でKVのGraphQL analyticsをread-only取得できるが、これは一時的なCLIレポートでありadaptive estimateでbilling-authoritativeではない。レポートは常に `NOT_VERIFIED` とし、ownerが同じUTC日をDashboard / billingと照合して記録するまで受入PASSにしない。`operation_mode` は変更しない。
 
 ## 7. 管理画面
 
