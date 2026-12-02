@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { drizzle } from "drizzle-orm/d1";
 import { sql } from "drizzle-orm";
-import { loadAdminModerationCreatePreflight, loadAdminModerationResolutionPreflight } from "../src/routes/admin/moderation.ts";
+import { loadAdminModerationCreatePreflight, loadAdminModerationResolutionPreflight, planAdminModerationResolution } from "../src/routes/admin/moderation.ts";
 import * as schema from "@flamenode/db/schema";
 import { createSqlite, insert } from "./support/personalHarness.mjs";
 import { seed } from "./support/manageSeed.mjs";
@@ -2417,5 +2417,101 @@ test("MIG-0603 SA-043/044 staged moderation preflight preserves CURRENT ordering
       { videoId: "v1", caseType: "rights", nextVideoStatus: null }));
     await assert.rejects(loadAdminModerationResolutionPreflight(failing, admin,
       { caseId: "mc-open", status: "resolved", nextVideoStatus: null }));
+  } finally { sqlite.close(); }
+});
+
+test("MIG-0603 SA-043/044 rejects incomplete CAS snapshots and malformed preflight receipts", async () => {
+  const sqlite = createSqlite();
+  try {
+    seed(sqlite);
+    const db = drizzle(createVideoStatusD1(sqlite), { schema });
+    const [video] = await db.select().from(schema.videos).where(sql`id = 'v1'`).limit(1);
+    const current = {
+      id: "mc", video_id: "v1", case_type: "rights", status: "open",
+      public_reason: null, private_note: "note", due_at: null, locked_until: null,
+      attempt_count: 0, related_x_user_id: null, created_by_user_id: "u_admin",
+      resolved_by_user_id: null, created_at: 100, resolved_at: null,
+    };
+    const admin = { id: "u_admin", role: "admin" };
+    const createInput = { videoId: "v1", caseType: "rights", nextVideoStatus: null };
+    const resolveInput = { caseId: "mc", status: "resolved", nextVideoStatus: null };
+    const createRow = { video, duplicateOpen: 0 };
+    const resolveRow = { current, video };
+    let reads = 0, getterCalls = 0;
+    const fakeDb = rows => {
+      const builder = {
+        from: () => builder, leftJoin: () => builder, where: () => builder,
+        limit: () => { reads++; return Promise.resolve(rows); },
+      };
+      return { select: () => builder, update() { throw new Error("unexpected update"); } };
+    };
+    const create = rows => loadAdminModerationCreatePreflight(fakeDb(rows), admin, createInput);
+    const resolve = rows => loadAdminModerationResolutionPreflight(fakeDb(rows), admin, resolveInput);
+    const accessor = (object, key) => Object.defineProperty({ ...object }, key, {
+      enumerable: true, get() { getterCalls++; throw new Error("unexpected getter"); },
+    });
+    const invalidArray = row => Object.defineProperty([], "0", {
+      get() { getterCalls++; return row; }, enumerable: true,
+    });
+    for (const [fn, row, error] of [
+      [create, createRow, /moderation_create_preflight_invalid_receipt/],
+      [resolve, resolveRow, /moderation_resolution_preflight_invalid_receipt/],
+    ]) {
+      for (const rows of [null, undefined, {}, { 0: row, length: 1 }, Array(1),
+        [null], [[]], [row, row], invalidArray(row)]) {
+        const before = reads;
+        await assert.rejects(fn(rows), error);
+        assert.equal(reads, before + 1);
+      }
+    }
+    for (const key of Object.keys(video)) {
+      const partial = { ...video };
+      delete partial[key];
+      for (const bad of [partial, accessor(video, key), { ...video, [key]: {} },
+        { ...video, [key]: undefined }]) {
+        await assert.rejects(create([{ ...createRow, video: bad }]), /moderation_create_preflight_invalid_receipt/);
+        await assert.rejects(resolve([{ ...resolveRow, video: bad }]), /moderation_resolution_preflight_invalid_receipt/);
+      }
+    }
+    for (const key of Object.keys(current)) {
+      const partial = { ...current };
+      delete partial[key];
+      for (const bad of [partial, accessor(current, key), { ...current, [key]: {} },
+        { ...current, [key]: undefined }]) {
+        await assert.rejects(resolve([{ ...resolveRow, current: bad }]), /moderation_resolution_preflight_invalid_receipt/);
+      }
+    }
+    for (const bad of [undefined, null, "0", false, 2, NaN]) {
+      await assert.rejects(create([{ video, duplicateOpen: bad }]), /moderation_create_preflight_invalid_receipt/);
+    }
+    for (const [key, row, fn, error] of [
+      ["duplicateOpen", createRow, create, /moderation_create_preflight_invalid_receipt/],
+      ["video", createRow, create, /moderation_create_preflight_invalid_receipt/],
+      ["current", resolveRow, resolve, /moderation_resolution_preflight_invalid_receipt/],
+      ["video", resolveRow, resolve, /moderation_resolution_preflight_invalid_receipt/],
+    ]) {
+      await assert.rejects(fn([accessor(row, key)]), error);
+      await assert.rejects(fn([Object.create(row)]), error);
+    }
+    // Terminal cases retain CURRENT's no-video-lookup precedence.
+    const terminal = accessor({ current: { ...current, status: "resolved" }, video: null }, "video");
+    assert.deepEqual(await resolve([terminal]), { kind: "unchanged", message: "case は既にこの状態です。" });
+    assert.deepEqual(await resolve([{ current, video: null }]),
+      { kind: "rejected", message: "対象作品が見つかりません。" });
+    assert.deepEqual(await create([]), { kind: "rejected", message: "対象作品が見つかりません。" });
+    assert.deepEqual(await resolve([]), { kind: "rejected", message: "case が見つかりません。" });
+    const good = await resolve([{ current: { ...current, unknown: "not a column" },
+      video: { ...video, unknown: "not a column" } }]);
+    assert.deepEqual(good, { kind: "ready", video, current, visibilityChanged: false });
+    assert.ok(Object.isFrozen(good.video) && Object.isFrozen(good.current));
+    assert.notEqual(good.video, video);
+    assert.notEqual(good.current, current);
+    // Direct planner callers cannot weaken the full-row CAS either.
+    const partialCase = { ...current };
+    delete partialCase.private_note;
+    assert.throws(() => planAdminModerationResolution(fakeDb([]), partialCase, {
+      ...resolveInput, privateNote: "", actorUserId: "u_admin", now: 200,
+    }), /moderation_resolution_plan_invalid_receipt/);
+    assert.equal(getterCalls, 0);
   } finally { sqlite.close(); }
 });

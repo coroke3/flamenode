@@ -5,7 +5,7 @@
  * fresh rows, enforce all guards and execute the complete audited batch.
  * Do not register in the active Hono router.
  */
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { videoModerationCases, videos } from "@flamenode/db/schema";
 import { validateVideoPublicEligibility, type SessionUserLike } from "@flamenode/domain/video";
@@ -14,6 +14,40 @@ import type { ServerCoreDb } from "../db.ts";
 import type { WriteAuditLogInput } from "../audit/types.ts";
 import { expectedRowCondition } from "../audit/expectedRowCondition.ts";
 import { buildInsertOpenModerationCaseStatement, type ModerationCaseRow } from "./openCases.ts";
+
+// Full-row CAS iterates the supplied snapshot's own keys. Never allow a
+// partial adapter receipt to silently omit a predicate or an audit field.
+// Both schema tables use scalar TEXT / INTEGER / REAL columns.
+const MODERATION_CASE_COLUMNS = Object.keys(getTableColumns(videoModerationCases));
+const MODERATION_VIDEO_COLUMNS = Object.keys(getTableColumns(videos));
+
+function moderationReceiptField(row: unknown, key: string, error: string): unknown {
+  if (typeof row !== "object" || row === null || Array.isArray(row)) throw new Error(error);
+  const property = Object.getOwnPropertyDescriptor(row, key);
+  if (!property || !Object.hasOwn(property, "value")) throw new Error(error);
+  return property.value;
+}
+
+function singleModerationReceipt(rows: unknown, error: string): object | null {
+  if (!Array.isArray(rows) || rows.length > 1) throw new Error(error);
+  if (rows.length === 0) return null;
+  const item = Object.getOwnPropertyDescriptor(rows, "0");
+  if (!item || !Object.hasOwn(item, "value") || typeof item.value !== "object" ||
+      item.value === null || Array.isArray(item.value)) throw new Error(error);
+  return item.value;
+}
+
+function snapshotModerationRow<T>(row: unknown, columns: readonly string[], error: string): T {
+  const entries = columns.map(key => {
+    const value = moderationReceiptField(row, key, error);
+    if (value !== null && typeof value !== "string" &&
+        !(typeof value === "number" && Number.isFinite(value))) throw new Error(error);
+    return [key, value] as const;
+  });
+  // Ignore unknown adapter metadata; keep all canonical columns in schema
+  // order and prevent accidental later mutation of the authenticated snapshot.
+  return Object.freeze(Object.fromEntries(entries)) as unknown as T;
+}
 
 type ModerationMutationPlan = {
   statements: BatchItem<"sqlite">[];
@@ -74,15 +108,18 @@ export function planAdminModerationResolution(
     now: number;
   },
 ): ModerationResolutionPlan {
-  if (!current || current.id !== input.caseId) {
+  const error = "moderation_resolution_plan_invalid_receipt";
+  if (!current || moderationReceiptField(current, "id", error) !== input.caseId) {
     return { kind: "rejected", message: "case が見つかりません。" };
   }
-  if (current.status !== "open") {
-    return current.status === input.status
+  const status = moderationReceiptField(current, "status", error);
+  if (typeof status !== "string") throw new Error(error);
+  if (status !== "open") {
+    return status === input.status
       ? { kind: "unchanged", message: "case は既にこの状態です。" }
-      : { kind: "rejected", message: `status=${current.status} は更新対象外です。` };
+      : { kind: "rejected", message: `status=${status} は更新対象外です。` };
   }
-  const before = { ...current };
+  const before = snapshotModerationRow<ModerationCaseRow>(current, MODERATION_CASE_COLUMNS, error);
   const after: ModerationCaseRow = {
     ...before, status: input.status,
     private_note: input.privateNote || before.private_note,
@@ -141,22 +178,25 @@ export async function loadAdminModerationCreatePreflight(
   input: { videoId: string; caseType: ModerationCaseType; nextVideoStatus: string | null },
 ): Promise<ModerationPreflightReady | ModerationPreflightRejected> {
   if (user.role !== "admin") return { kind: "rejected", message: "管理者権限が必要です。" };
-  const target = (await db.select({
+  const error = "moderation_create_preflight_invalid_receipt";
+  const rows = await db.select({
     video: videos,
     duplicateOpen: sql<number>`CASE WHEN EXISTS (
       SELECT 1 FROM "video_moderation_cases"
       WHERE "video_id" = ${input.videoId} AND "case_type" = ${input.caseType} AND "status" = 'open'
     ) THEN 1 ELSE 0 END`,
-  }).from(videos).where(eq(videos.id, input.videoId)).limit(1))[0];
+  }).from(videos).where(eq(videos.id, input.videoId)).limit(1);
+  const target = singleModerationReceipt(rows, error);
   if (!target) return { kind: "rejected", message: "対象作品が見つかりません。" };
-  if (target.video.id !== input.videoId ||
-      (target.duplicateOpen !== 0 && target.duplicateOpen !== 1)) {
-    throw new Error("moderation_create_preflight_invalid_receipt");
-  }
-  if (target.duplicateOpen === 1) {
+  const video = moderationReceiptField(target, "video", error);
+  const duplicateOpen = moderationReceiptField(target, "duplicateOpen", error);
+  if (moderationReceiptField(video, "id", error) !== input.videoId ||
+      (duplicateOpen !== 0 && duplicateOpen !== 1)) throw new Error(error);
+  if (duplicateOpen === 1) {
     return { kind: "rejected", message: "同じ種類の open case が既に存在します。既存 case を更新してください。" };
   }
-  return moderationTarget(target.video, input.nextVideoStatus);
+  const snapshot = snapshotModerationRow<ModerationVideoRow>(video, MODERATION_VIDEO_COLUMNS, error);
+  return moderationTarget(snapshot, input.nextVideoStatus);
 }
 
 /** SA-044: one statement for case and its video only while open.
@@ -171,23 +211,33 @@ export async function loadAdminModerationResolutionPreflight(
 ): Promise<(ModerationPreflightReady & { current: ModerationCaseRow }) |
   ModerationPreflightRejected | { kind: "unchanged"; message: string }> {
   if (user.role !== "admin") return { kind: "rejected", message: "管理者権限が必要です。" };
-  const target = (await db.select({ current: videoModerationCases, video: videos })
+  const error = "moderation_resolution_preflight_invalid_receipt";
+  const rows = await db.select({ current: videoModerationCases, video: videos })
     .from(videoModerationCases)
     .leftJoin(videos, and(
       eq(videos.id, videoModerationCases.video_id),
       eq(videoModerationCases.status, "open"),
     ))
-    .where(eq(videoModerationCases.id, input.caseId)).limit(1))[0];
+    .where(eq(videoModerationCases.id, input.caseId)).limit(1);
+  const target = singleModerationReceipt(rows, error);
   if (!target) return { kind: "rejected", message: "case が見つかりません。" };
-  const current = target.current;
-  if (current.id !== input.caseId) throw new Error("moderation_resolution_preflight_invalid_receipt");
-  if (current.status !== "open") {
-    return current.status === input.status
+  const current = moderationReceiptField(target, "current", error);
+  if (moderationReceiptField(current, "id", error) !== input.caseId) throw new Error(error);
+  const status = moderationReceiptField(current, "status", error);
+  if (typeof status !== "string") throw new Error(error);
+  if (status !== "open") {
+    return status === input.status
       ? { kind: "unchanged", message: "case は既にこの状態です。" }
-      : { kind: "rejected", message: `status=${current.status} は更新対象外です。` };
+      : { kind: "rejected", message: `status=${status} は更新対象外です。` };
   }
-  if (!target.video) return { kind: "rejected", message: "対象作品が見つかりません。" };
-  if (target.video.id !== current.video_id) throw new Error("moderation_resolution_preflight_invalid_receipt");
-  const result = moderationTarget(target.video, input.nextVideoStatus);
-  return result.kind === "ready" ? { ...result, current } : result;
+  const video = moderationReceiptField(target, "video", error);
+  if (video === null) return { kind: "rejected", message: "対象作品が見つかりません。" };
+  const videoId = moderationReceiptField(current, "video_id", error);
+  if (typeof videoId !== "string" || moderationReceiptField(video, "id", error) !== videoId) {
+    throw new Error(error);
+  }
+  const currentSnapshot = snapshotModerationRow<ModerationCaseRow>(current, MODERATION_CASE_COLUMNS, error);
+  const videoSnapshot = snapshotModerationRow<ModerationVideoRow>(video, MODERATION_VIDEO_COLUMNS, error);
+  const result = moderationTarget(videoSnapshot, input.nextVideoStatus);
+  return result.kind === "ready" ? { ...result, current: currentSnapshot } : result;
 }
