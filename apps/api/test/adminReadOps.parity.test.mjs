@@ -1992,6 +1992,19 @@ if (runUnderRootTsx(import.meta.url)) {
           copied[1].diff_after_hex = "BB".repeat(1400);
         },
       );
+      // Operator reservation is derived from the returned ASCII-hex fields,
+      // not just the claimed component total. All non-known states mask data.
+      rejectedReceipts.push(
+        copied => { copied[0].operator_transfer_weight_total++; copied[0].transfer_weight_total++; },
+        copied => { copied[0].operator_transfer_weight_total--; copied[0].transfer_weight_total--; },
+        copied => { copied[3].operator_state = "invalid"; },
+        copied => { delete copied[3].operator_name_hex; },
+        copied => { copied[3].operator_name_hex = "G0"; },
+        copied => { copied[3].operator_name_hex = "A\n"; },
+        copied => { copied[3].operator_active_x_user_id_hex = 42; },
+        copied => { copied[3].operator_state = "missing_user"; copied[3].operator_name_hex = "AA"; },
+        copied => { copied[3].operator_state = "known"; copied[3].operator_name_hex = "AA".repeat(700); },
+      );
       for (const mutate of rejectedReceipts) {
         const rejected = mutateReceipt(mutate);
         assert.equal(rejected.status, "unavailable");
@@ -2027,15 +2040,20 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(rawBadUtf8.rows[0].diff_before_hex, "FF");
       assert.deepEqual(summarizeStagedAuditListDiffHex(rawBadUtf8.rows[0]), { status: "unavailable" });
 
-      // Genuine operator budget truncation is not a contradictory receipt:
-      // keep the audit prefix, and report that fewer operator rows were returned.
+      // This small identity prefix fits its reservation. Dropping the second
+      // (missing-user) row is not a genuine SQL budget cutoff, even if the
+      // provider adjusts both weights and its truncation flag consistently.
       const budgeted = mutateReceipt(copied => {
-        copied.pop();
+        const removed = copied.pop();
+        assert.equal(removed.operator_state, "missing_user");
+        const weight = 1536 + 3 * removed.operator_id_hex.length;
+        copied[0].operator_transfer_weight_total -= weight;
+        copied[0].transfer_weight_total -= weight;
         Object.assign(copied[0], { operator_returned_count: 1, operator_truncated: 1 });
       });
-      assert.equal(budgeted.status, "truncated");
-      assert.deepEqual(budgeted.rows.map(row => row.id), ["decoder-new", "decoder-old"]);
-      assert.deepEqual(budgeted.operators.map(row => row.id), ["u_compose"]);
+      assert.equal(budgeted.status, "unavailable");
+      assert.deepEqual(budgeted.rows, []);
+      assert.deepEqual(budgeted.operators, []);
 
       // D1 numeric receipts are part of the stable row pin. A provider value
       // outside the safe integer contract or a duplicate identity cuts the
