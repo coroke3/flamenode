@@ -18,6 +18,7 @@ import {
 import {
   createAboutStatsBundleDescriptor,
   emitAboutStatsBundlePrototype,
+  selectAboutStatsProducerReceipt,
 } from "../scripts/emitAboutStatsBundlePrototype.mjs";
 
 const ORIGIN = "https://flamenode.example";
@@ -248,6 +249,61 @@ test("U02b bounded emitter refuses a directory as snapshot input", t => {
   assert.equal(fs.existsSync(f.output), false);
 });
 
+
+function producerResult(generation = "same-code-sha", stats = statsA) {
+  const json = snapshot(stats, generation);
+  return {
+    manifest: { schemaVersion: 1, generation, allowedKeys: [ABOUT_STATS_BUNDLE_KEY], blockedKeys: [] },
+    report: { generation },
+    snapshots: [{ key: ABOUT_STATS_BUNDLE_KEY, json, sha256: JSON.parse(json).sha256 }],
+  };
+}
+
+test("U02b binds emitted bytes to the actual producer receipt", t => {
+  const r = producerResult();
+  const f = boundedEmitterFixture(t);
+  fs.writeFileSync(f.input, r.snapshots[0].json);
+  const emitted = emitAboutStatsBundlePrototype({
+    snapshotPath: f.input, outputPath: f.output, activationEpoch: 7,
+    expectedReceipt: selectAboutStatsProducerReceipt(r),
+  });
+  assert.equal(emitted.descriptor.payloadSha256, r.snapshots[0].sha256);
+});
+
+for (const [name, mutate] of [
+  ["blocked key", r => r.manifest.blockedKeys.push(ABOUT_STATS_BUNDLE_KEY)],
+  ["not allowed", r => r.manifest.allowedKeys = []],
+  ["wrong report generation", r => r.report.generation = "other"],
+  ["duplicate artifact", r => r.snapshots.push(r.snapshots[0])],
+  ["missing artifact", r => r.snapshots = []],
+  ["malformed digest", r => r.snapshots[0].sha256 = "oops"],
+  ["oversized artifact", r => r.snapshots[0].json += " ".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES + 1)],
+]) {
+  test("U02b producer receipt rejects " + name, () => {
+    const r = producerResult();
+    mutate(r);
+    assert.throws(() => selectAboutStatsProducerReceipt(r), /invalid producer/);
+  });
+}
+
+for (const [name, raw, incorrectReceiptDigest] of [
+  ["stale generation", snapshot(statsA, "old"), false],
+  ["same-generation replacement", snapshot(statsB), false],
+  ["byte mutation", snapshot(statsA) + " ", false],
+  ["incorrect producer payload digest", snapshot(statsA), true],
+]) {
+  test("U02b producer receipt rejects " + name + " before output", t => {
+    const r = producerResult();
+    if (incorrectReceiptDigest) r.snapshots[0].sha256 = "0".repeat(64);
+    const f = boundedEmitterFixture(t);
+    fs.writeFileSync(f.input, raw);
+    assert.throws(() => emitAboutStatsBundlePrototype({
+      snapshotPath: f.input, outputPath: f.output, activationEpoch: 7,
+      expectedReceipt: selectAboutStatsProducerReceipt(r),
+    }), /producer receipt mismatch/);
+    assert.equal(fs.existsSync(f.output), false);
+  });
+}
 
 async function reserveLoopbackPort() {
   const server = createServer();

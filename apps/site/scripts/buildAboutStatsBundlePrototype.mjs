@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildPublicSite } from "./buildPublicSite.ts";
 import { main as produceMain } from "./produceSnapshots.ts";
-import { emitAboutStatsBundlePrototype } from "../../api/scripts/emitAboutStatsBundlePrototype.mjs";
+import { emitAboutStatsBundlePrototype, selectAboutStatsProducerReceipt } from "../../api/scripts/emitAboutStatsBundlePrototype.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
@@ -16,22 +16,29 @@ async function main(args) {
   const outputPath = process.env.FLAMENODE_ABOUT_STATS_BUNDLE_OUTPUT
     || path.join(REPO, "apps/api/.wrangler/aboutStatsBundle.ts");
   let snapshotDir;
+  let producerReceipt;
   const produce = async (produceArgs, options) => {
     const outIndex = produceArgs.indexOf("--out");
     if (outIndex < 0 || !produceArgs[outIndex + 1]) throw new Error("public build omitted its snapshot output path");
     snapshotDir = produceArgs[outIndex + 1];
-    return produceMain(produceArgs, options);
+    const result = await produceMain(produceArgs, options);
+    producerReceipt = selectAboutStatsProducerReceipt(result);
+    return result;
   };
   let report;
   try {
     report = await buildPublicSite(args, { keepSnapshotDir: true, produce });
-    if (!report.snapshotDir) throw new Error("public build did not retain its snapshot directory");
+    if (!report.snapshotDir || report.snapshotDir !== snapshotDir || !producerReceipt
+      || report.generation !== producerReceipt.generation) {
+      throw new Error("about-stats bundle: public build receipt mismatch");
+    }
     const snapshotPath = path.join(report.snapshotDir, "snapshot/about-stats/current.json");
     if (!fs.existsSync(snapshotPath)) throw new Error("public build omitted the about-stats snapshot");
     const emitted = emitAboutStatsBundlePrototype({
       snapshotPath,
       outputPath,
       activationEpoch: Number(epochText),
+      expectedReceipt: producerReceipt,
     });
     console.log(JSON.stringify({
       aboutStatsBundlePrototype: {
