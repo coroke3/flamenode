@@ -432,3 +432,127 @@ test("RH-002 Hono R2 adapter: transient storage/claim failures preserve CURRENT 
     assert.equal(permanent.body.requires_repreview, true);
   }
 });
+
+
+test("RH-002 CURRENT and shared R2 preview: reserve lifecycle bytes before any claim", async () => {
+  const current = await import("../../../src/lib/import/legacy/previewStore.ts");
+  const { createHash } = await import("node:crypto");
+  const stores = [
+    { createLegacyImportPreview, claimLegacyImportPreview, LegacyImportPreviewError },
+    current,
+  ];
+  const limit = 512 * 1024;
+  const now = 1700000000;
+  const size = (value) => Buffer.byteLength(JSON.stringify(value));
+  const fill = "0".repeat(32);
+  // Independently serialize the complete worst-case envelope (test only).
+  const largest = (record) => ({
+    ...record, status: "completed", attempt: fill, expiresAt: fill,
+    claimId: fill, claimExpiresAt: fill, completedAt: fill,
+    progress: {
+      ...record.progress, stage: "custom_questions", index: Number.MAX_SAFE_INTEGER,
+      counts: Object.fromEntries(Object.keys(record.progress.counts)
+        .map((key) => [key, Number.MAX_SAFE_INTEGER])),
+    },
+  });
+  const boundedBucket = () => {
+    const fixture = bucketFixture();
+    const put = fixture.bucket.put;
+    fixture.bucket.put = async (key, value, options) => {
+      assert.ok(Buffer.byteLength(String(value)) <= limit, "no unreadable R2 PUT");
+      return put(key, value, options);
+    };
+    return fixture;
+  };
+  for (const store of stores) {
+    const input = previewInput();
+    input.strategy = "skip_existing";
+    // Synthetic store-level fixture, not a normalizer/HTTP reachability proof.
+    input.plan.events = [{ id: "event-雪" }, { id: "event-😀" }];
+    input.skipExistingEventIds = input.plan.events.map(({ id }) => id);
+    input.plan.warnings = ["雪😀"];
+    const sample = boundedBucket();
+    await store.createLegacyImportPreview(sample.bucket, input, { now, previewToken: TOKEN });
+    const tiny = JSON.parse([...sample.records.values()][0].data);
+    const safe = structuredClone(input);
+    safe.plan.warnings[0] += "x".repeat(limit - size(largest(tiny)));
+    const over = structuredClone(safe);
+    over.plan.warnings[0] += "x";
+    const reject = boundedBucket();
+    const isTooLarge = (error) =>
+      error instanceof store.LegacyImportPreviewError && error.code === "plan_too_large";
+    await assert.rejects(store.createLegacyImportPreview(reject.bucket, over, {
+      now, previewToken: TOKEN,
+    }), isTooLarge);
+    assert.equal(reject.calls.length, 0);
+    assert.equal(reject.records.size, 0);
+
+    const fixture = boundedBucket();
+    const credential = await store.createLegacyImportPreview(fixture.bucket, safe, {
+      now, previewToken: TOKEN,
+    });
+    const lookup = { authUserId: safe.authUserId, previewToken: TOKEN, planHash: credential.planHash };
+    const getRecord = () => JSON.parse([...fixture.records.values()][0].data);
+    assert.equal(size(largest(getRecord())), limit);
+    for (let i = 1; i <= 12; i++) {
+      const claim = await store.claimLegacyImportPreview(fixture.bucket, lookup, {
+        now: now + i, claimId: CLAIM,
+      });
+      assert.equal(claim.attempt, i);
+      await claim.release();
+      assert.equal(getRecord().status, "ready");
+    }
+    const transitions = [
+      ["x_users", 0, 0], ["softwares", 0, 0], ["events", 0, 0],
+      ["events", 1, 1], ["custom_questions", 0, 2],
+      ["videos", 0, 2], ["complete", 0, 2],
+    ];
+    for (const [i, [stage, index, skippedEvents]] of transitions.entries()) {
+      const claim = await store.claimLegacyImportPreview(fixture.bucket, lookup, {
+        now: now + 20 + i, claimId: CLAIM,
+      });
+      await claim.advance({
+        ...claim.progress, stage, index,
+        counts: { ...claim.progress.counts, skippedEvents },
+      });
+      const record = getRecord();
+      assert.equal(record.progress.stage, stage);
+      assert.equal(record.progress.index, index);
+      assert.equal(record.progress.counts.skippedEvents, skippedEvents);
+      assert.deepEqual(record.progress.skipExistingEventIds, [...input.skipExistingEventIds].sort());
+    }
+    assert.equal(getRecord().status, "completed");
+    const putsBeforeReplay = fixture.calls.filter(([method]) => method === "put").length;
+    const completed = await store.claimLegacyImportPreview(fixture.bucket, lookup, { now: now + 30 });
+    assert.equal(completed.completed, true);
+    assert.equal(await completed.complete(), getRecord().expiresAt);
+    assert.equal(fixture.calls.filter(([method]) => method === "put").length, putsBeforeReplay);
+
+    // Old records at the former inclusive cap, including partial progress,
+    // must remain byte-for-byte unchanged after the denied claim.
+    for (const partial of [false, true]) {
+      const [key, stored] = [...sample.records.entries()][0];
+      const old = structuredClone(tiny);
+      if (partial) {
+        old.attempt = 10;
+        old.progress.stage = "events";
+        old.progress.index = 1;
+        old.progress.counts.skippedEvents = 1;
+      }
+      old.plan.warnings[0] += "x".repeat(limit - size(old));
+      old.planHash = createHash("sha256").update(JSON.stringify({
+        version: old.version, authUserId: old.authUserId, strategy: old.strategy, plan: old.plan,
+      })).digest("hex");
+      assert.equal(size(old), limit);
+      const original = JSON.stringify(old);
+      sample.records.set(key, { ...stored, data: original });
+      const puts = sample.calls.filter(([method]) => method === "put").length;
+      await assert.rejects(store.claimLegacyImportPreview(sample.bucket, {
+        authUserId: old.authUserId, previewToken: TOKEN, planHash: old.planHash,
+      }, { now: now + 1, claimId: CLAIM }), isTooLarge);
+      assert.equal(sample.calls.filter(([method]) => method === "put").length, puts);
+      assert.equal(sample.records.get(key).data, original);
+      assert.equal(sample.records.get(key).etag, stored.etag);
+    }
+  }
+});

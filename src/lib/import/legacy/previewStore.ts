@@ -340,6 +340,61 @@ function serializedBytes(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }
 
+// Reserve changing scalar metadata only: neither the plan nor the immutable
+// skip snapshots need a second serialization. The projection has required
+// fields in both states, so its JSON member-length delta is additive.
+// A 32-digit string placeholder exceeds the JSON width of any JS number.
+// Include both claim and completion metadata, although normal states do not
+// contain both simultaneously.
+function lifecycleHeadroom(record: StoredPreview): number {
+  const { status, attempt, expiresAt, claimId, claimExpiresAt, completedAt } = record;
+  const { stage, index, counts } = record.progress;
+  const current = {
+    status, attempt, expiresAt, claimId, claimExpiresAt, completedAt,
+    progress: { stage, index, counts },
+  };
+  const maxNumber = "0".repeat(32);
+  const normalClaimId = "0".repeat(32);
+  const largest = {
+    status: "completed",
+    attempt: maxNumber,
+    expiresAt: maxNumber,
+    claimId: typeof claimId === "string" &&
+      serializedBytes(JSON.stringify(claimId)) > serializedBytes(JSON.stringify(normalClaimId))
+      ? claimId : normalClaimId,
+    claimExpiresAt: maxNumber,
+    completedAt: maxNumber,
+    progress: {
+      stage: "custom_questions",
+      index: Number.MAX_SAFE_INTEGER,
+      counts: Object.fromEntries(Object.entries(counts).map(([key, value]) => [
+        key, Number.isSafeInteger(value) && value >= 0 ? Number.MAX_SAFE_INTEGER : value,
+      ])),
+    },
+  };
+  return Math.max(0, serializedBytes(JSON.stringify(largest)) - serializedBytes(JSON.stringify(current)));
+}
+
+// Reserve future progress/claim growth before admitting a preview or D1 step.
+// Check every PUT against the unchanged bounded-reader cap. A legacy record
+// without sufficient headroom stays intact; never imply prior D1 rollback.
+function serializePreviewForPut(
+  record: StoredPreview,
+  phase: "create" | "claim" | "write",
+): string {
+  const raw = JSON.stringify(record);
+  const headroom = phase === "write" ? 0 : lifecycleHeadroom(record);
+  if (serializedBytes(raw) + headroom > MAX_STORED_PLAN_BYTES) {
+    throw new LegacyImportPreviewError(
+      phase === "create"
+        ? "正規化後のplanが大きすぎます。ファイルを分割してください。"
+        : "保存済みpreview planの進捗を安全に保存する容量が不足しています。既存の進捗を保持したまま管理者に確認してください。",
+      "plan_too_large",
+    );
+  }
+  return raw;
+}
+
 async function readStoredPreviewObject(object: R2ObjectBody): Promise<StoredPreview> {
   if (
     typeof object.size === "number" &&
@@ -478,13 +533,7 @@ export async function createLegacyImportPreview(
       skipExistingVideoIds,
     },
   };
-  const serialized = JSON.stringify(record);
-  if (serializedBytes(serialized) > MAX_STORED_PLAN_BYTES) {
-    throw new LegacyImportPreviewError(
-      "正規化後のplanが大きすぎます。ファイルを分割してください。",
-      "plan_too_large",
-    );
-  }
+  const serialized = serializePreviewForPut(record, "create");
   const key = await previewKey(input.authUserId, previewToken);
   const stored = await safeBucket.put(key, serialized, putOptions(record));
   if (!stored) {
@@ -566,7 +615,7 @@ export async function claimLegacyImportPreview(
   };
   const claimedObject = await safeBucket.put(
     key,
-    JSON.stringify(claimed),
+    serializePreviewForPut(claimed, "claim"),
     putOptions(claimed, object.etag),
   );
   if (!claimedObject) {
@@ -652,7 +701,7 @@ export async function claimLegacyImportPreview(
             claimExpiresAt: undefined,
             expiresAt: previewExpiresAt(current.record.createdAt, now),
           };
-      const advanced = await safeBucket.put(key, JSON.stringify(next), putOptions(next, current.object.etag));
+      const advanced = await safeBucket.put(key, serializePreviewForPut(next, "write"), putOptions(next, current.object.etag));
       if (!advanced) {
         throw new LegacyImportPreviewError("preview progress update conflicted", "claim_conflict");
       }
@@ -683,7 +732,7 @@ export async function claimLegacyImportPreview(
       };
       const stored = await safeBucket.put(
         key,
-        JSON.stringify(completed),
+        serializePreviewForPut(completed, "write"),
         putOptions(completed, current.object.etag),
       );
       if (!stored) {
@@ -705,7 +754,7 @@ export async function claimLegacyImportPreview(
       };
       const released = await safeBucket.put(
         key,
-        JSON.stringify(ready),
+        serializePreviewForPut(ready, "write"),
         putOptions(ready, current.object.etag),
       );
       if (!released) {
