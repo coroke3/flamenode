@@ -141,6 +141,30 @@ function buildManagedChapterSnapshotSource(rows: readonly (readonly unknown[])[]
   );
 }
 
+/** Use the same literal-prefix eligibility as the SQL scope predicate.
+ * For ordinary owners, a matching owner cannot contain an earlier marker.
+ * Check at most two prefixes per chapter instead of scanning every owner.
+ * Legacy, overlapping and non-ASCII owner IDs keep the exact old predicate.
+ */
+function useSimpleManagedChapterOwners(memberIds: readonly string[]): boolean {
+  return memberIds.every(id =>
+    !/[^ -~]/.test(id) && !id.includes(":member") && !id.includes(":legacy"));
+}
+
+function managedChapterOwnerMatcher(memberIds: readonly string[], simpleOwners: boolean) {
+  if (!simpleOwners) {
+    return (chapterId: string) => memberIds.some(id =>
+      chapterId.startsWith(id + ":legacy:") || chapterId.startsWith(id + ":member:"));
+  }
+  const owners = new Set(memberIds);
+  return (chapterId: string) => {
+    const member = chapterId.indexOf(":member:");
+    if (member >= 0 && owners.has(chapterId.slice(0, member))) return true;
+    const legacy = chapterId.indexOf(":legacy:");
+    return legacy >= 0 && owners.has(chapterId.slice(0, legacy));
+  };
+}
+
 /**
  * Candidate SA-085 managed chapter full-set CAS. Evaluate inside the same
  * atomic batch as the already-authorized member-set guard, before any DML.
@@ -160,13 +184,14 @@ export function buildVideoManagedChapterSetGuardSql(
       jsonUtf8ByteLength(memberIds) > VIDEO_CHAPTER_JSON_MAX_BYTES) {
     throw new RangeError("video_managed_chapter_guard_invalid_owners");
   }
+  const simpleOwners = useSimpleManagedChapterOwners(memberIds);
+  const matchesOwner = managedChapterOwnerMatcher(memberIds, simpleOwners);
   const nullableText = (value: unknown) => value === null || typeof value === "string";
   const ids = new Set<string>();
   const snapshot = Array.from(expectedRows, row => {
     if (!row || typeof row.id !== "string" || ids.has(row.id) ||
         row.video_id !== videoId ||
-        !memberIds.some(id => row.id.startsWith(id + ":legacy:") ||
-          row.id.startsWith(id + ":member:")) ||
+        !matchesOwner(row.id) ||
         !nullableText(row.x_user_id) || typeof row.chapter_label !== "string" ||
         !nullableText(row.note) || !nullableText(row.visibility) ||
         typeof row.chapter_time !== "number" || !Number.isFinite(row.chapter_time) ||
@@ -200,8 +225,7 @@ export function buildVideoManagedChapterSetGuardSql(
       )
       AND instr(scoped.id, ${prefix} || ${marker}) = 1)`;
   };
-  const ownerPredicate = memberIds.every(id =>
-    !/[^ -~]/.test(id) && !id.includes(":member") && !id.includes(":legacy"))
+  const ownerPredicate = simpleOwners
     ? sql`(${prefixMatch(sql`':member:'`)} OR ${prefixMatch(sql`':legacy:'`)})`
     : sql`EXISTS (
         SELECT 1 FROM json_each(${ownerPayload}) AS owner

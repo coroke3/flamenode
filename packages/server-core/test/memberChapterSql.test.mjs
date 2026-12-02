@@ -228,6 +228,37 @@ test("MIG-0650 SA-085 candidate chapter guard prefix optimization retains litera
   } finally { db.close(); }
 });
 
+test("MIG-0650 SA-085 candidate snapshot owner admission preserves literal prefix matching", () => {
+  const ownerSets = [
+    [], [""], [":"], ["a", "A"], ["a:", "a%"], ["a_", "a'"],
+    ["a", "a:member:0"], ["a:member"], ["a:legacy:0"], ["a:legacy"],
+    ["日本語", "a"], ["a\u0000"], ["\ud800"], ["😀", ""],
+    Array.from({ length: 100 }, (_, i) => "owner-" + i),
+  ];
+  const ids = new Set(["", "manual", ":member:", ":legacy:", "a:MEMBER:0", "a:member",
+    "a:legacy", "a:member:0:legacy:1", "a:legacy:0:member:1"]);
+  for (const owners of ownerSets) for (const owner of owners) {
+    for (const marker of [":member:", ":legacy:"]) {
+      ids.add(owner + marker);
+      ids.add(owner + marker + "日本語\u0000");
+      ids.add(owner + marker + "0" + marker + "1");
+      ids.add("foreign-" + owner + marker + "0");
+    }
+  }
+  for (const owners of ownerSets) for (const id of ids) {
+    const expected = owners.some(owner =>
+      id.startsWith(owner + ":member:") || id.startsWith(owner + ":legacy:"));
+    if (expected) {
+      const row = chapter(id);
+      const guard = dialect.sqlToQuery(buildVideoManagedChapterSetGuardSql("v1", owners, [row]));
+      assert.equal(JSON.parse(guard.params.at(-1))[0][0], id);
+    } else {
+      assert.throws(() => buildVideoManagedChapterSetGuardSql("v1", owners, [chapter(id)]),
+        /video_managed_chapter_guard_invalid_snapshot/);
+    }
+  }
+});
+
 test("MIG-0650 SA-085 candidate chapter guard keeps multiple bounded JSON binds in one statement", () => {
   const db = database();
   try {
