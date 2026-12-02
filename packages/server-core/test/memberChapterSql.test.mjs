@@ -11,6 +11,7 @@ import {
 import {
   VIDEO_CHAPTER_JSON_MAX_BYTES,
   VIDEO_CHAPTER_JSON_MAX_BINDS,
+  chunkRowsByJsonByteSize,
 } from "../src/video/chapterJsonChunking.ts";
 
 const dialect = new SQLiteSyncDialect();
@@ -235,6 +236,12 @@ test("MIG-0650 SA-085 candidate chapter guard keeps multiple bounded JSON binds 
     execute(db, buildVideoChapterBulkInsertSql(rows)[0]);
     const guard = dialect.sqlToQuery(buildVideoManagedChapterSetGuardSql("v1", ["a"], rows));
     assert.ok(guard.params.length > 5 && guard.params.length <= 100);
+    const tuples = rows.map(row => [row.id, row.video_id, row.x_user_id, row.chapter_time,
+      row.chapter_label, row.note, row.visibility, row.created_at, row.updated_at]);
+    const expectedBinds = chunkRowsByJsonByteSize(tuples).map(chunk => JSON.stringify(chunk));
+    // First four parameters are video/owner/owner/count. Preserve every
+    // byte of the preceding generic chunker's exact bound payloads.
+    assert.deepEqual(guard.params.slice(4), expectedBinds);
     for (const value of guard.params) {
       if (typeof value === "string") assert.ok(new TextEncoder().encode(value).length <= VIDEO_CHAPTER_JSON_MAX_BYTES);
     }
@@ -284,4 +291,34 @@ test("MIG-0650 SA-085 candidate CAS uses compact ordered tuples without losing a
     assert.deepEqual(JSON.parse(empty.params.at(-1)), []);
     assert.equal(Object.values(db.prepare(empty.sql).get(...empty.params))[0], 1);
   } finally { db.close(); }
+});
+
+test("MIG-0650 SA-085 candidate serialized chapter tuples preserve byte boundaries and legacy string escapes", () => {
+  const asTuple = row => [row.id, row.video_id, row.x_user_id, row.chapter_time,
+    row.chapter_label, row.note, row.visibility, row.created_at, row.updated_at];
+  const compileGuard = rows => dialect.sqlToQuery(
+    buildVideoManagedChapterSetGuardSql("v1", ["owner"], rows));
+  const base = chapter("owner:member:0", "v1", { note: "" });
+  const overhead = new TextEncoder().encode(JSON.stringify([asTuple(base)])).length;
+  for (const delta of [-1, 0, 1]) {
+    const row = { ...base, note: "a".repeat(VIDEO_CHAPTER_JSON_MAX_BYTES - overhead + delta) };
+    if (delta > 0) {
+      assert.throws(() => compileGuard([row]), /video_chapter_json_row_too_large/);
+      continue;
+    }
+    const guard = compileGuard([row, chapter("owner:legacy:0")]);
+    const expected = chunkRowsByJsonByteSize([row, chapter("owner:legacy:0")].map(asTuple))
+      .map(chunk => JSON.stringify(chunk));
+    assert.deepEqual(guard.params.slice(4), expected);
+    assert.equal(new TextEncoder().encode(expected[0]).length, VIDEO_CHAPTER_JSON_MAX_BYTES + delta);
+  }
+  const controls = ["", "日本語😀", "\\\"\n\t\u0000", "\uFEFF", "\uFFFD", "\uD800", "\uDC00"];
+  const rows = controls.map((note, i) => chapter("owner:member:" + i, "v1", {
+    note, chapter_label: note, x_user_id: i % 2 ? "actor" : null,
+    chapter_time: i === 0 ? 5e-324 : i + 0.25, created_at: 0, updated_at: Number.MAX_SAFE_INTEGER,
+  }));
+  const binds = compileGuard(rows).params.slice(4);
+  assert.deepEqual(binds, chunkRowsByJsonByteSize(rows.map(asTuple)).map(chunk => JSON.stringify(chunk)));
+  assert.deepEqual(JSON.parse(binds[0]), rows.map(asTuple));
+  assert.deepEqual(compileGuard([]).params.slice(4), ["[]"]);
 });

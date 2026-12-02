@@ -104,6 +104,44 @@ export function buildVideoChapterBulkInsertSql(
 }
 
 /**
+ * Only for the freshly copied internal chapter CAS tuples: each value is
+ * a validated primitive, so serializing each tuple once and joining JSON
+ * fragments is byte-identical to JSON.stringify(chunk). Keep the original
+ * generic insert/delete builders (including their legacy inputs) untouched.
+ */
+function buildManagedChapterSnapshotSource(rows: readonly (readonly unknown[])[]) {
+  const encoder = new TextEncoder();
+  const payloads: string[] = [];
+  let parts: string[] = [];
+  let bytes = 2;
+  const flush = () => {
+    payloads.push("[" + parts.join(",") + "]");
+    parts = [];
+    bytes = 2;
+  };
+  for (const row of rows) {
+    const json = JSON.stringify(row);
+    const rowBytes = encoder.encode(json).byteLength;
+    if (rowBytes + 2 > VIDEO_CHAPTER_JSON_MAX_BYTES) {
+      throw new Error("video_chapter_json_row_too_large");
+    }
+    if (parts.length > 0 && bytes + 1 + rowBytes > VIDEO_CHAPTER_JSON_MAX_BYTES) {
+      flush();
+    }
+    parts.push(json);
+    bytes += (parts.length > 1 ? 1 : 0) + rowBytes;
+  }
+  if (parts.length > 0 || payloads.length === 0) flush();
+  if (payloads.length > VIDEO_CHAPTER_JSON_MAX_BINDS) {
+    throw new Error("video_chapter_json_bind_limit_exceeded");
+  }
+  return sql.join(
+    payloads.map(payload => sql`SELECT value FROM json_each(${payload})`),
+    sql` UNION ALL `,
+  );
+}
+
+/**
  * Candidate SA-085 managed chapter full-set CAS. Evaluate inside the same
  * atomic batch as the already-authorized member-set guard, before any DML.
  * Do not mount until legacy/provider parity and CPU/batch budgets are proven.
@@ -145,8 +183,7 @@ export function buildVideoManagedChapterSetGuardSql(
       row.created_at, row.updated_at,
     ] as const;
   });
-  const chunks = chunkRowsByJsonByteSize(snapshot);
-  const { source } = buildChunkValueUnion(chunks.length ? chunks : [[]]);
+  const source = buildManagedChapterSnapshotSource(snapshot);
 
   // Match the existing managedChapterOwnerPredicate read planner. For
   // ordinary printable ASCII IDs without nested/partial marker tokens,
