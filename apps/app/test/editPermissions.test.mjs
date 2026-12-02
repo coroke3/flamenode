@@ -5,7 +5,7 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { dom, flush, ok } from "./helpers.mjs";
 
-const { getEditPermissions } = await import("../.test-dist/apps/app/src/api/videoCollaborators.js");
+const { getEditPermissions, encodeCollaboratorVideoId } = await import("../.test-dist/apps/app/src/api/videoCollaborators.js");
 const { Permissions } = await import("../.test-dist/apps/app/src/routes/dashboard/edit/Permissions.js");
 const { ACTIVE_X_CHANGED_EVENT } = await import("../.test-dist/apps/app/src/lib/activeXSwitchEvents.js");
 const { getVideoPermissionNotificationUrlEnv } = await import("../.test-dist/apps/app/src/lib/videoPermissionNotification.js");
@@ -109,7 +109,7 @@ test("MIG-0715 U01: private GET validates media type, redirect and resource befo
     }), { status: "invalid" });
     assert.equal(response.bodyUsed, false);
   }
-  for (const id of ["", ".", ".."]) {
+  for (const id of ["", ".", "..", "\ud800", "\udfff", "v\ud800x", "v\udfff"]) {
     let fetches = 0;
     assert.deepEqual(await getEditPermissions({
       videoId: id, privilegeModes: [], fetchFn: async () => { fetches++; return res(200, body); },
@@ -240,6 +240,7 @@ test("MIG-0715 U02 SA-082 grant sends the canonical X ID and CURRENT-equivalent 
   assert.deepEqual(result, { status: "ok", data: { ok: true, message: "作品編集への参加を付与しました。" } });
   assert.equal(requests.length, 1);
   assert.equal(requests[0].url, "/api/videos/video%20A%2F1/collaborators/mixed_case");
+  assert.equal(requests[0].init.redirect, "error");
   assert.deepEqual({
     method: requests[0].init.method,
     credentials: requests[0].init.credentials,
@@ -747,5 +748,88 @@ test("MIG-0715 U03b invalid post-write receipt evicts stale private data and ret
   } finally {
     await m.unmount();
     globalThis.fetch = previousFetch;
+  }
+});
+
+
+test("MIG-0715: exact video resource boundary applies to GET, provisional PUT and batch POST", async () => {
+  const denied = { kind: "no_access", privilegeMode: "normal" };
+  for (const videoId of ["", ".", "..", "\ud800", "\udfff", "a\ud800b", "\udc00a"]) {
+    let fetches = 0;
+    const fetchFn = async () => { fetches++; throw Error("unexpected request"); };
+    assert.equal(encodeCollaboratorVideoId(videoId), null);
+    assert.deepEqual(await getEditPermissions({ videoId, privilegeModes: [], fetchFn }), { status: "invalid" });
+    const put = await upsertVideoCollaborator({
+      videoId, xUserId: "valid", displayName: "A", canEdit: true, notify: false,
+    }, fetchFn);
+    const post = await applyVideoCollaboratorPermissionsBatch({
+      videoId, notify: false, intents: [{ x_user_id: "valid", display_name: "A", intent: "on" }],
+    }, fetchFn);
+    for (const result of [put, post]) {
+      assert.equal(result.status, "invalid");
+      assert.match(result.message, /変更を送信していません/);
+    }
+    assert.equal(fetches, 0);
+  }
+  for (const videoId of ["v", "video A/1", "日本語😀", "a?b#c", "a%2Fb", "%2e", "...", " a ", "a\\b"]) {
+    const encoded = encodeURIComponent(videoId);
+    assert.equal(encodeCollaboratorVideoId(videoId), encoded);
+    assert.equal(decodeURIComponent(encoded), videoId);
+    const reads = [];
+    assert.deepEqual(await getEditPermissions({
+      videoId, privilegeModes: ["event", "admin"],
+      fetchFn: async (url, init) => { reads.push([url, init.redirect]); return res(200, denied); },
+    }), ok(denied));
+    assert.deepEqual(reads, [["/api/personal/edit/" + encoded + "/permissions?privileged=event&privileged=admin", "error"]]);
+    const writes = [];
+    const fetchFn = async (url, init) => {
+      writes.push([url, init.method, init.redirect, JSON.parse(init.body)]);
+      return writeResponse(200, { ok: true });
+    };
+    assert.equal((await upsertVideoCollaborator({
+      videoId, xUserId: "@Valid", displayName: "A", canEdit: true, notify: false,
+    }, fetchFn)).status, "ok");
+    assert.equal((await applyVideoCollaboratorPermissionsBatch({
+      videoId, notify: false, intents: [{ x_user_id: "@Valid", display_name: "A", intent: "off" }],
+    }, fetchFn)).status, "ok");
+    assert.deepEqual(writes, [
+      ["/api/videos/" + encoded + "/collaborators/valid", "PUT", "error", { display_name: "A", can_edit: true, notify: false }],
+      ["/api/videos/" + encoded + "/collaborators/batch", "POST", "error", { notify: false, intents: [{ x_user_id: "valid", display_name: "A", intent: "off" }] }],
+    ]);
+    for (const [path] of writes) {
+      assert.equal(new URL(path, "https://flamenode.invalid").pathname, path);
+    }
+  }
+});
+
+test("MIG-0715: a redirect or followed redirect cannot acknowledge a collaborator write", async () => {
+  for (const call of [
+    fetchFn => upsertVideoCollaborator({ videoId: "v", xUserId: "valid", displayName: "A", canEdit: true, notify: false }, fetchFn),
+    fetchFn => applyVideoCollaboratorPermissionsBatch({ videoId: "v", notify: false, intents: [{ x_user_id: "valid", display_name: "A", intent: "on" }] }, fetchFn),
+  ]) {
+    for (const [status, redirected] of [[200, true], [401, true], [302, false], [307, false], [308, false]]) {
+      let requests = 0, bodyReads = 0;
+      const result = await call(async (_url, init) => {
+        requests++;
+        assert.equal(init.redirect, "error");
+        return { status, redirected, ok: status === 200,
+          json: async () => { bodyReads++; return { ok: true }; } };
+      });
+      assert.deepEqual(result, { status: "unavailable" });
+      assert.equal(requests, 1);
+      assert.equal(bodyReads, 0);
+    }
+    let requests = 0;
+    assert.deepEqual(await call(async (_url, init) => {
+      requests++;
+      assert.equal(init.redirect, "error");
+      throw Error("redirect refused");
+    }), { status: "unavailable" });
+    assert.equal(requests, 1);
+    assert.deepEqual(await call(async (_url, init) => {
+      assert.equal(init.redirect, "error");
+      return writeResponse(403, { ok: false, message: "denied" });
+    }), { status: "ok", data: { ok: false, message: "denied" } });
+    assert.deepEqual(await call(async () => writeResponse(401, { ok: false })), { status: "anonymous" });
   }
 });

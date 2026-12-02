@@ -13,6 +13,17 @@ export type EditPermissionsReadResult =
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
+/** The video path is an exact resource identity, not a normalized user input. */
+export function encodeCollaboratorVideoId(videoId: string): string | null {
+  if (!videoId || videoId === "." || videoId === "..") return null;
+  try {
+    return encodeURIComponent(videoId);
+  } catch {
+    // Unpaired UTF-16 surrogates cannot round-trip through the URL transport.
+    return null;
+  }
+}
+
 export async function getEditPermissions({
   videoId,
   privilegeModes,
@@ -27,12 +38,13 @@ export async function getEditPermissions({
   if (signal?.aborted) return { status: "unavailable" };
   // encodeURIComponent preserves dot segments; never let URL normalization
   // send a private read to a different resource.
-  if (!videoId || videoId === "." || videoId === "..") return { status: "invalid" };
+  const encodedVideoId = encodeCollaboratorVideoId(videoId);
+  if (encodedVideoId === null) return { status: "invalid" };
   const params = new URLSearchParams();
   // Preserve repeated/unknown values: only Hono can decide explicit-mode fallback.
   for (const mode of privilegeModes) params.append("privileged", mode);
   const query = params.toString();
-  const path = "/api/personal/edit/" + encodeURIComponent(videoId) + "/permissions" + (query ? "?" + query : "");
+  const path = "/api/personal/edit/" + encodedVideoId + "/permissions" + (query ? "?" + query : "");
 
   let response: Response;
   try {
@@ -120,8 +132,24 @@ export interface ApplyVideoCollaboratorBatchInput {
 
 const INVALID_X_ID_MESSAGE = "X ID は英数字とアンダースコア20文字以内で入力してください。";
 
-function writePath(videoId: string): string {
-  return `/api/videos/${encodeURIComponent(videoId)}/collaborators`;
+const INVALID_VIDEO_ID_MESSAGE = "作品IDを確認できません。変更を送信していません。";
+
+function writePath(videoId: string): string | null {
+  const encoded = encodeCollaboratorVideoId(videoId);
+  return encoded === null ? null : `/api/videos/${encoded}/collaborators`;
+}
+
+/** A redirected response does not establish whether this exact write committed.
+ * Keep the shared send() error mapping and never auto-retry an uncertain write.
+ */
+function exactCollaboratorWriteFetch(fetchFn: FetchLike): FetchLike {
+  return async (url, init) => {
+    const response = await fetchFn(url, { ...init, redirect: "error" });
+    if (response.redirected || (response.status >= 300 && response.status < 400)) {
+      throw new Error("untrusted collaborator write redirect");
+    }
+    return response;
+  };
 }
 
 function privilegeFields(mode: CollaboratorPrivilegeMode | undefined): {
@@ -153,10 +181,12 @@ export async function upsertVideoCollaborator(
 ): Promise<VideoCollaboratorWriteResult> {
   const xId = parseCanonicalXId(input.xUserId);
   if (!xId) return { status: "invalid", message: INVALID_X_ID_MESSAGE };
+  const path = writePath(input.videoId);
+  if (path === null) return { status: "invalid", message: INVALID_VIDEO_ID_MESSAGE };
   return validatedWriteResult(await send<VideoCollaboratorResult>(
-    fetchFn,
+    exactCollaboratorWriteFetch(fetchFn),
     "PUT",
-    `${writePath(input.videoId)}/${encodeURIComponent(xId)}`,
+    `${path}/${encodeURIComponent(xId)}`,
     {
       display_name: input.displayName,
       can_edit: input.canEdit,
@@ -182,10 +212,12 @@ export async function applyVideoCollaboratorPermissionsBatch(
       intent: intent.intent,
     });
   }
+  const path = writePath(input.videoId);
+  if (path === null) return { status: "invalid", message: INVALID_VIDEO_ID_MESSAGE };
   return validatedWriteResult(await send<VideoCollaboratorResult>(
-    fetchFn,
+    exactCollaboratorWriteFetch(fetchFn),
     "POST",
-    `${writePath(input.videoId)}/batch`,
+    `${path}/batch`,
     {
       ...privilegeFields(input.editPrivilegeMode),
       notify: input.notify,
