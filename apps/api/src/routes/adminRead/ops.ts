@@ -361,6 +361,82 @@ adminOpsRoutes.get("/notifications", async (c) => {
 //
 // Deep requests only return the allowlisted check catalog, without running unbounded checks.
 // Each selected diagnostic is requested separately by /ops/health/checks/:checkId.
+const OPERATIONAL_HEALTH_CHECK_IDS = [
+  "system_settings_single_row",
+  "notification_processing_stuck",
+  "notification_failed_volume",
+  "open_moderation_cases_overdue",
+  "x_id_merge_pending_stale",
+] as const;
+
+type OperationalHealthRow = {
+  check_id: string;
+  total_count: number;
+  a: string | null;
+  b: string | number | null;
+  c: string | null;
+  sample_admitted: 1;
+};
+
+/** Every group now has an explicit receipt, including zero matches.
+ * A missing/truncated/malformed result must not be rendered as healthy.
+ * Copy only own scalar data properties before formatting the diagnostic.
+ */
+function validateOperationalHealthRows(raw: unknown): OperationalHealthRow[] | null {
+  try {
+    if (!Array.isArray(raw)) return null;
+    const length = Object.getOwnPropertyDescriptor(raw, "length")?.value;
+    if (!Number.isSafeInteger(length) || length < 5 || length > 21) return null;
+    const groups = new Map<string, OperationalHealthRow[]>();
+    const rows: OperationalHealthRow[] = [];
+    for (let index = 0; index < length; index++) {
+      const slot = Object.getOwnPropertyDescriptor(raw, String(index));
+      if (!slot || !("value" in slot)) return null;
+      const row = slot.value;
+      if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+      const read = (key: string): unknown => {
+        const field = Object.getOwnPropertyDescriptor(row, key);
+        if (!field || !("value" in field)) throw new Error("invalid_health_receipt");
+        return field.value;
+      };
+      const id = read("check_id");
+      const count = read("total_count");
+      const a = read("a"), b = read("b"), c = read("c");
+      const admitted = read("sample_admitted");
+      if (typeof id !== "string" || !OPERATIONAL_HEALTH_CHECK_IDS.some(key => key === id) ||
+          typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 || admitted !== 1) return null;
+      if (id === "system_settings_single_row" || count === 0) {
+        if (a !== null || b !== null || c !== null) return null;
+      } else {
+        if (typeof a !== "string") return null;
+        if (id === "notification_processing_stuck") {
+          if (typeof b !== "number" || !Number.isSafeInteger(b) || c !== null) return null;
+        } else {
+          if ((b !== null && typeof b !== "string") ||
+              (id === "x_id_merge_pending_stale" ? c !== null && typeof c !== "string" : c !== null)) return null;
+        }
+      }
+      const snapshot = { check_id: id, total_count: count, a, b, c, sample_admitted: 1 } as OperationalHealthRow;
+      const group = groups.get(id) ?? [];
+      group.push(snapshot);
+      groups.set(id, group);
+      rows.push(snapshot);
+    }
+    for (const id of OPERATIONAL_HEALTH_CHECK_IDS) {
+      const group = groups.get(id);
+      if (!group) return null;
+      const count = group[0].total_count;
+      const expected = id === "system_settings_single_row" ? 1 : Math.max(1, Math.min(count, 5));
+      if (group.length !== expected || group.some(row => row.total_count !== count)) return null;
+      if (id !== "system_settings_single_row" && count > 0 &&
+          new Set(group.map(row => row.a)).size !== group.length) return null;
+    }
+    return rows;
+  } catch {
+    return null;
+  }
+}
+
 adminOpsRoutes.get("/health", async (c) => {
   // CURRENT Next searchParams supplies arrays for repeated keys. Only a
   // single scalar value selects a filter or explicitly opts in to a deep run.
@@ -376,7 +452,7 @@ adminOpsRoutes.get("/health", async (c) => {
   let results: AdminHealthResponse["results"] = [];
   let error: AdminHealthResponse["error"] = null;
   try {
-    const { results: rows } = await c.env.DB.prepare(
+    const { results: rawRows } = await c.env.DB.prepare(
       `WITH diagnostic_rows AS MATERIALIZED (
          SELECT 0 AS group_order, 0 AS sample_order,
                 'system_settings_single_row' AS check_id, COUNT(*) AS total_count,
@@ -456,8 +532,14 @@ adminOpsRoutes.get("/health", async (c) => {
          SELECT COALESCE(SUM(sample_bytes), 0) AS total_sample_bytes,
                 COALESCE(MIN(sample_types_ok), 1) AS all_sample_types_ok
            FROM diagnostic_rows
+       ), check_catalog(group_order, check_id) AS (
+         VALUES (0, 'system_settings_single_row'),
+                (1, 'notification_processing_stuck'),
+                (2, 'notification_failed_volume'),
+                (3, 'open_moderation_cases_overdue'),
+                (4, 'x_id_merge_pending_stale')
        )
-       SELECT diagnostic_rows.check_id, diagnostic_rows.total_count,
+       SELECT check_catalog.check_id, COALESCE(diagnostic_rows.total_count, 0) AS total_count,
               CASE WHEN sample_summary.total_sample_bytes <= ?4 AND sample_summary.all_sample_types_ok = 1
                    THEN diagnostic_rows.a END AS a,
               CASE WHEN sample_summary.total_sample_bytes <= ?4 AND sample_summary.all_sample_types_ok = 1
@@ -466,8 +548,9 @@ adminOpsRoutes.get("/health", async (c) => {
                    THEN diagnostic_rows.c END AS c,
               CASE WHEN sample_summary.total_sample_bytes <= ?4 AND sample_summary.all_sample_types_ok = 1
                    THEN 1 ELSE 0 END AS sample_admitted
-         FROM diagnostic_rows CROSS JOIN sample_summary
-        ORDER BY diagnostic_rows.group_order, diagnostic_rows.sample_order`,
+         FROM check_catalog CROSS JOIN sample_summary
+         LEFT JOIN diagnostic_rows ON diagnostic_rows.group_order = check_catalog.group_order
+        ORDER BY check_catalog.group_order, diagnostic_rows.sample_order`,
     )
       .bind(now - 15 * 60, now, now - 7 * 86400, MAX_OPERATIONAL_HEALTH_SAMPLE_BYTES)
       .all<{
@@ -478,14 +561,16 @@ adminOpsRoutes.get("/health", async (c) => {
         c: string | null;
         sample_admitted: number | null;
       }>();
-    if (!Array.isArray(rows) || rows.length === 0 ||
-        rows.some((row) => Number(row.sample_admitted) !== 1)) {
-      // Never transfer a partial sample or truncate persisted identifiers.
+    const rows = validateOperationalHealthRows(rawRows);
+    if (!rows) {
+      // Never certify a missing group or a partial sample as healthy.
       return c.json({ error: "unavailable" }, 503);
     }
     const of = (id: string) => rows.filter((row) => row.check_id === id);
-    const count = (id: string) => Number(of(id)[0]?.total_count ?? 0);
-    const samples = (id: string, fn: (r: (typeof rows)[number]) => string) => of(id).slice(0, 5).map(fn);
+    // The validator proved a nonempty receipt for each fixed check.
+    const count = (id: string) => of(id)[0].total_count;
+    const samples = (id: string, fn: (r: (typeof rows)[number]) => string) =>
+      of(id).filter(row => row.total_count > 0).map(fn);
     const stuck = count("notification_processing_stuck");
     const failed = count("notification_failed_volume");
     const overdue = count("open_moderation_cases_overdue");

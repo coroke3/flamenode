@@ -3211,6 +3211,65 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0626 U06: fused API endpoint lists reject incomplete receipts and preserve empty projections", async () => {
+    const d1Request = async (mutate = rows => rows) => {
+      const d1 = createD1(sqlite);
+      const prepare = d1.prepare;
+      let captured;
+      d1.prepare = statement => {
+        if (!statement.includes("WITH enabled AS MATERIALIZED")) return prepare(statement);
+        const wrap = stmt => ({
+          ...stmt,
+          bind: (...args) => wrap(stmt.bind(...args)),
+          async all() {
+            const receipt = await stmt.all();
+            captured = receipt.results;
+            return { ...receipt, results: mutate(captured.map(row => ({ ...row }))) };
+          },
+        });
+        return wrap(prepare(statement));
+      };
+      const response = await call("/api/admin-read/api-endpoints", ADMIN, { d1 });
+      assert.equal(response.stats.statements, 2);
+      assert.equal(response.stats.writes, 0);
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      return { response, captured };
+    };
+    const baseline = await d1Request();
+    assert.equal(baseline.response.status, 200);
+    const head = baseline.captured[0];
+    assert.equal(head.kind, -1);
+    assert.equal(head.enabled_count, baseline.response.body.rows.length);
+    assert.equal(head.option_count, baseline.response.body.eventOptions.length);
+    assert.ok(head.enabled_count >= 2 && head.option_count >= 1);
+    let getters = 0;
+    for (const corrupt of [
+      rows => [],
+      rows => rows.slice(1),
+      rows => rows.slice(0, -1),
+      rows => [...rows, rows.at(-1)],
+      rows => rows.map((row, i) => i === 0 ? { ...row, enabled_count: "2" } : row),
+      rows => rows.map((row, i) => i === 0 ? { ...row, option_count: 101 } : row),
+      rows => rows.map((row, i) => i === 1 ? { ...row, kind: 1 } : row),
+      rows => rows.map((row, i) => i === 2 ? { ...row, id: rows[1].id } : row),
+      rows => rows.map((row, i) => i === 1 ? { ...row, public_api_enabled: 0 } : row),
+      rows => rows.map((row, i) => i === 1 ? { ...row, updated_at: null } : row),
+      rows => rows.map((row, i) => i === 1 ? Object.create(row) : row),
+      rows => rows.map((row, i) => i === 1 ? Object.defineProperty(row, "title", { get() { getters++; return "bad"; } }) : row),
+      rows => { delete rows[1]; return rows; },
+    ]) {
+      const { response } = await d1Request(corrupt);
+      assert.equal(response.status, 503, response.text);
+      assert.deepEqual(response.body, { error: "unavailable" });
+    }
+    assert.equal(getters, 0);
+    // Explicit empty receipt is valid; a missing header is not. The
+    // receipt override here tests the decoder, not an empty database.
+    const empty = await d1Request(rows => [{ ...rows[0], enabled_count: 0, option_count: 0 }]);
+    assert.equal(empty.response.status, 200);
+    assert.deepEqual(empty.response.body, { rows: [], eventOptions: [] });
+  });
+
   test("T02 youtube quota equals CURRENT page maths (env fallback, stored row, bad env, query failure)", async () => {
     const policy = await import("../../../src/lib/youtube/quotaPolicy.ts");
     const refQuota = async (raw) => {
@@ -4121,6 +4180,91 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+
+  test("MIG-0626 U06 operational health requires complete explicit count/sample receipts", async () => {
+    const fixture = createSqlite();
+    seed(fixture);
+    const endpoint = "/api/admin-read/ops/health";
+    const ids = ["system_settings_single_row", "notification_processing_stuck", "notification_failed_volume",
+      "open_moderation_cases_overdue", "x_id_merge_pending_stale"];
+    let getterCalls = 0;
+    try {
+      fixture.exec("DELETE FROM notification_outbox; DELETE FROM video_moderation_cases; DELETE FROM x_identity_requests");
+      const request = async (mutate = rows => rows) => {
+        const d1 = createD1(fixture);
+        const prepare = d1.prepare;
+        let captured;
+        d1.prepare = statement => {
+          if (!statement.includes("'system_settings_single_row' AS check_id")) return prepare(statement);
+          const wrap = stmt => ({
+            ...stmt,
+            bind: (...args) => wrap(stmt.bind(...args)),
+            async all() {
+              const receipt = await stmt.all();
+              captured = receipt.results;
+              return { ...receipt, results: mutate(captured.map(row => ({ ...row }))) };
+            },
+          });
+          return wrap(prepare(statement));
+        };
+        const response = await call(endpoint, ADMIN, { d1 });
+        assert.equal(response.stats.statements, 2);
+        assert.equal(response.stats.writes, 0);
+        assert.equal(response.headers.get("cache-control"), "private, no-store");
+        return { response, captured };
+      };
+      const baseline = await request();
+      assert.equal(baseline.response.status, 200);
+      assert.deepEqual(baseline.captured.map(row => row.check_id), ids);
+      for (const row of baseline.captured.slice(1)) {
+        assert.equal(row.total_count, 0);
+        assert.deepEqual([row.a, row.b, row.c], [null, null, null]);
+        assert.equal(row.sample_admitted, 1);
+      }
+      assert.ok(baseline.response.body.results.slice(1).every(row => row.count === 0 && row.samples.length === 0));
+      const bad = [
+        ...ids.map(id => rows => rows.filter(row => row.check_id !== id)),
+        rows => [...rows, { ...rows[0] }],
+        rows => rows.map((row, i) => i === 1 ? { ...row, check_id: "unknown" } : row),
+        rows => rows.map((row, i) => i === 1 ? { ...row, total_count: -1 } : row),
+        rows => rows.map((row, i) => i === 1 ? { ...row, total_count: "0" } : row),
+        rows => rows.map((row, i) => i === 1 ? { ...row, sample_admitted: "1" } : row),
+        rows => rows.map((row, i) => i === 1 ? { ...row, a: "fake" } : row),
+        rows => rows.map((row, i) => i === 1 ? Object.create(row) : row),
+        rows => rows.map((row, i) => i === 1 ? Object.defineProperty(row, "total_count", { get() { getterCalls++; return 0; } }) : row),
+        rows => { delete rows[1]; return rows; },
+      ];
+      for (const mutate of bad) {
+        const { response } = await request(mutate);
+        assert.equal(response.status, 503, response.text);
+        assert.deepEqual(response.body, { error: "unavailable" });
+      }
+      assert.equal(getterCalls, 0);
+      for (let i = 0; i < 6; i++) insert(fixture, "notification_outbox", {
+        id: "receipt-failed-" + i, type: "video_bulk", status: "failed", recipient_user_id: "u_alice",
+        payload_json: "{}", created_at: T0 + i,
+      });
+      const full = await request();
+      assert.equal(full.response.status, 200, full.response.text);
+      const failed = full.response.body.results.find(row => row.id === "notification_failed_volume");
+      assert.equal(failed.count, 6);
+      assert.equal(failed.samples.length, 5);
+      const isFailed = row => row.check_id === "notification_failed_volume";
+      for (const mutate of [
+        rows => rows.filter(row => row.a !== "receipt-failed-5"),
+        rows => rows.map(row => row.a === "receipt-failed-4" ? { ...row, a: "receipt-failed-5" } : row),
+        rows => rows.map(row => row.a === "receipt-failed-4" ? { ...row, total_count: 7 } : row),
+        rows => rows.map(row => isFailed(row) ? { ...row, b: { toString() { getterCalls++; return "bad"; } } } : row),
+      ]) {
+        const { response } = await request(mutate);
+        assert.equal(response.status, 503, response.text);
+        assert.deepEqual(response.body, { error: "unavailable" });
+      }
+      assert.equal(getterCalls, 0);
+    } finally { fixture.close(); }
+  });
+
   test("MIG-0626 U06: operational health admits exactly 10000 raw UTF-8 sample bytes and rejects overflow or invalid storage", async () => {
     const fixture = createSqlite();
     seed(fixture);
@@ -4164,7 +4308,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(exact.stats.writes, 0);
       assert.equal(exact.headers.get("cache-control"), "private, no-store");
       assert.equal(receipts.length, 1);
-      assert.equal(receipts[0].length, 6);
+      assert.equal(receipts[0].length, 9, "one system row, five failed samples and three zero receipts");
       assert.ok(receipts[0].every(row => row.sample_admitted === 1));
       const exactRows = receipts[0].filter(row => row.check_id === "notification_failed_volume");
       assert.equal(exactRows.length, 5);
@@ -4219,8 +4363,10 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(receipts[3].every(row => [row.a, row.b, row.c].every(value => value === null)));
       assert.equal(receipts[3].filter(row => row.check_id === "notification_failed_volume").length, 5);
       assert.equal(receipts[3].filter(row => row.check_id === "open_moderation_cases_overdue").length, 5);
-      assert.ok(receipts[3].filter(row => row.check_id !== "system_settings_single_row")
+      assert.ok(receipts[3].filter(row => ["notification_failed_volume", "open_moderation_cases_overdue"].includes(row.check_id))
         .every(row => row.total_count === 5));
+      assert.ok(receipts[3].filter(row => ["notification_processing_stuck", "x_id_merge_pending_stale"].includes(row.check_id))
+        .every(row => row.total_count === 0));
     } finally {
       fixture.close();
     }

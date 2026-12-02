@@ -242,6 +242,65 @@ adminSettingsRoutes.get("/permissions/simulator", async (c) => {
 // ---- /api-endpoints (api-endpoints/page.tsx): events with the public export API on + public events to enable ----
 const MAX_API_ENDPOINT_ROWS = 100;
 
+// A count header distinguishes a truly empty result from a missing or
+// truncated provider receipt. Counts cover the independently capped lists,
+// not the uncapped tables. Every row is copied from own data fields.
+function decodeApiEndpointsReceipt(results: unknown): AdminApiEndpointsResponse | null {
+  try {
+    if (!Array.isArray(results) || results.length < 1 ||
+        results.length > 1 + 2 * MAX_API_ENDPOINT_ROWS) return null;
+    const own = (row: unknown, key: string): unknown => {
+      if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("invalid_receipt");
+      const descriptor = Object.getOwnPropertyDescriptor(row, key);
+      if (!descriptor || !Object.hasOwn(descriptor, "value")) throw new Error("invalid_receipt");
+      return descriptor.value;
+    };
+    const count = (value: unknown): value is number =>
+      typeof value === "number" && Number.isSafeInteger(value) &&
+      value >= 0 && value <= MAX_API_ENDPOINT_ROWS;
+    const header = results[0];
+    if (own(header, "kind") !== -1) return null;
+    const enabledCount = own(header, "enabled_count");
+    const optionCount = own(header, "option_count");
+    if (!count(enabledCount) || !count(optionCount) ||
+        results.length !== 1 + enabledCount + optionCount) return null;
+    const body: AdminApiEndpointsResponse = { rows: [], eventOptions: [] };
+    const seenEnabled = new Set<string>();
+    const seenOptions = new Set<string>();
+    for (let index = 1; index < results.length; index++) {
+      const row = results[index];
+      const kind = own(row, "kind");
+      const id = own(row, "id");
+      const title = own(row, "title");
+      const enabled = own(row, "public_api_enabled");
+      const updatedAt = own(row, "updated_at");
+      const createdAt = own(row, "created_at");
+      const visibility = own(row, "visibility_status");
+      if (typeof id !== "string" || typeof title !== "string" ||
+          (enabled !== null && (typeof enabled !== "number" || !Number.isFinite(enabled))) ||
+          typeof createdAt !== "number" || !Number.isFinite(createdAt)) return null;
+      if (index <= enabledCount) {
+        if (kind !== 0 || enabled !== 1 || seenEnabled.has(id) ||
+            typeof updatedAt !== "number" || !Number.isFinite(updatedAt) ||
+            (visibility !== null && typeof visibility !== "string")) return null;
+        seenEnabled.add(id);
+        body.rows.push({
+          id, event_id: id, public_api_enabled: enabled,
+          updated_at: updatedAt, created_at: createdAt,
+          event_title: title, event_visibility_status: visibility,
+        });
+      } else {
+        if (kind !== 1 || seenOptions.has(id) || updatedAt !== null || visibility !== null) return null;
+        seenOptions.add(id);
+        body.eventOptions.push({ id, title, enabled });
+      }
+    }
+    return body;
+  } catch {
+    return null;
+  }
+}
+
 adminSettingsRoutes.get("/api-endpoints", async (c) => {
   // Keep both CURRENT predicates, sort keys and limits independent, but read
   // both lists in one statement snapshot. No JSON aggregation of titles.
@@ -254,28 +313,17 @@ adminSettingsRoutes.get("/api-endpoints", async (c) => {
   SELECT id, title, public_api_enabled, created_at FROM events
   WHERE visibility_status = 'public' ORDER BY created_at DESC LIMIT ?
 )
-SELECT 0 AS kind, id, title, public_api_enabled, updated_at, created_at, visibility_status FROM enabled
+SELECT -1 AS kind, NULL AS id, NULL AS title, NULL AS public_api_enabled,
+  NULL AS updated_at, NULL AS created_at, NULL AS visibility_status,
+  (SELECT count(*) FROM enabled) AS enabled_count, (SELECT count(*) FROM options) AS option_count
 UNION ALL
-SELECT 1 AS kind, id, title, public_api_enabled, NULL, created_at, NULL FROM options
+SELECT 0 AS kind, id, title, public_api_enabled, updated_at, created_at, visibility_status, NULL, NULL FROM enabled
+UNION ALL
+SELECT 1 AS kind, id, title, public_api_enabled, NULL, created_at, NULL, NULL, NULL FROM options
 ORDER BY kind, updated_at DESC, created_at DESC`,
-  ).bind(MAX_API_ENDPOINT_ROWS, MAX_API_ENDPOINT_ROWS).all<
-    | { kind: 0; id: string; title: string; public_api_enabled: number; updated_at: number; created_at: number; visibility_status: string }
-    | { kind: 1; id: string; title: string; public_api_enabled: number; updated_at: null; created_at: number; visibility_status: null }
-  >();
-  const body: AdminApiEndpointsResponse = { rows: [], eventOptions: [] };
-  for (const row of results) {
-    if (row.kind === 0) {
-      body.rows.push({
-        id: row.id, event_id: row.id, public_api_enabled: row.public_api_enabled,
-        updated_at: row.updated_at, created_at: row.created_at,
-        event_title: row.title, event_visibility_status: row.visibility_status,
-      });
-    } else if (row.kind === 1) {
-      body.eventOptions.push({ id: row.id, title: row.title, enabled: row.public_api_enabled });
-    } else {
-      throw new Error("admin_api_endpoints_invalid_receipt");
-    }
-  }
+  ).bind(MAX_API_ENDPOINT_ROWS, MAX_API_ENDPOINT_ROWS).all<unknown>();
+  const body = decodeApiEndpointsReceipt(results);
+  if (body === null) return c.json({ error: "unavailable" }, 503);
   return c.json(body);
 });
 
