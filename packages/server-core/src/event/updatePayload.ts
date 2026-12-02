@@ -250,6 +250,8 @@ function hasInvalidEntries(rows: readonly unknown[]): boolean {
     if (!Object.hasOwn(rows, index)) return true;
     const row: unknown = rows[index];
     if (typeof row !== "object" || row === null) return true;
+    const prototype = Object.getPrototypeOf(row);
+    if (prototype !== Object.prototype && prototype !== null) return true;
   }
   return false;
 }
