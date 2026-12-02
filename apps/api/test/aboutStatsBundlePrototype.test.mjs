@@ -532,6 +532,48 @@ for (const [name, candidate, epoch] of [
   });
 }
 
+test("U02b cache adapter disposes late lookup receipts without reopening a verified miss", { timeout: 10000 }, async () => {
+  for (const outcome of ["resolve", "pending", "reject_cancel", "throw_cancel", "missing", "reject_match"]) {
+    let settleMatch, rejectMatch, settleCancel;
+    let matches = 0, puts = 0, cancels = 0, readers = 0;
+    let repairReceipt;
+    const hasReceipt = outcome !== "missing" && outcome !== "reject_match";
+    const lookup = new Promise((resolve, reject) => { settleMatch = resolve; rejectMatch = reject; });
+    const body = hasReceipt ? new ReadableStream({
+      pull() { return new Promise(() => {}); },
+      cancel() {
+        cancels++;
+        if (outcome === "pending") return new Promise(resolve => { settleCancel = resolve; });
+        if (outcome === "reject_cancel") return Promise.reject(new Error("late cancel rejected"));
+        if (outcome === "throw_cancel") throw new Error("late cancel threw");
+      },
+    }) : null;
+    const late = body ? new Response(body, { headers: { "x-late-cache-header": "untrusted" } }) : undefined;
+    if (late) {
+      const getReader = late.body.getReader.bind(late.body);
+      late.body.getReader = () => { readers++; return getReader(); };
+    }
+    const cache = {
+      match() { matches++; return lookup; },
+      async put(_key, value) { puts++; repairReceipt = value; },
+    };
+    const result = await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, cache);
+    assert.equal(result.response.headers.get("x-late-cache-header"), null);
+    await assertBundleCacheSuccess(result, statsA, "MISS");
+    assert.deepEqual([matches, puts, cancels, readers], [1, 1, 0, 0]);
+    // Inspect the repair outside the best-effort put adapter: an assertion
+    // thrown inside cache.put would be swallowed by the production boundary.
+    assert.deepEqual(await repairReceipt.json(), { stats: statsA });
+    if (outcome === "reject_match") rejectMatch(new Error("late lookup rejected"));
+    else settleMatch(outcome === "missing" ? undefined : late);
+    // The late continuation runs in a microtask, not a second request.
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([matches, puts, cancels, readers], [1, 1, hasReceipt ? 1 : 0, 0], outcome);
+    if (late) assert.equal(late.body.locked, false);
+    settleCancel?.();
+  }
+});
+
 test("U02b cache adapter isolates A, B and rollback by epoch and content", async () => {
   const f = bundleCacheFixture();
   await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(statsA, 7), 7, ORIGIN, f.cache), statsA, "MISS");

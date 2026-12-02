@@ -182,6 +182,12 @@ export type AboutStatsBundleCache = {
 const CACHE_OPERATION_TIMEOUT_MS = 250;
 const CACHE_OPERATION_TIMED_OUT = Symbol("cache-operation-timed-out");
 
+// A discarded lookup owns a Response body even when it settles after the
+// deadline. Do not await cleanup or let a provider accessor/error escape.
+function cancelUnusedAboutStatsCacheResponse(cached: Response | undefined): void {
+  try { void cached?.body?.cancel().catch(() => undefined); } catch { /* best effort */ }
+}
+
 async function matchesAboutStatsBundleCache(
   cached: Response,
   expected: Response,
@@ -229,7 +235,7 @@ async function matchesAboutStatsBundleCache(
       }
       try { reader.releaseLock(); } catch { /* best effort */ }
     } else {
-      try { void cached.body?.cancel().catch(() => undefined); } catch { /* best effort */ }
+      cancelUnusedAboutStatsCacheResponse(cached);
     }
   }
 }
@@ -249,9 +255,14 @@ export async function createAboutStatsBundleCachedResponse(
     timeout = setTimeout(() => resolve(CACHE_OPERATION_TIMED_OUT), CACHE_OPERATION_TIMEOUT_MS);
   });
   try {
-    const cached = await Promise.race([cache.match(key), deadline]);
-    if (cached !== CACHE_OPERATION_TIMED_OUT && cached &&
-        await matchesAboutStatsBundleCache(cached, result.response, deadline)) {
+    // Retain the same lookup promise so a late successful receipt is
+    // disposed of after a timeout. It must never become a second cache hit
+    // or cause another repair write. Rejections remain best effort.
+    const lookup = Promise.resolve(cache.match(key));
+    const cached = await Promise.race([lookup, deadline]);
+    if (cached === CACHE_OPERATION_TIMED_OUT) {
+      void lookup.then(cancelUnusedAboutStatsCacheResponse, () => undefined);
+    } else if (cached && await matchesAboutStatsBundleCache(cached, result.response, deadline)) {
       // Return the verified canonical response, not provider-controlled headers.
       return { response: result.response, cacheState: "HIT" };
     }
