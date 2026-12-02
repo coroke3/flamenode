@@ -1366,16 +1366,104 @@ export function assertAuditCleanupDiagnosticState(rows,kind,phase) {
     throw Error("audit cleanup bounded state distribution mismatch");
   return got;
 }
+// Diagnostic-only fingerprints of deterministic fixture columns. Omit volatile
+// schema defaults: this is not a full-table hash or native provider parity.
+const AUDIT_CLEANUP_STATE_COLUMNS = Object.freeze({
+  user:["id","name","discord_id","is_notification_enabled"],
+  system_settings:["id","audit_compact_after_days"],
+  events:["id","title"],
+  notification_outbox:["id","recipient_user_id","type","payload_json","status","created_at"],
+  spreadsheet_import_runs:["nonce","operator_user_id","table_name","mode","payload_hash","schema_fingerprint","expires_at","consumed_at","created_at"],
+  event_youtube_playlist_sync_runs:["run_id","event_id","playlist_id","trigger","dispatch_source","status","started_at","created_at","finished_at","duration_ms","detail_code"],
+  audit_logs:["id","table_name","target_id","operation","actor_user_id","restore_status","expires_at","created_at","before_json","after_json","inverse_patch_json"],
+});
+const AUDIT_CLEANUP_STATE_CAPS = Object.freeze({
+  user:1,system_settings:1,events:1,notification_outbox:1200,spreadsheet_import_runs:600,
+  event_youtube_playlist_sync_runs:1200,audit_logs:1800,
+});
+const AUDIT_CLEANUP_STATE_COUNT_KEYS = Object.freeze({
+  user:null,system_settings:"settingsTotal",events:"eventsTotal",notification_outbox:"outboxTotal",
+  spreadsheet_import_runs:"importsTotal",event_youtube_playlist_sync_runs:"playlistTotal",audit_logs:"auditTotal",
+});
+export async function auditCleanupDiagnosticFingerprints(db) {
+  const fingerprints={};
+  for(const [table,columns] of Object.entries(AUDIT_CLEANUP_STATE_COLUMNS)){
+    const cap=AUDIT_CLEANUP_STATE_CAPS[table];
+    const sql="SELECT "+columns.map(key=>'"'+key+'"').join(", ")+" FROM \""+table+
+      "\" ORDER BY \""+columns[0]+"\" COLLATE BINARY LIMIT "+(cap+1);
+    const result=await db.prepare(sql).all();
+    if(result?.success!==true||!Array.isArray(result.results)||result.results.length>cap||
+        Reflect.ownKeys(result.results).length!==result.results.length+1)
+      throw Error("audit cleanup fingerprint query mismatch: "+table);
+    const rows=[];
+    let previous=null,bytesUsed=0;
+    for(let i=0;i<result.results.length;i++){
+      const row=d1TraceOwnValue(result.results,String(i));
+      if(!row||![Object.prototype,null].includes(Object.getPrototypeOf(row))||
+          Reflect.ownKeys(row).length!==columns.length)throw Error("audit cleanup fingerprint row shape: "+table);
+      bytesUsed+=measureD1TracePart(row);
+      if(bytesUsed>D1_TRACE_PART_BUDGET)throw Error("audit cleanup fingerprint byte budget exceeded");
+      const values=columns.map(key=>{
+        const value=d1TraceOwnValue(row,key);
+        if(value!==null&&typeof value!=="string"&&
+            !(typeof value==="number"&&Number.isSafeInteger(value)&&!Object.is(value,-0)))
+          throw Error("audit cleanup fingerprint cell: "+table+"."+key);
+        return value;
+      });
+      const id=values[0];
+      // Fixture IDs are ASCII, so BINARY and JS ordering agree.
+      if(typeof id!=="string"||!/^[\x21-\x7e]+$/.test(id)||(previous!==null&&id<=previous))
+        throw Error("audit cleanup fingerprint identity/order: "+table);
+      previous=id;rows.push(values);
+    }
+    // Canonical arrays use pinned column order, not provider object order.
+    const bytes=new TextEncoder().encode(JSON.stringify([table,columns,rows]));
+    if(bytes.byteLength>D1_TRACE_PART_BUDGET)throw Error("audit cleanup fingerprint byte budget exceeded");
+    const digest=new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
+    const sha256=Array.from(digest,b=>b.toString(16).padStart(2,"0")).join("");
+    fingerprints[table]={count:rows.length,sha256};
+  }
+  return fingerprints;
+}
+function assertAuditCleanupDiagnosticSnapshot(snapshot,kind,phase) {
+  measureD1TracePart(snapshot);
+  if(!snapshot||snapshot.ok!==true||Reflect.ownKeys(snapshot).length!==3)
+    throw Error("audit cleanup snapshot shape mismatch");
+  const projection=assertAuditCleanupDiagnosticState(d1TraceOwnValue(snapshot,"rows"),kind,phase);
+  const raw=d1TraceOwnValue(snapshot,"fingerprints"),tables=Object.keys(AUDIT_CLEANUP_STATE_COLUMNS);
+  if(!raw||![Object.prototype,null].includes(Object.getPrototypeOf(raw))||Reflect.ownKeys(raw).length!==tables.length)
+    throw Error("audit cleanup fingerprint set mismatch");
+  const fingerprints={};
+  for(const table of tables){
+    const entry=d1TraceOwnValue(raw,table),key=AUDIT_CLEANUP_STATE_COUNT_KEYS[table];
+    if(!entry||![Object.prototype,null].includes(Object.getPrototypeOf(entry))||Reflect.ownKeys(entry).length!==2)
+      throw Error("audit cleanup fingerprint receipt shape: "+table);
+    const count=d1TraceOwnValue(entry,"count"),sha256=d1TraceOwnValue(entry,"sha256");
+    if(count!==(key===null?1:projection[key])||typeof sha256!=="string"||!/^[a-f0-9]{64}$/.test(sha256))
+      throw Error("audit cleanup fingerprint receipt mismatch: "+table);
+    fingerprints[table]={count,sha256};
+  }
+  return {projection,fingerprints};
+}
+function assertAuditCleanupDiagnosticFingerprintEquality(before,after,tables,message) {
+  for(const table of tables)
+    if(before[table].count!==after[table].count||before[table].sha256!==after[table].sha256)
+      throw Error(message+": "+table);
+}
+
 export async function runAuditCleanupDiagnosticPair({kind,sql,createTarget}) {
   const nowMs=FIXED_TIME;
   auditCleanupDiagnosticContract(kind,nowMs,sql);
   if(typeof createTarget!=="function")throw Error("missing local audit cleanup target");
-  let capture,captureState;
+  let capture,captureState,captureSeed;
+  const tables=Object.keys(AUDIT_CLEANUP_STATE_COLUMNS);
   for(const mode of ["capture","replay"]){
     const target=await createTarget(mode);
     try{
       await target.auditSeed(kind);
-      const seeded=assertAuditCleanupDiagnosticState(await target.auditState(kind),kind,"seed");
+      const seeded=assertAuditCleanupDiagnosticSnapshot(await target.auditState(kind),kind,"seed");
+      if(mode==="capture")captureSeed=seeded;
+      else assertAuditCleanupDiagnosticFingerprintEquality(captureSeed.fingerprints,seeded.fingerprints,tables,"audit cleanup seeded fingerprint mismatch");
       const reply=await target.auditRequest({mode,kind,nowMs,...(mode==="replay"?{capture}:{})});
       if(!reply||reply.ok!==true||reply.verdict!=="NOT_MEASURED"||reply.mode!==mode)
         throw Error("audit cleanup diagnostic response mismatch");
@@ -1383,13 +1471,20 @@ export async function runAuditCleanupDiagnosticPair({kind,sql,createTarget}) {
         assertAuditCleanupDiagnosticCapture(reply.value,kind,nowMs,sql);
         capture=structuredClone(reply.value);
       }else assertAuditCleanupDiagnosticResult(reply.value,auditCleanupDiagnosticContract(kind,nowMs,sql).result);
-      const state=assertAuditCleanupDiagnosticState(await target.auditState(kind),kind,mode==="capture"?"capture":"seed");
-      if(mode==="capture")captureState=state;
-      else if(JSON.stringify(state)!==JSON.stringify(seeded))throw Error("audit cleanup replay changed projected state");
+      const state=assertAuditCleanupDiagnosticSnapshot(await target.auditState(kind),kind,mode==="capture"?"capture":"seed");
+      if(mode==="capture"){
+        assertAuditCleanupDiagnosticFingerprintEquality(seeded.fingerprints,state.fingerprints,
+          kind==="invalid"?tables:["user","events","system_settings"],"audit cleanup capture changed immutable fixture fingerprint");
+        captureState=state.projection;
+      }else{
+        if(JSON.stringify(state.projection)!==JSON.stringify(seeded.projection))throw Error("audit cleanup replay changed projected state");
+        assertAuditCleanupDiagnosticFingerprintEquality(seeded.fingerprints,state.fingerprints,tables,"audit cleanup replay changed fixture fingerprint");
+      }
     }finally{await target.cleanup();}
   }
   return {job:"audit-cleanup",kind,verdict:"NOT_MEASURED",projectedStateVerified:true,
-    replayProjectionUnchanged:true,captureState,result:capture.result};
+    replayProjectionUnchanged:true,seedFingerprintsMatch:true,replayFixtureFingerprintsUnchanged:true,
+    captureState,result:capture.result};
 }
 const AUDIT_CLEANUP_DIAGNOSTIC_DEPENDENCIES = Object.freeze({
   "workers/cleanup/retention.ts":"591f9f12890da77aa9ff925e5d14f21eeaa7eb4e",
@@ -1801,13 +1896,14 @@ export function auditCleanupDiagnosticWrapperSource(source,rootDir=ROOT,buildTag
   const specs=Object.fromEntries(kinds.map(kind=>[kind,jobById("audit-cleanup").seed(kind,Math.floor(FIXED_TIME/1000))]));
   const stateSql=Object.fromEntries(kinds.map(kind=>[kind,auditCleanupDiagnosticStateSql(kind)]));
   const constants={FIXED_TIME,AUDIT_CLEANUP_DIAGNOSTIC_UUID,D1_TRACE_TOTAL_BUDGET,D1_TRACE_PART_BUDGET,D1_TRACE_TEXT_LIMIT,
-    D1_TRACE_BINARY_BIND_LIMIT,D1_TRACE_MAX_ITEMS,D1_TRACE_ENTRY_OVERHEAD,D1_TRACE_SETTLEMENT_MODE,D1_TRACE_CAUSAL_MODE,JOB_INPUT_TAPE_LIMIT,JOB_INPUT_KINDS};
+    D1_TRACE_BINARY_BIND_LIMIT,D1_TRACE_MAX_ITEMS,D1_TRACE_ENTRY_OVERHEAD,D1_TRACE_SETTLEMENT_MODE,D1_TRACE_CAUSAL_MODE,JOB_INPUT_TAPE_LIMIT,JOB_INPUT_KINDS,
+    AUDIT_CLEANUP_STATE_COLUMNS,AUDIT_CLEANUP_STATE_CAPS};
   const functions=[requireD1SettlementMode,d1TraceTextBytes,d1TraceOwnValue,d1TraceBufferBytes,measureD1TracePart,
     validateD1TraceInput,canonicalD1TraceBind,canonicalD1TraceBinds,canonicalD1TraceMethodArgs,strictD1BatchStatements,
     validateD1TraceResult,createStrictD1TraceReplay,createStrictD1TraceRecorder,validateJobInput,jobInputPorts,
     createStrictJobInputRecorder,createStrictJobInputReplay,strictScoreScope,auditCleanupDiagnosticContract,
     assertAuditCleanupDiagnosticResult,assertAuditCleanupDiagnosticCapture,captureStrictAuditCleanupDiagnostic,
-    replayStrictAuditCleanupDiagnostic,scoreDiagnosticWireJson,readScoreDiagnosticText];
+    replayStrictAuditCleanupDiagnostic,auditCleanupDiagnosticFingerprints,scoreDiagnosticWireJson,readScoreDiagnosticText];
   return [
     "// LOCAL AUDIT CLEANUP DIAGNOSTIC ONLY",job.source,
     ...Object.entries(constants).map(([key,value])=>"const "+key+" = "+JSON.stringify(value)+";"),
@@ -1824,7 +1920,8 @@ export function auditCleanupDiagnosticWrapperSource(source,rootDir=ROOT,buildTag
     "  if(url.pathname==='/__bench/audit-seed'||url.pathname==='/__bench/audit-state'){",
     "   const kind=await readScoreDiagnosticText(req,7);if(!Object.hasOwn(seeds,kind))throw Error('invalid fixture');",
     "   if(url.pathname==='/__bench/audit-state'){const r=await env.DB.prepare(stateSql[kind]).all();if(r.success!==true||!Array.isArray(r.results))throw Error('state read failed');",
-    "    return new Response(scoreDiagnosticWireJson({ok:true,rows:r.results}),{headers:{'content-type':'application/json'}});}",
+    "    const fingerprints=await auditCleanupDiagnosticFingerprints(env.DB);",
+    "    return new Response(scoreDiagnosticWireJson({ok:true,rows:r.results,fingerprints}),{headers:{'content-type':'application/json'}});}",
     "   const spec=seeds[kind];for(const t of spec.clearTables){const r=await env.DB.prepare('DELETE FROM '+JSON.stringify(t)).run();if(r.success!==true)throw Error('seed delete failed');}",
     "   for(let i=0;i<spec.sql.length;i+=40){const chunk=spec.sql.slice(i,i+40);const r=await env.DB.batch(chunk.map(([q,...b])=>env.DB.prepare(q).bind(...b)));if(!Array.isArray(r)||r.length!==chunk.length||r.some(x=>x.success!==true))throw Error('seed batch failed');}",
     "   return Response.json({ok:true});",
@@ -2176,7 +2273,7 @@ async function localTarget(worker, opts) {
       fs.rmSync(mig.workspace,{recursive:true,force:true});
       mig = null;
       if(auditSource!==null)return {auditSeed:async kind=>{await request("/__bench/audit-seed",kind);},
-        auditState:async kind=>(await request("/__bench/audit-state",kind)).rows,
+        auditState:async kind=>request("/__bench/audit-state",kind),
         auditRequest:input=>request("/__bench/audit-diagnostic",scoreDiagnosticWireJson(input)),cleanup};
       return {scoreSeed:async kind=>{await request("/__bench/score-seed",kind);},
         scoreState:async()=> (await request("/__bench/score-state","{}")).rows,

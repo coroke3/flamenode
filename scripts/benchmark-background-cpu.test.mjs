@@ -12,6 +12,7 @@ import {
   captureStrictScoreDiagnostic, replayStrictScoreDiagnostic, scoreDiagnosticJobSource,
   auditCleanupDiagnosticJobSource, captureStrictAuditCleanupDiagnostic, replayStrictAuditCleanupDiagnostic,
   auditCleanupDiagnosticStateSql, assertAuditCleanupDiagnosticState, runAuditCleanupDiagnosticPair, auditCleanupDiagnosticWrapperSource,
+  auditCleanupDiagnosticFingerprints,
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
   WORKERS, JOBS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource, backgroundCampaignReceipt,
@@ -2672,5 +2673,84 @@ test("MIG-0610 T00b2: audit cleanup persisted projection rejects incorrect effec
   for(const patch of [{done:601},{staleSkipped:501},{expiredRows:99},{restorablePending:101},{restorableExpired:501},{expiredRows:599}]){
     const bad=structuredClone(alternative);Object.assign(bad[0],patch);
     assert.throws(()=>assertAuditCleanupDiagnosticState(bad,"limit","capture"),/distribution/);
+  }
+});
+
+
+test("MIG-0610: audit fixture fingerprints detect same-count mutations and reject malformed rows", async()=>{
+  let eventRows=[{id:"bench-event",title:"Bench event"}],outboxRows=[];
+  const db={prepare(sql){return{all:async()=>({success:true,results:sql.includes('FROM "events"')?eventRows:sql.includes('FROM "notification_outbox"')?outboxRows:[]})}}};
+  const first=await auditCleanupDiagnosticFingerprints(db);
+  assert.equal(Object.keys(first).length,7);
+  assert.equal(first.events.count,1);
+  assert.match(first.events.sha256,/^[a-f0-9]{64}$/);
+  eventRows=[{title:"Bench event",id:"bench-event"}];
+  assert.deepEqual(await auditCleanupDiagnosticFingerprints(db),first);
+  for(const rows of [[{id:"different",title:"Bench event"}],[{id:"bench-event",title:"changed"}]]){
+    eventRows=rows;
+    const changed=await auditCleanupDiagnosticFingerprints(db);
+    assert.equal(changed.events.count,first.events.count);
+    assert.notEqual(changed.events.sha256,first.events.sha256);
+  }
+  for(const rows of [
+    [{id:"x",title:"a"},{id:"x",title:"a"}], [{id:"x",title:"a",extra:1}], [{id:"x",title:undefined}],
+    [{id:"x",title:1.5}],[{id:"\u3042",title:"a"}],[{id:"",title:"a"}],new Array(1),
+  ]){
+    eventRows=rows;
+    await assert.rejects(()=>auditCleanupDiagnosticFingerprints(db),/fingerprint/);
+  }
+  eventRows=[{id:"bench-event",title:"Bench event"}];
+  const row=id=>({id,recipient_user_id:"u",type:"dm",payload_json:"{}",status:"sent",created_at:1});
+  for(const ids of [["a","a"],["b","a"]]){
+    outboxRows=ids.map(row);
+    await assert.rejects(()=>auditCleanupDiagnosticFingerprints(db),/identity\/order/);
+  }
+  outboxRows=Array.from({length:40},(_,i)=>({...row("n"+String(i).padStart(2,"0")),payload_json:"x".repeat(70000)}));
+  await assert.rejects(()=>auditCleanupDiagnosticFingerprints(db),/byte budget/);
+  await assert.rejects(()=>auditCleanupDiagnosticFingerprints({prepare(){return{all:async()=>({success:false,results:[]})}}}),/fingerprint query/);
+});
+
+test("MIG-0610: audit cleanup pair requires matching seed and replay fingerprints, closes failed targets",async()=>{
+  const kind="normal",sql=Array.from({length:9},(_,i)=>"query "+i),now=FIXED_TIME;
+  const changes=[1,1,1,1,2,1,2,1],sec=Math.floor(now/1000),cap=500;
+  const params=[[],[sec-14*86400,cap],[sec-30*86400,cap],[sec,cap],
+    [sec,sec-15*60,cap],[sec-30*86400,cap],[sec,cap],[sec,cap],[sec-30*86400,cap]];
+  const result={processed:1,failed:0,d1_changes:10,retry_count:0,external_api_calls:0,quota_stopped:false};
+  const capture={kind,nowMs:now,result,trace:sql.map((query,i)=>({settlement:"serial-v1",
+    request:{op:i?"run":"first",sql:query,binds:params[i].map(v=>["num",v]),args:[]},
+    result:i?{success:true,meta:{changes:changes[i-1]}}:{audit_compact_after_days:30}})),
+    inputs:[{kind:"now",value:now},{kind:"randomUUID",value:"00000000-0000-4000-8000-000000000609"},{kind:"now",value:now}]};
+  const tables={user:null,system_settings:"settingsTotal",events:"eventsTotal",notification_outbox:"outboxTotal",
+    spreadsheet_import_runs:"importsTotal",event_youtube_playlist_sync_runs:"playlistTotal",audit_logs:"auditTotal"};
+  const snapshot=phase=>{
+    const rows=auditProjectionFixture(kind,phase),fingerprints={};
+    for(const [table,key] of Object.entries(tables)){
+      const count=key===null?1:rows[0][key];
+      fingerprints[table]={count,sha256:(phase==="capture"&&key!==null&&count!==auditProjectionFixture(kind,"seed")[0][key]?"b":"a").repeat(64)};
+    }
+    return {ok:true,rows,fingerprints};
+  };
+  for(const fault of [null,"seed","replay","immutable","count","missing","invalidHash","cleanup"]){
+    const closed=[],opened=[];
+    const createTarget=async mode=>{
+      opened.push(mode);let invoked=false;
+      return {auditSeed:async()=>{},auditState:async()=>{
+        const state=snapshot(mode==="capture"&&invoked?"capture":"seed");
+        if(fault==="seed"&&mode==="replay"&&!invoked)state.fingerprints.events.sha256="c".repeat(64);
+        if(fault==="replay"&&mode==="replay"&&invoked)state.fingerprints.audit_logs.sha256="c".repeat(64);
+        if(fault==="immutable"&&mode==="capture"&&invoked)state.fingerprints.events.sha256="c".repeat(64);
+        if(fault==="count")state.fingerprints.events.count++;
+        if(fault==="missing")delete state.fingerprints.events;
+        if(fault==="invalidHash")state.fingerprints.events.sha256="x";
+        return state;
+      },auditRequest:async()=>{invoked=true;return {ok:true,mode,verdict:"NOT_MEASURED",value:mode==="capture"?capture:result};},
+      cleanup:async()=>{closed.push(mode);if(fault==="cleanup")throw Error("cleanup failed");}};
+    };
+    if(fault===null){
+      const receipt=await runAuditCleanupDiagnosticPair({kind,sql,createTarget});
+      assert.equal(receipt.verdict,"NOT_MEASURED");assert.equal(receipt.seedFingerprintsMatch,true);
+      assert.equal(receipt.replayFixtureFingerprintsUnchanged,true);
+    }else await assert.rejects(()=>runAuditCleanupDiagnosticPair({kind,sql,createTarget}),/fingerprint|cleanup failed/);
+    assert.deepEqual(closed,opened);
   }
 });
