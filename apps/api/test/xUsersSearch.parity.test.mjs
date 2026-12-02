@@ -150,6 +150,7 @@ if (runUnderRootTsx(import.meta.url)) {
                   user_role: "user",
                   user_is_banned: banned ? 1 : 0,
                   user_active_x_user_id: null,
+                  user_active_x_id_invalid: 0,
                 };
               },
             };
