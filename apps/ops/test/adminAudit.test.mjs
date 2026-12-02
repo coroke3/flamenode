@@ -876,6 +876,43 @@ test("MIG-0733 U02: audit detail must match the exact requested ID before payloa
 });
 
 
+test("MIG-0733 U02: detail rejects impossible neighbor identity or order before exposing metadata", async () => {
+  const at = detailFixture.row.created_at;
+  const neighbor = (id, created_at = at) => ({ id, created_at });
+  const cases = [
+    [detailFixture, true],
+    [{ ...detailFixture, prev: null, next: null }, true],
+    [{ ...detailFixture, prev: neighbor("aud-0"), next: neighbor("aud-2") }, true],
+    [{ ...detailFixture, prev: neighbor("aud-1", at - 1) }, false],
+    [{ ...detailFixture, next: neighbor("aud-1", at + 1) }, false],
+    [{ ...detailFixture, prev: neighbor("duplicate", at - 1), next: neighbor("duplicate", at + 1) }, false],
+    [{ ...detailFixture, prev: neighbor("aud-0", at + 1) }, false],
+    [{ ...detailFixture, next: neighbor("aud-2", at - 1) }, false],
+    [{ ...detailFixture, prev: neighbor("aud-2") }, false],
+    [{ ...detailFixture, next: neighbor("aud-0") }, false],
+    // Legacy unaddressable IDs retain the existing presentation fallback.
+    [{ ...detailFixture, prev: neighbor("", at - 1), next: neighbor("restore", at + 1) }, true],
+    // Do not infer a SQLite binary comparison from decoded Unicode strings.
+    [{ ...detailFixture, row: { ...detailFixture.row, id: "😀" },
+      prev: neighbor("\uE000"), next: neighbor("日本語") }, true],
+    [{ ...detailFixture, prev: neighbor("日本語"), next: neighbor("aud-2") }, true],
+  ];
+  for (const [fixture, accepted] of cases) {
+    const id = fixture.row.id;
+    let reads = 0;
+    const api = createAdminAuditApi(async (url, init) => {
+      reads++;
+      assert.equal(url, "/api/admin-read/audit/" + encodeURIComponent(id));
+      assert.equal(init.method, "GET");
+      assert.equal(init.cache, "no-store");
+      return new Response(JSON.stringify(fixture), { status: 200 });
+    });
+    assert.deepEqual(await api.detail(id), accepted
+      ? { status: "ok", data: fixture } : { status: "unavailable" });
+    assert.equal(reads, 1);
+  }
+});
+
 test("MIG-0733 U01/U02/U03: unaddressable legacy audit IDs never become detail links or requests", async () => {
   const base = "https://flamenode.test";
   const routes = [

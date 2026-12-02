@@ -169,6 +169,25 @@ export function validAuditListScope(data: AdminAuditListResponse, query: AuditLi
     (until === null || row.created_at <= until));
 }
 
+/** Validate the portion of the producer's (created_at, id) neighbor order
+ * that the decoded client receipt can prove. IDs are ordered by SQLite's
+ * binary collation; do not substitute JavaScript UTF-16 ordering for legacy
+ * non-ASCII or malformed storage. Same-second printable ASCII is lossless.
+ */
+function validAuditDetailScope(data: AdminAuditDetailResponse, id: string): boolean {
+  const { row, prev, next } = data;
+  if (!id || row.id !== id || prev?.id === id || next?.id === id ||
+      (prev && next && prev.id === next.id)) return false;
+  if ((prev && prev.created_at > row.created_at) ||
+      (next && next.created_at < row.created_at)) return false;
+  const printableAscii = (value: string) => !/[^ -~]/.test(value);
+  if (printableAscii(id)) {
+    if (prev && prev.created_at === row.created_at && printableAscii(prev.id) && prev.id >= id) return false;
+    if (next && next.created_at === row.created_at && printableAscii(next.id) && next.id <= id) return false;
+  }
+  return true;
+}
+
 export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(input, init)): AuditAuditApi {
   // Audit reads must never accept a followed redirect as a schema-shaped payload.
   // Keep this local to the audit API; shared getJson semantics for other Ops routes remain unchanged.
@@ -186,7 +205,7 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       if (result.status !== "ok") return result;
       // The detail query selects a single exact audit ID. Never associate another
       // row's metadata or restore eligibility with the requested payload.
-      return id && result.data.row.id === id ? result : { status: "unavailable" };
+      return validAuditDetailScope(result.data, id) ? result : { status: "unavailable" };
     },
     runs(signal) {
       return getValidated(readFetch,"/api/admin-read/audit/restore",AdminAuditRestoreResponseSchema,signal);
