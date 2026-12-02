@@ -140,6 +140,12 @@ export function decodeGeneralCustomQuestionPolicyForEvents(
       grouped.set(eventId, rows);
       order.push(eventId);
     }
+    // Preserve the previous JSON round-trip's canonical zero for numeric
+    // fields, without converting nonfinite numbers to null. The latter
+    // must fail the strict tuple validator (including nullable max_length).
+    for (const index of [5, 7, 8, 10]) {
+      if (Object.is(tuple[index], -0)) tuple[index] = 0;
+    }
     rows.push(tuple);
     if (rows.length > MAX_VIDEO_CUSTOM_QUESTIONS_READ) {
       throw new Error("video_custom_question_projection_limit_or_shape_invalid");

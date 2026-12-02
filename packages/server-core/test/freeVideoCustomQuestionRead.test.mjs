@@ -149,6 +149,18 @@ test("MIG-0651 SA-088: multi-event question receipts enforce global primary-key 
   assert.deepEqual(decode([]), []);
   assert.deepEqual(decode([], []), []);
   assert.deepEqual(decode([b]), [expected[2]]);
+  // SQLite emits canonical integer zero. Preserve the prior multi-event
+  // round-trip behavior for a raw negative-zero receipt, but never allow
+  // JSON.parse overflow to be silently serialized as nullable max_length.
+  const rawZero = '[[\"q-zero\",\"ev-a\",\"key\",\"label\",\"text\",-0,null,-0,-0,\"review\",-0]]';
+  const zero = decodeGeneralCustomQuestionPolicyForEvents(rawZero, ["ev-a"])[0];
+  assert.deepEqual([zero.source.required, zero.max_length, zero.source.max_length,
+    zero.source.sort_order, zero.source.updated_at], [0, 0, 0, 0, 0]);
+  for (const overflow of ["1e400", "-1e400"]) {
+    const raw = rawZero.replace("null,-0,-0", `null,${overflow},-0`);
+    assert.throws(() => decodeGeneralCustomQuestionPolicyForEvents(raw, ["ev-a"]),
+      /video_custom_question_projection_invalid/);
+  }
   for (const bad of [
     [a, tuple("q-a", "ev-b")],
     [a, b, tuple("q-b", "ev-a")],
