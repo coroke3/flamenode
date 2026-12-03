@@ -1541,7 +1541,8 @@ adminOpsRoutes.get("/top", async (c) => {
 
 // ---- /ops/cost-guard (cost-guard/page.tsx) ----
 // D1: session + system_settings row + the 20 newest system_settings UPDATE audit rows = 3 statements.
-// CURRENT swallows a failure of either read (console.error) and renders the defaults (mode normal, no history).
+// CURRENT keeps successfully loaded settings if the history read fails;
+// only a failed/missing settings read leaves the default mode.
 adminOpsRoutes.get("/cost-guard", async (c) => {
   let body: AdminCostGuardResponse = {
     mode: "normal",
@@ -1592,6 +1593,10 @@ adminOpsRoutes.get("/cost-guard", async (c) => {
     if (headerBytes > MAX_OPS_HTTP_BYTES) {
       return c.json({ error: "unavailable" }, 503);
     }
+    // CURRENT assigns the settings before awaiting history. Preserve the
+    // admitted mode/exception window on any history-read failure instead of
+    // falsely reporting normal operation while the system is restricted.
+    body = found;
     const { results } = await c.env.DB.prepare(
       "SELECT id, created_at, actor_user_id, target_id, before_json, after_json FROM audit_logs " +
         "WHERE table_name = 'system_settings' AND operation = 'UPDATE' ORDER BY created_at DESC LIMIT ?",

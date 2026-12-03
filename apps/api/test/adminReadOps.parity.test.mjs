@@ -6518,6 +6518,67 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.doesNotMatch(r.text, /secret-internal/);
   });
 
+  test("MIG-0626 CostGuard: history-only failure retains CURRENT settings and never falsely reports normal", async () => {
+    const endpoint = "/api/admin-read/ops/cost-guard";
+    sqlite.exec("SAVEPOINT mig0626_cost_guard_history_failure");
+    try {
+      sqlite.exec("DELETE FROM audit_logs WHERE table_name='system_settings' AND operation='UPDATE'");
+      ins("audit_logs", {
+        id:"cg-history-fault",table_name:"system_settings",target_id:"default",
+        operation:"UPDATE",actor_user_id:"u_carol",created_at:T0+9000,
+        before_json:"{}",after_json:"{}",
+      });
+      const update = sqlite.prepare(
+        "UPDATE system_settings SET operation_mode=?, cost_guard_reason=?, cost_guard_updated_at=?, " +
+        "cost_guard_exception_until=?, cost_guard_exception_features_json=?, disabled_features_json=? WHERE id='default'"
+      );
+      for (const mode of ["normal","economy","read_only","static_only","maintenance","legacy-unknown"]) {
+        update.run(mode,"保護モード",T0+5,T0+900,'["video_submit"]','["edit_video"]');
+        const baseline = await refCostGuard();
+        assert.equal(baseline.history.length,1);
+        for (const stage of ["prepare","bind","all"]) {
+          const d1 = createD1(sqlite);
+          const prepare = d1.prepare;
+          let attempts = 0;
+          let settingsReads = 0;
+          d1.prepare = (sql) => {
+            if (/FROM system_settings/.test(sql)) settingsReads++;
+            if (!/FROM audit_logs/.test(sql)) return prepare(sql);
+            attempts++;
+            if (stage === "prepare") throw Error("private-cost-guard-history");
+            const stmt = prepare(sql);
+            const bind = stmt.bind;
+            stmt.bind = (...args) => {
+              if (stage === "bind") throw Error("private-cost-guard-history");
+              const bound = bind(...args);
+              const all = bound.all;
+              bound.all = async (...allArgs) => {
+                await all(...allArgs);
+                throw Error("private-cost-guard-history");
+              };
+              return bound;
+            };
+            return stmt;
+          };
+          const r = await call(endpoint,ADMIN,{d1});
+          assert.equal(attempts,1,mode+" "+stage);
+          assert.equal(settingsReads,1);
+          assert.equal(r.status,200);
+          assert.equal(r.headers.get("cache-control"),"private, no-store");
+          assert.deepEqual(r.body,{...baseline,history:[]},mode+" "+stage);
+          assert.doesNotMatch(r.text,/private-cost-guard-history/);
+          assert.ok(r.stats.statements<=3);
+          assert.equal(r.stats.writes,0);
+          assert.ok(Buffer.byteLength(r.text)<=64*1024);
+        }
+        const healthy = await get("/ops/cost-guard");
+        assert.deepEqual(healthy.body,baseline);
+      }
+    } finally {
+      sqlite.exec("ROLLBACK TO mig0626_cost_guard_history_failure; RELEASE mig0626_cost_guard_history_failure");
+    }
+  });
+
   test("T02 youtube sync equals CURRENT for every filter (left join, stale/missing, visibility groups, hasMore)", async () => {
     for (const sp of [
       {}, { sync_status: "failed" }, { sync_status: "pending" }, { sync_status: "bogus" }, { privacy: "private" }, { availability: "unavailable" },
