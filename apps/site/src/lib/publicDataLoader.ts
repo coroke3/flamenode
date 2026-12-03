@@ -295,8 +295,25 @@ async function readVerifiedPayload(
     return reject(metrics, "GENERATION_MISMATCH", "Snapshot generation, schema or key mismatch");
   }
   if (envelope.visibility !== "public") return reject(metrics, "NOT_PUBLIC", "Snapshot marked nonpublic");
-  if (!HEX_256.test(envelope.sha256)) return reject(metrics, "INVALID_HASH", "Snapshot digest missing");
-  const actualHash = createHash("sha256").update(JSON.stringify(envelope.payload)).digest("hex");
+  if (typeof envelope.sha256 !== "string" || !HEX_256.test(envelope.sha256)) {
+    return reject(metrics, "INVALID_HASH", "Snapshot digest missing");
+  }
+  if (!Object.hasOwn(envelope, "payload")) {
+    return reject(metrics, "INVALID_ENVELOPE", "Snapshot payload missing");
+  }
+  let actualHash: string;
+  try {
+    // JSON.parse admits overflowed numeric literals, but JSON.stringify
+    // silently serializes Infinity as null. The producer cannot emit that
+    // representation. Reject it instead of verifying a different payload.
+    const serialized = JSON.stringify(envelope.payload, (_key, value) => {
+      if (typeof value === "number" && !Number.isFinite(value)) throw new Error("nonfinite snapshot number");
+      return value;
+    });
+    actualHash = createHash("sha256").update(serialized).digest("hex");
+  } catch {
+    return reject(metrics, "INVALID_PAYLOAD", "Snapshot payload cannot be hashed safely");
+  }
   if (actualHash !== envelope.sha256) return reject(metrics, "HASH_MISMATCH", "Snapshot digest mismatch");
   return envelope.payload;
 }

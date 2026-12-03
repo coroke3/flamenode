@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import {
- loadPublicBuildSnapshot, newSnapshotBuildMetrics, SnapshotBuildError
+ loadPublicBuildSnapshot, newSnapshotBuildMetrics, SnapshotBuildError, loadListingPayload, LIST_FIRST_PAGE_KEY
 } from "../apps/site/src/lib/publicDataLoader.ts";
 
 const key="snapshot/video/public_demo.json";
@@ -154,4 +154,45 @@ test("F-06: unsafe or non-CURRENT ids are still rejected",async()=>{
  for(const creatorXUserId of ["a".repeat(129),"../admin","a/b","a.b",""]){
   assert.equal((await loadAs({kind:"video",id:"v1",title:"V",creatorXUserId})).creatorXUserId,undefined,creatorXUserId);
  }
+});
+
+test("MIG-0627: snapshot digest rejects nonfinite JSON numbers and unhashable receipts", async()=>{
+  const k=LIST_FIRST_PAGE_KEY;
+  const wrap=(payloadText,hash=sha256(JSON.parse(payloadText)))=>Buffer.from(
+    JSON.stringify({schemaVersion:1,generation,key:k,visibility:"public",sha256:hash}).slice(0,-1)+
+    ',"payload":'+payloadText+'}');
+  const check=async(bytes,code,expected)=>{
+    const metrics=newSnapshotBuildMetrics();
+    let reads=0;
+    const read=()=>loadListingPayload({read:async(key)=>{
+      reads++;assert.equal(key,k);return bytes;
+    }},k,{generation,manifest:{schemaVersion:1,generation,allowedKeys:[k],blockedKeys:[]},metrics});
+    if(code)await assert.rejects(read,e=>e instanceof SnapshotBuildError&&e.code===code);
+    else assert.deepEqual(await read(),expected);
+    assert.equal(reads,1);
+    assert.equal(metrics.reads,1);
+    assert.equal(metrics.bytes,bytes.byteLength);
+    assert.equal(metrics.accepted,code?0:1);
+    assert.equal(metrics.rejected,code?1:0);
+  };
+  for(const raw of ["1e309","-1e309","[1e309]",'{"items":[{"score":-1e309}]}',
+    '{"nested":{"score":1e400}}']){
+    // The hash was computed from the lossy reserialization. Old admission
+    // accepts the overflowed value while the digest covers null instead.
+    await check(wrap(raw),"INVALID_PAYLOAD");
+  }
+  for(const raw of ["null","0","-0","1e308","-1e308",'{"items":[{"score":1.25,"label":"日本語"}],"extra":null}']){
+    await check(wrap(raw),null,JSON.parse(raw));
+  }
+  const validHash=sha256(null);
+  for(const hash of [null,[],[validHash],{},validHash.toUpperCase(),"not-a-hash"]){
+    await check(wrap("null",hash),"INVALID_HASH");
+  }
+  const missing=Buffer.from(JSON.stringify({schemaVersion:1,generation,key:k,visibility:"public",sha256:validHash}));
+  await check(missing,"INVALID_ENVELOPE");
+  // The receipt fits the byte budget, but cannot be safely serialized by
+  // the JS engine. Preserve the typed fail-closed result and metrics.
+  await check(wrap("[".repeat(20000)+"0"+"]".repeat(20000),validHash),"INVALID_PAYLOAD");
+  await check(wrap("null","0".repeat(64)),"HASH_MISMATCH");
+  await check(wrap('{"items":[]}',"0".repeat(64)),"HASH_MISMATCH");
 });
