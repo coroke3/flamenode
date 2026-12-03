@@ -388,20 +388,27 @@ export async function GET(
   }
   let body: string | null = null;
   if (snapshot) {
-    const payload = buildEventExportPayloadForFormat(
-      snapshot,
-      format,
-      generatedAt,
-      updateMode,
-    );
+    // A fresh public representation is required before any cache access.
+    // Projection and serialization can fail as well as the forbidden-key fence.
     try {
-      assertNoForbiddenKeys(payload);
-    } catch (error) {
-      console.error("[event-export-api] public payload boundary failed", {
-        eventId,
+      const payload = buildEventExportPayloadForFormat(
+        snapshot,
         format,
-        error: safeEventExportErrorSummary(error),
-      });
+        generatedAt,
+        updateMode,
+      );
+      assertNoForbiddenKeys(payload);
+      body = JSON.stringify(payload);
+    } catch (error) {
+      try {
+        console.error("[event-export-api] public payload boundary failed", {
+          eventId,
+          format,
+          error: safeEventExportErrorSummary(error),
+        });
+      } catch {
+        // Diagnostic failure must not replace the fail-closed response.
+      }
       return publicJsonResponse(
         req,
         { error: "public_payload_unavailable" },
@@ -409,7 +416,6 @@ export async function GET(
         503,
       );
     }
-    body = JSON.stringify(payload);
   }
 
   if (body === null) {

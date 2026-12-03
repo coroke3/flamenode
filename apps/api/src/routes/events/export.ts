@@ -174,10 +174,16 @@ eventExportRoutes.get("/:id", async (c) => {
     return publicJsonResponse(req, { error: "database_unavailable" }, "no-store", 503);
   }
   if (!snapshot) return notFound(req);
-  const payload = buildEventExportPayloadForFormat(snapshot, format, generatedAt, updateMode);
-  try { assertNoForbiddenKeys(payload); }
-  catch { return publicJsonResponse(req, { error: "public_payload_unavailable" }, "no-store", 503); }
-  const body = JSON.stringify(payload);
+  // Projection, leak validation and serialization form one fail-closed
+  // boundary. None may fall through to an older cached representation.
+  let body: string;
+  try {
+    const payload = buildEventExportPayloadForFormat(snapshot, format, generatedAt, updateMode);
+    assertNoForbiddenKeys(payload);
+    body = JSON.stringify(payload);
+  } catch {
+    return publicJsonResponse(req, { error: "public_payload_unavailable" }, "no-store", 503);
+  }
   if (usePayloadCache) {
     const cached = await readCachedPayload(key, eventId, format, refreshMinutes * 60, host);
     if (cached !== null) {

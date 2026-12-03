@@ -726,8 +726,77 @@ if (runUnderRootTsx(import.meta.url)) {
     // 503 gate is defense in depth with no reachable data path; guard that it stays fail-closed.
     const { readFileSync } = await import("node:fs");
     const src = readFileSync(new URL("../src/routes/events/export.ts", import.meta.url), "utf8");
-    assert.match(src, /try \{ assertNoForbiddenKeys\(payload\); \}\s*catch \{ return publicJsonResponse\(req, \{ error: "public_payload_unavailable" \}, "no-store", 503\); \}/);
+    assert.match(src, /try \{\s*const payload = buildEventExportPayloadForFormat\(snapshot, format, generatedAt, updateMode\);\s*assertNoForbiddenKeys\(payload\);\s*body = JSON\.stringify\(payload\);\s*\} catch \{\s*return publicJsonResponse\(req, \{ error: "public_payload_unavailable" \}, "no-store", 503\);\s*\}/);
   });
+  test("SEC-575: fresh export serialization failures never reuse a scheduled or realtime cache", async () => {
+    const originalStringify = JSON.stringify;
+    const originalMatch = edgeCache.match;
+    const originalPut = edgeCache.put;
+    const originalDelete = edgeCache.delete;
+    const originalError = console.error;
+    try {
+      for (const [runtime, request] of [["CURRENT", current], ["Hono", hono]]) {
+        for (const format of ["v5", "legacy"]) {
+          for (const update of ["scheduled", "realtime"]) {
+            reset();
+            const path = `export-event?format=${format}&update=${update}`;
+            const primed = await request(path);
+            assert.equal(primed.status, 200, runtime + " " + format + " " + update);
+            assert.match(await primed.text(), /public-video/);
+            await Promise.all(globalThis.__eventExport.pending.splice(0));
+            if (update === "scheduled") {
+              assert.equal((await request(path)).headers.get("X-FlameNode-Cache"), "HIT");
+            } else {
+              const cacheGet = runtime === "CURRENT" ? currentMicroCacheGet : honoMicroCacheGet;
+              assert.match(cacheGet(`export:export-event:${format}:1700000100`), /public-video/);
+            }
+            let failures = 0, cacheCalls = 0;
+            JSON.stringify = function(value, ...args) {
+              const exportDto = format === "v5"
+                ? value?.schema_version === 5 && value?.format === "flamenode-event-export"
+                : Array.isArray(value) && value.some(row => row?.id === "public-video" && row?.eventid === "export-event");
+              if (exportDto) { failures++; throw new Error("private-export-fault-575"); }
+              return originalStringify.call(this, value, ...args);
+            };
+            edgeCache.match = async (...args) => { cacheCalls++; return originalMatch.apply(edgeCache, args); };
+            edgeCache.put = async (...args) => { cacheCalls++; return originalPut.apply(edgeCache, args); };
+            edgeCache.delete = async (...args) => { cacheCalls++; return originalDelete.apply(edgeCache, args); };
+            // Even a failing diagnostic sink must leave the public 503 intact.
+            console.error = () => { throw new Error("diagnostic-unavailable"); };
+            let denied;
+            try { denied = await request(path); }
+            finally {
+              JSON.stringify = originalStringify;
+              console.error = originalError;
+              edgeCache.match = originalMatch;
+              edgeCache.put = originalPut;
+              edgeCache.delete = originalDelete;
+            }
+            assert.equal(failures, 1, "fault must occur only at fresh export serialization");
+            assert.equal(denied.status, 503);
+            assert.equal(denied.headers.get("Cache-Control"), "no-store");
+            assert.equal(denied.headers.get("X-FlameNode-Cache"), null);
+            assert.equal(await denied.text(), '{"error":"public_payload_unavailable"}');
+            assert.equal(cacheCalls, 0, "no Cache API operation after a fresh projection failure");
+            assert.equal(globalThis.__eventExport.pending.length, 0);
+            assert.equal(d1.stats.writes, 0);
+            const recovered = await request(path);
+            assert.equal(recovered.status, 200);
+            assert.equal(recovered.headers.get("X-FlameNode-Cache"), update === "scheduled" ? "HIT" : "BYPASS");
+            assert.match(await recovered.text(), /public-video/);
+          }
+        }
+      }
+    } finally {
+      JSON.stringify = originalStringify;
+      console.error = originalError;
+      edgeCache.match = originalMatch;
+      edgeCache.put = originalPut;
+      edgeCache.delete = originalDelete;
+      reset();
+    }
+  });
+
   test("T08: matching cache metadata never bypasses private DTO validation in CURRENT/Hono (v5/legacy)", async () => {
     for (const [format, body, schemaVersion] of [
       ["v5", '{"schema_version":5,"auth_user_id":"secret"}', 5],
