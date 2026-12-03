@@ -132,6 +132,7 @@ describe("readPublicData", () => {
     assert.strictEqual(data.items[0].id, "ev-01");
     assert.strictEqual(data.items[0].title, "Festival 2026");
     assert.deepStrictEqual(data.items[0].public_operator_names, ["Organizer Alice"]);
+    assert.equal(Object.hasOwn(data.items[0], "__snapshot_total"), false, "internal count receipt must not leak into the public DTO");
 
     assert.strictEqual(data.group_sections.length, 1);
     assert.strictEqual(data.group_sections[0].id, "grp-01");
@@ -223,6 +224,202 @@ describe("readPublicData", () => {
     assert.strictEqual(okData.items.length, 3);
   });
 
+  it("SEC-558: generic enrichment rejects malformed receipts before consuming rows", async () => {
+    const group = { id: "g1", slug: "g1", name: "Group 1", sort_order: 1 };
+    const event = { id: "ev-1", title: "Event 1", group_id: "g1", start_time: 10 };
+    const staff = { event_id: "ev-1", display_name: "Operator" };
+    const defaults = { group: [group], junction: [event], staff: [staff] };
+    const limits = { group: 50, junction: 20, staff: 20 };
+    function adapter(target, receipt) {
+      const calls = [];
+      const db = {
+        prepare(sql) {
+          const family = sql.includes("ranked_public_staff") ? "staff"
+            : sql.includes("ranked_group_events") ? "junction"
+            : sql.includes("FROM event_groups") ? "group" : "unexpected";
+          assert.notEqual(family, "unexpected");
+          calls.push(family);
+          const statement = {
+            bind() { return statement; },
+            async all() { return family === target ? receipt : { results: defaults[family] }; },
+          };
+          return statement;
+        },
+      };
+      return { db, calls };
+    }
+    for (const family of ["group", "junction", "staff"]) {
+      const first = defaults[family][0];
+      const inherited = [];
+      Object.setPrototypeOf(inherited, Object.assign(Object.create(Array.prototype), { 0: first }));
+      inherited.length = 1;
+      const sparse = [first];
+      sparse.length = 2;
+      const malformed = [undefined, null, {}, { results: null }, { results: {} },
+        { results: { length: 0 } }, { results: "" }, { results: [null] },
+        { results: [undefined] }, { results: [7] }, { results: [[]] },
+        { results: new Array(1) }, { results: sparse }, { results: inherited },
+        { results: Array.from({ length: limits[family] + 1 }, () => first) }];
+      const read = (db) => family === "staff"
+        ? MIGRATED.attachPublicOperatorNames(db, [event])
+        : MIGRATED.readEventGroupSections(db);
+      const expected = family === "junction" ? ["group", "junction"] : [family];
+      for (const receipt of malformed) {
+        const { db, calls } = adapter(family, receipt);
+        await assert.rejects(read(db), new RegExp(`Events index invalid ${family} row receipt`));
+        assert.deepEqual(calls, expected, "do not consume or enrich malformed rows");
+      }
+      const { db, calls } = adapter(family, { results: [] });
+      const empty = await read(db);
+      assert.deepEqual(calls, expected);
+      if (family === "group") assert.deepEqual(empty, []);
+      if (family === "junction") assert.deepEqual(empty[0].events, []);
+      if (family === "staff") assert.deepEqual(empty[0].public_operator_names, []);
+      const control = adapter(family, { results: defaults[family] });
+      const valid = await read(control.db);
+      assert.deepEqual(control.calls, family === "staff" ? ["staff"] : ["group", "junction", "staff"]);
+      if (family === "staff") assert.deepEqual(valid[0].public_operator_names, ["Operator"]);
+      else assert.deepEqual(valid[0].events[0].public_operator_names, ["Operator"]);
+    }
+  });
+
+  it("T03: generic adapter rejects malformed count/list receipts without treating them as empty", async () => {
+    function adapter(countReceipt, listReceipt) {
+      const calls = [];
+      const db = {
+        prepare(sql) {
+          const kind = sql.includes("COUNT(*) AS total") ? "count"
+            : sql.includes("ORDER BY start_time DESC") ? "index"
+            : sql.includes("FROM event_groups") ? "group"
+            : sql.includes("WITH ranked_public_staff") ? "staff"
+            : "unexpected";
+          assert.notEqual(kind, "unexpected");
+          calls.push(kind);
+          const statement = {
+            bind(...params) {
+              if (kind === "index") assert.deepEqual(params, [3, 2]);
+              return statement;
+            },
+            async all() {
+              if (kind === "count") return countReceipt;
+              if (kind === "index") return listReceipt;
+              return { results: [] };
+            },
+          };
+          return statement;
+        },
+      };
+      return { db, calls };
+    }
+    const malformedCounts = [
+      undefined, null, {}, { results: null }, { results: {} }, { results: [] },
+      { results: [null] }, { results: [[]] }, { results: [{}] },
+      { results: [{ total: null }] }, { results: [{ total: "0" }] },
+      { results: [{ total: false }] }, { results: [{ total: -1 }] },
+      { results: [{ total: 0.5 }] }, { results: [{ total: Infinity }] },
+      { results: [{ total: NaN }] }, { results: [{ total: Number.MAX_SAFE_INTEGER + 1 }] },
+      { results: [{ total: 0 }, { total: 1 }] }, { results: [Object.create({ total: 0 })] },
+      { results: new Array(1) },
+      (() => {
+        const rows = [];
+        Object.setPrototypeOf(rows, Object.assign(Object.create(Array.prototype), { 0: { total: 0 } }));
+        rows.length = 1;
+        return { results: rows };
+      })(),
+    ];
+    for (const countReceipt of malformedCounts) {
+      const { db, calls } = adapter(countReceipt, { results: [] });
+      await assert.rejects(buildEventsIndexData(db, { rowLimit: 2 }), /Events index invalid count receipt/);
+      assert.deepEqual(calls, ["count"], "reject before index or group read");
+    }
+
+    const row = (total, id = "ev-1") => ({ id, title: id, __snapshot_total: total });
+    const sparse = [row(2)];
+    sparse.length = 2;
+    const inheritedList = [];
+    Object.setPrototypeOf(inheritedList, Object.assign(Object.create(Array.prototype), { 0: row(1) }));
+    inheritedList.length = 1;
+    for (const [total, listReceipt] of [
+      [0, undefined], [0, null], [0, {}], [0, { results: null }],
+      [0, { results: { length: 0 } }], [0, { results: "" }],
+      [2, { results: sparse }],
+      [1, { results: inheritedList }], [1, { results: [row(1), row(1), row(1)] }],
+    ]) {
+      const { db, calls } = adapter({ results: [{ total }] }, listReceipt);
+      await assert.rejects(buildEventsIndexData(db, { rowLimit: 2 }),
+        /Events index (?:changed while reading|row count exceeds limit)/);
+      assert.deepEqual(calls, ["count", "index", "group"], "do not enrich invalid index rows");
+    }
+    for (const [total, rows] of [[0, []], [1, [row(1)]], [2, [row(2), row(2, "ev-2")]]]) {
+      const { db, calls } = adapter({ results: [{ total }] }, { results: rows });
+      const actual = await buildEventsIndexData(db, { rowLimit: 2, generatedAt: 1 });
+      assert.deepEqual(actual, {
+        generated_at: 1,
+        items: rows.map(({ __snapshot_total, ...item }) => ({ ...item, public_operator_names: [] })),
+        group_sections: [],
+      });
+      assert.deepEqual(calls, total ? ["count", "index", "group", "staff"] : ["count", "index", "group"]);
+    }
+  });
+
+  it("T03: rejects count/list drift between the preflight and bounded index read", async () => {
+    const scenarios = [
+      {
+        name: "growth beyond the row limit",
+        initialCount: 1,
+        rowLimit: 1,
+        mutate(db) {
+          db.prepare("INSERT INTO events (id, title, start_time, end_time, visibility_status) VALUES (?, ?, ?, ?, 'public')")
+            .run("ev-added", "Added", 1710000002, 1710086402);
+        },
+      },
+      {
+        name: "deletion after the preflight count",
+        initialCount: 2,
+        rowLimit: 2,
+        mutate(db) { db.prepare("DELETE FROM events WHERE id = ?").run("ev-2"); },
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const rawDb = new DatabaseSync(":memory:");
+      initTestSchema(rawDb);
+      const insert = rawDb.prepare("INSERT INTO events (id, title, start_time, end_time, visibility_status) VALUES (?, ?, ?, ?, 'public')");
+      for (let i = 1; i <= scenario.initialCount; i += 1) {
+        insert.run(`ev-${i}`, `Event ${i}`, 1710000000 + i, 1710086400 + i);
+      }
+      let mutated = false;
+      const d1 = {
+        prepare(sql) {
+          const statement = rawDb.prepare(sql);
+          return {
+            bind(...params) {
+              return {
+                async all() {
+                  if (!mutated && sql.includes("ORDER BY start_time DESC")) {
+                    mutated = true;
+                    scenario.mutate(rawDb);
+                  }
+                  return { results: statement.all(...params) };
+                },
+              };
+            },
+            async all() { return { results: statement.all() }; },
+          };
+        },
+      };
+      try {
+        await assert.rejects(
+          buildEventsIndexData(d1, { rowLimit: scenario.rowLimit }),
+          /Events index (?:row count exceeds limit|changed while reading)/,
+          scenario.name,
+        );
+        assert.equal(mutated, true, scenario.name + ": mutation occurred after preflight");
+      } finally {
+        rawDb.close();
+      }
+    }
+  });
   it("T01 parity: index ordering agrees with CURRENT SQL when event start times tie", async () => {
     const rawDb = new DatabaseSync(":memory:");
     initTestSchema(rawDb);
@@ -312,7 +509,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import * as CURRENT from "../../../workers/json-generator/rebuild.ts";
 import * as MIGRATED from "./readPublicData.ts";
 
@@ -567,7 +764,7 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     try {
       seedParityFixture(sqlite);
       const calls = [];
-      const { db, statements } = MIGRATED.openD1HttpReader({ accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN, fetchFn: fakeD1Api(sqlite, calls) });
+      const { db, statements } = MIGRATED.openD1HttpReader({ accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN, fixedEventsIndex: true, fetchFn: fakeD1Api(sqlite, calls) });
       const viaApi = await buildEventsIndexData(db, { generatedAt: 7 });
       const viaSqlite = await buildEventsIndexData(sqliteD1(sqlite), { generatedAt: 7 });
       assert.equal(deterministicStringify(viaApi), deterministicStringify(viaSqlite));
@@ -580,6 +777,327 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
       }
     } finally {
       sqlite.close();
+    }
+  });
+
+  it("SEC-558: D1 transport refuses redirects without spending another statement", async () => {
+    // Use the independently catalogued group query in both reader modes.
+    const sql = `SELECT id, slug, name, description, group_type, icon_url, accent_color, sort_order
+       FROM event_groups
+       WHERE visibility_status = 'public'
+       ORDER BY sort_order ASC, name ASC
+       LIMIT ?`;
+    for (const fixedEventsIndex of [false, true]) {
+      for (const rejectFetch of [false, true]) {
+        const calls = [];
+        const reader = MIGRATED.openD1HttpReader({
+          accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN,
+          fixedEventsIndex, maxStatements: 1,
+          fetchFn: async (url, init) => {
+            calls.push({ url, init });
+            if (rejectFetch) throw new Error(`redirect refused: ${TOKEN}`);
+            return new Response(JSON.stringify({ success: true, result: [{ success: true, results: [] }] }));
+          },
+        });
+        const read = () => reader.db.prepare(sql).bind(50).all();
+        if (rejectFetch) {
+          await assert.rejects(read(), (error) => error.message === "D1 API request failed (network or timeout)");
+        } else {
+          assert.deepEqual(await read(), { results: [] });
+        }
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].url, `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/d1/database/${DATABASE}/query`);
+        assert.equal(calls[0].init.method, "POST");
+        assert.equal(calls[0].init.redirect, "error");
+        assert.equal(calls[0].init.headers.Authorization, `Bearer ${TOKEN}`);
+        assert.deepEqual(JSON.parse(calls[0].init.body), { sql, params: [50] });
+        assert.ok(calls[0].init.signal instanceof AbortSignal);
+        assert.equal(reader.statements(), 1);
+        await assert.rejects(read(), /exceeded 1 statements/);
+        assert.equal(calls.length, 1);
+        assert.equal(reader.statements(), 1);
+      }
+    }
+  });
+
+  it("SEC-558: D1 requires a complete direct 200 without awaiting terminal cancellation", async () => {
+    const sql = `SELECT id, slug, name, description, group_type, icon_url, accent_color, sort_order
+       FROM event_groups
+       WHERE visibility_status = 'public'
+       ORDER BY sort_order ASC, name ASC
+       LIMIT ?`;
+    const envelope = JSON.stringify({ success: true, result: [{ success: true, results: [] }] });
+    const payload = new TextEncoder().encode(envelope);
+    const pending = Symbol("pending");
+    const cases = [
+      [200, {"content-range": "bytes 0-9/100"}, false],
+      [200, {"content-range": ""}, false],
+      [201, {}, false], [202, {}, false], [203, {}, false],
+      [206, {}, false], [206, {"content-range": "bytes 0-9/100"}, false],
+      [207, {}, false], [208, {}, false], [226, {}, false],
+      [200, {}, true], [404, {}, true], [204, {}, false], [205, {}, false],
+    ];
+    for (const fixedEventsIndex of [false, true]) {
+      for (const [status, headers, redirected] of cases) {
+        for (const rejectCancel of [false, true]) {
+          let settle, cancels = 0, calls = 0, pulls = 0;
+          const cancellation = new Promise((resolve, reject) => { settle = rejectCancel ? reject : resolve; });
+          const noBody = status === 204 || status === 205;
+          let streamController;
+          const body = noBody ? null : new ReadableStream({
+            start(controller) { streamController = controller; controller.enqueue(payload); },
+            pull() { pulls++; },
+            cancel() { cancels++; return cancellation; },
+          }, {highWaterMark: 0});
+          const response = new Response(body, {status, headers});
+          if (redirected) Object.defineProperty(response, "redirected", {value: true});
+          const reader = MIGRATED.openD1HttpReader({
+            accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN,
+            fixedEventsIndex, maxStatements: 1,
+            fetchFn: async (_url, init) => {
+              calls++;
+              assert.equal(init.redirect, "error");
+              assert.deepEqual(JSON.parse(init.body), {sql, params: [50]});
+              return response;
+            },
+          });
+          const read = () => reader.db.prepare(sql).bind(50).all();
+          const result = read().then(value => ({value}), failure => ({error: failure.message}));
+          try {
+            const observed = await Promise.race([result, new Promise(resolve => setImmediate(() => resolve(pending)))]);
+            assert.deepEqual(observed, {error: `D1 API query failed (status=${status}, incomplete or redirected response)`});
+            assert.equal(cancels, noBody ? 0 : 1);
+            assert.equal(pulls, 0, "rejected receipts must not request body chunks");
+            assert.equal(body?.locked ?? false, false);
+            assert.equal(reader.statements(), 1);
+            assert.equal(calls, 1);
+            await assert.rejects(read(), /exceeded 1 statements/);
+            assert.equal(calls, 1);
+          } finally {
+            settle(rejectCancel ? new Error("cancel rejected") : undefined);
+            // Consume late cancellation rejection even in a negative control.
+            await cancellation.catch(() => undefined);
+            try { streamController?.close(); } catch { /* Already cancelled or closed. */ }
+            await result;
+          }
+        }
+      }
+      // Preserve valid empty direct reads and normal sanitized non-2xx errors.
+      for (const [status, body, expected] of [
+        [200, envelope, {results: []}],
+        [401, JSON.stringify({success: false, errors: [{code: 10001, message: TOKEN}]}),
+          "D1 API query failed (status=401, codes=10001)"],
+        [503, JSON.stringify({success: false, errors: [null, {}, {code: 7, message: TOKEN}]}),
+          "D1 API query failed (status=503, codes=7)"],
+      ]) {
+        const reader = MIGRATED.openD1HttpReader({
+          accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN, fixedEventsIndex,
+          fetchFn: async () => new Response(body, {status}),
+        });
+        const actual = await reader.db.prepare(sql).bind(50).all().catch(error => error.message);
+        assert.deepEqual(actual, expected);
+        assert.equal(reader.statements(), 1);
+      }
+    }
+  });
+
+  it("SEC-558: D1 JSON body admission counts decoded stream bytes and cancels overflow", async () => {
+    assert.equal(MIGRATED.MAX_D1_HTTP_RESPONSE_BYTES, 50_000_000);
+    const encoder = new TextEncoder();
+    const payload = encoder.encode("\uFEFF{\"ok\":true}");
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(payload.slice(0, 2));
+        controller.enqueue(payload.slice(2, 5));
+        controller.enqueue(payload.slice(5));
+        controller.close();
+      },
+    });
+    const response = new Response(body, { headers: { "content-length": "1" } });
+    assert.deepEqual(
+      await MIGRATED.readD1HttpJsonResponse(response, payload.byteLength),
+      { ok: true },
+      "the exact decoded-byte boundary accepts a split UTF-8 BOM and does not trust Content-Length",
+    );
+    assert.equal(response.body.locked, false);
+
+    let cancelled = false;
+    const overflow = new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode("{\"ok\":"));
+        controller.enqueue(encoder.encode("true}"));
+      },
+      cancel() { cancelled = true; },
+    });
+    assert.equal(await MIGRATED.readD1HttpJsonResponse(new Response(overflow), 10), null);
+    assert.equal(cancelled, true, "an over-budget response is cancelled before JSON parsing");
+    assert.equal(overflow.locked, false, "the response reader lock is released after cancellation");
+
+    const broken = new ReadableStream({
+      pull() { throw new Error("synthetic body read failure"); },
+    });
+    assert.equal(await MIGRATED.readD1HttpJsonResponse(new Response(broken), 100), null);
+    assert.equal(broken.locked, false);
+
+    const reader = MIGRATED.openD1HttpReader({
+      accountId: ACCOUNT,
+      databaseId: DATABASE,
+      token: TOKEN,
+      maxStatements: 1,
+      fetchFn: async () => new Response(new ReadableStream({
+        pull() { throw new Error("synthetic body read failure"); },
+      }), { status: 200 }),
+    });
+    await assert.rejects(
+      reader.db.prepare("SELECT 1").all(),
+      (error) => error.message === "D1 API query failed (status=200)",
+    );
+    assert.equal(reader.statements(), 1);
+  });
+
+  it("SEC-558: D1 JSON decoding is independent of transport chunk segmentation", async () => {
+    const encoder = new TextEncoder();
+    // Initial BOM, a supplementary scalar across the internal 64 KiB block,
+    // an embedded BOM and escaped controls must retain Response.json parity.
+    const payload = encoder.encode("\uFEFF" + JSON.stringify({
+      value: "a".repeat(65521) + "😀" + "中\uFEFF\t\u0000" + "z".repeat(300),
+    }));
+    const malformed = new Uint8Array(payload);
+    const scalarStart = malformed.findIndex(byte => byte === 0xf0);
+    assert.equal(scalarStart, 65534, "scalar spans the internal decode-block boundary");
+    malformed[scalarStart + 1] = 0x20;
+    for (const bytes of [payload, malformed, Uint8Array.from([0x22,0xf0,0x9f,0x92,0x22])]) {
+      const expected = await new Response(bytes).json();
+      for (const widths of [[1], [2, 8191, 65535], [bytes.byteLength + 1]]) {
+        let offset = 0, index = 0, empty = false;
+        const stream = new ReadableStream({
+          pull(controller) {
+            if (offset === bytes.byteLength) { controller.close(); return; }
+            if (!empty) { empty = true; controller.enqueue(new Uint8Array()); return; }
+            empty = false;
+            const end = Math.min(offset + widths[index++ % widths.length], bytes.byteLength);
+            controller.enqueue(bytes.subarray(offset, end));
+            offset = end;
+          },
+        }, { highWaterMark: 0 });
+        const actual = await MIGRATED.readD1HttpJsonResponse(new Response(stream), bytes.byteLength);
+        assert.deepEqual(actual, expected);
+        assert.equal(stream.locked, false);
+      }
+    }
+    assert.equal(await MIGRATED.readD1HttpJsonResponse(new Response(new Uint8Array()), 0), null);
+  });
+
+  it("SEC-558: stalled response cancellation cannot delay overflow rejection", async () => {
+    for (const rejectCancel of [false, true]) {
+      let settleCancel;
+      let cancelCalls = 0;
+      const cancellation = new Promise((resolve, reject) => {
+        settleCancel = () => rejectCancel ? reject(new Error("synthetic cancellation failure")) : resolve();
+      });
+      const overflow = new ReadableStream({
+        start(controller) { controller.enqueue(new Uint8Array(17)); },
+        cancel() { cancelCalls++; return cancellation; },
+      });
+      const result = MIGRATED.readD1HttpJsonResponse(new Response(overflow), 16);
+      const pending = Symbol("pending cancellation");
+      try {
+        const outcome = await Promise.race([result, new Promise(resolve => setImmediate(() => resolve(pending)))]);
+        assert.equal(cancelCalls, 1);
+        assert.equal(outcome, null, "overflow is terminal even while the cancellation promise is pending");
+        assert.equal(overflow.locked, false, "release the reader independently of cancellation settlement");
+      } finally {
+        settleCancel();
+        await result;
+      }
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  });
+
+  it("SEC-558: fixed standalone events-index SQL and bind admission covers all source-generated shapes", async () => {
+    const catalog = new Map();
+    const rows = (n) => Array.from({ length: n }, (_, i) => ({ id: i === 0 ? "_legacy-日本" : "id-" + i }));
+    const reader = (fetchFn, maxStatements) => MIGRATED.openD1HttpReader({
+      accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN, fixedEventsIndex: true, fetchFn, maxStatements,
+    });
+    const capture = (groups = []) => reader(async (_url, init) => {
+      const { sql, params } = JSON.parse(init.body);
+      catalog.set(sql, params);
+      const results = sql.includes("FROM event_groups") ? groups
+        : sql.includes("COUNT(*) AS total") ? [{ total: 0 }] : [];
+      return new Response(JSON.stringify({ success: true, result: [{ success: true, results }] }));
+    });
+    for (let n = 1; n <= 90; n++) {
+      const { db, statements } = capture();
+      await MIGRATED.attachPublicOperatorNames(db, rows(n));
+      assert.equal(statements(), 1);
+    }
+    for (let n = 1; n <= 50; n++) {
+      const { db, statements } = capture(rows(n));
+      await MIGRATED.readEventGroupSections(db);
+      assert.equal(statements(), 2);
+    }
+    await buildEventsIndexData(capture().db, { generatedAt: 7 });
+    assert.equal(catalog.size, 143);
+    const bounds = [
+      ["staff", ([sql]) => sql.includes("ranked_public_staff"), params => (params.length - 1) * 20],
+      ["junction", ([sql]) => sql.includes("ranked_group_events"), params => Math.min((params.length - 2) * 20, 1000)],
+      ["group", ([sql]) => sql.includes("FROM event_groups"), () => 50],
+      ["count", ([sql]) => sql.includes("COUNT(*) AS total"), () => 1],
+      ["index", ([sql]) => sql.includes("ORDER BY start_time DESC"), params => params.at(-1)],
+    ];
+    for (const [kind, matches, limitFor] of bounds) {
+      const entry = [...catalog].find(([sql, params]) => matches([sql, params]));
+      assert.ok(entry, kind + " SQL captured");
+      const [sql, params] = entry;
+      const maxRows = limitFor(params);
+      if (kind === "index") assert.deepEqual(params, [maxRows + 1, maxRows], "bounded count and outer LIMIT binds");
+      for (const rowCount of [maxRows, maxRows + 1]) {
+        let sends = 0;
+        const guarded = reader(async (_url, init) => {
+          sends++;
+          assert.deepEqual(JSON.parse(init.body), { sql, params });
+          const results = Array.from({ length: rowCount }, () => kind === "count" ? { total: 0 } : { id: "fixture" });
+          return new Response(JSON.stringify({ success: true, result: [{ success: true, results }] }));
+        }, 1);
+        if (rowCount > maxRows) {
+          await assert.rejects(guarded.db.prepare(sql).bind(...params).all(),
+            kind === "count" ? /invalid events-index count receipt/ : /events-index row receipt exceeds limit/);
+        } else {
+          assert.equal((await guarded.db.prepare(sql).bind(...params).all()).results.length, rowCount);
+        }
+        assert.equal(sends, 1, kind + " terminal send");
+        assert.equal(guarded.statements(), 1, kind + " terminal charge");
+      }
+    }
+    assert.throws(() => reader(async () => { throw new Error("unexpected send"); }, 20), /integer from 1 to 19/);
+    for (const [sql, params] of catalog) {
+      let sends = 0;
+      const guarded = reader(async () => {
+        sends++;
+        return new Response(JSON.stringify({ success: true, result: [{ success: true, results: sql.includes("COUNT(*) AS total") ? [{ total: 0 }] : [] }] }));
+      }, 1);
+      for (const unknown of [" " + sql, sql + ";", sql + " -- changed", "SELECT 1"]) {
+        await assert.rejects(guarded.db.prepare(unknown).bind(...params).all(), /outside the fixed events-index policy/);
+      }
+      const invalid = [[...params, 1]];
+      if (params.length) {
+        invalid.push(params.slice(0, -1), [...params.slice(0, -1), 0], [...params.slice(0, -1), String(params.at(-1))]);
+      }
+      if (params.length > 1) {
+        for (const id of ["", " spaced ", null, 1]) invalid.push([id, ...params.slice(1)]);
+      }
+      for (const values of invalid) {
+        await assert.rejects(guarded.db.prepare(sql).bind(...values).all(), /outside the fixed events-index policy/);
+      }
+      assert.equal(sends, 0);
+      assert.equal(guarded.statements(), 0);
+      await guarded.db.prepare(sql).bind(...params).all();
+      assert.equal(sends, 1);
+      assert.equal(guarded.statements(), 1);
+      await assert.rejects(guarded.db.prepare(sql).bind(...params).all(), /exceeded 1 statements/);
+      assert.equal(sends, 1);
+      assert.equal(guarded.statements(), 1);
     }
   });
 
@@ -743,6 +1261,72 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     }
   });
 
+  it("SEC-558: D1 single-statement reads reject malformed successful envelopes", async () => {
+    const sql = "SELECT id, slug, name, description, group_type, icon_url, accent_color, sort_order\n       FROM event_groups\n       WHERE visibility_status = 'public'\n       ORDER BY sort_order ASC, name ASC\n       LIMIT ?";
+    const receipt = { success: true, results: [{ id: "fixture" }] };
+    const good = { success: true, result: [receipt] };
+    const malformed = [
+      { ...good, success: "true" },
+      { ...good, success: 1 },
+      { ...good, success: {} },
+      { ...good, result: { 0: receipt, length: 1 } },
+      { ...good, result: [] },
+      { ...good, result: [receipt, { success: false }] },
+      { ...good, result: [receipt, receipt] },
+      { ...good, result: [{ ...receipt, success: "true" }] },
+      { ...good, result: [{ ...receipt, success: 1 }] },
+      { ...good, result: [{ ...receipt, success: [] }] },
+      { ...good, result: [null] },
+      { ...good, result: [{ ...receipt, results: null }] },
+      { ...good, result: [{ ...receipt, results: { 0: receipt.results[0] } }] },
+      // Otherwise-valid success receipts must not conceal errors.
+      { ...good, errors: null },
+      { ...good, errors: false },
+      { ...good, errors: 0 },
+      { ...good, errors: "" },
+      { ...good, errors: "failure" },
+      { ...good, errors: {} },
+      { ...good, errors: { length: 0 } },
+      { ...good, errors: [null] },
+      { ...good, errors: [TOKEN] },
+      { ...good, errors: [{ message: TOKEN }] },
+      { ...good, errors: [{ code: 7500, message: TOKEN }] },
+      { ...good, errors: Array.from({ length: 512 }, (_, i) => ({ code: i + 1, message: TOKEN })) },
+      { ...good, errors: [...Array.from({ length: 64 }, () => ({ code: "invalid" })), { code: 99999 }] },
+    ];
+    for (const fixedEventsIndex of [false, true]) {
+      for (const payload of [good, { ...good, errors: [] }, { ...good, result: [{ ...receipt, results: [] }] }, { ...good, errors: [], result: [{ ...receipt, results: [] }] }, ...malformed]) {
+        let sends = 0;
+        const reader = MIGRATED.openD1HttpReader({ accountId: ACCOUNT, databaseId: DATABASE, token: TOKEN,
+          fixedEventsIndex, maxStatements: 1, fetchFn: async (_url, init) => {
+            sends++;
+            assert.deepEqual(JSON.parse(init.body), { sql, params: [50] });
+            return new Response(JSON.stringify(payload), { status: 200 });
+          },
+        });
+        const statement = reader.db.prepare(sql).bind(50);
+        if (malformed.includes(payload)) {
+          await assert.rejects(statement.all(), error => {
+            const suffix = Array.isArray(payload.errors) && payload.errors[0]?.code === 7500
+              ? ", codes=7500"
+              : Array.isArray(payload.errors) && payload.errors.length === 512
+                ? ", codes=1,2,3,4,5,6,7,8" : "";
+            assert.equal(error.message, "D1 API query failed (status=200" + suffix + ")");
+            assert.ok(!error.message.includes(TOKEN));
+            return true;
+          });
+        } else {
+          assert.deepEqual(await statement.all(), { results: payload.result[0].results });
+        }
+        assert.equal(sends, 1);
+        assert.equal(reader.statements(), 1);
+        await assert.rejects(statement.all(), /exceeded 1 statements/);
+        assert.equal(sends, 1);
+        assert.equal(reader.statements(), 1);
+      }
+    }
+  });
+
   it("reports malformed Cloudflare D1 error payloads without TypeError or token leakage", async () => {
     const malformed = [
       { status: 403, payload: { success: false, errors: { code: 10000, message: TOKEN } }, expected: "status=403" },
@@ -770,6 +1354,199 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     }
   });
 
+  it("SEC-558: fixed REST CLI rejects malformed count receipts before output", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "read-public-data-count-"));
+    const env = { CLOUDFLARE_ACCOUNT_ID: ACCOUNT, FLAMENODE_D1_DATABASE_ID: DATABASE, FLAMENODE_D1_READ_TOKEN: TOKEN };
+    const invalid = [
+      [], [{ total: 0 }, { total: 0 }], [null], [0], [[]], [{}],
+      [{ total: null }], [{ total: false }], [{ total: true }], [{ total: "0" }],
+      [{ total: "201" }], [{ total: -1 }], [{ total: 1.5 }],
+      [{ total: 9007199254740992 }], [{ total: {} }], [{ total: [] }],
+    ];
+    try {
+      for (const [i, rows] of invalid.entries()) {
+        const dir = path.join(root, String(i)), out = path.join(dir, "events.json");
+        if (i % 2) {
+          fs.mkdirSync(dir);
+          fs.writeFileSync(out, "previous bytes");
+        }
+        let sends = 0;
+        await assert.rejects(MIGRATED.runReadPublicDataCli(
+          ["--d1-api", "--out", out, "--generated-at", "7"], env, async (_url, init) => {
+            sends++;
+            const { sql, params } = JSON.parse(init.body);
+            assert.ok(sql.includes("COUNT(*) AS total"));
+            assert.deepEqual(params, []);
+            return new Response(JSON.stringify({ success: true, result: [{ success: true, results: rows }] }));
+          },
+        ), /D1 API invalid events-index count receipt/);
+        assert.equal(sends, 1);
+        if (i % 2) assert.equal(fs.readFileSync(out, "utf8"), "previous bytes");
+        else assert.equal(fs.existsSync(dir), false);
+      }
+      const out = path.join(root, "over-limit", "events.json");
+      let sends = 0;
+      await assert.rejects(MIGRATED.runReadPublicDataCli(
+        ["--d1-api", "--out", out, "--generated-at", "7"], env, async () => {
+          sends++;
+          return new Response(JSON.stringify({ success: true, result: [{ success: true, results: [{ total: 201 }] }] }));
+        },
+      ), /Events index row count exceeds limit: 201 > 200/);
+      assert.equal(sends, 1);
+      assert.equal(fs.existsSync(path.dirname(out)), false);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("fixed REST CLI rejects malformed successful envelopes before output", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "read-public-data-envelope-"));
+    const env = { CLOUDFLARE_ACCOUNT_ID: ACCOUNT, FLAMENODE_D1_DATABASE_ID: DATABASE, FLAMENODE_D1_READ_TOKEN: TOKEN };
+    const good = { success: true, results: [{ total: 0 }] };
+    const cases = [
+      ["truthy outer string", { success: "false", result: [good] }],
+      ["truthy outer number", { success: 1, result: [good] }],
+      ["truthy outer object", { success: {}, result: [good] }],
+      ["truthy inner string", { success: true, result: [{ ...good, success: "false" }] }],
+      ["truthy inner number", { success: true, result: [{ ...good, success: 1 }] }],
+      ["truthy inner array", { success: true, result: [{ ...good, success: [] }] }],
+      ["nonarray result", { success: true, result: { 0: good } }],
+      ["extra success result", { success: true, result: [good, good] }],
+      ["extra failure result", { success: true, result: [good, { success: false, results: [] }] }],
+      ["missing result", { success: true, result: [] }],
+      ["missing rows", { success: true, result: [{ success: true }] }],
+      ["explicit failure", { success: false, result: [good] }],
+      ["contradictory errors", { success: true, result: [good], errors: [{ code: 7500, message: TOKEN }] }, ", codes=7500"],
+      ["null errors", { success: true, result: [good], errors: null }],
+      ["object errors", { success: true, result: [good], errors: { length: 0 } }],
+      ["string errors", { success: true, result: [good], errors: TOKEN }],
+      ["invalid error member", { success: true, result: [good], errors: [null] }],
+      ["false errors", { success: true, result: [good], errors: false }],
+    ];
+    try {
+      for (const [i, [name, payload, suffix = ""]] of cases.entries()) {
+        const dir = path.join(root, String(i)), out = path.join(dir, "events.json");
+        if (i % 2) {
+          fs.mkdirSync(dir);
+          fs.writeFileSync(out, "previous bytes");
+        }
+        let sends = 0;
+        const fetchFn = async (_url, init) => {
+          sends++;
+          const { sql, params } = JSON.parse(init.body);
+          assert.ok(sql.includes("COUNT(*) AS total"), name);
+          assert.equal(params.length, 0, name);
+          return new Response(JSON.stringify(payload));
+        };
+        await assert.rejects(MIGRATED.runReadPublicDataCli(
+          ["--d1-api", "--out", out, "--generated-at", "7"], env, fetchFn,
+        ), error => {
+          assert.equal(error.message, "D1 API query failed (status=200" + suffix + ")", name);
+          assert.ok(!error.message.includes(TOKEN), name);
+          return true;
+        });
+        assert.equal(sends, 1, name);
+        if (i % 2) assert.equal(fs.readFileSync(out, "utf8"), "previous bytes", name);
+        else assert.equal(fs.existsSync(dir), false, name);
+      }
+      const out = path.join(root, "valid", "events.json");
+      let sends = 0;
+      await MIGRATED.runReadPublicDataCli(["--d1-api", "--out", out, "--generated-at", "7"], env, async (_url, init) => {
+        sends++;
+        const { sql } = JSON.parse(init.body);
+        return new Response(JSON.stringify({ success: true, errors: [], result: [{
+          success: true, results: sql.includes("COUNT(*) AS total") ? [{ total: 0 }] : [], meta: {},
+        }] }));
+      });
+      const output = JSON.parse(fs.readFileSync(out, "utf8"));
+      assert.equal(output.generated_at, 7);
+      assert.deepEqual(output.items, []);
+      assert.deepEqual(output.group_sections, []);
+      assert.equal(sends, 3);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("fixed REST CLI retains the 19-read cap and never writes on terminal failure", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "read-public-data-fixed-cap-"));
+    const env = { CLOUDFLARE_ACCOUNT_ID: ACCOUNT, FLAMENODE_D1_DATABASE_ID: DATABASE, FLAMENODE_D1_READ_TOKEN: TOKEN };
+    try {
+      // Intentionally synthetic disjoint index/junction IDs: stress the conservative
+      // request ceiling, not a claim these populations coexist in a stable DB.
+      const eventRows = Array.from({length:200}, (_,i)=>({id:"index-"+i,start_time:i}));
+      const groupRows = Array.from({length:50}, (_,i)=>({id:"group-"+i,sort_order:i}));
+      for (const [name, junctionSize, failLast, existing, expected, expectedSends] of [
+        ["boundary",1000,false,false,null,19],
+        // Reject the first over-limit row at the junction receipt, before
+        // staff fan-out, rather than waiting to exhaust the request cap.
+        ["overflow-new",1001,false,false,/events-index row receipt exceeds limit/,4],
+        ["overflow-existing",1081,false,true,/events-index row receipt exceeds limit/,4],
+        ["transport",1000,true,true,/D1 API query failed \(status=503, codes=7500\)/,19],
+      ]) {
+        const dir=path.join(root,name), out=path.join(dir,"events.json");
+        if(existing) {
+          fs.mkdirSync(dir);
+          fs.writeFileSync(out,"previous event bytes");
+        }
+        const junction=Array.from({length:junctionSize},(_,i)=>({id:"junction-"+i,group_id:"group-"+(i%50),start_time:i}));
+        const calls=[];
+        const fetchFn=async (_url,init)=>{
+          const {sql,params}=JSON.parse(init.body);
+          calls.push({sql,params});
+          assert.ok(MIGRATED.isReadOnlyStatement(sql));
+          assert.ok(params.length<=100);
+          if(failLast&&calls.length===19) {
+            return new Response(JSON.stringify({success:false,errors:[{code:7500,message:TOKEN}]}),{status:503});
+          }
+          const results=sql.includes("COUNT(*) AS total")?[{total:200}]
+            :sql.includes("WITH ranked_public_staff")?[]
+            :sql.includes("WITH ranked_group_events")?junction
+            :sql.includes("FROM event_groups")?groupRows
+            :sql.includes("ORDER BY start_time DESC")?eventRows.map(row=>({...row,__snapshot_total:200}))
+            :sql.includes("FROM events")?eventRows:null;
+          assert.ok(Array.isArray(results),"unexpected SQL");
+          return new Response(JSON.stringify({success:true,result:[{success:true,results}]}));
+        };
+        const work=MIGRATED.runReadPublicDataCli(["--d1-api","--out",out,"--generated-at","7"],env,fetchFn);
+        if(expected) {
+          await assert.rejects(work,error=>{
+            assert.match(error.message,expected);
+            assert.ok(!error.message.includes(TOKEN));
+            return true;
+          });
+          if(existing) assert.equal(fs.readFileSync(out,"utf8"),"previous event bytes");
+          else assert.equal(fs.existsSync(dir),false);
+        } else {
+          await work;
+          const output=JSON.parse(fs.readFileSync(out,"utf8"));
+          assert.equal(output.generated_at,7);
+          assert.equal(output.items.length,200);
+          assert.equal(output.group_sections.length,50);
+          assert.ok(output.group_sections.every(group=>group.events.length===20));
+        }
+        assert.equal(calls.length,expectedSends,name+": no extra terminal dispatch");
+        if (name.startsWith("overflow")) {
+          assert.ok(calls.at(-1).sql.includes("WITH ranked_group_events"));
+          assert.ok(!calls.some(call=>call.sql.includes("WITH ranked_public_staff")));
+        }
+      }
+      // Independently exercise the terminal request cap, even though the
+      // stricter producer now rejects impossible oversized receipts earlier.
+      const sql = "SELECT id, slug, name, description, group_type, icon_url, accent_color, sort_order\n       FROM event_groups\n       WHERE visibility_status = 'public'\n       ORDER BY sort_order ASC, name ASC\n       LIMIT ?";
+      let sends=0;
+      const read=MIGRATED.openD1HttpReader({accountId:ACCOUNT,databaseId:DATABASE,token:TOKEN,fixedEventsIndex:true,
+        fetchFn:async (_url,init)=>{
+          sends++;
+          assert.deepEqual(JSON.parse(init.body),{sql,params:[50]});
+          return new Response(JSON.stringify({success:true,result:[{success:true,results:[]}]}));
+        }});
+      for(let i=0;i<19;i++) {
+        assert.deepEqual(await read.db.prepare(sql).bind(50).all(),{results:[]});
+        assert.equal(read.statements(),i+1);
+      }
+      await assert.rejects(read.db.prepare(sql).bind(50).all(),/exceeded 19 statements/);
+      assert.equal(sends,19);
+      assert.equal(read.statements(),19);
+    } finally { fs.rmSync(root,{recursive:true,force:true}); }
+  });
+
   it("CLI --d1-api needs all three variables and exactly one source", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "read-public-data-api-"));
     const sqlite = realSchemaDb();
@@ -789,4 +1566,45 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+  it("SEC-558: frozen events-index catalog rejects producer SQL drift before REST dispatch", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "read-public-data-frozen-policy-"));
+    const env = { CLOUDFLARE_ACCOUNT_ID: ACCOUNT, FLAMENODE_D1_DATABASE_ID: DATABASE, FLAMENODE_D1_READ_TOKEN: TOKEN };
+    const source = fs.readFileSync(new URL("./readPublicData.ts", import.meta.url), "utf8");
+    const mutations = [
+      ["ordering", "ORDER BY start_time DESC", "ORDER BY start_time ASC"],
+      ["tie-breaker", "ORDER BY start_time DESC", "ORDER BY start_time DESC, id ASC"],
+      ["projection", "AS __snapshot_total", "AS __snapshot_total, 0 AS unexpected_column"],
+    ];
+    try {
+      for (const [name, before, after] of mutations) {
+        const dir = path.join(root, name);
+        fs.mkdirSync(dir);
+        const changedSource = source.replace(before, after);
+        assert.notEqual(changedSource, source, name + ": producer SQL mutation applied");
+        const modulePath = path.join(dir, "readPublicData.ts");
+        fs.writeFileSync(modulePath, changedSource);
+        const candidate = await import(pathToFileURL(modulePath).href);
+        const out = path.join(dir, "events.json");
+        fs.writeFileSync(out, "previous event bytes");
+        const calls = [];
+        const fetchFn = async (_url, init) => {
+          const { sql, params } = JSON.parse(init.body);
+          calls.push({ sql, params });
+          const results = sql.includes("COUNT(*) AS total") ? [{ total: 0 }] : [];
+          return new Response(JSON.stringify({ success: true, errors: [], result: [{ success: true, results }] }), { status: 200 });
+        };
+        await assert.rejects(
+          candidate.runReadPublicDataCli(["--d1-api", "--out", out, "--generated-at", "7"], env, fetchFn),
+          /outside the fixed events-index policy/,
+          name + ": changed producer SQL must not reach D1",
+        );
+        assert.equal(calls.filter(call => call.sql.includes("COUNT(*) AS total")).length, 1, name + ": count preflight only");
+        assert.equal(calls.filter(call => call.sql.includes("__snapshot_total")).length, 0, name + ": index SQL not dispatched");
+        assert.equal(fs.readFileSync(out, "utf8"), "previous event bytes", name + ": failed build preserves prior output");
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
 });
