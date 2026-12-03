@@ -5,6 +5,7 @@ import type { OpsFetch } from "../../api/read.js";
 import { adminVideoThumbnailHref } from "../../api/adminVideoDetail.js";
 import {
   adminVideoTotalPages,
+  adminVideoListRecovery,
   adminVideoPageNumbers,
   adminVideoRelativeLabel,
   adminVideoRowLinks,
@@ -141,7 +142,11 @@ export function AdminVideos({ fetchFn = browserFetch }: { fetchFn?: OpsFetch }):
     (signal: AbortSignal) => loadAdminVideos(fetchFn, location.search, signal),
     [fetchFn, location.search],
   );
-  const result = useApiResult(load, location.search);
+  const [retryKey, setRetryKey] = React.useState(0);
+  // A user-requested retry is a fresh read, not a silent same-key refresh.
+  // Retire the previous failed snapshot immediately and retain exact filters.
+  const result = useApiResult(load, JSON.stringify([location.search, retryKey]));
+  const retry = () => setRetryKey(value => value + 1);
 
   if (result.status === "loading") {
     return <section aria-busy="true" role="status">作品を読み込み中...</section>;
@@ -154,10 +159,27 @@ export function AdminVideos({ fetchFn = browserFetch }: { fetchFn?: OpsFetch }):
           : result.status === "forbidden" ? "この画面を表示する権限がありません。"
           : result.status === "notFound" ? "作品一覧が見つかりません。"
           : "作品一覧を取得できませんでした。再読み込みしてください。"}</p>
+        {result.status === "unavailable" ? <button type="button" className="fn-btn" onClick={retry}>作品一覧を再取得</button> : null}
       </section>
     );
   }
 
+  const recovery = adminVideoListRecovery(result.data);
+  if (recovery?.kind === "degraded") {
+    return <section role="alert" className="fn-public-container fn-page">
+      <h1>作品管理</h1>
+      <p>作品一覧の取得に失敗しました。検索結果を確定できません。</p>
+      <button type="button" className="fn-btn" onClick={retry}>作品一覧を再取得</button>
+    </section>;
+  }
+  if (recovery?.kind === "outOfRange") {
+    return <section className="fn-public-container fn-page" aria-label="作品管理">
+      <h1>作品管理</h1>
+      <p role="status">指定されたページは現在の検索結果の範囲外です。</p>
+      <p>全 {result.data.paging.total} 件</p>
+      <OpsLink className="fn-btn" href={buildAdminVideoHref(filters, recovery.lastPage)}>最終ページへ</OpsLink>
+    </section>;
+  }
   const { videos, paging, events } = result.data;
   const { q, status, event } = result.data;
   const totalPages = adminVideoTotalPages(paging);

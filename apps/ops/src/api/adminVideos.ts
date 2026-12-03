@@ -104,6 +104,18 @@ export function adminVideoTotalPages(paging: AdminVideosResponse["paging"]): num
   return Math.ceil(paging.total / paging.pageSize);
 }
 
+/** The read producer can explicitly report a failed/partial result at HTTP
+ * 200. Never present that as an authoritative empty result or as a usable
+ * page. For a healthy stale page number, offer a bounded recovery link
+ * instead of displaying an inverted range or making automatic extra GETs.
+ */
+export function adminVideoListRecovery(data: Pick<AdminVideosResponse, "degraded" | "paging">):
+  { kind: "degraded" } | { kind: "outOfRange"; lastPage: number } | null {
+  if (data.degraded) return { kind: "degraded" };
+  const lastPage = adminVideoTotalPages(data.paging);
+  return data.paging.page > lastPage ? { kind: "outOfRange", lastPage } : null;
+}
+
 /** Both pages of the private list must be direct receipts from the requested
  * endpoint. The shared getJson adapter still owns direct HTTP/error mapping.
  * Do not follow a redirect, decode its body, or start an already-aborted read.

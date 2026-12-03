@@ -1552,3 +1552,97 @@ test("MIG-0729 U02: direct detail ID admission and non-following redirect receip
     assert.equal(calls, 1);
   }
 });
+
+test("MIG-0729 U01: degraded list hides partial rows, retries exact filters, and recovers a stale page without auto GET", async () => {
+  const oldWindow = globalThis.window, oldDocument = globalThis.document, oldActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://flamenode.invalid" });
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const target = dom.window.document.getElementById("root");
+  const root = createRoot(target);
+  const search = "?q=a+%26+b&status=review&event=event%2F1&page=3";
+  const row = { id: "v1", title: "PRIVATE_PARTIAL_ROW", source_type: "youtube",
+    youtube_video_id: null, display_name: "Creator", status: "pending", created_at: 1700000000,
+    review: { stage_permission_summary: "pending", required_unanswered_count: 0 } };
+  const calls = [];
+  let mode = "degraded", settle;
+  const fetchFn = async (path, init) => {
+    calls.push({ path, init });
+    const p = new URL(path, "https://flamenode.invalid").searchParams;
+    const page = Number(p.get("page"));
+    const base = { q: p.get("q") ?? "", status: p.get("status") ?? "", event: p.get("event") ?? "",
+      paging: { page, pageSize: 50, total: 101 }, videos: [row],
+      events: [{ id: "event/1", title: "Event" }],
+      eventOptionsPaging: { offset: 0, hasMore: false }, reviewSummaries: p.get("status") === "review" ? "included" : "not_requested", degraded: false };
+    if (mode === "degraded") return json(200, { ...base, degraded: true });
+    if (mode === "offline") return json(503, {});
+    if (mode === "delayed") return new Promise(resolve => { settle = () => resolve(json(200,
+      { ...base, paging: { ...base.paging, total: 1 }, videos: [] })); });
+    if (mode === "recovery") return json(200, { ...base, paging: { ...base.paging, total: 1 },
+      videos: [{ ...row, title: "RECOVERED_VIDEO" }] });
+    return json(200, { ...base, paging: { ...base.paging, total: 0 }, videos: [] });
+  };
+  const retry = async () => React.act(async () => target.querySelector("button").click());
+  function Probe() {
+    const location = useLocation();
+    return React.createElement("output", { id: "location" }, location.pathname + location.search);
+  }
+  try {
+    await React.act(async () => root.render(React.createElement(MemoryRouter,
+      { initialEntries: ["/admin/videos" + search] },
+      React.createElement(Probe), React.createElement(Routes, null,
+        React.createElement(Route, { path: "/admin/videos", element: React.createElement(AdminVideos, { fetchFn }) })))));
+    assert.match(target.querySelector('[role="alert"]').textContent, /検索結果を確定できません/);
+    assert.doesNotMatch(target.textContent, /PRIVATE_PARTIAL_ROW|条件に合う作品がありません/);
+    assert.equal(target.querySelectorAll("table,form,a").length, 0);
+    assert.equal(calls.length, 1);
+    mode = "offline";
+    await retry();
+    assert.match(target.querySelector('[role="alert"]').textContent, /取得できませんでした/);
+    assert.doesNotMatch(target.textContent, /PRIVATE_PARTIAL_ROW|条件に合う作品がありません/);
+    assert.equal(calls.length, 2);
+    mode = "delayed";
+    await retry();
+    assert.ok(target.querySelector('[aria-busy="true"]'));
+    assert.equal(target.querySelector('[role="alert"]'), null);
+    assert.equal(calls.length, 3);
+    await React.act(async () => settle());
+    assert.match(target.textContent, /範囲外/);
+    assert.doesNotMatch(target.textContent, /PRIVATE_PARTIAL_ROW|条件に合う作品がありません|101〜1/);
+    assert.equal(target.querySelector("table"), null);
+    const last = target.querySelector("a");
+    assert.equal(last.textContent, "最終ページへ");
+    assert.equal(last.getAttribute("href"), "/admin/videos?q=a+%26+b&status=review&event=event%2F1&page=1");
+    assert.equal(calls.length, 3, "never automatically move or fetch a different page");
+    for (const call of calls) {
+      assert.equal(call.path, "/api/admin-read/videos" + search);
+      assert.equal(call.init.method, "GET");
+      assert.equal(call.init.cache, "no-store");
+    }
+    mode = "recovery";
+    await React.act(async () => last.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 })));
+    assert.equal(calls.length, 4);
+    assert.equal(calls[3].path, "/api/admin-read/videos?q=a+%26+b&status=review&event=event%2F1&page=1");
+    assert.match(target.textContent, /RECOVERED_VIDEO/);
+    assert.equal(target.querySelector('[role="alert"]'), null);
+    assert.ok(target.querySelector("table"));
+    assert.equal(target.querySelector("#location").textContent, "/admin/videos?q=a+%26+b&status=review&event=event%2F1&page=1");
+    mode = "empty";
+    await React.act(async () => {
+      // A distinct route key for a genuine empty healthy first page.
+      const link = [...target.querySelectorAll("a")].find(a => a.textContent.trim() === "解除");
+      assert.ok(link);
+      link.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    });
+    assert.equal(calls.length, 5);
+    assert.match(target.textContent, /条件に合う作品がありません/);
+    assert.doesNotMatch(target.textContent, /RECOVERED_VIDEO|検索結果を確定できません|範囲外/);
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow;
+    if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument;
+    if (oldActEnv === undefined) delete globalThis.IS_REACT_ACT_ENVIRONMENT; else globalThis.IS_REACT_ACT_ENVIRONMENT = oldActEnv;
+  }
+});

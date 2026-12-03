@@ -6,6 +6,7 @@ import {
   buildAdminVideoHref,
   adminVideoFilterHref,
   adminVideoTotalPages,
+  adminVideoListRecovery,
   adminVideoPageNumbers,
   adminVideoRelativeLabel,
   adminVideoRowLinks,
@@ -571,4 +572,19 @@ test("FIX-507: reject a missing or wrong echoed second event-option page", async
   assert.equal(result.status, "ok");
   assert.equal(result.data.events.length, 101);
   assert.equal(calls, 2);
+});
+
+test("MIG-0729 U01: degraded and out-of-range list receipts have distinct recovery from genuine empty results", () => {
+  for (const total of [0, 1, 49, 50, 51, 100, 101, 200]) {
+    const lastPage = Math.max(1, Math.ceil(total / 50));
+    for (const page of [1, 2, 3, lastPage, lastPage + 1, Math.floor(Number.MAX_SAFE_INTEGER / 50) + 1]) {
+      const paging = { total, page, pageSize: 50 };
+      assert.deepEqual(adminVideoListRecovery({ degraded: true, paging }), { kind: "degraded" });
+      assert.deepEqual(adminVideoListRecovery({ degraded: false, paging }),
+        page > lastPage ? { kind: "outOfRange", lastPage } : null);
+    }
+    const recovery = adminVideoListRecovery({ degraded: false, paging: { total, page: lastPage + 1, pageSize: 50 } });
+    assert.equal(buildAdminVideoHref({ q: "a & b", status: "review", event: "event/1" }, recovery.lastPage),
+      "/admin/videos?q=a+%26+b&status=review&event=event%2F1&page=" + lastPage);
+  }
 });
