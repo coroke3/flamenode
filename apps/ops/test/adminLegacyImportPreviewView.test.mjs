@@ -1023,3 +1023,55 @@ test("MIG-0737 U02: coherent replay and forward multi-stage cursor keep the exis
     assert.deepEqual(requests,["preview","apply","apply","apply"]);
   }finally{await ui.cleanup();}
 });
+
+test("MIG-0737 U02: preview shows producer counts, ranges and escaped examples before apply", async () => {
+  const event={id:"event/<1>",title:"<script>EVENT</script>",visibility_status:"private"};
+  const video={id:"video/1",title:"作品例タイトル",creator_display_name:"<img src=x onerror=1>",visibility_status:"public"};
+  let calls=0;
+  const ui=await mount({allowApply:true,confirmApply:()=>false,fetchFn:async()=>{
+    calls++;
+    return reply(200,{...preview(),
+      summary:{inputFiles:1,sourceRows:1000,inputRows:1,events:1,videos:1,customQuestions:0,customAnswers:2,warnings:1,errors:0,
+        PRIVATE_NUMERIC_METADATA:12345},
+      file_ranges:[{fileName:"legacy.csv",sourceRows:1000,startRow:1,endRow:1,selectedRows:1}],
+      preview:{events:[{...event,private:"PRIVATE_EVENT_EXTRA"}],videos:[{...video,private:"PRIVATE_VIDEO_EXTRA"}]},
+    });
+  }});
+  try{
+    await chooseFiles(ui,[file]);
+    await click(ui,"サーバーでプレビュー");
+    assert.equal(calls,1);
+    const result=ui.host.querySelector('[aria-label="旧形式プレビュー結果"]');
+    assert.ok(result);
+    assert.equal(result.querySelector('[data-legacy-summary-key="sourceRows"] dd').textContent,"1,000");
+    assert.equal(result.querySelector('[data-legacy-summary-key="customQuestions"] dd').textContent,"0");
+    assert.equal(result.querySelector('[data-legacy-summary-key="customAnswers"] dd').textContent,"2");
+    assert.match(result.textContent,/カスタム質問 0 件、\s*カスタム回答 2 件/);
+    assert.match(result.textContent,/全1,000行中 1行/);
+    assert.match(result.textContent,/イベント例 \(1件\)/);
+    assert.match(result.textContent,/作品例 \(1件\)/);
+    assert.ok(result.textContent.includes(event.title));
+    assert.ok(result.textContent.includes(video.creator_display_name));
+    assert.equal(result.querySelectorAll("script,img").length,0);
+    assert.doesNotMatch(result.innerHTML,/private-token|private-hash|PRIVATE_NUMERIC_METADATA|PRIVATE_EVENT_EXTRA|PRIVATE_VIDEO_EXTRA/);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,false);
+    await chooseFiles(ui,[new File(["id,title\n2,Beta"],"replacement.csv")]);
+    assert.equal(ui.host.querySelector('[aria-label="旧形式プレビュー結果"]'),null);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,true);
+    assert.equal(calls,1);
+  }finally{await ui.cleanup()}
+});
+test("MIG-0737 U02: contradictory preview examples cannot enable apply", async () => {
+  let calls=0;
+  const ui=await mount({allowApply:true,confirmApply:()=>{throw Error("must not confirm")},fetchFn:async()=>{
+    calls++;return reply(200,{...preview(),summary:{events:1,videos:0},preview:{events:[],videos:[]}});
+  }});
+  try{
+    await chooseFiles(ui,[file]);
+    await click(ui,"サーバーでプレビュー");
+    assert.equal(calls,1);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,true);
+    assert.equal(ui.host.querySelector('[aria-label="旧形式プレビュー結果"]'),null);
+    assert.match(ui.host.textContent,/プレビューに失敗/);
+  }finally{await ui.cleanup()}
+});

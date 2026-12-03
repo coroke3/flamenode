@@ -830,3 +830,45 @@ test("MIG-0737 U02: every success receipt uses strict UTF-8 without imposing the
     }
   }
 });
+
+test("MIG-0737 U02: preview retains only bounded CURRENT event and video examples", async () => {
+  const events=Array.from({length:20},(_,i)=>({id:"event-"+i,title:"イベント "+i,visibility_status:"private"}));
+  const videos=Array.from({length:50},(_,i)=>({id:"video-"+i,title:"作品 "+i,creator_display_name:"作者 "+i,visibility_status:"public"}));
+  const samples={events,videos};
+  const summary={inputFiles:1,inputRows:1,events:21,videos:51,customQuestions:1,customAnswers:2,errors:0};
+  const body={...preview,summary,preview:samples};
+  const cases=[
+    [body,true],
+    [{...body,preview:{events:[],videos:[]},summary:{events:0,videos:0}},true],
+    [{...body,preview:{events:events.slice(0,1),videos:videos.slice(0,1)},summary:{events:1,videos:1}},true],
+    [{...body,preview:undefined},true],
+    [{...body,summary:undefined},true],
+    [{...body,preview:{...samples,events:[...events,events[0]]}},false],
+    [{...body,preview:{...samples,videos:[...videos,videos[0]]}},false],
+    [{...body,preview:{...samples,events:events.slice(1)}},false],
+    [{...body,preview:{...samples,videos:videos.slice(1)}},false],
+    [{...body,summary:{...summary,events:19}},false],
+    [{...body,summary:{...summary,videos:49}},false],
+    [{...body,summary:{...summary,inputRows:-1}},false],
+    [{...body,summary:{...summary,customAnswers:0.5}},false],
+    [{...body,summary:{...summary,events:Number.MAX_SAFE_INTEGER+1}},false],
+    [{...body,preview:{...samples,events:[{...events[0],visibility_status:"unknown"},...events.slice(1)]}},false],
+    [{...body,preview:{...samples,videos:[{...videos[0],creator_display_name:null},...videos.slice(1)]}},false],
+    [{...body,preview:{events}},false],
+    [{...body,preview:[]},false],
+  ];
+  for(const [value,accepted] of cases){
+    let calls=0;
+    const out=await previewLegacyImport(async()=>{calls++;return json(200,value)},new FormData(),[file],[],undefined,now);
+    assert.equal(calls,1);
+    assert.equal(out.status,accepted?"ok":"unavailable",JSON.stringify({accepted,summary:value.summary}));
+    if(accepted)assert.deepEqual(out.data,JSON.parse(JSON.stringify(value)));
+    else assert.deepEqual(out,{status:"unavailable"});
+  }
+  const projected=await previewLegacyImport(async()=>json(200,{
+    ...body,preview:{events:[{...events[0],private:"NO_EVENT_EXTRA"},...events.slice(1)],
+      videos:[{...videos[0],private:"NO_VIDEO_EXTRA"},...videos.slice(1)],rawPlan:"NO_PLAN"},
+  }),new FormData(),[file],[],undefined,now);
+  assert.equal(projected.status,"ok");
+  assert.deepEqual(projected.data.preview,samples);
+});

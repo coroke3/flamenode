@@ -247,6 +247,63 @@ function remapFileSelection(entries: ReadonlyArray<FileSelectionEntry>, ranges: 
   return { ranges: nextRanges, completed: nextCompleted, pages: nextPages };
 }
 
+// CURRENT's complete count projection, in its producer order. Unknown
+// numeric metadata is deliberately not rendered as an import plan field.
+const PREVIEW_SUMMARY_FIELDS = [
+  ["inputFiles", "入力ファイル"], ["sourceRows", "元データ行数"], ["inputRows", "選択行数"],
+  ["events", "イベント"], ["eventStaff", "イベントスタッフ"], ["videos", "作品"],
+  ["videoEvents", "作品・イベントの紐付け"], ["videoMembers", "作品メンバー"],
+  ["videoChapters", "チャプター"], ["xUsers", "X名義"], ["softwares", "使用ソフト"],
+  ["customQuestions", "カスタム質問"], ["customAnswers", "カスタム回答"],
+  ["unmappedVideoFields", "未対応の動画列"], ["warnings", "警告"], ["errors", "エラー"],
+] as const;
+
+export function legacyPreviewSummaryEntries(summary: LegacyImportPreview["summary"]) {
+  return PREVIEW_SUMMARY_FIELDS.flatMap(([key, label]) =>
+    summary && Object.hasOwn(summary, key) ? [{ key, label, count: summary[key]! }] : []);
+}
+
+function LegacyImportPreviewDetails({ data }: { data: LegacyImportPreview }): React.ReactElement {
+  const counts = legacyPreviewSummaryEntries(data.summary);
+  const samples = data.preview;
+  return <>
+    {counts.length > 0 ? <section aria-label="取込予定件数">
+      <h3>取込予定件数</h3>
+      <dl className="fn-summary-grid">
+        {counts.map(({ key, label, count }) => <div key={key} data-legacy-summary-key={key}>
+          <dt>{label}</dt><dd>{count.toLocaleString("ja-JP")}</dd>
+        </div>)}
+      </dl>
+      {data.summary?.customQuestions !== undefined && data.summary?.customAnswers !== undefined ? (
+        <p>カスタム質問 {data.summary.customQuestions.toLocaleString("ja-JP")} 件、
+          カスタム回答 {data.summary.customAnswers.toLocaleString("ja-JP")} 件をプレビュー plan に含めました。
+          {data.summary.customQuestions > 0 || data.summary.customAnswers > 0
+            ? " 列の割り当ては確定済みです。"
+            : " 追加列をカスタム質問にする場合は列を指定して再プレビューしてください。"}</p>
+      ) : null}
+    </section> : null}
+    {data.file_ranges?.length ? <details open>
+      <summary>今回の読み込み範囲 ({data.file_ranges.length}ファイル)</summary>
+      <ul>{data.file_ranges.map((range, i) => <li key={i}>
+        <code>{range.fileName}</code>：{range.startRow.toLocaleString("ja-JP")}〜{range.endRow.toLocaleString("ja-JP")}行
+        （全{range.sourceRows.toLocaleString("ja-JP")}行中 {range.selectedRows.toLocaleString("ja-JP")}行）
+      </li>)}</ul>
+    </details> : null}
+    {samples?.events.length ? <details>
+      <summary>イベント例 ({samples.events.length}件)</summary>
+      <ul>{samples.events.map((row, i) => <li key={i}>
+        <code>{row.id}</code> {row.title} ({row.visibility_status})
+      </li>)}</ul>
+    </details> : null}
+    {samples?.videos.length ? <details>
+      <summary>作品例 ({samples.videos.length}件)</summary>
+      <ul>{samples.videos.map((row, i) => <li key={i}>
+        <code>{row.id}</code> {row.title} / {row.creator_display_name} ({row.visibility_status})
+      </li>)}</ul>
+    </details> : null}
+  </>;
+}
+
 /** MIG-0737 U02: isolated legacy-import shell.
  * Not routed, apply OFF by default until MIG-0645, MIG-0726 and independent review.
  * CURRENT's progressive apply/recovery/session persistence are not yet ported.
@@ -736,8 +793,7 @@ export function AdminLegacyImportPreviewView({
           <p>プレビュー済み（期限: {new Date(currentPreview.expires_at * 1000).toLocaleString("ja-JP")}）</p>
           {currentPreview.warnings?.length ? <ul>{currentPreview.warnings.map((warning, i) =>
             <li key={i}>{warning}</li>)}</ul> : null}
-          {currentPreview.file_ranges?.length ? <ul>{currentPreview.file_ranges.map((range, i) =>
-            <li key={i}>{range.fileName}：{range.startRow}–{range.endRow}行</li>)}</ul> : null}
+          <LegacyImportPreviewDetails data={currentPreview} />
           {currentPreview.requires_field_mapping ? <p role="alert">列マッピングが必要です。反映できません。</p> : null}
         </section>
       ) : null}

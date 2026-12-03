@@ -15,6 +15,20 @@ const rangeSchema = z.object({
   endRow: z.number().int().positive(),
   selectedRows: z.number().int().nonnegative(),
 });
+// RH-002 CURRENT and staged Hono project only these bounded sample fields.
+// Do not expose the raw normalized plan, stored credential or provider data.
+const previewEventSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  visibility_status: z.enum(["private", "public"]),
+});
+const previewVideoSchema = previewEventSchema.extend({
+  creator_display_name: z.string(),
+});
+const previewSamplesSchema = z.object({
+  events: z.array(previewEventSchema).max(20),
+  videos: z.array(previewVideoSchema).max(50),
+});
 const previewSchema = z.object({
   ok: z.literal(true),
   mode: z.enum(["preview", "apply"]).optional(),
@@ -25,7 +39,8 @@ const previewSchema = z.object({
   requires_field_mapping: z.boolean().optional(),
   warnings: z.array(z.string()).optional(),
   errors: z.array(z.string()).optional(),
-  summary: z.record(z.number()).optional(),
+  summary: z.record(z.number().int().nonnegative().safe()).optional(),
+  preview: previewSamplesSchema.optional(),
   file_ranges: z.array(rangeSchema).optional(),
   video_custom_field_candidates: z.array(z.object({
     source_key: z.string(),
@@ -88,6 +103,22 @@ const committedPendingSchema = z.object({
 
 export type LegacyImportPreview = z.infer<typeof previewSchema>;
 export type LegacyImportStep = z.infer<typeof applySchema>;
+
+/** A current successful receipt contains the first min(total, cap) rows.
+ * Legacy/injected receipts may omit the optional projection or summary.
+ * When both are supplied, never display examples that contradict the plan.
+ */
+export function coherentLegacyPreviewSamples(
+  data: Pick<LegacyImportPreview, "summary" | "preview">,
+): boolean {
+  if (!data.preview) return true;
+  const { events, videos } = data.preview;
+  const summary = data.summary;
+  return (summary?.events === undefined || events.length === Math.min(summary.events, 20)) &&
+    (summary?.videos === undefined || videos.length === Math.min(summary.videos, 50));
+}
+
+
 export type LegacyPreviewCredential = {
   token: string;
   planHash: string;
@@ -271,6 +302,7 @@ export async function previewLegacyImport(
     checked.data.continuation_required !== true &&
     (checked.data.errors?.length ?? 0) === 0 &&
     (checked.data.summary?.errors ?? 0) === 0 &&
+    coherentLegacyPreviewSamples(checked.data) &&
     Number.isSafeInteger(checked.data.expires_at) &&
     checked.data.expires_at > nowSeconds
     ? { status: "ok", data: checked.data }
