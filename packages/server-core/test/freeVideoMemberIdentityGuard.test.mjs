@@ -198,8 +198,20 @@ test("MIG-0651 identity CAS: SQL-only whitespace after @ cannot establish a reso
     assertGuard(db, aliased, true);
     db.prepare("UPDATE x_user_aliases SET alias_x_id='@ former' WHERE alias_x_id='former'").run();
     assertGuard(db, aliased, false, "SQL-only alias cannot prove original candidate");
+    // An irrelevant SQL-only alias must not change a legitimate direct
+    // resolution. The preflight's JS filter excludes it.
+    insert(db, "x_user_aliases", {alias_x_id:"@ handle",x_user_id:"@HANDLE"});
+    assertGuard(db, direct, true, "SQL-only alias must not shadow valid direct evidence");
+    db.prepare("UPDATE x_user_aliases SET x_user_id='target' WHERE alias_x_id='@ handle'").run();
+    assertGuard(db, direct, true, "unrelated SQL-only alias target is ignored");
+    db.prepare("DELETE FROM x_user_aliases WHERE alias_x_id='@ handle'").run();
     insert(db, "x_user_aliases", {alias_x_id:"FORMER",x_user_id:"target"});
     assertGuard(db, aliased, true, "a real equivalent alias remains resolvable");
+    db.prepare("UPDATE x_user_aliases SET x_user_id='@HANDLE' WHERE alias_x_id='@ former'").run();
+    assertGuard(db, aliased, true, "SQL-only alias pointing elsewhere is not a real conflicting alias");
+    insert(db, "x_users", {id:"@ former",x_name:"SQL-only direct",approval_status:"approved"});
+    assertGuard(db, aliased, true, "SQL-only direct shadow cannot conflict with a valid alias");
+    db.prepare("DELETE FROM x_users WHERE id='@ former'").run();
     insert(db, "x_users", {id:"@ target",x_name:"SQL-only target",approval_status:"approved"});
     assertGuard(db, aliased, false, "new normalized target with different JS key invalidates alias resolution");
     db.prepare("DELETE FROM x_users WHERE id='@ target'").run();
