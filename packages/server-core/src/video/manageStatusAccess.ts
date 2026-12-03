@@ -383,6 +383,22 @@ function approvedStatusSubjectIds(userId: string) {
       AND trim(approved_link."x_user_id", ${ECMASCRIPT_TRIM_CHARS}) <> ''`;
 }
 
+const INVALID_STAFF_STATUS_RECEIPT = "manage_status_staff_snapshot_invalid";
+const INVALID_LINK_STATUS_RECEIPT = "manage_status_link_snapshot_invalid";
+
+function statusReadLength(rows: unknown, error: string): number {
+  try {
+    if (!Array.isArray(rows)) throw new Error(error);
+    const length = statusReceiptField(rows, "length", error);
+    if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0) {
+      throw new Error(error);
+    }
+    return length;
+  } catch {
+    throw new Error(error);
+  }
+}
+
 async function hasManageVideoStatusGrant(
   db: ServerCoreDb,
   user: SessionUserLike,
@@ -439,23 +455,43 @@ async function hasManageVideoStatusGrant(
       )!,
     )
     .limit(MANAGE_VIDEO_STATUS_STAFF_ROW_LIMIT + 1);
-  if (approvedStaff.length > MANAGE_VIDEO_STATUS_STAFF_ROW_LIMIT) {
+  const count = statusReadLength(approvedStaff, INVALID_STAFF_STATUS_RECEIPT);
+  if (count > MANAGE_VIDEO_STATUS_STAFF_ROW_LIMIT) {
     // Do not authorize using an incomplete/oversized permission snapshot.
     // The isolated Hono candidate catches D1/access errors and responds
     // with a private fixed 503, without leaking a target-video association.
     throw new Error("manage_video_status_staff_read_limit_exceeded");
   }
-  if (approvedStaff.some((row) => row.oversized_custom === 1)) {
-    // A large legacy grant must never turn into an accidental allow, nor
-    // leak anything about the requested video via a later association read.
+  // The SQL projection has exactly a canonical preset (or null) and two
+  // binary facts. Validate every dense own-data row before granting access;
+  // a partial/foreign receipt is not a genuine absence or a valid grant.
+  let oversized = false;
+  let granted = false;
+  for (let i = 0; i < count; i++) {
+    const row = statusReceiptField(approvedStaff, String(i), INVALID_STAFF_STATUS_RECEIPT);
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      throw new Error(INVALID_STAFF_STATUS_RECEIPT);
+    }
+    const preset = statusReceiptField(row, "permission_preset", INVALID_STAFF_STATUS_RECEIPT);
+    const over = statusReceiptField(row, "oversized_custom", INVALID_STAFF_STATUS_RECEIPT);
+    const custom = statusReceiptField(row, "custom_status_allowed", INVALID_STAFF_STATUS_RECEIPT);
+    if ((preset !== null && (typeof preset !== "string" ||
+          !EVENT_STAFF_PRESETS.some((known) => known === preset))) ||
+        (over !== 0 && over !== 1) || (custom !== 0 && custom !== 1) ||
+        (preset !== "custom" && (over !== 0 || custom !== 0)) ||
+        (over === 1 && custom === 1)) {
+      throw new Error(INVALID_STAFF_STATUS_RECEIPT);
+    }
+    oversized ||= over === 1;
+    granted ||= preset === "custom" ? custom === 1 :
+      typeof preset === "string" &&
+      staffRowHasPermissionKey({ permission_preset: preset }, "video.status");
+  }
+  if (oversized) {
+    // Never proceed to the association read on a partial/oversized grant.
     throw new Error("manage_video_status_staff_json_limit_exceeded");
   }
-  return approvedStaff.some((row) =>
-    row.permission_preset === "custom"
-      ? row.custom_status_allowed === 1
-      : staffRowHasPermissionKey(
-          { permission_preset: row.permission_preset }, "video.status",
-        ));
+  return granted;
 }
 
 /**
@@ -472,8 +508,7 @@ export async function checkManageVideoStatusAccess(
     return { ok: false, message: "このイベントの作品審査権限がありません。" };
   }
 
-  const link = (
-    await db
+  const links = await db
       .select({ video_id: videoEvents.video_id })
       .from(videoEvents)
       // An orphaned association is not an authorized video target. The join
@@ -489,10 +524,16 @@ export async function checkManageVideoStatusAccess(
           eq(videoEvents.video_id, videoId),
         )!,
       )
-      .limit(1)
-  )[0];
-  if (!link) {
+      .limit(1);
+  const count = statusReadLength(links, INVALID_LINK_STATUS_RECEIPT);
+  if (count === 0) {
     return { ok: false, message: "このイベントに紐づく作品ではありません。" };
+  }
+  if (count !== 1) throw new Error(INVALID_LINK_STATUS_RECEIPT);
+  const link = statusReceiptField(links, "0", INVALID_LINK_STATUS_RECEIPT);
+  if (!link || typeof link !== "object" || Array.isArray(link) ||
+      statusReceiptField(link, "video_id", INVALID_LINK_STATUS_RECEIPT) !== videoId) {
+    throw new Error(INVALID_LINK_STATUS_RECEIPT);
   }
   return { ok: true };
 }

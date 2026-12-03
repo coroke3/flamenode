@@ -2847,3 +2847,98 @@ test("MIG-0603 U02a: authorized status snapshot requires exact full own-data CAS
     assert.equal(writes, 0);
   } finally { sqlite.close(); }
 });
+
+test("MIG-0603 U02a: staff and link receipts require exact own-data projection before permission", async () => {
+  const manager = { id: "u_mgr", role: "user" };
+  const admin = { id: "u_admin", role: "admin" };
+  const staff = (permission_preset, oversized_custom = 0, custom_status_allowed = 0) =>
+    ({ permission_preset, oversized_custom, custom_status_allowed });
+  const good = staff("manager");
+  const goodLink = { video_id: "v1" };
+  let reads = 0, writes = 0, getters = 0;
+  const fakeDb = (...receipts) => {
+    let at = 0;
+    const builder = { from: () => builder, innerJoin: () => builder, where: () => builder,
+      limit: async () => {
+        reads++;
+        if (at >= receipts.length) throw Error("unexpected read");
+        return receipts[at++];
+      } };
+    return { select: () => builder, run() { writes++; throw Error("unexpected write"); },
+      batch() { writes++; throw Error("unexpected batch"); } };
+  };
+  const getter = (obj, key) => Object.defineProperty({ ...obj }, key, {
+    enumerable: true, get() { getters++; return obj[key]; },
+  });
+  const inherited = (obj, key) => {
+    const result = Object.create({ [key]: obj[key] });
+    for (const [field, value] of Object.entries(obj)) if (field !== key) result[field] = value;
+    return result;
+  };
+  const badStaff = [null, undefined, {}, { 0: good, length: 1 }, Array(1),
+    [null], [[]], [{}], [good, {}], [staff("bogus")],
+    [staff(null, 0, 1)], [staff("manager", 1, 0)], [staff("custom", 1, 1)],
+    [staff("manager", "1", 0)], [staff("custom", 0, "1")],
+    [staff("custom", 0, 2)], [staff("custom", null, 0)],
+    Object.defineProperty([], "0", { get() { getters++; return good; } }),
+    new Proxy([good], { getOwnPropertyDescriptor(target, key) {
+      if (key === "0") throw Error("PRIVATE_STAFF_RECEIPT");
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    } })];
+  for (const key of Object.keys(good)) {
+    const missing = { ...good }; delete missing[key];
+    badStaff.push([missing], [getter(good, key)], [inherited(good, key)],
+      [good, getter(good, key)]);
+  }
+  for (const receipt of badStaff) {
+    for (const fn of [checkManageVideoStatusAccess, loadManageVideoStatusSnapshot]) {
+      const start = reads;
+      await assert.rejects(fn(fakeDb(receipt), manager, "evA", "v1"),
+        /manage_status_staff_snapshot_invalid/);
+      assert.equal(reads - start, 1, "malformed staff must not reach link/video read");
+    }
+  }
+  for (const [receipt, error] of [
+    [Array.from({ length: 257 }, () => good), /manage_video_status_staff_read_limit_exceeded/],
+    [[good, staff("custom", 1, 0)], /manage_video_status_staff_json_limit_exceeded/],
+  ]) {
+    const start = reads;
+    await assert.rejects(checkManageVideoStatusAccess(fakeDb(receipt), manager, "evA", "v1"), error);
+    assert.equal(reads - start, 1);
+  }
+  for (const receipt of [[], [staff(null)], [staff("slot_manager")], [staff("custom")]]) {
+    const start = reads;
+    const result = await checkManageVideoStatusAccess(fakeDb(receipt), manager, "evA", "v1");
+    assert.equal(result.ok, false);
+    assert.equal(reads - start, 1);
+  }
+  const badLinks = [null, undefined, {}, { 0: goodLink, length: 1 }, Array(1),
+    [null], [[]], [{}], [{ video_id: "v2" }], [{ video_id: 1 }],
+    [goodLink, goodLink], [getter(goodLink, "video_id")], [inherited(goodLink, "video_id")],
+    Object.defineProperty([], "0", { get() { getters++; return goodLink; } }),
+    new Proxy([goodLink], { getOwnPropertyDescriptor(target, key) {
+      if (key === "length") throw Error("PRIVATE_LINK_RECEIPT");
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    } })];
+  for (const actor of [manager, admin]) {
+    const receipts = (link) => actor === admin ? [link] : [[good], link];
+    for (const receipt of badLinks) {
+      const start = reads;
+      await assert.rejects(checkManageVideoStatusAccess(fakeDb(...receipts(receipt)),
+        actor, "evA", "v1"), /manage_status_link_snapshot_invalid/);
+      assert.equal(reads - start, actor === admin ? 1 : 2);
+    }
+    for (const [receipt, ok] of [[[], false], [[goodLink], true]]) {
+      const start = reads;
+      assert.equal((await checkManageVideoStatusAccess(fakeDb(...receipts(receipt)),
+        actor, "evA", "v1")).ok, ok);
+      assert.equal(reads - start, actor === admin ? 1 : 2);
+    }
+  }
+  for (const row of [staff("owner"), good, staff("reviewer"), staff("custom", 0, 1)]) {
+    assert.deepEqual(await checkManageVideoStatusAccess(fakeDb([row], [goodLink]),
+      manager, "evA", "v1"), { ok: true });
+  }
+  assert.equal(getters, 0);
+  assert.equal(writes, 0);
+});
