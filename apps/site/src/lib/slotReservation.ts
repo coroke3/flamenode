@@ -450,6 +450,14 @@ export type SlotMutationOutcome =
 const COMMUNICATION_ERROR_MESSAGE =
   "通信エラーが発生しました。状態を再取得してもう一度お試しください。";
 
+// MIG-0657's write stack emits these explicit 503 denials BEFORE
+// invoking the mutation core. Other 5xx receipts do not prove rollback:
+// the route catches provider failures, including a lost acknowledgement.
+const PRE_MUTATION_UNAVAILABLE_REASONS = new Set([
+  "origin_verification_unavailable", "database_unavailable", "db_unavailable",
+  "maintenance_mode", "cost_guard_blocked",
+]);
+
 /**
  * CURRENT SlotGrid settlement policy, with navigation and refresh delegated
  * to the host. No retry: a transport failure may follow a committed write.
@@ -469,6 +477,19 @@ export async function runSlotMutation(
     return { kind: "communication-error", message: COMMUNICATION_ERROR_MESSAGE, refresh: true };
   }
   const { status, result } = response;
+  if (status >= 500 && status <= 599 &&
+      !(status === 503 && !result.ok && result.reason !== undefined &&
+        PRE_MUTATION_UNAVAILABLE_REASONS.has(result.reason))) {
+    // A typed JSON error is not necessarily a known rejection. Preserve
+    // useful server feedback but retire the old receipt and reconcile via
+    // RH-020/RH-014. In particular, do not follow a guard-like reason on
+    // an unconfirmed 5xx or reopen the consumed reservation form.
+    return {
+      kind: "communication-error",
+      message: !result.ok && result.message ? result.message : COMMUNICATION_ERROR_MESSAGE,
+      refresh: true,
+    };
+  }
   if (!result.ok) {
     const path = getGuardRedirectPath(result.reason, getCurrentPath());
     if (path) return { kind: "redirect", path, refresh: false };

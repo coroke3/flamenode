@@ -544,6 +544,47 @@ test("U03g ordinary denied settlement preserves CURRENT error and does not repla
   }
 });
 
+test("MIG-0514 U03am: unconfirmed 5xx JSON receipts reconcile without replay or guard navigation", async () => {
+  const preMutation = [
+    "origin_verification_unavailable", "database_unavailable", "db_unavailable",
+    "maintenance_mode", "cost_guard_blocked",
+  ];
+  const reasons = [undefined, "", "unknown", "unauthenticated", "tos_required", ...preMutation];
+  const fallback = "通信エラーが発生しました。状態を再取得してもう一度お試しください。";
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    const presentation = settlementPresentations[index];
+    for (const status of [500, 502, 503, 504, 599]) {
+      for (const reason of reasons) {
+        for (const message of [undefined, "", "枠の状態を確定できませんでした。"]) {
+          const payload = { ok: false, ...(reason === undefined ? {} : { reason }),
+            ...(message === undefined ? {} : { message }) };
+          const known = status === 503 && preMutation.includes(reason);
+          let requests = 0, paths = 0;
+          const result = await runSlotMutation(presentation,
+            () => mutate(async (_url, init) => {
+              requests++;
+              assert.equal(init.method, "POST");
+              assert.equal(init.redirect, "error");
+              return Response.json(payload, { status });
+            }), () => { paths++; return settlementPath; });
+          assert.deepEqual(result, known
+            ? { ...describeSlotMutationResult(presentation, payload), refresh: false }
+            : { kind: "communication-error", message: message || fallback, refresh: true },
+            id + " HTTP " + status + " " + reason);
+          assert.equal(paths, known ? 1 : 0, "ambiguous 5xx cannot navigate");
+          assert.equal(requests, 1, "no automatic mutation replay");
+        }
+      }
+    }
+    // The injected settlement seam must not classify a 5xx success as
+    // committed either, even if the HTTP adapter is bypassed.
+    const injected = await runSlotMutation(presentation,
+      async () => ({ status: 503, result: { ok: true, slotId: "s" } }),
+      () => { throw new Error("invalid success must not navigate"); });
+    assert.deepEqual(injected, { kind: "communication-error", message: fallback, refresh: true });
+  }
+});
+
 test("U03j T02 actual HTTP 409 requests read-only refresh with guard precedence and no retry", async () => {
   for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
     const presentation = settlementPresentations[index];
@@ -1775,6 +1816,84 @@ test("U03k host serializes mutations and reconciles only a committed current vie
     assert.equal(speculativeReads, 0);
     assert.equal(publicReads, 9);
     assert.equal(requests.length, 16);
+
+    // A generic typed 503 may follow a write; the current host must not
+    // treat it as a retryable form denial. Hold the public reconciliation.
+    const beforeUnknown = snapshot.captureMutationReceipt();
+    const unknownMessage = "枠の状態を確定できませんでした。";
+    let unknownPromise, unknownResult;
+    holdPublicRead = true;
+    await React.act(async () => {
+      unknownPromise = runMutation(presentation, async () => {
+        mutationCalls++;
+        return { status: 503, result: { ok: false, message: unknownMessage } };
+      }, onOutcome);
+    });
+    assert.equal(publicReads, 10);
+    assert.equal(requests.length, 16);
+    assert.equal(outcomes.at(-1).kind, "communication-error");
+    assert.equal(outcomes.at(-1).message, unknownMessage);
+    assert.equal(mutationCalls, 13);
+    await React.act(async () => {
+      const duplicate = await runMutation(presentation, async () => {
+        mutationCalls++;
+        throw new Error("must not issue another mutation");
+      });
+      assert.equal(duplicate.kind, "busy");
+      pendingPublicReads.at(-1)(true);
+      unknownResult = await unknownPromise;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    assert.equal(unknownResult.kind, "settled");
+    assert.equal(unknownResult.outcome.refresh, true);
+    assert.equal(beforeUnknown(), false);
+    assert.equal(requests.length, 17);
+    assert.equal(mutationCalls, 13);
+    await settleOverlay(16, "x8");
+    holdPublicRead = false;
+
+    // A known pre-core 503 retains its existing read-free denial policy.
+    await React.act(async () => {
+      const denied = await runMutation(presentation, async () => {
+        mutationCalls++;
+        return { status: 503, result: { ok: false, reason: "cost_guard_blocked" } };
+      });
+      assert.equal(denied.kind, "settled");
+      assert.equal(denied.outcome.kind, "failure");
+      assert.equal(denied.outcome.refresh, false);
+    });
+    assert.equal(publicReads, 10);
+    assert.equal(requests.length, 17);
+    assert.equal(mutationCalls, 14);
+
+    // An unknown 503 from a retired viewer owes reconciliation to the
+    // successor, not a stale callback, navigation, or replay.
+    let resolveUnknown, retiredUnknown, retiredResult;
+    const priorFeedback = outcomes.length;
+    await React.act(async () => {
+      retiredUnknown = runMutation(presentation, () => {
+        mutationCalls++;
+        return new Promise(resolve => { resolveUnknown = resolve; });
+      }, onOutcome);
+    });
+    await React.act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT));
+    });
+    assert.equal(requests.length, 18);
+    await React.act(async () => {
+      resolveUnknown({ status: 503, result: { ok: false, reason: "unauthenticated", message: "OLD_UNKNOWN" } });
+      retiredResult = await retiredUnknown;
+    });
+    assert.equal(retiredResult.kind, "stale");
+    assert.equal(outcomes.length, priorFeedback);
+    assert.equal(navigations.length, 1);
+    assert.equal(publicReads, 10);
+    await settleOverlay(17, "x9");
+    assert.equal(publicReads, 11);
+    assert.equal(requests.length, 19);
+    await settleOverlay(18, "x9");
+    assert.equal(mutationCalls, 15);
+    assert.equal(outcomes.length, priorFeedback);
   } finally {
     await React.act(async () => root.unmount());
     globalThis.fetch = previousFetch;
