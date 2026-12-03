@@ -43,7 +43,6 @@ OAuth credential, JWT or secret values in the tracked files.
 | gateway | REBUILD_QUEUE | optional producer, nonprod only | CURRENT static-rebuild-wake queue | **not configured** in tracked template; gated by MIG-0411 |
 | gateway | NEXT_PUBLIC_SITE_URL, AUTH_URL | public vars | CURRENT production canonical origin | owner verify actual public origins |
 | gateway | MAINTENANCE_MODE | public var | CURRENT operation mode override | owner verify mode toggling |
-| gateway | PUBLIC_PAGE_STYLESHEETS | public var, optional | MIG-0411 queue output | inject from build if enabling queue render |
 | API | DB | D1 | CURRENT web DB | owner-approved id; local benchmark before launch |
 | API | BUCKET | R2 | CURRENT web BUCKET | owner-approved resource |
 | API | KV | KV | CURRENT web KV | owner-approved id |

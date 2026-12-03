@@ -108,6 +108,8 @@ function assertStrictWranglerTopology(siteBody, apiBody, appBody) {
 
 test("MIG-0628 U02: strict TOML section and binding topology resists drift", () => {
   assertStrictWranglerTopology(gateway, api, personal);
+  assert.doesNotMatch(gateway, /^\s*PUBLIC_PAGE_STYLESHEETS\s*=/m,
+    "D-11 removed the renderer; the obsolete stylesheet binding must not return");
 
   const movedAssetBinding = gateway.replace('binding = "ASSETS"\n', "")
     .replace("[vars]\n", '[vars]\nbinding = "ASSETS"\n');
