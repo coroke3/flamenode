@@ -880,7 +880,9 @@ adminOpsRoutes.get("/static-builds", async (c) => {
   // persisted KV cursor or provider error to check whether it was oversized.
   const body: AdminStaticBuildsResponse = {
     operationMode,
-    maxItemsPerRun: STATIC_REBUILD_ITEMS_PER_RUN,
+    // CURRENT getStaticRebuildPolicy stops the generator in maintenance.
+    // Keep the read-only advertised limit consistent with that policy.
+    maxItemsPerRun: operationMode === "maintenance" ? 0 : STATIC_REBUILD_ITEMS_PER_RUN,
     counts,
     backfillState,
     backfillQueue,

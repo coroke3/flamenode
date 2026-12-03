@@ -4161,6 +4161,7 @@ if (runUnderRootTsx(import.meta.url)) {
 
   test("T02 static builds equals CURRENT page loader (rows, counts, backfill summary, KV state, R2 head); diagnostics body reads are not made", async () => {
     const core = await import("../../../src/lib/staticRebuild/backfillStateCore.ts");
+    const { getStaticRebuildPolicy } = await import("../../../src/lib/operationMode/policy.ts");
     const { like } = await import("drizzle-orm");
     const q = (id, status, o = {}) => ins("static_rebuild_queue", { id, target_type: o.type ?? "video", target_id: o.target ?? id, status, reason: o.reason ?? null, priority: o.priority ?? "normal", attempt_count: o.attempts ?? 0, created_at: T0, updated_at: o.at, error: o.error ?? null });
     q("sb1", "pending", { reason: "backfill_video_v2", at: T0 + 10 });
@@ -4210,7 +4211,8 @@ if (runUnderRootTsx(import.meta.url)) {
         backfillState = core.createEmptyStaticBackfillState();
       }
       return canon({
-        operationMode, maxItemsPerRun: 1, counts, backfillState, backfillQueue: summary, truncated: false,
+        operationMode, maxItemsPerRun: getStaticRebuildPolicy(operationMode).maxItemsPerRun,
+        counts, backfillState, backfillQueue: summary, truncated: false,
         rows: rows.map((r) => pick(r, ["id", "status", "target_type", "target_id", "reason", "priority", "attempt_count", "updated_at", "error"])),
       });
     };
@@ -4239,6 +4241,37 @@ if (runUnderRootTsx(import.meta.url)) {
       { youtube_related_blocklist: "missing", random_video_pool: "present", pickup_creators: "missing", top_slot_stats: "unavailable" },
     );
     assert.deepEqual((await fetchPage(stateJson, undefined)).sharedInputs.map((s) => s.objectState), ["unavailable", "unavailable", "unavailable", "unavailable"]);
+
+    // A mode change must affect the displayed processing limit, not queue
+    // contents, admission or the number of D1/KV/R2 operations.
+    // Retain the economy fixture for the subsequent tests.
+    try {
+      for (const mode of ["normal", "economy", "read_only", "static_only", "maintenance", "legacy-unknown"]) {
+        sqlite.prepare("UPDATE system_settings SET operation_mode = ?").run(mode);
+        for (const kvValue of [stateJson, null, "{not json", new Error("kv down")]) {
+          const calls = { get: 0, head: 0 };
+          const r = await call("/api/admin-read/ops/static-builds", ADMIN, { env: {
+            KV: { async get(key) { calls.get++; return kvFor(kvValue).get(key); } },
+            BUCKET: { async head(key) { calls.head++; return buckets.mixed.head(key); } },
+          } });
+          assert.equal(r.status, 200, mode);
+          assert.equal(r.headers.get("cache-control"), "private, no-store", mode);
+          assert.equal(r.stats.statements, 3, mode);
+          assert.equal(r.stats.writes, 0, mode);
+          assert.deepEqual(calls, { get: 1, head: 4 }, mode);
+          assert.ok(Buffer.byteLength(r.text, "utf8") <= 64 * 1024, mode);
+          const { sharedInputs: objects, ...actual } = r.body;
+          assert.deepEqual(actual, await refPage(kvValue), mode);
+          assert.equal(actual.operationMode, mode === "legacy-unknown" ? "normal" : mode);
+          assert.equal(actual.maxItemsPerRun, mode === "maintenance" ? 0 : 1);
+          assert.equal(actual.rows.length, 80);
+          assert.equal(actual.counts.pending, rest.counts.pending);
+          assert.deepEqual(objects, sharedInputs, mode);
+        }
+      }
+    } finally {
+      sqlite.exec("UPDATE system_settings SET operation_mode = 'economy'");
+    }
   });
 
   test("SEC-799: many backfill reasons aggregate to bounded kind/status counts", async () => {
