@@ -1564,6 +1564,25 @@ export function prepareSpreadsheetAtomicImportBase(
   };
 }
 
+/** Validate queue attribution and target shape for every import topology. */
+export function assertSpreadsheetImportQueueTargets(
+  queueTargets: readonly EnqueueStaticRebuildInput[],
+  authorizedActorId: string,
+): void {
+  if (!Array.isArray(queueTargets)) throw new Error("invalid_row");
+  for (const target of queueTargets) {
+    if (!target || !isStaticRebuildTargetType(target.targetType) ||
+        typeof target.targetId !== "string" || !target.targetId.trim() ||
+        typeof target.reason !== "string" || !target.reason.trim() ||
+        target.targetId.includes("\0") || target.reason.includes("\0") ||
+        target.targetId.length > 256 || target.reason.length > 128 ||
+        (target.requestedByUserId != null &&
+          target.requestedByUserId !== authorizedActorId)) {
+      throw new Error("invalid_row");
+    }
+  }
+}
+
 export async function planSpreadsheetAtomicAuditedImport(
   db: ServerCoreDb,
   ctx: SpreadsheetSqlTableContext,
@@ -1585,17 +1604,10 @@ export async function planSpreadsheetAtomicAuditedImport(
       (mutations.length > 1
         ? options.queueTargets.length < 1 ||
           options.queueTargets.length > SPREADSHEET_ATOMIC_MAX_REBUILD_TARGETS
-        : options.queueTargets.length !== 0) ||
-      options.queueTargets.some(target =>
-        !target || !isStaticRebuildTargetType(target.targetType) ||
-        typeof target.targetId !== "string" || !target.targetId.trim() ||
-        typeof target.reason !== "string" || !target.reason.trim() ||
-        target.targetId.includes("\0") || target.reason.includes("\0") ||
-        target.targetId.length > 256 || target.reason.length > 128 ||
-        (target.requestedByUserId != null &&
-          target.requestedByUserId !== options.authorizedActorId))) {
+        : options.queueTargets.length !== 0)) {
     throw new Error("invalid_row");
   }
+  assertSpreadsheetImportQueueTargets(options.queueTargets, options.authorizedActorId);
   const queue = await buildStaticRebuildQueueBatch(db, options.queueTargets.map(
     target => ({ ...target, requestedByUserId: options.authorizedActorId }),
   ));

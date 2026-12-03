@@ -74,6 +74,7 @@ import {
 import { readSpreadsheetJsonBody } from "./writeBody.ts";
 import {
   prepareSpreadsheetAtomicImportBase,
+  assertSpreadsheetImportQueueTargets,
   fetchSpreadsheetExistingImportRows,
   planSpreadsheetAtomicAuditedImport,
   planSpreadsheetImportMutations,
@@ -124,6 +125,7 @@ export async function buildImportAtomicBatch(
     preloaded: ReturnType<typeof auditPreloaded>;
   },
 ): Promise<AtomicAuditMutationInput> {
+  if (!Array.isArray(options.queueTargets)) throw new Error("invalid_row");
   if (
     (planned.mutations.length === 0 && options.queueTargets.length === 0) ||
     (planned.mutations.length > 0 &&
@@ -136,6 +138,10 @@ export async function buildImportAtomicBatch(
   // Zero-target and wide-fanout imports require the same strict
   // nonce, primary key and audit/bind validation as the small queue path.
   const base = prepareSpreadsheetAtomicImportBase(db, ctx, planned, claims, options);
+  if (planned.mutations.length === 0 && options.queueTargets.length !== 0) {
+    throw new Error("invalid_row");
+  }
+  assertSpreadsheetImportQueueTargets(options.queueTargets, options.authorizedActorId);
   const queue =
     options.queueTargets.length > 0
       ? await buildStaticRebuildQueueBatch(
@@ -146,6 +152,11 @@ export async function buildImportAtomicBatch(
           })),
         )
       : { statements: [], expectedChanges: [], acceptedTargetCount: 0 };
+  if ((options.queueTargets.length > 0 &&
+      (queue.acceptedTargetCount < 1 || queue.statements.length < 1)) ||
+      queue.statements.length !== queue.expectedChanges.length) {
+    throw new Error("invalid_row");
+  }
   if (queue.statements.length > SPREADSHEET_MAX_STATIC_REBUILD_QUEUE_STATEMENTS) {
     throw new Error(SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED);
   }

@@ -3561,6 +3561,45 @@ test("MIG-0638 U02: nonce, multi-row import, strict audit and rebuild Queue are 
       assert.equal(stats.batches, batchesBeforeForged, "planning cannot execute D1");
     }
 
+    // All-skipped UPSERT must be nonce-only even when the route composer
+    // receives a nonempty queue. Wide fanout must enforce the same target
+    // shape and actor attribution as the small queue composer.
+    for (const queueTargets of [target("unexpected"), wideTargets]) {
+      await assert.rejects(() => buildImportAtomicBatch(
+        db, ctx, skipped, skippedClaims, options("skipped-queue", { queueTargets }),
+      ), { message: "invalid_row" });
+    }
+    const invalidTargets = [
+      { ...wideTargets[0], requestedByUserId: "other" },
+      { ...wideTargets[0], targetType: "not_a_target" },
+      { ...wideTargets[0], targetId: " " },
+      { ...wideTargets[0], targetId: "x".repeat(257) },
+      { ...wideTargets[0], reason: "bad\0reason" },
+      { ...wideTargets[0], reason: "x".repeat(129) },
+      null,
+    ];
+    for (const invalid of invalidTargets) {
+      for (const queueTargets of [[invalid], [invalid, ...wideTargets.slice(1)]]) {
+        await assert.rejects(() => buildImportAtomicBatch(
+          db, ctx, planned, claims, options("invalid-target", { queueTargets }),
+        ), { message: "invalid_row" });
+      }
+    }
+    const sparseWide = wideTargets.slice();
+    delete sparseWide[0];
+    await assert.rejects(() => buildImportAtomicBatch(
+      db, ctx, planned, claims, options("sparse-targets", { queueTargets: sparseWide }),
+    ), { message: "invalid_row" });
+    const noOp = await buildImportAtomicBatch(
+      db, ctx, skipped, skippedClaims, options("nonce-only", { queueTargets: [] }),
+    );
+    assert.deepEqual(noOp.expectedMutationChanges, [1]);
+    assert.equal(noOp.audits.length, 1);
+    assert.equal(noOp.staticRebuildWakeSource, undefined);
+    assert.equal(stats.batches, batchesBeforeForged);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 4);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 1);
+
     // Positive control: a legitimate audited UPSERT must continue to work
     // with the exact original before/after values and CAS snapshot binds.
     const freshClaims = claimsFor("dddddddd-dddd-4ddd-8ddd-dddddddddddd", "upsert");
