@@ -73,7 +73,7 @@ import {
 } from "./write.ts";
 import { readSpreadsheetJsonBody } from "./writeBody.ts";
 import {
-  buildSpreadsheetPreviewNonceConsumeSql,
+  prepareSpreadsheetAtomicImportBase,
   fetchSpreadsheetExistingImportRows,
   planSpreadsheetAtomicAuditedImport,
   planSpreadsheetImportMutations,
@@ -82,7 +82,6 @@ import {
   SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES,
   SPREADSHEET_IMPORT_APPLY_MAX_ROWS,
   SPREADSHEET_IMPORT_PREVIEW_MAX_ROWS,
-  spreadsheetMutationToBoundSql,
   validateSpreadsheetPlannedImportForeignKeys,
   assertSpreadsheetForeignKeyLookup,
   type SpreadsheetImportMutationPlan,
@@ -112,7 +111,7 @@ function normalizeInputRows(rawRows: unknown): Record<string, string | null>[] |
   });
 }
 
-async function buildImportAtomicBatch(
+export async function buildImportAtomicBatch(
   db: ServerCoreDb,
   ctx: SpreadsheetWriteTableContext,
   planned: SpreadsheetImportMutationPlan,
@@ -134,23 +133,9 @@ async function buildImportAtomicBatch(
     return planSpreadsheetAtomicAuditedImport(db, ctx, planned, claims, options);
   }
 
-  const nonce = buildSpreadsheetPreviewNonceConsumeSql(claims, options.consumedAt);
-  const nonceStatement = db.run(sql`
-    UPDATE "spreadsheet_import_runs" SET "consumed_at" = ${options.consumedAt}
-    WHERE "nonce" = ${claims.nonce}
-      AND "operator_user_id" = ${claims.operatorUserId}
-      AND "table_name" = ${claims.table}
-      AND "mode" = ${claims.mode}
-      AND "payload_hash" = ${claims.payloadHash}
-      AND "schema_fingerprint" = ${claims.schemaFingerprint}
-      AND "expires_at" = ${claims.expiresAt}
-      AND "created_at" = ${claims.issuedAt}
-      AND "consumed_at" IS NULL
-      AND "expires_at" >= ${options.consumedAt}
-  `);
-  const rowStatements = planned.mutations.map((plan) =>
-    db.run(spreadsheetMutationToBoundSql(ctx, plan)),
-  );
+  // Zero-target and wide-fanout imports require the same strict
+  // nonce, primary key and audit/bind validation as the small queue path.
+  const base = prepareSpreadsheetAtomicImportBase(db, ctx, planned, claims, options);
   const queue =
     options.queueTargets.length > 0
       ? await buildStaticRebuildQueueBatch(
@@ -164,16 +149,15 @@ async function buildImportAtomicBatch(
   if (queue.statements.length > SPREADSHEET_MAX_STATIC_REBUILD_QUEUE_STATEMENTS) {
     throw new Error(SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED);
   }
-  const mutationStatements = [nonceStatement, ...rowStatements, ...queue.statements];
+  const mutationStatements = [...base.mutationStatements, ...queue.statements];
   const expectedMutationChanges = [
-    1,
-    ...rowStatements.map(() => 1),
+    ...base.expectedMutationChanges,
     ...queue.expectedChanges,
   ];
   const input: AtomicAuditMutationInput = {
     mutationStatements,
     expectedMutationChanges,
-    audits: [nonce.audit, ...planned.mutations.map((m) => ({ ...m.audit }))],
+    audits: base.audits,
     callerQueryCount: options.callerQueryCount,
     preloaded: options.preloaded,
     staticRebuildWakeSource: queue.statements.length > 0 ? "admin" : undefined,

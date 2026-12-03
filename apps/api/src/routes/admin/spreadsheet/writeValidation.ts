@@ -1438,7 +1438,9 @@ function assertSpreadsheetImportAuditMatchesBinds(
  * foreign keys and derive authoritative Queue targets. Only then call this
  * composer and execute its result once via mutateWithAudit in a D1 batch.
  */
-export async function planSpreadsheetAtomicAuditedImport(
+// All RH-008 queue topologies share exact actor/schema/count/PK/audit-bind
+// validation. This only prepares statements; queue policy remains with the caller.
+export function prepareSpreadsheetAtomicImportBase(
   db: ServerCoreDb,
   ctx: SpreadsheetSqlTableContext,
   planned: SpreadsheetImportMutationPlan,
@@ -1447,10 +1449,8 @@ export async function planSpreadsheetAtomicAuditedImport(
     authorizedActorId: string;
     consumedAt: number;
     callerQueryCount: number;
-    queueTargets: readonly EnqueueStaticRebuildInput[];
-    preloaded?: PreloadedAuditContext;
   },
-): Promise<AtomicAuditMutationInput> {
+) {
   if (ctx.def.mode !== "editable") throw new Error("table_readonly");
   if (!planned || !Array.isArray(planned.mutations) ||
       ![planned.inserted, planned.updated, planned.skipped].every(
@@ -1557,6 +1557,28 @@ export async function planSpreadsheetAtomicAuditedImport(
     throw new Error("invalid_row");
   }
 
+  return {
+    mutationStatements: mutations,
+    expectedMutationChanges: mutations.map(() => 1),
+    audits: [nonce.audit, ...planned.mutations.map(m => ({ ...m.audit }))],
+  };
+}
+
+export async function planSpreadsheetAtomicAuditedImport(
+  db: ServerCoreDb,
+  ctx: SpreadsheetSqlTableContext,
+  planned: SpreadsheetImportMutationPlan,
+  claims: import("./importPreviewToken.ts").SpreadsheetImportPreviewClaims,
+  options: {
+    authorizedActorId: string;
+    consumedAt: number;
+    callerQueryCount: number;
+    queueTargets: readonly EnqueueStaticRebuildInput[];
+    preloaded?: PreloadedAuditContext;
+  },
+): Promise<AtomicAuditMutationInput> {
+  const base = prepareSpreadsheetAtomicImportBase(db, ctx, planned, claims, options);
+  const mutations = base.mutationStatements;
   // A changed import with unknown public effects cannot silently omit
   // durable invalidation. An all-skipped UPSERT only consumes its nonce.
   if (!Array.isArray(options.queueTargets) ||
@@ -1586,9 +1608,9 @@ export async function planSpreadsheetAtomicAuditedImport(
   const input: AtomicAuditMutationInput = {
     mutationStatements: [...mutations, ...queue.statements],
     expectedMutationChanges: [
-      ...mutations.map(() => 1), ...queue.expectedChanges,
+      ...base.expectedMutationChanges, ...queue.expectedChanges,
     ],
-    audits: [nonce.audit, ...planned.mutations.map(m => ({ ...m.audit }))],
+    audits: base.audits,
     callerQueryCount: options.callerQueryCount,
     preloaded: options.preloaded,
     staticRebuildWakeSource: queue.statements.length > 0 ? "admin" : undefined,

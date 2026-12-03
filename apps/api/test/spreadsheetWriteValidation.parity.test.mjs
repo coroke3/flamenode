@@ -3536,6 +3536,31 @@ test("MIG-0638 U02: nonce, multi-row import, strict audit and rebuild Queue are 
     }
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 1);
 
+    // Actual RH-008 fallback paths must not bypass strict plan validation.
+    const { buildImportAtomicBatch } = await import("../src/routes/admin/spreadsheet/import.ts");
+    const wideTargets = Array.from({ length: 9 }, (_, index) => target("wide-" + index)[0]);
+    for (const queueTargets of [[], wideTargets]) {
+      for (const { plan, token } of forgedValuePlans) {
+        await assert.rejects(() => buildImportAtomicBatch(
+          db, ctx, plan, token, options("fallback-bind", { queueTargets }),
+        ), { message: "invalid_row" });
+      }
+      await assert.rejects(() => buildImportAtomicBatch(
+        db, ctx, planned, { ...claims, columns: ["id"] },
+        options("fallback-schema", { queueTargets }),
+      ), { message: "preview_required" });
+      await assert.rejects(() => buildImportAtomicBatch(
+        db, ctx, planned, claims, options("fallback-actor", { queueTargets, authorizedActorId: "other" }),
+      ), { message: "preview_required" });
+      const candidate = await buildImportAtomicBatch(
+        db, ctx, planned, claims, options("fallback-valid", { queueTargets }),
+      );
+      assert.equal(candidate.audits.length, 3);
+      assert.deepEqual(candidate.expectedMutationChanges.slice(0, 3), [1, 1, 1]);
+      assert.equal(candidate.staticRebuildWakeSource, queueTargets.length ? "admin" : undefined);
+      assert.equal(stats.batches, batchesBeforeForged, "planning cannot execute D1");
+    }
+
     // Positive control: a legitimate audited UPSERT must continue to work
     // with the exact original before/after values and CAS snapshot binds.
     const freshClaims = claimsFor("dddddddd-dddd-4ddd-8ddd-dddddddddddd", "upsert");
