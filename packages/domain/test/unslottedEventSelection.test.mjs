@@ -86,6 +86,24 @@ test("MIG-0651: long repeated event selections do not require large intermediate
   // Each ID remains subject to the 64 UTF-16-unit cap after trimming.
   invalid(selection("event-a," + "x".repeat(65)));
   assert.equal(parseUnslottedEventIdFromForm(selection(" ,  event-a , event-a,  ")), "event-a");
+  // An empty token run may contain ECMAScript trim whitespace, but not
+  // zero-width space, NUL or interior whitespace in a nonempty event ID.
+  const blanks = ", \t,\u3000,\u00a0,\ufeff,\r\n,\v,\f,".repeat(4000);
+  for (const value of [blanks, blanks + "event-a", "event-a," + blanks,
+    "event-a," + blanks + "event-a", blanks + " event a " + blanks]) {
+    const expected = value.includes("event a") ? "event a" :
+      value.includes("event-a") ? "event-a" : null;
+    assert.equal(parseUnslottedEventIdFromForm(selection(value)), expected);
+  }
+  for (const nonblank of ["\u200b", "\u0000", "\u0085", "\u180e", "\u{1f680}", "\ud800"]) {
+    const form = selection(blanks + nonblank + blanks);
+    // Native FormData converts unpaired surrogates to scalar U+FFFD.
+    const scalar = new TextDecoder().decode(new TextEncoder().encode(nonblank));
+    assert.equal(parseUnslottedEventIdFromForm(form), scalar);
+    invalid(selection("event-a," + blanks + nonblank));
+  }
+  invalid(selection(blanks + "x".repeat(65)));
+  invalid(selection("event-a," + blanks + "event-b"));
 });
 
 

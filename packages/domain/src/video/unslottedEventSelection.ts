@@ -56,7 +56,18 @@ export function parseUnslottedEventIdFromForm(formData: FormData): string | null
   // unbounded array of comma-separated inputs (and a second Set allocation).
   let selected: string | null = null;
   let cursor = 0;
+  // At a known token boundary, a comma starts an empty token. Skip the
+  // contiguous comma/ECMAScript whitespace prefix natively rather than
+  // creating and trimming one empty substring per delimiter. Leading
+  // whitespace of the next nonempty token was discarded by trim() anyway.
+  const nextNonblank = /[^,\s]/g;
   while (cursor <= raw.length) {
+    if (raw.charCodeAt(cursor) === 44) {
+      nextNonblank.lastIndex = cursor;
+      const match = nextNonblank.exec(raw);
+      if (!match) break;
+      cursor = match.index;
+    }
     const comma = raw.indexOf(",", cursor);
     const end = comma === -1 ? raw.length : comma;
     const value = raw.slice(cursor, end).trim();
