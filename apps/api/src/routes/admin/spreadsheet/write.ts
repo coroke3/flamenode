@@ -2616,6 +2616,25 @@ function spreadsheetVideoReleaseSelectSql(count: number): string {
          LIMIT ${SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT + 1}`;
 }
 
+function spreadsheetFallbackVideoReleaseSelectSql(count: number): string {
+  const placeholders = Array.from({ length: count }, () => "(?)").join(", ");
+  // A genuinely absent video (e.g. pre-INSERT) is not a missing receipt.
+  // Return one explicit absence row per missing requested ID. Keep the old
+  // limit on real joined rows, separate from the bounded absence markers.
+  return `WITH requested(videoId) AS (VALUES ${placeholders}),
+         selected AS MATERIALIZED (
+           SELECT v."id" AS videoId, ve."event_id" AS eventId, v."primary_event_id" AS primaryEventId
+           FROM "videos" v
+           LEFT JOIN "video_events" ve ON ve."video_id" = v."id"
+           WHERE v."id" IN (SELECT videoId FROM requested)
+           LIMIT ${SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT + 1}
+         )
+         SELECT videoId, eventId, primaryEventId, 1 AS present FROM selected
+         UNION ALL
+         SELECT r.videoId, NULL, NULL, 0 FROM requested r
+         WHERE NOT EXISTS (SELECT 1 FROM "videos" v WHERE v."id" = r.videoId)`;
+}
+
 /**
  * #893 T06: combine all supported video_members FK lookup groups and the
  * release lookup in one bounded statement. Unsupported/over-limit plans use
@@ -4219,51 +4238,74 @@ export async function loadSpreadsheetVideoReleaseEvents(
     let overflow = false;
     try {
       const result = await db
-        .prepare(
-          spreadsheetVideoReleaseSelectSql(chunk.length),
-        )
+        .prepare(spreadsheetFallbackVideoReleaseSelectSql(chunk.length))
         .bind(...chunk)
-        .all<{ videoId: string; eventId: string | null; primaryEventId: string | null }>();
+        .all<unknown>();
       const rows = result.results;
-      if (result.success !== true || !Array.isArray(rows)) {
+      if (result.success !== true || !Array.isArray(rows) ||
+          rows.length > SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT + 1 + chunk.length) {
         throw new Error("invalid_snapshot");
       }
-      const rowCount = rows.length;
-      if (!Number.isSafeInteger(rowCount) || rowCount < 0) {
-        throw new Error("invalid_snapshot");
-      }
-      if (rowCount > SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT) {
-        overflow = true;
-      } else {
-        const requested = new Set(chunk);
-        for (let i = 0; i < rowCount; i++) {
-          const row = rows[i];
-          if (!row || typeof row !== "object" || Array.isArray(row) ||
-              !Object.hasOwn(row, "videoId") || !Object.hasOwn(row, "eventId") ||
-              !Object.hasOwn(row, "primaryEventId")) {
-            throw new Error("invalid_snapshot");
-          }
-          const { videoId, eventId, primaryEventId } = row;
-          if (typeof videoId !== "string" || !requested.has(videoId) ||
-              (eventId !== null && typeof eventId !== "string") ||
-              (primaryEventId !== null && typeof primaryEventId !== "string")) {
-            throw new Error("invalid_snapshot");
-          }
-          const eventIds = eventIdsByVideo.get(videoId) ?? new Set<string>();
-          for (const linkedId of [eventId, primaryEventId]) {
-            const normalized = linkedId?.trim();
-            if (normalized) {
-              eventIds.add(normalized);
-              linkedEventIds.add(normalized);
-            }
-          }
-          if (linkedEventIds.size > SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT) {
-            overflow = true;
-            break;
-          }
-          eventIdsByVideo.set(videoId, eventIds);
+      const requested = new Set(chunk);
+      const seen = new Map<string, {
+        present: 0 | 1;
+        primaryEventId: string | null;
+        eventIds: Set<string | null>;
+      }>();
+      const ownValue = (record: object, key: string | number): unknown => {
+        const field = Object.getOwnPropertyDescriptor(record, key);
+        if (!field || !Object.hasOwn(field, "value")) throw new Error("invalid_snapshot");
+        return field.value;
+      };
+      let presentRows = 0;
+      for (let i = 0; i < rows.length; i++) {
+        const row = ownValue(rows, i);
+        if (!row || typeof row !== "object" || Array.isArray(row)) {
+          throw new Error("invalid_snapshot");
         }
+        const videoId = ownValue(row, "videoId");
+        const eventId = ownValue(row, "eventId");
+        const primaryEventId = ownValue(row, "primaryEventId");
+        const present = ownValue(row, "present");
+        if (typeof videoId !== "string" || !requested.has(videoId) ||
+            (eventId !== null && typeof eventId !== "string") ||
+            (primaryEventId !== null && typeof primaryEventId !== "string") ||
+            (present !== 0 && present !== 1)) {
+          throw new Error("invalid_snapshot");
+        }
+        const previous = seen.get(videoId);
+        if (present === 0) {
+          if (previous || eventId !== null || primaryEventId !== null) {
+            throw new Error("invalid_snapshot");
+          }
+          seen.set(videoId, { present, primaryEventId, eventIds: new Set() });
+          continue;
+        }
+        // The real join yields unique (video, event) rows and a single
+        // primary event per video. Reject contradictory or duplicate data.
+        if (previous && (previous.present !== 1 ||
+            previous.primaryEventId !== primaryEventId || previous.eventIds.has(eventId))) {
+          throw new Error("invalid_snapshot");
+        }
+        const entry = previous ?? { present, primaryEventId, eventIds: new Set<string | null>() };
+        entry.eventIds.add(eventId);
+        seen.set(videoId, entry);
+        presentRows++;
+        const eventIds = eventIdsByVideo.get(videoId) ?? new Set<string>();
+        for (const linkedId of [eventId, primaryEventId]) {
+          const normalized = linkedId?.trim();
+          if (normalized) {
+            eventIds.add(normalized);
+            linkedEventIds.add(normalized);
+          }
+        }
+        eventIdsByVideo.set(videoId, eventIds);
       }
+      overflow = presentRows > SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT ||
+        linkedEventIds.size > SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT;
+      // A real LIMIT+1 overflow can legitimately omit later requested IDs.
+      // Otherwise every ID must have an existing or explicit absent row.
+      if (!overflow && seen.size !== requested.size) throw new Error("invalid_snapshot");
     } catch {
       throw new Error("spreadsheet_release_lookup_failed");
     }

@@ -1587,6 +1587,113 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0638 fallback release lookup distinguishes absent videos from incomplete receipts", async () => {
+    const { loadSpreadsheetVideoReleaseEvents } = await import("../src/routes/admin/spreadsheet/write.ts");
+    const sqlite = createSqlite();
+    try {
+      seed(sqlite);
+      insert(sqlite, "video_events", { video_id: "av-pending-1", event_id: "a-ended" });
+      sqlite.prepare("UPDATE videos SET primary_event_id='a-ended' WHERE id='av-pending-1'").run();
+      const d1 = createAtomicD1(sqlite);
+      const ids = ["av-pending-1", "new-video-absent", "av-overflow"];
+      const audits = ids.map(id => ({ table_name:"videos", before:null, after:{id} }));
+      const expectedRows = sqlite.prepare(
+        'SELECT v.id AS videoId,ve.event_id AS eventId,v.primary_event_id AS primaryEventId ' +
+        'FROM videos v LEFT JOIN video_events ve ON ve.video_id=v.id WHERE v.id IN (?,?,?) LIMIT 257'
+      ).all(...ids);
+      const expected = new Map();
+      for (const row of expectedRows) {
+        const events = new Set(expected.get(row.videoId) ?? []);
+        for (const id of [row.eventId,row.primaryEventId]) if (id?.trim()) events.add(id.trim());
+        expected.set(row.videoId,[...events]);
+      }
+      let reads = 0, getters = 0;
+      const run = transform => loadSpreadsheetVideoReleaseEvents({
+        prepare(query) {
+          return { bind(...params) {
+            assert.deepEqual(params,ids,"same three binds");
+            assert.match(query,/WITH requested\(videoId\) AS \(VALUES/i);
+            return { all: async () => {
+              reads++;
+              const receipt = await d1.prepare(query).bind(...params).all();
+              return { ...receipt, results: transform(receipt.results) };
+            } };
+          } };
+        },
+      }, audits);
+      const identity = rows => rows;
+      assert.deepEqual(await run(identity), {eventIdsByVideo:expected,reads:1});
+      assert.ok(expected.has("av-pending-1"));
+      assert.ok(!expected.has("new-video-absent"));
+      const validReads = reads;
+      const faults = [
+        () => [],
+        rows => rows.filter(row => row.videoId !== "av-pending-1"),
+        rows => rows.filter(row => row.present !== 0),
+        rows => [...rows,rows[0]],
+        rows => [...rows,rows.find(row => row.present === 0)],
+        rows => [...rows,{videoId:"av-pending-1",eventId:null,primaryEventId:null,present:0}],
+        rows => rows.map(row => row.present === 0 ? {...row,eventId:"wrong"} : row),
+        rows => rows.map((row,i) => i === 0 ? {...row,present:true} : row),
+        rows => rows.map((row,i) => i === 0 ? {...row,videoId:"unrequested"} : row),
+        rows => {
+          const result = [...rows]; delete result[0]; return result;
+        },
+        rows => {
+          const result = [...rows];
+          Object.defineProperty(result,0,{get(){getters++;return rows[0]}});
+          return result;
+        },
+        rows => rows.map((row,i) => i === 0 ? Object.create(row) : row),
+        rows => rows.map((row,i) => i === 0 ? Object.defineProperty({...row},"eventId",{
+          get(){getters++;return row.eventId},
+        }) : row),
+        rows => rows.map((row,i) => i === 0 ? {...row,eventId:42} : row),
+      ];
+      for (const transform of faults) {
+        await assert.rejects(run(transform),/spreadsheet_release_lookup_failed/);
+      }
+      assert.equal(reads,validReads+faults.length);
+      assert.equal(getters,0);
+      assert.equal(d1.stats.reads,reads);
+      assert.equal(d1.stats.batches,0);
+      assert.equal(d1.stats.writes,0);
+      assert.deepEqual(await loadSpreadsheetVideoReleaseEvents(d1,[]),{eventIdsByVideo:new Map(),reads:0});
+    } finally { sqlite.close(); }
+  });
+
+  test("MIG-0638 fallback release cap excludes explicit absence markers", async () => {
+    const { loadSpreadsheetVideoReleaseEvents, SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED } =
+      await import("../src/routes/admin/spreadsheet/write.ts");
+    const ids = Array.from({length:80},(_,i) => "cap-video-" + i);
+    const audits = ids.map(id => ({table_name:"videos",before:null,after:{id}}));
+    const absent = ids.slice(1).map(videoId => ({videoId,eventId:null,primaryEventId:null,present:0}));
+    for (const n of [255,256,257]) {
+      let reads = 0;
+      const present = Array.from({length:n},(_,i) =>
+        ({videoId:ids[0],eventId:"event-"+i,primaryEventId:null,present:1}));
+      const d1 = {prepare(sql) {
+        assert.match(sql,/LIMIT 257\b/);
+        return {bind(...params) {
+          assert.deepEqual(params,ids);
+          return {all:async () => {
+            reads++;
+            return {success:true,results:[...present,...absent]};
+          }};
+        }};
+      }};
+      if (n <= 256) {
+        const result = await loadSpreadsheetVideoReleaseEvents(d1,audits);
+        assert.equal(result.reads,1);
+        assert.deepEqual(result.eventIdsByVideo,new Map([[ids[0],present.map(row=>row.eventId)]]));
+      } else {
+        await assert.rejects(loadSpreadsheetVideoReleaseEvents(d1,audits),
+          {message:SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED});
+      }
+      assert.equal(reads,1);
+    }
+  });
+
   test("MIG-0638 U01/U02: release lookup rejects malformed receipts before mutation and nonce consumption", async () => {
     resetAllCaches();
     const { honoSqlite, honoD1, callHono } = createFixture();
