@@ -62,6 +62,8 @@ import {
   parseSpreadsheetCrudBody,
   buildSpreadsheetGuardedCrudPlanFromSnapshot,
   planSpreadsheetAtomicAuditedCrud,
+  prepareSpreadsheetAtomicCrudBase,
+  validateSpreadsheetCrudQueueTargets,
   planSpreadsheetGuardedCrud,
   prepareSpreadsheetImportMutationRows,
   prepareSpreadsheetGuardedCrudMutation,
@@ -76,7 +78,6 @@ import {
   SPREADSHEET_ATOMIC_MAX_REBUILD_TARGETS,
   SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES,
   SPREADSHEET_IMPORT_APPLY_MAX_ROWS,
-  spreadsheetMutationToBoundSql,
   type SpreadsheetAuditedSqlPlan,
   type SpreadsheetCrudMethod,
   type SpreadsheetForeignKey,
@@ -4488,7 +4489,7 @@ export function countingRawDb(rawDb: D1Database, counter: { reads: number }): D1
   } as D1Database;
 }
 
-async function buildCrudAtomicBatch(
+export async function buildCrudAtomicBatch(
   db: ServerCoreDb,
   ctx: SpreadsheetWriteTableContext,
   plan: SpreadsheetAuditedSqlPlan,
@@ -4505,18 +4506,22 @@ async function buildCrudAtomicBatch(
   ) {
     return planSpreadsheetAtomicAuditedCrud(db, ctx, plan, options);
   }
-  const mutation = db.run(spreadsheetMutationToBoundSql(ctx, plan));
+  // Same strict actor/PK/audit/bind admission regardless of Queue fanout.
+  const base = prepareSpreadsheetAtomicCrudBase(db, ctx, plan, options);
+  validateSpreadsheetCrudQueueTargets(options.queueTargets, options.authorizedActorId);
   const queue =
     options.queueTargets.length > 0
-      ? await buildStaticRebuildQueueBatch(db, [...options.queueTargets])
+      ? await buildStaticRebuildQueueBatch(db, options.queueTargets.map(target => ({
+          ...target, requestedByUserId: options.authorizedActorId,
+        })))
       : { statements: [], expectedChanges: [], acceptedTargetCount: 0 };
   if (queue.statements.length > SPREADSHEET_MAX_STATIC_REBUILD_QUEUE_STATEMENTS) {
     throw new Error(SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED);
   }
   const input: AtomicAuditMutationInput = {
-    mutationStatements: [mutation, ...queue.statements],
+    mutationStatements: [base.mutation, ...queue.statements],
     expectedMutationChanges: [1, ...queue.expectedChanges],
-    audits: [{ ...plan.audit }],
+    audits: [base.audit],
     callerQueryCount: options.callerQueryCount,
     preloaded: options.preloaded,
     staticRebuildWakeSource: queue.statements.length > 0 ? "admin" : undefined,

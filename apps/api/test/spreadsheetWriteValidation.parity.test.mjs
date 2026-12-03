@@ -3141,6 +3141,87 @@ test("MIG-0638 U01b: atomic CRUD composer commits mutation, audit and Queue toge
   }
 });
 
+
+test("MIG-0638 RH-004..006: every CRUD queue topology enforces strict actor/PK/audit/bind parity", async () => {
+  const { drizzle } = await import("drizzle-orm/d1");
+  const { createAdminD1, seedBase } = await import("./helpers/sqliteD1.mjs");
+  const { mutateWithAudit } = await import("@flamenode/server-core/audit/mutate");
+  const { buildCrudAtomicBatch } = await import("../src/routes/admin/spreadsheet/write.ts");
+  const { buildSpreadsheetAuditedInsert, buildSpreadsheetAuditedUpdate,
+    buildSpreadsheetAuditedDelete } = await import("../src/routes/admin/spreadsheet/writeValidation.ts");
+  const fixture = createAdminD1();
+  const { sqlite, stats } = fixture;
+  try {
+    seedBase(sqlite);
+    sqlite.exec("CREATE TABLE slots (id TEXT PRIMARY KEY NOT NULL, title TEXT, count INTEGER)");
+    sqlite.exec("INSERT INTO slots VALUES ('existing','before',NULL)");
+    const db = drizzle(fixture.db);
+    const columns = [
+      { name: "id", type: "TEXT", pk: 1, notNull: true },
+      { name: "title", type: "TEXT", pk: 0, notNull: false },
+      { name: "count", type: "INTEGER", pk: 0, notNull: false },
+    ];
+    const ctx = { def: resolveSpreadsheetTableDef("slots", true), primaryKeys: ["id"],
+      columns, columnNames: columns.map(c => c.name), quotedTable: '"slots"' };
+    const target = i => ({ targetType: "event_base", targetId: "ev-" + i,
+      reason: "admin_spreadsheet_change", priority: "normal", requestedByUserId: "admin-1" });
+    const options = queueTargets => ({ authorizedActorId: "admin-1", callerQueryCount: 3, queueTargets });
+    const plans = () => [
+      buildSpreadsheetAuditedInsert(ctx, { id: "new", title: "created" }, "admin-1"),
+      buildSpreadsheetAuditedUpdate(ctx, { id: "existing" },
+        { id: "existing", title: "before", count: null }, { title: "edited" }, "admin-1"),
+      buildSpreadsheetAuditedDelete(ctx, { id: "existing" },
+        { id: "existing", title: "before", count: null }, "admin-1"),
+    ];
+    const batches = stats.batches;
+    for (const targets of [[], [target(0)], Array.from({ length: 9 }, (_, i) => target(i))]) {
+      for (const plan of plans()) {
+        const primary = plan.audit.after ?? plan.audit.before;
+        const badAudit = plan.audit.after
+          ? { ...plan.audit, after: { ...primary, title: "forged" } }
+          : { ...plan.audit, before: { ...primary, title: "forged" } };
+        const badPlans = [
+          { ...plan, binds: ["foreign-write", ...plan.binds.slice(1)] },
+          { ...plan, binds: [...plan.binds.slice(0,-1), "different-last-cell"] },
+          { ...plan, audit: badAudit },
+          { ...plan, audit: { ...plan.audit, actor_user_id: "other" } },
+          { ...plan, audit: { ...plan.audit, target_id: "other" } },
+          { ...plan, audit: { ...plan.audit, strict: false } },
+          { ...plan, audit: { ...plan.audit, retention_class: "normal" } },
+          { ...plan, audit: { ...plan.audit, operation: "RESTORE" } },
+        ];
+        for (const bad of badPlans) {
+          await assert.rejects(() => buildCrudAtomicBatch(db, ctx, bad, options(targets)),
+            { message: "invalid_row" });
+        }
+        await assert.rejects(() => buildCrudAtomicBatch(db, ctx, plan,
+          { ...options(targets), authorizedActorId: "different" }), { message: "invalid_row" });
+        if (targets.length) {
+          const wrong = targets.map((target, i) => i ? target : { ...target, requestedByUserId: "other" });
+          await assert.rejects(() => buildCrudAtomicBatch(db, ctx, plan, options(wrong)),
+            { message: "invalid_row" });
+        }
+        const expected = JSON.parse(JSON.stringify(plan.audit));
+        const pending = buildCrudAtomicBatch(db, ctx, plan, options(targets));
+        if (plan.audit.after) plan.audit.after.title = "changed after admission";
+        if (plan.audit.before) plan.audit.before.title = "changed after admission";
+        const result = await pending;
+        assert.deepEqual(result.audits, [expected]);
+        assert.equal(result.expectedMutationChanges[0], 1);
+        assert.equal(result.staticRebuildWakeSource, targets.length ? "admin" : undefined);
+        assert.equal(stats.batches, batches);
+      }
+    }
+    const valid = await buildCrudAtomicBatch(db, ctx, plans()[0], options([]));
+    assert.deepEqual(valid.expectedMutationChanges, [1]);
+    await mutateWithAudit(db, valid);
+    assert.equal(sqlite.prepare("SELECT title FROM slots WHERE id='new'").get().title,"created");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n,1);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n,0);
+    assert.equal(stats.batches, batches + 1);
+  } finally { sqlite.close(); }
+});
+
 test("MIG-0638 U02: incomplete D1 result and non-scalar before-images reject rather than INSERT", async () => {
   const {
     prepareSpreadsheetImportMutationRows, fetchSpreadsheetExistingImportRows,

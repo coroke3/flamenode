@@ -818,18 +818,58 @@ export function buildSpreadsheetAuditedDelete(
  */
 export const SPREADSHEET_ATOMIC_MAX_REBUILD_TARGETS = 8;
 
-export async function planSpreadsheetAtomicAuditedCrud(
+/** Capture scalar audit cells before queue preparation can yield. This keeps
+ * the audited image pinned to the validated SQL binds, not caller-owned rows. */
+function captureSpreadsheetCrudAuditRow(row: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (row === null) return null;
+  if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("invalid_row");
+  const cells: [string, unknown][] = [];
+  for (const key of Object.keys(row)) {
+    const cell = Object.getOwnPropertyDescriptor(row, key);
+    if (!cell || !Object.hasOwn(cell, "value")) throw new Error("invalid_row");
+    const value: unknown = cell.value;
+    if (value !== null && typeof value !== "string" &&
+        (typeof value !== "number" || !Number.isFinite(value))) throw new Error("invalid_row");
+    cells.push([key, value]);
+  }
+  return Object.freeze(Object.fromEntries(cells));
+}
+
+export function validateSpreadsheetCrudQueueTargets(
+  queueTargets: readonly EnqueueStaticRebuildInput[],
+  authorizedActorId: string,
+): void {
+  if (!Array.isArray(queueTargets) ||
+      queueTargets.some(target =>
+        !target || !isStaticRebuildTargetType(target.targetType) ||
+        typeof target.targetId !== "string" || !target.targetId.trim() ||
+        typeof target.reason !== "string" || !target.reason.trim() ||
+        target.targetId.includes("\0") || target.reason.includes("\0") ||
+        target.targetId.length > 256 || target.reason.length > 128 ||
+        // Queued work must be attributed to the *same* authorized actor
+        // whose identity is recorded by the strict audit. Never trust a
+        // different requestedByUserId supplied by a future HTTP caller.
+        (target.requestedByUserId != null &&
+          target.requestedByUserId !== authorizedActorId))) {
+    throw new Error("invalid_row");
+  }
+}
+
+/** Common strict CRUD admission for all route queue topologies. No D1 query
+ * is executed here; the lazy mutation belongs to one audited atomic batch. */
+export function prepareSpreadsheetAtomicCrudBase(
   db: ServerCoreDb,
   ctx: SpreadsheetSqlTableContext,
   plan: SpreadsheetAuditedSqlPlan,
-  options: {
-    authorizedActorId: string;
-    callerQueryCount: number;
-    queueTargets: readonly EnqueueStaticRebuildInput[];
-    preloaded?: PreloadedAuditContext;
-  },
-): Promise<AtomicAuditMutationInput> {
-  const audit = plan?.audit;
+  options: { authorizedActorId: string; callerQueryCount: number },
+) {
+  if (!plan?.audit || !Array.isArray(plan.binds)) throw new Error("invalid_row");
+  const audit = {
+    ...plan.audit,
+    before: captureSpreadsheetCrudAuditRow(plan.audit.before),
+    after: captureSpreadsheetCrudAuditRow(plan.audit.after),
+  };
+  const captured = { statement: plan.statement, binds: [...plan.binds], audit };
   if (!audit || audit.table_name !== ctx.def.table ||
       typeof options?.authorizedActorId !== "string" ||
       !options.authorizedActorId.trim() ||
@@ -840,22 +880,6 @@ export async function planSpreadsheetAtomicAuditedCrud(
       !["CREATE", "UPDATE", "DELETE"].includes(audit.operation) ||
       !Number.isSafeInteger(options.callerQueryCount) ||
       options.callerQueryCount < 1 || options.callerQueryCount > 50) {
-    throw new Error("invalid_row");
-  }
-  if (!Array.isArray(options.queueTargets) ||
-      options.queueTargets.length < 1 ||
-      options.queueTargets.length > SPREADSHEET_ATOMIC_MAX_REBUILD_TARGETS ||
-      options.queueTargets.some(target =>
-        !target || !isStaticRebuildTargetType(target.targetType) ||
-        typeof target.targetId !== "string" || !target.targetId.trim() ||
-        typeof target.reason !== "string" || !target.reason.trim() ||
-        target.targetId.includes("\0") || target.reason.includes("\0") ||
-        target.targetId.length > 256 || target.reason.length > 128 ||
-        // Queued work must be attributed to the *same* authorized actor
-        // whose identity is recorded by the strict audit. Never trust a
-        // different requestedByUserId supplied by a future HTTP caller.
-        (target.requestedByUserId != null &&
-          target.requestedByUserId !== options.authorizedActorId))) {
     throw new Error("invalid_row");
   }
   // Keep the legacy writer identity until Issue #674's versioned-history
@@ -880,17 +904,38 @@ export async function planSpreadsheetAtomicAuditedCrud(
   if (audit.target_id !== spreadsheetRecordIdFromPk(pk)) throw new Error("invalid_row");
   if (audit.operation === "CREATE") {
     if (audit.before !== null || audit.after === null ||
-        !plan.statement.startsWith("INSERT INTO ")) throw new Error("invalid_row");
+        !captured.statement.startsWith("INSERT INTO ")) throw new Error("invalid_row");
   } else if (audit.operation === "DELETE") {
     if (audit.after !== null || audit.before === null ||
-        !plan.statement.startsWith("DELETE FROM ")) throw new Error("invalid_row");
+        !captured.statement.startsWith("DELETE FROM ")) throw new Error("invalid_row");
   } else {
     if (!audit.before || !audit.after ||
         JSON.stringify(normalizeSnapshotPk(audit.before)) !== JSON.stringify(pk) ||
-        !plan.statement.startsWith("UPDATE ")) throw new Error("invalid_row");
+        !captured.statement.startsWith("UPDATE ")) throw new Error("invalid_row");
   }
+  assertSpreadsheetAuditMatchesBinds(ctx, captured);
   // Compile a non-executing D1 RunnableQuery, not a separately awaited DML.
-  const mutation = db.run(spreadsheetMutationToBoundSql(ctx, plan));
+  const mutation = db.run(spreadsheetMutationToBoundSql(ctx, captured));
+  return { mutation, audit };
+}
+
+export async function planSpreadsheetAtomicAuditedCrud(
+  db: ServerCoreDb,
+  ctx: SpreadsheetSqlTableContext,
+  plan: SpreadsheetAuditedSqlPlan,
+  options: {
+    authorizedActorId: string;
+    callerQueryCount: number;
+    queueTargets: readonly EnqueueStaticRebuildInput[];
+    preloaded?: PreloadedAuditContext;
+  },
+): Promise<AtomicAuditMutationInput> {
+  const base = prepareSpreadsheetAtomicCrudBase(db, ctx, plan, options);
+  validateSpreadsheetCrudQueueTargets(options.queueTargets, options.authorizedActorId);
+  if (options.queueTargets.length < 1 ||
+      options.queueTargets.length > SPREADSHEET_ATOMIC_MAX_REBUILD_TARGETS) {
+    throw new Error("invalid_row");
+  }
   const queue = await buildStaticRebuildQueueBatch(db, options.queueTargets.map(target => ({
     ...target,
     requestedByUserId: options.authorizedActorId,
@@ -901,9 +946,9 @@ export async function planSpreadsheetAtomicAuditedCrud(
     throw new Error("invalid_row");
   }
   const input: AtomicAuditMutationInput = {
-    mutationStatements: [mutation, ...queue.statements],
+    mutationStatements: [base.mutation, ...queue.statements],
     expectedMutationChanges: [1, ...queue.expectedChanges],
-    audits: [{ ...audit }],
+    audits: [base.audit],
     callerQueryCount: options.callerQueryCount,
     preloaded: options.preloaded,
     staticRebuildWakeSource: "admin",
@@ -1372,13 +1417,12 @@ export function buildSpreadsheetPreviewNonceConsumeSql(
  * *bind values* describe the before/after images persisted in audit_logs.
  * Keep this pure and fail closed before constructing any D1 batch.
  */
-function assertSpreadsheetImportAuditMatchesBinds(
+function assertSpreadsheetAuditMatchesBinds(
   ctx: SpreadsheetSqlTableContext,
   plan: SpreadsheetAuditedSqlPlan,
 ): void {
   const after = plan.audit.after;
-  if (!after || typeof after !== "object" || Array.isArray(after) ||
-      !Array.isArray(plan.binds)) throw new Error("invalid_row");
+  if (!Array.isArray(plan.binds)) throw new Error("invalid_row");
   const nonGenerated = ctx.columns.filter(column => !column.generated).map(column => column.name);
   const exactKeys = (row: Record<string, unknown>, columns: readonly string[]): boolean =>
     Object.keys(row).length === columns.length &&
@@ -1390,6 +1434,18 @@ function assertSpreadsheetImportAuditMatchesBinds(
     expected.length === plan.binds.length &&
     expected.every((value, i) => Object.is(value, plan.binds[i]));
 
+  if (plan.audit.operation === "DELETE") {
+    const before = plan.audit.before;
+    const columns = ctx.columns.map(column => column.name);
+    if (after !== null || !before || typeof before !== "object" ||
+        Array.isArray(before) || !exactKeys(before, columns) ||
+        !equalsBinds([
+          ...ctx.primaryKeys.map(name => String(before[name])),
+          ...columns.map(name => before[name] as string | number | null),
+        ])) throw new Error("invalid_row");
+    return;
+  }
+  if (!after || typeof after !== "object" || Array.isArray(after)) throw new Error("invalid_row");
   if (plan.audit.operation === "CREATE") {
     if (!exactKeys(after, nonGenerated) ||
         !equalsBinds(nonGenerated.map(name => after[name] as string | number | null))) {
@@ -1547,7 +1603,7 @@ export function prepareSpreadsheetAtomicImportBase(
     }
     // Prove every SQL bind matches the audit before/after image; only then
     // allow the canonical SQL compiler to construct a runnable D1 statement.
-    assertSpreadsheetImportAuditMatchesBinds(ctx, plan);
+    assertSpreadsheetAuditMatchesBinds(ctx, plan);
     // Converts only canonical table-specific INSERT/UPDATE SQL into lazy D1
     // RunnableQueries. All changes=1 assertions remain inside one batch.
     mutations.push(db.run(spreadsheetMutationToBoundSql(ctx, plan)));
