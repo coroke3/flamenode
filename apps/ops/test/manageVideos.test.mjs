@@ -280,7 +280,7 @@ test("MIG-0724 U01: deferred receipts are scoped to video, event, authority epoc
   }
 });
 
-test("MIG-0724 U01: old completion cannot unlock a new same-video authority's in-flight quick approval", async () => {
+test("MIG-0724 U01: target write lease serializes the same video/event across authority epochs", async () => {
   const old = deferred(), current = deferred(), calls = [], refreshes = [];
   const actionA = fd => { calls.push(["A", fd.get("video_id")]); return old.promise; };
   const actionB = fd => { calls.push(["B", fd.get("video_id")]); return current.promise; };
@@ -292,14 +292,19 @@ test("MIG-0724 U01: old completion cannot unlock a new same-video authority's in
   try {
     await ui.click("承認");
     await ui.render(render("B", actionB));
-    await ui.click("承認");
-    assert.deepEqual(calls, [["A", "v1"], ["B", "v1"]]);
-    await React.act(async () => old.resolve({ ok: true, pendingPublicReflection: true }));
     assert.equal(ui.target.querySelector("button").disabled, true);
-    assert.deepEqual(refreshes, []);
+    assert.match(ui.target.textContent, /別の画面で開始した同じ作品の更新処理が完了するまでお待ちください/);
+    await ui.click("承認");
+    assert.deepEqual(calls, [["A", "v1"]], "a new authority cannot race the unresolved target write");
+    await React.act(async () => old.resolve({ ok: true, pendingPublicReflection: true }));
+    assert.equal(ui.target.querySelector("button").disabled, false);
+    assert.deepEqual(refreshes, ["B"], "the newly mounted authority refreshes after the old target lease settles");
     assert.doesNotMatch(ui.target.textContent, /公開ページへの反映は/);
+    await ui.click("承認");
+    assert.deepEqual(calls, [["A", "v1"], ["B", "v1"]], "a second write requires an explicit new click");
+    assert.equal(ui.target.querySelector("button").disabled, true);
     await React.act(async () => current.resolve({ ok: true, pendingPublicReflection: true }));
-    assert.deepEqual(refreshes, ["B"]);
+    assert.deepEqual(refreshes, ["B", "B"]);
     assert.equal(ui.target.querySelector("button").disabled, false);
     assert.match(ui.target.textContent, /公開ページへの反映は/);
   } finally { await ui.cleanup(); }
@@ -388,6 +393,62 @@ test("MIG-0724 U01: adapter replacement fences receipts but cannot release the s
         assert.equal(ui.target.querySelector('[aria-busy="true"]'), null);
         assert.match(ui.target.textContent, /公開ページへの反映は/);
       } finally { await ui.cleanup(); }
+    }
+  }
+});
+
+test("MIG-0724 U01: document-scoped target lease survives route unmount and same-target remount", async () => {
+  for (const kind of ["approve", "status", "quick"]) {
+    const first = deferred(), second = deferred(), calls = [], refreshes = [];
+    const action = fd => {
+      calls.push(Object.fromEntries(fd.entries()));
+      return calls.length === 1 ? first.promise : second.promise;
+    };
+    const noop = async () => ({ ok: true });
+    const node = () => {
+      const common = {
+        videoId: "v1", hiddenFields: { event_id: "e1" }, authorizationEpoch: "authority-a",
+        onRefresh: () => refreshes.push(true), onNavigate: () => {},
+      };
+      if (kind === "approve") return h(VideoApproveActions, {
+        ...common, currentStatus: "pending", approveAction: noop, approveAndNextAction: action,
+      });
+      if (kind === "quick") return h(VideoReviewQuickApproveButton, { ...common, action });
+      return h(VideoStatusForm, {
+        ...common, currentStatus: "pending", statuses: MANAGE_STATUS_VALUES, action,
+        formIdPrefix: "remount-race", statusLabel: "変更", submitLabel: "保存",
+      });
+    };
+    let firstUi = null, secondUi = null;
+    try {
+      firstUi = await mounted(node());
+      if (kind === "status") { await firstUi.change("public"); await firstUi.submit(); }
+      else await firstUi.click(kind === "approve" ? "承認して次へ" : "承認");
+      assert.equal(calls.length, 1, kind + ": first route dispatch");
+      assert.ok(firstUi.target.querySelector('[aria-busy="true"]'), kind + ": first route is busy");
+      await firstUi.cleanup();
+      firstUi = null;
+
+      secondUi = await mounted(node());
+      assert.ok(secondUi.target.querySelector('[aria-busy="true"]'), kind + ": remounted route inherits the lease");
+      assert.match(secondUi.target.textContent, /別の画面で開始した同じ作品の更新処理が完了するまでお待ちください/);
+      if (kind === "status") { await secondUi.change("public"); await secondUi.submit(); }
+      else await secondUi.click(kind === "approve" ? "承認して次へ" : "承認");
+      assert.equal(calls.length, 1, kind + ": remount cannot dispatch a duplicate before settlement");
+
+      await React.act(async () => first.resolve({ ok: true, pendingPublicReflection: true }));
+      assert.equal(secondUi.target.querySelector('[aria-busy="true"]'), null, kind + ": lease releases after settlement");
+      assert.deepEqual(refreshes, [true], kind + ": remounted view refreshes once after the old request settles");
+
+      if (kind === "status") { await secondUi.change("private"); await secondUi.submit(); }
+      else await secondUi.click(kind === "approve" ? "承認して次へ" : "承認");
+      assert.equal(calls.length, 2, kind + ": retry requires an explicit user action after settlement");
+      assert.ok(secondUi.target.querySelector('[aria-busy="true"]'), kind + ": second explicit request owns the lease");
+      await React.act(async () => second.resolve({ ok: true, pendingPublicReflection: true }));
+      assert.deepEqual(refreshes, [true, true], kind + ": current request refreshes after its own success");
+    } finally {
+      if (firstUi) await firstUi.cleanup();
+      if (secondUi) await secondUi.cleanup();
     }
   }
 });

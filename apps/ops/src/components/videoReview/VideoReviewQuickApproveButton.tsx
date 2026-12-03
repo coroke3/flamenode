@@ -1,5 +1,9 @@
 import * as React from "react";
-import { COMMUNICATION_ERROR_MESSAGE, PUBLIC_REFLECTION_DELAY_MESSAGE, reviewMutationScopeKey, type ReviewAction } from "./shared.js";
+import {
+  acquireReviewMutationLease, COMMUNICATION_ERROR_MESSAGE, PUBLIC_REFLECTION_DELAY_MESSAGE,
+  REVIEW_MUTATION_PENDING_MESSAGE, reviewMutationLeaseKey, reviewMutationScopeKey,
+  useReviewMutationInFlight, type ReviewAction,
+} from "./shared.js";
 
 export interface VideoReviewQuickApproveButtonProps {
   videoId: string;
@@ -20,6 +24,16 @@ function ScopedQuickApproveButton({
 }: VideoReviewQuickApproveButtonProps): React.ReactElement {
   const [submitting, setSubmitting] = React.useState(false);
   const inFlight = React.useRef(false);
+  const mutationLeaseKey = reviewMutationLeaseKey(videoId, hiddenFields);
+  const sharedInFlight = useReviewMutationInFlight(mutationLeaseKey);
+  const refreshAfterExternalLease = React.useRef(sharedInFlight && !inFlight.current);
+  React.useEffect(() => {
+    if (sharedInFlight && !inFlight.current) refreshAfterExternalLease.current = true;
+    else if (!sharedInFlight && refreshAfterExternalLease.current) {
+      refreshAfterExternalLease.current = false;
+      onRefresh();
+    }
+  }, [sharedInFlight, onRefresh]);
   const [error, setError] = React.useState<string | null>(null);
   const [pendingPublicReflection, setPendingPublicReflection] = React.useState(false);
   const scopeRef = React.useRef<object | null>(null);
@@ -34,6 +48,8 @@ function ScopedQuickApproveButton({
   const onApprove = () => {
     const scope = scopeRef.current;
     if (!scope || inFlight.current) return;
+    const releaseLease = acquireReviewMutationLease(mutationLeaseKey);
+    if (!releaseLease) return;
     inFlight.current = true;
     setSubmitting(true);
     setError(null);
@@ -60,18 +76,22 @@ function ScopedQuickApproveButton({
         // Only this mounted instance can own this lock. Adapter rotation must
         // not start another write before the original request settles.
         inFlight.current = false;
+        releaseLease();
         if (scopeRef.current !== null) {
           setSubmitting(false);
         }
       }
     })();
   };
+  const busy = submitting || sharedInFlight;
+  const waitingForOtherView = sharedInFlight && !inFlight.current;
   return (
     <span className="video-review-quick">
       <button type="button" className="fn-btn fn-btn-primary fn-btn-sm"
-        disabled={submitting} aria-busy={submitting} onClick={onApprove}>
+        disabled={busy} aria-busy={busy} onClick={onApprove}>
         承認
       </button>
+      {waitingForOtherView ? <span role="status" className="video-review-delay">{REVIEW_MUTATION_PENDING_MESSAGE}</span> : null}
       {error ? <span role="alert" className="video-review-error">{error}</span> : null}
       {pendingPublicReflection ? (
         <span className="video-review-delay">{PUBLIC_REFLECTION_DELAY_MESSAGE}</span>

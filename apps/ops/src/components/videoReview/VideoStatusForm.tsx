@@ -84,6 +84,16 @@ function ScopedVideoStatusForm({
   const [reasonCategory, setReasonCategory] = React.useState<string>("operator_decision");
   const [submitting, setSubmitting] = React.useState(false);
   const inFlight = React.useRef(false);
+  const mutationLeaseKey = reviewMutationLeaseKey(videoId, hiddenFields);
+  const sharedInFlight = useReviewMutationInFlight(mutationLeaseKey);
+  const refreshAfterExternalLease = React.useRef(sharedInFlight && !inFlight.current);
+  React.useEffect(() => {
+    if (sharedInFlight && !inFlight.current) refreshAfterExternalLease.current = true;
+    else if (!sharedInFlight && refreshAfterExternalLease.current) {
+      refreshAfterExternalLease.current = false;
+      onRefresh();
+    }
+  }, [sharedInFlight, onRefresh]);
   const [error, setError] = React.useState<string | null>(null);
   const [success, setSuccess] = React.useState(false);
   const [successMessage, setSuccessMessage] = React.useState<string | null>(null);
@@ -101,6 +111,8 @@ function ScopedVideoStatusForm({
     setReasonCategory("operator_decision");
     return () => { scopeRef.current = null; };
   }, [action]);
+  const busy = submitting || sharedInFlight;
+  const waitingForOtherView = sharedInFlight && !inFlight.current;
   const requiresReason = allowVoidReason && status === "voided";
   const requiresCaseId = allowVoidReason && currentStatus === "voided" && status !== "voided";
   const statusOptions = React.useMemo<VideoVisibilityStatus[]>(() => {
@@ -125,6 +137,8 @@ function ScopedVideoStatusForm({
       setError("voided解除には open な moderation case_id が必要です。");
       return;
     }
+    const releaseLease = acquireReviewMutationLease(mutationLeaseKey);
+    if (!releaseLease) return;
     inFlight.current = true;
     setSubmitting(true);
     setError(null);
@@ -167,6 +181,7 @@ function ScopedVideoStatusForm({
         // Only this mounted instance can own this lock. Adapter rotation must
         // not start another write before the original request settles.
         inFlight.current = false;
+        releaseLease();
         if (scopeRef.current !== null) {
           setSubmitting(false);
         }
@@ -177,7 +192,7 @@ function ScopedVideoStatusForm({
     <form onSubmit={onSubmit} className="video-review-status-form">
       <label className="fn-label" htmlFor={`${formIdPrefix}-status`}>{statusLabel}</label>
       <select id={`${formIdPrefix}-status`} className="fn-select" value={status}
-        onChange={e => setStatus(e.target.value)} disabled={submitting}>
+        onChange={e => setStatus(e.target.value)} disabled={busy}>
         {statusOptions.map(value => <option key={value} value={value}>
           {formatStatusOption(value, optionDescription)}
         </option>)}
@@ -185,7 +200,7 @@ function ScopedVideoStatusForm({
       {requiresReason ? <>
         <label className="fn-label" htmlFor={`${formIdPrefix}-void-category`}>無効化カテゴリ</label>
         <select id={`${formIdPrefix}-void-category`} className="fn-select" value={reasonCategory}
-          onChange={e => setReasonCategory(e.target.value)} disabled={submitting}>
+          onChange={e => setReasonCategory(e.target.value)} disabled={busy}>
           {REASON_CATEGORIES.map(value => <option key={value} value={value}>
             {VOID_REASON_LABELS[value]} ({value})
           </option>)}
@@ -193,16 +208,17 @@ function ScopedVideoStatusForm({
         <label className="fn-label" htmlFor={`${formIdPrefix}-reason`}>理由 (必須)</label>
         <textarea id={`${formIdPrefix}-reason`} className="fn-input" rows={3} maxLength={500}
           placeholder="例: 重複投稿のため無効化 / X ID の本人確認が必要"
-          value={reason} onChange={e => setReason(e.target.value)} disabled={submitting} />
+          value={reason} onChange={e => setReason(e.target.value)} disabled={busy} />
       </> : null}
       {requiresCaseId ? <p className="fn-muted" id={`${formIdPrefix}-case-id`}>
         {openVoidCaseId ? `voided解除に case_id=${openVoidCaseId} を送信します。`
           : "voided解除には open な moderation case が必要です。先にモデレーション画面で case を確認してください。"}
       </p> : null}
       <button type="submit" className="fn-btn fn-btn-primary" aria-busy={submitting}
-        disabled={submitting || status === currentStatus || (requiresCaseId && !openVoidCaseId?.trim())}>
+        disabled={busy || status === currentStatus || (requiresCaseId && !openVoidCaseId?.trim())} aria-busy={busy}>
         {submitLabel}
       </button>
+      {waitingForOtherView ? <p role="status" className="fn-muted">{REVIEW_MUTATION_PENDING_MESSAGE}</p> : null}
       {error ? <p role="alert" className="video-review-error">
         {showMessageIcons ? "注意: " : null}{error}
       </p> : null}

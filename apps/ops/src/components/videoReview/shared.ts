@@ -102,6 +102,8 @@ export function formatRelative(sec: number, now = Date.now() / 1000): string {
 }
 
 
+import * as React from "react";
+
 /** Identity of a committed review view, not an authorization decision.
  * The future authorized host must rotate authorizationEpoch on principal or
  * permission-scope change. Canonical field ordering avoids remount on a
@@ -112,4 +114,99 @@ export function reviewMutationScopeKey(
 ): string {
   const fields = Object.entries(hiddenFields ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   return JSON.stringify([videoId, authorizationEpoch ?? null, fields]);
+}
+
+/** User-facing state when another mounted route owns this target's write lease. */
+export const REVIEW_MUTATION_PENDING_MESSAGE =
+  "別の画面で開始した同じ作品の更新処理が完了するまでお待ちください。";
+
+type ReviewMutationLeaseEntry = {
+  inFlight: boolean;
+  listeners: Set<() => void>;
+};
+
+// The lease survives SPA route unmount/remount but is discarded with its
+// browser Document. It stores only target identity and a boolean, never a
+// FormData body, credential, or mutation receipt.
+const reviewMutationLeaseStores = new WeakMap<Document, Map<string, ReviewMutationLeaseEntry>>();
+
+function currentReviewMutationLeaseStore(): Map<string, ReviewMutationLeaseEntry> | null {
+  if (typeof document === "undefined") return null;
+  let store = reviewMutationLeaseStores.get(document);
+  if (!store) {
+    store = new Map();
+    reviewMutationLeaseStores.set(document, store);
+  }
+  return store;
+}
+
+function getOrCreateReviewMutationLeaseEntry(
+  store: Map<string, ReviewMutationLeaseEntry>,
+  key: string,
+): ReviewMutationLeaseEntry {
+  let entry = store.get(key);
+  if (!entry) {
+    entry = { inFlight: false, listeners: new Set() };
+    store.set(key, entry);
+  }
+  return entry;
+}
+
+function notifyReviewMutationLeaseEntry(entry: ReviewMutationLeaseEntry): void {
+  for (const listener of [...entry.listeners]) {
+    try { listener(); } catch { /* A subscriber cannot retain a completed write lease. */ }
+  }
+}
+
+/** Side-effect serialization key: one active write per video/event, even across authority epochs. */
+export function reviewMutationLeaseKey(
+  videoId: string,
+  hiddenFields?: Record<string, string>,
+): string {
+  const eventContext = ["event_id", "review_event_id"]
+    .filter((key) => Object.prototype.hasOwnProperty.call(hiddenFields ?? {}, key))
+    .map((key) => [key, hiddenFields![key]]);
+  return JSON.stringify([videoId, eventContext]);
+}
+
+/** Subscribe to the current document's pending write for this video/event target. */
+export function useReviewMutationInFlight(leaseKey: string): boolean {
+  const subscribe = React.useCallback((listener: () => void) => {
+    const store = currentReviewMutationLeaseStore();
+    if (!store) return () => {};
+    const entry = getOrCreateReviewMutationLeaseEntry(store, leaseKey);
+    entry.listeners.add(listener);
+    return () => {
+      entry.listeners.delete(listener);
+      if (!entry.inFlight && entry.listeners.size === 0 && store.get(leaseKey) === entry) {
+        store.delete(leaseKey);
+      }
+    };
+  }, [leaseKey]);
+  const getSnapshot = React.useCallback(() => {
+    const store = currentReviewMutationLeaseStore();
+    return store?.get(leaseKey)?.inFlight ?? false;
+  }, [leaseKey]);
+  return React.useSyncExternalStore(subscribe, getSnapshot, () => false);
+}
+
+/** Acquire an explicit user-action lease; null means another write owns the target or there is no browser Document. */
+export function acquireReviewMutationLease(leaseKey: string): (() => void) | null {
+  const store = currentReviewMutationLeaseStore();
+  if (!store) return null;
+  const entry = getOrCreateReviewMutationLeaseEntry(store, leaseKey);
+  if (entry.inFlight) return null;
+  entry.inFlight = true;
+  notifyReviewMutationLeaseEntry(entry);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (store.get(leaseKey) !== entry || !entry.inFlight) return;
+    entry.inFlight = false;
+    notifyReviewMutationLeaseEntry(entry);
+    if (entry.listeners.size === 0 && store.get(leaseKey) === entry) {
+      store.delete(leaseKey);
+    }
+  };
 }

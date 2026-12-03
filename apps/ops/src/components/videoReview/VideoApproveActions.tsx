@@ -1,5 +1,9 @@
 import * as React from "react";
-import { COMMUNICATION_ERROR_MESSAGE, PUBLIC_REFLECTION_DELAY_MESSAGE, reviewMutationScopeKey, type ReviewAction } from "./shared.js";
+import {
+  acquireReviewMutationLease, COMMUNICATION_ERROR_MESSAGE, PUBLIC_REFLECTION_DELAY_MESSAGE,
+  REVIEW_MUTATION_PENDING_MESSAGE, reviewMutationLeaseKey, reviewMutationScopeKey,
+  useReviewMutationInFlight, type ReviewAction,
+} from "./shared.js";
 
 export interface VideoApproveActionsProps {
   videoId: string;
@@ -26,6 +30,16 @@ function ScopedVideoApproveActions({
 }: VideoApproveActionsProps): React.ReactElement {
   const [pendingMode, setPendingMode] = React.useState<"approve" | "next" | null>(null);
   const inFlight = React.useRef(false);
+  const mutationLeaseKey = reviewMutationLeaseKey(videoId, hiddenFields);
+  const sharedInFlight = useReviewMutationInFlight(mutationLeaseKey);
+  const refreshAfterExternalLease = React.useRef(sharedInFlight && !inFlight.current);
+  React.useEffect(() => {
+    if (sharedInFlight && !inFlight.current) refreshAfterExternalLease.current = true;
+    else if (!sharedInFlight && refreshAfterExternalLease.current) {
+      refreshAfterExternalLease.current = false;
+      onRefresh();
+    }
+  }, [sharedInFlight, onRefresh]);
   const [error, setError] = React.useState<string | null>(null);
   const [success, setSuccess] = React.useState(false);
   const [pendingPublicReflection, setPendingPublicReflection] = React.useState(false);
@@ -42,6 +56,8 @@ function ScopedVideoApproveActions({
   const run = (mode: "approve" | "next") => {
     const scope = scopeRef.current;
     if (!scope || inFlight.current) return;
+    const releaseLease = acquireReviewMutationLease(mutationLeaseKey);
+    if (!releaseLease) return;
     inFlight.current = true;
     setPendingMode(mode);
     setError(null);
@@ -72,20 +88,24 @@ function ScopedVideoApproveActions({
         // Only this mounted instance can own this lock. Adapter rotation must
         // not start another write before the original request settles.
         inFlight.current = false;
+        releaseLease();
         if (scopeRef.current !== null) {
           setPendingMode(null);
         }
       }
     })();
   };
+  const busy = pendingMode !== null || sharedInFlight;
+  const waitingForOtherView = sharedInFlight && !inFlight.current;
   return (
     <div className="video-review-action-stack">
       <div className="video-review-actions">
         <button type="button" className="fn-btn fn-btn-primary fn-btn-sm"
-          disabled={pendingMode !== null} aria-busy={pendingMode === "approve"} onClick={() => run("approve")}>承認</button>
+          disabled={busy} aria-busy={busy} onClick={() => run("approve")}>承認</button>
         <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm"
-          disabled={pendingMode !== null} aria-busy={pendingMode === "next"} onClick={() => run("next")}>承認して次へ</button>
+          disabled={busy} aria-busy={busy} onClick={() => run("next")}>承認して次へ</button>
       </div>
+      {waitingForOtherView ? <p role="status" className="fn-muted">{REVIEW_MUTATION_PENDING_MESSAGE}</p> : null}
       {error ? <p role="alert" className="video-review-error">{error}</p> : null}
       {success ? <div role="status" className="video-review-success">承認しました。
         {pendingPublicReflection ? <p className="fn-muted">{PUBLIC_REFLECTION_DELAY_MESSAGE}</p> : null}
