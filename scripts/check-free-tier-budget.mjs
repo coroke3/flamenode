@@ -19,6 +19,10 @@ import {
   QUEUE_NAMES,
   QUEUE_BINDING_NAMES,
 } from "../src/lib/queues/wakeBudget.ts";
+import { R2_FREE_TIER_LIMITS } from "./report-free-tier-r2-usage.mjs";
+import { KV_FREE_TIER_LIMITS } from "./report-free-tier-kv-usage.mjs";
+import { D1_FREE_TIER_LIMITS } from "./report-free-tier-d1-usage.mjs";
+import { QUEUE_FREE_TIER_LIMITS } from "./report-free-tier-queue-usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OFFICIAL_FREE_LIMITS = Object.freeze({
@@ -26,7 +30,7 @@ const OFFICIAL_FREE_LIMITS = Object.freeze({
   workersCpuMsPerRequest: 10,
   workerCronTriggersPerAccount: 5,
   d1StatementsPerInvocation: 50,
-  queueOperationsPerDay: 10_000,
+  queueOperationsPerDay: QUEUE_FREE_TIER_LIMITS.operationsPerDay,
 });
 
 
@@ -111,6 +115,30 @@ console.log(
       },
       workersCpuMsPerRequest: OFFICIAL_FREE_LIMITS.workersCpuMsPerRequest,
       staticAssetsRunWorkerFirst: false,
+      d1Usage: {
+        status: "NOT_VERIFIED",
+        limits: D1_FREE_TIER_LIMITS,
+        reportCommand: "node scripts/report-free-tier-d1-usage.mjs",
+        reason: "D1 GraphQL analytics are adaptive; build-scoped REST row receipts are not account-wide daily totals.",
+      },
+      queueUsage: {
+        status: "NOT_VERIFIED",
+        limits: QUEUE_FREE_TIER_LIMITS,
+        reportCommand: "node scripts/report-free-tier-queue-usage.mjs",
+        reason: "Queue GraphQL analytics are adaptive estimates; reconcile the same UTC day with Dashboard and billing before acceptance.",
+      },
+      r2: {
+        status: "NOT_VERIFIED",
+        limits: R2_FREE_TIER_LIMITS,
+        reportCommand: "node scripts/report-free-tier-r2-usage.mjs",
+        reason: "Static configuration cannot measure account-wide R2 usage; adaptive analytics and storage-class attribution require owner Dashboard/billing reconciliation.",
+      },
+      kv: {
+        status: "NOT_VERIFIED",
+        limits: KV_FREE_TIER_LIMITS,
+        reportCommand: "node scripts/report-free-tier-kv-usage.mjs",
+        reason: "Static configuration checks cannot measure account-wide KV usage; missing metrics are not zero.",
+      },
     },
     null,
     2,

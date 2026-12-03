@@ -81,6 +81,17 @@ binding 名・consumer 設定は tracked `wrangler.toml` / `workers/*/wrangler.t
 
 推計スクリプト: `npm run estimate:queue-budget`（`scripts/estimate-queue-budget.mjs`）。
 
+### Workers KV 使用量レポート（read-only）
+
+- 実行: `node scripts/report-free-tier-kv-usage.mjs`（前日UTCを既定対象）または `node scripts/report-free-tier-kv-usage.mjs --date YYYY-MM-DD`（完了済みUTC日を明示）。analytics保持期間の31日を超える日付、当日・未来日は受け付けない。
+- 環境変数: `CLOUDFLARE_ACCOUNT_ID` と `CLOUDFLARE_API_TOKEN`。tokenは対象Accountに限定し、`Account Analytics: Read` のみを付与する。trusted shell / secret managerから注入し、repository・GitHub Actions secrets・CLI引数・ログへ保存しない。
+- GraphQLの `kvOperationsAdaptiveGroups` と `kvStorageAdaptiveGroups` だけを照会する。KV binding / REST APIでのread/write/delete/list、namespace・binding・route変更は行わない。
+- どちらかのdatasetが返却上限10,000行に達した場合は、完全取得を証明できないため集計全体を破棄し、`analytics_row_limit_reached` / `NOT_VERIFIED` とする。
+- 出力の `adaptiveEstimate` / `adaptiveMaxBytes` は観測推定値。`observedStatus` は潜在的な超過を示すだけで、下回ってもPASSではない。欠損dataset/action row、未知action、malformed response、GraphQL/API errorはすべて `NOT_VERIFIED`。
+- same-key 1 write/sec と 1 Worker invocation 1,000 operations は、このaccount/day datasetでは検証できず `NOT_VERIFIED` のまま。namespace数は報告されたstorage行だけを下限として扱い、1,000件を超えれば `POTENTIAL_OVER_LIMIT`、1,000件以下でも空namespaceが省略され得るため `NOT_VERIFIED`。write件数はdistinct key数ではないため、日次write比較も推定の警告に限る。
+- Free/Paid共通のAPI上限: namespaceあたりのkey数は無制限、keyは512 bytes、JSON metadataは1,024 bytes、valueは25 MiB、`cacheTtl`は30秒以上（最大 `Number.MAX_SAFE_INTEGER` 秒）、`expirationTtl`は60秒以上。これは日次Free quotaとは別のハード制約。
+- 別途ownerが同じUTC日についてWorkers KV DashboardのMetricsとusage/billing viewを照合し、差異・画面値・確認時刻を記録する。analyticsだけでbudget gateをPASSにせず、`operation_mode` やCostGuardを自動変更しない。
+
 job lockはD1の`worker_leases`、queue/outboxの取得はlease tokenと期限を使う。各Cronは固定上限、最大retry、dead-letterを守る。副作用endpointはPOST・Bearer・`WORKER_ADMIN_TOKEN`が揃わない限り拒否し、`/health`は副作用を持たない。
 
 全4 Workerの`BUILD_COMMIT_SHA`は同一でなければならない。公開healthはservice名とcommitだけを安全に返し、secret、resource ID、ユーザーデータ、詳細exceptionを返さない。production deployはcommit SHA、remote secret名、binding、D1 schemaをfail-closedで検査し、途中失敗後のWorkerを続けてdeployしない。
@@ -205,3 +216,33 @@ public global collection は R2 miss 後に degraded D1へ進む前に、R2現�
 Queue wake の失敗テレメトリは best-effort とする。同じ `kind` の書込みは isolate 内の短い期間でまとめ、reason が変わった場合も同一キーの1秒レート制限を過ぎてから記録する。Queue の retry 挙動は変更せず、KV の書込み制限だけを守る。
 
 公開 visibility manifest は、R2 オブジェクトの `size` が1 MiB上限を超えている場合、本文をbufferする前に拒否する。R2 miss の circuit 記録は best-effort とし、利用可能なら request の `waitUntil` へ登録する。miss は isolate 内でまとめてから KV counter を更新する。
+
+## R2 monthly usage report (read-only)
+
+- 実行: `node scripts/report-free-tier-r2-usage.mjs`。現在のUTC月初から実行時刻までを対象にする。R2の月次Free枠（Standard storage 10 GB-month、Class A 1,000,000、Class B 10,000,000）を確認するための観測レポートであり、PASS判定ではない。
+- 環境変数: `CLOUDFLARE_ACCOUNT_ID` と `CLOUDFLARE_API_TOKEN`。対象Accountに限定し `Account Analytics: Read` のみを付与する。trusted shell / secret managerから注入し、repository、CLI引数、ログ、GitHub Actions secretsへ保存しない。
+- GraphQLの `r2OperationsAdaptiveGroups` と `r2StorageAdaptiveGroups` のみを照会する。R2 binding / S3 API / REST APIによるbucket・objectのGET/PUT/DELETE/LIST、bucket・binding・route変更は行わない。 GraphQL requestは15秒でabortし、timeoutは `NOT_VERIFIED` として扱う。
+- Class A / Class B / free operationはCloudflare Pricingのoperation一覧で分類する。DeleteObject / DeleteBucket / AbortMultipartUploadはfree、401は非課金として分離する。403はstatus codeだけでは非課金理由を識別できないため保守的に課金側へ数え、その他の既知operationの失敗も課金側へ数える。未知operation、response status欠落、malformed row、GraphQL/API error、10,000行上限到達は全体を `NOT_VERIFIED` にする。
+- Storageは`datetime`ごとに同時刻のbucket payload + metadataを合算し、UTC日ごとにアカウント全体の最大値（daily peak）を採用する。異なる時刻のbucket peakを単純合算しない。日内のdatetime間で観測bucket集合が一致しない場合は`incomplete_storage_timestamp_coverage`でfail closedし、欠損bucket/dayをゼロにしない。Cloudflareの30-day billing basis（各日のpeakを合計して30で割る）でGB-monthのlower boundを表示する。`datetime`はGraphQL queryの厳密なstart/end範囲内で検証し、同一bucket・同一timestampの重複はfail closed。Bucketは100,000件まで含まれるが、10,000行のanalytics上限と空bucket省略があるためbucket数はNOT_VERIFIED。公式Metrics例でstorage dimensionsとして確認できるのは`datetime`であり、Standard / Infrequent Accessの帰属はintrospection / Dashboard照合が済むまで未確認のため、storage比較は常に `NOT_VERIFIED`。
+- レポート全体は常に `NOT_VERIFIED`。Class A/Bのaccount-wide推計が月次枠を超えた場合はstorage class帰属の照合が必要なpotential warningを出すが、下回ってもPASSではない。ownerが同じbilling periodをDashboard Metricsとusage/billing viewで照合し、画面値・差異・確認時刻を記録する。CostGuard / `operation_mode` は自動変更しない。
+- Free tierはStandard storageのみ。egressはfree。R2 pricing / metricsの最新値とbilling正本を優先する。
+
+
+### Cloudflare Queues 使用量レポート（read-only）
+
+- 実行: `node scripts/report-free-tier-queue-usage.mjs`（前日UTCを既定対象）または `node scripts/report-free-tier-queue-usage.mjs --date YYYY-MM-DD`（完了済みUTC日を明示。直近31日以内）。
+- 環境変数: `CLOUDFLARE_ACCOUNT_ID` と `CLOUDFLARE_API_TOKEN`。対象Accountに限定し、`Account Analytics: Read` のみを付与する。trusted shell / secret managerから注入し、repository・GitHub Actions secrets・CLI引数・ログへ保存しない。
+- GraphQLの `queueMessageOperationsAdaptiveGroups` だけを照会し、account全体の `billableOperations` とbytesをQueue ID・Write / Read / Delete別に集計する。Queue REST API、Queue binding、message、consumer、DLQの作成・変更は行わない。
+- Workers FreeのQueue枠は10,000 operations/day、10,000 queues/account、message retention 24時間。1 operationは64KBごとのwrite/read/delete単位で、batch sizeにかかわらずmessage単位。retryのread、DLQへのwriteも含む。128KB超のmessageは送受信・削除の各段階で複数operationになり得る。
+- Analyticsはadaptive estimateであり請求正本ではない。欠損dataset、未知action、malformed row、GraphQL/API error、10,000行上限到達は全体を `NOT_VERIFIED` にする。10,000 operationsを超える観測はpotential warningに留め、下回ってもPASSにしない。
+- Queue ID数は操作の観測があったQueueだけの下限。未使用Queueはdatasetに出ない可能性がある。backlogとconsumer concurrencyはこのレポートでは照会しない。ownerが同じUTC日をDashboard / usage billing viewと照合して記録するまで受入判定は `NOT_VERIFIED`。CostGuard / `operation_mode` は自動変更しない。
+
+
+### Cloudflare D1 Free Tier 使用量レポート（read-only）
+
+- 実行: `node scripts/report-free-tier-d1-usage.mjs`（前日UTCを既定対象）または `node scripts/report-free-tier-d1-usage.mjs --date YYYY-MM-DD`（完了済みUTC日を明示。直近31日以内）。
+- 環境変数: `CLOUDFLARE_ACCOUNT_ID` と `CLOUDFLARE_API_TOKEN`。Account Analytics: Read のみを付与し、trusted shell / secret managerから注入する。repository・GitHub Actions secrets・CLI引数・ログへ保存しない。
+- GraphQLの `d1AnalyticsAdaptiveGroups` からDB別 `rowsRead` / `rowsWritten`、`d1StorageAdaptiveGroups` からDB別 `max.databaseSizeBytes` を読み取り、アカウント全体の観測値を集計する。D1 REST API・SQL・データベースへの書き込みは行わない。
+- Workers Free D1枠: 5,000,000 rows read/day、100,000 rows written/day、5 GB total storage、10 databases/account。日次read/write枠は00:00 UTCにリセットされる。
+- StorageはDBごとのUTC日内最大サンプルを合計するため、同時刻のアカウント総量ではない。Analyticsの欠損、未知DB、malformed値、10,000行上限到達は `NOT_VERIFIED`。上限以下の観測でもPASSにせず、同じUTC日をDashboard Row Metrics / Storageとbillingで照合する。
+- BuildReportの `d1RowsRead` / `d1RowsWritten` は1ビルドのREST `meta` 合計のみ。アカウント全体の日次使用量として代用しない。

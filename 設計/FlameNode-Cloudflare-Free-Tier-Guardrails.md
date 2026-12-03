@@ -1,7 +1,7 @@
 # FlameNode Cloudflare 無料枠・課金抑制設計
 
 > Status: Active
-> Last verified: 2026-08-07
+> Last verified: 2026-12-03 (R2/KV usage guardrails only)
 
 ## 1. 目的
 
@@ -9,7 +9,7 @@ FlameNode を Cloudflare の無料枠を中心に運用し、従量課金が発�
 
 ## 2. 前提となる Cloudflare 無料枠
 
-2026-05-10 時点の Cloudflare 公式ドキュメントを基準にする。実装前には最新の公式値を再確認する。
+R2とWorkers KVの数値は2026-12-03にCloudflare公式ドキュメントで再確認した。その他のサービス値は、実装・運用判断の前に各公式ドキュメントで再確認する。
 
 | サービス | 無料枠・注意点 | FlameNodeでの扱い |
 | :--- | :--- | :--- |
@@ -17,8 +17,8 @@ FlameNode を Cloudflare の無料枠を中心に運用し、従量課金が発�
 | Workers Static Assets | 静的アセットリクエストは無料・無制限扱い。`run_worker_first`を全体へ適用せず、公開アセットをWorker invocationなしで配信する。 | `_next/static`などビルド時に固定できるファイルを `.open-next/assets` から配信する。 |
 | D1 | Free は rows read 5,000,000/day、rows written 100,000/day、storage 5GB total。 | フルスキャン禁止、インデックス必須、一覧は事前生成 JSON を優先する。 |
 | Durable Objects | Free でも SQLite backend の Durable Objects を利用できる。Requests 100,000/day、Duration 13,000 GB-s/day、SQLite rows read 5,000,000/day、rows written 100,000/day が目安。 | 閲覧数の短期集約先に使う。ただし1再生ごとに Worker/DO request は消費するため、バースト時はサンプリングまたは停止する。 |
-| R2 Standard | Free は storage 10GB-month、Class A 1,000,000/month、Class B 10,000,000/month、egress free。 | 動画本体は保存せず YouTube 埋め込み。R2 はアイコン画像、静的JSON、軽量エクスポートに限定する。 |
-| Workers KV | Free は reads 100,000/day、writes/deletes/list 1,000/day、storage 1GB。 | 高頻度更新には使わず、Worker cursor・機能フラグ・軽量キャッシュに限定する。 |
+| R2 Standard | Free は storage 10GB-month、Class A 1,000,000/month、Class B 10,000,000/month、egress free（Free枠はStandard storageのみ）。Account bucket allowanceは100,000件、超過分はbucket-month課金。 | 動画本体は保存せず YouTube 埋め込み。R2 はアイコン画像、静的JSON、軽量エクスポートに限定する。月次使用量はread-only GraphQLレポートで観測する。Storage datetimeサンプルは同時刻のbucket値を合算し、UTC日ごとのaccount-wide最大値を採用する。日内でbucket coverageが不一致ならNOT_VERIFIEDでfail closedし、30日basisのlower boundとして扱う。adaptive analytics / storage class / bucket count帰属の限界があるためownerのDashboard/billing照合までNOT_VERIFIED。 |
+| Workers KV | Free は reads 100,000/day、writes/deletes/list 1,000/day、same-key writes 1/sec、1,000 operations/Worker invocation、1,000 namespaces/account、storage 1GB/account・1GB/namespace（2026-12-03再確認）。Free/Paid共通のAPI上限: keys/namespace unlimited、key 512B、JSON metadata 1,024B、value 25MiB、`cacheTtl` 30秒以上（最大 `Number.MAX_SAFE_INTEGER` 秒）、`expirationTtl` 60秒以上。 | 高頻度更新には使わず、Worker cursor・機能フラグ・軽量キャッシュに限定する。使用量はread-only analytics reportとDashboard/billing照合で確認する。 |
 | Queues | Free は 10,000 operations/day、メッセージ保持24時間。通常1メッセージの配送に write/read/delete の3操作がかかる。 | YouTube 同期や通知のキューに使う場合は1日約3,000件程度を安全圏にし、重い一括投入は避ける。 |
 
 ## 3. 基本方針
@@ -126,7 +126,22 @@ Durable Object が危険水位に入った場合は即停止ではなく、閲�
 
 ### 6-2. 使用量確認（D1スナップショットなし）
 
-Cloudflare 使用量は Cloudflare Dashboard を運用者が確認する。アプリ内に実測collectorや信頼できる推定器がないため、`cost_usage_snapshots` テーブルは最終schemaに存在せず、KVにも使用量履歴を保存しない。
+Cloudflare 使用量の正本は Cloudflare Dashboard / billing とする。アプリ内collector、自動しきい値判定、DB/KVへの使用量履歴保存は引き続き行わず、`cost_usage_snapshots` テーブルも作らない。運用者は `node scripts/report-free-tier-r2-usage.mjs` と `node scripts/report-free-tier-kv-usage.mjs` でread-only GraphQL analyticsを取得できるが、どちらもadaptive estimateでbilling-authoritativeではない。レポートは常に `NOT_VERIFIED` とし、ownerが同じbilling period / UTC日をDashboard / billingと照合して記録するまで受入PASSにしない。R2のstorage-class帰属・空bucket・samplingとKVの空namespace・same-key write rate・invocation単位の上限は別途未検証として残す。`operation_mode` は変更しない。
+
+### D1 使用量レポート（read-only）
+
+`node scripts/report-free-tier-d1-usage.mjs` は前日UTCの `d1AnalyticsAdaptiveGroups`（rowsRead / rowsWritten）と `d1StorageAdaptiveGroups`（max.databaseSizeBytes）を1回のGraphQL requestで読み取り、databaseId別に集計する。Workers Free D1枠は5,000,000 rows read/day、100,000 rows written/day、5 GB total storage、10 databases/account。daily read/writeは00:00 UTCにリセットされる。
+
+GraphQLの欠損・未知DB・malformed値・10,000行上限到達は `NOT_VERIFIED`。StorageはDBごとのUTC日内最大値を合計した観測であり、同時刻のaccount totalではない。Dashboard Row Metrics / Storageとbillingを照合するまでPASSにしない。BuildReportのD1 row receiptは1ビルド単位であり、account/day totalとは別である。
+
+- Cloudflare D1 Pricing: https://developers.cloudflare.com/d1/platform/pricing/
+- Cloudflare D1 Metrics and Analytics: https://developers.cloudflare.com/d1/observability/metrics-analytics/
+
+### Queue 使用量レポート（read-only）
+
+`node scripts/report-free-tier-queue-usage.mjs` は前日UTCを既定対象とし、完了済みUTC日を `--date YYYY-MM-DD` で指定できる。Cloudflare GraphQLの `queueMessageOperationsAdaptiveGroups` を1回だけ照会し、account全体のbillable operations / bytesをQueue ID・Write / Read / Delete別に集計する。tokenはAccount Analytics: Readのみとし、Queue REST API・binding・message・consumer・DLQの変更は行わない。
+
+Workers FreeのQueue枠は10,000 operations/day、10,000 queues/account、retention 24時間。64KBごとにwrite/read/deleteが各operationとなり、retry readとDLQ writeも消費する。Analyticsはadaptive estimateで請求正本ではないため、欠損・未知データ・10,000行上限は `NOT_VERIFIED`。Queue ID数は操作が観測されたQueueだけの下限で、backlog / concurrencyは未計測。ownerが同じUTC日をDashboard / billingと照合するまでPASSにせず、CostGuardや `operation_mode` は変更しない。
 
 ## 7. 管理画面
 
@@ -203,5 +218,11 @@ Cloudflare 使用量は Cloudflare Dashboard を運用者が確認する。ア�
 - Cloudflare D1 Pricing: https://developers.cloudflare.com/d1/platform/pricing/
 - Cloudflare Durable Objects Pricing: https://developers.cloudflare.com/durable-objects/platform/pricing/
 - Cloudflare R2 Pricing: https://developers.cloudflare.com/r2/pricing/
+- Cloudflare R2 Metrics and analytics: https://developers.cloudflare.com/r2/platform/metrics-analytics/
 - Cloudflare Workers KV Limits: https://developers.cloudflare.com/kv/platform/limits/
+- Cloudflare Workers KV write options and value limits: https://developers.cloudflare.com/kv/api/write-key-value-pairs/
+- Cloudflare Workers KV Pricing: https://developers.cloudflare.com/kv/platform/pricing/
+- Cloudflare Workers KV Metrics and analytics: https://developers.cloudflare.com/kv/observability/metrics-analytics/
+- Cloudflare GraphQL Analytics API authentication: https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/
 - Cloudflare Queues Pricing: https://developers.cloudflare.com/queues/platform/pricing/
+- Cloudflare Queues Metrics: https://developers.cloudflare.com/queues/observability/metrics/

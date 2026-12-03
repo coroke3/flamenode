@@ -1,0 +1,263 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { getPreviousUtcDate, validateCompletedUtcDate } from "./report-free-tier-kv-usage.mjs";
+import {
+  MAX_QUEUE_ANALYTICS_ROWS,
+  QUEUE_ANALYTICS_QUERY,
+  QUEUE_ANALYTICS_TIMEOUT_MS,
+  QUEUE_FREE_TIER_LIMITS,
+  buildQueueUsageReport,
+  fetchQueueAnalytics,
+  runCli,
+} from "./report-free-tier-queue-usage.mjs";
+
+const DATE = "2026-12-03";
+const NOW = new Date("2026-12-04T01:00:00.000Z");
+const rows = (items = [
+  ["queue-a", "WriteMessage", 10, 640_000],
+  ["queue-a", "ReadMessage", 8, 512_000],
+  ["queue-a", "DeleteMessage", 8, 512_000],
+  ["queue-b", "WriteMessage", 2, 128_000],
+  ["queue-b", "ReadMessage", 2, 128_000],
+  ["queue-b", "DeleteMessage", 2, 128_000],
+]) => items.map(([queueID, actionType, billableOperations, bytes]) => ({
+  dimensions: { queueID, actionType },
+  sum: { billableOperations, bytes },
+}));
+
+test("query uses account-wide Queue operations with a bounded row count", () => {
+  assert.match(QUEUE_ANALYTICS_QUERY, /\$accountTag: string!, \$start: Date!, \$end: Date!/);
+  assert.match(QUEUE_ANALYTICS_QUERY, /queueMessageOperationsAdaptiveGroups/);
+  assert.match(QUEUE_ANALYTICS_QUERY, /date_geq: \$start, date_leq: \$end/);
+  assert.match(QUEUE_ANALYTICS_QUERY, /billableOperations/);
+  assert.match(QUEUE_ANALYTICS_QUERY, /queueID actionType/);
+  assert.match(QUEUE_ANALYTICS_QUERY, new RegExp("limit: " + MAX_QUEUE_ANALYTICS_ROWS));
+  assert.equal(QUEUE_ANALYTICS_TIMEOUT_MS, 15_000);
+  assert.equal(QUEUE_FREE_TIER_LIMITS.operationsPerDay, 10_000);
+  assert.equal(QUEUE_FREE_TIER_LIMITS.queuesPerAccount, 10_000);
+  assert.equal(QUEUE_FREE_TIER_LIMITS.operationChunkBytes, 64_000);
+  assert.equal(QUEUE_FREE_TIER_LIMITS.maxMessageSizeBytes, 128_000);
+  assert.equal(QUEUE_FREE_TIER_LIMITS.freeRetentionHours, 24);
+});
+
+test("aggregates write/read/delete billable operations and queue lower bounds without PASS", () => {
+  const report = buildQueueUsageReport({ date: DATE, rows: rows() });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.reason, "dashboard_billing_reconciliation_required");
+  assert.equal(report.analytics.operations.total.observedEstimate, 32);
+  assert.equal(report.analytics.operations.write.observedEstimate, 12);
+  assert.equal(report.analytics.operations.read.observedEstimate, 10);
+  assert.equal(report.analytics.operations.delete.observedEstimate, 10);
+  assert.equal(report.analytics.operations.bytes.observedEstimate, 2_048_000);
+  assert.equal(report.analytics.queues.observedLowerBound, 2);
+  assert.equal(report.analytics.queues.status, "NOT_VERIFIED");
+  assert.deepEqual(report.analytics.queues.byQueue.map(item => item.queueID), ["queue-a", "queue-b"]);
+});
+
+test("operation observations above the Free daily allowance are warnings, never PASS", () => {
+  const report = buildQueueUsageReport({
+    date: DATE,
+    rows: rows([["queue-a", "WriteMessage", 10_001, 640_000_000]]),
+  });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(report.analytics.operations.total.dailyLimit, 10_000);
+  assert.equal(report.analytics.operations.total.observedStatus, "POTENTIAL_OVER_LIMIT");
+});
+
+test("missing data, invalid dates, unknown actions and duplicate groups fail closed", () => {
+  assert.equal(buildQueueUsageReport({ date: DATE, rows: [] }).reason, "missing_operations_dataset");
+  assert.equal(buildQueueUsageReport({ date: "2026-02-30", rows: rows() }).reason, "invalid_utc_date");
+
+  const unknown = buildQueueUsageReport({
+    date: DATE,
+    rows: rows([["queue-a", "PurgeMessage", 1, 64_000]]),
+  });
+  assert.equal(unknown.status, "NOT_VERIFIED");
+  assert.equal(unknown.reason, "unknown_action_type");
+
+  const duplicate = buildQueueUsageReport({
+    date: DATE,
+    rows: rows([
+      ["queue-a", "WriteMessage", 1, 64_000],
+      ["queue-a", "WriteMessage", 2, 128_000],
+    ]),
+  });
+  assert.equal(duplicate.status, "NOT_VERIFIED");
+  assert.equal(duplicate.reason, "duplicate_operation_group");
+});
+
+test("malformed queue dimensions, operation counts and byte totals fail closed", () => {
+  const malformedQueue = buildQueueUsageReport({
+    date: DATE,
+    rows: rows([[" ", "WriteMessage", 1, 64_000]]),
+  });
+  assert.equal(malformedQueue.reason, "malformed_queue_dimension");
+
+  const malformedCount = buildQueueUsageReport({
+    date: DATE,
+    rows: rows([["queue-a", "WriteMessage", "NaN", 64_000]]),
+  });
+  assert.equal(malformedCount.reason, "malformed_operation_count");
+
+  const malformedBytes = buildQueueUsageReport({
+    date: DATE,
+    rows: rows([["queue-a", "WriteMessage", 1, -1]]),
+  });
+  assert.equal(malformedBytes.reason, "malformed_operation_bytes");
+
+  const fractionalCount = buildQueueUsageReport({
+    date: DATE,
+    rows: rows([["queue-a", "WriteMessage", 1.5, 64_000]]),
+  });
+  assert.equal(fractionalCount.reason, "malformed_operation_count");
+
+  const fractionalBytes = buildQueueUsageReport({
+    date: DATE,
+    rows: rows([["queue-a", "WriteMessage", 1, 64_000.5]]),
+  });
+  assert.equal(fractionalBytes.reason, "malformed_operation_bytes");
+
+  const overflow = buildQueueUsageReport({
+    date: DATE,
+    rows: rows([
+      ["queue-a", "WriteMessage", Number.MAX_SAFE_INTEGER, 1],
+      ["queue-b", "ReadMessage", 1, 1],
+    ]),
+  });
+  assert.equal(overflow.reason, "operation_aggregate_overflow");
+});
+
+test("analytics row-cap saturation is discarded instead of treated as complete", () => {
+  const saturated = Array.from({ length: MAX_QUEUE_ANALYTICS_ROWS }, (_, index) => ({
+    dimensions: { queueID: "queue-" + index, actionType: "WriteMessage" },
+    sum: { billableOperations: 1, bytes: 64_000 },
+  }));
+  const report = buildQueueUsageReport({ date: DATE, rows: saturated });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.reason, "analytics_row_limit_reached");
+  assert.equal(report.analytics, null);
+});
+
+test("completed UTC date helper rejects today, future, invalid and expired dates", () => {
+  assert.equal(getPreviousUtcDate(NOW), DATE);
+  assert.deepEqual(validateCompletedUtcDate(DATE, NOW), { valid: true });
+  assert.deepEqual(validateCompletedUtcDate("2026-12-04", NOW), {
+    valid: false, reason: "utc_day_not_completed",
+  });
+  assert.deepEqual(validateCompletedUtcDate("2026-12-05", NOW), {
+    valid: false, reason: "utc_day_not_completed",
+  });
+  assert.deepEqual(validateCompletedUtcDate("2026-02-30", NOW), {
+    valid: false, reason: "invalid_utc_date",
+  });
+  assert.deepEqual(validateCompletedUtcDate("2026-10-01", NOW), {
+    valid: false, reason: "outside_analytics_retention",
+  });
+});
+
+test("GraphQL request is read-only, redirect-safe and does not leak the token", async () => {
+  let request;
+  const report = await fetchQueueAnalytics({
+    accountId: "account-id",
+    apiToken: "secret-token",
+    date: DATE,
+    now: NOW,
+    fetchImpl: async (url, init) => {
+      request = { url, init };
+      return {
+        ok: true,
+        async json() {
+          return { data: { viewer: { accounts: [{
+            queueMessageOperationsAdaptiveGroups: rows(),
+          }] } }, errors: null };
+        },
+      };
+    },
+  });
+  assert.equal(request.url, "https://api.cloudflare.com/client/v4/graphql");
+  assert.equal(request.init.method, "POST");
+  assert.equal(request.init.redirect, "error");
+  assert.ok(request.init.signal instanceof AbortSignal);
+  assert.equal(request.init.headers.Authorization, "Bearer secret-token");
+  assert.deepEqual(JSON.parse(request.init.body).variables, {
+    accountTag: "account-id", start: DATE, end: DATE,
+  });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.reason, "dashboard_billing_reconciliation_required");
+  assert.doesNotMatch(JSON.stringify(report), /secret-token/);
+});
+
+test("GraphQL errors, missing datasets and HTTP failures remain NOT_VERIFIED", async () => {
+  const graphqlError = await fetchQueueAnalytics({
+    accountId: "account-id", apiToken: "token", date: DATE, now: NOW,
+    fetchImpl: async () => ({ ok: true, async json() { return { errors: [{ message: "denied" }] }; } }),
+  });
+  assert.equal(graphqlError.reason, "analytics_graphql_error");
+
+  const missing = await fetchQueueAnalytics({
+    accountId: "account-id", apiToken: "token", date: DATE, now: NOW,
+    fetchImpl: async () => ({ ok: true, async json() { return { data: { viewer: { accounts: [{}] } } }; } }),
+  });
+  assert.equal(missing.reason, "missing_operations_dataset");
+
+  const http = await fetchQueueAnalytics({
+    accountId: "account-id", apiToken: "token", date: DATE, now: NOW,
+    fetchImpl: async () => ({ ok: false, status: 403 }),
+  });
+  assert.equal(http.reason, "analytics_http_error");
+  assert.equal(http.details.httpStatus, 403);
+});
+
+test("CLI defaults to the previous UTC day and does not fetch without credentials", async () => {
+  let called = false;
+  const report = await runCli({
+    env: {},
+    argv: [],
+    now: NOW,
+    fetchImpl: async () => { called = true; throw new Error("must not fetch"); },
+  });
+  assert.equal(called, false);
+  assert.equal(report.date, DATE);
+  assert.equal(report.reason, "missing_account_id_or_api_token");
+});
+
+test("invalid date arguments and invalid timeout settings do not issue a request", async () => {
+  let called = false;
+  const invalidDate = await runCli({
+    env: { CLOUDFLARE_ACCOUNT_ID: "account-id", CLOUDFLARE_API_TOKEN: "token" },
+    argv: ["--date", "2026-12-04"],
+    now: NOW,
+    fetchImpl: async () => { called = true; throw new Error("must not fetch"); },
+  });
+  assert.equal(invalidDate.reason, "utc_day_not_completed");
+  assert.equal(called, false);
+
+  const invalidTimeout = await fetchQueueAnalytics({
+    accountId: "account-id", apiToken: "token", date: DATE, now: NOW, timeoutMs: 60_001,
+    fetchImpl: async () => { called = true; throw new Error("must not fetch"); },
+  });
+  assert.equal(invalidTimeout.reason, "invalid_timeout");
+  assert.equal(called, false);
+});
+
+test("Queue analytics timeout is sanitized and remains NOT_VERIFIED", async () => {
+  const keepAlive = setTimeout(() => {}, 100);
+  try {
+    const report = await fetchQueueAnalytics({
+      accountId: "account-id",
+      apiToken: "secret-token",
+      date: DATE,
+      now: NOW,
+      timeoutMs: 1,
+      fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(new Error("synthetic timeout secret-token")), { once: true });
+      }),
+    });
+    assert.equal(report.status, "NOT_VERIFIED");
+    assert.equal(report.reason, "analytics_request_failed");
+    assert.doesNotMatch(JSON.stringify(report), /secret-token|synthetic timeout/);
+  } finally {
+    clearTimeout(keepAlive);
+  }
+});

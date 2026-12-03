@@ -1,0 +1,239 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  D1_ANALYTICS_QUERY,
+  D1_ANALYTICS_TIMEOUT_MS,
+  D1_FREE_TIER_LIMITS,
+  MAX_D1_ANALYTICS_ROWS,
+  buildD1UsageReport,
+  fetchD1Analytics,
+  runCli,
+} from "./report-free-tier-d1-usage.mjs";
+import { getPreviousUtcDate, validateCompletedUtcDate } from "./report-free-tier-kv-usage.mjs";
+
+const DATE = "2026-12-03";
+const NOW = new Date("2026-12-04T01:00:00.000Z");
+const DB_A = "00000000-0000-4000-8000-000000000001";
+const DB_B = "00000000-0000-4000-8000-000000000002";
+
+const analyticsRows = (items = [
+  [DB_A, DATE, 100, 20],
+  [DB_B, DATE, 200, 10],
+]) => items.map(([databaseId, date, rowsRead, rowsWritten]) => ({
+  dimensions: { databaseId, date },
+  sum: { rowsRead, rowsWritten },
+}));
+const storageRows = (items = [
+  [DB_A, DATE, 1_000_000],
+  [DB_B, DATE, 2_000_000],
+]) => items.map(([databaseId, date, databaseSizeBytes]) => ({
+  dimensions: { databaseId, date },
+  max: { databaseSizeBytes },
+}));
+
+test("query covers account-wide D1 rows and storage with bounded daily datasets", () => {
+  assert.match(D1_ANALYTICS_QUERY, /\$accountTag: string!, \$start: Date, \$end: Date/);
+  assert.match(D1_ANALYTICS_QUERY, /d1AnalyticsAdaptiveGroups/);
+  assert.match(D1_ANALYTICS_QUERY, /d1StorageAdaptiveGroups/);
+  assert.match(D1_ANALYTICS_QUERY, /sum \{ rowsRead rowsWritten \}/);
+  assert.match(D1_ANALYTICS_QUERY, /max \{ databaseSizeBytes \}/);
+  assert.match(D1_ANALYTICS_QUERY, /date_geq: \$start, date_leq: \$end/);
+  assert.equal((D1_ANALYTICS_QUERY.match(/limit: 10000/g) || []).length, 2);
+  assert.equal(MAX_D1_ANALYTICS_ROWS, 10_000);
+  assert.equal(D1_ANALYTICS_TIMEOUT_MS, 15_000);
+  assert.equal(D1_FREE_TIER_LIMITS.rowsReadPerDay, 5_000_000);
+  assert.equal(D1_FREE_TIER_LIMITS.rowsWrittenPerDay, 100_000);
+  assert.equal(D1_FREE_TIER_LIMITS.storageBytesPerAccount, 5_000_000_000);
+  assert.equal(D1_FREE_TIER_LIMITS.databasesPerAccount, 10);
+});
+
+test("aggregates rows read, rows written and per-database storage peaks without PASS", () => {
+  const report = buildD1UsageReport({
+    date: DATE,
+    analyticsRows: analyticsRows(),
+    storageRows: storageRows(),
+  });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.reason, "dashboard_billing_reconciliation_required");
+  assert.equal(report.analytics.rowsRead.observedEstimate, 300);
+  assert.equal(report.analytics.rowsWritten.observedEstimate, 30);
+  assert.equal(report.analytics.storage.observedSumOfDatabaseDailyPeaksBytes, 3_000_000);
+  assert.equal(report.analytics.databases.observedStorageDatabaseCount, 2);
+  assert.equal(report.analytics.databases.coverageStatus, "MATCHED");
+  assert.deepEqual(report.analytics.databases.byDatabase.map(row => row.databaseId), [DB_A, DB_B]);
+  assert.equal(report.analytics.unverified.exactSimultaneousStoragePeak, "NOT_VERIFIED");
+});
+
+test("potential daily row or storage overages are warnings, never PASS", () => {
+  const report = buildD1UsageReport({
+    date: DATE,
+    analyticsRows: analyticsRows([
+      [DB_A, DATE, 5_000_001, 100_001],
+    ]),
+    storageRows: storageRows([
+      [DB_A, DATE, 5_000_000_001],
+    ]),
+  });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(report.analytics.rowsRead.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(report.analytics.rowsWritten.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(report.analytics.storage.observedStatus, "POTENTIAL_OVER_LIMIT");
+});
+
+test("missing datasets, invalid dates, row caps and malformed database dimensions fail closed", () => {
+  assert.equal(buildD1UsageReport({ date: DATE, analyticsRows: [], storageRows: storageRows() }).reason, "missing_d1_analytics_dataset");
+  assert.equal(buildD1UsageReport({ date: DATE, analyticsRows: analyticsRows(), storageRows: [] }).reason, "missing_d1_storage_dataset");
+  assert.equal(buildD1UsageReport({ date: "2026-02-30", analyticsRows: analyticsRows(), storageRows: storageRows() }).reason, "invalid_utc_date");
+
+  const analyticsCap = Array.from({ length: MAX_D1_ANALYTICS_ROWS }, () => ({
+    dimensions: { databaseId: DB_A, date: DATE }, sum: { rowsRead: 1, rowsWritten: 0 },
+  }));
+  assert.equal(buildD1UsageReport({ date: DATE, analyticsRows: analyticsCap, storageRows: storageRows() }).reason, "analytics_row_limit_reached");
+
+  const storageCap = Array.from({ length: MAX_D1_ANALYTICS_ROWS }, () => ({
+    dimensions: { databaseId: DB_A, date: DATE }, max: { databaseSizeBytes: 1 },
+  }));
+  assert.equal(buildD1UsageReport({ date: DATE, analyticsRows: analyticsRows(), storageRows: storageCap }).reason, "storage_row_limit_reached");
+
+  assert.equal(buildD1UsageReport({
+    date: DATE, analyticsRows: analyticsRows([["not-a-uuid", DATE, 1, 0]]), storageRows: storageRows(),
+  }).reason, "malformed_analytics_database_id");
+  assert.equal(buildD1UsageReport({
+    date: DATE, analyticsRows: analyticsRows([[DB_A, "2026-12-02", 1, 0]]), storageRows: storageRows(),
+  }).reason, "analytics_date_mismatch");
+});
+
+test("duplicate groups and malformed row metrics fail closed", () => {
+  assert.equal(buildD1UsageReport({
+    date: DATE,
+    analyticsRows: analyticsRows([[DB_A, DATE, 1, 0], [DB_A, DATE, 2, 0]]),
+    storageRows: storageRows(),
+  }).reason, "duplicate_analytics_database_group");
+
+  assert.equal(buildD1UsageReport({
+    date: DATE,
+    analyticsRows: analyticsRows([[DB_A, DATE, 1.5, 0]]),
+    storageRows: storageRows(),
+  }).reason, "malformed_rows_read");
+
+  assert.equal(buildD1UsageReport({
+    date: DATE,
+    analyticsRows: analyticsRows([[DB_A, DATE, 1, -1]]),
+    storageRows: storageRows(),
+  }).reason, "malformed_rows_written");
+
+  assert.equal(buildD1UsageReport({
+    date: DATE,
+    analyticsRows: analyticsRows(),
+    storageRows: storageRows([[DB_A, DATE, 1.5]]),
+  }).reason, "malformed_database_size");
+
+  assert.equal(buildD1UsageReport({
+    date: DATE,
+    analyticsRows: analyticsRows([[DB_A, DATE, Number.MAX_SAFE_INTEGER, 0], [DB_B, DATE, 1, 0]]),
+    storageRows: storageRows(),
+  }).reason, "row_count_aggregate_overflow");
+});
+
+test("GraphQL request is read-only, redirect-safe, date-bounded and does not leak the token", async () => {
+  let request;
+  const report = await fetchD1Analytics({
+    accountId: "account-id",
+    apiToken: "secret-token",
+    date: DATE,
+    now: NOW,
+    fetchImpl: async (url, init) => {
+      request = { url, init };
+      return {
+        ok: true,
+        async json() {
+          return { data: { viewer: { accounts: [{
+            d1AnalyticsAdaptiveGroups: analyticsRows(),
+            d1StorageAdaptiveGroups: storageRows(),
+          }] } }, errors: null };
+        },
+      };
+    },
+  });
+  assert.equal(request.url, "https://api.cloudflare.com/client/v4/graphql");
+  assert.equal(request.init.method, "POST");
+  assert.equal(request.init.redirect, "error");
+  assert.equal(request.init.headers.Authorization, "Bearer secret-token");
+  assert.deepEqual(JSON.parse(request.init.body).variables, {
+    accountTag: "account-id", start: DATE, end: DATE,
+  });
+  assert.ok(request.init.signal instanceof AbortSignal);
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.doesNotMatch(JSON.stringify(report), /secret-token/);
+});
+
+test("GraphQL errors, missing account data and HTTP failures remain NOT_VERIFIED", async () => {
+  const graphqlError = await fetchD1Analytics({
+    accountId: "account-id", apiToken: "token", date: DATE, now: NOW,
+    fetchImpl: async () => ({ ok: true, async json() { return { errors: [{ message: "denied" }] }; } }),
+  });
+  assert.equal(graphqlError.reason, "analytics_graphql_error");
+
+  const missing = await fetchD1Analytics({
+    accountId: "account-id", apiToken: "token", date: DATE, now: NOW,
+    fetchImpl: async () => ({ ok: true, async json() { return { data: { viewer: { accounts: [{}] } } }; } }),
+  });
+  assert.equal(missing.reason, "missing_d1_analytics_dataset");
+
+  const http = await fetchD1Analytics({
+    accountId: "account-id", apiToken: "token", date: DATE, now: NOW,
+    fetchImpl: async () => ({ ok: false, status: 403 }),
+  });
+  assert.equal(http.reason, "analytics_http_error");
+  assert.equal(http.details.httpStatus, 403);
+});
+
+test("completed UTC date validation rejects today, future, invalid and expired dates", () => {
+  assert.equal(getPreviousUtcDate(NOW), DATE);
+  assert.deepEqual(validateCompletedUtcDate(DATE, NOW), { valid: true });
+  assert.deepEqual(validateCompletedUtcDate("2026-12-04", NOW), {
+    valid: false, reason: "utc_day_not_completed",
+  });
+  assert.deepEqual(validateCompletedUtcDate("2026-12-05", NOW), {
+    valid: false, reason: "utc_day_not_completed",
+  });
+  assert.deepEqual(validateCompletedUtcDate("2026-02-30", NOW), {
+    valid: false, reason: "invalid_utc_date",
+  });
+  assert.deepEqual(validateCompletedUtcDate("2026-10-01", NOW), {
+    valid: false, reason: "outside_analytics_retention",
+  });
+});
+
+test("CLI defaults to previous UTC day and does not fetch without credentials", async () => {
+  let called = false;
+  const report = await runCli({
+    env: {},
+    argv: [],
+    now: NOW,
+    fetchImpl: async () => { called = true; throw new Error("must not fetch"); },
+  });
+  assert.equal(called, false);
+  assert.equal(report.date, DATE);
+  assert.equal(report.reason, "missing_account_id_or_api_token");
+});
+
+test("invalid date arguments and invalid timeout do not issue a request", async () => {
+  let called = false;
+  const invalidDate = await runCli({
+    env: { CLOUDFLARE_ACCOUNT_ID: "account-id", CLOUDFLARE_API_TOKEN: "token" },
+    argv: ["--date", "2026-12-04"],
+    now: NOW,
+    fetchImpl: async () => { called = true; throw new Error("must not fetch"); },
+  });
+  assert.equal(invalidDate.reason, "utc_day_not_completed");
+  assert.equal(called, false);
+
+  const invalidTimeout = await fetchD1Analytics({
+    accountId: "account-id", apiToken: "token", date: DATE, now: NOW, timeoutMs: 60_001,
+    fetchImpl: async () => { called = true; throw new Error("must not fetch"); },
+  });
+  assert.equal(invalidTimeout.reason, "invalid_timeout");
+  assert.equal(called, false);
+});
