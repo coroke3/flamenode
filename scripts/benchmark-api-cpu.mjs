@@ -1026,6 +1026,7 @@ export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expect
           || !Number.isSafeInteger(tuple[1]) || tuple[1] < 100 || tuple[1] > 599 || tuple[2] !== false
           || !count(tuple[3]) || !count(tuple[4]) || !Array.isArray(vector) || vector.length !== tuple[4]) fail("invalid observation receipt");
         checkStatus(scenario, kind, i, tuple[1]);
+        if (scenario.id === "BASELINE" && (tuple[3] !== 2 || tuple[4] !== 0 || vector.length !== 0)) fail("baseline response receipt differs from source expectation");
         let total = 0;
         for (const value of vector) {
           if (!count(value) || value > Number.MAX_SAFE_INTEGER - total) fail("invalid D1 row vector");

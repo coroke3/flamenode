@@ -7351,7 +7351,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     const named = Object.keys(s.warmModes ?? {});
     const receipt = (kind, i = 0) => ({ kind, cpuMs: 0.5,
       status: benchmarkScenarioHttpStatuses(s, kind, i, "fixture")[0], unexpected: false,
-      bytes: 2, d1: 1, d1RowsReturned: 2, d1PerQueryRows: [2] });
+      bytes: 2, d1: s.id === "BASELINE" ? 0 : 1, d1RowsReturned: s.id === "BASELINE" ? 0 : 2, d1PerQueryRows: s.id === "BASELINE" ? [] : [2] });
     return { id: s.id, title: s.title, runtimeClass: s.runtimeClass, expectedWarmKinds: named,
       standardWarmupReceipts: [...WARM_KINDS, ...named].flatMap(kind => Array.from({ length: 10 }, (_, i) => receipt(kind, i))),
       samples: [...WARM_KINDS, ...named].flatMap(kind => Array.from({ length: MIN_SAMPLES }, (_, i) => receipt(kind, i)))
@@ -7383,6 +7383,27 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
   const report = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results)));
   assert.deepEqual(verifyBenchmarkAcceptanceReport(report, approved),
     { localBudgetConsistency: true, commit: sha, scenarioCount: 161 });
+  // Rebuild the entire consistent report after changing a BASELINE observation:
+  // these faults must fail the source contract, not just stale aggregate checks.
+  const baseline = results.find(row => row.id === "BASELINE");
+  for (const [kind, bytes, d1, rows] of [
+    ["normal", 2, 1, [0]], ["limit", 3, 0, []],
+    ["invalid", 0, 0, []], ["cold", 2, 2, [1, 1]],
+  ]) {
+    const i = baseline.samples.findIndex(sample => sample.kind === kind);
+    const original = baseline.samples[i];
+    baseline.samples[i] = { ...original, bytes, d1,
+      d1RowsReturned: rows.reduce((sum, value) => sum + value, 0), d1PerQueryRows: rows };
+    try {
+      applyBudgetVerdicts(results, opts);
+      const contradictory = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results)));
+      assert.throws(() => verifyBenchmarkAcceptanceReport(contradictory, approved),
+        /baseline response receipt differs from source expectation/);
+    } finally {
+      baseline.samples[i] = original;
+      applyBudgetVerdicts(results, opts);
+    }
+  }
   for (const approval of [undefined, { ...approved, expectedCommit: "b".repeat(40) },
     { ...approved, expectedScenarioIds: approved.expectedScenarioIds.slice(1) },
     { ...approved, expectedScenarioIds: [...approved.expectedScenarioIds].reverse() }]) {
