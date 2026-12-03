@@ -2150,6 +2150,31 @@ if (runUnderRootTsx(import.meta.url)) {
         tos: true,
         banned: true,
         privateManage: false,
+        noCapabilities: true,
+      },
+      {
+        name: "account BAN changed to NULL after session projection",
+        token: "tok-staff",
+        mutate: sqlite => sqlite.prepare('UPDATE "user" SET "is_banned" = NULL WHERE "id" = ?')
+          .run("u_staff"),
+        privateIds: [],
+        activeXId: "staff_x",
+        tos: true,
+        banned: false,
+        privateManage: false,
+        noCapabilities: true,
+      },
+      {
+        name: "account BAN numeric 2 remains denied by exact-zero policy",
+        token: "tok-staff",
+        mutate: sqlite => sqlite.prepare('UPDATE "user" SET "is_banned" = 2 WHERE "id" = ?')
+          .run("u_staff"),
+        privateIds: [],
+        activeXId: "staff_x",
+        tos: true,
+        banned: false,
+        privateManage: false,
+        noCapabilities: true,
       },
     ];
 
@@ -2248,6 +2273,13 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(body.isBanned, scenario.banned, scenario.name + ": current BAN state");
       assert.equal(body.isTosAccepted, scenario.tos, scenario.name + ": current TOS state");
       assert.equal(body.activeXId, scenario.activeXId, scenario.name + ": current Active X receipt");
+      if (scenario.noCapabilities) {
+        assert.equal(body.likeActive, false, scenario.name + ": no like capability");
+        assert.equal(body.bookmarkActive, false, scenario.name + ": no bookmark capability");
+        if (query.includes("playlist=lib-like")) {
+          assert.deepEqual(body.playlistItems, [], scenario.name + ": no library items");
+        }
+      }
       const expectedPrivateIds = query ? [] : scenario.privateIds;
       const expectedPrivateManage = query ? false : scenario.privateManage;
       assert.deepEqual(body.privateChapters.map(chapter => chapter.id).sort(), expectedPrivateIds, scenario.name + ": current private-read scope");
@@ -2261,6 +2293,7 @@ if (runUnderRootTsx(import.meta.url)) {
     for (const scenario of scenarios) {
       await runRace(scenario, "");
       await runRace(scenario, "?editChapterId=chap-pub");
+      if (scenario.noCapabilities) await runRace(scenario, "?playlist=lib-like");
     }
 
     // SEC-715: compare the production compact receipt with the former raw receipt
@@ -2340,6 +2373,66 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.ok(json.privateChapters.every((chapter) => chapter.viewerCanManage === false),
       "TOS revocation must deny all per-chapter edit permissions too");
     assert.equal(VideoViewerOverlayResponseSchema.safeParse(json).success, true);
+  });
+
+  test("RH-031 NULL BAN fails closed for private, editor, interaction and library capabilities", async () => {
+    const { env, sqlite, d1 } = setupTestEnv();
+    for (const interactionType of ["like", "bookmark"]) {
+      insert(sqlite, "video_interactions_auth", {
+        auth_user_id: "u_staff",
+        video_id: "vid-pub",
+        interaction_type: interactionType,
+        created_at: 1000,
+      });
+    }
+    const request = (query) => app.request(
+      "/api/videos/vid-pub/viewer-overlay" + query,
+      { headers: { cookie: "authjs.session-token=tok-staff" } },
+      env,
+    );
+
+    const allowed = await request("?playlist=lib-like");
+    assert.equal(allowed.status, 200);
+    const allowedBody = await allowed.json();
+    assert.equal(allowedBody.likeActive, true);
+    assert.equal(allowedBody.bookmarkActive, true);
+    assert.ok(allowedBody.privateChapters.some(chapter => chapter.id === "chap-priv-staff"));
+    assert.ok(allowedBody.playlistItems.some(video => video.id === "vid-pub"));
+
+    const allowedEditor = await request("?editChapterId=chap-pub");
+    assert.equal(allowedEditor.status, 200);
+    assert.deepEqual((await allowedEditor.json()).editablePublicChapters.map(chapter => chapter.id), ["chap-pub"]);
+
+    sqlite.prepare('UPDATE "user" SET "is_banned" = NULL WHERE "id" = ?').run("u_staff");
+    d1.stats.statements = 0;
+    const beforeWrites = d1.stats.writes;
+    const beforeBatches = d1.stats.batches;
+    const response = await request("?playlist=lib-like");
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.isBanned, false, "NULL is not a numeric banned marker in the response");
+    assert.equal(body.viewerCanEditChapters, false);
+    assert.deepEqual(body.privateChapters, []);
+    assert.equal(body.likeActive, false);
+    assert.equal(body.bookmarkActive, false);
+    assert.deepEqual(body.playlistItems, []);
+    assert.ok(d1.stats.statements <= 3, "NULL BAN must not add a D1 statement");
+    assert.equal(d1.stats.writes, beforeWrites);
+    assert.equal(d1.stats.batches, beforeBatches);
+
+    d1.stats.statements = 0;
+    const editorWrites = d1.stats.writes;
+    const editorBatches = d1.stats.batches;
+    const editorResponse = await request("?editChapterId=chap-pub");
+    assert.equal(editorResponse.status, 200);
+    const editor = await editorResponse.json();
+    assert.equal(editor.isBanned, false);
+    assert.equal(editor.viewerCanEditChapters, false);
+    assert.deepEqual(editor.editablePublicChapters, []);
+    assert.deepEqual(editor.privateChapters, []);
+    assert.ok(d1.stats.statements <= 3);
+    assert.equal(d1.stats.writes, editorWrites);
+    assert.equal(d1.stats.batches, editorBatches);
   });
 
   test("RH-031 banned approved chapter manager cannot receive read or write capabilities", async () => {

@@ -832,7 +832,7 @@ viewer_user AS MATERIALIZED (
   SELECT
     u.id,
     u.role,
-    COALESCE(u.is_banned, 0) AS is_banned,
+    u.is_banned AS is_banned,
     COALESCE(u.is_tos_accepted, 0) AS is_tos_accepted,
     ${TERMS_REACCEPT_REQUIRED_CASE_SQL} AS terms_reaccept_required,
     u.active_x_user_id
