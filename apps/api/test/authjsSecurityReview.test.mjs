@@ -227,8 +227,10 @@ if (runTestWithTsx(import.meta.url)) {
       // Keep the historical SQL-token labels for the existing fixed queries.
       // They are not a general SQL read/write classifier or billed operation count.
       const label = String(sql).trim().split(/\s+/)[0].toUpperCase();
+      // Mirror the database facade's explicit allowlist. Spreading a
+      // provider statement could expose uninstrumented execution methods
+      // (or evaluate enumerable getters) before a receipt is recorded.
       const wrapped = {
-        ...stmt,
         bind(...args) { return wrapStmt(sql, stmt.bind(...args)); },
       };
       for (const method of ["first", "all", "raw", "run"]) {
@@ -244,11 +246,15 @@ if (runTestWithTsx(import.meta.url)) {
         // New provider methods must be deliberately instrumented before they are exposed.
         prepare: (sql) => wrapStmt(sql, d1.prepare(sql)),
         async batch(list) {
-          if (!Array.isArray(list) || list.length === 0) reject("batch-empty-or-invalid");
+          if (!Array.isArray(list)) reject("batch-empty-or-invalid");
+          const count = list.length;
+          if (!Number.isSafeInteger(count) || count < 1) reject("batch-empty-or-invalid");
           const underlying = [];
-          for (let i = 0; i < list.length; i++) {
-            if (!Object.hasOwn(list, i) || !statements.has(list[i])) reject("batch-foreign-or-sparse");
-            underlying.push(statements.get(list[i]));
+          for (let i = 0; i < count; i++) {
+            if (!Object.hasOwn(list, i)) reject("batch-foreign-or-sparse");
+            const statement = list[i];
+            if (!statements.has(statement)) reject("batch-foreign-or-sparse");
+            underlying.push(statements.get(statement));
           }
           return record("BATCH", "batch", underlying.length, () => d1.batch(underlying));
         },
@@ -299,6 +305,109 @@ if (runTestWithTsx(import.meta.url)) {
     assert.deepEqual(tracked.unsupported, ["batch-empty-or-invalid", "batch-foreign-or-sparse", "batch-foreign-or-sparse", "exec", "withSession"]);
     assert.equal(tracked.receipts.length, 8);
     assert.deepEqual(sqlite.prepare("SELECT value FROM receipt_probe ORDER BY id").all().map(row => row.value), ["c", "b"]);
+  });
+
+  test("MIG-0804 U01: statement facade and batch snapshot cannot bypass execution receipts", async () => {
+    let prepared = 0, metadataReads = 0, untrackedCalls = 0;
+    const executed = [], batches = [];
+    function providerStatement(sql, args = []) {
+      const s = {
+        sql, args,
+        get futureMetadata() { metadataReads++; return "not a receipt"; },
+        futureExecute() { untrackedCalls++; },
+        bind(...values) {
+          assert.equal(this, s);
+          return providerStatement(sql, values);
+        },
+      };
+      for (const method of ["first", "all", "raw", "run"]) {
+        s[method] = async function(...parameters) {
+          assert.equal(this, s);
+          executed.push({ sql, args, method, parameters });
+          return method;
+        };
+      }
+      return s;
+    }
+    const provider = {
+      prepare(sql) { assert.equal(this, provider); prepared++; return providerStatement(sql); },
+      async batch(list) {
+        assert.equal(this, provider);
+        batches.push(list.map(s => ({ sql: s.sql, args: s.args })));
+        return ["batch-result"];
+      },
+    };
+    const tracked = countD1Statements(provider);
+    const statement = tracked.d1.prepare("SELECT ?");
+    const bound = statement.bind(1);
+    for (const item of [statement, bound, bound.bind(2)]) {
+      assert.deepEqual(Object.keys(item).sort(), ["all", "bind", "first", "raw", "run"]);
+      assert.equal(item.futureExecute, undefined);
+      assert.equal(item.futureMetadata, undefined);
+    }
+    assert.equal(prepared, 1);
+    assert.equal(metadataReads, 0);
+    assert.equal(untrackedCalls, 0);
+    assert.deepEqual(tracked.receipts, []);
+    for (const method of ["first", "all", "raw", "run"]) {
+      assert.equal(await bound[method]("test"), method);
+    }
+    assert.deepEqual(executed, ["first", "all", "raw", "run"].map(method => ({
+      sql: "SELECT ?", args: [1], method, parameters: ["test"],
+    })));
+    let lengthReads = 0, itemReads = 0;
+    const unstable = new Proxy([bound, statement], {
+      get(target, key, receiver) {
+        if (key === "length") { lengthReads++; return lengthReads === 1 ? 2 : 0; }
+        if (key === "0" || key === "1") {
+          itemReads++;
+          // A second read must not substitute an untracked provider statement.
+          if (itemReads > 2) return providerStatement("UNTRACKED");
+        }
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    assert.deepEqual(await tracked.d1.batch(unstable), ["batch-result"]);
+    assert.equal(lengthReads, 1);
+    assert.equal(itemReads, 2);
+    assert.deepEqual(batches, [[{sql: "SELECT ?", args: [1]}, {sql: "SELECT ?", args: []}]]);
+    for (const invalid of [undefined, null, NaN, 0, -1, 0.5, 1.5, "1", true,
+      Infinity, Number.MAX_SAFE_INTEGER + 1, 1n, Symbol("length")]) {
+      let reads = 0;
+      const proxy = new Proxy([bound], {
+        get(target, key, receiver) {
+          if (key === "length") return invalid;
+          if (key === "0") reads++;
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      await assert.rejects(tracked.d1.batch(proxy), /unsupported D1 receipt shape: batch-empty-or-invalid/);
+      assert.equal(reads, 0);
+    }
+    let slotReads = 0;
+    const changingSlot = new Proxy([bound], {
+      get(target, key, receiver) {
+        if (key === "0") {
+          slotReads++;
+          return slotReads === 1 ? bound : providerStatement("UNTRACKED");
+        }
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    assert.deepEqual(await tracked.d1.batch(changingSlot), ["batch-result"]);
+    assert.equal(slotReads, 1);
+    assert.deepEqual(batches[1], [{sql: "SELECT ?", args: [1]}]);
+    await assert.rejects(tracked.d1.batch([providerStatement("UNTRACKED")]), /batch-foreign-or-sparse/);
+    await assert.rejects(tracked.d1.batch(new Array(1)), /batch-foreign-or-sparse/);
+    assert.deepEqual(tracked.ops, ["SELECT", "SELECT", "SELECT", "SELECT", "BATCH", "BATCH"]);
+    assert.deepEqual(tracked.receipts, [
+      ...["first", "all", "raw", "run"].map(method => ({method, submittedStatements: 1, outcome: "returned"})),
+      {method: "batch", submittedStatements: 2, outcome: "returned"},
+      {method: "batch", submittedStatements: 1, outcome: "returned"},
+    ]);
+    assert.deepEqual(tracked.unsupported, [
+      ...Array(13).fill("batch-empty-or-invalid"), "batch-foreign-or-sparse", "batch-foreign-or-sparse",
+    ]);
   });
 
   test("MIG-0804 U01: inherited user adapter lifecycle preserves canonical X ownership and request history", async (t) => {
@@ -369,12 +478,16 @@ if (runTestWithTsx(import.meta.url)) {
   async function assertU01Outcome(res, before, after, expected) {
     let csrfProof = null;
     const sessionCookie = () => setCookies(res)[BASELINE_COOKIES.sessionToken.name];
+    const cookieFamily = name => res.headers.getSetCookie().filter(line =>
+      line.split(";", 1)[0].split("=", 1)[0].trim().startsWith(name));
     const cookieShape = cookie => {
       assert.ok(cookie);
       const { expires, ...attributes } = cookie.attributes;
       return { attributes, hasExpires: expires !== undefined };
     };
     if (expected.kind === "session") {
+      assert.equal(res.status, 200);
+      const family = cookieFamily(BASELINE_COOKIES.sessionToken.name);
       const body = await res.json();
       if (expected.userId) {
         assert.equal(body?.user?.id, expected.userId);
@@ -387,15 +500,28 @@ if (runTestWithTsx(import.meta.url)) {
           is_banned: USERS.valid.is_banned,
           active_x_user_id: USERS.valid.active_x_user_id,
         });
+        assert.equal(family.length, 1, "session read must emit exactly one session-family cookie");
         assert.equal(sessionCookie()?.value, SESSIONS.valid.sessionToken);
         assert.deepEqual(cookieShape(sessionCookie()), BASELINE_COOKIES.sessionToken.observedOnRead);
       } else {
         // CURRENT missing/unknown/expired sessions return JSON null, not a
         // partial user or arbitrary payload with no id.
         assert.equal(body, null);
-        if (expected.change === "delete") assert.equal(sessionCookie()?.value, "");
+        // An anonymous result may clear a presented invalid token, never issue
+        // a live token or duplicate/chunked session-family cookies.
+        assert.ok(family.length <= 1, "anonymous session cannot duplicate session-family cookies");
+        if (expected.change === "delete") assert.equal(family.length, 1);
+        if (family.length === 1) {
+          assert.equal(sessionCookie()?.value, "");
+          assert.deepEqual(cookieShape(sessionCookie()), BASELINE_COOKIES.sessionToken.observedOnSignOut);
+        }
       }
     } else if (expected.kind === "csrf") {
+      assert.equal(res.status, 200);
+      assert.equal(cookieFamily(BASELINE_COOKIES.sessionToken.name).length, 0,
+        "fresh CSRF request cannot issue a session-family cookie");
+      assert.equal(cookieFamily(BASELINE_COOKIES.csrfToken.name).length, 1,
+        "fresh CSRF request must emit exactly one CSRF-family cookie");
       const body = await res.json();
       assert.equal(typeof body?.csrfToken, "string");
       assert.ok(body.csrfToken.length > 0);
@@ -566,6 +692,55 @@ if (runTestWithTsx(import.meta.url)) {
       await assert.rejects(() => assertU01Outcome(Response.json(body), before, before, expected));
     }
     await assert.rejects(() => assertU01Outcome(Response.json(null), before, [], expected));
+  });
+
+  test("MIG-0804 U01: measured session and fresh CSRF validate raw cookie families", async () => {
+    const name = BASELINE_COOKIES.sessionToken.name;
+    const csrfName = BASELINE_COOKIES.csrfToken.name;
+    const token = SESSIONS.valid.sessionToken;
+    const before = [{ sessionToken: token, expires: 100 }, { sessionToken: "peer", expires: 200 }];
+    const read = name + "=" + token + "; Expires=Wed, 01 Jan 2031 00:00:00 GMT; HttpOnly; Path=/; SameSite=Lax; Secure";
+    const clear = name + "=; Max-Age=0; HttpOnly; Path=/; SameSite=Lax; Secure";
+    const csrf = csrfName + "=proof; HttpOnly; Path=/; SameSite=Lax; Secure";
+    const callback = "__Secure-authjs.callback-url=https%3A%2F%2Fflamenode.example; Path=/; Secure";
+    const body = { user: { id: SESSIONS.valid.userId, role: USERS.valid.role,
+      is_banned: USERS.valid.is_banned, active_x_user_id: USERS.valid.active_x_user_id } };
+    const ok = { kind: "session", userId: SESSIONS.valid.userId };
+    const anonymous = { kind: "session" };
+    const expired = { kind: "session", change: "delete", token };
+    const freshCsrf = { kind: "csrf" };
+    const response = (value, cookies, status = 200) => {
+      const headers = new Headers();
+      for (const cookie of cookies) headers.append("Set-Cookie", cookie);
+      return Response.json(value, { headers, status });
+    };
+    const check = (expected, value, cookies, status = 200) =>
+      assertU01Outcome(response(value, cookies, status), before,
+        expected.change === "delete" ? before.slice(1) : before, expected);
+    for (const cookies of [[read], [csrf, callback, read]]) await check(ok, body, cookies);
+    for (const cookies of [[], [read, read], [clear, read], [read, clear],
+      [name + ".0=chunk; Secure", read], [read, name + "-legacy=x; Secure"]]) {
+      await assert.rejects(() => check(ok, body, cookies));
+    }
+    for (const cookies of [[], [clear], [csrf, callback], [clear, csrf]]) await check(anonymous, null, cookies);
+    for (const cookies of [[read], [clear, clear], [read, clear], [name + ".0=; Max-Age=0; Secure"],
+      [clear.replace("Max-Age=0", "Max-Age=1")], [clear.replace("; Secure", "")]]) {
+      await assert.rejects(() => check(anonymous, null, cookies));
+    }
+    await check(expired, null, [clear]);
+    await assert.rejects(() => check(expired, null, []));
+    await assert.rejects(() => check(expired, null, [clear, clear]));
+    await assert.rejects(() => check(ok, body, [read], 503));
+    await assert.rejects(() => check(anonymous, null, [], 503));
+    for (const cookies of [[csrf], [csrf, callback]]) {
+      assert.deepEqual(await check(freshCsrf, { csrfToken: "token" }, cookies),
+        { csrfToken: "token", csrfCookie: "proof" });
+    }
+    for (const cookies of [[], [csrf, csrf], [csrfName + ".0=chunk; Secure", csrf],
+      [csrf, read], [csrf, clear], [csrf.replace("; Secure", "")]]) {
+      await assert.rejects(() => check(freshCsrf, { csrfToken: "token" }, cookies));
+    }
+    await assert.rejects(() => check(freshCsrf, { csrfToken: "token" }, [csrf], 503));
   });
 
   test("MIG-0804 U01: measured completion binds status, destination and raw cookie receipt", async () => {
