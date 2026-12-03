@@ -94,6 +94,71 @@ test("U01 conditional manifest writes preserve ETag and no-store, reads preserve
   assert.equal(puts[1].options.onlyIf.get("If-None-Match"), "*");
 });
 
+test("U01 CAS pins one request-local R2 binding through retries and compensation", async () => {
+  const initial = { schema_version: 1, revision: 7, generated_at: 1, entities: [] };
+  const text = JSON.stringify(initial);
+  let resolutions = 0, gets = 0, puts = 0, foreignCalls = 0;
+  const primary = {
+    async get() {
+      gets++;
+      return { etag: gets === 1 ? "initial" : "winner", size: Buffer.byteLength(text), text: async () => text };
+    },
+    async put(_key, _value, options) {
+      puts++;
+      assert.equal(options.httpMetadata.cacheControl, "no-store");
+      assert.equal(options.onlyIf.etagMatches, puts === 1 ? "initial" : "winner");
+      return puts === 1 ? null : { etag: "written" };
+    },
+  };
+  const foreign = {
+    async get() { foreignCalls++; throw new Error("wrong R2 bucket"); },
+    async put() { foreignCalls++; throw new Error("wrong R2 bucket"); },
+  };
+  const env = { get BUCKET() { return resolutions++ === 0 ? primary : foreign; } };
+  const current = host(env);
+  assert.equal(resolutions, 0, "host construction must not access R2");
+  const receipt = await current.manifest.read();
+  assert.equal(receipt.etag, "initial");
+  await current.manifest.write(initial, {
+    ifMatchEtag: receipt.etag,
+    mutateOnConflict: latest => latest,
+  });
+  const compensationReceipt = await current.manifest.read();
+  await current.manifest.write(initial, { ifMatchEtag: compensationReceipt.etag });
+  assert.deepEqual([resolutions, gets, puts, foreignCalls], [1, 3, 3, 0]);
+  // A different request may legitimately obtain a different provider.
+  await assert.rejects(host(env).manifest.read(), /public_visibility_manifest_read_failed/);
+  assert.deepEqual([resolutions, foreignCalls], [2, 1]);
+});
+
+test("U01 missing or failed R2 binding cannot switch to a later provider", async () => {
+  const initial = { schema_version: 1, revision: 0, generated_at: 1, entities: [] };
+  for (const first of ["missing", "failed"]) {
+    let resolutions = 0, foreignCalls = 0;
+    const env = {
+      PUBLIC_VISIBILITY_GUARD_MODE: "off",
+      get BUCKET() {
+        if (resolutions++ === 0) {
+          if (first === "failed") throw new Error("private_binding_canary");
+          return undefined;
+        }
+        return { put: async () => { foreignCalls++; return { etag: "wrong" }; } };
+      },
+    };
+    const current = host(env);
+    if (first === "missing") {
+      assert.equal((await current.manifest.read()).etag, null);
+      await assert.rejects(current.manifest.write(initial, { ifMatchEtag: null }),
+        /public_visibility_manifest_bucket_missing/);
+    } else {
+      await assert.rejects(current.manifest.read(), /public_visibility_manifest_read_failed/);
+      await assert.rejects(current.manifest.write(initial, { ifMatchEtag: null }),
+        /public_visibility_manifest_put_failed/);
+    }
+    assert.deepEqual([resolutions, foreignCalls], [1, 0]);
+  }
+});
+
 test("U01 public cache key set and event artifact keys match CURRENT", () => {
   const current = host();
   assert.deepEqual([...current.publicCacheKeys.staticObjectKeys], [
@@ -412,7 +477,7 @@ test("U01 #717 R2 binding and guard-mode getter exceptions are sanitized before 
       return true;
     });
   }
-  assert.equal(bucketGets, 2, "both reads and writes independently reject a throwing env binding");
+  assert.equal(bucketGets, 1, "both reads and writes reject the same failed request-local binding resolution");
 
   let modeGets = 0;
   const guardEnv = {};

@@ -57,12 +57,25 @@ function safeAuditManifestError(error: unknown, fallback: string): Error {
 
 // A malformed runtime binding can throw before the R2 read/put begins.
 // Never let a binding getter's provider error enter shared restore-core logs.
-function auditManifestBucket(c: Context<AppEnv>, fallback: string): R2Bucket | undefined {
-  try {
-    return c.env?.BUCKET;
-  } catch {
-    throw new Error(fallback);
-  }
+function createAuditManifestBucketReader(c: Context<AppEnv>) {
+  let state: "unresolved" | "resolved" | "failed" = "unresolved";
+  let binding: R2Bucket | undefined;
+  return (fallback: string): R2Bucket | undefined => {
+    if (state === "unresolved") {
+      // Resolve lazily, once per restore host. Even an absent binding or a
+      // failed lookup must not be replaced by a different provider during
+      // CAS retry or compensation. Never retain the provider's exception.
+      state = "failed";
+      try {
+        binding = c.env?.BUCKET;
+        state = "resolved";
+      } catch {
+        // Retain only the failed state, not the original error or cause.
+      }
+    }
+    if (state === "failed") throw new Error(fallback);
+    return binding;
+  };
 }
 
 // A failed native text() may leave the GET body unread or partially consumed.
@@ -177,10 +190,11 @@ async function deleteCachedKeys(keys: readonly string[]): Promise<void> {
 }
 
 export function createAuditRestoreHost(c: Context<AppEnv>): AuditRestoreHost {
+  const readBucket = createAuditManifestBucketReader(c);
   return {
     manifest: {
       read: async () => {
-        const bucket = auditManifestBucket(c, "public_visibility_manifest_read_failed");
+        const bucket = readBucket("public_visibility_manifest_read_failed");
         if (!bucket) {
           // Do not reflect a failing environment/guard-mode getter either.
           let mode: ReturnType<typeof resolvePublicVisibilityGuardMode>;
@@ -219,7 +233,7 @@ export function createAuditRestoreHost(c: Context<AppEnv>): AuditRestoreHost {
         }
       },
       write: async (manifest, options) => {
-        const bucket = auditManifestBucket(c, "public_visibility_manifest_put_failed");
+        const bucket = readBucket("public_visibility_manifest_put_failed");
         if (!bucket) throw new Error("public_visibility_manifest_bucket_missing");
         try {
           // A malformed options accessor or Proxy trap must not bypass #717
