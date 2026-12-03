@@ -131,6 +131,16 @@ const produced = await produce();
 const env = writeSnapshotDir(dir, produced.result);
 const byKey = new Map(produced.result.snapshots.map((s) => [s.key, JSON.parse(s.json)]));
 
+const STATIC_ASSET_TEST_REPORT = Object.freeze({
+  totalFiles: 1,
+  largestAssetBytes: 1,
+  maxAssetBytes: 25 * 1024 * 1024,
+  maxAllowed: 20_000,
+  warnThreshold: 18_000,
+  margin: 19_999,
+  status: "OK",
+  breakdown: { html: 1, js: 0, css: 0, font: 0, image: 0, redirect: 0, other: 0 },
+});
 test("every snapshot kind the pages read is produced as a verifiable envelope", () => {
   for (const key of [ABOUT_STATS_KEY, TOP_KEY, RECOMMEND_KEY, LIST_FIRST_PAGE_KEY, TRENDING_KEY, USERS_INDEX_KEY, PUBLIC_X_ICON_MAP_KEY, userProfileSnapshotKey("creator_a"), userProfileSnapshotKey("creator_b")]) {
     assert.ok(byKey.has(key), `missing ${key}`);
@@ -1356,6 +1366,7 @@ test("MIG-0509 regression: every final visibility inventory has a raw-row cap an
           finally { manifestWritten = fs.existsSync(path.join(scratch, "manifest.json")); }
         },
         run: async () => { commands++; },
+        checkBudget: () => STATIC_ASSET_TEST_REPORT,
         apiArtifactBucket: {
           async get() { gets++; throw new Error("unexpected GET"); },
           async put() { puts++; throw new Error("unexpected PUT"); },
@@ -1432,7 +1443,7 @@ test("MIG-0509 U03: build:public uses isolated snapshot paths and yields pages i
       "--now",String(NOW),"--generation","gen-1"],{
         env:{...process.env,FLAMENODE_D1_READ_TOKEN:"do-not-pass-to-astro",
           FLAMENODE_R2_READ_TOKEN:"do-not-pass-to-astro"},
-        run:runner,keepSnapshotDir:true,
+        run:runner,keepSnapshotDir:true,checkBudget:()=>STATIC_ASSET_TEST_REPORT,
       });
   }finally{console.log=oldLog;}
   assert.equal(commands.length,2);
@@ -1461,7 +1472,7 @@ test("MIG-0509 U03: buildPublicSite removes its snapshot directory on success an
   const argv=["--sqlite",sqlitePath,"--batched","--trending-file",trendingFile,"--now",String(NOW),"--generation","gen-1"];
   const oldLog=console.log;console.log=()=>undefined;
   try{
-    const ok=await buildPublicSite(argv,{env:{...process.env},run:async()=>undefined});
+    const ok=await buildPublicSite(argv,{env:{...process.env},run:async()=>undefined,checkBudget:()=>STATIC_ASSET_TEST_REPORT});
     assert.equal(fs.existsSync(ok.snapshotDir),false);
     let seen;
     await assert.rejects(buildPublicSite(argv,{env:{...process.env},run:async c=>{seen=c.env.FLAMENODE_SNAPSHOT_DIR;throw new Error("boom");}}),/boom/);
