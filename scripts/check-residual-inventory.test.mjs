@@ -903,3 +903,37 @@ test("T80: executable Worker minify settings cannot silently drift",()=>{
     }
   }
 });
+
+test("T81: the same Queue cannot have two tracked consumer Workers even with matching inventory",()=>{
+  const existing=readInventoryRows(docs).filter(row=>row.kind==="queue.consumer");
+  assert.equal(existing.length,3);
+  assert.equal(new Set(existing.map(row=>row.setting)).size,3);
+  const configs=[[fastPath,fast],[contentPath,content],[syncPath,sync]];
+  const baseline=checkResidualInventory();
+  assert.deepEqual(baseline.missing,[]);
+  assert.deepEqual(baseline.stale,[]);
+  // Multiple existing producers for one Queue are intentional.
+  assert.equal(readInventoryRows(docs).filter(row=>row.kind==="queue.producer"&&
+    row.value==="flamenode-static-rebuild-wake").length,3);
+  for(const [ownerPath,ownerSource] of configs) {
+    const row=existing.find(item=>item.config===ownerPath);
+    assert.ok(row);
+    const stanza=ownerSource.match(/\[\[queues\.consumers\]\][\s\S]*?(?=\n\[|$)/)?.[0];
+    assert.ok(stanza);
+    const documentedLine=docs.split("\n").find(line=>line.includes(ownerPath)&&
+      line.includes("| queue.consumer |"));
+    assert.ok(documentedLine);
+    for(const [otherPath,otherSource] of configs) {
+      if(otherPath===ownerPath) continue;
+      const changed=otherSource+"\n"+stanza.trim()+"\n";
+      const ledger=docs.replace("**Counts (tracked source only):**",
+        documentedLine.replace(ownerPath,otherPath)+"\n\n**Counts (tracked source only):**");
+      assert.equal(readInventoryRows(ledger).filter(item=>item.kind==="queue.consumer"&&
+        item.setting===row.setting).length,2);
+      assert.throws(()=>checkResidualInventory({sources:{[otherPath]:changed},markdown:ledger}),
+        error=>error.message.includes("duplicate Queue consumer across tracked templates")&&
+          error.message.includes(row.setting)&&error.message.includes(ownerPath)&&
+          error.message.includes(otherPath));
+    }
+  }
+});

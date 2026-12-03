@@ -495,6 +495,17 @@ export function checkResidualInventory({root,markdown,sources}={}) {
     if(workerNames.has(row.value)) throw Error("duplicate Worker deployment name (MIG-0908; review required)");
     workerNames.add(row.value);
   }
+  // A Queue can have only one attached consumer Worker at a time. Multiple
+  // producers remain valid. A staged handoff requires separate review.
+  const consumerOwners=new Map();
+  for(const row of code) {
+    if(row.kind!=="queue.consumer") continue;
+    const previous=consumerOwners.get(row.setting);
+    if(previous)
+      throw Error("duplicate Queue consumer across tracked templates (MIG-0908; review required): "+row.setting+
+        " ("+previous+" and "+row.config+")");
+    consumerOwners.set(row.setting,row.config);
+  }
   const documentation=new Set(docs.map(signature)), declaration=new Set(code.map(signature));
   return {
     missing:code.filter(r=>!documentation.has(signature(r))),
