@@ -300,6 +300,10 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         const resolved = await resolveSpreadsheetWriteTableContext(countedDb, table);
         ctx = resolved.ctx;
         foreignKeys = resolved.foreignKeys;
+        // CURRENT rejects a known readonly table before parsing import rows.
+        if (ctx.def.mode !== "editable") {
+          return c.json({ error: "table_readonly" }, 400, PRIVATE_HEADERS);
+        }
         const parsed = prepareSpreadsheetImportRows({
           text,
           rows: inputRows,
@@ -316,6 +320,10 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
       const resolved = await resolveSpreadsheetWriteTableContext(countedDb, table);
       ctx = resolved.ctx;
       foreignKeys = resolved.foreignKeys;
+      // CURRENT rejects a known readonly table before parsing import rows.
+      if (ctx.def.mode !== "editable") {
+        return c.json({ error: "table_readonly" }, 400, PRIVATE_HEADERS);
+      }
       const parsed = prepareSpreadsheetImportRows({
         text,
         rows: inputRows,

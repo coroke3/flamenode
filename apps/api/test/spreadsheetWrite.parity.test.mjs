@@ -441,6 +441,69 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0638 RH-008: readonly table rejection precedes import content preparation like CURRENT", async () => {
+    resetAllCaches();
+    const {curSqlite,honoSqlite,honoD1,callHono,callCurrent}=createFixture();
+    const snapshot=db=>({
+      settings:db.prepare("SELECT * FROM system_settings ORDER BY id").all(),
+      audit:allAudits(db),
+      queue:allQueueRows(db),
+      nonces:db.prepare("SELECT * FROM spreadsheet_import_runs ORDER BY rowid").all(),
+      software:db.prepare("SELECT * FROM software_catalog ORDER BY id").all(),
+    });
+    try {
+      const beforeCur=snapshot(curSqlite),beforeHono=snapshot(honoSqlite);
+      const writes=honoD1.stats.writes,batches=honoD1.stats.batches;
+      const cases=[
+        {},
+        {rows:[]},
+        {text:"   "},
+        {rows:[{id:"default"}]},
+        {text:"x".repeat(2_000_001)},
+      ];
+      for(const table of ["system_settings","audit_logs"]){
+        for(const mode of ["insert","upsert"])for(const dryRun of [true,false]){
+          for(const payload of cases){
+            const body={table,mode,dryRun,...payload};
+            const current=await callCurrent(currentImportRoute,"POST","/import",body);
+            const result=await callHono("POST","/import",body);
+            assert.equal(current.status,400,table);
+            assert.deepEqual(current.body,{error:"table_readonly"},table);
+            assert.equal(result.status,current.status,table);
+            assert.deepEqual(result.body,current.body,table);
+            assert.equal(result.headers.get("cache-control"),"private, no-store",table);
+            assert.equal(honoD1.stats.writes,writes);
+            assert.equal(honoD1.stats.batches,batches);
+          }
+        }
+      }
+      // Preserve the existing error precedence for absent/unknown tables,
+      // editable input failures and the transport-level malformed row guard.
+      for(const [body,code] of [
+        [{table:"__absent",dryRun:true},"unknown_table"],
+        [{table:"software_catalog",dryRun:true},"no_rows"],
+        [{table:"software_catalog",dryRun:true,text:"x".repeat(2_000_001)},"payload_too_large"],
+        [{table:"system_settings",dryRun:true,rows:[{id:123}]},"invalid_row"],
+      ]){
+        const result=await callHono("POST","/import",body);
+        assert.equal(result.status,400,code);
+        assert.deepEqual(result.body,{error:code},code);
+      }
+      assert.equal(honoD1.stats.writes,writes);
+      assert.equal(honoD1.stats.batches,batches);
+      assert.deepEqual(snapshot(honoSqlite),beforeHono);
+      assert.deepEqual(snapshot(curSqlite),beforeCur);
+      const healthy=await callHono("POST","/import",{table:"software_catalog",mode:"insert",dryRun:true,
+        rows:[{id:"readonly-control",name:"Control",normalized_name:"control"}]});
+      assert.equal(healthy.status,200);
+      assert.equal(healthy.body.rowCount,1);
+      assert.equal(healthy.body.preview.length,1);
+      assert.equal(snapshot(honoSqlite).nonces.length,beforeHono.nonces.length+1);
+      assert.equal(honoD1.stats.batches,batches);
+    }finally{curSqlite.close();honoSqlite.close();}
+  });
+
   test("MIG-0638 T02: import dryRun + apply parity, nonce replay, and partial-failure full rollback", async () => {
     resetAllCaches();
     const { curSqlite, honoSqlite, callHono, callCurrent } = createFixture();
