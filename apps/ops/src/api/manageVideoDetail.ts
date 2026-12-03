@@ -5,18 +5,32 @@ import { readManageVideoJson } from "./manageVideos.js";
 
 export type ManageVideoDetailApi = ReturnType<typeof createManageVideoDetailApi>;
 
+/** CURRENT fetchEventVideoReviewDetail and Hono both project exactly one
+ * event, even when the underlying video is linked to several. These checks
+ * validate the producer receipt, never the caller's entitlement. */
+export function validManageVideoDetailReceipt(
+  data: ManageVideoDetailResponse, eventId: string, videoId: string,
+): boolean {
+  const { video } = data;
+  if (data.event.id !== eventId || video.id !== videoId ||
+      video.event_ids.length !== 1 || video.event_ids[0] !== eventId ||
+      !Number.isSafeInteger(video.created_at) ||
+      !Number.isSafeInteger(data.pendingCount) || data.pendingCount < 0 ||
+      (video.visibility_status === "pending" && data.pendingCount === 0) ||
+      video.customAnswers.length > 100 || video.members.length > 100) return false;
+  // The producer derives answers with trim() || "（未回答）" and joins
+  // chapters only to a member having an X ID. A blank answer is not an
+  // authoritative missing-answer marker, nor a chapter an unlinked member's.
+  if (video.customAnswers.some(answer => !answer.answer.trim() ||
+      answer.answer !== answer.answer.trim()) ||
+      video.members.some(member => !member.x_user_id && member.chapters !== null)) return false;
+  return true;
+}
+
 function validateDetail(payload: unknown, eventId: string, videoId: string): ManageVideoDetailResponse | null {
   const parsed = ManageVideoDetailResponseSchema.safeParse(payload);
-  if (!parsed.success) return null;
-  const data = parsed.data;
-  // A syntactically valid but misplaced response must never disclose another event's video.
-  if (data.event.id !== eventId || data.video.id !== videoId ||
-      !data.video.event_ids.includes(eventId) ||
-      data.video.event_ids.length === 0 ||
-      !Number.isSafeInteger(data.video.created_at) ||
-      !Number.isSafeInteger(data.pendingCount) || data.pendingCount < 0 ||
-      data.video.customAnswers.length > 100 || data.video.members.length > 100) return null;
-  return data;
+  if (!parsed.success || !validManageVideoDetailReceipt(parsed.data, eventId, videoId)) return null;
+  return parsed.data;
 }
 
 export function createManageVideoDetailApi(fetchFn: OpsFetch) {

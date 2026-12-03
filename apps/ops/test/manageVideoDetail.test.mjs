@@ -4,7 +4,7 @@ import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { JSDOM } from "jsdom";
-import { createManageVideoDetailApi } from "../.test-dist/apps/ops/src/api/manageVideoDetail.js";
+import { createManageVideoDetailApi, validManageVideoDetailReceipt } from "../.test-dist/apps/ops/src/api/manageVideoDetail.js";
 import { EventVideoDetailContent, safeReviewNextHref } from "../.test-dist/apps/ops/src/routes/manage/EventVideoDetail.js";
 const h = (type, props, ...children) => React.createElement(type, props, ...children);
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -97,7 +97,7 @@ test("MIG-0724 U03: admin and staff edit UI depends on audit-verified injected c
   assert.ok(live.querySelector("select"));
   assert.doesNotMatch(live.body.textContent, /API移行の検証完了後/);
   const truncated = render({ status: "ok", data: fixture({ truncated: true }) });
-  assert.match(truncated.querySelector('[role="alert"]')?.textContent ?? "", /APIの上限/);
+  assert.match(truncated.querySelector('[role="alert"]')?.textContent ?? "", /使用ソフトの一部はAPIの上限/);
 });
 test("MIG-0724 U03: stale content or read error never leaks private video", () => {
   for (const bad of [
@@ -110,6 +110,58 @@ test("MIG-0724 U03: stale content or read error never leaks private video", () =
     assert.doesNotMatch(document.body.textContent, /投稿者|参加者|質問/);
   }
 });
+test("MIG-0724 U03: exact event-scoped detail receipt, count and answer/member consistency", async () => {
+  const eventId = "event/1", videoId = "vid/1";
+  const member = video().members[0];
+  const answer = video().customAnswers[0];
+  const cases = [
+    [fixture(), true],
+    [fixture({ truncated: true }), true],
+    [fixture({ pendingCount: 0, video: video({ visibility_status: "public" }) }), true],
+    [fixture({ video: video({ visibility_status: "legacy_unknown" }), pendingCount: 0 }), true],
+    [fixture({ video: video({ customAnswers: [], members: [] }) }), true],
+    [fixture({ video: video({ customAnswers: [{ ...answer, answer: "（未回答）" },
+      { ...answer, answer: "first\nsecond" }] }) }), true],
+    [fixture({ video: video({ members: [{ ...member, x_user_id: "member", chapters: "00:10 intro" }] }) }), true],
+    [fixture({ video: video({ members: [{ ...member, x_user_id: "", chapters: null }] }) }), true],
+    [fixture({ video: video({ event_ids: [eventId, "other"] }) }), false],
+    [fixture({ video: video({ event_ids: ["other", eventId] }) }), false],
+    [fixture({ video: video({ event_ids: [eventId, eventId] }) }), false],
+    [fixture({ video: video({ event_ids: [eventId, ""] }) }), false],
+    [fixture({ video: video({ event_ids: [], title: "PRIVATE_INVALID_DETAIL" }) }), false],
+    [fixture({ pendingCount: 0 }), false],
+    [fixture({ video: video({ customAnswers: [{ ...answer, answer: "" }] }) }), false],
+    [fixture({ video: video({ customAnswers: [{ ...answer, answer: "   " }] }) }), false],
+    [fixture({ video: video({ customAnswers: [{ ...answer, answer: " trailing " }] }) }), false],
+    [fixture({ video: video({ members: [{ ...member, chapters: "00:10 private" }] }) }), false],
+    [fixture({ video: video({ members: [{ ...member, x_user_id: "", chapters: "" }] }) }), false],
+  ];
+  for (const [data, valid] of cases) {
+    let calls = 0;
+    const api = createManageVideoDetailApi(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/manage/events/event%2F1/videos/vid%2F1");
+      assert.equal(init.method, "GET");
+      return json(200, data);
+    });
+    assert.equal(validManageVideoDetailReceipt(data, eventId, videoId), valid);
+    const result = await api.getDetail(eventId, videoId);
+    assert.equal(result.status, valid ? "ok" : "unavailable");
+    assert.equal(calls, 1);
+    const action = async () => { assert.fail("render must not write"); };
+    const document = render({ status: "ok", data }, { approveAction: action, approveAndNextAction: action, statusAction: action });
+    if (valid) {
+      assert.ok(document.querySelector(".manage-event-page-shell"));
+      assert.match(document.body.textContent, /作品審査 — 作品/);
+    } else {
+      assert.equal(document.querySelector(".manage-event-page-shell"), null);
+      assert.doesNotMatch(document.body.textContent, /作品審査 — 作品|投稿者|参加者|質問|PRIVATE_INVALID_DETAIL/);
+      assert.deepEqual([...document.querySelectorAll("button")].map(b => b.textContent), ["再取得"]);
+      assert.equal(document.querySelectorAll("form,a").length, 0);
+    }
+  }
+});
+
 test("MIG-0724 U03: approve-next href remains limited to the same event queue", () => {
   assert.equal(safeReviewNextHref("event/1", "/manage/events/event%2F1/videos/next?status=pending"), "/manage/events/event%2F1/videos/next?status=pending");
   // When the last pending video is approved, CURRENT navigates back to the queue.

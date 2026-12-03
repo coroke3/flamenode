@@ -5,7 +5,7 @@ import * as React from "react";
 import { useNavigate } from "react-router-dom";
 import type { ManageVideoDetailResponse } from "@flamenode/contracts";
 import type { OpsResult } from "../../api/read.js";
-import type { ManageVideoDetailApi } from "../../api/manageVideoDetail.js";
+import { validManageVideoDetailReceipt, type ManageVideoDetailApi } from "../../api/manageVideoDetail.js";
 import type { ReviewAction } from "../../components/videoReview/shared.js";
 import { youtubeThumbUrl } from "../../components/videoReview/shared.js";
 import { VideoReviewDetailPanel } from "../../components/videoReview/VideoReviewDetailPanel.js";
@@ -61,7 +61,7 @@ export function EventVideoDetailContent({
   if (result.status === "anonymous") return <AccessRedirect target="/entry" />;
   if (result.status === "forbidden") return <AccessRedirect target="/dashboard" />;
   if (result.status === "notFound") return <NotFoundView />;
-  if (result.status !== "ok") return (
+  if (result.status !== "ok" || !validManageVideoDetailReceipt(result.data, eventId, videoId)) return (
     <section role="alert" className="fn-public-container fn-page">
       <p>作品審査の詳細を取得できません。状態を確認して再読み込みしてください。</p>
       <button type="button" className="fn-btn fn-btn-ghost" onClick={retry}>再取得</button>
@@ -69,9 +69,6 @@ export function EventVideoDetailContent({
   );
 
   const { event, video, canReview, isAdmin, truncated } = result.data;
-  if (event.id !== eventId || video.id !== videoId || !video.event_ids.includes(eventId)) {
-    return <p role="status" aria-busy="true">読み込み中...</p>;
-  }
   const encodedEvent = encodeManageVideoSegment(eventId);
   const encodedVideo = encodeManageVideoSegment(videoId);
   if (encodedEvent === null || encodedVideo === null) return (
@@ -125,7 +122,7 @@ export function EventVideoDetailContent({
       isAdmin={isAdmin} pendingCount={result.data.pendingCount}
       accentStyle={manageEventAccentStyle(event.accent_color)}>
     {truncated ? <p role="alert" className="fn-muted fn-text-sm">
-      回答・メンバー・チャプターの一部はAPIの上限により省略されています。
+      回答・メンバー・チャプター・使用ソフトの一部はAPIの上限により省略されています。
       全件確認が必要な場合は旧管理画面で確認してください。
     </p> : null}
     <VideoReviewDetailPanel

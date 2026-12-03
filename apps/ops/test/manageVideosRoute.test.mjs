@@ -216,8 +216,10 @@ test("MIG-0724 U02/U03: CURRENT event shell uses admitted title, pending count, 
     data.event={...data.event,title:"実APIイベント",accent_color:scenario.accent};
     data.isAdmin=scenario.admin;
     data.pendingCount=scenario.count;
-    if(isDetail)data.canReview=false;
-    else {
+    if(isDetail){
+      data.canReview=false;
+      if(!scenario.count)data.video={...data.video,visibility_status:"public"};
+    } else {
       data.statusFilter=scenario.filter;
       data.isReviewFilter=scenario.filter==="pending";
       data.filterLabel=data.isReviewFilter?"審査待ち":"すべて";
@@ -259,6 +261,39 @@ test("MIG-0724 U02/U03: CURRENT event shell uses admitted title, pending count, 
       assert.equal(calls[0].init.cache,"no-store");
       assert.equal(calls[0].init.credentials,"same-origin");
       assert.equal(calls[0].init.redirect,"error");
+    }finally{await ui.cleanup()}
+  }
+});
+
+test("MIG-0724 U03b: mixed-event detail fails closed and recovers by one explicit GET", async () => {
+  for (const eventIds of [["event/1","foreign"],["foreign","event/1"],["event/1","event/1"]]) {
+    const calls=[];
+    const fetchFn=async(path,init)=>{
+      calls.push({path,init});
+      const data=detailFixture();
+      if(calls.length===1)data.video={...data.video,event_ids:eventIds,title:"FOREIGN_PRIVATE_RECEIPT"};
+      else data.video={...data.video,title:"RECOVERED_REVIEW"};
+      return response(200,data);
+    };
+    const ui=await renderRoute("/manage/events/event%2F1/videos/vid%2F1",{
+      list:React.createElement(ManageVideosRoute,{fetchFn}),
+      detail:React.createElement(ManageVideoDetailRoute,{fetchFn}),
+    });
+    try{
+      assert.ok(ui.target.querySelector('[role="alert"]'));
+      assert.doesNotMatch(ui.target.textContent,/FOREIGN_PRIVATE_RECEIPT|投稿者/);
+      assert.equal(ui.target.querySelector(".manage-event-page-shell"),null);
+      assert.equal(ui.target.querySelectorAll("form,a").length,0);
+      const retry=ui.target.querySelector("button");
+      assert.equal(retry?.textContent,"再取得");
+      assert.equal(calls.length,1);
+      await React.act(async()=>retry.click());
+      assert.equal(calls.length,2);
+      assert.match(ui.target.textContent,/RECOVERED_REVIEW/);
+      assert.doesNotMatch(ui.target.textContent,/FOREIGN_PRIVATE_RECEIPT/);
+      assert.ok(ui.target.querySelector(".manage-event-page-shell"));
+      assert.equal(ui.target.querySelectorAll("form,button").length,0);
+      assert.ok(calls.every(c=>c.path==="/api/manage/events/event%2F1/videos/vid%2F1"&&c.init.method==="GET"&&c.init.redirect==="error"));
     }finally{await ui.cleanup()}
   }
 });
