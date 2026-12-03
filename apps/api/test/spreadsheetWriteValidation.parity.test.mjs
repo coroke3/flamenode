@@ -3722,6 +3722,58 @@ test("MIG-0638 U02: nonce, multi-row import, strict audit and rebuild Queue are 
     assert.equal(sqlite.prepare("SELECT title FROM slots WHERE id='a'").get().title, "updated");
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 6);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 2);
+
+    // Execute all route queue topologies, not merely plan them.
+    for (const targetCount of [0, 1, 9]) {
+      const suffix = "targets-" + targetCount;
+      const rowId = "fallback-" + suffix;
+      const queueTargets = Array.from({ length: targetCount }, (_, index) =>
+        target("committed-" + suffix + "-" + index)[0]);
+      const fresh = claimsFor(`eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee${targetCount}`);
+      insertRun(fresh);
+      const plan = planSpreadsheetImportMutations(ctx,
+        prepareSpreadsheetImportMutationRows(ctx, [{ id: rowId, title: suffix }]),
+        "insert", null, "admin-1");
+      const snapshot = () => ({
+        audits: sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n,
+        queue: sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n,
+        generation: buildGeneration(),
+      });
+      const before = snapshot();
+      const batches = stats.batches;
+      const candidate = await buildImportAtomicBatch(
+        db, ctx, plan, fresh, options("fallback-commit", { queueTargets }),
+      );
+      assert.deepEqual(candidate.expectedMutationChanges, targetCount ? [1, 1, targetCount, 1] : [1, 1]);
+      await mutateWithAudit(db, candidate, wakeHost);
+      assert.equal(stats.batches, batches + 1);
+      assert.equal(sqlite.prepare("SELECT title FROM slots WHERE id=?").get(rowId).title, suffix);
+      assert.equal(sqlite.prepare("SELECT consumed_at FROM spreadsheet_import_runs WHERE nonce=?")
+        .get(fresh.nonce).consumed_at, 1100);
+      assert.deepEqual(snapshot(), {
+        audits: before.audits + 2, queue: before.queue + queueTargets.length,
+        generation: before.generation + (targetCount ? 1 : 0),
+      });
+
+      const conflict = claimsFor(`11111111-1111-4111-8111-11111111111${targetCount}`);
+      insertRun(conflict);
+      const failedRowId = rowId + "-rollback";
+      const failed = planSpreadsheetImportMutations(ctx,
+        prepareSpreadsheetImportMutationRows(ctx, [
+          { id: failedRowId, title: "must roll back" },
+          { id: "a", title: "duplicate" },
+        ]), "insert", null, "admin-1");
+      const failedBefore = snapshot();
+      const failedBatch = await buildImportAtomicBatch(
+        db, ctx, failed, conflict, options("fallback-rollback", { queueTargets }),
+      );
+      await assert.rejects(() => mutateWithAudit(db, failedBatch, wakeHost));
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM slots WHERE id=?").get(failedRowId).n, 0);
+      assert.equal(sqlite.prepare("SELECT consumed_at FROM spreadsheet_import_runs WHERE nonce=?")
+        .get(conflict.nonce).consumed_at, null);
+      assert.equal(sqlite.prepare("SELECT title FROM slots WHERE id='a'").get().title, "updated");
+      assert.deepEqual(snapshot(), failedBefore);
+    }
   } finally {
     sqlite.close();
   }
