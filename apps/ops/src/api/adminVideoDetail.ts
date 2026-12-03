@@ -121,6 +121,59 @@ export async function loadAdminVideoDetail(
   return { status: "ok", data: parsed.data };
 }
 
+// CURRENT videoVisibilityLabels and collaborator-permissions presentation.
+// The list and detail badges agree, while form options preserve the distinct
+// CURRENT labels/descriptions. These are display-only; wire values stay exact.
+const VISIBILITY_DISPLAY: Record<string, { label: string; badge: string }> = {
+  pending: { label: "審査待ち", badge: "fn-badge-warning" },
+  public: { label: "公開", badge: "fn-badge-accent" },
+  private: { label: "非公開", badge: "fn-badge-soft" },
+  voided: { label: "無効化", badge: "fn-badge-danger" },
+};
+const STATUS_OPTION_DISPLAY: Record<string, { label: string; description: string }> = {
+  pending: {
+    label: "公開待ち",
+    description: "提出済みで運営確認や公開処理を待っている状態です。",
+  },
+  public: {
+    label: "公開",
+    description:
+      "一覧やイベントページから閲覧できる通常公開です。YouTube限定公開の動画もこの状態で扱います。",
+  },
+  private: {
+    label: "非公開",
+    description: "投稿者本人と管理者だけが閲覧できる状態です。",
+  },
+  voided: {
+    label: "無効化",
+    description: "重複、権利確認、取り下げなどで無効化された状態です。",
+  },
+};
+const VOID_REASON_DISPLAY: Record<string, string> = {
+  x_id_invalid: "X ID 不正",
+  duplicate: "重複投稿",
+  withdrawn_by_creator: "投稿者による取り下げ",
+  operator_decision: "運営判断",
+  expired: "期限切れ",
+};
+
+export function adminVideoVisibilityPresentation(status: string): { label: string; badge: string } {
+  return Object.hasOwn(VISIBILITY_DISPLAY, status)
+    ? VISIBILITY_DISPLAY[status]!
+    : { label: status, badge: "fn-badge-soft" };
+}
+
+export function adminVideoStatusOptionLabel(status: string): string {
+  if (!Object.hasOwn(STATUS_OPTION_DISPLAY, status)) return status;
+  const meta = STATUS_OPTION_DISPLAY[status]!;
+  return `${meta.label} (${status}) — ${meta.description}`;
+}
+
+export function adminVideoVoidReasonLabel(category: string): string {
+  return Object.hasOwn(VOID_REASON_DISPLAY, category)
+    ? `${VOID_REASON_DISPLAY[category]} (${category})` : category;
+}
+
 const adminDateFormatter = new Intl.DateTimeFormat("ja-JP", {
   timeZone: "Asia/Tokyo",
   year: "numeric",

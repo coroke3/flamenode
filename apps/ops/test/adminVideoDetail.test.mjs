@@ -8,6 +8,9 @@ import { JSDOM } from "jsdom";
 import {
   adminVideoDetailPath,
   adminVideoThumbnailHref,
+  adminVideoVisibilityPresentation,
+  adminVideoStatusOptionLabel,
+  adminVideoVoidReasonLabel,
   adminVideoBackHref,
   formatAdminVideoUnix,
   selectOpenVoidCaseId,
@@ -1734,4 +1737,105 @@ test("MIG-0729 U01: degraded list hides partial rows, retries exact filters, and
     if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument;
     if (oldActEnv === undefined) delete globalThis.IS_REACT_ACT_ENVIRONMENT; else globalThis.IS_REACT_ACT_ENVIRONMENT = oldActEnv;
   }
+});
+
+test("MIG-0729 U02: CURRENT status badge and status/reason option presentation retain exact wire values", () => {
+  const statuses = [
+    ["pending", "審査待ち", "fn-badge-warning", "公開待ち", "提出済みで運営確認や公開処理を待っている状態です。"],
+    ["public", "公開", "fn-badge-accent", "公開", "一覧やイベントページから閲覧できる通常公開です。YouTube限定公開の動画もこの状態で扱います。"],
+    ["private", "非公開", "fn-badge-soft", "非公開", "投稿者本人と管理者だけが閲覧できる状態です。"],
+    ["voided", "無効化", "fn-badge-danger", "無効化", "重複、権利確認、取り下げなどで無効化された状態です。"],
+  ];
+  for (const [value, label, badge, formLabel, description] of statuses) {
+    assert.deepEqual(adminVideoVisibilityPresentation(value), { label, badge });
+    assert.equal(adminVideoStatusOptionLabel(value), formLabel + " (" + value + ") — " + description);
+  }
+  const reasons = [
+    ["x_id_invalid", "X ID 不正"], ["duplicate", "重複投稿"],
+    ["withdrawn_by_creator", "投稿者による取り下げ"], ["operator_decision", "運営判断"],
+    ["expired", "期限切れ"],
+  ];
+  for (const [value, label] of reasons) {
+    assert.equal(adminVideoVoidReasonLabel(value), label + " (" + value + ")");
+  }
+  for (const value of ["legacy", "", "constructor", "__proto__", "toString", " public ", "PUBLIC"]) {
+    assert.deepEqual(adminVideoVisibilityPresentation(value), { label: value, badge: "fn-badge-soft" });
+    assert.equal(adminVideoStatusOptionLabel(value), value);
+    assert.equal(adminVideoVoidReasonLabel(value), value);
+  }
+});
+
+test("MIG-0729 U02: mounted admin detail shows CURRENT status labels and submits unchanged void reason values", async () => {
+  await withMutationDom(async ({ dom, root }) => {
+    const document = dom.window.document;
+    const calls = [];
+    const statusOptions = [
+      ["pending", "公開待ち (pending) — 提出済みで運営確認や公開処理を待っている状態です。"],
+      ["public", "公開 (public) — 一覧やイベントページから閲覧できる通常公開です。YouTube限定公開の動画もこの状態で扱います。"],
+      ["private", "非公開 (private) — 投稿者本人と管理者だけが閲覧できる状態です。"],
+      ["voided", "無効化 (voided) — 重複、権利確認、取り下げなどで無効化された状態です。"],
+    ];
+    const reasonOptions = [
+      ["x_id_invalid", "X ID 不正 (x_id_invalid)"],
+      ["duplicate", "重複投稿 (duplicate)"],
+      ["withdrawn_by_creator", "投稿者による取り下げ (withdrawn_by_creator)"],
+      ["operator_decision", "運営判断 (operator_decision)"],
+      ["expired", "期限切れ (expired)"],
+    ];
+    const fetchFn = async (path, init) => {
+      calls.push([path, init?.method]);
+      if (init?.method === "POST") {
+        calls.at(-1).push(JSON.parse(init.body));
+        return json(200, { ok: true, message: "更新しました。" });
+      }
+      return json(200, { ...detail, event: "event/1", video: { ...detail.video, visibility_status: "pending" } });
+    };
+    await React.act(async () => root.render(React.createElement(MemoryRouter, {
+      initialEntries: ["/admin/videos/video-1?event=event%2F1"],
+    }, React.createElement(Routes, null, React.createElement(Route, {
+      path: "/admin/videos/:id", element: React.createElement(AdminVideoDetail, { fetchFn }),
+    })))));
+    const statusField = [...document.querySelectorAll("dt")].find(dt => dt.textContent === "状態");
+    const badge = statusField?.nextElementSibling?.querySelector(".fn-badge");
+    assert.equal(badge?.textContent, "審査待ち");
+    assert.ok(badge?.classList.contains("fn-badge-warning"));
+    const controls = document.querySelector('section[aria-label="作品の状態変更"]');
+    assert.ok(controls);
+    const statusSelect = controls.querySelector("select");
+    const options = select => [...select.options].map(o => [o.value, o.textContent]);
+    assert.deepEqual(options(statusSelect), statusOptions);
+    assert.equal(statusSelect.value, "pending");
+    const apply = controls.querySelector('button[type="submit"]');
+    assert.equal(apply.disabled, true);
+    assert.deepEqual(calls, [["/api/admin-read/videos/video-1?event=event%2F1", "GET"]]);
+    await React.act(async () => {
+      statusSelect.value = "voided";
+      statusSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    });
+    const categorySelect = controls.querySelectorAll("select")[1];
+    assert.deepEqual(options(categorySelect), reasonOptions);
+    assert.equal(categorySelect.value, "operator_decision");
+    const reason = controls.querySelector("textarea");
+    assert.equal(reason.placeholder, "例: 重複投稿のため無効化 / X ID の本人確認が必要");
+    assert.equal(reason.maxLength, 500);
+    await React.act(async () => controls.querySelector("form").dispatchEvent(
+      new dom.window.Event("submit", { bubbles: true, cancelable: true })));
+    assert.match(controls.querySelector('[role="alert"]').textContent, /理由が必要/);
+    assert.equal(calls.length, 1);
+    await React.act(async () => {
+      categorySelect.value = "duplicate";
+      categorySelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      const setValue = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value").set;
+      setValue.call(reason, "重複確認");
+      reason.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    await React.act(async () => controls.querySelector("form").dispatchEvent(
+      new dom.window.Event("submit", { bubbles: true, cancelable: true })));
+    assert.deepEqual(calls.filter(call => call[1] === "POST"), [[
+      "/api/admin/videos/video-1/status", "POST",
+      { video_id: "video-1", status: "voided", reason: "重複確認", review_event_id: "event/1",
+        void_reason_category: "duplicate" },
+    ]]);
+    assert.equal(calls.filter(call => call[1] === "GET").length, 2);
+  });
 });

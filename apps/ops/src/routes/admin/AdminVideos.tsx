@@ -2,7 +2,7 @@ import * as React from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import type { AdminVideoRow } from "@flamenode/contracts";
 import type { OpsFetch } from "../../api/read.js";
-import { adminVideoThumbnailHref } from "../../api/adminVideoDetail.js";
+import { adminVideoThumbnailHref, adminVideoVisibilityPresentation } from "../../api/adminVideoDetail.js";
 import {
   adminVideoTotalPages,
   adminVideoListRecovery,
@@ -26,13 +26,6 @@ const VIDEO_GROUPS = [
   { status: "private", label: "非公開", icon: "pause" },
   { status: "closed", label: "無効", icon: "warning" },
 ] as const;
-// CURRENT videoVisibilityLabels: label and badge must describe the same state.
-const VISIBILITY_DISPLAY: Record<string, { label: string; badge: string }> = {
-  pending: { label: "審査待ち", badge: "fn-badge-warning" },
-  public: { label: "公開", badge: "fn-badge-accent" },
-  private: { label: "非公開", badge: "fn-badge-soft" },
-  voided: { label: "無効化", badge: "fn-badge-danger" },
-};
 /** CURRENT review queue YouTube presence and required-question presentation.
  * The modern producer includes review metadata; an older/incomplete receipt
  * does not prove that the unanswered count is zero.
@@ -52,9 +45,7 @@ function VideoRow({ video, event, isReview }: {
   event: string;
   isReview: boolean;
 }): React.ReactElement {
-  const visibility = Object.hasOwn(VISIBILITY_DISPLAY, video.status)
-    ? VISIBILITY_DISPLAY[video.status]!
-    : { label: video.status, badge: "fn-badge-soft" };
+  const visibility = adminVideoVisibilityPresentation(video.status);
   // CURRENT only scopes the review queue's detail navigation by event.
   const links = adminVideoRowLinks(video.id, event, isReview);
   const thumbnail = adminVideoThumbnailHref(video.youtube_video_id, "default");

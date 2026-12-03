@@ -6,6 +6,9 @@ import {
   adminVideoBackHref,
   adminVideoThumbnailHref,
   adminVideoYoutubeId,
+  adminVideoVisibilityPresentation,
+  adminVideoStatusOptionLabel,
+  adminVideoVoidReasonLabel,
   formatAdminVideoUnix,
   loadAdminVideoDetail,
   selectOpenVoidCaseId,
@@ -65,6 +68,7 @@ function Field({ name, value }: { name: string; value: React.ReactNode }): React
 }
 function InfoPanel({ data }: { data: AdminVideoDetailResponse }): React.ReactElement {
   const v = data.video;
+  const visibility = adminVideoVisibilityPresentation(v.visibility_status);
   const youtubeId = v.youtube_video_id?.trim();
   // CURRENT youtubeWatchUrl preserves a single query component even for legacy IDs.
   const encodedWatchId = youtubeId ? encodeURIComponent(youtubeId.replace(/[\uD800-\uDFFF]/g, "\uFFFD")) : "";
@@ -79,7 +83,7 @@ function InfoPanel({ data }: { data: AdminVideoDetailResponse }): React.ReactEle
         <p>YouTube URL: 未設定（動画情報のみ公開できます。後から追加可能です）</p>
       ) : null}
       <dl className="fn-card" style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: 8 }}>
-        <Field name="状態" value={v.visibility_status} />
+        <Field name="状態" value={<span className={`fn-badge ${visibility.badge}`}>{visibility.label}</span>} />
         <Field name="作者" value={`${v.creator_name}${v.creator_x_user_id ? ` (@${v.creator_x_user_id})` : ""}`} />
         <Field name="YouTube ID" value={youtubeId ? <a href={`https://www.youtube.com/watch?v=${watchId}`} target="_blank" rel="noopener noreferrer">{youtubeId}</a> : "なし"} />
         <Field name="楽曲" value={v.music} />
@@ -224,18 +228,19 @@ function VideoStatusControls({
       <form onSubmit={statusForm} style={{ display: "grid", gap: 8 }}>
         <label>変更先ステータス
           <select className="fn-select" value={selected} onChange={e => setSelected(e.target.value)} disabled={pending}>
-            {STATUS_OPTIONS.map(s => <option key={s} value={s}>{s}</option>)}
+            {STATUS_OPTIONS.map(s => <option key={s} value={s}>{adminVideoStatusOptionLabel(s)}</option>)}
           </select>
         </label>
         {selected === "voided" && v.visibility_status !== "voided" ? (
           <>
             <label>無効化カテゴリ
               <select className="fn-select" value={category} onChange={e => setCategory(e.target.value)} disabled={pending}>
-                {VOID_CATEGORIES.map(x => <option key={x} value={x}>{x}</option>)}
+                {VOID_CATEGORIES.map(x => <option key={x} value={x}>{adminVideoVoidReasonLabel(x)}</option>)}
               </select>
             </label>
             <label>理由 (必須)
               <textarea className="fn-input" rows={3} maxLength={500} value={reason}
+                placeholder="例: 重複投稿のため無効化 / X ID の本人確認が必要"
                 onChange={e => setReason(e.target.value)} disabled={pending} />
             </label>
           </>
