@@ -30,7 +30,7 @@ function encodeSpreadsheetTable(table: string): string | null {
 }
 
 // A cancelled 404 read must settle even if its optional body reader ignores abort.
-async function classifySpreadsheet404(
+export async function classifySpreadsheet404(
   response: Response,
   signal?: AbortSignal,
 ): Promise<SpreadsheetReadResult<never>> {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { getEventListeners } from "node:events";
 import {
   MAX_IMPORT_TEXT_CHARS,
   MAX_IMPORT_APPLY_ROWS,
@@ -261,5 +262,32 @@ test("MIG-0737 RH-008 rejects noncanonical table selections and malformed draft 
     assert.equal((await applySpreadsheetImport(transport, valid, preview, spreadsheetImportFingerprint(valid))).status, "ok");
     assert.deepEqual(sent.map(body => body.table), [table, table]);
     assert.deepEqual(sent.map(body => body.text), [valid.text, valid.text]);
+  }
+});
+
+test("MIG-0737 RH-008: feature-disabled 404 body read settles on abort for preview and apply", async () => {
+  const fingerprint = spreadsheetImportFingerprint(draft);
+  for (const [label, invoke] of [
+    ["preview", (fn, signal) => previewSpreadsheetImport(fn, draft, signal)],
+    ["apply", (fn, signal) => applySpreadsheetImport(fn, draft, preview, fingerprint, signal)],
+  ]) {
+    const controller = new AbortController();
+    let reads = 0, requests = 0, release;
+    const body = new Promise(resolve => { release = resolve; });
+    const pending = invoke(async (path, init) => {
+      requests++;
+      assert.equal(path, "/api/admin/spreadsheet/import", label);
+      assert.equal(init.method, "POST", label);
+      assert.equal(init.signal, controller.signal, label);
+      return { status: 404, json() { reads++; return body; } };
+    }, controller.signal);
+    await Promise.resolve();
+    assert.equal(reads, 1, label);
+    controller.abort();
+    assert.deepEqual(await pending, { status: "unavailable" }, label);
+    assert.equal(requests, 1, label);
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0, label);
+    release({ error: "spreadsheet_disabled" });
+    await Promise.resolve();
   }
 });

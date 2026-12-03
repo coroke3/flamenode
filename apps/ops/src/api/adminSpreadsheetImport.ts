@@ -4,7 +4,7 @@
  */
 import { z } from "zod";
 import type { OpsFetch, OpsResult } from "./read.js";
-import { isDirectSpreadsheetResponse } from "./adminSpreadsheet.js";
+import { classifySpreadsheet404, isDirectSpreadsheetResponse } from "./adminSpreadsheet.js";
 
 export const MAX_IMPORT_TEXT_CHARS = 2_000_000;
 export const MAX_IMPORT_APPLY_ROWS = 7;
@@ -80,13 +80,7 @@ async function submitImport<T>(
     if (signal?.aborted || !isDirectSpreadsheetResponse(res)) return { status: "unavailable" };
     if (res.status === 401) return { status: "anonymous" };
     if (res.status === 403) return { status: "forbidden" };
-    if (res.status === 404) {
-      const body: unknown = await res.json().catch(() => null);
-      if (signal?.aborted) return { status: "unavailable" };
-      return body && typeof body === "object" && !Array.isArray(body) &&
-        "error" in body && body.error === "spreadsheet_disabled"
-        ? { status: "disabled" } : { status: "notFound" };
-    }
+    if (res.status === 404) return classifySpreadsheet404(res, signal);
     if (res.status === 501) return { status: "unsupported" };
     if (res.status !== 200) return { status: "unavailable" };
     const payload: unknown = await res.json();
