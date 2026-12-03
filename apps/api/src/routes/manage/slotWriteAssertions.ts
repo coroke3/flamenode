@@ -97,8 +97,6 @@ export function buildSlotReservedReleasePrecondition(
         WHERE s.event_id = ${canonicalId}
           AND NOT EXISTS (SELECT 1 FROM expected AS e WHERE s.id = e.id)
       )
-    THEN 1 ELSE json_extract('not-valid-json', '
-  `;
-}) END
+    THEN 1 ELSE json_extract('not-valid-json', '$') END
   `;
 }
