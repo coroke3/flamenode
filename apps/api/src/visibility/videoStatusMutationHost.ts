@@ -12,8 +12,9 @@ import { videos } from "@flamenode/db/schema";
 import {
   AuditMutationError,
   mutateWithAudit,
+  planAtomicAuditMutationBudget,
 } from "@flamenode/server-core/audit/mutate";
-import type { PreloadedAuditContext } from "@flamenode/server-core/audit/logger";
+import { snapshotPreloadedAuditContext, type PreloadedAuditContext } from "@flamenode/server-core/audit/logger";
 import type { ServerCoreDb } from "@flamenode/server-core/db";
 import {
   createTraceId,
@@ -71,13 +72,7 @@ export function createVideoVisibilityStatusMutationHost(
   const transitionHost: VideoVisibilityTransitionHost =
     createVideoVisibilityTransitionHost(c);
   const runMutation = options.mutateWithAudit ?? mutateWithAudit;
-
-  return {
-    createTraceId: options.createTraceId ?? createTraceId,
-    preCommit: (input) =>
-      preCommitVideoVisibilityDepublicization(input, transitionHost),
-    mutate: (db, payload) =>
-      runMutation(db, {
+  const mutationInput = (payload: Parameters<VideoVisibilityStatusMutationHost<ServerCoreDb>["mutate"]>[1]) => ({
         // Only a trusted server-side snapshot/commit guard may supply this.
         // mutateWithAudit executes it FIRST inside its single atomic D1 batch;
         // it is not an additional preflight read or permission bypass.
@@ -89,7 +84,28 @@ export function createVideoVisibilityStatusMutationHost(
         // Intentionally no notificationWakeSource/staticRebuildWakeSource.
         // D1 outbox rows remain durable and are drained by recovery cron.
         preloaded: preloadedAuditContext(c),
-      }),
+      });
+
+  return {
+    createTraceId: options.createTraceId ?? createTraceId,
+    preCommit: (input) =>
+      preCommitVideoVisibilityDepublicization(input, transitionHost),
+    mutate: (db, payload) => runMutation(db, mutationInput(payload)),
+    prepareMutation: (db, payload) => {
+      const input = mutationInput(payload);
+      // Freeze the budget-relevant actor fields and canonical preloads before
+      // the first R2 await. The same detached values reach mutateWithAudit.
+      const audits = input.audits.map((audit) => ({ ...audit }));
+      const prepared = {
+        ...input,
+        audits,
+        preloaded: snapshotPreloadedAuditContext(input.preloaded, audits.map((audit) => audit.actor_user_id)),
+      };
+      if (!planAtomicAuditMutationBudget(prepared).withinLimit) {
+        throw new AuditMutationError("status_mutation_query_budget_exceeded");
+      }
+      return () => runMutation(db, prepared);
+    },
     compensate: (db, input) =>
       compensateDepublicizationFenceOnD1Failure(db, input, transitionHost),
     confirmCompensation: async (videoId) => {

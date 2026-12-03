@@ -889,3 +889,88 @@ test("Hono executor permits CAS conflict retry only after a verified successful 
     sqlite.close();
   }
 });
+
+test("MIG-0603 explicit query budget rejects before R2 and keeps the admitted audit receipt", async () => {
+  const canonicalActor = JSON.stringify({
+    discord_id: null, discord_name: null, x_user_id: null, x_name: null, icon_url: null,
+  });
+  for (const validSettings of [false, true]) {
+    for (const validActor of [false, true]) {
+      for (const linkedX of [false, true]) {
+        // Two DML + two changes assertions + first guard + audit insert/assertion.
+        const planned = 7 + Number(!validSettings) + Number(!validActor) + Number(linkedX);
+        for (const overBudget of [false, true]) {
+          const count = 50 - planned + Number(overBudget);
+          const settings = validSettings ? {
+            normal_retention_days: 30, restorable_retention_days: 180,
+            long_audit_retention_days: 365, max_payload_bytes: 120000, compact_after_days: 30,
+          } : { normal_retention_days: 30 };
+          const actorMap = { admin: validActor ? canonicalActor : "{}" };
+          const audit = { actor_user_id: "admin", actor_x_user_id: linkedX ? "x" : null };
+          const events = [];
+          const reads = [];
+          let received;
+          const host = createVideoVisibilityStatusMutationHost({
+            env: {},
+            get(key) {
+              reads.push(key);
+              if (key === "auditSettings") return settings;
+              if (key === "actorSnapshotJsonById") return actorMap;
+              throw new Error("unexpected context read");
+            },
+          }, {
+            createTraceId: () => "trace-preflight",
+            mutateWithAudit: async (_db, payload) => {
+              events.push("mutate");
+              received = payload;
+              return [];
+            },
+          });
+          host.preCommit = async () => {
+            events.push("precommit");
+            // The original mutable descriptors must not change the credit or
+            // actor identity after the effect-free budget check.
+            settings.normal_retention_days = -1;
+            actorMap.admin = "{}";
+            audit.actor_user_id = "other";
+            audit.actor_x_user_id = "other-x";
+          };
+          host.compensate = async () => { events.push("compensate"); };
+          host.confirmCompensation = async () => { events.push("confirm"); return true; };
+          host.rereadStatus = async () => { events.push("reread"); return "private"; };
+          const result = await executeHonoVideoVisibilityStatusMutation({
+            db: {}, videoId: "v-1", requestedStatus: "private",
+            reason: null, logTag: "budget", callerQueryCount: count,
+            preMutationAssertions: ["guard"],
+            transition: {
+              mutationStatements: ["update"],
+              expectedMutationChanges: [1],
+              audits: [audit],
+              notificationBatch: { statements: ["notice"], expectedChanges: [1] },
+              queueBatch: { statements: [] },
+              fenceToken: "fence", depublicizedFromPublic: true,
+            },
+          }, host);
+          assert.deepEqual(reads, ["auditSettings", "actorSnapshotJsonById"]);
+          if (overBudget) {
+            assert.equal(result.ok, false);
+            assert.equal(result.errorCode, "status_unverified");
+            assert.equal(result.retryable, false);
+            assert.deepEqual(events, []);
+            assert.equal(received, undefined);
+          } else {
+            assert.equal(result.ok, true);
+            assert.deepEqual(events, ["precommit", "mutate"]);
+            assert.equal(received.callerQueryCount, count);
+            assert.equal(received.audits[0].actor_user_id, "admin");
+            assert.equal(received.audits[0].actor_x_user_id, linkedX ? "x" : null);
+            assert.equal(received.preloaded.settings?.normal_retention_days, validSettings ? 30 : undefined);
+            assert.equal(received.preloaded.actorSnapshotJsonById.admin, validActor ? canonicalActor : undefined);
+            assert.equal(Object.hasOwn(received, "notificationWakeSource"), false);
+            assert.equal(Object.hasOwn(received, "staticRebuildWakeSource"), false);
+          }
+        }
+      }
+    }
+  }
+});

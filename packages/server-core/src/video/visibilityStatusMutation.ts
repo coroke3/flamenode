@@ -48,6 +48,8 @@ export type VideoVisibilityStatusMutationHost<DB> = {
   createTraceId(): string;
   preCommit(input: { videoId: string; fenceToken: string; reason: string | null }): Promise<void>;
   mutate(db: DB, input: MutationPayload): Promise<unknown>;
+  /** Optional effect-free preparation for an explicitly metered request. */
+  prepareMutation?(db: DB, input: MutationPayload): () => Promise<unknown>;
   compensate(
     db: DB,
     input: {
@@ -146,6 +148,31 @@ export async function executeVideoVisibilityStatusMutation<DB>(
   ];
   const audits = [...transition.audits, ...extraAudits];
 
+  const payload: MutationPayload = {
+    preMutationAssertions,
+    mutationStatements,
+    expectedMutationChanges,
+    audits,
+    ...(callerQueryCount === undefined ? {} : { callerQueryCount }),
+    notificationWakeSource,
+    staticRebuildWakeSource,
+  };
+  let performMutation = () => host.mutate(db, payload);
+  if (callerQueryCount !== undefined && host.prepareMutation) {
+    try {
+      performMutation = host.prepareMutation(db, payload);
+    } catch {
+      // No fence has been attempted: do not compensate or reread status.
+      return {
+        ok: false,
+        message: "状態の確認に失敗しました。状態を再取得してから操作してください。",
+        errorCode: "status_unverified",
+        traceId,
+        retryable: false,
+      };
+    }
+  }
+
   // A provider error during R2 precommit may have committed a visibility
   // block even when its message contains no public_visibility_* marker.
   // Classify by execution phase, not by an untrusted provider error string.
@@ -162,15 +189,7 @@ export async function executeVideoVisibilityStatusMutation<DB>(
       preCommitInFlight = false;
     }
 
-    await host.mutate(db, {
-      preMutationAssertions,
-      mutationStatements,
-      expectedMutationChanges,
-      audits,
-      ...(callerQueryCount === undefined ? {} : { callerQueryCount }),
-      notificationWakeSource,
-      staticRebuildWakeSource,
-    });
+    await performMutation();
   } catch (error) {
     // Observability is best-effort: a failing diagnostic sink must never
     // replace the established mutation or visibility-compensation result.
