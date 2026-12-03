@@ -189,6 +189,32 @@ function validatedWriteResult(result: WriteResult<VideoCollaboratorResult>, vide
   return result;
 }
 
+/** The staged Hono writer uses HTTP 200 only for an acknowledged success,
+ * including a no-op; definite application denials use 4xx. Keep the status
+ * from this request so the shared transport cannot turn a contradictory
+ * HTTP 200 { ok: false } into a retryable denial. No second body read. */
+async function sendCollaboratorWrite(
+  fetchFn: FetchLike,
+  method: "PUT" | "POST",
+  path: string,
+  body: object,
+  videoId: string,
+): Promise<VideoCollaboratorWriteResult> {
+  let httpStatus: number | undefined;
+  const result = await send<VideoCollaboratorResult>(
+    exactCollaboratorWriteFetch(async (url, init) => {
+      const response = await fetchFn(url, init);
+      httpStatus = response.status;
+      return response;
+    }),
+    method, path, body,
+  );
+  if (httpStatus === 200 && result.status === "ok" && !result.data.ok) {
+    return { status: "unavailable" };
+  }
+  return validatedWriteResult(result, videoId);
+}
+
 /** SA-082 provisional: same-origin PUT; server alone decides the grant. */
 export async function upsertVideoCollaborator(
   input: UpsertVideoCollaboratorInput,
@@ -199,8 +225,8 @@ export async function upsertVideoCollaborator(
   const videoId = input.videoId;
   const path = writePath(videoId);
   if (path === null) return { status: "invalid", message: INVALID_VIDEO_ID_MESSAGE };
-  return validatedWriteResult(await send<VideoCollaboratorResult>(
-    exactCollaboratorWriteFetch(fetchFn),
+  return sendCollaboratorWrite(
+    fetchFn,
     "PUT",
     `${path}/${encodeURIComponent(xId)}`,
     {
@@ -209,7 +235,8 @@ export async function upsertVideoCollaborator(
       notify: input.notify,
       ...privilegeFields(input.editPrivilegeMode),
     },
-  ), videoId);
+    videoId,
+  );
 }
 
 /** SA-084 provisional: no client-side optimistic permission changes or retries. */
@@ -231,8 +258,8 @@ export async function applyVideoCollaboratorPermissionsBatch(
   const videoId = input.videoId;
   const path = writePath(videoId);
   if (path === null) return { status: "invalid", message: INVALID_VIDEO_ID_MESSAGE };
-  return validatedWriteResult(await send<VideoCollaboratorResult>(
-    exactCollaboratorWriteFetch(fetchFn),
+  return sendCollaboratorWrite(
+    fetchFn,
     "POST",
     `${path}/batch`,
     {
@@ -240,5 +267,6 @@ export async function applyVideoCollaboratorPermissionsBatch(
       notify: input.notify,
       intents,
     },
-  ), videoId);
+    videoId,
+  );
 }

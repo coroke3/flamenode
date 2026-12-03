@@ -1044,7 +1044,7 @@ test("MIG-0715: 5xx collaborator receipts are unknown even with a denial envelop
         assert.equal(bodyReads, 0, "5xx cannot acknowledge a write");
       }
     }
-    for (const status of [200, 400, 403, 409, 422]) {
+    for (const status of [400, 403, 409, 422]) {
       const denial = { ok: false, message: "explicit denial" };
       assert.deepEqual(await call(async () => writeResponse(status, denial)),
         { status: "ok", data: denial });
@@ -1080,6 +1080,20 @@ test("MIG-0715 U04 candidate: only exact-resource final collaborator acknowledge
         assert.equal(requests, 1);
         assert.equal(reads, 0);
       }
+    }
+    for (const body of [
+      { ok: false }, { ok: false, message: "not confirmed" },
+      { ok: false, videoId: "v", message: "not confirmed" },
+    ]) {
+      let requests = 0, reads = 0;
+      assert.deepEqual(await call(async (_url, init) => {
+        requests++;
+        assert.equal(init.redirect, "error");
+        return { status: 200, ok: true, redirected: false,
+          json: async () => { reads++; return body; } };
+      }), { status: "unavailable" });
+      assert.equal(requests, 1);
+      assert.equal(reads, 1, "parse the contradictory receipt once");
     }
     const success = { ok: true, videoId: "v", unchanged: 1 };
     assert.deepEqual(await call(async () => writeResponse(200, success)), { status: "ok", data: success });

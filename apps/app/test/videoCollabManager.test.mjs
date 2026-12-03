@@ -177,6 +177,12 @@ test("MIG-0715 U03: unknown grant/revoke stops all further writes in the mounted
     ["missing-resource", () => new Response(JSON.stringify({ ok: true }), { status: 200 })],
     ["wrong-resource", () => new Response(JSON.stringify({ ok: true, videoId: "other" }), { status: 200 })],
     ["nonfinal-success", () => new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 202 })],
+    ["contradictory-200-denial", () => new Response(JSON.stringify({ ok: false, message: "not confirmed" }), {
+      status: 200, headers: { "content-type": "application/json" },
+    })],
+    ["contradictory-200-denial-with-resource", () => new Response(JSON.stringify({ ok: false, videoId: "vid 1" }), {
+      status: 200, headers: { "content-type": "application/json" },
+    })],
     ["ambiguous-denial", () => new Response(JSON.stringify({ ok: false, message: "not confirmed" }), {
       status: 503, headers: { "content-type": "application/json" },
     })],
