@@ -511,10 +511,21 @@ export function checkResidualInventory({root,markdown,sources}={}) {
     consumerOwners.set(row.setting,row.config);
   }
   const documentation=new Set(docs.map(signature)), declaration=new Set(code.map(signature));
+  // A target template is not necessarily independent of CURRENT. Derive
+  // direct dependencies from source, not from free-form retirement cells.
+  // Keep the historical name too: renaming the root source is not evidence
+  // that a previously deployed flamenode-web service has been retired.
+  const legacyNames=new Set(["flamenode-web",
+    code.find(r=>r.config==="wrangler.toml"&&r.kind==="worker.name").value]);
+  const legacyServiceDependencies=code.filter(r=>r.config!=="wrangler.toml"&&
+    r.kind==="service.binding"&&legacyNames.has(r.value));
+  const legacyDependencySignatures=new Set(legacyServiceDependencies.map(signature));
   return {
     missing:code.filter(r=>!documentation.has(signature(r))),
     stale:docs.filter(r=>!declaration.has(signature(r))),
-    unknown:docs.filter(r=>r.owner.includes("未定")||r.retirement.includes("未定")),
+    unknown:docs.filter(r=>r.owner.includes("未定")||r.retirement.includes("未定")||
+      legacyDependencySignatures.has(signature(r))),
+    legacyServiceDependencies,
     declaredCount:code.length,documentedCount:docs.length
   };
 }
@@ -524,6 +535,9 @@ if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url))
     r.missing.forEach(x=>console.error("MISSING: "+signature(x)));
     r.stale.forEach(x=>console.error("STALE: "+signature(x)));
     if(r.unknown.length) console.warn("WARN: "+r.unknown.length+" unresolved entries (MIG-0901)");
+    if(r.legacyServiceDependencies.length)
+      console.warn("WARN: "+r.legacyServiceDependencies.length+
+        " direct service references to legacy web Worker (source only; MIG-0901 retirement NOT_VERIFIED)");
     if(r.missing.length||r.stale.length) process.exitCode=1;
     else console.log("PASS: "+r.declaredCount+" tracked config records");
   } catch(e){console.error("FAIL residual inventory: "+e.message);process.exitCode=1;}

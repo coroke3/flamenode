@@ -960,3 +960,73 @@ test("T82: static-only SPA templates cannot acquire runtime resources by invento
     assert.deepEqual(extractConfigRows(source+'\n[vars]\nAUDIT_TEST = "fixture"\n',path),baseline);
   }
 });
+
+
+test("T83: source-derived legacy service dependencies cannot be resolved by ledger text alone",()=>{
+  const baseline=checkResidualInventory();
+  const rootName="flamenode-web";
+  const match=row=>row.config===sitePath&&row.kind==="service.binding"&&row.setting==="AUTH_ORIGIN";
+  const originalLine=docs.split("\n").find(line=>line.includes(sitePath)&&line.includes("| service.binding |")&&line.includes("AUTH_ORIGIN"));
+  assert.ok(originalLine);
+  assert.deepEqual(baseline.legacyServiceDependencies.map(r=>[r.config,r.setting,r.value]),[[sitePath,"AUTH_ORIGIN",rootName]]);
+  assert.equal(baseline.unknown.filter(match).length,1);
+  // The root self-reference is not a cross-Worker dependency; its own
+  // retirement remains separately gated by MIG-0904.
+  assert.ok(!baseline.legacyServiceDependencies.some(r=>r.config==="wrangler.toml"));
+  const cells=originalLine.split("|");
+  for(const retirement of ["対象外（TARGET template）","MIG-0904 DONE","retired","verified"]) {
+    const modified=[...cells];
+    modified[5]=" target owner ";
+    modified[6]=" "+retirement+" ";
+    const changed=docs.replace(originalLine,modified.join("|"));
+    const result=checkResidualInventory({markdown:changed});
+    assert.deepEqual(result.missing,[]);
+    assert.deepEqual(result.stale,[]);
+    assert.equal(result.unknown.filter(match).length,1,retirement);
+    assert.deepEqual(result.legacyServiceDependencies,baseline.legacyServiceDependencies);
+  }
+  const undocumented=checkResidualInventory({markdown:docs.replace(originalLine,"")});
+  assert.equal(undocumented.missing.filter(match).length,1);
+  assert.deepEqual(undocumented.legacyServiceDependencies,baseline.legacyServiceDependencies);
+  // The rule covers new direct references from any runtime-bearing target,
+  // not just the current gateway's binding name.
+  for(const [path,source] of [[apiPath,api],[fastPath,fast],[contentPath,content],[syncPath,sync]]) {
+    const changed=source+'\n[[services]]\nbinding = "LEGACY_TEST"\nservice = "flamenode-web"\n';
+    const line="| "+path+" | service.binding | LEGACY_TEST | flamenode-web | target | retired |";
+    const ledger=docs.replace("**Counts (tracked source only):**",line+"\n\n**Counts (tracked source only):**");
+    const result=checkResidualInventory({sources:{[path]:changed},markdown:ledger});
+    assert.deepEqual(result.missing,[]);
+    assert.deepEqual(result.stale,[]);
+    assert.equal(result.legacyServiceDependencies.length,2);
+    assert.equal(result.unknown.filter(r=>r.config===path&&r.setting==="LEGACY_TEST").length,1);
+    const missing=checkResidualInventory({sources:{[path]:changed}});
+    assert.equal(missing.missing.filter(r=>r.config===path&&r.setting==="LEGACY_TEST").length,1);
+    assert.equal(missing.legacyServiceDependencies.length,2);
+  }
+  // A source rename alone must not erase the historical service dependency.
+  const renamed=web.replace('name = "flamenode-web"','name = "legacy-renamed"');
+  const currentRootLine=docs.split("\n").find(line=>line.includes("wrangler.toml")&&line.includes("| worker.name |")&&line.includes("flamenode-web"));
+  const renamedLedger=docs.replace(currentRootLine,currentRootLine.replace(rootName,"legacy-renamed"));
+  const historical=checkResidualInventory({sources:{"wrangler.toml":renamed},markdown:renamedLedger});
+  assert.deepEqual(historical.missing,[]);
+  assert.deepEqual(historical.stale,[]);
+  assert.equal(historical.legacyServiceDependencies.length,1);
+  const another=api+'\n[[services]]\nbinding = "RENAMED_LEGACY_TEST"\nservice = "legacy-renamed"\n';
+  const both=checkResidualInventory({sources:{"wrangler.toml":renamed,[apiPath]:another},markdown:renamedLedger});
+  assert.equal(both.legacyServiceDependencies.length,2);
+  assert.ok(both.missing.some(r=>r.setting==="RENAMED_LEGACY_TEST"));
+  // Retargeting a declaration to a nonlegacy service removes this specific
+  // source finding, but says nothing about deployed traffic or approval.
+  const retargeted=site.replace('service = "flamenode-web"','service = "flamenode-hono-api"');
+  assert.notEqual(retargeted,site);
+  const retargetedLine=[...cells];
+  retargetedLine[4]=" flamenode-hono-api ";
+  retargetedLine[5]=" target ";
+  retargetedLine[6]=" target template ";
+  const retargetedResult=checkResidualInventory({sources:{[sitePath]:retargeted},
+    markdown:docs.replace(originalLine,retargetedLine.join("|"))});
+  assert.deepEqual(retargetedResult.missing,[]);
+  assert.deepEqual(retargetedResult.stale,[]);
+  assert.deepEqual(retargetedResult.legacyServiceDependencies,[]);
+  assert.equal(retargetedResult.unknown.filter(match).length,0);
+});
