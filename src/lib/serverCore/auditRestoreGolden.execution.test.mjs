@@ -1626,12 +1626,20 @@ if (runTestWithTsx(import.meta.url)) {
 
   test("audit restore: force overwrite cannot remove a concurrently promoted last owner", async () => {
     for (const strategy of ["delete_created", "update_before"]) {
-      for (const otherRemains of [false, true]) {
-        const [, actual] = await runScenario("staff_owner_race_" + strategy + "_" + otherRemains, {
-          setup: (sqlite) => seedStaff(sqlite, [
-            { id: "es-race-target", x_user_id: "x_creator", permission_preset: "manager" },
-            { id: "es-race-other", x_user_id: "x_actor", permission_preset: "owner" },
-          ]),
+      for (const [otherRemains, unrelatedOwners] of [[false, false], [true, false], [false, true]]) {
+        const [, actual] = await runScenario("staff_owner_race_" + strategy + "_" + otherRemains + (unrelatedOwners ? "_unrelated_owners" : ""), {
+          setup: (sqlite) => {
+            seedStaff(sqlite, [
+              { id: "es-race-target", x_user_id: "x_creator", permission_preset: "manager" },
+              { id: "es-race-other", x_user_id: "x_actor", permission_preset: "owner" },
+            ]);
+            if (unrelatedOwners) {
+              seedStaff(sqlite, [
+                { id: "es-unrelated-creator", event_id: "evt-private", x_user_id: "x_creator", permission_preset: "owner" },
+                { id: "es-unrelated-actor", event_id: "evt-private", x_user_id: "x_actor", permission_preset: "owner" },
+              ]);
+            }
+          },
           arrange: async ({ db, sqlite }) => {
             const row = await snap(db, schema.eventStaff, "es-race-target");
             addAudit(sqlite, {
@@ -1661,6 +1669,14 @@ if (runTestWithTsx(import.meta.url)) {
         assert.equal(actual.log.filter(entry => entry.op === "batch").length, 1);
         assert.equal(actual.static_rebuild_queue.length, 0);
         assert.equal(other?.permission_preset, otherRemains ? "owner" : "manager");
+        if (unrelatedOwners) {
+          assert.deepEqual(actual.event_staff
+            .filter(row => row.event_id === "evt-private")
+            .map(row => [row.id, row.permission_preset]), [
+              ["es-unrelated-actor", "owner"],
+              ["es-unrelated-creator", "owner"],
+            ]);
+        }
         if (otherRemains) {
           assert.equal(target?.permission_preset, strategy === "delete_created" ? undefined : "reviewer");
         } else {
