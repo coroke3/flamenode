@@ -119,6 +119,14 @@ async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { read
         page.eventOptions.slice(0, prefixLength).some((event) => !existingIds.has(event.id)) ||
         page.eventOptions.slice(prefixLength).some((event) => linkedIds.has(event.id))) return UNAVAILABLE;
 
+    // The producer's OFFSET counts raw accepting rows, including attached
+    // rows skipped from the visible list. The visible non-attached rows cannot
+    // outnumber that receipt or exceed the SQL page limit. A full accepting
+    // page is always marked truncated, even at the terminal offset clamp.
+    const acceptingOptionsCount = page.eventOptions.length - prefixLength;
+    if (acceptingOptionsCount > FORM_OPTIONS_PAGE_ROWS ||
+        (!page.truncated && acceptingOptionsCount === FORM_OPTIONS_PAGE_ROWS)) return UNAVAILABLE;
+
     // The stage answers are a repeated edit snapshot, not optional suggestions. Reject observed
     // drift before accumulating; this is not a writer-complete generation or atomic snapshot.
     firstPage ??= page;
@@ -150,7 +158,8 @@ async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { read
     }
     if (!truncated || nextOffset === null || !Number.isSafeInteger(nextOffset) ||
         nextOffset <= offset || nextOffset > MAX_FORM_OPTIONS_OFFSET ||
-        nextOffset - offset > FORM_OPTIONS_PAGE_ROWS) return UNAVAILABLE;
+        nextOffset - offset > FORM_OPTIONS_PAGE_ROWS ||
+        acceptingOptionsCount > nextOffset - offset) return UNAVAILABLE;
     offset = nextOffset;
   }
   return UNAVAILABLE;

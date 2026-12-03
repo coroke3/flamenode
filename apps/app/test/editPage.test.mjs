@@ -924,3 +924,72 @@ test("MIG-0717 U01b: missing attached form options suppress the private edit she
   assert.ok(container.querySelector("#video-collab-perms"));
   assert.deepEqual(calls.filter(isOptions).map(offsetOf), [0]);
 });
+
+test("MIG-0717 U01b: option count must fit the accepting-row cursor", async () => {
+  const rows = (prefix, count) => Array.from({ length: count }, (_, i) => eventOption(prefix + i));
+  const attachedRows = rows("attached-", 100);
+  const attachment = {
+    eventIds: attachedRows.map(row => row.id),
+    events: attachedRows.map(({ id, title }) => ({ id, title })),
+  };
+  const cases = [
+    [NO_ATTACHMENTS, [options({ eventOptions: rows("a-", 99) })], "ok", [0]],
+    [NO_ATTACHMENTS, [options({ eventOptions: rows("a-", 100) })], "unavailable", [0]],
+    [NO_ATTACHMENTS, [options({ eventOptions: rows("a-", 101) })], "unavailable", [0]],
+    [NO_ATTACHMENTS, [options({ eventOptions: rows("a-", 2), truncated: true, nextOffset: 1 }),
+      options()], "unavailable", [0]],
+    [NO_ATTACHMENTS, [options({ eventOptions: rows("a-", 101), truncated: true, nextOffset: 100 }),
+      options()], "unavailable", [0]],
+    [NO_ATTACHMENTS, [options({ eventOptions: rows("a-", 100), truncated: true, nextOffset: 100 }),
+      options({ eventOptions: rows("b-", 99) })], "ok", [0, 100]],
+    [NO_ATTACHMENTS, [options({ truncated: true, nextOffset: 100 }),
+      options({ eventOptions: rows("b-", 2), truncated: true, nextOffset: 101 }),
+      options()], "unavailable", [0, 100]],
+    [NO_ATTACHMENTS, [options({ truncated: true, nextOffset: 100 }),
+      options({ eventOptions: rows("b-", 100) })], "unavailable", [0, 100]],
+    [attachment, [options({ eventOptions: [...attachedRows, ...rows("a-", 100)],
+      truncated: true, nextOffset: 100 }), options({ eventOptions: rows("b-", 99) })], "ok", [0, 100]],
+    [attachment, [options({ eventOptions: [...attachedRows, ...rows("a-", 2)],
+      truncated: true, nextOffset: 1 }), options()], "unavailable", [0]],
+    [attachment, [options({ eventOptions: attachedRows, truncated: true, nextOffset: 100 }),
+      options()], "ok", [0, 100]],
+    [attachment, [options({ eventOptions: [...attachedRows, ...rows("a-", 99)] })], "ok", [0]],
+  ];
+  for (const [attached, pages, expected, expectedOffsets] of cases) {
+    const offsets = [];
+    const api = createVideoEditApi(async (path) => {
+      offsets.push(offsetOf(path));
+      return json(pages[offsets.length - 1]);
+    });
+    const result = await api.getFormOptions("video-1", "normal", READ_SCOPE,
+      new AbortController().signal, attached);
+    assert.equal(result.status, expected);
+    assert.deepEqual(offsets, expectedOffsets);
+    if (expected === "ok") assert.deepEqual(result.data.eventOptions,
+      pages.flatMap(page => page.eventOptions));
+  }
+});
+
+test("MIG-0717 U01b: impossible option count hides the private shell before further reads", async (t) => {
+  const calls = [];
+  const make = (valid) => createVideoEditApi(async (path) => {
+    calls.push(path);
+    if (!isOptions(path)) return json(editPage({ permissionSummary: permissionSummary() }));
+    if (offsetOf(path) === 0) return json(options({
+      eventOptions: [eventOption("a"), eventOption("b")],
+      truncated: true, nextOffset: valid ? 2 : 1,
+    }));
+    return json(options());
+  });
+  const { container, render } = await mountEdit(t, make(false));
+  assert.match(container.textContent, /画面の表示中に問題が発生しました/);
+  assert.doesNotMatch(container.textContent, /既存作品/);
+  assert.equal(container.querySelector("header, form, #video-collab-perms"), null);
+  assert.equal(overview(container), null);
+  assert.deepEqual(calls.filter(isOptions).map(offsetOf), [0]);
+  calls.length = 0;
+  await render({ api: make(true) });
+  assert.equal(container.querySelector("h1").textContent, "既存作品");
+  assert.ok(container.querySelector("#video-collab-perms"));
+  assert.deepEqual(calls.filter(isOptions).map(offsetOf), [0, 2]);
+});
