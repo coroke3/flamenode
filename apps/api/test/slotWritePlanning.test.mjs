@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseJstDatetimeLocalStrict } from "@flamenode/domain/datetime";
-import { planGeneratedSlots, materializeGeneratedSlotRows } from "../src/routes/manage/slotWritePlanning.ts";
+import { SlotGenerateBodySchema } from "@flamenode/contracts";
+import { planGeneratedSlots, planValidatedGeneratedSlots, materializeGeneratedSlotRows } from "../src/routes/manage/slotWritePlanning.ts";
 
 test("MIG-0656 U02a: time mode preserves CURRENT complete-interval timestamps and orders", () => {
   const first = parseJstDatetimeLocalStrict("2026-11-08T10:00:30");
@@ -119,4 +120,40 @@ test("MIG-0656 U02b-0: internal row materialization fails closed before D1 write
   assert.throws(() => build("event", [candidate, candidate], 1, () => "slot_duplicate"),
     /duplicate generated slot ID/);
   assert.throws(() => build("event", [candidate], 1, () => " "));
+});
+
+test("MIG-0656 SA-058: validated generation is identical to the previous reparse path", () => {
+  const cases = [
+    { mode: "count" },
+    { mode: "count", count: 100, start_index: 9999, label_prefix: "  第😀  " },
+    { mode: "count", count: 3, start_index: 0, label_prefix: "   " },
+    { mode: "count", label_prefix: "\ud800X\udc00", start_at: "ignored", interval_minutes: 1440 },
+    { mode: "count", label_prefix: null, end_at: null },
+    { mode: "time", start_at: "1970-01-01T09:00", end_at: "1970-01-01T09:05" },
+    { mode: "time", start_at: "2026-11-08T10:00:30", end_at: "2026-11-08T10:12:30",
+      interval_minutes: 5, count: 100, start_index: 0, label_prefix: "ignored" },
+    { mode: "time", start_at: "2026-11-08T10:00", end_at: "2026-11-08T11:40", interval_minutes: 1 },
+    { mode: "time", start_at: "2026-11-08T10:00", end_at: "2026-11-08T11:41", interval_minutes: 1 },
+    { mode: "time", start_at: "2026-02-30T10:00", end_at: "2026-11-08T11:41" },
+    { mode: "time", start_at: null, end_at: null },
+    { mode: "time", start_at: "2026-11-08T10:00", end_at: "2026-11-08T10:04", interval_minutes: 5 },
+  ];
+  for (const raw of cases) {
+    const parsed = SlotGenerateBodySchema.safeParse(raw);
+    assert.equal(parsed.success, true, JSON.stringify(raw));
+    // The old mounted route passed parsed.data back through the same schema.
+    const reparsed = SlotGenerateBodySchema.safeParse(parsed.data);
+    assert.deepEqual(reparsed, parsed);
+    const previous = planGeneratedSlots(parsed.data);
+    assert.deepEqual(planValidatedGeneratedSlots(Object.freeze(parsed.data)), previous);
+    assert.deepEqual(planGeneratedSlots(raw), previous);
+  }
+  for (const invalid of [
+    { mode: "count", count: 101 }, { mode: "count", count: "3" },
+    { mode: "time", count: 101 }, { mode: "time", interval_minutes: 0 },
+    { mode: "count", label_prefix: "a".repeat(41) }, { mode: "other" },
+  ]) {
+    assert.equal(SlotGenerateBodySchema.safeParse(invalid).success, false);
+    assert.deepEqual(planGeneratedSlots(invalid), { ok: false, message: "入力エラー" });
+  }
 });

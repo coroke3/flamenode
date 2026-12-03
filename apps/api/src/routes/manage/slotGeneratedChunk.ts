@@ -19,7 +19,7 @@ import { costGuardMiddleware } from "../../middleware/costGuard.ts";
 import { auditPreloaded, BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "../admin/body.ts";
 import { canUpdateEventLabels, buildSlotChunkScopeAssertion, buildSlotChunkSessionAssertion } from "./slotWriteScopedRead.ts";
 import { SLOT_CHUNK_COST_GUARD_SELECT, verifySlotChunkCostGuard, buildSlotChunkCostGuardAssertion } from "./slotChunkCostGuard.ts";
-import { planGeneratedSlots, materializeGeneratedSlotRows } from "./slotWritePlanning.ts";
+import { planValidatedGeneratedSlots, materializeGeneratedSlotRows } from "./slotWritePlanning.ts";
 import { buildGeneratedSlotChunkAtomicPlan, MAX_GENERATE_SLOT_CHUNK_ROWS } from "./slotGeneratedChunkMutation.ts";
 import { isWriteConflict } from "../events/templates.ts";
 import { writeGuardDenyResponse } from "../../middleware/writeOrigin.ts";
@@ -65,7 +65,7 @@ slotGeneratedChunkRoutes.post("/generate-chunk", costGuardMiddleware("manage_slo
   if (body.kind !== "ok") return c.json({ ok: false, message: "入力エラー" }, 400);
   const parsed = SlotGenerateBodySchema.safeParse(body.value);
   if (!parsed.success) return c.json({ ok: false, message: "入力エラー" }, 400);
-  const generated = planGeneratedSlots(parsed.data);
+  const generated = planValidatedGeneratedSlots(parsed.data);
   if (!generated.ok) return c.json({ ok: false, message: generated.message }, 400);
   if (generated.candidates.length > MAX_GENERATE_SLOT_CHUNK_ROWS) {
     // Do NOT silently insert the first three of an up-to-100 row request.
