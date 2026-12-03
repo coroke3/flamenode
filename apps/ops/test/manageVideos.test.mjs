@@ -232,14 +232,19 @@ test("MIG-0724 U01 T04: status form validation blocks unchanged/void without rea
 
 test("MIG-0724 U01: deferred receipts are scoped to video, event, authority epoch and mounted view", async () => {
   for (const kind of ["approve", "status", "quick"]) {
-    for (const scenario of ["video", "event", "return", "authority", "adapter", "unmount", "reject", "retryable"]) {
+    for (const scenario of ["video", "event", "return", "authority", "adapter", "unmount", "reject", "retryable",
+      "return-reject", "return-retryable", "authority-reject", "authority-retryable"]) {
+      const returnsToTarget = scenario.startsWith("return");
+      const changesAuthority = scenario.startsWith("authority");
+      const waitsOnExternalLease = returnsToTarget || changesAuthority;
       const old = deferred(), calls = [], refreshes = [], navigations = [];
       const action = fd => { calls.push(Object.fromEntries(fd.entries())); return old.promise; };
       const newAction = async () => { throw new Error("unexpected replay"); };
       const noop = async () => ({ ok: true });
-      const node = (videoId = "v1", eventId = "e1", authorizationEpoch = "authority-a", activeAction = action) => {
+      const node = (videoId = "v1", eventId = "e1", authorizationEpoch = "authority-a", activeAction = action,
+        view = "original") => {
         const shared = { videoId, hiddenFields: { event_id: eventId }, authorizationEpoch,
-          onRefresh: () => refreshes.push([videoId, eventId, authorizationEpoch]),
+          onRefresh: () => refreshes.push([videoId, eventId, authorizationEpoch, view]),
           onNavigate: href => navigations.push(href) };
         if (kind === "approve") return h(VideoApproveActions, {
           ...shared, currentStatus: "pending", approveAction: noop, approveAndNextAction: activeAction,
@@ -256,21 +261,32 @@ test("MIG-0724 U01: deferred receipts are scoped to video, event, authority epoc
         assert.equal(calls[0].video_id, "v1");
         assert.equal(calls[0].event_id, "e1");
         if (kind === "status") assert.equal(calls[0].status, "public");
-        if (scenario === "event") await ui.render(node("v1", "e2"));
-        else if (scenario === "authority") await ui.render(node("v1", "e1", "authority-b"));
-        else if (scenario === "adapter") await ui.render(node("v1", "e1", "authority-a", newAction));
+        if (scenario === "event") await ui.render(node("v1", "e2", "authority-a", action, "successor"));
+        else if (changesAuthority) await ui.render(node("v1", "e1", "authority-b", action, "successor"));
+        else if (scenario === "adapter") await ui.render(node("v1", "e1", "authority-a", newAction, "successor"));
         else if (scenario === "unmount") await ui.render(null);
         else {
-          await ui.render(node("v2"));
-          if (scenario === "return") await ui.render(node());
+          await ui.render(node("v2", "e1", "authority-a", action, "successor"));
+          if (returnsToTarget) await ui.render(node("v1", "e1", "authority-a", action, "successor"));
+        }
+        assert.deepEqual(refreshes, [], "no reconciliation before the old mutation settles");
+        if (waitsOnExternalLease) {
+          assert.ok(ui.target.querySelector('[aria-busy="true"]'), kind + ":" + scenario);
+          assert.match(ui.target.textContent, /別の画面で開始した同じ作品の更新処理が完了するまでお待ちください/);
         }
         await React.act(async () => {
-          if (scenario === "reject") old.reject(new Error("OLD_FAILURE"));
-          else if (scenario === "retryable") old.resolve({ ok: false, retryable: true, message: "OLD_FAILURE" });
+          if (scenario.endsWith("reject")) old.reject(new Error("OLD_FAILURE"));
+          else if (scenario.endsWith("retryable")) old.resolve({ ok: false, retryable: true, message: "OLD_FAILURE" });
           else old.resolve({ ok: true, message: "OLD_RECEIPT", pendingPublicReflection: true,
             nextHref: "/manage/events/e1/videos/next" });
         });
-        assert.deepEqual(refreshes, [], kind + ":" + scenario);
+        // The retired mutation receipt may never drive feedback/navigation.
+        // A newly mounted view of the same target still owes one fresh read
+        // when the external document-scoped lease settles, even on failure.
+        const expectedRefreshes = waitsOnExternalLease
+          ? [["v1", "e1", changesAuthority ? "authority-b" : "authority-a", "successor"]]
+          : [];
+        assert.deepEqual(refreshes, expectedRefreshes, kind + ":" + scenario);
         assert.deepEqual(navigations, [], kind + ":" + scenario);
         assert.equal(calls.length, 1, "no automatic write replay");
         assert.doesNotMatch(ui.target.textContent, /OLD_|通信エラー|承認しました|ステータスを更新しました|公開ページへの反映は/);
