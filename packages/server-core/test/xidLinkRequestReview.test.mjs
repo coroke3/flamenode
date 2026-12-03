@@ -1775,6 +1775,20 @@ test("U05x-C2j staged slot snapshot CAS protects every column and rolls back ear
     [[{ ...first, get slot_label() { throw Error("private"); } }]]]) {
     assert.throws(() => planXIdSlotBindSnapshotPage(db, { ...input, chunks: bad }));
   }
+  for (const field of ["id", "event_id", "reserved_by_user_id", "reserved_x_id_snapshot",
+    "display_name", "slot_label", "reservation_group_id", "video_id", "status"]) {
+    for (const value of ["prefix\u0000tail", "\uD800", "\uDC00"]) {
+      assert.throws(() => planXIdSlotBindSnapshotPage(db, { ...input,
+        chunks: [[{ ...first, [field]: value }]] }));
+    }
+  }
+  // Valid Unicode scalars survive the exact audit image unchanged.
+  for (const value of ["日本語😀", "\uFFFD", "  name  ", "\u0001"]) {
+    const row = { ...first, display_name: value, slot_label: value };
+    const unicode = planXIdSlotBindSnapshotPage(db, { ...input, chunks: [[row]] });
+    assert.deepEqual(unicode.audits[0].before, row);
+    assert.match(unicode.mutationStatements[0].toSQL().sql, /typeof\(.*\).*'text'/);
+  }
   const copied = { ...first, extra: "not an audit column" };
   const stable = planXIdSlotBindSnapshotPage(db, { ...input, chunks: [[copied]] });
   copied.display_name = "changed";
@@ -1961,6 +1975,10 @@ test("U05x-C2h staged slot-bind page preserves the SELECT and budgets only valid
     [makeRow("x", { version: 1.5 })],
     [makeRow("x", { updated_at: "10" })],
     [makeRow("x", { display_name: 123 })],
+    ...["id", "event_id", "reserved_by_user_id", "reserved_x_id_snapshot",
+      "display_name", "slot_label", "reservation_group_id", "video_id", "status"].flatMap(field =>
+      ["prefix\u0000tail", "\uD800", "\uDC00"].map(value =>
+        [makeRow("x", { [field]: value })])),
   ]) {
     assert.deepEqual(await execute(bad), { kind: "deferred", reason: "invalid_receipt" });
     assert.equal(reads, 1); assert.equal(batches, 0);
@@ -2050,7 +2068,7 @@ test("U05x-C2h staged slot candidate page is byte-bounded before D1 transport", 
       assert.equal((await execute()).kind,"planned");
       assert.equal((await execute(true)).kind,"planned");
     }
-    for (const value of ["x".repeat(180000), "\u0000"+"x".repeat(180000), "字".repeat(24000),
+    for (const value of ["small\u0000tail", "x".repeat(180000), "\u0000"+"x".repeat(180000), "字".repeat(24000),
       "😀".repeat(18000), "\u0001".repeat(12000), Buffer.alloc(1, 1)]) {
       sqlite.exec("DELETE FROM slots");
       put(0,{display_name:"small"}); put(1,{slot_label:value});

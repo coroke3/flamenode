@@ -2546,9 +2546,15 @@ function buildStagedXIdSlotBindCandidateQuery(
     [key, '"' + column.name.replaceAll('"', '""') + '"'] as const);
   const cap = XID_SLOT_BIND_PAGE_WIRE_BYTES;
   const cost = (escaped: boolean) => "512 + " + columns.map(([, name]) => {
+    // Only the raw pass needs to check NUL. Skip that scan when the
+    // individual cell already exceeds the entire page budget. The escaped
+    // pass runs only after the complete raw page has been admitted.
+    const rawBytes = `length(CAST(${name} AS BLOB))`;
     const text = escaped
       ? `length(CAST(json_quote(${name}) AS BLOB))`
-      : `length(CAST(${name} AS BLOB))`;
+      : `CASE WHEN ${rawBytes} > ${cap} THEN ${cap + 1}
+          WHEN instr(CAST(${name} AS BLOB), X'00') > 0 THEN ${cap + 1}
+          ELSE ${rawBytes} END`;
     // Reserve key/array/envelope overhead per row, 32 bytes for numeric
     // values, and reject storage classes that cannot be scalar JSON.
     return `CASE typeof(${name}) WHEN 'null' THEN 4 WHEN 'text' THEN ${text}
@@ -2694,7 +2700,13 @@ function snapshotXIdSlotBindRows(
       if (!descriptor || !("value" in descriptor)) throw new Error("Invalid slot snapshot field");
       return [key, descriptor.value];
     })) as typeof slots.$inferSelect;
-    if (!Object.values(row).every(value => value === null || typeof value === "string" || Number.isSafeInteger(value))) return null;
+    // Reject lossy TEXT in every slot cell, not only the normalized identity.
+    // SQLite bind conversion can replacement-encode lone UTF-16 surrogates;
+    // embedded NUL can be truncated by a provider. Neither is a valid
+    // exact before-image for the staged CAS and audit.
+    if (!Object.values(row).every(value => value === null ||
+        (typeof value === "string" && !/[\u0000\uD800-\uDFFF]/u.test(value)) ||
+        Number.isSafeInteger(value))) return null;
     if (!row || typeof row.id !== "string" || !row.id || ids.has(row.id) ||
         typeof row.event_id !== "string" || !row.event_id ||
         row.reserved_by_user_id !== requestedAuthUserId ||
@@ -2957,6 +2969,21 @@ export function planXIdSlotBindPage(
  * Marker and full canonical/account-link/NULL authority remain separate
  * preMutationAssertions; this planner does not execute a mutation.
  */
+// Staged only: a strict audit before-image must match storage class and
+// TEXT bytes, not a value coerced by SQLite column affinity or collation.
+function stagedXIdSlotBindRowCas(current: typeof slots.$inferSelect): SQL {
+  const predicates = Object.entries(getTableColumns(slots)).map(([key, column]) => {
+    const value = current[key as keyof typeof slots.$inferSelect];
+    if (value === null) return sql`${column} IS NULL`;
+    if (key === "id") return sql`typeof(${column}) = 'text' AND ${column} COLLATE BINARY = ${value}`;
+    if (column.dataType === "string") {
+      return sql`typeof(${column}) = 'text' AND CAST(${column} AS BLOB) = CAST(${value} AS BLOB)`;
+    }
+    return sql`typeof(${column}) = 'integer' AND ${column} IS ${value}`;
+  });
+  return sql.join(predicates, sql` AND `);
+}
+
 export function planXIdSlotBindSnapshotPage(
   db: ServerCoreDb,
   input: {
@@ -3028,7 +3055,7 @@ export function planXIdSlotBindSnapshotPage(
     actorXUserId: input.actorXUserId,
     now: input.now,
     versionedWhere: (_eventId, chunk) => or(...chunk.map(row =>
-      expectedRowCondition({ expectedCurrent: snapshotsById.get(row.id)! }),
+      stagedXIdSlotBindRowCas(snapshotsById.get(row.id)!),
     ))!,
   });
 }
