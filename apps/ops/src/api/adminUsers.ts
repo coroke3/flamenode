@@ -241,8 +241,12 @@ export async function getAdminReadJson(
   return getJson<unknown>(async (url, init) => {
     const response = await fetchFn(url, { ...init, redirect: "error" });
     if (response.redirected || response.type === "opaqueredirect" ||
-        response.type === "opaque" || response.status === 0 ||
-        (response.status >= 300 && response.status < 400)) {
+        response.type === "opaque" || response.type === "error" || response.status === 0 ||
+        (response.status >= 300 && response.status < 400) ||
+        // A successful private read must be a complete, coherent HTTP receipt.
+        // Preserve direct authorization/not-found statuses in shared getJson.
+        (response.status === 200 && (response.ok !== true ||
+          response.headers?.get("content-range") != null))) {
       throw new Error("unexpected_admin_read_receipt");
     }
     return response;

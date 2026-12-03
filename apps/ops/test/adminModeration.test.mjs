@@ -87,6 +87,10 @@ test("MIG-0731: moderation GET rejects redirected or opaque receipts and skips a
     ...[301, 302, 303, 307, 308].map(status => ({ status, redirected: false })),
     { status: 0, type: "opaque" }, { status: 200, type: "opaque" },
     { status: 200, type: "opaqueredirect" },
+    { status: 200, ok: true, type: "error" },
+    { status: 200, ok: false, type: "basic" },
+    { status: 200, ok: "true", type: "basic" },
+    { status: 200, ok: true, headers: new Headers({ "Content-Range": "bytes 0-9/100" }) },
   ]) {
     let calls = 0, bodyReads = 0;
     const api = createAdminModerationApi(async (path, init) => {
@@ -910,6 +914,31 @@ test("MIG-0731 U03a: OpsRoutes mounts the protected moderation GET screen withou
     for (const name of names) {
       if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
       else delete globalThis[name];
+    }
+  }
+});
+
+test("MIG-0731 U03: staged moderation mutation rejects incomplete or contradictory receipts", async () => {
+  const command={status:"resolved",video_status:"",private_note:"private fixture"};
+  for(const status of [200,400,404,409,413]){
+    for(const metadata of [{ok:status===200,type:"basic",range:null},
+      {ok:status!==200,type:"basic",range:null},{ok:status===200,type:"error",range:null},
+      {ok:status===200,type:"basic",range:""},{ok:status===200,type:"basic",range:"bytes 0-9/100"}]){
+      let calls=0,reads=0;
+      const api=createAdminModerationApi(async(path,init)=>{
+        calls++;
+        assert.equal(path,"/api/admin/moderation/cases/case%2F1/status");
+        assert.equal(init.method,"POST");assert.equal(init.redirect,"error");
+        assert.deepEqual(JSON.parse(init.body),command);
+        return {status,ok:metadata.ok,type:metadata.type,headers:{get:()=>metadata.range},
+          json:async()=>{reads++;return status===200?{ok:true}:{ok:false,message:"VALIDATION"}}};
+      });
+      const coherent=metadata.ok===(status===200)&&metadata.type==="basic"&&metadata.range===null;
+      const result=await api.resolveCase("case/1",command);
+      assert.equal(result.status,coherent?"ok":"unverified");
+      if(coherent)assert.equal(result.data.ok,status===200);
+      else assert.deepEqual(result,{status:"unverified"});
+      assert.equal(calls,1);assert.equal(reads,coherent?1:0);
     }
   }
 });

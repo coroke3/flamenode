@@ -394,6 +394,12 @@ test("MIG-0731: privileged user reads reject followed and opaque receipts before
       ...[301, 302, 303, 307, 308].map(status => ({ status, redirected: false })),
       { status: 0, type: "opaque" }, { status: 200, type: "opaque" },
       { status: 200, type: "opaqueredirect" },
+      { status: 200, ok: true, type: "error" },
+      { status: 200, ok: false, type: "basic" },
+      { status: 200, ok: "true", type: "basic" },
+      { status: 200, ok: 1, type: "basic" },
+      { status: 200, ok: true, type: "basic", headers: new Headers({ "Content-Range": "bytes 0-9/100" }) },
+      { status: 200, ok: true, type: "basic", headers: new Headers({ "Content-Range": "" }) },
     ]) {
       let calls = 0, bodyReads = 0;
       const api = createAdminUsersApi(async (_path, init) => {
@@ -1022,6 +1028,13 @@ test("MIG-0731 U04: admin write rejects redirected/opaque receipts before JSON o
     { status: 0, type: "opaqueredirect" },
     { status: 0, type: "opaque" },
     { status: 0, type: "error" },
+    { status: 200, type: "error" },
+    { status: 200, ok: false },
+    { status: 200, ok: "true" },
+    { status: 200, ok: 1 },
+    ...[400, 404, 409, 413].map(status => ({ status, ok: true })),
+    ...[200, 400, 404, 409, 413].flatMap(status => ["", "bytes 0-9/100"].map(range =>
+      ({ status, headers: new Headers({ "Content-Range": range }) }))),
     ...[200, 400, 401, 403, 404, 409, 500].map(status => ({ status, redirected: true })),
   ];
   for (const receipt of receipts) {
@@ -2421,5 +2434,44 @@ test("MIG-0731 U04: confirmed policy save needs a fresh healthy read before anot
       await React.act(async()=>root.unmount());dom.window.close();
       for(const name of names){if(previous[name])Object.defineProperty(globalThis,name,previous[name]);else delete globalThis[name];}
     }
+  }
+});
+
+test("MIG-0731 U04: user and policy writes require coherent complete HTTP receipts", async () => {
+  const canonical={ok:true,message:"CONFIRMED",settings:{default_editable_fields:"title",upcoming_editable_fields:"chapters"}};
+  const payload=permissionsPayload(new Set(["title"]),new Set(["chapters"]));
+  for(const status of [200,400,404,409,413]){
+    for(const ok of [true,false,"true",1,undefined]){
+      for(const range of [null,"","bytes 0-9/100"]){
+        let calls=0,reads=0;
+        const fetchFn=async(path,init)=>{
+          calls++;
+          assert.equal(init.redirect,"error");
+          return {status,ok,type:"basic",redirected:false,headers:{get:()=>range},
+            json:async()=>{reads++;return status===200?canonical:{ok:false,message:"VALIDATION"}}};
+        };
+        const user=createAdminUserEditMutations(fetchFn);
+        const policy=createEditableFieldsMutations(fetchFn);
+        const coherent=ok===(status===200)&&range===null;
+        for(const invoke of [()=>user.setRole("u1","moderator"),()=>policy.save(payload)]){
+          const result=await invoke();
+          assert.equal(result.status,coherent?"ok":"unverified");
+          if(coherent)assert.equal(result.data.ok,status===200);
+          else assert.deepEqual(result,{status:"unverified"});
+        }
+        assert.equal(calls,2);
+        assert.equal(reads,coherent?2:0);
+      }
+    }
+  }
+  for(const status of [401,403]){
+    const calls=[];
+    const user=createAdminUserEditMutations(async(path,init)=>{
+      calls.push([path,init.method]);
+      return {status,ok:true,type:"basic",headers:new Headers({"Content-Range":"bytes 0-9/100"}),
+        json:async()=>assert.fail("direct authorization denial must not await a body")};
+    });
+    assert.deepEqual(await user.setRole("u1","moderator"),{status:status===401?"anonymous":"forbidden"});
+    assert.deepEqual(calls,[["/api/admin/users/u1/role","POST"]]);
   }
 });

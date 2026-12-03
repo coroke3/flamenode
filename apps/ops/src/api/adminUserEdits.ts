@@ -31,7 +31,7 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
     const status = response.status;
     responseStatus = status;
     if (response.redirected || response.type === "opaqueredirect" || response.type === "opaque" ||
-        status === 0 || (status >= 300 && status < 400)) {
+        response.type === "error" || status === 0 || (status >= 300 && status < 400)) {
       unverified = true;
       throw new Error("unexpected_admin_write_receipt");
     }
@@ -45,6 +45,16 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
     if (status !== 401 && status !== 200 && ![400, 404, 409, 413].includes(status)) {
       unverified = true;
       return new Response(null, { status: 503 });
+    }
+    // Direct 401/403 remain authoritative even without a readable body.
+    // All other admitted statuses must have coherent native Response.ok and
+    // no partial-content marker before shared send can inspect their JSON.
+    // Otherwise an injected/proxy 4xx with ok=true could promote a
+    // success-shaped body to a confirmed save.
+    if (status !== 401 && (response.ok !== (status === 200) ||
+        response.headers?.get("content-range") != null)) {
+      unverified = true;
+      throw new Error("incomplete_admin_write_receipt");
     }
     return response;
   }, method, path, body);
