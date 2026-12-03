@@ -2532,13 +2532,16 @@ test("U05x-C2m guarded completion uses fresh authority, absence and full request
     sqlite.prepare("INSERT INTO x_identity_requests VALUES (" + columns.map(() => "?").join(",") + ")")
       .run(...columns.map(name => requestRow[name]));
     let reads = 0, batches = 0;
+    const presenceReceipts = [];
     const statement = (text, params = []) => ({
       bind: (...values) => statement(text, values),
       async raw() {
         reads++;
         const stmt = sqlite.prepare(text);
         stmt.setReturnArrays(true);
-        return stmt.all(...params);
+        const result = stmt.all(...params);
+        if (/from "slots"/i.test(text)) presenceReceipts.push(result);
+        return result;
       },
     });
     const host = drizzle({ prepare: text => statement(text),
@@ -2615,6 +2618,26 @@ test("U05x-C2m guarded completion uses fresh authority, absence and full request
     reads=0;
     assert.deepEqual(await prepareXIdSlotBindGuardedCompletion(host,input), {kind:"remaining"});
     assert.equal(reads,5);
+    // The completion probe must never transport the actual slot ID.
+    // Nonempty malformed rows are not silently converted into absence.
+    for (const [id, expected, receipt] of [
+      ["s".repeat(1024 * 1024), { kind:"remaining" }, [[1]]],
+      ["字😀", { kind:"remaining" }, [[1]]],
+      ["\u0000", { kind:"remaining" }, [[1]]],
+      ["", { kind:"deferred", reason:"invalid_receipt" }, [[null]]],
+      [Buffer.from("legacy-blob"), { kind:"deferred", reason:"invalid_receipt" }, [[null]]],
+      [null, { kind:"deferred", reason:"invalid_receipt" }, [[null]]],
+    ]) {
+      sqlite.exec("DELETE FROM slots");
+      sqlite.prepare("INSERT INTO slots VALUES (?,'applicant','reserved',NULL,'old')").run(id);
+      reads=0;
+      presenceReceipts.length=0;
+      assert.deepEqual(await prepareXIdSlotBindGuardedCompletion(host,input),expected);
+      assert.equal(reads,5);
+      assert.deepEqual(presenceReceipts,[receipt]);
+      assert.equal(batches,0);
+      assert.equal(sqlite.prepare("SELECT slot_bind_status AS s FROM x_identity_requests").get().s,"pending");
+    }
     sqlite.exec("DELETE FROM slots; DELETE FROM x_user_aliases");
     assert.deepEqual(await prepareXIdSlotBindGuardedCompletion(host,input), {kind:"no_target"});
     assert.equal(batches,0);
@@ -2896,8 +2919,10 @@ test("SA-090 staged D1 vectors are bounded, dense own data before slot binding o
   assert.equal(reads, 3);
   assert.equal(runs, 2);
   const absenceRows = [
-    ...invalid({id:"s"}), [Object.create({id:"s"})],
-    [Object.defineProperty({},"id",{get(){getterCalls++;return "s";}})],
+    ...invalid({present:1}), [Object.create({present:1})],
+    [Object.defineProperty({},"present",{get(){getterCalls++;return 1;}})],
+    ...[null, undefined, false, true, "1", 0, -1, 2, NaN, {}, []].map(present => [{present}]),
+    [{id:"s"}], [{}],
   ];
   for (const receipt of absenceRows) {
     assert.deepEqual(await prepareXIdSlotBindGuardedCompletion(host([
@@ -2907,7 +2932,7 @@ test("SA-090 staged D1 vectors are bounded, dense own data before slot binding o
     assert.equal(runs,3,"only authority and marker assertions may be planned");
   }
   assert.deepEqual(await prepareXIdSlotBindGuardedCompletion(host([
-    [requestRow],authorityRows,resolutionRows,targetRows,[{id:"s"}],
+    [requestRow],authorityRows,resolutionRows,targetRows,[{present:1}],
   ]),completionInput),{kind:"remaining"});
   assert.equal(reads,5); assert.equal(runs,3);
   assert.equal(getterCalls,0);

@@ -3452,21 +3452,27 @@ export async function prepareXIdSlotBindGuardedCompletion(
       submittedXUserId: ready.authority.submittedXUserId,
       allowNullSnapshot: ready.authority.allowNullSnapshot,
     });
-    let candidates: { id: string }[];
+    // Only existence matters here. Do not transfer an unbounded legacy slot
+    // ID merely to prevent completion. Preserve an invalid nonempty row as
+    // a NULL sentinel, never as a filtered-out (authoritatively empty) row.
+    let candidates: { present: number | null }[];
     try {
-      candidates = await db.select({ id: slots.id }).from(slots).where(condition).limit(1);
+      candidates = await db.select({ present: sql<number | null>`
+        CASE WHEN typeof(${slots.id}) = 'text'
+          AND ${slots.id} COLLATE BINARY <> '' THEN 1 ELSE NULL END
+      ` }).from(slots).where(condition).limit(1);
     } catch {
       return { kind: "deferred", reason: "read_failed" };
     }
-    const capturedCandidates = captureXIdSlotBindReceiptRows<{ id: string }>(candidates, 1);
+    const capturedCandidates = captureXIdSlotBindReceiptRows<{ present: number | null }>(candidates, 1);
     if (!capturedCandidates) return { kind: "deferred", reason: "invalid_receipt" };
     if (capturedCandidates.length !== 0) {
       const candidate = capturedCandidates[0];
       if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
         return { kind: "deferred", reason: "invalid_receipt" };
       }
-      const id = Object.getOwnPropertyDescriptor(candidate, "id");
-      if (!id || !("value" in id) || typeof id.value !== "string" || !id.value) {
+      const present = Object.getOwnPropertyDescriptor(candidate, "present");
+      if (!present || !("value" in present) || present.value !== 1) {
         return { kind: "deferred", reason: "invalid_receipt" };
       }
       return { kind: "remaining" };
