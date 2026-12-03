@@ -256,8 +256,18 @@ const MAX_API_ENDPOINT_ROWS = 100;
 // not the uncapped tables. Every row is copied from own data fields.
 function decodeApiEndpointsReceipt(results: unknown): AdminApiEndpointsResponse | null {
   try {
-    if (!Array.isArray(results) || results.length < 1 ||
-        results.length > 1 + 2 * MAX_API_ENDPOINT_ROWS) return null;
+    if (!Array.isArray(results)) return null;
+    // A provider receipt must be a dense array of own data slots. Never
+    // invoke an inherited index, accessor, or proxy get trap to decode it.
+    const lengthField = Object.getOwnPropertyDescriptor(results, "length");
+    const length = lengthField && Object.hasOwn(lengthField, "value") ? lengthField.value : undefined;
+    if (typeof length !== "number" || !Number.isSafeInteger(length) ||
+        length < 1 || length > 1 + 2 * MAX_API_ENDPOINT_ROWS) return null;
+    const rowAt = (index: number): unknown => {
+      const field = Object.getOwnPropertyDescriptor(results, String(index));
+      if (!field || !Object.hasOwn(field, "value")) throw new Error("invalid_receipt");
+      return field.value;
+    };
     const own = (row: unknown, key: string): unknown => {
       if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("invalid_receipt");
       const descriptor = Object.getOwnPropertyDescriptor(row, key);
@@ -267,17 +277,17 @@ function decodeApiEndpointsReceipt(results: unknown): AdminApiEndpointsResponse 
     const count = (value: unknown): value is number =>
       typeof value === "number" && Number.isSafeInteger(value) &&
       value >= 0 && value <= MAX_API_ENDPOINT_ROWS;
-    const header = results[0];
+    const header = rowAt(0);
     if (own(header, "kind") !== -1) return null;
     const enabledCount = own(header, "enabled_count");
     const optionCount = own(header, "option_count");
     if (!count(enabledCount) || !count(optionCount) ||
-        results.length !== 1 + enabledCount + optionCount) return null;
+        length !== 1 + enabledCount + optionCount) return null;
     const body: AdminApiEndpointsResponse = { rows: [], eventOptions: [] };
     const seenEnabled = new Set<string>();
     const seenOptions = new Set<string>();
-    for (let index = 1; index < results.length; index++) {
-      const row = results[index];
+    for (let index = 1; index < length; index++) {
+      const row = rowAt(index);
       const kind = own(row, "kind");
       const id = own(row, "id");
       const title = own(row, "title");

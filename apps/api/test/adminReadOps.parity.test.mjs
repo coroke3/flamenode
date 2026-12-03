@@ -3470,11 +3470,31 @@ if (runUnderRootTsx(import.meta.url)) {
       rows => rows.map((row, i) => i === 1 ? Object.create(row) : row),
       rows => rows.map((row, i) => i === 1 ? Object.defineProperty(row, "title", { get() { getters++; return "bad"; } }) : row),
       rows => { delete rows[1]; return rows; },
+      ...[0, 1].flatMap(index => [
+        rows => {
+          const value = rows[index];
+          Object.defineProperty(rows, String(index), { get() { getters++; return value; } });
+          return rows;
+        },
+        rows => {
+          const value = rows[index];
+          delete rows[index];
+          Object.setPrototypeOf(rows, Object.assign(Object.create(Array.prototype), { [index]: value }));
+          return rows;
+        },
+      ]),
+      rows => new Proxy(rows, { getOwnPropertyDescriptor() { throw new Error("private-receipt-trap"); } }),
     ]) {
       const { response } = await d1Request(corrupt);
       assert.equal(response.status, 503, response.text);
       assert.deepEqual(response.body, { error: "unavailable" });
     }
+    assert.equal(getters, 0);
+    const cleanDescriptorReceipt = await d1Request(rows => new Proxy(rows, {
+      get() { getters++; throw new Error("private-receipt-get"); },
+    }));
+    assert.equal(cleanDescriptorReceipt.response.status, 200);
+    assert.deepEqual(cleanDescriptorReceipt.response.body, baseline.response.body);
     assert.equal(getters, 0);
     // Explicit empty receipt is valid; a missing header is not. The
     // receipt override here tests the decoder, not an empty database.
