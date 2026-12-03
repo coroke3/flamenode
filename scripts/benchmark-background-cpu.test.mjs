@@ -2646,6 +2646,52 @@ test("MIG-0610: offline report cannot label incomplete or inconsistent CPU evide
   assert.ok(renderMarkdown(report(row(), { kinds: ["normal"] })).includes("| cold |"));
 });
 
+test("MIG-0610: persisted optional aggregate fields cannot contradict measured evidence", () => {
+  const cases = [
+    ["p99", null], ["p99", -1], ["p99", 0.89], ["p99", 1.01], ["p99", "0.95"],
+    ["maxBytes", null], ["maxBytes", -1], ["maxBytes", 1.5],
+    ["maxBytes", "2"], ["maxBytes", Number.MAX_SAFE_INTEGER + 1],
+    ["meetsMinSamples", false], ["meetsMinSamples", null],
+    ["meetsMinSamples", "true"], ["meetsMinSamples", 1],
+  ];
+  for (const [only, id] of [
+    [["cache-cleanup"], "cache-cleanup"], [["page-render-recovery"], "page-render-recovery"],
+    [null, "cache-cleanup"], [null, "page-render-recovery"], [null, "fast.scheduled"],
+  ]) {
+    const find = report => [...report.jobs, ...report.triggers].find(row => row.id === id);
+    const check = (report, expected, verdict) => {
+      const persisted = JSON.parse(JSON.stringify(report));
+      assert.equal(backgroundCampaignReceipt(persisted), expected);
+      assert.equal(emitBackgroundReport(persisted, { only }, () => {}, () => {}),
+        expected === "FULL" || expected === "PARTIAL" ? 0 : 2);
+      const row = find(persisted);
+      const line = renderMarkdown(persisted).split("\n").find(line =>
+        line.startsWith("| " + "\x60" + id + "\x60 | " + row.worker + " |"));
+      assert.ok(line?.includes("**" + verdict + "**"), line);
+      if (verdict === "INVALID") assert.ok(line.endsWith(" | - |"), line);
+    };
+    const valid = only === null ? "FULL" : "PARTIAL";
+    check(campaignFixture(only), valid, "PASS");
+    for (const kind of ["normal", "limit", "invalid", "cold"]) {
+      for (const p99 of [0.9, 0.95, 1]) {
+        const report = campaignFixture(only);
+        Object.assign(find(report).summary.kinds[kind], { p99, maxBytes: 2, meetsMinSamples: true });
+        check(report, valid, "PASS");
+      }
+      for (const [field, value] of cases) {
+        const report = campaignFixture(only);
+        Object.assign(find(report).summary.kinds[kind], { p99: 0.95, maxBytes: 2, meetsMinSamples: true });
+        find(report).summary.kinds[kind][field] = value;
+        check(report, "INVALID", "INVALID");
+        // Old unscoped reports may omit these fields, but a present
+        // contradiction must not produce a row PASS there either.
+        delete report.campaign;
+        check(report, "LEGACY", "INVALID");
+      }
+    }
+  }
+});
+
 test("MIG-0610: background maximum retains all four kinds independently of the shared API aggregate", () => {
   const kinds = ["normal", "limit", "invalid", "cold"];
   for (const dominant of kinds) for (const peak of [1, 7.95, 8.1, 20]) {

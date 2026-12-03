@@ -3043,7 +3043,11 @@ function backgroundReportRowVerdict(row, report) {
     if (![receipt.p50, receipt.p95, receipt.max].every(v => Number.isFinite(v) && v >= 0) ||
         receipt.p50 > receipt.p95 || receipt.p95 > receipt.max ||
         !Number.isSafeInteger(receipt.maxD1Statements) || receipt.maxD1Statements < 0 ||
-        receipt.meetsMinSamples === false) return "INVALID";
+        (receipt.meetsMinSamples !== undefined && receipt.meetsMinSamples !== true) ||
+        (receipt.p99 !== undefined && (!Number.isFinite(receipt.p99) ||
+          receipt.p99 < receipt.p95 || receipt.p99 > receipt.max)) ||
+        (receipt.maxBytes !== undefined && (!Number.isSafeInteger(receipt.maxBytes) ||
+          receipt.maxBytes < 0))) return "INVALID";
     if (expectedD1 !== undefined) {
       if (receipt.maxD1Statements !== expectedD1) return "INVALID";
       // A historical max-only receipt cannot establish exact per-sample
