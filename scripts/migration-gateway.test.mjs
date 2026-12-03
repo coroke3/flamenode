@@ -1203,8 +1203,10 @@ test("MIG-0411: synchronous unused-body cancellation errors preserve GET denial 
   };
   for (const [method, corrupt] of [["GET", true], ["HEAD", false]]) {
     let cancels = 0;
+    const body = new ReadableStream();
+    body.cancel = () => { cancels++; throw new Error("synchronous cleanup failure"); };
     const result = await loadR2PrebuiltHtml({ get: async () => ({
-      body: { cancel() { cancels++; throw new Error("synchronous cleanup failure"); } },
+      body,
       size: 18,
       httpMetadata: { contentType: corrupt ? "application/json" : "text/html" },
       customMetadata: { kind: decision.kind, id: decision.id, key: decision.key, generation: decision.generation },
@@ -1378,6 +1380,129 @@ test("MIG-0411: response construction failures use the corrupt HTML rebuild path
     assert.deepEqual(calls.r2, ["event/spring-fest-2026/index.html"]);
     assert.deepEqual(calls.rebuild.map(message => message.reason), ["corrupt_data"]);
     if (method === "HEAD") assert.equal(await result.text(), "");
+  }
+  resetRebuildMemory();
+});
+
+
+test("MIG-0411: R2 HTML requires a real stream and exact metadata types for GET and HEAD", async () => {
+  const decision = {
+    action: "serve", kind: "event", id: "spring-fest-2026",
+    key: "event/spring-fest-2026", generation: GENERATION,
+  };
+  const makeObject = generation => ({
+    body: new Response("<html>r2</html>").body, size: 15,
+    httpMetadata: { contentType: "text/html" },
+    customMetadata: { ...EVENT_META, generation },
+  });
+  const cases = [
+    ["undefined receipt", () => undefined], ["false receipt", () => false],
+    ["number receipt", () => 42], ["string receipt", () => "x"], ["array receipt", () => []],
+    ...["text", new Uint8Array([65]), new ArrayBuffer(1), new Blob(["x"]),
+      new URLSearchParams("a=1"), {}, { toString() { return "<html>fake</html>"; } },
+      Object.create(ReadableStream.prototype), null, undefined]
+      .map((value, i) => ["invalid body " + i, o => ({ ...o, body: value })]),
+    ...[0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, "15", undefined, null]
+      .map((size, i) => ["invalid size " + i, o => ({ ...o, size })]),
+    ...[null, undefined, 42, ["text/html"], { toString() { return "text/html"; } },
+      { toString() { throw Error("MIME coercion"); } }]
+      .map((contentType, i) => ["invalid MIME " + i, o => ({ ...o, httpMetadata: { contentType } })]),
+    ["body getter", o => ({ ...o, get body() { throw Error("bad body"); } })],
+    ["metadata getter", o => ({ ...o, get customMetadata() { throw Error("bad metadata"); } })],
+    ["generation getter", o => ({ ...o, customMetadata: { ...o.customMetadata,
+      get generation() { throw Error("bad generation"); } } })],
+    ["size getter", o => ({ ...o, get size() { throw Error("bad size"); } })],
+    ["MIME getter", o => ({ ...o, httpMetadata: { get contentType() { throw Error("bad MIME"); } } })],
+  ];
+  try {
+    for (const generation of [GENERATION, "previous"]) for (const method of ["GET", "HEAD"]) {
+      for (const [label, mutate] of cases) {
+        resetRebuildMemory();
+        const sends = [];
+        let gets = 0;
+        const object = mutate(makeObject(generation));
+        const result = await loadR2PrebuiltHtml({ get: async key => {
+          gets++;
+          assert.equal(key, decision.key + "/index.html");
+          return object;
+        } }, decision, method, { send: async message => sends.push(message) }, 1000);
+        assert.equal(result.action, "unavailable", label);
+        assert.equal(result.reason, "corrupt_data", label);
+        await result.rebuild;
+        assert.equal(gets, 1);
+        assert.deepEqual(sends.map(m => m.reason), ["corrupt_data"]);
+      }
+      resetRebuildMemory();
+      const body = new ReadableStream();
+      const reader = body.getReader();
+      const lockedSends = [];
+      try {
+        const result = await loadR2PrebuiltHtml({ get: async () => ({ ...makeObject(generation), body }) },
+          decision, method, { send: async m => lockedSends.push(m) }, 1000);
+        assert.equal(result.action, "unavailable");
+        assert.equal(result.reason, "corrupt_data");
+        await result.rebuild;
+        assert.deepEqual(lockedSends.map(m => m.reason), ["corrupt_data"]);
+      } finally {
+        reader.releaseLock();
+        await body.cancel();
+      }
+
+      // A valid stream remains streaming; HEAD releases it without waiting.
+      // Read an adapter's body property once, then use the captured value.
+      resetRebuildMemory();
+      const sends = [];
+      let gets = 0, cancels = 0, bodyReads = 0;
+      const stream = new ReadableStream({
+        start(c) { c.enqueue(new TextEncoder().encode("<html>r2</html>")); c.close(); },
+        cancel() { cancels++; },
+      });
+      stream.cancel = () => { cancels++; throw Error("cleanup failure"); };
+      const valid = await loadR2PrebuiltHtml({ get: async () => {
+        gets++;
+        return { ...makeObject(generation), get body() { bodyReads++; return bodyReads === 1 ? stream : "wrong"; } };
+      } }, decision, method, { send: async m => sends.push(m) }, 1000);
+      assert.equal(valid.action, "serve");
+      assert.equal(valid.response.status, 200);
+      assert.equal(gets, 1);
+      assert.equal(bodyReads, 1);
+      assert.equal(await valid.response.text(), method === "HEAD" ? "" : "<html>r2</html>");
+      assert.equal(cancels, method === "HEAD" ? 1 : 0);
+      await valid.rebuild;
+      assert.deepEqual(sends.map(m => m.reason), generation === GENERATION ? [] : ["stale_generation"]);
+    }
+    for (const [get, reason] of [[async () => null, "html_missing"],
+      [async () => { throw Error("get failed"); }, "r2_read_failed"]]) {
+      resetRebuildMemory();
+      assert.equal((await loadR2PrebuiltHtml({ get }, decision, "GET")).reason, reason);
+    }
+    const body = new Response("x").body;
+    const reader = body.getReader();
+    await reader.read();
+    reader.releaseLock();
+    const disturbed = await loadR2PrebuiltHtml({ get: async () => ({ ...makeObject(GENERATION), body }) },
+      decision, "GET");
+    assert.equal(disturbed.reason, "corrupt_data");
+  } finally {
+    resetRebuildMemory();
+  }
+});
+
+test("MIG-0411: malformed R2 receipts become private no-store gateway 503s", async () => {
+  for (const method of ["GET", "HEAD"]) {
+    for (const patch of [{ body: "<html>fake</html>" }, { size: 1.5 },
+      { httpMetadata: { contentType: ["text/html"] } }]) {
+      const { env, calls } = createEnv({ queue: true, r2: async () => ({
+        body: new Response("<html>r2</html>").body, size: 15,
+        httpMetadata: { contentType: "text/html" }, customMetadata: EVENT_META, ...patch,
+      }) });
+      const result = await get("/event/spring-fest-2026", env, { method });
+      assert.equal(result.status, 503);
+      assert.equal(result.headers.get("cache-control"), "no-store, private");
+      assert.deepEqual(calls.r2, ["event/spring-fest-2026/index.html"]);
+      assert.deepEqual(calls.rebuild.map(m => m.reason), ["corrupt_data"]);
+      if (method === "HEAD") assert.equal(await result.text(), "");
+    }
   }
   resetRebuildMemory();
 });

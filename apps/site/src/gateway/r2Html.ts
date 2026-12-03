@@ -109,14 +109,15 @@ export async function loadR2PrebuiltHtml(
     return fail("r2_read_failed");
   }
   // The route data says the page is public, so a missing page is a build gap, not a 404.
-  if (!object) return fail("html_missing");
+  if (object === null) return fail("html_missing");
+  let body: ReadableStream | undefined;
   // R2 GET may already have opened a body stream. Never leave it unread when
   // identity/size/MIME validation rejects the object (or a 503 is returned).
   // Start cancellation immediately, but do not put the response or rebuild
   // notification behind an arbitrarily slow provider cleanup promise.
   const cancelUnusedBody = (): void => {
     try {
-      void Promise.resolve(object.body?.cancel?.()).catch(() => undefined);
+      void Promise.resolve(body?.cancel?.()).catch(() => undefined);
     } catch {
       // Synchronous adapter errors and asynchronous rejections are best effort.
     }
@@ -126,30 +127,29 @@ export async function loadR2PrebuiltHtml(
     return fail("corrupt_data");
   };
   // Identity, not generation: the object must be this entity's page at this route key.
-  // Unpublish and slug changes are fenced earlier (KV deny:, consumer delete, another route key),
-  // and the route generation moves with almost every data build, so it is diagnostic only.
-  const meta = object.customMetadata;
-  if (
-    !meta ||
-    meta.kind !== decision.kind ||
-    meta.key !== decision.key ||
-    typeof meta.id !== "string" ||
-    meta.id !== canonicalEntityId(decision.kind, decision.id)
-  ) {
-    return rejectCorruptObject();
-  }
-  const contentType = object.httpMetadata?.contentType ?? "";
-  if (!object.body || !Number.isFinite(object.size) || (object.size ?? 0) <= 0 ||
-      !/^text\/html(?:\s*;|$)/i.test(contentType)) {
-    return rejectCorruptObject();
-  }
-  // Construct the response before admitting a stale-generation rebuild.
-  // Invalid header values or an unusable GET stream can throw synchronously;
-  // these are corrupt artifacts, not an uncaught gateway error. The corrupt
-  // rebuild must not be suppressed by a previously admitted stale marker.
+  // Unpublish and slug changes are fenced earlier; generation remains diagnostic.
   let response: Response;
+  let stale: boolean;
   try {
-    response = new Response(method === "HEAD" ? null : object.body, {
+    body = object?.body;
+    const meta = object?.customMetadata;
+    if (!meta || meta.kind !== decision.kind || meta.key !== decision.key ||
+        typeof meta.id !== "string" || meta.id !== canonicalEntityId(decision.kind, decision.id)) {
+      return rejectCorruptObject();
+    }
+    const contentType = object?.httpMetadata?.contentType;
+    const size = object?.size;
+    // BodyInit also accepts strings, buffers and other coercible values. R2
+    // GET must instead supply an actual unlocked stream, even for HEAD.
+    if (!(body instanceof ReadableStream) || body.locked ||
+        typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0 ||
+        typeof contentType !== "string" || !/^text\/html(?:\s*;|$)/i.test(contentType)) {
+      return rejectCorruptObject();
+    }
+    stale = meta.generation !== decision.generation;
+    // Invalid header values or an unusable GET stream can throw. Reject
+    // before admitting a stale marker; never buffer/read the HTML here.
+    response = new Response(method === "HEAD" ? null : body, {
       status: 200,
       headers: {
         "Content-Type": contentType,
@@ -160,7 +160,7 @@ export async function loadR2PrebuiltHtml(
     return rejectCorruptObject();
   }
   // An older generation is still this page: serve it and ask for one (deduplicated) rebuild.
-  const rebuild = meta.generation !== decision.generation
+  const rebuild = stale
     ? requestRebuild(queue, decision, "stale_generation", now)
     : undefined;
   // HEAD sends no body; release the R2 stream instead of leaving it open.
