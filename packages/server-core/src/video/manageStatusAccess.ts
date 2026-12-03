@@ -6,7 +6,7 @@
  * to activate an HTTP mutation route: full S3/D1 budget and moderation/audit/
  * R2 fencing remain STOP gates.
  */
-import { and, eq, inArray, sql, type SQLWrapper } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, sql, type SQLWrapper } from "drizzle-orm";
 import { eventStaff, events, notificationOutbox, sessions, systemSettings, users, videoEvents, videos, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
 import { expandPermissionAliases, staffRowHasPermissionKey } from "@flamenode/domain/auth/permissions/resolver";
 import { WRITE_FEATURE_KEYS, type WriteFeatureKey } from "@flamenode/domain/admin";
@@ -96,6 +96,57 @@ function boundedVideoRebuildEventIdsJson(videoId: string) {
       <= ${MAX_MANAGE_STATUS_EVENTS_JSON_LENGTH} THEN value END
     FROM encoded
   )`;
+}
+
+const VIDEO_STATUS_SNAPSHOT_COLUMNS = Object.keys(getTableColumns(videos));
+const INVALID_STATUS_SNAPSHOT = "manage_status_video_snapshot_invalid";
+const INVALID_REBUILD_SNAPSHOT = "manage_status_rebuild_event_snapshot_invalid";
+
+function statusReceiptField(receipt: unknown, key: string, error = INVALID_STATUS_SNAPSHOT): unknown {
+  try {
+    if (typeof receipt !== "object" || receipt === null) throw new Error(error);
+    const property = Object.getOwnPropertyDescriptor(receipt, key);
+    if (!property || !Object.hasOwn(property, "value")) throw new Error(error);
+    return property.value;
+  } catch {
+    throw new Error(error);
+  }
+}
+
+/** Capture the exact full-row CAS input from the bounded SELECT. A missing
+ * column, wrong target identity or malformed adapter receipt is not an
+ * authorized snapshot or a genuine empty result. Never evaluate getters. */
+function captureVideoStatusReceipt(
+  rows: unknown,
+  videoId: string,
+  status?: "public" | "voided",
+): { video: typeof videos.$inferSelect; rebuildEventIdsJson: string | null;
+     recipientEnabled: number; activeDedupe: number } | null {
+  if (!Array.isArray(rows)) throw new Error(INVALID_STATUS_SNAPSHOT);
+  const length = statusReceiptField(rows, "length");
+  if (length === 0) return null;
+  if (length !== 1) throw new Error(INVALID_STATUS_SNAPSHOT);
+  const row = statusReceiptField(rows, "0");
+  if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error(INVALID_STATUS_SNAPSHOT);
+  const original = statusReceiptField(row, "video");
+  if (!original || typeof original !== "object" || Array.isArray(original)) throw new Error(INVALID_STATUS_SNAPSHOT);
+  const entries = VIDEO_STATUS_SNAPSHOT_COLUMNS.map(key => {
+    const value = statusReceiptField(original, key);
+    if (value !== null && typeof value !== "string" &&
+        !(typeof value === "number" && Number.isFinite(value))) {
+      throw new Error(INVALID_STATUS_SNAPSHOT);
+    }
+    return [key, value] as const;
+  });
+  const video = Object.freeze(Object.fromEntries(entries)) as unknown as typeof videos.$inferSelect;
+  if (video.id !== videoId) throw new Error(INVALID_STATUS_SNAPSHOT);
+  const raw = statusReceiptField(row, "rebuildEventIdsJson", INVALID_REBUILD_SNAPSHOT);
+  if (raw !== null && typeof raw !== "string") throw new Error(INVALID_REBUILD_SNAPSHOT);
+  const recipientEnabled = status ? statusReceiptField(row, "recipientEnabled") : 0;
+  const activeDedupe = status ? statusReceiptField(row, "activeDedupe") : 0;
+  if ((recipientEnabled !== 0 && recipientEnabled !== 1) ||
+      (activeDedupe !== 0 && activeDedupe !== 1)) throw new Error(INVALID_STATUS_SNAPSHOT);
+  return { video, rebuildEventIdsJson: raw, recipientEnabled, activeDedupe };
 }
 
 function finishVideoStatusSnapshot(
@@ -467,8 +518,7 @@ export async function loadManageVideoStatusSnapshot(
   // The +1 row is essential: rejecting overflow must never silently discard
   // affected rebuild events. No Queue, R2, audit or mutation is performed.
   const rebuildEventIdsJson = boundedVideoRebuildEventIdsJson(videoId);
-  const target = (
-    await db
+  const receipt = await db
       .select({ video: videos, rebuildEventIdsJson,
         ...notificationReadProjection(notificationStatus, videoId) })
       .from(videoEvents)
@@ -480,8 +530,8 @@ export async function loadManageVideoStatusSnapshot(
           eq(videoEvents.video_id, videoId),
         )!,
       )
-      .limit(1)
-  )[0];
+      .limit(1);
+  const target = captureVideoStatusReceipt(receipt, videoId, notificationStatus);
   if (!target) {
     return { ok: false, message: "このイベントに紐づく作品ではありません。" };
   }
@@ -506,8 +556,7 @@ export async function loadAdminVideoStatusSnapshot(
   if (user.role !== "admin") {
     return { ok: false, message: "管理者権限が必要です。" };
   }
-  const target = (
-    await db
+  const receipt = await db
       .select({
         video: videos,
         rebuildEventIdsJson: boundedVideoRebuildEventIdsJson(videoId),
@@ -515,8 +564,8 @@ export async function loadAdminVideoStatusSnapshot(
       })
       .from(videos)
       .where(eq(videos.id, videoId))
-      .limit(1)
-  )[0];
+      .limit(1);
+  const target = captureVideoStatusReceipt(receipt, videoId, notificationStatus);
   if (!target) {
     return { ok: false, message: "対象作品が見つかりません。" };
   }

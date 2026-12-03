@@ -2755,3 +2755,95 @@ test("MIG-0603 SA-043/044 preflight rejects input drift while its exact lookup i
     }
   } finally { sqlite.close(); }
 });
+
+test("MIG-0603 U02a: authorized status snapshot requires exact full own-data CAS receipt", async () => {
+  const sqlite = createSqlite();
+  try {
+    seed(sqlite);
+    const db = drizzle(createVideoStatusD1(sqlite), { schema });
+    const [video] = await db.select().from(schema.videos).where(sql`id = 'v1'`).limit(1);
+    const pristine = { ...video };
+    const baseline = { video, rebuildEventIdsJson: '["evA"]', recipientEnabled: 1, activeDedupe: 0 };
+    const admin = { id: "u_admin", role: "admin" };
+    const manager = { id: "u_mgr", role: "user" };
+    let reads = 0, getters = 0, writes = 0;
+    const fakeDb = (rows, manage) => {
+      let call = 0;
+      const builder = { from: () => builder, innerJoin: () => builder, where: () => builder,
+        limit: async () => {
+          reads++;
+          return manage && call++ === 0
+            ? [{ permission_preset: "manager", oversized_custom: 0, custom_status_allowed: 0 }]
+            : rows;
+        } };
+      return { select: () => builder, update() { writes++; throw Error("unexpected write"); },
+        run() { writes++; throw Error("unexpected write"); },
+        batch() { writes++; throw Error("unexpected batch"); } };
+    };
+    const accessor = (object, key) => Object.defineProperty({ ...object }, key, {
+      enumerable: true, get() { getters++; return object[key]; },
+    });
+    const inherited = (object, key) => {
+      const result = Object.create({ [key]: object[key] });
+      for (const [field, value] of Object.entries(object)) if (field !== key) result[field] = value;
+      return result;
+    };
+    const faultRows = [null, undefined, {}, { length: 1, 0: baseline }, Array(1),
+      [null], [[]], [baseline, baseline], Object.defineProperty([], "0", {
+        enumerable: true, get() { getters++; return baseline; },
+      }), new Proxy([baseline], {
+        getOwnPropertyDescriptor(target, key) {
+          if (key === "length") throw Error("PRIVATE_PROVIDER_RECEIPT");
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      }),
+      [{ ...baseline, video: { ...video, id: "v2" } }],
+      [{ ...baseline, recipientEnabled: 2 }], [{ ...baseline, activeDedupe: "1" }],
+      [accessor(baseline, "video")], [inherited(baseline, "video")],
+      [accessor(baseline, "recipientEnabled")], [accessor(baseline, "activeDedupe")]];
+    for (const key of Object.keys(video)) {
+      const missing = { ...video }; delete missing[key];
+      faultRows.push([{ ...baseline, video: missing }],
+        [{ ...baseline, video: accessor(video, key) }],
+        [{ ...baseline, video: inherited(video, key) }],
+        [{ ...baseline, video: { ...video, [key]: { invalid: true } } }]);
+    }
+    for (const manage of [false, true]) {
+      const load = (rows, status = "public") => manage
+        ? loadManageVideoStatusSnapshot(fakeDb(rows, true), manager, "evA", "v1", status)
+        : loadAdminVideoStatusSnapshot(fakeDb(rows, false), admin, "v1", status);
+      const count = manage ? 2 : 1;
+      const start = reads;
+      const absent = await load([]);
+      assert.equal(absent.ok, false);
+      assert.equal(reads - start, count);
+      for (const rows of faultRows) {
+        const start = reads;
+        await assert.rejects(load(rows), /manage_status_video_snapshot_invalid/);
+        assert.equal(reads - start, count);
+      }
+      for (const row of [accessor(baseline, "rebuildEventIdsJson"),
+        inherited(baseline, "rebuildEventIdsJson"), { ...baseline, rebuildEventIdsJson: null }]) {
+        await assert.rejects(load([row]), /manage_status_rebuild_event_snapshot_invalid/);
+      }
+      const mutable = { ...pristine };
+      const admitted = await load([{ ...baseline, video: mutable }]);
+      assert.equal(admitted.ok, true);
+      assert.deepEqual(admitted.video, pristine);
+      assert.deepEqual(admitted.notification, { recipientEnabled: true, activeDedupe: false });
+      assert.deepEqual(admitted.rebuildEventIds, ["evA"]);
+      assert.notStrictEqual(admitted.video, mutable);
+      mutable.title = "late mutation";
+      mutable.updated_at = 200;
+      assert.deepEqual(admitted.video, pristine);
+      assert.equal(Object.isFrozen(admitted.video), true);
+      const quiet = manage
+        ? await loadManageVideoStatusSnapshot(fakeDb([baseline], true), manager, "evA", "v1")
+        : await loadAdminVideoStatusSnapshot(fakeDb([baseline], false), admin, "v1");
+      assert.equal(quiet.ok, true);
+      assert.equal("notification" in quiet, false);
+    }
+    assert.equal(getters, 0);
+    assert.equal(writes, 0);
+  } finally { sqlite.close(); }
+});
