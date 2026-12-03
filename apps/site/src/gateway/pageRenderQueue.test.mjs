@@ -590,3 +590,76 @@ test("MIG-0411: invalid tracker/CAS receipts retry, and the admitted version is 
   assert.deepEqual(duplicate.callbacks,["ack"]);
   assert.deepEqual(duplicate.counts,{reads:1,writes:0,kv:0,lookups:0,deletes:0});
 });
+
+test("MIG-0411: malformed visibility receipts retry without deleting HTML or closing the tracker", async () => {
+  const retry = [{ action: "retry", reason: "processing_failed" }];
+  const run = async (kind, id, row, marker, source) => {
+    const key = kind === "video" ? id : kind + "/" + id;
+    const counts = { reads: 0, writes: 0, kv: 0, deletes: 0 };
+    const callbacks = [];
+    const body = source === "doorbell" ? doorbell(kind, id) :
+      { type: "rebuild-page", kind, id, key, generation: GENERATION, reason: "html_missing" };
+    const env = {
+      DB: { prepare(sql) {
+        const stmt = {
+          bind() { return stmt; },
+          async first() { counts.reads++; return sql.includes("public_page_renders") ?
+            { request_version: 2, rendered_version: 1 } : row; },
+          async run() { counts.writes++; return { meta: { changes: 1 } }; },
+        };
+        return stmt;
+      } },
+      VISIBILITY_KV: { async get() { counts.kv++; return marker; } },
+      R2_STORAGE: { async delete(actualKey) { assert.equal(actualKey, r2HtmlKey(key)); counts.deletes++; } },
+    };
+    const outcomes = await handlePageRenderQueue({ messages: [{
+      body, ack() { callbacks.push("ack"); }, retry() { callbacks.push("retry"); },
+    }] }, env, async () => ({
+      generation: GENERATION,
+      resolution: { type: "canonical", kind, id, canonicalPath: "/" + key },
+    }));
+    return { outcomes, callbacks, counts };
+  };
+
+  for (const [kind, id, rowId, statusField, publicStatus] of [
+    ["video", "vid-example", "vid-example", "visibility_status", "public"],
+    ["event", "ev-example", "ev-example", "visibility_status", "public"],
+    ["user", "mixed_case", "Mixed_Case", "approval_status", "approved"],
+  ]) {
+    const good = { id: rowId, [statusField]: publicStatus };
+    for (const source of ["doorbell", "gateway"]) {
+      for (const marker of [undefined, false, 0, {}, [], new Uint8Array([1])]) {
+        const x = await run(kind, id, good, marker, source);
+        assert.deepEqual(x.outcomes, retry);
+        assert.deepEqual(x.callbacks, ["retry"]);
+        assert.deepEqual(x.counts, { reads: 1, writes: 0, kv: 1, deletes: 0 });
+      }
+      for (const row of [undefined, false, 0, [], {}, { [statusField]: publicStatus },
+        { id: "other", [statusField]: publicStatus }, { id: "other", [statusField]: "private" },
+        { id: rowId }, { id: rowId, [statusField]: undefined }, { id: rowId, [statusField]: 1 },
+        { id: rowId, [statusField]: false }, { id: rowId, [statusField]: {} },
+        { id: kind === "user" ? "@"+rowId : rowId.toUpperCase(), [statusField]: publicStatus }]) {
+        const x = await run(kind, id, row, null, source);
+        assert.deepEqual(x.outcomes, retry);
+        assert.deepEqual(x.callbacks, ["retry"]);
+        assert.deepEqual(x.counts, { reads: 2, writes: 0, kv: 1, deletes: 0 });
+      }
+      const goodResult = await run(kind, id, good, null, source);
+      assert.equal(goodResult.outcomes[0].action, "excluded_kind");
+      assert.deepEqual(goodResult.callbacks, ["ack"]);
+      assert.deepEqual(goodResult.counts, { reads: 2, writes: 1, kv: 1, deletes: 0 });
+      for (const row of [null, { id: rowId, [statusField]: null }, { id: rowId, [statusField]: "private" }]) {
+        const x = await run(kind, id, row, null, source);
+        assert.equal(x.outcomes[0].reason, "not_public");
+        assert.deepEqual(x.callbacks, ["ack"]);
+        assert.deepEqual(x.counts, { reads: 2, writes: 1, kv: 1, deletes: 1 });
+      }
+      for (const marker of ["", "1"]) {
+        const x = await run(kind, id, good, marker, source);
+        assert.equal(x.outcomes[0].reason, "revoked");
+        assert.deepEqual(x.callbacks, ["ack"]);
+        assert.deepEqual(x.counts, { reads: 1, writes: 1, kv: 1, deletes: 1 });
+      }
+    }
+  }
+});

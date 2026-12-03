@@ -157,6 +157,27 @@ function isPublicRow(kind: PageRenderEntityKind, row: Record<string, unknown> | 
   }
 }
 
+// Only an actual null D1 receipt means no entity. Do not delete HTML or
+// close a tracker using a malformed or unrelated row. Preserve CURRENT's
+// visibility semantics for all string values (and legacy null values).
+function checkedEntityRow(
+  kind: PageRenderEntityKind,
+  entityId: string,
+  row: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (row === null) return null;
+  if (!row || typeof row !== "object" || Array.isArray(row) || typeof row.id !== "string") {
+    throw new Error("page render: invalid entity receipt");
+  }
+  // The user SELECT matches lower(id), not the route's broader @/trim normalization.
+  const rowId = kind === "user" ? row.id.toLowerCase() : row.id;
+  const status = kind === "user" ? row.approval_status : row.visibility_status;
+  if (rowId !== entityId || (status !== null && typeof status !== "string")) {
+    throw new Error("page render: invalid entity receipt");
+  }
+  return row;
+}
+
 // D1 returns null for no row. An invalid or imprecise version receipt is
 // neither a duplicate nor proof of a missing tracker. Capture the CAS version
 // before any route/KV/R2 await; never coerce strings or retain a mutable row.
@@ -272,9 +293,14 @@ export async function processPageRender(
     // A valid absent or redirect entry is not served as HTML at this key.
     return remove("not_routed");
   }
-  if ((await kv.get(revocationKey(kind, entityId))) !== null) return remove("revoked");
+  const revocation = await kv.get(revocationKey(kind, entityId));
+  if (revocation !== null && typeof revocation !== "string") {
+    throw new Error("page render: invalid revocation receipt");
+  }
+  if (revocation !== null) return remove("revoked");
 
-  const row = await db.prepare(ENTITY_SQL[kind]).bind(entityId).first<Record<string, unknown>>();
+  const row = checkedEntityRow(kind, entityId,
+    await db.prepare(ENTITY_SQL[kind]).bind(entityId).first<Record<string, unknown>>());
   if (!isPublicRow(kind, row)) return remove("not_public");
   // D-11: the build owns every Island HTML document; this consumer never PUTs.
   return finish({ action: "excluded_kind", kind, id: entityId });
