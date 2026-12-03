@@ -670,6 +670,9 @@ test("MIG-0731 U02b: writes preserve exact Hono routes, JSON keys and fail-close
   assert.deepEqual(await denial.setRole("u1", "admin"), { status: "anonymous" });
   const malformed = createAdminUserEditMutations(async () => response(200, { ok: "yes" }));
   assert.deepEqual(await malformed.setRole("u1", "admin"), { status: "unverified" });
+  const schemaInvalidSuccess = createAdminUserEditMutations(async () =>
+    response(200, { ok: true, message: 123 }));
+  assert.deepEqual(await schemaInvalidSuccess.setRole("u1", "admin"), { status: "unverified" });
 });
 
 test("MIG-0731 U04: CURRENT detail navigation preserves encoded video and audit record links", () => {
@@ -1705,7 +1708,7 @@ test("MIG-0731 U02b: uncertain user mutation receipt is sticky and cannot be res
   const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "IS_REACT_ACT_ENVIRONMENT", "fetch"];
   const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
   let calls = 0, saved = 0;
-  const fakeFetch = async () => { calls++; return response(503, { ok: false, message: "private provider detail" }); };
+  const fakeFetch = async () => { calls++; return response(200, { ok: true, message: 123 }); };
   for (const name of names) Object.defineProperty(globalThis, name, {
     configurable: true, writable: true,
     value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "fetch" ? fakeFetch : dom.window[name],
@@ -1746,7 +1749,7 @@ test("MIG-0731 U04: uncertain permission save remains locked until page reload",
   const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "IS_REACT_ACT_ENVIRONMENT", "fetch"];
   const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
   let calls = 0, saved = 0;
-  const fakeFetch = async () => { calls++; return response(503, { ok: false, message: "private provider detail" }); };
+  const fakeFetch = async () => { calls++; return response(200, { ok: true, settings: { default_editable_fields: 7, upcoming_editable_fields: "chapters" } }); };
   for (const name of names) Object.defineProperty(globalThis, name, {
     configurable: true, writable: true,
     value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "fetch" ? fakeFetch : dom.window[name],

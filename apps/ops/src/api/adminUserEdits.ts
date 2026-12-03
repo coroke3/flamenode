@@ -72,7 +72,9 @@ export function createAdminUserEditMutations(fetchFn: OpsFetch = (path, init) =>
     const result = await sendAdminGuardedWrite<AdminOpsResult>(fetchFn, "POST", path, body);
     if (result.status !== "ok") return result;
     const parsed = AdminOpsResultSchema.safeParse(result.data);
-    return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
+    if (parsed.success) return { status: "ok", data: parsed.data };
+    // A 200 {ok:true} with a contract-invalid receipt may follow a committed write.
+    return result.data.ok ? { status: "unverified" } : { status: "unavailable" };
   };
   const targetPath = (prefix: string, id: string, action: string): string | null => {
     const encoded = encodeAdminWriteId(id);

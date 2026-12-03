@@ -76,7 +76,9 @@ export function createAdminModerationApi(fetchFn: OpsFetch = (path, init) => fet
       const result = await sendAdminGuardedWrite<AdminOpsResult>(fetchFn, "POST", path, body);
       if (result.status !== "ok") return result;
       const parsed = AdminOpsResultSchema.safeParse(result.data);
-      return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
+      if (parsed.success) return { status: "ok", data: parsed.data };
+      // A 200 {ok:true} with a contract-invalid receipt may follow a committed write.
+      return result.data.ok ? { status: "unverified" } : { status: "unavailable" };
     },
   };
 }

@@ -346,6 +346,11 @@ test("MIG-0731 U03 form: correct SA-044 path, body, no-store and safe failure ha
   assert.deepEqual(await invalid.resolveCase("c1", {
     status: "resolved", video_status: "", private_note: "",
   }), { status: "unverified" });
+  const schemaInvalidSuccess = createAdminModerationApi(async () =>
+    resp(200, { ok: true, message: 123 }));
+  assert.deepEqual(await schemaInvalidSuccess.resolveCase("c1", {
+    status: "resolved", video_status: "", private_note: "",
+  }), { status: "unverified" });
   const anonymous = createAdminModerationApi(async () => resp(401, { ok: false }));
   assert.deepEqual(await anonymous.resolveCase("c1", {
     status: "resolved", video_status: "", private_note: "",

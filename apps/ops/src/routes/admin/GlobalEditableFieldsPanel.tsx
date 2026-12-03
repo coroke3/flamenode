@@ -100,6 +100,13 @@ export function GlobalEditableFieldsPanel({
         setError("保存結果を確認できません。再送信せず、ページを再読み込みして現在の設定を確認してください。");
         return;
       }
+      if (result.status === "ok" && result.data.ok && !isValidPermissionSaveResponse(result.data)) {
+        // The server may have committed even though its success receipt violates the contract.
+        unverifiedRef.current = true;
+        setUnverified(true);
+        setError("保存結果を確認できません。再送信せず、ページを再読み込みして現在の設定を確認してください。");
+        return;
+      }
       if (result.status !== "ok" || !isValidPermissionSaveResponse(result.data)) {
         setError("通信に失敗しました。再度お試しください。");
         return;
