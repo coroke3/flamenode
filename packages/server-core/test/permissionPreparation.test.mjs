@@ -110,3 +110,27 @@ test("SA-084 shared preflight denies 101 intents before alias D1 lookup", async 
   });
   assert.deepEqual(result, { kind: "error", message: "権限指定が多すぎます。" });
 });
+
+test("SA-084 Hono fused grant preparation saves one D1 statement without changing the stable plan", async () => {
+  for (const intents of [
+    [{x_user_id:"alice",display_name:"Alice",intent:"on"}],
+    [{x_user_id:"alice",display_name:"Alice",intent:"on"},{x_user_id:"bob",display_name:"Bob",intent:"off"}],
+    [{x_user_id:"bob",display_name:"Bob",intent:"off"}],
+    [{x_user_id:"newuser",display_name:"New",intent:"on"}],
+  ]) {
+    const f=fixture();
+    try {
+      f.sqlite.exec("INSERT INTO x_users VALUES ('alice','approved'),('bob','approved')");
+      f.sqlite.exec("INSERT INTO video_members VALUES ('m1','v1','alice','Alice',NULL,NULL,0,0,1,NULL,NULL,NULL),('m2','v1','bob','Bob',NULL,NULL,0,1,0,NULL,NULL,NULL)");
+      const input={...args,intents};
+      const legacy=await preparePermissionWrite(f.db,input);
+      const legacyReads=f.queries.length;
+      f.queries.length=0;
+      const fused=await preparePermissionWrite(f.db,{...input,fuseGrantProfiles:true});
+      assert.deepEqual(fused,legacy);
+      assert.equal(f.queries.length,legacyReads-(intents.some(i=>i.intent==="on")?1:0));
+      assert.ok(f.queries.every(q=>/^\s*(?:select|with)\b/i.test(q)));
+      assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM video_members").get().n,2);
+    } finally {f.sqlite.close();}
+  }
+});

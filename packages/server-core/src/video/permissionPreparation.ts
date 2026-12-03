@@ -22,6 +22,8 @@ export async function preparePermissionWrite(
     notify: boolean;
     now: number;
     makeMemberId: () => string;
+    /** Hono candidate only; CURRENT retains its existing separate reads. */
+    fuseGrantProfiles?: boolean;
   },
 ) {
   // Enforce the request cap before alias canonicalization can read D1.
@@ -41,12 +43,17 @@ export async function preparePermissionWrite(
     };
   }
 
-  const membersRead = await loadPermissionMembersRead(db, input.videoId, xids);
+  const grantXids = xids.filter((xid) => intents.get(xid)?.intent === "on");
+  const membersRead = input.fuseGrantProfiles
+    ? await loadPermissionMembersRead(db, input.videoId, xids, grantXids)
+    : await loadPermissionMembersRead(db, input.videoId, xids);
   if (!membersRead.ok) return { kind: "error" as const, message: membersRead.message };
   const { existingRows, rowsByXid, currentHiddenEditorCount } = membersRead;
 
-  const grantXids = xids.filter((xid) => intents.get(xid)?.intent === "on");
-  const existingProfiles = await loadPermissionGrantProfiles(db, grantXids);
+  const existingProfiles = input.fuseGrantProfiles
+    ? membersRead.grantProfiles
+    : await loadPermissionGrantProfiles(db, grantXids);
+  if (!existingProfiles) throw new Error("permission_members_read_invalid_receipt");
   const rejectedProfileIds = existingProfiles
     .filter((row) => row.approval_status === "rejected")
     .map((row) => normalizeXId(row.id));

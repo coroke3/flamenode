@@ -198,6 +198,7 @@ async function executePermissionWrite(
       notify: input.notify,
       now: Math.floor(Date.now() / 1000),
       makeMemberId: () => generateId("vm"),
+      fuseGrantProfiles: true,
     });
     if (preparation.kind === "error") return failure(c, 400, preparation.message);
     if (preparation.kind === "terminal") {

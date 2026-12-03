@@ -8,7 +8,10 @@ import type { ServerCoreDb } from "../db.ts";
 type MemberRow = typeof videoMembers.$inferSelect;
 type MemberReadReceipt =
   | (MemberRow & { row_kind: 0; hidden_count: null })
-  | { row_kind: 1; hidden_count: number | null };
+  | { row_kind: 1; hidden_count: number | null }
+  | { row_kind: 2; id: string; name: string | null; hidden_count: null };
+
+type GrantProfile = { id: string; approval_status: string | null };
 
 export type PermissionMembersRead =
   | { ok: false; message: string }
@@ -17,6 +20,8 @@ export type PermissionMembersRead =
       existingRows: MemberRow[];
       rowsByXid: Map<string, MemberRow[]>;
       currentHiddenEditorCount: number;
+      /** Present only when the Hono caller requests the fused profile read. */
+      grantProfiles?: GrantProfile[];
     };
 
 /**
@@ -28,9 +33,29 @@ export async function loadPermissionMembersRead(
   db: ServerCoreDb,
   videoId: string,
   xids: readonly string[],
+  grantXids?: readonly string[],
 ): Promise<PermissionMembersRead> {
   const xidsPayload = JSON.stringify(xids);
   const existingRowLimit = MAX_VIDEO_MEMBERS + MAX_VIDEO_HIDDEN_EDITORS + 1;
+  // Hono can acquire the grant-profile snapshot in the same D1 statement.
+  // Preserve the legacy member-only query, empty-grant path and bounded
+  // case-folded selection. LIMIT 0 avoids profile evaluation on overflow.
+  const grantProfileLimit = grantXids?.length ? grantXids.length + 1 : 0;
+  const grantXidsPayload = JSON.stringify(grantXids ?? []);
+  // Tagged UNION reuses id/name for profile ID/status, not member snapshots.
+  const profileProjection = grantProfileLimit === 0 ? sql`` : sql`
+    UNION ALL
+    SELECT 2, id, NULL, NULL, approval_status, NULL, NULL,
+           NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    FROM (
+      SELECT id, approval_status FROM x_users
+      WHERE lower(id) IN (
+        SELECT lower(CAST(value AS TEXT)) FROM json_each(${grantXidsPayload})
+      )
+      LIMIT CASE WHEN (SELECT COUNT(*) FROM selected) >= ${existingRowLimit}
+                 THEN 0 ELSE ${grantProfileLimit} END
+    )
+  `;
   // One D1 read, one SQLite snapshot. Return raw selected columns (not
   // JSON-encoded member TEXT) plus exactly one count receipt even when no
   // member matches. Materialize at most 201 selected rows once; the overflow
@@ -55,12 +80,15 @@ export async function loadPermissionMembersRead(
                 ELSE (SELECT COUNT(*) FROM video_members
                       WHERE video_id = ${videoId} AND is_public_member = 0)
            END
+  ${profileProjection}
   `);
   const existingRows: MemberRow[] = [];
   const selectedIds = new Set<string>();
+  const grantProfiles: GrantProfile[] = [];
+  const profileIds = new Set<string>();
   let selectedHiddenEditorCount = 0;
   let currentHiddenEditorCount: number | null | undefined;
-  if (!Array.isArray(receipts) || receipts.length > existingRowLimit + 1) {
+  if (!Array.isArray(receipts) || receipts.length > existingRowLimit + 1 + grantProfileLimit) {
     throw new Error("permission_members_read_invalid_receipt");
   }
   for (const receipt of receipts) {
@@ -74,6 +102,14 @@ export async function loadPermissionMembersRead(
         throw new Error("permission_members_read_invalid_receipt");
       }
       currentHiddenEditorCount = receipt.hidden_count;
+    } else if (receipt.row_kind === 2 && receipt.hidden_count === null) {
+      if (grantProfiles.length >= grantProfileLimit ||
+          typeof receipt.id !== "string" || profileIds.has(receipt.id) ||
+          (receipt.name !== null && typeof receipt.name !== "string")) {
+        throw new Error("permission_members_read_invalid_receipt");
+      }
+      profileIds.add(receipt.id);
+      grantProfiles.push({ id: receipt.id, approval_status: receipt.name });
     } else if (receipt.row_kind === 0 && receipt.hidden_count === null) {
       const { row_kind: _, hidden_count: __, ...row } = receipt;
       // Raw D1 receipts must obey the projection's scope, PK uniqueness and
@@ -99,6 +135,7 @@ export async function loadPermissionMembersRead(
   }
   if (existingRows.length > existingRowLimit || currentHiddenEditorCount === undefined ||
       (currentHiddenEditorCount === null) !== (existingRows.length === existingRowLimit) ||
+      (currentHiddenEditorCount === null && grantProfiles.length !== 0) ||
       (currentHiddenEditorCount !== null && currentHiddenEditorCount < selectedHiddenEditorCount)) {
     throw new Error("permission_members_read_invalid_receipt");
   }
@@ -126,5 +163,8 @@ export async function loadPermissionMembersRead(
     );
   }
 
-  return { ok: true, existingRows, rowsByXid, currentHiddenEditorCount };
+  return {
+    ok: true, existingRows, rowsByXid, currentHiddenEditorCount,
+    ...(grantXids === undefined ? {} : { grantProfiles }),
+  };
 }

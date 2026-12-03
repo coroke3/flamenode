@@ -13,7 +13,8 @@ const columns = [
 
 function fixture() {
   const sqlite = new DatabaseSync(":memory:");
-  sqlite.exec(`CREATE TABLE video_members (
+  sqlite.exec(`CREATE TABLE x_users (id TEXT PRIMARY KEY, approval_status TEXT);
+    CREATE TABLE video_members (
     id TEXT PRIMARY KEY, video_id TEXT, x_user_id TEXT, name TEXT,
     role TEXT, comment TEXT, order_index INTEGER, can_edit INTEGER,
     is_public_member INTEGER, edit_granted_by_auth_user_id TEXT,
@@ -187,4 +188,50 @@ test("MIG-0650 fused member read rejects inconsistent selected snapshots before 
   assert.equal(result.currentHiddenEditorCount, 2);
   assert.deepEqual(Object.keys(result.existingRows[0]).sort(), [...columns].sort());
   assert.equal(result.rowsByXid.get("alice")[0].id, "m1");
+});
+
+test("MIG-0650 Hono fused read preserves member/count and bounded grant-profile results", async () => {
+  const { sqlite, db, reads, insert } = fixture();
+  try {
+    sqlite.exec("INSERT INTO x_users VALUES ('alice','approved'), ('ALICE','rejected'), ('bob',NULL), ('other','pending')");
+    insert("m1","v1","alice",1,0);
+    insert("m2","v1","bob",0,1);
+    insert("unselected","v1","other",0,1);
+    const original = await loadPermissionMembersRead(db,"v1",["alice","bob"]);
+    const fused = await loadPermissionMembersRead(db,"v1",["alice","bob"],["alice","bob"]);
+    assert.equal(fused.ok,true);
+    const { grantProfiles, ...members } = fused;
+    assert.deepEqual(members,original);
+    assert.deepEqual(grantProfiles.map(r => [r.id,r.approval_status]).sort(),
+      [["ALICE","rejected"],["alice","approved"],["bob",null]]);
+    assert.equal(reads.length,2);
+    assert.match(reads[1],/FROM x_users/);
+    assert.match(reads[1],/LIMIT CASE WHEN/);
+    for (let i=0;i<200;i++) insert("extra-"+i,"v1","alice",1,0);
+    const overflow = await loadPermissionMembersRead(db,"v1",["alice"],["alice"]);
+    assert.deepEqual(overflow,{ok:false,message:"同じ X ID の権限行が多すぎるため、安全に更新できません。重複データを整理してください。"});
+    sqlite.exec("DROP TABLE x_users");
+    const revokeOnly = await loadPermissionMembersRead(db,"v1",["bob"],[]);
+    assert.equal(revokeOnly.ok,true);
+    assert.deepEqual(revokeOnly.grantProfiles,[]);
+    assert.doesNotMatch(reads.at(-1),/FROM x_users/);
+    assert.equal(reads.length,4);
+  } finally { sqlite.close(); }
+});
+
+test("MIG-0650 Hono fused read refuses contradictory or malformed grant-profile receipts", async () => {
+  const count = {row_kind:1,hidden_count:0};
+  const valid = {row_kind:2,id:"alice",name:"approved",hidden_count:null};
+  for (const receipts of [
+    [count,{...valid,id:null}],
+    [count,{...valid,name:undefined}],
+    [count,{...valid,hidden_count:0}],
+    [count,valid,{...valid}],
+    [count,valid,{...valid,id:"ALICE"},{...valid,id:"Alice"}],
+  ]) {
+    await assert.rejects(loadPermissionMembersRead({async all(){return receipts;}},"v1",["alice"],["alice"]),
+      /permission_members_read_invalid_receipt/);
+  }
+  await assert.rejects(loadPermissionMembersRead({async all(){return [count,valid];}},"v1",["alice"],[]),
+    /permission_members_read_invalid_receipt/);
 });
