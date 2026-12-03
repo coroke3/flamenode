@@ -154,11 +154,20 @@ adminSettingsRoutes.get("/rules", async (c) => {
     )
       .bind(MAX_REACCEPT_COUNT + 1)
       .first<{ n: number }>();
-    const n = Number(row?.n ?? 0);
+    // COUNT(*) over LIMIT 31 must return exactly one bounded integer receipt.
+    // Do not coerce provider values (NaN becomes null in JSON, for example).
+    const field = row && typeof row === "object" && !Array.isArray(row)
+      ? Object.getOwnPropertyDescriptor(row, "n") : undefined;
+    const n = field && Object.hasOwn(field, "value") ? field.value : undefined;
+    if (typeof n !== "number" || !Number.isSafeInteger(n) ||
+        n < 0 || n > MAX_REACCEPT_COUNT + 1) {
+      throw new Error("invalid rules reaccept count receipt");
+    }
     reacceptCountIsLowerBound = n > MAX_REACCEPT_COUNT;
     reacceptRequiredCount = Math.min(n, MAX_REACCEPT_COUNT);
   } catch {
-    console.error("[adminRead] rules reaccept count failed");
+    // Preserve CURRENT's zero/false fallback even if the diagnostic sink fails.
+    try { console.error("[adminRead] rules reaccept count failed"); } catch { /* best effort */ }
   }
 
   const body: AdminRulesResponse = {

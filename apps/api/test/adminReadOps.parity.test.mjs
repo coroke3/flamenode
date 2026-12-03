@@ -562,6 +562,51 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.ok(r.body.items.length > 0);
   });
 
+  test("T05 rules: malformed count receipts preserve CURRENT fallback without coercion", async () => {
+    let getters = 0, conversions = 0;
+    const accessor = Object.defineProperty({}, "n", {
+      get() { getters++; return 31; },
+    });
+    const conversion = { valueOf() { conversions++; return 31; } };
+    const cases = [
+      ...[0, 1, 29, 30, 31].map(n => ({ receipt: { n }, count: Math.min(n, 30), lower: n === 31 })),
+      { receipt: Object.assign(Object.create(null), { n: 31 }), count: 30, lower: true },
+      ...[null, {}, Object.create({ n: 31 }), accessor, { n: conversion },
+        { n: null }, { n: "31" }, { n: "bad" }, { n: true }, { n: -1 },
+        { n: 0.5 }, { n: 32 }, { n: NaN }, { n: Infinity },
+        Object.assign([], { n: 31 })].map(receipt => ({ receipt, count: 0, lower: false })),
+    ];
+    const baseline = (await get("/rules")).body;
+    for (const { receipt, count, lower } of cases) {
+      const d1 = createD1(sqlite);
+      const prepare = d1.prepare;
+      d1.prepare = (text) => {
+        const statement = prepare(text);
+        if (!/required_major AS/.test(text)) return statement;
+        const bind = statement.bind;
+        statement.bind = (...params) => {
+          const bound = bind(...params);
+          const first = bound.first;
+          bound.first = async () => {
+            await first();
+            return receipt;
+          };
+          return bound;
+        };
+        return statement;
+      };
+      const r = await call("/api/admin-read/rules", ADMIN, { d1 });
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual(r.body, { ...baseline, reacceptRequiredCount: count, reacceptCountIsLowerBound: lower });
+      assert.equal(r.stats.statements, 3);
+      assert.equal(r.stats.writes, 0);
+      assert.equal(r.stats.batches, 0);
+    }
+    assert.equal(getters, 0);
+    assert.equal(conversions, 0);
+  });
+
   test("T02 rule detail equals CURRENT; missing -> 404", async () => {
     const r = await get("/rules/T2");
     const row = (await refDb.select().from(S.termsVersions).where(eq(S.termsVersions.id, "T2")).limit(1))[0];
