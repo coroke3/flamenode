@@ -655,7 +655,32 @@ export function checkResidualInventory({root,markdown,sources}={}) {
     (r.kind==="queue.producer" && legacyQueueNames.has(r.value)) ||
     (r.kind==="queue.consumer" && (legacyQueueNames.has(r.setting) ||
       legacyQueueNames.has(deadLetterDestinations.get(r.setting)))));
-  const legacyDependencySignatures=new Set([...legacyServiceDependencies,...legacyQueueDependencies].map(signature));
+  // A retained producer/consumer may still depend on a retiring Queue
+  // through one or more tracked dead-letter hops. Walk the reverse graph
+  // from both legacy names; each tracked edge is visited at most once.
+  // Preserve the existing direct-dependency report as a separate field.
+  const upstreamByDestination=new Map();
+  for(const [queue,destination] of deadLetterDestinations) {
+    if(!upstreamByDestination.has(destination)) upstreamByDestination.set(destination,[]);
+    upstreamByDestination.get(destination).push(queue);
+  }
+  const reachesLegacy=new Set(legacyQueueNames);
+  const pending=[...legacyQueueNames];
+  for(let i=0;i<pending.length;i++) {
+    for(const upstream of upstreamByDestination.get(pending[i])??[]) {
+      if(reachesLegacy.has(upstream)) continue;
+      reachesLegacy.add(upstream);
+      pending.push(upstream);
+    }
+  }
+  const directQueueSignatures=new Set(legacyQueueDependencies.map(signature));
+  const indirectLegacyQueueDependencies=code.filter(r=>
+    !directQueueSignatures.has(signature(r)) &&
+    ((r.kind==="queue.producer" && reachesLegacy.has(r.value)) ||
+      (r.kind==="queue.consumer" && reachesLegacy.has(r.setting))));
+  const legacyDependencySignatures=new Set([
+    ...legacyServiceDependencies,...legacyQueueDependencies,...indirectLegacyQueueDependencies
+  ].map(signature));
   return {
     missing:code.filter(r=>!documentation.has(signature(r))),
     stale:docs.filter(r=>!declaration.has(signature(r))),
@@ -663,6 +688,7 @@ export function checkResidualInventory({root,markdown,sources}={}) {
       legacyDependencySignatures.has(signature(r))),
     legacyServiceDependencies,
     legacyQueueDependencies,
+    indirectLegacyQueueDependencies,
     declaredCount:code.length,documentedCount:docs.length
   };
 }
@@ -678,6 +704,9 @@ if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url))
     if(r.legacyQueueDependencies.length)
       console.warn("WARN: "+r.legacyQueueDependencies.length+
         " direct legacy static-rebuild Queue references (source only; MIG-0907 retirement NOT_VERIFIED)");
+    if(r.indirectLegacyQueueDependencies.length)
+      console.warn("WARN: "+r.indirectLegacyQueueDependencies.length+
+        " indirect legacy static-rebuild Queue references via tracked DLQ edges (source only; MIG-0907 retirement NOT_VERIFIED)");
     if(r.missing.length||r.stale.length) process.exitCode=1;
     else console.log("PASS: "+r.declaredCount+" tracked config records");
   } catch(e){console.error("FAIL residual inventory: "+e.message);process.exitCode=1;}

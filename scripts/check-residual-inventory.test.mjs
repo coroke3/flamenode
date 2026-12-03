@@ -1472,3 +1472,68 @@ test("T91: matching inventory edits cannot hide a cyclic Queue dead-letter topol
   assert.equal(baseline.declaredCount,51);
   assert.equal(baseline.legacyQueueDependencies.length,4);
 });
+
+test("T92: indirect DLQ paths keep upstream producers and consumers unresolved before legacy retirement",()=>{
+  const wake="flamenode-static-rebuild-wake",dlq="flamenode-static-rebuild-dlq";
+  const notification="flamenode-notification-wake",youtube="flamenode-youtube-sync-wake";
+  const configs=[
+    [fastPath,fast,notification,"flamenode-notification-dlq"],
+    [syncPath,sync,youtube,"flamenode-youtube-sync-dlq"]
+  ];
+  const rowKey=r=>[r.config,r.kind,r.setting].join("|");
+  const keys=rows=>rows.map(rowKey).sort();
+  const expectedDirect=keys(checkResidualInventory().legacyQueueDependencies);
+  const notificationProducers=["wrangler.toml",fastPath,syncPath].map(p=>
+    [p,"queue.producer","NOTIFICATION_WAKE_QUEUE"].join("|"));
+  const youtubeProducers=["wrangler.toml",syncPath].map(p=>
+    [p,"queue.producer","YOUTUBE_SYNC_WAKE_QUEUE"].join("|"));
+  const fastConsumer=[fastPath,"queue.consumer",notification].join("|");
+  const syncConsumer=[syncPath,"queue.consumer",youtube].join("|");
+  const scenarios=[
+    [wake,notification,[fastConsumer],[...notificationProducers,...youtubeProducers,syncConsumer]],
+    [dlq,notification,[fastConsumer],[...notificationProducers,...youtubeProducers,syncConsumer]],
+    [wake,"external-terminal",[fastConsumer],notificationProducers],
+    ["external-terminal",wake,[syncConsumer],youtubeProducers],
+    [wake,dlq,[fastConsumer,syncConsumer],[...notificationProducers,...youtubeProducers]],
+    [wake+"-replacement",notification,[],[]],
+    ["external-terminal",notification,[],[]],
+  ];
+  for(const [fastTarget,syncTarget,direct,indirect] of scenarios){
+    let markdown=docs;
+    const sources={};
+    for(const [[config,source,queue,oldDlq],destination] of configs.map((c,i)=>[c,[fastTarget,syncTarget][i]])){
+      sources[config]=source.replace('dead_letter_queue = "'+oldDlq+'"','dead_letter_queue = "'+destination+'"');
+      assert.notEqual(sources[config],source);
+      const line=docs.split("\n").find(l=>l.includes(config)&&l.includes("| queue.consumer |")&&l.includes(queue));
+      assert.ok(line);
+      markdown=markdown.replace(line,line.replace(oldDlq,destination));
+    }
+    // Even explicitly resolved prose cannot waive a source dependency.
+    markdown=markdown.split("\n").map(l=>{
+      if(!l.includes("| queue."))return l;
+      const cells=l.split("|");cells[5]=" target ";cells[6]=" retired ";return cells.join("|");
+    }).join("\n");
+    const report=checkResidualInventory({sources,markdown});
+    assert.deepEqual(report.missing,[]);
+    assert.deepEqual(report.stale,[]);
+    assert.deepEqual(keys(report.legacyQueueDependencies),[...expectedDirect,...direct].sort());
+    assert.deepEqual(keys(report.indirectLegacyQueueDependencies),[...indirect].sort());
+    const queueUnknown=report.unknown.filter(r=>r.kind.startsWith("queue."));
+    assert.deepEqual(keys(queueUnknown),[...expectedDirect,...direct,...indirect].sort());
+    assert.equal(report.declaredCount,51);
+    assert.equal(report.documentedCount,51);
+    // An undocumented upstream reference still belongs to the source report.
+    if(indirect.length){
+      const omitted=markdown.split("\n").find(l=>l.startsWith("|")&&
+        indirect.includes(l.split("|").slice(1,4).map(v=>v.replaceAll(tick,"").trim()).join("|")));
+      assert.ok(omitted);
+      const missing=checkResidualInventory({sources,markdown:markdown.replace(omitted,"")});
+      assert.equal(missing.missing.length,1);
+      assert.deepEqual(keys(missing.indirectLegacyQueueDependencies),[...indirect].sort());
+    }
+  }
+  const baseline=checkResidualInventory();
+  assert.deepEqual(baseline.indirectLegacyQueueDependencies,[]);
+  assert.equal(baseline.legacyQueueDependencies.length,4);
+  assert.equal(baseline.unknown.length,31);
+});
