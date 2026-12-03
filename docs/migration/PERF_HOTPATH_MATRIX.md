@@ -38,12 +38,12 @@
 | C7 6 due outbox rows (unconfigured webhook, no network) | 50 | 26 / 32 / 33 | 30 (1 sample lease-skipped) | 74 / 69 |
 
 **Interpretation and acceptance boundary**
-- B-add for the added `public-build-trigger` stage: C1→C3 maximum 15→17 ms, increment **+2 ms**. This meets the B-add increment limit (≤2 ms) for the added stage only.
+- Historical B-add stage disposition: C1→C3 observed maximum 15→17 ms, increment **+2 ms**, at the numerical increment limit (≤2 ms). This records the historical stage-only PASS; it does not newly establish the full `ZERO_1102.md` §3 B-add gate. Captured sample counts are unequal (50 vs 49) and this receipt does not compare the whole Worker against a matched production baseline.
 - Whole `flamenode-fast-jobs` Worker: warm maxima across C1–C5/C7 are 14–33 ms; cold maximum is 30 ms. The whole Worker does **not** meet B-new <8 ms in these observations. This is not a B-new PASS; overall job decomposition remains with MIG-0609/MIG-0610.
 - The baseline (leases, expired-lease recovery, reminders, and wrapper D1 accounting) was already about 10 ms warm and 24 ms cold. C1→C3 adds approximately 1–2 ms; the observed +2 ms max increment is the bounded stage comparison.
 - The wrapper includes overhead (double D1 budget proxy and JSON response). Scheduled-event overhead and Cron cold start were **NOT MEASURED**. These figures are non-production, not a production Worker baseline or billing/quota evidence.
 - One C3 sample was not captured (49/50); one C7 sample was lease-skipped. Preserve these denominators; do not extrapolate missing samples as zero.
-- No production migration read, Deploy Hook/secret registration, fast-jobs production deploy, or first-Cron T08 receipt is established by this section. MIG-0410 and Phase 4 remain BLOCKED until the owner-only U05b steps and T08 are evidenced.
+- No fresh production migration read, Deploy Hook/secret registration, fast-jobs production deploy, or first-Cron T08 receipt is established by this section. MIG-0410 remains BLOCKED pending the owner-only U05b steps and T08. The historical MIG-0407 Phase 4 Gate DONE in `STATUS.md` is unchanged.
 
 ## Evidence required to mark a row complete
 

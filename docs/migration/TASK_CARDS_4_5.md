@@ -81,7 +81,7 @@
 - 読む: `PHASE_4_5_SPEC.md` の MIG-0410 Work Order、`work-items/MIG-0410.md:75-85`、`PERF_HOTPATH_MATRIX.md` の MIG-0410 B-add evidence。
 - 変更: U05aでC1–C7の非本番Cron計測値を性能台帳へ転記。U05bはowner-onlyの本番手順・T08証跡として分離。runtime code、STATUS、production resourceは変更しない。
 - 試験: C1–C7をsource receiptと照合、B-addは17 − 15 = +2ms。実行コマンドは `npm run check:project-docs` と `node scripts/check-migration-task-cards.mjs`。T08はownerが本番設定後に取得する。
-- DONE: U05aの証拠転記と制約記録。B-addのみPASS。Worker全体のB-new <8ms、Cron起動オーバーヘッド、production T08は未達・未実測で、MIG-0410 / Phase 4はBLOCKEDを維持。
+- DONE: U05aの証拠転記と制約記録。B-addは過去の段単体の判定（+2ms）の転記であり、同一n・本番baseline比較による新規の正式受入ではない。Worker全体のB-new <8ms、Cron起動オーバーヘッド、production T08は未達・未実測。MIG-0410はBLOCKEDを維持し、STATUSのMIG-0407（Phase 4 Gate）DONEは変更しない。
 ### MIG-0411 — per-page Queue consumer: DELETE + tracker close (D-09, D-11)
 
 - 読む: `PHASE_4_5_SPEC.md` の MIG-0411 Work Order、`OPEN_DECISIONS.md` D-11、`apps/site/src/gateway/pageRenderQueue.ts`、`r2Html.ts`。
