@@ -130,7 +130,7 @@ const slottedRead = (slotId = "slot_1") => ({
   eventOptions: [{ id: "event_1", title: "イベント", parts_json: null,
     youtube_description_template: null, required_video_fields_json: null, custom_questions: [], video_form_settings_json: null }],
 });
-const unslottedRead = () => ({ ...initialFormData(), eventQuery: "合成 %_" });
+const unslottedRead = (eventQuery = "合成 %_") => ({ ...initialFormData(), eventQuery });
 
 test("MIG-0716 U01a: both initial GETs encode only the named query and preserve transport ownership", async () => {
   for (const [method, path, name, fixture] of [
@@ -140,7 +140,7 @@ test("MIG-0716 U01a: both initial GETs encode only the named query and preserve 
     for (const value of ["", "  枠/100% + ?&offset=900  "]) {
       const calls = [], signal = new AbortController().signal;
       const payload = method === "getSlottedEntry"
-        ? (value ? fixture(value) : { kind: "redirect", to: "/entry" }) : fixture();
+        ? (value ? fixture(value) : { kind: "redirect", to: "/entry" }) : fixture(value.trim());
       const api = createPersonalApi(async (target, init) => { calls.push({ target, init }); return respond(200, payload); });
       assert.deepEqual(await api[method](value, signal), { status: "ok", data: payload });
       assert.equal(calls.length, 1, "no session/preload/continuation read");
@@ -254,7 +254,7 @@ test("MIG-0716 U01b: partial, duplicate, drifting or non-advancing Entry pages f
   });
   for (const [method, fixture, query, makeOption] of [
     ["getSlottedEntry", slottedRead, "slot_1", slottedOption],
-    ["getUnslottedEntry", unslottedRead, "query", unslottedOption],
+    ["getUnslottedEntry", unslottedRead, "合成 %_", unslottedOption],
   ]) {
     for (const mutate of [
       page => { page.readScope = "b".repeat(64); },
@@ -290,7 +290,7 @@ test("MIG-0716 U01b: only unslotted is capped at 120; slotted retains all candid
   });
   for (const [method, fixture, query, slotted] of [
     ["getSlottedEntry", slottedRead, "slot_1", true],
-    ["getUnslottedEntry", unslottedRead, "query", false],
+    ["getUnslottedEntry", unslottedRead, "合成 %_", false],
   ]) {
     const first = fixture();
     first.eventOptions = [...first.eventOptions, ...Array.from({ length: 100 }, (_, i) => makeOption(String(i), slotted))];
@@ -326,7 +326,7 @@ test("MIG-0716 U01b: continuation replays raw event_q and rejects malformed scop
   assert.equal(result.status, "ok");
   assert.equal(targets.length, 2);
   for (const target of targets) assert.deepEqual(target.searchParams.getAll("event_q"), raw);
-  const oversized = { ...unslottedRead(), eventOptions: Array.from({ length: 121 }, (_, i) => option(String(i))) };
+  const oversized = { ...unslottedRead("q"), eventOptions: Array.from({ length: 121 }, (_, i) => option(String(i))) };
   assert.deepEqual(await createPersonalApi(async () => respond(200, oversized)).getUnslottedEntry("q"), { status: "unavailable" });
   const incomplete = { ...oversized, eventOptions: oversized.eventOptions.slice(0, 120), truncated: true, nextOffset: null };
   assert.deepEqual(await createPersonalApi(async () => respond(200, incomplete)).getUnslottedEntry("q"), { status: "unavailable" });
@@ -343,7 +343,7 @@ test("MIG-0716 U01b: raw repeated event_q values survive the Personal API bounda
     ["  日本語%_  ", "🎬"],
   ];
   for (const values of cases) {
-    const calls = [], payload = unslottedRead(), signal = new AbortController().signal;
+    const calls = [], payload = unslottedRead(""), signal = new AbortController().signal;
     const api = createPersonalApi(async (target, init) => {
       calls.push({ target, init });
       return respond(200, payload);
@@ -369,14 +369,14 @@ test("MIG-0716 U01b: redirect remains a data outcome and malformed paging metada
   assert.deepEqual(await createPersonalApi(async () => respond(200, redirect)).getSlottedEntry("slot_1"), { status: "ok", data: redirect });
   for (const [method, fixture] of [["getSlottedEntry", slottedRead], ["getUnslottedEntry", unslottedRead]]) {
     for (const [truncated, nextOffset] of [[true, 100], [true, null], [false, 100], [false, null]]) {
-      const payload = { ...fixture(), truncated, nextOffset };
+      const payload = { ...fixture(method === "getSlottedEntry" ? "slot_1" : "query"), truncated, nextOffset };
       const expected = !truncated && nextOffset === null ? { status: "ok", data: payload } : { status: "unavailable" };
       assert.deepEqual(await createPersonalApi(async () => respond(200, payload))[method](method === "getSlottedEntry" ? "slot_1" : "query"), expected);
     }
   }
   const payload = { ...unslottedRead(), eventQuery: "A".repeat(99) + "\ud83d" };
-  assert.deepEqual(await createPersonalApi(async () => respond(200, payload)).getUnslottedEntry("raw query"), { status: "ok", data: payload },
-    "server query drift remains visible; this client must not silently normalize it");
+  assert.deepEqual(await createPersonalApi(async () => respond(200, payload)).getUnslottedEntry("raw query"), { status: "unavailable" },
+    "reject server query drift instead of silently relabeling unrelated results");
 });
 
 test("MIG-0716 U01a: only canonical slotted404 is not_found; unrelated reads and failures remain fail-closed", async () => {
@@ -945,5 +945,57 @@ test("MIG-0716 U01b: invalid candidate receipts fail before form or continuation
     assert.deepEqual(await createPersonalApi(async()=>respond(200,[first,last][calls++]))[method](query),
       {status:"unavailable"});
     assert.equal(calls,2);
+  }
+});
+
+test("MIG-0716 U01b: bind the first unslotted query receipt to exact CURRENT/Hono wire normalization", async()=>{
+  const a=n=>"A".repeat(n);
+  const cases=[
+    ["",""],[[],""],[[""],""],["  \t\u3000",""],[["  \n"],""],
+    ["  合成 %_+&?  ","合成 %_+&?"],[[" 日本語 "],"日本語"],
+    [["first","second"],""],[["same","same"],""],[["","x"],""],[["x",""],""],
+    ["\uD800","\uFFFD"],[["x\uDC00y"],"x\uFFFDy"],["a\uD800b","a\uFFFDb"],
+    [a(99)+"🎬",a(99)],[a(98)+"🎬suffix",a(98)+"🎬"],
+    [a(99)+"\uD800",a(99)+"\uFFFD"],[a(99)+" X",a(99)+" "],
+    ["  "+a(101)+"  ",a(100)],["🎬".repeat(51),"🎬".repeat(50)],
+    [["  "+a(99)+"🎬  "],a(99)],
+    ["%_\\+%20","%_\\+%20"],["e\u0000x","e\u0000x"],
+    ["\uFEFFquery\u00A0","query"],["a\u0301","a\u0301"],
+  ];
+  const option=id=>({id,title:id,status_label:"終了済",parts_json:null,
+    youtube_description_template:null,required_video_fields_json:null,custom_questions:[]});
+  for(const [raw,expected] of cases){
+    const wire=new URLSearchParams();
+    if(typeof raw==="string"){if(raw)wire.append("event_q",raw)}
+    else for(const value of raw)wire.append("event_q",value);
+    for(const phase of ["single","first","later"])for(const mismatch of [false,true]){
+      const calls=[];
+      const first={...unslottedRead(mismatch&&phase!=="later"?expected+"X":expected),
+        eventOptions:[option("first")],truncated:phase!=="single",nextOffset:phase==="single"?null:1};
+      const last={...unslottedRead(mismatch&&phase==="later"?expected+"X":expected),
+        eventOptions:[option("last")]};
+      const api=createPersonalApi(async(target,init)=>{
+        calls.push(target);
+        const params=new URL(target,"https://flamenode.test").searchParams;
+        assert.deepEqual(params.getAll("event_q"),wire.getAll("event_q"));
+        assert.equal(params.get("event_scope"),"current-prefix");
+        assert.equal(init.method,"GET");assert.equal(init.redirect,"error");
+        assert.equal(Number(params.get("offset")??0),calls.length-1);
+        if(calls.length===2){
+          assert.equal(params.get("read_scope"),first.readScope);
+          assert.equal(params.get("options_snapshot_at"),String(first.optionsSnapshotAt));
+        }
+        return respond(200,calls.length===1?first:last);
+      });
+      const result=await api.getUnslottedEntry(raw);
+      assert.equal(calls.length,phase==="single"||(phase==="first"&&mismatch)?1:2);
+      if(mismatch)assert.deepEqual(result,{status:"unavailable"});
+      else{
+        assert.equal(result.status,"ok");
+        assert.equal(result.data.eventQuery,expected);
+        assert.deepEqual(result.data.eventOptions,phase==="single"?first.eventOptions:[...first.eventOptions,...last.eventOptions]);
+        assert.equal(result.data.truncated,false);
+      }
+    }
   }
 });

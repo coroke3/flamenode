@@ -88,6 +88,26 @@ function urlWithRepeatedQuery(
   return query ? `/api/personal/${path}?${query}` : `/api/personal/${path}`;
 }
 
+// Match CURRENT and the Hono normalizer after URLSearchParams has converted
+// the input to its wire representation. Do not rewrite the outbound query:
+// repeated keys and raw search text must reach the API unchanged.
+function normalizeEntryEventQuery(raw: unknown): string {
+  // Next.js searchParams may be string[] when the URL repeats event_q.
+  // Ignore ambiguous keys rather than throwing on .trim() or guessing a value.
+  if (typeof raw !== "string") return "";
+  const clipped = raw.trim().slice(0, 100);
+  // Prevent a 100 UTF-16-unit truncation from emitting an orphan high surrogate.
+  const bounded = /[\uD800-\uDBFF]$/.test(clipped) ? clipped.slice(0, -1) : clipped;
+  // Replace malformed UTF-16 that was already present in the incoming query.
+  // Preserve valid surrogate pairs, including whole emoji at the boundary.
+  return bounded.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "�");
+}
+
+function expectedEntryEventQuery(target: string): string {
+  const queries = new URLSearchParams(target.slice(target.indexOf("?") + 1)).getAll("event_q");
+  return normalizeEntryEventQuery(queries.length === 1 ? queries[0] : undefined);
+}
+
 // CURRENT limits only unslotted search results, not slotted candidates.
 const MAX_CURRENT_UNSLOTTED_OPTIONS = 120;
 // Both Hono entry producers use ENTRY_PAGE_ROWS = 100 before byte cuts.
@@ -362,6 +382,9 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
         return first.status === "not_found" ? { status: "unavailable" } : first;
       }
       const initial = first.data;
+      // Bind page zero to the request, not merely later pages to page zero.
+      // Never silently relabel results that were produced for another query.
+      if (initial.eventQuery !== expectedEntryEventQuery(target)) return { status: "unavailable" };
       const options = [...initial.eventOptions];
       const seen = new Set<string>();
       if (!validEntryFormIdentity(initial) || !validEntryFormCandidates(initial) ||
