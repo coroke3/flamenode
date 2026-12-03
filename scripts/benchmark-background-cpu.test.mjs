@@ -2340,10 +2340,11 @@ function campaignGoldenFixture() {
 }
 
 function campaignFixture(only = null, g18 = only === null ? campaignGoldenFixture() : null) {
-  const row = ({ id, worker }) => ({ id, worker, noiseMs: 0.1, validMeasure: true, firstInvalidSample: null,
+  const row = ({ id, worker, expectedD1 }) => ({ id, worker, noiseMs: 0.1, validMeasure: true, firstInvalidSample: null,
     summary: { overallMax: 1, resolutionMs: 0.1, verdict: "PASS",
       kinds: Object.fromEntries(["normal", "limit", "invalid", "cold"].map(kind => [kind,
-        { n: 50, p50: 0.5, p95: 0.9, max: 1, unexpectedStatus: 0, maxD1Statements: 1 }])) } });
+        { n: 50, p50: 0.5, p95: 0.9, max: 1, unexpectedStatus: 0, maxD1Statements: expectedD1 ?? 1,
+          ...(expectedD1 === undefined ? {} : { minD1Statements: expectedD1 }) }])) } });
   const workers = new Set(JOBS.filter(j => !j.golden && (only === null || only.includes(j.id))).map(j => j.worker));
   if (only === null) for (const item of plan().filter(s => s.kind === "scheduled")) workers.add(item.worker);
   const baselineReceipts = [...workers].map(worker => ({ worker, samples: Array.from({ length: 50 }, () =>
@@ -3157,4 +3158,81 @@ test("MIG-0610: local page-render recovery executes version-pending SELECT and e
     assert.deepEqual(await worker.runPageRenderRecoveryStage({DB}),{skipped:1});
     assert.equal(reads,0);
   } finally {sqlite.close();}
+});
+
+test("MIG-0610: persisted exact D1-count jobs require matching minima and maxima in every kind", async () => {
+  const id = "page-render-recovery", only = [id];
+  const kinds = ["normal", "limit", "invalid", "cold"];
+  const check = (report, expected, rowVerdict) => {
+    const persisted = JSON.parse(JSON.stringify(report));
+    assert.equal(backgroundCampaignReceipt(persisted), expected);
+    assert.equal(emitBackgroundReport(persisted, { only: persisted.campaign.only }, () => {}, () => {}),
+      expected === "FULL" || expected === "PARTIAL" ? 0 : 2);
+    const line = renderMarkdown(persisted).split("\n").find(line =>
+      line.startsWith("| `" + id + "` | fast |"));
+    assert.ok(line?.includes("**" + rowVerdict + "**"), line);
+  };
+  for (const scope of [only, null]) {
+    check(campaignFixture(scope), scope ? "PARTIAL" : "FULL", "PASS");
+    for (const kind of kinds) {
+      for (const [field, value] of [
+        ["maxD1Statements", 0], ["maxD1Statements", 2],
+        ["minD1Statements", 0], ["minD1Statements", 2],
+        ["minD1Statements", null], ["minD1Statements", "1"],
+        ["minD1Statements", -1], ["minD1Statements", 1.5],
+      ]) {
+        const report = campaignFixture(scope);
+        report.jobs.find(row => row.id === id).summary.kinds[kind][field] = value;
+        check(report, "INVALID", "INVALID");
+      }
+      const historical = campaignFixture(scope);
+      delete historical.jobs.find(row => row.id === id).summary.kinds[kind].minD1Statements;
+      check(historical, "INVALID", "NOT_MEASURED");
+    }
+  }
+
+  const options = { only, warmup: 1, samples: 50, coldSamples: 50 };
+  const run = async (faultKind = null, value = 1, stage = "measured") => {
+    let calls = 0, reloads = 0, seeds = 0;
+    const results = [];
+    await measureJobs({
+      async seed() { seeds++; },
+      async reload() { reloads++; },
+      async run(spec) {
+        const input = /kind=([^&]+)/.exec(spec.path)[1];
+        const kind = calls >= 153 ? "cold" : input;
+        const inKind = kind === "cold" ? calls - 153 : calls % 51;
+        calls++;
+        const n = input === "invalid" ? 0 : input === "limit" ? 5 : 1;
+        const d1 = kind === faultKind && inKind === (stage === "warmup" || kind === "cold" ? 0 : 1)
+          ? value : 1;
+        const result = { processed: n, skipped: n === 0 ? 1 : 0,
+          doorbells: Array.from({ length: n }, (_, i) => ({
+            type: "render-page", kind: ["video", "user", "event"][i % 3], id: "pr-bench-" + (i + 1),
+          })) };
+        const responseText = JSON.stringify({ ok: true, outbound: 0, d1, d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS, result });
+        return { status: 200, responseText, bytes: Buffer.byteLength(responseText, "utf8"), cpuMs: 1, resolutionMs: 0.1 };
+      },
+    }, { id: "fast" }, options, 0.1, 0.1, results);
+    assert.deepEqual([calls, seeds, reloads, results.length], [203, 203, 50, 1]);
+    const report = campaignFixture(only);
+    report.jobs = results;
+    return report;
+  };
+  check(await run(), "PARTIAL", "PASS");
+  for (const kind of kinds) {
+    for (const value of [0, 2, null, "1"]) {
+      const report = await run(kind, value);
+      const row = report.jobs[0], receipt = row.summary.kinds[kind];
+      assert.equal(row.validMeasure, false);
+      assert.equal(receipt.minD1Statements, value === 0 ? 0 : value === 2 ? 1 : null);
+      assert.equal(receipt.maxD1Statements, value === 2 ? 2 : 1);
+      assert.equal(receipt.unexpectedStatus, 1);
+      check(report, "INVALID", "INVALID");
+    }
+  }
+  const warmup = await run("normal", 0, "warmup");
+  assert.equal(warmup.jobs[0].summary.kinds.normal.minD1Statements, 1);
+  assert.equal(warmup.jobs[0].firstInvalidSample.stage, "warmup");
+  check(warmup, "INVALID", "INVALID");
 });

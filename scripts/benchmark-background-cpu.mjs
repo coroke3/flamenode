@@ -2551,6 +2551,18 @@ export async function measureJobs(target, w, opts, noiseMs, baselineResolutionMs
     progress("  " + job.id + " cold");
     for (let i = 0; i < opts.coldSamples; i++) accept(await sample("normal", "cold", true), "cold");
     const summary = aggregateBackgroundSamples(rows, noiseMs, baselineResolutionMs);
+    // For jobs with an exact execution-count contract, the maximum alone
+    // cannot distinguish one correct sample from a mix of zero and one.
+    // Retain the minimum from every measured sample in each kind; a
+    // missing/invalid counter is not a synthetic zero or a valid minimum.
+    if (job.expectedD1 !== undefined) {
+      for (const kind of ["normal", "limit", "invalid", "cold"]) {
+        const counts = rows.filter(row => row.kind === kind).map(row => row.d1);
+        summary.kinds[kind].minD1Statements =
+          counts.length > 0 && counts.every(n => Number.isSafeInteger(n) && n >= 0)
+            ? counts.reduce((min, n) => Math.min(min, n), Infinity) : null;
+      }
+    }
     if (firstBad) summary.verdict = "INVALID";
     results.push({ id: job.id, worker: w.id, label: job.label, limitItems: job.limit, noiseMs,
       summary, validMeasure: !firstBad, firstInvalidSample: firstBad });
@@ -2582,6 +2594,7 @@ function backgroundReportRowVerdict(row, report) {
   if (summary.resolutionMs === undefined || summary.resolutionMs === null) return "NOT_MEASURED";
   if (!Number.isFinite(summary.resolutionMs) || summary.resolutionMs < 0.1) return "INVALID";
   const maxima = [];
+  const expectedD1 = jobById(row.id)?.expectedD1;
   for (const kind of ["normal", "limit", "invalid", "cold"]) {
     const receipt = summary.kinds?.[kind];
     const requested = (kind === "cold" ? report.coldSamples : report.samples) ?? MIN_SAMPLES;
@@ -2595,6 +2608,13 @@ function backgroundReportRowVerdict(row, report) {
         receipt.p50 > receipt.p95 || receipt.p95 > receipt.max ||
         !Number.isSafeInteger(receipt.maxD1Statements) || receipt.maxD1Statements < 0 ||
         receipt.meetsMinSamples === false) return "INVALID";
+    if (expectedD1 !== undefined) {
+      if (receipt.maxD1Statements !== expectedD1) return "INVALID";
+      // A historical max-only receipt cannot establish exact per-sample
+      // execution count. Keep it diagnostic rather than inferring the min.
+      if (receipt.minD1Statements === undefined) return "NOT_MEASURED";
+      if (receipt.minD1Statements !== expectedD1) return "INVALID";
+    }
     maxima.push(receipt.max);
   }
   if (summary.overallMax !== Math.max(...maxima)) return "INVALID";
