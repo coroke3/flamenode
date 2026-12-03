@@ -3198,6 +3198,47 @@ type XIdSlotBindCompletionPreparation =
 /** Copy only the complete current schema projection, not extra provider
  * properties or inherited/accessor fields, for the CAS and audit image.
  */
+// Staged attempt/completion only. The full before-image is required for
+// audit and CAS; never truncate text or turn an over-budget row into absence.
+// Reuse the page wire ceiling, reserving extra overhead for the request keys.
+function buildBoundedXIdSlotBindRequestQuery(db: ServerCoreDb, requestId: string) {
+  const columns = Object.entries(getTableColumns(xIdentityRequests)).map(([key, column]) =>
+    [key, '"' + column.name.replaceAll('"', '""') + '"'] as const);
+  const cap = XID_SLOT_BIND_PAGE_WIRE_BYTES;
+  const cost = (escaped: boolean) => "1024 + " + columns.map(([, name]) => {
+    const text = escaped
+      ? `length(CAST(json_quote(${name}) AS BLOB))`
+      : `CASE WHEN instr(CAST(${name} AS BLOB), x'00') > 0 THEN ${cap + 1}
+          ELSE length(CAST(${name} AS BLOB)) END`;
+    return `CASE typeof(${name}) WHEN 'null' THEN 4 WHEN 'text' THEN ${text}
+      WHEN 'integer' THEN CASE WHEN ${name} BETWEEN -9007199254740991 AND 9007199254740991 THEN 32 ELSE ${cap + 1} END
+      WHEN 'real' THEN CASE WHEN ${name} BETWEEN -9007199254740991 AND 9007199254740991
+        AND ${name} = CAST(${name} AS INTEGER) THEN 32 ELSE ${cap + 1} END
+      ELSE ${cap + 1} END`;
+  }).join(" + ");
+  const requestSql = db.select().from(xIdentityRequests)
+    .where(eq(xIdentityRequests.id, requestId)).limit(1).getSQL();
+  const projection = columns.map(([, name]) =>
+    `CASE WHEN size.bytes <= ${cap} THEN request_row.${name} ELSE NULL END AS ${name}`).join(", ");
+  const bounded = sql`(
+    WITH request_row AS MATERIALIZED (${requestSql}),
+      raw_size AS MATERIALIZED (
+        SELECT COALESCE(SUM(${sql.raw(cost(false))}), 0) AS bytes FROM request_row
+      ),
+      size AS MATERIALIZED (
+        SELECT CASE WHEN raw_size.bytes > ${sql.raw(String(cap))} THEN ${sql.raw(String(cap + 1))}
+          ELSE (SELECT COALESCE(SUM(${sql.raw(cost(true))}), 0) FROM request_row) END AS bytes
+        FROM raw_size
+      )
+    SELECT ${sql.raw(projection)} FROM request_row CROSS JOIN size
+  ) AS bounded_slot_bind_request`;
+  const fields = Object.fromEntries(columns.map(([key, name]) =>
+    [key, sql.raw(`bounded_slot_bind_request.${name}`)])) as {
+      [K in keyof typeof xIdentityRequests.$inferSelect]: SQL<(typeof xIdentityRequests.$inferSelect)[K]>;
+    };
+  return db.select(fields).from(bounded);
+}
+
 function snapshotXIdSlotBindCompletionRequest(
   candidate: XIdLinkApprovalRequestRow,
 ): XIdLinkApprovalRequestRow | null {
@@ -3256,8 +3297,7 @@ export async function prepareXIdSlotBindGuardedCompletion(
 
   let current: XIdLinkApprovalRequestRow | null;
   try {
-    const rows = await db.select().from(xIdentityRequests)
-      .where(eq(xIdentityRequests.id, requestId)).limit(1);
+    const rows = await buildBoundedXIdSlotBindRequestQuery(db, requestId);
     const captured = captureXIdSlotBindReceiptRows<XIdLinkApprovalRequestRow>(rows, 1);
     if (!captured) return { kind: "deferred", reason: "invalid_receipt" };
     if (captured.length === 0) return { kind: "deferred", reason: "stale_request" };
@@ -3389,8 +3429,7 @@ export async function prepareXIdSlotBindGuardedAttempt(
 
   let current: XIdLinkApprovalRequestRow | null;
   try {
-    const rows = await db.select().from(xIdentityRequests)
-      .where(eq(xIdentityRequests.id, requestId)).limit(1);
+    const rows = await buildBoundedXIdSlotBindRequestQuery(db, requestId);
     const captured = captureXIdSlotBindReceiptRows<XIdLinkApprovalRequestRow>(rows, 1);
     if (!captured) return { kind: "deferred", reason: "invalid_receipt" };
     if (captured.length === 0) return { kind: "deferred", reason: "stale_request" };

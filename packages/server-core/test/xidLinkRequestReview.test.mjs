@@ -2639,17 +2639,23 @@ test("SA-090 staged D1 vectors are bounded, dense own data before slot binding o
     {kind:"direct", identity_id:"canonical", target_id:null, approval_status:"approved", lookup_id:"canonical"},
   ];
   const targetRows = [{id:"canonical", approval_status:"approved"}];
-  let reads = 0, runs = 0, getterCalls = 0, pageCompiles = 0;
+  let reads = 0, runs = 0, getterCalls = 0, pageCompiles = 0, requestCompiles = 0;
   function host(receipts) {
-    reads = 0; runs = 0; pageCompiles = 0;
+    reads = 0; runs = 0; pageCompiles = 0; requestCompiles = 0;
     return {
       select() {
+        let source;
         const chain = {
-          from() { return chain; }, where() { return chain; },
+          from(table) { source = table; return chain; }, where() { return chain; },
           orderBy() { return chain; }, limit() { return chain; },
-          // The staged page embeds the inner SELECT's SQL fragment without
-          // executing it. Bypass only receipt mapping, not this builder contract.
+          // Compile the exact real inner SELECT for either staged read. Only
+          // bypass receipt mapping, not the underlying query-builder contract.
           getSQL() {
+            if (source === xIdentityRequests) {
+              requestCompiles++;
+              return db.select().from(xIdentityRequests)
+                .where(eq(xIdentityRequests.id, completionInput.requestId)).limit(1).getSQL();
+            }
             pageCompiles++;
             return buildXIdSlotBindCandidateQuery(db, {
               requestedAuthUserId: pageInput.requestedAuthUserId,
@@ -2684,9 +2690,9 @@ test("SA-090 staged D1 vectors are bounded, dense own data before slot binding o
   const deferred = {kind:"deferred", reason:"invalid_receipt"};
   for (const receipt of invalid(requestRow)) {
     assert.deepEqual(await prepareXIdSlotBindGuardedAttempt(host([receipt]),completionInput),deferred);
-    assert.equal(reads,1); assert.equal(runs,0);
+    assert.equal(reads,1); assert.equal(runs,0); assert.equal(requestCompiles,1);
     assert.deepEqual(await prepareXIdSlotBindGuardedCompletion(host([receipt]),completionInput),deferred);
-    assert.equal(reads,1); assert.equal(runs,0);
+    assert.equal(reads,1); assert.equal(runs,0); assert.equal(requestCompiles,1);
   }
   for (const receipt of invalid(slot).slice(0,4)) {
     assert.deepEqual(await prepareXIdSlotBindCandidatePage(host([receipt]),pageInput),deferred);
@@ -2806,4 +2812,82 @@ test("SA-090 staged D1 vectors are bounded, dense own data before slot binding o
   ]),completionInput),{kind:"remaining"});
   assert.equal(reads,5); assert.equal(runs,3);
   assert.equal(getterCalls,0);
+});
+
+test("U05x-C2m/n bounded staged request SELECT preserves absence, full audit image and fail-closed overflow", async () => {
+  const { prepareXIdSlotBindGuardedAttempt, prepareXIdSlotBindGuardedCompletion } =
+    await import("../src/xid/linkRequestReview.ts");
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    const columns = Object.keys(getTableColumns(xIdentityRequests));
+    const ints = new Set(["revert_deadline_at","decided_at","slot_bind_attempt_count",
+      "slot_bind_updated_at","requested_at","updated_at"]);
+    const quote = name => '"' + name.replaceAll('"','""') + '"';
+    sqlite.exec("CREATE TABLE x_identity_requests (" + columns.map(name => quote(name) +
+      (name === "id" ? " TEXT PRIMARY KEY" : ints.has(name) ? " INTEGER" : " TEXT")).join(",") +
+      "); CREATE TABLE x_users (id TEXT PRIMARY KEY, approval_status TEXT);" +
+      "CREATE TABLE x_user_account_links (auth_user_id TEXT, x_user_id TEXT);" +
+      "CREATE TABLE x_user_aliases (alias_x_id TEXT, x_user_id TEXT);" +
+      "CREATE TABLE slots (id TEXT PRIMARY KEY, reserved_by_user_id TEXT, status TEXT, x_user_id TEXT, reserved_x_id_snapshot TEXT);" +
+      "INSERT INTO x_users VALUES ('canonical','approved');" +
+      "INSERT INTO x_user_account_links VALUES ('applicant','canonical');" +
+      "INSERT INTO x_user_aliases VALUES ('old','canonical');");
+    const base = {...Object.fromEntries(columns.map(k=>[k,null])),
+      id:"req", request_type:"existing_link", requested_by_auth_user_id:"applicant",
+      requested_x_id:"old", status:"approved", slot_bind_status:"pending",
+      slot_bind_attempt_count:2, slot_bind_updated_at:20, requested_at:1, updated_at:10};
+    const insert = row => sqlite.prepare("INSERT INTO x_identity_requests VALUES (" +
+      columns.map(()=>"?").join(",") + ")").run(...columns.map(k=>row[k]));
+    insert(base);
+    insert({...base,id:"outside",restore_snapshot_json:"x".repeat(128*1024)});
+    const input = {requestId:"req",expectedToken:{attemptCount:2,updatedAt:20},
+      actorUserId:"reviewer",actorXUserId:null,now:30,callerQueryCountBeforeRead:0};
+    let reads=[], batches=0;
+    const statement=(text,params=[])=>({
+      bind:(...values)=>statement(text,values),
+      async raw(){
+        const stmt=sqlite.prepare(text);
+        stmt.setReturnArrays(true);
+        const result=stmt.all(...params);
+        reads.push({text,params,result});
+        return result;
+      }
+    });
+    const host=drizzle({prepare:text=>statement(text),batch(){batches++;throw Error("planning must not write")}});
+    const cap=58*1024;
+    const values=[
+      ["ordinary","日本語😀\t",null,true],
+      ["small multibyte",null,"あ".repeat(1000),true],
+      ["raw under / escaped over",null,'\\"'.repeat(21000),false],
+      ["raw oversized","x".repeat(cap+1),null,false],
+      ["aggregate overflow","x".repeat(32000),"y".repeat(32000),false],
+      ["astral overflow",null,"😀".repeat(16000),false],
+      ["embedded NUL","prefix\u0000tail",null,false],
+      ["BLOB",Buffer.from([0,1,2]),null,false],
+    ];
+    for (const [name,reason,restore,valid] of values) {
+      sqlite.prepare("UPDATE x_identity_requests SET decision_reason=?, restore_snapshot_json=? WHERE id='req'").run(reason,restore);
+      for(const prepare of [prepareXIdSlotBindGuardedAttempt,prepareXIdSlotBindGuardedCompletion]){
+        reads=[];
+        const outcome=await prepare(host,input);
+        assert.equal(outcome.kind,valid?"prepared":"deferred",name);
+        if(!valid) assert.equal(outcome.reason,"invalid_receipt",name);
+        assert.equal(reads.length,valid&&prepare===prepareXIdSlotBindGuardedCompletion?5:1,name);
+        const first=reads[0];
+        assert.match(first.text,/WITH request_row AS MATERIALIZED\s*\(\s*select/i);
+        assert.deepEqual(first.params,["req",1]);
+        assert.equal(first.result.length,1,name+" presence witness");
+        assert.ok(Buffer.byteLength(JSON.stringify(first.result))<=cap);
+        if(valid) assert.deepEqual(outcome.mutation.audits[0].before,{...base,decision_reason:reason,restore_snapshot_json:restore});
+        else assert.ok(first.result[0].every(v=>v===null),name+" fully masked");
+      }
+    }
+    sqlite.exec("DELETE FROM x_identity_requests WHERE id='req'");
+    for(const prepare of [prepareXIdSlotBindGuardedAttempt,prepareXIdSlotBindGuardedCompletion]){
+      reads=[];
+      assert.deepEqual(await prepare(host,input),{kind:"deferred",reason:"stale_request"});
+      assert.equal(reads.length,1); assert.deepEqual(reads[0].result,[]);
+    }
+    assert.equal(batches,0);
+  } finally {sqlite.close();}
 });
