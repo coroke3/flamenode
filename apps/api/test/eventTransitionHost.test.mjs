@@ -96,7 +96,10 @@ test("MIG-0652 U02 T04: rename retains the old blocked URL until tombstone is pe
   assert.equal(copied.oldEventId, "old");
   assert.deepEqual(r2.saved.entities.filter(x => x.entity_type === "event").map(x=>x.entity_id).sort(), ["new", "old"]);
   await preCommitEventVisibilityRenameTombstone({
-    eventId: "old", fenceToken: "vf2", reason: "event_id_rename_old_cleanup",
+    eventId: "old",
+    fenceToken: "vf2",
+    expectedPreviousFenceToken: "vf2",
+    reason: "event_id_rename_old_cleanup",
   }, host);
   assert.equal(r2.saved.entities.find(x=>x.entity_id==="old").fence_token, "vf2");
   await assert.rejects(preCommitEventVisibilityFenceRename({

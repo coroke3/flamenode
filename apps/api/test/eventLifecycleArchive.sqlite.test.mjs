@@ -320,8 +320,9 @@ test("MIG-0652 U04: same-revision visibility drift rejects the stale archive pla
         assert.equal(f.bucket.manifest, null);
       } else {
         assert.ok(f.timeline.indexOf("r2.put") < f.timeline.indexOf("d1.batch"));
-        assert.equal(f.bucket.manifest.entities.some(entry => entry.entity_id === EVENT), false,
-          "compensate only the failed archive's block");
+        assert.equal(f.bucket.manifest.entities.some(entry =>
+          entry.entity_type === "event" && entry.entity_id === EVENT && !!entry.fence_token
+        ), true, "a concurrent private transition retains the fail-closed R2 block");
       }
     } finally {
       globalThis.caches = oldCache;
