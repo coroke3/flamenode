@@ -1192,6 +1192,7 @@ export async function runBoundedAuditRetentionCandidate(db: AnyDb): Promise<Heal
   let remainingBytes = RETENTION_DIAGNOSTIC_MAX_ENCODED_SAMPLE_BYTES;
   const encoder = new TextEncoder();
   const samples: string[] = [];
+  const seenAuditIds = new Set<string>();
   for (const row of rows) {
     if (diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 2, "total_candidates")) !== count ||
         diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 3, "sample_ok")) !== 1) {
@@ -1211,6 +1212,10 @@ export async function runBoundedAuditRetentionCandidate(db: AnyDb): Promise<Heal
       remainingBytes -= encoder.encode(JSON.stringify(field)).byteLength;
       if (remainingBytes < 0) throw new Error("oversized retention diagnostic identifier");
     }
+    // Each selected audit row has a distinct primary key. A duplicated
+    // decoded identifier cannot establish the requested sample receipt.
+    if (seenAuditIds.has(id)) throw new Error("duplicate retention diagnostic identifier");
+    seenAuditIds.add(id);
     samples.push(`${id} ${tableName}`);
   }
   return {
