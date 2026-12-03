@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Public site build budget preflight checker (MIG-0406 / Recipe R-BUILD / Runtime N).
- * Enforces Cloudflare Workers Static Assets quota (max 20,000 files per version).
+ * Enforces Cloudflare Workers Static Assets quotas (20,000 files/version and
+ * 25 MiB/file). https://developers.cloudflare.com/workers/platform/limits/
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -10,6 +11,7 @@ import { fileURLToPath } from "node:url";
 
 export const MAX_ALLOWED_FILES = 20_000;
 export const WARN_THRESHOLD_FILES = 18_000;
+export const MAX_ASSET_BYTES = 25 * 1024 * 1024;
 
 export const CATEGORY_EXTENSIONS = Object.freeze({
   html: new Set([".html", ".htm"]),
@@ -32,16 +34,23 @@ export function categorizeFile(filePath) {
 
 export function analyzeDistFiles(distDir, options = {}) {
   const maxAllowed = options.maxAllowed ?? MAX_ALLOWED_FILES;
-  const warnThreshold = options.warnThreshold ?? WARN_THRESHOLD_FILES;
+  const warnThreshold = options.warnThreshold ?? Math.min(WARN_THRESHOLD_FILES, maxAllowed);
+  if (!Number.isSafeInteger(maxAllowed) || maxAllowed < 1 || maxAllowed > MAX_ALLOWED_FILES ||
+      !Number.isSafeInteger(warnThreshold) || warnThreshold < 1 || warnThreshold > maxAllowed) {
+    throw new Error("Invalid static asset count budget");
+  }
 
   if (!fs.existsSync(distDir)) {
     throw new Error(`Build output directory not found: ${distDir}`);
   }
   // Following a symlinked dist root can inspect a different asset tree than
   // the one deployed. The preflight must not report a quota PASS for it.
-  if (fs.lstatSync(distDir).isSymbolicLink()) {
+  const rootInfo = fs.lstatSync(distDir);
+  if (rootInfo.isSymbolicLink()) {
     throw new Error(`Build output directory is a symbolic link: ${distDir}`);
   }
+
+  if (!rootInfo.isDirectory()) throw new Error(`Build output is not a directory: ${distDir}`);
 
   const breakdown = {
     html: 0,
@@ -54,6 +63,7 @@ export function analyzeDistFiles(distDir, options = {}) {
   };
 
   const files = [];
+  let largestAssetBytes = 0;
 
   function walk(currentDir) {
     const entries = fs.readdirSync(currentDir, { withFileTypes: true });
@@ -68,9 +78,18 @@ export function analyzeDistFiles(distDir, options = {}) {
       if (entry.isDirectory()) {
         walk(fullPath);
       } else if (entry.isFile()) {
+        const relative = path.relative(distDir, fullPath).replaceAll(path.sep, "/");
+        const info = fs.lstatSync(fullPath);
+        if (!info.isFile()) throw new Error(`Non-regular file in build output: ${relative}`);
+        if (info.size > MAX_ASSET_BYTES) {
+          throw new Error(`Static asset exceeds ${MAX_ASSET_BYTES} bytes: ${relative} (${info.size} bytes)`);
+        }
+        largestAssetBytes = Math.max(largestAssetBytes, info.size);
         const category = categorizeFile(fullPath);
         breakdown[category] = (breakdown[category] || 0) + 1;
-        files.push(path.relative(distDir, fullPath).replaceAll(path.sep, "/"));
+        files.push(relative);
+      } else {
+        throw new Error(`Non-regular file in build output: ${path.relative(distDir, fullPath).replaceAll(path.sep, "/")}`);
       }
     }
   }
@@ -78,12 +97,15 @@ export function analyzeDistFiles(distDir, options = {}) {
   walk(distDir);
 
   const totalFiles = files.length;
+  if (totalFiles === 0) throw new Error("Empty build output; no static asset quota evidence");
   const margin = maxAllowed - totalFiles;
   const status = totalFiles > maxAllowed ? "EXCEEDED" : totalFiles >= warnThreshold ? "WARNING" : "OK";
 
   return {
     distDir,
     totalFiles,
+    largestAssetBytes,
+    maxAssetBytes: MAX_ASSET_BYTES,
     maxAllowed,
     warnThreshold,
     margin,
@@ -100,6 +122,8 @@ export function runPreflightCheck(distDir, options = {}) {
   console.log(`[build-budget] Total files: ${result.totalFiles} / ${result.maxAllowed} (Margin: ${result.margin})`);
   console.log(`[build-budget] Breakdown: HTML=${result.breakdown.html}, JS=${result.breakdown.js}, CSS=${result.breakdown.css}, Font=${result.breakdown.font}, Image=${result.breakdown.image}, Redirects=${result.breakdown.redirect}, Other=${result.breakdown.other}`);
 
+  console.log(`[build-budget] Largest asset: ${result.largestAssetBytes} / ${result.maxAssetBytes} bytes`);
+
   if (result.status === "EXCEEDED") {
     const msg = `[build-budget] FAILED: Total static assets (${result.totalFiles}) exceed Cloudflare limit of ${result.maxAllowed} files/version by ${result.totalFiles - result.maxAllowed}!`;
     console.error(msg);
@@ -109,7 +133,7 @@ export function runPreflightCheck(distDir, options = {}) {
   if (result.status === "WARNING") {
     console.warn(`[build-budget] WARNING: Total static assets (${result.totalFiles}) exceed warning threshold of ${result.warnThreshold} files (approaching limit of ${result.maxAllowed}).`);
   } else {
-    console.log(`[build-budget] PASS: Static asset quota within safe capacity.`);
+    console.log(`[build-budget] PASS: Local static asset file count and individual size within budget (not deployment evidence).`);
   }
 
   return result;
