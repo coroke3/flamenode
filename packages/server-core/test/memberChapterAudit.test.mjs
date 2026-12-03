@@ -125,3 +125,29 @@ test("MIG-0650 SA-085: keyed chapter delta retains legacy sort and full-size par
   reordered[1499].note = "changed";
   assert.equal(managedChapterRowsEqual(full, reordered), false);
 });
+
+test("MIG-0650 SA-085: unique left IDs reject right-only duplicates, legacy IDs and early mismatches", () => {
+  const left = [
+    row({ id: "a", chapter_time: 1 }),
+    row({ id: "b", chapter_time: 2 }),
+    row({ id: "c", chapter_time: 3 }),
+  ];
+  for (const ids of [
+    ["a", "a", "c"], ["a", "b", "b"], ["a", "b", "日本語"],
+    ["a", "\ud800", "c"], ["a", "b", "missing"],
+  ]) {
+    const right = left.map((r, i) => ({ ...r, id: ids[i] }));
+    assert.equal(managedChapterRowsEqual(left, right), false);
+    assert.equal(managedChapterRowsEqual(right, left), false);
+  }
+  assert.equal(managedChapterRowsEqual(left, [
+    { ...left[0], note: "changed" }, left[2], left[1],
+  ]), false);
+  assert.equal(managedChapterRowsEqual(left, [
+    { ...left[2], created_at: 0 }, { ...left[0], updated_at: 1000 }, left[1],
+  ]), true);
+  // Legacy duplicate-left behavior stays order-sensitive on equal sort keys.
+  const duplicate = [row({ id: "a", note: "first" }), row({ id: "a", note: "second" })];
+  assert.equal(managedChapterRowsEqual(duplicate, [...duplicate].reverse()), false);
+  assert.equal(managedChapterRowsEqual(duplicate, duplicate.map(r => ({ ...r }))), true);
+});
