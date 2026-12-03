@@ -6777,6 +6777,104 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("S2 youtube-sync rejects non-scalar SQLite storage before D1 transfer", async () => {
+    const wideId = "bb-youtube-storage-wide", smallId = "bb-youtube-storage-small";
+    const at = 4_000_000_000;
+    const path = "/ops/youtube-sync?sync_status=failed";
+    const numeric = ["duration_seconds", "view_count", "synced_at", "updated_at"];
+    const textFields = ["video_id", "title", "creator_name", "youtube_video_id",
+      "visibility_status", "youtube_privacy_status", "youtube_availability_status",
+      "sync_status", "sync_error"];
+    sqlite.exec("SAVEPOINT youtube_sync_storage");
+    try {
+      for (const [id, offset] of [[wideId, 1], [smallId, 0]]) {
+        ins("videos", { id, title: id, submitted_by_user_id: "u_zed_user", creator_display_name: "n",
+          youtube_video_id: "yt-" + id, visibility_status: "public", created_at: at });
+        ytMeta(id, { status: "failed", error: "", synced: nowS, updated: at + offset });
+      }
+      const baseline = await get(path);
+      assert.equal(baseline.body.rows[0].video_id, wideId);
+      assert.equal(baseline.body.rows[1].video_id, smallId);
+      const original = sqlite.prepare("SELECT * FROM video_youtube_metadata WHERE video_id=?").get(wideId);
+      const capture = async () => {
+        const d1 = createD1(sqlite);
+        const receipts = [];
+        const prepare = d1.prepare;
+        d1.prepare = sql => {
+          const statement = prepare(sql), bind = statement.bind;
+          statement.bind = (...values) => {
+            const bound = bind(...values), all = bound.all;
+            bound.all = async () => {
+              const result = await all();
+              if (sql.includes("__raw_text_overflow")) receipts.push(result.results);
+              return result;
+            };
+            return bound;
+          };
+          return statement;
+        };
+        return { result: await get(path, { d1 }), receipts };
+      };
+      const assertSuffix = (observed, label, expectedPrefix) => {
+        const {result, receipts} = observed;
+        assert.equal(receipts.length, 1, label);
+        const rows = receipts[0];
+        let overflow = false;
+        let transferred = 0;
+        for (const row of rows) {
+          if (row.__raw_text_overflow === 1) overflow = true;
+          else assert.equal(row.__raw_text_overflow, 0, label);
+          if (overflow) {
+            assert.equal(row.__raw_text_overflow, 1, label);
+            assert.ok(textFields.every(key => row[key] === ""), label);
+            assert.ok(numeric.every(key => row[key] === null), label);
+          }
+          for (const key of textFields) {
+            assert.ok(row[key] === null || typeof row[key] === "string", label);
+            transferred += Buffer.byteLength(row[key] ?? "", "utf8");
+          }
+          for (const key of numeric) assert.ok(row[key] === null || typeof row[key] === "number", label);
+        }
+        assert.equal(overflow, true, label);
+        assert.ok(transferred <= 48 * 1024, label);
+        assert.equal(result.body.truncated, true, label);
+        assert.equal(result.body.hasMore, baseline.body.hasMore, label);
+        assert.deepEqual(result.body.filters, baseline.body.filters, label);
+        assert.deepEqual(result.body.rows, expectedPrefix, label);
+        assert.equal(result.stats.statements, 2, label);
+        assert.equal(result.stats.writes, 0, label);
+        assert.equal(result.stats.batches, 0, label);
+      };
+      for (const field of numeric) {
+        for (const payload of ["bad", "x".repeat(200000), "あ".repeat(24000),
+          Buffer.from([1]), Buffer.alloc(100000, 1)]) {
+          sqlite.prepare("UPDATE video_youtube_metadata SET " + field + "=? WHERE video_id=?").run(payload,wideId);
+          const storage = sqlite.prepare("SELECT typeof(" + field + ") AS kind FROM video_youtube_metadata WHERE video_id=?").get(wideId).kind;
+          assert.ok(["text","blob"].includes(storage),field);
+          assertSuffix(await capture(), field+"/"+storage+"/"+payload.length, []);
+          sqlite.prepare("UPDATE video_youtube_metadata SET " + field + "=? WHERE video_id=?").run(original[field],wideId);
+        }
+      }
+      for (const [table, key, field] of [["videos","id","title"],["videos","id","creator_display_name"],
+        ["video_youtube_metadata","video_id","sync_error"],["video_youtube_metadata","video_id","youtube_privacy_status"]]) {
+        const originalText = sqlite.prepare("SELECT " + field + " AS value FROM " + table + " WHERE " + key + "=?").get(wideId).value;
+        for (const payload of [Buffer.from([1]),Buffer.alloc(100000,1)]) {
+          sqlite.prepare("UPDATE " + table + " SET " + field + "=? WHERE " + key + "=?").run(payload,wideId);
+          assertSuffix(await capture(), field+"/blob/"+payload.length, []);
+          sqlite.prepare("UPDATE " + table + " SET " + field + "=? WHERE " + key + "=?").run(originalText,wideId);
+        }
+      }
+      sqlite.prepare("UPDATE video_youtube_metadata SET duration_seconds=? WHERE video_id=?").run("late-corruption",smallId);
+      assertSuffix(await capture(),"valid prefix",[baseline.body.rows[0]]);
+      sqlite.prepare("UPDATE video_youtube_metadata SET duration_seconds=? WHERE video_id=?").run(baseline.body.rows[1].duration_seconds,smallId);
+      const restored = await get(path);
+      assert.deepEqual(restored.body,baseline.body,"valid storage remains exactly compatible");
+    } finally {
+      sqlite.exec("ROLLBACK TO youtube_sync_storage; RELEASE youtube_sync_storage");
+    }
+  });
+
   // ---------------- S2 byte budget for the ops lists (UTF-8 bytes, first row included) ----------------
   const OPS_BYTE_CASES = [
     {

@@ -1697,6 +1697,12 @@ adminOpsRoutes.get("/youtube-sync", async (c) => {
   type AdminYoutubeSyncDbRow = AdminYoutubeSyncResponse["rows"][number] & {
     __raw_text_overflow: number;
   };
+  // SQLite affinity does not enforce storage class in non-STRICT tables.
+  // A TEXT/BLOB in a numeric column, or a BLOB in a TEXT column, cannot
+  // be a scalar DTO receipt. Charge it an overflowing weight and mask
+  // every projected field in that row and the suffix before D1 transfer.
+  // Valid INTEGER/REAL/NULL values, including missing left-join metadata,
+  // retain their existing representation and ordering.
   const { results } = await c.env.DB.prepare(
     `WITH limits(max_raw_text_bytes) AS (VALUES (?)),
      top AS MATERIALIZED (
@@ -1707,6 +1713,21 @@ adminOpsRoutes.get("/youtube-sync", async (c) => {
          m.duration_seconds AS duration_seconds, m.view_count AS view_count,
          m.sync_status AS sync_status, m.sync_error AS sync_error,
          m.synced_at AS synced_at, m.updated_at AS updated_at,
+         CASE WHEN
+           typeof(v.id) <> 'text' OR typeof(v.title) <> 'text' OR
+           typeof(v.visibility_status) <> 'text' OR
+           typeof(v.creator_display_name) NOT IN ('text', 'null') OR
+           typeof(v.youtube_video_id) NOT IN ('text', 'null') OR
+           typeof(m.youtube_privacy_status) NOT IN ('text', 'null') OR
+           typeof(m.youtube_availability_status) NOT IN ('text', 'null') OR
+           typeof(m.sync_status) NOT IN ('text', 'null') OR
+           typeof(m.sync_error) NOT IN ('text', 'null') OR
+           typeof(m.duration_seconds) NOT IN ('integer', 'real', 'null') OR
+           typeof(m.view_count) NOT IN ('integer', 'real', 'null') OR
+           typeof(m.synced_at) NOT IN ('integer', 'real', 'null') OR
+           typeof(m.updated_at) NOT IN ('integer', 'real', 'null')
+         THEN (SELECT max_raw_text_bytes + 1 FROM limits)
+         ELSE
          COALESCE(length(CAST(v.id AS BLOB)), 0) +
          COALESCE(length(CAST(v.title AS BLOB)), 0) +
          COALESCE(length(CAST(v.creator_display_name AS BLOB)), 0) +
@@ -1715,7 +1736,8 @@ adminOpsRoutes.get("/youtube-sync", async (c) => {
          COALESCE(length(CAST(m.youtube_privacy_status AS BLOB)), 0) +
          COALESCE(length(CAST(m.youtube_availability_status AS BLOB)), 0) +
          COALESCE(length(CAST(m.sync_status AS BLOB)), 0) +
-         COALESCE(length(CAST(m.sync_error AS BLOB)), 0) AS raw_text_bytes,
+         COALESCE(length(CAST(m.sync_error AS BLOB)), 0)
+         END AS raw_text_bytes,
          COALESCE(m.updated_at, v.updated_at, v.created_at) AS sort_at
        FROM videos v LEFT JOIN video_youtube_metadata m ON m.video_id = v.id
        ${where}
@@ -1738,12 +1760,12 @@ adminOpsRoutes.get("/youtube-sync", async (c) => {
        CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.visibility_status ELSE '' END AS visibility_status,
        CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.youtube_privacy_status ELSE '' END AS youtube_privacy_status,
        CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.youtube_availability_status ELSE '' END AS youtube_availability_status,
-       bounded.duration_seconds AS duration_seconds,
-       bounded.view_count AS view_count,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.duration_seconds ELSE NULL END AS duration_seconds,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.view_count ELSE NULL END AS view_count,
        CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.sync_status ELSE '' END AS sync_status,
        CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.sync_error ELSE '' END AS sync_error,
-       bounded.synced_at AS synced_at,
-       bounded.updated_at AS updated_at,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.synced_at ELSE NULL END AS synced_at,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.updated_at ELSE NULL END AS updated_at,
        CASE WHEN bounded.cumulative_raw_text_bytes > limits.max_raw_text_bytes THEN 1 ELSE 0 END AS __raw_text_overflow
      FROM bounded CROSS JOIN limits
      ORDER BY bounded.ordinal`,
