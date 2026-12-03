@@ -957,7 +957,7 @@ test("U01 viewer patches retain public base and lose write ownership on auth deg
     operatorOverrideAllowed: false, viewerXId: "active", viewerXIdNotice: null,
     slots: [
       { id: "a", display_name: "me", reserved_x_id: "private-reserved",
-        profile_x_user_id: "private-profile", submitted_icon_url: "https://private.invalid/icon",
+        profile_x_user_id: "active", submitted_icon_url: "https://private.invalid/icon",
         group_key: "own-group", x_user_id: "active",
         is_owned_by_viewer: true, viewer_relation: "active" },
       { id: "NOT_IN_PUBLIC_BASE", is_owned_by_viewer: true, viewer_relation: "active" },
@@ -982,7 +982,7 @@ test("U01 viewer patches retain public base and lose write ownership on auth deg
     assert.equal(locked[0][key] ?? null, null, `denied viewer must not expose ${key}`);
   }
   assert.equal(merged[0].x_user_id, "active", "permitted viewer still receives scoped data");
-  assert.equal(merged[0].profile_x_user_id, "private-profile");
+  assert.equal(merged[0].profile_x_user_id, "active");
 });
 
 test("U01 Active X changed event invalidates old identity before refetch resolves", async () => {
@@ -3133,7 +3133,8 @@ test("U03ai private slot identity and grouping follow the CURRENT actor relation
   for (const relation of ["active", "unassigned", "account_other", "none"]) {
     const owned = relation === "active" || relation === "unassigned";
     const raw = { ...privateFields, viewer_relation: relation, is_owned_by_viewer: owned,
-      group_key: owned ? "private-group" : null, x_user_id: relation === "active" ? "actor" : null };
+      group_key: owned ? "private-group" : null, x_user_id: relation === "active" ? "actor" : null,
+      profile_x_user_id: relation === "active" ? "actor" : relation === "unassigned" ? null : privateFields.profile_x_user_id };
     const overlay = parse([raw]);
     assert.ok(overlay);
     assert.equal(overlay.actionRowsComplete, relation !== "none");
@@ -3141,7 +3142,7 @@ test("U03ai private slot identity and grouping follow the CURRENT actor relation
     const [visible] = mergeViewerSlotOverlay(base, overlay, true);
     assert.equal(visible.display_name, relation === "none" ? "public" : "private");
     assert.equal(visible.reserved_x_id, relation === "none" ? "public-x" : "private-x");
-    assert.equal(visible.profile_x_user_id, relation === "none" ? "public-profile" : "private-profile");
+    assert.equal(visible.profile_x_user_id, relation === "none" ? "public-profile" : raw.profile_x_user_id ?? "public-profile");
     assert.equal(visible.submitted_icon_url, relation === "none" ? "/public-icon" : "/private-icon");
     assert.equal(visible.is_owned_by_viewer, owned);
     assert.equal(visible.group_key, "public-group");
@@ -3285,4 +3286,69 @@ test("U03aj viewer-only retry recovers even when entry is closed, without replay
     globalThis.IS_REACT_ACT_ENVIRONMENT=previousAct;
     dom.window.close();
   }
+});
+
+test("MIG-0514 U03ao: explicit owned RH-014 profile and actor IDs must originate from the same slot", async () => {
+  const { parseSlotViewerOverlay, mergeViewerSlotOverlay } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const flags = {
+    loggedIn: true, authUnavailable: false, isBanned: false, needsTermsAcceptance: false,
+    canReserveSlot: true, canPost: true, operatorOverrideAllowed: false, viewerXId: "viewer",
+    viewerXIdNotice: null,
+  };
+  const sibling = { id: "valid", viewer_relation: "active", is_owned_by_viewer: true,
+    display_name: "valid name", reserved_x_id: "historical", group_key: "viewer-group-2",
+    x_user_id: "current", profile_x_user_id: "current", submitted_icon_url: null };
+  const base = [{ id: "s", display_name: "public", reserved_x_id: "public-x", profile_x_user_id: "public-profile" },
+    { id: "valid" }];
+  const omitted = Symbol("omitted");
+  const actors = [null, "", "x", "X", "x/legacy", "  ", ".", "\uD800", 123, false, omitted];
+  const profiles = [null, "", "x", "X", "x/legacy", "  ", ".", "\uD800", "foreign", 123, false, omitted];
+  for (const relation of ["active", "unassigned"]) {
+    for (const actor of actors) {
+      for (const profile of profiles) {
+        const row = { id: "s", viewer_relation: relation, is_owned_by_viewer: true,
+          display_name: "private name", reserved_x_id: "old-reservation-id",
+          group_key: "viewer-group-1", submitted_icon_url: null };
+        if (actor !== omitted) row.x_user_id = actor;
+        if (profile !== omitted) row.profile_x_user_id = profile;
+        const valid = actor === omitted || profile === omitted ||
+          ((actor === null || typeof actor === "string") && profile === (actor || null));
+        const result = parseSlotViewerOverlay({ ...flags, slots: [row, sibling] });
+        assert.ok(result);
+        assert.deepEqual(result.slots.map(s => s.id), valid ? ["s", "valid"] : ["valid"]);
+        const merged = mergeViewerSlotOverlay(base, result, true);
+        assert.equal(merged[0].is_owned_by_viewer, valid);
+        assert.equal(merged[0].display_name, valid ? "private name" : "public");
+        assert.equal(merged[0].reserved_x_id, valid ? "old-reservation-id" : "public-x");
+        assert.equal(merged[0].profile_x_user_id,
+          valid && typeof profile === "string" && profile.length ? profile : "public-profile");
+        assert.equal(merged[1].is_owned_by_viewer, true);
+        assert.equal(merged[1].profile_x_user_id, "current");
+        if (!valid) assert.equal(result.actionRowsComplete, false);
+        const denied = mergeViewerSlotOverlay(base, result, false);
+        assert.equal(denied[0].is_owned_by_viewer, false);
+        assert.equal(denied[0].profile_x_user_id, "public-profile");
+      }
+    }
+  }
+  // A same-account alternate X intentionally has a profile ID but no actor
+  // X or private group. Never equate reserved_x_id or viewerXId to it.
+  const alternate = { ...sibling, id: "s", viewer_relation: "account_other",
+    is_owned_by_viewer: false, x_user_id: null, group_key: null,
+    profile_x_user_id: "alternate", reserved_x_id: "historical" };
+  const receipt = parseSlotViewerOverlay({ ...flags, slots: [alternate] });
+  assert.equal(receipt.actionRowsComplete, true);
+  const [visible] = mergeViewerSlotOverlay(base, receipt, true);
+  assert.equal(visible.profile_x_user_id, "alternate");
+  assert.equal(visible.reserved_x_id, "historical");
+  assert.equal(visible.x_user_id, null);
+  assert.equal(visible.is_owned_by_viewer, false);
+  // Explicitly inconsistent duplicate remains ambiguous, even if one row
+  // by itself would be valid.
+  const duplicate = parseSlotViewerOverlay({ ...flags, slots: [
+    sibling, { ...sibling, profile_x_user_id: "foreign" },
+  ] });
+  assert.deepEqual(duplicate.slots, []);
+  assert.equal(duplicate.actionRowsComplete, false);
 });

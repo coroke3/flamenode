@@ -77,6 +77,18 @@ function parseSlot(value: unknown): SlotViewerOverlaySlot | null {
   const relationAllowsOwnership =
     relation === "active" || relation === "unassigned";
   if (row.is_owned_by_viewer !== relationAllowsOwnership) return null;
+  // CURRENT and Hono project the owned slot's profile_x_user_id and
+  // x_user_id from the very same raw slot.x_user_id. Empty legacy X
+  // strings produce a null profile. The reservation-time snapshot
+  // (reserved_x_id) may legitimately differ and is never compared.
+  // Preserve tolerant display for older partial rows, but don't admit
+  // an explicitly contradictory pair or guess a replacement identity.
+  if (relationAllowsOwnership && Object.hasOwn(row, "x_user_id") &&
+      Object.hasOwn(row, "profile_x_user_id")) {
+    const actor = row.x_user_id;
+    if ((actor !== null && typeof actor !== "string") ||
+        row.profile_x_user_id !== (actor || null)) return null;
+  }
   return {
     id: row.id,
     display_name: nullableString(row.display_name),
