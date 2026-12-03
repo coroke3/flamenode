@@ -2953,6 +2953,69 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0638 U02: globally unique software aliases roll back the entire composite-key upsert", async () => {
+    for (const collision of ["inter-row", "existing-owner"]) {
+      resetAllCaches();
+      const { curSqlite, honoSqlite, honoD1, callHono, callCurrent } = createFixture();
+      try {
+        for (const db of [curSqlite, honoSqlite]) {
+          insert(db, "software_catalog", {
+            id: "sw-second", name: "Second Soft", normalized_name: "second soft", created_at: 100, updated_at: 100,
+          });
+          insert(db, "software_aliases", {
+            software_id: "sw-base", normalized_alias: "base alias", alias: "Base alias",
+          });
+        }
+        const input = {
+          table: "software_aliases", mode: "upsert",
+          rows: [
+            { software_id: "sw-base", normalized_alias: "candidate alias", alias: "Must roll back" },
+            { software_id: "sw-second", normalized_alias: collision === "inter-row" ? "candidate alias" : "base alias", alias: "Collision" },
+          ],
+        };
+        const dryCur = await callCurrent(currentImportRoute, "POST", "/import", { ...input, dryRun: true });
+        const dryHono = await callHono("POST", "/import", { ...input, dryRun: true });
+        assert.equal(dryCur.status, 200, dryCur.text);
+        assert.equal(dryHono.status, 200, dryHono.text);
+        const snapshot = db => ({
+          rows: db.prepare("SELECT * FROM software_aliases ORDER BY software_id, normalized_alias").all(),
+          nonces: db.prepare("SELECT * FROM spreadsheet_import_runs ORDER BY rowid").all(),
+          audits: allAudits(db),
+          queue: allQueueRows(db),
+        });
+        const beforeCur = snapshot(curSqlite);
+        const beforeHono = snapshot(honoSqlite);
+        assert.equal(beforeCur.nonces.at(-1).consumed_at, null);
+        assert.equal(beforeHono.nonces.at(-1).consumed_at, null);
+        const beforeBatches = honoD1.stats.batches;
+        const beforeReads = honoD1.stats.reads;
+        const beforeWrites = honoD1.stats.writes;
+        const appliedCur = await callCurrent(currentImportRoute, "POST", "/import", {
+          ...input, previewToken: dryCur.body.previewToken,
+        });
+        const appliedHono = await callHono("POST", "/import", {
+          ...input, previewToken: dryHono.body.previewToken,
+        });
+        assert.equal(appliedCur.status, 400, appliedCur.text);
+        assert.equal(appliedHono.status, appliedCur.status, appliedHono.text);
+        assert.deepEqual(appliedHono.body, { error: "unique_violation" });
+        assert.deepEqual(appliedHono.body, appliedCur.body);
+        assert.match(appliedHono.headers.get("cache-control"), /private.*no-store/);
+        assert.equal(honoD1.stats.batches, beforeBatches + 1, "collision is rejected inside the single atomic batch");
+        assert.equal(honoD1.stats.reads - beforeReads, 4, "three middleware reads plus one combined preflight");
+        assert.equal(honoD1.stats.writes, beforeWrites, "no out-of-batch write");
+        assert.deepEqual(snapshot(curSqlite), beforeCur);
+        assert.deepEqual(snapshot(honoSqlite), beforeHono);
+        assert.deepEqual(curSqlite.prepare("PRAGMA foreign_key_check").all(), []);
+        assert.deepEqual(honoSqlite.prepare("PRAGMA foreign_key_check").all(), []);
+      } finally {
+        resetAllCaches();
+        curSqlite.close();
+        honoSqlite.close();
+      }
+    }
+  });
+
   test("MIG-0638 U02: software_aliases composite-key UPSERT combines snapshot and FK receipt", async () => {
     resetAllCaches();
     const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
