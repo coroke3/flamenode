@@ -2860,7 +2860,8 @@ if (runUnderRootTsx(import.meta.url)) {
     const prefix = "__mig0638$software_aliases$";
     const inputs = [
       { software_id: "sw-base", normalized_alias: "base alias", alias: "Changed first" },
-      { software_id: "sw-second", normalized_alias: "base alias", alias: "Changed second" },
+      // normalized_alias is globally unique, even across different software IDs.
+      { software_id: "sw-second", normalized_alias: "second alias", alias: "Changed second" },
     ];
     let getterCalls = 0;
     function intercept(fault) {
