@@ -15,6 +15,7 @@ test("MIG-0509 T07: R2 trending 200 returns exact JSON without exposing token or
   const result=await readR2Json({...opts,fetchFn:async(url,init)=>{
     calls++;
     assert.equal(init.method,"GET");
+    assert.equal(init.redirect,"error");
     assert.equal(init.headers.Authorization,"Bearer "+opts.token);
     assert.equal(url,"https://api.cloudflare.com/client/v4/accounts/"+opts.accountId+
       "/r2/buckets/flamenode-storage/objects/analytics/trending.json");
@@ -40,6 +41,47 @@ test("MIG-0509 U02: stream budget enforces 2MiB without trusting content-length"
   const headerResponse=()=>new Response("{}",{status:200,headers:{"content-length":String(MAX_R2_JSON_BYTES+1)}});
   await assert.rejects(readR2Json({...opts,fetchFn:async()=>headerResponse()}),/byte budget/);
   await assert.rejects(readR2Json({accountId:"bad",bucket:opts.bucket,key:opts.key,token:opts.token}),/R2 read requires/);
+});
+
+test("MIG-0509 U02: R2 fragmented response keeps exact bytes and failure precedence",async()=>{
+  const enc=new TextEncoder();
+  const data={value:"a".repeat(4081)+"😀中\uFEFF\t\u0000"+"z".repeat(8192)};
+  const payload=enc.encode("\uFEFF"+JSON.stringify(data));
+  // The first supplementary code point spans the initial 4096-byte growth boundary.
+  assert.equal(payload.findIndex(byte=>byte===0xf0),4094);
+  const malformed=Uint8Array.from([0x22,0xff,0x22]);
+  function stream(bytes,widths,{fail=false}={}){
+    let offset=0,index=0,empty=false;
+    return new ReadableStream({
+      pull(controller){
+        if(offset===bytes.length){
+          if(fail)controller.error(new Error("private provider detail"));
+          else controller.close();
+          return;
+        }
+        if(!empty){empty=true;controller.enqueue(new Uint8Array());return;}
+        empty=false;
+        const end=Math.min(bytes.length,offset+widths[index++%widths.length]);
+        controller.enqueue(bytes.subarray(offset,end));offset=end;
+      },
+    },{highWaterMark:0});
+  }
+  for(const widths of [[1],[2,4093,7],[payload.byteLength]]){
+    const body=stream(payload,widths);
+    assert.deepEqual(await readR2Json({...opts,maxBytes:payload.byteLength,
+      fetchFn:async()=>new Response(body,{headers:{"content-length":"1"}})}),data);
+    assert.equal(body.locked,false);
+  }
+  for(const [bytes,budget,fail,message] of [
+    [malformed,3,false,"R2 object is not valid UTF-8 JSON"],
+    [malformed,2,false,"R2 object exceeds build JSON byte budget"],
+    [malformed,3,true,"R2 read failed (stream)"],
+    [new Uint8Array(),1,false,"R2 object is not valid UTF-8 JSON"],
+  ]){
+    const body=stream(bytes,[1],{fail});
+    await assert.rejects(readR2Json({...opts,maxBytes:budget,fetchFn:async()=>new Response(body)}),{message});
+    assert.equal(body.locked,false);
+  }
 });
 
 test("MIG-0509 U02/U03: CLI mutually excludes trending-file and --trending-r2",()=>{
@@ -143,4 +185,87 @@ test("MIG-0509 regression: Astro and budget children never inherit unrelated cre
   assert.equal(result.OTHER_SAFE, "preserved");
   assert.equal(result.FLAMENODE_SNAPSHOT_DIR, "/tmp/public-snapshot");
   assert.equal(result.FLAMENODE_SNAPSHOT_GENERATION, "new-generation");
+});
+
+test("MIG-0509 U02: R2 terminal rejection and missing-object disposal never await a stalled cancellation",async()=>{
+  const pending=Symbol("pending");
+  for(const [status,headers,chunk,error] of [
+    [404,{},null,null],
+    [401,{},null,"R2 read failed (status=401)"],
+    [503,{},null,"R2 read failed (status=503)"],
+    [200,{"content-length":"5"},null,"R2 object exceeds build JSON byte budget"],
+    [200,{},new Uint8Array(5),"R2 object exceeds build JSON byte budget"],
+  ]){
+    for(const rejectCancel of [false,true]){
+      let settle,cancels=0,calls=0;
+      const cancellation=new Promise((resolve,reject)=>{settle=rejectCancel?reject:resolve;});
+      const body=new ReadableStream({
+        start(controller){if(chunk)controller.enqueue(chunk);},
+        cancel(){cancels++;return cancellation;},
+      });
+      const result=readR2Json({...opts,maxBytes:4,fetchFn:async()=>{
+        calls++;return new Response(body,{status,headers});
+      }}).then(value=>({value}),failure=>({error:failure.message}));
+      try{
+        const observed=await Promise.race([result,new Promise(resolve=>setImmediate(()=>resolve(pending)))]);
+        assert.deepEqual(observed,error===null?{value:null}:{error});
+        assert.equal(cancels,1);
+        assert.equal(body.locked,false);
+        assert.equal(calls,1);
+      }finally{
+        settle(rejectCancel?new Error("cancel failed"):undefined);
+        // Consume late rejection in the negative control too, when cancellation was never requested.
+        await cancellation.catch(()=>undefined);
+        await result;
+      }
+    }
+  }
+});
+
+test("MIG-0509 U02: R2 stream failures cannot spoof the byte-budget error or expose provider details",async()=>{
+  for(const failure of [new Error("provider secret-from-test byte budget"),
+    Object.defineProperty(new Error("provider"),"message",{get(){throw new Error("private getter");}})]){
+    const body=new ReadableStream({start(controller){controller.error(failure);}});
+    await assert.rejects(readR2Json({...opts,fetchFn:async()=>new Response(body)}),{
+      message:"R2 read failed (stream)",
+    });
+    assert.equal(body.locked,false);
+  }
+});
+
+
+test("MIG-0509 U02: R2 accepts only a direct complete 200 or direct 404",async()=>{
+  const json=JSON.stringify({schema_version:1,items:[{video_id:"a"}]});
+  for(const [status,headers,redirected,message] of [
+    [201,{},false,"R2 read failed (status=201)"],
+    [202,{},false,"R2 read failed (status=202)"],
+    [203,{},false,"R2 read failed (status=203)"],
+    [206,{"content-range":"bytes 0-48/100"},false,"R2 read failed (status=206)"],
+    [226,{},false,"R2 read failed (status=226)"],
+    [200,{"content-range":"bytes 0-48/100"},false,"R2 read failed (incomplete response)"],
+    [200,{},true,"R2 read failed (redirect)"],
+    [404,{},true,"R2 read failed (redirect)"],
+    [302,{},false,"R2 read failed (status=302)"],
+  ]){
+    let calls=0;
+    const response=new Response(json,{status,headers});
+    if(redirected)Object.defineProperty(response,"redirected",{value:true});
+    await assert.rejects(readR2Json({...opts,fetchFn:async(url,init)=>{
+      calls++;
+      assert.equal(init.method,"GET");
+      assert.equal(init.redirect,"error");
+      assert.equal(init.headers.Range,undefined);
+      return response;
+    }}),error=>{
+      assert.equal(error.message,message);
+      assert.equal(String(error).includes(opts.token),false);
+      return true;
+    });
+    assert.equal(calls,1);
+    assert.equal(response.bodyUsed,true);
+  }
+  await assert.rejects(readR2Json({...opts,fetchFn:async(_url,init)=>{
+    assert.equal(init.redirect,"error");
+    throw new Error("redirect refused: "+opts.token);
+  }}),{message:"R2 read failed (network or timeout)"});
 });
