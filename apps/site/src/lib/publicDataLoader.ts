@@ -257,14 +257,18 @@ async function readVerifiedPayload(
   metrics: SnapshotBuildMetrics,
   keyPattern: RegExp,
 ): Promise<unknown> {
-  const manifest = checkedManifest(options.manifest, options.generation, metrics);
+  // A readonly view does not freeze an injected caller's configuration.
+  // Pin this read's generation, manifest membership arrays and byte limit.
+  const { generation, manifest: configuredManifest, maxBytes: configuredMaxBytes } = options;
+  const manifest = checkedManifest(configuredManifest, generation, metrics);
+  const { allowedKeys, blockedKeys } = manifest;
   if (typeof key !== "string" || !keyPattern.test(key)) {
     return reject(metrics, "INVALID_KEY", "Invalid snapshot key");
   }
-  if (manifest.blockedKeys.includes(key) || !manifest.allowedKeys.includes(key)) {
+  if (blockedKeys.includes(key) || !allowedKeys.includes(key)) {
     return reject(metrics, "NOT_PUBLIC", "Snapshot denied by visibility manifest");
   }
-  const maxBytes = options.maxBytes ?? MAX_OBJECT_BYTES;
+  const maxBytes = configuredMaxBytes ?? MAX_OBJECT_BYTES;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_OBJECT_BYTES) {
     return reject(metrics, "INVALID_LIMIT", "Invalid snapshot byte limit");
   }
@@ -274,6 +278,20 @@ async function readVerifiedPayload(
     bytes = await source.read(key);
   } catch {
     return reject(metrics, "SOURCE_UNAVAILABLE", "Snapshot source unavailable");
+  }
+  // Do not let an asynchronous source switch the admitted generation or
+  // policy while bytes are pending. Recheck this key's membership in-place
+  // as well, without copying or revalidating the whole inventory per read.
+  if (options.generation !== generation || options.manifest !== manifest ||
+      manifest.schemaVersion !== 1 || manifest.generation !== generation ||
+      manifest.allowedKeys !== allowedKeys || manifest.blockedKeys !== blockedKeys) {
+    return reject(metrics, "MANIFEST_UNAVAILABLE", "Snapshot admission changed during source read");
+  }
+  if (options.maxBytes !== configuredMaxBytes) {
+    return reject(metrics, "INVALID_LIMIT", "Snapshot byte limit changed during source read");
+  }
+  if (blockedKeys.includes(key) || !allowedKeys.includes(key)) {
+    return reject(metrics, "NOT_PUBLIC", "Snapshot denied by visibility manifest");
   }
   if (!bytes) return reject(metrics, "SNAPSHOT_MISSING", "Public snapshot missing");
   if (!(bytes instanceof Uint8Array) || bytes.byteLength > maxBytes || bytes.byteLength === 0) {
@@ -291,7 +309,7 @@ async function readVerifiedPayload(
   }
   if (!isRecord(parsed)) return reject(metrics, "INVALID_ENVELOPE", "Snapshot envelope invalid");
   const envelope = parsed as SnapshotEnvelope;
-  if (envelope.schemaVersion !== 1 || envelope.generation !== options.generation || envelope.key !== key) {
+  if (envelope.schemaVersion !== 1 || envelope.generation !== generation || envelope.key !== key) {
     return reject(metrics, "GENERATION_MISMATCH", "Snapshot generation, schema or key mismatch");
   }
   if (envelope.visibility !== "public") return reject(metrics, "NOT_PUBLIC", "Snapshot marked nonpublic");

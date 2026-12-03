@@ -196,3 +196,51 @@ test("MIG-0627: snapshot digest rejects nonfinite JSON numbers and unhashable re
   await check(wrap("null","0".repeat(64)),"HASH_MISMATCH");
   await check(wrap('{"items":[]}',"0".repeat(64)),"HASH_MISMATCH");
 });
+
+test("MIG-0627: each snapshot read retains its admitted generation, policy and byte limit", async()=>{
+  const k=LIST_FIRST_PAGE_KEY, payload={items:[]}, newGeneration="replacement-generation";
+  const cases=[
+    ["new generation",o=>{o.generation=newGeneration;},"MANIFEST_UNAVAILABLE",newGeneration],
+    ["both generations",o=>{o.generation=o.manifest.generation=newGeneration;},"MANIFEST_UNAVAILABLE",newGeneration],
+    ["manifest generation",o=>{o.manifest.generation=newGeneration;},"MANIFEST_UNAVAILABLE",generation],
+    ["manifest schema",o=>{o.manifest.schemaVersion=2;},"MANIFEST_UNAVAILABLE",generation],
+    ["manifest replaced",o=>{o.manifest={...o.manifest};},"MANIFEST_UNAVAILABLE",generation],
+    ["allowed array replaced",o=>{o.manifest.allowedKeys=[k];},"MANIFEST_UNAVAILABLE",generation],
+    ["blocked array replaced",o=>{o.manifest.blockedKeys=[];},"MANIFEST_UNAVAILABLE",generation],
+    ["in-place revoke",o=>{o.manifest.blockedKeys.push(k);},"NOT_PUBLIC",generation],
+    ["in-place remove",o=>{o.manifest.allowedKeys.splice(0,1);},"NOT_PUBLIC",generation],
+    ["larger limit",o=>{o.maxBytes=4096;},"INVALID_LIMIT",generation],
+    ["smaller limit",o=>{o.maxBytes=1;},"INVALID_LIMIT",generation],
+    ["unchanged",()=>{},null,generation],
+    ["unrelated key membership",o=>{o.manifest.allowedKeys.push("snapshot/list/other.json");o.manifest.blockedKeys.push("snapshot/list/unrelated.json");},null,generation],
+    ["mismatched envelope only",()=>{},"GENERATION_MISMATCH",newGeneration],
+  ];
+  for(const [label,mutate,code,returnedGeneration] of cases){
+    const metrics=newSnapshotBuildMetrics();
+    const opts={generation,manifest:manifest({allowedKeys:[k]}),metrics,maxBytes:2048};
+    const bytes=pack(payload,{key:k,generation:returnedGeneration});
+    let reads=0, release;
+    const pending=loadListingPayload({read(requested){
+      reads++;assert.equal(requested,k);return new Promise(resolve=>{release=resolve;});
+    }},k,opts);
+    assert.equal(reads,1,label);
+    mutate(opts);
+    release(bytes);
+    if(code)await assert.rejects(pending,e=>e instanceof SnapshotBuildError&&e.code===code,label);
+    else assert.deepEqual(await pending,payload,label);
+    assert.deepEqual([metrics.reads,metrics.accepted,metrics.rejected],[1,code?0:1,code?1:0],label);
+    assert.equal(metrics.bytes,code&&code!=="GENERATION_MISMATCH"?0:bytes.byteLength,label);
+  }
+  // Policy changes must not turn a missing optional snapshot into an
+  // ordinary omission receipt, and an unchanged explicit miss still works.
+  for(const changed of [false,true]){
+    const metrics=newSnapshotBuildMetrics();
+    const opts={generation,manifest:manifest({allowedKeys:[k]}),metrics};
+    let release;
+    const pending=loadListingPayload({read:()=>new Promise(resolve=>{release=resolve;})},k,opts);
+    if(changed)opts.generation=newGeneration;
+    release(null);
+    await assert.rejects(pending,e=>e instanceof SnapshotBuildError&&e.code===(changed?"MANIFEST_UNAVAILABLE":"SNAPSHOT_MISSING"));
+    assert.deepEqual([metrics.reads,metrics.bytes,metrics.accepted,metrics.rejected],[1,0,0,1]);
+  }
+});
