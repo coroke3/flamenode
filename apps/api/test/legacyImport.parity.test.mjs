@@ -75,6 +75,54 @@ test("RH-002 CURRENT: multibyte UTF-8 step payloads are bounded at 128 KiB", () 
   assert.match(legacyImportCpuBudgetErrors(plan).join(" "), /128KB/);
 });
 
+test("RH-002 CURRENT: byte shortcuts preserve complete event and video envelope boundaries", () => {
+  const cap = MAX_LEGACY_IMPORT_STEP_BYTES;
+  const encoder = new TextEncoder();
+  const size = value => encoder.encode(JSON.stringify(value)).byteLength;
+  for (const field of ["event", "staff", "video", "member", "answer", "question"]) {
+    const plan = emptyPlan();
+    const event = { id: "e", title: "" };
+    const video = { id: "v", title: "" };
+    const staff = { id: "s", event_id: "e", title: "" };
+    const member = { id: "m", video_id: "v", title: "" };
+    const answer = { video_id: "v", question_id: "q", title: "" };
+    const question = { id: "q", title: "" };
+    const holder = { event, staff, video, member, answer, question }[field];
+    let envelope;
+    if (field === "event" || field === "staff") {
+      plan.events.push(event);
+      plan.eventStaff.push(staff);
+      envelope = { event, staff: plan.eventStaff };
+    } else {
+      plan.videos.push(video);
+      plan.videoMembers.push(member);
+      plan.videoCustomAnswers.push(answer);
+      plan.eventCustomQuestions.push(question);
+      envelope = { video, relations: [], members: plan.videoMembers, chapters: [],
+        softwares: [], answers: plan.videoCustomAnswers, questions: plan.eventCustomQuestions };
+    }
+    for (const symbol of ["a", "\u00e9", "\u65e5", "\u{1f680}", "\ud800", "\udc00",
+      "\u0000", "\n", "\"", "\\", "e\u0301"]) {
+      const stride = size(symbol) - 2;
+      for (const delta of [-1, 0, 1]) {
+        holder.title = "";
+        const remaining = cap + delta - size(envelope);
+        holder.title = symbol.repeat(Math.floor(remaining / stride)) + "a".repeat(remaining % stride);
+        assert.equal(size(envelope), cap + delta);
+        const errors = legacyImportCpuBudgetErrors(plan);
+        if (delta <= 0) assert.deepEqual(errors, []);
+        else {
+          assert.equal(errors.length, 1);
+          assert.match(errors[0], /128KB/);
+        }
+        assert.deepEqual(sharedCpuBudgetErrors(plan), errors);
+      }
+    }
+    holder.title = "small \u65e5 \u{1f680}";
+    assert.deepEqual(legacyImportCpuBudgetErrors(plan), []);
+  }
+});
+
 test("RH-002 CURRENT: budget errors are capped at 100", () => {
   const plan = { ...emptyPlan(),
     events: Array.from({ length: 101 }, (_, i) => ({ id: String(i), title: "あ".repeat(45_000) })) };

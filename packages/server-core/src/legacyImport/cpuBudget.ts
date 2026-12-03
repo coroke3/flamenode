@@ -8,8 +8,13 @@ export const MAX_LEGACY_VIDEO_MEMBERS_PER_VIDEO = 64;
 export const MAX_LEGACY_VIDEO_CHAPTERS_PER_VIDEO = 128;
 export const MAX_LEGACY_VIDEO_SOFTWARES_PER_VIDEO = 32;
 
-function byteLength(value: unknown): number {
-  return new TextEncoder().encode(JSON.stringify(value)).byteLength;
+function exceedsStepByteLimit(value: unknown): boolean {
+  const json = JSON.stringify(value);
+  // UTF-8 is between one and three bytes per UTF-16 code unit.
+  // Only ambiguous lengths need the existing exact byte measurement.
+  if (json === undefined || json.length * 3 <= MAX_LEGACY_IMPORT_STEP_BYTES) return false;
+  if (json.length > MAX_LEGACY_IMPORT_STEP_BYTES) return true;
+  return new TextEncoder().encode(json).byteLength > MAX_LEGACY_IMPORT_STEP_BYTES;
 }
 
 function grouped<T>(rows: readonly T[], key: (row: T) => string): Map<string, T[]> {
@@ -40,7 +45,7 @@ export function legacyImportCpuBudgetErrors(plan: CanonicalLegacyPlan): string[]
       errors.push(`イベント ${event.id} の運営メンバーは1回の取込で最大${MAX_LEGACY_EVENT_STAFF_PER_EVENT}件です。`);
       continue;
     }
-    if (byteLength({ event, staff }) > MAX_LEGACY_IMPORT_STEP_BYTES) {
+    if (exceedsStepByteLimit({ event, staff })) {
       errors.push(`イベント ${event.id} の1ステップデータが128KBを超えています。内容または対象範囲を分割してください。`);
     }
   }
@@ -65,7 +70,7 @@ export function legacyImportCpuBudgetErrors(plan: CanonicalLegacyPlan): string[]
         errors.push(`作品 ${video.id} の${label}は1回の取込で最大${limit}件です。`);
       }
     }
-    if (byteLength({ video, relations, members, chapters, softwares, answers, questions }) > MAX_LEGACY_IMPORT_STEP_BYTES) {
+    if (exceedsStepByteLimit({ video, relations, members, chapters, softwares, answers, questions })) {
       errors.push(`作品 ${video.id} の1ステップデータが128KBを超えています。メンバー・チャプター等を整理してください。`);
     }
   }
