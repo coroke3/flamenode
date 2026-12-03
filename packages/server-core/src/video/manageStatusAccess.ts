@@ -166,6 +166,8 @@ function notificationReadProjection(
     recipientEnabled: sql<number>`CASE WHEN EXISTS (
       SELECT 1 FROM ${users} notification_recipient
       WHERE notification_recipient."id" = trim(${videos.submitted_by_user_id}, ${ECMASCRIPT_TRIM_CHARS})
+        -- CURRENT rejects an empty trimmed recipient before its lookup.
+        AND notification_recipient."id" <> ''
         AND (notification_recipient."is_notification_enabled" IS NULL
           OR notification_recipient."is_notification_enabled" <> 0)
     ) THEN 1 ELSE 0 END`,
@@ -279,6 +281,9 @@ export function planUnboundAtomicVideoStatusNotificationInsert(
     INNER JOIN "user" notification_recipient
       ON notification_recipient."id" =
         trim(notification_video."submitted_by_user_id", ${ECMASCRIPT_TRIM_CHARS})
+      -- Preserve CURRENT empty-recipient suppression even if a legacy user
+      -- row has an empty primary key. Recheck in the atomic write itself.
+      AND notification_recipient."id" <> ''
     WHERE notification_video."id" = ${input.videoId}
       -- The audited status UPDATE must have executed earlier in THIS
       -- atomic D1 batch. Never enqueue a public/voided notice on stale state.

@@ -2369,6 +2369,63 @@ test("MIG-0603: unmounted notification DML rechecks recipient and dedupe inside 
 });
 
 
+test("MIG-0603: empty legacy recipient never grants a notification projection or atomic notice", async () => {
+  const sqlite = createSqlite();
+  try {
+    seed(sqlite);
+    const d1 = createVideoStatusD1(sqlite);
+    const db = drizzle(d1, { schema });
+    const admin = { id: "u_admin", role: "admin" };
+    // SQLite permits an empty TEXT primary key. Whitespace-only legacy
+    // references need not satisfy FK constraints after an old import.
+    insert(sqlite, "user", { id: "", name: "Empty legacy user", email: "empty-recipient@example.test",
+      role: "user", is_notification_enabled: 1, created_at: 1000 });
+    sqlite.prepare('UPDATE "user" SET is_notification_enabled=1 WHERE id=?').run("u_plain");
+    sqlite.exec("PRAGMA foreign_keys=OFF");
+    const values = ["", " ", "\t", "\u00A0", "\u3000", "\u2028", "\uFEFF",
+      "\t \u00A0\u3000\u2028\uFEFF", "u_plain", "\uFEFFu_plain\u3000", "\u200Bu_plain\u200B"];
+    for (const status of ["public", "voided"]) {
+      const type = status === "public" ? "video_approved" : "video_voided";
+      for (const [n, recipient] of values.entries()) {
+        sqlite.prepare("UPDATE notification_outbox SET status='failed' WHERE dedupe_key=?")
+          .run(type + ":v1");
+        sqlite.prepare("UPDATE videos SET submitted_by_user_id=?, visibility_status='pending' WHERE id='v1'")
+          .run(recipient);
+        const expected = recipient.trim() === "u_plain";
+        const start = d1.stats.statements;
+        const preflight = await loadAdminVideoStatusSnapshot(db, admin, "v1", status);
+        assert.equal(preflight.ok, true);
+        assert.deepEqual(preflight.notification, {recipientEnabled: expected, activeDedupe: false},
+          "CURRENT trims and rejects blank recipient, even if a matching empty user exists");
+        assert.equal(d1.stats.statements - start, 1);
+        const id = "empty-recipient-" + status + "-" + n;
+        const outbox = planUnboundAtomicVideoStatusNotificationInsert(db, {
+          videoId: "v1", prevStatus: "pending", nextStatus: status,
+          notificationId: id, payloadJson: '{"text":"exact"}', eventId: "evA", createdAt: 1000,
+        });
+        const batchStart = d1.stats.statements;
+        await db.batch([
+          preparedStatusTestBatchItem(db, db.run(sql`UPDATE "videos"
+            SET "visibility_status" = ${status} WHERE "id" = ${"v1"}`)),
+          preparedStatusTestBatchItem(db, outbox),
+        ]);
+        assert.equal(d1.stats.statements - batchStart, 2, "zero extra pre-reads");
+        const stored = sqlite.prepare("SELECT recipient_user_id, payload_json FROM notification_outbox WHERE id=?").get(id);
+        if (expected) {
+          assert.equal(stored?.recipient_user_id, "u_plain");
+          assert.equal(stored?.payload_json, '{"text":"exact"}');
+        } else assert.equal(stored, undefined, "blank or nonmatching recipient must never receive a notice");
+        assert.equal(sqlite.prepare("SELECT visibility_status FROM videos WHERE id='v1'").get().visibility_status, status);
+      }
+    }
+    sqlite.prepare("UPDATE videos SET submitted_by_user_id='u_plain' WHERE id='v1'").run();
+    sqlite.exec("PRAGMA foreign_keys=ON");
+    assert.equal(sqlite.prepare("SELECT count(*) AS n FROM notification_outbox WHERE recipient_user_id=''").get().n, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("MIG-0603: atomic notice builder rejects malformed or oversized server-owned inputs before D1", () => {
   const sqlite = createSqlite();
   try {
