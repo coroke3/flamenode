@@ -1252,15 +1252,38 @@ test("MIG-0651 U02 new-video member/chapter plan is atomic with video/metadata/r
   } finally { sqlite.close(); }
 });
 
-test("MIG-0651 U02 new-video: exact or normalized X race aborts full audited video batch", async () => {
-  // Both variants must reject: case-only aliases would duplicate a canonical
-  // identity, while an exact-PK arrival would make strict pending CREATE audits
-  // describe a real approved profile we did not create.
-  for (const racingId of ["NEWCOLLAB", "newcollab"]) {
+test("MIG-0651 U02 new-video: exact or normalized X race aborts full audited video batch; stable existing mappings commit", async () => {
+  // Extend the existing composer fixture, not just the standalone CAS guard:
+  // check both absent-profile races and already-resolved member mappings.
+  const cases = [
+    { label: "exact arrival", seed: "absent", change: "newcollab", ok: false },
+    { label: "case-normalized arrival", seed: "absent", change: "NEWCOLLAB", ok: false },
+    { label: "stable direct with irrelevant alias", seed: "direct", change: "irrelevant", ok: true },
+    { label: "stable alias with irrelevant alias", seed: "alias", change: "irrelevant", ok: true },
+    { label: "direct approval changed", seed: "direct", change: "rejected", ok: false },
+    { label: "alias mapping changed", seed: "alias", change: "retarget", ok: false },
+    { label: "alias removed", seed: "alias", change: "delete", ok: false },
+  ];
+  const effectTables = [
+    "videos", "video_youtube_metadata", "video_members", "video_chapters",
+    "notification_outbox", "static_rebuild_queue",
+  ];
+  for (const scenario of cases) {
     const sqlite = createSqlite();
     seedApprovedActiveX(sqlite);
     try {
+      const canonicalId = scenario.seed === "alias" ? "realcollab" : "newcollab";
+      if (scenario.seed !== "absent") {
+        insert(sqlite, "x_users", {
+          id: canonicalId, x_name: "Pre-existing approved", approval_status: "approved",
+        });
+      }
+      if (scenario.seed === "alias") {
+        insert(sqlite, "x_user_aliases", { alias_x_id: "newcollab", x_user_id: canonicalId });
+      }
+      let preReads = 0;
       const proxy = drizzle(async (query, params, method) => {
+        preReads++;
         const rows = sqlite.prepare(query).all(...params);
         return { rows: method === "all" || method === "values" ? rows.map(r => Object.values(r)) : rows };
       }, { schema });
@@ -1274,36 +1297,93 @@ test("MIG-0651 U02 new-video: exact or normalized X race aborts full audited vid
         actorUserId: "user-1", trustedActiveXId: "alice",
         eventId: null, now: NOW, questions: [], customAnswerDrafts: [],
         memberSubmission: verifiedMembersForNewVideo(),
+        submittedNotificationPayload: {
+          content: "投稿を受け付けました", video_id: "v:1", url: "https://flamenode.example/v:1",
+        },
       });
-      assert.deepEqual(plan.expectedChanges, [null, null, 1, 1, 1, 2, 1, 13, 1]);
-      insert(sqlite, "x_users", {
-        id: racingId, x_name: "Pre-existing approved", approval_status: "approved",
-      });
+      assert.equal(preReads, 1, scenario.label + ": exactly one member preparation read");
+      assert.deepEqual(plan.expectedChanges,
+        [null, null, 1, 1, ...(scenario.seed === "absent" ? [1] : []), 2, 1, null, 13, 1],
+        scenario.label + ": assertion/write/notification/queue order");
+      assert.equal(plan.audits.length, scenario.seed === "absent" ? 5 : 4, scenario.label);
+      assert.ok(plan.audits.every(a => a.strict && a.actor_user_id === "user-1"), scenario.label);
+      assert.equal(plan.audits.some(a => a.table_name === "x_users_member_batch"),
+        scenario.seed === "absent", "only genuinely absent profiles receive a prepared CREATE audit");
+      if (scenario.seed === "absent") {
+        insert(sqlite, "x_users", {
+          id: scenario.change, x_name: "Pre-existing approved", approval_status: "approved",
+        });
+      } else if (scenario.change === "irrelevant") {
+        insert(sqlite, "x_user_aliases", { alias_x_id: "@ newcollab", x_user_id: "alice" });
+      } else if (scenario.change === "rejected") {
+        sqlite.prepare("UPDATE x_users SET approval_status='rejected' WHERE id=?").run(canonicalId);
+      } else if (scenario.change === "retarget") {
+        sqlite.prepare("UPDATE x_user_aliases SET x_user_id='alice' WHERE alias_x_id='newcollab'").run();
+      } else if (scenario.change === "delete") {
+        sqlite.prepare("DELETE FROM x_user_aliases WHERE alias_x_id='newcollab'").run();
+      }
+      // A concurrent profile/mapping change belongs to the other writer.
+      const xBefore = sqlite.prepare("SELECT id,x_name,approval_status FROM x_users ORDER BY id").all();
+      const aliasesBefore = sqlite.prepare("SELECT alias_x_id,x_user_id FROM x_user_aliases ORDER BY alias_x_id").all();
+      const assertNoEffects = () => {
+        for (const table of effectTables) {
+          assert.equal(sqlite.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, 0,
+            scenario.label + ": " + table + " must remain empty");
+        }
+      };
       const dialect = new SQLiteSyncDialect();
+      const execute = () => {
+        for (const [i, stmt] of plan.statements.entries()) {
+          const raw = "sqlExpr" in stmt;
+          const q = raw ? dialect.sqlToQuery(stmt.sqlExpr) : stmt.toSQL();
+          assert.ok(q.params.length <= D1_MAX_BIND_PARAMETERS);
+          const prepared = sqlite.prepare(q.sql);
+          const out = raw && i < 2 ? prepared.get(...q.params) : prepared.run(...q.params);
+          if (raw && i < 2) assert.equal(Object.values(out)[0], 1, scenario.label);
+          if (plan.expectedChanges[i] !== null) {
+            assert.equal(Number(out.changes), plan.expectedChanges[i], scenario.label);
+          }
+        }
+      };
+      assertNoEffects();
       sqlite.exec("BEGIN");
       try {
-        assert.throws(() => {
-          for (const [i, stmt] of plan.statements.entries()) {
-            const raw = "sqlExpr" in stmt;
-            const q = raw ? dialect.sqlToQuery(stmt.sqlExpr) : stmt.toSQL();
-            if (raw && i < 2) sqlite.prepare(q.sql).get(...q.params);
-            else sqlite.prepare(q.sql).run(...q.params);
-          }
-        }, /malformed JSON/, "no pending member profile can be audited on concurrent exact/normalized arrival");
-        assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM videos").get().n, 0,
-          "the identity CAS must abort before the very first video write");
-      } finally { sqlite.exec("ROLLBACK"); }
-      for (const table of [
-        "videos", "video_youtube_metadata", "video_members",
-        "video_chapters", "static_rebuild_queue",
-      ]) {
-        assert.equal(sqlite.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, 0,
-          table + " must remain empty after failed transaction");
+        if (scenario.ok) {
+          execute();
+          sqlite.exec("COMMIT");
+        } else {
+          assert.throws(execute, /malformed JSON/, scenario.label);
+          // Check before rollback too: the CAS must precede the first video write.
+          assertNoEffects();
+          sqlite.exec("ROLLBACK");
+        }
+      } catch (error) {
+        sqlite.exec("ROLLBACK");
+        throw error;
       }
-      assert.deepEqual(sqlite.prepare("SELECT id,x_name,approval_status FROM x_users WHERE id=?")
-        .all(racingId).map(r => ({id:r.id,x_name:r.x_name,status:r.approval_status})),
-        [{id:racingId,x_name:"Pre-existing approved",status:"approved"}],
-        "the concurrent X profile and approval remain unchanged");
+      if (scenario.ok) {
+        for (const [table, count] of [
+          ["videos", 1], ["video_youtube_metadata", 1], ["video_members", 2],
+          ["video_chapters", 1], ["notification_outbox", 1], ["static_rebuild_queue", 13],
+        ]) {
+          assert.equal(sqlite.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, count,
+            scenario.label + ": " + table);
+        }
+        assert.equal(sqlite.prepare("SELECT x_user_id FROM video_members WHERE order_index=0").get().x_user_id,
+          canonicalId, scenario.label);
+        assert.equal(sqlite.prepare("SELECT x_user_id FROM video_chapters").get().x_user_id,
+          canonicalId, scenario.label);
+        const notification = sqlite.prepare("SELECT type,recipient_user_id,dedupe_key FROM notification_outbox").get();
+        assert.equal(notification.type, "video_submitted");
+        assert.equal(notification.recipient_user_id, "user-1");
+        assert.equal(notification.dedupe_key, "video_submitted:v:1");
+      } else {
+        assertNoEffects();
+      }
+      assert.deepEqual(sqlite.prepare("SELECT id,x_name,approval_status FROM x_users ORDER BY id").all(),
+        xBefore, scenario.label + ": preserve existing/concurrent X profiles");
+      assert.deepEqual(sqlite.prepare("SELECT alias_x_id,x_user_id FROM x_user_aliases ORDER BY alias_x_id").all(),
+        aliasesBefore, scenario.label + ": preserve existing/concurrent aliases");
       assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM x_users WHERE id='newcollab' AND approval_status='pending'").get().n, 0);
     } finally { sqlite.close(); }
   }
