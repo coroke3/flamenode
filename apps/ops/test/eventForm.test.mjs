@@ -10,7 +10,7 @@ import { JSDOM } from "jsdom";
 import { build } from "esbuild";
 import { fileURLToPath } from "node:url";
 import { MessageChannel } from "node:worker_threads";
-import { EventForm } from "../.test-dist/apps/ops/src/components/event/EventForm.js";
+import { EventForm, validEventSaveReceipt } from "../.test-dist/apps/ops/src/components/event/EventForm.js";
 import { eventFormStyles, eventFormCss } from "../.test-dist/apps/ops/src/components/event/eventFormStyles.js";
 import { editorCss, fieldCss } from "../.test-dist/apps/ops/src/components/event/eventCustomQuestionsStyles.js";
 import { youtubeTemplateEditorCss } from "../.test-dist/apps/ops/src/components/event/youtubeDescriptionTemplateEditorStyles.js";
@@ -38,7 +38,15 @@ test("U01 preserves CURRENT JSX, submit flow and generated CSS selectors", () =>
   const submitEnd = "  const submitLabel =";
   const block = s => s.slice(s.indexOf(submitStart), s.indexOf(submitEnd));
   assert.ok(block(current).length > 1000);
-  assert.equal(block(target), block(current));
+  // Keep exact CURRENT parity outside the explicitly scoped receipt guard.
+  const submitBlock = block(target);
+  assert.match(submitBlock, /const rawId = formData\.getAll\("id"\)\.at\(-1\);/);
+  assert.match(submitBlock, /if \(!validEventSaveReceipt\(result, mode, submittedId\)\)/);
+  assert.equal(submitBlock
+    .replace("    // CURRENT parseEventForm uses Object.fromEntries (last ID wins) and trims.\n    // Capture before passing the mutable FormData to the asynchronous port.\n    const rawId = formData.getAll(\"id\").at(-1);\n    const submittedId = typeof rawId === \"string\" ? rawId.trim() : \"\";\n", "")
+    .replace("        if (!validEventSaveReceipt(result, mode, submittedId)) {\n          setError(\"保存結果を確認できませんでした。入力内容を保持しています。再試行する前に保存先の最新状態を確認してください。\");\n          return;\n        }\n", "")
+    .replace('if (mode === "create") {', 'if (mode === "create" && result.eventId) {'),
+    block(current));
   const renderStart = "  const submitLabel =";
   const targetRender = target.slice(target.indexOf(renderStart))
     .replace("      <style>{eventFormCss}</style>\n", "")
@@ -167,7 +175,7 @@ test("U01 edit failure preserves input and successful retry refreshes without re
   let refreshes = 0, redirects = 0;
   await withForm({
     mode: "edit", variant: "manage", initial: { id: "event-a", updated_at: 9, title: "Keep title" },
-    updateEvent: async data => { calls.push(data); return calls.length === 1 ? { ok: false, message: "保存失敗" } : { ok: true, pendingPublicReflection: true }; },
+    updateEvent: async data => { calls.push(data); return calls.length === 1 ? { ok: false, message: "保存失敗" } : { ok: true, eventId: "event-a", pendingPublicReflection: true }; },
     router: { push() { redirects++; }, refresh() { refreshes++; } }
   }, async ({ form, submit }) => {
     await React.act(async () => submit());
@@ -430,7 +438,7 @@ test("failed save preserves edits; successful save clears the draft through late
     await submit();
     assert.equal(saved().title, "Ready to save");
     assert.equal(guarded(), true);
-    setOutcome({ ok: true });
+    setOutcome({ ok: true, eventId: "event-1" });
     await submit();
     assert.equal(submissions.length, 2);
     assert.equal(submissions[1].user_video_edit_permission_keys_json, expectedPolicy);
@@ -444,6 +452,79 @@ test("failed save preserves edits; successful save clears the draft through late
     await detach();
     assert.equal(read(), null, "unmount cannot recreate a successfully cleared draft");
   });
+});
+
+test("MIG-0721 U01/U05: committed event identity and typed result are required before clearing a draft", async () => {
+  const invalid = [null, [], {}, {ok:"true",eventId:"event-1"}, {ok:true},
+    {ok:true,eventId:null}, {ok:true,eventId:""}, {ok:true,eventId:"another"},
+    {ok:true,eventId:"event-1",pendingPublicReflection:"true"},
+    {ok:true,eventId:"event-1",message:1}, {ok:false,message:[]},
+    {ok:false,eventId:123}, {ok:false,pendingPublicReflection:1}];
+  await withEventForm({}, async ({document,change,flush,read,saved,submit,setOutcome,submissions,refreshes,pushes,guarded})=>{
+    await change('[name="title"]',"Retain this draft");
+    await flush();
+    const before=read();
+    for(const result of invalid){
+      setOutcome(result);
+      const count=submissions.length;
+      await submit();
+      assert.equal(submissions.length,count+1);
+      assert.match(document.querySelector(".fn-error").textContent,/保存結果を確認できません/);
+      assert.equal(document.querySelector(".fn-success"),null);
+      assert.equal(document.querySelector('[name="title"]').value,"Retain this draft");
+      assert.equal(read(),before);
+      assert.equal(saved().title,"Retain this draft");
+      assert.equal(guarded(),true);
+      assert.equal(refreshes(),0);assert.deepEqual(pushes,[]);
+    }
+    setOutcome({ok:false,message:"server rejected"});
+    await submit();
+    assert.equal(document.querySelector(".fn-error").textContent,"server rejected");
+    assert.equal(read(),before);
+    setOutcome({ok:true,eventId:"event-1",pendingPublicReflection:true});
+    await submit();
+    assert.equal(read(),null);
+    assert.equal(refreshes(),1);assert.deepEqual(pushes,[]);
+    assert.match(document.querySelector(".fn-success").textContent,/保存しました。/);
+  });
+});
+
+test("MIG-0721 U01/U05: explicit create and server-generated IDs bind the submitted snapshot", async()=>{
+  for(const [submittedId,receipt,valid] of [
+    ["new-id",{ok:true,eventId:"new-id"},true],
+    ["new-id",{ok:true,eventId:"other"},false],
+    ["new-id",{ok:true},false],
+    ["",{ok:true,eventId:"ev_generated-1"},true],
+    ["",{ok:true,eventId:"../other"},false],
+    ["",{ok:true,eventId:"日本語"},false],
+    ["",{ok:true,eventId:"a".repeat(64)},true],
+    ["",{ok:true,eventId:"a".repeat(65)},false],
+    ["",{ok:true,eventId:"ev_ok\n"},false],
+    ["",{ok:true,eventId:"ev_ok",pendingPublicReflection:null},false],
+  ]){
+    const calls=[],pushes=[];let refreshes=0;
+    await withForm({
+      initial:{id:submittedId,title:"Create"},draftAuthUserId:"receipt-user",
+      createEvent:async data=>{calls.push(data.getAll("id").at(-1));data.set("id","port-mutated");return receipt;},
+      router:{push:path=>pushes.push(path),refresh:()=>{refreshes++;}}
+    },async({dom,form,submit})=>{
+      const key=buildFormDraftStorageKey({authUserId:"receipt-user",formId:"event-create-new",schemaVersion:"event-form-v3"});
+      dom.window.localStorage.setItem(key,"preserve until known");
+      await React.act(async()=>{submit();submit();});
+      assert.deepEqual(calls,[submittedId]);assert.equal(refreshes,0);
+      if(valid){
+        assert.deepEqual(pushes,["/manage/events/"+encodeURIComponent(receipt.eventId)+"/edit"]);
+        assert.equal(dom.window.localStorage.getItem(key),null);
+      }else{
+        assert.deepEqual(pushes,[]);
+        assert.match(form.querySelector(".fn-error").textContent,/保存結果を確認できません/);
+        assert.equal(form.querySelector(".fn-success"),null);
+        assert.equal(dom.window.localStorage.getItem(key),"preserve until known");
+      }
+    });
+  }
+  assert.equal(validEventSaveReceipt({ok:true,eventId:"legacy/id"},"edit","legacy/id"),true);
+  assert.equal(validEventSaveReceipt({ok:true,eventId:"legacy/id"},"create","legacy/id"),false);
 });
 
 const templateA = {

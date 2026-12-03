@@ -105,6 +105,27 @@ type EventActionResult = {
   pendingPublicReflection?: boolean;
 };
 
+// CURRENT event-admin create/update both return the committed event ID.
+// The create ID may be server-generated only when the submitted ID is blank.
+// Existing edit IDs are not retroactively subject to the create-ID alphabet.
+export function validEventSaveReceipt(
+  result: unknown, mode: "create" | "edit", submittedId: string,
+): result is EventActionResult & ({ ok: false } | { ok: true; eventId: string }) {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  const receipt = result as Partial<EventActionResult>;
+  if (typeof receipt.ok !== "boolean" ||
+      (receipt.message !== undefined && typeof receipt.message !== "string") ||
+      (receipt.pendingPublicReflection !== undefined && typeof receipt.pendingPublicReflection !== "boolean") ||
+      (receipt.eventId !== undefined && typeof receipt.eventId !== "string")) return false;
+  if (!receipt.ok) return true;
+  if (!receipt.eventId) return false;
+  if (mode === "edit") return !!submittedId && receipt.eventId === submittedId;
+  // Mirrors CURRENT EVENT_ID_PATTERN without changing shared domain ownership.
+  // Reject all whitespace, including trailing line terminators.
+  return receipt.eventId.length <= 64 && !/[^A-Za-z0-9_-]/.test(receipt.eventId) &&
+    (!submittedId || receipt.eventId === submittedId);
+}
+
 export interface EventFormProps {
   createEvent: (formData: FormData) => Promise<EventActionResult>;
   updateEvent: (formData: FormData) => Promise<EventActionResult>;
@@ -635,11 +656,19 @@ function EventFormInstance({
     setError(null);
     setSuccess(null);
     const formData = new FormData(event.currentTarget);
+    // CURRENT parseEventForm uses Object.fromEntries (last ID wins) and trims.
+    // Capture before passing the mutable FormData to the asynchronous port.
+    const rawId = formData.getAll("id").at(-1);
+    const submittedId = typeof rawId === "string" ? rawId.trim() : "";
     startTransition(async () => {
       try {
         const result =
           mode === "create" ? await createEvent(formData) : await updateEvent(formData);
         if (activeOwnerRef.current !== submitOwner) return;
+        if (!validEventSaveReceipt(result, mode, submittedId)) {
+          setError("保存結果を確認できませんでした。入力内容を保持しています。再試行する前に保存先の最新状態を確認してください。");
+          return;
+        }
         if (!result.ok) {
           setError(result.message ?? "保存に失敗しました。");
           return;
@@ -652,7 +681,7 @@ function EventFormInstance({
           message: "保存しました。",
           pendingPublicReflection: result.pendingPublicReflection,
         });
-        if (mode === "create" && result.eventId) {
+        if (mode === "create") {
           router.push(`/manage/events/${encodeURIComponent(result.eventId)}/edit`);
         } else {
           router.refresh();

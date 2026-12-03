@@ -395,7 +395,14 @@ test("MIG-0721 U03b: one injected create call retains a failed draft and success
     await React.act(async () => submit());
     assert.equal(writes.length, 2);
     await React.act(async () => writes[1].resolve({ ok: true, eventId: "created /日本" }));
-    assert.deepEqual(destinations, ["/manage/events/created%20%2F%E6%97%A5%E6%9C%AC/edit"]);
+    assert.match(container.textContent, /保存結果を確認できません/);
+    assert.equal(container.querySelector('[name="title"]').value, "New event title");
+    assert.ok(dom.window.localStorage.getItem(key));
+    assert.deepEqual(destinations, []);
+    await React.act(async () => submit());
+    assert.equal(writes.length, 3);
+    await React.act(async () => writes[2].resolve({ ok: true, eventId: "new-event" }));
+    assert.deepEqual(destinations, ["/manage/events/new-event/edit"]);
     assert.equal(container.querySelector("form"), null);
     assert.equal(dom.window.document.querySelector('[role="alertdialog"]'), null);
     await React.act(async () => dom.window.dispatchEvent(new dom.window.Event("pagehide")));
@@ -1566,7 +1573,7 @@ test("MIG-0721 U02c: committed null-X A-B-A retires old reads and submit receipt
     assert.equal(title(), null);
     await finish(4, editReadFixture("auth-a", "Fresh server A"));
     assert.equal(title(), "Private A draft");
-    await React.act(async () => writes[0].resolve({ ok: true, pendingPublicReflection: true }));
+    await React.act(async () => writes[0].resolve({ ok: true, eventId: "event-1", pendingPublicReflection: true }));
     assert.deepEqual(navigation, [], "retired write receipt cannot refresh the current visit");
     assert.equal(title(), "Private A draft");
     assert.ok(dom.window.localStorage.getItem(editDraftKey("auth-a")));
