@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
 import {
   moderationFilters, moderationReadPath, createAdminModerationApi,
 } from "../.test-dist/apps/ops/src/api/adminModeration.js";
@@ -788,4 +789,82 @@ test("MIG-0731 U03: moderation preserves legacy case rows without malformed or n
     for (const [i, item] of cases.entries()) assert.ok(rows[i].textContent.includes(item.video_title));
     assert.equal(dom.window.document.querySelectorAll('form input[name="id"]').length, 0);
   } finally { dom.window.close(); }
+});
+
+
+test("MIG-0731 U03a: OpsRoutes mounts the protected moderation GET screen without exposing SA-044 writes", async () => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", {
+    url: "https://flamenode.invalid/admin/moderation",
+  });
+  const names = [
+    "window", "document", "navigator", "Element", "HTMLElement",
+    "HTMLInputElement", "HTMLSelectElement", "Node", "FormData", "Event",
+    "MouseEvent", "sessionStorage", "IS_REACT_ACT_ENVIRONMENT", "fetch",
+    "ResizeObserver", "requestAnimationFrame", "cancelAnimationFrame",
+  ];
+  const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  const raf = (callback) => setTimeout(callback, 0);
+  const caf = (id) => clearTimeout(id);
+  dom.window.requestAnimationFrame = raf;
+  dom.window.cancelAnimationFrame = caf;
+  dom.window.matchMedia = () => ({
+    matches: false, media: "", onchange: null,
+    addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {},
+    dispatchEvent() { return false; },
+  });
+  const requests = [];
+  const fetchFn = async (path, init = {}) => {
+    requests.push({ path: String(path), init });
+    if (String(path).startsWith("/api/admin-read/moderation?")) {
+      return resp(200, { ...fixture, overdue: false });
+    }
+    if (String(path).startsWith("/api/admin-read/cost-guard-banner")) {
+      return resp(200, { mode: "normal", reason: null });
+    }
+    return resp(404, {});
+  };
+  for (const name of names) Object.defineProperty(globalThis, name, {
+    configurable: true, writable: true,
+    value: name === "IS_REACT_ACT_ENVIRONMENT" ? true
+      : name === "fetch" ? fetchFn
+      : name === "ResizeObserver" ? class { observe() {} unobserve() {} disconnect() {} }
+      : name === "requestAnimationFrame" ? raf
+      : name === "cancelAnimationFrame" ? caf
+      : dom.window[name],
+  });
+  const target = dom.window.document.getElementById("root");
+  const root = createRoot(target);
+  const adminApi = {
+    getSummary: async () => ({
+      status: "ok",
+      summary: { loggedIn: true, role: "admin", canAccessAdmin: true, canAccessManage: true },
+    }),
+    checkManageNavigation: async () => "allow",
+  };
+  try {
+    await React.act(async () => root.render(React.createElement(MemoryRouter, {
+      initialEntries: ["/admin/moderation"],
+    }, React.createElement(OpsRoutes, { api: adminApi }))));
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    assert.match(target.textContent, /モデレーション/);
+    assert.match(target.textContent, /更新操作は未移植/);
+    assert.doesNotMatch(target.textContent, /移行準備中/);
+    assert.equal(target.querySelector('form[method="get"]')?.getAttribute("action"), "/admin/moderation");
+    assert.equal(target.querySelector('input[name="id"]'), null);
+    assert.equal(target.querySelector('[name="private_note"]'), null);
+    const read = requests.find(item => item.path === "/api/admin-read/moderation?type=all&status=open");
+    assert.ok(read, "the mounted route must use the registered Hono admin-read contract");
+    assert.equal(read.init.method, "GET");
+    assert.equal(read.init.credentials, "same-origin");
+    assert.equal(read.init.cache, "no-store");
+    assert.equal(requests.some(item => item.init.method === "POST"), false,
+      "the read-only route must not emit the unimplemented SA-044 mutation");
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    for (const name of names) {
+      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
+      else delete globalThis[name];
+    }
+  }
 });

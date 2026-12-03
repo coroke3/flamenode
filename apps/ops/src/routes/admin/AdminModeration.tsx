@@ -153,7 +153,7 @@ export function AdminModerationContent({ data, filters, onSaved, onAccessRevoked
   </div>;
 }
 
-/** Not mounted: case updates have no approved Hono SA-044 counterpart. */
+/** Read-only Ops route; case updates remain unmounted until the approved Hono SA-044 counterpart exists. */
 export function AdminModeration({ client = api, navigateOnRevocation = navigateOnDenial }: {
   client?: ReturnType<typeof createAdminModerationApi>;
   navigateOnRevocation?: (destination: string) => void;
@@ -162,7 +162,6 @@ export function AdminModeration({ client = api, navigateOnRevocation = navigateO
   const [refreshKey, setRefreshKey] = React.useState(0);
   const [accessRedirect, setAccessRedirect] = React.useState<string | null>(null);
   const revokedRef = React.useRef<string | null>(null);
-  const canSubmit = () => revokedRef.current === null;
   const revokeAccess = (destination: string) => {
     if (revokedRef.current !== null) return;
     // Latch before another form can dispatch or consume a stale receipt.
@@ -195,8 +194,8 @@ export function AdminModeration({ client = api, navigateOnRevocation = navigateO
   return <>
     <ModerationFlashNotice refreshKey={successfulReadKey} />
     <AdminModerationContent data={result.data} filters={filters}
-      client={client} canSubmit={canSubmit} onAccessRevoked={revokeAccess}
-      onSaved={() => { if (canSubmit()) setRefreshKey((value) => value + 1); }}
+      // SA-044 is not mounted until MIG-0603 supplies the authorized atomic Hono host.
+      // Keep the GET screen useful without exposing a form that cannot be committed safely.
       onFilterChange={(next) => { if (next.toString() !== params.toString()) setParams(next); }} />
   </>;
 }
