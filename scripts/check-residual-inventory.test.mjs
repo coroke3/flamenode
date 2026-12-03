@@ -1294,3 +1294,75 @@ test("T88: retained notification and YouTube Queue declarations cannot disappear
   assert.equal(removed.declaredCount,50);
   assert.equal(removed.legacyQueueDependencies.length,3);
 });
+
+
+test("T89: retained D1 R2 and KV data ports require review independently of matching ledger edits",()=>{
+  const expected=[
+    [sitePath,site,"d1.binding","DB","flamenode_db"],
+    [sitePath,site,"r2.binding","R2_STORAGE","flamenode-storage"],
+    [sitePath,site,"kv.binding","KV","checked-in placeholder ID"],
+    [sitePath,site,"kv.binding","VISIBILITY_KV","checked-in placeholder ID"],
+    [apiPath,api,"d1.binding","DB","flamenode_db"],
+    [apiPath,api,"r2.binding","BUCKET","flamenode-storage"],
+    [apiPath,api,"kv.binding","KV","checked-in placeholder ID"],
+    [fastPath,fast,"d1.binding","DB","flamenode_db"],
+    [fastPath,fast,"kv.binding","KV","checked-in placeholder ID"],
+    [contentPath,content,"d1.binding","DB","flamenode_db"],
+    [contentPath,content,"r2.binding","R2","flamenode-storage"],
+    [contentPath,content,"kv.binding","KV","checked-in placeholder ID"],
+    [syncPath,sync,"d1.binding","DB","flamenode_db"],
+    [syncPath,sync,"r2.binding","R2","flamenode-storage"],
+    [syncPath,sync,"kv.binding","KV","checked-in placeholder ID"],
+  ];
+  const sections={"d1.binding":"d1_databases","r2.binding":"r2_buckets","kv.binding":"kv_namespaces"};
+  for(const [path,source,kind,setting,value] of expected){
+    const line=docs.split("\n").find(l=>l.includes(path)&&l.includes("| "+kind+" |")&&l.includes("| "+tick+setting+tick+" |"));
+    assert.ok(line,path+" "+setting);
+    const block=[...source.matchAll(/\[\[(d1_databases|r2_buckets|kv_namespaces)\]\][\s\S]*?(?=\n\[|$)/g)]
+      .find(m=>m[1]===sections[kind]&&m[0].includes('binding = "'+setting+'"'))?.[0];
+    assert.ok(block,path+" "+setting);
+    const renamed=setting+"_REPLACEMENT";
+    const renamedCells=line.split("|");
+    renamedCells[3]=" "+tick+renamed+tick+" ";
+    const cases=[
+      [source.replace(block,""),docs.replace(line,"")],
+      [source.replace(block,block.replace('binding = "'+setting+'"','binding = "'+renamed+'"')),
+        docs.replace(line,renamedCells.join("|"))],
+    ];
+    if(kind!=="kv.binding"){
+      const targetKey=kind==="d1.binding"?"database_name":"bucket_name";
+      const retargeted=value+"-replacement";
+      const targetCells=line.split("|");targetCells[4]=" "+tick+retargeted+tick+" ";
+      cases.push([source.replace(block,block.replace(targetKey+' = "'+value+'"',targetKey+' = "'+retargeted+'"')),
+        docs.replace(line,targetCells.join("|"))]);
+    }
+    for(const [changed,ledger] of cases){
+      assert.notEqual(changed,source);
+      assert.notEqual(ledger,docs);
+      assert.throws(()=>extractConfigRows(changed,path),/missing retained data binding contract/);
+      for(const markdown of [docs,ledger]){
+        assert.throws(()=>checkResidualInventory({sources:{[path]:changed},markdown}),/missing retained data binding contract/);
+      }
+    }
+    // Quoting is syntax, not resource identity.
+    const literal=source.replace(block,block.replace('binding = "'+setting+'"',"binding = '"+setting+"'"));
+    const same=checkResidualInventory({sources:{[path]:literal}});
+    assert.deepEqual(same.missing,[]);
+    assert.deepEqual(same.stale,[]);
+    assert.equal(same.declaredCount,51);
+  }
+  // The root's legacy data ports are explicitly outside this retained guard.
+  // Their removal can be represented by the checker, not authorized by it.
+  const rootPath="wrangler.toml";
+  for(const [kind,setting] of [["d1.binding","DB"],["r2.binding","BUCKET"],
+    ["r2.binding","NEXT_INC_CACHE_R2_BUCKET"],["kv.binding","KV"]]){
+    const line=docs.split("\n").find(l=>l.includes("| "+tick+rootPath+tick+" |")&&l.includes("| "+kind+" |")&&l.includes("| "+tick+setting+tick+" |"));
+    const block=[...web.matchAll(/\[\[(d1_databases|r2_buckets|kv_namespaces)\]\][\s\S]*?(?=\n\[|$)/g)]
+      .find(m=>m[1]===sections[kind]&&m[0].includes('binding = "'+setting+'"'))?.[0];
+    assert.ok(block&&line,setting);
+    const removed=checkResidualInventory({sources:{[rootPath]:web.replace(block,"")},markdown:docs.replace(line,"")});
+    assert.deepEqual(removed.missing,[]);
+    assert.deepEqual(removed.stale,[]);
+    assert.equal(removed.declaredCount,50);
+  }
+});

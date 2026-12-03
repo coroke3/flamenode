@@ -61,6 +61,39 @@ const REQUIRED_RETAINED_QUEUES = new Map([
     ["queue.consumer","flamenode-youtube-sync-wake",null]
   ]]
 ]);
+// Preserve the data bindings of the retained application and background
+// templates. They are still used by the gateway visibility fence, API,
+// job dispatch and cleanup. A matching inventory edit is not a migration
+// of the corresponding runtime port. KV IDs are placeholders, not identity
+// evidence for the actual namespaces. Legacy root bindings are deliberately
+// excluded: their coordinated retirement belongs to MIG-0904.
+const REQUIRED_RETAINED_DATA_BINDINGS = new Map([
+  ["apps/site/wrangler.toml", [
+    ["d1.binding","DB","flamenode_db"],
+    ["r2.binding","R2_STORAGE","flamenode-storage"],
+    ["kv.binding","KV","checked-in placeholder ID"],
+    ["kv.binding","VISIBILITY_KV","checked-in placeholder ID"]
+  ]],
+  ["apps/api/wrangler.toml", [
+    ["d1.binding","DB","flamenode_db"],
+    ["r2.binding","BUCKET","flamenode-storage"],
+    ["kv.binding","KV","checked-in placeholder ID"]
+  ]],
+  ["workers/fast-jobs/wrangler.toml", [
+    ["d1.binding","DB","flamenode_db"],
+    ["kv.binding","KV","checked-in placeholder ID"]
+  ]],
+  ["workers/content-jobs/wrangler.toml", [
+    ["d1.binding","DB","flamenode_db"],
+    ["r2.binding","R2","flamenode-storage"],
+    ["kv.binding","KV","checked-in placeholder ID"]
+  ]],
+  ["workers/sync-jobs/wrangler.toml", [
+    ["d1.binding","DB","flamenode_db"],
+    ["r2.binding","R2","flamenode-storage"],
+    ["kv.binding","KV","checked-in placeholder ID"]
+  ]]
+]);
 const EXPECTED_MIGRATIONS_DIR = {
   "wrangler.toml": "migrations",
   "apps/site/wrangler.toml": "../../migrations",
@@ -470,6 +503,10 @@ export function extractConfigRows(source,config) {
   for(const [kind,setting,value] of REQUIRED_RETAINED_QUEUES.get(config)??[]) {
     if(!rows.some(r=>r.kind===kind&&r.setting===setting&&(value===null||r.value===value)))
       throw Error(config+": missing retained background Queue contract "+kind+" "+setting+" (review required)");
+  }
+  for(const [kind,setting,value] of REQUIRED_RETAINED_DATA_BINDINGS.get(config)??[]) {
+    if(!rows.some(r=>r.kind===kind&&r.setting===setting&&r.value===value))
+      throw Error(config+": missing retained data binding contract "+kind+" "+setting+" (review required)");
   }
   const expectedMainCount=STATIC_ONLY_CONFIGS.has(config)?0:1;
   if(rows.filter(x=>x.kind==="worker.name").length!==1||
