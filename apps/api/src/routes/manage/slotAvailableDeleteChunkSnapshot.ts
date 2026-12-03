@@ -6,7 +6,7 @@
  * only: a later approved HTTP protocol must preserve all-row UX semantics
  * without silently treating the first 3 slots as the complete operation.
  */
-import type { SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
+import { isCompleteSlotAuditRow, type SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
 import { SLOT_CHUNK_COST_GUARD_SELECT } from "./slotChunkCostGuard.ts";
 
 export const ALL_AVAILABLE_DELETE_MAX_ROWS = 3;
@@ -49,20 +49,10 @@ export type AvailableDeleteChunkSelection =
   | { ok: false; message: string };
 
 function isCompleteRow(item: unknown, eventId: string): item is SlotLabelWriteRow {
-  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
-  const row = item as Record<string, unknown>;
-  const optionalText = [
-    "reserved_by_user_id", "x_user_id", "reserved_x_id_snapshot",
-    "display_name", "slot_label", "reservation_group_id", "video_id",
-  ];
-  return typeof row.id === "string" && row.id.trim().length > 0 &&
-    row.id === row.id.trim() && row.event_id === eventId &&
-    row.status === "available" &&
-    Number.isSafeInteger(row.version) && (row.version as number) >= 0 &&
-    Number.isSafeInteger(row.updated_at) &&
-    (row.sort_order === null || Number.isSafeInteger(row.sort_order)) &&
-    (row.start_time === null || Number.isSafeInteger(row.start_time)) &&
-    optionalText.every(k => row[k] === null || typeof row[k] === "string");
+  // Match the exact fourteen-column, lossless before-image contract used
+  // by the later atomic CAS planner. Keep eligibility local to SA-059.
+  return isCompleteSlotAuditRow(item) && item.id === item.id.trim() &&
+    item.id.length > 0 && item.event_id === eventId && item.status === "available";
 }
 
 /**
@@ -79,7 +69,11 @@ export function selectAvailableDeleteChunk(
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(read.rows_json ?? "[]");
+    const raw = read.rows_json;
+    if (raw !== null && typeof raw !== "string") {
+      return { ok: false, message: "空き枠の読み取り結果が不正です。" };
+    }
+    parsed = JSON.parse(raw ?? "[]");
   } catch {
     return { ok: false, message: "空き枠の読み取り結果が不正です。" };
   }

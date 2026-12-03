@@ -116,3 +116,45 @@ test("SA-059: no route is mounted, and selection has no mutation side effects", 
   assert.match(SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL,/AS cost_guard_json/);
   assert.doesNotMatch(SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL,/\bUPDATE\b|\bDELETE\b|\bINSERT\b/i);
 });
+
+test("SA-059: selection and atomic CAS share the exact canonical audit row contract", () => {
+  const bad = { ok: false, message: "空き枠の読み取り結果が不正です。" };
+  const base = Array.from({ length: 4 }, (_, i) => makeSlot("s" + i));
+  const keys = Object.keys(base[0]);
+  assert.equal(keys.length, 14);
+  // Even the fourth sentinel must be a valid receipt, not just the three
+  // rows selected for deletion. Do not retain unknown audit columns.
+  for (let position = 0; position < base.length; position++) {
+    for (const key of keys) {
+      const missing = { ...base[position] };
+      delete missing[key];
+      for (const row of [missing, { ...base[position], [key]: {} },
+        { ...base[position], unexpected: "not an audit column" }]) {
+        const rows = base.slice();
+        rows[position] = row;
+        assert.deepEqual(selectAvailableDeleteChunk("ev", { rows_json: JSON.stringify(rows) }), bad);
+      }
+    }
+    for (const key of ["id", "reserved_by_user_id", "x_user_id",
+      "reserved_x_id_snapshot", "display_name", "slot_label", "reservation_group_id", "video_id"]) {
+      for (const value of ["\uD800", "a\uDC00b", "\uD800\uD800\uDC00"]) {
+        const rows = base.slice();
+        rows[position] = { ...base[position], [key]: value };
+        assert.deepEqual(selectAvailableDeleteChunk("ev", { rows_json: JSON.stringify(rows) }), bad);
+      }
+    }
+  }
+  let coerced = 0;
+  for (const raw of [undefined, 0, false, [], {}, { toString() { coerced++; return "[]"; } }]) {
+    assert.deepEqual(selectAvailableDeleteChunk("ev", { rows_json: raw }), bad);
+  }
+  assert.equal(coerced, 0);
+  assert.deepEqual(selectAvailableDeleteChunk("ev", { rows_json: null }),
+    { ok: true, rows: [], hasMore: false });
+  // Preserve valid legacy values exactly, including supplementary characters,
+  // nullable sort order, replacement characters, NUL and whitespace.
+  const valid = makeSlot("legacy", { slot_label: " \u0000日本😀\uFFFD ",
+    sort_order: null, start_time: 0, updated_at: -1, version: Number.MAX_SAFE_INTEGER });
+  assert.deepEqual(selectAvailableDeleteChunk("ev", { rows_json: JSON.stringify([valid]) }),
+    { ok: true, rows: [valid], hasMore: false });
+});
