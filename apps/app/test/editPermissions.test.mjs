@@ -1169,6 +1169,7 @@ test("MIG-0715 U04 candidate: only exact-resource final collaborator acknowledge
       { status: 600, ok: false }, { status: 200, ok: false },
       { status: 403, ok: true }, { status: 200, ok: true, type: "opaque" },
       { status: 200, ok: true, type: "opaqueredirect" },
+      { status: 200, ok: true, type: "error" },
     ]) {
       for (const ok of [true, false]) {
         let requests = 0, reads = 0;
@@ -1199,6 +1200,60 @@ test("MIG-0715 U04 candidate: only exact-resource final collaborator acknowledge
     assert.deepEqual(await call(async () => writeResponse(200, success)), { status: "ok", data: success });
     assert.deepEqual(await call(async () => writeResponse(403, { ok: false, message: "denied" })),
       { status: "ok", data: { ok: false, message: "denied" } });
+  }
+});
+
+test("MIG-0715 U02: success summary must account for only the submitted grant/revoke intents", async () => {
+  const a = { x_user_id: "alias_a", display_name: "A", intent: "on" };
+  const b = { x_user_id: "alias_b", display_name: "B", intent: "off" };
+  const v = { ok: true, videoId: "v" };
+  const label = "Different name @canonical_a", offLabel = "B @canonical_b";
+  const scenarios = [
+    [true, fetchFn => upsertVideoCollaborator({videoId:"v",xUserId:"alias_a",displayName:"A",canEdit:true,notify:false},fetchFn),
+      [{granted:[label],revoked:[],unchanged:0}, {granted:[],revoked:[],unchanged:1}, {granted:[label]}, {}, {unchanged:1}],
+      [{revoked:[offLabel]}, {granted:[label,label]}, {unchanged:2}, {granted:[],revoked:[],unchanged:0},
+       {granted:[label],unchanged:1}, {granted:[label],revoked:[offLabel],unchanged:0}]],
+    [false, fetchFn => upsertVideoCollaborator({videoId:"v",xUserId:"alias_b",displayName:"B",canEdit:false,notify:false},fetchFn),
+      [{granted:[],revoked:[offLabel],unchanged:0},{granted:[],revoked:[],unchanged:1},{revoked:[offLabel]},{}],
+      [{granted:[label]}, {revoked:[offLabel,offLabel]}, {unchanged:2}, {granted:[],revoked:[],unchanged:0},
+       {revoked:[offLabel],unchanged:1}]],
+    ["batch", fetchFn => applyVideoCollaboratorPermissionsBatch({videoId:"v",notify:false,intents:[a,b]},fetchFn),
+      [{granted:[label],revoked:[offLabel],unchanged:0},{granted:[],revoked:[],unchanged:2},
+       {granted:[label],revoked:[],unchanged:1},{revoked:[offLabel],unchanged:1},{}],
+      [{granted:[label,label]}, {revoked:[offLabel,offLabel]}, {unchanged:3},
+       {granted:[label],revoked:[],unchanged:0},{granted:[label],revoked:[offLabel],unchanged:1},
+       {granted:[label],unchanged:2}]],
+  ];
+  for(const [kind,call,valid,invalid] of scenarios) {
+    for(const [cases,accepted] of [[valid,true],[invalid,false]]) {
+      for(const summary of cases) {
+        let requests=0;
+        const body={...v,...summary};
+        const actual=await call(async(_url,init)=>{
+          requests++; assert.equal(init.redirect,"error");
+          return writeResponse(200,body);
+        });
+        assert.deepEqual(actual,accepted?{status:"ok",data:body}:{status:"unavailable"},String(kind));
+        assert.equal(requests,1);
+      }
+    }
+    const denied={ok:false,message:"explicit denial"};
+    assert.deepEqual(await call(async()=>writeResponse(409,denied)),{status:"ok",data:denied});
+  }
+  // A server-resolved alias is not a reason to reject a genuine label.
+  // The response budget must remain tied to the already serialized batch.
+  const input={videoId:"v",notify:false,intents:[{...a},{...b}]};
+  const actual=await applyVideoCollaboratorPermissionsBatch(input,async(_url,init)=>{
+    assert.deepEqual(JSON.parse(init.body).intents,[a,b]);
+    input.intents[0].intent="off";input.intents.push({...b});
+    return writeResponse(200,{...v,granted:[label],revoked:[offLabel],unchanged:0});
+  });
+  assert.equal(actual.status,"ok");
+  for(const size of [99,100]){
+    const intents=Array.from({length:size},(_,i)=>({x_user_id:"person"+i,display_name:"P",intent:i%2?"on":"off"}));
+    const result=await applyVideoCollaboratorPermissionsBatch({videoId:"v",notify:false,intents},
+      async()=>writeResponse(200,{...v,granted:[],revoked:[],unchanged:size}));
+    assert.equal(result.status,"ok");
   }
 });
 

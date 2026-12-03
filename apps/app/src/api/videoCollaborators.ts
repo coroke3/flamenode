@@ -191,7 +191,7 @@ function exactCollaboratorWriteFetch(fetchFn: FetchLike): FetchLike {
   return async (url, init) => {
     const response = await fetchFn(url, { ...init, redirect: "error" });
     if (response.redirected || response.type === "opaque" || response.type === "opaqueredirect" ||
-        (response.status >= 300 && response.status < 400)) {
+        response.type === "error" || (response.status >= 300 && response.status < 400)) {
       throw new Error("untrusted collaborator write redirect");
     }
     // A server/upstream failure can occur after a mutation commits. Even a
@@ -216,7 +216,27 @@ function privilegeFields(mode: CollaboratorPrivilegeMode | undefined): {
     : {};
 }
 
-function validatedWriteResult(result: WriteResult<VideoCollaboratorResult>, videoId: string): VideoCollaboratorWriteResult {
+type PermissionWriteBudget = { grants: number; revokes: number };
+
+/** The canonical planner rejects duplicate post-alias intents and classifies
+ * each accepted intent exactly once. The names are display labels, not
+ * reliable client-side IDs (the server may resolve aliases).
+ * D-16-1's optional summary fields stay optional until U04 adoption.
+ */
+function validPermissionWriteSummary(data: VideoCollaboratorResult, budget: PermissionWriteBudget): boolean {
+  const grants = data.granted?.length ?? 0;
+  const revokes = data.revoked?.length ?? 0;
+  const unchanged = data.unchanged ?? 0;
+  const total = budget.grants + budget.revokes;
+  if (grants > budget.grants || revokes > budget.revokes || grants + revokes + unchanged > total) return false;
+  // A full summary must account for all intents, including canonical no-ops.
+  return data.granted === undefined || data.revoked === undefined ||
+    data.unchanged === undefined || grants + revokes + unchanged === total;
+}
+
+function validatedWriteResult(
+  result: WriteResult<VideoCollaboratorResult>, videoId: string, budget: PermissionWriteBudget,
+): VideoCollaboratorWriteResult {
   if (result.status !== "ok") return result;
   const data = result.data;
   // send() validates the ok boolean. Keep optional message/batch summary strict:
@@ -229,6 +249,7 @@ function validatedWriteResult(result: WriteResult<VideoCollaboratorResult>, vide
     (data.revoked !== undefined && (!Array.isArray(data.revoked) || !data.revoked.every((x) => typeof x === "string"))) ||
     (data.unchanged !== undefined && (!Number.isSafeInteger(data.unchanged) || data.unchanged < 0))
   ) return { status: "unavailable" };
+  if (data.ok && !validPermissionWriteSummary(data, budget)) return { status: "unavailable" };
   return result;
 }
 
@@ -242,6 +263,7 @@ async function sendCollaboratorWrite(
   path: string,
   body: object,
   videoId: string,
+  budget: PermissionWriteBudget,
 ): Promise<VideoCollaboratorWriteResult> {
   let httpStatus: number | undefined;
   const result = await send<VideoCollaboratorResult>(
@@ -255,7 +277,7 @@ async function sendCollaboratorWrite(
   if (httpStatus === 200 && result.status === "ok" && !result.data.ok) {
     return { status: "unavailable" };
   }
-  return validatedWriteResult(result, videoId);
+  return validatedWriteResult(result, videoId, budget);
 }
 
 /** SA-082 provisional: same-origin PUT; server alone decides the grant. */
@@ -279,6 +301,7 @@ export async function upsertVideoCollaborator(
       ...privilegeFields(input.editPrivilegeMode),
     },
     videoId,
+    { grants: input.canEdit ? 1 : 0, revokes: input.canEdit ? 0 : 1 },
   );
 }
 
@@ -301,6 +324,8 @@ export async function applyVideoCollaboratorPermissionsBatch(
   const videoId = input.videoId;
   const path = writePath(videoId);
   if (path === null) return { status: "invalid", message: INVALID_VIDEO_ID_MESSAGE };
+  // Capture from the copied payload, not the caller's later mutable intents.
+  const grants = intents.filter(intent => intent.intent === "on").length;
   return sendCollaboratorWrite(
     fetchFn,
     "POST",
@@ -311,5 +336,6 @@ export async function applyVideoCollaboratorPermissionsBatch(
       intents,
     },
     videoId,
+    { grants, revokes: intents.length - grants },
   );
 }
