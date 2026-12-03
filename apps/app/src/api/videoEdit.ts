@@ -57,7 +57,10 @@ async function read<T>(
       headers: { accept: "application/json" },
       signal,
     });
-    if (signal.aborted) return UNAVAILABLE;
+    // redirect:error handles native Fetch; do not trust a returned
+    // redirected or unreadable Response from an injected FetchLike either.
+    if (signal.aborted || response.redirected || response.type === "opaque" ||
+        response.type === "opaqueredirect" || response.type === "error") return UNAVAILABLE;
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 403) return { status: "banned" };
     if (response.status !== 200 && response.status !== 404) return UNAVAILABLE;
@@ -84,12 +87,51 @@ function sameAnswer(previous: CustomAnswer, next: CustomAnswer): boolean {
   return previous.length === next.length && previous.every((value, index) => value === next[index]);
 }
 
+type EditOption = OptionsPage["eventOptions"][number];
+
+// The edit read allows up to 100 stored links plus a missing primary ID;
+// the options producer refuses overflow beyond 100 existing attachments.
+// Missing legacy title rows remain valid linked IDs, not invented options.
+function attachmentInventory(attached: AttachedEvents): { linkedIds: Set<string>; titles: Map<string, string> } | null {
+  const linkedIds = new Set(attached.eventIds);
+  const titles = new Map(attached.events.map(event => [event.id, event.title]));
+  if (attached.eventIds.length > 101 || attached.events.length > 100 ||
+      linkedIds.size !== attached.eventIds.length || titles.size !== attached.events.length ||
+      [...titles.keys()].some(id => !id || !linkedIds.has(id))) return null;
+  return { linkedIds, titles };
+}
+
+function validAttachmentOptions(
+  events: readonly EditOption[], inventory: NonNullable<ReturnType<typeof attachmentInventory>>, first: boolean,
+): boolean {
+  const { linkedIds, titles } = inventory;
+  const prefixLength = first ? titles.size : 0;
+  if (events.length < prefixLength) return false;
+  const seen = new Set<string>();
+  for (let i = 0; i < events.length; i += 1) {
+    const event = events[i]!;
+    if (!event.id || seen.has(event.id)) return false;
+    seen.add(event.id);
+    // The readScope deliberately excludes mutable event titles. Compare the
+    // observed title receipts rather than accepting a mixed edit snapshot.
+    if (i < prefixLength) {
+      if (!titles.has(event.id) || titles.get(event.id) !== event.title) return false;
+    } else if (linkedIds.has(event.id)) return false;
+  }
+  return true;
+}
+
+/** Also enforce the joined attachment receipt at the injected API and
+ * data-only projection seams. This is observed drift, not snapshot isolation. */
+export function validJoinedEditOptions(attached: AttachedEvents, events: readonly EditOption[]): boolean {
+  const inventory = attachmentInventory(attached);
+  return inventory !== null && validAttachmentOptions(events, inventory, true);
+}
+
 // Keep cursor validation and accumulation together so only a complete traversal can publish options.
 async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { readScope: string }, attached: AttachedEvents): Promise<VideoEditResult<TraversedFormOptions>> {
-  const linkedIds = new Set(attached.eventIds);
-  const existingIds = new Set(attached.events.map((event) => event.id));
-  if (linkedIds.size !== attached.eventIds.length || existingIds.size !== attached.events.length ||
-      [...existingIds].some((id) => !linkedIds.has(id))) return UNAVAILABLE;
+  const inventory = attachmentInventory(attached);
+  if (inventory === null) return UNAVAILABLE;
   const eventOptions = new Map<string, OptionsPage["eventOptions"][number]>();
   const customAnswers = new Map<string, CustomAnswer>();
   let firstPage: OptionsPage | undefined;
@@ -114,10 +156,8 @@ async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { read
     // All existing attached events belong in the page-zero prefix. Compare sets:
     // the edit title projection is primary-first; the options query orders by ID.
     // Do not fabricate missing legacy event rows or accept their reappearance.
-    const prefixLength = offset === 0 ? existingIds.size : 0;
-    if (page.eventOptions.length < prefixLength ||
-        page.eventOptions.slice(0, prefixLength).some((event) => !existingIds.has(event.id)) ||
-        page.eventOptions.slice(prefixLength).some((event) => linkedIds.has(event.id))) return UNAVAILABLE;
+    const prefixLength = offset === 0 ? inventory.titles.size : 0;
+    if (!validAttachmentOptions(page.eventOptions, inventory, offset === 0)) return UNAVAILABLE;
 
     // The producer's OFFSET counts raw accepting rows, including attached
     // rows skipped from the visible list. The visible non-attached rows cannot

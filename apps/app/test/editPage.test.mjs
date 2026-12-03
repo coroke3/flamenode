@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React, { act } from "react";
 import { dom, user } from "./helpers.mjs";
-import { createVideoEditApi } from "../.test-dist/apps/app/src/api/videoEdit.js";
+import { createVideoEditApi, validJoinedEditOptions } from "../.test-dist/apps/app/src/api/videoEdit.js";
 import { Edit, readEditSnapshot, buildEditFormInput } from "../.test-dist/apps/app/src/routes/dashboard/edit/Edit.js";
 
 const { flushSync } = await import("react-dom");
@@ -118,6 +118,29 @@ test("canonical edit reads reject redirects before accepting another route's JSO
     ["/api/personal/edit/video-1", "error"],
     ["/api/personal/edit/video-1/form-options", "error"],
   ]);
+});
+
+test("MIG-0717 U01b: returned redirected or unreadable receipts cannot yield edit data or auth decisions", async () => {
+  const signal = new AbortController().signal;
+  for (const [method, args, payload] of [
+    ["getPage", ["video-1","normal",signal], editPage()],
+    ["getFormOptions", ["video-1","normal",READ_SCOPE,signal,NO_ATTACHMENTS], options()],
+  ]) {
+    for(const status of [200,401,403,404,503]){
+      for(const meta of [{redirected:true},{type:"opaque"},{type:"opaqueredirect"},{type:"error"}]){
+        let calls=0,bodyReads=0;
+        const api=createVideoEditApi(async(_path,init)=>{
+          calls++;
+          assert.equal(init.redirect,"error");
+          return {status,redirected:false,type:"basic",...meta,
+            headers:new Headers({"content-type":"application/json"}),
+            json:async()=>{bodyReads++;return status===404?{error:"not_found"}:payload;}};
+        });
+        assert.deepEqual(await api[method](...args),{status:"unavailable"});
+        assert.equal(calls,1);assert.equal(bodyReads,0);
+      }
+    }
+  }
 });
 
 test("canonical edit statuses, MIME and schemas govern both read results", async () => {
@@ -865,7 +888,7 @@ test("MIG-0717 U01b: option traversal requires the complete existing attachment 
   const attached = { eventIds: ["z", "a", "legacy-missing"], events: [
     { id: "z", title: "primary first" }, { id: "a", title: "attached" },
   ] };
-  const a = eventOption("a"), z = eventOption("z"), other = eventOption("open");
+  const a = { ...eventOption("a"), title: "attached" }, z = { ...eventOption("z"), title: "primary first" }, other = eventOption("open");
   const full = options({ eventOptions: [a, z, other] });
   const cases = [
     [attached, [full], "ok", [0]],
@@ -909,7 +932,8 @@ test("MIG-0717 U01b: missing attached form options suppress the private edit she
   const make = (complete) => createVideoEditApi(async (path) => {
     calls.push(path);
     if (!isOptions(path)) return json(page);
-    return json(complete ? options({ eventOptions: [eventOption("a"), eventOption("z")] })
+    return json(complete ? options({ eventOptions: [
+      { ...eventOption("a"), title: "attached" }, { ...eventOption("z"), title: "primary first" }] })
       : options({ eventOptions: [eventOption("a")], truncated: true, nextOffset: 1 }));
   });
   const { container, render } = await mountEdit(t, make(false));
@@ -1009,7 +1033,7 @@ test("MIG-0717 U02c: join actual page/options reads and project all CURRENT form
     isCollab:true,disabledSections:["submitter","members"],disabledFields:["video.youtube_url","video.music","video.credit"],
     canEditEvents:true,canChangeSubmitter:false,softwareLabel:"Tool",defaultProfile:{display_name:"既定",icon_url:null,
       profile_text:null,youtube_channel_url:null,other_social_links:null},xIdOptions:[{id:"viewer",x_name:"Viewer"}]});
-  const first=options({eventOptions:[eventOption("e/1"),eventOption("e/2")],truncated:true,nextOffset:1,
+  const first=options({eventOptions:[{...eventOption("e/1"),title:"所属"},eventOption("e/2")],truncated:true,nextOffset:1,
     customAnswers:{"e/1:q":"one"},stagePermissionAnswers:'{"stage_permission":"yes"}',
     softwareSuggestions:["Tool"],iconCandidates:["/icon"],channelCandidates:["https://www.youtube.com/@creator"]});
   const last=options({eventOptions:[eventOption("e/3")],customAnswers:{"e/3:q":["two","three"]},
@@ -1082,4 +1106,82 @@ test("MIG-0717 U02c: complete joined reads remain a non-mounted shell until trus
   assert.match(container.textContent,/既存作品/);
   assert.equal(container.querySelector("form"),null);
   assert.doesNotMatch(container.textContent,/PRIVATE_FORM_VALUE/);
+});
+
+test("MIG-0717 U01b: exact attached titles and valid option IDs are required on every receipt", async () => {
+  const a={...eventOption("a"),title:"旧タイトル"},z={...eventOption("z"),title:""},
+    open=eventOption("open"),later=eventOption("later");
+  const attached={eventIds:["z","a","legacy"],events:[{id:z.id,title:z.title},{id:a.id,title:a.title}]};
+  const rows=[a,z,open];
+  const cases=[
+    [attached,[options({eventOptions:rows})],true,[0]],
+    [attached,[options({eventOptions:[z,a,open],truncated:true,nextOffset:1}),options({eventOptions:[later]})],true,[0,1]],
+    [attached,[options({eventOptions:[{...a,title:"改名済み"},z,open],truncated:true,nextOffset:1}),options()],false,[0]],
+    [attached,[options({eventOptions:[a,{...z,title:"空欄ではない"},open]})],false,[0]],
+    [attached,[options({eventOptions:[a,z,eventOption("")]})],false,[0]],
+    [attached,[options({eventOptions:rows,truncated:true,nextOffset:1}),options({eventOptions:[eventOption("")]})],false,[0,1]],
+    [attached,[options({eventOptions:rows,truncated:true,nextOffset:1}),options({eventOptions:[a]})],false,[0,1]],
+    [attached,[options({eventOptions:[z,z,open]})],false,[0]],
+    [{eventIds:[""],events:[{id:"",title:""}]},[options({eventOptions:[eventOption("")]})],false,[]],
+    [{eventIds:Array.from({length:102},(_,i)=>"linked-"+i),events:[]},[options()],false,[]],
+    [{eventIds:Array.from({length:101},(_,i)=>"linked-"+i),events:[]},[options()],true,[0]],
+    [{eventIds:Array.from({length:101},(_,i)=>"linked-"+i),
+      events:Array.from({length:101},(_,i)=>({id:"linked-"+i,title:"title"}))},[options()],false,[]],
+  ];
+  for(const [attachment,pages,ok,offsets] of cases){
+    const seen=[];
+    const api=createVideoEditApi(async(path)=>{
+      seen.push(offsetOf(path));
+      return json(pages[seen.length-1]);
+    });
+    const result=await api.getFormOptions("video-1","normal",READ_SCOPE,new AbortController().signal,attachment);
+    assert.equal(result.status,ok?"ok":"unavailable");
+    assert.deepEqual(seen,offsets);
+    assert.equal(validJoinedEditOptions(attachment,pages.flatMap(p=>p.eventOptions)),ok);
+  }
+});
+
+test("MIG-0717 U02c: direct joined receipt and form projection cannot bypass attachment identity or title checks", async () => {
+  const a=eventOption("a"),b=eventOption("b");
+  const page=editPage({eventIds:["a","legacy"],events:[{id:a.id,title:a.title}]});
+  for(const [eventOptions,ok] of [
+    [[a,b],true],[[a],true],[[],false],[[b,a],false],[[{...a,title:"different"},b],false],
+    [[a,a],false],[[a,eventOption("legacy")],false],[[a,eventOption("")],false],[[a,b,b],false],
+  ]){
+    const complete=options({eventOptions});
+    const snapshot={kind:"editable",page,options:complete};
+    const api={getPage:async()=>({status:"ok",data:page}),
+      getFormOptions:async()=>({status:"ok",data:complete})};
+    const read=await readEditSnapshot({api,videoId:"video-1",mode:"normal",signal:new AbortController().signal});
+    assert.equal(read.status,ok?"ok":"unavailable");
+    const input=buildEditFormInput(snapshot,"https://public.example.invalid");
+    assert.equal(input!==null,ok);
+    if(ok)assert.deepEqual(input.initial.event_ids,page.eventIds);
+  }
+});
+
+test("MIG-0717 U01b: observed attached-title drift suppresses private shell and recovers on fresh complete reads", async(t)=>{
+  const calls=[];
+  const page=editPage({eventIds:["a"],events:[{id:"a",title:"前のタイトル"}],permissionSummary:permissionSummary()});
+  const make=valid=>createVideoEditApi(async(path)=>{
+    calls.push(path);
+    if(!isOptions(path))return json(page);
+    if(offsetOf(path)===0)return json(options({
+      eventOptions:[{...eventOption("a"),title:valid?"前のタイトル":"FOREIGN_TITLE"}],
+      truncated:true,nextOffset:1,
+    }));
+    return json(options());
+  });
+  const {container,render}=await mountEdit(t,make(false));
+  assert.match(container.textContent,/画面の表示中に問題が発生しました/);
+  assert.doesNotMatch(container.textContent,/既存作品|FOREIGN_TITLE|前のタイトル/);
+  assert.equal(container.querySelector("header,form,#video-collab-perms"),null);
+  assert.equal(overview(container),null);
+  assert.deepEqual(calls.filter(isOptions).map(offsetOf),[0]);
+  calls.length=0;
+  await render({api:make(true)});
+  assert.equal(container.querySelector("h1").textContent,"既存作品");
+  assert.ok(container.querySelector("#video-collab-perms"));
+  assert.equal(container.querySelector("form"),null);
+  assert.deepEqual(calls.filter(isOptions).map(offsetOf),[0,1]);
 });
