@@ -48,6 +48,16 @@ function validQuestionSnapshot(initial: ManageEventEditResponse["initial"]): boo
   } catch { return false; }
 }
 
+// CURRENT's update action requires the rendered revision to be a safe
+// integer and compare equal to the stored updated_at. COUNT(*) is a
+// nonnegative integer; admin snapshots grant all four editable sections.
+// Do not normalize a revision or expand a contradictory grant.
+function validEditReceipt(data: ManageEventEditResponse): boolean {
+  return Number.isSafeInteger(data.initial.updated_at) &&
+    Number.isSafeInteger(data.pendingCount) && data.pendingCount >= 0 &&
+    (!data.isAdmin || Object.values(data.editableSections).every(Boolean));
+}
+
 /** Preserve the server-resolved access snapshot; parsing is not authorization. */
 export async function readManageEventEdit(
   eventId: string,
@@ -84,6 +94,6 @@ export async function readManageEventEdit(
   if (response.status !== "ok") return response;
   const parsed = ManageEventEditResponseSchema.safeParse(response.data);
   return parsed.success && parsed.data.initial.id === eventId &&
-    validQuestionSnapshot(parsed.data.initial)
+    validEditReceipt(parsed.data) && validQuestionSnapshot(parsed.data.initial)
     ? { status: "ok", data: parsed.data } : { status: "unavailable" };
 }

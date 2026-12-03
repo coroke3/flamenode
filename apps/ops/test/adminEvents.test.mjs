@@ -1347,6 +1347,8 @@ test("MIG-0721 U02a: edit GET preserves the canonical DTO and opaque requested e
       dto.activeXUserId = "active-x";
       dto.pendingCount = 4;
       dto.isAdmin = true;
+      dto.editableSections = { basic: true, publish: true, questions: true, slots: true };
+      dto.manageStaffXUserIds = [];
     }
     const calls = [];
     const signal = new AbortController().signal;
@@ -1882,6 +1884,8 @@ test("MIG-0721 U02d: EventEdit exposes danger forms only for admin with both exp
       await React.act(async () => pending[0].resolve(json(200, {
         ...editReadFixture("auth-a", "Admin event"),
         isAdmin,
+        ...(isAdmin ? { editableSections: { basic: true, publish: true, questions: true, slots: true },
+          manageStaffXUserIds: [] } : {}),
       })));
       const danger = container.querySelector(".fn-console-panel--danger");
       if (isAdmin && withPorts) {
@@ -1931,7 +1935,8 @@ test("MIG-0721 U02e: EventEdit uses CURRENT ManageEventPageShell identity, navig
   await withEventEdit({
     ...eventNewPorts,
     authority: editAuthority("auth-a", "u02e-admin"),
-    fetchFn: async () => json(200, { ...current, isAdmin: true }),
+    fetchFn: async () => json(200, { ...current, isAdmin: true,
+      editableSections: { basic: true, publish: true, questions: true, slots: true }, manageStaffXUserIds: [] }),
   }, async ({ container }) => {
     assert.ok(container.querySelector(".manage-event-page-shell"));
     assert.equal(container.querySelector(".manage-active-x-notice"), null,
@@ -2070,4 +2075,68 @@ test("MIG-0721 U03b: new-event initial failure retries the same template without
     assert.equal(router.state.location.search,"?template=t1");
     assert.ok(pending.every(call=>call.init.method==="GET"&&call.init.cache==="no-store"));
   });
+});
+
+test("MIG-0721 U02a: edit receipt revision, pending count and admin grant match CURRENT write contract", async () => {
+  const keys = ["basic", "publish", "questions", "slots"];
+  const revisions = [0, -1, 1700000000, Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, 1.5, -0.5, Number.MAX_SAFE_INTEGER+1, Number.MIN_SAFE_INTEGER-1];
+  const counts = [0, 1, 200, Number.MAX_SAFE_INTEGER, -1, 0.5, Number.MAX_SAFE_INTEGER+1];
+  for(const isAdmin of [false,true]) for(let mask=0;mask<16;mask++) {
+    // A staff member with no editable section is handled by EventEdit's
+    // existing NotFoundView; an admin never has a partial grant.
+    const editableSections=Object.fromEntries(keys.map((key,i)=>[key,Boolean(mask&(1<<i))]));
+    for(const revision of revisions) for(const pendingCount of counts){
+      const base=editFixture();
+      const body={...base,isAdmin,pendingCount,editableSections,
+        manageStaffXUserIds:isAdmin?[]:base.manageStaffXUserIds,
+        initial:{...base.initial,updated_at:revision}};
+      const accepted=Number.isSafeInteger(revision)&&Number.isSafeInteger(pendingCount)&&pendingCount>=0&&(!isAdmin||mask===15);
+      const calls=[];
+      const result=await readManageEventEdit("event-1",async(path,init)=>{
+        calls.push(path);
+        assert.equal(init.method,"GET");
+        assert.equal(init.redirect,"error");
+        return json(200,body);
+      });
+      assert.deepEqual(calls,["/api/manage/events/event-1/edit"]);
+      assert.deepEqual(result,accepted?{status:"ok",data:body}:{status:"unavailable"});
+    }
+  }
+});
+
+test("MIG-0721 U02c: impossible revision/count/admin receipts retire form and recover by explicit read", async () => {
+  const base=editReadFixture("auth-a","VALID_EDIT");
+  const all={basic:true,publish:true,questions:true,slots:true};
+  const bad=[
+    {...base,initial:{...base.initial,updated_at:1.5}},
+    {...base,initial:{...base.initial,updated_at:Number.MAX_SAFE_INTEGER+1}},
+    {...base,pendingCount:-1},{...base,pendingCount:0.5},{...base,pendingCount:Number.MAX_SAFE_INTEGER+1},
+    {...base,isAdmin:true,manageStaffXUserIds:[],editableSections:{...all,slots:false}},
+  ];
+  for(const receipt of bad){
+    const calls=[],writes=[];
+    const fetchFn=async(path,init)=>{
+      calls.push({path,init});
+      const data=calls.length===1?{...receipt,initial:{...receipt.initial,title:"INVALID_PRIVATE_EDIT"}}:base;
+      return json(200,data);
+    };
+    await withEventEdit({...eventNewPorts,authority:editAuthority("auth-a","receipt-fence"),fetchFn,
+      updateEvent:async fd=>{writes.push(fd);return {ok:false}},
+      renameEvent:async fd=>{writes.push(fd);return {ok:false}},
+      deleteEvent:async fd=>{writes.push(fd);return {ok:false}},
+    },async({container})=>{
+      assert.equal(container.querySelector("form,.manage-event-page-shell,.fn-console-panel--danger"),null);
+      assert.doesNotMatch(container.textContent,/INVALID_PRIVATE_EDIT/);
+      assert.equal(calls.length,1);
+      const retry=container.querySelector("button");
+      assert.equal(retry?.textContent,"イベント設定を再取得");
+      await React.act(async()=>retry.click());
+      assert.equal(calls.length,2);
+      assert.ok(container.querySelector("form"));
+      assert.equal(container.querySelector('[name="revision"]')?.value,"0");
+      assert.equal(container.querySelector('[name="title"]')?.value,"VALID_EDIT");
+      assert.ok(calls.every(x=>x.path==="/api/manage/events/event-1/edit"&&x.init.method==="GET"&&x.init.redirect==="error"));
+      assert.deepEqual(writes,[]);
+    });
+  }
 });
