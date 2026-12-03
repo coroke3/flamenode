@@ -420,7 +420,7 @@ test("MIG-0722 U01: reject reversed numeric slot ordering inside and across page
     { label: "cross-page sort reversal at equal time", rows: [...ascending(100), slot(100, { start_time: 1700000099, sort_order: 98 })], expected: "unavailable", calls: 2 },
     { label: "fifth-page reversal within cap", rows: [...ascending(400), slot(400, { start_time: 1700000398 }), ...ascending(500).slice(401)], total: 501, expected: "unavailable", calls: 5 },
     { label: "NULL first, negative, zero and positive numeric values", rows: [slot(0, { start_time: null, sort_order: null }), slot(1, { start_time: null, sort_order: -2 }), slot(2, { start_time: -1, sort_order: 7 }), slot(3, { start_time: 0, sort_order: null }), slot(4, { start_time: 0, sort_order: 0 })], expected: "ok", calls: 1 },
-    { label: "same numeric keys across pages are valid", rows: [...ascending(100), slot(100, { start_time: 1700000099, sort_order: 99 })], expected: "ok", calls: 2 },
+    { label: "same numeric keys with ascending ID across pages are valid", rows: [...ascending(100), slot(100, { id: "slot-99-z", start_time: 1700000099, sort_order: 99 })], expected: "ok", calls: 2 },
     { label: "new start permits lower sort order", rows: [slot(0, { sort_order: 99 }), slot(1, { sort_order: 0 })], expected: "ok", calls: 1 },
     { label: "capped ascending receipt", rows: ascending(500), total: 501, expected: "ok", calls: 5 },
   ];
@@ -439,6 +439,55 @@ test("MIG-0722 U01: reject reversed numeric slot ordering inside and across page
       assert.equal(result.data.atLimit, scenario.rows.length === 500, scenario.label);
     } else {
       assert.deepEqual(result, { status: "unavailable" }, scenario.label);
+    }
+  }
+});
+
+test("MIG-0722 U01: exact Hono slot ID tie order inside and across bounded pages", async () => {
+  const tied = (ids, start_time = 10, sort_order = 2) =>
+    ids.map((id,i)=>slot(i,{id,start_time,sort_order}));
+  const ascending = n => Array.from({length:n},(_,i)=>slot(i));
+  const cases = [
+    [tied(["a","b"]),true,1],
+    [tied(["b","a"]),false,1],
+    [tied(["a","aa"]),true,1],
+    [tied(["aa","a"]),false,1],
+    [tied(["A","a"]),true,1],
+    [tied(["a","A"]),false,1],
+    [tied(["日本","日本語"]),true,1],
+    [tied(["日本語","日本"]),false,1],
+    [tied(["\ue000","\u{10000}"]),true,1],
+    [tied(["\u{10000}","\ue000"]),false,1],
+    [tied(["b","a"],null,null),false,1],
+    [tied(["a","b"],null,null),true,1],
+    [tied(["z\ufffd","a"]),true,1],
+    [tied(["\ud800","a"]),true,1],
+    [[slot(0,{id:"z",start_time:10,sort_order:0}),slot(1,{id:"a",start_time:10,sort_order:1})],true,1],
+    [[slot(0,{id:"z",start_time:10,sort_order:0}),slot(1,{id:"a",start_time:11,sort_order:0})],true,1],
+    [[...ascending(99),...tied(["a","b"],1700000099,99)],true,2],
+    [[...ascending(99),...tied(["b","a"],1700000099,99)],false,2],
+    [[...ascending(99),...tied(["\ue000","\u{10000}"],1700000099,99)],true,2],
+    [[...ascending(99),...tied(["\u{10000}","\ue000"],1700000099,99)],false,2],
+    [[...ascending(399),...tied(["z","a"],1700000399,399),...ascending(500).slice(401)],false,5,501],
+    [[...ascending(399),...tied(["a","z"],1700000399,399),...ascending(500).slice(401)],true,5,501],
+  ];
+  for (const filter of ["all","available","reserved","submitted"]) {
+    for (const [rawRows,accepted,expectedCalls,total=rawRows.length] of cases) {
+      const bucket=filter==="all"?"available":filter;
+      const rows=rawRows.map(row=>({...row,status:bucket}));
+      const offsets=[];
+      const result=await listSlots("ev1",filter,async (path)=>{
+        const offset=Number(new URL(path,"https://flamenode.test").searchParams.get("offset"));
+        offsets.push(offset);
+        return json(200,page(offset,rows.slice(offset,offset+100),
+          {statusFilter:filter,total,counts:{[bucket]:total}}));
+      });
+      assert.deepEqual(offsets,Array.from({length:expectedCalls},(_,i)=>i*100));
+      assert.equal(result.status,accepted?"ok":"unavailable");
+      if(accepted){
+        assert.deepEqual(result.data.slots,rows);
+        assert.equal(result.data.atLimit,rows.length===500);
+      }else assert.deepEqual(result,{status:"unavailable"});
     }
   }
 });

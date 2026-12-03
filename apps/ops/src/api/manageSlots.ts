@@ -14,6 +14,30 @@ export function normalizeSlotFilter(raw: string | null | undefined): SlotFilter 
   return raw === "available" || raw === "reserved" || raw === "submitted" ? raw : "all";
 }
 
+/** Hono's deterministic third ORDER BY key is id ASC (SQLite BINARY).
+ * For well-formed Unicode text, scalar order equals UTF-8 byte order;
+ * JavaScript's UTF-16 comparison does not. If a decoded ID contains
+ * replacement characters or an unpaired surrogate, its original storage
+ * bytes cannot be proven: keep the legacy row and numeric guards rather
+ * than asserting an order from a potentially lossy representation.
+ */
+function slotIdOrderReversed(previous: string, next: string): boolean {
+  if (previous.includes("\uFFFD") || next.includes("\uFFFD")) return false;
+  try {
+    encodeURIComponent(previous);
+    encodeURIComponent(next);
+  } catch { return false; }
+  let i = 0, j = 0;
+  while (i < previous.length && j < next.length) {
+    const a = previous.codePointAt(i)!;
+    const b = next.codePointAt(j)!;
+    if (a !== b) return a > b;
+    i += a > 0xffff ? 2 : 1;
+    j += b > 0xffff ? 2 : 1;
+  }
+  return i < previous.length && j === next.length;
+}
+
 /**
  * Read at most five sequential 100-row pages. Every page must describe the
  * requested event, filter, and offset; a mid-stream error discards ALL rows.
@@ -97,15 +121,17 @@ export async function listSlots(
       if (seen.has(slot.id)) return { status: "unavailable" };
       // Both CURRENT and Hono order by start_time and sort_order ASC (NULL
       // first in SQLite). Detect reversals within or across pages without
-      // re-sorting, which could hide an inconsistent offset snapshot. Equal
-      // numeric keys remain valid; do not emulate SQLite text collation here.
+      // re-sorting, which could hide an inconsistent offset snapshot. Hono
+      // also orders equal numeric keys by id ASC; check provable text ties.
       const previous = rows[rows.length - 1];
       if (previous) {
         const previousStart = previous.start_time ?? Number.NEGATIVE_INFINITY;
         const nextStart = slot.start_time ?? Number.NEGATIVE_INFINITY;
+        const previousOrder = previous.sort_order ?? Number.NEGATIVE_INFINITY;
+        const nextOrder = slot.sort_order ?? Number.NEGATIVE_INFINITY;
         if (previousStart > nextStart || (previousStart === nextStart &&
-            (previous.sort_order ?? Number.NEGATIVE_INFINITY) >
-            (slot.sort_order ?? Number.NEGATIVE_INFINITY))) {
+            (previousOrder > nextOrder || (previousOrder === nextOrder &&
+              slotIdOrderReversed(previous.id, slot.id))))) {
           return { status: "unavailable" };
         }
       }
