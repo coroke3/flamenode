@@ -15,6 +15,8 @@ type VideosApi = ReturnType<typeof createManageVideosApi>;
 type VideosProps = {
   eventId: string;
   api: VideosApi;
+  /** Opaque trusted-host generation; not a client-side authorization grant. */
+  authorizationEpoch?: string;
   /** U04 will connect the audited Hono mutation. Undefined never performs a write. */
   quickApproveAction?: ReviewAction;
 };
@@ -25,13 +27,14 @@ function AccessRedirect({ target }: { target: string }): React.ReactElement {
 }
 /** Separated to support permission and visual regressions without mounting a protected route. */
 export function EventVideosContent({
-  eventId, result, statusFilter, refresh, retry = refresh, quickApproveAction,
+  eventId, result, statusFilter, refresh, retry = refresh, quickApproveAction, authorizationEpoch,
 }: {
   eventId: string;
   result: OpsResult<ManageVideosResponse>;
   statusFilter: string;
   refresh: () => void;
   retry?: () => void;
+  authorizationEpoch?: string;
   quickApproveAction?: ReviewAction;
 }): React.ReactElement {
   const encodedId = encodeManageVideoSegment(eventId);
@@ -95,22 +98,24 @@ export function EventVideosContent({
         canApprove={data.canApproveVideoStatus}
         quickApproveAction={quickApproveAction}
         quickApproveHiddenFields={{ event_id: eventId }}
+        authorizationEpoch={authorizationEpoch}
         onRefresh={refresh}
       />}
     </ManageEventPageShell>
   </div>;
 }
-export function EventVideos({ eventId, api, quickApproveAction }: VideosProps): React.ReactElement {
+export function EventVideos({ eventId, api, quickApproveAction, authorizationEpoch }: VideosProps): React.ReactElement {
   const [search] = useSearchParams();
   const statusFilter = normalizeVideoFilter(search.get("status"));
   const [refreshKey, setRefreshKey] = React.useState(0);
-  // useApiResult keys by value, not loader identity. Retire private receipts
-  // on every API replacement (including A-B-A), without reloading stable reads.
-  const [readScope, setReadScope] = React.useState(() => ({ api, generation: 0 }));
+  // A trusted host may rotate its authority independently of fetch/API identity.
+  // Retire private receipts on every API or authority replacement (including
+  // A-B-A). Do not put the opaque epoch in the URL, headers or storage.
+  const [readScope, setReadScope] = React.useState(() => ({ api, authorizationEpoch, generation: 0 }));
   let generation = readScope.generation;
-  if (readScope.api !== api) {
+  if (readScope.api !== api || readScope.authorizationEpoch !== authorizationEpoch) {
     generation += 1;
-    setReadScope({ api, generation });
+    setReadScope({ api, authorizationEpoch, generation });
   }
   const [retryKey, setRetryKey] = React.useState(0);
   const key = JSON.stringify([generation, eventId, statusFilter, retryKey]);
@@ -122,5 +127,5 @@ export function EventVideos({ eventId, api, quickApproveAction }: VideosProps): 
   }
   return <EventVideosContent eventId={eventId} statusFilter={statusFilter} result={result}
     refresh={() => setRefreshKey(n => n + 1)} retry={() => setRetryKey(n => n + 1)}
-    quickApproveAction={quickApproveAction} />;
+    quickApproveAction={quickApproveAction} authorizationEpoch={authorizationEpoch} />;
 }

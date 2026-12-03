@@ -11,16 +11,20 @@ import { EventVideoDetail } from "./EventVideoDetail.js";
 
 const browserFetch: OpsFetch = (input, init) => fetch(input, init);
 
-export function ManageVideosRoute({ fetchFn = browserFetch }: { fetchFn?: OpsFetch }): React.ReactElement {
+// Only the protected host may supply this opaque generation. The route
+// stays read-only and does not derive authority from a URL or the DTO.
+type ManageReviewRouteProps = { fetchFn?: OpsFetch; authorizationEpoch?: string };
+
+export function ManageVideosRoute({ fetchFn = browserFetch, authorizationEpoch }: ManageReviewRouteProps): React.ReactElement {
   const { id } = useParams<"id">();
   const api = React.useMemo(() => createManageVideosApi(fetchFn), [fetchFn]);
-  return id ? <EventVideos eventId={id} api={api} /> :
+  return id ? <EventVideos eventId={id} api={api} authorizationEpoch={authorizationEpoch} /> :
     <p role="alert">イベントIDが不正です。</p>;
 }
 
-export function ManageVideoDetailRoute({ fetchFn = browserFetch }: { fetchFn?: OpsFetch }): React.ReactElement {
+export function ManageVideoDetailRoute({ fetchFn = browserFetch, authorizationEpoch }: ManageReviewRouteProps): React.ReactElement {
   const { id, videoId } = useParams<"id" | "videoId">();
   const api = React.useMemo(() => createManageVideoDetailApi(fetchFn), [fetchFn]);
-  return id && videoId ? <EventVideoDetail eventId={id} videoId={videoId} api={api} /> :
+  return id && videoId ? <EventVideoDetail eventId={id} videoId={videoId} api={api} authorizationEpoch={authorizationEpoch} /> :
     <p role="alert">イベントIDまたは作品IDが不正です。</p>;
 }

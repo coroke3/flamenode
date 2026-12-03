@@ -362,3 +362,78 @@ test("MIG-0724 U02: URL whitespace and first repeated status preserve CURRENT qu
     }finally{await ui.cleanup()}
   }
 });
+
+test("MIG-0724 U03b: trusted-host authority rotation retires same-provider review receipts", async () => {
+  for (const scenario of [
+    { name:"list", suffix:"", component:ManageVideosRoute, fixture:listFixture,
+      path:"/api/manage/events/event%2F1/videos?status=review&offset=0",
+      body:(data,title)=>({...data,rows:[{...data.rows[0],title}]}) },
+    { name:"detail", suffix:"/vid%2F1", component:ManageVideoDetailRoute, fixture:detailFixture,
+      path:"/api/manage/events/event%2F1/videos/vid%2F1",
+      body:(data,title)=>({...data,video:{...data.video,title}}) },
+  ]) {
+    const pending=[],frames=[];
+    const fetchFn=(path,init)=>new Promise(resolve=>pending.push({path,init,resolve}));
+    const target=document.createElement("div");
+    document.body.append(target);
+    const root=createRoot(target);
+    const path="/manage/events/event%2F1/videos"+scenario.suffix;
+    const pattern="/manage/events/:id/videos"+(scenario.suffix?"/:videoId":"");
+    const markers=["AUTH_A_PRIVATE","AUTH_B_LATE","AUTH_A_FRESH","AUTH_B_RECOVERED"];
+    const show=authorizationEpoch=>React.act(async()=>root.render(
+      React.createElement(MemoryRouter,{initialEntries:[path]},
+        React.createElement(React.Profiler,{id:scenario.name,onRender:()=>frames.push(target.textContent)},
+          React.createElement(Routes,null,React.createElement(Route,{path:pattern,
+            element:React.createElement(scenario.component,{fetchFn,authorizationEpoch})}))))));
+    const settle=(i,status,value)=>React.act(async()=>pending[i].resolve(response(status,value)));
+    const body=i=>scenario.body(scenario.fixture(),markers[i]);
+    const hidden=(start,...indices)=>{
+      for(const frame of frames.slice(start))for(const i of indices)assert.ok(!frame.includes(markers[i]),scenario.name+" stale frame "+i);
+    };
+    try{
+      await show("principal-a");
+      assert.equal(pending.length,1);
+      await settle(0,200,body(0));
+      assert.match(target.textContent,/AUTH_A_PRIVATE/);
+      await show("principal-a");
+      assert.equal(pending.length,1,"unchanged authority and provider are stable");
+      const start=frames.length;
+      await show("principal-b");
+      assert.equal(pending.length,2);
+      assert.equal(pending[0].init.signal.aborted,true);
+      assert.match(target.textContent,/読み込み中/);
+      hidden(start,0);
+      await show("principal-a");
+      assert.equal(pending.length,3,"A-B-A is a fresh admission");
+      assert.equal(pending[1].init.signal.aborted,true);
+      await settle(1,200,body(1));
+      hidden(start,0,1);
+      assert.match(target.textContent,/読み込み中/);
+      await settle(2,200,body(2));
+      assert.match(target.textContent,/AUTH_A_FRESH/);
+      hidden(start,0,1);
+      const failureStart=frames.length;
+      await show("principal-b");
+      assert.equal(pending.length,4);
+      await settle(3,503,{});
+      hidden(failureStart,0,1,2);
+      assert.ok(target.querySelector('[role="alert"]'));
+      assert.equal(target.querySelector(".manage-event-page-shell"),null);
+      const retry=[...target.querySelectorAll("button")].find(button=>button.textContent==="再取得");
+      assert.ok(retry);
+      await React.act(async()=>retry.click());
+      assert.equal(pending.length,5);
+      await settle(4,200,body(3));
+      assert.match(target.textContent,/AUTH_B_RECOVERED/);
+      hidden(failureStart,0,1,2);
+      await show(undefined);
+      assert.equal(pending.length,6,"removal of the optional epoch retires the receipt too");
+      await settle(5,404,{});
+      assert.doesNotMatch(target.textContent,/AUTH_A_PRIVATE|AUTH_B_LATE|AUTH_A_FRESH|AUTH_B_RECOVERED/);
+      assert.equal(target.querySelectorAll("form").length,0);
+      assert.ok(pending.every(c=>c.path===scenario.path&&c.init.method==="GET"&&
+        c.init.cache==="no-store"&&c.init.credentials==="same-origin"&&c.init.redirect==="error"&&
+        !JSON.stringify(c.init.headers).includes("principal-")));
+    }finally{await React.act(async()=>root.unmount());target.remove();}
+  }
+});

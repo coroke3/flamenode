@@ -19,6 +19,8 @@ import { NotFoundView } from "../NotFoundView.js";
 import { useApiResult } from "../useApiResult.js";
 
 type Actions = {
+  /** Opaque trusted-host generation; not a client-side authorization grant. */
+  authorizationEpoch?: string;
   approveAction?: ReviewAction;
   approveAndNextAction?: ReviewAction;
   statusAction?: ReviewAction;
@@ -49,7 +51,7 @@ export function safeReviewNextHref(eventId: string, href: string): string | null
 }
 
 export function EventVideoDetailContent({
-  eventId, videoId, result, refresh, retry = refresh, navigate, approveAction, approveAndNextAction, statusAction,
+  eventId, videoId, result, refresh, retry = refresh, navigate, approveAction, approveAndNextAction, statusAction, authorizationEpoch,
 }: Actions & {
   eventId: string;
   videoId: string;
@@ -94,14 +96,15 @@ export function EventVideoDetailContent({
           videoId={video.id} currentStatus={video.visibility_status}
           sourceType={video.source_type} youtubeVideoId={video.youtube_video_id}
           approveAction={approveAction} approveAndNextAction={approveAndNextAction}
-          hiddenFields={{ event_id: eventId }} onRefresh={refresh} onNavigate={navigateSafe}
+          hiddenFields={{ event_id: eventId }} authorizationEpoch={authorizationEpoch}
+          onRefresh={refresh} onNavigate={navigateSafe}
         />
       ) : null}
       {statusAction ? (
         <ManageVideoStatusForm
           eventId={eventId} videoId={video.id} currentStatus={video.visibility_status}
           sourceType={video.source_type} youtubeVideoId={video.youtube_video_id}
-          action={statusAction} onRefresh={refresh} onNavigate={navigateSafe}
+          action={statusAction} authorizationEpoch={authorizationEpoch} onRefresh={refresh} onNavigate={navigateSafe}
         />
       ) : null}
       {!quickStatusReady || !statusAction ? (
@@ -139,7 +142,7 @@ export function EventVideoDetailContent({
 }
 
 export function EventVideoDetail({
-  eventId, videoId, api, approveAction, approveAndNextAction, statusAction,
+  eventId, videoId, api, approveAction, approveAndNextAction, statusAction, authorizationEpoch,
 }: DetailProps): React.ReactElement {
   const navigate = useNavigate();
   const [refreshKey, setRefreshKey] = React.useState(0);
@@ -147,13 +150,14 @@ export function EventVideoDetail({
     (signal: AbortSignal) => api.getDetail(eventId, videoId, signal),
     [api, eventId, videoId],
   );
-  // useApiResult keys by value, not loader identity. Retire private receipts
-  // on every API replacement (including A-B-A), without reloading stable reads.
-  const [readScope, setReadScope] = React.useState(() => ({ api, generation: 0 }));
+  // A trusted host may rotate its authority independently of fetch/API identity.
+  // Retire private receipts on every API or authority replacement (including
+  // A-B-A). Do not put the opaque epoch in the URL, headers or storage.
+  const [readScope, setReadScope] = React.useState(() => ({ api, authorizationEpoch, generation: 0 }));
   let generation = readScope.generation;
-  if (readScope.api !== api) {
+  if (readScope.api !== api || readScope.authorizationEpoch !== authorizationEpoch) {
     generation += 1;
-    setReadScope({ api, generation });
+    setReadScope({ api, authorizationEpoch, generation });
   }
   const [retryKey, setRetryKey] = React.useState(0);
   const dataKey = JSON.stringify([generation, eventId, videoId, retryKey]);
@@ -164,6 +168,6 @@ export function EventVideoDetail({
   return <EventVideoDetailContent
     eventId={eventId} videoId={videoId} result={result}
     approveAction={approveAction} approveAndNextAction={approveAndNextAction}
-    statusAction={statusAction}
+    statusAction={statusAction} authorizationEpoch={authorizationEpoch}
     refresh={() => setRefreshKey(n => n + 1)} retry={() => setRetryKey(n => n + 1)} navigate={navigate} />;
 }
