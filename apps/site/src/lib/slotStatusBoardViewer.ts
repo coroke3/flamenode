@@ -44,7 +44,8 @@ export function mergeSlotStatusBoardViewer(
       displayName: privateSlot.display_name ?? slot.displayName,
       reservedXId: privateSlot.reserved_x_id ?? null,
       profileXUserId: privateSlot.profile_x_user_id ?? null,
-      groupKey: ownedByViewer ? privateSlot.group_key ?? slot.groupKey : slot.groupKey,
+      // CURRENT public_name grouping is already authoritative in the base.
+      groupKey: slot.groupKey ?? (ownedByViewer ? privateSlot.group_key ?? null : null),
       ownedByViewer,
     };
   });

@@ -100,10 +100,13 @@ function hasCompleteSlotActionIdentity(value: unknown): boolean {
     const v = row[field];
     if (v !== null && (typeof v !== "string" || (field !== "display_name" && !v.trim()))) return false;
   }
-  // A real unassigned owner is explicitly null. Do not synthesize null from
-  // missing/empty/malformed evidence or from a different actor's public name.
-  return row.viewer_relation === "active" ? typeof row.x_user_id === "string"
-    : row.x_user_id === null;
+  // RH-014 selects this account's reservations only. A non-actor may reveal
+  // the account's alternate-X identity, but never receives an action group
+  // or actor X ID. Keep tolerant read display separate from write evidence.
+  if (row.viewer_relation === "active") return typeof row.x_user_id === "string";
+  if (row.viewer_relation === "unassigned") return row.x_user_id === null;
+  return row.viewer_relation === "account_other" &&
+    row.group_key === null && row.x_user_id === null;
 }
 
 /** Exact CURRENT shape checks for privilege booleans; invalid payload fails closed. */
@@ -239,7 +242,11 @@ export function mergeViewerSlotOverlay<T extends ViewerSlotBase>(
     // private patch from a stale or malformed overlay response. Never copy its
     // name, X identifiers, opaque group or profile fields into renderable rows.
     // The independently fetched public base is the only allowed fallback.
-    const patch = allowOwnOperations ? byId.get(slot.id) : undefined;
+    const candidate = allowOwnOperations ? byId.get(slot.id) : undefined;
+    const relation = candidate?.viewer_relation;
+    const owns = relation === "active" || relation === "unassigned";
+    const patch = candidate && (owns || relation === "account_other") &&
+      candidate.is_owned_by_viewer === owns ? candidate : undefined;
     return {
       ...slot,
       display_name: patch?.display_name ?? slot.display_name ?? null,
@@ -248,8 +255,8 @@ export function mergeViewerSlotOverlay<T extends ViewerSlotBase>(
       submitted_icon_url: patch?.submitted_icon_url ?? slot.submitted_icon_url ?? null,
       is_owned_by_viewer: allowOwnOperations && (patch?.is_owned_by_viewer ?? false),
       viewer_relation: patch?.viewer_relation ?? "none",
-      group_key: slot.group_key ?? patch?.group_key ?? null,
-      x_user_id: patch?.x_user_id ?? null,
+      group_key: slot.group_key ?? (patch?.is_owned_by_viewer ? patch.group_key : null) ?? null,
+      x_user_id: patch?.is_owned_by_viewer ? patch.x_user_id : null,
     };
   });
 }

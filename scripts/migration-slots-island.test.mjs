@@ -2852,3 +2852,74 @@ test("U03af SlotStatusBoard preserves CURRENT account_other identity without gra
   assert.equal(merged.slots[3].reservedXId, null, "contradictory owned/relation receipt must fail closed");
   assert.equal(merged.slots[4].reservedXId, null, "an available row cannot inherit a stale private claim");
 });
+
+test("U03ai private slot identity and grouping follow the CURRENT actor relation", async () => {
+  const { parseSlotViewerOverlay, mergeViewerSlotOverlay, buildSlotActionRows } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const { mergeSlotStatusBoardViewer } = await import("../apps/site/src/lib/slotStatusBoardViewer.ts");
+  const flags = {
+    loggedIn: true, authUnavailable: false, isBanned: false, needsTermsAcceptance: false,
+    canReserveSlot: true, canPost: true, operatorOverrideAllowed: false, viewerXId: "actor", viewerXIdNotice: null,
+  };
+  const parse = slots => parseSlotViewerOverlay({ ...flags, slots });
+  const base = [{ id: "s", display_name: "public", reserved_x_id: "public-x",
+    profile_x_user_id: "public-profile", submitted_icon_url: "/public-icon", group_key: "public-group" }];
+  const noPublicGroup = [{ ...base[0], group_key: null }];
+  const layout = [{ id: "s", start_time: null, sort_order: 1 }];
+  const live = { truncated: false, slots: [{ id: "s", status: "reserved" }] };
+  const actionRows = overlay => buildSlotActionRows({
+    layout, live, overlay, publicReadCurrent: true, canManageOwnSlots: true, visibilityMode: "anonymous",
+  });
+  const privateFields = { id: "s", display_name: "private", reserved_x_id: "private-x",
+    profile_x_user_id: "private-profile", submitted_icon_url: "/private-icon" };
+  const viewBoard = { slots: [{ id: "s", status: "reserved", displayName: "public",
+    reservedXId: "public-x", profileXUserId: "public-profile", groupKey: "public-group", ownedByViewer: false }],
+    eventTitle: "event", slotFormatLabel: "slot", deadlineLabel: null, parts: [] };
+  for (const relation of ["active", "unassigned", "account_other", "none"]) {
+    const owned = relation === "active" || relation === "unassigned";
+    const raw = { ...privateFields, viewer_relation: relation, is_owned_by_viewer: owned,
+      group_key: owned ? "private-group" : null, x_user_id: relation === "active" ? "actor" : null };
+    const overlay = parse([raw]);
+    assert.ok(overlay);
+    assert.equal(overlay.actionRowsComplete, relation !== "none");
+    assert.equal(Boolean(actionRows(overlay)), relation !== "none");
+    const [visible] = mergeViewerSlotOverlay(base, overlay, true);
+    assert.equal(visible.display_name, relation === "none" ? "public" : "private");
+    assert.equal(visible.reserved_x_id, relation === "none" ? "public-x" : "private-x");
+    assert.equal(visible.profile_x_user_id, relation === "none" ? "public-profile" : "private-profile");
+    assert.equal(visible.submitted_icon_url, relation === "none" ? "/public-icon" : "/private-icon");
+    assert.equal(visible.is_owned_by_viewer, owned);
+    assert.equal(visible.group_key, "public-group");
+    const [noGroup] = mergeViewerSlotOverlay(noPublicGroup, overlay, true);
+    assert.equal(noGroup.group_key, owned ? "private-group" : null);
+    assert.equal(noGroup.x_user_id, relation === "active" ? "actor" : null);
+    const result = mergeSlotStatusBoardViewer(viewBoard, [raw], true, false);
+    assert.equal(result.slots[0].groupKey, "public-group");
+    assert.equal(result.slots[0].displayName, relation === "none" ? "public" : "private");
+    const anonymousBoard = { ...viewBoard, slots: [{ ...viewBoard.slots[0], groupKey: null }] };
+    assert.equal(mergeSlotStatusBoardViewer(anonymousBoard, [raw], true, false).slots[0].groupKey,
+      owned ? "private-group" : null);
+    for (const bad of [
+      { ...raw, viewer_relation: "account_other", is_owned_by_viewer: false, group_key: "foreign-group", x_user_id: null },
+      { ...raw, viewer_relation: "account_other", is_owned_by_viewer: false, group_key: null, x_user_id: "foreign-actor" },
+      { ...raw, viewer_relation: "none", is_owned_by_viewer: false, group_key: "foreign-group", x_user_id: "foreign-actor" },
+    ]) {
+      const malformed = parse([bad]);
+      assert.equal(malformed.actionRowsComplete, false);
+      assert.equal(actionRows(malformed), null);
+      const [merged] = mergeViewerSlotOverlay(noPublicGroup, malformed, true);
+      assert.equal(merged.display_name, bad.viewer_relation === "none" ? "public" : "private");
+      assert.equal(merged.group_key, null);
+      assert.equal(merged.x_user_id, null);
+      // Direct DTO callers are subject to the same non-owner boundary.
+      const [direct] = mergeViewerSlotOverlay(noPublicGroup, { ...flags, slots: [bad] }, true);
+      assert.equal(direct.group_key, null);
+      assert.equal(direct.x_user_id, null);
+      assert.equal(direct.display_name, merged.display_name);
+    }
+    const [locked] = mergeViewerSlotOverlay(base, overlay, false);
+    assert.equal(locked.display_name, "public");
+    assert.equal(locked.group_key, "public-group");
+    assert.equal(locked.x_user_id, null);
+  }
+});
