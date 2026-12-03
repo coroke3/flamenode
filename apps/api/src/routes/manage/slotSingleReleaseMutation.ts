@@ -89,6 +89,9 @@ export function buildSlotSingleReleaseAtomicPlan(input: {
 
   // SQLite trim() is ASCII-only. The active group is chosen using JS trim(),
   // but group membership itself is matched against the raw persisted value.
+  // Seek the selected primary keys, then reject any additional member of
+  // the exact raw group in this event, including any status or NULL id.
+  // Do not count the entire event to prove the bounded before-image.
   const precondition = sql`
     WITH expected AS (
       SELECT
@@ -107,21 +110,10 @@ export function buildSlotSingleReleaseAtomicPlan(input: {
         json_extract(j.value, '$.sort_order') AS sort_order,
         json_extract(j.value, '$.video_id') AS video_id
       FROM json_each(${expected}) AS j
-    ),
-    actual AS (
-      SELECT s.* FROM slots AS s
-      WHERE s.event_id = ${eventId}
-        AND (
-          s.id IN (SELECT id FROM expected)
-          OR s.reservation_group_id IN (
-            SELECT value FROM json_each(${groupKeys})
-          )
-        )
     )
     SELECT CASE WHEN
-      (SELECT COUNT(*) FROM actual) = ${rows.length}
-      AND (SELECT COUNT(*) FROM actual AS s
-        INNER JOIN expected AS e ON s.id = e.id
+      (SELECT COUNT(*) FROM expected AS e
+        CROSS JOIN slots AS s ON s.id = e.id
         WHERE s.event_id = e.event_id
           AND s.status = e.status
           AND s.version = e.version
@@ -138,6 +130,12 @@ export function buildSlotSingleReleaseAtomicPlan(input: {
           AND s.sort_order IS e.sort_order
           AND s.video_id IS e.video_id COLLATE BINARY
       ) = ${rows.length}
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(${groupKeys}) AS g
+        CROSS JOIN slots AS s ON s.reservation_group_id = g.value
+        WHERE s.event_id = ${eventId}
+          AND NOT EXISTS (SELECT 1 FROM expected AS e WHERE s.id = e.id)
+      )
     THEN 1 ELSE json_extract('invalid-slot-single-release-snapshot', '$') END
   `;
 
@@ -147,20 +145,20 @@ export function buildSlotSingleReleaseAtomicPlan(input: {
       x_user_id = NULL, reserved_x_id_snapshot = NULL,
       display_name = NULL, reservation_group_id = NULL,
       video_id = NULL, updated_at = ${updatedAt}, version = version + 1
-    WHERE event_id = ${eventId} AND status = 'reserved'
-      AND EXISTS (
-        SELECT 1 FROM json_each(${expected}) AS j
-        WHERE json_extract(j.value, '$.id') = slots.id
-          AND json_extract(j.value, '$.version') = slots.version
-          AND json_extract(j.value, '$.updated_at') = slots.updated_at
-          AND json_extract(j.value, '$.reservation_group_id')
-              IS slots.reservation_group_id
-          AND json_extract(j.value, '$.reserved_by_user_id')
-              IS slots.reserved_by_user_id
-          AND json_extract(j.value, '$.x_user_id') IS slots.x_user_id
-          AND json_extract(j.value, '$.reserved_x_id_snapshot')
-              IS slots.reserved_x_id_snapshot
-      )
+    WHERE id IN (
+      SELECT s.id FROM json_each(${expected}) AS j
+      CROSS JOIN slots AS s ON json_extract(j.value, '$.id') = s.id
+      WHERE s.event_id = ${eventId} AND s.status = 'reserved'
+        AND json_extract(j.value, '$.version') = s.version
+        AND json_extract(j.value, '$.updated_at') = s.updated_at
+        AND json_extract(j.value, '$.reservation_group_id')
+            IS s.reservation_group_id
+        AND json_extract(j.value, '$.reserved_by_user_id')
+            IS s.reserved_by_user_id
+        AND json_extract(j.value, '$.x_user_id') IS s.x_user_id
+        AND json_extract(j.value, '$.reserved_x_id_snapshot')
+            IS s.reserved_x_id_snapshot
+    )
   `;
 
   return {

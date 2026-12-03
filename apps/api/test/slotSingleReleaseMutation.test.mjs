@@ -262,3 +262,52 @@ test("SA-060: nullable sort_order is retained and concurrent NULL-to-zero drift 
     }
   }
 });
+
+test("SA-060: selected PK seeks and exact raw-group phantom CAS with dense event rows", () => {
+  const rows = makeGroup(20);
+  const noise = Array.from({ length: 4096 }, (_, i) =>
+    makeRow("noise-" + i, { reservation_group_id: "noise-" + i }));
+  const foreign = Array.from({ length: 1024 }, (_, i) =>
+    makeRow("foreign-" + i, { event_id: "other" }));
+  const db = setup([...rows, ...noise, ...foreign]);
+  try {
+    db.exec(`
+      CREATE INDEX slots_event_idx ON slots(event_id,start_time);
+      CREATE INDEX slots_video_idx ON slots(video_id);
+      CREATE INDEX slots_reservation_group_idx ON slots(reservation_group_id);
+      CREATE INDEX slots_event_x_snapshot_active_group_idx
+        ON slots(event_id,reserved_x_id_snapshot,status,reservation_group_id,id)
+        WHERE reserved_x_id_snapshot IS NOT NULL AND status IN ('reserved','submitted');
+      CREATE INDEX slots_reserved_unbound_by_owner_snapshot_idx
+        ON slots(reserved_by_user_id,reserved_x_id_snapshot,event_id,start_time,sort_order,id)
+        WHERE status='reserved' AND x_user_id IS NULL;
+    `);
+    const plan = buildSlotSingleReleaseAtomicPlan({ eventId: "ev", rows, updatedAt: 200 });
+    const pre = compile(plan.preMutationAssertions[0]);
+    const dml = compile(plan.mutationStatement);
+    assert.equal(pre.params.length, 4);
+    assert.equal(dml.params.length, 3);
+    const explain = query => db.prepare("EXPLAIN QUERY PLAN " + query.sql)
+      .all(...query.params).map(row => row.detail).join("\n");
+    assert.match(explain(pre), /SEARCH s USING (?:COVERING )?INDEX sqlite_autoindex_slots_1 \(id=\?\)/);
+    assert.match(explain(pre), /SEARCH s USING (?:COVERING )?INDEX slots_reservation_group_idx \(reservation_group_id=\?\)/);
+    const writePlan = explain(dml);
+    assert.match(writePlan, /SEARCH slots USING (?:COVERING )?INDEX sqlite_autoindex_slots_1 \(id=\?\)/);
+    assert.match(writePlan, /SEARCH s USING (?:COVERING )?INDEX sqlite_autoindex_slots_1 \(id=\?\)/);
+    assertValid(db, plan);
+    const insert = db.prepare("INSERT INTO slots VALUES (" + columns.map(() => "?").join(",") + ")");
+    for (const status of ["available", "reserved", "submitted"]) {
+      for (const id of ["phantom", null]) {
+        const row = makeRow(id, { status });
+        insert.run(...columns.map(key => row[key]));
+        assert.throws(() => atomicTransaction(db, plan), /malformed JSON/i);
+        assert.equal(read(db, "slot-0").status, "reserved");
+        db.prepare("DELETE FROM slots WHERE id IS ?").run(id);
+      }
+    }
+    assert.equal(atomicTransaction(db, plan), 20);
+    for (const row of rows) assert.equal(read(db, row.id).status, "available");
+    assert.equal(read(db, "noise-0").status, "reserved");
+    assert.equal(read(db, "foreign-0").status, "reserved");
+  } finally { db.close(); }
+});
