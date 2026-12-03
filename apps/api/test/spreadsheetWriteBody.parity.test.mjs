@@ -194,3 +194,80 @@ test("U01b: cleanup failure preserves the original error and EOF needs no cancel
     assert.equal(stream.locked, false);
   }
 });
+
+test("U01b: split UTF-8 and BOM bytes preserve JSON and release the reader", async () => {
+  const data = { title: "\u65e5\u672c\u8a9e\u{1f4a1}", note: "e\u0301\u0000" };
+  const bytes = new TextEncoder().encode("\ufeff" + JSON.stringify(data));
+  for (let split = 0; split <= bytes.length; split++) {
+    let reads = 0, cancels = 0;
+    const chunks = [bytes.subarray(0, split), new Uint8Array(0), bytes.subarray(split)];
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (reads === chunks.length) controller.close();
+        else controller.enqueue(chunks[reads++]);
+      },
+      cancel() { cancels++; },
+    }, { highWaterMark: 0 });
+    const fake = { headers: new Headers({ "content-type": "application/json; charset=utf-8" }), body: stream };
+    assert.deepEqual(await readSpreadsheetJsonBody(fake), data, `split ${split}`);
+    assert.equal(reads, chunks.length);
+    assert.equal(cancels, 0);
+    assert.equal(stream.locked, false);
+  }
+  // A partial code point detected only by the final decoder flush is EOF,
+  // not an incomplete stream requiring cancellation.
+  for (const tail of [[0xc2], [0xe3, 0x81], [0xf0, 0x9f, 0x92]]) {
+    let reads = 0, cancels = 0;
+    const chunks = [new Uint8Array([0x22]), new Uint8Array(tail)];
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (reads === chunks.length) controller.close();
+        else controller.enqueue(chunks[reads++]);
+      },
+      cancel() { cancels++; },
+    }, { highWaterMark: 0 });
+    await assert.rejects(readSpreadsheetJsonBody({
+      headers: new Headers({ "content-type": "application/json" }), body: stream,
+    }), { message: "invalid_json" });
+    assert.equal(reads, chunks.length);
+    assert.equal(cancels, 0);
+    assert.equal(stream.locked, false);
+  }
+});
+
+test("U01b: streamed UTF-8 cap is inclusive even across a split code point", async () => {
+  const cap = SPREADSHEET_JSON_BODY_MAX_BYTES;
+  const suffix = "\u{1f4a1}";
+  const overhead = new TextEncoder().encode(JSON.stringify({ title: suffix })).length;
+  for (const size of [cap - 1, cap, cap + 1]) {
+    const title = "a".repeat(size - overhead) + suffix;
+    const bytes = new TextEncoder().encode(JSON.stringify({ title }));
+    assert.equal(bytes.length, size);
+    // The four-byte suffix ends two bytes before EOF (closing quote/brace).
+    const split = size - 4;
+    for (const length of [null, "1"]) {
+      let reads = 0, cancels = 0;
+      const chunks = [bytes.subarray(0, split), bytes.subarray(split)];
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (reads === chunks.length) controller.close();
+          else controller.enqueue(chunks[reads++]);
+        },
+        cancel() { cancels++; },
+      }, { highWaterMark: 0 });
+      const headers = new Headers({ "content-type": "application/json" });
+      if (length !== null) headers.set("content-length", length);
+      const fake = { headers, body: stream };
+      if (size <= cap) {
+        const result = await readSpreadsheetJsonBody(fake);
+        assert.equal(result.title, title);
+        assert.equal(cancels, 0);
+      } else {
+        await assert.rejects(readSpreadsheetJsonBody(fake), { message: "payload_too_large" });
+        assert.equal(cancels, 1);
+      }
+      assert.equal(reads, chunks.length);
+      assert.equal(stream.locked, false);
+    }
+  }
+});
