@@ -870,6 +870,7 @@ test("U02 verified import payload hash is reused only for its immutable exact ro
 
 test("U02 nonce SQL enforces one-time, exact preview claims and expiry on real SQLite", async () => {
   const { DatabaseSync } = await import("node:sqlite");
+  const { readFileSync } = await import("node:fs");
   const { buildSpreadsheetPreviewNonceConsumeSql } =
     await import("../src/routes/admin/spreadsheet/writeValidation.ts");
   const claims = {
@@ -882,7 +883,11 @@ test("U02 nonce SQL enforces one-time, exact preview claims and expiry on real S
   };
   const db = new DatabaseSync(":memory:");
   try {
-    db.exec('CREATE TABLE spreadsheet_import_runs (nonce TEXT PRIMARY KEY, operator_user_id TEXT NOT NULL, table_name TEXT NOT NULL, mode TEXT NOT NULL, payload_hash TEXT NOT NULL, schema_fingerprint TEXT NOT NULL, expires_at INTEGER NOT NULL, consumed_at INTEGER, created_at INTEGER NOT NULL)');
+    db.exec('PRAGMA foreign_keys=ON; CREATE TABLE "user" (id TEXT PRIMARY KEY NOT NULL)');
+    db.prepare('INSERT INTO "user" VALUES (?)').run(claims.operatorUserId);
+    // Use the actual applied nonce DDL; a hand-written reduced table missed
+    // the consumed_at >= created_at CHECK and admitted impossible timestamps.
+    db.exec(readFileSync(new URL("../../../migrations/0001_spreadsheet_import_runs.sql", import.meta.url), "utf8"));
     db.prepare('INSERT INTO spreadsheet_import_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
       claims.nonce, claims.operatorUserId, claims.table, claims.mode, claims.payloadHash,
       claims.schemaFingerprint, claims.expiresAt, null, claims.issuedAt);
@@ -899,9 +904,9 @@ test("U02 nonce SQL enforces one-time, exact preview claims and expiry on real S
     assert.equal(db.prepare('SELECT consumed_at FROM spreadsheet_import_runs').get().consumed_at, 1100);
     const { isAuthenticatedSpreadsheetImportPreviewTimeValid } =
       await import("../src/routes/admin/spreadsheet/importPreviewToken.ts");
-    // Separate admission time from consumption time. CURRENT permits
-    // future issuance within 30 seconds, and consumes an already verified
-    // nonce with an inclusive expiration predicate and no issuance floor.
+    // Separate signature verification from persistence. CURRENT permits
+    // future issuance within 30 seconds, but the real schema rejects
+    // consumption before creation. Already verified expiry remains inclusive.
     assert.equal(isAuthenticatedSpreadsheetImportPreviewTimeValid(claims, 969), false);
     assert.equal(isAuthenticatedSpreadsheetImportPreviewTimeValid(claims, 1300), false);
     for (const now of [970, 999, 1000, 1299, 1300]) {
@@ -915,6 +920,12 @@ test("U02 nonce SQL enforces one-time, exact preview claims and expiry on real S
       assert.deepEqual(admitted.binds, [now, claims.nonce, claims.operatorUserId,
         claims.table, claims.mode, claims.payloadHash, claims.schemaFingerprint,
         claims.expiresAt, claims.issuedAt, now]);
+      if (now < claims.issuedAt) {
+        assert.throws(() => db.prepare(admitted.statement).run(...admitted.binds),
+          /spreadsheet_import_runs_consumed_check/);
+        assert.equal(db.prepare("SELECT consumed_at FROM spreadsheet_import_runs").get().consumed_at, null);
+        continue;
+      }
       assert.equal(db.prepare(admitted.statement).run(...admitted.binds).changes, 1);
       assert.equal(db.prepare(admitted.statement).run(...admitted.binds).changes, 0);
       assert.equal(db.prepare("SELECT consumed_at FROM spreadsheet_import_runs").get().consumed_at, now);

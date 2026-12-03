@@ -4132,9 +4132,10 @@ if (runUnderRootTsx(import.meta.url)) {
       { table: "video_chapters", rows: [{ id: "chapter-ttl", video_id: "av-pending-1", chapter_time: "12.5", chapter_label: "TTL", created_at: "101", updated_at: "101" }], updated: 0, inserted: 1, skipped: 0 },
     ];
     for (const scenario of cases) {
-      for (const boundary of ["before-expiry", "at-expiry", "after-expiry", "before-issued", "skew-limit", "outside-skew"]) {
+      for (const boundary of ["before-expiry", "at-expiry", "after-expiry", "at-issued", "before-issued", "skew-limit", "outside-skew"]) {
+        const label = scenario.table + "/" + scenario.updated + "/" + scenario.inserted + "/" + boundary;
         resetAllCaches();
-        const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
+        const { curSqlite, honoSqlite, curD1, honoD1, callHono, callCurrent } = createFixture();
         const originalNow = Date.now;
         const originalPrepare = honoD1.prepare;
         try {
@@ -4144,7 +4145,8 @@ if (runUnderRootTsx(import.meta.url)) {
           const nonce = honoSqlite.prepare(
             "SELECT nonce, created_at, expires_at FROM spreadsheet_import_runs ORDER BY rowid DESC LIMIT 1",
           ).get();
-          const targetSeconds = boundary === "before-issued" ? nonce.created_at - 1
+          const targetSeconds = boundary === "at-issued" ? nonce.created_at
+            : boundary === "before-issued" ? nonce.created_at - 1
             : boundary === "skew-limit" ? nonce.created_at - 30
             : boundary === "outside-skew" ? nonce.created_at - 31
             : nonce.expires_at + (boundary === "before-expiry" ? -1 : boundary === "after-expiry" ? 1 : 0);
@@ -4174,29 +4176,78 @@ if (runUnderRootTsx(import.meta.url)) {
               },
             };
           };
-          const snapshot = () => ({
-            rows: honoSqlite.prepare('SELECT * FROM "' + scenario.table + '" ORDER BY id').all(),
-            nonces: honoSqlite.prepare("SELECT * FROM spreadsheet_import_runs ORDER BY nonce").all(),
-            audits: allAudits(honoSqlite),
-            queue: allQueueRows(honoSqlite),
+          const snapshot = (db = honoSqlite) => ({
+            rows: db.prepare('SELECT * FROM "' + scenario.table + '" ORDER BY id').all(),
+            nonces: db.prepare("SELECT * FROM spreadsheet_import_runs ORDER BY nonce").all(),
+            audits: allAudits(db),
+            queue: allQueueRows(db),
           });
           resetAllCaches();
           const before = snapshot();
           const stats = { ...honoD1.stats };
           const result = await callHono("POST", "/import", { ...body, previewToken: preview.body.previewToken });
-          assert.equal(preflights, 1, boundary);
+          assert.equal(preflights, 1, label);
           assert.match(result.headers.get("cache-control"), /private.*no-store/);
           assert.equal(honoD1.stats.reads - stats.reads, 4, "no additional D1 reads; known S3 overrun remains");
           const saved = honoSqlite.prepare("SELECT consumed_at FROM spreadsheet_import_runs WHERE nonce = ?").get(nonce.nonce);
           if (boundary === "at-expiry" || boundary === "after-expiry" || boundary === "outside-skew") {
-            assert.equal(result.status, 409, boundary);
+            assert.equal(result.status, 409, label);
             assert.deepEqual(result.body, { error: "preview_required" });
             assert.equal(saved.consumed_at, null);
             assert.equal(honoD1.stats.writes, stats.writes);
             assert.equal(honoD1.stats.batches, stats.batches);
             assert.deepEqual(snapshot(), before, "expired or outside-skew token cannot mutate any state");
+          } else if (boundary === "before-issued" || boundary === "skew-limit") {
+            // Authentication allows this clock skew, but the canonical nonce
+            // table CHECK rejects persistence. Keep CURRENT's failed batch,
+            // rather than treating a verified signature as a committed nonce.
+            assert.equal(result.status, 500, label + " " + result.text);
+            assert.deepEqual(result.body, { error: "internal_error" });
+            assert.equal(saved.consumed_at, null);
+            assert.equal(honoD1.stats.writes, stats.writes);
+            assert.equal(honoD1.stats.batches, stats.batches + 1);
+            assert.deepEqual(snapshot(), before, label + ": atomic rollback");
+
+            // Compare the real CURRENT route at the same verification and
+            // consumption time, with its own signed nonce and database.
+            clockMs = nonce.created_at * 1000;
+            resetAllCaches();
+            const currentPreview = await callCurrent(currentImportRoute, "POST", "/import", { ...body, dryRun: true });
+            assert.equal(currentPreview.status, 200, label + " CURRENT preview");
+            const beforeCurrent = snapshot(curSqlite);
+            assert.equal(beforeCurrent.nonces.at(-1).created_at, nonce.created_at);
+            const currentBatches = curD1.stats.batches;
+            clockMs = targetSeconds * 1000;
+            const current = await callCurrent(currentImportRoute, "POST", "/import", {
+              ...body, previewToken: currentPreview.body.previewToken,
+            });
+            assert.equal(current.status, result.status, label + " CURRENT status");
+            assert.equal(curD1.stats.batches, currentBatches + 1);
+            assert.deepEqual(snapshot(curSqlite), beforeCurrent, label + ": CURRENT rollback");
+
+            // Both original tokens remain unconsumed. Retry without the
+            // injected clock jump, at the exact issuance boundary.
+            honoD1.prepare = originalPrepare;
+            clockMs = nonce.created_at * 1000;
+            resetAllCaches();
+            const retried = await callHono("POST", "/import", { ...body, previewToken: preview.body.previewToken });
+            const retriedCurrent = await callCurrent(currentImportRoute, "POST", "/import", {
+              ...body, previewToken: currentPreview.body.previewToken,
+            });
+            assert.equal(retried.status, 200, label + " Hono retry " + retried.text);
+            assert.equal(retriedCurrent.status, 200, label + " CURRENT retry");
+            for (const retry of [retried, retriedCurrent]) {
+              assert.deepEqual([retry.body.updated, retry.body.inserted, retry.body.skipped],
+                [scenario.updated, scenario.inserted, scenario.skipped], label);
+            }
+            assert.equal(honoD1.stats.batches, stats.batches + 2);
+            assert.equal(curD1.stats.batches, currentBatches + 2);
+            assert.equal(honoSqlite.prepare("SELECT consumed_at FROM spreadsheet_import_runs WHERE nonce = ?").get(nonce.nonce).consumed_at, nonce.created_at);
+            assert.equal(snapshot(curSqlite).nonces.at(-1).consumed_at, nonce.created_at);
+            assert.equal(allAudits(honoSqlite).length - before.audits.length, 1 + scenario.updated + scenario.inserted);
+            assert.equal(allAudits(curSqlite).length - beforeCurrent.audits.length, 1 + scenario.updated + scenario.inserted);
           } else {
-            assert.equal(result.status, 200, JSON.stringify(result.body));
+            assert.equal(result.status, 200, label + " " + JSON.stringify(result.body));
             contracts.AdminSpreadsheetImportApplyResponseSchema.parse(result.body);
             assert.deepEqual([result.body.updated, result.body.inserted, result.body.skipped],
               [scenario.updated, scenario.inserted, scenario.skipped]);

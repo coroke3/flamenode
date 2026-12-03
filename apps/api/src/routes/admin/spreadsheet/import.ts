@@ -601,10 +601,11 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         : [];
     const callerQueryCount = 3 + readCounter.reads + videoReads;
 
-    // CURRENT samples consumption after preparation and its nonce CAS
-    // permits equality at expiration. Do not impose an issuedAt lower
-    // bound here: the verifier intentionally allows 30 seconds of skew,
-    // and CURRENT's CAS has no such lower bound.
+    // CURRENT samples consumption after preparation. Its nonce CAS
+    // permits equality at expiration after successful verification.
+    // The table CHECK (consumed_at >= created_at) independently rejects
+    // a backward clock jump before issuance, rolling back the batch.
+    // Preserve the actual clock and existing error path; do not clamp it.
     const consumedAt = Math.floor(Date.now() / 1000);
     if (!Number.isSafeInteger(consumedAt) || consumedAt > claims.expiresAt) {
       throw new Error("preview_required");
