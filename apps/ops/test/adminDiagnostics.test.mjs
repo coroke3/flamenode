@@ -3131,3 +3131,126 @@ test("MIG-0736 U03a staged deep health controller collects complete receipts onl
     dom.window.close();
   }
 });
+
+test("MIG-0736 U02/U03: diagnostic provider rotation clears old receipts and cancels obsolete collections", async () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://flamenode.test" });
+  const keys = ["window", "document", "navigator", "HTMLElement", "Node", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"];
+  const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  let root, target;
+  const makeResults = (rows, label) => ({ status: "all", ran: true, error: null,
+    results: rows.map((row, index) => ({ ...row, ...(index === 0 ? { label } : {}) })) });
+  try {
+    for (const key of keys) Object.defineProperty(globalThis, key, {
+      configurable: true, value: key === "IS_REACT_ACT_ENVIRONMENT" ? true
+        : key === "ResizeObserver" ? class { observe() {} disconnect() {} } : dom.window[key],
+    });
+    const cases = [
+      [AdminHealth, "/admin/health", "/api/admin-read/ops/health", label => makeResults(operationalResults, label)],
+      [AdminHealth, "/admin/health?deep=1", "/api/admin-read/ops/health?deep=1", label => makeResults(deepResults, label)],
+      [AdminSecurity, "/admin/security?run=1", "/api/admin-read/ops/security?run=1", label => makeResults(securityResults, label)],
+      [AdminWorkers, "/admin/workers", "/api/admin-read/ops/workers",
+        label => ({ snapshot: { ...workerMonitoringFixture(), overallMessage: label }, error: null })],
+      [AdminIntegrity, "/admin/health/integrity?run=1", "/api/admin-read/ops/integrity?run=1",
+        () => ({ ran: false, results: [] })],
+    ];
+    for (const [Component, path, endpoint, body] of cases) {
+      target = document.createElement("div"); document.body.append(target); root = createRoot(target);
+      const requests = [];
+      const make = provider => (url, init) => new Promise(resolve => requests.push({ provider, url, init, resolve }));
+      const a = make("A"), b = make("B"), c = make("C");
+      const show = fetchFn => React.act(async () => root.render(h(MemoryRouter, { initialEntries: [path] }, h(Component, { fetchFn }))));
+      const settle = (request, status, value) => React.act(async () => request.resolve(response(status, value)));
+      const checkRequest = (count, provider) => {
+        assert.equal(requests.length, count, path);
+        const request = requests.at(-1);
+        assert.equal(request.provider, provider, path);
+        assert.equal(request.url, endpoint, path);
+        assert.equal(request.init.method, "GET", path);
+        assert.equal(request.init.cache, "no-store", path);
+        assert.equal(request.init.credentials, "same-origin", path);
+        assert.equal(request.init.signal.aborted, false, path);
+        return request;
+      };
+      const marker = Component === AdminIntegrity ? "診断は実行されませんでした" : "PRIVATE_OLD_A";
+      await show(a);
+      const first = checkRequest(1, "A");
+      await settle(first, 200, body("PRIVATE_OLD_A"));
+      assert.ok(target.textContent.includes(marker), path);
+      await show(a);
+      assert.equal(requests.length, 1, path + " stable provider");
+      await show(b);
+      const middle = checkRequest(2, "B");
+      assert.equal(first.init.signal.aborted, true, path);
+      assert.doesNotMatch(target.textContent, /PRIVATE_OLD_A|診断は実行されませんでした|前回取得した結果を表示しています/, path);
+      assert.match(target.textContent, /読み込み中/, path);
+      await show(a);
+      const last = checkRequest(3, "A");
+      assert.equal(middle.init.signal.aborted, true, path);
+      await settle(middle, 200, body("PRIVATE_LATE_B"));
+      assert.doesNotMatch(target.textContent, /PRIVATE_OLD_A|PRIVATE_LATE_B|診断は実行されませんでした/, path);
+      await settle(last, 403, {});
+      assert.match(target.textContent, /閲覧権限がありません/, path);
+      assert.equal(target.querySelector("table"), null, path);
+      await show(c);
+      await settle(checkRequest(4, "C"), 200, body("FRESH_C"));
+      assert.ok(target.textContent.includes(Component === AdminIntegrity ? marker : "FRESH_C"), path);
+      assert.doesNotMatch(target.textContent, /PRIVATE_OLD_A|PRIVATE_LATE_B|前回取得した結果を表示しています/, path);
+      await React.act(async () => root.unmount()); root = undefined; target.remove(); target = undefined;
+    }
+    // The staged catalog collectors are unmounted; a rotated provider must
+    // not continue the old catalog into selected-check reads. The injected
+    // integrity schema is also part of its local read identity.
+    for (const [Component, path, endpoint, catalog] of [
+      [AdminHealthCandidate, "/admin/health?deep=1", "/api/admin-read/ops/health?deep=1",
+        { status: "all", error: null, results: [], checkIds: deepIds }],
+      [AdminIntegrityCandidate, "/admin/health/integrity?run=1", "/api/admin-read/ops/integrity?run=1",
+        { ran: false, results: [], checkIds: integrityCandidateIds }],
+    ]) {
+      target = document.createElement("div"); document.body.append(target); root = createRoot(target);
+      const requests = [];
+      const make = provider => (url, init) => new Promise(resolve => requests.push({ provider, url, init, resolve }));
+      const a = make("A"), b = make("B");
+      const schema = { safeParse: data => ({ success: true, data }) };
+      const otherSchema = { ...schema };
+      const show = (fetchFn, contract = schema) => React.act(async () => root.render(h(MemoryRouter, { initialEntries: [path] },
+        h(Component, Component === AdminIntegrityCandidate ? { fetchFn, schema: contract } : { fetchFn }))));
+      await show(a); assert.equal(requests.length, 1, path);
+      await show(b); assert.equal(requests.length, 2, path);
+      await show(a); assert.equal(requests.length, 3, path);
+      if (Component === AdminIntegrityCandidate) {
+        await show(a, otherSchema); assert.equal(requests.length, 4, path);
+      }
+      const count = requests.length;
+      for (const old of requests.slice(0, -1)) {
+        assert.equal(old.init.signal.aborted, true, path);
+        assert.equal(old.url, endpoint, path);
+        await React.act(async () => old.resolve(response(200, catalog)));
+        assert.equal(requests.length, count, path + " no selected check on retired transport");
+      }
+      assert.equal(requests.at(-1).url, endpoint, path);
+      await React.act(async () => requests.at(-1).resolve(response(403, {})));
+      assert.match(target.textContent, /閲覧権限がありません/, path);
+      assert.equal(requests.length, count, path);
+      assert.equal(target.querySelector("table,article,[aria-label='診断集計']"), null, path);
+      await React.act(async () => root.unmount()); root = undefined; target.remove(); target = undefined;
+    }
+    for (const [Component, path] of [[AdminSecurity, "/admin/security"], [AdminIntegrity, "/admin/health/integrity"],
+      [AdminIntegrityCandidate, "/admin/health/integrity"]]) {
+      target = document.createElement("div"); document.body.append(target); root = createRoot(target);
+      let reads = 0;
+      const a = async () => { reads++; return response(403, {}); }, b = async () => { reads++; return response(403, {}); };
+      for (const fetchFn of [a, b, a]) await React.act(async () => root.render(
+        h(MemoryRouter, { initialEntries: [path] }, h(Component, { fetchFn }))));
+      assert.equal(reads, 0, path + " idle rotation must not opt in");
+      await React.act(async () => root.unmount()); root = undefined; target.remove(); target = undefined;
+    }
+  } finally {
+    if (root) await React.act(async () => root.unmount());
+    target?.remove();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    dom.window.close();
+  }
+});

@@ -181,7 +181,7 @@ export function AdminWorkersView({ data, onRefresh, retained = false, refreshing
 
 export function AdminWorkers({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {
   const [refreshKey, setRefreshKey] = React.useState(0);
-  const { data, retained, refreshing } = useDiagnosticResult((signal) => getAdminWorkers(fetchFn, signal), "admin-workers", refreshKey);
+  const { data, retained, refreshing } = useDiagnosticResult((signal) => getAdminWorkers(fetchFn, signal), "admin-workers", fetchFn, refreshKey);
   return <AdminWorkersView data={data} retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)} />;
 }
 

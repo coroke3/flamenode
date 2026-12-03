@@ -124,7 +124,7 @@ export function AdminSecurity({ fetchFn = fetch }: { fetchFn?: OpsFetch }): Reac
   const { data, retained, refreshing } = useDiagnosticResult(
     (signal) => getAdminSecurity(fetchFn, shouldRun, signal),
     shouldRun ? "admin-security:run" : "admin-security:idle",
-    refreshKey,
+    fetchFn, refreshKey,
   );
   return <AdminSecurityView data={data} shouldRun={shouldRun} initialFilter={initialFilter}
     retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)} />;

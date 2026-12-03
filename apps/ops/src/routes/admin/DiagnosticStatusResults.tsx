@@ -2,7 +2,7 @@
 import * as React from "react";
 import type { AdminHealthResponse } from "@flamenode/contracts";
 import { FnTable } from "../../components/shared/FnTable.js";
-import type { OpsResult } from "../../api/read.js";
+import type { OpsFetch, OpsResult } from "../../api/read.js";
 import { useApiResult, type OpsLoader } from "../useApiResult.js";
 
 export type DiagnosticFilter = "all" | "warn" | "info" | "ok";
@@ -64,7 +64,21 @@ export function isRefreshingDiagnosticResult<T>(
     attempt.refreshKey !== refreshKey;
 }
 
-export function useDiagnosticResult<T>(load: OpsLoader<T>, key: string, refreshKey = 0) {
+// A stable request URL does not establish the identity of its transport.
+// A monotonic generation also prevents A -> B -> A from reviving A's
+// previous receipt. Keep this local to diagnostics, not the shared hook.
+export function useDiagnosticReadKey(key: string, provider: OpsFetch, contract?: unknown): string {
+  const [scope, setScope] = React.useState(() => ({ provider, contract, generation: 0 }));
+  let generation = scope.generation;
+  if (scope.provider !== provider || scope.contract !== contract) {
+    generation += 1;
+    setScope({ provider, contract, generation });
+  }
+  return JSON.stringify([generation, key]);
+}
+
+export function useDiagnosticResult<T>(load: OpsLoader<T>, requestKey: string, provider: OpsFetch, refreshKey = 0) {
+  const key = useDiagnosticReadKey(requestKey, provider);
   const [attempt, setAttempt] = React.useState<{ key: string; refreshKey: number; receipt: OpsResult<T> } | null>(null);
   const data = useApiResult<T>(async signal => {
     let receipt: OpsResult<T>;

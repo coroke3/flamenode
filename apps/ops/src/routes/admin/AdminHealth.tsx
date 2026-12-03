@@ -91,7 +91,7 @@ function AdminHealthPage({ fetchFn, candidateDeep }: { fetchFn: OpsFetch; candid
       : getAdminHealth(fetchFn, fullRun, signal),
     stagedDeep ? `admin-health:candidate-deep:${refreshKey}`
       : fullRun ? "admin-health:deep" : "admin-health:operational",
-    stagedDeep ? 0 : refreshKey,
+    fetchFn, stagedDeep ? 0 : refreshKey,
   );
   return <AdminHealthView data={data} fullRun={fullRun} initialFilter={initialFilter}
     retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)} />;

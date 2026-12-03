@@ -12,7 +12,7 @@ import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js"
 import { AdminSectionTabs } from "../../components/shared/AdminSectionTabs.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
-import { DiagnosticRefreshNotice, useDiagnosticResult } from "./DiagnosticStatusResults.js";
+import { DiagnosticRefreshNotice, useDiagnosticReadKey, useDiagnosticResult } from "./DiagnosticStatusResults.js";
 
 /**
  * U03b staged audit-issue navigation only. Use the returned href as evidence
@@ -303,11 +303,15 @@ export function AdminIntegrityCandidate({
   const [generation, setGeneration] = React.useState(0);
   const run = params.getAll("run");
   const shouldRun = run.length === 1 && run[0] === "1";
+  const readKey = useDiagnosticReadKey(
+    shouldRun ? `admin-integrity-candidate:run:${generation}` : "admin-integrity-candidate:idle",
+    fetchFn, schema,
+  );
   const data = useApiResult<IntegrityRunReceipt>(
     (signal) => shouldRun
       ? getAdminIntegrityCandidate(fetchFn, schema, signal)
       : Promise.resolve({ status: "ok", data: { ran: false, results: [] } }),
-    shouldRun ? `admin-integrity-candidate:run:${generation}` : "admin-integrity-candidate:idle",
+    readKey,
   );
   return <AdminIntegrityCandidateView data={data} shouldRun={shouldRun}
     onRefresh={() => setGeneration(key => key + 1)} />;
@@ -322,7 +326,7 @@ export function AdminIntegrity({ fetchFn = fetch }: { fetchFn?: OpsFetch }): Rea
   const { data, retained, refreshing } = useDiagnosticResult(
     (signal) => getAdminIntegrity(fetchFn, shouldRun, signal),
     shouldRun ? "admin-integrity:run" : "admin-integrity:idle",
-    refreshKey,
+    fetchFn, refreshKey,
   );
   return <AdminIntegrityView data={data} shouldRun={shouldRun}
     retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)} />;
