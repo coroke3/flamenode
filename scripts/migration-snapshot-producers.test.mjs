@@ -3071,7 +3071,10 @@ test("MIG-0509 regression: fresh mirror rejects conflicting receipts without cha
           } else {
             const expectedRows = corrupt ? 3 : 2;
             const expectedReads = Math.floor(expectedRows / pageSize) + 1;
-            assert.deepEqual(await copying, { rows: expectedRows, statements: expectedReads });
+            const copyReport = await copying;
+            assert.deepEqual({ rows: copyReport.rows, statements: copyReport.statements }, { rows: expectedRows, statements: expectedReads });
+            assert.equal(copyReport.tables.mirror_fixture.rows, expectedRows);
+            assert.equal(copyReport.tables.mirror_fixture.statements, expectedReads);
             assert.equal(reads, expectedReads);
             assert.equal(scratch.prepare("SELECT count(*) n FROM mirror_fixture").get().n, 2);
             if (!corrupt) assert.deepEqual(scratch.prepare("SELECT * FROM mirror_fixture ORDER BY rowid").all(), source.prepare("SELECT * FROM mirror_fixture ORDER BY rowid").all());
@@ -4147,7 +4150,7 @@ test("batched snapshot report carries scoped D1 receipts and per-table mirror pa
   assert.ok(scopes.includes("creator:profiles"));
   assert.ok(scopes.includes("creator:works"));
   assert.ok(scopes.includes("creator:collabs"));
-  assert.ok(scopes.includes("mirror:videos"));
+  assert.ok(scopes.some((scope) => scope.startsWith("mirror:videos:page:")));
   assert.ok(scopes.includes("unscoped"));
   sqlite.close();
 });

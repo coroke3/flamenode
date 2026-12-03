@@ -136,7 +136,7 @@ export async function mirrorTables(
     let after: bigint | null = null;
     for (;;) {
       let page: Row[];
-      options.setD1ReadScope?.(`mirror:${table}`);
+      options.setD1ReadScope?.(`mirror:${table}:page:${tableReport.statements + 1}`);
       try {
         page = await rows(
           remote,

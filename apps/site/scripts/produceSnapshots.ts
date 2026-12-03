@@ -718,8 +718,8 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     }
     // Read one row past the cap: LIMIT 5000 alone would silently omit an
     // off-index public event from our supposedly complete release inventory.
-    const publicEventRows = await withD1ReadScope("inventory:public-events", () => allRows(evDb,
-      `SELECT id FROM events WHERE visibility_status = 'public' ORDER BY id ASC LIMIT ?`, ID_LIST_LIMIT + 1));
+    const publicEventRows = await allRows(evDb,
+      `SELECT id FROM events WHERE visibility_status = 'public' ORDER BY id ASC LIMIT ?`, ID_LIST_LIMIT + 1);
     const eventIds = verifiedPublicEventIds(publicEventRows);
     // CURRENT's global list and a public event named "index" share the
     // raw events/index.json key and the live tracking-key unique constraint.
@@ -753,7 +753,7 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     }
     await rebuild(evEnv, "youtube_related_blocklist", "global");
     await rebuild(evEnv, "random_video_pool", "global");
-    const videoIds = await withD1ReadScope("inventory:public-videos", () => readPublicVideoIds(evDb));
+    const videoIds = await readPublicVideoIds(evDb);
     for (const id of videoIds) await rebuild(evEnv, "video", id);
 
     const out: ProducedSnapshot[] = [];

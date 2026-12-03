@@ -766,7 +766,6 @@ export function openD1HttpReader(options: {
     currentScope = scope;
   };
   const readReceipts = (): D1ReadReceipt[] => [...scopedReceipts.values()]
-    .sort((left, right) => left.scope.localeCompare(right.scope))
     .map((receipt) => ({ ...receipt }));
   const statement = (sql: string, params: unknown[] = []): D1PreparedStatementLike => ({
     bind: (...next: unknown[]) => statement(sql, next),
