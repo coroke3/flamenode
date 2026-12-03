@@ -39,8 +39,9 @@ export function createEventVisibilityFenceHost(
     manifest: {
       // Unlike a public read in observe mode, a mutation must always fail
       // closed when R2 is unavailable: it cannot safely commit D1 first.
-      read: () => readVisibilityManifestObject(requireBucket()),
-      write: (manifest, options) => {
+      // Keep binding-resolution errors inside the Promise contract.
+      read: async () => readVisibilityManifestObject(requireBucket()),
+      write: async (manifest, options) => {
         // All event precommit/rollback paths use read + ETag CAS. Never
         // permit an unconditional PUT to clobber another operator's fence.
         if (!options || !Object.prototype.hasOwnProperty.call(options, "ifMatchEtag")) {
