@@ -560,6 +560,62 @@ test("SA-084 notify=true commits a DM outbox + static queue with zero request-ti
 });
 
 
+
+test("SA-084 malformed recipient scope cannot commit permission or unrelated DM", async () => {
+  for(const substitute of [["x_admin","u_admin"],["x_owner","u_owner"],["@x_other","u_other"],["x_other",null]]) {
+    const s=integration({queueEnabled:true,observeErrors:true});
+    try {
+      const snapshot=()=>Object.fromEntries(["video_members","audit_logs","notification_outbox","static_rebuild_queue"].map(table=>
+        [table,s.sqlite.prepare('SELECT * FROM "'+table+'" ORDER BY rowid').all()]));
+      const before=snapshot();
+      const original=s.d1.prepare.bind(s.d1);
+      let fault=true,recipientReads=0;
+      s.d1.prepare=query=>{
+        const stmt=original(query);
+        if(!/from\s+"x_user_account_links"/i.test(query)||!/is_notification_enabled/i.test(query))return stmt;
+        const bind=stmt.bind.bind(stmt);
+        stmt.bind=(...params)=>{
+          const bound=bind(...params);
+          for(const method of ["raw","all"]){
+            if(typeof bound[method]!=="function")continue;
+            const read=bound[method].bind(bound);
+            bound[method]=async(...args)=>{
+              const receipt=await read(...args);
+              recipientReads++;
+              if(!fault)return receipt;
+              if(method==="raw")return [substitute];
+              return {...receipt,results:[{x_user_id:substitute[0],auth_user_id:substitute[1]}]};
+            };
+          }
+          return bound;
+        };
+        return stmt;
+      };
+      const send=()=>s.send("POST","/api/videos/v_pub/collaborators/batch",{
+        video_id:"v_pub",edit_privilege_mode:"admin",notify:true,
+        intents:[{x_user_id:"x_other",display_name:"Other",intent:"on"}],
+      });
+      const res=await send();
+      assert.equal(res.status,500,JSON.stringify(substitute));
+      assert.deepEqual(await res.json(),{ok:false,message:"編集権限・通知・監査の更新に失敗しました。最新状態を確認して再試行してください。"});
+      assert.match(res.headers.get("cache-control"),/private, no-store/);
+      assert.equal(recipientReads,1);
+      assert.equal(s.errorCalls(),0);
+      assert.equal(s.d1.stats.batches,0);
+      assert.equal(s.wakeLoads(),0);
+      assert.deepEqual(s.queueMessages,[]);
+      assert.deepEqual(snapshot(),before);
+      fault=false;
+      const recovered=await send();
+      assert.equal(recovered.status,200,await recovered.clone().text());
+      assert.equal((await recovered.json()).videoId,"v_pub");
+      assert.equal(recipientReads,2);
+      assert.equal(s.d1.stats.batches,1);
+      assert.deepEqual(s.sqlite.prepare("SELECT recipient_user_id FROM notification_outbox").all().map(row=>row.recipient_user_id),["u_other"]);
+    }finally{s.sqlite.close();}
+  }
+});
+
 test("SA-084 concurrent permission-row insert triggers snapshot CAS rollback, no audit/queue/Queue wake", async () => {
   let inserted = false;
   const s = integration({
