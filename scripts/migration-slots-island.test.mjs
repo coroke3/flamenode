@@ -1166,8 +1166,28 @@ test("U03h mutation receipts expire on Active X refresh, public snapshot, event 
     assert.equal(snapshot.captureMutationReceipt(), null);
     await React.act(async () => snapshot.refresh());
     await settle(6, makeOverlay("same"));
+    const beforeOverflow = snapshot.captureMutationReceipt();
+    assert.equal(beforeOverflow(), true);
+    await React.act(async () => snapshot.refresh());
+    const oversized = { ...makeOverlay("same"),
+      slots: Array.from({ length: 101 }, (_, i) => ({
+        ...makeOverlay("same").slots[0], id: i === 0 ? "s" : "extra-" + i,
+        display_name: "PRIVATE_OVERFLOW",
+      })) };
+    await settle(7, oversized);
+    assert.equal(beforeOverflow(), false);
+    assert.equal(snapshot.overlay.authUnavailable, true);
+    assert.equal(snapshot.canTakeSlot, false);
+    assert.equal(snapshot.canManageOwnSlots, false);
+    assert.equal(snapshot.slots[0].is_owned_by_viewer, false);
+    assert.equal(snapshot.slots[0].display_name, null);
+    assert.equal(snapshot.captureMutationReceipt(), null);
+    assert.equal(requests.length, 8, "no automatic extra GET after an impossible receipt");
+    await React.act(async () => snapshot.refresh());
+    await settle(8, makeOverlay("same"));
     const final = snapshot.captureMutationReceipt();
     assert.equal(final(), true);
+    assert.equal(beforeOverflow(), false);
     // Render an empty tree to unmount the hook before the final root cleanup.
     await React.act(async () => root.render(null));
     assert.equal(final(), false);
@@ -2888,6 +2908,11 @@ test("MIG-0514 RH-014 exact event path admission and redirect metadata fail clos
     { ok: true, status: null, type: "basic" },
     { ok: true, status: 0, type: "opaque" },
     { ok: true, status: 200, type: "opaque" },
+    { ok: true, status: 200, type: "error" },
+    { ok: "true", status: 200, type: "basic" },
+    { ok: 1, status: 200, type: "basic" },
+    { ok: true, status: 200, type: "basic", headers: new Headers({ "Content-Range": "bytes 0-9/100" }) },
+    { ok: true, status: 200, type: "basic", headers: new Headers({ "Content-Range": "" }) },
     { ok: false, status: 200, type: "basic" },
     ...[301,302,303,304,307,308].map(status => ({ ok: true, status, type: "basic" })),
   ]) {
@@ -3351,4 +3376,58 @@ test("MIG-0514 U03ao: explicit owned RH-014 profile and actor IDs must originate
   ] });
   assert.deepEqual(duplicate.slots, []);
   assert.equal(duplicate.actionRowsComplete, false);
+});
+
+test("MIG-0514 U03ap: RH-014 raw inventory bounds and final-response receipts fail closed", async () => {
+  const { parseSlotViewerOverlay, fetchSlotViewerOverlay, unavailableSlotViewerOverlay, mergeViewerSlotOverlay } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const flags = {
+    loggedIn: true, authUnavailable: false, isBanned: false, needsTermsAcceptance: false,
+    canReserveSlot: true, canPost: true, operatorOverrideAllowed: true,
+    viewerXId: "x", viewerXIdNotice: null,
+  };
+  const member = id => ({id,display_name:"PRIVATE_NAME",reserved_x_id:"x",profile_x_user_id:"x",
+    submitted_icon_url:null,is_owned_by_viewer:true,viewer_relation:"active",group_key:null,x_user_id:"x"});
+  const base = [{id:"s0",display_name:"public"}];
+  for (const count of [0,1,99,100,101,102]) {
+    const good = Array.from({length:count},(_,i)=>member("s"+i));
+    for(const rows of [good, count ? [...good.slice(0,-1),{id:"bad"}] : good,
+      count ? [...good.slice(0,-1),member("s0")] : good]){
+      const dto={...flags,slots:rows};
+      const parsed=parseSlotViewerOverlay(dto);
+      let calls=0;
+      const result=await fetchSlotViewerOverlay("e",undefined,async(path,init)=>{
+        calls++;
+        assert.equal(path,"/api/events/e/slots/viewer-overlay");
+        assert.equal(init.redirect,"error");
+        return Response.json(dto);
+      });
+      assert.equal(calls,1);
+      if(count>100){
+        assert.equal(parsed,null);
+        assert.deepEqual(result,unavailableSlotViewerOverlay());
+        const merged=mergeViewerSlotOverlay(base,result,false);
+        assert.equal(merged[0].display_name,"public");
+        assert.equal(merged[0].is_owned_by_viewer,false);
+      }else{
+        assert.ok(parsed);
+        assert.deepEqual(result,parsed);
+      }
+    }
+  }
+  for(const range of ["bytes 0-9/100",""]){
+    let calls=0,bodyReads=0;
+    const result=await fetchSlotViewerOverlay("e",undefined,async()=>{
+      calls++;
+      const native=Response.json({...flags,slots:[member("s0")]},{headers:{"Content-Range":range}});
+      return {status:native.status,ok:native.ok,type:native.type,headers:native.headers,
+        json:async()=>{bodyReads++;return native.json()}};
+    });
+    assert.equal(calls,1);
+    assert.equal(bodyReads,0);
+    assert.deepEqual(result,unavailableSlotViewerOverlay());
+  }
+  const unavailable={...unavailableSlotViewerOverlay(),loggedIn:true,needsTermsAcceptance:true};
+  assert.deepEqual(await fetchSlotViewerOverlay("e",undefined,async()=>Response.json(unavailable)),
+    parseSlotViewerOverlay(unavailable),"preserve producer's known-viewer unavailable shape");
 });

@@ -39,6 +39,9 @@ type SlotViewerOverlaySnapshot = SlotViewerOverlayDto & { actionRowsComplete?: b
  * SSR/JS-disabled HTML never contains viewer-specific data or write controls.
  */
 export const SLOT_VIEWER_OVERLAY_TIMEOUT_MS = 5_000;
+// RH-014's Hono producer uses LIMIT 101 to detect overflow and returns
+// an unavailable viewer receipt, never a partial list of more than 100.
+const MAX_VIEWER_OVERLAY_ROWS = 100;
 
 const EMPTY_OVERLAY: SlotViewerOverlayDto = {
   loggedIn: false,
@@ -126,7 +129,10 @@ export function parseSlotViewerOverlay(value: unknown): SlotViewerOverlaySnapsho
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const row = value as Record<string, unknown>;
   const flags = ["loggedIn", "authUnavailable", "isBanned", "needsTermsAcceptance", "canReserveSlot", "canPost", "operatorOverrideAllowed"] as const;
-  if (flags.some((flag) => typeof row[flag] !== "boolean") || !Array.isArray(row.slots)) return null;
+  if (flags.some((flag) => typeof row[flag] !== "boolean") || !Array.isArray(row.slots) ||
+      row.slots.length > MAX_VIEWER_OVERLAY_ROWS) return null;
+  // Check the raw bound before row filtering or deduplication: dropping an
+  // invalid/excess row must not turn an impossible snapshot into evidence.
   // Count IDs from raw rows *before* normalization. Otherwise an invalid
   // duplicate (e.g. owned=true / relation=none) is discarded and a different
   // row for the same ID is incorrectly treated as unambiguous.
@@ -208,9 +214,10 @@ export async function fetchSlotViewerOverlay(
         // RH-014 returns a complete private snapshot only on HTTP 200.
         // A partial/accepted/otherwise unexpected success response is not
         // evidence of current viewer permissions, even if its JSON looks valid.
-        if (controller.signal.aborted || response.status !== 200 || !response.ok ||
+        if (controller.signal.aborted || response.status !== 200 || response.ok !== true ||
             response.redirected || response.type === "opaqueredirect" ||
-            response.type === "opaque") return unavailableSlotViewerOverlay();
+            response.type === "opaque" || response.type === "error" ||
+            response.headers?.get("content-range") != null) return unavailableSlotViewerOverlay();
         const payload = await response.json();
         if (controller.signal.aborted) return unavailableSlotViewerOverlay();
         return parseSlotViewerOverlay(payload) ?? unavailableSlotViewerOverlay();
