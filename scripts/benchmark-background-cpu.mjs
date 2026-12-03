@@ -36,7 +36,7 @@ export const plan = () => WORKERS.flatMap(w => [
 export const seedNow = () => Math.floor(Date.now() / 1000);
 /** Tables any fixture may touch. Cleared (FK-deferred) before every seed so jobs never see each other's rows. */
 export const RESET_TABLES = Object.freeze([
-  "notification_outbox", "spreadsheet_import_runs", "event_youtube_playlist_sync_runs",
+  "public_page_renders", "notification_outbox", "spreadsheet_import_runs", "event_youtube_playlist_sync_runs",
   "event_youtube_playlist_items", "event_youtube_playlist_sync", "audit_logs", "slots",
   "video_youtube_metadata", "static_rebuild_queue", "static_artifacts", "videos", "events", "x_identity_requests",
   "x_user_account_links", "x_user_aliases", "x_users", "worker_leases", "external_api_quota_usage",
@@ -135,6 +135,35 @@ export const JOBS = Object.freeze([
     },
     check: (kind, r) => Boolean(r) && r.failed === 0 && (kind === "invalid" ? r.processed === 0 && r.skipped === 1
       : kind === "limit" ? r.processed === 150 : r.processed === 1),
+  },
+
+  {
+    id: "page-render-recovery", worker: "fast", label: "Pending page render recovery (local doorbells)", limit: 5,
+    expectedD1: 1,
+    modules: ["workers/fast-jobs/index.ts"],
+    // The producer is a local recorder, never a provisioned Queue. Run the
+    // exact Cron stage with a binding, unlike the generic scheduled fixture.
+    run: "async (env, ctx, kind, imp) => { const m = await imp('workers/fast-jobs/index.ts'); const doorbells = []; const result = await m.runPageRenderRecoveryStage({ DB: env.DB, PAGE_RENDER_QUEUE: { async send(body) { if (doorbells.length >= 5) throw Error('page render recovery cap exceeded'); doorbells.push(body); } } }); return { ...result, doorbells }; }",
+    seed: kind => seedBase({ sql: [
+      // Complete row sorts before every pending row. The stage must skip it
+      // even though its timestamps look pending (version, not time, wins).
+      ["INSERT INTO public_page_renders (entity, entity_id, requested_at, rendered_at, request_version, rendered_version) VALUES ('video','pr-complete',0,-1,2,2)"],
+      ...(kind === "invalid" ? [] : [gen(kind === "limit" ? 6 : 1, "public_page_renders",
+        ["entity","entity_id","requested_at","rendered_at","request_version","rendered_version"],
+        ["CASE i % 3 WHEN 1 THEN 'video' WHEN 2 THEN 'user' ELSE 'event' END",
+          "'pr-bench-' || i", "i", "i + 100", "2", "1"])]),
+    ] }),
+    check: (kind, r) => {
+      const n = kind === "invalid" ? 0 : kind === "limit" ? 5 : 1;
+      return Boolean(r) && r.processed === n && r.skipped === (n === 0 ? 1 : 0) &&
+        Array.isArray(r.doorbells) && r.doorbells.length === n &&
+        Array.from({ length: n }, (_, i) => i).every(i => {
+          const message = r.doorbells[i];
+          return message !== null && typeof message === "object" && Object.keys(message).length === 3 &&
+            message.type === "render-page" && message.kind === ["video", "user", "event"][i % 3] &&
+            message.id === "pr-bench-" + (i + 1);
+        });
+    },
   },
   {
     id: "notification-dispatch", worker: "fast", label: "Notification lease recovery + Discord DM dispatch", limit: 6,
@@ -2384,7 +2413,8 @@ export function validateJobSample(job, kind, status, responseText) {
   let body;
   try { body = JSON.parse(responseText); } catch { return false; }
   if (body?.ok !== true || body.outbound !== 0 ||
-      !validBackgroundD1Count(body)) return false;
+      !validBackgroundD1Count(body) ||
+      (job.expectedD1 !== undefined && body.d1 !== job.expectedD1)) return false;
   try { return job.check(kind, body.result) === true; } catch { return false; }
 }
 // Unknown/legacy/invalid counts are not synthetic zero.

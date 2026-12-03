@@ -1,4 +1,5 @@
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -349,7 +350,7 @@ test("U02: every Work Order job has a named fixture on the Worker that deploys i
   const expected = {
     "cache-cleanup": "content", "audit-cleanup": "content", "x-slot-bind-recovery": "content",
     "daily-top-enqueue": "content", "static-rebuild-queue": "content",
-    "slot-reminders": "fast", "notification-dispatch": "fast",
+    "slot-reminders": "fast", "page-render-recovery": "fast", "notification-dispatch": "fast",
     "youtube-sync": "sync", "youtube-blocked-recheck": "sync", "score-recalc": "sync",
     "playlist-sync": "sync", "ga4-ranking": "sync",
     "queue-consumer-content": "content", "queue-consumer-fast": "fast", "queue-consumer-sync": "sync",
@@ -372,6 +373,7 @@ test("U02: fixture limits equal the CURRENT caps in the worker sources (drift gu
   assert.equal(num("workers/content-jobs/xIdSlotBindRecovery.ts", "X_ID_SLOT_BIND_RECOVERY_SLOT_LIMIT"), 30);
   assert.equal(num("workers/notification-dispatcher/reminders.ts", "REMINDER_LIMIT"), jobById("slot-reminders").limit);
   assert.equal(num("workers/notification-dispatcher/dispatch.ts", "MAX_NOTIFICATION_BATCH"), jobById("notification-dispatch").limit);
+  assert.equal(num("apps/site/src/gateway/pageRenderRecovery.ts", "MAX_RECOVERY_DOORBELLS"), jobById("page-render-recovery").limit);
   assert.equal(num("workers/score-recalc/index.ts", "SCORE_RECALC_BATCH_SIZE"), jobById("score-recalc").limit);
   assert.equal(num("workers/youtube-sync/index.ts", "YOUTUBE_SYNC_BATCH_SIZE") * num("workers/youtube-sync/index.ts", "YOUTUBE_SYNC_MAX_API_CALLS_PER_RUN"), jobById("youtube-sync").limit);
   assert.equal(num("workers/youtube-sync/index.ts", "BLOCKED_RECHECK_MAX_VIDEOS_PER_RUN"), jobById("youtube-blocked-recheck").limit);
@@ -3097,4 +3099,62 @@ test("MIG-0610: startup and cold reload require the exact live invocation build"
     }), suffix === "");
     assert.equal(body.locked, false);
   }
+});
+
+test("MIG-0610: local page-render recovery executes version-pending SELECT and exact bounded doorbells", async () => {
+  const job = jobById("page-render-recovery");
+  // Import the real stage; do not replace the worker's recovery function
+  // with a synthetic success result. No real Queue binding is supplied.
+  const worker = await import("../workers/fast-jobs/index.ts");
+  const execute = new Function("return (" + job.run + ")")();
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec('CREATE TABLE "user" (id TEXT PRIMARY KEY, name TEXT, discord_id TEXT, is_notification_enabled INTEGER)');
+    sqlite.exec(read("migrations/0066_public_page_renders.sql"));
+    let reads = 0;
+    const DB = { prepare(query) {
+      assert.match(query, /request_version > rendered_version/i);
+      assert.match(query, /ORDER BY requested_at ASC LIMIT \?/i);
+      return { bind(...args) {
+        assert.deepEqual(args, [5]);
+        return { async all() { reads++; return { results: sqlite.prepare(query).all(...args) }; } };
+      }};
+    }};
+    const seed = kind => {
+      const spec = job.seed(kind);
+      assert.ok(spec.clearTables.includes("public_page_renders"));
+      sqlite.exec('DELETE FROM public_page_renders; DELETE FROM "user"');
+      for (const [query,...args] of spec.sql) sqlite.prepare(query).run(...args);
+    };
+    for (const [kind,count] of [["invalid",0],["normal",1],["limit",5]]) {
+      seed(kind);
+      const before = sqlite.prepare("SELECT * FROM public_page_renders ORDER BY requested_at").all();
+      reads = 0;
+      const result = await execute({ DB }, {}, kind, async rel => {
+        assert.equal(rel, "workers/fast-jobs/index.ts");
+        return worker;
+      });
+      assert.equal(reads,1);
+      assert.equal(result.processed,count);
+      assert.equal(job.check(kind,result),true);
+      assert.deepEqual(sqlite.prepare("SELECT * FROM public_page_renders ORDER BY requested_at").all(),before);
+      const response = d1 => JSON.stringify({ok:true,outbound:0,d1,d1CountSemantics:BACKGROUND_D1_COUNT_SEMANTICS,result});
+      assert.equal(validateJobSample(job,kind,200,response(1)),true);
+      for (const bad of [0,2,null,"1"]) assert.equal(validateJobSample(job,kind,200,response(bad)),false);
+      assert.equal(job.check(kind,{...result,doorbells:[...result.doorbells,{type:"render-page",kind:"video",id:"pr-complete"}]}),false);
+      if (count) {
+        assert.equal(job.check(kind,{...result,doorbells:result.doorbells.slice(1)}),false);
+        assert.equal(job.check(kind,{...result,doorbells:result.doorbells.map((v,i)=>i===0?{...v,id:"wrong"}:v)}),false);
+      }
+    }
+    // Exactly five pending rows exercises the cap boundary independently of
+    // the six-row overflow fixture used for the measured limit case.
+    sqlite.exec("DELETE FROM public_page_renders WHERE entity_id='pr-bench-6'");
+    reads=0;
+    assert.equal(job.check("limit",await execute({ DB },{}, "limit", async()=>worker)),true);
+    assert.equal(reads,1);
+    reads=0;
+    assert.deepEqual(await worker.runPageRenderRecoveryStage({DB}),{skipped:1});
+    assert.equal(reads,0);
+  } finally {sqlite.close();}
 });
