@@ -3,9 +3,11 @@ import { fileURLToPath } from "node:url";
 
 export const R2_FREE_TIER_LIMITS = Object.freeze({
   standardStorageGbMonth: 10,
+  storageBillingPeriodDays: 30,
   classAOperationsPerMonth: 1_000_000,
   classBOperationsPerMonth: 10_000_000,
   egress: "free",
+  infrequentAccessDataRetrieval: "not_free_and_not_measured",
 });
 
 export const MAX_R2_ANALYTICS_ROWS = 10_000;
@@ -108,7 +110,7 @@ function summarizeOperations(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return { error: "missing_operations_dataset" };
   if (rows.length >= MAX_R2_ANALYTICS_ROWS) return { error: "analytics_row_limit_reached", details: { dataset: "operations", rowLimit: MAX_R2_ANALYTICS_ROWS } };
 
-  const totals = { classA: 0, classB: 0, free: 0, authFailuresNotBillable: 0 };
+  const totals = { classA: 0, classB: 0, free: 0, authFailuresNotBillable: 0, forbiddenStatusConservativelyCounted: 0 };
   const byAction = {};
   for (const row of rows) {
     const action = row?.dimensions?.actionType;
@@ -128,13 +130,15 @@ function summarizeOperations(rows) {
 
     byAction[action] = (byAction[action] ?? 0) + requests;
     if (!Number.isSafeInteger(byAction[action])) return { error: "operation_count_overflow" };
-    if (status === 401 || status === 403) {
+    if (status === 401) {
       totals.authFailuresNotBillable += requests;
     } else {
       totals[category] += requests;
+      if (status === 403) totals.forbiddenStatusConservativelyCounted += requests;
     }
     if (!Number.isSafeInteger(totals.classA) || !Number.isSafeInteger(totals.classB) ||
-        !Number.isSafeInteger(totals.free) || !Number.isSafeInteger(totals.authFailuresNotBillable)) {
+        !Number.isSafeInteger(totals.free) || !Number.isSafeInteger(totals.authFailuresNotBillable) ||
+        !Number.isSafeInteger(totals.forbiddenStatusConservativelyCounted)) {
       return { error: "operation_count_overflow" };
     }
   }
@@ -181,13 +185,14 @@ function summarizeStorage(rows, window) {
   const dailyRows = [...daily.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, value]) => ({ date, ...value }));
   const byteDays = dailyRows.reduce((sum, row) => sum + row.bytes, 0);
   if (!Number.isSafeInteger(byteDays)) return { error: "storage_count_overflow" };
-  const lowerBoundGbMonth = Number((byteDays / window.daysInMonth / 1_000_000_000).toFixed(6));
+  const lowerBoundGbMonth = Number((byteDays / R2_FREE_TIER_LIMITS.storageBillingPeriodDays / 1_000_000_000).toFixed(6));
   return {
     observedBuckets: buckets.size,
     observedDays: dailyRows.length,
     maxObservedDailyBytes: dailyRows.reduce((max, row) => Math.max(max, row.bytes), 0),
     lowerBoundGbMonth,
     documentedStandardStorageLimitGbMonth: R2_FREE_TIER_LIMITS.standardStorageGbMonth,
+    billingPeriodDays: R2_FREE_TIER_LIMITS.storageBillingPeriodDays,
     comparisonStatus: "NOT_VERIFIED",
     daily: dailyRows,
     reason: "Storage analytics does not provide Standard-vs-Infrequent-Access attribution in this report; missing bucket/day rows are treated as absent evidence, not zero. The lower-bound estimate is not a billing measurement.",
@@ -207,7 +212,7 @@ export function buildR2UsageReport({ window, operationsRows, storageRows }) {
   const observedStatus = operations.totals.classA > R2_FREE_TIER_LIMITS.classAOperationsPerMonth ||
     operations.totals.classB > R2_FREE_TIER_LIMITS.classBOperationsPerMonth
     ? "POTENTIAL_OVER_LIMIT"
-    : "OBSERVED_AT_OR_BELOW_DOCUMENTED_OPERATION_LIMITS";
+    : "NOT_VERIFIED_STORAGE_CLASS_ATTRIBUTION";
   return {
     service: "report-free-tier-r2-usage",
     month: window.month,
@@ -224,12 +229,18 @@ export function buildR2UsageReport({ window, operationsRows, storageRows }) {
         classB: { observedEstimate: operations.totals.classB,monthlyLimit: R2_FREE_TIER_LIMITS.classBOperationsPerMonth },
         free: { observedEstimate: operations.totals.free },
         authFailuresNotBillable: operations.totals.authFailuresNotBillable,
+        forbiddenStatusConservativelyCounted: operations.totals.forbiddenStatusConservativelyCounted,
         byAction: operations.byAction,
       },
       storage,
+      unverified: {
+        standardVsInfrequentAccessOperationAttribution: "NOT_VERIFIED",
+        infrequentAccessDataRetrieval: "NOT_MEASURED",
+        bandwidthDataset: "NOT_QUERIED",
+      },
     },
     details: {},
-    caveat: "The Free storage allowance applies to Standard storage. This account-wide analytics report cannot reliably attribute storage class and never promotes the budget gate to PASS. Reconcile the same billing period with Cloudflare Dashboard and billing.",
+    caveat: "The Free allowance applies only to Standard storage. This account-wide analytics report cannot reliably attribute storage class for operations or storage; Infrequent Access data retrieval and bandwidth are not measured. It never promotes the budget gate to PASS. Reconcile the same billing period with Cloudflare Dashboard and billing.",
   };
 }
 
@@ -290,7 +301,7 @@ export async function fetchR2Analytics({ accountId, apiToken, window, fetchImpl 
   });
 }
 
-export async function runCli({ env = process.env, argv = process.argvs.slice(2), now = new Date(), fetchImpl = globalThis.fetch } = {}) {
+export async function runCli({ env = process.env, argv = process.argv.slice(2), now = new Date(), fetchImpl = globalThis.fetch } = {}) {
   if (argv.length > 0) return baseReport(null, "unsupported_argument");
   let window;
   try {
@@ -301,9 +312,13 @@ export async function runCli({ env = process.env, argv = process.argvs.slice(2),
   return fetchR2Analytics({
     accountId: env.CLOUDFLARE_ACCOUNT_ID,
     apiToken: env.CLOUDFLARE_API_TOKEN,
-HÚ[™İËˆ™]Ú[\ˆJNÂŸB‚˜ÛÛœİ[›ÚÙY]H›ØÙ\ÜË˜\™İ–ÌWHÈ]œ™\ÛÛ™J›ØÙ\ÜË˜\™İ–ÌWJHˆˆÂšYˆ
-[›ÚÙY]OOHš[UT“Ô]
-[\Ü›Y]K\›
-JHÂˆÛÛœİ™\ÜH]ØZ][ÛJ
-NÂˆ›ØÙ\ÜËœİİ]Üš]J”ÓÓ‹œİš[™ÚYJ™\Ü[ŠH
-È—ˆŠNÂŸB
+    window,
+    fetchImpl,
+  });
+}
+
+const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
+if (invokedPath === fileURLToPath(import.meta.url)) {
+  const report = await runCli();
+  process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+}

@@ -36,9 +36,12 @@ test("query uses account-wide R2 datasets, Time scalars and a hard row cap", () 
   assert.match(R2_ANALYTICS_QUERY, /r2OperationsAdaptiveGroups/);
   assert.match(R2_ANALYTICS_QUERY, /r2StorageAdaptiveGroups/);
   assert.match(R2_ANALYTICS_QUERY, /responseStatusCode/);
+  assert.match(R2_ANALYTICS_QUERY, /datetime_leq/);
   assert.equal((R2_ANALYTICS_QUERY.match(new RegExp("limit: " + MAX_R2_ANALYTICS_ROWS, "g")) ?? []).length, 2);
   assert.equal(R2_FREE_TIER_LIMITS.classAOperationsPerMonth, 1_000_000);
   assert.equal(R2_FREE_TIER_LIMITS.classBOperationsPerMonth, 10_000_000);
+  assert.equal(R2_FREE_TIER_LIMITS.storageBillingPeriodDays, 30);
+  assert.equal(R2_FREE_TIER_LIMITS.infrequentAccessDataRetrieval, "not_free_and_not_measured");
 });
 
 test("UTC month window uses an inclusive month start and exclusive current instant", () => {
@@ -57,10 +60,11 @@ test("aggregates Class A, Class B, free and authentication failures without PASS
   const report = buildR2UsageReport({ window, operationsRows: operations(), storageRows: storage() });
   assert.equal(report.status, "NOT_VERIFIED");
   assert.equal(report.analytics.operations.classA.observedEstimate, 10);
-  assert.equal(report.analytics.operations.classB.observedEstimate, 20);
+  assert.equal(report.analytics.operations.classB.observedEstimate, 23);
   assert.equal(report.analytics.operations.free.observedEstimate, 5);
-  assert.equal(report.analytics.operations.authFailuresNotBillable, 7);
-  assert.equal(report.observedStatus, "OBSERVED_AT_OR_BELOW_DOCUMENTED_OPERATION_LIMITS");
+  assert.equal(report.analytics.operations.authFailuresNotBillable, 4);
+  assert.equal(report.analytics.operations.forbiddenStatusConservativelyCounted, 3);
+  assert.equal(report.observedStatus, "NOT_VERIFIED_STORAGE_CLASS_ATTRIBUTION");
 });
 
 test("Class A over-limit observations are warnings, never a billing PASS or definitive breach", () => {
@@ -70,7 +74,7 @@ test("Class A over-limit observations are warnings, never a billing PASS or defi
     storageRows: storage(),
   });
   assert.equal(report.status, "NOT_VERIFIED");
-  assert.equal(report.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(report.observedStatus, "POTENTIAL_OVER_LIMIT_REQUIRES_STORAGE_CLASS_RECONCILIATION");
 });
 
 test("storage aggregates bucket/day lower bounds and does not claim storage-class acceptance", () => {
@@ -81,6 +85,7 @@ test("storage aggregates bucket/day lower bounds and does not claim storage-clas
   assert.equal(storageReport.maxObservedDailyBytes, 3_510_000_000);
   assert.equal(storageReport.lowerBoundGbMonth, Number((6_520_000_000 / 31 / 1_000_000_000).toFixed(6)));
   assert.equal(storageReport.comparisonStatus, "NOT_VERIFIED");
+  assert.equal(storageReport.billingPeriodDays, 30);
   assert.match(storageReport.reason, /Standard-vs-Infrequent-Access/);
 });
 
