@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { getPreviousUtcDate, validateCompletedUtcDate } from "./report-free-tier-kv-usage.mjs";
 import {
   MAX_QUEUE_ANALYTICS_ROWS,
   QUEUE_ANALYTICS_QUERY,
@@ -7,9 +8,7 @@ import {
   QUEUE_FREE_TIER_LIMITS,
   buildQueueUsageReport,
   fetchQueueAnalytics,
-  getPreviousUtcDate,
   runCli,
-  validateCompletedUtcDate,
 } from "./report-free-tier-queue-usage.mjs";
 
 const DATE = "2026-12-03";
