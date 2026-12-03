@@ -33,9 +33,10 @@ const response = (status, data) => new Response(JSON.stringify(data), {
   status, headers: { "content-type": "application/json" },
 });
 const render = (data = fixture, query = "") => renderToStaticMarkup(
-  React.createElement(EventYoutubePlaylistBody, {
-    data, search: new URLSearchParams(query), busy: false, onSave: () => {}, onQueue: () => {},
-  }),
+  React.createElement(MemoryRouter, { initialEntries: [playlistPagePath(data.event.id) + (query ? "?" + query : "")] },
+    React.createElement(EventYoutubePlaylistBody, {
+      data, search: new URLSearchParams(query), busy: false, onSave: () => {}, onQueue: () => {},
+    })),
 );
 
 test("MIG-0725 U01: unrepresentable event IDs never fetch or build a different event URL", async () => {
@@ -293,6 +294,44 @@ test("MIG-0725 U01 T01/T02: CURRENT banner, form disabled for read-only staff, s
   assert.ok(edit.includes("https://www.youtube.com/playlist?list=PL123"));
 });
 
+
+test("MIG-0725 U01: playlist restores CURRENT event shell, accent, active settings tab and Active X notice", () => {
+  for (const isAdmin of [false,true]) for (const canEdit of [false,true]) {
+    for (const pendingCount of [0,5]) for (const accent_color of [null,"#AbC"," #123456 ","url(https://example.invalid)"]) {
+      for (const [activeXUserId,manageStaffXUserIds,mismatch] of [
+        [null,["staff"],false],["staff",["staff"],false],["other",[],false],["other",["staff"],true],
+      ]) {
+        const data={...fixture,isAdmin,canEdit,pendingCount,event:{...fixture.event,accent_color},activeXUserId,manageStaffXUserIds};
+        const dom=new JSDOM(render(data));
+        try {
+          const doc=dom.window.document;
+          const shell=doc.querySelector(".manage-event-page-shell");
+          assert.ok(shell);
+          assert.equal(shell.querySelector(".fn-console-title")?.textContent,data.event.title);
+          assert.equal(shell.querySelector(".fn-console-lead")?.textContent,"イベントの公開作品を、指定したYouTube再生リストへ差分同期します。");
+          const base="/manage/events/a%2Fb";
+          assert.equal(shell.querySelector(".fn-console-back a")?.getAttribute("href"),base);
+          assert.equal(shell.querySelector('.fn-console-event-tabs [aria-current="page"]')?.textContent,"設定");
+          assert.equal(shell.querySelector('.fn-console-event-subtabs [aria-current="page"]')?.textContent,"YouTube再生リスト");
+          assert.deepEqual([...shell.querySelectorAll('.fn-console-event-subtabs a')].map(a=>a.getAttribute("href")),
+            [base+"/edit",base+"/youtube-playlist",base+"/staff"]);
+          assert.equal(shell.querySelector(".fn-console-event-tab-count")?.textContent??null,pendingCount?String(pendingCount):null);
+          assert.equal(shell.querySelectorAll(".fn-console-event-more").length,isAdmin?2:1);
+          assert.equal(shell.style.getPropertyValue("--manage-event-accent"),
+            accent_color==="#AbC"?"#AbC":accent_color===" #123456 "?"#123456":"");
+          assert.equal(Boolean(shell.querySelector(".manage-active-x-notice")),mismatch);
+          if(mismatch){
+            assert.match(shell.querySelector(".manage-active-x-notice").textContent,/@other/);
+            assert.equal(shell.querySelector(".manage-active-x-notice a")?.getAttribute("href"),"/dashboard/settings");
+          }
+          assert.equal(shell.querySelector('input[name="playlist_id"]').disabled,!canEdit);
+          assert.equal(shell.querySelectorAll('button[type="submit"]').length,canEdit?2:0);
+        } finally {dom.window.close();}
+      }
+    }
+  }
+});
+
 test("MIG-0725 U01: unknown untrusted status keys are rendered as text not prototype members", () => {
   for (const value of ["constructor", "__proto__", "toString"]) {
     const html = render({
@@ -346,19 +385,20 @@ async function withPlaylistRoute(fetchFn, run) {
     const location = useLocation();
     return React.createElement("output", { id: "playlist-location" }, location.pathname + location.search);
   }
-  try {
-    await React.act(async () => root.render(
+  const replaceProvider = (currentFetch) => root.render(
       React.createElement(MemoryRouter, { initialEntries: ["/manage/events/event-a/youtube-playlist"] },
         React.createElement(RouteProbe),
         React.createElement(Routes, null,
           React.createElement(Route, {
             path: "/manage/events/:id/youtube-playlist",
-            element: React.createElement(EventYoutubePlaylist, { fetchFn }),
+            element: React.createElement(EventYoutubePlaylist, { fetchFn: currentFetch }),
           }),
         ),
       ),
-    ));
-    await run({ node, dom, navigateTo: (path) => navigateTo(path) });
+    );
+  try {
+    await React.act(async () => replaceProvider(fetchFn));
+    await run({ node, dom, navigateTo: (path) => navigateTo(path), replaceProvider });
   } finally {
     try { await React.act(async () => root.unmount()); }
     finally {
@@ -456,6 +496,79 @@ test("MIG-0725 U01: retired event save/sync receipts cannot navigate or refresh 
   }
 });
 
+
+
+test("MIG-0725 U01: same-event provider rotation retires read, form and pending write; explicit GET retry recovers", async () => {
+  for (const method of ["PUT","POST"]) {
+    const calls=[];
+    let settleWrite,settleB,settleA,settleRetry;
+    let aReads=0,cReads=0;
+    const payload=(title,playlist_id,canEdit=true)=>({...routeFixture,canEdit,
+      event:{...routeFixture.event,title},config:{...routeFixture.config,playlist_id}});
+    const expected="/api/manage/events/event-a/youtube-playlist";
+    const record=(name,path,init)=>{
+      calls.push({name,path,method:init.method,signal:init.signal});
+      assert.equal(path,expected+(init.method==="POST"?"/sync":""));
+      assert.equal(init.cache,"no-store");
+    };
+    const A=async(path,init)=>{
+      record("A",path,init);
+      if(init.method!=="GET")return new Promise(resolve=>{settleWrite=resolve});
+      if(++aReads===1)return response(200,payload("PRIVATE_A","A_PLAYLIST"));
+      return new Promise(resolve=>{settleA=resolve});
+    };
+    const B=async(path,init)=>{record("B",path,init);assert.equal(init.method,"GET");
+      return new Promise(resolve=>{settleB=resolve});};
+    const C=async(path,init)=>{record("C",path,init);assert.equal(init.method,"GET");
+      if(++cReads===1)return response(503,{});
+      return new Promise(resolve=>{settleRetry=resolve});};
+    await withPlaylistRoute(A,async({node,dom,replaceProvider})=>{
+      const rotate=async provider=>React.act(async()=>replaceProvider(provider));
+      const hidden=()=>{
+        assert.doesNotMatch(node.innerHTML,/PRIVATE_A|PRIVATE_B|FRESH_A|RECOVERED_C|A_PLAYLIST|B_PLAYLIST/);
+        assert.equal(node.querySelector(".manage-event-page-shell,form,input"),null);
+      };
+      assert.match(node.textContent,/PRIVATE_A/);
+      await rotate(A);
+      assert.equal(calls.length,1,"stable provider and URL do not re-fetch");
+      const forms=node.querySelectorAll("form");
+      await React.act(async()=>forms[method==="PUT"?0:1].dispatchEvent(new dom.window.Event("submit",{bubbles:true,cancelable:true})));
+      assert.equal(calls.length,2);
+      await rotate(B);
+      hidden();
+      assert.ok(node.querySelector('[aria-busy="true"]'));
+      await rotate(A);
+      hidden();
+      assert.equal(calls.length,4);
+      assert.equal(calls[2].signal.aborted,true);
+      await React.act(async()=>settleB(response(200,payload("PRIVATE_B","B_PLAYLIST"))));
+      hidden();
+      await React.act(async()=>settleWrite(response(200,method==="PUT"?{ok:true,saved:true}:{ok:true,queued:true})));
+      hidden();
+      assert.equal(calls.length,4,"retired write must not trigger navigation, banner or GET");
+      assert.equal(node.querySelector("#playlist-location").textContent,"/manage/events/event-a/youtube-playlist");
+      await React.act(async()=>settleA(response(200,payload("FRESH_A","FRESH_PLAYLIST"))));
+      assert.match(node.textContent,/FRESH_A/);
+      assert.equal(node.querySelector('input[name="playlist_id"]').value,"FRESH_PLAYLIST");
+      await rotate(C);
+      hidden();
+      assert.match(node.querySelector('[role="alert"]').textContent,/同期設定を取得できませんでした/);
+      const button=node.querySelector('button[type="button"]');
+      assert.equal(button?.textContent.trim(),"同期設定を再取得");
+      assert.equal(calls.length,5);
+      await React.act(async()=>button.click());
+      hidden();
+      assert.ok(node.querySelector('[aria-busy="true"]'));
+      assert.equal(calls.length,6);
+      await React.act(async()=>settleRetry(response(200,payload("RECOVERED_C","C_PLAYLIST",false))));
+      assert.match(node.textContent,/RECOVERED_C/);
+      assert.equal(node.querySelector('input[name="playlist_id"]').value,"C_PLAYLIST");
+      assert.equal(node.querySelector('input[name="playlist_id"]').disabled,true);
+      assert.equal(node.querySelectorAll('button[type="submit"]').length,0);
+      assert.deepEqual(calls.map(c=>[c.name,c.method]),[["A","GET"],["A",method],["B","GET"],["A","GET"],["C","GET"],["C","GET"]]);
+    });
+  }
+});
 
 test("MIG-0725 U01: unknown write outcome consumes the editable receipt without replay or GET", async () => {
   for (const method of ["PUT", "POST"]) {

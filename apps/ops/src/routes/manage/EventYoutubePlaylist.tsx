@@ -10,6 +10,7 @@ import {
 import { NotFoundView } from "../NotFoundView.js";
 import { AUTH_UNAVAILABLE } from "../guard.js";
 import { useApiResult } from "../useApiResult.js";
+import { ManageEventPageShell, manageEventAccentStyle } from "../../components/manage/ManageEventPageShell.js";
 
 const DEFAULT_FETCH: OpsFetch = (path, init) => fetch(path, init);
 const STATUS_LABELS: Record<string, string> = {
@@ -73,96 +74,97 @@ export function EventYoutubePlaylistBody({ data, search, onSave, onQueue, busy =
   const level = data.syncHealth.level;
   return (
     <div className="manage-youtube-playlist">
-      <header className="fn-page-head">
-        <a href={eventHref}>イベント概要へ</a>
-        <h1 className="fn-page-title">YouTube再生リスト同期</h1>
-        <p>{data.event.title}の公開作品を、指定した再生リストへ差分同期します。</p>
-      </header>
-      {writeUncertain ? <p role="alert" className="fn-alert fn-alert-danger">操作結果を確認できません。同じ操作を繰り返さず、現在の同期状態を確認してください。</p> : null}
-      {!writeUncertain && search.get("saved") === "1" ? <p role="status" className="fn-alert fn-alert-success">設定を保存し、同期を予約しました。Queueが有効ならすぐ処理を開始します。</p> : null}
-      {!writeUncertain && search.get("queued") === "1" ? <p role="status" className="fn-alert fn-alert-success">同期を予約しました。Queueが有効ならすぐ処理を開始します。</p> : null}
-      {!writeUncertain && search.has("error") ? <p role="alert" className="fn-alert fn-alert-danger">{search.get("error")}</p> : null}
+      <ManageEventPageShell eventId={data.event.id} title={data.event.title}
+        description="イベントの公開作品を、指定したYouTube再生リストへ差分同期します。"
+        backHref={eventHref} backLabel="イベント概要へ" isAdmin={data.isAdmin}
+        pendingCount={data.pendingCount} accentStyle={manageEventAccentStyle(data.event.accent_color)}
+        showActiveXNotice activeXUserId={data.activeXUserId} manageStaffXUserIds={data.manageStaffXUserIds}>
+        {writeUncertain ? <p role="alert" className="fn-alert fn-alert-danger">操作結果を確認できません。同じ操作を繰り返さず、現在の同期状態を確認してください。</p> : null}
+        {!writeUncertain && search.get("saved") === "1" ? <p role="status" className="fn-alert fn-alert-success">設定を保存し、同期を予約しました。Queueが有効ならすぐ処理を開始します。</p> : null}
+        {!writeUncertain && search.get("queued") === "1" ? <p role="status" className="fn-alert fn-alert-success">同期を予約しました。Queueが有効ならすぐ処理を開始します。</p> : null}
+        {!writeUncertain && search.has("error") ? <p role="alert" className="fn-alert fn-alert-danger">{search.get("error")}</p> : null}
 
-      <section className="manage-section">
-        <h2 className="fn-console-eyebrow">同期設定</h2>
-        <p className="fn-console-note">OAuthで認証した1つのYouTubeチャンネルが所有する再生リストを対象にします。この画面で同期方式を有効にしたイベントだけが同期されます。</p>
-        <div className="manage-playlist-steps" aria-label="設定の手順">
-          <span><b>1</b> 再生リストを指定</span>
-          <span><b>2</b> 同期方法を選択</span>
-          <span><b>3</b> 保存して同期を開始</span>
-        </div>
-        <form className="manage-playlist-form" onSubmit={(event) => {
-          event.preventDefault();
-          if (canEdit && !busy) onSave(new FormData(event.currentTarget));
-        }}>
-          <input type="hidden" name="event_id" value={data.event.id} />
-          <label className="fn-label">再生リストURL / ID
-            <input name="playlist_id" className="fn-input" defaultValue={playlistId}
-              placeholder="https://www.youtube.com/playlist?list=..." maxLength={300} disabled={!canEdit || busy} />
-          </label>
-          <div className="manage-playlist-options">
-            <label className="fn-label">同期方式
-              <select name="sync_mode" className="fn-select" defaultValue={config?.sync_mode ?? "off"} disabled={!canEdit || busy}>
-                <option value="off">同期しない</option>
-                <option value="append_only">追加のみ（推奨）</option>
-                <option value="mirror">完全同期</option>
-              </select>
-            </label>
-            <label className="fn-label">同期間隔
-              <select name="sync_interval_minutes" className="fn-select"
-                defaultValue={String(config?.sync_interval_minutes ?? 720)} disabled={!canEdit || busy}>
-                <option value="60">1時間</option><option value="180">3時間</option>
-                <option value="360">6時間</option><option value="720">12時間（推奨）</option>
-                <option value="1440">24時間</option><option value="10080">7日</option>
-              </select>
-            </label>
+        <section className="manage-section">
+          <h2 className="fn-console-eyebrow">同期設定</h2>
+          <p className="fn-console-note">OAuthで認証した1つのYouTubeチャンネルが所有する再生リストを対象にします。この画面で同期方式を有効にしたイベントだけが同期されます。</p>
+          <div className="manage-playlist-steps" aria-label="設定の手順">
+            <span><b>1</b> 再生リストを指定</span>
+            <span><b>2</b> 同期方法を選択</span>
+            <span><b>3</b> 保存して同期を開始</span>
           </div>
-          <div className="fn-card manage-playlist-info">
-            <strong>同期方式と並び順</strong>
-            <p>追加のみはイベントの公開作品だけを追加し、YouTube側の手動追加を削除しません。完全同期はイベント外や重複する項目も整理します。投稿枠付き作品は投稿枠順を優先し、既存項目の順序補正はWorkerの上限内で少量ずつ続行します。YouTube側では「手動」並び順を指定してください。</p>
+          <form className="manage-playlist-form" onSubmit={(event) => {
+            event.preventDefault();
+            if (canEdit && !busy) onSave(new FormData(event.currentTarget));
+          }}>
+            <input type="hidden" name="event_id" value={data.event.id} />
+            <label className="fn-label">再生リストURL / ID
+              <input name="playlist_id" className="fn-input" defaultValue={playlistId}
+                placeholder="https://www.youtube.com/playlist?list=..." maxLength={300} disabled={!canEdit || busy} />
+            </label>
+            <div className="manage-playlist-options">
+              <label className="fn-label">同期方式
+                <select name="sync_mode" className="fn-select" defaultValue={config?.sync_mode ?? "off"} disabled={!canEdit || busy}>
+                  <option value="off">同期しない</option>
+                  <option value="append_only">追加のみ（推奨）</option>
+                  <option value="mirror">完全同期</option>
+                </select>
+              </label>
+              <label className="fn-label">同期間隔
+                <select name="sync_interval_minutes" className="fn-select"
+                  defaultValue={String(config?.sync_interval_minutes ?? 720)} disabled={!canEdit || busy}>
+                  <option value="60">1時間</option><option value="180">3時間</option>
+                  <option value="360">6時間</option><option value="720">12時間（推奨）</option>
+                  <option value="1440">24時間</option><option value="10080">7日</option>
+                </select>
+              </label>
+            </div>
+            <div className="fn-card manage-playlist-info">
+              <strong>同期方式と並び順</strong>
+              <p>追加のみはイベントの公開作品だけを追加し、YouTube側の手動追加を削除しません。完全同期はイベント外や重複する項目も整理します。投稿枠付き作品は投稿枠順を優先し、既存項目の順序補正はWorkerの上限内で少量ずつ続行します。YouTube側では「手動」並び順を指定してください。</p>
+            </div>
+            {canEdit ? <button type="submit" className="fn-btn fn-btn-primary" disabled={busy}>保存して同期を予約</button>
+              : <p className="fn-muted fn-text-sm">{writeUncertain ? "操作結果が未確定のため、現在の表示は閲覧のみです。" : "公開設定の編集権限がないため、現在の設定は閲覧のみです。"}</p>}
+          </form>
+        </section>
+
+        <section className="manage-section">
+          <h2 className="fn-console-eyebrow">同期状態</h2>
+          <div className="manage-youtube-status-head">
+            <span className={"fn-badge " + healthBadge(level)} title={"health: " + data.syncHealth.reason}>{healthLabel(level)}</span>
+            <span className={"fn-badge " + statusBadge(config?.sync_status)}>{safeLabel(STATUS_LABELS, config?.sync_status, "無効")}</span>
           </div>
-          {canEdit ? <button type="submit" className="fn-btn fn-btn-primary" disabled={busy}>保存して同期を予約</button>
-            : <p className="fn-muted fn-text-sm">{writeUncertain ? "操作結果が未確定のため、現在の表示は閲覧のみです。" : "公開設定の編集権限がないため、現在の設定は閲覧のみです。"}</p>}
-        </form>
-      </section>
+          <dl className="manage-youtube-status-grid">
+            <dt>作品同期</dt><dd>同期済み {data.counts.synced} / 対象 {data.counts.eligible}（紐付き {data.counts.linked}）</dd>
+            <dt>最終同期</dt><dd>{formatTime(config?.last_synced_at)}</dd>
+            <dt>最終全件確認</dt><dd>{formatTime(config?.last_full_scan_at)}</dd>
+            <dt>次回予定</dt><dd>{config?.next_sync_at == null ? "なし" : formatTime(config.next_sync_at)}</dd>
+            <dt>状態詳細</dt><dd>{safeLabel(DETAIL_LABELS, config?.last_error, "なし")}</dd>
+          </dl>
+          {playlistHref ? <a href={playlistHref}
+            target="_blank" rel="noopener noreferrer" className="fn-btn fn-btn-ghost fn-btn-sm">YouTubeで再生リストを開く</a>
+            : playlistId ? <p className="fn-muted fn-text-sm">再生リストリンクを表示できません。</p> : null}
+          {canEdit && config?.enabled === 1 ? (
+            <>
+              <form onSubmit={(event) => { event.preventDefault(); if (!busy) onQueue(); }}>
+                <input type="hidden" name="event_id" value={data.event.id} />
+                <button type="submit" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy}>今すぐ同期を予約</button>
+              </form>
+              <p className="fn-muted fn-text-sm">remote状態と投稿枠順を再確認します。Queueを利用できない場合も予約はD1に残り、毎時52分のRecovery Cronが処理します。</p>
+            </>
+          ) : null}
+        </section>
 
-      <section className="manage-section">
-        <h2 className="fn-console-eyebrow">同期状態</h2>
-        <div className="manage-youtube-status-head">
-          <span className={"fn-badge " + healthBadge(level)} title={"health: " + data.syncHealth.reason}>{healthLabel(level)}</span>
-          <span className={"fn-badge " + statusBadge(config?.sync_status)}>{safeLabel(STATUS_LABELS, config?.sync_status, "無効")}</span>
-        </div>
-        <dl className="manage-youtube-status-grid">
-          <dt>作品同期</dt><dd>同期済み {data.counts.synced} / 対象 {data.counts.eligible}（紐付き {data.counts.linked}）</dd>
-          <dt>最終同期</dt><dd>{formatTime(config?.last_synced_at)}</dd>
-          <dt>最終全件確認</dt><dd>{formatTime(config?.last_full_scan_at)}</dd>
-          <dt>次回予定</dt><dd>{config?.next_sync_at == null ? "なし" : formatTime(config.next_sync_at)}</dd>
-          <dt>状態詳細</dt><dd>{safeLabel(DETAIL_LABELS, config?.last_error, "なし")}</dd>
-        </dl>
-        {playlistHref ? <a href={playlistHref}
-          target="_blank" rel="noopener noreferrer" className="fn-btn fn-btn-ghost fn-btn-sm">YouTubeで再生リストを開く</a>
-          : playlistId ? <p className="fn-muted fn-text-sm">再生リストリンクを表示できません。</p> : null}
-        {canEdit && config?.enabled === 1 ? (
-          <>
-            <form onSubmit={(event) => { event.preventDefault(); if (!busy) onQueue(); }}>
-              <input type="hidden" name="event_id" value={data.event.id} />
-              <button type="submit" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy}>今すぐ同期を予約</button>
-            </form>
-            <p className="fn-muted fn-text-sm">remote状態と投稿枠順を再確認します。Queueを利用できない場合も予約はD1に残り、毎時52分のRecovery Cronが処理します。</p>
-          </>
-        ) : null}
-      </section>
-
-      <section className="manage-section">
-        <h2 className="fn-console-eyebrow">無料枠向けの制御</h2>
-        <ul className="fn-muted fn-text-sm">
-          <li>既定は12時間間隔・追加のみです。</li>
-          <li>再生リスト全件確認はページ分割し、差分だけを書き込みます。</li>
-          <li>既存の並び替えも1回で全部処理せず、少量ずつ継続します。</li>
-          <li>YouTube APIの実行・クォータ上限を超えた処理は次回へ繰り越します。</li>
-          <li>OAuthのシークレットはWorker secretだけに保存します。</li>
-        </ul>
-      </section>
+        <section className="manage-section">
+          <h2 className="fn-console-eyebrow">無料枠向けの制御</h2>
+          <ul className="fn-muted fn-text-sm">
+            <li>既定は12時間間隔・追加のみです。</li>
+            <li>再生リスト全件確認はページ分割し、差分だけを書き込みます。</li>
+            <li>既存の並び替えも1回で全部処理せず、少量ずつ継続します。</li>
+            <li>YouTube APIの実行・クォータ上限を超えた処理は次回へ繰り越します。</li>
+            <li>OAuthのシークレットはWorker secretだけに保存します。</li>
+          </ul>
+        </section>
+      </ManageEventPageShell>
     </div>
   );
 }
@@ -180,8 +182,9 @@ function PlaylistForEvent({ eventId, fetchFn }: { eventId: string; fetchFn: OpsF
   const [refreshKey, setRefreshKey] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
   const inFlight = React.useRef(false);
-  // The parent keys this component by event ID. A retired instance still
-  // closes over its old ID, so comparing IDs cannot reject a late write receipt.
+  // The parent keys this component by event ID and transport generation.
+  // A retired instance still closes over its old ID, so comparing IDs
+  // cannot reject a late write receipt.
   const mountedGeneration = React.useRef<object | null>(null);
   React.useLayoutEffect(() => {
     const generation = {};
@@ -249,7 +252,14 @@ function PlaylistForEvent({ eventId, fetchFn }: { eventId: string; fetchFn: OpsF
   }
   if (result.status === "loading" || authRedirect || writeDisposition === "terminal") return <div role="status" aria-busy="true">読み込み中...</div>;
   if (result.status === "notFound") return <NotFoundView />;
-  if (result.status !== "ok") return <div role="alert">同期設定を取得できませんでした。再読み込みしてください。</div>;
+  if (result.status !== "ok") return <div role="alert">
+    <p>同期設定を取得できませんでした。再読み込みしてください。</p>
+    {result.status === "unavailable" && writeDisposition === null ? (
+      <button type="button" className="fn-btn fn-btn-ghost" onClick={() => setRefreshKey(key => key + 1)}>
+        同期設定を再取得
+      </button>
+    ) : null}
+  </div>;
   return <EventYoutubePlaylistBody key={refreshKey} data={result.data} search={search}
     busy={busy} writeUncertain={writeDisposition === "unknown"}
     onSave={(form) => { void mutate("saved", form); }} onQueue={() => { void mutate("queued"); }} />;
@@ -257,6 +267,15 @@ function PlaylistForEvent({ eventId, fetchFn }: { eventId: string; fetchFn: OpsF
 
 export function EventYoutubePlaylist({ fetchFn = DEFAULT_FETCH }: { fetchFn?: OpsFetch }): React.ReactElement {
   const { id } = useParams<{ id: string }>();
+  // Match ManageNotifications' scoped provider lifetime. A new provider
+  // must never inherit the former event receipt, editable form or pending
+  // write completion, even when the same provider returns (A -> B -> A).
+  const [provider, setProvider] = React.useState({ fetchFn, generation: 0 });
+  let generation = provider.generation;
+  if (provider.fetchFn !== fetchFn) {
+    generation += 1;
+    setProvider({ fetchFn, generation });
+  }
   if (!id || playlistEventOverviewPath(id) === null) return <NotFoundView />;
-  return <PlaylistForEvent key={id} eventId={id} fetchFn={fetchFn} />;
+  return <PlaylistForEvent key={JSON.stringify([id, generation])} eventId={id} fetchFn={fetchFn} />;
 }
