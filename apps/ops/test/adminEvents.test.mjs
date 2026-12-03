@@ -2140,3 +2140,76 @@ test("MIG-0721 U02c: impossible revision/count/admin receipts retire form and re
     });
   }
 });
+
+test("MIG-0721 U03a: new-event owner and template picker receipt match the actual producer", async () => {
+  const template = id => ({...templates.templates[0],id});
+  const owners=["admin-account","opaque/日本語","a b",""," "," admin-account","admin-account\n","\u00a0admin-account"];
+  const validOwner=owner=>owner.length>0&&owner.trim()===owner;
+  for(const userId of owners) for(const guardOk of [true,false]) {
+    for(const [rows,addressable] of [
+      [[],true],[[template("t1")],true],
+      [Array.from({length:100},(_,i)=>template("t"+i)),true],
+      [Array.from({length:101},(_,i)=>template("t"+i)),false],
+      [[template("t1"),template("t1")],false],
+      [[template(""),template("t1")],false],
+      [[template(" t1"),template("t1")],false],
+      [[template("t1 "),template("t1")],false],
+      [[template("\uD800")],false],
+      [[template("日本語/ ?#%"),template("."),template(".."),template("T1"),template("t1")],true],
+    ]) {
+      let calls=0;
+      const receipt={...eventNew,userId,guardOk,templates:rows};
+      const result=await readAdminEventNew("t1",async(path,init)=>{
+        calls++;
+        assert.equal(path,"/api/admin-read/events/new?template=t1");
+        assert.equal(init.method,"GET");
+        assert.equal(init.redirect,"error");
+        return json(200,receipt);
+      });
+      const expected=validOwner(userId)&&addressable&&(guardOk||rows.length===0);
+      assert.equal(result.status,expected?"ok":"unavailable");
+      assert.equal(calls,1);
+      if(expected){
+        assert.equal(result.data.formProps.draftAuthUserId,userId);
+        assert.deepEqual(result.data.templates,rows);
+        assert.equal(result.data.formProps.initial.explanation,"Template information");
+      } else assert.equal("data" in result,false);
+    }
+  }
+});
+
+test("MIG-0721 U03b: invalid new-event owner or picker never mounts an initial draft and fresh read recovers", async () => {
+  const template=id=>({...templates.templates[0],id});
+  for(const patch of [
+    {userId:""},{userId:" admin-account "},
+    {guardOk:false,templates:[template("t1")]},
+    {templates:[template("t1"),template("t1")]},
+    {templates:[template("\uD800")]},
+    {templates:Array.from({length:101},(_,i)=>template("t"+i))},
+  ]){
+    const calls=[],writes=[];
+    const fetchFn=async(path,init)=>{
+      calls.push({path,init});
+      return json(200,calls.length===1?{...eventNew,...patch,templateName:"INVALID_NEW_EVENT"}:eventNew);
+    };
+    await withEventNew({...eventNewPorts,fetchFn,
+      createEvent:async fd=>{writes.push(fd);return {ok:false}},
+      updateEvent:async fd=>{writes.push(fd);return {ok:false}},
+    },async({container,dom,commits,assigned})=>{
+      assert.equal(container.querySelector("form"),null);
+      assert.doesNotMatch(container.textContent,/INVALID_NEW_EVENT/);
+      assert.ok(commits.every(frame=>!frame.hasForm));
+      assert.equal(dom.window.localStorage.getItem(eventDraftKey("admin-account")),null);
+      assert.equal(calls.length,1);
+      const retry=Array.from(container.querySelectorAll("button")).find(button=>button.textContent==="イベント作成情報を再取得");
+      assert.ok(retry);
+      await React.act(async()=>retry.click());
+      assert.equal(calls.length,2);
+      assert.ok(container.querySelector("form"));
+      assert.equal(container.querySelector('[name="explanation"]').value,"Template information");
+      assert.ok(calls.every(call=>call.path==="/api/admin-read/events/new?template=t1"&&call.init.method==="GET"&&call.init.redirect==="error"));
+      assert.deepEqual(writes,[]);
+      assert.deepEqual(assigned,[]);
+    });
+  }
+});

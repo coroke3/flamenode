@@ -54,6 +54,24 @@ export function readAdminEventTemplates(
   return readAdmin<AdminEventTemplatesResponse>("events/templates", AdminEventTemplatesResponseSchema, fetchFn, signal);
 }
 
+// The authenticated owner is opaque; EventForm's draft key trims it.
+// Reject aliases rather than opening another account's draft namespace.
+// Hono's new-event template list is at most 100 unique stored IDs and
+// empty when its list guard denies access. Each displayed link must
+// address exactly that ID under CURRENT's trimmed query selection.
+function validNewEventReceipt(data: AdminEventNewResponse): boolean {
+  if (!data.userId || data.userId !== data.userId.trim() ||
+      data.templates.length > 100 || (!data.guardOk && data.templates.length > 0)) return false;
+  const seen = new Set<string>();
+  for (const template of data.templates) {
+    const id = template.id;
+    if (!id || id !== id.trim() || seen.has(id)) return false;
+    try { encodeURIComponent(id); } catch { return false; }
+    seen.add(id);
+  }
+  return true;
+}
+
 /** MIG-0721 U03a: existing admin new-event read with CURRENT template defaults. */
 export async function readAdminEventNew(
   template: string | null = null,
@@ -88,7 +106,7 @@ export async function readAdminEventNew(
   const data = response.data;
   // Hono echoes the normalized requested ID even for a missing template or
   // a guard-denied template list. A different ID cannot seed this form/draft.
-  if (data.templateId !== expectedTemplateId) return { status: "unavailable" };
+  if (data.templateId !== expectedTemplateId || !validNewEventReceipt(data)) return { status: "unavailable" };
   // CURRENT gates the list, not the separately selected template, on guardOk.
   const snapshot = data.templateId && data.templateSettingsJson !== null
     ? parseEventTemplateSnapshot(data.templateSettingsJson) : null;
