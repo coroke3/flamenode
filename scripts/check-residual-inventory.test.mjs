@@ -1030,3 +1030,41 @@ test("T83: source-derived legacy service dependencies cannot be resolved by ledg
   assert.deepEqual(retargetedResult.legacyServiceDependencies,[]);
   assert.equal(retargetedResult.unknown.filter(match).length,0);
 });
+
+test("T84: Worker runtime compatibility options cannot silently drift",()=>{
+  const all=[["wrangler.toml",web],[sitePath,site],[apiPath,api],[appPath,app],
+    [opsPath,ops],[fastPath,fast],[contentPath,content],[syncPath,sync]];
+  const dateLine=/^compatibility_date\s*=.*$/m;
+  const flagsLine=/^compatibility_flags\s*=.*$/m;
+  for(const [path,source] of all) {
+    const baseline=extractConfigRows(source,path);
+    const expectedFlags=path.startsWith("workers/")
+      ? ["nodejs_compat"] : ["nodejs_compat","global_fetch_strictly_public"];
+    assert.ok(dateLine.test(source),path);
+    assert.ok(flagsLine.test(source),path);
+    for(const replacement of ["", "# compatibility_date removed",
+      'compatibility_date = "2026-07-20"', 'compatibility_date = "2026-07-22"',
+      'compatibility_date = "2026-99-99"', "compatibility_date = true"]) {
+      const mutated=source.replace(dateLine,replacement);
+      assert.notEqual(mutated,source,path);
+      assert.throws(()=>extractConfigRows(mutated,path),/unexpected compatibility_date/,path);
+    }
+    const flagMutations=new Set(["", "# compatibility_flags removed",
+      'compatibility_flags = "nodejs_compat"', "compatibility_flags = []",
+      "compatibility_flags = "+JSON.stringify([...expectedFlags,"audit_unknown_flag"]),
+      "compatibility_flags = "+JSON.stringify([...expectedFlags,expectedFlags[0]]),
+      ...expectedFlags.map(flag=>"compatibility_flags = "+JSON.stringify(expectedFlags.filter(x=>x!==flag)))]);
+    flagMutations.add(expectedFlags.length===2
+      ? 'compatibility_flags = ["nodejs_compat","nodejs_compat"]'
+      : 'compatibility_flags = ["audit_unknown_flag"]');
+    for(const replacement of flagMutations) {
+      const mutated=source.replace(flagsLine,replacement);
+      assert.notEqual(mutated,source,path);
+      assert.throws(()=>extractConfigRows(mutated,path),/unexpected compatibility_flags/,path);
+    }
+    const equivalent=source.replace(flagsLine,
+      "compatibility_flags = "+JSON.stringify([...expectedFlags].reverse())+" # same flags")
+      .replace(dateLine,'compatibility_date = "2026-07-21" # same date');
+    assert.deepEqual(extractConfigRows(equivalent,path),baseline,path);
+  }
+});

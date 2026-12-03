@@ -282,6 +282,17 @@ export function extractConfigRows(source,config) {
     const req=k=>required(d,k,where);
     const add=(kind,key,value)=>rows.push(record(config,kind,key,value));
     if(section==="") {
+      // Runtime compatibility options are not resource rows. A matching
+      // inventory must not waive a runtime upgrade or silently remove Node
+      // compatibility / public-fetch restrictions.
+      const expectedFlags=APP_CONFIGS.has(config)||config==="wrangler.toml"
+        ? ["nodejs_compat","global_fetch_strictly_public"] : ["nodejs_compat"];
+      if(d.compatibility_date!=="2026-07-21")
+        throw Error(where+": unexpected compatibility_date (review required)");
+      if(!Array.isArray(d.compatibility_flags)||
+          d.compatibility_flags.length!==expectedFlags.length||
+          !expectedFlags.every(flag=>d.compatibility_flags.includes(flag)))
+        throw Error(where+": unexpected compatibility_flags (review required)");
       // `workers_dev` controls Worker preview-host exposure. Even though it
       // is not one of the 51 inventory records, silently changing its presence
       // or value during migration must require explicit route review.
