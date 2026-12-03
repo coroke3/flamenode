@@ -7,6 +7,7 @@ import { MemoryRouter } from "react-router-dom";
 import { groupDisplaySlots, partLabels } from "../.test-dist/apps/ops/src/routes/manage/slotParts.js";
 import { SlotList, slotStatusLabel, slotTimeLabel, slotVideoHref, validateSlotListOperation } from "../.test-dist/apps/ops/src/routes/manage/SlotList.js";
 import { EventSlots, EventSlotsView, bindSlotWriteIntents } from "../.test-dist/apps/ops/src/routes/manage/EventSlots.js";
+import { createManageSlotListActionPort } from "../.test-dist/apps/ops/src/api/manageSlotListWrites.js";
 
 const slot = (id, opts = {}) => ({
   id, event_id: "ev id", slot_label: null, start_time: null, sort_order: 0,
@@ -1663,5 +1664,73 @@ test("MIG-0722 U03a: submitted row intent requires literal true at both view and
     assert.equal(ordinary.ok,true);
     const html=render(React.createElement(EventSlotsView,{eventId:"ev id",status:"all",data:data(),writeActions:actions}));
     assert.equal(/強制解放|作品のみ解放/.test(html),capability===true);
+  }
+});
+
+test("MIG-0722 U03c: real row transport settles through the authorized readback lifecycle", async () => {
+  // Test-only whole-operation sentinels satisfy the existing all-or-nothing
+  // view contract. They are never invoked; no generate/clear implementation
+  // or protected route is implied by this staged integration test.
+  for(const [writeStatus,readStatus] of [[200,200],[409,200],[503,200],[403,403],[503,503]]){
+    await withSlotDom(async(dom,root)=>{
+      const initial=data();
+      const canonical={...initial,event:{...initial.event,id:"ev1"},
+        slots:initial.slots.map(row=>({...row,event_id:"ev1"}))};
+      const fresh={...canonical,slots:canonical.slots.map(row=>row.id==="s2"?
+        {...row,display_name:"Fresh holder"}:row)};
+      const json=body=>new Response(JSON.stringify(body),{status:200,headers:{"content-type":"application/json"}});
+      const requests=[];
+      let finishRead;
+      const fetchFn=async(path,init)=>{
+        requests.push([init.method,path]);
+        if(init.method==="GET"){
+          if(requests.length===1) return json(canonical);
+          return new Promise(resolve=>{finishRead=resolve});
+        }
+        assert.equal(init.method,"DELETE");
+        assert.equal(path,"/api/manage/events/ev1/slots/s1");
+        assert.equal(init.redirect,"error");
+        return new Response(JSON.stringify(writeStatus===200?
+          {ok:true,message:"CANONICAL_SUCCESS",created:1,pendingPublicReflection:true}:
+          {message:"PRIVATE_PROVIDER"}),{status:writeStatus,headers:{"content-type":"application/json"}});
+      };
+      const port=createManageSlotListActionPort(fetchFn,"ev1",true);
+      const writeActions={...port,onGenerate:async()=>assert.fail("unimplemented generate"),
+        onClearAvailable:async()=>assert.fail("unimplemented clear")};
+      const body=()=>dom.window.document.body.textContent;
+      const button=text=>[...dom.window.document.querySelectorAll("button")].find(b=>b.textContent.trim()===text);
+      const waitFor=async predicate=>{
+        for(let i=0;i<10&&!predicate();i++)await React.act(async()=>{await new Promise(resolve=>setImmediate(resolve))});
+        assert.ok(predicate(),body());
+      };
+      await React.act(async()=>root.render(React.createElement(MemoryRouter,null,
+        React.createElement(EventSlots,{eventId:"ev1",fetchFn,writeActions}))));
+      await waitFor(()=>body().includes("User <name>"));
+      await React.act(async()=>button("削除").click());
+      assert.equal(requests.length,1);
+      await React.act(async()=>button("実行する").click());
+      await waitFor(()=>requests.length===3&&typeof finishRead==="function");
+      assert.deepEqual(requests,[["GET","/api/manage/events/ev1/slots?status=all&offset=0"],
+        ["DELETE","/api/manage/events/ev1/slots/s1"],
+        ["GET","/api/manage/events/ev1/slots?status=all&offset=0"]]);
+      assert.match(body(),/枠を読み込み中/);
+      assert.doesNotMatch(body(),/User <name>|CANONICAL_SUCCESS|PRIVATE_PROVIDER|結果を確認できませんでした/);
+      assert.equal(dom.window.document.querySelector("form,table"),null);
+      await React.act(async()=>finishRead(readStatus===200?json(fresh):new Response(null,{status:readStatus})));
+      await waitFor(()=>!body().includes("枠を読み込み中"));
+      assert.doesNotMatch(body(),/User <name>|PRIVATE_PROVIDER/);
+      if(readStatus===200){
+        assert.match(body(),/Fresh holder/);
+        if(writeStatus===200)assert.match(body(),/CANONICAL_SUCCESS.*公開画面への反映は処理中/);
+        else{
+          assert.doesNotMatch(body(),/CANONICAL_SUCCESS|公開画面への反映は処理中/);
+          assert.match(body(),writeStatus===409?/状態が変わりました/:/結果を確認できませんでした/);
+        }
+      }else{
+        assert.equal(dom.window.document.querySelector("form,table"),null);
+        assert.doesNotMatch(body(),/CANONICAL_SUCCESS|Fresh holder|結果を確認できませんでした/);
+      }
+      assert.equal(requests.length,3,"no implicit write replay or extra GET");
+    });
   }
 });

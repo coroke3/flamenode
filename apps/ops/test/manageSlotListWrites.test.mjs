@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createManageSlotListWriteApi } from "../.test-dist/apps/ops/src/api/manageSlotListWrites.js";
+import { createManageSlotListWriteApi, createManageSlotListActionPort } from "../.test-dist/apps/ops/src/api/manageSlotListWrites.js";
 
 const root = "/api/manage/events/ev1/slots";
 const fixtures = [
@@ -110,4 +110,71 @@ test("MIG-0722 U03b: event-scoped single flight and no replay on ambiguous settl
   const thrown=createManageSlotListWriteApi(async()=>{calls++;throw Error("PRIVATE_PROVIDER")},"ev1");
   assert.deepEqual(await thrown.execute({kind:"delete",slotId:"slot1"}),{status:"unverified"});
   assert.equal(calls,4);
+});
+
+test("MIG-0722 U03c: row action port maps real transport outcomes without replay or fabricated success", async () => {
+  for (const [operation,method,suffix,body,count] of fixtures) {
+    for (const [status, expected] of [
+      [200,null],[400,/入力/],[413,/入力/],[401,/ログイン/],[403,/権限/],
+      [404,/見つかりません/],[409,/状態が変わりました/],[501,/利用できません/],
+      [503,/結果を確認できませんでした/],[202,/結果を確認できませんでした/],
+    ]) {
+      let writes=0;
+      const port=createManageSlotListActionPort(async(path,init)=>{
+        writes++;
+        assert.equal(path,root+suffix);
+        assert.equal(init.method,method);
+        assert.equal(init.redirect,"error");
+        assert.deepEqual(init.body===undefined?undefined:JSON.parse(init.body),body);
+        return response(status===200?success(count):{message:"PRIVATE_PROVIDER"},status);
+      },"ev1",true);
+      assert.equal(port.canManageSubmittedSlots,true);
+      const result=await port.onAction(operation);
+      if(expected===null) assert.deepEqual(result,success(count));
+      else {
+        assert.equal(result.ok,false);
+        assert.match(result.message,expected);
+        assert.doesNotMatch(result.message,/PRIVATE_PROVIDER/);
+        assert.deepEqual(Object.keys(result).sort(),["message","ok"]);
+      }
+      assert.equal(writes,1);
+    }
+  }
+  let writes=0;
+  const operation={kind:"delete",slotId:"slot1"};
+  const unknown=[
+    async()=>{throw new Error("PRIVATE_PROVIDER")},
+    async()=>response({ok:true,message:"WRONG_COUNT",created:2}),
+    async()=>new Response("{",{status:200}),
+    async()=>response({ok:true,message:"NO_COUNT"}),
+  ];
+  for(const respond of unknown){
+    const port=createManageSlotListActionPort(async()=>{writes++;return respond()},"ev1");
+    const result=await port.onAction(operation);
+    assert.equal(result.ok,false);
+    assert.match(result.message,/結果を確認できませんでした/);
+    assert.doesNotMatch(result.message,/PRIVATE_PROVIDER|WRONG_COUNT|NO_COUNT/);
+  }
+  assert.equal(writes,unknown.length);
+  for(const capability of [undefined,false,null,1,"true",true]){
+    const before=writes;
+    const port=createManageSlotListActionPort(async()=>{writes++;return response(success())},"ev1",capability);
+    assert.equal(port.canManageSubmittedSlots,capability===true);
+    const result=await port.onAction({kind:"force-release-submitted",slotId:"slot1"});
+    assert.equal(result.ok,capability===true);
+    assert.equal(writes,before+(capability===true?1:0));
+  }
+  let finish;
+  const pending=new Promise(resolve=>{finish=resolve});
+  const first=createManageSlotListActionPort(async()=>{writes++;return pending},"ev1");
+  const second=createManageSlotListActionPort(async()=>{writes++;return response(success(1))},"ev1");
+  const before=writes;
+  const running=first.onAction(operation);
+  const busy=await second.onAction(operation);
+  assert.equal(busy.ok,false);
+  assert.match(busy.message,/処理中/);
+  assert.equal(writes,before+1);
+  finish(response(success(1)));
+  assert.deepEqual(await running,success(1));
+  assert.equal(writes,before+1);
 });

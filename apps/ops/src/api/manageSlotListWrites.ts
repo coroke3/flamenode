@@ -5,7 +5,7 @@
 // this module or emulate whole-operation success with one chunk.
 import type { OpsFetch } from "./read.js";
 import { planSlotListAction } from "./slotWriteIntent.js";
-import type { SlotListOperation } from "../routes/manage/SlotList.js";
+import type { SlotListOperation, SlotListActionResult } from "../routes/manage/SlotList.js";
 
 export type ManageSlotListWriteResult =
   | { status: "ok"; data: { ok: true; message: string; created?: number; pendingPublicReflection?: boolean } }
@@ -118,6 +118,45 @@ export function createManageSlotListWriteApi(fetchFn: OpsFetch, eventId: string,
       } finally {
         activeEvents.delete(eventId);
       }
+    },
+  };
+}
+
+// Bridge the actual seven-operation transport into SlotList's resolved
+// action contract. In EventSlots, every resolved list outcome (including
+// an unverified write) retires the rows and performs one authorized read.
+// Do not throw an ambiguous transport receipt into CURRENT's no-refresh
+// catch path, claim success, expose provider errors, or replay the write.
+function slotListActionResult(result: ManageSlotListWriteResult): SlotListActionResult {
+  if (result.status === "ok") return result.data;
+  switch (result.status) {
+    case "invalid": return { ok: false, message: "枠操作の入力を確認してください。" };
+    case "busy": return { ok: false, message: "別の枠操作が処理中です。完了後に枠の状態を確認してください。" };
+    case "anonymous": return { ok: false, message: "ログインが必要です。" };
+    case "forbidden": return { ok: false, message: "枠を管理する権限がありません。" };
+    case "notFound": return { ok: false, message: "イベントまたは対象の枠が見つかりません。" };
+    case "conflict": return { ok: false, message: "枠の状態が変わりました。再取得した枠を確認してください。" };
+    case "unsupported": return { ok: false, message: "この枠操作はまだ利用できません。" };
+    case "unverified":
+    default: return { ok: false, message: "枠操作の結果を確認できませんでした。再取得した枠の状態を確認してから操作してください。" };
+  }
+}
+
+/** Only the row-operation portion of the future authorized host's ports.
+ * EventSlots still requires real whole-operation generate/clear providers;
+ * this must not be mounted alone or used as proof of account authority.
+ * The host owns receipt retirement and the post-action GET, not this adapter.
+ */
+export function createManageSlotListActionPort(fetchFn: OpsFetch, eventId: string, allowSubmitted = false): {
+  onAction: (operation: SlotListOperation) => Promise<SlotListActionResult>;
+  canManageSubmittedSlots: boolean;
+} {
+  const canManageSubmittedSlots = allowSubmitted === true;
+  const api = createManageSlotListWriteApi(fetchFn, eventId, canManageSubmittedSlots);
+  return {
+    canManageSubmittedSlots,
+    async onAction(operation) {
+      return slotListActionResult(await api.execute(operation));
     },
   };
 }
