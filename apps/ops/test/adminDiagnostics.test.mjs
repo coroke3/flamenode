@@ -715,7 +715,11 @@ function workerMonitoringFixture() {
       id, label, detailHref, capacityPerDay, level: i === 0 ? "warn" : "ok",
       backlog: i === 0 ? 4 : 0, estimatedDrainMinutes: i === 0 ? 70 : 0, note: "stale",
     })),
-    queueWakeFailures: { notification_available: { at: 1_700_000_000, reason: "wake_failed" }, static_rebuild_available: null },
+    queueWakeFailures: {
+      notification_available: { at: 1_700_000_000, reason: "wake_failed" },
+      static_rebuild_available: null, youtube_sync_pending: null,
+      youtube_playlist_sync: { at: 1_700_000_001, reason: "playlist_wake_failed" },
+    },
   };
 }
 
@@ -728,6 +732,8 @@ test("U02b Worker dashboard shows CURRENT cron, queue, pipelines, artifacts and 
   assert.match(html, /停止・失敗・処理能力超過の可能性があります。該当項目を確認してください。/);
   assert.match(html, /Queue wake 最終失敗/);
   assert.match(html, /wake_failed/);
+  assert.match(html, /YouTube再生リスト同期/);
+  assert.match(html, /playlist_wake_failed/);
   assert.match(html, /Cron実行状態/);
   assert.match(html, /キュー状態/);
   assert.match(html, /処理能力と滞留/);
@@ -855,6 +861,8 @@ test("MIG-0736 Worker monitoring requires complete identities and a consistent a
     { ...clean, artifacts: [{ targetType: "event_detail", generatedAt: null }] },
     { ...clean, artifacts: [{ targetType: "TOP", generatedAt: null }] },
     { ...clean, artifacts: [...allArtifacts, allArtifacts[0]] },
+    { ...clean, queueWakeFailures: { notification_available: null, static_rebuild_available: null, youtube_sync_pending: null } },
+    { ...clean, queueWakeFailures: { ...clean.queueWakeFailures, unexpected_wake_kind: null } },
     { ...clean, jobs: [] },
     { ...clean, pipelines: [] },
     ...clean.jobs.map((_, i) => ({ ...clean, jobs: clean.jobs.filter((_, j) => i !== j) })),
@@ -889,6 +897,8 @@ test("MIG-0736 Worker monitoring requires complete identities and a consistent a
     { ...clean, jobs: [...clean.jobs].reverse(), pipelines: [...clean.pipelines].reverse(), artifacts: [] },
     { ...clean, artifacts: [...allArtifacts].reverse() },
     { ...clean, artifacts: [allArtifacts[1], allArtifacts[4]] },
+    { ...clean, queueWakeFailures: null },
+    { ...clean, queueWakeFailures: { notification_available: null, static_rebuild_available: null, youtube_sync_pending: null, youtube_playlist_sync: null } },
     { ...clean, jobs: changeJob(0, { level: "running" }) },
     { ...clean, jobs: changeJob(0, { level: "unknown" }), overallLevel: "warn", overallMessage: "即時停止ではありませんが、遅延または未確認の項目があります。" },
     { ...clean, jobs: changeJob(0, { level: "warn" }), overallLevel: "warn", overallMessage: "即時停止ではありませんが、遅延または未確認の項目があります。" },

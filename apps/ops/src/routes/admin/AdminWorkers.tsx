@@ -121,10 +121,19 @@ function statusStyle(level: Exclude<MonitorLevel, "running">): React.CSSProperti
 const MONITOR_ARTIFACT_TYPES = new Set([
   "top", "list_recent", "list_popular", "events_index", "search_index",
 ]);
+const MONITOR_QUEUE_WAKE_KINDS = new Set([
+  "notification_available", "static_rebuild_available", "youtube_sync_pending", "youtube_playlist_sync",
+]);
 
 function hasCompleteMonitoringSnapshot(snapshot: Snapshot): boolean {
   const { jobs, pipelines, artifacts } = snapshot;
   if (artifacts.length > MONITOR_ARTIFACT_TYPES.size) return false;
+  const wakeFailures = snapshot.queueWakeFailures;
+  if (wakeFailures !== null) {
+    const kinds = Object.keys(wakeFailures);
+    if (kinds.length !== MONITOR_QUEUE_WAKE_KINDS.size ||
+        kinds.some(kind => !MONITOR_QUEUE_WAKE_KINDS.has(kind))) return false;
+  }
   const artifactTypes = new Set(artifacts.map(artifact => artifact.targetType));
   if (artifactTypes.size !== artifacts.length ||
       [...artifactTypes].some(type => !MONITOR_ARTIFACT_TYPES.has(type))) {
@@ -200,6 +209,7 @@ function queueWakeKindLabel(kind: string): string {
   if (kind === "notification_available") return "通知";
   if (kind === "static_rebuild_available") return "静的JSON";
   if (kind === "youtube_sync_pending") return "YouTube同期";
+  if (kind === "youtube_playlist_sync") return "YouTube再生リスト同期";
   return kind;
 }
 
