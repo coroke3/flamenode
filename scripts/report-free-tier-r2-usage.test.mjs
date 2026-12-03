@@ -98,7 +98,7 @@ test("storage aggregates bucket/day lower bounds and does not claim storage-clas
   assert.equal(storageReport.lowerBoundGbMonth, Number((6_520_000_000 / 30 / 1_000_000_000).toFixed(6)));
   assert.equal(storageReport.comparisonStatus, "NOT_VERIFIED");
   assert.equal(storageReport.billingPeriodDays, 30);
-  assert.match(storageReport.reason, /storage-class attribution is not verified/);
+  assert.match(storageReport.reason, /Storage-class attribution is not verified/);
 });
 
 test("storage computes the account-wide daily peak from same-datetime bucket totals", () => {
