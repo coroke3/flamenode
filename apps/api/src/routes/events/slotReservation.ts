@@ -364,7 +364,8 @@ async function readSlotJsonBody(
   }
 
   const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
+  // Keep only the bounded byte payload, not an unbounded list of provider chunks.
+  let bytes = new Uint8Array(0);
   let total = 0;
   let complete = false;
   try {
@@ -374,9 +375,21 @@ async function readSlotJsonBody(
         complete = true;
         break;
       }
-      total += value.byteLength;
-      if (total > MAX_ADMIN_JSON_BODY_BYTES) return { kind: "too_large" };
-      chunks.push(value);
+      const chunkLength = value.byteLength;
+      if (chunkLength === 0) continue;
+      const nextTotal = total + chunkLength;
+      if (nextTotal > MAX_ADMIN_JSON_BODY_BYTES) return { kind: "too_large" };
+      if (nextTotal > bytes.byteLength) {
+        const nextCapacity = Math.min(
+          MAX_ADMIN_JSON_BODY_BYTES,
+          Math.max(nextTotal, bytes.byteLength === 0 ? 1024 : bytes.byteLength * 2),
+        );
+        const nextBytes = new Uint8Array(nextCapacity);
+        nextBytes.set(bytes.subarray(0, total));
+        bytes = nextBytes;
+      }
+      bytes.set(value, total);
+      total = nextTotal;
     }
   } finally {
     // A tee/provider cancellation may remain pending. Settle the first
@@ -390,14 +403,8 @@ async function readSlotJsonBody(
     return optional ? { kind: "ok", value: {} } : { kind: "invalid" };
   }
 
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
   try {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(0, total)));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? { kind: "ok", value: parsed as Record<string, unknown> }
       : { kind: "invalid" };

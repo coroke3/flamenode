@@ -3663,6 +3663,128 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0657 SA-066: bounded body assembly preserves fragmented writes and empty-body semantics", async () => {
+    const w = world();
+    const sessionToken = "slot-fragmented-body";
+    insert(w.sqlite, "session", {
+      sessionToken, userId: "u_owner",
+      expires: NOW_SEC * 1000 + 60000,
+    });
+    const thaw = freeze();
+    const encoder = new TextEncoder();
+    const fragmentedBody = (value) => {
+      const bytes = encoder.encode(JSON.stringify(value));
+      const chunks = [];
+      for (let offset = 0; offset < bytes.byteLength; offset += 1) {
+        chunks.push(new Uint8Array(0), bytes.subarray(offset, offset + 1));
+      }
+      chunks.push(new Uint8Array(0));
+      let index = 0;
+      return new ReadableStream({
+        pull(controller) {
+          if (index >= chunks.length) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(chunks[index++]);
+        },
+      }, { highWaterMark: 0 });
+    };
+    const emptyBody = () => {
+      let remaining = 32;
+      return new ReadableStream({
+        pull(controller) {
+          if (remaining-- > 0) controller.enqueue(new Uint8Array(0));
+          else controller.close();
+        },
+      }, { highWaterMark: 0 });
+    };
+    const send = async (path, value, mode = "fragmented") => {
+      const body = mode === "empty"
+        ? emptyBody()
+        : mode === "plain"
+          ? JSON.stringify(value)
+          : fragmentedBody(value);
+      const request = new Request(SITE + path, {
+        method: "POST",
+        duplex: "half",
+        body,
+        headers: {
+          Origin: SITE,
+          cookie: "__Secure-authjs.session-token=" + sessionToken,
+          "content-type": "application/json",
+        },
+      });
+      const readsBefore = w.d1.stats.reads;
+      const batchesBefore = w.d1.stats.batches;
+      const response = await app.request(request, undefined, {
+        DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE,
+      });
+      const result = await response.json();
+      assert.equal(response.status, 200, path);
+      assert.equal(response.headers.get("cache-control"), "private, no-store", path);
+      assert.equal(result.ok, true, path);
+      assert.equal(request.body.locked, false, path + " reader lock released");
+      assert.ok(w.d1.stats.reads - readsBefore <= 3, path + " stays within the D1 pre-read budget");
+      assert.ok(w.d1.stats.batches - batchesBefore <= 1, path + " uses at most one atomic batch");
+      return result;
+    };
+    try {
+      // Reserve, extend and merge JSON is deliberately split into one-byte
+      // UTF-8 fragments with empty provider chunks between every byte.
+      await send("/api/events/ev1/slots/s02/reserve", {
+        display_name: "雪🛰", consecutive_count: 2,
+      });
+      assert.equal(
+        w.sqlite.prepare("SELECT display_name FROM slots WHERE id = 's02'").get().display_name,
+        "雪🛰",
+      );
+      await send("/api/events/ev1/slots/s02/extend", { direction: "forward" });
+      await send("/api/events/ev1/slots/s02/extend", { direction: "backward" }, "plain");
+      // Release is the optional-body operation; a zero-byte stream remains {}.
+      await send("/api/events/ev1/slots/s02/release", null, "empty");
+      await send("/api/events/ev1/slot-groups/merge", {
+        gap_slot_id: "s02", display_name: "統合🛰",
+      });
+      const rows = w.sqlite.prepare(
+        "SELECT id, status FROM slots WHERE id IN ('s01', 's02', 's03', 's04') ORDER BY id",
+      ).all();
+      assert.deepEqual(rows, [
+        { id: "s01", status: "reserved" },
+        { id: "s02", status: "available" },
+        { id: "s03", status: "reserved" },
+        { id: "s04", status: "reserved" },
+      ]);
+
+      // Required-body empty streams remain invalid and never reach a mutation batch.
+      const before = state(w);
+      const readsBefore = w.d1.stats.reads;
+      const batchesBefore = w.d1.stats.batches;
+      const emptyRequest = new Request(SITE + "/api/events/ev1/slots/s05/reserve", {
+        method: "POST",
+        duplex: "half",
+        body: emptyBody(),
+        headers: {
+          Origin: SITE,
+          cookie: "__Secure-authjs.session-token=" + sessionToken,
+          "content-type": "application/json",
+        },
+      });
+      const emptyResponse = await app.request(emptyRequest, undefined, {
+        DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE,
+      });
+      assert.equal(emptyResponse.status, 400);
+      assert.deepEqual(await emptyResponse.json(), { ok: false, message: "入力エラー" });
+      assert.equal(emptyRequest.body.locked, false);
+      assert.equal(w.d1.stats.reads - readsBefore, 2);
+      assert.equal(w.d1.stats.batches - batchesBefore, 0);
+      assert.deepEqual(state(w), before);
+    } finally {
+      thaw();
+      w.sqlite.close();
+    }
+  });
+
   test("MIG-0657 SA-066: all four slot writes settle oversized bodies before stream cleanup", async () => {
     const operations = [
       ["reserve", "/api/events/ev1/slots/s20/reserve"],
