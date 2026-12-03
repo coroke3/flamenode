@@ -137,9 +137,9 @@ function ScopedVideoStatusForm({
       setError("voided解除には open な moderation case_id が必要です。");
       return;
     }
-    const releaseLease = acquireReviewMutationLease(mutationLeaseKey);
-    if (!releaseLease) return;
     inFlight.current = true;
+    const releaseLease = acquireReviewMutationLease(mutationLeaseKey);
+    if (!releaseLease) { inFlight.current = false; return; }
     setSubmitting(true);
     setError(null);
     setSuccess(false);

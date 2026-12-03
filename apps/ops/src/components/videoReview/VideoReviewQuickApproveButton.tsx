@@ -48,9 +48,9 @@ function ScopedQuickApproveButton({
   const onApprove = () => {
     const scope = scopeRef.current;
     if (!scope || inFlight.current) return;
-    const releaseLease = acquireReviewMutationLease(mutationLeaseKey);
-    if (!releaseLease) return;
     inFlight.current = true;
+    const releaseLease = acquireReviewMutationLease(mutationLeaseKey);
+    if (!releaseLease) { inFlight.current = false; return; }
     setSubmitting(true);
     setError(null);
     setPendingPublicReflection(false);

@@ -56,9 +56,9 @@ function ScopedVideoApproveActions({
   const run = (mode: "approve" | "next") => {
     const scope = scopeRef.current;
     if (!scope || inFlight.current) return;
-    const releaseLease = acquireReviewMutationLease(mutationLeaseKey);
-    if (!releaseLease) return;
     inFlight.current = true;
+    const releaseLease = acquireReviewMutationLease(mutationLeaseKey);
+    if (!releaseLease) { inFlight.current = false; return; }
     setPendingMode(mode);
     setError(null);
     setSuccess(false);
