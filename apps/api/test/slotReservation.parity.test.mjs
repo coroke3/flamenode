@@ -3802,6 +3802,11 @@ if (runUnderRootTsx(import.meta.url)) {
       await send("/api/events/ev1/slots/s02/extend", { direction: "backward" }, "plain");
       // Release is the optional-body operation; a zero-byte stream remains {}.
       await send("/api/events/ev1/slots/s02/release", null, "empty");
+      assert.equal(
+        w.sqlite.prepare("SELECT status FROM slots WHERE id = 's02'").get().status,
+        "available",
+        "empty optional body releases the selected gap slot",
+      );
       await send("/api/events/ev1/slot-groups/merge", {
         gap_slot_id: "s02", display_name: "統合🛰",
       });
@@ -3810,7 +3815,7 @@ if (runUnderRootTsx(import.meta.url)) {
       ).all();
       assert.deepEqual(rows.map(({ id, status }) => ({ id, status })), [
         { id: "s01", status: "reserved" },
-        { id: "s02", status: "available" },
+        { id: "s02", status: "reserved" },
         { id: "s03", status: "reserved" },
         { id: "s04", status: "reserved" },
       ]);
