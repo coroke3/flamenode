@@ -28,7 +28,7 @@ import type { EnqueueStaticRebuildInput } from "@flamenode/server-core/staticReb
 import type { AppEnv } from "../../../env.ts";
 import { auditPreloaded } from "../body.ts";
 import { getSpreadsheetDb } from "./catalog.ts";
-import { assertSpreadsheetImportColumns, prepareSpreadsheetImportRows } from "./importPrepCore.ts";
+import { assertSpreadsheetImportColumns, collectSpreadsheetImportColumns, prepareSpreadsheetImportRows } from "./importPrepCore.ts";
 import {
   buildSpreadsheetImportPreviewBinding,
   issueSpreadsheetImportPreviewToken,
@@ -348,13 +348,11 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     if (ctx.def.mode !== "editable") {
       return c.json({ error: "table_readonly" }, 400, PRIVATE_HEADERS);
     }
-    const importedColumns = new Set(
-      mappedColumns.length > 0 ? mappedColumns : rows.flatMap((row) => Object.keys(row)),
+    const importedColumns = collectSpreadsheetImportColumns(rows, mappedColumns);
+    const knownColumns = new Set(ctx.columns.map(column => column.name));
+    const readonlyColumns = [...importedColumns].filter((column) =>
+      knownColumns.has(column) && !isSpreadsheetColumnEditable(ctx.def, column),
     );
-    const readonlyColumns = [...importedColumns].filter((column) => {
-      const meta = ctx.columns.find((item) => item.name === column);
-      return meta && !isSpreadsheetColumnEditable(ctx.def, column);
-    });
     assertSpreadsheetImportColumns({
       mappedColumns: mappedColumns.length > 0 ? mappedColumns : [...importedColumns],
       invalidColumns,

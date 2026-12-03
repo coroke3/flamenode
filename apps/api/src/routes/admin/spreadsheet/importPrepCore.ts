@@ -104,6 +104,21 @@ export class SpreadsheetImportColumnError extends Error {
   }
 }
 
+/** Keep first-seen column order without retaining every row's flattened keys. */
+export function collectSpreadsheetImportColumns(
+  rows: readonly Record<string, string | null>[],
+  mappedColumns: readonly string[],
+): Set<string> {
+  if (mappedColumns.length > 0) return new Set(mappedColumns);
+  const columns = new Set<string>();
+  // Match Array#flatMap's treatment of sparse row arrays, and keep
+  // Object.keys' own enumerable property ordering for JSON records.
+  rows.forEach(row => {
+    for (const key of Object.keys(row)) columns.add(key);
+  });
+  return columns;
+}
+
 export function assertSpreadsheetImportColumns(opts: {
   mappedColumns: string[];
   invalidColumns: string[];
@@ -113,13 +128,11 @@ export function assertSpreadsheetImportColumns(opts: {
   if (opts.invalidColumns.length > 0) {
     throw new SpreadsheetImportColumnError("unknown_column", opts.invalidColumns);
   }
-  const unknown = opts.mappedColumns.filter(
-    (column) => !opts.columnNames.includes(column),
-  );
+  const known = new Set(opts.columnNames);
+  const unknown = opts.mappedColumns.filter((column) => !known.has(column));
   if (unknown.length > 0) throw new SpreadsheetImportColumnError("unknown_column", unknown);
-  const readonly = opts.mappedColumns.filter((column) =>
-    opts.readonlyColumns.includes(column),
-  );
+  const readonlyNames = new Set(opts.readonlyColumns);
+  const readonly = opts.mappedColumns.filter((column) => readonlyNames.has(column));
   if (readonly.length > 0) {
     throw new SpreadsheetImportColumnError("column_not_editable", readonly);
   }
@@ -130,11 +143,7 @@ export function buildReadonlyImportColumnWarnings(opts: {
   mappedColumns: string[];
   readonlyColumns: string[];
 }): string[] {
-  const importedColumns = new Set(
-    opts.mappedColumns.length > 0
-      ? opts.mappedColumns
-      : opts.rows.flatMap((row) => Object.keys(row)),
-  );
+  const importedColumns = collectSpreadsheetImportColumns(opts.rows, opts.mappedColumns);
   const ignored = opts.readonlyColumns.filter((column) =>
     importedColumns.has(column),
   );

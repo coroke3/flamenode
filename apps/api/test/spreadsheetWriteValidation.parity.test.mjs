@@ -849,6 +849,44 @@ test("U02 CURRENT CSV/TSV import parses quoted cells, headers, unknown columns a
   }), /column_not_editable:notes/);
 });
 
+test("RH-008 import column collection preserves CURRENT ordering and rejection precedence", async () => {
+  const {
+    collectSpreadsheetImportColumns, assertSpreadsheetImportColumns, buildReadonlyImportColumnWarnings,
+    SpreadsheetImportColumnError,
+  } = await import("../src/routes/admin/spreadsheet/importPrepCore.ts");
+  const rows = [
+    JSON.parse('{"z":"first","2":"two","__proto__":"data","constructor":"own"}'),
+    { a: null, z: "second", "1": "one", "\u00e9": "composed", "e\u0301": "decomposed" },
+  ];
+  const expected = ["2", "z", "__proto__", "constructor", "1", "a", "\u00e9", "e\u0301"];
+  assert.deepEqual([...collectSpreadsheetImportColumns(rows, [])], expected);
+  assert.deepEqual([...collectSpreadsheetImportColumns(rows, ["z", "a", "z"])], ["z", "a"]);
+  assert.deepEqual([...collectSpreadsheetImportColumns([rows[0], , rows[1]], [])], expected);
+  const repeatedRows = Array.from({ length: 500 }, () =>
+    Object.fromEntries(Array.from({ length: 100 }, (_, i) => ["column_" + i, null])));
+  assert.deepEqual([...collectSpreadsheetImportColumns(repeatedRows, [])], Object.keys(repeatedRows[0]));
+  assert.deepEqual(buildReadonlyImportColumnWarnings({
+    rows, mappedColumns: [], readonlyColumns: ["a", "z", "a", "absent"],
+  }), ["Readonly columns are ignored on import: a, z, a"]);
+  assert.deepEqual(buildReadonlyImportColumnWarnings({
+    rows, mappedColumns: ["z"], readonlyColumns: ["a", "z"],
+  }), ["Readonly columns are ignored on import: z"]);
+  const base = { mappedColumns: ["z", "unknown", "unknown", "a"], invalidColumns: [],
+    columnNames: expected, readonlyColumns: ["z", "a"] };
+  for (const [overrides, message] of [
+    [{ invalidColumns: ["bad", "bad"] }, "unknown_column:bad,bad"],
+    [{}, "unknown_column:unknown,unknown"],
+    [{ mappedColumns: ["a", "z", "a"] }, "column_not_editable:a,z,a"],
+  ]) {
+    assert.throws(() => assertSpreadsheetImportColumns({ ...base, ...overrides }),
+      error => SpreadsheetImportColumnError.readPublicMessage(error) === message);
+  }
+  assert.doesNotThrow(() => assertSpreadsheetImportColumns({
+    mappedColumns: ["__proto__", "constructor", "\u00e9", "e\u0301"],
+    invalidColumns: [], columnNames: expected, readonlyColumns: [],
+  }));
+});
+
 test("U02 paste mapping retains CURRENT first-match and positional semantics", async () => {
   const { parseSpreadsheetPaste } = await import("../src/routes/admin/spreadsheet/paste.ts");
   const header = parseSpreadsheetPaste(
