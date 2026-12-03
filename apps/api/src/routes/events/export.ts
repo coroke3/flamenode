@@ -111,7 +111,7 @@ async function readCachedPayload(
   if (!body) return null;
   // Reject stale content before parsing/walking it. The already validated
   // fresh D1 representation is the authority, not cached metadata.
-  if (!eventExportBodyMatchesFresh(body, freshBody, format)) {
+  if (!eventExportBodyMatchesFresh(body, freshBody, format, envelope.stored_at)) {
     await deletePublicJsonCacheBestEffort(cacheKey, host);
     return null;
   }

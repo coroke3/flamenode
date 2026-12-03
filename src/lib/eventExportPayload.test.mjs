@@ -724,3 +724,32 @@ test("SEC-575: v5 cached payload tolerates generation timestamp only, never chan
     "fresh DTO provenance mismatch must fail closed");
 });
 
+test("SEC-575: scheduled cache generation provenance must agree with the envelope timestamp", () => {
+  const bodyAt = second => JSON.stringify({
+    schema_version:5, format:"flamenode-event-export",
+    generated_at:new Date(second*1000).toISOString(), generated_at_unix:second,
+    update_mode:"scheduled", event:{id:"public-event"}, videos:[],
+  });
+  const now=1700000200, earlier=bodyAt(now-120), fresh=bodyAt(now);
+  for(const second of [0,now-3599,now-120,now]) {
+    const body=bodyAt(second);
+    assert.equal(eventExportBodyMatchesFresh(body,fresh,"v5",second),true);
+    assert.equal(eventExportBodyMatchesFresh(body,body,"v5",second),true);
+    for(const other of [second-1,second+1,second+0.5,NaN,Infinity,-Infinity,-1,Number.MAX_SAFE_INTEGER+1]) {
+      assert.equal(eventExportBodyMatchesFresh(body,fresh,"v5",other),false);
+      assert.equal(eventExportBodyMatchesFresh(body,body,"v5",other),false);
+    }
+  }
+  assert.equal(eventExportBodyMatchesFresh(earlier,fresh,"v5"),true);
+  assert.equal(eventExportBodyMatchesFresh(fresh,fresh,"v5"),true);
+  assert.equal(eventExportBodyMatchesFresh(earlier,fresh,"v5",now),false);
+  assert.equal(eventExportBodyMatchesFresh(bodyAt(now+60),fresh,"v5",now),false);
+  assert.equal(eventExportBodyMatchesFresh(earlier,fresh.replace('"videos":[]','"videos":[1]'),"v5",now-120),false);
+  const invalid=fresh.replace('"generated_at_unix":1700000200','"generated_at_unix":1.7000002e9');
+  assert.equal(eventExportBodyMatchesFresh(invalid,invalid,"v5",now),false);
+  const legacy='[{"id":"public-event"}]';
+  for(const second of [0,now-120,now])assert.equal(eventExportBodyMatchesFresh(legacy,legacy,"legacy",second),true);
+  for(const second of [-1,now-0.5,NaN,Infinity,Number.MAX_SAFE_INTEGER+1])assert.equal(eventExportBodyMatchesFresh(legacy,legacy,"legacy",second),false);
+  assert.equal(eventExportBodyMatchesFresh(legacy,legacy,"legacy"),true);
+  assert.equal(eventExportBodyMatchesFresh(legacy,"[]","legacy",now),false);
+});

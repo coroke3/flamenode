@@ -662,25 +662,32 @@ export function buildEventExportPayloadForFormat(
 const V5_EXPORT_PROVENANCE_PREFIX =
   /^\{"schema_version":5,"format":"flamenode-event-export","generated_at":"([^"\\]{1,40})","generated_at_unix":(-?(?:0|[1-9]\d*)),/;
 
-function trustedEventExportProvenancePrefix(body: string): number | null {
+function trustedEventExportProvenancePrefix(body: string, storedAt?: number): number | null {
   const match = V5_EXPORT_PROVENANCE_PREFIX.exec(body);
   if (!match) return null;
   const unix = Number(match[2]);
   // Reject scientific notation, -0 and all noncanonical numeric encodings.
   if (!Number.isSafeInteger(unix) || String(unix) !== match[2]) return null;
+  if (storedAt !== undefined && unix !== storedAt) return null;
   const date = new Date(unix * 1000);
   if (!Number.isFinite(date.getTime()) || date.toISOString() !== match[1]) return null;
   return match[0].length;
 }
 
-export function eventExportBodyMatchesFresh(cached: string, fresh: string, format: EventExportFormat): boolean {
-  // Fresh is generated in-process by JSON.stringify from a trusted D1 public
-  // snapshot; identical raw bytes cannot contain additional cached data.
-  if (cached === fresh) return true;
+export function eventExportBodyMatchesFresh(
+  cached: string, fresh: string, format: EventExportFormat, storedAt?: number,
+): boolean {
+  // Scheduled writers store the same integral second in the envelope and
+  // v5 generation fields. Realtime callers have no envelope and retain the
+  // existing byte-equal fast path. These checks do not authenticate a cache.
+  if (storedAt !== undefined && (!Number.isSafeInteger(storedAt) || storedAt < 0)) return false;
+  if (cached === fresh && (format !== "v5" || storedAt === undefined)) return true;
   if (format !== "v5") return false;
-  const cachedPrefixLength = trustedEventExportProvenancePrefix(cached);
+  const cachedPrefixLength = trustedEventExportProvenancePrefix(cached, storedAt);
+  if (cachedPrefixLength === null) return false;
+  if (cached === fresh) return true;
   const freshPrefixLength = trustedEventExportProvenancePrefix(fresh);
-  if (cachedPrefixLength === null || freshPrefixLength === null) return false;
+  if (freshPrefixLength === null) return false;
   // Everything after the two generated-at fields (including every nested
   // video/staff property) must be byte-identical. This also rejects duplicate
   // keys, whitespace and escapes: fresh JSON.stringify is canonical.

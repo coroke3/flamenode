@@ -27,7 +27,7 @@ test("scheduled payload cache HIT前にもD1の公開可否とpayload境界を�
     "scheduled cached output may only be reused after the fresh D1 relation snapshot and public DTO");
   // Fresh DTO mismatch is a strict MISS and must also evict the now-stale
   // origin Cache API body; a failed replacement put must not retain it.
-  const mismatchGuard = route.indexOf("if (!eventExportBodyMatchesFresh(cached, freshBody, format))");
+  const mismatchGuard = route.indexOf("if (!eventExportBodyMatchesFresh(cached, freshBody, format, envelope.stored_at))");
   const staleEviction = route.indexOf("await deletePublicJsonCaches([cacheKey])", mismatchGuard);
   const parse = route.indexOf("const parsed = JSON.parse(cached)", mismatchGuard);
   const fence = route.indexOf("assertNoForbiddenKeys(parsed)", parse);

@@ -201,7 +201,7 @@ async function readCachedPayload(
   // A stale or poisoned body cannot be served. Compare against the already
   // validated fresh representation before parsing/walking a potentially
   // large cached DTO. Matching bodies still pass the existing DTO fence.
-  if (!eventExportBodyMatchesFresh(cached, freshBody, format)) {
+  if (!eventExportBodyMatchesFresh(cached, freshBody, format, envelope.stored_at)) {
     await deletePublicJsonCaches([cacheKey]);
     return null;
   }

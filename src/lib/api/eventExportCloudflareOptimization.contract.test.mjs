@@ -41,7 +41,7 @@ test("scheduled exportはCache API HITでもD1公開可否確認を先に維持�
     "scheduled cache reuse must follow the fresh D1 relation snapshot and public DTO");
   // On a freshness mismatch the old origin Cache API body must be evicted
   // before a freshly-authorized response, not only overwritten opportunistically.
-  const mismatchGuard = route.indexOf("if (!eventExportBodyMatchesFresh(cached, freshBody, format))");
+  const mismatchGuard = route.indexOf("if (!eventExportBodyMatchesFresh(cached, freshBody, format, envelope.stored_at))");
   const evictionIndex = route.indexOf("await deletePublicJsonCaches([cacheKey])", mismatchGuard);
   const parseIndex = route.indexOf("const parsed = JSON.parse(cached)", mismatchGuard);
   const fenceIndex = route.indexOf("assertNoForbiddenKeys(parsed)", parseIndex);

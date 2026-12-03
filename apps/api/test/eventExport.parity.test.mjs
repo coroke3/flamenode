@@ -865,6 +865,70 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("SEC-575: scheduled export rejects inconsistent envelope generation receipts", async () => {
+    const originalPut=edgeCache.put, originalDelete=edgeCache.delete, parse=JSON.parse;
+    const base=1700000200, now=base+120;
+    const bodyAt=(body,second)=>{
+      const value=parse(body);
+      value.generated_at=new Date(second*1000).toISOString();
+      value.generated_at_unix=second;
+      return JSON.stringify(value);
+    };
+    try {
+      for(const [runtime,request] of [["CURRENT",current],["Hono",hono]]) {
+        for(const format of ["v5","legacy"]) {
+          reset();Date.now=()=>base*1000;
+          const path="export-event?format="+format+"&update=scheduled";
+          const primed=await normalized(await request(path));
+          assert.equal(primed.status,200);
+          await Promise.all(globalThis.__eventExport.pending.splice(0));
+          const cacheRequest=new Request("https://flamenode.internal/public-json/"+
+            encodeURIComponent("public-event-export:9:export-event:"+format+":60"));
+          const envelope=await map.get(cacheRequest.url).clone().json();
+          assert.equal(envelope.stored_at,base);
+          Date.now=()=>now*1000;
+          const freshBody=format==="v5"?bodyAt(primed.body,now):primed.body;
+          const cases=[
+            {body:primed.body,storedAt:base,hit:true},
+            {body:freshBody,storedAt:now,hit:true},
+            {body:primed.body,storedAt:base+0.5,hit:false},
+          ];
+          if(format==="v5")cases.push(
+            {body:primed.body,storedAt:base+1,hit:false},
+            {body:freshBody,storedAt:base,hit:false},
+            {body:bodyAt(primed.body,now+3600),storedAt:base,hit:false},
+            {body:bodyAt(primed.body,0),storedAt:base,hit:false},
+          );
+          for(const {body,storedAt,hit} of cases){
+            await originalPut.call(edgeCache,cacheRequest,new Response(JSON.stringify({
+              payload:{...envelope.payload,body},stored_at:storedAt,
+            })));
+            let deletes=0,innerParses=0;
+            edgeCache.delete=async(...args)=>{deletes++;return originalDelete.apply(edgeCache,args);};
+            edgeCache.put=async()=>{throw Error("synthetic replacement failure");};
+            JSON.parse=function(value,...args){if(value===body)innerParses++;return parse.call(this,value,...args);};
+            let result;
+            try{result=await normalized(await request(path));}
+            finally{edgeCache.delete=originalDelete;edgeCache.put=originalPut;JSON.parse=parse;}
+            await Promise.all(globalThis.__eventExport.pending.splice(0));
+            assert.equal(result.status,200,runtime+" "+format);
+            assert.equal(result.headers["Cache-Control"],"no-store");
+            assert.equal(result.headers["X-FlameNode-Cache"],hit?"HIT":"MISS");
+            assert.equal(result.body,hit?body:freshBody);
+            assert.equal(deletes,hit?0:1);
+            assert.equal(innerParses,hit?1:0);
+            assert.equal(map.has(cacheRequest.url),hit);
+            assert.equal(d1.stats.writes,0);
+          }
+        }
+      }
+    }finally{
+      edgeCache.put=originalPut;edgeCache.delete=originalDelete;JSON.parse=parse;
+      Date.now=()=>base*1000;reset();
+    }
+  });
+
   test("T08: matching cache metadata never bypasses private DTO validation in CURRENT/Hono (v5/legacy)", async () => {
     for (const [format, body, schemaVersion] of [
       ["v5", '{"schema_version":5,"auth_user_id":"secret"}', 5],
