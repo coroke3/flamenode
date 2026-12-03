@@ -13,6 +13,7 @@ import {publishApiArtifacts, type ApiArtifactBucket, type ApiArtifactPublishRepo
 
 const REPO=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"../../..");
 const SNAPSHOT_DIR_PREFIX="flamenode-public-build-";
+export const STATIC_ASSET_CAPACITY_TARGET_FILES = 16_000;
 const USAGE="usage: buildPublicSite.ts (--sqlite FILE|--sql-dump FILE|--d1-api) [--trending-file FILE|--trending-r2] [--now SEC] [--generation ID] [--publish-api-artifacts (injected nonproduction R2 bucket required)]";
 export interface BuildCommand {
   command:string; args:string[]; env:NodeJS.ProcessEnv;
@@ -33,6 +34,8 @@ export interface BuildReport {
   inventory:SnapshotInventoryReport;
   mirrorTables:Record<string,{statements:number;rows:number;pageRows:number[]}>;
   staticAssets:StaticAssetReport;
+  /** Per-build 80% file-count target; not an account-wide Free Tier acceptance. */
+  staticAssetCapacity80:{maxFiles:number;margin:number;status:"WITHIN_TARGET"|"OVER_TARGET"};
   elapsedMs:number;
   buildElapsedMs:number; generation:string; snapshotDir?:string;
   /** Present only for an explicitly requested, injected nonproduction R2 publication. */
@@ -129,12 +132,18 @@ export async function buildPublicSite(
     const apiArtifactPublish=publishFlags===1
       ? await publishApiArtifacts(result,options.apiArtifactBucket!)
       : undefined;
+    const staticAssetCapacity80={
+      maxFiles:STATIC_ASSET_CAPACITY_TARGET_FILES,
+      margin:STATIC_ASSET_CAPACITY_TARGET_FILES-budget.totalFiles,
+      status:budget.totalFiles<=STATIC_ASSET_CAPACITY_TARGET_FILES?"WITHIN_TARGET":"OVER_TARGET",
+    } as const;
     const report={keys:result.report.keys,bytes:result.report.bytes,d1Statements:result.report.d1Statements,
       d1ResponseBytes:result.report.d1ResponseBytes??null,
       d1ReadReceipts:result.report.d1ReadReceipts??[],
       inventory:result.report.inventory,
       mirrorTables:result.report.mirrorTables??{},
       staticAssets,
+      staticAssetCapacity80,
       elapsedMs:Math.round(performance.now()-started),
       buildElapsedMs:Math.round(performance.now()-started-result.report.elapsedMs),
       generation:result.report.generation,

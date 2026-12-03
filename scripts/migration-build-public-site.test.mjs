@@ -347,3 +347,65 @@ test("MIG-0509 U02: build report carries maximum D1 response bytes and exact sna
     console.log = originalLog;
   }
 });
+
+
+test("MIG-0509 capacity receipt: 16,000-file target is distinct from the 18,000 warning threshold", async () => {
+  const originalLog = console.log;
+  try {
+    for (const [totalFiles, expected] of [
+      [16_000, { maxFiles: 16_000, margin: 0, status: "WITHIN_TARGET" }],
+      [16_001, { maxFiles: 16_000, margin: -1, status: "OVER_TARGET" }],
+    ]) {
+      const logged = [];
+      console.log = (value) => logged.push(value);
+      const report = await buildPublicSite(["--sqlite", "fixture.sqlite"], {
+        env: { ...process.env },
+        produce: async () => ({
+          snapshots: [],
+          manifest: { schemaVersion: 1, generation: "fixture-generation", allowedKeys: [], blockedKeys: [] },
+          publicEventIds: [],
+          rules: null,
+          report: {
+            generation: "fixture-generation",
+            keys: 0,
+            bytes: 0,
+            d1Statements: 0,
+            d1ResponseBytes: null,
+            d1ReadReceipts: [],
+            mirrorTables: {},
+            inventory: {
+              publicEvents: 0, publicVideos: 0, indexedCreators: 0, builtCreators: 0,
+              skippedCreators: 0, blockedCreators: 0, hiddenEvents: 0, hiddenVideos: 0,
+              blockedKeys: 0, mirroredRows: 0,
+            },
+            creators: 0,
+            mirroredRows: 0,
+            skippedCreators: [],
+            blockedKeys: 0,
+            trending: "produced",
+            rules: true,
+            elapsedMs: 1,
+          },
+        }),
+        run: async () => {},
+        checkBudget: () => ({
+          totalFiles,
+          largestAssetBytes: 1,
+          maxAssetBytes: 25 * 1024 * 1024,
+          maxAllowed: 20_000,
+          warnThreshold: 18_000,
+          margin: 20_000 - totalFiles,
+          // The existing checker correctly reports OK below 18,000; the
+          // separate 16,000-file acceptance target must still be visible.
+          status: "OK",
+          breakdown: { html: totalFiles, js: 0, css: 0, font: 0, image: 0, redirect: 0, other: 0 },
+        }),
+      });
+      assert.equal(report.staticAssets.status, "OK");
+      assert.deepEqual(report.staticAssetCapacity80, expected);
+      assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.staticAssetCapacity80, expected);
+    }
+  } finally {
+    console.log = originalLog;
+  }
+});
