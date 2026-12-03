@@ -290,6 +290,17 @@ test("MIG-0509 U02: build report carries maximum D1 response bytes and exact sna
     responseBytes: 99,
     maxResponseBytes: 70,
   }];
+  const staticAssets = {
+    totalFiles: 123,
+    largestAssetBytes: 456,
+    maxAssetBytes: 25 * 1024 * 1024,
+    maxAllowed: 20_000,
+    warnThreshold: 18_000,
+    margin: 19_877,
+    status: "OK",
+    breakdown: { html: 10, js: 20, css: 3, font: 0, image: 80, redirect: 0, other: 10 },
+  };
+  let checkedDistDir;
   const commands = [];
   const logged = [];
   const originalLog = console.log;
@@ -321,13 +332,17 @@ test("MIG-0509 U02: build report carries maximum D1 response bytes and exact sna
         },
       }),
       run: async (command) => { commands.push(command); },
+      checkBudget: (distDir) => { checkedDistDir = distDir; return staticAssets; },
     });
     assert.deepEqual(report.inventory, inventory);
     assert.deepEqual(report.d1ReadReceipts, receipts);
-    assert.equal(commands.length, 2);
+    assert.deepEqual(report.staticAssets, staticAssets);
+    assert.match(checkedDistDir, /apps[\\/]site[\\/]dist$/);
+    assert.equal(commands.length, 1);
     assert.equal(logged.length, 1);
     assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.inventory, inventory);
     assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.d1ReadReceipts, receipts);
+    assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.staticAssets, staticAssets);
   } finally {
     console.log = originalLog;
   }
