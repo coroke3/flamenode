@@ -504,11 +504,11 @@ test("MIG-0721 U01/U05: explicit create and server-generated IDs bind the submit
   ]){
     const calls=[],pushes=[];let refreshes=0;
     await withForm({
-      initial:{id:submittedId,title:"Create"},draftAuthUserId:"receipt-user",
+      initial:{...(submittedId?{id:submittedId}:{}),title:"Create"},draftAuthUserId:"receipt-user",
       createEvent:async data=>{calls.push(data.getAll("id").at(-1));data.set("id","port-mutated");return receipt;},
       router:{push:path=>pushes.push(path),refresh:()=>{refreshes++;}}
     },async({dom,form,submit})=>{
-      const key=buildFormDraftStorageKey({authUserId:"receipt-user",formId:"event-create-new",schemaVersion:"event-form-v3"});
+      const key=buildFormDraftStorageKey({authUserId:"receipt-user",formId:"event-create-"+(submittedId||"new"),schemaVersion:"event-form-v3"});
       dom.window.localStorage.setItem(key,"preserve until known");
       await React.act(async()=>{submit();submit();});
       assert.deepEqual(calls,[submittedId]);assert.equal(refreshes,0);
