@@ -712,13 +712,13 @@ test("SA-056/057 reject invalid submitted group before any video/ref read", asyn
   const mixed = "提出グループの予約情報または作品が一致しないため中止しました。";
   for (const kind of ["force-release", "keep-reservation"]) {
     for (const fixture of [
-      { count:21, sql:null, message:changed },
-      { count:2, sql:"UPDATE slots SET status='reserved' WHERE id='s1'", message:changed },
-      { count:2, sql:"UPDATE slots SET reserved_by_user_id='other' WHERE id='s1'", message:mixed },
-      { count:2, sql:"UPDATE slots SET x_user_id='other-x' WHERE id='s1'", message:mixed },
+      { count:21, sql:null, message:kind==="force-release"?"一度に強制解放できる枠は 20 件までです。":changed },
+      { count:2, sql:"UPDATE slots SET status='reserved' WHERE id='s1'", message:kind==="force-release"?"対象グループに状態・予約者・作品の異なる枠が混在しています。":mixed },
+      { count:2, sql:"UPDATE slots SET reserved_by_user_id='other' WHERE id='s1'", message:kind==="force-release"?"対象グループに状態・予約者・作品の異なる枠が混在しています。":mixed },
+      { count:2, sql:"UPDATE slots SET x_user_id='other-x' WHERE id='s1'", message:kind==="force-release"?"対象グループに状態・予約者・作品の異なる枠が混在しています。":mixed },
       { count:2, sql:"UPDATE slots SET reserved_x_id_snapshot='other-x' WHERE id='s1'", message:mixed },
       { count:2, sql:"UPDATE slots SET display_name='Other' WHERE id='s1'", message:mixed },
-      { count:2, sql:"UPDATE slots SET video_id='other-video' WHERE id='s1'", message:mixed },
+      { count:2, sql:"UPDATE slots SET video_id='other-video' WHERE id='s1'", message:kind==="force-release"?"対象グループに状態・予約者・作品の異なる枠が混在しています。":mixed },
       ...(kind === "keep-reservation" ? [
         { count:2, sql:"UPDATE slots SET reserved_by_user_id=NULL", message:"提出グループの予約情報が不整合なため中止しました。" },
       ] : []),

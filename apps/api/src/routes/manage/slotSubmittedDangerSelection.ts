@@ -40,10 +40,14 @@ export type SubmittedDangerSelection =
 
 const CHANGED = "提出グループの状態が変わりました。画面を更新して再試行してください。";
 const MIXED = "提出グループの予約情報または作品が一致しないため中止しました。";
+const FORCE_MIXED = "対象グループに状態・予約者・作品の異なる枠が混在しています。";
+const FORCE_ANCHOR_CHANGED = "指定した枠の状態が変わりました。再試行してください。";
+const FORCE_MISSING_VIDEO = "提出済み枠に紐づく作品が見つからないため、安全のため解放を中止しました。";
+const FORCE_REF_LIMIT = "作品に紐づく提出済み枠数が上限を超えているため、安全のため解放を中止しました。";
 
 function completeRow(row: unknown, eventId: string): row is SlotLabelWriteRow {
   return isCompleteSlotAuditRow(row) && row.id === row.id.trim() &&
-    row.id.length > 0 && row.event_id === eventId && row.status === "submitted";
+    row.id.length > 0 && row.event_id === eventId;
 }
 
 type SubmittedDangerGroupInput = {
@@ -62,7 +66,7 @@ type SubmittedDangerVideoInput = {
   submittedVideoRefs: readonly { id: string }[];
 };
 export type SubmittedDangerGroupSelection =
-  | { ok: true; rows: SlotLabelWriteRow[]; groupId: string | null; videoId: string | null }
+  | { ok: true; kind: SubmittedDangerKind; rows: SlotLabelWriteRow[]; groupId: string | null; videoId: string | null }
   | { ok: false; message: string };
 
 export function selectSubmittedDangerGroup(input: SubmittedDangerGroupInput): SubmittedDangerGroupSelection {
@@ -77,6 +81,8 @@ export function selectSubmittedDangerGroup(input: SubmittedDangerGroupInput): Su
   if (!completeRow(anchor, eventId) || anchor.id !== slotId) {
     return { ok: false, message: CHANGED };
   }
+  if (anchor.status !== "submitted") return { ok: false, message: kind === "force-release"
+    ? "提出済みの枠だけ強制解放できます。" : "提出済みの枠だけを操作できます。" };
 
   const rawGroup = anchor.reservation_group_id;
   // CURRENT uses JS trim() to classify a group, then exact stored equality
@@ -84,7 +90,8 @@ export function selectSubmittedDangerGroup(input: SubmittedDangerGroupInput): Su
   const groupId = rawGroup?.trim() || null;
   const rows = groupId ? [...input.groupedRows] : [anchor];
   if (rows.length < 1 || rows.length > MAX_SLOTS_PER_VIDEO) {
-    return { ok: false, message: CHANGED };
+    return { ok: false, message: kind === "force-release"
+      ? `一度に強制解放できる枠は ${MAX_SLOTS_PER_VIDEO} 件までです。` : CHANGED };
   }
   const seen = new Set<string>();
   for (const row of rows) {
@@ -93,19 +100,24 @@ export function selectSubmittedDangerGroup(input: SubmittedDangerGroupInput): Su
       return { ok: false, message: CHANGED };
     }
     seen.add(row.id);
-    if (row.reserved_by_user_id !== anchor.reserved_by_user_id ||
-        row.x_user_id !== anchor.x_user_id ||
-        row.reserved_x_id_snapshot !== anchor.reserved_x_id_snapshot ||
-        row.display_name !== anchor.display_name ||
-        row.video_id !== anchor.video_id) {
-      return { ok: false, message: MIXED };
-    }
   }
   const matchedAnchor = rows.find(row => row.id === slotId);
+  if (!matchedAnchor) return { ok: false, message: kind === "force-release" ? FORCE_ANCHOR_CHANGED : CHANGED };
+  // Separate structural failure from valid rows with mixed reservation state.
+  if (rows.some(row => row.status !== "submitted" ||
+      row.reserved_by_user_id !== anchor.reserved_by_user_id ||
+      row.x_user_id !== anchor.x_user_id || row.video_id !== anchor.video_id)) {
+    return { ok: false, message: kind === "force-release" ? FORCE_MIXED : MIXED };
+  }
+  // Retain TARGET's stricter snapshot/display-name checks.
+  if (rows.some(row => row.reserved_x_id_snapshot !== anchor.reserved_x_id_snapshot ||
+      row.display_name !== anchor.display_name)) {
+    return { ok: false, message: MIXED };
+  }
   // The two reads must agree on every canonical audit column, even if
   // a legacy writer changed a label or timestamp without bumping version.
   // Both rows have already passed the exact fourteen-column validator.
-  if (!matchedAnchor || Object.keys(anchor).some(key =>
+  if (Object.keys(anchor).some(key =>
     matchedAnchor[key as keyof SlotLabelWriteRow] !== anchor[key as keyof SlotLabelWriteRow])) {
     return { ok: false, message: CHANGED };
   }
@@ -125,7 +137,7 @@ export function selectSubmittedDangerGroup(input: SubmittedDangerGroupInput): Su
   if (!videoId && kind === "keep-reservation") {
     return { ok: false, message: "提出済み枠に紐づく作品が見つかりません。" };
   }
-  return { ok: true, rows, groupId, videoId };
+  return { ok: true, kind, rows, groupId, videoId };
 }
 
 /** Complete an admitted group using the video/reference receipt. The
@@ -134,7 +146,7 @@ export function completeSubmittedDangerSelection(
   group: Extract<SubmittedDangerGroupSelection, { ok: true }>,
   input: SubmittedDangerVideoInput,
 ): SubmittedDangerSelection {
-  const { rows, groupId, videoId } = group;
+  const { kind, rows, groupId, videoId } = group;
   if (!videoId) {
     return {
       ok: true, rows, groupId, videoId: null,
@@ -146,11 +158,16 @@ export function completeSubmittedDangerSelection(
   const video = input.videoBefore;
   if (!video || video.id !== videoId ||
       !Number.isSafeInteger(video.updated_at)) {
-    return { ok: false, message: "提出済み枠に紐づく作品が見つからないため中止しました。" };
+    return { ok: false, message: kind === "force-release" && !video ? FORCE_MISSING_VIDEO
+      : "提出済み枠に紐づく作品が見つからないため中止しました。" };
   }
 
   const refs = input.submittedVideoRefs;
-  if (!Array.isArray(refs) || refs.length > MAX_SLOTS_PER_VIDEO ||
+  if (Array.isArray(refs) && refs.length > MAX_SLOTS_PER_VIDEO) {
+    return { ok: false, message: kind === "force-release" ? FORCE_REF_LIMIT
+      : "作品を参照する提出済み枠が上限を超えているため中止しました。" };
+  }
+  if (!Array.isArray(refs) ||
       refs.some(ref => !ref || typeof ref.id !== "string" || !ref.id.trim()) ||
       new Set(refs.map(ref => ref.id)).size !== refs.length) {
     return { ok: false, message: "作品を参照する提出済み枠が上限を超えているため中止しました。" };

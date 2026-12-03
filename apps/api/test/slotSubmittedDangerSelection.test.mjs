@@ -158,3 +158,33 @@ test("SA-056/057: complete audit rows and identical anchor images required acros
     assert.equal(keep.rows[0].slot_label,valid.slot_label);
   }
 });
+
+test("SA-056/057: distinguish CURRENT domain refusals without relaxing strict receipts",()=>{
+  const changed="提出グループの状態が変わりました。画面を更新して再試行してください。";
+  const mixed="提出グループの予約情報または作品が一致しないため中止しました。";
+  const forceMixed="対象グループに状態・予約者・作品の異なる枠が混在しています。";
+  for(const kind of ["force-release","keep-reservation"]){
+    const base=input(kind),a=base.anchor,b=base.groupedRows[1],force=kind==="force-release";
+    const cases=[
+      [{anchor:{...a,status:"reserved"}},force?"提出済みの枠だけ強制解放できます。":"提出済みの枠だけを操作できます。"],
+      [{groupedRows:[]},force?"一度に強制解放できる枠は 20 件までです。":changed],
+      [{groupedRows:Array.from({length:21},(_,i)=>slot("s"+i))},force?"一度に強制解放できる枠は 20 件までです。":changed],
+      [{groupedRows:[b]},force?"指定した枠の状態が変わりました。再試行してください。":changed],
+      ...[{status:"reserved"},{status:"available"},{reserved_by_user_id:"other"},{x_user_id:"other"},{video_id:"other"}].map(p=>[
+        {groupedRows:[a,{...b,...p}]},force?forceMixed:mixed]),
+      ...[{display_name:"Other"},{reserved_x_id_snapshot:"other"}].map(p=>[{groupedRows:[a,{...b,...p}]},mixed]),
+      ...[{event_id:"other"},{reservation_group_id:"raw"},{version:NaN},{slot_label:42}].map(p=>[{groupedRows:[a,{...b,...p}]},changed]),
+      [{groupedRows:[a,a]},changed],
+      [{groupedRows:[{...a,slot_label:"changed"},b]},changed],
+      [{videoBefore:null},force?"提出済み枠に紐づく作品が見つからないため、安全のため解放を中止しました。":"提出済み枠に紐づく作品が見つからないため中止しました。"],
+      [{videoBefore:{...video,id:"wrong"}},"提出済み枠に紐づく作品が見つからないため中止しました。"],
+      [{submittedVideoRefs:Array.from({length:21},(_,i)=>({id:"s"+i}))},force?"作品に紐づく提出済み枠数が上限を超えているため、安全のため解放を中止しました。":"作品を参照する提出済み枠が上限を超えているため中止しました。"],
+      [{submittedVideoRefs:[{id:"a"}]},"作品の提出枠参照が不整合なため中止しました。"],
+    ];
+    for(const [patch,message] of cases){
+      assert.deepEqual(selectSubmittedDangerSnapshot({...base,...patch}),{ok:false,message});
+    }
+    assert.equal(selectSubmittedDangerSnapshot(base).ok,true);
+    assert.equal(selectSubmittedDangerSnapshot({...base,submittedVideoRefs:[...base.submittedVideoRefs,{id:"other"}]}).shouldDetachVideoSchedulingAtRead,false);
+  }
+});
