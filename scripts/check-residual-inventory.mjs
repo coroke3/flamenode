@@ -38,6 +38,15 @@ const KV_PREVIEW_CONFIGS = new Set([
   "workers/content-jobs/wrangler.toml",
   "workers/sync-jobs/wrangler.toml"
 ]);
+// Existing recovery/sync cadence is a runtime contract, not merely an
+// inventory row. In particular sync dispatches playlist at UTC :52 and
+// daily related reconciliation at UTC 03:07. Require a reviewed source
+// contract change before dropping or replacing a retained schedule.
+const REQUIRED_BACKGROUND_CRONS = new Map([
+  ["workers/fast-jobs/wrangler.toml","0 * * * *"],
+  ["workers/content-jobs/wrangler.toml","15 * * * *"],
+  ["workers/sync-jobs/wrangler.toml","7,52 * * * *"]
+]);
 const EXPECTED_MIGRATIONS_DIR = {
   "wrangler.toml": "migrations",
   "apps/site/wrangler.toml": "../../migrations",
@@ -440,6 +449,10 @@ export function extractConfigRows(source,config) {
     throw Error(config+": missing or unexpected [assets] section (review required)");
   if(config==="wrangler.toml" && !blocks.some(x=>x.section==="placement"))
     throw Error(config+": missing [placement] section (review required)");
+  const requiredCron=REQUIRED_BACKGROUND_CRONS.get(config);
+  if(requiredCron!==undefined &&
+     !rows.some(r=>r.kind==="cron"&&r.value===requiredCron))
+    throw Error(config+": missing retained background Cron schedule (review required)");
   const expectedMainCount=STATIC_ONLY_CONFIGS.has(config)?0:1;
   if(rows.filter(x=>x.kind==="worker.name").length!==1||
      rows.filter(x=>x.kind==="worker.main").length!==expectedMainCount)

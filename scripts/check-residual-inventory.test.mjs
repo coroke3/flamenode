@@ -1173,3 +1173,66 @@ test("T86: legacy static-rebuild Queue dependencies cannot be resolved by ledger
     assert.equal(result.unknown.filter(r=>r.kind==="queue.consumer"&&r.setting===queue).length,expected?1:0);
   }
 });
+
+
+test("T87: retained recovery and sync Cron schedules cannot disappear through matching inventory edits",()=>{
+  const rows=[
+    [fastPath,fast,"0 * * * *","1 * * * *"],
+    [contentPath,content,"15 * * * *","16 * * * *"],
+    [syncPath,sync,"7,52 * * * *","7 * * * *"],
+  ];
+  const append=(markdown,path,expression)=>markdown.replace("**Counts (tracked source only):**",
+    "| "+path+" | cron | triggers.crons | "+expression+" | test owner | test retirement |\n\n**Counts (tracked source only):**");
+  for(const [path,source,required,replacement] of rows){
+    const line=docs.split("\n").find(l=>l.includes(path)&&l.includes("| cron |"));
+    assert.ok(line);
+    const original='crons = ['+JSON.stringify(required)+']';
+    assert.ok(source.includes(original));
+    const missingLedger=docs.replace(line,"");
+    const noSection=source.replace(/^\[triggers\]\r?\ncrons = \[[^\n]*\]\r?\n/m,"");
+    assert.notEqual(noSection,source);
+    const cases=[
+      [noSection,missingLedger],
+      [source.replace(original,"crons = []"),missingLedger],
+      [source.replace(original,'# '+original+"\ncrons = []"),missingLedger],
+      [source.replace(original,'crons = ['+JSON.stringify(replacement)+']'),docs.replace(line,line.replace(required,replacement))],
+      [source.replace(original,'crons = ["45 * * * *", '+JSON.stringify(replacement)+']'),
+        append(append(missingLedger,path,"45 * * * *"),path,replacement)],
+    ];
+    if(path===syncPath) {
+      // Preserve both slots and their single reviewed expression. Splitting
+      // or reordering it is a source contract change even if semantically
+      // equivalent; review together with the dispatcher and quota budget.
+      for(const altered of [["52 * * * *"],["52,7 * * * *"],["7 * * * *","52 * * * *"]]){
+        cases.push([source.replace(original,"crons = "+JSON.stringify(altered)),
+          altered.reduce((ledger,cron)=>append(ledger,path,cron),missingLedger)]);
+      }
+    }
+    for(const [changed,ledger] of cases){
+      assert.notEqual(changed,source);
+      assert.throws(()=>extractConfigRows(changed,path),/missing retained background Cron schedule/);
+      for(const markdown of [docs,ledger]){
+        assert.throws(()=>checkResidualInventory({sources:{[path]:changed},markdown}),
+          /missing retained background Cron schedule/);
+      }
+    }
+    // Existing schedule may appear in either position; additional
+    // declarations are still audited by matching rows and the five-Cron cap.
+    for(const expressions of [[required,"45 * * * *"],["45 * * * *",required]]){
+      const changed=source.replace(original,"crons = "+JSON.stringify(expressions));
+      const missing=checkResidualInventory({sources:{[path]:changed}});
+      assert.deepEqual(missing.missing.filter(r=>r.kind==="cron").map(r=>r.value),["45 * * * *"]);
+      assert.deepEqual(missing.stale,[]);
+      const matched=checkResidualInventory({sources:{[path]:changed},markdown:append(docs,path,"45 * * * *")});
+      assert.deepEqual(matched.missing,[]);
+      assert.deepEqual(matched.stale,[]);
+      assert.equal(matched.declaredCount,52);
+    }
+    // TOML source quoting is not part of the actual Cron expression.
+    const literal=source.replace(original,"crons = ['"+required+"']");
+    const same=checkResidualInventory({sources:{[path]:literal}});
+    assert.deepEqual(same.missing,[]);
+    assert.deepEqual(same.stale,[]);
+    assert.equal(same.declaredCount,51);
+  }
+});
