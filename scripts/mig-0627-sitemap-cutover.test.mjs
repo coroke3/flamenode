@@ -741,7 +741,7 @@ test("MIG-0627 U02a: mixed-case index aliases cannot advertise non-emitted creat
     page:async (...args)=>{pageReads++;return fixture.page(...args)},
   });
   assert.deepEqual([...build.users.keys()],["miku_producer","minimal_user"]);
-  assert.deepEqual(build.index.map(row=>row.x_id),["@MIKU_PRODUCER","Miku_Producer","MINIMAL_USER"]);
+  assert.deepEqual(build.index.map(row=>row.x_id),["miku_producer","minimal_user"]);
   const reads=[indexReads,profileReads,pageReads];
   assert.deepEqual(reads,[1,3,0]);
   const creators=sitemapRowsForEmittedCreatorPages(build.index,build.users);

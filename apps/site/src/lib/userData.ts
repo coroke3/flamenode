@@ -134,9 +134,14 @@ export async function loadUserBuildDataFrom(source: UserPayloadSource): Promise<
   const normalizedIndex = indexPayload ? normalizeStaticUsersIndex(indexPayload) : null;
   const index = normalizedIndex?.items ?? null;
   const users = new Map<string, UserBuildEntry>();
+  const attempted = new Set<string>();
+  const listed: StaticUsersIndexEntry[] | null = index ? [] : null;
   for (const entry of index ?? []) {
     const id = normalizeXId(entry.x_id);
-    if (!X_ID_PATTERN.test(id) || users.has(id)) continue;
+    if (!X_ID_PATTERN.test(id) || attempted.has(id)) continue;
+    // Admit a canonical identity once, including an omitted profile. Aliases
+    // must not amplify missing-profile reads or retry a denied build receipt.
+    attempted.add(id);
     const payload = await source.profile(id);
     const profile = payload ? normalizeStaticUserProfile(payload) : null;
     // A profile object that names another user is a producer error: never publish it under this URL.
@@ -154,9 +159,10 @@ export async function loadUserBuildDataFrom(source: UserPayloadSource): Promise<
       worksPages: await loadPages(source, id, "works", profile.works.total, STATIC_USER_WORKS_PAGE_SIZE),
       collabsPages: await loadPages(source, id, "collabs", profile.collabs.total, STATIC_USER_COLLABS_PAGE_SIZE),
     });
+    // The page emitter, search JSON and initial Island must use the same
+    // canonical ID inventory. Keep the first admitted row's metadata/order.
+    listed?.push({ ...entry, x_id: id });
   }
-  // The index lists only creators that have a page: a card must not lead to the gateway 404.
-  const listed = index ? index.filter((entry) => users.has(normalizeXId(entry.x_id))) : null;
   // Preserve the sitemap's previous Number(raw generated_at) semantics (including
   // sub-second fractions). normalizeStaticUsersIndex intentionally floors it for
   // user views; using that projection here silently changes sitemap lastmod.
