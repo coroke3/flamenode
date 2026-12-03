@@ -493,13 +493,13 @@ test("SA-056/057: bounded reference CAS seeks expected IDs and denies foreign-ev
         add(slot("foreign-video",{event_id:"foreign",video_id:"other-video"}));
         assert.equal(check(),1);
         for(const phantom of [slot("extra",{event_id:"foreign"}),slot(null,{event_id:"foreign"})]){
-          db.exec("SAVEPOINT late_ref");
+          add(phantom);
           try {
-            add(phantom);
-            assert.throws(check,/malformed JSON/i);
             const before=db.prepare("SELECT * FROM slots ORDER BY id").all();
+            assert.throws(check,/malformed JSON/i);
+            assert.throws(()=>execute(db,p),/malformed JSON/i);
             assert.deepEqual(db.prepare("SELECT * FROM slots ORDER BY id").all(),before);
-          } finally {db.exec("ROLLBACK TO late_ref; RELEASE late_ref");}
+          } finally {db.prepare("DELETE FROM slots WHERE id IS ?").run(phantom.id);}
         }
         // A disappeared reference outside the selected group must still
         // fail even when the total count is preserved by a replacement.
