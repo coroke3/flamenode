@@ -19,6 +19,7 @@ import {
   QUEUE_NAMES,
   QUEUE_BINDING_NAMES,
 } from "../src/lib/queues/wakeBudget.ts";
+import { R2_FREE_TIER_LIMITS } from "./report-free-tier-r2-usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OFFICIAL_FREE_LIMITS = Object.freeze({
@@ -111,6 +112,12 @@ console.log(
       },
       workersCpuMsPerRequest: OFFICIAL_FREE_LIMITS.workersCpuMsPerRequest,
       staticAssetsRunWorkerFirst: false,
+      r2: {
+        status: "NOT_VERIFIED",
+        limits: R2_FREE_TIER_LIMITS,
+        reportCommand: "node scripts/report-free-tier-r2-usage.mjs",
+        reason: "Static configuration cannot measure account-wide R2 usage; adaptive analytics and storage-class attribution require owner Dashboard/billing reconciliation.",
+      },
     },
     null,
     2,

@@ -205,3 +205,14 @@ public global collection は R2 miss 後に degraded D1へ進む前に、R2現�
 Queue wake の失敗テレメトリは best-effort とする。同じ `kind` の書込みは isolate 内の短い期間でまとめ、reason が変わった場合も同一キーの1秒レート制限を過ぎてから記録する。Queue の retry 挙動は変更せず、KV の書込み制限だけを守る。
 
 公開 visibility manifest は、R2 オブジェクトの `size` が1 MiB上限を超えている場合、本文をbufferする前に拒否する。R2 miss の circuit 記録は best-effort とし、利用可能なら request の `waitUntil` へ登録する。miss は isolate 内でまとめてから KV counter を更新する。
+
+
+## R2 monthly usage report (read-only)
+
+- 実行: `node scripts/report-free-tier-r2-usage.mjs`。現在のUTC月初から実行時刻までを対象にする。R2の月次Free枠（Standard storage 10 GB-month、Class A 1,000,000、Class B 10,000,000）を確認するための観測レポートであり、PASS判定ではない。
+- 環境変数: `CLOUDFLARE_ACCOUNT_ID` と `CLOUDFLARE_API_TOKEN`。対象Accountに限定し `Account Analytics: Read` のみを付与する。trusted shell / secret managerから注入し、repository、CLI引数、ログ、GitHub Actions secretsへ保存しない。
+- GraphQLの `r2OperationsAdaptiveGroups` と `r2StorageAdaptiveGroups` のみを照会する。R2 binding / S3 API / REST APIによるbucket・objectのGET/PUT/DELETE/LIST、bucket・binding・route変更は行わない。
+- Class A / Class B / free operationはCloudflare Pricingのoperation一覧で分類する。DeleteObject / DeleteBucket / AbortMultipartUploadはfree、401/403は非課金として分離し、その他の既知operationの失敗は保守的に課金側へ数える。未知operation、response status欠落、malformed row、GraphQL/API error、10,000行上限到達は全体を `NOT_VERIFIED` にする。
+- Storageはbucket/dayごとのpayload + metadataを集計し、月日数で割ったGB-monthのlower boundを表示する。AnalyticsにStandard / Infrequent Accessの確実な帰属がないため、storage比較は常に `NOT_VERIFIED`。欠損bucket/dayをゼロとして受入判定しない。
+- レポート全体は常に `NOT_VERIFIED`。operation推計が月次枠を超えた場合は `POTENTIAL_OVER_LIMIT` として警告するが、下回ってもPASSではない。ownerが同じbilling periodをDashboard Metricsとusage/billing viewで照合し、画面値・差異・確認時刻を記録する。CostGuard / `operation_mode` は自動変更しない。
+- Free tierはStandard storageのみ。egressはfree。R2 pricing / metricsの最新値とbilling正本を優先する。
