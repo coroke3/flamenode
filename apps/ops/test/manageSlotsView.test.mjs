@@ -1511,3 +1511,55 @@ test("MIG-0722 U03a-4: form and list callbacks pass through one canonical intent
     { ok: false, message: "枠操作の入力を確認してください。" });
   assert.equal(calls.length, 3, "invalid event/slot targets never reach any adapter");
 });
+
+test("MIG-0722 U02b: display-only legacy slot IDs cannot select or dispatch a different row", async () => {
+  const bad = [" a ", "a ", " a", "", ".", "..", "a/b", "a\\b", "a\0b", "\ud800"];
+  const cases = ["available", "reserved", "submitted"];
+  const calls = [];
+  const actions = { onGenerate: async () => ({ ok: true }), onClearAvailable: async () => ({ ok: true }),
+    onAction: async operation => { calls.push(operation); return { ok: true }; }, canManageSubmittedSlots: true };
+  const bound = bindSlotWriteIntents("ev1", actions);
+  for (const status of cases) {
+    const rows = [slot("a", { event_id: "ev1", status }), ...bad.map((id, i) =>
+      slot(id, { event_id: "ev1", status, slot_label: "Legacy " + i }))];
+    const singleKind = status === "available" ? "delete" : status === "reserved" ? "release" : "force-release-submitted";
+    const batchKind = status === "available" ? "batch-delete" : status === "reserved" ? "batch-release" : "batch-label";
+    const op = slotIds => ({ kind: batchKind, slotIds, ...(batchKind === "batch-label" ? { label: "Label" } : {}) });
+    for (const id of bad) {
+      assert.equal(validateSlotListOperation(rows, "ev1", { kind: singleKind, slotId: id }, true), false);
+      assert.equal(validateSlotListOperation(rows, "ev1", op([id]), true), false);
+      assert.equal(validateSlotListOperation(rows, "ev1", op(["a", id]), true), false);
+      assert.equal((await bound.onAction(op([id]))).ok, false);
+    }
+    assert.equal(validateSlotListOperation(rows, "ev1", { kind: singleKind, slotId: "a" }, true), true);
+    assert.equal(validateSlotListOperation(rows, "ev1", op(["a"]), true), true);
+  }
+  assert.equal(calls.length, 0);
+  await withSlotDom(async (dom, root) => {
+    const rows = [slot("a", { event_id: "ev1", slot_label: "Exact" }),
+      slot(" a ", { event_id: "ev1", slot_label: "Legacy alias" }),
+      slot("bad/id", { event_id: "ev1", slot_label: "Legacy slash" }),
+      slot("other", { event_id: "ev2", slot_label: "Foreign" })];
+    await React.act(async () => root.render(React.createElement(MemoryRouter, null,
+      React.createElement(SlotList, { eventId: "ev1", slots: rows, partGapMinutes: 15,
+        parts: [], onAction: bound.onAction }))));
+    const doc = dom.window.document;
+    const rendered = [...doc.querySelectorAll("tbody tr")];
+    assert.equal(rendered.length, rows.length, "invalid targets remain readable");
+    assert.match(rendered[1].textContent, /Legacy alias/);
+    for (const tr of rendered.slice(1)) {
+      assert.equal(tr.querySelector('input[type="checkbox"]').disabled, true);
+      assert.equal(tr.querySelector("button").disabled, true);
+    }
+    const findButton = text => [...doc.querySelectorAll("button")].find(b => b.textContent.trim() === text);
+    await React.act(async () => rendered[1].querySelector("button").click());
+    assert.equal(doc.querySelector('[role="alertdialog"]'), null);
+    await React.act(async () => doc.querySelector('input[aria-label="すべて選択"]').click());
+    assert.equal(doc.querySelectorAll('tbody input:checked').length, 1);
+    assert.match(doc.body.textContent, /1件選択中/);
+    await React.act(async () => findButton("空き枠を削除 (1)").click());
+    assert.equal(calls.length, 0);
+    await React.act(async () => findButton("実行する").click());
+    assert.deepEqual(calls, [{ kind: "batch-delete", slotIds: ["a"] }]);
+  });
+});

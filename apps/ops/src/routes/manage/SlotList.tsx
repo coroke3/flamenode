@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import type { ManageSlotRow } from "@flamenode/contracts";
 import { partLabels } from "./slotParts.js";
 import { ConfirmDialog } from "../../components/shared/ConfirmDialog.js";
+import { isSlotWriteId } from "../../api/slotWriteIntent.js";
 
 const STATUS_LABELS = Object.freeze({
   available: "空き",
@@ -70,9 +71,11 @@ export function validateSlotListOperation(
   operation: SlotListOperation,
   canManageSubmittedSlots = false,
 ): boolean {
-  // Only rows from the currently visible authorized event may be acted on.
+  // Only exact, addressable rows from the currently visible authorized event
+  // may be acted on. Display-only legacy IDs must never alias another row.
+  if (!isSlotWriteId(eventId)) return false;
   const byId = new Map<string, ManageSlotRow>(
-    slots.filter(row => row.event_id === eventId).map(row => [row.id, row]),
+    slots.filter(row => row.event_id === eventId && isSlotWriteId(row.id)).map(row => [row.id, row]),
   );
   if ("slotId" in operation) {
     const slot = byId.get(operation.slotId);
@@ -142,12 +145,14 @@ export function SlotList({ eventId, slots, partGapMinutes, parts, onAction,
       if (contextRef.current === context) contextRef.current = null;
     };
   }, [context]);
-  const visibleIds = slots.filter(row => row.event_id === eventId).map(row => row.id);
+  const selectableRows = slots.filter(row => isSlotWriteId(eventId) &&
+    row.event_id === eventId && isSlotWriteId(row.id));
+  const visibleIds = selectableRows.map(row => row.id);
   const visibleSelected = visibleIds.filter(id => selected.has(id));
-  const selectedAvailable = slots.filter(row => selected.has(row.id) &&
-    row.event_id === eventId && row.status === "available").map(row => row.id);
-  const selectedReserved = slots.filter(row => selected.has(row.id) &&
-    row.event_id === eventId && row.status === "reserved").map(row => row.id);
+  const selectedAvailable = selectableRows.filter(row => selected.has(row.id) &&
+    row.status === "available").map(row => row.id);
+  const selectedReserved = selectableRows.filter(row => selected.has(row.id) &&
+    row.status === "reserved").map(row => row.id);
   const limited = visibleSelected.length > MAX_ATOMIC_SELECTION;
   const displayLabel = label.trim();
   const confirm = (op: SlotListOperation) => {
@@ -253,8 +258,9 @@ export function SlotList({ eventId, slots, partGapMinutes, parts, onAction,
       <table className="fn-table manage-slot-table">
         <thead><tr>
           {onAction && <th scope="col"><input type="checkbox" aria-label="すべて選択"
-            disabled={busy} checked={visibleIds.length > 0 && visibleIds.every(id => selected.has(id))}
+            disabled={busy || visibleIds.length === 0} checked={visibleIds.length > 0 && visibleIds.every(id => selected.has(id))}
             onChange={event => {
+              if (busy || visibleIds.length === 0) return;
               setPending(null);
               setSelected(event.target.checked ? new Set(visibleIds) : new Set());
             }} /></th>}
@@ -264,11 +270,13 @@ export function SlotList({ eventId, slots, partGapMinutes, parts, onAction,
         </tr></thead>
         <tbody>{slots.map(slot => {
           const videoHref = slotVideoHref(eventId, slot);
+          const selectable = isSlotWriteId(eventId) && slot.event_id === eventId && isSlotWriteId(slot.id);
           return <tr key={slot.id}>
-            {onAction && <td><input type="checkbox" disabled={busy || slot.event_id !== eventId}
+            {onAction && <td><input type="checkbox" disabled={busy || !selectable}
               aria-label={`枠 ${slot.slot_label ?? slot.id} を選択`}
-              checked={slot.event_id === eventId && selected.has(slot.id)}
+              checked={selectable && selected.has(slot.id)}
               onChange={event => {
+                if (busy || !selectable) return;
                 setPending(null);
                 setSelected(previous => {
                   const next = new Set(previous);
@@ -307,14 +315,14 @@ export function SlotList({ eventId, slots, partGapMinutes, parts, onAction,
             {onAction && <td>
               {slot.status === "submitted" && canManageSubmittedSlots &&
                 <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm"
-                  disabled={busy || slot.event_id !== eventId}
+                  disabled={busy || !selectable}
                   onClick={() => confirm({ kind: "release-submitted-video", slotId: slot.id })}>
                   作品のみ解放
                 </button>}
               {(slot.status === "available" || slot.status === "reserved" ||
                 (slot.status === "submitted" && canManageSubmittedSlots)) &&
                 <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm"
-                  disabled={busy || slot.event_id !== eventId}
+                  disabled={busy || !selectable}
                   onClick={() => confirm({
                     kind: slot.status === "available" ? "delete"
                       : slot.status === "reserved" ? "release" : "force-release-submitted",

@@ -242,3 +242,26 @@ test("MIG-0722 U03a: indexed batch collection cannot change target set during va
   assert.deepEqual(plan(Array(501).fill("a"))?.body, { slot_ids: ["a"] });
   assert.equal(plan(["a", "b", "c", "d", "a"]), null);
 });
+
+test("MIG-0722 U03a: confirmed selection never normalizes into another slot identity", () => {
+  for (const kind of ["batch-delete", "batch-release", "batch-label"]) {
+    const op = slotIds => ({ kind, slotIds, ...(kind === "batch-label" ? { label: " Label " } : {}) });
+    for (const ids of [[" a "], ["a "], [" a"], ["a", " a "], ["a", "a"], ["a", "a", "b"]]) {
+      assert.ok(planSlotListAction("ev1", op(ids)), "ordinary contract normalization is preserved");
+      assert.equal(planSlotListAction("ev1", op(ids), true), null, JSON.stringify(ids));
+    }
+    for (const ids of [["a"], ["a", "b", "c"], ["日本語", "%2e%2e", "internal space"]]) {
+      const exact = planSlotListAction("ev1", op(ids), true);
+      assert.deepEqual(exact?.body.slot_ids, ids);
+      if (kind === "batch-label") assert.equal(exact.body.label, "Label");
+    }
+    for (const ids of [[""], ["."], [".."], ["a/b"], ["a\\b"], ["a\0b"], ["\ud800"], ["a", , "b"], ["a","b","c","d"]]) {
+      assert.equal(planSlotListAction("ev1", op(ids), true), null);
+    }
+    let reads = 0;
+    const changing = ["a"];
+    Object.defineProperty(changing, 0, { get() { return ++reads === 1 ? " a " : "a"; } });
+    assert.equal(planSlotListAction("ev1", op(changing), true), null);
+    assert.equal(reads, 1);
+  }
+});

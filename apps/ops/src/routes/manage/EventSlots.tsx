@@ -58,7 +58,8 @@ export function bindSlotWriteIntents(eventId: string, actions: SlotWriteActions)
         : Promise.resolve({ ok: false, message: INVALID_SLOT_WRITE_MESSAGE });
     },
     onAction: operation => {
-      const intent = planSlotListAction(eventId, operation);
+      // Operations originate from confirmed row identities, not free-form IDs.
+      const intent = planSlotListAction(eventId, operation, true);
       const normalized = intent ? slotListOperationFromIntent(intent) : null;
       return normalized
         ? actions.onAction(normalized)

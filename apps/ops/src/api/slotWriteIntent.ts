@@ -21,7 +21,7 @@ export type SlotWriteIntent =
       body: { slot_ids: string[]; label: string } };
 
 /** Only valid, single path-segment IDs may eventually be encoded for a URL. */
-function validId(id: unknown): id is string {
+export function isSlotWriteId(id: unknown): id is string {
   if (typeof id !== "string" || id.length === 0 || id !== id.trim() ||
       id === "." || id === ".." || id.includes("/") || id.includes("\\") ||
       id.includes("\0")) return false;
@@ -65,7 +65,7 @@ export function parseSlotGenerateJstSeconds(value: unknown): number | null {
 }
 
 /** Normalize batch IDs exactly as MIG-0656 U01: trim, de-duplicate, then cap at 3. */
-function slotIds(input: unknown): string[] | null {
+function slotIds(input: unknown, exactSelection: boolean): string[] | null {
   if (!Array.isArray(input)) return null;
   // The UI sends a real array, not an iterator or a changing collection.
   // Preserve CURRENT's trim/dedupe-before-three rule without reading a
@@ -78,7 +78,10 @@ function slotIds(input: unknown): string[] | null {
     const raw: unknown = input[i];
     if (typeof raw !== "string") return null;
     const id = raw.trim();
-    if (!validId(id)) return null;
+    if (!isSlotWriteId(id)) return null;
+    // A confirmed row selection is an exact identity set, not free-form
+    // input. Do not silently trim or collapse it into different targets.
+    if (exactSelection && (id !== raw || normalized.includes(id))) return null;
     if (!normalized.includes(id)) normalized.push(id);
     if (normalized.length > 3) return null;
   }
@@ -89,7 +92,7 @@ function slotIds(input: unknown): string[] | null {
 export function planSlotGenerate(
   eventId: string, request: SlotGenerateRequest,
 ): SlotWriteIntent | null {
-  if (!validId(eventId) || !request || typeof request !== "object") return null;
+  if (!isSlotWriteId(eventId) || !request || typeof request !== "object") return null;
   try {
     // Snapshot each field once. A legacy/injected request can change getters
     // between validation and construction; the staged body must contain
@@ -131,19 +134,19 @@ export function planSlotGenerate(
 }
 
 export function planSlotClearAvailable(eventId: string): SlotWriteIntent | null {
-  return validId(eventId) ? { action: "deleteAvailableSlots", eventId, body: {} } : null;
+  return isSlotWriteId(eventId) ? { action: "deleteAvailableSlots", eventId, body: {} } : null;
 }
 
 /** Map UI operation names to the actual nine MIG-0656 JSON contract keys. */
 export function planSlotListAction(
-  eventId: string, operation: SlotListOperation,
+  eventId: string, operation: SlotListOperation, exactSelection = false,
 ): SlotWriteIntent | null {
-  if (!validId(eventId) || !operation || typeof operation !== "object") return null;
+  if (!isSlotWriteId(eventId) || !operation || typeof operation !== "object") return null;
   try {
     const kind = operation.kind;
     if ("slotId" in operation) {
       const slotId = operation.slotId;
-      if (!validId(slotId)) return null;
+      if (!isSlotWriteId(slotId)) return null;
       switch (kind) {
         case "delete":
           return { action: "deleteSlot", eventId, slotId, body: {} };
@@ -157,7 +160,7 @@ export function planSlotListAction(
       }
     }
     if (!("slotIds" in operation)) return null;
-    const ids = slotIds(operation.slotIds);
+    const ids = slotIds(operation.slotIds, exactSelection);
     if (!ids) return null;
     switch (kind) {
       case "batch-delete":
