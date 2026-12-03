@@ -1507,6 +1507,10 @@ test("shared admission does not transfer a shadowed actor image", async () => {
     'SELECT u.discord_id, u.name AS discord_name, u.active_x_user_id, u.image AS user_image, x.x_name, x.icon_url AS x_icon_url FROM "user" u LEFT JOIN x_users x ON x.id = u.active_x_user_id WHERE u.id = ?'
   );
   const rows = [];
+  let decode = value => value;
+  const decodedActor = row => ({
+    ...row, x_icon_url: decode(row.x_icon_url), user_image: decode(row.user_image),
+  });
   const prepare = d1.db.prepare.bind(d1.db);
   const db = {
     ...d1.db,
@@ -1521,26 +1525,41 @@ test("shared admission does not transfer a shadowed actor image", async () => {
             first: async (...args) => {
               const row = await bound.first(...args);
               rows.push(row);
-              return row;
+              return row ? decodedActor(row) : row;
             },
           };
         },
       };
     },
   };
-  for (const icon of [null, "", "https://i/x.png", "\u0000hidden", "a\u0000tail", "\u65e5\ud83d\ude00"]) {
-    const image = icon === "https://i/x.png" ? "u".repeat(100000) : "https://i/u.png";
+  const cases = [
+    [null, true], ["", true], ["https://i/x.png", false],
+    ["\u0000hidden", true], ["a\u0000tail", false], ["\u65e5\ud83d\ude00", false],
+    ["\ufeff", true], ["\ufeff\u0000", true], ["\ufeff\u0000tail", true],
+    ["\ufeffa", false], ["\ufeff\ufeff", false], ["\ufeff\u65e5\ud83d\ude00", false],
+    ["\ufeff" + "a".repeat(100000), false], ["\ufeff\u0000" + "a".repeat(100000), true],
+  ];
+  for (const [icon, retain] of cases) {
+    const image = "u".repeat(100000);
     setImage.run(image, "admin-1");
     setIcon.run(icon);
     const oldRow = canonical.get("admin-1");
-    for (const joined of [false, true]) {
-      const before = d1.stats.reads;
-      const snapshot = await loadTosState(db, "admin-1", undefined, joined);
-      assert.ok(snapshot);
-      assert.equal(snapshot.actor_snapshot_json, JSON.stringify(actorSnapshotFromRow(oldRow)));
-      assert.equal(d1.stats.reads - before, 1);
-      assert.equal(rows.at(-1).user_image,
-        oldRow.x_icon_url ? null : oldRow.user_image);
+    for (const stripBom of [false, true]) {
+      for (const prefixNul of [false, true]) {
+        decode = value => {
+          if (typeof value !== "string") return value;
+          const text = prefixNul ? value.split("\u0000", 1)[0] : value;
+          return stripBom ? text.replace(/^\ufeff/, "") : text;
+        };
+        for (const joined of [false, true]) {
+          const before = d1.stats.reads;
+          const snapshot = await loadTosState(db, "admin-1", undefined, joined);
+          assert.ok(snapshot);
+          assert.equal(snapshot.actor_snapshot_json, JSON.stringify(actorSnapshotFromRow(decodedActor(oldRow))));
+          assert.equal(d1.stats.reads - before, 1);
+          assert.equal(rows.at(-1).user_image, retain ? oldRow.user_image : null);
+        }
+      }
     }
   }
 });

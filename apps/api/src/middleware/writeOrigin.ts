@@ -358,6 +358,9 @@ export async function loadTosState(
   // actorSnapshotFromRow prefers a nonempty X icon over the user image.
   // Do not transfer a shadowed fallback image. TEXT length (rather than BLOB
   // length) conservatively keeps the fallback for leading-NUL legacy text.
+  // A leading BOM alone or immediately followed by NUL can also decode to
+  // empty under a BOM-stripping / NUL-prefix decoder. Retain the exact
+  // fallback in those cases; never normalize either source image.
   const row = await db
     .prepare(
       `SELECT
@@ -396,6 +399,9 @@ export async function loadTosState(
          u."discord_id" AS discord_id, u."name" AS discord_name,
          u."active_x_user_id" AS active_x_user_id,
          CASE WHEN typeof(x."icon_url") = 'text' AND length(x."icon_url") > 0
+           AND (substr(CAST(x."icon_url" AS BLOB), 1, 3) <> X'EFBBBF'
+             OR (length(CAST(x."icon_url" AS BLOB)) > 3
+               AND substr(CAST(x."icon_url" AS BLOB), 4, 1) <> X'00'))
            THEN NULL ELSE u."image" END AS user_image,
          x."x_name" AS x_name, x."icon_url" AS x_icon_url${activeXColumns}${costGuardColumns}
        FROM "user" u
