@@ -9,6 +9,7 @@ const { flushSync } = await import("react-dom");
 const { createRoot } = await import("react-dom/client");
 const READ_SCOPE = "a".repeat(64);
 const OPTIONS_SNAPSHOT_AT = 1_700_000_000;
+const NO_ATTACHMENTS = { eventIds: [], events: [] };
 const { MemoryRouter } = await import("react-router-dom");
 
 const access = (over = {}) => ({
@@ -86,7 +87,7 @@ test("both canonical reads encode the video segment and use the same abortable p
   });
   const signal = new AbortController().signal;
   assert.deepEqual(await api.getPage("id/?#%", "admin", signal), { status: "ok", data: page });
-  assert.deepEqual(await api.getFormOptions("id/?#%", "event", READ_SCOPE, signal), { status: "ok", data: options() });
+  assert.deepEqual(await api.getFormOptions("id/?#%", "event", READ_SCOPE, signal, NO_ATTACHMENTS), { status: "ok", data: options() });
   assert.deepEqual(calls.map(([path]) => path), [
     "/api/personal/edit/id%2F%3F%23%25?privileged=admin",
     "/api/personal/edit/id%2F%3F%23%25/form-options?privileged=event",
@@ -112,7 +113,7 @@ test("canonical edit reads reject redirects before accepting another route's JSO
   });
   const signal = new AbortController().signal;
   assert.deepEqual(await api.getPage("video-1", "normal", signal), { status: "unavailable" });
-  assert.deepEqual(await api.getFormOptions("video-1", "normal", READ_SCOPE, signal), { status: "unavailable" });
+  assert.deepEqual(await api.getFormOptions("video-1", "normal", READ_SCOPE, signal, NO_ATTACHMENTS), { status: "unavailable" });
   assert.deepEqual(seen, [
     ["/api/personal/edit/video-1", "error"],
     ["/api/personal/edit/video-1/form-options", "error"],
@@ -137,7 +138,7 @@ test("canonical edit statuses, MIME and schemas govern both read results", async
   ]) {
     const api = createVideoEditApi(async () => reply());
     assert.equal((await api.getPage("video-1", "normal", signal)).status, expected);
-    assert.equal((await api.getFormOptions("video-1", "normal", READ_SCOPE, signal)).status, expected);
+    assert.equal((await api.getFormOptions("video-1", "normal", READ_SCOPE, signal, NO_ATTACHMENTS)).status, expected);
   }
 });
 
@@ -166,7 +167,7 @@ test("options aggregate cursors 0, 1 and 101 in order, including an empty page a
     return json(page);
   });
   const signal = new AbortController().signal;
-  assert.deepEqual(await api.getFormOptions("video-1", "event", READ_SCOPE, signal), {
+  assert.deepEqual(await api.getFormOptions("video-1", "event", READ_SCOPE, signal, NO_ATTACHMENTS), {
     status: "ok",
     data: options({
       eventOptions: [eventOption("z"), eventOption("b"), eventOption("a")],
@@ -197,7 +198,7 @@ test("all 901 successive options offsets can be traversed and offset 900 still r
       offsets.push(offset);
       return json(offset === 900 ? finalPage : options({ truncated: true, nextOffset: offset + step }));
     });
-    const result = await api.getFormOptions("video-1", "normal", READ_SCOPE, signal);
+    const result = await api.getFormOptions("video-1", "normal", READ_SCOPE, signal, NO_ATTACHMENTS);
     assert.equal(result.status, expected);
     if (result.status === "ok") assert.deepEqual(result.data.eventOptions, [eventOption("last")]);
     assert.deepEqual(offsets, Array.from({ length: 900 / step + 1 }, (_, index) => index * step));
@@ -217,7 +218,7 @@ test("invalid and non-forward options cursors fail without more requests", async
       offsets.push(readOffset);
       return json(readOffset === offset ? invalid : options({ truncated: true, nextOffset: offset }));
     });
-    assert.deepEqual(await api.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal), { status: "unavailable" });
+    assert.deepEqual(await api.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal, NO_ATTACHMENTS), { status: "unavailable" });
     assert.deepEqual(offsets, offset === 0 ? [0] : [0, offset]);
   }
 });
@@ -236,7 +237,7 @@ test("duplicate event IDs and conflicting answer values fail closed on any page"
       offsets.push(offset);
       return json(offset === 0 && second ? { ...first, truncated: true, nextOffset: 1 } : second ?? first);
     });
-    assert.deepEqual(await api.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal), { status: "unavailable" });
+    assert.deepEqual(await api.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal, NO_ATTACHMENTS), { status: "unavailable" });
     assert.deepEqual(offsets, second ? [0, 1] : [0]);
   }
 });
@@ -258,7 +259,7 @@ test("options reject observed stage-answer drift on any continuation before publ
           offsets.push(offset);
           return json(pages[offset]);
         });
-        const result = await api.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal);
+        const result = await api.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal, NO_ATTACHMENTS);
         if (first !== middle || first !== last) {
           assert.deepEqual(result, { status: "unavailable" });
           assert.deepEqual(offsets, first !== middle ? [0, 1] : [0, 1, 2]);
@@ -277,10 +278,10 @@ test("options reject observed stage-answer drift on any continuation before publ
 test("form-options traversal binds every page to the edit-page scope and rejects attached overflow", async () => {
   const signal = new AbortController().signal;
   const mismatchedFirst = createVideoEditApi(async () => json(options({ readScope: "b".repeat(64) })));
-  assert.deepEqual(await mismatchedFirst.getFormOptions("video-1", "normal", READ_SCOPE, signal), { status: "unavailable" });
+  assert.deepEqual(await mismatchedFirst.getFormOptions("video-1", "normal", READ_SCOPE, signal, NO_ATTACHMENTS), { status: "unavailable" });
 
   const attachedOverflow = createVideoEditApi(async () => json(options({ attachedOptionsTruncated: true, truncated: true, nextOffset: 1 })));
-  assert.deepEqual(await attachedOverflow.getFormOptions("video-1", "normal", READ_SCOPE, signal), { status: "unavailable" });
+  assert.deepEqual(await attachedOverflow.getFormOptions("video-1", "normal", READ_SCOPE, signal, NO_ATTACHMENTS), { status: "unavailable" });
 
   const overflowOffsets = [];
   const lateOverflow = createVideoEditApi(async (path) => {
@@ -290,7 +291,7 @@ test("form-options traversal binds every page to the edit-page scope and rejects
       ? options({ eventOptions: [eventOption("first")], truncated: true, nextOffset: 1 })
       : options({ attachedOptionsTruncated: true, eventOptions: [eventOption("second")], truncated: true, nextOffset: 2 }));
   });
-  assert.deepEqual(await lateOverflow.getFormOptions("video-1", "normal", READ_SCOPE, signal), { status: "unavailable" });
+  assert.deepEqual(await lateOverflow.getFormOptions("video-1", "normal", READ_SCOPE, signal, NO_ATTACHMENTS), { status: "unavailable" });
   assert.deepEqual(overflowOffsets, [0, 1], "late attachment overflow must discard partial traversal and stop fetching");
 
   const paths = [];
@@ -300,7 +301,7 @@ test("form-options traversal binds every page to the edit-page scope and rejects
       ? options({ truncated: true, nextOffset: 1 })
       : options({ readScope: "b".repeat(64) }));
   });
-  assert.deepEqual(await changedContinuation.getFormOptions("video-1", "normal", READ_SCOPE, signal), { status: "unavailable" });
+  assert.deepEqual(await changedContinuation.getFormOptions("video-1", "normal", READ_SCOPE, signal, NO_ATTACHMENTS), { status: "unavailable" });
   assert.deepEqual(paths, [
     "/api/personal/edit/video-1/form-options",
     `/api/personal/edit/video-1/form-options?offset=1&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}`,
@@ -315,7 +316,7 @@ test("options continuation rejects a changed accepting-time anchor", async () =>
       ? options({ truncated: true, nextOffset: 1 })
       : options({ optionsSnapshotAt: OPTIONS_SNAPSHOT_AT + 1 }));
   });
-  assert.deepEqual(await api.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal), { status: "unavailable" });
+  assert.deepEqual(await api.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal, NO_ATTACHMENTS), { status: "unavailable" });
   assert.deepEqual(paths, [
     "/api/personal/edit/video-1/form-options",
     "/api/personal/edit/video-1/form-options?offset=1&readScope=" + READ_SCOPE + "&optionsSnapshotAt=" + OPTIONS_SNAPSHOT_AT,
@@ -858,4 +859,68 @@ test("MIG-0717 U02b2b preserves the CURRENT neutral EmptyState structure and spa
   assert.ok(action.classList.contains("fn-btn-primary"));
   assert.equal(panel.querySelector("h1"), null);
   assert.equal(container.querySelector(".fn-page--video-edit"), null);
+});
+
+test("MIG-0717 U01b: option traversal requires the complete existing attachment prefix from the edit page", async () => {
+  const attached = { eventIds: ["z", "a", "legacy-missing"], events: [
+    { id: "z", title: "primary first" }, { id: "a", title: "attached" },
+  ] };
+  const a = eventOption("a"), z = eventOption("z"), other = eventOption("open");
+  const full = options({ eventOptions: [a, z, other] });
+  const cases = [
+    [attached, [full], "ok", [0]],
+    [attached, [options({ eventOptions: [z, a], truncated: true, nextOffset: 1 }),
+      options({ eventOptions: [other] })], "ok", [0, 1]],
+    [attached, [options({ eventOptions: [a, other] })], "unavailable", [0]],
+    [attached, [options({ eventOptions: [a], truncated: true, nextOffset: 1 }),
+      options({ eventOptions: [z] })], "unavailable", [0]],
+    [attached, [options({ eventOptions: [other, a, z] })], "unavailable", [0]],
+    [attached, [options({ eventOptions: [a, a, other] })], "unavailable", [0]],
+    [attached, [options({ eventOptions: [a, z, eventOption("legacy-missing")] })], "unavailable", [0]],
+    [attached, [options({ eventOptions: [a, z], truncated: true, nextOffset: 1 }),
+      options({ eventOptions: [eventOption("legacy-missing")] })], "unavailable", [0, 1]],
+    [attached, [options({ eventOptions: [a, z], truncated: true, nextOffset: 1 }),
+      options({ eventOptions: [z] })], "unavailable", [0, 1]],
+    [{ eventIds: ["legacy-missing"], events: [] }, [options()], "ok", [0]],
+    [{ eventIds: ["a", "a"], events: [{ id: "a" }] }, [full], "unavailable", []],
+    [{ eventIds: ["a"], events: [{ id: "a" }, { id: "a" }] }, [full], "unavailable", []],
+    [{ eventIds: ["a"], events: [{ id: "z" }] }, [full], "unavailable", []],
+  ];
+  for (const [attachment, pages, expected, expectedOffsets] of cases) {
+    const offsets = [];
+    const api = createVideoEditApi(async (path) => {
+      const offset = offsetOf(path);
+      offsets.push(offset);
+      return json(pages[offset]);
+    });
+    const result = await api.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal, attachment);
+    assert.equal(result.status, expected);
+    assert.deepEqual(offsets, expectedOffsets);
+    if (result.status === "ok") assert.deepEqual(result.data.eventOptions,
+      pages.flatMap((page) => page.eventOptions));
+  }
+});
+
+test("MIG-0717 U01b: missing attached form options suppress the private edit shell and stop continuation", async (t) => {
+  const calls = [];
+  const page = editPage({ eventIds: ["a", "z", "legacy-missing"],
+    events: [{ id: "z", title: "primary first" }, { id: "a", title: "attached" }],
+    permissionSummary: permissionSummary() });
+  const make = (complete) => createVideoEditApi(async (path) => {
+    calls.push(path);
+    if (!isOptions(path)) return json(page);
+    return json(complete ? options({ eventOptions: [eventOption("a"), eventOption("z")] })
+      : options({ eventOptions: [eventOption("a")], truncated: true, nextOffset: 1 }));
+  });
+  const { container, render } = await mountEdit(t, make(false));
+  assert.match(container.textContent, /画面の表示中に問題が発生しました/);
+  assert.doesNotMatch(container.textContent, /既存作品/);
+  assert.equal(container.querySelector("header, form, #video-collab-perms"), null);
+  assert.equal(overview(container), null);
+  assert.deepEqual(calls.filter(isOptions).map(offsetOf), [0]);
+  calls.length = 0;
+  await render({ api: make(true) });
+  assert.equal(container.querySelector("h1").textContent, "既存作品");
+  assert.ok(container.querySelector("#video-collab-perms"));
+  assert.deepEqual(calls.filter(isOptions).map(offsetOf), [0]);
 });

@@ -13,12 +13,14 @@ type EditReadScope = { videoId: string; mode: PrivilegeMode; signal: AbortSignal
 type OptionsPage = Extract<EditFormOptionsResponse, { kind: "ready" }>;
 type TraversedFormOptions = OptionsPage & { truncated: false; nextOffset: null; customAnswersTruncated: false; attachedOptionsTruncated: false };
 type CustomAnswer = OptionsPage["customAnswers"][string];
+// Stored attachment IDs and the title rows for events that still exist.
+type AttachedEvents = Pick<Extract<EditPageResponse, { kind: "edit" }>, "eventIds" | "events">;
 
 export type VideoEditResult<T> = ApiResult<T> | { status: "not_found" };
 
 export interface VideoEditApi {
   getPage(videoId: string, mode: PrivilegeMode, signal: AbortSignal): Promise<VideoEditResult<EditPageResponse>>;
-  getFormOptions(videoId: string, mode: PrivilegeMode, readScope: string, signal: AbortSignal): Promise<VideoEditResult<TraversedFormOptions>>;
+  getFormOptions(videoId: string, mode: PrivilegeMode, readScope: string, signal: AbortSignal, attached: AttachedEvents): Promise<VideoEditResult<TraversedFormOptions>>;
 }
 
 const UNAVAILABLE = { status: "unavailable" } as const;
@@ -83,7 +85,11 @@ function sameAnswer(previous: CustomAnswer, next: CustomAnswer): boolean {
 }
 
 // Keep cursor validation and accumulation together so only a complete traversal can publish options.
-async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { readScope: string }): Promise<VideoEditResult<TraversedFormOptions>> {
+async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { readScope: string }, attached: AttachedEvents): Promise<VideoEditResult<TraversedFormOptions>> {
+  const linkedIds = new Set(attached.eventIds);
+  const existingIds = new Set(attached.events.map((event) => event.id));
+  if (linkedIds.size !== attached.eventIds.length || existingIds.size !== attached.events.length ||
+      [...existingIds].some((id) => !linkedIds.has(id))) return UNAVAILABLE;
   const eventOptions = new Map<string, OptionsPage["eventOptions"][number]>();
   const customAnswers = new Map<string, CustomAnswer>();
   let firstPage: OptionsPage | undefined;
@@ -104,6 +110,14 @@ async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { read
         page.readScope !== scope.readScope ||
         (firstPage !== undefined && (page.optionsSnapshotAt !== firstPage.optionsSnapshotAt ||
           page.stagePermissionAnswers !== firstPage.stagePermissionAnswers))) return UNAVAILABLE;
+
+    // All existing attached events belong in the page-zero prefix. Compare sets:
+    // the edit title projection is primary-first; the options query orders by ID.
+    // Do not fabricate missing legacy event rows or accept their reappearance.
+    const prefixLength = offset === 0 ? existingIds.size : 0;
+    if (page.eventOptions.length < prefixLength ||
+        page.eventOptions.slice(0, prefixLength).some((event) => !existingIds.has(event.id)) ||
+        page.eventOptions.slice(prefixLength).some((event) => linkedIds.has(event.id))) return UNAVAILABLE;
 
     // The stage answers are a repeated edit snapshot, not optional suggestions. Reject observed
     // drift before accumulating; this is not a writer-complete generation or atomic snapshot.
@@ -146,6 +160,6 @@ export function createVideoEditApi(fetchFn: FetchLike = (input, init) => fetch(i
   return {
     getPage: (videoId, mode, signal) =>
       read(fetchFn, { videoId, mode, signal }, EditPageResponseSchema.safeParse),
-    getFormOptions: (videoId, mode, readScope, signal) => readFormOptions(fetchFn, { videoId, mode, readScope, signal }),
+    getFormOptions: (videoId, mode, readScope, signal, attached) => readFormOptions(fetchFn, { videoId, mode, readScope, signal }, attached),
   };
 }
