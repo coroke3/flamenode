@@ -863,7 +863,7 @@ async function bundleBuildFixture(t, { stats = statsA, existing = true, mutatePr
     };
     writeSnapshotDir(scratch, result);
     const file = path.join(scratch, entry.key);
-    if (mutateProduced) await mutateProduced({ file, result });
+    if (mutateProduced) await mutateProduced({ file, result, manifestFile: path.join(scratch, "manifest.json") });
     return result;
   };
   const run = async command => {
@@ -872,7 +872,8 @@ async function bundleBuildFixture(t, { stats = statsA, existing = true, mutatePr
     assert.equal(command.env.FLAMENODE_SNAPSHOT_GENERATION, "same-code-sha");
     if (existing) assert.equal(fs.readFileSync(output, "utf8"), prior);
     else assert.equal(fs.existsSync(output), false);
-    if (mutateAfterRun) await mutateAfterRun({ file: path.join(scratch, ABOUT_STATS_BUNDLE_KEY), runs: runs.length });
+    if (mutateAfterRun) await mutateAfterRun({ file: path.join(scratch, ABOUT_STATS_BUNDLE_KEY),
+      manifestFile: path.join(scratch, "manifest.json"), runs: runs.length });
   };
   return {
     env, output, prior, runs,
@@ -928,6 +929,43 @@ for (const stage of [1, 2]) {
     await assert.rejects(f.call(), /producer receipt mismatch/);
     assertBundleBuildFailure(f, stage);
   });
+}
+
+// Leave the payload and its digest intact: the on-disk admission policy is
+// independently consumed by Astro, and must agree with the producer receipt.
+for (const [name, mutate] of [
+  ["blocked key", file => {
+    const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+    manifest.blockedKeys.push(ABOUT_STATS_BUNDLE_KEY);
+    fs.writeFileSync(file, JSON.stringify(manifest, null, 2));
+  }],
+  ["missing allowed key", file => {
+    const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+    manifest.allowedKeys = [];
+    fs.writeFileSync(file, JSON.stringify(manifest, null, 2));
+  }],
+  ["same-length generation substitution", file => {
+    const original = fs.readFileSync(file, "utf8");
+    const changed = original.replace("same-code-sha", "same-code-shb");
+    assert.notEqual(changed, original);
+    assert.equal(Buffer.byteLength(changed), Buffer.byteLength(original));
+    fs.writeFileSync(file, changed);
+  }],
+  ["malformed manifest", file => fs.writeFileSync(file, "{broken")],
+  ["missing manifest", file => fs.unlinkSync(file)],
+  ["extra manifest bytes", file => fs.appendFileSync(file, " ")],
+  ["non-file manifest", file => { fs.unlinkSync(file); fs.mkdirSync(file); }],
+]) {
+  for (const stage of [0, 1, 2]) {
+    test("U02b build handoff rejects " + name + " at manifest boundary " + stage, async t => {
+      const f = await bundleBuildFixture(t, stage === 0
+        ? { mutateProduced: ({ manifestFile }) => mutate(manifestFile) }
+        : { mutateAfterRun: ({ manifestFile, runs }) => { if (runs === stage) mutate(manifestFile); } });
+      await assert.rejects(f.call(), /producer manifest file mismatch/);
+      assert.equal(f.produces, 1);
+      assertBundleBuildFailure(f, stage);
+    });
+  }
 }
 
 test("U02b build handoff preserves prior module on a failing build command", async t => {

@@ -8,6 +8,33 @@ import { ABOUT_STATS_BUNDLE_KEY, emitAboutStatsBundlePrototype, selectAboutStats
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
+// writeSnapshotDir publishes the manifest as JSON.stringify(manifest, null, 2).
+// Bind the on-disk admission policy to that producer result, not merely the
+// about-stats payload hash. Read at most the expected byte length plus one.
+function verifyManifestFile(snapshotDir, expected) {
+  const mismatch = () => new Error("about-stats bundle: producer manifest file mismatch");
+  let fd;
+  try {
+    fd = fs.openSync(path.join(snapshotDir, "manifest.json"), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size !== expected.byteLength) throw mismatch();
+    const chunk = Buffer.alloc(Math.min(expected.byteLength + 1, 64 * 1024));
+    let offset = 0;
+    while (offset < expected.byteLength) {
+      const count = fs.readSync(fd, chunk, 0, Math.min(chunk.byteLength, expected.byteLength - offset), null);
+      if (count === 0 || !chunk.subarray(0, count).equals(expected.subarray(offset, offset + count))) {
+        throw mismatch();
+      }
+      offset += count;
+    }
+    if (fs.readSync(fd, chunk, 0, 1, null) !== 0) throw mismatch();
+  } catch {
+    throw mismatch();
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 export async function buildAboutStatsBundlePrototype(args, options = {}) {
   const env = options.env ?? process.env;
   const produceSnapshot = options.produce ?? produceMain;
@@ -20,8 +47,10 @@ export async function buildAboutStatsBundlePrototype(args, options = {}) {
     || path.join(REPO, "apps/api/.wrangler/aboutStatsBundle.ts");
   let snapshotDir;
   let producerReceipt;
+  let manifestBytes;
   const verify = () => {
-    if (!snapshotDir || !producerReceipt) throw new Error("about-stats bundle: missing producer receipt");
+    if (!snapshotDir || !producerReceipt || !manifestBytes) throw new Error("about-stats bundle: missing producer receipt");
+    verifyManifestFile(snapshotDir, manifestBytes);
     const snapshotPath = path.join(snapshotDir, ABOUT_STATS_BUNDLE_KEY);
     if (!fs.existsSync(snapshotPath)) throw new Error("public build omitted the about-stats snapshot");
     return verifyAboutStatsBundleSnapshot({
@@ -34,7 +63,8 @@ export async function buildAboutStatsBundlePrototype(args, options = {}) {
     snapshotDir = produceArgs[outIndex + 1];
     const result = await produceSnapshot(produceArgs, options);
     producerReceipt = selectAboutStatsProducerReceipt(result);
-    // A substituted or malformed snapshot must not reach the Astro build.
+    manifestBytes = Buffer.from(JSON.stringify(result.manifest, null, 2), "utf8");
+    // Neither substituted payload nor a changed admission manifest may reach Astro.
     verify();
     return result;
   };
@@ -50,10 +80,13 @@ export async function buildAboutStatsBundlePrototype(args, options = {}) {
         verify();
       },
     });
-    if (!report.snapshotDir || report.snapshotDir !== snapshotDir || !producerReceipt
+    if (!report.snapshotDir || report.snapshotDir !== snapshotDir || !producerReceipt || !manifestBytes
       || report.generation !== producerReceipt.generation) {
       throw new Error("about-stats bundle: public build receipt mismatch");
     }
+    // Recheck the admission manifest immediately before emitting the module;
+    // the emitter independently revalidates the snapshot against its receipt.
+    verifyManifestFile(snapshotDir, manifestBytes);
     const snapshotPath = path.join(report.snapshotDir, ABOUT_STATS_BUNDLE_KEY);
     if (!fs.existsSync(snapshotPath)) throw new Error("public build omitted the about-stats snapshot");
     const emitted = emitAboutStatsBundlePrototype({

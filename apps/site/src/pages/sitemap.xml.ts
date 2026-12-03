@@ -2,12 +2,13 @@
  * MIG-0621 U03 — static Astro sitemap; no per-request DB/R2 reads.
  * All records are projected from build-time, public-only verified snapshots.
  */
-import { buildSitemapEntries, publishedSitemapRows, serializeSitemap } from "../lib/sitemap.ts";
+import { buildSitemapEntries, publishedSitemapRows, serializeSitemap, type SitemapCreator } from "../lib/sitemap.ts";
 import { siteOrigin } from "../lib/pageHead.ts";
 import { getEventBuildData } from "../lib/eventData.ts";
 import { loadUserBuildData } from "../lib/userData.ts";
 import { FIXTURE_VIDEO_DETAIL_PAYLOADS } from "../lib/videoFixtures.ts";
 import { extractYoutubeId } from "../../../../src/lib/youtube/id.ts";
+import { isCanonicalXId, normalizeXId } from "../../../../src/lib/utils/xid.ts";
 import { normalizeStaticVideoDetail } from "../../../../src/lib/publicData/staticVideoDetailCore.ts";
 import { snapshotAccessFromEnv, type SnapshotAccess } from "../lib/snapshotEnv.ts";
 import {
@@ -122,28 +123,60 @@ export async function loadSitemapCanonicalVideoPages(
       .filter(([id]) => !candidates || candidates.has(id))
       .map(([id, raw]) => canonicalVideoPage(id, raw, `fixture:${id}`));
   }
-  const manifest = access.options.manifest;
-  if (!manifest || manifest.schemaVersion !== 1 || manifest.generation !== access.options.generation ||
-    !Array.isArray(manifest.allowedKeys) || !Array.isArray(manifest.blockedKeys) ||
-    !manifest.allowedKeys.every((key) => typeof key === "string") ||
-    !manifest.blockedKeys.every((key) => typeof key === "string")) {
+  // Bind all detail reads to the same build-time admission policy and source.
+  // A readonly TypeScript view cannot prevent a caller from replacing these
+  // fields while the first asynchronous read is pending.
+  const source = access.source;
+  const sourceRead = source.read;
+  const options = access.options;
+  const generation = options.generation;
+  const manifest = options.manifest;
+  if (!manifest || manifest.schemaVersion !== 1 || manifest.generation !== generation ||
+    !Array.isArray(manifest.allowedKeys) || !Array.isArray(manifest.blockedKeys)) {
     throw new Error("[sitemap] configured snapshot manifest is invalid");
   }
+  const originalAllowed = manifest.allowedKeys;
+  const originalBlocked = manifest.blockedKeys;
+  const allowedKeys = [...originalAllowed];
+  const blockedKeys = [...originalBlocked];
+  if (!allowedKeys.every((key) => typeof key === "string") ||
+    !blockedKeys.every((key) => typeof key === "string")) {
+    throw new Error("[sitemap] configured snapshot manifest is invalid");
+  }
+  const pinnedManifest = { schemaVersion: 1 as const, generation, allowedKeys, blockedKeys };
+  const pinnedOptions = { ...options, generation, manifest: pinnedManifest };
+  const pinnedSource = { read: (key: string) => sourceRead.call(source, key) };
+  const assertStableAccess = (checkContents = false): void => {
+    if (access.source !== source || source.read !== sourceRead || access.options !== options ||
+      options.generation !== generation || options.manifest !== manifest ||
+      options.maxBytes !== pinnedOptions.maxBytes || options.metrics !== pinnedOptions.metrics ||
+      manifest.schemaVersion !== 1 || manifest.generation !== generation ||
+      manifest.allowedKeys !== originalAllowed || manifest.blockedKeys !== originalBlocked ||
+      originalAllowed.length !== allowedKeys.length || originalBlocked.length !== blockedKeys.length ||
+      (checkContents && (!allowedKeys.every((key, i) => originalAllowed[i] === key) ||
+        !blockedKeys.every((key, i) => originalBlocked[i] === key)))) {
+      throw new Error("[sitemap] snapshot access changed during detail projection");
+    }
+  };
   const pages: EmittedCanonicalVideoPage[] = [];
   // This build verified at most 500 index candidates. Drive detail lookup by
   // those IDs instead of scanning every allowed key and repeatedly searching
   // a potentially large blocked-key array. The independent page emitter still
   // validates all published pages and the route map.
-  const allowed = new Set(manifest.allowedKeys);
-  const blocked = new Set(manifest.blockedKeys);
+  const allowed = new Set(allowedKeys);
+  const blocked = new Set(blockedKeys);
   for (const id of candidates ?? []) {
     // Only keys that could be emitted by the static detail page are eligible.
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) continue;
     const key = `snapshot/video-detail/${id}.json`;
     if (!allowed.has(key) || blocked.has(key)) continue;
-    const payload = await loadVideoDetailPayload(access.source, key, access.options);
+    const payload = await loadVideoDetailPayload(pinnedSource, key, pinnedOptions);
+    assertStableAccess();
     pages.push(canonicalVideoPage(id, payload, key));
   }
+  // Compare array contents once, rather than rescanning a large manifest for
+  // every detail. Persistent in-place edits must not yield a sitemap result.
+  assertStableAccess(true);
   return pages;
 }
 
@@ -157,6 +190,24 @@ export function sitemapRowsForEmittedVideoPages(
   }
   return rows.filter((row) => canonical.has(row.id))
     .map((row) => ({ ...row, youtube_video_id: canonical.get(row.id) ?? null }));
+}
+
+/** The user pages emit the normalized Map keys, not the raw index handles.
+ * Preserve index order and metadata, but advertise only a canonical emitted URL.
+ */
+export function sitemapRowsForEmittedCreatorPages(
+  rows: readonly SitemapCreator[],
+  publishedUsers: ReadonlyMap<string, unknown>,
+): SitemapCreator[] {
+  const seen = new Set<string>();
+  const published: SitemapCreator[] = [];
+  for (const row of rows) {
+    const id = normalizeXId(row.x_id);
+    if (!isCanonicalXId(id) || !publishedUsers.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    published.push({ x_id: id, updated_at: row.updated_at });
+  }
+  return published;
 }
 
 export async function GET(): Promise<Response> {
@@ -191,7 +242,7 @@ export async function GET(): Promise<Response> {
     origin: siteOrigin(),
     videos: publishedVideos,
     events: publishedSitemapRows(events.index?.events ?? [], publishedEventIds),
-    creators: users.index ?? [],
+    creators: sitemapRowsForEmittedCreatorPages(users.index ?? [], users.users),
     generatedAt: [videos.generated_at, events.index?.generatedAt, userGeneratedAt],
   });
   return new Response(serializeSitemap(entries), {

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { sitemapVideosOrEmpty, sitemapRowsForEmittedVideoPages, loadSitemapCanonicalVideoPages } from "../apps/site/src/pages/sitemap.xml.ts";
+import { sitemapVideosOrEmpty, sitemapRowsForEmittedVideoPages, sitemapRowsForEmittedCreatorPages, loadSitemapCanonicalVideoPages } from "../apps/site/src/pages/sitemap.xml.ts";
 import { FIXTURE_VIDEO_DETAIL_PAYLOADS } from "../apps/site/src/lib/videoFixtures.ts";
 import { fixturePayloadSource, loadUserBuildDataFrom } from "../apps/site/src/lib/userData.ts";
 import { buildSitemapEntries } from "../apps/site/src/lib/sitemap.ts";
@@ -603,4 +603,121 @@ test("MIG-0627 U02a: sitemap captures the bounded index candidate set before det
     assert.equal(yielded, 501);
     if (access) assert.equal(access.options.metrics.reads, 0);
   }
+});
+
+
+test("MIG-0627 U02a: sitemap pins generation, source and admission policy during detail reads", async () => {
+  const ids = ["vid-aaa", "vid-bbb"];
+  const keys = ids.map(id => "snapshot/video-detail/" + id + ".json");
+  for (const mode of ["stable", "generation", "source", "read-method", "options", "manifest",
+    "block-append", "allow-in-place", "block-in-place", "byte-limit", "metric-sink"]) {
+    const fixture = accessWith();
+    const { access } = fixture;
+    access.options.manifest.allowedKeys.push(...keys);
+    access.options.manifest.blockedKeys.push("snapshot/video-detail/unrelated.json");
+    let release, entered, replacementReads = 0;
+    const paused = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { entered = resolve; });
+    access.source.read = async function(key) {
+      assert.equal(this, originalSource, "source read receiver must be preserved");
+      fixture.reads.push(key);
+      if (fixture.reads.length === 1) { entered(); await paused; }
+      const id = key.slice("snapshot/video-detail/".length, -".json".length);
+      return buildEnvelope(FIXTURE_VIDEO_DETAIL_PAYLOADS[id], {
+        key, generationId: mode === "generation" ? access.options.generation : generation,
+      });
+    };
+    const originalSource = access.source;
+    const otherRead = async key => {
+      replacementReads++;
+      return buildEnvelope(FIXTURE_VIDEO_DETAIL_PAYLOADS["vid-bbb"], { key });
+    };
+    const pending = loadSitemapCanonicalVideoPages(access, new Set(ids));
+    await started;
+    try {
+      switch (mode) {
+        case "generation": access.options.generation = "another-generation"; access.options.manifest.generation = "another-generation"; break;
+        case "source": access.source = { read: otherRead }; break;
+        case "read-method": access.source.read = otherRead; break;
+        case "options": access.options = { ...access.options }; break;
+        case "manifest": access.options.manifest = { ...access.options.manifest }; break;
+        case "block-append": access.options.manifest.blockedKeys.push(keys[1]); break;
+        case "allow-in-place": access.options.manifest.allowedKeys[1] = "snapshot/video-detail/changed.json"; break;
+        case "block-in-place": access.options.manifest.blockedKeys[0] = keys[1]; break;
+        case "byte-limit": access.options.maxBytes = 1; break;
+        case "metric-sink": access.options.metrics = newSnapshotBuildMetrics(); break;
+      }
+    } finally { release(); }
+    if (mode === "stable") {
+      assert.deepEqual((await pending).map(page => page.videoId), ids);
+      assert.deepEqual(fixture.reads, keys);
+      assert.equal(fixture.metrics.accepted, 2);
+    } else {
+      await assert.rejects(pending, mode === "generation"
+        ? /generation|schema or key mismatch/i : /snapshot access changed during detail projection/);
+      assert.equal(replacementReads, 0);
+      assert.ok(fixture.reads.length <= 2);
+      if (!["allow-in-place", "block-in-place"].includes(mode)) assert.equal(fixture.reads.length, 1);
+    }
+  }
+});
+
+
+test("MIG-0627 U02a: creator sitemap uses only emitted canonical user IDs", () => {
+  const key = "miku_producer";
+  for (const raw of [key, "MIKU_PRODUCER", "@Miku_Producer", "@@MIKU_PRODUCER", "  @Miku_Producer  "]) {
+    const first = {x_id:raw, updated_at:1760000000};
+    const rows = [first, {x_id:key, updated_at:1760000001},
+      {x_id:"MINIMAL_USER", updated_at:null}, {x_id:"@suspended_user", updated_at:1},
+      {x_id:"wrong/path", updated_at:2}, {x_id:"", updated_at:3},
+      {x_id:"a".repeat(21), updated_at:4}];
+    const publishedUsers = new Map([[key,{}],["minimal_user",{}],["wrong/path",{}],["",{}],["a".repeat(21),{}]]);
+    const original = JSON.stringify(rows);
+    const projected = sitemapRowsForEmittedCreatorPages(rows,publishedUsers);
+    assert.deepEqual(projected,[{x_id:key,updated_at:1760000000},{x_id:"minimal_user",updated_at:null}]);
+    assert.equal(JSON.stringify(rows), original, "projection does not mutate the shared user listing");
+    assert.notEqual(projected[0],first);
+    assert.deepEqual(sitemapRowsForEmittedCreatorPages(rows,new Map()),[]);
+    assert.deepEqual(sitemapRowsForEmittedCreatorPages([],publishedUsers),[]);
+  }
+});
+
+
+test("MIG-0627 U02a: mixed-case index aliases cannot advertise non-emitted creator URLs", async () => {
+  const fixture=fixturePayloadSource();
+  let indexReads=0, profileReads=0, pageReads=0;
+  const build=await loadUserBuildDataFrom({
+    ...fixture,
+    index:async()=>{
+      indexReads++;
+      const source=await fixture.index();
+      const first=source.items.find(row=>row.x_id==="miku_producer");
+      const minimal=source.items.find(row=>row.x_id==="minimal_user");
+      return {...source,items:[
+        {...first,x_id:"@MIKU_PRODUCER",updated_at:1760000000},
+        {...first,x_id:"Miku_Producer",updated_at:1760000001},
+        {...minimal,x_id:"MINIMAL_USER"},
+        {x_id:"@SUSPENDED_USER",x_name:"unavailable"},
+        {x_id:"wrong/path",x_name:"invalid"},
+      ]};
+    },
+    profile:async id=>{profileReads++;return fixture.profile(id)},
+    page:async (...args)=>{pageReads++;return fixture.page(...args)},
+  });
+  assert.deepEqual([...build.users.keys()],["miku_producer","minimal_user"]);
+  assert.deepEqual(build.index.map(row=>row.x_id),["@MIKU_PRODUCER","Miku_Producer","MINIMAL_USER"]);
+  const reads=[indexReads,profileReads,pageReads];
+  assert.deepEqual(reads,[1,3,0]);
+  const creators=sitemapRowsForEmittedCreatorPages(build.index,build.users);
+  assert.deepEqual(creators,[{x_id:"miku_producer",updated_at:1760000000},{x_id:"minimal_user",updated_at:null}]);
+  const entries=buildSitemapEntries({
+    origin:"https://example.test",videos:[],events:[],creators,generatedAt:[build.generatedAt],
+    now:new Date("2026-01-01T00:00:00Z"),
+  });
+  assert.deepEqual(entries.filter(row=>row.url.startsWith("https://example.test/user/")).map(row=>row.url),
+    ["https://example.test/user/miku_producer","https://example.test/user/minimal_user"]);
+  assert.deepEqual([indexReads,profileReads,pageReads],reads,"no second snapshot read");
+  assert.equal(build.generatedAt,1760000000);
+  const target=await readFile(new URL("apps/site/src/pages/sitemap.xml.ts",root),"utf8");
+  assert.match(target,/creators:\s*sitemapRowsForEmittedCreatorPages\(users\.index\s*\?\?\s*\[\],\s*users\.users\)/);
 });
