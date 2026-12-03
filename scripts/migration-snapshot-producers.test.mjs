@@ -12,7 +12,7 @@ import { rebuildTarget } from "../workers/json-generator/rebuild.ts";
 import { PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY } from "../workers/shared/publicVisibilityManifest.ts";
 import { reconcileStaticArtifacts } from "../workers/json-generator/staticArtifactTracking.ts";
 import { buildPublicSite, runBuildCommand, safeBuildEnv } from "../apps/site/scripts/buildPublicSite.ts";
-import { captureEnv, parsePublicBuildGenerationReceipt, produceSnapshots, main as snapshotMain, parseSnapshotCliArgs, writeSnapshotDir, wrapSnapshot, sitemapVideoMatchesDetail, readPublicVideoIds, limitedDb, overlayDb, LIST_FIRST_PAGE_SIZE, MAX_SNAPSHOT_BYTES } from "../apps/site/scripts/produceSnapshots.ts";
+import { captureEnv, assertD1ReadReceiptConsistency, parsePublicBuildGenerationReceipt, produceSnapshots, main as snapshotMain, parseSnapshotCliArgs, writeSnapshotDir, wrapSnapshot, sitemapVideoMatchesDetail, readPublicVideoIds, limitedDb, overlayDb, LIST_FIRST_PAGE_SIZE, MAX_SNAPSHOT_BYTES } from "../apps/site/scripts/produceSnapshots.ts";
 import {
   loadAboutStatsSnapshot,
   loadListingPayload,
@@ -44,6 +44,7 @@ import { buildSitemapEntries, publishedSitemapRows } from "../apps/site/src/lib/
 import { videoPageHref } from "../src/lib/youtube/id.ts";
 import { loadEventBuildData } from "../apps/site/src/lib/eventData.ts";
 import { COUNTABLE_PUBLIC_VIDEO_SQL } from "../src/lib/publicData/countablePublicVideoSql.ts";
+import { mirrorTables } from "../apps/site/scripts/mirrorTables.ts";
 
 // Independently pin the exact SQL expected at the real producer/reader boundary.
 const PUBLIC_BUILD_GENERATION_SQL =
@@ -130,6 +131,16 @@ const produced = await produce();
 const env = writeSnapshotDir(dir, produced.result);
 const byKey = new Map(produced.result.snapshots.map((s) => [s.key, JSON.parse(s.json)]));
 
+const STATIC_ASSET_TEST_REPORT = Object.freeze({
+  totalFiles: 1,
+  largestAssetBytes: 1,
+  maxAssetBytes: 25 * 1024 * 1024,
+  maxAllowed: 20_000,
+  warnThreshold: 18_000,
+  margin: 19_999,
+  status: "OK",
+  breakdown: { html: 1, js: 0, css: 0, font: 0, image: 0, redirect: 0, other: 0 },
+});
 test("every snapshot kind the pages read is produced as a verifiable envelope", () => {
   for (const key of [ABOUT_STATS_KEY, TOP_KEY, RECOMMEND_KEY, LIST_FIRST_PAGE_KEY, TRENDING_KEY, USERS_INDEX_KEY, PUBLIC_X_ICON_MAP_KEY, userProfileSnapshotKey("creator_a"), userProfileSnapshotKey("creator_b")]) {
     assert.ok(byKey.has(key), `missing ${key}`);
@@ -767,15 +778,21 @@ test("MIG-0509 T01: D1 REST CLI reads only SELECTs and emits byte-identical snap
       },
     };
   }
+  let responseBodyBytes=0;
+  const respond=(value,status)=>{
+    const body=JSON.stringify(value);
+    responseBodyBytes+=Buffer.byteLength(body);
+    return new Response(body,{status});
+  };
   const fetchFn=async (_url,init)=>{
     assert.equal(init.method,"POST");
     assert.equal(init.headers.Authorization,"Bearer "+secret);
     const {sql,params}=JSON.parse(init.body);
     recordQuery(queries,sql,params);
     try {
-      return new Response(JSON.stringify({success:true,result:[{success:true,results:sqlite.prepare(sql).all(...params)}]}),{status:200});
+      return respond({success:true,result:[{success:true,results:sqlite.prepare(sql).all(...params)}]},200);
     } catch {
-      return new Response(JSON.stringify({success:false,errors:[{code:17}]}),{status:400});
+      return respond({success:false,errors:[{code:17}]},400);
     }
   };
   const logs=[];const warn=console.warn, log=console.log;
@@ -798,6 +815,15 @@ test("MIG-0509 T01: D1 REST CLI reads only SELECTs and emits byte-identical snap
   try {
     assert.ok(queries.length>0&&queries.length<=200,"read-only D1 budget exceeded");
     assert.equal(cli.report.d1Statements,queries.length);
+    assert.equal(cli.report.d1ResponseBytes,responseBodyBytes,"reported bytes equal the response bodies consumed by D1 Fetch");
+    assert.equal(cli.report.d1ReadReceipts.reduce((total,receipt)=>total+receipt.statements,0),cli.report.d1Statements,
+      "scoped receipt statement totals reconcile with the build counter");
+    assert.equal(cli.report.d1ReadReceipts.reduce((total,receipt)=>total+receipt.responseBytes,0),cli.report.d1ResponseBytes,
+      "scoped receipt byte totals reconcile with the build counter");
+    for (const receipt of cli.report.d1ReadReceipts) {
+      assert.ok(receipt.statements>0);
+      assert.ok(receipt.maxResponseBytes>0&&receipt.maxResponseBytes<=receipt.responseBytes);
+    }
     assert.equal(logs.join("\\n").includes(secret),false,"token leaked into logs");
     const baseline=await produceSnapshots({db:recordingReadOnly(sqlite,direct),scratch:d1(scratch,localQueries),mode:"batched",generation:"gen-1",nowSec:NOW,trending:TRENDING});
     assert.equal(baseline.report.d1Statements,direct.length);
@@ -1299,7 +1325,7 @@ test("MIG-0509 regression: every final visibility inventory has a raw-row cap an
       const trendingFile = path.join(root, "trending.json");
       fs.writeFileSync(trendingFile, JSON.stringify(TRENDING));
       let scratch, result, manifestWritten = false;
-      let commands = 0, gets = 0, puts = 0;
+      let commands = 0, gets = 0, puts = 0, budgetChecks = 0;
       const fetchFn = async (_url, init) => {
         assert.equal(init.method, "POST");
         const { sql, params } = JSON.parse(init.body);
@@ -1355,6 +1381,7 @@ test("MIG-0509 regression: every final visibility inventory has a raw-row cap an
           finally { manifestWritten = fs.existsSync(path.join(scratch, "manifest.json")); }
         },
         run: async () => { commands++; },
+        checkBudget: () => { budgetChecks++; return STATIC_ASSET_TEST_REPORT; },
         apiArtifactBucket: {
           async get() { gets++; throw new Error("unexpected GET"); },
           async put() { puts++; throw new Error("unexpected PUT"); },
@@ -1367,13 +1394,15 @@ test("MIG-0509 regression: every final visibility inventory has a raw-row cap an
         assert.deepEqual(result.manifest.blockedKeys, expectedBlocked.sort());
         assert.deepEqual(result.manifest.allowedKeys, produced.result.manifest.allowedKeys);
         assert.equal(result.report.blockedKeys, expectedBlocked.length);
-        assert.deepEqual([commands, gets, puts], [2, 0, 0]);
+        assert.deepEqual([commands, gets, puts], [1, 0, 0]);
+        assert.equal(budgetChecks, 1, "successful build runs the static-asset preflight exactly once");
       } else {
         await assert.rejects(operation, { message: families[scenario.rejectAt].error });
         assert.deepEqual(inventories, families.slice(0, scenario.rejectAt + 1).map((_, i) => i));
         assert.equal(result, undefined);
         assert.equal(manifestWritten, false);
         assert.deepEqual([commands, gets, puts], [0, 0, 0]);
+        assert.equal(budgetChecks, 0, "rejected snapshot never reaches the static-asset preflight");
       }
       assert.ok(sends.length > 0 && sends.length <= 200);
       assert.ok(scratch);
@@ -1410,6 +1439,7 @@ test("MIG-0509 U03: build:public uses isolated snapshot paths and yields pages i
   // Snapshot E2E must not overwrite the shared default dist read by later parity tests.
   const siteOutput=path.join(fixtureDir,"site-output");
   const commands=[];
+  let budgetChecks=0;
   const isFull=process.env.REQUIRE_BUILT==="1";
   const runner=async command=>{
     commands.push(command);
@@ -1431,12 +1461,16 @@ test("MIG-0509 U03: build:public uses isolated snapshot paths and yields pages i
       "--now",String(NOW),"--generation","gen-1"],{
         env:{...process.env,FLAMENODE_D1_READ_TOKEN:"do-not-pass-to-astro",
           FLAMENODE_R2_READ_TOKEN:"do-not-pass-to-astro"},
-        run:runner,keepSnapshotDir:true,
+        run:runner,keepSnapshotDir:true,checkBudget:()=>{budgetChecks++;return STATIC_ASSET_TEST_REPORT;},
       });
   }finally{console.log=oldLog;}
-  assert.equal(commands.length,2);
+  assert.equal(commands.length,1);
+  assert.equal(budgetChecks,1,"successful build runs the static-asset preflight exactly once");
   assert.ok(report.keys>0);
   assert.ok(report.d1Statements<=200,"snapshot reader query count");
+  assert.equal(report.d1ResponseBytes,null,"local SQLite build has no HTTP response-body bytes");
+  assert.deepEqual(report.d1ReadReceipts,[]);
+  assert.ok(report.mirrorTables.videos?.statements>0,"per-table mirror page receipts are reported");
   assert.ok(fs.existsSync(path.join(report.snapshotDir,"manifest.json")));
   if(isFull){
     const html=fs.readFileSync(path.join(siteOutput,"user/creator_a/index.html"),"utf8");
@@ -1457,7 +1491,7 @@ test("MIG-0509 U03: buildPublicSite removes its snapshot directory on success an
   const argv=["--sqlite",sqlitePath,"--batched","--trending-file",trendingFile,"--now",String(NOW),"--generation","gen-1"];
   const oldLog=console.log;console.log=()=>undefined;
   try{
-    const ok=await buildPublicSite(argv,{env:{...process.env},run:async()=>undefined});
+    const ok=await buildPublicSite(argv,{env:{...process.env},run:async()=>undefined,checkBudget:()=>STATIC_ASSET_TEST_REPORT});
     assert.equal(fs.existsSync(ok.snapshotDir),false);
     let seen;
     await assert.rejects(buildPublicSite(argv,{env:{...process.env},run:async c=>{seen=c.env.FLAMENODE_SNAPSHOT_DIR;throw new Error("boom");}}),/boom/);
@@ -2310,7 +2344,7 @@ test("MIG-0509 regression: all migrated mirror tables admit the exact signed-row
     });
     const counter = { n: 0 };
     const report = await mirrorTables(limitedDb(reader.db, counter, 200, isFixedSnapshotRead), d1(scratch), undefined, pageSize, { requireEmpty: true });
-    assert.deepEqual(report, { rows: totalRows, statements: totalPages });
+    assert.deepEqual({ rows: report.rows, statements: report.statements }, { rows: totalRows, statements: totalPages });
     assert.equal(reader.statements(), totalPages);
     assert.equal(counter.n, totalPages);
     assert.equal(log.length, totalPages);
@@ -2377,7 +2411,7 @@ test("MIG-0509 regression: mirror rejects empty-source schema drift and resolves
       else source.exec("INSERT INTO mirror_fixture(rowid,id,label) VALUES ('visible-a','a','A'),('visible-b','b','B'),('visible-c','c','C')");
       const log = [];
       const report = await mirrorTables(readOnly(source, log), d1(scratch), ["mirror_fixture"], 1);
-      assert.deepEqual(report, { rows: 3, statements: 4 });
+      assert.deepEqual({ rows: report.rows, statements: report.statements }, { rows: 3, statements: 4 });
       assert.equal(log.length, 4);
       assert.ok(log.every(sql => sql.includes('"mirror_source"."_rowid_"')), "true hidden rowid selected");
       const projection = generated
@@ -2452,7 +2486,7 @@ test("MIG-0509 regression: mirror traverses signed 64-bit rowids through the D1 
         const reader = openReader(log);
         const report = await mirrorTables(limitedDb(reader.db, counter, 200), d1(scratch), ["mirror_fixture"], pageSize);
         const effective = pageSize ?? 300;
-        assert.deepEqual(report, { rows: ids.length, statements: Math.floor(ids.length / effective) + 1 });
+        assert.deepEqual({ rows: report.rows, statements: report.statements }, { rows: ids.length, statements: Math.floor(ids.length / effective) + 1 });
         assert.equal(reader.statements(), report.statements);
         assert.equal(counter.n, report.statements);
         assert.equal(log.length, report.statements);
@@ -2619,7 +2653,7 @@ test("MIG-0509 regression: mirror rejects ambiguous numeric JSON receipts before
         assert.equal(scratch.prepare("SELECT count(*) AS n FROM mirror_fixture").get().n, 0, fixture.label);
       } else {
         const report = await mirrorTables(reader.db, d1(scratch), ["mirror_fixture"], 3);
-        assert.deepEqual(report, { rows: 2, statements: 1 }, fixture.label);
+        assert.deepEqual({ rows: report.rows, statements: report.statements }, { rows: 2, statements: 1 }, fixture.label);
         const copied = scratch.prepare(
           "SELECT id, value FROM mirror_fixture ORDER BY rowid",
         ).all().map(row => ({ id: row.id, value: row.value }));
@@ -3067,7 +3101,10 @@ test("MIG-0509 regression: fresh mirror rejects conflicting receipts without cha
           } else {
             const expectedRows = corrupt ? 3 : 2;
             const expectedReads = Math.floor(expectedRows / pageSize) + 1;
-            assert.deepEqual(await copying, { rows: expectedRows, statements: expectedReads });
+            const copyReport = await copying;
+            assert.deepEqual({ rows: copyReport.rows, statements: copyReport.statements }, { rows: expectedRows, statements: expectedReads });
+            assert.equal(copyReport.tables.mirror_fixture.rows, expectedRows);
+            assert.equal(copyReport.tables.mirror_fixture.statements, expectedReads);
             assert.equal(reads, expectedReads);
             assert.equal(scratch.prepare("SELECT count(*) n FROM mirror_fixture").get().n, 2);
             if (!corrupt) assert.deepEqual(scratch.prepare("SELECT * FROM mirror_fixture ORDER BY rowid").all(), source.prepare("SELECT * FROM mirror_fixture ORDER BY rowid").all());
@@ -4066,4 +4103,157 @@ test("MIG-0509 regression: reused snapshot output clears stale rules and rejects
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+
+test("D1 HTTP reader reports total and maximum decoded response bytes by fixed build scope", async () => {
+  const { openD1HttpReader } = await import("../apps/site/scripts/readPublicData.ts");
+  const makeBody = (value, padding = "") => JSON.stringify({
+    success: true,
+    result: [{ success: true, results: [{ value, padding }] }],
+    errors: [],
+  });
+  const bodies = [makeBody(1), makeBody(2, "x".repeat(32)), makeBody(3, "y")];
+  const sizes = bodies.map((body) => Buffer.byteLength(body));
+  const reader = openD1HttpReader({
+    accountId: "a".repeat(32),
+    databaseId: "b".repeat(32),
+    token: "fixture-token",
+    maxStatements: 3,
+    fetchFn: async () => new Response(bodies.shift(), { status: 200 }),
+  });
+  reader.setScope("generator:top");
+  await reader.db.prepare("SELECT 1").bind().all();
+  await reader.db.prepare("SELECT 2").bind().all();
+  reader.setScope("mirror:videos");
+  await reader.db.prepare("SELECT 3").bind().all();
+  reader.setScope("unscoped");
+  assert.equal(reader.statements(), 3);
+  assert.equal(reader.responseBytes(), sizes.reduce((total, size) => total + size, 0));
+  assert.deepEqual(reader.readReceipts(), [
+    {
+      scope: "generator:top",
+      statements: 2,
+      responseBytes: sizes[0] + sizes[1],
+      maxResponseBytes: Math.max(sizes[0], sizes[1]),
+      rowsRead: null,
+      rowsWritten: null,
+    },
+    {
+      scope: "mirror:videos",
+      statements: 1,
+      responseBytes: sizes[2],
+      maxResponseBytes: sizes[2],
+      rowsRead: null,
+      rowsWritten: null,
+    },
+  ]);
+});
+
+test("mirror reports each table's page row receipts including the terminal empty page", async () => {
+  const source = new DatabaseSync(":memory:");
+  const destination = new DatabaseSync(":memory:");
+  source.exec("CREATE TABLE mirror_fixture (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)");
+  destination.exec("CREATE TABLE mirror_fixture (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)");
+  const insert = source.prepare("INSERT INTO mirror_fixture (id, payload) VALUES (?, ?)");
+  for (let id = 1; id <= 4; id += 1) insert.run(id, `row-${id}`);
+  const report = await mirrorTables(d1(source, []), d1(destination, []), ["mirror_fixture"], 2);
+  assert.equal(report.statements, 3);
+  assert.equal(report.rows, 4);
+  assert.deepEqual(report.tables.mirror_fixture, {
+    statements: 3,
+    rows: 4,
+    pageRows: [2, 2, 0],
+  });
+  assert.equal(destination.prepare("SELECT COUNT(*) AS count FROM mirror_fixture").get().count, 4);
+  source.close();
+  destination.close();
+});
+
+test("batched snapshot report carries scoped D1 receipts and per-table mirror pages", async () => {
+  const sqlite = migrated();
+  seed(sqlite);
+  const scopes = [];
+  const receipt = {
+    scope: "generator:top", statements: 1, responseBytes: 42, maxResponseBytes: 42,
+    rowsRead: null, rowsWritten: null,
+  };
+  const result = await produceSnapshots({
+    db: d1(sqlite, []),
+    mode: "batched",
+    generation: "receipt-gen",
+    nowSec: NOW,
+    trending: TRENDING,
+    setD1ReadScope: (scope) => scopes.push(scope),
+    getD1ResponseBytes: () => 1234,
+    getD1ReadReceipts: () => [receipt],
+  });
+  assert.equal(result.report.d1ResponseBytes, 1234);
+  assert.deepEqual(result.report.d1ReadReceipts, [receipt]);
+  const inventory = result.report.inventory;
+  assert.equal(inventory.publicEvents, result.publicEventIds.length);
+  assert.equal(inventory.builtCreators, result.report.creators);
+  assert.equal(inventory.skippedCreators, result.report.skippedCreators.length);
+  assert.equal(inventory.indexedCreators, inventory.builtCreators + inventory.skippedCreators);
+  assert.equal(inventory.blockedKeys, result.report.blockedKeys);
+  assert.equal(inventory.mirroredRows, result.report.mirroredRows);
+  assert.equal(inventory.blockedKeys, inventory.blockedCreators + (inventory.hiddenEvents * 2) + inventory.hiddenVideos);
+  for (const [name, value] of Object.entries(inventory)) {
+    assert.ok(Number.isSafeInteger(value) && value >= 0, name);
+  }
+  const expectedPublicVideos = sqlite.prepare(
+    "SELECT id FROM videos WHERE visibility_status = 'public' ORDER BY id ASC LIMIT 5001",
+  ).all().filter(({ id }) => typeof id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(id)).length;
+  assert.equal(inventory.publicVideos, expectedPublicVideos);
+  assert.ok(result.report.mirrorTables.videos.statements > 0);
+  assert.ok(result.report.mirrorTables.videos.rows > 0);
+  assert.ok(result.report.mirrorTables.videos.pageRows.length > 0);
+  assert.ok(scopes.includes("source-generation:start"));
+  assert.ok(scopes.includes("source-generation:end"));
+  assert.ok(scopes.includes("generator:top_recommended"));
+  assert.ok(scopes.includes("creator:profiles"));
+  assert.ok(scopes.includes("creator:works"));
+  assert.ok(scopes.includes("creator:collabs"));
+  assert.ok(scopes.some((scope) => scope.startsWith("mirror:videos:page:")));
+  assert.ok(scopes.includes("unscoped"));
+  sqlite.close();
+});
+
+
+test("D1 row-count fields participate in exact snapshot capacity receipt reconciliation", () => {
+  const valid = {
+    scope: "mirror:videos", statements: 1, responseBytes: 42, maxResponseBytes: 42,
+    rowsRead: 17, rowsWritten: 0,
+  };
+  const makeReader = actual => ({
+    readReceipts: () => [actual], statements: () => 1, responseBytes: () => 42,
+  });
+  const report = { d1Statements: 1, d1ResponseBytes: 42, d1ReadReceipts: [valid] };
+  assert.doesNotThrow(() => assertD1ReadReceiptConsistency(report, makeReader(valid)));
+
+  const unavailable = { ...valid, rowsRead: null, rowsWritten: null };
+  assert.doesNotThrow(() => assertD1ReadReceiptConsistency({
+    ...report, d1ReadReceipts: [unavailable],
+  }, makeReader(unavailable)), "missing upstream row metrics remain explicitly unverified");
+
+  for (const [label, mutation] of [
+    ["changed rowsRead", { rowsRead: 18 }],
+    ["changed rowsWritten", { rowsWritten: 1 }],
+    ["fractional rowsRead", { rowsRead: 1.5 }],
+    ["negative rowsWritten", { rowsWritten: -1 }],
+    ["missing rowsRead", { rowsRead: undefined }],
+    ["missing rowsWritten", { rowsWritten: undefined }],
+    ["non-finite rowsRead", { rowsRead: Infinity }],
+  ]) {
+    const reported = { ...valid, ...mutation };
+    assert.throws(() => assertD1ReadReceiptConsistency({
+      ...report, d1ReadReceipts: [reported],
+    }, makeReader(valid)), /D1 capacity receipts do not reconcile/, label);
+  }
+
+  const positiveWrite = { ...valid, rowsWritten: 1 };
+  assert.throws(() => assertD1ReadReceiptConsistency({
+    ...report, d1ReadReceipts: [positiveWrite],
+  }, makeReader(positiveWrite)), /D1 capacity receipts do not reconcile/,
+  "a read-only snapshot receipt cannot accept reported writes even if both copies match");
 });

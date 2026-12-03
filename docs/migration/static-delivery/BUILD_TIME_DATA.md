@@ -357,6 +357,21 @@ Owner-only checkpoint, after explicit permission:
 4. Recompute the `MAX_DATA_BUILDS_PER_DAY` and `MIN_BUILD_INTERVAL_MS` constants against the actual 80% Workers Builds Free-plan budget; stop if one build is ≥4 minutes or exceeds the approved constraints. This is an owner/lead review, not automatic CI completion.
 5. Only after reviewed results and separate production approval may anyone consider a build project or Route cutover; this PR does not request or execute that change.
 
+### Capacity receipt interpretation (build-only; no additional D1 requests)
+
+For each approved nonproduction `--d1-api` run, preserve the exact `buildPublicSite` JSON report alongside the run timestamp and commit SHA. The receipt fields added by the capacity-report follow-up are interpreted as follows:
+
+- `d1Statements`: total D1 REST statements for the build; the existing hard ceiling remains 200.
+- `d1ResponseBytes`: sum of decoded D1 REST response-body bytes consumed by Fetch. It excludes HTTP headers and is not a compressed-wire/network-transfer measurement. It must be a nonnegative safe integer for `--d1-api`; `null` is expected for `--sqlite` / `--sql-dump` and must never be rewritten as zero.
+- `d1ReadReceipts`: fixed scope labels plus statement count, total response bytes and largest response body in that scope. Reconcile `sum(statements) = d1Statements` and `sum(responseBytes) = d1ResponseBytes`. `maxResponseBytes` is a per-scope maximum, not an additive value. Keep these labels-only receipts; do not add SQL, bind values, credentials or row contents.
+- `mirrorTables`: for each table, `statements = pageRows.length` and `rows = sum(pageRows)`. Retain the terminal zero-row page when a table's row count is an exact multiple of the page size; it proves the keyset scan reached the end.
+- Record `elapsedMs` (whole build) and `buildElapsedMs` (site-build portion) separately, along with the existing Static Assets report, snapshot key count, total snapshot bytes and largest snapshot object.
+- `staticAssetCapacity80` in the build JSON reports the per-build 80% target explicitly: `maxFiles: 16000`, the remaining margin (negative when over), and `WITHIN_TARGET` / `OVER_TARGET`. This is deliberately separate from `staticAssets.status`, whose legacy local preflight warning begins at 18,000 and hard quota is 20,000. Therefore `staticAssets.status: OK` does **not** prove the 16,000-file target; inspect `staticAssetCapacity80.status` for every run. Even `WITHIN_TARGET` is only a local file-count result, not account-wide Free Tier or five-run acceptance.
+
+A local SQLite report is only a regression fixture: its `d1ResponseBytes: null` and empty D1 receipt list are not live capacity evidence. These receipts add no D1 queries and do not measure R2 Class A writes, R2 request traffic, Queue/KV operations or Worker CPU; capture those independently from the approved nonproduction environment. Do not infer a Free Tier PASS from D1 bytes or CI alone.
+
+The five-run capacity gate remains: every nonproduction run must finish below 4 minutes, stay within the 200-statement D1 ceiling and the existing per-response body cap, and keep Static Assets at or below 16,000 files (80% of 20,000). Reconcile all receipt totals for every run; stop on any missing/inconsistent receipt or exceeded limit. R2 Class A, Queue, KV and CPU acceptance remain separate measured gates.
+
 **Current validation state:** MIG-0509 (code task) is DONE in PR #469 (2026-11-02 integration). The historical [2026-11-12 read-only owner receipt](https://github.com/coroke3/flamenode/pull/436#issuecomment-6818537955) records production `0065` applied. The 5 Workers Builds measurements and credential setup remain separate owner follow-ups (see `OPEN_DECISIONS.md` D-11 follow-up B, `work-items/MIG-0509.md` and [MIG-0410](../work-items/MIG-0410.md)); this code integration neither performs them nor changes scheduler/production authorization.
 
 ## 6. Sizing from the production counts (one read-only count, 2026-10-18)
@@ -423,3 +438,10 @@ a missing page remains 503 until a build publishes it. Stale-generation HTML
 is served by identity and may still request a deduplicated rebuild while old
 R2 objects exist. Activation requires verifying gateway volume against the budget.
 
+
+
+## D1 row-count receipt (per build; not account-wide)
+
+The D1 REST query response includes `meta.rows_read` and `meta.rows_written`. The snapshot build records these values per fixed read scope and exposes aggregate `d1RowsRead` / `d1RowsWritten` in the build report. A missing or malformed metric makes that aggregate `null`; it is never substituted with zero. A read-only snapshot query that reports non-zero `rows_written` is rejected.
+
+Workers Free D1 includes **5,000,000 rows read/day** and **100,000 rows written/day**, shared across the account's D1 databases and reset at 00:00 UTC. A snapshot-build receipt measures only this build; it is not a full account/day total and cannot establish that the daily account budget is within limits. Reconcile with D1 Metrics / Row Metrics or GraphQL Analytics before accepting the daily budget. No real production D1 query was issued by this code change.

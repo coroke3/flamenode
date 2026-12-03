@@ -6,18 +6,39 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {spawn} from "node:child_process";
-import {fileURLToPath} from "node:url";
-import {main as produceMain} from "./produceSnapshots.ts";
+import {fileURLToPath, pathToFileURL} from "node:url";
+import {main as produceMain, type SnapshotInventoryReport} from "./produceSnapshots.ts";
+import type {D1ReadReceipt} from "./readPublicData.ts";
 import {publishApiArtifacts, type ApiArtifactBucket, type ApiArtifactPublishReport} from "./publishApiArtifacts.ts";
 
 const REPO=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"../../..");
 const SNAPSHOT_DIR_PREFIX="flamenode-public-build-";
+export const STATIC_ASSET_CAPACITY_TARGET_FILES = 16_000;
 const USAGE="usage: buildPublicSite.ts (--sqlite FILE|--sql-dump FILE|--d1-api) [--trending-file FILE|--trending-r2] [--now SEC] [--generation ID] [--publish-api-artifacts (injected nonproduction R2 bucket required)]";
 export interface BuildCommand {
   command:string; args:string[]; env:NodeJS.ProcessEnv;
 }
+export interface StaticAssetReport {
+  totalFiles:number;
+  largestAssetBytes:number;
+  maxAssetBytes:number;
+  maxAllowed:number;
+  warnThreshold:number;
+  margin:number;
+  status:"OK"|"WARNING"|"EXCEEDED";
+  breakdown:Record<string,number>;
+}
 export interface BuildReport {
-  keys:number; bytes:number; d1Statements:number; elapsedMs:number;
+  keys:number; bytes:number; d1Statements:number; d1ResponseBytes:number|null;
+  /** Per-build D1 row counts from REST meta; null when any scoped metric is unavailable. */
+  d1RowsRead:number|null; d1RowsWritten:number|null;
+  d1ReadReceipts:D1ReadReceipt[];
+  inventory:SnapshotInventoryReport;
+  mirrorTables:Record<string,{statements:number;rows:number;pageRows:number[]}>;
+  staticAssets:StaticAssetReport;
+  /** Per-build 80% file-count target; not an account-wide Free Tier acceptance. */
+  staticAssetCapacity80:{maxFiles:number;margin:number;status:"WITHIN_TARGET"|"OVER_TARGET"};
+  elapsedMs:number;
   buildElapsedMs:number; generation:string; snapshotDir?:string;
   /** Present only for an explicitly requested, injected nonproduction R2 publication. */
   apiArtifactPublish?:ApiArtifactPublishReport;
@@ -63,10 +84,26 @@ export async function runBuildCommand({command,args,env}:BuildCommand):Promise<v
     child.on("close",code=>code===0?resolve():reject(new Error("build command failed with exit="+code)));
   });
 }
+function aggregateD1ReceiptRows(
+  receipts: readonly { rowsRead: number | null; rowsWritten: number | null }[],
+  field: "rowsRead" | "rowsWritten",
+): number | null {
+  if (receipts.length === 0) return null;
+  let total = 0;
+  for (const receipt of receipts) {
+    const value = receipt[field];
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
+    total += value;
+    if (!Number.isSafeInteger(total)) return null;
+  }
+  return total;
+}
+
 export async function buildPublicSite(
   argv:string[],
   options:{env?:NodeJS.ProcessEnv;fetchFn?:typeof fetch;run?:typeof runBuildCommand;
-    keepSnapshotDir?:boolean; apiArtifactBucket?:ApiArtifactBucket; produce?:typeof produceMain}={},
+    keepSnapshotDir?:boolean; apiArtifactBucket?:ApiArtifactBucket; produce?:typeof produceMain;
+    checkBudget?:(distDir:string)=>StaticAssetReport}={},
 ):Promise<BuildReport>{
   const started=performance.now();
   const env=options.env??process.env;
@@ -87,13 +124,46 @@ export async function buildPublicSite(
     const run=options.run??runBuildCommand;
     const npm=process.platform==="win32"?"npm.cmd":"npm";
     await run({command:npm,args:["run","build","--workspace=@flamenode/site"],env:childEnv});
-    await run({command:process.execPath,args:["scripts/check-public-site-build-budget.mjs"],env:childEnv});
+    const distDir=path.resolve(REPO,"apps/site/dist");
+    let budget:StaticAssetReport;
+    if(options.checkBudget){
+      budget=options.checkBudget(distDir);
+    } else {
+      const checker=await import(pathToFileURL(path.resolve(REPO,"scripts/check-public-site-build-budget.mjs")).href) as {
+        runPreflightCheck:(directory:string)=>StaticAssetReport;
+      };
+      budget=checker.runPreflightCheck(distDir);
+    }
+    const staticAssets:StaticAssetReport={
+      totalFiles:budget.totalFiles,
+      largestAssetBytes:budget.largestAssetBytes,
+      maxAssetBytes:budget.maxAssetBytes,
+      maxAllowed:budget.maxAllowed,
+      warnThreshold:budget.warnThreshold,
+      margin:budget.margin,
+      status:budget.status,
+      breakdown:budget.breakdown,
+    };
     // Never write live artifacts before the local build and size checks pass.
     // No flag means zero R2 GETs/PUTs and preserves MIG-0509 dry-run behavior.
     const apiArtifactPublish=publishFlags===1
       ? await publishApiArtifacts(result,options.apiArtifactBucket!)
       : undefined;
+    const staticAssetCapacity80={
+      maxFiles:STATIC_ASSET_CAPACITY_TARGET_FILES,
+      margin:STATIC_ASSET_CAPACITY_TARGET_FILES-budget.totalFiles,
+      status:budget.totalFiles<=STATIC_ASSET_CAPACITY_TARGET_FILES?"WITHIN_TARGET":"OVER_TARGET",
+    } as const;
+    const d1ReadReceipts = result.report.d1ReadReceipts ?? [];
     const report={keys:result.report.keys,bytes:result.report.bytes,d1Statements:result.report.d1Statements,
+      d1ResponseBytes:result.report.d1ResponseBytes??null,
+      d1RowsRead:aggregateD1ReceiptRows(d1ReadReceipts, "rowsRead"),
+      d1RowsWritten:aggregateD1ReceiptRows(d1ReadReceipts, "rowsWritten"),
+      d1ReadReceipts,
+      inventory:result.report.inventory,
+      mirrorTables:result.report.mirrorTables??{},
+      staticAssets,
+      staticAssetCapacity80,
       elapsedMs:Math.round(performance.now()-started),
       buildElapsedMs:Math.round(performance.now()-started-result.report.elapsedMs),
       generation:result.report.generation,

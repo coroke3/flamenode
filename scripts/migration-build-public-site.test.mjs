@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {readR2Json,MAX_R2_JSON_BYTES} from "../apps/site/scripts/readR2Object.ts";
-import {buildPublicSiteArgs,safeBuildEnv} from "../apps/site/scripts/buildPublicSite.ts";
+import {buildPublicSite,buildPublicSiteArgs,safeBuildEnv} from "../apps/site/scripts/buildPublicSite.ts";
 import {parseSnapshotCliArgs} from "../apps/site/scripts/produceSnapshots.ts";
 
 const opts={accountId:"a".repeat(32),bucket:"flamenode-storage",
@@ -268,4 +268,150 @@ test("MIG-0509 U02: R2 accepts only a direct complete 200 or direct 404",async()
     assert.equal(init.redirect,"error");
     throw new Error("redirect refused: "+opts.token);
   }}),{message:"R2 read failed (network or timeout)"});
+});
+
+
+test("MIG-0509 U02: build report carries maximum D1 response bytes and exact snapshot inventory", async () => {
+  const inventory = {
+    publicEvents: 4,
+    publicVideos: 6,
+    indexedCreators: 3,
+    builtCreators: 2,
+    skippedCreators: 1,
+    blockedCreators: 1,
+    hiddenEvents: 1,
+    hiddenVideos: 0,
+    blockedKeys: 3,
+    mirroredRows: 5,
+  };
+  const receipts = [{
+    scope: "mirror:videos",
+    statements: 2,
+    responseBytes: 99,
+    maxResponseBytes: 70,
+    rowsRead: 17,
+    rowsWritten: 0,
+  }];
+  const staticAssets = {
+    totalFiles: 123,
+    largestAssetBytes: 456,
+    maxAssetBytes: 25 * 1024 * 1024,
+    maxAllowed: 20_000,
+    warnThreshold: 18_000,
+    margin: 19_877,
+    status: "OK",
+    breakdown: { html: 10, js: 20, css: 3, font: 0, image: 80, redirect: 0, other: 10 },
+  };
+  let checkedDistDir;
+  const commands = [];
+  const logged = [];
+  const originalLog = console.log;
+  console.log = (value) => logged.push(value);
+  try {
+    const report = await buildPublicSite(["--sqlite", "fixture.sqlite"], {
+      env: { ...process.env },
+      produce: async () => ({
+        snapshots: [],
+        manifest: { schemaVersion: 1, generation: "fixture-generation", allowedKeys: [], blockedKeys: [] },
+        publicEventIds: ["event-1"],
+        rules: null,
+        report: {
+          generation: "fixture-generation",
+          keys: 2,
+          bytes: 100,
+          d1Statements: 3,
+          d1ResponseBytes: 99,
+          d1ReadReceipts: receipts,
+          mirrorTables: { videos: { statements: 2, rows: 5, pageRows: [5, 0] } },
+          inventory,
+          creators: 2,
+          mirroredRows: 5,
+          skippedCreators: ["creator-missing"],
+          blockedKeys: 3,
+          trending: "produced",
+          rules: true,
+          elapsedMs: 12,
+        },
+      }),
+      run: async (command) => { commands.push(command); },
+      checkBudget: (distDir) => { checkedDistDir = distDir; return staticAssets; },
+    });
+    assert.deepEqual(report.inventory, inventory);
+    assert.deepEqual(report.d1ReadReceipts, receipts);
+    assert.equal(report.d1RowsRead, 17);
+    assert.equal(report.d1RowsWritten, 0);
+    assert.deepEqual(report.staticAssets, staticAssets);
+    assert.match(checkedDistDir, /apps[\\/]site[\\/]dist$/);
+    assert.equal(commands.length, 1);
+    assert.equal(logged.length, 1);
+    assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.inventory, inventory);
+    assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.d1ReadReceipts, receipts);
+    assert.equal(JSON.parse(logged[0]).buildPublicSite.d1RowsRead, 17);
+    assert.equal(JSON.parse(logged[0]).buildPublicSite.d1RowsWritten, 0);
+    assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.staticAssets, staticAssets);
+  } finally {
+    console.log = originalLog;
+  }
+});
+
+
+test("MIG-0509 capacity receipt: 16,000-file target is distinct from the 18,000 warning threshold", async () => {
+  const originalLog = console.log;
+  try {
+    for (const [totalFiles, expected] of [
+      [16_000, { maxFiles: 16_000, margin: 0, status: "WITHIN_TARGET" }],
+      [16_001, { maxFiles: 16_000, margin: -1, status: "OVER_TARGET" }],
+    ]) {
+      const logged = [];
+      console.log = (value) => logged.push(value);
+      const report = await buildPublicSite(["--sqlite", "fixture.sqlite"], {
+        env: { ...process.env },
+        produce: async () => ({
+          snapshots: [],
+          manifest: { schemaVersion: 1, generation: "fixture-generation", allowedKeys: [], blockedKeys: [] },
+          publicEventIds: [],
+          rules: null,
+          report: {
+            generation: "fixture-generation",
+            keys: 0,
+            bytes: 0,
+            d1Statements: 0,
+            d1ResponseBytes: null,
+            d1ReadReceipts: [],
+            mirrorTables: {},
+            inventory: {
+              publicEvents: 0, publicVideos: 0, indexedCreators: 0, builtCreators: 0,
+              skippedCreators: 0, blockedCreators: 0, hiddenEvents: 0, hiddenVideos: 0,
+              blockedKeys: 0, mirroredRows: 0,
+            },
+            creators: 0,
+            mirroredRows: 0,
+            skippedCreators: [],
+            blockedKeys: 0,
+            trending: "produced",
+            rules: true,
+            elapsedMs: 1,
+          },
+        }),
+        run: async () => {},
+        checkBudget: () => ({
+          totalFiles,
+          largestAssetBytes: 1,
+          maxAssetBytes: 25 * 1024 * 1024,
+          maxAllowed: 20_000,
+          warnThreshold: 18_000,
+          margin: 20_000 - totalFiles,
+          // The existing checker correctly reports OK below 18,000; the
+          // separate 16,000-file acceptance target must still be visible.
+          status: "OK",
+          breakdown: { html: totalFiles, js: 0, css: 0, font: 0, image: 0, redirect: 0, other: 0 },
+        }),
+      });
+      assert.equal(report.staticAssets.status, "OK");
+      assert.deepEqual(report.staticAssetCapacity80, expected);
+      assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.staticAssetCapacity80, expected);
+    }
+  } finally {
+    console.log = originalLog;
+  }
 });
