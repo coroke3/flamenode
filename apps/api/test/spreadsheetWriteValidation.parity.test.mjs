@@ -897,7 +897,31 @@ test("U02 nonce SQL enforces one-time, exact preview claims and expiry on real S
     assert.equal(db.prepare(plan.statement).run(...plan.binds).changes, 1);
     assert.equal(db.prepare(plan.statement).run(...plan.binds).changes, 0);
     assert.equal(db.prepare('SELECT consumed_at FROM spreadsheet_import_runs').get().consumed_at, 1100);
-    assert.throws(() => buildSpreadsheetPreviewNonceConsumeSql(claims, 999), /preview_required/);
+    const { isAuthenticatedSpreadsheetImportPreviewTimeValid } =
+      await import("../src/routes/admin/spreadsheet/importPreviewToken.ts");
+    // Separate admission time from consumption time. CURRENT permits
+    // future issuance within 30 seconds, and consumes an already verified
+    // nonce with an inclusive expiration predicate and no issuance floor.
+    assert.equal(isAuthenticatedSpreadsheetImportPreviewTimeValid(claims, 969), false);
+    assert.equal(isAuthenticatedSpreadsheetImportPreviewTimeValid(claims, 1300), false);
+    for (const now of [970, 999, 1000, 1299, 1300]) {
+      const verifiedAt = now === 1300 ? 1299 : now;
+      assert.equal(isAuthenticatedSpreadsheetImportPreviewTimeValid(claims, verifiedAt), true);
+      db.prepare("UPDATE spreadsheet_import_runs SET consumed_at=NULL").run();
+      const admitted = buildSpreadsheetPreviewNonceConsumeSql(claims, now);
+      assert.equal(admitted.audit.before.created_at, claims.issuedAt);
+      assert.equal(admitted.audit.before.consumed_at, null);
+      assert.equal(admitted.audit.after.consumed_at, now);
+      assert.deepEqual(admitted.binds, [now, claims.nonce, claims.operatorUserId,
+        claims.table, claims.mode, claims.payloadHash, claims.schemaFingerprint,
+        claims.expiresAt, claims.issuedAt, now]);
+      assert.equal(db.prepare(admitted.statement).run(...admitted.binds).changes, 1);
+      assert.equal(db.prepare(admitted.statement).run(...admitted.binds).changes, 0);
+      assert.equal(db.prepare("SELECT consumed_at FROM spreadsheet_import_runs").get().consumed_at, now);
+    }
+    for (const invalid of [NaN, Infinity, -Infinity, 999.5, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.throws(() => buildSpreadsheetPreviewNonceConsumeSql(claims, invalid), /preview_required/);
+    }
   } finally {
     db.close();
   }

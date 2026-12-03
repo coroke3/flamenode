@@ -1325,7 +1325,12 @@ export function buildSpreadsheetPreviewNonceConsumeSql(
   claims: import("./importPreviewToken.ts").SpreadsheetImportPreviewClaims,
   consumedAt: number,
 ): SpreadsheetAuditedSqlPlan {
-  if (!Number.isSafeInteger(consumedAt) || consumedAt < claims.issuedAt) throw new Error("preview_required");
+  // The caller has already authenticated the preview at the live-binding
+  // checkpoint, where CURRENT allows 30 seconds of future-issued skew.
+  // This is the subsequent consumption clock, not a second verifier.
+  // CURRENT's atomic nonce CAS has only an inclusive expiry upper bound;
+  // keep its real consumption/audit time even after a backward clock jump.
+  if (!Number.isSafeInteger(consumedAt)) throw new Error("preview_required");
   const before = {
     nonce: claims.nonce,
     operator_user_id: claims.operatorUserId,
