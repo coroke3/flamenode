@@ -11,7 +11,9 @@ export const MAX_RECOVERY_DOORBELLS = 5;
 // gateway/shard loader while rejecting IDs the consumer cannot route.
 export function isPageRenderEntityId(id: unknown): id is string {
   return typeof id === "string" && id.length > 0 && id.length <= 128 &&
-    !id.includes("..") && !/[/\\%\x00-\x20\x7f]/.test(id);
+    // A literal dot segment is normalized away by URL parsing; query and
+    // fragment delimiters cannot be route IDs in the build manifest.
+    id !== "." && !id.includes("..") && !/[/\\%?#\x00-\x20\x7f]/.test(id);
 }
 
 

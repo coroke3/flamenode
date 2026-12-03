@@ -231,3 +231,27 @@ test("MIG-0411: Cron passes its lease signal into the page render recovery stage
   assert.match(call,/signal\?\.throwIfAborted\(\)/);
   assert.match(call,/runPageRenderRecoveryStage\(budgetEnv, signal\)/);
 });
+
+test("MIG-0411: Cron rejects URL structural delimiters before the first recovered send", async () => {
+  const good={entity:"video",entity_id:"valid"};
+  const invalid=[".","a?b","a#b","?","#","?x=1","#fragment","name?","name#"];
+  for(const kind of ["video","user","event"]){
+    for(const id of invalid){
+      let queries=0,sends=0;
+      const db={prepare(){queries++;return {bind(limit){
+        assert.equal(limit,MAX_RECOVERY_DOORBELLS);
+        return {all:async()=>({success:true,results:[good,{entity:kind,entity_id:id}]})};
+      }}}};
+      await assert.rejects(recoverPendingPageRenders(db,{async send(){sends++;}}),/invalid D1 result/);
+      assert.deepEqual([queries,sends],[1,0]);
+    }
+    const rows=["a.b","a:b","é","_a","-a"].map(entity_id=>({entity:kind,entity_id}));
+    const sent=[];
+    const count=await recoverPendingPageRenders({prepare(){return {bind(limit){
+      assert.equal(limit,MAX_RECOVERY_DOORBELLS);
+      return {all:async()=>({results:rows})};
+    }}}},{async send(m){sent.push(m);}});
+    assert.equal(count,5);
+    assert.deepEqual(sent,rows.map(row=>({type:"render-page",kind,id:row.entity_id})));
+  }
+});

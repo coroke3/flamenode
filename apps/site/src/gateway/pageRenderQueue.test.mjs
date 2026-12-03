@@ -751,3 +751,41 @@ test("MIG-0411: tracker producer and incoming doorbells reject unrouteable norma
     }
   }
 });
+
+test("MIG-0411: URL structural delimiters never become page tracker or Queue route identities", async () => {
+  const calls=[];
+  const statement={bind(...args){calls.push(args);return this;}};
+  const db={prepare(){calls.push("prepare");return statement;}};
+  const invalid=[".","a?b","a#b","?","#","?x=1","#fragment","name?","name#"];
+  for(const kind of ["video","user","event"]){
+    for(const id of invalid){
+      assert.equal(canonicalRouteKey(kind,id),null);
+      assert.equal(parsePageRenderMessage(doorbell(kind,id)),null);
+      const key=kind==="video"?id:kind+"/"+id;
+      assert.equal(parsePageRenderMessage({type:"rebuild-page",kind,id,key}),null);
+      assert.throws(()=>requestPageRenderStatement(db,kind,id,1000),/invalid tracker request/);
+      assert.deepEqual(calls,[]);
+    }
+    // Interior dots, ordinary punctuation previously allowed by the cleanup
+    // contract, and legacy mixed-case/Unicode identities remain compatible.
+    for(const id of ["a.b","a:b","Mixed_Case","é","_a","-a"]){
+      calls.length=0;
+      const key=canonicalRouteKey(kind,id);
+      assert.equal(key,kind==="video"?id:kind+"/"+(kind==="user"?id.toLowerCase():id));
+      assert.equal(parsePageRenderMessage(doorbell(kind,id)).key,key);
+      assert.equal(requestPageRenderStatement(db,kind,id,1000),statement);
+      assert.deepEqual(calls,["prepare",[kind,kind==="user"?id.toLowerCase():id,1000]]);
+    }
+    calls.length=0;
+  }
+  for(const id of ["@.","@@."," @. ","@a?b","@a#b"]){
+    assert.equal(canonicalRouteKey("user",id),null);
+    assert.equal(parsePageRenderMessage(doorbell("user",id)),null);
+    assert.throws(()=>requestPageRenderStatement(db,"user",id,1000),/invalid tracker request/);
+    assert.deepEqual(calls,[]);
+  }
+  // A valid internal ID does not authorize an invalid video alias key.
+  for(const key of invalid){
+    assert.equal(parsePageRenderMessage({type:"rebuild-page",kind:"video",id:"valid",key}),null);
+  }
+});
