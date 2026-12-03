@@ -676,7 +676,7 @@ test("T67: tracked observability and placement semantics cannot silently drift",
   assert.throws(()=>extractConfigRows(placementChanged,"wrangler.toml"),
     /unexpected placement.mode/);
   assert.throws(()=>extractConfigRows(withoutObservability,fastPath),
-    /missing \[observability\] section/);
+    /missing or unexpected \[observability\] section/);
   assert.throws(()=>extractConfigRows(withoutPlacement,"wrangler.toml"),
     /missing \[placement\] section/);
   assert.throws(()=>extractConfigRows(background,fastPath),
