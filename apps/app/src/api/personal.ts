@@ -102,14 +102,34 @@ function entryFormContextKey(page: EntryFormContext): string {
     page.xIdOptions, page.softwareSuggestions, page.iconCandidates, page.channelCandidates]);
 }
 
-function appendUniqueOptions<T extends { id: string }>(
+// CURRENT fetchActiveCustomQuestionsForEvents and Hono's per-event SQL
+// receipt expose only active general questions, at most 18 per event.
+// The form keys answers by event ID + question key; a foreign or duplicate
+// question is not a legitimate empty/missing answer. This is an input
+// integrity check, not client-side authorization or snapshot freshness.
+type EntryQuestionOption = Pick<UnslottedEntryResponse["eventOptions"][number], "id" | "custom_questions">;
+export function validEntryQuestionOption(option: EntryQuestionOption): boolean {
+  if (option.custom_questions.length > 18) return false;
+  const ids = new Set<string>(), keys = new Set<string>();
+  for (const question of option.custom_questions) {
+    const key = question.question_key;
+    if (question.event_id !== option.id || !question.is_active ||
+        key === "stage_permission" || key.startsWith("stage_permission_") ||
+        ids.has(question.id) || keys.has(key)) return false;
+    ids.add(question.id);
+    keys.add(key);
+  }
+  return true;
+}
+
+function appendUniqueOptions<T extends EntryQuestionOption>(
   target: T[],
   seen: Set<string>,
   incoming: readonly T[],
 ): boolean {
   for (const option of incoming) {
     // An option without an event identity cannot be selected or linked safely.
-    if (!option.id || seen.has(option.id)) return false;
+    if (!option.id || seen.has(option.id) || !validEntryQuestionOption(option)) return false;
     seen.add(option.id);
     target.push(option);
   }
@@ -161,7 +181,7 @@ async function readInitialEntry<T>(
       method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
       headers: { accept: "application/json" }, signal,
     });
-    if (signal?.aborted || response.redirected) return unavailable;
+    if (signal?.aborted || response.redirected || response.type === "opaque" || response.type === "opaqueredirect") return unavailable;
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 403) return { status: "banned" };
     if (response.status !== 200 && !(allowNotFound && response.status === 404)) return unavailable;

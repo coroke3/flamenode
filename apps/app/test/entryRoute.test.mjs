@@ -541,6 +541,28 @@ test("MIG-0716 U01a: initial incomplete/origin guards never transiently mount fo
       for (const [truncated, nextOffset] of [[true, 100], [true, null], [false, 100]]) {
         guarded.push(React.createElement(Page, { key: `${kind}-${truncated}-${nextOffset}`, ...pageProps(formPageData(kind, { truncated, nextOffset })) }));
       }
+      const original = formPageData(kind);
+      const option = original.eventOptions[0];
+      const question = {
+        id: "q1", event_id: option.id, question_key: "answer", label: "PRIVATE_QUESTION",
+        description: null, type: "text", required: true, options: [], placeholder: null,
+        max_length: null, sort_order: 0, is_active: true, visibility: "private",
+      };
+      const invalidQuestions = [
+        [{ ...question, event_id: "foreign-event" }],
+        [{ ...question, is_active: false }],
+        [{ ...question, question_key: "stage_permission" }],
+        [{ ...question, question_key: "stage_permission_legacy" }],
+        [question, { ...question, question_key: "second" }],
+        [question, { ...question, id: "q2" }],
+        Array.from({length:19}, (_,i)=>({...question,id:"q"+i,question_key:"answer_"+i})),
+      ];
+      for (const [i, custom_questions] of invalidQuestions.entries()) {
+        guarded.push(React.createElement(Page, {
+          key: kind + "-malformed-question-" + i,
+          ...pageProps(formPageData(kind, {eventOptions:[{...option,custom_questions}]})),
+        }));
+      }
       for (const publicOrigin of ["", "/relative", "not a URL", "ftp://public.example", "mailto:operator@example.test"]) {
         guarded.push(React.createElement(Page, { key: `${kind}-${publicOrigin}`, ...pageProps(formPageData(kind)), publicOrigin }));
       }

@@ -643,3 +643,78 @@ test("MIG-0716 U01b: each Entry page respects its producer row bound before form
     }
   }
 });
+
+test("MIG-0716 U01b: general question receipts match the selected event on every Entry page", async () => {
+  for (const [method, fixture, query, slotted] of [
+    ["getSlottedEntry", slottedRead, "slot_1", true],
+    ["getUnslottedEntry", unslottedRead, "合成 %_", false],
+  ]) {
+    const option = (id, questions = []) => ({
+      id, title: id, parts_json: null, youtube_description_template: null,
+      required_video_fields_json: null, custom_questions: questions,
+      ...(slotted ? { video_form_settings_json: null } : { status_label: "終了済" }),
+    });
+    const q = (eventId, i = 0, over = {}) => ({
+      id: "question-" + eventId + "-" + i, event_id: eventId, question_key: "question_" + i,
+      label: "質問", description: null, type: "text", required: true, options: [],
+      placeholder: null, max_length: null, sort_order: i, is_active: true, visibility: "private", ...over,
+    });
+    const schedules = eventId => [
+      [[], true],
+      [Array.from({length:18}, (_,i)=>q(eventId,i)), true],
+      [[q(eventId,0,{question_key:"stage_permissionX"}),q(eventId,1,{visibility:"review",sort_order:0})], true],
+      [Array.from({length:19}, (_,i)=>q(eventId,i)), false],
+      [[q(eventId,0,{event_id:"foreign-event"})], false],
+      [[q(eventId,0,{is_active:false})], false],
+      [[q(eventId,0,{question_key:"stage_permission"})], false],
+      [[q(eventId,0,{question_key:"stage_permission_legacy"})], false],
+      [[q(eventId,0),q(eventId,1,{id:q(eventId).id})], false],
+      [[q(eventId,0),q(eventId,1,{question_key:q(eventId).question_key})], false],
+    ];
+    for (const phase of ["single","first","later"]) {
+      const id=phase==="later"?"later":"first";
+      for (const [questions, accepted] of schedules(id)) {
+        const start={...fixture(),eventOptions:[...fixture().eventOptions,
+          option("first",phase==="later"?[q("first")]:questions)],
+          truncated:phase!=="single",nextOffset:phase==="single"?null:1};
+        const end={...fixture(),eventOptions:[option("later",phase==="later"?questions:[q("later")])]};
+        const pages=phase==="single"?[start]:[start,end];
+        const offsets=[];
+        const result=await createPersonalApi(async(target,init)=>{
+          offsets.push(Number(new URL(target,"https://flamenode.test").searchParams.get("offset")??0));
+          assert.equal(init.method,"GET");
+          assert.equal(init.redirect,"error");
+          return respond(200,pages[offsets.length-1]);
+        })[method](query);
+        const expectedCalls=phase==="single"||(!accepted&&phase==="first")?1:2;
+        assert.deepEqual(offsets,expectedCalls===1?[0]:[0,1]);
+        if (!accepted) assert.deepEqual(result,{status:"unavailable"});
+        else {
+          assert.equal(result.status,"ok");
+          assert.deepEqual(result.data.eventOptions,pages.flatMap(p=>p.eventOptions));
+        }
+      }
+    }
+  }
+});
+
+test("MIG-0716 U01b: opaque Entry receipts cannot publish a form, redirect or auth decision", async () => {
+  for (const [method, fixture, query] of [
+    ["getSlottedEntry", slottedRead, "slot_1"],
+    ["getUnslottedEntry", unslottedRead, "合成 %_"],
+  ]) {
+    for (const status of [200,401,403,404,503]) {
+      for (const type of ["opaque","opaqueredirect"]) {
+        let reads=0,calls=0;
+        const result=await createPersonalApi(async(target,init)=>{
+          calls++;
+          assert.equal(init.redirect,"error");
+          return {...respond(status,fixture()),type,json:async()=>{reads++;return fixture()}};
+        })[method](query);
+        assert.deepEqual(result,{status:"unavailable"});
+        assert.equal(reads,0);
+        assert.equal(calls,1);
+      }
+    }
+  }
+});
