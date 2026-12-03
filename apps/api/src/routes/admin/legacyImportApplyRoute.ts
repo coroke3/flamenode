@@ -208,12 +208,18 @@ export function createLegacyImportEventEffects(
     manifest: {
       read: async () => readVisibilityManifestObject(requireBucket()),
       write: async (manifest, options) => {
-        const hasConditionalOption =
-          options && Object.prototype.hasOwnProperty.call(options, "ifMatchEtag");
+        // Import fences are never unconditional writes. Explicit null
+        // is an observed absence; an omitted/undefined receipt is not.
+        const receipt = options && Object.getOwnPropertyDescriptor(options, "ifMatchEtag");
+        if (!receipt || !("value" in receipt) ||
+            (receipt.value !== null && (typeof receipt.value !== "string" ||
+              receipt.value.trim().length === 0))) {
+          throw new Error("public_visibility_manifest_cas_required");
+        }
         await putVisibilityManifestWithCas(
           requireBucket(),
           manifest,
-          hasConditionalOption ? options?.ifMatchEtag ?? null : undefined,
+          receipt.value,
           options?.mutateOnConflict,
         );
       },
@@ -279,7 +285,10 @@ export function createLegacyImportApplyRoutes(applyStep: AtomicD1Step) {
     if (!formData) {
       return c.json({ ok: false, message: "multipart/form-data を読み取れませんでした。" }, 400);
     }
-    const r2 = legacyImportR2Adapter(c.env.BUCKET);
+    // Claim, visibility precommit/compensation and progress must use the
+    // same request binding. Never resolve BUCKET again after claiming.
+    const bucket = c.env.BUCKET;
+    const r2 = legacyImportR2Adapter(bucket);
     const response = await runLegacyImportApplyPipeline<LegacyImportApplyProgress>({
       formData,
       authUserId: user.id,
@@ -291,7 +300,7 @@ export function createLegacyImportApplyRoutes(applyStep: AtomicD1Step) {
           settings: c.get("auditSettings"),
           actorSnapshotJsonById: c.get("actorSnapshotJsonById"),
         },
-        eventEffects: createLegacyImportEventEffects(c.env.BUCKET),
+        eventEffects: createLegacyImportEventEffects(bucket),
         loadWakeHost: async () => ({
           readEnv: () => c.env as unknown as EnvValues,
           readWaitUntil: () => {

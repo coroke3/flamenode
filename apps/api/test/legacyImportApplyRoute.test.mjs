@@ -184,7 +184,7 @@ const ADMIN = { id: "admin-1", name: "Admin", email: null, image: null,
 // Capture the actual bound statements and batch sizes in the isolated fixture.
 // SQLite permits more binds than D1; do not let a passing SQLite test hide a
 // D1 request-budget violation. No parameter values or SQL contents are stored.
-function setup({ user = ADMIN, role = "admin", settings = "normal", bucket, applyStep, bindings = {}, beforeBatch, captureD1Budget = false, realSession = false } = {}) {
+function setup({ user = ADMIN, role = "admin", settings = "normal", bucket, applyStep, bindings = {}, bindingDescriptors = {}, beforeBatch, captureD1Budget = false, realSession = false } = {}) {
   const { db, sqlite, stats } = createAdminD1();
   const trace = { binds: [], batches: [] };
   if (captureD1Budget) {
@@ -253,7 +253,7 @@ function setup({ user = ADMIN, role = "admin", settings = "normal", bucket, appl
         },
         body: data,
       },
-      { DB: db, BUCKET: bucket, NEXT_PUBLIC_SITE_URL: SITE, ...bindings },
+      Object.defineProperties({ DB: db, BUCKET: bucket, NEXT_PUBLIC_SITE_URL: SITE, ...bindings }, bindingDescriptors),
     );
   return { request, sqlite, stats, d1Budget, getD1ApplyCalls: () => d1ApplyCalls };
 }
@@ -3117,5 +3117,84 @@ test("MIG-0645 U02bc: real-session guard denials leave the same ready preview un
     assert.equal(fixture.record().progress.stage, "x_users");
   } finally {
     sqlite.close();
+  }
+});
+
+test("MIG-0645 U02: import fence host refuses absent or invalid CAS receipts without any provider I/O", async () => {
+  const fixture = manifestBucket();
+  const host = createLegacyImportEventEffects(fixture.bucket).fenceHost;
+  const initial = emptyPublicVisibilityBlockedEntitiesManifest(1);
+  let getters = 0;
+  for (const options of [
+    undefined, {}, Object.create({ifMatchEtag:null}),
+    ...[undefined, "", " ", false, 0, [], {}].map(ifMatchEtag => ({ifMatchEtag})),
+    Object.defineProperty({}, "ifMatchEtag", {enumerable:true,get(){getters++;return null;}}),
+  ]) {
+    await assert.rejects(host.manifest.write(initial, options),
+      /public_visibility_manifest_cas_required/);
+  }
+  assert.equal(getters, 0);
+  assert.equal(fixture.reads(), 0);
+  assert.equal(fixture.attempts.length, 0);
+  await host.manifest.write(initial,{ifMatchEtag:null});
+  const current = await host.manifest.read();
+  assert.equal(typeof current.etag,"string");
+  await host.manifest.write(current.manifest,{ifMatchEtag:current.etag});
+  assert.deepEqual(fixture.attempts.map(x=>[x.create,x.expected]),
+    [[true,undefined],[false,current.etag]]);
+});
+
+test("MIG-0645 U02: preview claim, event/video effects and progress pin one request R2 binding", async () => {
+  for (const fault of ["replacement","missing","throwing"]) {
+    const primary = previewBucket();
+    const secondary = previewBucket();
+    const { form } = await createApplyCredential(primary.bucket);
+    let resolutions = 0, secondaryCalls = 0, primaryFenceReads = 0;
+    const originalGet = primary.bucket.get;
+    primary.bucket.get = function(key) {
+      if (key === PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY) primaryFenceReads++;
+      return Reflect.apply(originalGet,this,[key]);
+    };
+    for (const method of ["get","put","delete"]) {
+      const fn = secondary.bucket[method];
+      secondary.bucket[method] = function(...args) {
+        secondaryCalls++;
+        return Reflect.apply(fn,this,args);
+      };
+    }
+    const fixture = setup({
+      bindingDescriptors: {BUCKET:{enumerable:true, get(){
+        resolutions++;
+        if (resolutions === 1) return primary.bucket;
+        if (fault === "throwing") throw new Error("private binding failure");
+        return fault === "missing" ? undefined : secondary.bucket;
+      }}},
+      applyStep: async input => {
+        assert.equal(primary.record().status,"claimed");
+        await precommitLegacyImportVisibilityFence({
+          entityType:"event",entityId:"import-event",fenceToken:"fixture-token",
+        },input.eventEffects.fenceHost);
+        await precommitLegacyImportVisibilityFence({
+          entityType:"video",entityId:"import-video",fenceToken:"fixture-video-token",
+        },input.eventEffects.fenceHost);
+        return {progress:{...input.progress,stage:"x_users",index:0},complete:false};
+      },
+    });
+    try {
+      const response = await fixture.request(form());
+      assert.equal(response.status,200,await response.clone().text());
+      assert.equal((await response.json()).progress.stage,"x_users");
+      assert.equal(resolutions,1,fault);
+      assert.equal(secondaryCalls,0,fault);
+      assert.equal(primaryFenceReads,4,fault+" two initial and confirmation reads");
+      assert.equal(fixture.getD1ApplyCalls(),1);
+      assert.equal(fixture.stats.batches,0,"injected step is not a D1 writer");
+      assert.equal(primary.record().status,"ready");
+      assert.equal(primary.record().progress.stage,"x_users");
+      const saved = await primary.bucket.get(PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY);
+      const manifest = JSON.parse(await saved.text());
+      assert.deepEqual(manifest.entities.map(e=>[e.entity_type,e.entity_id,e.fence_token]).sort(),
+        [["event","import-event","fixture-token"],["video","import-video","fixture-video-token"]]);
+    } finally {fixture.sqlite.close();}
   }
 });
