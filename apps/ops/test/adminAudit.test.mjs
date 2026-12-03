@@ -1268,7 +1268,8 @@ test("MIG-0733 U02: dry-run validates nested diff without changing valid error e
   for(const bad of malformed)for(const ok of [true,false]){
     assert.deepEqual(await read({ok,message:"result",diff:bad}),{status:"unavailable"});
   }
-  for(const body of [{ok:true},{ok:false,message:"error"},{ok:true,diff},
+  assert.deepEqual(await read({ok:true}),{status:"unavailable"});
+  for(const body of [{ok:false,message:"error"},{ok:true,diff},
     {ok:false,message:"conflict",diff},{ok:true,diff:{current:{nested:[1,null]},target:null,conflicts:[]}},
     {ok:true,diff:{current:JSON.parse('{"__proto__":1}'),target:{},conflicts:["", "constructor"]}}]){
     assert.deepEqual(await read(body),{status:"ok",data:body});
@@ -2200,6 +2201,15 @@ test("MIG-0733 U04: repeated restore form submits do not duplicate an in-flight 
     await React.act(async()=>pending[0].resolve({status:"ok",data:{ok:true,diff:{current:{title:"OLD_PREVIEW"},target:null,conflicts:["title"]}}}));
     assert.match(target.textContent,/ドライラン成功/);
     assert.match(target.textContent,/OLD_PREVIEW/);
+    // CURRENT keeps the warning visible even with snapshot details closed.
+    const dryDetails=dry.querySelector("details");
+    assert.equal(dryDetails.open,false);
+    assert.equal(dryDetails.querySelector("summary").textContent,"差分詳細を表示");
+    assert.equal(dry.querySelector("ul").textContent,"title");
+    assert.equal(dryDetails.contains(dry.querySelector("ul")),false);
+    assert.match(dry.textContent,/競合キー \(1\):/);
+    assert.equal(dryDetails.querySelectorAll("pre")[1].textContent,"(null)");
+    assert.equal(dryDetails.querySelectorAll("pre")[0].style.maxHeight,"220px");
     await React.act(async()=>setValue(target.querySelector("textarea"),dom.window.HTMLTextAreaElement.prototype,"changed reason"));
     assert.doesNotMatch(target.textContent,/OLD_PREVIEW|ドライラン成功/);
     await React.act(async()=>setValue(target.querySelector("textarea"),dom.window.HTMLTextAreaElement.prototype,"reason"));
@@ -2958,5 +2968,38 @@ test("MIG-0733 U02: direct detail presenter rejects foreign metadata before star
     if(root)await React.act(async()=>root.unmount());
     for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
     dom.window.close();
+  }
+});
+
+test("MIG-0733 U02: dry-run requires a direct final receipt and a complete success diff",async()=>{
+  const diff={current:{title:"current"},target:{title:"old"},conflicts:["title"]};
+  const payloads=[
+    {ok:true,diff},{ok:true},{ok:true,diff:null},{ok:false,message:"domain failure"},
+    {ok:false,message:"conflict",diff},{ok:false,diff:{current:null,target:null,conflicts:[1]}},
+  ];
+  for(const type of ["basic","cors","default","opaque","opaqueredirect","error"]){
+    for(const status of [0,200,201,204,299,300,302,399,400,401,403,404,409,413,429,500,503,599,600,401.5]){
+      for(const redirected of [false,true])for(const ok of [false,true])for(const payload of payloads){
+        let calls=0,reads=0;
+        const api=createAdminAuditApi(async(path,init)=>{
+          calls++;
+          assert.equal(path,"/api/admin/audit/dry-run");
+          assert.equal(init.method,"POST");
+          assert.equal(init.redirect,"error");
+          assert.equal(init.cache,"no-store");
+          assert.equal(init.credentials,"same-origin");
+          assert.deepEqual(JSON.parse(init.body),{audit_id:"aud-1",reason:"reason"});
+          return {type,status,redirected,ok,json:async()=>{reads++;return payload}};
+        });
+        const direct=!redirected&&!["opaque","opaqueredirect","error"].includes(type)&&Number.isInteger(status)&&
+          (status===200||(status>=400&&status<=599))&&ok===(status===200);
+        const valid=payload===payloads[0]||payload===payloads[3]||payload===payloads[4];
+        const expected=!direct?{status:"unavailable"}:status===401?{status:"anonymous"}:
+          valid&&(!payload.ok||status===200)?{status:"ok",data:payload}:{status:"unavailable"};
+        assert.deepEqual(await api.dryRun("aud-1"," reason "),expected);
+        assert.equal(calls,1);
+        assert.equal(reads,direct&&status!==401?1:0);
+      }
+    }
   }
 });

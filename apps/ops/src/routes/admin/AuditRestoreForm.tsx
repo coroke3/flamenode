@@ -138,10 +138,15 @@ function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reason
         {dry&&<div role="status">
           <strong>{dry.ok?"ドライラン成功":"ドライランエラー"}</strong>
           {dry.message&&<p>{dry.message}</p>}
-          {dry.diff&&<details><summary>差分詳細を表示 (競合キー {dry.diff.conflicts.length} 件)</summary>
-            <ul>{dry.diff.conflicts.map(c=><li key={c}>{c}</li>)}</ul>
-            <h4>現行レコード</h4><pre>{JSON.stringify(dry.diff.current,null,2)??"(null)"}</pre>
-            <h4>復元後 (target)</h4><pre>{JSON.stringify(dry.diff.target,null,2)??"(null)"}</pre>
+          {dry.diff && dry.diff.conflicts.length > 0 && <div>
+            <p style={{margin:"0 0 4px",fontWeight:600,color:"var(--accent-warning)"}}>競合キー ({dry.diff.conflicts.length}):</p>
+            <ul style={{margin:0,paddingLeft:16,fontFamily:"monospace",fontSize:11}}>
+              {dry.diff.conflicts.map((c,index)=><li key={index}>{c}</li>)}
+            </ul>
+          </div>}
+          {dry.diff&&<details><summary>差分詳細を表示</summary>
+            <h4>現行レコード</h4><pre style={{maxHeight:220,overflow:"auto",whiteSpace:"pre-wrap",wordBreak:"break-all"}}>{dry.diff.current===null?"(null)":JSON.stringify(dry.diff.current,null,2)}</pre>
+            <h4>復元後 (target)</h4><pre style={{maxHeight:220,overflow:"auto",whiteSpace:"pre-wrap",wordBreak:"break-all"}}>{dry.diff.target===null?"(null)":JSON.stringify(dry.diff.target,null,2)}</pre>
           </details>}
         </div>}
       </form>

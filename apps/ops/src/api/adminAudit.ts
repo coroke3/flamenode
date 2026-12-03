@@ -308,8 +308,25 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       }
       const body = AuditDryRunSchema.safeParse({audit_id:auditId,reason});
       if (!body.success) return {status:"ok",data:{ok:false,message:"理由を入力してください。"}};
-      const result = auditMutationResult(await send<AuditLogDryRunResult>(fetchFn,"POST","/api/admin/audit/dry-run",body.data));
-      return result.status === "ok" && !validAuditDiff(result.data.diff)
+      // SA-010 reads private current/target snapshots. Do not forward its
+      // POST through a redirect or decode a non-direct result as a conflict.
+      const directFetch: OpsFetch = async (input, init) => {
+        const response = await fetchFn(input, { ...init, redirect: "error" });
+        if (response.redirected || response.type === "opaque" ||
+            response.type === "opaqueredirect" || response.type === "error" ||
+            !Number.isInteger(response.status) ||
+            (response.status !== 200 && (response.status < 400 || response.status > 599)) ||
+            response.ok !== (response.status === 200)) {
+          throw new Error("unexpected audit dry-run receipt");
+        }
+        return response;
+      };
+      const result = auditMutationResult(await send<AuditLogDryRunResult>(directFetch,"POST","/api/admin/audit/dry-run",body.data));
+      // The actual CURRENT/shared restore core includes diff on every
+      // successful dry run. An absent diff cannot certify a completed check.
+      // Failure receipts may legitimately have no diff.
+      return result.status === "ok" && (!validAuditDiff(result.data.diff) ||
+          (result.data.ok && result.data.diff === undefined))
         ? {status:"unavailable"} : result;
     },
     async restore(auditId,reason,confirm,force) {
