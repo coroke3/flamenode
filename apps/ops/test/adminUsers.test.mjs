@@ -4,7 +4,7 @@ import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
-import { MemoryRouter, Routes, Route, useLocation, useParams, matchRoutes } from "react-router-dom";
+import { MemoryRouter, Routes, Route, useLocation, useParams, matchRoutes, useNavigate } from "react-router-dom";
 import {
   normalizeUsersTab, usersListPath, usersPageHref, createAdminUsersApi, usersQueryFromSearchParams, adminUserDetailRouteHref,
 } from "../.test-dist/apps/ops/src/api/adminUsers.js";
@@ -1831,22 +1831,28 @@ test("MIG-0731 U02: real editor route locks until fresh GET, preserves confirmed
     await press("再取得");
     assert.equal(requests.length, 4);
     assert.ok(button("再取得").disabled);
-    await settle(3, 200, data("u1", 1));
+    await settle(3, 501, {});
+    assert.match(target.querySelector('[role="alert"]').textContent, /最新状態を取得できません/);
+    assert.ok(button("開催権限OFF").disabled);
+    await press("再取得");
+    assert.equal(requests.length, 5);
+    await settle(4, 200, data("u1", 1));
     assert.equal(target.querySelector('[role="alert"]'), null);
     assert.ok(button("開催権限ON"));
     assert.equal(button("開催権限ON").disabled, false);
     await press("開催権限ON");
-    assert.equal(requests.length, 5);
-    assert.deepEqual(JSON.parse(requests[4].init.body), { can_create_events: 0 });
-    await settle(4, 200, { ok: true });
-    await settle(5, 404, {});
+    assert.equal(requests.length, 6);
+    assert.deepEqual(JSON.parse(requests[5].init.body), { can_create_events: 0 });
+    await settle(5, 200, { ok: true });
+    await settle(6, 404, {});
     assert.equal(target.querySelector("button"), null);
     assert.doesNotMatch(target.textContent, /開催権限|BAN 理由/);
-    assert.deepEqual(requests.map(c => c.init.method), ["GET","POST","GET","GET","POST","GET"]);
+    assert.deepEqual(requests.map(c => c.init.method), ["GET","POST","GET","GET","GET","POST","GET"]);
     assert.deepEqual(requests.map(c => c.path), [
       "/api/admin-read/users/u1/edit","/api/admin/users/u1/can-create-events",
       "/api/admin-read/users/u1/edit","/api/admin-read/users/u1/edit",
-      "/api/admin/users/u1/can-create-events","/api/admin-read/users/u1/edit"]);
+      "/api/admin-read/users/u1/edit","/api/admin/users/u1/can-create-events",
+      "/api/admin-read/users/u1/edit"]);
   } finally {
     await React.act(async () => root.unmount()); dom.window.close();
     for (const name of names) {
@@ -1887,6 +1893,58 @@ test("MIG-0731 U02: retired A-B-A editor never refreshes or redirects the succes
       assert.equal(target.querySelector('[role="alert"]'), null);
       assert.equal([...target.querySelectorAll("button")].find(b => b.textContent === "moderator").disabled, false);
     }
+  } finally {
+    await React.act(async () => root.unmount()); dom.window.close();
+    for (const name of names) {
+      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]); else delete globalThis[name];
+    }
+  }
+});
+
+test("MIG-0731 U02: actual route retires an outstanding post-write GET across A-B-A", async () => {
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://flamenode.invalid/admin/users/u1/edit" });
+  const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "IS_REACT_ACT_ENVIRONMENT", "fetch"];
+  const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  const requests = [];
+  const fakeFetch = (path, init) => new Promise(resolve => requests.push({ path, init, resolve }));
+  for (const name of names) Object.defineProperty(globalThis, name, {
+    configurable: true, writable: true,
+    value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "fetch" ? fakeFetch : dom.window[name],
+  });
+  const target = dom.window.document.getElementById("root"), root = createRoot(target);
+  let navigate;
+  function EditorRoute() {
+    navigate = useNavigate();
+    return React.createElement(AdminUserEdit);
+  }
+  const data = (id, name) => ({ user: { id, name, role: "user", is_banned: 0,
+    can_create_events: 0, is_notification_enabled: 1 }, xUserIds: [], truncated: false });
+  const settle = (index, status, body) => React.act(async () => requests[index].resolve(response(status, body)));
+  try {
+    await React.act(async () => root.render(React.createElement(MemoryRouter, { initialEntries: ["/admin/users/u1/edit"] },
+      React.createElement(Routes, null, React.createElement(Route, { path: "/admin/users/:id/edit", element: React.createElement(EditorRoute) })))));
+    await settle(0, 200, data("u1", "OLD_PRIVATE"));
+    await React.act(async () => [...target.querySelectorAll("button")].find(b => b.textContent === "moderator").click());
+    await settle(1, 200, { ok: true });
+    assert.equal(requests.length, 3);
+    assert.equal(requests[2].init.signal.aborted, false);
+    await React.act(async () => navigate("/admin/users/u2/edit"));
+    assert.equal(requests[2].init.signal.aborted, true);
+    assert.doesNotMatch(target.textContent, /OLD_PRIVATE/);
+    await settle(3, 200, data("u2", "OTHER_USER"));
+    assert.match(target.textContent, /OTHER_USER/);
+    await React.act(async () => navigate("/admin/users/u1/edit"));
+    assert.doesNotMatch(target.textContent, /OLD_PRIVATE|OTHER_USER/);
+    await settle(4, 200, data("u1", "FRESH_USER"));
+    await settle(2, 200, data("u1", "RETIRED_PRIVATE"));
+    assert.match(target.textContent, /FRESH_USER/);
+    assert.doesNotMatch(target.textContent, /RETIRED_PRIVATE|OLD_PRIVATE|OTHER_USER/);
+    assert.equal(target.querySelector('.fn-success[role="status"]'), null);
+    assert.equal(target.querySelector('[role="alert"]'), null);
+    assert.deepEqual(requests.map(c => c.init.method), ["GET","POST","GET","GET","GET"]);
+    assert.deepEqual(requests.map(c => c.path), ["/api/admin-read/users/u1/edit",
+      "/api/admin/users/u1/role","/api/admin-read/users/u1/edit",
+      "/api/admin-read/users/u2/edit","/api/admin-read/users/u1/edit"]);
   } finally {
     await React.act(async () => root.unmount()); dom.window.close();
     for (const name of names) {

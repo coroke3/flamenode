@@ -267,7 +267,9 @@ function AdminUserEditResource({ id }: { id: string }): React.ReactElement {
     try {
       const next = await readApi.getUserEdit(id, controller.signal);
       if (controller.signal.aborted || refreshControllerRef.current !== controller) return;
-      if (next.status === "unavailable") throw new Error("user edit refresh unavailable");
+      if (next.status === "unavailable" || next.status === "unsupported") {
+        throw new Error("user edit refresh unavailable");
+      }
       setPostWriteResult(next);
     } finally {
       if (refreshControllerRef.current === controller) refreshControllerRef.current = null;
