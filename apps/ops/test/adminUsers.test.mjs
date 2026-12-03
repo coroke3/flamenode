@@ -6,7 +6,7 @@ import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { MemoryRouter } from "react-router-dom";
 import {
-  normalizeUsersTab, usersListPath, usersPageHref, createAdminUsersApi,
+  normalizeUsersTab, usersListPath, usersPageHref, createAdminUsersApi, usersQueryFromSearchParams,
 } from "../.test-dist/apps/ops/src/api/adminUsers.js";
 import { AdminUserManagementTabs } from "../.test-dist/apps/ops/src/components/admin/AdminUserManagementTabs.js";
 import { AdminUserDetailContent, linkedXCountPresentation, formatAdminVideoDate } from "../.test-dist/apps/ops/src/routes/admin/AdminUserDetail.js";
@@ -50,6 +50,46 @@ test("MIG-0731 U01: q/status/view/page are encoded and pagination preserves CURR
     "/api/admin-read/users?view=xid&q=%40x");
   assert.equal(usersPageHref({ view: "discord", q: "A&B", status: "banned" }, 3),
     "/admin/users?view=discord&q=A%26B&status=banned&page=3");
+});
+
+test("MIG-0731 U04: repeated users URL keys do not select a different privileged screen or widen a search", async () => {
+  const parse = (query) => usersQueryFromSearchParams(new URLSearchParams(query));
+  for (const query of ["view=links&view=links", "view=permissions&view=discord", "view=xid&view=xid"]) {
+    assert.equal(parse(query).view, "discord");
+    assert.equal(usersListPath(parse(query)), "/api/admin-read/users?view=discord");
+  }
+  assert.equal(parse("view=xid").view, "xid");
+  assert.equal(parse("view=permissions").view, "permissions");
+  assert.equal(parse("view=links").view, "links");
+  assert.equal(usersListPath(parse("view=discord&q=A%26B&status=banned&page=2")),
+    "/api/admin-read/users?view=discord&q=A%26B&status=banned&page=2");
+  assert.equal(usersListPath(parse("view=discord&status=banned&status=active&page=2&page=3")),
+    "/api/admin-read/users?view=discord");
+  assert.equal(usersListPath(parse("status=banned&status=banned&page=2&page=2")),
+    "/api/admin-read/users?view=discord");
+
+  const calls = [];
+  const api = createAdminUsersApi(async (url) => {
+    calls.push(url);
+    return response(200, { ...fixture, q: "" });
+  });
+  for (const query of ["q=a&q=b", "q=a&q=a", "view=permissions&q=&q="]) {
+    assert.equal(parse(query).ambiguousSearch, true);
+    assert.deepEqual(await api.getUsers(parse(query)), { status: "unavailable" });
+  }
+  assert.deepEqual(await api.getUsers(parse("view=links&q=a&q=b")),
+    { status: "redirect", to: "/admin/x-link-requests" });
+  assert.deepEqual(calls, [], "no protected GET on a repeated search or scalar legacy redirect");
+  assert.equal((await api.getUsers(parse("view=permissions&view=discord"))).status, "ok");
+  assert.deepEqual(calls, ["/api/admin-read/users?view=discord"]);
+  const html = renderToStaticMarkup(React.createElement(MemoryRouter, {
+    initialEntries: ["/admin/users?view=permissions&view=discord"],
+  }, React.createElement(UserListContent, {
+    data: { ...fixture, q: "" }, onSaved() {}, onAccessRevoked() {},
+  })));
+  assert.match(html, /ユーザー管理/);
+  assert.doesNotMatch(html, /一般作品でユーザーに開放する編集項目を管理します/);
+  assert.match(html, /Tester/);
 });
 
 test("MIG-0731 U04: shared CURRENT pagination preserves filters and recovers out-of-range pages", () => {

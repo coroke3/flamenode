@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useSearchParams } from "react-router-dom";
 import type { AdminUserRow, AdminUsersResponse, AdminXUserRow } from "@flamenode/contracts";
-import { adminAuditHref, adminResourceHref, createAdminUsersApi, normalizeUsersTab, usersPageHref } from "../../api/adminUsers.js";
+import { adminAuditHref, adminResourceHref, createAdminUsersApi, normalizeUsersTab, usersPageHref, usersQueryFromSearchParams } from "../../api/adminUsers.js";
 import { AdminUserManagementTabs } from "../../components/admin/AdminUserManagementTabs.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
@@ -124,9 +124,10 @@ export function UserListContent({ data, onSaved, onAccessRevoked }: {
   onAccessRevoked: (destination: "/entry" | "/dashboard") => void;
 }): React.ReactElement {
   const [searchParams, setSearchParams] = useSearchParams();
-  const view = normalizeUsersTab(searchParams.get("view"));
-  const q = searchParams.get("q") ?? "";
-  const status = searchParams.get("status") ?? "";
+  const query = usersQueryFromSearchParams(searchParams);
+  const view = normalizeUsersTab(query.view);
+  const q = query.q ?? "";
+  const status = query.status ?? "";
   const page = data.paging.page;
   const totalPages = Math.max(1, Math.ceil(data.paging.total / data.paging.pageSize));
   // Failed D1 reads return a typed, empty fallback. Never let it seed a
@@ -199,10 +200,8 @@ export function AdminUsers(): React.ReactElement {
   const [refreshKey, setRefreshKey] = React.useState(0);
   const [writeRedirect, setWriteRedirect] = React.useState<"/entry" | "/dashboard" | null>(null);
   const queryKey = params.toString();
-  const query = {
-    view: params.get("view"), q: params.get("q"),
-    status: params.get("status"), page: params.get("page"),
-  };
+  const query = usersQueryFromSearchParams(params);
+  const view = normalizeUsersTab(query.view);
   const result = useApiResult(
     async (signal) => {
       const response = await api.getUsers(query, signal);
@@ -212,21 +211,26 @@ export function AdminUsers(): React.ReactElement {
   );
   React.useEffect(() => {
     if (writeRedirect) { window.location.assign(writeRedirect); return; }
-    if (normalizeUsersTab(params.get("view")) === "links") window.location.assign("/admin/x-link-requests");
+    if (view === "links") window.location.assign("/admin/x-link-requests");
     if (result.status === "anonymous") window.location.assign("/entry");
     if (result.status === "forbidden") window.location.assign(result.redirect || "/dashboard");
-  }, [result, params, writeRedirect]);
+  }, [result, view, writeRedirect]);
   // Hide the entire private users/permissions response on a denied policy write.
   if (writeRedirect) return <section role="alert">管理画面へのアクセスが終了しました。</section>;
-  if (result.status === "loading" || normalizeUsersTab(params.get("view")) === "links" ||
+  if (result.status === "loading" || view === "links" ||
       result.status === "anonymous" || result.status === "forbidden") {
     return <div role="status" aria-busy="true">読み込み中...</div>;
   }
   if (result.status === "notFound") return <NotFoundView />;
   if (result.status !== "ok") {
     return <section role="alert">
-      <p>ユーザー管理画面を取得できませんでした。</p>
-      <button type="button" className="fn-btn" onClick={() => setRefreshKey((x) => x + 1)}>再試行</button>
+      {query.ambiguousSearch ? <>
+        <p>検索条件が重複しています。検索条件を解除して再検索してください。</p>
+        <OpsLink href={"/admin/users?view=" + view} className="fn-btn" prefetch={false}>検索条件を解除</OpsLink>
+      </> : <>
+        <p>ユーザー管理画面を取得できませんでした。</p>
+        <button type="button" className="fn-btn" onClick={() => setRefreshKey((x) => x + 1)}>再試行</button>
+      </>}
     </section>;
   }
   return <UserListContent data={result.data}

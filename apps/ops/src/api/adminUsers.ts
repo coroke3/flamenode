@@ -16,6 +16,8 @@ export type UsersQuery = {
   q?: string | null;
   status?: string | null;
   page?: string | null;
+  /** Repeated q is not a scalar CURRENT search; never silently widen it. */
+  ambiguousSearch?: boolean;
 };
 export type UsersReadResult = OpsResult<AdminUsersResponse> |
   { status: "redirect"; to: "/admin/x-link-requests" };
@@ -25,6 +27,24 @@ export function normalizeUsersTab(view?: string | null): UsersTab {
   if (view === "links") return "links";
   if (view === "xid" || view === "permissions") return view;
   return "discord";
+}
+
+/** Next's CURRENT searchParams returns repeated keys as arrays. View/status
+ * arrays never match the scalar choices, and repeated page values clamp to 1.
+ * A repeated q cannot be trimmed by CURRENT, so stop instead of issuing a
+ * different (possibly unfiltered) privileged read. */
+export function usersQueryFromSearchParams(params: URLSearchParams): UsersQuery {
+  const single = (key: string): string | null => {
+    const values = params.getAll(key);
+    return values.length === 1 ? values[0] : null;
+  };
+  return {
+    view: normalizeUsersTab(single("view")),
+    q: single("q"),
+    status: single("status"),
+    page: single("page"),
+    ambiguousSearch: params.getAll("q").length > 1,
+  };
 }
 
 /** Keep query keys and paging compatible with CURRENT; backend clamps the page. */
@@ -255,10 +275,12 @@ export function createAdminUsersApi(fetchFn: OpsFetch = (path, init) => fetch(pa
       // Bind the response scope to the scalar filters actually sent on the wire.
       const requestedQuery: UsersQuery = {
         view: query.view, q: query.q, status: query.status, page: query.page,
+        ambiguousSearch: query.ambiguousSearch,
       };
       if (normalizeUsersTab(requestedQuery.view) === "links") {
         return { status: "redirect", to: "/admin/x-link-requests" };
       }
+      if (requestedQuery.ambiguousSearch) return { status: "unavailable" };
       const result = await getAdminReadJson(fetchFn, usersListPath(requestedQuery), signal);
       if (result.status !== "ok") return result;
       const parsed = AdminUsersResponseSchema.safeParse(result.data);
