@@ -350,6 +350,65 @@ test("MIG-0603: revoked X approval and custom grants never bypass joined event s
   }
 });
 
+test("MIG-0603: unknown or malformed staff presets never cross D1 or become a grant after decoding", async () => {
+  const sqlite = createSqlite();
+  try {
+    seed(sqlite);
+    // Simulate imported/recovered noncanonical storage, not an allowed
+    // application write. Do not change the real schema or constraint.
+    sqlite.exec("PRAGMA ignore_check_constraints=ON");
+    const manager = { id: "u_mgr", role: "user" };
+    const update = sqlite.prepare("UPDATE event_staff SET permission_preset=? WHERE event_id='evA' AND x_user_id='mgr_x'");
+    const cases = [
+      ["owner", "owner", true], ["manager", "manager", true],
+      ["reviewer", "reviewer", true], ["public_staff", "public_staff", false],
+      ["slot_manager", "slot_manager", false], ["content_editor", "content_editor", false],
+      ["xid_reviewer", "xid_reviewer", false],
+      ["OWNER", null, false], ["owner ", null, false],
+      ["owner\u0000suffix", null, false], ["manager\u0000", null, false],
+      ["custom\u0000", null, false], ["\uFEFFowner", null, false],
+      ["__proto__", null, false], ["constructor", null, false],
+      ["x".repeat(128 * 1024), null, false], ["雪".repeat(64 * 1024), null, false],
+      [Buffer.from("owner"), null, false],
+    ];
+    const d1 = createVideoStatusD1(sqlite);
+    const original = d1.prepare;
+    const transferred = [];
+    d1.prepare = statement => {
+      const stmt = original(statement);
+      if (!/custom_permission_keys_json/i.test(statement)) return stmt;
+      return { ...stmt, bind(...params) {
+        const bound = stmt.bind(...params);
+        return { ...bound, async raw(...options) {
+          const rows = await bound.raw(...options);
+          transferred.push(...rows.map(row => row[0]));
+          return rows;
+        } };
+      } };
+    };
+    const db = drizzle(d1, { schema });
+    for (const [raw, expected, allowed] of cases) {
+      update.run(raw);
+      const start = d1.stats.statements;
+      transferred.length = 0;
+      assert.deepEqual(await checkManageVideoStatusAccess(db, manager, "evA", "v1"),
+        allowed ? { ok: true } : { ok: false, message: "このイベントの作品審査権限がありません。" });
+      assert.deepEqual(transferred, [expected], "only canonical preset data crosses the read boundary");
+      assert.equal(d1.stats.statements - start, allowed ? 2 : 1);
+    }
+    // Keep custom permission parsing and authorization independent of the
+    // preset projection, and preserve the whole-set oversized-grant guard.
+    update.run("custom");
+    sqlite.exec("UPDATE event_staff SET custom_permission_keys_json='[\"video.status\"]' WHERE event_id='evA' AND x_user_id='mgr_x'");
+    transferred.length = 0;
+    assert.deepEqual(await checkManageVideoStatusAccess(db, manager, "evA", "v1"), { ok: true });
+    assert.deepEqual(transferred, ["custom"]);
+    assert.equal(d1.stats.batches, 0);
+    assert.equal(d1.stats.writes, 0);
+    assert.ok(d1.stats.maxBinds <= 100);
+  } finally { sqlite.close(); }
+});
+
 test("MIG-0603: joined event status privilege is bounded at 256 rows and fails closed on overflow", async () => {
   const sqlite = createSqlite();
   try {

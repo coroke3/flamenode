@@ -356,7 +356,14 @@ async function hasManageVideoStatusGrant(
   END`;
   const approvedStaff = await db
     .select({
-      permission_preset: eventStaff.permission_preset,
+      // Never transfer arbitrary legacy preset TEXT/BLOB values. Exact
+      // SQLite BINARY membership is checked before provider decoding: a
+      // malformed NUL-suffixed preset must not become "owner" in a driver
+      // that truncates TEXT at NUL. Only canonical values reach the resolver.
+      permission_preset: sql<string | null>`CASE
+        WHEN typeof(${eventStaff.permission_preset}) = 'text'
+          AND ${inArray(sql`${eventStaff.permission_preset} COLLATE BINARY`, [...EVENT_STAFF_PRESETS])}
+        THEN ${eventStaff.permission_preset} ELSE NULL END`,
       // Detect an oversized custom grant in the same bounded read: fail the
       // *entire* authorization, even if another row has the required preset.
       oversized_custom: sql<number>`CASE WHEN
