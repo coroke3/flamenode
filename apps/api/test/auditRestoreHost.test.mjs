@@ -1296,6 +1296,9 @@ test("U01 CAS stream-capable objects without size cannot bypass bounded raw read
   const manifest = {schema_version:1,revision:7,generated_at:1,entities:[{
     entity_type:"video",entity_id:"v1",fence_token:"token1",blocked_at:1,
   }]};
+  // Keep the wire fixture missing reason; the shared CURRENT normalizer
+  // emits reason: null for that legacy input, including CAS rereads.
+  const expected = { ...manifest, entities: manifest.entities.map(entry => ({ ...entry, reason: null })) };
   const encoded = Buffer.from(JSON.stringify(manifest));
   const max = PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES;
   const prefix = Buffer.from(JSON.stringify(manifest).slice(0,-1)+',"padding":"');
@@ -1338,18 +1341,18 @@ test("U01 CAS stream-capable objects without size cannot bypass bounded raw read
             return null;
           }
           assert.equal(opts.onlyIf.etagMatches,"existing");
-          assert.deepEqual(JSON.parse(value),manifest);
+          assert.deepEqual(JSON.parse(value),expected);
           return {etag:"new"};
         },
       }});
       const run=()=>mode==="direct"?current.manifest.read():current.manifest.write(manifest,{
         ifMatchEtag:mode==="create"?null:"stale",
-        mutateOnConflict:latest=>{mutations++;assert.deepEqual(latest,manifest);return latest},
+        mutateOnConflict:latest=>{mutations++;assert.deepEqual(latest,expected);return latest},
       });
       if(failure) await assert.rejects(run,{message:failure});
       else {
         const result=await run();
-        if(mode==="direct")assert.deepEqual(result,{manifest,etag:"existing"});
+        if(mode==="direct")assert.deepEqual(result,{manifest:expected,etag:"existing"});
       }
       assert.equal(gets,mode==="direct"||!failure?1:3);
       assert.equal(puts,mode==="direct"?0:failure?3:2);
