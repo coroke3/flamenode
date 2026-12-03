@@ -2171,6 +2171,51 @@ function encodeXIdSlotBindFenceReceipt(
     : { kind: "deferred", reason: "authority_overflow" };
 }
 
+/** Bound the staged receipt before D1 transports it. Keep the original
+ * SELECT for CURRENT and for the transaction-time multiset fence.
+ * Count first, then measure raw bytes, then escaped tuple bytes; never
+ * JSON-encode an already oversized row set. An explicit sentinel is not
+ * empty authority. All limits/column names are internal constants.
+ */
+function boundedXIdSlotBindFenceQuery(
+  query: SQL,
+  projection: "authority" | "resolution",
+  maxBytes: number,
+): SQL {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 ||
+      maxBytes > XID_SLOT_BIND_AUTHORITY_FENCE_MAX_BYTES) {
+    throw new Error("invalid_slot_bind_fence_budget");
+  }
+  const columns = projection === "authority"
+    ? ["kind", "identity_id"]
+    : ["kind", "identity_id", "target_id", "approval_status", "lookup_id"];
+  const names = columns.join(", ");
+  const raw = columns.map(name =>
+    `COALESCE(length(CAST(${name} AS BLOB)), 0)`).join(" + ");
+  const cap = sql.raw(String(XID_SLOT_BIND_AUTHORITY_MAX_ROWS));
+  const bytes = sql.raw(String(maxBytes));
+  const nulls = columns.slice(1).map(name => "NULL AS " + name).join(", ");
+  return sql`
+    WITH receipt_rows AS MATERIALIZED (${query}),
+    raw_size AS MATERIALIZED (
+      SELECT COUNT(*) AS n, COALESCE(SUM(${sql.raw(raw)}), 0) AS raw_bytes
+      FROM receipt_rows
+    ), admission AS MATERIALIZED (
+      SELECT CASE
+        WHEN n > ${cap} THEN 'row_overflow'
+        WHEN raw_bytes > ${bytes} THEN 'byte_overflow'
+        WHEN (SELECT CASE WHEN COUNT(*) = 0 THEN 2 ELSE
+          SUM(length(CAST(json_array(${sql.raw(names)}) AS BLOB))) + COUNT(*) + 1 END
+          FROM receipt_rows) > ${bytes} THEN 'byte_overflow'
+        ELSE NULL END AS refusal
+      FROM raw_size
+    )
+    SELECT ${sql.raw(names)} FROM receipt_rows CROSS JOIN admission WHERE refusal IS NULL
+    UNION ALL
+    SELECT refusal AS kind, ${sql.raw(nulls)} FROM admission WHERE refusal IS NOT NULL
+  `;
+}
+
 /** Existing read-only result shape remains unchanged. */
 export function prepareXIdSlotBindAuthority(
   db: ServerCoreDb,
@@ -2293,7 +2338,8 @@ async function readXIdSlotBindAuthority(
     const authorityRows = await db.select({
       kind: sql<string>`"receipt"."kind"`,
       identity_id: sql<string | null>`"receipt"."identity_id"`,
-    }).from(sql`(${authorityQuery}) AS "receipt"`);
+    }).from(sql`(${captureAssertions ? boundedXIdSlotBindFenceQuery(authorityQuery, "authority",
+      XID_SLOT_BIND_AUTHORITY_FENCE_MAX_BYTES) : authorityQuery}) AS "receipt"`);
     if (Array.isArray(authorityRows) && authorityRows.length > cap) {
       return { kind: "deferred", reason: "authority_overflow" };
     }
@@ -2308,6 +2354,10 @@ async function readXIdSlotBindAuthority(
       const { kind, identity_id: rawIdentity } = captureXIdSlotBindReceiptFields(
         row, ["kind", "identity_id"],
       );
+      if (captureAssertions && capturedAuthority.length === 1 && rawIdentity === null &&
+          (kind === "row_overflow" || kind === "byte_overflow")) {
+        return { kind: "deferred", reason: "authority_overflow" };
+      }
       if ((kind !== "approved" && kind !== "pending") || typeof rawIdentity !== "string") {
         throw new Error("invalid_slot_bind_authority_receipt");
       }
@@ -2364,7 +2414,10 @@ async function readXIdSlotBindAuthority(
       target_id: sql<string | null>`"receipt"."target_id"`,
       approval_status: sql<string | null>`"receipt"."approval_status"`,
       lookup_id: sql<string>`"receipt"."lookup_id"`,
-    }).from(sql`(${resolutionQuery}) AS "receipt"`);
+    }).from(sql`(${authorityFence?.kind === "ready"
+      ? boundedXIdSlotBindFenceQuery(resolutionQuery, "resolution",
+        XID_SLOT_BIND_AUTHORITY_FENCE_MAX_BYTES - authorityFence.bytes)
+      : resolutionQuery}) AS "receipt"`);
     if (Array.isArray(resolutionRows) && resolutionRows.length > cap) {
       return { kind: "deferred", reason: "resolution_overflow" };
     }
@@ -2378,6 +2431,11 @@ async function readXIdSlotBindAuthority(
       const { kind, identity_id, target_id, approval_status, lookup_id } = captureXIdSlotBindReceiptFields(
         row, ["kind", "identity_id", "target_id", "approval_status", "lookup_id"],
       );
+      if (captureAssertions && capturedResolution.length === 1 && identity_id === null &&
+          target_id === null && approval_status === null && lookup_id === null &&
+          (kind === "row_overflow" || kind === "byte_overflow")) {
+        return { kind: "deferred", reason: kind === "row_overflow" ? "resolution_overflow" : "authority_overflow" };
+      }
       if (typeof lookup_id !== "string" || !candidateKeys.has(lookup_id)) {
         throw new Error("invalid_slot_bind_resolution_lookup");
       }

@@ -2236,6 +2236,39 @@ test("U05x-C2d staged authority reads exact canonical identities and defers inco
         sqlite.exec("ROLLBACK TO authority_fence_case; RELEASE authority_fence_case");
       }
     }
+    // Staged-only admission must happen inside SQLite, not after a large
+    // identity is transferred to the Worker. CURRENT read-only SQL remains
+    // unchanged. Check the actual adapter receipt, not a synthetic sentinel.
+    const boundedCases = [
+      ["authority raw UTF-8", "字".repeat(24000), null, 1, "byte_overflow", "authority_overflow"],
+      ["authority escaped bytes", "\u0001".repeat(12000), null, 1, "byte_overflow", "authority_overflow"],
+      ["resolution raw UTF-8", null, "字".repeat(24000), 2, "byte_overflow", "authority_overflow"],
+      ["resolution shared budget", "a".repeat(33000), "b".repeat(33000), 2, "byte_overflow", "authority_overflow"],
+    ];
+    for (const [label, identity, aliasTarget, stop, sentinel, reason] of boundedCases) {
+      sqlite.exec("SAVEPOINT staged_authority_wire");
+      try {
+        if (identity !== null) {
+          sqlite.prepare("INSERT INTO x_identity_requests VALUES ('applicant',?,'pending','new_link')").run(identity);
+        }
+        if (aliasTarget !== null) {
+          sqlite.prepare("INSERT INTO x_users VALUES (?,'approved')").run(aliasTarget);
+          sqlite.prepare("INSERT INTO x_user_aliases VALUES ('old',?)").run(aliasTarget);
+        }
+        reads = 0; queries.length = 0;
+        const result = await prepareXIdSlotBindAuthorityWithAssertions(drizzle(d1), request);
+        assert.deepEqual(result, {kind:"deferred",reason}, label);
+        assert.equal(reads, stop, label);
+        const q = queries.at(-1);
+        const stmt = sqlite.prepare(q.sql);
+        stmt.setReturnArrays(true);
+        const raw = stmt.all(...q.params);
+        assert.deepEqual(raw, [[sentinel, ...Array(stop === 1 ? 1 : 4).fill(null)]], label);
+        assert.ok(q.params.length <= 82, label);
+      } finally {
+        sqlite.exec("ROLLBACK TO staged_authority_wire; RELEASE staged_authority_wire");
+      }
+    }
     // Exact multiset, including duplicate count and NULL/Unicode values;
     // failed capture must not create a writable receipt.
     const huge = "字".repeat(24000);
