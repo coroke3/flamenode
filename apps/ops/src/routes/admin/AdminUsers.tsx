@@ -1,5 +1,6 @@
 import * as React from "react";
 import { useSearchParams } from "react-router-dom";
+import { normalizeXId } from "@flamenode/domain/xid";
 import type { AdminUserRow, AdminUsersResponse, AdminXUserRow } from "@flamenode/contracts";
 import { adminAuditHref, adminResourceHref, adminUserDetailRouteHref, createAdminUsersApi, normalizeUsersTab, usersPageHref, usersQueryFromSearchParams } from "../../api/adminUsers.js";
 import { AdminUserManagementTabs } from "../../components/admin/AdminUserManagementTabs.js";
@@ -57,12 +58,26 @@ export function DiscordRows({ rows }: { rows: AdminUserRow[] }): React.ReactElem
                 </span>
               </div>
             </td>
-            <td>{user.active_x_user_id
-              ? <><strong>{user.active_x_name ?? "@" + user.active_x_user_id}</strong>
-                  <a style={{ display: "block" }} href={adminResourceHref("/user/", user.active_x_user_id)}>
-                    {"@" + user.active_x_user_id}
-                  </a></>
-              : "—"}</td>
+            <td>
+              {user.active_x_user_id
+                ? <><strong>{user.active_x_name ?? "@" + user.active_x_user_id}</strong>
+                    <a style={{ display: "block" }} href={adminResourceHref("/user/", user.active_x_user_id)}>
+                      {"@" + user.active_x_user_id}
+                    </a></>
+                : "—"}
+              {(() => {
+                const linkedXIds = Array.from(new Set(
+                  (user.linked_x_user_ids ?? []).map(normalizeXId).filter(Boolean),
+                ));
+                return linkedXIds.length > 0 ? (
+                  <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 6 }}>
+                    {linkedXIds.map((xid) => (
+                      <span key={xid} className="fn-badge fn-badge-soft">@{xid}</span>
+                    ))}
+                  </div>
+                ) : null;
+              })()}
+            </td>
             <td>
               {user.is_banned === 1 ? <span className="fn-badge fn-badge-danger">BAN</span>
                 : user.role === "admin" ? <span className="fn-badge fn-badge-accent">ADMIN</span>

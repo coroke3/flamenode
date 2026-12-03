@@ -44,6 +44,7 @@ const USER_COLUMNS = [
   "can_create_events",
   "active_x_user_id",
   "active_x_name",
+  "linked_x_user_ids",
   "created_at",
 ] as const;
 const XUSER_COLUMNS = [
@@ -56,7 +57,10 @@ const XUSER_COLUMNS = [
   "active_holder_count",
 ] as const;
 
-const jsonObject = (columns: readonly string[]) => columns.map((name) => `'${name}', r.${name}`).join(", ");
+const jsonObject = (columns: readonly string[], nestedJsonColumns: readonly string[] = []) =>
+  columns.map((name) => nestedJsonColumns.includes(name)
+    ? `'${name}', json(r.${name})`
+    : `'${name}', r.${name}`).join(", ");
 
 const STATUS_FILTERS: Record<string, string> = {
   banned: "u.is_banned = 1",
@@ -177,13 +181,20 @@ export const adminUsersRoutes = new Hono<AppEnv>()
               AND ${sqlNormalizeXId("u.active_x_user_id")} <> ''
               AND ${sqlNormalizeXId("x.id")} = ${sqlNormalizeXId("u.active_x_user_id")}
             ORDER BY x.id LIMIT 1)`;
+        const linkedXIds = `COALESCE((SELECT json_group_array(linked_x.x_user_id) FROM (
+            SELECT x.id AS x_user_id
+            FROM x_user_account_links linked
+            INNER JOIN x_users x ON x.id = linked.x_user_id
+            WHERE linked.auth_user_id = u.id AND x.approval_status = 'approved'
+            ORDER BY x.id
+          ) linked_x), '[]')`;
         const row = await db
           .prepare(
             `SELECT (SELECT COUNT(*) FROM "user" u WHERE ${filter.sql}) AS total,
-               (SELECT json_group_array(json_object(${jsonObject(USER_COLUMNS)})) FROM (
+               (SELECT json_group_array(json_object(${jsonObject(USER_COLUMNS, ["linked_x_user_ids"])})) FROM (
                   SELECT u.id AS id, u.name AS name, u.image AS image, u.role AS role, u.is_banned AS is_banned,
                     u.can_create_events AS can_create_events, u.active_x_user_id AS active_x_user_id,
-                    ${activeName} AS active_x_name, u.created_at AS created_at
+                    ${activeName} AS active_x_name, ${linkedXIds} AS linked_x_user_ids, u.created_at AS created_at
                   FROM "user" u WHERE ${filter.sql}
                   ORDER BY u.created_at DESC LIMIT ? OFFSET ?) r) AS rows`,
           )

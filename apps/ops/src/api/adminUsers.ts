@@ -140,7 +140,9 @@ function validUserList(data: AdminUsersResponse, query: UsersQuery): boolean {
   if (rows.length !== expected ||
       rows.some(row => !row.id) || new Set(rows.map(row => row.id)).size !== rows.length) return false;
   if (view === "discord" && (!hasDescendingTimestamp(data.users, row => row.created_at) ||
-      !data.users.every(row => matchesProjectedDiscordStatus(row, status)))) return false;
+      !data.users.every(row => matchesProjectedDiscordStatus(row, status) &&
+        Array.isArray(row.linked_x_user_ids) &&
+        hasAscendingXId(row.linked_x_user_ids, id => id)))) return false;
   if (view === "xid" && !hasAscendingXId(data.xUsers, row => row.id)) return false;
   // The producer only loads policy settings on the permissions view.
   // Degraded responses never contain settings, even on that view.

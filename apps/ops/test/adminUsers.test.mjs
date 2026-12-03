@@ -47,7 +47,7 @@ const response = (status, body) => new Response(JSON.stringify(body), {
 const fixture = {
   view: "discord", q: "test", status: "", paging: { page: 1, pageSize: 50, total: 1 },
   users: [{ id: "u1", name: "Tester", image: null, role: "user", is_banned: 0,
-    can_create_events: 1, active_x_user_id: null, active_x_name: null, created_at: 1700000000000 }],
+    can_create_events: 1, active_x_user_id: null, active_x_name: null, linked_x_user_ids: [], created_at: 1700000000000 }],
   xUsers: [], permissionSettings: { default_editable_fields: null, upcoming_editable_fields: null },
   degraded: false,
 };
@@ -193,6 +193,9 @@ test("MIG-0731 U01: list receipts match the exact Hono view, search and page cap
     { paging: { ...base.paging, total: 151 }, users: rows(51) },
     { paging: { ...base.paging, total: 150 }, users: [base.users[0], base.users[0]] },
     { users: [{ ...base.users[0], id: "" }] },
+    { users: [{ ...base.users[0], linked_x_user_ids: undefined }] },
+    { users: [{ ...base.users[0], linked_x_user_ids: ["x2", "x1"] }] },
+    { users: [{ ...base.users[0], linked_x_user_ids: ["x1", "x1"] }] },
   ]) assert.deepEqual(await read({ ...base, ...patch }, query), { status: "unavailable" });
   assert.equal((await read({ ...base, users: [], paging: { ...base.paging, total: 99 } }, query)).status, "ok");
   assert.equal((await read(fixture, { q: "test", page: "9999999999999999999" })).status, "ok");
@@ -892,6 +895,19 @@ test("MIG-0731 U04: CURRENT Discord and X-ID list avatar parity (icon, fallback,
   assert.doesNotMatch(xFallback, /<img/);
   assert.match(xFallback, /&lt;private&gt;/);
   assert.doesNotMatch(xFallback, /<private>/);
+});
+
+
+test("MIG-0731 U05: Discord rows preserve every normalized distinct approved linked-X badge", () => {
+  const html = renderUserRows(React.createElement(DiscordRows, {
+    rows: [{ ...fixture.users[0], active_x_user_id: "ALICE_X", active_x_name: "Alice",
+      linked_x_user_ids: ["ALICE_X", "alice_x", "beta"] }],
+  }));
+  assert.match(html, /<strong>Alice<\/strong>/);
+  assert.match(html, /class="fn-badge fn-badge-soft"[^>]*>@alice_x<\/span>/);
+  assert.match(html, /class="fn-badge fn-badge-soft"[^>]*>@beta<\/span>/);
+  assert.equal((html.match(/class="fn-badge fn-badge-soft"[^>]*>@/g) ?? []).length, 2,
+    "normalized duplicate X IDs render only once");
 });
 
 
