@@ -822,6 +822,57 @@ test("U02b cache adapter rejects mismatched cache receipts and repairs the verif
   assert.ok(Date.now() - putStarted < 2000, "best-effort cache put must not delay the response");
 });
 
+test("U02b cache fragment budget preserves exact bounded EOF and releases excessive fragments", { timeout: 10000 }, async () => {
+  for (const stats of [statsA, { publicVideos: 0, creators: 0, events: 0 },
+    { publicVideos: Number.MAX_SAFE_INTEGER, creators: Number.MAX_SAFE_INTEGER, events: Number.MAX_SAFE_INTEGER }]) {
+    const candidate = descriptor(stats);
+    const canonical = await createAboutStatsBundlePrototypeResponse(candidate, 7, ORIGIN);
+    const bytes = new Uint8Array(await canonical.response.arrayBuffer());
+    const headers = canonical.response.headers;
+    for (const position of ["prefix", "middle", "suffix", "distributed"]) {
+      for (const emptyCount of [0, 15, 16, 17, 18]) {
+        const fragments = Array.from(bytes, value => Uint8Array.of(value));
+        const empty = () => new Uint8Array(0);
+        if (position === "distributed") {
+          for (let i = 0; i < emptyCount; i++) fragments.splice(i * 2, 0, empty());
+        } else {
+          const index = position === "prefix" ? 0 : position === "suffix" ? fragments.length : Math.floor(fragments.length / 2);
+          fragments.splice(index, 0, ...Array.from({ length: emptyCount }, empty));
+        }
+        let next = 0, readers = 0, reads = 0, cancels = 0, releases = 0, matches = 0, puts = 0;
+        let repair;
+        const cached = new Response(new ReadableStream({
+          pull(controller) {
+            if (next === fragments.length) controller.close();
+            else controller.enqueue(fragments[next++]);
+          },
+        }), { headers });
+        const body = cached.body;
+        const getReader = body.getReader.bind(body);
+        body.getReader = () => {
+          readers++;
+          const reader = getReader();
+          const read = reader.read.bind(reader), cancel = reader.cancel.bind(reader), release = reader.releaseLock.bind(reader);
+          reader.read = () => { reads++; return read(); };
+          reader.cancel = reason => { cancels++; return cancel(reason); };
+          reader.releaseLock = () => { releases++; return release(); };
+          return reader;
+        };
+        const result = await createAboutStatsBundleCachedResponse(candidate, 7, ORIGIN, {
+          async match() { matches++; return cached; },
+          async put(_key, response) { puts++; repair = response.json(); await repair; },
+        });
+        const hit = emptyCount <= 16;
+        await assertBundleCacheSuccess(result, stats, hit ? "HIT" : "MISS");
+        assert.deepEqual([matches, puts, readers, reads, cancels, releases, body.locked],
+          [1, hit ? 0 : 1, 1, hit ? fragments.length + 1 : bytes.length + 17, hit ? 0 : 1, 1, false],
+          position + "/" + emptyCount);
+        if (!hit) assert.deepEqual(await repair, { stats });
+      }
+    }
+  }
+});
+
 test("U02b descriptor capture preserves generated, frozen and null-prototype data fields", async () => {
   const expected = await resolveAboutStatsBundlePrototype(descriptor(), 7, ORIGIN);
   assert.ok(expected);
