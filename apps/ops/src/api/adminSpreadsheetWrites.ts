@@ -6,6 +6,7 @@
  */
 import { z } from "zod";
 import type { OpsFetch, OpsResult } from "./read.js";
+import { isDirectSpreadsheetResponse } from "./adminSpreadsheet.js";
 
 export type SpreadsheetMutationResult = OpsResult<{ ok: true; pendingPublicReflection?: boolean }> |
   { status: "disabled" };
@@ -22,8 +23,13 @@ function nonBlank(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+// The CURRENT and staged write producer trim table and column names.
+// Grid-selected identifiers must be exact, not normalized to another target.
+function exactIdentifier(value: unknown): value is string {
+  return nonBlank(value) && value === value.trim();
+}
 function validTable(table: unknown): table is string {
-  return nonBlank(table);
+  return exactIdentifier(table);
 }
 
 function validPrimaryKey(value: unknown): value is SpreadsheetPrimaryKey {
@@ -56,11 +62,12 @@ async function mutateSpreadsheet(
       method,
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: { "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify(payload),
       signal,
     });
-    if (signal?.aborted) return { status: "unavailable" };
+    if (signal?.aborted || !isDirectSpreadsheetResponse(response)) return { status: "unavailable" };
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 403) return { status: "forbidden" };
     if (response.status === 501) return { status: "unsupported" };
@@ -87,7 +94,7 @@ export function patchSpreadsheetCell(
   signal?: AbortSignal,
 ): Promise<SpreadsheetMutationResult> {
   if (!validTable(args.table) || !validPrimaryKey(args.primaryKey) ||
-    !nonBlank(args.column) ||
+    !exactIdentifier(args.column) ||
     !(args.value === null || typeof args.value === "string") ||
     Object.hasOwn(args.primaryKey, args.column)) {
     return Promise.resolve({ status: "unavailable" });

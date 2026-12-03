@@ -479,3 +479,37 @@ for (const completion of ["metadata", "deadline"]) {
     }
   });
 }
+
+test("MIG-0737 U01: followed PATCH acknowledgement cannot create history, refresh, or report saved", async () => {
+  for (const receipt of [{ status: 200, redirected: true }, { status: 307 }, { status: 200, type: "opaque" }]) {
+    const requests = [];
+    let bodyReads = 0;
+    const fn = async (path, init) => {
+      requests.push({ path, method: init.method });
+      if (path.includes("/tables")) return json(200, catalog);
+      if (init.method === "PATCH") {
+        assert.equal(init.redirect, "error");
+        return { ...receipt, json: async () => { bodyReads++; return { ok: true }; } };
+      }
+      return json(200, page("videos", "before"));
+    };
+    const ui = await mount({ fetchFn: fn, initialTable: "videos", enableMutations: true });
+    try {
+      await click(ui, "1行 title を編集");
+      const input = ui.host.querySelector("label input[type=text]");
+      const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value").set;
+      await React.act(async () => {
+        setter.call(input, "after");
+        input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      });
+      const before = requests.length;
+      await click(ui, "セルを保存");
+      assert.match(ui.host.textContent, /保存結果を確認できませんでした/);
+      assert.doesNotMatch(ui.host.textContent, /保存しました/);
+      assert.match(ui.host.textContent, /before/);
+      assert.equal([...ui.host.querySelectorAll("button")].find(b => b.textContent.trim() === "元に戻す").disabled, true);
+      assert.deepEqual(requests.slice(before), [{ path: "/api/admin/spreadsheet/data", method: "PATCH" }]);
+      assert.equal(bodyReads, 0);
+    } finally { await ui.cleanup(); }
+  }
+});

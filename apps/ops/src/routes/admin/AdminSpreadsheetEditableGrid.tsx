@@ -95,7 +95,7 @@ function statusMessage(code: string): string {
   if (code === "forbidden") return "編集権限がありません。";
   if (code === "disabled") return "スプレッドシートは無効です。";
   if (code === "notFound") return "対象のテーブルまたは行が見つかりません。";
-  return "保存できませんでした。再読み込みして内容を確認してください。";
+  return "保存結果を確認できませんでした。再読み込みして内容を確認してください。";
 }
 
 export function AdminSpreadsheetEditableGrid({

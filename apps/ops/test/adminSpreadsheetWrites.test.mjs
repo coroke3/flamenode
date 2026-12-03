@@ -33,6 +33,7 @@ test("MIG-0737 RH-004/005/006 preserve CURRENT methods, URL and JSON payloads", 
   for (const { init } of calls) {
     assert.equal(init.credentials, "same-origin");
     assert.equal(init.cache, "no-store");
+    assert.equal(init.redirect, "error");
     assert.equal(init.headers["content-type"], "application/json");
     assert.equal(init.headers.accept, "application/json");
   }
@@ -161,4 +162,68 @@ test("MIG-0737 RH-004/005/006 abort before/during mutation returns unavailable a
   };
   assert.deepEqual(await patchSpreadsheetCell(mutate, patch, after.signal), { status: "unavailable" });
   assert.equal(called, 1);
+});
+
+test("MIG-0737 RH-004/005/006 reject indirect receipts before decoding or auth/disabled mapping", async () => {
+  const invalid = [
+    ...[200,401,403,404,501,503].map(status => ({ status, redirected: true })),
+    ...[300,301,302,303,304,307,308,399].map(status => ({ status })),
+    { status: 0, type: "opaque" }, { status: 0, type: "opaqueredirect" }, { status: 0, type: "error" },
+    ...["opaque","opaqueredirect","error"].flatMap(type => [200,403,404].map(status => ({ status, type }))),
+    { status: 199 }, { status: 200.5 }, { status: "200" }, { status: 600 },
+  ];
+  for (const [fn, payload, method] of [
+    [patchSpreadsheetCell, patch, "PATCH"], [insertSpreadsheetRow, insert, "POST"], [deleteSpreadsheetRow, remove, "DELETE"],
+  ]) {
+    for (const receipt of invalid) {
+      let requests = 0, reads = 0;
+      const result = await fn(async (path, init) => {
+        requests++;
+        assert.equal(path, "/api/admin/spreadsheet/data");
+        assert.equal(init.method, method);
+        assert.equal(init.redirect, "error");
+        assert.equal(init.credentials, "same-origin");
+        assert.deepEqual(JSON.parse(init.body), payload);
+        return { ...receipt, json: async () => { reads++; return { ok: true, error: "spreadsheet_disabled" }; } };
+      }, payload);
+      assert.deepEqual(result, { status: "unavailable" });
+      assert.equal(requests, 1);
+      assert.equal(reads, 0);
+    }
+    let requests = 0;
+    assert.deepEqual(await fn(async (_path, init) => {
+      requests++;
+      assert.equal(init.redirect, "error");
+      throw Error("redirect refused");
+    }, payload), { status: "unavailable" });
+    assert.equal(requests, 1);
+  }
+});
+
+test("MIG-0737 RH-004/005/006 never normalize grid table or column identifiers into a different target", async () => {
+  let calls = 0;
+  const bodies = [];
+  const fetchFn = async (_path, init) => {
+    calls++;
+    bodies.push(JSON.parse(init.body));
+    return json(200, { ok: true });
+  };
+  for (const [fn, payload] of [
+    [patchSpreadsheetCell, patch], [insertSpreadsheetRow, insert], [deleteSpreadsheetRow, remove],
+  ]) for (const table of [" videos", "videos ", "\tvideos", "videos\n", "\u00a0videos", "", " ", null, 42]) {
+    assert.deepEqual(await fn(fetchFn, { ...payload, table }), { status: "unavailable" });
+  }
+  for (const column of [" title", "title ", "\ttitle", "title\n", "\u00a0title", " id", "id ", "", " ", null, 42]) {
+    assert.deepEqual(await patchSpreadsheetCell(fetchFn, { ...patch, column }), { status: "unavailable" });
+  }
+  assert.equal(calls, 0);
+  // PK components and cell text are data, not identifiers: preserve them exactly.
+  const controls = [
+    [patchSpreadsheetCell, { ...patch, primaryKey: { id: " 001 " }, value: " title " }],
+    [insertSpreadsheetRow, { ...insert, row: { id: " 002 ", title: " title " } }],
+    [deleteSpreadsheetRow, { ...remove, primaryKey: { id: " 001 " } }],
+  ];
+  for (const [fn, payload] of controls) assert.equal((await fn(fetchFn, payload)).status, "ok");
+  assert.deepEqual(bodies, controls.map(([, payload]) => payload));
+  assert.equal(calls, 3);
 });

@@ -273,7 +273,7 @@ test("MIG-0737 U01: DELETE requires explicit confirmation, no retry, clears undo
     await click(ui, "1行を削除");
     assert.equal(prompts, 2);
     assert.equal(calls, 1);
-    assert.match(ui.host.textContent, /保存できませんでした/);
+    assert.match(ui.host.textContent, /保存結果を確認できませんでした/);
     assert.equal([...ui.host.querySelectorAll("button")].find(x => x.textContent === "元に戻す").disabled, true);
   } finally { await ui.cleanup(); }
 });
@@ -576,7 +576,7 @@ for (const outsideFocus of [false, true]) {
       assert.equal(ui.host.querySelector('[data-grid-cell] input') === null, true);
       assert.deepEqual(selectedCoordinates(ui), ["0:1"]);
       assert.equal(document.activeElement === (outsideFocus ? outside : ui.host.querySelector('[data-grid-cell="0:1"]')), true);
-      assert.match(ui.host.textContent, /保存できませんでした/);
+      assert.match(ui.host.textContent, /保存結果を確認できませんでした/);
       assert.equal(namedButton(ui, "元に戻す").disabled, true);
       assert.equal(refreshes, 0);
     } finally { outside.remove(); await ui.cleanup(); }
