@@ -241,6 +241,10 @@ export function extractConfigRows(source,config) {
         throw Error(config+":"+(index+1)+": expected array section "+m[2]);
       if(!ARRAY_SECTIONS.has(m[2]) && m[1]!=="[")
         throw Error(config+":"+(index+1)+": expected singleton section "+m[2]);
+      // Static-only SPA templates have no runtime Worker to own these resources.
+      // Updating the inventory alongside the config must not waive that boundary.
+      if(STATIC_ONLY_CONFIGS.has(config) && (ARRAY_SECTIONS.has(m[2]) || m[2]==="triggers"))
+        throw Error(config+":"+(index+1)+": static-only template cannot declare runtime section "+m[2]+" (review required)");
       if(m[1]==="[") {
         if(singletonSections.has(m[2]))
           throw Error(config+":"+(index+1)+": duplicate TOML section "+m[2]);

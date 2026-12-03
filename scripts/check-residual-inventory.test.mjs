@@ -737,7 +737,7 @@ test("T71: prototype-named TOML vars are ordinary keys and duplicates fail close
 });
 
 test("T72: prototype-named vars participate in Worker Env binding collision checks",()=>{
-  for(const [path,source] of [["wrangler.toml",web],[sitePath,site],[apiPath,api],[appPath,app],[opsPath,ops],[fastPath,fast],[contentPath,content],[syncPath,sync]]) {
+  for(const [path,source] of [["wrangler.toml",web],[sitePath,site],[apiPath,api],[fastPath,fast],[contentPath,content],[syncPath,sync]]) {
     for(const key of ["__proto__","constructor","toString","hasOwnProperty","__defineGetter__"]) {
       const extra='\n[[r2_buckets]]\nbinding = "'+key+'"\nbucket_name = "audit-test-bucket"\n';
       const bindingOnly=source+extra;
@@ -935,5 +935,28 @@ test("T81: the same Queue cannot have two tracked consumer Workers even with mat
           error.message.includes(row.setting)&&error.message.includes(ownerPath)&&
           error.message.includes(otherPath));
     }
+  }
+});
+
+test("T82: static-only SPA templates cannot acquire runtime resources by inventory edits",()=>{
+  const declarations=[
+    ["d1_databases",'[[d1_databases]]\nbinding = "AUDIT_TEST"\ndatabase_name = "audit-test"\ndatabase_id = "00000000-0000-0000-0000-000000000000"\n'],
+    ["r2_buckets",'[[r2_buckets]]\nbinding = "AUDIT_TEST"\nbucket_name = "audit-test"\n'],
+    ["kv_namespaces",'[[kv_namespaces]]\nbinding = "AUDIT_TEST"\nid = "00000000000000000000000000000000"\n'],
+    ["services",'[[services]]\nbinding = "AUDIT_TEST"\nservice = "audit-test"\n'],
+    ["queues.producers",'[[queues.producers]]\nbinding = "AUDIT_TEST"\nqueue = "audit-test"\n'],
+    ["queues.consumers",'[[queues.consumers]]\nqueue = "audit-test"\ndead_letter_queue = "audit-test-dlq"\nmax_batch_size = 1\nmax_batch_timeout = 1\nmax_retries = 1\nretry_delay = 1\nmax_concurrency = 1\n'],
+    ["triggers",'[triggers]\ncrons = ["0 0 * * *"]\n'],
+    ["triggers",'[triggers]\ncrons = []\n']
+  ];
+  for(const [path,source] of [[appPath,app],[opsPath,ops]]) {
+    const baseline=extractConfigRows(source,path);
+    assert.deepEqual(baseline.map(row=>row.kind),["worker.name"]);
+    for(const [section,declaration] of declarations) {
+      assert.throws(()=>extractConfigRows(source+"\n"+declaration,path),
+        error=>error.message.includes("static-only template cannot declare runtime section "+section));
+    }
+    // Inert vars remain outside the inventory and retain existing validation.
+    assert.deepEqual(extractConfigRows(source+'\n[vars]\nAUDIT_TEST = "fixture"\n',path),baseline);
   }
 });
