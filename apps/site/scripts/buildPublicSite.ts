@@ -30,6 +30,8 @@ export interface StaticAssetReport {
 }
 export interface BuildReport {
   keys:number; bytes:number; d1Statements:number; d1ResponseBytes:number|null;
+  /** Per-build D1 row counts from REST meta; null when any scoped metric is unavailable. */
+  d1RowsRead:number|null; d1RowsWritten:number|null;
   d1ReadReceipts:D1ReadReceipt[];
   inventory:SnapshotInventoryReport;
   mirrorTables:Record<string,{statements:number;rows:number;pageRows:number[]}>;
@@ -82,6 +84,21 @@ export async function runBuildCommand({command,args,env}:BuildCommand):Promise<v
     child.on("close",code=>code===0?resolve():reject(new Error("build command failed with exit="+code)));
   });
 }
+function aggregateD1ReceiptRows(
+  receipts: readonly { rowsRead: number | null; rowsWritten: number | null }[],
+  field: "rowsRead" | "rowsWritten",
+): number | null {
+  if (receipts.length === 0) return null;
+  let total = 0;
+  for (const receipt of receipts) {
+    const value = receipt[field];
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
+    total += value;
+    if (!Number.isSafeInteger(total)) return null;
+  }
+  return total;
+}
+
 export async function buildPublicSite(
   argv:string[],
   options:{env?:NodeJS.ProcessEnv;fetchFn?:typeof fetch;run?:typeof runBuildCommand;
@@ -137,9 +154,12 @@ export async function buildPublicSite(
       margin:STATIC_ASSET_CAPACITY_TARGET_FILES-budget.totalFiles,
       status:budget.totalFiles<=STATIC_ASSET_CAPACITY_TARGET_FILES?"WITHIN_TARGET":"OVER_TARGET",
     } as const;
+    const d1ReadReceipts = result.report.d1ReadReceipts ?? [];
     const report={keys:result.report.keys,bytes:result.report.bytes,d1Statements:result.report.d1Statements,
       d1ResponseBytes:result.report.d1ResponseBytes??null,
-      d1ReadReceipts:result.report.d1ReadReceipts??[],
+      d1RowsRead:aggregateD1ReceiptRows(d1ReadReceipts, "rowsRead"),
+      d1RowsWritten:aggregateD1ReceiptRows(d1ReadReceipts, "rowsWritten"),
+      d1ReadReceipts,
       inventory:result.report.inventory,
       mirrorTables:result.report.mirrorTables??{},
       staticAssets,

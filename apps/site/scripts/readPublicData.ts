@@ -728,6 +728,22 @@ export interface D1ReadReceipt {
   responseBytes: number;
   /** Largest single decoded response body consumed by a request in this scope. */
   maxResponseBytes: number;
+  /** Sum of D1 REST meta.rows_read; null if any response omitted or malformed the metric. */
+  rowsRead: number | null;
+  /** Sum of D1 REST meta.rows_written; null if any response omitted or malformed the metric. */
+  rowsWritten: number | null;
+}
+
+function safeD1RowCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : null;
+}
+
+function addD1RowCount(current: number | null, value: number | null): number | null {
+  if (current === null || value === null) return null;
+  const total = current + value;
+  return Number.isSafeInteger(total) && total >= 0 ? total : null;
 }
 
 export function openD1HttpReader(options: {
@@ -779,7 +795,9 @@ export function openD1HttpReader(options: {
       if (count >= max) throw new Error(`D1 API mode exceeded ${max} statements`);
       count += 1;
       const scope = currentScope;
-      const receipt = scopedReceipts.get(scope) ?? { scope, statements: 0, responseBytes: 0, maxResponseBytes: 0 };
+      const receipt = scopedReceipts.get(scope) ?? {
+        scope, statements: 0, responseBytes: 0, maxResponseBytes: 0, rowsRead: 0, rowsWritten: 0,
+      };
       receipt.statements += 1;
       scopedReceipts.set(scope, receipt);
       let response: Response;
@@ -807,7 +825,7 @@ export function openD1HttpReader(options: {
         receipt.maxResponseBytes = Math.max(receipt.maxResponseBytes, bytes);
       }) as {
         success?: boolean;
-        result?: { success?: boolean; results?: T[] }[];
+        result?: { success?: boolean; results?: T[]; meta?: { rows_read?: unknown; rows_written?: unknown } }[];
         errors?: { code?: number; message?: string }[];
       } | null;
       // This client sends one SQL statement per request. Never interpret a
@@ -829,6 +847,17 @@ export function openD1HttpReader(options: {
           .join(",");
         throw new Error(`D1 API query failed (status=${response.status}${codes ? `, codes=${codes}` : ""})`);
       }
+      // D1 returns per-query row accounting in meta. Missing or malformed metrics
+      // remain null in the receipt (never zero); a read-only build reporting writes
+      // is rejected rather than accepted as a harmless observation.
+      const rowsRead = safeD1RowCount(first.meta?.rows_read);
+      const rowsWritten = safeD1RowCount(first.meta?.rows_written);
+      if (rowsWritten !== null && rowsWritten > 0) {
+        throw new Error("D1 API read-only query reported rows_written");
+      }
+      receipt.rowsRead = addD1RowCount(receipt.rowsRead, rowsRead);
+      receipt.rowsWritten = addD1RowCount(receipt.rowsWritten, rowsWritten);
+
       // Preserve the fixed CLI's transport-level COUNT rejection and use the
       // same admission rule as the builder's generic adapter boundary.
       if (fixedEventsIndex && fixedEventsIndexReads.get(sql)?.kind === "count") {

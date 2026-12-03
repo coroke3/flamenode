@@ -438,3 +438,10 @@ a missing page remains 503 until a build publishes it. Stale-generation HTML
 is served by identity and may still request a deduplicated rebuild while old
 R2 objects exist. Activation requires verifying gateway volume against the budget.
 
+
+
+## D1 row-count receipt (per build; not account-wide)
+
+The D1 REST query response includes `meta.rows_read` and `meta.rows_written`. The snapshot build records these values per fixed read scope and exposes aggregate `d1RowsRead` / `d1RowsWritten` in the build report. A missing or malformed metric makes that aggregate `null`; it is never substituted with zero. A read-only snapshot query that reports non-zero `rows_written` is rejected.
+
+Workers Free D1 includes **5,000,000 rows read/day** and **100,000 rows written/day**, shared across the account's D1 databases and reset at 00:00 UTC. A snapshot-build receipt measures only this build; it is not a full account/day total and cannot establish that the daily account budget is within limits. Reconcile with D1 Metrics / Row Metrics or GraphQL Analytics before accepting the daily budget. No real production D1 query was issued by this code change.

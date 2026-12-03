@@ -289,6 +289,8 @@ test("MIG-0509 U02: build report carries maximum D1 response bytes and exact sna
     statements: 2,
     responseBytes: 99,
     maxResponseBytes: 70,
+    rowsRead: 17,
+    rowsWritten: 0,
   }];
   const staticAssets = {
     totalFiles: 123,
@@ -336,12 +338,16 @@ test("MIG-0509 U02: build report carries maximum D1 response bytes and exact sna
     });
     assert.deepEqual(report.inventory, inventory);
     assert.deepEqual(report.d1ReadReceipts, receipts);
+    assert.equal(report.d1RowsRead, 17);
+    assert.equal(report.d1RowsWritten, 0);
     assert.deepEqual(report.staticAssets, staticAssets);
     assert.match(checkedDistDir, /apps[\\/]site[\\/]dist$/);
     assert.equal(commands.length, 1);
     assert.equal(logged.length, 1);
     assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.inventory, inventory);
     assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.d1ReadReceipts, receipts);
+    assert.equal(JSON.parse(logged[0]).buildPublicSite.d1RowsRead, 17);
+    assert.equal(JSON.parse(logged[0]).buildPublicSite.d1RowsWritten, 0);
     assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.staticAssets, staticAssets);
   } finally {
     console.log = originalLog;
