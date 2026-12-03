@@ -1574,3 +1574,83 @@ test("MIG-0405/MIG-0411: canonical receipts and redirect hops must agree with th
     async()=>{throw new Error("unexpected fence");})).action,"redirect");
   assert.equal(reads,1);
 });
+
+test("MIG-0405/0512: discarded Assets bodies never delay fallback and forwarded bodies remain readable", { timeout: 5000 }, async () => {
+  const shards = new Map(buildRouteShards(sampleManifest()).map(s=>[s.path,s.body]));
+  const shardPath = shardAssetPath(shardIndexForKey("video-public-1"));
+  for (const cleanup of ["pending","rejected","throwing"]) {
+    for (const [path,failedPath,status,expected,expectedR2,expectedFallback] of [
+      ["/video-public-1","/video-public-1/",404,200,true,null],
+      ["/video-public-1","/video-public-1/",500,503,false,"/503/"],
+      ["/video-public-1",shardPath,500,503,false,"/503/"],
+      ["/event/spring-fest-2026/release","/event/spring-fest-2026/release/",404,404,false,"/404"],
+      ["/event/spring-fest-2026/slots","/event/spring-fest-2026/slots",500,503,false,"/503/"],
+      ["/maintenance","/maintenance/",500,503,false,"/503/"],
+      ["/about","/about/",404,503,false,"/503/"],
+      ["/_astro/main.js","/_astro/main.js",500,503,false,null],
+      ["/absent","/404",200,404,false,null],
+      ["/video-public-1","/503/",200,503,false,null],
+    ]) {
+      const calls=[];
+      const bad = new ReadableStream({cancel(){
+        calls.push("cancel");
+        if(cleanup==="pending")return new Promise(()=>{});
+        if(cleanup==="rejected")return Promise.reject(new Error("late cancel"));
+        throw new Error("cancel throw");
+      }});
+      const env={
+        ASSETS:{async fetch(req){
+          const p=new URL(req.url).pathname;
+          calls.push(p);
+          if(p===failedPath)return new Response(bad,{status,headers:{"Content-Type":"text/plain"}});
+          if(shards.has(p))return new Response(shards.get(p),{status:200});
+          if(p==="/404"||p==="/503/")return new Response("<html>fallback</html>",{
+            status:p==="/404"?404:200,headers:{"Content-Type":"text/html"}});
+          return new Response(null,{status:404});
+        }},
+        VISIBILITY_KV:{async get(){return null;}},
+        R2_STORAGE:{async get(key){
+          calls.push("r2:"+key);
+          return {body:new Response("<html>r2</html>").body,size:15,
+            httpMetadata:{contentType:"text/html"},customMetadata:{
+              kind:"video",id:"video-public-1",key:"video-public-1",generation:GENERATION}};
+        }},
+      };
+      if(failedPath==="/503/")delete env.VISIBILITY_KV;
+      const response=await get(path,env);
+      assert.equal(response.status,expected,path);
+      assert.equal(calls.filter(v=>v==="cancel").length,1,path);
+      assert.equal(calls.filter(v=>v.startsWith("r2:")).length,expectedR2?1:0,path);
+      if(expectedR2) {
+        assert.equal(await response.text(),"<html>r2</html>");
+        assert.ok(calls.indexOf("cancel")<calls.indexOf("r2:video-public-1/index.html"));
+      } else {
+        assert.equal(response.headers.get("cache-control"),"no-store, private");
+        await response.text();
+      }
+      if(expectedFallback)assert.ok(calls.indexOf("cancel")<calls.indexOf(expectedFallback),path);
+    }
+  }
+  for(const [path,assetPath,status,method,expected,body,shouldCancel] of [
+    ["/about","/about/",200,"GET",200,"kept",false],
+    ["/fonts/missing.woff2","/fonts/missing.woff2",404,"GET",404,"kept",false],
+    ["/absent","/404",404,"GET",404,"kept",false],
+    ["/absent","/404",404,"HEAD",404,"",true],
+  ]){
+    let canceled=0;
+    const stream=new ReadableStream({
+      start(c){c.enqueue(new TextEncoder().encode("kept"));},
+      pull(c){c.close();},
+      cancel(){canceled++;},
+    },{highWaterMark:0});
+    const env={ASSETS:{async fetch(req){
+      const p=new URL(req.url).pathname;
+      if(p===assetPath)return new Response(stream,{status,headers:{"Content-Type":"text/html"}});
+      return new Response(shards.get(p)??null,{status:shards.has(p)?200:404});
+    }},VISIBILITY_KV:{async get(){return null;}}};
+    const response=await get(path,env,{method});
+    assert.equal(response.status,expected);
+    assert.equal(await response.text(),body);
+    assert.equal(canceled,shouldCancel?1:0);
+  }
+});

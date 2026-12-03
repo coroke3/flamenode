@@ -72,12 +72,23 @@ function textResponse(
 
 const unavailable = () => textResponse(503, "Service Unavailable");
 
+// Discard an upstream body only when the gateway owns it and will not
+// forward it. Provider cancellation is best effort and must not delay a
+// fallback (or mask its fail-closed response).
+function discardAssetBody(asset: Response | undefined): void {
+  try {
+    void Promise.resolve(asset?.body?.cancel()).catch(() => {});
+  } catch { /* best effort */ }
+}
+
 async function errorPage(status: 404 | 503, env: GatewayEnv, url: URL, method: string): Promise<Response> {
   const extra = status === 503 ? { "Retry-After": "30" } : {};
   const assetPath = status === 404 ? "/404" : "/503/";
   if (env.ASSETS) {
+    let asset: Response | undefined;
+    let transferred = false;
     try {
-      const asset = await env.ASSETS.fetch(new Request(new URL(assetPath, url.origin), { method, redirect: "manual" }));
+      asset = await env.ASSETS.fetch(new Request(new URL(assetPath, url.origin), { method, redirect: "manual" }));
       // Static Assets may return 200 for /503/ or 404 for the generated
       // /404 HTML (not_found_handling="404-page"). In both cases, verify the
       // payload before relabeling it as HTML. A generic 200 text/plain or an
@@ -87,7 +98,7 @@ async function errorPage(status: 404 | 503, env: GatewayEnv, url: URL, method: s
       const nonempty = asset.headers.get("Content-Length") !== "0" &&
         (method === "HEAD" || asset.body !== null);
       if (validStatus && validHtml && nonempty) {
-        return new Response(method === "HEAD" ? null : asset.body, {
+        const response = new Response(method === "HEAD" ? null : asset.body, {
           status,
           headers: {
             "Content-Type": "text/html; charset=utf-8",
@@ -96,9 +107,13 @@ async function errorPage(status: 404 | 503, env: GatewayEnv, url: URL, method: s
             ...extra,
           },
         });
+        transferred = method !== "HEAD";
+        return response;
       }
     } catch {
       // The static error page can be absent. Retain a fail-closed status and headers.
+    } finally {
+      if (!transferred) discardAssetBody(asset);
     }
   }
   return new Response(method === "HEAD" ? null : status === 404 ? "Not Found" : "Service Unavailable", {
@@ -158,7 +173,10 @@ function createShardLookup(assets: Fetcher, origin: string): RouteLookup {
       } catch {
         return undefined;
       }
-      if (response.status !== 200) return undefined;
+      if (response.status !== 200) {
+        discardAssetBody(response);
+        return undefined;
+      }
       const parsed = parseRouteShard(await response.text(), index);
       if (!parsed) return undefined;
       shard = parsed;
@@ -227,6 +245,7 @@ async function servePage(
       return unavailablePage(env, url, request.method);
     }
     if (asset.status === 200 || asset.status === 304) return asset;
+    discardAssetBody(asset);
     // Anything but a miss (a redirect, an error) is not known-good public HTML.
     if (asset.status !== 404) return unavailablePage(env, url, request.method);
   }
@@ -306,6 +325,7 @@ export default {
         const asset = await env.ASSETS.fetch(assetRequest);
         if (asset.status === 200 || asset.status === 304 ||
           (subPage.sub === "slots" && asset.status >= 300 && asset.status < 400)) return asset;
+        discardAssetBody(asset);
         if (asset.status === 404) return notFoundPage(env, url, request.method);
         return unavailablePage(env, url, request.method);
       } catch {
@@ -321,9 +341,9 @@ export default {
         );
         // This page is known to exist. Asset 404/5xx means an incomplete build,
         // not a stable public 404 or an uncacheable error supplied by the origin.
-        return asset.status === 200 || asset.status === 304
-          ? asset
-          : unavailablePage(env, url, request.method);
+        if (asset.status === 200 || asset.status === 304) return asset;
+        discardAssetBody(asset);
+        return unavailablePage(env, url, request.method);
       } catch {
         return unavailablePage(env, url, request.method);
       }
@@ -341,11 +361,13 @@ export default {
         const asset = await env.ASSETS.fetch(target);
         if (FIXED_PUBLIC_PAGES.has(fixed) && asset.status !== 200 && asset.status !== 304) {
           // A listed public HTML page that is absent or failing is a temporary build error.
+          discardAssetBody(asset);
           return unavailablePage(env, url, request.method);
         }
         if (!FIXED_PUBLIC_PAGES.has(fixed) && asset.status >= 500) {
           // Static asset upstream failures must not leak cacheable 5xx responses.
           // Do not substitute an HTML error page for CSS, JS, JSON, or fonts.
+          discardAssetBody(asset);
           return textResponse(503, "Service Unavailable", { "Retry-After": "30" }, request.method);
         }
         return asset;
