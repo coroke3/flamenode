@@ -118,3 +118,44 @@ test("MIG-0651 pure custom answers: scalar tails and checkbox streaming retain C
   assert.deepEqual(validateSubmissionCustomAnswers(late, [...qs, q("name", { type: "select", options: ["A"] })]),
     { ok: false, message: "カスタム質問の回答は最大4件まで保存できます。" });
 });
+
+test("MIG-0651 custom answers: overflow retains late validation and never returns partial drafts", () => {
+  for (const prefixCount of [0, 3, 4, 5, 20, 100]) {
+    const prefix = Array.from({ length: prefixCount }, (_, i) => q("a" + i));
+    const entries = prefix.map(x => [x.question_key, "ok"]);
+    for (const type of ["text", "textarea", "select", "radio", "checkbox"]) {
+      const tail = q("tail", { type, required: true, options: ["A", "B"], max_length: 1 });
+      const invalidValue = type === "text" || type === "textarea" ? "too long" : "invalid";
+      for (const [suffix, error] of [
+        [[], "tailを入力してください。"],
+        [[["tail", " "], ["tail", new Blob(["ignored"])]], "tailを入力してください。"],
+        [[["tail", invalidValue]], type === "text" || type === "textarea"
+          ? "tailは1文字以内で入力してください。" : "tailは選択肢から選んでください。"],
+      ]) {
+        assert.deepEqual(validateSubmissionCustomAnswers(input([...entries, ...suffix]), [...prefix, tail]),
+          { ok: false, message: error });
+      }
+      const valid = input([...entries, ["tail", " B "], ["tail", "A"], ["tail", "B"]]);
+      const actual = validateSubmissionCustomAnswers(valid, [...prefix, tail]);
+      if (prefixCount >= 4) {
+        assert.deepEqual(actual, { ok: false, message: "カスタム質問の回答は最大4件まで保存できます。" });
+      } else {
+        assert.equal(actual.ok, true);
+        assert.equal(actual.drafts.length, prefixCount + 1);
+        assert.deepEqual(actual.drafts.at(-1), {
+          event_id: "event-a", question_id: "q-tail", question_key: "tail",
+          answer_text: type === "checkbox" ? null : "B",
+          answer_json: type === "checkbox" ? '["B","A"]' : null,
+        });
+      }
+      if (type === "checkbox") {
+        valid.append("custom_answer:event-a:tail", "invalid");
+        assert.deepEqual(validateSubmissionCustomAnswers(valid, [...prefix, tail]),
+          { ok: false, message: "tailは選択肢から選んでください。" });
+      }
+      const ignored = validateSubmissionCustomAnswers(input(entries), [...prefix, { ...tail, is_active: false }]);
+      if (prefixCount <= 4) assert.equal(ignored.drafts.length, prefixCount);
+      else assert.deepEqual(ignored, { ok: false, message: "カスタム質問の回答は最大4件まで保存できます。" });
+    }
+  }
+});

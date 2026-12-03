@@ -70,6 +70,7 @@ export function validateSubmissionCustomAnswers(
   | { ok: true; drafts: SubmissionCustomAnswerDraft[] }
   | { ok: false; message: string } {
   const drafts: SubmissionCustomAnswerDraft[] = [];
+  let overLimit = false;
   for (const question of questions) {
     if (!question.is_active) continue;
     const key = `custom_answer:${question.event_id}:${question.question_key}`;
@@ -113,8 +114,16 @@ export function validateSubmissionCustomAnswers(
       }
       answerText = values[0]!;
     } else if (question.type === "checkbox") {
-      answerJson = JSON.stringify(values);
+      // Validation above must still run after overflow; serialization of
+      // a draft that cannot be returned is unnecessary.
+      if (drafts.length < MAX_ATOMIC_VIDEO_CUSTOM_ANSWERS) {
+        answerJson = JSON.stringify(values);
+      }
     } else {
+      continue;
+    }
+    if (drafts.length >= MAX_ATOMIC_VIDEO_CUSTOM_ANSWERS) {
+      overLimit = true;
       continue;
     }
     drafts.push({
@@ -127,7 +136,7 @@ export function validateSubmissionCustomAnswers(
   }
   // CURRENT validates every answer first, then applies the atomic write cap;
   // an invalid late answer must not be hidden by an earlier count violation.
-  if (drafts.length > MAX_ATOMIC_VIDEO_CUSTOM_ANSWERS) {
+  if (overLimit) {
     return {
       ok: false,
       message: `カスタム質問の回答は最大${MAX_ATOMIC_VIDEO_CUSTOM_ANSWERS}件まで保存できます。`,
