@@ -53,7 +53,10 @@ export const SLOT_SINGLE_RELEASE_SNAPSHOT_SQL = [
   "  SELECT CASE WHEN trim(a.reservation_group_id,",
   "   char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)) COLLATE BINARY <> ''",
   "   THEN a.reservation_group_id END FROM slots a",
-  "  WHERE a.event_id = ? AND a.id = ? LIMIT 1",
+  // CURRENT rejects a non-reserved anchor before loading its group. Only
+  // the anchor is filtered; non-reserved siblings of a reserved anchor must
+  // still be present so the selector can reject the entire mixed group.
+  "  WHERE a.event_id = ? AND a.id = ? AND a.status = 'reserved' COLLATE BINARY LIMIT 1",
   " ) LIMIT " + (MAX_SLOTS_PER_VIDEO + 1),
   ") s) AS group_json",
 ].join("\n");

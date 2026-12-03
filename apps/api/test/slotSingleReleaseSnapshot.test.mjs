@@ -158,6 +158,38 @@ test("SA-060: missing anchor, other event and non-reserved anchor fail closed", 
     assert.equal(choose(db, "s0", "foreign").ok, false);
   } finally { db.close(); }
 });
+
+test("SA-060: non-reserved anchors skip group receipt; reserved anchors retain mixed siblings", () => {
+  for (const status of ["available", "submitted", "unknown", "RESERVED", null]) {
+    const fixture = setup([
+      slot("s0", { status, reservation_group_id: "g ", display_name: "anchor" }),
+      ...Array.from({ length: 19 }, (_, i) => slot("s" + (i + 1), {
+        reservation_group_id: "g ", display_name: "x".repeat(4096),
+      })),
+      slot("foreign", { event_id: "foreign", reservation_group_id: "g " }),
+      slot("raw-distinct", { reservation_group_id: "g" }),
+    ]);
+    try {
+      fixture.db.exec("CREATE INDEX slot_status_group_probe ON slots(reservation_group_id)");
+      const read = fixture.read();
+      assert.equal(JSON.parse(read.anchor_json).status, status);
+      assert.equal(read.group_json, "[]");
+      const denied = selectSingleReservedReleaseSnapshot("ev", "s0", read);
+      assert.deepEqual(denied, { ok: false, message: status === null
+        ? "指定した枠の状態が変わりました。再試行してください。"
+        : "予約中の枠だけ解放できます。" });
+      // The same group with a valid reserved anchor must still expose the
+      // non-reserved sibling, and reject the whole group rather than release a subset.
+      const siblingRead = fixture.read("s1");
+      const rows = JSON.parse(siblingRead.group_json);
+      assert.equal(rows.length, 20);
+      assert.equal(rows.find(row => row.id === "s0").status, status);
+      assert.ok(rows.every(row => row.event_id === "ev" && row.reservation_group_id === "g "));
+      assert.equal(selectSingleReservedReleaseSnapshot("ev", "s1", siblingRead).ok, false);
+    } finally { fixture.close(); }
+  }
+});
+
 test("SA-060: anchor group changes and a missing anchor in group are rejected", () => {
   const db = setup([slot("s0"), slot("s1")]);
   try {
