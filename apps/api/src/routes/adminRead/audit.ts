@@ -738,20 +738,26 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
   const unavailable = (header: Record<string, unknown> | null = null): StagedAuditComposedListReceipt => ({
     status: "unavailable", header, rows: [], operators: [],
   });
-  if (!Array.isArray(rawRows)) return unavailable();
-  const lengthDescriptor = Object.getOwnPropertyDescriptor(rawRows, "length");
-  const length = lengthDescriptor && "value" in lengthDescriptor ? lengthDescriptor.value : undefined;
-  if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 1 || length > 201) {
-    return unavailable();
-  }
-
   const records: Record<string, unknown>[] = [];
-  for (let index = 0; index < length; index += 1) {
-    const slot = Object.getOwnPropertyDescriptor(rawRows, String(index));
-    if (!slot || !("value" in slot)) return unavailable();
-    const record = copyStagedAuditComposedRecord(slot.value);
-    if (!record) return unavailable();
-    records.push(record);
+  try {
+    if (!Array.isArray(rawRows)) return unavailable();
+    const lengthDescriptor = Object.getOwnPropertyDescriptor(rawRows, "length");
+    const length = lengthDescriptor && "value" in lengthDescriptor ? lengthDescriptor.value : undefined;
+    if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 1 || length > 201) {
+      return unavailable();
+    }
+
+    for (let index = 0; index < length; index += 1) {
+      const slot = Object.getOwnPropertyDescriptor(rawRows, String(index));
+      if (!slot || !("value" in slot)) return unavailable();
+      const record = copyStagedAuditComposedRecord(slot.value);
+      if (!record) return unavailable();
+      records.push(record);
+    }
+  } catch {
+    // Untrusted adapter inspection can throw even after a valid header.
+    // Discard the complete projection; never return a partially copied receipt.
+    return unavailable();
   }
 
   const header = records[0];
@@ -1512,24 +1518,29 @@ export type StagedAuditSnapshotReceipt =
  */
 export function decodeStagedAuditSnapshotReceipt(row: unknown): StagedAuditSnapshotReceipt {
   const invalid = (): StagedAuditSnapshotReceipt => ({ status: "unavailable", reason: "invalid_receipt" });
-  if (typeof row !== "object" || row === null || Array.isArray(row)) return invalid();
-  const read = (key: string): unknown => {
-    const descriptor = Object.getOwnPropertyDescriptor(row, key);
-    return descriptor && "value" in descriptor ? descriptor.value : undefined;
-  };
-  const storage = read("actor_snapshot_storage");
-  const byteLength = read("actor_snapshot_byte_length");
-  if (storage === "null") return byteLength === null ? { status: "null" } : invalid();
-  if (storage === "unsupported") {
-    return byteLength === null
-      ? { status: "unavailable", reason: "unsupported_storage" }
-      : invalid();
-  }
-  if ((storage !== "text" && storage !== "blob") ||
-      typeof byteLength !== "number" || !Number.isSafeInteger(byteLength) || byteLength < 0) {
+  try {
+    if (typeof row !== "object" || row === null || Array.isArray(row)) return invalid();
+    const read = (key: string): unknown => {
+      const descriptor = Object.getOwnPropertyDescriptor(row, key);
+      return descriptor && "value" in descriptor ? descriptor.value : undefined;
+    };
+    const storage = read("actor_snapshot_storage");
+    const byteLength = read("actor_snapshot_byte_length");
+    if (storage === "null") return byteLength === null ? { status: "null" } : invalid();
+    if (storage === "unsupported") {
+      return byteLength === null
+        ? { status: "unavailable", reason: "unsupported_storage" }
+        : invalid();
+    }
+    if ((storage !== "text" && storage !== "blob") ||
+        typeof byteLength !== "number" || !Number.isSafeInteger(byteLength) || byteLength < 0) {
+      return invalid();
+    }
+    return { status: "deferred", storage, byteLength };
+  } catch {
+    // Descriptor inspection (including revoked proxies) is untrusted input.
     return invalid();
   }
-  return { status: "deferred", storage, byteLength };
 }
 
 export type StagedAuditSnapshotPin = {

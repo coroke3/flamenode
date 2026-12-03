@@ -2122,6 +2122,51 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(clean.status, "available");
       assert.deepEqual(clean.rows.map(row => row.id), ["decoder-new", "decoder-old"]);
       assert.deepEqual(clean.operators.map(row => row.id), ["u_compose", "u_decoder_missing"]);
+      // Re-adopt the hostile-adapter boundary after the fixed 50-column
+      // receipt hardening. Use actual SQL receipts, not reduced fake headers.
+      const snapshotFailure = { status: "unavailable", reason: "invalid_receipt" };
+      const listFailure = { status: "unavailable", header: null, rows: [], operators: [] };
+      const poison = "fixture-private-adapter-error";
+      const trap = () => { throw new Error(poison); };
+      const revoked = value => {
+        const p = Proxy.revocable(value, {});
+        p.revoke();
+        return p.proxy;
+      };
+      let accessorCalls = 0;
+      const withAccessor = (value, key) => Object.defineProperty({ ...value }, key, {
+        enumerable: true, get() { accessorCalls++; return trap(); },
+      });
+      const metadata = { actor_snapshot_storage: "text", actor_snapshot_byte_length: 1 };
+      const validMetadata = { status: "deferred", storage: "text", byteLength: 1 };
+      for (const bad of [
+        revoked(metadata), revoked([]),
+        new Proxy(metadata, { getOwnPropertyDescriptor: trap }),
+        new Proxy(metadata, { getOwnPropertyDescriptor(target, key) {
+          if (key === "actor_snapshot_byte_length") return trap();
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        } }),
+        withAccessor(metadata, "actor_snapshot_storage"), Object.create(metadata),
+      ]) assert.deepEqual(decodeStagedAuditSnapshotReceipt(bad), snapshotFailure);
+      for (const bad of [
+        revoked(cleanRows), new Proxy(cleanRows, { getOwnPropertyDescriptor: trap }),
+        new Proxy(cleanRows, { getOwnPropertyDescriptor(target, key) {
+          if (key === "1") return trap();
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        } }),
+        [revoked(cleanRows[0]), ...cleanRows.slice(1)],
+        [new Proxy(cleanRows[0], { ownKeys: trap }), ...cleanRows.slice(1)],
+        [new Proxy(cleanRows[0], { getOwnPropertyDescriptor: trap }), ...cleanRows.slice(1)],
+        [withAccessor(cleanRows[0], "selected_count"), ...cleanRows.slice(1)],
+        [cleanRows[0], revoked(cleanRows[1]), ...cleanRows.slice(2)],
+        [cleanRows[0], new Proxy(cleanRows[1], { ownKeys: trap }), ...cleanRows.slice(2)],
+        [...cleanRows.slice(0, -1), new Proxy(cleanRows.at(-1), { getOwnPropertyDescriptor: trap })],
+      ]) assert.deepEqual(decodeStagedAuditComposedListReceipt(bad), listFailure);
+      assert.equal(accessorCalls, 0, "untrusted getters must never run");
+      assert.deepEqual(decodeStagedAuditSnapshotReceipt(metadata), validMetadata);
+      assert.deepEqual(decodeStagedAuditComposedListReceipt(cleanRows), clean,
+        "a failed receipt must not poison a later valid SQL receipt");
+
       const mutateReceipt = mutate => {
         const copied = cleanRows.map(row => ({ ...row }));
         mutate(copied);
