@@ -1576,6 +1576,8 @@ test("MIG-0729 U01: degraded list hides partial rows, retries exact filters, and
       events: [{ id: "event/1", title: "Event" }],
       eventOptionsPaging: { offset: 0, hasMore: false }, reviewSummaries: p.get("status") === "review" ? "included" : "not_requested", degraded: false };
     if (mode === "degraded") return json(200, { ...base, degraded: true });
+    if (mode === "missing-review") return json(200, { ...base,
+      videos: [{ ...row, title: "PRIVATE_INCOMPLETE_REVIEW", review: undefined }] });
     if (mode === "offline") return json(503, {});
     if (mode === "delayed") return new Promise(resolve => { settle = () => resolve(json(200,
       { ...base, paging: { ...base.paging, total: 1 }, videos: [] })); });
@@ -1597,16 +1599,22 @@ test("MIG-0729 U01: degraded list hides partial rows, retries exact filters, and
     assert.doesNotMatch(target.textContent, /PRIVATE_PARTIAL_ROW|条件に合う作品がありません/);
     assert.equal(target.querySelectorAll("table,form,a").length, 0);
     assert.equal(calls.length, 1);
+    mode = "missing-review";
+    await retry();
+    assert.match(target.querySelector('[role="alert"]').textContent, /取得できませんでした/);
+    assert.doesNotMatch(target.textContent, /PRIVATE_INCOMPLETE_REVIEW|PRIVATE_PARTIAL_ROW/);
+    assert.equal(target.querySelectorAll("table,form,a").length, 0);
+    assert.equal(calls.length, 2);
     mode = "offline";
     await retry();
     assert.match(target.querySelector('[role="alert"]').textContent, /取得できませんでした/);
     assert.doesNotMatch(target.textContent, /PRIVATE_PARTIAL_ROW|条件に合う作品がありません/);
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
     mode = "delayed";
     await retry();
     assert.ok(target.querySelector('[aria-busy="true"]'));
     assert.equal(target.querySelector('[role="alert"]'), null);
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 4);
     await React.act(async () => settle());
     assert.match(target.textContent, /範囲外/);
     assert.doesNotMatch(target.textContent, /PRIVATE_PARTIAL_ROW|条件に合う作品がありません|101〜1/);
@@ -1614,7 +1622,7 @@ test("MIG-0729 U01: degraded list hides partial rows, retries exact filters, and
     const last = target.querySelector("a");
     assert.equal(last.textContent, "最終ページへ");
     assert.equal(last.getAttribute("href"), "/admin/videos?q=a+%26+b&status=review&event=event%2F1&page=1");
-    assert.equal(calls.length, 3, "never automatically move or fetch a different page");
+    assert.equal(calls.length, 4, "never automatically move or fetch a different page");
     for (const call of calls) {
       assert.equal(call.path, "/api/admin-read/videos" + search);
       assert.equal(call.init.method, "GET");
@@ -1622,8 +1630,8 @@ test("MIG-0729 U01: degraded list hides partial rows, retries exact filters, and
     }
     mode = "recovery";
     await React.act(async () => last.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 })));
-    assert.equal(calls.length, 4);
-    assert.equal(calls[3].path, "/api/admin-read/videos?q=a+%26+b&status=review&event=event%2F1&page=1");
+    assert.equal(calls.length, 5);
+    assert.equal(calls[4].path, "/api/admin-read/videos?q=a+%26+b&status=review&event=event%2F1&page=1");
     assert.match(target.textContent, /RECOVERED_VIDEO/);
     assert.equal(target.querySelector('[role="alert"]'), null);
     assert.ok(target.querySelector("table"));
@@ -1635,7 +1643,7 @@ test("MIG-0729 U01: degraded list hides partial rows, retries exact filters, and
       assert.ok(link);
       link.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
     });
-    assert.equal(calls.length, 5);
+    assert.equal(calls.length, 6);
     assert.match(target.textContent, /条件に合う作品がありません/);
     assert.doesNotMatch(target.textContent, /RECOVERED_VIDEO|検索結果を確定できません|範囲外/);
   } finally {

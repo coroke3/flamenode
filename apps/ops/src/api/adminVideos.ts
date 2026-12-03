@@ -158,6 +158,7 @@ export async function loadAdminVideos(
   // Unfiltered legacy status values and optional review metadata stay valid.
   const expectedRowStatus = filters.status === "review" ? "pending"
     : filters.status === "closed" ? "voided" : filters.status;
+  const isReview = filters.status === "review" || filters.status === "pending";
   const validScope = (value: AdminVideosResponse): boolean =>
     value.q === filters.q && value.status === filters.status &&
     value.event === filters.event && value.paging.page === filters.page &&
@@ -175,6 +176,13 @@ export async function loadAdminVideos(
     (value.eventOptionsPaging === undefined || value.degraded ||
       value.videos.length === Math.min(ADMIN_VIDEO_PAGE_SIZE, Math.max(0,
         value.paging.total - (filters.page - 1) * ADMIN_VIDEO_PAGE_SIZE))) &&
+    // Current Hono receipts always include per-row review summaries for
+    // review/pending and never for other filters. Legacy receipts without
+    // eventOptionsPaging may still have missing summary metadata. Degraded
+    // receipts are handled by the existing explicit recovery screen.
+    (value.eventOptionsPaging === undefined || value.degraded ||
+      (value.reviewSummaries === (isReview ? "included" : "not_requested") &&
+        value.videos.every(video => (video.review !== undefined) === isReview))) &&
     new Set(value.videos.map(video => video.id)).size === value.videos.length &&
     value.videos.every(video =>
       (!expectedRowStatus || video.status === expectedRowStatus) &&

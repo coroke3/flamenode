@@ -588,3 +588,69 @@ test("MIG-0729 U01: degraded and out-of-range list receipts have distinct recove
       "/admin/videos?q=a+%26+b&status=review&event=event%2F1&page=" + lastPage);
   }
 });
+
+test("MIG-0729 U01: healthy current list receipts require review metadata for their exact status scope", async () => {
+  for (const filter of ["review", "pending", "public", "private", "closed", "voided", ""]) {
+    const review = filter === "review" || filter === "pending";
+    const status = review ? "pending" : filter === "closed" ? "voided" : filter || "legacy";
+    const search = filter ? "?status=" + filter : "";
+    for (const modern of [false, true]) {
+      for (const degraded of [false, true]) {
+        for (const summaries of ["included", "not_requested"]) {
+          for (const rowHasSummary of [false, true]) {
+            const body = { ...fixture, q: "", status: filter, event: "",
+              paging: { page: 1, pageSize: 50, total: 1 },
+              videos: [{ ...fixture.videos[0], status, review: rowHasSummary ? fixture.videos[0].review : undefined }],
+              events: [], degraded, reviewSummaries: summaries,
+              ...(modern ? { eventOptionsPaging: { offset: 0, hasMore: false } } : {}),
+            };
+            const expected = !modern || degraded ||
+              (summaries === (review ? "included" : "not_requested") && rowHasSummary === review);
+            let calls = 0;
+            const result = await loadAdminVideos(async () => { calls++; return json(body); }, search);
+            assert.equal(result.status, expected ? "ok" : "unavailable",
+              JSON.stringify({ filter, modern, degraded, summaries, rowHasSummary }));
+            assert.equal(calls, 1);
+          }
+        }
+      }
+    }
+  }
+  // Empty modern review lists still carry their status-scope summary flag.
+  for (const status of ["review", "public"]) {
+    const body = { ...fixture, q: "", status, event: "", videos: [],
+      paging: { page: 1, pageSize: 50, total: 0 }, events: [],
+      eventOptionsPaging: { offset: 0, hasMore: false } };
+    for (const reviewSummaries of ["included", "not_requested"]) {
+      let calls = 0;
+      const result = await loadAdminVideos(async () => {
+        calls++; return json({ ...body, reviewSummaries });
+      }, "?status=" + status);
+      assert.equal(result.status, reviewSummaries === (status === "review" ? "included" : "not_requested") ? "ok" : "unavailable");
+      assert.equal(calls, 1);
+    }
+  }
+  const search = "?q=%E4%BD%9C%E8%80%85&status=review&event=event-1&page=3";
+  const first = { ...fixture, events: Array.from({ length: 100 }, (_, i) => ({ id: "e-" + i, title: "Event " + i })),
+    eventOptionsPaging: { offset: 0, hasMore: true } };
+  const second = { ...fixture, events: [{ id: "e-100", title: "Event 100" }],
+    eventOptionsPaging: { offset: 100, hasMore: false } };
+  const missing = { videos: [{ ...fixture.videos[0], review: undefined }] };
+  for (const patch of [missing, { reviewSummaries: "not_requested" }]) {
+    for (const invalidPage of [0, 1]) {
+      let calls = 0;
+      const result = await loadAdminVideos(async () => {
+        const index = calls++;
+        const body = index === 0 ? first : second;
+        return json(index === invalidPage ? { ...body, ...patch } : body);
+      }, search);
+      assert.deepEqual(result, { status: "unavailable" });
+      assert.equal(calls, invalidPage + 1, "never request another page after an incoherent receipt");
+    }
+  }
+  let calls = 0;
+  const complete = await loadAdminVideos(async () => json(++calls === 1 ? first : second), search);
+  assert.equal(complete.status, "ok");
+  assert.equal(complete.data.events.length, 101);
+  assert.equal(calls, 2);
+});
