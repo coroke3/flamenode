@@ -30,16 +30,19 @@ export function permissionsPayload(defaultFields: Set<Field>, upcomingFields: Se
 }
 type SaveResponse = {
   ok: boolean;
-  message?: string;
+  message: string;
   settings?: AdminPermissionSettings;
 };
-/** A malformed API response must not overwrite a privileged policy editor. */
+/** A successful SA-049 receipt must contain the complete Hono success DTO. */
 export function isValidPermissionSaveResponse(value: unknown): value is SaveResponse {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
-  return typeof row.ok === "boolean" &&
-    (row.message === undefined || typeof row.message === "string") &&
-    (row.settings === undefined || AdminPermissionSettingsSchema.safeParse(row.settings).success);
+  if (typeof row.ok !== "boolean" || typeof row.message !== "string") return false;
+  // Both no-op and committed Hono successes return message + normalized settings.
+  // A malformed HTTP 200 may follow a committed write: callers must latch unverified.
+  return row.ok
+    ? AdminPermissionSettingsSchema.safeParse(row.settings).success
+    : row.settings === undefined;
 }
 /** The shared write transport does not classify 403. Preserve the forbidden signal here. */
 export function createEditableFieldsMutations(fetchFn: OpsFetch = (path, init) => fetch(path, init)) {

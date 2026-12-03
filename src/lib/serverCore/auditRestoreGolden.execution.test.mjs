@@ -1624,4 +1624,70 @@ if (runTestWithTsx(import.meta.url)) {
   });
 
 
+  test("audit restore: force overwrite cannot remove a concurrently promoted last owner", async () => {
+    for (const strategy of ["delete_created", "update_before"]) {
+      for (const [otherRemains, unrelatedOwners] of [[false, false], [true, false], [false, true]]) {
+        const [, actual] = await runScenario("staff_owner_race_" + strategy + "_" + otherRemains + (unrelatedOwners ? "_unrelated_owners" : ""), {
+          setup: (sqlite) => {
+            seedStaff(sqlite, [
+              { id: "es-race-target", x_user_id: "x_creator", permission_preset: "manager" },
+              { id: "es-race-other", x_user_id: "x_actor", permission_preset: "owner" },
+            ]);
+            if (unrelatedOwners) {
+              seedStaff(sqlite, [
+                { id: "es-unrelated-creator", event_id: "evt-private", x_user_id: "x_creator", permission_preset: "owner" },
+                { id: "es-unrelated-actor", event_id: "evt-private", x_user_id: "x_actor", permission_preset: "owner" },
+              ]);
+            }
+          },
+          arrange: async ({ db, sqlite }) => {
+            const row = await snap(db, schema.eventStaff, "es-race-target");
+            addAudit(sqlite, {
+              table_name: "event_staff",
+              target_id: "es-race-target",
+              operation: strategy === "delete_created" ? "CREATE" : "UPDATE",
+              restore_strategy: strategy,
+              before: strategy === "delete_created" ? null : { ...row, permission_preset: "reviewer" },
+              after: row,
+            });
+          },
+          options: { forceOverwrite: true },
+          hooks: {
+            beforeBatch(sqlite) {
+              // The other writer performs the promotion/transfer atomically.
+              sqlite.prepare("UPDATE event_staff SET permission_preset = CASE WHEN id = ? THEN 'owner' ELSE ? END WHERE id IN (?, ?)")
+                .run("es-race-target", otherRemains ? "owner" : "manager",
+                  "es-race-target", "es-race-other");
+            },
+          },
+        });
+        const target = actual.event_staff.find(row => row.id === "es-race-target");
+        const other = actual.event_staff.find(row => row.id === "es-race-other");
+        assert.equal(actual.outcome.returned?.ok, otherRemains);
+        assert.equal(actual.audit_restore_runs.filter(row => row.status === "success").length, otherRemains ? 1 : 0);
+        assert.equal(actual.audit_logs.filter(row => row.operation === "RESTORE").length, otherRemains ? 1 : 0);
+        assert.equal(actual.log.filter(entry => entry.op === "batch").length, 1);
+        assert.equal(actual.static_rebuild_queue.length, 0);
+        assert.equal(other?.permission_preset, otherRemains ? "owner" : "manager");
+        if (unrelatedOwners) {
+          assert.deepEqual(actual.event_staff
+            .filter(row => row.event_id === "evt-private")
+            .map(row => [row.id, row.permission_preset]), [
+              ["es-unrelated-actor", "owner"],
+              ["es-unrelated-creator", "owner"],
+            ]);
+        }
+        if (otherRemains) {
+          assert.equal(target?.permission_preset, strategy === "delete_created" ? undefined : "reviewer");
+        } else {
+          assert.equal(target?.permission_preset, "owner");
+          assert.equal(actual.audit_restore_runs.filter(row => row.status === "failed").length, 1);
+          assert.equal(actual.outcome.returned?.reason_code, "mutation_failed");
+          assert.ok(actual.log.some(entry => entry.op === "batch.rollback"));
+          assert.equal(actual.audit_logs.find(row => row.id === "aud-1")?.restore_status, "restorable");
+        }
+      }
+    }
+  });
+
 }

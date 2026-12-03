@@ -1780,3 +1780,56 @@ test("MIG-0731 U04: uncertain permission save remains locked until page reload",
     }
   }
 });
+
+
+test("MIG-0731 U04: incomplete permission success DTOs are unverified and cannot be retried", async () => {
+  const malformed = [
+    { name: "missing settings", body: { ok: true, message: "保存しました" } },
+    { name: "missing message", body: { ok: true, settings: {
+      default_editable_fields: "title", upcoming_editable_fields: "chapters",
+    } } },
+  ];
+  for (const sample of malformed) {
+    const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+      url: "https://flamenode.invalid/admin/users?view=permissions",
+    });
+    const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "IS_REACT_ACT_ENVIRONMENT", "fetch"];
+    const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+    let calls = 0, saved = 0;
+    const fakeFetch = async () => {
+      calls++;
+      return response(200, sample.body);
+    };
+    for (const name of names) Object.defineProperty(globalThis, name, {
+      configurable: true, writable: true,
+      value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "fetch" ? fakeFetch : dom.window[name],
+    });
+    const target = dom.window.document.getElementById("root");
+    const root = createRoot(target);
+    try {
+      await React.act(async () => root.render(React.createElement(GlobalEditableFieldsPanel, {
+        settings: { default_editable_fields: "title", upcoming_editable_fields: "chapters" },
+        onSaved() { saved++; },
+        onAccessRevoked() { assert.fail("malformed success is not an authorization denial"); },
+      })));
+      const form = target.querySelector("form");
+      const submit = () => form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+      await React.act(async () => submit());
+      assert.equal(calls, 1, sample.name + ": one request");
+      assert.equal(saved, 0, sample.name + ": no success callback");
+      assert.equal(target.querySelector(".fn-success[role=status]"), null, sample.name + ": no success notice");
+      assert.match(target.querySelector('[role="alert"]').textContent, /結果を確認できません/, sample.name + ": explicit unverified message");
+      assert.equal(form.querySelector('button[type="submit"]').disabled, true, sample.name + ": save disabled");
+      assert.equal(form.querySelectorAll("fieldset:disabled").length, 6, sample.name + ": every permission group disabled");
+      await React.act(async () => submit());
+      assert.equal(calls, 1, sample.name + ": no retry after unknown commit");
+    } finally {
+      await React.act(async () => root.unmount());
+      dom.window.close();
+      for (const name of names) {
+        if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
+        else delete globalThis[name];
+      }
+    }
+  }
+});
