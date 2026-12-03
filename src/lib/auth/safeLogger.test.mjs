@@ -90,7 +90,50 @@ test("Auth loggerの診断先が例外を投げても認証処理へ伝播しな
 test("Auth loggerは許可された固定ラベル以外のtype/nameを出力しない", () => {
   
   // A syntactically valid type/name is not evidence that it is a safe label.
+  const expected = [
+    "Error",
+    "AuthError",
+    "AdapterError",
+    "AccessDenied",
+    "CallbackRouteError",
+    "ErrorPageLoop",
+    "EventError",
+    "InvalidCallbackUrl",
+    "CredentialsSignin",
+    "InvalidEndpoints",
+    "InvalidCheck",
+    "JWTSessionError",
+    "MissingAdapter",
+    "MissingAdapterMethods",
+    "MissingAuthorize",
+    "MissingSecret",
+    "OAuthAccountNotLinked",
+    "OAuthCallbackError",
+    "OAuthProfileParseError",
+    "SessionTokenError",
+    "OAuthSignInError",
+    "EmailSignInError",
+    "SignOutError",
+    "UnknownAction",
+    "UnsupportedStrategy",
+    "InvalidProvider",
+    "UntrustedHost",
+    "Verification",
+    "MissingCSRF",
+    "DuplicateConditionalUI",
+    "MissingWebAuthnAutocomplete",
+    "WebAuthnVerificationError",
+    "AccountNotLinked",
+    "ExperimentalFeatureNotEnabled",
+  ];
+  assert.equal(expected.length, 34);
+  assert.equal(new Set(expected).size, 34);
   const fixtures = [
+    ...expected.flatMap((label) => [
+      [Object.assign(new Error("private"), { type: label, name: "Other" }), label],
+      [Object.assign(new Error("private"), { name: label }), label],
+      [Object.assign(new Error("private"), { type: label + "Canary", name: label }), "AUTH_ERROR"],
+    ]),
     [Object.assign(new Error("private"), { type: "SyntheticCanary123" }), "AUTH_ERROR"],
     [Object.assign(new Error("private"), { name: "SyntheticCanary456" }), "AUTH_ERROR"],
     [Object.assign(new Error("private"), { type: "UnknownFutureAuthCode", name: "AdapterError" }), "AUTH_ERROR"],
