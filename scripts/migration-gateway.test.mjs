@@ -1787,3 +1787,81 @@ test("MIG-0512: slot Assets redirects stay within the fenced event and cannot be
     assert.equal(await response.text(),status===304?"":"valid slots");
   }
 });
+
+test("MIG-0405/0512: public HTML requires direct complete Assets receipts", async () => {
+  const shards = new Map(buildRouteShards(sampleManifest()).map(s => [s.path, s.body]));
+  for (const method of ["GET", "HEAD"]) {
+    for (const [path, assetPath, expected, fenced] of [
+      ["/video-public-1", "/video-public-1/", 503, true],
+      ["/event/spring-fest-2026/release", "/event/spring-fest-2026/release/", 503, true],
+      ["/event/spring-fest-2026/slots", "/event/spring-fest-2026/slots", 503, true],
+      ["/user/creator-alpha/portfolio", "/user/creator-alpha/portfolio/", 503, true],
+      ["/maintenance", "/maintenance/", 503, false],
+      ["/about", "/about/", 503, false],
+      ["/absent", "/404", 404, false],
+      ["/video-public-1", "/503/", 503, false],
+    ]) {
+      for (const [status, redirected, partial] of [
+        [200,true,false], [200,false,true], [304,true,false], [304,false,true],
+        [404,true,false], [404,false,true],
+      ]) {
+        const calls = [];
+        let cancellations = 0, kvReads = 0, r2Reads = 0, queueSends = 0;
+        const bad = {
+          status, redirected,
+          headers: new Headers({"Content-Type":"text/html", ...(partial ? {"Content-Range":"bytes 0-3/99"} : {})}),
+          body: {cancel(){cancellations++;calls.push("cancel");return new Promise(()=>{});}},
+        };
+        const env = {
+          ASSETS: {async fetch(req) {
+            const p = new URL(req.url).pathname;
+            calls.push(p);
+            if (p === assetPath) return bad;
+            if (shards.has(p)) return new Response(shards.get(p), {status:200});
+            if (p === "/503/" || p === "/404") return new Response(null, {status:404});
+            assert.fail("unexpected Assets request " + p);
+          }},
+          VISIBILITY_KV: {async get(){kvReads++;return null;}},
+          R2_STORAGE: {async get(){r2Reads++;return null;}},
+          REBUILD_QUEUE: {async send(){queueSends++;}},
+        };
+        if (assetPath === "/503/") delete env.VISIBILITY_KV;
+        const response = await get(path, env, {method});
+        assert.equal(response.status, expected, method + " " + path + " " + status);
+        assert.equal(response.headers.get("cache-control"), "no-store, private");
+        assert.equal(response.headers.get("x-robots-tag"), "noindex, nofollow");
+        assert.equal(response.headers.get("retry-after"), expected === 503 ? "30" : null);
+        assert.equal(await response.text(), method === "HEAD" ? "" : expected === 503 ? "Service Unavailable" : "Not Found");
+        assert.equal(cancellations, 1);
+        assert.equal(r2Reads, 0);
+        assert.equal(queueSends, 0);
+        assert.equal(kvReads, fenced ? 1 : 0);
+        assert.equal(calls.filter(p => p === assetPath).length, 1);
+        if (assetPath !== "/503/" && assetPath !== "/404") assert.ok(calls.indexOf("cancel") < calls.indexOf("/503/"));
+      }
+    }
+    for (const [path, assetPath, status, contentRange] of [
+      ["/video-public-1", "/video-public-1/", 200, null],
+      ["/video-public-1", "/video-public-1/", 304, null],
+      ["/event/spring-fest-2026/release", "/event/spring-fest-2026/release/", 304, null],
+      ["/maintenance", "/maintenance/", 200, null],
+      ["/about", "/about/", 304, null],
+      ["/fonts/valid.woff2", "/fonts/valid.woff2", 206, "bytes 0-3/10"],
+    ]) {
+      const upstream = new Response(method === "HEAD" || status === 304 ? null : "kept", {
+        status, headers: contentRange ? {"Content-Range":contentRange} : {"Content-Type":"text/html"},
+      });
+      const env = {ASSETS:{async fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === assetPath) return upstream;
+        if (shards.has(p)) return new Response(shards.get(p), {status:200});
+        assert.fail("unexpected Assets request " + p);
+      }},VISIBILITY_KV:{async get(){return null;}}};
+      const response = await get(path, env, {method});
+      assert.equal(response, upstream, path);
+      assert.equal(response.status, status);
+      assert.equal(response.headers.get("content-range"), contentRange);
+      assert.equal(await response.text(), method === "HEAD" || status === 304 ? "" : "kept");
+    }
+  }
+});

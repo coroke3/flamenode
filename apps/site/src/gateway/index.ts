@@ -81,6 +81,12 @@ function discardAssetBody(asset: Response | undefined): void {
   } catch { /* best effort */ }
 }
 
+// A public HTML receipt must refer to the exact requested asset. Neither
+// a followed response nor a partial representation can inherit its fence.
+function isDirectHtmlReceipt(asset: Response): boolean {
+  return !asset.redirected && !asset.headers.has("content-range");
+}
+
 async function errorPage(status: 404 | 503, env: GatewayEnv, url: URL, method: string): Promise<Response> {
   const extra = status === 503 ? { "Retry-After": "30" } : {};
   const assetPath = status === 404 ? "/404" : "/503/";
@@ -97,7 +103,7 @@ async function errorPage(status: 404 | 503, env: GatewayEnv, url: URL, method: s
       const validHtml = /^text\/html(?:\s*;|$)/i.test(asset.headers.get("Content-Type") ?? "");
       const nonempty = asset.headers.get("Content-Length") !== "0" &&
         (method === "HEAD" || asset.body !== null);
-      if (validStatus && validHtml && nonempty) {
+      if (isDirectHtmlReceipt(asset) && validStatus && validHtml && nonempty) {
         const response = new Response(method === "HEAD" ? null : asset.body, {
           status,
           headers: {
@@ -277,6 +283,10 @@ async function servePage(
     } catch {
       return unavailablePage(env, url, request.method);
     }
+    if (!isDirectHtmlReceipt(asset)) {
+      discardAssetBody(asset);
+      return unavailablePage(env, url, request.method);
+    }
     if (asset.status === 200 || asset.status === 304) return asset;
     discardAssetBody(asset);
     // Anything but a miss (a redirect, an error) is not known-good public HTML.
@@ -356,7 +366,7 @@ export default {
               redirect: "manual",
             });
         const asset = await env.ASSETS.fetch(assetRequest);
-        if (asset.redirected) {
+        if (!isDirectHtmlReceipt(asset)) {
           discardAssetBody(asset);
           return unavailablePage(env, url, request.method);
         }
@@ -382,7 +392,7 @@ export default {
         );
         // This page is known to exist. Asset 404/5xx means an incomplete build,
         // not a stable public 404 or an uncacheable error supplied by the origin.
-        if (asset.status === 200 || asset.status === 304) return asset;
+        if (isDirectHtmlReceipt(asset) && (asset.status === 200 || asset.status === 304)) return asset;
         discardAssetBody(asset);
         return unavailablePage(env, url, request.method);
       } catch {
@@ -400,7 +410,8 @@ export default {
         : new Request(request, { redirect: "manual" });
       try {
         const asset = await env.ASSETS.fetch(target);
-        if (FIXED_PUBLIC_PAGES.has(fixed) && asset.status !== 200 && asset.status !== 304) {
+        if (FIXED_PUBLIC_PAGES.has(fixed) &&
+            (!isDirectHtmlReceipt(asset) || (asset.status !== 200 && asset.status !== 304))) {
           // A listed public HTML page that is absent or failing is a temporary build error.
           discardAssetBody(asset);
           return unavailablePage(env, url, request.method);
