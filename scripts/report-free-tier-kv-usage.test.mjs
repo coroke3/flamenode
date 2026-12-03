@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   KV_ANALYTICS_QUERY,
+  KV_FREE_TIER_LIMITS,
   MAX_KV_ANALYTICS_ROWS,
   buildKvUsageReport,
   fetchKvAnalytics,
@@ -20,6 +21,17 @@ test("Cloudflare KV analytics query uses its case-sensitive lowercase string sca
     2,
     "both analytics datasets use the same explicit hard row cap",
   );
+});
+
+
+test("exposes Cloudflare KV hard limits separately from Free daily quotas", () => {
+  assert.equal(KV_FREE_TIER_LIMITS.keysPerNamespace, "unlimited");
+  assert.equal(KV_FREE_TIER_LIMITS.keySizeBytes, 512);
+  assert.equal(KV_FREE_TIER_LIMITS.keyMetadataJsonBytes, 1_024);
+  assert.equal(KV_FREE_TIER_LIMITS.valueSizeBytes, 25 * 1024 * 1024);
+  assert.equal(KV_FREE_TIER_LIMITS.minCacheTtlSeconds, 30);
+  assert.equal(KV_FREE_TIER_LIMITS.maxCacheTtlSeconds, Number.MAX_SAFE_INTEGER);
+  assert.equal(KV_FREE_TIER_LIMITS.minExpirationTtlSeconds, 60);
 });
 
 

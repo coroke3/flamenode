@@ -12,6 +12,14 @@ export const KV_FREE_TIER_LIMITS = Object.freeze({
   // Use the conservative decimal byte ceiling for the published 1 GB quota.
   storageBytesPerAccount: 1_000_000_000,
   storageBytesPerNamespace: 1_000_000_000,
+  // Platform-level constraints apply to Free and Paid plans alike.
+  keysPerNamespace: "unlimited",
+  keySizeBytes: 512,
+  keyMetadataJsonBytes: 1_024,
+  valueSizeBytes: 25 * 1024 * 1024,
+  minCacheTtlSeconds: 30,
+  maxCacheTtlSeconds: Number.MAX_SAFE_INTEGER,
+  minExpirationTtlSeconds: 60,
 });
 
 export const MAX_KV_ANALYTICS_ROWS = 10_000;
