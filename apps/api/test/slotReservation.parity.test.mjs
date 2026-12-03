@@ -3749,7 +3749,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const rows = w.sqlite.prepare(
         "SELECT id, status FROM slots WHERE id IN ('s01', 's02', 's03', 's04') ORDER BY id",
       ).all();
-      assert.deepEqual(rows, [
+      assert.deepEqual(rows.map(({ id, status }) => ({ id, status })), [
         { id: "s01", status: "reserved" },
         { id: "s02", status: "available" },
         { id: "s03", status: "reserved" },
