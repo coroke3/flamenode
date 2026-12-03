@@ -909,7 +909,10 @@ test("MIG-0736 Worker monitoring requires complete identities and a consistent a
     const html = await show(snapshot);
     assert.match(html, /Cron実行状態/);
     assert.match(html, /処理能力と滞留/);
-    assert.match(html, /Queue wake 最終失敗/);
+    // KV-unavailable (null) and an all-null four-key receipt are valid, but have no active wake failure to display.
+    const hasWakeFailure = Object.values(snapshot.queueWakeFailures ?? {}).some(Boolean);
+    if (hasWakeFailure) assert.match(html, /Queue wake 最終失敗/);
+    else assert.doesNotMatch(html, /Queue wake 最終失敗/);
     assert.doesNotMatch(html, /監視情報の取得に失敗しました/);
   }
 });
