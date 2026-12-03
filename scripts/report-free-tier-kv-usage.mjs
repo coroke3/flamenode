@@ -14,15 +14,17 @@ export const KV_FREE_TIER_LIMITS = Object.freeze({
   storageBytesPerNamespace: 1_000_000_000,
 });
 
+export const MAX_KV_ANALYTICS_ROWS = 10_000;
+
 export const KV_ANALYTICS_QUERY = [
   "query FlameNodeKvBudget($accountTag: string!, $start: Date!, $end: Date!) {",
   "  viewer {",
   "    accounts(filter: { accountTag: $accountTag }) {",
-  "      kvOperationsAdaptiveGroups(filter: { date_geq: $start, date_leq: $end }, limit: 10000) {",
+  `      kvOperationsAdaptiveGroups(filter: { date_geq: $start, date_leq: $end }, limit: ${MAX_KV_ANALYTICS_ROWS}) {`,
   "        sum { requests }",
   "        dimensions { actionType }",
   "      }",
-  "      kvStorageAdaptiveGroups(filter: { date_geq: $start, date_leq: $end }, limit: 10000, orderBy: [date_DESC]) {",
+  `      kvStorageAdaptiveGroups(filter: { date_geq: $start, date_leq: $end }, limit: ${MAX_KV_ANALYTICS_ROWS}, orderBy: [date_DESC]) {`,
   "        max { keyCount byteCount }",
   "        dimensions { date namespaceId }",
   "      }",
@@ -107,6 +109,20 @@ export function buildKvUsageReport({ date, operationsRows, storageRows }) {
   }
   if (!Array.isArray(storageRows) || storageRows.length === 0) {
     return baseReport(date, "missing_storage_dataset");
+  }
+  // The API limit is a hard cap, not proof that all matching rows were returned.
+  // Discard saturated datasets instead of reporting a potentially truncated lower bound.
+  if (operationsRows.length >= MAX_KV_ANALYTICS_ROWS) {
+    return baseReport(date, "analytics_row_limit_reached", {
+      dataset: "operations",
+      rowLimit: MAX_KV_ANALYTICS_ROWS,
+    });
+  }
+  if (storageRows.length >= MAX_KV_ANALYTICS_ROWS) {
+    return baseReport(date, "analytics_row_limit_reached", {
+      dataset: "storage",
+      rowLimit: MAX_KV_ANALYTICS_ROWS,
+    });
   }
 
   const totals = Object.fromEntries(ACTION_TYPES.map((action) => [action, 0]));

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   KV_ANALYTICS_QUERY,
+  MAX_KV_ANALYTICS_ROWS,
   buildKvUsageReport,
   fetchKvAnalytics,
   getPreviousUtcDate,
@@ -14,6 +15,11 @@ test("Cloudflare KV analytics query uses its case-sensitive lowercase string sca
     /query FlameNodeKvBudget\(\$accountTag: string!, \$start: Date!, \$end: Date!\)/,
   );
   assert.doesNotMatch(KV_ANALYTICS_QUERY, /\$accountTag: String!/);
+  assert.equal(
+    (KV_ANALYTICS_QUERY.match(new RegExp("limit: " + MAX_KV_ANALYTICS_ROWS, "g")) ?? []).length,
+    2,
+    "both analytics datasets use the same explicit hard row cap",
+  );
 });
 
 
@@ -273,4 +279,41 @@ test("CLI with missing credentials reports NOT_VERIFIED without making a request
   assert.equal(called, false);
   assert.equal(report.status, "NOT_VERIFIED");
   assert.equal(report.reason, "missing_account_id_or_api_token");
+});
+
+
+test("analytics datasets at the hard row cap are discarded as incomplete", () => {
+  const cappedOperations = Array.from({ length: MAX_KV_ANALYTICS_ROWS }, (_, index) => ({
+    dimensions: { actionType: ["read", "write", "delete", "list"][index % 4] },
+    sum: { requests: 1 },
+  }));
+  const operationsReport = buildKvUsageReport({
+    date: DATE,
+    operationsRows: cappedOperations,
+    storageRows: storage(),
+  });
+  assert.equal(operationsReport.status, "NOT_VERIFIED");
+  assert.equal(operationsReport.reason, "analytics_row_limit_reached");
+  assert.deepEqual(operationsReport.details, {
+    dataset: "operations",
+    rowLimit: MAX_KV_ANALYTICS_ROWS,
+  });
+  assert.equal(operationsReport.analytics, null);
+
+  const cappedStorage = Array.from({ length: MAX_KV_ANALYTICS_ROWS }, (_, index) => ({
+    dimensions: { date: DATE, namespaceId: "ns-" + index },
+    max: { byteCount: 0, keyCount: 0 },
+  }));
+  const storageReport = buildKvUsageReport({
+    date: DATE,
+    operationsRows: operations(),
+    storageRows: cappedStorage,
+  });
+  assert.equal(storageReport.status, "NOT_VERIFIED");
+  assert.equal(storageReport.reason, "analytics_row_limit_reached");
+  assert.deepEqual(storageReport.details, {
+    dataset: "storage",
+    rowLimit: MAX_KV_ANALYTICS_ROWS,
+  });
+  assert.equal(storageReport.analytics, null);
 });
