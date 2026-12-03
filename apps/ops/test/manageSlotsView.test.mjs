@@ -5,7 +5,7 @@ import { JSDOM } from "jsdom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { groupDisplaySlots, partLabels } from "../.test-dist/apps/ops/src/routes/manage/slotParts.js";
-import { SlotList, slotStatusLabel, slotTimeLabel, validateSlotListOperation } from "../.test-dist/apps/ops/src/routes/manage/SlotList.js";
+import { SlotList, slotStatusLabel, slotTimeLabel, slotVideoHref, validateSlotListOperation } from "../.test-dist/apps/ops/src/routes/manage/SlotList.js";
 import { EventSlots, EventSlotsView, bindSlotWriteIntents } from "../.test-dist/apps/ops/src/routes/manage/EventSlots.js";
 
 const slot = (id, opts = {}) => ({
@@ -296,6 +296,41 @@ test("MIG-0722 U02a: malformed video ID cannot crash the slot list or hide other
   assert.equal((html.match(/作品を見る/g) ?? []).length, 1);
   assert.match(html, /\/manage\/events\/ev%20id\/videos\/video%2Fa%3F%26/);
   assert.match(html, /枠の状態と取得者を表示しています/);
+});
+
+test("MIG-0722 U02a: video links preserve exact route identity and omit invalid or cross-event targets", () => {
+  const valid = ["v", "video/a?&", "日本語😀", "%2e", "%2e%2e", "...", " v ", "a\\b", "a%2Fb"];
+  const invalid = [null, "", ".", "..", "\uD800", "\uDC00", "a\uD800b"];
+  for (const videoId of valid) {
+    const row = slot("valid", { video_id: videoId });
+    assert.equal(slotVideoHref("ev id", row),
+      "/manage/events/ev%20id/videos/" + encodeURIComponent(videoId));
+  }
+  for (const videoId of invalid) {
+    assert.equal(slotVideoHref("ev id", slot("invalid", { video_id: videoId })), null);
+  }
+  for (const eventId of ["", ".", "..", "\uD800", "\uDC00"]) {
+    assert.equal(slotVideoHref(eventId, slot("invalid-event", { event_id: eventId, video_id: "v" })), null);
+  }
+  assert.equal(slotVideoHref("ev id", slot("wrong-event", { event_id: "another", video_id: "v" })), null);
+  const rows = [
+    ...invalid.map((video_id, i) => slot("invalid-" + i, { slot_label: "invalid-" + i, video_id })),
+    slot("wrong-event", { event_id: "another", slot_label: "wrong-event", video_id: "v" }),
+    ...valid.map((video_id, i) => slot("valid-" + i, { slot_label: "valid-" + i, video_id })),
+  ];
+  const html = render(React.createElement(SlotList, {
+    eventId: "ev id", slots: rows, partGapMinutes: 15, parts: [],
+  }));
+  const fragment = JSDOM.fragment(html);
+  const links = [...fragment.querySelectorAll("tbody a")];
+  assert.deepEqual(links.map(link => link.getAttribute("href")),
+    valid.map(id => "/manage/events/ev%20id/videos/" + encodeURIComponent(id)));
+  assert.equal(fragment.querySelectorAll("tbody tr").length, rows.length, "invalid link must not hide rows");
+  for (const link of links) {
+    const path = new URL(link.getAttribute("href"), "https://flamenode.test").pathname;
+    assert.equal(path.split("/").length, 6);
+    assert.equal(decodeURIComponent(path.split("/")[3]), "ev id");
+  }
 });
 
 test("MIG-0722 U02b-2: command planner validates event, visible slot status, permissions and atomic cap", () => {

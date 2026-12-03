@@ -29,6 +29,23 @@ export function slotTimeLabel(row: ManageSlotRow): string {
   return Number.isFinite(date.getTime()) ? TOKYO_TIME.format(date) : "- -";
 }
 
+/** Match the video-detail client's exact path admission before rendering a link.
+ * A dot-only segment is not escaped by encodeURIComponent and can navigate to
+ * a different route. An injected/obsolete row must not link through another
+ * event's authorized view. Preserve all other encodable video IDs verbatim.
+ * The destination API still owns authorization and event membership.
+ */
+export function slotVideoHref(eventId: string, slot: Pick<ManageSlotRow, "event_id" | "video_id">): string | null {
+  const videoId = slot.video_id;
+  if (slot.event_id !== eventId || !eventId || !videoId ||
+      eventId === "." || eventId === ".." || videoId === "." || videoId === "..") return null;
+  try {
+    return `/manage/events/${encodeURIComponent(eventId)}/videos/${encodeURIComponent(videoId)}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * U02b contracts, deliberately independent of any unimplemented Hono route.
  * Required server-side permission, CAS, group integrity and audit belong to
@@ -246,16 +263,7 @@ export function SlotList({ eventId, slots, partGapMinutes, parts, onAction,
           {onAction && <th scope="col">操作</th>}
         </tr></thead>
         <tbody>{slots.map(slot => {
-          // API contracts allow arbitrary video_id strings; malformed UTF-16
-          // must not crash the whole manager view while building one link.
-          let videoHref: string | null = null;
-          if (slot.video_id) {
-            try {
-              videoHref = `/manage/events/${encodeURIComponent(eventId)}/videos/${encodeURIComponent(slot.video_id)}`;
-            } catch {
-              // Keep the row visible without an invalid navigation link.
-            }
-          }
+          const videoHref = slotVideoHref(eventId, slot);
           return <tr key={slot.id}>
             {onAction && <td><input type="checkbox" disabled={busy || slot.event_id !== eventId}
               aria-label={`枠 ${slot.slot_label ?? slot.id} を選択`}
