@@ -286,7 +286,7 @@ test("MIG-0732 U01: mounted read-only screen retains CURRENT history times and D
     recentAudit: [{
       id: "audit-1", table_name: "x_identity_requests", operation: "UPDATE",
       target_id: "request-1", created_at: now - 3600,
-      changedKeys: ["status", "decision_reason"],
+      changedKeys: ["decision_reason", "status"],
     }],
   };
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
@@ -317,6 +317,12 @@ test("MIG-0732 U01: mounted read-only screen retains CURRENT history times and D
     if (calls.length === 2) return json(200, { ...fixture, recentAudit: [
       ...fixture.recentAudit, { ...fixture.recentAudit[0], id: "wrong-audit", table_name: "videos", target_id: "PRIVATE_WRONG_AUDIT" },
     ] });
+    if (calls.length === 3) return json(200, { ...fixture, pending: [
+      ...fixture.pending, { ...pending, id: "PRIVATE_WRONG_ORDER", requested_at: pending.requested_at + 1 },
+    ] });
+    if (calls.length === 4) return json(200, { ...fixture, recentAudit: [
+      { ...fixture.recentAudit[0], changedKeys: ["z", "a"], target_id: "PRIVATE_WRONG_DIFF" },
+    ] });
     return json(200, fixture);
   };
   const original = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -342,17 +348,17 @@ test("MIG-0732 U01: mounted read-only screen retains CURRENT history times and D
       root.render(React.createElement(MemoryRouter, { initialEntries: ["/admin/x-link-requests"] },
         React.createElement(AdminXLinkRequests)));
     });
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    for (let attempt = 1; attempt <= 4; attempt++) {
       assert.equal(calls.length, attempt);
       assert.match(target.querySelector('[role="alert"]').textContent, /データを取得できませんでした/);
-      assert.doesNotMatch(target.textContent, /PRIVATE_WRONG_KIND|PRIVATE_WRONG_AUDIT|request-1|承認待ちの X ID 連携申請はありません/);
+      assert.doesNotMatch(target.textContent, /PRIVATE_WRONG_KIND|PRIVATE_WRONG_AUDIT|PRIVATE_WRONG_ORDER|PRIVATE_WRONG_DIFF|request-1|承認待ちの X ID 連携申請はありません/);
       assert.equal(target.querySelectorAll("table,form").length, 0);
       assert.equal(observedTables.size, 0);
       const buttons = [...target.querySelectorAll("button")];
       assert.deepEqual(buttons.map(button => button.textContent.trim()), ["再読み込み"]);
       await actWithDiagnostics(async () => { buttons[0].click(); });
     }
-    assert.deepEqual(calls, Array(3).fill({ path: "/api/admin-read/x-link-requests", method: "GET", cache: "no-store" }));
+    assert.deepEqual(calls, Array(5).fill({ path: "/api/admin-read/x-link-requests", method: "GET", cache: "no-store" }));
     const tables = target.querySelectorAll("table");
     assert.equal(tables.length, 3);
     assert.equal(observedTables.size, 3, "all mounted tables register scroll observers");
@@ -398,7 +404,7 @@ test("MIG-0732 U01: mounted read-only screen retains CURRENT history times and D
     const auditTime = tables[2].querySelector("tbody tr").cells[0];
     assert.equal(auditTime.children[0].textContent, formatRequestTime(now - 3600));
     assert.equal(auditTime.children[1].textContent, "1時間前");
-    assert.match(tables[2].textContent, /status, decision_reason/);
+    assert.match(tables[2].textContent, /decision_reason, status/);
     assert.equal(tables[2].querySelector("tbody tr").cells[4].style.fontSize, "11px");
     assert.ok([...target.querySelectorAll("button")].every(button =>
       !["承認", "却下", "理由を添えて却下"].includes(button.textContent.trim())));
@@ -508,4 +514,64 @@ test("MIG-0732 U01: opt-in queue preserves partial approval feedback and stops u
     if(root)await React.act(async()=>root.unmount());dom.window.close();
     for(const k of keys){if(previous[k])Object.defineProperty(globalThis,k,previous[k]);else delete globalThis[k];}
   }
+});
+
+test("MIG-0732 U01: each link queue and audit summary preserve the producer order", async () => {
+  const rejected={id:"rejected-1",requested_x_id:null,requested_by_auth_user_id:"auth-1",request_type:"alias",requested_at:0};
+  const audit={id:"audit-1",table_name:"x_users",operation:"UPDATE",target_id:null,created_at:0,changedKeys:[]};
+  const values=[-1,0,0.5,1,1700000000,Number.MAX_SAFE_INTEGER];
+  const fixtures=[["pending",pending,"requested_at"],["recentRejected",rejected,"requested_at"],["recentAudit",audit,"created_at"]];
+  for(const [key,row,stamp] of fixtures)for(const a of values)for(const b of values)for(const c of values){
+    const data={...body,[key]:[a,b,c].map((v,i)=>({...row,id:key+"-"+i,[stamp]:v}))};
+    const result=await createXidLinkRequestsApi(async()=>json(200,data)).get();
+    const expected=a>=b&&b>=c;
+    assert.deepEqual(result,expected?{status:"ok",data}:{status:"unavailable"});
+  }
+  // Distinct keys, including empty, prototype-like and Unicode keys, are
+  // legal when in the same UTF-16 order as auditChangedKeys().sort().
+  const keys=["","A","a","constructor","\uE000","😀","__proto__","toString","é","日本"];
+  for(const a of keys)for(const b of keys)for(const c of keys){
+    const changedKeys=[a,b,c];
+    const data={...body,recentAudit:[{...audit,changedKeys}]};
+    const expected=a<b&&b<c;
+    assert.deepEqual(await createXidLinkRequestsApi(async()=>json(200,data)).get(),
+      expected?{status:"ok",data}:{status:"unavailable"});
+  }
+  for(const changedKeys of [[],[""],["__proto__"],keys.slice(0,6).sort()]){
+    const data={...body,recentAudit:[{...audit,changedKeys}]};
+    assert.deepEqual(await createXidLinkRequestsApi(async()=>json(200,data)).get(),{status:"ok",data});
+  }
+});
+
+test("MIG-0732 U01: final direct read receipt precedes body and auth mapping", async () => {
+  const statuses=[0,200,201,204,299,300,302,399,400,401,403,404,409,500,501,503,599,600,401.5];
+  for(const type of ["basic","cors","default","opaque","opaqueredirect","error"]){
+    for(const status of statuses)for(const redirected of [false,true])for(const ok of [false,true]){
+      let calls=0,reads=0;
+      const api=createXidLinkRequestsApi(async(path,init)=>{
+        calls++;
+        assert.equal(path,"/api/admin-read/x-link-requests");
+        assert.equal(init.method,"GET");
+        assert.equal(init.redirect,"error");
+        assert.equal(init.cache,"no-store");
+        assert.equal(init.credentials,"same-origin");
+        return {type,status,redirected,ok,json:async()=>{reads++;return status===403?{}:body}};
+      });
+      const direct=!redirected&&!["opaque","opaqueredirect","error"].includes(type)&&Number.isInteger(status)&&
+        (status===200||(status>=400&&status<=599))&&ok===(status===200);
+      const expected=!direct?"unavailable":status===200?"ok":status===401?"anonymous":
+        status===403?"forbidden":status===404?"notFound":status===501?"unsupported":"unavailable";
+      assert.deepEqual(await api.get(),expected==="ok"?{status:"ok",data:body}:{status:expected});
+      assert.equal(calls,1);
+      assert.equal(reads,direct&&(status===200||status===403)?1:0);
+      assert.deepEqual(await api.approve("request-1"),{status:"unavailable"});
+      assert.deepEqual(await api.reject("request-1","reason"),{status:"unavailable"});
+      assert.equal(calls,1);
+    }
+  }
+  const controller=new AbortController();controller.abort();
+  let calls=0;
+  const api=createXidLinkRequestsApi(async()=>{calls++;return json(200,body)});
+  assert.deepEqual(await api.get(controller.signal),{status:"unavailable"});
+  assert.equal(calls,0);
 });

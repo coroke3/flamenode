@@ -51,14 +51,44 @@ const LINK_REQUEST_TYPES = new Set(["new_link", "existing_link", "alias"]);
 const LINK_AUDIT_TABLES = new Set(["x_identity_requests", "x_user_account_links", "x_users"]);
 const LINK_AUDIT_OPERATIONS = new Set(["UPDATE", "CREATE", "DELETE"]);
 
+/** CURRENT and Hono order each queue separately by descending timestamp.
+ * Equal timestamps have no defined secondary key; preserve their order.
+ * Legacy finite negative/fractional timestamps are not rewritten here.
+ */
+function newestFirst<T>(rows: readonly T[], timestamp: (row: T) => number): boolean {
+  let previous = Infinity;
+  for (const row of rows) {
+    const current = timestamp(row);
+    if (!Number.isFinite(current) || current > previous) return false;
+    previous = current;
+  }
+  return true;
+}
+
+/** The producer sorts distinct changed keys with JS default UTF-16 order,
+ * then takes six. Keep empty and legacy keys; never repair a receipt by sorting.
+ */
+function sortedChangeKeys(keys: readonly string[]): boolean {
+  return keys.every((key, index) => index === 0 || keys[index - 1]! < key);
+}
+
 /** Mutations remain disabled until MIG-0605 backend parity and independent review are accepted. */
 export function createXidLinkRequestsApi(fetchFn: OpsFetch, enableMutations = false) {
   return {
     async get(signal?: AbortSignal): Promise<OpsResult<AdminXLinkRequestsResponse>> {
+      if (signal?.aborted) return { status: "unavailable" };
       // Only this protected admin endpoint may supply a read receipt.
       const response = await getJson<unknown>(async (path, init) => {
         const receipt = await fetchFn(path, { ...init, redirect: "error" });
-        if (receipt.redirected) throw new Error("admin_x_link_requests_redirected");
+        // Match the sibling X ID merges GET boundary. A non-direct or
+        // inconsistent response cannot establish either data or auth denial.
+        if (receipt.redirected || receipt.type === "opaque" ||
+            receipt.type === "opaqueredirect" || receipt.type === "error" ||
+            !Number.isInteger(receipt.status) ||
+            (receipt.status !== 200 && (receipt.status < 400 || receipt.status > 599)) ||
+            receipt.ok !== (receipt.status === 200)) {
+          throw new Error("unexpected admin X link requests receipt");
+        }
         return receipt;
       }, "/api/admin-read/x-link-requests", signal);
       if (response.status !== "ok") return response;
@@ -72,11 +102,14 @@ export function createXidLinkRequestsApi(fetchFn: OpsFetch, enableMutations = fa
       if (pending.length > 100 || recentRejected.length > 10 || recentAudit.length > 30 ||
           requestIds.some(id => !id) || new Set(requestIds).size !== requestIds.length ||
           auditIds.some(id => !id) || new Set(auditIds).size !== auditIds.length ||
+          !newestFirst(pending, row => row.requested_at) ||
+          !newestFirst(recentRejected, row => row.requested_at) ||
+          !newestFirst(recentAudit, row => row.created_at) ||
           pending.some(row => !LINK_REQUEST_TYPES.has(row.request_type)) ||
           recentRejected.some(row => !LINK_REQUEST_TYPES.has(row.request_type)) ||
           recentAudit.some(row => !LINK_AUDIT_TABLES.has(row.table_name) ||
             !LINK_AUDIT_OPERATIONS.has(row.operation) || row.changedKeys.length > 6 ||
-            new Set(row.changedKeys).size !== row.changedKeys.length)) {
+            !sortedChangeKeys(row.changedKeys))) {
         return { status: "unavailable" };
       }
       return { status: "ok", data: parsed.data };
