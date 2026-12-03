@@ -99,7 +99,7 @@ type SnapshotEnvelope = {
   payload: unknown;
 };
 
-const MAX_OBJECT_BYTES = 2 * 1024 * 1024;
+export const MAX_OBJECT_BYTES = 2 * 1024 * 1024;
 // CURRENT ids may start with `_` or `-`: X handles `[a-z0-9_]{1,20}`, event ids
 // `[A-Za-z0-9_-]{1,64}` (src/lib/event/eventForm.ts) and `v_<uuid>` video ids. Same leading set as
 // routeMap.ts SAFE_ID_PATTERN; `.`, `/` and backslash stay rejected so ids are never path segments.

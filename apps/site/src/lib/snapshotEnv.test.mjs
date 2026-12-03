@@ -3,6 +3,7 @@ import { test } from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { MAX_OBJECT_BYTES } from "./publicDataLoader.ts";
 import { snapshotAccessFromEnv } from "./snapshotEnv.ts";
 
 function fixture(run) {
@@ -68,3 +69,55 @@ test("snapshot adapter rejects symlinked files/directories that point outside ro
     const bytes = await access.source.read("snapshot/video/alias.json");
     assert.equal(new TextDecoder().decode(bytes), '{"ok":true}');
   }));
+
+test("snapshot adapter bounds actual file reads and never admits a truncated oversize object", async t => {
+  await fixture(async ({ root, access }) => {
+    const key = "snapshot/video/bounded.json";
+    const file = path.join(root, key);
+    const limit = MAX_OBJECT_BYTES;
+    const read = fs.readSync;
+    let consumed = 0;
+    const spy = t.mock.method(fs, "readSync", (...args) => {
+      const count = read(...args);
+      consumed += count;
+      return count;
+    });
+    try {
+      for (const size of [0, 1, limit - 1, limit, limit + 1, limit + 65536]) {
+        fs.writeFileSync(file, Buffer.from([42]));
+        fs.truncateSync(file, size);
+        consumed = 0;
+        const bytes = await access.source.read(key);
+        assert.equal(bytes.byteLength, Math.min(size, limit + 1));
+        assert.equal(consumed, bytes.byteLength);
+        if (size) assert.equal(bytes[0], 42);
+        if (size > 1) assert.equal(bytes.at(-1), 0);
+      }
+    } finally {
+      spy.mock.restore();
+    }
+    // Growth after fstat must not turn an over-limit file into a valid
+    // short receipt, and the adapter must not read the entire grown file.
+    fs.writeFileSync(file, Buffer.from([42]));
+    let grown = false;
+    consumed = 0;
+    const grow = t.mock.method(fs, "readSync", (...args) => {
+      if (!grown) {
+        grown = true;
+        fs.truncateSync(file, limit + 65536);
+      }
+      const count = read(...args);
+      consumed += count;
+      return count;
+    });
+    try {
+      const bytes = await access.source.read(key);
+      assert.equal(bytes.byteLength, limit + 1);
+      assert.equal(consumed, limit + 1);
+      assert.equal(bytes[0], 42);
+      assert.equal(bytes.at(-1), 0);
+    } finally {
+      grow.mock.restore();
+    }
+  });
+});

@@ -5,7 +5,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import type { SnapshotLoadOptions, SnapshotSource } from "./publicDataLoader.ts";
+import { MAX_OBJECT_BYTES, type SnapshotLoadOptions, type SnapshotSource } from "./publicDataLoader.ts";
 
 export type SnapshotAccess = Readonly<{ source: SnapshotSource; options: SnapshotLoadOptions }>;
 
@@ -14,6 +14,33 @@ function isInsideSnapshotRoot(root: string, file: string): boolean {
   const relative = path.relative(root, file);
   return Boolean(relative) && relative !== ".." &&
     !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+// Read no more than the shared object limit plus one actual byte. That
+// extra byte is an oversize receipt, not a truncated admissible snapshot.
+// A stat size is only an allocation hint: the file may grow or shrink.
+function readBoundedSnapshotFile(file: string): Uint8Array | null {
+  const fd = fs.openSync(file, "r");
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return null;
+    const limit = MAX_OBJECT_BYTES + 1;
+    let bytes = new Uint8Array(Math.min(limit, Math.max(1, stat.size + 1)));
+    let used = 0;
+    while (used < limit) {
+      if (used === bytes.byteLength) {
+        const larger = new Uint8Array(Math.min(limit, bytes.byteLength * 2));
+        larger.set(bytes);
+        bytes = larger;
+      }
+      const count = fs.readSync(fd, bytes, used, bytes.byteLength - used, used);
+      if (count === 0) break;
+      used += count;
+    }
+    return bytes.subarray(0, used);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export function snapshotAccessFromEnv(env: Record<string, string | undefined> = process.env): SnapshotAccess | null {
@@ -42,7 +69,7 @@ export function snapshotAccessFromEnv(env: Record<string, string | undefined> = 
         if (!isInsideSnapshotRoot(realRoot, actualFile) || !fs.statSync(actualFile).isFile()) {
           return null;
         }
-        return new Uint8Array(fs.readFileSync(actualFile));
+        return readBoundedSnapshotFile(actualFile);
       },
     },
     options: { manifest: JSON.parse(fs.readFileSync(manifestFile, "utf-8")), generation },
