@@ -64,6 +64,12 @@ const dryRunAuditHost: AuditRestoreHost = {
 // Uncaught failures would reach Hono's default onError logger with an arbitrary
 // Error/cause. Fail closed and never serialize or log the stream exception.
 // A valid but malformed JSON body already returns the same input error.
+// Inspect actual typed-array slots rather than spoofable prototype/own fields.
+// Native Uint8Array, Buffer and cross-realm byte views retain their byte length.
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const byteChunkTag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
+const byteChunkLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength")!.get!;
+
 async function readAuditJsonBody(request: Request): Promise<AdminJsonBody> {
   try {
     const declared = request.headers.get("content-length");
@@ -93,12 +99,12 @@ async function readAuditJsonBody(request: Request): Promise<AdminJsonBody> {
         // Fetch body chunks must be bytes, not arbitrary array-like objects.
         // Uint8Array#set would otherwise coerce a malformed adapter receipt
         // into valid JSON (or silently skip a fake zero-length chunk).
-        if (!(value instanceof Uint8Array)) return { kind: "invalid" };
-        if (value.byteLength > MAX_ADMIN_JSON_BODY_BYTES - total) {
+        if (byteChunkTag.call(value) !== "Uint8Array") return { kind: "invalid" };
+        const chunkLength: number = byteChunkLength.call(value);
+        if (chunkLength > MAX_ADMIN_JSON_BODY_BYTES - total) {
           return { kind: "too_large" };
         }
-        if (value.byteLength === 0) continue;
-        const required = total + value.byteLength;
+        const required = total + chunkLength;
         if (required > bytes.byteLength) {
           const capacity = Math.min(MAX_ADMIN_JSON_BODY_BYTES,
             Math.max(1024, bytes.byteLength * 2, required));

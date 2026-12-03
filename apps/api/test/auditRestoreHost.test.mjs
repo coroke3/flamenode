@@ -1366,3 +1366,69 @@ test("U01 CAS stream-capable objects without size cannot bypass bounded raw read
     }
   }
 });
+
+test("U01 CAS raw reads use native byte slots, not prototype or own length receipts", async () => {
+  const manifest = { schema_version: 1, revision: 7, generated_at: 1, entities: [] };
+  const encoded = Buffer.from(JSON.stringify(manifest));
+  const forged = bytes => Object.setPrototypeOf(
+    Object.assign(Array.from(bytes), { byteLength: bytes.length }), Uint8Array.prototype,
+  );
+  const fixtures = [
+    ["forged", () => [forged(encoded)], "public_visibility_manifest_malformed"],
+    ["forged-empty", () => [encoded, forged([])], "public_visibility_manifest_malformed"],
+    ["clamped", () => [new Uint8ClampedArray(encoded)], "public_visibility_manifest_malformed"],
+    ["shadowed-oversize", () => [Object.defineProperty(
+      new Uint8Array(PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES + 1), "byteLength", { value: 0 },
+    )], "public_visibility_manifest_too_large"],
+    ["shadowed-length", () => [Object.defineProperty(Buffer.from(encoded),
+      "byteLength", { value: 1 })], null],
+    ["throwing-length", () => [Object.defineProperty(Buffer.from(encoded),
+      "byteLength", { get() { throw Error("unexpected byteLength"); } })], null],
+    ["throwing-tag", () => [Object.defineProperty(Buffer.from(encoded),
+      Symbol.toStringTag, { get() { throw Error("unexpected tag"); } })], null],
+  ];
+  for (const [label, chunks, failure] of fixtures) {
+    for (const size of [undefined, encoded.length]) {
+      for (const mode of ["direct", "create", "update"]) {
+        let gets = 0, puts = 0, mutations = 0, cancels = 0;
+        const streams = [];
+        const current = host({ BUCKET: {
+          get: async () => {
+            gets++;
+            const values = chunks();
+            let i = 0;
+            const body = new ReadableStream({
+              pull(c) { if (i < values.length) c.enqueue(values[i++]); else c.close(); },
+              cancel() { cancels++; },
+            }, { highWaterMark: 0 });
+            streams.push(body);
+            return { etag: "existing", size, body,
+              text: async () => { throw Error("unexpected text"); },
+              arrayBuffer: async () => { throw Error("unexpected arrayBuffer"); } };
+          },
+          put: async (_key, value, opts) => {
+            puts++;
+            if (puts === 1 || failure) return null;
+            assert.equal(opts.onlyIf.etagMatches, "existing");
+            assert.deepEqual(JSON.parse(value), manifest);
+            return { etag: "new" };
+          },
+        } });
+        const run = () => mode === "direct" ? current.manifest.read() : current.manifest.write(manifest, {
+          ifMatchEtag: mode === "create" ? null : "stale",
+          mutateOnConflict: latest => { mutations++; assert.deepEqual(latest, manifest); return latest; },
+        });
+        if (failure) await assert.rejects(run, { message: failure }, label);
+        else {
+          const result = await run();
+          if (mode === "direct") assert.deepEqual(result, { manifest, etag: "existing" });
+        }
+        assert.equal(gets, mode === "direct" || !failure ? 1 : 3);
+        assert.equal(puts, mode === "direct" ? 0 : failure ? 3 : 2);
+        assert.equal(mutations, mode === "direct" || failure ? 0 : 1);
+        assert.equal(cancels, failure ? gets : 0);
+        assert.ok(streams.every(body => !body.locked));
+      }
+    }
+  }
+});

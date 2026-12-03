@@ -91,6 +91,12 @@ function releaseFailedAuditManifestRead(object: R2ObjectBody): void {
 // Native R2 size is a raw-byte count, not a re-encoded text count.
 // Allocate at most the admitted size; read chunks before UTF-8 decoding.
 // The caller owns the reader until this helper releases it.
+// Inspect actual typed-array slots rather than spoofable prototype/own fields.
+// Native Uint8Array, Buffer and cross-realm byte views retain their byte length.
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const byteChunkTag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
+const byteChunkLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength")!.get!;
+
 async function readAuditManifestRawText(reader: ReadableStreamDefaultReader<Uint8Array>, size: number | undefined): Promise<string> {
   try {
     // With no metadata, grow only as admitted chunks arrive, never beyond the raw cap.
@@ -99,16 +105,17 @@ async function readAuditManifestRawText(reader: ReadableStreamDefaultReader<Uint
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (!(value instanceof Uint8Array)) {
+      if (byteChunkTag.call(value) !== "Uint8Array") {
         throw new Error("public_visibility_manifest_malformed");
       }
-      if (value.byteLength > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES - received) {
+      const chunkLength: number = byteChunkLength.call(value);
+      if (chunkLength > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES - received) {
         throw new Error("public_visibility_manifest_too_large");
       }
-      if (size !== undefined && value.byteLength > size - received) {
+      if (size !== undefined && chunkLength > size - received) {
         throw new Error("public_visibility_manifest_malformed");
       }
-      const next = received + value.byteLength;
+      const next = received + chunkLength;
       if (next > bytes.byteLength) {
         const grown = new Uint8Array(Math.min(PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES,
           Math.max(next, 4096, bytes.byteLength * 2)));

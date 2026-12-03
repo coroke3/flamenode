@@ -335,17 +335,22 @@ test("T00 audit POST declared and streamed oversize return before cancellation a
       "/api/admin/audit/dry-run",
       "/api/admin/audit/restore",
     ]) {
-      for (const [declaredOversize, cleanup] of [false, true].flatMap(declared =>
-        ["pending", "reject", "throw", "resolve"].map(cleanup => [declared, cleanup]))) {
+      for (const [mode, cleanup] of ["stream", "declared", "shadowed-length"].flatMap(mode =>
+        ["pending", "reject", "throw", "resolve"].map(cleanup => [mode, cleanup]))) {
+        const declaredOversize = mode === "declared";
         let cancelCount = 0;
         let pulls = 0;
         let settle;
         const pending = new Promise(resolve => { settle = resolve; });
         const stream = new ReadableStream({
           start(controller) {
-            if (!declaredOversize) {
+            if (mode === "stream") {
               controller.enqueue(new Uint8Array(65536));
               controller.enqueue(new Uint8Array(1));
+            } else if (mode === "shadowed-length") {
+              const oversized = new Uint8Array(65537);
+              Object.defineProperty(oversized, "byteLength", { value: 0 });
+              controller.enqueue(oversized);
             }
           },
           pull() { pulls++; },
@@ -374,7 +379,7 @@ test("T00 audit POST declared and streamed oversize return before cancellation a
               timer = setTimeout(() => reject(new Error("oversize response awaited cleanup")), 1000);
             }),
           ]);
-          assert.equal(result.status, 413, `${path}/${declaredOversize}/${cleanup}`);
+          assert.equal(result.status, 413, `${path}/${mode}/${cleanup}`);
           assert.equal(result.headers.get("Cache-Control"), "private, no-store");
           assert.deepEqual(await result.json(), { ok: false, message: "リクエストが大きすぎます。" });
           assert.equal(cancelCount, 1);
@@ -408,9 +413,17 @@ test("T00 audit POST rejects non-byte stream chunks before schema or D1 mutation
       ["/api/admin/audit/restore", body()],
     ]) {
       const encoded = new TextEncoder().encode(JSON.stringify(payload));
+      const forged = bytes => Object.setPrototypeOf(
+        Object.assign(Array.from(bytes), { byteLength: bytes.length }),
+        Uint8Array.prototype,
+      );
       for (const chunks of [
         [Object.assign(Array.from(encoded), { byteLength: encoded.byteLength })],
         [{ byteLength: 0, length: 0 }, encoded],
+        [new Uint8ClampedArray(encoded)],
+        [forged(encoded)],
+        [forged([]), encoded],
+        [encoded, forged([])],
       ]) {
         let index = 0;
         let cancels = 0;
