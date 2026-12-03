@@ -118,10 +118,10 @@ export function buildKvUsageReport({ date, operationsRows, storageRows }) {
         actionType: typeof action === "string" ? action : null,
       });
     }
-    const requests = finiteNonNegative(row?.sum?.requests);
+    const requests = safeNonNegativeInteger(row?.sum?.requests);
     if (requests === null) return baseReport(date, "malformed_operation_count");
     totals[action] += requests;
-    if (!Number.isFinite(totals[action])) return baseReport(date, "operation_count_overflow");
+    if (!Number.isSafeInteger(totals[action])) return baseReport(date, "operation_count_overflow");
     seenActions.add(action);
   }
   const missingActions = ACTION_TYPES.filter((action) => !seenActions.has(action));

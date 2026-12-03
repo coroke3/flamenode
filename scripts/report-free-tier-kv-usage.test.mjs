@@ -73,6 +73,33 @@ test("malformed operation values and malformed account payloads fail closed", as
   assert.equal(malformedRow.status, "NOT_VERIFIED");
   assert.equal(malformedRow.reason, "malformed_operation_count");
 
+  const fractionalRow = buildKvUsageReport({
+    date: DATE,
+    operationsRows: operations({ read: "1.5" }),
+    storageRows: storage(),
+  });
+  assert.equal(fractionalRow.status, "NOT_VERIFIED");
+  assert.equal(fractionalRow.reason, "malformed_operation_count");
+
+  const unsafeCount = buildKvUsageReport({
+    date: DATE,
+    operationsRows: operations({ read: "9007199254740992" }),
+    storageRows: storage(),
+  });
+  assert.equal(unsafeCount.status, "NOT_VERIFIED");
+  assert.equal(unsafeCount.reason, "malformed_operation_count");
+
+  const aggregateOverflow = buildKvUsageReport({
+    date: DATE,
+    operationsRows: [
+      ...operations({ read: Number.MAX_SAFE_INTEGER }),
+      { dimensions: { actionType: "read" }, sum: { requests: 1 } },
+    ],
+    storageRows: storage(),
+  });
+  assert.equal(aggregateOverflow.status, "NOT_VERIFIED");
+  assert.equal(aggregateOverflow.reason, "operation_count_overflow");
+
   const malformedPayload = await fetchKvAnalytics({
     accountId: "account-id",
     apiToken: "token",
