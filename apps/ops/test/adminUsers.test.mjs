@@ -15,6 +15,25 @@ import { AdminUserEdit, AdminUserEditContent, canConfirmUserBan, acquireAdminUse
 import { createAdminUserEditMutations, encodeAdminWriteId, encodeAdminXIconId } from "../.test-dist/apps/ops/src/api/adminUserEdits.js";
 import { GlobalEditableFieldsPanel, permissionsPayload, fieldsSetFromCsv, isValidPermissionSaveResponse, acquirePermissionSaveLock, createEditableFieldsMutations } from "../.test-dist/apps/ops/src/routes/admin/GlobalEditableFieldsPanel.js";
 
+// TableScroll uses the browser ResizeObserver API. JSDOM does not provide it;
+// keep the test-only observer inert while preserving the component's initial
+// measurement and scroll-event behavior. Restore the original global after
+// this file's tests so the shim cannot leak into another test environment.
+const originalResizeObserver = globalThis.ResizeObserver;
+if (typeof originalResizeObserver !== "function") {
+  globalThis.ResizeObserver = class TestResizeObserver {
+    constructor(callback) { this.callback = callback; }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
+test.after(() => {
+  if (originalResizeObserver === undefined) delete globalThis.ResizeObserver;
+  else globalThis.ResizeObserver = originalResizeObserver;
+});
+
+
 // Admin detail/edit now use shared SPA resource tabs, so render with a real router.
 const adminPageElement = (Component, props) => React.createElement(MemoryRouter, {
   initialEntries: ["/admin/users/u1"],
