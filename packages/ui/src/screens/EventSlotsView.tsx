@@ -163,7 +163,8 @@ function SlotStatusBoard({
   const groupIndex = selected ? groupSlots.findIndex((slot) => slot.id === selected.id) : -1;
   // Match CURRENT SlotStatusBoard: show identity when a display name is present
   // or the slot is owned by this viewer; an X ID alone does not reveal the row.
-  const canShowIdentity = Boolean(selected?.displayName?.trim()) || selected?.ownedByViewer === true;
+  const selectedOwner = selected?.displayName?.trim() || null;
+  const canShowIdentity = Boolean(selectedOwner) || selected?.ownedByViewer === true;
   const ratio = stats && stats.total > 0 ? stats.ratio : null;
   const eyebrow = manuallySelected ? "選択中の枠" : selected?.status === "open" ? "次の空き枠" : "枠の詳細";
   return (
@@ -178,15 +179,16 @@ function SlotStatusBoard({
       <dl className="ev-slots-board-slot-details">
         <div><dt>状態</dt><dd>{selected ? statusLabel(selected.status) : "–"}</dd></div>
         <div><dt>枠</dt><dd>{selected?.time ?? "–"}</dd></div>
-        {canShowIdentity && selected?.displayName ? (
-          <div><dt>表示名</dt><dd>{selected.displayName}</dd></div>
+        {canShowIdentity && selectedOwner ? (
+          <div><dt>表示名</dt><dd>{selectedOwner}</dd></div>
         ) : null}
         {canShowIdentity && selected?.reservedXId ? (
           <div>
             <dt>X ID</dt>
             <dd>
               {selected.profileXUserId
-                ? <Link href={"/user/" + encodeURIComponent(selected.profileXUserId)}>@{selected.reservedXId}</Link>
+                ? <Link href={"/user/" + encodeURIComponent(selected.profileXUserId)}
+                    target="_blank" rel="noopener noreferrer">@{selected.reservedXId}</Link>
                 : "@" + selected.reservedXId}
             </dd>
           </div>
@@ -248,6 +250,14 @@ export function EventSlotsView({ model, className }: EventSlotsViewProps): React
   const [selection, setSelection] = React.useState<{ eventId: string; slotId: string } | null>(null);
   React.useEffect(() => setInteractive(true), []);
   const boardSlots = statusBoard?.slots ?? [];
+  // CURRENT clears a manual selection when that slot disappears. Also retire
+  // it on a committed event change so A -> B -> A cannot resurrect A's pick.
+  React.useEffect(() => {
+    if (selection && (selection.eventId !== model.eventId ||
+        !boardSlots.some((slot) => slot.id === selection.slotId))) {
+      setSelection((current) => current === selection ? null : current);
+    }
+  }, [selection, model.eventId, boardSlots]);
   const selectedByUser = selection?.eventId === model.eventId
     ? boardSlots.find((slot) => slot.id === selection.slotId) ?? null
     : null;

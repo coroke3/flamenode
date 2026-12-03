@@ -2894,6 +2894,21 @@ test("U03ai private slot identity and grouping follow the CURRENT actor relation
     assert.equal(noGroup.group_key, owned ? "private-group" : null);
     assert.equal(noGroup.x_user_id, relation === "active" ? "actor" : null);
     const result = mergeSlotStatusBoardViewer(viewBoard, [raw], true, false);
+    // A null private identity does not erase independently public fields
+    // (CURRENT mergeViewerSlots uses nullish fallback for each field).
+    const nullIdentity = { ...raw, display_name: null, reserved_x_id: null, profile_x_user_id: null };
+    const fallback = mergeSlotStatusBoardViewer(viewBoard, [nullIdentity], true, false).slots[0];
+    assert.equal(fallback.displayName, "public");
+    assert.equal(fallback.reservedXId, "public-x");
+    assert.equal(fallback.profileXUserId, "public-profile");
+    const hiddenBoard = { ...viewBoard, slots: [{ ...viewBoard.slots[0],
+      displayName: null, reservedXId: null, profileXUserId: null, groupKey: null }] };
+    const hidden = mergeSlotStatusBoardViewer(hiddenBoard, [nullIdentity], true, false).slots[0];
+    assert.equal(hidden.displayName, null);
+    assert.equal(hidden.reservedXId, null);
+    assert.equal(hidden.profileXUserId, null);
+    assert.equal(mergeSlotStatusBoardViewer(viewBoard, [raw], true, true), viewBoard);
+    assert.equal(mergeSlotStatusBoardViewer(viewBoard, [raw], false, false), viewBoard);
     assert.equal(result.slots[0].groupKey, "public-group");
     assert.equal(result.slots[0].displayName, relation === "none" ? "public" : "private");
     const anonymousBoard = { ...viewBoard, slots: [{ ...viewBoard.slots[0], groupKey: null }] };

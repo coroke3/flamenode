@@ -42,8 +42,10 @@ export function mergeSlotStatusBoardViewer(
     return {
       ...slot,
       displayName: privateSlot.display_name ?? slot.displayName,
-      reservedXId: privateSlot.reserved_x_id ?? null,
-      profileXUserId: privateSlot.profile_x_user_id ?? null,
+      // CURRENT mergeViewerSlots preserves independently public identity
+      // when an admitted private field is null. Never synthesize one.
+      reservedXId: privateSlot.reserved_x_id ?? slot.reservedXId ?? null,
+      profileXUserId: privateSlot.profile_x_user_id ?? slot.profileXUserId ?? null,
       // CURRENT public_name grouping is already authoritative in the base.
       groupKey: slot.groupKey ?? (ownedByViewer ? privateSlot.group_key ?? null : null),
       ownedByViewer,

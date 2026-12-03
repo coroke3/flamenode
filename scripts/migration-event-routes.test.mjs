@@ -632,7 +632,7 @@ test("U03af SlotStatusBoard shows exact statuses and supports keyboard slot prev
     statusBoard: {
       ...model.statusBoard,
       slots: model.statusBoard.slots.map((slot) => slot.id === "s1"
-        ? { ...slot, displayName: "別X名", reservedXId: "other-x", profileXUserId: "other-profile", ownedByViewer: false }
+        ? { ...slot, displayName: "  別X名  ", reservedXId: "other-x", profileXUserId: "other-profile", ownedByViewer: false }
         : slot),
     },
   };
@@ -667,7 +667,55 @@ test("U03af SlotStatusBoard shows exact statuses and supports keyboard slot prev
     assert.match(text(container.querySelector(".ev-slots-board-eyebrow")), /選択中の枠/);
     assert.match(text(container.querySelector(".ev-slots-board-slot-details")), /確保済み/);
     assert.match(text(container.querySelector(".ev-slots-board-slot-details")), /@other-x/);
-    assert.equal(container.querySelector(".ev-slots-board-slot-details a")?.getAttribute("href"), "/user/other-profile");
+    const profile = container.querySelector(".ev-slots-board-slot-details a");
+    assert.equal(profile?.getAttribute("href"), "/user/other-profile");
+    assert.equal(profile?.getAttribute("target"), "_blank", "CURRENT opens the profile without leaving the selected slot");
+    assert.equal(profile?.getAttribute("rel"), "noopener noreferrer");
+    const name = [...container.querySelectorAll(".ev-slots-board-slot-details dd")].find(el => el.textContent.includes("別X名"));
+    assert.equal(name?.textContent, "別X名");
+
+    // CURRENT retires selection when the row disappears, even if the exact
+    // same ID subsequently reappears. No stale selection across event A-B-A.
+    const withoutSelected = {
+      ...modelWithAccountOther,
+      days: modelWithAccountOther.days.map(day => ({
+        ...day, blocks: day.blocks.filter(block => block.kind !== "slot" || block.id !== "s1"),
+      })),
+      statusBoard: {
+        ...modelWithAccountOther.statusBoard,
+        slots: modelWithAccountOther.statusBoard.slots.filter(slot => slot.id !== "s1"),
+      },
+    };
+    await act(async () => root.render(h(EventSlotsView, { model: withoutSelected })));
+    assert.equal(container.querySelector('[data-slot-preview="s2"]')?.getAttribute("aria-pressed"), "true");
+    await act(async () => root.render(h(EventSlotsView, { model: modelWithAccountOther })));
+    assert.equal(container.querySelector('[data-slot-preview="s1"]')?.getAttribute("aria-pressed"), "false");
+    await act(async () => {
+      container.querySelector('[data-slot-preview="s1"]').dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    assert.equal(container.querySelector('[data-slot-preview="s1"]')?.getAttribute("aria-pressed"), "true");
+    await act(async () => root.render(h(EventSlotsView, { model: { ...modelWithAccountOther, eventId: "other-event" } })));
+    assert.equal(container.querySelector('[data-slot-preview="s2"]')?.getAttribute("aria-pressed"), "true");
+    await act(async () => root.render(h(EventSlotsView, { model: modelWithAccountOther })));
+    assert.equal(container.querySelector('[data-slot-preview="s1"]')?.getAttribute("aria-pressed"), "false");
+    const withoutName = {
+      ...modelWithAccountOther,
+      statusBoard: {
+        ...modelWithAccountOther.statusBoard,
+        slots: modelWithAccountOther.statusBoard.slots.map(slot => slot.id === "s1"
+          ? { ...slot, displayName: "   ", ownedByViewer: true } : slot),
+      },
+    };
+    await act(async () => root.render(h(EventSlotsView, { model: withoutName })));
+    await act(async () => {
+      container.querySelector('[data-slot-preview="s1"]').dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    const details = container.querySelector(".ev-slots-board-slot-details");
+    assert.ok(![...details.querySelectorAll("dt")].some(el => el.textContent === "表示名"),
+      "a blank owner name never creates an empty name row");
+    assert.match(text(details), /@other-x/, "a valid owned slot still shows its X identity");
   } finally {
     await act(async () => root.unmount());
     container.remove();
@@ -879,7 +927,7 @@ test("Island /event/[id]: live slots fill the counts; a failed read keeps the st
   await act(async () => r.unmount());
 });
 
-test("Island /event/[id]/slots: pending -> live names; failure notice; never a button", { skip: skipUi }, async () => {
+test("Island /event/[id]/slots: pending -> live names; failure notice; read-only recovery", { skip: skipUi }, async () => {
   const detail = detailOf("autumn-collab-2026");
   const props = { detail, builtAt: NOW };
   globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ event_id: "autumn-collab-2026", truncated: false, slots: [{ id: "s1", status: "reserved", display_name: "おたこ" }, { id: "s2", status: "available" }, { id: "s3", status: "available" }, { id: "s4", status: "available" }] }) });
@@ -898,7 +946,8 @@ test("Island /event/[id]/slots: pending -> live names; failure notice; never a b
   assert.equal(c.querySelectorAll(".sl.taken").length, 1);
   assert.ok(text(c).includes("おたこ") && text(c).includes("1 / 4"));
   assert.ok(text(c).includes("25% 埋まり"));
-  assert.equal(c.querySelectorAll("button").length, 0);
+  assert.deepEqual([...c.querySelectorAll("button")].map(el => el.textContent), ["ログイン状態を再取得"],
+    "the fixture lacks RH-014 flags, so only read-only recovery is available");
   await act(async () => r.unmount());
 
   globalThis.fetch = async () => ({ ok: false });
@@ -993,7 +1042,8 @@ test("MIG-0514 U03a RH-014 outage preserves public grid and denies actions", { s
   assert.equal(c.querySelectorAll(".sl.mine").length, 0,
     "RH-014 outage must not retain ownership or authenticated badge");
   assert.ok(!text(c).includes("自分の枠"));
-  assert.equal(c.querySelectorAll("button").length, 0);
+  assert.deepEqual([...c.querySelectorAll("button")].map(el => el.textContent), ["ログイン状態を再取得"]);
+  assert.equal(c.querySelector("form"), null, "no reservation write form");
   await act(async () => root.unmount());
 });
 
@@ -1202,8 +1252,9 @@ test("MIG-0514 U03b: RH-020 refresh outage shows a stale-data notice without dro
     assert.equal(container.querySelectorAll(".sl.open").length, 4);
     assert.ok(!text(container).includes(notice), "successful refresh clears the warning");
     assert.equal(container.querySelectorAll(".sl.mine").length, 0);
-    assert.equal(container.querySelectorAll("button").length, 0,
-      "this read-only U03b unit must not add reservation controls");
+    assert.deepEqual([...container.querySelectorAll("button")].map(el => el.textContent), ["ログイン状態を再取得"],
+      "RH-014 503 permits only the read-only recovery control");
+    assert.equal(container.querySelector("form"), null);
   } finally {
     if (root) await act(async () => root.unmount());
     globalThis.fetch = originalFetch;
@@ -1462,8 +1513,9 @@ test("MIG-0514 U03b: out-of-order RH-020 refresh cannot roll back newer public s
     assert.ok(text(container).includes("最新の確保"));
     assert.equal(container.querySelectorAll(".sl.mine").length, 0,
       "private ownership is never inferred from public polling");
-    assert.equal(container.querySelectorAll("button").length, 0,
-      "U03b read-only route must never mount reservation controls");
+    assert.deepEqual([...container.querySelectorAll("button")].map(el => el.textContent), ["ログイン状態を再取得"],
+      "RH-014 503 permits only the read-only recovery control");
+    assert.equal(container.querySelector("form"), null);
   } finally {
     if (root) await act(async () => root.unmount());
     globalThis.fetch = formerFetch;
