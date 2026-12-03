@@ -30,9 +30,9 @@ test("MIG-0724 U04: all status operations use only event-scoped JSON POST and or
     assert.equal(item.init.headers["content-type"], "application/json");
   }
   assert.deepEqual(seen.map(x => x.data), [
-    { status: "public", reason: "", and_next: "0" },
-    { status: "public", reason: "", and_next: "1" },
-    { status: "private", reason: "保留", and_next: "0" },
+    { event_id: "event/1", video_id: "vid/1", status: "public", reason: "", and_next: "0" },
+    { event_id: "event/1", video_id: "vid/1", status: "public", reason: "", and_next: "1" },
+    { event_id: "event/1", video_id: "vid/1", status: "private", reason: "保留", and_next: "0" },
   ]);
 });
 test("MIG-0724 U04: disallow other event, missing ID, unknown status without a fetch", async () => {
@@ -144,5 +144,70 @@ test("MIG-0724 U04: reject dot/invalid resource IDs and redirect mutation receip
       assert.equal((await api[mode](form({ event_id: eventId, video_id: videoId, status: "public" }))).ok, true);
       assert.equal(requests, 1);
     }
+  }
+});
+
+
+test("MIG-0724 U04: exact body identity matches the requested path before dispatch", async () => {
+  for (const operation of ["approve","approveAndNext","setStatus"]) {
+    for (const [eventId,videoId] of [
+      ["event/1","vid/1"],["日本語😀","a?b#c"],["%2e","%2e%2e"],["...","a\\b"],
+    ]) {
+      let calls=0;
+      const api=createManageVideoStatusActions(async(path,init)=>{
+        calls++;
+        const body=JSON.parse(init.body);
+        assert.equal(path,"/api/manage/events/"+encodeURIComponent(eventId)+"/videos/"+encodeURIComponent(videoId)+"/status");
+        assert.deepEqual(body,{event_id:eventId,video_id:videoId,status:operation==="setStatus"?"private":"public",
+          reason:"保留",and_next:operation==="approveAndNext"?"1":"0"});
+        return result(200,{ok:true});
+      },eventId);
+      assert.equal((await api[operation](form({event_id:eventId,video_id:videoId,status:" private ",reason:" 保留 "}))).ok,true);
+      assert.equal(calls,1);
+    }
+    for (const [eventId,videoId,formEvent] of [
+      [" event/1","v"," event/1"],["event/1 ","v","event/1 "],["event\0","v","event\0"],
+      ["event/1"," v","event/1"],["event/1","v ","event/1"],["event/1","v\0","event/1"],
+      ["event/1","v"," event/1"],["event/1",new Blob(["vid/1"]),"event/1"],
+    ]) {
+      let calls=0;
+      const api=createManageVideoStatusActions(async()=>{calls++;return result(200,{ok:true})},eventId);
+      assert.equal((await api[operation](form({event_id:formEvent,video_id:videoId,status:"private"}))).ok,false);
+      assert.equal(calls,0);
+    }
+  }
+});
+
+test("MIG-0724 U04: require final readable coherent HTTP metadata before acknowledging a write",async()=>{
+  for(const operation of ["approve","approveAndNext","setStatus"]){
+    for(const metadata of [
+      {status:0,ok:false},{status:201,ok:true},{status:202,ok:true},{status:204,ok:true},
+      {status:299,ok:true},{status:200,ok:false},{status:401,ok:true},{status:403,ok:true},
+      {status:200,ok:true,type:"opaque"},{status:200,ok:true,type:"opaqueredirect"},
+      {status:200,ok:true,type:"error"},{status:401,ok:false,type:"error"},
+      {status:200,ok:true,redirected:true},{status:401,ok:false,redirected:true},
+      {status:200.5,ok:false},{status:600,ok:false},
+    ]){
+      let calls=0,reads=0;
+      const api=createManageVideoStatusActions(async()=>{
+        calls++;return {...metadata,json:async()=>{reads++;return {ok:true,nextHref:"/manage/events/other/videos/v"}}};
+      },"event/1");
+      const out=await api[operation](form({status:"public"}));
+      assert.equal(out.ok,false);assert.equal(out.retryable,true);assert.equal(out.nextHref,undefined);
+      assert.equal(calls,1);assert.equal(reads,0);
+    }
+    for(const status of [200,400,401,403,404,409,413,501,503]){
+      let calls=0;
+      const href="/manage/events/event%2F1/videos/next";
+      const api=createManageVideoStatusActions(async()=>{
+        calls++;return result(status,{ok:true,message:"保存しました。",nextHref:href,pendingPublicReflection:true});
+      },"event/1");
+      const out=await api[operation](form({status:"public"}));
+      assert.equal(out.ok,status===200);
+      assert.equal(out.nextHref,status===200&&operation==="approveAndNext"?href:undefined);
+      assert.equal(calls,1);
+    }
+    const denied=createManageVideoStatusActions(async()=>result(200,{ok:false,nextHref:"/admin",message:"却下"}),"event/1");
+    assert.deepEqual(await denied[operation](form({status:"public"})),{ok:false,message:"却下"});
   }
 });

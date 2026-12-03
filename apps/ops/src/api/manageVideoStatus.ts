@@ -36,16 +36,25 @@ export function createManageVideoStatusActions(fetchFn: OpsFetch, eventId: strin
   const mutate = async (fd: FormData, mode: "approve" | "approveAndNext" | "status"):
     Promise<ReviewActionResult> => {
     // Never permit an action to write a different event's video.
-    const formEvent = String(fd.get("event_id") ?? "");
-    const videoId = String(fd.get("video_id") ?? "").trim();
-    if (!eventId || formEvent !== eventId || !videoId) {
+    const formEvent = fd.get("event_id");
+    const videoId = fd.get("video_id");
+    // The canonical parser trims body IDs. Reject any address that would
+    // change during that normalization instead of targeting another row.
+    if (!eventId || eventId !== eventId.trim() || eventId.includes("\0") ||
+        formEvent !== eventId || typeof videoId !== "string" || !videoId ||
+        videoId !== videoId.trim() || videoId.includes("\0")) {
       return { ok: false, message: "イベントまたは作品の指定が正しくありません。" };
     }
     const status = mode === "status" ? String(fd.get("status") ?? "").trim() : "public";
     if (!["pending", "public", "private"].includes(status)) {
       return { ok: false, message: "変更先ステータスが正しくありません。" };
     }
+    // MIG-0603's staged parser reads these IDs from the JSON body; the
+    // future path-bound host must also verify body/path equality. Keep
+    // both addresses identical without activating the unmounted endpoint.
     const payload = {
+      event_id: eventId,
+      video_id: videoId,
       status,
       reason: String(fd.get("reason") ?? "").trim(),
       and_next: mode === "approveAndNext" ? "1" : "0",
@@ -66,7 +75,11 @@ export function createManageVideoStatusActions(fetchFn: OpsFetch, eventId: strin
         body: JSON.stringify(payload),
       });
       // Never follow a redirect for a mutation, or acknowledge an already-followed response.
-      if (response.redirected || (response.status >= 300 && response.status < 400)) {
+      if (response.redirected || response.type === "opaque" ||
+          response.type === "opaqueredirect" || response.type === "error" ||
+          !Number.isInteger(response.status) ||
+          (response.status !== 200 && (response.status < 400 || response.status > 599)) ||
+          response.ok !== (response.status === 200)) {
         return { ok: false, message: "通信状態を確認し、作品の現在の状態を再取得してください。", retryable: true };
       }
       // Reject success-looking JSON on failed HTTP responses. Do not automatically retry writes.
@@ -77,8 +90,14 @@ export function createManageVideoStatusActions(fetchFn: OpsFetch, eventId: strin
       const raw: unknown = await response.json();
       const parsed = validMutationResponse(raw);
       if (!parsed) return { ok: false, message: "作品審査APIの応答が不正です。", retryable: true };
-      if (response.status >= 500 || response.status < 200 || response.status >= 300)
+      if (response.status !== 200)
         return { ok: false, message: parsed.message ?? "作品状態を再確認してください。", retryable: true };
+      // Only an explicit approve-and-next may carry a navigation receipt.
+      // For all other results retain the existing refresh-only settlement.
+      if ((!parsed.ok || mode !== "approveAndNext") && parsed.nextHref !== undefined) {
+        const { nextHref: _ignored, ...rest } = parsed;
+        return rest;
+      }
       return parsed;
     } catch {
       return { ok: false, message: "通信状態を確認し、作品の現在の状態を再取得してください。", retryable: true };
