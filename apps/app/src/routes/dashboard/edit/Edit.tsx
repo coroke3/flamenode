@@ -1,6 +1,6 @@
 import * as React from "react";
 import type { EditAccess, EditNotice, EditPageResponse } from "@flamenode/contracts";
-import { createVideoEditApi, validJoinedEditOptions, type VideoEditApi, type VideoEditResult } from "../../../api/videoEdit.js";
+import { createVideoEditApi, validEditPickerOptions, validJoinedEditOptions, type VideoEditApi, type VideoEditResult } from "../../../api/videoEdit.js";
 import type { VideoForm } from "../../../components/forms/VideoForm.js";
 import type { VideoEditPermissionViewModel } from "../../../lib/permissionUnlockHint.js";
 import type { VideoFieldPermission } from "../../../lib/videoEditPermissionView.js";
@@ -95,7 +95,8 @@ export function buildEditFormInput(snapshot: EditReadSnapshot, publicOrigin: str
       page.membersTruncated || page.collabTruncated || options.kind !== "ready" ||
       options.readScope !== page.readScope || options.truncated || options.nextOffset !== null ||
       options.customAnswersTruncated || options.attachedOptionsTruncated ||
-      !validJoinedEditOptions(page, options.eventOptions)) return null;
+      !validJoinedEditOptions(page, options.eventOptions) ||
+      !validEditPickerOptions(options, video.creator_x_user_id)) return null;
   const schedulingType = video.scheduling_type;
   if (schedulingType !== null && schedulingType !== "manual" && schedulingType !== "slotted") return null;
   try {
@@ -187,7 +188,8 @@ export async function readEditSnapshot({ api, videoId, mode, signal }: {
   if (options.kind !== "ready" || options.readScope !== page.readScope ||
       options.truncated || options.nextOffset !== null ||
       options.customAnswersTruncated || options.attachedOptionsTruncated ||
-      !validJoinedEditOptions(page, options.eventOptions)) return UNAVAILABLE;
+      !validJoinedEditOptions(page, options.eventOptions) ||
+      !validEditPickerOptions(options, page.video.creator_x_user_id)) return UNAVAILABLE;
   return { status: "ok", data: { kind: "editable", page, options } };
 }
 

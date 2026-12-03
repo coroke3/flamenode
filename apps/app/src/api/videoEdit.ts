@@ -14,13 +14,15 @@ type OptionsPage = Extract<EditFormOptionsResponse, { kind: "ready" }>;
 type TraversedFormOptions = OptionsPage & { truncated: false; nextOffset: null; customAnswersTruncated: false; attachedOptionsTruncated: false };
 type CustomAnswer = OptionsPage["customAnswers"][string];
 // Stored attachment IDs and the title rows for events that still exist.
-type AttachedEvents = Pick<Extract<EditPageResponse, { kind: "edit" }>, "eventIds" | "events">;
+type EditablePage = Extract<EditPageResponse, { kind: "edit" }>;
+type AttachedEvents = Pick<EditablePage, "eventIds" | "events">;
+type EditOptionsContext = AttachedEvents & { video?: Pick<EditablePage["video"], "creator_x_user_id"> };
 
 export type VideoEditResult<T> = ApiResult<T> | { status: "not_found" };
 
 export interface VideoEditApi {
   getPage(videoId: string, mode: PrivilegeMode, signal: AbortSignal): Promise<VideoEditResult<EditPageResponse>>;
-  getFormOptions(videoId: string, mode: PrivilegeMode, readScope: string, signal: AbortSignal, attached: AttachedEvents): Promise<VideoEditResult<TraversedFormOptions>>;
+  getFormOptions(videoId: string, mode: PrivilegeMode, readScope: string, signal: AbortSignal, attached: EditOptionsContext): Promise<VideoEditResult<TraversedFormOptions>>;
 }
 
 const UNAVAILABLE = { status: "unavailable" } as const;
@@ -149,8 +151,22 @@ export function validJoinedEditOptions(attached: AttachedEvents, events: readonl
   return inventory !== null && validAttachmentOptions(events, inventory, true);
 }
 
+// CURRENT and Hono use the edited video's creator X, not the viewer's
+// active X. The first options page is authoritative; later repeated picker
+// arrays are intentionally ignored. Keep raw software/icon strings and order.
+export function validEditPickerOptions(page: OptionsPage, creatorXId?: string | null): boolean {
+  if (page.softwareSuggestions.length > 80) return false;
+  // An attachment-only caller may not know the creator; the joined read and
+  // projection always do. Null/empty is a known absence, not an unknown ID.
+  if (creatorXId !== undefined && !creatorXId &&
+      (page.iconCandidates.length || page.channelCandidates.length)) return false;
+  return [page.iconCandidates, page.channelCandidates].every(values =>
+    values.length <= 24 && values.every(value => value.length > 0) &&
+    new Set(values).size === values.length);
+}
+
 // Keep cursor validation and accumulation together so only a complete traversal can publish options.
-async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { readScope: string }, attached: AttachedEvents): Promise<VideoEditResult<TraversedFormOptions>> {
+async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { readScope: string }, attached: EditOptionsContext): Promise<VideoEditResult<TraversedFormOptions>> {
   const inventory = attachmentInventory(attached);
   if (inventory === null) return UNAVAILABLE;
   const eventOptions = new Map<string, OptionsPage["eventOptions"][number]>();
@@ -177,6 +193,7 @@ async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { read
     // All existing attached events belong in the page-zero prefix. Compare sets:
     // the edit title projection is primary-first; the options query orders by ID.
     // Do not fabricate missing legacy event rows or accept their reappearance.
+    if (offset === 0 && !validEditPickerOptions(page, attached.video?.creator_x_user_id)) return UNAVAILABLE;
     const prefixLength = offset === 0 ? inventory.titles.size : 0;
     if (!validAttachmentOptions(page.eventOptions, inventory, offset === 0)) return UNAVAILABLE;
 

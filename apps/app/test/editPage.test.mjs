@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React, { act } from "react";
 import { dom, user } from "./helpers.mjs";
-import { createVideoEditApi, validJoinedEditOptions } from "../.test-dist/apps/app/src/api/videoEdit.js";
+import { createVideoEditApi, validEditPickerOptions, validJoinedEditOptions } from "../.test-dist/apps/app/src/api/videoEdit.js";
 import { Edit, readEditSnapshot, buildEditFormInput } from "../.test-dist/apps/app/src/routes/dashboard/edit/Edit.js";
 
 const { flushSync } = await import("react-dom");
@@ -1364,4 +1364,114 @@ test("MIG-0717 U01b: a foreign question suppresses the edit shell and a coherent
   assert.ok(container.querySelector("#video-collab-perms"));
   assert.equal(container.querySelector("form"),null);
   assert.deepEqual(calls.filter(isOptions).map(offsetOf),[0,1]);
+});
+
+test("MIG-0717 U01b: edit picker bounds use the creator, not the active viewer", () => {
+  const list = (count, prefix) => Array.from({ length: count }, (_, i) => prefix + i);
+  for (const creator of [undefined, null, "", "creator", "legacy X"]) {
+    for (const software of [[], list(80,"tool"), list(81,"tool"), ["", " raw ", "raw", "raw"]]) {
+      for (const icons of [[], list(24,"icon"), list(25,"icon"), [""], ["dup","dup"], [" a ","a"]]) {
+        for (const channels of [[], list(24,"channel"), list(25,"channel"), [""], ["dup","dup"]]) {
+          const data = options({softwareSuggestions:software,iconCandidates:icons,channelCandidates:channels});
+          const bounded = software.length<=80 && icons.length<=24 && channels.length<=24;
+          const distinct = new Set(icons).size===icons.length && new Set(channels).size===channels.length;
+          const nonempty = [...icons,...channels].every(v=>v!=="");
+          const identity = creator===undefined || !!creator || icons.length+channels.length===0;
+          assert.equal(validEditPickerOptions(data,creator),bounded&&distinct&&nonempty&&identity);
+        }
+      }
+    }
+  }
+});
+
+test("MIG-0717 U01b: first-page picker receipt fails before continuation and later repeats stay ignored", async () => {
+  const list = (count,prefix) => Array.from({length:count},(_,i)=>prefix+i).reverse();
+  const valid = {softwareSuggestions:list(80,"tool-"),iconCandidates:list(24,"icon-"),
+    channelCandidates:list(24,"https://www.youtube.com/@creator")};
+  const malformed = [
+    {softwareSuggestions:list(81,"tool-")},{iconCandidates:list(25,"icon-")},{channelCandidates:list(25,"channel-")},
+    {iconCandidates:[""]},{channelCandidates:[""]},{iconCandidates:["dup","dup"]},{channelCandidates:["dup","dup"]},
+  ];
+  for (const creator of [undefined,null,"","creator"]) {
+    const context = creator===undefined ? NO_ATTACHMENTS : {...NO_ATTACHMENTS,video:{creator_x_user_id:creator}};
+    const knownAbsent=creator===null||creator==="";
+    const cases=[[{},true],[valid,!knownAbsent],
+      [{softwareSuggestions:["", " raw ", "raw","raw"]},true],
+      ...malformed.map(patch=>[patch,false])];
+    for(const [patch,accepted] of cases) for(const paged of [false,true]){
+      const first=options({...patch,eventOptions:[eventOption("first")],truncated:paged,nextOffset:paged?1:null});
+      // These later fields are repeated, non-authoritative; do not let them
+      // overwrite the first page or make a valid first receipt unavailable.
+      const last=options({eventOptions:[eventOption("last")],softwareSuggestions:list(81,"later"),
+        iconCandidates:["duplicate","duplicate"],channelCandidates:[""]});
+      const calls=[];
+      const api=createVideoEditApi(async(path,init)=>{
+        calls.push(offsetOf(path));assert.equal(init.method,"GET");
+        return json(calls.length===1?first:last);
+      });
+      const result=await api.getFormOptions("video-1","normal",READ_SCOPE,new AbortController().signal,context);
+      assert.deepEqual(calls,accepted&&paged?[0,1]:[0]);
+      assert.equal(result.status,accepted?"ok":"unavailable");
+      if(accepted){
+        for(const key of ["softwareSuggestions","iconCandidates","channelCandidates"])assert.deepEqual(result.data[key],first[key]);
+        assert.deepEqual(result.data.eventOptions,paged?[...first.eventOptions,...last.eventOptions]:first.eventOptions);
+      }
+    }
+  }
+});
+
+test("MIG-0717 U02c: injected options and form projection cannot bypass creator picker consistency", async () => {
+  const list=(n,prefix)=>Array.from({length:n},(_,i)=>prefix+i);
+  for(const creator of [null,"","creator"]) for(const viewer of [null,"different-viewer"]){
+    const page=editPage({user:user({active_x_user_id:viewer}),
+      video:{...editPage().video,creator_x_user_id:creator}});
+    for(const [patch,ok] of [
+      [{},true],[{softwareSuggestions:list(80,"tool")},true],[{softwareSuggestions:list(81,"tool")},false],
+      [{iconCandidates:list(24,"icon"),channelCandidates:list(24,"channel")},!!creator],
+      [{iconCandidates:[""]},false],[{channelCandidates:["same","same"]},false],
+      [{iconCandidates:list(25,"icon")},false],[{channelCandidates:list(25,"channel")},false],
+    ]){
+      const complete=options(patch);
+      let reads=0;
+      const api={getPage:async()=>({status:"ok",data:page}),
+        getFormOptions:async()=>{reads++;return {status:"ok",data:complete}}};
+      const read=await readEditSnapshot({api,videoId:"video-1",mode:"normal",signal:new AbortController().signal});
+      assert.equal(reads,1);
+      assert.equal(read.status,ok?"ok":"unavailable");
+      const input=buildEditFormInput({kind:"editable",page,options:complete},"https://public.example.invalid");
+      assert.equal(input!==null,ok);
+      if(ok){
+        for(const key of ["softwareSuggestions","iconCandidates","channelCandidates"])assert.equal(input[key],complete[key]);
+        assert.equal(input.activeXId,viewer??undefined);
+        assert.equal(input.initial.creator_x_user_id,creator??undefined);
+      }
+    }
+  }
+});
+
+test("MIG-0717 U01b: malformed creator pickers suppress private shell and fresh valid read recovers",async(t)=>{
+  const requests=[];
+  const make=(creator,patch)=>createVideoEditApi(async(path)=>{
+    requests.push(path);
+    if(!isOptions(path))return json(editPage({user:user({active_x_user_id:"viewer"}),
+      video:{...editPage().video,creator_x_user_id:creator,title:"PRIVATE_EDIT_TITLE"}}));
+    return json(offsetOf(path)===0?options({...patch,eventOptions:[eventOption("a")],truncated:true,nextOffset:1}):options());
+  });
+  const {container,render}=await mountEdit(t,make(null,{iconCandidates:["legacy-icon"]}));
+  const unavailable=()=>{
+    assert.match(container.textContent,/画面の表示中に問題が発生しました/);
+    assert.doesNotMatch(container.textContent,/PRIVATE_EDIT_TITLE/);
+    assert.equal(container.querySelector("header,form,#video-collab-perms"),null);
+    assert.equal(overview(container),null);
+    assert.deepEqual(requests.filter(isOptions).map(offsetOf),[0]);
+  };
+  unavailable();
+  requests.length=0;
+  await render({api:make("creator",{channelCandidates:["dup","dup"]})});
+  unavailable();
+  requests.length=0;
+  await render({api:make("creator",{iconCandidates:["legacy-icon"],channelCandidates:["https://www.youtube.com/@creator"]})});
+  assert.equal(container.querySelector("h1").textContent,"PRIVATE_EDIT_TITLE");
+  assert.equal(container.querySelector("form"),null);
+  assert.deepEqual(requests.filter(isOptions).map(offsetOf),[0,1]);
 });
