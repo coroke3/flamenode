@@ -137,13 +137,35 @@ type LegacyImportVideoCacheInput = {
  * This pure planner neither authorizes transitions nor truncates the set.
  */
 export function planLegacyImportVideoCacheInvalidation(input: LegacyImportVideoCacheInput) {
-  const {
-    videoId, beforeYoutubeId, afterYoutubeId, beforeEventIds, afterEventIds, remainingCacheCalls,
-  } = input;
+  const invalid = () => new Error("legacy_import_video_cache_plan_invalid");
+  // Capture only own data fields. The byte admission and cache key plan must
+  // use the same values, not reread a retained DTO or invoke its toJSON hook.
+  const field = (object: unknown, key: string | number): unknown => {
+    try {
+      if (!object || typeof object !== "object") throw invalid();
+      const property = Object.getOwnPropertyDescriptor(object, key);
+      if (!property || !("value" in property)) throw invalid();
+      return property.value;
+    } catch {
+      throw invalid();
+    }
+  };
+  const videoId = field(input, "videoId");
+  const beforeYoutubeId = field(input, "beforeYoutubeId");
+  const afterYoutubeId = field(input, "afterYoutubeId");
+  const beforeEventIds = field(input, "beforeEventIds");
+  const afterEventIds = field(input, "afterEventIds");
+  const remainingCacheCalls = field(input, "remainingCacheCalls");
+  // The aggregate UTF-16 length is a lower bound on the serialized UTF-8
+  // bytes for valid scalar IDs. Refuse before scanning/serializing a large
+  // vector, even when every individual identifier fits the per-cell bound.
+  let idCodeUnits = 0;
   // Cache keys must be encodable without replacing an identifier's spelling.
   // Keep the scan compatible with the ES2022 library target.
   const validId = (id: unknown): id is string => {
     if (typeof id !== "string" || id.length === 0 || id.length > MAX_LEGACY_IMPORT_STEP_BYTES) return false;
+    idCodeUnits += id.length;
+    if (idCodeUnits > MAX_LEGACY_IMPORT_STEP_BYTES) return false;
     for (let i = 0; i < id.length; i++) {
       const unit = id.charCodeAt(i);
       if (unit >= 0xd800 && unit <= 0xdbff) {
@@ -160,11 +182,13 @@ export function planLegacyImportVideoCacheInvalidation(input: LegacyImportVideoC
   // Array.every skips holes; collect only the validated own indexed values.
   // Do not depend on an input array's iterator when building the deletion set.
   const collectEventIds = (ids: unknown): string[] | null => {
-    if (!Array.isArray(ids) || ids.length > maxEvents) return null;
+    if (!Array.isArray(ids)) return null;
+    const length = field(ids, "length");
+    if (typeof length !== "number" || !Number.isSafeInteger(length) ||
+        length < 0 || length > maxEvents) return null;
     const out: string[] = [];
-    for (let i = 0; i < ids.length; i++) {
-      if (!Object.prototype.hasOwnProperty.call(ids, i)) return null;
-      const id: unknown = ids[i];
+    for (let i = 0; i < length; i++) {
+      const id = field(ids, i);
       if (!validId(id)) return null;
       out.push(id);
     }
@@ -176,10 +200,16 @@ export function planLegacyImportVideoCacheInvalidation(input: LegacyImportVideoC
       (beforeYoutubeId !== null && !validId(beforeYoutubeId)) ||
       (afterYoutubeId !== null && !validId(afterYoutubeId)) ||
       beforeIds === null || afterIds === null ||
-      !Number.isSafeInteger(remainingCacheCalls) || remainingCacheCalls < 0 ||
-      remainingCacheCalls > LEGACY_IMPORT_CACHE_API_MAX_CALLS ||
-      new TextEncoder().encode(JSON.stringify(input)).byteLength > MAX_LEGACY_IMPORT_STEP_BYTES) {
-    throw new Error("legacy_import_video_cache_plan_invalid");
+      typeof remainingCacheCalls !== "number" || !Number.isSafeInteger(remainingCacheCalls) ||
+      remainingCacheCalls < 0 || remainingCacheCalls > LEGACY_IMPORT_CACHE_API_MAX_CALLS) {
+    throw invalid();
+  }
+  // These six canonical fields are the entire planner contract. Do not count
+  // unused metadata or trust caller-provided serialization of admitted IDs.
+  const captured = { videoId, beforeYoutubeId, afterYoutubeId,
+    beforeEventIds: beforeIds, afterEventIds: afterIds, remainingCacheCalls };
+  if (new TextEncoder().encode(JSON.stringify(captured)).byteLength > MAX_LEGACY_IMPORT_STEP_BYTES) {
+    throw invalid();
   }
   const videoIds = [...new Set([videoId, beforeYoutubeId, afterYoutubeId]
     .filter((id): id is string => id !== null))];

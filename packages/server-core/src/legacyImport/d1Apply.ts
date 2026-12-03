@@ -283,6 +283,35 @@ type ApplyInput = {
   loadWakeHost: QueueWakeHostLoader;
 };
 type ReadRow = { kind: string; payload: string | null };
+
+/** Capture the exact two-column SQL projection once, before partition,
+ * byte accounting or parsing. A missing/accessor field is not a valid
+ * NULL overflow witness. Ignore unprojected properties and adapter methods.
+ */
+function snapshotLegacyImportReadRows(receipt: unknown): ReadRow[] | null {
+  try {
+    if (!Array.isArray(receipt)) return null;
+    const length = Object.getOwnPropertyDescriptor(receipt, "length")?.value;
+    if (!Number.isSafeInteger(length) || length < 0 || length > 0xffffffff) return null;
+    const rows: ReadRow[] = [];
+    for (let index = 0; index < length; index++) {
+      const entry = Object.getOwnPropertyDescriptor(receipt, index);
+      if (!entry || !Object.hasOwn(entry, "value")) return null;
+      const row = entry.value;
+      if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+      const kind = Object.getOwnPropertyDescriptor(row, "kind");
+      const payload = Object.getOwnPropertyDescriptor(row, "payload");
+      if (!kind || !Object.hasOwn(kind, "value") || typeof kind.value !== "string" ||
+          !payload || !Object.hasOwn(payload, "value") ||
+          (payload.value !== null && typeof payload.value !== "string")) return null;
+      rows.push({ kind: kind.value, payload: payload.value });
+    }
+    return rows;
+  } catch {
+    return null;
+  }
+}
+
 type StepIdentity = {
   targetId: string;
   runDigest: string;
@@ -841,7 +870,9 @@ export async function readLegacyVideoReplacementSnapshot(
     ORDER BY kind, sort1, sort2
   `) as unknown as ReadRow[];
 
-  return parseLegacyVideoReplacementSnapshot(videoId, answerTargetIds, readRows);
+  const snapshotRows = snapshotLegacyImportReadRows(readRows);
+  if (!snapshotRows) return fixedFailure("旧形式インポートの作品置換snapshotを確認できません。");
+  return parseLegacyVideoReplacementSnapshot(videoId, answerTargetIds, snapshotRows);
 }
 
 /** U02aw: validate preloaded evidence without another D1 operation. */
@@ -1369,6 +1400,8 @@ export function partitionLegacyImportStepReadRows(
   readRows: readonly ReadRow[],
   expectsAnswerProofs: boolean,
 ) {
+  const snapshotRows = snapshotLegacyImportReadRows(readRows);
+  if (!snapshotRows) return null;
   const markerRows: ReadRow[] = [];
   const principalRows: ReadRow[] = [];
   const existingRows: ReadRow[] = [];
@@ -1386,8 +1419,7 @@ export function partitionLegacyImportStepReadRows(
     "video_replacement_proof",
     ...(expectsAnswerProofs ? ["video_replacement_answer_proof"] : []),
   ]);
-  for (const row of readRows) {
-    if (!row) return null;
+  for (const row of snapshotRows) {
     switch (row.kind) {
       case "marker": markerRows.push(row); break;
       case "principal": principalRows.push(row); break;
@@ -1406,7 +1438,7 @@ export function partitionLegacyImportStepReadRows(
     }
   }
   return {
-    markerRows, principalRows, existingRows, eventRows, videoRows, creatorRows, catalogRows,
+    snapshotRows, markerRows, principalRows, existingRows, eventRows, videoRows, creatorRows, catalogRows,
     eventStaffSnapshotRows, replacementEventRows, replacementStaffRows, replacementAuditRows, videoReplacementRows,
   };
 }
@@ -1822,7 +1854,7 @@ export async function legacyImportD1ApplyStep(
     return fixedFailure("旧形式インポートのステップ監査を確認できません。");
   }
   const {
-    markerRows, principalRows, existingRows, eventRows, videoRows, creatorRows, catalogRows,
+    snapshotRows, markerRows, principalRows, existingRows, eventRows, videoRows, creatorRows, catalogRows,
     eventStaffSnapshotRows, replacementEventRows, replacementStaffRows, replacementAuditRows, videoReplacementRows,
   } = groupedReadRows;
   const videoSupportCount = creatorRows.length + catalogRows.length;
@@ -1854,8 +1886,8 @@ export async function legacyImportD1ApplyStep(
       !allowExistingVideoReplacement || !videoSupportInputValid
     )) ||
     (stage === "videos" && plannedVideo && markerRows.length === 0 &&
-      (readRows.some((row) => typeof row.payload !== "string") ||
-       new TextEncoder().encode(JSON.stringify(readRows)).byteLength > MAX_LEGACY_IMPORT_STEP_BYTES)) ||
+      (snapshotRows.some((row) => typeof row.payload !== "string") ||
+       new TextEncoder().encode(JSON.stringify(snapshotRows)).byteLength > MAX_LEGACY_IMPORT_STEP_BYTES)) ||
     (videoRows.length > 0 && (stage !== "videos" || !plannedVideo || markerRows.length > 0 || videoRows[0].payload !== plannedVideo.id)) ||
     eventStaffSnapshotRows.length > 1 ||
     replacementEventRows.length > 1 ||

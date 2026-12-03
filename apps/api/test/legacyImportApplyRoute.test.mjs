@@ -121,8 +121,12 @@ test("MIG-0645 U02: D1 step receipt partition preserves mixed replacement order 
   const group = partitionLegacyImportStepReadRows(rows, false);
   for (let i = 0; i < fields.length; i++) {
     assert.deepEqual(group[fields[i]], rows.filter(row => row.kind === ordinaryKinds[i]));
-    for (const row of group[fields[i]]) assert.ok(rows.includes(row), "retain exact receipt objects");
+    for (const row of group[fields[i]]) {
+      assert.ok(group.snapshotRows.includes(row), "use the same captured data for every group");
+      assert.ok(!rows.includes(row), "do not retain the provider object");
+    }
   }
+  assert.deepEqual(group.snapshotRows, rows);
   assert.deepEqual(group.videoReplacementRows, rows.filter(row => replacementKinds.includes(row.kind)));
   const proof = { kind: "video_replacement_answer_proof", payload: "proof" };
   const withProof = [proof, ...rows, proof];
@@ -133,8 +137,33 @@ test("MIG-0645 U02: D1 step receipt partition preserves mixed replacement order 
     assert.equal(partitionLegacyImportStepReadRows([...rows, { kind, payload: "bad" }], true), null);
   }
   assert.equal(partitionLegacyImportStepReadRows([rows[0], , rows[1]], true), null);
+  let callbacks = 0;
+  const sample = { kind: "marker", payload: "valid" };
+  const inheritedIndex = new Array(1);
+  Object.setPrototypeOf(inheritedIndex, Object.assign(Object.create(Array.prototype), { 0: sample }));
+  const accessorIndex = new Array(1);
+  Object.defineProperty(accessorIndex, "0", { get() { callbacks++; return sample; } });
+  for (const receipt of [
+    null, {}, [null], [Object.create(sample)], [Object.assign(Object.create({ payload: "valid" }), { kind: "marker" })],
+    [{ kind: "marker" }], [{ kind: "marker", payload: 1 }], [{ kind: 1, payload: "valid" }],
+    inheritedIndex, accessorIndex,
+    [Object.defineProperty({ ...sample }, "kind", { get() { callbacks++; return "marker"; } })],
+    [Object.defineProperty({ ...sample }, "payload", { get() { callbacks++; return "valid"; } })],
+    [new Proxy(sample, { getOwnPropertyDescriptor() { throw Error("PRIVATE_PROVIDER"); } })],
+  ]) assert.equal(partitionLegacyImportStepReadRows(receipt, false), null);
+  const capturedInput = [Object.assign(Object.create(null), sample), { kind: "video", payload: null }];
+  capturedInput[Symbol.iterator] = function* () { callbacks++; yield { kind: "unknown", payload: null }; };
+  capturedInput[0].toJSON = () => { callbacks++; return {}; };
+  capturedInput.toJSON = () => { callbacks++; return []; };
+  const captured = partitionLegacyImportStepReadRows(capturedInput, false);
+  capturedInput[0].kind = "video";
+  capturedInput[0].payload = "changed";
+  assert.deepEqual(captured.snapshotRows, [sample, { kind: "video", payload: null }]);
+  assert.equal(JSON.stringify(captured.snapshotRows), '[{"kind":"marker","payload":"valid"},{"kind":"video","payload":null}]');
+  assert.deepEqual(captured.markerRows, [sample]);
+  assert.equal(callbacks, 0);
   const empty = partitionLegacyImportStepReadRows([], false);
-  assert.deepEqual(Object.keys(empty).sort(), [...fields, "videoReplacementRows"].sort());
+  assert.deepEqual(Object.keys(empty).sort(), [...fields, "videoReplacementRows", "snapshotRows"].sort());
   assert.ok(Object.values(empty).every(group => group.length === 0));
 });
 
@@ -3197,4 +3226,58 @@ test("MIG-0645 U02: preview claim, event/video effects and progress pin one requ
         [["event","import-event","fixture-token"],["video","import-video","fixture-video-token"]]);
     } finally {fixture.sqlite.close();}
   }
+});
+
+test("MIG-0645 U02at cache budget measures captured fields, never caller serialization or accessors", () => {
+  const base = { videoId: "video-1", beforeYoutubeId: null, afterYoutubeId: null,
+    beforeEventIds: [], afterEventIds: [], remainingCacheCalls: 50 };
+  let hooks = 0, deletes = 0;
+  const effects = createLegacyImportEventEffects(undefined, () => ({
+    async delete() { deletes++; return true; },
+  }));
+  const invalid = input => {
+    assert.throws(() => planLegacyImportVideoCacheInvalidation(input), /legacy_import_video_cache_plan_invalid/);
+    assert.throws(() => effects.prepareVideoCacheInvalidation(input), /legacy_import_video_cache_plan_invalid/);
+  };
+  const ownGetter = (object, key) => Object.defineProperty({ ...object }, key, {
+    enumerable: true, get() { hooks++; return object[key]; },
+  });
+  for (const key of Object.keys(base)) invalid(ownGetter(base, key));
+  const indexed = Object.defineProperty([], "0", {
+    enumerable: true, get() { hooks++; return "event"; },
+  });
+  invalid({ ...base, beforeEventIds: indexed });
+  const inherited = Object.create({ videoId: base.videoId });
+  for (const [key, value] of Object.entries(base)) if (key !== "videoId") inherited[key] = value;
+  invalid(inherited);
+  // These hooks could previously hide large admitted values from the byte
+  // check, or run after the event vector had already been captured.
+  const masked = values => Object.defineProperty(values, "toJSON", {
+    value() { hooks++; return []; },
+  });
+  const huge = "x".repeat(70 * 1024);
+  invalid({ ...base, beforeEventIds: masked([huge, huge]) });
+  invalid({ ...base, beforeYoutubeId: huge, afterYoutubeId: huge,
+    toJSON() { hooks++; return {}; } });
+  invalid({ ...base, beforeEventIds: masked(["😀".repeat(20_000), "😀".repeat(20_000)]) });
+  // The exact JSON UTF-8 boundary, including escaping and field overhead.
+  const cap = 128 * 1024;
+  const emptyBytes = Buffer.byteLength(JSON.stringify({ ...base, videoId: "" }));
+  for (const [unit, width] of [["x", 1], ["字", 3], ["😀", 4], ["\u0000", 6], ['"', 2]]) {
+    const available = cap - emptyBytes;
+    const id = unit.repeat(Math.floor(available / width)) + "x".repeat(available % width);
+    const exact = { ...base, videoId: id };
+    assert.equal(Buffer.byteLength(JSON.stringify(exact)), cap);
+    assert.equal(planLegacyImportVideoCacheInvalidation(exact).fitsBudget, true);
+    invalid({ ...exact, videoId: id + "x" });
+  }
+  // Irrelevant metadata is not part of the six-field contract; no serialization
+  // hook is needed even for an otherwise valid input.
+  const safe = { ...base, beforeEventIds: masked(["event"]),
+    toJSON() { hooks++; throw Error("must not run"); } };
+  assert.deepEqual(planLegacyImportVideoCacheInvalidation(safe),
+    planLegacyImportVideoCacheInvalidation({ ...base, beforeEventIds: ["event"] }));
+  assert.equal(effects.prepareVideoCacheInvalidation(safe).status, "ready");
+  assert.equal(hooks, 0);
+  assert.equal(deletes, 0);
 });
