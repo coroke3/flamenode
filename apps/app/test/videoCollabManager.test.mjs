@@ -522,3 +522,67 @@ test("MIG-0715 U03: non-401 JSON cannot forge session loss and a retired 401 can
     assert.equal(button(m.container,"変更").disabled,false);
   }finally{if(resolveOld)resolveOld(new Response(null,{status:401}));await m.unmount();globalThis.fetch=prior}
 });
+
+test("MIG-0715 U03: preview changes preserve pending and retired write lifecycles for the same authority", async () => {
+  const priorFetch = globalThis.fetch;
+  const otherPreview = { NEXT_PUBLIC_SITE_URL: "https://other.example", NODE_ENV: "production" };
+  const originalPreview = { NEXT_PUBLIC_SITE_URL: "https://canonical.example", NODE_ENV: "production" };
+  try {
+    for (const operation of ["grant", "revoke"]) {
+      for (const outcome of ["unknown", "success", "session-lost", "refresh-failed"]) {
+        const requests = [];
+        let refreshes = 0;
+        let sessionLost = 0;
+        globalThis.fetch = (url, init) => new Promise((resolve, reject) => {
+          requests.push({ url, init, resolve, reject });
+        });
+        const m = await mount({
+          onRefresh: () => {
+            refreshes++;
+            if (outcome === "refresh-failed") throw Error("refresh failed");
+          },
+          onSessionLost: () => { sessionLost++; },
+        });
+        try {
+          await press(button(m.container, operation === "grant" ? "公開メンバー @second" : "変更"));
+          await press(button(m.container, operation === "grant" ? "付与のみ" : "解除する"));
+          assert.equal(requests.length, 1);
+          for (const config of [otherPreview, undefined, originalPreview]) {
+            await m.rerender({ notificationUrlEnv: config });
+            assert.equal(m.container.querySelector('[role="alertdialog"]'), null);
+            assert.equal(button(m.container, "変更").disabled, true, "in-flight write survives preview rotation");
+            assert.equal(button(m.container, "公開メンバー @second").disabled, true);
+            await press(button(m.container, "変更"));
+            assert.equal(requests.length, 1);
+          }
+          await act(async () => {
+            if (outcome === "unknown") requests[0].reject(Error("connection reset"));
+            else if (outcome === "session-lost") requests[0].resolve(new Response(null, { status: 401 }));
+            else requests[0].resolve(new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "saved" }), { status: 200 }));
+          });
+          await flush();
+          assert.equal(refreshes, outcome === "success" || outcome === "refresh-failed" ? 1 : 0);
+          assert.equal(sessionLost, outcome === "session-lost" ? 1 : 0);
+          for (const config of [otherPreview, undefined, originalPreview]) {
+            await m.rerender({ notificationUrlEnv: config });
+            if (outcome === "session-lost") {
+              assert.match(m.container.textContent, /ログインが必要です/);
+              assert.equal(m.container.querySelector("button,input,#video-collab-perms"), null);
+            } else {
+              const blocked = outcome !== "success";
+              assert.equal(button(m.container, "変更").disabled, blocked);
+              assert.equal(button(m.container, "公開メンバー @second").disabled, blocked);
+              if (outcome === "unknown") assert.match(m.container.textContent, /処理結果を確認できませんでした/);
+              if (outcome === "refresh-failed") assert.match(m.container.textContent, /一覧を更新できなかったため/);
+              if (blocked) await press(button(m.container, "変更"));
+            }
+            assert.equal(requests.length, 1, "preview change must never replay a mutation");
+          }
+        } finally {
+          if (requests.length) requests[0].resolve(new Response(null, { status: 401 }));
+          await m.unmount();
+        }
+      }
+    }
+  } finally { globalThis.fetch = priorFetch; }
+});

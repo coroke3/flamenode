@@ -243,13 +243,14 @@ export function VideoCollabPermsManager(props: Props): React.ReactElement {
       // Do not display a guessed link or expose the bad config in the UI.
     }
   }
-  // A committed identity or preview URL change retires existing confirmations.
-  // Equivalent normalized origins and ordinary title refetches keep the key.
+  // Only a different resource or authority retires the write lifecycle.
+  // Preview configuration is presentation state, not a new permission read.
   return (
     <VideoCollabPermsManagerForOwner
-      key={JSON.stringify([props.videoId, props.editPrivilegeMode ?? "normal", props.authorityKey, preview?.url ?? null])}
+      key={JSON.stringify([props.videoId, props.editPrivilegeMode ?? "normal", props.authorityKey])}
       {...props}
       notificationPreview={preview?.content ?? null}
+      notificationPreviewUrl={preview?.url ?? null}
     />
   );
 }
@@ -280,7 +281,8 @@ function VideoCollabPermsManagerForOwner({
   onRefresh,
   onSessionLost,
   notificationPreview,
-}: Props & { notificationPreview: string | null }): React.ReactElement {
+  notificationPreviewUrl,
+}: Props & { notificationPreview: string | null; notificationPreviewUrl: string | null }): React.ReactElement {
   const activeRef = React.useRef(false);
   const refreshRef = React.useRef(onRefresh);
   const sessionLostCallbackRef = React.useRef(onSessionLost);
@@ -300,6 +302,15 @@ function VideoCollabPermsManagerForOwner({
   const [error, setError] = React.useState<string | null>(null);
   const [grantDialog, setGrantDialog] = React.useState<GrantDialogState | null>(null);
   const [revokeDialog, setRevokeDialog] = React.useState<RevokeDialogState | null>(null);
+  // Retire old confirmations before the changed preview can reach the DOM,
+  // without resetting the in-flight, unknown-result or session-loss fence.
+  // A title-only change with the same canonical URL preserves the dialog.
+  const [dialogPreviewUrl, setDialogPreviewUrl] = React.useState(notificationPreviewUrl);
+  if (dialogPreviewUrl !== notificationPreviewUrl) {
+    setDialogPreviewUrl(notificationPreviewUrl);
+    setGrantDialog(null);
+    setRevokeDialog(null);
+  }
 
   const editors = subjects.filter((s) => s.can_edit === 1);
   const publicEditors = editors.filter((s) => s.is_public_member === 1);
@@ -555,6 +566,7 @@ function VideoCollabPermsManagerForOwner({
       ) : null}
 
       <AddHiddenEditorForm
+        key={notificationPreviewUrl ?? ""}
         pending={pending || reloadRequired}
         onAdd={(draft) => openGrantDialog(draft, draft.display_name)}
       />
