@@ -148,7 +148,11 @@ function auditManifestTextFits(text: string): boolean {
   let bytes = text.length;
   if (bytes > max) return false;
   if (bytes * 3 <= max) return true;
-  for (let i = 0; i < text.length; i++) {
+  // Every UTF-16 code unit in the ASCII prefix already costs one byte.
+  // Native search avoids a JS loop over long ASCII-only JSON prefixes.
+  const firstNonAscii = text.search(/[^\x00-\x7f]/);
+  if (firstNonAscii < 0) return true;
+  for (let i = firstNonAscii; i < text.length; i++) {
     const code = text.charCodeAt(i);
     if (code < 0x80) continue;
     if (code < 0x800) {

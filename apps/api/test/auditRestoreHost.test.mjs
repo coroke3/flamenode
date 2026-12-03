@@ -815,6 +815,40 @@ test("U01 CAS text-only known/unknown metadata cannot bypass the decoded UTF-8 m
   }
 });
 
+test("U01 CAS manifest byte cap preserves a long ASCII prefix followed by a Unicode boundary", async () => {
+  const manifest = { schema_version: 1, revision: 2, generated_at: 1, entities: [] };
+  const prefix = JSON.stringify(manifest).slice(0, -1) + ',"padding":"';
+  const suffix = '"}';
+  const max = PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES;
+  // Include both sides of the UTF-8 width transitions, a valid surrogate
+  // pair and lone surrogates (encoded with replacement). Most of the JSON
+  // is ASCII, so the first non-ASCII code unit appears near the very end.
+  for (const unit of ["\u007f", "\u0080", "\u07ff", "\u0800", "\ud83d\ude00", "\ud800", "\udc00"]) {
+    for (const delta of [-1, 0, 1]) {
+      const bytes = max + delta;
+      const text = prefix + "a".repeat(bytes - Buffer.byteLength(prefix + unit + suffix)) + unit + suffix;
+      assert.equal(Buffer.byteLength(text), bytes);
+      for (const size of [undefined, 1]) {
+        let gets = 0, cancels = 0;
+        const current = host({ BUCKET: { get: async () => {
+          gets++;
+          return { etag: "existing", size, text: async () => text,
+            body: { cancel: async () => { cancels++; } } };
+        } } });
+        if (delta <= 0) {
+          assert.deepEqual(await current.manifest.read(), { manifest, etag: "existing" });
+          assert.equal(cancels, 0);
+        } else {
+          await assert.rejects(() => current.manifest.read(),
+            { message: "public_visibility_manifest_too_large" });
+          assert.equal(cancels, 1);
+        }
+        assert.equal(gets, 1);
+      }
+    }
+  }
+});
+
 test("U01 CAS failed manifest text reads release the body without changing the original failure", async () => {
   const manifest = { schema_version: 1, revision: 2, generated_at: 1, entities: [] };
   const encoded = JSON.stringify(manifest);
