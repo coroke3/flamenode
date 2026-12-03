@@ -19,14 +19,15 @@ const table = (name, mode = "editable") =>
 const catalog = {
   tables: [table("videos"), table("events", "readonly")],
   groups: { "コンテンツ": [table("videos"), table("events", "readonly")] },
-  pageSize: 50,
+  // One-row pages make the limit+1 hasMore fixtures valid producer receipts.
+  pageSize: 1,
   discoveredAt: "2026-10-30T00:00:00.000Z",
 };
 function page(name, current, hasMore = false) {
   return {
     def: table(name), columns: [{ name: "title", type: "TEXT", notNull: false, pk: 0, editable: true }],
     primaryKeys: ["id"], rows: [{ title: current === 1 ? "<unsafe>" : "page two" }],
-    hasMore, page: current, limit: 50,
+    hasMore, page: current, limit: 1,
   };
 }
 const json = (status, data) =>
@@ -1549,4 +1550,57 @@ test("MIG-0737 U01 raw403: obsolete metadata completion cannot reset a newer rea
     observed.restore();
     deadline.restore();
   }
+});
+
+
+test("MIG-0737 RH-003: byte-truncated empty page is not an empty table; next page is explicitly a different window",async()=>{
+  const calls=[];
+  const fetchFn=async(path,init)=>{
+    calls.push({path,method:init.method});
+    if(path.includes("/tables"))return json(200,catalog);
+    const current=Number(new URL("https://flamenode.test"+path).searchParams.get("page"));
+    return json(200,current===1?{...page("videos",1,true),rows:[],truncated:true}:
+      current===2?page("videos",2,true):{...page("videos",3),rows:[]});
+  };
+  const ui=await mount(fetchFn,"videos");
+  try{
+    assert.match(ui.host.textContent,/表示上限により、このページの行を表示できません/);
+    assert.match(ui.host.textContent,/次のページに進んでも、このページで省略された行は取得できません/);
+    assert.doesNotMatch(ui.host.textContent,/データがありません/);
+    assert.equal(ui.host.querySelectorAll("tbody tr").length,0);
+    const next=()=>exportButton(ui.host,"次へ");
+    assert.equal(next().disabled,false);
+    await React.act(async()=>next().click());await flush();
+    assert.match(ui.host.textContent,/page two/);
+    assert.doesNotMatch(ui.host.textContent,/表示上限|データがありません/);
+    await React.act(async()=>next().click());await flush();
+    assert.match(ui.host.textContent,/データがありません/);
+    assert.doesNotMatch(ui.host.textContent,/表示上限/);
+    assert.equal(next().disabled,true);
+    assert.deepEqual(calls,[
+      {path:"/api/admin/spreadsheet/tables",method:"GET"},
+      ...[1,2,3].map(page=>({path:"/api/admin/spreadsheet/data?table=videos&page="+page,method:"GET"})),
+    ]);
+  }finally{await ui.cleanup()}
+});
+
+test("MIG-0737 RH-003: contradictory byte window cannot show grid until explicit read retry",async()=>{
+  const calls=[];
+  let reads=0;
+  const ui=await mount(async(path,init)=>{
+    calls.push({path,method:init.method});
+    if(path.includes("/tables"))return json(200,catalog);
+    reads++;
+    return json(200,reads===1?{...page("videos",1,false),rows:[],truncated:true}:page("videos",1,false));
+  },"videos");
+  try{
+    assert.match(ui.host.textContent,/データを取得できませんでした/);
+    assert.equal(ui.host.querySelector("table"),null);
+    assert.doesNotMatch(ui.host.textContent,/データがありません/);
+    assert.equal(reads,1);
+    await React.act(async()=>exportButton(ui.host,"再読込").click());await flush();
+    assert.match(ui.host.textContent,/<unsafe>/);
+    assert.equal(reads,2);
+    assert.ok(calls.every(call=>call.method==="GET"));
+  }finally{await ui.cleanup()}
 });

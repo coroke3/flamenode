@@ -5,6 +5,7 @@ import {
   loadSpreadsheetCatalog,
   loadSpreadsheetPage,
   loadSpreadsheetExport,
+  validSpreadsheetPageWindow,
 } from "../.test-dist/apps/ops/src/api/adminSpreadsheet.js";
 
 const table = { table: "videos", label: "動画", group: "コンテンツ", mode: "readonly" };
@@ -328,3 +329,33 @@ for (const [label, load] of read404Adapters) {
     assert.equal(getEventListeners(controller.signal, "abort").length, 0);
   });
 }
+
+
+test("MIG-0737 RH-003: page windows match the staged limit+1 probe and byte truncation contract", async () => {
+  const rows = n => Array.from({length:n},(_,i)=>({id:"row-"+i}));
+  const cases = [
+    [1,0,false,undefined,true],[1,1,false,undefined,true],[1,1,true,undefined,true],
+    [50,0,false,undefined,true],[50,1,false,undefined,true],[50,50,true,undefined,true],
+    [50,50,false,undefined,true],[50,0,true,true,true],[50,49,true,true,true],
+    [1,0,true,true,true],[1,0,true,undefined,false],[50,49,true,undefined,false],
+    [50,50,true,true,false],[50,1,false,true,false],[50,0,false,true,false],
+    [1,2,true,undefined,false],[50,51,false,undefined,false],
+    [0,0,false,undefined,false],[-1,0,false,undefined,false],[1.5,1,false,undefined,false],
+    [51,1,false,undefined,false],[5000,1,false,undefined,false],
+    [Number.MAX_SAFE_INTEGER+1,0,false,undefined,false],
+  ];
+  for (const [limit,count,hasMore,truncated,expected] of cases) {
+    const payload={...page,limit,rows:rows(count),hasMore,...(truncated===undefined?{}:{truncated})};
+    assert.equal(validSpreadsheetPageWindow(payload),expected);
+    let calls=0;
+    const result=await loadSpreadsheetPage(async(path,init)=>{
+      calls++;
+      assert.equal(path,"/api/admin/spreadsheet/data?table=videos&page=1");
+      assert.equal(init.method,"GET");
+      assert.equal(init.redirect,"error");
+      return json(200,payload);
+    },"videos",1);
+    assert.deepEqual(result,expected?{status:"ok",data:payload}:{status:"unavailable"});
+    assert.equal(calls,1);
+  }
+});

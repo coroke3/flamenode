@@ -103,6 +103,17 @@ export function loadSpreadsheetCatalog(
   );
 }
 
+// RH-003 requests the staged producer's configured page size (1..50).
+// A normal limit+1 probe only reports another page after filling this one.
+// Byte-budget truncation is different: it drops a suffix of this page and
+// may return zero rows, but must report hasMore and a short page.
+export function validSpreadsheetPageWindow(data: AdminSpreadsheetPageResponse): boolean {
+  if (!Number.isSafeInteger(data.limit) || data.limit < 1 || data.limit > 50 ||
+      data.rows.length > data.limit) return false;
+  if (data.truncated === true) return data.hasMore && data.rows.length < data.limit;
+  return !data.hasMore || data.rows.length === data.limit;
+}
+
 export async function loadSpreadsheetPage(
   fetchFn: OpsFetch,
   table: string,
@@ -121,7 +132,8 @@ export async function loadSpreadsheetPage(
   );
   // The producer echoes the resolved table and normalized page. Bind them
   // before returning success, including post-mutation reload callers.
-  if (result.status === "ok" && (result.data.def.table !== table || result.data.page !== page)) {
+  if (result.status === "ok" && (result.data.def.table !== table || result.data.page !== page ||
+      !validSpreadsheetPageWindow(result.data))) {
     return { status: "unavailable" };
   }
   return result;

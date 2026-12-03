@@ -320,7 +320,10 @@ export function AdminSpreadsheetReadView({
           {data ? (
             <>
               <p>ページ {data.page} ・ {data.limit} 件/ページ ・ {enableMutations ? "編集可能列のみ操作可" : "読み取り専用"}</p>
-              {data.truncated ? <p role="status">一部の行が表示上限により省略されました。</p> : null}
+              {data.truncated ? <p role="status">
+                {data.rows.length === 0 ? "表示上限により、このページの行を表示できません。" : "一部の行が表示上限により省略されました。"}
+                {" 次のページに進んでも、このページで省略された行は取得できません。"}
+              </p> : null}
               {enableMutations ? (
                 <AdminSpreadsheetEditableGrid data={data} fetchFn={fetchFn}
                   onRefresh={refreshAfterMutation} allowMutations={true} />
@@ -340,7 +343,7 @@ export function AdminSpreadsheetReadView({
                 </table>
               </div>
               )}
-              {data.rows.length === 0 ? <p>データがありません。</p> : null}
+              {data.rows.length === 0 && !data.truncated ? <p>データがありません。</p> : null}
               <div>
                 <button type="button" disabled={page <= 1} onClick={() => { setRows({ status: "loading" }); setPage((n) => Math.max(1, n - 1)); }}>前へ</button>
                 <button type="button" disabled={!data.hasMore} onClick={() => { setRows({ status: "loading" }); setPage((n) => n + 1); }}>次へ</button>
