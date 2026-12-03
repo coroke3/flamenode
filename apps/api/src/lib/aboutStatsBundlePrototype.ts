@@ -282,11 +282,14 @@ export async function createAboutStatsBundleCachedResponse(
     if (timeout !== undefined) clearTimeout(timeout);
   }
   // Cache writes are optional. Never wait for a provider write to return the
-  // already verified canonical response; consume late rejections as well.
+  // already verified canonical response. Release a failed repair's unused
+  // clone best-effort, without awaiting cancellation of the tee branch.
+  let repair: Response | undefined;
   try {
-    void cache.put(key, result.response.clone()).catch(() => undefined);
+    repair = result.response.clone();
+    void cache.put(key, repair).catch(() => cancelUnusedAboutStatsCacheResponse(repair));
   } catch {
-    // A synchronous cache adapter failure is also non-fatal.
+    cancelUnusedAboutStatsCacheResponse(repair);
   }
   return { response: result.response, cacheState: "MISS" };
 }
