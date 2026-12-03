@@ -29,7 +29,7 @@ import {
 import {
   auditPreloaded,
   BODY_TOO_LARGE_MESSAGE,
-  readAdminJsonBody,
+  MAX_ADMIN_JSON_BODY_BYTES,
   type AdminJsonBody,
 } from "./body.ts";
 import { costGuardMiddleware } from "../../middleware/costGuard.ts";
@@ -66,7 +66,58 @@ const dryRunAuditHost: AuditRestoreHost = {
 // A valid but malformed JSON body already returns the same input error.
 async function readAuditJsonBody(request: Request): Promise<AdminJsonBody> {
   try {
-    return await readAdminJsonBody(request);
+    const declared = request.headers.get("content-length");
+    if (declared !== null) {
+      const length = Number(declared);
+      if (Number.isFinite(length) && length > MAX_ADMIN_JSON_BODY_BYTES) {
+        return { kind: "too_large" };
+      }
+    }
+    if (!request.body) return { kind: "invalid" };
+
+    // Keep retained bytes bounded even with many tiny or empty chunks.
+    const reader = request.body.getReader();
+    let bytes = new Uint8Array(0);
+    let total = 0;
+    let complete = false;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          complete = true;
+          break;
+        }
+        // Fetch body chunks must be bytes, not arbitrary array-like objects.
+        // Uint8Array#set would otherwise coerce a malformed adapter receipt
+        // into valid JSON (or silently skip a fake zero-length chunk).
+        if (!(value instanceof Uint8Array)) return { kind: "invalid" };
+        if (value.byteLength > MAX_ADMIN_JSON_BODY_BYTES - total) {
+          return { kind: "too_large" };
+        }
+        if (value.byteLength === 0) continue;
+        const required = total + value.byteLength;
+        if (required > bytes.byteLength) {
+          const capacity = Math.min(MAX_ADMIN_JSON_BODY_BYTES,
+            Math.max(1024, bytes.byteLength * 2, required));
+          const next = new Uint8Array(capacity);
+          next.set(bytes.subarray(0, total));
+          bytes = next;
+        }
+        bytes.set(value, total);
+        total = required;
+      }
+    } finally {
+      // An incomplete stream may have a pending cancellation (e.g. a tee).
+      // Never wait for cleanup before returning the fixed 413/400 response.
+      if (!complete) {
+        try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
+      }
+      reader.releaseLock();
+    }
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(0, total)));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? { kind: "ok", value: parsed as Record<string, unknown> }
+      : { kind: "invalid" };
   } catch {
     return { kind: "invalid" };
   }

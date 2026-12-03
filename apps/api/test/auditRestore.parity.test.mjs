@@ -310,6 +310,7 @@ test("T00 authenticated audit POST body stream failure cannot leak exception det
         DB: ctx.db, NEXT_PUBLIC_SITE_URL: SITE,
       });
       assert.equal(response.status, 400, path);
+      assert.equal(request.body.locked, false, path);
       assert.equal(response.headers.get("Cache-Control"), "private, no-store", path);
       assert.deepEqual(await response.json(), { ok: false, message: "入力エラー" }, path);
     }
@@ -321,6 +322,186 @@ test("T00 authenticated audit POST body stream failure cannot leak exception det
   } finally {
     console.error = originalError;
     console.warn = originalWarn;
+  }
+});
+
+test("T00 audit POST oversized streams return before cancellation and release reader locks", async () => {
+  const ctx = setup({ useRealSessionMiddleware: true });
+  seedRestorableAnnouncement(ctx.sqlite);
+  const initial = changes(ctx.sqlite);
+  try {
+    for (const path of [
+      "/api/admin/audit/settings",
+      "/api/admin/audit/dry-run",
+      "/api/admin/audit/restore",
+    ]) {
+      for (const cleanup of ["pending", "reject", "throw", "resolve"]) {
+        let cancelCount = 0;
+        let settle;
+        const pending = new Promise(resolve => { settle = resolve; });
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array(65536));
+            controller.enqueue(new Uint8Array(1));
+          },
+          cancel() {
+            cancelCount++;
+            if (cleanup === "pending") return pending;
+            if (cleanup === "reject") return Promise.reject(new Error("private cleanup failure"));
+            if (cleanup === "throw") throw new Error("private cleanup failure");
+          },
+        });
+        const request = new Request(SITE + path, {
+          method: "POST",
+          headers: {
+            Origin: SITE,
+            Cookie: `__Secure-authjs.session-token=${SQLITE_AUTH_SESSION_TOKEN}`,
+            "content-type": "application/json",
+          },
+          body: stream, duplex: "half",
+        });
+        let timer;
+        try {
+          const result = await Promise.race([
+            ctx.app.fetch(request, { DB: ctx.db, NEXT_PUBLIC_SITE_URL: SITE }),
+            new Promise((_, reject) => {
+              timer = setTimeout(() => reject(new Error("oversize response awaited cleanup")), 1000);
+            }),
+          ]);
+          assert.equal(result.status, 413, path + "/" + cleanup);
+          assert.equal(result.headers.get("Cache-Control"), "private, no-store");
+          assert.deepEqual(await result.json(), { ok: false, message: "リクエストが大きすぎます。" });
+          assert.equal(cancelCount, 1);
+          assert.equal(request.body.locked, false);
+          assert.equal(ctx.stats.batches, 0);
+          assert.deepEqual(changes(ctx.sqlite), initial);
+        } finally {
+          clearTimeout(timer);
+          settle();
+        }
+      }
+    }
+  } finally {
+    ctx.sqlite.close();
+  }
+});
+
+test("T00 audit POST rejects non-byte stream chunks before schema or D1 mutation", async () => {
+  const ctx = setup({ useRealSessionMiddleware: true });
+  seedRestorableAnnouncement(ctx.sqlite);
+  const initial = changes(ctx.sqlite);
+  const retention = () => ctx.sqlite.prepare(
+    "SELECT audit_normal_retention_days FROM system_settings WHERE id='default'",
+  ).get().audit_normal_retention_days;
+  const initialRetention = retention();
+  try {
+    for (const [path, payload] of [
+      ["/api/admin/audit/settings", { normal_retention_days: 45 }],
+      ["/api/admin/audit/dry-run", { audit_id: "audit-1", reason: "dry-run" }],
+      ["/api/admin/audit/restore", body()],
+    ]) {
+      const encoded = new TextEncoder().encode(JSON.stringify(payload));
+      for (const chunks of [
+        [Object.assign(Array.from(encoded), { byteLength: encoded.byteLength })],
+        [{ byteLength: 0, length: 0 }, encoded],
+      ]) {
+        let index = 0;
+        let cancels = 0;
+        const stream = new ReadableStream({
+          pull(controller) {
+            if (index < chunks.length) controller.enqueue(chunks[index++]);
+            else controller.close();
+          },
+          cancel() { cancels++; },
+        }, { highWaterMark: 0 });
+        const request = new Request(SITE + path, {
+          method: "POST",
+          headers: {
+            Origin: SITE,
+            Cookie: `__Secure-authjs.session-token=${SQLITE_AUTH_SESSION_TOKEN}`,
+            "content-type": "application/json",
+          },
+          body: stream, duplex: "half",
+        });
+        const response = await ctx.app.fetch(request, { DB: ctx.db, NEXT_PUBLIC_SITE_URL: SITE });
+        assert.equal(response.status, 400, path);
+        assert.deepEqual(await response.json(), { ok: false, message: "入力エラー" }, path);
+        assert.equal(response.headers.get("Cache-Control"), "private, no-store", path);
+        assert.equal(cancels, 1, path);
+        assert.equal(request.body.locked, false, path);
+        assert.equal(ctx.stats.batches, 0);
+        assert.equal(retention(), initialRetention);
+        assert.deepEqual(changes(ctx.sqlite), initial);
+      }
+    }
+  } finally {
+    ctx.sqlite.close();
+  }
+});
+
+test("T00 audit POST snapshots bytes before a stream producer reuses its chunk buffer", async () => {
+  for (const width of [1, 7, 64]) {
+    const ctx = setup({ useRealSessionMiddleware: true });
+    seedRestorableAnnouncement(ctx.sqlite);
+    const input = body({ reason: "再利用バッファの監査復元 😀" });
+    const raw = new TextEncoder().encode(JSON.stringify(input));
+    const initial = changes(ctx.sqlite);
+    const requestFor = path => {
+      const buffer = new Uint8Array(width);
+      let offset = 0;
+      let empty = true;
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (offset === raw.length) { controller.close(); return; }
+          if (empty) {
+            empty = false;
+            controller.enqueue(new Uint8Array());
+            return;
+          }
+          const end = Math.min(raw.length, offset + width);
+          const chunk = raw.subarray(offset, end);
+          buffer.set(chunk);
+          controller.enqueue(buffer.subarray(0, chunk.byteLength));
+          offset = end;
+          empty = true;
+        },
+      }, { highWaterMark: 0 });
+      return new Request(SITE + path, {
+        method: "POST",
+        headers: {
+          Origin: SITE,
+          Cookie: `__Secure-authjs.session-token=${SQLITE_AUTH_SESSION_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: stream, duplex: "half",
+      });
+    };
+    try {
+      const dryPath = "/api/admin/audit/dry-run";
+      const baseline = await ctx.request(input, undefined, {}, dryPath);
+      assert.equal(baseline.status, 200);
+      const expected = await baseline.json();
+      assert.equal(expected.ok, true);
+      const dry = requestFor(dryPath);
+      const preview = await ctx.app.fetch(dry, { DB: ctx.db, NEXT_PUBLIC_SITE_URL: SITE });
+      assert.equal(preview.status, 200, "chunk width " + width);
+      assert.equal(preview.headers.get("Cache-Control"), "private, no-store");
+      assert.deepEqual(await preview.json(), expected);
+      assert.equal(dry.body.locked, false);
+      assert.equal(ctx.stats.batches, 0);
+      assert.deepEqual(changes(ctx.sqlite), initial);
+
+      const restore = requestFor("/api/admin/audit/restore");
+      const committed = await ctx.app.fetch(restore, { DB: ctx.db, NEXT_PUBLIC_SITE_URL: SITE });
+      assert.equal(committed.status, 200);
+      assert.equal(committed.headers.get("Cache-Control"), "private, no-store");
+      assert.equal((await committed.json()).ok, true);
+      assert.equal(restore.body.locked, false);
+      assert.equal(ctx.stats.batches, 1);
+      assert.equal(changes(ctx.sqlite).row.title, "Old Title");
+      assert.deepEqual(changes(ctx.sqlite).runs, [{ status: "success", reason: input.reason }]);
+      assert.equal(changes(ctx.sqlite).restored, "restored");
+    } finally { ctx.sqlite.close(); }
   }
 });
 
