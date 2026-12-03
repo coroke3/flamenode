@@ -55,11 +55,15 @@ export function buildPermissionSetGuardSql(
           )
       )
     `;
-  const expectedPayload = JSON.stringify(
-    [...expectedRows]
-      .sort((left, right) => compareSqliteBinaryText(left.id, right.id))
-      .map(toVideoMemberSnapshotRow),
-  );
+  const expectedSnapshot = [...expectedRows]
+    .sort((left, right) => compareSqliteBinaryText(left.id, right.id))
+    .map(toVideoMemberSnapshotRow);
+  const expectedPayload = JSON.stringify(expectedSnapshot);
+  // One surplus row suffices to disprove exact array equality. Preserve
+  // the complete snapshot and its BINARY order whenever cardinality fits;
+  // the bounded aggregate cannot hide an extra selected member.
+  // This does not bound the source-row scan or individual row bytes.
+  const compareRowLimit = expectedSnapshot.length + 1;
   return sql`
     SELECT CASE
       WHEN (
@@ -73,6 +77,7 @@ export function buildPermissionSetGuardSql(
               SELECT lower(CAST(value AS TEXT)) FROM json_each(${xidsPayload})
             )
           ORDER BY id ASC
+          LIMIT ${compareRowLimit}
         )
       ) = json(${expectedPayload})
       AND ${grantApprovalGuard}

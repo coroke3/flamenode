@@ -327,3 +327,41 @@ test("MIG-0650 SA-082..084 target witness rejects late video changes in the same
     } finally { w.sqlite.close(); }
   }
 });
+
+test("MIG-0650 SA-082..084: bounded permission CAS still detects every excess or missing selected row", () => {
+  for (const count of [0, 1, 20, 200]) {
+    const w = world();
+    try {
+      const rows = Array.from({ length: count }, (_, i) =>
+        member("m-" + String(i).padStart(3, "0") + (i % 2 ? "😀" : "é"), "v1",
+          i % 2 ? "ALICE" : "alice", { comment: "日本語\u0000tail" }));
+      for (const row of rows) w.add(row);
+      w.add(member("outside-video", "v2", "alice"));
+      w.add(member("outside-selection", "v1", "bob"));
+      const guard = buildPermissionSetGuardSql("v1", ["alice"], [...rows].reverse());
+      const compiled = dialect.sqlToQuery(guard);
+      assert.match(compiled.sql, /ORDER BY id ASC\s+LIMIT \?/);
+      assert.ok(compiled.params.includes(count + 1));
+      assert.doesNotThrow(() => w.execGuard(guard), "exact selected rows");
+      for (const id of ["!first", "zz-last"]) {
+        w.add(member(id, "v1", "ALICE"));
+        assert.throws(() => w.execGuard(guard), /./, "surplus row " + id);
+        w.sqlite.prepare("DELETE FROM video_members WHERE id=?").run(id);
+        assert.doesNotThrow(() => w.execGuard(guard));
+      }
+      // A large late insert cannot be truncated into a successful CAS.
+      for (let i = 0; i < 257; i++) w.add(member("zz-extra-" + i, "v1", "alice"));
+      assert.throws(() => w.execGuard(guard), /./, "surplus selected rows");
+      w.sqlite.prepare("DELETE FROM video_members WHERE id LIKE 'zz-extra-%'").run();
+      if (count > 0) {
+        w.sqlite.prepare("DELETE FROM video_members WHERE id=?").run(rows[0].id);
+        assert.throws(() => w.execGuard(guard), /./, "missing selected row");
+        w.add(rows[0]);
+        w.sqlite.prepare("UPDATE video_members SET can_edit=0 WHERE id=?").run(rows[0].id);
+        assert.throws(() => w.execGuard(guard), /./, "same-cardinality changed row");
+        w.sqlite.prepare("UPDATE video_members SET can_edit=1 WHERE id=?").run(rows[0].id);
+      }
+      assert.doesNotThrow(() => w.execGuard(guard), "restored matching set");
+    } finally { w.sqlite.close(); }
+  }
+});
