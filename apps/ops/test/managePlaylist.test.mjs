@@ -10,7 +10,7 @@ import {
   readManagePlaylist, saveManagePlaylist,
 } from "../.test-dist/apps/ops/src/api/managePlaylist.js";
 import {
-  EventYoutubePlaylist, EventYoutubePlaylistBody,
+  EventYoutubePlaylist, EventYoutubePlaylistBody, formatPlaylistTime, playlistQueryFeedback,
 } from "../.test-dist/apps/ops/src/routes/manage/EventYoutubePlaylist.js";
 
 const fixture = {
@@ -705,4 +705,86 @@ test("MIG-0725 U01: already-aborted playlist operations never invoke transport",
   assert.deepEqual(await queueManagePlaylist(fetchFn, "a/b", controller.signal), { status: "unavailable" });
   assert.equal(calls, 0);
   assert.deepEqual(checks, []);
+});
+
+test("MIG-0725 U01: direct playlist receipt fence precedes every GET/PUT/POST status and body", async () => {
+  for (const [method,suffix,invoke,payload] of [
+    ["GET","",f=>readManagePlaylist(f,"a/b"),fixture],
+    ["PUT","",f=>saveManagePlaylist(f,"a/b",new FormData()),{ok:true,saved:true}],
+    ["POST","/sync",f=>queueManagePlaylist(f,"a/b"),{ok:true,queued:true}],
+  ]) {
+    for(const type of ["basic","cors","default","opaque","opaqueredirect","error"]) {
+      for(const status of [0,200,201,204,299,300,302,399,400,401,403,404,409,413,429,500,501,503,599,600,401.5]) {
+        for(const redirected of [false,true]){
+          let calls=0,reads=0;
+          const direct=!redirected&&!["opaque","opaqueredirect","error"].includes(type)&&Number.isInteger(status)&&status>=200&&status<=599&&!(status>=300&&status<400);
+          const denial=[400,409,413].includes(status);
+          const result=await invoke(async(path,init)=>{
+            calls++;
+            assert.equal(path,"/api/manage/events/a%2Fb/youtube-playlist"+suffix);
+            assert.equal(init.method,method);
+            assert.equal(init.redirect,"error");
+            assert.equal(init.cache,"no-store");
+            return {type,status,redirected,headers:new Headers({"content-type":"application/json"}),
+              json:async()=>{reads++;return denial?{ok:false,message:"denied"}:status===403?{}:payload}};
+          });
+          const expected=!direct?"unavailable":status===200?(method==="GET"?"ok":"success"):
+            status===401?"anonymous":status===403?"forbidden":status===404?"notFound":
+            method==="GET"&&status===501?"unsupported":method!=="GET"&&denial?"error":"unavailable";
+          assert.equal(result.status,expected);
+          assert.equal(calls,1);
+          assert.equal(reads,direct&&(status===200||(method==="GET"&&status===403)||(method!=="GET"&&denial))?1:0);
+        }
+      }
+    }
+  }
+});
+
+test("MIG-0725 U01: CURRENT query notice scalar/array behavior and JST date formatting", () => {
+  const sequences=[[],[""],["1"],["0"],[" 1 "],["1","0"],["0","1"],["1","1"],["",""],["<tag>","&"]];
+  for(const saved of sequences)for(const queued of sequences)for(const errors of sequences){
+    const params=new URLSearchParams();
+    saved.forEach(v=>params.append("saved",v));queued.forEach(v=>params.append("queued",v));errors.forEach(v=>params.append("error",v));
+    assert.deepEqual(playlistQueryFeedback(params),{
+      saved:saved.length===1&&saved[0]==="1",queued:queued.length===1&&queued[0]==="1",
+      error:errors.length>1?errors.join(""):errors[0]||null,
+    });
+  }
+  const reference=new Intl.DateTimeFormat("ja-JP",{timeZone:"Asia/Tokyo",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"});
+  for(const unix of [0,-1,1,1700000000,1779990000,1780000000,-2208988800,8640000000000,-8640000000000,1700000000.5]){
+    assert.equal(formatPlaylistTime(unix),reference.format(new Date(unix*1000)));
+  }
+  for(const unix of [undefined,null])assert.equal(formatPlaylistTime(unix),"未実行");
+  for(const unix of [NaN,Infinity,-Infinity,8640000000001,-8640000000001])assert.equal(formatPlaylistTime(unix),"-");
+});
+
+test("MIG-0725 U01: synchronization diagnostics and notices retain CURRENT display without false repeated success", () => {
+  const config={...fixture.config,last_synced_at:0,last_full_scan_at:8640000000001,next_sync_at:null,
+    last_error:"playlist_order_fallback_manual_sort_required"};
+  for(const [query,saved,queued,error] of [
+    ["saved=1&queued=1&error=%3Ctag%3E",true,true,"<tag>"],
+    ["saved=1&saved=0&queued=1&queued=1&error=",false,false,null],
+    ["saved=0&saved=1&queued=0&queued=1&error=a&error=b",false,false,"ab"],
+    ["saved=1&queued=0",true,false,null],["error=&error=",false,false,""],
+  ]){
+    const dom=new JSDOM(render({...fixture,config},query));
+    try{
+      const doc=dom.window.document;
+      const banners=[...doc.querySelectorAll(".fn-alert-success")].map(e=>e.textContent);
+      assert.equal(banners.some(t=>t.startsWith("設定を保存し")),saved);
+      assert.equal(banners.some(t=>t.startsWith("同期を予約")),queued);
+      assert.equal(doc.querySelector(".fn-alert-danger")?.textContent??null,error);
+      assert.equal(doc.querySelector("tag"),null);
+      const cells=[...doc.querySelectorAll(".manage-youtube-status-grid dd")];
+      assert.equal(cells[1].textContent,formatPlaylistTime(0));
+      assert.equal(cells[2].textContent,"-");
+      assert.equal(cells[3].textContent,"なし");
+      assert.equal(cells[4].title,config.last_error);
+      assert.match(cells[4].textContent,/投稿枠位置への挿入・既存順序補正ができませんでした/);
+      assert.match(doc.querySelector(".manage-playlist-info-copy").textContent,/公開予定時刻・作成日時順/);
+      assert.match(doc.querySelector(".manage-playlist-info-copy").textContent,/連続枠は先頭の投稿枠/);
+      assert.match(doc.querySelector(".manage-playlist-guardrails").textContent,/クライアントID・シークレット・更新トークン/);
+      assert.ok(doc.querySelector(".manage-playlist-intro"));
+    }finally{dom.window.close()}
+  }
 });

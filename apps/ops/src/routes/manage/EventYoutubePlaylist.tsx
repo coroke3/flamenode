@@ -26,7 +26,7 @@ const DETAIL_LABELS: Record<string, string> = {
   playlist_order_repair_quota_deferred: "YouTube APIクォータの余裕が不足したため、既存項目の順序補正を後回しにしました。",
   playlist_order_repair_scan_limit_exceeded: "再生リストが大きく、安全に確認できる範囲を超えたため既存項目の自動並び替えを停止しました。",
   playlist_order_repair_ambiguous_remote_items: "YouTube側の対象動画に欠落・重複があり、安全な自動並び替えを確定できませんでした。",
-  playlist_order_fallback_manual_sort_required: "YouTube側の並び順を「手動」にしてください。",
+  playlist_order_fallback_manual_sort_required: "YouTube側の並び順を「手動」にしてください。投稿枠位置への挿入・既存順序補正ができませんでした。",
   youtube_quota_budget_deferred: "YouTube APIの日次クォータ上限に近いため、次回へ繰り越しました。",
 };
 
@@ -47,13 +47,34 @@ function healthBadge(level: string): string {
 function healthLabel(level: string): string {
   return safeLabel({ critical: "要対応", warn: "注意", running: "実行中", ok: "正常" }, level, "未確認");
 }
-function formatTime(unix: number | null | undefined): string {
-  if (unix == null || !Number.isFinite(unix)) return "未実行";
+const PLAYLIST_TIME_FORMATTER = new Intl.DateTimeFormat("ja-JP", {
+  timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit",
+});
+
+/** CURRENT distinguishes absent times from invalid timestamps. */
+export function formatPlaylistTime(unix: number | null | undefined): string {
+  if (unix == null) return "未実行";
+  if (!Number.isFinite(unix)) return "-";
   const date = new Date(unix * 1000);
-  if (!Number.isFinite(date.getTime())) return "未実行";
-  return new Intl.DateTimeFormat("ja-JP", {
-    timeZone: "Asia/Tokyo", dateStyle: "medium", timeStyle: "short",
-  }).format(date);
+  return Number.isFinite(date.getTime()) ? PLAYLIST_TIME_FORMATTER.format(date) : "-";
+}
+
+/** CURRENT Next searchParams exposes repeated keys as arrays, not a first
+ * scalar. Only a single exact "1" shows a success banner. Error text is
+ * rendered as text (including repeated values in their original order);
+ * a single empty error does not create an empty alert. These are URL
+ * notices, never write receipts or authorization evidence.
+ */
+export function playlistQueryFeedback(search: URLSearchParams) {
+  const saved = search.getAll("saved");
+  const queued = search.getAll("queued");
+  const errors = search.getAll("error");
+  return {
+    saved: saved.length === 1 && saved[0] === "1",
+    queued: queued.length === 1 && queued[0] === "1",
+    error: errors.length > 1 ? errors.join("") : errors[0] || null,
+  };
 }
 
 /** U01 presentation stays unmounted until MIG-0719 shell and MIG-0655 write APIs land. */
@@ -72,6 +93,7 @@ export function EventYoutubePlaylistBody({ data, search, onSave, onQueue, busy =
   const playlistHref = youtubePlaylistHref(playlistId);
   const canEdit = data.canEdit && !writeUncertain;
   const level = data.syncHealth.level;
+  const feedback = playlistQueryFeedback(search);
   return (
     <div className="manage-youtube-playlist">
       <ManageEventPageShell eventId={data.event.id} title={data.event.title}
@@ -80,13 +102,13 @@ export function EventYoutubePlaylistBody({ data, search, onSave, onQueue, busy =
         pendingCount={data.pendingCount} accentStyle={manageEventAccentStyle(data.event.accent_color)}
         showActiveXNotice activeXUserId={data.activeXUserId} manageStaffXUserIds={data.manageStaffXUserIds}>
         {writeUncertain ? <p role="alert" className="fn-alert fn-alert-danger">操作結果を確認できません。同じ操作を繰り返さず、現在の同期状態を確認してください。</p> : null}
-        {!writeUncertain && search.get("saved") === "1" ? <p role="status" className="fn-alert fn-alert-success">設定を保存し、同期を予約しました。Queueが有効ならすぐ処理を開始します。</p> : null}
-        {!writeUncertain && search.get("queued") === "1" ? <p role="status" className="fn-alert fn-alert-success">同期を予約しました。Queueが有効ならすぐ処理を開始します。</p> : null}
-        {!writeUncertain && search.has("error") ? <p role="alert" className="fn-alert fn-alert-danger">{search.get("error")}</p> : null}
+        {!writeUncertain && feedback.saved ? <p role="status" className="fn-alert fn-alert-success">設定を保存し、同期を予約しました。Queueが有効ならすぐ処理を開始します。</p> : null}
+        {!writeUncertain && feedback.queued ? <p role="status" className="fn-alert fn-alert-success">同期を予約しました。Queueが有効ならすぐ処理を開始します。</p> : null}
+        {!writeUncertain && feedback.error !== null ? <p role="alert" className="fn-alert fn-alert-danger">{feedback.error}</p> : null}
 
         <section className="manage-section">
           <h2 className="fn-console-eyebrow">同期設定</h2>
-          <p className="fn-console-note">OAuthで認証した1つのYouTubeチャンネルが所有する再生リストを対象にします。この画面で同期方式を有効にしたイベントだけが同期されます。</p>
+          <p className="fn-console-note manage-playlist-intro">OAuthで認証した1つのYouTubeチャンネルが所有する再生リストを対象にします。この画面で同期方式を有効にしたイベントだけが同期されます。</p>
           <div className="manage-playlist-steps" aria-label="設定の手順">
             <span><b>1</b> 再生リストを指定</span>
             <span><b>2</b> 同期方法を選択</span>
@@ -120,7 +142,7 @@ export function EventYoutubePlaylistBody({ data, search, onSave, onQueue, busy =
             </div>
             <div className="fn-card manage-playlist-info">
               <strong>同期方式と並び順</strong>
-              <p>追加のみはイベントの公開作品だけを追加し、YouTube側の手動追加を削除しません。完全同期はイベント外や重複する項目も整理します。投稿枠付き作品は投稿枠順を優先し、既存項目の順序補正はWorkerの上限内で少量ずつ続行します。YouTube側では「手動」並び順を指定してください。</p>
+              <p className="fn-muted fn-text-sm manage-playlist-info-copy">追加のみは、イベントの公開作品だけを追加し、YouTube側で手動追加した動画を削除しません。 完全同期はイベント外の項目と同じ作品の重複項目も整理します。投稿枠付き作品は提出済みの投稿枠順を最優先し、枠がない作品は公開予定時刻・作成日時順で後ろに並べます。 連続枠は先頭の投稿枠を基準にし、既存項目の順序ずれもWorkerの上限内で少量ずつ自動補正します。位置指定にはYouTube側の再生リストを「手動」並び替えに設定してください。</p>
             </div>
             {canEdit ? <button type="submit" className="fn-btn fn-btn-primary" disabled={busy}>保存して同期を予約</button>
               : <p className="fn-muted fn-text-sm">{writeUncertain ? "操作結果が未確定のため、現在の表示は閲覧のみです。" : "公開設定の編集権限がないため、現在の設定は閲覧のみです。"}</p>}
@@ -135,10 +157,10 @@ export function EventYoutubePlaylistBody({ data, search, onSave, onQueue, busy =
           </div>
           <dl className="manage-youtube-status-grid">
             <dt>作品同期</dt><dd>同期済み {data.counts.synced} / 対象 {data.counts.eligible}（紐付き {data.counts.linked}）</dd>
-            <dt>最終同期</dt><dd>{formatTime(config?.last_synced_at)}</dd>
-            <dt>最終全件確認</dt><dd>{formatTime(config?.last_full_scan_at)}</dd>
-            <dt>次回予定</dt><dd>{config?.next_sync_at == null ? "なし" : formatTime(config.next_sync_at)}</dd>
-            <dt>状態詳細</dt><dd>{safeLabel(DETAIL_LABELS, config?.last_error, "なし")}</dd>
+            <dt>最終同期</dt><dd>{formatPlaylistTime(config?.last_synced_at)}</dd>
+            <dt>最終全件確認</dt><dd>{formatPlaylistTime(config?.last_full_scan_at)}</dd>
+            <dt>次回予定</dt><dd>{config?.next_sync_at == null ? "なし" : formatPlaylistTime(config.next_sync_at)}</dd>
+            <dt>状態詳細</dt><dd title={config?.last_error ?? undefined}>{safeLabel(DETAIL_LABELS, config?.last_error, "なし")}</dd>
           </dl>
           {playlistHref ? <a href={playlistHref}
             target="_blank" rel="noopener noreferrer" className="fn-btn fn-btn-ghost fn-btn-sm">YouTubeで再生リストを開く</a>
@@ -156,12 +178,12 @@ export function EventYoutubePlaylistBody({ data, search, onSave, onQueue, busy =
 
         <section className="manage-section">
           <h2 className="fn-console-eyebrow">無料枠向けの制御</h2>
-          <ul className="fn-muted fn-text-sm">
+          <ul className="fn-muted fn-text-sm manage-playlist-guardrails">
             <li>既定は12時間間隔・追加のみです。</li>
             <li>再生リスト全件確認はページ分割し、差分だけを書き込みます。</li>
             <li>既存の並び替えも1回で全部処理せず、少量ずつ継続します。</li>
-            <li>YouTube APIの実行・クォータ上限を超えた処理は次回へ繰り越します。</li>
-            <li>OAuthのシークレットはWorker secretだけに保存します。</li>
+            <li>1回のWorker実行と1日あたりのYouTubeクォータに上限を設け、超過分は次回へ繰り越します。</li>
+            <li>OAuthのクライアントID・シークレット・更新トークンはWorker secretだけに保存します。</li>
           </ul>
         </section>
       </ManageEventPageShell>

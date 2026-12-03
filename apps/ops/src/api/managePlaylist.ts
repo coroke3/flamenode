@@ -36,6 +36,16 @@ export function youtubePlaylistHref(playlistId: string): string | null {
   return encoded === null ? null : "https://www.youtube.com/playlist?list=" + encoded;
 }
 
+/** A non-direct response cannot prove either a denial or a write outcome.
+ * Native fetch rejects redirects; keep the same fence for injected ports. */
+function isNonDirectPlaylistReceipt(response: Response): boolean {
+  const status = response.status;
+  return response.redirected || response.type === "opaque" ||
+    response.type === "opaqueredirect" || response.type === "error" ||
+    !Number.isInteger(status) || status < 200 || status > 599 ||
+    (status >= 300 && status < 400);
+}
+
 /** The Hono playlist routes emit application/json, with optional parameters. */
 function isPlaylistJsonReceipt(response: Response): boolean {
   return response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() === "application/json";
@@ -52,7 +62,7 @@ export async function readManagePlaylist(
   // Only the requested private playlist endpoint may supply its receipt.
   const result = await getJson<unknown>(async (path, init) => {
     const response = await fetchFn(path, { ...init, redirect: "error" });
-    if (response.redirected || (response.status === 200 && !isPlaylistJsonReceipt(response))) {
+    if (isNonDirectPlaylistReceipt(response) || (response.status === 200 && !isPlaylistJsonReceipt(response))) {
       throw new Error("playlist_read_receipt_invalid");
     }
     return response;
@@ -94,7 +104,7 @@ async function sendPlaylistWrite(
     });
     // A followed receipt cannot prove the original mutation's outcome.
     // Refuse redirects at fetch and before any status/body interpretation.
-    if (signal?.aborted || response.redirected) return { status: "unavailable" };
+    if (signal?.aborted || isNonDirectPlaylistReceipt(response)) return { status: "unavailable" };
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 403) return { status: "forbidden" };
     if (response.status === 404) return { status: "notFound" };
