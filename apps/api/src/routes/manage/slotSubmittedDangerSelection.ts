@@ -46,19 +46,26 @@ function completeRow(row: unknown, eventId: string): row is SlotLabelWriteRow {
     row.id.length > 0 && row.event_id === eventId && row.status === "submitted";
 }
 
-export function selectSubmittedDangerSnapshot(input: {
+type SubmittedDangerGroupInput = {
   kind: SubmittedDangerKind;
   eventId: string;
   slotId: string;
   anchor: SlotLabelWriteRow | null;
   /** Up to 21 rows with the anchor's exact RAW group key, including sentinel. */
   groupedRows: readonly SlotLabelWriteRow[];
+};
+type SubmittedDangerVideoInput = {
   /** Not looked up when anchor.video_id is blank for SA-056. */
   videoBefore: SubmittedVideoBefore | null;
   videoAuditBefore?: SubmittedVideoAuditBefore | null;
   /** Up to 21 rows with matching video_id and status submitted. */
   submittedVideoRefs: readonly { id: string }[];
-}): SubmittedDangerSelection {
+};
+export type SubmittedDangerGroupSelection =
+  | { ok: true; rows: SlotLabelWriteRow[]; groupId: string | null; videoId: string | null }
+  | { ok: false; message: string };
+
+export function selectSubmittedDangerGroup(input: SubmittedDangerGroupInput): SubmittedDangerGroupSelection {
   const { kind, eventId, slotId, anchor } = input;
   if ((kind !== "force-release" && kind !== "keep-reservation") ||
       typeof eventId !== "string" || !eventId.trim() ||
@@ -115,10 +122,20 @@ export function selectSubmittedDangerSnapshot(input: {
   }
 
   const videoId = anchor.video_id?.trim() || null;
+  if (!videoId && kind === "keep-reservation") {
+    return { ok: false, message: "提出済み枠に紐づく作品が見つかりません。" };
+  }
+  return { ok: true, rows, groupId, videoId };
+}
+
+/** Complete an admitted group using the video/reference receipt. The
+ * mutation builder still verifies all group/video facts in the same batch. */
+export function completeSubmittedDangerSelection(
+  group: Extract<SubmittedDangerGroupSelection, { ok: true }>,
+  input: SubmittedDangerVideoInput,
+): SubmittedDangerSelection {
+  const { rows, groupId, videoId } = group;
   if (!videoId) {
-    if (kind === "keep-reservation") {
-      return { ok: false, message: "提出済み枠に紐づく作品が見つかりません。" };
-    }
     return {
       ok: true, rows, groupId, videoId: null,
       videoBefore: null, videoAuditBefore: null,
@@ -153,4 +170,12 @@ export function selectSubmittedDangerSnapshot(input: {
       video.scheduling_type === "slotted" &&
       refs.every(ref => selectedIds.has(ref.id)),
   };
+}
+
+/** Compatibility entry point for existing pure callers. */
+export function selectSubmittedDangerSnapshot(
+  input: SubmittedDangerGroupInput & SubmittedDangerVideoInput,
+): SubmittedDangerSelection {
+  const group = selectSubmittedDangerGroup(input);
+  return group.ok ? completeSubmittedDangerSelection(group, input) : group;
 }

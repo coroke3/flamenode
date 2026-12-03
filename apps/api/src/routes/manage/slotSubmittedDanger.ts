@@ -28,8 +28,8 @@ import {
   SLOT_SUBMITTED_DANGER_VIDEO_REFS_SQL,
   selectAuthorizedSubmittedDangerAnchor,
   needsSubmittedDangerGroupRead,
-  submittedDangerVideoReadId,
-  decodeSubmittedDangerReads,
+  decodeSubmittedDangerGroupRead,
+  decodeSubmittedDangerVideoRead,
   type SubmittedDangerAnchorRead,
   type SubmittedDangerGroupRead,
   type SubmittedDangerVideoRefsRead,
@@ -110,9 +110,16 @@ async function submittedDanger(c: Context<AppEnv>, kind: SubmittedDangerKind) {
       return c.json({ ok: false, message: WRITE_FAILED }, 503);
     }
 
-    // Read #3, only when a nonblank video ID is present. For SA-057, a
-    // missing video is rejected by decodeSubmittedDangerReads (fail closed).
-    const videoId = submittedDangerVideoReadId(authorized.anchor);
+    // CURRENT checks the complete group and reservation subject before
+    // resolving the video. Reject a known-invalid group before read #3;
+    // a later D1 failure cannot replace that refusal.
+    const group = decodeSubmittedDangerGroupRead({ kind, eventId, slotId, authorized, groupRead });
+    if (!group.ok) {
+      return c.json({ ok: false, message: group.message }, 409);
+    }
+
+    // Read #3 only for an admitted group with a nonblank video ID.
+    const videoId = group.videoId;
     const videoRead = videoId
       ? await c.env.DB.prepare(SLOT_SUBMITTED_DANGER_VIDEO_REFS_SQL)
         .bind(videoId, videoId)
@@ -121,9 +128,7 @@ async function submittedDanger(c: Context<AppEnv>, kind: SubmittedDangerKind) {
     if (videoId && !videoRead) {
       return c.json({ ok: false, message: WRITE_FAILED }, 503);
     }
-    const selection = decodeSubmittedDangerReads({
-      kind, eventId, slotId, authorized, groupRead, videoRead,
-    });
+    const selection = decodeSubmittedDangerVideoRead(group, videoRead);
     if (!selection.ok) {
       return c.json({ ok: false, message: selection.message }, 409);
     }

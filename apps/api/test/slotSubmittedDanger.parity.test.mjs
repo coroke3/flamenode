@@ -706,3 +706,45 @@ test("SA-056/057 U04l: post-anchor CostGuard revocation rolls back slot, video, 
     }
   }
 });
+
+test("SA-056/057 reject invalid submitted group before any video/ref read", async () => {
+  const changed = "提出グループの状態が変わりました。画面を更新して再試行してください。";
+  const mixed = "提出グループの予約情報または作品が一致しないため中止しました。";
+  for (const kind of ["force-release", "keep-reservation"]) {
+    for (const fixture of [
+      { count:21, sql:null, message:changed },
+      { count:2, sql:"UPDATE slots SET status='reserved' WHERE id='s1'", message:changed },
+      { count:2, sql:"UPDATE slots SET reserved_by_user_id='other' WHERE id='s1'", message:mixed },
+      { count:2, sql:"UPDATE slots SET x_user_id='other-x' WHERE id='s1'", message:mixed },
+      { count:2, sql:"UPDATE slots SET reserved_x_id_snapshot='other-x' WHERE id='s1'", message:mixed },
+      { count:2, sql:"UPDATE slots SET display_name='Other' WHERE id='s1'", message:mixed },
+      { count:2, sql:"UPDATE slots SET video_id='other-video' WHERE id='s1'", message:mixed },
+      ...(kind === "keep-reservation" ? [
+        { count:2, sql:"UPDATE slots SET reserved_by_user_id=NULL", message:"提出グループの予約情報が不整合なため中止しました。" },
+      ] : []),
+    ]) {
+      let videoReads=0;
+      const s=setup({kind,count:fixture.count,onFirst(sql) {
+        if (/AS (video_json|refs_json)\b/.test(sql)) {
+          videoReads++;
+          throw new Error("unexpected later provider failure");
+        }
+      },mutate({sqlite}) { if(fixture.sql)sqlite.exec(fixture.sql); }});
+      try {
+        const before=s.sqlite.prepare("SELECT * FROM slots ORDER BY id").all();
+        const beforeVideo=s.row("videos","vid");
+        const effects=countEffects(s);
+        const res=await s.post();
+        assert.equal(res.status,409,kind+" "+fixture.sql);
+        assert.equal(res.headers.get("cache-control"),"private, no-store");
+        assert.deepEqual(await res.json(),{ok:false,message:fixture.message});
+        assert.equal(s.submittedReads.length,2);
+        assert.equal(videoReads,0);
+        assert.equal(s.stats.batches,0);
+        assert.deepEqual(s.sqlite.prepare("SELECT * FROM slots ORDER BY id").all(),before);
+        assert.deepEqual(s.row("videos","vid"),beforeVideo);
+        assert.deepEqual(countEffects(s),effects);
+      }finally{s.sqlite.close();}
+    }
+  }
+});

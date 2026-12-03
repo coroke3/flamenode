@@ -17,7 +17,9 @@ import { SUBMITTED_VIDEO_AUDIT_JSON_FIELDS, parseSubmittedVideoAuditBefore } fro
 import { canUpdateEventLabels, isCompleteSlotAuditRow, type SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
 import { SLOT_CHUNK_COST_GUARD_SELECT } from "./slotChunkCostGuard.ts";
 import {
-  selectSubmittedDangerSnapshot,
+  selectSubmittedDangerGroup,
+  completeSubmittedDangerSelection,
+  type SubmittedDangerGroupSelection,
   type SubmittedDangerKind,
   type SubmittedDangerSelection,
   type SubmittedVideoBefore,
@@ -143,15 +145,14 @@ export function submittedDangerVideoReadId(anchor: SlotLabelWriteRow): string | 
   return anchor.video_id?.trim() || null;
 }
 
-/** Pure decoding after authorization; no callback, DB or route access. */
-export function decodeSubmittedDangerReads(input: {
+/** Validate the authorized anchor and group before any video/ref read. */
+export function decodeSubmittedDangerGroupRead(input: {
   kind: SubmittedDangerKind;
   eventId: string;
   slotId: string;
   authorized: Extract<AuthorizedSubmittedDangerAnchor, {ok: true}>;
   groupRead: SubmittedDangerGroupRead | null;
-  videoRead: SubmittedDangerVideoRefsRead | null;
-}): SubmittedDangerSelection {
+}): SubmittedDangerGroupSelection {
   const { eventId, slotId, authorized } = input;
   if (!authorized?.ok || !isSlotRow(authorized.anchor, eventId) ||
       authorized.anchor.id !== slotId) {
@@ -165,9 +166,20 @@ export function decodeSubmittedDangerReads(input: {
       groupValue.some(row => !isSlotRow(row, eventId)))) {
     return { ok: false, message: CHANGED };
   }
-  const videoId = submittedDangerVideoReadId(anchor);
-  const videoValue = videoId ? parseJson(input.videoRead?.video_json ?? null) : null;
-  const refValue = videoId ? parseJson(input.videoRead?.refs_json ?? null) : [];
+  return selectSubmittedDangerGroup({
+    kind: input.kind, eventId, slotId, anchor,
+    groupedRows: grouped ? groupValue as SlotLabelWriteRow[] : [],
+  });
+}
+
+/** Decode the video and submitted references only for a validated group. */
+export function decodeSubmittedDangerVideoRead(
+  group: Extract<SubmittedDangerGroupSelection, { ok: true }>,
+  videoRead: SubmittedDangerVideoRefsRead | null,
+): SubmittedDangerSelection {
+  const { videoId } = group;
+  const videoValue = videoId ? parseJson(videoRead?.video_json ?? null) : null;
+  const refValue = videoId ? parseJson(videoRead?.refs_json ?? null) : [];
   let videoBefore: SubmittedVideoBefore | null = null;
   let videoAuditBefore = null;
   if (videoValue !== null) {
@@ -185,10 +197,22 @@ export function decodeSubmittedDangerReads(input: {
         Array.isArray(row) || typeof row.id !== "string"))) {
     return { ok: false, message: CHANGED };
   }
-  return selectSubmittedDangerSnapshot({
-    kind: input.kind, eventId, slotId, anchor,
-    groupedRows: grouped ? groupValue as SlotLabelWriteRow[] : [],
+  return completeSubmittedDangerSelection(group, {
     videoBefore, videoAuditBefore, submittedVideoRefs: videoId
       ? refValue as {id: string}[] : [],
   });
+}
+
+/** Compatibility entry point for existing pure callers. Group errors take
+ * precedence over a later video receipt, matching CURRENT's read order. */
+export function decodeSubmittedDangerReads(input: {
+  kind: SubmittedDangerKind;
+  eventId: string;
+  slotId: string;
+  authorized: Extract<AuthorizedSubmittedDangerAnchor, {ok: true}>;
+  groupRead: SubmittedDangerGroupRead | null;
+  videoRead: SubmittedDangerVideoRefsRead | null;
+}): SubmittedDangerSelection {
+  const group = decodeSubmittedDangerGroupRead(input);
+  return group.ok ? decodeSubmittedDangerVideoRead(group, input.videoRead) : group;
 }
