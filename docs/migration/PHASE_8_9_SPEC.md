@@ -354,9 +354,14 @@ Gate のPRをrevert。
 | T01 | 現在の8 deployment template | PASS |
 | T02 | fixture の wrangler.toml に表に無い cron を足す | exit 1、その cron を名指し |
 | T03 | 表の「未定」 | PASS（警告として出す。MIG-0901 で 0 件にする） |
-| T04 | apps/** に未登録 Wrangler config を追加 | exit 1、path を名指し |
-| T05 | U07 local probe allowlist と apps root symlink | allowlist のみ除外、symlink は fail closed |
-| T06 | Personal / Ops static-only shape、gateway Worker-first / SPA fallback | exact template semantics を検証し drift を拒否 |
+| T04 | Queue producer の名前を変更 | 新規の missing と旧名の stale を検出 |
+| T05 | Queue consumer の retry delay を変更 | 新旧の delay の drift を検出 |
+| T06 | 未登録 R2 binding を追加 | binding 名を missing として検出 |
+| T75 | apps/** に未登録 Wrangler config を追加、U07 local probe、依存・生成 tree | 未登録 path を検出し、明示 allowlist と対象外 tree を区別 |
+| T76 | apps root を symlink に変更 | 外部 directory を探索せず fail closed |
+| T77 | gateway Worker-first / static-only SPA fallback を変更 | routing の drift を拒否 |
+| T78 | app template の Worker exposure、migration path、static-only shape を変更 | exact template semantics の drift を拒否 |
+| T82 | static-only SPA template に runtime resource を追加 | inventory の同時編集でも拒否 |
 #### Commands
 ```bash
 node --test scripts/check-residual-inventory.test.mjs
@@ -366,7 +371,7 @@ npm run check:project-docs
 #### Ledger updates
 `FILE_MIGRATION_MATRIX.md` に新規 3 file。MIG-0901 の Work Order から §1 を参照。
 #### DONE checklist
-- [ ] U01〜U03 が DONE、T01〜T03 が PASS
+- [ ] U01〜U03 が DONE、既存 `check-residual-inventory.test.mjs` 全 T01〜T95 が PASS（上表は受入条件との対応を示す代表例）
 - [ ] 本番ログ・Cloudflare account を読んでいない
 #### STOP
 - 本番の Worker 一覧や metrics が要ると分かったら止める（MIG-0901 の範囲）。
