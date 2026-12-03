@@ -3596,12 +3596,12 @@ async function buildInprocTarget(plan, sqlite) {
     all: async (...args) => {
       stmts += 1;
       return trace("d1.all", [sql, params, args], () =>
-        countD1("all", { results: sqlite.prepare(sql).all(...params) }));
+        countD1("all", { success: true, results: sqlite.prepare(sql).all(...params) }));
     },
     run: async (...args) => {
       stmts += 1;
       return trace("d1.run", [sql, params, args], () =>
-        countD1("run", { results: sqlite.prepare(sql).all(...params) }));
+        countD1("run", { success: true, results: sqlite.prepare(sql).all(...params) }));
     },
     // drizzle's D1 driver reads rows as arrays through raw().
     raw: async (...args) => {
@@ -3623,7 +3623,7 @@ async function buildInprocTarget(plan, sqlite) {
       return trace("d1.batch", [list.map((s) => [s._sql, s._params])], () => {
         sqlite.exec("BEGIN");
         try {
-          const out = list.map((s) => ({ results: sqlite.prepare(s._sql).all(...s._params) }));
+          const out = list.map((s) => ({ success: true, results: sqlite.prepare(s._sql).all(...s._params) }));
           sqlite.exec("COMMIT");
           for (const result of out) countD1("all", result);
           return out;
