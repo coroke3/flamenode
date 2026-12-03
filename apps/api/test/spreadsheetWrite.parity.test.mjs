@@ -3006,8 +3006,10 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(honoD1.stats.writes, beforeWrites, "no out-of-batch write");
         assert.deepEqual(snapshot(curSqlite), beforeCur);
         assert.deepEqual(snapshot(honoSqlite), beforeHono);
-        assert.deepEqual(curSqlite.prepare("PRAGMA foreign_key_check").all(), []);
-        assert.deepEqual(honoSqlite.prepare("PRAGMA foreign_key_check").all(), []);
+        // The shared admin fixture intentionally contains unrelated orphan rows (e.g. videos).
+        // Scope FK integrity to the child table mutated by this import.
+        assert.deepEqual(curSqlite.prepare("PRAGMA foreign_key_check('software_aliases')").all(), []);
+        assert.deepEqual(honoSqlite.prepare("PRAGMA foreign_key_check('software_aliases')").all(), []);
       } finally {
         resetAllCaches();
         curSqlite.close();
