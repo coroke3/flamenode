@@ -95,7 +95,7 @@ test("MIG-0715 U01: private GET validates media type, redirect and resource befo
         assert.equal(init.redirect, "error");
         const headers = new Headers();
         if (mime !== null) headers.set("content-type", mime);
-        return { status: 200, redirected: false, headers, json: async () => {
+        return { status: 200, ok: true, redirected: false, headers, json: async () => {
           bodyReads++;
           return body;
         } };
@@ -119,6 +119,102 @@ test("MIG-0715 U01: private GET validates media type, redirect and resource befo
       videoId: id, privilegeModes: [], fetchFn: async () => { fetches++; return res(200, body); },
     }), { status: "invalid" });
     assert.equal(fetches, 0);
+  }
+});
+
+test("MIG-0715 U01: non-final, opaque and contradictory private GET receipts cannot preserve old authority", async () => {
+  const body = { kind: "no_access", privilegeMode: "normal" };
+  const invalid = [
+    ...[0, 199, 201, 202, 204, 206, 299, 300, 302, 307, 308, 399, 600, NaN, 200.5, "200"].map(status => ({
+      status, ok: typeof status === "number" && status >= 200 && status < 300,
+    })),
+    ...["opaque", "opaqueredirect", "error"].flatMap(type =>
+      [200, 401, 403, 404, 503].map(status => ({ type, status, ok: status === 200 }))),
+    { status: 200, ok: false }, { status: 200, ok: undefined },
+    { status: 401, ok: true }, { status: 403, ok: true },
+    { status: 404, ok: true }, { status: 503, ok: true },
+  ];
+  for (const meta of invalid) {
+    let bodyReads = 0, calls = 0;
+    const result = await getEditPermissions({
+      videoId: "A", privilegeModes: [], fetchFn: async (_url, init) => {
+        calls++;
+        assert.equal(init.redirect, "error");
+        return { redirected: false, type: "basic", ...meta,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => { bodyReads++; return body; } };
+      },
+    });
+    assert.deepEqual(result, { status: "invalid" }, JSON.stringify(meta));
+    assert.equal(calls, 1);
+    assert.equal(bodyReads, 0);
+  }
+  for (const [status, expected] of [[200, "ok"], [401, "anonymous"], [403, "banned"],
+    [404, "not_found"], [409, "unavailable"], [429, "unavailable"], [500, "unavailable"], [503, "unavailable"]]) {
+    const response = res(status, body);
+    const result = await getEditPermissions({ videoId: "A", privilegeModes: [], fetchFn: async () => response });
+    assert.equal(result.status, expected);
+    assert.equal(response.bodyUsed, status === 200);
+  }
+  const aborted = new AbortController();
+  const result = await getEditPermissions({
+    videoId: "A", privilegeModes: [], signal: aborted.signal,
+    fetchFn: async () => {
+      aborted.abort();
+      return { status: 206, ok: true, json: async () => { assert.fail("retired receipt read"); } };
+    },
+  });
+  assert.deepEqual(result, { status: "unavailable" }, "cancellation retains precedence");
+});
+
+test("MIG-0715 U03b: actual private GET transport evicts old inventory after a non-final refresh", async () => {
+  const priorFetch = globalThis.fetch;
+  for (const invalid of [
+    () => res(206, permissionReceipt("A", "partial")),
+    () => res(302, null),
+    () => ({ status: 200, ok: true, type: "opaque", redirected: false,
+      json: async () => assert.fail("opaque receipt must not be read") }),
+    () => ({ status: 200, ok: false, redirected: false,
+      json: async () => assert.fail("contradictory receipt must not be read") }),
+  ]) {
+    let reads = 0, writes = 0;
+    const load = args => getEditPermissions({ ...args, fetchFn: async (url, init) => {
+      reads++;
+      assert.equal(url, "/api/personal/edit/A/permissions");
+      assert.equal(init.method, "GET");
+      assert.equal(init.redirect, "error");
+      if (reads === 1) return res(200, permissionReceipt("A", "stale"));
+      if (reads === 2) return invalid();
+      return res(200, permissionReceipt("A", "fresh"));
+    } });
+    globalThis.fetch = async (url, init) => {
+      writes++;
+      assert.equal(url, "/api/videos/A/collaborators/batch");
+      assert.equal(init.method, "POST");
+      return res(200, { ok: true, videoId: "A", message: "解除しました。" });
+    };
+    let m;
+    try {
+      m = await mountPermissions("/dashboard/edit/A/permissions", load, undefined, managerHostForTest);
+      assert.ok(m.container.querySelector("#video-collab-perms"));
+      await press(m.container, "変更");
+      await press(m.container, "解除する");
+      assert.equal(reads, 2);
+      assert.equal(writes, 1);
+      assert.match(m.container.textContent, /編集権限情報を確認できません/);
+      assert.doesNotMatch(m.container.textContent, /private-stale|private-partial/);
+      assert.equal(m.container.querySelector("#video-collab-perms"), null);
+      assert.deepEqual([...m.container.querySelectorAll("button")].map(b => b.textContent.trim()), ["再取得"]);
+      await press(m.container, "再取得");
+      assert.equal(reads, 3);
+      assert.equal(writes, 1, "GET recovery cannot replay the earlier write");
+      assert.match(m.container.textContent, /private-fresh/);
+      assert.doesNotMatch(m.container.textContent, /private-stale/);
+      assert.ok(m.container.querySelector("#video-collab-perms"));
+    } finally {
+      if (m) await m.unmount();
+      globalThis.fetch = priorFetch;
+    }
   }
 });
 
@@ -155,7 +251,7 @@ test("MIG-0715 U01: aborted private reads never accept late success or authorita
     const pending = getEditPermissions({
       videoId: "A", privilegeModes: [], signal: controller.signal,
       fetchFn: async () => ({
-        status: 200, redirected: false, headers: new Headers({ "content-type": "application/json" }),
+        status: 200, ok: true, redirected: false, headers: new Headers({ "content-type": "application/json" }),
         json: () => new Promise((resolve, reject) => {
           finishBody = () => rejectBody ? reject(new Error("aborted stream")) : resolve(body);
           markStarted();

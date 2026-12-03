@@ -95,8 +95,16 @@ export async function getEditPermissions({
     return { status: "unavailable" };
   }
   if (signal?.aborted) return { status: "unavailable" };
-  // A followed redirect is never an authoritative receipt for this resource.
-  if (response.redirected) return { status: "invalid" };
+  // Only a final, readable HTTP receipt may establish this resource or
+  // its denial. An opaque, redirected, non-final or contradictory response
+  // must evict private inventory, not preserve it as a transient outage.
+  if (!response || response.redirected || response.type === "opaque" ||
+      response.type === "opaqueredirect" || response.type === "error" ||
+      !Number.isInteger(response.status) ||
+      (response.status !== 200 && (response.status < 400 || response.status > 599)) ||
+      response.ok !== (response.status === 200)) {
+    return { status: "invalid" };
+  }
   if (response.status === 401) return { status: "anonymous" };
   if (response.status === 403) return { status: "banned" };
   if (response.status === 404) return { status: "not_found" };
