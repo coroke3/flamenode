@@ -1839,12 +1839,16 @@ test("MIG-0603: equal-cardinality rebuild event replacement after preload is rej
     insert(sqlite, "video_events", { video_id: "v1", event_id: "evC" });
     assert.equal((await loadManageVideoStatusSnapshot(db, manager, "evA", "v1")).ok, true,
       "preflight remains permission-valid; only the rebuild set was replaced");
-    async function attempt(actor, key, allow, tag) {
-      const expected = ["evA", "evB"];
+    async function attempt(actor, key, allow, tag, expected = ["evA", "evB"]) {
       const guard = key === "admin_video_status"
         ? planAdminVideoStatusCommitAssertion(db, actor, "v1", "tok-admin", expected)
         : planManageVideoStatusCommitAssertion(db, actor, "evA", "v1", "tok-mgr",
           "manage_video_status", expected);
+      // The bounded set is reused by count and both difference checks:
+      // keep one linked-row scan and one bound expected JSON value.
+      const compiled = db.dialect.sqlToQuery(guard.getSQL());
+      assert.equal((compiled.sql.match(/FROM "video_events" WHERE "video_id"/g) ?? []).length, 1);
+      assert.equal(compiled.params.filter(value => value === JSON.stringify(expected)).length, 1);
       const auditId = "snapshot-swap-audit-" + tag;
       const outboxId = "snapshot-swap-outbox-" + tag;
       const before = d1.stats.statements;
@@ -1884,6 +1888,13 @@ test("MIG-0603: equal-cardinality rebuild event replacement after preload is rej
     insert(sqlite, "video_events", { video_id: "v1", event_id: "evB" });
     await attempt(manager,"manage_video_status",true,"manager-restored");
     await attempt(admin,"admin_video_status",true,"admin-restored");
+
+    // Set order and a primary already present in the linked set must not
+    // affect authorization. Exercise both roles with reversed snapshots.
+    sqlite.exec("UPDATE videos SET primary_event_id='evB' WHERE id='v1'");
+    await attempt(manager,"manage_video_status",true,"manager-reordered-duplicate-primary", ["evB", "evA"]);
+    await attempt(admin,"admin_video_status",true,"admin-reordered-duplicate-primary", ["evB", "evA"]);
+    sqlite.exec("UPDATE videos SET primary_event_id='evA' WHERE id='v1'");
 
     // Primary-event replacement is a separate race from link replacement.
     // The manager retains the exact evA grant and the combined target set

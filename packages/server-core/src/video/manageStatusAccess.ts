@@ -709,41 +709,10 @@ export function planManageVideoStatusCommitAssertion(
         LIMIT ${MANAGE_VIDEO_STATUS_STAFF_ROW_LIMIT + 1}
       ) approved_staff
     )`;
-  // Admin video status is GLOBAL; CURRENT admin body contains no event_id.
-  // Manage is event-scoped even for a site admin acting through that route.
-  // A prior admin/manage status snapshot contains at most eight unique
-  // rebuild targets (linked video_events plus primary_event_id). A second
-  // writer may attach a ninth event AFTER that snapshot: do not commit a
-  // status change whose already-planned rebuild queue omits the new target.
-  // COUNT is bounded to nine IDs by LIMIT and stays inside this first atomic
-  // D1 batch assertion, not an additional route-wide pre-read.
-  // Mirror mergeVideoRebuildEventIds(): the canonical CURRENT queue omits
-  // empty-string imported event IDs (both linked and primary). Including them
-  // in the SQL union would falsely reject otherwise valid audited writes.
-  const rebuildTargetsStillBounded = sql`(
-    SELECT COUNT(*) FROM (
-      -- The (video_id,event_id) composite PK makes each linked ID unique.
-      -- Cap SOURCE rows, not just UNION output: SQLite may otherwise read
-      -- every linked row to build the UNION DISTINCT temporary B-tree.
-      SELECT "event_id" AS "id" FROM (
-        SELECT "event_id" FROM "video_events"
-        WHERE "video_id" = ${videoId} AND "event_id" <> ''
-        LIMIT ${MAX_MANAGE_STATUS_REBUILD_EVENTS + 1}
-      )
-      UNION
-      SELECT "primary_event_id" AS "id" FROM "videos"
-      WHERE "id" = ${videoId} AND "primary_event_id" IS NOT NULL
-        AND "primary_event_id" <> ''
-      LIMIT ${MAX_MANAGE_STATUS_REBUILD_EVENTS + 1}
-    ) current_rebuild_targets
-  ) <= ${MAX_MANAGE_STATUS_REBUILD_EVENTS}`;
-  // An upper bound alone is insufficient: a concurrent writer can replace
-  // evB with evC while keeping total rebuild targets at two. Require EXACT
-  // preloaded target-set equality at commit (including primary_event_id),
-  // not only a count. The canonical preloader already returns deduped IDs.
-  // The two EXCEPT directions are a strict symmetric-difference check.
-  // This runs inside the first atomic D1 batch statement, never as an
-  // additional S3 route read or an untrusted caller-provided authorization.
+  // Require the complete frozen rebuild set, not only its cardinality.
+  // CURRENT omits empty linked/primary IDs and deduplicates the primary.
+  // A concurrent addition, removal or same-cardinality swap must still
+  // abort the first atomic assertion before any DML.
   const validExpectedIds = Array.isArray(expectedRebuildEventIds)
     && expectedRebuildEventIds.length <= MAX_MANAGE_STATUS_REBUILD_EVENTS
     && expectedRebuildEventIds.every((id) =>
@@ -751,29 +720,35 @@ export function planManageVideoStatusCommitAssertion(
     && new Set(expectedRebuildEventIds).size === expectedRebuildEventIds.length;
   const expectedIdsJson = validExpectedIds ? JSON.stringify(expectedRebuildEventIds) : "[]";
   const expectedIdsBounded = validExpectedIds && !exceedsRebuildIdBytes(expectedIdsJson);
-  // Both EXCEPT directions reuse the ninth-row ceiling, including on the
-  // linked-source SELECT (before UNION DISTINCT). A LIMIT on the outer UNION
-  // alone does NOT guarantee a bounded SQLite source scan. The composite
-  // video_events PK guarantees uniqueness of these linked event IDs.
-  // When <=8 linked targets exist this remains a full exact-set comparison.
-  const currentRebuildIds = sql`(
-    SELECT "event_id" AS "id" FROM (
-      SELECT "event_id" FROM "video_events" WHERE "video_id" = ${videoId} AND "event_id" <> ''
-      LIMIT ${MAX_MANAGE_STATUS_REBUILD_EVENTS + 1}
-    )
-    UNION
-    SELECT "primary_event_id" AS "id" FROM "videos"
-    WHERE "id" = ${videoId} AND "primary_event_id" IS NOT NULL
-      AND "primary_event_id" <> ''
-    LIMIT ${MAX_MANAGE_STATUS_REBUILD_EVENTS + 1}
-  )`;
+  // Read the bounded current set once for the count and both EXCEPT
+  // directions. MATERIALIZED reuses the exact same rows inside this one
+  // atomic D1 assertion instead of repeating three indexed source scans.
+  // Cap linked SOURCE rows before UNION DISTINCT: an overflow cannot
+  // disappear into a deduplicated primary or an incomplete result.
   const rebuildTargetsStillIdentical = expectedIdsBounded
-    ? sql`NOT EXISTS (
-        SELECT "id" FROM ${currentRebuildIds}
-        EXCEPT SELECT value AS "id" FROM json_each(${expectedIdsJson})
-      ) AND NOT EXISTS (
-        SELECT value AS "id" FROM json_each(${expectedIdsJson})
-        EXCEPT SELECT "id" FROM ${currentRebuildIds}
+    ? sql`(
+        WITH current_rebuild_targets AS MATERIALIZED (
+          SELECT "event_id" AS "id" FROM (
+            SELECT "event_id" FROM "video_events" WHERE "video_id" = ${videoId} AND "event_id" <> ''
+            LIMIT ${MAX_MANAGE_STATUS_REBUILD_EVENTS + 1}
+          )
+          UNION
+          SELECT "primary_event_id" AS "id" FROM "videos"
+          WHERE "id" = ${videoId} AND "primary_event_id" IS NOT NULL
+            AND "primary_event_id" <> ''
+          LIMIT ${MAX_MANAGE_STATUS_REBUILD_EVENTS + 1}
+        ), expected_rebuild_targets AS MATERIALIZED (
+          SELECT value AS "id" FROM json_each(${expectedIdsJson})
+        )
+        SELECT (SELECT COUNT(*) FROM current_rebuild_targets) <= ${MAX_MANAGE_STATUS_REBUILD_EVENTS}
+          AND NOT EXISTS (
+            SELECT "id" FROM current_rebuild_targets
+            EXCEPT SELECT "id" FROM expected_rebuild_targets
+          )
+          AND NOT EXISTS (
+            SELECT "id" FROM expected_rebuild_targets
+            EXCEPT SELECT "id" FROM current_rebuild_targets
+          )
       )`
     : sql`0 = 1`;
   const targetStillLinked = costGuardFeature === "admin_video_status"
@@ -787,7 +762,7 @@ export function planManageVideoStatusCommitAssertion(
         WHERE ${videoEvents.event_id} = ${eventId}
           AND ${videoEvents.video_id} = ${videoId}
       )`;
-  return db.run(assertCondition(sql`${featureMatchesActor ? sql`1 = 1` : sql`0 = 1`} AND ${activeSessionStillValid} AND ${actorStillAllowed} AND ${costGuardStillAllows} AND ${hasCurrentStatusGrant} AND ${staffRowsStillBounded} AND ${rebuildTargetsStillBounded} AND ${rebuildTargetsStillIdentical} AND ${targetStillLinked}`));
+  return db.run(assertCondition(sql`${featureMatchesActor ? sql`1 = 1` : sql`0 = 1`} AND ${activeSessionStillValid} AND ${actorStillAllowed} AND ${costGuardStillAllows} AND ${hasCurrentStatusGrant} AND ${staffRowsStillBounded} AND ${rebuildTargetsStillIdentical} AND ${targetStillLinked}`));
 }
 
 /**
