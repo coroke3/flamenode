@@ -281,7 +281,13 @@ test("対象member readが上限に達した場合は重複データを黙って
     permissionMembersSource,
     /const existingRowLimit = MAX_VIDEO_MEMBERS \+ MAX_VIDEO_HIDDEN_EDITORS \+ 1/,
   );
-  assert.match(permissionMembersSource, /existingRows\.length >= existingRowLimit/);
+  // The fused read returns a null count receipt exactly at the 201-row sentinel.
+  // Both SQL and decoding must preserve overflow refusal without a second D1 read.
+  assert.match(permissionMembersSource, /LIMIT \$\{existingRowLimit\}/);
+  assert.match(permissionMembersSource, /CASE WHEN \(SELECT COUNT\(\*\) FROM selected\) >= \$\{existingRowLimit\} THEN NULL/);
+  assert.match(permissionMembersSource, /existingRows\.length > existingRowLimit/);
+  assert.match(permissionMembersSource, /\(currentHiddenEditorCount === null\) !== \(existingRows\.length === existingRowLimit\)/);
+  assert.match(permissionMembersSource, /if \(currentHiddenEditorCount === null\) \{\s*return \{\s*ok: false,/);
   assert.match(permissionMembersSource, /重複データを整理してください/);
 });
 

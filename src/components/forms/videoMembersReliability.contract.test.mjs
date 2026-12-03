@@ -141,8 +141,20 @@ test("参加者保存はvideos全行CASを使わずmember-set CASを競合正本
   const mutations = await read("packages/server-core/src/video/memberWriteMutationBatch.ts");
   assert.doesNotMatch(adminSource, /expectedRowCondition/);
   const metadata = await read("packages/server-core/src/video/adminMemberMetadataPlan.ts");
-  assert.match(metadata, /\.where\(eq\(videos\.id, target\.id\)\)/);
-  assert.match(adminSource, /buildAdminVideoMemberMetadataPlan\(db, \{/);
+  // CURRENT retains the ID-only metadata update; the unmounted Hono candidate
+  // additionally fences the exact authorized audit/fanout snapshot in the same batch.
+  assert.match(metadata, /const condition = authorizedSnapshot === undefined\s*\? eq\(videos\.id, target\.id\)\s*:\s*and\(/);
+  assert.match(metadata, /\.where\(condition\)/);
+  assert.match(metadata, /expectedChanges: \[1\]/);
+  const nextMetadataCall = adminSource.match(/buildAdminVideoMemberMetadataPlan\(db, \{[\s\S]*?\n\s*\}\);/)?.[0];
+  assert.ok(nextMetadataCall);
+  assert.doesNotMatch(nextMetadataCall, /authorizedSnapshot/);
+  const candidate = await read("packages/server-core/src/video/adminMemberAtomicAssembly.ts");
+  assert.match(candidate, /buildAdminVideoMemberMetadataPlan\(db, \{[\s\S]*?authorizedSnapshot: \{\s*visibilityStatus: input\.target\.visibility_status,\s*creatorXUserId: input\.target\.creator_x_user_id,/);
+  for (const field of ["updated_at", "collaboration_type", "visibility_status", "creator_x_user_id"]) {
+    assert.ok(metadata.includes("${videos." + field + "}"), field + " must participate in candidate CAS");
+  }
+  assert.match(candidate, /\.\.\.metadataPlan\.expectedChanges/);
   assert.match(adminSource, /member-set CAS/);
   assert.match(memberPlanSource, /buildVideoMemberWriteMutationBatch\(db, \{/);
   assert.match(mutations, /buildVideoMemberSetGuardSql/);
