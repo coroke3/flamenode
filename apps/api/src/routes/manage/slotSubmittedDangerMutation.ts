@@ -202,35 +202,31 @@ export function buildSubmittedDangerAtomicPlan(input: {
   }
   const nextStatus = kind === "force-release" ? "available" : "reserved";
   const clearReservation = kind === "force-release";
+  // Drive both writes from the bounded selected-ID receipt. Preserve the
+  // on-write CAS while letting SQLite seek both the selected and target PKs.
+  const selectedSlots = sql`
+    SELECT s.id FROM json_each(${expected}) AS j
+      CROSS JOIN slots AS s ON json_extract(j.value,'$.id') = s.id
+      WHERE s.event_id = ${eventId} AND s.status = 'submitted'
+        AND json_extract(j.value,'$.version') = s.version
+        AND json_extract(j.value,'$.updated_at') = s.updated_at
+        AND json_extract(j.value,'$.reservation_group_id') IS s.reservation_group_id
+        AND json_extract(j.value,'$.reserved_by_user_id') IS s.reserved_by_user_id
+        AND json_extract(j.value,'$.x_user_id') IS s.x_user_id
+        AND json_extract(j.value,'$.reserved_x_id_snapshot') IS s.reserved_x_id_snapshot
+        AND json_extract(j.value,'$.video_id') IS s.video_id
+  `;
   const update = clearReservation ? sql`
     UPDATE slots SET status = ${nextStatus},
       reserved_by_user_id = NULL, x_user_id = NULL,
       reserved_x_id_snapshot = NULL, display_name = NULL,
       reservation_group_id = NULL, video_id = NULL,
       updated_at = ${updatedAt}, version = version + 1
-    WHERE event_id = ${eventId} AND status = 'submitted'
-      AND EXISTS (SELECT 1 FROM json_each(${expected}) AS j
-        WHERE json_extract(j.value,'$.id') = slots.id
-          AND json_extract(j.value,'$.version') = slots.version
-          AND json_extract(j.value,'$.updated_at') = slots.updated_at
-          AND json_extract(j.value,'$.reservation_group_id') IS slots.reservation_group_id
-          AND json_extract(j.value,'$.reserved_by_user_id') IS slots.reserved_by_user_id
-          AND json_extract(j.value,'$.x_user_id') IS slots.x_user_id
-          AND json_extract(j.value,'$.reserved_x_id_snapshot') IS slots.reserved_x_id_snapshot
-          AND json_extract(j.value,'$.video_id') IS slots.video_id)
+    WHERE id IN (${selectedSlots})
   ` : sql`
     UPDATE slots SET status = ${nextStatus}, video_id = NULL,
       updated_at = ${updatedAt}, version = version + 1
-    WHERE event_id = ${eventId} AND status = 'submitted'
-      AND EXISTS (SELECT 1 FROM json_each(${expected}) AS j
-        WHERE json_extract(j.value,'$.id') = slots.id
-          AND json_extract(j.value,'$.version') = slots.version
-          AND json_extract(j.value,'$.updated_at') = slots.updated_at
-          AND json_extract(j.value,'$.reservation_group_id') IS slots.reservation_group_id
-          AND json_extract(j.value,'$.reserved_by_user_id') IS slots.reserved_by_user_id
-          AND json_extract(j.value,'$.x_user_id') IS slots.x_user_id
-          AND json_extract(j.value,'$.reserved_x_id_snapshot') IS slots.reserved_x_id_snapshot
-          AND json_extract(j.value,'$.video_id') IS slots.video_id)
+    WHERE id IN (${selectedSlots})
   `;
   const mutationStatements: SQL[] = [update];
   const expectedMutationChanges = [rows.length];

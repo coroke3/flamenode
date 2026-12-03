@@ -166,7 +166,7 @@ test("SA-056/057: selected group CAS uses primary keys and refuses any-status an
     try{
       db.exec("CREATE INDEX slots_event_idx ON slots(event_id,start_time); CREATE INDEX slots_reservation_group_idx ON slots(reservation_group_id); CREATE INDEX slots_video_idx ON slots(video_id);");
       for(let i=0;i<4096;i++){
-        add(slot("noise-"+i,{status:"available",video_id:null,reservation_group_id:"other"}));
+        add(slot("noise-"+i,{status:i%2===0?"available":"submitted",video_id:null,reservation_group_id:"other"}));
         add(slot("foreign-"+i,{event_id:"foreign",status:"available",video_id:null}));
       }
       const p=buildSubmittedDangerAtomicPlan({
@@ -192,9 +192,33 @@ test("SA-056/057: selected group CAS uses primary keys and refuses any-status an
           assert.equal(getSlot(db,rows[0].id).status,"submitted");
         }finally{db.exec("ROLLBACK TO phantom; RELEASE phantom");}
       }
+      // Test the actual DML independently of the earlier full-group CAS.
+      const dml=q(p.mutationStatements[0]);
+      assert.equal(dml.params.length,4);
+      const dmlPlan=db.prepare("EXPLAIN QUERY PLAN "+dml.sql).all(...dml.params);
+      assert.ok(dmlPlan.some(r=>/SEARCH slots USING (?:COVERING )?INDEX sqlite_autoindex_slots_1 \(id=\?\)/.test(r.detail)),JSON.stringify(dmlPlan));
+      assert.ok(dmlPlan.some(r=>/SEARCH s USING (?:COVERING )?INDEX sqlite_autoindex_slots_1 \(id=\?\)/.test(r.detail)),JSON.stringify(dmlPlan));
+      for(const [column,value] of [
+        ["event_id","foreign"],["status","reserved"],["version",2],["updated_at",101],
+        ["reservation_group_id",null],["reserved_by_user_id","other"],
+        ["x_user_id",null],["reserved_x_id_snapshot","other"],["video_id","other"],
+      ]){
+        db.exec("SAVEPOINT stale_dml");
+        try{
+          const staleId=rows.at(-1).id;
+          db.prepare("UPDATE slots SET "+column+"=? WHERE id=?").run(value,staleId);
+          const before=getSlot(db,staleId);
+          const unrelated=getSlot(db,"noise-1");
+          assert.equal(db.prepare(dml.sql).run(...dml.params).changes,19,column);
+          assert.deepEqual(getSlot(db,staleId),before,column);
+          assert.deepEqual(getSlot(db,"noise-1"),unrelated,column);
+          assert.equal(getVideo(db).scheduling_type,"slotted",column);
+        }finally{db.exec("ROLLBACK TO stale_dml; RELEASE stale_dml");}
+      }
       assert.deepEqual(execute(db,p),[20,1]);
       assert.equal(getSlot(db,"foreign-0").status,"available");
       assert.equal(getSlot(db,"noise-0").status,"available");
+      assert.equal(getSlot(db,"noise-1").status,"submitted");
       assert.equal(getSlot(db,rows[0].id).status,kind==="force-release"?"available":"reserved");
       assert.equal(getVideo(db).scheduling_type,"manual");
     }finally{db.close();}
